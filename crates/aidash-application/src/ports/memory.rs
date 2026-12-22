@@ -3,6 +3,7 @@ use crate::Result;
 use aidash_domain::{memory::*, registry::EntityRef};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub mod objects;
@@ -19,6 +20,18 @@ pub trait MemoryRecovery: Send + Sync {
 		None
 	}
 	fn require_serving(&self) -> Result<()>;
+	/// The withdrawals of each of these sources, in their order, from one read of
+	/// the ledger. A source without any has an empty list.
+	fn withdrawals(
+		&self,
+		sources: &BTreeSet<Uuid>,
+	) -> Result<BTreeMap<Uuid, Vec<documents::SourceRevocationKind>>>;
+	async fn withdraw(
+		&self,
+		source: Uuid,
+		prior: &[documents::SourceRevocationKind],
+		kind: &documents::SourceRevocationKind,
+	) -> Result<()>;
 	fn epoch(&self) -> Result<Uuid>;
 	/// Every canonical read also checks the independently retained body fence.
 	/// A database rewind or uncertain commit cannot be served with an open epoch.
@@ -64,9 +77,7 @@ pub trait MemoryScope: Send {
 		filter: &SourceFilter,
 	) -> Result<std::collections::BTreeSet<Uuid>> {
 		if filter.run.is_some() || filter.user.is_some() {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		Ok(units
 			.iter()
@@ -76,9 +87,7 @@ pub trait MemoryScope: Send {
 	}
 	/// Independently bounded and explicitly authorized dormant-only snapshot.
 	async fn dormant_snapshot(&mut self, _bank: &Bank, _limit: usize) -> Result<Snapshot> {
-		Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(crate::Error::Forbidden)
 	}
 	/// Capture active and Dormant membership in one retention snapshot. Each
 	/// partition is independently bounded by limit; the graph covers the union.
@@ -88,9 +97,7 @@ pub trait MemoryScope: Send {
 		_bank: &Bank,
 		_limit: usize,
 	) -> Result<Snapshot> {
-		Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(crate::Error::Forbidden)
 	}
 	async fn retention_scores(
 		&mut self,
@@ -234,9 +241,7 @@ pub trait MemoryModels: Send + Sync {
 	fn resolve_model(&self, role: &RoleModel) -> Result<EntityRef> {
 		match role {
 			RoleModel::Entry(entry) => Ok(entry.clone()),
-			RoleModel::AgentModel => Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)),
+			RoleModel::AgentModel => Err(crate::Error::Forbidden),
 		}
 	}
 	/// Resolve the exact reranker binding before reserving a provider call.
@@ -261,6 +266,22 @@ pub trait MemoryModels: Send + Sync {
 		bounds: &Bounds,
 		allowance: Allowance,
 	) -> Result<Produced<extraction::Extraction>>;
+	/// Extract facts with bounded existing `(slug, title)` topic hints from the
+	/// target scope's current `INDEX.md` (ADR 0242). Hints are grouping keys only.
+	async fn extract_with_hints(
+		&self,
+		model: &EntityRef,
+		text: &str,
+		evidence: &[Evidence],
+		mode: extraction::Mode,
+		bounds: &Bounds,
+		hints: &[aidash_domain::memory::dreaming::TopicHint],
+		allowance: Allowance,
+	) -> Result<Produced<extraction::Extraction>> {
+		let _ = hints;
+		self.extract(model, text, evidence, mode, bounds, allowance)
+			.await
+	}
 	async fn derive(
 		&self,
 		model: &EntityRef,

@@ -232,17 +232,15 @@ impl MappingWrite for WriteScope {
 	) -> Result<()> {
 		if input.enabled || input.expected_revision == 0 {
 			let snapshot = Authorization::load(&mut self.tx, tenant).await?;
-			let local = snapshot.bundle.subjects.get(subject).ok_or(
-				aidash_application::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				),
-			)?;
+			let local = snapshot
+				.bundle
+				.subjects
+				.get(subject)
+				.ok_or(aidash_application::Error::Forbidden)?;
 			if local.kind != aidash_domain::policy::SubjectKind::User
 				&& local.node.as_ref() != Some(&input.node)
 			{
-				return Err(aidash_application::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(aidash_application::Error::Forbidden);
 			}
 			crate::apps::identity::repositories::nodes::require_live(
 				&mut *self.tx,
@@ -309,9 +307,7 @@ impl MappingWrite for WriteScope {
 		.await
 		.map_err(aidash_application::Error::from)?;
 		if exportable.is_none() {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		Ok(())
 	}

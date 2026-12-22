@@ -1,5 +1,6 @@
 //! Run-owned state for the isolated Journal Query kernel.
 use crate::{authorization::access::Access, database::native::Transaction, store::Store};
+use aidash_application::capabilities::journal_query::runner as isolated;
 use aidash_application::{
 	Error, Result,
 	ports::capabilities::{
@@ -29,13 +30,13 @@ fn record_id(run: Uuid) -> Uuid {
 
 async fn acknowledge_runner(
 	transport: &dyn RunnerTransport,
-	operation: &str,
+	sid: Uuid,
 	proof: Value,
 ) -> Result<()> {
 	let reply = transport
 		.request(
 			"POST",
-			&format!("/v1/operations/{operation}/ack"),
+			&format!("{}/{sid}/ack", isolated::SESSIONS),
 			Some(&proof),
 		)
 		.await?;
@@ -70,9 +71,7 @@ async fn lock_active(access: &mut Access, run: Uuid) -> Result<()> {
 async fn authorized(store: &Store, run: &aidash_domain::Run) -> Result<Access> {
 	crate::apps::identity::services::execution::access_for_run(store, &run.metadata(), true)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		.ok_or(Error::Forbidden)
 }
 
 async fn open_record(access: &mut Access, run: Uuid) -> Result<Record> {
@@ -94,9 +93,7 @@ async fn open_record(access: &mut Access, run: Uuid) -> Result<Record> {
 		Err(error) => return Err(error.into()),
 	};
 	if record.data["run"] != json!(run) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(record)
 }
@@ -121,9 +118,7 @@ async fn receipt_ready(tx: &mut Transaction, record: &Record) -> Result<bool> {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
-	let key = record.data["key"].as_str().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let key = record.data["key"].as_str().ok_or(Error::Forbidden)?;
 	let status: Option<String> = crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("status"))
@@ -140,13 +135,17 @@ async fn receipt_ready(tx: &mut Transaction, record: &Record) -> Result<bool> {
 async fn send_receipt(transport: &dyn RunnerTransport, record: &Record) -> Result<()> {
 	let operation = record.data["operation_id"]
 		.as_str()
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
-	let digest = record.data["digest"].as_str().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
-	acknowledge_runner(transport, operation, json!({"digest":digest})).await
+		.ok_or(Error::Forbidden)?;
+	if record.data["profile"] != "journal_eval" {
+		return Err(Error::Forbidden);
+	}
+	let sid: Uuid = serde_json::from_value(record.data["session_id"].clone())?;
+	acknowledge_runner(
+		transport,
+		sid,
+		json!({"operation_id":operation,"result_digest":record.data["result_digest"]}),
+	)
+	.await
 }
 
 /// The admission port stages changes on a detached copy. Only a fresh
@@ -159,24 +158,23 @@ struct Admission<'a> {
 
 #[async_trait]
 impl JournalSessions for Admission<'_> {
+	async fn create(&mut self, run: Uuid, instance: &str) -> Result<Uuid> {
+		let id = isolated::create(self.transport, run, instance).await?;
+		self.record.data["runner_instance"] = json!(instance);
+		Ok(id)
+	}
 	async fn load(&mut self, run: Uuid) -> Result<Option<Session>> {
 		if run != self.run {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let Some(id) = self.record.data["session_id"].as_str() else {
 			return Ok(None);
 		};
 		Ok(Some(Session {
-			id: Uuid::parse_str(id).map_err(|_| {
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			})?,
+			id: Uuid::parse_str(id).map_err(|_| Error::Forbidden)?,
 			fingerprint: self.record.data["fingerprint"]
 				.as_str()
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?
+				.ok_or(Error::Forbidden)?
 				.into(),
 		}))
 	}
@@ -189,23 +187,15 @@ impl JournalSessions for Admission<'_> {
 			DISCARDED => return Ok(true),
 			_ => {}
 		}
-		stop_session(
-			self.transport,
-			&self.record,
-			session,
-			self.record.data["receipt_pending"] == true,
-		)
-		.await
+		stop_session(self.transport, &self.record, session).await
 	}
 	async fn save(&mut self, run: Uuid, session: &Session) -> Result<()> {
 		if run != self.run {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		self.record.data["session_id"] = json!(session.id);
 		self.record.data["fingerprint"] = json!(session.fingerprint);
-		self.record.data["runner_instance"] = Value::Null;
+		self.record.data["profile"] = json!("journal_eval");
 		self.record.data["key"] = Value::Null;
 		self.record.data["digest"] = Value::Null;
 		self.record.data["operation_id"] = Value::Null;
@@ -223,67 +213,11 @@ async fn stop_session(
 	transport: &dyn RunnerTransport,
 	record: &Record,
 	session: Uuid,
-	acknowledge: bool,
 ) -> Result<bool> {
-	let mut cancelled = None;
-	if record.data["pending"] == true {
-		let operation = record.data["operation_id"]
-			.as_str()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
-		let digest = record.data["digest"].as_str().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
-		let instance = record.data["runner_instance"]
-			.as_str()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
-		let observed = transport
-			.request(
-				"POST",
-				&format!("/v1/operations/{operation}/cancel"),
-				Some(&json!({"digest":digest,"instance":instance})),
-			)
-			.await?;
-		if observed["termination_confirmed"] != true && observed["writer_frozen"] != true {
-			return Ok(false);
-		}
-		cancelled = Some(observed);
-	}
-	let expected = record.data["runner_instance"]
-		.as_str()
-		.map(|instance| json!({"instance":instance}));
-	let stopped = transport
-		.request(
-			"POST",
-			&format!("/v1/sessions/{session}/stop"),
-			expected.as_ref(),
-		)
-		.await?;
-	if stopped["termination_confirmed"] != true {
+	if record.data["profile"] != "journal_eval" {
 		return Ok(false);
 	}
-	if cancelled.is_some() || acknowledge {
-		let operation = record.data["operation_id"]
-			.as_str()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
-		let digest = record.data["digest"].as_str().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
-		let mut proof = json!({"digest":digest});
-		if let Some(output_digest) = cancelled
-			.as_ref()
-			.and_then(|observed| observed["output_digest"].as_str())
-		{
-			proof["output_digest"] = json!(output_digest);
-		}
-		acknowledge_runner(transport, operation, proof).await?;
-	}
-	Ok(true)
+	isolated::stop(transport, session, &record.data).await
 }
 
 /// Bytes of cell text a result may carry within the Deployment's output
@@ -338,9 +272,10 @@ pub(crate) async fn execute(
 		return Err(Error::Invalid("JOURNAL_QUERY_UNAVAILABLE".into()));
 	}
 	let text_limit = text_limit(profile.output_bytes)?;
-	let runner_profile = profile.runner.as_ref().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let runner_profile = profile.runner.as_ref().ok_or(Error::Forbidden)?;
+	let snapshot =
+		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range)
+			.await?;
 	let transport = crate::bootstrap::operation_runner(store)?;
 	let health = verified_health(
 		&transport,
@@ -348,9 +283,6 @@ pub(crate) async fn execute(
 		true,
 	)
 	.await?;
-	let snapshot =
-		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range)
-			.await?;
 	let export = aidash_domain::context::journal_export::to_jsonl(&snapshot.lines).into_bytes();
 	if export.len() as u64 >= profile.working_bytes {
 		return Err(Error::Invalid("JOURNAL_EXPORT_LIMIT".into()));
@@ -363,12 +295,7 @@ pub(crate) async fn execute(
 		subjects: access.subjects.clone(),
 		policy_revision: access.snapshot.revision,
 		image: runner_profile.image.clone(),
-		runner_instance: health["instance"]
-			.as_str()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
-			.into(),
+		runner_instance: health["instance"].as_str().ok_or(Error::Forbidden)?.into(),
 		configuration: aidash_domain::registry::rules::digest(&json!([
 			target_run.unwrap_or(run.id),
 			health["probe"]["resources"],
@@ -400,7 +327,9 @@ pub(crate) async fn execute(
 			));
 		}
 	}
-	if scope.record.data["key"] != key
+	if scope.record.data["profile"] != "journal_eval" {
+		scope.record.data["fingerprint"] = json!("legacy_session");
+	} else if scope.record.data["key"] != key
 		&& scope.record.data["pending"] != true
 		&& scope.record.data["fresh"] != true
 		&& scope.record.state == "ready"
@@ -408,7 +337,7 @@ pub(crate) async fn execute(
 		&& !scope.record.data["operation_id"].is_null()
 	{
 		let live = transport
-			.request("GET", &format!("/v1/sessions/{session}"), None)
+			.request("GET", &format!("{}/{session}", isolated::SESSIONS), None)
 			.await?;
 		if live["live"] != true {
 			scope.record.data["fingerprint"] = json!("interpreter_lost_or_idle");
@@ -466,41 +395,35 @@ pub(crate) async fn execute(
 			.as_i64()
 			.unwrap_or(0)
 			.checked_add(1)
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		scope.record.data["key"] = json!(key);
 		scope.record.data["digest"] = json!(digest);
 		scope.record.data["operation_id"] = json!(Uuid::new_v4());
 		scope.record.data["runner_instance"] = health["instance"].clone();
-		scope.record.data["file_id"] = json!(Uuid::new_v4());
 		scope.record.data["epoch"] = json!(epoch);
 		scope.record.data["pending"] = json!(true);
 		core_records::update(&mut access, &mut scope.record).await?;
 	}
 	let operation: Uuid = serde_json::from_value(scope.record.data["operation_id"].clone())?;
-	let file: Uuid = serde_json::from_value(scope.record.data["file_id"].clone())?;
-	let epoch = scope.record.data["epoch"].as_i64().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let epoch = scope.record.data["epoch"]
+		.as_i64()
+		.ok_or(Error::Forbidden)?;
 	let admitted = scope.record;
 	access.finish(Ok(())).await?;
 	let cell = Cell {
 		operation,
 		area: run.id,
 		session,
-		runner_instance: health["instance"].as_str().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?,
-		file,
+		runner_instance: health["instance"].as_str().ok_or(Error::Forbidden)?,
 		epoch,
-		key_digest: &digest,
 		tenant: &tenant,
 		code,
 		seconds: profile.operation_seconds,
 		export: &export,
 	};
-	let mut observed = runner::submit(&transport, &cell).await?;
+	// Digest the export once; every chunk and poll below reuses the manifest.
+	let prepared = cell.prepare();
+	let mut observed = runner::submit(&transport, &prepared).await?;
 	let deadline = tokio::time::Instant::now()
 		+ std::time::Duration::from_secs(profile.maximum_seconds.saturating_add(90));
 	while matches!(
@@ -516,9 +439,7 @@ pub(crate) async fn execute(
 			return Ok(output);
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-		observed = transport
-			.request("GET", &format!("/v1/operations/{operation}"), None)
-			.await?;
+		observed = runner::query(&transport, &prepared, None).await?;
 	}
 	let output = match runner::output(&observed, text_limit) {
 		Ok(output) => output,
@@ -548,7 +469,12 @@ pub(crate) async fn execute(
 	let withdrawn = match recheck {
 		Ok(current) => (current.generation != snapshot.generation)
 			.then(|| Error::Conflict("JOURNAL_GENERATION_CHANGED".into())),
-		Err(error @ (Error::Forbidden(_) | Error::AccountSuspended { .. })) => Some(error),
+		Err(
+			error @ (Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::JournalExpired
+			| Error::AccountSuspended { .. }),
+		) => Some(error),
 		Err(error) => return Err(error),
 	};
 	if let Some(withdrawn) = withdrawn {
@@ -565,6 +491,7 @@ pub(crate) async fn execute(
 	}
 	record.data["pending"] = json!(false);
 	record.data["fresh"] = json!(false);
+	record.data["result_digest"] = observed["result_digest"].clone();
 	record.data["receipt_pending"] = json!(true);
 	core_records::update(&mut access, &mut record).await?;
 	access.finish(Ok(())).await?;
@@ -629,15 +556,11 @@ async fn finish_discard(transport: &dyn RunnerTransport, record: &mut Record) ->
 	let session = record.data["session_id"]
 		.as_str()
 		.and_then(|id| Uuid::parse_str(id).ok())
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	record.data["runner_instance"]
 		.as_str()
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
-	if !stop_session(transport, record, session, true).await? {
+		.ok_or(Error::Forbidden)?;
+	if !stop_session(transport, record, session).await? {
 		return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
 	}
 	record.data["pending"] = json!(false);
@@ -661,14 +584,7 @@ async fn reset_failed(
 	}
 	access.finish(Ok(())).await?;
 	let session = serde_json::from_value(expected.data["session_id"].clone())?;
-	if !stop_session(
-		transport,
-		&expected,
-		session,
-		expected.data["receipt_pending"] == true,
-	)
-	.await?
-	{
+	if !stop_session(transport, &expected, session).await? {
 		return Ok(false);
 	}
 	let mut access = authorized(store, run).await?;
@@ -688,9 +604,7 @@ pub(crate) async fn acknowledge(store: &Store, run: &aidash_domain::Run) -> Resu
 	let mut access = authorized(store, run).await?;
 	let expected = core_records::get(&mut access, record_id(run.id), "journal_session").await?;
 	if expected.data["run"] != json!(run.id) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let ready = receipt_ready(access.tx.native_mut(), &expected).await?;
 	access.finish(Ok(())).await?;
@@ -824,23 +738,12 @@ async fn recover(
 		result.data["receipt_pending"] = json!(false);
 	} else if expected.state != DISCARDED {
 		if let Some(session) = expected.data["session_id"].as_str() {
-			let session = Uuid::parse_str(session).map_err(|_| {
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			})?;
-			if !stop_session(
-				transport,
-				&expected,
-				session,
-				expected.data["operation_id"].is_string(),
-			)
-			.await?
-			{
+			let session = Uuid::parse_str(session).map_err(|_| Error::Forbidden)?;
+			if !stop_session(transport, &expected, session).await? {
 				return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
 			}
 		} else if expected.data["operation_id"].is_string() || expected.data["pending"] == true {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 	}
 
@@ -898,16 +801,24 @@ mod tests {
 
 	#[tokio::test]
 	async fn absent_runner_operation_is_not_an_acknowledgement() {
-		let proof = json!({"digest":"intent"});
+		let proof = json!({"operation_id":Uuid::new_v4(),"result_digest":"intent"});
 		assert!(
-			acknowledge_runner(&Transport(json!({"status":"absent"})), "op", proof.clone())
-				.await
-				.is_err()
+			acknowledge_runner(
+				&Transport(json!({"status":"absent"})),
+				Uuid::new_v4(),
+				proof.clone()
+			)
+			.await
+			.is_err()
 		);
 		assert!(
-			acknowledge_runner(&Transport(json!({"acknowledged":true})), "op", proof)
-				.await
-				.is_ok()
+			acknowledge_runner(
+				&Transport(json!({"acknowledged":true})),
+				Uuid::new_v4(),
+				proof
+			)
+			.await
+			.is_ok()
 		);
 	}
 }

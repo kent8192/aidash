@@ -78,9 +78,7 @@ async fn subnode_members(
 			version: run.agent_version.clone(),
 		};
 		if !members.contains(&caller) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 	}
 	Ok(members)
@@ -119,13 +117,7 @@ pub async fn create_task(
 	let thread = scope.thread(run.thread_id).await?;
 	scope.require(&thread, "task.create").await?;
 	scope.related_tasks(run.thread_id, input).await?;
-	let creator = scope
-		.subjects()
-		.last()
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?
-		.clone();
+	let creator = scope.subjects().last().ok_or(Error::Forbidden)?.clone();
 	let task = scope
 		.create_task(run.thread_id, input, &creator, key)
 		.await?;
@@ -160,9 +152,7 @@ pub async fn delegate(
 	// A Run delegates on its own Node, which a Tool transport may still name by
 	// the bare Deployment id.
 	if !run.is_local(scope.node_id()) || !aidash_domain::nodes::names_home(node, &run.home_node) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let node = run.home_node.as_str();
 	if let Some(members) = subnode_members(scope, run).await?
@@ -181,12 +171,14 @@ pub async fn delegate(
 		match scope.own_task_read(task).await {
 			Ok(Ok(record)) => record,
 			Ok(Err(refusal)) => return Err(own_task_refused(task, &refusal)),
-			Err(Error::Forbidden(_)) => return Err(task_not_visible(task)),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				return Err(task_not_visible(task));
+			}
 			Err(error) => return Err(error),
 		}
 	} else {
 		scope.task_read(task).await.map_err(|error| match error {
-			Error::Forbidden(_) => task_not_visible(task),
+			Error::Forbidden | Error::ForbiddenBecause(_) => task_not_visible(task),
 			error => error,
 		})?
 	};

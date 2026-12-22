@@ -951,9 +951,7 @@ async fn cancelling_stops_only_this_command_and_records_the_end() {
 #[tokio::test]
 async fn a_cancelling_command_of_a_revoked_run_ends_uncertain_instead_of_retrying() {
 	let (repository, runtime) = repository(operation(SHELL, "cancelling"));
-	*repository.context_error.lock().unwrap() = Some(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	));
+	*repository.context_error.lock().unwrap() = Some(Error::Forbidden);
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	assert!(runtime.calls().is_empty());
 	let saved = repository.operation.lock().unwrap().clone();

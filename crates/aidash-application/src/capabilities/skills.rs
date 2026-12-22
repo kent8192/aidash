@@ -10,7 +10,10 @@ use aidash_domain::{
 		operations::{FileScope, MountedFile as FileEntry},
 		sessions::Area,
 		skills::{
-			Pinned, SkillList, SkillLoad, SkillMetadata, SkillRead, content_digest, validate,
+			Pinned, PinnedSkillLoad, PublicSkillFileEntry, PublicSkillFileMetadata,
+			PublicSkillMetadata, SkillCorrection, SkillFileProvenance, SkillList, SkillListOutcome,
+			SkillLoadCall, SkillLoadOutcome, SkillMetadata, SkillRead, SkillReadOutcome,
+			content_digest, validate,
 		},
 	},
 	exposure::{DirectSkill, SkillOriginKind},
@@ -38,9 +41,7 @@ pub fn pinned_context_reserve(pinned: &[Pinned]) -> Result<usize> {
 				.files
 				.iter()
 				.find(|file| file.path == "SKILL.md")
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			// Older pinned records lack the exact length. Six escaped JSON bytes
 			// per source byte safely bounds all valid UTF-8 instruction text.
 			let instruction_len = skill.instruction_json_len.unwrap_or_else(|| {
@@ -97,9 +98,7 @@ pub async fn pin(
 			let at = files
 				.iter()
 				.position(|f| f.path == "SKILL.md")
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			let instructions = files.remove(at);
 			if instructions.encoding.is_some() {
 				return Err(Error::Invalid("SKILL_INSTRUCTIONS_REQUIRE_UTF8".into()));
@@ -141,9 +140,7 @@ pub async fn pin(
 			};
 			if file.path == "SKILL.md" {
 				instruction_json_len = Some(escaped_instruction_len(
-					std::str::from_utf8(&bytes).map_err(|_| {
-						Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-					})?,
+					std::str::from_utf8(&bytes).map_err(|_| Error::Forbidden)?,
 				)?);
 			}
 			let (id, digest) = scope.put_skill(area.id, &bytes).await?;
@@ -184,7 +181,7 @@ pub fn release_summary(entry: &aidash_domain::registry::Entry) -> String {
 	)
 }
 
-pub fn list_page(skills: &[SkillMetadata], input: Value) -> Result<Value> {
+pub fn list_page(skills: &[PublicSkillMetadata], input: Value) -> Result<SkillListOutcome> {
 	let request: SkillList =
 		serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
 	let requested = request.limit.unwrap_or(16);
@@ -197,11 +194,12 @@ pub fn list_page(skills: &[SkillMetadata], input: Value) -> Result<Value> {
 		)));
 	}
 	let end = (start + limit).min(skills.len());
-	let mut result = json!({"skills": skills[start..end], "next_cursor":(end<skills.len()).then_some(end),"truncated":end<skills.len()});
-	if limit != requested {
-		result["input_correction"] = json!({"field":"limit","requested":requested,"used":limit});
-	}
-	Ok(result)
+	Ok(SkillListOutcome {
+		skills: skills[start..end].to_vec(),
+		next_cursor: (end < skills.len()).then_some(end),
+		truncated: end < skills.len(),
+		input_correction: SkillCorrection::clamped("limit", requested, limit),
+	})
 }
 
 pub async fn invoke(
@@ -224,13 +222,16 @@ pub async fn invoke(
 			}
 			Err(error) => return Err(error),
 		};
-		let skills: Vec<_> = pinned.into_iter().map(|skill| skill.metadata).collect();
-		return list_page(&skills, input).map(without_digests);
+		let skills: Vec<_> = pinned
+			.iter()
+			.map(|skill| PublicSkillMetadata::from(&skill.metadata))
+			.collect();
+		return Ok(json!(list_page(&skills, input)?));
 	}
 	let mut record = record?;
 	let mut pinned: Vec<Pinned> = serde_json::from_value(record.data.clone())?;
 	let (id, digest, path, offset, limit) = if name == "skill_load" {
-		let p: SkillLoad =
+		let p: SkillLoadCall =
 			serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
 		(
 			p.skill_id,
@@ -265,9 +266,24 @@ pub async fn invoke(
 		.ok_or_else(|| Error::NotFound("skill file unavailable".into()))?;
 	let bytes = scope.read_skill_file(file).await?;
 	let Ok(text) = std::str::from_utf8(&bytes) else {
-		return Ok(without_digests(
-			json!({"skill":skill.metadata,"metadata":file,"encoding":"binary","truncated":false}),
-		));
+		return Ok(json!(SkillReadOutcome::PinnedBinary {
+			skill: (&skill.metadata).into(),
+			encoding: "binary".into(),
+			truncated: false,
+			metadata: PublicSkillFileMetadata {
+				file_id: file.file_id,
+				path: file.path.clone(),
+				size: file.size,
+				media_type: file.media_type.clone(),
+				scope: file.scope,
+				provenance: SkillFileProvenance {
+					kind: "skill".into(),
+					skill_id: id,
+					origin: skill.metadata.origin.clone(),
+					encoding: file.provenance["encoding"].as_str().map(str::to_owned)
+				}
+			}
+		}));
 	};
 	let maximum = if name == "skill_load" {
 		65536
@@ -278,40 +294,36 @@ pub async fn invoke(
 	let requested = offset;
 	let offset = offset.min(text.chars().count());
 	let (content, next) = text_chunk(text, offset, limit, maximum)?;
-	let mut result = json!({"skill":skill.metadata,"path":path,"content":content,"digest":file.digest,"next_offset":next,"truncated":next.is_some(),"files":if name=="skill_load"{json!(skill.files.iter().map(|f|json!({"path":f.path,"digest":f.digest,"size":f.size})).collect::<Vec<_>>())}else{Value::Null}});
-	if offset != requested {
-		result["input_correction"] = json!({"field":"offset","requested":requested,"used":offset});
+	let metadata = PublicSkillMetadata::from(&skill.metadata);
+	if name != "skill_load" {
+		return Ok(json!(SkillReadOutcome::Text {
+			skill: metadata,
+			path,
+			content: content.into(),
+			next_offset: next,
+			truncated: next.is_some(),
+			files: (),
+			release: None,
+			input_correction: SkillCorrection::clamped("offset", requested, offset)
+		}));
 	}
+	let result = SkillLoadOutcome::Pinned(PinnedSkillLoad {
+		skill: metadata,
+		path,
+		content: content.into(),
+		next_offset: next,
+		truncated: next.is_some(),
+		files: skill.files.iter().map(PublicSkillFileEntry::from).collect(),
+	});
 	// Under `deferred@1` all load state lives in the Run's Exposure set.
-	if name == "skill_load" && !deferred(scope)? {
+	if !deferred(scope)? {
 		skill.loaded = true;
 		record.data = json!(pinned);
 		scope.update_skills(&mut record).await?;
 	}
-	Ok(without_digests(result))
+	Ok(json!(result))
 }
 
-/// A Skill tool result without the Skill and file digests. The model selects
-/// a pinned Skill by `skill_id`, and a digest it sees it can only copy wrong (#1844).
-pub fn without_digests(mut result: Value) -> Value {
-	let strip = |value: &mut Value| {
-		if let Some(object) = value.as_object_mut() {
-			object.remove("digest");
-		}
-	};
-	strip(&mut result);
-	for key in ["skill", "metadata"] {
-		if let Some(value) = result.get_mut(key) {
-			strip(value);
-		}
-	}
-	for key in ["skills", "files"] {
-		if let Some(items) = result.get_mut(key).and_then(Value::as_array_mut) {
-			items.iter_mut().for_each(strip);
-		}
-	}
-	result
-}
 /// Scalar-value cursors are independent of the encoded-byte resource cap.
 pub fn text_chunk(
 	text: &str,
@@ -472,22 +484,17 @@ pub async fn context_items(
 		let mut text = if digests {
 			serde_json::to_string(&skill.metadata)?
 		} else {
-			serde_json::to_string(&without_digests(json!(skill.metadata)))?
+			serde_json::to_string(&json!(PublicSkillMetadata::from(&skill.metadata)))?
 		};
 		text.push('\n');
 		if skill.loaded {
-			let file =
-				skill
-					.files
-					.iter()
-					.find(|f| f.path == "SKILL.md")
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?;
+			let file = skill
+				.files
+				.iter()
+				.find(|f| f.path == "SKILL.md")
+				.ok_or(Error::Forbidden)?;
 			let bytes = scope.read_skill_file(file).await?;
-			text.push_str(std::str::from_utf8(&bytes).map_err(|_| {
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			})?);
+			text.push_str(std::str::from_utf8(&bytes).map_err(|_| Error::Forbidden)?);
 			text.push('\n');
 		}
 		items.push(ContextItem {
@@ -579,11 +586,8 @@ async fn instructions(scope: &mut dyn SkillScope, skill: &Pinned) -> Result<Stri
 		.files
 		.iter()
 		.find(|file| file.path == "SKILL.md")
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
-	String::from_utf8(scope.read_skill_file(file).await?)
-		.map_err(|_| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))
+		.ok_or(Error::Forbidden)?;
+	String::from_utf8(scope.read_skill_file(file).await?).map_err(|_| Error::Forbidden)
 }
 
 /// Pinned direct Skills as Discoverable capabilities of a `deferred@1` Run.

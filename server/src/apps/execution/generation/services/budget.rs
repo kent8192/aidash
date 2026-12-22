@@ -39,12 +39,7 @@ pub(crate) async fn capture_many(
 	}
 	let mut requests = std::collections::BTreeSet::new();
 	// Every lease of one Run belongs to the Run's Tenant.
-	let tenancy = accesses
-		.first()
-		.ok_or(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?
-		.tenancy()?;
+	let tenancy = accesses.first().ok_or(crate::Error::Forbidden)?.tenancy()?;
 	for access in accesses {
 		access.resume_inherited().await?;
 		let current = crate::bootstrap::generation_inference_authority_scope(access)

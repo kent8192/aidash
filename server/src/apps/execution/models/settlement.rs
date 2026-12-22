@@ -1,5 +1,5 @@
 //! Persistent Task Settlement records and append-only external-effect
-//! acknowledgements (ADR 0238, #1195, #1621).
+//! acknowledgements (ADR 0253, #1195, #1621).
 
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Json;
@@ -11,14 +11,15 @@ use uuid::Uuid;
 #[model(app_label = "execution", table_name = "execution_task_settlements")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskSettlement {
+	#[field(primary_key = true, field_type = "text")]
+	pub tenant: String,
 	#[field(primary_key = true)]
 	pub id: Uuid,
 	#[field(field_type = "text")]
-	pub tenant: String,
-	#[field(field_type = "text")]
 	pub subject_kind: String,
-	#[field(null = true)]
-	pub task_id: Option<Uuid>,
+	/// The Task the attempt belongs to; for a Queue Item, its Item Task.
+	#[field]
+	pub task_id: Uuid,
 	#[field(null = true)]
 	pub run_id: Option<Uuid>,
 	#[field(null = true)]
@@ -49,12 +50,17 @@ pub struct TaskSettlement {
 )]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalEffectAcknowledgementRecord {
+	#[field(primary_key = true, field_type = "text")]
+	pub tenant: String,
 	#[field(primary_key = true)]
 	pub invocation_id: Uuid,
-	#[field(field_type = "text")]
-	pub tenant: String,
 	#[field]
 	pub settlement_id: Uuid,
+	/// Copied from the settlement, so that Node purge finds the row.
+	#[field]
+	pub task_id: Uuid,
+	#[field(null = true)]
+	pub run_id: Option<Uuid>,
 	#[field(field_type = "text")]
 	pub acknowledged_by: String,
 	#[field(field_type = "text")]

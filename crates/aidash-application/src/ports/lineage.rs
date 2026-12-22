@@ -1,6 +1,6 @@
 //! Persistence port for append-only Deliverable lineage, Taint Disputes,
 //! confirmed Deliverable Taints, and scoped Taint Waivers
-//! (ADR 0238 Sections 3 & 5.5, #1510).
+//! (ADR 0253 Sections 3 & 5.5, #1510).
 
 use crate::{Result, tenancy::TenancyScope};
 use aidash_domain::{

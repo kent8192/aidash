@@ -1,5 +1,5 @@
 //! Append-only Deliverable lineage, Taint Dispute, confirmed Deliverable Taint,
-//! and scoped Taint Waiver event log (ADR 0238 Sections 3 & 5.5, #1510).
+//! and scoped Taint Waiver event log (ADR 0253 Sections 3 & 5.5, #1510).
 
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Json;

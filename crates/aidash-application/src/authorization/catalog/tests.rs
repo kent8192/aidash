@@ -122,9 +122,7 @@ impl CatalogScope for Fixture {
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
 		self.calls.push(format!("require:{}:{action}", resource.id));
 		if self.denied.as_deref() == Some(action) {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -140,9 +138,7 @@ impl CatalogScope for Fixture {
 	async fn check_pinned(&mut self, entry: &Entry) -> Result<()> {
 		self.calls.push(format!("pinned:{}", entry.id));
 		match self.denied.as_deref() {
-			Some("pinned") => Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)),
+			Some("pinned") => Err(Error::Forbidden),
 			Some("external") => Err(Error::Internal("fixture dependency read failed".into())),
 			_ => Ok(()),
 		}
@@ -173,7 +169,7 @@ async fn built_in_memory_roles_are_available_to_execution_but_hidden_from_regist
 		};
 		assert!(matches!(
 			get(&mut scope, &reference).await,
-			Err(Error::Forbidden(_))
+			Err(Error::Forbidden)
 		));
 		assert_eq!(
 			entry(&mut scope, &reference, "registry.read")
@@ -190,7 +186,7 @@ async fn inherited_lease_cannot_expand_its_approved_definition_frontier() {
 	let mut scope = Fixture::new();
 	scope.inherited = true;
 	let result = entry(&mut scope, &reference("first"), "registry.read").await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(scope.calls, Vec::<String>::new());
 }
 #[rstest]
@@ -241,10 +237,7 @@ async fn peer_catalog_read_refuses_missing_and_unapproved_definitions_alike() {
 	for id in ["first", "missing"] {
 		let reference = reference(id);
 		let (result, note) = scoped(entry(&mut scope, &reference, "registry.read")).await;
-		assert!(
-			matches!(result, Err(Error::Forbidden(_))),
-			"{id}: {result:?}"
-		);
+		assert!(matches!(result, Err(Error::Forbidden)), "{id}: {result:?}");
 		assert_eq!(
 			note,
 			Some(Note::new(RefusalCheck::Catalog, Some("registry.read")))
@@ -279,7 +272,7 @@ async fn unapproved_definition_remains_an_authority_refusal() {
 		"task_delegate",
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 }
 
 #[tokio::test]
@@ -294,7 +287,7 @@ async fn inherited_scope_does_not_disclose_a_missing_definition() {
 		"task_delegate",
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 }
 #[rstest]
 #[tokio::test]
@@ -334,7 +327,7 @@ async fn recorded_admission_cannot_bypass_the_inherited_approval_frontier() {
 	scope.approved.clear();
 	scope.calls.clear();
 	let result = entry(&mut scope, &reference("first"), "registry.read").await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(scope.calls, Vec::<String>::new());
 }
 #[rstest]
@@ -343,7 +336,7 @@ async fn denied_exact_read_is_never_recorded_as_an_admission() {
 	let mut scope = Fixture::new();
 	scope.denied = Some("registry.read".into());
 	let result = entry(&mut scope, &reference("first"), "registry.read").await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	scope.denied = None;
 	scope.calls.clear();
 	entry(&mut scope, &reference("first"), "registry.read")
@@ -371,7 +364,7 @@ async fn invalid_projected_definition_cannot_gain_policy_or_cached_authority(
 	scope.documents[0]["installation"] =
 		json!({"tenant":tenant,"contract":contract,"installation":"installation","revision":1});
 	let result = entry(&mut scope, &reference("first"), "registry.read").await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(scope.calls, vec!["lock", "document:first"]);
 	assert_eq!(scope.approved.len(), 0);
 }
@@ -381,7 +374,7 @@ async fn denied_exact_read_is_not_added_to_the_inherited_approval_cache() {
 	let mut scope = Fixture::new();
 	scope.denied = Some("registry.read".into());
 	let result = entry(&mut scope, &reference("first"), "registry.read").await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(scope.approved.len(), 0);
 }
 #[rstest]
@@ -478,7 +471,7 @@ async fn a_restricted_out_direct_user_is_refused_like_an_unapproved_version() {
 	let mut scope = Fixture::new();
 	scope.restricted_ids.insert("first".into());
 	let result = entry(&mut scope, &reference("first"), "registry.read").await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(
 		scope.calls,
 		vec!["lock"],
@@ -510,7 +503,7 @@ async fn a_delegated_closure_definition_is_restricted_to_its_nearest_agents() {
 	scope.restricted_ids.insert("first".into());
 	scope.restriction_admits.insert("agent:b".into());
 	let refused = entry(&mut scope, &reference("first"), "registry.read").await;
-	assert!(matches!(refused, Err(Error::Forbidden(_))));
+	assert!(matches!(refused, Err(Error::Forbidden)));
 	assert_eq!(scope.restriction_checks, ["first:user-of:first"]);
 	scope.calls.clear();
 	let admitted = closure_entry(
@@ -546,5 +539,5 @@ async fn a_delegated_closure_definition_is_restricted_to_its_nearest_agents() {
 		&[reference("b"), reference("c")],
 	)
 	.await;
-	assert!(matches!(refused, Err(Error::Forbidden(_))));
+	assert!(matches!(refused, Err(Error::Forbidden)));
 }

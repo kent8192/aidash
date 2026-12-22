@@ -7,9 +7,7 @@ use uuid::Uuid;
 #[async_trait]
 pub trait SemanticDisclosureScope: Send {
 	async fn unit(&mut self, _id: Uuid, _thread: Uuid) -> Result<Option<String>> {
-		Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(crate::Error::Forbidden)
 	}
 	fn scoped(&self) -> bool;
 	async fn deployment_administrator_visible(&mut self, thread: Uuid) -> Result<bool>;

@@ -183,9 +183,7 @@ pub(crate) async fn readable(
 		.fetch_optional(&mut **access.tx)
 		.await?
 	}
-	.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-	))?;
+	.ok_or(Error::Forbidden)?;
 	let run = raw.inspect();
 	let thread = if run.is_local(node) {
 		access.thread(run.thread_id).await?
@@ -212,9 +210,7 @@ pub(crate) async fn readable(
 			.await?
 		};
 		if tenant.as_deref() != Some(&access.identity.tenant) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-			));
+			return Err(Error::Forbidden);
 		}
 		access.resource(
 			"thread",
@@ -237,9 +233,7 @@ pub(crate) async fn get(f: Federation, actor: Actor, id: Uuid) -> Result<RunMana
 	// A Deployment Administrator's stop has its own content-free route handlers
 	// (`safety_stop`); it never reaches the Subject diagnostics below.
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-		));
+		return Err(Error::Forbidden);
 	};
 	let mut access = Access::begin(&f.store, &identity).await?;
 	let result = async {
@@ -255,9 +249,7 @@ pub(crate) async fn get(f: Federation, actor: Actor, id: Uuid) -> Result<RunMana
 			false
 		};
 		if !may_control && !may_decline {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-			));
+			return Err(Error::Forbidden);
 		}
 		// Offered only to someone who may decline it, decided without writing a denial.
 		let offered = run.declinable_call.take();
@@ -294,9 +286,7 @@ pub(crate) async fn control(
 		ManagementAction::Cancel => RunControlAction::Cancel,
 	};
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-		));
+		return Err(Error::Forbidden);
 	};
 	use crate::apps::execution::models::subnode_journal::batch;
 	let result: RunManagement = batch::retry!(async {

@@ -45,9 +45,7 @@ pub(super) async fn collect(
 		..Default::default()
 	};
 	if run.is_local(store.deployment.as_str()) {
-		let tenant = scope.tenant_name().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?;
 		let mut tx = store.pool.begin(scope).await?;
 		evidence.publishes.extend(
 			drives::jobs::publication_attempts(&mut *tx, tenant.as_str(), run.task_id).await?,
@@ -68,12 +66,9 @@ pub(super) async fn collect(
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
 	if !named.is_empty() {
-		let mut access =
-			access_for_run(store, &run.metadata(), false)
-				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+		let mut access = access_for_run(store, &run.metadata(), false)
+			.await?
+			.ok_or(Error::Forbidden)?;
 		let result = async {
 			let evidence_runs = command_runs(store, &mut access, run).await?;
 			for (index, span) in named.into_iter().enumerate() {
@@ -88,9 +83,7 @@ pub(super) async fn collect(
 	}
 	if !attachments.is_empty() && evidence.veto().is_none() {
 		evidence.attachments = authority
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(Error::Forbidden)?
 			.goal_attachments(store, run, attachments)
 			.await?;
 	}
@@ -108,13 +101,9 @@ pub(crate) async fn item_record(
 	run: &Run,
 	commands: &[Option<&str>],
 ) -> Result<(Evidence, CommandPositions)> {
-	let tenant = scope.tenant_name().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let tenant = scope.tenant_name().ok_or(Error::Forbidden)?;
 	if tenant.as_str() != access.identity.tenant {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	access.tx.try_native_mut()?;
 
@@ -139,9 +128,7 @@ pub(crate) async fn item_record(
 		)
 		.await?
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let runs = BTreeMap::from([(run.id, run.thread_id)]);
 		let mut operations = BTreeMap::new();
@@ -208,19 +195,13 @@ async fn drive_destination_readable(
 		)
 		.fetch_optional(&mut **access.tx)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 		let node: String = row.try_get("node")?;
 		let closed: bool = row.try_get("closed")?;
 		let node = NodeName::parse(&node)?;
 		let resource = match access.node_resource(&node).await {
 			Ok(resource) => resource,
-			Err(Error::NotFound(_) | Error::Forbidden(_)) => {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			Err(Error::NotFound(_)) => return Err(Error::Forbidden),
 			Err(error) => return Err(error),
 		};
 		let administrator = access.decide(&resource, NODE_ADMINISTER).await?;
@@ -240,9 +221,7 @@ async fn drive_destination_readable(
 		destination
 	};
 	if !authority.reads(closed, check_path) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }
@@ -367,17 +346,13 @@ async fn collect_run_published_files(
 	for row in rows {
 		let entry_id: Uuid = row.try_get("id")?;
 		if !drives::repository::source_visible(access, entry_id).await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let path: String = row.try_get("path")?;
 		let size: i64 = row.try_get("size")?;
 		let digest: String = row.try_get("digest")?;
 		let added_in_version: i64 = row.try_get("added_in_version")?;
-		let bytes = u64::try_from(size).map_err(|_| {
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-		})?;
+		let bytes = u64::try_from(size).map_err(|_| Error::Forbidden)?;
 		files.push(PublishedFile {
 			path,
 			bytes,
@@ -525,9 +500,7 @@ async fn collect_run_attachments(
 		)
 		.await?
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		checked_thread = true;
 	}
@@ -566,9 +539,7 @@ async fn collect_run_attachments(
 			)
 			.fetch_optional(&mut **access.tx)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 			let entry = AttachmentRow::from_row(&row)?;
 			if let Some(msg_id) = entry.message_id {
 				if msg_id != completion.message_id
@@ -579,16 +550,12 @@ async fn collect_run_attachments(
 					)
 					.await?
 				{
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				checked_thread = true;
 			} else {
 				if entry.planned_completion != Some(completion.message_id) {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				if !checked_thread {
 					let thread = access.thread(run.thread_id).await?;
@@ -603,9 +570,7 @@ async fn collect_run_attachments(
 
 	let mut attachments = Vec::with_capacity(collected.len());
 	for entry in collected {
-		let bytes = u64::try_from(entry.size_bytes).map_err(|_| {
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-		})?;
+		let bytes = u64::try_from(entry.size_bytes).map_err(|_| Error::Forbidden)?;
 		if let Some(object_id) = entry.object_id {
 			let verified: Option<(String, i64)> = crate::database::native::query_as(
 				&Query::select()
@@ -619,14 +584,10 @@ async fn collect_run_attachments(
 			.fetch_optional(&mut **access.tx)
 			.await?;
 			if verified != Some((entry.sha256, entry.size_bytes)) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 		} else if !entry.has_content {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		attachments.push(Attachment {
 			name: entry.filename,
@@ -654,9 +615,7 @@ async fn ensure_operation_output_object(
 	match stored_area {
 		Some(None) => Ok(()),
 		Some(Some(found)) if found == area_id => Ok(()),
-		_ => Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)),
+		_ => Err(Error::Forbidden),
 	}
 }
 

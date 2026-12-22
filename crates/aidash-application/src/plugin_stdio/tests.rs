@@ -354,9 +354,7 @@ impl StdioPluginHost for Host {
 	}
 	async fn admit_call(&self) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		match self.refusal.lock().unwrap().clone() {
 			Some(code) => Err(Error::Refused(code)),
@@ -380,9 +378,7 @@ impl StdioPluginHost for Host {
 	}
 	async fn save_data(&self, _: &StdioPod, _: &PluginName, files: Vec<PluginFile>) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		*self.saves.lock().unwrap() += 1;
 		*self.saved.lock().unwrap() = Some(files);
@@ -955,7 +951,7 @@ async fn a_principal_refused_tool_invoke_cannot_make_a_stdio_call() {
 		.await;
 
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden(_))), "{result:?}");
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 	assert!(!pod.methods().contains(&"tools/call".to_owned()));
 }
 

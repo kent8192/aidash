@@ -86,23 +86,13 @@ pub async fn authorize_sources(
 			Some(REMOTE_HOME) => {}
 			Some("reference") => references.push(serde_json::from_value(source["id"].clone())?),
 			Some("received_scope") => {
-				let owner = source["owner"].as_str().ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
-				let agent = source["agent"].as_str().ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				let owner = source["owner"].as_str().ok_or(Error::Forbidden)?;
+				let agent = source["agent"].as_str().ok_or(Error::Forbidden)?;
 				if !received_scope_matches(scope.subjects(), owner, agent) {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 			}
-			_ => {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			_ => return Err(Error::Forbidden),
 		}
 	}
 	// One query: an Area can hold a whole Reference set, and this runs on every file tool call.
@@ -121,9 +111,7 @@ pub async fn for_run(scope: &mut dyn SessionScope, run: &RunMetadata) -> Result<
 		|| area.thread_id != run.thread_id
 		|| area.home_node != run.home_node
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(area)
 }

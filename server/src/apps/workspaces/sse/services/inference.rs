@@ -241,17 +241,11 @@ impl Service {
 		// A subject reads within its own Tenant. Inference Progress is Tenant
 		// content: an administrator reads none (#484).
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		let tenancy = identity.tenancy()?;
 		let target = match f.store.inference_run(&tenancy, run).await {
-			Err(Error::NotFound(_)) => {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			Err(Error::NotFound(_)) => return Err(Error::Forbidden),
 			target => target?,
 		};
 		// Register before validation and the initial read; marker events wake it.
@@ -276,9 +270,7 @@ impl Service {
 		let cursor = {
 			let _visibility = VisibilityEpoch::begin_for(&context.base.f.store, "sse").await?;
 			if !context.visible_on_open().await? {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			match cursor {
 				Some(cursor) if cursor >= 0 => cursor,

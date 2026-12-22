@@ -37,9 +37,7 @@ pub async fn assemble(
 			if query.tenant.as_ref().is_some_and(|t| t != &tenant)
 				|| query.subject.as_ref().is_some_and(|s| s != &subject)
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			Some(PermissionInput {
 				tenant,
@@ -47,11 +45,7 @@ pub async fn assemble(
 				thread_id: query.thread_id,
 			})
 		}
-		Principal::DeploymentAdministrator => {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
-		}
+		Principal::DeploymentAdministrator => return Err(Error::Forbidden),
 	};
 	let context = if let Some(input) = context_input {
 		Some(sources.permission_context(&reference, input).await?)

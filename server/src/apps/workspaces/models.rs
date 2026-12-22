@@ -27,6 +27,8 @@ pub use threads::Thread;
 
 pub mod states;
 
+mod scratch_space_heartbeats;
+pub use scratch_space_heartbeats::ScratchSpaceHeartbeat;
 mod scratch_spaces;
 pub use scratch_spaces::{ScratchSpace, ScratchSpaceMember, ScratchSpaceSettings};
 

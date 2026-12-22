@@ -52,9 +52,7 @@ pub(crate) struct Scope {
 }
 impl Scope {
 	fn access(&mut self) -> crate::Result<&mut Access> {
-		self.lease.access().ok_or(NativeError::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		self.lease.access().ok_or(NativeError::Forbidden)
 	}
 }
 #[async_trait]
@@ -220,9 +218,7 @@ impl SemanticSearchScope for Scope {
 		// have committed. Hold it again, as the description lease did, and
 		// refuse the answer if the grant is gone or revoked.
 		let access = self.access()?;
-		let grant = access.read_grant.ok_or(NativeError::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
-		))?;
+		let grant = access.read_grant.ok_or(NativeError::Forbidden)?;
 		let revoked = crate::database::native::query_scalar::<bool>(
 			&Query::select()
 				.column(Alias::new("revoked"))
@@ -234,10 +230,7 @@ impl SemanticSearchScope for Scope {
 		.scalar_optional(&mut **access.tx)
 		.await?;
 		if revoked != Some(false) {
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)
-			.into());
+			return Err(NativeError::Forbidden.into());
 		}
 		Ok(())
 	}

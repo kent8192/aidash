@@ -4,7 +4,9 @@ use crate::{
 	RunMetadata,
 	identity::execution::ExecutionPrincipal,
 	registry::{EntityRef, Search},
+	run_state::WaitResolverSummary,
 	semantic::Failure,
+	topology::team::deadlock::ProgressOwner,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -61,12 +63,14 @@ pub enum RemoteExecutionControl {
 	Pause,
 	Resume,
 	Cancel,
-	ResumeGoal {
-		message_id: Uuid,
-	},
+	/// The Home authorized the Run's failed attempt to go on (#1621). The
+	/// executing Node judges its own record again with what the Home alone
+	/// knows: which calls a person answered for, and whether the Goal changed.
 	ResumeSettlement {
 		settlement_id: Uuid,
 		operation_id: Uuid,
+		acknowledged: std::collections::BTreeSet<Uuid>,
+		goal_rewritten: bool,
 	},
 	Recompact {
 		pause_id: Uuid,
@@ -76,10 +80,9 @@ impl RemoteExecutionControl {
 	pub fn action(&self) -> crate::RunControlAction {
 		match self {
 			Self::Pause => crate::RunControlAction::Pause,
-			Self::Resume
-			| Self::ResumeGoal { .. }
-			| Self::ResumeSettlement { .. }
-			| Self::Recompact { .. } => crate::RunControlAction::Resume,
+			Self::Resume | Self::ResumeSettlement { .. } | Self::Recompact { .. } => {
+				crate::RunControlAction::Resume
+			}
 			Self::Cancel => crate::RunControlAction::Cancel,
 		}
 	}
@@ -197,6 +200,9 @@ pub struct Admission {
 	pub task_id: Uuid,
 	pub expires_at: DateTime<Utc>,
 }
+/// What the Home is told in place of a remote Run's own wait text.
+pub const REMOTE_WAIT_SENTENCE: &str = "Remote execution requires attention.";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Activation {
 	pub grant_id: Uuid,
@@ -204,7 +210,13 @@ pub struct Activation {
 	pub run_id: Uuid,
 	pub phase: RemoteExecutionPhase,
 	pub control: RemoteExecutionControlState,
-	pub error: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_resolver: Option<WaitResolverSummary>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intervention: Option<crate::intervention::Summary>,
+	/// The remote Run's causes, redacted with [`REMOTE_WAIT_SENTENCE`] (#1848).
+	#[serde(default)]
+	pub causes: crate::run_state::RunCauses,
 	#[serde(flatten, with = "semantic_failure")]
 	#[schemars(with = "semantic_failure::Wire")]
 	pub semantic_reason: Option<Failure>,
@@ -221,7 +233,61 @@ pub struct Activation {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub declinable_call: Option<crate::run_state::DeclinableCall>,
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RemoteActivity {
+	Runnable,
+	Suspended(WaitResolverSummary),
+	/// A peer reported a stop without identifying its owner: an older peer,
+	/// or a continuation the peer could not read. This is no evidence that
+	/// the owner is absent, so polling continues.
+	SuspendedLegacyPeer,
+	Terminal {
+		phase: RemoteExecutionPhase,
+	},
+}
+
 impl Activation {
+	pub fn activity(&self) -> RemoteActivity {
+		use RemoteExecutionControlState as Control;
+		use RemoteExecutionPhase as Phase;
+		match (self.phase, self.control, &self.wait_resolver) {
+			(phase @ (Phase::Completed | Phase::Failed | Phase::Cancelled), _, _) => {
+				RemoteActivity::Terminal { phase }
+			}
+			// Cancellation delivery supersedes the continuation except during Card settlement.
+			(_, Control::Cancelled, resolver)
+				if !matches!(resolver, Some(WaitResolverSummary::CardSettle)) =>
+			{
+				RemoteActivity::Runnable
+			}
+			(_, _, Some(summary)) => RemoteActivity::Suspended(summary.clone()),
+			(_, Control::Paused, None) | (Phase::Waiting, _, None) => {
+				RemoteActivity::SuspendedLegacyPeer
+			}
+			_ => RemoteActivity::Runnable,
+		}
+	}
+
+	pub fn progress_owner(&self) -> ProgressOwner {
+		match self.activity() {
+			RemoteActivity::Terminal { .. } => ProgressOwner::Terminal,
+			RemoteActivity::Runnable => ProgressOwner::Runnable,
+			RemoteActivity::SuspendedLegacyPeer => ProgressOwner::RemoteUnconfirmed,
+			// Only the protected Intervention itself is a human stop. A Tenant
+			// Deletion or Card settlement retains the Intervention but owns the Run.
+			RemoteActivity::Suspended(WaitResolverSummary::Intervention { intervention })
+				if self.control == RemoteExecutionControlState::Paused
+					&& self.intervention.as_ref().is_some_and(|summary| {
+						summary.kind == intervention && summary.protection.protects(false)
+					}) =>
+			{
+				ProgressOwner::HumanProtectedStop
+			}
+			RemoteActivity::Suspended(summary) => ProgressOwner::Resolver(summary),
+		}
+	}
+
 	/// Whether the remote Run can still continue: neither cancelled nor finished.
 	/// A semantic cause stays reportable afterwards, but no recovery applies.
 	pub fn recoverable(&self) -> bool {

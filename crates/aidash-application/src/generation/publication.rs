@@ -45,13 +45,9 @@ pub async fn publish(
 	scope.save_authority(job).await?;
 	scope.register(&entry).await?;
 	let actor = if spec.approval_required {
-		let approver = scope.approver(job).await?.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let approver = scope.approver(job).await?.ok_or(Error::Forbidden)?;
 		if !scope.may_approve(&approver, &entry).await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		approver
 	} else {
@@ -88,9 +84,7 @@ pub async fn require_live(
 				&& job.agent_version == agent.version
 				&& !reusable_by(&job, task, scope.root_subject()))
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 	}
 	Ok(())

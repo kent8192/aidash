@@ -1,23 +1,17 @@
-"""Tests for loopback OAuth callback delivery in runner/acp/account_sign_in.py."""
+"""Exercise loopback OAuth delivery in the ACP image helper."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import importlib.util
-import io
 import json
-from pathlib import Path
+import os
+import subprocess
 import threading
+from acp_test_binary import acp_binary
 import pytest
 
-MODULE_PATH = Path(__file__).resolve().parent / 'acp' / 'account_sign_in.py'
-SPEC = importlib.util.spec_from_file_location('account_sign_in', MODULE_PATH)
-account_sign_in = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(account_sign_in)
 
-
-def run_delivery(tmp_path, monkeypatch, port, *, callback_host='127.0.0.1', path='/auth/callback'):
+def run_delivery(tmp_path, port, *, callback_host='127.0.0.1', path='/auth/callback'):
     state_dir = tmp_path / 'acp-sign-in'
     state_dir.mkdir(exist_ok=True)
     challenge_file = state_dir / 'challenge.json'
-    delivered_marker = state_dir / 'delivered'
     challenge = {
         'flow': 'loopback_redirect',
         'harness': 'codex',
@@ -28,15 +22,14 @@ def run_delivery(tmp_path, monkeypatch, port, *, callback_host='127.0.0.1', path
         'state': 'ok-state',
     }
     challenge_file.write_text(json.dumps(challenge), encoding='utf-8')
-    monkeypatch.setattr(account_sign_in, 'STATE_DIR', state_dir)
-    monkeypatch.setattr(account_sign_in, 'CHALLENGE_FILE', challenge_file)
-    monkeypatch.setattr(account_sign_in, 'DELIVERED_MARKER', delivered_marker)
     callback_url = f'http://{callback_host}:{port}{path}?code=auth-code&state=ok-state'
-    monkeypatch.setattr(account_sign_in.sys, 'stdin', io.StringIO(json.dumps({'callback_url': callback_url})))
-    stdout = io.StringIO()
-    monkeypatch.setattr(account_sign_in.sys, 'stdout', stdout)
-    account_sign_in.deliver_callback_command()
-    assert stdout.getvalue() == '{"delivered": true}\n'
+    challenge_file.chmod(0o600)
+    result = subprocess.run([acp_binary(), 'account-sign-in', '--deliver-callback'],
+                            env={**os.environ, 'TMPDIR': str(tmp_path)},
+                            input=json.dumps({'callback_url': callback_url}).encode(),
+                            capture_output=True, check=True, timeout=15)
+    assert json.loads(result.stdout) == {'delivered': True}
+    assert result.stderr == b''
 
 
 def start_loopback_server(handler_cls):
@@ -46,7 +39,7 @@ def start_loopback_server(handler_cls):
     return server, thread
 
 
-def test_codex_loopback_redirect_follows_to_success(tmp_path, monkeypatch):
+def test_codex_loopback_redirect_follows_to_success(tmp_path):
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -68,7 +61,7 @@ def test_codex_loopback_redirect_follows_to_success(tmp_path, monkeypatch):
 
     server, thread = start_loopback_server(Handler)
     try:
-        run_delivery(tmp_path, monkeypatch, server.server_port)
+        run_delivery(tmp_path, server.server_port)
     finally:
         server.shutdown()
         server.server_close()
@@ -81,7 +74,7 @@ def test_codex_loopback_redirect_follows_to_success(tmp_path, monkeypatch):
     assert all(host == f'127.0.0.1:{server.server_port}' for _, host in seen)
 
 
-def test_relative_loopback_redirect_is_followed(tmp_path, monkeypatch):
+def test_relative_loopback_redirect_is_followed(tmp_path):
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -100,7 +93,7 @@ def test_relative_loopback_redirect_is_followed(tmp_path, monkeypatch):
 
     server, thread = start_loopback_server(Handler)
     try:
-        run_delivery(tmp_path, monkeypatch, server.server_port)
+        run_delivery(tmp_path, server.server_port)
     finally:
         server.shutdown()
         server.server_close()
@@ -118,7 +111,7 @@ def test_relative_loopback_redirect_is_followed(tmp_path, monkeypatch):
         lambda port: f'http://user@127.0.0.1:{port}/success',
     ],
 )
-def test_non_loopback_or_disallowed_redirects_are_not_followed(tmp_path, monkeypatch, location_fn):
+def test_non_loopback_or_disallowed_redirects_are_not_followed(tmp_path, location_fn):
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -133,7 +126,7 @@ def test_non_loopback_or_disallowed_redirects_are_not_followed(tmp_path, monkeyp
 
     server, thread = start_loopback_server(Handler)
     try:
-        run_delivery(tmp_path, monkeypatch, server.server_port)
+        run_delivery(tmp_path, server.server_port)
     finally:
         server.shutdown()
         server.server_close()

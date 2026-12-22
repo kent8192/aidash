@@ -20,7 +20,10 @@ use aidash_application::{
 	},
 	recovery::{AuthorityFailure, DependencyWait, ExecutionFailure},
 };
-use aidash_domain::{Run, RunControl, RunMetadata, Task, TaskStatus};
+use aidash_domain::{
+	Run, RunControl, RunMetadata, Task, TaskStatus,
+	settlement::{BoundaryFailure, ContextFailureCode, PlacementFailureCode},
+};
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -122,7 +125,9 @@ impl Step {
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
 			.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
-			.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
+			.and_where(crate::apps::execution::models::RunLease::live(
+				"task_executions",
+			))
 			.and_where(Expr::col("control").eq("ACTIVE"))
 			.and_where(Expr::exists(open).not())
 			.lock(reinhardt::query::LockType::NoKeyUpdate)
@@ -363,23 +368,8 @@ impl WorkerStep for Step {
 		} else {
 			result
 		};
-		if result.is_ok() && !self.offloaded.is_empty() {
-			let queue = std::sync::Arc::new(
-				crate::apps::knowledge::repositories::engine_jobs::offloads::OffloadQueue {
-					store: self.federation.store.clone(),
-				},
-			);
-			// The extraction runs detached after the commit; the step does not wait for it.
-			drop(
-				crate::apps::knowledge::repositories::engine_jobs::offloads::schedule(
-					queue,
-					self.run.id,
-					std::mem::take(&mut self.offloaded),
-				),
-			);
-		} else {
-			self.offloaded.clear();
-		}
+		// Closing Extraction reads the retained Journal after the terminal commit.
+		self.offloaded.clear();
 		result
 	}
 	async fn defer_placement(&mut self, token: Uuid, space: Uuid) -> Result<()> {
@@ -511,7 +501,7 @@ impl FailureScope for Failure {
 				&self.record.metadata,
 				self.token,
 				&failure.reason(),
-				"execution.authorization_blocked",
+				failure.pause(),
 				failure.refusal(),
 			)
 			.await
@@ -623,10 +613,15 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		},
 		// The harness owns bounded compact-and-retry; an overflow that escapes
 		// it has exhausted recovery and must pause rather than transport-retry.
+		NativeError::BrokerRequestBodyTooLarge => ExecutionFailure::Inference {
+			transport: false,
+			status: Some(413),
+			message: error.to_string(),
+		},
 		NativeError::ContextOverflow => ExecutionFailure::Context(
 			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted,
 		),
-		NativeError::Forbidden(_)
+		NativeError::Forbidden | NativeError::ForbiddenBecause(_)
 		| NativeError::ScratchAccessDenied(_)
 		| NativeError::Unauthorized
 		| NativeError::CredentialForbidden(_) => {
@@ -648,6 +643,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::SweepBusy(_)
 		| NativeError::TransactionPending
 		| NativeError::StaleInference
+		// The harness stops on Settling; the Card Writer ends the Run.
+		| NativeError::Settling
 		| NativeError::PolicyBusy { .. } => ExecutionFailure::Deferred,
 		NativeError::ToolRetry {
 			message,
@@ -673,7 +670,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			retry_after: throttle.retry_after,
 			message: error.to_string(),
 		},
-		NativeError::ProviderRejected { status, .. } => ExecutionFailure::Inference {
+		NativeError::ProviderRejected { status, .. }
+		| NativeError::ProviderInputTooLarge { status, .. } => ExecutionFailure::Inference {
 			transport: false,
 			status: Some(*status),
 			message: error.to_string(),
@@ -689,6 +687,15 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			status: None,
 			message: error.to_string(),
 		},
+		// Typed at their source, so a settlement never reads them back from text.
+		NativeError::StaleTaskPodRead => ExecutionFailure::Boundary {
+			failure: BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration),
+			message: error.to_string(),
+		},
+		NativeError::RecipientInputLimit(_) => ExecutionFailure::Boundary {
+			failure: BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit),
+			message: error.to_string(),
+		},
 		// Every remaining variant is a caller, authority or configuration error
 		// that retrying the step would not fix. They are listed so a new variant
 		// cannot silently become an environment Outage.
@@ -696,6 +703,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::Connection(_)
 		| NativeError::Invalid(_)
 		| NativeError::InvalidDocument(_)
+		| NativeError::JournalExpired
 		| NativeError::ScratchSettings(_)
 		| NativeError::Conflict(_)
 		| NativeError::ApprovalDecided { .. }
@@ -725,6 +733,13 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::Io(_) => {
 			if error.is_transient_database() {
 				ExecutionFailure::DatabaseUnavailable
+			} else if match error {
+				NativeError::Database(sqlx::Error::Database(_)) => true,
+				NativeError::Framework(framework) => framework.database_error().is_some(),
+				_ => false,
+			} {
+				// Waiting cannot fix it; it ends the Run as a database error (#1848).
+				ExecutionFailure::Database(error.to_string())
 			} else {
 				ExecutionFailure::Other(error.to_string())
 			}

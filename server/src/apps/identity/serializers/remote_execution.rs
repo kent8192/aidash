@@ -9,7 +9,13 @@ pub struct RemoteExecutionActivation {
 	pub run_id: Uuid,
 	pub phase: RemoteExecutionPhase,
 	pub control: RemoteExecutionControlState,
-	pub error: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_resolver: Option<aidash_domain::run_state::WaitResolverSummary>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intervention: Option<aidash_domain::intervention::Summary>,
+	/// The remote Run's causes as its Node redacted them (#1848).
+	#[serde(default)]
+	pub causes: aidash_domain::run_state::RunCauses,
 	#[serde(default)]
 	pub semantic_reason: Option<crate::semantic::remote::Failure>,
 	/// Typed context-recovery pause reason of the remote Run.
@@ -115,7 +121,9 @@ impl From<aidash_domain::federation::execution::admission::Activation>
 			run_id: row.run_id,
 			phase: row.phase,
 			control: row.control,
-			error: row.error,
+			wait_resolver: row.wait_resolver,
+			intervention: row.intervention,
+			causes: row.causes,
 			semantic_reason: row.semantic_reason,
 			context_reason: row.context_reason,
 			summary_exhaustion: row.summary_exhaustion,

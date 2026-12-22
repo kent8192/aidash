@@ -60,9 +60,8 @@ fn run(value: u128, visible: bool) -> RawRun {
 			ledger_worker_ready: false,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: Utc::now(),
 		},
 		context: serde_json::to_value(Context::default()).unwrap(),
@@ -114,9 +113,7 @@ impl crate::ports::authorization::visibility::RowOutcome for Scope {
 impl ThreadListingScope for Scope {
 	async fn visible(&mut self, _: &str) -> Result<Vec<Uuid>> {
 		if self.listing_fails {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		Ok(vec![id(1)])
 	}
@@ -216,9 +213,7 @@ impl ThreadStateScope for Scope {
 	}
 	async fn decide(&mut self, resource: &Resource, _: &str) -> Result<bool> {
 		if self.policy_fails {
-			Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(crate::Error::Forbidden)
 		} else {
 			Ok(resource.attributes["hidden"] != json!(true))
 		}
@@ -289,7 +284,7 @@ async fn policy_failure_does_not_return_partial_state() {
 	};
 	assert!(matches!(
 		state(&mut scope, None, None).await,
-		Err(crate::Error::Forbidden(_))
+		Err(crate::Error::Forbidden)
 	));
 }
 
@@ -324,7 +319,7 @@ async fn standalone_task_page_preserves_cursor_and_stops_on_authority_failure() 
 	};
 	assert!(matches!(
 		task_page(&mut denied, 400).await,
-		Err(crate::Error::Forbidden(_))
+		Err(crate::Error::Forbidden)
 	));
 	assert!(!denied.listing_called);
 }

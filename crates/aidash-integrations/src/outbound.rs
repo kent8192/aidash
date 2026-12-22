@@ -21,13 +21,9 @@ impl OutboundTransport for OutboundHttp {
 				.as_array()
 				.is_some_and(|a| a.contains(&json!(origin)))
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
-			let host = parsed.host_str().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let host = parsed.host_str().ok_or(Error::Forbidden)?;
 			let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, 443))
 				.await
 				.map_err(|error| Error::Port(Box::new(error)))?
@@ -36,9 +32,7 @@ impl OutboundTransport for OutboundHttp {
 				|| addresses.len() > 32
 				|| addresses.iter().any(|a| !public_ip(a.ip()))
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let client = reqwest::Client::builder()
 				.no_proxy()

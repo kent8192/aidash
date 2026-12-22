@@ -181,7 +181,8 @@ async fn inventory(store: &Store, cut: DateTime<Utc>) -> Result<Vec<BankState>> 
 fn retired(error: &Error) -> bool {
 	matches!(
 		error,
-		Error::Forbidden(_)
+		Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::Unauthorized
 			| Error::NotFound(_)
 			| Error::TenantDeleted
@@ -244,9 +245,7 @@ async fn objects(
 		let page = store.list(prefix, next.as_deref()).await?;
 		for object in page.objects {
 			if !object.name.starts_with(prefix) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			names.push(object);
 		}
@@ -299,9 +298,7 @@ async fn transfer(
 		prefix(store.deployment.as_str()),
 		path.file_name()
 			.and_then(|name| name.to_str())
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified
-			))?
+			.ok_or(Error::Forbidden)?
 	);
 	let generation = remote.create(&name, &bytes).await?;
 	let saved = remote
@@ -312,10 +309,7 @@ async fn transfer(
 		return Err(Error::SemanticUnavailable);
 	}
 	std::fs::remove_file(path)?;
-	File::open(path.parent().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?)?
-	.sync_all()?;
+	File::open(path.parent().ok_or(Error::Forbidden)?)?.sync_all()?;
 	Ok(())
 }
 /// Continue after a failed bank; a successful receipt accounts for the entire cut.
@@ -591,9 +585,7 @@ pub async fn reconcile_all(
 			repository::lock_thread(&mut lease, bank.bank.thread, true).await?;
 			let id = repository::bank_id(&mut lease, &bank.bank, false)
 				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			let current =
 				selected(&mut lease, &bank.bank, policy.retention.max_unit_records).await?;
 			for unit in &current {
@@ -667,16 +659,12 @@ pub async fn resume(
 	report: &HomeReport,
 ) -> Result<()> {
 	if report.format != 1 || report.home != store.deployment {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let recovery = active_external(store, directory).await?;
 	let ledger = recovery.load()?;
 	if ledger.epoch != report.epoch {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if recovery.reconstructed()? && recovery.publication_head()?.recovering {
 		let current = reconcile_all(store, directory, remote).await?;

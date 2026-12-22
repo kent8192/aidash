@@ -11,9 +11,7 @@ pub async fn read<S: SnapshotScope + ?Sized>(
 	scope.select_read_grant(grant);
 	let snapshot = scope.thread_snapshot(thread).await?;
 	if !scope.snapshot_grant_live(grant).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(snapshot)
 }

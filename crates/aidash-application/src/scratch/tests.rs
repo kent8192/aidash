@@ -38,27 +38,21 @@ impl ScratchScope for Memory {
 		if self.person == "alice" {
 			Ok(())
 		} else {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		}
 	}
 
 	async fn require_node_use(&mut self, _: &NodeName, person: &str) -> Result<()> {
 		self.node_people.push(person.to_owned());
 		if self.deny_node {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
 	}
 	async fn require_create(&mut self, _: &NodeName) -> Result<()> {
 		if self.deny_create {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -77,9 +71,7 @@ impl ScratchScope for Memory {
 		if (self.deny_references && !settings.external_services.is_empty())
 			|| settings.external_services.iter().any(|id| id != "approved")
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -97,9 +89,7 @@ impl ScratchScope for Memory {
 			.iter()
 			.any(|member| member != "alice" && member != "bob")
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -216,18 +206,18 @@ async fn membership_and_policy_bound_settings_control_mutations() {
 	scope.deny_node = true;
 	assert!(matches!(
 		read(&mut scope, id, now).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	scope.deny_node = false;
 	scope.person = "bob".into();
 	assert!(matches!(
 		read(&mut scope, id, now).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	scope.person = "alice".into();
 	assert!(matches!(
 		add_member(&mut scope, id, now, "outsider").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	add_member(&mut scope, id, now, "bob").await.unwrap();
 	scope.person = "bob".into();
@@ -252,7 +242,7 @@ async fn membership_and_policy_bound_settings_control_mutations() {
 	settings.external_services.insert("unapproved".into());
 	assert!(matches!(
 		update_settings(&mut scope, id, now, 1, settings).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		scope.spaces[&id].settings.external_services,
@@ -263,7 +253,7 @@ async fn membership_and_policy_bound_settings_control_mutations() {
 	scope.person = "bob".into();
 	assert!(matches!(
 		read(&mut scope, id, now).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	scope.person = "alice".into();
 	clear(&mut scope, id, now).await.unwrap();
@@ -287,11 +277,11 @@ async fn only_the_named_space_creator_can_clear_or_delete() {
 	let later = now + Duration::days(15);
 	assert!(matches!(
 		clear(&mut scope, id, later).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(matches!(
 		delete(&mut scope, id, later).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	scope.person = "alice".into();
 	clear(&mut scope, id, later).await.unwrap();
@@ -348,13 +338,13 @@ async fn run_requires_starter_authority_and_receiving_node() {
 	scope.binding = Some((id, "mallory".into()));
 	assert!(matches!(
 		scratch_space_for_run(&mut scope, &run, now).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	scope.binding = Some((id, "alice".into()));
 	run.node = NodeName::derived("remote");
 	assert!(matches!(
 		scratch_space_for_run(&mut scope, &run, now).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	run.node = space.node;
 	assert_eq!(
@@ -397,7 +387,7 @@ async fn removing_a_conversation_starter_revokes_their_runs() {
 		.unwrap();
 	assert!(matches!(
 		scratch_space_for_run(&mut scope, &run, now).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 
@@ -451,11 +441,11 @@ async fn threads_reuse_the_node_default_and_may_choose_a_named_space() {
 	}
 	assert!(matches!(
 		select_for_thread(&mut scope, &named.node, Some(named.id), now).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(matches!(
 		clear(&mut scope, default.id, now).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	scope.person = "alice".into();
 	assert_eq!(
@@ -466,13 +456,13 @@ async fn threads_reuse_the_node_default_and_may_choose_a_named_space() {
 	);
 	assert!(matches!(
 		select_for_thread(&mut scope, &NodeName::derived("other"), Some(named.id), now).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	clear(&mut scope, default.id, now).await.unwrap();
 	assert_eq!(scope.cleared, [default.id]);
 	assert!(matches!(
 		delete(&mut scope, default.id, now).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 
@@ -487,7 +477,7 @@ async fn agents_cannot_create_a_space_as_the_owner() {
 	space.creator = scope.person.clone();
 	assert!(matches!(
 		create(&mut scope, &space).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(scope.spaces.is_empty());
 }
@@ -526,7 +516,7 @@ async fn members_can_use_services_already_shared_with_the_space() {
 	expanded.external_services.insert("another-service".into());
 	assert!(matches!(
 		update_settings(&mut scope, space.id, now, 1, expanded).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 

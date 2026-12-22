@@ -65,9 +65,7 @@ pub(crate) async fn register_stdio(access: &mut Access, run: Uuid, space: &str) 
 	.execute(&mut **access.tx)
 	.await?;
 	if written.rows_affected() == 0 {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }

@@ -80,30 +80,11 @@ impl Adapter<'_> {
 		if definition.goal.is_none() {
 			return Ok(());
 		}
-		let tenant = tenant(self.access);
-		let pinned: Option<EntityRef> = if let Some(agent) = &definition.agent {
-			let entry = crate::apps::identity::services::catalog::entry(
-				self.access,
-				agent,
-				"agent.execute",
-			)
-			.await?;
-			serde_json::from_value(entry.config["model"].clone())?
-		} else {
-			None
-		};
-		let working = definition
-			.task_model
-			.as_ref()
-			.map(|selection| &selection.model)
-			.or(pinned.as_ref());
-		crate::apps::identity::repositories::goal_judge::validate_window(
-			&mut **self.access.tx,
-			&tenant,
-			definition.goal.as_deref(),
-			working,
-		)
-		.await
+		if let Some(agent) = &definition.agent {
+			crate::apps::identity::services::catalog::entry(self.access, agent, "agent.execute")
+				.await?;
+		}
+		aidash_domain::goal::validate_goal(definition.goal.as_deref()).map_err(Into::into)
 	}
 
 	/// A Duty's named Scratch Space must be one its Requester may pick for a
@@ -217,7 +198,9 @@ impl DutyScope for Adapter<'_> {
 	async fn sees_thread(&mut self, thread: Uuid) -> aidash_application::Result<bool> {
 		let resource = match self.access.thread(thread).await {
 			Ok(resource) => resource,
-			Err(Error::NotFound(_) | Error::Forbidden(_)) => return Ok(false),
+			Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				return Ok(false);
+			}
 			Err(error) => return Err(error.into()),
 		};
 		Ok(self.access.decide(&resource, "thread.read").await?)
@@ -466,9 +449,8 @@ impl DutyScope for Adapter<'_> {
 			// Explain why the replacement cannot open, as before the default
 			// space replaced the deleted Thread's own one (#991, ADR 0145).
 			Err(
-				error @ (aidash_application::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				)
+				error @ (aidash_application::Error::Forbidden
+				| aidash_application::Error::ForbiddenBecause(_)
 				| aidash_application::Error::NotFound(_)),
 			) => {
 				let space = crate::apps::workspaces::repositories::scratch::read(
@@ -486,7 +468,7 @@ impl DutyScope for Adapter<'_> {
 						"the Duty's new Thread opens in the Node's default Scratch Space, which you \
 						 cannot use"
 					}
-					Some(_) if matches!(error, aidash_application::Error::Forbidden(_)) => {
+					Some(_) if error.is_forbidden() => {
 						"the Node's default Scratch Space cannot be used with the current Node access \
 						 or execution policy"
 					}
@@ -706,9 +688,7 @@ async fn one(
 /// Runs one person's operation in one transaction.
 pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-		));
+		return Err(Error::Forbidden);
 	};
 	if let Operation::RunNow(id) = op {
 		return run_now(f, &identity, id).await;
@@ -1370,13 +1350,7 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 		let result: Result<()> = async {
 			let tenant: String = row.try_get("tenant")?;
 			let route: NodeHandoff = serde_json::from_value(row.try_get("node_handoff")?)?;
-			let target = route
-				.path
-				.last()
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-				))?
-				.to_string();
+			let target = route.path.last().ok_or(Error::Forbidden)?.to_string();
 			let selection: Option<aidash_domain::TaskModel> = row
 				.try_get::<Option<Value>>("task_model")?
 				.map(serde_json::from_value)
@@ -1395,9 +1369,7 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 			}
 			let access = crate::authorization::execution::proof_for_run(&f.store, &run.metadata())
 				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			let identity = access.identity.clone();
 			access.finish(Ok(())).await?;
 			let repository = crate::apps::identity::repositories::home_execution::Repository {
@@ -1520,7 +1492,8 @@ fn refusal_code(message: &str) -> bool {
 /// claim rolls back and the next pass tries the same tick again.
 fn classify(error: &Error) -> Option<Miss> {
 	match error {
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::PolicyDenied)
+		Error::Forbidden
+		| Error::ForbiddenBecause(_)
 		| Error::AccountSuspended { .. }
 		| Error::NotFound(_)
 		| Error::Invalid(_)
@@ -1553,7 +1526,8 @@ pub(super) fn requester_refused(error: &Error) -> bool {
 		error,
 		Error::Unauthorized
 			| Error::CredentialUnauthorized(_)
-			| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::PolicyDenied)
+			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::CredentialForbidden(_)
 			| Error::AccountSuspended { .. }
 	)
@@ -1668,9 +1642,7 @@ async fn fire(
 					format!("the Requester may no longer {action} in this Thread"),
 					TickStatus::Failed,
 				));
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-				));
+				return Err(Error::Forbidden);
 			}
 		}
 		// Only a refusal stops the Duty; any other error, such as a
@@ -1682,7 +1654,7 @@ async fn fire(
 		.await
 		{
 			Ok(()) => {}
-			Err(error @ (Error::NotFound(_) | Error::Forbidden(_))) => {
+			Err(error @ (Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_))) => {
 				stopping = Some((
 					Halt::ThreadDeleted,
 					"the Duty's Thread was deleted".into(),
@@ -1725,7 +1697,7 @@ async fn fire(
 		}
 		match crate::authorization::catalog::entry(lease.access_mut(), target, action).await {
 			Ok(_) => {}
-			Err(error @ (Error::NotFound(_) | Error::Forbidden(_))) => {
+			Err(error @ (Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_))) => {
 				stopping = Some((
 					Halt::AgentVersionUnusable,
 					format!(
@@ -2262,10 +2234,7 @@ mod tests {
 
 	#[rstest]
 	#[case(Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into()), true)]
-	#[case(
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-		true
-	)]
+	#[case(Error::Forbidden, true)]
 	#[case(Error::AccountSuspended { epoch: 1 }, true)]
 	#[case(Error::NotFound("agent".into()), true)]
 	#[case(Error::Refused("Subnode has ended".into()), true)]

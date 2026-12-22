@@ -4,7 +4,10 @@ use super::{final_completion::running, *};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::deliverable::Completion;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+	collections::BTreeMap,
+	sync::{Arc, Mutex},
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// How the stub Runner answers.
@@ -579,6 +582,68 @@ async fn a_task_that_ends_stowed_folds_its_saved_copy(#[future] database: Databa
 		Some(&expected)
 	);
 	assert!(calls.lock().unwrap().is_empty());
+}
+
+/// Three Tasks Fold X, then Y, then X again at one path. Every Layer knows on which
+/// of them its Space Base rests, although the last one brings the first version of
+/// the Space Base back. Only a file it still has from there is unchanged.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_layer_knows_the_fold_behind_the_file_it_left_alone(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (url, _calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	let thread = rig
+		.store
+		.task(&rig.scope, rig.task)
+		.await
+		.unwrap()
+		.thread_id;
+	let mut later = Vec::new();
+	for _ in 0..3 {
+		later.push(running(&rig.store, &rig.scope, thread, None).await.id);
+	}
+	let digest = |content: &[u8]| -> String {
+		Digest::from_bytes(sha2::Sha256::digest(content).into()).to_string()
+	};
+	let mut rests_on = Vec::new();
+	for (content, next) in [b"x", b"y", b"x"].into_iter().zip(later) {
+		let placed = rig.place().await;
+		rig.run(&placed).await;
+		rests_on.push(rig.layer().await.space_ancestor_seq);
+		rig.stow(&[("work/shared/notes.txt", content.as_slice())])
+			.await;
+		rig.complete().await;
+		rig.task = next;
+	}
+	rig.place().await;
+	rests_on.push(rig.layer().await.space_ancestor_seq);
+	assert_eq!(rests_on[0], None);
+	assert!(
+		rests_on.is_sorted_by(|before, after| before < after),
+		"{rests_on:?}"
+	);
+
+	let (x, y) = (digest(b"x"), digest(b"y"));
+	for (path, content, kept) in [
+		("shared/notes.txt", &x, true),
+		("shared/notes.txt", &y, false),
+		("shared/copy.txt", &x, false),
+	] {
+		let found = unchanged(
+			&rig.store,
+			"acme",
+			rig.task,
+			BTreeMap::from([(path, content.as_str())]),
+		)
+		.await
+		.unwrap();
+		assert_eq!(
+			found.base_of(path).map(|base| (base.space_id, base.seq)),
+			rests_on[3].filter(|_| kept).map(|seq| (rig.space, seq)),
+			"{path} {content}"
+		);
+	}
 }
 
 /// A Layer whose Pod never started is Stowed without a copy: no Stint wrote

@@ -114,9 +114,7 @@ pub async fn exchange_source(
 		|| status.source_issuer != info.source_issuer
 		|| status.source_subject != info.source_subject
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(SourceLogin {
 		identity_id: info.source_identity_id,

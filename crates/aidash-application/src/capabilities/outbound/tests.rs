@@ -113,9 +113,7 @@ impl OutboundRepository for Repository {
 			state.pause("monitor_begin_temporary")?;
 		}
 		if state.failure == "begin" || (state.failure == "begin_after_fetch" && state.fetched) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		state.scopes += 1;
 		Ok(Box::new(Scope {
@@ -205,9 +203,7 @@ impl OutboundScope for Scope {
 			|| ((state.failure == "publish_authorize" || state.failure == "monitor_authorize")
 				&& state.fetched)
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(AuthorizedRun {
 			id: Uuid::from_u128(4),
@@ -407,10 +403,7 @@ async fn publication_failures_roll_back_and_leave_the_attempt_retryable_for_unce
 #[tokio::test]
 async fn authority_is_checked_again_after_fetch_before_any_output_is_saved(repository: Repository) {
 	repository.0.lock().unwrap().failure = "publish_authorize";
-	assert!(matches!(
-		execute(&repository).await,
-		Err(Error::Forbidden(_))
-	));
+	assert!(matches!(execute(&repository).await, Err(Error::Forbidden)));
 	let state = repository.0.lock().unwrap();
 	assert!(state.fetched);
 	assert!(!state.calls.contains(&"put".into()));

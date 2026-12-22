@@ -16,8 +16,54 @@ use aidash_domain::{
 	policy::Resource,
 	registry::{EntityRef, Entry, Search},
 };
+use aidash_domain::{
+	federation::execution::settlement::SettlementVersion,
+	settlement::{SettlementOutcome, SettlementRecord, TerminalTargetState, TerminalTransition},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+fn settlement_version(value: &Value) -> Result<SettlementVersion> {
+	value
+		.as_u64()
+		.and_then(|version| SettlementVersion::try_from(version).ok())
+		.ok_or_else(|| Error::Invalid("Unsupported completion settlement version".into()))
+}
+
+/// The settlement the executing Node froze, which its version has to carry and
+/// no other may. The Home still compares it with the attempt it knows.
+fn frozen_settlement(
+	data: &Value,
+	version: SettlementVersion,
+	task: Uuid,
+	run: Uuid,
+) -> Result<Option<SettlementRecord>> {
+	match (version, data.get("settlement")) {
+		(SettlementVersion::HomeOnly, None) => return Ok(None),
+		(SettlementVersion::HomeOnly, Some(_)) => {
+			return Err(Error::Invalid(
+				"This settlement version carries no settlement record".into(),
+			));
+		}
+		(SettlementVersion::Frozen, _) => {}
+	}
+	let record: SettlementRecord = serde_json::from_value(data["settlement"].clone())
+		.map_err(|_| Error::Invalid("Invalid v3 completion settlement record".into()))?;
+	let SettlementOutcome::RunAttempt {
+		task_id, run_id, ..
+	} = record.outcome()
+	else {
+		return Err(Error::Invalid(
+			"v3 completion settlement must be a RunAttempt".into(),
+		));
+	};
+	if *task_id != task || *run_id != run {
+		return Err(Error::Invalid(
+			"v3 completion settlement target mismatch".into(),
+		));
+	}
+	Ok(Some(record))
+}
 pub async fn execute(
 	scope: &mut dyn RemoteCommandEffects,
 	input: Command<'_>,
@@ -44,13 +90,9 @@ pub async fn execute(
 		let bound = scope
 			.binding(input.grant_id)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		if bound.admission_id != input.admission_id {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let task = scope.task(bound.task_id).await?;
 		let attributes = scope.task_resource(&task).await?.attributes;
@@ -103,9 +145,7 @@ pub async fn execute(
 			)
 			.await?;
 		if !scope.live(input.grant_id).await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		return Ok(result);
 	}
@@ -134,17 +174,13 @@ pub async fn execute(
 	};
 	let result = match input.operation {
 		"mcp.connection_call" | "mcp.connection_list" => {
-			let call = connection_call.as_ref().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let call = connection_call.as_ref().ok_or(Error::Forbidden)?;
 			let list = input.operation == aidash_domain::identity::commands::connections::LIST;
 			scope
 				.apply(
 					context(),
 					Effect::Connection {
-						owner: connection_owner.as_ref().ok_or(Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						))?,
+						owner: connection_owner.as_ref().ok_or(Error::Forbidden)?,
 						call,
 						list,
 					},
@@ -239,9 +275,7 @@ pub async fn execute(
 				|| aidash_domain::capabilities::approvals::check_outbound_prompt(&request.prompt)
 					.is_err()
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			json!(request)
 		}
@@ -270,9 +304,7 @@ pub async fn execute(
 			if !child_eligible(&task, &child, &owner)
 				|| !scope.created_by_grant(input.grant_id, child.id).await?
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			scope
 				.apply(
@@ -290,6 +322,28 @@ pub async fn execute(
 			only_fields(data, &["run_id"])?;
 			scope.memory_deletion_notices(input.grant_id).await?
 		}
+		"memory_start_l0" => {
+			only_fields(data, &["run_id", "share_intended"])?;
+			let share_intended = data
+				.get("share_intended")
+				.and_then(Value::as_bool)
+				.unwrap_or(false);
+			scope
+				.memory_start_l0(input.grant_id, share_intended)
+				.await?
+		}
+		"memory_hydrate_l0" => {
+			only_fields(data, &["run_id", "documents"])?;
+			let documents: Vec<aidash_domain::memory::l0::DeliveredDocument> =
+				serde_json::from_value(data["documents"].clone())?;
+			scope.memory_hydrate_l0(input.grant_id, &documents).await?
+		}
+		op if aidash_domain::tool::preinstalled::MEMORY_LOOKUP.contains(&op) => {
+			only_fields(data, &["run_id", "input"])?;
+			scope
+				.memory_lookup(input.grant_id, op, data["input"].clone())
+				.await?
+		}
 		"memory_recall" | "memory_reflect" => {
 			only_fields(data, &["run_id", "key", "query"])?;
 			let query: aidash_domain::memory::RecallQuery =
@@ -301,6 +355,23 @@ pub async fn execute(
 					field(data, "key")?,
 					&query,
 					input.operation == "memory_reflect",
+				)
+				.await?
+		}
+		"memory_amend" => {
+			only_fields(data, &["run_id", "key", "edit"])?;
+			let edit: aidash_domain::memory::edit::Amend =
+				serde_json::from_value(data["edit"].clone())?;
+			edit.validate()?;
+			if edit.scope != aidash_domain::memory::edit::Target::Personal {
+				return Err(Error::Forbidden);
+			}
+			scope
+				.memory_amend(
+					input.grant_id,
+					input.admission_id,
+					field(data, "key")?,
+					&edit,
 				)
 				.await?
 		}
@@ -383,18 +454,14 @@ pub async fn execute(
 		"thread_children" => {
 			let parent: Uuid = serde_json::from_value(data["parent_id"].clone())?;
 			if parent != task.id {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			scope.children(task.thread_id, parent).await?
 		}
 		"claim" => {
 			scope.require(&task_resource, "task.execute").await?;
 			if data["entry"] != json!(agent) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			scope
 				.apply(
@@ -420,6 +487,13 @@ pub async fn execute(
 				{
 					Some(aidash_domain::capabilities::sessions::QUEUE_LIMIT)
 				}
+				Some(value)
+					if input.operation == "run_message_terminal_transition"
+						&& next == TaskStatus::Failed
+						&& value == aidash_domain::goal::TaskOutcome::CouldNot.as_str() =>
+				{
+					Some(aidash_domain::goal::TaskOutcome::CouldNot.as_str())
+				}
 				Some(_) => return Err(Error::Invalid("invalid remote failure reason".into())),
 			};
 			let through = if input.operation == "run_message_terminal_transition" {
@@ -431,6 +505,20 @@ pub async fn execute(
 			} else {
 				None
 			};
+			let version = match data.get("settlement_version") {
+				None => SettlementVersion::HomeOnly,
+				Some(value) => settlement_version(value)?,
+			};
+			let settlement = frozen_settlement(data, version, task.id, input.admission_id)?;
+			if let Some(record) = &settlement
+				&& !matches!(
+					TerminalTransition::from_settlement(record.clone())?.next_state(),
+					TerminalTargetState::RunAndTask { task_status, .. } if task_status == next
+				) {
+				return Err(Error::Invalid(
+					"The settlement does not end the Task that way".into(),
+				));
+			}
 			scope
 				.apply(
 					context(),
@@ -439,6 +527,7 @@ pub async fn execute(
 						next,
 						through,
 						reason,
+						settlement: settlement.as_ref(),
 					},
 				)
 				.await?
@@ -452,9 +541,7 @@ pub async fn execute(
 				|| child.created_by != owner
 				|| !scope.created_by_grant(input.grant_id, child.id).await?
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let resource = scope.task_resource(&child).await?;
 			scope.require(&resource, "task.delegate").await?;
@@ -486,12 +573,7 @@ pub async fn execute(
 				.value
 		}
 		"run_message_complete" => {
-			let settlement_version = data["settlement_version"].as_u64();
-			if !matches!(settlement_version, Some(2 | 3)) {
-				return Err(Error::Invalid(
-					"Unsupported completion settlement version".into(),
-				));
-			}
+			let version = settlement_version(&data["settlement_version"])?;
 			scope.require(&task_resource, "task.complete").await?;
 			let completion: aidash_domain::deliverable::Completion =
 				serde_json::from_value(data["completion"].clone())?;
@@ -506,27 +588,7 @@ pub async fn execute(
 					"Invalid completion settlement identity".into(),
 				));
 			}
-			if settlement_version == Some(3) {
-				let record: aidash_domain::settlement::SettlementRecord =
-					serde_json::from_value(data["settlement"].clone()).map_err(|_| {
-						Error::Invalid("Invalid v3 completion settlement record".into())
-					})?;
-				let aidash_domain::settlement::SettlementOutcome::RunAttempt {
-					task_id: settled_task,
-					run_id: settled_run,
-					..
-				} = record.outcome()
-				else {
-					return Err(Error::Invalid(
-						"v3 completion settlement must be a RunAttempt".into(),
-					));
-				};
-				if *settled_task != task.id || *settled_run != input.admission_id {
-					return Err(Error::Invalid(
-						"v3 completion settlement target mismatch".into(),
-					));
-				}
-			}
+			let settlement = frozen_settlement(data, version, task.id, input.admission_id)?;
 			let abandon = abandon_list(data)?;
 			require_abandonment(scope, &task, &abandon).await?;
 			let result = scope
@@ -536,6 +598,7 @@ pub async fn execute(
 						completion: &completion,
 						through,
 						abandon: &abandon,
+						settlement: settlement.as_ref(),
 					},
 				)
 				.await?;
@@ -558,16 +621,12 @@ pub async fn execute(
 			scope.require(&resource, "task.create").await?;
 			let new: NewTask = serde_json::from_value(data["task"].clone())?;
 			if new.parent_id != Some(task.id) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			for id in &new.dependencies {
 				let dependency = scope.task(*id).await?;
 				if dependency.thread_id != task.thread_id {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 			}
 			let result = scope
@@ -580,17 +639,13 @@ pub async fn execute(
 			let id: Uuid = serde_json::from_value(data["task_id"].clone())?;
 			let child = scope.task(id).await?;
 			if !child_eligible(&task, &child, &owner) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let created = scope.created_by_grant(input.grant_id, child.id).await?;
 			// Another Node is reached through [`onward`] and a Remote Grant of the
 			// Home's own, never inside this lease.
 			if !created || field(data, "node_id")? != scope.local_node() {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let agent: EntityRef = serde_json::from_value(data["agent"].clone())?;
 			scope
@@ -620,7 +675,9 @@ pub async fn execute(
 			track(scope, &result, input.grant_id, task.thread_id, "message").await?;
 			json!({"sent":true})
 		}
-		"run_message_delivery_capability" => json!({"protocol":2}),
+		"run_message_delivery_capability" => {
+			json!({"protocol":2,"settlement_version":SettlementVersion::Frozen})
+		}
 		"run_message_reserve" | "run_message_commit" | "run_message_delivery" => {
 			let run = scope.resource(
 				"run",
@@ -677,9 +734,7 @@ pub async fn execute(
 		"event" => {
 			let (kind, detail) =
 				audit_event(data, input.admission_id).map_err(|error| match error {
-					AuditError::Unbound => {
-						Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-					}
+					AuditError::Unbound => Error::Forbidden,
 					AuditError::Invalid(error) => error.into(),
 				})?;
 			scope.apply(context(), Effect::Event {kind, data:json!({"task_id":task.id,"grant_id":input.grant_id,"remote_run_id":input.admission_id,"detail":detail})}).await?;
@@ -707,9 +762,7 @@ pub async fn execute(
 			.await?;
 	}
 	if !scope.live(input.grant_id).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(result)
 }
@@ -807,15 +860,11 @@ pub async fn onward(
 	let id: Uuid = serde_json::from_value(data["task_id"].clone())?;
 	let child = scope.task(id).await?;
 	if !child_eligible(&task, &child, &owner) || !scope.created_by_grant(grant, child.id).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let agent: EntityRef = serde_json::from_value(data["agent"].clone())?;
 	if !scope.live(grant).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(OnwardStep::HandOn(Onward {
 		task_model: delegated_model(data, &child)?,
@@ -873,16 +922,12 @@ pub async fn hand_on<R: HandOnRepository>(
 	onward: Onward,
 ) -> Result<Value> {
 	if chain.len() < 2 || chain.first().map(String::as_str) != Some(root) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut scope = repository.begin(&chain).await?;
 	let checked = async {
 		if !scope.live(grant).await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let child = scope.task_read(onward.child).await?;
 		let resource = scope.task_resource(&child).await?;
@@ -978,9 +1023,7 @@ async fn require_abandonment(
 	for id in ids {
 		let child = scope.task(*id).await?;
 		if child.thread_id != parent.thread_id || child.parent_id != Some(parent.id) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let resource = scope.task_resource(&child).await?;
 		scope.require(&resource, "task.abandon").await?;

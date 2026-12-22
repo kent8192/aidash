@@ -75,17 +75,12 @@ async fn apply(
 		}
 		aidash_domain::identity::catalog::validate_revision(selection.expected_catalog_revision)?;
 		selection.restriction.validate()?;
-		let install =
-			scope
-				.installation(&selection.installation)
-				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+		let install = scope
+			.installation(&selection.installation)
+			.await?
+			.ok_or(Error::Forbidden)?;
 		if install.tenant != input.tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if install.active_revision != Some(selection.revision)
 			|| install.activation_revision != selection.expected_activation_revision

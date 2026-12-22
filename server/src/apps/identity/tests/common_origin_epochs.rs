@@ -28,9 +28,7 @@ impl Authority for Online {
 		session: Uuid,
 	) -> aidash_application::Result<()> {
 		if identity != self.current.lock().unwrap().identity_id || session != self.session {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		self.validate_origin(identity).await
 	}
@@ -39,9 +37,7 @@ impl Authority for Online {
 			return Err(aidash_application::Error::IdentityStatusUnavailable);
 		}
 		if identity != self.current.lock().unwrap().identity_id {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -55,9 +51,7 @@ impl Authority for Online {
 	) -> aidash_application::Result<()> {
 		self.validate_origin(origin.identity_id).await?;
 		if *origin != *self.current.lock().unwrap() {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -138,7 +132,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 				"agent_id",
 				"agent_version",
 				"control",
-				"error",
+				"causes",
 			]
 			.map(Alias::new),
 		)
@@ -154,7 +148,9 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 			"agent".into(),
 			"1.0.0".into(),
 			"PAUSED".into(),
-			"identity status unavailable".into(),
+			reinhardt::query::IntoValue::into_value(serde_json::json!({
+				"current_wait": {"kind": "identity_status", "detail": "identity status unavailable"}
+			})),
 		])
 		.to_string(PostgresQueryBuilder);
 	crate::database::native::query(&insert)
@@ -237,7 +233,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 			aidash_application::ports::accounts::Recheck::Online
 		)
 		.await,
-		Err(crate::Error::Forbidden(_))
+		Err(crate::Error::Forbidden)
 	));
 	let mut identity = SubjectIdentity {
 		http_session: None,
@@ -247,7 +243,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	};
 	assert!(matches!(
 		DashboardExecutionOrigin::renew_manual(&mut *tx, run, &identity, Some(&policy)).await,
-		Err(crate::Error::Forbidden(_))
+		Err(crate::Error::Forbidden)
 	));
 	identity.http_session = Some(crate::authorization::identity::HttpSession {
 		recheck: aidash_application::ports::accounts::Recheck::Online,
@@ -260,7 +256,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	});
 	assert!(matches!(
 		DashboardExecutionOrigin::renew_manual(&mut *tx, run, &identity, Some(&policy)).await,
-		Err(crate::Error::Forbidden(_))
+		Err(crate::Error::Forbidden)
 	));
 	identity.http_session.as_mut().unwrap().identity_id = source;
 	DashboardExecutionOrigin::renew_manual(&mut *tx, run, &identity, Some(&policy))
@@ -283,7 +279,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 			aidash_application::ports::accounts::Recheck::Online
 		)
 		.await,
-		Err(crate::Error::Forbidden(_))
+		Err(crate::Error::Forbidden)
 	));
 	tx.commit().await.unwrap();
 	let saved = database
@@ -310,12 +306,27 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	let update = Query::update()
 		.table(Alias::new("task_executions"))
 		.value(Alias::new("control"), "ACTIVE")
-		.value(Alias::new("error"), None::<String>)
+		.value(Alias::new("causes"), serde_json::json!({}))
 		.value(Alias::new("lease_owner"), worker)
-		.value(Alias::new("lease_until"), now + Duration::minutes(5))
 		.and_where(Expr::col("id").eq(Expr::value(run)))
 		.to_string(PostgresQueryBuilder);
 	crate::database::native::query(&update)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let lease = Query::insert()
+		.into_table(Alias::new("run_leases"))
+		.columns(["run_id", "tenant", "owner", "until"].map(Alias::new))
+		.from_subquery(
+			Query::select()
+				.columns(["id", "tenant", "lease_owner"].map(Alias::new))
+				.expr(Expr::value(now + Duration::minutes(5)))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query(&lease)
 		.execute(&mut *tx)
 		.await
 		.unwrap();
@@ -343,7 +354,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 					"agent_version",
 					"phase",
 					"control",
-					"error",
+					"causes",
 				]
 				.map(Alias::new),
 			)
@@ -360,7 +371,13 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 				"1.0.0".into(),
 				phase.into(),
 				control.into(),
-				reinhardt::query::IntoValue::into_value(error),
+				reinhardt::query::IntoValue::into_value(
+					serde_json::to_value(aidash_domain::run_state::RunCauses {
+						current_wait: error.map(aidash_domain::run_state::CurrentWait::paused),
+						..Default::default()
+					})
+					.unwrap(),
+				),
 			])
 			.to_string(PostgresQueryBuilder);
 		crate::database::native::query(&insert)
@@ -411,7 +428,11 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	.await
 	.unwrap();
 	for id in [run, outage] {
-		assert!(!Run::resume_identity_pause(&pool, &scope, id).await.unwrap());
+		assert!(
+			!Run::resume_identity_pause(&pool, &scope, id, "aidash://fixture")
+				.await
+				.unwrap()
+		);
 	}
 	let rows = pool
 		.atomic(&all_tenants, async |tx| {
@@ -425,7 +446,9 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	for id in [run, outage] {
 		let row = rows.iter().find(|row| row.id == id).unwrap();
 		assert_eq!(row.control, RunControl::Paused);
-		assert_eq!(row.error.as_deref(), Some("external identity disabled"));
+		let wait = row.causes.0["current_wait"].clone();
+		assert_eq!(wait["kind"], "person");
+		assert_eq!(wait["detail"], "external identity disabled");
 		assert_eq!(row.revision, 1);
 	}
 	assert_eq!(
@@ -438,11 +461,11 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		crate::apps::execution::services::states::RunPhase::Completed
 	);
 	assert_eq!(completed.control, RunControl::Active);
-	assert_eq!(completed.error, None);
+	assert_eq!(completed.causes.0["current_wait"], serde_json::Value::Null);
 	assert_eq!(completed.revision, 0);
 	let cancelled = rows.iter().find(|row| row.id == cancelled).unwrap();
 	assert_eq!(cancelled.control, RunControl::Cancelled);
-	assert_eq!(cancelled.error.as_deref(), Some("cancelled"));
+	assert_eq!(cancelled.causes.0["current_wait"]["detail"], "cancelled");
 	assert_eq!(cancelled.revision, 0);
 	let restored = database
 		.fixture(async |tx| DashboardIdentity::find(tx, source).await)

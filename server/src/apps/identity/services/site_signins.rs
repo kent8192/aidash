@@ -30,14 +30,10 @@ impl SiteSignins {
 	/// The caller as a person of the Tenant, like a person's own connections.
 	async fn person(&self, actor: &Actor, tenant: &str) -> Result<(String, NativeAccess)> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let access = NativeAccess::begin(&self.runtime.store, identity).await?;
 		if access
@@ -47,11 +43,7 @@ impl SiteSignins {
 			.get(&identity.subject)
 			.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
 		{
-			return access
-				.finish(Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				)))
-				.await;
+			return access.finish(Err(Error::Forbidden)).await;
 		}
 		Ok((identity.subject.clone(), access))
 	}
@@ -59,14 +51,10 @@ impl SiteSignins {
 	/// person's connections covers deleting their sign-ins (ADR 0164).
 	async fn administrator(&self, actor: &Actor, tenant: &str) -> Result<NativeAccess> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let mut access = NativeAccess::begin(&self.runtime.store, identity).await?;
 		let resource = access.resource("connection", "site-signins", serde_json::json!({}));
@@ -77,11 +65,7 @@ impl SiteSignins {
 			)
 			.await?
 		{
-			return access
-				.finish(Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				)))
-				.await;
+			return access.finish(Err(Error::Forbidden)).await;
 		}
 		Ok(access)
 	}

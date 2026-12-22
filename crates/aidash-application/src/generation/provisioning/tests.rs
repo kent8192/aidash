@@ -48,9 +48,7 @@ impl Failure {
 	fn error(self) -> Error {
 		match self {
 			Self::Unauthorized => Error::Unauthorized,
-			Self::Forbidden => {
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			}
+			Self::Forbidden => Error::Forbidden,
 			Self::Invalid => Error::Invalid("rejected".into()),
 			Self::Conflict => Error::Conflict("rejected".into()),
 			Self::DomainInvalid => aidash_domain::Error::Invalid("rejected".into()).into(),

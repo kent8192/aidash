@@ -36,9 +36,8 @@ fn metadata() -> RunMetadata {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	}
 }
@@ -92,9 +91,7 @@ impl FailureScope for Scope {
 	async fn admit(&mut self) -> Result<()> {
 		self.calls.push("admit");
 		if self.denied {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -229,10 +226,7 @@ fn refusal() -> AuthorityRefusal {
 }
 
 #[rstest]
-#[case(
-	Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-	unnamed_failure()
-)]
+#[case(Error::Forbidden, unnamed_failure())]
 #[case(Error::Unauthorized, unnamed_failure())]
 #[case(
 	Error::IdentityStatusUnavailable,

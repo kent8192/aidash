@@ -38,14 +38,10 @@ impl TenantAdministrations {
 		input: super::super::serializers::execution_settings::ConfiguratorThread,
 	) -> Result<aidash_domain::threads::ThreadOpened> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		if identity.tenant != tenant || origin.and_then(|o| o.mapping_id).is_none() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		super::interaction::conducted(
 			&self.runtime,
@@ -57,6 +53,8 @@ impl TenantAdministrations {
 				task_model: input.task_model,
 				playbooks: super::interaction::StartPlaybooks::Configurator,
 				scratch_space_id: None,
+				correction: None,
+				share_intended: false,
 			},
 		)
 		.await
@@ -120,15 +118,11 @@ impl TenantAdministrations {
 	) -> Result<Arc<TenantAdministrator>> {
 		aidash_domain::policy::identifier(tenant)?;
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		let (identity_id, mapping) = super::configurator::mapping(&identity, origin.as_ref())?;
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		// Persist a removed Tenant Binding's disablement before any lease.
 		identity.check_binding(&self.runtime.store.pool).await?;
@@ -147,7 +141,7 @@ impl TenantAdministrations {
 		administrator: &TenantAdministrator,
 		result: Result<T>,
 	) -> Result<T> {
-		if matches!(result, Err(Error::Forbidden(_))) {
+		if matches!(result, Err(Error::Forbidden | Error::ForbiddenBecause(_))) {
 			administrator
 				.record_denial(&self.runtime.store.pool)
 				.await?;

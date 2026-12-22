@@ -55,11 +55,7 @@ impl RealToolTransport for RealTools {
 		let client = match self.origins.destination(&rule.endpoint)? {
 			Destination::Permitted => &self.permitted,
 			Destination::PublicOnly => &self.public,
-			Destination::Forbidden => {
-				return Err(aidash_application::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			Destination::Forbidden => return Err(aidash_application::Error::Forbidden),
 		};
 		let brokered = matches!(secret, Some(CallSecret::Brokered { .. }));
 		let request = if let Some(CallSecret::Brokered { source, rest, .. }) = secret {

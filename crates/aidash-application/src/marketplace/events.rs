@@ -15,25 +15,21 @@ pub async fn visible(scope: &mut dyn EventScope, event: &Event, node: &str) -> R
 	let result = async {
 		if let Some(id) = event.data["installation"].as_str() {
 			if event.data["tenant"].as_str() != Some(scope.tenant()) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			installations::view(scope, id, event.data["revision"].as_i64(), node).await?;
 		} else if let Some(key) = event.data["key"].as_str() {
 			let version = distribution::load(scope, key, "marketplace.read").await?;
 			distribution::readable(scope, &version, node).await?;
 		} else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
 	.await;
 	match result {
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden(_)) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -98,16 +94,14 @@ async fn entries(
 			let entry = scope.catalog(&reference(&entry), "registry.read").await?;
 			installations::check_pinned(scope, &entry).await?;
 			if !single && !installations::active(scope, &entry).await? {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			Ok(entry)
 		}
 		.await;
 		match checked {
 			Ok(entry) => output.push(entry),
-			Err(Error::Forbidden(_)) if !single => {}
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) if !single => {}
 			Err(error) => return Err(error),
 		}
 	}
@@ -140,9 +134,7 @@ pub async fn frame(
 	}
 	let payload = recipient_event(event.clone()).cloud_event(node).to_string();
 	if payload.len() > 65_536 {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(Some(payload))
 }

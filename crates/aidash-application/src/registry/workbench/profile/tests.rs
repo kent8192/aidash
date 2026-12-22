@@ -144,9 +144,7 @@ impl ProfileRepository for Repository {
 		assert_eq!(tenant, "tenant");
 		self.state.lock().unwrap().calls.push("administered");
 		if !self.authorized {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(vec![profile("allowed", true, json!([rule()]))])
 	}
@@ -154,9 +152,7 @@ impl ProfileRepository for Repository {
 		assert_eq!((tenant, id), ("tenant", "profile"));
 		self.state.lock().unwrap().calls.push("authorize");
 		if !self.authorized {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -177,9 +173,7 @@ impl ProfileRepository for Repository {
 		s.calls.push("save");
 		// The repository decides `workbench.test_profile.update` with the write.
 		if !self.authorized {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if input.expected_revision != self.revision {
 			return Err(Error::Conflict("test profile changed".into()));
@@ -233,9 +227,7 @@ impl ProfileDraftScope for Scope<'_> {
 		if self.0.authorized {
 			Ok(())
 		} else {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		}
 	}
 	async fn commit(self: Box<Self>) -> Result<()> {
@@ -283,11 +275,11 @@ async fn a_deployment_administrator_reads_and_writes_no_test_profile() {
 			}
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(matches!(
 		administered(&r, "tenant".into(), None).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(matches!(
 		put(
@@ -298,7 +290,7 @@ async fn a_deployment_administrator_reads_and_writes_no_test_profile() {
 			input()
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(r.state.lock().unwrap().calls.is_empty());
 }
@@ -335,7 +327,7 @@ async fn a_subject_writes_no_other_tenants_profile_and_reads_nothing_first() {
 	let config = Configuration::new();
 	assert!(matches!(
 		put(&r, &config, "tenant".into(), "profile".into(), input()).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(r.state.lock().unwrap().calls.is_empty());
 	assert!(config.reads.lock().unwrap().is_empty());

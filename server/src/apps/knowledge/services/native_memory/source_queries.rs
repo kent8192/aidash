@@ -58,21 +58,24 @@ async fn run_source_query_once(
 	mode: SourceQueryMode,
 ) -> Result<serde_json::Value> {
 	if !run.is_local(store.deployment.as_str()) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let binding = bindings::for_run(store, lease, run)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	if binding.provider.id != memory_defaults::MEMORY_ID
 		|| binding.provider.version != memory_defaults::VERSION
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
+	}
+	if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
+		&mut **lease.tx(),
+		&binding.bank.tenant,
+		run.context.binding_snapshot.as_deref(),
+	)
+	.await?
+	{
+		return Err(Error::Forbidden);
 	}
 	let policy = policy(lease, &binding.bank.tenant, &binding.provider).await?;
 	query.validate(&policy.bounds, mode == SourceQueryMode::Semantic)?;
@@ -82,13 +85,9 @@ async fn run_source_query_once(
 
 	let origin = NodeAddress::parse(&binding.bank.home)?;
 	let target = query.node.as_ref().unwrap_or(&origin.node);
-	let access = lease.access().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let access = lease.access().ok_or(Error::Forbidden)?;
 	if access.identity.tenant != binding.bank.tenant {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	access.use_node(target.clone()).await?;
 	let home = store.deployment.node(target.clone()).to_string();
@@ -112,7 +111,12 @@ async fn run_source_query_once(
 		.await;
 		match result {
 			Ok(()) => readable.push(bank),
-			Err(Error::Forbidden(_) | Error::NotFound(_) | Error::Conflict(_)) => {}
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::NotFound(_)
+				| Error::Conflict(_),
+			) => {}
 			Err(error) => return Err(error),
 		}
 	}
@@ -181,7 +185,8 @@ async fn run_source_query_once(
 				Err(Error::SemanticUnavailable | Error::RemoteSemantic(_)) if semantic => {
 					unavailable = true;
 				}
-				Err(Error::Forbidden(_) | Error::Conflict(_)) if bank != &binding.bank => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_))
+					if bank != &binding.bank => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -229,7 +234,8 @@ async fn run_source_query_once(
 				Err(Error::SemanticUnavailable | Error::RemoteSemantic(_)) if semantic => {
 					unavailable = true;
 				}
-				Err(Error::Forbidden(_) | Error::Conflict(_)) if bank != &binding.bank => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_))
+					if bank != &binding.bank => {}
 				Err(error) => return Err(error),
 			}
 		}

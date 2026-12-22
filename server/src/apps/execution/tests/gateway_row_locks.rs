@@ -246,6 +246,41 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		)
 		.and_where(Expr::value(false))
 		.to_string(PostgresQueryBuilder);
+	// Same admitted Node, two placement generations. Both processes
+	// must derive the same cache key without exposing Directory columns.
+	let mut seed = aidash_server::database::scope::begin_fixture_deployment(&owner)
+		.await
+		.unwrap();
+	for statement in [
+		Query::insert()
+			.into_table("tenants")
+			.columns(["name", "created_at", "created_by_kind"])
+			.values_panic([
+				"cachetenant",
+				"2026-12-16T00:00:00Z",
+				"deployment_administrator",
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("node_names")
+			.columns(["name", "tenant", "created_at"])
+			.values_panic(["cachenode", "cachetenant", "2026-12-16T00:00:00Z"])
+			.to_string(PostgresQueryBuilder),
+	] {
+		seed.execute(statement.as_str()).await.unwrap();
+	}
+	seed.commit().await.unwrap();
+	let placement = Query::select()
+		.expr(Expr::cust(
+			"public.aidash_cache_placement('cachetenant', 'cachenode')",
+		))
+		.to_string(PostgresQueryBuilder);
+	let reserve = Query::select()
+		.expr(Expr::cust(
+			"public.aidash_lock_event_keys('cachetenant', 'cachenode', NULL)",
+		))
+		.to_string(PostgresQueryBuilder);
+	let mut previous = None;
 	for upgrade in [false, true] {
 		if upgrade {
 			owner.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON tenants, node_names, cell_directory_cells, cell_node_copies, cell_home_revisions, deployment_administrator_tokens TO aidash_dml; GRANT SELECT ON tenants TO aidash_preview").await.unwrap();
@@ -264,6 +299,38 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 				.await
 				.unwrap();
 		}
+		if upgrade {
+			let advance = Query::update()
+				.table("node_names")
+				.value("cell_generation", 1_i64)
+				.and_where(Expr::col("name").eq("cachenode"))
+				.to_string(PostgresQueryBuilder);
+			owner.execute(advance.as_str()).await.unwrap();
+		}
+		let mut worker = aidash_server::database::scope::begin_fixture_deployment(&own_worker)
+			.await
+			.unwrap();
+		worker.execute(reserve.as_str()).await.unwrap();
+		let key: String = sqlx::query_scalar(&placement)
+			.fetch_one(&mut *worker)
+			.await
+			.unwrap();
+		assert_ne!(previous.as_ref(), Some(&key));
+		let mut api = aidash_server::database::scope::begin_fixture_deployment(&server)
+			.await
+			.unwrap();
+		assert_eq!(
+			sqlx::query_scalar::<_, String>(&placement)
+				.fetch_one(&mut *api)
+				.await
+				.unwrap(),
+			key
+		);
+		api.rollback().await.unwrap();
+		worker.rollback().await.unwrap();
+		previous = Some(key);
+		refused(&preview, "deployment", &placement, "42501").await;
+		refused(&egress, "deployment", &placement, "42501").await;
 		// Run the real worker startup projection on both role histories.
 		// SELECT * would fail before the activation consumer starts.
 		aidash_server::registry::Registry::new(
@@ -283,6 +350,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			for denied in [
 				read_column("tenants", "home_cell"),
 				read_column("node_names", "cell"),
+				read_column("node_names", "cell_generation"),
 				write_column("tenants", "home_cell"),
 				write_column("node_names", "cell"),
 				read_column("cell_directory_cells", "name"),

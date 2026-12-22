@@ -51,7 +51,7 @@ fn status(id: Uuid) -> Status {
 }
 fn failure(category: &str) -> Error {
 	match category {
-		"forbidden" => Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
+		"forbidden" => Error::Forbidden,
 		"unauthorized" => Error::Unauthorized,
 		"not_found" => Error::NotFound("transaction".into()),
 		"external" => Error::upstream(
@@ -379,7 +379,7 @@ async fn immutable_decision_is_disclosed_only_to_a_named_participant(
 ) {
 	let result = decision(&repository, caller, Uuid::from_u128(1)).await;
 	if rejected {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 	} else {
 		// The participant sees the decision bound to the digest, never the
 		// manifest or the seed.

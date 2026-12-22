@@ -44,9 +44,7 @@ async fn check_run(
 		// A list change acts like a withdrawal (ADR 0139).
 		let tool = kind;
 		if super::remote_tools::withdrawn(check.tx.as_mut(), run.id, tool).await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		// The Home's own Task is not on this Node for a Run executing here for another Home.
 		if super::remote_tools::is_admitted(check.tx.as_mut(), run.id).await? {
@@ -439,7 +437,8 @@ impl ReadRecheckRepository for Repository<'_> {
 			Ok(true) => Ok(Outcome::Allowed),
 			Ok(false) => Ok(Outcome::Unconfirmed),
 			Err(
-				Error::Forbidden(_)
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
 				| Error::Unauthorized
 				| Error::CredentialForbidden(_)
 				| Error::AccountSuspended { .. }

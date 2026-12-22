@@ -100,9 +100,7 @@ impl DraftRepository for Repository {
 		images: &[aidash_domain::registry::knowledge::ValidatedImage],
 	) -> Result<(Entry, Vec<Vec<f32>>)> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		};
 		crate::apps::registry::services::knowledge::embed_before_registration(
 			&self.runtime.store,
@@ -118,9 +116,7 @@ impl DraftRepository for Repository {
 impl DefinitionLookup for Scope {
 	async fn latest_version(&mut self, reference: &EntityRef, kind: &str) -> Result<String> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		};
 		let snapshot = identity.lock_with_mode(&mut self.tx, false).await?;
 		let store = &self.runtime.store;
@@ -280,9 +276,7 @@ impl DefinitionWriter for Scope {
 		let inserted = NativeScope(&mut self.tx).insert_definition(entry).await?;
 		if inserted {
 			let Actor::Subject(identity) = &self.actor else {
-				return Err(aidash_application::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(aidash_application::Error::Forbidden);
 			};
 			let mut snapshot = identity.lock_with_mode(&mut self.tx, false).await?;
 			let results = crate::apps::identity::repositories::catalog_carry::carry_best_effort(
@@ -315,9 +309,7 @@ impl PublicationScope for Scope {
 	}
 	async fn validate_prepared_embedding(&mut self, entry: &Entry) -> Result<()> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		};
 		let snapshot = identity.lock_with_mode(&mut self.tx, false).await?;
 		let store = &self.runtime.store;

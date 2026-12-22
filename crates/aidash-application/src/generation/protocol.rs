@@ -43,9 +43,7 @@ fn exact_provider(description: &Description, usage: &Usage) -> Result<()> {
 					.iter()
 					.any(|bank| bank.roles.contains(&usage.provider))
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 		}
 		Purpose::Embedding => {
@@ -56,9 +54,7 @@ fn exact_provider(description: &Description, usage: &Usage) -> Result<()> {
 				|| usage.dispatcher_node
 					!= aidash_domain::nodes::deployment_of(&description.source_node)
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 		}
 		Purpose::Inference | Purpose::Summary => {
@@ -75,17 +71,13 @@ fn exact_provider(description: &Description, usage: &Usage) -> Result<()> {
 						.as_ref()
 						.map(|selection| &selection.model)
 				})
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			let definition = description
 				.inspection
 				.definitions
 				.iter()
 				.find(|d| d.kind == "model" && d.entry == *model)
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			if usage.provider.node_id
 				!= aidash_domain::nodes::deployment_of(&description.target_node)
 				|| usage.provider.entry != *model
@@ -93,9 +85,7 @@ fn exact_provider(description: &Description, usage: &Usage) -> Result<()> {
 				|| usage.provider.configuration_digest
 					!= aidash_domain::registry::rules::digest(&definition.metadata.config)
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 		}
 	}
@@ -104,9 +94,7 @@ fn exact_provider(description: &Description, usage: &Usage) -> Result<()> {
 
 fn refused(refusal: Refusal) -> Error {
 	match refusal {
-		Refusal::Foreign => {
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-		}
+		Refusal::Foreign => Error::Forbidden,
 		Refusal::Stale => Error::RemoteSemantic(Failure::Stale),
 	}
 }
@@ -115,9 +103,7 @@ fn refused(refusal: Refusal) -> Error {
 /// second pool connection could deadlock against concurrent leases); an
 /// unknown one is foreign.
 async fn cited(lease: &mut dyn GenerationProtocolLease, id: Uuid) -> Result<CitedOperation> {
-	lease.semantic_operation(id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))
+	lease.semantic_operation(id).await?.ok_or(Error::Forbidden)
 }
 
 /// The Home accepts a remote Ordered reuse step's citation only if every
@@ -156,9 +142,7 @@ pub async fn reserve(
 ) -> Result<Vec<Reserved>> {
 	input.usage.validate()?;
 	if aidash_domain::nodes::deployment_of(source) != input.usage.dispatcher_node {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut lease = if matches!(input.usage.purpose, Purpose::Embedding | Purpose::Memory) {
 		authority
@@ -179,30 +163,22 @@ pub async fn reserve(
 				|| operation.admission_id != input.usage.admission_id
 				|| operation.home_node != source
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			authority.verify_semantic(&description, &operation).await?;
 		} else {
 			if lease.binding_admission(input.usage.grant_id).await?
 				!= Some(input.usage.admission_id)
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let boundary: StepBoundary =
-				serde_json::from_value(input.boundary.clone()).map_err(|_| {
-					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-				})?;
+				serde_json::from_value(input.boundary.clone()).map_err(|_| Error::Forbidden)?;
 			if let Some(operation) = boundary.reuses {
 				accept_reuse(lease.as_mut(), &input.usage, boundary, operation).await?;
 			}
 			if !authority.verify_peer(source, &input).await? {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 		}
 		lease.reserve(&input.usage).await
@@ -221,9 +197,7 @@ pub async fn verify(
 	if input.usage.dispatcher_node != authority.node_id()
 		|| matches!(input.usage.purpose, Purpose::Embedding | Purpose::Memory)
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut lease = authority
 		.leaf(source, input.usage.grant_id, input.usage.admission_id)
@@ -234,13 +208,9 @@ pub async fn verify(
 		let record = dispatch::bound(dispatch_repository, &input).await?;
 		let run = repository.run(input.usage.admission_id).await?;
 		let boundary: StepBoundary =
-			serde_json::from_value(input.boundary.clone()).map_err(|_| {
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			})?;
+			serde_json::from_value(input.boundary.clone()).map_err(|_| Error::Forbidden)?;
 		if record.peer_node != source || record.state != "PREPARING" || boundary.step != run.step {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if description.semantic.disabled() {
 			return Ok(true);
@@ -270,9 +240,7 @@ pub async fn finalize(
 	input: FinalizeInput,
 ) -> Result<bool> {
 	if input.usage.dispatcher_node != aidash_domain::nodes::deployment_of(source) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	settlement::finalize(repository, &input.usage, &input.result).await?;
 	Ok(true)
@@ -311,17 +279,13 @@ pub async fn admit(
 						.as_ref()
 						.map(|selection| &selection.model)
 				})
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			let definition = description
 				.inspection
 				.definitions
 				.iter()
 				.find(|definition| definition.kind == "model" && definition.entry == *model)
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			aidash_domain::semantic::remote::Provider {
 				node_id: authority.node_id().into(),
 				entry: model.clone(),
@@ -331,11 +295,7 @@ pub async fn admit(
 				),
 			}
 		}
-		Purpose::Embedding | Purpose::Memory => {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
-		}
+		Purpose::Embedding | Purpose::Memory => return Err(Error::Forbidden),
 	};
 	// A step without a READY retrieval of its own reuses an earlier one
 	// (ADR 0020) and cites the operation whose receipt it carries.
@@ -376,9 +336,7 @@ pub async fn admit(
 		if let Binding::RequiredHome { home_lineage, .. } = &description.semantic {
 			verify_receipts(home_lineage, &receipts, &input.usage)?;
 		}
-		let mut lease = authority.worker(run).await?.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let mut lease = authority.worker(run).await?.ok_or(Error::Forbidden)?;
 		let local = lease.reserve(&input.usage).await;
 		receipts.extend(lease.finish_reservations(local).await?);
 		dispatch::admitted(dispatch_repository, &input, &receipts).await

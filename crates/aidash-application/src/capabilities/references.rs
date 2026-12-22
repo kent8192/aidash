@@ -18,7 +18,6 @@ use aidash_domain::{
 	},
 	registry::AgentConfig,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -329,7 +328,7 @@ impl Extraction<'_> {
 
 	async fn request(&self, method: &str, path: &str, mut body: Option<Value>) -> Result<Value> {
 		if method == "POST"
-			&& path == "/v1/operations"
+			&& path == extraction::JOBS
 			&& let Some(input) = &mut body
 		{
 			input["usage_tenant"] = json!(self.expected.tenant);
@@ -342,7 +341,7 @@ impl Extraction<'_> {
 		let mut scope = self.checked().await?;
 		let result = async {
             if let Some(text) = output.as_mut() {
-                let digest = self.digest.as_deref().ok_or(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
+                let digest = self.digest.as_deref().ok_or(Error::Forbidden)?;
                 scope.begin_object("reference_extraction", self.size).await?;
                 let mut offset = 0;
                 while offset < self.size {
@@ -416,9 +415,7 @@ impl extraction::OutputTransfer for ExtractionTarget<'_, '_> {
 		self.scope
 			.output
 			.as_mut()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(Error::Forbidden)?
 			.write(bytes)
 			.await
 	}
@@ -426,9 +423,7 @@ impl extraction::OutputTransfer for ExtractionTarget<'_, '_> {
 		self.scope
 			.output
 			.as_mut()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(Error::Forbidden)?
 			.finish(digest)
 			.await?;
 		self.scope.digest = Some(digest.to_owned());
@@ -458,7 +453,6 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 	}
 	let original: FileEntry = serde_json::from_value(record.data["original"].clone())?;
 	let operation: Uuid = serde_json::from_value(record.data["operation_id"].clone())?;
-	let path = format!("/v1/operations/{operation}");
 	let digest = aidash_domain::registry::rules::digest(&json!(["extract/1", id, original]));
 	if !limits.admission && record.data["instance"].is_null() {
 		// No dispatch intent was committed, so rollback can stop this
@@ -481,9 +475,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 	} else {
 		scope.request("GET", "/v1/health", None).await?
 	};
-	let image = limits.runner_image.as_deref().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let image = limits.runner_image.as_deref().ok_or(Error::Forbidden)?;
 	if health["verified"] != true || health["image"] != image {
 		return Err(Error::Conflict("EXTRACTOR_UNAVAILABLE".into()));
 	}
@@ -523,10 +515,25 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 		// The admission intent survives a lost HTTP reply. Retrying this
 		// immutable operation identity only observes or resumes that parser.
 		// The command and its time, from the counted pages, are pinned with it.
-		let (code, seconds) = extraction::rules::extraction_command(units);
+		let seconds = extraction::rules::document_seconds(units);
+		let mut target = ExtractionTarget {
+			scope: &mut scope,
+			original: &original,
+		};
+		let job = extraction::manifest(
+			&mut target,
+			&extraction::Original {
+				size: original.size,
+				digest: original.digest.clone(),
+			},
+			operation,
+			extraction::extract(seconds)?,
+			seconds,
+		)
+		.await?;
 		record.data["instance"] = health["instance"].clone();
 		record.data["dispatch_pending"] = json!(true);
-		record.data["command"] = json!({"code":code,"seconds":seconds,"units":units});
+		record.data["document_job"] = json!(job);
 		record.data["extraction_reason"] = Value::Null;
 		return scope.update(&mut record).await;
 	}
@@ -535,49 +542,36 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 		record.data["extraction_state"] = json!("runtime_lost");
 		return scope.update(&mut record).await;
 	}
+	let path = extraction::path(operation);
+	if !record.data["document_job"].is_object() {
+		// A row from before the isolated-profile cutover (ADR 0237). No Runner
+		// route can start it any more, so an absence this Runner verifies means
+		// the extraction is lost; work the Runner still holds waits for the drain.
+		if scope.request("GET", &path, None).await?["status"] != "absent" {
+			return Err(Error::Conflict("Missing document job identity".into()));
+		}
+		record.state = "failed".into();
+		record.data["extraction_state"] = json!("runtime_lost");
+		return scope.update(&mut record).await;
+	}
 	let observed = if !limits.admission {
-		// An intent may have reached the runner before a lost reply.
-		// Cancel by its immutable identity; never submit or stage anew.
 		scope
-			.request("POST", &format!("{path}/cancel"), None)
+			.request(
+				"POST",
+				&format!("{path}/cancel"),
+				Some(extraction::cancel_body(&record.data)?),
+			)
 			.await?
 	} else if record.data["dispatch_pending"] == true {
-		let code = record.data["command"]["code"]
-			.as_str()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
-		let seconds = record.data["command"]["seconds"]
-			.as_u64()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
-		let units = record.data["command"]["units"]
-			.as_u64()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
-		let outputs = [
-			extraction::rules::EXTRACTION_OUTPUT,
-			extraction::rules::OUTLINE_OUTPUT,
-		];
-		let request = extraction::rules::OperationRequest {
-			operation,
-			area: id,
-			digest: &digest,
-			code,
-			seconds,
-			file: original.file_id,
-			size: original.size,
-			file_digest: &original.digest,
-			outputs: &outputs,
-			work_units: units,
-			// The receipt sweep acknowledges it; revocation may still ask.
-			release_on_ack: false,
+		let mut target = ExtractionTarget {
+			scope: &mut scope,
+			original: &original,
 		};
-		match scope
-			.request("POST", "/v1/operations", Some(request.body()))
-			.await
+		match extraction::upload(
+			&mut target,
+			serde_json::from_value(record.data["document_job"].clone())?,
+		)
+		.await
 		{
 			Ok(observed) => observed,
 			Err(error) => {
@@ -594,25 +588,15 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 	} else {
 		scope.request("GET", &path, None).await?
 	};
+	let observed = if observed["status"] != "absent" {
+		extraction::verify(operation, observed)?
+	} else {
+		observed
+	};
+	if observed["termination_confirmed"] == true {
+		record.data["result_digest"] = observed["result_digest"].clone();
+	}
 	match observed["status"].as_str() {
-		Some("awaiting_files") => {
-			let mut offset = 0;
-			while offset < original.size {
-				let bytes = scope.read_chunk(&original, offset).await?;
-				scope
-					.request(
-						"POST",
-						&format!("{path}/inputs/{}?offset={offset}", original.file_id),
-						Some(json!({"data":STANDARD.encode(&bytes)})),
-					)
-					.await?;
-				offset += bytes.len() as u64;
-			}
-			scope
-				.request("POST", &format!("{path}/start"), None)
-				.await?;
-			record.data["dispatch_pending"] = json!(false);
-		}
 		Some("completed") if observed["termination_confirmed"] == true => {
 			if !limits.admission {
 				finish_extraction(&mut record, "admission_disabled", &digest);
@@ -647,7 +631,11 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 				&digest,
 			);
 		}
-		Some("uncertain" | "absent") => {
+		Some("uncertain") if observed["termination_confirmed"] != true => {
+			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+		}
+		Some("uncertain") => finish_extraction(&mut record, "extraction_failed", &digest),
+		Some("absent") => {
 			record.state = "ready".into();
 			record.expires_at = None;
 			record.data["extraction_state"] = json!(if limits.admission {
@@ -695,19 +683,65 @@ pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) ->
 				continue;
 			}
 		};
-		if repository
-			.request(
-				"POST",
-				&format!("/v1/operations/{operation}/ack"),
-				Some(json!({"digest":data["runner_digest"]})),
-			)
-			.await
-			.is_ok()
-		{
+		let path = extraction::path(operation);
+		let Some(digest) = data["result_digest"].as_str() else {
+			continue;
+		};
+		let acknowledged = matches!(
+			repository
+				.request("POST", &format!("{path}/ack"), Some(extraction::proof(digest)))
+				.await,
+			Ok(reply) if reply["acknowledged"] == true
+		) || reacknowledge(repository, operation, &path, Some(digest)).await;
+		if acknowledged {
 			repository.acknowledge(id).await?;
 		}
 	}
 	Ok(())
+}
+
+/// Recovers a Document receipt whose persisted proof the Runner refused.
+///
+/// Acknowledging a stopped job may harvest output it had not yet collected,
+/// which changes its result digest. The settled Reference keeps no output from
+/// an uncertain job, so the refreshed receipt is acknowledged as it stands. A
+/// receipt of this same operation that is already acknowledged, with its stop
+/// confirmed, means an earlier pass acknowledged the refreshed receipt and
+/// lost the reply, so it is done.
+async fn reacknowledge(
+	repository: &dyn ReferenceRepository,
+	operation: Uuid,
+	path: &str,
+	persisted: Option<&str>,
+) -> bool {
+	use aidash_runner_protocol::isolated::{IsolatedProfile, IsolatedReceipt};
+	let Ok(observed) = repository.request("GET", path, None).await else {
+		return false;
+	};
+	let Ok(receipt) = serde_json::from_value::<IsolatedReceipt>(observed) else {
+		return false;
+	};
+	if receipt.operation_id != operation
+		|| receipt.profile != IsolatedProfile::Document
+		|| !receipt.termination_confirmed
+	{
+		return false;
+	}
+	if receipt.acknowledged {
+		return true;
+	}
+	let Some(digest) = receipt
+		.result_digest
+		.filter(|digest| Some(digest.as_str()) != persisted)
+	else {
+		return false;
+	};
+	matches!(
+		repository
+			.request("POST", &format!("{path}/ack"), Some(extraction::proof(&digest)))
+			.await,
+		Ok(reply) if reply["acknowledged"] == true
+	)
 }
 
 #[cfg(test)]

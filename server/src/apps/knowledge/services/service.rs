@@ -393,9 +393,7 @@ pub(crate) async fn prepare_embedding_input(
 			.access()
 			.is_some_and(|access| access.identity.tenant != tenant)
 		{
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		let (run, maintenance) = match origin {
 			Origin::Query(Some(run)) => (Some(run), None),

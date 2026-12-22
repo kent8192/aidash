@@ -15,9 +15,7 @@ use serde_json::json;
 // An unusable mapped credential denies authority without challenging the authenticated caller.
 pub fn authority_error(error: Error) -> Error {
 	match error {
-		Error::Unauthorized => {
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-		}
+		Error::Unauthorized => Error::Forbidden,
 		other => other,
 	}
 }
@@ -34,9 +32,7 @@ pub async fn write<R: MappingRepository>(
 	let subject = scope
 		.credential_subject(tenant, input.credential_id)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	scope.authorize(tenant, &input, &subject).await?;
 	if input.enabled {
 		scope
@@ -92,9 +88,7 @@ pub async fn access<R: MappingRepository>(
 			)
 			.await
 		}
-		Acting::Node => Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)),
+		Acting::Node => Err(Error::Forbidden),
 	}
 }
 
@@ -112,15 +106,11 @@ pub async fn mapped<R: MappingRepository>(
 	let mapping = repository
 		.resolved(tenant, node, source, subject)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let local_subject = repository
 		.credential_subject(&mapping)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let scope = repository
 		.begin_access(&mapping, &local_subject, exclusive)
 		.await
@@ -151,14 +141,10 @@ pub async fn check_mapping<A: MappingAccess>(
 	mapping: &Mapping,
 ) -> Result<A> {
 	if scope.current(tenant, node, source, subject).await?.as_ref() != Some(mapping) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if !scope.registered(tenant, node, source).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let source_scope = if source.deployment == *deployment {
 		"deployment"

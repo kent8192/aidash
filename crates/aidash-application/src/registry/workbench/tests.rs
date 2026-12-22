@@ -81,7 +81,7 @@ async fn owner_still_requires_current_credential_and_policy(draft: Draft) {
 	scope.allowed = false;
 	assert!(matches!(
 		authorize(&mut scope, &draft, "agent_draft.write", false).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.log, ["credential", "policy"]);
 }
@@ -95,7 +95,7 @@ async fn tenant_mismatch_does_not_lock_or_disclose(draft: Draft) {
 	};
 	assert!(matches!(
 		authorize(&mut scope, &draft, "agent_draft.read", true).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(scope.log.is_empty());
 }
@@ -130,7 +130,7 @@ async fn changed_private_documents_require_new_consent(mut draft: Draft) {
 	draft.documents = json!([{"private":"new"}]);
 	assert!(matches!(
 		authorize(&mut scope, &draft, "agent_draft.read", true).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.log, ["credential", "share"]);
 }
@@ -141,7 +141,7 @@ async fn sharing_is_not_accepted_for_owner_operations(draft: Draft) {
 	scope.share = Some((true, digest(&draft.documents)));
 	assert!(matches!(
 		authorize(&mut scope, &draft, "agent_draft.share", false).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.log, ["credential"]);
 }
@@ -152,7 +152,7 @@ async fn a_deployment_administrator_reaches_no_draft(draft: Draft) {
 	scope.principal = Principal::DeploymentAdministrator;
 	assert!(matches!(
 		authorize(&mut scope, &draft, "agent_draft.register", true).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(scope.log.is_empty());
 }
@@ -168,7 +168,7 @@ fn subject_identity_cannot_be_overridden(draft: Draft) {
 	);
 	assert!(matches!(
 		author_identity(&actor, Some("other"), None),
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 #[rstest]
@@ -249,6 +249,6 @@ async fn registering_a_draft_needs_secret_use_on_a_shared_plugin_server_secret(
 
 	let result = authorize_creation(&mut scope, "tenant", &entry).await;
 
-	assert_eq!(matches!(result, Err(Error::Forbidden(_))), needs_use);
+	assert_eq!(matches!(result, Err(Error::Forbidden)), needs_use);
 	assert_eq!(scope.actions.iter().any(|a| a == "secret.use"), needs_use);
 }

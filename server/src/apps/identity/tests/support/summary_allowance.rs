@@ -30,11 +30,14 @@ pub(super) async fn pause_for_summary_exhaustion(
 		.value(Alias::new("control"), "PAUSED")
 		.value(Alias::new("control_source"), control_source)
 		.value_expr(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
-		.value_expr(
-			Alias::new("lease_until"),
-			Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+		.value(
+			Alias::new("causes"),
+			serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(
+				"summary allowance exhausted",
+			))
+			.map(|wait| json!({"current_wait": wait}))
+			.unwrap(),
 		)
-		.value(Alias::new("error"), "summary allowance exhausted")
 		.value_expr(Alias::new("pending"), Expr::value(pending))
 		.and_where(Expr::col("id").eq(Expr::value(run)))
 		.to_string(PostgresQueryBuilder);
@@ -46,6 +49,14 @@ pub(super) async fn pause_for_summary_exhaustion(
 			.rows_affected(),
 		1
 	);
+	let release = Query::delete()
+		.from_table(Alias::new("run_leases"))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&release)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
 }
 
 pub(super) async fn manual_recompaction_events(f: &Federation, run: Uuid) -> Vec<Value> {

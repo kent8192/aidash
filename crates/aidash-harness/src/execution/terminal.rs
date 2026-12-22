@@ -33,11 +33,9 @@ pub async fn deliver(scope: &mut dyn FailureScope) -> Result<TaskStatus> {
 
 pub async fn settle(scope: &mut dyn FailureScope, result: Result<TaskStatus>) -> Result<()> {
 	let failure = match &result {
-		Err(Error::Forbidden(reason)) => {
-			tracing::debug!(?reason, run_id = %scope.metadata().id, "terminal delivery forbidden");
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {
 			Some(AuthorityFailure::Denied(None))
 		}
-		Err(Error::Unauthorized) => Some(AuthorityFailure::Denied(None)),
 		Err(Error::AuthorityRefused(refusal)) => {
 			Some(AuthorityFailure::Denied(Some((**refusal).clone())))
 		}

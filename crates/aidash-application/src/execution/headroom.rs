@@ -50,8 +50,9 @@ pub async fn request(scope: &dyn Definitions, run: &RunMetadata) -> Result<usize
 }
 
 pub async fn message_limit(scope: &dyn Definitions, run: &RunMetadata) -> Result<usize> {
-	// Retain most of the window for task, thread observation and tool history.
-	Ok((request(scope, run).await? / 4).min(16_384))
+	// The ledger still needs room for a message reference and a catch-up
+	// summary when fixed instructions consume the entire planning quota.
+	Ok((request(scope, run).await? / 4).clamp(1024, 16_384))
 }
 
 pub async fn media_routes(scope: &dyn Definitions, run: &RunMetadata) -> Result<Vec<Vec<String>>> {
@@ -67,9 +68,7 @@ pub async fn media_routes(scope: &dyn Definitions, run: &RunMetadata) -> Result<
 			Some(d.identity.local()) == agent.model
 				&& d.identity.registry_deployment == snapshot.agent.registry_deployment
 		})
-		.ok_or(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?
+		.ok_or(crate::Error::Forbidden)?
 		.definition
 		.clone();
 	let model: ModelConfig = ModelConfig::from_stored(entry.config)?;

@@ -115,9 +115,7 @@ impl Scope for NativeScope {
 	}
 	async fn upsert(&mut self, row: &SiteSignin) -> Result<()> {
 		if row.tenant != self.tenant || row.subject != self.subject {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let exists = self.list().await?.iter().any(|r| r.id == row.id);
 		let record = Record::build()
@@ -145,9 +143,7 @@ impl Scope for NativeScope {
 	}
 	async fn remove(&mut self, id: Uuid) -> Result<()> {
 		if !self.list().await?.iter().any(|r| r.id == id) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Record::objects()
 			.delete_with_executor(self.tx.as_mut(), id)

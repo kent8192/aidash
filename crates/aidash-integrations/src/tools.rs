@@ -129,11 +129,7 @@ impl ToolClients {
 		let client = match tool_destination(origins, endpoint)? {
 			Destination::Permitted => &self.mcp_permitted,
 			Destination::PublicOnly => &self.mcp_public,
-			Destination::Forbidden => {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			Destination::Forbidden => return Err(Error::Forbidden),
 		};
 		// A brokered connection or Tenant Secret is routed to the broker, which is Deployment
 		// configuration and may be an in-cluster private address.
@@ -160,9 +156,7 @@ impl ToolClients {
 			Destination::PublicOnly => Ok(&self.public),
 			Destination::Forbidden => {
 				tracing::warn!("tool endpoint refused: its host is a non-public address");
-				Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))
+				Err(Error::Forbidden)
 			}
 		}
 	}
@@ -175,9 +169,7 @@ fn tool_destination(origins: &KeylessAccess, endpoint: &str) -> Result<Destinati
 		let url = reqwest::Url::parse(endpoint)
 			.map_err(|_| Error::Invalid("invalid tool endpoint URL".into()))?;
 		if url.scheme() != "https" {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 	}
 	Ok(destination)
@@ -228,9 +220,7 @@ impl ToolTransport for HttpTools {
 					required(&input, "url")?,
 					allowed_hosts,
 				)?;
-				let host = url.host_str().ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				let host = url.host_str().ok_or(Error::Forbidden)?;
 				// One deadline bounds resolution and the pinned request together.
 				let deadline = tokio::time::Instant::now() + NATIVE_HTTP_TIMEOUT;
 				let addresses =
@@ -240,9 +230,7 @@ impl ToolTransport for HttpTools {
 					|| addresses.iter().any(|address| {
 						!aidash_domain::capabilities::outbound::public_ip(address.ip())
 					}) {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				let client = reqwest::Client::builder()
 					.no_proxy()
@@ -269,7 +257,9 @@ impl ToolTransport for HttpTools {
 				// to the broker: the endpoint must still be one this call may use.
 				let endpoint_client = match self.client(endpoint) {
 					Ok(client) => client,
-					Err(Error::Forbidden(_)) => return Ok(tool_policy_refusal()),
+					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+						return Ok(tool_policy_refusal());
+					}
 					Err(error) => return Err(error),
 				};
 				if let Some(resource) = oauth_connection {
@@ -606,7 +596,7 @@ pub(crate) fn tool_service_failure(error: Error, replay_safe: bool) -> Result<Va
 				Ok(json!({"error":detail}))
 			}
 		}
-		Error::Forbidden(_) => Ok(tool_policy_refusal()),
+		Error::Forbidden | Error::ForbiddenBecause(_) => Ok(tool_policy_refusal()),
 		other => Err(other),
 	}
 }

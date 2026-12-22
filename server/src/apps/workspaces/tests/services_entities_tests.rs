@@ -16,7 +16,7 @@ fn run_from_old_peer_defaults_observed_input_sequence() {
 		"id":id,"task_id":id,"thread_id":id,"home_node":"aidash://old",
 		"agent_id":"research","agent_version":"1.0.0","phase":"THINKING",
 		"control":"ACTIVE","context":{},"pending":{},"step":0,"revision":0,
-		"error":null,"lease_owner":null,"lease_until":null,"updated_at":Utc::now()
+		"error":null,"lease_owner":null,"updated_at":Utc::now()
 	});
 	let run: Run = serde_json::from_value(wire).unwrap();
 	assert_eq!(run.observed_input_seq, 0);

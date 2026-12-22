@@ -160,7 +160,9 @@ pub(crate) async fn can_read_published_node(
 	}
 	let resource = match access.node_resource(&target.node).await {
 		Ok(resource) => resource,
-		Err(Error::Forbidden(_) | Error::NotFound(_)) => return Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			return Ok(false);
+		}
 		Err(error) => return Err(error),
 	};
 	access
@@ -199,9 +201,7 @@ impl<'a> Reader<'a> {
 		// Only a shared bank of another Thread can hold a fact without a
 		// source Thread; `permits` admits nothing else from it.
 		if !thread_read && (local || bank.participant.is_some()) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		// A local Unit needs neither the Tenant scope nor the requester's
 		// Duty: `permits` admits it on the proven Thread read alone.
@@ -448,9 +448,7 @@ pub(crate) async fn require_unit_in(
 		reader = reader.with_published_node(lease, &unit.bank, run).await?;
 	}
 	if !reader.permits(lease, unit, bound).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }
@@ -981,9 +979,8 @@ mod tests {
 			revision: 1,
 			observed_input_seq: 0,
 			ledger_worker_ready: true,
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		};
 		let result = crate::apps::knowledge::services::memory_context::current_unit(
@@ -991,7 +988,7 @@ mod tests {
 		)
 		.await;
 		assert!(
-			matches!(&result, Err(Error::Forbidden(_))),
+			matches!(&result, Err(Error::Forbidden)),
 			"an initial built-in bank must still require the requester read: {result:?}"
 		);
 		lease.finish(Ok(())).await.unwrap();

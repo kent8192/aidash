@@ -33,9 +33,7 @@ impl Ledger for Fake {
 	async fn tenant_available(&mut self) -> Result<()> {
 		self.log.push("tenant");
 		if self.deleted {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}

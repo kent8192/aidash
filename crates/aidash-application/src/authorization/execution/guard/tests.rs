@@ -29,9 +29,8 @@ fn run() -> RunMetadata {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	}
 }
@@ -44,6 +43,8 @@ struct Scope {
 	deny: Option<String>,
 	refusal: Option<crate::ports::authorization::guard::RunRefusal>,
 	changed: Option<String>,
+	/// The definition the Node serves now, where it is not the pinned one.
+	served: Option<Entry>,
 	reference_available: bool,
 }
 #[fixture]
@@ -80,6 +81,7 @@ fn scope() -> Scope {
 		deny: None,
 		refusal: None,
 		changed: None,
+		served: None,
 		reference_available: true,
 	}
 }
@@ -91,13 +93,16 @@ impl Scope {
 			return Err(Error::Port(Box::new(std::io::Error::other(name))));
 		}
 		if self.deny.as_ref() == Some(&name) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
 	fn current(&self, reference: &EntityRef) -> Entry {
+		if let Some(served) = &self.served
+			&& served.id == reference.id
+		{
+			return served.clone();
+		}
 		let mut entry = self
 			.snapshot
 			.definitions
@@ -229,7 +234,7 @@ async fn unavailable_reference_embedding_requires_new_version_but_policy_denial_
 	}
 	let error = authorize(&mut scope, &run, true).await.unwrap_err();
 	if available {
-		assert!(matches!(error, Error::Forbidden(_)));
+		assert!(matches!(error, Error::Forbidden));
 	} else {
 		assert!(error.to_string().contains("register a new agent version"));
 	}
@@ -309,7 +314,7 @@ async fn revocation_of_any_admitted_dependency_prevents_accepting_output(
 	scope.deny = Some(format!("{path}:{dependency}:registry.read"));
 	assert!(matches!(
 		authorize(&mut scope, &run, true).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 #[rstest]
@@ -329,6 +334,53 @@ async fn a_changed_immutable_definition_cannot_replace_the_admitted_one(
 		authorize(&mut scope, &run, true).await,
 		Err(Error::Conflict(_))
 	));
+}
+/// The Node serves the built-in Memory of its own release under the version an
+/// earlier release used. A Run of that release resumes with the exact bytes it
+/// pinned; an altered copy with a matching digest does not.
+#[rstest]
+#[case::retired_query_policy(false)]
+#[case::per_call_caps(true)]
+#[tokio::test]
+async fn a_run_keeps_the_builtin_memory_of_an_earlier_release(
+	mut scope: Scope,
+	run: RunMetadata,
+	#[case] per_call_caps: bool,
+) {
+	use aidash_domain::registry::bindings::memory_defaults::{MEMORY_ID, VERSION, definition};
+	let served = definition(MEMORY_ID, VERSION).unwrap().unwrap();
+	let mut pinned = served.clone();
+	pinned.config["context_source"]["query"] = json!("task-inputs@1");
+	if per_call_caps {
+		pinned.config["policy"]["bounds"]["max_model_tokens"] = json!(65_536);
+		pinned.config["policy"]["bounds"]["max_cost_micros"] = json!(1_000_000);
+	}
+	assert_ne!(pinned, served);
+	scope.served = Some(served);
+	let pin = |scope: &mut Scope, entry: &Entry| {
+		let digest = aidash_domain::registry::rules::digest(&json!(entry));
+		for saved in &mut scope.snapshot.definitions {
+			if saved.identity.id == MEMORY_ID {
+				saved.definition = entry.clone();
+				saved.digest = digest.clone();
+			}
+		}
+		for saved in &mut scope.snapshot.bindings {
+			if saved.identity.id == MEMORY_ID {
+				saved.definition = entry.clone();
+				saved.digest = digest.clone();
+			}
+		}
+	};
+
+	pin(&mut scope, &pinned);
+	authorize(&mut scope, &run, true).await.unwrap();
+	assert_eq!(use_recheck(&mut scope, &run).await.unwrap(), None);
+
+	pinned.config["policy"]["bounds"]["max_units"] = json!(63);
+	pin(&mut scope, &pinned);
+	assert!(authorize(&mut scope, &run, true).await.is_err());
+	assert!(use_recheck(&mut scope, &run).await.is_err());
 }
 #[rstest]
 #[case("visible")]
@@ -390,7 +442,7 @@ async fn a_missing_agent_subject_is_rejected(mut scope: Scope, run: RunMetadata)
 	scope.bundle.subjects.clear();
 	assert!(matches!(
 		authorize(&mut scope, &run, true).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	// The Use Recheck reads the Binding first; nothing past the subject check runs.
 	assert!(!scope.calls.contains(&"pinned".into()));
@@ -429,7 +481,7 @@ async fn terminal_delivery_retains_current_task_agent_and_installation_authority
 	scope.deny = Some(boundary.into());
 	assert!(matches!(
 		authorize(&mut scope, &run, false).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(!scope.calls.contains(&"snapshot".into()));
 }
@@ -549,7 +601,7 @@ async fn a_withdrawn_definition_refuses_authorize_as_forbidden(mut scope: Scope,
 	scope.deny = Some("catalog:aidash.memory:registry.read".into());
 	assert!(matches!(
 		authorize(&mut scope, &run, true).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 

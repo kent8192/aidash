@@ -35,9 +35,7 @@ pub async fn refresh(repository: &dyn AgentToolRepository) -> Result<()> {
 		scope.suspend().await?;
 	}
 	if !scope.replace_remote_authority().await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }
@@ -53,16 +51,12 @@ fn task_not_found(id: &str) -> Error {
 pub fn remote_identifier(run: &RunMetadata, kind: &str, id: &str) -> Result<String> {
 	// `memory` is no longer refused: a remote Run's memory tools are served by its Home (ADR 0126).
 	if kind == "run" && id != run.id.to_string() {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if (kind == "task" && id != run.task_id.to_string())
 		|| (kind == "thread" && id != run.thread_id.to_string())
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(format!("{}/{kind}s/{id}", run.home_node))
 }
@@ -174,7 +168,9 @@ fn named<T>(
 	action: Option<&str>,
 ) -> Result<T> {
 	result.map_err(|error| match error {
-		Error::Forbidden(_) | Error::Unauthorized => refused(call, check, action),
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
+			refused(call, check, action)
+		}
 		error => error,
 	})
 }
@@ -581,7 +577,9 @@ pub async fn authorize(
 						.explicitly_denied(&resource, "federation.execute")
 						.await?;
 					let decision = scope.require(&resource, "federation.execute").await;
-					if denied && matches!(decision, Err(Error::Forbidden(_))) {
+					if denied
+						&& matches!(decision, Err(Error::Forbidden | Error::ForbiddenBecause(_)))
+					{
 						return Err(Error::Invalid(
 							"policy denies federation.execute on the target Node".into(),
 						));
@@ -843,7 +841,7 @@ pub async fn filter<T: Send>(
 		let resource = scope.resource("tool", &grant, json!({}));
 		match scope.require(&resource, "tool.invoke").await {
 			Ok(()) => {}
-			Err(Error::Forbidden(_) | Error::NotFound(_)) => {
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				tools.remove(&name);
 			}
 			Err(error) => return Err(error),
@@ -920,11 +918,7 @@ async fn protected_resource(
 			"task" => {
 				let task = scope
 					.task_read(
-						id.parse().map_err(|_| {
-							Error::Forbidden(
-								aidash_domain::settlement::ForbiddenReason::Unspecified,
-							)
-						})?,
+						id.parse().map_err(|_| Error::Forbidden)?,
 						named_task.then_some(run),
 					)
 					.await;
@@ -932,7 +926,9 @@ async fn protected_resource(
 				// does not exist, the same answer for both.
 				let task = if named_task {
 					task.map_err(|error| match error {
-						Error::Forbidden(_) | Error::NotFound(_) => task_not_found(id),
+						Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+							task_not_found(id)
+						}
 						// Named Task refusals are recoverable errors at the tool gate.
 						Error::Refused(message) => Error::Invalid(message),
 						error => error,
@@ -978,14 +974,13 @@ pub async fn human_read(
 	id: Uuid,
 ) -> Result<()> {
 	if repository.is_remote() {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut scope = repository.lease().await?;
-	let request = scope.human_request(run, id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let request = scope
+		.human_request(run, id)
+		.await?
+		.ok_or(Error::Forbidden)?;
 	let resource = scope.human_resource(&request).await?;
 	scope.require(&resource, "human.read").await
 }

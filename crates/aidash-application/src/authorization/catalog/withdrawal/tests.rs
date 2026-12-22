@@ -179,7 +179,7 @@ async fn reading_the_impact_needs_the_right_to_withdraw() {
 	// Act
 	let result = impact(&mut fixture, &decider()).await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden(_))), "{result:?}");
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 	assert!(fixture.run_queries.is_empty());
 }
 

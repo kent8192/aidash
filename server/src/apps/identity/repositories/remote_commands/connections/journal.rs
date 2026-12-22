@@ -91,9 +91,7 @@ pub(super) async fn start(
 		.map_err(reinhardt::core::exception::Error::from)
 		.map_err(crate::Error::from)?
 		.pop()
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	if row.admission_id != admission
 		|| row.tool_key.0 != tool_key
 		|| row.resource != call.resource

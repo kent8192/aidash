@@ -147,9 +147,7 @@ impl SemanticRetrievalSession for Scope {
 		assert_eq!(thread, index().thread_id);
 		assert_eq!(action, "semantic.search");
 		if self.denied {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -396,7 +394,7 @@ async fn denied_thread_stops_before_configuration_or_external_effects() {
 	scope.denied = true;
 	assert!(matches!(
 		search(&mut scope, &vector, index().thread_id, &input(), None, None).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(*calls.lock().unwrap(), ["thread"]);
 }
@@ -927,9 +925,8 @@ fn run() -> aidash_domain::Run {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	}
 }
@@ -1244,7 +1241,7 @@ async fn a_run_cannot_query_with_another_runs_selection(#[case] invoking_run: Op
 	.await;
 
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert!(!calls.lock().unwrap().contains(&"attachment_seen"));
 	assert!(!scope.image_embedded);
 }

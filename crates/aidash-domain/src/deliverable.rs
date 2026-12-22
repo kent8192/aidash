@@ -57,7 +57,7 @@ pub struct CorrectionRequest {
 }
 
 /// A Correction Request targeting Deliverables of an already-closed Goal-Met
-/// Root Task (ADR 0173, ADR 0238, #1510). References original `DeliverableId`s
+/// Root Task (ADR 0173, ADR 0253, #1510). References original `DeliverableId`s
 /// and/or Drive versions without requiring a Completion Message ID alone or
 /// any write to the closed Thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -146,23 +146,31 @@ impl CorrectionRequest {
 	}
 
 	pub fn validate_source(&self, completion: &CompletionDetails) -> Result<()> {
-		let published = &completion.deliverable.drive_versions;
-		if self.drive_versions.iter().all(|selected| {
-			published.iter().any(|version| {
-				version.drive_id == selected.drive_id
-					&& version.version == selected.version
-					&& selected
-						.paths
-						.iter()
-						.all(|path| version.paths.contains(path))
-			})
-		}) {
-			Ok(())
-		} else {
-			Err(Error::Invalid(
-				"Correction paths must be in the selected Completion Message's Deliverable".into(),
-			))
-		}
+		require_published(&self.drive_versions, completion)
+	}
+}
+
+/// Refuse a selection that names files the completion did not publish.
+pub fn require_published(
+	selection: &[DriveVersionRef],
+	completion: &CompletionDetails,
+) -> Result<()> {
+	let published = &completion.deliverable.drive_versions;
+	if selection.iter().all(|selected| {
+		published.iter().any(|version| {
+			version.drive_id == selected.drive_id
+				&& version.version == selected.version
+				&& selected
+					.paths
+					.iter()
+					.all(|path| version.paths.contains(path))
+		})
+	}) {
+		Ok(())
+	} else {
+		Err(Error::Invalid(
+			"Correction paths must be in the selected Completion Message's Deliverable".into(),
+		))
 	}
 }
 
@@ -192,6 +200,38 @@ impl ClosedRootCorrectionRequest {
 			validate_drive_versions(&self.drive_versions)?;
 		}
 		Ok(())
+	}
+}
+
+/// What a Task was started to correct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Correction {
+	/// A result in the Task's own Thread.
+	Completion(CorrectionRequest),
+	/// A result of a Thread that is closed and stays closed.
+	ClosedRoot(ClosedRootCorrectionRequest),
+}
+
+impl Correction {
+	pub fn from_requirements(requirements: &serde_json::Value) -> Result<Option<Self>> {
+		if let Some(request) = CorrectionRequest::from_requirements(requirements)? {
+			return Ok(Some(Self::Completion(request)));
+		}
+		Ok(ClosedRootCorrectionRequest::from_requirements(requirements)?.map(Self::ClosedRoot))
+	}
+
+	pub fn drive_versions(&self) -> &[DriveVersionRef] {
+		match self {
+			Self::Completion(request) => &request.drive_versions,
+			Self::ClosedRoot(request) => &request.drive_versions,
+		}
+	}
+
+	pub fn deliverable_ids(&self) -> &[crate::settlement::DeliverableId] {
+		match self {
+			Self::Completion(request) => &request.deliverable_ids,
+			Self::ClosedRoot(request) => &request.deliverable_ids,
+		}
 	}
 }
 
@@ -250,6 +290,14 @@ impl Completion {
 				.verdict
 				.as_ref()
 				.is_some_and(|judgment| judgment.verdict == Verdict::Impossible)
+	}
+
+	/// The key under which a Run completes on one of its attempts.
+	pub fn run_key(run: Uuid, attempt: u32) -> String {
+		match attempt {
+			0 => format!("{run}:complete"),
+			attempt => format!("{run}:complete:{attempt}"),
+		}
 	}
 
 	pub fn message_id(task: Uuid, attempt: &str) -> Uuid {
@@ -311,10 +359,7 @@ impl Answer {
 
 impl crate::Run {
 	pub fn completion_key(&self) -> String {
-		match self.context.completion_attempt {
-			0 => format!("{}:complete", self.id),
-			attempt => format!("{}:complete:{attempt}", self.id),
-		}
+		Completion::run_key(self.id, self.context.completion_attempt)
 	}
 }
 

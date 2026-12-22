@@ -146,9 +146,7 @@ impl Repository {
 		let mut state = self.state.lock().unwrap();
 		state.log.push(event.clone());
 		if state.denial.as_ref() == Some(&event) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if state.failure.as_ref() == Some(&event) {
 			return Err(Error::Internal(event));
@@ -253,41 +251,29 @@ impl TransactionAuthorityScope for Control {
 			.event(format!("require:{action}:{}", resource.kind))
 	}
 	async fn inherit_task(&mut self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn inherit_local_run(&mut self, _: &RunMetadata) -> Result<()> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn source_admission(
 		&mut self,
 		_: &RunMetadata,
 		_: &str,
 	) -> Result<Option<SourceAdmission>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn run(&mut self, _: Uuid) -> Result<RunMetadata> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		Ok(self.resource("thread", id, json!({})))
 	}
 	async fn task(&mut self, _: Uuid) -> Result<Task> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn task_resource(&mut self, _: &Task) -> Result<Resource> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 }
 
@@ -320,9 +306,7 @@ impl ControlScope for Control {
 	async fn match_origin(&mut self, _: Uuid, origin: &Origin) -> Result<()> {
 		self.repository.event("match-origin")?;
 		if self.repository.state.lock().unwrap().origin.as_ref() != Some(origin) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -371,7 +355,7 @@ impl ControlScope for Control {
 		self.finished = true;
 		self.repository.event(if result.is_ok() {
 			"commit:control"
-		} else if matches!(&result, Err(Error::Forbidden(_))) {
+		} else if matches!(&result, Err(Error::Forbidden)) {
 			"rollback:denied"
 		} else {
 			"rollback:control"
@@ -672,7 +656,7 @@ async fn replay_rechecks_current_permissions_and_never_sends_another_preflight(
 	}
 	assert!(matches!(
 		submit(&repository, &principal(&origin), &manifest).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(!repository.log().iter().any(|call| call == "status"));
 	assert_eq!(
@@ -710,7 +694,7 @@ async fn preflight_reservation_is_immutable_and_denials_do_not_replace_it(
 	repository.state.lock().unwrap().log.clear();
 	assert!(matches!(
 		preflight(&repository, "aidash://untrusted", &input).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(repository.log(), Vec::<String>::new());
 }
@@ -736,7 +720,7 @@ async fn ticket_requires_an_undecided_record_and_a_pending_attempt(
 	}
 	assert!(matches!(
 		ticket(&repository, manifest.id, "aidash://peer/airy-hawk-2lu4as22").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	let calls = repository.log();
 	assert_eq!(
@@ -800,7 +784,7 @@ async fn deployment_administrator_recovery_does_not_invent_subject_authority(
 	});
 	assert!(matches!(
 		prepare_admission(&repository, &manifest.coordinator, &share).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 
@@ -878,7 +862,7 @@ async fn admission_requires_the_reserved_subject_chain_and_exact_remote_proof(
 	let mut scope = repository.control(&origin);
 	assert!(matches!(
 		check_admission(&mut scope, &repository, &prepared, &manifest.coordinator).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		repository.log().iter().any(|call| call == "remote-ticket"),
@@ -911,7 +895,7 @@ async fn read_access_rejects_current_local_identity_changes_before_policy_checks
 	}
 	assert!(matches!(
 		read_access(&repository, &manifest.coordinator, &input).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(repository.log(), ["mapped", "audit:false", "drop:control"]);
 }
@@ -1001,7 +985,7 @@ async fn live_trust_revocation_blocks_ticket_even_when_an_attempt_remains_pendin
 	}
 	assert!(matches!(
 		ticket(&repository, manifest.id, "aidash://peer/airy-hawk-2lu4as22").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(repository.log(), ["source", "trusted", "rollback:denied"]);
 }
@@ -1246,7 +1230,7 @@ async fn a_participant_admits_only_the_binding_made_for_its_own_targets(
 	repository.state.lock().unwrap().binding = Some(binding(&manifest.coordinator));
 	assert!(matches!(
 		prepare_admission(&repository, &manifest.coordinator, &own).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 
@@ -1268,7 +1252,7 @@ async fn a_participant_refuses_a_share_whose_part_is_for_another_node(
 	});
 	assert!(matches!(
 		prepare_admission(&repository, &manifest.coordinator, &other).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 

@@ -3,7 +3,7 @@ use crate::{
 	Error, Result,
 	ports::authorization::peer::{
 		PeerAdmissionRecords, PeerAdmissionRepository, PeerAdmissionScope, PeerInspectionScope,
-		PeerReceiverScope,
+		PeerReceiverScope, PeerWait,
 	},
 };
 use aidash_domain::{
@@ -12,14 +12,15 @@ use aidash_domain::{
 	federation::execution::{
 		Described, Description,
 		admission::{
-			Activation, Admission, InspectInput, Message, MessageReceipt, RemoteExecutionControl,
-			RemoteExecutionControlState, RemoteExecutionPhase, ToolAskTarget,
+			Activation, Admission, InspectInput, Message, MessageReceipt, REMOTE_WAIT_SENTENCE,
+			RemoteExecutionControl, RemoteExecutionControlState, RemoteExecutionPhase,
+			ToolAskTarget,
 		},
 	},
 	nodes::NodeName,
 	policy::SubjectKind,
 	registry::{AgentConfig, EntityRef},
-	run_state::RecoveryState,
+	run_state::{RecoveryState, RunInspection},
 	semantic::{Failure, remote::VERSION},
 };
 use serde_json::json;
@@ -59,9 +60,10 @@ fn semantic_failure(error: &Error) -> Failure {
 		Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::NodeUnreachable,
 		) => Failure::Unavailable,
-		Error::Forbidden(_) | Error::Unauthorized | Error::RemoteExecutionRefused(_) => {
-			Failure::Authority
-		}
+		Error::Forbidden
+		| Error::ForbiddenBecause(_)
+		| Error::Unauthorized
+		| Error::RemoteExecutionRefused(_) => Failure::Authority,
 		Error::Invalid(_) | Error::NotFound(_) => Failure::Configuration,
 		_ => Failure::Unavailable,
 	}
@@ -75,9 +77,7 @@ pub async fn run_grant<R: PeerAdmissionRecords + ?Sized>(
 	};
 	let description: Description = serde_json::from_value(record.description.clone())?;
 	if !record.matches_run(run, &description) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	Ok(Some(record.grant_id))
 }
@@ -96,9 +96,7 @@ pub fn validate_receiver(
 	)?;
 	description.inspection.binding_snapshot.validate()?;
 	if !description.inspection.binding_snapshot.remote {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }
@@ -153,9 +151,7 @@ pub async fn check_receiver<S: PeerReceiverScope>(
 		super::execution::inspect(scope, source, &input).await?
 	};
 	if !fresh.satisfies(&description.inspection) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	let thread = scope.resource(
 		"thread",
@@ -180,9 +176,7 @@ pub async fn check_receiver<S: PeerReceiverScope>(
 	scope.require(&task, "task.read").await?;
 	scope.require(&task, "task.execute").await?;
 	if !started && !scope.receiver_live(description.expires_at).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	Ok(())
 }
@@ -226,9 +220,7 @@ pub async fn described<R: PeerAdmissionRepository>(
 		|| description.grant_id != grant
 		|| description.task.status != TaskStatus::Open
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	Ok(reply)
 }
@@ -279,9 +271,7 @@ pub async fn admit<R: PeerAdmissionRepository>(
 				.active_installation(&description.inspection.agent)
 				.await?
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		scope
 			.insert(source, grant, &description, Uuid::new_v4())
@@ -295,9 +285,7 @@ pub async fn admit<R: PeerAdmissionRepository>(
 			));
 		};
 		if !scope.admission_live(description.expires_at).await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		scope.bind_foreign(&description, record.id, false).await?;
 		Ok(record.view(&description))
@@ -314,16 +302,12 @@ pub async fn verify<R: PeerAdmissionRepository>(
 	let record = repository
 		.verify_record(id, source)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let (scope, description) = lease(repository, receiver, source, record.grant_id).await?;
 	let result = if record.matches(&scope.identity(), scope.subjects(), &description)? {
 		Ok(true)
 	} else {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	};
 	finish(scope, result).await
 }
@@ -345,9 +329,7 @@ pub fn worker_lease_error(description: &Description, error: Error) -> Error {
 				"inspect remote execution authority",
 				"remote execution authority unavailable",
 			),
-			Error::RemoteExecutionRefused(_) => {
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			}
+			Error::RemoteExecutionRefused(_) => Error::Forbidden,
 			other => other,
 		}
 	} else {
@@ -364,9 +346,7 @@ pub async fn bind_receiver_worker<S: PeerReceiverScope>(
 ) -> Result<AgentConfig> {
 	let record = scope.required_record(run.id).await?;
 	if !record.matches(&scope.identity(), scope.subjects(), description)? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	scope.require_active(description, run.id).await?;
 	let agent = AgentConfig::from_snapshot(&description.inspection.binding_snapshot)?;
@@ -383,9 +363,7 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 	let Some(grant) = run_grant(repository, run).await? else {
 		return Ok(None);
 	};
-	let stored = repository.record(run.id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let stored = repository.record(run.id).await?.ok_or(Error::Forbidden)?;
 	let (mut scope, description, corpus_digest) =
 		match described_lease(repository, &stored.node, &run.home_node, grant).await {
 			Ok(value) => value,
@@ -423,26 +401,20 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 	let record = repository
 		.leaf_record(source, grant, id)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let description: Description = serde_json::from_value(record.description.clone())?;
 	if description.source_node != source
 		|| description.target_node != format!("{}/{receiver}", repository.node_id())
 		|| description.grant_id != grant
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	// A Home callback uses the saved description and never recursively calls Home.
 	let (mut scope, description) =
 		receiver_lease(repository, receiver, source, description).await?;
 	let result = async {
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		let run = repository.run(id).await?;
 		if run.home_node != source
@@ -451,9 +423,7 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 			|| run.agent_id != description.inspection.agent.id
 			|| run.agent_version != description.inspection.agent.version
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		scope.require_active(&description, id).await?;
 		scope.worker(false);
@@ -463,6 +433,22 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 	match result {
 		Ok(()) => Ok((scope, description)),
 		Err(error) => finish(scope, Err(error)).await,
+	}
+}
+fn run_activation(grant: Uuid, id: Uuid, run: RunInspection, wait: PeerWait) -> Activation {
+	Activation {
+		wait_resolver: wait.wait_resolver,
+		intervention: wait.intervention,
+		grant_id: grant,
+		admission_id: id,
+		run_id: id,
+		phase: run.phase().into(),
+		control: run.control.into(),
+		semantic_reason: run.recovery.as_ref().and_then(|r| r.semantic_reason),
+		context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
+		summary_exhaustion: summary_exhaustion(run.control, run.phase(), run.recovery.as_ref()),
+		declinable_call: run.declinable_call.clone(),
+		causes: run.causes.redact(REMOTE_WAIT_SENTENCE),
 	}
 }
 pub async fn activate<R: PeerAdmissionRepository>(
@@ -483,19 +469,13 @@ pub async fn activate<R: PeerAdmissionRepository>(
 			.await?,
 	)?;
 	if bound != id {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	let (mut scope, description) = lease(repository, receiver, source, grant).await?;
 	let result = async {
-		let record = scope.activation_record(id).await?.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let record = scope.activation_record(id).await?.ok_or(Error::Forbidden)?;
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		scope.bind_foreign(&description, id, true).await?;
 		scope.lock_activation(source, &description).await?;
@@ -510,22 +490,11 @@ pub async fn activate<R: PeerAdmissionRepository>(
 			|| run.agent_id != description.inspection.agent.id
 			|| run.agent_version != description.inspection.agent.version
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
-		Ok(Activation {
-			grant_id: grant,
-			admission_id: id,
-			run_id: id,
-			phase: run.phase().into(),
-			control: run.control.into(),
-			semantic_reason: run.recovery.semantic_reason,
-			context_reason: run.recovery.context_reason,
-			summary_exhaustion: summary_exhaustion(run.control, run.phase(), Some(&run.recovery)),
-			error: run.error,
-			declinable_call: None,
-		})
+		let run = RunInspection::from(run);
+		let wait = scope.activation_wait(&run).await?;
+		Ok(run_activation(grant, id, run, wait))
 	}
 	.await;
 	let result = finish(scope, result).await?;
@@ -540,41 +509,26 @@ pub async fn status<R: PeerAdmissionRepository>(
 	let Some(record) = repository.status_record(source, grant).await? else {
 		return Ok(None);
 	};
-	let run = repository.status_run(record.id, source).await?;
+	if let Some((run, wait)) = repository.status_run(record.id, source).await? {
+		return Ok(Some(run_activation(grant, record.id, run, wait)));
+	}
 	Ok(Some(Activation {
 		grant_id: grant,
 		admission_id: record.id,
 		run_id: record.id,
-		phase: run
-			.as_ref()
-			.map_or(RemoteExecutionPhase::Admitted, |r| r.phase().into()),
-		control: run.as_ref().map_or(
-			if record.cancelled {
-				RemoteExecutionControlState::Cancelled
-			} else {
-				RemoteExecutionControlState::Inactive
-			},
-			|r| r.control.into(),
-		),
-		semantic_reason: run
-			.as_ref()
-			.and_then(|r| r.recovery.as_ref())
-			.and_then(|r| r.semantic_reason),
-		context_reason: run
-			.as_ref()
-			.and_then(|r| r.recovery.as_ref())
-			.and_then(|r| r.context_reason),
-		summary_exhaustion: run
-			.as_ref()
-			.and_then(|r| summary_exhaustion(r.control, r.phase(), r.recovery.as_ref())),
-		declinable_call: run.as_ref().and_then(|r| r.declinable_call.clone()),
-		error: run.and_then(|r| {
-			r.error
-				.as_ref()
-				.map(|_| {
-					"Remote execution requires attention. Review current authority and retry controls.".into()
-				})
-		}),
+		phase: RemoteExecutionPhase::Admitted,
+		control: if record.cancelled {
+			RemoteExecutionControlState::Cancelled
+		} else {
+			RemoteExecutionControlState::Inactive
+		},
+		wait_resolver: None,
+		intervention: None,
+		semantic_reason: None,
+		context_reason: None,
+		summary_exhaustion: None,
+		declinable_call: None,
+		causes: Default::default(),
 	}))
 }
 pub async fn control<R: PeerAdmissionRepository>(
@@ -600,36 +554,34 @@ pub async fn control<R: PeerAdmissionRepository>(
 	let receiver = &admitted.receiver.node;
 	let source = admitted.sender.to_string();
 	let source = source.as_str();
-	let record = repository.record(id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let record = repository.record(id).await?.ok_or(Error::Forbidden)?;
 	if record.tenant != tenant
 		|| record.node != *receiver
 		|| record.source_node != source
 		|| record.grant_id != grant
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
 		));
 	}
 	let run = repository.inspect_run(id).await?;
 	if run.home_node != source || run_grant(repository, &run.metadata).await? != Some(grant) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
 		));
 	};
 	if matches!(
 		action,
 		RemoteExecutionControl::Resume
-			| RemoteExecutionControl::ResumeGoal { .. }
 			| RemoteExecutionControl::ResumeSettlement { .. }
 			| RemoteExecutionControl::Recompact { .. }
 	) {
-		let (scope, _) = worker_lease(repository, &run.metadata)
-			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
-			))?;
+		let (scope, _) =
+			worker_lease(repository, &run.metadata)
+				.await?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+				))?;
 		if matches!(action, RemoteExecutionControl::Recompact { .. })
 			&& scope
 				.bundle()
@@ -639,37 +591,17 @@ pub async fn control<R: PeerAdmissionRepository>(
 		{
 			return finish(
 				scope,
-				Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
 				)),
 			)
 			.await;
 		}
 		finish(scope, Ok(())).await?
 	};
-	let run = if matches!(action, RemoteExecutionControl::Cancel)
-		&& (run.control == RunControl::Cancelled || run.phase().is_terminal())
-	{
-		run
-	} else {
-		repository.control(id, &action, tool_ask).await?
-	};
+	let (run, wait) = repository.control(id, &action, tool_ask).await?;
 	repository.notify();
-	Ok(Activation {
-		grant_id: grant,
-		admission_id: id,
-		run_id: id,
-		phase: run.phase().into(),
-		control: run.control.into(),
-		semantic_reason: run.recovery.as_ref().and_then(|r| r.semantic_reason),
-		context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
-		summary_exhaustion: summary_exhaustion(run.control, run.phase(), run.recovery.as_ref()),
-		declinable_call: run.declinable_call.clone(),
-		error: run
-			.error
-			.clone()
-			.map(|_| "Remote execution requires attention.".into()),
-	})
+	Ok(run_activation(grant, id, run, wait))
 }
 /// The Home declines the call a Run is paused on. The receiver checks the record, the grant and
 /// the lease as for resuming; whether the call can be declined is the store's to say (#763).
@@ -689,50 +621,29 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 	let receiver = &admitted.receiver.node;
 	let source = admitted.sender.to_string();
 	let source = source.as_str();
-	let record = repository.record(id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let record = repository.record(id).await?.ok_or(Error::Forbidden)?;
 	if record.tenant != tenant
 		|| record.node != *receiver
 		|| record.source_node != source
 		|| record.grant_id != grant
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let run = repository.inspect_run(id).await?;
 	if run.home_node != source || run_grant(repository, &run.metadata).await? != Some(grant) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	let (scope, _) = worker_lease(repository, &run.metadata)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	finish(scope, Ok(())).await?;
-	let (run, declined) = repository
+	let (mut run, wait, declined) = repository
 		.decline_call(id, call, rest_of_run, tool_ask_key)
 		.await?;
+	run.declinable_call = None;
 	repository.notify();
 	Ok(aidash_domain::federation::execution::admission::Declined {
-		activation: Activation {
-			grant_id: grant,
-			admission_id: id,
-			run_id: id,
-			phase: run.phase().into(),
-			control: run.control.into(),
-			semantic_reason: run.recovery.as_ref().and_then(|r| r.semantic_reason),
-			context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
-			summary_exhaustion: summary_exhaustion(run.control, run.phase(), run.recovery.as_ref()),
-			declinable_call: None,
-			error: run
-				.error
-				.clone()
-				.map(|_| "Remote execution requires attention.".into()),
-		},
+		activation: run_activation(grant, id, run, wait),
 		tool: declined.tool,
 		kind: declined.kind,
 	})
@@ -746,16 +657,11 @@ pub async fn message<R: PeerAdmissionRepository>(
 ) -> Result<MessageReceipt> {
 	let run = repository.run(id).await?;
 	if run.home_node != source || run_grant(repository, &run.metadata()).await? != Some(grant) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
-	let (mut scope, _) =
-		worker_lease(repository, &run.metadata())
-			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+	let (mut scope, _) = worker_lease(repository, &run.metadata())
+		.await?
+		.ok_or(Error::Forbidden)?;
 	let preflight = async {
 		scope
 			.require(
@@ -781,16 +687,12 @@ pub async fn message<R: PeerAdmissionRepository>(
 	let key = format!("human:{id}:{}", input.id);
 	let limit = repository.message_limit(&run).await?;
 	if !home.reserve(&key, &input.content).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	// Reservation grants no permission to enqueue; reacquire current receiver authority.
 	let (scope, _) = worker_lease(repository, &run.metadata())
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let sender = scope.identity().subject;
 	if let Err(error) = scope
 		.accept_message(id, &sender, &input.content, &key, limit)

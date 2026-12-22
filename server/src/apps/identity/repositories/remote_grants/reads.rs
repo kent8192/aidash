@@ -225,9 +225,7 @@ impl SourceReadScope for Scope<'_> {
 		self.access
 			.dependency_frontier
 			.as_mut()
-			.ok_or(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(NativeError::Forbidden)?
 			.push(Reference::Admission {
 				node_id: node.into(),
 				home_node,

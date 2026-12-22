@@ -69,7 +69,9 @@ pub async fn visible(scope: &mut dyn ForeignRunReadScope, run: &RunMetadata) -> 
 	};
 	let mut snapshot = match scope.source_snapshot(record.credential_id, root).await {
 		Ok(snapshot) => snapshot,
-		Err(Error::Unauthorized | Error::Forbidden(_)) => return Ok(false),
+		Err(Error::Unauthorized | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			return Ok(false);
+		}
 		Err(error) => return Err(error),
 	};
 	let terminal_statuses: &[&str] = match run.phase.as_str() {
@@ -122,8 +124,13 @@ pub async fn visible(scope: &mut dyn ForeignRunReadScope, run: &RunMetadata) -> 
 				.catalog_entry(&definition.entry, "registry.read")
 				.await;
 			match current {
-				Ok(entry) => entry,
-				Err(Error::Forbidden(_) | Error::NotFound(_)) => return Ok(false),
+				Ok(entry) => aidash_domain::registry::bindings::memory_defaults::as_pinned(
+					entry,
+					&definition.metadata,
+				),
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+					return Ok(false);
+				}
 				Err(error) => return Err(error),
 			}
 		};

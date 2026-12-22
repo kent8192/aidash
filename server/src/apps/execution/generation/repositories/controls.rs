@@ -45,14 +45,10 @@ impl GenerationControls for NativeControls {
 	}
 	async fn visible_shared(&self, tenant: &str, id: Uuid) -> aidash_application::Result<bool> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		};
 		if identity.tenant != tenant {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		let mut access = Access::begin(&self.runtime.store, identity).await?;
 		let result = async {
@@ -76,14 +72,10 @@ impl GenerationControls for NativeControls {
 	) -> aidash_application::Result<Box<dyn GenerationControlScope>> {
 		// Generation requests are Tenant content: only a Subject controls them (#484).
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		};
 		if identity.tenancy()? != *scope {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		use aidash_domain::generation::requests::Action;
 		let access = Box::new(

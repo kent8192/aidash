@@ -131,7 +131,7 @@ pub async fn human_reads(
 pub async fn task_read(scope: &mut dyn ResourceAccessScope, id: Uuid) -> Result<Task> {
 	task_read_explained(scope, id)
 		.await?
-		.map_err(|_| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))
+		.map_err(|_| Error::Forbidden)
 }
 /// Which check refused a Task that exists: its `task.read` policy, or the Read
 /// dependencies of the Runs that produced it.
@@ -146,9 +146,7 @@ pub async fn task_read_explained(
 	scope: &mut dyn ResourceAccessScope,
 	id: Uuid,
 ) -> Result<std::result::Result<Task, TaskRefusal>> {
-	let task = scope.task_any(id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let task = scope.task_any(id).await?.ok_or(Error::Forbidden)?;
 	let resource = task_resource(scope, &task).await?;
 	if !scope.decide(&resource, "task.read").await? {
 		return Ok(Err(TaskRefusal::Policy));
@@ -165,9 +163,7 @@ pub async fn related_tasks(
 ) -> Result<()> {
 	for id in input.dependencies.iter().chain(input.parent_id.iter()) {
 		if task_read(scope, *id).await?.thread_id != thread {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 	}
 	Ok(())

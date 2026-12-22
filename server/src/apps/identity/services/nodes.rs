@@ -138,16 +138,10 @@ impl Nodes {
 					})
 					.await?
 			}
-			Actor::DeploymentAdministrator => {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			Actor::DeploymentAdministrator => return Err(Error::Forbidden),
 			Actor::Subject(identity) => {
 				if identity.tenant != tenant {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				let mut access = NativeAccess::begin(&f.store, &identity).await?;
 				let result = async {
@@ -319,17 +313,13 @@ impl Nodes {
 			// A Deployment Administrator only bypasses the grace period (ADR
 			// 0083); the rest of the lifecycle is Tenant administration (ADR 0102).
 			Actor::DeploymentAdministrator if !matches!(change, Change::Purge) => {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			Actor::DeploymentAdministrator => {
 				f.store
 					.pool
 					.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
-						let origin = origin.as_ref().ok_or(Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						))?;
+						let origin = origin.as_ref().ok_or(Error::Forbidden)?;
 						origin.require_deployment_administrator(tx, true).await?;
 						let actor = AdministrationActor::DeploymentAdministrator {
 							identity: origin.identity_id,
@@ -344,9 +334,7 @@ impl Nodes {
 			}
 			actor => {
 				if matches!(change, Change::Purge) {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				self.administrations()
 					.run(actor, origin, &tenant, async |administrator| {
@@ -632,9 +620,7 @@ async fn agent_caller(f: &Federation, run: &aidash_domain::Run) -> Result<AgentC
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
 		.grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let owner = crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
 		.await?
 		.ok_or_else(|| {
@@ -817,9 +803,7 @@ async fn agent_create(
 			);
 			if !decision.allowed {
 				*denial.lock().expect("denial lock") = Some((evaluation, decision));
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			crate::apps::identity::models::AuthorizationDecision::append(
 				tx,
@@ -848,7 +832,7 @@ async fn agent_create(
 		})
 		.await;
 	match result {
-		Err(Error::Forbidden(_)) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 			record_denial(f, &tenant, denial.into_inner().expect("denial lock")).await?;
 			Err(Error::Invalid(
 				"the person who started this conversation may not create Nodes in this Tenant (node.create)"

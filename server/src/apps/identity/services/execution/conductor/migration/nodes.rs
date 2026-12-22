@@ -205,14 +205,10 @@ async fn resolve_admitted_subnode(
 	req: &domain::PrepareRequest,
 ) -> Result<AdmittedSubnode> {
 	let (Some(grant_id), Some(task_id)) = (req.grant_id, req.task_id) else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	if req.share.stop_tasks.len() != 1 || !req.share.stop_tasks.contains(&task_id) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let admission: Option<(Uuid, bool, Value)> = native::query_as(
 		&Query::select()
@@ -232,14 +228,10 @@ async fn resolve_admitted_subnode(
 	.fetch_optional(&mut *tx)
 	.await?;
 	let Some((admission_id, admission_cancelled, description)) = admission else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	if !admits_conductor_handoff(&description, sender, &req.participant) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let local_thread: Option<Uuid> = native::query_scalar(
 		&Query::select()
@@ -254,13 +246,9 @@ async fn resolve_admitted_subnode(
 	)
 	.scalar_optional(&mut *tx)
 	.await?;
-	let subnode = local_thread.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let subnode = local_thread.ok_or(Error::Forbidden)?;
 	if req.subnode.is_some_and(|explicit| explicit != subnode) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(AdmittedSubnode {
 		subnode,
@@ -571,9 +559,7 @@ pub(crate) async fn handle_prepare(
 		|| admitted.receiver != req.participant
 		|| admitted.sender != req.coordinator
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let scope = TenancyScope::Tenant(admitted.tenant.clone());
 	batch::transaction!(&f.store.pool, &scope, async |tx| {
@@ -588,9 +574,7 @@ pub(crate) async fn handle_prepare(
 		)
 		.await?
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		prepare_participant_in(
 			&mut **tx,
@@ -684,9 +668,7 @@ pub(crate) async fn handle_apply_decision(
 	req: domain::ApplyDecisionRequest,
 ) -> Result<domain::ParticipantRecord> {
 	if !matches!(admitted.acting, Acting::Node) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let scope = TenancyScope::Tenant(admitted.tenant.clone());
 	batch::transaction!(&f.store.pool, &scope, async |tx| {
@@ -701,9 +683,7 @@ pub(crate) async fn handle_apply_decision(
 		)
 		.await?
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let subnode = resolve_migration_subnode(
 			&mut **tx,
@@ -740,9 +720,7 @@ pub(crate) async fn apply_participant_decision_in(
 		.cloned()
 		.ok_or_else(|| Error::NotFound("Participant migration preparation".into()))?;
 	if record.participant.node.as_str() != receiver_node {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if record.plan_digest != req.plan_digest {
 		return Err(Error::Conflict(
@@ -795,9 +773,7 @@ pub(crate) async fn handle_reread(
 	req: domain::RereadRequest,
 ) -> Result<domain::RereadResponse> {
 	if !matches!(admitted.acting, Acting::Node) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let scope = TenancyScope::Tenant(admitted.tenant.clone());
 	let mut tx = f.store.pool.begin(&scope).await?;
@@ -812,9 +788,7 @@ pub(crate) async fn handle_reread(
 	)
 	.await?
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let subnode = resolve_migration_subnode(
 		&mut *tx,
@@ -832,7 +806,7 @@ pub(crate) async fn handle_reread(
 		.ok_or_else(|| Error::NotFound("Multi-Node migration".into()))?;
 	let outcome = record
 		.reread(&admitted.sender, &req.plan_digest)
-		.map_err(|_| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
+		.map_err(|_| Error::Forbidden)?;
 	tx.commit().await?;
 	Ok(domain::RereadResponse {
 		migration_id: req.migration_id,
@@ -931,9 +905,7 @@ pub(crate) async fn reread_from_coordinator(
 			)
 			.await?
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let coord = record.coordinator.clone();
 		let digest = record.plan_digest.clone();
@@ -1118,9 +1090,7 @@ async fn resolve_affected_node_targets(
 			if let Some(dep) = deployment
 				&& !peer_registration_allows(tx, dep, tenant, local_node, &addr).await?
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let seat_pieces: BTreeSet<String> = pieces
 				.iter()
@@ -1207,9 +1177,7 @@ async fn coordinate_for_topology_inner(
 	};
 	let mut access = access_for_run(&f.store, &run.metadata(), true)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let tenant = access.identity.tenant.clone();
 	let outcome = async {
 		access.use_node(run.node.clone()).await?;
@@ -1241,9 +1209,7 @@ async fn coordinate_for_topology_inner(
 		if topology::team::stale_reason(&saved.document, &doc).is_some() {
 			return Ok((None, false));
 		}
-		let plan = super::parse(input)?.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let plan = super::parse(input)?.ok_or(Error::Forbidden)?;
 		if plan.mappings.iter().any(|m| m.select_holder.is_some()) {
 			return Err(Error::Refused(
 				"Submit explicit work IDs before coordinating a migration.".into(),
@@ -1550,9 +1516,7 @@ async fn finish_inner(f: &Federation, run: &Run, coordination: Coordination) -> 
 			.node_migrations
 			.coordinator
 			.get(id)
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		if record.decision != domain::CoordinatorDecision::Undecided {
 			return Ok(record.clone());
 		}
@@ -1779,7 +1743,6 @@ mod tests {
 					"pending",
 					"created_at",
 					"lease_owner",
-					"lease_until",
 				]
 				.map(Alias::new),
 			)
@@ -1799,12 +1762,18 @@ mod tests {
 				Expr::value(json!({})),
 				Expr::value(Utc::now()),
 				Expr::value(lease_owner),
-				Expr::value(lease_owner.map(|_| Utc::now() + chrono::Duration::minutes(1))),
 			])
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
 			.await
 			.unwrap();
+		if let Some(owner) = lease_owner {
+			assert!(
+				crate::apps::execution::models::RunLease::take(tx, run_id, owner, 60)
+					.await
+					.unwrap()
+			);
+		}
 	}
 
 	#[rstest::rstest]
@@ -2155,7 +2124,7 @@ mod tests {
 		};
 		assert!(matches!(
 			handle_prepare(fed.clone(), subject_admitted, bad_req.clone()).await,
-			Err(Error::Forbidden(_))
+			Err(Error::Forbidden)
 		));
 		let node_admitted = Admitted {
 			tenant: TenantName::new("acme").unwrap(),
@@ -2165,7 +2134,7 @@ mod tests {
 		};
 		assert!(matches!(
 			handle_prepare(fed.clone(), node_admitted.clone(), bad_req.clone()).await,
-			Err(Error::Forbidden(_))
+			Err(Error::Forbidden)
 		));
 
 		// Bind genuine Sub-Card admission + active leased execution -> preparation is Refused (not Ready).
@@ -2231,13 +2200,12 @@ mod tests {
 			.value(Alias::new("phase"), Expr::value("CANCELLED"))
 			.value(Alias::new("control"), Expr::value("CANCELLED"))
 			.value(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
-			.value(
-				Alias::new("lease_until"),
-				Expr::value(Option::<chrono::DateTime<Utc>>::None),
-			)
 			.and_where(Expr::col("id").eq(Expr::value(admission_id)))
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+			.await
+			.unwrap();
+		crate::apps::execution::models::RunLease::clear(&mut *tx, admission_id)
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();

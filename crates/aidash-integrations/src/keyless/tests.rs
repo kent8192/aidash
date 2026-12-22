@@ -40,7 +40,7 @@ fn each_destination_selects_its_client() {
 	));
 	assert!(matches!(
 		clients.select(&access(Some(Destination::Forbidden))),
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 
@@ -54,7 +54,7 @@ async fn a_name_resolving_to_loopback_is_refused_before_connecting() {
 		.send()
 		.await
 		.unwrap_err();
-	assert!(matches!(send_error(error), Error::Forbidden(_)));
+	assert!(matches!(send_error(error), Error::Forbidden));
 	assert!(
 		tokio::time::timeout(Duration::from_millis(200), listener.accept())
 			.await

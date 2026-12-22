@@ -115,21 +115,14 @@ fn mandatory_exposure_over_the_schema_budget_is_impossible() {
 }
 
 #[rstest]
-fn deferred_budgets_must_fit_the_model_window_where_legacy_fits() {
-	validation()
-		.bound_prompt_headroom(&snapshot(None, 10, 10, 30_000), &Value::Null)
-		.unwrap();
-	let error = validation()
+fn deferred_budgets_over_the_planning_window_leave_no_optional_quota() {
+	let remaining = validation()
 		.bound_prompt_headroom(
 			&snapshot(deferred(16_384, 32_768), 10, 10, 30_000),
 			&Value::Null,
 		)
-		.unwrap_err()
-		.to_string();
-	assert!(
-		error.contains("deferred@1 exposure budgets cannot fit"),
-		"{error}"
-	);
+		.unwrap();
+	assert_eq!(remaining, 0);
 }
 
 mod endpoints {
