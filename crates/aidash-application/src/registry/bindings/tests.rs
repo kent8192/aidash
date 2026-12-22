@@ -2661,7 +2661,7 @@ async fn semantic_query_policy_agrees_including_implicit_defaults(
 	if let Ok(snapshot) = result {
 		assert_eq!(
 			aidash_domain::registry::bindings::sources::semantic_query_policy(&snapshot).unwrap(),
-			first_query.unwrap_or_default()
+			first_query.unwrap_or_else(aidash_domain::context::source::QueryPolicy::from_omitted)
 		);
 	} else if let Err(error) = result {
 		assert!(error.to_string().contains("query policy"), "{error}");

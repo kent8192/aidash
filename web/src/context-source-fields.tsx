@@ -139,7 +139,10 @@ export function ContextSourceFields({
               </NativeSelect>
             </Field>
             <Field label={ja ? "クエリーポリシー" : "Query policy"}>
-              <NativeSelect name="source_query" defaultValue="task-inputs@1">
+              <NativeSelect name="source_query" defaultValue="">
+                <option value="">
+                  {ja ? "サーバーの既定" : "Server default"}
+                </option>
                 <option value="task-inputs@1">task-inputs@1</option>
                 <option value="accepted-inputs-first@1">
                   accepted-inputs-first@1

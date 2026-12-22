@@ -251,6 +251,7 @@ pub struct AgentPage {
 }
 
 mod contracts;
+pub mod fields;
 pub mod rules;
 pub use contracts::*;
 
@@ -280,6 +281,6 @@ pub fn execution_contract(
 		Some(HarnessContractPin::Retired(contract)) => Err(format!(
 			"Harness Contract {contract} has been retired. Use structured@4."
 		)),
-		None => Ok(Default::default()),
+		None => Ok(crate::harness_contract::HarnessContract::from_omitted()),
 	}
 }

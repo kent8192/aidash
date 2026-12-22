@@ -26,26 +26,26 @@ pub fn semantic_query_policy(snapshot: &super::super::BindingSnapshot) -> Result
 			native
 				.context_source
 				.map(|declaration| declaration.query)
-				.unwrap_or_default()
+				.unwrap_or_else(QueryPolicy::from_omitted)
 		} else if binding.definition.kind == "memory" {
 			let provider: crate::memory::ProviderConfig =
 				serde_json::from_value(binding.definition.config.clone())?;
 			provider
 				.context_source
 				.map(|declaration| declaration.query)
-				.unwrap_or_default()
+				.unwrap_or_else(QueryPolicy::from_omitted)
 		} else {
 			let source: crate::memory::SourceConfig =
 				serde_json::from_value(binding.definition.config.clone())?;
 			source
 				.context_source
 				.map(|declaration| declaration.query)
-				.unwrap_or_default()
+				.unwrap_or_else(QueryPolicy::from_omitted)
 		};
 		if selected.is_some_and(|prior| prior != query) {
 			return Err(Error::Invalid("semantic Sources require one effective query policy, including implicit task-inputs@1".into()));
 		}
 		selected = Some(query);
 	}
-	Ok(selected.unwrap_or_default())
+	Ok(selected.unwrap_or_else(QueryPolicy::from_omitted))
 }

@@ -53,8 +53,8 @@ fn explicit_policy_rejects_duplicate_tools_and_required_home_enforcement() {
 		},
 		pin: PinPolicy::Always,
 		volatility: Volatility::Step,
-		query: QueryPolicy::default(),
-		refresh: RefreshPolicy::default(),
+		query: QueryPolicy::from_omitted(),
+		refresh: RefreshPolicy::from_omitted(),
 		disclosure: SourceDisclosure {
 			previews: true,
 			query: true,

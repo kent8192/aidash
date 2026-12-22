@@ -223,8 +223,8 @@ impl NativeContext {
 			} else {
 				Volatility::Step
 			},
-			query: QueryPolicy::default(),
-			refresh: RefreshPolicy::default(),
+			query: QueryPolicy::from_omitted(),
+			refresh: RefreshPolicy::from_omitted(),
 			disclosure: SourceDisclosure::default(),
 			required_home: false,
 		}

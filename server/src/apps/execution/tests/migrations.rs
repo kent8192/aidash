@@ -5262,6 +5262,145 @@ async fn native_context_policy_sql_matches_rust(#[future] fresh_database: Migrat
 	}
 }
 
+/// Values the database admits and Rust refuses, as `(field, value, Issue)`. The
+/// migration that resolves the Issue deletes the entry; a stale one fails.
+const ADMITTED_ONLY_BY_SQL: &[(&str, &str, u32)] = &[("exposure", "legacy@1", 2137)];
+
+/// Every word the validators starting with `prefix` mention, so a value only
+/// the database knows is judged as well.
+async fn validator_words(pool: &PgPool, prefix: &str) -> BTreeSet<String> {
+	let query = Query::select()
+		.column("prosrc")
+		.from(Alias::new("pg_proc"))
+		.and_where(Expr::col("proname").like(format!("{prefix}%")))
+		.to_string(PostgresQueryBuilder);
+	let sources: Vec<String> = sqlx::query_scalar(&query).fetch_all(pool).await.unwrap();
+	assert!(!sources.is_empty(), "no validator starts with {prefix}");
+	sources
+		.iter()
+		.flat_map(|source| {
+			source.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@')))
+		})
+		.filter(|word| word.starts_with(|c: char| c.is_ascii_alphabetic()))
+		.map(str::to_owned)
+		.collect()
+}
+
+/// Every string a JSON Schema allows by name.
+fn schema_words(schema: &Value, words: &mut BTreeSet<String>) {
+	match schema {
+		Value::Object(object) => {
+			for (key, value) in object {
+				match (key.as_str(), value) {
+					("const", Value::String(word)) => {
+						words.insert(word.clone());
+					}
+					("enum", Value::Array(allowed)) => {
+						words.extend(allowed.iter().filter_map(Value::as_str).map(str::to_owned));
+					}
+					_ => schema_words(value, words),
+				}
+			}
+		}
+		Value::Array(items) => items.iter().for_each(|item| schema_words(item, words)),
+		_ => {}
+	}
+}
+
+/// The database and Rust admit the same values of every versioned policy.
+#[rstest]
+#[tokio::test]
+async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: MigrationFixture) {
+	use aidash_domain::{
+		context::source::SourceDeclaration,
+		registry::{
+			bindings::AgentBindings,
+			fields::{AGENT_REGISTRATION, OnRegister, SOURCE_REGISTRATION},
+		},
+	};
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let agent = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work"});
+	let source = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null}});
+	let agent_schema = serde_json::to_value(schemars::schema_for!(AgentBindings)).unwrap();
+	let source_schema = serde_json::to_value(schemars::schema_for!(SourceDeclaration)).unwrap();
+	let policies = |table: &'static [(&'static str, OnRegister)]| {
+		table
+			.iter()
+			// `model` is resolved from the catalog; it is not a policy.
+			.filter(|(field, class)| !matches!(class, OnRegister::Authored) && *field != "model")
+			.map(|(field, _)| *field)
+	};
+
+	// Act
+	let mut differences = BTreeSet::new();
+	for (validator, prefix, minimal, schema, fields) in [
+		(
+			"aidash_agent_bindings_is_valid",
+			"aidash_agent_",
+			&agent,
+			&agent_schema,
+			policies(AGENT_REGISTRATION),
+		),
+		(
+			"aidash_source_declaration_is_valid",
+			"aidash_source_declaration_",
+			&source,
+			&source_schema,
+			policies(SOURCE_REGISTRATION),
+		),
+	] {
+		let is_agent = validator == "aidash_agent_bindings_is_valid";
+		let mut words = validator_words(&pool, prefix).await;
+		schema_words(schema, &mut words);
+		words.insert("unknown@99".into());
+		for field in fields {
+			let mut admitted = 0;
+			let candidates = words.iter().map(|word| (word.as_str(), json!(word)));
+			for (word, value) in candidates.chain([("null", Value::Null)]) {
+				let mut config = minimal.clone();
+				// Exposure names its version beside its budgets.
+				config[field] = if field == "exposure" && !value.is_null() {
+					json!({ "version": value })
+				} else {
+					value
+				};
+				let (rust, arguments) = if is_agent {
+					(
+						serde_json::from_value::<AgentBindings>(config.clone())
+							.is_ok_and(|agent| agent.validate().is_ok()),
+						vec![config],
+					)
+				} else {
+					(
+						serde_json::from_value::<SourceDeclaration>(config.clone())
+							.is_ok_and(|source| source.validate().is_ok()),
+						vec![config, json!("workspace_retrieval")],
+					)
+				};
+				let sql = contract_accepts(&pool, validator, arguments).await;
+				if rust != sql {
+					differences.insert((field, word.to_owned(), sql));
+				}
+				admitted += usize::from(rust);
+			}
+			assert!(admitted > 0, "no value of {field} was admitted");
+		}
+	}
+
+	// Assert
+	let expected: BTreeSet<_> = ADMITTED_ONLY_BY_SQL
+		.iter()
+		.map(|(field, value, _)| (*field, (*value).to_owned(), true))
+		.collect();
+	assert_eq!(
+		differences, expected,
+		"(field, value, admitted by SQL): add a Registry migration with every policy change"
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn attachment_tools_migration_admits_and_reverses_the_new_contract(
@@ -14005,6 +14144,8 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		context_reason: None,
 		summary_exhaustion: None,
 		declinable_call: None,
+		wait_resolver: None,
+		intervention: None,
 	};
 	let mut seed = pool.begin().await.unwrap();
 	sqlx::query("SET LOCAL session_replication_role = replica")

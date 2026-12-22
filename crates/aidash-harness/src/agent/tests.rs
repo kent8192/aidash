@@ -2035,7 +2035,7 @@ fn fixture() -> Fixture {
 		capture_reconciliation: false,
 		direct_skills: vec![],
 		direct_bodies: BTreeMap::new(),
-		harness_contract: Default::default(),
+		harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 		skill_tool: false,
 		skill_revision: Mutex::new(Some(1)),
 		skill_text: Mutex::new("\nPinned Skills: review\n".into()),

@@ -1791,6 +1791,79 @@ class WaitResolverTests(unittest.TestCase):
         self.assertTrue(any("unauthorized direct PAUSED write" in e and "rogue.rs" in e for e in errors), errors)
 
 
+class RegistryPolicyTests(unittest.TestCase):
+    TOOLS = '"thread_observe",\n  "skill_list",\n  "skill_load",\n  "skill_read",\n'
+    FILES = {
+        "crates/aidash-domain/src/projection.rs": """\
+#[derive(Debug, Clone)]
+pub enum QueryPolicy {
+\t#[serde(rename = "accepted-inputs-first@1")]
+\tAcceptedInputsFirstV1,
+}
+#[derive(Debug)]
+pub enum ProjectionFamily {
+\tNative,
+}
+#[derive(Debug)]
+pub enum ExposurePolicy {
+\tLegacy,
+}
+#[derive(Default)]
+pub enum PromptCache {
+\t#[default]
+\tOff,
+}
+/// Not a versioned policy.
+#[derive(Default)]
+pub enum Offering {
+\t#[default]
+\tSelfHosted,
+}
+""",
+        static_checks.AGENT_BINDINGS_RUST: f"pub const DEFAULT_TOOLS: &[&str] = &[\n  {TOOLS}];\n",
+        static_checks.AGENT_BINDINGS_UI: f"export const defaults = [\n  {TOOLS}];\n",
+        "web/src/openrouter-model-picker.tsx": '<NativeSelect name="wire_api" defaultValue="chat">\n',
+        "web/src/fields.tsx": """\
+<NativeSelect name="source_query" defaultValue="">
+  <option value="accepted-inputs-first@1">accepted-inputs-first@1</option>
+</NativeSelect>;
+const first = query === "accepted-inputs-first@1";
+""",
+    }
+
+    def check(self, path=None, old="", new=""):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        for name, text in self.FILES.items():
+            if name == path:
+                self.assertIn(old, text)
+                text = text.replace(old, new)
+            tree.write(name, text)
+        return static_checks.check_registry_policies(tree.commit().root)
+
+    def test_passes_when_every_choice_is_left_to_registration(self):
+        self.assertEqual(self.check(), [])
+
+    def test_refuses_each_hardcoded_policy(self):
+        rust, fields = "crates/aidash-domain/src/projection.rs", "web/src/fields.tsx"
+        ui, picker = static_checks.AGENT_BINDINGS_UI, "web/src/openrouter-model-picker.tsx"
+        for path, old, new, message in (
+            (rust, "\tNative,", "\t#[default]\n\tNative,", "ProjectionFamily implements Default"),
+            (rust, "#[derive(Debug, Clone)]", "#[derive(Debug, Default)]", "QueryPolicy implements Default"),
+            (rust, "/// Not", "impl Default for ExposurePolicy {}\n/// Not", "ExposurePolicy implements Default"),
+            (rust, "pub enum ExposurePolicy", "pub enum Exposure", "names ExposurePolicy, which no longer exists"),
+            (fields, 'defaultValue=""', 'defaultValue="task-inputs@1"', 'source_query defaults to "task-inputs@1"'),
+            (fields, "const first", 'const refresh = "revision-bound@1";\nconst first', 'hardcoded "revision-bound@1"'),
+            (ui, '"thread_observe"', '"workspace_observe"', "default tool workspace_observe"),
+            (ui, '"thread_observe",', "", "differs in ['thread_observe']"),
+            (picker, '"chat"', '""', "delete its POLICY_EXCEPTIONS entry (#2138)"),
+            (rust, "#[derive(Default)]\npub enum PromptCache {\n\t#[default]", "pub enum PromptCache {", "entry (#2133)"),
+        ):
+            with self.subTest(message):
+                errors = self.check(path, old, new)
+                self.assertTrue(any(message in error for error in errors), errors)
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)
