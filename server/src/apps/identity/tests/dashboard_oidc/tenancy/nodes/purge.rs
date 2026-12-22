@@ -2058,10 +2058,16 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 	d.finish().await;
 }
 
+/// The purge commits a deleting marker before it deletes an object. When the
+/// store does not confirm the delete, the marker stays: no writer can adopt the
+/// generation that the delete may still reach.
 #[rstest::rstest]
+#[case::deleted(false)]
+#[case::delete_not_confirmed(true)]
 #[tokio::test]
 async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] unconfirmed: bool,
 ) {
 	async fn seed_receipt(
 		d: &Deployment,
@@ -2169,9 +2175,6 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 		.unwrap()
 		.pop()
 		.unwrap();
-	node_purge::purge_node(&d.federation.store, claimed)
-		.await
-		.unwrap();
 	let exclusive_digest = aidash_server::capabilities::objects::digest(exclusive);
 	let shared_digest = aidash_server::capabilities::objects::digest(shared);
 	let path = |digest: &str| {
@@ -2187,6 +2190,37 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 			.join(digest)
 			.join("g1")
 	};
+	if unconfirmed {
+		// A directory in the object's place cannot be deleted as a file.
+		let object = path(&exclusive_digest);
+		tokio::fs::remove_file(&object).await.unwrap();
+		tokio::fs::create_dir(&object).await.unwrap();
+		assert!(
+			node_purge::purge_node(&d.federation.store, claimed)
+				.await
+				.is_err()
+		);
+		let marked: Vec<(String, i64)> = sqlx::query_as(
+			"SELECT digest, storage_generation FROM core_blob_deletions WHERE tenant=$1",
+		)
+		.bind(&tenant)
+		.fetch_all(pool)
+		.await
+		.unwrap();
+		assert_eq!(marked, vec![(exclusive_digest, 1)]);
+		let catalogued: Vec<String> =
+			sqlx::query_scalar("SELECT digest FROM core_blobs WHERE tenant=$1")
+				.bind(&tenant)
+				.fetch_all(pool)
+				.await
+				.unwrap();
+		assert_eq!(catalogued, vec![shared_digest]);
+		d.finish().await;
+		return;
+	}
+	node_purge::purge_node(&d.federation.store, claimed)
+		.await
+		.unwrap();
 	assert!(!path(&exclusive_digest).exists());
 	assert_eq!(tokio::fs::read(path(&shared_digest)).await.unwrap(), shared);
 	let refs: i64 = sqlx::query_scalar(
