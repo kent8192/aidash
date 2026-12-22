@@ -50,6 +50,58 @@ impl Run {
 			.map(|snapshot| *snapshot))
 	}
 
+	/// The pinned direct External Agent seat snapshot in a Run's context, if any (ADR 0252).
+	pub(crate) async fn external_agent_seat_in(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<Option<aidash_domain::external_agent::ExternalAgentSnapshot>> {
+		let (sql, values) = Query::select()
+			.expr_as(
+				super::context_journal::json_field(Expr::col("context"), "external_agent_seat"),
+				Alias::new("seat"),
+			)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.build(PostgresQueryBuilder);
+		let Some(row) =
+			crate::database::native::Executor::optional(&mut *tx, &sql, convert_values(values))
+				.await?
+		else {
+			return Ok(None);
+		};
+		let Some(value) = row
+			.try_get::<Option<serde_json::Value>>("seat")?
+			.filter(|v| !v.is_null())
+		else {
+			return Ok(None);
+		};
+		Ok(serde_json::from_value(value).ok())
+	}
+
+	/// True only when a Run's stored context pins a direct External Agent seat (ADR 0252).
+	pub(crate) async fn is_external_agent_seat_in(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<bool> {
+		let (sql, values) = Query::select()
+			.expr_as(
+				super::context_journal::json_field(Expr::col("context"), "external_agent_seat"),
+				Alias::new("seat"),
+			)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.build(PostgresQueryBuilder);
+		let Some(row) =
+			crate::database::native::Executor::optional(&mut *tx, &sql, convert_values(values))
+				.await?
+		else {
+			return Ok(false);
+		};
+		Ok(row
+			.try_get::<Option<serde_json::Value>>("seat")?
+			.is_some_and(|seat| seat.is_object()))
+	}
+
 	/// Look up an admitted Run's immutable `context -> 'binding_snapshot'` in
 	/// the cross-request cache after PostgreSQL verifies that the Run still
 	/// exists and belongs to the expected Tenant, Node, and Thread (ADR 0116).

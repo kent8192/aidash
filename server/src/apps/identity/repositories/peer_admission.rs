@@ -45,7 +45,7 @@ async fn project_wait(
 	use crate::apps::execution::repositories::interventions;
 	use aidash_domain::{
 		RunControl,
-		run_state::{RunActivity, RunControlState, WaitKind, WaitResolver},
+		run_state::{RunActivity, RunControlState, WaitResolver},
 	};
 	if run.phase().is_terminal() {
 		return Ok(PeerWait::default());
@@ -59,15 +59,23 @@ async fn project_wait(
 	} else {
 		None
 	};
-	let settle = kind == Some(WaitKind::Settle);
+	// Settle Wait is decided by `WaitingState::Settle`, never by the
+	// diagnostic wait cause (ADR 0227 §1).
+	let settle_request = run
+		.state
+		.as_ref()
+		.and_then(|state| state.settle_wait())
+		.map(|(request_id, _)| request_id);
 	let wait_resolver = match (&run.state, &run.recovery) {
 		(Some(state), Some(recovery)) if run.control != RunControl::Paused || owner.is_some() => {
 			let control = RunControlState::from_parts(run.control, owner)?;
-			RunActivity::derive(state, recovery, control, settle.then_some(None))
+			RunActivity::derive(state, recovery, control, settle_request.map(Some))
 				.resolver()
 				.map(WaitResolver::summary)
 		}
-		_ if settle => Some(aidash_domain::run_state::WaitResolverSummary::CardSettle),
+		_ if settle_request.is_some() => {
+			Some(aidash_domain::run_state::WaitResolverSummary::CardSettle)
+		}
 		_ => owner.map(|owner| WaitResolver::from_pause_owner(owner).summary()),
 	};
 	Ok(PeerWait {

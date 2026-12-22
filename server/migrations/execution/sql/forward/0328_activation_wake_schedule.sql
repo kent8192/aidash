@@ -204,6 +204,14 @@ CREATE FUNCTION public.aidash_wait_decodable(data jsonb) RETURNS boolean
                 (COALESCE(data->'resets_at', 'null'::jsonb) = 'null'::jsonb
                     OR public.aidash_try_timestamptz(data->>'resets_at') IS NOT NULL)
                 AND public.aidash_tool_state_decodable(data->'resume')
+            WHEN 'profile_hold' THEN
+                public.aidash_try_uuid(data->>'hold_id') IS NOT NULL
+                AND public.aidash_integers_are(data, 'u64', false, ARRAY['hold_generation'])
+                AND data->>'hold' IN ('sign_in', 'api_key', 'allowance_outage')
+                AND public.aidash_tool_state_decodable(data->'resume')
+            WHEN 'settle' THEN
+                public.aidash_try_uuid(data->>'request_id') IS NOT NULL
+                AND public.aidash_resume_decodable(data->'resume')
             WHEN 'dependencies' THEN
                 public.aidash_try_timestamptz(data->>'wake_at') IS NOT NULL
                 AND data->'resume' = '{}'::jsonb
@@ -262,9 +270,10 @@ BEGIN
 END;
 $$;
 
--- The integers of `RecoveryState`, `RetryState`, `RepeatedRefusal` and
--- `ContextRetryIntervention`. A counter that is left out is zero, but it is
--- never null.
+-- The integers of `RecoveryState`, `RetryState`, `RepeatedRefusal`,
+-- `ContextRetryIntervention`, `WaitContinuation` and `ConductorRefusals`, and
+-- the request of a `ConductorRequestGate`. A counter that is left out is zero,
+-- but it is never null.
 CREATE FUNCTION public.aidash_recovery_integers_decodable(recovery jsonb) RETURNS boolean
     LANGUAGE sql IMMUTABLE
     AS $$
@@ -290,7 +299,16 @@ CREATE FUNCTION public.aidash_recovery_integers_decodable(recovery jsonb) RETURN
             OR (public.aidash_integers_are(recovery->'context_retry_intervention',
                     'u64', false, ARRAY['attempts_used'])
                 AND public.aidash_integers_are(recovery->'context_retry_intervention',
-                    'u8', false, ARRAY['retry_limit'])));
+                    'u8', false, ARRAY['retry_limit'])))
+       AND (COALESCE(recovery->'wait_continuation', 'null'::jsonb) = 'null'::jsonb
+            OR (recovery->'wait_continuation'->'filter' IS NOT NULL
+                AND public.aidash_integers_are(recovery->'wait_continuation',
+                    'i64', false, ARRAY['next_cursor', 'upper_bound_gen'])))
+       AND (COALESCE(recovery->'conductor_refusals', 'null'::jsonb) = 'null'::jsonb
+            OR public.aidash_integers_are(recovery->'conductor_refusals',
+                    'u32', false, ARRAY['count']))
+       AND (COALESCE(recovery->'conductor_request', 'null'::jsonb) = 'null'::jsonb
+            OR public.aidash_try_uuid(recovery->'conductor_request'->>'request') IS NOT NULL);
 $$;
 
 -- Whether a wait watches named Tasks (`RecoveryState::watched_tasks`): its team,
@@ -302,8 +320,16 @@ CREATE FUNCTION public.aidash_watches_tasks(recovery jsonb) RETURNS boolean
         OR COALESCE(recovery->'handoff_task', 'null'::jsonb) <> 'null'::jsonb;
 $$;
 
+-- Whether a wait ends only for the reply to its Conductor Request
+-- (`WaitFilter::ConductorReply`).
+CREATE FUNCTION public.aidash_waits_for_reply(recovery jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT COALESCE(recovery->'conductor_request', 'null'::jsonb) <> 'null'::jsonb;
+$$;
+
 -- Whether the Run can still read the Duty event that `reason` names. The same
--- rule as `deliverable_duty_event_condition` in the scheduling repository.
+-- rule as `deliverable_duty_event_condition` in `repositories/wait_events.rs`.
 CREATE FUNCTION public.aidash_duty_event_deliverable(reason text, owner text, run uuid) RETURNS boolean
     LANGUAGE sql STABLE
     AS $$
@@ -361,11 +387,13 @@ DECLARE
     v_app_expires timestamptz;
     v_base timestamptz := NULL;
     v_immediate boolean := false;
+    v_waiting boolean := NULL;
 BEGIN
     IF p_phase IN ('COMPLETED', 'FAILED', 'CANCELLED')
        OR p_control = 'PAUSED'
        OR p_revision >= 9223372036854775805
-       OR (jsonb_typeof(p_causes) = 'object' AND p_causes->'current_wait'->>'kind' = 'settle') THEN
+       -- The Card Writer owns a Run in Settle Wait, even a cancelled one.
+       OR (p_phase = 'WAITING' AND COALESCE(p_pending->'data'->>'reason', '') = 'settle') THEN
         RETURN QUERY SELECT 'event_only'::text, NULL::timestamptz;
         RETURN;
     END IF;
@@ -482,7 +510,10 @@ BEGIN
             RETURN;
         END IF;
         v_base := v_wake_at;
-        IF v_is_remote THEN
+        IF COALESCE(v_recovery->'wait_continuation', 'null'::jsonb) <> 'null'::jsonb THEN
+            -- A page of wait events is still unread, so the Run continues at once.
+            v_immediate := true;
+        ELSIF v_is_remote THEN
             v_base := LEAST(v_base, v_base_time + v_poll_delay);
         ELSIF p_id IS NOT NULL THEN
             v_team_wait := COALESCE(v_recovery->'team_wait' = 'true'::jsonb, false);
@@ -493,9 +524,11 @@ BEGIN
                AND ra.generation > v_cursor
                AND (
                    public.aidash_duty_event_deliverable(ra.reason, ra.tenant, ra.run_id)
-                   OR ra.reason LIKE 'context_retry_exhausted:%'
+                   OR starts_with(ra.reason, 'context_unreducible:')
+                   OR starts_with(ra.reason, 'context_retry_exhausted:')
                    OR (
-                       ra.reason LIKE 'thread_task:%'
+                       starts_with(ra.reason, 'thread_task:')
+                       AND NOT public.aidash_waits_for_reply(v_recovery)
                        AND (
                            NOT public.aidash_watches_tasks(v_recovery)
                            OR (
@@ -541,6 +574,37 @@ BEGIN
             v_base := v_wake_at;
         ELSE
             v_base := NULL;
+        END IF;
+        -- The shared outage the Run joined decides instead of its own reset time
+        -- (`SchedulingScope::external_agent_allowance_released`).
+        SELECT bool_or(pw.status = 'waiting')
+          INTO v_waiting
+          FROM public.external_agent_profile_waits pw
+         WHERE pw.run_id = p_id
+           AND pw.operation_id = public.aidash_try_uuid(
+                   v_data->'resume'->'wait_result'->>'operation_id')
+           AND pw.hold_kind = 'allowance_outage'
+           AND pw.status IN ('waiting', 'ready');
+        IF v_waiting THEN
+            v_base := NULL;
+        ELSIF NOT v_waiting THEN
+            v_immediate := true;
+        END IF;
+    ELSIF v_reason = 'profile_hold' THEN
+        -- The Run's own subscription to this hold generation decides. One that is
+        -- gone counts as resolved.
+        IF EXISTS (
+            SELECT 1
+              FROM public.external_agent_profile_waits pw
+             WHERE pw.run_id = p_id
+               AND pw.hold_id = public.aidash_try_uuid(v_data->>'hold_id')
+               AND pw.hold_generation = LEAST(
+                       (v_data->>'hold_generation')::numeric, 9223372036854775807)::bigint
+               AND pw.status = 'waiting'
+        ) THEN
+            v_base := NULL;
+        ELSE
+            v_immediate := true;
         END IF;
     ELSIF v_reason = 'dependencies' THEN
         v_wake_at := public.aidash_try_timestamptz(v_data->>'wake_at');
@@ -732,7 +796,7 @@ CREATE TRIGGER aidash_task_execution_wake
     EXECUTE FUNCTION public.aidash_task_execution_wake_trigger();
 
 -- Coalesce Thread and Duty events to their 2-second wake window
--- matching `team_event_after` / `thread_event_after` in domain `due()`.
+-- matching `next_wait_event` in domain `due()`.
 CREATE OR REPLACE FUNCTION public.aidash_request_activation(target uuid, cause text) RETURNS void
     LANGUAGE sql
     AS $$
@@ -745,7 +809,8 @@ CREATE OR REPLACE FUNCTION public.aidash_request_activation(target uuid, cause t
         CASE
             WHEN cause LIKE 'thread_task:%'
                  OR cause LIKE 'duty_event:%'
-                 OR cause LIKE 'context_retry_exhausted:%'
+                 OR starts_with(cause, 'context_unreducible:')
+                 OR starts_with(cause, 'context_retry_exhausted:')
                 THEN CURRENT_TIMESTAMP + interval '2 seconds'
             ELSE CURRENT_TIMESTAMP
         END
@@ -802,21 +867,23 @@ BEGIN
                AND r.phase NOT IN ('COMPLETED', 'FAILED', 'CANCELLED');
         END IF;
     ELSIF TG_TABLE_NAME = 'run_inputs' THEN
-        -- The reserved prefixes of aidash_domain::run_input and input_ledger.
-        IF starts_with(NEW.idempotency_key, 'subnode-result:')
-           OR starts_with(NEW.idempotency_key, 'team-context:')
-           OR starts_with(NEW.idempotency_key, 'background_exit:') THEN
-            IF EXISTS (
+        -- The reserved prefixes of `RunInputKind::PREFIXES`. An input that cannot
+        -- end the wait requests nothing.
+        IF NOT starts_with(NEW.idempotency_key, 'team-notice:conductor-reply:')
+           AND EXISTS (
                 SELECT 1 FROM public.task_executions r
                  WHERE r.id = NEW.run_id
                    AND r.phase = 'WAITING'
                    AND r.control = 'ACTIVE'
                    AND r.wake_kind IN ('timed', 'event_only')
                    AND (r.pending->'data'->>'reason') IN ('task_wait', 'workspace')
-                   AND public.aidash_watches_tasks(r.pending->'recovery')
-            ) THEN
-                RETURN NEW;
-            END IF;
+                   AND (public.aidash_waits_for_reply(r.pending->'recovery')
+                        OR (public.aidash_watches_tasks(r.pending->'recovery')
+                            AND (starts_with(NEW.idempotency_key, 'subnode-result:')
+                                 OR starts_with(NEW.idempotency_key, 'team-context:')
+                                 OR starts_with(NEW.idempotency_key, 'background_exit:'))))
+           ) THEN
+            RETURN NEW;
         END IF;
         PERFORM aidash_request_activation(NEW.run_id, 'input');
     ELSIF TG_TABLE_NAME = 'human_requests' THEN

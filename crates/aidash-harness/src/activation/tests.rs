@@ -656,16 +656,32 @@ impl SchedulingScope for WakeClaimScope {
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		Ok(false)
 	}
-	async fn input_after(&mut self, _: Uuid, _: i64) -> Result<bool> {
+	async fn input_after(
+		&mut self,
+		_: Uuid,
+		_: i64,
+		_: aidash_domain::run_input::InputWakeFilter,
+	) -> Result<bool> {
 		Ok(false)
 	}
 	async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
 		Ok(false)
 	}
-	async fn thread_event_after(
+	async fn profile_hold_resolved(&mut self, _: Uuid, _: Uuid, _: u64) -> Result<bool> {
+		Ok(false)
+	}
+	async fn external_agent_allowance_released(
+		&mut self,
+		_: Uuid,
+		_: Uuid,
+	) -> Result<Option<bool>> {
+		Ok(None)
+	}
+	async fn next_wait_event(
 		&mut self,
 		_: Uuid,
 		_: i64,
+		_: &aidash_domain::WaitFilter,
 	) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
 		Ok(None)
 	}

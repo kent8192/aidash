@@ -41,6 +41,8 @@ export type AcpItemMetadata = {
 export type QueueItemStatus =
   | "pending"
   | "running"
+  | "waiting_sign_in"
+  | "waiting_api_key"
   | "waiting_outage"
   | "needs_reconciliation"
   | "completed"
@@ -100,6 +102,22 @@ export type SharedOutageHold = {
   reset_at?: string | null;
   metered_fallback_forbidden: boolean;
 };
+export type AcpProfileKey = {
+  tenant: string;
+  requester_subject: string;
+  harness: "claude_code" | "codex" | "antigravity";
+};
+export type ProfileHoldKind = "sign_in" | "api_key" | "allowance_outage";
+export type ProfileHoldRecord = {
+  hold_id: string;
+  profile: AcpProfileKey;
+  kind: ProfileHoldKind;
+  hold_generation: number;
+  credential_generation: number;
+  reason: string;
+  resets_at?: string | null;
+  expired?: boolean;
+};
 export type WorkQueueSummary = {
   queue: string;
   current_wave?: string | null;
@@ -118,6 +136,7 @@ export type WorkQueueSummary = {
   breaker_hold?: BreakerHold | null;
   sign_in_hold?: SignInHold | null;
   outage_hold?: SharedOutageHold | null;
+  profile_holds?: ProfileHoldRecord[];
   items: ManifestEntry[];
 };
 /// The first items of a Work Queue failed one after another, so the host

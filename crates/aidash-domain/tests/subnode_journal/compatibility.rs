@@ -1,5 +1,6 @@
 //! Saved JSON crosses a reader upgrade without running the new writer.
 use super::*;
+use std::collections::BTreeSet;
 use topology::work_queue::execution::{ItemParticipantStatus, ItemPhase};
 
 fn stored(events: &[Event], change: Value) -> Event {
@@ -706,5 +707,858 @@ fn judge_dispatch_state_blocks_natural_expiry_and_local_not_yet_skips_lease() {
 	assert_eq!(
 		replayed.queues["q"].executions["0"].judge_not_yet_attempts,
 		1
+	);
+}
+
+#[test]
+fn legacy_topology_requests_and_proposals_replay_without_opening_requests() {
+	let (state, mut events) = setup(0);
+	let task_a = state.members["a"].task;
+	let legacy = [
+		json!({"routed":{"topology_requested":{
+			"from":"a","message":Uuid::from_u128(5),"reason":"Add a reviewer"
+		}}}),
+		json!({"routed":{"plan_proposed":{
+			"from":"a","proposal":Uuid::from_u128(6),"reason":"Split the work"
+		}}}),
+	];
+	for change in &legacy {
+		let mut event = stored(&events, change.clone());
+		event.sender_task = Some(task_a);
+		events.push(event);
+	}
+	let replayed = fold(&events).unwrap();
+	assert!(replayed.conductor_requests.is_empty());
+	assert!(!replayed.has_outstanding_conductor_requests());
+	assert_eq!(replayed.finished(), state.finished());
+	// Rewriting the stored rows adds no key, so older readers still parse them.
+	for (event, change) in events[events.len() - legacy.len()..].iter().zip(&legacy) {
+		assert_eq!(&serde_json::to_value(&event.change).unwrap(), change);
+	}
+	let snapshot = serde_json::to_value(&replayed).unwrap();
+	assert!(snapshot.get("conductor_requests").is_none(), "{snapshot}");
+	let restored: State = serde_json::from_value(snapshot.clone()).unwrap();
+	assert_eq!(serde_json::to_value(&restored).unwrap(), snapshot);
+}
+
+#[test]
+fn profile_hold_events_do_not_cancel_healthy_siblings_and_fence_stale_releases() {
+	let (mut state, mut events) = setup(2);
+	let ext_worker = Uuid::from_u128(911);
+	let ext_run = Uuid::from_u128(912);
+	let healthy_run = Uuid::from_u128(913);
+	for i in 0..2 {
+		events.push(accept(&mut state, dispatch(i)));
+	}
+	events.push(accept(
+		&mut state,
+		Change::ItemParticipantBound {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			participant: "d".into(),
+			task: ext_worker,
+			run: Some(ext_run),
+			external_agent: None,
+		},
+	));
+	events.push(accept(
+		&mut state,
+		Change::ItemRunBound {
+			queue: "q".into(),
+			item: "1".into(),
+			attempt: 1,
+			task: task(1, 1),
+			run: healthy_run,
+		},
+	));
+	let profile = aidash_domain::external_agent::AcpProfileKey::new(
+		"tenant-a",
+		"alice",
+		aidash_domain::external_agent::Harness::ClaudeCode,
+	)
+	.unwrap();
+	let h1 = Uuid::from_u128(921);
+	let h2 = Uuid::from_u128(922);
+
+	let (open1, effects1) = accept_with_effects(
+		&mut state,
+		Change::ProfileHoldOpened {
+			queue: "q".into(),
+			hold: topology::work_queue::ProfileHoldRecord {
+				hold_id: h1,
+				profile: profile.clone(),
+				kind: topology::work_queue::ProfileHoldKind::SignIn,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "sign in required".into(),
+				resets_at: None,
+				expired: false,
+			},
+			item: Some("0".into()),
+			attempt: Some(1),
+			participant: Some("d".into()),
+		},
+	);
+	assert!(effects1.is_empty());
+	events.push(open1);
+
+	let (open2, effects2) = accept_with_effects(
+		&mut state,
+		Change::ProfileHoldOpened {
+			queue: "q".into(),
+			hold: topology::work_queue::ProfileHoldRecord {
+				hold_id: h2,
+				profile: profile.clone(),
+				kind: topology::work_queue::ProfileHoldKind::SignIn,
+				hold_generation: 2,
+				credential_generation: 0,
+				reason: "re-auth required".into(),
+				resets_at: None,
+				expired: false,
+			},
+			item: Some("0".into()),
+			attempt: Some(1),
+			participant: Some("d".into()),
+		},
+	);
+	assert!(effects2.is_empty());
+	events.push(open2);
+
+	let (stale_rel, stale_effects) = accept_with_effects(
+		&mut state,
+		Change::ProfileHoldResolved {
+			queue: "q".into(),
+			hold_id: h1,
+			hold_generation: 1,
+			profile: profile.clone(),
+			kind: topology::work_queue::ProfileHoldKind::SignIn,
+			resolution: topology::work_queue::ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+			item: Some("0".into()),
+			attempt: Some(1),
+			participant: Some("d".into()),
+		},
+	);
+	assert!(stale_effects.is_empty());
+	events.push(stale_rel);
+	assert_eq!(state.queues["q"].state.profile_holds[0].hold_id, h2);
+	assert_eq!(
+		state.queues["q"].state.items["0"].status,
+		Status::WaitingSignIn
+	);
+	assert_eq!(state.queues["q"].state.items["1"].status, Status::Running);
+	assert!(state.unconfirmed_ends().is_empty());
+
+	let (rel2, effects_rel2) = accept_with_effects(
+		&mut state,
+		Change::ProfileHoldResolved {
+			queue: "q".into(),
+			hold_id: h2,
+			hold_generation: 2,
+			profile,
+			kind: topology::work_queue::ProfileHoldKind::SignIn,
+			resolution: topology::work_queue::ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+			item: Some("0".into()),
+			attempt: Some(1),
+			participant: Some("d".into()),
+		},
+	);
+	assert!(effects_rel2.is_empty());
+	events.push(rel2);
+
+	let saved: Vec<Event> = serde_json::from_value(json!(events)).unwrap();
+	let mut replayed = fold(&saved).unwrap();
+	assert!(replayed.requires_lifecycle_writer());
+	assert!(replayed.queues["q"].state.profile_holds.is_empty());
+	assert_eq!(
+		replayed.queues["q"].state.items["0"].status,
+		Status::Pending
+	);
+	assert_eq!(
+		replayed.queues["q"].state.items["1"].status,
+		Status::Running
+	);
+	assert!(replayed.current_attempt("q", "1").unwrap().runs[&healthy_run].is_live());
+	assert_eq!(
+		replayed.current_attempt("q", "0").unwrap().participants["d"].status,
+		ItemParticipantStatus::RetryPending
+	);
+	// The released attempt keeps its document until it takes a slot again.
+	assert_eq!(
+		replayed.queues["q"].executions["0"].phase,
+		ItemPhase::WaitingForRecovery
+	);
+	accept(&mut replayed, serde_json::from_value(readmit()).unwrap());
+	assert_eq!(
+		replayed.queues["q"].executions["0"].phase,
+		ItemPhase::Running
+	);
+}
+
+fn hold(
+	id: u128,
+	generation: u64,
+	kind: topology::work_queue::ProfileHoldKind,
+) -> topology::work_queue::ProfileHoldRecord {
+	topology::work_queue::ProfileHoldRecord {
+		hold_id: Uuid::from_u128(id),
+		profile: aidash_domain::external_agent::AcpProfileKey::new(
+			"tenant-a",
+			"alice",
+			aidash_domain::external_agent::Harness::ClaudeCode,
+		)
+		.unwrap(),
+		kind,
+		hold_generation: generation,
+		credential_generation: 0,
+		reason: format!("{kind:?} {generation}"),
+		resets_at: None,
+		expired: false,
+	}
+}
+
+fn open_hold(
+	hold: &topology::work_queue::ProfileHoldRecord,
+	item: usize,
+	participant: &str,
+) -> Change {
+	Change::ProfileHoldOpened {
+		queue: "q".into(),
+		hold: hold.clone(),
+		item: Some(item.to_string()),
+		attempt: Some(1),
+		participant: Some(participant.into()),
+	}
+}
+
+/// The event names one waiter. The others wait for the same hold.
+fn resolve_hold(
+	hold: &topology::work_queue::ProfileHoldRecord,
+	resolution: topology::work_queue::ProfileHoldResolution,
+) -> Change {
+	Change::ProfileHoldResolved {
+		queue: "q".into(),
+		hold_id: hold.hold_id,
+		hold_generation: hold.hold_generation,
+		profile: hold.profile.clone(),
+		kind: hold.kind,
+		resolution,
+		item: Some("0".into()),
+		attempt: Some(1),
+		participant: Some("d".into()),
+	}
+}
+
+fn seat_ids(item: usize, seat: &str) -> (Uuid, Uuid) {
+	let base = 5000 + 100 * item as u128 + u128::from(seat.as_bytes()[0]);
+	(Uuid::from_u128(base), Uuid::from_u128(base + 1000))
+}
+
+/// Items `0..items` run with seats `d` and `e`, each with a live Run.
+fn running_pairs(items: usize) -> (State, Vec<Event>) {
+	let mut doc = queue_topology(&["a", "c", "d"], "d");
+	doc["participants"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"id":"e","agent":"worker@1.0.0","why":"review"}));
+	for (from, to) in [("a", "e"), ("e", "c")] {
+		doc["threads"].as_array_mut().unwrap().push(json!({
+			"id":format!("{from}-{to}"), "participants":[from,to], "writers":[from,to],
+			"ask":[], "pass":[[from,to]], "why":"review"
+		}));
+	}
+	doc["load_balancing"][0]["members"] = json!(["d", "e"]);
+	let (mut state, mut events) = start_team(doc, &["a", "c", "d", "e"]);
+	events.push(accept(&mut state, enqueue(0, items)));
+	for i in 0..items {
+		events.push(accept(&mut state, dispatch(i)));
+		for seat in ["d", "e"] {
+			let (task, run) = seat_ids(i, seat);
+			events.push(accept(
+				&mut state,
+				Change::ItemParticipantBound {
+					queue: "q".into(),
+					item: i.to_string(),
+					attempt: 1,
+					participant: seat.into(),
+					task,
+					run: Some(run),
+					external_agent: None,
+				},
+			));
+		}
+	}
+	(state, events)
+}
+
+fn seat_status(state: &State, item: usize, seat: &str) -> ItemParticipantStatus {
+	let item = item.to_string();
+	let attempt = state.current_attempt("q", &item).unwrap();
+	let status = attempt.participants[seat].status;
+	assert_eq!(
+		state.queues["q"].executions[&item].participants[seat].status, status,
+		"the execution shows another status for {item}/{seat}"
+	);
+	status
+}
+
+#[test]
+fn releasing_a_hold_wakes_every_participant_of_every_linked_item() {
+	use topology::work_queue::{ProfileHoldKind, ProfileHoldResolution};
+	let (mut state, mut events) = running_pairs(3);
+	let first = hold(31, 1, ProfileHoldKind::SignIn);
+	for (item, seat) in [(0, "d"), (0, "e"), (1, "d"), (1, "e")] {
+		events.push(accept(&mut state, open_hold(&first, item, seat)));
+		// The Run that hit the hold ends. Its seat keeps waiting.
+		let (task, run) = seat_ids(item, seat);
+		events.push(accept(
+			&mut state,
+			Change::RunEnded {
+				run,
+				task,
+				phase: aidash_domain::RunPhase::Failed,
+			},
+		));
+	}
+	// A newer generation, reported by one seat, takes over all four.
+	let second = hold(32, 2, ProfileHoldKind::SignIn);
+	events.push(accept(&mut state, open_hold(&second, 1, "e")));
+	for (item, seat) in [(0, "d"), (0, "e"), (1, "d"), (1, "e")] {
+		assert_eq!(
+			seat_status(&state, item, seat),
+			ItemParticipantStatus::Waiting
+		);
+	}
+	assert_eq!(state.queues["q"].state.items["2"].status, Status::Running);
+
+	// Seat e of item 1 also waits for the allowance of the same profile.
+	let outage = hold(33, 1, ProfileHoldKind::AllowanceOutage);
+	events.push(accept(&mut state, open_hold(&outage, 1, "e")));
+
+	let (released, effects) = accept_with_effects(
+		&mut state,
+		resolve_hold(
+			&second,
+			ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+		),
+	);
+	events.push(released);
+	assert!(effects.is_empty());
+	for (item, seat) in [(0, "d"), (0, "e"), (1, "d")] {
+		assert_eq!(
+			seat_status(&state, item, seat),
+			ItemParticipantStatus::RetryPending
+		);
+	}
+	assert_eq!(seat_status(&state, 1, "e"), ItemParticipantStatus::Waiting);
+	let items = &state.queues["q"].state.items;
+	assert_eq!(items["0"].status, Status::Pending);
+	assert_eq!(items["1"].status, Status::WaitingOutage);
+
+	// The hold is gone, so an open that arrives late has nobody to resolve it.
+	for late in [&first, &second] {
+		let (event, reason) = step(&mut state, open_hold(late, 0, "d"));
+		events.push(event);
+		assert_eq!(reason, Some(Refusal::StaleHolder));
+	}
+	assert_eq!(state.queues["q"].state.items["0"].status, Status::Pending);
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+#[test]
+fn declining_a_hold_ends_every_linked_item_and_its_live_work() {
+	use topology::work_queue::{ProfileHoldKind, ProfileHoldResolution};
+	let (mut state, mut events) = running_pairs(3);
+	let declined = hold(41, 1, ProfileHoldKind::ApiKey);
+	for item in [0, 1] {
+		events.push(accept(&mut state, open_hold(&declined, item, "d")));
+	}
+	let (event, effects) = accept_with_effects(
+		&mut state,
+		resolve_hold(
+			&declined,
+			ProfileHoldResolution::Declined {
+				reason: "The requester declined.".into(),
+			},
+		),
+	);
+	events.push(event);
+	for item in [0, 1] {
+		assert!(effects.contains(&Effect::FailItemTask {
+			task: task(item, 1)
+		}));
+		for seat in ["d", "e"] {
+			let (task, run) = seat_ids(item, seat);
+			assert!(effects.contains(&Effect::CancelParticipantTask { task }));
+			assert!(effects.contains(&Effect::CancelRun { run }));
+			assert!(
+				state
+					.unconfirmed_ends()
+					.iter()
+					.any(|end| end.kind == EndKind::Run && end.id == run)
+			);
+		}
+		let id = item.to_string();
+		let queue = &state.queues["q"];
+		assert_eq!(queue.state.items[&id].status, Status::Failed);
+		assert_eq!(queue.executions[&id].phase, ItemPhase::Failed);
+		let attempt = state.current_attempt("q", &id).unwrap();
+		assert!(attempt.item_task_ended);
+		assert!(attempt.participants.values().all(|seat| seat.ended));
+	}
+	assert_eq!(effects.len(), 10);
+	// The unrelated item keeps running, and the breaker did not count this.
+	assert_eq!(state.queues["q"].state.items["2"].status, Status::Running);
+	assert!(state.current_attempt("q", "2").unwrap().has_live_runs());
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+fn release(credential_generation: u64) -> topology::work_queue::ProfileHoldResolution {
+	topology::work_queue::ProfileHoldResolution::Released {
+		credential_generation,
+	}
+}
+
+fn run_ended(item: usize, seat: &str, phase: aidash_domain::RunPhase) -> Change {
+	let (task, run) = seat_ids(item, seat);
+	Change::RunEnded { run, task, phase }
+}
+
+#[test]
+fn a_waiting_item_keeps_its_slot_until_its_last_sibling_stops() {
+	use topology::work_queue::ProfileHoldKind;
+	let (mut state, mut events) = running_pairs(1);
+	events.push(accept(
+		&mut state,
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
+	events.push(accept(&mut state, enqueue(1, 1)));
+	let first = hold(51, 1, ProfileHoldKind::SignIn);
+	events.push(accept(&mut state, open_hold(&first, 0, "d")));
+	// Seat e still works, so the only slot stays taken.
+	assert_eq!(
+		state.queues["q"].state.items["0"].status,
+		Status::WaitingSignIn
+	);
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+	assert!(step(&mut state.clone(), dispatch(1)).1.is_some());
+	// The item continues in the slot that it never gave up.
+	events.push(accept(&mut state, resolve_hold(&first, release(1))));
+	let queue = &state.queues["q"];
+	assert_eq!(queue.state.items["0"].status, Status::Running);
+	assert_eq!(queue.executions["0"].phase, ItemPhase::Running);
+	assert_eq!(queue.state.running_count(), 1);
+	assert_eq!(
+		seat_status(&state, 0, "d"),
+		ItemParticipantStatus::RetryPending
+	);
+	assert_eq!(seat_status(&state, 0, "e"), ItemParticipantStatus::Working);
+	assert!(
+		step(
+			&mut state.clone(),
+			serde_json::from_value(readmit()).unwrap()
+		)
+		.1
+		.is_some()
+	);
+
+	// Once the sibling stops as well, the slot is free for another item, and the
+	// released item takes its turn like any other.
+	let second = hold(52, 2, ProfileHoldKind::SignIn);
+	events.push(accept(&mut state, open_hold(&second, 0, "d")));
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+	events.push(accept(
+		&mut state,
+		run_ended(0, "e", aidash_domain::RunPhase::Completed),
+	));
+	assert_eq!(state.queues["q"].state.running_count(), 0);
+	events.push(accept(&mut state, dispatch(1)));
+	events.push(accept(&mut state, resolve_hold(&second, release(2))));
+	assert_eq!(state.queues["q"].state.items["0"].status, Status::Pending);
+	let (_, reason) = step(&mut state.clone(), dispatch_with(0, task(0, 2), false));
+	assert!(reason.is_some());
+	let (_, reason) = step(
+		&mut state.clone(),
+		serde_json::from_value(readmit()).unwrap(),
+	);
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	events.push(accept(&mut state, settle(1, task(1, 1), done())));
+	events.push(accept(
+		&mut state,
+		serde_json::from_value(readmit()).unwrap(),
+	));
+	assert_eq!(state.queues["q"].state.items["0"].status, Status::Running);
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+#[test]
+fn a_seat_waits_until_its_last_hold_is_released_in_either_order() {
+	use topology::work_queue::ProfileHoldKind;
+	let sign_in = hold(61, 1, ProfileHoldKind::SignIn);
+	let outage = hold(62, 1, ProfileHoldKind::AllowanceOutage);
+	for (first, last) in [(&sign_in, &outage), (&outage, &sign_in)] {
+		let (mut state, mut events) = running_pairs(1);
+		for hold in [&sign_in, &outage] {
+			events.push(accept(&mut state, open_hold(hold, 0, "d")));
+		}
+		events.push(accept(&mut state, resolve_hold(first, release(1))));
+		assert_eq!(seat_status(&state, 0, "d"), ItemParticipantStatus::Waiting);
+		let seat = &state.current_attempt("q", "0").unwrap().participants["d"];
+		assert_eq!(seat.held_by_hold_ids, BTreeSet::from([last.hold_id]));
+		assert_eq!(seat.wait_reason.as_deref(), Some(last.reason.as_str()));
+		events.push(accept(&mut state, resolve_hold(last, release(1))));
+		assert_eq!(
+			seat_status(&state, 0, "d"),
+			ItemParticipantStatus::RetryPending
+		);
+		assert_eq!(json!(fold(&events).unwrap()), json!(state));
+	}
+}
+
+#[test]
+fn a_late_refusal_ends_only_the_items_that_waited_for_its_generation() {
+	use topology::work_queue::{ProfileHoldKind, ProfileHoldResolution};
+	let refused = hold(63, 1, ProfileHoldKind::ApiKey);
+	let next = hold(64, 2, ProfileHoldKind::ApiKey);
+	let (mut state, mut events) = running_pairs(2);
+	events.push(accept(&mut state, open_hold(&refused, 0, "d")));
+	// The refusal of the first hold is not delivered yet when item 1 opens the next.
+	events.push(accept(&mut state, open_hold(&next, 1, "d")));
+	let held = |state: &State, item: usize| {
+		state.queues["q"].state.items[&item.to_string()]
+			.held_by_hold_ids
+			.clone()
+	};
+	assert_eq!(held(&state, 0), BTreeSet::from([refused.hold_id]));
+	assert_eq!(held(&state, 1), BTreeSet::from([next.hold_id]));
+	events.push(accept(
+		&mut state,
+		resolve_hold(
+			&refused,
+			ProfileHoldResolution::Declined {
+				reason: "no key".into(),
+			},
+		),
+	));
+	let status = |state: &State, item: &str| state.queues["q"].state.items[item].status;
+	assert_eq!(status(&state, "0"), Status::Failed);
+	assert_eq!(status(&state, "1"), Status::WaitingApiKey);
+	events.push(accept(&mut state, resolve_hold(&next, release(1))));
+	assert_eq!(status(&state, "0"), Status::Failed);
+	assert_eq!(
+		seat_status(&state, 1, "d"),
+		ItemParticipantStatus::RetryPending
+	);
+	assert!(state.queues["q"].state.profile_holds.is_empty());
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+fn open_reconciliation(item: usize, participant: &str, request: Uuid) -> Change {
+	Change::ItemReconciliationOpened {
+		queue: "q".into(),
+		item: item.to_string(),
+		attempt: 1,
+		participant: participant.into(),
+		request,
+		reason: "The connection was lost after the prompt.".into(),
+	}
+}
+
+fn close_reconciliation(item: usize, request: Uuid) -> Change {
+	Change::ItemReconciliationClosed {
+		queue: "q".into(),
+		item: item.to_string(),
+		attempt: 1,
+		request,
+	}
+}
+
+#[test]
+fn a_profile_hold_never_answers_an_unreconciled_operation() {
+	use topology::work_queue::ProfileHoldKind;
+	let request = Uuid::from_u128(71);
+	let sign_in = hold(72, 1, ProfileHoldKind::SignIn);
+	for reconciliation_first in [true, false] {
+		let (mut state, mut events) = running_pairs(1);
+		let mut opens = [
+			open_reconciliation(0, "d", request),
+			open_hold(&sign_in, 0, "e"),
+		];
+		if !reconciliation_first {
+			opens.reverse();
+		}
+		for change in opens {
+			events.push(accept(&mut state, change));
+		}
+		// The Run that hit the hold ends. The Run that asks stays alive.
+		events.push(accept(
+			&mut state,
+			run_ended(0, "e", aidash_domain::RunPhase::Completed),
+		));
+		let status = |state: &State| state.queues["q"].state.items["0"].status;
+		assert_eq!(status(&state), Status::NeedsReconciliation);
+		// Both seats wait, so another item may use the slot.
+		assert_eq!(state.queues["q"].state.running_count(), 0);
+		events.push(accept(&mut state, resolve_hold(&sign_in, release(1))));
+		assert_eq!(status(&state), Status::NeedsReconciliation);
+		assert!(
+			step(
+				&mut state.clone(),
+				serde_json::from_value(readmit()).unwrap()
+			)
+			.1
+			.is_some()
+		);
+		events.push(accept(&mut state, close_reconciliation(0, request)));
+		assert_eq!(status(&state), Status::Pending);
+		// The Run that asked is still alive and continues with the answer.
+		assert_eq!(seat_status(&state, 0, "d"), ItemParticipantStatus::Working);
+		let (_, reason) = step(&mut state.clone(), close_reconciliation(0, request));
+		assert_eq!(reason, Some(Refusal::StaleHolder));
+		events.push(accept(
+			&mut state,
+			serde_json::from_value(readmit()).unwrap(),
+		));
+		assert_eq!(status(&state), Status::Running);
+		assert_eq!(json!(fold(&events).unwrap()), json!(state));
+	}
+}
+
+#[test]
+fn an_item_that_gave_its_slot_back_takes_one_only_by_readmission() {
+	let (mut state, mut events) = running_pairs(1);
+	events.push(accept(
+		&mut state,
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
+	let enqueued = accept(&mut state, enqueue(1, 1));
+	events.push(enqueued);
+	let requests = [Uuid::from_u128(91), Uuid::from_u128(92)];
+	for (seat, request) in ["d", "e"].into_iter().zip(requests) {
+		events.push(accept(&mut state, open_reconciliation(0, seat, request)));
+	}
+	assert_eq!(state.queues["q"].state.running_count(), 0);
+	events.push(accept(&mut state, dispatch(1)));
+	// One answer is not enough, and the slot belongs to item 1 now.
+	events.push(accept(&mut state, close_reconciliation(0, requests[0])));
+	let status = |state: &State| state.queues["q"].state.items["0"].status;
+	assert_eq!(status(&state), Status::NeedsReconciliation);
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+	events.push(accept(&mut state, close_reconciliation(0, requests[1])));
+	assert_eq!(status(&state), Status::Pending);
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+	let readmission = || serde_json::from_value::<Change>(readmit()).unwrap();
+	assert!(step(&mut state.clone(), readmission()).1.is_some());
+	events.push(accept(&mut state, settle(1, task(1, 1), done())));
+	events.push(accept(&mut state, readmission()));
+	assert_eq!(status(&state), Status::Running);
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+#[test]
+fn a_reconciliation_ends_with_the_run_that_asked() {
+	let request = Uuid::from_u128(81);
+	let (mut state, _) = running_pairs(1);
+	accept(&mut state, open_reconciliation(0, "d", request));
+	// Seat e still works, so the item keeps its slot.
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+	accept(
+		&mut state,
+		run_ended(0, "d", aidash_domain::RunPhase::Cancelled),
+	);
+	let item = &state.queues["q"].state.items["0"];
+	assert!(item.unreconciled.is_empty());
+	assert_eq!(item.status, Status::Running);
+	assert_eq!(
+		seat_status(&state, 0, "d"),
+		ItemParticipantStatus::Cancelled
+	);
+}
+
+#[test]
+fn a_sibling_failure_ends_a_waiting_item_as_failed() {
+	use topology::work_queue::ProfileHoldKind;
+	let sign_in = hold(91, 1, ProfileHoldKind::SignIn);
+	for released_first in [false, true] {
+		let (mut state, mut events) = running_pairs(1);
+		events.push(accept(&mut state, open_hold(&sign_in, 0, "d")));
+		events.push(accept(
+			&mut state,
+			run_ended(0, "e", aidash_domain::RunPhase::Failed),
+		));
+		if released_first {
+			events.push(accept(&mut state, resolve_hold(&sign_in, release(1))));
+		}
+		// A retry or a success cannot come from an item that waits.
+		let (_, reason) = step(
+			&mut state.clone(),
+			settle(0, task(0, 1), Outcome::Retry("again".into())),
+		);
+		assert_eq!(reason, Some(Refusal::StaleHolder));
+		let (failed, effects) = accept_with_effects(
+			&mut state,
+			settle(
+				0,
+				task(0, 1),
+				Outcome::Failed("The file is corrupt.".into()),
+			),
+		);
+		events.push(failed);
+		assert!(effects.contains(&Effect::FailItemTask { task: task(0, 1) }));
+		assert!(effects.contains(&Effect::CancelRun {
+			run: seat_ids(0, "d").1
+		}));
+		if !released_first {
+			events.push(accept(&mut state, resolve_hold(&sign_in, release(1))));
+		}
+		let queue = &state.queues["q"];
+		assert_eq!(queue.state.items["0"].status, Status::Failed);
+		assert_eq!(queue.state.circuit_breaker.consecutive_logical_failures, 1);
+		assert_eq!(json!(fold(&events).unwrap()), json!(state));
+	}
+}
+
+#[test]
+fn a_refused_item_fails_without_the_circuit_breaker_and_leaves_no_hold() {
+	use topology::work_queue::ProfileHoldKind;
+	let (mut state, mut events) = running_pairs(1);
+	// The sibling waits for the account, so the item is parked when the seat that
+	// drove the sign-in learns of the refusal.
+	let api_key = hold(92, 1, ProfileHoldKind::ApiKey);
+	events.push(accept(&mut state, open_hold(&api_key, 0, "d")));
+	let (refused, effects) = accept_with_effects(
+		&mut state,
+		settle(
+			0,
+			task(0, 1),
+			Outcome::Refused("The requester declined.".into()),
+		),
+	);
+	events.push(refused);
+	assert!(effects.contains(&Effect::FailItemTask { task: task(0, 1) }));
+	let queue = &state.queues["q"];
+	assert_eq!(queue.state.items["0"].status, Status::Failed);
+	assert_eq!(queue.state.circuit_breaker.consecutive_logical_failures, 0);
+	assert!(queue.state.circuit_breaker.unsettled.is_empty());
+	assert!(queue.state.profile_holds.is_empty());
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+#[test]
+fn historical_external_agent_topology_and_legacy_outage_replay_cleanly() {
+	let trace = Uuid::from_u128(77);
+	let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+	let doc: topology::Topology = serde_json::from_value(json!({
+		"participants": [
+			{"id": "ext", "external_agent": "claude-ext@1.0.0", "why": "legacy seat"},
+			{"id": "helper", "agent": "worker@1.0.0", "why": "helper"},
+			{"id": "collector", "agent": "collector@1.0.0", "why": "collector"}
+		],
+		"threads": [
+			{
+				"id": "t1",
+				"participants": ["ext", "helper"],
+				"writers": ["ext", "helper"],
+				"ask": [["ext", "helper"]],
+				"pass": [],
+				"why": "pre-ADR-0252 outgoing ask"
+			},
+			{
+				"id": "t2",
+				"participants": ["ext", "collector"],
+				"writers": ["ext"],
+				"ask": [],
+				"pass": [["ext", "collector"]],
+				"why": "exit"
+			}
+		],
+		"entry_points": ["ext"],
+		"exit_points": ["collector"],
+		"why_entry_exit": "historical replay"
+	}))
+	.unwrap();
+	assert!(
+		topology::validate(&doc, &topology::ALL_PARTICIPANTS)
+			.iter()
+			.any(|v| v.code == "external_agent_ask")
+	);
+	// A new command meets today's rules, whatever the caller checked before.
+	let (_, reason) = step(
+		&mut State::default(),
+		Change::TopologyApplied(Box::new(AppliedTopology {
+			document: doc.clone(),
+			conductor: Uuid::from_u128(78),
+			links: BTreeMap::new(),
+			limits: BTreeMap::new(),
+			bindings: BTreeMap::new(),
+		})),
+	);
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	let applied = Event {
+		sender_task: None,
+		sequence: 1,
+		cause: None,
+		dedup_key: "hist-1".into(),
+		trace_id: trace,
+		at,
+		change: Change::TopologyApplied(Box::new(AppliedTopology {
+			document: doc,
+			conductor: Uuid::from_u128(78),
+			links: BTreeMap::new(),
+			limits: BTreeMap::new(),
+			bindings: BTreeMap::new(),
+		})),
+		send_hold: None,
+		additional_send_holds: vec![],
+	};
+	assert!(fold(&[applied]).is_ok());
+
+	// Legacy Outcome::Outage, Outcome::Reconcile, and HoldReleased { sign_in: false } replay cleanly.
+	let (mut state, mut events) = setup(2);
+	events.push(accept(&mut state, dispatch(0)));
+	events.push(accept(&mut state, dispatch(1)));
+	push(
+		&mut events,
+		json!({"settled":{
+			"queue":"q","item":"0","task":task(0,1),
+			"outcome":{"outage":{
+				"profile":{"requester":"alice","harness":"claude_code"},
+				"reset_at":null,
+				"reason":"legacy outage"
+			}}
+		}}),
+	);
+	push(
+		&mut events,
+		json!({"settled":{
+			"queue":"q","item":"1","task":task(1,1),
+			"outcome":{"reconcile":"legacy disconnect"}
+		}}),
+	);
+	push(
+		&mut events,
+		json!({"hold_released":{"queue":"q","sign_in":false}}),
+	);
+	let replayed = fold(&events).unwrap();
+	assert!(replayed.queues["q"].state.outage_hold.is_none());
+	assert_eq!(
+		replayed.queues["q"].state.items["0"].status,
+		Status::Pending
+	);
+	assert_eq!(
+		replayed.queues["q"].state.items["1"].status,
+		Status::NeedsReconciliation
 	);
 }

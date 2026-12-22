@@ -374,6 +374,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 				from: "lead".into(),
 				proposal: Uuid::new_v4(),
 				reason: "Review the same proposal".into(),
+				request_id: None,
 			})
 		};
 		let repeated_hold = script.len() as u64 + 3;
@@ -435,6 +436,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 					from: "lead".into(),
 					proposal: Uuid::new_v4(),
 					reason: "Review the plan".into(),
+					request_id: None,
 				}),
 			),
 			(None, handoff()),
@@ -1134,6 +1136,7 @@ async fn failed_item_notification_is_recoverable_without_readmitting_the_task(
 			vec![PendingItemNotice {
 				recipient: Some("collector".into()),
 				messages: vec!["Unreadable".into()],
+				pieces: Vec::new(),
 			}]
 		} else {
 			Vec::new()

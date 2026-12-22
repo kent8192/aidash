@@ -33,9 +33,10 @@ impl<'a> Recipient<'a> {
 		let identity = grant.identity();
 		let initial = ExecutionGrant::from(grant);
 		let metadata = run.metadata();
-		if tx.scope() != Some(&identity.tenancy()?)
-			|| !initial.matches_worker(store.deployment.as_str(), &metadata)
-		{
+		let grant_matched = initial.matches_worker(store.deployment.as_str(), &metadata)
+			|| (run.context.is_external_agent_seat()
+				&& initial.matches_external_worker(store.deployment.as_str(), &metadata));
+		if tx.scope() != Some(&identity.tenancy()?) || !grant_matched {
 			return Err(Error::Forbidden);
 		}
 

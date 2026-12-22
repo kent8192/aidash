@@ -268,7 +268,12 @@ impl World {
 		run.state = RunState::Failed(TerminalState {});
 		run.causes = summary_rejected();
 		self.store
-			.save_run(&self.acme, &run, self.worker, "execution.failed")
+			.save_run(
+				&self.acme,
+				&run,
+				self.worker,
+				aidash_domain::run_state::RunEventKind::Failed,
+			)
 			.await
 			.unwrap();
 		let task = self.task().await;
@@ -764,7 +769,12 @@ async fn an_end_names_a_call_the_run_moved_on_from(
 	let mut thinking = w.run().await;
 	thinking.state = RunState::Thinking(Default::default());
 	w.store
-		.save_run(&w.acme, &thinking, w.worker, "execution.message_received")
+		.save_run(
+			&w.acme,
+			&thinking,
+			w.worker,
+			aidash_domain::run_state::RunEventKind::MessageReceived,
+		)
 		.await
 		.unwrap();
 	w.lease_again().await;
@@ -1180,7 +1190,12 @@ async fn a_parent_that_does_not_complete_still_names_the_children_it_abandoned(
 	run.causes = summary_rejected();
 	let saved = w
 		.store
-		.save_run(&w.acme, &run, w.worker, "execution.failed")
+		.save_run(
+			&w.acme,
+			&run,
+			w.worker,
+			aidash_domain::run_state::RunEventKind::Failed,
+		)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -1252,7 +1267,12 @@ async fn a_frozen_settlement_keeps_its_content_and_version(
 	run.state = RunState::Failed(TerminalState {});
 	run.causes = RunCauses::default();
 	w.store
-		.save_run(&w.acme, &run, w.worker, "execution.failed")
+		.save_run(
+			&w.acme,
+			&run,
+			w.worker,
+			aidash_domain::run_state::RunEventKind::Failed,
+		)
 		.await
 		.unwrap();
 	assert_eq!(w.settled().await, first.record);

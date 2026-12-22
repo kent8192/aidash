@@ -591,6 +591,25 @@ async fn a_subject_keeps_its_contract_and_may_not_send_administrator_fields(
 		)
 		.await;
 	assert_eq!(status, 400, "{body}");
+	// The persisted write keeps a Safety Stop: the Subject's weaker Pause
+	// changes neither the control source nor the open Intervention (ADR 0101).
+	let (status, body) = w.stop(w.run, Uuid::new_v4(), "pause", 1).await;
+	assert_eq!(status, 200, "{body}");
+	let stopped = w.facts(w.run).await;
+	assert_eq!(stopped["control_source"], "deployment_administrator");
+	let (status, body) = w
+		.post(&w.subject, w.run, None, json!({"action":"pause"}))
+		.await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(w.facts(w.run).await, stopped);
+	assert_eq!(
+		w.count(
+			"SELECT count(*) FROM run_interventions WHERE state = 'open' AND kind = 'safety_stop'"
+		)
+		.await,
+		1,
+		"the Safety Stop's Intervention stays open"
+	);
 	w.f.store.pool.clone().close().await;
 }
 

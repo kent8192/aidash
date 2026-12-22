@@ -16,7 +16,7 @@ use crate::{
 		workspaces::{
 			models::ChannelAttachment,
 			repositories::{
-				lineage::outputs::{ItemFile, item_result_digest},
+				lineage::outputs::{ItemFile, item_result_digest, last_space_file_in},
 				scratch,
 			},
 		},
@@ -26,7 +26,10 @@ use crate::{
 use aidash_application::ports::blob_store::BlobStore;
 use aidash_domain::{
 	nodes::NodeName,
-	settlement::{DeliverableBinding, DeliverableId, ReadPlaces, Sha256Digest, UnverifiableReason},
+	settlement::{
+		DeliverableBinding, DeliverableId, ReadPlaces, Sha256Digest, SpaceBaseRead,
+		UnverifiableReason,
+	},
 };
 use reinhardt::db::orm::Model as _;
 use reinhardt::query::{
@@ -55,8 +58,12 @@ pub(crate) enum PilotReadOutcome {
 		/// Where the consumer read each file. `None` when it read none itself.
 		places: Option<ReadPlaces>,
 	},
-	/// A file the item handed over is confirmed absent (repairable, no taint).
-	MissingExpectedOutput(String),
+	/// A file the item handed over is absent (repairable, no taint).
+	MissingExpectedOutput {
+		detail: String,
+		/// Where the consumer looked for each file, as for a read.
+		places: Option<ReadPlaces>,
+	},
 	/// Nothing is known yet (never creates Deliverable Taint).
 	Unverifiable {
 		reason: UnverifiableReason,
@@ -74,8 +81,8 @@ pub(crate) enum Standing {
 	/// The consumer may read what is there, but a file is gone or replaced, or
 	/// lies at another place than the one that was read.
 	Changed,
-	/// Somebody is publishing into the Space of the result, so nothing about its
-	/// files is certain in this transaction.
+	/// Somebody is publishing into the Space of the result, or has since the read,
+	/// so nothing the read showed about its files is certain.
 	Busy,
 }
 
@@ -85,8 +92,8 @@ pub(crate) trait ConsumerReader: Send + Sync {
 	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome;
 	/// How the result stands for the consumer in the host's own transaction, after
 	/// a read at `places`. It stays so until that transaction ends. Asks the
-	/// database only: a Space Base that moved on counts as a change, and so does a
-	/// file that is now found elsewhere. The next read opens both outside the
+	/// database only: a Space Base that moved on counts as busy, and a file that is
+	/// now found elsewhere as a change. The next read opens both outside the
 	/// transaction.
 	async fn standing_in(
 		&self,
@@ -120,11 +127,22 @@ pub(super) enum Found {
 	Absent,
 }
 
-/// One version of a Space Base.
+/// A Space Base at one moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Base {
 	digest: String,
 	bytes: u64,
+	/// See [`SpaceBaseRead::position`].
+	position: Option<i64>,
+}
+
+impl Base {
+	fn seen(&self) -> Result<SpaceBaseRead> {
+		Ok(SpaceBaseRead {
+			version: Sha256Digest::parse(&self.digest)?,
+			position: self.position,
+		})
+	}
 }
 
 /// The Space the consumer's sandbox mounts. One pass over the files reads it
@@ -143,7 +161,7 @@ impl ThreadSpace {
 		files: &[ItemFile],
 	) -> Result<Option<Self>> {
 		match Self::id(access, tenant, thread, files).await? {
-			Some(id) => Self::at(access, id).await.map(Some),
+			Some(id) => Self::at(access, tenant, id).await.map(Some),
 			None => Ok(None),
 		}
 	}
@@ -162,7 +180,7 @@ impl ThreadSpace {
 		if !task_pods::try_lock_space(&mut **access.tx, tenant, id).await? {
 			return Ok(Held::Busy);
 		}
-		Self::at(access, id)
+		Self::at(access, tenant, id)
 			.await
 			.map(|space| Held::Free(Some(space)))
 	}
@@ -185,7 +203,10 @@ impl ThreadSpace {
 			.map(Some)
 	}
 
-	async fn at(access: &mut Access, id: Uuid) -> Result<Self> {
+	/// Without the lock a publication can come between the two queries. The pair is
+	/// then one that never was, and no later look finds it again.
+	async fn at(access: &mut Access, tenant: &str, id: Uuid) -> Result<Self> {
+		let position = last_space_file_in(&mut **access.tx, tenant, id).await?;
 		let base = SpaceBaseVersion::objects()
 			.filter(SpaceBaseVersion::field_scratch_space_id().eq(id))
 			.filter(SpaceBaseVersion::field_is_current().eq(true))
@@ -196,13 +217,14 @@ impl ThreadSpace {
 			.map(|version| Base {
 				digest: version.digest,
 				bytes: version.manifest_bytes as u64,
+				position,
 			});
 		Ok(Self { id, base })
 	}
 
-	/// The digest of the version every file of the pass is looked up in.
-	pub(super) fn digest(&self) -> Option<&str> {
-		self.base.as_ref().map(|base| base.digest.as_str())
+	/// The Space Base every file of the pass is looked up in.
+	pub(super) fn seen(&self) -> Result<Option<SpaceBaseRead>> {
+		self.base.as_ref().map(Base::seen).transpose()
 	}
 }
 
@@ -262,13 +284,13 @@ impl<'a> ConsumerRunReader<'a> {
 	}
 
 	/// Find every file and its place through the consumer's current access, with
-	/// the digest of the one Space Base version all of them were looked up in.
+	/// the places as a proof names them. All of them were looked up in one Space Base.
 	async fn locate<'f>(
 		&self,
 		tenant: &str,
 		consumer: Uuid,
 		files: &'f [ItemFile],
-	) -> Result<(Vec<(Found, Option<&'f DeliverableBinding>)>, Option<String>)> {
+	) -> Result<(Vec<(Found, Option<&'f DeliverableBinding>)>, ReadPlaces)> {
 		let (mut access, thread) = self.access(tenant, consumer).await?;
 		let looked: Result<(Option<ThreadSpace>, Vec<Sighting<'f>>)> = async {
 			let space = ThreadSpace::of(&mut access, tenant, thread, files).await?;
@@ -286,6 +308,8 @@ impl<'a> ConsumerRunReader<'a> {
 			Some(base) => self.manifest(tenant, base).await?,
 			None => BTreeMap::new(),
 		};
+		let seen = base.as_ref().map(Base::seen).transpose()?;
+		let places = read_places(lookups.iter().map(|(_, place)| *place), seen.as_ref())?;
 		let found = lookups
 			.into_iter()
 			.map(|(lookup, place)| {
@@ -298,7 +322,7 @@ impl<'a> ConsumerRunReader<'a> {
 				(found, place)
 			})
 			.collect();
-		Ok((found, base.map(|base| base.digest)))
+		Ok((found, places))
 	}
 
 	async fn manifest(&self, tenant: &str, space: &Base) -> Result<BTreeMap<String, String>> {
@@ -328,7 +352,7 @@ impl<'a> ConsumerRunReader<'a> {
 				detail: "The pilot sample has no recorded result yet.".into(),
 			});
 		};
-		let (found, _) = self.locate(tenant, consumer, &result.files).await?;
+		let (found, before) = self.locate(tenant, consumer, &result.files).await?;
 		let blobs = self.f.store.capabilities.blob_store().await?;
 		let mut observed: Vec<(DeliverableId, Sha256Digest)> = Vec::with_capacity(found.len());
 		let mut mismatched = Vec::new();
@@ -364,21 +388,24 @@ impl<'a> ConsumerRunReader<'a> {
 			observed.push((file.deliverable, digest));
 		}
 		// The read took time. What counts is what the consumer may read now.
-		let (current, space_base) = self.locate(tenant, consumer, &result.files).await?;
-		if current != found {
+		// The same content again does not mean that nobody published in between.
+		let (current, places) = self.locate(tenant, consumer, &result.files).await?;
+		if current != found || places != before {
 			return Ok(PilotReadOutcome::Unverifiable {
 				reason: UnverifiableReason::PublicationPending,
 				detail: "The delivered result changed while the consumer read it.".into(),
 			});
 		}
+		let places = Some(places);
 		// Changed content is a fact about a file and taints it. It outweighs a
 		// file that is gone, which a repair can still bring, and both outweigh
 		// one that is only late.
 		if mismatched.is_empty() {
 			if let Some(place) = missing {
-				return Ok(PilotReadOutcome::MissingExpectedOutput(format!(
-					"The consumer found no {place}."
-				)));
+				return Ok(PilotReadOutcome::MissingExpectedOutput {
+					detail: format!("The consumer found no {place}."),
+					places,
+				});
 			}
 			if let Some(place) = pending {
 				return Ok(PilotReadOutcome::Unverifiable {
@@ -397,10 +424,7 @@ impl<'a> ConsumerRunReader<'a> {
 				)?
 			},
 			mismatched,
-			places: Some(read_places(
-				current.iter().map(|(_, place)| *place),
-				space_base.as_deref(),
-			)?),
+			places,
 		})
 	}
 }
@@ -490,10 +514,10 @@ fn place_name(file: &ItemFile) -> String {
 	}
 }
 
-/// The places of a read. `space_base` is the version its Space files came from.
+/// The places of a read. `space_base` is the one its Space files came from.
 pub(super) fn read_places<'f>(
 	places: impl IntoIterator<Item = Option<&'f DeliverableBinding>>,
-	space_base: Option<&str>,
+	space_base: Option<&SpaceBaseRead>,
 ) -> Result<ReadPlaces> {
 	let mut hasher = Sha256::new();
 	let mut in_space = false;
@@ -504,10 +528,7 @@ pub(super) fn read_places<'f>(
 	}
 	Ok(ReadPlaces {
 		files: Sha256Digest::parse(&format!("{:x}", hasher.finalize()))?,
-		space_base: space_base
-			.filter(|_| in_space)
-			.map(Sha256Digest::parse)
-			.transpose()?,
+		space_base: space_base.filter(|_| in_space).cloned(),
 	})
 }
 
@@ -524,6 +545,15 @@ async fn standing_of(
 		Held::Free(space) => space,
 		Held::Busy => return Ok(Standing::Busy),
 	};
+	let base = match &space {
+		Some(space) => space.seen()?,
+		None => None,
+	};
+	if let Some(read) = read.and_then(|read| read.space_base.as_ref())
+		&& base.as_ref() != Some(read)
+	{
+		return Ok(Standing::Busy);
+	}
 	let mut same = true;
 	let mut places = Vec::with_capacity(files.len());
 	for file in files {
@@ -531,7 +561,7 @@ async fn standing_of(
 			Ok((Lookup::Found(Found::Blob(digest) | Found::Inline(digest)), place)) => {
 				(digest == file.digest.as_str(), place)
 			}
-			// The version of the Base below stands for what lies at the path.
+			// The Base below stands for what lies at the path.
 			Ok((Lookup::InSpace(_), place)) => (true, place),
 			Ok((Lookup::Found(Found::Absent), _)) | Err(Error::NotFound(_)) => (false, None),
 			Err(error) if error.is_forbidden() => return Ok(Standing::Denied),
@@ -540,8 +570,7 @@ async fn standing_of(
 		same &= there;
 		places.push(place);
 	}
-	let base = space.as_ref().and_then(ThreadSpace::digest);
-	let now = read_places(places, base)?;
+	let now = read_places(places, base.as_ref())?;
 	Ok(if same && read == Some(&now) {
 		Standing::Unchanged
 	} else {

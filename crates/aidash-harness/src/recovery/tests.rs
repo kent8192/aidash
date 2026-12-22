@@ -1,7 +1,7 @@
 use super::*;
 use aidash_application::{authorization::refusal_note, recovery::AuthorityFailure};
 use aidash_domain::{
-	RecoveryState, ResumeState, Run, StateVersion, ThinkingState,
+	RecoveryState, ResumeState, RetryState, Run, StateVersion, ThinkingState,
 	context::{Context, recovery::Failure as ContextFailure},
 	tool::{AuthorityRefusal, RefusalCheck},
 };
@@ -64,10 +64,18 @@ impl ExecutionRecoveryStore for Repository {
 			.then(|| self.run.lock().unwrap().clone())
 			.flatten())
 	}
-	async fn save(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert_eq!(token, self.token);
 		*self.run.lock().unwrap() = Some(run.clone());
-		self.writes.lock().unwrap().push(Write::Save(event.into()));
+		self.writes
+			.lock()
+			.unwrap()
+			.push(Write::Save(event.as_str().into()));
 		Ok(())
 	}
 	async fn pause(
@@ -81,8 +89,12 @@ impl ExecutionRecoveryStore for Repository {
 		assert_eq!(token, self.token);
 		*self.run.lock().unwrap() = Some(run.clone());
 		self.writes.lock().unwrap().push(match refusal {
-			Some(refusal) => Write::Refused(reason.into(), event.event().into(), refusal.clone()),
-			None => Write::Pause(reason.into(), event.event().into()),
+			Some(refusal) => Write::Refused(
+				reason.into(),
+				event.event().as_str().into(),
+				refusal.clone(),
+			),
+			None => Write::Pause(reason.into(), event.event().as_str().into()),
 		});
 		Ok(())
 	}
@@ -325,25 +337,35 @@ async fn tool_retry_jitters_local_backoff_and_honors_the_service_minimum(
 }
 
 #[rstest]
+#[case::tool(ExecutionFailure::ToolRetry {
+	count: 1,
+	retry_after: None,
+	message: "not delivered".into(),
+})]
+// A cancel that commits before the step's save reaches recovery as this one.
+#[case::lost_save(ExecutionFailure::DatabaseUnavailable)]
+#[case::deferred(ExecutionFailure::Deferred)]
+#[case::semantic(ExecutionFailure::Semantic(SemanticFailure::Pending))]
+#[case::service(ExecutionFailure::ServiceOutage("Search".into()))]
+#[case::allowance(ExecutionFailure::PlanAllowance("used up".into()))]
+#[case::media(ExecutionFailure::MediaRoute("no route".into()))]
+#[case::authority(ExecutionFailure::Authority(AuthorityFailure::Denied(None)))]
 #[tokio::test]
-async fn a_cancelled_run_does_not_schedule_a_tool_retry(
+async fn a_cancelled_run_delivers_the_cancel_after_any_failure(
 	repository: Repository,
 	now: DateTime<Utc>,
+	#[case] failure: ExecutionFailure,
 ) {
 	repository.run.lock().unwrap().as_mut().unwrap().control = RunControl::Cancelled;
 	assert!(
-		!recover(
-			&repository,
-			repository.token,
-			ExecutionFailure::ToolRetry {
-				count: 1,
-				retry_after: None,
-				message: "not delivered".into()
-			},
-			now
-		)
-		.await
-		.unwrap()
+		!recover(&repository, repository.token, failure, now)
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		vec![Write::Save("execution.failure_pending".into())],
+		"the Run is saved once, which releases its lease"
 	);
 	let run = repository.run.lock().unwrap();
 	assert!(
@@ -1904,7 +1926,9 @@ async fn a_declared_could_not_survives_a_database_failure_and_a_cancel(
 		Some(aidash_domain::run_state::WaitKind::Delivery)
 	);
 	// A restart reads the cause back from what the save wrote.
-	let saved = run.worker_snapshot("execution.failure_pending").unwrap();
+	let saved = run
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::FailurePending)
+		.unwrap();
 	assert_eq!(
 		saved.causes.ended_by(),
 		Some(aidash_domain::run_state::TerminalKind::CouldNot)

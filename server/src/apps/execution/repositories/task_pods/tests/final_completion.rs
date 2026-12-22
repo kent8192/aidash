@@ -95,7 +95,10 @@ impl Family {
 			"acme",
 			space,
 			child.id,
-			lower.id,
+			SpaceAncestor {
+				id: lower.id,
+				seq: None,
+			},
 			&lower,
 			None,
 			0,

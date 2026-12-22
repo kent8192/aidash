@@ -8,6 +8,8 @@ pub mod budgets;
 pub mod capacity;
 pub mod catalog;
 pub mod collections;
+pub mod conductor_request;
+pub mod conductor_wait;
 pub mod context;
 pub mod data_protection;
 pub mod decision;
@@ -24,6 +26,7 @@ pub mod goal;
 pub mod identity;
 pub mod intervention;
 pub mod keyless;
+pub mod lost_call;
 pub mod media;
 pub mod memory;
 pub mod merge;
@@ -127,3 +130,9 @@ pub mod activation;
 pub mod egress;
 
 pub mod workload;
+
+pub mod wait;
+pub use wait::{
+	BoundedWaitSeconds, HandoffOutcome, TeamActionOutcome, TeamWaitCause, ToolContinuation,
+	ToolOutcome, WaitContinuation, WaitFilter, WaitReceipt, WorkReturnOutcome,
+};

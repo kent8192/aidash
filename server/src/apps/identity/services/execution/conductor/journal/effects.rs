@@ -142,9 +142,7 @@ async fn reserve_effects(
 			}
 		}
 		let sorted_cards = SortedIds::new(card_threads);
-		for thread in sorted_cards.iter().copied() {
-			CardHead::lock_ordered(&mut *tx, thread).await?;
-		}
+		CardHead::lock_all_ordered(&mut *tx, sorted_cards.iter().copied()).await?;
 		// Pre-lock Threads (1560) at NoKeyUpdate matching
 		// stops::stop_thread_and_planned_subnodes so finalization::task's
 		// KeyShare check never triggers a KeyShare -> NoKeyUpdate upgrade.
@@ -1027,6 +1025,7 @@ mod tests {
 			allowance: aidash_domain::subnodes::Allowance::default(),
 			model: None,
 			role_prompt: None,
+			external_agent: None,
 		};
 		saved
 			.change(

@@ -2352,6 +2352,8 @@ async fn advance_under_lock_inner(
 		let mut chosen: Option<JudgeCandidate> = None;
 		let result: Result<()> = crate::database::native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
+			let mut requests =
+				super::super::requests::hold_for_bind(&mut **access.tx, root_thread_id).await?;
 			let Some(mut state) =
 				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
 			else {
@@ -2410,6 +2412,13 @@ async fn advance_under_lock_inner(
 			if !pass.selected.is_empty() {
 				if changed || pass.wake {
 					persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+					super::super::requests::settle_bind(
+						&f.store,
+						&mut **access.tx,
+						requests.as_mut(),
+						&mut state,
+					)
+					.await?;
 				}
 				return Ok(());
 			}
@@ -3371,6 +3380,7 @@ async fn process_cross_queue_handoff(
 		.map(|entry| super::Notice {
 			recipient: Some(entry.clone()),
 			messages: vec![cross.summary.clone()],
+			pieces: Vec::new(),
 		})
 		.collect::<Vec<_>>();
 	let targets = super::enqueue_pass_notices(
@@ -3386,6 +3396,7 @@ async fn process_cross_queue_handoff(
 			member: cross.source_member,
 			is_back: true,
 		}),
+		&[],
 	)
 	.await?;
 	if targets.is_empty() {
@@ -3442,7 +3453,7 @@ async fn next_judge_candidate_at(
 						if a.judge_retry_at.is_some_and(|retry_at| retry_at > now) {
 							return None;
 						}
-						if exec.phase == ItemPhase::JudgmentHold && a.judge_failures > 3 {
+						if exec.phase == ItemPhase::JudgmentHold && a.judge_exhausted() {
 							return None;
 						}
 					}
@@ -4303,6 +4314,9 @@ async fn apply_judgment_once(
 
 		let result: Result<()> = crate::database::native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
+			// The pass took the Card's head within its deadline.
+			let mut requests =
+				super::super::requests::hold_for_bind(&mut **access.tx, root_thread_id).await?;
 			let Some(mut state) = lock_and_load_state_for_settle(
 				&mut access,
 				root_thread_id,
@@ -4324,6 +4338,7 @@ async fn apply_judgment_once(
 				snapshot,
 				manifests,
 				false,
+				requests.as_mut(),
 			)
 			.await?;
 			Ok(())
@@ -4348,6 +4363,7 @@ async fn apply_judgment_in_tx(
 	snapshot: Option<&evidence::Snapshot>,
 	manifests: Option<Result<storage::LivePodManifests>>,
 	is_paid: bool,
+	requests: Option<&mut super::super::requests::CardLedger>,
 ) -> Result<ApplyOutcome> {
 	let root_thread_id = candidate.root;
 	if !matches_snapshot(state, candidate) {
@@ -4773,6 +4789,9 @@ async fn apply_judgment_in_tx(
 	}
 
 	persist_state_in_tx(&mut **access.tx, root_thread_id, state).await?;
+	if !should_complete_item {
+		super::super::requests::settle_bind(&f.store, &mut **access.tx, requests, state).await?;
+	}
 
 	if should_complete_item {
 		let complete_key = super::item_completion_key(candidate.item_task_id, candidate.attempt);
@@ -4895,6 +4914,8 @@ pub(crate) async fn apply_next_card_judge_request(
 		};
 		let result: Result<JudgeStepOutcome> = crate::database::native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
+			let mut requests =
+				super::super::requests::hold_for_bind(&mut **access.tx, card).await?;
 			let Some(mut state) = lock_and_load_state(&mut access, card, false).await? else {
 				// The Card closed since it was discovered; the next step discards.
 				return Err(Error::RunLockContended);
@@ -4934,6 +4955,7 @@ pub(crate) async fn apply_next_card_judge_request(
 						snapshot.as_ref(),
 						manifests,
 						is_paid,
+						requests.as_mut(),
 					)
 					.await?
 				}
@@ -4949,6 +4971,7 @@ pub(crate) async fn apply_next_card_judge_request(
 						snapshot.as_ref(),
 						None,
 						is_paid,
+						requests.as_mut(),
 					)
 					.await?
 				}
@@ -4964,6 +4987,7 @@ pub(crate) async fn apply_next_card_judge_request(
 						snapshot.as_ref(),
 						None,
 						is_paid,
+						requests.as_mut(),
 					)
 					.await?
 				}
@@ -5190,7 +5214,11 @@ mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use crate::domain::TaskStatus;
-	use aidash_domain::topology::{self, work_queue::QueueItemStatus};
+	use aidash_domain::topology::{
+		self,
+		team::deadlock::{ProgressOwner, WaitNode},
+		work_queue::QueueItemStatus,
+	};
 	use std::collections::BTreeMap;
 
 	#[test]
@@ -6170,6 +6198,7 @@ mod tests {
 			model: None,
 			allowance: aidash_domain::subnodes::Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 		let spec = |id: &str| aidash_domain::topology::QueueItemSpec {
 			item_id: id.into(),
@@ -6644,6 +6673,25 @@ mod tests {
 			ItemPhase::JudgmentHold
 		);
 		assert!(final_saved.runtime.queues["pages"].state.items["p1"].judgment_hold);
+		// Only the Conductor moves the exhausted item now, so a Conductor
+		// waiting on it is refused; its sibling is still the queue's to judge.
+		let graph = super::super::card_liveness_wait_graph([&final_saved], &BTreeMap::new());
+		let item = |item_id: &str| WaitNode::QueueItem {
+			subnode: final_saved.subnode.map(|subnode| subnode.0),
+			queue: "pages".into(),
+			item_id: item_id.into(),
+		};
+		assert_eq!(
+			graph.owner(&item("p1")),
+			Some(&ProgressOwner::ConductorDispatch)
+		);
+		assert_eq!(graph.owner(&item("p2")), Some(&ProgressOwner::Runnable));
+		assert!(
+			!graph
+				.find_unresolvable_for_conductor_wait(&[item("p1")])
+				.missing_progress
+				.is_empty()
+		);
 		// Sibling p2 applied its own recheck exactly once without consuming a failure.
 		assert_eq!(
 			final_saved
@@ -6935,6 +6983,7 @@ mod tests {
 					participant: "reader".into(),
 					task: reader_task.id,
 					run: Some(reader_run.id),
+					external_agent: None,
 				},
 				"bind-reader-p1".into(),
 				None,

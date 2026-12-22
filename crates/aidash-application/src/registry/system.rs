@@ -114,6 +114,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name)),
 		)
 		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
+		.chain(aidash_domain::tool::conductor::REQUEST_TOOLS.iter().copied())
 		.chain(["queue_wave_read", aidash_domain::tool::conductor::BREAKER_RESUME])
 		.chain(aidash_domain::tool::conductor::DECISION_TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
@@ -576,20 +577,26 @@ fn legacy_memory_and_skill_entries(
 	Ok(legacy)
 }
 
-/// The human request before a Topology could address a person Participant
-/// (stage 3 of #1271). Its schema had no `participant` field.
-pub fn legacy_human_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
-	let mut old = entries(validation, node)?
-		.into_iter()
-		.filter(|entry| entry.id == "aidash.human_request")
-		.collect::<Vec<_>>();
-	for entry in &mut old {
+/// The `human_request` versions beside 1.1.0, which every Agent requires.
+/// 1.0.0 predates a person Participant in a Topology (stage 3 of #1271), so its
+/// schema has no `participant`. 1.2.0 asks about a lost tool call (ADR 0240);
+/// only the current Conductor binds it.
+pub fn pinned_human_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+	let mut pinned = Vec::new();
+	for mut entry in entries(validation, node)? {
+		if entry.id != "aidash.human_request" {
+			continue;
+		}
+		let mut lost_call = entry.clone();
+		lost_call.version = aidash_domain::tool::conductor::LOST_CALL_HUMAN_REQUEST.into();
+		crate::tools::conductor::add_uncertain_call(&mut lost_call.schema);
 		entry.version = "1.0.0".into();
 		if let Some(properties) = entry.schema["properties"].as_object_mut() {
 			properties.remove("participant");
 		}
+		pinned.extend([entry, lost_call]);
 	}
-	Ok(old)
+	Ok(pinned)
 }
 
 fn legacy_conducted_tool_entries(
@@ -626,6 +633,16 @@ fn legacy_conducted_tool_entries(
 	let mut legacy = Vec::new();
 	for mut entry in entries(validation, node)? {
 		let operation = entry.id.trim_start_matches("aidash.");
+		// Conductor Requests (ADR 0240) added `resolves` (and `dispositions`)
+		// to the change tools and a required reason to task_plan_reject. The
+		// declaration before them is frozen here, and every earlier version
+		// below is derived from it, so their bytes stay as published.
+		if let Some(version) = crate::tools::conductor::version_before_requests(operation) {
+			crate::tools::conductor::strip_request_fields(operation, &mut entry.schema);
+			let mut frozen = entry.clone();
+			frozen.version = version.into();
+			legacy.push(frozen);
+		}
 		use crate::tools::conductor::{prior_media_schema, restore_evidence};
 		let prior_version = match operation {
 			"queue_enqueue" => {
@@ -816,7 +833,7 @@ fn legacy_tool_entries(
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_conducted_tool_entries(validation, node)?)
 		.chain(legacy_agent_discovery_entries(validation, node)?)
-		.chain(legacy_human_entries(validation, node)?)
+		.chain(pinned_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?))
 }
 
@@ -1139,6 +1156,11 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 		|| reference.version == "1.0.0"
 		|| (reference.version == "1.1.0" && matches!(operation, "queue_enqueue" | "work_return"))
 		|| (reference.version == "1.2.0" && operation == "task_plan_apply")
+		// The declarations before Conductor Requests (ADR 0240).
+		|| (reference.version == "1.4.0" && operation == "topology_apply")
+		|| (reference.version == "1.3.0" && operation == "task_plan_apply")
+		|| (reference.version == aidash_domain::tool::conductor::LOST_CALL_HUMAN_REQUEST
+			&& operation == "human_request")
 		|| (reference.version == "1.2.0"
 			&& matches!(
 				reference.id.as_str(),

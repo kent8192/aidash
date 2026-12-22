@@ -31,7 +31,7 @@ use aidash_domain::{
 	provenance::Audience,
 	settlement::{
 		AttemptId, BoundaryFailure, ContextFailureCode, DeliverableBinding, DeliverableId,
-		QueueAdmissionDecision, ReadPlaces, TaintTrigger,
+		QueueAdmissionDecision, ReadPlaces, SpaceBaseRead, TaintTrigger,
 	},
 	topology::{
 		ALL_PARTICIPANTS, QueueItemSpec,
@@ -633,6 +633,7 @@ fn binding() -> ParticipantBinding {
 			secrets: Default::default(),
 		},
 		role_prompt: None,
+		external_agent: None,
 	}
 }
 
@@ -766,6 +767,7 @@ struct Scripted<'a> {
 enum Answer {
 	Same,
 	Changed,
+	Missing,
 	NotPermittedYet,
 }
 
@@ -814,6 +816,10 @@ impl ConsumerReader for Scripted<'_> {
 			Answer::Changed => PilotReadOutcome::Read {
 				observed: Sha256Digest::parse(&"c".repeat(64)).unwrap(),
 				mismatched: Vec::new(),
+				places: None,
+			},
+			Answer::Missing => PilotReadOutcome::MissingExpectedOutput {
+				detail: "The consumer found no file.".into(),
 				places: None,
 			},
 			Answer::NotPermittedYet => PilotReadOutcome::Unverifiable {
@@ -1302,38 +1308,65 @@ fn a_proof_ends_with_the_run_that_read_it(#[from(database)] database: DatabaseFu
 	});
 }
 
+/// What happens to a result while its consumer reads it.
+#[derive(Clone, Copy, PartialEq)]
+enum During {
+	Moves,
+	Busy,
+	AccessLost,
+}
+
 /// A result that changes during every read never proves anything, and neither does
-/// one whose Space is busy after every read. Somebody decides once the first
-/// deadline has passed.
+/// one whose Space is busy or whose consumer lost its access after every read. A
+/// file that is missing or different then is no failure yet. Somebody decides once
+/// the first deadline has passed.
 #[rstest]
-#[case::moved(true)]
-#[case::busy(false)]
+#[case::moved(During::Moves, Answer::Same)]
+#[case::busy(During::Busy, Answer::Same)]
+#[case::busy_and_missing(During::Busy, Answer::Missing)]
+#[case::busy_and_different(During::Busy, Answer::Changed)]
+#[case::denied(During::AccessLost, Answer::Same)]
+#[case::denied_and_missing(During::AccessLost, Answer::Missing)]
+#[case::denied_and_different(During::AccessLost, Answer::Changed)]
 fn changes_during_every_read_keep_the_first_deadline(
 	#[from(database)] database: DatabaseFuture,
-	#[case] moves: bool,
+	#[case] during: During,
+	#[case] answer: Answer,
 ) {
 	on_deep_stack(database, move |database| async move {
 		let card = PilotCard::new(&database, "pilot-moving", 15).await;
 		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
 		card.finish(1, &[file]).await;
-		let reader = scripted(Answer::Same);
-		reader.moves.store(moves, Ordering::SeqCst);
-		reader.busy.store(!moves, Ordering::SeqCst);
+		let reader = scripted(answer);
+		reader
+			.moves
+			.store(during == During::Moves, Ordering::SeqCst);
+		reader.busy.store(during == During::Busy, Ordering::SeqCst);
+		let may_read = during != During::AccessLost;
+		reader.may_read.store(may_read, Ordering::SeqCst);
+		let expected = if may_read {
+			UnverifiableReason::PublicationPending
+		} else {
+			UnverifiableReason::PermissionPending
+		};
 		let start = Utc::now();
 		let mut deadlines = BTreeSet::new();
 		for seconds in [0, 5, 899] {
 			let result = card.step(start + Duration::seconds(seconds), &reader).await;
 			let PilotVerificationStepResult::Unverifiable {
-				reason: UnverifiableReason::PublicationPending,
+				reason,
 				deadline_at,
 				intervention: None,
 			} = result
 			else {
 				panic!("expected an unverifiable check, got {result:?}");
 			};
+			assert_eq!(reason, expected);
 			deadlines.insert(deadline_at.unwrap());
 		}
 		assert_eq!(deadlines.len(), 1);
+		assert!(card.tainted().await.is_empty());
+		assert_eq!(card.gate().await.repair_attempts_used(), Some(0));
 		card.step(start + Duration::seconds(901), &reader).await;
 		assert!(matches!(
 			card.gate().await.verification(),
@@ -1393,6 +1426,7 @@ fn a_missing_file_does_not_hide_a_denied_one(#[from(database)] database: Databas
 			place: Place::SpaceBase {
 				space_id: Uuid::new_v4(),
 				path: "out/b.txt".into(),
+				unchanged_in: None,
 			},
 			..output(drive_id, version, "out/b.txt", b"page b")
 		};
@@ -1563,6 +1597,7 @@ fn a_file_of_another_task_belongs_to_the_result_that_hands_it_over(
 			place: Place::SpaceBase {
 				space_id,
 				path: "out/a.txt".into(),
+				unchanged_in: None,
 			},
 			..output(space_id, 1, "out/a.txt", b"page a")
 		};
@@ -1575,12 +1610,17 @@ fn a_file_of_another_task_belongs_to_the_result_that_hands_it_over(
 		)
 		.await
 		.unwrap();
+		let seq = lineage::outputs::last_space_file_in(tx.as_mut(), &card.env.tenant, space_id)
+			.await
+			.unwrap()
+			.unwrap();
 		tx.commit().await.unwrap();
 
 		let unchanged = Output {
 			place: Place::Sandbox {
 				path: "out/a.txt".into(),
 				attached: None,
+				unchanged_in: Some(lineage::outputs::SpaceBaseAt { space_id, seq }),
 			},
 			..base
 		};
@@ -1602,7 +1642,8 @@ fn a_file_of_another_task_belongs_to_the_result_that_hands_it_over(
 	});
 }
 
-/// A Space Base changes in place, so a proof covers only the version it read.
+/// A Space Base changes in place, so a proof covers only the one it read, also when
+/// the same version returns after others.
 #[rstest]
 fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) {
 	on_deep_stack(database, |database| async move {
@@ -1615,6 +1656,7 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 			place: Place::SpaceBase {
 				space_id,
 				path: "out/a.txt".into(),
+				unchanged_in: None,
 			},
 			..output(space_id, 1, "out/a.txt", b"page a")
 		};
@@ -1629,8 +1671,20 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 			panic!("a Run of the collector reads the result");
 		};
 		let places = &sample.result.as_ref().unwrap().files[0].places;
-		let from = |place: &DeliverableBinding, base: Option<&str>| {
+		let from = |place: &DeliverableBinding, base: Option<&SpaceBaseRead>| {
 			reader::read_places([Some(place)], base).unwrap()
+		};
+		let mut tx = card.env.begin().await;
+		let read = base_read(&card, &mut tx, space_id, &read).await;
+		assert!(read.position.is_some());
+		tx.commit().await.unwrap();
+		let other = SpaceBaseRead {
+			version: Sha256Digest::parse(&"b".repeat(64)).unwrap(),
+			..read.clone()
+		};
+		let earlier = SpaceBaseRead {
+			position: None,
+			..read.clone()
 		};
 		let copy = DeliverableBinding::ThreadAttachment {
 			deliverable_id: places[0].deliverable_id(),
@@ -1641,7 +1695,9 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 		let mut tx = card.env.begin().await;
 		for (proof, standing) in [
 			(from(&places[0], Some(&read)), Standing::Unchanged),
-			(from(&places[0], Some(&"b".repeat(64))), Standing::Changed),
+			// Its content may have come or gone with the publication.
+			(from(&places[0], Some(&other)), Standing::Busy),
+			(from(&places[0], Some(&earlier)), Standing::Busy),
 			(from(&places[0], None), Standing::Changed),
 			// The consumer read a copy it can no longer reach. The same version of
 			// the Base says nothing about the file that lies there.
@@ -1681,7 +1737,54 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 		);
 		tx.commit().await.unwrap();
 		publication.rollback().await.unwrap();
+
+		// Others publish Y and then X. The version is the one that was read again.
+		let mut tx = card.env.begin().await;
+		for content in [&b"page b"[..], b"page a"] {
+			let worked = task(&card.env, &mut tx, card.thread, None, "Another Fold").await;
+			let folded = Output {
+				place: Place::SpaceBase {
+					space_id,
+					path: "out/a.txt".into(),
+					unchanged_in: None,
+				},
+				..output(space_id, 1, "out/a.txt", content)
+			};
+			lineage::outputs::record_in(tx.as_mut(), &card.env.tenant, worked, None, &[folded])
+				.await
+				.unwrap();
+		}
+		let now = base_read(&card, &mut tx, space_id, read.version.as_str()).await;
+		assert!(now.position > read.position);
+		tx.commit().await.unwrap();
+		let mut tx = card.env.begin().await;
+		for (base, standing) in [(&read, Standing::Busy), (&now, Standing::Unchanged)] {
+			let proof = from(&places[0], Some(base));
+			assert_eq!(
+				reader
+					.standing_in(&mut tx, &sample, run, Some(&proof))
+					.await
+					.unwrap(),
+				standing
+			);
+		}
+		tx.commit().await.unwrap();
 	});
+}
+
+/// What a consumer reads now that finds `version` in the Space.
+async fn base_read(
+	card: &PilotCard,
+	tx: &mut native::Transaction,
+	space_id: Uuid,
+	version: &str,
+) -> SpaceBaseRead {
+	SpaceBaseRead {
+		version: Sha256Digest::parse(version).unwrap(),
+		position: lineage::outputs::last_space_file_in(tx.as_mut(), &card.env.tenant, space_id)
+			.await
+			.unwrap(),
+	}
 }
 
 /// Make `digest` the current version of the Base that the card's Thread mounts.
@@ -1744,6 +1847,7 @@ fn a_space_base_that_moves_between_two_files_is_read_as_one_version(
 			place: Place::SpaceBase {
 				space_id,
 				path: path.into(),
+				unchanged_in: None,
 			},
 			..output(space_id, 1, path, path.as_bytes())
 		});
@@ -1785,13 +1889,14 @@ fn a_space_base_that_moves_between_two_files_is_read_as_one_version(
 			);
 		}
 		access.finish(Ok(())).await.unwrap();
-		let read = space.unwrap();
-		assert_eq!(read.digest(), Some(before.as_str()));
+		let read = space.unwrap().seen().unwrap().unwrap();
+		assert_eq!(read.version.as_str(), before.as_str());
 
 		let mut tx = card.env.begin().await;
-		for (digest, standing) in [(before, Standing::Changed), (after, Standing::Unchanged)] {
+		let after = base_read(&card, &mut tx, space_id, &after).await;
+		for (base, standing) in [(read, Standing::Busy), (after, Standing::Unchanged)] {
 			let proof =
-				reader::read_places(files.iter().map(|file| file.places.first()), Some(&digest))
+				reader::read_places(files.iter().map(|file| file.places.first()), Some(&base))
 					.unwrap();
 			assert_eq!(
 				reader
@@ -1915,7 +2020,7 @@ fn a_queue_name_of_two_teams_is_not_guessed(#[from(database)] database: Database
 		apply_topology(&card.env, &mut tx, other, conductor.id).await;
 		read(&mut tx, other)
 			.await
-			.change_in(&card.env.store, tx.as_mut(), enqueued(2), "enqueue".into())
+			.change_in(&card.env.store, tx.as_mut(), enqueued(1), "enqueue".into())
 			.await
 			.unwrap();
 		let plan = json!({
@@ -1943,6 +2048,49 @@ fn a_queue_name_of_two_teams_is_not_guessed(#[from(database)] database: Database
 		for team in [card.thread, other] {
 			assert!(reason.contains(&team.to_string()), "{reason}");
 		}
+
+		// The other team ends normally. Nothing stops it, but it has no work to resume.
+		let mut tx = card.env.begin().await;
+		let worked = task(&card.env, &mut tx, other, None, "Item").await;
+		work_queue_signals::mark_work_queue_item(&mut tx, &card.env.tenant, worked)
+			.await
+			.unwrap();
+		for (key, change) in [
+			(
+				"dispatch",
+				Change::ItemDispatched {
+					queue: QUEUE.into(),
+					item: item(1),
+					task: worked,
+					budget_refused: false,
+					thread: Some(other),
+				},
+			),
+			(
+				"settle",
+				Change::Settled {
+					queue: QUEUE.into(),
+					item: item(1),
+					task: worked,
+					outcome: Outcome::Completed {
+						summary: Some(TEXT.into()),
+						acp: None,
+					},
+				},
+			),
+		] {
+			read(&mut tx, other)
+				.await
+				.change_in(&card.env.store, tx.as_mut(), change, key.into())
+				.await
+				.unwrap();
+		}
+		assert_eq!(
+			super::super::super::plan::execution_of(&read(&mut tx, other).await),
+			aidash_domain::topology::task_plan::Execution::Finished
+		);
+		tx.commit().await.unwrap();
+		assert_eq!(resume().await, alone, "only the working team is meant");
 	});
 }
 

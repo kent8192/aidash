@@ -111,6 +111,9 @@ pub enum Error {
 	RunHidden(aidash_domain::run_state::RunReadsBlock),
 	#[error("{0}")]
 	RemoteExecutionRefused(aidash_domain::federation::execution::Refusal),
+	/// The Card Writer refused a Conductor's wait or completion (ADR 0240 §6).
+	#[error(transparent)]
+	ConductorWaitDenied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
 	/// The build's admission gate refused new work (402); the code is stable.
 	#[error("{0}")]
 	Refused(String),
@@ -346,6 +349,7 @@ impl Error {
 			Self::ResumeBlocked(block) => (StatusCode::CONFLICT, block.to_string()),
 			Self::RemoteExecutionRefused(reason) => (StatusCode::FORBIDDEN, reason.to_string()),
 			Self::Refused(code) => (StatusCode::PAYMENT_REQUIRED, code.clone()),
+			Self::ConductorWaitDenied(denial) => (StatusCode::CONFLICT, denial.message()),
 			Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
 			Self::TenantDeleted => (StatusCode::GONE, self.to_string()),
 			Self::NodeLimitReached => (StatusCode::FORBIDDEN, self.to_string()),
@@ -847,6 +851,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Unprocessable(message) => Self::Unprocessable(message),
 			ApplicationError::FederationDisabled => Self::FederationDisabled,
 			ApplicationError::Refused(code) => Self::Refused(code),
+			ApplicationError::ConductorWaitDenied(denial) => Self::ConductorWaitDenied(denial),
 			ApplicationError::Unauthorized => Self::Unauthorized,
 			ApplicationError::Forbidden => Self::Forbidden,
 			ApplicationError::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
@@ -1134,6 +1139,7 @@ impl From<Error> for aidash_application::Error {
 			Error::RunHidden(block) => Self::RunHidden(block),
 			Error::RemoteExecutionRefused(reason) => Self::RemoteExecutionRefused(reason),
 			Error::Refused(code) => Self::Refused(code),
+			Error::ConductorWaitDenied(denial) => Self::ConductorWaitDenied(denial),
 			Error::Unauthorized => Self::Unauthorized,
 			Error::Upstream(failure) => Self::Upstream(failure),
 			Error::Internal(message) => Self::Internal(message),

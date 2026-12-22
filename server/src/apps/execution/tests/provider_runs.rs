@@ -217,7 +217,12 @@ async fn a_worker_without_the_pinned_salt_cannot_start_an_attempt(
 	);
 	assert_eq!(admitted.context.cache_pin.unwrap().salt_version, 1);
 	store
-		.save_run(&TEST_FIXTURE, &admitted, owner, "execution.fixture")
+		.save_run(
+			&TEST_FIXTURE,
+			&admitted,
+			owner,
+			aidash_domain::run_state::RunEventKind::Thinking,
+		)
 		.await
 		.unwrap();
 	store

@@ -48,7 +48,9 @@ fn wrote_nothing(repository: &Repository) -> bool {
 #[case::tool_batch_state(PersistedCapability::ToolBatchState)]
 #[case::degraded_context(PersistedCapability::DegradedContext)]
 #[case::event_wait(PersistedCapability::EventWait)]
+#[case::wait_continuation(PersistedCapability::WaitContinuation)]
 #[case::unassigned_abandonment(PersistedCapability::UnassignedAbandonment)]
+#[case::conductor_requests(PersistedCapability::ConductorRequests)]
 #[case::public_skill_rendering(PersistedCapability::PublicSkillRendering)]
 #[tokio::test]
 async fn an_old_worker_leaves_a_gated_run_untouched_until_a_capable_one_claims_it(
@@ -91,7 +93,7 @@ async fn a_resumed_outage_is_claimed_only_by_workers_that_can_read_its_retry_sta
 		short_retries_exhausted: true,
 	});
 	row.pending = run
-		.worker_snapshot("execution.outage_resumed")
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::OutageResumed)
 		.unwrap()
 		.pending;
 	*repository.0.run.lock().unwrap() = Some(row);
@@ -135,7 +137,7 @@ async fn a_run_rendered_without_skill_pins_is_never_resumed_by_a_pinned_renderer
 	let mut run = row.decode().unwrap();
 	run.recovery.public_skill_rendering = true;
 	row.pending = run
-		.worker_snapshot("execution.skill_rendering_pinned")
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::SkillRenderingPinned)
 		.unwrap()
 		.pending;
 	*repository.0.run.lock().unwrap() = Some(row);

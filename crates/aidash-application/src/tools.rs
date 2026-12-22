@@ -1110,9 +1110,12 @@ impl Builtin {
 						.map_err(|error| Error::Invalid(error.to_string()))?;
 					ctx.operations.book_trigger(trigger).await?;
 				}
-				Ok(
-					json!({"wait_seconds":input["seconds"].as_u64().unwrap_or(300).clamp(1,aidash_domain::run_state::MAX_WAIT_SECONDS)}),
-				)
+				// The model's wish is clamped into a valid wait; no wait is zero.
+				let duration = input["seconds"].as_u64().map_or(
+					aidash_domain::BoundedWaitSeconds::TASK_WAIT_DEFAULT,
+					aidash_domain::BoundedWaitSeconds::clamped,
+				);
+				Ok(aidash_domain::ToolOutcome::TaskWait { duration }.receipt())
 			}
 			op if lookup => {
 				use aidash_domain::memory::lookup::{Lookup, Output};
@@ -1246,7 +1249,15 @@ impl Builtin {
 					));
 				}
 				let prompt = required(&input, "prompt")?;
-				let request = if let Some(participant) = named_participant(&input)? {
+				let participant = named_participant(&input)?;
+				let request = if let Some(call) = uncertain_call(&input)? {
+					if participant.is_some() {
+						return Err(Error::Invalid(
+							"Name either a participant or an uncertain_call.".into(),
+						));
+					}
+					ctx.operations.ask_lost_call(call, prompt, key).await?
+				} else if let Some(participant) = participant {
 					ctx.operations
 						.ask_participant(participant, kind, prompt, key)
 						.await?
@@ -1268,6 +1279,7 @@ impl Builtin {
 			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
 				.contains(&op)
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
+				|| aidash_domain::tool::conductor::REQUEST_TOOLS.contains(&op)
 				|| op == aidash_domain::tool::conductor::BREAKER_RESUME
 				|| aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op)
 				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
@@ -1729,11 +1741,20 @@ pub mod exposure;
 /// count as omitted: strict structured outputs fill every optional property,
 /// so some models cannot leave `participant` out (#1482).
 fn named_participant(input: &Value) -> Result<Option<&str>> {
-	match input.get("participant") {
+	optional_name(input, "participant", "Name a person Participant.")
+}
+
+/// The tool call with a lost answer a `human_request` asks about.
+fn uncertain_call(input: &Value) -> Result<Option<&str>> {
+	optional_name(input, "uncertain_call", "Name one uncertain call.")
+}
+
+fn optional_name<'a>(input: &'a Value, field: &str, wrong: &str) -> Result<Option<&'a str>> {
+	match input.get(field) {
 		None | Some(Value::Null) => Ok(None),
-		Some(Value::String(participant)) if participant.trim().is_empty() => Ok(None),
-		Some(Value::String(participant)) => Ok(Some(participant)),
-		Some(_) => Err(Error::Invalid("Name a person Participant.".into())),
+		Some(Value::String(name)) if name.trim().is_empty() => Ok(None),
+		Some(Value::String(name)) => Ok(Some(name)),
+		Some(_) => Err(Error::Invalid(wrong.into())),
 	}
 }
 

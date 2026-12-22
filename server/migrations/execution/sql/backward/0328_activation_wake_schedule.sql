@@ -92,6 +92,7 @@ DROP TRIGGER aidash_task_execution_wake ON public.task_executions;
 DROP FUNCTION public.aidash_task_execution_wake_trigger();
 DROP FUNCTION public.aidash_compute_task_execution_wake(uuid, uuid, text, text, bigint, jsonb, jsonb, jsonb, timestamptz);
 DROP FUNCTION public.aidash_duty_event_deliverable(text, text, uuid);
+DROP FUNCTION public.aidash_waits_for_reply(jsonb);
 DROP FUNCTION public.aidash_watches_tasks(jsonb);
 DROP FUNCTION public.aidash_recovery_integers_decodable(jsonb);
 DROP FUNCTION public.aidash_home_poll_delay(jsonb);

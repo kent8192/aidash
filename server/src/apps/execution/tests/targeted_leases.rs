@@ -604,8 +604,32 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 		async fn human_answered(&mut self, id: Uuid) -> aidash_application::Result<bool> {
 			self.inner.human_answered(id).await
 		}
-		async fn input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
-			self.inner.input_after(run, seq).await
+		async fn profile_hold_resolved(
+			&mut self,
+			run: Uuid,
+			hold_id: Uuid,
+			hold_generation: u64,
+		) -> aidash_application::Result<bool> {
+			self.inner
+				.profile_hold_resolved(run, hold_id, hold_generation)
+				.await
+		}
+		async fn external_agent_allowance_released(
+			&mut self,
+			run: Uuid,
+			operation: Uuid,
+		) -> aidash_application::Result<Option<bool>> {
+			self.inner
+				.external_agent_allowance_released(run, operation)
+				.await
+		}
+		async fn input_after(
+			&mut self,
+			run: Uuid,
+			seq: i64,
+			filter: aidash_domain::run_input::InputWakeFilter,
+		) -> aidash_application::Result<bool> {
+			self.inner.input_after(run, seq, filter).await
 		}
 		async fn operation_finished(
 			&mut self,
@@ -614,10 +638,11 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 		) -> aidash_application::Result<bool> {
 			self.inner.operation_finished(run, operation).await
 		}
-		async fn thread_event_after(
+		async fn next_wait_event(
 			&mut self,
 			run: Uuid,
-			cursor: i64,
+			after: i64,
+			filter: &aidash_domain::WaitFilter,
 		) -> aidash_application::Result<Option<DateTime<Utc>>> {
 			// Probe from a separate transaction while due() is inspecting this WAITING Run,
 			// using the exact FOR NO KEY UPDATE NOWAIT lock shape of subnodes::lock_for_queue.
@@ -653,22 +678,7 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 				}
 				let _ = other.rollback().await;
 			}
-			self.inner.thread_event_after(run, cursor).await
-		}
-		async fn team_input_after(
-			&mut self,
-			run: Uuid,
-			seq: i64,
-		) -> aidash_application::Result<bool> {
-			self.inner.team_input_after(run, seq).await
-		}
-		async fn team_event_after(
-			&mut self,
-			run: Uuid,
-			cursor: i64,
-			tasks: &[Uuid],
-		) -> aidash_application::Result<Option<DateTime<Utc>>> {
-			self.inner.team_event_after(run, cursor, tasks).await
+			self.inner.next_wait_event(run, after, filter).await
 		}
 		async fn approval(&mut self, id: Uuid) -> aidash_application::Result<Option<Approval>> {
 			self.inner.approval(id).await

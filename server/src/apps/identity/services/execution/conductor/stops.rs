@@ -226,13 +226,12 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 	let threads = threads.collect::<Vec<_>>();
 	let threads = crate::database::lock_order::SortedIds::new(threads);
 	// Card heads come before Thread rows on every path (ADR 0222), so take
-	// them first, in id order, before the Thread rows below. A stop waits
+	// them first, the Card's own head leading, before the Thread rows below. A stop waits
 	// its turn for each Card: the Card Writer takes no Conductor Run row
 	// (only inbox heads), so holding the Conductor's Run here cannot close
 	// a cycle, and the stop's effects no longer need every member at once.
-	for thread in threads.iter() {
-		crate::apps::execution::models::CardHead::lock_ordered(&mut *tx, *thread).await?;
-	}
+	crate::apps::execution::models::CardHead::lock_all_ordered(&mut *tx, threads.iter().copied())
+		.await?;
 	// Do not close one queue and then wait for a sibling's Card while
 	// holding the Conductor's Run or a pending Journal change.
 	crate::database::lock_order::scalar_all::<Uuid>(

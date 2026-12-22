@@ -119,33 +119,5 @@ fn waiting_audit_page_walks_by_primary_key_without_locking(#[case] after: AuditC
 	assert!(sql.contains(r#"ORDER BY "id" ASC LIMIT 128"#), "{sql}");
 	assert_eq!(sql.contains(r#""id" > '"#), after.is_some(), "{sql}");
 }
-
-#[rstest]
-fn team_wait_event_condition_includes_terminal_statuses_and_deliverable_duty_events() {
-	let member = Uuid::from_u128(42);
-	let sql = Query::select()
-		.column(Alias::new("generation"))
-		.from(Alias::new("run_activations"))
-		.cond_where(team_wait_event_condition(&[member]))
-		.to_string(PostgresQueryBuilder);
-	for status in ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"] {
-		assert!(
-			sql.contains(&format!("thread_task:{member}:{status}")),
-			"missing {status} in {sql}"
-		);
-	}
-	assert!(sql.contains("duty_events"), "{sql}");
-	assert!(sql.contains("duty_plan_waits"), "{sql}");
-	assert!(sql.contains("CASE WHEN"), "{sql}");
-
-	let empty_sql = Query::select()
-		.column(Alias::new("generation"))
-		.from(Alias::new("run_activations"))
-		.cond_where(team_wait_event_condition(&[]))
-		.to_string(PostgresQueryBuilder);
-	assert!(!empty_sql.contains("thread_task:"), "{empty_sql}");
-	assert!(empty_sql.contains("duty_events"), "{empty_sql}");
-}
-
 #[path = "tests/live.rs"]
 mod live;

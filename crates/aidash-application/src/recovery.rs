@@ -45,16 +45,17 @@ impl Pause {
 			Self::Service | Self::PlanAllowance | Self::Node => Kind::OutageExhausted,
 		}
 	}
-	pub fn event(self) -> &'static str {
+	pub fn event(self) -> aidash_domain::run_state::RunEventKind {
+		use aidash_domain::run_state::RunEventKind;
 		match self {
 			Self::Authority | Self::IdentityUnavailable | Self::AccountSuspended(_) => {
-				"execution.authorization_blocked"
+				RunEventKind::AuthorizationBlocked
 			}
-			Self::Budget => "execution.budget_exhausted",
-			Self::MediaRoute => "execution.media_route_blocked",
-			Self::Service => "execution.service_unavailable",
-			Self::PlanAllowance => "execution.plan_allowance_exhausted",
-			Self::Node => "execution.node_unreachable",
+			Self::Budget => RunEventKind::BudgetExhausted,
+			Self::MediaRoute => RunEventKind::MediaRouteBlocked,
+			Self::Service => RunEventKind::ServiceUnavailable,
+			Self::PlanAllowance => RunEventKind::PlanAllowanceExhausted,
+			Self::Node => RunEventKind::NodeUnreachable,
 		}
 	}
 }

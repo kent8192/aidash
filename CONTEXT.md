@@ -1164,11 +1164,16 @@ The way an outside agent harness, such as Claude Code, Codex or an ACP client, h
 _Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
 
 **External harness**:
-An agent program an Aidash Agent calls to do part of its Task, such as preparing slides from a brief. The Aidash Agent decides how to use the result and remains responsible for completing the Task.
+An agent program, such as Claude Code, Codex or Antigravity, that Aidash drives over the Agent Client Protocol either through tool delegation from an Aidash Agent or directly for an External Agent Participant.
 _Avoid_: Harness Bridge, model provider
 
-**External Agent**:
-The participant in a Task's work history that performs delegated work through an External harness. A record attributed to this participant may describe a request Aidash sent or an event it received from the harness.
+**External Agent** (ADRs 0187, 0193 and 0252):
+An approved Registry definition that binds one External harness with its optional model and guidance to run directly as a Topology Participant without a wrapper Aidash model, and the work-history actor that performs work through an External harness. Each run executes in an isolated ACP Pod using either an External Agent Profile or an API-key Gateway depending on the Deployment Offering.
+_Avoid_: CLI wrapper, host agent, BYOK agent, wrapper agent
+
+**External Agent Profile** (ADR 0252):
+The Tenant-scoped boundary of one requester and one External harness that owns sign-in credentials, credential generations, coalesced sign-in or API-key holds, and shared subscription allowance outages. Runs on one profile are serialized by default. A harness with a recorded refresh-token test may instead run concurrently on isolated snapshots that never write back to the master profile. How the profile authenticates is fixed by the Deployment Offering and the harness.
+_Avoid_: harness account, ACP session, shared profile
 
 **Page Image**:
 An image of one PDF page, drawn for the Run's model when it reads that page. It stays in the Run's history like the read's other results.
@@ -1429,8 +1434,8 @@ _Avoid_: team (unqualified), sub-Node, child Node, Crew
 **Subnode Journal** (ADR 0197):
 The ordered history of one Subnode. It records who joined or left, how work moved and ended, which Topology applied, and which requests the team refused. The Task Plan reads the team's progress from that history.
 
-**Send Hold** (ADR 0197):
-A pause on a Participant's sends in one Subnode after repeated identical sends or spending far more than the rest of the team. The Conductor can replace the Participant or stop the Task. A person can lift the hold.
+**Send Hold** (ADR 0197; clarified by ADR 0240):
+A pause on a Participant's subsequent sends in one Subnode after repeated identical sends or spending far more than the rest of the team. It does not retroactively cancel the triggering send that already succeeded. The Conductor can replace the Participant or stop the Task; a person can lift the hold to restore send rights without recreating prior requests.
 
 **Topology** (from stage 1 for one Agent; any structure from #1513, ADR 0207):
 The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, the Back Passes that close its intended cycles, its Entry Points and Exit Points, and any Work Queues bound to their members by `load_balancing` declarations. The Conductor writes it as one document, and the written Threads are the whole structure: it names no shape, and the host validates the whole document without checking it against any shape.
@@ -1540,13 +1545,9 @@ _Avoid_: new Item Task, resuming placement in a slot already held
 The number of items running at the same time in one Work Queue. An item with several active Participants counts once.
 _Avoid_: Run count, Pod count
 
-**Deadlock** (ADRs 0177 and 0209):
-A cycle of waits in which each party needs another in the cycle to make progress and none can proceed. It can span items, shared Participants and Task Dependencies.
-_Avoid_: slow response, Back Pass, capacity wait
-
-**External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):
-A Registry-approved ACP harness definition (such as Claude Code, Codex, or Antigravity) that can serve directly as a Topology Participant or inside a Work Queue. Each run executes in an isolated ACP Pod using a snapshot of the requester's signed-in profile and respects subscription allowance waits.
-_Avoid_: CLI wrapper, host agent, BYOK agent
+**Deadlock** (ADRs 0177, 0209 and 0240):
+A cycle of waits in which each party needs another in the cycle to make progress and none can proceed. It is distinct from both a valid wait backed by an external resolver and a non-cyclic wait with a missing progress owner, and can span items, shared Participants, Task Dependencies, and Conductor waits.
+_Avoid_: slow response, Back Pass, capacity wait, external approval wait
 
 **Entry Point** (from stage 1):
 A Participant of a Subnode that receives work from the Conductor. All Entry Points of a Subnode receive their work at the same time.
@@ -1591,13 +1592,21 @@ _Avoid_: settlement job, settle event
 Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops, Interventions and the application of Work Queue judgment outcomes one at a time (never dispatching external judge models itself). Other changes to the team state wait their turn.
 _Avoid_: Conductor (the Agent that plans the Card), leader, owner (unqualified)
 
-**Finished** (ADRs 0197 and 0218):
-The state of a Subnode or Task Plan entry once no work remains, all Work Queue Items are terminal, no Item Task or Participant Task has a live Run, no Participant is waiting for a reply, and all requested stops are confirmed.
+**Finished** (ADRs 0197, 0218 and 0240):
+The state of a Subnode or Task Plan entry once no work remains, all Work Queue Items are terminal, no Item Task or Participant Task has a live Run, no Participant is waiting for a reply, no blocking Conductor Request or pending resolution delivery belonging to that Subnode or entry remains open, and all requested stops are confirmed.
 _Avoid_: Stop (the logical decision to halt), Participant Run (say Participant Task and its Run)
 
-**Topology Request** (from stage 2):
-A request to the Conductor to change a Subnode's Topology, with its reason. A Participant sends one from inside the Subnode; a person sends one by editing the Graph View.
+**Conductor Request** (ADR 0240):
+A request for a decision by a Card's Conductor. A Participant waits for the decision until its resolution is delivered; a person can submit a structural change through Graph View. Each request keeps its original sender and identifies who currently owes the decision and who is authorized to receive the outcome.
+_Avoid_: Escalation (overloaded with human Intervention), request (unqualified)
+
+**Topology Request** (from stage 2; amended by ADR 0240):
+A Conductor Request to change a Subnode's Topology or the Root Task's Task Plan, with a reason for the change.
 _Avoid_: request (unqualified), change request
+
+**Conductor Question** (ADR 0240):
+A Participant's Conductor Request for clarification, guidance, or missing context from the Conductor without requesting a Topology change. The answer is delivered only to the authorized Participant responsible for the work.
+_Avoid_: Ask (used only between neighbouring Participants inside a Subnode)
 
 **Playbook** (#1497; ADR 0205):
 A reusable way of doing one kind of work, kept in the Registry: several Tasks with their order and dependencies, each with its own team, together with when it suits, the inputs it needs, an example Goal and an instruction for each seat. A person approves each exact version before it can be used. The Conductor either adapts it to the request, departing from it freely while the host records what changed and why, or the host runs it as written. A Duty runs its Playbook as written. A Playbook grants nothing: tools and Secrets come only from the Agent definitions.

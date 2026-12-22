@@ -1815,6 +1815,7 @@ async fn seed_sibling_card_ready_for_judgment(
 		model: None,
 		allowance: aidash_domain::subnodes::Allowance::default(),
 		role_prompt: None,
+		external_agent: None,
 	};
 	let now = Utc::now();
 	saved

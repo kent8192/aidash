@@ -4,7 +4,10 @@ use super::{final_completion::running, *};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::deliverable::Completion;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+	collections::BTreeMap,
+	sync::{Arc, Mutex},
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// How the stub Runner answers.
@@ -338,6 +341,37 @@ impl Rig {
 			.unwrap();
 	}
 
+	/// `task` runs once and Folds `content` to `shared/notes.txt`.
+	async fn fold(&mut self, task: Uuid, content: &[u8]) {
+		self.task = task;
+		let placed = self.place().await;
+		self.run(&placed).await;
+		self.stow(&[("work/shared/notes.txt", content)]).await;
+		self.complete().await;
+	}
+
+	/// More root Tasks of the Thread. A completed one may close it, so they start
+	/// before.
+	async fn more<const N: usize>(&self) -> [Uuid; N] {
+		let task = self.store.task(&self.scope, self.task).await.unwrap();
+		let mut more = [Uuid::nil(); N];
+		for id in &mut more {
+			*id = running(&self.store, &self.scope, task.thread_id, None)
+				.await
+				.id;
+		}
+		more
+	}
+
+	async fn published(&self) -> Option<i64> {
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		crate::apps::workspaces::repositories::lineage::outputs::last_space_file_in(
+			&mut *tx, "acme", self.space,
+		)
+		.await
+		.unwrap()
+	}
+
 	async fn current_files(&self) -> fold::Files {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let row = base(&self.store, &mut tx, "acme", self.space)
@@ -579,6 +613,146 @@ async fn a_task_that_ends_stowed_folds_its_saved_copy(#[future] database: Databa
 		Some(&expected)
 	);
 	assert!(calls.lock().unwrap().is_empty());
+}
+
+/// Three Tasks Fold X, then Y, then X again at one path. Every Layer knows on which
+/// of them its Space Base rests, although the last one brings the first version of
+/// the Space Base back. Only a file it still has from there is unchanged.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_layer_knows_the_fold_behind_the_file_it_left_alone(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (url, _calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	let thread = rig
+		.store
+		.task(&rig.scope, rig.task)
+		.await
+		.unwrap()
+		.thread_id;
+	let mut later = Vec::new();
+	for _ in 0..3 {
+		later.push(running(&rig.store, &rig.scope, thread, None).await.id);
+	}
+	let digest = |content: &[u8]| -> String {
+		Digest::from_bytes(sha2::Sha256::digest(content).into()).to_string()
+	};
+	let mut rests_on = Vec::new();
+	for (content, next) in [b"x", b"y", b"x"].into_iter().zip(later) {
+		let placed = rig.place().await;
+		rig.run(&placed).await;
+		rests_on.push(rig.layer().await.space_ancestor_seq);
+		rig.stow(&[("work/shared/notes.txt", content.as_slice())])
+			.await;
+		rig.complete().await;
+		rig.task = next;
+	}
+	rig.place().await;
+	rests_on.push(rig.layer().await.space_ancestor_seq);
+	assert_eq!(rests_on[0], None);
+	assert!(
+		rests_on.is_sorted_by(|before, after| before < after),
+		"{rests_on:?}"
+	);
+
+	let (x, y) = (digest(b"x"), digest(b"y"));
+	for (path, content, kept) in [
+		("shared/notes.txt", &x, true),
+		("shared/notes.txt", &y, false),
+		("shared/copy.txt", &x, false),
+	] {
+		let found = unchanged(
+			&rig.store,
+			"acme",
+			rig.task,
+			BTreeMap::from([(path, content.as_str())]),
+		)
+		.await
+		.unwrap();
+		assert_eq!(
+			found.base_of(path).map(|base| (base.space_id, base.seq)),
+			rests_on[3].filter(|_| kept).map(|seq| (rig.space, seq)),
+			"{path} {content}"
+		);
+	}
+}
+
+/// One Layer stays while others Fold Y and then X again. The Space Base has the same
+/// version as before, but the file the Layer left alone is the one of the last Fold.
+/// The Pod keeps running, because its files are right.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_kept_layer_follows_a_space_base_that_returned(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	let first = rig.task;
+	let [kept, second, third] = rig.more().await;
+	rig.fold(first, b"x").await;
+	rig.task = kept;
+	let placed = rig.place().await;
+	rig.run(&placed).await;
+	assert!(rig.start(Uuid::new_v4()).await.is_empty());
+	let before = rig.layer().await;
+	assert_eq!(before.space_ancestor_seq, rig.published().await);
+
+	rig.fold(second, b"y").await;
+	rig.fold(third, b"x").await;
+	rig.task = kept;
+	let notices = rig.start(Uuid::new_v4()).await;
+
+	assert!(notices.is_empty(), "{notices:?}");
+	let layer = rig.layer().await;
+	assert_eq!(layer.id, before.id);
+	assert_eq!(layer.space_ancestor_id, before.space_ancestor_id);
+	assert_eq!(layer.base_version_id, before.base_version_id);
+	assert!(layer.space_ancestor_seq > before.space_ancestor_seq);
+	assert_eq!(layer.space_ancestor_seq, rig.published().await);
+	assert_eq!(rig.pod().await.state, "running");
+	assert!(calls.lock().unwrap().is_empty());
+	let x = Digest::from_bytes(sha2::Sha256::digest(b"x").into()).to_string();
+	let found = unchanged(
+		&rig.store,
+		"acme",
+		kept,
+		BTreeMap::from([("shared/notes.txt", x.as_str())]),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		found.base_of("shared/notes.txt").map(|base| base.seq),
+		layer.space_ancestor_seq
+	);
+}
+
+/// A Task writes the content back that its Space Base had. That is the file it
+/// started from, unless others published the path since, also with that content.
+#[rstest::rstest]
+#[case::untouched(false)]
+#[case::published_since(true)]
+#[tokio::test]
+async fn a_fold_of_old_content_is_a_new_file_after_others_published_the_path(
+	#[future] database: DatabaseFixture,
+	#[case] others: bool,
+) {
+	let db = database.await;
+	let (url, _calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	let first = rig.task;
+	let [writer, second, third] = rig.more().await;
+	rig.fold(first, b"x").await;
+	rig.task = writer;
+	let placed = rig.place().await;
+	rig.run(&placed).await;
+	if others {
+		rig.fold(second, b"y").await;
+		rig.fold(third, b"x").await;
+	}
+	let before = rig.published().await;
+	rig.task = writer;
+	rig.stow(&[("work/shared/notes.txt", b"x")]).await;
+	rig.complete().await;
+	assert_eq!(rig.published().await > before, others);
 }
 
 /// A Layer whose Pod never started is Stowed without a copy: no Stint wrote

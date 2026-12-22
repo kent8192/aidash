@@ -150,10 +150,8 @@ impl ThreadScope for Scope<'_> {
 		)
 		.scalar_all(&mut **self.access.tx)
 		.await?;
-		for card in lock_order::SortedIds::new(cards).iter() {
-			crate::apps::execution::models::CardHead::lock_ordered(self.access.tx.as_mut(), *card)
-				.await?;
-		}
+		crate::apps::execution::models::CardHead::lock_all_ordered(self.access.tx.as_mut(), cards)
+			.await?;
 		// Reserve the Card and then its trigger targets without waiting.
 		let mut root_query = Query::select();
 		root_query

@@ -9,8 +9,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0324_activation_wake_schedule", "execution")
-		.add_dependency("execution", "0323_task_settlements")
+	Migration::new("0328_activation_wake_schedule", "execution")
+		.add_dependency("execution", "0327_conductor_request_ledgers")
 		// The wake of a waiting Run reads the Duty events it can still answer.
 		.add_dependency("workspaces", "0086_duty_plan_waits")
 		.atomic(true)
@@ -27,9 +27,9 @@ pub(super) fn migration() -> Migration {
 			mysql_options: None,
 		})
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0324_activation_wake_schedule.sql").into(),
+			sql: include_str!("sql/forward/0328_activation_wake_schedule.sql").into(),
 			reverse_sql: Some(
-				include_str!("sql/backward/0324_activation_wake_schedule.sql").into(),
+				include_str!("sql/backward/0328_activation_wake_schedule.sql").into(),
 			),
 		})
 }

@@ -187,6 +187,9 @@ pub const TABLES: &[Table] = &[
 	table("execution", "egress_scope_events", TenantOwned),
 	table("execution", "egress_scope_refusals", TenantOwned),
 	table("execution", "external_agent_exchanges", TenantOwned),
+	table("execution", "external_agent_profiles", TenantOwned),
+	table("execution", "external_agent_profile_waits", TenantOwned),
+	table("execution", "external_agent_aimd_signals", TenantOwned),
 	table("execution", "core_quotas", TenantOwned),
 	// The Deployment's row and Deployment Administrators' per-Tenant overrides (#1168).
 	named("execution", "core_capacity_limits"),
@@ -242,6 +245,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "run_inbox_heads", TenantOwned),
 	// the right to write a Card's team state (#1847, ADR 0222)
 	table("execution", "card_heads", TenantOwned),
+	// a Card's Conductor Requests, written only under its head (ADR 0240)
+	table("execution", "conductor_request_ledgers", TenantOwned),
 	// a team-wide stop's effect left for the Card Writer (#1847)
 	table("execution", "card_effects", TenantOwned),
 	// a Work Queue judgment handoff applied by the Card Writer (#2016, ADR 0233)

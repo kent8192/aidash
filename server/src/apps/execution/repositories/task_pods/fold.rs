@@ -324,6 +324,22 @@ async fn publish_with(
 	};
 	let merge_ancestor = space_ancestor.as_ref().unwrap_or(ancestor);
 	let mut accepted = BTreeSet::new();
+	// Files the Task wrote with the content they had before. Nobody published those of
+	// the first set meanwhile; those of the second are files of others now, maybe with
+	// the same content again.
+	let published = if task.parent_id.is_none() {
+		outputs::space_files_since(
+			&mut **tx,
+			tenant,
+			layer.scratch_space_id,
+			layer.space_ancestor_seq,
+		)
+		.await?
+	} else {
+		BTreeSet::new()
+	};
+	let mut kept = BTreeSet::new();
+	let mut overtaken = BTreeSet::new();
 	let mut receipt = BTreeMap::new();
 	// Apply deletions before file/directory replacements.
 	let mut changes: Vec<_> = changes.into_iter().collect();
@@ -375,6 +391,13 @@ async fn publish_with(
 		};
 		let mut loaded = Loaded(BTreeMap::new());
 		let last_writer = p.starts_with("shared/") || scope.plugin_data(&p);
+		if ours == base {
+			if theirs == base && !published.contains(&p) {
+				kept.insert(p.clone());
+			} else if !last_writer {
+				overtaken.insert(p.clone());
+			}
+		}
 		if !last_writer
 			&& base != ours
 			&& theirs != base
@@ -461,7 +484,7 @@ async fn publish_with(
 		}
 	}
 	let changed = accepted
-		.iter()
+		.difference(&overtaken)
 		.filter_map(|path| {
 			let digest = current.get(path)?.to_string();
 			Some(Output {
@@ -470,6 +493,8 @@ async fn publish_with(
 					None => Place::SpaceBase {
 						space_id: layer.scratch_space_id,
 						path: path.clone(),
+						unchanged_in: unchanged::space_base_at(layer)
+							.filter(|_| kept.contains(path)),
 					},
 				},
 				digest: Some(digest),
@@ -756,12 +781,13 @@ async fn finish_complete(
 	if layer.is_none() {
 		// A parent may have delegated all work without ever provisioning a Pod.
 		let current = super::base_with(blobs.as_ref(), tx, tenant, space).await?;
+		let ancestor = SpaceAncestor::current(tx, &current).await?;
 		let logical = new_layer(
 			Uuid::new_v4(),
 			tenant,
 			space,
 			task.id,
-			current.id,
+			ancestor,
 			&current,
 			None,
 			0,
@@ -861,7 +887,7 @@ pub(super) async fn request_copy_if_needed(tx: &mut Transaction, layer: &TaskLay
 
 type ChildBase = std::result::Result<
 	(
-		Uuid,
+		SpaceAncestor,
 		SpaceBaseVersion,
 		Option<SpaceBaseVersion>,
 		Option<String>,
@@ -893,6 +919,7 @@ pub(super) async fn child_base(
 		.cloned()
 		.ok_or_else(|| Error::Invalid("missing DeploymentId in Locked".into()))?;
 	let tx = locked.tx();
+	let current = SpaceAncestor::current(tx, &base).await?;
 	let parent = crate::database::native::query_scalar::<Option<Uuid>>(
 		&Query::select()
 			.column("parent_id")
@@ -912,10 +939,10 @@ pub(super) async fn child_base(
 		{
 			return snapshot_of(locked, tenant, space, source, base, true).await;
 		}
-		return Ok(Ok((base.id, base, None, None)));
+		return Ok(Ok((current, base, None, None)));
 	};
 	if remote_with(&deployment, tx, task).await? {
-		return Ok(Ok((base.id, base, None, None)));
+		return Ok(Ok((current, base, None, None)));
 	}
 	match retry_source(tx, task, parent, space).await? {
 		RetrySource::None => {}
@@ -931,7 +958,7 @@ pub(super) async fn child_base(
 						None => None,
 					};
 					return Ok(Ok((
-						layer.space_ancestor_id.unwrap_or(layer.base_version_id),
+						SpaceAncestor::of(&layer),
 						version,
 						inherited,
 						Some("This retry continues from the previous attempt's saved tree; its Task Layer volume was released.".into()),
@@ -939,7 +966,7 @@ pub(super) async fn child_base(
 				}
 			}
 			return Ok(Ok((
-				base.id,
+				current,
 				base,
 				None,
 				Some(format!(
@@ -950,7 +977,7 @@ pub(super) async fn child_base(
 		RetrySource::Layer(found) => {
 			let (_, layer) = *found;
 			inspection::require_complete(&layer)?;
-			let space_ancestor = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
+			let space_ancestor = SpaceAncestor::of(&layer);
 			if let Some(snapshot) = Snapshot::saved_of(blobs.clone(), &mut **tx, &layer).await? {
 				let (work, inherited) =
 					capture_parent_with(blobs.as_ref(), tx, tenant, &snapshot).await?;
@@ -985,7 +1012,7 @@ pub(super) async fn child_base(
 				)));
 			}
 			return Ok(Ok((
-				base.id,
+				current,
 				base,
 				None,
 				Some("The previous attempt's Task Layer could not be read and has no verified checkpoint; this retry starts from an empty base.".into()),
@@ -1008,12 +1035,7 @@ pub(super) async fn child_base(
 				Some(id) => Some(stint::version(tx, id).await?),
 				None => None,
 			};
-			return Ok(Ok((
-				layer.space_ancestor_id.unwrap_or(version.id),
-				version,
-				inherited,
-				None,
-			)));
+			return Ok(Ok((SpaceAncestor::of(&layer), version, inherited, None)));
 		}
 		let (ancestor, version, inherited, notice) =
 			match snapshot_of(locked, tenant, space, source, base, true).await? {
@@ -1108,9 +1130,7 @@ async fn snapshot_of(
 			if let Some(snapshot) =
 				Snapshot::saved_of(blobs.clone(), &mut **tx, source_layer).await?
 			{
-				let space_ancestor = source_layer
-					.space_ancestor_id
-					.unwrap_or(source_layer.base_version_id);
+				let space_ancestor = SpaceAncestor::of(source_layer);
 				let (work, inherited) =
 					capture_parent_with(blobs.as_ref(), tx, tenant, &snapshot).await?;
 				return Ok(Ok((
@@ -1153,7 +1173,7 @@ async fn snapshot_of(
 				None => None,
 			};
 			return Ok(Ok((
-				layer.space_ancestor_id.unwrap_or(layer.base_version_id),
+				SpaceAncestor::of(&layer),
 				version,
 				inherited,
 				Some(format!(
@@ -1163,7 +1183,7 @@ async fn snapshot_of(
 		}
 	}
 	Ok(Ok((
-		base.id,
+		SpaceAncestor::current(tx, &base).await?,
 		base,
 		None,
 		announce.then(|| {

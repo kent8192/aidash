@@ -116,7 +116,7 @@ async fn stow_runner(
 	url
 }
 
-async fn insert_waiting_run(rig: &Rig, task_id: Uuid) -> Uuid {
+pub(super) async fn insert_waiting_run(rig: &Rig, task_id: Uuid) -> Uuid {
 	use aidash_domain::run_state::{ReadyState, ResumeState, RunState, WaitingState, encode};
 	let run_id = Uuid::new_v4();
 	let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")

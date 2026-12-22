@@ -369,8 +369,12 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0321_merge_context_journals"),
 	("execution", "0322_merge_provider_usage"),
 	("execution", "0323_task_settlements"),
-	("execution", "0324_activation_wake_schedule"),
-	("execution", "0325_card_judge_requests"),
+	("execution", "0324_external_agent_profile_holds"),
+	("execution", "0325_external_agent_profile_holds_state"),
+	("execution", "0326_settle_wait_state"),
+	("execution", "0327_conductor_request_ledgers"),
+	("execution", "0328_activation_wake_schedule"),
+	("execution", "0329_card_judge_requests"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -659,8 +663,12 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0321_merge_context_journals"),
 	("execution", "0322_merge_provider_usage"),
 	("execution", "0323_task_settlements"),
-	("execution", "0324_activation_wake_schedule"),
-	("execution", "0325_card_judge_requests"),
+	("execution", "0324_external_agent_profile_holds"),
+	("execution", "0325_external_agent_profile_holds_state"),
+	("execution", "0326_settle_wait_state"),
+	("execution", "0327_conductor_request_ledgers"),
+	("execution", "0328_activation_wake_schedule"),
+	("execution", "0329_card_judge_requests"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -977,8 +985,12 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0321_merge_context_journals"),
 	("execution", "0322_merge_provider_usage"),
 	("execution", "0323_task_settlements"),
-	("execution", "0324_activation_wake_schedule"),
-	("execution", "0325_card_judge_requests"),
+	("execution", "0324_external_agent_profile_holds"),
+	("execution", "0325_external_agent_profile_holds_state"),
+	("execution", "0326_settle_wait_state"),
+	("execution", "0327_conductor_request_ledgers"),
+	("execution", "0328_activation_wake_schedule"),
+	("execution", "0329_card_judge_requests"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1187,9 +1199,9 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0134_extraction_claims"]);
+	assert_eq!(head("registry"), ["0135_extraction_claims"]);
 	assert_eq!(head("identity"), ["0186_remote_execution_resume"]);
-	assert_eq!(head("execution"), ["0325_card_judge_requests"]);
+	assert_eq!(head("execution"), ["0329_card_judge_requests"]);
 	assert_eq!(head("knowledge"), ["0085_memory_hint_sources"]);
 	assert_eq!(head("workspaces"), ["0155_deliverable_lineage_taint"]);
 	assert_eq!(
@@ -1207,7 +1219,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		191
+		192
 	);
 	let tables = migrations
 		.iter()
@@ -2691,14 +2703,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0326_policy_probe")
+		.get_migration("execution", "0330_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0325_card_judge_requests".to_owned()
+			"0329_card_judge_requests".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2966,8 +2978,12 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
 			("execution", "0323_task_settlements"),
-			("execution", "0324_activation_wake_schedule"),
-			("execution", "0325_card_judge_requests"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
+			("execution", "0326_settle_wait_state"),
+			("execution", "0327_conductor_request_ledgers"),
+			("execution", "0328_activation_wake_schedule"),
+			("execution", "0329_card_judge_requests"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3579,7 +3595,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		191
+		192
 	);
 }
 
@@ -5357,8 +5373,12 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
 			("execution", "0323_task_settlements"),
-			("execution", "0324_activation_wake_schedule"),
-			("execution", "0325_card_judge_requests"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
+			("execution", "0326_settle_wait_state"),
+			("execution", "0327_conductor_request_ledgers"),
+			("execution", "0328_activation_wake_schedule"),
+			("execution", "0329_card_judge_requests"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9212,8 +9232,12 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
 			("execution", "0323_task_settlements"),
-			("execution", "0324_activation_wake_schedule"),
-			("execution", "0325_card_judge_requests"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
+			("execution", "0326_settle_wait_state"),
+			("execution", "0327_conductor_request_ledgers"),
+			("execution", "0328_activation_wake_schedule"),
+			("execution", "0329_card_judge_requests"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9501,8 +9525,12 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
 			("execution", "0323_task_settlements"),
-			("execution", "0324_activation_wake_schedule"),
-			("execution", "0325_card_judge_requests"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
+			("execution", "0326_settle_wait_state"),
+			("execution", "0327_conductor_request_ledgers"),
+			("execution", "0328_activation_wake_schedule"),
+			("execution", "0329_card_judge_requests"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9798,8 +9826,12 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
 			("execution", "0323_task_settlements"),
-			("execution", "0324_activation_wake_schedule"),
-			("execution", "0325_card_judge_requests"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
+			("execution", "0326_settle_wait_state"),
+			("execution", "0327_conductor_request_ledgers"),
+			("execution", "0328_activation_wake_schedule"),
+			("execution", "0329_card_judge_requests"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10583,8 +10615,12 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
 			("execution", "0323_task_settlements"),
-			("execution", "0324_activation_wake_schedule"),
-			("execution", "0325_card_judge_requests"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
+			("execution", "0326_settle_wait_state"),
+			("execution", "0327_conductor_request_ledgers"),
+			("execution", "0328_activation_wake_schedule"),
+			("execution", "0329_card_judge_requests"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -10778,8 +10814,12 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
 			("execution", "0323_task_settlements"),
-			("execution", "0324_activation_wake_schedule"),
-			("execution", "0325_card_judge_requests"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
+			("execution", "0326_settle_wait_state"),
+			("execution", "0327_conductor_request_ledgers"),
+			("execution", "0328_activation_wake_schedule"),
+			("execution", "0329_card_judge_requests"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -11005,8 +11045,12 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
 			("execution", "0323_task_settlements"),
-			("execution", "0324_activation_wake_schedule"),
-			("execution", "0325_card_judge_requests"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
+			("execution", "0326_settle_wait_state"),
+			("execution", "0327_conductor_request_ledgers"),
+			("execution", "0328_activation_wake_schedule"),
+			("execution", "0329_card_judge_requests"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -11177,8 +11221,12 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
 			("execution", "0323_task_settlements"),
-			("execution", "0324_activation_wake_schedule"),
-			("execution", "0325_card_judge_requests"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
+			("execution", "0326_settle_wait_state"),
+			("execution", "0327_conductor_request_ledgers"),
+			("execution", "0328_activation_wake_schedule"),
+			("execution", "0329_card_judge_requests"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -11473,8 +11521,12 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
 			("execution", "0323_task_settlements"),
-			("execution", "0324_activation_wake_schedule"),
-			("execution", "0325_card_judge_requests"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
+			("execution", "0326_settle_wait_state"),
+			("execution", "0327_conductor_request_ledgers"),
+			("execution", "0328_activation_wake_schedule"),
+			("execution", "0329_card_judge_requests"),
 		])
 		.await;
 
@@ -11672,8 +11724,12 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
 			("execution", "0323_task_settlements"),
-			("execution", "0324_activation_wake_schedule"),
-			("execution", "0325_card_judge_requests"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
+			("execution", "0326_settle_wait_state"),
+			("execution", "0327_conductor_request_ledgers"),
+			("execution", "0328_activation_wake_schedule"),
+			("execution", "0329_card_judge_requests"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -12409,8 +12465,12 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
 			("execution", "0323_task_settlements"),
-			("execution", "0324_activation_wake_schedule"),
-			("execution", "0325_card_judge_requests"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
+			("execution", "0326_settle_wait_state"),
+			("execution", "0327_conductor_request_ledgers"),
+			("execution", "0328_activation_wake_schedule"),
+			("execution", "0329_card_judge_requests"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -13453,7 +13513,8 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0131_merge_registry_tools_and_keyless_output"),
 			("registry", "0132_accepted_inputs_query_policy"),
 			("registry", "0133_conductor_decision_tools"),
-			("registry", "0134_extraction_claims"),
+			("registry", "0134_request_reply"),
+			("registry", "0135_extraction_claims"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -13718,6 +13779,7 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 		("taint_confirm", "0133_conductor_decision_tools"),
 		("taint_waive", "0133_conductor_decision_tools"),
 		("pilot_decide", "0133_conductor_decision_tools"),
+		("request_reply", "0134_request_reply"),
 	] {
 		let entry = entries
 			.iter()
@@ -14999,12 +15061,12 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 			.unwrap();
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
 		.with_migration_history(history.clone());
-	// 0318 depends on 0317, so it goes back first.
+	// The Judge request table depends on the wake schedule, so it goes back first.
 	executor
 		.rollback_migrations(&[migration_in(
 			&history,
 			"execution",
-			"0325_card_judge_requests",
+			"0329_card_judge_requests",
 		)])
 		.await
 		.unwrap();
@@ -15012,13 +15074,17 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 		.rollback_migrations(&[migration_in(
 			&history,
 			"execution",
-			"0324_activation_wake_schedule",
+			"0328_activation_wake_schedule",
 		)])
 		.await
 		.unwrap();
 	// Reverse the merge and Card Writer migrations before the trigger locks.
 	// The lineage migration depends on the settlement tables, so it goes first.
 	for (app, name) in [
+		("execution", "0327_conductor_request_ledgers"),
+		("execution", "0326_settle_wait_state"),
+		("execution", "0325_external_agent_profile_holds_state"),
+		("execution", "0324_external_agent_profile_holds"),
 		("workspaces", "0155_deliverable_lineage_taint"),
 		("execution", "0323_task_settlements"),
 	] {
@@ -15307,12 +15373,12 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 			.unwrap();
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
 		.with_migration_history(history.clone());
-	// 0318 depends on 0317, so it goes back first.
+	// The Judge request table depends on the wake schedule, so it goes back first.
 	executor
 		.rollback_migrations(&[migration_in(
 			&history,
 			"execution",
-			"0325_card_judge_requests",
+			"0329_card_judge_requests",
 		)])
 		.await
 		.unwrap();
@@ -15320,13 +15386,17 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		.rollback_migrations(&[migration_in(
 			&history,
 			"execution",
-			"0324_activation_wake_schedule",
+			"0328_activation_wake_schedule",
 		)])
 		.await
 		.unwrap();
 	// Reverse the merge and Card Writer migrations before the trigger locks.
 	// The lineage migration depends on the settlement tables, so it goes first.
 	for (app, name) in [
+		("execution", "0327_conductor_request_ledgers"),
+		("execution", "0326_settle_wait_state"),
+		("execution", "0325_external_agent_profile_holds_state"),
+		("execution", "0324_external_agent_profile_holds"),
 		("workspaces", "0155_deliverable_lineage_taint"),
 		("execution", "0323_task_settlements"),
 	] {
@@ -15934,7 +16004,7 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 	let target = [migration_in(
 		&history,
 		"execution",
-		"0325_card_judge_requests",
+		"0329_card_judge_requests",
 	)];
 	executor.rollback_migrations(&target).await.unwrap();
 	assert!(
@@ -15956,44 +16026,151 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 
 #[rstest]
 #[tokio::test]
-async fn ask_delivery_column_roundtrips(#[future] fresh_database: MigrationFixture) {
+async fn settle_wait_migration_upgrades_in_flight_requests_and_rolls_back(
+	#[future] fresh_database: MigrationFixture,
+) {
 	let fixture = fresh_database.await;
-	fixture.migrate().await;
+	fixture
+		.migrate_excluding(&[("execution", "0326_settle_wait_state")])
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let history =
 		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
 			.all_migrations()
 			.await
 			.unwrap();
-	let migration = migration_in(&history, "execution", "0310_ask_delivery");
-	let mut executor =
-		DatabaseMigrationExecutor::new(fixture.connection.clone()).with_migration_history(history);
-	let pool = PgPool::connect(&fixture.url).await.unwrap();
-	let column = Query::select()
-		.column(Alias::new("data_type"))
-		.from(("information_schema", "columns"))
-		.and_where(Expr::col("table_schema").eq(Expr::value("public")))
-		.and_where(Expr::col("table_name").eq(Expr::value("run_inputs")))
-		.and_where(Expr::col("column_name").eq(Expr::value("ask_delivery")))
-		.and_where(Expr::col("is_nullable").eq(Expr::value("YES")))
-		.to_string(PostgresQueryBuilder);
-	for (step, expected) in [Some("jsonb"), None, Some("jsonb")].into_iter().enumerate() {
-		let ty: Option<String> = sqlx::query_scalar(&column)
-			.fetch_optional(&pool)
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(history.clone());
+	let target = migration_in(&history, "execution", "0326_settle_wait_state");
+
+	let tenant = "acme";
+	fixture.tenant_root(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let home = format!("aidash://migration/{node}");
+	let scratch = fixture.scratch_space(tenant).await;
+	let run_id = Uuid::new_v4();
+	let task_id = Uuid::new_v4();
+	let card_id = Uuid::new_v4();
+	let legacy_thinking = json!({
+		"state_version": 1,
+		"data": {
+			"force_thread_read_compaction": true,
+			"deferred_thread_read": null,
+			"deferred_skill_read": null,
+			"deferred_thread_observation": null,
+			"selected_media": [],
+			"media_intake_through_seq": null,
+			"deferred_run_message_reads": []
+		},
+		"recovery": {"retry": null}
+	});
+	sqlx::query(
+		"INSERT INTO threads (id, tenant, node, title, revision, scratch_space_id, created_by) \
+		 VALUES ($1, $2, $3, 'Legacy Card', 0, $4, 'alice')",
+	)
+	.bind(card_id)
+	.bind(tenant)
+	.bind(&node)
+	.bind(scratch)
+	.execute(&pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO tasks (id, tenant, thread_id, title, description, status, owner, revision, created_by) \
+		 VALUES ($1, $2, $3, 'Legacy Task', 'desc', 'RUNNING', 'alice', 0, 'alice')",
+	)
+	.bind(task_id)
+	.bind(tenant)
+	.bind(card_id)
+	.execute(&pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, \
+		 phase, control, control_source, context, pending, causes) \
+		 VALUES ($1, $2, $3, $4, $5, $6, 'agent', '1', \
+		 'THINKING', 'ACTIVE', 'tenant', '[]'::jsonb, $7, '{\"current_wait\":{\"kind\":\"settle\",\"detail\":\"Settling\"}}'::jsonb)",
+	)
+	.bind(run_id)
+	.bind(tenant)
+	.bind(task_id)
+	.bind(card_id)
+	.bind(&node)
+	.bind(&home)
+	.bind(&legacy_thinking)
+	.execute(&pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO settle_requests (run_id, tenant, card_id, task_id, owner, completion_key, completion, abandon, tracked, control_revision) \
+		 VALUES ($1, $2, $3, $4, 'alice', 'legacy-key', '{}'::jsonb, '[]'::jsonb, false, 0)",
+	)
+	.bind(run_id)
+	.bind(tenant)
+	.bind(card_id)
+	.bind(task_id)
+	.execute(&pool)
+	.await
+	.unwrap();
+
+	// The Run's Stint is open. The upgrade writes Settle Wait and must not end
+	// it, as entering Settle Wait does not.
+	let stint = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO stints (id, tenant, run_id, agent_id, agent_version, node, started_at) \
+		 VALUES ($1, $2, $3, 'agent', '1', $4, now())",
+	)
+	.bind(stint)
+	.bind(tenant)
+	.bind(run_id)
+	.bind(&node)
+	.execute(&pool)
+	.await
+	.unwrap();
+
+	// Forward migration upgrades the in-flight row into WaitingState::Settle.
+	fixture.migrate().await;
+	assert!(
+		sqlx::query_scalar::<_, bool>("SELECT ended_at IS NULL FROM stints WHERE id = $1")
+			.bind(stint)
+			.fetch_one(&pool)
+			.await
+			.unwrap(),
+		"the upgrade must not end the Stint of a Run in Settle Wait"
+	);
+	let (request_id, phase, pending): (Uuid, String, Value) = sqlx::query_as(
+		"SELECT sr.request_id, te.phase::text, te.pending \
+		 FROM settle_requests sr JOIN task_executions te ON te.id = sr.run_id \
+		 WHERE sr.run_id = $1",
+	)
+	.bind(run_id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(request_id, run_id);
+	assert_eq!(phase, "WAITING");
+	assert_eq!(pending["data"]["reason"], "settle");
+	assert_eq!(pending["data"]["request_id"], json!(run_id));
+	assert_eq!(pending["data"]["resume"]["phase"], "THINKING");
+	let (decoded, _) =
+		aidash_domain::run_state::decode(aidash_domain::RunPhase::Waiting, pending).unwrap();
+	assert!(matches!(
+		decoded.settle_wait(),
+		Some((id, aidash_domain::ResumeState::Thinking(t)))
+			if id == run_id && t.force_thread_read_compaction
+	));
+
+	// Backward migration restores the exact legacy THINKING state.
+	executor.rollback_migrations(&[target]).await.unwrap();
+	let (restored_phase, restored_pending, restored_causes): (String, Value, Value) =
+		sqlx::query_as("SELECT phase::text, pending, causes FROM task_executions WHERE id = $1")
+			.bind(run_id)
+			.fetch_one(&pool)
 			.await
 			.unwrap();
-		assert_eq!(ty.as_deref(), expected);
-		if expected.is_none() {
-			executor
-				.apply_migrations(std::slice::from_ref(&migration))
-				.await
-				.unwrap();
-		} else if step == 0 {
-			executor
-				.rollback_migrations(std::slice::from_ref(&migration))
-				.await
-				.unwrap();
-		}
-	}
+	assert_eq!(restored_phase, "THINKING");
+	assert_eq!(restored_pending, legacy_thinking);
+	assert_eq!(restored_causes["current_wait"]["kind"], "settle");
 }
 
 #[rstest]
