@@ -1061,4 +1061,4 @@ pub(crate) use poison::SavepointMark;
 #[cfg(test)]
 pub(crate) mod probe;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

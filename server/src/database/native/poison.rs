@@ -150,8 +150,15 @@ fn framework(error: crate::Error) -> FrameworkError {
 
 impl Remembering {
 	pub(in crate::database) fn new(inner: Box<dyn TransactionExecutor>) -> Self {
+		Self::new_with_disposal(inner, None)
+	}
+
+	pub(in crate::database) fn new_with_disposal(
+		inner: Box<dyn TransactionExecutor>,
+		disposal: Option<crate::database::disposal::PendingDisposal>,
+	) -> Self {
 		Self {
-			disposal: None,
+			disposal,
 			inner,
 			publication_started: None,
 			status: Default::default(),
@@ -167,10 +174,15 @@ impl Remembering {
 	/// Bind the writer policy to this PostgreSQL transaction before lending
 	/// the executor. PostgreSQL restores the marker and buffered rows together
 	/// on ROLLBACK TO, including nested ORM and erased executor savepoints.
-	pub(in crate::database) async fn stage_events(&mut self, mode: Mode) -> Result<()> {
+	pub(in crate::database) async fn stage_events(
+		&mut self,
+		mode: Mode,
+		probe_options: &Arc<sqlx::postgres::PgConnectOptions>,
+		already_identified: bool,
+	) -> Result<()> {
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
-		if crate::database::disposal::has_slot() {
+		if !already_identified && crate::database::disposal::should_track() {
 			// Identify the physical backend instead of a session GUC because
 			// PostgreSQL reverts `set_config(..., false)` on ROLLBACK.
 			let mut select = Query::select();
@@ -181,15 +193,12 @@ impl Remembering {
 			crate::database::disposal::select_backend_identity(&mut select);
 			let (sql, values) = select.build(PostgresQueryBuilder);
 			let row = self.inner.fetch_one(&sql, convert_values(values)).await?;
-			let system_id = row.get::<i64>("system_id").map_err(FrameworkError::from)?;
-			let backend_pid = row
-				.get::<i32>("backend_pid")
+			let identity = crate::database::disposal::BackendIdentity::from_row(&row)
 				.map_err(FrameworkError::from)?;
-			let key = crate::database::disposal::BackendKey {
-				system_id,
-				backend_pid,
-			};
-			self.disposal = crate::database::disposal::take_slot(key);
+			self.disposal = crate::database::disposal::take_slot_with_probe(
+				identity,
+				Some(Arc::clone(probe_options)),
+			);
 		} else {
 			let (sql, values) = Query::select()
 				.expr(crate::database::scope::set_config(

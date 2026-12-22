@@ -18,80 +18,87 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 	use super::reclamation::{IsolatedLoop, join_isolated_under};
 	use aidash_application::ports::capabilities::processing::CapabilityBackgroundJobs as _;
 
-	let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
-	let reclamation_supervisor = supervisor.clone();
+	crate::database::provider_io::with_local_drain(async move |supervisor| {
+		let reclamation_supervisor = supervisor.clone();
 
-	let execution_store = store.clone();
-	let execution_stopping = stopping.clone();
-	let recheck_store = store.clone();
-	let recheck_stopping = stopping.clone();
-	let maintenance_store = store.clone();
-	let maintenance_stopping = stopping.clone();
-	let placement_store = store.clone();
-	let placement_stopping = stopping.clone();
-	let leases_store = store.clone();
-	let leases_stopping = stopping.clone();
-	let checkpoints_store = store.clone();
-	let checkpoints_stopping = stopping.clone();
-	let network_store = store.clone();
-	let network_stopping = stopping.clone();
-	let references_store = store.clone();
-	let references_stopping = stopping.clone();
-	let mut loops: Vec<IsolatedLoop> = materializer_loops(&store, &stopping);
-	loops.extend([
-		Box::pin(async move {
-			let repository = crate::bootstrap::operation_processing_repository(&execution_store);
-			let runner = crate::bootstrap::runner_transport(&execution_store);
-			aidash_runtime::capabilities::execution_loop(&repository, &runner, execution_stopping)
+		let execution_store = store.clone();
+		let execution_stopping = stopping.clone();
+		let recheck_store = store.clone();
+		let recheck_stopping = stopping.clone();
+		let maintenance_store = store.clone();
+		let maintenance_stopping = stopping.clone();
+		let placement_store = store.clone();
+		let placement_stopping = stopping.clone();
+		let leases_store = store.clone();
+		let leases_stopping = stopping.clone();
+		let checkpoints_store = store.clone();
+		let checkpoints_stopping = stopping.clone();
+		let network_store = store.clone();
+		let network_stopping = stopping.clone();
+		let references_store = store.clone();
+		let references_stopping = stopping.clone();
+		let mut loops: Vec<IsolatedLoop> = materializer_loops(&store, &stopping);
+		loops.extend([
+			Box::pin(async move {
+				let repository =
+					crate::bootstrap::operation_processing_repository(&execution_store);
+				let runner = crate::bootstrap::runner_transport(&execution_store);
+				aidash_runtime::capabilities::execution_loop(
+					&repository,
+					&runner,
+					execution_stopping,
+				)
 				.await
 				.map_err(crate::Error::from)
-		}) as IsolatedLoop,
-		Box::pin(async move {
-			let repository = crate::bootstrap::operation_processing_repository(&recheck_store);
-			aidash_runtime::capabilities::read_recheck_loop(&repository, recheck_stopping)
+			}) as IsolatedLoop,
+			Box::pin(async move {
+				let repository = crate::bootstrap::operation_processing_repository(&recheck_store);
+				aidash_runtime::capabilities::read_recheck_loop(&repository, recheck_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				read_recheck_maintenance(&maintenance_store, maintenance_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				crate::apps::execution::repositories::placement::watch_releases(
+					&placement_store,
+					placement_stopping,
+				)
 				.await
 				.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			read_recheck_maintenance(&maintenance_store, maintenance_stopping)
-				.await
-				.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			crate::apps::execution::repositories::placement::watch_releases(
-				&placement_store,
-				placement_stopping,
-			)
-			.await
-			.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			task_pod_leases(&leases_store, leases_stopping)
-				.await
-				.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			task_layer_checkpoints(&checkpoints_store, checkpoints_stopping)
-				.await
-				.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			crate::bootstrap::capability_background_jobs(&network_store)
-				.network(network_stopping)
-				.await
-				.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			crate::bootstrap::capability_background_jobs(&references_store)
-				.references(references_stopping)
-				.await
-				.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			super::reclamation::run_under(store, stopping, reclamation_supervisor).await
-		}),
-	]);
-	join_isolated_under(&supervisor, loops).await
+			}),
+			Box::pin(async move {
+				task_pod_leases(&leases_store, leases_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				task_layer_checkpoints(&checkpoints_store, checkpoints_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				crate::bootstrap::capability_background_jobs(&network_store)
+					.network(network_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				crate::bootstrap::capability_background_jobs(&references_store)
+					.references(references_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				super::reclamation::run_under(store, stopping, reclamation_supervisor).await
+			}),
+		]);
+		join_isolated_under(&supervisor, loops).await
+	})
+	.await
 }
 
 /// The dedicated Checkpoint Tree Materializer (ADR 0239 §3b): its workers,

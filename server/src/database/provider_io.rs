@@ -67,19 +67,39 @@ where
 	isolated_task_scoped(work).await.value
 }
 
+/// Run `work` against a freshly created local [`DrainSupervisor`], always
+/// awaiting [`DrainSupervisor::abort_and_drain`] on `Ok`, `Err`, and panic
+/// unwind before returning or resuming the original panic (ADR 0234).
+pub(crate) async fn with_local_drain<T>(work: impl AsyncFnOnce(DrainSupervisor) -> T) -> T {
+	use futures_util::FutureExt as _;
+	use std::panic::AssertUnwindSafe;
+
+	let supervisor = DrainSupervisor::new(1);
+	let outcome = AssertUnwindSafe(work(supervisor.clone()))
+		.catch_unwind()
+		.await;
+	supervisor.abort_and_drain().await;
+	match outcome {
+		Ok(value) => value,
+		Err(panic) => std::panic::resume_unwind(panic),
+	}
+}
+
 /// Like [`isolated_task`], returning the child's isolated `refusal_note` and
 /// Visibility Epoch staleness flag so the caller can merge or reject adoption.
 /// Registers with a fresh [`DrainSupervisor`] when the caller does not hold a
-/// longer-lived one.
+/// longer-lived one, draining physical disposals before returning or unwinding.
 pub(crate) async fn isolated_task_scoped<F>(work: F) -> IsolatedOutput<F::Output>
 where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
-	let supervisor = DrainSupervisor::new(1);
-	isolated_task_under(&supervisor, work)
-		.await
-		.expect("fresh supervisor is open")
+	with_local_drain(async move |supervisor| {
+		isolated_task_under(&supervisor, work)
+			.await
+			.expect("fresh supervisor is open")
+	})
+	.await
 }
 
 /// Run an isolated database task registered with a surviving [`DrainSupervisor`]
@@ -173,26 +193,12 @@ where
 }
 
 /// Run independent background loops through [`TaskGroup`] fail-fast mode on a
-/// dedicated coordinator root (ADR 0220, ADR 0224, ADR 0234, #1928). Giving
-/// the coordinator its own task root prevents `duplicate OutsideTx root` when
-/// maintenance groups nest (such as `operations::run` invoking
-/// `reclamation::run`).
-pub(crate) async fn join_isolated<T, E>(
-	loops: impl IntoIterator<
-		Item = Pin<Box<dyn Future<Output = std::result::Result<T, E>> + Send + 'static>>,
-	>,
-) -> std::result::Result<Vec<IsolatedOutput<T>>, TaskGroupError<E>>
-where
-	T: Send + 'static,
-	E: Send + 'static,
-{
-	let supervisor = DrainSupervisor::new(1);
-	join_isolated_under(&supervisor, loops).await
-}
-
-/// Run independent background loops registered with a surviving
-/// [`DrainSupervisor`] so parent cancellation fences recovery until the
-/// coordinator and every admitted child loop finish disposal (ADR 0234).
+/// dedicated coordinator root (ADR 0220, ADR 0224, ADR 0234, #1928) registered
+/// with a surviving [`DrainSupervisor`] so parent cancellation fences recovery
+/// until the coordinator and every admitted child loop finish physical
+/// disposal. Giving the coordinator its own task root prevents
+/// `duplicate OutsideTx root` when maintenance groups nest (such as
+/// `operations::run` invoking `reclamation::run`).
 pub(crate) async fn join_isolated_under<T, E>(
 	supervisor: &DrainSupervisor,
 	loops: impl IntoIterator<
