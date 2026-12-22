@@ -21,6 +21,26 @@ fn transient_error(error: &Error) -> bool {
 	error.is_transient_database()
 }
 
+/// Whether `error` is a temporary database failure eligible for retry.
+pub(crate) fn is_transient(error: &Error) -> bool {
+	transient_error(error)
+}
+
+/// Stable label classifying a transient failure for telemetry.
+pub(crate) fn transient_reason(error: &Error) -> &'static str {
+	if error.has_database_code("55P03") {
+		"55P03"
+	} else if error.has_database_code("40P01") {
+		"40P01"
+	} else if error.has_database_code("40001") {
+		"40001"
+	} else if matches!(error, Error::SweepBusy(_)) {
+		"sweep_busy"
+	} else {
+		"other_transient"
+	}
+}
+
 /// Run `attempt` until it succeeds or fails with an error that waiting
 /// cannot fix. `what` names the work in the reports.
 pub(crate) fn transient<T, Attempt, Fut>(

@@ -8,6 +8,7 @@ pub(crate) mod fair_share;
 pub(crate) mod gateway_locks;
 pub(crate) mod held;
 pub mod labels;
+pub(crate) mod leased_settlement;
 pub mod limits;
 pub mod lock_order;
 pub mod native;
