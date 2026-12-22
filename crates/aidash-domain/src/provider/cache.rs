@@ -238,6 +238,10 @@ pub struct Snapshot {
 	pub generation: u64,
 	pub media_epoch: u64,
 	pub fallback: bool,
+	/// Skill source envelopes leave out their integrity pins (#2014). A
+	/// witness written before then sealed the pinned rendering instead.
+	#[serde(default)]
+	pub public_skill_sources: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -725,6 +729,7 @@ mod tests {
 				generation: u64::MAX,
 				media_epoch: u64::MAX,
 				fallback: false,
+				public_skill_sources: true,
 			},
 			evidence: Evidence {
 				features: Some(crate::projection::rollout::Features {

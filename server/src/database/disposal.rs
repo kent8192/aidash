@@ -426,7 +426,8 @@ struct Entry {
 }
 
 /// Hard ceiling on dedicated cleanup-observer connections process-wide; each
-/// endpoint uses at most 1 dedicated connection outside the shared work pool.
+/// endpoint uses at most 1 dedicated connection outside the shared pools, which
+/// `runtime::budget` takes out of the process's connection budget.
 const OBSERVER_MAX_TOTAL_CONNECTIONS: usize = 4;
 const WATCH_GRACE: Duration = Duration::from_millis(25);
 const WATCH_POLL: Duration = Duration::from_millis(100);
@@ -610,7 +611,7 @@ fn lock_observers() -> std::sync::MutexGuard<'static, HashMap<EndpointKey, Obser
 
 fn is_watchable_entry(storage_key: &StorageKey, entry: &Entry, endpoint: &EndpointKey) -> bool {
 	entry.endpoint.as_ref() == Some(endpoint)
-		&& entry.hold.is_some()
+		&& (entry.hold.is_some() || entry.begin_pending)
 		&& entry.next_poll_at.is_some()
 		&& entry.probe_options.is_some()
 		&& matches!(storage_key.disposal, DisposalKey::Identity { .. })
@@ -928,10 +929,19 @@ async fn observe_endpoint(
 					permit
 				}
 			};
-			let connected = tokio::time::timeout(
-				super::limits::RELEASE_LIMIT,
-				sqlx::PgConnection::connect_with(due[0].options.as_ref()),
-			)
+			// The same session check as every pooled connection (ADR 0200): an
+			// unauthenticated session proves nothing about a disposal.
+			let connected = tokio::time::timeout(super::limits::RELEASE_LIMIT, async {
+				let mut connection =
+					sqlx::PgConnection::connect_with(due[0].options.as_ref()).await?;
+				match super::workload::check(&mut connection).await {
+					Ok(()) => Ok(connection),
+					Err(error) => {
+						let _ = connection.close().await;
+						Err(error)
+					}
+				}
+			})
 			.await;
 			match connected {
 				Ok(Ok(connection)) => {
@@ -1096,9 +1106,11 @@ impl Drop for OwnerGuard {
 		// (`pool.is_closed`, `max_lifetime`) or failed before reading backend
 		// identity. Drop fences outside `IN_FLIGHT`'s lock to preserve lock
 		// ordering. Keep entries that still hold a `DrainSupervisor`
-		// `DisposalHold` until `after_release` confirms rollback or the
-		// backend termination watcher proves that exact backend generation is
-		// gone from `pg_stat_activity`.
+		// `DisposalHold`, and entries of an unanswered `BEGIN`, until
+		// `after_release` confirms rollback or the backend termination watcher
+		// proves that exact backend generation is gone from `pg_stat_activity`:
+		// only the entry tells `after_release` that this connection needs a
+		// `ROLLBACK` before another borrower gets it.
 		let mut removed = Vec::new();
 		let mut endpoints = Vec::new();
 		{
@@ -1114,7 +1126,7 @@ impl Drop for OwnerGuard {
 						removed.push(fence);
 					}
 					entry.owner_id = None;
-					if entry.hold.is_none() {
+					if entry.hold.is_none() && !entry.begin_pending {
 						map.remove(&key);
 					} else if let Some(endpoint) = entry.endpoint.clone() {
 						entry.next_poll_at.get_or_insert(now + WATCH_GRACE);
@@ -3530,13 +3542,12 @@ mod tests {
 
 		let begin_entered = Arc::new(tokio::sync::Notify::new());
 		let begin_proceed = Arc::new(tokio::sync::Notify::new());
-		crate::database::limits::pause_next_begin(crate::database::limits::TestBeginPause {
+		proxied_pool.pause_next_begin(crate::database::limits::TestBeginPause {
 			entered: Arc::clone(&begin_entered),
 			proceed: Arc::clone(&begin_proceed),
 		});
 
 		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
-		let baseline = in_flight_count();
 		let child_pool = proxied_pool.clone();
 		let child_scope = scope.clone();
 		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
@@ -3564,7 +3575,7 @@ mod tests {
 			.await
 			.expect("child BEGIN must time out at the 150ms deadline");
 		assert!(outcome.is_err(), "timed-out BEGIN must return an error");
-		assert_eq!(in_flight_count(), baseline + 1);
+		assert!(has_identity_entry(&warm_identity));
 		assert_eq!(supervisor.active_count(), 1);
 
 		let mut drain = Box::pin(supervisor.abort_and_drain());
@@ -3581,7 +3592,7 @@ mod tests {
 			.expect("drain must complete once after_release rolls back and resets");
 		assert_eq!(supervisor.next_generation(drained).unwrap().generation(), 2);
 		assert_eq!(supervisor.active_count(), 0);
-		assert_eq!(in_flight_count(), baseline);
+		assert!(!has_identity_entry(&warm_identity));
 		assert_eq!(
 			hook.calls.load(Ordering::SeqCst),
 			calls_before + 1,
@@ -3611,5 +3622,74 @@ mod tests {
 		reused_tx.rollback().await.unwrap();
 		assert_eq!(reused_identity.key, warm_identity.key);
 		assert_eq!(reused_identity.backend_start, warm_identity.backend_start);
+	}
+
+	/// An unanswered `BEGIN` outlives its owner's scope when nothing supervises
+	/// it: the owner's fence goes, but the rollback the connection still needs
+	/// stays known until the pool has it back.
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn timed_out_begin_of_an_ended_owner_still_rolls_back_before_reuse(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		let _serial = test_lock().await;
+		let scope = db.tenant("acme").await;
+		let proxy = crate::database::native::tests::DelayProxy::start(&db.url).await;
+		let pool = crate::database::runtime::open_for_test(
+			&proxy.url,
+			1,
+			Duration::from_secs(60),
+			crate::database::runtime::TestReleaseHook::default(),
+		)
+		.await
+		.unwrap()
+		.with_deadline(Duration::from_millis(150));
+		let mut warm = pool.begin(&scope).await.unwrap();
+		let identity = read_tx_identity(&mut warm).await;
+		warm.rollback().await.unwrap();
+
+		let entered = Arc::new(tokio::sync::Notify::new());
+		let proceed = Arc::new(tokio::sync::Notify::new());
+		pool.pause_next_begin(crate::database::limits::TestBeginPause {
+			entered: Arc::clone(&entered),
+			proceed: Arc::clone(&proceed),
+		});
+		let (child_pool, child_scope) = (pool.clone(), scope.clone());
+		let owner = tokio::spawn(run_owner(run_root(async move |outside| {
+			child_pool
+				.scoped_with(outside, &child_scope, async |_| Ok(()))
+				.await
+		})));
+		tokio::time::timeout(Duration::from_secs(5), entered.notified())
+			.await
+			.expect("the owner must reach BEGIN");
+		let pause = proxy.pause().await;
+		proceed.notify_one();
+		assert!(owner.await.unwrap().is_err(), "BEGIN was not answered");
+		// Tests outside this module register disposals in the same map, so only
+		// this backend's own entry says anything.
+		assert!(
+			has_identity_entry(&identity),
+			"the ended owner must leave the rollback obligation behind"
+		);
+
+		drop(pause);
+		// Without the rollback, resetting the session leaves it "idle in
+		// transaction" for the next borrower.
+		let direct = crate::database::workload::options(&db.url).unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while backend_state(&direct, &identity).await.as_deref() != Some("idle")
+				|| has_identity_entry(&identity)
+			{
+				tokio::time::sleep(Duration::from_millis(15)).await;
+			}
+		})
+		.await
+		.expect("the abandoned BEGIN must be rolled back before reuse");
+		let mut reused = pool.begin(&scope).await.unwrap();
+		assert_eq!(read_tx_identity(&mut reused).await.key, identity.key);
+		reused.rollback().await.unwrap();
+		assert!(!has_identity_entry(&identity));
 	}
 }

@@ -1,4 +1,6 @@
+#![recursion_limit = "256"] // Layout of nested async duty test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+#![recursion_limit = "256"] // Layout of fenced blob deletion futures exceeds rustc's default 128 query depth.
 #[path = "../../tests/support/fixtures.rs"]
 mod common;
 #[path = "../../tests/support/late_subnode.rs"]
@@ -98,10 +100,11 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 	let path = root
 		.join("tenants")
 		.join(tenant_hash)
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
-		.join(digest);
+		.join(digest)
+		.join("g1");
 	tokio::fs::create_dir_all(path.parent().unwrap())
 		.await
 		.unwrap();
@@ -109,11 +112,12 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 	sqlx::query(
 		&Query::insert()
 			.into_table(Alias::new("core_blobs"))
-			.columns(["tenant", "digest", "size"].map(Alias::new))
+			.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
 			.values(vec![
 				"acme".into(),
 				digest.into(),
 				(bytes.len() as i64).into(),
+				1_i64.into(),
 			])
 			.unwrap()
 			.on_conflict(
@@ -180,7 +184,7 @@ impl CoreFixture {
 				&Query::select()
 					.column(Alias::new("data"))
 					.from(Alias::new("core_records"))
-					.and_where(Expr::col(Alias::new("kind")).eq("python_session"))
+					.and_where(Expr::col(Alias::new("kind")).eq("journal_session"))
 					.and_where(
 						Expr::col(Alias::new("state")).is_in(["initial", "frozen", "running"]),
 					)
@@ -191,6 +195,9 @@ impl CoreFixture {
 			.unwrap();
 
 			for session in sessions {
+				if session["profile"] != "journal_eval" {
+					continue;
+				}
 				let sid: Uuid = serde_json::from_value(session["session_id"].clone()).unwrap();
 				let reply: Value = self
 					.f
@@ -201,9 +208,10 @@ impl CoreFixture {
 					.await
 					.unwrap()
 					.post(format!(
-						"{}/v1/sessions/{sid}/stop",
+						"{}/v2/journal-eval/sessions/{sid}/stop",
 						runner.endpoint.trim_end_matches('/')
 					))
+					.json(&json!({"run_id":session["run"],"instance":session["runner_instance"]}))
 					.timeout(std::time::Duration::from_secs(60))
 					.send()
 					.await

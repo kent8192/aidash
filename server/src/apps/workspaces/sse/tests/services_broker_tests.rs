@@ -16,3 +16,36 @@ fn only_valid_node_metadata_can_wake_observers(service: Service) {
 fn service() -> Service {
 	Service::new(Settings::default())
 }
+
+#[rstest::rstest]
+#[tokio::test(start_paused = true)]
+async fn scheduled_certificate_rotation_is_distinct_from_losing_the_subscription(service: Service) {
+	let (_stop, mut stopping) = watch::channel(false);
+	let mut local_stopping = service.inner.stopping.subscribe();
+	let (fault, failed) = watch::channel(false);
+	let start = tokio::time::Instant::now();
+	let end = service
+		.listen(
+			"aidash://local",
+			futures_util::stream::pending(),
+			failed.clone(),
+			&mut stopping,
+			&mut local_stopping,
+		)
+		.await;
+	assert_eq!(end, SubscriptionEnd::Rotate);
+	assert!((Duration::from_secs(40 * 60)..Duration::from_secs(3600)).contains(&start.elapsed()));
+
+	// A transport fault during subscription setup must still trigger backoff.
+	fault.send_replace(true);
+	let end = service
+		.listen(
+			"aidash://local",
+			futures_util::stream::pending(),
+			failed,
+			&mut stopping,
+			&mut local_stopping,
+		)
+		.await;
+	assert_eq!(end, SubscriptionEnd::Fault);
+}

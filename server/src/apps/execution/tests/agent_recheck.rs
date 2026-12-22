@@ -121,7 +121,7 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		let request = ModelRequest {
 			instructions: "Reply".into(),
 			context: json!({"task":"Reply"}).into(),
-			max_output_tokens: 64,
+			max_output_tokens: Some(64),
 			..Default::default()
 		};
 		let response = model
@@ -224,4 +224,73 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 	})
 	.await
 	.expect("recheck cleanup must release the policy lock");
+	drop(model);
+	drop(environment);
+
+	// The worker opens a Stint with the Run's lease released (ADR 0255 §4):
+	// while the insert waits for the Run's row, nothing holds the policy row.
+	let token = uuid::Uuid::new_v4();
+	sqlx::query(
+		"WITH leased AS (INSERT INTO run_leases (run_id, tenant, owner, until) \
+		 SELECT id, tenant, $1, now() + interval '1 hour' FROM task_executions WHERE id = $2) \
+		 UPDATE task_executions SET lease_owner = $1 WHERE id = $2",
+	)
+	.bind(token)
+	.bind(run.id)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let mut step = super::super::worker::Step {
+		guard: Some(Guard::begin(&f, &run).await.unwrap()),
+		run: run.clone(),
+		federation: f.clone(),
+		recovery: crate::bootstrap::recovery_store(&f.store),
+		_active: crate::http::ActiveExecution::begin(),
+		visibility: crate::database::visibility::VisibilityEpoch::begin_for(
+			&f.store,
+			"agent_recheck",
+		)
+		.await
+		.unwrap(),
+		tenant: Some("acme".into()),
+		offloaded: Vec::new(),
+	};
+	let mut holder =
+		crate::database::scope::begin_fixture_deployment(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR UPDATE")
+		.bind(run.id)
+		.execute(&mut *holder)
+		.await
+		.unwrap();
+	let mut opening = Box::pin(step.open_stint(token));
+	assert!(
+		timeout(Duration::from_millis(500), &mut opening)
+			.await
+			.is_err(),
+		"the Stint waits for the Run's row"
+	);
+	let mut observer =
+		crate::database::scope::begin_fixture_deployment(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	sqlx::query("SELECT tenant FROM authorization_bundles WHERE tenant = 'acme' FOR UPDATE NOWAIT")
+		.execute(&mut *observer)
+		.await
+		.expect("the Run's lease is released while its Stint opens");
+	observer.rollback().await.unwrap();
+	holder.rollback().await.unwrap();
+	timeout(Duration::from_secs(30), opening)
+		.await
+		.expect("the Stint opens once the row is free")
+		.unwrap();
+	let started = step.run.recovery.task_layer_stint;
+	assert!(started.is_some());
+	assert!(
+		step.guard.as_ref().unwrap().transaction_active().await,
+		"the lease comes back for the step"
+	);
+	step.open_stint(token).await.unwrap();
+	assert_eq!(step.run.recovery.task_layer_stint, started);
 }

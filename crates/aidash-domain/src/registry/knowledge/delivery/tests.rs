@@ -17,7 +17,7 @@ fn book(name: &str, size: u64, pages: u32) -> ReferenceDocument {
 
 #[rstest]
 #[case::small_quota(8_000, 2_000, 2_000)]
-#[case::large_quota(400_000, FULL_LOAD_TOKENS, 100_000)]
+#[case::large_quota(400_000, FULL_LOAD_BYTES, 100_000)]
 fn budgets_come_from_the_stable_prefix_quota(
 	#[case] quota: usize,
 	#[case] full_below: usize,
@@ -48,7 +48,7 @@ fn a_small_set_is_sent_exactly_as_before() {
 fn the_threshold_is_strict() {
 	let documents = vec![document("a.txt", "alpha")];
 	let full = visible_documents(&documents).unwrap();
-	let size = estimated_tokens(&full.to_string());
+	let size = full.to_string().len();
 	let listed = Listed::all("source", "1.0.0", documents);
 	let below = Budget {
 		full_below: size + 1,
@@ -110,7 +110,7 @@ fn a_large_set_lists_each_document_on_one_line() {
 	assert_eq!(
 		lines[0],
 		format!(
-			"{} | Strategy.pdf | 312 pages | ~400000 tokens | bookmarks: Part 1 (p. 5); Part 2 (p. 140)",
+			"{} | Strategy.pdf | 312 pages | 400000 bytes | bookmarks: Part 1 (p. 5); Part 2 (p. 140)",
 			listed[0].file_id()
 		)
 	);
@@ -134,7 +134,7 @@ fn a_table_of_contents_that_would_pass_its_budget_says_what_it_leaves_out() {
 	);
 	let budget = 4_000;
 	let value = contents(&listed, budget);
-	assert!(estimated_tokens(&value.to_string()) <= budget);
+	assert!(value.to_string().len() <= budget);
 	let shown = value["table_of_contents"].as_array().unwrap().len();
 	assert!(shown > 0 && shown < 200);
 	assert_eq!(value["omitted"], 200 - shown);
@@ -160,5 +160,5 @@ fn images_are_listed_by_name_without_a_file_id() {
 	.unwrap();
 	let listed = Listed::all("source", "1.0.0", vec![image]);
 	assert_eq!(line(&listed[0]), "chart.png | image");
-	assert_eq!(listed[0].tokens(), 0);
+	assert_eq!(listed[0].extracted_bytes(), 0);
 }
