@@ -31,11 +31,6 @@ pub(super) struct Settings {
 	harnesses: Vec<String>,
 	#[serde(default = "default_wait", rename = "snapshot_wait_seconds")]
 	wait_seconds: u64,
-	/// Allow copies although the sessions made on them are lost. It exists to
-	/// check the copy mechanism itself. A deployment leaves it off, so every job
-	/// runs on the master profile until sessions have their own storage (ADR 0252).
-	#[serde(default, rename = "snapshot_disposable_sessions")]
-	disposable_sessions: bool,
 }
 fn default_wait() -> u64 {
 	120
@@ -60,8 +55,7 @@ impl Settings {
 	/// a copy, because earlier sessions exist only on the master profile.
 	fn mount(&self, request: &JobRequest) -> Mount {
 		let starts_session = matches!(request.job.request, Call::Prompt { session: None, .. });
-		if !self.disposable_sessions
-			|| request.profile_mode != Some(ProfileMode::EphemeralSnapshot)
+		if request.profile_mode != Some(ProfileMode::EphemeralSnapshot)
 			|| !starts_session
 			|| !self.harnesses.contains(&request.job.harness)
 		{
@@ -153,7 +147,13 @@ impl Jobs {
 	/// Fall back to the master profile when a copy could outlive its job.
 	pub(super) async fn choose_mount(&self, request: &JobRequest) -> Reply<Mount> {
 		let config = &self.config["external_agent_jobs"];
-		let mount = Settings::parse(config)?.mount(request);
+		let settings = Settings::parse(config)?;
+		// Sessions live on the profile, so every job of a deployment uses the master
+		// until they have their own storage (ADR 0252).
+		if !self.disposable_profiles {
+			return Ok(Mount::Master);
+		}
+		let mount = settings.mount(request);
 		if mount.has_claim()
 			&& self
 				.deleting_storage(&config["storage_class"])
@@ -412,7 +412,8 @@ mod tests {
 	#[test]
 	fn only_an_allowed_harness_starting_a_session_leaves_the_master_profile() {
 		let new = json!({"operation": "prompt", "text": "Work"});
-		let allowed = |strategy| json!({"snapshot_strategy": strategy, "snapshot_harnesses": ["codex"], "snapshot_disposable_sessions": true});
+		let allowed =
+			|strategy| json!({"snapshot_strategy": strategy, "snapshot_harnesses": ["codex"]});
 		for (strategy, mount) in [
 			("serialized", Mount::Master),
 			("csi_clone", Mount::Clone),
@@ -435,12 +436,10 @@ mod tests {
 		let mut unasked = request(new.clone(), false);
 		unasked.profile_mode = None;
 		assert_eq!(clones.mount(&unasked), Mount::Master);
-		// No harness is allowed until someone names it, and none may lose its
-		// sessions on an ordinary deployment.
+		// No harness is allowed until someone names it.
 		for config in [
-			json!({"snapshot_strategy": "csi_clone", "snapshot_disposable_sessions": true}),
-			json!({"snapshot_strategy": "csi_clone", "snapshot_harnesses": ["claude_code"], "snapshot_disposable_sessions": true}),
-			json!({"snapshot_strategy": "csi_clone", "snapshot_harnesses": ["codex"]}),
+			json!({"snapshot_strategy": "csi_clone"}),
+			json!({"snapshot_strategy": "csi_clone", "snapshot_harnesses": ["claude_code"]}),
 		] {
 			assert_eq!(
 				settings(config).mount(&request(new.clone(), false)),

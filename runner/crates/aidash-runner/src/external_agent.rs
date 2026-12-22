@@ -51,6 +51,7 @@ struct Jobs {
 	kube: Arc<dyn KubeTransport>,
 	lock: Arc<Mutex<()>>,
 	state: Arc<State>,
+	disposable_profiles: bool,
 }
 const ACP: &str = "/usr/local/bin/aidash-acp";
 const SIGN_IN: &str = "/opt/aidash/account_sign_in.py";
@@ -337,6 +338,7 @@ impl Controller {
 			kube: self.kube.clone(),
 			lock: self.external_lock.clone(),
 			state: self.external_state.clone(),
+			disposable_profiles: self.disposable_profiles,
 		}
 	}
 	pub(crate) async fn external_activity(&self) -> (usize, f64) {
@@ -1050,6 +1052,8 @@ impl Jobs {
 			)?;
 		}
 		let timeout = job["timeout_seconds"].as_u64().ok_or_else(bad)? + 15;
+		let is_prompt = job["request"]["operation"] == "prompt";
+		let streams = is_prompt || job["request"]["operation"] == "recover_history";
 		let (command, payload) = if job["request"]["operation"] == "authenticate" {
 			(sign_in(rust), json!({"job":job}))
 		} else {
@@ -1063,10 +1067,7 @@ impl Jobs {
 				job,
 			)
 		};
-		let is_prompt = job["request"]["operation"] == "prompt";
-		let history = (is_prompt || job["request"]["operation"] == "recover_history")
-			.then(|| self.stream_history(id))
-			.transpose()?;
+		let history = streams.then(|| self.stream_history(id)).transpose()?;
 		let mut stdin_bytes = serde_json::to_vec(&payload).map_err(io)?;
 		if is_prompt {
 			stdin_bytes.push(b'\n');

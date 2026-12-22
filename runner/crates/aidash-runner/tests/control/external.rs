@@ -218,14 +218,19 @@ async fn profile_modes_are_validated_and_reported() {
 	assert_eq!(server.exchange(JOBS, Some(&job)).await.0, 409);
 }
 
-/// The Runner settings of `Server::start`, plus profile snapshots that lose the
-/// sessions made on them. A deployment never allows those.
+/// A Runner that lets jobs use profile copies, which no deployment can enable.
+async fn copying(cluster: &Cluster, root: &std::path::Path, settings: Value) -> Server {
+	Server::start_as(cluster, root, settings, |controller| {
+		controller.with_disposable_profiles()
+	})
+	.await
+}
+/// The Runner settings of `Server::start`, plus profile snapshots.
 fn snapshots(strategy: &str, harnesses: &[&str]) -> Value {
 	json!({"external_agent_jobs": {
 		"image": requests()[0]["body"]["image"], "storage_class": "csi",
 		"proxy_ip": "192.0.2.20", "proxy_port": 3128,
 		"snapshot_strategy": strategy, "snapshot_harnesses": harnesses, "snapshot_wait_seconds": 5,
-		"snapshot_disposable_sessions": true,
 	}})
 }
 /// A new job on the same profile and harness. Returns its body and ID.
@@ -276,7 +281,7 @@ fn named<'a>(created: &'a [Value], name: &str) -> &'a Value {
 async fn a_snapshotter_copies_the_profile_and_the_copy_ends_with_the_job() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
-	let server = Server::start_with(
+	let server = copying(
 		&cluster,
 		root.path(),
 		snapshots("snapshotter_pod", &["codex"]),
@@ -338,8 +343,7 @@ async fn a_clone_binds_after_its_pod_exists_and_then_frees_the_master_profile() 
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	cluster.hold_clones.store(true, Ordering::SeqCst);
-	let server =
-		Server::start_with(&cluster, root.path(), snapshots("csi_clone", &["codex"])).await;
+	let server = copying(&cluster, root.path(), snapshots("csi_clone", &["codex"])).await;
 	// A volume no Pod ever mounted cannot be cloned, so the first job makes it.
 	let (first, first_id) = prompt("ephemeral_snapshot");
 	let accepted = server.call(JOBS, Some(&first)).await;
@@ -395,8 +399,7 @@ async fn jobs_that_cannot_use_a_copy_report_the_master_profile() {
 		let root = tempfile::tempdir().unwrap();
 		let cluster = Cluster::default();
 		cluster.retain_volumes.store(retain, Ordering::SeqCst);
-		let server =
-			Server::start_with(&cluster, root.path(), snapshots("csi_clone", &harnesses)).await;
+		let server = copying(&cluster, root.path(), snapshots("csi_clone", &harnesses)).await;
 		let (body, id) = job(request, ephemeral);
 		let accepted = server.call(JOBS, Some(&body)).await;
 		assert_eq!(
@@ -420,11 +423,7 @@ async fn a_deployment_serializes_an_explicit_snapshot_request() {
 	for strategy in ["csi_clone", "snapshotter_pod"] {
 		let root = tempfile::tempdir().unwrap();
 		let cluster = Cluster::default();
-		let mut settings = snapshots(strategy, &["codex"]);
-		settings["external_agent_jobs"]
-			.as_object_mut()
-			.unwrap()
-			.remove("snapshot_disposable_sessions");
+		let settings = snapshots(strategy, &["codex"]);
 		let server = Server::start_with(&cluster, root.path(), settings).await;
 		for _ in 0..2 {
 			let (body, id) = prompt("ephemeral_snapshot");

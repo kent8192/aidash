@@ -306,8 +306,8 @@ execution:
       gatewayIP: ""
       gatewayPort: 0
       gatewayOrigin: ""
-      # How a job copies a profile: serialized, csi_clone or snapshotter_pod.
-      # The Runner does not offer copies to the server yet, because nothing
+      # How a job will copy a profile: serialized, csi_clone or snapshotter_pod.
+      # It has no effect yet. Every job uses the master profile, because nothing
       # stores ACP sessions across Pods (ADR 0252).
       snapshotStrategy: serialized
       # Harnesses with a recorded test that a refresh from a copied token does
