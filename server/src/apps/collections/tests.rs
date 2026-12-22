@@ -1246,6 +1246,67 @@ async fn v4_data_change_triggers_are_pointer_only_filtered_and_recheck_node_read
 	}
 }
 
+/// A Collection may share its name and fields with the Reports app's (#1868).
+/// Retention still ends versions and deleted Records only, never a live one.
+#[rstest]
+#[tokio::test]
+async fn retention_keeps_live_records_of_a_collection_named_measurement(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let (default_node, auth) = env
+		.seed_tenant_with_policy("acme", full_policy("acme", &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let namesake = service::create_collection(
+		&env.federation,
+		&alice.identity,
+		&default_node,
+		"measurement",
+		Some(7),
+	)
+	.await
+	.unwrap();
+	let live = service::insert_record(
+		&env.federation,
+		&alice.identity,
+		&default_node,
+		namesake.id,
+		None,
+		&json!({
+			"indicatorId": "lab-7",
+			"value": 1,
+			"measuredAt": "2020-01-01T00:00:00Z",
+		}),
+		Vec::new(),
+		&service::CallContext::default(),
+	)
+	.await
+	.unwrap();
+	sqlx::query(
+		"UPDATE collection_record_versions SET changed_at = $1 WHERE tenant = 'acme' AND record_id = $2",
+	)
+	.bind(Utc::now() - Duration::days(400))
+	.bind(live.id)
+	.execute(env.driver())
+	.await
+	.unwrap();
+	maintenance::sweep_at(&env.federation.store, Utc::now())
+		.await
+		.unwrap();
+	for table in [
+		"collection_records WHERE deleted_at IS NULL AND id",
+		"collection_record_versions WHERE version = 1 AND record_id",
+	] {
+		assert_eq!(
+			env.count(&format!("SELECT count(*) FROM {table} = '{}'", live.id))
+				.await,
+			1,
+			"{table}"
+		);
+	}
+}
+
 #[rstest]
 #[tokio::test]
 async fn lifecycle_retention_quota_and_node_purge(#[from(database)] database: DatabaseFuture) {
