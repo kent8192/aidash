@@ -1831,11 +1831,9 @@ async fn resend_message(
 				} => break 'held (code, notify_conductor),
 			};
 		use aidash_domain::provenance::Audience;
-		let same_reader = match publication.audience {
-			Audience::Run(id) => id == run.id,
-			Audience::Thread(id) => id == thread_id,
-			Audience::Item(_) | Audience::Subnode(_) => false,
-		};
+		// A post on a Card link is for its whole Thread, so another Run there may have it.
+		let same_reader = [Audience::Run(run.id), teams::card_link_audience(thread_id)]
+			.contains(&publication.audience);
 		let copy = if same_reader {
 			None
 		} else {
