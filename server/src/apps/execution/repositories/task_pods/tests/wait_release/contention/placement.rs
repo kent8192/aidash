@@ -1,8 +1,11 @@
-//! #1746: the third edge (the Tool awaiting placement) is not visible to
-//! PostgreSQL. Keep that future alive until both database waits are visible.
+//! #1746: a Tool that awaited placement behind its own Subnode guard closed a
+//! cycle PostgreSQL cannot see. Placement now runs with the Tool's transaction
+//! committed (ADR 0255 §4) and yields a busy Space instead of waiting for it.
+//! Watch for the wait all the same: the Tool future stays alive until it
+//! returns or the wait becomes visible.
 use super::*;
 use aidash_domain::scratch::execution_pod::ExecutionFence;
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, task::JoinSet};
 
 #[derive(Debug, Clone, Copy)]
 enum Placement {
@@ -12,7 +15,9 @@ enum Placement {
 }
 
 impl Queue {
-	async fn space_wait(&self, writer: i32) -> i32 {
+	/// Watch for a backend that waits for the Space behind `writer`. The watch
+	/// reads on a task of its own, which ends when the set is dropped.
+	fn space_wait(&self, writer: i32) -> JoinSet<i32> {
 		let key = SimpleExpr::FunctionCall(
 			"hashtextextended".into_iden(),
 			vec![
@@ -23,7 +28,10 @@ impl Queue {
 		let sql = advisory(key, false)
 			.and_where(blocked_by(writer))
 			.to_string(PostgresQueryBuilder);
-		wait_for_pid(&self.observer, sql).await
+		let observer = self.observer.clone();
+		let mut watch = JoinSet::new();
+		watch.spawn(async move { wait_for_pid(&observer, sql).await });
+		watch
 	}
 
 	async fn fence(&self, task: Uuid) -> Option<ExecutionFence> {
@@ -68,12 +76,14 @@ impl Queue {
 			let event = holds_event_lock(&self.observer, writer).await;
 			eprintln!("dispatch={writer} holds_event={event} control_statement_timeout={limit}");
 			let start = std::time::Instant::now();
+			let mut watch = self.space_wait(writer);
 			let outcome = tokio::select! {
 				result = &mut placement => Some(result.map_err(Error::from)),
-				child = self.space_wait(writer) => {
+				child = watch.join_next() => {
+					let child = child.expect("one watch runs").unwrap();
 					assert_ne!(child, parent);
 					assert_ne!(child, writer);
-					eprintln!("placement cycle: run={} space={} work={parent} awaits control={child}, blocked by dispatch={writer}, blocked by work={parent}", self.reader.id, self.rig.space);
+					eprintln!("placement wait: run={} space={} work={parent} awaits control={child}, blocked by dispatch={writer}", self.reader.id, self.rig.space);
 					pids.push(child);
 					None
 				}
@@ -85,7 +95,9 @@ impl Queue {
 			result = match outcome {
 				Some(result) => Some(tool.finish(result).await),
 				None => {
-					tool.rollback_attempt().await.unwrap();
+					if tool.tx.is_active() {
+						tool.rollback_attempt().await.unwrap();
+					}
 					None
 				}
 			};
@@ -98,8 +110,7 @@ impl Queue {
 		dispatch.finish(Ok(())).await.unwrap();
 		assert_released(&self.observer, &pids).await;
 		assert_eq!(self.sibling_status().await, TaskStatus::Completed);
-		let result =
-			result.expect("#1746: Tool awaited a second transaction behind its own Subnode guard");
+		let result = result.expect("#1746: Tool awaited the busy Space instead of yielding it");
 		let Err(error) = result else {
 			panic!("placement must yield the busy Space")
 		};
@@ -324,7 +335,7 @@ async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
 			run,
 		),
 	};
-	let mut blocker = queue.observer.begin(&rig.scope).await.unwrap();
+	let mut blocker = queue.other_session().await;
 	let locked: Uuid = crate::database::lock_order::scalar_one(
 		&mut *blocker,
 		resource,
@@ -429,7 +440,9 @@ async fn a_slow_reclaim_does_not_hold_tool_authority(
 	rig.insert_run(idle.id, "waiting", "WAITING", None).await;
 	let placed = if kind == "budget" {
 		let mut settings = rig.settings.clone();
-		settings.capacity_bytes = 100 << 30;
+		// The holder's volume takes the whole budget of the Node's Space.
+		settings.capacity_bytes =
+			aidash_domain::scratch::ScratchSettings::for_node().capacity_bytes;
 		settings.task_capacity = Some(settings.capacity());
 		rig.place_with(idle.id, &settings).await.unwrap()
 	} else {

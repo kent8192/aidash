@@ -136,7 +136,7 @@ pub(crate) async fn lock_card(
 /// writes share it too (guard_conducted_task_write, execution 0315).
 /// Settlement can be reached with another Run already held; a cycle through
 /// that Run ends as a deadlock error, which the transaction owner retries.
-pub(super) async fn lock_card_thread(
+pub(crate) async fn lock_card_thread(
 	tx: &mut dyn TransactionExecutor,
 	card: Uuid,
 ) -> Result<Option<String>> {

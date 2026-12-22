@@ -728,10 +728,11 @@ tokio::task_local! {
 
 /// The deadline of the settlement attempt this task is running, if any. The
 /// database layer applies it to every connection wait and statement of the
-/// attempt, to the lock waits of each transaction it opens and to its COMMIT and
-/// ROLLBACK, so an attempt cannot outlive its budget in a step that was not given
-/// the deadline (#2016). A COMMIT is not sent once the time is over; one that was
-/// sent and not answered in time has an unknown outcome (`08007`).
+/// attempt and to the lock waits of each transaction it opens, so an attempt
+/// cannot outlive its budget in a step that was not given the deadline (#2016). A
+/// COMMIT is not sent once the time is over. The answer to a COMMIT or ROLLBACK
+/// that was sent has a limit of its own, and a COMMIT not answered within that has
+/// an unknown outcome (`08007`).
 pub(crate) fn active() -> Option<SettlementDeadline> {
 	ACTIVE.try_with(|deadline| *deadline).ok()
 }
@@ -781,8 +782,8 @@ pub(crate) enum CommitOutcome {
 	/// Commit reply was lost (`08007`). Outcome is unknown; never retry blindly
 	/// or release/re-dispatch external work before reconciling durable receipts.
 	UnknownLostReply,
-	/// Rollback could not be confirmed (`event_rollback_unconfirmed`). Locks or
-	/// side effects may not be cleanly released.
+	/// Rollback could not be confirmed (`event_rollback_unconfirmed`,
+	/// `transaction_rollback_unconfirmed`). Locks may still be held.
 	RollbackUnconfirmed,
 	/// Non-transient failure unrelated to lost commit replies.
 	Failed,
@@ -791,7 +792,9 @@ pub(crate) enum CommitOutcome {
 pub(crate) fn classify_commit_outcome(error: &Error) -> CommitOutcome {
 	if error.has_database_code("08007") {
 		CommitOutcome::UnknownLostReply
-	} else if error.has_database_code("event_rollback_unconfirmed") {
+	} else if error.has_database_code("event_rollback_unconfirmed")
+		|| error.has_database_code(super::limits::UNCONFIRMED_ROLLBACK_CODE)
+	{
 		CommitOutcome::RollbackUnconfirmed
 	} else if super::retry::is_transient(error) {
 		CommitOutcome::ConfirmedRollback
@@ -881,8 +884,10 @@ impl From<SettlementError> for Error {
 /// delegating backoff, jitter, and SQLSTATE preservation to
 /// [`super::retry::transient_bounded`].
 ///
-/// Lost commit replies (`08007`) and unconfirmed rollbacks stop immediately as
-/// [`SettlementError::AmbiguousCommit`] without retrying.
+/// A lost commit reply (`08007`) and an unconfirmed rollback of the event
+/// publication stop immediately as [`SettlementError::AmbiguousCommit`]. A
+/// transaction that lost its connection before COMMIT was sent
+/// (`transaction_rollback_unconfirmed`) may be tried again within the budget.
 pub(crate) async fn retry_settlement<T, Attempt, Fut>(
 	stage: &'static str,
 	policy: SettlementPolicy,
@@ -1360,7 +1365,5 @@ fn record_reconcile(stage: &'static str, outcome: &'static str) {
 	.increment(1);
 }
 
-#[cfg(test)]
-pub(crate) mod harness;
 #[cfg(test)]
 mod tests;

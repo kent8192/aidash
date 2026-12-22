@@ -136,6 +136,7 @@ fn slow_commit(reply: Duration, sent: &Arc<AtomicUsize>) -> Box<BoundedTransacti
 			active: Arc::new(AtomicUsize::new(1)),
 			_permit: None,
 		},
+		_held: crate::database::provider_io::Held::enter(),
 	})
 }
 
@@ -160,7 +161,7 @@ async fn a_commit_is_unknown_only_after_its_own_limit(
 	})
 	.await;
 	// Assert: the COMMIT was sent once, whatever its answer.
-	assert_eq!(started.elapsed(), reply.min(COMMIT_ANSWER));
+	assert_eq!(started.elapsed(), reply.min(END_ANSWER));
 	if answered {
 		assert!(result.is_ok(), "{result:?}");
 	} else {
@@ -194,4 +195,218 @@ async fn a_settlement_without_time_left_does_not_send_its_commit() {
 		"{result:?}"
 	);
 	assert_eq!(sent.load(Ordering::Relaxed), 0);
+}
+
+/// A supervised transaction acquires its connection itself. A failure there
+/// keeps SQLx's cause, so that a full pool is named, and never counts as an
+/// unconfirmed disposal: no transaction was opened.
+#[rstest]
+#[case(sqlx::Error::PoolTimedOut, crate::database::fair_share::POOL_BUSY_CODE)]
+#[case(
+	sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+	NOT_OPENED_CODE
+)]
+fn a_failed_acquisition_opened_nothing(#[case] cause: sqlx::Error, #[case] code: &str) {
+	let error = not_opened(Some("work"), 1, map_sqlx_error(cause));
+	assert_eq!(error.database_error().unwrap().code(), Some(code));
+	assert!(!crate::database::native::is_unconfirmed_disposal_framework(
+		&error
+	));
+	assert!(crate::Error::from(error).is_transient_database());
+}
+
+/// A server that refuses the connection with a SQLSTATE, as while it starts,
+/// opened nothing either. The SQLSTATE stays readable.
+#[rstest]
+#[case::starting("57P03")]
+#[case::shutting_down("57P01")]
+#[case::connection_exception("08006")]
+fn a_refused_connection_keeps_its_sqlstate_and_opened_nothing(#[case] code: &str) {
+	let refused: reinhardt::core::exception::Error = DatabaseError::new(
+		DatabaseErrorKind::Connection,
+		"the database is not available",
+	)
+	.with_code(code)
+	.into();
+	assert!(
+		crate::database::native::is_unconfirmed_disposal_framework(&refused),
+		"the same answer to a statement proves nothing about its transaction"
+	);
+
+	let error = not_opened(Some("work"), 1, refused);
+
+	assert_eq!(error.database_error().unwrap().code(), Some(code));
+	assert!(!crate::database::native::is_unconfirmed_disposal_framework(
+		&error
+	));
+	let error = crate::Error::from(error);
+	assert!(error.is_transient_database());
+	assert!(error.is_database_unreachable());
+}
+
+/// A child that inherited an expected Visibility Epoch cannot read rows that
+/// were never compared with it, in any build. Nothing is sent to the database.
+#[tokio::test]
+async fn a_checked_child_cannot_open_an_autocommit_stream() {
+	use aidash_application::task_group::visibility::{
+		ExpectedVisibilityEpoch, scope_expected_epoch,
+	};
+	let backend = pool_backend_with_deadline(
+		sqlx::postgres::PgPoolOptions::new()
+			.connect_lazy("postgres://unused@127.0.0.1:1/unused")
+			.unwrap(),
+		None,
+		None,
+		crate::apps::execution::models::event_records::publication::Mode::Commit,
+		None,
+	);
+	let open = || {
+		DatabaseBackend::fetch_stream(backend.as_ref(), "SELECT 1".into(), vec![], 1).map(|_| ())
+	};
+	let (outcome, _) = scope_expected_epoch(ExpectedVisibilityEpoch(7), async { open() }).await;
+	let refused = outcome.expect_err("a checked child opens a transaction instead");
+	assert_eq!(
+		refused.database_error().unwrap().kind(),
+		DatabaseErrorKind::Unsupported
+	);
+	open().expect("an unchecked caller may stream");
+}
+
+struct HangingTx;
+
+#[async_trait]
+impl TransactionExecutor for HangingTx {
+	async fn execute(&mut self, _sql: &str, _params: Vec<QueryValue>) -> DriverResult<QueryResult> {
+		std::future::pending().await
+	}
+	async fn fetch_one(&mut self, _sql: &str, _params: Vec<QueryValue>) -> DriverResult<Row> {
+		std::future::pending().await
+	}
+	async fn fetch_all(&mut self, _sql: &str, _params: Vec<QueryValue>) -> DriverResult<Vec<Row>> {
+		std::future::pending().await
+	}
+	async fn fetch_optional(
+		&mut self,
+		_sql: &str,
+		_params: Vec<QueryValue>,
+	) -> DriverResult<Option<Row>> {
+		std::future::pending().await
+	}
+	async fn commit(self: Box<Self>) -> DriverResult<()> {
+		Ok(())
+	}
+	async fn rollback(self: Box<Self>) -> DriverResult<()> {
+		Ok(())
+	}
+	async fn savepoint(&mut self, _name: &str) -> DriverResult<()> {
+		Ok(())
+	}
+	async fn release_savepoint(&mut self, _name: &str) -> DriverResult<()> {
+		Ok(())
+	}
+	async fn rollback_to_savepoint(&mut self, _name: &str) -> DriverResult<()> {
+		Ok(())
+	}
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn unanswered_rollback_reports_unconfirmed_disposal_and_stays_transient() {
+	use crate::apps::execution::repositories::worker::classify_failure;
+	use aidash_application::recovery::ExecutionFailure;
+
+	let mut tx = Box::new(BoundedTransaction {
+		inner: Box::new(HangingTx),
+		deadline: Some(Duration::from_secs(1)),
+		unanswered: false,
+		_permit: Admission {
+			active: Arc::default(),
+			_permit: None,
+		},
+		_held: crate::database::provider_io::Held::enter(),
+	});
+	let query_error = crate::Error::from(tx.execute("SELECT 1", vec![]).await.unwrap_err());
+	assert!(query_error.is_transient_database());
+	let rollback_error = crate::Error::from(tx.rollback().await.unwrap_err());
+	assert!(rollback_error.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
+	assert!(rollback_error.is_transient_database());
+	assert!(matches!(
+		classify_failure(&rollback_error),
+		ExecutionFailure::DatabaseUnavailable
+	));
+}
+
+#[rstest]
+fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
+	use crate::apps::execution::repositories::worker::classify_failure;
+	use aidash_application::recovery::ExecutionFailure;
+
+	let connection_drop: reinhardt::core::exception::Error =
+		DatabaseError::new(DatabaseErrorKind::Connection, "connection reset").into();
+	let wrapped = crate::Error::from(unconfirmed_rollback(connection_drop));
+	assert!(wrapped.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
+	assert!(wrapped.is_transient_database());
+	assert!(wrapped.is_database_unreachable());
+	assert!(matches!(
+		classify_failure(&wrapped),
+		ExecutionFailure::DatabaseUnavailable
+	));
+
+	// Re-wrapping keeps the single wrapper and preserves classification.
+	let rewrapped = match wrapped {
+		crate::Error::Framework(framework) => crate::Error::from(unconfirmed_rollback(framework)),
+		other => panic!("expected framework error, got {other:?}"),
+	};
+	assert!(rewrapped.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
+	assert!(rewrapped.is_transient_database());
+	assert!(rewrapped.is_database_unreachable());
+
+	// Non-transient preparation error followed by a connection failure on rollback
+	// must still classify as DatabaseUnavailable.
+	let cause = crate::Error::Invalid("preparation aborted".into());
+	let rollback_drop: reinhardt::core::exception::Error =
+		DatabaseError::new(DatabaseErrorKind::Connection, "lost during rollback").into();
+	let combined = crate::Error::from(unconfirmed_rollback_with(cause, rollback_drop));
+	assert!(combined.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
+	assert!(combined.is_transient_database());
+	assert!(combined.is_database_unreachable());
+	assert!(matches!(
+		classify_failure(&combined),
+		ExecutionFailure::DatabaseUnavailable
+	));
+
+	// Retryable SQLSTATE cause wrapped alongside a non-connection rollback error
+	// remains transient via source inspection.
+	let deadlock = crate::Error::Framework(
+		DatabaseError::new(DatabaseErrorKind::Transaction, "deadlock detected")
+			.with_code("40P01")
+			.into(),
+	);
+	let rollback_tx: reinhardt::core::exception::Error =
+		DatabaseError::new(DatabaseErrorKind::Transaction, "rollback refused").into();
+	let retryable = crate::Error::from(unconfirmed_rollback_with(deadlock, rollback_tx));
+	assert!(retryable.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
+	assert!(retryable.is_transient_database());
+	assert!(!retryable.is_database_unreachable());
+	assert!(matches!(
+		classify_failure(&retryable),
+		ExecutionFailure::DatabaseUnavailable
+	));
+
+	// Truly non-transient errors stay non-transient while keeping the marker.
+	let bad_data = crate::Error::Framework(
+		DatabaseError::new(DatabaseErrorKind::Transaction, "invalid input syntax")
+			.with_code("22P02")
+			.into(),
+	);
+	let rollback_tx: reinhardt::core::exception::Error =
+		DatabaseError::new(DatabaseErrorKind::Transaction, "rollback refused").into();
+	let terminal = crate::Error::from(unconfirmed_rollback_with(bad_data, rollback_tx));
+	assert!(terminal.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
+	assert!(!terminal.is_transient_database());
+	assert!(!terminal.is_database_unreachable());
+	assert!(matches!(
+		classify_failure(&terminal),
+		ExecutionFailure::Other(_)
+	));
 }

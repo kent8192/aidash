@@ -500,7 +500,7 @@ pub(super) async fn human_response(
 	)
 	.fetch_one(&mut **lease.tx())
 	.await?;
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	if !crate::apps::identity::repositories::approval_preferences::is_person(
 		&access.snapshot.bundle,
 		person,
@@ -554,7 +554,7 @@ pub(super) async fn drive_text(
 	proof: &aidash_domain::drive::FileEvidence,
 	max_bytes: usize,
 ) -> Result<DriveText> {
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let tenant = access.identity.tenant.clone();
 	let node = access.thread_node(thread).await?;
 	let (_, file) = crate::apps::drives::repository::memory_file(access, &node, proof).await?;
@@ -594,7 +594,7 @@ pub(super) async fn versioned_text(
 			{
 				return Err(Error::Conflict("memory message source changed".into()));
 			}
-			let access = disclosure.lease.access().ok_or(Error::Forbidden)?;
+			let access = disclosure.lease.require_access()?;
 			if message.run_id.is_some()
 				|| message.idempotency_key.as_deref()
 					== Some(format!("duty-mission:{}", message.thread_id).as_str())
@@ -680,7 +680,7 @@ pub(super) async fn versioned_text(
 		}
 
 		Evidence::DriveFile { file } => {
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.require_access()?;
 			let node = access.thread_node(bank.thread).await?;
 			crate::apps::drives::repository::memory_file(access, &node, file).await?;
 			let prepared = prepared

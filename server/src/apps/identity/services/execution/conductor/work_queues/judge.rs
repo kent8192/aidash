@@ -20,7 +20,7 @@ use crate::{
 	apps::{
 		execution::{
 			models::{subnode_journal::batch, subnodes::SubnodeOperationReceipt},
-			repositories::{cache, model_calls},
+			repositories::{cache, model_calls, task_pods::fold},
 		},
 		identity::repositories::{budgets, goal_judge},
 		workspaces::repositories::goals,
@@ -1791,7 +1791,10 @@ async fn settle_candidate(
 				snapshot.as_ref(),
 				nonblocking_lock,
 			)
-			.await
+			.await?;
+			// A met Goal may have left the Item Task's Fold to run.
+			fold::wake();
+			Ok(())
 		}
 		Err(cause) => record_judge_failure(f, scope, candidate, cause, nonblocking_lock).await,
 	}
@@ -2422,6 +2425,21 @@ async fn advance_under_lock_inner(
 				}
 				return Ok(());
 			}
+			// The transaction that ends a Fold settles its item. A Layer that was
+			// cleared first has no Fold left to end, so settle its item here.
+			for (target, item_task) in awaiting_fold(&state) {
+				if pass.visited.contains(&target) {
+					continue;
+				}
+				let tx = access.tx.native_mut();
+				let task = goals::task(&mut **tx, item_task, false).await?;
+				if let Some(completion) = fold::lost(tx, &task).await? {
+					pass.selected.insert(target);
+					fold::settle_item_as(&f.store, tx, &task, &completion).await?;
+					pass.wake = true;
+					return Ok(());
+				}
+			}
 			// Reconcile any expired Started generation that never committed a
 			// receipt into a durable unknown-outcome JudgmentHold before
 			// choosing the next candidate, freeing its slot for siblings while
@@ -2470,6 +2488,25 @@ async fn advance_under_lock_inner(
 		Ok(chosen)
 	})
 	.await
+}
+
+/// The items whose Goal is met and whose own Task's Fold is still to come.
+fn awaiting_fold(state: &Saved) -> Vec<((String, String), Uuid)> {
+	state
+		.runtime
+		.queues
+		.iter()
+		.flat_map(|(queue, runtime)| {
+			runtime
+				.executions
+				.iter()
+				.filter(|(_, exec)| exec.phase == ItemPhase::AwaitingFold)
+				.filter_map(|(item, _)| {
+					let task = runtime.state.items.get(item)?.child_task_id?;
+					Some(((queue.clone(), item.clone()), task))
+				})
+		})
+		.collect()
 }
 
 struct CandidateKey {

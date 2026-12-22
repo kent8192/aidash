@@ -172,14 +172,14 @@ async fn submitted_file(
 	path: &str,
 	named: Option<&str>,
 	read: bool,
-	manifests: &storage::LivePodManifests,
+	files: &storage::FetchedFiles,
 ) -> Result<Option<Value>> {
 	let mut verified = None;
 	for (name, run) in runs {
 		if named.is_some_and(|id| id != name) {
 			continue;
 		}
-		match storage::check(f, access, run, path, read && named.is_some(), manifests).await? {
+		match storage::check(f, access, run, path, read && named.is_some(), files).await? {
 			storage::Check::Verified(record) => {
 				if verified
 					.as_ref()
@@ -232,15 +232,13 @@ fn absolute_path(c: &JudgeCandidate, path: &str) -> String {
 	}
 }
 
-/// Prefetch live Pod file manifests outside any database transaction or judge lock.
+/// Read the candidate's file evidence, from live Pods and saved trees, outside any database
+/// transaction or judge lock.
 pub(super) async fn prefetch(
 	f: &Federation,
 	scope: &TenancyScope,
 	c: &JudgeCandidate,
-) -> Result<storage::LivePodManifests> {
-	if f.store.capabilities.0.runner.is_none() {
-		return Ok(storage::LivePodManifests::default());
-	}
+) -> Result<storage::FetchedFiles> {
 	let mut runs = BTreeMap::new();
 	for (name, p) in &c.exec.participants {
 		let source = p.source().ok_or(Error::Forbidden)?;
@@ -270,7 +268,7 @@ pub(super) async fn prefetch(
 		}
 	}
 	if paths_by_run.is_empty() {
-		return Ok(storage::LivePodManifests::default());
+		return Ok(storage::FetchedFiles::default());
 	}
 	let creator = f.store.run(scope, c.creator_run_id).await?;
 	let mut access =
@@ -281,14 +279,14 @@ pub(super) async fn prefetch(
 		let mut targets = Vec::new();
 		for (name, paths) in &paths_by_run {
 			if let Some(run) = runs.get(name) {
-				targets.extend(storage::plan_live_pod_targets(f, &mut access, run, paths).await?);
+				targets.extend(storage::plan_files(f, &mut access, run, paths).await?);
 			}
 		}
 		Ok(targets)
 	}
 	.await;
 	let targets = access.finish(plan_result).await?;
-	storage::fetch_live_pod_manifests(f, targets).await
+	storage::fetch_files(f, targets).await
 }
 
 /// Never combine the readers' permissions. A fresh access transaction rechecks transitive
@@ -299,7 +297,7 @@ pub(super) async fn collect(
 	c: &JudgeCandidate,
 	nonblocking_lock: bool,
 ) -> Result<Snapshot> {
-	let manifests = prefetch(f, scope, c).await?;
+	let files = prefetch(f, scope, c).await?;
 	let creator = f.store.run(scope, c.creator_run_id).await?;
 	// This reads the evidence and writes nothing, so it leaves the Card free.
 	let mut access = super::super::during_pass(
@@ -309,7 +307,7 @@ pub(super) async fn collect(
 	.await?
 	.ok_or(Error::Forbidden)?;
 	let result =
-		crate::database::native::borrowed(assemble(f, scope, &mut access, c, &manifests)).await;
+		crate::database::native::borrowed(assemble(f, scope, &mut access, c, &files)).await;
 	access.finish(result).await
 }
 
@@ -318,7 +316,7 @@ pub(super) async fn assemble(
 	scope: &TenancyScope,
 	access: &mut Access,
 	c: &JudgeCandidate,
-	manifests: &storage::LivePodManifests,
+	files: &storage::FetchedFiles,
 ) -> Result<Snapshot> {
 	let exec = &c.exec;
 	let mut runs = BTreeMap::new();
@@ -418,7 +416,7 @@ pub(super) async fn assemble(
 	let mut read_backs = Vec::new();
 	let (paths, remaining) = read_back_paths(&runs, &c.output_dir);
 	for (name, path) in paths {
-		match storage::check(f, access, &runs[name.as_str()], &path, true, manifests).await {
+		match storage::check(f, access, &runs[name.as_str()], &path, true, files).await {
 			Ok(storage::Check::Verified(file)) => {
 				read_backs.push(json!({"participant":name,"file":file}))
 			}
@@ -447,7 +445,7 @@ pub(super) async fn assemble(
 					&absolute,
 					participant.as_deref(),
 					read,
-					manifests,
+					files,
 				)
 				.await?;
 				(

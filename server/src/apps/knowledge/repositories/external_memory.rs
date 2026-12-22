@@ -222,7 +222,7 @@ pub(super) async fn source(
 			})
 		})
 		.ok_or(Error::Forbidden)?;
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	if binding.identity.registry_deployment != access.node_id {
 		return Err(Error::Forbidden);
 	}
@@ -250,7 +250,7 @@ pub(super) async fn source(
 	{
 		return Err(Error::Conflict("memory external source changed".into()));
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let current =
 		crate::apps::identity::services::catalog::entry(access, &scope.tool, "tool.invoke").await?;
 	if current.config != binding.definition.config {

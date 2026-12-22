@@ -2964,24 +2964,46 @@ impl Store {
 		remote_run_fence: Option<(Uuid, i64)>,
 		abandon: &[Uuid],
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
-		crate::apps::execution::models::subnode_journal::batch::transaction!(
-			&self.pool,
-			scope,
-			async |tx| {
-				self.complete_in(
-					tx,
-					id,
-					owner,
-					key,
-					completion,
-					publication,
-					remote_run_fence,
-					abandon,
-				)
-				.await
-			},
-		)
-		.await
+		let (task, mut completion) =
+			crate::apps::execution::models::subnode_journal::batch::transaction!(
+				&self.pool,
+				scope,
+				async |tx| {
+					self.complete_in(
+						tx,
+						id,
+						owner,
+						key,
+						completion,
+						publication,
+						remote_run_fence,
+						abandon,
+					)
+					.await
+				},
+			)
+			.await?;
+		if remote_run_fence.is_none() && !completion.failed() {
+			// The Task is complete; what its Fold adds to the Completion
+			// Message is returned when it can run at once.
+			self.settle_fold(scope, &task, &mut completion).await;
+		}
+		Ok((task, completion))
+	}
+	/// Fold what `task` left right after its completion committed, and take
+	/// what the Fold recorded on `completion`.
+	async fn settle_fold(
+		&self,
+		scope: &TenancyScope,
+		task: &Task,
+		completion: &mut aidash_domain::deliverable::Completion,
+	) {
+		let settled =
+			super::task_pods::fold::settle_completed(self, scope, task.id, completion.message_id)
+				.await;
+		if let Some(settled) = settled {
+			*completion = settled;
+		}
 	}
 	/// A worker's own completion of the Task its local Run works on. When
 	/// the end must settle work its Card holds, the completion is left to
@@ -3025,7 +3047,13 @@ impl Store {
 		.await
 		.map_err(Settling::Failed)?;
 		match ending {
-			Ending::Ended(ended) => Ok(*ended),
+			Ending::Ended(ended) => {
+				let (task, mut completion) = *ended;
+				if !completion.failed() {
+					self.settle_fold(scope, &task, &mut completion).await;
+				}
+				Ok((task, completion))
+			}
 			Ending::Settling(card) => Err(Settling::Card(card)),
 		}
 	}
@@ -3333,15 +3361,23 @@ impl Store {
 				.await?
 			};
 		}
+		let mut awaits_fold = false;
 		if !impossible && remote_run_fence.is_none() {
-			super::task_pods::fold::complete(
-				self,
-				tx,
-				&t,
-				completion.message_id,
-				&mut completion.text,
-			)
-			.await?;
+			let fold = super::task_pods::fold::complete(self, tx, &t).await?;
+			// A Work Queue item settles and is released only after its own Task's
+			// Fold, which may still conflict. The transaction that ends the Fold
+			// does both.
+			awaits_fold = fold.pending && super::task_pods::fold::settles_item(tx, t.id).await?;
+			for child in &fold.failed_children {
+				completion.text.push_str("\n\n");
+				completion.text.push_str(child);
+			}
+			if !fold.failed_children.is_empty() {
+				completion.fold = Some(
+					aidash_domain::scratch::fold::FoldResult::Published
+						.with_children(&fold.failed_children),
+				);
+			}
 		} else if impossible {
 			super::task_pods::stint::park_pending(&mut **tx, &t).await?;
 		}
@@ -3385,6 +3421,7 @@ impl Store {
 			received,
 			abandoned_now: abandon,
 			message: Some(completion.message_id),
+			awaits_fold,
 			..Default::default()
 		};
 		let mut update = Query::update();
@@ -3430,13 +3467,15 @@ impl Store {
 			(!impossible && t.parent_id.is_some()).then_some(t.id),
 		)
 		.await?;
-		crate::authorization::execution::conductor::work_queues::settle_in_tx(
-			self,
-			tx,
-			&t,
-			Some(&completion),
-		)
-		.await?;
+		if !awaits_fold {
+			crate::authorization::execution::conductor::work_queues::settle_in_tx(
+				self,
+				tx,
+				&t,
+				Some(&completion),
+			)
+			.await?;
+		}
 		// A Conductor that completes ends the members of its own Thread's team
 		// that returned their work (ADR 0195). A member's Thread holds no team.
 		if !impossible && t.parent_id.is_none() {

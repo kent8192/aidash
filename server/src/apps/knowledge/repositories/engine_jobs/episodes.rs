@@ -27,7 +27,7 @@ pub(super) async fn describe(
 	run: Option<Uuid>,
 	proof: Option<&Evidence>,
 ) -> Result<Source> {
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let subject = access.identity.subject.clone();
 	let node = access.thread_node(bank.thread).await?;
 	let mut producer = run.or_else(|| proof.and_then(Evidence::run_id));
@@ -153,7 +153,7 @@ pub(super) async fn describe(
 			.unwrap_or(thread);
 		shared = row.try_get("node_readable")?;
 		let other_people = if !shared {
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.require_access()?;
 			let resource = access.thread(thread).await?;
 			access.snapshot.bundle.subjects.iter().any(|(id, person)| {
 				id != &subject
@@ -216,7 +216,7 @@ pub(super) async fn describe(
 		}
 	}
 	let (node_enabled, tenant_enabled) =
-		memory_learning::dreaming::sharing(lease.access().ok_or(Error::Forbidden)?, &node).await?;
+		memory_learning::dreaming::sharing(lease.require_access()?, &node).await?;
 	let scope = destination(
 		owner,
 		private,
@@ -293,7 +293,7 @@ impl Source {
 		refs: &Sources,
 		parts: &BTreeMap<usize, Sources>,
 	) -> Result<Vec<usize>> {
-		let subjects = lease.access().ok_or(Error::Forbidden)?.subjects.clone();
+		let subjects = lease.require_access()?.subjects.clone();
 		let audience = phase2::Audience::new(&self.origin.scope, &subjects);
 		let seen: Vec<_> = models
 			.hints_seen()

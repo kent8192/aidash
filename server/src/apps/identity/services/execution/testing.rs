@@ -956,14 +956,21 @@ pub async fn binding_waits_for_the_card(f: &Federation, member: Uuid) -> Result<
 		))?;
 	let card = requests::card_of_team(&mut *holder, team).await?;
 	CardHead::lock_ordered(&mut *holder, card).await?;
+	let waits = binding_waits(f, team).await;
+	holder.rollback().await?;
+	waits
+}
+
+/// Whether an operation of its own that binds a successor on `team` finds a lock held.
+async fn binding_waits(f: &Federation, team: Uuid) -> Result<bool> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut binding = f.store.pool.begin(&scope).await?;
 	crate::database::authority_change::set_local(&mut *binding, "lock_timeout", "50ms".into())
 		.await?;
-	let held = requests::hold_for_bind(&mut *binding, team)
+	let held = conductor::requests::hold_for_bind(&mut *binding, team)
 		.await
 		.map(|_| ());
 	binding.rollback().await?;
-	holder.rollback().await?;
 	match held {
 		Ok(()) => Ok(false),
 		Err(error) if error.has_database_code("55P03") => Ok(true),

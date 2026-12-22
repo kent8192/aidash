@@ -61,6 +61,9 @@ pub(crate) struct Ending<'a> {
 	/// Children this very end abandons. The others were abandoned earlier.
 	pub abandoned_now: &'a [Uuid],
 	pub message: Option<Uuid>,
+	/// The Task's Fold is still to come. A Queue Item's attempt then stays
+	/// unsettled until [`settle_folded_item_in`]; any other attempt settles now.
+	pub awaits_fold: bool,
 }
 
 impl Ending<'_> {
@@ -899,6 +902,13 @@ pub(crate) async fn end_task_in(
 		};
 		stored = None;
 	}
+	if stored.is_none()
+		&& ending.awaits_fold
+		&& status == TaskStatus::Completed
+		&& matches!(attempt.subject, Subject::Item { .. })
+	{
+		return write_end_in(tx, task.id, status, update).await;
+	}
 	let (transition, fresh) = match stored {
 		Some(record) => (TerminalTransition::from_settlement(record)?, false),
 		None if status == TaskStatus::Abandoned => {
@@ -925,10 +935,7 @@ pub(crate) async fn end_task_in(
 			"The attempt settles as {next}, not {status}"
 		)));
 	}
-	update.value_expr(Alias::new("status"), Expr::value(next.as_str()));
-	let ended: Option<Task> =
-		lock_order::execute_built_row_update(&mut *tx, LockResource::Tasks, task.id, update)
-			.await?;
+	let ended = write_end_in(&mut *tx, task.id, next, update).await?;
 	if ended.is_some() && fresh {
 		if ending.received.is_some() {
 			outputs::adopt_in(
@@ -948,6 +955,60 @@ pub(crate) async fn end_task_in(
 	Ok(ended)
 }
 
+/// Write `status` on the row of `task` with the caller's `update`.
+async fn write_end_in(
+	tx: &mut dyn TransactionExecutor,
+	task: Uuid,
+	status: TaskStatus,
+	update: &mut UpdateStatement,
+) -> Result<Option<Task>> {
+	update.value_expr(Alias::new("status"), Expr::value(status.as_str()));
+	lock_order::execute_built_row_update(tx, LockResource::Tasks, task, update).await
+}
+
+/// Settle the attempt of the Queue Item whose own Task `task` completed before
+/// its Fold ended. An item is delivered from the folded state, so it settles
+/// in the transaction that ends the Fold (ADR 0253 Section 1). `ending` reads
+/// the completion as the Fold left it. An attempt that settled already, as one
+/// with nothing to fold does, keeps its settlement.
+pub(crate) async fn settle_folded_item_in(
+	tx: &mut dyn TransactionExecutor,
+	task: &Task,
+	ending: &Ending<'_>,
+) -> Result<()> {
+	let attempt = attempt_in(&mut *tx, task, None).await?;
+	let Some(id) = attempt.id else {
+		return Ok(());
+	};
+	if task.status != TaskStatus::Completed
+		|| by_attempt_in(&mut *tx, &attempt.tenant, id)
+			.await?
+			.is_some()
+	{
+		return Ok(());
+	}
+	let settled = settle_attempt(
+		&mut *tx,
+		&attempt,
+		RunPhase::Completed,
+		task.revision,
+		ending,
+	)
+	.await?;
+	let next = task_status(settled.next_state())?;
+	if next != task.status {
+		return Err(Error::Conflict(format!(
+			"The attempt settles as {next}, not {}",
+			task.status
+		)));
+	}
+	if let Some(completion) = ending.evidence.completion {
+		outputs::hand_over_completion_in(&mut *tx, &attempt.tenant, task, id, completion).await?;
+	}
+	record_in(tx, &attempt.tenant, task.id, &settled).await?;
+	Ok(())
+}
+
 /// End a Task again with `record`, the settlement it already has. Only a resume
 /// that never started an attempt is undone this way, so nothing new settles.
 /// `update` carries the caller's fences and other columns for the row `task`.
@@ -958,8 +1019,7 @@ pub(crate) async fn restore_in(
 	update: &mut UpdateStatement,
 ) -> Result<Option<Task>> {
 	let status = task_status(TerminalTransition::from_settlement(record)?.next_state())?;
-	update.value_expr(Alias::new("status"), Expr::value(status.as_str()));
-	lock_order::execute_built_row_update(tx, LockResource::Tasks, task, update).await
+	write_end_in(tx, task, status, update).await
 }
 
 /// Abandon `task`, whose row the caller has locked. Its attempt, if it had

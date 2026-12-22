@@ -450,6 +450,35 @@ impl WaitingState {
 		}
 	}
 
+	/// What a Run in this wait goes on with when the Card Writer hands its end
+	/// back (ADR 0227 §1). A worker ends an External Agent seat straight from the
+	/// wait that woke it (ADR 0252), so the row still holds that wait.
+	///
+	/// The saved turn is enough for every one of them: the seat finds its
+	/// Operation again, and with it the same hold or the same reconciliation
+	/// request, which keeps the person's answer.
+	fn before_settle(self) -> Result<ResumeState> {
+		match self {
+			Self::Outage { resume, .. }
+			| Self::TaskWait { resume, .. }
+			| Self::Timer { resume, .. }
+			| Self::Human { resume, .. } => Ok(resume),
+			Self::Dependencies { resume, .. } => Ok(ResumeState::Ready(resume)),
+			Self::Operation { resume, .. }
+			| Self::ExternalAgentAllowance { resume, .. }
+			| Self::ProfileHold { resume, .. }
+			| Self::Reconciliation { resume, .. } => Ok(ResumeState::ToolCall(resume)),
+			// A call that waits for approval has not ended, and the last two are
+			// ends already.
+			Self::Approval { .. } | Self::Settle { .. } | Self::FailureDelivery { .. } => {
+				Err(Error::Invalid(format!(
+					"a Run in the {} wait cannot enter Settle Wait",
+					self.reason()
+				)))
+			}
+		}
+	}
+
 	pub fn settle_request_id(&self) -> Option<Uuid> {
 		match self {
 			Self::Settle { request_id, .. } => Some(*request_id),
@@ -582,6 +611,43 @@ impl RunState {
 			_ => Err(Error::Invalid("expected ToolCall state".into())),
 		}
 	}
+	/// The ToolCall whose response ends the Run: the current one, or the one its
+	/// Settle Wait keeps for the Card Writer. `None` when the Run ends from any
+	/// other state.
+	pub fn ending_tool(&self) -> Option<&ToolCallState> {
+		match self {
+			Self::ToolCall(s) => Some(s),
+			Self::Waiting(wait) => match wait.as_ref() {
+				WaitingState::Settle {
+					resume: ResumeState::ToolCall(s),
+					..
+				} => Some(s),
+				_ => None,
+			},
+			_ => None,
+		}
+	}
+	pub fn ending_tool_mut(&mut self) -> Option<&mut ToolCallState> {
+		match self {
+			Self::ToolCall(s) => Some(s),
+			Self::Waiting(wait) => match wait.as_mut() {
+				WaitingState::Settle {
+					resume: ResumeState::ToolCall(s),
+					..
+				} => Some(s),
+				_ => None,
+			},
+			_ => None,
+		}
+	}
+	/// The state Settle Wait keeps. Unlike [`Self::resume`], it also takes the
+	/// waits a Run can end from.
+	pub(crate) fn before_settle(self) -> Result<ResumeState> {
+		match self {
+			Self::Waiting(wait) => wait.before_settle(),
+			state => state.resume(),
+		}
+	}
 	pub fn resume(self) -> Result<ResumeState> {
 		match self {
 			Self::Ready(s) => Ok(ResumeState::Ready(s)),
@@ -601,33 +667,7 @@ impl RunState {
 				Ok(())
 			}
 		};
-		match self {
-			Self::ToolCall(s) => check(s),
-			Self::Waiting(s) => match s.as_ref() {
-				WaitingState::Approval { resume, .. }
-				| WaitingState::ExternalAgentAllowance { resume, .. }
-				| WaitingState::ProfileHold { resume, .. }
-				| WaitingState::Reconciliation { resume, .. } => check(resume),
-				WaitingState::Timer {
-					resume: ResumeState::ToolCall(s),
-					..
-				}
-				| WaitingState::Outage {
-					resume: ResumeState::ToolCall(s),
-					..
-				}
-				| WaitingState::Human {
-					resume: ResumeState::ToolCall(s),
-					..
-				}
-				| WaitingState::Settle {
-					resume: ResumeState::ToolCall(s),
-					..
-				} => check(s),
-				_ => Ok(()),
-			},
-			_ => Ok(()),
-		}
+		self.tool_states().map_or(Ok(()), check)
 	}
 }
 /// Maximum consecutive Lease Recoveries before a Crash Loop Failure (#604),

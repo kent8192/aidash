@@ -1407,7 +1407,7 @@ impl Claimed<'_> {
 		duty: &DutyPin,
 		admit: bool,
 	) -> Result<memory_learning::AuthorizedDuty> {
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		let node = access.thread_node(self.bank.thread).await?;
 		let authorized = if let Some(source) = self.episode {
 			memory_learning::dreaming::authorize(self.store, access, &node, duty, source.scope())
@@ -1523,7 +1523,7 @@ async fn topic_hints(
 	tenant: &str,
 	target: &aidash_domain::memory::documents::MemoryScope,
 ) -> Result<Vec<aidash_domain::memory::dreaming::TopicHint>> {
-	let subjects = lease.access().ok_or(Error::Forbidden)?.subjects.clone();
+	let subjects = lease.require_access()?.subjects.clone();
 	let hints = phase2::scope_topic_hints(lease.tx(), tenant, target, &subjects).await?;
 	models.offer_hints(phase2::Audience::new(target, &subjects), hints.sources);
 	Ok(hints.topics)

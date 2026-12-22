@@ -1,4 +1,6 @@
-use super::harness::{
+mod harness;
+
+use self::harness::{
 	LockTarget, ProbeTable, RowLockHolder, acquire_two_with_deadline, assert_55p03_transient,
 	lock_row_with_deadline,
 };

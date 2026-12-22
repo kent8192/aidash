@@ -1099,8 +1099,7 @@ async fn conduct_inner(
 		{
 			use crate::apps::execution::repositories::task_pods;
 			if let Some(notice) =
-				task_pods::inspection::restart_notice(&f.store, &mut **management.access.tx, old)
-					.await?
+				task_pods::inspection::restart_notice(&mut **management.access.tx, old).await?
 			{
 				if !fresh {
 					return Err(Error::Conflict(format!(

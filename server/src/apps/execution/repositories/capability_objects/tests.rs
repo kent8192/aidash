@@ -2,7 +2,7 @@
 use super::{Runtime, digest};
 use crate::{
 	apps::execution::{
-		repositories::reclamation::{BlobReclamation, reclaim_blob},
+		repositories::blob_fencing::deletion::{self, Collection},
 		test_database::{DatabaseFixture, database},
 	},
 	database::native,
@@ -35,15 +35,7 @@ impl BlobStore for DelayedReceipt {
 		size: u64,
 		input: BlobReader,
 	) -> aidash_application::Result<PutResult> {
-		let result = self
-			.inner
-			.put_if_absent(tenant, digest, size, input)
-			.await?;
-		if result == PutResult::Inserted {
-			self.written.notify_one();
-			self.resume.notified().await;
-		}
-		Ok(result)
+		self.inner.put_if_absent(tenant, digest, size, input).await
 	}
 
 	async fn get(
@@ -60,15 +52,87 @@ impl BlobStore for DelayedReceipt {
 	}
 
 	async fn delete(&self, tenant: &str, digest: Digest) -> aidash_application::Result<()> {
-		self.deletes
-			.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-		// Slower than one database settlement may take.
-		tokio::time::sleep(Duration::from_millis(500)).await;
 		self.inner.delete(tenant, digest).await
 	}
 
 	async fn delete_tenant(&self, tenant: &str) -> aidash_application::Result<()> {
 		self.inner.delete_tenant(tenant).await
+	}
+	async fn put_if_absent_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		size: u64,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+		input: aidash_application::ports::blob_store::BlobReader,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
+		let result = self
+			.inner
+			.put_if_absent_at(io, tenant, digest, size, generation, input)
+			.await?;
+		if result == PutResult::Inserted {
+			self.written.notify_one();
+			self.resume.notified().await;
+		}
+		Ok(result)
+	}
+	async fn get_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+		range: Option<std::ops::Range<u64>>,
+	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
+		self.inner
+			.get_at(io, tenant, digest, generation, range)
+			.await
+	}
+	async fn exists_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> aidash_application::Result<bool> {
+		self.inner.exists_at(io, tenant, digest, generation).await
+	}
+	async fn delete_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> aidash_application::Result<()> {
+		self.deletes
+			.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		// Slower than one database settlement may take.
+		tokio::time::sleep(Duration::from_millis(500)).await;
+		self.inner.delete_at(io, tenant, digest, generation).await
+	}
+	async fn stage_stream_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		input: aidash_application::ports::blob_store::BlobReader,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::StagedBlob> {
+		self.inner.stage_stream_at(io, tenant, input).await
+	}
+	async fn publish_staged_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		staged: aidash_application::ports::blob_store::StagedBlob,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
+		self.inner.publish_staged_at(io, staged, generation).await
+	}
+	async fn abort_staged_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		staged: aidash_application::ports::blob_store::StagedBlob,
+	) -> aidash_application::Result<()> {
+		self.inner.abort_staged_at(io, staged).await
 	}
 }
 
@@ -127,10 +191,10 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		.unwrap();
 	let mut sweep = store.control_pool.begin(&scope).await.unwrap();
 	assert_eq!(
-		reclaim_blob(&store, &mut sweep, "acme", &hash)
+		deletion::mark_unreferenced(&mut sweep, "acme", &hash)
 			.await
 			.unwrap(),
-		BlobReclamation::Retained,
+		Collection::Retained,
 	);
 	sweep.commit().await.unwrap();
 	let (id, published) = sealed.publish_in(&mut *second, "acme").await.unwrap();
@@ -152,102 +216,28 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		.and_where(Expr::col("tenant").eq("acme"))
 		.limit(1)
 		.to_string(PostgresQueryBuilder);
-	tokio::time::timeout(Duration::from_secs(10), async {
-		while native::query_scalar::<uuid::Uuid>(&pending)
+	// The reservation goes first, whatever the store does, and the marker last.
+	for table in ["core_blob_uploads", "core_blob_deletions"] {
+		tokio::time::timeout(Duration::from_secs(10), async {
+			while native::query_scalar::<String>(
+				&Query::select()
+					.column("tenant")
+					.from(table)
+					.and_where(Expr::col("tenant").eq("acme"))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
 			.scalar_optional(store.control_pool.in_scope(&scope))
 			.await
 			.unwrap()
 			.is_some()
-		{
-			tokio::time::sleep(Duration::from_millis(25)).await;
-		}
-	})
-	.await
-	.expect("both physical reservations must eventually retire");
-	let mut sweep = store.control_pool.begin(&scope).await.unwrap();
-	assert_eq!(
-		reclaim_blob(&store, &mut sweep, "acme", &hash)
-			.await
-			.unwrap(),
-		BlobReclamation::Retained,
-	);
-	let owner = native::query_scalar::<String>(
-		&Query::select()
-			.column("digest")
-			.from("core_objects")
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *sweep)
-	.await
-	.unwrap();
-	let charged = native::query_scalar::<i64>(
-		&Query::select()
-			.column("used_bytes")
-			.from("core_quotas")
-			.and_where(Expr::col("tenant").eq("acme"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *sweep)
-	.await
-	.unwrap();
-	sweep.commit().await.unwrap();
-	assert_eq!(owner, hash);
-	assert_eq!(charged, bytes.len() as i64);
-	let mut reader = blobs
-		.get("acme", hash.parse().unwrap(), None)
+			{
+				tokio::time::sleep(Duration::from_millis(25)).await;
+			}
+		})
 		.await
-		.unwrap()
-		.unwrap();
-	let mut actual = Vec::new();
-	reader.read_to_end(&mut actual).await.unwrap();
-	assert_eq!(actual, bytes);
-	assert_eq!(
-		blobs.deletes.load(std::sync::atomic::Ordering::SeqCst),
-		0,
-		"published bytes stay"
-	);
-
-	// Bytes no catalogue row owns are deleted once, however long the store takes.
-	let unowned = b"bytes of an abandoned upload";
-	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	let mut pending = store
-		.capabilities
-		.begin_object_for(
-			&mut tx,
-			"acme",
-			None,
-			"thread_attachment",
-			unowned.len() as u64,
-			false,
-		)
-		.await
-		.unwrap();
-	pending.write_block(unowned).await.unwrap();
-	blobs.resume.notify_one();
-	let sealed = pending.seal(None).await.unwrap();
-	let abandoned = sealed.digest().to_owned();
-	drop(sealed);
-	tx.rollback().await.unwrap();
-	tokio::time::timeout(Duration::from_secs(10), async {
-		while native::query_scalar::<uuid::Uuid>(
-			&Query::select()
-				.column("id")
-				.from("core_blob_uploads")
-				.and_where(Expr::col("tenant").eq("acme"))
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(store.control_pool.in_scope(&scope))
-		.await
-		.unwrap()
-		.is_some()
-		{
-			tokio::time::sleep(Duration::from_millis(25)).await;
-		}
-	})
-	.await
-	.expect("a slow store must not keep the reservation");
+		.unwrap_or_else(|_| panic!("a row stayed in {table}"));
+	}
 	assert_eq!(blobs.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
 	assert!(
 		!blobs

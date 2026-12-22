@@ -174,6 +174,7 @@ pub(crate) mod references;
 
 pub(crate) mod approvals;
 
+pub(crate) mod blob_fencing;
 pub(crate) mod placement;
 pub(crate) mod reclamation;
 pub(crate) mod task_pods;

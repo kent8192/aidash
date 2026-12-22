@@ -109,7 +109,7 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	"execution.0250_invocation_unrecorded forward",
 	"execution.0303_context_journals forward",
 	// The wake schedule of every existing Run is computed once (#2016).
-	"execution.0328_activation_wake_schedule forward",
+	"execution.0331_activation_wake_schedule forward",
 	"execution.0113_content_object_references backward",
 	"execution.0113_content_object_references forward",
 	"execution.0310_run_causes backward",

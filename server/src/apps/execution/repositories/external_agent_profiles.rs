@@ -2149,31 +2149,30 @@ pub(crate) async fn mark_waits_delivered(
 	seen: &[SeenWait],
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	let rows = |resolved: bool| {
-		let ids: Vec<Uuid> = seen
-			.iter()
+	let ids = |resolved: bool| -> Vec<_> {
+		seen.iter()
 			.filter(|wait| wait.resolved == resolved)
-			.map(|wait| wait.id)
-			.collect();
-		(!ids.is_empty()).then(|| {
-			Query::update()
-				.table(Alias::new(ExternalAgentProfileWait::table_name()))
-				.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
-				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
-				.to_owned()
-		})
+			.map(|wait| Expr::value(wait.id))
+			.collect()
 	};
-	if let Some(mut noticed) = rows(false) {
-		let (sql, values) = noticed
+	let (noticed, resolved) = (ids(false), ids(true));
+	if !noticed.is_empty() {
+		let (sql, values) = Query::update()
+			.table(Alias::new(ExternalAgentProfileWait::table_name()))
 			.value_expr(Alias::new("resolution"), Expr::null())
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+			.and_where(Expr::col("id").is_in(noticed))
 			.and_where(Expr::col("status").eq(Expr::value(WAIT_WAITING)))
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
 	}
-	if let Some(mut resolved) = rows(true) {
-		let (sql, values) = resolved
+	if !resolved.is_empty() {
+		let (sql, values) = Query::update()
+			.table(Alias::new(ExternalAgentProfileWait::table_name()))
 			.value_expr(Alias::new("status"), Expr::value(WAIT_DELIVERED))
 			.value_expr(Alias::new("delivered_at"), Expr::value(now))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+			.and_where(Expr::col("id").is_in(resolved))
 			.and_where(Expr::col("status").eq(Expr::value(WAIT_READY)))
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;

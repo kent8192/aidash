@@ -150,12 +150,13 @@ async fn recovering_an_orphan_preserves_another_writers_uncatalogued_bytes(
 		sqlx::query(
 			&Query::insert()
 				.into_table("core_blob_uploads")
-				.columns(["id", "tenant", "size", "digest"])
+				.columns(["id", "tenant", "size", "digest", "purpose"])
 				.values_panic([
 					reinhardt::query::Value::from(id),
 					"acme".into(),
 					(bytes.len() as i64).into(),
 					hash.clone().into(),
+					"object".into(),
 				])
 				.to_string(PostgresQueryBuilder),
 		)

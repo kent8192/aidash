@@ -159,7 +159,7 @@ pub(crate) async fn pointer(
 async fn bytes(store: &Store, lease: &mut Lease<'_>, row: &AttachmentRow) -> Result<Vec<u8>> {
 	let bytes = match (row.object_id, &row.content) {
 		(Some(object), _) => {
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.require_access()?;
 			crate::apps::workspaces::repositories::media::read_attachment_object(
 				store,
 				access,

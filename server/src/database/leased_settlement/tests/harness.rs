@@ -2,7 +2,7 @@
 //!
 //! All row locks go through `crate::database::lock_order` so tests stay
 //! compliant with strict lock-order enforcement without allowlist entries.
-use super::SettlementDeadline;
+use super::super::SettlementDeadline;
 use crate::{
 	Error, Result,
 	apps::execution::test_database::DatabaseFixture,

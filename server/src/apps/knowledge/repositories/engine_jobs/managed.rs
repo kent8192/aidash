@@ -933,7 +933,7 @@ async fn enqueue_source(
 		// Lock and re-verify the enrollment (2950) after Threads (1560),
 		// bank_settings (2650), and source locks, before enqueue (3070).
 		let verified = {
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.require_access()?;
 			super::super::memory_enrollment::read_for_dispatch(access, node).await?
 		};
 		if verified.revision != duty.revision || verified.duty.unwrap_or_default() != duty.duty {

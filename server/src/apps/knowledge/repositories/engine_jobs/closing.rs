@@ -171,7 +171,7 @@ pub(super) async fn learn(
 	if !unchanged(&record, revision, bank) {
 		return Err(Error::Forbidden);
 	}
-	let access = scope.lease.access().ok_or(Error::Forbidden)?;
+	let access = scope.lease.require_access()?;
 	if !access.run_visible(&record).await? {
 		return Err(Error::Forbidden);
 	}
@@ -543,7 +543,7 @@ async fn prepare(
 	if !terminal(&run) || !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	if !access.run_visible(&run).await? {
 		return Err(Error::Forbidden);
 	}
@@ -625,7 +625,7 @@ async fn prepare(
 	super::super::bank_settings::ensure(lease, &bank, &binding.provider).await?;
 	crate::semantic::native_memory::scope(store, lease, &bank, "memory.write").await?;
 	// The pin was read in an earlier transaction.
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let enrollment = super::super::memory_enrollment::read_for_dispatch(access, node).await?;
 	if enrollment.revision != duty.revision || enrollment.duty.unwrap_or_default() != duty.duty {
 		return Err(Error::Conflict("memory enrollment changed".into()));

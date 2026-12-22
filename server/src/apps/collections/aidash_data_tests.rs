@@ -217,7 +217,7 @@ async fn seed_drive_file(
 	.await
 	.unwrap();
 	sqlx::query(
-		"INSERT INTO core_blobs (tenant, digest, size) VALUES ($1, $2, $3) \
+		"INSERT INTO core_blobs (tenant, digest, size, storage_generation) VALUES ($1, $2, $3, 1) \
 		 ON CONFLICT (tenant, digest) DO NOTHING",
 	)
 	.bind(tenant)

@@ -8,8 +8,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0329_card_judge_requests", "execution")
-		.add_dependency("execution", "0328_activation_wake_schedule")
+	Migration::new("0332_card_judge_requests", "execution")
+		.add_dependency("execution", "0331_activation_wake_schedule")
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
 			name: "card_judge_requests".into(),
@@ -67,7 +67,7 @@ pub(super) fn migration() -> Migration {
 			partition: None,
 		})
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0329_card_judge_requests.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0329_card_judge_requests.sql").into()),
+			sql: include_str!("sql/forward/0332_card_judge_requests.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0332_card_judge_requests.sql").into()),
 		})
 }

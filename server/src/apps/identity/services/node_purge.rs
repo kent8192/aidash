@@ -172,6 +172,8 @@ pub async fn purge_node(store: &Store, deletion: NodeDeletion) -> Result<()> {
 /// to exclude concurrent Restore until a dedicated durable Restore-exclusion
 /// protocol is designed and verified.
 pub async fn run_step(store: &Store, deletion: &NodeDeletion, step: PurgeStep) -> Result<()> {
+	// The blob the previous iteration committed a deleting marker for.
+	let mut marked = None;
 	loop {
 		let mut tx = store
 			.pool
@@ -212,7 +214,9 @@ pub async fn run_step(store: &Store, deletion: &NodeDeletion, step: PurgeStep) -
 			.await?;
 		rows::validate(&mut *tx, &owners).await?;
 		let complete = match step {
-			PurgeStep::CapabilityObjects => objects::erase(store, &mut tx, &owners).await?,
+			PurgeStep::CapabilityObjects => {
+				objects::erase(store, &mut tx, &owners, &mut marked).await?
+			}
 			PurgeStep::Rows => {
 				if !objects::ids(&mut *tx, &owners, 1).await?.is_empty() {
 					return Err(Error::Conflict("Node purge found new files after its file step; close outstanding writers before recovery".into()));

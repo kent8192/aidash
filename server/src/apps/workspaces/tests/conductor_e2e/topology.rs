@@ -1596,6 +1596,32 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 		1,
 		"the Card Writer ended the member's Run"
 	);
+	let member: Uuid = sqlx::query_scalar(
+		"SELECT (data->>'run_id')::uuid FROM events WHERE data->>'settled_by' = 'card_writer' \
+		 AND kind = 'execution.failed'",
+	)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	let ended = scenario
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, member)
+		.await
+		.unwrap();
+	assert_eq!(
+		ended
+			.context
+			.events()
+			.filter(|event| matches!(
+				event,
+				aidash_domain::context::ContextEvent::Assistant { text, .. }
+					if text == "I could not check the report."
+			))
+			.count(),
+		1,
+		"the member's last reply is in its history once"
+	);
 	let run = scenario.until(RunPhase::Waiting).await;
 	assert!(!run.recovery.team_wait, "the Conductor is awake and asking");
 }

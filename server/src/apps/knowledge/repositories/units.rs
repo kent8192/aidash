@@ -960,7 +960,7 @@ pub(super) async fn drive_file_origin(
 	thread: Uuid,
 	file: &aidash_domain::drive::FileEvidence,
 ) -> Result<crate::apps::drives::repository::MemoryFileOrigin> {
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let node = access.thread_node(thread).await?;
 	let (origin, _) = crate::apps::drives::repository::memory_file(access, &node, file).await?;
 	Ok(origin)

@@ -168,7 +168,7 @@ async fn has_associated_run(
 			"memory Run associations exceed their bound".into(),
 		));
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	for metadata in runs {
 		if Box::pin(access.run_visible(metadata)).await? {
 			return Ok(true);
@@ -268,7 +268,7 @@ pub(super) async fn matches_filter(
 		return Ok(true);
 	}
 	if let Some(user) = &filter.user {
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		if !crate::apps::identity::repositories::approval_preferences::is_person(
 			&access.snapshot.bundle,
 			user,
@@ -343,7 +343,7 @@ pub(super) async fn matches_filter(
 					)
 					.fetch_optional(&mut **lease.tx())
 					.await?;
-					let access = lease.access().ok_or(Error::Forbidden)?;
+					let access = lease.require_access()?;
 					if let Some(metadata) = metadata
 						&& Box::pin(access.run_visible(metadata)).await?
 					{
@@ -1658,7 +1658,7 @@ fn consumer_invalidity<'a>(
 ) -> futures_util::future::BoxFuture<'a, Result<Option<Option<Failure>>>> {
 	// Journal, message and file evidence can enter the read walk again.
 	Box::pin(async move {
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		if access.state_memory_reads(run) == Some(false) {
 			return Ok(Some(None));
 		}
@@ -1682,7 +1682,7 @@ fn consumer_invalidity<'a>(
 			},
 		)
 		.await?;
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		let owns_budget = access.memory_source_budget.is_none();
 		if owns_budget {
 			access.memory_source_budget = Some(policy.bounds.max_graph_visits);
@@ -1727,7 +1727,7 @@ fn consumer_invalidity<'a>(
 			}))
 		}
 		.await;
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		access.read_block = outer_block;
 		if owns_budget {
 			access.memory_source_budget = None;
@@ -1963,7 +1963,7 @@ async fn source_read(
 				continue;
 			}
 			Evidence::DriveFile { file } => {
-				let access = lease.access().ok_or(Error::Forbidden)?;
+				let access = lease.require_access()?;
 				let result = Box::pin(crate::apps::drives::repository::memory_file_by_id(
 					access, &file,
 				))
@@ -1974,7 +1974,7 @@ async fn source_read(
 				if let Some(failure) = bank_source(lease, thread).await? {
 					return Ok(Some(failure));
 				}
-				let access = lease.access().ok_or(Error::Forbidden)?;
+				let access = lease.require_access()?;
 				access.open_recheck_thread(thread);
 				let result = check_thread_source(lease, thread, evidence).await;
 				lease
@@ -1987,7 +1987,7 @@ async fn source_read(
 		};
 		// A nested Run walk may report a message or another resource. The
 		// owning dependency at this level is the recalled fact.
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		let nested = access.read_block.take();
 		match result {
 			Ok(()) => continue,
@@ -2030,7 +2030,7 @@ async fn check_thread_source(
 	if let Evidence::JournalRange { run_id, .. } = evidence {
 		return Box::pin(units::run_source(lease, thread, run_id)).await;
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let remaining = access.memory_source_budget.unwrap_or_default();
 	let mut visits = 0;
 	let result = units::sources_in_reader(
@@ -2043,7 +2043,7 @@ async fn check_thread_source(
 		units::UnitChanges::SourcesOnly,
 	)
 	.await;
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let budget = access.memory_source_budget.unwrap_or_default();
 	let extra = visits.saturating_sub(1);
 	access.memory_source_budget = Some(budget.saturating_sub(extra));
@@ -2060,7 +2060,7 @@ async fn bank_source(
 	if thread.is_nil() {
 		return Ok(Some((Failure::Authority, MemoryCause::Unsourced)));
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	access.open_recheck_thread(thread);
 	let resource = access.thread(thread).await;
 	access.recheck_threads.pop();
