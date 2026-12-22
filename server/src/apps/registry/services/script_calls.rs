@@ -61,6 +61,30 @@ pub(crate) fn script_config(entry: &crate::registry::Entry) -> Result<ScriptTool
 	ScriptToolConfig::from_tool(&entry.config)?.ok_or_else(other)
 }
 
+/// `caller_kind` of a call a Duty makes because it names the tool as its Router
+/// or Watcher.
+const DUTY_CALLER: &str = "duty";
+
+/// The Script tool `reference` names, if the person may call it on the access's
+/// Node and it can run.
+pub(crate) async fn callable(
+	access: &mut Access,
+	reference: &EntityRef,
+) -> Result<ScriptToolConfig> {
+	let config = script_config(&catalog::entry(access, reference, "tool.invoke").await?)?;
+	let tenant = access.identity.tenant.clone();
+	runnable(&mut **access.tx, &tenant, reference, &config).await?;
+	Ok(config)
+}
+
+fn check_input(input: &Value, config: &ScriptToolConfig) -> Result<()> {
+	matches_schema(input, &config.input_schema).map_err(|reason| {
+		Error::Invalid(format!(
+			"the input does not match the tool's input schema: {reason}"
+		))
+	})
+}
+
 /// Each lock of a version with the digest of its stored bundle. Refuses a
 /// version without passing examples or without its dependencies (#1657 d1, d5).
 pub(crate) async fn runnable(
@@ -182,11 +206,7 @@ pub(crate) async fn start(
 			"this Deployment has no App Pod to run an app's Script tools in".into(),
 		));
 	}
-	matches_schema(input, &config.input_schema).map_err(|reason| {
-		Error::Invalid(format!(
-			"the input does not match the tool's input schema: {reason}"
-		))
-	})?;
+	check_input(input, &config)?;
 	// Whatever ends the caller waits for this transaction, then stops this call.
 	let caller = match scope.invocation_id {
 		Some(id) => Some(script_tools::hold_running(&mut **access.tx, &tenant, id).await?),
@@ -281,6 +301,54 @@ pub(crate) async fn start(
 		deduplicated: false,
 		thread: Some(thread),
 	})
+}
+
+/// Makes `task`, which a Duty started for its Router or Watcher, run the Script
+/// tool version the Duty names (#1657 d3). It acts for the access's person, the
+/// Duty's Requester, in the Run of the Duty's own Agent like an inline script.
+pub(crate) async fn start_for_duty(
+	f: &Federation,
+	access: &mut Access,
+	node: &NodeName,
+	(duty, task): (Uuid, Uuid),
+	tool: &EntityRef,
+	input: &Value,
+) -> Result<()> {
+	access.set_node(node.clone());
+	let config = callable(access, tool).await?;
+	check_input(input, &config)?;
+	let run = run_of_task(access, task).await?;
+	let tenant = access.identity.tenant.clone();
+	let subject = access.identity.subject.clone();
+	let started = script_tools::start_invocation(
+		&mut **access.tx,
+		NewInvocation {
+			id: Uuid::new_v4(),
+			tenant: &tenant,
+			node: node.as_str(),
+			tool_id: &tool.id,
+			tool_version: &tool.version,
+			run_id: Some(run.id),
+			task_id: Some(task),
+			duty_id: Some(duty),
+			caller_kind: DUTY_CALLER,
+			caller_subject: &subject,
+			parent_invocation_id: None,
+			input,
+			idempotency_key: None,
+			replay: config.replay,
+			started_at: Utc::now(),
+		},
+	)
+	.await?;
+	// Without a key every call is a new one.
+	let StartInvocationOutcome::Started(record) = started else {
+		return Err(Error::Conflict("the Duty's call already exists".into()));
+	};
+	let run = run_metadata(access, run.id)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	require_approved(f, access, &run, &record, input).await
 }
 
 /// A script cannot wait for a person, so a call that needs one is refused

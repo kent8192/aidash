@@ -32,7 +32,7 @@ fn a_script_has_source_within_64_kib_and_no_nul(#[case] script: Script, #[case] 
 #[case(super::super::MAX_INTERVAL_SECONDS + 1, false)]
 fn a_watcher_runs_every_minute_to_one_year(#[case] every_seconds: i64, #[case] valid: bool) {
 	let watcher = Watcher {
-		script: script(Language::Shell, "echo '[]'"),
+		script: Some(script(Language::Shell, "echo '[]'")),
 		every_seconds,
 		while_busy: super::super::events::WhileBusy::Skip,
 	};
@@ -42,7 +42,7 @@ fn a_watcher_runs_every_minute_to_one_year(#[case] every_seconds: i64, #[case] v
 #[rstest]
 fn a_watcher_refuses_latest_per_key() {
 	let watcher = Watcher {
-		script: script(Language::Shell, "echo '[]'"),
+		script: Some(script(Language::Shell, "echo '[]'")),
 		every_seconds: 60,
 		while_busy: super::super::events::WhileBusy::LatestPerKey,
 	};
@@ -99,16 +99,14 @@ fn anything_else_a_router_prints_is_refused_with_a_reason(#[case] stdout: &str) 
 
 #[rstest]
 fn a_router_reads_the_event_its_trigger_and_the_open_tasks() {
-	let stdin = router_stdin(
+	let value = router_input(
 		&json!({"conclusion":"failure"}),
 		(Uuid::from_u128(7), "webhook"),
 		&[OpenTask {
 			task_id: Uuid::from_u128(9),
 			title: "Fix CI".into(),
 		}],
-	)
-	.unwrap();
-	let value: Value = serde_json::from_str(&stdin).unwrap();
+	);
 	assert_eq!(value["event"]["conclusion"], "failure");
 	assert_eq!(value["trigger"]["kind"], "webhook");
 	assert_eq!(value["trigger"]["id"], Uuid::from_u128(7).to_string());
@@ -249,15 +247,15 @@ fn each_language_names_its_operation_and_code_field(
 }
 
 #[rstest]
-fn script_tool_bindings_require_exact_unique_versions() {
-	let bindings = ScriptToolBindings {
-		router_tool: Some("normalize-invoice@1.2.0".into()),
-		watcher_tool: Some("reports.summary@1.0.0".into()),
-		allowed_script_tools: vec!["normalize-invoice@1.2.0".into()],
-	};
-	bindings.validate().unwrap();
-	assert!(bindings.permits_inline_call("normalize-invoice@1.2.0"));
-	assert!(!bindings.permits_inline_call("normalize-invoice@1.2.1"));
+fn script_tool_references_require_exact_unique_versions() {
+	assert_eq!(
+		script_tool("normalize-invoice@1.2.0").unwrap(),
+		crate::registry::EntityRef {
+			id: "normalize-invoice".into(),
+			version: "1.2.0".into(),
+		}
+	);
+	validate_allowed_script_tools(&["reports.summary@1.0.0".into()]).unwrap();
 	for bad in [
 		"normalize-invoice",
 		"normalize-invoice@latest",
@@ -286,4 +284,41 @@ fn script_tool_bindings_require_exact_unique_versions() {
 		ScriptLanguage::from(Language::TypeScript),
 		ScriptLanguage::TypeScript
 	);
+}
+
+/// The variables Deno may read are the ones the TypeScript SDK reads, and the
+/// same as for a registered Script tool.
+#[rstest]
+fn an_inline_typescript_script_may_read_what_the_sdk_reads() {
+	let invocation = Invocation {
+		language: Language::TypeScript,
+		source: "console.log('[]')".into(),
+		stdin: String::new(),
+	};
+	let command = plan(&invocation, &directory(Uuid::nil())).concat();
+	let allowed: Vec<&str> = command
+		.split_once("--allow-env=")
+		.and_then(|(_, rest)| rest.split(['"', ' ']).next())
+		.unwrap()
+		.split(',')
+		.collect();
+	assert_eq!(
+		allowed,
+		[
+			"HTTP_PROXY",
+			"NO_PROXY",
+			"AIDASH_API_URL",
+			"AIDASH_APP_TOKEN",
+			"AIDASH_NODE",
+			"AIDASH_SDK_MOCK_MODELS",
+		]
+	);
+	let sdk = include_str!("../../../../../runner/sdk/ts/aidash/client.ts");
+	let runner = include_str!("../../../../../runner/script_exec.py");
+	for name in allowed.iter().filter(|name| name.starts_with("AIDASH_")) {
+		assert!(sdk.contains(&format!("\"{name}\"")), "{name}");
+	}
+	for name in allowed {
+		assert!(runner.contains(&format!("    \"{name}\",\n")), "{name}");
+	}
 }

@@ -70,6 +70,9 @@ pub(crate) fn domain(row: DutyRecord) -> Result<Duty> {
 				.watcher
 				.map(|watcher| serde_json::from_value(watcher.0))
 				.transpose()?,
+			router_tool: row.router_tool,
+			watcher_tool: row.watcher_tool,
+			allowed_script_tools: serde_json::from_value(row.allowed_script_tools.0)?,
 		},
 		anchor: row.anchor,
 		next_scheduled_at: row.next_scheduled_at,
@@ -125,6 +128,10 @@ fn write(row: &mut DutyRecord, duty: &Duty) -> Result<()> {
 		.as_ref()
 		.map(|watcher| serde_json::to_value(watcher).map(reinhardt::db::orm::Json))
 		.transpose()?;
+	row.router_tool = definition.router_tool.clone();
+	row.watcher_tool = definition.watcher_tool.clone();
+	row.allowed_script_tools =
+		reinhardt::db::orm::Json(serde_json::to_value(&definition.allowed_script_tools)?);
 	row.watcher_next_at = duty.watcher_next_at;
 	row.anchor = duty.anchor;
 	row.next_scheduled_at = duty.next_scheduled_at;
@@ -188,6 +195,9 @@ pub(crate) async fn insert(
 		.watcher(None)
 		.watcher_next_at(None)
 		.template(None)
+		.router_tool(None)
+		.watcher_tool(None)
+		.allowed_script_tools(reinhardt::db::orm::Json(Value::Array(vec![])))
 		.finish();
 	write(&mut row, duty)?;
 	DutyRecord::objects()

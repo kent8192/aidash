@@ -2524,6 +2524,133 @@ async fn deleting_a_duty_cancels_its_open_script_tasks(#[future] capability_fixt
 	c.close().await;
 }
 
+/// Registers `id@1.0.0` as a passed, read-only Script tool approved for the
+/// Node. Its examples ran elsewhere: no Runner answers here.
+async fn approved_script_tool(c: &CoreFixture, id: &str) {
+	use aidash_application::tenancy::TenancyScope;
+	use aidash_domain::tenancy::TenantName;
+	use aidash_server::apps::registry::repositories::script_tools::{
+		ScriptToolTestReceipt, record_test_receipt,
+	};
+	let entry = serde_json::from_value(json!({
+		"id": id, "version": "1.0.0", "kind": "tool",
+		"name": {"en": id}, "description": {"en": "Routes an event"},
+		"config": {
+			"transport": "script", "language": "python",
+			"source": "import json\nprint(json.dumps({'action': 'drop'}))",
+			"declared_effects": [], "replay": "read_only",
+			"input_schema": {"type": "object"}, "output_schema": {},
+			"examples": [{"name": "drops", "input": {}, "expected_output": {"action": "drop"}}],
+		},
+	}))
+	.unwrap();
+	c.f.registry
+		.register(&TenantName::parse("acme").unwrap(), entry)
+		.await
+		.unwrap();
+	c.f.store
+		.pool
+		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
+			record_test_receipt(
+				&mut *tx,
+				&ScriptToolTestReceipt {
+					tenant: "acme".into(),
+					tool_id: id.to_owned(),
+					tool_version: "1.0.0".into(),
+					name: "drops".into(),
+					passed: true,
+					output_digest: None,
+					error: None,
+					image_digest: format!("sha256:{}", "a".repeat(64)),
+					ran_at: Utc::now(),
+				},
+			)
+			.await
+		})
+		.await
+		.unwrap();
+	let (status, approved) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({"node": aidash_domain::nodes::NodeName::derived("acme"), "entry": {"id": id, "version": "1.0.0"}, "expected_revision": 0, "enabled": true, "scope": "node"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+}
+
+/// A Duty may name an exact Script tool version as its Router (#1657 d3). It is
+/// checked when it is named, kept as a version, and each event becomes one
+/// recorded call by the Requester in the Run of the Duty's own Agent.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_runs_the_script_tool_it_names_as_its_router(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange
+	let c = capability_fixture.await;
+	approved_script_tool(&c, "route-ci").await;
+	let thread = thread(&c).await;
+	let mut body = definition("CI router", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	body["router_tool"] = json!("route-ci@1.0.0");
+	let mut unknown = body.clone();
+	unknown["router_tool"] = json!("route-ci@2.0.0");
+	// Act: a version nobody approved is refused before the Duty exists.
+	let duties = format!("/api/threads/{thread}/duties");
+	let (status, refused) = request(&c.app, &c.token, "POST", &duties, unknown).await;
+	assert!((400..500).contains(&status), "{status} {refused}");
+	let duty = register(&c, thread, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	assert_eq!(duty["router_tool"], "route-ci@1.0.0");
+	let (status, detail) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/duties/{id}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail["script_versions"][0]["tool"], "route-ci@1.0.0");
+	assert!(detail["script_versions"][0].get("source").is_none());
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let (status, receipt) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"check_run":{"conclusion":"failure"}}"#,
+	)
+	.await;
+	// Assert
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "routing");
+	let (task, tool, stdin): (Uuid, String, Option<String>) = sqlx::query_as(
+		"SELECT task_id, tool, stdin FROM duty_script_runs WHERE duty_id = $1 AND role = 'router'",
+	)
+	.bind(id)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!((tool.as_str(), stdin), ("route-ci@1.0.0", None));
+	let (kind, called_for, status, input, bound): (String, Uuid, String, Value, bool) =
+		sqlx::query_as(
+			"SELECT i.caller_kind, i.duty_id, i.status, i.input, e.task_id = i.task_id FROM script_tool_invocations i JOIN task_executions e ON e.id = i.run_id WHERE i.task_id = $1",
+		)
+		.bind(task)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(
+		(kind.as_str(), called_for, status.as_str(), bound),
+		("duty", id, "running", true)
+	);
+	assert_eq!(input["event"]["check_run"]["conclusion"], "failure");
+	assert_eq!(input["trigger"]["kind"], "webhook");
+	c.close().await;
+}
+
 /// A signed webhook request sent again starts nothing: the same body is the
 /// same delivery whatever delivery id it carries, and so is the same delivery
 /// id. Each repeat is answered 200 with the first event's receipt. After the

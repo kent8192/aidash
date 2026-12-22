@@ -1287,7 +1287,7 @@ async fn skip_behind_held_head(
 		let Some(duty) = duty_repository::load(lease.tx(), tenant, duty_id, true).await? else {
 			return Ok(0);
 		};
-		if duty.definition.router.is_some() {
+		if duty.definition.router_program().is_some() {
 			return Ok(0);
 		}
 		// The same checks, in the same order, as the head path.
@@ -1727,7 +1727,7 @@ async fn advance_head_event(
 				event.outcome = EventOutcome::Skipped;
 				event.reason = Some(format!("the Duty is {}", duty.status()));
 			// Section D (2): Router (one at a time)
-			} else if let Some(router) = &duty.definition.router {
+			} else if let Some(router) = duty.definition.router_program() {
 				if repository::has_routing_event(lease.tx(), tenant, duty.id).await? {
 					return Ok(HeadStep::Hold);
 				}
