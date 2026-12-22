@@ -184,12 +184,12 @@ fn work_path(text: &str) -> Option<String> {
 }
 
 /// The files a declared input names, or `None` when it is plain words. An explicit
-/// reference starts with `/work/` and may contain spaces. Without that prefix only a
-/// text without spaces counts, when it ends like a folder or is a file with an
-/// extension inside a folder.
+/// reference starts with `/work/` and may contain spaces. Without that prefix, also when
+/// it starts with `work/`, only a text without spaces counts, when it ends like a folder
+/// or is a file with an extension inside a folder.
 fn input_root(text: &str) -> Result<Option<Root>> {
 	let text = text.trim();
-	let explicit = text.starts_with("/work/") || text.starts_with("work/");
+	let explicit = text.starts_with("/work/");
 	let Some(path) = work_path(text) else {
 		return if explicit {
 			Err(Error::Invalid(format!(
@@ -199,7 +199,7 @@ fn input_root(text: &str) -> Result<Option<Root>> {
 			Ok(None)
 		};
 	};
-	let file_in_folder = path
+	let file_in_folder = text
 		.rsplit_once('/')
 		.and_then(|(_, name)| name.rsplit_once('.'))
 		.is_some_and(|(stem, extension)| {
@@ -263,7 +263,8 @@ mod tests {
 	#[case::relative("inputs/page-1.png", "inputs/page-1.png")]
 	#[case::folder("inputs/", "inputs")]
 	#[case::with_a_space(" /work/my input.pdf", "my input.pdf")]
-	#[case::folder_with_a_space("work/my inputs/", "my inputs")]
+	#[case::folder_with_a_space("/work/my inputs/", "my inputs")]
+	#[case::relative_to_the_root("work/input.pdf", "input.pdf")]
 	fn a_file_reference_must_exist(#[case] text: &str, #[case] path: &str) {
 		let root = input_root(text).unwrap().unwrap();
 		assert_eq!(root.path, path);
@@ -288,6 +289,10 @@ mod tests {
 	#[case::words("Compare a.md and b/c.md")]
 	#[case::file_name("README.md")]
 	#[case::choice("and/or")]
+	#[case::words_that_start_like_a_path("work/life balance")]
+	#[case::spaced_file("work/my input.pdf")]
+	#[case::spaced_folder("work/my inputs/")]
+	#[case::choice_that_starts_like_a_path("work/life")]
 	#[case::date("2026/12/23")]
 	#[case::elsewhere("/etc/passwd")]
 	fn plain_words_stage_no_file(#[case] text: &str) {
