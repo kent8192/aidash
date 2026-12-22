@@ -206,13 +206,15 @@ fn media_route(formats: &[&str], opt_out: Option<&str>) -> MediaRouteEvidence {
 /// Only families the live probe found at parity default to Responses, and only
 /// for the modalities at parity (ADR 0251).
 #[rstest::rstest]
-#[case::claude("anthropic/claude-sonnet-5.6", &["image"], WireApi::Responses)]
+#[case::claude("anthropic/claude-haiku-5.5", &["image"], WireApi::Responses)]
+#[case::claude_without_a_checked_salt("anthropic/claude-sonnet-5.6", &["image"], WireApi::Chat)]
 #[case::gpt_5_6("openai/gpt-5.6-luna", &["image"], WireApi::Responses)]
 #[case::gpt_6("openai/gpt-6.1-terra", &["image"], WireApi::Responses)]
 #[case::gpt_with_audio("openai/gpt-6.3-astra", &["image", "audio"], WireApi::Responses)]
 #[case::gpt_with_unprobed_audio("openai/gpt-6.1-terra", &["audio"], WireApi::Chat)]
 #[case::gemini("google/gemini-4-hydrogen", &["image"], WireApi::Responses)]
 #[case::gemini_with_audio("google/gemini-3.8-flash", &["image", "audio"], WireApi::Chat)]
+#[case::gemini_without_a_checked_salt("google/gemini-3.1-flash-lite", &["image"], WireApi::Chat)]
 #[case::older_gemini("google/gemini-2.5-pro", &[], WireApi::Chat)]
 #[case::older_gpt("openai/gpt-5.5", &[], WireApi::Chat)]
 #[case::audio_only_gpt("openai/gpt-audio-mini", &["audio"], WireApi::Chat)]
@@ -448,6 +450,8 @@ fn only_checked_routes_accept_breakpoints_or_default_to_them(
 #[case::chat_api("anthropic/claude-haiku-5.5", "wire_api", "chat", true)]
 #[case::probed_responses_api("anthropic/claude-haiku-5.5", "wire_api", "responses", true)]
 #[case::unprobed_responses_api("anthropic/unprobed-fixture", "wire_api", "responses", false)]
+#[case::unestablished_responses_api("anthropic/claude-sonnet-5.6", "wire_api", "responses", false)]
+#[case::unestablished_chat_api("anthropic/claude-sonnet-5.6", "wire_api", "chat", true)]
 fn only_a_checked_route_defaults_to_explicit_caching(
 	#[case] model_id: &str,
 	#[case] field: &str,

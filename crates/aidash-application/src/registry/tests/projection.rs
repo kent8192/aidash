@@ -425,6 +425,10 @@ async fn new_models_on_checked_routes_declare_explicit_caching(
 	"openai/gpt-6.3-astra", json!({"modalities":["text","audio"]}), "responses", Some("explicit")
 )]
 #[case::unprobed("deepseek/deepseek-v4", json!({}), "chat", None)]
+#[case::claude_without_a_checked_salt(
+	"anthropic/claude-sonnet-5.6", json!({}), "chat", Some("explicit")
+)]
+#[case::gemini_without_a_checked_salt("google/gemini-3.1-flash-lite", json!({}), "chat", None)]
 #[case::declared_chat_is_kept(
 	"anthropic/claude-haiku-5.5", json!({"wire_api":"chat"}), "chat", Some("explicit")
 )]

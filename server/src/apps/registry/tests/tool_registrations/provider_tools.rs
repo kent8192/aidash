@@ -85,9 +85,16 @@ async fn registration_pins_the_wire_api_and_cache_mode_of_the_model_family(
 	for (id, model_id, modalities, wire_api, cache_mode) in [
 		(
 			"claude",
-			"anthropic/claude-sonnet-5.6",
+			"anthropic/claude-haiku-5.5",
 			&["text"][..],
 			"responses",
+			json!("explicit"),
+		),
+		(
+			"claude-unestablished",
+			"anthropic/claude-sonnet-5.6",
+			&["text"],
+			"chat",
 			json!("explicit"),
 		),
 		(

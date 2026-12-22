@@ -57,7 +57,9 @@ async fn cloud(level: Level) -> Cloud {
 	cloud
 }
 
-/// What a new registration of this model stores, over `wire_api`.
+/// What a new registration of this model stores, but over `wire_api`. The Cache
+/// Mode is the one its Chat definition gets, so both APIs compare alike and a
+/// model whose default is still `chat` can be measured over Responses too.
 fn config(cloud: &Cloud, model: &str, wire_api: WireApi) -> ModelConfig {
 	let mut config = cloud.config();
 	config.model_id = model.into();
@@ -67,11 +69,11 @@ fn config(cloud: &Cloud, model: &str, wire_api: WireApi) -> ModelConfig {
 	config.reasoning_effort = Some(ReasoningEffort::Medium);
 	config.context_window = 128_000;
 	config.provider_max_output_tokens = Some(2000);
-	assert_eq!(config.default_wire_api(), Some(WireApi::Responses));
-	config.wire_api = Some(wire_api);
+	config.wire_api = Some(WireApi::Chat);
 	config.cache_mode = config
 		.explicit_cache_by_default()
 		.then_some(aidash_domain::model::CacheMode::Explicit);
+	config.wire_api = Some(wire_api);
 	config
 }
 

@@ -9,11 +9,16 @@ default to it.
 
 | Family                        | Models called                             | Text and images  | Audio input                                                        | Default for new models                                                        |
 | ----------------------------- | ----------------------------------------- | ---------------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
-| `anthropic/claude-`           | Haiku 4.5, Haiku 5.5, Sonnet 5.6          | At parity        | Not offered                                                        | `responses`, `cache_mode: explicit`                                           |
+| `anthropic/claude-`           | Haiku 4.5, Haiku 5.5, Sonnet 5.6          | At parity        | Not offered                                                        | `responses`, `cache_mode: explicit`; Sonnet 5.6: `chat`, `explicit`           |
 | `openai/gpt-5.6`              | Luna                                      | At parity        | Not probed                                                         | `responses`, `explicit`; `chat` if audio is declared                          |
 | `openai/gpt-6`                | GPT-6 Luna, 6.1 Terra, 6.2 Sol, 6.3 Astra | At parity        | GPT-6.3 Astra at parity; others not probed                         | `responses`, `explicit`; `chat` if audio is declared, except on GPT-6.3 Astra |
-| `google/gemini-3`, `gemini-4` | 3.1 Flash Lite, 3.8 Flash, 4 Hydrogen     | At parity, noisy | **Not at parity**: Chat takes AAC and FLAC, Responses refuses them | `responses`; `chat` if audio is declared                                      |
+| `google/gemini-3`, `gemini-4` | 3.1 Flash Lite, 3.8 Flash, 4 Hydrogen     | At parity, noisy | **Not at parity**: Chat takes AAC and FLAC, Responses refuses them | `responses`; `chat` if audio is declared, and for 3.1 Flash Lite              |
 | Any other family              | None                                      | Not probed       | Not probed                                                         | `chat`                                                                        |
+
+**Two models are exceptions and default to `chat`:** Claude Sonnet 5.6 and
+Gemini 3.1 Flash Lite. A family gets `responses` only for what this evidence
+established, and their Tenant Cache Salt was not (see that section). They may
+move once a repeat of the `salt` group shows it.
 
 In-history exposure (`additional_tools`, #1487) **failed** on this route.
 `IN_HISTORY_EXPOSURE_ROUTES` stays empty.
@@ -83,6 +88,8 @@ nothing, on GPT-6 Luna, GPT-6.1 Terra, GPT-6.2 Sol, GPT-6.3 Astra, GPT-5.6
 Luna, Claude Haiku 4.5 and 5.5, Gemini 3.8 Flash and 4 Hydrogen. Not
 established for Claude Sonnet 5.6, whose calls in this arm were refused (see
 below), nor for Gemini 3.1 Flash Lite, where the repeated body read nothing.
+New definitions of these two keep `chat`: `RESPONSES_FAMILIES` in
+`crates/aidash-domain/src/model.rs` lists them before their families.
 
 ## Tool loop, streaming, reasoning and structured output
 
@@ -111,7 +118,8 @@ to OpenRouter in a user message right after the tool result, on both APIs
 the Broker refuses, so they say nothing about a Run. `probe.py` now sends the
 adapter's shape, but that group **has not been run again**. Until it is, the
 evidence for tool media is the user-message rows here and in the table below,
-and the tests that check the shape without a provider.
+and the tests that check the shape without a provider. The audio default of GPT-6.3
+Astra rests on its user-message rows, which were measured in the right place.
 
 For the record, the calls as they were made: a PNG inside the tool result was
 read correctly by all 11 models over both APIs, and GPT-6.3 Astra heard WAV,
@@ -214,9 +222,12 @@ no cost. Its rows above come from the calls it accepted.
 - Claude Opus and Fable, GPT-5.6 Sol and Terra, and Gemini models other than
   the three called. They take their family's default without a call of their
   own.
+- The Tenant Cache Salt of Claude Sonnet 5.6 and Gemini 3.1 Flash Lite. They
+  default to `chat`.
 - Audio on GPT-5.6 and GPT-6 models other than Astra. They stay on `chat` when
   they declare audio.
-- Media that a tool returned, in the place where Aidash sends it. See "Images
+- Media that a tool returned, in the place where Aidash sends it: it was **not
+  measured again** after `probe.py` was corrected, for any model. See "Images
   and audio".
 - Routes without zero data retention.
 - A Run through a deployed server and worker. The local end-to-end tests cover
@@ -235,8 +246,11 @@ python3 -I docs/operations/evidence/2026-12-22-openrouter-responses-probes/probe
 (cd enterprise && cargo test -p aidash-broker --lib cloud::live -- --ignored --nocapture)
 ```
 
-`OPENROUTER_API_KEY` must be set. A `probe.py` run starts no new call once 1
-credit was billed, or the credits in `PROBE_CEILING`. It is a stop threshold and
-not a hard limit: up to 20 calls run at a time, and those already sent are
-billed on top. The output holds token counts, tool names and
+`OPENROUTER_API_KEY` must be set. A `probe.py` run starts no new call once the
+costs it has read add up to 1 credit, or to `PROBE_CEILING`. It is a stop
+threshold on that sum and not a limit on what OpenRouter bills. The real cost
+can be higher in two ways: up to 20 calls run at a time, and those already sent
+are billed on top; and a call whose reply is lost, by a timeout for example, or
+arrives without `usage.cost`, counts as zero although it may be billed. Set a
+credit limit on the API key for a hard stop. The output holds token counts, tool names and
 verdicts, never prompts or the key.

@@ -774,16 +774,22 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 /// `/chat/completions`. Naming the API of a probed family changes neither.
 #[rstest::rstest]
 #[case::promoted(
-	"anthropic/claude-sonnet-5.6",
+	"anthropic/claude-haiku-5.5",
 	None,
 	"/v1/responses",
 	"prompt_cache_breakpoint"
 )]
 #[case::named(
-	"anthropic/claude-sonnet-5.6",
+	"anthropic/claude-haiku-5.5",
 	Some("responses"),
 	"/v1/responses",
 	"prompt_cache_breakpoint"
+)]
+#[case::parity_not_established(
+	"anthropic/claude-sonnet-5.6",
+	None,
+	"/v1/chat/completions",
+	"cache_control"
 )]
 #[case::not_promoted("deepseek/deepseek-v4", None, "/v1/chat/completions", "messages")]
 #[tokio::test]

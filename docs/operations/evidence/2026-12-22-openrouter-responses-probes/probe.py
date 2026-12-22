@@ -41,9 +41,9 @@ import urllib.error
 import urllib.request
 
 BASE = "https://openrouter.ai/api/v1"
-# No call starts once this much was billed. It is not a hard limit: a call's cost
-# is known only from its reply, so up to WORKERS calls already sent are billed
-# on top.
+# No call starts once the `usage.cost` of the replies read so far adds up to this.
+# It is not a limit on what is billed: up to WORKERS calls already sent come on
+# top, and a call whose reply is lost or names no cost counts as zero.
 SPEND_CEILING = float(os.environ.get("PROBE_CEILING", "1.0"))
 WORKERS = 20
 PEOPLE = "Ada Bruno Clara Diego Elena Farid Greta Hiro Ines Jonas Kavya Leo Mara Nils Olga Pavel".split()
