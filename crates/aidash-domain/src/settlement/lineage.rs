@@ -1,6 +1,6 @@
 //! Generation-time Deliverable identity, post-settlement bindings, acyclic
 //! consumption/derivation lineage, and two-stage low-noise Taint propagation
-//! (ADR 0238, #1510).
+//! (ADR 0253, #1510).
 
 use super::{
 	pilot::ConsumerReceipt,
@@ -79,16 +79,44 @@ pub enum DeliverableKind {
 /// let _ = ProducedDeliverable { id: todo!(), ..todo!() };
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ProducedDeliverableWire")]
 pub struct ProducedDeliverable {
 	id: DeliverableId,
 	producer_attempt: AttemptId,
 	producer_task: String,
 	kind: DeliverableKind,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	digest: Option<Sha256Digest>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	bytes: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProducedDeliverableWire {
+	id: DeliverableId,
+	producer_attempt: AttemptId,
+	producer_task: String,
+	kind: DeliverableKind,
+	#[serde(default)]
+	digest: Option<Sha256Digest>,
+	#[serde(default)]
+	bytes: Option<u64>,
+}
+
+impl TryFrom<ProducedDeliverableWire> for ProducedDeliverable {
+	type Error = Error;
+
+	fn try_from(wire: ProducedDeliverableWire) -> Result<Self> {
+		Self::new(
+			wire.id,
+			wire.producer_attempt,
+			wire.producer_task,
+			wire.kind,
+			wire.digest,
+			wire.bytes,
+		)
+	}
 }
 
 impl ProducedDeliverable {
@@ -179,7 +207,7 @@ pub enum DeliverableBinding {
 		delivery_version: u64,
 	},
 	ConsumerVerified {
-		receipt: ConsumerReceipt,
+		receipt: Box<ConsumerReceipt>,
 	},
 	OutsideVersion {
 		deliverable_id: DeliverableId,
@@ -292,9 +320,11 @@ pub struct TaintEvent {
 	pub recorded_at: DateTime<Utc>,
 }
 
-/// Committed immutable taint record in the lineage graph.
+/// Committed immutable taint record in the lineage graph. A stored record whose
+/// `taint_id` does not follow from its event and Deliverable fails to load,
+/// because waivers are matched by that ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "TaintRecordWire")]
 pub struct TaintRecord {
 	pub taint_id: TaintId,
 	pub source_event_id: Uuid,
@@ -302,6 +332,37 @@ pub struct TaintRecord {
 	pub trigger: TaintTrigger,
 	pub reason: NonEmptyReason,
 	pub recorded_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TaintRecordWire {
+	taint_id: TaintId,
+	source_event_id: Uuid,
+	deliverable_id: DeliverableId,
+	trigger: TaintTrigger,
+	reason: NonEmptyReason,
+	recorded_at: DateTime<Utc>,
+}
+
+impl TryFrom<TaintRecordWire> for TaintRecord {
+	type Error = Error;
+
+	fn try_from(wire: TaintRecordWire) -> Result<Self> {
+		if wire.taint_id != TaintId::from_source_event(wire.source_event_id, wire.deliverable_id) {
+			return Err(Error::Invalid(
+				"Taint ID does not follow from its source event and Deliverable".into(),
+			));
+		}
+		Ok(Self {
+			taint_id: wire.taint_id,
+			source_event_id: wire.source_event_id,
+			deliverable_id: wire.deliverable_id,
+			trigger: wire.trigger,
+			reason: wire.reason,
+			recorded_at: wire.recorded_at,
+		})
+	}
 }
 
 #[derive(
@@ -324,12 +385,14 @@ pub enum WaiverOperation {
 	CompleteParent,
 }
 
-/// Scoped Conductor waiver bound to one taint source event, target, operation,
-/// and pinned input DeliverableId.
+/// Scoped Conductor waiver bound to one taint, target, operation and pinned
+/// input. One source event can taint several Deliverables, so the waiver names
+/// the [`TaintId`] of the one it accepts and never the event. The ID follows
+/// from the event and the Deliverable, so a redelivered event stays waived.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaintWaiver {
-	pub taint_source_event_id: Uuid,
+	pub taint_id: TaintId,
 	pub target: TaintTarget,
 	pub operation: WaiverOperation,
 	pub pinned_input: DeliverableId,
@@ -500,7 +563,8 @@ impl LineageGraph {
 	}
 
 	/// Apply Conductor `Replace`. An ordinary plan-improvement `Replace` passes
-	/// an empty `invalidate_deliverables` slice and creates zero taints.
+	/// an empty `invalidate_deliverables` slice and creates zero taints. An
+	/// unknown target refuses the whole call and leaves the graph unchanged.
 	pub fn apply_replace(
 		&mut self,
 		replaced_task_id: &str,
@@ -509,6 +573,16 @@ impl LineageGraph {
 		reason: NonEmptyReason,
 		recorded_at: DateTime<Utc>,
 	) -> Result<Vec<TaintRecord>> {
+		// The graph is append-only, so a target refused halfway could not be
+		// undone. Check every target before the first taint.
+		if invalidate_deliverables
+			.iter()
+			.any(|id| !self.produced.contains_key(id))
+		{
+			return Err(Error::Invalid(
+				"Replace invalidates an unknown DeliverableId".into(),
+			));
+		}
 		let mut created = Vec::with_capacity(invalidate_deliverables.len());
 		for &deliverable_id in invalidate_deliverables {
 			let record = self.record_taint(TaintEvent {
@@ -625,6 +699,19 @@ impl LineageGraph {
 				"TaintWaiver references an unknown pinned DeliverableId".into(),
 			));
 		}
+		let Some(taint) = self.taints.get(&waiver.taint_id) else {
+			return Err(Error::Invalid(
+				"TaintWaiver references an unknown TaintId".into(),
+			));
+		};
+		if !self
+			.upstream_closure(waiver.pinned_input)
+			.contains(&taint.deliverable_id)
+		{
+			return Err(Error::Invalid(
+				"TaintWaiver names a taint that does not reach its pinned input".into(),
+			));
+		}
 		if waiver.waived_by.trim().is_empty() {
 			return Err(Error::Invalid(
 				"TaintWaiver waived_by must not be empty".into(),
@@ -635,7 +722,7 @@ impl LineageGraph {
 
 	/// Compute transitive upstream taint closure for `pinned_inputs`, excluding
 	/// only those taints explicitly covered by a bound [`TaintWaiver`] matching
-	/// `(source_event_id, target, operation, pinned_input)`.
+	/// `(taint_id, target, operation, pinned_input)`.
 	pub fn evaluate_taint(
 		&self,
 		target: &TaintTarget,
@@ -648,7 +735,7 @@ impl LineageGraph {
 			for record in self.taints.values() {
 				if ancestors.contains(&record.deliverable_id) {
 					let is_waived = self.waivers.iter().any(|waiver| {
-						waiver.taint_source_event_id == record.source_event_id
+						waiver.taint_id == record.taint_id
 							&& &waiver.target == target
 							&& waiver.operation == operation
 							&& waiver.pinned_input == pinned

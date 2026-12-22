@@ -1174,7 +1174,7 @@ A downstream Task's typed report that a specific upstream Deliverable it consume
 _Avoid_: Deliverable Taint, prose complaint
 
 **Taint Waiver** (#2075, #1510):
-The Conductor's explicit, reason-bearing decision bound to a specific taint source event, target, operation kind and input version to accept a Deliverable Taint without re-running the target. Once recorded, that bound taint does not re-block the waived target while leaving other taint events visible.
+The Conductor's explicit, reason-bearing decision bound to one specific Deliverable Taint, target, operation kind and input version to accept a Deliverable Taint without re-running the target. Once recorded, that bound taint does not re-block the waived target while leaving every other taint visible, including one raised by the same event.
 _Avoid_: silent ignore, override (unqualified)
 
 **Schedule**:
@@ -1280,7 +1280,7 @@ A shell command whose newest matching execution must succeed for the Goal to be 
 _Avoid_: command example, suggested command
 
 **Task Settlement** (#2075):
-The immutable terminal record committed once with the terminal transition of each Run attempt, Work Queue Item attempt, or pre-start Task/Item termination, whether or not the model produced prose. Identified by an immutable attempt ID with a subject-coupled terminal disposition, it records any Boundary Failure and failure-time retry classification, produced Deliverable identities and digests settled at that moment, Home-reconciled abandoned Unassigned Tasks, and recovered unrecorded external calls; post-settlement stages (Fold, Drive publication, delivery and consumer verification) attach as subsequent bindings to the same Deliverable identity.
+The immutable terminal record committed once with the terminal transition of each Run attempt, Work Queue Item attempt, or pre-start Task/Item termination, whether or not the model produced prose. Identified by an immutable attempt ID with a subject-coupled terminal disposition, it records any Boundary Failure and failure-time retry classification, produced Deliverable identities and digests settled at that moment, Home-reconciled abandoned Unassigned Tasks, and recovered unrecorded external calls; post-settlement stages (Fold, Drive publication, delivery and consumer verification) attach as subsequent bindings to the same Deliverable identity. An outcome a Goal judge decided names the adopted verdict. Erasure redacts its reasons and titles while IDs, outcome kind and times stay.
 _Avoid_: SettlementEnvelope (implementation type), LeasedSettlement (the leased work-queue judgment handoff protocol), Completion Message
 
 **Boundary Failure** (#2075, #1736, ADR 0196):
@@ -1424,11 +1424,11 @@ The start of one eligible Work Queue Item, including delivery to all its entries
 _Avoid_: Work Queue Wave, concurrency limit
 
 **Pilot Gate** (#2075, #1849):
-A Work Queue dispatch safeguard integrated into queue admission alongside Breaker Hold and WaitResolver that holds bulk expansion above a size threshold until at least one pilot sample has a Consumer Receipt verified from its individual Work Queue Delivery under the intended consumer's authority, without waiting for a wave manifest or occupying an item execution slot while verification runs. Pilot completion or failure wakes the Conductor explicitly, finite repair transitions into an intervention, small-wave splits cannot bypass the threshold permanently, and the Conductor may waive the gate with an explicit recorded reason.
+A Work Queue safeguard that holds bulk items above a size threshold until one sample item has a Consumer Receipt. It amends ADR 0244, which only recommended a trial. The threshold counts every item the queue ever accepted, so small waves do not get around it. A sample that ends without proof is replaced by the next pending item; after a fixed number of such losses, or when results stay unverifiable past a fixed deadline, the gate waits for an operator, who retries, waives it with a recorded reason, or closes the queue. A Breaker Hold comes before it.
 _Avoid_: Breaker Hold (stops after consecutive failures), Send Hold
 
 **Consumer Receipt** (#2075, #1849):
-A post-settlement verification record proving that an intended consuming role (or verifier acting under that consumer's authority) read a settled Deliverable and matched its content digest for a specific producer, consumer, tool set, destination and configuration generation, distinct from the producer's own claim of saving output and from transient unverifiability.
+A record proving that the intended consuming role (or a verifier acting under that role's authority) read one delivered result and matched its content digest. It counts only for the exact queue, item, attempt, delivery version, producer, consumer, tool set, destination and configuration it names, and is distinct from the producer's own claim of saving output and from transient unverifiability.
 _Avoid_: Ask Evidence, Recipient Decision (an optional acceptance judgment after delivery)
 
 **Work Queue readmission** (ADR 0215):

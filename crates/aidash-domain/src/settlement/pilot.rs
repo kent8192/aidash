@@ -1,162 +1,44 @@
-//! Deadlock-free Pilot Gate, consumer-authority verification receipts, and
-//! unified Work Queue admission decisions (ADR 0238, #1846, #1849).
+//! Pilot Gate of a Work Queue: bulk dispatch above a threshold waits until one
+//! sample was read by its intended consumer (ADR 0253 Section 4, #1846, #1849).
+//!
+//! [`PilotGate`] is a pure state machine over journaled events. The queue owns
+//! its items, slots and Breaker Hold; it tells the gate what happened together
+//! with the items that could start now, and the gate answers with events:
+//!
+//! 1. [`PilotGate::decide`] checks one [`PilotGateInput`] and returns the events
+//!    to journal. It changes nothing.
+//! 2. [`PilotGate::apply`] is the only way the state changes, so a replay of the
+//!    journal reaches the state the queue had.
+//! 3. [`PilotGate::admission`] evaluates one item for every dispatch path.
+//!
+//! The gate cannot stop by itself. Whenever an item waits for the pilot there is
+//! a live sample, or an Intervention somebody owns: a sample that ends without
+//! proof is replaced by the next waiting item in the same decision, whether or
+//! not the queue counts its failure as final yet.
+
+mod admission;
+#[cfg(test)]
+mod proptests;
+mod receipt;
+
+pub use admission::{
+	ActiveGateInput, DispatchRole, PilotClearance, PilotClearanceBasis, QueueAdmissionDecision,
+	QueueAdmissionInput, QueueConditions, evaluate_queue_admission,
+};
+pub use receipt::{
+	ConsumerReceipt, PilotBinding, PilotDelivery, PilotEndpoints, PilotRoute, QueueId,
+	VerificationAuthority,
+};
 
 use super::{
 	lineage::DeliverableId,
-	record::{NonEmptyReason, Sha256Digest},
+	record::{AttemptId, NonEmptyReason, Sha256Digest},
 };
 use crate::{Error, Result};
 use chrono::{DateTime, Duration, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-
-/// Authority under which a [`ConsumerReceipt`] verified readability.
-///
-/// Host-admin BlobStore access is intentionally unrepresentable here:
-///
-/// ```compile_fail
-/// use aidash_domain::settlement::VerificationAuthority;
-/// let _ = VerificationAuthority::HostAdmin;
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum VerificationAuthority {
-	IntendedConsumerRole { role: String },
-	ConsumerDelegatedVerifier { consumer_role: String },
-}
-
-/// Post-settlement proof that an intended consumer read a Deliverable and
-/// matched its SHA-256 digest under consumer authority.
-///
-/// Cannot be constructed directly without validation:
-///
-/// ```compile_fail
-/// use aidash_domain::settlement::ConsumerReceipt;
-/// let _ = ConsumerReceipt { deliverable_id: todo!(), ..todo!() };
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ConsumerReceipt {
-	deliverable_id: DeliverableId,
-	producer: String,
-	consumer: String,
-	tools_fingerprint: String,
-	destination: String,
-	config_generation: u64,
-	verified_digest: Sha256Digest,
-	authority: VerificationAuthority,
-	verified_at: DateTime<Utc>,
-}
-
-impl ConsumerReceipt {
-	#[allow(clippy::too_many_arguments)]
-	pub fn new(
-		deliverable_id: DeliverableId,
-		producer: impl Into<String>,
-		consumer: impl Into<String>,
-		tools_fingerprint: impl Into<String>,
-		destination: impl Into<String>,
-		config_generation: u64,
-		verified_digest: Sha256Digest,
-		authority: VerificationAuthority,
-		verified_at: DateTime<Utc>,
-	) -> Result<Self> {
-		let producer = producer.into();
-		let consumer = consumer.into();
-		let tools_fingerprint = tools_fingerprint.into();
-		let destination = destination.into();
-		if [
-			producer.as_str(),
-			consumer.as_str(),
-			tools_fingerprint.as_str(),
-			destination.as_str(),
-		]
-		.iter()
-		.any(|field| field.trim().is_empty())
-		{
-			return Err(Error::Invalid(
-				"ConsumerReceipt requires non-empty producer, consumer, tools_fingerprint, and destination"
-					.into(),
-			));
-		}
-		match &authority {
-			VerificationAuthority::IntendedConsumerRole { role }
-			| VerificationAuthority::ConsumerDelegatedVerifier {
-				consumer_role: role,
-			} if role.trim().is_empty() => {
-				return Err(Error::Invalid(
-					"ConsumerReceipt authority role must not be empty".into(),
-				));
-			}
-			_ => {}
-		}
-		Ok(Self {
-			deliverable_id,
-			producer,
-			consumer,
-			tools_fingerprint,
-			destination,
-			config_generation,
-			verified_digest,
-			authority,
-			verified_at,
-		})
-	}
-
-	pub fn deliverable_id(&self) -> DeliverableId {
-		self.deliverable_id
-	}
-
-	pub fn producer(&self) -> &str {
-		&self.producer
-	}
-
-	pub fn consumer(&self) -> &str {
-		&self.consumer
-	}
-
-	pub fn tools_fingerprint(&self) -> &str {
-		&self.tools_fingerprint
-	}
-
-	pub fn destination(&self) -> &str {
-		&self.destination
-	}
-
-	pub fn config_generation(&self) -> u64 {
-		self.config_generation
-	}
-
-	pub fn verified_digest(&self) -> &Sha256Digest {
-		&self.verified_digest
-	}
-
-	pub fn authority(&self) -> &VerificationAuthority {
-		&self.authority
-	}
-
-	pub fn verified_at(&self) -> DateTime<Utc> {
-		self.verified_at
-	}
-
-	/// Check whether this receipt matches the live queue binding. Any change
-	/// to producer, consumer, tools, destination, or config_generation requires
-	/// fresh verification.
-	pub fn matches_binding(
-		&self,
-		producer: &str,
-		consumer: &str,
-		tools_fingerprint: &str,
-		destination: &str,
-		config_generation: u64,
-	) -> bool {
-		self.producer == producer
-			&& self.consumer == consumer
-			&& self.tools_fingerprint == tools_fingerprint
-			&& self.destination == destination
-			&& self.config_generation == config_generation
-	}
-}
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -165,23 +47,27 @@ pub enum UnverifiableReason {
 	SilentNode,
 	PublicationPending,
 	TemporaryStorageUnavailable,
+	/// The worker reading the sample was lost before it reported.
+	VerifierLost,
 }
 
-/// Latest verification status for a queue's Pilot Gate.
+/// Current verification status of a queue's Pilot Gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PilotVerificationOutcome {
 	PendingPilot,
 	Verified {
-		receipt: ConsumerReceipt,
+		receipt: Box<ConsumerReceipt>,
 	},
+	/// `attempts` samples ended without proof and the next one is under way.
 	RepairableFailure {
 		attempts: u32,
 		reason: NonEmptyReason,
 	},
+	/// The deadline is fixed by the first unverifiable check and does not move.
 	Unverifiable {
-		attempts: u32,
 		first_observed_at: DateTime<Utc>,
+		deadline_at: DateTime<Utc>,
 		reason: UnverifiableReason,
 	},
 	ExplicitWaiver {
@@ -189,27 +75,21 @@ pub enum PilotVerificationOutcome {
 		waived_by: String,
 		reason: NonEmptyReason,
 	},
+	InterventionRequired {
+		reason: PilotInterventionReason,
+	},
 }
 
+/// Journaled with the activation and with every change, so a later change of
+/// the defaults never changes how an old journal replays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum DispatchRole {
-	/// A pilot sample item that must always proceed past Pilot Gate.
-	PilotSample,
-	/// Consumer work needed to verify a pilot delivery; must never be blocked by Pilot Gate.
-	PilotVerifierConsumer,
-	/// Ordinary bulk item gated until pilot verification clears above threshold.
-	BulkItem,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PilotGateConfig {
 	/// Cumulative item count above which bulk dispatch requires pilot verification.
 	pub bulk_threshold: u32,
-	/// Maximum bounded repair attempts before escalating to an explicit Intervention.
+	/// Samples that may end without proof before an explicit Intervention.
 	pub max_repair_attempts: u32,
-	/// Maximum seconds an Unverifiable check may wait before escalating to an Intervention.
+	/// Seconds after the first unverifiable check until an Intervention.
 	pub unverifiable_deadline_secs: i64,
 }
 
@@ -223,39 +103,18 @@ impl Default for PilotGateConfig {
 	}
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueueAdmissionInput {
-	pub breaker_held: bool,
-	pub config: PilotGateConfig,
-	/// Cumulative items submitted to this queue across waves (prevents small-wave bypass).
-	pub cumulative_submitted_items: u32,
-	pub producer: String,
-	pub consumer: String,
-	pub tools_fingerprint: String,
-	pub destination: String,
-	pub config_generation: u64,
-	pub verification: PilotVerificationOutcome,
-	pub role: DispatchRole,
-}
+impl PilotGateConfig {
+	/// Without one allowed attempt or a deadline ahead, a retry would end in the
+	/// same Intervention at once.
+	fn is_valid(self) -> bool {
+		self.max_repair_attempts > 0 && self.unverifiable_deadline_secs > 0
+	}
 
-/// Live clearance returned by [`evaluate_queue_admission`] for bulk dispatch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PilotClearance {
-	/// Item is a pilot sample or its verifying consumer (prevents wave-manifest deadlock).
-	PilotPath,
-	/// Non-persisted per-evaluation allowance while cumulative submissions remain at or below threshold.
-	WithinCumulativeThreshold {
-		cumulative_submitted_items: u32,
-		threshold: u32,
-	},
-	/// Verified against the current `(producer, consumer, tools, destination, config_generation)`.
-	Verified(ConsumerReceipt),
-	/// Explicitly waived for the current `config_generation` with a recorded reason.
-	Waived {
-		config_generation: u64,
-		waived_by: String,
-		reason: NonEmptyReason,
-	},
+	fn deadline_from(self, first_observed_at: DateTime<Utc>) -> DateTime<Utc> {
+		Duration::try_seconds(self.unverifiable_deadline_secs)
+			.and_then(|wait| first_observed_at.checked_add_signed(wait))
+			.unwrap_or(DateTime::<Utc>::MAX_UTC)
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -265,118 +124,1098 @@ pub enum PilotInterventionReason {
 	UnverifiableDeadlineExceeded,
 }
 
-/// Single authoritative Work Queue admission result unifying Breaker Hold,
-/// Pilot Gate, and WaitResolver escalation.
+/// What an operator may do about the gate. All three end an Intervention.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "exit", rename_all = "snake_case")]
+pub enum PilotExit {
+	/// Start over with a fresh sample, repair budget and deadline. The queue
+	/// first reopens its failures that are not final.
+	Retry,
+	/// Accept bulk dispatch without proof for this configuration.
+	Waive { reason: NonEmptyReason },
+	/// End the queue. A person's decision, as for a Breaker Hold.
+	Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateOperatorKind {
+	Conductor,
+	Person,
+	/// Any other Agent of the team. It never decides about the gate.
+	Participant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateOperator {
+	pub kind: GateOperatorKind,
+	pub subject: String,
+	/// Read again inside the transaction that records the decision.
+	pub authority_current: bool,
+}
+
+impl GateOperator {
+	fn may(&self, exit: &PilotExit) -> bool {
+		self.authority_current
+			&& !self.subject.trim().is_empty()
+			&& match self.kind {
+				GateOperatorKind::Person => true,
+				GateOperatorKind::Conductor => !matches!(exit, PilotExit::Close),
+				GateOperatorKind::Participant => false,
+			}
+	}
+}
+
+/// A started verification. The worker reads outside the transaction and hands
+/// it back unchanged, so a result for anything but the current state is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PilotCheck {
+	/// Only ever increases, also across configuration generations.
+	pub sequence: u64,
+	pub route: PilotRoute,
+	pub item_id: String,
+	pub attempt_id: AttemptId,
+	/// `None` when the sample ended and no delivered result is known.
+	pub delivery: Option<PilotDelivery>,
+}
+
+/// What the reader observed. The gate decides what it means.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "finding", rename_all = "snake_case")]
+pub enum CheckFinding {
+	Read {
+		observed: Sha256Digest,
+		authority: VerificationAuthority,
+	},
+	/// The expected result is confirmed absent.
+	Missing { reason: NonEmptyReason },
+	/// Nothing is known yet. Never creates Deliverable Taint.
+	Unverifiable { reason: UnverifiableReason },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "end", rename_all = "snake_case")]
+pub enum AttemptEnd {
+	Succeeded,
+	/// Ended for good, even when a Breaker Hold may still retry the item.
+	Failed {
+		reason: NonEmptyReason,
+	},
+	/// Back among the waiting items without a verdict: a transient error, a
+	/// capacity return, or a wait that gave up its slot.
+	Returned,
+}
+
+/// Something that happened, or that somebody asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum QueueAdmissionDecision {
-	Admit(PilotClearance),
-	HeldByBreaker,
-	/// Waiting for pilot completion/verification without occupying an item execution slot.
-	HoldWaitingForPilot {
-		wake_conductor_on_pilot_end: bool,
+pub enum PilotGateInput {
+	WaveAccepted {
+		wave: String,
+		items: u32,
 	},
-	HoldForPilotRepair {
-		attempt: u32,
-		max_attempts: u32,
+	Activate {
+		config: PilotGateConfig,
+		endpoints: PilotEndpoints,
 	},
-	/// Transiently unverifiable: schedules re-evaluation without creating Deliverable Taint.
-	HoldUnverifiable {
+	Reconfigure {
+		expected_generation: u64,
+		config: PilotGateConfig,
+		endpoints: PilotEndpoints,
+	},
+	/// A dispatch, or the readmission of an attempt that had returned.
+	AttemptStarted {
+		item_id: String,
+		attempt_id: AttemptId,
+	},
+	AttemptEnded {
+		item_id: String,
+		attempt_id: AttemptId,
+		end: AttemptEnd,
+	},
+	DeliveryRecorded(PilotDelivery),
+	DeliverableTainted(DeliverableId),
+	/// The queue reopened failed items after a Breaker Hold.
+	AttemptsReopened,
+	ConsumerAuthorityRevoked,
+	/// Name the one queue item whose work reads the current sample.
+	DesignateVerifier {
+		item_id: String,
+	},
+	StartCheck,
+	ConcludeCheck {
+		check: Box<PilotCheck>,
+		finding: CheckFinding,
+	},
+	Operator {
+		/// The [`PilotGate::epoch`] the operator saw.
+		epoch: u64,
+		operator: GateOperator,
+		exit: PilotExit,
+	},
+	/// The waiting items changed for another reason, or a timer fired.
+	QueueChanged,
+	QueueClosed,
+}
+
+/// Journaled facts. Replaying them never evaluates a rule again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PilotGateEvent {
+	WaveAccepted {
+		wave: String,
+		items: u32,
+	},
+	/// Everything before this event replays without a gate.
+	PilotGateActivated {
+		config: PilotGateConfig,
+		endpoints: PilotEndpoints,
+	},
+	Reconfigured {
+		config: PilotGateConfig,
+		endpoints: PilotEndpoints,
+	},
+	SampleDesignated {
+		item_id: String,
+	},
+	SampleReleased,
+	VerifierDesignated {
+		item_id: String,
+	},
+	SampleStarted {
+		attempt_id: AttemptId,
+	},
+	SampleReturned,
+	SampleSucceeded,
+	/// The sample ended without proof: its attempt failed, its result is
+	/// missing, or the consumer read other bytes. Uses one repair attempt.
+	SampleFailed {
+		reason: NonEmptyReason,
+	},
+	SampleDelivered(PilotDelivery),
+	DeliverableTainted(DeliverableId),
+	ConsumerAuthorityRevoked,
+	CheckStarted(PilotCheck),
+	CheckConcluded {
+		check: PilotCheck,
+		finding: CheckFinding,
+	},
+	ClearanceGranted(ConsumerReceipt),
+	SampleUnverifiable {
 		reason: UnverifiableReason,
-		deadline_at: DateTime<Utc>,
+		window: UnverifiableWindow,
 	},
-	/// Bounded repair or unverifiable deadline exhausted: escalate into WaitResolver Intervention.
-	RequireIntervention {
+	InterventionRaised {
 		reason: PilotInterventionReason,
+	},
+	WaiverGranted {
+		waived_by: String,
+		reason: NonEmptyReason,
+	},
+	WaiverEnded,
+	RetryGranted,
+	QueueClosed,
+}
+
+impl PilotGateEvent {
+	/// The end of a pilot always reaches the Conductor, although ordinary items
+	/// complete silently (ADR 0215).
+	pub fn wakes_conductor(&self) -> bool {
+		matches!(
+			self,
+			Self::ClearanceGranted(_) | Self::SampleFailed { .. } | Self::InterventionRaised { .. }
+		)
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnverifiableWindow {
+	pub first_observed_at: DateTime<Utc>,
+	pub deadline_at: DateTime<Utc>,
+}
+
+/// Why the gate refused an input. A refusal has no effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GateRefusal {
+	#[error("the Pilot Gate of this Work Queue is not activated")]
+	NotActivated,
+	#[error("the Pilot Gate of this Work Queue is already activated")]
+	AlreadyActivated,
+	#[error("the Work Queue is closed")]
+	Closed,
+	#[error("the request refers to a state that has passed")]
+	Stale,
+	#[error("the same request was already recorded with other content")]
+	Conflict,
+	#[error("the caller may not decide this")]
+	Unauthorized,
+	#[error("no pilot sample is ready for verification")]
+	CheckNotReady,
+	#[error("the Pilot Gate has no open Intervention")]
+	NoIntervention,
+	#[error("the item cannot verify the current pilot sample")]
+	VerifierRefused,
+	#[error("the Pilot Gate configuration or finding is invalid")]
+	Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PilotSample {
+	item_id: String,
+	/// One verifier item per sample, so naming verifiers is no way past the gate.
+	verifier: Option<String>,
+	phase: SamplePhase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SamplePhase {
+	Waiting,
+	Running {
+		attempt_id: AttemptId,
+	},
+	Finished {
+		attempt_id: AttemptId,
+		delivery: Option<PilotDelivery>,
 	},
 }
 
-/// Pure single-source admission evaluation shared by dispatch, readmission,
-/// Breaker resume, cross-queue Pass, and WaitResolver derivation.
-pub fn evaluate_queue_admission(
-	input: &QueueAdmissionInput,
-	now: DateTime<Utc>,
-) -> QueueAdmissionDecision {
-	if input.breaker_held {
-		return QueueAdmissionDecision::HeldByBreaker;
-	}
-	match input.role {
-		DispatchRole::PilotSample | DispatchRole::PilotVerifierConsumer => {
-			return QueueAdmissionDecision::Admit(PilotClearance::PilotPath);
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Standing {
+	Verified(Box<ConsumerReceipt>),
+	Waived {
+		waived_by: String,
+		reason: NonEmptyReason,
+	},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActiveGate {
+	config: PilotGateConfig,
+	endpoints: PilotEndpoints,
+	config_generation: u64,
+	/// Raised whenever a clearance ends or an operator decides, so a repeated
+	/// old decision cannot act on what came after it.
+	epoch: u64,
+	sample: Option<PilotSample>,
+	check_sequence: u64,
+	pending_check: Option<PilotCheck>,
+	last_conclusion: Option<(PilotCheck, CheckFinding)>,
+	/// The finished sample could not be verified yet and is checked again.
+	recheck: Option<UnverifiableReason>,
+	/// Independent of the Breaker's count and of the latest finding.
+	repair_attempts_used: u32,
+	last_failure: Option<NonEmptyReason>,
+	window: Option<UnverifiableWindow>,
+	standing: Option<Standing>,
+	intervention: Option<PilotInterventionReason>,
+	/// A taint may arrive before the delivery it concerns.
+	tainted: BTreeSet<DeliverableId>,
+}
+
+impl ActiveGate {
+	/// The sample's proof, or the check that would give it, no longer describes
+	/// the current state.
+	fn void_proof(&mut self) {
+		self.pending_check = None;
+		self.recheck = None;
+		if matches!(self.standing, Some(Standing::Verified(_))) {
+			self.standing = None;
+			self.epoch += 1;
 		}
-		DispatchRole::BulkItem => {}
 	}
-	if input.cumulative_submitted_items <= input.config.bulk_threshold {
-		return QueueAdmissionDecision::Admit(PilotClearance::WithinCumulativeThreshold {
-			cumulative_submitted_items: input.cumulative_submitted_items,
-			threshold: input.config.bulk_threshold,
-		});
+
+	fn release_sample(&mut self) {
+		self.void_proof();
+		self.sample = None;
 	}
-	match &input.verification {
-		PilotVerificationOutcome::PendingPilot => QueueAdmissionDecision::HoldWaitingForPilot {
-			wake_conductor_on_pilot_end: true,
-		},
-		PilotVerificationOutcome::Verified { receipt } => {
-			if receipt.matches_binding(
-				&input.producer,
-				&input.consumer,
-				&input.tools_fingerprint,
-				&input.destination,
-				input.config_generation,
-			) {
-				QueueAdmissionDecision::Admit(PilotClearance::Verified(receipt.clone()))
-			} else {
-				// Configuration, consumer, tools, or destination changed: require fresh pilot verification.
-				QueueAdmissionDecision::HoldWaitingForPilot {
-					wake_conductor_on_pilot_end: true,
-				}
+
+	/// An operator's decision starts over with a fresh budget and deadline.
+	fn begin_round(&mut self) {
+		self.release_sample();
+		self.standing = None;
+		self.intervention = None;
+		self.repair_attempts_used = 0;
+		self.last_failure = None;
+		self.window = None;
+		self.epoch += 1;
+	}
+
+	fn deadline_passed(&self, now: DateTime<Utc>) -> bool {
+		self.window.is_some_and(|window| now >= window.deadline_at)
+	}
+
+	fn delivery(&self) -> Option<&PilotDelivery> {
+		match &self.sample.as_ref()?.phase {
+			SamplePhase::Finished { delivery, .. } => delivery.as_ref(),
+			SamplePhase::Waiting | SamplePhase::Running { .. } => None,
+		}
+	}
+
+	fn verification(&self) -> PilotVerificationOutcome {
+		if let Some(reason) = self.intervention {
+			return PilotVerificationOutcome::InterventionRequired { reason };
+		}
+		match &self.standing {
+			Some(Standing::Verified(receipt)) => {
+				return PilotVerificationOutcome::Verified {
+					receipt: receipt.clone(),
+				};
 			}
-		}
-		PilotVerificationOutcome::ExplicitWaiver {
-			config_generation,
-			waived_by,
-			reason,
-		} => {
-			if *config_generation == input.config_generation {
-				QueueAdmissionDecision::Admit(PilotClearance::Waived {
-					config_generation: *config_generation,
+			Some(Standing::Waived { waived_by, reason }) => {
+				return PilotVerificationOutcome::ExplicitWaiver {
+					config_generation: self.config_generation,
 					waived_by: waived_by.clone(),
 					reason: reason.clone(),
-				})
-			} else {
-				QueueAdmissionDecision::HoldWaitingForPilot {
-					wake_conductor_on_pilot_end: true,
+				};
+			}
+			None => {}
+		}
+		if let (Some(reason), Some(window)) = (self.recheck, self.window) {
+			return PilotVerificationOutcome::Unverifiable {
+				first_observed_at: window.first_observed_at,
+				deadline_at: window.deadline_at,
+				reason,
+			};
+		}
+		match &self.last_failure {
+			Some(reason) => PilotVerificationOutcome::RepairableFailure {
+				attempts: self.repair_attempts_used,
+				reason: reason.clone(),
+			},
+			None => PilotVerificationOutcome::PendingPilot,
+		}
+	}
+}
+
+/// Durable Pilot Gate of one Work Queue. A new gate is not activated and admits
+/// everything the queue itself admits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PilotGate {
+	queue: QueueId,
+	/// Accepted waves. The cumulative count is their sum, so neither a repeated
+	/// wave nor a retry can change it.
+	waves: BTreeMap<String, u32>,
+	closed: bool,
+	active: Option<ActiveGate>,
+}
+
+impl PilotGate {
+	pub fn new(queue: QueueId) -> Self {
+		Self {
+			queue,
+			waves: BTreeMap::new(),
+			closed: false,
+			active: None,
+		}
+	}
+
+	/// Rebuild a gate from its journal.
+	pub fn replay<'a>(
+		queue: QueueId,
+		events: impl IntoIterator<Item = &'a PilotGateEvent>,
+	) -> Result<Self> {
+		let mut gate = Self::new(queue);
+		for event in events {
+			gate.apply(event)?;
+		}
+		Ok(gate)
+	}
+
+	pub fn queue(&self) -> &QueueId {
+		&self.queue
+	}
+
+	pub fn is_active(&self) -> bool {
+		self.active.is_some()
+	}
+
+	pub fn is_closed(&self) -> bool {
+		self.closed
+	}
+
+	pub fn cumulative_submitted_items(&self) -> u32 {
+		self.waves
+			.values()
+			.fold(0, |total, items| total.saturating_add(*items))
+	}
+
+	/// `None` before activation, like the getters below.
+	pub fn config_generation(&self) -> Option<u64> {
+		self.active.as_ref().map(|active| active.config_generation)
+	}
+
+	pub fn epoch(&self) -> Option<u64> {
+		self.active.as_ref().map(|active| active.epoch)
+	}
+
+	pub fn check_sequence(&self) -> Option<u64> {
+		self.active.as_ref().map(|active| active.check_sequence)
+	}
+
+	pub fn repair_attempts_used(&self) -> Option<u32> {
+		self.active
+			.as_ref()
+			.map(|active| active.repair_attempts_used)
+	}
+
+	pub fn verification(&self) -> Option<PilotVerificationOutcome> {
+		self.active.as_ref().map(ActiveGate::verification)
+	}
+
+	pub fn unverifiable_window(&self) -> Option<UnverifiableWindow> {
+		self.active.as_ref()?.window
+	}
+
+	pub fn pending_check(&self) -> Option<&PilotCheck> {
+		self.active.as_ref()?.pending_check.as_ref()
+	}
+
+	pub fn sample_item(&self) -> Option<&str> {
+		let sample = self.active.as_ref()?.sample.as_ref()?;
+		Some(&sample.item_id)
+	}
+
+	pub fn verifier_item(&self) -> Option<&str> {
+		self.active.as_ref()?.sample.as_ref()?.verifier.as_deref()
+	}
+
+	/// When the host sends one [`PilotGateInput::QueueChanged`] even if nothing
+	/// else happens. A time that has passed needs no second one.
+	pub fn next_deadline(&self) -> Option<DateTime<Utc>> {
+		let active = self.active.as_ref()?;
+		if self.closed || active.intervention.is_some() || active.recheck.is_none() {
+			return None;
+		}
+		active.window.map(|window| window.deadline_at)
+	}
+
+	pub fn role(&self, item_id: &str) -> DispatchRole {
+		if self.sample_item() == Some(item_id) {
+			DispatchRole::PilotSample
+		} else if self.verifier_item() == Some(item_id) {
+			DispatchRole::PilotVerifierConsumer
+		} else {
+			DispatchRole::BulkItem
+		}
+	}
+
+	/// Evaluate one item. Dispatch, readmission, Breaker resume and cross-queue
+	/// Pass all use this.
+	pub fn admission(
+		&self,
+		item_id: &str,
+		conditions: QueueConditions,
+		now: DateTime<Utc>,
+	) -> QueueAdmissionDecision {
+		let verification = self
+			.verification()
+			.unwrap_or(PilotVerificationOutcome::PendingPilot);
+		self.admission_given(&verification, item_id, conditions, now)
+	}
+
+	fn admission_given(
+		&self,
+		verification: &PilotVerificationOutcome,
+		item_id: &str,
+		mut conditions: QueueConditions,
+		now: DateTime<Utc>,
+	) -> QueueAdmissionDecision {
+		conditions.closed |= self.closed;
+		evaluate_queue_admission(
+			&QueueAdmissionInput {
+				queue: &self.queue,
+				item_id,
+				role: self.role(item_id),
+				conditions,
+				cumulative_submitted_items: self.cumulative_submitted_items(),
+				gate: self.active.as_ref().map(|active| ActiveGateInput {
+					config: active.config,
+					endpoints: &active.endpoints,
+					config_generation: active.config_generation,
+					delivery: active.delivery(),
+					verification,
+				}),
+			},
+			now,
+		)
+	}
+
+	/// The first of `waiting` that may start. The scheduler and the journal both
+	/// ask here, so one never picks an item the other refuses.
+	pub fn next_admitted<'w>(
+		&self,
+		waiting: &'w [String],
+		breaker_held: bool,
+		now: DateTime<Utc>,
+	) -> Option<&'w str> {
+		let verification = self
+			.verification()
+			.unwrap_or(PilotVerificationOutcome::PendingPilot);
+		let conditions = QueueConditions {
+			breaker_held,
+			..QueueConditions::default()
+		};
+		waiting
+			.iter()
+			.find(|item| {
+				matches!(
+					self.admission_given(&verification, item, conditions, now),
+					QueueAdmissionDecision::Admit(_)
+				)
+			})
+			.map(String::as_str)
+	}
+
+	/// Decide one input. `waiting` lists the items that wait for nothing of
+	/// their own, such as an unresolved taint, in dispatch order and as they are
+	/// *after* the input. A Breaker Hold does not shorten the list: it stops the
+	/// whole queue and ends without the gate.
+	pub fn decide(
+		&self,
+		input: &PilotGateInput,
+		waiting: &[String],
+		now: DateTime<Utc>,
+	) -> std::result::Result<Vec<PilotGateEvent>, GateRefusal> {
+		if self.closed {
+			return match input {
+				PilotGateInput::QueueClosed => Ok(Vec::new()),
+				_ => Err(GateRefusal::Closed),
+			};
+		}
+		let mut step = Step {
+			gate: self.clone(),
+			events: Vec::new(),
+		};
+		for event in self.direct_events(input, waiting, now)? {
+			step.emit(event);
+		}
+		step.keep_moving(waiting, now);
+		Ok(step.events)
+	}
+
+	/// The events the input itself causes, before the gate looks for the next
+	/// sample.
+	fn direct_events(
+		&self,
+		input: &PilotGateInput,
+		waiting: &[String],
+		now: DateTime<Utc>,
+	) -> std::result::Result<Vec<PilotGateEvent>, GateRefusal> {
+		let active = self.active.as_ref();
+		let sample = active.and_then(|active| active.sample.as_ref());
+		let events = match input {
+			PilotGateInput::WaveAccepted { wave, items } => match self.waves.get(wave) {
+				Some(known) if known == items => vec![],
+				Some(_) => return Err(GateRefusal::Conflict),
+				None => vec![PilotGateEvent::WaveAccepted {
+					wave: wave.clone(),
+					items: *items,
+				}],
+			},
+			PilotGateInput::Activate { config, endpoints } => match active {
+				Some(active) if active.config == *config && active.endpoints == *endpoints => {
+					vec![]
+				}
+				Some(_) => return Err(GateRefusal::AlreadyActivated),
+				None if !config.is_valid() => return Err(GateRefusal::Invalid),
+				None => vec![PilotGateEvent::PilotGateActivated {
+					config: *config,
+					endpoints: endpoints.clone(),
+				}],
+			},
+			PilotGateInput::Reconfigure {
+				expected_generation,
+				config,
+				endpoints,
+			} => {
+				let active = active.ok_or(GateRefusal::NotActivated)?;
+				if active.config_generation != *expected_generation {
+					return Err(GateRefusal::Stale);
+				}
+				if !config.is_valid() {
+					return Err(GateRefusal::Invalid);
+				}
+				if active.config == *config && active.endpoints == *endpoints {
+					vec![]
+				} else {
+					vec![PilotGateEvent::Reconfigured {
+						config: *config,
+						endpoints: endpoints.clone(),
+					}]
 				}
 			}
+			PilotGateInput::AttemptStarted {
+				item_id,
+				attempt_id,
+			} => match sample {
+				Some(sample) if sample.item_id == *item_id => match &sample.phase {
+					SamplePhase::Running {
+						attempt_id: current,
+					}
+					| SamplePhase::Finished {
+						attempt_id: current,
+						..
+					} if current == attempt_id => vec![],
+					_ => vec![PilotGateEvent::SampleStarted {
+						attempt_id: *attempt_id,
+					}],
+				},
+				_ => vec![],
+			},
+			PilotGateInput::AttemptEnded {
+				item_id,
+				attempt_id,
+				end,
+			} => match sample {
+				Some(sample) if sample.item_id == *item_id => {
+					if sample.phase
+						!= (SamplePhase::Running {
+							attempt_id: *attempt_id,
+						}) {
+						return Err(GateRefusal::Stale);
+					}
+					vec![match end {
+						AttemptEnd::Succeeded => PilotGateEvent::SampleSucceeded,
+						AttemptEnd::Failed { reason } => PilotGateEvent::SampleFailed {
+							reason: reason.clone(),
+						},
+						AttemptEnd::Returned => PilotGateEvent::SampleReturned,
+					}]
+				}
+				_ => vec![],
+			},
+			PilotGateInput::DeliveryRecorded(delivery) => {
+				Self::delivery_events(active, sample, delivery)?
+			}
+			PilotGateInput::DeliverableTainted(id) => match active {
+				Some(active) if !active.tainted.contains(id) => {
+					vec![PilotGateEvent::DeliverableTainted(*id)]
+				}
+				_ => vec![],
+			},
+			PilotGateInput::AttemptsReopened => {
+				let mut events = Vec::new();
+				if active
+					.is_some_and(|active| matches!(active.standing, Some(Standing::Waived { .. })))
+				{
+					events.push(PilotGateEvent::WaiverEnded);
+				}
+				// Reopened items run first, so a sample that has not started
+				// gives way to them.
+				if sample.is_some_and(|sample| sample.phase == SamplePhase::Waiting) {
+					events.push(PilotGateEvent::SampleReleased);
+				}
+				events
+			}
+			PilotGateInput::ConsumerAuthorityRevoked => match active {
+				Some(_) => vec![PilotGateEvent::ConsumerAuthorityRevoked],
+				None => vec![],
+			},
+			PilotGateInput::DesignateVerifier { item_id } => {
+				let sample = sample.ok_or(GateRefusal::VerifierRefused)?;
+				match &sample.verifier {
+					Some(verifier) if verifier == item_id => vec![],
+					Some(_) => return Err(GateRefusal::VerifierRefused),
+					None if sample.item_id == *item_id || !waiting.contains(item_id) => {
+						return Err(GateRefusal::VerifierRefused);
+					}
+					None => vec![PilotGateEvent::VerifierDesignated {
+						item_id: item_id.clone(),
+					}],
+				}
+			}
+			PilotGateInput::StartCheck => vec![PilotGateEvent::CheckStarted(self.next_check()?)],
+			PilotGateInput::ConcludeCheck { check, finding } => {
+				self.conclusion_events(check, finding, now)?
+			}
+			PilotGateInput::Operator {
+				epoch,
+				operator,
+				exit,
+			} => {
+				let active = active.ok_or(GateRefusal::NotActivated)?;
+				if !operator.may(exit) {
+					return Err(GateRefusal::Unauthorized);
+				}
+				if active.epoch != *epoch {
+					return Err(GateRefusal::Stale);
+				}
+				vec![match exit {
+					PilotExit::Retry if active.intervention.is_none() => {
+						return Err(GateRefusal::NoIntervention);
+					}
+					PilotExit::Retry => PilotGateEvent::RetryGranted,
+					PilotExit::Waive { reason } => PilotGateEvent::WaiverGranted {
+						waived_by: operator.subject.clone(),
+						reason: reason.clone(),
+					},
+					PilotExit::Close => PilotGateEvent::QueueClosed,
+				}]
+			}
+			PilotGateInput::QueueChanged => vec![],
+			PilotGateInput::QueueClosed => vec![PilotGateEvent::QueueClosed],
+		};
+		Ok(events)
+	}
+
+	fn delivery_events(
+		active: Option<&ActiveGate>,
+		sample: Option<&PilotSample>,
+		delivery: &PilotDelivery,
+	) -> std::result::Result<Vec<PilotGateEvent>, GateRefusal> {
+		let (Some(active), Some(sample)) = (active, sample) else {
+			return Ok(vec![]);
+		};
+		if sample.item_id != delivery.item_id {
+			return Ok(vec![]);
 		}
-		PilotVerificationOutcome::RepairableFailure { attempts, .. } => {
-			if *attempts >= input.config.max_repair_attempts {
-				QueueAdmissionDecision::RequireIntervention {
+		let SamplePhase::Finished {
+			attempt_id,
+			delivery: known,
+		} = &sample.phase
+		else {
+			return Err(GateRefusal::Stale);
+		};
+		if *attempt_id != delivery.attempt_id {
+			return Err(GateRefusal::Stale);
+		}
+		if let Some(known) = known {
+			if known == delivery {
+				return Ok(vec![]);
+			}
+			if delivery.delivery_version < known.delivery_version {
+				return Err(GateRefusal::Stale);
+			}
+			if delivery.delivery_version == known.delivery_version {
+				return Err(GateRefusal::Conflict);
+			}
+		}
+		let mut events = vec![PilotGateEvent::SampleDelivered(delivery.clone())];
+		if active.tainted.contains(&delivery.deliverable_id) {
+			events.push(PilotGateEvent::SampleReleased);
+		}
+		Ok(events)
+	}
+
+	/// The check to start now. Reading does not take an item slot.
+	fn next_check(&self) -> std::result::Result<PilotCheck, GateRefusal> {
+		let active = self.active.as_ref().ok_or(GateRefusal::NotActivated)?;
+		if !self.awaits_proof() || active.pending_check.is_some() {
+			return Err(GateRefusal::CheckNotReady);
+		}
+		let Some(PilotSample {
+			item_id,
+			phase: SamplePhase::Finished {
+				attempt_id,
+				delivery,
+			},
+			..
+		}) = &active.sample
+		else {
+			return Err(GateRefusal::CheckNotReady);
+		};
+		Ok(PilotCheck {
+			sequence: active.check_sequence + 1,
+			route: PilotRoute {
+				queue: self.queue.clone(),
+				endpoints: active.endpoints.clone(),
+				config_generation: active.config_generation,
+			},
+			item_id: item_id.clone(),
+			attempt_id: *attempt_id,
+			delivery: delivery.clone(),
+		})
+	}
+
+	fn conclusion_events(
+		&self,
+		check: &PilotCheck,
+		finding: &CheckFinding,
+		now: DateTime<Utc>,
+	) -> std::result::Result<Vec<PilotGateEvent>, GateRefusal> {
+		let active = self.active.as_ref().ok_or(GateRefusal::NotActivated)?;
+		if active.pending_check.as_ref() != Some(check) {
+			return match &active.last_conclusion {
+				Some((last, known)) if last == check && known == finding => Ok(vec![]),
+				Some((last, _)) if last == check => Err(GateRefusal::Conflict),
+				_ => Err(GateRefusal::Stale),
+			};
+		}
+		let meaning = match finding {
+			CheckFinding::Read {
+				observed,
+				authority,
+			} => {
+				let delivery = check.delivery.as_ref().ok_or(GateRefusal::Invalid)?;
+				let receipt = ConsumerReceipt::new(
+					PilotBinding {
+						route: check.route.clone(),
+						delivery: delivery.clone(),
+					},
+					authority.clone(),
+					now,
+				)
+				.map_err(|_| GateRefusal::Unauthorized)?;
+				if *observed == delivery.digest {
+					PilotGateEvent::ClearanceGranted(receipt)
+				} else {
+					PilotGateEvent::SampleFailed {
+						reason: NonEmptyReason::parse(
+							"The consumer read content with another digest.",
+						)
+						.map_err(|_| GateRefusal::Invalid)?,
+					}
+				}
+			}
+			CheckFinding::Missing { reason } => PilotGateEvent::SampleFailed {
+				reason: reason.clone(),
+			},
+			CheckFinding::Unverifiable { reason } => PilotGateEvent::SampleUnverifiable {
+				reason: *reason,
+				window: active.window.unwrap_or_else(|| UnverifiableWindow {
+					first_observed_at: now,
+					deadline_at: active.config.deadline_from(now),
+				}),
+			},
+		};
+		Ok(vec![
+			PilotGateEvent::CheckConcluded {
+				check: check.clone(),
+				finding: finding.clone(),
+			},
+			meaning,
+		])
+	}
+
+	/// Whether bulk items wait for a sample's proof.
+	fn awaits_proof(&self) -> bool {
+		!self.closed
+			&& self.active.as_ref().is_some_and(|active| {
+				active.standing.is_none()
+					&& active.intervention.is_none()
+					&& self.cumulative_submitted_items() > active.config.bulk_threshold
+			})
+	}
+
+	fn active_mut(&mut self) -> Result<&mut ActiveGate> {
+		self.active
+			.as_mut()
+			.ok_or_else(|| Error::Invalid("Pilot Gate event before its activation".into()))
+	}
+
+	/// Apply one journaled event. An event that cannot follow the current state
+	/// is an error, because the journal is then not this gate's.
+	pub fn apply(&mut self, event: &PilotGateEvent) -> Result<()> {
+		let no_sample = || Error::Invalid("Pilot Gate event without a pilot sample".into());
+		match event {
+			PilotGateEvent::WaveAccepted { wave, items } => {
+				self.waves.insert(wave.clone(), *items);
+			}
+			PilotGateEvent::PilotGateActivated { config, endpoints } => {
+				if self.active.is_some() {
+					return Err(Error::Invalid("Pilot Gate activated twice".into()));
+				}
+				self.active = Some(ActiveGate {
+					config: *config,
+					endpoints: endpoints.clone(),
+					config_generation: 1,
+					epoch: 1,
+					sample: None,
+					check_sequence: 0,
+					pending_check: None,
+					last_conclusion: None,
+					recheck: None,
+					repair_attempts_used: 0,
+					last_failure: None,
+					window: None,
+					standing: None,
+					intervention: None,
+					tainted: BTreeSet::new(),
+				});
+			}
+			PilotGateEvent::Reconfigured { config, endpoints } => {
+				let active = self.active_mut()?;
+				active.begin_round();
+				active.config = *config;
+				active.endpoints = endpoints.clone();
+				active.config_generation += 1;
+			}
+			PilotGateEvent::SampleDesignated { item_id } => {
+				self.active_mut()?.sample = Some(PilotSample {
+					item_id: item_id.clone(),
+					verifier: None,
+					phase: SamplePhase::Waiting,
+				});
+			}
+			PilotGateEvent::SampleReleased => self.active_mut()?.release_sample(),
+			PilotGateEvent::VerifierDesignated { item_id } => {
+				let sample = self.active_mut()?.sample.as_mut().ok_or_else(no_sample)?;
+				sample.verifier = Some(item_id.clone());
+			}
+			PilotGateEvent::SampleStarted { attempt_id } => {
+				let active = self.active_mut()?;
+				active.void_proof();
+				active.sample.as_mut().ok_or_else(no_sample)?.phase = SamplePhase::Running {
+					attempt_id: *attempt_id,
+				};
+			}
+			PilotGateEvent::SampleReturned => {
+				let sample = self.active_mut()?.sample.as_mut().ok_or_else(no_sample)?;
+				sample.phase = SamplePhase::Waiting;
+			}
+			PilotGateEvent::SampleSucceeded => {
+				let sample = self.active_mut()?.sample.as_mut().ok_or_else(no_sample)?;
+				let SamplePhase::Running { attempt_id } = sample.phase else {
+					return Err(Error::Invalid(
+						"Pilot sample succeeded without running".into(),
+					));
+				};
+				sample.phase = SamplePhase::Finished {
+					attempt_id,
+					delivery: None,
+				};
+			}
+			PilotGateEvent::SampleFailed { reason } => {
+				let active = self.active_mut()?;
+				active.release_sample();
+				active.repair_attempts_used = active.repair_attempts_used.saturating_add(1);
+				active.last_failure = Some(reason.clone());
+			}
+			PilotGateEvent::SampleDelivered(delivery) => {
+				let active = self.active_mut()?;
+				active.void_proof();
+				active.sample.as_mut().ok_or_else(no_sample)?.phase = SamplePhase::Finished {
+					attempt_id: delivery.attempt_id,
+					delivery: Some(delivery.clone()),
+				};
+			}
+			PilotGateEvent::DeliverableTainted(id) => {
+				let active = self.active_mut()?;
+				active.tainted.insert(*id);
+				if active
+					.delivery()
+					.is_some_and(|delivery| delivery.deliverable_id == *id)
+				{
+					active.release_sample();
+				}
+			}
+			PilotGateEvent::ConsumerAuthorityRevoked => self.active_mut()?.void_proof(),
+			PilotGateEvent::CheckStarted(check) => {
+				let active = self.active_mut()?;
+				if check.sequence <= active.check_sequence {
+					return Err(Error::Invalid("Pilot check sequence must increase".into()));
+				}
+				active.check_sequence = check.sequence;
+				active.pending_check = Some(check.clone());
+			}
+			PilotGateEvent::CheckConcluded { check, finding } => {
+				let active = self.active_mut()?;
+				active.pending_check = None;
+				active.recheck = None;
+				active.last_conclusion = Some((check.clone(), finding.clone()));
+			}
+			PilotGateEvent::ClearanceGranted(receipt) => {
+				let active = self.active_mut()?;
+				active.standing = Some(Standing::Verified(Box::new(receipt.clone())));
+				active.window = None;
+			}
+			PilotGateEvent::SampleUnverifiable { reason, window } => {
+				let active = self.active_mut()?;
+				active.recheck = Some(*reason);
+				active.window = Some(*window);
+			}
+			PilotGateEvent::InterventionRaised { reason } => {
+				let active = self.active_mut()?;
+				active.release_sample();
+				active.intervention = Some(*reason);
+			}
+			PilotGateEvent::WaiverGranted { waived_by, reason } => {
+				let active = self.active_mut()?;
+				active.begin_round();
+				active.standing = Some(Standing::Waived {
+					waived_by: waived_by.clone(),
+					reason: reason.clone(),
+				});
+			}
+			PilotGateEvent::WaiverEnded => {
+				let active = self.active_mut()?;
+				active.standing = None;
+				active.epoch += 1;
+			}
+			PilotGateEvent::RetryGranted => self.active_mut()?.begin_round(),
+			PilotGateEvent::QueueClosed => self.closed = true,
+		}
+		Ok(())
+	}
+}
+
+/// One decision in progress: the state its events so far lead to.
+struct Step {
+	gate: PilotGate,
+	events: Vec<PilotGateEvent>,
+}
+
+impl Step {
+	fn emit(&mut self, event: PilotGateEvent) {
+		self.gate
+			.apply(&event)
+			.expect("an event decided from this state applies to it");
+		self.events.push(event);
+	}
+
+	/// Leave no item waiting for a pilot that cannot end. An item waits only
+	/// while a sample is live, so replace one that is gone, or hand over to an
+	/// operator when the repair budget or the deadline is used up.
+	fn keep_moving(&mut self, waiting: &[String], now: DateTime<Utc>) {
+		if !self.gate.awaits_proof() {
+			return;
+		}
+		// A sample that has not started and cannot start holds everybody up.
+		let blocked = self.active().sample.as_ref().is_some_and(|sample| {
+			sample.phase == SamplePhase::Waiting && !waiting.contains(&sample.item_id)
+		});
+		if blocked {
+			self.emit(PilotGateEvent::SampleReleased);
+		}
+		// With nobody waiting there is nothing to release or to escalate.
+		let Some(next) = waiting.first() else {
+			return;
+		};
+		let active = self.active();
+		let deadline_passed = active.deadline_passed(now);
+		let event = match &active.sample {
+			None if active.repair_attempts_used >= active.config.max_repair_attempts => {
+				PilotGateEvent::InterventionRaised {
 					reason: PilotInterventionReason::RepairBudgetExhausted,
 				}
-			} else {
-				QueueAdmissionDecision::HoldForPilotRepair {
-					attempt: *attempts,
-					max_attempts: input.config.max_repair_attempts,
-				}
 			}
-		}
-		PilotVerificationOutcome::Unverifiable {
-			first_observed_at,
-			reason,
-			..
-		} => {
-			let deadline_at =
-				*first_observed_at + Duration::seconds(input.config.unverifiable_deadline_secs);
-			if now >= deadline_at {
-				QueueAdmissionDecision::RequireIntervention {
+			None if deadline_passed => PilotGateEvent::InterventionRaised {
+				reason: PilotInterventionReason::UnverifiableDeadlineExceeded,
+			},
+			None => PilotGateEvent::SampleDesignated {
+				item_id: next.clone(),
+			},
+			Some(_) if active.recheck.is_some() && deadline_passed => {
+				PilotGateEvent::InterventionRaised {
 					reason: PilotInterventionReason::UnverifiableDeadlineExceeded,
 				}
-			} else {
-				QueueAdmissionDecision::HoldUnverifiable {
-					reason: *reason,
-					deadline_at,
-				}
 			}
-		}
+			Some(_) => return,
+		};
+		self.emit(event);
+	}
+
+	fn active(&self) -> &ActiveGate {
+		self.gate
+			.active
+			.as_ref()
+			.expect("awaits_proof requires an activated gate")
 	}
 }
