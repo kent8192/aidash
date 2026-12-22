@@ -687,6 +687,15 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(operation_error)
 	}
+	async fn ask_lost_call(&self, call: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
+		let home = &self.0.home;
+		home.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.ask_lost_call(&home.federation, &self.0.run, call, prompt, key)
+			.await
+			.map_err(operation_error)
+	}
 	async fn memory_query(
 		&self,
 		key: &str,

@@ -75,6 +75,21 @@ impl Invocation {
 			.rows_affected
 			== 1)
 	}
+	/// The Run that made tool call `key`.
+	pub(crate) async fn run_of(
+		tx: &mut dyn TransactionExecutor,
+		key: &str,
+	) -> Result<Option<Uuid>> {
+		crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("run_id"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(tx)
+		.await
+	}
 	/// The Uncertain and Unrecorded Calls of `runs` whose tools are not
 	/// replay-safe, oldest first. A `STARTED` call is not one: a parked Run's call
 	/// either never left or is a wait of the host's own.

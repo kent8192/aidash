@@ -4176,6 +4176,8 @@ pub(crate) async fn generated(
 	.scalar_one(&mut **access.tx)
 	.await?;
 	let Some(root) = root else { return Ok(()) };
+	// The generated Agent can take a seat whose former Run asked the Conductor.
+	let mut requests = super::requests::hold_for_bind(&mut **access.tx, root).await?;
 	require_open_root(access, root).await?;
 	let Some(mut state) = saved(access, root).await? else {
 		return Ok(());
@@ -4264,7 +4266,7 @@ pub(crate) async fn generated(
 		.await?;
 		persist(access, root, &mut state).await?;
 	}
-	Ok(())
+	super::requests::settle_bind(&f.store, &mut **access.tx, requests.as_mut(), &mut state).await
 }
 
 /// A Node can only be asked or be an Exit Point. Its return wakes the asking

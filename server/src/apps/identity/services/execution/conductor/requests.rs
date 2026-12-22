@@ -13,7 +13,8 @@
 //!
 //! Lock order (ADR 0240 §6): the Card's head before any Subnode head, both
 //! before any Run row, recipient FK parents before inbox heads, and the event
-//! sequence last. A caller that already holds a Run lock never reaches here.
+//! sequence last. A caller that holds a Run lock reaches here only when it took
+//! the Card's head before it, as a team tool call does.
 use super::*;
 use crate::{
 	apps::execution::models::{CardHead, ConductorRequestLedgerRow, RunInput},
@@ -23,8 +24,9 @@ use aidash_domain::{
 	conductor_request::{
 		ConductorRequest, ConductorRequestEffect, ConductorRequestId, ConductorRequestKind,
 		ConductorRequestLedger, ConductorSeat, DeliveryState, LedgerCommand, LedgerRefusal,
-		ReaderRun, RecipientSeat, RequestOrigin, RequestRecipient, RequestResolutionOutcome,
-		RequestStage, ResumeEligibility, SeatHolder, TerminalClosure, WaitCommit,
+		OwedReply, ReaderRun, RecipientSeat, RequestOrigin, RequestRecipient,
+		RequestResolutionOutcome, RequestStage, ResumeEligibility, SeatHolder, TerminalClosure,
+		WaitCommit,
 	},
 	conductor_wait::{AbandoningWait, CardWaitSnapshot, ConductorWaitDenial, ConductorWaitIntent},
 	run_input::{CONDUCTOR_REPLY_PREFIX, CONDUCTOR_REQUEST_PREFIX},
@@ -51,7 +53,10 @@ pub(crate) async fn card_of_team(
 	Ok(parent_card(tx, team_card).await?.unwrap_or(team_card))
 }
 
-async fn parent_card(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Option<Uuid>> {
+pub(crate) async fn parent_card(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+) -> Result<Option<Uuid>> {
 	native::query_scalar::<Option<Uuid>>(
 		&Query::select()
 			.column(Alias::new("card_thread_id"))
@@ -277,6 +282,13 @@ impl CardLedger {
 			.map(ConductorRequest::id)
 			.collect()
 	}
+
+	/// Whether a requester still waits for a decision or for its reply.
+	fn owes(&self) -> bool {
+		self.ledger
+			.requests()
+			.any(|request| request.stage().is_outstanding())
+	}
 }
 
 /// Lock the Card's head and read its ledger. A Card without a row gets an
@@ -369,33 +381,22 @@ pub(crate) async fn reconcile(
 	Ok(effects)
 }
 
-/// Take the Card's head for a pass that can bind a successor Run on the team
-/// kept on `team_card`, while the Card still owes one of its requesters
-/// something. Call it before the team's own head is locked (ADR 0240 §6). The
-/// first read takes no lock: a request that settles or opens right after it is
-/// the sweep's to bring up to date.
+/// Take the Card's head for an operation that can bind a successor Run on the
+/// team kept on `team_card`, and read the ledger under it. Call it before the
+/// team's own head is locked (ADR 0240 §6). No read before the lock decides
+/// whether it is needed: a request can open and be answered between such a read
+/// and the team's lock, and the successor would start without its reply.
 pub(crate) async fn hold_for_bind(
 	tx: &mut dyn TransactionExecutor,
 	team_card: Uuid,
 ) -> Result<Option<CardLedger>> {
 	let card = card_of_team(&mut *tx, team_card).await?;
-	let owed = ConductorRequestLedgerRow::load(&mut *tx, card)
-		.await?
-		.is_some_and(|stored| {
-			stored
-				.ledger
-				.requests()
-				.any(|request| request.stage().is_outstanding())
-		});
-	if !owed {
-		return Ok(None);
-	}
 	lock(tx, card).await
 }
 
-/// Move what the Card owes to the Runs the pass just bound, in the pass's own
+/// Move what the Card owes to the Runs the operation just bound, in its own
 /// transaction: a successor has its predecessor's unread reply before a worker
-/// can start it.
+/// can start it. `ledger` was read under the head the caller still holds.
 pub(crate) async fn settle_bind(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
@@ -405,11 +406,35 @@ pub(crate) async fn settle_bind(
 	let (Some(ledger), Some(subnode)) = (ledger, team.subnode) else {
 		return Ok(());
 	};
+	if !ledger.owes() {
+		return Ok(());
+	}
 	let held = HeldTeam {
 		subnode: subnode.0,
 		team,
 	};
 	reconcile(store, tx, ledger, Some(held)).await?;
+	Ok(())
+}
+
+/// [`settle_bind`] for a team tool call of `run`, once its team state is
+/// saved. A Participant's Pass, Ask or return and a Conductor's change can each
+/// bind a successor or end an independent reading. Every such call locked the
+/// Card's head before the team's, so the ledger is read under it here.
+pub(crate) async fn settle_call(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	run: &Run,
+) -> Result<()> {
+	let card = participant_card(&mut *tx, run)
+		.await?
+		.unwrap_or(run.thread_id);
+	let Some(mut ledger) = lock(&mut *tx, card).await? else {
+		return Ok(());
+	};
+	if ledger.owes() {
+		reconcile(store, tx, &mut ledger, None).await?;
+	}
 	Ok(())
 }
 
@@ -565,16 +590,21 @@ async fn recipient_change(
 	task: Uuid,
 	holder: SeatHolder,
 ) -> Result<Option<LedgerCommand>> {
-	let reference = match held.as_deref().filter(|held| held.subnode == seat.subnode) {
-		Some(held) => held.team.state.conductor_requests.get(&id).cloned(),
-		None => match team_card(tx, seat.subnode).await? {
-			Some(stream) => super::journal::read(tx, stream)
-				.await?
-				.and_then(|team| team.state.conductor_requests.get(&id).cloned()),
-			None => None,
-		},
+	let stored;
+	let team: Option<&Saved> = match held.as_deref().filter(|held| held.subnode == seat.subnode) {
+		Some(held) => Some(&*held.team),
+		None => {
+			stored = match team_card(tx, seat.subnode).await? {
+				Some(stream) => super::journal::read(tx, stream).await?,
+				None => None,
+			};
+			stored.as_ref()
+		}
 	};
-	let Some(reference) = reference else {
+	let Some((team, reference)) = team.and_then(|team| {
+		let reference = team.state.conductor_requests.get(&id)?;
+		Some((team, reference.clone()))
+	}) else {
 		// A legacy route or a Journal that is gone: the seat no longer exists.
 		return Ok(Some(LedgerCommand::OriginEnded {
 			seat: seat.clone(),
@@ -592,6 +622,15 @@ async fn recipient_change(
 	let current_task = reference.task.unwrap_or(task);
 	let current = task_run(tx, current_task).await?;
 	let live = match &current {
+		// A reply can tell what another reader found. A Run that still reads on
+		// its own gets none (ADR 0211): the seat stays vacant, so the reply is
+		// owed, and it is delivered once when the readings are released.
+		Some(current)
+			if holder.live() != Some(current.id)
+				&& super::work_queues::reads_alone(team, current) =>
+		{
+			None
+		}
 		Some(current) if accepts_inputs(tx, current).await? => Some(current.id),
 		_ => None,
 	};
@@ -1257,16 +1296,16 @@ pub(crate) async fn wait_graph(
 
 /// Evaluate `intent` for the Card's Conductor in this transaction: the Card's
 /// head is held, so the ledger and graph are one consistent snapshot.
-pub(crate) async fn evaluate(
+async fn evaluate(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
-	ledger: &CardLedger,
+	ledger: &ConductorRequestLedger,
 	conductor: Uuid,
 	wait: Option<AbandoningWait>,
 	tasks: &[Uuid],
 ) -> Result<std::result::Result<(), ConductorWaitDenial>> {
 	let (graph, awaits) = wait_graph(store, tx, ledger.card(), conductor, tasks).await?;
-	let snapshot = CardWaitSnapshot::new(&ledger.ledger, graph);
+	let snapshot = CardWaitSnapshot::new(ledger, graph);
 	let intent = match wait {
 		Some(wait) => ConductorWaitIntent::Abandon { wait, awaits },
 		None => ConductorWaitIntent::Complete,
@@ -1340,23 +1379,87 @@ pub(crate) async fn conductor_wait(
 	wait: Option<AbandoningWait>,
 	tasks: &[Uuid],
 ) -> Result<Option<(ConductorWaitDenial, Value)>> {
+	let Some(ledger) = wait_ledger(store, tx, conductor).await? else {
+		return Ok(None);
+	};
+	decide_wait(store, tx, &ledger, conductor, wait, tasks).await
+}
+
+/// The first half of [`conductor_wait`]: the Card's ledger, brought up to date
+/// under the Card's head.
+pub(crate) async fn wait_ledger(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	conductor: &Run,
+) -> Result<Option<CardLedger>> {
 	let Some(mut ledger) = conductor_ledger(store, tx, conductor).await? else {
 		return Ok(None);
 	};
 	reconcile(store, tx, &mut ledger, None).await?;
+	Ok(Some(ledger))
+}
+
+/// The second half of [`conductor_wait`]: hold every Run that backs the wait as
+/// the reader of its reply, then judge the wait on what those Runs are now.
+pub(crate) async fn decide_wait(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	ledger: &CardLedger,
+	conductor: &Run,
+	wait: Option<AbandoningWait>,
+	tasks: &[Uuid],
+) -> Result<Option<(ConductorWaitDenial, Value)>> {
+	let current = hold_readers(tx, &ledger.ledger).await?;
 	let tasks = match (wait, tasks.is_empty()) {
 		(Some(_), true) => unfinished_children(tx, conductor.task_id).await?,
 		_ => tasks.to_vec(),
 	};
 	Ok(
-		match evaluate(store, tx, &ledger, conductor.id, wait, &tasks).await? {
+		match evaluate(store, tx, &current, conductor.id, wait, &tasks).await? {
 			Ok(()) => None,
-			Err(denial) => {
-				let open = open_list(&ledger.ledger);
-				Some((denial, open))
-			}
+			Err(denial) => Some((denial, open_list(&current))),
 		},
 	)
+}
+
+/// The ledger with every Run that is owed a reply locked in share mode until
+/// this transaction ends. A Run's end takes no Card head, so it can commit
+/// right after the ledger was brought up to date. Now it either committed
+/// before the lock, and the returned ledger has its seat vacant, or it waits
+/// for the wait it would have made false. The vacancy is not saved here: that
+/// needs a Subnode head, which comes before Run rows (ADR 0240 §6), so the
+/// sweep records it.
+///
+/// Another writer of the Run refuses the lock (55P03) and the caller tries
+/// again: a stop can hold this Run and wait for the Conductor's.
+async fn hold_readers(
+	tx: &mut dyn TransactionExecutor,
+	ledger: &ConductorRequestLedger,
+) -> Result<ConductorRequestLedger> {
+	let mut current = ledger.clone();
+	for request in ledger.requests() {
+		if request.owed_reply() != Some(OwedReply::LiveRun) {
+			continue;
+		}
+		let RequestRecipient::Participant { seat, task, holder } = request.recipient() else {
+			continue;
+		};
+		let Some(id) = holder.live() else {
+			continue;
+		};
+		let run = RunInput::hold_reader(&mut *tx, id).await?;
+		if !accepts_inputs(tx, &run).await? {
+			current
+				.apply(LedgerCommand::RecipientRunEnded {
+					seat: seat.clone(),
+					task: *task,
+					run: id,
+					generation: holder.generation,
+				})
+				.map_err(refusal)?;
+		}
+	}
+	Ok(current)
 }
 
 // ---------------------------------------------------------------------------

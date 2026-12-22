@@ -134,23 +134,28 @@ fn install(scenario: &Scenario, script: Shared) {
 			}
 			return script.brain.as_mut().map(|brain| brain(text.as_str()));
 		}
-		// An isolated first reading names no Participant: only its Task's
-		// title, `queue/item/seat`, says whose turn it is.
-		let isolated = text
-			.contains("Independent first reading is active")
-			.then(|| {
-				script
-					.items
-					.keys()
-					.find(|(id, item)| text.contains(&format!("{PAGES_QUEUE}/{item}/{id}")))
-					.cloned()
-			})
+		// An isolated first reading names no Participant, and neither does its
+		// Task once the reading is released: only the Task's title,
+		// `queue/item/seat`, says whose turn it is.
+		let named = (!text.contains("Independent first reading is active"))
+			.then(|| participant_from_text(&text, &script.known))
 			.flatten();
-		let (participant, item) = if let Some((participant, item)) = isolated {
+		let (participant, item) = if named.is_none()
+			&& let Some((participant, item)) = script
+				.items
+				.keys()
+				.filter_map(|seat| {
+					let (id, item) = seat;
+					let at = text.find(&format!("{PAGES_QUEUE}/{item}/{id}"))?;
+					Some((at, seat))
+				})
+				.min_by_key(|(at, _)| *at)
+				.map(|(_, seat)| seat.clone())
+		{
 			(participant, Some(item))
 		} else {
 			// A Participant no scenario scripts finishes quietly.
-			let Some(participant) = participant_from_text(&text, &script.known) else {
+			let Some(participant) = named else {
 				return Some(say(DONE));
 			};
 			let item = script
@@ -1695,9 +1700,41 @@ async fn an_unread_reply_follows_the_seat_to_the_run_that_replaces_its_reader(
 	);
 }
 
+/// 11. An operation that can bind a successor takes the Card's head before it
+/// reads the ledger, also while nobody is owed anything: a request opened and
+/// answered while the operation waits is then in the ledger it reads.
+#[rstest::rstest]
+#[tokio::test]
+async fn binding_a_successor_takes_the_card_before_it_reads_the_ledger(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["w", "h"]);
+	script.conductor = plan_opening(&plan(0, [plan_task("check", pair("w", "h"))]));
+	script.brain = Some(holding());
+	let (s, _shared) = open(&fixture, script).await;
+	drive(&s, "the planned team starts", || async {
+		!member_runs(&s, "w").await.is_empty()
+	})
+	.await;
+	assert_eq!(
+		ledger_len_or_zero(&s).await,
+		0,
+		"no request was ever opened"
+	);
+	let member = member_runs(&s, "w").await.remove(0);
+	assert!(
+		testing::binding_waits_for_the_card(&s.runtime, member.id)
+			.await
+			.unwrap()
+	);
+}
+
 /// 11, 19. A Run that ended after its reply was delivered and before it read it
-/// backs no Conductor wait, also before the next sweep: the seat gets the
-/// reply only with a new Run, and only the Conductor starts that one.
+/// backs no Conductor wait, also before the next sweep and when it ends
+/// between the ledger's update and the decision: the seat gets the reply only
+/// with a new Run, and only the Conductor starts that one.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_run_that_ended_unread_backs_no_wait_before_the_sweep(
@@ -1706,7 +1743,12 @@ async fn a_run_that_ended_unread_backs_no_wait_before_the_sweep(
 	fixture: common::ApplicationFixture,
 ) {
 	let mut script = Script::team(&["a", "b"]);
-	script.conductor = opening(&star_team(&["b"], "standard"));
+	// A planned team keeps its Journal on its own Subnode, so the end of its
+	// Run is recorded there without the Card's head.
+	script.conductor = plan_opening(&plan(
+		0,
+		[plan_task("check", star_team(&["b"], "standard"))],
+	));
 	script.brain = Some(holding());
 	script.member(
 		"a",
@@ -1751,9 +1793,53 @@ async fn a_run_that_ended_unread_backs_no_wait_before_the_sweep(
 	};
 	assert_eq!(wait().await, None, "the asker is about to read its reply");
 
-	testing::end_run_before_the_sweep(&s.runtime, asker.id)
-		.await
-		.unwrap();
+	// While a permitted wait is not committed yet, the asker cannot end.
+	let permitted = testing::conductor_wait_around(
+		&s.runtime,
+		s.run,
+		Some(AbandoningWait::TeamWait),
+		&[asker.task_id],
+		async {
+			assert!(
+				testing::run_is_writable(&s.runtime, asker.id)
+					.await
+					.unwrap()
+			);
+		},
+		async {
+			assert!(
+				!testing::run_is_writable(&s.runtime, asker.id)
+					.await
+					.unwrap(),
+				"the decision holds the Run it relies on"
+			);
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(permitted, None);
+
+	// It ends after the ledger was brought up to date and before the decision.
+	let denial = testing::conductor_wait_around(
+		&s.runtime,
+		s.run,
+		Some(AbandoningWait::TeamWait),
+		&[asker.task_id],
+		async {
+			testing::end_run_before_the_sweep(&s.runtime, asker.id)
+				.await
+				.unwrap();
+		},
+		async {},
+	)
+	.await
+	.unwrap()
+	.expect("the reader ended before the decision");
+	assert!(
+		!denial.missing_progress().is_empty(),
+		"{}",
+		denial.message()
+	);
 	assert!(
 		matches!(
 			entry(&ledger(&s).await, &id).delivery(),
@@ -2348,6 +2434,142 @@ async fn work_queue_item_requests_continue_or_migrate_the_item(
 		2,
 		"no third attempt"
 	);
+}
+
+/// 17. An item whose Run lost the answer of an external change stays where it
+/// is until a person confirmed what became of each such call. The question is
+/// tied to its call, so an answer about one call, or one that leaves a call
+/// unknown, never lets the item go.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_item_moves_only_once_every_lost_call_is_confirmed(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&ocr_topology());
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"page-1","instruction":"Read page 1."}
+				]}),
+			),
+			say("The page is queued."),
+		],
+	);
+	script.seat(
+		"reader",
+		"page-1",
+		[
+			call(
+				"topology_request",
+				json!({"reason":"Page 1 needs the new layout."}),
+			),
+			call("pass", json!({"content":"Page 1 read."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the item's request is open", || async {
+		stored(&s)
+			.await
+			.is_some_and(|stored| stored.open_requests == 1)
+	})
+	.await;
+	until_holding(&s).await;
+	let opened = ledger(&s).await;
+	let id = open_ids(&opened).remove(0);
+	let old = origin_run(entry(&opened, &id));
+	drive(&s, "the reader parks on its request", || async {
+		parked_on_request(&run(&s, old).await)
+	})
+	.await;
+	let (first, second) = (format!("{old}:lost:1"), format!("{old}:lost:2"));
+	for lost in [&first, &second] {
+		let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		let inserted = sqlx::query(
+			"INSERT INTO invocations SELECT (jsonb_populate_record(call, jsonb_build_object(
+				'idempotency_key', $2::text, 'tool', 'publish_page', 'status', 'UNCERTAIN',
+				'result', NULL, 'replay_safe', false))).*
+			 FROM invocations call WHERE run_id = $1 LIMIT 1",
+		)
+		.bind(old)
+		.bind(lost)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		assert_eq!(inserted.rows_affected(), 1);
+		tx.commit().await.unwrap();
+	}
+
+	let (authority, root) = authority(&s).await;
+	let mut document = ocr_topology();
+	document["why_entry_exit"] = json!("The new layout.");
+	let change = json!({"document":document.to_string(),"revision":1,"resolves":[id],
+		"dispositions":{id.as_str():"migrate_item"}});
+	let migrate = async |key: &str| {
+		authority
+			.team_call(&s.runtime, &root, "topology_apply", change.clone(), key)
+			.await
+	};
+	let ask = async |lost: &str, key: &str| {
+		// The prompt names both calls. Only the argument says which is meant.
+		let prompt = format!("Were {first} and {second} published?");
+		authority
+			.ask_lost_call(&s.runtime, &root, lost, &prompt, key)
+			.await
+	};
+	let answer = async |request: Uuid, response: Value| {
+		s.runtime
+			.store
+			.answer(&TEST_FIXTURE, request, response)
+			.await
+			.unwrap();
+	};
+
+	let refused = migrate("move-1").await.unwrap_err().to_string();
+	assert!(
+		refused.contains(&first) && refused.contains(&second),
+		"{refused}"
+	);
+	let asked = ask(&first, "ask-1").await.unwrap();
+	assert_eq!(ask(&first, "ask-1").await.unwrap().id, asked.id);
+	assert!(ask(&first, "ask-again").await.is_err(), "already asked");
+	assert!(
+		ask("another:call", "ask-unknown").await.is_err(),
+		"a person settles only a lost call of this Card"
+	);
+	answer(asked.id, json!({"outcome":"happened"})).await;
+	assert!(ask(&first, "ask-more").await.is_err(), "already confirmed");
+	let unclear = ask(&second, "ask-2").await.unwrap();
+	answer(unclear.id, json!({"outcome":"unknown"})).await;
+	let refused = migrate("move-2").await.unwrap_err().to_string();
+	assert!(
+		!refused.contains(&first) && refused.contains(&second),
+		"{refused}"
+	);
+
+	let asked = ask(&second, "ask-3").await.unwrap();
+	answer(asked.id, json!({"outcome":"did_not_happen"})).await;
+	migrate("move-3").await.unwrap();
+	drive(&s, "the successor reads what was confirmed", || async {
+		prompts(&shared, "reader/page-1").iter().any(|text| {
+			text.contains("confirmed that the change happened")
+				&& text.contains("confirmed that the change did not happen")
+		})
+	})
+	.await;
+	let card = s.card().await;
+	assert_eq!(item_record(&card, PAGES_QUEUE, "page-1")["attempts"], 2);
 }
 
 /// 18. A Work Queue item waiting on its Conductor Question is not failed by
@@ -3082,6 +3304,157 @@ async fn an_unfinished_reading_goes_on_at_once(
 			.map(String::from)
 			.into()
 	);
+}
+
+/// 11, 21. A reader whose Run ended before it read the Conductor's reply makes
+/// its first reading again. The reply can tell what the other reader found, so
+/// the new Run does not get it before its own reading is committed, and gets it
+/// once right after that.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_reply_waits_until_the_successors_own_reading_is_committed(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let source = json!({"kind":"drive","node":"able-oak-abcd1234","path":"books/book.pdf"});
+	let mut team = ocr_topology();
+	team["threads"][1]["ask"] = json!([]);
+	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
+	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
+		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
+		"why":"Reviewer passes the compared page to collector"});
+	team["load_balancing"][0]["evidence_requirements"] = json!([
+		{"kind":"independent_reading","source":source,"page":1,
+			"participants":["reader","reviewer"]}
+	]);
+	let reading = |text: &str| {
+		call(
+			"work_return",
+			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
+		)
+	};
+	let ask = |question: &str| call("conductor_ask", json!({"question":question}));
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&team);
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"book","instruction":"Read the book."}
+				]}),
+			),
+			say("The book is queued."),
+		],
+	);
+	// The provider refuses the request that carries the reply, so the
+	// reader's first Run ends unread.
+	script.seat(
+		"reader",
+		"book",
+		[
+			reading("The total is 120."),
+			ask("Which total is right?"),
+			http_failure(400, None),
+			reading("The total is 120, read again."),
+			call("pass", json!({"content":"The total is settled."})),
+		],
+	);
+	// Its own open question keeps the other reader where it is.
+	script.seat(
+		"reviewer",
+		"book",
+		[
+			reading("The total is 720."),
+			ask("May I change the layout?"),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	let readers = || async {
+		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		runs.retain(|run| run.context.is_independent_reading());
+		runs
+	};
+	drive(&s, "both readers are assigned", || async {
+		readers().await.len() == 2
+	})
+	.await;
+	for reader in &readers().await {
+		show_assigned_pages(&s, reader).await;
+	}
+	drive(&s, "both readers asked the Conductor", || async {
+		stored(&s)
+			.await
+			.is_some_and(|stored| stored.open_requests == 2)
+	})
+	.await;
+	until_holding(&s).await;
+	let opened = ledger(&s).await;
+	let question = opened
+		.requests()
+		.find(|request| request.text().contains("Which total is right?"))
+		.expect("the reader's question");
+	let (id, first) = (question.id().to_string(), origin_run(question));
+	let (authority, root) = authority(&s).await;
+	let answer = "The other reader found 720.";
+	let replied = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			json!({"request_id":id,"message":answer}),
+			"answer-with-the-other-reading",
+		)
+		.await
+		.unwrap();
+	assert_eq!(replied["delivery"], "delivered", "{replied}");
+
+	drive(&s, "the reader starts its reading again", || async {
+		readers().await.iter().any(|run| run.id != first)
+	})
+	.await;
+	let successor = readers()
+		.await
+		.into_iter()
+		.find(|run| run.id != first)
+		.unwrap();
+	assert!(run(&s, first).await.phase().is_terminal());
+	// Neither the bind nor the sweep hands the reply to an isolated reader.
+	testing::reconcile_pass(&s.runtime).await.unwrap();
+	assert!(replies_to(&s, successor.id).await.is_empty());
+	assert_eq!(
+		entry(&ledger(&s).await, &id).delivery(),
+		Some(&DeliveryState::PendingDelivery)
+	);
+
+	show_assigned_pages(&s, &successor).await;
+	drive(&s, "the released reader reads the reply", || async {
+		receipts(&run(&s, successor.id).await, "work_return")
+			.iter()
+			.any(|receipt| receipt["status"] == "all_released")
+			&& prompts(&shared, "reader/book")
+				.last()
+				.is_some_and(|text| text.contains(answer))
+	})
+	.await;
+	for text in prompts(&shared, "reader/book") {
+		assert!(
+			!(text.contains("Independent first reading is active") && text.contains(answer)),
+			"an isolated reader saw the other reading: {text}"
+		);
+	}
+	testing::reconcile_pass(&s.runtime).await.unwrap();
+	let received = replies_to(&s, successor.id).await;
+	assert_eq!(received.len(), 1, "{received:?}");
+	assert!(received[0].contains(answer), "{received:?}");
+	assert!(matches!(
+		entry(&ledger(&s).await, &id).delivery(),
+		Some(DeliveryState::Delivered { run, .. }) if *run == successor.id
+	));
 }
 
 /// Whether the Conductor read a Topology Request with `reason`.

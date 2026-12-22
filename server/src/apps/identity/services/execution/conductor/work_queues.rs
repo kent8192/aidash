@@ -2258,6 +2258,23 @@ pub(crate) fn deliver_pending_item_work<'a>(
 	)))
 }
 
+/// Whether `run` still makes its first reading on its own (ADR 0211). Its
+/// readers are released together, in the transaction that commits the last
+/// reading; the Run that commits it drops its page list only at its next save.
+pub(super) fn reads_alone(team: &Saved, run: &Run) -> bool {
+	run.context.is_independent_reading()
+		&& !team
+			.runtime
+			.queues
+			.values()
+			.flat_map(|queue| queue.executions.values())
+			.any(|exec| {
+				exec.participants
+					.iter()
+					.any(|(who, seat)| seat.run == Some(run.id) && !readings::waiting(exec, who))
+			})
+}
+
 async fn deliver_pending_item_work_inner(
 	access: &mut Access,
 	f: &Federation,

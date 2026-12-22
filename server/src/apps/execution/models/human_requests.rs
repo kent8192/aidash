@@ -2,6 +2,7 @@
 
 use crate::Result;
 use crate::apps::execution::services::states::HumanRequestKind;
+use aidash_domain::lost_call::{ConfirmedOutcome, LostCallAnswer};
 use chrono::{DateTime, Utc};
 use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::db::backends::TransactionExecutor;
@@ -12,6 +13,10 @@ use reinhardt::query::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Marks the request key of a question about a tool call whose answer was
+/// lost. The call's own key comes before it.
+const LOST_CALL: &str = ":reconcile";
 
 #[model(app_label = "execution", table_name = "human_requests")]
 #[derive(Serialize, Deserialize)]
@@ -46,42 +51,113 @@ pub struct HumanRequest {
 	pub participant_recipient: Option<String>,
 }
 
+/// One question to a person about a tool call whose answer was lost.
+#[derive(Debug, Clone)]
+pub(crate) struct LostCallQuestion {
+	pub key: String,
+	/// The Run that asked.
+	pub asked_by: uuid::Uuid,
+	pub response: Option<Value>,
+	answered_by: Option<String>,
+	/// Asked by the call's own Run, which takes the call's result.
+	own: bool,
+}
+
+impl LostCallQuestion {
+	/// The outcome a person confirmed. An answer the host wrote, such as a
+	/// passed deadline or the end of the Run, confirms nothing, nor does a
+	/// person who does not know.
+	pub(crate) fn confirmed(&self) -> Option<ConfirmedOutcome> {
+		if self.answered_by.as_deref().is_none_or(|by| by == "system") {
+			return None;
+		}
+		let response = self.response.as_ref()?;
+		if self.own {
+			ConfirmedOutcome::from_result(response)
+		} else {
+			LostCallAnswer::read(response)?.confirmed()
+		}
+	}
+}
+
 impl HumanRequest {
-	/// What a person answered about the lost outcome of the tool call `key`, with
-	/// the Run that asked: the call's own Run while it still waited, or a Run on
-	/// `card` whose prompt holds `question`. An answer the host wrote, such as a
-	/// passed deadline or the end of the Run, settles nothing.
-	pub(crate) async fn settled_outcome(
+	/// The request key of the question about tool call `call` that the
+	/// Conductor's own call `asking` opened. The host makes both keys, so only
+	/// such a question carries it.
+	pub(crate) fn lost_call_key(call: &str, asking: &str) -> String {
+		format!("{call}{LOST_CALL}:{asking}")
+	}
+
+	/// Every question about the lost outcome of tool call `call`, oldest first:
+	/// its own Run's while it still waited, and the Conductor's later ones.
+	pub(crate) async fn about_lost_call(
 		tx: &mut dyn TransactionExecutor,
-		card: uuid::Uuid,
-		key: &str,
-		question: &str,
-	) -> Result<Option<(uuid::Uuid, Value)>> {
-		crate::database::native::query_as(
+		call: &str,
+	) -> Result<Vec<LostCallQuestion>> {
+		let own = format!("{call}{LOST_CALL}");
+		let rows: Vec<(String, uuid::Uuid, Option<Value>, Option<String>)> =
+			crate::database::native::query_as(
+				&Query::select()
+					.columns(["request_key", "run_id", "response", "answered_by"].map(Alias::new))
+					.from(Alias::new("human_requests"))
+					.cond_where(
+						Condition::any()
+							.add(Expr::col("request_key").eq(Expr::value(own.clone())))
+							.add(Expr::cust_with_values(
+								"starts_with(request_key, ?)",
+								[Expr::value(Self::lost_call_key(call, ""))],
+							)),
+					)
+					.order_by(Alias::new("created_at"), Order::Asc)
+					.order_by(Alias::new("id"), Order::Asc)
+					.to_string(PostgresQueryBuilder),
+			)
+			.columns(&["request_key", "run_id", "response", "answered_by"])
+			.fetch_all(tx)
+			.await?;
+		Ok(rows
+			.into_iter()
+			.map(|(key, asked_by, response, answered_by)| LostCallQuestion {
+				own: key == own,
+				key,
+				asked_by,
+				response,
+				answered_by,
+			})
+			.collect())
+	}
+
+	/// The outcome a person confirmed for tool call `call`, with the Run that
+	/// asked for it.
+	pub(crate) async fn confirmed_outcome(
+		tx: &mut dyn TransactionExecutor,
+		call: &str,
+	) -> Result<Option<(uuid::Uuid, ConfirmedOutcome)>> {
+		Ok(Self::about_lost_call(tx, call)
+			.await?
+			.into_iter()
+			.find_map(|question| Some((question.asked_by, question.confirmed()?))))
+	}
+
+	/// Whether request `id` asks what became of a lost call of another Run, so
+	/// its answer has to follow the answer format.
+	pub(crate) async fn asks_lost_call(
+		tx: &mut dyn TransactionExecutor,
+		id: uuid::Uuid,
+	) -> Result<bool> {
+		Ok(crate::database::native::query_scalar::<uuid::Uuid>(
 			&Query::select()
-				.columns(["run_id", "response"].map(Alias::new))
+				.column(Alias::new("id"))
 				.from(Alias::new("human_requests"))
-				.and_where(Expr::col("response").is_not_null())
-				.and_where(Expr::col("answered_by").is_not_null())
-				.and_where(Expr::col("answered_by").ne(Expr::value("system")))
-				.cond_where(
-					Condition::any()
-						.add(Expr::col("request_key").eq(Expr::value(format!("{key}:reconcile"))))
-						.add(
-							Condition::all()
-								.add(Expr::col("thread_id").eq(Expr::value(card)))
-								.add(Expr::cust_with_values(
-									"strpos(prompt, ?) > 0",
-									[Expr::value(question)],
-								)),
-						),
-				)
-				.order_by(Alias::new("created_at"), Order::Desc)
-				.limit(1)
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::cust_with_values(
+					"strpos(request_key, ?) > 0",
+					[Expr::value(format!("{LOST_CALL}:"))],
+				))
 				.to_string(PostgresQueryBuilder),
 		)
-		.columns(&["run_id", "response"])
-		.fetch_optional(tx)
-		.await
+		.scalar_optional(tx)
+		.await?
+		.is_some())
 	}
 }

@@ -1180,7 +1180,15 @@ impl Builtin {
 					));
 				}
 				let prompt = required(&input, "prompt")?;
-				let request = if let Some(participant) = named_participant(&input)? {
+				let participant = named_participant(&input)?;
+				let request = if let Some(call) = uncertain_call(&input)? {
+					if participant.is_some() {
+						return Err(Error::Invalid(
+							"Name either a participant or an uncertain_call.".into(),
+						));
+					}
+					ctx.operations.ask_lost_call(call, prompt, key).await?
+				} else if let Some(participant) = participant {
 					ctx.operations
 						.ask_participant(participant, kind, prompt, key)
 						.await?
@@ -1541,7 +1549,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			contract: aidash_domain::tool::builtin_contract("human_request")
 				.expect("declared builtin"),
 			description: "Ask the human for input and wait for a response. Approval requests do not grant permission until answered.",
-			schema: json!({"type":"object","required":["kind","prompt"],"properties":{"kind":{"enum":["QUESTION","APPROVAL_REQUIRED","CONFIRMATION","INFORMATION_REQUEST"]},"prompt":string,"participant":{"type":"string","description":"The id of a person Participant in this Topology."}},"additionalProperties":false}),
+			schema: json!({"type":"object","required":["kind","prompt"],"properties":{"kind":{"enum":["QUESTION","APPROVAL_REQUIRED","CONFIRMATION","INFORMATION_REQUEST"]},"prompt":string,"participant":{"type":"string","description":"The id of a person Participant in this Topology."},"uncertain_call":{"type":"string","description":"Conductor only: the one tool call whose answer was lost, exactly as the refused migrate_item listed it. The person then states what became of that call. Ask once for each call."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_search",
@@ -1597,11 +1605,20 @@ pub mod exposure;
 /// count as omitted: strict structured outputs fill every optional property,
 /// so some models cannot leave `participant` out (#1482).
 fn named_participant(input: &Value) -> Result<Option<&str>> {
-	match input.get("participant") {
+	optional_name(input, "participant", "Name a person Participant.")
+}
+
+/// The tool call with a lost answer a `human_request` asks about.
+fn uncertain_call(input: &Value) -> Result<Option<&str>> {
+	optional_name(input, "uncertain_call", "Name one uncertain call.")
+}
+
+fn optional_name<'a>(input: &'a Value, field: &str, wrong: &str) -> Result<Option<&'a str>> {
+	match input.get(field) {
 		None | Some(Value::Null) => Ok(None),
-		Some(Value::String(participant)) if participant.trim().is_empty() => Ok(None),
-		Some(Value::String(participant)) => Ok(Some(participant)),
-		Some(_) => Err(Error::Invalid("Name a person Participant.".into())),
+		Some(Value::String(name)) if name.trim().is_empty() => Ok(None),
+		Some(Value::String(name)) => Ok(Some(name)),
+		Some(_) => Err(Error::Invalid(wrong.into())),
 	}
 }
 

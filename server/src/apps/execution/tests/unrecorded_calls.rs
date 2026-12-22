@@ -12,7 +12,7 @@ use crate::domain::{
 	FailureTarget, RecoveryState, ResumeState, RunState, TerminalState, WaitingState,
 };
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_domain::TaskStatus;
+use aidash_domain::{TaskStatus, lost_call::ConfirmedOutcome};
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
 use rstest::rstest;
@@ -252,45 +252,86 @@ async fn an_ended_run_names_the_changes_without_an_outcome(
 	);
 }
 
-/// Only a person's answer to the exact question settles an Uncertain Call. The
-/// host's own closing of a request settles nothing, nor does another answer.
+/// A person confirms the outcome of an Uncertain Call only by answering a
+/// question the host tied to that very call. What a question or an answer says
+/// about another call counts for nothing, and neither does an unknown outcome
+/// or the host's own closing of a request.
 #[rstest]
 #[tokio::test]
-async fn only_a_person_settles_an_uncertain_call(#[future] database: DatabaseFixture, run: Record) {
+async fn only_a_person_confirms_an_uncertain_call_and_only_that_one(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
 	let world = world(database.await, run).await;
 	let run = world.run().await;
-	let (key, question) = (world.key("unsafe"), "Did the change of k1 happen?");
-	let settled = async || {
+	let (first, second) = (world.key("unsafe"), world.key("unsafe-2"));
+	let confirmed = async |call: &str| {
 		let mut tx = world.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-		HumanRequest::settled_outcome(&mut *tx, run.thread_id, &key, question)
+		HumanRequest::confirmed_outcome(&mut *tx, call)
 			.await
 			.unwrap()
 	};
-	for (name, prompt, answered_by, expected) in [
-		("other", "May I move the item?", "alice", None),
-		("closed", question, "system", None),
-		("asked", question, "alice", Some((world.id, json!("Yes.")))),
-	] {
-		let request = world
+	// Both calls are named in every question, as the prompt of one that asks
+	// about them together would.
+	let prompt = format!("What became of call {first} and of call {second}?");
+	let ask = async |key: String| {
+		world
 			.store
-			.human_request(
-				&TEST_FIXTURE,
-				&run,
-				"QUESTION",
-				&format!("The answer was lost. {prompt}"),
-				&world.key(name),
-			)
+			.human_request(&TEST_FIXTURE, &run, "CONFIRMATION", &prompt, &key)
 			.await
-			.unwrap();
-		sqlx::query("UPDATE human_requests SET response = $2, answered_by = $3 WHERE id = $1")
-			.bind(request.id)
-			.bind(json!("Yes."))
-			.bind(answered_by)
-			.execute(world.store.pool.fixture_driver())
+			.unwrap()
+			.id
+	};
+	let answer = async |request: Uuid, response: serde_json::Value| {
+		world
+			.store
+			.answer(&TEST_FIXTURE, request, response)
 			.await
-			.unwrap();
-		assert_eq!(settled().await, expected, "{name}");
-	}
+			.map(|_| ())
+	};
+
+	let untied = ask(world.key("other")).await;
+	answer(untied, json!({"outcome":"happened"})).await.unwrap();
+	assert_eq!(confirmed(&first).await, None, "no call was asked about");
+
+	let closed = ask(HumanRequest::lost_call_key(&first, "closed")).await;
+	assert_eq!(confirmed(&first).await, None, "nobody answered yet");
+	world
+		.store
+		.close_human_request(&TEST_FIXTURE, closed, json!({"answered":false}))
+		.await
+		.unwrap();
+	assert_eq!(confirmed(&first).await, None, "the host closed it");
+
+	let unknown = ask(HumanRequest::lost_call_key(&first, "unknown")).await;
+	answer(unknown, json!({"outcome":"unknown"})).await.unwrap();
+	assert_eq!(confirmed(&first).await, None, "the person does not know");
+
+	let asked = ask(HumanRequest::lost_call_key(&first, "asked")).await;
+	let text = json!("The first happened, the second is unknown.");
+	assert!(matches!(
+		answer(asked, text).await,
+		Err(crate::Error::Invalid(_))
+	));
+	answer(
+		asked,
+		json!({"outcome":"happened","note":"The page is online."}),
+	)
+	.await
+	.unwrap();
+	let happened = ConfirmedOutcome::Happened {
+		note: Some("The page is online.".into()),
+	};
+	assert_eq!(confirmed(&first).await, Some((world.id, happened)));
+	assert_eq!(confirmed(&second).await, None, "the other call stays open");
+
+	// The call's own Run asks for the result while it still waits for it.
+	let own = ask(format!("{second}:reconcile")).await;
+	answer(own, json!({"result":"online"})).await.unwrap();
+	assert_eq!(
+		confirmed(&second).await,
+		Some((world.id, ConfirmedOutcome::Result(json!("online"))))
+	);
 }
 
 #[rstest]

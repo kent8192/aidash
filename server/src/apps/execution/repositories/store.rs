@@ -5409,6 +5409,9 @@ impl Store {
 		else {
 			return Ok(old);
 		};
+		if actor != "system" && HumanRequestRecord::asks_lost_call(tx, id).await? {
+			human_interaction::validate_lost_call_answer(&response)?;
+		}
 		HumanRequestRecord::record_answer(
 			tx,
 			id,

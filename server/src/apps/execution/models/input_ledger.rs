@@ -218,6 +218,30 @@ impl RunInput {
 		Ok(())
 	}
 
+	/// Keeps the Run as it is until this transaction ends: nobody can end,
+	/// stop or save it meanwhile. For a decision that relies on the Run being
+	/// alive. Refuses (55P03) while another transaction writes the Run.
+	pub(crate) async fn hold_reader(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<RunContract> {
+		let (sql, values) = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.lock(LockType::Share)
+			.lock_behavior(LockBehavior::Nowait)
+			.build(PostgresQueryBuilder);
+		crate::database::contention::row(
+			"task_executions",
+			run,
+			tx.fetch_optional(&sql, convert_values(values)),
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("run".into()))?;
+		Self::read_run(tx, run).await
+	}
+
 	/// Locks the inbox head of `run` and reads the Run without locking its
 	/// row, for a sender that only admits an input (#1847). Waits for another
 	/// sender and for a transaction accepting a response or ending the Run,

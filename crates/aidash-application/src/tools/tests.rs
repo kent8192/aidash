@@ -2230,6 +2230,17 @@ fn a_blank_or_null_participant_asks_the_requester() {
 		Some("reviewer")
 	);
 	assert!(super::named_participant(&json!({"participant": 7})).is_err());
+	// A question about a lost call names exactly one call.
+	assert_eq!(super::uncertain_call(&json!({})).unwrap(), None);
+	assert_eq!(
+		super::uncertain_call(&json!({"uncertain_call": " "})).unwrap(),
+		None
+	);
+	assert_eq!(
+		super::uncertain_call(&json!({"uncertain_call": "run:1:0"})).unwrap(),
+		Some("run:1:0")
+	);
+	assert!(super::uncertain_call(&json!({"uncertain_call": ["k1", "k2"]})).is_err());
 }
 
 #[rstest]

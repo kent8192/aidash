@@ -2,6 +2,8 @@
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
 #[path = "conductor/journal.rs"]
 pub(crate) mod journal;
+#[path = "conductor/lost_calls.rs"]
+mod lost_calls;
 #[path = "conductor/migration.rs"]
 pub(crate) mod migration;
 #[path = "conductor/nodes.rs"]
@@ -1045,6 +1047,19 @@ impl WorkerAuthority {
 				teams::participate(&mut access, f, local, op, input.clone(), key).await
 			} else {
 				invoke(&mut access, f, local, op, input.clone(), key).await
+			};
+			// A read binds nobody and holds no Card head.
+			let binds = !matches!(
+				op,
+				"queue_delivery_read" | "queue_wave_read" | "topology_check" | "task_plan_read"
+			);
+			let result = match result {
+				Ok(output) if binds => {
+					Box::pin(requests::settle_call(&f.store, &mut **access.tx, local))
+						.await
+						.map(|()| output)
+				}
+				result => result,
 			};
 			let result = batch::finish(&mut **access.tx, result).await;
 			if participant && matches!(op, "pass" | "work_return") {

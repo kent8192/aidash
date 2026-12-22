@@ -22,6 +22,7 @@ pub mod goal;
 pub mod identity;
 pub mod intervention;
 pub mod keyless;
+pub mod lost_call;
 pub mod media;
 pub mod memory;
 pub mod merge;

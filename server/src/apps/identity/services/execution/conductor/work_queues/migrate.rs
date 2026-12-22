@@ -13,6 +13,7 @@ use crate::apps::identity::services::execution::conductor::requests::{self, Card
 use aidash_domain::{
 	RunControl, RunState, WaitingState,
 	conductor_request::{ConductorRequestLedger, ItemScope, LedgerCommand},
+	lost_call::ConfirmedOutcome,
 	topology::{journal::AttemptRecord, work_queue::execution::CarriedText},
 };
 
@@ -140,7 +141,7 @@ pub(crate) async fn migrate_item(
 		.and_then(|attempts| Some((attempts, attempts.get(&scope.attempt)?)))
 		.ok_or_else(|| Error::Conflict(format!("Item {item_id} has no current attempt.")))?;
 	hold_old_seats(&mut **access.tx, attempt).await?;
-	let warnings = lost_outcomes(&mut **access.tx, conductor.thread_id, item_id, attempts).await?;
+	let warnings = lost_outcomes(&mut **access.tx, item_id, attempts).await?;
 	let successor_attempt = scope.attempt + 1;
 	let criteria = balancing.effective_criteria(&row.spec).to_owned();
 	let doc_json = serde_json::to_string(&pinned_doc)?;
@@ -336,11 +337,10 @@ async fn hold_old_seats(
 /// attempt counts, so a second Migration still names what the first did.
 ///
 /// An Unrecorded Call is closed to reconciliation, so a warning goes along. An
-/// Uncertain Call waits for a person: until one said what happened, the work
-/// that depends on it, the item, stays where it is.
+/// Uncertain Call waits for a person: until one confirmed what became of that
+/// very call, the work that depends on it, the item, stays where it is.
 async fn lost_outcomes(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	card: Uuid,
 	item: &str,
 	attempts: &BTreeMap<u32, AttemptRecord>,
 ) -> Result<Vec<CarriedText>> {
@@ -349,33 +349,22 @@ async fn lost_outcomes(
 		.flat_map(|attempt| attempt.runs.keys().copied())
 		.collect();
 	let calls = Invocation::without_outcome(&mut *tx, &runs).await?;
-	let mut answers = BTreeMap::new();
+	let mut confirmed = BTreeMap::new();
 	for call in &calls {
 		if call.outcome == LostOutcome::Uncertain
-			&& let Some(answer) =
-				HumanRequest::settled_outcome(&mut *tx, card, &call.key, &outcome_question(call))
-					.await?
+			&& let Some(outcome) = HumanRequest::confirmed_outcome(&mut *tx, &call.key).await?
 		{
-			answers.insert(call.key.clone(), answer);
+			confirmed.insert(call.key.clone(), outcome);
 		}
 	}
-	outcome_warnings(item, attempts, &calls, &answers)
-}
-
-/// The question that settles an Uncertain Call. It names the call by its key,
-/// so an answer to anything else never counts for it.
-fn outcome_question(call: &LostCall) -> String {
-	format!(
-		"Did the external change of {} (call {}) happen?",
-		call.tool, call.key
-	)
+	outcome_warnings(item, attempts, &calls, &confirmed)
 }
 
 fn outcome_warnings(
 	item: &str,
 	attempts: &BTreeMap<u32, AttemptRecord>,
 	calls: &[LostCall],
-	answers: &BTreeMap<String, (Uuid, Value)>,
+	confirmed: &BTreeMap<String, (Uuid, ConfirmedOutcome)>,
 ) -> Result<Vec<CarriedText>> {
 	let mut warnings = Vec::new();
 	let mut unsettled = Vec::new();
@@ -388,7 +377,7 @@ fn outcome_warnings(
 			})
 			.unwrap_or("this item");
 		let LostCall { key, tool, .. } = call;
-		warnings.push(match (call.outcome, answers.get(key)) {
+		warnings.push(match (call.outcome, confirmed.get(key)) {
 			(LostOutcome::Unrecorded, _) => CarriedText {
 				id: format!("unrecorded:{key}"),
 				producer: None,
@@ -399,20 +388,16 @@ fn outcome_warnings(
 					 in your result."
 				),
 			},
-			(LostOutcome::Uncertain, Some((asked_by, answer))) => CarriedText {
+			(LostOutcome::Uncertain, Some((asked_by, outcome))) => CarriedText {
 				id: format!("reconciled:{key}"),
 				producer: Some(*asked_by),
 				text: format!(
-					"An earlier Run of {seat} called {tool} (call {key}) and lost the answer. A person \
-					 was asked whether the change happened and answered: {}\nGo by that answer. Make \
-					 the change again only if it says that it did not happen.",
-					answer
-						.as_str()
-						.map_or_else(|| answer.to_string(), str::to_owned)
+					"An earlier Run of {seat} called {tool} (call {key}) and lost the answer. {}",
+					outcome.told()
 				),
 			},
 			(LostOutcome::Uncertain, None) => {
-				unsettled.push(outcome_question(call));
+				unsettled.push(format!("uncertain_call=\"{key}\" ({tool} of {seat})"));
 				continue;
 			}
 		});
@@ -422,9 +407,9 @@ fn outcome_warnings(
 	}
 	Err(Error::Refused(format!(
 		"Item {item} cannot move yet: only a person can say what became of a call whose answer was \
-		 lost. Ask with human_request, quoting each question exactly, and migrate the item once it \
-		 is answered, or use continue_item. {}",
-		unsettled.join(" ")
+		 lost. Ask about each call with a human_request of its own that names it, and migrate the \
+		 item once a person confirmed every outcome, or use continue_item. {}",
+		unsettled.join(", ")
 	)))
 }
 
@@ -773,8 +758,8 @@ mod tests {
 			tool: "mcp.publish".into(),
 			outcome,
 		};
-		let warned = |outcome, answers: &BTreeMap<String, (Uuid, Value)>| {
-			outcome_warnings("page-1", &attempts, &[call(outcome)], answers)
+		let warned = |outcome, confirmed: &BTreeMap<String, (Uuid, ConfirmedOutcome)>| {
+			outcome_warnings("page-1", &attempts, &[call(outcome)], confirmed)
 		};
 		let none = BTreeMap::new();
 		let unrecorded = warned(LostOutcome::Unrecorded, &none).unwrap();
@@ -789,17 +774,41 @@ mod tests {
 		);
 
 		// Only a person settles an Uncertain Call, and the item waits for that.
-		let question = outcome_question(&call(LostOutcome::Uncertain));
 		let refused = warned(LostOutcome::Uncertain, &none).unwrap_err();
 		assert!(matches!(refused, Error::Refused(_)), "{refused:?}");
-		assert!(refused.to_string().contains(&question), "{refused}");
-		let answers = BTreeMap::from([("k1".to_owned(), (quiet, json!("Yes, it is online.")))]);
-		let settled = warned(LostOutcome::Uncertain, &answers).unwrap();
-		assert_eq!(settled[0].producer, Some(quiet));
 		assert!(
-			settled[0].text.contains("Yes, it is online."),
-			"{settled:?}"
+			refused.to_string().contains("uncertain_call=\"k1\""),
+			"{refused}"
 		);
+		let confirmed = BTreeMap::from([(
+			"k1".to_owned(),
+			(
+				quiet,
+				ConfirmedOutcome::Happened {
+					note: Some("It is online.".into()),
+				},
+			),
+		)]);
+		let settled = warned(LostOutcome::Uncertain, &confirmed).unwrap();
+		assert_eq!(settled[0].producer, Some(quiet));
+		for part in ["the change happened", "It is online."] {
+			assert!(settled[0].text.contains(part), "{settled:?}");
+		}
+		// One confirmed call moves nothing while another is still open.
+		let other = LostCall {
+			key: "k2".into(),
+			..call(LostOutcome::Uncertain)
+		};
+		let refused = outcome_warnings(
+			"page-1",
+			&attempts,
+			&[call(LostOutcome::Uncertain), other],
+			&confirmed,
+		)
+		.unwrap_err()
+		.to_string();
+		assert!(refused.contains("uncertain_call=\"k2\""), "{refused}");
+		assert!(!refused.contains("k1"), "{refused}");
 	}
 
 	#[test]

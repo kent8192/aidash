@@ -198,6 +198,28 @@ impl super::StepAuthority {
 		result
 	}
 
+	/// Ask a person what became of tool call `call`, as the Conductor's
+	/// `human_request` with `uncertain_call` does.
+	pub async fn ask_lost_call(
+		&self,
+		f: &Federation,
+		run: &Run,
+		call: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<aidash_domain::HumanRequest> {
+		{
+			let mut access = self.0.access.write().await;
+			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+		}
+		let result = self.0.ask_lost_call(f, run, call, prompt, key).await;
+		let mut access = self.0.access.write().await;
+		if access.tx.is_active() {
+			access.suspend().await?;
+		}
+		result
+	}
+
 	/// Run a team operation (`goal_propose`, `topology_check`,
 	/// `topology_apply`, `work_handoff`, `queue_enqueue`) or `request_reply`
 	/// under its lease with a call key the caller chooses, so a test can
@@ -585,12 +607,77 @@ pub async fn conductor_wait(
 	wait: Option<aidash_domain::conductor_wait::AbandoningWait>,
 	tasks: &[Uuid],
 ) -> Result<Option<aidash_domain::conductor_wait::ConductorWaitDenial>> {
+	conductor_wait_around(f, run, wait, tasks, async {}, async {}).await
+}
+
+/// [`conductor_wait`] with `reconciled` run after the Card's ledger was
+/// brought up to date and before the decision, and `decided` run after the
+/// decision while its transaction is still open.
+#[doc(hidden)]
+pub async fn conductor_wait_around(
+	f: &Federation,
+	run: Uuid,
+	wait: Option<aidash_domain::conductor_wait::AbandoningWait>,
+	tasks: &[Uuid],
+	reconciled: impl Future<Output = ()>,
+	decided: impl Future<Output = ()>,
+) -> Result<Option<aidash_domain::conductor_wait::ConductorWaitDenial>> {
+	use conductor::requests;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let conductor = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
-	let denial = conductor::requests::conductor_wait(&f.store, &mut *tx, &conductor, wait, tasks)
-		.await?
-		.map(|(denial, _)| denial);
+	let ledger = requests::wait_ledger(&f.store, &mut *tx, &conductor).await?;
+	reconciled.await;
+	let denial = match &ledger {
+		Some(ledger) => {
+			requests::decide_wait(&f.store, &mut *tx, ledger, &conductor, wait, tasks).await?
+		}
+		None => None,
+	};
+	decided.await;
 	tx.rollback().await?;
-	Ok(denial)
+	Ok(denial.map(|(denial, _)| denial))
+}
+
+/// Whether an operation that can bind a successor on the team of `member`
+/// waits while another transaction holds the Card's head.
+#[doc(hidden)]
+pub async fn binding_waits_for_the_card(f: &Federation, member: Uuid) -> Result<bool> {
+	use crate::apps::execution::models::{CardHead, RunInput};
+	use conductor::requests;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut holder = f.store.pool.begin(&scope).await?;
+	let run = RunInput::read_run(&mut *holder, member).await?;
+	let team = requests::parent_card(&mut *holder, run.thread_id)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let card = requests::card_of_team(&mut *holder, team).await?;
+	CardHead::lock(&mut *holder, card).await?;
+	let mut binding = f.store.pool.begin(&scope).await?;
+	crate::database::authority_change::set_local(&mut *binding, "lock_timeout", "50ms".into())
+		.await?;
+	let held = requests::hold_for_bind(&mut *binding, team)
+		.await
+		.map(|_| ());
+	binding.rollback().await?;
+	holder.rollback().await?;
+	match held {
+		Ok(()) => Ok(false),
+		Err(error) if error.has_database_code("55P03") => Ok(true),
+		Err(error) => Err(error),
+	}
+}
+
+/// Whether another transaction can write Run `run` now, as its end would.
+#[doc(hidden)]
+pub async fn run_is_writable(f: &Federation, run: Uuid) -> Result<bool> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let locked = crate::apps::execution::models::RunInput::queue_receiver(&mut *tx, run).await;
+	tx.rollback().await?;
+	match locked {
+		Ok(_) => Ok(true),
+		Err(error) if error.has_database_code("55P03") => Ok(false),
+		Err(error) => Err(error),
+	}
 }
