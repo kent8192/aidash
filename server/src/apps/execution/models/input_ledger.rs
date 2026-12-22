@@ -12,7 +12,8 @@ use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBloc
 use crate::domain::nonempty;
 use crate::{Error, Result};
 use aidash_domain::run_input::{
-	CONFIRMED_PLAN_INPUT_PREFIX, TEAM_FILE_EXCHANGE_SUFFIX, TEAM_NOTICE_PREFIX,
+	CONFIRMED_PLAN_INPUT_PREFIX, EXTERNAL_ASK_AGAIN_KEY, TEAM_FILE_EXCHANGE_SUFFIX,
+	TEAM_NOTICE_PREFIX,
 };
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
@@ -24,7 +25,7 @@ use reinhardt::query::{
 };
 use uuid::Uuid;
 
-pub(crate) const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
+use aidash_domain::run_input::BACKGROUND_EXIT_PREFIX;
 
 enum Publication {
 	Append { publisher: Publisher },
@@ -34,6 +35,24 @@ enum Publication {
 }
 
 impl RunInput {
+	/// The sequence of the input `key` in the inbox of `run`.
+	pub(crate) async fn sequence(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		key: &str,
+	) -> Result<Option<i64>> {
+		crate::database::native::query_scalar::<i64>(
+			&Query::select()
+				.column(Alias::new("seq"))
+				.from(Alias::new("run_inputs"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(tx)
+		.await
+	}
+
 	pub(crate) async fn request_wake(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -88,17 +107,9 @@ impl RunInput {
 			.map_err(FrameworkError::from)?
 			.into_iter()
 			.map(|record| {
-				let is_data = record
-					.idempotency_key
-					.starts_with(aidash_domain::run_input::SUBNODE_RESULT_PREFIX)
-					|| record
-						.idempotency_key
-						.starts_with(aidash_domain::run_input::NODE_QUESTION_PREFIX)
-					|| record.idempotency_key.starts_with(BACKGROUND_EXIT_PREFIX)
-					|| record.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
-					|| record
-						.idempotency_key
-						.starts_with(aidash_domain::run_input::TEAM_CONTEXT_PREFIX);
+				let is_data =
+					aidash_domain::run_input::RunInputKind::classify(&record.idempotency_key)
+						.is_data();
 				InputContract {
 					seq: record.seq,
 					sender: record.sender,
@@ -168,7 +179,7 @@ impl RunInput {
 					.map_or(usize::MAX, |id| reference_size(&input.sender, id))
 					> limit
 				{
-					return Err(Error::Invalid(
+					return Err(Error::RecipientInputLimit(
 						"run message reference exceeds the selected model's input limit".into(),
 					));
 				}
@@ -194,6 +205,57 @@ impl RunInput {
 		run: Uuid,
 	) -> Result<RunContract> {
 		Self::locked_run_with(tx, run, true).await
+	}
+
+	/// Protect the recipient FK parent before admission takes the leaf inbox lock.
+	pub(crate) async fn reserve_recipient(
+		tx: &mut dyn TransactionExecutor,
+		recipient: Uuid,
+	) -> Result<()> {
+		lock_order::scalar_one::<Uuid>(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(recipient)],
+			LockMode::KeyShare,
+			Some(NonBlocking::Nowait),
+			Query::select()
+				.column("id")
+				.from("task_executions")
+				.and_where(Expr::col("id").eq(Expr::value(recipient)))
+				.to_owned(),
+		)
+		.await?;
+		Ok(())
+	}
+
+	/// Keeps the Run as it is until this transaction ends: nobody can end,
+	/// stop or save it meanwhile. For a decision that relies on the Run being
+	/// alive. Refuses (55P03) while another transaction writes the Run.
+	pub(crate) async fn hold_reader(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<RunContract> {
+		let mut query = Query::select();
+		query
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)));
+		crate::database::contention::row(
+			"task_executions",
+			run,
+			lock_order::query_optional(
+				tx,
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(run)],
+				LockMode::Share,
+				Some(NonBlocking::Nowait),
+				query,
+				None,
+			),
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("run".into()))?;
+		Self::read_run(tx, run).await
 	}
 
 	/// Locks the inbox head of `run` and reads the Run without locking its
@@ -267,6 +329,13 @@ impl RunInput {
 		if !media {
 			nonempty(content, "message")?;
 		}
+		// An appended input also becomes a message of the Run's Thread, whose
+		// audience key (2035) precedes the inbox head (3500). A Run never moves
+		// to another Thread, so the unlocked read names the right key.
+		if matches!(publication, Publication::Append { .. }) {
+			let thread = Self::read_run(tx, run_id).await?.thread_id;
+			crate::apps::identity::services::run_inputs::guard_thread(tx, thread).await?;
+		}
 		// Admissions of one Run queue on its inbox head, not its Run row.
 		let run = Self::inbox_receiver(tx, run_id).await?;
 		if let Some(previous) = Self::objects()
@@ -277,7 +346,17 @@ impl RunInput {
 			.map_err(FrameworkError::from)?
 			.pop()
 		{
-			let has_media = match previous.message_id {
+			let mut stored = previous.message_id;
+			// The delivery proof reads this ID, so a row that lost it proves nothing until
+			// the same message is bound to it again.
+			if stored.is_none()
+				&& previous.content == content
+				&& let Publication::Team(message) = publication
+			{
+				Self::bind_message(tx, run_id, key, message).await?;
+				stored = Some(message);
+			}
+			let has_media = match stored {
 				Some(message) => {
 					crate::apps::workspaces::models::ChannelAttachment::has_media_in(tx, message)
 						.await?
@@ -338,7 +417,7 @@ impl RunInput {
 				Publication::Team(message) | Publication::TopologyRequest(message)
 					if reference_size(sender, message) <= limit => {}
 				Publication::Team(_) => {
-					return Err(Error::Invalid(format!(
+					return Err(Error::RecipientInputLimit(format!(
 						"Recipient Run {run_id} cannot fit a team message reference. Retain the source result and retry with a recipient that has enough input capacity."
 					)));
 				}
@@ -611,6 +690,11 @@ impl RunInput {
 					.add(
 						Expr::col(("run_inputs", "idempotency_key"))
 							.like(format!("{TEAM_NOTICE_PREFIX}%{TEAM_FILE_EXCHANGE_SUFFIX}")),
+					)
+					// An Ask sent again is the asker's own post, in the asker's Thread.
+					.add(
+						Expr::col(("run_inputs", "idempotency_key"))
+							.like(format!("{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_AGAIN_KEY}:%")),
 					),
 			)
 			.to_owned()
@@ -747,7 +831,7 @@ impl RunInput {
 				&& reference_only
 				&& reference_size(&message.sender, message.id) > limit
 			{
-				return Err(Error::Invalid(
+				return Err(Error::RecipientInputLimit(
 					"historical run message reference exceeds the selected model's input limit"
 						.into(),
 				));
@@ -826,3 +910,53 @@ impl RunInput {
 }
 
 use reinhardt::query::IntoValue;
+
+impl RunInput {
+	pub(crate) async fn bind_ask_delivery(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		key: &str,
+		data: serde_json::Value,
+	) -> Result<()> {
+		let (sql, values) = Query::update()
+			.table(Alias::new("run_inputs"))
+			.value_expr(Alias::new("ask_delivery"), Expr::value(data.clone()))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+			.and_where(Expr::col("message_id").is_not_null())
+			.and_where(
+				Condition::any()
+					.add(Expr::col("ask_delivery").is_null())
+					.add(Expr::col("ask_delivery").eq(Expr::value(data))),
+			)
+			.build(PostgresQueryBuilder);
+		if tx
+			.execute(&sql, convert_values(values))
+			.await?
+			.rows_affected
+			!= 1
+		{
+			return Err(Error::Conflict("Ask delivery changed".into()));
+		}
+		Ok(())
+	}
+	pub(crate) async fn ask_deliveries(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<Vec<(String, Option<serde_json::Value>, Uuid)>> {
+		Ok(Self::objects()
+			.filter(Self::field_run_id().eq(run))
+			.all_with_executor(tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.into_iter()
+			.filter(|r| {
+				r.ask_delivery.is_some() || r.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
+			})
+			.filter_map(|r| {
+				let message = r.message_id?;
+				Some((r.idempotency_key, r.ask_delivery.map(|v| v.0), message))
+			})
+			.collect())
+	}
+}

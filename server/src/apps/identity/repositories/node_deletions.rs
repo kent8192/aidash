@@ -27,15 +27,23 @@ pub(crate) async fn current_locked(
 	tenant: &str,
 	node: &str,
 ) -> Result<Option<NodeDeletion>> {
-	Ok(NodeDeletion::objects()
-		.filter(NodeDeletion::field_tenant().eq(tenant.to_owned()))
-		.filter(NodeDeletion::field_node().eq(node.to_owned()))
-		.filter(NodeDeletion::field_restored_at().is_null())
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop())
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
+	lock_order::queries::query_optional_model::<NodeDeletion>(
+		tx,
+		LockResource::NodeDeletions,
+		vec![LockKey::Text(node.to_owned())],
+		LockMode::Update,
+		None,
+		Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(NodeDeletion::table_name()))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+			.and_where(Expr::col("node").eq(Expr::value(node.to_owned())))
+			.and_where(Expr::col("restored_at").is_null())
+			.to_owned(),
+	)
+	.await
 }
 
 /// Current deletion state for one bounded management page, without worker locks.

@@ -1771,13 +1771,22 @@ async fn a_read_does_not_wait_for_a_writer_holding_the_distribution_lock(
 	world.run_coordinator(WITHOUT_DELEGATION).await;
 	let child = world.handed_over().await;
 	let path = format!("/api/tasks/{}/executions", child.id);
-	let driver = world.f.store.pool.fixture_driver().clone();
 	// The key is the one `marketplace::services::storage::lock` takes.
-	let mut writer = driver.begin().await.unwrap();
-	sqlx::query("SELECT pg_advisory_xact_lock(74003201)")
-		.execute(&mut *writer)
+	let mut writer = world
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		writer.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryDistribution,
+		aidash_server::database::lock_order::LockKey::Int(74_003_201),
+		vec![reinhardt::query::Expr::value(74_003_201_i64).into()],
+	)
+	.await
+	.unwrap();
 	let started = std::time::Instant::now();
 	let (status, body) = tokio::time::timeout(Duration::from_secs(30), world.get(&path))
 		.await

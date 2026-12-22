@@ -151,15 +151,22 @@ impl AuthorizationCredential {
 		tenant: &str,
 		id: Uuid,
 	) -> Result<Option<Self>> {
-		Ok(Self::objects()
-			.filter(Self::field_id().eq(id))
-			.filter(Self::field_tenant().eq(tenant))
-			.filter(Self::field_issued_by().ne("dashboard-oidc"))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop())
+		use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
+		crate::database::lock_order::queries::query_optional_model::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::AuthorizationCredentials,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("issued_by").ne("dashboard-oidc"))
+				.to_owned(),
+		)
+		.await
 	}
 
 	/// Idempotently revokes an exportable credential in the caller's transaction.
@@ -168,19 +175,24 @@ impl AuthorizationCredential {
 		tenant: &str,
 		id: Uuid,
 	) -> Result<Credential> {
+		use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
 		super::authority::authority_control(tx).await?;
-		let row = Self::objects()
-			.filter(Self::field_id().eq(id))
-			.filter(Self::field_tenant().eq(tenant))
-			.filter(Self::field_issued_by().ne("dashboard-oidc"))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?;
-		let mut row = row
-			.into_iter()
-			.next()
-			.ok_or_else(|| Error::NotFound("credential".into()))?;
+		let mut row = crate::database::lock_order::queries::query_optional_model::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::AuthorizationCredentials,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("issued_by").ne("dashboard-oidc"))
+				.to_owned(),
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("credential".into()))?;
 		if row.revoked_at.is_none() {
 			row.revoked_at = Some(Utc::now());
 			Self::objects().update_with_conn(tx, &row).await?;

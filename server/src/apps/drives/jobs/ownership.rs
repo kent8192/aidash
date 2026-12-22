@@ -32,21 +32,19 @@ async fn now(tx: &mut dyn TransactionExecutor) -> Result<DateTime<Utc>> {
 }
 
 async fn try_key(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<()> {
-	let query = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_try_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					Expr::value(format!("drive-job:{id}")).into(),
-					Expr::value(0_i64).into(),
-				],
-			)],
-		))
-		.to_string(PostgresQueryBuilder);
-	if !crate::database::native::query_scalar::<bool>(&query)
-		.scalar_one(tx)
-		.await?
+	if !crate::database::lock_order::try_advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryDriveJob,
+		crate::database::lock_order::LockKey::Uuid(id),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("drive-job:{id}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await?
 	{
 		return Err(Error::SweepBusy("Drive job"));
 	}
@@ -67,10 +65,17 @@ pub(super) async fn claim(
 				.and_where(db::col("id").eq(Expr::value(id)))
 				.and_where(db::col("state").eq("pending"))
 				.and_where(db::due())
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait)
 				.to_owned();
-			let Some(job) = db::rows::<Job>(tx, &query).await?.pop() else {
+			let Some(job) = crate::database::lock_order::queries::query_optional_model::<Job>(
+				tx,
+				crate::database::lock_order::LockResource::DriveJobs,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::Nowait),
+				query,
+			)
+			.await?
+			else {
 				return Ok(None);
 			};
 			let until = now(tx).await? + LEASE;
@@ -121,10 +126,18 @@ impl<'a> Claim<'a> {
 			.column("id")
 			.from("drive_jobs")
 			.and_where(self.live())
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_owned();
-		Ok(!db::rows::<Value>(tx, &query).await?.is_empty())
+		Ok(crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::DriveJobs,
+			vec![crate::database::lock_order::LockKey::Uuid(self.job.id)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+			None,
+		)
+		.await?
+		.is_some())
 	}
 
 	pub(super) async fn require(&self, tx: &mut dyn TransactionExecutor) -> Result<()> {
@@ -197,20 +210,50 @@ impl<'a> Claim<'a> {
 			.and_where(db::col("tenant").eq(self.job.tenant.as_str()))
 			.and_where(db::col("id").eq(Expr::value(self.job.drive_id)))
 			.and_where(db::col("node").eq(self.job.plan.node.as_str()))
-			.lock(LockType::Share)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_owned();
-		if db::rows::<Value>(tx, &drive).await?.is_empty() {
+		if crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::Drives,
+			vec![crate::database::lock_order::LockKey::Uuid(
+				self.job.drive_id,
+			)],
+			crate::database::lock_order::LockMode::Share,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			drive,
+			None,
+		)
+		.await?
+		.is_none()
+		{
 			return Err(Error::Forbidden);
 		}
 		self.require(tx).await?;
+		let mut sorted_digests = digests.to_vec();
+		sorted_digests.sort_unstable();
+		sorted_digests.dedup();
 		let query = db::select("core_blobs", &self.job.tenant)
-			.and_where(db::col("digest").is_in(digests.iter().copied()))
+			.and_where(db::col("digest").is_in(sorted_digests.iter().copied()))
 			.order_by("digest", Order::Asc)
-			.lock(LockType::Share)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_owned();
-		if db::rows::<Digest>(tx, &query).await?.len() != digests.len() {
+		let locked = crate::database::lock_order::queries::query_all_models::<Digest>(
+			tx,
+			crate::database::lock_order::LockResource::CoreBlobs,
+			sorted_digests
+				.iter()
+				.map(|digest| {
+					crate::database::lock_order::LockKey::Text(format!(
+						"{}:{digest}",
+						self.job.tenant
+					))
+				})
+				.collect(),
+			crate::database::lock_order::LockMode::Share,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+			None,
+		)
+		.await?;
+		if locked.len() != sorted_digests.len() {
 			return Err(Error::Internal("A reused Drive blob was collected".into()));
 		}
 		Ok(())

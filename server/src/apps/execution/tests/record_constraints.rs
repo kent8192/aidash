@@ -213,6 +213,8 @@ async fn update_run_state(
 /// #1242: `wire_api` (ADR 0103), `reasoning_passback` (#942) and
 /// `provider_max_output_tokens` are ModelConfig fields, so PostgreSQL must
 /// admit them with values the domain accepts and refuse any other value.
+/// ADR 0245 (registry 0129): a Keyless endpoint may leave the provider output
+/// maximum unknown, while a catalog-backed provider must still store it.
 #[rstest::rstest]
 #[tokio::test]
 async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_limit(
@@ -231,13 +233,10 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 		("reasoning_passback", json!(true)),
 		("provider_max_output_tokens", json!(1)),
 		("provider_max_output_tokens", json!(4_294_967_295_u64)),
+		// The fixture is a Keyless (`openai_compatible`) model.
+		("provider_max_output_tokens", Value::Null),
 	];
 	let refused = [
-		(
-			"provider_max_output_tokens",
-			Value::Null,
-			"registry_model_output_spec",
-		),
 		("wire_api", json!("completions"), "registry_model_wire_api"),
 		("wire_api", json!(true), "registry_model_wire_api"),
 		(
@@ -292,6 +291,15 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 		entry["config"][field] = value;
 		check_rejected(insert_entry(pool, &entry).await, constraint);
 	}
+	// A catalog-backed provider cannot leave the fetched output maximum unknown.
+	let mut catalog = good.clone();
+	catalog["version"] = json!("1.4.0");
+	catalog["config"]["provider"] = json!("openrouter");
+	catalog["config"]["provider_max_output_tokens"] = Value::Null;
+	check_rejected(
+		insert_entry(pool, &catalog).await,
+		"registry_model_output_spec",
+	);
 	// All three together, as an OpenRouter Responses model declares them.
 	let mut combined = good.clone();
 	combined["version"] = json!("1.3.0");
@@ -337,6 +345,46 @@ async fn reversing_model_config_keys_refuses_stored_wire_api_as_the_owner(
 		error
 			.message()
 			.starts_with("registry 0096_model_config_keys cannot be reversed: 1 Definitions"),
+		"{error}"
+	);
+}
+
+/// ADR 0245: reversing registry 0129 as the migration owner must see every
+/// Tenant's models. A stored Keyless model without the provider output maximum
+/// refuses the rollback with SQLSTATE 55000 before the old constraint returns.
+#[rstest::rstest]
+#[tokio::test]
+async fn reversing_keyless_output_refuses_models_without_the_maximum_as_the_owner(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	// Arrange: a Tenant's Keyless model leaves the maximum unknown.
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let mut entry = serde_json::to_value(model()).unwrap();
+	entry["config"]["provider_max_output_tokens"] = Value::Null;
+	insert_entry(pool, &entry).await.unwrap();
+	let owner = sqlx::PgPool::connect(fixture.owner_url()).await.unwrap();
+	let mut tx = owner.begin().await.unwrap();
+
+	// Act: the reverse SQL runs in one transaction, as the atomic migration does.
+	let error = sqlx::raw_sql(include_str!(
+		"../../../../migrations/registry/sql/backward/0129_keyless_output.sql"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap_err();
+	tx.rollback().await.unwrap();
+	owner.close().await;
+
+	// Assert: the guard counted the row and refused before any DDL ran.
+	let error = error.as_database_error().expect("a database error");
+	assert_eq!(error.code().as_deref(), Some("55000"), "{error}");
+	assert!(
+		error
+			.message()
+			.starts_with("registry 0129_keyless_output cannot be reversed: 1 Definitions"),
 		"{error}"
 	);
 }
@@ -2442,29 +2490,21 @@ async fn task_cycle_checks_deduplicate_diamond_reachability(
 		}
 		if let Some(previous) = levels.last() {
 			for task_id in &level {
-				sqlx::query(&dependencies_update())
-					.bind(task_id)
-					.bind(previous.clone())
-					.execute(f.store.pool.fixture_driver())
+				let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+				set_task_dependencies_in(&mut tx, *task_id, previous.clone())
 					.await
 					.unwrap();
+				tx.commit().await.unwrap();
 			}
 		}
 		levels.push(level);
 	}
-	let error = sqlx::query(&dependencies_update())
-		.bind(levels[0][0])
-		.bind(vec![levels.last().unwrap()[0]])
-		.execute(f.store.pool.fixture_driver())
+	let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+	let error = set_task_dependencies_in(&mut tx, levels[0][0], vec![levels.last().unwrap()[0]])
 		.await
 		.unwrap_err();
-	let database = error.as_database_error().unwrap();
-	assert_eq!(database.code().as_deref(), Some("23514"), "{error}");
-	assert_eq!(
-		database.constraint(),
-		Some("tasks_dependency_cycle"),
-		"{error}"
-	);
+	tx.rollback().await.unwrap();
+	assert_app_constraint(error, "23514", "tasks_dependency_cycle");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -2717,16 +2757,13 @@ async fn task_dependencies_enforce_existence_ownership_and_reverse_changes(
 	);
 
 	// The fresh baseline retains the same ownership and reverse-edge guards.
-	sqlx::query(&dependencies_update())
-		.bind(task.id)
-		.bind(Vec::<uuid::Uuid>::new())
-		.execute(f.store.pool.fixture_driver())
+	let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+	set_task_dependencies_in(&mut tx, task.id, Vec::new())
 		.await
 		.unwrap();
-	sqlx::query(&delete_task())
-		.bind(target.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	tx.commit().await.unwrap();
+	let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+	delete_task_in(&mut tx, target.id).await.unwrap();
+	tx.commit().await.unwrap();
 	cleanup(f, &url, &schema).await;
 }

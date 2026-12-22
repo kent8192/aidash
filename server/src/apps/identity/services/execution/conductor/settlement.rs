@@ -51,6 +51,38 @@ pub(crate) async fn held_work_revision(
 		.and_then(|(seat, _)| team.runtime.work.held_revision(seat)))
 }
 
+/// Whether an External Agent seat still holds an Ask by ID. It answers each one by
+/// its ID before it ends, so one that is left arrived meanwhile. Its closing text
+/// belongs to other work and must not answer this Ask (ADR 0252 §3).
+fn holds_keyed_ask(team: &Saved, seat: &str) -> bool {
+	team.runtime
+		.members
+		.get(seat)
+		.is_some_and(|member| member.external_agent.is_some())
+		&& team
+			.runtime
+			.work
+			.held_requests(seat)
+			.iter()
+			.any(|request| request.request_id.is_some())
+}
+
+/// [`holds_keyed_ask`] for the seat `run` works in, under the Card's head lock.
+pub(crate) async fn seat_was_asked_again(
+	tx: &mut dyn TransactionExecutor,
+	card: Uuid,
+	run: Uuid,
+) -> Result<bool> {
+	let Some(team) = super::journal::read(tx, card).await? else {
+		return Ok(false);
+	};
+	Ok(team
+		.runtime
+		.members
+		.iter()
+		.any(|(seat, member)| member.run == Some(run) && holds_keyed_ask(&team, seat)))
+}
+
 #[derive(Debug)]
 pub(crate) enum End {
 	Completion,
@@ -104,7 +136,7 @@ pub(crate) async fn lock_card(
 /// writes share it too (guard_conducted_task_write, execution 0315).
 /// Settlement can be reached with another Run already held; a cycle through
 /// that Run ends as a deadlock error, which the transaction owner retries.
-pub(super) async fn lock_card_thread(
+pub(crate) async fn lock_card_thread(
 	tx: &mut dyn TransactionExecutor,
 	card: Uuid,
 ) -> Result<Option<String>> {
@@ -239,6 +271,11 @@ pub(crate) async fn ended(
 	};
 
 	let wake_for_node = node_holder.is_some();
+	if completion.is_some_and(|c| !c.failed()) && holds_keyed_ask(&team, &holder) {
+		return Err(Error::Conflict(
+			"another Ask arrived while the External Agent seat ended".into(),
+		));
+	}
 	if let Some(completion) = completion.filter(|c| !c.failed() && !c.text.trim().is_empty()) {
 		// A Node cannot read an unpinned attachment, so the files on the
 		// Completion Message travel with it (#1521 decision 9). The Message
@@ -309,7 +346,7 @@ pub(crate) async fn ended(
 	// A Node may have been dispatched after the Conductor began waiting.
 	// Its Task is then absent from the wait's original list of Tasks.
 	if wake_for_node {
-		let receiver = RunInput::inbox_receiver(&mut **tx, conductor).await?;
+		let receiver = RunInput::read_run(&mut **tx, conductor).await?;
 		if !closing(&receiver)
 			&& (!receiver.is_local(store.deployment.as_str())
 				|| !goals::task(&mut **tx, receiver.task_id, false)
@@ -423,6 +460,31 @@ async fn completion_attachments(
 			Ok(ConfirmedAttachment { id: *id, sha256 })
 		})
 		.collect()
+}
+
+pub(crate) async fn could_not(
+	tx: &mut dyn TransactionExecutor,
+	task: &mut Task,
+	detail: Option<String>,
+) -> Result<()> {
+	let outcome = aidash_domain::goal::TaskOutcome::CouldNot;
+	crate::database::lock_order::execute_update_for_mode(
+		tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("outcome", outcome.as_str())
+				.value("outcome_reason", detail.clone())
+				.and_where(Expr::col("id").eq(Expr::value(task.id)));
+		},
+	)
+	.await?;
+	task.outcome = Some(outcome);
+	task.outcome_reason = detail;
+	Ok(())
 }
 
 pub(crate) async fn failed(
@@ -616,6 +678,7 @@ mod tests {
 			subnode: None,
 			stream: Some(journal::stream(&mut *tx, card.id).await.unwrap()),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		team.change(
@@ -753,6 +816,7 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -801,6 +865,7 @@ mod tests {
 			subnode: Some(SubnodeId(card.id)),
 			stream: Some(stream),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		team.append_in(
@@ -887,6 +952,7 @@ mod tests {
 			&store,
 			&mut *tx,
 			JournalChange::Routed(JournalRoute::Asked {
+				request_id: None,
 				from: "lead".into(),
 				thread: "lead-holder".into(),
 				to: "holder".into(),
@@ -902,6 +968,7 @@ mod tests {
 			&store,
 			&mut *tx,
 			JournalChange::Routed(JournalRoute::Asked {
+				request_id: None,
 				from: "holder".into(),
 				thread: "holder-peer".into(),
 				to: "peer".into(),
@@ -991,9 +1058,27 @@ mod tests {
 	}
 
 	#[rstest::rstest]
+	#[case(None, false, false)]
+	#[case(
+		Some(aidash_domain::ControlSource::DeploymentAdministrator),
+		false,
+		false
+	)]
+	#[case(Some(aidash_domain::ControlSource::Tenant), false, false)]
+	#[case(Some(aidash_domain::ControlSource::System), false, false)]
+	#[case(
+		Some(aidash_domain::ControlSource::DeploymentAdministrator),
+		true,
+		true
+	)]
+	#[case(Some(aidash_domain::ControlSource::Tenant), true, true)]
+	#[case(Some(aidash_domain::ControlSource::Tenant), true, false)]
 	#[tokio::test]
 	async fn orphaned_work_stop_effects_cancel_peers_leaving_orphan_untouched(
 		#[future] database: DatabaseFixture,
+		#[case] pause: Option<aidash_domain::ControlSource>,
+		#[case] team_stop: bool,
+		#[case] parent: bool,
 	) {
 		let database = database.await;
 		database.tenant("acme").await;
@@ -1066,6 +1151,7 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -1114,6 +1200,7 @@ mod tests {
 			subnode: Some(SubnodeId(card.id)),
 			stream: Some(stream),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		team.append_in(
@@ -1243,6 +1330,7 @@ mod tests {
 			&store,
 			&mut *tx,
 			JournalChange::Routed(JournalRoute::Asked {
+				request_id: None,
 				from: "lead".into(),
 				thread: "lead-holder".into(),
 				to: "holder".into(),
@@ -1326,6 +1414,25 @@ mod tests {
 		}
 		holder.rollback().await.unwrap();
 
+		if let Some(source) = pause {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			store
+				.control_one_in_as(
+					&mut *tx,
+					peer_run.id,
+					aidash_domain::RunControlAction::Pause,
+					source,
+				)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			let mut check = store.pool.begin(&scope).await.unwrap();
+			assert!(matches!(
+				super::super::teams::require_replaceable(&mut *check, peer_run.id).await,
+				Err(crate::Error::Conflict(_))
+			));
+			check.rollback().await.unwrap();
+		}
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		let locked = lock_card(&mut *tx, holder_task.id)
 			.await
@@ -1333,26 +1440,58 @@ mod tests {
 			.expect("locked card");
 		let updated_holder = goals::task(&mut *tx, holder_task.id, false).await.unwrap();
 
-		let end = ended(
-			&store,
-			&mut tx,
-			Some(locked),
-			&updated_holder,
-			Some(holder_run.id),
-			None,
-			Some("crashed"),
-		)
-		.await
-		.unwrap();
-		assert!(matches!(end, End::Orphaned(_)), "{end:?}");
-
+		if team_stop {
+			let mut saved = super::journal::read(&mut *tx, card.id)
+				.await
+				.unwrap()
+				.unwrap();
+			stops::stop_locked(
+				&mut tx,
+				&store,
+				"acme",
+				card.id,
+				lead_run.id,
+				&mut saved,
+				"team stop",
+				None,
+			)
+			.await
+			.unwrap();
+		} else {
+			let end = ended(
+				&store,
+				&mut tx,
+				Some(locked),
+				&updated_holder,
+				Some(holder_run.id),
+				None,
+				Some("crashed"),
+			)
+			.await
+			.unwrap();
+			assert!(matches!(end, End::Orphaned(_)), "{end:?}");
+		}
 		let reloaded = super::journal::read(&mut *tx, card.id)
 			.await
 			.unwrap()
 			.unwrap();
 		assert!(reloaded.state.stopped.is_some());
-		assert_eq!(reloaded.state.orphaned_by, Some(holder_task.id));
-		assert!(reloaded.state.has_unconfirmed_run_end(peer_run.id));
+		assert_eq!(
+			reloaded.state.orphaned_by,
+			(!team_stop).then_some(holder_task.id)
+		);
+		assert_eq!(
+			reloaded.state.has_unconfirmed_run_end(peer_run.id),
+			pause.is_none()
+		);
+		assert_eq!(
+			reloaded
+				.state
+				.deferred_stops
+				.awaiting_human
+				.contains_key(&peer_run.id),
+			pause.is_some()
+		);
 		let unended = stops::unended_runs(&mut *tx, &reloaded).await.unwrap();
 		assert!(unended.contains(&prior_run.id), "{unended:?}");
 		assert!(unended.contains(&peer_run.id), "{unended:?}");
@@ -1363,23 +1502,81 @@ mod tests {
 				.await
 				.unwrap()
 				.status,
-			TaskStatus::Cancelled
+			if pause.is_some() {
+				TaskStatus::Running
+			} else {
+				TaskStatus::Cancelled
+			}
 		);
 		assert_eq!(
 			RunInput::locked_run(&mut *tx, peer_run.id)
 				.await
 				.unwrap()
 				.control,
-			RunControl::Cancelled
+			if pause.is_some() {
+				RunControl::Paused
+			} else {
+				RunControl::Cancelled
+			}
 		);
 		assert_eq!(
 			goals::task(&mut *tx, holder_task.id, false)
 				.await
 				.unwrap()
 				.status,
-			TaskStatus::Running,
+			if team_stop {
+				TaskStatus::Cancelled
+			} else {
+				TaskStatus::Running
+			},
 			"Stop::Orphaned must not cancel the orphaned holder Task itself"
 		);
 		tx.commit().await.unwrap();
+		if let Some(source) = pause {
+			use super::journal::reconcile::{reconcile_subnode, tests::test_federation};
+			let fed = test_federation(store.clone());
+			reconcile_subnode(&fed, &scope, card.id).await.unwrap();
+			assert_eq!(
+				store.run(&scope, peer_run.id).await.unwrap().control,
+				RunControl::Paused
+			);
+			if parent {
+				let mut tx = store.pool.begin(&scope).await.unwrap();
+				stops::stop_thread_and_planned_subnodes(
+					&mut *tx,
+					&store,
+					card.id,
+					"human cancelled",
+					"cancel-parent",
+				)
+				.await
+				.unwrap();
+				tx.commit().await.unwrap();
+			} else {
+				store
+					.control(&scope, peer_run.id, aidash_domain::RunControlAction::Resume)
+					.await
+					.unwrap();
+			}
+			reconcile_subnode(&fed, &scope, card.id).await.unwrap();
+			let preserve =
+				parent && source == aidash_domain::ControlSource::DeploymentAdministrator;
+			assert_eq!(
+				store.run(&scope, peer_run.id).await.unwrap().control,
+				if preserve {
+					RunControl::Paused
+				} else {
+					RunControl::Cancelled
+				}
+			);
+			assert_eq!(
+				store.task(&scope, peer_task.id).await.unwrap().status,
+				if preserve {
+					TaskStatus::Running
+				} else {
+					TaskStatus::Cancelled
+				}
+			);
+		}
 	}
 }

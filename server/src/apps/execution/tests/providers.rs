@@ -35,14 +35,13 @@ fn config(
 		reasoning_effort: None,
 		context_window: 128000,
 		compaction_threshold: None,
-		provider_max_output_tokens: 65536,
+		provider_max_output_tokens: Some(65536),
 		max_images_per_request: None,
 		modalities: vec!["text".into()],
 		media_routes: vec![],
 		cost: json!({}),
 		cache_mode: None,
 		provider_route: None,
-		estimate_diagnostics: None,
 		reasoning_passback: None,
 	}
 }
@@ -55,18 +54,23 @@ fn model_configuration_uses_the_catalog_limit_and_preserves_legacy_records() {
 		"modalities":["text"], "cost":{}
 	}))
 	.unwrap();
-	assert_eq!(selected.provider_max_output_tokens, 65536);
+	assert_eq!(selected.provider_max_output_tokens, Some(65536));
 
 	let mut missing = json!(selected);
 	missing
 		.as_object_mut()
 		.unwrap()
 		.remove("provider_max_output_tokens");
-	assert!(serde_json::from_value::<ModelConfig>(missing).is_err());
+	assert_eq!(
+		serde_json::from_value::<ModelConfig>(missing)
+			.unwrap()
+			.provider_max_output_tokens,
+		None
+	);
 }
 
 #[rstest::rstest]
-fn local_model_registration_requires_a_valid_catalog_output_limit() {
+fn keyless_registration_validates_an_optional_output_limit() {
 	let mut entry: Entry = serde_json::from_value(json!({
 		"id":"router-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Router model"},"description":{"en":"Test model"},
@@ -84,7 +88,7 @@ fn local_model_registration_requires_a_valid_catalog_output_limit() {
 		.as_object_mut()
 		.unwrap()
 		.remove("provider_max_output_tokens");
-	assert!(validate(&entry).is_err());
+	validate(&entry).unwrap();
 }
 
 #[rstest::rstest]
@@ -114,6 +118,7 @@ fn media_admission_requires_a_current_route_covering_every_selected_format() {
 	let mut model = config("openrouter", "https://openrouter.ai/api/v1".into());
 	model.modalities = vec!["text".into(), "image".into(), "audio".into()];
 	let route = MediaRouteEvidence {
+		compression_opt_out: None,
 		tag: "provider/exact".into(),
 		formats: vec!["image/png".into(), "wav".into()],
 		source: "bounded verification".into(),
@@ -150,7 +155,7 @@ async fn openrouter_enforces_zdr_and_preserves_reasoning_tools_and_usage(
 	] {
 		let mut model_config = config("openrouter", endpoint.clone());
 		model_config.reasoning_effort = effort;
-		let max_output_tokens = model_config.provider_max_output_tokens;
+		let max_output_tokens = None;
 		let model = fixture_provider(client.clone(), model_config).unwrap();
 		for with_tools in [true, false] {
 			let response = model
@@ -177,9 +182,7 @@ async fn openrouter_enforces_zdr_and_preserves_reasoning_tools_and_usage(
 						tool_choice_none: false,
 						in_history_exposure: false,
 						routing_run: None,
-						disable_provider_transforms: false,
 						input_format: Default::default(),
-						estimate: Default::default(),
 					},
 					&NoProgress,
 				)
@@ -193,7 +196,7 @@ async fn openrouter_enforces_zdr_and_preserves_reasoning_tools_and_usage(
 					.unwrap(),
 				json!({"task":"Read notes"})
 			);
-			assert_eq!(request["max_tokens"], 65536);
+			assert!(request.get("max_tokens").is_none());
 			assert!(request.get("max_completion_tokens").is_none());
 			assert_eq!(request["stream"], true);
 			assert_eq!(request["stream_options"], json!({"include_usage": true}));
@@ -242,7 +245,7 @@ async fn openrouter_sends_cache_control_only_to_opted_in_explicit_routes(
 			..native::native_context(&Default::default(), &json!({"task":"Read notes"}))
 		}),
 		tools: vec![],
-		max_output_tokens: 1024,
+		max_output_tokens: None,
 		response_format: None,
 		media_anchors: Default::default(),
 		content_parts: vec![],
@@ -251,9 +254,7 @@ async fn openrouter_sends_cache_control_only_to_opted_in_explicit_routes(
 		tool_choice_none: false,
 		in_history_exposure: false,
 		routing_run: None,
-		disable_provider_transforms: false,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	};
 	let mut explicit = config("openrouter", endpoint.clone());
 	explicit.model_id = "anthropic/claude-fixture".into();
@@ -321,6 +322,7 @@ async fn openrouter_sends_ordered_native_image_and_audio_parts(
 	let mut model_config = config("openrouter", endpoint);
 	model_config.modalities = vec!["text".into(), "image".into(), "audio".into()];
 	model_config.media_routes.push(MediaRouteEvidence {
+		compression_opt_out: None,
 		tag: "fixture/verified".into(),
 		formats: vec!["image/png".into(), "wav".into()],
 		source: "bounded fixture verification".into(),
@@ -337,7 +339,7 @@ async fn openrouter_sends_ordered_native_image_and_audio_parts(
 				instructions: "Inspect the media".into(),
 				context: json!({"run_message":"Describe the attachment"}).into(),
 				tools: vec![],
-				max_output_tokens: 512,
+				max_output_tokens: None,
 				response_format: None,
 				media_anchors: Default::default(),
 				content_parts: vec![
@@ -357,9 +359,7 @@ async fn openrouter_sends_ordered_native_image_and_audio_parts(
 				tool_choice_none: false,
 				in_history_exposure: false,
 				routing_run: None,
-				disable_provider_transforms: false,
 				input_format: Default::default(),
-				estimate: Default::default(),
 			},
 			&NoProgress,
 		)
@@ -439,6 +439,7 @@ async fn media_route_lookup_obeys_the_total_inference_deadline(
 	model_config.request_timeout_secs = Some(1);
 	model_config.modalities.push("image".into());
 	model_config.media_routes.push(MediaRouteEvidence {
+		compression_opt_out: None,
 		tag: "fixture/verified".into(),
 		formats: vec!["image/png".into()],
 		source: "fixture verification".into(),
@@ -454,7 +455,7 @@ async fn media_route_lookup_obeys_the_total_inference_deadline(
 				instructions: String::new(),
 				context: json!({}).into(),
 				tools: vec![],
-				max_output_tokens: 128,
+				max_output_tokens: None,
 				response_format: None,
 				media_anchors: Default::default(),
 				content_parts: vec![ContentPart::Image {
@@ -466,9 +467,7 @@ async fn media_route_lookup_obeys_the_total_inference_deadline(
 				tool_choice_none: false,
 				in_history_exposure: false,
 				routing_run: None,
-				disable_provider_transforms: false,
 				input_format: Default::default(),
-				estimate: Default::default(),
 			},
 			&NoProgress,
 		),
@@ -587,7 +586,7 @@ async fn unavailable_zdr_endpoint_does_not_retry_without_zdr(
 					instructions: "test".into(),
 					context: json!({}).into(),
 					tools: vec![],
-					max_output_tokens: 512,
+					max_output_tokens: None,
 					response_format: None,
 					media_anchors: Default::default(),
 					content_parts: vec![],
@@ -596,9 +595,7 @@ async fn unavailable_zdr_endpoint_does_not_retry_without_zdr(
 					tool_choice_none: false,
 					in_history_exposure: false,
 					routing_run: None,
-					disable_provider_transforms: false,
 					input_format: Default::default(),
-					estimate: Default::default(),
 				},
 				&NoProgress,
 			)
@@ -631,7 +628,7 @@ async fn upstream_media_rejection_keeps_its_status_and_safe_reason(
 				instructions: "test".into(),
 				context: json!({}).into(),
 				tools: vec![],
-				max_output_tokens: 512,
+				max_output_tokens: None,
 				response_format: None,
 				media_anchors: Default::default(),
 				content_parts: vec![],
@@ -640,16 +637,14 @@ async fn upstream_media_rejection_keeps_its_status_and_safe_reason(
 				tool_choice_none: false,
 				in_history_exposure: false,
 				routing_run: None,
-				disable_provider_transforms: false,
 				input_format: Default::default(),
-				estimate: Default::default(),
 			},
 			&NoProgress,
 		)
 		.await
 		.unwrap_err();
 	assert!(
-		matches!(error, aidash_application::Error::ProviderRejected { status: 413, ref reason } if reason == "provider_input_too_large: openrouter refused the input to vendor/fixture-model as too large: Audio exceeds the provider limit"),
+		matches!(error, aidash_application::Error::ProviderInputTooLarge { status: 413, ref reason } if reason == "provider_input_too_large: openrouter refused the input to vendor/fixture-model as too large: Audio exceeds the provider limit"),
 		"{error:?}"
 	);
 	drop(server);
@@ -674,7 +669,7 @@ async fn upstream_errors_cannot_echo_unrecognized_media_or_secret_data(
 				instructions: "test".into(),
 				context: json!({}).into(),
 				tools: vec![],
-				max_output_tokens: 512,
+				max_output_tokens: None,
 				response_format: None,
 				media_anchors: Default::default(),
 				content_parts: vec![],
@@ -683,9 +678,7 @@ async fn upstream_errors_cannot_echo_unrecognized_media_or_secret_data(
 				tool_choice_none: false,
 				in_history_exposure: false,
 				routing_run: None,
-				disable_provider_transforms: false,
 				input_format: Default::default(),
-				estimate: Default::default(),
 			},
 			&NoProgress,
 		)
@@ -825,7 +818,7 @@ async fn keyless_inference_to_an_unpermitted_private_origin_sends_nothing(
 				instructions: "Follow the task".into(),
 				context: json!({"task":"Read notes"}).into(),
 				tools: vec![],
-				max_output_tokens: 64,
+				max_output_tokens: None,
 				response_format: None,
 				media_anchors: Default::default(),
 				content_parts: vec![],
@@ -834,9 +827,7 @@ async fn keyless_inference_to_an_unpermitted_private_origin_sends_nothing(
 				tool_choice_none: false,
 				in_history_exposure: false,
 				routing_run: None,
-				disable_provider_transforms: false,
 				input_format: Default::default(),
-				estimate: Default::default(),
 			},
 			&NoProgress,
 		)

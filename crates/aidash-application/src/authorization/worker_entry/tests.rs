@@ -1,6 +1,6 @@
 use super::*;
 use crate::Error;
-use aidash_domain::{RawRun, context::Context};
+use aidash_domain::{RawRun, context::Context, registry::AgentConfig};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use serde_json::json;
@@ -111,7 +111,7 @@ impl WorkerEntryRepository<Scope> for Repository {
 		scope: &mut Scope,
 		run: &RunMetadata,
 		read_context: bool,
-	) -> Result<AgentConfig> {
+	) -> Result<crate::authorization::execution::guard::AuthorizedRunTarget> {
 		assert!(!scope.remote);
 		assert_eq!(run.thread_id, Uuid::from_u128(3));
 		self.step(if read_context {
@@ -120,7 +120,11 @@ impl WorkerEntryRepository<Scope> for Repository {
 			"authorize_delivery"
 		})
 		.await?;
-		Ok(agent(self.0.lock().unwrap().files))
+		Ok(
+			crate::authorization::execution::guard::AuthorizedRunTarget::Internal(Box::new(agent(
+				self.0.lock().unwrap().files,
+			))),
+		)
 	}
 	async fn initialize(&self, scope: &Scope, run: &Run, config: &AgentConfig) -> Result<()> {
 		assert!(!scope.remote);
@@ -165,7 +169,12 @@ async fn local_execution_authorizes_before_optional_initialization(
 	run.control = control;
 	let entry = execution(&repository, &run).await.unwrap();
 	assert!(!entry.remote);
-	assert_eq!(entry.agent.core_capabilities.enabled(), files);
+	let crate::authorization::execution::guard::AuthorizedRunTarget::Internal(admitted) =
+		&entry.agent
+	else {
+		panic!("expected internal agent target");
+	};
+	assert_eq!(admitted.core_capabilities.enabled(), files);
 	let mut expected = vec!["receiver", "local", "authorize_execution", "scratch"];
 	assert_eq!(entry.scratch_space_id, Some(Uuid::from_u128(42)));
 	if initialized {

@@ -175,13 +175,14 @@ impl Drop for Publication {
 impl Publication {
 	/// A SQL rejection at COMMIT (for example a deferred constraint) differs
 	/// from a lost reply. Preserve the original driver cause in both cases.
+	/// A transaction without events needs the same distinction: its changes
+	/// may be durable, so a caller must not repeat them as if they were lost.
 	pub(crate) fn committed(self, reply: Result<()>) -> Result<()> {
 		match reply {
 			Ok(()) => {
 				self.finished(true, true);
 				Ok(())
 			}
-			Err(cause) if self.0.is_none() => Err(cause),
 			Err(cause) => {
 				let rejected =
 					cause
@@ -199,7 +200,7 @@ impl Publication {
 				} else {
 					Err(DatabaseError::new(
 						DatabaseErrorKind::Transaction,
-						"event commit unconfirmed; reconcile the original operation",
+						"commit unconfirmed; reconcile the original operation",
 					)
 					.with_code("08007")
 					.with_source(cause)

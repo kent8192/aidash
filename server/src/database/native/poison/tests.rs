@@ -189,7 +189,7 @@ async fn erased_savepoint_rollback_invalidates_authority_locks(
 #[tokio::test]
 async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: DatabaseFixture) {
 	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
 	let db = database.await;
 	db.tenant("locked").await;
@@ -198,10 +198,20 @@ async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: Database
 		.column("name")
 		.from("tenants")
 		.and_where(Expr::col("name").eq("locked"))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
+		.to_owned();
 	let mut blocker = pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(&lock).execute(&mut *blocker).await.unwrap();
+	crate::database::lock_order::query_all(
+		&mut *blocker,
+		crate::database::lock_order::LockResource::Tenants,
+		vec![crate::database::lock_order::LockKey::Text("locked".into())],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		lock.clone(),
+		None,
+		None,
+	)
+	.await
+	.unwrap();
 	let mut owner = pool.begin(&TEST_FIXTURE).await.unwrap();
 	let write = Query::update()
 		.table(Alias::new("nodes"))
@@ -217,7 +227,16 @@ async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: Database
 		1
 	);
 	{
-		let mut waiting = Box::pin(native::query(&lock).execute(&mut *owner));
+		let mut waiting = Box::pin(crate::database::lock_order::query_all(
+			&mut *owner,
+			crate::database::lock_order::LockResource::Tenants,
+			vec![crate::database::lock_order::LockKey::Text("locked".into())],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			lock,
+			None,
+			None,
+		));
 		assert!(futures_util::poll!(&mut waiting).is_pending());
 	}
 	blocker.rollback().await.unwrap();
@@ -707,14 +726,16 @@ mod lost_reply {
 	}
 
 	#[rstest]
-	#[case::applied(true, false)]
-	#[case::absent(false, false)]
-	#[case::cleanup(false, true)]
+	#[case::applied(true, false, true)]
+	#[case::absent(false, false, true)]
+	#[case::cleanup(false, true, true)]
+	#[case::without_events(true, false, false)]
 	#[tokio::test]
 	async fn publication_lost_reply_cannot_authorize_a_second_write(
 		#[future] database: DatabaseFixture,
 		#[case] commit_reached_server: bool,
 		#[case] busy: bool,
+		#[case] publishes: bool,
 	) {
 		let db = database.await;
 		let scope = db.tenant("reconcile").await;
@@ -729,10 +750,14 @@ mod lost_reply {
 			event_records::hold_sequence(&mut *holder).await;
 		}
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let id = store
-			.event(&mut tx, None, "test.receipt", json!({"key":"original"}))
-			.await
-			.unwrap();
+		let id = if publishes {
+			store
+				.event(&mut tx, None, "test.receipt", json!({"key":"original"}))
+				.await
+				.unwrap()
+		} else {
+			uuid::Uuid::nil()
+		};
 		let mut owner = tx.into_owner().unwrap();
 		owner.inner = Box::new(LostReply {
 			inner: owner.inner,
@@ -763,7 +788,7 @@ mod lost_reply {
 			assert!(!response.headers.contains_key("retry-after"));
 		}
 		let rows = store.events(&scope, 0, None, 10).await.unwrap();
-		if commit_reached_server {
+		if commit_reached_server && publishes {
 			let event = store.committed_event(&scope, id).await.unwrap();
 			assert_eq!(event.data, json!({"key":"original"}));
 			assert_eq!(rows.len(), 1);

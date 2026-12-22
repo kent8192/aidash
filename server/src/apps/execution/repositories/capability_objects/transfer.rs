@@ -1,27 +1,45 @@
 //! A transfer can outlive its admitting transaction. Its random reservation
 //! ID is a fencing token. Only the owner of a live token can exchange it for
 //! a reference, in the same transaction as the charge and the reference.
-use super::{MAINTENANCE, Release, Runtime, insert_blob};
+use super::{
+	Late, MAINTENANCE, Placed, Release, Runtime, SETTLE_POLICY, Target, Transfer, delete_released,
+	insert_blob,
+};
 use crate::{
 	Error, Result,
-	database::native::{self, Pool, Transaction},
+	apps::execution::repositories::blob_fencing,
+	database::{
+		leased_settlement::{self, SettlementError},
+		native::{self, Pool, Transaction},
+	},
 };
 use aidash_application::tenancy::TenancyScope;
+use futures_util::StreamExt as _;
 use reinhardt::query::{
 	Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr,
 };
-use std::time::Duration;
+use std::{sync::Mutex, task::Poll, time::Duration};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 const TABLE: &str = "core_blob_uploads";
+
+const LEASE_MINUTES: i32 = 2;
+const LEASE: Duration = Duration::from_secs(LEASE_MINUTES as u64 * 60);
+const BEAT: Duration = Duration::from_secs(30);
+/// How soon a beat that met contention is repeated.
+const BEAT_RETRY: Duration = Duration::from_secs(5);
+/// Stop this long before the last confirmed lease ends, so that the last renewal
+/// and the end of the transfer fit before another owner may collect its bytes.
+const LEASE_MARGIN: Duration = Duration::from_secs(10);
 
 fn now() -> SimpleExpr {
 	SimpleExpr::FunctionCall("clock_timestamp".into_iden(), vec![])
 }
 
-fn deadline() -> SimpleExpr {
-	// Use the writer's clock on all replicas. The heartbeat runs every 30s.
+fn deadline_expr() -> SimpleExpr {
+	// Use the writer's clock on all replicas. The heartbeat runs every [`BEAT`].
 	now().add(SimpleExpr::FunctionCall(
 		"make_interval".into_iden(),
 		vec![
@@ -30,7 +48,7 @@ fn deadline() -> SimpleExpr {
 			Expr::value(0).into(),
 			Expr::value(0).into(),
 			Expr::value(0).into(),
-			Expr::value(2).into(),
+			Expr::value(LEASE_MINUTES).into(),
 		],
 	))
 }
@@ -55,42 +73,32 @@ fn changed() -> Error {
 
 /// Don't wait behind an earlier collector or another publisher while
 /// holding the upload row. The client can resume from the committed offset.
-async fn try_blob(tx: &mut Transaction, tenant: &str, hash: &str) -> Result<Option<i64>> {
-	let key = format!("core-blob:{tenant}:{hash}");
-	let acquired = crate::database::lock_order::try_advisory_xact(
-		tx.as_mut(),
-		crate::database::lock_order::LockResource::AdvisoryBlob,
-		crate::database::lock_order::LockKey::Text(key.clone()),
-		vec![SimpleExpr::FunctionCall(
-			"hashtextextended".into_iden(),
-			vec![Expr::value(key).into(), Expr::value(0_i64).into()],
-		)],
-	)
-	.await?;
-	if !acquired {
+async fn try_blob(
+	tx: &mut Transaction,
+	tenant: &str,
+	hash: &str,
+) -> Result<Option<blob_fencing::Catalogued>> {
+	if !blob_fencing::try_lock_digest(tx, tenant, hash).await? {
 		return Err(busy());
 	}
-	native::query_scalar(
-		&Query::select()
-			.column("size")
-			.from("core_blobs")
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("digest").eq(hash))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await
+	// A digest being collected cannot be republished until its marker
+	// clears (ADR 0255 §1a). The client resumes once it has.
+	if blob_fencing::deleting(tx, tenant, hash).await? {
+		return Err(busy());
+	}
+	blob_fencing::catalogued(tx, tenant, hash).await
 }
 
 /// The store acknowledged a conditional write or a verified reuse.
 pub(crate) struct Stored {
 	id: Uuid,
 	hash: String,
+	placed: Placed,
 }
 
 struct Bound {
 	hash: String,
-	prior: Option<i64>,
+	target: Target,
 }
 
 pub(crate) struct Reservation {
@@ -103,6 +111,9 @@ pub(crate) struct Reservation {
 	upload: Uuid,
 	size: i64,
 	assembling: bool,
+	/// When the last lease known to be committed began, by this process's clock
+	/// and never later than by the writer's.
+	confirmed: Mutex<Instant>,
 }
 
 impl Drop for Reservation {
@@ -114,7 +125,10 @@ impl Drop for Reservation {
 				self.pool.clone(),
 				self.tenant.clone(),
 				self.id,
-				self.bound.take().map(|bound| bound.hash),
+				self.bound.take().map(|bound| Late {
+					digest: bound.hash,
+					generation: bound.target.writes_at(),
+				}),
 			);
 		}
 	}
@@ -132,6 +146,7 @@ impl Runtime {
 		assembling: bool,
 	) -> Result<Reservation> {
 		let id = Uuid::new_v4();
+		let confirmed = Mutex::new(Instant::now());
 		if !assembling {
 			self.check_upload_quota(tx, tenant, size, false, 0).await?;
 		}
@@ -145,6 +160,7 @@ impl Runtime {
 					"tus_id",
 					"assembling",
 					"lease_until",
+					"purpose",
 				])
 				.values_expr(vec![
 					Expr::value(id).into(),
@@ -152,7 +168,8 @@ impl Runtime {
 					Expr::value(size).into(),
 					Expr::value(upload).into(),
 					Expr::value(assembling).into(),
-					deadline(),
+					deadline_expr(),
+					Expr::value("tus").into(),
 				])
 				.map_err(Error::Invalid)?
 				.to_string(PostgresQueryBuilder),
@@ -169,6 +186,7 @@ impl Runtime {
 			upload,
 			size,
 			assembling,
+			confirmed,
 		})
 	}
 
@@ -189,14 +207,25 @@ impl Runtime {
 		Ok(tokio::fs::File::from_std(file))
 	}
 
+	/// Release one page of expired transfers and staging reservations. Returns
+	/// where the next page starts while there is one.
+	///
+	/// All rows of the page are released first, so a slow object store never
+	/// holds back a reservation or its quota. Their objects are deleted after
+	/// that, a few at a time, and none starts later than `deletes` after the
+	/// page did. What is left stays behind its durable marker for
+	/// `deletion::reconcile`, which runs in another loop.
+	///
 	/// Advance even on a busy lock or failed delete. Otherwise the same
 	/// inaccessible first page could prevent recovery for every other Tenant.
 	pub(crate) async fn reap_transfers(
 		&self,
 		pool: &Pool,
 		after: Option<Uuid>,
+		deletes: Duration,
 	) -> Result<Option<Uuid>> {
 		const BATCH: u64 = 32;
+		const DELETES: usize = 4;
 		let mut query = Query::select();
 		query
 			.columns(["tenant", "id"])
@@ -218,13 +247,45 @@ impl Runtime {
 			.last()
 			.filter(|_| candidates.len() == BATCH as usize)
 			.map(|(_, id)| *id);
-		for (tenant, id) in candidates {
-			if let Err(error) = self
-				.release_upload(pool, &tenant, id, Release::Expired)
-				.await
-			{
-				tracing::warn!(%error, %id, "expired blob transfer cleanup pending");
+		let started = tokio::time::Instant::now();
+		let mut pending = candidates;
+		loop {
+			let (mut marked, mut held) = (Vec::new(), Vec::new());
+			for (tenant, id) in pending {
+				match self.release_row(pool, &tenant, id, Release::Expired).await {
+					Ok(Some(released)) => {
+						marked.extend(released.marked);
+						if let Err(error) = self.remove_upload_files(id).await {
+							tracing::warn!(%error, %id, "expired blob transfer files remain");
+						}
+					}
+					Ok(None) => held.push((tenant, id)),
+					Err(error) => {
+						let error = error.into_error();
+						tracing::warn!(%error, %id, "expired blob transfer cleanup pending");
+					}
+				}
 			}
+			if marked.is_empty() {
+				break;
+			}
+			let blobs = self.blob_store().await?;
+			futures_util::stream::iter(marked)
+				.for_each_concurrent(DELETES, |marked| {
+					let (pool, blobs) = (pool.clone(), blobs.clone());
+					async move {
+						if started.elapsed() < deletes {
+							delete_released(pool, blobs, marked).await;
+						}
+					}
+				})
+				.await;
+			// Another row of a digest marked above waited for that marker.
+			// Each round releases at least one row, so this ends.
+			if held.is_empty() || started.elapsed() >= deletes {
+				break;
+			}
+			pending = held;
 		}
 		Ok(next)
 	}
@@ -237,6 +298,62 @@ impl Runtime {
 	) -> Result<()> {
 		self.check_upload_quota(tx, tenant, additional, true, 0)
 			.await
+	}
+}
+
+/// Run `operation` while `renew` extends its lease, and stop it before the last
+/// confirmed lease ends. `renew` tells whether it is known to have succeeded.
+///
+/// The end is checked against the clock before each poll of `operation`, not only
+/// by a timer: a task that was not scheduled for a while must not write once more
+/// before it notices that its lease is over.
+pub(super) async fn keep_alive<T, Renewed>(
+	confirmed: &Mutex<Instant>,
+	mut renew: impl FnMut() -> Renewed,
+	operation: impl Future<Output = Result<T>>,
+) -> Result<T>
+where
+	Renewed: Future<Output = Result<bool>>,
+{
+	let last = || {
+		*confirmed
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	};
+	let end = || last() + (LEASE - LEASE_MARGIN);
+	let over = || {
+		tracing::warn!("transfer stopped: its lease could not be renewed");
+		changed()
+	};
+	tokio::pin!(operation);
+	let mut beat = last() + BEAT;
+	loop {
+		let step = std::future::poll_fn(|context| {
+			if Instant::now() >= end() {
+				return Poll::Ready(Err(over()));
+			}
+			operation.as_mut().poll(context)
+		});
+		tokio::select! {
+			biased;
+			result = step => return result,
+			_ = tokio::time::sleep_until(beat.min(end())) => {},
+		}
+		let started = Instant::now();
+		if started >= end() {
+			return Err(over());
+		}
+		let Ok(renewed) = tokio::time::timeout_at(end(), renew()).await else {
+			return Err(over());
+		};
+		beat = if renewed? {
+			*confirmed
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner) = started;
+			started + BEAT
+		} else {
+			Instant::now() + BEAT_RETRY
+		};
 	}
 }
 
@@ -272,31 +389,57 @@ impl Reservation {
 		live.map(|_| ()).ok_or_else(changed)
 	}
 
-	/// Keep the lease alive during long copies. No task outlives the copy.
+	/// Keep the lease alive during long copies. No task outlives the copy, and no
+	/// copy outlives the last lease that was confirmed: after that the sweep may
+	/// collect the bytes this owner is still writing.
 	pub(crate) async fn during<T>(&self, operation: impl Future<Output = Result<T>>) -> Result<T> {
-		tokio::pin!(operation);
-		loop {
-			tokio::select! {
-				result = &mut operation => return result,
-				_ = tokio::time::sleep(Duration::from_secs(30)) => {
-					let scope = TenancyScope::tenant(&self.tenant)?;
-					let mut tx = self.pool.begin(&scope).await?;
-					// A stalled stream must stop renewing once purge is due.
-					crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
-						tx.as_mut(), &self.tenant, false,
-					).await?;
-					let renewed = native::query(
-						&Query::update().table(TABLE)
-							.value_expr("lease_until", deadline())
-							.and_where(self.owns())
-							.to_string(PostgresQueryBuilder),
-					).execute(&mut *tx).await?.rows_affected();
-					if renewed != 1 {
-						return Err(changed());
-					}
-					tx.commit().await?;
+		keep_alive(&self.confirmed, || self.renew(), operation).await
+	}
+
+	/// Whether the lease is known to have been extended.
+	async fn renew(&self) -> Result<bool> {
+		let renewed = leased_settlement::retry_settlement(
+			"capability_transfer_renew",
+			SETTLE_POLICY,
+			|_| async move {
+				let scope = TenancyScope::tenant(&self.tenant)?;
+				let mut tx = self.pool.begin(&scope).await?;
+				// A stalled stream must stop renewing once purge is due.
+				crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
+					tx.as_mut(),
+					&self.tenant,
+					false,
+				)
+				.await?;
+				let renewed = native::query(
+					&Query::update()
+						.table(TABLE)
+						.value_expr("lease_until", deadline_expr())
+						.and_where(self.owns())
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut *tx)
+				.await?
+				.rows_affected();
+				if renewed != 1 {
+					return Err(changed());
 				}
+				tx.commit().await
+			},
+		)
+		.await;
+		match renewed {
+			Ok(()) => Ok(true),
+			// A busy row or a lost reply costs one beat. The lease outlives several,
+			// and repeating a renewal that did take effect only extends it.
+			Err(
+				SettlementError::RetryExhausted { error, .. }
+				| SettlementError::AmbiguousCommit { error, .. },
+			) => {
+				tracing::debug!(id = %self.id, %error, "transfer lease renewal deferred");
+				Ok(false)
 			}
+			Err(error) => Err(error.into_error()),
 		}
 	}
 
@@ -304,11 +447,16 @@ impl Reservation {
 	/// upload metadata. The caller commits this change before any put.
 	pub(crate) async fn bind(&mut self, tx: &mut Transaction, hash: &str) -> Result<()> {
 		let prior = try_blob(tx, &self.tenant, hash).await?;
+		let target = Target::choose(tx, &self.tenant, hash, self.size, prior).await?;
 		let changed_rows = native::query(
 			&Query::update()
 				.table(TABLE)
 				.value("digest", hash.to_owned())
-				.value_expr("lease_until", deadline())
+				.value_expr(
+					"storage_generation",
+					Expr::value(target.generation.get()).into(),
+				)
+				.value_expr("lease_until", deadline_expr())
 				.and_where(self.owns())
 				.and_where(Expr::col("digest").is_null())
 				.to_string(PostgresQueryBuilder),
@@ -326,7 +474,7 @@ impl Reservation {
 		}
 		self.bound = Some(Bound {
 			hash: hash.to_owned(),
-			prior,
+			target,
 		});
 		Ok(())
 	}
@@ -340,12 +488,24 @@ impl Reservation {
 			.hash
 			.parse()
 			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		self.runtime
-			.store_verified(&self.tenant, digest, self.size as u64, bound.prior, input)
+		let placed = self
+			.runtime
+			.store_verified(
+				Transfer {
+					pool: &self.pool,
+					tenant: &self.tenant,
+					reservation: self.id,
+					digest,
+					size: self.size as u64,
+					target: bound.target,
+				},
+				input,
+			)
 			.await?;
 		Ok(Stored {
 			id: self.id,
 			hash: bound.hash.clone(),
+			placed,
 		})
 	}
 
@@ -379,6 +539,26 @@ impl Reservation {
 		Ok(())
 	}
 
+	/// Give the live reservation up to the expiry sweep, which removes exactly
+	/// its generation's object.
+	async fn supersede(&self, tx: &mut Transaction, hash: &str) -> Result<()> {
+		let expired = native::query(
+			&Query::update()
+				.table(TABLE)
+				.value_expr("lease_until", now())
+				.and_where(self.owns())
+				.and_where(Expr::col("digest").eq(hash))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?
+		.rows_affected();
+		if expired != 1 {
+			return Err(changed());
+		}
+		Ok(())
+	}
+
 	/// Caller must record the new owner in this same transaction. A whole
 	/// replaces its parts and is admitted against its net cost under quota.
 	pub(crate) async fn publish(
@@ -392,13 +572,24 @@ impl Reservation {
 		}
 		let hash = stored.hash.as_str();
 		let prior = try_blob(tx, &self.tenant, hash).await?;
-		self.consume(tx, Some(hash)).await?;
-		if let Some(size) = prior {
+		if let Some((size, generation)) = prior {
 			if size != self.size {
 				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 			}
+			if stored
+				.placed
+				.settle(tx, &self.tenant, hash, generation)
+				.await?
+			{
+				self.consume(tx, Some(hash)).await?;
+			} else {
+				// Another writer catalogued the digest at its own generation
+				// first, so this transfer's object is redundant.
+				self.supersede(tx, hash).await?;
+			}
 			return Ok(stored.hash);
 		}
+		self.consume(tx, Some(hash)).await?;
 		if self.assembling {
 			self.runtime
 				.check_assembly_quota(tx, &self.tenant, (self.size - freed).max(0))
@@ -414,7 +605,7 @@ impl Reservation {
 				0,
 			)
 			.await?;
-		insert_blob(tx, &self.tenant, hash, self.size).await?;
+		insert_blob(tx, &self.tenant, hash, self.size, stored.placed.generation).await?;
 		Ok(stored.hash)
 	}
 }

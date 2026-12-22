@@ -7,6 +7,7 @@
 //! the end is uncommitted passes it. The write then waits for the end if, and
 //! only if, it takes the shared Subnode lock first.
 use aidash_server::{domain::Run, federation::Federation, harness::Harness};
+use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
 

@@ -954,21 +954,30 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 			.federation
 			.store
 			.pool
-			.fixture_driver()
-			.begin()
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
-		let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-			.fetch_one(&mut *blocker)
+		let pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+			.scalar_one(&mut *blocker)
 			.await
 			.unwrap();
-		sqlx::query(
-			"SELECT 1 FROM node_registrations WHERE tenant=$1 AND node=$2 AND source_node=$3 FOR UPDATE",
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+		aidash_server::database::lock_order::scalar_one::<i32>(
+			blocker.as_mut(),
+			aidash_server::database::lock_order::LockResource::NodeRegistrations,
+			vec![aidash_server::database::lock_order::LockKey::Text(format!(
+				"{node}:{racing_source}"
+			))],
+			aidash_server::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.expr(Expr::value(1_i32))
+				.from(Alias::new("node_registrations"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant.as_str())))
+				.and_where(Expr::col(Alias::new("node")).eq(Expr::value(node.as_str())))
+				.and_where(Expr::col(Alias::new("source_node")).eq(Expr::value(racing_source)))
+				.to_owned(),
 		)
-		.bind(&tenant)
-		.bind(&node)
-		.bind(racing_source)
-		.fetch_one(&mut *blocker)
 		.await
 		.unwrap();
 		let manual = d.as_person(&alice, "POST", &route, Some(&context),

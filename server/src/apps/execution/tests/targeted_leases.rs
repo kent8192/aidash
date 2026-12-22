@@ -604,8 +604,32 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 		async fn human_answered(&mut self, id: Uuid) -> aidash_application::Result<bool> {
 			self.inner.human_answered(id).await
 		}
-		async fn input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
-			self.inner.input_after(run, seq).await
+		async fn profile_hold_resolved(
+			&mut self,
+			run: Uuid,
+			hold_id: Uuid,
+			hold_generation: u64,
+		) -> aidash_application::Result<bool> {
+			self.inner
+				.profile_hold_resolved(run, hold_id, hold_generation)
+				.await
+		}
+		async fn external_agent_allowance_released(
+			&mut self,
+			run: Uuid,
+			operation: Uuid,
+		) -> aidash_application::Result<Option<bool>> {
+			self.inner
+				.external_agent_allowance_released(run, operation)
+				.await
+		}
+		async fn input_after(
+			&mut self,
+			run: Uuid,
+			seq: i64,
+			filter: aidash_domain::run_input::InputWakeFilter,
+		) -> aidash_application::Result<bool> {
+			self.inner.input_after(run, seq, filter).await
 		}
 		async fn operation_finished(
 			&mut self,
@@ -614,10 +638,11 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 		) -> aidash_application::Result<bool> {
 			self.inner.operation_finished(run, operation).await
 		}
-		async fn thread_event_after(
+		async fn next_wait_event(
 			&mut self,
 			run: Uuid,
-			cursor: i64,
+			after: i64,
+			filter: &aidash_domain::WaitFilter,
 		) -> aidash_application::Result<Option<DateTime<Utc>>> {
 			// Probe from a separate transaction while due() is inspecting this WAITING Run,
 			// using the exact FOR NO KEY UPDATE NOWAIT lock shape of subnodes::lock_for_queue.
@@ -653,22 +678,7 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 				}
 				let _ = other.rollback().await;
 			}
-			self.inner.thread_event_after(run, cursor).await
-		}
-		async fn team_input_after(
-			&mut self,
-			run: Uuid,
-			seq: i64,
-		) -> aidash_application::Result<bool> {
-			self.inner.team_input_after(run, seq).await
-		}
-		async fn team_event_after(
-			&mut self,
-			run: Uuid,
-			cursor: i64,
-			tasks: &[Uuid],
-		) -> aidash_application::Result<Option<DateTime<Utc>>> {
-			self.inner.team_event_after(run, cursor, tasks).await
+			self.inner.next_wait_event(run, after, filter).await
 		}
 		async fn approval(&mut self, id: Uuid) -> aidash_application::Result<Option<Approval>> {
 			self.inner.approval(id).await
@@ -893,4 +903,67 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 		.unwrap();
 	assert_eq!(untouched.lease_owner, None);
 	assert_eq!(untouched.revision, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn atomic_completion_cannot_overtake_a_renewal(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let database = database.await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://atomic-renewal").unwrap(),
+	)
+	.await
+	.unwrap();
+	database.tenant("acme").await;
+	let mut db = database.lease.handle();
+	let owner = Uuid::new_v4();
+	let target = Record {
+		lease_owner: Some(owner),
+		..run
+	};
+	Record::objects()
+		.create_with_conn(&mut db, &target)
+		.await
+		.unwrap();
+	RunLease::objects()
+		.create_with_conn(
+			&mut db,
+			&RunLease {
+				run_id: target.id,
+				tenant: target.tenant.clone(),
+				owner,
+				until: Utc::now() - Duration::minutes(1),
+			},
+		)
+		.await
+		.unwrap();
+	let mut renewal = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	assert!(
+		RunLease::renew(&mut *renewal, target.id, owner, 60)
+			.await
+			.unwrap()
+	);
+	let mut finish = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let (_, leased) = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		Record::lock_with_lease(&mut *finish, target.id),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert!(leased);
+	finish.rollback().await.unwrap();
+	renewal.commit().await.unwrap();
+	let mut retry = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	assert!(
+		Record::lock_with_lease(&mut *retry, target.id)
+			.await
+			.unwrap()
+			.1
+	);
+	retry.rollback().await.unwrap();
 }

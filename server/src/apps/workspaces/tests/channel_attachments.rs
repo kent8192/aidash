@@ -50,7 +50,9 @@ async fn object_blob(app: &EndpointFixture, object_id: Uuid) -> std::path::PathB
 			.fetch_one(app.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	app.runtime
+	// The upload stored the bytes at one generation (ADR 0255 §1a).
+	let generations = app
+		.runtime
 		.store
 		.capabilities
 		.0
@@ -59,10 +61,17 @@ async fn object_blob(app: &EndpointFixture, object_id: Uuid) -> std::path::PathB
 		.join(aidash_server::capabilities::objects::digest(
 			tenant.as_bytes(),
 		))
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
-		.join(&digest)
+		.join(&digest);
+	std::fs::read_dir(&generations)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.map(|entry| entry.path())
+		.next()
+		.unwrap_or(generations)
 }
 
 #[rstest::rstest]

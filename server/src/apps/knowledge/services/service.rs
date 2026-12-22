@@ -307,6 +307,7 @@ pub(crate) struct EmbeddingCall {
 #[async_trait::async_trait]
 impl aidash_application::ports::semantic::embedding::PendingEmbedding for EmbeddingCall {
 	async fn embed(self: Box<Self>) -> aidash_application::Result<Vec<f32>> {
+		crate::database::held::check_released("embedding");
 		let Self {
 			store,
 			mut transport,

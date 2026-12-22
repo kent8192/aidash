@@ -377,5 +377,10 @@ pub(super) async fn reply(
 		&run.executor_subject(&access.node_id),
 	)
 	.await?;
-	Ok(json!({"task_id":task,"wait_seconds":3600}))
+	Ok(
+		aidash_domain::ToolOutcome::Handoff(aidash_domain::HandoffOutcome::Single {
+			task_id: task,
+		})
+		.receipt(),
+	)
 }

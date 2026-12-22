@@ -151,12 +151,17 @@ impl GenerationReservationSession for Session {
 			.column(Alias::new("request_id"))
 			.from(Alias::new("generation_budgets"))
 			.and_where(Expr::col("request_id").eq(Expr::value(job.id)));
+		// The attempt is locked first, so that a finished one is never charged,
+		// and one attempt charges the budgets of several ancestors.
+		let resource = crate::database::lock_order::LockResource::GenerationBudgets;
+		let keys = vec![crate::database::lock_order::LockKey::Uuid(job.id)];
+		let behavior = crate::database::lock_order::late(tx, resource, &keys);
 		let _: Uuid = crate::database::lock_order::scalar_one(
 			tx.as_mut(),
-			crate::database::lock_order::LockResource::GenerationBudgets,
-			vec![crate::database::lock_order::LockKey::Uuid(job.id)],
+			resource,
+			keys,
 			crate::database::lock_order::LockMode::Update,
-			None,
+			behavior,
 			budget_query,
 		)
 		.await?;

@@ -76,15 +76,17 @@ pub(crate) async fn may_read(
 			&LockKey::Uuid(tid),
 			LockMode::NoKeyUpdate,
 		) {
-			// Our transaction already holds an exclusive write fence on this
-			// Thread; issuing `FOR SHARE` would silently promote it to `UPDATE`
-			// inside PostgreSQL and fail the diamond check.
+			// Our transaction already holds a stronger lock on this Thread.
 			native::query(&query.to_string(PostgresQueryBuilder))
 				.fetch_optional(&mut **tx)
 				.await?
 		} else {
-			lock_order::queries::gateway_select_optional(tx, query, GatewayLock::SourceThread(tid))
-				.await?
+			lock_order::queries::gateway_select_optional(
+				tx,
+				query,
+				GatewayLock::SourceThread(tid).late(),
+			)
+			.await?
 		};
 		if found.is_none() {
 			return Ok(false);
@@ -133,12 +135,14 @@ pub(crate) async fn may_read(
 			.from(Alias::new("authorization_threads"))
 			.and_where(Expr::col(("authorization_threads", "thread_id")).eq(Expr::value(reader)))
 			.and_where(Expr::col(("authorization_threads", "tenant")).eq(tenant.as_str()));
+		let keys = vec![LockKey::Uuid(reader)];
+		let behavior = lock_order::late(tx, LockResource::AuthorizationThreads, &keys);
 		lock_order::query_optional(
 			tx.as_mut(),
 			LockResource::AuthorizationThreads,
-			vec![LockKey::Uuid(reader)],
+			keys,
 			LockMode::Share,
-			None,
+			behavior,
 			auth_only,
 			None,
 		)
@@ -147,7 +151,7 @@ pub(crate) async fn may_read(
 		lock_order::queries::gateway_select_optional(
 			tx,
 			requester_query,
-			GatewayLock::Requester(reader),
+			GatewayLock::Requester(reader).late(),
 		)
 		.await?
 	}
@@ -158,7 +162,9 @@ pub(crate) async fn may_read(
 	};
 	match crate::authorization::identity::require_live_subject(&mut **tx, &policy, &subject).await {
 		Ok(()) => {}
-		Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			return Ok(false);
+		}
 		Err(error) => return Err(error),
 	}
 	let Some(owner) = locked_thread_owner(tx, tenant, source.thread, &subject).await? else {

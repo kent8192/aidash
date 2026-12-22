@@ -112,6 +112,7 @@ async fn terminal_delivery_selects_only_due_remote_inputs(
 				.idempotency_key(format!("input-{index}"))
 				.delivery_retry_at(retry)
 				.reference_only(false)
+				.ask_delivery(None)
 				.finish();
 			RunInput::objects()
 				.create_with_conn(&mut db, &record)
@@ -183,7 +184,7 @@ async fn egress_event_obeys_the_atomic_gate_without_directory_or_gate_privileges
 	#[future] database: DatabaseFixture,
 ) {
 	use aidash_server::database::{native, runtime};
-	use reinhardt::query::{LockType, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	use reinhardt::query::Query;
 
 	let db = database.await;
 	let scope = db.tenant("acme").await;

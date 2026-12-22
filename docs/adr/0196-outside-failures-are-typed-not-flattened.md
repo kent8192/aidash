@@ -26,3 +26,7 @@ Decided on 2026-12-09 in the #1428 grilling (decisions 1, 2, 5 and 6).
 
 - Matching on failure kinds uses codes and variants, not substrings.
 - The change lands in two pull requests under #1428: first the Runner path, then the rest.
+
+## Amendment on 2026-12-20 (#2075)
+
+[ADR 0253](0253-task-settlement-typed-failures-and-deliverable-lineage.md): Typed technical failure provenance extends beyond Runner and Upstream intake across Goal judge, Tool, Authority (`Error::ForbiddenBecause(ForbiddenReason)`, while uses of the older `Error::Forbidden` may only become fewer), Fold, Drive publication, Placement, Budget, Context, Database, Task Settlement, and Conductor boundaries through a nested, origin-indexed `BoundaryFailure` enum (kept distinct from logical outcomes such as `could_not` and `goal_impossible`), explicit non-retryable `UnknownProtocol` handling, exhaustive boundary mappers, and three-tier disclosure.

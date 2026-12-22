@@ -26,7 +26,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 	#[case] denied: bool,
 ) {
 	use aidash_server::transactions::{Manifest, coordinator, participant};
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+	use reinhardt::query::{Alias, Expr};
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
@@ -53,11 +53,31 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		.unwrap();
 	// The provider has returned a final answer; no external tool or worker lease
 	// remains. The production claim above wrote the actual execution authority.
-	{ let query_bind_1 = run.id; let query_bind_2 = common::tool_pending(json!({"response":{"text":"Atomic answer","tool_calls":[],"input_tokens":0,"output_tokens":0},"cursor":0})); sqlx::query(&Query::update().table(Alias::new("task_executions"))
-		.value(Alias::new("phase"), "TOOL_CALL")
-		.value_expr(Alias::new("pending"), Expr::value(query_bind_2.to_owned()))
-		.and_where(SimpleExpr::CustomWithExpr("(id=?)".into(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(PostgresQueryBuilder))
-		.execute(f.store.pool.fixture_driver()).await }.unwrap();
+	{
+		let query_bind_1 = run.id;
+		let query_bind_2 = common::tool_pending(
+			json!({"response":{"text":"Atomic answer","tool_calls":[],"input_tokens":0,"output_tokens":0},"cursor":0}),
+		);
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				query_bind_1,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "TOOL_CALL")
+					.value_expr(Alias::new("pending"), Expr::value(query_bind_2.to_owned()))
+					.and_where(Expr::col("id").eq(Expr::value(query_bind_1)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	if denied {
 		let agent = aidash_server::domain::qualified_agent(
 			&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
@@ -595,10 +615,6 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 	);
 	cleanup(f, &url, &schema).await;
 }
-
-use reinhardt::query::QueryStatementBuilder as _;
-
-use reinhardt::query::SimpleExpr;
 
 /// A Deployment Administrator, as the shared bearer or as a browser context,
 /// holds no authority over a Tenant's transactions (#484): it submits, lists,

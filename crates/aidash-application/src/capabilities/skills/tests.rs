@@ -389,6 +389,18 @@ mod exposure {
 			result["content"],
 			std::str::from_utf8(&scope.files[path]).unwrap()
 		);
+		assert!(!result.to_string().contains(r#""digest":"#));
+		if operation == "skill_load" {
+			assert!(matches!(
+				serde_json::from_value::<SkillLoadOutcome>(result.clone()).unwrap(),
+				SkillLoadOutcome::Pinned(_)
+			));
+		} else {
+			assert!(matches!(
+				serde_json::from_value::<SkillReadOutcome>(result.clone()).unwrap(),
+				SkillReadOutcome::Text { release: None, .. }
+			));
+		}
 		assert_eq!(result.get("digest"), None);
 		assert_eq!(result["skill"].get("digest"), None);
 		if let Some(files) = result["files"].as_array() {
@@ -399,6 +411,25 @@ mod exposure {
 		invoke(&mut scope, &run, operation, exact).await.unwrap();
 		assert_eq!(scope.reads.len(), 2);
 		assert_eq!(scope.updates, 2 * updates);
+	}
+
+	#[tokio::test]
+	async fn binary_skill_read_exposes_only_public_file_metadata() {
+		let skill = metadata();
+		let mut scope = scope(false, &skill);
+		scope.files.insert("guide.md".into(), vec![0xff]);
+		let value = invoke(
+			&mut scope,
+			&run(),
+			"skill_read",
+			json!({"skill_id":skill.skill_id,"path":"guide.md"}),
+		)
+		.await
+		.unwrap();
+		assert_eq!(value["metadata"]["path"], "guide.md");
+		assert_eq!(value["encoding"], "binary");
+		assert!(!value.to_string().contains(r#""digest":"#));
+		assert!(scope.pinned.to_string().contains(r#""digest":"#));
 	}
 
 	#[tokio::test]
@@ -420,6 +451,7 @@ mod exposure {
 					rendering: true,
 					..Default::default()
 				},
+				task_state: false,
 				salt_version: 1,
 			}),
 			..Default::default()

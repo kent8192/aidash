@@ -919,7 +919,7 @@ pub(crate) async fn notify_unresolvable(
 	if existing {
 		return Ok(());
 	}
-	let receiver = match RunInput::inbox_receiver(&mut *tx, run_id).await {
+	let receiver = match RunInput::read_run(&mut *tx, run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
 		Err(error) => return Err(error),

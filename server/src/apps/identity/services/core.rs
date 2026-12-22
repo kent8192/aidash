@@ -1,4 +1,4 @@
-use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 #[path = "access.rs"]
 pub mod access;
@@ -75,40 +75,44 @@ impl Authorization {
 		exclusive: bool,
 	) -> Result<Snapshot> {
 		identifier(tenant)?;
-		let mut select = Query::select();
-		select
+		let select = Query::select()
 			.columns(["revision", "document"].map(Alias::new))
 			.from(Alias::new("authorization_bundles"))
-			.and_where(Expr::col("tenant").eq(Expr::cust("$1")));
-		if exclusive {
-			select.lock(LockType::Update);
-		} else {
-			select = crate::database::gateway_locks::select(
-				tx,
-				select,
-				LockType::Share,
-				"public.aidash_lock_policy()",
-				vec![],
-			)
-			.await?;
-		}
-		let query = select.to_string(PostgresQueryBuilder);
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.to_owned();
 		let waiting = if exclusive {
 			Some(crate::database::authority_change::raise(&mut **tx, tenant).await?)
 		} else {
 			None
 		};
-		let row = crate::database::native::query_as::<(i64, Value)>(&query)
-			.columns(&["revision", "document"])
-			.bind(tenant)
-			.fetch_optional(&mut **tx)
-			.await;
+		let row = if exclusive {
+			crate::database::lock_order::query_optional(
+				&mut **tx,
+				crate::database::lock_order::LockResource::AuthorizationBundles,
+				vec![crate::database::lock_order::LockKey::Text(
+					tenant.to_owned(),
+				)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				select,
+				None,
+			)
+			.await
+		} else {
+			crate::database::lock_order::queries::gateway_select_optional(
+				tx,
+				select,
+				crate::database::lock_order::GatewayLock::Policy(tenant.to_owned()),
+			)
+			.await
+		};
 		let row = match waiting {
 			Some(waiting) => waiting.settle(&mut **tx, row).await?,
 			None => row?,
 		};
-		let (revision, document) =
-			row.ok_or_else(|| Error::NotFound("authorization policy".into()))?;
+		let row = row.ok_or_else(|| Error::NotFound("authorization policy".into()))?;
+		let (revision, document): (i64, Value) =
+			(row.try_get("revision")?, row.try_get("document")?);
 		// Checked once the policy is held, as `AuthorizationBundle::lock_snapshot` does.
 		let deleted: Option<i32> = crate::database::native::query_scalar(
 			&Query::select()
