@@ -764,7 +764,7 @@ pub(crate) async fn settle_completed(
 	message: Uuid,
 ) -> Option<String> {
 	let (store, scope) = (store.clone(), scope.clone());
-	provider_io::isolated_task(async move {
+	provider_io::try_isolated_task(async move {
 		wake_checkpoint_work();
 		if let Err(error) = settle_now(&store, &scope, task).await {
 			report_deferred(&error, task);
@@ -778,6 +778,11 @@ pub(crate) async fn settle_completed(
 		}
 	})
 	.await
+	.unwrap_or_else(|error| {
+		// The step is stopping; maintenance folds the pending Layer.
+		tracing::debug!(%error, %task, "Fold after completion was not admitted");
+		None
+	})
 }
 
 async fn settle_now(store: &Store, scope: &TenancyScope, task: Uuid) -> Result<()> {

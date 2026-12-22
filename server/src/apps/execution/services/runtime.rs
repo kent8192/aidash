@@ -137,7 +137,7 @@ pub(crate) async fn wait_for_inference_interruption(
 ) -> Result<InferenceInterruption> {
 	let store = store.clone();
 	let scope = scope.clone();
-	crate::database::provider_io::isolated_task(async move {
+	crate::database::provider_io::try_isolated_task(async move {
 		loop {
 			// Polled beside the step: it must not swallow the step's one Stale
 			// report (ADR 0153) or count against the step task's open
@@ -165,6 +165,7 @@ pub(crate) async fn wait_for_inference_interruption(
 		}
 	})
 	.await
+	.map_err(|error| crate::Error::Conflict(error.to_string()))?
 }
 
 const INTERRUPTION_POLL: std::time::Duration = std::time::Duration::from_millis(250);

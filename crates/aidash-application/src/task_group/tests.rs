@@ -688,3 +688,60 @@ async fn disposal_hold_keeps_drain_barrier_held_after_child_drops() {
 	let next = supervisor.next_generation(drained).unwrap();
 	assert_eq!(next.generation(), 5);
 }
+
+/// A child under another supervisor keeps its parent's owner waiting too, and
+/// work that stays on its caller's task lends its owner to isolated children.
+#[tokio::test]
+async fn nested_child_keeps_every_enclosing_owner_waiting() {
+	let outer = DrainSupervisor::new(1);
+	let inner = DrainSupervisor::new(1);
+	let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+	let child_owner = inner.clone();
+	let mut step = Box::pin(under_drain_supervisor(outer.clone(), async move {
+		let owner = current_drain_supervisor().expect("the step's owner is visible");
+		assert!(!has_disposal_hold(), "the step itself is not a child");
+		let parent = try_spawn_independent_root(
+			|_| {},
+			CleanupOwner::AbortUnder(owner),
+			None,
+			move |_| {
+				Box::pin(async move {
+					try_spawn_independent_root(
+						|_| {},
+						CleanupOwner::AbortUnder(child_owner),
+						None,
+						move |_| {
+							Box::pin(async move {
+								let _ = hold_tx.send(current_disposal_hold().unwrap());
+								std::future::pending::<()>().await;
+							})
+						},
+					)
+					.unwrap()
+					.join()
+					.await
+					.value
+				})
+			},
+		)
+		.unwrap();
+		parent.join().await.value
+	}));
+	assert!(futures_util::poll!(&mut step).is_pending());
+	let hold = hold_rx.await.unwrap();
+	drop(step);
+
+	let mut drain = Box::pin(outer.abort_and_drain());
+	assert!(
+		tokio::time::timeout(Duration::from_millis(80), &mut drain)
+			.await
+			.is_err(),
+		"the step's owner waits for the grandchild's cleanup"
+	);
+	drop(hold);
+	tokio::time::timeout(Duration::from_secs(2), drain)
+		.await
+		.expect("the step's owner drains once the grandchild cleaned up");
+	assert_eq!(outer.active_count(), 0);
+	assert_eq!(inner.active_count(), 0);
+}

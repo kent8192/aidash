@@ -59,6 +59,7 @@ pub(crate) async fn known_exception<F: Future>(path: &'static str, work: F) -> F
 /// worker step or provider call on its own Tokio task, so its short-lived
 /// transactions never collide with the caller task's per-task transaction count
 /// (ADR 0224, #1967). Dropping the returned future aborts the spawned task.
+#[cfg(test)]
 pub(crate) async fn isolated_task<F>(work: F) -> F::Output
 where
 	F: Future + Send + 'static,
@@ -89,6 +90,7 @@ pub(crate) async fn with_local_drain<T>(work: impl AsyncFnOnce(DrainSupervisor) 
 /// Visibility Epoch staleness flag so the caller can merge or reject adoption.
 /// Registers with a fresh [`DrainSupervisor`] when the caller does not hold a
 /// longer-lived one, draining physical disposals before returning or unwinding.
+#[cfg(test)]
 pub(crate) async fn isolated_task_scoped<F>(work: F) -> IsolatedOutput<F::Output>
 where
 	F: Future + Send + 'static,
@@ -100,6 +102,36 @@ where
 			.expect("fresh supervisor is open")
 	})
 	.await
+}
+
+/// Like [`isolated_task`], inheriting the enclosing [`DrainSupervisor`] when
+/// present so parent cancellation keeps the recovery/authority fence held until
+/// physical disposal completes, and returning [`DrainError`] if that supervisor
+/// is already draining (ADR 0234, #1967).
+pub(crate) async fn try_isolated_task<F>(work: F) -> std::result::Result<F::Output, DrainError>
+where
+	F: Future + Send + 'static,
+	F::Output: Send + 'static,
+{
+	Ok(try_isolated_task_scoped(work).await?.value)
+}
+
+pub(crate) async fn try_isolated_task_scoped<F>(
+	work: F,
+) -> std::result::Result<IsolatedOutput<F::Output>, DrainError>
+where
+	F: Future + Send + 'static,
+	F::Output: Send + 'static,
+{
+	match aidash_application::task_group::current_drain_supervisor() {
+		Some(supervisor) => isolated_task_under(&supervisor, work).await,
+		None => Ok(with_local_drain(async move |supervisor| {
+			isolated_task_under(&supervisor, work)
+				.await
+				.expect("fresh supervisor is open")
+		})
+		.await),
+	}
 }
 
 /// Run an isolated database task registered with a surviving [`DrainSupervisor`]
@@ -173,7 +205,14 @@ where
 	// sweep pass's reservation or marker transaction would otherwise wait on
 	// a lock without limit instead of skipping the item (`sweep::bounded`).
 	let bounded = super::sweep::active();
-	let supervisor = DrainSupervisor::new(1);
+	// Cancelling the caller must leave an owner that waits for this child. A
+	// supervised caller passes its own hold on to the child; a worker step has
+	// a supervisor but no hold, and that supervisor stays open until the step
+	// ended (`task_group::under_drain_supervisor`).
+	let supervisor = match aidash_application::task_group::current_drain_supervisor() {
+		Some(supervisor) if !aidash_application::task_group::has_disposal_hold() => supervisor,
+		_ => DrainSupervisor::new(1),
+	};
 	let handle = try_spawn_independent_root(
 		require_closed,
 		CleanupOwner::AbortUnder(supervisor),
@@ -188,7 +227,7 @@ where
 			}))
 		},
 	)
-	.expect("fresh supervisor is open");
+	.expect("the supervisor stays open while its caller runs");
 	handle.join().await.value
 }
 
