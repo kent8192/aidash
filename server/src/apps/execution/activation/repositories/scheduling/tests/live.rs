@@ -24,7 +24,7 @@ use aidash_domain::{
 	provider::ToolCall,
 	run_state::{
 		ApprovalRef, FailureTarget, OutageCadence, PlacementWait, RecoveryState, RetryState,
-		WakeKind, encode, wake_schedule,
+		RunPhase, WakeKind, decode, encode, wake_schedule,
 	},
 };
 use chrono::Duration;
@@ -603,12 +603,42 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 	);
 	let mut loose_time = timer;
 	loose_time["data"]["wake_at"] = json!("tomorrow");
+	// The domain's integer types: sign, whole numbers and range.
+	let tool_timer = encode(
+		&RunState::Waiting(Box::new(WaitingState::Timer {
+			wake_at: future,
+			resume: ResumeState::ToolCall(Box::default()),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	let integers = [
+		("/data/resume/data", "cursor", json!(-1)),
+		("/data/resume/data", "cursor", json!(1.5)),
+		("/data/resume/data", "response_epoch", json!(u64::MAX)),
+		("/data/resume/data", "batch_end", json!(-1)),
+		("/recovery", "home_poll", json!(256)),
+		("/recovery", "lease_recoveries", json!(-1)),
+		("/recovery", "retry", json!({"count": 0.5, "at": future})),
+	]
+	.map(|(parent, field, value)| {
+		let mut broken = tool_timer.clone();
+		broken.pointer_mut(parent).unwrap()[field] = value;
+		assert!(
+			decode(RunPhase::Waiting, broken.clone()).is_err(),
+			"{broken}"
+		);
+		broken
+	});
 	for broken in [
 		json!({"state_version": 1, "data": {"reason": "unknown_wait"}}),
 		numeric_error,
 		no_resume_data,
 		loose_time,
-	] {
+	]
+	.into_iter()
+	.chain(integers)
+	{
 		let (thread, bad_task) = add_thread_task(&store, space, &node).await;
 		let bad_run = insert_run(
 			&store,

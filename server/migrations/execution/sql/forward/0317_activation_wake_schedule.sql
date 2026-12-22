@@ -65,6 +65,31 @@ CREATE FUNCTION public.aidash_fields_are(data jsonb, kind text, names text[]) RE
       FROM unnest(names) AS name;
 $$;
 
+-- Whether every key in `names` holds a whole number in the range of the domain's
+-- integer type `kind` (`usize` is `u64`). An `optional` one may also be null or
+-- missing. A number with a fraction part, as in `1.0`, is no integer for the
+-- domain.
+CREATE FUNCTION public.aidash_integers_are(data jsonb, kind text, optional boolean, names text[]) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT COALESCE(bool_and(
+        CASE jsonb_typeof(data -> name)
+            WHEN 'number' THEN
+                (data ->> name) ~ '^-?[0-9]+$'
+                AND CASE kind
+                    WHEN 'u8' THEN (data ->> name)::numeric BETWEEN 0 AND 255
+                    WHEN 'i32' THEN (data ->> name)::numeric BETWEEN -2147483648 AND 2147483647
+                    WHEN 'i64' THEN (data ->> name)::numeric BETWEEN -9223372036854775808 AND 9223372036854775807
+                    WHEN 'u32' THEN (data ->> name)::numeric BETWEEN 0 AND 4294967295
+                    WHEN 'u64' THEN (data ->> name)::numeric BETWEEN 0 AND 18446744073709551615
+                    ELSE false
+                END
+            WHEN 'null' THEN optional
+            ELSE optional AND data -> name IS NULL
+        END), true)
+      FROM unnest(names) AS name;
+$$;
+
 -- The required fields of `ToolCall` in aidash-domain.
 CREATE FUNCTION public.aidash_tool_call_decodable(call jsonb) RETURNS boolean
     LANGUAGE sql IMMUTABLE
@@ -72,6 +97,18 @@ CREATE FUNCTION public.aidash_tool_call_decodable(call jsonb) RETURNS boolean
     SELECT jsonb_typeof(call) IS NOT DISTINCT FROM 'object'
        AND public.aidash_fields_are(call, 'string', ARRAY['id', 'name'])
        AND call ? 'arguments';
+$$;
+
+-- `Option<ReadPlan>`.
+CREATE FUNCTION public.aidash_read_plan_decodable(plan jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT COALESCE(plan, 'null'::jsonb) = 'null'::jsonb
+        OR (jsonb_typeof(plan) = 'object'
+            AND public.aidash_integers_are(plan, 'i32', false, ARRAY['step'])
+            AND public.aidash_integers_are(plan, 'u64', false, ARRAY['cursor'])
+            AND public.aidash_tool_call_decodable(plan->'call')
+            AND plan ? 'result');
 $$;
 
 -- The required fields of `ThinkingState`. The two `workspace` names are the
@@ -84,7 +121,8 @@ CREATE FUNCTION public.aidash_thinking_state_decodable(state jsonb) RETURNS bool
                                  state->'force_workspace_read_compaction'))
            IS NOT DISTINCT FROM 'boolean'
        AND public.aidash_fields_are(state, 'array',
-               ARRAY['selected_media', 'deferred_run_message_reads']);
+               ARRAY['selected_media', 'deferred_run_message_reads'])
+       AND public.aidash_integers_are(state, 'i64', true, ARRAY['media_intake_through_seq']);
 $$;
 
 -- The required fields of `ToolCallState`.
@@ -93,11 +131,24 @@ CREATE FUNCTION public.aidash_tool_state_decodable(state jsonb) RETURNS boolean
     AS $$
     SELECT jsonb_typeof(state) IS NOT DISTINCT FROM 'object'
        AND public.aidash_fields_are(state, 'object', ARRAY['response'])
-       AND public.aidash_fields_are(state, 'number', ARRAY[
-               'response_epoch', 'cursor', 'included_input_seq', 'request_window',
-               'request_tokens', 'media_inferred_seq_before_response',
+       AND public.aidash_integers_are(state->'response', 'u64', false,
+               ARRAY['input_tokens', 'output_tokens'])
+       AND public.aidash_integers_are(state, 'u64', false, ARRAY[
+               'cursor', 'request_window', 'request_tokens', 'run_message_summary_limit'])
+       AND public.aidash_integers_are(state, 'i64', false, ARRAY[
+               'response_epoch', 'included_input_seq', 'media_inferred_seq_before_response',
                'observed_input_seq_before_response', 'media_intake_through_seq',
-               'run_message_summary_end_seq', 'run_message_summary_limit'])
+               'run_message_summary_end_seq'])
+       AND public.aidash_integers_are(state, 'i64', true, ARRAY['media_inferred_through_seq'])
+       AND public.aidash_integers_are(state, 'u64', true, ARRAY['batch_end'])
+       AND (COALESCE(state->'connection', 'null'::jsonb) = 'null'::jsonb
+            OR (public.aidash_integers_are(state->'connection', 'u32', false, ARRAY['attempt'])
+                AND public.aidash_integers_are(state->'connection', 'u64', false,
+                        ARRAY['waited_millis'])))
+       AND public.aidash_read_plan_decodable(
+               COALESCE(state->'thread_read_plan', state->'workspace_read_plan'))
+       AND public.aidash_read_plan_decodable(state->'skill_read_plan')
+       AND public.aidash_read_plan_decodable(state->'workspace_observation_plan')
        AND public.aidash_fields_are(state, 'boolean', ARRAY[
                'finalizing', 'deferred_human_media', 'references_read_at_inference',
                'run_message_catchup'])
@@ -139,13 +190,11 @@ CREATE FUNCTION public.aidash_wait_decodable(data jsonb) RETURNS boolean
                 AND public.aidash_resume_decodable(data->'resume')
             WHEN 'task_wait' THEN
                 public.aidash_try_timestamptz(data->>'wake_at') IS NOT NULL
-                AND public.aidash_fields_are(data, 'number', ARRAY['cursor'])
-                AND public.aidash_try_bigint(data->>'cursor') IS NOT NULL
+                AND public.aidash_integers_are(data, 'i64', false, ARRAY['cursor'])
                 AND public.aidash_resume_decodable(data->'resume')
             WHEN 'workspace' THEN
                 public.aidash_try_timestamptz(data->>'wake_at') IS NOT NULL
-                AND public.aidash_fields_are(data, 'number', ARRAY['cursor'])
-                AND public.aidash_try_bigint(data->>'cursor') IS NOT NULL
+                AND public.aidash_integers_are(data, 'i64', false, ARRAY['cursor'])
                 AND public.aidash_resume_decodable(data->'resume')
             WHEN 'operation' THEN
                 public.aidash_try_uuid(data->>'operation_id') IS NOT NULL
@@ -195,27 +244,47 @@ CREATE FUNCTION public.aidash_home_poll_delay(recovery jsonb) RETURNS interval
     LANGUAGE plpgsql IMMUTABLE
     AS $$
 DECLARE
-    raw_value jsonb;
     step_int bigint;
     seconds bigint;
 BEGIN
     IF recovery IS NULL OR jsonb_typeof(recovery) <> 'object' THEN
         RETURN NULL;
     END IF;
-    IF NOT (recovery ? 'home_poll') OR recovery->'home_poll' = 'null'::jsonb THEN
+    IF NOT (recovery ? 'home_poll') THEN
         RETURN interval '2 seconds';
     END IF;
-    raw_value := recovery->'home_poll';
-    IF jsonb_typeof(raw_value) <> 'number' THEN
+    IF NOT public.aidash_integers_are(recovery, 'u8', false, ARRAY['home_poll']) THEN
         RETURN NULL;
     END IF;
-    step_int := public.aidash_try_bigint(raw_value #>> '{}');
-    IF step_int IS NULL OR step_int < 0 THEN
-        RETURN NULL;
-    END IF;
+    step_int := (recovery->>'home_poll')::bigint;
     seconds := LEAST(30::bigint, (2::bigint << LEAST(4::bigint, step_int)::integer));
     RETURN make_interval(secs => seconds::double precision);
 END;
+$$;
+
+-- The integers of `RecoveryState`, `RetryState` and `RepeatedRefusal`. A counter
+-- that is left out is zero, but it is never null.
+CREATE FUNCTION public.aidash_recovery_integers_decodable(recovery jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT public.aidash_integers_are(
+               '{"lease_recoveries": 0, "decision_cycle": 0, "decider_retry": 0,
+                 "node_retry": 0, "held_work_notices": 0}'::jsonb || recovery,
+               'u32', false,
+               ARRAY['lease_recoveries', 'decision_cycle', 'decider_retry',
+                     'node_retry', 'held_work_notices'])
+       AND public.aidash_integers_are(recovery, 'u64', true,
+               ARRAY['held_work_revision', 'summary_retry_through',
+                     'account_suspension_epoch'])
+       AND public.aidash_integers_are(recovery, 'i64', true,
+               ARRAY['thread_event_cursor', 'workspace_event_cursor'])
+       AND (COALESCE(recovery->'retry', 'null'::jsonb) = 'null'::jsonb
+            OR (jsonb_typeof(recovery->'retry') = 'object'
+                AND public.aidash_integers_are('{"waits": 0}'::jsonb || (recovery->'retry'),
+                        'u32', false, ARRAY['count', 'waits'])))
+       AND (COALESCE(recovery->'repeated_refusal', 'null'::jsonb) = 'null'::jsonb
+            OR public.aidash_integers_are(recovery->'repeated_refusal',
+                    'u8', false, ARRAY['count']));
 $$;
 
 CREATE FUNCTION public.aidash_compute_task_execution_wake(
@@ -292,7 +361,7 @@ BEGIN
     END IF;
 
     v_poll_delay := public.aidash_home_poll_delay(v_recovery);
-    IF v_poll_delay IS NULL THEN
+    IF v_poll_delay IS NULL OR NOT public.aidash_recovery_integers_decodable(v_recovery) THEN
         RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
         RETURN;
     END IF;
