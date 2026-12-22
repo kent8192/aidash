@@ -222,12 +222,12 @@ test("Binding setup saves explicit Sources and Host packages in a new immutable 
   );
   await expect(config.getByLabel("Registering Node")).not.toBeEditable();
   await expect(
-    config.getByText("workspace_read and human_request are always included.", {
+    config.getByText("thread_read and human_request are always included.", {
       exact: false,
     }),
   ).toBeVisible();
   await expect(
-    config.getByRole("checkbox", { name: "workspace_read", exact: true }),
+    config.getByRole("checkbox", { name: "thread_read", exact: true }),
   ).toHaveCount(0);
   await expect(
     config.getByRole("checkbox", { name: "human_request", exact: true }),

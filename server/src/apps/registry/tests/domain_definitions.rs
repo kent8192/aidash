@@ -970,3 +970,67 @@ async fn catalog_carry_over_reports_each_changed_consent_surface(
 		"{other_path}"
 	);
 }
+
+/// A person who names no policy version gets the current one written into the
+/// definition, so a later release cannot change what it means (ADR 0249).
+#[rstest]
+#[tokio::test]
+async fn minimal_definitions_are_registered_with_the_latest_policies(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let app = endpoint.await;
+	let registrar = tenant_subject(&app, "registrar").await;
+	let mut source = native_source(1, json!({"adapter": "workspace_retrieval"}));
+	source["context_source"] = json!({
+		"provider": "aidash.native-context/1", "operation": "workspace_retrieval",
+		"tools": {"read": [], "write": [], "detail": null}
+	});
+	let entries = [
+		definition(
+			"model",
+			"domain-model",
+			"1.0.0",
+			json!({
+				"provider": "openrouter", "provider_credential": "openrouter",
+				"model_id": "anthropic/claude-haiku-5.5",
+				"endpoint": "https://openrouter.ai/api/v1",
+				"context_window": 200_000, "modalities": ["text"], "cost": {}
+			}),
+		),
+		definition(
+			"agent",
+			"domain-agent",
+			"1.0.0",
+			json!({
+				"model": {"id": "domain-model", "version": "1.0.0"}, "instructions": "Help"
+			}),
+		),
+		definition("source", "domain-source", "1.0.0", source),
+	];
+
+	// Act: registering twice is a replay of the same definition.
+	let mut stored = Vec::new();
+	for entry in &entries {
+		for _ in 0..2 {
+			assert_json(
+				registrar
+					.post("/api/registry", entry, "json")
+					.await
+					.unwrap(),
+				200,
+			);
+		}
+		let path = format!("/api/registry/{}/1.0.0", entry["id"].as_str().unwrap());
+		stored.push(assert_json(registrar.get(&path).await.unwrap(), 200));
+	}
+
+	// Assert
+	assert_eq!(stored[0]["config"]["cache_mode"], "explicit");
+	assert_eq!(stored[1]["config"]["projection_version"], "native");
+	assert_eq!(stored[1]["config"]["harness_contract"], "structured@4");
+	assert_eq!(
+		stored[2]["config"]["context_source"]["refresh"],
+		"revision-bound@1"
+	);
+}

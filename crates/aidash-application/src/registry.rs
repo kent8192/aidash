@@ -4,7 +4,13 @@ use crate::{
 	ports::registry::{DefinitionLookup, DefinitionWriter, RegistrationScope, RegistryRead},
 };
 use aidash_domain::{
-	registry::{Entry, Search},
+	context::source::SourceDeclaration,
+	model::{CacheMode, ModelConfig},
+	projection::PromptCache,
+	registry::{
+		Entry, Search,
+		fields::{self, OnRegister},
+	},
 	tool::ToolConfig,
 };
 use serde_json::{Value, json};
@@ -341,7 +347,7 @@ pub async fn register_definition(
 	scope.insert_definition(&entry).await
 }
 
-/// The cache and projection settings a new definition gets when it names none.
+/// The versioned policies a new definition gets when it names none (ADR 0249).
 /// The values are written into the definition, so its bytes, digest and every
 /// Binding snapshot pin them. Stored definitions are never rewritten (ADR 0093):
 /// when this id and version are already registered, a field the stored
@@ -350,44 +356,105 @@ pub async fn register_definition(
 /// callers apply them to the entry they return or test, and
 /// [`register_definition`] applies them again before the insert.
 ///
+/// - [`fields`] says which policies are pinned for every Agent and for the
+///   `context_source` declaration of a Source.
 /// - A model on an allowlisted OpenRouter route declares `explicit` caching
 ///   (ADR 0115).
-/// - Agents use Native and default to the current structured Harness Contract.
 /// - On models that accept cache breakpoints, Agents default to explicit caching.
 pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entry) {
-	if !matches!(entry.kind.as_str(), "agent" | "model") || !entry.config.is_object() {
+	if !entry.config.is_object() {
 		return;
 	}
+	match entry.kind.as_str() {
+		"agent" => apply_agent_defaults(scope, entry).await,
+		"model" => apply_model_defaults(scope, entry).await,
+		"source" => apply_source_defaults(scope, entry).await,
+		_ => {}
+	}
+}
+
+/// The definition already registered under this id and version. Absent or
+/// unreadable is `None`: registration reports the real error later.
+async fn stored_config(scope: &mut dyn DefinitionLookup, entry: &Entry) -> Option<Value> {
+	if entry.id.is_empty() {
+		return None;
+	}
+	scope
+		.definition(&entry.id, &entry.version)
+		.await
+		.ok()
+		.filter(|stored| stored.kind == entry.kind)
+		.map(|stored| stored.config)
+}
+
+/// An explicit `null` reads as omitted, so it pins nothing either.
+fn omits(config: &Value, field: &str) -> bool {
+	config.get(field).is_none_or(Value::is_null)
+}
+
+/// Whether [`pin_policies`] could write anything into `config`.
+fn omits_a_pinned_policy(config: &Value, table: &[(&str, OnRegister)]) -> bool {
+	table
+		.iter()
+		.any(|(field, class)| matches!(class, OnRegister::Pinned(_)) && omits(config, field))
+}
+
+/// Write every pinned policy that `config` omits, unless `stored` omits it too.
+fn pin_policies(config: &mut Value, stored: Option<&Value>, table: &[(&str, OnRegister)]) {
+	for (field, class) in table {
+		if let OnRegister::Pinned(latest) = class
+			&& omits(config, field)
+			&& !stored.is_some_and(|stored| omits(stored, field))
+		{
+			config[*field] = latest();
+		}
+	}
+}
+
+async fn apply_source_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entry) {
+	const DECLARATION: &str = "context_source";
+	// A declaration this cannot read is reported by validation.
+	if !entry.config.get(DECLARATION).is_some_and(|declaration| {
+		omits_a_pinned_policy(declaration, fields::SOURCE_REGISTRATION)
+			&& serde_json::from_value::<SourceDeclaration>(declaration.clone()).is_ok()
+	}) {
+		return;
+	}
+	let stored = stored_config(scope, entry).await;
+	pin_policies(
+		&mut entry.config[DECLARATION],
+		stored.as_ref().and_then(|stored| stored.get(DECLARATION)),
+		fields::SOURCE_REGISTRATION,
+	);
+}
+
+async fn apply_model_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entry) {
 	// Reads nothing for a model this does not apply to; a config this cannot
 	// read is reported by validation.
-	if entry.kind == "model"
-		&& (entry.config.get("cache_mode").is_some()
-			|| !serde_json::from_value::<aidash_domain::model::ModelConfig>(entry.config.clone())
-				.is_ok_and(|config| config.explicit_cache_by_default()))
-	{
+	let caches = entry.config.get("cache_mode").is_none()
+		&& serde_json::from_value::<ModelConfig>(entry.config.clone())
+			.is_ok_and(|config| config.explicit_cache_by_default());
+	if !caches && !omits_a_pinned_policy(&entry.config, fields::MODEL_REGISTRATION) {
 		return;
 	}
-	let stored = if entry.id.is_empty() {
-		None
-	} else {
-		// Absent or unreadable: registration reports the real error later.
-		scope
-			.definition(&entry.id, &entry.version)
-			.await
-			.ok()
-			.filter(|stored| stored.kind == entry.kind)
-	};
+	let stored = stored_config(scope, entry).await;
+	pin_policies(
+		&mut entry.config,
+		stored.as_ref(),
+		fields::MODEL_REGISTRATION,
+	);
+	if caches && !stored.is_some_and(|stored| stored.get("cache_mode").is_none()) {
+		entry.config["cache_mode"] = json!(CacheMode::Explicit);
+	}
+}
+
+async fn apply_agent_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entry) {
+	let stored = stored_config(scope, entry).await;
 	let stored_omits = |field: &str| {
 		stored
 			.as_ref()
-			.is_some_and(|stored| stored.config.get(field).is_none())
+			.is_some_and(|stored| stored.get(field).is_none())
 	};
-	if entry.kind == "model" {
-		if !stored_omits("cache_mode") {
-			entry.config["cache_mode"] = json!("explicit");
-		}
-		return;
-	}
 	if entry.config.get("model").is_none() && !stored_omits("model") {
 		entry.config["model"] = Value::Null;
 	}
@@ -400,28 +467,23 @@ pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: 
 	// An unknown or invalid model is reported by reference validation.
 	let model = match model {
 		Some((id, version)) => match scope.definition(&id, &version).await {
-			Ok(model) if model.kind == "model" => {
-				aidash_domain::model::ModelConfig::from_stored(model.config).ok()
-			}
+			Ok(model) if model.kind == "model" => ModelConfig::from_stored(model.config).ok(),
 			_ => None,
 		},
 		None => None,
 	};
-	for (field, value) in [
-		("projection_version", "native"),
-		("harness_contract", "structured@4"),
-	] {
-		if entry.config.get(field).is_none() && !stored_omits(field) {
-			entry.config[field] = json!(value);
-		}
-	}
+	pin_policies(
+		&mut entry.config,
+		stored.as_ref(),
+		fields::AGENT_REGISTRATION,
+	);
 	if entry.config.get("prompt_cache").is_none()
 		&& !stored_omits("prompt_cache")
 		&& model
 			.as_ref()
-			.is_some_and(aidash_domain::model::ModelConfig::accepts_cache_breakpoints)
+			.is_some_and(ModelConfig::accepts_cache_breakpoints)
 	{
-		entry.config["prompt_cache"] = json!("explicit");
+		entry.config["prompt_cache"] = json!(PromptCache::Explicit);
 	}
 }
 

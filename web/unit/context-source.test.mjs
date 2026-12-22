@@ -39,7 +39,15 @@ test("source policy submits exact qualified dependencies and versioned query sel
     detail: ref("detail"),
   });
   assert.equal(value.query, "accepted-inputs-first@1");
-  assert.equal(value.refresh, "revision-bound@1");
+});
+test("policies nobody chose are left to the server", () => {
+  const input = form();
+  input.set("source_query", "");
+  const value = contextSourceConfiguration(input);
+  assert.equal("query" in value, false);
+  assert.equal("refresh" in value, false);
+  input.set("source_query", "task-inputs@1");
+  assert.equal(contextSourceConfiguration(input).query, "task-inputs@1");
 });
 test("Required-Home keeps Always delivery and rejects OnDemand", () => {
   const input = form();

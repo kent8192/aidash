@@ -319,7 +319,7 @@ impl AgentBindings {
 	}
 	/// The resolved Exposure policy; omitted uses immediate exposure.
 	pub fn exposure_policy(&self) -> ExposurePolicy {
-		self.exposure.unwrap_or_default()
+		self.exposure.unwrap_or_else(ExposurePolicy::from_omitted)
 	}
 	pub fn validate(&self) -> Result<()> {
 		let policy = self.exposure_policy();

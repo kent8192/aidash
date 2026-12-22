@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies] [--root DIR]
 """
 
 import argparse
@@ -2060,6 +2060,87 @@ def check_wait_resolvers(root):
     return errors
 
 
+POLICY_VERSION = re.compile(r'"[a-z][a-z-]*@\d+"')
+RUST_ENUM = re.compile(r"((?:#\[[^\]]*\]\s*)*)pub enum (\w+)\s*\{(.*?)\n\}", re.S)
+# Versioned policies whose variants are not spelled `name@N`.
+POLICY_ENUMS = {"ExposurePolicy", "ProjectionFamily"}
+POLICY_SELECT = re.compile(
+    r'<NativeSelect\b[^>]*?\bname="(source_query|wire_api|cache_mode|prompt_cache|projection_version|harness_contract|exposure)"[^>]*?>',
+    re.S,
+)
+AGENT_BINDINGS_UI = "web/src/agent-bindings.tsx"
+AGENT_BINDINGS_RUST = "crates/aidash-domain/src/registry/bindings.rs"
+# Findings an open Issue removes, as {(file, finding): Issue}. An entry without
+# its finding fails, so the change that resolves the Issue deletes the entry.
+POLICY_EXCEPTIONS = {
+    (AGENT_BINDINGS_UI, "default tool skill_list"): 2137,
+    (AGENT_BINDINGS_UI, "default tool skill_load"): 2137,
+    (AGENT_BINDINGS_UI, "default tool skill_read"): 2137,
+    ("web/src/openrouter-model-picker.tsx", 'wire_api defaults to "chat"'): 2138,
+}
+
+
+def _default_tools(root, name, declaration):
+    match = re.search(declaration + r"\s*(?:&)?\[(.*?)\]", _strip_comments((root / name).read_text()), re.S)
+    return re.findall(r'"(\w+)"', match.group(1)) if match else None
+
+
+def check_registry_policies(root):
+    """New definitions take their policy versions from registration alone (ADR 0249)."""
+    errors, enums = [], set()
+    for name in tracked(root, "crates/aidash-domain/src/*.rs"):
+        source = _strip_comments((root / name).read_text())
+        for attributes, enum, body in RUST_ENUM.findall(source):
+            if enum not in POLICY_ENUMS and not POLICY_VERSION.search(body):
+                continue
+            enums.add(enum)
+            if (
+                re.search(r"derive\([^)]*\bDefault\b", attributes)
+                or "#[default]" in body
+                or re.search(rf"impl\s+(?:\w+::)*Default\s+for\s+{enum}\b", source)
+            ):
+                errors.append(
+                    f"{name}: {enum} is a versioned policy and must not implement Default; "
+                    "use from_omitted() for stored definitions and latest() for new ones"
+                )
+    errors += [f"POLICY_ENUMS names {enum}, which no longer exists" for enum in sorted(POLICY_ENUMS - enums)]
+
+    found = set()
+    for name in tracked(root, "web/src/*.ts", "web/src/*.tsx"):
+        source = _strip_comments((root / name).read_text())
+        for tag in POLICY_SELECT.finditer(source):
+            value = re.search(r"\bdefaultValue=(\"[^\"]*\"|\{[^}]*\})", tag.group())
+            if value and value.group(1) != '""':
+                found.add((name, f"{tag.group(1)} defaults to {value.group(1)}"))
+        # An option offers a version and a comparison reads one; neither chooses it.
+        chosen = re.sub(r'(<option\s+value=|[!=]==\s*|<NativeSelect\b[^>]*?defaultValue=)"[^"]*"', "", source)
+        found |= {(name, f"hardcoded {version}") for version in POLICY_VERSION.findall(chosen)}
+
+    ui = _default_tools(root, AGENT_BINDINGS_UI, r"export const defaults =")
+    rust = _default_tools(root, AGENT_BINDINGS_RUST, r"pub const DEFAULT_TOOLS: &\[&str\] =")
+    if not ui or not rust:
+        errors.append(f"cannot read the default tools of {AGENT_BINDINGS_UI} or {AGENT_BINDINGS_RUST}")
+    else:
+        if ui != rust:
+            errors.append(
+                f"{AGENT_BINDINGS_UI}: defaults must equal DEFAULT_TOOLS of {AGENT_BINDINGS_RUST}; "
+                f"differs in {sorted(set(ui) ^ set(rust)) or 'order'}"
+            )
+        found |= {
+            (AGENT_BINDINGS_UI, f"default tool {tool}") for tool in ui if tool.startswith(("workspace_", "skill_"))
+        }
+    errors += [
+        f"{name}: {finding}; leave the choice to registration (ADR 0249)"
+        for name, finding in sorted(found - POLICY_EXCEPTIONS.keys())
+    ]
+    errors += [
+        f"{name}: '{finding}' is gone; delete its POLICY_EXCEPTIONS entry (#{issue})"
+        for (name, finding), issue in POLICY_EXCEPTIONS.items()
+        if (name, finding) not in found
+    ]
+    return errors
+
+
 CHECKS = {
     "interventions": check_interventions,
     "wait-resolvers": check_wait_resolvers,
@@ -2093,6 +2174,7 @@ CHECKS = {
     "route-middleware": check_route_middleware,
     "clippy-alignment": check_clippy_alignment,
     "markers": check_markers,
+    "registry-policies": check_registry_policies,
 }
 
 

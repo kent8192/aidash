@@ -40,19 +40,35 @@ pub enum Volatility {
 	#[default]
 	Step,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum QueryPolicy {
-	#[default]
 	#[serde(rename = "task-inputs@1")]
 	TaskInputsV1,
 	#[serde(rename = "accepted-inputs-first@1")]
 	AcceptedInputsFirstV1,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+impl QueryPolicy {
+	/// What a definition that names no Query Policy means.
+	pub const fn from_omitted() -> Self {
+		Self::TaskInputsV1
+	}
+	pub const fn latest() -> Self {
+		Self::AcceptedInputsFirstV1
+	}
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum RefreshPolicy {
-	#[default]
 	#[serde(rename = "revision-bound@1")]
 	RevisionBoundV1,
+}
+impl RefreshPolicy {
+	/// What a definition that names no Refresh Policy means.
+	pub const fn from_omitted() -> Self {
+		Self::RevisionBoundV1
+	}
+	pub const fn latest() -> Self {
+		Self::RevisionBoundV1
+	}
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -71,9 +87,9 @@ pub struct SourceDeclaration {
 	pub pin: PinPolicy,
 	#[serde(default)]
 	pub volatility: Volatility,
-	#[serde(default)]
+	#[serde(default = "QueryPolicy::from_omitted")]
 	pub query: QueryPolicy,
-	#[serde(default)]
+	#[serde(default = "RefreshPolicy::from_omitted")]
 	pub refresh: RefreshPolicy,
 	#[serde(default)]
 	pub disclosure: SourceDisclosure,
