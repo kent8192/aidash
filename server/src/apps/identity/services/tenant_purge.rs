@@ -12,18 +12,32 @@ use crate::apps::identity::models::{TenantDeletion, database_time};
 use crate::apps::identity::repositories::tenant_purge;
 use crate::database::{classification, native, purge};
 use crate::store::Store;
-use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_application::{
+	OutsideTx,
+	tenancy::{DeploymentScopeReason, TenancyScope},
+};
+use aidash_domain::capabilities::Digest;
 use aidash_domain::identity::tenancy::deletion::PurgeStep;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
+use std::time::Duration;
 use uuid::Uuid;
 
 /// The actor recorded for what a purge does.
 const ACTOR: &str = "tenant-purge";
 /// Capability objects erased per transaction.
 const OBJECT_BATCH: u64 = 100;
+/// Blobs released per transaction. Their bytes are deleted before the next one
+/// renews the lease, so with [`BLOB_TIMEOUT`] a batch ends well inside
+/// [`tenant_purge::LEASE`].
+const BLOB_BATCH: u64 = 8;
+/// The longest the Blob Store may take to delete one blob.
+const BLOB_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest it may take to delete everything else the Tenant stores, also
+/// inside [`tenant_purge::LEASE`]. What it deleted before then stays deleted.
+const TENANT_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn scope() -> TenancyScope {
 	TenancyScope::Deployment(DeploymentScopeReason::TenantPurge)
@@ -82,25 +96,16 @@ pub async fn purge_tenant(store: &Store, deletion: TenantDeletion) -> Result<()>
 	}
 }
 
-/// Runs one step. Every step works while a transaction holds the deletion row
-/// (see [`tenant_purge::hold`]), so a restore can neither land between the
-/// check and the step nor interleave with it, and a restored, purged or taken
-/// over Tenant makes the step refuse before it deletes anything.
+/// Runs one step. A step that only writes rows holds the deletion row in the
+/// transaction that writes (see [`tenant_purge::hold`]). A step that also calls
+/// the Secret Store, a provider or the Blob Store holds no transaction across
+/// those calls: [`own`] checks and renews the purge's lease before each of them,
+/// and a restore is refused while that lease runs. A restored, purged or taken
+/// over Tenant therefore makes every step refuse before it deletes anything.
 async fn run(store: &Store, deletion: &TenantDeletion, step: PurgeStep) -> Result<()> {
 	match step {
-		PurgeStep::ProviderCredentials | PurgeStep::CapabilityObjects => {
-			// The deletion lease excludes restore through every external erase.
-			// Use the restoration pool so retirement and object batches can
-			// still borrow Control and Work while the deletion row is locked.
-			let mut lease = store.restoration_pool.begin(&scope()).await?;
-			tenant_purge::hold(&mut *lease, deletion).await?;
-			if step == PurgeStep::ProviderCredentials {
-				provider_credentials(store, &deletion.tenant).await?;
-			} else {
-				capability_objects(store, &deletion.tenant).await?;
-			}
-			lease.commit().await
-		}
+		PurgeStep::ProviderCredentials => provider_credentials(store, deletion).await,
+		PurgeStep::CapabilityObjects => capability_objects(store, deletion).await,
 		PurgeStep::Rows => rows(store, deletion).await,
 		PurgeStep::Finish => {
 			store
@@ -114,12 +119,27 @@ async fn run(store: &Store, deletion: &TenantDeletion, step: PurgeStep) -> Resul
 	}
 }
 
+/// Checks in a transaction of its own that this purge still owns the Tenant,
+/// and renews its lease for the external work that follows.
+async fn own(store: &Store, deletion: &TenantDeletion) -> Result<()> {
+	store
+		.pool
+		.atomic(&scope(), async |tx| {
+			tenant_purge::hold(tx, deletion).await?;
+			tenant_purge::renew(tx, deletion).await
+		})
+		.await
+}
+
 /// Ends the Tenant's Plan Connections, if deletion could not, and revokes and
 /// deletes its Provider Credentials with their stored Key Material.
-async fn provider_credentials(store: &Store, tenant: &str) -> Result<()> {
+async fn provider_credentials(store: &Store, deletion: &TenantDeletion) -> Result<()> {
+	let tenant = deletion.tenant.as_str();
+	own(store, deletion).await?;
 	if let Some(service) = &store.oauth_connections {
 		service.retire_tenant(tenant).await?;
 	}
+	own(store, deletion).await?;
 	{
 		let store = store.clone();
 		let tenant = tenant.to_owned();
@@ -136,166 +156,192 @@ async fn provider_credentials(store: &Store, tenant: &str) -> Result<()> {
 		output.apply_refusal_note();
 		output.value?;
 	}
+	own(store, deletion).await?;
 	if let Some(service) = &store.plan_connections {
 		service.retire_tenant(tenant, ACTOR).await?;
 	}
+	own(store, deletion).await?;
 	if let Some(service) = &store.provider_credentials {
 		service.purge_tenant(tenant, ACTOR).await?;
 	}
+	own(store, deletion).await?;
 	if let Some(service) = &store.tenant_secrets {
 		service.purge_tenant(tenant).await?;
 	}
+	own(store, deletion).await?;
 	if let Some(service) = &store.site_signins {
 		service.delete_tenant(tenant).await?;
 	}
 	Ok(())
 }
 
+/// What one transaction of [`capability_objects`] released.
+enum Released {
+	/// Neither an object nor a blob of the Tenant is recorded any more.
+	Nothing,
+	/// Object rows, which hold no bytes themselves.
+	Objects,
+	/// Blobs whose rows are gone and whose bytes are still stored.
+	Blobs(Vec<Digest>),
+}
+
 /// Erases the Tenant's capability object files and the `core_objects` rows
 /// that name them.
-async fn capability_objects(store: &Store, tenant: &str) -> Result<()> {
+async fn capability_objects(store: &Store, deletion: &TenantDeletion) -> Result<()> {
+	own(store, deletion).await?;
 	// Wait for pre-deletion upload transactions before deleting their blobs.
 	store
 		.capabilities
-		.purge_tenant_intents(&store.pool, tenant)
+		.purge_tenant_intents(&store.pool, &deletion.tenant)
 		.await?;
-	// The Tenant is already inaccessible and its deletion row is locked. Drop
-	// revision and receipt references before erasing its logical objects.
-	// Each Work-pool batch runs on an isolated root so it never shares the
-	// caller task holding the restoration_pool deletion lease (ADR 0234).
 	{
 		let store = store.clone();
-		let tenant = tenant.to_owned();
+		let deletion = deletion.clone();
 		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-			Box::pin(async move {
-				store
-					.pool
-					.scoped_with(outside, &scope(), async |tx| {
-						let (sql, values) = Query::delete()
-							.from_table(Alias::new("core_blob_references"))
-							.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&tenant)))
-							.build(PostgresQueryBuilder);
-						// Unbounded until #744 splits it into batches.
-						crate::database::limits::execute_unlimited(
-							&mut **tx,
-							&sql,
-							convert_values(values),
-						)
-						.await?;
-						Ok(())
-					})
-					.await
-			})
+			Box::pin(async move { release_objects(&store, outside, &deletion).await })
 		})
 		.await
 		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
 		output.apply_refusal_note();
 		output.value?;
 	}
-	loop {
-		let batch_store = store.clone();
-		let batch_tenant = tenant.to_owned();
-		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-			Box::pin(async move {
-				batch_store
-					.pool
-					.scoped_with(outside, &scope(), async |tx| {
-						let ids: Vec<Uuid> = native::query_scalar(
-							&Query::select()
-								.column(Alias::new("id"))
-								.from(Alias::new("core_objects"))
-								.and_where(
-									Expr::col(Alias::new("tenant")).eq(Expr::value(&batch_tenant)),
-								)
-								.limit(OBJECT_BATCH)
-								.to_string(PostgresQueryBuilder),
-						)
-						.scalar_all(&mut **tx)
-						.await?;
-						if ids.is_empty() {
-							let digests: Vec<String> = native::query_scalar(
-								&Query::select()
-									.column(Alias::new("digest"))
-									.from(Alias::new("core_blobs"))
-									.and_where(
-										Expr::col(Alias::new("tenant"))
-											.eq(Expr::value(&batch_tenant)),
-									)
-									.limit(OBJECT_BATCH)
-									.to_string(PostgresQueryBuilder),
-							)
-							.scalar_all(&mut **tx)
-							.await?;
-							if digests.is_empty() {
-								return Ok(true);
-							}
-							for digest in digests {
-								let lock = format!("core-blob:{batch_tenant}:{digest}");
-								native::query(
-									&Query::select()
-										.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-											"(pg_advisory_xact_lock(hashtextextended(?, 0)))"
-												.into(),
-											vec![Expr::value(lock).into()],
-										))
-										.to_string(PostgresQueryBuilder),
-								)
-								.execute(&mut **tx)
-								.await?;
-								let parsed = digest.parse().map_err(|_| {
-									crate::Error::Conflict("OBJECT_INTEGRITY".into())
-								})?;
-								batch_store
-									.capabilities
-									.blob_store()
-									.await?
-									.delete(&batch_tenant, parsed)
-									.await?;
-								native::query(
-									&Query::delete()
-										.from_table(Alias::new("core_blobs"))
-										.and_where(
-											Expr::col(Alias::new("tenant"))
-												.eq(Expr::value(&batch_tenant)),
-										)
-										.and_where(
-											Expr::col(Alias::new("digest")).eq(Expr::value(digest)),
-										)
-										.to_string(PostgresQueryBuilder),
-								)
-								.execute(&mut **tx)
-								.await?;
-							}
-							return Ok(false);
-						}
-						for id in ids {
-							batch_store
-								.capabilities
-								.erase_committed(tx, &batch_tenant, id, true)
-								.await?;
-						}
-						Ok(false)
-					})
-					.await
-			})
-		})
+	own(store, deletion).await?;
+	store
+		.capabilities
+		.purge_tenant_intents(&store.pool, &deletion.tenant)
 		.await
-		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
-		output.apply_refusal_note();
-		if output.value? {
-			store
-				.capabilities
-				.purge_tenant_intents(&store.pool, tenant)
+}
+
+/// Releases rows in short transactions and deletes their bytes between them.
+/// Removing a blob's row under its lock ends every reference to it, so nothing
+/// needs the bytes once that transaction has committed. A purge that stops
+/// before the bytes are gone runs this step again, and the last call removes
+/// whatever the Tenant still stores.
+async fn release_objects(
+	store: &Store,
+	outside: &mut OutsideTx,
+	deletion: &TenantDeletion,
+) -> Result<()> {
+	let tenant = deletion.tenant.as_str();
+	// The Tenant is already inaccessible. Drop revision and receipt references
+	// before erasing its logical objects.
+	store
+		.pool
+		.scoped_with(outside, &scope(), async |tx| {
+			tenant_purge::hold(&mut **tx, deletion).await?;
+			let (sql, values) = Query::delete()
+				.from_table(Alias::new("core_blob_references"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+				.build(PostgresQueryBuilder);
+			// Unbounded until #744 splits it into batches.
+			crate::database::limits::execute_unlimited(&mut **tx, &sql, convert_values(values))
 				.await?;
-			store
-				.capabilities
-				.blob_store()
-				.await?
-				.delete_tenant(tenant)
-				.await?;
-			return Ok(());
+			Ok(())
+		})
+		.await?;
+	let blobs = store.capabilities.blob_store().await?;
+	loop {
+		let released = store
+			.pool
+			.scoped_with(outside, &scope(), async |tx| {
+				release_batch(store, tx, deletion).await
+			})
+			.await?;
+		match released {
+			Released::Objects => {}
+			Released::Blobs(digests) => {
+				for digest in digests {
+					erase(outside, BLOB_TIMEOUT, blobs.delete(tenant, digest)).await?;
+				}
+			}
+			Released::Nothing => {
+				return erase(outside, TENANT_TIMEOUT, blobs.delete_tenant(tenant)).await;
+			}
 		}
 	}
+}
+
+/// Deletes stored bytes with no transaction open, within `limit`.
+async fn erase(
+	outside: &mut OutsideTx,
+	limit: Duration,
+	delete: impl Future<Output = aidash_application::Result<()>>,
+) -> Result<()> {
+	outside
+		.deadline(limit)
+		.run(crate::database::provider_io::dispatch(
+			outside,
+			async move || delete.await,
+		))
+		.await
+		.map_err(|_| crate::Error::Conflict("deleting a Tenant's stored files timed out".into()))?
+		.map_err(Into::into)
+}
+
+/// Releases up to [`OBJECT_BATCH`] objects, or blobs once no object is left,
+/// while this purge owns the Tenant.
+async fn release_batch(
+	store: &Store,
+	tx: &mut native::Transaction,
+	deletion: &TenantDeletion,
+) -> Result<Released> {
+	let tenant = deletion.tenant.as_str();
+	tenant_purge::hold(&mut **tx, deletion).await?;
+	tenant_purge::renew(&mut **tx, deletion).await?;
+	let ids: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("core_objects"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.limit(OBJECT_BATCH)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **tx)
+	.await?;
+	if !ids.is_empty() {
+		for id in ids {
+			store
+				.capabilities
+				.erase_committed(tx, tenant, id, true)
+				.await?;
+		}
+		return Ok(Released::Objects);
+	}
+	let digests: Vec<String> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("digest"))
+			.from(Alias::new("core_blobs"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.order_by(Alias::new("digest"), Order::Asc)
+			.limit(BLOB_BATCH)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **tx)
+	.await?;
+	if digests.is_empty() {
+		return Ok(Released::Nothing);
+	}
+	let mut released: Vec<Digest> = Vec::with_capacity(digests.len());
+	for digest in digests {
+		// A publication of this digest that is still running ends first.
+		crate::apps::execution::repositories::capability_objects::lock_blob(tx, tenant, &digest)
+			.await?;
+		native::query(
+			&Query::delete()
+				.from_table(Alias::new("core_blobs"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(&digest)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+		released.push(
+			digest
+				.parse()
+				.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?,
+		);
+	}
+	Ok(Released::Blobs(released))
 }
 
 /// Deletes the Tenant's rows of every purged table, children before parents.
@@ -356,3 +402,6 @@ pub async fn erase_audit(store: &Store, retention_days: u32) -> Result<()> {
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+mod tests;
