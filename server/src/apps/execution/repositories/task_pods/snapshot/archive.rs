@@ -6,7 +6,7 @@
 //! blocking-io`).
 use super::{Entry, Member, spool};
 use crate::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 fn parse_tar_number(field: &[u8]) -> Result<u64> {
 	if field.first().is_some_and(|&b| b & 0x80 != 0) {
@@ -304,22 +304,4 @@ pub(super) fn read_members(
 		offset = next_offset;
 	}
 	Ok(entries)
-}
-
-/// Uncompressed file bytes a restore writes for the archive, counting each
-/// hardlinked byte range once.
-pub(super) fn restore_bytes(file: &std::fs::File, total_len: u64) -> Result<u64> {
-	let members = read_members(file, total_len)?;
-	let mut seen_ranges = BTreeSet::new();
-	let mut total = 0u64;
-	for member in members.values() {
-		if let Entry::File { offset, size } = member.entry
-			&& seen_ranges.insert((offset, size))
-		{
-			total = total
-				.checked_add(size)
-				.ok_or_else(|| Error::Invalid("restore size overflow".into()))?;
-		}
-	}
-	Ok(total)
 }

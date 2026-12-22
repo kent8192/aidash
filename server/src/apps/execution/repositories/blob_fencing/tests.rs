@@ -338,9 +338,11 @@ impl Rig {
 				.map(|bytes| (digest(bytes), bytes.to_vec()))
 				.collect(),
 		));
+		let pool = self.store.pool.clone();
 		let (reservations, result) = blob_io(move |outside| {
 			Box::pin(async move {
 				let result = staging::upload(
+					&pool,
 					blobs,
 					outside,
 					&mut reservations,
@@ -1073,6 +1075,79 @@ async fn renewal_extends_only_live_reservations(#[future] database: DatabaseFixt
 		rig.promote(&reserved).await,
 		Err(StagingError::ReservationChanged)
 	));
+}
+
+/// A source whose read waits, as an upload to slow storage does.
+struct Held {
+	bytes: Bytes,
+	gate: Arc<Gate>,
+}
+
+#[async_trait::async_trait]
+impl BlobSource for Held {
+	async fn open(&self, digest: Digest, size: u64) -> aidash_application::Result<BlobReader> {
+		self.gate.entered.notify_one();
+		self.gate.release.notified().await;
+		self.bytes.open(digest, size).await
+	}
+}
+
+/// An upload that outlasts its lease keeps its reservation, so its bytes are
+/// still protected when it is promoted.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_upload_longer_than_its_lease_keeps_its_reservation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes: &[u8] = b"a slow checkpoint tree upload";
+	let mut reserved = rig
+		.reserve("acme", Purpose::CheckpointTree, bytes)
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE core_blob_uploads SET lease_until = clock_timestamp() + interval '2 seconds'",
+	)
+	.execute(rig.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let short = rig.leases("acme").await[0].1;
+	let gate = Arc::new(Gate::default());
+	let source = Arc::new(Held {
+		bytes: Bytes(HashMap::from([(digest(bytes), bytes.to_vec())])),
+		gate: gate.clone(),
+	});
+	let (pool, blobs) = (rig.store.pool.clone(), rig.dyn_blobs());
+	let upload = tokio::spawn(blob_io(move |outside| {
+		Box::pin(async move {
+			staging::upload_renewing(
+				&pool,
+				blobs,
+				outside,
+				&mut reserved,
+				source,
+				NonZeroUsize::new(1).unwrap(),
+				Duration::from_millis(100),
+			)
+			.await
+			.map(|()| reserved)
+		})
+	}));
+	timeout(WAIT, gate.entered.notified()).await.unwrap();
+	timeout(WAIT, async {
+		while rig.leases("acme").await[0].1 <= short {
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+	})
+	.await
+	.expect("the reservation is renewed while its upload waits");
+	gate.release.notify_one();
+	let uploaded = timeout(WAIT, upload).await.unwrap().unwrap().unwrap();
+	assert_eq!(
+		rig.promote(&uploaded).await.unwrap().catalogued,
+		vec![digest(bytes)]
+	);
 }
 
 #[rstest::rstest]

@@ -13,7 +13,7 @@ use aidash_integrations::runner::RunnerHttp;
 use budget::ArchiveBudget;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt as _;
 
@@ -60,6 +60,23 @@ pub(super) struct Member {
 	#[serde(flatten)]
 	pub entry: Entry,
 	pub metadata: serde_json::Value,
+}
+
+/// Uncompressed file bytes a restore writes for the archive, counting each
+/// hardlinked byte range once.
+pub(super) fn restore_bytes(members: &BTreeMap<String, Member>) -> Result<u64> {
+	let mut seen_ranges = BTreeSet::new();
+	let mut total = 0u64;
+	for member in members.values() {
+		if let Entry::File { offset, size } = member.entry
+			&& seen_ranges.insert((offset, size))
+		{
+			total = total
+				.checked_add(size)
+				.ok_or_else(|| Error::Invalid("restore size overflow".into()))?;
+		}
+	}
+	Ok(total)
 }
 
 impl Snapshot {

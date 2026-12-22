@@ -15,8 +15,8 @@
 use aidash_application::{
 	OutsideTx, TaskGroup,
 	task_group::{
-		ChildContext, CleanupOwner, DrainError, DrainSupervisor, IsolatedOutput, TaskGroupError,
-		try_spawn_independent_root,
+		ChildContext, CleanupOwner, DrainError, DrainSupervisor, IsolatedHandle, IsolatedOutput,
+		TaskGroupError, try_spawn_independent_root,
 	},
 };
 use std::{future::Future, pin::Pin};
@@ -193,11 +193,38 @@ where
 	spawn_blob_io(work).await
 }
 
+/// Run `work` on a task root of its own beside the blob I/O the caller is about
+/// to do with `outside`, such as the renewal of the leases that I/O relies on.
+/// Dropping the handle aborts it.
+pub(crate) fn beside_blob_io<T>(
+	outside: &mut OutsideTx,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> IsolatedHandle<T>
+where
+	T: Send + 'static,
+{
+	outside.assert_current_task("beside_blob_io");
+	start_blob_io(work)
+}
+
 async fn spawn_blob_io<T>(
 	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
 	+ Send
 	+ 'static,
 ) -> T
+where
+	T: Send + 'static,
+{
+	start_blob_io(work).join().await.value
+}
+
+fn start_blob_io<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> IsolatedHandle<T>
 where
 	T: Send + 'static,
 {
@@ -213,7 +240,7 @@ where
 		Some(supervisor) if !aidash_application::task_group::has_disposal_hold() => supervisor,
 		_ => DrainSupervisor::new(1),
 	};
-	let handle = try_spawn_independent_root(
+	try_spawn_independent_root(
 		require_closed,
 		CleanupOwner::AbortUnder(supervisor),
 		None,
@@ -227,8 +254,7 @@ where
 			}))
 		},
 	)
-	.expect("the supervisor stays open while its caller runs");
-	handle.join().await.value
+	.expect("the supervisor stays open while its caller runs")
 }
 
 /// Run independent background loops through [`TaskGroup`] fail-fast mode on a

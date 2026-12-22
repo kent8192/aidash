@@ -307,6 +307,7 @@ async fn stage_in(
 	)
 	.await?;
 	if let Err(error) = staging::upload(
+		&store.control_pool,
 		blobs,
 		outside,
 		&mut reservations,

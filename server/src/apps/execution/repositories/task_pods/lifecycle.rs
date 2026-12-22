@@ -768,7 +768,7 @@ pub(crate) async fn apply_rows(
 		}
 	}
 	for command in &step.commands {
-		rows = carry_out(tx, rows, command, now).await?;
+		rows = carry_out(tx, rows, event, command, now).await?;
 	}
 	Ok(Applied { step, rows })
 }
@@ -781,6 +781,7 @@ pub(crate) const FRESH_START_NOTICE: &str = "The earlier work of this Task Layer
 async fn carry_out(
 	tx: &mut dyn TransactionExecutor,
 	mut rows: Rows,
+	event: &Event,
 	command: &Command,
 	now: DateTime<Utc>,
 ) -> Result<Rows> {
@@ -879,7 +880,8 @@ async fn carry_out(
 				.iter()
 				.find(|row| row.id == *checkpoint_id)
 				.map_or(0, |row| row.materialization_attempts);
-			queue_materialize(tx, &rows.layer, *checkpoint_id, attempts, now).await?;
+			let restart = !matches!(event, Event::MaterializationRequeued { .. });
+			queue_materialize(tx, &rows.layer, *checkpoint_id, attempts, restart, now).await?;
 		}
 		Command::EnsurePod { .. }
 		| Command::StopPod { .. }
@@ -952,6 +954,7 @@ pub(crate) struct Capture {
 	pub base: Uuid,
 	pub inherited: Option<Uuid>,
 	pub space_ancestor: Option<Uuid>,
+	pub patch_version: Option<Uuid>,
 	/// The patch version and the boot patch as they were, never the patch
 	/// a consumer would apply at read time.
 	pub patch: serde_json::Value,
@@ -964,6 +967,7 @@ impl Capture {
 			base: layer.base_version_id,
 			inherited: layer.inherited_version_id,
 			space_ancestor: layer.space_ancestor_id,
+			patch_version: layer.patch_version_id,
 			patch: serde_json::json!({
 				"patch_version_id": layer.patch_version_id,
 				"boot_patch": layer.boot_patch.as_ref().map(|patch| patch.0.clone()),
@@ -1014,15 +1018,17 @@ pub(crate) const MATERIALIZE_COMMANDS: &str = "materialize_checkpoint";
 
 /// Record a checkpoint's materialize command for the Materializer (ADR 0239
 /// §3b). It belongs to the Layer but to no Pod, so a Pod stop or replacement
-/// never drops it. One command per checkpoint: a repeated request after a
-/// counted failure reschedules the existing row after its backoff and ends
-/// the claim of the worker that failed, which can then neither renew nor
-/// publish.
+/// never drops it. One command per checkpoint: with `restart`, a repeated
+/// request or a counted failure reschedules the existing row after its backoff
+/// and ends the claim it carries, whose worker can then neither renew nor
+/// publish. The recovery of a lost command leaves an existing row as it is: a
+/// second recovery must not end the claim of the worker the first one started.
 async fn queue_materialize(
 	tx: &mut dyn TransactionExecutor,
 	layer: &TaskLayer,
 	checkpoint: Uuid,
 	attempts: i32,
+	restart: bool,
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let due = match u32::try_from(attempts) {
@@ -1037,6 +1043,9 @@ async fn queue_materialize(
 		.map_err(DbError::from)?
 		.pop();
 	if let Some(mut row) = existing {
+		if !restart {
+			return Ok(());
+		}
 		row.next_attempt_at = due;
 		row.claim_token = None;
 		row.claim_expires_at = None;

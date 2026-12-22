@@ -494,7 +494,7 @@ async fn answer_with(
 				let rows = &mut applied.rows;
 				staging::promote(tx, &reservations).await?;
 				lifecycle::record_capture(tx, rows, checkpoint, &capture, bytes).await?;
-				preservation::captured(tx, rows, checkpoint, &hash).await?;
+				preservation::captured(tx, rows, checkpoint, &hash, &capture).await?;
 				rows.layer.restore_bytes = Some(i64::try_from(bytes).unwrap_or(i64::MAX));
 				if matches!(checkpoint, CheckpointKey::Stint(_)) {
 					rows.layer.stint_delta = Some(hash);
@@ -1085,6 +1085,7 @@ async fn stage_snapshot(
 			// An object already at the reserved generation is not catalogued
 			// yet, so read it back before promote may vouch for it (ADR 0239
 			// §1c, the `store_verified` guarantee).
+			let renewal = staging::Renewal::start(&pool, outside, &reservations);
 			let proven = match blobs.publish_staged(outside, staged, generation).await {
 				Ok(PutResult::Inserted) => Ok(true),
 				Ok(PutResult::AlreadyPresent) => {
@@ -1094,6 +1095,7 @@ async fn stage_snapshot(
 				}
 				Err(error) => Err(error),
 			};
+			renewal.finish().await;
 			match proven {
 				Ok(true) => {
 					reservations.record(digest, generation)?;

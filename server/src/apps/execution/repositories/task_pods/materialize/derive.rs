@@ -4,7 +4,7 @@
 //! used; no consumer's patch is applied here.
 use super::super::{
 	fold::{self, Files},
-	snapshot::{Entry, VerifiedSpool},
+	snapshot::{self, Entry, VerifiedSpool},
 };
 use super::Failure;
 use crate::Result;
@@ -112,7 +112,7 @@ pub(super) async fn derive(
 			(path.clone(), size)
 		})
 		.collect();
-	let restore_bytes = spool.restore_bytes().await.map_err(archive)?;
+	let restore_bytes = snapshot::restore_bytes(&members).map_err(archive)?;
 	let acquired = fold::derive_release(spool, members, work, layout)
 		.await
 		.map_err(archive)?;

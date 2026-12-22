@@ -2,7 +2,7 @@
 //! hardlink dedup and budget ownership across cancellation (ADR 0239 section 4).
 use super::budget::{ArchiveBudget as _, SemaphoreBudget};
 use super::offload::offload;
-use super::{Entry, VerifiedSpool};
+use super::{Entry, VerifiedSpool, restore_bytes};
 use crate::Error;
 use aidash_domain::capabilities::Digest;
 use sha2::{Digest as _, Sha256};
@@ -112,7 +112,7 @@ async fn hardlinked_ranges_hash_once_and_restore_once() {
 	};
 	assert_eq!(digests[&(offset, size)], sha(b"bravo!"));
 	// The hardlink's bytes are written once by a restore.
-	assert_eq!(spool.restore_bytes().await.unwrap(), 5 + 6);
+	assert_eq!(restore_bytes(&members).unwrap(), 5 + 6);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

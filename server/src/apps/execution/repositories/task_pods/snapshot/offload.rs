@@ -232,16 +232,6 @@ impl VerifiedSpool {
 		.await
 	}
 
-	/// Uncompressed bytes a restore writes, counting hardlinked ranges once.
-	pub(in super::super) async fn restore_bytes(&self) -> Result<u64> {
-		let file = self.file.clone();
-		let len = self.len;
-		offload(self.budget.clone(), move || {
-			archive::restore_bytes(&file.file, len)
-		})
-		.await
-	}
-
 	/// The digest of every range. Each distinct `(offset, size)`, such as a
 	/// hardlink to an earlier member, is hashed once per spool.
 	pub(in super::super) async fn digests(

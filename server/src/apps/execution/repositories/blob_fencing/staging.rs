@@ -9,7 +9,8 @@
 //!    already holds it; a digest being collected is refused.
 //! 2. [`upload`] writes the missing digests outside any transaction with the
 //!    caller's lent `&mut OutsideTx` (or the snapshot path publishes its
-//!    staged object), and records which generations were proven.
+//!    staged object), and records which generations were proven. A
+//!    [`Renewal`] extends the leases for as long as that takes.
 //! 3. [`promote`] runs in the caller's short transaction, takes no
 //!    `BlobStore`, re-verifies every reservation and catalogue row, registers
 //!    the new `core_blobs` rows with their generation and charges the quota,
@@ -23,13 +24,17 @@ use super::{deleting_conflict, lock_digest, next_generation, refuse_deleting};
 use crate::{
 	Error, Result,
 	apps::execution::capabilities::services::core::Runtime,
-	database::native::{self, Pool, Transaction},
+	database::{
+		native::{self, Pool, Transaction},
+		provider_io,
+	},
 };
 use aidash_application::{
 	OutsideTx,
 	ports::blob_store::{
 		BlobSource, BlobStore, PlannedUpload, StorageGeneration, UploadOutcome, upload_missing,
 	},
+	task_group::IsolatedHandle,
 	tenancy::TenancyScope,
 };
 use aidash_domain::capabilities::Digest;
@@ -38,6 +43,7 @@ use reinhardt::query::{
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use std::{collections::HashMap, num::NonZeroUsize, sync::Arc, time::Duration};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 /// Digests reserved or promoted per transaction. Each holds one advisory
@@ -592,19 +598,102 @@ pub(crate) async fn renew(
 	.map_err(StagingError::from)
 }
 
+/// Extends the leases of a batch while its writer does blob I/O, which has no
+/// upper bound on its length. A lease that lapsed under a slow upload would
+/// let collection remove the bytes before promote names them. Dropping it, as
+/// a cancelled writer does, ends the renewal.
+pub(crate) struct Renewal {
+	stop: watch::Sender<()>,
+	task: IsolatedHandle<()>,
+}
+
+impl Renewal {
+	pub(crate) fn start(pool: &Pool, outside: &mut OutsideTx, reservations: &Reservations) -> Self {
+		Self::every(
+			pool,
+			outside,
+			reservations,
+			reservations.purpose.lease() / 3,
+		)
+	}
+
+	pub(super) fn every(
+		pool: &Pool,
+		outside: &mut OutsideTx,
+		reservations: &Reservations,
+		every: Duration,
+	) -> Self {
+		let (stop, mut stopped) = watch::channel(());
+		let pool = pool.clone();
+		let reservations = reservations.clone();
+		let task = provider_io::beside_blob_io(outside, move |outside| {
+			Box::pin(async move {
+				// `changed` ends with an error once the writer drops `stop`.
+				while tokio::time::timeout(every, stopped.changed())
+					.await
+					.is_err()
+				{
+					match renew(&pool, outside, &reservations).await {
+						Ok(()) => {}
+						// Promote refuses the batch; nothing is left to extend.
+						Err(StagingError::ReservationChanged) => return,
+						// The lease outlasts two more tries.
+						Err(error) => {
+							tracing::warn!(%error, "staging reservation renewal failed");
+						}
+					}
+				}
+			})
+		});
+		Self { stop, task }
+	}
+
+	/// Stop renewing. Afterwards nothing else writes the reservations.
+	pub(crate) async fn finish(self) {
+		drop(self.stop);
+		self.task.join().await;
+	}
+}
+
 /// Step 2 for known digests: upload what is missing outside any
-/// transaction with the caller's lent token, at most `concurrency` at once.
+/// transaction with the caller's lent token, at most `concurrency` at once,
+/// renewing the reservations meanwhile.
 pub(crate) async fn upload(
+	pool: &Pool,
 	blobs: Arc<dyn BlobStore>,
 	outside: &mut OutsideTx,
 	reservations: &mut Reservations,
 	source: Arc<dyn BlobSource>,
 	concurrency: NonZeroUsize,
 ) -> std::result::Result<(), StagingError> {
+	let every = reservations.purpose.lease() / 3;
+	upload_renewing(
+		pool,
+		blobs,
+		outside,
+		reservations,
+		source,
+		concurrency,
+		every,
+	)
+	.await
+}
+
+/// [`upload`] with its renewal period, which tests shorten.
+pub(super) async fn upload_renewing(
+	pool: &Pool,
+	blobs: Arc<dyn BlobStore>,
+	outside: &mut OutsideTx,
+	reservations: &mut Reservations,
+	source: Arc<dyn BlobSource>,
+	concurrency: NonZeroUsize,
+	every: Duration,
+) -> std::result::Result<(), StagingError> {
 	let plan = reservations.plan();
 	if plan.is_empty() {
 		return Ok(());
 	}
+	let renewal = Renewal::every(pool, outside, reservations, every);
 	let outcomes = upload_missing(
 		blobs,
 		outside,
@@ -613,8 +702,9 @@ pub(crate) async fn upload(
 		source,
 		concurrency,
 	)
-	.await?;
-	reservations.record_all(&outcomes)
+	.await;
+	renewal.finish().await;
+	reservations.record_all(&outcomes?)
 }
 
 /// What promote did with each reservation.

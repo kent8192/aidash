@@ -961,6 +961,7 @@ async fn rival_reservation(
 			.unwrap();
 			if upload {
 				staging::upload(
+					&pool,
 					blobs,
 					outside,
 					&mut reservations,
