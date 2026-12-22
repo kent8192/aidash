@@ -39,7 +39,6 @@ mod settle_requests;
 pub use card_effects::CardEffect;
 pub use card_heads::CardHead;
 pub use card_intervention_requests::CardInterventionRequest;
-pub(crate) use conductor_request_ledgers::ProvedLedger;
 pub use conductor_request_ledgers::{ConductorRequestLedgerRow, StoredLedger, owes_delivery};
 pub use run_inbox_heads::RunInbox;
 pub use run_interventions::RunIntervention;

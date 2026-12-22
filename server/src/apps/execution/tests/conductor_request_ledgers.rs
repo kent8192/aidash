@@ -1,6 +1,6 @@
 //! ADR 0240 §2 and §7: what a stored ledger proves, and which Cards the
 //! 30-second sweep visits.
-use super::{ConductorRequestLedgerRow, ProvedLedger, inbox_key, owes_delivery};
+use super::{ConductorRequestLedgerRow, inbox_key, owes_delivery};
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::conductor_request::{
@@ -134,13 +134,14 @@ async fn a_decision_without_its_reply_is_not_stored(#[future] database: Database
 	let (mut ledger, request) = asked(card, runs);
 	let mut tx = store.pool.begin(&scope).await.unwrap();
 	assert!(
-		ProvedLedger::prove(&mut *tx, &ledger).await.is_err(),
+		ConductorRequestLedgerRow::save(&mut *tx, &ledger, 1)
+			.await
+			.is_err(),
 		"the Conductor's wake is missing"
 	);
 	deliver(&mut tx, None, &ledger).await;
-	let proved = ProvedLedger::prove(&mut *tx, &ledger).await.unwrap();
 	assert!(
-		ConductorRequestLedgerRow::save(&mut *tx, proved, 1)
+		ConductorRequestLedgerRow::save(&mut *tx, &ledger, 1)
 			.await
 			.unwrap()
 	);
@@ -148,9 +149,13 @@ async fn a_decision_without_its_reply_is_not_stored(#[future] database: Database
 
 	let before = ledger.clone();
 	answer(&mut ledger, request);
+	// An input that was rolled back proves nothing to the next transaction.
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	deliver(&mut tx, Some(&before), &ledger).await;
+	tx.rollback().await.unwrap();
 	let mut tx = store.pool.begin(&scope).await.unwrap();
 	assert!(matches!(
-		ProvedLedger::prove(&mut *tx, &ledger).await,
+		ConductorRequestLedgerRow::save(&mut *tx, &ledger, 2).await,
 		Err(crate::Error::Internal(_))
 	));
 	tx.rollback().await.unwrap();
@@ -163,9 +168,8 @@ async fn a_decision_without_its_reply_is_not_stored(#[future] database: Database
 
 	// With its input the same decision is stored.
 	deliver(&mut tx, Some(&before), &ledger).await;
-	let proved = ProvedLedger::prove(&mut *tx, &ledger).await.unwrap();
 	assert!(
-		ConductorRequestLedgerRow::save(&mut *tx, proved, 2)
+		ConductorRequestLedgerRow::save(&mut *tx, &ledger, 2)
 			.await
 			.unwrap()
 	);
@@ -192,9 +196,8 @@ async fn a_pass_reaches_the_cards_behind_unchanged_ones(#[future] database: Data
 			asked(card, runs)
 		};
 		deliver(&mut tx, None, &ledger).await;
-		let proved = ProvedLedger::prove(&mut *tx, &ledger).await.unwrap();
 		assert!(
-			ConductorRequestLedgerRow::save(&mut *tx, proved, 1)
+			ConductorRequestLedgerRow::save(&mut *tx, &ledger, 1)
 				.await
 				.unwrap()
 		);

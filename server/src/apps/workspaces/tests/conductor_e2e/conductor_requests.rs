@@ -1695,6 +1695,80 @@ async fn an_unread_reply_follows_the_seat_to_the_run_that_replaces_its_reader(
 	);
 }
 
+/// 11, 19. A Run that ended after its reply was delivered and before it read it
+/// backs no Conductor wait, also before the next sweep: the seat gets the
+/// reply only with a new Run, and only the Conductor starts that one.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_run_that_ended_unread_backs_no_wait_before_the_sweep(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = opening(&star_team(&["b"], "standard"));
+	script.brain = Some(holding());
+	script.member(
+		"a",
+		[
+			call("conductor_ask", json!({"question":"Which page first?"})),
+			call("work_return", json!({"content":"Page 2 checked."})),
+		],
+	);
+	let (s, _shared) = open(&fixture, script).await;
+	drive(&s, "the question is open", || async {
+		member_runs(&s, "a").await.iter().any(parked_on_request)
+	})
+	.await;
+	until_holding(&s).await;
+	let id = open_ids(&ledger(&s).await).remove(0);
+	let asker = member_runs(&s, "a")
+		.await
+		.into_iter()
+		.find(parked_on_request)
+		.unwrap();
+	let (authority, root) = authority(&s).await;
+	let replied = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			json!({"request_id":id,"message":"Start with page 2."}),
+			"reply-before-the-end",
+		)
+		.await
+		.unwrap();
+	assert_eq!(replied["delivery"], "delivered", "{replied}");
+	let wait = async || {
+		testing::conductor_wait(
+			&s.runtime,
+			s.run,
+			Some(AbandoningWait::TeamWait),
+			&[asker.task_id],
+		)
+		.await
+		.unwrap()
+	};
+	assert_eq!(wait().await, None, "the asker is about to read its reply");
+
+	testing::end_run_before_the_sweep(&s.runtime, asker.id)
+		.await
+		.unwrap();
+	assert!(
+		matches!(
+			entry(&ledger(&s).await, &id).delivery(),
+			Some(DeliveryState::Delivered { run, observed: false, .. }) if *run == asker.id
+		),
+		"no sweep looked at the Card yet"
+	);
+	let denial = wait().await.expect("nobody is left to read the reply");
+	assert!(
+		!denial.missing_progress().is_empty(),
+		"{}",
+		denial.message()
+	);
+}
+
 /// 12. A request a Proposal opened is settled only through its Proposal:
 /// a generic reply and `resolves` refuse it.
 #[rstest::rstest]

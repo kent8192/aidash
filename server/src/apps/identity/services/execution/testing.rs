@@ -526,6 +526,36 @@ pub async fn deliver_notice(f: &Federation, run: Uuid, content: &str, key: &str)
 	Ok(())
 }
 
+/// End the parked Run `run` as completed and record that in its Subnode
+/// Journal, the way its last save does, without the Card ledger hearing of it:
+/// the moment between a Run's end and the next sweep.
+#[doc(hidden)]
+pub async fn end_run_before_the_sweep(f: &Federation, run: Uuid) -> Result<()> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let mut ended = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
+	ended.state = aidash_domain::RunState::Completed(aidash_domain::run_state::TerminalState {});
+	crate::database::native::query(
+		&Query::update()
+			.table(Alias::new("task_executions"))
+			.value(Alias::new("phase"), "COMPLETED")
+			.value(Alias::new("pending"), ended.stored_pending()?)
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	conductor::journal::record_run_ended_in(
+		&mut *tx,
+		run,
+		ended.task_id,
+		aidash_domain::RunPhase::Completed,
+	)
+	.await?;
+	tx.commit().await?;
+	Ok(())
+}
+
 /// What a Participant Run committing its wait on `request` now would do (the
 /// reverse race of ADR 0240 §6): `Ok(false)` waits for the decision,
 /// `Ok(true)` parks on a pending delivery, `Err(note)` does not wait at all.

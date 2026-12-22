@@ -455,6 +455,8 @@ async fn advance_under_lock(
 		let mut chosen: Option<JudgeCandidate> = None;
 		let result: Result<()> = crate::database::native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
+			let mut requests =
+				super::super::requests::hold_for_bind(&mut **access.tx, root_thread_id).await?;
 			let Some(mut state) =
 				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
 			else {
@@ -513,6 +515,13 @@ async fn advance_under_lock(
 			if !pass.selected.is_empty() {
 				if changed || pass.wake {
 					persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+					super::super::requests::settle_bind(
+						&f.store,
+						&mut **access.tx,
+						requests.as_mut(),
+						&mut state,
+					)
+					.await?;
 				}
 				return Ok(());
 			}
@@ -1515,6 +1524,8 @@ async fn apply_judgment(
 
 		let result: Result<()> = crate::database::native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
+			let mut requests =
+				super::super::requests::hold_for_bind(&mut **access.tx, root_thread_id).await?;
 			let Some(mut state) =
 				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
 			else {
@@ -1932,6 +1943,15 @@ async fn apply_judgment(
 			}
 
 			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+			if !should_complete_item {
+				super::super::requests::settle_bind(
+					&f.store,
+					&mut **access.tx,
+					requests.as_mut(),
+					&mut state,
+				)
+				.await?;
+			}
 
 			if should_complete_item {
 				let complete_key =

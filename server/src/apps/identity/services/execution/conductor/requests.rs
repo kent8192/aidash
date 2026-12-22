@@ -16,7 +16,7 @@
 //! sequence last. A caller that already holds a Run lock never reaches here.
 use super::*;
 use crate::{
-	apps::execution::models::{CardHead, ConductorRequestLedgerRow, ProvedLedger, RunInput},
+	apps::execution::models::{CardHead, ConductorRequestLedgerRow, RunInput},
 	store::Store,
 };
 use aidash_domain::{
@@ -369,6 +369,50 @@ pub(crate) async fn reconcile(
 	Ok(effects)
 }
 
+/// Take the Card's head for a pass that can bind a successor Run on the team
+/// kept on `team_card`, while the Card still owes one of its requesters
+/// something. Call it before the team's own head is locked (ADR 0240 §6). The
+/// first read takes no lock: a request that settles or opens right after it is
+/// the sweep's to bring up to date.
+pub(crate) async fn hold_for_bind(
+	tx: &mut dyn TransactionExecutor,
+	team_card: Uuid,
+) -> Result<Option<CardLedger>> {
+	let card = card_of_team(&mut *tx, team_card).await?;
+	let owed = ConductorRequestLedgerRow::load(&mut *tx, card)
+		.await?
+		.is_some_and(|stored| {
+			stored
+				.ledger
+				.requests()
+				.any(|request| request.stage().is_outstanding())
+		});
+	if !owed {
+		return Ok(None);
+	}
+	lock(tx, card).await
+}
+
+/// Move what the Card owes to the Runs the pass just bound, in the pass's own
+/// transaction: a successor has its predecessor's unread reply before a worker
+/// can start it.
+pub(crate) async fn settle_bind(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	ledger: Option<&mut CardLedger>,
+	team: &mut Saved,
+) -> Result<()> {
+	let (Some(ledger), Some(subnode)) = (ledger, team.subnode) else {
+		return Ok(());
+	};
+	let held = HeldTeam {
+		subnode: subnode.0,
+		team,
+	};
+	reconcile(store, tx, ledger, Some(held)).await?;
+	Ok(())
+}
+
 async fn finish(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
@@ -385,10 +429,7 @@ async fn finish(
 	}
 	ledger.revision += 1;
 	mirror(store, tx, before, &ledger.ledger, ledger.revision, held).await?;
-	// A decision whose reply was never written would otherwise be stored as
-	// delivered, and its requester would wait forever (ADR 0240 §2).
-	let proved = ProvedLedger::prove(tx, &ledger.ledger).await?;
-	if !ConductorRequestLedgerRow::save(tx, proved, ledger.revision).await? {
+	if !ConductorRequestLedgerRow::save(tx, &ledger.ledger, ledger.revision).await? {
 		return Err(Error::Conflict("The Card is gone.".into()));
 	}
 	ledger.stored = true;
@@ -1289,7 +1330,9 @@ pub(crate) async fn unfinished_children(
 }
 
 /// Verify a Conductor wait in this transaction (ADR 0240 §6). `Ok(None)`:
-/// the wait may commit, or the Card Writer does not gate this Run.
+/// the wait may commit, or the Card Writer does not gate this Run. The
+/// ledger is brought up to date first: a Run that ended since the last sweep
+/// still stands in it as the reader of its reply, and would back the wait.
 pub(crate) async fn conductor_wait(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
@@ -1297,9 +1340,10 @@ pub(crate) async fn conductor_wait(
 	wait: Option<AbandoningWait>,
 	tasks: &[Uuid],
 ) -> Result<Option<(ConductorWaitDenial, Value)>> {
-	let Some(ledger) = conductor_ledger(store, tx, conductor).await? else {
+	let Some(mut ledger) = conductor_ledger(store, tx, conductor).await? else {
 		return Ok(None);
 	};
+	reconcile(store, tx, &mut ledger, None).await?;
 	let tasks = match (wait, tasks.is_empty()) {
 		(Some(_), true) => unfinished_children(tx, conductor.task_id).await?,
 		_ => tasks.to_vec(),

@@ -54,32 +54,6 @@ pub struct StoredLedger {
 	pub revision: i64,
 }
 
-/// A ledger whose every new delivery is in its Run's inbox (ADR 0240 §2): the
-/// only form [`ConductorRequestLedgerRow::save`] takes. A decision whose
-/// reply was never written cannot be stored as delivered and then replayed as
-/// done, whichever caller decides it.
-pub(crate) struct ProvedLedger<'a>(&'a ConductorRequestLedger);
-
-impl<'a> ProvedLedger<'a> {
-	/// Check what `ledger` claims beyond the stored one. The caller holds the
-	/// Card's head and saves the result in the same transaction.
-	pub(crate) async fn prove(
-		tx: &mut dyn TransactionExecutor,
-		ledger: &'a ConductorRequestLedger,
-	) -> Result<Self> {
-		let stored = ConductorRequestLedgerRow::load(&mut *tx, ledger.card()).await?;
-		for claim in ledger.claimed_inputs_since(stored.as_ref().map(|stored| &stored.ledger)) {
-			let (run, key) = inbox_key(claim);
-			if RunInput::sequence(&mut *tx, run, &key).await?.is_none() {
-				return Err(Error::Internal(format!(
-					"the Conductor Request ledger claims input {key} of Run {run}, which its inbox does not hold"
-				)));
-			}
-		}
-		Ok(Self(ledger))
-	}
-}
-
 /// The Run and the inbox key of a claimed input.
 fn inbox_key(claim: ClaimedInput) -> (Uuid, String) {
 	match claim {
@@ -119,11 +93,25 @@ impl ConductorRequestLedgerRow {
 	/// Write `ledger` as the Card's next revision. The caller holds the
 	/// Card's head, which also orders the first insert. `false` when the
 	/// Card's Thread is gone.
+	///
+	/// Every delivery the ledger claims beyond the stored one must be in its
+	/// Run's inbox in this same transaction (ADR 0240 §2). A decision whose
+	/// reply was never written cannot be stored as delivered and then replayed
+	/// as done, whichever caller decides it.
 	pub(crate) async fn save(
 		tx: &mut dyn TransactionExecutor,
-		ProvedLedger(ledger): ProvedLedger<'_>,
+		ledger: &ConductorRequestLedger,
 		revision: i64,
 	) -> Result<bool> {
+		let stored = Self::load(&mut *tx, ledger.card()).await?;
+		for claim in ledger.claimed_inputs_since(stored.as_ref().map(|stored| &stored.ledger)) {
+			let (run, key) = inbox_key(claim);
+			if RunInput::sequence(&mut *tx, run, &key).await?.is_none() {
+				return Err(Error::Internal(format!(
+					"the Conductor Request ledger claims input {key} of Run {run}, which its inbox does not hold"
+				)));
+			}
+		}
 		let open = i32::try_from(ledger.open_requests().count()).unwrap_or(i32::MAX);
 		let source = Query::select()
 			.column(Alias::new("id"))
