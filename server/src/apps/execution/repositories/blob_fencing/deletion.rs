@@ -1,4 +1,4 @@
-//! Collection's three steps (ADR 0239 §1a).
+//! Collection's three steps (ADR 0255 §1a).
 //!
 //! 1. A short transaction holds the digest lock, proves that no owner names
 //!    the digest (including live `core_blob_uploads` reservations) and commits
@@ -16,12 +16,17 @@
 //!    repeated step never releases it twice.
 //!
 //! [`reconcile`] repeats steps 2 and 3 for markers whose collector stopped.
-//! A generation key is never reused, so a delayed delete can never remove a
-//! newer publication of the digest. A legacy key (`None`) is reused by legacy
-//! writers once the marker is gone; reconciliation therefore waits
-//! [`RECONCILE_AFTER`], far longer than the bounded step 2 of a live
-//! collector ([`PHASE_TWO_TIMEOUT`]).
-use super::{deleting, next_generation, try_lock_digest};
+//! No key is reused once its marker is gone, so a delayed delete can never
+//! remove a newer publication of the digest, however long its collector was
+//! suspended: a writer draws a fresh generation for a digest without a
+//! catalogue row and for one whose object is lost. Waiting
+//! [`RECONCILE_AFTER`], longer than the bounded step 2 of a live collector
+//! ([`PHASE_TWO_TIMEOUT`]), only spares repeated work.
+//!
+//! Node purge takes the same steps, but keeps its own fences during step 2:
+//! it commits the marker with one of its transactions and deletes the object
+//! and clears the marker with the next.
+use super::{deleting, fresh_generation, try_lock_digest};
 use crate::{
 	Error, Result,
 	database::native::{self, Pool, Transaction},
@@ -54,7 +59,7 @@ pub(crate) struct Marked {
 	pub(crate) tenant: String,
 	pub(crate) digest: Digest,
 	pub(crate) deletion: i64,
-	pub(crate) generation: Option<StorageGeneration>,
+	pub(crate) generation: StorageGeneration,
 }
 
 /// What step 1 decided for one catalogued candidate.
@@ -77,11 +82,11 @@ pub(crate) async fn mark(
 	tx: &mut Transaction,
 	tenant: &str,
 	digest: Digest,
-	generation: Option<StorageGeneration>,
+	generation: StorageGeneration,
 	size: i64,
 	catalogued: bool,
 ) -> Result<Marked> {
-	let deletion = next_generation(tx).await?.get();
+	let deletion = fresh_generation().get();
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("core_blob_deletions"))
@@ -100,11 +105,7 @@ pub(crate) async fn mark(
 				Expr::value(tenant).into(),
 				Expr::value(digest.to_string()).into(),
 				Expr::value(deletion).into(),
-				match generation {
-					Some(generation) => Expr::value(generation.get()).into(),
-					// The legacy key has no generation.
-					None => SimpleExpr::Custom("NULL".into()),
-				},
+				Expr::value(generation.get()).into(),
 				Expr::value(size).into(),
 				Expr::value(catalogued).into(),
 			])
@@ -145,7 +146,7 @@ pub(crate) async fn mark_unreferenced(
 	// A new reference takes a key-share lock on this row. Lock it before
 	// checking owners so that no reference commits between the check and
 	// the row's removal.
-	let locked: Option<(i64, Option<i64>)> = native::query_as(
+	let locked: Option<(i64, i64)> = native::query_as(
 		&row()
 			.lock(LockType::Update)
 			.lock_behavior(LockBehavior::SkipLocked)
@@ -156,11 +157,10 @@ pub(crate) async fn mark_unreferenced(
 	.await?;
 	let Some((size, generation)) = locked else {
 		// SKIP LOCKED also returns no row when another transaction owns it.
-		let exists: Option<(i64, Option<i64>)> =
-			native::query_as(&row().to_string(PostgresQueryBuilder))
-				.columns(&["size", "storage_generation"])
-				.fetch_optional(&mut **tx)
-				.await?;
+		let exists: Option<(i64, i64)> = native::query_as(&row().to_string(PostgresQueryBuilder))
+			.columns(&["size", "storage_generation"])
+			.fetch_optional(&mut **tx)
+			.await?;
 		return Ok(if exists.is_some() {
 			Collection::Busy
 		} else {
@@ -217,7 +217,7 @@ pub(crate) async fn delete_marked(
 	{
 		Ok(result) => result.map_err(Into::into),
 		Err(_) => Err(Error::Internal(format!(
-			"deleting blob {} generation {:?} timed out",
+			"deleting blob {} generation {} timed out",
 			marked.digest, marked.generation
 		))),
 	}
@@ -226,48 +226,49 @@ pub(crate) async fn delete_marked(
 /// Step 3: remove the marker and, once, release a catalogued blob's quota.
 /// `false` when another collector already cleared it.
 pub(crate) async fn clear(pool: &Pool, outside: &mut OutsideTx, marked: &Marked) -> Result<bool> {
-	pool.scoped_with(outside, &MAINTENANCE, async |tx| {
-		let removed: Option<(i64, bool)> = native::query_as(&format!(
-			"{} RETURNING size, catalogued",
-			Query::delete()
-				.from_table(Alias::new("core_blob_deletions"))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&marked.tenant)))
-				.and_where(
-					Expr::col(Alias::new("digest")).eq(Expr::value(marked.digest.to_string()))
-				)
-				.and_where(
-					Expr::col(Alias::new("deletion_generation")).eq(Expr::value(marked.deletion))
-				)
-				.to_string(PostgresQueryBuilder)
-		))
-		.columns(&["size", "catalogued"])
-		.fetch_optional(&mut **tx)
+	pool.scoped_with(outside, &MAINTENANCE, async |tx| clear_in(tx, marked).await)
+		.await
+}
+
+/// Step 3 in the caller's transaction.
+pub(crate) async fn clear_in(tx: &mut Transaction, marked: &Marked) -> Result<bool> {
+	let removed: Option<(i64, bool)> = native::query_as(&format!(
+		"{} RETURNING size, catalogued",
+		Query::delete()
+			.from_table(Alias::new("core_blob_deletions"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&marked.tenant)))
+			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(marked.digest.to_string())))
+			.and_where(
+				Expr::col(Alias::new("deletion_generation")).eq(Expr::value(marked.deletion))
+			)
+			.to_string(PostgresQueryBuilder)
+	))
+	.columns(&["size", "catalogued"])
+	.fetch_optional(&mut **tx)
+	.await?;
+	let Some((size, catalogued)) = removed else {
+		return Ok(false);
+	};
+	if catalogued {
+		crate::apps::execution::repositories::capability_objects::lock_tenant_quota(
+			tx,
+			&marked.tenant,
+		)
 		.await?;
-		let Some((size, catalogued)) = removed else {
-			return Ok(false);
-		};
-		if catalogued {
-			crate::apps::execution::repositories::capability_objects::lock_tenant_quota(
-				tx,
-				&marked.tenant,
-			)
-			.await?;
-			native::query(
-				&Query::update()
-					.table(Alias::new("core_quotas"))
-					.value_expr(
-						Alias::new("used_bytes"),
-						Expr::col(Alias::new("used_bytes")).sub(Expr::value(size)),
-					)
-					.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&marked.tenant)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut **tx)
-			.await?;
-		}
-		Ok(true)
-	})
-	.await
+		native::query(
+			&Query::update()
+				.table(Alias::new("core_quotas"))
+				.value_expr(
+					Alias::new("used_bytes"),
+					Expr::col(Alias::new("used_bytes")).sub(Expr::value(size)),
+				)
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&marked.tenant)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+	}
+	Ok(true)
 }
 
 /// Steps 2 and 3 with the caller's lent token.
@@ -311,7 +312,7 @@ pub(crate) async fn reconcile(
 	age: Duration,
 	limit: u64,
 ) -> Result<usize> {
-	let stale: Vec<(String, String, i64, Option<i64>)> = native::query_as(
+	let stale: Vec<(String, String, i64, i64)> = native::query_as(
 		&Query::select()
 			.columns(
 				[

@@ -71,7 +71,8 @@ SKILL_TOOLS = ("skill_list", "skill_load", "skill_read")
 CONTEXT_REASONS = ("source_selection_unavailable", "source_selection_forbidden", "source_selection_unapproved",
                    "source_selection_calls_exhausted", "context_unreducible", "decider_unapproved",
                    "decider_calls_exhausted", "decider_unavailable", "summary_unavailable", "summary_invalid",
-                   "overflow_retries_exhausted", "output_truncated", "refused")
+                   "summary_allowance_exhausted", "source_too_large", "context_retry_exhausted",
+                   "model_context_window_exceeded", "overflow_retries_exhausted", "output_truncated", "refused")
 SKILL_ASSET_READ = "skill_asset_read"
 EXPOSURE_TOOLS = ("capability_search", "capability_describe", "capability_load", "capability_unload")
 ORACLE_KINDS = ("python-tests", "json-overdue-totals", "constraint-retention", "tool-selection",

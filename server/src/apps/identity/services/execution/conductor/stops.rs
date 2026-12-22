@@ -140,6 +140,7 @@ pub(crate) async fn unended_runs(
 		.map(|member| member.task)
 		.chain(work_queues::collect_unended_item_tasks(runtime))
 		.chain(draining)
+		.chain(team.state.deferred_stops.tasks())
 		.collect();
 	if tasks.is_empty() {
 		return Ok(Vec::new());
@@ -164,7 +165,7 @@ pub(crate) async fn team_running(access: &mut Access, thread: Uuid) -> Result<bo
 		return Ok(false);
 	};
 	if team.state.stopped.is_some() {
-		return Ok(!team.state.is_stop_settled());
+		return Ok(!team.is_stop_settled());
 	}
 	if !team.is_team() && team.runtime.node_tasks.is_empty() {
 		return Ok(false);
@@ -225,6 +226,14 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 	let mut threads = threads.collect::<Vec<_>>();
 	threads.sort_unstable();
 	threads.dedup();
+	// Card heads come before Thread rows on every path (ADR 0222), so take
+	// them first, in id order, before the Thread rows below. A stop waits
+	// its turn for each Card: the Card Writer takes no Conductor Run row
+	// (only inbox heads), so holding the Conductor's Run here cannot close
+	// a cycle, and the stop's effects no longer need every member at once.
+	for thread in &threads {
+		crate::apps::execution::models::CardHead::lock(&mut *tx, *thread).await?;
+	}
 	// Do not close one queue and then wait for a sibling's Card while
 	// holding the Conductor's Run or a pending Journal change.
 	native::query_scalar::<Uuid>(
@@ -241,7 +250,7 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 	.await?;
 	for thread in threads {
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
-			&& subnode.state.stopped.is_none()
+			&& (subnode.state.stopped.is_none() || !subnode.state.deferred_stops.is_empty())
 		{
 			// A parent cancellation can arrive after its own Run was locked.
 			// Do not wait for a simultaneous Participant completion.

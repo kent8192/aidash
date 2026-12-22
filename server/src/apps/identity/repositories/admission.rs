@@ -488,6 +488,15 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		.await
 		.map_err(Into::into)
 	}
+	async fn prepare_external_thread(
+		&mut self,
+		task: &Task,
+		_entry: &Entry,
+	) -> Result<Option<Uuid>> {
+		crate::capabilities::sessions::prepare_external_admission(&self.f.store, self.access, task)
+			.await
+			.map_err(Into::into)
+	}
 	async fn claim(
 		&mut self,
 		task: &Task,
@@ -518,6 +527,20 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		.await?;
 		Ok(claimed)
 	}
+	async fn claim_external(
+		&mut self,
+		task: &Task,
+		revision: i64,
+		owner: &str,
+		entry: &Entry,
+		seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+	) -> Result<Task> {
+		self.f
+			.store
+			.claim_external_in(&mut self.access.tx, task, revision, owner, entry, seat)
+			.await
+			.map_err(aidash_application::Error::from)
+	}
 	async fn admit_thread(
 		&mut self,
 		task: &Task,
@@ -534,6 +557,24 @@ impl ExecutionAdmissionSession for Admission<'_> {
 			thread,
 			config,
 			agent,
+		)
+		.await
+		.map_err(Into::into)
+	}
+	async fn admit_external_thread(
+		&mut self,
+		task: &Task,
+		run: Uuid,
+		thread: Option<Uuid>,
+		entry: &Entry,
+	) -> Result<()> {
+		crate::capabilities::sessions::admit_external(
+			&self.f.store,
+			self.access,
+			task,
+			run,
+			thread,
+			&entry.id,
 		)
 		.await
 		.map_err(Into::into)

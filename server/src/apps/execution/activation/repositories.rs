@@ -88,6 +88,7 @@ impl ActivationRepository for Repository {
 				.recovery_cursors
 				.outage
 				.holds_recoveries(self.lease_seconds()),
+			candidate_savepoint: false,
 			tx,
 		}))
 	}

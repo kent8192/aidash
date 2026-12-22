@@ -105,7 +105,7 @@ impl Envelope {
 
 	/// Envelope text around content that is already canonical JSON text, kept
 	/// byte for byte so its key order survives.
-	fn raw_text(source: Source, provenance: Value, content: &str) -> String {
+	pub(crate) fn raw_text(source: Source, provenance: Value, content: &str) -> String {
 		let head = Self::data(source, provenance, None, Value::Null).text();
 		let head = head
 			.strip_suffix("null}")
@@ -202,6 +202,12 @@ pub struct NativeContext {
 	/// in the step state.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub harness: Option<String>,
+}
+
+impl RunMessageSummary {
+	pub(crate) fn envelopes(&self) -> impl Iterator<Item = &Envelope> {
+		std::iter::once(&self.data).chain(&self.order)
+	}
 }
 
 /// Data and platform-owned ordering guidance are separate trust domains.
@@ -678,7 +684,7 @@ fn pending_step_state(
 	pinned: &Value,
 	markers: &[&ContextEvent],
 ) -> Option<ContextEvent> {
-	let state = step_state(pinned, markers, context.run_message_summary_seq)?;
+	let state = step_state(context, pinned, markers, context.run_message_summary_seq)?;
 	let last = context
 		.events()
 		.rev()
@@ -706,6 +712,7 @@ pub fn record_step_state(context: &mut Context, pinned: &Value) -> bool {
 /// The step state of `pinned` with the open `markers`, or `None` when it has
 /// nothing to say.
 fn step_state(
+	context: &Context,
 	pinned: &Value,
 	markers: &[&ContextEvent],
 	summarized_through: i64,
@@ -724,6 +731,11 @@ fn step_state(
 		.map(|marker| serde_json::to_value(marker).expect("serializable marker"))
 		.collect::<Vec<_>>();
 	let mut state = serde_json::Map::new();
+	if let Some(task) = pinned.get("task")
+		&& let Some((_, current)) = split_task(context, task)
+	{
+		state.insert("task".into(), current);
+	}
 	for key in STEP_STATE_KEYS {
 		if let Some(value) = pinned.get(key) {
 			state.insert(key.into(), value.clone());
@@ -1258,6 +1270,25 @@ fn message_order(through: i64, pinned: &Value) -> Envelope {
 	Envelope::harness(json!({"run_message_order": order}))
 }
 
+/// Accepting a Goal changes the Task revision while the same Run is active.
+/// Keep the assignment at the front and journal the current state together
+/// with its revision. A removed goal is explicitly absent in the new state.
+fn split_task(context: &Context, task: &Value) -> Option<(Value, Value)> {
+	if !context.cache_pin?.task_state {
+		return None;
+	}
+	let mut assignment = task.as_object()?.clone();
+	let id = assignment.get("id")?.clone();
+	let revision = assignment.remove("revision")?;
+	let mut current = json!({"id":id,"revision":revision});
+	for key in ["goal", "status", "outcome", "outcome_reason"] {
+		if let Some(value) = assignment.remove(key) {
+			current[key] = value;
+		}
+	}
+	Some((Value::Object(assignment), current))
+}
+
 /// Run-stable attachments in send order. An absent or empty source is left out.
 fn attachments(context: &Context, pinned: &Value) -> Vec<Envelope> {
 	let mut attachments = Vec::new();
@@ -1269,6 +1300,12 @@ fn attachments(context: &Context, pinned: &Value) -> Vec<Envelope> {
 		let Some(value) = pinned.get(*key) else {
 			continue;
 		};
+		let assignment = if source == Source::Task {
+			split_task(context, value).map(|(assignment, _)| assignment)
+		} else {
+			None
+		};
+		let value = assignment.as_ref().unwrap_or(value);
 		let (provenance, revision) = match source {
 			Source::Task => (
 				json!({"task": value.get("id")}),
@@ -1470,6 +1507,14 @@ pub(crate) fn media_part(part: Value) -> Value {
 }
 
 impl NativeMessage {
+	pub(crate) fn anchored_media(&self) -> &[crate::media::AnchoredMedia] {
+		self.media()
+	}
+
+	pub(crate) fn chat_value(&self) -> Value {
+		self.chat()
+	}
+
 	fn media(&self) -> &[crate::media::AnchoredMedia] {
 		match self {
 			Self::Tool { media, .. } | Self::Data { media, .. } => media,

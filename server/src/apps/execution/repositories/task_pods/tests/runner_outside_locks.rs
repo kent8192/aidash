@@ -2,6 +2,7 @@
 //! Scratch Space available. Placement and Stint start only queue Runner work.
 use super::machines::{Gate, Rig, observed, started};
 use super::*;
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::{apps::execution::models::task_pods::TaskLayerCommand, database::sweep};
 use aidash_domain::scratch::lifecycle::{Command, Outcome};
 use bytes::Bytes;
@@ -157,20 +158,8 @@ async fn place_during_call(rig: &Rig, first_layer: Uuid, gate: &Gate) {
 }
 
 async fn advance_base(rig: &Rig, expected: &str) {
-	let content = b"folded by another Task";
-	let digest = Digest::from_bytes(sha2::Sha256::digest(content).into());
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	bases::store_content(
-		&rig.store,
-		&mut tx,
-		"acme",
-		digest,
-		content.len() as u64,
-		Box::pin(std::io::Cursor::new(content.as_slice())),
-	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
+	let digest =
+		fixtures::store_blobs(&rig.store, "acme", [b"folded by another Task".to_vec()]).await[0];
 	let next = SpaceBaseManifest::new([("dir/file".to_string(), digest)].into()).unwrap();
 	rig.store
 		.publish("acme", rig.space, Some(expected.parse().unwrap()), &next)
@@ -288,11 +277,19 @@ async fn child_task_placement_waits_for_parent_take_snapshot_then_places_from_sa
 	// and records TakeSnapshot on the parent Layer without calling the Runner.
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		let waited = try_place(&rig.store, &mut tx, "acme", rig.space, child, &rig.settings)
-			.await
-			.unwrap();
+		let waited = try_place(
+			&rig.store,
+			&mut tx,
+			"acme",
+			rig.space,
+			child,
+			&rig.settings,
+			None,
+		)
+		.await
+		.unwrap();
 		assert!(
-			matches!(waited, Err(PlacementWait::Checkpoint)),
+			matches!(waited, Err(PlacementWait::Checkpoint(Some(_)))),
 			"child placement when parent has no saved copy must return PlacementWait::Checkpoint"
 		);
 		tx.commit().await.unwrap();
@@ -328,6 +325,7 @@ async fn child_task_placement_waits_for_parent_take_snapshot_then_places_from_sa
 	let blobs = rig.store.capabilities.blob_store().await.unwrap();
 	assert!(blobs.exists("acme", expected).await.unwrap());
 
+	settle_trees(&rig.store).await;
 	let (_, placed_child) = rig.place(child).await;
 	assert_eq!(control.calls(), calls, "retry must use the saved copy");
 	let manifest = aidash_application::scratch::space_base::read_manifest(
@@ -731,10 +729,10 @@ fn files_under(dir: &std::path::Path) -> usize {
 		.sum()
 }
 
-/// `Some(storage_generation)` when the Tenant's catalogue holds `digest`.
+/// The storage generation the Tenant's catalogue holds `digest` at.
 /// The Rig's own setup already catalogues other blobs.
-async fn catalogued(rig: &Rig, digest: &str) -> Option<Option<i64>> {
-	crate::database::native::query_as::<(String, Option<i64>)>(
+async fn catalogued(rig: &Rig, digest: &str) -> Option<i64> {
+	crate::database::native::query_as::<(String, i64)>(
 		&Query::select()
 			.columns(["digest", "storage_generation"])
 			.from("core_blobs")
@@ -763,7 +761,7 @@ async fn used_bytes(rig: &Rig) -> i64 {
 	.unwrap_or(0)
 }
 
-/// Whether any generation (or the legacy key) of `digest` is stored.
+/// Whether any generation of `digest` is stored.
 async fn stored(rig: &Rig, digest: &str) -> bool {
 	rig.store
 		.capabilities
@@ -807,7 +805,7 @@ async fn sweep_snapshot_publishes_its_stream_through_a_promoted_reservation(
 	assert_eq!(saved.digest.as_deref(), Some(digest.as_str()));
 	let row = catalogued(&rig, &digest).await;
 	assert!(
-		row.flatten().is_some_and(|generation| generation > 0),
+		row.is_some_and(|generation| generation > 0),
 		"a snapshot is catalogued at its storage generation: {row:?}"
 	);
 	assert!(snapshot_reservations(&rig).await.is_empty());
@@ -854,12 +852,14 @@ async fn sweep_snapshot_of_a_collected_digest_defers_without_leaving_bytes(
 					"tenant",
 					"digest",
 					"deletion_generation",
+					"storage_generation",
 					"size",
 					"catalogued",
 				])
 				.values_expr(vec![
 					Expr::value("acme").into(),
 					Expr::value(digest.clone()).into(),
+					Expr::value(1_i64).into(),
 					Expr::value(1_i64).into(),
 					Expr::value(payload.len() as i64).into(),
 					Expr::value(false).into(),
@@ -908,7 +908,7 @@ async fn sweep_snapshot_of_a_collected_digest_defers_without_leaving_bytes(
 	.unwrap();
 	outbox::run_layer_now(&rig.store, layer).await.unwrap();
 	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
-	assert!(catalogued(&rig, &digest).await.flatten().is_some());
+	assert!(catalogued(&rig, &digest).await.is_some());
 	assert!(snapshot_reservations(&rig).await.is_empty());
 	assert_eq!(files_under(&rig.blob_root().join("temporary")), 0);
 	assert_eq!(control.calls().len(), 2);
@@ -963,6 +963,7 @@ async fn rival_reservation(
 			.unwrap();
 			if upload {
 				staging::upload(
+					&pool,
 					blobs,
 					outside,
 					&mut reservations,
@@ -1006,18 +1007,57 @@ async fn sweep_snapshot_verifies_an_already_present_generation_before_promoting(
 	let (rig, _control, _server) = barrier_runner(&db, payload.clone(), false).await;
 	let layer = pending_snapshots(&rig, 1, "claim-a").await;
 	let rival = rival_reservation(&rig, &payload, true).await;
-	let generation = rival.items()[0].generation.unwrap();
+	let generation = rival.items()[0].generation;
 
 	outbox::run_layer_now(&rig.store, layer).await.unwrap();
 
 	// The snapshot shared the rival's generation, found its object already
 	// present, read it back and promoted it.
 	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
-	assert_eq!(
-		catalogued(&rig, &digest).await,
-		Some(Some(generation.get()))
-	);
+	assert_eq!(catalogued(&rig, &digest).await, Some(generation.get()));
 	assert_eq!(live_snapshot_reservations(&rig, layer).await, 0);
+	assert_eq!(files_under(&rig.blob_root().join("temporary")), 0);
+}
+
+/// A catalogue row whose object was lost does not prove a saved copy: the
+/// snapshot stores its bytes again before the last volume may go (ADR 0180),
+/// at a new generation, because a delete of the lost one may be under way.
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_snapshot_stores_a_catalogued_digest_again_when_its_object_is_lost(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let payload = tar(&[("notes.txt", b"catalogued, then lost")]);
+	let digest = crate::apps::execution::repositories::capability_objects::digest(&payload);
+	let (rig, _control, _server) = barrier_runner(&db, payload.clone(), false).await;
+	let layer = pending_snapshots(&rig, 1, "claim-a").await;
+	let lost = 41_i64;
+	sqlx::query(
+		"INSERT INTO core_blobs (tenant, digest, size, storage_generation) \
+		 VALUES ('acme', $1, $2, $3)",
+	)
+	.bind(&digest)
+	.bind(payload.len() as i64)
+	.bind(lost)
+	.execute(rig.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(!stored(&rig, &digest).await);
+	let before = used_bytes(&rig).await;
+
+	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+
+	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
+	assert!(stored(&rig, &digest).await);
+	// The row names the key that holds the bytes, and nothing is charged twice.
+	let named = catalogued(&rig, &digest).await;
+	assert!(
+		named.is_some_and(|generation| generation != lost),
+		"{named:?}"
+	);
+	assert_eq!(used_bytes(&rig).await, before);
+	assert!(snapshot_reservations(&rig).await.is_empty());
 	assert_eq!(files_under(&rig.blob_root().join("temporary")), 0);
 }
 
@@ -1039,11 +1079,11 @@ async fn sweep_snapshot_refuses_a_corrupt_already_present_generation(
 	// A rival reserved the digest but its generation's object holds other
 	// bytes: an unverified AlreadyPresent would catalogue them.
 	let rival = rival_reservation(&rig, &payload, false).await;
-	let generation = rival.items()[0].generation.unwrap();
+	let generation = rival.items()[0].generation;
 	let digest: Digest = crate::apps::execution::repositories::capability_objects::digest(&payload)
 		.parse()
 		.unwrap();
-	blobs.corrupt_for_test("acme", digest, Some(generation), b"tampered".to_vec());
+	blobs.corrupt_for_test("acme", digest, generation, b"tampered".to_vec());
 
 	outbox::run_layer_now(&rig.store, layer).await.unwrap();
 

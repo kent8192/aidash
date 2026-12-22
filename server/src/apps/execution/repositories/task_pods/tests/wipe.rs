@@ -1,5 +1,6 @@
 //! Scratch generation and ticket changes during manifest reads and writes.
 use super::*;
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult};
 use sha2::Sha256;
 use std::{
@@ -93,9 +94,10 @@ impl BlobStore for BlockingBlobStore {
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
 		size: u64,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 		input: aidash_application::ports::blob_store::BlobReader,
 	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
+		self.wait_if_armed(digest).await;
 		self.inner
 			.put_if_absent_at(io, tenant, digest, size, generation, input)
 			.await
@@ -105,7 +107,7 @@ impl BlobStore for BlockingBlobStore {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
 		self.inner
@@ -117,7 +119,7 @@ impl BlobStore for BlockingBlobStore {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<bool> {
 		self.inner.exists_at(io, tenant, digest, generation).await
 	}
@@ -126,7 +128,7 @@ impl BlobStore for BlockingBlobStore {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<()> {
 		self.inner.delete_at(io, tenant, digest, generation).await
 	}
@@ -155,36 +157,9 @@ impl BlobStore for BlockingBlobStore {
 	}
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
-	#[future] database: DatabaseFixture,
-) {
-	let db = database.await;
-	let reply = Arc::new(Mutex::new(serde_json::Value::Null));
-	let endpoint = super::machines::stub_runner("/files/clear-status", reply).await;
-	let mut rig = super::machines::Rig::new(&db, Some(&endpoint)).await;
-	let blobs = Arc::new(BlockingBlobStore::new(
-		rig.store.capabilities.blob_store().await.unwrap(),
-	));
-	rig.store.capabilities = rig
-		.store
-		.capabilities
-		.clone()
-		.with_blob_store(blobs.clone());
-	let content = b"shared";
-	let digest = Digest::from_bytes(Sha256::digest(content).into());
+/// Ask for the Rig's Thread to be wiped; returns the ticket of the request.
+async fn request_wipe(rig: &super::machines::Rig) -> String {
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	bases::store_content(
-		&rig.store,
-		&mut tx,
-		"acme",
-		digest,
-		content.len() as u64,
-		Box::pin(std::io::Cursor::new(content.to_vec())),
-	)
-	.await
-	.unwrap();
 	crate::database::native::query(
 		&Query::update()
 			.table("threads")
@@ -206,6 +181,100 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
+	ticket
+}
+
+/// Removing a Thread from the Space Base locks nothing of the Space while the
+/// next manifest is uploaded. A base published meanwhile makes it give the
+/// upload back and try later.
+#[rstest::rstest]
+#[case::alone(false)]
+#[case::overtaken(true)]
+#[tokio::test]
+async fn removing_a_thread_holds_no_lock_while_it_uploads(
+	#[future] database: DatabaseFixture,
+	#[case] overtaken: bool,
+) {
+	use super::counting::{Op, counted, unlocked_while_held};
+	let db = database.await;
+	let rig = super::machines::Rig::new(&db, None).await;
+	let digest = fixtures::store_blobs(&rig.store, "acme", [b"shared".to_vec()]).await[0];
+	let kept = fold::Files::from([("shared/keep".to_owned(), digest)]);
+	let mut original = kept.clone();
+	original.insert(format!("threads/{}/remove", rig.thread), digest);
+	fixtures::store_version(&rig.store, "acme", rig.space, original, true).await;
+	let ticket = request_wipe(&rig).await;
+	let (store, blobs) = counted(&rig.store).await;
+	let (thread, space) = (rig.thread, rig.space);
+	let other = fold::Files::from([("shared/other".to_owned(), digest)]);
+
+	let removed = unlocked_while_held(
+		&rig.store,
+		rig.space,
+		blobs.hold(Op::Write),
+		async move {
+			let wipe = ThreadWipe {
+				tenant: "acme",
+				thread,
+				space,
+				ticket: &ticket,
+				generation: 0,
+				deleted: false,
+			};
+			bases::remove_thread(&store, &wipe).await
+		},
+		async {
+			if overtaken {
+				fixtures::store_version(&rig.store, "acme", rig.space, other.clone(), true).await;
+			}
+		},
+	)
+	.await;
+
+	let current = bases::ensure(&rig.store, "acme", rig.space).await.unwrap();
+	let files = fold::load_base(
+		&rig.store,
+		"acme",
+		&current.digest,
+		current.manifest_bytes as u64,
+	)
+	.await
+	.unwrap();
+	if overtaken {
+		assert!(matches!(removed, Err(Error::TransactionPending)));
+		assert_eq!(files, other);
+	} else {
+		assert_eq!(removed.unwrap().map(|(id, _)| id), Some(current.id));
+		assert_eq!(files, kept);
+	}
+	assert_eq!(blobs.under_transaction(), 0);
+	let reservations: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM core_blob_uploads WHERE lease_until > now()")
+			.fetch_one(rig.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(reservations, 0, "no reservation is left");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(serde_json::Value::Null));
+	let endpoint = super::machines::stub_runner("/files/clear-status", reply).await;
+	let mut rig = super::machines::Rig::new(&db, Some(&endpoint)).await;
+	let blobs = Arc::new(BlockingBlobStore::new(
+		rig.store.capabilities.blob_store().await.unwrap(),
+	));
+	rig.store.capabilities = rig
+		.store
+		.capabilities
+		.clone()
+		.with_blob_store(blobs.clone());
+	let digest = fixtures::store_blobs(&rig.store, "acme", [b"shared".to_vec()]).await[0];
+	let ticket = request_wipe(&rig).await;
 	let kept = "shared/keep".to_owned();
 	let original = SpaceBaseManifest::new(
 		[
@@ -254,8 +323,8 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 	.unwrap();
 	assert!(matches!(result, Err(Error::TransactionPending)));
 	let current = || async {
+		let version = bases::ensure(&rig.store, "acme", rig.space).await.unwrap();
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		let version = base(&rig.store, &mut tx, "acme", rig.space).await.unwrap();
 		let pending = crate::database::native::query_scalar::<bool>(
 			&Query::select()
 				.column("scratch_wipe_requested")
@@ -343,28 +412,7 @@ async fn thread_wipe_receipt_survives_renewal_but_not_a_change_of_owner(
 	let now = lifecycle::clock(Utc::now());
 	rig.step(layer, observed(&placed, started("claim-1"), now), now)
 		.await;
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	crate::database::native::query(
-		&Query::update()
-			.table("threads")
-			.value("scratch_wipe_requested", true)
-			.and_where(Expr::col("id").eq(Expr::value(rig.thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	let ticket = crate::database::native::query_scalar::<String>(
-		&Query::select()
-			.expr(Expr::col("xmin").cast_as("text"))
-			.from("threads")
-			.and_where(Expr::col("id").eq(Expr::value(rig.thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
+	let ticket = request_wipe(&rig).await;
 
 	*reply.lock().unwrap() = serde_json::json!({
 		"volume": "present", "wiped": true,

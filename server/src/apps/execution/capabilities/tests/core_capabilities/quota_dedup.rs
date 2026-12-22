@@ -39,7 +39,7 @@ async fn concurrent_same_digest_reservations_do_not_double_count_retained_capaci
 	let other = Uuid::new_v4();
 	let digest = aidash_server::capabilities::objects::digest(b"abc\n");
 	sqlx::query(
-		"INSERT INTO core_blob_uploads (id,tenant,size,digest,purpose) VALUES ($1,'acme',4,$2,'object')",
+		"INSERT INTO core_blob_uploads (id,tenant,size,digest,purpose,storage_generation) VALUES ($1,'acme',4,$2,'object',7)",
 	)
 	.bind(other)
 	.bind(&digest)

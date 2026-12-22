@@ -13,7 +13,7 @@ use tokio::io::AsyncReadExt;
 use super::{BlobReader, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration};
 use crate::{Error, Result};
 
-type Key = (String, Digest, Option<StorageGeneration>);
+type Key = (String, Digest, StorageGeneration);
 
 #[derive(Default)]
 pub struct MemoryBlobStore {
@@ -44,18 +44,12 @@ impl MemoryBlobStore {
 		self.objects.lock().map_err(poisoned)
 	}
 
-	/// Any stored copy of the digest, preferring the legacy key, then the
-	/// newest generation.
+	/// Any stored copy of the digest: the highest generation.
 	fn any_copy(&self, tenant: &str, digest: Digest) -> Result<Option<Vec<u8>>> {
-		let objects = self.objects()?;
-		if let Some(bytes) = objects.get(&(tenant.to_owned(), digest, None)) {
-			return Ok(Some(bytes.clone()));
-		}
-		Ok(objects
+		Ok(self
+			.objects()?
 			.iter()
-			.filter(|((owner, stored, generation), _)| {
-				owner == tenant && *stored == digest && generation.is_some()
-			})
+			.filter(|((owner, stored, _), _)| owner == tenant && *stored == digest)
 			.max_by_key(|((_, _, generation), _)| *generation)
 			.map(|(_, bytes)| bytes.clone()))
 	}
@@ -102,7 +96,7 @@ impl MemoryBlobStore {
 		&self,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		bytes: Vec<u8>,
 	) {
 		if let Ok(mut objects) = self.objects() {
@@ -110,8 +104,8 @@ impl MemoryBlobStore {
 		}
 	}
 
-	/// Every generation stored for the digest; `None` is the legacy key.
-	pub fn generations(&self, tenant: &str, digest: Digest) -> Vec<Option<StorageGeneration>> {
+	/// Every generation stored for the digest.
+	pub fn generations(&self, tenant: &str, digest: Digest) -> Vec<StorageGeneration> {
 		let mut found: Vec<_> = self
 			.objects()
 			.map(|objects| {
@@ -136,7 +130,7 @@ impl BlobStore for MemoryBlobStore {
 		size: u64,
 		input: BlobReader,
 	) -> Result<PutResult> {
-		let key = (tenant.to_owned(), digest, None);
+		let key = (tenant.to_owned(), digest, StorageGeneration::UNFENCED);
 		let existing = self.objects()?.get(&key).map(Vec::len);
 		self.insert(key, size, existing, input).await
 	}
@@ -175,7 +169,7 @@ impl BlobStore for MemoryBlobStore {
 		tenant: &str,
 		digest: Digest,
 		size: u64,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		input: BlobReader,
 	) -> Result<PutResult> {
 		let key = (tenant.to_owned(), digest, generation);
@@ -188,7 +182,7 @@ impl BlobStore for MemoryBlobStore {
 		_io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		range: Option<Range<u64>>,
 	) -> Result<Option<BlobReader>> {
 		let bytes = self
@@ -206,7 +200,7 @@ impl BlobStore for MemoryBlobStore {
 		_io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> Result<bool> {
 		Ok(self
 			.objects()?
@@ -218,7 +212,7 @@ impl BlobStore for MemoryBlobStore {
 		_io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> Result<()> {
 		self.objects()?
 			.remove(&(tenant.to_owned(), digest, generation));
@@ -270,7 +264,7 @@ impl BlobStore for MemoryBlobStore {
 				staged.tenant(),
 				staged.digest(),
 				size,
-				Some(generation),
+				generation,
 				Box::pin(std::io::Cursor::new(bytes)),
 			)
 			.await;
@@ -287,6 +281,10 @@ impl BlobStore for MemoryBlobStore {
 			.map_err(poisoned)?
 			.remove(staged.handle());
 		Ok(())
+	}
+	fn guarantees_immutable_read_integrity(&self) -> bool {
+		// In-memory entries are verified on insert and never externally mutated.
+		true
 	}
 }
 
@@ -364,7 +362,7 @@ mod tests {
 							tenant,
 							digest,
 							3,
-							StorageGeneration::new(7),
+							StorageGeneration::new(7).unwrap(),
 							input(),
 						)
 						.await
@@ -380,7 +378,7 @@ mod tests {
 		assert!(store.generations("one", digest).is_empty());
 		assert_eq!(
 			store.generations("two", digest),
-			vec![StorageGeneration::new(7)]
+			vec![StorageGeneration::new(7).unwrap()]
 		);
 		assert_eq!(store.staged_count(), 1);
 	}

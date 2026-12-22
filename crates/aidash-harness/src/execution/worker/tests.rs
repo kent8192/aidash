@@ -24,7 +24,12 @@ impl ExecutionRecoveryStore for Scope {
 	async fn leased_run(&self, _: Uuid) -> Result<Option<Run>> {
 		Ok(None)
 	}
-	async fn save(&self, _: &Run, _: Uuid, _: &str) -> Result<()> {
+	async fn save(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		panic!("admission must not recover a run")
 	}
 	async fn pause(
@@ -32,7 +37,7 @@ impl ExecutionRecoveryStore for Scope {
 		_: &Run,
 		_: Uuid,
 		_: &str,
-		_: &str,
+		_: aidash_application::recovery::Pause,
 		_: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		panic!("admission must not recover a run")
@@ -73,9 +78,8 @@ impl WorkerStep for Scope {
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		}
 	}
