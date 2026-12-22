@@ -617,6 +617,9 @@ async fn effect_failed(
 /// What `Store::save_run` does after its commit, for a Run the Card Writer
 /// ended.
 fn after_end(store: &Store, ended: Ended) {
+	// The Task may have left a Fold, which the workers take from here.
+	super::task_pods::wake_checkpoint_work();
+	super::task_pods::fold::wake();
 	if let Some(wait) = ended.before.recovery.placement.as_ref()
 		&& ended.saved.recovery.placement.is_none()
 	{

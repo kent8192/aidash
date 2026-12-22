@@ -338,12 +338,10 @@ impl Rig {
 		task_id: Uuid,
 		settings: &ExecutionPodSettings,
 	) -> Option<TaskPlacement> {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let placed = place(&self.store, &mut tx, "acme", self.space, task_id, settings)
+		super::place_inheriting(&self.store, &self.scope, self.space, task_id, settings)
 			.await
-			.unwrap();
-		tx.commit().await.unwrap();
-		placed
+			.unwrap()
+			.ok()
 	}
 
 	/// The Runner reported the Pod started with its volume: it is Running.
@@ -945,6 +943,7 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 			Some(Uuid::new_v4()),
 		)
 		.await;
+	ensure_base(&rig.store, "acme", other_space).await;
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let other_settings = ExecutionPodSettings {

@@ -273,6 +273,18 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 			.unwrap()
 			.is_none()
 	);
+	// A digest being collected clears by itself, unlike other conflicts.
+	expire(&database, id).await;
+	let (retried, deadline) = ownership::claim(&restarted, TENANT, id)
+		.await
+		.unwrap()
+		.unwrap();
+	let collecting = crate::apps::execution::repositories::blob_fencing::deleting_conflict("d1");
+	let waiting = Claim::new(&retried, deadline)
+		.settle_error(&restarted, collecting)
+		.await;
+	assert!(matches!(waiting, Err(Error::Conflict(_))), "{waiting:?}");
+	assert_eq!(saved(&database, id).await.state, "pending");
 	expire(&database, id).await;
 	let failure = process(&restarted, TENANT, id).await.unwrap().unwrap();
 	assert_eq!(failure["error_code"], "not_found");
@@ -472,6 +484,7 @@ impl Publication {
 			tenant_id: Some(TENANT.into()),
 		};
 		let scope = TenancyScope::tenant(TENANT).unwrap();
+		crate::apps::execution::repositories::task_pods::ensure_base(&store, TENANT, space).await;
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		let placement = crate::apps::execution::repositories::task_pods::place(
 			&store,
@@ -501,8 +514,13 @@ impl Publication {
 		db::insert(
 			tx.as_mut(),
 			"core_blobs",
-			["tenant", "digest", "size"],
-			[TENANT.into(), digest.clone().into(), (size as i64).into()],
+			["tenant", "digest", "size", "storage_generation"],
+			[
+				TENANT.into(),
+				digest.clone().into(),
+				(size as i64).into(),
+				1_i64.into(),
+			],
 		)
 		.await
 		.unwrap();

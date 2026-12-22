@@ -98,6 +98,14 @@ pub(crate) fn current() -> Option<(tokio::task::Id, &'static str)> {
 		.map(|holder| (task, holder.label))
 }
 
+/// Whether a transaction opened now is checked: by a unit of this task, or by
+/// the epoch a correlated child task inherited from its parent.
+pub(crate) fn checks() -> bool {
+	current().is_some()
+		|| (EXEMPT.try_with(|_| ()).is_err()
+			&& aidash_application::task_group::visibility::current_expected_epoch().is_some())
+}
+
 /// Mark every looking holder of `task` whose epoch is not `epoch` as stale,
 /// and say whether any is (including ones already marked).
 fn mark_stale(task: tokio::task::Id, epoch: Option<i64>) -> bool {
@@ -226,13 +234,47 @@ pub(crate) async fn check_in(
 	if mark_stale(task, None) {
 		return Err(changed());
 	}
+	if aidash_application::task_group::visibility::current_epoch_is_stale() {
+		return Err(changed());
+	}
 	match share_in(tx).await? {
 		None => Err(pending()),
-		Some(current) if mark_stale(task, Some(current)) => {
-			metrics::counter!("aidash_visibility_changes_total", "unit" => label).increment(1);
-			Err(changed())
+		Some(current) => {
+			let child_stale =
+				aidash_application::task_group::visibility::check_expected_epoch(current).is_err();
+			if mark_stale(task, Some(current)) || child_stale {
+				metrics::counter!("aidash_visibility_changes_total", "unit" => label).increment(1);
+				return Err(changed());
+			}
+			Ok(())
 		}
-		Some(_) => Ok(()),
+	}
+}
+
+/// Check a transaction opened on a parent-correlated child task against the
+/// task-local expected Visibility Epoch installed via `scope_expected_epoch`
+/// (ADR 0153, ADR 0234).
+pub(crate) async fn check_expected_in(tx: &mut dyn TransactionExecutor) -> DriverResult<()> {
+	if EXEMPT.try_with(|_| ()).is_ok() {
+		return Ok(());
+	}
+	if aidash_application::task_group::visibility::current_expected_epoch().is_none() {
+		return Ok(());
+	}
+	if aidash_application::task_group::visibility::current_epoch_is_stale() {
+		return Err(changed());
+	}
+	match share_in(tx).await? {
+		None => Err(pending()),
+		Some(current) => {
+			if aidash_application::task_group::visibility::check_expected_epoch(current).is_err() {
+				metrics::counter!("aidash_visibility_changes_total", "unit" => "child")
+					.increment(1);
+				Err(changed())
+			} else {
+				Ok(())
+			}
+		}
 	}
 }
 
@@ -249,7 +291,14 @@ impl VisibilityEpoch {
 	/// Inside another unit of the same task that is looking, it fails as Stale
 	/// if an Atomic Transaction committed since that unit last looked.
 	pub async fn begin_for(store: &crate::store::Store, unit: &'static str) -> Result<Self> {
-		let commit_epoch = exempt(read(&store.control_pool)).await?;
+		Self::begin_on_pool(&store.control_pool, unit).await
+	}
+
+	pub(crate) async fn begin_on_pool(
+		pool: &crate::database::native::Pool,
+		unit: &'static str,
+	) -> Result<Self> {
+		let commit_epoch = exempt(read(pool)).await?;
 		let task = tokio::task::try_id();
 		let id = NEXT_HOLDER.fetch_add(1, Ordering::Relaxed);
 		if let Some(task) = task {
@@ -353,4 +402,77 @@ async fn read(pool: &crate::database::native::Pool) -> Result<i64> {
 	let epoch = share_in(tx.as_mut()).await;
 	let _ = tx.rollback().await;
 	epoch?.ok_or(Error::TransactionPending)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::{run_owner, run_root};
+	use aidash_application::{
+		task_group::{ExpectedVisibilityEpoch, spawn_isolated_with_epoch},
+		tenancy::TEST_FIXTURE,
+	};
+	use rstest::rstest;
+
+	/// A correlated child compares its transactions and its autocommit
+	/// statements with the epoch its parent passed on. Swallowing the refusal
+	/// does not make its outcome adoptable.
+	#[rstest]
+	#[tokio::test]
+	#[allow(clippy::disallowed_methods)] // An autocommit statement needs the plain connection.
+	async fn a_child_refuses_database_work_after_its_parents_epoch_moved(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		let _serial = crate::database::disposal::test_lock().await;
+		let pool = db.pool().await;
+		let expected = read(&pool).await.unwrap();
+		let child = |expected: i64| {
+			let pool = pool.clone();
+			run_owner(run_root(async move |outside| {
+				spawn_isolated_with_epoch(outside, ExpectedVisibilityEpoch(expected), async move {
+					let statement = Query::select()
+						.expr(Expr::value(1_i32))
+						.to_string(PostgresQueryBuilder);
+					let begun = match pool.begin(&TEST_FIXTURE).await {
+						Ok(tx) => tx.rollback().await,
+						Err(error) => Err(error),
+					};
+					let autocommit = pool
+						.connection()
+						.fetch_one(&statement, vec![])
+						.await
+						.map(|_| ());
+					(begun, autocommit)
+				})
+				.join()
+				.await
+			}))
+		};
+
+		let fresh = child(expected).await;
+		fresh.value.0.as_ref().unwrap();
+		fresh.value.1.as_ref().unwrap();
+		assert!(!fresh.visibility_stale);
+
+		let advance = Query::update()
+			.table(Alias::new("atomic_gate"))
+			.value_expr(
+				Alias::new("commit_epoch"),
+				Expr::col("commit_epoch").add(Expr::value(1_i64)),
+			)
+			.and_where(Expr::col("singleton").eq(true))
+			.to_string(PostgresQueryBuilder);
+		db.owner_connection.execute(&advance, vec![]).await.unwrap();
+
+		let stale = child(expected).await;
+		let begun = stale.value.0.as_ref().unwrap_err();
+		assert!(begun.has_database_code(VISIBILITY_CHANGED_CODE), "{begun}");
+		assert!(
+			stale.value.1.is_err(),
+			"an autocommit statement is refused as well"
+		);
+		assert!(stale.into_fresh().is_err());
+	}
 }

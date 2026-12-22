@@ -34,6 +34,24 @@ pub struct Status {
 	pub job_id: Uuid,
 }
 
+/// `drive_copy`, which streams with no transaction open, so it takes the
+/// access. A copy places the Task Pod outside every transaction (ADR 0255
+/// §4): without `placed`, what its lease's owner places, it hands the
+/// placement back as [`crate::Error::OutsideTransaction`].
+pub(crate) async fn copy(
+	store: &Store,
+	access: Access,
+	run: &Run,
+	input: Value,
+	placed: Option<crate::apps::execution::repositories::operations::pods::OutsideDone>,
+) -> Result<Value> {
+	let input = match serde_json::from_value(input) {
+		Ok(input) => input,
+		Err(error) => return access.finish(Err(error.into())).await,
+	};
+	super::copy::copy(store, access, run, input, placed).await
+}
+
 pub(crate) async fn invoke(
 	store: &Store,
 	mut access: Access,
@@ -50,12 +68,7 @@ pub(crate) async fn invoke(
 		return jobs::publish(store, access, run, input, key).await;
 	}
 	if name == "drive_copy" {
-		// The copy streams with no transaction open, so it takes the access.
-		let input = match serde_json::from_value(input) {
-			Ok(input) => input,
-			Err(error) => return access.finish(Err(error.into())).await,
-		};
-		return super::copy::copy(store, access, run, input).await;
+		return copy(store, access, run, input, None).await;
 	}
 	let result = match name {
 		"drive_search" => {

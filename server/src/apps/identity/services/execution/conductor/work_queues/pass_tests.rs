@@ -10,7 +10,7 @@ use aidash_domain::{
 };
 
 // The nested dispatch and settlement futures exceed the default test stack in debug builds.
-fn run_settlement_test<F: std::future::Future<Output = ()> + 'static>(
+pub(crate) fn run_settlement_test<F: std::future::Future<Output = ()> + 'static>(
 	database: DatabaseFuture,
 	test: impl FnOnce(DatabaseFixture) -> F + Send + 'static,
 ) {
@@ -28,7 +28,10 @@ fn run_settlement_test<F: std::future::Future<Output = ()> + 'static>(
 		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-async fn queue_card(database: &DatabaseFixture, entries: &[&str]) -> (Store, TenancyScope, Uuid) {
+pub(crate) async fn queue_card(
+	database: &DatabaseFixture,
+	entries: &[&str],
+) -> (Store, TenancyScope, Uuid) {
 	database.tenant("acme").await;
 	let store = Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
@@ -88,6 +91,66 @@ async fn queue_card(database: &DatabaseFixture, entries: &[&str]) -> (Store, Ten
 		.unwrap();
 	tx.commit().await.unwrap();
 	(store, scope, card.id)
+}
+
+/// One queued item whose own Task is `task`, on the queue of `card`. The
+/// team's Conductor has ended, so nothing waits for its notices.
+pub(crate) async fn dispatched_item(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	task: Uuid,
+) -> String {
+	let item = pass(store, scope, card, false, Uuid::new_v4()).await;
+	let mut tx = store.pool.begin(scope).await.unwrap();
+	work_queue_signals::mark_work_queue_item(&mut tx, "acme", task)
+		.await
+		.unwrap();
+	let mut state = journal::read(&mut *tx, card).await.unwrap().unwrap();
+	state
+		.change_in(
+			store,
+			&mut *tx,
+			JournalChange::ItemDispatched {
+				queue: "pages".into(),
+				item: item.clone(),
+				task,
+				budget_refused: false,
+				thread: None,
+			},
+			"dispatch".into(),
+		)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let ended = aidash_domain::run_state::encode(
+		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
+		&aidash_domain::run_state::RecoveryState::default(),
+	)
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, pending, revision)
+		 SELECT $1, 'acme', $2, id, node, 'aidash://journal', 'fixture', '1.0.0', 'COMPLETED', $3, 1 FROM threads WHERE id = $4",
+	)
+	.bind(state.runtime.conductor.unwrap())
+	.bind(task)
+	.bind(ended)
+	.bind(card)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	item
+}
+
+pub(crate) async fn item_status(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	item: &str,
+) -> QueueItemStatus {
+	let mut tx = store.pool.begin(scope).await.unwrap();
+	let state = journal::read(&mut *tx, card).await.unwrap().unwrap();
+	state.state.queues["pages"].state.items[item].status
 }
 
 async fn pass(
@@ -301,11 +364,24 @@ async fn settle_items_under_one_run(database: DatabaseFixture) {
 	use crate::apps::{
 		execution::repositories::settlement::{
 			latest_for_task_in,
-			terminal::{Ending, attempt_in, end_task_in},
+			terminal::{Ending, attempt_in, end_task_in, settle_folded_item_in},
 		},
 		workspaces::repositories::{goals, topology::test_fixtures::FixtureEnv},
 	};
 	use aidash_domain::settlement::{AttemptId, QueueItemDisposition, SettlementOutcome};
+	use reinhardt::query::UpdateStatement;
+
+	fn ends(task: Uuid) -> UpdateStatement {
+		let mut update = Query::update();
+		update
+			.table(Alias::new("tasks"))
+			.value_expr(
+				Alias::new("revision"),
+				Expr::col("revision").add(Expr::value(1_i64)),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(task)));
+		update
+	}
 
 	async fn end(
 		tx: &mut crate::database::native::Transaction,
@@ -315,21 +391,13 @@ async fn settle_items_under_one_run(database: DatabaseFixture) {
 	) -> aidash_domain::settlement::SettlementRecord {
 		let locked = goals::locked_task(tx.as_mut(), task).await.unwrap();
 		let attempt = attempt_in(tx.as_mut(), &locked, Some(run)).await.unwrap();
-		let mut update = Query::update();
-		update
-			.table(Alias::new("tasks"))
-			.value_expr(
-				Alias::new("revision"),
-				Expr::col("revision").add(Expr::value(1_i64)),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(task)));
 		end_task_in(
 			tx.as_mut(),
 			&locked,
 			attempt,
 			status,
 			&Ending::default(),
-			&mut update,
+			&mut ends(task),
 		)
 		.await
 		.unwrap()
@@ -430,6 +498,56 @@ async fn settle_items_under_one_run(database: DatabaseFixture) {
 			.await
 			.unwrap();
 	}
+
+	// An item whose Task still has a Fold to come completes unsettled, and is
+	// settled once, by what ends that Fold (ADR 0255 Section 3c).
+	tx.savepoint("folding").await.unwrap();
+	let folding = items[0].1;
+	let locked = goals::locked_task(tx.as_mut(), folding).await.unwrap();
+	let attempt = attempt_in(tx.as_mut(), &locked, Some(run.id))
+		.await
+		.unwrap();
+	let completed = end_task_in(
+		tx.as_mut(),
+		&locked,
+		attempt,
+		TaskStatus::Completed,
+		&Ending {
+			awaits_fold: true,
+			..Ending::default()
+		},
+		&mut ends(folding),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert_eq!(completed.status, TaskStatus::Completed);
+	let settlement = latest_for_task_in(tx.as_mut(), folding).await.unwrap();
+	assert_eq!(settlement, None);
+	settle_folded_item_in(tx.as_mut(), &completed, &Ending::default())
+		.await
+		.unwrap();
+	let settlement = latest_for_task_in(tx.as_mut(), folding).await.unwrap();
+	assert!(
+		matches!(
+			settlement.as_ref().unwrap().outcome(),
+			SettlementOutcome::QueueItemAttempt {
+				disposition: QueueItemDisposition::Completed { .. },
+				..
+			}
+		),
+		"{settlement:?}"
+	);
+	let mut conflict = Ending::default();
+	conflict.evidence.fold_conflict = true;
+	settle_folded_item_in(tx.as_mut(), &completed, &conflict)
+		.await
+		.unwrap();
+	assert_eq!(
+		latest_for_task_in(tx.as_mut(), folding).await.unwrap(),
+		settlement
+	);
+	tx.rollback_to_savepoint("folding").await.unwrap();
 
 	for ((item, task), status) in items
 		.iter()

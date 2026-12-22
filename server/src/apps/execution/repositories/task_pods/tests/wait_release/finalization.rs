@@ -473,7 +473,7 @@ async fn delayed_mount_yields_to_retirement_and_rejects_the_old_fence(
 	let rig = Rig::new(&db).await;
 	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let binding = rig.place_task(task.id).await.unwrap();
-	let mount = || stint::mounted(&rig.store, "acme", binding.fence);
+	let mount = || stint::mounted(&rig.store, "acme", &binding, None);
 	let mut ending = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	rig.store
 		.transition_in(

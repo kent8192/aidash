@@ -64,7 +64,7 @@ use aidash_domain::{
 	provenance::Audience,
 	registry::EntityRef,
 	role_prompts::Pinned as RolePrompt,
-	scratch::fold::FoldScope,
+	scratch::fold::{FoldResult, FoldScope},
 	settlement::{GateRefusal, PilotGateInput},
 	subnodes::Allowance,
 	topology::{
@@ -1209,14 +1209,13 @@ pub(crate) async fn item_of_task_in(
 	}))
 }
 
-/// The conflicts a Fold wrote into a completion's report, if it left any.
+/// What the Fold recorded in `completion` held back, if anything.
 pub(crate) fn fold_conflict(completion: &Completion) -> Option<String> {
-	let conflicts = completion
-		.text
-		.lines()
-		.filter(|line| line.contains("Fold conflict"))
-		.collect::<Vec<_>>();
-	(!conflicts.is_empty()).then(|| conflicts.join("; "))
+	completion
+		.fold
+		.as_ref()
+		.and_then(FoldResult::withheld)
+		.map(str::to_owned)
 }
 
 /// Find the Participant ID owning a running Work Queue child Task, if any.
@@ -5962,8 +5961,8 @@ fn reconciliation_outcome(signal: &ExternalAgentSignal) -> ItemOutcome {
 
 /// How a child Task ended, from what the completion recorded: the typed
 /// [`ExternalAgentSignal`], the Goal judge's verdict, the Agent's declared
-/// outcome, and the Harness failure, never the completion's prose or string
-/// failure tokens (ADR 0252).
+/// outcome, the Harness failure, and the result of the Fold, never the
+/// completion's prose or string failure tokens (ADR 0252).
 ///
 /// - A completion carrying an `external_agent_signal` maps exhaustively to a
 ///   typed profile-hold, rejection, rate-limit, or disconnect outcome. One whose
@@ -9594,7 +9593,7 @@ mod receiver_contention;
 
 #[cfg(test)]
 #[path = "work_queues/pass_tests.rs"]
-mod pass_tests;
+pub(crate) mod pass_tests;
 
 #[cfg(test)]
 mod tests {
@@ -10887,25 +10886,37 @@ mod tests {
 	}
 
 	#[test]
-	fn fold_conflict_detection_covers_child_task_conflicts_and_revision_pinning() {
-		let conflict_completion = Completion {
+	fn only_the_recorded_fold_result_withholds_an_item_and_revisions_are_pinned() {
+		let done = Completion {
 			attachments: vec![],
 			deliverable: Default::default(),
-			text: "Child Task 123 Fold conflicts:\n- src/lib.rs".into(),
+			// Words about a conflict, such as a quoted report, decide nothing.
+			text: "The other report said: Fold conflict: src/lib.rs".into(),
 			message_id: Uuid::new_v4(),
 			verdict: Some(judgment(Verdict::Met, "ok")),
 			outcome: Some(TaskOutcome::Done),
 			outcome_reason: None,
 			harness_failure: None,
+			fold: None,
 			external_agent_signal: None,
 		};
-		assert!(matches!(
-			classify_outcome(&conflict_completion),
-			ItemOutcome::Completed {
-				fold_conflict: Some(_),
-				..
-			}
-		));
+		let withheld = |fold| match classify_outcome(&Completion {
+			fold,
+			..done.clone()
+		}) {
+			ItemOutcome::Completed { fold_conflict, .. } => fold_conflict,
+			other => panic!("{other:?}"),
+		};
+		assert_eq!(withheld(None), None);
+		assert_eq!(withheld(Some(FoldResult::Published)), None);
+		// Work whose files did not all reach the Space is not released as done.
+		for result in [
+			FoldResult::Conflict,
+			FoldResult::Refused,
+			FoldResult::ParticipantFailed,
+		] {
+			assert_eq!(withheld(Some(result("why".into()))).as_deref(), Some("why"));
+		}
 
 		let doc_v1 = multi_member_queue_doc();
 		let mut doc_v2 = doc_v1.clone();

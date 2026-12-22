@@ -383,6 +383,8 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		// a blob goes when no object, reference or upload names its digest.
 		| "core_blobs"
 		| "core_blob_uploads"
+		// A deleting marker fences collection of a Tenant-wide digest (ADR 0255).
+		| "core_blob_deletions"
 		// A resumable upload belongs to the person who started it, not to a
 		// Node, and expires on its own (ADR 0168).
 		| "core_tus_uploads"

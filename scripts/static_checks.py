@@ -5,12 +5,14 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies] [--root DIR]
 """
 
 import argparse
 import ast
+import collections
 import fnmatch
+import json
 import pathlib
 import re
 import subprocess
@@ -501,6 +503,14 @@ STATE_COLUMNS = (
     "lost", "restore", "phase", "phase_since", "warned", "storage_phase", "storage_target", "storage_held",
     "storage_clear_since", "generation", "retiring", "ready", "ready_since", "lease_expires_at", "stop_at",
     "ensured_at", "requested", "retry_at",
+    # Checkpoint Tree materialization (ADR 0255 §3a): every transition goes
+    # through `lifecycle::next`. The checkpoint's `retained_bytes` is left out
+    # because a Task Layer column shares the name; it is only ever written
+    # with the output versions listed here.
+    "materialization_state", "materialization_attempts", "materialization_error_kind",
+    "materialization_error_detail", "materialization_requested_at", "materialization_updated_at",
+    "output_upper_manifest_version_id", "output_effective_work_version_id",
+    "output_inherited_layout_version_id", "restore_uncompressed_bytes",
 )
 # Rows of the three models are named like this in the repository; a field of
 # another struct (the storage sampler's `self.generation`) is not a row.
@@ -803,9 +813,9 @@ SWEEP_FILES = (
 SWEEP_FUNCTIONS = {
     f"{PODS}.rs": ("lock_generation", "place_locked", "retire_provisioning"),
     f"{PODS}/storage.rs": ("history",),
-    f"{PODS}/stint.rs": ("pending", "pending_for", "park_pending"),
-    f"{PODS}/fold.rs": ("complete_pending", "complete_locked", "locked_source"),
-    f"{PODS}/bases.rs": ("lock_content", "register_content_with", "collect_versions"),
+    f"{PODS}/stint.rs": ("pending", "pending_for", "park_pending", "start_locked"),
+    f"{PODS}/fold.rs": ("complete", "complete_pending", "attempt", "record", "locked_source"),
+    f"{PODS}/bases.rs": ("swap", "collect_versions"),
     f"{PODS}/inspection.rs": ("task_info",),
     f"{APPS}/execution/models/input_ledger.rs": ("locked_run", "queue_receiver", "locked_run_with"),
     f"{APPS}/identity/repositories/subnodes.rs": ("lock", "lock_for_queue", "lock_pair"),
@@ -1436,10 +1446,8 @@ def _scan_rust_lex(source):
     return "".join(with_strings), "".join(without_strings)
 
 
-def _strip_test_items(with_strings, without_strings):
-    """Mask #[cfg(test)], #[test], and #[...::test] items while keeping offsets aligned."""
-    ws = list(with_strings)
-    wo = list(without_strings)
+def _iter_test_item_spans(without_strings):
+    """Yield (start, end) spans for #[cfg(test)], #[test], and #[...::test] items."""
     text = without_strings
     n = len(text)
     i = 0
@@ -1498,12 +1506,20 @@ def _strip_test_items(with_strings, without_strings):
                 k += 1
         if end is None:
             end = n
-        for idx in range(m.start(), end):
+        yield m.start(), end
+        i = end
+
+
+def _strip_test_items(with_strings, without_strings):
+    """Mask #[cfg(test)], #[test], and #[...::test] items while keeping offsets aligned."""
+    ws = list(with_strings)
+    wo = list(without_strings)
+    for start, end in _iter_test_item_spans(without_strings):
+        for idx in range(start, end):
             if ws[idx] != "\n":
                 ws[idx] = " "
             if wo[idx] != "\n":
                 wo[idx] = " "
-        i = end
     return "".join(ws), "".join(wo)
 
 
@@ -2144,6 +2160,1323 @@ def check_journal_replay(root):
     return errors
 
 
+OUTSIDE_TX_ROOT_DEF = "crates/aidash-application/src/outside_tx.rs"
+OUTSIDE_TX_RUN_ROOT_DEF = "server/src/database/provider_io.rs"
+OUTSIDE_TX_SCAN_ROOTS = (
+    "server/src",
+    "crates/aidash-application/src",
+    "crates/aidash-harness/src",
+    "crates/aidash-runtime/src",
+    "crates/aidash-integrations/src",
+)
+OUTSIDE_TX_REEXPORTS = {
+    "crates/aidash-application/src/lib.rs": 1,
+}
+OUTSIDE_TX_WITH_ROOT_SITES = {
+    ("crates/aidash-application/src/task_group.rs", "run_child_body"): 1,
+    ("server/src/database/provider_io.rs", "run_root"): 1,
+}
+OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
+    "server/src/database.rs": 1,
+}
+OUTSIDE_TX_RUN_ROOT_SITES = {}
+OUTSIDE_TX_HINT_TOKENS = (
+    "with_root",
+    "run_root",
+    "OutsideTx",
+    "outside_tx",
+    "provider_io",
+    "aidash_application",
+)
+OUTSIDE_TX_WITH_ROOT = re.compile(r"(?:\br#)?\bwith_root\b")
+OUTSIDE_TX_RUN_ROOT = re.compile(r"(?:\br#)?\brun_root\b")
+OUTSIDE_TX_PUB_USE = re.compile(r"\bpub(?:\s*\([^)]*\))?\s+use\s+([^;]+);")
+OUTSIDE_TX_REEXPORT_TOKEN = re.compile(r"\b(?:OutsideTx|outside_tx)\b")
+OUTSIDE_TX_RUN_ROOT_REEXPORT_TOKEN = re.compile(r"\b(?:run_root|provider_io)\b")
+OUTSIDE_TX_GLOB_OUTSIDE = re.compile(r"\b(?:aidash_application|outside_tx)\s*::\s*\*")
+OUTSIDE_TX_GLOB_RUN_ROOT = re.compile(r"\b(?:database|provider_io)\s*::\s*\*")
+OUTSIDE_TX_QUALIFIED_WITH_ROOT = re.compile(r"\bOutsideTx\s*::\s*(?:<[^;{}]*>\s*::\s*)?$")
+OUTSIDE_TX_FN_PREFIX = re.compile(r"\bfn\s+$")
+
+
+def _outside_tx_scan_roots(root):
+    roots = list(OUTSIDE_TX_SCAN_ROOTS)
+    enterprise = root / "enterprise"
+    if enterprise.is_dir():
+        for path in sorted(enterprise.rglob("src")):
+            if path.is_dir():
+                rel = path.relative_to(root).as_posix()
+                if "target" not in pathlib.PurePosixPath(rel).parts:
+                    roots.append(rel)
+    return tuple(dict.fromkeys(roots))
+
+
+def _function_spans(text):
+    """Return [(name, start, end)] for every Rust fn item body in lex-cleaned text."""
+    spans = []
+    n = len(text)
+    for match in RUST_FN_HEADER.finditer(text):
+        paren = 0
+        brace = None
+        i = match.end()
+        while i < n:
+            ch = text[i]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren -= 1
+            elif ch == "{" and paren <= 0:
+                brace = i
+                break
+            elif ch == ";" and paren <= 0:
+                break
+            i += 1
+        if brace is None:
+            continue
+        depth = 0
+        j = brace
+        while j < n:
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    spans.append((match.group(1), brace, j + 1))
+                    break
+            j += 1
+    return spans
+
+
+def _enclosing_fn(spans, offset):
+    best = None
+    for name, start, end in spans:
+        if start <= offset < end and (best is None or (end - start) < best[1]):
+            best = (name, end - start)
+    return best[0] if best else None
+
+
+def check_outside_tx_roots(
+    root,
+    *,
+    with_root_sites=None,
+    run_root_sites=None,
+    outside_tx_reexports=None,
+    run_root_reexports=None,
+    check_stale=None,
+):
+    """Restrict OutsideTx root issuance and re-exports to approved sites (ADR 0234)."""
+    if with_root_sites is None:
+        with_root_sites = OUTSIDE_TX_WITH_ROOT_SITES
+    if run_root_sites is None:
+        run_root_sites = OUTSIDE_TX_RUN_ROOT_SITES
+    if outside_tx_reexports is None:
+        outside_tx_reexports = OUTSIDE_TX_REEXPORTS
+    if run_root_reexports is None:
+        run_root_reexports = OUTSIDE_TX_RUN_ROOT_REEXPORTS
+    if check_stale is None:
+        check_stale = (root / OUTSIDE_TX_ROOT_DEF).is_file()
+
+    errors = []
+    seen_with_root = {}
+    seen_run_root = {}
+    seen_outside_tx_reexports = {}
+    seen_run_root_reexports = {}
+    seen_with_root_def = 0
+    seen_run_root_def = 0
+
+    for rel, path in rust_files_under(root, *_outside_tx_scan_roots(root)):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if not (
+            any(token in raw for token in OUTSIDE_TX_HINT_TOKENS)
+            or ("database" in raw and "*" in raw and "use " in raw)
+        ):
+            continue
+        _, clean = _strip_test_items(*_scan_rust_lex(raw))
+        spans = _function_spans(clean)
+        run_root_reexport_spans = []
+
+        for pub_use in OUTSIDE_TX_PUB_USE.finditer(clean):
+            tree = pub_use.group(1)
+            line = clean.count("\n", 0, pub_use.start()) + 1
+            if OUTSIDE_TX_WITH_ROOT.search(tree):
+                errors.append(
+                    f"{rel}:{line}: do not re-export with_root; OutsideTx issuance is restricted "
+                    "to approved roots (ADR 0234)"
+                )
+            if OUTSIDE_TX_REEXPORT_TOKEN.search(tree) or OUTSIDE_TX_GLOB_OUTSIDE.search(tree):
+                if rel in outside_tx_reexports and not OUTSIDE_TX_GLOB_OUTSIDE.search(tree):
+                    seen_outside_tx_reexports[rel] = seen_outside_tx_reexports.get(rel, 0) + 1
+                else:
+                    errors.append(
+                        f"{rel}:{line}: unauthorized OutsideTx re-export; only approved crate roots "
+                        "may re-export OutsideTx (ADR 0234)"
+                    )
+            if OUTSIDE_TX_RUN_ROOT_REEXPORT_TOKEN.search(tree) or OUTSIDE_TX_GLOB_RUN_ROOT.search(tree):
+                aliased = re.search(r"\brun_root\s+as\b", tree) is not None
+                run_root_reexport_spans.append((pub_use.start(), pub_use.end()))
+                if (
+                    rel in run_root_reexports
+                    and not OUTSIDE_TX_GLOB_RUN_ROOT.search(tree)
+                    and not aliased
+                ):
+                    seen_run_root_reexports[rel] = seen_run_root_reexports.get(rel, 0) + 1
+                else:
+                    errors.append(
+                        f"{rel}:{line}: unauthorized run_root/provider_io re-export; only approved "
+                        "module roots may re-export run_root (ADR 0234)"
+                    )
+
+        for match in OUTSIDE_TX_WITH_ROOT.finditer(clean):
+            line = clean.count("\n", 0, match.start()) + 1
+            prefix = clean[max(0, match.start() - 20) : match.start()]
+            if OUTSIDE_TX_FN_PREFIX.search(prefix):
+                if rel == OUTSIDE_TX_ROOT_DEF and seen_with_root_def == 0:
+                    seen_with_root_def += 1
+                else:
+                    errors.append(
+                        f"{rel}:{line}: unexpected with_root definition outside {OUTSIDE_TX_ROOT_DEF} (ADR 0234)"
+                    )
+                continue
+            fn_name = _enclosing_fn(spans, match.start())
+            key = (rel, fn_name)
+            qualified = OUTSIDE_TX_QUALIFIED_WITH_ROOT.search(clean[: match.start()]) is not None
+            if key in with_root_sites and qualified:
+                seen_with_root[key] = seen_with_root.get(key, 0) + 1
+            else:
+                errors.append(
+                    f"{rel}:{line}: OutsideTx::with_root is restricted to approved root sites; "
+                    "comments cannot authorize a new root (ADR 0234)"
+                )
+
+        for match in OUTSIDE_TX_RUN_ROOT.finditer(clean):
+            if any(start <= match.start() < end for start, end in run_root_reexport_spans):
+                continue
+            line = clean.count("\n", 0, match.start()) + 1
+            prefix = clean[max(0, match.start() - 20) : match.start()]
+            if OUTSIDE_TX_FN_PREFIX.search(prefix):
+                if rel == OUTSIDE_TX_RUN_ROOT_DEF and seen_run_root_def == 0:
+                    seen_run_root_def += 1
+                else:
+                    errors.append(
+                        f"{rel}:{line}: unexpected run_root definition outside {OUTSIDE_TX_RUN_ROOT_DEF} (ADR 0234)"
+                    )
+                continue
+            fn_name = _enclosing_fn(spans, match.start())
+            key = (rel, fn_name)
+            if key in run_root_sites:
+                seen_run_root[key] = seen_run_root.get(key, 0) + 1
+            else:
+                errors.append(
+                    f"{rel}:{line}: run_root is restricted to approved task-root sites; "
+                    "do not issue a second OutsideTx loan (ADR 0234)"
+                )
+
+    if check_stale:
+        for table_name, expected, seen in (
+            ("OUTSIDE_TX_REEXPORTS", outside_tx_reexports, seen_outside_tx_reexports),
+            ("OUTSIDE_TX_WITH_ROOT_SITES", with_root_sites, seen_with_root),
+            ("OUTSIDE_TX_RUN_ROOT_REEXPORTS", run_root_reexports, seen_run_root_reexports),
+            ("OUTSIDE_TX_RUN_ROOT_SITES", run_root_sites, seen_run_root),
+        ):
+            for key, count in sorted(expected.items()):
+                actual = seen.get(key, 0)
+                if actual != count:
+                    errors.append(
+                        f"scripts/static_checks.py: stale {table_name} entry {key!r}: "
+                        f"expected {count}, observed {actual} (ADR 0234)"
+                    )
+    return errors
+
+
+TASK_ISOLATION_ALLOWLIST_FILE = "scripts/task_isolation_allowlist.json"
+TASK_ISOLATION_KINDS = frozenset(
+    {"mux", "raw-spawn", "outside-tx-root", "independent-root", "tx-owner"}
+)
+TASK_ISOLATION_PREFILTER = re.compile(
+    r"select|join|FuturesUnordered|FuturesOrdered|buffered|buffer_unordered"
+    r"|for_each_concurrent|spawn|JoinSet|Handle|with_root|begin|serializable_in_cell|allow-same-task-mux"
+)
+TASK_MUX_RE = re.compile(
+    r"\btokio\s*::\s*(?:select|join|try_join)\s*!"
+    r"|(?<![:\w])(?:select|join|try_join)\s*!"
+    r"|\bfutures_util\s*::\s*future\s*::\s*(?:join_all|try_join_all|select_all|join|try_join|select)\b"
+    r"|\bfuture\s*::\s*(?:join_all|try_join_all|select_all|join|try_join|select)\b"
+    r"|(?<![:\w.])(?:join_all|try_join_all|select_all)\s*\("
+    r"|\b(?:FuturesUnordered|FuturesOrdered)\b"
+    r"|\.\s*(?:buffered|buffer_unordered|for_each_concurrent|try_for_each_concurrent)\s*\("
+)
+# What follows a function's path when it is called: its arguments, or the start
+# of its type arguments when it is passed on. Those of a call are blanked before
+# any pattern runs: see `_blank_type_args`.
+_TASK_CALL_RE = r"\s*(?:\(|::\s*<)"
+_TASK_SPAWN_NAME_RE = r"spawn(?:_local)?(?:_on)?"
+_TASK_SPAWN_RE = _TASK_SPAWN_NAME_RE + _TASK_CALL_RE
+# `JoinSet` and `Handle` stand for every local name of the two types: see
+# `_task_type_re`.
+TASK_RAW_SPAWN_RE = (
+    r"\btokio\s*::\s*(?:task\s*::\s*)?" + _TASK_SPAWN_RE
+    + r"|\b(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*(?:(?:try_)?current\s*\(\s*\)\s*\.\s*)?"
+    + _TASK_SPAWN_RE
+    + r"|\bJoinSet\s*::\s*" + _TASK_SPAWN_RE
+)
+_TASK_BORROW_RE = r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?"
+_TASK_LOCK_WRAPPER_RE = (
+    r"(?:(?:[\w:]+::)?(?:Arc|Mutex|RwLock|RefCell|Box|Option)\s*<\s*)*"
+)
+_TASK_LOCK_NEW_RE = (
+    r"(?:(?:[\w:]+::)?(?:Arc|Mutex|RwLock|RefCell|Box)\s*::\s*new\s*\(\s*)*"
+)
+_TASK_GUARD_STEP_RE = (
+    r"\s*(?:"
+    r"\.\s*(?:lock|read|write|try_lock|try_read|try_write|borrow|borrow_mut|as_mut|as_ref|ok)\s*\(\s*\)"
+    r"|\.\s*(?:unwrap|unwrap_unchecked)\s*\(\s*\)"
+    r"|\.\s*expect\s*\((?:[^()]|\([^()]*\))*\)"
+    r"|\.\s*await\b"
+    r"|\?"
+    r")"
+)
+_TASK_PATH_RE = r"(?:\w+\s*::\s*)*"
+TASK_JOINSET_BIND_RE = (
+    r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*"
+    + _TASK_LOCK_NEW_RE
+    + _TASK_PATH_RE
+    + r"JoinSet\s*::"
+    r"|\b([a-zA-Z_]\w*)\s*:\s*"
+    + _TASK_BORROW_RE
+    + _TASK_LOCK_WRAPPER_RE
+    + _TASK_BORROW_RE
+    + _TASK_PATH_RE
+    + r"JoinSet\b"
+)
+TASK_HANDLE_BIND_RE = (
+    r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*"
+    + _TASK_LOCK_NEW_RE
+    + r"(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*(?:try_)?current\s*\("
+    r"|\blet\s+Ok\s*\(\s*([a-zA-Z_]\w*)\s*\)\s*=\s*(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*try_current\s*\("
+    r"|\b([a-zA-Z_]\w*)\s*:\s*"
+    + _TASK_BORROW_RE
+    + _TASK_LOCK_WRAPPER_RE
+    + _TASK_BORROW_RE
+    + r"(?:tokio\s*::\s*runtime\s*::\s*)?Handle\b"
+)
+TASK_TYPE_ALIAS_RE = re.compile(
+    r"\btype\s+(\w+)\s*(?:<[^=;]*>)?\s*=\s*" + _TASK_PATH_RE + r"(JoinSet|Handle)\b"
+)
+TASK_OUTSIDE_TX_ROOT_RE = re.compile(r"\bOutsideTx\s*::\s*with_root\b")
+# Every mention but its definition: a call may carry type arguments, or the
+# function may be passed on as a value.
+TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\btry_spawn_independent_root\b")
+# Names that only a pool or a connection has: they open a transaction whatever
+# the receiver is called. The bare `begin` is also the name of ports, progress
+# reports and uploads, so it needs a receiver known to be a pool.
+#
+# Text matching knows a receiver by its name, or by how this file binds it. It
+# cannot see a pool that comes from another file under another name (a function,
+# a struct field, a closure parameter without a type), nor one that a macro
+# builds. `Pool::scoped`, `atomic` and `atomic_in_cell` close what they open and
+# are not owners.
+_TASK_BEGIN_NAMES_RE = (
+    r"(?:begin_serializable|begin_with_isolation|begin_audit|begin_under_lease"
+    r"|begin_in_cell|serializable_in_cell)"
+)
+_TASK_BEGIN_RE = r"\s*\.\s*begin\s*\("
+TASK_TX_OWNER_RE = re.compile(
+    r"\b(?:[a-zA-Z_]\w*_pool|pool|connection|conn)\s*\.\s*begin\s*\("
+    r"|(?:\b\w+\s*)?\.\s*" + _TASK_BEGIN_NAMES_RE + r"\s*\("
+    r"|\bself\s*\.\s*begin\s*\((?:[^,()]|\([^()]*\))*\)"
+    r"|\.\s*connection\s*\(\s*\)\s*\.\s*begin\s*\("
+    r"|\b(?:NativeAccess|Access|Lease|Pool)\s*::\s*begin\w*\s*\("
+)
+# A pool under another name: a local bound to a pool or to `Pool::...(...)`, or a
+# `Pool` parameter or field.
+TASK_POOL_BIND_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*&?\s*(?:mut\s+)?[\w.]*\b(?:\w+_)?pool"
+    r"(?:\s*\(\s*\))?(?:\s*\.\s*(?:await|clone\s*\(\s*\))|\s*\?)*\s*;"
+    r"|\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*" + _TASK_PATH_RE + r"Pool\s*::\s*\w+\s*\("
+    r"|\b([a-zA-Z_]\w*)\s*:\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?" + _TASK_PATH_RE + r"Pool\b"
+)
+# A function or closure of this file that returns a pool: its name.
+TASK_POOL_FN_RE = re.compile(
+    r"(?:\bfn\s+(\w+)\s*(?:<[^(){}]*>)?\s*\([^{};]*\)"
+    r"|\blet\s+(\w+)\s*=\s*(?:async\s+)?(?:move\s+)?\|[^|]*\|)"
+    r"\s*->\s*(?:" + _TASK_PATH_RE + r"(?:Result|Option)\s*<\s*)?" + _TASK_PATH_RE + r"Pool\b"
+)
+# One step of a method chain up to its arguments, if it has any.
+_TASK_CHAIN_STEP_RE = re.compile(r"\s*(?:\?|\.\s*await\b|\.\s*(\w+)\s*(?=\())")
+_TASK_TURBOFISH_RE = re.compile(r"::\s*(?=<)")
+_TASK_CLOSING = {"(": ")", "[": "]", "{": "}", "<": ">"}
+TASK_USE_RE = re.compile(r"\b(pub(?:\s*\([^)]*\))?\s+)?use\s+(?:::\s*)?([^;]+);")
+TASK_MUX_MACROS = frozenset({"select", "join", "try_join"})
+TASK_MUX_FUNCTIONS = frozenset(
+    {"join_all", "try_join_all", "select_all", "join", "try_join", "select"}
+)
+TASK_MUX_TYPES = frozenset({"FuturesUnordered", "FuturesOrdered"})
+TASK_ALLOW_MARKER_RE = re.compile(r"//\s*allow-same-task-mux\b(.*)$")
+
+
+def _task_isolation_scan_roots(root):
+    roots = [
+        "server/src",
+        "crates/aidash-application/src",
+        "crates/aidash-harness/src",
+        "crates/aidash-runtime/src",
+        "crates/aidash-integrations/src",
+    ]
+    enterprise = root / "enterprise"
+    if enterprise.is_dir():
+        for src in sorted(enterprise.rglob("src")):
+            if src.is_dir() and "target" not in src.parts and any(src.rglob("*.rs")):
+                roots.append(src.relative_to(root).as_posix())
+    return roots
+
+
+def _strip_rust_attributes(header):
+    i, n = 0, len(header)
+    while i < n:
+        while i < n and header[i].isspace():
+            i += 1
+        if i + 1 < n and header[i] == "#" and (header[i + 1] == "[" or (header[i + 1] == "!" and i + 2 < n and header[i + 2] == "[")):
+            bracket = header.index("[", i)
+            depth = 1
+            j = bracket + 1
+            while j < n and depth > 0:
+                if header[j] == "[":
+                    depth += 1
+                elif header[j] == "]":
+                    depth -= 1
+                j += 1
+            i = j
+            continue
+        break
+    return header[i:].strip()
+
+
+def _strip_angle_generics(text):
+    out = []
+    depth = 0
+    for ch in text:
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+_ITEM_FN_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:(?:async|unsafe|const)\s+)*(?:extern\s+(?:\"[^\"]*\"\s+)?)?fn\s+([a-zA-Z_]\w*)\b"
+)
+_ITEM_MOD_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([a-zA-Z_]\w*)\b")
+_ITEM_TRAIT_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+([a-zA-Z_]\w*)\b")
+_ITEM_IMPL_RE = re.compile(r"^(?:unsafe\s+)?impl\b(.*)$", re.DOTALL)
+
+
+def _classify_scope_header(raw_header):
+    header = _strip_rust_attributes(raw_header)
+    if not header:
+        return None
+    m = _ITEM_FN_RE.match(header)
+    if m:
+        return m.group(1)
+    m = _ITEM_MOD_RE.match(header)
+    if m:
+        return f"mod {m.group(1)}"
+    m = _ITEM_TRAIT_RE.match(header)
+    if m:
+        return f"trait {m.group(1)}"
+    m = _ITEM_IMPL_RE.match(header)
+    if m:
+        body = _strip_angle_generics(m.group(1))
+        body = re.split(r"\bwhere\b", body, maxsplit=1)[0]
+        body = re.sub(r"\s+", " ", body).strip()
+        if body:
+            return f"impl {body}"
+    return None
+
+
+def _item_scope_spans(wo):
+    """Return [(site, start, end)] for every named mod/trait/impl/fn body in lex-cleaned Rust."""
+    spans = []
+    stack = []
+    seg_start = 0
+    for i, ch in enumerate(wo):
+        if ch == ";":
+            seg_start = i + 1
+        elif ch == "{":
+            label = _classify_scope_header(wo[seg_start:i])
+            parent_labels = [entry[0] for entry in stack if entry[0] is not None]
+            full_label = "::".join([*parent_labels, label]) if label else None
+            stack.append((label, full_label, i))
+            seg_start = i + 1
+        elif ch == "}":
+            if stack:
+                _, full_label, start = stack.pop()
+                if full_label is not None:
+                    spans.append((full_label, start, i + 1))
+            seg_start = i + 1
+    return spans
+
+
+def _enclosing_site(spans, offset):
+    best = None
+    for site, start, end in spans:
+        if start <= offset < end and (best is None or (end - start) < best[1]):
+            best = (site, end - start)
+    return best[0] if best else "<module>"
+
+
+def _load_task_isolation_allowlist(root):
+    path = root / TASK_ISOLATION_ALLOWLIST_FILE
+    if not path.is_file():
+        return {}, []
+    data = json.loads(path.read_text())
+    errors = []
+    entries = {}
+    for idx, item in enumerate(data.get("entries", [])):
+        rel = item.get("path")
+        site = item.get("site")
+        kind = item.get("kind")
+        count = item.get("count")
+        stage = item.get("stage")
+        reason = item.get("reason")
+        if not isinstance(rel, str) or not rel.strip():
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: entry {idx} missing valid path")
+            continue
+        if not isinstance(site, str) or not site.strip():
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: {rel}: missing site")
+            continue
+        if kind not in TASK_ISOLATION_KINDS:
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: {rel} ({site}): invalid kind {kind!r}")
+            continue
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: {rel} ({site}, {kind}): count must be >= 1")
+            continue
+        if not isinstance(stage, str) or not stage.strip():
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: {rel} ({site}, {kind}): missing stage")
+            continue
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: {rel} ({site}, {kind}): missing reason")
+            continue
+        key = (rel, site, kind)
+        if key in entries:
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: duplicate entry for {rel} ({site}, {kind})")
+            continue
+        entries[key] = item
+    return entries, errors
+
+
+def _line_comments_outside_tests(raw, wo_unstripped):
+    """Return (line_number, comment_text) for // comments outside string literals and test items."""
+    test_spans = list(_iter_test_item_spans(wo_unstripped))
+    span_idx = 0
+
+    def in_test(offset):
+        nonlocal span_idx
+        while span_idx < len(test_spans) and test_spans[span_idx][1] <= offset:
+            span_idx += 1
+        return span_idx < len(test_spans) and test_spans[span_idx][0] <= offset < test_spans[span_idx][1]
+
+    comments = []
+    i, n = 0, len(raw)
+    line = 1
+    while i < n:
+        ch = raw[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            end = raw.find("\n", i + 2)
+            if end == -1:
+                end = n
+            if not in_test(i):
+                comments.append((line, raw[i:end]))
+            i = end
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if raw[j : j + 2] == "/*":
+                    depth += 1
+                    j += 2
+                elif raw[j : j + 2] == "*/":
+                    depth -= 1
+                    j += 2
+                else:
+                    if raw[j] == "\n":
+                        line += 1
+                    j += 1
+            i = j
+            continue
+        if ch == "r" or (ch == "b" and i + 1 < n and raw[i + 1] == "r"):
+            k = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while k < n and raw[k] == "#":
+                hashes += 1
+                k += 1
+            if k < n and raw[k] == '"':
+                closing = '"' + ("#" * hashes)
+                end = raw.find(closing, k + 1)
+                j = n if end == -1 else end + len(closing)
+                line += raw.count("\n", i, j)
+                i = j
+                continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if raw[j] == "\\" and j + 1 < n:
+                    if raw[j + 1] == "\n":
+                        line += 1
+                    j += 2
+                elif raw[j] == '"':
+                    j += 1
+                    break
+                else:
+                    if raw[j] == "\n":
+                        line += 1
+                    j += 1
+            i = j
+            continue
+        i += 1
+    return comments
+
+
+def _bracket_end(text, start):
+    """Return the offset after the bracket that closes the one at `start`, or None.
+
+    `<` and `>` are brackets only in types. In a block or the length of an array
+    they compare or shift, and `->` belongs to a function type.
+    """
+    # Each open bracket with whether what it holds is a type.
+    stack = [(_TASK_CLOSING[text[start]], text[start] == "<")]
+    i = start + 1
+    while i < len(text):
+        ch = text[i]
+        in_type = stack[-1][1]
+        if ch == "-" and text[i + 1 : i + 2] == ">":
+            i += 2
+            continue
+        if ch in "([{" or (ch == "<" and in_type):
+            stack.append((_TASK_CLOSING[ch], in_type and ch != "{"))
+        elif ch in ")]}" or (ch == ">" and in_type):
+            if stack.pop()[0] != ch:
+                return None
+            if not stack:
+                return i + 1
+        elif ch == ";" and in_type and stack[-1][0] == "]":
+            stack[-1] = ("]", False)
+        i += 1
+    return None
+
+
+def _blank_type_args(text):
+    """Replace the `::<...>` before a call or a further path segment with spaces.
+
+    `JoinSet::<[u8; 4]>::spawn(` and `open::<Postgres>(` then read like the plain
+    forms, however deep the types nest. Offsets and lines stay.
+    """
+    out, at = [], 0
+    for match in _TASK_TURBOFISH_RE.finditer(text):
+        if match.start() < at:
+            continue
+        end = _bracket_end(text, match.end())
+        if end is None or not re.match(r"\s*(?:\(|::)", text[end:end + 200]):
+            continue
+        out.append(text[at : match.start()])
+        out.append(re.sub(r"[^\n]", " ", text[match.start() : end]))
+        at = end
+    return "".join(out) + text[at:]
+
+
+def _task_begin_chain_end(text, at):
+    """Follow a call's arguments at `at` and its method chain to a `.begin(`.
+
+    Return the offset after that `(`, or None when the chain has no `begin`.
+    """
+    while text[at : at + 1].isspace():
+        at += 1
+    if text[at : at + 1] != "(":
+        return None
+    at = _bracket_end(text, at)
+    while at is not None:
+        step = _TASK_CHAIN_STEP_RE.match(text, at)
+        if not step:
+            return None
+        at = step.end()
+        if step.group(1) == "begin":
+            return at + 1
+        if step.group(1):
+            at = _bracket_end(text, at)
+    return None
+
+
+def _task_isolation_import_hits(wo):
+    """Return (extra hits, `use` spans): names that an import renames or shortens.
+
+    `use tokio::spawn;` and `use tokio::select as race;` leave no path at the
+    call for the plain patterns to match. An alias or a re-export of the
+    independent root is refused where it is declared, because later uses would
+    not name it. An alias that another file re-exports is not followed.
+    """
+    hits, use_spans = [], []
+    macros, functions, spawns, spawn_modules = set(), set(), set(), set()
+    for statement in TASK_USE_RE.finditer(wo):
+        use_spans.append(statement.span())
+        for path, local in _expand_use_tree(statement.group(2)):
+            item = path[-1]
+            if item == "try_spawn_independent_root" and (statement.group(1) or local != item):
+                hits.append(("independent-root", statement.start(), f"use {item} as {local}"))
+            if path[0] == "tokio" and re.fullmatch(_TASK_SPAWN_NAME_RE, item):
+                spawns.add(local)
+            elif path == ("tokio", "task") or (path == ("tokio",) and local != "tokio"):
+                spawn_modules.add(local)
+            elif path[0] in ("tokio", "futures", "futures_util") and local != item:
+                if item in TASK_MUX_TYPES:
+                    hits.append(("mux", statement.start(), f"use {item} as {local}"))
+                elif item in TASK_MUX_MACROS and len(path) == 2:
+                    macros.add(local)
+                elif item in TASK_MUX_FUNCTIONS:
+                    functions.add(local)
+    for kind, names, pattern in (
+        ("mux", macros, r"(?<![:\w])(?:{})\s*!"),
+        ("mux", functions, r"(?<![:\w.])(?:{})" + _TASK_CALL_RE),
+        ("raw-spawn", spawns, r"(?<![:\w.])(?<!fn\s)(?:{})" + _TASK_CALL_RE),
+        ("raw-spawn", spawn_modules, r"(?<![:\w.])(?:{})\s*::\s*" + _TASK_SPAWN_RE),
+    ):
+        if names:
+            call = re.compile(pattern.replace("{}", "|".join(sorted(map(re.escape, names))), 1))
+            for match in call.finditer(wo):
+                hits.append((kind, match.start(), re.sub(r"\s+", " ", match.group(0))))
+    return hits, use_spans
+
+
+def _task_type_re(pattern, wo):
+    """Compile `pattern` with `JoinSet` and `Handle` matching their local names too.
+
+    A name comes from an import alias or a `type` alias of this file.
+    """
+    names = {"JoinSet": {"JoinSet"}, "Handle": {"Handle"}}
+    for statement in TASK_USE_RE.finditer(wo):
+        for path, local in _expand_use_tree(statement.group(2)):
+            if path[0] == "tokio" and path[-1] in names and local != "_":
+                names[path[-1]].add(local)
+    for alias in TASK_TYPE_ALIAS_RE.finditer(wo):
+        names[alias.group(2)].add(alias.group(1))
+    return re.compile(
+        re.sub(
+            "JoinSet|Handle",
+            lambda name: "(?:" + "|".join(sorted(map(re.escape, names[name.group(0)]))) + ")",
+            pattern,
+        )
+    )
+
+
+def _scan_task_isolation_hits(wo):
+    """Return {(site, kind): [(line, snippet), ...]} for one test-stripped Rust file."""
+    wo = _blank_type_args(wo)
+    raw_hits, use_spans = _task_isolation_import_hits(wo)
+    for match in TASK_MUX_RE.finditer(wo):
+        raw_hits.append(("mux", match.start(), re.sub(r"\s+", " ", match.group(0))))
+    spawn_ends = set()
+    for match in _task_type_re(TASK_RAW_SPAWN_RE, wo).finditer(wo):
+        spawn_ends.add(match.end())
+        raw_hits.append(("raw-spawn", match.start(), re.sub(r"\s+", " ", match.group(0))))
+    bound_vars = {
+        m.group(1) or m.group(2)
+        for m in _task_type_re(TASK_JOINSET_BIND_RE, wo).finditer(wo)
+        if (m.group(1) or m.group(2))
+    }
+    bound_vars |= {
+        next(g for g in m.groups() if g)
+        for m in _task_type_re(TASK_HANDLE_BIND_RE, wo).finditer(wo)
+    }
+    if bound_vars:
+        # Handle `var.spawn(...)`, `self.field.spawn(...)`, and locked/borrowed
+        # accessor chains like `self.tasks.lock().unwrap().spawn(...)`.
+        var_re = re.compile(
+            r"\b(?:self\s*\.\s*)?(?:"
+            + "|".join(sorted(map(re.escape, bound_vars)))
+            + r")(?:"
+            + _TASK_GUARD_STEP_RE
+            + r")*\s*\.\s*"
+            + _TASK_SPAWN_RE
+        )
+        for match in var_re.finditer(wo):
+            if match.end() not in spawn_ends:
+                spawn_ends.add(match.end())
+                raw_hits.append(("raw-spawn", match.start(), re.sub(r"\s+", " ", match.group(0))))
+    for match in TASK_OUTSIDE_TX_ROOT_RE.finditer(wo):
+        raw_hits.append(("outside-tx-root", match.start(), match.group(0)))
+    for match in TASK_INDEPENDENT_ROOT_RE.finditer(wo):
+        if not any(start <= match.start() < end for start, end in use_spans):
+            raw_hits.append(("independent-root", match.start(), match.group(0)))
+    begin_ends = set()
+    for match in TASK_TX_OWNER_RE.finditer(wo):
+        begin_ends.add(match.end())
+        raw_hits.append(("tx-owner", match.start(), re.sub(r"\s+", " ", match.group(0))))
+    pools = {next(g for g in m.groups() if g) for m in TASK_POOL_BIND_RE.finditer(wo)}
+    pool_fns = {m.group(1) or m.group(2) for m in TASK_POOL_FN_RE.finditer(wo)}
+    if pool_fns:
+        from_fn = re.compile(
+            r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*[\w.:\s]*\b(?:"
+            + "|".join(sorted(map(re.escape, pool_fns)))
+            + r")\s*\("
+        )
+        pools |= {m.group(1) for m in from_fn.finditer(wo)}
+    # A pool that the chain which opens it never names.
+    heads = [re.escape(name) for name in sorted(pool_fns)] + [r"Pool\s*::\s*\w+"]
+    for match in re.finditer(r"\b(?:" + "|".join(heads) + r")\b", wo):
+        end = _task_begin_chain_end(wo, match.end())
+        if end is not None and end not in begin_ends:
+            begin_ends.add(end)
+            raw_hits.append(("tx-owner", match.start(), re.sub(r"\s+", " ", wo[match.start() : end])))
+    if pools:
+        begin_re = re.compile(
+            r"\b(?:self\s*\.\s*)?(?:" + "|".join(sorted(map(re.escape, pools))) + r")" + _TASK_BEGIN_RE
+        )
+        for match in begin_re.finditer(wo):
+            if match.end() not in begin_ends:
+                raw_hits.append(("tx-owner", match.start(), re.sub(r"\s+", " ", match.group(0))))
+
+    if not raw_hits:
+        return {}
+    spans = _item_scope_spans(wo)
+    hits = collections.defaultdict(list)
+    for kind, offset, snippet in sorted(raw_hits, key=lambda item: (item[1], item[0])):
+        site = _enclosing_site(spans, offset)
+        line = wo.count("\n", 0, offset) + 1
+        hits[(site, kind)].append((line, snippet))
+    return hits
+
+
+def _next_code_line(code_lines, start_line):
+    for line_no in range(start_line, len(code_lines) + 1):
+        if code_lines[line_no - 1].strip():
+            return line_no
+    return None
+
+
+def check_task_isolation(root, allowlist=None):
+    """Enforce ADR 0234 task-isolation, spawn, root, and transaction-owner rules."""
+    errors = []
+    if allowlist is None:
+        allowlist, load_errors = _load_task_isolation_allowlist(root)
+        errors.extend(load_errors)
+    matched = set()
+    for rel, path in rust_files_under(root, *_task_isolation_scan_roots(root)):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if not TASK_ISOLATION_PREFILTER.search(raw):
+            continue
+        ws_unstripped, wo_unstripped = _scan_rust_lex(raw)
+        _, wo = _strip_test_items(ws_unstripped, wo_unstripped)
+        hits = _scan_task_isolation_hits(wo)
+        by_line = collections.defaultdict(list)
+        for (site, kind), items in hits.items():
+            for line, snippet in items:
+                by_line[line].append((site, kind, snippet))
+
+        if "allow-same-task-mux" in raw:
+            code_lines = wo.splitlines()
+            for comment_line, comment in _line_comments_outside_tests(raw, wo_unstripped):
+                marker = TASK_ALLOW_MARKER_RE.match(comment.strip())
+                if not marker:
+                    continue
+                tail = marker.group(1)
+                if not tail.startswith(":") or not tail[1:].strip():
+                    errors.append(
+                        f"{rel}:{comment_line}: allow-same-task-mux requires a non-empty justification "
+                        "('// allow-same-task-mux: <reason>') (ADR 0234)"
+                    )
+                    continue
+                target_line = (
+                    comment_line
+                    if comment_line in by_line
+                    else _next_code_line(code_lines, comment_line + 1)
+                )
+                target_hits = by_line.get(target_line, []) if target_line is not None else []
+                if not target_hits:
+                    errors.append(
+                        f"{rel}:{comment_line}: stale allow-same-task-mux marker has no flagged "
+                        "operation on the same or next code line (ADR 0234)"
+                    )
+                    continue
+                non_mux = [kind for _, kind, _ in target_hits if kind != "mux"]
+                if non_mux:
+                    errors.append(
+                        f"{rel}:{comment_line}: allow-same-task-mux kind mismatch; marker cannot "
+                        f"approve {', '.join(sorted(set(non_mux)))} (ADR 0234)"
+                    )
+                    continue
+                unapproved_sites = [site for site, kind, _ in target_hits if kind == "mux" and (rel, site, "mux") not in allowlist]
+                if unapproved_sites:
+                    errors.append(
+                        f"{rel}:{comment_line}: allow-same-task-mux comment alone cannot approve "
+                        f"unallowlisted mux site at {', '.join(sorted(set(unapproved_sites)))}; "
+                        f"add an explicit entry to {TASK_ISOLATION_ALLOWLIST_FILE} (ADR 0234)"
+                    )
+
+        for (site, kind), items in sorted(hits.items()):
+            key = (rel, site, kind)
+            entry = allowlist.get(key)
+            if entry is None:
+                for line, snippet in items:
+                    errors.append(
+                        f"{rel}:{line}: forbidden {kind} ({snippet}) at {site} outside approved sites (ADR 0234)"
+                    )
+                continue
+            matched.add(key)
+            allowed_count = entry["count"]
+            if len(items) > allowed_count:
+                locations = ", ".join(f"L{line} ({snippet})" for line, snippet in items[:8])
+                errors.append(
+                    f"{rel}: new {kind} violation at {site} (allowed {allowed_count}, found {len(items)}): "
+                    f"{locations} (ADR 0234)"
+                )
+            elif len(items) < allowed_count:
+                errors.append(
+                    f"{rel}: stale allowlist entry for {kind} at {site} (allowed {allowed_count}, found {len(items)}); "
+                    f"tighten {TASK_ISOLATION_ALLOWLIST_FILE} (ADR 0234)"
+                )
+
+    for (rel, site, kind), entry in sorted(allowlist.items()):
+        if (rel, site, kind) not in matched:
+            errors.append(
+                f"{rel}: stale allowlist entry for {kind} at {site} (allowed {entry['count']}, found 0); "
+                f"remove from {TASK_ISOLATION_ALLOWLIST_FILE} (ADR 0234)"
+            )
+    return errors
+
+
+
+BLOCKING_IO_ALLOWLIST_FILE = "scripts/blocking_io_allowlist.json"
+BLOCKING_IO_PREFILTER = re.compile(r"\bfs\b|\btempfile\b")
+BLOCKING_IO_CATEGORIES = frozenset({"startup", "legacy-followup"})
+# Paths that must isolate all blocking file I/O structurally; the allowlist
+# may never approve a site here (ADR 0255).
+BLOCKING_IO_NO_ALLOWLIST = (
+    "server/src/apps/execution/repositories/task_pods.rs",
+    "server/src/apps/execution/repositories/task_pods/",
+    "crates/aidash-harness/src/execution.rs",
+    "crates/aidash-harness/src/execution/",
+)
+# Synchronous filesystem entry points by origin. A call through any of these
+# names inside an async context blocks a runtime worker thread (ADR 0255).
+BLOCKING_IO_TYPES = {
+    ("std", "fs"): frozenset({"File", "OpenOptions", "DirBuilder"}),
+    ("tempfile",): frozenset({"NamedTempFile", "TempDir", "Builder", "SpooledTempFile"}),
+}
+BLOCKING_IO_FUNCTIONS = {
+    ("std", "fs"): None,  # every free function in std::fs performs I/O
+    ("tempfile",): frozenset({"tempfile", "tempfile_in", "tempdir", "tempdir_in", "spooled_tempfile"}),
+}
+BLOCKING_IO_USE = re.compile(r"\buse\s+(::\s*)?([^;]+);")
+BLOCKING_IO_ASYNC_BLOCK = re.compile(r"\basync(?:\s+move)?\s*$")
+BLOCKING_IO_ASYNC_CLOSURE = re.compile(r"\basync\s+(?:move\s+)?\|[^|]*\|\s*(?:->[^{]*)?$")
+BLOCKING_IO_FN_HEADER = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(async\s+)?(?:unsafe\s+)?"
+    r"(?:extern\s+(?:\"[^\"]*\"\s+)?)?fn\s+[a-zA-Z_]\w*\b"
+)
+BLOCKING_WRAPPER_CALL = re.compile(r"(?<![\w.])(?:tokio\s*::\s*task\s*::\s*|task\s*::\s*)?spawn_blocking\s*\(")
+
+# The private blocking archive engine (ADR 0255 section 4): synchronous tar
+# parsing and positioned spool I/O live only in BLOCKING_ARCHIVE_MODULES and
+# are reachable only through closures handed to spawn_blocking (or a named
+# offload helper that itself calls spawn_blocking) in the wrapper module.
+BLOCKING_ARCHIVE_DIR = "server/src/apps/execution/repositories/task_pods/snapshot"
+BLOCKING_ARCHIVE_PARENT = "server/src/apps/execution/repositories/task_pods/snapshot.rs"
+BLOCKING_ARCHIVE_MODULES = ("archive", "spool")
+BLOCKING_ARCHIVE_WRAPPER = f"{BLOCKING_ARCHIVE_DIR}/offload.rs"
+BLOCKING_ARCHIVE_HELPERS = ("offload",)
+
+
+def _expand_use_tree(tree, prefix=()):
+    """Yield (path_tuple, local_name) pairs for one Rust use tree."""
+    tree = tree.strip()
+    depth = 0
+    for index, ch in enumerate(tree):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif ch == ":" and depth == 0 and tree[index : index + 2] == "::":
+            head = tree[:index].strip()
+            rest = tree[index + 2 :].strip()
+            yield from _expand_use_tree(rest, prefix + ((head,) if head else ()))
+            return
+    if tree.startswith("{") and tree.endswith("}"):
+        inner = tree[1:-1]
+        depth = 0
+        start = 0
+        for index, ch in enumerate(inner):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                yield from _expand_use_tree(inner[start:index], prefix)
+                start = index + 1
+        if inner[start:].strip():
+            yield from _expand_use_tree(inner[start:], prefix)
+        return
+    alias = re.match(r"^(\w+|\*)(?:\s+as\s+(\w+))?$", tree)
+    if not alias:
+        return
+    name, local = alias.group(1), alias.group(2)
+    if name == "self":
+        if prefix:
+            yield prefix, local or prefix[-1]
+        return
+    if name == "*":
+        yield prefix + ("*",), "*"
+        return
+    yield prefix + (name,), local or name
+
+
+def _blocking_io_names(code):
+    """Map local names to the blocking std::fs / tempfile items they import."""
+    modules, types, functions = set(), set(), set()
+    for match in BLOCKING_IO_USE.finditer(code):
+        for path, local in _expand_use_tree(match.group(2)):
+            if path and path[0] in ("crate", "self", "super"):
+                continue
+            for origin in BLOCKING_IO_TYPES:
+                width = len(origin)
+                if tuple(path[:width]) != origin:
+                    continue
+                if len(path) == width:
+                    modules.add(local)
+                elif len(path) == width + 1:
+                    item = path[width]
+                    if item in BLOCKING_IO_TYPES[origin]:
+                        types.add(local)
+                    elif item == "*":
+                        types.update(BLOCKING_IO_TYPES[origin])
+                        if BLOCKING_IO_FUNCTIONS[origin]:
+                            functions.update(BLOCKING_IO_FUNCTIONS[origin])
+                    elif item[:1].islower() and (
+                        BLOCKING_IO_FUNCTIONS[origin] is None or item in BLOCKING_IO_FUNCTIONS[origin]
+                    ):
+                        functions.add(local)
+    return modules, types, functions
+
+
+def _blocking_io_call_re(code):
+    modules, types, functions = _blocking_io_names(code)
+    std_types = "|".join(sorted(BLOCKING_IO_TYPES[("std", "fs")]))
+    temp_types = "|".join(sorted(BLOCKING_IO_TYPES[("tempfile",)]))
+    temp_functions = "|".join(sorted(BLOCKING_IO_FUNCTIONS[("tempfile",)]))
+    alternatives = [
+        rf"(?<![\w:])(?:::\s*)?std\s*::\s*fs\s*::\s*(?:[a-z_]\w*\s*\(|(?:{std_types})\s*::\s*[a-z_]\w*\s*\()",
+        rf"(?<![\w:])(?:::\s*)?tempfile\s*::\s*(?:(?:{temp_functions})\s*\(|(?:{temp_types})\s*::\s*[a-z_]\w*\s*\()",
+    ]
+    if modules - {"tempfile"}:
+        names = "|".join(sorted(map(re.escape, modules - {"tempfile"})))
+        alternatives.append(
+            rf"(?<![\w:])(?:{names})\s*::\s*(?:[a-z_]\w*\s*\(|[A-Z]\w*\s*::\s*[a-z_]\w*\s*\()"
+        )
+    if types:
+        names = "|".join(sorted(map(re.escape, types)))
+        alternatives.append(rf"(?<![\w:])(?:{names})\s*::\s*[a-z_]\w*\s*\(")
+    if functions:
+        names = "|".join(sorted(map(re.escape, functions)))
+        alternatives.append(rf"(?<![\w:.])(?:{names})\s*\(")
+    return re.compile("|".join(alternatives))
+
+
+def _balanced_end(text, open_index, opener, closer):
+    depth = 0
+    for index in range(open_index, len(text)):
+        if text[index] == opener:
+            depth += 1
+        elif text[index] == closer:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return len(text)
+
+
+# A closure, or the plain path of a function.
+BLOCKING_DEFERRED_ARGUMENT = re.compile(r"\s*(?:(?:move\s*)?\||(?:\w+\s*::\s*)*\w+\s*\Z)")
+
+
+def _call_arguments(text, open_paren):
+    """Yield the (start, end) of every argument of the call that opens at `open_paren`."""
+    close = _balanced_end(text, open_paren, "(", ")") - 1
+    depth, start, index = 0, open_paren + 1, open_paren + 1
+    while index < close:
+        ch = text[index]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "|" and depth == 0 and not text[start:index].replace("move", "").strip():
+            # Commas between closure parameters do not end the argument.
+            index = text.find("|", index + 1, close)
+            if index == -1:
+                break
+        elif ch == "," and depth == 0:
+            yield start, index
+            start = index + 1
+        index += 1
+    if text[start:close].strip():
+        yield start, close
+
+
+def _execution_context_spans(wo, wrapper_calls=BLOCKING_WRAPPER_CALL):
+    """Return [(kind, start, end)] where kind is async, sync or blocking.
+
+    `async fn` bodies, `async` blocks and async closures run on a runtime
+    worker; plain `fn` bodies do not. Of the arguments of `spawn_blocking(` (and
+    approved offload helpers) only a closure, or a function passed by name, runs
+    on the blocking pool: every other argument is evaluated by the caller.
+    """
+    spans = []
+    segment_start = 0
+    for index, ch in enumerate(wo):
+        if ch in ";}":
+            segment_start = index + 1
+        elif ch == "{":
+            header = _strip_rust_attributes(wo[segment_start:index])
+            kind = None
+            fn = BLOCKING_IO_FN_HEADER.match(header)
+            if fn:
+                kind = "async" if fn.group(1) else "sync"
+            elif BLOCKING_IO_ASYNC_BLOCK.search(header) or BLOCKING_IO_ASYNC_CLOSURE.search(header):
+                kind = "async"
+            if kind:
+                spans.append((kind, index, _balanced_end(wo, index, "{", "}")))
+            segment_start = index + 1
+    for match in wrapper_calls.finditer(wo):
+        open_paren = match.end() - 1
+        for start, end in _call_arguments(wo, open_paren):
+            if BLOCKING_DEFERRED_ARGUMENT.match(wo, start, end):
+                spans.append(("blocking", start, end))
+    return spans
+
+
+def _innermost_kind(spans, offset):
+    best = None
+    for kind, start, end in spans:
+        if start <= offset < end and (best is None or end - start < best[1]):
+            best = (kind, end - start)
+    return best[0] if best else None
+
+
+def _load_blocking_io_allowlist(root):
+    path = root / BLOCKING_IO_ALLOWLIST_FILE
+    if not path.is_file():
+        return {}, []
+    data = json.loads(path.read_text())
+    errors = []
+    entries = {}
+    for idx, item in enumerate(data.get("entries", [])):
+        rel, site, count, category, reason = (
+            item.get(key) for key in ("path", "site", "count", "category", "reason")
+        )
+        if not isinstance(rel, str) or not rel.strip():
+            errors.append(f"{BLOCKING_IO_ALLOWLIST_FILE}: entry {idx} missing valid path")
+            continue
+        if any(rel == prefix or (prefix.endswith("/") and rel.startswith(prefix)) for prefix in BLOCKING_IO_NO_ALLOWLIST):
+            errors.append(
+                f"{BLOCKING_IO_ALLOWLIST_FILE}: {rel} cannot be allowlisted; isolate its blocking I/O "
+                "behind spawn_blocking (ADR 0255)"
+            )
+            continue
+        if category not in BLOCKING_IO_CATEGORIES:
+            errors.append(
+                f"{BLOCKING_IO_ALLOWLIST_FILE}: {rel} ({site}): category must be one of "
+                f"{', '.join(sorted(BLOCKING_IO_CATEGORIES))}"
+            )
+            continue
+        if not isinstance(site, str) or not site.strip():
+            errors.append(f"{BLOCKING_IO_ALLOWLIST_FILE}: {rel}: missing site")
+            continue
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            errors.append(f"{BLOCKING_IO_ALLOWLIST_FILE}: {rel} ({site}): count must be >= 1")
+            continue
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append(f"{BLOCKING_IO_ALLOWLIST_FILE}: {rel} ({site}): missing reason")
+            continue
+        if (rel, site) in entries:
+            errors.append(f"{BLOCKING_IO_ALLOWLIST_FILE}: duplicate entry for {rel} ({site})")
+            continue
+        entries[(rel, site)] = item
+    return entries, errors
+
+
+def _scan_blocking_io_hits(wo):
+    """Return {site: [(line, snippet)]} for synchronous file I/O in async contexts."""
+    pattern = _blocking_io_call_re(wo)
+    raw = list(pattern.finditer(wo))
+    if not raw:
+        return {}
+    contexts = _execution_context_spans(wo)
+    scopes = _item_scope_spans(wo)
+    hits = collections.defaultdict(list)
+    for match in raw:
+        if _innermost_kind(contexts, match.start()) != "async":
+            continue
+        site = _enclosing_site(scopes, match.start())
+        line = wo.count("\n", 0, match.start()) + 1
+        hits[site].append((line, re.sub(r"\s+", " ", match.group(0))))
+    return hits
+
+
+def _check_blocking_archive_boundary(root):
+    """Keep blocking archive helpers private and offloaded (ADR 0255 section 4)."""
+    errors = []
+    module_re = "|".join(BLOCKING_ARCHIVE_MODULES)
+    parent = root / BLOCKING_ARCHIVE_PARENT
+    module_files = {
+        f"{BLOCKING_ARCHIVE_DIR}/{name}.rs": root / BLOCKING_ARCHIVE_DIR / f"{name}.rs"
+        for name in BLOCKING_ARCHIVE_MODULES
+    }
+    if not any(path.is_file() for path in module_files.values()):
+        return errors
+
+    def code_of(path):
+        ws, wo = _scan_rust_lex(path.read_text())
+        return _strip_test_items(ws, wo)[1]
+
+    if parent.is_file():
+        parent_code = code_of(parent)
+        for match in re.finditer(rf"\bpub(?:\s*\([^)]*\))?\s+mod\s+({module_re})\b", parent_code):
+            line = parent_code.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{BLOCKING_ARCHIVE_PARENT}:{line}: blocking module {match.group(1)} must stay private "
+                "(ADR 0255)"
+            )
+    for rel, path in module_files.items():
+        if not path.is_file():
+            continue
+        code = code_of(path)
+        for match in re.finditer(r"\basync\b|\.\s*await\b", code):
+            line = code.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: blocking archive module must stay synchronous; "
+                "put async wrappers in the offload module (ADR 0255)"
+            )
+        for match in re.finditer(r"\bpub\s*(?:\(\s*(?:crate|in\b[^)]*)\s*\))?\s+(?:fn|mod|use|static|struct|enum|trait|type|const)\b", code):
+            line = code.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: blocking archive item must be private or pub(super) (ADR 0255)"
+            )
+        scopes = _item_scope_spans(code)
+        for match in re.finditer(r"\bpub\s*(?:\([^)]*\))?\s+(?:(?:const|unsafe)\s+)*fn\b", code):
+            if _enclosing_site(scopes, match.start()).split("::")[-1].startswith("impl "):
+                line = code.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: blocking archive operations must be free functions, not methods, "
+                    "so every call site stays visible to this check (ADR 0255)"
+                )
+
+    path_re = re.compile(rf"(?<![\w])(?:(?:self|super)\s*::\s*)*({module_re})\s*::\s*([A-Za-z_]\w*)")
+    # Importing the module itself is fine; importing its items or renaming it
+    # would hide calls from this check.
+    use_re = re.compile(rf"\buse\s+[^;]*\b(?:{module_re})\s*(?:::|as\b)[^;]*;")
+    wrapper_re = re.compile(
+        r"(?<![\w.])(?:(?:tokio\s*::\s*)?task\s*::\s*)?(?:spawn_blocking|"
+        + "|".join(BLOCKING_ARCHIVE_HELPERS)
+        + r")\s*\("
+    )
+    for rel, path in rust_files_under(root, "server/src/apps/execution/repositories/task_pods"):
+        if rel in module_files or is_test_rs(rel):
+            continue
+        code = code_of(path)
+        in_subtree = rel == BLOCKING_ARCHIVE_PARENT or rel.startswith(BLOCKING_ARCHIVE_DIR + "/")
+        if not in_subtree:
+            for match in re.finditer(rf"\bsnapshot\s*::\s*({module_re})\b", code):
+                line = code.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: snapshot::{match.group(1)} is the private blocking archive engine; "
+                    "use the async Snapshot API (ADR 0255)"
+                )
+            continue
+        for match in use_re.finditer(code):
+            line = code.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: import from a blocking archive module; call it by qualified path "
+                "inside spawn_blocking so this check can see the call (ADR 0255)"
+            )
+        spans = (
+            _execution_context_spans(code, wrapper_re) if rel == BLOCKING_ARCHIVE_WRAPPER else []
+        )
+        for match in path_re.finditer(code):
+            module, item = match.group(1), match.group(2)
+            line = code.count("\n", 0, match.start()) + 1
+            if rel != BLOCKING_ARCHIVE_WRAPPER:
+                errors.append(
+                    f"{rel}:{line}: {module}::{item} is reachable only from {BLOCKING_ARCHIVE_WRAPPER} "
+                    "(ADR 0255)"
+                )
+            elif item[:1].islower() and _innermost_kind(spans, match.start()) != "blocking":
+                errors.append(
+                    f"{rel}:{line}: {module}::{item} runs outside spawn_blocking; wrap it in "
+                    f"spawn_blocking or {', '.join(BLOCKING_ARCHIVE_HELPERS)} (ADR 0255)"
+                )
+        if rel == BLOCKING_ARCHIVE_WRAPPER:
+            for helper in BLOCKING_ARCHIVE_HELPERS:
+                definition = re.search(rf"\bfn\s+{helper}\b[^{{;]*\{{", code)
+                if not definition:
+                    errors.append(f"{rel}: approved offload helper {helper} is not defined here (ADR 0255)")
+                    continue
+                body = code[definition.end() - 1 : _balanced_end(code, definition.end() - 1, "{", "}")]
+                if not BLOCKING_WRAPPER_CALL.search(body):
+                    errors.append(
+                        f"{rel}: approved offload helper {helper} must run its work in spawn_blocking (ADR 0255)"
+                    )
+    return errors
+
+
+def check_blocking_io(root, allowlist=None):
+    """Forbid synchronous file I/O on async runtime workers (ADR 0255 section 4)."""
+    errors = _check_blocking_archive_boundary(root)
+    if allowlist is None:
+        allowlist, load_errors = _load_blocking_io_allowlist(root)
+        errors.extend(load_errors)
+    matched = set()
+    for rel, path in rust_files_under(root, *_task_isolation_scan_roots(root)):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if not BLOCKING_IO_PREFILTER.search(raw):
+            continue
+        ws, wo = _scan_rust_lex(raw)
+        _, wo = _strip_test_items(ws, wo)
+        for site, items in sorted(_scan_blocking_io_hits(wo).items()):
+            entry = allowlist.get((rel, site))
+            if entry is None:
+                for line, snippet in items:
+                    errors.append(
+                        f"{rel}:{line}: synchronous file I/O ({snippet}) inside async code at {site}; "
+                        "move it into tokio::task::spawn_blocking or use tokio::fs (ADR 0255)"
+                    )
+                continue
+            matched.add((rel, site))
+            if len(items) != entry["count"]:
+                locations = ", ".join(f"L{line} ({snippet})" for line, snippet in items[:8])
+                verdict = "new" if len(items) > entry["count"] else "stale"
+                errors.append(
+                    f"{rel}: {verdict} blocking-io allowlist count at {site} (allowed {entry['count']}, "
+                    f"found {len(items)}): {locations}; update {BLOCKING_IO_ALLOWLIST_FILE} (ADR 0255)"
+                )
+    for (rel, site), entry in sorted(allowlist.items()):
+        if (rel, site) not in matched:
+            errors.append(
+                f"{rel}: stale blocking-io allowlist entry at {site} (allowed {entry['count']}, found 0); "
+                f"remove it from {BLOCKING_IO_ALLOWLIST_FILE} (ADR 0255)"
+            )
+    return errors
+
+
+
+
 def check_no_completion_message_retry(root):
     """Task Goal resume must read immutable Task Settlements, never last_completion_message (#1621)."""
     targets = [
@@ -2252,6 +3585,9 @@ TRANSIENT_CALLERS = {
     # The Card Writer classifies a failed try: a temporary one backs off,
     # any other counts toward giving up (ADR 0222).
     "server/src/apps/execution/repositories/settle.rs": 1,
+    # The Materializer separates a database that is busy from an archive that
+    # cannot be derived: only the second spends the archive's attempts.
+    "server/src/apps/execution/repositories/task_pods/materialize.rs": 1,
     "server/src/apps/execution/repositories/worker.rs": 1,
     "server/src/apps/identity/repositories/secret_store.rs": 1,
     "server/src/apps/identity/services/execution/conductor.rs": 1,
@@ -2270,7 +3606,8 @@ TRANSIENT_CALLERS = {
     "server/src/bootstrap/migrations.rs": 1,
     "server/src/database/retry.rs": 1,
     "server/src/database/visibility.rs": 1,
-    "server/src/error.rs": 3,
+    # The fourth looks through an unconfirmed rollback at its cause.
+    "server/src/error.rs": 4,
 }
 
 
@@ -2563,7 +3900,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2921
+FORBIDDEN_BASELINE = 2917
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
@@ -3179,6 +4516,7 @@ CHECKS = {
     "lock-waits": check_lock_waits,
     "transient-retries": check_transient_retries,
     "transaction-ownership": check_transaction_ownership,
+    "outside-tx-roots": check_outside_tx_roots,
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,
     "conductor-effect-applier": check_conductor_effect_applier,
@@ -3196,6 +4534,8 @@ CHECKS = {
     "runner-task-pod-state": check_runner_task_pod_state,
     "lifecycle-seam": check_lifecycle_seam,
     "runner-outside-locks": check_runner_outside_locks,
+    "task-isolation": check_task_isolation,
+    "blocking-io": check_blocking_io,
     "runner-identity": check_runner_identity,
     "runner-proof-boundary": check_runner_proof_boundary,
     "shared-manifests": check_shared_manifests,

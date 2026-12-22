@@ -1706,6 +1706,10 @@ _Avoid_: Task Pod reservation (CPU and memory), bytes used
 A copy of a Task Layer's changes captured for a particular Stint, relative to the Space Base and any inherited version in use at capture. A verified checkpoint may predate the Task's last write.
 _Avoid_: Fold, Space Base
 
+**Checkpoint Tree** (#2101, #1903, ADR 0255):
+An immutable, content-addressed representation of a Task Layer checkpoint's upper changes, effective file tree, layout and restore footprint, derived once so child Tasks, retries, Folds, Stint Rebases, Stowed reads and inspections need not unpack the archive again.
+_Avoid_: materialized checkpoint, inherited version, recovered tree, saved snapshot
+
 **Runner archive** (#1710):
 The copy of a Task Layer checkpoint that the Runner keeps for each Task Pod. It is separate from the checkpoint saved in the Tenant's storage. It can outlive the Pod's replacement, so a replaced Pod's Runner archives still count as a copy location.
 _Avoid_: checkpoint (the Tenant's copy), snapshot

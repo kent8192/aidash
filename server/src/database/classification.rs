@@ -149,6 +149,7 @@ pub const TABLES: &[Table] = &[
 	table("execution", "core_execution_scopes", TenantOwned),
 	table("execution", "core_blobs", TenantOwned),
 	table("execution", "core_blob_uploads", TenantOwned),
+	table("execution", "core_blob_deletions", TenantOwned),
 	table("execution", "core_tus_uploads", TenantOwned),
 	table("execution", "core_tus_upload_parts", TenantOwned),
 	table("execution", "core_blob_references", TenantOwned),
