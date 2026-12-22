@@ -26,7 +26,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 	#[case] denied: bool,
 ) {
 	use aidash_server::transactions::{Manifest, coordinator, participant};
-	use reinhardt::query::{Alias, Expr};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _};
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;

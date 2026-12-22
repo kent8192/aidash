@@ -10,6 +10,7 @@ use upstream_fixtures::{reply, upstream};
 mod common;
 #[path = "support/management.rs"]
 mod management;
+use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{
 	config::Config,
 	domain::*,

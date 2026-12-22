@@ -15,10 +15,10 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 	let ws = fixture.threads[0];
 	let event = fixture.emit(ws, 1).await;
 	let mut barrier = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	crate::database::lock_order::advisory_xact(
+	aidash_server::database::lock_order::advisory_xact(
 		barrier.as_mut(),
-		crate::database::lock_order::LockResource::AdvisoryAuthorizationDecision,
-		crate::database::lock_order::LockKey::Text("acme".into()),
+		aidash_server::database::lock_order::LockResource::AdvisoryAuthorizationDecision,
+		aidash_server::database::lock_order::LockKey::Text("acme".into()),
 		vec![
 			Expr::value(71_003_202_i64).into(),
 			reinhardt::query::SimpleExpr::FunctionCall(
@@ -302,11 +302,11 @@ async fn notification_during_initial_authority_read_is_retained(
 	let ws = fixture.threads[0];
 	let before = fixture.emit(ws, 1).await;
 	let mut ownership = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	crate::database::lock_order::query_all(
+	aidash_server::database::lock_order::query_all(
 		ownership.as_mut(),
-		crate::database::lock_order::LockResource::AuthorizationThreads,
-		vec![crate::database::lock_order::LockKey::All],
-		crate::database::lock_order::LockMode::Update,
+		aidash_server::database::lock_order::LockResource::AuthorizationThreads,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
 		None,
 		Query::select()
 			.column(Alias::new("thread_id"))

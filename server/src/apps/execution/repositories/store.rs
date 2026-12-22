@@ -3084,6 +3084,7 @@ impl Store {
 			self,
 			&mut **tx,
 			&conductor,
+			true,
 			None,
 			&[],
 		)
@@ -4582,7 +4583,7 @@ impl Store {
 		match gate {
 			WaitGate::ConductorAbandon { wait, tasks } => {
 				if let Some((denial, _)) =
-					requests::conductor_wait(self, &mut *tx, run, Some(wait), &tasks).await?
+					requests::conductor_wait(self, &mut *tx, run, true, Some(wait), &tasks).await?
 				{
 					tx.commit().await?;
 					return Ok(GatedSave::Denied(Box::new(denial)));
@@ -4650,7 +4651,7 @@ impl Store {
 	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
 		use crate::authorization::execution::conductor::requests;
 		let mut tx = self.pool.begin(scope).await?;
-		let denial = requests::conductor_wait(self, &mut *tx, run, None, &[]).await?;
+		let denial = requests::conductor_wait(self, &mut *tx, run, false, None, &[]).await?;
 		tx.commit().await?;
 		Ok(denial.map(|(denial, _)| Box::new(denial)))
 	}
@@ -4727,12 +4728,13 @@ impl Store {
 			let worker = worker.ok_or_else(|| {
 				Error::Invalid("only a worker applies control effects here".into())
 			})?;
-			let changed = crate::database::lock_order::execute_update_for_mode(
+			// Recording a read reply takes locks that follow the Run row.
+			let changed = crate::database::lock_order::execute_row_update::<
+				crate::domain::run_state::RawRun,
+			>(
 				tx.as_mut(),
 				crate::database::lock_order::LockResource::TaskExecutions,
-				vec![crate::database::lock_order::LockKey::Uuid(run.id)],
-				crate::database::lock_order::LockMode::NoKeyUpdate,
-				false,
+				run.id,
 				|update| {
 					update
 						.value(Alias::new("control"), to.as_str())
@@ -4762,7 +4764,7 @@ impl Store {
 				},
 			)
 			.await?;
-			if changed != 1 {
+			if changed.is_none() {
 				return Err(Error::Conflict(
 					"worker lease or Run control changed".into(),
 				));
@@ -4779,12 +4781,11 @@ impl Store {
 					.column(reinhardt::query::Alias::new("id"))
 					.from(reinhardt::query::Alias::new("task_executions"))
 					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
-				crate::database::lock_order::scalar_one(
+				crate::database::lock_order::late::scalar_one(
 					tx.as_mut(),
 					crate::database::lock_order::LockResource::TaskExecutions,
 					vec![crate::database::lock_order::LockKey::Uuid(run.id)],
 					crate::database::lock_order::LockMode::NoKeyUpdate,
-					None,
 					run_query,
 				)
 				.await?

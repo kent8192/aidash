@@ -2726,6 +2726,7 @@ async fn apply_next_group(
 			&f.store,
 			&mut **access.tx,
 			run,
+			true,
 			Some(aidash_domain::conductor_wait::AbandoningWait::TeamWait),
 			&tasks,
 		)

@@ -15,7 +15,9 @@ use common::*;
 use futures_util::FutureExt;
 use futures_util::{StreamExt, stream::BoxStream};
 use http::Request;
-use reinhardt::query::{Alias, Expr, IntoIden};
+use reinhardt::query::{
+	Alias, Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+};
 use rstest::fixture;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -439,10 +441,10 @@ async fn closed_gate_suppresses_reads_and_resumes_without_a_new_hint(
 		.await
 		.unwrap();
 	// Hold the participant's exclusive visibility lock (ADR 0153).
-	crate::database::lock_order::advisory_xact(
+	aidash_server::database::lock_order::advisory_xact(
 		gate.as_mut(),
-		crate::database::lock_order::LockResource::AdvisoryVisibility,
-		crate::database::lock_order::LockKey::Int(71_153_001),
+		aidash_server::database::lock_order::LockResource::AdvisoryVisibility,
+		aidash_server::database::lock_order::LockKey::Int(71_153_001),
 		vec![Expr::value(71_153_001_i64).into()],
 	)
 	.await

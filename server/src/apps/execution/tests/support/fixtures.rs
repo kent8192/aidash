@@ -77,6 +77,7 @@ pub async fn store_other_build_declaration(store: &Store, entry: &aidash_domain:
 /// Advance the Run and its elected Provider retry without sleeping.
 #[allow(dead_code)] // Shared by the Provider and Plan Connection journeys.
 pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run, at_bound: bool) {
+	use aidash_application::tenancy::TEST_FIXTURE;
 	use aidash_domain::{RunState, WaitingState};
 
 	let RunState::Waiting(wait) = &mut run.state else {

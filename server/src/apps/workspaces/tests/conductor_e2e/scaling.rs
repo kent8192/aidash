@@ -8,6 +8,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use super::*;
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 use std::collections::BTreeMap;
 
 #[path = "scaling/expansion.rs"]

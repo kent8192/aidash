@@ -413,7 +413,7 @@ pub(crate) async fn settle_pending(
 			&mut **access.tx,
 			crate::database::lock_order::LockResource::Threads,
 			vec![crate::database::lock_order::LockKey::Uuid(thread)],
-			crate::database::lock_order::LockMode::Update,
+			crate::database::lock_order::LockMode::NoKeyUpdate,
 			true,
 			|update| {
 				update

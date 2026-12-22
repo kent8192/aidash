@@ -22,7 +22,7 @@ use aidash_domain::{
 	memory::documents::{DocumentKind, DocumentPath, PersonalOwner, ProvenanceRef},
 	run_state::{RecoveryState, RunState, TerminalState},
 };
-use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
+use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model, query::ExprTrait as _};
 use rstest::rstest;
 use serde_json::json;
 use std::sync::Arc;

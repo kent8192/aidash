@@ -19,12 +19,12 @@ use aidash_application::{
 	tenancy::{DeploymentScopeReason, TEST_FIXTURE, TenancyScope},
 };
 use aidash_domain::{
-	ReadyState, ResumeState, RunState, TerminalState, ToolCallState, WaitingState,
+	ReadyState, ResumeState, RunPhase, RunState, TerminalState, ToolCallState, WaitingState,
 	nodes::{DeploymentId, NodeName},
 	provider::ToolCall,
 	run_state::{
 		ApprovalRef, FailureTarget, OutageCadence, PlacementWait, RecoveryState, RetryState,
-		RunPhase, WakeKind, decode, encode, wake_schedule,
+		WakeKind, decode, encode, wake_schedule,
 	},
 };
 use chrono::Duration;
