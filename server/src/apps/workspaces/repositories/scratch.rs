@@ -1563,47 +1563,56 @@ impl NativeScratchServices<'_> {
 		access: &mut Access,
 		run: &aidash_domain::RunMetadata,
 	) -> aidash_application::Result<(Uuid, String)> {
-		if !run.is_local(&access.node_id) {
-			let person = remote_person(access, run).await?;
-			let id = default_space_id(&mut **access.tx, &access.identity.tenant, run.node.as_str())
-				.await
-				.map_err(aidash_application::Error::from)?;
-			return Ok((id, person));
-		}
-
-		let (sql, values) = Query::select()
-			.columns([Alias::new("scratch_space_id"), Alias::new("created_by")])
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-			.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
-			.and_where(Expr::col("node").eq(Expr::value(run.node.as_str().to_owned())))
-			.build(PostgresQueryBuilder);
-		let row = access
-			.tx
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let err = reinhardt::core::exception::Error::from;
-		let id = row
-			.get("scratch_space_id")
-			.map_err(err)
-			.map_err(crate::Error::from)?;
-		let starter: String = row
-			.get("created_by")
-			.map_err(err)
-			.map_err(crate::Error::from)?;
-		if !access
-			.snapshot
-			.bundle
-			.subjects
-			.get(&starter)
-			.is_some_and(|subject| subject.enabled)
-		{
-			return Err(aidash_application::Error::Forbidden);
-		}
-		Ok((id, starter))
+		run_binding(access, run).await
 	}
+}
+
+/// The Scratch Space bound to `run` and the person whose authority over it the
+/// Run uses, while that person is still a subject of the Tenant.
+pub(crate) async fn run_binding(
+	access: &mut Access,
+	run: &aidash_domain::RunMetadata,
+) -> aidash_application::Result<(Uuid, String)> {
+	if !run.is_local(&access.node_id) {
+		let person = remote_person(access, run).await?;
+		let id = default_space_id(&mut **access.tx, &access.identity.tenant, run.node.as_str())
+			.await
+			.map_err(aidash_application::Error::from)?;
+		return Ok((id, person));
+	}
+
+	let (sql, values) = Query::select()
+		.columns([Alias::new("scratch_space_id"), Alias::new("created_by")])
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+		.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
+		.and_where(Expr::col("node").eq(Expr::value(run.node.as_str().to_owned())))
+		.build(PostgresQueryBuilder);
+	let row = access
+		.tx
+		.fetch_optional(&sql, convert_values(values))
+		.await
+		.map_err(crate::Error::from)?
+		.ok_or(aidash_application::Error::Forbidden)?;
+	let err = reinhardt::core::exception::Error::from;
+	let id = row
+		.get("scratch_space_id")
+		.map_err(err)
+		.map_err(crate::Error::from)?;
+	let starter: String = row
+		.get("created_by")
+		.map_err(err)
+		.map_err(crate::Error::from)?;
+	if !access
+		.snapshot
+		.bundle
+		.subjects
+		.get(&starter)
+		.is_some_and(|subject| subject.enabled)
+	{
+		return Err(aidash_application::Error::Forbidden);
+	}
+	Ok((id, starter))
 }
 
 #[cfg(test)]

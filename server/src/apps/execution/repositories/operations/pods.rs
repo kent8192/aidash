@@ -14,7 +14,7 @@ use crate::{
 		},
 		workspaces::repositories::scratch,
 	},
-	authorization::access::Access,
+	authorization::{access::Access, identity::SubjectIdentity},
 	config::ScratchOperatorPolicy,
 	store::Store,
 };
@@ -121,14 +121,107 @@ async fn abort_placement<T>(
 	})
 }
 
+/// Who a Run's Scratch Space work acts for. Phase 1 checks it under the
+/// caller's authority transaction. Work done with no transaction open is
+/// recorded only by a transaction that holds it again (ADR 0239 §4): between
+/// the two, the starter can lose the Scratch Space, the credential or the Run
+/// can be revoked, and the Space can be wiped.
+#[derive(Clone)]
+pub(crate) struct RunAuthority {
+	identity: SubjectIdentity,
+	/// The delegation chain the Run acts for.
+	subjects: Vec<String>,
+	/// The Deployment the authority was checked on.
+	deployment: String,
+	run: RunMetadata,
+}
+
+impl std::fmt::Debug for RunAuthority {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("RunAuthority")
+			.field("run", &self.run.id)
+			.finish_non_exhaustive()
+	}
+}
+
+impl RunAuthority {
+	pub(crate) fn of(access: &Access, run: &RunMetadata) -> Self {
+		Self {
+			identity: access.identity.clone(),
+			subjects: access.subjects.clone(),
+			deployment: access.node_id.clone(),
+			run: run.clone(),
+		}
+	}
+
+	/// Phase 1 checked again in `tx`, which keeps it true until it ends: the
+	/// policy, the credential, the Run's binding and the Scratch Space stay
+	/// locked. Returns the Space, whose identity and wipe generation the caller
+	/// compares with what its work was done for. Called before `tx` locks
+	/// anything else, because it waits behind a change of the policy.
+	pub(crate) async fn hold(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+	) -> NativeResult<ScratchSpace> {
+		let snapshot = self.identity.lock_saved(tx).await?;
+		let policy = tx.pool().dashboard_policy();
+		crate::apps::identity::models::DashboardExecutionOrigin::require_current(
+			&mut **tx,
+			self.run.id,
+			policy.as_ref(),
+			aidash_application::ports::accounts::Recheck::WithinT,
+		)
+		.await?;
+		let mut access = Access::borrow(tx, &self.deployment, None, &self.identity, snapshot);
+		access.subjects.clone_from(&self.subjects);
+		let space = usable_space(&mut access, &self.run, |_, _| Error::Forbidden).await?;
+		access.finish_borrow().await?;
+		Ok(space)
+	}
+}
+
+/// The Scratch Space `run` may work in now, held for use until the transaction
+/// of `access` ends: the Run is not revoked, and its starter may use the Space
+/// bound to it, on the Run's Node.
+async fn usable_space(
+	access: &mut Access,
+	run: &RunMetadata,
+	denied: fn(Uuid, &'static str) -> Error,
+) -> Result<ScratchSpace> {
+	let (space_id, starter) = scratch::run_binding(access, run).await?;
+	let tenant = access.identity.tenant.clone();
+	if run_revoked(&mut **access.tx, &tenant, run.id).await? {
+		return Err(denied(run.id, "the Run was revoked"));
+	}
+	let space = scratch::hold_for_use(&mut **access.tx, &tenant, space_id)
+		.await?
+		.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
+	if !space.may_use(&starter) {
+		return Err(denied(
+			run.id,
+			"the Run starter cannot use the Scratch Space",
+		));
+	}
+	if space.node != run.node {
+		return Err(denied(
+			run.id,
+			"the Scratch Space belongs to a different Node",
+		));
+	}
+	Ok(space)
+}
+
 /// Allocate `task`'s Pod in `space`, each attempt in a transaction of its
 /// own. An attempt that inherits a ready Checkpoint Tree rolls back and the
 /// tree is prepared before the next one, with no transaction open (ADR 0239
 /// §2c). A wait is recorded and returned as the error the caller reports.
-/// `settings` are those of `space` as it was admitted; each attempt reads the
-/// Space again, since its budget can change while a tree is prepared.
-async fn place(
+/// `settings` are those of `space` as it was admitted; each attempt holds
+/// `authority` and reads the Space again, since the Run can lose it and its
+/// budget can change while a tree is prepared.
+#[allow(clippy::too_many_arguments)] // Each argument is one placement input.
+pub(in crate::apps::execution::repositories) async fn place(
 	store: &Store,
+	authority: &RunAuthority,
 	policy: &ScratchOperatorPolicy,
 	space: &ScratchSpace,
 	tenant: &str,
@@ -145,12 +238,10 @@ async fn place(
 				.control_pool
 				.begin(&TenancyScope::tenant(tenant)?)
 				.await?;
-			let current = scratch::hold_for_use(&mut *placement_tx, tenant, space.id)
-				.await?
-				.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
-			if current.wipe_generation != space.wipe_generation {
+			let current = authority.hold(&mut placement_tx).await?;
+			if current.id != space.id || current.wipe_generation != space.wipe_generation {
 				return Err(NativeError::Conflict(
-					"SCRATCH_CONTEXT_CHANGED: the Scratch Space's wipe generation changed before the Task Pod was placed. Call the tool again."
+					"SCRATCH_CONTEXT_CHANGED: the Run's Scratch Space or its wipe generation changed before the Task Pod was placed. Call the tool again."
 						.into(),
 				));
 			}
@@ -227,10 +318,11 @@ async fn place(
 	}
 }
 
-/// Place `task`'s Pod in `space`, or find its placement when `allocate` is
-/// false, and issue the Run's credential. Allocation can prepare an
-/// inherited tree between attempts, so a caller that allocates holds no
-/// transaction (ADR 0239 §4).
+/// Place `task`'s Pod in `space` for `allocate`, or find its placement without
+/// one, and issue the Run's credential. Allocation can prepare an inherited
+/// tree between attempts, so a caller that allocates holds no transaction
+/// (ADR 0239 §4).
+#[allow(clippy::too_many_arguments)] // Each argument is one placement input.
 async fn context(
 	store: &Store,
 	policy: &ScratchOperatorPolicy,
@@ -238,7 +330,7 @@ async fn context(
 	tenant: &str,
 	run: Uuid,
 	task: Uuid,
-	allocate: bool,
+	allocate: Option<&RunAuthority>,
 ) -> NativeResult<(PodContext, TaskPlacement)> {
 	let image = &store
 		.capabilities
@@ -248,8 +340,18 @@ async fn context(
 		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
 		.image;
 	let mut settings = pod_settings(space, tenant, policy, image)?;
-	let binding = if allocate {
-		place(store, policy, space, tenant, task, image, &mut settings).await?
+	let binding = if let Some(authority) = allocate {
+		place(
+			store,
+			authority,
+			policy,
+			space,
+			tenant,
+			task,
+			image,
+			&mut settings,
+		)
+		.await?
 	} else {
 		let mut tx = store
 			.control_pool
@@ -320,6 +422,7 @@ async fn context(
 pub(crate) struct Admitted {
 	policy: ScratchOperatorPolicy,
 	space: ScratchSpace,
+	authority: RunAuthority,
 	tenant: String,
 	run: Uuid,
 	task: Uuid,
@@ -348,7 +451,7 @@ impl Admitted {
 			&self.tenant,
 			self.run,
 			self.task,
-			true,
+			Some(&self.authority),
 		)
 		.await?;
 		Ok(Placed {
@@ -476,31 +579,12 @@ async fn admit(
 		return Ok(None);
 	}
 	let policy = policy(store)?;
-	let mut services = scratch::NativeScratchServices { policy: &policy };
-	let (space_id, starter) = services.run_binding_metadata(access, run).await?;
-	let tenant = access.identity.tenant.clone();
-	if run_revoked(&mut **access.tx, &tenant, run.id).await? {
-		return Err(denied(run.id, "the Run was revoked"));
-	}
-	let space = scratch::hold_for_use(&mut **access.tx, &tenant, space_id)
-		.await?
-		.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
-	if !space.may_use(&starter) {
-		return Err(denied(
-			run.id,
-			"the Run starter cannot use the Scratch Space",
-		));
-	}
-	if space.node != run.node {
-		return Err(denied(
-			run.id,
-			"the Scratch Space belongs to a different Node",
-		));
-	}
+	let space = usable_space(access, run, denied).await?;
 	Ok(Some(Admitted {
 		policy,
 		space,
-		tenant,
+		authority: RunAuthority::of(access, run),
+		tenant: access.identity.tenant.clone(),
 		run: run.id,
 		task: run.task_id,
 	}))
@@ -628,7 +712,7 @@ pub(crate) async fn settle_file_context(
 		&admitted.tenant,
 		admitted.run,
 		admitted.task,
-		false,
+		None,
 	)
 	.await?;
 	Ok(Some(context))
@@ -706,7 +790,7 @@ pub(crate) async fn inspection_context(
 	if !space.may_use(&starter) || space.node != run.node {
 		return Err(NativeError::Forbidden.into());
 	}
-	let (context, _) = context(store, &policy, &space, &tenant, run.id, target, false).await?;
+	let (context, _) = context(store, &policy, &space, &tenant, run.id, target, None).await?;
 	Ok(context)
 }
 
@@ -967,6 +1051,11 @@ impl PodOperationRepository for Repository<'_> {
 			// This background attempt has released its read transaction.
 			task_pods::cluster::largest_free_bytes(self.store).await;
 		}
+		let authority = if operation.state == "prepared" {
+			Some(self.saved_authority(operation).await?)
+		} else {
+			None
+		};
 		let (result, _) = context(
 			self.store,
 			&policy,
@@ -974,7 +1063,7 @@ impl PodOperationRepository for Repository<'_> {
 			&operation.tenant,
 			operation.run_id,
 			task,
-			operation.state == "prepared",
+			authority.as_ref(),
 		)
 		.await?;
 		Ok(result)
@@ -1031,6 +1120,29 @@ impl PodOperationRepository for Repository<'_> {
 }
 
 impl Repository<'_> {
+	/// The authority that admitted a prepared command. Its Pod can be placed
+	/// long after that, so the placement holds it again.
+	async fn saved_authority(&self, op: &PodOperation) -> NativeResult<RunAuthority> {
+		use aidash_application::ports::capabilities::reconciliation::OperationReconciliationRepository as _;
+		let snapshot = self.snapshot(op.id).await?;
+		let run = self
+			.store
+			.run(&TenancyScope::tenant(&snapshot.tenant)?, snapshot.run_id)
+			.await?
+			.metadata();
+		Ok(RunAuthority {
+			identity: SubjectIdentity {
+				http_session: None,
+				credential_id: snapshot.credential_id,
+				tenant: snapshot.tenant,
+				subject: snapshot.principal,
+			},
+			subjects: serde_json::from_value(snapshot.subjects)?,
+			deployment: self.store.deployment.as_str().to_owned(),
+			run,
+		})
+	}
+
 	/// A parked command outlived its original permission check. Rebuild the
 	/// operation identity and check the Run, Binding, remote Tool list, and
 	/// the current Space membership. No transaction spans placement or ensure.
@@ -1051,7 +1163,7 @@ impl Repository<'_> {
 		{
 			return Err(NativeError::Conflict("stale prepared command".into()));
 		}
-		let identity = crate::authorization::identity::SubjectIdentity {
+		let identity = SubjectIdentity {
 			http_session: None,
 			credential_id: snapshot.credential_id,
 			tenant: snapshot.tenant,

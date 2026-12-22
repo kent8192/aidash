@@ -4015,6 +4015,16 @@ impl Guard {
 		}
 		rechecked
 	}
+	/// Who the Run acts for, to hold again where work done with its lease
+	/// released is recorded (ADR 0239 §4).
+	pub(crate) async fn run_authority(
+		&self,
+	) -> crate::apps::execution::repositories::operations::pods::RunAuthority {
+		crate::apps::execution::repositories::operations::pods::RunAuthority::of(
+			&*self.access.read().await,
+			&self.run.metadata(),
+		)
+	}
 	/// The Run's open Stint, read through the lease while it is held.
 	pub(crate) async fn open_stint(&self) -> Result<Option<Uuid>> {
 		use reinhardt::query::{

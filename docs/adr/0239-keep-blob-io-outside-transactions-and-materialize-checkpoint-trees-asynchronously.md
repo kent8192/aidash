@@ -410,6 +410,14 @@ Enforce structural invariants with PostgreSQL constraints:
   `Pool::scoped_with` (and `Access::scoped` once introduced in #2015 PR 4).
   After re-entering short transactions, re-verify authorization, Run lease,
   Scratch Space membership, Pod/Task generation and target patch identity.
+  Placement, Stint start and mount recording share one re-authorization at
+  their commit point: the transaction that records the work first holds the
+  policy, the credential, the Run's binding and the Scratch Space again
+  (`RunAuthority::hold`), then the Run lease, then compares the Space, its wipe
+  generation and the Layer and Pod generations with those the work was done for.
+  A re-check after the commit is not enough, because it cannot take back a Pod
+  or a Layer already recorded. A prepared command placed by the sweep rebuilds
+  the same authority from what the operation saved.
 - **Single-spool range extraction & bounded resources**: Replace `fold.rs`'s
   per-digest `HashMap<Digest, std::fs::File>` (and per-file tempfiles in
   `snapshot.rs`) with a single verified archive spool plus bounded range reads

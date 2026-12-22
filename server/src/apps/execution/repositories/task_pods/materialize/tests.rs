@@ -7,7 +7,7 @@
 use super::super::{
 	bases, fold, outbox, preservation, snapshot,
 	snapshot::tests::{finish, member},
-	tests::machines::{Rig, observed, started},
+	tests::machines::{Lost, Rig, observed, started},
 	waits,
 };
 use super::*;

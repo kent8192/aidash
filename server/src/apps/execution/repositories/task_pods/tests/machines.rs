@@ -3,14 +3,26 @@
 //! the outbox survives a restart, Runner observations rebuild the same slot,
 //! and an ended Task's Layer releases and returns its reservation (#1577).
 use super::{final_completion::running, *};
-use crate::apps::execution::models::task_pods::TaskLayerCommand;
+use crate::apps::execution::{
+	models::task_pods::TaskLayerCommand, repositories::operations::pods::RunAuthority,
+};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::scratch::lifecycle::{
 	CheckpointKey, Command, Observation, ObservationKind, Outcome, PodEndReason, Slot,
 };
+use aidash_domain::{RunMetadata, RunPhase, entities::RunControl};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+/// What a Run can lose while work runs with its lease released.
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) enum Lost {
+	/// Its starter may no longer use the Scratch Space.
+	Space,
+	/// The Run is revoked.
+	Run,
+}
 
 pub(in super::super) struct Rig {
 	pub(in super::super) store: Store,
@@ -244,10 +256,46 @@ impl Rig {
 			.fetch_one(pool)
 			.await
 			.unwrap();
+		let home = format!("{}/{node}", self.store.deployment.as_str());
+		let (run, token) = (Uuid::new_v4(), Uuid::new_v4());
+		let access = crate::authorization::access::Access::begin_subject(
+			&self.store,
+			"acme",
+			"alice",
+			false,
+		)
+		.await
+		.unwrap();
+		let authority = RunAuthority::of(
+			&access,
+			&RunMetadata {
+				id: run,
+				task_id: task,
+				thread_id: self.thread,
+				node: node.parse().unwrap(),
+				home_node: home.clone(),
+				agent_id: "agent".into(),
+				agent_version: "1".into(),
+				phase: RunPhase::Ready,
+				control: RunControl::Active,
+				control_revision: 0,
+				control_source: Default::default(),
+				step: 0,
+				revision: 0,
+				observed_input_seq: 0,
+				ledger_worker_ready: false,
+				error: None,
+				lease_owner: Some(token),
+				lease_until: None,
+				updated_at: Utc::now(),
+			},
+		);
+		access.finish(Ok(())).await.unwrap();
 		let claim = stint::Claim {
-			run: Uuid::new_v4(),
-			token: Uuid::new_v4(),
+			run,
+			token,
 			stint: Uuid::new_v4(),
+			authority,
 		};
 		sqlx::query(
 			"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending, lease_owner, lease_until)
@@ -257,7 +305,7 @@ impl Rig {
 		.bind(task)
 		.bind(self.thread)
 		.bind(&node)
-		.bind(format!("aidash://machines/{node}"))
+		.bind(&home)
 		.bind(json!({"data": {}, "state_version": 1}))
 		.bind(claim.token)
 		.execute(pool)
@@ -275,6 +323,26 @@ impl Rig {
 		.await
 		.unwrap();
 		claim
+	}
+
+	/// `claim`'s Run loses what it was authorized by.
+	pub(in super::super) async fn lose(&self, claim: &stint::Claim, lost: Lost) {
+		let (sql, id) = match lost {
+			// It becomes a private Space of somebody else.
+			Lost::Space => (
+				"UPDATE scratch_spaces SET is_default = false, creator = 'bob' WHERE id = $1",
+				self.space,
+			),
+			Lost::Run => (
+				"INSERT INTO egress_run_revocations (run_id, tenant, revoked_at, reason) VALUES ($1, 'acme', now(), 'fixture')",
+				claim.run,
+			),
+		};
+		sqlx::query(sql)
+			.bind(id)
+			.execute(self.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	}
 
 	/// Another worker takes `claim`'s Run over.
@@ -1205,4 +1273,56 @@ async fn only_an_ended_tasks_unsaved_layer_is_discardable(#[future] database: Da
 	] {
 		assert!(!gate(state, true, false), "{state:?}");
 	}
+}
+
+/// Placement prepares inherited trees and the Runner stages the Layer with the
+/// Run's lease released. A Run that lost its authority meanwhile gets no Pod,
+/// and the Layer that was staged for it is not recorded as mounted.
+#[rstest::rstest]
+#[case::space(Lost::Space)]
+#[case::run(Lost::Run)]
+#[tokio::test]
+async fn a_run_without_authority_is_neither_placed_nor_mounted(
+	#[future] database: DatabaseFixture,
+	#[case] lost: Lost,
+) {
+	use crate::apps::{
+		execution::repositories::operations::pods, workspaces::repositories::scratch,
+	};
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (mounting, placing) = (rig.task().await, rig.task().await);
+	let (layer, staged) = rig.place(mounting).await;
+	let before = rig.rows(layer).await.layer;
+	let (mount, claim) = (rig.leased(mounting).await, rig.leased(placing).await);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let space = scratch::hold_for_use(&mut *tx, "acme", rig.space)
+		.await
+		.unwrap()
+		.unwrap();
+	tx.commit().await.unwrap();
+	rig.lose(&mount, lost).await;
+	rig.lose(&claim, lost).await;
+
+	let mounted = stint::mounted(&rig.store, "acme", &staged, Some(&mount)).await;
+	assert!(
+		matches!(mounted, Err(crate::Error::Forbidden)),
+		"{mounted:?}"
+	);
+	assert_eq!(rig.rows(layer).await.layer, before);
+
+	let mut settings = rig.settings.clone();
+	let placed = pods::place(
+		&rig.store,
+		&claim.authority,
+		&Default::default(),
+		&space,
+		"acme",
+		placing,
+		&rig.settings.image,
+		&mut settings,
+	)
+	.await;
+	assert!(matches!(placed, Err(crate::Error::Forbidden)), "{placed:?}");
+	assert_eq!(rig.pods().await.len(), 1, "only the first Task has a Pod");
 }

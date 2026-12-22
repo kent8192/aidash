@@ -752,16 +752,27 @@ async fn a_held_fold_upload_leaves_every_other_loop_free(#[future] database: Dat
 	assert_eq!(current_files(&rig).await, eligible(&rig));
 }
 
+/// What happens to a Run while its Stint Rebase uploads.
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+	Nothing,
+	TakenOver,
+	Lost(Lost),
+}
+
 /// A Stint Rebase locks nothing of the Space while it uploads. A worker that
-/// lost its lease meanwhile records nothing: the next one starts from the same
-/// Layer and the same waiting results.
+/// lost its lease meanwhile, and one whose Run lost its authority, record
+/// nothing: the next one starts from the same Layer and the same waiting
+/// results.
 #[rstest::rstest]
-#[case::alone(false)]
-#[case::taken_over(true)]
+#[case::alone(Meanwhile::Nothing)]
+#[case::taken_over(Meanwhile::TakenOver)]
+#[case::space_lost(Meanwhile::Lost(Lost::Space))]
+#[case::run_revoked(Meanwhile::Lost(Lost::Run))]
 #[tokio::test]
 async fn a_rebase_holds_no_lock_while_it_uploads(
 	#[future] database: DatabaseFixture,
-	#[case] taken_over: bool,
+	#[case] meanwhile: Meanwhile,
 ) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
@@ -775,24 +786,32 @@ async fn a_rebase_holds_no_lock_while_it_uploads(
 	advance(&rig, next.clone(), &[b"other"]).await;
 	let (store, blobs) = counted(&rig).await;
 	let claim = rig.leased(task).await;
+	let held = claim.clone();
 	let before = rig.rows(layer).await.layer;
 
 	let started = unlocked_while_held(
 		&rig.store,
 		rig.space,
 		blobs.hold(Op::Write),
-		async move { stint::start(&store, task, "acme", &claim).await },
+		async move { stint::start(&store, task, "acme", &held).await },
 		async {
-			if taken_over {
-				rig.take_over(&claim).await;
+			match meanwhile {
+				Meanwhile::Nothing => {}
+				Meanwhile::TakenOver => rig.take_over(&claim).await,
+				Meanwhile::Lost(lost) => rig.lose(&claim, lost).await,
 			}
 		},
 	)
 	.await;
 
-	if taken_over {
+	if !matches!(meanwhile, Meanwhile::Nothing) {
 		assert!(
-			matches!(&started, Err(crate::Error::Conflict(reason)) if reason == "worker lease lost"),
+			match (&started, meanwhile) {
+				(Err(crate::Error::Conflict(reason)), Meanwhile::TakenOver) =>
+					reason == "worker lease lost",
+				(Err(crate::Error::Forbidden), Meanwhile::Lost(_)) => true,
+				_ => false,
+			},
 			"{started:?}"
 		);
 		assert_eq!(rig.rows(layer).await.layer, before);

@@ -227,6 +227,7 @@ async fn start_stint(
 		run: run.id,
 		token,
 		stint: opened,
+		authority: guard.run_authority().await,
 	};
 	mount_with_capacity_release(guard, store, run.task_id, tenant, true, &claim).await?;
 	let instructions = stint::start(store, run.task_id, tenant, &claim).await?;

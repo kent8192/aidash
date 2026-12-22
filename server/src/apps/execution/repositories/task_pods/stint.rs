@@ -5,13 +5,16 @@ use super::{
 	publication::{Draft, NewVersion, Staged, contended},
 	*,
 };
-use crate::apps::execution::repositories::blob_fencing::staging::Purpose;
+use crate::apps::execution::repositories::{
+	blob_fencing::staging::Purpose, operations::pods::RunAuthority,
+};
 use crate::database::native::Transaction;
 use aidash_application::{scratch::space_base::LayerPatch, tenancy::TenancyScope};
 use aidash_domain::scratch::fold::children::{ChildConflict, diff};
 use aidash_domain::{
 	capabilities::Digest,
 	merge::{Resolution, merge_path},
+	scratch::ScratchSpace,
 };
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
@@ -515,22 +518,26 @@ pub(crate) const RUNNER_PIN_NOTICE: &str = "The Task is pinned to its previous S
 /// the next Stint tries again.
 pub(crate) const TREE_PIN_NOTICE: &str = "The Task is pinned to its previous Space Base while its saved checkpoint is prepared for the Rebase.";
 
-/// The Stint a worker opened and the lease it holds the Run under. Starting a
-/// Stint reads blobs, uploads and calls the Runner with that lease released
-/// (ADR 0239 §4), so whatever such work records checks it again.
-#[derive(Clone, Copy, Debug)]
+/// The Stint a worker opened, the lease it holds the Run under and who the Run
+/// acts for. Starting a Stint reads blobs, uploads and calls the Runner with
+/// that lease released (ADR 0239 §4), so whatever such work records checks all
+/// of it again.
+#[derive(Clone, Debug)]
 pub(crate) struct Claim {
 	pub(crate) run: Uuid,
 	/// The lease token.
 	pub(crate) token: Uuid,
 	pub(crate) stint: Uuid,
+	pub(crate) authority: RunAuthority,
 }
 
 impl Claim {
-	/// Hold the Run for `tx` while this lease still runs, nobody stopped the
-	/// Run and its Stint is open. A takeover waits until `tx` ends. Taken
-	/// before any other lock, without waiting for one.
-	async fn hold(&self, tx: &mut Transaction) -> Result<()> {
+	/// Hold the Run for `tx` while its starter may still use its Scratch Space,
+	/// this lease still runs, nobody stopped the Run and its Stint is open. A
+	/// takeover and a change of the authority wait until `tx` ends. Taken before
+	/// any other lock. Returns the Space, for [`same_space`].
+	async fn hold(&self, tx: &mut Transaction) -> Result<ScratchSpace> {
+		let space = self.authority.hold(tx).await?;
 		let open = Query::select()
 			.expr(Expr::value(1))
 			.from("stints")
@@ -553,9 +560,20 @@ impl Claim {
 		)
 		.scalar_optional(&mut **tx)
 		.await?
-		.map(drop)
+		.map(|_| space)
 		.ok_or_else(|| Error::Conflict("worker lease lost".into()))
 	}
+}
+
+/// The wipe generation of the Scratch Space a Run may use now, which must be
+/// `expected`, the one its Task Layer is in.
+fn same_space(held: &ScratchSpace, expected: Uuid) -> Result<i64> {
+	if held.id != expected {
+		return Err(Error::Conflict(
+			"SCRATCH_CONTEXT_CHANGED: the Run's Scratch Space changed".into(),
+		));
+	}
+	Ok(held.wipe_generation)
 }
 
 /// Start `claim`'s Stint on the Layer of `task_id`, its Run's Task.
@@ -582,8 +600,9 @@ pub(super) async fn start_task(
 /// Rebase `task_id`'s Layer at a Stint boundary. The first transaction plans
 /// from the database alone, the blobs are read, merged and staged with no
 /// transaction open, and the last one applies the result only while the
-/// Layer, its checkpoint, the Space Base and the waiting children are still
-/// the ones that were read, and `claim` still holds the Run.
+/// Layer, its generations, its checkpoint, the Space Base and the waiting
+/// children are still the ones that were read, and `claim` still holds the Run
+/// and its authority over the Scratch Space.
 async fn start_with(
 	store: &Store,
 	task_id: Uuid,
@@ -627,6 +646,8 @@ enum Step {
 /// What a rebase reads, as one transaction saw it.
 struct Inputs {
 	layer: Uuid,
+	/// The incarnation the inputs were read from.
+	generations: Generations,
 	upper: Upper,
 	/// The Layer's own base.
 	lower: SpaceBaseVersion,
@@ -637,6 +658,15 @@ struct Inputs {
 	children: Vec<ChildInput>,
 	/// What a Layer without a volume restores once nothing lies over its base.
 	restore: Option<RestoreSource>,
+}
+
+/// The Layer's and its Pod's generations and the Space's wipe generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Generations {
+	task: i64,
+	/// `None` once no Pod is recorded.
+	pod: Option<(Uuid, i64)>,
+	wipe: Option<i64>,
 }
 
 enum Upper {
@@ -674,6 +704,7 @@ impl Upper {
 impl Inputs {
 	fn same(&self, other: &Self) -> bool {
 		self.layer == other.layer
+			&& self.generations == other.generations
 			&& self.upper.same(&other.upper)
 			&& self.lower.id == other.lower.id
 			&& self.old.id == other.old.id
@@ -713,9 +744,10 @@ async fn attempt(
 ) -> Result<Step> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let mut tx = store.control_pool.begin(&scope).await?;
-	if let Some(claim) = claim {
-		claim.hold(&mut tx).await?;
-	}
+	let held = match claim {
+		Some(claim) => Some(claim.hold(&mut tx).await?),
+		None => None,
+	};
 	let Some(layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(task_id))
 		.all_with_executor(&mut *tx)
@@ -732,10 +764,11 @@ async fn attempt(
 		return Ok(Step::Done(Vec::new()));
 	}
 	let space = layer.scratch_space_id;
+	let wipe = held.map(|held| same_space(&held, space)).transpose()?;
 	locks::space(&mut *tx, tenant, space).await?;
 	locks::layers(&mut *tx, space, task_id, true).await?;
 	let mut locked = Locked::space(tx, tenant, space).await?;
-	let step = start_locked(&mut locked, space, &layer, stint, rebased).await?;
+	let step = start_locked(&mut locked, space, &layer, stint, wipe, rebased).await?;
 	if matches!(step, Step::Done(_)) {
 		locked.commit().await?;
 		wake_checkpoint_work();
@@ -748,6 +781,7 @@ async fn start_locked(
 	space: Uuid,
 	expected: &TaskLayer,
 	stint: Uuid,
+	wipe: Option<i64>,
 	rebased: Option<&Rebased>,
 ) -> Result<Step> {
 	let tx = locked.tx();
@@ -808,6 +842,11 @@ async fn start_locked(
 				};
 				let inputs = Inputs {
 					layer: layer.id,
+					generations: Generations {
+						task: layer.task_generation,
+						pod: pod.as_ref().map(|pod| (pod.id, pod.generation)),
+						wipe,
+					},
 					upper,
 					lower: version(tx, layer.base_version_id).await?,
 					old: version(tx, previous).await?,
@@ -1109,7 +1148,7 @@ pub(crate) async fn needs_mount(
 /// Record that the Runner staged `placement` for a Stint: its patch is
 /// installed. Staging ran with the Run's lease released, so this holds only
 /// for the placement and the patch that were staged, while `claim` still
-/// holds the Run (ADR 0239 §4).
+/// holds the Run and its authority over the Scratch Space (ADR 0239 §4).
 pub(crate) async fn mounted(
 	store: &Store,
 	tenant: &str,
@@ -1122,7 +1161,8 @@ pub(crate) async fn mounted(
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
 	if let Some(claim) = claim {
-		claim.hold(&mut tx).await?;
+		let held = claim.hold(&mut tx).await?;
+		same_space(&held, placement.scratch_space_id)?;
 	}
 	lock_generation(&mut *tx, tenant, fence).await?;
 	let pod = TaskPod::objects()
