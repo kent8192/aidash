@@ -6,7 +6,10 @@ use crate::{
 };
 use aidash_runner_protocol::{
 	canonical::canonical_json,
-	job::{CHUNK_BYTES, File as Material, JobRequest, Manifest},
+	job::{
+		CHUNK_BYTES, File as Material, JobCapabilities, JobRequest, Manifest, ProfileMode,
+		SnapshotStrategy,
+	},
 };
 use axum::{
 	Json,
@@ -158,6 +161,8 @@ fn public(r: &Value) -> Response {
 		"reply",
 		"artifacts",
 		"artifacts_error",
+		"effective_profile_mode",
+		"credential_generation",
 	] {
 		if let Some(x) = r.get(k) {
 			v[k] = x.clone();
@@ -204,6 +209,18 @@ fn verified(path: &Path, m: &Material) -> Reply<File> {
 	f.rewind().map_err(io)?;
 	Ok(f)
 }
+/// ACP sessions live on the profile, so a snapshot loses them with its Pod.
+/// Neither snapshot capability may be advertised until sessions have storage
+/// that outlives the Pod and is separate from credentials (ADR 0252).
+fn capabilities() -> JobCapabilities {
+	JobCapabilities {
+		profile_modes: vec![ProfileMode::MasterSerialized],
+		snapshot_strategy: SnapshotStrategy::Serialized,
+		structured_failures: true,
+		credential_generation: true,
+		gateway_ephemeral_profile: false,
+	}
+}
 fn check_keys(v: &Value, keys: &[&str]) -> Reply<()> {
 	if v.as_object()
 		.is_none_or(|o| o.keys().any(|k| !keys.contains(&k.as_str())))
@@ -217,7 +234,17 @@ fn validate(v: &Value, c: &Value) -> Reply<JobRequest> {
 	let j = &v["job"];
 	let call = &j["request"];
 	let op = call["operation"].as_str().ok_or_else(bad)?;
-	check_keys(v, &["operation_id", "job", "profile_id", "files"])?;
+	check_keys(
+		v,
+		&[
+			"operation_id",
+			"job",
+			"profile_id",
+			"files",
+			"profile_mode",
+			"credential_generation",
+		],
+	)?;
 	check_keys(
 		j,
 		&[
@@ -245,7 +272,11 @@ fn validate(v: &Value, c: &Value) -> Reply<JobRequest> {
 		|| (j.get("permission_wait_seconds").is_some()
 			&& (op != "prompt" || !matches!(req.job.permission_wait_seconds, Some(1..=3600))))
 		|| (op != "prompt" && !manifest(v, "files")?.is_empty())
-		|| v.get("files") == Some(&Value::Null)
+		|| ["files", "profile_mode", "credential_generation"]
+			.iter()
+			.any(|k| v.get(k) == Some(&Value::Null))
+		// Signing in changes the master credentials.
+		|| (op == "authenticate" && req.profile_mode == Some(ProfileMode::EphemeralSnapshot))
 	{
 		return Err(bad());
 	}
@@ -343,9 +374,12 @@ impl Controller {
 		let method = p.method.as_str();
 		if path.is_empty() {
 			if method == "GET" {
-				return Ok(Json(
-					json!({"protocol":"aidash-external-agent-jobs/1","verified":self.admitted(),"sign_in":true}),
-				)
+				return Ok(Json(json!({
+					"protocol": "aidash-external-agent-jobs/1",
+					"verified": self.admitted(),
+					"sign_in": true,
+					"capabilities": capabilities(),
+				}))
 				.into_response());
 			}
 			if method != "POST" {
@@ -559,6 +593,10 @@ impl Jobs {
 		if gateway.is_some() {
 			r["requires_gateway"] = json!(true)
 		}
+		if let Some(generation) = req.credential_generation {
+			r["credential_generation"] = json!(generation)
+		}
+		r["effective_profile_mode"] = json!(ProfileMode::MasterSerialized);
 		self.write(&r)?;
 		if let Some(g) = gateway {
 			self.state.gateways.lock().await.insert(id, g);

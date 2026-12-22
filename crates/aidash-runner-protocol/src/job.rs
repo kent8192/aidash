@@ -9,6 +9,40 @@ pub struct JobRequest {
 	pub job: Job,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub files: Option<Manifest>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub profile_mode: Option<ProfileMode>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub credential_generation: Option<u64>,
+}
+
+/// How a job mounts the person's profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileMode {
+	/// A private copy that is deleted with the job and never written back.
+	EphemeralSnapshot,
+	/// The master profile, one job at a time.
+	MasterSerialized,
+}
+
+/// How the Runner copies a profile for `ProfileMode::EphemeralSnapshot`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotStrategy {
+	#[default]
+	Serialized,
+	CsiClone,
+	SnapshotterPod,
+}
+
+/// What the job API of this Runner supports. Older Runners omit it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCapabilities {
+	pub profile_modes: Vec<ProfileMode>,
+	pub snapshot_strategy: SnapshotStrategy,
+	pub structured_failures: bool,
+	pub credential_generation: bool,
+	pub gateway_ephemeral_profile: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -42,6 +76,10 @@ pub struct JobResponse {
 	pub artifacts_error: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub permissions: Option<Vec<Permission>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub effective_profile_mode: Option<ProfileMode>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub credential_generation: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -197,6 +235,8 @@ pub struct JobHealth {
 	pub protocol: String,
 	pub verified: bool,
 	pub sign_in: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub capabilities: Option<JobCapabilities>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

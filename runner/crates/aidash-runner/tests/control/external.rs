@@ -167,3 +167,51 @@ async fn interactive_acp_permission_relay_delivers_answer_and_settles_completed(
 		&[r#"{"permission_answer":{"answer":"allow_once","id":"perm-1"}}"#]
 	);
 }
+
+#[tokio::test]
+async fn profile_modes_are_validated_and_reported() {
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&Cluster::default(), root.path()).await;
+	let health = server.call(JOBS, None).await;
+	assert_eq!(
+		health["capabilities"],
+		json!({
+			"profile_modes": ["master_serialized"],
+			"snapshot_strategy": "serialized",
+			"structured_failures": true,
+			"credential_generation": true,
+			"gateway_ephemeral_profile": false,
+		})
+	);
+
+	let valid = requests()[29]["body"].clone();
+	for (key, value) in [
+		("profile_mode", json!(null)),
+		("profile_mode", json!("shared")),
+		("credential_generation", json!(null)),
+		("credential_generation", json!(-1)),
+		("credential_generation", json!(true)),
+	] {
+		let mut invalid = valid.clone();
+		invalid[key] = value;
+		assert_eq!(
+			server.exchange(JOBS, Some(&invalid)).await.0,
+			400,
+			"{invalid}"
+		);
+	}
+	let mut sign_in = valid.clone();
+	sign_in["job"]["request"] = json!({"operation": "authenticate"});
+	sign_in["profile_mode"] = json!("ephemeral_snapshot");
+	assert_eq!(server.exchange(JOBS, Some(&sign_in)).await.0, 400);
+
+	let mut job = valid;
+	job["profile_mode"] = json!("ephemeral_snapshot");
+	job["credential_generation"] = json!(7);
+	let accepted = server.call(JOBS, Some(&job)).await;
+	assert_eq!(accepted["effective_profile_mode"], "master_serialized");
+	assert_eq!(accepted["credential_generation"], 7);
+	// The generation is part of the job's identity.
+	job["credential_generation"] = json!(8);
+	assert_eq!(server.exchange(JOBS, Some(&job)).await.0, 409);
+}
