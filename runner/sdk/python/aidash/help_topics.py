@@ -32,11 +32,11 @@ Python:
   aidash.data.records.get(collection, record_id, node=..., include_deleted=False)
   aidash.data.records.versions(collection, record_id, node=..., limit=..., offset=...)
   aidash.data.records.aggregate(collection, aggregates, node=..., filter=..., group_by=...)
-  aidash.data.records.insert(collection, data, node=..., evidence=...)
-  aidash.data.records.update(collection, record_id, expected_version, patch, node=..., evidence=...)
-  aidash.data.records.delete(collection, record_id, expected_version, node=..., evidence=...)
-  aidash.data.records.restore(collection, record_id, node=..., evidence=...)
-  aidash.data.records.batch(collection, operations, node=...)
+  aidash.data.records.insert(collection, data, node=..., evidence=..., idempotency_key=...)
+  aidash.data.records.update(collection, record_id, expected_version, patch, node=..., evidence=..., idempotency_key=...)
+  aidash.data.records.delete(collection, record_id, expected_version, node=..., evidence=..., idempotency_key=...)
+  aidash.data.records.restore(collection, record_id, node=..., evidence=..., idempotency_key=...)
+  aidash.data.records.batch(collection, operations, node=..., idempotency_key=...)
 
 CLI:
   aidash data records query --collection NAME --node NODE [--filter JSON] [--sort JSON] [--limit N] [--offset N]
@@ -49,6 +49,7 @@ CLI:
   aidash data records restore --collection NAME --id UUID --node NODE
   aidash data records batch --collection NAME --operations JSON --node NODE
 
+The App API does not act on the idempotency key of a Record write yet: look for the Record before you repeat an insert.
 Updates use RFC 7396 Merge Patch. Specify either --collection or --collection-id.
 """,
     "events": """aidash events — Send, schedule, and cancel events (#1656, #1657)
@@ -56,12 +57,12 @@ Updates use RFC 7396 Merge Patch. Specify either --collection or --collection-id
 Python:
   aidash.events.send(topic, payload, *, node=None, key=None, idempotency_key=None)
   aidash.events.send_later(topic, payload, *, delay_seconds=... | deliver_at=..., node=None, key=..., idempotency_key=None)
-  aidash.events.cancel(topic, key, *, node=None)
+  aidash.events.cancel(topic, key, *, node=None, idempotency_key=None)
 
 CLI:
   aidash events send --topic TOPIC --payload JSON [--node NODE] [--key KEY] [--idempotency-key KEY]
   aidash events send-later --topic TOPIC --payload JSON --key KEY (--delay-seconds N | --deliver-at RFC3339) [--node NODE] [--idempotency-key KEY]
-  aidash events cancel --topic TOPIC --key KEY [--node NODE]
+  aidash events cancel --topic TOPIC --key KEY [--node NODE] [--idempotency-key KEY]
 """,
     "tools": """aidash tools — Inspect and call pinned registered Script tools (#1657)
 

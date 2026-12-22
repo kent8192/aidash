@@ -541,6 +541,7 @@ class _MockAppApiServer:
                         "method": "POST",
                         "path": self.path,
                         "auth": self.headers.get("Authorization"),
+                        "idempotency_key": self.headers.get("Idempotency-Key"),
                         "body": body,
                     }
                 )
@@ -1063,11 +1064,12 @@ class ScriptSdkTest(unittest.TestCase):
                 3,
             )
             self.assertEqual(
-                aidash.data.records.insert("invoices", {"invoice_id": "INV-1"})["version"],
+                aidash.data.records.insert("invoices", {"invoice_id": "INV-1"}, idempotency_key="idem-ins")["version"],
                 1,
             )
+            self.assertEqual(self.api.requests[-1]["idempotency_key"], "idem-ins")
             self.assertEqual(
-                aidash.data.records.update("invoices", "rec-1", 1, {"status": "paid"})["version"],
+                aidash.data.records.update("invoices", "rec-1", 1, {"status": "paid"}, idempotency_key="idem-upd")["version"],
                 2,
             )
             self.assertEqual(aidash.data.records.delete("invoices", "rec-1", 2)["version"], 3)

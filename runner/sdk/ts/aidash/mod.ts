@@ -417,6 +417,7 @@ export const records = {
         data: recordData,
         evidence: options.evidence,
       },
+      options.idempotencyKey,
     );
     return res.insertRecord;
   },
@@ -461,6 +462,7 @@ export const records = {
         patch,
         evidence: options.evidence,
       },
+      options.idempotencyKey,
     );
     return res.updateRecord;
   },
@@ -501,6 +503,7 @@ export const records = {
         expectedVersion,
         evidence: options.evidence,
       },
+      options.idempotencyKey,
     );
     return res.deleteRecord;
   },
@@ -537,6 +540,7 @@ export const records = {
         id,
         evidence: options.evidence,
       },
+      options.idempotencyKey,
     );
     return res.restoreRecord;
   },
@@ -569,6 +573,7 @@ export const records = {
         ...collectionVars(collection, options),
         operations,
       },
+      options.idempotencyKey,
     );
     return res.batchWriteRecords;
   },
@@ -769,6 +774,7 @@ export const events = {
         topic,
         key,
       },
+      options.idempotencyKey,
     );
     return res.cancelEvent;
   },

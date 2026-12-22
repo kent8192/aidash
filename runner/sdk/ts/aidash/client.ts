@@ -699,11 +699,17 @@ export class AppClient {
     return resolved;
   }
 
-  #headers(extra?: Record<string, string>): Record<string, string> {
+  #headers(
+    extra?: Record<string, string>,
+    idempotencyKey?: string,
+  ): Record<string, string> {
     const headers: Record<string, string> = {};
     const token = this.token;
     if (token) {
       headers["Authorization"] = `Bearer ${token}`;
+    }
+    if (idempotencyKey) {
+      headers["Idempotency-Key"] = idempotencyKey;
     }
     if (extra) {
       Object.assign(headers, extra);
@@ -715,6 +721,7 @@ export class AppClient {
   async graphql<T = Record<string, unknown>>(
     query: string,
     variables?: Record<string, unknown>,
+    idempotencyKey?: string,
   ): Promise<T> {
     const payload: Record<string, unknown> = { query };
     if (variables !== undefined) {
@@ -731,10 +738,13 @@ export class AppClient {
     try {
       response = await fetch(url, {
         method: "POST",
-        headers: this.#headers({
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        }),
+        headers: this.#headers(
+          {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          idempotencyKey,
+        ),
         body: JSON.stringify(payload),
       });
     } catch (err) {

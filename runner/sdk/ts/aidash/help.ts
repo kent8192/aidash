@@ -28,19 +28,20 @@ Effects: records:read (query/get/versions/aggregate), records:write (insert/upda
   data.records.get(collection, id, { node, includeDeleted })
   data.records.versions(collection, recordId, { node, limit, offset })
   data.records.aggregate(collection, aggregates, { node, filter, groupBy })
-  data.records.insert(collection, data, { node, evidence })
-  data.records.update(collection, id, expectedVersion, patch, { node, evidence })
-  data.records.delete(collection, id, expectedVersion, { node, evidence })
-  data.records.restore(collection, id, { node, evidence })
-  data.records.batch(collection, operations, { node })
+  data.records.insert(collection, data, { node, evidence, idempotencyKey })
+  data.records.update(collection, id, expectedVersion, patch, { node, evidence, idempotencyKey })
+  data.records.delete(collection, id, expectedVersion, { node, evidence, idempotencyKey })
+  data.records.restore(collection, id, { node, evidence, idempotencyKey })
+  data.records.batch(collection, operations, { node, idempotencyKey })
 
+The App API does not act on the idempotency key of a Record write yet: look for the Record before you repeat an insert.
 Updates use RFC 7396 Merge Patch.
 `,
   events: `aidash.events — Send, schedule, and cancel events (#1656, #1657)
 
   events.send(topic, payload, { node?, key?, idempotencyKey? })
   events.sendLater(topic, payload, { key, delaySeconds | deliverAt, node?, idempotencyKey? })
-  events.cancel(topic, key, { node? })
+  events.cancel(topic, key, { node?, idempotencyKey? })
 `,
   tools: `aidash.tools — Inspect and call pinned registered Script tools (#1657)
 

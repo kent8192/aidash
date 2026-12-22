@@ -253,10 +253,13 @@ export interface RecordAggregateOptions extends CollectionTargetOptions {
 /** Options for Record mutations (`insert`, `update`, `delete`, `restore`). */
 export interface RecordWriteOptions extends CollectionTargetOptions {
   evidence?: EvidenceRef[];
+  idempotencyKey?: string;
 }
 
 /** Options for `data.records.batch`. */
-export interface RecordBatchOptions extends CollectionTargetOptions {}
+export interface RecordBatchOptions extends CollectionTargetOptions {
+  idempotencyKey?: string;
+}
 
 /** Options for read-only Aidash data queries (#1866). */
 export interface AidashDataQueryOptions {
@@ -310,6 +313,7 @@ export interface EventSendLaterOptions {
 /** Options for `events.cancel`. */
 export interface EventCancelOptions {
   node?: string;
+  idempotencyKey?: string;
 }
 
 /** Options for `tools.get`. */

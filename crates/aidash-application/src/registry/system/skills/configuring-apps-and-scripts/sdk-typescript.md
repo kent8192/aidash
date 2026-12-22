@@ -44,6 +44,8 @@ await notify(
 - `data.records.restore(collection, id, { node?, collectionId?, evidence?, idempotencyKey? }): Promise<RecordWriteResult>`
 - `data.records.batch(collection, operations, { node?, collectionId?, idempotencyKey? }): Promise<BatchOpOutcome[]>`
 
+The App API does not act on the `idempotencyKey` of a Record write or of `events.cancel` yet, so a repeated write is a second write. `update` and `delete` fail when `expectedVersion` is no longer current; look for the Record before you repeat an `insert`.
+
 Pass either `collection` or `collectionId`, never both. Explicit type literals in `SortSpec`, `GroupBySpec`, and `AggregateSpec` are `"TEXT" | "NUMBER" | "INTEGER" | "BOOLEAN" | "DATETIME"`.
 
 The 8 read-only Aidash data kinds sit beside `records` under `data`:
@@ -59,7 +61,7 @@ The 8 read-only Aidash data kinds sit beside `records` under `data`:
 
 - `events.send(topic, payload, { node?, key?, idempotencyKey? }): Promise<EventEmitResult>` — Calls GraphQL `emitEvent(node, topic, payload, key, idempotencyKey, deliverAt)` returning `{ eventId, delayed, deliverAt, receivers }`. `key` names what the event is about and may repeat; `idempotencyKey` makes a repeated call send nothing twice.
 - `events.sendLater(topic, payload, { key, delaySeconds? | deliverAt?, node?, idempotencyKey? }): Promise<EventEmitResult>` — Requires non-empty `key` and exactly one of `delaySeconds` or RFC 3339 `deliverAt`.
-- `events.cancel(topic, key, { node? }): Promise<EventCancelResult>` — Calls GraphQL `cancelEvent(node, topic, key)` returning `{ cancelled }`.
+- `events.cancel(topic, key, { node?, idempotencyKey? }): Promise<EventCancelResult>` — Calls GraphQL `cancelEvent(node, topic, key)` returning `{ cancelled }`.
 
 ## `tools`
 
