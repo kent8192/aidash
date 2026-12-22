@@ -838,6 +838,25 @@ async fn settle_attempt(
 	.map_err(Into::into)
 }
 
+/// The settlement of a Task that ends before anybody started it. It made nothing
+/// and called nothing.
+fn settle_unstarted(
+	task: &Task,
+	outcome: SettlementOutcome,
+	message: Option<Uuid>,
+) -> Result<TerminalTransition> {
+	TerminalTransition::from_settlement(SettlementRecord::new(
+		SettlementId::for_pre_start(task.id, task.revision + 1),
+		outcome,
+		Vec::new(),
+		Vec::new(),
+		Vec::new(),
+		message,
+		Utc::now(),
+	)?)
+	.map_err(Into::into)
+}
+
 /// End `task`, whose row the caller has locked, as `status`. `update` carries
 /// the caller's fences and other columns and raises the revision by one; the
 /// status is added here. `None` means a fence refused it and nothing was
@@ -850,7 +869,6 @@ pub(crate) async fn end_task_in(
 	ending: &Ending<'_>,
 	update: &mut UpdateStatement,
 ) -> Result<Option<Task>> {
-	let phase = run_phase(status)?;
 	let mut stored = match attempt.id {
 		Some(id) => by_attempt_in(&mut *tx, &attempt.tenant, id).await?,
 		None => None,
@@ -871,10 +889,23 @@ pub(crate) async fn end_task_in(
 	}
 	let (transition, fresh) = match stored {
 		Some(record) => (TerminalTransition::from_settlement(record)?, false),
-		None => (
-			settle_attempt(tx, &attempt, phase, task.revision + 1, ending).await?,
-			true,
-		),
+		None if status == TaskStatus::Abandoned => {
+			// No Run ends here, so only the caller can say why.
+			let outcome = ending
+				.decided
+				.filter(|_| attempt.subject == Subject::Unstarted)
+				.ok_or_else(|| {
+					Error::Invalid("Only a Task nobody started is settled as abandoned".into())
+				})?;
+			let ended = settle_unstarted(task, outcome.clone(), ending.message)?;
+			(ended, true)
+		}
+		None => {
+			let phase = run_phase(status)?;
+			let revision = task.revision + 1;
+			let ended = settle_attempt(tx, &attempt, phase, revision, ending).await?;
+			(ended, true)
+		}
 	};
 	let next = task_status(transition.next_state())?;
 	if next != status {
@@ -936,20 +967,13 @@ pub(crate) async fn abandon_in(
 		} else {
 			let reason = NonEmptyReason::parse(reason)
 				.or_else(|_| NonEmptyReason::parse(aidash_domain::unassigned::ABANDON_REASON))?;
-			Some(TerminalTransition::from_settlement(SettlementRecord::new(
-				SettlementId::for_pre_start(task.id, task.revision + 1),
-				SettlementOutcome::PreStartTermination {
-					end: PreStartTermination::Task {
-						task_id: task.id,
-						disposition: PreStartDisposition::Abandoned { reason },
-					},
+			let outcome = SettlementOutcome::PreStartTermination {
+				end: PreStartTermination::Task {
+					task_id: task.id,
+					disposition: PreStartDisposition::Abandoned { reason },
 				},
-				Vec::new(),
-				Vec::new(),
-				Vec::new(),
-				None,
-				Utc::now(),
-			)?)?)
+			};
+			Some(settle_unstarted(task, outcome, None)?)
 		};
 	let mut update = Query::update();
 	update

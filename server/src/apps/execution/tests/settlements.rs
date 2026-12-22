@@ -31,10 +31,10 @@ use aidash_domain::{
 	settlement::{
 		AttemptEvidence, AttemptId, BoundaryFailure, CancelReason, ConsumedInput,
 		ConsumptionSource, DeliverableId, DeliverableKind, ExternalEffectAcknowledgement,
-		FoldFailureCode, ForbiddenReason, NonEmptyReason, ProducedDeliverable, ProviderFailureCode,
-		QueueItemDisposition, ResumeDenied, RetryClass, RunDisposition, SettlementId,
-		SettlementOutcome, SettlementRecord, Sha256Digest, TerminalTransition,
-		UnrecordedCallRecord,
+		FoldFailureCode, ForbiddenReason, NonEmptyReason, PreStartDisposition, PreStartTermination,
+		ProducedDeliverable, ProviderFailureCode, QueueItemDisposition, ResumeDenied, RetryClass,
+		RunDisposition, SettlementId, SettlementOutcome, SettlementRecord, Sha256Digest,
+		TerminalTransition, UnrecordedCallRecord,
 	},
 };
 use chrono::{Duration, Utc};
@@ -664,6 +664,69 @@ async fn the_port_refuses_a_remote_run_and_a_queue_item(
 		&task,
 	)
 	.await;
+}
+
+/// A Task that nobody started has no Run whose phase could name its end. The
+/// port abandons it all the same, and once.
+#[rstest]
+#[tokio::test]
+async fn the_port_abandons_a_task_that_nobody_started(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store.create_thread(&acme, "alice", "Open").await.unwrap();
+	let task = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Later", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	assert_eq!(task.status, TaskStatus::Open);
+	let transition = TerminalTransition::from_settlement(
+		SettlementRecord::new(
+			SettlementId::for_pre_start(task.id, task.revision + 1),
+			SettlementOutcome::PreStartTermination {
+				end: PreStartTermination::Task {
+					task_id: task.id,
+					disposition: PreStartDisposition::Abandoned {
+						reason: NonEmptyReason::parse("Nobody needs it any more.").unwrap(),
+					},
+				},
+			},
+			vec![],
+			vec![],
+			vec![],
+			None,
+			Utc::now(),
+		)
+		.unwrap(),
+	)
+	.unwrap();
+	let fence = TerminalFence {
+		task_id: task.id,
+		task_revision: task.revision,
+		run_revision: None,
+	};
+	let repository = SettlementRepository {
+		store: store.clone(),
+	};
+	let settled = repository.settle(&acme, &transition, &fence).await.unwrap();
+	assert_eq!(settled.outcome(), transition.settlement().outcome());
+	let ended = store.task(&acme, task.id).await.unwrap();
+	assert_eq!(
+		(ended.status, ended.revision),
+		(TaskStatus::Abandoned, task.revision + 1)
+	);
+	// The same end sent again finds its record and writes nothing.
+	let replayed = repository.settle(&acme, &transition, &fence).await.unwrap();
+	assert_eq!(replayed, settled);
+	assert_eq!(
+		store.task(&acme, task.id).await.unwrap().revision,
+		ended.revision
+	);
 }
 
 /// A call that an earlier save closed is no longer open when the Run ends, and
