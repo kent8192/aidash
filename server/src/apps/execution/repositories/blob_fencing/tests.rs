@@ -757,8 +757,8 @@ async fn collection_fences_publication_until_its_marker_clears(
 	);
 	assert!(refused.retryable());
 	assert!(rig.reservations("acme").await.is_empty());
-	let legacy = rig.object_publish("acme", bytes).await.unwrap_err();
-	assert!(legacy.to_string().contains(DELETING), "{legacy}");
+	let object = rig.object_publish("acme", bytes).await.unwrap_err();
+	assert!(object.to_string().contains(DELETING), "{object}");
 
 	gate.release.notify_one();
 	assert!(timeout(WAIT, collector).await.unwrap().unwrap().unwrap());
@@ -770,7 +770,7 @@ async fn collection_fences_publication_until_its_marker_clears(
 	let again = rig.publish("acme", bytes).await;
 	assert_ne!(again, generation);
 	assert_eq!(rig.used("acme").await, size);
-	// The refused legacy writer's reservation retires after the marker.
+	// The refused object writer's reservation retires after the marker.
 	rig.object_reservations_settle("acme").await;
 }
 
