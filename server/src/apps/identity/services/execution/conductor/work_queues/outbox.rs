@@ -93,6 +93,7 @@ pub(super) fn collect_pending_recipients(exec: &ItemExecution, referenced: &mut 
 		}
 	}
 	referenced.extend(exec.files.keys().cloned());
+	referenced.extend(exec.carried_texts.keys().cloned());
 	for d in exec.deliveries.values() {
 		if !d.delivered() || d.waiting_for_evidence {
 			referenced.insert(d.recipient.clone());
@@ -105,6 +106,7 @@ pub(super) fn clear_progress_on_stop(prog: &mut super::ItemExecutionProgress) {
 	prog.pending_notices.clear();
 	prog.files.clear();
 	prog.delivered_files.clear();
+	prog.carried_texts.clear();
 	// Keep the history of actual deliveries and decisions. A stopped
 	// queue must never attempt to send an outstanding result again.
 	prog.deliveries.retain(|_, d| {

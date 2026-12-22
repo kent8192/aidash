@@ -1,5 +1,7 @@
 //! A busy recipient must roll back the entire queue notification, including earlier recipients.
-use super::{Message, RunInput, Store, notify_run_caused};
+use super::{
+	Message, RunInput, Store, migrate::deliver_carried_text, notify_run_caused, relay_run_text,
+};
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
@@ -212,6 +214,98 @@ async fn a_ready_receiver_takes_notices_and_member_results_while_its_row_is_held
 	assert!(inputs.iter().any(|input| input.idempotency_key == notice));
 	assert!(inputs.iter().any(|input| input.content == "Reviewed."));
 	check.commit().await.unwrap();
+}
+
+/// ADR 0221: a text one Run wrote reaches another as a message of its
+/// producer, whether the host relays a Topology Request to a Conductor under
+/// an older contract or a Migration carries a reply to a successor. Each text
+/// stays its own message, and an ended receiver gets none.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: DatabaseFixture) {
+	use aidash_domain::topology::work_queue::execution::CarriedText;
+	let db = database.await;
+	db.tenant("acme").await;
+	let store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://queue-lock").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Work Queue")
+		.await
+		.unwrap();
+	let conductor = receiver(&store, &scope, &thread, "conductor").await;
+	let participant = receiver(&store, &scope, &thread, "reader").await;
+	let successor = receiver(&store, &scope, &thread, "successor").await;
+	let ended = receiver(&store, &scope, &thread, "ended").await;
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	crate::database::native::query(&format!(
+		"UPDATE task_executions SET control = 'CANCELLED' WHERE id = '{ended}'"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	for to in [conductor, ended] {
+		relay_run_text(
+			&store,
+			&mut tx,
+			to,
+			"Topology Request: a wider review.",
+			format!("{TEAM_NOTICE_PREFIX}wq-topo-req:{to}"),
+			participant,
+			None,
+		)
+		.await
+		.unwrap();
+	}
+	let carried = |id: &str, producer, text: &str| CarriedText {
+		id: id.into(),
+		producer: Some(producer),
+		text: text.into(),
+	};
+	let texts = [
+		carried("asked:1", participant, "Which format?"),
+		carried("reply:1", conductor, "Use Markdown."),
+	];
+	// A retry leaves one message per text.
+	for text in texts.iter().chain(&texts) {
+		deliver_carried_text(&store, &mut tx, successor, text, None)
+			.await
+			.unwrap();
+	}
+	let mut producers = Vec::new();
+	for to in [conductor, successor, ended] {
+		for input in RunInput::for_run(&mut *tx, to).await.unwrap() {
+			let producer = crate::database::native::query_scalar::<Option<Uuid>>(
+				&Query::select()
+					.column("producer_run_id")
+					.from("authorization_publications")
+					.and_where(Expr::col("resource_kind").eq("message"))
+					.and_where(Expr::col("resource_id").eq(Expr::value(input.message_id.unwrap())))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut *tx)
+			.await
+			.unwrap();
+			producers.push((to, input.content, producer));
+		}
+	}
+	tx.rollback().await.unwrap();
+	assert_eq!(
+		producers,
+		[
+			(
+				conductor,
+				"Topology Request: a wider review.".to_owned(),
+				Some(participant)
+			),
+			(successor, "Which format?".to_owned(), Some(participant)),
+			(successor, "Use Markdown.".to_owned(), Some(conductor)),
+		]
+	);
 }
 
 #[rstest::rstest]

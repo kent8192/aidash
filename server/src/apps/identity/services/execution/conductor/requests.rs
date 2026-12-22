@@ -688,7 +688,7 @@ async fn commit_effects(
 	Ok(())
 }
 
-fn origin_run(request: &ConductorRequest) -> Option<Uuid> {
+pub(crate) fn origin_run(request: &ConductorRequest) -> Option<Uuid> {
 	match request.origin() {
 		RequestOrigin::TeamMember { run, .. } | RequestOrigin::WorkQueueParticipant { run, .. } => {
 			Some(*run)

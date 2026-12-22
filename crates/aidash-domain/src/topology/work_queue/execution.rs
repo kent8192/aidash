@@ -176,6 +176,19 @@ pub struct RoutedReply {
 	pub text: String,
 }
 
+/// A text another Run wrote that a Migration carries to a seat's successor.
+/// It stays apart from the host's own notice, so the successor receives it as
+/// a message of its producer and access is rechecked along it (ADR 0221).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedText {
+	/// Names the text within the item, so a retry never delivers it twice.
+	pub id: String,
+	/// The Run that wrote it; `None` for a text of the host.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub producer: Option<Uuid>,
+	pub text: String,
+}
+
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemExecution {
@@ -200,6 +213,10 @@ pub struct ItemExecution {
 	/// Run cannot read them, so it receives them again under its own key.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub delivered_files: BTreeMap<String, Vec<Exchange>>,
+	/// Texts a Migration owes each seat's successor Run, kept until that Run
+	/// is bound and may read them.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub carried_texts: BTreeMap<String, Vec<CarriedText>>,
 	pub phase: ItemPhase,
 	#[serde(default)]
 	pub work: Work,
@@ -363,6 +380,7 @@ impl ItemExecution {
 			links: BTreeMap::new(),
 			files: BTreeMap::new(),
 			delivered_files: BTreeMap::new(),
+			carried_texts: BTreeMap::new(),
 			entries,
 			phase: ItemPhase::Pending,
 			work: Default::default(),

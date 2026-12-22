@@ -3738,7 +3738,7 @@ async fn participate_inner(
 					sender: "system",
 					content: &answer,
 					key: Some(&post_key),
-					publisher: Publisher::System,
+					publisher: Publisher::SystemRelay(run.id),
 					cause: state.cause(),
 				},
 				aidash_domain::provenance::Audience::Thread(thread),

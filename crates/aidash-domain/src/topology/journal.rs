@@ -681,6 +681,8 @@ pub struct ItemExecutionProgress {
 	pub files: BTreeMap<String, Vec<execution::Exchange>>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub delivered_files: BTreeMap<String, Vec<execution::Exchange>>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub carried_texts: BTreeMap<String, Vec<execution::CarriedText>>,
 	#[serde(default)]
 	pub work: Work,
 	#[serde(default)]
@@ -734,6 +736,7 @@ impl ItemExecutionProgress {
 			links: exec.links.clone(),
 			files: exec.files.clone(),
 			delivered_files: exec.delivered_files.clone(),
+			carried_texts: exec.carried_texts.clone(),
 			work: exec.work.clone(),
 			held_outside: exec.held_outside.clone(),
 			initial_work: exec.initial_work.clone(),
@@ -767,6 +770,7 @@ impl ItemExecutionProgress {
 		exec.links.clone_from(&self.links);
 		exec.files.clone_from(&self.files);
 		exec.delivered_files.clone_from(&self.delivered_files);
+		exec.carried_texts.clone_from(&self.carried_texts);
 		exec.work.clone_from(&self.work);
 		exec.held_outside.clone_from(&self.held_outside);
 		exec.initial_work.clone_from(&self.initial_work);
@@ -1908,6 +1912,7 @@ impl State {
 					exec.last_error = Some(reason.to_owned());
 					exec.open_requests.clear();
 					exec.pending_notices.clear();
+					exec.carried_texts.clear();
 				}
 				for part in exec.participants.values_mut() {
 					if !part.status.is_terminal() {

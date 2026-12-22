@@ -528,6 +528,16 @@ async fn events(s: &Scenario, kind: &str) -> Vec<Value> {
 	.collect()
 }
 
+/// Every message whose recorded producer is `run`.
+async fn produced_by(s: &Scenario, run: Uuid) -> Vec<String> {
+	texts(
+		s,
+		"SELECT m.content FROM messages m JOIN authorization_publications p ON p.resource_kind = 'message' AND p.resource_id = m.id WHERE p.producer_run_id = $1",
+		run,
+	)
+	.await
+}
+
 /// Every message posted on the Card's own Thread.
 async fn card_messages(s: &Scenario) -> Vec<String> {
 	texts(
@@ -2107,6 +2117,15 @@ async fn work_queue_item_requests_continue_or_migrate_the_item(
 		)),
 		"{successor}"
 	);
+	// What the old Run had asked arrives as that Run's own text (ADR 0221),
+	// so the successor's access is rechecked along it.
+	let asked = format!("What you asked the Conductor in {}:", moved.id());
+	assert!(
+		produced_by(&s, old)
+			.await
+			.iter()
+			.any(|text| text.starts_with(&asked))
+	);
 	// The Ask the reader had open before the move reaches its successor.
 	drive(&s, "the carried Ask is answered", || async {
 		prompts(&shared, "reader/page-2")
@@ -2373,6 +2392,68 @@ async fn an_open_graph_view_request_blocks_a_planless_completion(
 			"The Conductor declined your Topology Request {id}:\nOne worker already covers the request."
 		)));
 	assert!(s.card().await["topology"].is_null());
+}
+
+/// 21. An item seat under a legacy Conductor keeps the plain Topology Request
+/// it always had. The Conductor reads it as the seat's own text.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_legacy_item_request_reaches_the_conductor_from_its_own_run(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::tool::conductor::READING_VERSION;
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&ocr_topology());
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"page-1","instruction":"Read page 1."}
+				]}),
+			),
+			say("The page is queued."),
+		],
+	);
+	script.seat(
+		"reader",
+		"page-1",
+		[
+			call(
+				"topology_request",
+				json!({"reason":"Page 1 needs a wider review."}),
+			),
+			call("pass", json!({"content":"Page 1 read."})),
+		],
+	);
+	let (s, _shared) = open(&fixture, script).await;
+	s.pin_conductor(READING_VERSION).await;
+	drive(
+		&s,
+		"the legacy item request reaches the Conductor",
+		|| async { requests_mentioning_reason(&s, "Page 1 needs a wider review.").await },
+	)
+	.await;
+	assert!(stored(&s).await.is_none(), "no ledger for a legacy Card");
+	let store = &s.runtime.store;
+	let mut seat = None;
+	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		if task.title == format!("{PAGES_QUEUE}/page-1/reader") {
+			seat = Some(run.id);
+		}
+	}
+	assert!(
+		produced_by(&s, seat.expect("the reader's item Run"))
+			.await
+			.iter()
+			.any(|text| text.starts_with("Topology Request from reader in Work Queue"))
+	);
 }
 
 /// 21. Bindings before Conductor Requests keep working beside the contract:

@@ -2397,6 +2397,16 @@ async fn deliver_pending_item_work_inner(
 				run_id,
 			)
 			.await?;
+			migrate::deliver_carried(
+				&f.store,
+				access.tx.native_mut(),
+				state,
+				queue_name,
+				item_id,
+				&recipient,
+				run_id,
+			)
+			.await?;
 			delivered_any = true;
 			continue;
 		}
@@ -2560,6 +2570,16 @@ async fn deliver_pending_item_work_inner(
 			&& assigned.is_empty()
 		{
 			files::flush(
+				&f.store,
+				access.tx.native_mut(),
+				state,
+				queue_name,
+				item_id,
+				&recipient,
+				run_id,
+			)
+			.await?;
+			migrate::deliver_carried(
 				&f.store,
 				access.tx.native_mut(),
 				state,
@@ -2866,6 +2886,7 @@ fn reset_attempt_progress(prog: &mut ItemExecutionProgress, corrected: bool) {
 	prog.readings.clear();
 	prog.participant_start.clear();
 	prog.deferred_notices.clear();
+	prog.carried_texts.clear();
 	prog.open_requests.clear();
 	if !corrected {
 		prog.pending_notices.clear();
@@ -2917,6 +2938,7 @@ fn reset_execution_for_capacity_return(exec: &mut ItemExecution) {
 fn cancel_progress_for_circuit_breaker(prog: &mut ItemExecutionProgress) {
 	prog.open_requests.clear();
 	prog.pending_notices.clear();
+	prog.carried_texts.clear();
 	prog.held_outside = Default::default();
 	prog.initial_work = None;
 	if !prog.history.iter().any(|e| e.operation == "cancel") {
@@ -3516,6 +3538,7 @@ pub(crate) async fn fail_item_in_tx(
 		queue_rt.update_progress(item_id, |prog| {
 			prog.open_requests.clear();
 			prog.pending_notices.clear();
+			prog.carried_texts.clear();
 			prog.held_outside = Default::default();
 			prog.initial_work = None;
 			if !prog.history.iter().any(|e| e.operation == "fail") {
@@ -3959,7 +3982,7 @@ async fn participate_in_item_inner(
 				.filter(|reason| !reason.trim().is_empty())
 				.ok_or_else(|| Error::Invalid("A non-empty message is required.".into()))?;
 			if let Some(conductor) = state.runtime.conductor {
-				notify_run_caused(
+				relay_run_text(
 					&f.store,
 					access.tx.native_mut(),
 					conductor,
@@ -3970,6 +3993,7 @@ async fn participate_in_item_inner(
 						"{}wq-topo-req:{key}",
 						aidash_domain::run_input::TEAM_NOTICE_PREFIX
 					),
+					run.id,
 					state.cause(),
 				)
 				.await?;
@@ -7167,6 +7191,33 @@ async fn notify_run_caused(
 	)
 	.await?;
 	Ok(())
+}
+
+/// [`notify_run_caused`] for a text that `producer` wrote. The receiver's
+/// access is rechecked along that Run (ADR 0221).
+async fn relay_run_text(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	run_id: Uuid,
+	content: &str,
+	key: String,
+	producer: Uuid,
+	cause: Option<(i64, &str, Uuid)>,
+) -> Result<()> {
+	let receiver = RunInput::inbox_receiver(&mut **tx, run_id).await?;
+	if crate::apps::execution::services::input_ledger::closing(&receiver) {
+		return Ok(());
+	}
+	deliver_notice_in(
+		store,
+		&mut **tx,
+		run_id,
+		content,
+		key,
+		Some(producer),
+		cause,
+	)
+	.await
 }
 
 /// The Thread where a system notice for `run` must live so the Run can read

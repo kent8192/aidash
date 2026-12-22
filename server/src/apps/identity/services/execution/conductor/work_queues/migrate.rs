@@ -12,7 +12,7 @@ use crate::apps::identity::services::execution::conductor::requests::{self, Card
 use aidash_domain::{
 	RunControl, RunState, WaitingState,
 	conductor_request::{ConductorRequestLedger, ItemScope, LedgerCommand},
-	topology::journal::AttemptRecord,
+	topology::{journal::AttemptRecord, work_queue::execution::CarriedText},
 };
 
 /// What one seat that carries the item on takes with it.
@@ -20,8 +20,9 @@ use aidash_domain::{
 struct CarriedSeat {
 	/// Its open requests, which the Migration itself answers.
 	asked: Vec<String>,
-	/// Decided replies its old Run never read.
-	replies: Vec<String>,
+	/// What it asked and the replies its old Run never read, each from the
+	/// Run that wrote it.
+	texts: Vec<CarriedText>,
 }
 
 /// What a Migration moves and why.
@@ -222,6 +223,11 @@ pub(crate) async fn migrate_item(
 			messages: successor_notice(revision, migration, successor_attempt, carried),
 		})
 		.collect();
+	let texts: Vec<(String, Vec<CarriedText>)> = seats
+		.into_iter()
+		.filter(|(_, carried)| !carried.texts.is_empty())
+		.map(|(seat, carried)| (seat, carried.texts))
+		.collect();
 	{
 		let queue = state
 			.runtime
@@ -235,6 +241,9 @@ pub(crate) async fn migrate_item(
 				prog.evidence_requirements = evidence;
 				prog.playbook_instructions = instructions;
 				prog.pending_notices.extend(notices);
+				for (seat, texts) in texts {
+					prog.carried_texts.entry(seat).or_default().extend(texts);
+				}
 				// The successor Runs never saw the files the old ones received.
 				requeue_delivered_files(prog);
 				push_progress_event(
@@ -350,13 +359,21 @@ fn carried_seats(
 			continue;
 		};
 		let carried = seats.entry(seat.participant).or_default();
-		if request.is_open() {
-			carried
-				.asked
-				.push(format!("{} ({})", request.id(), request.text()));
+		let id = request.id();
+		carried.texts.push(if request.is_open() {
+			carried.asked.push(id.to_string());
+			CarriedText {
+				id: format!("asked:{id}"),
+				producer: requests::origin_run(request),
+				text: format!("What you asked the Conductor in {id}:\n{}", request.text()),
+			}
 		} else {
-			carried.replies.push(requests::reply_notice(request));
-		}
+			CarriedText {
+				id: format!("reply:{id}"),
+				producer: request.decided_by(),
+				text: requests::reply_notice(request),
+			}
+		});
 	}
 	seats
 }
@@ -417,8 +434,63 @@ fn successor_notice(
 			carried.asked.join("; ")
 		));
 	}
-	messages.extend(carried.replies.iter().cloned());
 	messages
+}
+
+/// Hand the seat's bound Run the texts a Migration carried to it, each as a
+/// message of the Run that wrote it.
+pub(super) async fn deliver_carried(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	queue: &str,
+	item: &str,
+	recipient: &str,
+	run: Uuid,
+) -> Result<()> {
+	let Some(texts) = state
+		.runtime
+		.queues
+		.get_mut(queue)
+		.filter(|queue| {
+			queue
+				.executions
+				.get(item)
+				.is_some_and(|exec| exec.carried_texts.contains_key(recipient))
+		})
+		.and_then(|queue| queue.update_progress(item, |prog| prog.carried_texts.remove(recipient)))
+		.flatten()
+	else {
+		return Ok(());
+	};
+	for carried in &texts {
+		deliver_carried_text(store, tx, run, carried, state.cause()).await?;
+	}
+	Ok(())
+}
+
+pub(super) async fn deliver_carried_text(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	run: Uuid,
+	carried: &CarriedText,
+	cause: Option<(i64, &str, Uuid)>,
+) -> Result<()> {
+	let key = format!(
+		"{}item-carried:{}:{run}",
+		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+		carried.id
+	);
+	deliver_notice_in(
+		store,
+		&mut **tx,
+		run,
+		&carried.text,
+		key,
+		carried.producer,
+		cause,
+	)
+	.await
 }
 
 #[cfg(test)]
@@ -490,11 +562,15 @@ mod tests {
 		);
 		let answered = question(&mut ledger, "reader", 1);
 		let open = question(&mut ledger, "writer", 2);
-		ledger
-			.apply(LedgerCommand::Reply {
-				request: answered,
-				reply: Reply::Answer("Use Markdown.".into()),
-			})
+		let conductor = Uuid::from_u128(0xc0);
+		let (ledger, _) = ledger
+			.decide_as(
+				LedgerCommand::Reply {
+					request: answered,
+					reply: Reply::Answer("Use Markdown.".into()),
+				},
+				Some(conductor),
+			)
 			.unwrap();
 		let mut exec = ItemExecution::new("page-1", 1, BTreeSet::from(["reader".to_owned()]));
 		for (name, status) in [
@@ -519,10 +595,26 @@ mod tests {
 		let seats = carried_seats(&ledger, SUBNODE, &scope(), &exec);
 		assert_eq!(seats.keys().collect::<Vec<_>>(), ["reader", "writer"]);
 		assert!(seats["reader"].asked.is_empty());
-		assert!(seats["reader"].replies[0].contains("Use Markdown."));
-		assert!(seats["writer"].asked[0].contains(&open.to_string()));
-		let notice = successor_notice(2, "m1", 2, &seats["reader"]);
-		assert!(notice.iter().any(|text| text.contains("Use Markdown.")));
+		assert_eq!(seats["writer"].asked, [open.to_string()]);
+		// Each text keeps the Run that wrote it, and the host's own notice
+		// quotes neither.
+		let [reply] = seats["reader"].texts.as_slice() else {
+			panic!("{:?}", seats["reader"]);
+		};
+		assert_eq!(reply.producer, Some(conductor));
+		assert!(reply.text.contains("Use Markdown."));
+		let [asked] = seats["writer"].texts.as_slice() else {
+			panic!("{:?}", seats["writer"]);
+		};
+		assert_eq!(asked.producer, Some(Uuid::from_u128(0x9a + 2)));
+		assert!(asked.text.contains("writer asks for the format."));
+		for (seat, quoted) in [
+			("reader", "Use Markdown."),
+			("writer", "asks for the format"),
+		] {
+			let notice = successor_notice(2, "m1", 2, &seats[seat]);
+			assert!(!notice.iter().any(|text| text.contains(quoted)));
+		}
 	}
 
 	#[test]
