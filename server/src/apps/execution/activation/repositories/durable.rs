@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 
 use uuid::Uuid;
 
+/// Activation bookkeeping reaches the Runs of every Tenant.
+const CLAIM: TenancyScope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+
 fn a(name: &str) -> Alias {
 	Alias::new(name)
 }
@@ -117,6 +120,7 @@ pub(super) async fn record_claim(
 }
 
 pub(super) async fn quarantine(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	payload: &[u8],
 	reason: &'static str,
@@ -135,17 +139,20 @@ pub(super) async fn quarantine(
 		)
 		.on_conflict(OnConflict::column(a("digest")).do_nothing().to_owned())
 		.build(PostgresQueryBuilder);
-	{
-		let mut tx = claim(store).await?;
-		let result = tx.execute(&sql, convert_values(values)).await?;
-		tx.commit().await?;
-		result
-	};
+	store
+		.pool
+		.scoped_with(outside, &CLAIM, async |tx| {
+			Ok(tx.execute(&sql, convert_values(values)).await?)
+		})
+		.await?;
 	metrics::counter!("aidash_activation_quarantined_total", "reason" => reason).increment(1);
 	Ok(())
 }
 
-pub(super) async fn reconcile(store: &Store) -> Result<u64> {
+pub(super) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<u64> {
 	let existing = Query::select()
 		.expr(Expr::value(1_i64))
 		.from_as(a("run_activations"), a("a"))
@@ -171,13 +178,11 @@ pub(super) async fn reconcile(store: &Store) -> Result<u64> {
 		.columns([a("run_id"), a("run_revision"), a("reason"), a("tenant")])
 		.from_subquery(select)
 		.build(PostgresQueryBuilder);
-	Ok({
-		let mut tx = sweep::bounded(claim(store)).await?;
-		let result = tx.execute(&sql, convert_values(values)).await?;
-		tx.commit().await?;
-		result
-	}
-	.rows_affected)
+	let inserted = sweep::bounded(store.pool.scoped_with(outside, &CLAIM, async |tx| {
+		Ok(tx.execute(&sql, convert_values(values)).await?)
+	}))
+	.await?;
+	Ok(inserted.rows_affected)
 }
 
 /// Due rows that are neither claimed nor held by another publisher.
@@ -221,7 +226,7 @@ fn row_run() -> reinhardt::query::SelectStatement {
 /// publishing one: the Run is gone, has ended, or a later row carries a newer
 /// transition. `task_executions` is read, never locked, so the Run-then-obligation
 /// lock order of `claim()` cannot deadlock with this statement (#1203).
-async fn settle_due(store: &Store) -> Result<()> {
+async fn settle_due(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {
 	let terminal = {
 		let mut query = row_run();
 		query.and_where(Expr::col((a("r"), a("phase"))).is_in([
@@ -274,12 +279,13 @@ async fn settle_due(store: &Store) -> Result<()> {
 		.value_expr(a("disposition"), disposition)
 		.and_where(Expr::col("generation").in_subquery(candidates))
 		.build(PostgresQueryBuilder);
-	let mut tx = claim(store).await?;
-	let settled = tx
-		.execute(&sql, convert_values(values))
+	let settled = store
+		.pool
+		.scoped_with(outside, &CLAIM, async |tx| {
+			Ok(tx.execute(&sql, convert_values(values)).await?)
+		})
 		.await?
 		.rows_affected;
-	tx.commit().await?;
 	if settled > 0 {
 		metrics::counter!("aidash_activation_settled_before_publish_total").increment(settled);
 	}
@@ -287,6 +293,7 @@ async fn settle_due(store: &Store) -> Result<()> {
 }
 
 pub(super) async fn publish_batch(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	token: Uuid,
 	position: Option<StreamPosition>,
@@ -340,13 +347,13 @@ pub(super) async fn publish_batch(
 		.value_expr(a("published_stream"), no_time())
 		.and_where(Expr::col("generation").in_subquery(claimed))
 		.build(PostgresQueryBuilder);
-	{
-		let mut tx = claim(store).await?;
-		let result = tx.execute(&sql, convert_values(values)).await?;
-		tx.commit().await?;
-		result
-	};
-	settle_due(store).await?;
+	store
+		.pool
+		.scoped_with(outside, &CLAIM, async |tx| {
+			Ok(tx.execute(&sql, convert_values(values)).await?)
+		})
+		.await?;
+	settle_due(outside, store).await?;
 	// A due row gets a message only while it has none in the stream: it was never
 	// published in its current epoch, or the stream no longer holds its message.
 	let mut needs_message = Condition::any().add(
@@ -418,20 +425,21 @@ pub(super) async fn publish_batch(
 		.and_where(Expr::col("generation").in_subquery(candidates))
 		.returning_all()
 		.build(PostgresQueryBuilder);
-	{
-		let mut tx = claim(store).await?;
-		let result = tx.fetch_all(&sql, convert_values(values)).await?;
-		tx.commit().await?;
-		result
-	}
-	.into_iter()
-	.map(|row| obligation(QueryRow::from_backend_row(row).data))
-	.collect()
+	store
+		.pool
+		.scoped_with(outside, &CLAIM, async |tx| {
+			Ok(tx.fetch_all(&sql, convert_values(values)).await?)
+		})
+		.await?
+		.into_iter()
+		.map(|row| obligation(QueryRow::from_backend_row(row).data))
+		.collect()
 }
 
 /// Records the row's live message. The row stays out of publication until it is
 /// claimed, deferred, or its message is gone from the stream (#1203).
 pub(super) async fn published(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	row: &Obligation,
 	token: Uuid,
@@ -458,12 +466,12 @@ pub(super) async fn published(
 		.and_where(Expr::col("publication_epoch").eq(Expr::value(row.publication_epoch)))
 		.and_where(Expr::col("publish_token").eq(Expr::value(token)))
 		.build(PostgresQueryBuilder);
-	{
-		let mut tx = claim(store).await?;
-		let result = tx.execute(&sql, convert_values(values)).await?;
-		tx.commit().await?;
-		result
-	};
+	store
+		.pool
+		.scoped_with(outside, &CLAIM, async |tx| {
+			Ok(tx.execute(&sql, convert_values(values)).await?)
+		})
+		.await?;
 	Ok(())
 }
 
@@ -476,12 +484,11 @@ pub(super) async fn recover(
 	// Never reserve a DB connection while queuing for the shared cursor.
 	let mut cursor = store.recovery_cursors.execution.lock().await;
 	let token = Uuid::new_v4();
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
 	// The recovery cursor advances before a candidate's effects. On a
 	// secondary wait roll the entire attempt back and retain that cursor,
 	// so the next scan reaches unrelated work before wrapping around.
 	let result: Result<Option<(Run, Uuid)>> =
-		sweep::bounded(store.pool.scoped_with(outside, &scope, async |tx| {
+		sweep::bounded(store.pool.scoped_with(outside, &CLAIM, async |tx| {
 			let Some(run) = Store::lease_run_in(
 				tx.as_mut(),
 				token,
@@ -513,7 +520,10 @@ pub(super) async fn recover(
 	Ok(Some((run, token)))
 }
 
-pub(super) async fn observe(store: &Store) -> Result<()> {
+pub(super) async fn observe(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
 	let (sql, values) = Query::select()
 		.expr_as(
 			Func::count(Expr::col(reinhardt::query::ColumnRef::Asterisk).into()),
@@ -536,12 +546,12 @@ pub(super) async fn observe(store: &Store) -> Result<()> {
 		.and_where(Expr::col("state").ne(Expr::value("settled")))
 		.and_where(Expr::col("due_at").lte(Expr::current_timestamp()))
 		.build(PostgresQueryBuilder);
-	let row = {
-		let mut tx = claim(store).await?;
-		let result = tx.fetch_one(&sql, convert_values(values)).await?;
-		tx.commit().await?;
-		result
-	};
+	let row = store
+		.pool
+		.scoped_with(outside, &CLAIM, async |tx| {
+			Ok(tx.fetch_one(&sql, convert_values(values)).await?)
+		})
+		.await?;
 	let pending: i64 = row.get("pending").map_err(FrameworkError::from)?;
 	let age: f64 = row.get("age").map_err(FrameworkError::from)?;
 	metrics::gauge!("aidash_activation_due_obligations").set(pending as f64);

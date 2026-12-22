@@ -46,6 +46,20 @@ async fn spawn_isolated_uses_a_distinct_root_and_blocks_exception_inheritance() 
 		assert_ne!(output.value, parent_task);
 		assert!(!output.visibility_stale);
 		assert_eq!(output.refusal_note, None);
+
+		// Work that takes no token opens the one root of its task itself.
+		let plain = OutsideTx::with_owner(OutsideTx::with_root(check, async move |outside| {
+			let own_root = || async move {
+				OutsideTx::with_root(check, async |child| child.exclusive(async || 1).await).await
+			};
+			let first = spawn_isolated(outside, own_root()).join().await.value;
+			let mut group = TaskGroup::new();
+			group.spawn(outside, own_root());
+			let grouped = group.join_all_ordered().await.remove(0).value;
+			first + grouped
+		}))
+		.await;
+		assert_eq!(plain, 2);
 	})
 	.await
 	.unwrap();

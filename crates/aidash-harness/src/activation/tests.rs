@@ -114,14 +114,20 @@ impl ActivationRepository for Repository {
 			.take()
 			.map(|run| (run, Uuid::new_v4())))
 	}
-	async fn reconcile(&self) -> Result<u64> {
+	async fn reconcile(&self, _: &mut aidash_application::OutsideTx) -> Result<u64> {
 		Ok(0)
 	}
-	async fn publish_batch(&self, _: Uuid, _: Option<StreamPosition>) -> Result<Vec<Obligation>> {
+	async fn publish_batch(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: Uuid,
+		_: Option<StreamPosition>,
+	) -> Result<Vec<Obligation>> {
 		Err(unexpected())
 	}
 	async fn published(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		_: &Obligation,
 		_: Uuid,
 		_: u64,
@@ -129,10 +135,16 @@ impl ActivationRepository for Repository {
 	) -> Result<()> {
 		Err(unexpected())
 	}
-	async fn quarantine(&self, _: &[u8], _: QuarantineReason, _: Option<u64>) -> Result<()> {
+	async fn quarantine(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &[u8],
+		_: QuarantineReason,
+		_: Option<u64>,
+	) -> Result<()> {
 		Err(unexpected())
 	}
-	async fn observe(&self) -> Result<()> {
+	async fn observe(&self, _: &mut aidash_application::OutsideTx) -> Result<()> {
 		Ok(())
 	}
 }

@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 pub(crate) struct NativeMaintenance {
 	pub federation: Federation,
+	pub provisioning: super::super::provisioning::NativeProvisioning,
 }
 impl ForeignGenerationVisibility for VisibilityEpoch {}
 /// Foreign generation maintenance reconciles intents and requests of every
@@ -168,11 +169,7 @@ impl ForeignGenerationMaintenance for NativeMaintenance {
 				+ 'o,
 		>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>> {
-		Box::pin(async move {
-			crate::bootstrap::generation_provisioning_repository(&self.federation)
-				.with_terminal(outside, job, work)
-				.await
-		})
+		self.provisioning.with_terminal(outside, job, work)
 	}
 	fn warn_cancel(&self, id: Uuid, error: &aidash_application::Error, retry: bool) {
 		if retry {

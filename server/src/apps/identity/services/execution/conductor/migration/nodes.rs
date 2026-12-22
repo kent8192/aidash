@@ -786,10 +786,7 @@ pub(crate) async fn handle_reread(
 	.await
 }
 
-/// [`handle_reread`] under a caller-owned [`aidash_application::OutsideTx`] root
-/// (used by HTTP handlers via [`handle_reread`] and by isolated in-process peer
-/// dispatch in `federation::remote::services::local`).
-pub(crate) async fn handle_reread_with(
+async fn handle_reread_with(
 	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
@@ -2581,7 +2578,7 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		// Exercises reconcile (OutsideTx root) -> reread_from_coordinator -> Wire::local
-		// -> local::call -> local::dispatch -> try_isolated_root -> handle_reread_with.
+		// -> local::call -> try_isolated_task -> local::dispatch -> handle_reread.
 		reconcile(&fed, &scope).await.unwrap();
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();

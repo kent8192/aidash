@@ -348,6 +348,9 @@ async fn lease_page(
 pub enum Handoff {
 	Claimed(Box<Run>, Uuid),
 	Recorded,
+	/// Judged now and put off to a later time. [`claim`] counts it once it is
+	/// committed and answers `Recorded`.
+	Deferred,
 	Invalid,
 }
 
@@ -356,8 +359,25 @@ pub async fn claim(
 	repository: &dyn ActivationRepository,
 	envelope: &Envelope,
 ) -> Result<Handoff> {
-	repository.claim_envelope(outside, envelope).await
+	let handoff = repository.claim_envelope(outside, envelope).await?;
+	// The transaction is committed by now, so these report what the database holds.
+	match &handoff {
+		Handoff::Claimed(run, _) => {
+			metrics::counter!("aidash_activation_claims_total", "source" => "notification")
+				.increment(1);
+			tracing::info!(run_id=%run.id, activation_id=%envelope.activation_id, generation=envelope.generation, revision=run.revision, worker_pid=std::process::id(), "activation lease committed");
+		}
+		Handoff::Deferred => {
+			metrics::counter!("aidash_activation_deferred_total").increment(1);
+			return Ok(Handoff::Recorded);
+		}
+		Handoff::Recorded | Handoff::Invalid => {}
+	}
+	Ok(handoff)
 }
+
+/// Judge one delivery inside the caller's transaction. Report nothing here: the
+/// transaction can still fail to commit (ADR 0220).
 
 pub async fn claim_with_scope(
 	scope: &mut dyn ClaimScope,
@@ -399,9 +419,6 @@ pub async fn claim_with_scope(
 		scope
 			.record_claim(row.id, &claimed, token, lease_seconds)
 			.await?;
-		metrics::counter!("aidash_activation_claims_total", "source" => "notification")
-			.increment(1);
-		tracing::info!(run_id=%claimed.id, activation_id=%row.id, generation=row.generation, revision=claimed.revision, worker_pid=std::process::id(), "activation lease committed");
 		return Ok(Handoff::Claimed(Box::new(claimed), token));
 	}
 	let now = scope.now().await?;
@@ -430,8 +447,7 @@ pub async fn claim_with_scope(
 	}
 	let due = due(scope, &refreshed, now, node_id).await?;
 	scope.defer(row.id, due).await?;
-	metrics::counter!("aidash_activation_deferred_total").increment(1);
-	Ok(Handoff::Recorded)
+	Ok(Handoff::Deferred)
 }
 
 pub enum Publication {
@@ -450,7 +466,7 @@ pub async fn publish(
 	}
 	let visibility = repository.visibility().await?;
 	let token = Uuid::new_v4();
-	let rows = repository.publish_batch(token, position).await?;
+	let rows = repository.publish_batch(outside, token, position).await?;
 	// Record broker acknowledgements outside the Visibility Epoch.
 	drop(visibility);
 	let mut count = 0;
@@ -464,20 +480,24 @@ pub async fn publish(
 		let repository = Arc::clone(&repository);
 		let transport = Arc::clone(&transport);
 		let semaphore = Arc::clone(&semaphore);
-		group.spawn(outside, async move {
-			let _permit = semaphore
-				.acquire_owned()
-				.await
-				.expect("publication semaphore remains open");
-			let Publish::Stored { sequence } = transport
-				.publish(&row.envelope(repository.node_id()), row.publication_epoch)
-				.await?
-			else {
-				return Result::Ok(false);
-			};
-			repository.published(&row, token, sequence, stream).await?;
-			metrics::counter!("aidash_activation_published_total").increment(1);
-			Result::Ok(true)
+		group.spawn_root(outside, move |child| {
+			Box::pin(async move {
+				let _permit = semaphore
+					.acquire_owned()
+					.await
+					.expect("publication semaphore remains open");
+				let Publish::Stored { sequence } = transport
+					.publish(&row.envelope(repository.node_id()), row.publication_epoch)
+					.await?
+				else {
+					return Result::Ok(false);
+				};
+				repository
+					.published(child, &row, token, sequence, stream)
+					.await?;
+				metrics::counter!("aidash_activation_published_total").increment(1);
+				Result::Ok(true)
+			})
 		});
 	}
 	let mut backpressured = false;
@@ -518,7 +538,7 @@ pub async fn receive(
 	let envelope = match Envelope::decode(message.payload(), repository.node_id()) {
 		Ok(envelope) => envelope,
 		Err(reason) => {
-			quarantine(repository, message, reason).await?;
+			quarantine(outside, repository, message, reason).await?;
 			return Ok(DeliveryHandoff {
 				claimed: None,
 				progressed: false,
@@ -540,7 +560,13 @@ pub async fn receive(
 		}
 	};
 	if matches!(handoff, Handoff::Invalid) {
-		quarantine(repository, message, QuarantineReason::InvalidReference).await?;
+		quarantine(
+			outside,
+			repository,
+			message,
+			QuarantineReason::InvalidReference,
+		)
+		.await?;
 		return Ok(DeliveryHandoff {
 			claimed: None,
 			progressed: false,
@@ -563,12 +589,13 @@ pub async fn receive(
 }
 
 async fn quarantine(
+	outside: &mut OutsideTx,
 	repository: &dyn ActivationRepository,
 	message: &dyn ActivationDelivery,
 	reason: QuarantineReason,
 ) -> Result<()> {
 	repository
-		.quarantine(message.payload(), reason, message.sequence())
+		.quarantine(outside, message.payload(), reason, message.sequence())
 		.await?;
 	message.discard().await
 }

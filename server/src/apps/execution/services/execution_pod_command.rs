@@ -155,9 +155,9 @@ async fn try_place(
 	use crate::apps::execution::repositories::task_pods;
 	use reinhardt::db::orm::Model;
 	let mut settings = pod_settings(&space, &tenant, policy, image)?;
-	task_pods::cluster::largest_free_bytes(store).await;
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
+			task_pods::cluster::largest_free_bytes(outside, store).await;
 			let effective = store
 				.control_pool
 				.scoped_with(outside, &scope, async |tx| {
@@ -332,6 +332,7 @@ async fn ensure_output(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::database::{run_owner, run_root};
 	use aidash_integrations::runner::RunnerHttp;
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 	use serde_json::{Value, json};
@@ -463,19 +464,21 @@ mod tests {
 			docker_enabled: false,
 			tenant_id: Some("acme".into()),
 		};
-		let output = ensure_output(&runner, &settings).await.unwrap();
+		let (output, error, unknown) = run_owner(run_root(async |outside| {
+			(
+				ensure_output(outside, &runner, &settings).await,
+				ensure_output(outside, &runner, &settings).await,
+				ensure_output(outside, &runner, &settings).await,
+			)
+		}))
+		.await;
+		let output = output.unwrap();
 		assert_eq!(output, "Execution Pod: ready");
 		assert!(!output.contains("secret-canary"));
-		let error = ensure_output(&runner, &settings)
-			.await
-			.unwrap_err()
-			.to_string();
+		let error = error.unwrap_err().to_string();
 		assert!(!error.contains("secret-canary"));
 		assert!(error.contains("invalid_request"));
-		let unknown = ensure_output(&runner, &settings)
-			.await
-			.unwrap_err()
-			.to_string();
+		let unknown = unknown.unwrap_err().to_string();
 		assert!(!unknown.contains("secret-canary"));
 		assert_eq!(calls.load(Ordering::SeqCst), 3);
 	}

@@ -16,6 +16,10 @@
 //! because a shared request of the peer's own would queue behind a writer that
 //! waits for the lock its caller holds. So nothing here may wait for work that
 //! this request's own caller is holding up.
+//!
+//! Like a request off the wire, this one runs on its own task: the caller's task
+//! already holds its one `OutsideTx` root, and maybe its one transaction, and
+//! the peer opens its own (ADR 0234).
 use crate::{
 	Error, Result,
 	apps::federation::transactions::{
@@ -147,6 +151,28 @@ macro_rules! id {
 /// Answer `method path` at the Node `route.target` for the sender `route`
 /// names. A refusal is the same status the wire would answer.
 pub(crate) async fn call(
+	f: &Federation,
+	route: &Route,
+	method: &str,
+	path: &str,
+	body: Option<&Value>,
+) -> Result<Outcome> {
+	let scope = crate::apps::execution::repositories::worker::CapturedTaskScope::capture();
+	let caller_holds = crate::database::native::distribution::caller_holds();
+	let (f, route, body) = (f.clone(), route.clone(), body.cloned());
+	let (method, path) = (method.to_owned(), path.to_owned());
+	let answer: Pin<Box<dyn Future<Output = Result<Outcome>> + Send>> =
+		Box::pin(async move { answer(&f, &route, &method, &path, body.as_ref()).await });
+	let answered = crate::database::provider_io::try_isolated_task_scoped(scope.scope(
+		crate::database::native::distribution::serving_on_own_task(caller_holds, answer),
+	))
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	answered.apply_refusal_note();
+	answered.value
+}
+
+async fn answer(
 	f: &Federation,
 	route: &Route,
 	method: &str,
@@ -292,25 +318,14 @@ async fn dispatch(
 				body,
 				aidash_domain::topology::migration::nodes::RereadRequest
 			);
-			// Isolate from caller's OutsideTx root (for example reconciliation running
-			// reread_from_coordinator -> Wire::local on the same task) while inheriting
-			// any active DrainSupervisor.
-			let result = match crate::database::provider_io::try_isolated_root(move |outside| {
-				Box::pin(
-					crate::apps::identity::services::execution::conductor::migration::nodes::handle_reread_with(
-						outside,
-						f,
-						admitted,
-						input,
-					),
-				)
-			})
-			.await
-			{
-				Ok(result) => result,
-				Err(error) => Err(Error::Conflict(error.to_string())),
-			};
-			respond(result)
+			respond(
+				boxed(|| {
+					crate::apps::identity::services::execution::conductor::migration::nodes::handle_reread(
+						f, admitted, input,
+					)
+				})
+				.await,
+			)
 		}
 		("POST", ["scoped", "previews", "tickets"]) => {
 			let input = input!(body, aidash_domain::federation::preview::TicketRequest);

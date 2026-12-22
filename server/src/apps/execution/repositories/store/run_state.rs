@@ -192,14 +192,15 @@ impl Store {
 						},
 					))
 					.await;
-					claimed.map(|value| (cursor, value))
+					(cursor, claimed)
 				})
 			})
 			.await
 			.map_err(|_| Error::Conflict("node is draining".into()))?
-			.value?;
+			.value;
+		// As in `lease_run`, a rolled back pass still moves on.
 		*cursor_guard = new_cursor;
-		Ok(claimed)
+		claimed
 	}
 	pub(crate) async fn finish_failure_delivery(
 		&self,

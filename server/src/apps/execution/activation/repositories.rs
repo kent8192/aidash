@@ -102,7 +102,11 @@ impl ActivationRepository for Repository {
 				.map_err(Error::from)
 			})
 			.await
-			.map_err(|e| self.noted(e))
+			.map_err(|e| match e {
+				// The database error carries this wait back out of the transaction.
+				Error::SweepBusy(_) => aidash_application::Error::ActivationObligationBusy,
+				e => self.noted(e),
+			})
 	}
 	async fn recover(
 		&self,
@@ -116,11 +120,14 @@ impl ActivationRepository for Repository {
 		.await
 		.map_err(|e| self.noted(e))
 	}
-	async fn reconcile(&self) -> aidash_application::Result<u64> {
+	async fn reconcile(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<u64> {
 		let visibility = VisibilityEpoch::begin_for(&self.harness.federation.store, "activation")
 			.await
 			.map_err(|e| self.noted(e))?;
-		let count = durable::reconcile(&self.harness.federation.store)
+		let count = durable::reconcile(outside, &self.harness.federation.store)
 			.await
 			.map_err(|e| self.noted(e))?;
 		drop(visibility);
@@ -128,15 +135,17 @@ impl ActivationRepository for Repository {
 	}
 	async fn publish_batch(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 		position: Option<StreamPosition>,
 	) -> aidash_application::Result<Vec<Obligation>> {
-		durable::publish_batch(&self.harness.federation.store, token, position)
+		durable::publish_batch(outside, &self.harness.federation.store, token, position)
 			.await
 			.map_err(|e| self.noted(e))
 	}
 	async fn published(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		row: &Obligation,
 		token: Uuid,
 		sequence: u64,
@@ -145,7 +154,14 @@ impl ActivationRepository for Repository {
 		crate::database::sweep::attempt(
 			"activation_publish_ack",
 			row.id,
-			durable::published(&self.harness.federation.store, row, token, sequence, stream),
+			durable::published(
+				outside,
+				&self.harness.federation.store,
+				row,
+				token,
+				sequence,
+				stream,
+			),
 		)
 		.await
 		.map_err(|e| {
@@ -158,11 +174,13 @@ impl ActivationRepository for Repository {
 	}
 	async fn quarantine(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		payload: &[u8],
 		reason: QuarantineReason,
 		sequence: Option<u64>,
 	) -> aidash_application::Result<()> {
 		durable::quarantine(
+			outside,
 			&self.harness.federation.store,
 			payload,
 			reason.as_str(),
@@ -171,8 +189,11 @@ impl ActivationRepository for Repository {
 		.await
 		.map_err(error)
 	}
-	async fn observe(&self) -> aidash_application::Result<()> {
-		durable::observe(&self.harness.federation.store)
+	async fn observe(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<()> {
+		durable::observe(outside, &self.harness.federation.store)
 			.await
 			.map_err(error)
 	}
@@ -312,7 +333,7 @@ impl ClaimScope for scheduling::Scope<&mut dyn TransactionExecutor> {
 		token: Uuid,
 		seconds: i32,
 	) -> aidash_application::Result<()> {
-		durable::record_claim(self.tx.as_mut(), id, run, token, seconds, "notification")
+		durable::record_claim(&mut *self.tx, id, run, token, seconds, "notification")
 			.await
 			.map_err(error)
 	}

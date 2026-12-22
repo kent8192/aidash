@@ -6,6 +6,7 @@ use aidash_application::{
 };
 use std::{
 	path::PathBuf,
+	pin::Pin,
 	sync::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
@@ -59,18 +60,18 @@ impl Runtime {
 		let mut state = "recovering";
 		self.mode(state);
 		while !*stopping.borrow() {
-			let Some(result) = race_with_stop(outside, &mut stopping, {
-				let repository = self.repository.clone();
-				let connector = self.connector.clone();
-				async move {
+			let repository = self.repository.clone();
+			let connector = self.connector.clone();
+			let Some(result) = race_with_stop(outside, &mut stopping, move |child| {
+				Box::pin(async move {
 					loop {
-						let reconciled = repository.reconcile().await?;
+						let reconciled = repository.reconcile(child).await?;
 						if reconciled < activation::RECONCILE_BATCH_SIZE {
 							break;
 						}
 					}
 					connector.connect().await
-				}
+				})
 			})
 			.await
 			else {
@@ -167,7 +168,7 @@ impl Runtime {
 									self.progress.store(true, Ordering::Release);
 								}
 								if observation.elapsed() >= Duration::from_secs(1) {
-									let _ = self.repository.observe().await;
+									let _ = self.repository.observe(outside).await;
 									observation = Instant::now();
 								}
 								// Subscription readiness is distinct from observed delivery.
@@ -246,9 +247,9 @@ impl Runtime {
 			// Step Admission (ADR 0153): wait, holding nothing, until a step this
 			// slot may claim or recover can get every connection it needs. The
 			// permit lasts for this pass, including the step it runs.
-			let Some(admitted) = race_with_stop(outside, &mut stopping, {
-				let repository = repository.clone();
-				async move { repository.admit_step().await }
+			let admission = repository.clone();
+			let Some(admitted) = race_with_stop(outside, &mut stopping, move |_child| {
+				Box::pin(async move { admission.admit_step().await })
 			})
 			.await
 			else {
@@ -506,14 +507,15 @@ async fn wait_stopped(receiver: &mut watch::Receiver<bool>, duration: Duration) 
 		.is_ok()
 }
 
-async fn race_with_stop<T, F>(
+async fn race_with_stop<T>(
 	outside: &mut OutsideTx,
 	stopping: &mut watch::Receiver<bool>,
-	work: F,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
 ) -> Option<T>
 where
 	T: Send + 'static,
-	F: std::future::Future<Output = T> + Send + 'static,
 {
 	if *stopping.borrow_and_update() {
 		return None;
@@ -524,10 +526,10 @@ where
 		.expect("activation race_with_stop requires a registered DrainSupervisor");
 	use aidash_application::task_group::ChildContext;
 	if group
-		.try_spawn_with_context(
+		.try_spawn_root_with_context(
 			outside,
 			ChildContext::new().abort_under(supervisor.clone()),
-			async move { Some(work.await) },
+			move |child| Box::pin(async move { Some(work(child).await) }),
 		)
 		.is_err()
 		|| group

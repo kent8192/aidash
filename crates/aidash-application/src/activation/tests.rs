@@ -720,7 +720,7 @@ impl ActivationRepository for Repository {
 		};
 		let handoff =
 			claim_with_scope(&mut scope, self.node_id(), self.lease_seconds(), envelope).await?;
-		if !matches!(handoff, Handoff::Invalid(_)) {
+		if !matches!(handoff, Handoff::Invalid) {
 			self.0.record("commit");
 			if self.0.commit_error.load(Ordering::Acquire) {
 				self.0.record("rollback");
@@ -735,11 +735,12 @@ impl ActivationRepository for Repository {
 		self.0.record("recover");
 		Ok(None)
 	}
-	async fn reconcile(&self) -> Result<u64> {
+	async fn reconcile(&self, _: &mut crate::OutsideTx) -> Result<u64> {
 		Ok(0)
 	}
 	async fn publish_batch(
 		&self,
+		_: &mut crate::OutsideTx,
 		_: Uuid,
 		position: Option<StreamPosition>,
 	) -> Result<Vec<Obligation>> {
@@ -752,6 +753,7 @@ impl ActivationRepository for Repository {
 	}
 	async fn published(
 		&self,
+		_: &mut crate::OutsideTx,
 		row: &Obligation,
 		_: Uuid,
 		sequence: u64,
@@ -769,6 +771,7 @@ impl ActivationRepository for Repository {
 	}
 	async fn quarantine(
 		&self,
+		_: &mut crate::OutsideTx,
 		_: &[u8],
 		reason: QuarantineReason,
 		sequence: Option<u64>,
@@ -781,7 +784,7 @@ impl ActivationRepository for Repository {
 			Ok(())
 		}
 	}
-	async fn observe(&self) -> Result<()> {
+	async fn observe(&self, _: &mut crate::OutsideTx) -> Result<()> {
 		Ok(())
 	}
 }

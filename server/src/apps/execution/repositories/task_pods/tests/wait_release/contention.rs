@@ -30,6 +30,32 @@ use uuid::Uuid;
 
 const WATCHDOG: Duration = Duration::from_secs(8);
 
+/// Poll the cluster on a task of its own, as another worker would.
+async fn refresh_capacity(store: &crate::store::Store) -> Option<u64> {
+	let store = store.clone();
+	tokio::spawn(async move {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| task_pods::cluster::refresh(outside, &store).await,
+		))
+		.await
+	})
+	.await
+	.unwrap()
+}
+
+/// [`refresh_capacity`] that may use a cached reading.
+async fn read_capacity(store: &crate::store::Store) -> Option<u64> {
+	let store = store.clone();
+	tokio::spawn(async move {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| task_pods::cluster::largest_free_bytes(outside, &store).await,
+		))
+		.await
+	})
+	.await
+	.unwrap()
+}
+
 async fn pid(access: &mut Access) -> i32 {
 	native::query_scalar(
 		&Query::select()
@@ -314,7 +340,7 @@ async fn confirmed_cluster_shortage_records_a_wait_without_allocating(
 	.await;
 	timeout(WATCHDOG, async {
 		// This is a detached poll. Tool placement can only use its result.
-		assert_eq!(task_pods::cluster::refresh(&queue.rig.store).await, Some(0));
+		assert_eq!(refresh_capacity(&queue.rig.store).await, Some(0));
 		let mut tool = queue.tool().await;
 		let result = pods::tool_context(&queue.rig.store, &mut tool, &queue.reader)
 			.await

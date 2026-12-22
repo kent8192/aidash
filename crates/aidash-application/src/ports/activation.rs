@@ -162,18 +162,20 @@ pub trait ActivationRepository: Send + Sync {
 	) -> Result<crate::activation::Handoff>;
 	async fn recover(&self, outside: &mut OutsideTx) -> Result<Option<(Run, Uuid)>>;
 	/// Reconcile one batch under a Visibility Epoch.
-	async fn reconcile(&self) -> Result<u64>;
+	async fn reconcile(&self, outside: &mut OutsideTx) -> Result<u64>;
 	/// Settles due rows that a claim would settle without work, then reserves due
 	/// rows that have no live message: never published in their current epoch, or,
 	/// when `position` is known, whose message the stream no longer holds (#1203).
 	async fn publish_batch(
 		&self,
+		outside: &mut OutsideTx,
 		token: Uuid,
 		position: Option<StreamPosition>,
 	) -> Result<Vec<Obligation>>;
 	/// Records where the row's live message sits; `stream` is the stream's creation time.
 	async fn published(
 		&self,
+		outside: &mut OutsideTx,
 		row: &Obligation,
 		token: Uuid,
 		sequence: u64,
@@ -181,11 +183,12 @@ pub trait ActivationRepository: Send + Sync {
 	) -> Result<()>;
 	async fn quarantine(
 		&self,
+		outside: &mut OutsideTx,
 		payload: &[u8],
 		reason: QuarantineReason,
 		sequence: Option<u64>,
 	) -> Result<()>;
-	async fn observe(&self) -> Result<()>;
+	async fn observe(&self, outside: &mut OutsideTx) -> Result<()>;
 }
 
 #[async_trait]

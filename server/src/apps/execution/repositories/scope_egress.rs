@@ -26,6 +26,7 @@ use crate::{Error, Result, store::Store};
 
 mod accounting;
 mod authority;
+mod own_task;
 use accounting::Traffic;
 pub use authority::{RunCredentials, ScratchAuthority};
 
@@ -500,8 +501,19 @@ fn application_error(error: Error) -> aidash_application::Error {
 	}
 }
 
+/// [`DurableScopes`] on the task that calls it. Only `own_task` uses it.
+struct CallerTask(DurableScopes);
+
+impl std::ops::Deref for CallerTask {
+	type Target = DurableScopes;
+
+	fn deref(&self) -> &DurableScopes {
+		&self.0
+	}
+}
+
 #[async_trait]
-impl EgressScopes for DurableScopes {
+impl EgressScopes for CallerTask {
 	async fn resolve(&self, credential: &str) -> aidash_application::Result<ScopeSettings> {
 		let scope = self.authority.authenticate(credential).await?;
 		self.initialize(&scope.id)
@@ -547,7 +559,7 @@ impl EgressScopes for DurableScopes {
 		let limits = admission.definition.limits;
 		let request = admission.request;
 		admission.meter = Arc::new(
-			ScopedMeter::new(self.clone(), settings, service, limits, admission.meter)
+			ScopedMeter::new(self.0.clone(), settings, service, limits, admission.meter)
 				.with_request(request),
 		);
 		Ok(ExternalAdmission::Admitted(Box::new(admission)))
@@ -1018,11 +1030,40 @@ impl ScopedMeter {
 		self.request = Some(request);
 		self
 	}
+	async fn charge_scope(
+		&self,
+		direction: Direction,
+		bytes: u64,
+		request: Option<Uuid>,
+	) -> aidash_application::Result<()> {
+		let durable = self.durable.clone();
+		let settings = self.settings.clone();
+		let service = self.limits.map(|limits| (self.service.clone(), limits));
+		own_task::on_own_task(async move {
+			durable
+				.charge(
+					&settings,
+					direction,
+					bytes,
+					Utc::now().date_naive(),
+					service
+						.as_ref()
+						.map(|(service, limits)| (service.as_str(), *limits)),
+					request,
+				)
+				.await
+				.map_err(application_error)
+		})
+		.await
+	}
 }
+/// A request and its response are metered on one task, so each side of a debit
+/// runs on its own (see `own_task`).
 #[async_trait]
 impl Meter for ScopedMeter {
 	async fn check_active(&self) -> aidash_application::Result<()> {
-		self.inner.check_active().await
+		let inner = self.inner.clone();
+		own_task::on_own_task(async move { inner.check_active().await }).await
 	}
 	async fn charge(&self, direction: Direction, bytes: usize) -> aidash_application::Result<()> {
 		let bytes = bytes as u64;
@@ -1048,19 +1089,7 @@ impl Meter for ScopedMeter {
 		// other is asked, so that a caller whose timeout cancels this call
 		// between the two still charges each side once.
 		if let Some(owed) = still_owed(&ahead.scope) {
-			let result = self
-				.durable
-				.charge(
-					&self.settings,
-					direction,
-					owed,
-					Utc::now().date_naive(),
-					self.limits.map(|l| (self.service.as_str(), l)),
-					None,
-				)
-				.await
-				.map_err(application_error);
-			match result {
+			match self.charge_scope(direction, owed, None).await {
 				Ok(()) => ahead.scope.bytes += owed,
 				Err(error) if DebitRefusal::of(&error).is_some() => {
 					ahead.scope.bytes += owed;
@@ -1070,7 +1099,10 @@ impl Meter for ScopedMeter {
 			}
 		}
 		if let Some(owed) = still_owed(&ahead.audit) {
-			match self.inner.charge(direction, owed as usize).await {
+			let inner = self.inner.clone();
+			let charged =
+				own_task::on_own_task(async move { inner.charge(direction, owed as usize).await });
+			match charged.await {
 				Ok(()) => ahead.audit.bytes += owed,
 				Err(error) if DebitRefusal::of(&error).is_some() => {
 					ahead.audit.bytes += owed;
@@ -1096,24 +1128,16 @@ impl Meter for ScopedMeter {
 		pending: usize,
 		cumulative: u64,
 	) -> aidash_application::Result<()> {
-		let scope = self
-			.durable
-			.charge(
-				&self.settings,
-				direction,
-				cumulative,
-				Utc::now().date_naive(),
-				self.limits.map(|limits| (self.service.as_str(), limits)),
-				self.request,
-			)
-			.await
-			.map_err(application_error);
+		let scope = self.charge_scope(direction, cumulative, self.request).await;
 		// Always settle both sides, even when the Space vanished. A retry
 		// presents the same target to both durable checkpoints.
-		let audit = self
-			.inner
-			.charge_cumulative(direction, pending, cumulative)
-			.await;
+		let inner = self.inner.clone();
+		let audit = own_task::on_own_task(async move {
+			inner
+				.charge_cumulative(direction, pending, cumulative)
+				.await
+		})
+		.await;
 		if scope
 			.as_ref()
 			.is_err_and(|error| DebitRefusal::of(error).is_none())
@@ -1135,7 +1159,9 @@ impl Meter for ScopedMeter {
 		times: RequestTimes,
 		error: Option<&str>,
 	) -> aidash_application::Result<()> {
-		self.inner.finish(status, times, error).await
+		let (inner, error) = (self.inner.clone(), error.map(str::to_owned));
+		own_task::on_own_task(async move { inner.finish(status, times, error.as_deref()).await })
+			.await
 	}
 }
 

@@ -3989,15 +3989,17 @@ impl Store {
 							.await
 						},
 					))
-					.await?;
-					Ok::<_, Error>((cursor, run))
+					.await;
+					(cursor, run)
 				})
 			})
 			.await
 			.map_err(|_| Error::Conflict("node is draining".into()))?
-			.value?;
+			.value;
+		// The pass moves on even when it rolled back, so a candidate that fails
+		// every time does not keep the others from their recovery.
 		*cursor_guard = next_cursor;
-		Ok(run)
+		run
 	}
 	pub async fn renew_lease(
 		&self,

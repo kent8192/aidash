@@ -1929,8 +1929,8 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/repositories/journal_query.rs", "reap"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "retire_ended_background"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "stop_refused"): 1,
-    ("server/src/apps/execution/repositories/task_pods/cluster.rs", "refresh"): 1,
     ("server/src/apps/execution/repositories/task_pods/observations.rs", "poll"): 1,
+    ("server/src/apps/execution/repositories/task_pods/wait_release/placement.rs", "maintain"): 1,
     ("server/src/apps/execution/services/metrics.rs", "sample_runner"): 1,
     ("server/src/apps/federation/remote/services/home_files.rs", "deliver"): 1,
     ("server/src/apps/identity/repositories/remote_commands/connections.rs", "execute"): 1,
@@ -2054,7 +2054,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/workspaces/services/management.rs", "set_thread_visibility"): 1,
     ("server/src/apps/workspaces/services/management.rs", "topology_history"): 1,
     ("server/src/apps/workspaces/services/management.rs", "topology_request"): 1,
-    ("server/src/apps/workspaces/services/scratch.rs", "execute"): 1,
+    ("server/src/apps/workspaces/services/scratch.rs", "execute"): 2,
     ("server/src/apps/workspaces/services/scratch.rs", "reset_system"): 1,
     ("server/src/bootstrap.rs", "initialize_as"): 2,
     ("enterprise/server/src/billing/views.rs", "administrator_consent"): 1,
@@ -2222,15 +2222,13 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/repositories/egress.rs", "admit"): 1,
     ("server/src/apps/execution/repositories/egress.rs", "admit_agent_call"): 1,
     ("server/src/apps/execution/repositories/egress.rs", "check_active"): 1,
+    ("server/src/apps/execution/repositories/egress.rs", "external_agent_gateway_active"): 1,
     ("server/src/apps/execution/repositories/egress.rs", "finish"): 1,
     ("server/src/apps/execution/repositories/egress.rs", "record_and_recheck"): 1,
     ("server/src/apps/execution/repositories/egress/attachment.rs", "authorize"): 1,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_generation"): 1,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_run"): 1,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_task"): 1,
-    ("server/src/apps/execution/repositories/operations/pods.rs", "context"): 1,
-    ("server/src/apps/execution/repositories/operations/pods.rs", "resume_command"): 1,
-    ("server/src/apps/execution/repositories/operations/pods.rs", "save_pod"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "check"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "maintain_read_recheck_targets"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "serve_again"): 1,
@@ -2251,7 +2249,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/repositories/scope_egress.rs", "report_forwarded"): 1,
     ("server/src/apps/execution/repositories/scope_egress/authority.rs", "authenticate"): 1,
     ("server/src/apps/execution/repositories/scope_egress/authority.rs", "current"): 1,
-    ("server/src/apps/execution/repositories/scope_egress/authority.rs", "issue"): 1,
     ("server/src/apps/execution/repositories/task_pods/storage/reconcile.rs", "tick"): 1,
     ("server/src/apps/execution/services/execution_pod_command.rs", "try_place"): 2,
     ("server/src/apps/execution/services/metrics.rs", "sample_outages"): 1,
@@ -2535,7 +2532,7 @@ TASK_HANDLE_BIND_RE = re.compile(
     + r"(?:tokio\s*::\s*runtime\s*::\s*)?Handle\b"
 )
 TASK_OUTSIDE_TX_ROOT_RE = re.compile(r"\bOutsideTx\s*::\s*with_root\b")
-TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\btry_spawn_(?:independent|detached)_root\s*\(")
+TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\btry_spawn_(?:independent|detached)(?:_root)?\s*\(")
 TASK_TX_OWNER_RE = re.compile(
     r"\b(?:[\w.]*\bpool)\s*\.\s*begin(?:_serializable)?\s*\("
     r"|\.\s*connection\s*\(\s*\)\s*\.\s*begin(?:_with_isolation)?\s*\("

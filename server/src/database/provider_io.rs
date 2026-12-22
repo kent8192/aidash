@@ -15,7 +15,8 @@
 use aidash_application::{
 	OutsideTx,
 	task_group::{
-		CleanupOwner, DrainError, DrainSupervisor, IsolatedOutput, try_spawn_independent_root,
+		CleanupOwner, DrainError, DrainSupervisor, IsolatedHandle, IsolatedOutput,
+		try_spawn_independent_root,
 	},
 };
 use std::{future::Future, pin::Pin};
@@ -185,6 +186,13 @@ where
 		super::visibility::inherited(),
 		move |child| Box::pin(super::disposal::run_owner(work(child))),
 	)?;
+	join_isolated_child(supervisor, handle).await
+}
+
+async fn join_isolated_child<T>(
+	supervisor: &DrainSupervisor,
+	handle: IsolatedHandle<T>,
+) -> std::result::Result<IsolatedOutput<T>, DrainError> {
 	match handle.try_join().await {
 		Ok(output) => {
 			if output.visibility_stale {
@@ -212,6 +220,7 @@ fn child_context(supervisor: &DrainSupervisor) -> aidash_application::task_group
 /// Run an isolated database task registered with a surviving [`DrainSupervisor`]
 /// so parent cancellation keeps the recovery/authority fence held until the
 /// child finishes unwinding and dropping its transactions (ADR 0234, #1967).
+/// `work` gets no token, so it may open the child's one root itself.
 pub(crate) async fn isolated_task_under<F>(
 	supervisor: &DrainSupervisor,
 	work: F,
@@ -220,7 +229,12 @@ where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
-	isolated_root_under(supervisor, move |_child| Box::pin(work)).await
+	let handle = aidash_application::task_group::try_spawn_independent(
+		CleanupOwner::AbortUnder(supervisor.clone()),
+		super::visibility::inherited(),
+		super::disposal::run_owner(work),
+	)?;
+	join_isolated_child(supervisor, handle).await
 }
 
 async fn with_drain_supervisor<T>(
@@ -371,14 +385,22 @@ where
 		+ Send
 		+ 'static,
 {
-	// Only a drain keeps this lock across an await.
-	let spawned = match slot.try_lock() {
-		Ok(supervisor) => aidash_application::task_group::try_spawn_detached_root(
+	spawn_registered_detached(slot, |supervisor| {
+		aidash_application::task_group::try_spawn_detached_root(
 			require_closed,
-			&supervisor,
+			supervisor,
 			move |child| Box::pin(super::disposal::run_owner(work(child))),
 		)
-		.ok(),
+	})
+}
+
+fn spawn_registered_detached(
+	slot: std::sync::Arc<tokio::sync::Mutex<DrainSupervisor>>,
+	spawn: impl FnOnce(&DrainSupervisor) -> std::result::Result<IsolatedHandle<()>, DrainError>,
+) -> tokio::task::JoinHandle<()> {
+	// Only a drain keeps this lock across an await.
+	let spawned = match slot.try_lock() {
+		Ok(supervisor) => spawn(&supervisor).ok(),
 		Err(_) => None,
 	};
 	if spawned.is_none() {
@@ -393,7 +415,8 @@ where
 
 /// Spawn a detached background task registered with a named [`DrainSupervisor`]
 /// slot from `RunDrains::service_slot` so shutdown awaits physical database
-/// disposal before returning (ADR 0234).
+/// disposal before returning (ADR 0234). `work` gets no token, so it may open
+/// the child's one root itself.
 pub(crate) fn spawn_detached_under<F>(
 	slot: std::sync::Arc<tokio::sync::Mutex<DrainSupervisor>>,
 	work: F,
@@ -401,7 +424,12 @@ pub(crate) fn spawn_detached_under<F>(
 where
 	F: Future<Output = ()> + Send + 'static,
 {
-	spawn_detached_root_under(slot, move |_child| Box::pin(work))
+	spawn_registered_detached(slot, |supervisor| {
+		aidash_application::task_group::try_spawn_detached(
+			supervisor,
+			super::disposal::run_owner(work),
+		)
+	})
 }
 
 /// Run `items` with at most `limit` concurrent active items inside one

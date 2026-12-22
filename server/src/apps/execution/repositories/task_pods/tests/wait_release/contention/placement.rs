@@ -180,7 +180,7 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 			// the receipt. It must not repopulate the invalidated reading.
 			let (trigger, refresh) = oneshot::channel();
 			rig.runner.lock().unwrap().refresh = Some(trigger);
-			let mut stale = std::pin::pin!(task_pods::cluster::refresh(&rig.store));
+			let mut stale = std::pin::pin!(refresh_capacity(&rig.store));
 			let reply = tokio::select! {
 				early = &mut stale => panic!("expected an in-flight CSI read: {early:?}"),
 				reply = refresh => reply.unwrap(),
@@ -218,7 +218,7 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 			// request across the entire protected attempt and dispatch.
 			let (trigger, refresh) = oneshot::channel();
 			rig.runner.lock().unwrap().refresh = Some(trigger);
-			let mut poll = std::pin::pin!(task_pods::cluster::largest_free_bytes(&rig.store));
+			let mut poll = std::pin::pin!(read_capacity(&rig.store));
 			let reply = tokio::select! {
 				early = &mut poll => panic!("reused pre-release capacity: {early:?}"),
 				reply = refresh => reply.expect("missing detached capacity request"),
@@ -355,7 +355,7 @@ async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
 impl Queue {
 	async fn request_reclaim(&self, holder: Uuid, kind: &str) {
 		if kind == "cluster" {
-			assert_eq!(task_pods::cluster::refresh(&self.rig.store).await, Some(0));
+			assert_eq!(refresh_capacity(&self.rig.store).await, Some(0));
 		}
 		let before = self.rig.runner.lock().unwrap().calls.clone();
 		let mut tool = self.tool().await;
@@ -504,10 +504,7 @@ async fn recovered_cluster_capacity_spares_the_idle_holder(
 				reply = refresh => reply.unwrap(),
 			};
 			rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);
-			assert_eq!(
-				task_pods::cluster::refresh(&rig.store).await,
-				Some(64 << 30)
-			);
+			assert_eq!(refresh_capacity(&rig.store).await, Some(64 << 30));
 			reply.send(0).unwrap();
 		} else {
 			rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);

@@ -696,7 +696,15 @@
       "kind": "independent-root",
       "count": 1,
       "stage": "permanent",
-      "reason": "Internal supervised root adapter backing try_isolated_root_scoped, isolated_task_under, search_isolated_tasks, join_isolated_tasks_ordered, spawn_detached_root_under, and map_isolated_roots (ADR 0234)."
+      "reason": "Internal supervised root adapter backing try_isolated_root_scoped, search_isolated_tasks, join_isolated_tasks_ordered, and map_isolated_roots (ADR 0234)."
+    },
+    {
+      "path": "server/src/database/provider_io.rs",
+      "site": "isolated_task_under",
+      "kind": "independent-root",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Supervised child that takes no token; it may open the child's own root (ADR 0234)."
     },
     {
       "path": "server/src/database/provider_io.rs",
@@ -716,11 +724,19 @@
     },
     {
       "path": "server/src/database/provider_io.rs",
-      "site": "spawn_detached_root_under",
+      "site": "spawn_detached_under",
+      "kind": "independent-root",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Detached work that takes no token, registered like spawn_detached_root_under; it may open the child's own root (ADR 0234)."
+    },
+    {
+      "path": "server/src/database/provider_io.rs",
+      "site": "spawn_registered_detached",
       "kind": "raw-spawn",
       "count": 1,
       "stage": "permanent",
-      "reason": "Shared detached background task launcher registered with a named DrainSupervisor slot via isolated_root_under (ADR 0234)."
+      "reason": "Waits for a detached child that is already registered with its service DrainSupervisor slot (ADR 0234)."
     },
     {
       "path": "server/src/database/scope.rs",

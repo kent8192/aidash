@@ -109,17 +109,27 @@ impl WorkerLeases for Leases {
 	}
 }
 
-pub(super) struct CapturedTaskScope {
+/// The task locals of the database that a child doing part of its caller's work
+/// keeps: the caller's fair share, step audit and work label.
+pub(crate) struct CapturedTaskScope {
 	operation: crate::database::fair_share::OperationScope,
 	audit: crate::authorization::access::StepHandle,
 	label: Option<&'static str>,
 }
 impl CapturedTaskScope {
-	pub(super) fn capture() -> Self {
+	pub(crate) fn capture() -> Self {
 		Self {
 			operation: crate::database::fair_share::capture_operation(),
 			audit: crate::authorization::access::StepHandle::capture(),
 			label: crate::database::labels::capture(),
+		}
+	}
+
+	pub(crate) async fn scope<T>(self, work: impl Future<Output = T>) -> T {
+		let work = self.operation.scope(self.audit.scope(work));
+		match self.label {
+			Some(label) => crate::database::labels::work(label, work).await,
+			None => work.await,
 		}
 	}
 }
@@ -128,17 +138,12 @@ impl aidash_application::ports::execution::worker::TaskScope for CapturedTaskSco
 		&self,
 		work: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
 	) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-		let operation = self.operation.clone();
-		let audit = self.audit.clone();
-		let label = self.label;
-		Box::pin(async move {
-			let work = async move { audit.scope(work).await };
-			let work = async move { operation.scope(work).await };
-			match label {
-				Some(label) => crate::database::labels::work(label, work).await,
-				None => work.await,
-			}
-		})
+		let scope = Self {
+			operation: self.operation.clone(),
+			audit: self.audit.clone(),
+			label: self.label,
+		};
+		Box::pin(scope.scope(work))
 	}
 }
 

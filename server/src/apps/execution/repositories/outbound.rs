@@ -116,7 +116,7 @@ impl OutboundRepository for Repository {
 		let identity = identity_for(record)?;
 		Access::scoped(outside, &self.store, &identity, async |access| {
 			let current = domain(records::get(access, record.id, "outbound").await?);
-			approvals::authorize(self.store, access, &native(&current)).await?;
+			approvals::authorize(&self.store, access, &native(&current)).await?;
 			Ok(())
 		})
 		.await
@@ -136,7 +136,7 @@ impl OutboundRepository for Repository {
 				return Ok(None);
 			}
 			attempted(&mut record, now, deadline);
-			approvals::authorize(self.store, access, &native(&record)).await?;
+			approvals::authorize(&self.store, access, &native(&record)).await?;
 			let mut current = native(&record);
 			records::update(access, &mut current).await?;
 			record.revision = current.revision;
@@ -156,7 +156,7 @@ impl OutboundRepository for Repository {
 		let identity = identity_for(record)?;
 		Access::scoped(outside, &self.store, &identity, async |access| {
 			let mut record = domain(records::get(access, record.id, "outbound").await?);
-			let run = approvals::authorize(self.store, access, &native(&record)).await?;
+			let run = approvals::authorize(&self.store, access, &native(&record)).await?;
 			let (file_id, digest) = self
 				.store
 				.capabilities

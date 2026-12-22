@@ -520,12 +520,17 @@ impl RuntimeTasks {
 				&recovery_runtime,
 			)),
 		);
+		let generation_runtime = worker_runtime.clone();
 		tasks.spawn_service(
 			"generation reconciliation",
-			aidash_runtime::generation::run(
-				Arc::new(generation_provisioning_repository(&worker_runtime)),
-				registry_validation_for(&worker_runtime.store),
-			),
+			aidash_runtime::generation::run(move || {
+				let runtime = generation_runtime.clone();
+				async move {
+					crate::generation::provision::reconcile(&runtime)
+						.await
+						.map_err(aidash_application::Error::from)
+				}
+			}),
 		);
 		tasks.spawn_service(
 			"semantic worker",
@@ -2081,6 +2086,7 @@ pub(crate) fn generation_foreign_maintenance(
 ) -> crate::apps::execution::generation::repositories::foreign::maintenance::NativeMaintenance {
 	crate::apps::execution::generation::repositories::foreign::maintenance::NativeMaintenance {
 		federation: f.clone(),
+		provisioning: generation_provisioning_repository(f),
 	}
 }
 

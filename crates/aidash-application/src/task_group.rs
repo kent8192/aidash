@@ -315,21 +315,36 @@ impl<F: Future> Future for LeaseGuardFuture<F> {
 	}
 }
 
-async fn run_child_body<T>(
+/// The work of one child, started inside its task.
+type ChildFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Open the child's root and lend it to `work`.
+///
+/// Only a child that takes the token gets its root here. A child spawned from a
+/// plain future is given no token, so it stays free to open the one root of its
+/// task itself; opening one that nothing can use would refuse that root as a
+/// duplicate.
+fn lend_root<T: Send + 'static>(
 	check: fn(&'static str),
-	expected: Option<ExpectedVisibilityEpoch>,
-	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	work: impl for<'a> FnOnce(
+		&'a mut OutsideTx,
+		CancelSignal,
+	) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
 	+ Send
 	+ 'static,
+) -> impl FnOnce(CancelSignal) -> ChildFuture<T> + Send + 'static {
+	move |cancel| {
+		Box::pin(OutsideTx::with_root(check, async move |outside| {
+			work(outside, cancel).await
+		}))
+	}
+}
+
+async fn run_child_body<T>(
+	expected: Option<ExpectedVisibilityEpoch>,
+	work: impl FnOnce() -> ChildFuture<T> + Send + 'static,
 ) -> IsolatedOutput<T> {
-	let run = OutsideTx::with_owner(async move {
-		let (value, refusal_note) =
-			refusal_note::scoped(OutsideTx::with_root(check, async move |outside| {
-				work(outside).await
-			}))
-			.await;
-		(value, refusal_note)
-	});
+	let run = OutsideTx::with_owner(async move { refusal_note::scoped(work()).await });
 	let ((value, refusal_note), visibility_stale) = match expected {
 		Some(epoch) => visibility::scope_expected_epoch(epoch, run).await,
 		None => (run.await, false),
@@ -342,36 +357,24 @@ async fn run_child_body<T>(
 }
 
 fn spawn_inner<T>(
-	check: fn(&'static str),
 	expected: Option<ExpectedVisibilityEpoch>,
 	supervisor: Option<&DrainSupervisor>,
 	policy: CancelPolicy,
-	work: impl for<'a> FnOnce(
-		&'a mut OutsideTx,
-		CancelSignal,
-	) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
-	+ Send
-	+ 'static,
+	work: impl FnOnce(CancelSignal) -> ChildFuture<T> + Send + 'static,
 ) -> Result<IsolatedHandle<T>, DrainError>
 where
 	T: Send + 'static,
 {
 	let registered = register_child(supervisor, policy)?;
 	let holds = child_holds(registered.lease.as_ref(), supervisor);
-	Ok(spawn_registered(check, expected, registered, holds, work))
+	Ok(spawn_registered(expected, registered, holds, work))
 }
 
 fn spawn_registered<T>(
-	check: fn(&'static str),
 	expected: Option<ExpectedVisibilityEpoch>,
 	registered: RegisteredChild,
 	(hold, parent_hold): (Option<DisposalHold>, Option<DisposalHold>),
-	work: impl for<'a> FnOnce(
-		&'a mut OutsideTx,
-		CancelSignal,
-	) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
-	+ Send
-	+ 'static,
+	work: impl FnOnce(CancelSignal) -> ChildFuture<T> + Send + 'static,
 ) -> IsolatedHandle<T>
 where
 	T: Send + 'static,
@@ -385,7 +388,7 @@ where
 			drain::with_active_context(
 				active_supervisor,
 				hold,
-				run_child_body(check, expected, move |outside| work(outside, cancel_signal)),
+				run_child_body(expected, move || work(cancel_signal)),
 			)
 			.instrument(span),
 		),
@@ -407,21 +410,18 @@ where
 	}
 }
 
-/// Spawn an isolated child task running under its own `OutsideTx` root while
-/// inheriting `tracing::Span::current()` and isolating `refusal_note`.
+/// Spawn an isolated child task while inheriting `tracing::Span::current()` and
+/// isolating `refusal_note`. The child gets no token; work that needs one uses
+/// [`spawn_isolated_root`] or opens the task's own root.
 pub fn spawn_isolated<F>(outside: &mut OutsideTx, work: F) -> IsolatedHandle<F::Output>
 where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
 	outside.assert_current_task("spawn_isolated");
-	spawn_inner(
-		outside.root_check(),
-		None,
-		None,
-		CancelPolicy::AbortTask,
-		move |_child, _cancel| Box::pin(work),
-	)
+	spawn_inner(None, None, CancelPolicy::AbortTask, move |_cancel| {
+		Box::pin(work)
+	})
 	.expect("default cleanup owner has no supervisor")
 }
 
@@ -438,11 +438,10 @@ where
 {
 	outside.assert_current_task("spawn_isolated_with_epoch");
 	spawn_inner(
-		outside.root_check(),
 		Some(expected),
 		None,
 		CancelPolicy::AbortTask,
-		move |_child, _cancel| Box::pin(work),
+		move |_cancel| Box::pin(work),
 	)
 	.expect("default cleanup owner has no supervisor")
 }
@@ -460,11 +459,10 @@ where
 {
 	outside.assert_current_task("spawn_isolated_root");
 	spawn_inner(
-		outside.root_check(),
 		None,
 		None,
 		CancelPolicy::AbortTask,
-		move |child, _cancel| work(child),
+		lend_root(outside.root_check(), move |child, _cancel| work(child)),
 	)
 	.expect("default cleanup owner has no supervisor")
 }
@@ -482,11 +480,10 @@ where
 {
 	outside.assert_current_task("try_spawn_isolated_with_context");
 	spawn_inner(
-		outside.root_check(),
 		context.expected_visibility_epoch,
 		context.cleanup.supervisor(),
 		CancelPolicy::AbortTask,
-		move |_child, _cancel| Box::pin(work),
+		move |_cancel| Box::pin(work),
 	)
 }
 
@@ -505,11 +502,10 @@ where
 {
 	outside.assert_current_task("try_spawn_isolated_cancellable");
 	spawn_inner(
-		outside.root_check(),
 		expected,
 		Some(&supervisor),
 		CancelPolicy::AwaitCleanup,
-		move |_child, cancel| Box::pin(work(cancel)),
+		move |cancel| Box::pin(work(cancel)),
 	)
 }
 
@@ -529,11 +525,29 @@ where
 	T: Send + 'static,
 {
 	spawn_inner(
-		check,
 		expected,
 		cleanup.supervisor(),
 		CancelPolicy::AbortTask,
-		move |child, _cancel| work(child),
+		lend_root(check, move |child, _cancel| work(child)),
+	)
+}
+
+/// [`try_spawn_independent_root`] for work that takes no token: the child opens
+/// no root for it, so the work may open its own.
+pub fn try_spawn_independent<F>(
+	cleanup: CleanupOwner,
+	expected: Option<ExpectedVisibilityEpoch>,
+	work: F,
+) -> Result<IsolatedHandle<F::Output>, DrainError>
+where
+	F: Future + Send + 'static,
+	F::Output: Send + 'static,
+{
+	spawn_inner(
+		expected,
+		cleanup.supervisor(),
+		CancelPolicy::AbortTask,
+		move |_cancel| Box::pin(work),
 	)
 }
 
@@ -555,11 +569,30 @@ where
 	let registered = register_child(Some(supervisor), CancelPolicy::AbortTask)?;
 	let hold = registered.lease.as_ref().map(drain::ChildLease::hold);
 	Ok(spawn_registered(
-		check,
 		None,
 		registered,
 		(hold, None),
-		move |child, _cancel| work(child),
+		lend_root(check, move |child, _cancel| work(child)),
+	))
+}
+
+/// [`try_spawn_detached_root`] for work that takes no token and may open the
+/// root of its task itself.
+pub fn try_spawn_detached<F>(
+	supervisor: &DrainSupervisor,
+	work: F,
+) -> Result<IsolatedHandle<F::Output>, DrainError>
+where
+	F: Future + Send + 'static,
+	F::Output: Send + 'static,
+{
+	let registered = register_child(Some(supervisor), CancelPolicy::AbortTask)?;
+	let hold = registered.lease.as_ref().map(drain::ChildLease::hold);
+	Ok(spawn_registered(
+		None,
+		registered,
+		(hold, None),
+		move |_cancel| Box::pin(work),
 	))
 }
 
@@ -605,16 +638,10 @@ impl<T: 'static> TaskGroup<T> {
 
 	fn push_inner(
 		&mut self,
-		check: fn(&'static str),
 		expected: Option<ExpectedVisibilityEpoch>,
 		supervisor: Option<&DrainSupervisor>,
 		policy: CancelPolicy,
-		work: impl for<'a> FnOnce(
-			&'a mut OutsideTx,
-			CancelSignal,
-		) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
-		+ Send
-		+ 'static,
+		work: impl FnOnce(CancelSignal) -> ChildFuture<T> + Send + 'static,
 	) -> Result<usize, DrainError>
 	where
 		T: Send + 'static,
@@ -630,10 +657,7 @@ impl<T: 'static> TaskGroup<T> {
 		let future = LeaseGuardFuture {
 			future: Box::pin(
 				drain::with_active_context(active_supervisor, hold, async move {
-					let output = run_child_body(check, expected, move |outside| {
-						work(outside, cancel_signal)
-					})
-					.await;
+					let output = run_child_body(expected, move || work(cancel_signal)).await;
 					(index, output)
 				})
 				.instrument(span),
@@ -662,13 +686,9 @@ impl<T: 'static> TaskGroup<T> {
 		T: Send + 'static,
 	{
 		outside.assert_current_task("TaskGroup::spawn");
-		self.push_inner(
-			outside.root_check(),
-			None,
-			None,
-			CancelPolicy::AbortTask,
-			move |_child, _cancel| Box::pin(work),
-		)
+		self.push_inner(None, None, CancelPolicy::AbortTask, move |_cancel| {
+			Box::pin(work)
+		})
 		.expect("default cleanup owner has no supervisor")
 	}
 
@@ -686,11 +706,10 @@ impl<T: 'static> TaskGroup<T> {
 	{
 		outside.assert_current_task("TaskGroup::spawn_with_epoch");
 		self.push_inner(
-			outside.root_check(),
 			Some(expected),
 			None,
 			CancelPolicy::AbortTask,
-			move |_child, _cancel| Box::pin(work),
+			move |_cancel| Box::pin(work),
 		)
 		.expect("default cleanup owner has no supervisor")
 	}
@@ -709,11 +728,10 @@ impl<T: 'static> TaskGroup<T> {
 	{
 		outside.assert_current_task("TaskGroup::spawn_root");
 		self.push_inner(
-			outside.root_check(),
 			None,
 			None,
 			CancelPolicy::AbortTask,
-			move |child, _cancel| work(child),
+			lend_root(outside.root_check(), move |child, _cancel| work(child)),
 		)
 		.expect("default cleanup owner has no supervisor")
 	}
@@ -734,11 +752,10 @@ impl<T: 'static> TaskGroup<T> {
 	{
 		outside.assert_current_task("TaskGroup::try_spawn_root_with_context");
 		self.push_inner(
-			outside.root_check(),
 			context.expected_visibility_epoch,
 			context.cleanup.supervisor(),
 			CancelPolicy::AbortTask,
-			move |child, _cancel| work(child),
+			lend_root(outside.root_check(), move |child, _cancel| work(child)),
 		)
 	}
 
@@ -756,11 +773,10 @@ impl<T: 'static> TaskGroup<T> {
 	{
 		outside.assert_current_task("TaskGroup::try_spawn_with_context");
 		self.push_inner(
-			outside.root_check(),
 			context.expected_visibility_epoch,
 			context.cleanup.supervisor(),
 			CancelPolicy::AbortTask,
-			move |_child, _cancel| Box::pin(work),
+			move |_cancel| Box::pin(work),
 		)
 	}
 
@@ -779,11 +795,10 @@ impl<T: 'static> TaskGroup<T> {
 	{
 		outside.assert_current_task("TaskGroup::try_spawn_cancellable");
 		self.push_inner(
-			outside.root_check(),
 			expected,
 			Some(&supervisor),
 			CancelPolicy::AwaitCleanup,
-			move |_child, cancel| Box::pin(work(cancel)),
+			move |cancel| Box::pin(work(cancel)),
 		)
 	}
 

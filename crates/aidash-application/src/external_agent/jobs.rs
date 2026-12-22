@@ -678,7 +678,7 @@ pub(crate) async fn reconcile(
 
 			match observation.state {
 				State::AwaitingFiles => {
-					if cancelling || !still_active(repository, &expected).await? {
+					if cancelling || !still_active(outside, repository, &expected).await? {
 						return Ok(());
 					}
 					let materials = serde_json::from_value::<Vec<ResolvedMaterial>>(
@@ -688,7 +688,7 @@ pub(crate) async fn reconcile(
 						.await
 					{
 						Ok(()) => {
-							if !still_active(repository, &expected).await? {
+							if !still_active(outside, repository, &expected).await? {
 								return Ok(());
 							}
 							runner
@@ -707,7 +707,7 @@ pub(crate) async fn reconcile(
 				}
 				State::Completed => {
 					if !observation.artifacts.is_empty() && !cancelling {
-						if !still_active(repository, &expected).await? {
+						if !still_active(outside, repository, &expected).await? {
 							return Ok(());
 						}
 						artifacts_outcome = Some(

@@ -61,3 +61,17 @@ async fn clones_of_a_hold_see_the_same_lock() {
 	seen.release();
 	assert!(!hold.held());
 }
+
+#[rstest]
+#[tokio::test]
+async fn the_cover_follows_a_peer_to_its_own_task() {
+	let holder = Hold::default();
+	holder.take();
+	serving(&holder, async {
+		let held = caller_holds();
+		let peer = |held| tokio::spawn(serving_on_own_task(held, async { caller_holds() }));
+		assert!(peer(held).await.unwrap());
+		assert!(!peer(false).await.unwrap());
+	})
+	.await;
+}

@@ -600,12 +600,16 @@ impl PodOperationRepository for Repository<'_> {
 		Ok(())
 	}
 
-	async fn context(&self, operation: &PodOperation) -> Result<PodContext> {
+	async fn context(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		operation: &PodOperation,
+	) -> Result<PodContext> {
 		if operation.state == "prepared"
 			&& (operation.result.get("placement_wait").is_some()
 				|| operation.result.get("placement_recheck").is_some())
 		{
-			self.resume_command(operation, None).await?;
+			self.resume_command(outside, operation, None).await?;
 		}
 		let policy = policy(self.store)?;
 		// A Thread never changes its Scratch Space (#697), and a deleted one
@@ -615,34 +619,30 @@ impl PodOperationRepository for Repository<'_> {
 			.and_then(|id| id.parse().ok())
 			.ok_or(NativeError::Forbidden)?;
 		let scope = TenancyScope::tenant(&operation.tenant)?;
-		let (task, space) = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				self.store
-					.pool
-					.scoped_with(outside, &scope, async |tx| {
-						if run_revoked(tx, &operation.tenant, operation.run_id).await? {
-							return Err(NativeError::Forbidden);
-						}
-						let task = crate::database::native::query_scalar::<Uuid>(
-							&Query::select()
-								.column("task_id")
-								.from("task_executions")
-								.and_where(Expr::col("tenant").eq(operation.tenant.clone()))
-								.and_where(Expr::col("id").eq(Expr::value(operation.run_id)))
-								.to_string(PostgresQueryBuilder),
-						)
-						.scalar_optional(&mut **tx)
-						.await?
-						.ok_or(NativeError::Forbidden)?;
-						let space = scratch::hold_for_use(&mut **tx, &operation.tenant, space_id)
-							.await?
-							.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
-						Ok((task, space))
-					})
-					.await
-			}),
-		)
-		.await?;
+		let (task, space) = self
+			.store
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				if run_revoked(tx, &operation.tenant, operation.run_id).await? {
+					return Err(NativeError::Forbidden);
+				}
+				let task = crate::database::native::query_scalar::<Uuid>(
+					&Query::select()
+						.column("task_id")
+						.from("task_executions")
+						.and_where(Expr::col("tenant").eq(operation.tenant.clone()))
+						.and_where(Expr::col("id").eq(Expr::value(operation.run_id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?
+				.ok_or(NativeError::Forbidden)?;
+				let space = scratch::hold_for_use(&mut **tx, &operation.tenant, space_id)
+					.await?
+					.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
+				Ok((task, space))
+			})
+			.await?;
 		let defer_for_storage = !operation.run_finished
 			&& !operation.run_cancelled
 			&& !operation.admission_disabled
@@ -653,7 +653,7 @@ impl PodOperationRepository for Repository<'_> {
 		}
 		if operation.state == "prepared" {
 			// This background attempt has released its read transaction.
-			task_pods::cluster::largest_free_bytes(self.store).await;
+			task_pods::cluster::largest_free_bytes(outside, self.store).await;
 		}
 		let result = context(
 			self.store,
@@ -687,6 +687,7 @@ impl PodOperationRepository for Repository<'_> {
 
 	async fn save_attempt(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		operation: &PodOperation,
 		state: &str,
 		result: &Value,
@@ -697,7 +698,7 @@ impl PodOperationRepository for Repository<'_> {
 				// Ensure and Running observations happen outside Access. Repeat
 				// the proof through publication of the exact send intent.
 				let saved = self
-					.resume_command(operation, Some((result, ticket)))
+					.resume_command(outside, operation, Some((result, ticket)))
 					.await?;
 				if saved && let Some(wait) = &wait {
 					placement::recovered(wait);
@@ -706,6 +707,7 @@ impl PodOperationRepository for Repository<'_> {
 			}
 		}
 		self.save_pod(
+			outside,
 			operation.id,
 			&operation.state,
 			state,
@@ -715,8 +717,16 @@ impl PodOperationRepository for Repository<'_> {
 		.await
 	}
 
-	async fn save(&self, id: Uuid, expected: &str, state: &str, result: &Value) -> Result<bool> {
-		self.save_pod(id, expected, state, result, None).await
+	async fn save(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		expected: &str,
+		state: &str,
+		result: &Value,
+	) -> Result<bool> {
+		self.save_pod(outside, id, expected, state, result, None)
+			.await
 	}
 }
 
@@ -726,6 +736,7 @@ impl Repository<'_> {
 	/// the current Space membership. No transaction spans placement or ensure.
 	async fn resume_command(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		op: &PodOperation,
 		intent: Option<(&Value, Uuid)>,
 	) -> NativeResult<bool> {
@@ -747,317 +758,303 @@ impl Repository<'_> {
 			tenant: snapshot.tenant,
 			subject: snapshot.principal,
 		};
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| {
-				Access::scoped(outside, self.store, &identity, async |access| {
-					access.subjects = serde_json::from_value(snapshot.subjects)?;
-					let mut check = access.rechecking(op.run_id);
-					let run = check.run_for_action(op.run_id).await?;
-					if super::remote_tools::withdrawn(check.tx.as_mut(), run.id, &op.kind).await?
-						|| run_revoked(&mut **check.tx, &op.tenant, op.run_id).await?
-					{
-						return Err(NativeError::Forbidden);
-					}
-					let policy = policy(self.store)?;
-					let mut services = scratch::NativeScratchServices { policy: &policy };
-					let (space, starter) = services
-						.run_binding_metadata(&mut check, &run.metadata())
-						.await?;
-					let current = scratch::hold_for_use(&mut **check.tx, &op.tenant, space)
-						.await?
-						.ok_or(NativeError::Forbidden)?;
-					if !current.may_use(&starter)
-						|| current.node != run.node
-						|| op.input["scratch_space_id"] != space.to_string()
-					{
-						return Err(NativeError::Forbidden);
-					}
-					let Some((result, ticket)) = intent else {
-						return Ok(true);
-					};
-					// Runner ensure can outlive the Task's placement. Re-read the
-					// generation without taking a Space lock. The Runner still fences
-					// a generation change after publication.
-					if let Some(expected) = result.get("execution_fence") {
-						let current = crate::apps::execution::repositories::task_pods::existing(
-							&mut **check.tx,
-							space,
-							run.task_id,
-						)
-						.await?;
-						if serde_json::to_value(current.fence)? != *expected {
-							return Ok(false);
-						}
-					}
-					if !active_command_run(check.tx.as_mut(), op).await? {
-						return Ok(false);
-					}
-					crate::database::native::query(
-						&Query::select()
-							.expr(crate::database::scope::set_config(
-								"aidash.placement_ticket",
-								ticket.to_string(),
-							))
-							.to_string(PostgresQueryBuilder),
-					)
-					.execute(&mut **check.tx)
-					.await?;
-					let changed = crate::database::native::query(
-						&Query::update()
-							.table("core_operations")
-							.value(Alias::new("state"), "submitted")
-							.value(Alias::new("result"), result.clone())
-							.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-							.cond_where(placement::command_identity(op))
-							.to_string(PostgresQueryBuilder),
-					)
-					.execute(&mut **check.tx)
-					.await?;
-					Ok(changed.rows_affected() == 1)
-				})
-				.await
-			},
-		))
+		Access::scoped(outside, self.store, &identity, async |access| {
+			access.subjects = serde_json::from_value(snapshot.subjects)?;
+			let mut check = access.rechecking(op.run_id);
+			let run = check.run_for_action(op.run_id).await?;
+			if super::remote_tools::withdrawn(check.tx.as_mut(), run.id, &op.kind).await?
+				|| run_revoked(&mut **check.tx, &op.tenant, op.run_id).await?
+			{
+				return Err(NativeError::Forbidden);
+			}
+			let policy = policy(self.store)?;
+			let mut services = scratch::NativeScratchServices { policy: &policy };
+			let (space, starter) = services
+				.run_binding_metadata(&mut check, &run.metadata())
+				.await?;
+			let current = scratch::hold_for_use(&mut **check.tx, &op.tenant, space)
+				.await?
+				.ok_or(NativeError::Forbidden)?;
+			if !current.may_use(&starter)
+				|| current.node != run.node
+				|| op.input["scratch_space_id"] != space.to_string()
+			{
+				return Err(NativeError::Forbidden);
+			}
+			let Some((result, ticket)) = intent else {
+				return Ok(true);
+			};
+			// Runner ensure can outlive the Task's placement. Re-read the
+			// generation without taking a Space lock. The Runner still fences
+			// a generation change after publication.
+			if let Some(expected) = result.get("execution_fence") {
+				let current = crate::apps::execution::repositories::task_pods::existing(
+					&mut **check.tx,
+					space,
+					run.task_id,
+				)
+				.await?;
+				if serde_json::to_value(current.fence)? != *expected {
+					return Ok(false);
+				}
+			}
+			if !active_command_run(check.tx.as_mut(), op).await? {
+				return Ok(false);
+			}
+			crate::database::native::query(
+				&Query::select()
+					.expr(crate::database::scope::set_config(
+						"aidash.placement_ticket",
+						ticket.to_string(),
+					))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **check.tx)
+			.await?;
+			let changed = crate::database::native::query(
+				&Query::update()
+					.table("core_operations")
+					.value(Alias::new("state"), "submitted")
+					.value(Alias::new("result"), result.clone())
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.cond_where(placement::command_identity(op))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **check.tx)
+			.await?;
+			Ok(changed.rows_affected() == 1)
+		})
 		.await
 	}
 
 	async fn save_pod(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		expected: &str,
 		state: &str,
 		result: &Value,
 		observed: Option<&PodOperation>,
 	) -> Result<bool> {
-		let saved = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				let outcome = self
-					.store
-					.pool
-					.scoped_with(outside, &MAINTENANCE, async |tx| {
-						// Concurrent submit/reconcile workers may observe the same queued command.
-						// Keep the first refusal and emit one observation on the first actual receipt.
-						if let Some(op) = observed
-							&& state == "submitted"
-							&& !active_command_run(tx.as_mut(), op).await?
-						{
-							return Ok(None);
-						}
-						let mut prior_query = Query::select();
-						prior_query
-							.column(Alias::new("result"))
-							.from(Alias::new("core_operations"))
-							.and_where(Expr::col("id").eq(Expr::value(id)))
-							.and_where(Expr::col("state").eq(expected.to_owned()))
-							.and_where(Expr::cust(POD_ROWS))
-							.lock(reinhardt::query::LockType::NoKeyUpdate);
-						// An empty `Condition::all()` renders as `AND  AND` (#1821), so the
-						// identity is added only when a caller attests to one.
-						if let Some(op) = observed {
-							prior_query.cond_where(placement::command_identity(op));
-						}
-						let prior: Option<Value> = crate::database::native::query_scalar(
-							&prior_query.to_string(PostgresQueryBuilder),
-						)
-						.scalar_optional(&mut **tx)
-						.await?;
-						let Some(prior) = prior else {
-							return Ok(None);
-						};
-						if state == "prepared" && prior["pod_status"].is_string() {
-							return Ok(None);
-						}
-						// A stale send must not restore `dispatch_pending`. A receipt is marked by
-						// `pod_status`. A send whose outcome is unknown clears the flag without a
-						// receipt, so the next pass polls before it sends again. Submission
-						// already sets `runner_acknowledged`, so the first queue refusal, written
-						// while the flag is still set, is kept.
-						if result["dispatch_pending"] == true
-							&& (prior["pod_status"].is_string()
-								|| (prior["dispatch_pending"] != true
-									&& prior["runner_acknowledged"] == true))
-						{
-							return Ok(None);
-						}
-						// A late refusal may update a pending dispatch. Once the durable
-						// pending flag has cleared, the same refusal cannot re-arm it.
-						if expected == "submitted"
-							&& result["dispatch_pending"] == true
-							&& prior["dispatch_pending"] != true
-						{
-							return Ok(None);
-						}
-						let mut result = result.clone();
-						let prior_wait = placement::command_wait(&prior)?;
-						let prior_ticket = placement::command_ticket(&prior, prior_wait.as_ref())?;
-						if prior_ticket.is_some() && observed.is_none() {
-							// The caller cannot attest to this generation or ticket.
-							return Ok(None);
-						}
-						if let Some(prior_ticket) = prior_ticket {
-							if let Some(ticket) = result.get("placement_wait")
-								&& ticket != &prior["placement_wait"]
-							{
-								return Ok(None);
-							}
-							crate::database::native::query(
-								&Query::select()
-									.expr(crate::database::scope::set_config(
-										"aidash.placement_ticket",
-										prior_ticket.to_string(),
-									))
-									.to_string(PostgresQueryBuilder),
-							)
-							.execute(&mut **tx)
-							.await?;
-							let fields = result.as_object_mut().ok_or_else(|| {
-								NativeError::Conflict(
-									"prepared command result must be an object".into(),
-								)
-							})?;
-							fields.remove("placement_wait");
-							if state == "prepared" {
-								fields.insert(
-									"placement_recheck".into(),
-									Value::String(prior_ticket.to_string()),
-								);
-							} else {
-								fields.remove("placement_recheck");
-							}
-							if fields.get("waiting_reason").and_then(Value::as_str)
-								== Some(placement::REASON)
-							{
-								fields.remove("waiting_reason");
-							}
-						}
-						if state == "uncertain" && result["dispatch_pending"] == true {
-							// Losing the placement ends the original dispatch. Keep the intent
-							// through the receipt checks above, then retire its retry markers.
-							if prior["dispatch_pending"] != true
-								|| prior["execution_fence"] != result["execution_fence"]
-							{
-								return Ok(None);
-							}
-							let object = result
-								.as_object_mut()
-								.expect("dispatch intent is an object");
-							object.remove("dispatch_pending");
-							object.remove("pod_admission_pending");
-							object.remove("waiting_reason");
-							object.insert("effects_may_have_occurred".into(), Value::Bool(true));
-							object.insert("termination_confirmed".into(), Value::Bool(false));
-						} else if result["dispatch_pending"] == true
-							&& prior["runner_acknowledged"] == true
-						{
-							// The dispatch intent already exists. Update only pre-dispatch
-							// metadata while the row is still pending, preserving any receipt.
-							if expected != "submitted"
-								|| state != expected || prior["dispatch_pending"] != true
-							{
-								return Ok(None);
-							}
-							let proposed = result;
-							result = prior.clone();
-							for field in ["admission_wait_since", "pod_admission_pending"] {
-								if let Some(value) = proposed.get(field) {
-									result[field] = value.clone();
-								}
-							}
-						}
-						if let Some(since) = prior["admission_wait_since"].as_f64() {
-							result["admission_wait_since"] = serde_json::json!(since);
-						}
-						let admitted = matches!(
-							result["pod_status"].as_str(),
-							Some("queued" | "running" | "completed" | "timed_out" | "stopped")
-						) && !prior["pod_status"].is_string();
-						let seconds = admitted.then(|| {
-							result["admission_wait_since"]
-								.as_f64()
-								.map_or(0.0, |since| {
-									(chrono::Utc::now().timestamp_millis() as f64 / 1000.0 - since)
-										.max(0.0)
-								})
-						});
-						let run: Option<Uuid> = crate::database::native::query_scalar(
-							&Query::update()
-								.table(Alias::new("core_operations"))
-								.value(Alias::new("state"), state.to_owned())
-								.value(Alias::new("result"), result.clone())
-								.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-								.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-								.and_where(
-									Expr::col(Alias::new("state"))
-										.eq(Expr::value(expected.to_owned())),
-								)
-								.and_where(Expr::cust(POD_ROWS))
-								.returning([Alias::new("run_id")])
-								.to_string(PostgresQueryBuilder),
-						)
-						.scalar_optional(&mut **tx)
-						.await?;
-						if let Some(run) = run
-							&& let Some(notice) = result.get("background_exit")
-						{
-							crate::apps::execution::models::RunInput::admit_background_exit(
-								&mut **tx,
-								self.store.deployment.as_ref(),
-								run,
-								id,
-								notice,
-							)
-							.await?;
-						}
-						Ok(Some((run, prior_wait, admitted, seconds, result)))
-					})
-					.await?;
-				let Some((run, prior_wait, admitted, seconds, result)) = outcome else {
-					return Ok(false);
+		let outcome = self
+			.store
+			.pool
+			.scoped_with(outside, &MAINTENANCE, async |tx| {
+				// Concurrent submit/reconcile workers may observe the same queued command.
+				// Keep the first refusal and emit one observation on the first actual receipt.
+				if let Some(op) = observed
+					&& state == "submitted"
+					&& !active_command_run(tx.as_mut(), op).await?
+				{
+					return Ok(None);
+				}
+				let mut prior_query = Query::select();
+				prior_query
+					.column(Alias::new("result"))
+					.from(Alias::new("core_operations"))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("state").eq(expected.to_owned()))
+					.and_where(Expr::cust(POD_ROWS))
+					.lock(reinhardt::query::LockType::NoKeyUpdate);
+				// An empty `Condition::all()` renders as `AND  AND` (#1821), so the
+				// identity is added only when a caller attests to one.
+				if let Some(op) = observed {
+					prior_query.cond_where(placement::command_identity(op));
+				}
+				let prior: Option<Value> = crate::database::native::query_scalar(
+					&prior_query.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?;
+				let Some(prior) = prior else {
+					return Ok(None);
 				};
-				if run.is_some()
-					&& let Some(wait) = &prior_wait
-				{
-					placement::recovered(wait);
+				if state == "prepared" && prior["pod_status"].is_string() {
+					return Ok(None);
 				}
-				if run.is_some() && result["pod_admission_pending"] == true {
-					crate::apps::execution::repositories::task_pods::wait_release::notify();
-				}
-				if let Some(run_id) = run
-					&& admitted
+				// A stale send must not restore `dispatch_pending`. A receipt is marked by
+				// `pod_status`. A send whose outcome is unknown clears the flag without a
+				// receipt, so the next pass polls before it sends again. Submission
+				// already sets `runner_acknowledged`, so the first queue refusal, written
+				// while the flag is still set, is kept.
+				if result["dispatch_pending"] == true
+					&& (prior["pod_status"].is_string()
+						|| (prior["dispatch_pending"] != true
+							&& prior["runner_acknowledged"] == true))
 				{
-					self.store
-						.pool
-						.scoped_with(outside, &MAINTENANCE, async |clear_tx| {
-							if let Some(task_id) = crate::database::native::query_scalar::<Uuid>(
-								&Query::select()
-									.column("task_id")
-									.from("task_executions")
-									.and_where(Expr::col("id").eq(Expr::value(run_id)))
-									.to_string(PostgresQueryBuilder),
-							)
-							.scalar_optional(&mut **clear_tx)
-							.await?
-							{
-								crate::apps::execution::repositories::task_pods::waits::clear_placement_wait(
+					return Ok(None);
+				}
+				// A late refusal may update a pending dispatch. Once the durable
+				// pending flag has cleared, the same refusal cannot re-arm it.
+				if expected == "submitted"
+					&& result["dispatch_pending"] == true
+					&& prior["dispatch_pending"] != true
+				{
+					return Ok(None);
+				}
+				let mut result = result.clone();
+				let prior_wait = placement::command_wait(&prior)?;
+				let prior_ticket = placement::command_ticket(&prior, prior_wait.as_ref())?;
+				if prior_ticket.is_some() && observed.is_none() {
+					// The caller cannot attest to this generation or ticket.
+					return Ok(None);
+				}
+				if let Some(prior_ticket) = prior_ticket {
+					if let Some(ticket) = result.get("placement_wait")
+						&& ticket != &prior["placement_wait"]
+					{
+						return Ok(None);
+					}
+					crate::database::native::query(
+						&Query::select()
+							.expr(crate::database::scope::set_config(
+								"aidash.placement_ticket",
+								prior_ticket.to_string(),
+							))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **tx)
+					.await?;
+					let fields = result.as_object_mut().ok_or_else(|| {
+						NativeError::Conflict("prepared command result must be an object".into())
+					})?;
+					fields.remove("placement_wait");
+					if state == "prepared" {
+						fields.insert(
+							"placement_recheck".into(),
+							Value::String(prior_ticket.to_string()),
+						);
+					} else {
+						fields.remove("placement_recheck");
+					}
+					if fields.get("waiting_reason").and_then(Value::as_str)
+						== Some(placement::REASON)
+					{
+						fields.remove("waiting_reason");
+					}
+				}
+				if state == "uncertain" && result["dispatch_pending"] == true {
+					// Losing the placement ends the original dispatch. Keep the intent
+					// through the receipt checks above, then retire its retry markers.
+					if prior["dispatch_pending"] != true
+						|| prior["execution_fence"] != result["execution_fence"]
+					{
+						return Ok(None);
+					}
+					let object = result
+						.as_object_mut()
+						.expect("dispatch intent is an object");
+					object.remove("dispatch_pending");
+					object.remove("pod_admission_pending");
+					object.remove("waiting_reason");
+					object.insert("effects_may_have_occurred".into(), Value::Bool(true));
+					object.insert("termination_confirmed".into(), Value::Bool(false));
+				} else if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true
+				{
+					// The dispatch intent already exists. Update only pre-dispatch
+					// metadata while the row is still pending, preserving any receipt.
+					if expected != "submitted"
+						|| state != expected
+						|| prior["dispatch_pending"] != true
+					{
+						return Ok(None);
+					}
+					let proposed = result;
+					result = prior.clone();
+					for field in ["admission_wait_since", "pod_admission_pending"] {
+						if let Some(value) = proposed.get(field) {
+							result[field] = value.clone();
+						}
+					}
+				}
+				if let Some(since) = prior["admission_wait_since"].as_f64() {
+					result["admission_wait_since"] = serde_json::json!(since);
+				}
+				let admitted = matches!(
+					result["pod_status"].as_str(),
+					Some("queued" | "running" | "completed" | "timed_out" | "stopped")
+				) && !prior["pod_status"].is_string();
+				let seconds = admitted.then(|| {
+					result["admission_wait_since"]
+						.as_f64()
+						.map_or(0.0, |since| {
+							(chrono::Utc::now().timestamp_millis() as f64 / 1000.0 - since).max(0.0)
+						})
+				});
+				let run: Option<Uuid> = crate::database::native::query_scalar(
+					&Query::update()
+						.table(Alias::new("core_operations"))
+						.value(Alias::new("state"), state.to_owned())
+						.value(Alias::new("result"), result.clone())
+						.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+						.and_where(
+							Expr::col(Alias::new("state")).eq(Expr::value(expected.to_owned())),
+						)
+						.and_where(Expr::cust(POD_ROWS))
+						.returning([Alias::new("run_id")])
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?;
+				if let Some(run) = run
+					&& let Some(notice) = result.get("background_exit")
+				{
+					crate::apps::execution::models::RunInput::admit_background_exit(
+						&mut **tx,
+						self.store.deployment.as_ref(),
+						run,
+						id,
+						notice,
+					)
+					.await?;
+				}
+				Ok(Some((run, prior_wait, admitted, seconds, result)))
+			})
+			.await?;
+		let Some((run, prior_wait, admitted, seconds, result)) = outcome else {
+			return Ok(false);
+		};
+		if run.is_some()
+			&& let Some(wait) = &prior_wait
+		{
+			placement::recovered(wait);
+		}
+		if run.is_some() && result["pod_admission_pending"] == true {
+			crate::apps::execution::repositories::task_pods::wait_release::notify();
+		}
+		if let Some(run_id) = run
+			&& admitted
+		{
+			self.store
+				.pool
+				.scoped_with(outside, &MAINTENANCE, async |clear_tx| {
+					if let Some(task_id) = crate::database::native::query_scalar::<Uuid>(
+						&Query::select()
+							.column("task_id")
+							.from("task_executions")
+							.and_where(Expr::col("id").eq(Expr::value(run_id)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **clear_tx)
+					.await?
+					{
+						crate::apps::execution::repositories::task_pods::waits::clear_placement_wait(
 									clear_tx,
 									task_id,
 								)
 								.await?;
-							}
-							Ok(())
-						})
-						.await?;
-				}
-				if run.is_some()
-					&& let Some(seconds) = seconds
-				{
-					metrics::histogram!("aidash_command_admission_wait_seconds").record(seconds);
-				}
-				Ok(run.is_some())
-			}),
-		)
-		.await?;
-		Ok(saved)
+					}
+					Ok(())
+				})
+				.await?;
+		}
+		if run.is_some()
+			&& let Some(seconds) = seconds
+		{
+			metrics::histogram!("aidash_command_admission_wait_seconds").record(seconds);
+		}
+		Ok(run.is_some())
 	}
 }
 

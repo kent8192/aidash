@@ -16,7 +16,7 @@ pub(crate) async fn reconcile(
 		return Ok(());
 	};
 	if size > 0 {
-		cluster::largest_free_bytes(store).await;
+		cluster::largest_free_bytes(outside, store).await;
 	}
 	let cutoff = Utc::now() - ACTIVE_SPACE_WINDOW;
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);

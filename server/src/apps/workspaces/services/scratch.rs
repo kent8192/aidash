@@ -387,11 +387,15 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 	match response {
 		Response::Ready(value) => Ok(value),
 		Response::Limits(mut limits) => {
-			limits.cluster_free_bytes =
-				crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
-					&f.store,
-				)
-				.await;
+			limits.cluster_free_bytes = crate::database::provider_io::run_owner(
+				crate::database::provider_io::run_root(async |outside| {
+					crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
+						outside, &f.store,
+					)
+					.await
+				}),
+			)
+			.await;
 			Ok(serde_json::to_value(limits)?)
 		}
 		Response::Layers(id, layers) => Ok(serde_json::to_value(

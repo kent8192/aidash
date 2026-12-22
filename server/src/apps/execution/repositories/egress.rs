@@ -306,9 +306,14 @@ pub(crate) async fn external_agent_gateway_active(
 	operation_id: Uuid,
 	tenant: &str,
 ) -> aidash_application::Result<()> {
-	require_active_external_agent_operation(store, operation_id, tenant, None)
-		.await
-		.map(|_| ())
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			require_active_external_agent_operation(outside, store, operation_id, tenant, None)
+				.await
+				.map(|_| ())
+		},
+	))
+	.await
 }
 
 /// Whether one External service may be used from a Scratch Space now.
