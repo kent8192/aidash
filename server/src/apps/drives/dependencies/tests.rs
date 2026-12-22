@@ -98,9 +98,22 @@ impl Fixture {
 			"pin_snapshot":pin,
 			"snapshot_prefix":prefix
 		});
-		tools::invoke(&self.store, access, run, "file_read", input, "read")
-			.await
-			.unwrap()
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				tools::invoke(
+					outside,
+					&self.store,
+					access,
+					run,
+					"file_read",
+					input,
+					"read",
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap()
 	}
 
 	async fn publish(
@@ -243,19 +256,25 @@ async fn drive_file_read_paginates_from_inside_a_utf8_character(
 	for (effective, next, content) in [(1, Some(4), "日"), (4, Some(7), "本"), (7, None, "語z")]
 	{
 		let access = Access::begin(&f.store, &f.identity).await.unwrap();
-		let page = tools::invoke(
-			&f.store,
-			access,
-			&reader,
-			"file_read",
-			json!({
-				"drive":{"node":node,"path":path,"version":version},
-				"representation":"text",
-				"offset":offset,
-				"max_bytes":4
-			}),
-			"read",
-		)
+		let page = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				tools::invoke(
+					outside,
+					&f.store,
+					access,
+					&reader,
+					"file_read",
+					json!({
+						"drive":{"node":node,"path":path,"version":version},
+						"representation":"text",
+						"offset":offset,
+						"max_bytes":4
+					}),
+					"read",
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap();
 		assert_eq!(page["encoding"], "utf8");
@@ -287,17 +306,23 @@ async fn drive_file_read_refuses_a_foreign_address_even_when_the_name_exists_loc
 	);
 	let reader = f.run().await;
 	let access = Access::begin(&f.store, &f.identity).await.unwrap();
-	let error = tools::invoke(
-		&f.store,
-		access,
-		&reader,
-		"file_read",
-		json!({
-			"drive":{"node":format!("aidash://other/{}", f.node),"path":"a","version":version},
-			"representation":"metadata"
-		}),
-		"read",
-	)
+	let error = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			tools::invoke(
+				outside,
+				&f.store,
+				access,
+				&reader,
+				"file_read",
+				json!({
+					"drive":{"node":format!("aidash://other/{}", f.node),"path":"a","version":version},
+					"representation":"metadata"
+				}),
+				"read",
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap_err();
 	assert!(matches!(error, Error::Invalid(message)

@@ -647,6 +647,26 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 	.execute(&mut *tx)
 	.await
 	.unwrap();
+	let deliver = async |tx: &mut crate::database::native::Transaction,
+	                     target_thread: Uuid,
+	                     id: Uuid,
+	                     producer: Option<Uuid>,
+	                     run: Uuid| {
+		use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+		crate::apps::identity::services::run_inputs::publish(
+			&mut **tx,
+			target_thread,
+			&Publication {
+				content: Content::new(ContentKind::Message, id),
+				producer,
+				audience: Audience::Run(run),
+				subnode_handoff: false,
+			},
+		)
+		.await
+		.unwrap();
+	};
+	deliver(&mut tx, thread, message.id, Some(member), conductor).await;
 	AuthorizationRunRead::record_sources(
 		&mut *tx,
 		conductor,
@@ -659,6 +679,7 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 		.message_in(&mut tx, source_thread, "alice", "Request", None)
 		.await
 		.unwrap();
+	deliver(&mut tx, source_thread, journal_input.id, None, provenance).await;
 	AuthorizationRunRead::record_sources(
 		&mut *tx,
 		provenance,

@@ -2,7 +2,7 @@
 use crate::{Result, store::Store};
 use std::{future::Future, pin::Pin};
 
-pub(super) type IsolatedLoop = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
+pub(crate) type IsolatedLoop = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
 
 /// Run independent background loops on distinct Tokio tasks through the shared
 /// `aidash_application::TaskGroup` fail-fast boundary (ADR 0220, ADR 0224,
@@ -17,7 +17,7 @@ pub(super) async fn join_isolated(loops: impl IntoIterator<Item = IsolatedLoop>)
 
 /// Like [`join_isolated`], registering the coordinator and every loop with a
 /// caller-owned surviving [`aidash_application::task_group::DrainSupervisor`].
-pub(super) async fn join_isolated_under(
+pub(crate) async fn join_isolated_under(
 	supervisor: &aidash_application::task_group::DrainSupervisor,
 	loops: impl IntoIterator<Item = IsolatedLoop>,
 ) -> Result<()> {

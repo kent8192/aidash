@@ -82,10 +82,15 @@ async fn start(
 	cluster::observe(
 		store,
 		std::time::Instant::now(),
-		&runner
-			.request("GET", "/v2/storage-capacity", None)
-			.await
-			.unwrap(),
+		&crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				runner
+					.request(outside, "GET", "/v2/storage-capacity", None)
+					.await
+			},
+		))
+		.await
+		.unwrap(),
 	);
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let placed = place(store, &mut tx, tenant, space, task.id, &settings)

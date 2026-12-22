@@ -168,6 +168,7 @@ impl DecisionProvider for Provider {
 	}
 	async fn prepare(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		_: usize,
 		request: &PreparedRequest,
 		_: Uuid,
@@ -803,23 +804,29 @@ async fn judge_call(
 		cycle: 0,
 		retry: 0,
 	};
-	DecisionGate {
-		authority: &authority,
-		journal: &journal,
-		provider,
-	}
-	.judge_approval(&Judgement {
-		boundary: &boundary,
-		decider: &decider,
-		definition: &definition,
-		now: Utc::now(),
-		approval: APPROVAL,
-		context: &run.context,
-		people: &people,
-		instructions: "Follow the task",
-		pending: &pending,
-		tool: &tool,
-	})
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		DecisionGate {
+			authority: &authority,
+			journal: &journal,
+			provider,
+		}
+		.judge_approval(
+			outside,
+			&Judgement {
+				boundary: &boundary,
+				decider: &decider,
+				definition: &definition,
+				now: Utc::now(),
+				approval: APPROVAL,
+				context: &run.context,
+				people: &people,
+				instructions: "Follow the task",
+				pending: &pending,
+				tool: &tool,
+			},
+		)
+		.await
+	}))
 	.await
 }
 

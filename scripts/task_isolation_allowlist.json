@@ -3,46 +3,6 @@
   "description": "ADR 0234 site-scoped task-isolation approved roots and provisional baseline allowlist (PR 4-8 shrink and finalize this table).",
   "entries": [
     {
-      "path": "crates/aidash-application/src/task_group.rs",
-      "site": "impl TaskGroup::push_inner",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Shared TaskGroup JoinSet and spawn_isolated implementation (ADR 0234)."
-    },
-    {
-      "path": "crates/aidash-application/src/task_group.rs",
-      "site": "run_child_body",
-      "kind": "outside-tx-root",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Approved task execution root issuer (ADR 0234)."
-    },
-    {
-      "path": "crates/aidash-application/src/task_group.rs",
-      "site": "spawn_inner",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Shared TaskGroup JoinSet and spawn_isolated implementation (ADR 0234)."
-    },
-    {
-      "path": "server/src/database/provider_io.rs",
-      "site": "run_root",
-      "kind": "outside-tx-root",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Approved task execution root issuer (ADR 0234)."
-    },
-    {
-      "path": "enterprise/crates/aidash-broker/src/lib.rs",
-      "site": "broker_root",
-      "kind": "outside-tx-root",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Stateless broker HTTP forwarding has no database pool; issues a strict root asserting no open DB transaction (ADR 0234)."
-    },
-    {
       "path": "crates/aidash-application/src/activation.rs",
       "site": "publish",
       "kind": "mux",
@@ -81,6 +41,30 @@
       "count": 1,
       "stage": "PR 7",
       "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+    },
+    {
+      "path": "crates/aidash-application/src/task_group.rs",
+      "site": "impl TaskGroup::push_inner",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Shared TaskGroup JoinSet and spawn_isolated implementation (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-application/src/task_group.rs",
+      "site": "run_child_body",
+      "kind": "outside-tx-root",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Approved task execution root issuer (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-application/src/task_group.rs",
+      "site": "spawn_inner",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Shared TaskGroup JoinSet and spawn_isolated implementation (ADR 0234)."
     },
     {
       "path": "crates/aidash-application/src/transactions/authority/control.rs",
@@ -532,6 +516,14 @@
     },
     {
       "path": "enterprise/crates/aidash-broker/src/lib.rs",
+      "site": "broker_root",
+      "kind": "outside-tx-root",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Stateless broker HTTP forwarding has no database pool; issues a strict root asserting no open DB transaction (ADR 0234)."
+    },
+    {
+      "path": "enterprise/crates/aidash-broker/src/lib.rs",
       "site": "impl Broker::key",
       "kind": "raw-spawn",
       "count": 1,
@@ -589,14 +581,6 @@
     {
       "path": "server/src/apps/drives/index.rs",
       "site": "rebuild_pending",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/drives/index.rs",
-      "site": "rebuild_pending",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -605,14 +589,6 @@
     {
       "path": "server/src/apps/drives/index.rs",
       "site": "run_plan",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/drives/index.rs",
-      "site": "tick",
       "kind": "mux",
       "count": 1,
       "stage": "PR 7",
@@ -669,14 +645,6 @@
     {
       "path": "server/src/apps/drives/maintenance.rs",
       "site": "run",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/drives/views.rs",
-      "site": "browse_inner",
       "kind": "mux",
       "count": 1,
       "stage": "PR 7",
@@ -1881,22 +1849,6 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/task_pods/inspection.rs",
-      "site": "finish_list",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/task_pods/outbox.rs",
-      "site": "run_due",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
     },
     {
       "path": "server/src/apps/execution/repositories/task_pods/pool.rs",
@@ -3379,14 +3331,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/knowledge/repositories/reembedding.rs",
-      "site": "sweep",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
       "path": "server/src/apps/knowledge/repositories/remote_journal.rs",
       "site": "impl JournalRepository for Repository::begin",
       "kind": "tx-owner",
@@ -4457,6 +4401,22 @@
       "count": 1,
       "stage": "PR 4-5",
       "reason": "Provisional #1967 adapter until WorkerStep and provider paths thread &mut OutsideTx."
+    },
+    {
+      "path": "server/src/database/provider_io.rs",
+      "site": "map_isolated_roots",
+      "kind": "mux",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Bounds concurrent try_isolated_root child tasks to limit; each item runs on its own Tokio task and OutsideTx root (ADR 0234)."
+    },
+    {
+      "path": "server/src/database/provider_io.rs",
+      "site": "run_root",
+      "kind": "outside-tx-root",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Approved task execution root issuer (ADR 0234)."
     },
     {
       "path": "server/src/database/scope.rs",

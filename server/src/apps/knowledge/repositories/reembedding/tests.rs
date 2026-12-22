@@ -205,10 +205,16 @@ async fn only_the_current_owner_can_publish_even_after_reclaiming_the_same_revis
 ) {
 	let database = database.await;
 	let f = Fixture::new(&database, bounds).await;
-	let (a, b) = tokio::join!(
-		prepare(&f.store, TENANT, f.revision),
-		prepare(&f.store, TENANT, f.revision)
-	);
+	let mut results = crate::database::provider_io::map_isolated_roots([0, 1], 2, |_| {
+		let store = f.store.clone();
+		let revision = f.revision;
+		move |outside| {
+			Box::pin(async move { prepare_with_outside(&store, outside, TENANT, revision).await })
+		}
+	})
+	.await;
+	let b = results.pop().unwrap().unwrap();
+	let a = results.pop().unwrap().unwrap();
 	let old = match (a.unwrap(), b.unwrap()) {
 		(Some(build), None) | (None, Some(build)) => build,
 		_ => panic!("exactly one sweep must own the switch"),
@@ -885,7 +891,11 @@ async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
 	f.provider.delay.store(true, Ordering::SeqCst);
 	let repository = crate::bootstrap::semantic_indexing_repository(&f.store);
 	let vector = crate::bootstrap::semantic_transport(&f.store);
-	let worker = aidash_application::semantic::process(&repository, &vector, pending.id);
+	let worker = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			aidash_application::semantic::process(outside, &repository, &vector, pending.id).await
+		},
+	));
 	let writer = async {
 		f.provider.accepted.notified().await;
 		// Stop configuration between its Thread lock and active entry locks.

@@ -557,6 +557,7 @@ async fn web_request_rechecks_the_destination_before_a_redirect_connection() {
 					Ok(())
 				})
 				.await
+				.map(|_| ())
 			},
 		))
 		.await;
@@ -593,6 +594,7 @@ async fn web_request_stops_after_ten_redirects() {
 					Ok(())
 				})
 				.await
+				.map(|_| ())
 			},
 		))
 		.await;

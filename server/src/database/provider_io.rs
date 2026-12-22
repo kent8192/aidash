@@ -199,6 +199,34 @@ where
 	isolated_root_under(supervisor, move |_child| Box::pin(work)).await
 }
 
+/// Run `items` with at most `limit` concurrent items, giving each item its
+/// own isolated Tokio task and `&mut OutsideTx` root via [`try_isolated_root`]
+/// so concurrent items never share a root or per-task transaction count
+/// (ADR 0234). Dropping this future aborts every in-flight child task while
+/// preserving its [`DrainSupervisor`] cleanup fence.
+pub(crate) async fn map_isolated_roots<I, T, W>(
+	items: impl IntoIterator<Item = I>,
+	limit: usize,
+	mut work: impl FnMut(I) -> W,
+) -> Vec<std::result::Result<T, DrainError>>
+where
+	W: for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+		+ Send
+		+ 'static,
+	T: Send + 'static,
+{
+	use futures_util::StreamExt as _;
+	let limit = limit.max(1);
+	futures_util::stream::iter(items)
+		.map(|item| {
+			let job = work(item);
+			async move { try_isolated_root(job).await }
+		})
+		.buffer_unordered(limit)
+		.collect()
+		.await
+}
+
 /// Refuse a provider call while this task holds a transaction (ADR 0224).
 /// `call` names the call in the panic message.
 #[track_caller]
@@ -539,11 +567,12 @@ mod tests {
 
 		let parent_supervisor = supervisor.clone();
 		let parent = run_owner(run_root(async move |outside| {
-			let mut group = TaskGroup::new();
+			let mut group = aidash_application::TaskGroup::new();
 			group
 				.try_spawn_with_context(
 					outside,
-					ChildContext::new().abort_under(parent_supervisor),
+					aidash_application::task_group::ChildContext::new()
+						.abort_under(parent_supervisor),
 					async move {
 						try_isolated_root(move |_child| {
 							Box::pin(async move {

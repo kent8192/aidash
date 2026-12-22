@@ -1993,7 +1993,7 @@ mod tests {
 		let baseline = in_flight_count();
 		let nowait_sql = nowait_label_sql();
 
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			[lock_row_and_report_identity(
 				pool,
@@ -2072,7 +2072,7 @@ mod tests {
 		let baseline = in_flight_count();
 		let nowait_sql = nowait_label_sql();
 
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			[lock_row_and_report_identity(
 				pool,
@@ -2171,7 +2171,7 @@ mod tests {
 		let nowait_sql = nowait_label_sql();
 
 		let advisory_lock_key = after_identity.then_some(2015_0234_i64);
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			[lock_row_and_report_identity(
 				pool,
@@ -2316,7 +2316,7 @@ mod tests {
 				drop(tx);
 				Ok(())
 			});
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			[child],
 		));
@@ -2585,7 +2585,7 @@ mod tests {
 				drop(tx);
 				Ok(())
 			});
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			[child],
 		));
@@ -2735,7 +2735,7 @@ mod tests {
 			loops.push(child);
 		}
 
-		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&supervisor,
 			loops,
 		));
@@ -3002,7 +3002,7 @@ mod tests {
 		let sup1 = aidash_application::task_group::DrainSupervisor::new(1);
 		let s1 = Arc::new(tokio::sync::Notify::new());
 		let (id1_tx, id1_rx) = tokio::sync::oneshot::channel();
-		let mut p1 = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut p1 = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&sup1,
 			[lock_row_and_report_identity(
 				pool.clone(),
@@ -3031,7 +3031,7 @@ mod tests {
 		let sup2 = aidash_application::task_group::DrainSupervisor::new(1);
 		let s2 = Arc::new(tokio::sync::Notify::new());
 		let (id2_tx, id2_rx) = tokio::sync::oneshot::channel();
-		let mut p2 = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut p2 = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&sup2,
 			[lock_row_and_report_identity(
 				pool.clone(),
@@ -3110,7 +3110,7 @@ mod tests {
 			let sup = aidash_application::task_group::DrainSupervisor::new(1);
 			let started = Arc::new(tokio::sync::Notify::new());
 			let (id_tx, id_rx) = tokio::sync::oneshot::channel();
-			let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+			let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 				&sup,
 				[advisory_lock_and_report_identity(
 					pools[index].clone(),
@@ -3156,7 +3156,7 @@ mod tests {
 		let sup5 = aidash_application::task_group::DrainSupervisor::new(1);
 		let s5 = Arc::new(tokio::sync::Notify::new());
 		let (id5_tx, id5_rx) = tokio::sync::oneshot::channel();
-		let mut p5 = Box::pin(crate::database::provider_io::join_isolated_under(
+		let mut p5 = Box::pin(crate::capabilities::reclamation::join_isolated_under(
 			&sup5,
 			[advisory_lock_and_report_identity(
 				pools[LONG_LIVED].clone(),

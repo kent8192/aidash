@@ -44,19 +44,23 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 		.columns(&["tenant", "revision"])
 		.fetch_all(store.pool.in_scope(&scope))
 		.await?;
-	// Claim inside each slot. A slow provider must not reserve the other
-	// Tenants' deadlines or block all local activations behind its reply.
-	use futures_util::StreamExt as _;
-	futures_util::stream::iter(tenants)
-		.for_each_concurrent(2, |(tenant, revision)| async move {
-			if let Err(error) = rebuild(store, &tenant, revision).await {
-				tracing::warn!(%tenant, revision, %error, "tenant re-embedding is pending");
-			}
-		})
-		.await;
+	// Claim inside each slot on its own isolated task so concurrent Tenants
+	// never share an OutsideTx root or hold up local activations behind a slow reply.
+	let _ = crate::database::provider_io::map_isolated_roots(tenants, 2, |(tenant, revision)| {
+		let store = store.clone();
+		move |outside| {
+			Box::pin(async move {
+				if let Err(error) = rebuild_with_outside(&store, outside, &tenant, revision).await {
+					tracing::warn!(%tenant, revision, %error, "tenant re-embedding is pending");
+				}
+			})
+		}
+	})
+	.await;
 	Ok(())
 }
 
+#[cfg(test)]
 fn rebuild<'a>(
 	store: &'a Store,
 	tenant: &'a str,
@@ -68,6 +72,18 @@ fn rebuild<'a>(
 		}
 		Ok(())
 	})
+}
+
+async fn rebuild_with_outside(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	revision: i64,
+) -> Result<()> {
+	if let Some(build) = prepare_with_outside(store, outside, tenant, revision).await? {
+		build.activate(store).await?;
+	}
+	Ok(())
 }
 
 struct PreparedSwitch {
@@ -87,6 +103,7 @@ impl PreparedSwitch {
 	}
 }
 
+#[cfg(test)]
 async fn prepare(store: &Store, tenant: &str, revision: i64) -> Result<Option<PreparedSwitch>> {
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| prepare_with_outside(store, outside, tenant, revision).await,
