@@ -26,6 +26,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod script;
+
 const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
 const BASE: &str = "/opt/aidash/aidash-pod-helper";
 fn now() -> f64 {
@@ -252,6 +254,14 @@ impl Controller {
 		guarded.extend(command);
 		Ok(guarded)
 	}
+	/// The output a command may keep. A script's has a frame around it.
+	fn output_limit(&self, kind: &Value) -> u64 {
+		if kind == crate::script::KIND {
+			crate::script::OUTPUT_BYTES as u64
+		} else {
+			self.config["output_bytes"].as_u64().unwrap_or(8388608)
+		}
+	}
 	fn touch(&self, pod: &str, uid: &str) -> Reply<()> {
 		let path = self.space_file(pod);
 		if path.try_exists().map_err(|_| unavailable())? {
@@ -376,7 +386,7 @@ impl Controller {
 			if r["status"] == "stopped" {
 				r["stop_reason"] = r["requested_stop_reason"].clone()
 			}
-			let mut remaining = self.config["output_bytes"].as_u64().unwrap_or(8388608) as usize;
+			let mut remaining = self.output_limit(&r["kind"]) as usize;
 			let mut truncated = result["output_truncated"] == true
 				|| result["truncated"] == true
 				|| result["output_incomplete"] == true;
@@ -458,6 +468,11 @@ impl Controller {
 					] {
 						adopted[key] = r[key].clone()
 					}
+					if r["kind"] == crate::script::KIND {
+						// Nothing of a script outlives it.
+						adopted["stop_pending"] = json!(true);
+						adopted["requested_stop_reason"] = json!("stopped");
+					}
 					self.persist(&adopted)?;
 					self.track_command(left.to_owned());
 				}
@@ -486,6 +501,11 @@ impl Controller {
 				&& r["exit_code"] == 0
 			{
 				self.fold_notice(r).await;
+			}
+			if r["status"] != "completed"
+				&& let Some(folder) = r["staged"].as_str()
+			{
+				self.unstage(&pod, folder).await;
 			}
 		}
 		r["stop_pending"] = json!(false);
@@ -662,7 +682,12 @@ impl Controller {
 		if let Some(d) = client_digest {
 			r["client_digest"] = json!(d)
 		}
-		for k in ["session_operation_id", "session_replaced"] {
+		for k in [
+			"session_operation_id",
+			"session_replaced",
+			"image_digest",
+			"staged",
+		] {
 			if let Some(v) = b.get(k) {
 				r[k] = v.clone()
 			}
@@ -694,10 +719,7 @@ impl Controller {
 			deadline,
 			uid,
 			req.code,
-			self.config["output_bytes"]
-				.as_u64()
-				.unwrap_or(8388608)
-				.to_string(),
+			self.output_limit(&r["kind"]).to_string(),
 			"proof-stdin".into(),
 		];
 		let mut input = String::new();

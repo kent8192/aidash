@@ -65,7 +65,7 @@ fn rfc3339_utc(secs: i64) -> String {
 		.to_string()
 }
 
-fn extract_sha256_digest(raw: &str) -> Option<String> {
+pub(crate) fn extract_sha256_digest(raw: &str) -> Option<String> {
 	let cleaned = raw
 		.strip_prefix("containerd://")
 		.or_else(|| raw.strip_prefix("docker-pullable://"))

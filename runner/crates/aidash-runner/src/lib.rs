@@ -130,6 +130,16 @@ fn routes(p: Plane) -> Router {
 	] {
 		app = app.route(path, any(dispatch).layer(DefaultBodyLimit::max(16 << 20)));
 	}
+	for path in [
+		"/v2/script-tests",
+		"/v2/scripts/run",
+		"/v3/tasks/{task}/scripts/run",
+	] {
+		app = app.route(
+			path,
+			any(dispatch).layer(DefaultBodyLimit::max(script::BODY_BYTES)),
+		);
+	}
 	app.route(
 		"/v2/document-jobs",
 		post(dispatch).layer(DefaultBodyLimit::max(23 << 20)),
@@ -179,6 +189,7 @@ mod external_agent;
 mod guest;
 mod isolated;
 mod journal;
+mod script;
 mod task_pods;
 use aidash_runner_protocol::ExecutionPodErrorCode;
 pub use controller::Controller;

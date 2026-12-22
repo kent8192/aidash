@@ -19,6 +19,7 @@ pub struct Controller {
 	pub(crate) execution_lock: Lock,
 	pub(crate) allocation_lock: Lock,
 	pub(crate) isolated_lock: Lock,
+	pub(crate) scripts: Arc<script::Works>,
 	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
 	pub(crate) storage_samples: Arc<std::sync::Mutex<HashMap<(String, u64), Value>>>,
 	pub(crate) observations: Arc<std::sync::Mutex<task_pods::ObservationState>>,
@@ -48,6 +49,7 @@ impl Controller {
 			execution_lock: Default::default(),
 			allocation_lock: Default::default(),
 			isolated_lock: Default::default(),
+			scripts: Default::default(),
 			resolved_image_source,
 			storage_samples: Default::default(),
 			observations: Arc::new(std::sync::Mutex::new(task_pods::ObservationState::new())),
@@ -319,6 +321,9 @@ impl ControlPlane for Controller {
 		if family("/v2/journal-eval/sessions") || family("/v2/document-jobs") {
 			return self.isolated(&p, b).await;
 		}
+		if path == aidash_runner_protocol::script::TEST_PATH {
+			return self.script_test(&p, b).await;
+		}
 		if path == "/v2/allocations" && p.method == "GET" {
 			return self.allocations().await;
 		}
@@ -353,6 +358,7 @@ impl ControlPlane for Controller {
 				.guest(task, route, b)
 				.await
 				.map(|v| Json(v).into_response()),
+			"scripts" => self.script(task, route, b).await,
 			"pods" | "commands" | "runs" | "background" | "changes" | "viewers" => {
 				self.execution(&p, b).await
 			}

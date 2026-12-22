@@ -405,7 +405,7 @@ fn activity(root: &Path) -> std::io::Result<(usize, f64)> {
 }
 
 impl Controller {
-	fn isolated_root(&self) -> PathBuf {
+	pub(crate) fn isolated_root(&self) -> PathBuf {
 		self.root.join("isolated")
 	}
 	fn isolated_input_path(&self, op: Uuid) -> PathBuf {
@@ -543,6 +543,13 @@ impl Controller {
 				let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
 					continue;
 				};
+				if name.starts_with("script-") && name.ends_with(".json") {
+					// Its Pod is gone now, and an example test may run again.
+					if read(&path)?["termination_confirmed"] != true {
+						fs::remove_file(&path)?;
+					}
+					continue;
+				}
 				if !(name.starts_with("document-") || name.starts_with("query-"))
 					|| !name.ends_with(".json")
 				{
@@ -594,7 +601,7 @@ impl Controller {
 		}
 		Ok(())
 	}
-	async fn retire_isolated(&self, operation: Uuid) -> Reply<()> {
+	pub(crate) async fn retire_isolated(&self, operation: Uuid) -> Reply<()> {
 		let name = format!("operation-{operation}");
 		if let Some(pod) = self.kube.get(&name).await.map_err(|_| unavailable())? {
 			let instance = self.index()?.instance.to_string();
@@ -624,7 +631,7 @@ impl Controller {
 					"area_id": operation.to_string(),
 					"pod_uid": uid,
 					"epoch": 1,
-					"image": self.config["image"],
+					"image": crate::admission::image(&pod),
 					"container_id": cid,
 				});
 				let proof = self.guard_call(&guard, &term).await?;

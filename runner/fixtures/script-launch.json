@@ -1,0 +1,128 @@
+{
+  "run": {
+    "profile": "script_tool",
+    "operation_id": "00000000-0000-0000-0000-000000000022",
+    "scratch_space_id": "00000000-0000-0000-0000-000000000001",
+    "run_id": "00000000-0000-0000-0000-000000000002",
+    "node": "calm-river-abcd1234",
+    "program": {
+      "language": "python",
+      "source": "import json, os, sys, sums\nrows = json.load(sys.stdin)['rows']\nprint(json.dumps({'node': os.environ['AIDASH_NODE'], 'total': sums.total(rows)}))\n",
+      "effects": ["records:read"],
+      "bundled_app": false,
+      "artifacts": [
+        {
+          "ecosystem": "pypi",
+          "name": "sums",
+          "version": "1.0.0",
+          "filename": "sums-1.0.0-py3-none-any.whl",
+          "size": 150,
+          "digest": "29c206d8ec2dbe8d69284725995d6ed9f44a9c3ad4be5578f37e1a23a452fcba",
+          "data": "UEsDBBQAAAAAAAAAIQC39XdqJgAAACYAAAAHAAAAc3Vtcy5weWRlZiB0b3RhbChyb3dzKToKICAgIHJldHVybiBzdW0ocm93cykKUEsBAhQDFAAAAAAAAAAhALf1d2omAAAAJgAAAAcAAAAAAAAAAAAAAIABAAAAAHN1bXMucHlQSwUGAAAAAAEAAQA1AAAASwAAAAAA"
+        }
+      ]
+    },
+    "input": {
+      "rows": [1, 2.5, 4],
+      "memo": "売上"
+    },
+    "proxy_credential": "fixture",
+    "seconds": 600
+  },
+  "run_payload": "{\"language\":\"python\",\"source\":\"import json, os, sys, sums\\nrows = json.load(sys.stdin)['rows']\\nprint(json.dumps({'node': os.environ['AIDASH_NODE'], 'total': sums.total(rows)}))\\n\",\"effects\":[\"records:read\"],\"bundled_app\":false,\"node\":\"calm-river-abcd1234\",\"input\":{\"rows\":[1,2.5,4],\"memo\":\"売上\"},\"mock_models\":null,\"seconds\":600,\"artifacts\":[{\"ecosystem\":\"pypi\",\"name\":\"sums\",\"version\":\"1.0.0\",\"filename\":\"sums-1.0.0-py3-none-any.whl\",\"size\":150,\"digest\":\"29c206d8ec2dbe8d69284725995d6ed9f44a9c3ad4be5578f37e1a23a452fcba\",\"data\":\"UEsDBBQAAAAAAAAAIQC39XdqJgAAACYAAAAHAAAAc3Vtcy5weWRlZiB0b3RhbChyb3dzKToKICAgIHJldHVybiBzdW0ocm93cykKUEsBAhQDFAAAAAAAAAAhALf1d2omAAAAJgAAAAcAAAAAAAAAAAAAAIABAAAAAHN1bXMucHlQSwUGAAAAAAEAAQA1AAAASwAAAAAA\"}]}",
+  "test": {
+    "profile": "script_example",
+    "operation_id": "00000000-0000-0000-0000-000000000023",
+    "usage_tenant": "fixture",
+    "program": {
+      "language": "python",
+      "source": "import json, aidash\nprint(json.dumps(aidash.model.generate('summary@1', 'hi')))\n",
+      "effects": ["model:summary@1"],
+      "bundled_app": false,
+      "artifacts": []
+    },
+    "input": null,
+    "mock_models": {
+      "summary@1": [null]
+    },
+    "seconds": 30
+  },
+  "test_payload": "{\"language\":\"python\",\"source\":\"import json, aidash\\nprint(json.dumps(aidash.model.generate('summary@1', 'hi')))\\n\",\"effects\":[\"model:summary@1\"],\"bundled_app\":false,\"node\":null,\"input\":null,\"mock_models\":{\"summary@1\":[null]},\"seconds\":30,\"artifacts\":[]}",
+  "frames": [
+    {
+      "of": {
+        "stdout": "{\"node\":\"calm-river-abcd1234\",\"total\":7.5}\n",
+        "exit_code": 0,
+        "stderr": "",
+        "overflow": false
+      },
+      "stdout": "\u001eaidash-duty-script-output\n{\"node\":\"calm-river-abcd1234\",\"total\":7.5}\n",
+      "exit": 0,
+      "status": "completed",
+      "output": {
+        "node": "calm-river-abcd1234",
+        "total": 7.5
+      }
+    },
+    {
+      "of": {
+        "stdout": "null",
+        "exit_code": 0,
+        "stderr": "",
+        "overflow": false
+      },
+      "stdout": "\u001eaidash-duty-script-output\nnull",
+      "exit": 0,
+      "status": "completed",
+      "output": null
+    },
+    {
+      "of": {
+        "stdout": "{\"part\": 1}",
+        "exit_code": 3,
+        "stderr": "Traceback\nValueError: no such invoice\n",
+        "overflow": false
+      },
+      "stdout": "\u001eaidash-duty-script-output\n{\"part\": 1}\n\u001eaidash-duty-script-error 3\nTraceback\nValueError: no such invoice\n",
+      "exit": 0,
+      "status": "failed",
+      "error": "the script exited with 3: Traceback\nValueError: no such invoice"
+    },
+    {
+      "of": {
+        "stdout": "",
+        "exit_code": 1,
+        "stderr": "",
+        "overflow": true
+      },
+      "stdout": "\u001eaidash-duty-script-output\n\n\u001eaidash-duty-script-error 1\nscript stdout exceeded 8388608 byte limit\n",
+      "exit": 0,
+      "status": "failed",
+      "error": "the script exited with 1: script stdout exceeded 8388608 byte limit"
+    },
+    {
+      "of": {
+        "stdout": "",
+        "exit_code": 124,
+        "stderr": "",
+        "overflow": false
+      },
+      "stdout": "\u001eaidash-duty-script-output\n\n\u001eaidash-duty-script-error 124\n",
+      "exit": 0,
+      "status": "failed",
+      "error": "the script exited with 124"
+    },
+    {
+      "of": {
+        "stdout": "",
+        "exit_code": 124,
+        "stderr": "the script timed out",
+        "overflow": false
+      },
+      "stdout": "\u001eaidash-duty-script-output\n\n\u001eaidash-duty-script-error 124\nthe script timed out",
+      "exit": 124,
+      "status": "timed_out",
+      "error": "the script did not end within its time limit"
+    }
+  ]
+}

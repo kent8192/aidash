@@ -3,6 +3,8 @@
 mod cluster;
 #[path = "control/external.rs"]
 mod external;
+#[path = "control/scripts.rs"]
+mod scripts;
 use aidash_runner::{Auth, Controller, serve};
 use aidash_runner_protocol::{CommandResult, control::Refusal, task::LeaseReport};
 use cluster::Cluster;

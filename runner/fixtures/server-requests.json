@@ -546,6 +546,85 @@
   },
   {
     "body": {
+      "input": {
+        "memo": "売上",
+        "rows": [
+          1,
+          2.5,
+          4
+        ]
+      },
+      "lease_expires_at": 1800000030,
+      "node": "calm-river-abcd1234",
+      "operation_id": "00000000-0000-0000-0000-000000000022",
+      "placement": {
+        "base_manifest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "capacity": {
+          "cpu_millis": 1000,
+          "memory_bytes": 2147483648,
+          "storage_bytes": 10737418240
+        },
+        "layer_id": "00000000-0000-0000-0000-000000000006",
+        "manifest_bytes": 2,
+        "pod_generation": 1,
+        "pod_id": "00000000-0000-0000-0000-000000000005",
+        "scratch_space_id": "00000000-0000-0000-0000-000000000001",
+        "task_generation": 1,
+        "task_id": "00000000-0000-0000-0000-000000000004"
+      },
+      "profile": "script_tool",
+      "program": {
+        "artifacts": [
+          {
+            "data": "UEsDBBQAAAAAAAAAIQC39XdqJgAAACYAAAAHAAAAc3Vtcy5weWRlZiB0b3RhbChyb3dzKToKICAgIHJldHVybiBzdW0ocm93cykKUEsBAhQDFAAAAAAAAAAhALf1d2omAAAAJgAAAAcAAAAAAAAAAAAAAIABAAAAAHN1bXMucHlQSwUGAAAAAAEAAQA1AAAASwAAAAAA",
+            "digest": "29c206d8ec2dbe8d69284725995d6ed9f44a9c3ad4be5578f37e1a23a452fcba",
+            "ecosystem": "pypi",
+            "filename": "sums-1.0.0-py3-none-any.whl",
+            "name": "sums",
+            "size": 150,
+            "version": "1.0.0"
+          }
+        ],
+        "bundled_app": false,
+        "effects": [
+          "records:read"
+        ],
+        "language": "python",
+        "source": "import json, os, sys, sums\nrows = json.load(sys.stdin)['rows']\nprint(json.dumps({'node': os.environ['AIDASH_NODE'], 'total': sums.total(rows)}))\n"
+      },
+      "proxy_credential": "fixture",
+      "run_id": "00000000-0000-0000-0000-000000000002",
+      "scratch_space_id": "00000000-0000-0000-0000-000000000001",
+      "seconds": 600
+    },
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/scripts/run"
+  },
+  {
+    "body": {
+      "lease_expires_at": 1800000030,
+      "operation_id": "00000000-0000-0000-0000-000000000022",
+      "placement": {
+        "base_manifest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "capacity": {
+          "cpu_millis": 1000,
+          "memory_bytes": 2147483648,
+          "storage_bytes": 10737418240
+        },
+        "layer_id": "00000000-0000-0000-0000-000000000006",
+        "manifest_bytes": 2,
+        "pod_generation": 1,
+        "pod_id": "00000000-0000-0000-0000-000000000005",
+        "scratch_space_id": "00000000-0000-0000-0000-000000000001",
+        "task_generation": 1,
+        "task_id": "00000000-0000-0000-0000-000000000004"
+      },
+      "run_id": "00000000-0000-0000-0000-000000000002",
+      "scratch_space_id": "00000000-0000-0000-0000-000000000001"
+    },
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/scripts/stop"
+  },
+  {
+    "body": {
       "lease_expires_at": 1800000030,
       "placement": {
         "base_manifest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
@@ -924,5 +1003,29 @@
       "usage_tenant": "fixture"
     },
     "path": "/v2/document-jobs"
+  },
+  {
+    "body": {
+      "input": null,
+      "mock_models": {
+        "summary@1": [
+          null
+        ]
+      },
+      "operation_id": "00000000-0000-0000-0000-000000000023",
+      "profile": "script_example",
+      "program": {
+        "artifacts": [],
+        "bundled_app": false,
+        "effects": [
+          "model:summary@1"
+        ],
+        "language": "python",
+        "source": "import json, aidash\nprint(json.dumps(aidash.model.generate('summary@1', 'hi')))\n"
+      },
+      "seconds": 30,
+      "usage_tenant": "fixture"
+    },
+    "path": "/v2/script-tests"
   }
 ]

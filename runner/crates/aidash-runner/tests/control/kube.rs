@@ -19,6 +19,24 @@ use std::{
 	time::Duration,
 };
 
+/// What the container runtime reports for a Task Pod's image and for the
+/// Runner's own.
+pub const TASK_IMAGE: &str =
+	"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub const RUNNER_IMAGE: &str =
+	"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+/// How the isolated launcher of a Script tool's example test ends.
+#[derive(Clone, Default)]
+pub enum Example {
+	/// It runs until the exec's deadline.
+	#[default]
+	Endless,
+	Exit(i64, Vec<u8>),
+	/// The connection breaks at once.
+	Lost,
+}
+
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
 pub struct Cluster {
@@ -37,8 +55,48 @@ pub struct Cluster {
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
 	port_busy: Arc<AtomicBool>,
+	/// How a supervised command ended, by its operation ID.
+	pub ends: Arc<Mutex<HashMap<String, Value>>>,
+	/// The files staged for a Script tool, by their folder.
+	pub staged: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+	pub example: Arc<Mutex<Example>>,
+	/// What the isolated launchers read, and the Pods they ran in.
+	pub examples: Arc<Mutex<Vec<(Pod, Vec<u8>)>>>,
 }
 impl Cluster {
+	/// A command's result signed like the helper's.
+	fn signed(&self, id: &str, run: &str, key: &str, fields: &Value) -> Value {
+		let mut result = json!({"operation_id":id,"run_id":run});
+		for (name, value) in fields.as_object().unwrap() {
+			result[name] = value.clone();
+		}
+		result["auth"] = json!(aidash_runner::canonical::sign_receipt(
+			&result,
+			key.as_bytes()
+		));
+		result
+	}
+	async fn launch(&self, r: Exec) -> Execution {
+		let pod = self.pods.lock().unwrap()[&r.pod].clone();
+		self.examples.lock().unwrap().push((pod, r.input));
+		let example = self.example.lock().unwrap().clone();
+		match example {
+			Example::Endless => {
+				tokio::time::sleep(r.deadline).await;
+				lost("exec deadline elapsed")
+			}
+			Example::Lost => lost("connection reset"),
+			Example::Exit(0, stdout) => output(stdout),
+			Example::Exit(code, stdout) => Execution {
+				outcome: Outcome::Remote(Box::new(
+					serde_json::from_value(json!({"status":"Failure","reason":"NonZeroExitCode",
+						"details":{"causes":[{"reason":"ExitCode","message":code.to_string()}]}}))
+					.unwrap(),
+				)),
+				..output(stdout)
+			},
+		}
+	}
 	pub fn pending(&self, name: &str) {
 		let mut claims = self.claims.lock().unwrap();
 		let claim = claims.get_mut(name).unwrap();
@@ -53,11 +111,23 @@ impl Cluster {
 		self.pods.lock().unwrap().remove(name).unwrap();
 	}
 }
+fn lost(reason: &str) -> Execution {
+	Execution {
+		stdout: Output::default(),
+		stderr: Output::default(),
+		outcome: Outcome::Unknown(reason.into()),
+	}
+}
 fn ready(mut pod: Pod) -> Pod {
+	let image = if pod.name_any().starts_with("operation-") {
+		format!("registry/runner@{RUNNER_IMAGE}")
+	} else {
+		"runner".into()
+	};
 	pod.metadata.uid = Some("00000000-0000-0000-0000-000000000012".into());
 	pod.metadata.resource_version = Some("1".into());
 	pod.spec.get_or_insert_default().node_name = Some("test".into());
-	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":"runner","state":{"running":{}}}]})).unwrap());
+	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":image,"state":{"running":{}}}],"initContainerStatuses":[{"name":"image-root","ready":true,"restartCount":0,"image":"test/image","imageID":format!("docker.io/test/image@{TASK_IMAGE}")}]})).unwrap());
 	pod
 }
 #[async_trait::async_trait]
@@ -239,6 +309,20 @@ impl KubeTransport for Cluster {
 		}
 		let cmd = r.command.join(" ");
 		let mut payload = serde_json::from_slice::<Value>(&r.input).unwrap_or(Value::Null);
+		if cmd.contains("script_launch.py") && r.command.last().is_some_and(|s| s == "stdin") {
+			return self.launch(r).await;
+		}
+		if r.command.get(1).is_some_and(|s| s == "guest-exec")
+			&& let Some(folder) = r.command.last().filter(|s| s.contains("aidash-script-"))
+		{
+			let mut staged = self.staged.lock().unwrap();
+			if r.input.is_empty() {
+				staged.remove(folder);
+			} else {
+				staged.insert(folder.clone(), r.input.clone());
+			}
+			return output(vec![]);
+		}
 		let result = if self
 			.incompatible_peer
 			.is_some_and(|peer| cmd.ends_with("--capabilities") && cmd.contains(peer))
@@ -338,13 +422,30 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains("aidash-acp") {
 			json!({"status":"stopped","reason":"cancelled"})
 		} else if r.command.get(1).is_some_and(|s| s == "stop") {
-			if let Some(proof) = self.proofs.lock().unwrap().get_mut(&r.command[2]) {
+			let id = &r.command[2];
+			let mut proofs = self.proofs.lock().unwrap();
+			// Processes a command left behind are supervised under its own key.
+			let parent = id
+				.strip_suffix(".left")
+				.and_then(|s| proofs.get(s).cloned());
+			if let Some((run, key, _)) = parent {
+				proofs.insert(id.clone(), (run, key, true));
+			} else if let Some(proof) = proofs.get_mut(id) {
 				proof.2 = true;
 			}
 			json!({"status":"stopped"})
 		} else if r.command.get(1).is_some_and(|s| s == "result") {
 			let id = &r.command[2];
-			if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
+			let ended = {
+				let ends = self.ends.lock().unwrap();
+				let proofs = self.proofs.lock().unwrap();
+				ends.get(id)
+					.zip(proofs.get(id))
+					.map(|(end, (run, key, _))| self.signed(id, run, key, end))
+			};
+			if let Some(ended) = ended {
+				ended
+			} else if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
 				if self.fail_stop_for.lock().unwrap().as_deref() == Some(id.as_str()) {
 					let mut result =
 						json!({"operation_id":id,"run_id":run,"status":"termination_unconfirmed"});

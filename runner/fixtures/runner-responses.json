@@ -160,6 +160,16 @@
     "wire": "{\"storage_state\":{\"cookies\":[],\"origins\":[]}}"
   },
   {
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/scripts/run",
+    "status": 200,
+    "wire": "{\"operation_id\":\"00000000-0000-0000-0000-000000000022\",\"status\":\"completed\",\"ok\":true,\"output\":{\"node\":\"calm-river-abcd1234\",\"total\":7.5},\"error\":null,\"image_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"termination_confirmed\":true}"
+  },
+  {
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/scripts/stop",
+    "status": 200,
+    "wire": "{\"operation_id\":\"00000000-0000-0000-0000-000000000022\",\"status\":\"cancelled\",\"ok\":false,\"error\":\"the script was stopped\",\"image_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"termination_confirmed\":true}"
+  },
+  {
     "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/quiesce",
     "status": 200,
     "wire": "{\"quiescent\":true}"
@@ -258,6 +268,11 @@
     "path": "/v2/document-jobs",
     "status": 200,
     "wire": "{\"profile\":\"document\",\"operation_id\":\"00000000-0000-0000-0000-000000000021\",\"status\":\"accepted\",\"writer_frozen\":false,\"termination_confirmed\":false,\"acknowledged\":false,\"error\":null}"
+  },
+  {
+    "path": "/v2/script-tests",
+    "status": 200,
+    "wire": "{\"operation_id\":\"00000000-0000-0000-0000-000000000023\",\"status\":\"completed\",\"ok\":true,\"output\":null,\"error\":null,\"image_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"termination_confirmed\":true}"
   },
   {
     "path": "/v3/task-pods/observations",

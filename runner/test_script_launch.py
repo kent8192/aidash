@@ -261,6 +261,31 @@ class LaunchTest(unittest.TestCase):
             with self.assertRaisesRegex(script_launch.LaunchError, "too many bytes"):
                 script_launch.unpack_npm(io.BytesIO(data), self.workdir / "p", script_launch._Budget())
 
+    def test_the_runner_and_the_launcher_agree(self) -> None:
+        # `script/tests.rs` builds these payloads and reads these frames.
+        golden = json.loads((RUNNER_DIR / "fixtures" / "script-launch.json").read_text())
+        for name, frame in (("run", 0), ("test", 1)):
+            with self.subTest(name):
+                sent = golden[f"{name}_payload"].encode()
+                done = subprocess.run(
+                    [sys.executable, "-I", "-B", str(LAUNCHER), str(self.workdir),
+                     hashlib.sha256(sent).hexdigest(), "stdin"],
+                    input=sent, capture_output=True, env={"PATH": os.environ["PATH"]}, timeout=60,
+                )
+                self.assertEqual(done.returncode, golden["frames"][frame]["exit"], done.stderr)
+                self.assertEqual(
+                    json.loads(done.stdout.removeprefix(MARK)), golden["frames"][frame]["output"]
+                )
+        for frame in golden["frames"]:
+            of = frame["of"]
+            self.assertEqual(
+                script_exec.frame_output(
+                    of["stdout"].encode(), exit_code=of["exit_code"],
+                    stderr=of["stderr"].encode(), overflow=of["overflow"],
+                ).decode(),
+                frame["stdout"],
+            )
+
     @unittest.skipUnless(HAS_DENO, "deno is not installed locally")
     def test_typescript_resolves_declared_packages_without_a_network(self) -> None:
         artifacts = [
