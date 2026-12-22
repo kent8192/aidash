@@ -295,22 +295,28 @@ fn response_media(part: &Value) -> Result<ContentPart, Failure> {
 
 /// A Responses audio part is the nested Chat part and nothing else. The API
 /// also reads `audio_url`, a sibling `format` and a PCM `sample_rate`, which
-/// the adapter never sends, so they are outside the signed authority.
+/// the adapter never sends, so they are outside the signed authority. So is a
+/// format the API refuses for every model: no stored model can route it here.
 fn response_audio(part: &Value) -> Result<ContentPart, Failure> {
 	let closed = |value: &Value, keys: [&str; 2]| {
 		value.as_object().is_some_and(|fields| {
 			fields.len() == keys.len() && keys.iter().all(|key| fields.contains_key(*key))
 		})
 	};
-	if !closed(part, ["type", "input_audio"]) || !closed(&part["input_audio"], ["data", "format"]) {
+	if !closed(part, ["type", "input_audio"])
+		|| !closed(&part["input_audio"], ["data", "format"])
+		|| part["input_audio"]["format"]
+			.as_str()
+			.is_none_or(aidash_domain::model::responses_refuses_audio)
+	{
 		return Err(Failure::ClaimViolation);
 	}
 	media(part)
 }
 
-/// A Responses body may carry only model-visible messages and the client's own
-/// function calls. It has no `messages` field. At most four breakpoints are
-/// allowed: `prompt_cache_breakpoint` on an `input_text` part, or
+/// A Responses body may carry only model-visible messages, the client's own
+/// function calls and the reasoning and provider items replayed with them. It
+/// has no `messages` field. At most four breakpoints are allowed: `prompt_cache_breakpoint` on an `input_text` part, or
 /// `cache_control` on an `input_text` or `output_text` part. A breakpoint key
 /// anywhere else is rejected below.
 pub(crate) fn responses_input(
@@ -342,6 +348,9 @@ pub(crate) fn responses_input(
 						}
 						response_output(item.get("output"), cache_breakpoints, &mut breakpoints)?;
 					}
+					// Each turn's reasoning is sent back with it (#942).
+					Some("reasoning")
+						if aidash_domain::provider::reasoning::responses_item_is_closed(item) => {}
 					// Replayed provider items are model-authored history. They must
 					// stay inside the closed shape the inference adapter produces.
 					Some(kind)

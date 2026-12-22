@@ -36,7 +36,20 @@ The native resolver compiles only admitted automatic declarations into an ordere
 
 For an OnDemand Skill source, load the capability before reading its `SKILL.md` through the declared asset reader. The read requires the loaded Skill's exact identity and digest, the source's pinned reader and current read authority. Loading alone does not inject the body into the model request.
 
-`context_source` is optional on native source and memory declarations. Leaving it absent preserves the default query and rendering. The opt-in `accepted-inputs-first@1` query places authorized accepted inputs newest first, followed by the Task seed, within a UTF-8 byte bound. Native semantic retrieval shares one query: all participating declarations, including the primary memory provider and declarations using the implicit `task-inputs@1` default, must agree. Admission rejects a mixture; opting one source in does not silently change another source's policy.
+`context_source` is optional on native source and memory declarations. Leaving it absent preserves the default rendering, and the adapter then uses the query order of the running release. `accepted-inputs-first@1` is the only Query Policy: it places authorized accepted inputs newest first, followed by the Task seed, within a UTF-8 byte bound. Long recent inputs can therefore cut off the Task seed. Registration writes the policy into a new source or memory declaration that omits it. The earlier `task-inputs@1` policy is retired: registration refuses it, and `registry/0132_accepted_inputs_query_policy` refuses to apply while a stored declaration still uses it. A stored declaration that omits `query` counts, because that omission meant `task-inputs@1`. A Run refuses such a declaration too, so an old definition never silently gets the new order ([ADR 0249](../adr/0249-enforce-latest-registration-defaults-and-unify-query-policy.md)).
+
+The order trades the Task for recent corrections. A Domain test ranks the same four documents by word overlap for both orders, under the same byte bound:
+
+| Wanted document                                      | Bound | Rank, `accepted-inputs-first@1` | Rank, retired `task-inputs@1` |
+| ---------------------------------------------------- | ----: | ------------------------------: | ----------------------------: |
+| The newest correction, after an older instruction    |    64 |                               1 |                             3 |
+| The newest correction, when every text fits          |  4096 |                               2 |                             2 |
+| The Task, beside a short correction                  |   128 |                               1 |                             1 |
+| The Task, when one long recent input fills the bound |   128 |                               4 |                             1 |
+
+The last row is the cost of the new order: a recent input that fills the bound removes the Task from the query. Word overlap stands in for the embedding index, so these ranks compare what survives the bound, not an embedding model. No comparison with a live embedding provider has been run.
+
+For a Run on another Node, the Receiver and the Home build the query with the same Domain function from the texts each is authorized to read. The Home compares the Receiver's query with its own and refuses a difference.
 
 `Run` volatility places attributed data in the stable source prefix; `Step` is the conservative default. Scored selection requires both declared preview/query disclosure and current disclosure authority to the exact selector routes. A declaration alone cannot permit disclosure.
 

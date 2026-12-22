@@ -19,6 +19,8 @@ use aidash_gcp::capability::issuer::{CapabilityIssuer, WorkerConfiguration};
 use base64::Engine;
 use uuid::Uuid;
 
+mod live;
+
 #[derive(Clone, Default)]
 struct Repo {
 	rows: Arc<Mutex<HashMap<Uuid, ProviderCredential>>>,
@@ -157,6 +159,30 @@ impl Cloud {
 		requests_per_second: f64,
 	) -> Self {
 		let fixture = Fixture::new().await;
+		let source = fixture.source.clone();
+		let catalog = fixture.broker.catalog.clone();
+		Self::with_upstream(
+			fixture,
+			source,
+			catalog,
+			expired_broker,
+			deadline,
+			burst,
+			requests_per_second,
+		)
+		.await
+	}
+	/// `source` and `catalog` name the Provider the Broker calls: the fake one,
+	/// or the real one in [`live`].
+	async fn with_upstream(
+		fixture: Fixture,
+		source: Arc<dyn KeyMaterialSource>,
+		catalog: HashMap<String, String>,
+		expired_broker: bool,
+		deadline: Duration,
+		burst: u32,
+		requests_per_second: f64,
+	) -> Self {
 		let signer = Arc::new(Signer {
 			inner: InMemorySigner::new("kms/1".into(), [7; 32]),
 			claims: Mutex::new(vec![]),
@@ -169,14 +195,8 @@ impl Cloud {
 		configuration.inference_deadline = deadline;
 		configuration.burst = burst;
 		configuration.requests_per_second = requests_per_second;
-		let mut broker = Broker::new(
-			configuration,
-			keys,
-			fixture.source.clone(),
-			fixture.logs.clone(),
-		)
-		.unwrap();
-		broker.catalog = fixture.broker.catalog.clone();
+		let mut broker = Broker::new(configuration, keys, source, fixture.logs.clone()).unwrap();
+		broker.catalog = catalog;
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let endpoint = format!("http://{}/api/v1", listener.local_addr().unwrap());
 		let router = if expired_broker {
@@ -692,10 +712,19 @@ impl Cloud {
 		modality: &str,
 		format: &str,
 	) -> Arc<dyn aidash_application::ports::ModelProvider> {
-		use aidash_domain::model::{CacheMode, MediaRouteEvidence, WireApi};
+		self.provider(self.gpt_config(aidash_domain::model::WireApi::Responses, modality, format))
+	}
+
+	fn gpt_config(
+		&self,
+		wire: aidash_domain::model::WireApi,
+		modality: &str,
+		format: &str,
+	) -> aidash_domain::model::ModelConfig {
+		use aidash_domain::model::{CacheMode, MediaRouteEvidence};
 		let mut config = self.config();
 		config.model_id = "openai/gpt-6.1-terra".into();
-		config.wire_api = Some(WireApi::Responses);
+		config.wire_api = Some(wire);
 		config.cache_mode = Some(CacheMode::Explicit);
 		config.modalities = vec!["text".into(), modality.into()];
 		config.media_routes = vec![MediaRouteEvidence {
@@ -706,6 +735,13 @@ impl Cloud {
 			verified_at: chrono::Utc::now() - chrono::Duration::seconds(10),
 			expires_at: chrono::Utc::now() + chrono::Duration::minutes(10),
 		}];
+		config
+	}
+
+	fn provider(
+		&self,
+		config: aidash_domain::model::ModelConfig,
+	) -> Arc<dyn aidash_application::ports::ModelProvider> {
 		aidash_integrations::inference::provider(
 			clients(reqwest::Client::new()),
 			config,
@@ -724,6 +760,7 @@ impl Cloud {
 #[case::assistant_text("assistant", "assistant")]
 #[case::provider_activity("activity", "function_call_output")]
 #[case::tool_image("image", "user")]
+#[case::tool_audio("audio", "user")]
 #[tokio::test]
 async fn cloud_responses_admit_the_breakpoint_wherever_the_history_ends(
 	#[case] end: &str,
@@ -738,7 +775,13 @@ async fn cloud_responses_admit_the_breakpoint_wherever_the_history_ends(
 
 	// Arrange
 	let c = Cloud::new(false).await;
-	let provider = c.responses_provider("image", "image/png");
+	let audio = end == "audio";
+	let media = audio || end == "image";
+	let provider = if audio {
+		c.responses_provider("audio", "wav")
+	} else {
+		c.responses_provider("image", "image/png")
+	};
 	let mut run = RunContext::default();
 	run.push(ContextEvent::Assistant {
 		epoch: 1,
@@ -754,7 +797,7 @@ async fn cloud_responses_admit_the_breakpoint_wherever_the_history_ends(
 			arguments: json!({}),
 		},
 		result: json!({"status":"completed"}),
-		media: (end == "image").then(|| {
+		media: media.then(|| {
 			Box::new(MediaReference {
 				selection: ModelMedia::File(ModelFileSelection {
 					file_id: Uuid::new_v4(),
@@ -762,8 +805,8 @@ async fn cloud_responses_admit_the_breakpoint_wherever_the_history_ends(
 					thread_id: None,
 					area_id: None,
 				}),
-				name: "sample.png".into(),
-				audio: false,
+				name: "sample".into(),
+				audio,
 				unavailable: false,
 				format: None,
 			})
@@ -772,11 +815,15 @@ async fn cloud_responses_admit_the_breakpoint_wherever_the_history_ends(
 	let mut request = Cloud::request();
 	request.input_format = InputFormat::Responses;
 	request.cache_breakpoints = true;
-	if end == "image" {
+	if media {
 		let key = run.history[1].media().next().unwrap().key;
 		request.content_parts = vec![
-			ContentPart::Text("sample.png".into()),
-			ContentPart::from_media("image/png", b"\x89PNG\r\n\x1a\nfixture".to_vec()).unwrap(),
+			ContentPart::Text("sample".into()),
+			if audio {
+				ContentPart::from_media("audio/wav", b"RIFF0000WAVE".to_vec()).unwrap()
+			} else {
+				ContentPart::from_media("image/png", b"\x89PNG\r\n\x1a\nfixture".to_vec()).unwrap()
+			},
 		];
 		request.media_anchors = [(key, 0..2)].into();
 	}
@@ -835,6 +882,79 @@ async fn cloud_responses_admit_the_breakpoint_wherever_the_history_ends(
 		.unwrap();
 	assert_eq!(kind, marked, "{items:?}");
 	assert_eq!(part["type"], "input_text");
+	if media {
+		// OpenRouter takes what a tool returned in the user message right
+		// after its result, once (ADR 0208).
+		let result = items
+			.iter()
+			.position(|item| item["type"] == "function_call_output")
+			.unwrap();
+		let sent = if audio { "input_audio" } else { "input_image" };
+		assert_eq!(items[result + 1]["role"], "user");
+		assert_eq!(items[result + 1]["content"][1]["type"], sent);
+		assert_eq!(
+			received[0]
+				.to_string()
+				.matches(&format!(r#""type":"{sent}""#))
+				.count(),
+			1
+		);
+	}
+}
+
+/// A step resends the reasoning of every earlier turn (#942). Each family
+/// returns its own shape of a Responses `reasoning` item, and the Provider must
+/// receive it unchanged.
+#[rstest::rstest]
+#[case::gpt(json!({"type":"reasoning","id":"rs-1","status":"completed","summary":[],"encrypted_content":"opaque"}))]
+#[case::claude(json!({"type":"reasoning","id":"rs-1","status":"completed","signature":"opaque","content":[{"type":"reasoning_text","text":"I look it up."}]}))]
+#[case::gemini(json!({"type":"reasoning","id":"rs-1","status":"completed","content":[{"type":"reasoning_text","text":"I look it up."}],"encrypted_content":"opaque"}))]
+#[tokio::test]
+async fn cloud_responses_resend_the_reasoning_of_earlier_turns(#[case] item: Value) {
+	use aidash_domain::{
+		context::{Context as RunContext, ContextEvent},
+		projection::native::native_context,
+		provider::{InputFormat, ModelContext, ToolCall, reasoning::Reasoning},
+	};
+
+	// Arrange
+	let c = Cloud::new(false).await;
+	let provider = c.responses_provider("image", "image/png");
+	let mut run = RunContext::default();
+	run.push(ContextEvent::Assistant {
+		epoch: 1,
+		calls: vec!["call-1".into()],
+		text: String::new(),
+		provider_activity: vec![],
+		reasoning: Some(Reasoning::Responses {
+			items: vec![item.clone()],
+		}),
+	});
+	run.push(ContextEvent::Tool {
+		call: ToolCall {
+			id: "call-1".into(),
+			name: "file_read".into(),
+			arguments: json!({}),
+		},
+		result: json!({"status":"completed"}),
+		media: None,
+	});
+	let request = aidash_domain::provider::ModelRequest {
+		context: ModelContext::Native(native_context(&run, &Value::Null)),
+		input_format: InputFormat::Responses,
+		cache_breakpoints: true,
+		..Cloud::request()
+	};
+
+	// Act
+	let answer = provider.infer(request, &NoProgress).await.unwrap();
+
+	// Assert
+	assert_eq!(answer.text, "ok");
+	let received = c.fixture.provider.responses.lock().unwrap();
+	let input = received[0]["input"].as_array().unwrap();
+	let at = input.iter().position(|sent| *sent == item).unwrap();
+	assert_eq!(input[at + 1]["type"], "function_call");
 }
 
 /// ADR 0251: one step of a Run over the Responses API, with a marked Stable
@@ -942,6 +1062,158 @@ async fn cloud_responses_deliver_signed_breakpoints_and_audio() {
 		assert!(body.to_string().contains(
 			r#"{"input_audio":{"data":"UklGRjAwMDBXQVZF","format":"wav"},"type":"input_audio"}"#
 		));
+	}
+}
+
+/// Closing Extraction sends the last request of a finished Run again with one
+/// more message, or rebuilds it from the Journal (#2149). The issuer and the
+/// Broker must take both, on either API.
+#[rstest::rstest]
+#[case::chat(aidash_domain::model::WireApi::Chat)]
+#[case::responses(aidash_domain::model::WireApi::Responses)]
+#[tokio::test]
+async fn cloud_closing_extraction_passes_the_broker_replayed_or_rebuilt(
+	#[case] wire: aidash_domain::model::WireApi,
+) {
+	use aidash_application::ports::InferenceProgressSink;
+	use aidash_domain::{
+		context::{Context as RunContext, ContextEvent},
+		memory::closing::{ReplayRequest, WireRequest},
+		model::WireApi,
+		projection::native::native_context,
+		provider::{InputFormat, ModelContext, ToolCall, progress::InferenceProgress},
+	};
+
+	#[derive(Default)]
+	struct Closing {
+		retained: Option<WireRequest>,
+		rebuilt: Option<ReplayRequest>,
+	}
+	impl InferenceProgressSink for Closing {
+		fn offer(&self, _: InferenceProgress) {}
+		fn replay_request(
+			&self,
+			wire: WireApi,
+			provider: &str,
+			model: &str,
+		) -> aidash_application::Result<Option<ReplayRequest>> {
+			let Some(retained) = &self.retained else {
+				return Ok(None);
+			};
+			Ok(retained
+				.append_user(wire, provider, model, "extract facts")?
+				.map(|body| ReplayRequest {
+					body,
+					session: None,
+				}))
+		}
+		fn rebuilt_request(
+			&self,
+			_: WireApi,
+			_: &str,
+			_: &str,
+		) -> aidash_application::Result<Option<ReplayRequest>> {
+			Ok(self.rebuilt.clone())
+		}
+	}
+
+	// Arrange: one marked step that ends on a tool result.
+	let c = Cloud::new(false).await;
+	let config = c.gpt_config(wire, "image", "image/png");
+	let provider = c.provider(config.clone());
+	let mut run = RunContext::default();
+	run.push(ContextEvent::Assistant {
+		epoch: 1,
+		calls: vec!["call-1".into()],
+		text: String::new(),
+		provider_activity: vec![],
+		reasoning: None,
+	});
+	run.push(ContextEvent::Tool {
+		call: ToolCall {
+			id: "call-1".into(),
+			name: "file_read".into(),
+			arguments: json!({}),
+		},
+		result: json!({"status":"completed"}),
+		media: None,
+	});
+	let step = |cache_breakpoints| aidash_domain::provider::ModelRequest {
+		context: ModelContext::Native(native_context(&run, &Value::Null)),
+		input_format: InputFormat::for_model(&config),
+		max_output_tokens: None,
+		cache_breakpoints,
+		..Cloud::request()
+	};
+	let received = || {
+		let provider = &c.fixture.provider;
+		match wire {
+			WireApi::Chat => provider.chats.lock().unwrap().clone(),
+			WireApi::Responses => provider.responses.lock().unwrap().clone(),
+		}
+	};
+	provider.infer(step(true), &NoProgress).await.unwrap();
+	let sent = received().remove(0);
+	let retained = WireRequest {
+		provider: "openrouter".into(),
+		wire,
+		body: sent.to_string(),
+		session: None,
+	};
+	assert!(retained.has_tool_results(&["call-1"]), "{sent}");
+	let rebuilt = ReplayRequest {
+		body: aidash_integrations::inference::rebuilt_closing_body(
+			&config,
+			&step(false),
+			"extract facts",
+		)
+		.unwrap(),
+		session: None,
+	};
+
+	// Act
+	for progress in [
+		Closing {
+			retained: Some(retained),
+			rebuilt: None,
+		},
+		Closing {
+			retained: None,
+			rebuilt: Some(rebuilt),
+		},
+	] {
+		let answer = provider.infer(step(false), &progress).await.unwrap();
+		assert_eq!(answer.text, "ok");
+	}
+
+	// Assert: only the replayed prefix keeps, and signs, its markers.
+	let signed: Vec<bool> = c
+		.signer
+		.claims
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|claims| claims.ops == [Operation::Chat])
+		.map(|claims| claims.cache_breakpoints)
+		.collect();
+	assert_eq!(signed, [true, true, false]);
+	let received = received();
+	let (items, marker) = match wire {
+		WireApi::Chat => ("messages", "cache_control"),
+		WireApi::Responses => ("input", "prompt_cache_breakpoint"),
+	};
+	let prefix = sent[items].as_array().unwrap();
+	assert_eq!(
+		received[1][items].as_array().unwrap()[..prefix.len()],
+		prefix[..]
+	);
+	assert!(received[1].to_string().contains(marker));
+	assert!(!received[2].to_string().contains(marker));
+	for body in &received {
+		assert_eq!(body["prompt_cache_options"], json!({"mode":"explicit"}));
+	}
+	for body in &received[1..] {
+		assert!(body.to_string().contains("extract facts"));
 	}
 }
 

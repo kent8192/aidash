@@ -78,14 +78,28 @@ fn builtin_memory_algorithms_are_internal_but_custom_provider_roles_are_dependen
 			.iter()
 			.any(|(_, kind)| kind == "reranker" || kind == "tokenizer")
 	);
+	// Runs keep the bytes of the release that admitted them.
 	let mut pinned = entry.clone();
+	pinned.config["context_source"]["query"] = json!("task-inputs@1");
+	assert_eq!(
+		definition_references(&identity, &pinned).unwrap(),
+		references
+	);
 	pinned.config["policy"]["bounds"]["max_model_tokens"] = json!(65_536);
 	pinned.config["policy"]["bounds"]["max_cost_micros"] = json!(1_000_000);
 	assert_eq!(
 		definition_references(&identity, &pinned).unwrap(),
 		references
 	);
+	// No release shipped these bytes, so nothing excuses the retired policy.
 	pinned.config["policy"]["bounds"]["max_cost_micros"] = json!(99);
+	assert!(
+		definition_references(&identity, &pinned)
+			.unwrap_err()
+			.to_string()
+			.contains("task-inputs@1")
+	);
+	pinned.config["context_source"]["query"] = json!("accepted-inputs-first@1");
 	assert!(
 		definition_references(&identity, &pinned)
 			.unwrap()

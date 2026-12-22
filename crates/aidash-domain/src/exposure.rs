@@ -36,10 +36,9 @@ const SKILL_STEM_CHARS: usize = 40;
 const INDEX_HEADER: &str = "Discoverable capabilities that are not loaded. Use capability_search to find capabilities and capability_load to load one before use:\n";
 
 /// Versioned policy for deferred capability exposure.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "version", deny_unknown_fields, from = "PolicyFields")]
 pub enum ExposurePolicy {
-	#[default]
 	#[serde(skip)]
 	Legacy,
 	#[serde(rename = "deferred@1")]
@@ -62,6 +61,15 @@ impl From<PolicyFields> for ExposurePolicy {
 	}
 }
 impl ExposurePolicy {
+	/// What a definition that names no Exposure policy means.
+	pub const fn from_omitted() -> Self {
+		Self::Legacy
+	}
+
+	pub fn latest() -> Self {
+		Self::Deferred(DeferredBudgets::default())
+	}
+
 	/// The exposure policy of the exact Agent definition admitted with a Run.
 	pub fn of_snapshot(snapshot: &BindingSnapshot) -> Result<Self> {
 		let agent = snapshot

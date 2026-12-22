@@ -286,11 +286,10 @@ pub(super) async fn replay(
 	let mut resolved: Vec<(MediaKey, Vec<ContentPart>)> = Vec::new();
 	for (index, (anchor, sequence)) in residents.iter().enumerate() {
 		let reference = &anchor.reference;
-		let unsupported = reference.audio && !request.input_format.is_chat()
-			|| !model
-				.modalities
-				.iter()
-				.any(|kind| kind == reference.modality());
+		let unsupported = !model
+			.modalities
+			.iter()
+			.any(|kind| kind == reference.modality());
 		let parts = if unsupported {
 			omissions.unsupported.push(anchor.key);
 			vec![reference.omission(MediaOmission::Unsupported)]

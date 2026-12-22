@@ -273,8 +273,7 @@ pub(super) fn drop_unreplayable_reasoning(body: &mut Value) {
 /// sends conversation state or a previous response ID. A Run's opaque
 /// `session_id` keeps it on one provider, as on chat. Streaming
 /// is added by the caller only when the model streams.
-#[cfg(test)]
-fn openrouter_request_body(
+pub(super) fn openrouter_request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,
 	salt: Option<&str>,
@@ -303,6 +302,9 @@ fn openrouter_request_body(
 	}
 	if let Some(session) = session {
 		body["session_id"] = json!(session);
+	}
+	if config.explicit_cache_only() {
+		body["prompt_cache_options"] = json!({"mode": "explicit"});
 	}
 	Ok(body)
 }
@@ -685,7 +687,8 @@ impl ResponsesProvider {
 		) = match replayed {
 			Some((body, replay_session)) => {
 				// A captured prefix keeps the markers it was sent with, so
-				// this call needs the authority to send them again.
+				// this call needs the authority to send them again. It is only
+				// replayed when this model accepts them.
 				context
 					.inference
 					.as_mut()

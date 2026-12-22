@@ -1,11 +1,8 @@
 FROM rust:1.96-bookworm AS tools
 WORKDIR /build
 COPY crates/aidash-runner-protocol/ crates/aidash-runner-protocol/
+COPY crates/aidash-runner-proof/ crates/aidash-runner-proof/
 COPY runner/ runner/
-# Supply the protocol crate's inherited metadata without copying the server workspace.
-RUN sed -e 's|^members = .*|members = ["crates/aidash-runner-protocol"]|' \
-        -e '/^aidash-runner-protocol =/c serde = { version = "1", features = ["derive"] }' \
-        runner/Cargo.toml > Cargo.toml
 ARG CARGO_BUILD_JOBS=2
 RUN cargo build --manifest-path runner/Cargo.toml --locked --release -p aidash-sandbox-tools
 

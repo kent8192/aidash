@@ -169,7 +169,9 @@ pub fn definition_references(
 			let provider: crate::memory::ProviderConfig =
 				serde_json::from_value(entry.config.clone())?;
 			if let Some(declaration) = provider.context_source {
-				declaration.validate()?;
+				if !memory_defaults::is_builtin_memory(entry) {
+					declaration.validate()?;
+				}
 				result.extend(declaration.references());
 			}
 			for role in [
@@ -319,7 +321,7 @@ impl AgentBindings {
 	}
 	/// The resolved Exposure policy; omitted uses immediate exposure.
 	pub fn exposure_policy(&self) -> ExposurePolicy {
-		self.exposure.unwrap_or_default()
+		self.exposure.unwrap_or_else(ExposurePolicy::from_omitted)
 	}
 	pub fn validate(&self) -> Result<()> {
 		let policy = self.exposure_policy();

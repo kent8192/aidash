@@ -1,4 +1,5 @@
-use aidash_runner_protocol::canonical::{receipt_wire, sign_receipt};
+use aidash_runner_proof::sign_receipt;
+use aidash_runner_protocol::canonical::receipt_wire;
 use serde_json::Value;
 use std::process::Command;
 

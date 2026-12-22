@@ -23,19 +23,27 @@ pub struct WireRequest {
 
 impl WireRequest {
 	/// Both message content and Responses tool output can carry encoded media.
+	/// A replayed `reasoning` item has parts of its own types; its closed shape
+	/// leaves no field for media.
 	pub fn text_only(body: &serde_json::Value) -> bool {
 		["messages", "input"]
 			.into_iter()
 			.filter_map(|field| body[field].as_array())
 			.flatten()
-			.flat_map(|item| [&item["content"], &item["output"]])
-			.filter_map(serde_json::Value::as_array)
-			.flatten()
-			.all(|part| {
-				matches!(
-					part["type"].as_str(),
-					Some("text" | "input_text" | "output_text")
-				)
+			.all(|item| {
+				if item["type"] == "reasoning" {
+					return crate::provider::reasoning::responses_item_is_closed(item);
+				}
+				[&item["content"], &item["output"]]
+					.into_iter()
+					.filter_map(serde_json::Value::as_array)
+					.flatten()
+					.all(|part| {
+						matches!(
+							part["type"].as_str(),
+							Some("text" | "input_text" | "output_text")
+						)
+					})
 			})
 	}
 
@@ -48,9 +56,9 @@ impl WireRequest {
 		if !Self::text_only(&body) {
 			return false;
 		}
-		let (field, id_field, output_field) = match self.wire {
-			crate::model::WireApi::Chat => ("messages", "tool_call_id", "content"),
-			crate::model::WireApi::Responses => ("input", "call_id", "output"),
+		let (field, id_field, output_field, text_type) = match self.wire {
+			crate::model::WireApi::Chat => ("messages", "tool_call_id", "content", "text"),
+			crate::model::WireApi::Responses => ("input", "call_id", "output", "input_text"),
 		};
 		let Some(items) = body[field].as_array() else {
 			return false;
@@ -60,10 +68,10 @@ impl WireRequest {
 				if item[id_field].as_str() != Some(*id) {
 					return false;
 				}
-				// A Responses request with cache breakpoints sends each result
-				// as one text part.
+				// A request with cache breakpoints sends a result as one text
+				// part: every result on Responses, the marked one on Chat.
 				let text = match item[output_field].as_array().map(Vec::as_slice) {
-					Some([part]) if part["type"] == "input_text" => &part["text"],
+					Some([part]) if part["type"] == text_type => &part["text"],
 					_ => &item[output_field],
 				};
 				let Some(text) = text.as_str() else {
@@ -496,24 +504,83 @@ mod tests {
 		assert_eq!(appended, original);
 	}
 
-	/// A Responses request with cache breakpoints sends each result as one
-	/// text part; it still counts as the result the Journal cites.
+	/// A request with cache breakpoints sends a result as one text part; it
+	/// still counts as the result the Journal cites.
 	#[test]
-	fn marked_responses_results_stay_replayable() {
-		let stored = |output: serde_json::Value| WireRequest {
+	fn marked_results_stay_replayable_on_both_wires() {
+		use crate::model::WireApi;
+		for (wire, part) in [
+			(
+				WireApi::Responses,
+				json!({"type":"input_text","text":"data","prompt_cache_breakpoint":{"mode":"explicit"}}),
+			),
+			(
+				WireApi::Chat,
+				json!({"type":"text","text":"data","cache_control":{"type":"ephemeral"}}),
+			),
+		] {
+			let stored = |output: serde_json::Value| WireRequest {
+				provider: "openrouter".into(),
+				wire,
+				body: match wire {
+					WireApi::Responses => json!({"model":"example","input":[
+						{"type":"function_call_output","call_id":"read","output":output}
+					]}),
+					WireApi::Chat => json!({"model":"example","messages":[
+						{"role":"tool","tool_call_id":"read","content":output}
+					]}),
+				}
+				.to_string(),
+				session: None,
+			};
+			let mut empty = part.clone();
+			empty["text"] = json!("");
+			assert!(stored(json!([part])).has_tool_results(&["read"]));
+			assert!(!stored(json!([part, part])).has_tool_results(&["read"]));
+			assert!(!stored(json!([])).has_tool_results(&["read"]));
+			assert!(!stored(json!([empty])).has_tool_results(&["read"]));
+		}
+	}
+
+	/// Claude and Gemini return reasoning items whose parts are not message
+	/// text. They replay as they are; anything outside their shape does not.
+	#[test]
+	fn replayed_reasoning_items_keep_the_prefix_and_carry_no_media() {
+		use crate::model::WireApi;
+		let stored = |reasoning: &serde_json::Value| WireRequest {
 			provider: "openrouter".into(),
-			wire: crate::model::WireApi::Responses,
+			wire: WireApi::Responses,
 			body: json!({"model":"example","input":[
-				{"type":"function_call_output","call_id":"read","output":output}
+				reasoning,
+				{"type":"function_call","call_id":"read","name":"file_read","arguments":"{}"},
+				{"type":"function_call_output","call_id":"read","output":"data"}
 			]})
 			.to_string(),
 			session: None,
 		};
-		let part = json!({"type":"input_text","text":"data","prompt_cache_breakpoint":{"mode":"explicit"}});
-		assert!(stored(json!([part])).has_tool_results(&["read"]));
-		assert!(!stored(json!([part, part])).has_tool_results(&["read"]));
-		assert!(!stored(json!([])).has_tool_results(&["read"]));
-		assert!(!stored(json!([{"type":"input_text","text":""}])).has_tool_results(&["read"]));
+		for reasoning in [
+			json!({"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"thought"}],"signature":"sig","format":"anthropic-claude-v1"}),
+			json!({"type":"reasoning","id":"rs_2","summary":[{"type":"summary_text","text":"summary"}],"encrypted_content":"opaque","format":"google-gemini-v1"}),
+		] {
+			let wire = stored(&reasoning);
+			assert!(wire.has_tool_results(&["read"]), "{reasoning}");
+			let replay = wire
+				.append_user(WireApi::Responses, "openrouter", "example", "extract")
+				.unwrap()
+				.unwrap();
+			assert_eq!(replay["input"][0], reasoning);
+		}
+		for (field, value) in [
+			(
+				"content",
+				json!([{"type":"input_image","image_url":"data:image/png;base64,AA=="}]),
+			),
+			("image_url", json!("data:image/png;base64,AA==")),
+		] {
+			let mut open = json!({"type":"reasoning","id":"rs_1","summary":[]});
+			open[field] = value;
+			assert!(!stored(&open).has_tool_results(&["read"]), "{open}");
+		}
 	}
 
 	#[test]

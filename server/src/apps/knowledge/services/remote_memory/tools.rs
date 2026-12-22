@@ -95,7 +95,8 @@ pub(crate) async fn binding(
 		&binding.selection,
 		binding.generation.as_ref(),
 	)
-	.await?;
+	.await?
+	.pinned_by(&binding);
 	if current != binding {
 		return Err(Error::RemoteSemantic(Failure::Invalidated));
 	}
