@@ -266,6 +266,7 @@ impl AccessTransaction {
 		self.subnode_creators.insert(thread, Some(run));
 	}
 
+	#[cfg(test)]
 	pub(super) async fn subnode_creator(
 		&mut self,
 		tenant: &str,
@@ -515,6 +516,9 @@ pub(crate) struct Access {
 		Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
 	/// Remaining visits while checking recalled sources, including nested Run walks.
 	pub(crate) memory_source_budget: Option<usize>,
+	/// Live Deployment gate for the ADR 0240 Conductor Request contract, shared
+	/// with `Store` so `conductor_ask` exposure matches intake admission.
+	pub(crate) conductor_requests: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	/// How this authority's reads reach other Nodes. A transaction lent to a
 	/// disclosure check holds none, so its remote proofs are unavailable.
 	pub(crate) wire: Option<crate::apps::federation::remote::services::wire::Wire>,
@@ -908,6 +912,7 @@ impl Access {
 			read_block: None,
 			memory_cause: None,
 			memory_source_budget: None,
+			conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
@@ -1178,6 +1183,7 @@ impl Access {
 			read_block: None,
 			memory_cause: None,
 			memory_source_budget: None,
+			conductor_requests: lease.conductor_requests.clone(),
 			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
@@ -2016,7 +2022,7 @@ impl Access {
 				.flatten(),
 		};
 		match (&error, silent) {
-			(Error::Forbidden, Some(node)) => Error::NodeUnreachable {
+			(Error::Forbidden | Error::ForbiddenBecause(_), Some(node)) => Error::NodeUnreachable {
 				node: node.clone(),
 				after_effect: false,
 			},
@@ -2147,6 +2153,7 @@ impl Access {
 				|| matches!(
 					result,
 					Err(Error::Forbidden
+						| Error::ForbiddenBecause(_)
 						| Error::AuthorityRefused(_)
 						| Error::RemoteExecutionRefused(_)
 						| Error::ResumeBlocked(_)
@@ -2383,7 +2390,7 @@ impl Access {
 	pub(crate) async fn classify_row(&mut self, outcome: Result<bool>) -> Result<RowVisibility> {
 		match outcome {
 			Ok(true) => Ok(RowVisibility::Visible),
-			Ok(false) | Err(Error::Forbidden | Error::NotFound(_)) => {
+			Ok(false) | Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				Ok(match self.take_row_silence() {
 					Some(node) => RowVisibility::Unconfirmed(node),
 					None => RowVisibility::Hidden,

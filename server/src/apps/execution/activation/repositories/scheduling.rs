@@ -9,6 +9,7 @@ use aidash_application::ports::activation::{Approval, RecoveryCursor, Scheduling
 use aidash_domain::{
 	Run, RunMetadata, RunState, TaskStatus,
 	run_state::{PersistedCapability, RawRun, TerminalCause, TerminalKind, WaitKind},
+	settlement::{ApplicationFailureCode, BoundaryFailure},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -42,7 +43,12 @@ pub(crate) struct Scope<E> {
 	pub capabilities: &'static [PersistedCapability],
 	/// This process reached the database again within the last lease period (#786).
 	pub holds_recoveries: bool,
+	/// Tracks the savepoint wrapping a single-candidate `FOR UPDATE SKIP LOCKED`
+	/// probe so a lost `RunLease::take` releases the lock immediately.
+	pub candidate_savepoint: bool,
 }
+
+const CANDIDATE_SAVEPOINT: &str = "activation_candidate";
 
 pub(crate) fn raw(row: Row) -> Result<RawRun> {
 	let native: RunRecord = serde_json::from_value(QueryRow::from_backend_row(row).data)?;
@@ -115,8 +121,10 @@ fn leasable() -> SelectStatement {
 		.and_where(RunLease::open("task_executions"))
 		// A Run in Settle Wait belongs to its Card Writer, even when cancelled
 		// (#1847, ADR 0222, ADR 0227 §1). Matches `SchedulingContract::CardWriter`.
+		// A wait whose data names no reason must stay selectable, so the state
+		// decoder can report it: `IS DISTINCT FROM` reads a missing one as such.
 		.and_where(Expr::cust(
-			"NOT (task_executions.phase = 'WAITING' AND task_executions.pending->'data'->>'reason' = 'settle')",
+			"(task_executions.phase <> 'WAITING' OR task_executions.pending->'data'->>'reason' IS DISTINCT FROM 'settle')",
 		))
 		.to_owned()
 }
@@ -152,28 +160,35 @@ fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
 	ranked
 }
 
-/// Rank first, but limit only *after* skipping busy Runs. Otherwise one
-/// locked page (even a single skip among 127 future waits) looks like EOF
-/// to the recovery cursor. Carry the unlocked head in the same snapshot for
-/// monitoring. Only the base Run rows, never the window query, are locked.
+/// Unlocked page of the fair claim order (#1403). `activation::lease` checks
+/// `due()` without holding row locks so un-due WAITING Runs never block
+/// concurrent writers such as Work Queue `lock_for_queue` (#2001). Only the
+/// single candidate chosen to be leased or repaired acquires a row lock via
+/// `Scope::lock_candidate`.
 fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> SelectStatement {
-	let mut page = Query::select();
-	page.expr_as(Expr::col("id"), Alias::new("candidate_id"))
-		.expr_as(Expr::col("updated_at"), Alias::new("queued_at"))
-		.column("rn")
-		.from_subquery(ranked(capabilities), Alias::new("fair"));
+	let fair = ranked(capabilities);
+	let mut offered = Query::select();
+	offered
+		.column(Alias::new("id"))
+		.column(Alias::new("updated_at"))
+		.column(Alias::new("rn"))
+		.from(Alias::new("fair"))
+		.order_by(Alias::new("rn"), Order::Asc)
+		.order_by(Alias::new("updated_at"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc)
+		.limit(CANDIDATE_LIMIT);
 	if let Some((at, id)) = cursor {
 		let cursor_rank = || {
 			let mut rank = Query::select();
 			rank.column(Alias::new("rn"))
-				.from_subquery(ranked(capabilities), Alias::new("fair"))
+				.from(Alias::new("fair"))
 				.and_where(Expr::col("id").eq(Expr::value(id)));
 			Expr::subquery(rank)
 		};
 		// The cursor names the last Run `lease` looked at. A Run it just leased has
 		// left the queue, so it has no rank: start again from the front rather than
 		// answer with an empty page, which a worker would read as "nothing to run".
-		page.cond_where(
+		offered.cond_where(
 			Condition::any()
 				.add(cursor_rank().is_null())
 				.add(Expr::col("rn").gt(cursor_rank()))
@@ -190,50 +205,46 @@ fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> Se
 				),
 		);
 	}
-	let head = Query::select()
-		.column("candidate_id")
-		.from("offered")
-		.order_by("rn", Order::Asc)
-		.order_by("queued_at", Order::Asc)
-		.order_by("candidate_id", Order::Asc)
-		.limit(CANDIDATE_LIMIT)
-		.to_owned();
-	let mut locked = leasable();
-	locked
-		.column(ColumnRef::table_asterisk("task_executions"))
-		.column("rn")
-		.inner_join(
-			"offered",
-			Expr::col("candidate_id").equals(("task_executions", "id")),
-		)
-		.cond_where(selectable_by(capabilities))
-		.order_by("rn", Order::Asc)
-		.order_by("queued_at", Order::Asc)
-		.order_by("candidate_id", Order::Asc)
-		.limit(CANDIDATE_LIMIT)
-		.lock(LockType::Update)
-		.lock_tables(["task_executions"])
-		.lock_behavior(LockBehavior::SkipLocked);
-	// The full join retains both skipped head IDs and the replacements
-	// acquired beyond the head. Never send a skipped row to lease().
 	Query::select()
-		.with_cte("offered", page)
-		.with_cte("head", head)
-		.with_cte("acquired", locked)
-		.column(("head", "candidate_id"))
-		.column(ColumnRef::table_asterisk("acquired"))
-		.from("head")
-		.full_outer_join(
-			"acquired",
-			Expr::col(("head", "candidate_id")).equals(("acquired", "id")),
+		.with_cte("fair", fair)
+		.with_cte("offered", offered)
+		.column(ColumnRef::table_asterisk("task_executions"))
+		.from(Alias::new("offered"))
+		.inner_join(
+			Alias::new("task_executions"),
+			Expr::col(("offered", "id")).equals(("task_executions", "id")),
 		)
-		.order_by(("acquired", "rn"), Order::Asc)
-		.order_by(("acquired", "updated_at"), Order::Asc)
-		.order_by(("acquired", "id"), Order::Asc)
+		.order_by(("offered", "rn"), Order::Asc)
+		.order_by(("offered", "updated_at"), Order::Asc)
+		.order_by(("offered", "id"), Order::Asc)
 		.to_owned()
 }
 
 impl<E: Executor> Scope<E> {
+	async fn release_candidate_savepoint(&mut self) -> Result<()> {
+		if self.candidate_savepoint {
+			self.candidate_savepoint = false;
+			self.tx
+				.executor()
+				.release_savepoint(CANDIDATE_SAVEPOINT)
+				.await?;
+		}
+		Ok(())
+	}
+	async fn rollback_candidate_savepoint(&mut self) -> Result<()> {
+		if self.candidate_savepoint {
+			self.candidate_savepoint = false;
+			self.tx
+				.executor()
+				.rollback_to_savepoint(CANDIDATE_SAVEPOINT)
+				.await?;
+			self.tx
+				.executor()
+				.release_savepoint(CANDIDATE_SAVEPOINT)
+				.await?;
+		}
+		Ok(())
+	}
 	/// Runs the candidate query hides from this worker only because their stored
 	/// requirement exceeds its capabilities. `lease` never sees them, so a recovery scan
 	/// counts them here.
@@ -262,12 +273,15 @@ impl<E: Executor> Scope<E> {
 		owned: &RunMetadata,
 		token: Uuid,
 		state: &RunState,
-		failure: Option<&str>,
+		failure: Option<(&str, BoundaryFailure)>,
 	) -> Result<()> {
 		let mut causes = owned.causes.clone();
 		match failure {
-			Some(failure) => {
-				causes.end(TerminalCause::failed(TerminalKind::HarnessFailure, failure));
+			Some((failure, boundary)) => {
+				causes.end(
+					TerminalCause::failed(TerminalKind::HarnessFailure, failure)
+						.from_boundary(boundary),
+				);
 				causes.wait(WaitKind::Delivery, failure, None);
 			}
 			None => causes.end(TerminalCause::new(TerminalKind::Cancelled)),
@@ -372,25 +386,51 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.fetch_all(&sql, convert_values(values))
 			.await
 			.map_err(Error::from)?;
-		let mut runs = Vec::with_capacity(rows.len());
-		for row in rows {
+		rows.into_iter()
+			.map(raw)
+			.collect::<Result<Vec<_>>>()
+			.map_err(Into::into)
+	}
+	async fn lock_candidate(
+		&mut self,
+		candidate: &RawRun,
+	) -> aidash_application::Result<Option<RawRun>> {
+		self.rollback_candidate_savepoint()
+			.await
+			.map_err(Error::from)?;
+		self.tx
+			.executor()
+			.savepoint(CANDIDATE_SAVEPOINT)
+			.await
+			.map_err(Error::from)?;
+		self.candidate_savepoint = true;
+		let mut query = leasable();
+		query
+			.column(ColumnRef::Asterisk)
+			.cond_where(selectable_by(self.capabilities))
+			.and_where(Expr::col("id").eq(Expr::value(candidate.metadata.id)))
+			.and_where(Expr::col("revision").eq(Expr::value(candidate.metadata.revision)))
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::SkipLocked);
+		let (sql, values) = query.build(PostgresQueryBuilder);
+		let row = self
+			.tx
+			.executor()
+			.fetch_optional(&sql, convert_values(values))
+			.await
+			.map_err(Error::from)?;
+		let Some(row) = row else {
 			// A row that moved or changed eligibility concurrently can
 			// also disappear. Count the skip, never infer a lock owner.
-			if target.is_none() && matches!(row.data.get("id"), Some(QueryValue::Null)) {
-				let id = row
-					.get::<Uuid>("candidate_id")
-					.map_err(FrameworkError::from)
-					.map_err(Error::from)?;
-				crate::database::sweep::observe("activation_candidates", id, true);
-				continue;
-			}
-			let run = raw(row)?;
-			if target.is_none() {
-				crate::database::sweep::observe("activation_candidates", run.metadata.id, false);
-			}
-			runs.push(run);
-		}
-		Ok(runs)
+			self.rollback_candidate_savepoint()
+				.await
+				.map_err(Error::from)?;
+			crate::database::sweep::observe("activation_candidates", candidate.metadata.id, true);
+			return Ok(None);
+		};
+		let run = raw(row).map_err(Error::from)?;
+		crate::database::sweep::observe("activation_candidates", run.metadata.id, false);
+		Ok(Some(run))
 	}
 	async fn lease_recovery_limit(&mut self, run: Uuid) -> aidash_application::Result<u32> {
 		// The Tenant's own limit (#1009), else the default.
@@ -435,6 +475,48 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		exists(self.tx.executor(), answered)
 			.await
 			.map_err(Into::into)
+	}
+	async fn profile_hold_resolved(
+		&mut self,
+		run: Uuid,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> aidash_application::Result<bool> {
+		let generation = i64::try_from(hold_generation).unwrap_or(i64::MAX);
+		let open = Query::select()
+			.expr(Expr::value(1_i64))
+			.from(Alias::new("external_agent_profile_waits"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("hold_id").eq(Expr::value(hold_id)))
+			.and_where(Expr::col("hold_generation").eq(Expr::value(generation)))
+			.and_where(Expr::col("status").eq(Expr::value("waiting")))
+			.to_owned();
+		Ok(!exists(self.tx.executor(), open)
+			.await
+			.map_err(aidash_application::Error::from)?)
+	}
+	async fn external_agent_allowance_released(
+		&mut self,
+		run: Uuid,
+		operation: Uuid,
+	) -> aidash_application::Result<Option<bool>> {
+		for (status, released) in [("waiting", false), ("ready", true)] {
+			let found = Query::select()
+				.expr(Expr::value(1_i64))
+				.from(Alias::new("external_agent_profile_waits"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("operation_id").eq(Expr::value(operation)))
+				.and_where(Expr::col("hold_kind").eq(Expr::value("allowance_outage")))
+				.and_where(Expr::col("status").eq(Expr::value(status)))
+				.to_owned();
+			if exists(self.tx.executor(), found)
+				.await
+				.map_err(aidash_application::Error::from)?
+			{
+				return Ok(Some(released));
+			}
+		}
+		Ok(None)
 	}
 	async fn input_after(
 		&mut self,
@@ -566,8 +648,14 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		// The lease row first: a renewal that won since the scan keeps the Run,
 		// and nothing is written (#1847).
 		if !RunLease::take(self.tx.executor(), run.id, token, seconds).await? {
+			self.rollback_candidate_savepoint()
+				.await
+				.map_err(Error::from)?;
 			return Ok(None);
 		}
+		self.release_candidate_savepoint()
+			.await
+			.map_err(Error::from)?;
 		let (sql, values) = Query::update()
 			.table(Alias::new("task_executions"))
 			.value(Alias::new("pending"), run.stored_pending()?)
@@ -635,8 +723,14 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		seconds: i32,
 	) -> aidash_application::Result<Option<RunMetadata>> {
 		if !RunLease::take(self.tx.executor(), run.id, token, seconds).await? {
+			self.rollback_candidate_savepoint()
+				.await
+				.map_err(Error::from)?;
 			return Ok(None);
 		}
+		self.release_candidate_savepoint()
+			.await
+			.map_err(Error::from)?;
 		let (sql, values) = Query::update()
 			.table(Alias::new("task_executions"))
 			.value(Alias::new("lease_owner"), token)
@@ -675,7 +769,8 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		reason: &str,
 		node: &str,
 	) -> aidash_application::Result<()> {
-		self.deliver_failure(owned, token, state, Some(reason))
+		let boundary = BoundaryFailure::Application(ApplicationFailureCode::MalformedData);
+		self.deliver_failure(owned, token, state, Some((reason, boundary)))
 			.await?;
 		// Preserve the original trigger/event transaction; damaged Context is never read.
 		crate::apps::execution::models::event_records::activation(
@@ -699,7 +794,9 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		node: &str,
 		lease_recoveries: u32,
 	) -> aidash_application::Result<()> {
-		self.deliver_failure(owned, token, state, Some(reason))
+		// Nothing says why the worker kept losing the step, so no cause is guessed.
+		let boundary = BoundaryFailure::Application(ApplicationFailureCode::Unclassified);
+		self.deliver_failure(owned, token, state, Some((reason, boundary)))
 			.await?;
 		// Record the Crash Loop Failure in the same transaction as failure delivery.
 		crate::apps::execution::models::event_records::activation(

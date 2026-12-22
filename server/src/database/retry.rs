@@ -17,6 +17,10 @@ const FIRST: Duration = Duration::from_millis(50);
 const CAP: Duration = Duration::from_secs(2);
 const REPORT_AFTER: Duration = Duration::from_secs(60);
 
+fn transient_error(error: &Error) -> bool {
+	error.is_transient_database()
+}
+
 /// Run `attempt` until it succeeds or fails with an error that waiting
 /// cannot fix. `what` names the work in the reports.
 pub(crate) fn transient<T, Attempt, Fut>(
@@ -27,7 +31,7 @@ where
 	Attempt: FnMut() -> Fut,
 	Fut: Future<Output = Result<T>>,
 {
-	until(what, Error::is_transient_database, attempt)
+	until(what, transient_error, attempt)
 }
 
 /// Like [`transient`], also waiting out the errors `retryable` accepts.
@@ -65,6 +69,80 @@ where
 		}
 		tokio::time::sleep(jitter(ceiling)).await;
 		ceiling = ceiling.saturating_mul(2).min(CAP);
+	}
+}
+
+/// Bounds for a short in-place retry of a temporary database failure.
+#[derive(Clone, Copy)]
+pub(crate) struct Bounded {
+	pub max_attempts: usize,
+	pub first: Duration,
+	pub cap: Duration,
+	pub budget: Duration,
+}
+
+/// Run `attempt` with equal-jitter backoff until it succeeds, fails with an
+/// error waiting cannot fix, or exhausts `policy`. Passes the absolute wall-clock
+/// deadline to each attempt so bounded lock waits stay inside `policy.budget`.
+pub(crate) async fn transient_bounded<T, Attempt, Fut>(
+	what: &'static str,
+	policy: Bounded,
+	mut attempt: Attempt,
+) -> Result<T>
+where
+	Attempt: FnMut(tokio::time::Instant) -> Fut,
+	Fut: Future<Output = Result<T>>,
+{
+	if policy.budget.is_zero() || policy.max_attempts == 0 {
+		return Err(Error::SweepBusy("retry budget exhausted"));
+	}
+	let deadline = tokio::time::Instant::now() + policy.budget;
+	let mut ceiling = policy.first;
+	let mut attempt_no = 0;
+	let mut refusal = None;
+	loop {
+		attempt_no += 1;
+		let started = tokio::time::Instant::now();
+		// Boxed for the same reason as `until`.
+		let error = match Box::pin(attempt(deadline)).await {
+			Ok(value) => return Ok(value),
+			// A local deadline reached during retry setup must not mask
+			// the SQLSTATE returned by the previous transaction.
+			Err(error @ Error::SweepBusy(_))
+				if deadline
+					.saturating_duration_since(tokio::time::Instant::now())
+					.as_millis() == 0 =>
+			{
+				return Err(refusal.unwrap_or(error));
+			}
+			Err(error) if transient_error(&error) => error,
+			Err(error) => return Err(error),
+		};
+		let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+		if attempt_no >= policy.max_attempts || remaining.is_zero() {
+			return Err(error);
+		}
+		let half = ceiling / 2;
+		let delay = (half + jitter(ceiling.saturating_sub(half))).min(remaining);
+		tracing::debug!(
+			what,
+			attempt = attempt_no,
+			%error,
+			"retrying after temporary database failure"
+		);
+		// Do not spend the cleanup window opening another transaction
+		// when the preceding attempt would no longer fit after backoff.
+		if delay.saturating_add(started.elapsed()) >= remaining {
+			return Err(error);
+		}
+		tokio::time::sleep(delay).await;
+		if tokio::time::Instant::now() >= deadline {
+			return Err(error);
+		}
+		if error.is_database() {
+			refusal = Some(error);
+		}
+		ceiling = ceiling.saturating_mul(2).min(policy.cap);
 	}
 }
 

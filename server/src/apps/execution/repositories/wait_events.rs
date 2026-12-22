@@ -10,6 +10,13 @@ use reinhardt::query::{
 use uuid::Uuid;
 
 pub(crate) fn inputs(filter: InputWakeFilter) -> Condition {
+	if filter == InputWakeFilter::ConductorReply {
+		let literal = aidash_domain::run_input::CONDUCTOR_REPLY_PREFIX
+			.replace('\\', "\\\\")
+			.replace('%', "\\%")
+			.replace('_', "\\_");
+		return Condition::all().add(Expr::col("idempotency_key").like(format!("{literal}%")));
+	}
 	let mut condition = Condition::all();
 	for &(prefix, kind) in RunInputKind::PREFIXES {
 		if !kind.wakes(filter) {
@@ -71,9 +78,11 @@ pub(crate) fn matching(run: Uuid, after: i64, filter: &WaitFilter) -> SelectStat
 					reasons.add(Expr::col("reason").eq(format!("thread_task:{task}:{status}")));
 			}
 		}
-	} else {
+	} else if filter.wakes_on_events() {
 		reasons = reasons.add(Expr::col("reason").like(r"thread\_task:%"));
 	}
+	// A Participant gated on its Conductor Request wakes for its reply input
+	// only (ADR 0240 §2); no Thread Task change wakes it.
 	Query::select()
 		.from(Alias::new("run_activations"))
 		.and_where(Expr::col("run_id").eq(Expr::value(run)))
@@ -169,6 +178,27 @@ mod tests {
 		assert_eq!(next.entries.len(), 2);
 	}
 	#[test]
+	fn a_team_wait_matches_terminal_statuses_and_deliverable_duty_events() {
+		let member = Uuid::from_u128(42);
+		let sql = |tasks: Vec<Uuid>| {
+			matching(Uuid::nil(), 0, &WaitFilter::TeamTasks { tasks })
+				.column(Alias::new("generation"))
+				.to_string(PostgresQueryBuilder)
+		};
+		let watched = sql(vec![member]);
+		for status in ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"] {
+			assert!(
+				watched.contains(&format!("thread_task:{member}:{status}")),
+				"missing {status} in {watched}"
+			);
+		}
+		assert!(watched.contains("duty_events"), "{watched}");
+		assert!(watched.contains("duty_plan_waits"), "{watched}");
+		let empty = sql(vec![]);
+		assert!(!empty.contains("thread_task:"), "{empty}");
+		assert!(empty.contains("duty_events"), "{empty}");
+	}
+	#[test]
 	fn wait_filter_sql_escapes_literal_underscore() {
 		let sql = Query::select()
 			.expr(Expr::value(1))
@@ -180,6 +210,16 @@ mod tests {
 			"{sql}"
 		);
 		assert!(!sql.contains("team-notice"));
+		let reply_sql = Query::select()
+			.expr(Expr::value(1))
+			.from(Alias::new("run_inputs"))
+			.cond_where(inputs(InputWakeFilter::ConductorReply))
+			.to_string(PostgresQueryBuilder);
+		assert!(
+			reply_sql.contains("LIKE 'team-notice:conductor-reply:%'"),
+			"{reply_sql}"
+		);
+		assert!(!reply_sql.contains("NOT LIKE"), "{reply_sql}");
 	}
 }
 
@@ -248,7 +288,12 @@ mod postgres {
 		}
 		tx.commit().await.unwrap();
 		let reader = store.for_run(scope.clone());
-		let team = WaitFilter::TeamTasks { tasks: vec![task] };
+		// A hand-over still out beside a team is read under the team's filter (#2008).
+		let mut mixed = run.recovery.clone();
+		mixed.team_wait = true;
+		mixed.team_tasks = vec![Uuid::new_v4()];
+		mixed.handoff_task = Some(task);
+		let team = WaitFilter::from_recovery(&mixed);
 		let mut cursor = 0;
 		let mut sizes = vec![];
 		loop {
@@ -283,13 +328,15 @@ mod postgres {
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		let mut seq = 0;
-		for (key, data, wake) in [
-			("background_exit:a", true, false),
-			("backgroundXexit:b", false, true),
-			("team-context:c", true, false),
-			("team-notice:d", true, true),
-			("subnode-result:e", true, false),
-			("node-handoff-question:f", true, true),
+		for (key, data, wake, wakes_reply) in [
+			("background_exit:a", true, false, false),
+			("backgroundXexit:b", false, true, false),
+			("team-context:c", true, false, false),
+			("team-notice:d", true, true, false),
+			("team-notice:conductor-reply:r", true, true, true),
+			("unrelated", false, true, false),
+			("subnode-result:e", true, false, false),
+			("node-handoff-question:f", true, true, false),
 		] {
 			crate::database::native::query(
 				&Query::insert()
@@ -346,6 +393,14 @@ mod postgres {
 					.await
 					.unwrap(),
 				wake,
+				"{key}"
+			);
+			assert_eq!(
+				scheduler
+					.input_after(id, seq, InputWakeFilter::ConductorReply)
+					.await
+					.unwrap(),
+				wakes_reply,
 				"{key}"
 			);
 			assert!(

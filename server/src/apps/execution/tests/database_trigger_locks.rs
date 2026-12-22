@@ -3,6 +3,9 @@
 //! takes it, keyed by the Task's Thread.
 use crate::native_database::{DatabaseFixture, database};
 use aidash_server::{database::native, domain::NewTask, store::Store};
+use reinhardt::query::{
+	Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+};
 use rstest::rstest;
 use serde_json::json;
 use std::time::Duration;
@@ -69,18 +72,24 @@ async fn insert_copy(
 	id
 }
 
-/// Waits until some statement waits for a lock.
-async fn blocked(store: &Store) {
+async fn blocked_by_insert(inserting: &mut native::Transaction, updater: i32) {
+	let blockers = SimpleExpr::FunctionCall(
+		"pg_blocking_pids".into_iden(),
+		vec![Expr::value(updater).into()],
+	);
+	let query = Query::select()
+		.expr(
+			SimpleExpr::FunctionCall("pg_backend_pid".into_iden(), vec![])
+				.eq(SimpleExpr::FunctionCall("ANY".into_iden(), vec![blockers])),
+		)
+		.to_string(PostgresQueryBuilder);
 	tokio::time::timeout(Duration::from_secs(10), async {
 		loop {
-			let waiting: i64 = sqlx::query_scalar(
-				"SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-				 AND datname = current_database()",
-			)
-			.fetch_one(store.pool.fixture_driver())
-			.await
-			.unwrap();
-			if waiting > 0 {
+			if native::query_scalar::<bool>(&query)
+				.scalar_one(&mut **inserting)
+				.await
+				.unwrap()
+			{
 				return;
 			}
 			tokio::time::sleep(Duration::from_millis(20)).await;
@@ -132,7 +141,7 @@ async fn a_new_task_and_a_save_that_keeps_its_edges_take_no_hierarchy_key(
 	.unwrap();
 	let changed = hierarchy_keys(&mut tx).await;
 	// Assert
-	assert_eq!(inserted, 0, "an INSERT takes no hierarchy key");
+	assert_eq!(inserted, 0, "a parentless INSERT takes no hierarchy key");
 	assert_eq!(unchanged, 0, "an unchanged edge takes no hierarchy key");
 	assert_eq!(changed, 1, "a changed edge takes its Thread's key");
 	tx.rollback().await.unwrap();
@@ -242,6 +251,17 @@ async fn a_new_task_with_a_parent_and_dependencies_serializes_with_a_closing_edg
 	let keys = hierarchy_keys(&mut inserting).await;
 	// Act: the closing edge D -> P, while the INSERT is open.
 	let mut updating = database.begin_in(&scope).await;
+	let updater = native::query_scalar::<i32>(
+		&Query::select()
+			.expr(SimpleExpr::FunctionCall(
+				"pg_backend_pid".into_iden(),
+				vec![],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *updating)
+	.await
+	.unwrap();
 	let edge = async {
 		native::query(&format!(
 			"UPDATE tasks SET dependencies = ARRAY['{}']::uuid[] WHERE id = '{}'",
@@ -253,7 +273,7 @@ async fn a_new_task_with_a_parent_and_dependencies_serializes_with_a_closing_edg
 		updating.commit().await.map_err(|error| error.to_string())
 	};
 	let insert = async {
-		blocked(&store).await;
+		blocked_by_insert(&mut inserting, updater).await;
 		inserting.commit().await.unwrap();
 	};
 	let (edge, ()) = tokio::time::timeout(Duration::from_secs(20), async {

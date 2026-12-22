@@ -5,11 +5,12 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies] [--root DIR]
 """
 
 import argparse
 import ast
+import fnmatch
 import pathlib
 import re
 import subprocess
@@ -227,9 +228,14 @@ FORBIDDEN = {
     "aidash-application": OUTER + ("aidash-harness",),
     "aidash-harness": OUTER,
 }
+# ADR 0236: the crates the server and the Runner share stay small.
+RUNNER_SHARED_DEPENDENCIES = {
+    "aidash-runner-protocol": {"serde", "serde_json", "uuid", "thiserror"},
+    "aidash-runner-proof": {"aidash-runner-protocol", "sha2", "hmac", "serde_json"},
+}
 
 
-def dependencies_of(manifest):
+def dependencies_of(manifest, workspace):
     """Every package a manifest names, across normal, dev, build and target tables."""
     data = tomllib.loads(manifest.read_text())
     tables = [data.get(kind, {}) for kind in ("dependencies", "dev-dependencies", "build-dependencies")]
@@ -238,31 +244,58 @@ def dependencies_of(manifest):
     names = set()
     for table in tables:
         for key, spec in table.items():
+            if isinstance(spec, dict) and spec.get("workspace"):
+                spec = workspace.get(key, spec)
             names.add(spec.get("package", key) if isinstance(spec, dict) else key)
     return data.get("package", {}).get("name"), names
 
 
-def forbidden(package, banned):
+def forbidden(package, banned, frameworks):
     return package in banned or any(
-        package == framework or package.startswith(framework + "-") for framework in FRAMEWORKS
+        package == framework or package.startswith(framework + "-") for framework in frameworks
     )
 
 
 def check_boundaries(root):
+    root_manifest = root / "Cargo.toml"
+    root_data = tomllib.loads(root_manifest.read_text()) if root_manifest.exists() else {}
+    workspace = root_data.get("workspace", {}).get("dependencies", {})
     graph = {}
     for manifest in [*sorted((root / "crates").glob("*/Cargo.toml")), root / "server" / "Cargo.toml"]:
         if manifest.exists():
-            name, names = dependencies_of(manifest)
+            name, names = dependencies_of(manifest, workspace)
             graph[name] = names
     errors = []
-    for crate, banned in FORBIDDEN.items():
+    for crate, allowed in RUNNER_SHARED_DEPENDENCIES.items():
+        for dependency in sorted(graph.get(crate, set()) - allowed):
+            errors.append(f"{crate} must not depend on {dependency} (ADR 0236)")
+    rules = {name: (banned, FRAMEWORKS) for name, banned in FORBIDDEN.items()}
+    runner = root / "runner"
+    manifest = runner / "Cargo.toml"
+    data = tomllib.loads(manifest.read_text()) if manifest.exists() else {}
+    shared = data.get("workspace", {}).get("dependencies", {})
+    restricted = {
+        "aidash-pod-helper": ("kube", "k8s-openapi", "axum", "hyper", "reqwest"),
+        "aidash-node-guard": ("axum", "kube"),
+    }
+    for manifest in sorted((runner / "crates").glob("*/Cargo.toml")):
+        name, names = dependencies_of(manifest, shared)
+        if name in graph:
+            errors.append(f"{manifest}: duplicate workspace package {name}")
+            continue
+        graph[name] = names
+        rules[name] = (
+            OUTER + ("aidash-domain", "aidash-application", "aidash-harness"),
+            ("reinhardt", "sqlx", "sea-orm", "sea_orm") + restricted.get(name, ()),
+        )
+    for crate, (banned, frameworks) in rules.items():
         # Walk the workspace crates this one reaches, so a path through
         # another workspace crate counts too.
         stack, seen = [(crate, [crate])], {crate}
         while stack:
             current, path = stack.pop()
             for dependency in sorted(graph.get(current, ())):
-                if forbidden(dependency, banned):
+                if forbidden(dependency, banned, frameworks):
                     errors.append(
                         f"{crate} must not depend on {dependency} (AGENTS.md crate boundaries): "
                         + " -> ".join([*path, dependency])
@@ -389,18 +422,22 @@ def check_markers(root):
 
 
 def check_runner_codes(root):
-    """Every literal Runner refusal must hit an exhaustively classified Rust variant."""
-    contract = root / "crates/aidash-application/src/ports/capabilities/execution_pod.rs"
-    known = set(re.findall(r'"([a-z_0-9]+)"\s*=> Self::', contract.read_text()))
+    """Every Runner refusal must have a typed wire mapping (ADR 0236)."""
+    contract = root / "crates/aidash-runner-protocol/src/error.rs"
+    mapping = dict(re.findall(r'"([a-z_0-9]+)"\s*=> Self::(\w+)', contract.read_text()))
     errors = []
-    for path in sorted((root / "runner").glob("*.py")):
-        if path.name.startswith("test"):
-            continue
-        for node in ast.walk(ast.parse(path.read_text())):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id in {"ExecutionPodError", "PodStartupWait"} and node.args
-                    and isinstance(node.args[0], ast.Constant) and node.args[0].value not in known):
-                errors.append(f"{path.relative_to(root)}:{node.lineno}: classify the Runner code {node.args[0].value!r}")
+    source = root / "runner/crates/aidash-runner/src"
+    for path in sorted(source.rglob("*.rs")):
+        text = path.read_text()
+        for match in re.finditer(r'\bfail\(\s*"([^"]+)"', text):
+            if match[1] not in mapping:
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path.relative_to(root)}:{line}: classify the Runner code {match[1]}")
+        for match in re.finditer(r'\b(?:Code|ExecutionPodErrorCode)::(\w+)', text):
+            variant = match[1]
+            if variant not in mapping.values():
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path.relative_to(root)}:{line}: classify the Runner code {variant}")
     return errors
 
 
@@ -520,33 +557,134 @@ def check_lifecycle_seam(root):
     return errors
 
 
-def check_runner_identity(root):
-    """A Runner request digest must leave out the Run Credential (#1822).
+def _rust_function(text, name):
+    """The whole of a rustfmt-formatted function, or an empty string."""
+    found = re.search(rf"(?ms)^([ \t]*)[^\n]*?\bfn {name}\b.*?^\1}}", text)
+    return found[0] if found else ""
 
-    The server issues a new Run Credential for each send, so a resend after a
-    lost reply differs only there. Hashing the whole request turned such a
-    resend into `command_conflict` and a failed command. A function that
-    reads `proxy_credential` from its request is checked; requests without
-    one may still bind every field.
-    """
+
+RUNNER_PROTOCOL = "crates/aidash-runner-protocol"
+RUNNER_PROOF = "crates/aidash-runner-proof"
+
+
+def check_runner_identity(root):
+    """Rotated proxy credentials must not cause command conflicts on resend (#1822), and every
+    signer and verifier shares one proof over the canonical wire (#2117)."""
     errors = []
-    for path in sorted((root / "runner").glob("*.py")):
-        if path.name.startswith("test"):
+    contract = f"{RUNNER_PROTOCOL}/src/canonical.rs"
+    text = (root / contract).read_text()
+    if not re.search(r'excluding\(\s*\w+,\s*"proxy_credential",\s*true\s*\)', _rust_function(text, "request_wire")):
+        errors.append(f"{contract}: exclude proxy_credential from request_wire (#1822)")
+    proof = f"{RUNNER_PROOF}/src/lib.rs"
+    text = (root / proof).read_text()
+    for function, called in (
+        ("request_identity", "request_wire"),
+        ("allocation_digest", "allocation_wire"),
+        ("receipt_proof", "receipt_wire"),
+        ("sign_receipt", "receipt_proof"),
+        ("verify_receipt", "receipt_proof"),
+    ):
+        if not re.search(rf"\b{called}\(", _rust_function(text, function)):
+            errors.append(f"{proof}: compute {function} over {called} (#1822, #2117)")
+    runner, helper = "runner/crates/aidash-runner/src", "runner/crates/aidash-pod-helper/src"
+    for name, function, shared, call in (
+        (f"{runner}/execution_pod.rs", "submit_internal", "request_identity", r"let\s+\w+\s*=\s*request_identity\("),
+        (f"{runner}/execution_pod.rs", "verified", "verify_receipt", r"\bverify_receipt\("),
+        (f"{runner}/guest.rs", "python", "request_identity", r"let\s+\w+\s*=\s*request_identity\("),
+        (f"{helper}/supervise.rs", "sign", "sign_receipt", r"\bsign_receipt\("),
+    ):
+        text = (root / name).read_text()
+        imported = re.search(rf"\buse aidash_runner_proof::(?:{{[^}}]*\b)?{shared}\b", text)
+        if not imported or not re.search(call, _rust_function(text, function)):
+            errors.append(f"{name}: use aidash_runner_proof::{shared} in {function} (#1822, #2117)")
+    return errors
+
+
+PROOF_FUNCTION = re.compile(r"\bfn\s+(sign_receipt|verify_receipt|hmac_sha256|allocation_digest|request_identity)\s*[<(]")
+
+
+def check_runner_proof_boundary(root):
+    """Receipt proofs and wire digests have one implementation (#2117); re-exports are fine."""
+    errors = []
+    for name in tracked(root, "*.rs"):
+        if name.startswith(f"{RUNNER_PROOF}/src/"):
             continue
-        for function in ast.walk(ast.parse(path.read_text())):
-            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) or not any(
-                    isinstance(node, ast.Constant) and node.value == "proxy_credential" for node in ast.walk(function)):
-                continue
-            for digest in ast.walk(function):
-                if not (isinstance(digest, ast.Call) and isinstance(digest.func, ast.Attribute)
-                        and digest.func.attr.startswith("sha")):
-                    continue
-                for node in ast.walk(digest):
-                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                            and node.func.attr == "dumps" and node.args
-                            and isinstance(node.args[0], ast.Name) and node.args[0].id == "request"):
-                        errors.append(f"{path.relative_to(root)}:{node.lineno}: digest a command with "
-                                      "request_identity(request); the Run Credential changes on every resend (#1822)")
+        text = (root / name).read_text()
+        if not PROOF_FUNCTION.search(text):
+            continue
+        for found in PROOF_FUNCTION.finditer(_scan_rust_lex(text)[1]):
+            line = text.count("\n", 0, found.start()) + 1
+            errors.append(f"{name}:{line}: call aidash_runner_proof::{found[1]} instead of defining it again (ADR 0236)"
+                          if found[1] != "hmac_sha256" else
+                          f"{name}:{line}: sign and verify through aidash_runner_proof, not a hand-written HMAC (ADR 0236)")
+    return errors
+
+
+def check_shared_manifests(root):
+    """Crates that several workspaces and images build by path cannot inherit from one of them (#2117)."""
+    errors = []
+    for crate in (RUNNER_PROTOCOL, RUNNER_PROOF):
+        name = f"{crate}/Cargo.toml"
+        stack = [((), tomllib.loads((root / name).read_text()))]
+        while stack:
+            path, table = stack.pop()
+            for key, value in table.items():
+                if key == "workspace":
+                    where = ".".join(path) or "the top level"
+                    errors.append(f"{name}: write the value out instead of using `workspace` at {where} (ADR 0236)")
+                elif isinstance(value, dict):
+                    stack.append(((*path, key), value))
+    return errors
+
+
+RUNNER_DOCKERFILES = ("runner/Dockerfile", "runner/control.Dockerfile", "runner/acp.Dockerfile")
+
+
+def _docker_stages(text):
+    """Yield each build stage as its (instruction, arguments) pairs, without comments."""
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    stage = []
+    for line in "\n".join(lines).replace("\\\n", " ").splitlines():
+        instruction, _, arguments = line.strip().partition(" ")
+        if instruction.upper() == "FROM" and stage:
+            yield stage
+            stage = []
+        if instruction:
+            stage.append((instruction.upper(), arguments.strip()))
+    if stage:
+        yield stage
+
+
+def _context_sources(arguments):
+    """The build-context paths a COPY or ADD names, or none when it copies from another stage."""
+    words = re.sub(r'[\[\]",]', " ", arguments).split()
+    if any(word.startswith("--from=") for word in words):
+        return []
+    return [pathlib.PurePosixPath(word.lstrip("/")).as_posix() for word in words if not word.startswith("--")][:-1]
+
+
+def check_runner_docker_manifests(root):
+    """Runner images build from the Runner workspace and its shared crates, not the server manifest (#2117)."""
+    errors = []
+    for name in RUNNER_DOCKERFILES:
+        for number, stage in enumerate(_docker_stages((root / name).read_text()), 1):
+            sources = [
+                source for instruction, arguments in stage if instruction in ("COPY", "ADD")
+                for source in _context_sources(arguments)
+            ]
+            runs = [arguments for instruction, arguments in stage if instruction == "RUN"]
+            # `.` and globs such as `Cargo.*` bring the root manifest along too.
+            if any(source == "." or fnmatch.fnmatch("Cargo.toml", source) for source in sources):
+                errors.append(f"{name}: stage {number} must not copy the root Cargo.toml (ADR 0236)")
+            if any(re.search(r"\bsed\b.*\bCargo\.toml\b|(?:>|\btee\b)\s*\S*\bCargo\.toml\b", run) for run in runs):
+                errors.append(f"{name}: stage {number} must not generate a Cargo.toml (ADR 0236)")
+            if any(re.search(r"\bcargo\b", run) for run in runs) and (
+                any("runner/Cargo.toml" in run for run in runs)
+                or not {"runner", "runner/Cargo.toml"}.isdisjoint(sources)
+            ):
+                for crate in (RUNNER_PROTOCOL, RUNNER_PROOF):
+                    if crate not in sources:
+                        errors.append(f"{name}: stage {number} builds runner/Cargo.toml and must copy {crate}/")
     return errors
 
 
@@ -1016,6 +1154,84 @@ def check_conductor_queue_writes(root):
                 f"{CONDUCTOR_DIR}/{rel}:{line}: do not write queue items or executions directly "
                 "under conductor/; mutate queue state only through Journal commands (decide) (#1732)"
             )
+    return errors
+
+
+# A write of the team wait key: an object field, an indexed assignment, or a map edit.
+# Reading it (`receipt.get("team_wait")`, `receipt["team_wait"] == false`) is allowed.
+HOST_RECEIPT_TEAM_WAIT = re.compile(
+    r'"team_wait"\s*:(?!:)'
+    r'|\[\s*"team_wait"\s*\]\s*=(?![=>])'
+    r'|\.\s*(?:insert|entry|remove)\s*\(\s*"team_wait"'
+)
+
+
+def check_host_receipt_continuations(root):
+    """Host tool receipts announce a team wait only through typed domain outcomes (ADR 0240 §4).
+
+    A raw `"team_wait"` key in a conductor receipt builder let a handler
+    contradict itself (`team_wait: false` with `wait_seconds: 3600`) and park a
+    Participant that still had work (defects #7, #8). Receipts must come from
+    `ToolOutcome::receipt` / `write_receipt`. Reading a receipt stays allowed.
+
+    Only `team_wait` is checked: no tool takes it as an argument, so a write of
+    it is always a receipt. `wait_seconds` is a receipt field and an argument
+    (an operation poll) alike, and telling them apart needs the callee's type,
+    not a variable name. There the type is the guard: `ToolContinuation` writes
+    it and the Run reads it, and a team receipt without `team_wait` never parks.
+    """
+    sources = [(f"{CONDUCTOR_DIR}/{rel}", cleaned) for rel, cleaned in _conductor_production_sources(root)]
+    parent = root / f"{CONDUCTOR_DIR}.rs"
+    if parent.exists():
+        sources.append((f"{CONDUCTOR_DIR}.rs", _strip_cfg_test_items(_strip_comments(parent.read_text()))))
+    errors = []
+    for name, cleaned in sources:
+        if name.endswith("_tests.rs") or "/tests/" in name:
+            continue
+        for match in HOST_RECEIPT_TEAM_WAIT.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f'{name}:{line}: do not write "team_wait" into a host tool receipt; derive it '
+                "from a typed aidash_domain::ToolOutcome (receipt / write_receipt) (ADR 0240 §4)"
+            )
+    return errors
+
+
+WORK_QUEUE_REQUEST_OP = re.compile(r'"(?:topology_request|conductor_ask)"')
+WORK_QUEUE_REQUEST_BYPASS = re.compile(
+    r"\b(?:notify_run_caused|notify_run|relay_run_text|deliver_notice_in|deliver_notice|deliver_local"
+    r"|publish_message|RunInput::\w+)\s*\("
+)
+WORK_QUEUE_REQUEST_INTAKE = "intake::participant_request("
+
+
+def check_work_queue_request_intake(root):
+    """Work Queue item requests reach the Conductor only through the shared intake (ADR 0240 §1).
+
+    A Work Queue `topology_request` once sent an untyped notice straight to the
+    Conductor: no Subnode Journal route, no Card ledger request, and nothing
+    ever woke the asking item Participant (defect #1). Every Work Queue branch
+    that handles `topology_request` or `conductor_ask` must call
+    `requests::intake::participant_request` before any direct notice or inbox
+    write. The intake also relays the plain Topology Request of a Card under an
+    older contract (ADR 0240 §8), so a branch for it here is a bypass too.
+    """
+    errors = []
+    for rel, cleaned in _conductor_production_sources(root):
+        if rel != "work_queues.rs" and not rel.startswith("work_queues/"):
+            continue
+        for match in WORK_QUEUE_REQUEST_OP.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            open_brace = cleaned.find("{", match.end())
+            body = cleaned[open_brace : _closing_brace(cleaned, open_brace)] if open_brace != -1 else ""
+            intake = body.find(WORK_QUEUE_REQUEST_INTAKE)
+            bypass = WORK_QUEUE_REQUEST_BYPASS.search(body)
+            if intake == -1 or (bypass is not None and bypass.start() < intake):
+                errors.append(
+                    f"{CONDUCTOR_DIR}/{rel}:{line}: route Work Queue {match.group()} through "
+                    "requests::intake::participant_request (Subnode Journal + Card Writer), never a "
+                    "direct Conductor notice (ADR 0240 §1)"
+                )
     return errors
 
 
@@ -1586,7 +1802,11 @@ def strip_rust_comments(source):
 
 def is_test_rs(rel):
     parts = pathlib.PurePosixPath(rel).parts
-    return "tests" in parts[:-1] or parts[-1] == "tests.rs" or parts[-1].endswith("_tests.rs")
+    return (
+        any(part == "tests" or part.endswith("_tests") for part in parts[:-1])
+        or parts[-1] == "tests.rs"
+        or parts[-1].endswith("_tests.rs")
+    )
 
 
 def rust_files_under(root, *subdirs):
@@ -1848,6 +2068,66 @@ def check_work_queue_audiences(root):
     return errors
 
 
+EXTERNAL_AGENT_FORBIDDEN_TOKENS = re.compile(
+    r"\b(?:EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED|EXTERNAL_AGENT_UNKNOWN_DISCONNECT"
+    r"|SIGN_IN_TOKEN|ALLOWANCE_TOKEN|DISCONNECT_TOKEN)\b"
+)
+# `EXTERNAL_AGENT_SIGN_IN` is also the kind of a human request, which stays. What must not
+# return is reading a failure from it: a substring call, a comparison with an error text, or
+# an error whose text is the token.
+SIGN_IN_TEXT = r'(?:"EXTERNAL_AGENT_SIGN_IN(?::[^"]*)?"|(?:\w+\s*::\s*)*SIGN_IN_REQUEST_KIND\b)'
+FAILURE_NAME = r"\b\w*(?:error|err|failure|reason|message|detail)(?:\s*\.\s*\w+(?:\(\))?)*"
+EXTERNAL_AGENT_SIGN_IN_AS_FAILURE = re.compile(
+    rf"\.\s*(?:contains|starts_with|ends_with|find|matches|strip_prefix|split_once)\s*\(\s*&?{SIGN_IN_TEXT}"
+    rf"|{FAILURE_NAME}\s*[!=]=\s*&?{SIGN_IN_TEXT}"
+    rf"|{SIGN_IN_TEXT}\s*[!=]=\s*&?{FAILURE_NAME}"
+    rf"|\bError\s*::\s*\w+\s*\(\s*{SIGN_IN_TEXT}"
+)
+EXTERNAL_AGENT_PLACEHOLDER_PROFILE = re.compile(
+    r'requester\s*:\s*"requester"[\s\S]{0,120}harness\s*:\s*"external_agent"'
+)
+EXTERNAL_AGENT_PLACEHOLDER_PAIR = re.compile(
+    r'"requester"(?:\s*\.\s*\w+\(\))*\s*,\s*"external_agent"'
+)
+# `AcpProfileKey::new` refuses the pair, and its test names it.
+EXTERNAL_AGENT_PROFILE_KEY = "crates/aidash-domain/src/external_agent.rs"
+EXTERNAL_AGENT_WORDS = re.compile(
+    r'EXTERNAL_AGENT_|SIGN_IN_|ALLOWANCE_TOKEN|DISCONNECT_TOKEN|"external_agent"'
+)
+
+
+def check_external_agent_tokens(root):
+    """Deleted External Agent string tokens and placeholder profiles must not return (ADR 0252)."""
+    errors = []
+    for rel, path in rust_files_under(root, "crates", "server/src"):
+        text = path.read_text()
+        if not EXTERNAL_AGENT_WORDS.search(text):
+            continue
+        cleaned = strip_rust_comments(text)
+        for match in EXTERNAL_AGENT_FORBIDDEN_TOKENS.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not reintroduce {match.group(0)}; use typed "
+                "ExternalAgentSignal values instead (ADR 0252)"
+            )
+        for match in EXTERNAL_AGENT_SIGN_IN_AS_FAILURE.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not read a failure from the text EXTERNAL_AGENT_SIGN_IN; "
+                "match ExternalAgentSignal::SignInRequired instead (ADR 0252)"
+            )
+        placeholders = [EXTERNAL_AGENT_PLACEHOLDER_PROFILE]
+        if rel != EXTERNAL_AGENT_PROFILE_KEY:
+            placeholders.append(EXTERNAL_AGENT_PLACEHOLDER_PAIR)
+        for match in (m for pattern in placeholders for m in pattern.finditer(cleaned)):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not construct placeholder AcpProfileKey "
+                '("requester", "external_agent"); pass a real AcpProfileKey (ADR 0252)'
+            )
+    return errors
+
+
 JOURNAL = "server/src/apps/identity/services/execution/conductor/journal.rs"
 
 
@@ -1861,6 +2141,101 @@ def check_journal_replay(root):
             f"{JOURNAL}:{line}: use journal::fold or State::appended during replay "
             "to avoid cloning the entire state for every event."
         )
+    return errors
+
+
+def check_no_completion_message_retry(root):
+    """Task Goal resume must read immutable Task Settlements, never last_completion_message (#1621)."""
+    targets = [
+        "server/src/apps/workspaces/repositories/goals.rs",
+        "server/src/apps/workspaces/repositories/goals/resume.rs",
+        "server/src/apps/identity/services/interaction.rs",
+    ]
+    errors = []
+    for rel in targets:
+        path = root / rel
+        if not path.is_file():
+            continue
+        cleaned = strip_rust_comments(path.read_text())
+        for match in re.finditer(r"\blast_completion_message\b", cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: resume must use Task Settlement / AuthorizedResume, not last_completion_message (#1621)"
+            )
+    return errors
+
+
+def check_boundary_mapper_wildcards(root):
+    """Boundary error mappers name every variant: no arm takes whatever is left (ADR 0253).
+
+    `_ =>`, `_ if .. =>` and a bare binding such as `other =>` all do."""
+    rel = "crates/aidash-application/src/settlement_mappers.rs"
+    path = root / rel
+    if not path.is_file():
+        return []
+    source = path.read_text()
+    tokens = RustTokens(source)
+    errors = []
+    for opener, text in enumerate(tokens.text):
+        if text != "{":
+            continue
+        for start, end, _ in tokens.arms(opener):
+            if end - start == 1 and re.fullmatch(r"_|[a-z_][a-z0-9_]*", tokens.at(start)):
+                line = source.count("\n", 0, tokens.offset[start]) + 1
+                errors.append(
+                    f"{rel}:{line}: the arm `{tokens.at(start)} =>` takes every variant that is left; "
+                    "a boundary mapper names each one (ADR 0253)"
+                )
+    return errors
+
+
+# Error variants whose payload is a typed cause with a mapper of its own. An
+# arm that writes `Runner(_)` still names the variant, so the check above passes
+# it, but the code of the Runner is gone. Only the mapper file is checked:
+# elsewhere such an arm mostly decides what to do next and keeps the error.
+TYPED_CAUSES = {
+    "Boundary",
+    "Context",
+    "Domain",
+    "ForbiddenBecause",
+    "Plan",
+    "Port",
+    "RemoteSemantic",
+    "Runner",
+    "Semantic",
+    "TerminalResponse",
+    "Upstream",
+}
+
+
+def check_boundary_mapper_causes(root):
+    """An arm of a boundary mapper binds the typed cause it was given (#2075, ADR 0253)."""
+    rel = "crates/aidash-application/src/settlement_mappers.rs"
+    path = root / rel
+    if not path.is_file():
+        return []
+    source = path.read_text()
+    tokens = RustTokens(source)
+    errors = []
+    for opener, text in enumerate(tokens.text):
+        if text != "{":
+            continue
+        for start, end, _ in tokens.arms(opener):
+            for index in range(start, end):
+                if tokens.at(index) not in TYPED_CAUSES or tokens.at(index + 1) not in ("(", "{"):
+                    continue
+                payload = [tokens.at(child) for child in tokens.children(index + 1)]
+                # A tuple variant holds the cause first; a struct variant names it.
+                if tokens.at(index + 1) == "(":
+                    kept = payload[:1] not in ([], ["_"], [".."])
+                else:
+                    kept = "failure" in payload and payload[payload.index("failure") + 1 :][:2] != [":", "_"]
+                if not kept:
+                    line = source.count("\n", 0, tokens.offset[index]) + 1
+                    errors.append(
+                        f"{rel}:{line}: this arm drops the cause that `{tokens.at(index)}` holds; "
+                        "bind it and map it (ADR 0253)"
+                    )
     return errors
 
 
@@ -1881,9 +2256,11 @@ TRANSIENT_CALLERS = {
     "server/src/apps/identity/repositories/secret_store.rs": 1,
     "server/src/apps/identity/services/execution/conductor.rs": 1,
     "server/src/apps/identity/services/execution/conductor/settlement.rs": 1,
-    "server/src/apps/identity/services/execution/conductor/work_queues.rs": 1,
+    # Both sweeps only choose the log level: queue evaluation and External
+    # Agent profile wakes retry on the next tick (#2076).
+    "server/src/apps/identity/services/execution/conductor/work_queues.rs": 2,
     "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs": 2,
-    "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs": 3,
+    "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs": 4,
     "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs": 2,
     "server/src/apps/knowledge/repositories/engine_jobs.rs": 1,
     "server/src/apps/knowledge/repositories/engine_jobs/managed.rs": 2,
@@ -2009,7 +2386,7 @@ RUN_LIFECYCLE_EVENTS = (
     "execution.plugin_tools_pinned",
     "execution.sources_observed",
     "execution.semantic_recovered",
-    "execution.estimate_pinned",
+    "execution.skill_rendering_pinned",
     "execution.mcp_checkpoint",
     "execution.memory_notice",
     "execution.unassigned_tasks_abandoned",
@@ -2102,8 +2479,699 @@ def check_wait_resolvers(root):
     return errors
 
 
+HARNESS_SRC = "crates/aidash-harness/src"
+TASK_WAIT_LITERAL = re.compile(r"\bWaitingState\s*::\s*TaskWait\s*\{")
+# Another name for the enum or its variant would hide a construction from the literal above.
+WAITING_STATE_RENAME = re.compile(
+    r"\bWaitingState\s+as\s+\w+|\btype\s+\w+\s*=\s*(?:\w+\s*::\s*)*WaitingState\s*;"
+)
+WAITING_STATE_VARIANT_IMPORT = re.compile(
+    r"\buse\s+[\w:{}\s,*]*?\bWaitingState\s*::\s*"
+    r"(?:\*|TaskWait\b|\{[\w:{}\s,*]*?(?:\*|\bTaskWait\b))"
+)
+
+
+def _closing_brace(source, open_index):
+    """Index of the `}` closing the `{` at `open_index`, skipping string literals."""
+    depth, i, n = 0, open_index, len(source)
+    while i < n:
+        ch = source[i]
+        if ch == '"':
+            i += 1
+            while i < n and source[i] != '"':
+                i += 2 if source[i] == "\\" else 1
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+def _task_wait_constructions(source):
+    """Offsets of `WaitingState::TaskWait { .. }` written as a value, not a pattern.
+
+    A pattern ends its fields with a rest `..`, or is followed by `=>`, `|`, a match
+    guard `if`, or the single `=` of a `let` / `if let` destructuring.
+    """
+    for match in TASK_WAIT_LITERAL.finditer(source):
+        close = _closing_brace(source, match.end() - 1)
+        fields = source[match.end() : close].rstrip()
+        after = source[close + 1 :].lstrip()
+        if fields.endswith(".."):
+            continue
+        if after.startswith("=>") or (after.startswith("|") and not after.startswith("||")):
+            continue
+        if re.match(r"if\b", after) or (after.startswith("=") and not after.startswith("==")):
+            continue
+        yield match.start()
+
+
+def check_task_wait_entry(root):
+    """The harness enters a Task Wait only through the Run state machine (#2098, ADR 0226 §3).
+
+    A direct `WaitingState::TaskWait { .. }` assignment bypassed `machine::next`, so the
+    wait's event, its Task Plan team wait and the clearing its save owes lived in nine
+    hand-written copies. `RunEvent::EnterTaskWait` owns them. Patterns that read a Task
+    Wait, tests and the domain's own state machine stay allowed.
+    """
+    errors = []
+    for rel, path in rust_files_under(root, HARNESS_SRC):
+        if is_test_rs(rel):
+            continue
+        source = _strip_cfg_test_items(_strip_comments(path.read_text()))
+        for pattern in (WAITING_STATE_RENAME, WAITING_STATE_VARIANT_IMPORT):
+            for match in pattern.finditer(source):
+                line = source.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: name WaitingState::TaskWait in full in the harness; an alias "
+                    "or a variant import hides its construction from this check "
+                    "(ADR 0226 §3, #2098)"
+                )
+        for start in _task_wait_constructions(source):
+            line = source.count("\n", 0, start) + 1
+            errors.append(
+                f"{rel}:{line}: do not construct WaitingState::TaskWait in the harness; enter it "
+                "with RunEvent::EnterTaskWait through aidash_domain::run_state::machine::next "
+                "(ADR 0226 §3, #2098)"
+            )
+    return errors
+
+
+# Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
+# (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
+# a change that removes constructions lowers it by as many, and the check holds it to that.
+FORBIDDEN_BASELINE = 2921
+# These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
+OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
+ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
+RUST_LEXEME = re.compile(
+    r"""(?P<space>\s+|//[^\n]*)
+    |(?P<comment>/\*)
+    |(?P<token>
+        (?:b|c)?r(?P<hashes>\#*)"[\s\S]*?"(?P=hashes)
+        |(?:b|c)?"(?:\\[\s\S]|[^"\\])*"
+        |b?'(?:\\u\{[^}]*\}|\\x[0-9A-Fa-f]{2}|\\.|[^\\'])'
+        |'\w+
+        |(?:r\#)?\w+
+        |::|=>|->|\.\.=|\.\.|==|!=|<=|>=|&&|\|\||[-+*/%^&|]=
+        |[\s\S]
+    )""",
+    re.X,
+)
+BLOCK_COMMENT_EDGE = re.compile(r"/\*|\*/")
+BLOCK_LIKE = {"{", "if", "match", "while", "loop", "for", "unsafe"}
+IDENTIFIER = re.compile(r"[A-Za-z_]\w*\Z")
+
+
+class RustTokens:
+    """The tokens of one Rust file and the delimiters around them, enough to tell a pattern from
+    an expression. It never looks at a fixed window, so nesting and length do not matter."""
+
+    def __init__(self, source):
+        self.text, self.offset = [], []
+        position = 0
+        while position < len(source):
+            found = RUST_LEXEME.match(source, position)
+            position = found.end()
+            if found["comment"]:
+                depth = 1
+                while depth:
+                    edge = BLOCK_COMMENT_EDGE.search(source, position)
+                    if edge is None:
+                        position = len(source)
+                        break
+                    depth += 1 if edge.group() == "/*" else -1
+                    position = edge.end()
+            elif found["token"]:
+                self.text.append(found["token"])
+                self.offset.append(found.start())
+        self.parent, self.closer, stack = [], {}, []
+        for index, text in enumerate(self.text):
+            if text in (")", "]", "}") and stack:
+                self.closer[stack.pop()] = index
+            self.parent.append(stack[-1] if stack else -1)
+            if text in ("(", "[", "{"):
+                stack.append(index)
+        self._children, self._arms, self._openers = {}, {}, None
+
+    def at(self, index):
+        return self.text[index] if 0 <= index < len(self.text) else ""
+
+    def end(self, opener):
+        return len(self.text) if opener < 0 else self.closer.get(opener, len(self.text))
+
+    def parent_opener(self, closer):
+        """The opening delimiter that `closer` closes."""
+        if self._openers is None:
+            self._openers = {last: first for first, last in self.closer.items()}
+        return self._openers.get(closer, -1)
+
+    def children(self, opener):
+        """Token indices directly inside `opener`; a nested group appears as its opener only."""
+        if opener not in self._children:
+            found, index, end = [], opener + 1, self.end(opener)
+            while index < end:
+                found.append(index)
+                index = self.closer.get(index, index) + 1
+            self._children[opener] = found
+        return self._children[opener]
+
+    def commas(self, indices):
+        """The commas among `indices` that separate items, not turbofish arguments."""
+        found, angle = [], 0
+        for index in indices:
+            text = self.text[index]
+            if text == "<" and (angle or self.at(index - 1) == "::"):
+                angle += 1
+            elif text == ">" and angle:
+                angle -= 1
+            elif text == "," and not angle:
+                found.append(index)
+        return found
+
+    def path(self, index):
+        """The `a::b::C` path that ends at `index`."""
+        segments = [self.text[index]]
+        while self.at(index - 1) == "::" and IDENTIFIER.match(self.at(index - 2)):
+            index -= 2
+            segments.insert(0, self.text[index])
+        return segments
+
+    def arms(self, opener):
+        """(start, end, guarded) of each arm pattern in a `match` or `select!` body, or []."""
+        if opener not in self._arms:
+            self._arms[opener] = self._parse_arms(opener)
+        return self._arms[opener]
+
+    def _parse_arms(self, opener):
+        children = self.children(opener)
+        if self.at(opener) != "{" or not any(self.text[index] == "=>" for index in children):
+            return []
+        arms, start, end, body = [], None, None, None
+        commas = set(self.commas(children))
+        for position, index in enumerate(children):
+            text = self.text[index]
+            following = self.text[children[position + 1]] if position + 1 < len(children) else ""
+            if body is not None:
+                block_ends = (
+                    text == "{"
+                    and self.text[body] in BLOCK_LIKE
+                    and following not in ("else", ".", "?", "=", ",")
+                )
+                if index in commas or block_ends:
+                    start = end = body = None
+                continue
+            if start is None:
+                start = index
+            if end is None and text in ("if", "=", "=>"):
+                end, guarded = index, text == "if"
+            if text == "=>":
+                arms.append((start, end, guarded))
+                body = children[position + 1] if following else index
+        return arms
+
+    def pattern(self, index):
+        """The pattern around `index` as (start, end, enclosing group, sibling arms), or None when
+        `index` is in an expression."""
+        node = index
+        while True:
+            opener = self.parent[node]
+            children = self.children(opener)
+            for start, end, _ in self.arms(opener):
+                if start <= node < end:
+                    return start, end, opener, self.arms(opener)
+            if self.at(opener - 1) == "!" and self.at(opener - 2).endswith("matches"):
+                commas = self.commas(children)
+                if commas and commas[0] < node:
+                    end = next(
+                        (i for i in children if i > commas[0] and (i in commas[1:] or self.text[i] == "if")),
+                        self.end(opener),
+                    )
+                    if node < end:
+                        return commas[0] + 1, end, opener, []
+            binding = None
+            for child in children:
+                if child > node:
+                    break
+                if self.text[child] == "let":
+                    binding = child
+                elif self.text[child] in ("=", ":", ";"):
+                    binding = None
+            if binding is not None:
+                end = next(
+                    (i for i in children if i > node and self.text[i] in ("=", ":", ";")), self.end(opener)
+                )
+                return binding + 1, end, opener, []
+            if opener < 0:
+                return None
+            node = opener
+
+    def place(self, index, group):
+        """Where `index` sits inside a pattern whose enclosing group is `group`: the constructor and
+        field of each level, such as (("Err", 0),). Grouping parentheses do not count."""
+        found = []
+        while self.parent[index] != group:
+            opener = self.parent[index]
+            commas = self.commas(self.children(opener))
+            head = self.at(opener - 1) if IDENTIFIER.match(self.at(opener - 1)) else ""
+            field = sum(comma < index for comma in commas)
+            if self.text[opener] == "{":
+                first = max((comma for comma in commas if comma < index), default=opener) + 1
+                field = self.text[first]
+            if head or commas or self.text[opener] != "(":
+                found.insert(0, (head, field))
+            index = opener
+        return found
+
+    def takes_any_reason(self, index):
+        """Whether the `ForbiddenBecause` pattern at `index` matches every reason."""
+        opener = index + 1
+        if self.at(opener) != "(":
+            return False
+        inner = self.text[opener + 1 : self.end(opener)]
+        return inner == [".."] or (
+            len(inner) == 1 and bool(IDENTIFIER.match(inner[0])) and inner[0] == inner[0].lower()
+        )
+
+    def covered(self, index, pattern):
+        """Whether the pattern, or an unguarded sibling arm, takes `ForbiddenBecause` in the same place.
+
+        A guarded arm answers for itself: a sibling cannot take what its guard would have."""
+        start, end, group, arms = pattern
+        spans = [(start, end)]
+        if (start, end, True) not in arms:
+            spans += [(first, last) for first, last, guarded in arms if not guarded]
+        place = self.place(index, group)
+        return any(
+            self.text[other] == "ForbiddenBecause"
+            and self.takes_any_reason(other)
+            and self.place(other, group) == place
+            for first, last in spans
+            for other in range(first, last)
+        )
+
+    def test_items(self):
+        """(start, end) of each item, field or arm under a `#[cfg(test)]` attribute."""
+        found = []
+        for index, text in enumerate(self.text):
+            if text != "cfg" or self.at(index - 1) != "[" or self.at(index - 2) != "#":
+                continue
+            condition = self.text[index + 1 : self.end(index + 1)]
+            if "test" not in condition or "not" in condition:
+                continue
+            attribute, angle = index - 1, 0
+            siblings = self.children(self.parent[index - 2])
+            last = attribute
+            for last in siblings[siblings.index(attribute) + 1 :]:
+                word = self.text[last]
+                angle += (word == "<") - (word == ">")
+                if word in (";", "{") or (word == "," and angle <= 0):
+                    break
+            found.append((index, self.closer.get(last, last) + 1))
+        return found
+
+    def implementing(self, index):
+        """The last word of the type whose `impl` block holds `index`."""
+        opener = self.parent[index]
+        while opener >= 0:
+            if self.text[opener] == "{":
+                first = opener
+                while first > 0 and self.text[first - 1] not in ("{", "}", ";"):
+                    first -= 1
+                header = self.text[first:opener]
+                if "impl" in header:
+                    if "where" in header:
+                        header = header[: header.index("where")]
+                    return header[-1]
+            opener = self.parent[opener]
+        return ""
+
+
+def forbidden_uses(rel, source):
+    """(line, is construction, misses a reason) of each reasonless `Error::Forbidden` in a file.
+
+    Only a production pattern can miss a reason: one that does not take `ForbiddenBecause` too."""
+    names = {"Error", *ERROR_ALIAS.findall(source)}
+    aliases = names - {"Error"}
+    tokens = RustTokens(source)
+    test_items = tokens.test_items()
+    found = []
+    for index, text in enumerate(tokens.text):
+        if text != "Forbidden" or tokens.at(index - 1) != "::":
+            continue
+        path = tokens.path(index)
+        owner = path[-2] if len(path) > 1 else ""
+        if rel.startswith(OWN_ERROR_CRATES):
+            counts = owner in aliases or (owner == "Error" and path[0].startswith("aidash_"))
+        else:
+            counts = owner in names or (owner == "Self" and tokens.implementing(index) in names)
+        if not counts:
+            continue
+        pattern = tokens.pattern(index)
+        line = source.count("\n", 0, tokens.offset[index]) + 1
+        misses = (
+            pattern is not None
+            and not is_test_rs(rel)
+            and not any(first <= index < last for first, last in test_items)
+            and not tokens.covered(index, pattern)
+        )
+        found.append((line, pattern is None, misses))
+    return found
+
+
+def check_forbidden_reasons(root):
+    """A refusal names its reason, and no branch on `Error::Forbidden` misses one that does (#2075).
+
+    Constructions of the reasonless variant, tests included, may only decrease. A production pattern
+    that takes `Error::Forbidden` must take `Error::ForbiddenBecause(_)` too, or a call site that
+    gains a reason would silently leave that branch. A test's pattern states the exact error it
+    expects and fails when the error changes, so tests are free to match one variant."""
+    errors, constructions = [], 0
+    for name in tracked(root, "*.rs"):
+        source = (root / name).read_text()
+        if "Forbidden" not in source:
+            continue
+        for line, constructed, misses in forbidden_uses(name, source):
+            constructions += constructed
+            if misses:
+                errors.append(
+                    f"{name}:{line}: this pattern takes Error::Forbidden but not "
+                    "Error::ForbiddenBecause(_), so a refusal with a reason skips the branch; "
+                    "match both or call is_forbidden() (#2075)"
+                )
+    if constructions > FORBIDDEN_BASELINE:
+        errors.append(
+            f"Error::Forbidden is constructed {constructions} times, up from {FORBIDDEN_BASELINE}; "
+            "return Error::ForbiddenBecause(ForbiddenReason::...) instead (#2075)"
+        )
+    elif constructions < FORBIDDEN_BASELINE:
+        errors.append(
+            f"Error::Forbidden is constructed {constructions} times, down from {FORBIDDEN_BASELINE}; "
+            f"set FORBIDDEN_BASELINE to {constructions}, or as many new ones could come back unseen (#2075)"
+        )
+    return errors
+
+
+# The one module that ends a Task or a Run: it writes the settlement in the same transaction.
+TERMINAL_PORT = "server/src/apps/execution/repositories/settlement/terminal.rs"
+# The column of each table that says a Task or a Run ended, the enum behind it, and the values
+# anyone may write because the work goes on.
+LIFECYCLE_COLUMNS = {
+    "tasks": ("status", "TaskStatus", {"Open", "Claimed", "Running", "Blocked"}),
+    "task_executions": ("phase", "RunPhase", {"Ready", "Thinking", "ToolCall", "Waiting"}),
+}
+# These writes take a computed value on a branch that a terminal one never reaches.
+COMPUTED_LIFECYCLE_WRITES = {
+    # The other branch of the `is_terminal` test, or of the `RunEnd` the port returned.
+    ("server/src/apps/execution/repositories/store.rs", "transition_item_task_in"),
+    ("server/src/apps/execution/repositories/store.rs", "save_run_transition"),
+    ("server/src/apps/execution/repositories/store/run_state.rs", "finish_failure_delivery"),
+    # Puts back the ResumeState that the Settle Wait kept, which is never an end.
+    ("server/src/apps/execution/repositories/settle.rs", "hand_back"),
+    # Admits a tool call of a Run that is about to make it.
+    ("server/src/apps/execution/repositories/store.rs", "persist_tool_input_in"),
+}
+LIFECYCLE_SQL = re.compile(
+    r"""\bUPDATE\s+(?:ONLY\s+)?["\\]*(tasks|task_executions)\b(?P<rest>.*)""", re.I | re.S
+)
+LIFECYCLE_MODELS = {"Task", "TaskRecord", "Run", "RunRecord"}
+
+
+def _string_value(token):
+    """The text of a string literal token, or None."""
+    found = re.fullmatch(r"""b?c?r?(\#*)"(.*)"\1""", token, re.S)
+    return found and found[2]
+
+
+def _call_chain(tokens, index):
+    """The method and path names of the call chain whose `.name(` starts at `index`, with their
+    opening parentheses, and the first word of the chain: `a.b(..).c(..)` gives b, c and `a`."""
+    first = index
+    while True:
+        before = first - 1
+        while tokens.at(before) in (")", "]", "?"):
+            before = tokens.parent_opener(before) - 1 if tokens.at(before) != "?" else before - 1
+        if not IDENTIFIER.match(tokens.at(before)):
+            break
+        while tokens.at(before - 1) == "::":
+            before -= 2
+        if tokens.at(before - 1) != ".":
+            first = before
+            break
+        first = before - 1
+    calls, cursor = [], first
+    while True:
+        while tokens.at(cursor) in (".", "::", "?") or IDENTIFIER.match(tokens.at(cursor)):
+            cursor += 1
+        if tokens.at(cursor) != "(":
+            return tokens.at(first), calls
+        calls.append((tokens.at(cursor - 1), cursor))
+        cursor = tokens.end(cursor) + 1
+
+
+def _lifecycle_tables(tokens, calls):
+    """The guarded tables that the `.table(..)` calls among `calls` name, and whether any call
+    names a table at all."""
+    names = [
+        _string_value(text)
+        for name, opener in calls
+        if name == "table"
+        for text in tokens.text[opener + 1 : tokens.end(opener)]
+    ]
+    return {name for name in names if name in LIFECYCLE_COLUMNS}, any(name == "table" for name, _ in calls)
+
+
+def _enclosing_function(tokens, index):
+    """(start, end) of the outermost `fn` body around `index`."""
+    found, opener = (0, len(tokens.text)), tokens.parent[index]
+    while opener >= 0:
+        if tokens.at(opener) == "{":
+            first = opener
+            while first > 0 and tokens.at(first - 1) not in ("{", "}", ";"):
+                first -= 1
+            if "fn" in tokens.text[first:opener]:
+                found = (first, tokens.end(opener))
+        opener = tokens.parent[opener]
+    return found
+
+
+def _is_live(tokens, first, last, enum, live):
+    """Whether the value in `first..last` can only be a state the work goes on in."""
+    named = 0
+    for index in range(first, last):
+        text = tokens.at(index)
+        literal = _string_value(text)
+        if literal is not None:
+            word = literal.strip("' ").title().replace("_", "")
+        elif tokens.at(index - 1) == "::" and tokens.at(index - 2) == enum:
+            word = text
+        elif IDENTIFIER.match(text) and text not in (
+            enum, "Expr", "value", "cust", "as_str", "to_string", "into", "to_owned", "aidash_domain",
+            "domain", "crate", "reinhardt", "query",
+        ):
+            return False
+        else:
+            continue
+        if word not in live:
+            return False
+        named += 1
+    return named > 0
+
+
+def lifecycle_writes(source):
+    """(line, table, enclosing function) of each write in `source` that may end a Task or a Run."""
+    tokens = RustTokens(source)
+    tests = tokens.test_items()
+    found = []
+
+    def report(index, table):
+        first, _ = _enclosing_function(tokens, index)
+        name = next(
+            (tokens.at(i + 1) for i in range(first, index) if tokens.at(i) == "fn"), ""
+        )
+        found.append((source.count("\n", 0, tokens.offset[index]) + 1, table, name))
+
+    for index, text in enumerate(tokens.text):
+        if any(first <= index < last for first, last in tests):
+            continue
+        statement = _string_value(text)
+        if statement is not None:
+            raw = LIFECYCLE_SQL.search(statement)
+            if raw:
+                column, _, live = LIFECYCLE_COLUMNS[raw[1].lower()]
+                for value in re.findall(
+                    rf"\b{column}\s*=\s*('?[\w$]+)", re.split(r"\bWHERE\b", raw["rest"], flags=re.I)[0]
+                ):
+                    if value.strip("'").title().replace("_", "") not in live:
+                        report(index, raw[1].lower())
+            continue
+        if text != "." or tokens.at(index + 2) != "(":
+            continue
+        method, opener = tokens.at(index + 1), index + 2
+        if method.startswith("update_") and method.endswith("conn"):
+            root, _ = _call_chain(tokens, index)
+            if root in LIFECYCLE_MODELS:
+                report(index, "tasks" if root.startswith("Task") else "task_executions")
+            continue
+        if method not in ("value", "value_expr"):
+            continue
+        commas = tokens.commas(tokens.children(opener))
+        if not commas:
+            continue
+        columns = {_string_value(word) for word in tokens.text[opener + 1 : commas[0]]}
+        if not columns & {column for column, _, _ in LIFECYCLE_COLUMNS.values()}:
+            continue
+        root, calls = _call_chain(tokens, index)
+        if any(name == "insert" for name, _ in calls):
+            continue
+        tables, named = _lifecycle_tables(tokens, calls)
+        if not named:
+            # The builder lives in a variable: `update.table(..)` or `let mut update = ..table(..)`.
+            first, last = _enclosing_function(tokens, index)
+            for other in range(first, last):
+                if tokens.at(other) != "table" or tokens.at(other + 1) != "(":
+                    continue
+                owner, chain = _call_chain(tokens, other - 1)
+                start = next(
+                    (i for i in range(other, first, -1) if tokens.at(i) in (";", "{", "}")), first
+                )
+                if owner == root or root in tokens.text[start:other]:
+                    more, _ = _lifecycle_tables(tokens, chain)
+                    tables |= more
+                    named = True
+            if not named:
+                tables = {table for table, (column, _, _) in LIFECYCLE_COLUMNS.items() if column in columns}
+        for table in sorted(tables):
+            column, enum, live = LIFECYCLE_COLUMNS[table]
+            if column in columns and not _is_live(tokens, commas[0] + 1, tokens.end(opener), enum, live):
+                report(index, table)
+    return found
+
+
+def check_terminal_writes(root):
+    """Only the settlement port ends a Task or a Run (#2075, ADR 0253).
+
+    An end written elsewhere leaves no settlement, so nobody learns why it ended or whether it may
+    run again. A write names a state the work goes on in, or it goes through the port. A computed
+    value counts as an end unless `COMPUTED_LIFECYCLE_WRITES` says why it cannot be one."""
+    errors, unused = [], set(COMPUTED_LIFECYCLE_WRITES)
+    for name in tracked(root, "server/src/*.rs", "enterprise/*.rs"):
+        if name == TERMINAL_PORT or is_test_rs(name):
+            continue
+        source = (root / name).read_text()
+        if "tasks" not in source and "task_executions" not in source and "UpdateStatement" not in source:
+            continue
+        for line, table, function in lifecycle_writes(source):
+            if (name, function) in COMPUTED_LIFECYCLE_WRITES:
+                unused.discard((name, function))
+                continue
+            column = LIFECYCLE_COLUMNS[table][0]
+            errors.append(
+                f"{name}:{line}: this may end a row of {table} without a settlement; write "
+                f"{column} through settlement::terminal, or name the live state it takes (#2075)"
+            )
+    errors.extend(
+        f"{name}: {function} no longer writes a computed state; drop it from COMPUTED_LIFECYCLE_WRITES"
+        for name, function in sorted(unused)
+        if (root / name).is_file()
+    )
+    return errors
+
+
+POLICY_VERSION = re.compile(r'"[a-z][a-z-]*@\d+"')
+RUST_ENUM = re.compile(r"((?:#\[[^\]]*\]\s*)*)pub enum (\w+)\s*\{(.*?)\n\}", re.S)
+# Versioned policies whose variants are not spelled `name@N`. ProjectionVersion is
+# not one: admission records it on a Run, and no definition names it.
+POLICY_ENUMS = {"ExposurePolicy", "ProjectionFamily", "PromptCache"}
+POLICY_SELECT = re.compile(
+    r'<NativeSelect\b[^>]*?\bname="(source_query|wire_api|cache_mode|prompt_cache|projection_version|harness_contract|exposure)"[^>]*?>',
+    re.S,
+)
+AGENT_BINDINGS_UI = "web/src/agent-bindings.tsx"
+AGENT_BINDINGS_RUST = "crates/aidash-domain/src/registry/bindings.rs"
+# Findings an open Issue removes, as {(file, finding): Issue}. An entry without
+# its finding fails, so the change that resolves the Issue deletes the entry.
+POLICY_EXCEPTIONS = {
+    ("crates/aidash-domain/src/projection.rs", "PromptCache implements Default"): 2133,
+    (AGENT_BINDINGS_UI, "default tool skill_list"): 2137,
+    (AGENT_BINDINGS_UI, "default tool skill_load"): 2137,
+    (AGENT_BINDINGS_UI, "default tool skill_read"): 2137,
+}
+
+
+def _default_tools(root, name, declaration):
+    match = re.search(declaration + r"\s*(?:&)?\[(.*?)\]", _strip_comments((root / name).read_text()), re.S)
+    return re.findall(r'"(\w+)"', match.group(1)) if match else None
+
+
+def check_registry_policies(root):
+    """New definitions take their policy versions from registration alone (ADR 0249)."""
+    errors, enums, found = [], set(), set()
+    for name in tracked(root, "crates/aidash-domain/src/*.rs"):
+        source = _strip_comments((root / name).read_text())
+        for attributes, enum, body in RUST_ENUM.findall(source):
+            if enum not in POLICY_ENUMS and not POLICY_VERSION.search(body):
+                continue
+            enums.add(enum)
+            if (
+                re.search(r"derive\([^)]*\bDefault\b", attributes)
+                or "#[default]" in body
+                or re.search(rf"impl\s+(?:\w+::)*Default\s+for\s+{enum}\b", source)
+            ):
+                found.add((name, f"{enum} implements Default"))
+    errors += [f"POLICY_ENUMS names {enum}, which no longer exists" for enum in sorted(POLICY_ENUMS - enums)]
+
+    for name in tracked(root, "web/src/*.ts", "web/src/*.tsx"):
+        source = _strip_comments((root / name).read_text())
+        for tag in POLICY_SELECT.finditer(source):
+            value = re.search(r"\bdefaultValue=(\"[^\"]*\"|\{[^}]*\})", tag.group())
+            if value and value.group(1) != '""':
+                found.add((name, f"{tag.group(1)} defaults to {value.group(1)}"))
+            # Without an option for the empty default, a browser selects the first one.
+            options = re.findall(r"<option\b[^>]*>", source[tag.end() :].split("</NativeSelect>")[0])
+            if not any('value=""' in option and "disabled" not in option for option in options):
+                found.add((name, f"{tag.group(1)} has no empty option"))
+        # An option offers a version and a comparison reads one; neither chooses it.
+        chosen = re.sub(r'(<option\s+value=|[!=]==\s*|<NativeSelect\b[^>]*?defaultValue=)"[^"]*"', "", source)
+        found |= {(name, f"hardcoded {version}") for version in POLICY_VERSION.findall(chosen)}
+
+    ui = _default_tools(root, AGENT_BINDINGS_UI, r"export const defaults =")
+    rust = _default_tools(root, AGENT_BINDINGS_RUST, r"pub const DEFAULT_TOOLS: &\[&str\] =")
+    if not ui or not rust:
+        errors.append(f"cannot read the default tools of {AGENT_BINDINGS_UI} or {AGENT_BINDINGS_RUST}")
+    else:
+        if ui != rust:
+            errors.append(
+                f"{AGENT_BINDINGS_UI}: defaults must equal DEFAULT_TOOLS of {AGENT_BINDINGS_RUST}; "
+                f"differs in {sorted(set(ui) ^ set(rust)) or 'order'}"
+            )
+        found |= {
+            (AGENT_BINDINGS_UI, f"default tool {tool}") for tool in ui if tool.startswith(("workspace_", "skill_"))
+        }
+    errors += [
+        f"{name}: {finding}; leave the choice to registration (ADR 0249). Rust callers say "
+        "from_omitted() for stored definitions and latest() for new ones"
+        if finding.endswith("implements Default")
+        else f"{name}: {finding}; leave the choice to registration (ADR 0249)"
+        for name, finding in sorted(found - POLICY_EXCEPTIONS.keys())
+    ]
+    errors += [
+        f"{name}: '{finding}' is gone; delete its POLICY_EXCEPTIONS entry (#{issue})"
+        for (name, finding), issue in POLICY_EXCEPTIONS.items()
+        if (name, finding) not in found
+    ]
+    return errors
+
+
 CHECKS = {
     "run-fsm-guards": check_run_fsm_guards,
+    "task-wait-entry": check_task_wait_entry,
+    "no-completion-message-retry": check_no_completion_message_retry,
+    "boundary-mapper-wildcards": check_boundary_mapper_wildcards,
+    "boundary-mapper-causes": check_boundary_mapper_causes,
     "interventions": check_interventions,
     "wait-resolvers": check_wait_resolvers,
     "auxiliary-audit": check_auxiliary_audit,
@@ -2114,21 +3182,27 @@ CHECKS = {
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,
     "conductor-effect-applier": check_conductor_effect_applier,
-
-
+    "host-receipt-continuations": check_host_receipt_continuations,
+    "work-queue-request-intake": check_work_queue_request_intake,
     "journal-replay": check_journal_replay,
     "provenance-projection": check_provenance_projection,
     "message-publish": check_message_publish,
     "run-input-writes": check_run_input_writes,
     "old-visibility-calls": check_old_visibility_calls,
     "work-queue-audiences": check_work_queue_audiences,
+    "external-agent-tokens": check_external_agent_tokens,
     "runner-codes": check_runner_codes,
     "observation-kinds": check_observation_kinds,
     "runner-task-pod-state": check_runner_task_pod_state,
     "lifecycle-seam": check_lifecycle_seam,
     "runner-outside-locks": check_runner_outside_locks,
     "runner-identity": check_runner_identity,
+    "runner-proof-boundary": check_runner_proof_boundary,
+    "shared-manifests": check_shared_manifests,
+    "runner-docker-manifests": check_runner_docker_manifests,
     "flattened-errors": check_flattened_errors,
+    "forbidden-reasons": check_forbidden_reasons,
+    "terminal-writes": check_terminal_writes,
     "migrations": check_migrations,
     "boundaries": check_boundaries,
     "model-fields": check_model_fields,
@@ -2136,6 +3210,7 @@ CHECKS = {
     "route-middleware": check_route_middleware,
     "clippy-alignment": check_clippy_alignment,
     "markers": check_markers,
+    "registry-policies": check_registry_policies,
 }
 
 

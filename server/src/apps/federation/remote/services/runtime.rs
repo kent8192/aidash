@@ -1,4 +1,5 @@
 use crate::apps::execution::repositories::node_cancellations::home_commands;
+use crate::apps::execution::repositories::settlement::terminal::{self, Ending};
 use crate::apps::federation::remote::repositories::routes;
 use crate::{
 	Error, Result,
@@ -8,6 +9,7 @@ use crate::{
 	store::{RunResponseMessage, Store},
 };
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::federation::execution::settlement::{FrozenSettlement, SettlementVersion};
 use aidash_domain::federation::route::{Route, Sender};
 use reinhardt::DiError;
 use reinhardt::DiResult;
@@ -276,15 +278,6 @@ impl Federation {
 		aidash_application::execution::headroom::media_routes(
 			&crate::bootstrap::execution_headroom(self),
 			run,
-		)
-		.await
-		.map_err(Into::into)
-	}
-
-	pub(crate) async fn run_request_headroom(&self, run: &Run) -> Result<usize> {
-		aidash_application::execution::headroom::request(
-			&crate::bootstrap::execution_headroom(self),
-			&run.metadata(),
 		)
 		.await
 		.map_err(Into::into)
@@ -732,7 +725,13 @@ impl Home {
 		.await
 		{
 			Ok(Some(grant)) => grant,
-			Ok(None) | Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
+			Ok(None)
+			| Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Unauthorized
+				| Error::NotFound(_),
+			) => {
 				return Ok(None);
 			}
 			Err(error) => return Err(error),
@@ -773,7 +772,12 @@ impl Home {
 			.await
 			{
 				Ok(value) => value,
-				Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
+				Err(
+					Error::Forbidden
+					| Error::ForbiddenBecause(_)
+					| Error::Unauthorized
+					| Error::NotFound(_),
+				) => {
 					return Ok(None);
 				}
 				Err(error) => return Err(error),
@@ -804,6 +808,7 @@ impl Home {
 				&& !matches!(
 					error,
 					Error::Forbidden
+						| Error::ForbiddenBecause(_)
 						| Error::TenantDeleted
 						| Error::Unauthorized
 						| Error::AuthorityRefused(_)
@@ -1347,9 +1352,22 @@ impl Home {
 			.as_ref()
 			.filter(|cause| cause.kind == aidash_domain::run_state::TerminalKind::CouldNot)
 			.map(|cause| cause.detail.clone());
-		let declared_reason = declared.clone().flatten();
-		let reason = reason.or(declared_reason.as_deref());
 		if self.local() {
+			let reason = reason.or_else(|| declared.as_ref().and_then(|detail| detail.as_deref()));
+			let could_not = declared
+				.clone()
+				.filter(|_| next == TaskStatus::Failed)
+				.map(|reason| aidash_domain::goal::OutcomeDeclaration {
+					outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+					reason,
+				});
+			let ending = Ending {
+				evidence: aidash_domain::settlement::AttemptEvidence {
+					declared: could_not.as_ref(),
+					..Default::default()
+				},
+				..Default::default()
+			};
 			let store = &self.federation.store;
 			let mut tx = store.pool.begin(&scope).await?;
 			let card = crate::authorization::execution::conductor::settlement::lock_card(
@@ -1357,29 +1375,22 @@ impl Home {
 			)
 			.await?;
 			let mut ended = store
-				.transition_in(&mut tx, task.id, task.revision, &self.owner(), next)
-				.await?;
-			if let Some(detail) = declared.filter(|_| next == TaskStatus::Failed) {
-				use reinhardt::query::{ExprTrait, QueryStatementBuilder};
-				let outcome = aidash_domain::goal::TaskOutcome::CouldNot;
-				crate::database::native::query(
-					&reinhardt::query::Query::update()
-						.table(reinhardt::query::Alias::new("tasks"))
-						.value(reinhardt::query::Alias::new("outcome"), outcome.as_str())
-						.value(
-							reinhardt::query::Alias::new("outcome_reason"),
-							detail.clone(),
-						)
-						.and_where(
-							reinhardt::query::Expr::col("id")
-								.eq(reinhardt::query::Expr::value(ended.id)),
-						)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
+				.transition_in(
+					&mut tx,
+					task.id,
+					task.revision,
+					&self.owner(),
+					next,
+					&ending,
 				)
-				.execute(&mut *tx)
 				.await?;
-				ended.outcome = Some(outcome);
-				ended.outcome_reason = detail;
+			if let Some(detail) = declared.as_ref().filter(|_| next == TaskStatus::Failed) {
+				crate::authorization::execution::conductor::settlement::could_not(
+					&mut *tx,
+					&mut ended,
+					detail.clone(),
+				)
+				.await?;
 			}
 			crate::authorization::execution::conductor::settlement::failed(
 				store,
@@ -1400,9 +1411,22 @@ impl Home {
 			"keys":[],
 			"through_seq":through_seq
 		});
+		// Only the declared kind crosses the Node boundary (#1848).
+		let reason = reason.or_else(|| {
+			(next == TaskStatus::Failed && declared.is_some())
+				.then(|| aidash_domain::goal::TaskOutcome::CouldNot.as_str())
+		});
 		if let Some(reason) = reason {
 			data["reason"] = json!(reason);
 		}
+		let phase = match next {
+			TaskStatus::Completed => RunPhase::Completed,
+			TaskStatus::Failed => RunPhase::Failed,
+			_ => RunPhase::Cancelled,
+		};
+		let frozen = self.freeze(phase, None).await?;
+		data["key"] = json!(frozen.request_key());
+		frozen.attach(&mut data)?;
 		if let Some(task) = self
 			.optional_command("run_message_terminal_transition", data)
 			.await?
@@ -1412,6 +1436,61 @@ impl Home {
 		// A preceding home version has no durable fence table, so there is no
 		// split fence-consumption operation to race on that peer.
 		self.transition(next).await
+	}
+	/// Fix how this Run ends and the version the Home hears it in, before the
+	/// Home hears anything (ADR 0253 Section 1). A later call returns what the
+	/// first one fixed.
+	async fn freeze(
+		&self,
+		phase: RunPhase,
+		completion: Option<&aidash_domain::deliverable::Completion>,
+	) -> Result<FrozenSettlement> {
+		let scope = self.tenancy().await?;
+		let store = &self.federation.store;
+		let mut tx = store.pool.begin(&scope).await?;
+		let earlier = terminal::frozen_in(&mut *tx, self.run.id, phase).await?;
+		tx.commit().await?;
+		if let Some(earlier) = earlier {
+			return Ok(earlier);
+		}
+		let capability: Value = self
+			.command("run_message_delivery_capability", json!({}))
+			.await?;
+		// The words an Agent or Aidash left on the Run stay on this Node; the
+		// Home learns the kind and the typed failure (#1848). A completion
+		// already carries the reason the Agent gave the Home.
+		let mut causes = self.run.causes.clone();
+		if let Some(cause) = causes.terminal_cause.as_mut() {
+			cause.detail = None;
+		}
+		let declared = (completion.is_none()
+			&& causes.ended_by() == Some(aidash_domain::run_state::TerminalKind::CouldNot))
+		.then_some(aidash_domain::goal::OutcomeDeclaration {
+			outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+			reason: None,
+		});
+		let ending = Ending {
+			evidence: aidash_domain::settlement::AttemptEvidence {
+				causes: Some(&causes),
+				completion,
+				declared: declared.as_ref(),
+				..Default::default()
+			},
+			message: completion.map(|completion| completion.message_id),
+			..Default::default()
+		};
+		let mut tx = store.pool.begin(&scope).await?;
+		crate::apps::execution::models::Run::worker_context(&mut *tx).await?;
+		let frozen = terminal::freeze_in(
+			&mut *tx,
+			self.run.id,
+			phase,
+			&ending,
+			SettlementVersion::advertised(&capability),
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(frozen)
 	}
 	pub(crate) async fn record_goal_verdict(
 		&self,
@@ -1519,11 +1598,20 @@ impl Home {
 				abandon
 			};
 			let through_seq = self.included_input_seq;
-			let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion,"settlement_version":2});
+			let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion});
 			// Absent when empty, so an ordinary completion keeps its shape.
 			if !abandon.is_empty() {
 				data["abandon"] = json!(abandon);
 			}
+			let phase = if completion.failed() {
+				RunPhase::Failed
+			} else {
+				RunPhase::Completed
+			};
+			let frozen = self.freeze(phase, Some(completion)).await?;
+			// A completion names its version even when the Home settles alone.
+			data["settlement_version"] = json!(frozen.version);
+			frozen.attach(&mut data)?;
 			self.command("run_message_complete", data).await
 		}
 	}
@@ -1536,7 +1624,7 @@ impl Home {
 		if self.local() {
 			self.federation
 				.store
-				.abandon_unassigned(&scope, parent, &self.owner(), ids)
+				.abandon_unassigned_for_run(&scope, parent, &self.owner(), self.run.id, ids)
 				.await
 		} else {
 			// The same ids replay as the same command.
@@ -1630,6 +1718,7 @@ impl Home {
 				goal: Some(goal.to_owned()),
 				expected_revision: task.revision,
 				resume: false,
+				operation_id: None,
 			},
 		)
 		.await?;

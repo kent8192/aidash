@@ -341,7 +341,8 @@ pub(crate) async fn set(
 				)
 				.await
 				{
-					Ok(()) | Err(Error::Forbidden | Error::Conflict(_)) => {}
+					Ok(())
+					| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {}
 					Err(Error::Invalid(_)) => {
 						return Err(Error::Conflict(
 							"replacement memory policy is below existing provenance".into(),

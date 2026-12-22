@@ -293,8 +293,10 @@ async fn bounded_recovery_advances_past_a_full_page_of_future_waits(
 	let (store, url, schema) = _store_fixture.clone().await.parts();
 	let f = _federation.await.federation;
 	let agent = seed(&f.registry).await;
-	for _ in 0..129 {
+	let mut ids = Vec::new();
+	for _ in 0..128 {
 		let run = create_alone(&f, &agent, "Paging").await;
+		ids.push(run.id);
 		damage(
 			&store,
 			run.id,
@@ -307,8 +309,22 @@ async fn bounded_recovery_advances_past_a_full_page_of_future_waits(
 		)
 		.await;
 	}
+	let mut holder = store.pool.fixture_driver().begin().await.unwrap();
+	let sql = Query::select()
+		.column(a("id"))
+		.from(a("task_executions"))
+		.and_where(Expr::col(a("id")).is_in(ids.into_iter().map(Expr::value)))
+		.lock(reinhardt::query::LockType::Update)
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		sqlx::query(&sql)
+			.fetch_all(&mut *holder)
+			.await
+			.unwrap()
+			.len(),
+		128
+	);
 	let healthy = create_alone(&f, &agent, "Paging").await;
-	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
 	assert_eq!(
 		store
 			.lease_run(Uuid::new_v4(), 30)
@@ -318,6 +334,17 @@ async fn bounded_recovery_advances_past_a_full_page_of_future_waits(
 			.id,
 		healthy.id
 	);
+	assert!(
+		tokio::time::timeout(
+			std::time::Duration::from_secs(3),
+			store.lease_run(Uuid::new_v4(), 30)
+		)
+		.await
+		.unwrap()
+		.unwrap()
+		.is_none()
+	);
+	holder.rollback().await.unwrap();
 	cleanup(store, &url, &schema).await;
 }
 

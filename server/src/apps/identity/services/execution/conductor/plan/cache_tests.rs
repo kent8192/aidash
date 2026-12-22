@@ -357,6 +357,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 			queue: "items".into(),
 			tasks: BTreeMap::from([("item-1".into(), item1_task)]),
 			budget_refused: false,
+			thread: None,
 		},
 	)
 	.await;
@@ -386,6 +387,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 			queue: "items".into(),
 			tasks: BTreeMap::from([("item-2".into(), item2_task)]),
 			budget_refused: false,
+			thread: None,
 		},
 	)
 	.await;
@@ -425,6 +427,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 						secrets: Default::default(),
 					},
 					role_prompt: None,
+					external_agent: None,
 				},
 			)]),
 			limits: Default::default(),
@@ -1664,6 +1667,7 @@ async fn task_plan_reads_open_interventions_even_on_a_warm_journal(
 			participant: "worker".into(),
 			task,
 			run: Some(id),
+			external_agent: None,
 		}
 	} else {
 		Change::RunBound {

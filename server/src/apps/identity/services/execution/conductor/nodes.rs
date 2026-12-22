@@ -373,5 +373,10 @@ pub(super) async fn reply(
 		&run.executor_subject(&access.node_id),
 	)
 	.await?;
-	Ok(aidash_domain::HandoffReceipt::Single { task_id: task }.output())
+	Ok(
+		aidash_domain::ToolOutcome::Handoff(aidash_domain::HandoffOutcome::Single {
+			task_id: task,
+		})
+		.receipt(),
+	)
 }

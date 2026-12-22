@@ -33,8 +33,10 @@ enum Transition {
 	PauseSystem { kind: intervention::Kind },
 	PauseSafety,
 	PauseTenant,
+	PauseBudget,
 	ResumeByTenant,
 	ResumeBySystem,
+	ResumeByAdministrator,
 	CancelByTenant,
 	RepeatPause,
 	EnterSettle { request_id: Uuid },
@@ -69,8 +71,10 @@ impl ReferenceStateMachine for RunMachine {
 			.boxed(),
 			Just(Transition::PauseSafety).boxed(),
 			Just(Transition::PauseTenant).boxed(),
+			Just(Transition::PauseBudget).boxed(),
 			Just(Transition::ResumeByTenant).boxed(),
 			Just(Transition::ResumeBySystem).boxed(),
+			Just(Transition::ResumeByAdministrator).boxed(),
 			Just(Transition::CancelByTenant).boxed(),
 			Just(Transition::RepeatPause).boxed(),
 			Just(Transition::EnterSettle { request_id: req }).boxed(),
@@ -160,6 +164,16 @@ impl StateMachineTest for SystemUnderTest {
 				source: ControlSource::Tenant,
 				detail: Some("manual pause".into()),
 			},
+			Transition::PauseBudget => RunEvent::ControlApplied {
+				action: RunControlAction::Pause,
+				source: ControlSource::System,
+				detail: Some("budget stop".into()),
+			},
+			Transition::ResumeByAdministrator => RunEvent::ControlApplied {
+				action: RunControlAction::Resume,
+				source: ControlSource::DeploymentAdministrator,
+				detail: None,
+			},
 			Transition::ResumeByTenant => RunEvent::ControlApplied {
 				action: RunControlAction::Resume,
 				source: ControlSource::Tenant,
@@ -208,6 +222,11 @@ impl StateMachineTest for SystemUnderTest {
 
 		let is_safety_pause = matches!(transition, Transition::PauseSafety);
 		let is_system_resume = matches!(transition, Transition::ResumeBySystem);
+		// ADR 0101: only a Tenant's Resume or a cancel ends a Safety Stop.
+		let lifts_safety = matches!(
+			transition,
+			Transition::ResumeByTenant | Transition::CancelByTenant
+		);
 
 		match next(before.clone(), event, now()) {
 			Ok(result) => {
@@ -226,13 +245,21 @@ impl StateMachineTest for SystemUnderTest {
 				if before.control == RunControl::Cancelled {
 					assert_eq!(result.slot.control, RunControl::Cancelled);
 				}
-				// Invariant 5: system resume never clears a Safety Stop.
-				if is_system_resume
-					&& before.control == RunControl::Paused
+				// Invariant 5: nothing but Tenant authority or a cancel clears a
+				// Safety Stop, not even by way of a weaker Pause.
+				if before.control == RunControl::Paused
 					&& before.control_source == ControlSource::DeploymentAdministrator
+					&& !lifts_safety
+					&& !result.slot.state.phase().is_terminal()
 				{
-					panic!("system resume cleared a Safety Stop");
+					assert_eq!(
+						(result.slot.control, result.slot.control_source),
+						(RunControl::Paused, ControlSource::DeploymentAdministrator),
+						"{transition:?} cleared a Safety Stop"
+					);
 				}
+				// An administrator never resumes a Run at all.
+				assert!(!matches!(transition, Transition::ResumeByAdministrator));
 				// Invariant 6: Safety Stop source is never downgraded by system pause.
 				if before.control == RunControl::Paused
 					&& before.control_source == ControlSource::DeploymentAdministrator
@@ -522,6 +549,82 @@ fn safety_stop_supersedes_system_pause_and_preserves_generation_transition() {
 }
 
 #[test]
+fn only_tenant_authority_lifts_a_safety_stop() {
+	let control = |slot: &RunSlot, action, source| {
+		next(
+			slot.clone(),
+			RunEvent::ControlApplied {
+				action,
+				source,
+				detail: None,
+			},
+			now(),
+		)
+	};
+	let stopped = control(
+		&initial_slot(),
+		RunControlAction::Pause,
+		ControlSource::DeploymentAdministrator,
+	)
+	.unwrap()
+	.slot;
+	for source in [
+		ControlSource::System,
+		ControlSource::DeploymentAdministrator,
+	] {
+		assert!(
+			control(&stopped, RunControlAction::Resume, source).is_err(),
+			"{source:?}"
+		);
+	}
+	// A weaker Pause must not become the way around the Safety Stop.
+	for source in [ControlSource::System, ControlSource::Tenant] {
+		assert!(
+			control(&stopped, RunControlAction::Pause, source).is_err(),
+			"{source:?}"
+		);
+	}
+	let resumed = control(&stopped, RunControlAction::Resume, ControlSource::Tenant).unwrap();
+	assert_eq!(resumed.slot.control, RunControl::Active);
+	assert_eq!(resumed.slot.active_intervention, None);
+	assert!(
+		control(&stopped, RunControlAction::Cancel, ControlSource::Tenant).is_ok(),
+		"a cancel still ends a stopped Run"
+	);
+}
+
+#[test]
+fn a_step_save_never_pauses_a_run_without_an_owner() {
+	for kind in [
+		RunEventKind::AuthorizationBlocked,
+		RunEventKind::BudgetExhausted,
+		RunEventKind::MediaRouteBlocked,
+		RunEventKind::ServiceUnavailable,
+		RunEventKind::PlanAllowanceExhausted,
+		RunEventKind::NodeUnreachable,
+		RunEventKind::SemanticBlocked,
+		RunEventKind::ContextBlocked,
+	] {
+		assert!(
+			next(thinking_slot(), RunEvent::StepSaved { kind }, now()).is_err(),
+			"{kind}"
+		);
+	}
+	// The two pauses a step may save open the Intervention that owns them.
+	for (kind, owner) in [
+		(RunEventKind::RepeatPaused, intervention::Kind::RepeatPause),
+		(
+			RunEventKind::ConductorRequestsStalled,
+			intervention::Kind::ConductorRequestsUnresolved,
+		),
+	] {
+		let saved = next(thinking_slot(), RunEvent::StepSaved { kind }, now()).unwrap();
+		assert_eq!(saved.slot.control, RunControl::Paused, "{kind}");
+		assert_eq!(saved.slot.active_intervention, Some(owner), "{kind}");
+	}
+}
+
+#[test]
 fn event_names_format_one_way_without_duplicating_settle_stint_end() {
 	assert_eq!(RunEventKind::ModelCompleted.as_str(), "model.completed");
 	assert_eq!(
@@ -531,6 +634,18 @@ fn event_names_format_one_way_without_duplicating_settle_stint_end() {
 	assert_eq!(
 		RunEventKind::SettleWaiting.as_str(),
 		"execution.settle_waiting"
+	);
+	assert_eq!(
+		RunEventKind::ConductorRequestsStalled.as_str(),
+		"execution.conductor_requests_stalled"
+	);
+	assert_eq!(
+		RunEventKind::WaitingForConductor.as_str(),
+		"execution.waiting_for_conductor"
+	);
+	assert_eq!(
+		RunEventKind::ConductorWaitRefused.as_str(),
+		"execution.conductor_wait_refused"
 	);
 	assert_eq!(
 		RunEventKind::FailureDeferredForConnection.as_str(),
@@ -549,5 +664,243 @@ fn event_names_format_one_way_without_duplicating_settle_stint_end() {
 		)
 		.names(),
 		&["settle_wait"]
+	);
+}
+
+fn task_wait_causes() -> Vec<TaskWaitCause> {
+	vec![
+		TaskWaitCause::HeldForChildren,
+		TaskWaitCause::ConductorAnswered,
+		TaskWaitCause::TaskPlanRunning {
+			wait_tasks: vec![Uuid::from_u128(7), Uuid::from_u128(8)],
+		},
+		TaskWaitCause::ThreadActivity,
+		TaskWaitCause::TeamStillOut,
+		TaskWaitCause::HandoffStillOut,
+		TaskWaitCause::NothingChanged,
+		TaskWaitCause::ChildrenStillRunning,
+		TaskWaitCause::NextPage,
+	]
+}
+
+/// A slot in the middle of a step, with state the save of a wait clears.
+fn thinking_slot() -> RunSlot {
+	let mut slot = initial_slot();
+	slot.state = RunState::Thinking(ThinkingState::default());
+	slot.step = 4;
+	slot.recovery.thread_event_cursor = Some(11);
+	// Everything a saved step clears is set, so each clearing is observed.
+	slot.recovery.retry = Some(RetryState {
+		count: 2,
+		at: now(),
+		waits: 1,
+	});
+	slot.recovery.decider_retry = 2;
+	slot.recovery.node_retry = 1;
+	slot.recovery.outage = Some(OutageTracking {
+		service: "Search".into(),
+		started_at: now(),
+		short_retries_exhausted: false,
+	});
+	slot.recovery.lease_recoveries = 3;
+	slot.recovery.placement = Some(crate::run_state::PlacementWait {
+		space: Uuid::from_u128(0x5a),
+		operation: "start".into(),
+		ticket: Uuid::from_u128(0x5b),
+		since: now(),
+		retry_at: now(),
+		collisions: 1,
+		warned_at: None,
+		released_at: None,
+	});
+	slot.causes.wait(WaitKind::Database, "busy", None);
+	slot
+}
+
+fn same_slot(left: &RunSlot, right: &RunSlot) {
+	assert_eq!(
+		serde_json::to_value(&left.state).unwrap(),
+		serde_json::to_value(&right.state).unwrap()
+	);
+	assert_eq!(
+		serde_json::to_value(&left.recovery).unwrap(),
+		serde_json::to_value(&right.recovery).unwrap()
+	);
+	assert_eq!(
+		serde_json::to_value(&left.causes).unwrap(),
+		serde_json::to_value(&right.causes).unwrap()
+	);
+	assert_eq!(left.control, right.control);
+	assert_eq!(left.step, right.step);
+	assert_eq!(left.observed_input_seq, right.observed_input_seq);
+	assert_eq!(left.lease_owner, right.lease_owner);
+}
+
+#[test]
+fn entering_a_task_wait_matches_assigning_it_and_saving_its_event() {
+	let expected_kinds = [
+		RunEventKind::Waiting,
+		RunEventKind::WaitingForHandoff,
+		RunEventKind::WaitingForTeam,
+		RunEventKind::WaitingForThread,
+		RunEventKind::WaitingForTeam,
+		RunEventKind::WaitingForHandoff,
+		RunEventKind::WaitingForThread,
+		RunEventKind::WaitingForThread,
+		RunEventKind::Resumed,
+	];
+	for (cause, kind) in task_wait_causes().into_iter().zip(expected_kinds) {
+		assert_eq!(cause.event_kind(), kind, "{cause:?}");
+		let resume = ResumeState::Thinking(ThinkingState::default());
+		let wake_at = now() + chrono::Duration::hours(1);
+		let entered = next(
+			thinking_slot(),
+			RunEvent::EnterTaskWait(TaskWaitEntry {
+				wake_at,
+				cursor: 11,
+				resume: resume.clone(),
+				cause: cause.clone(),
+			}),
+			now(),
+		)
+		.unwrap();
+
+		// The harness's former direct assignment, then the save of the event.
+		let mut assigned = thinking_slot();
+		if let TaskWaitCause::TaskPlanRunning { wait_tasks } = &cause {
+			assigned.recovery.team_wait = true;
+			assigned.recovery.team_tasks = wait_tasks.clone();
+		}
+		assigned.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at,
+			cursor: 11,
+			resume,
+		}));
+		let saved = next(assigned, RunEvent::StepSaved { kind }, now()).unwrap();
+
+		same_slot(&entered.slot, &saved.slot);
+		assert_eq!(entered.effects, saved.effects, "{cause:?}");
+		assert_eq!(entered.effects.event_kind, kind);
+		let fresh = thinking_slot();
+		assert!(fresh.recovery.retry.is_some() && fresh.recovery.outage.is_some());
+		assert!(fresh.recovery.placement.is_some() && fresh.causes.current_wait.is_some());
+		assert!(fresh.lease_owner.is_some());
+		assert!(saved.slot.recovery.retry.is_none());
+		assert!(saved.slot.recovery.outage.is_none());
+		assert!(saved.slot.recovery.placement.is_none());
+		assert!(saved.slot.causes.current_wait.is_none());
+		assert_eq!(saved.slot.lease_owner, None);
+
+		// The store saves the entered Run under the same event, so applying
+		// the step save again changes nothing: the harness and the store
+		// together act exactly like the former assignment and one save.
+		let resaved = next(entered.slot.clone(), RunEvent::StepSaved { kind }, now()).unwrap();
+		same_slot(&resaved.slot, &saved.slot);
+		assert_eq!(resaved.effects, saved.effects, "{cause:?}");
+		assert!(matches!(
+			&entered.slot.state,
+			RunState::Waiting(wait) if matches!(
+				wait.as_ref(),
+				WaitingState::TaskWait { wake_at: at, cursor: 11, .. } if *at == wake_at
+			)
+		));
+	}
+}
+
+#[test]
+fn a_task_plan_wait_records_its_team_tasks() {
+	let wait_tasks = vec![Uuid::from_u128(7)];
+	let entered = next(
+		thinking_slot(),
+		RunEvent::EnterTaskWait(TaskWaitEntry {
+			wake_at: now(),
+			cursor: 0,
+			resume: ResumeState::Thinking(ThinkingState::default()),
+			cause: TaskWaitCause::TaskPlanRunning {
+				wait_tasks: wait_tasks.clone(),
+			},
+		}),
+		now(),
+	)
+	.unwrap();
+	assert!(entered.slot.recovery.team_wait);
+	assert_eq!(entered.slot.recovery.team_tasks, wait_tasks);
+	// Other causes leave the team wait as the harness installed it.
+	let entered = next(
+		thinking_slot(),
+		RunEvent::EnterTaskWait(TaskWaitEntry {
+			wake_at: now(),
+			cursor: 0,
+			resume: ResumeState::Thinking(ThinkingState::default()),
+			cause: TaskWaitCause::ThreadActivity,
+		}),
+		now(),
+	)
+	.unwrap();
+	assert!(!entered.slot.recovery.team_wait);
+	assert!(entered.slot.recovery.team_tasks.is_empty());
+}
+
+#[test]
+fn an_ended_run_never_enters_a_task_wait() {
+	let mut slot = thinking_slot();
+	slot.state = RunState::Completed(TerminalState {});
+	assert!(
+		next(
+			slot,
+			RunEvent::EnterTaskWait(TaskWaitEntry {
+				wake_at: now(),
+				cursor: 0,
+				resume: ResumeState::Thinking(ThinkingState::default()),
+				cause: TaskWaitCause::ThreadActivity,
+			}),
+			now(),
+		)
+		.is_err()
+	);
+}
+
+#[test]
+fn conductor_requests_stalled_step_saved_opens_intervention_and_pauses() {
+	let detail = "Conductor Requests still need a decision: creq-1.".to_owned();
+	let observed = next(
+		thinking_slot(),
+		RunEvent::Observed(StepObservation::ConductorRequestsUnresolved {
+			detail: detail.clone(),
+		}),
+		now(),
+	)
+	.unwrap();
+	// Mirror save_run_fenced: RunSlot::from_run does not carry active_intervention.
+	let mut reloaded = observed.slot;
+	reloaded.active_intervention = None;
+	let saved = next(
+		reloaded,
+		RunEvent::StepSaved {
+			kind: RunEventKind::ConductorRequestsStalled,
+		},
+		now(),
+	)
+	.unwrap();
+	assert_eq!(saved.slot.control, RunControl::Paused);
+	assert_eq!(saved.slot.control_source, ControlSource::System);
+	assert_eq!(
+		saved.slot.active_intervention,
+		Some(intervention::Kind::ConductorRequestsUnresolved)
+	);
+	assert_eq!(
+		saved.effects.control,
+		ControlEffect::Change {
+			to: RunControl::Paused,
+			source: ControlSource::System,
+			require_active: true,
+		}
+	);
+	assert_eq!(
+		saved.effects.intervention,
+		InterventionEffect::Open {
+			kind: intervention::Kind::ConductorRequestsUnresolved,
+			detail,
+		}
 	);
 }

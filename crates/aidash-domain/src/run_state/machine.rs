@@ -11,7 +11,10 @@ use super::{
 	RetryState, RunCauses, RunState, TerminalCause, TerminalKind, TerminalState, TransientError,
 	WaitKind, WaitingState,
 };
-use crate::{ControlSource, Error, Result, Run, RunControl, RunControlAction, intervention};
+use crate::{
+	ControlSource, Error, Result, Run, RunControl, RunControlAction,
+	context::recovery::InputRejection, intervention,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -25,6 +28,15 @@ pub enum RunEventKind {
 	ModelCompleted,
 	ToolRecorded,
 	RepeatPaused,
+	/// The Root Conductor left the same Conductor Requests undecided at two
+	/// turn ends in a row (ADR 0240 §6).
+	ConductorRequestsStalled,
+	/// A Participant gated on its Conductor Request parks until the reply
+	/// reaches it (ADR 0240 §2).
+	WaitingForConductor,
+	/// The Card Writer refused a Conductor's turn-end wait or completion; the
+	/// Run thinks again with the refusal as Goal feedback (ADR 0240 §6).
+	ConductorWaitRefused,
 	MessageReceived,
 	MessageReadRequired,
 	MessageSummaryRequired,
@@ -33,8 +45,10 @@ pub enum RunEventKind {
 	MediaDeferred,
 	IndependentReadingRequired,
 	ContextOverflow,
+	ProviderInputTooLarge,
+	BrokerRequestBodyTooLarge,
 	ContextOffloaded,
-	ContextSummarySkipped,
+	ContextSummaryIneffective,
 	ContextCompacted,
 	ContextSummaryRevoked,
 	ExposureFallback,
@@ -57,7 +71,7 @@ pub enum RunEventKind {
 	SourcesObserved,
 	SemanticDegraded,
 	SemanticRecovered,
-	EstimatePinned,
+	SkillRenderingPinned,
 	PluginToolsPinned,
 	McpCheckpoint,
 	MemoryNotice,
@@ -68,7 +82,22 @@ pub enum RunEventKind {
 	WaitingForOperation,
 	WaitingForApproval,
 	WaitingForToolApproval,
+	/// A delegation used up the allowance of its account. The save that starts
+	/// this wait makes the Run share the account's outage (ADR 0252).
 	WaitingForExternalAgentAllowance,
+	/// A direct External Agent seat fixed its next turn before its job is
+	/// admitted (ADR 0252 §3).
+	ExternalAgentTurnPrepared,
+	/// The seat waits for a hold of its account (ADR 0252 §6).
+	WaitingForProfileHold,
+	/// A person has to say what became of the seat's last prompt.
+	WaitingForReconciliation,
+	/// The answer is known and the seat's item has no queue slot yet.
+	WaitingForQueueSlot,
+	/// The team holds the seat's answer back for now.
+	WaitingToSend,
+	/// The seat waits out a provider's back-off.
+	WaitingForExternalAgentRetry,
 	ConnectionWaiting,
 	ConnectionRefused,
 	McpWaiting,
@@ -106,6 +135,9 @@ impl RunEventKind {
 			Self::ModelCompleted => "model.completed",
 			Self::ToolRecorded => "execution.tool_recorded",
 			Self::RepeatPaused => "execution.repeat_paused",
+			Self::ConductorRequestsStalled => "execution.conductor_requests_stalled",
+			Self::WaitingForConductor => "execution.waiting_for_conductor",
+			Self::ConductorWaitRefused => "execution.conductor_wait_refused",
 			Self::MessageReceived => "execution.message_received",
 			Self::MessageReadRequired => "execution.message_read_required",
 			Self::MessageSummaryRequired => "execution.message_summary_required",
@@ -114,8 +146,10 @@ impl RunEventKind {
 			Self::MediaDeferred => "execution.media_deferred",
 			Self::IndependentReadingRequired => "execution.independent_reading_required",
 			Self::ContextOverflow => "execution.context_overflow",
+			Self::ProviderInputTooLarge => "execution.provider_input_too_large",
+			Self::BrokerRequestBodyTooLarge => "execution.broker_request_body_too_large",
 			Self::ContextOffloaded => "context.offloaded",
-			Self::ContextSummarySkipped => "context.summary_skipped",
+			Self::ContextSummaryIneffective => "context.summary_ineffective",
 			Self::ContextCompacted => "context.compacted",
 			Self::ContextSummaryRevoked => "context.summary_revoked",
 			Self::ExposureFallback => "exposure.fallback",
@@ -138,7 +172,7 @@ impl RunEventKind {
 			Self::SourcesObserved => "execution.sources_observed",
 			Self::SemanticDegraded => "execution.semantic_degraded",
 			Self::SemanticRecovered => "execution.semantic_recovered",
-			Self::EstimatePinned => "execution.estimate_pinned",
+			Self::SkillRenderingPinned => "execution.skill_rendering_pinned",
 			Self::PluginToolsPinned => "execution.plugin_tools_pinned",
 			Self::McpCheckpoint => "execution.mcp_checkpoint",
 			Self::MemoryNotice => "execution.memory_notice",
@@ -152,6 +186,12 @@ impl RunEventKind {
 			Self::WaitingForExternalAgentAllowance => {
 				"execution.waiting_for_external_agent_allowance"
 			}
+			Self::ExternalAgentTurnPrepared => "execution.external_agent_turn_prepared",
+			Self::WaitingForProfileHold => "execution.waiting_for_profile_hold",
+			Self::WaitingForReconciliation => "execution.waiting_for_reconciliation",
+			Self::WaitingForQueueSlot => "execution.waiting_for_queue_slot",
+			Self::WaitingToSend => "execution.waiting_to_send",
+			Self::WaitingForExternalAgentRetry => "execution.waiting_for_external_agent_retry",
 			Self::ConnectionWaiting => "execution.connection_waiting",
 			Self::ConnectionRefused => "execution.connection_refused",
 			Self::McpWaiting => "execution.mcp_waiting",
@@ -181,6 +221,15 @@ impl RunEventKind {
 		}
 	}
 
+	/// The event of a step whose input was refused; the next step shrinks it.
+	pub const fn input_rejected(cause: InputRejection) -> Self {
+		match cause {
+			InputRejection::ContextOverflow => Self::ContextOverflow,
+			InputRejection::ProviderInputTooLarge => Self::ProviderInputTooLarge,
+			InputRejection::BrokerRequestBodyTooLarge => Self::BrokerRequestBodyTooLarge,
+		}
+	}
+
 	/// Checkpoints that continue the same step and keep its worker lease.
 	pub const fn retains_lease(self) -> bool {
 		matches!(
@@ -188,7 +237,7 @@ impl RunEventKind {
 			Self::SourcesObserved
 				| Self::SemanticDegraded
 				| Self::SemanticRecovered
-				| Self::EstimatePinned
+				| Self::SkillRenderingPinned
 				| Self::PluginToolsPinned
 				| Self::McpCheckpoint
 				| Self::MemoryNotice
@@ -220,6 +269,7 @@ impl RunEventKind {
 				| Self::OutageWaiting
 				| Self::FailurePending
 				| Self::RepeatPaused
+				| Self::ConductorRequestsStalled
 				| Self::FailureDeferredForConnection
 				| Self::SettleWaiting
 		)
@@ -243,6 +293,7 @@ impl RunEventKind {
 		matches!(
 			self,
 			Self::RepeatPaused
+				| Self::ConductorRequestsStalled
 				| Self::AuthorizationBlocked
 				| Self::BudgetExhausted
 				| Self::MediaRouteBlocked
@@ -493,6 +544,9 @@ pub struct OutageWaitRequest {
 pub enum StepObservation {
 	/// A tool call returned the exact same fixable error three times.
 	RepeatRefusalLimit { tool: String, detail: String },
+	/// The Root Conductor's turn end was refused twice for the same open
+	/// Conductor Requests (ADR 0240 §6): open a Run-owned Intervention.
+	ConductorRequestsUnresolved { detail: String },
 	/// The step observed a recoverable wait that suspends the current state.
 	WaitOnOutage(OutageWaitRequest),
 	/// The step observed a retryable condition with a scheduled wake time.
@@ -579,6 +633,63 @@ pub enum RunEvent {
 	},
 	/// Restore a Run from `WaitingState::Outage` to its saved `ResumeState`.
 	OutageWake,
+	/// Suspend the Run in a Task Wait (`WaitingState::TaskWait`). The only way
+	/// the harness enters one.
+	EnterTaskWait(TaskWaitEntry),
+}
+
+/// A Task Wait the harness observed the Run must enter.
+#[derive(Debug, Clone)]
+pub struct TaskWaitEntry {
+	pub wake_at: DateTime<Utc>,
+	/// The Thread event cursor the wait reads from.
+	pub cursor: i64,
+	pub resume: ResumeState,
+	pub cause: TaskWaitCause,
+}
+
+/// Why the Run enters a Task Wait. Each cause is saved under its own event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskWaitCause {
+	/// A parent answered while its children still run, and waits for them.
+	HeldForChildren,
+	/// A Conductor answered the person while its hand-over or team is out,
+	/// and sleeps again (#1271 decision 16, #1384).
+	ConductorAnswered,
+	/// The Conductor's Task Plan still has work running: it waits on
+	/// `wait_tasks` and its team instead of being judged (#1418).
+	TaskPlanRunning { wait_tasks: Vec<Uuid> },
+	/// A tool result suspends the Run on Thread activity: `task_wait`, a
+	/// team or hand-over receipt, or an independent reader awaiting peers.
+	ThreadActivity,
+	/// A wake found the team still out: keep waiting on it.
+	TeamStillOut,
+	/// A wake found the hand-over still out: keep waiting on it.
+	HandoffStillOut,
+	/// A wake found nothing new before the wait's deadline.
+	NothingChanged,
+	/// A parent's children can still change: wait again without a model call.
+	ChildrenStillRunning,
+	/// A wake read one page of Thread events and more remain.
+	NextPage,
+	/// A Participant gated on its Conductor Request has no delivered reply
+	/// yet: park again without a model call (ADR 0240 §2).
+	AwaitingConductor,
+}
+
+impl TaskWaitCause {
+	pub const fn event_kind(&self) -> RunEventKind {
+		match self {
+			Self::HeldForChildren => RunEventKind::Waiting,
+			Self::ConductorAnswered | Self::HandoffStillOut => RunEventKind::WaitingForHandoff,
+			Self::TaskPlanRunning { .. } | Self::TeamStillOut => RunEventKind::WaitingForTeam,
+			Self::ThreadActivity | Self::NothingChanged | Self::ChildrenStillRunning => {
+				RunEventKind::WaitingForThread
+			}
+			Self::NextPage => RunEventKind::Resumed,
+			Self::AwaitingConductor => RunEventKind::WaitingForConductor,
+		}
+	}
 }
 
 #[cfg(test)]
@@ -638,7 +749,29 @@ pub fn next(mut slot: RunSlot, event: RunEvent, now: DateTime<Utc>) -> Result<Ru
 			slot.state = resume.clone().into_state();
 			apply_step_saved(slot, RunEventKind::OutageResumed)
 		}
+		RunEvent::EnterTaskWait(entry) => apply_enter_task_wait(slot, entry),
 	}
+}
+
+fn apply_enter_task_wait(mut slot: RunSlot, entry: TaskWaitEntry) -> Result<RunTransition> {
+	ensure_non_terminal(&slot)?;
+	let TaskWaitEntry {
+		wake_at,
+		cursor,
+		resume,
+		cause,
+	} = entry;
+	let kind = cause.event_kind();
+	if let TaskWaitCause::TaskPlanRunning { wait_tasks } = cause {
+		slot.recovery.team_wait = true;
+		slot.recovery.team_tasks = wait_tasks;
+	}
+	slot.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at,
+		cursor,
+		resume,
+	}));
+	apply_step_saved(slot, kind)
 }
 
 /// Evaluate an outage wait against its 24-hour bound without mutating `slot`
@@ -778,20 +911,20 @@ fn apply_step_saved(mut slot: RunSlot, kind: RunEventKind) -> Result<RunTransiti
 	if kind == RunEventKind::RepeatPaused {
 		return apply_repeat_pause(slot);
 	}
+	if kind == RunEventKind::ConductorRequestsStalled {
+		return apply_system_pause(
+			slot,
+			RunEventKind::ConductorRequestsStalled,
+			intervention::Kind::ConductorRequestsUnresolved,
+			"Conductor Requests are still undecided after two refused turn ends.",
+		);
+	}
 	if kind.is_pause_event() {
-		// Guard: a pause save never overwrites Cancelled or a terminal phase.
-		if slot.state.phase().is_terminal() || slot.control == RunControl::Cancelled {
-			return Err(Error::Conflict(
-				"cannot pause a terminal or cancelled Run".into(),
-			));
-		}
-		effects.control = ControlEffect::Change {
-			to: RunControl::Paused,
-			source: ControlSource::System,
-			require_active: true,
-		};
-		effects.detach_outages = true;
-		effects.inference_close = InferenceCloseEffect::Orphaned;
+		// A step save carries no owner, so it could only make a Pause that
+		// nobody can lift (ADR 0226, typed resolver §1).
+		return Err(Error::Invalid(format!(
+			"{kind} pauses a Run and must name its owner through PauseRequested"
+		)));
 	}
 	apply_clearing_and_effects(&mut slot, &mut effects);
 	if slot.state.phase().is_terminal() || slot.control == RunControl::Active {
@@ -807,7 +940,23 @@ fn apply_step_saved(mut slot: RunSlot, kind: RunEventKind) -> Result<RunTransiti
 	Ok(RunTransition { slot, effects })
 }
 
-fn apply_repeat_pause(mut slot: RunSlot) -> Result<RunTransition> {
+fn apply_repeat_pause(slot: RunSlot) -> Result<RunTransition> {
+	apply_system_pause(
+		slot,
+		RunEventKind::RepeatPaused,
+		intervention::Kind::RepeatPause,
+		"Repeat Pause: identical tool refusal repeated three times.",
+	)
+}
+
+/// Pause the Run and open a Run-owned Intervention of `kind`, keeping a
+/// stronger existing protection.
+fn apply_system_pause(
+	mut slot: RunSlot,
+	event: RunEventKind,
+	kind: intervention::Kind,
+	fallback: &str,
+) -> Result<RunTransition> {
 	ensure_non_terminal(&slot)?;
 	if slot.control == RunControl::Cancelled {
 		return Err(Error::Conflict("cannot pause a cancelled Run".into()));
@@ -817,8 +966,8 @@ fn apply_repeat_pause(mut slot: RunSlot) -> Result<RunTransition> {
 		.current_wait
 		.as_ref()
 		.map(|wait| wait.detail.clone())
-		.unwrap_or_else(|| "Repeat Pause: identical tool refusal repeated three times.".into());
-	let mut effects = RunEffects::base(RunEventKind::RepeatPaused);
+		.unwrap_or_else(|| fallback.into());
+	let mut effects = RunEffects::base(event);
 	let keep_existing_protection = slot.control == RunControl::Paused
 		&& protection_rank(slot.control_source, slot.active_intervention) > 1;
 	if !keep_existing_protection {
@@ -832,7 +981,7 @@ fn apply_repeat_pause(mut slot: RunSlot) -> Result<RunTransition> {
 		};
 		let (intervention, handoffs) = intervention_transition(
 			&mut slot,
-			intervention::Recovery::NeedsDecision(intervention::Kind::RepeatPause),
+			intervention::Recovery::NeedsDecision(kind),
 			detail,
 		);
 		effects.intervention = intervention;
@@ -890,6 +1039,15 @@ fn apply_observation(
 			let _ = tool;
 			slot.causes.wait(WaitKind::Person, detail, None);
 			apply_repeat_pause(slot)
+		}
+		StepObservation::ConductorRequestsUnresolved { detail } => {
+			slot.causes.wait(WaitKind::Person, detail, None);
+			apply_system_pause(
+				slot,
+				RunEventKind::ConductorRequestsStalled,
+				intervention::Kind::ConductorRequestsUnresolved,
+				"Conductor Requests are still undecided after two refused turn ends.",
+			)
 		}
 		StepObservation::WaitOnOutage(req) => {
 			if slot.control == RunControl::Cancelled {
@@ -1138,14 +1296,51 @@ fn apply_observation(
 	}
 }
 
+/// The strongest [`protection_rank`]: a Deployment Administrator's stop.
+const SAFETY_STOP_RANK: u8 = 3;
+
 fn protection_rank(source: ControlSource, kind: Option<intervention::Kind>) -> u8 {
 	match (source, kind) {
 		(ControlSource::DeploymentAdministrator, _) | (_, Some(intervention::Kind::SafetyStop)) => {
-			3
+			SAFETY_STOP_RANK
 		}
 		(_, Some(intervention::Kind::BudgetStop)) => 2,
 		(ControlSource::Tenant, _) | (_, Some(intervention::Kind::ManualPause)) => 2,
 		_ => 1,
+	}
+}
+
+/// ADR 0101: an administrator only pauses or cancels, and only fresh Tenant
+/// authority lifts a Safety Stop. The state machine and the persisted control
+/// write share this rule; the write calls it with the Run's row locked.
+pub fn keep_safety_stop(
+	control: RunControl,
+	control_source: ControlSource,
+	active_intervention: Option<intervention::Kind>,
+	action: RunControlAction,
+	source: ControlSource,
+) -> Result<()> {
+	if action == RunControlAction::Resume && source == ControlSource::DeploymentAdministrator {
+		return Err(Error::Conflict(
+			"a Deployment Administrator cannot resume a Run".into(),
+		));
+	}
+	if control != RunControl::Paused
+		|| protection_rank(control_source, active_intervention) != SAFETY_STOP_RANK
+	{
+		return Ok(());
+	}
+	match (action, source) {
+		(RunControlAction::Resume, ControlSource::Tenant)
+		| (RunControlAction::Pause, ControlSource::DeploymentAdministrator)
+		| (RunControlAction::Cancel, _) => Ok(()),
+		(RunControlAction::Resume, _) => Err(Error::Conflict(
+			"system recovery cannot resume a Safety Stop".into(),
+		)),
+		// A weaker Pause would hide the Safety Stop from the next Resume.
+		(RunControlAction::Pause, _) => Err(Error::Conflict(
+			"a weaker pause cannot replace a Safety Stop".into(),
+		)),
 	}
 }
 
@@ -1161,15 +1356,13 @@ fn apply_control(
 			"run is terminal or cancellation is already requested".into(),
 		));
 	}
-	if action == RunControlAction::Resume
-		&& slot.control == RunControl::Paused
-		&& slot.control_source == ControlSource::DeploymentAdministrator
-		&& source == ControlSource::System
-	{
-		return Err(Error::Conflict(
-			"system recovery cannot resume a Safety Stop".into(),
-		));
-	}
+	keep_safety_stop(
+		slot.control,
+		slot.control_source,
+		slot.active_intervention,
+		action,
+		source,
+	)?;
 	let to = action.control();
 	slot.control = to;
 	slot.control_source = source;
@@ -1290,6 +1483,8 @@ fn apply_hand_back_settle(mut slot: RunSlot, request_id: Uuid) -> Result<RunTran
 	}
 	slot.state = resume.into_state();
 	slot.causes.current_wait = None;
+	// The cause belonged to the completion this hand-back dropped.
+	slot.causes.terminal_cause = None;
 	let mut effects = RunEffects::base(RunEventKind::Resumed);
 	apply_clearing_and_effects(&mut slot, &mut effects);
 	Ok(RunTransition { slot, effects })

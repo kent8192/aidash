@@ -9,8 +9,8 @@ use crate::{
 	ports::capabilities::{
 		AcceptedOperation, OperationAdmissionScope,
 		execution_pod::{
-			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode, PodOutage,
-			RecoveryOwner, RunStopReason,
+			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode,
+			ExecutionPodErrorRecovery, PodOutage, RecoveryOwner, RunStopReason,
 		},
 		pod_operations::{PodContext, PodOperation, PodOperationRepository},
 	},
@@ -812,9 +812,12 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 				.await?;
 			return Ok(());
 		}
-		Err(Error::Forbidden | Error::NotFound(_) | Error::Unauthorized)
-			if operation.state == "prepared" =>
-		{
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::NotFound(_)
+			| Error::Unauthorized,
+		) if operation.state == "prepared" => {
 			repository
 				.save_attempt(
 					&operation,
@@ -832,7 +835,12 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		// through this Run: its authority was revoked (the Read Recheck stops the
 		// Run's processes) or its Scratch Space is gone. Retrying would keep it
 		// active forever, so it ends with an unknown outcome.
-		Err(Error::Forbidden | Error::NotFound(_) | Error::Unauthorized) => {
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::NotFound(_)
+			| Error::Unauthorized,
+		) => {
 			if operation.input["background"] == true
 				&& let Some(reply) = repository.background_after_context_lost(&operation).await?
 			{
