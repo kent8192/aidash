@@ -334,7 +334,6 @@ pub async fn control<R: HomeRepository>(
 	let is_resume = matches!(
 		action,
 		RemoteExecutionControl::Resume
-			| RemoteExecutionControl::ResumeGoal { .. }
 			| RemoteExecutionControl::ResumeSettlement { .. }
 			| RemoteExecutionControl::Recompact { .. }
 	);

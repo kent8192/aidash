@@ -573,7 +573,6 @@ pub async fn control<R: PeerAdmissionRepository>(
 	if matches!(
 		action,
 		RemoteExecutionControl::Resume
-			| RemoteExecutionControl::ResumeGoal { .. }
 			| RemoteExecutionControl::ResumeSettlement { .. }
 			| RemoteExecutionControl::Recompact { .. }
 	) {

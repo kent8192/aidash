@@ -5,7 +5,7 @@ use crate::{
 	database::native,
 };
 use aidash_domain::{
-	Run, RunInspection, RunState, Task, TaskStatus, ThinkingState,
+	Run, RunState, Task, TaskStatus, ThinkingState,
 	goal::{Edit, VerdictRecord, scope::GoalRevision, validate_goal},
 	run_state::RawRun,
 	settlement::ForbiddenReason,
@@ -366,27 +366,6 @@ pub(crate) async fn locked_execution(
 	)
 	.fetch_optional(tx)
 	.await
-}
-
-/// Legacy mixed-version resume retained only for `RemoteExecutionControl::ResumeGoal`.
-pub(crate) async fn resume(
-	tx: &mut dyn TransactionExecutor,
-	run: Run,
-	message_id: Uuid,
-) -> Result<RunInspection> {
-	if run.context.goal_resume_message == Some(message_id) {
-		return Ok(run.into());
-	}
-	if !matches!(run.state, RunState::Failed(_))
-		|| !run
-			.context
-			.final_completion
-			.as_ref()
-			.is_some_and(|completion| completion.message_id == message_id && completion.failed())
-	{
-		return Err(Error::Conflict("Execution has not settled".into()));
-	}
-	restart(tx, run, message_id).await.map(Into::into)
 }
 
 /// Restart a failed Run back to `Thinking` keyed on its settled attempt and resume operation ID.

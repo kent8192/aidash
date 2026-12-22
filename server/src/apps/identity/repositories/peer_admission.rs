@@ -1379,7 +1379,6 @@ impl PeerAdmissionRepository for Repository<'_> {
 					action,
 					RemoteExecutionControl::Pause
 						| RemoteExecutionControl::Resume
-						| RemoteExecutionControl::ResumeGoal { .. }
 						| RemoteExecutionControl::Recompact { .. }
 				) {
 					// A repeated ResumeSettlement is answered under a Safety Stop too, so
@@ -1387,15 +1386,6 @@ impl PeerAdmissionRepository for Repository<'_> {
 					require_no_safety_stop(&mut **tx, id, LockType::NoKeyUpdate).await?;
 				}
 				let run = match action {
-					RemoteExecutionControl::ResumeGoal { message_id } => {
-						use crate::apps::workspaces::repositories::goals;
-						let raw = goals::locked_execution(&mut **tx, id).await?.ok_or(
-							crate::Error::ForbiddenBecause(
-								aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
-							),
-						)?;
-						goals::resume(&mut **tx, raw.decode()?, *message_id).await?
-					}
 					RemoteExecutionControl::ResumeSettlement {
 						settlement_id,
 						operation_id,
