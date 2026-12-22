@@ -12,7 +12,10 @@ use crate::apps::identity::services::{
 use crate::apps::workspaces::repositories::{kanban, topology::test_fixtures::FixtureEnv};
 use aidash_domain::{
 	NewTask,
-	deliverable::{CLOSED_ROOT_CORRECTION, ClosedRootCorrectionRequest, DriveVersionRef},
+	deliverable::{
+		CLOSED_ROOT_CORRECTION, ClosedRootCorrectionRequest, Completion, CorrectionRequest,
+		DriveVersionRef,
+	},
 	settlement::{
 		AttemptId, ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding,
 		DeliverableId, DeliverableKind, NonEmptyReason, ProducedDeliverable, Sha256Digest,
@@ -691,27 +694,7 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 		.await
 		.unwrap();
 
-	let closed_at = Utc::now();
-	native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("status"), "COMPLETED")
-			.and_where(Expr::col("id").eq(Expr::value(root_task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("closed_at"), closed_at)
-			.and_where(Expr::col("id").eq(Expr::value(card)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
+	close_goal_met(&mut tx, card, root_task).await;
 	tx.commit().await.unwrap();
 
 	// Read baseline after commit because event_records::publication::Mode::Commit
@@ -850,6 +833,315 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 		.expect("closed root card must appear in Ended");
 	assert_eq!(closed_card.column, Column::Ended);
 	assert!(closed_card.has_tainted_deliverables);
+	access.finish(Ok::<_, Error>(())).await.unwrap();
+}
+
+/// Close `card` as a Root that met its Goal leaves it. Its Run stays open, as in
+/// the moment before the worker ends it.
+async fn close_goal_met(
+	tx: &mut crate::database::native::Transaction,
+	card: Uuid,
+	root_task: Uuid,
+) {
+	for sql in [
+		Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("status"), "COMPLETED")
+			.and_where(Expr::col("id").eq(Expr::value(root_task)))
+			.to_string(PostgresQueryBuilder),
+		Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("closed_at"), Utc::now())
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	] {
+		native::query(&sql).execute(&mut **tx).await.unwrap();
+	}
+}
+
+async fn count_messages(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+	key: Option<String>,
+) -> i64 {
+	let mut query = Query::select();
+	query
+		.expr(reinhardt::query::Func::count(Expr::col("id").into()))
+		.from(Alias::new("messages"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)));
+	if let Some(key) = key {
+		query.and_where(Expr::col("idempotency_key").eq(key));
+	}
+	native::query_scalar(&query.to_string(PostgresQueryBuilder))
+		.scalar_one(tx)
+		.await
+		.unwrap()
+}
+
+fn finished_entry(id: &str) -> PlanEntry {
+	PlanEntry {
+		task: planned_task(id, vec![]),
+		execution: Execution::Finished,
+		stop_reason: None,
+		replaced_by: None,
+		retired: None,
+		started_at: Some(Utc::now()),
+		last_change_at: Some(Utc::now()),
+	}
+}
+
+/// A person's correction, from the files a Task published to the closed Root.
+/// No lineage row is written by hand: the Drive commit, the completion, the
+/// confirmation and the Correction Request each record their own.
+#[rstest]
+#[tokio::test]
+async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-lifecycle").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "Two files").await;
+	let root_task = root_run.task_id;
+	let producer = env
+		.store
+		.create_task_in(
+			&mut tx,
+			card,
+			&NewTask {
+				task_model: None,
+				title: "Collect".into(),
+				description: "Write both files".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(root_task),
+			},
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let run = env
+		.seed_agent_run(&mut tx, card, producer.id, "research")
+		.await;
+	native::query(
+		&Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("status"), "RUNNING")
+			.value(Alias::new("owner"), "research")
+			.and_where(Expr::col("id").eq(Expr::value(producer.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	// Ordinary output: one Drive version with two files, then the completion.
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let published = crate::apps::drives::repository::publish_test_files(
+		&mut access,
+		Some((producer.id, run.id)),
+		&[("a.csv", 'a'), ("b.csv", 'b')],
+	)
+	.await;
+	access.finish(Ok::<_, Error>(())).await.unwrap();
+	let key = Completion::run_key(run.id, 0);
+	let mut completion = Completion::new(producer.id, &key, "Both files are ready.".into(), None);
+	completion.deliverable.drive_versions = vec![published.clone()];
+	env.store
+		.complete_from_worker(
+			&env.tenancy,
+			producer.id,
+			run.id,
+			"research",
+			&key,
+			&completion,
+			false,
+			&[],
+		)
+		.await
+		.unwrap();
+
+	// The settlement and the confirmation name the same two Deliverables.
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let settled = crate::apps::execution::repositories::settlement::latest_for_task_in(
+		&mut **access.tx,
+		producer.id,
+	)
+	.await
+	.unwrap()
+	.expect("the completion settles the attempt");
+	let produced: BTreeSet<DeliverableId> = settled
+		.produced_deliverables()
+		.iter()
+		.map(ProducedDeliverable::id)
+		.collect();
+	assert_eq!(produced.len(), 2);
+	let message: aidash_domain::Message = serde_json::from_value(
+		access
+			.thread_record(card, "message", completion.message_id)
+			.await
+			.unwrap(),
+	)
+	.unwrap();
+	outputs::confirm_in(&mut **access.tx, &env.tenant, &message, "conductor")
+		.await
+		.unwrap();
+	let graph = load_graph_in(&mut **access.tx, &env.tenant, root_task)
+		.await
+		.unwrap();
+	assert_eq!(
+		graph.confirmed_result(message.id).unwrap().deliverables,
+		produced
+	);
+	let of_path = |path: &str| {
+		produced
+			.iter()
+			.copied()
+			.find(|id| {
+				graph.bindings_for(*id).iter().any(|binding| {
+					matches!(
+						binding,
+						DeliverableBinding::DriveVersion { normalized_path, version, .. }
+							if normalized_path == path && *version == published.version
+					)
+				})
+			})
+			.unwrap()
+	};
+	let (a, b) = (of_path("a.csv"), of_path("b.csv"));
+
+	// Two plan entries take one file each, as admission pins them.
+	let mut plan = ActivePlan {
+		revision: 1,
+		entries: BTreeMap::new(),
+	};
+	for (entry, input) in [("use_a", a), ("use_b", b)] {
+		plan.entries.insert(entry.into(), finished_entry(entry));
+		record_consumed_input_in(
+			&mut **access.tx,
+			&env.tenant,
+			root_task,
+			&ConsumedInput {
+				consumer_attempt: AttemptId::for_plan_entry(Uuid::new_v4()),
+				consumer_task: entry.into(),
+				source: ConsumptionSource::TaskPlanDependency,
+				deliverables: BTreeSet::from([input]),
+			},
+		)
+		.await
+		.unwrap();
+	}
+	store_plan_json(access.tx.native_mut(), card, &plan).await;
+	plan::require_finished(&mut **access.tx, card)
+		.await
+		.expect("nothing is wrong yet");
+	access.finish(Ok::<_, Error>(())).await.unwrap();
+
+	// A person asks for `a.csv` only, through the Thread's own command.
+	let only = |path: &str| DriveVersionRef {
+		paths: vec![path.into()],
+		..published.clone()
+	};
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let correction = aidash_application::threads::mutations::create_task(
+		&mut crate::bootstrap::thread_mutations(&mut access, &env.store),
+		card,
+		&NewTask {
+			task_model: None,
+			title: "Correct a.csv".into(),
+			description: "The second column is wrong".into(),
+			goal: None,
+			requirements: json!({"corrects_deliverable": CorrectionRequest {
+				completion_message_id: completion.message_id,
+				drive_versions: vec![only("a.csv")],
+				deliverable_ids: vec![],
+			}}),
+			dependencies: vec![],
+			parent_id: Some(root_task),
+		},
+		None,
+	)
+	.await
+	.unwrap();
+	access.finish(Ok::<_, Error>(())).await.unwrap();
+
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let graph = load_graph_in(&mut **access.tx, &env.tenant, root_task)
+		.await
+		.unwrap();
+	assert_eq!(graph.tainted_deliverables(), BTreeSet::from([a]));
+	let wake = format!(
+		"{}correction-taint:{root_task}:{}",
+		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+		correction.id
+	);
+	assert_eq!(
+		count_messages(&mut **access.tx, card, Some(wake)).await,
+		1,
+		"the working Conductor hears of it once"
+	);
+	for (entry, input, clear) in [("use_a", a, false), ("use_b", b, true)] {
+		let pinned = BTreeSet::from([input]);
+		let dispatch =
+			verify_unblocked_dispatch_in(&mut **access.tx, &env.tenant, root_task, entry, &pinned)
+				.await
+				.unwrap();
+		let reuse =
+			verify_deliverable_reuse_in(&mut **access.tx, &env.tenant, root_task, entry, &pinned)
+				.await
+				.unwrap();
+		assert_eq!(
+			(dispatch.is_clear(), reuse.is_clear()),
+			(clear, clear),
+			"{entry}"
+		);
+	}
+	assert!(
+		plan::require_finished(&mut **access.tx, card)
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("Deliverable Taint")
+	);
+	// Once the work on the wrong file has left the plan, the Root may complete.
+	plan.entries.get_mut("use_a").unwrap().retired = Some("Uses the wrong file".into());
+	store_plan_json(access.tx.native_mut(), card, &plan).await;
+	plan::require_finished(&mut **access.tx, card)
+		.await
+		.unwrap();
+	close_goal_met(access.tx.native_mut(), card, root_task).await;
+	access.finish(Ok::<_, Error>(())).await.unwrap();
+
+	// The closed Root takes the correction of `b.csv` from a Thread of its own.
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let before = count_messages(&mut **access.tx, card, None).await;
+	access.finish(Ok::<_, Error>(())).await.unwrap();
+	let (correcting, _) = correct_closed(
+		&env,
+		&ClosedRootCorrectionRequest {
+			root_thread_id: card,
+			completion_message_id: None,
+			deliverable_ids: vec![],
+			drive_versions: vec![only("b.csv")],
+			reason: "Its header is wrong too".into(),
+		},
+	)
+	.await
+	.unwrap();
+	assert_ne!(correcting.id, card);
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let graph = load_graph_in(&mut **access.tx, &env.tenant, root_task)
+		.await
+		.unwrap();
+	assert_eq!(graph.tainted_deliverables(), produced);
+	assert_eq!(
+		count_messages(&mut **access.tx, card, None).await,
+		before,
+		"a closed Thread is never written, even while its Run is ending"
+	);
 	access.finish(Ok::<_, Error>(())).await.unwrap();
 }
 

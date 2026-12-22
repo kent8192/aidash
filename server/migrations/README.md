@@ -1587,7 +1587,10 @@ security, Tenant policies, identity and expression indexes, partial and
 descending indexes, and `CURRENT_TIMESTAMP` defaults. There is no backfill: a
 Task that failed before 0323 has no settlement and cannot be resumed (ADR 0253
 Section 1). This is an intentional breaking change before the first deployment.
-Reversal drops the recorded settlements.
+Reversal drops the recorded settlements. Reversing 0155 is refused with
+SQLSTATE `55000` while a Task corrects a closed Root or a confirmed Deliverable
+Taint exists, because the older schema has no place for either. That guard is a
+read-only block that runs before any DDL, which Reinhardt cannot express.
 
 `identity/0186_remote_execution_resume` (after `identity/0185_cache_placement`)
 adds the nullable `resume` column to `authorization_remote_execution` (ADR 0253

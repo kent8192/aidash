@@ -30,8 +30,9 @@ use uuid::Uuid;
 /// Names the event that confirmed a dispute. One dispute is confirmed once.
 const CONFIRMATION_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0253_0000_7000_8000_0000_0000_0001);
 
-/// The Conductor Run that works on `root_task` now. A closed Root has none, so
-/// news about its Deliverables never writes to its Thread.
+/// The Conductor Run that works on `root_task` now. An ended Root has none, even
+/// while its Run is still being closed, so news about its Deliverables never
+/// writes to its Thread.
 pub(super) async fn conductor_of_root(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	root_task: Uuid,
@@ -42,6 +43,21 @@ pub(super) async fn conductor_of_root(
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("task_id").eq(Expr::value(root_task)))
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+			.and_where(
+				Expr::col("task_id").in_subquery(
+					Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("id").eq(Expr::value(root_task)))
+						.and_where(Expr::col("status").is_not_in([
+							"COMPLETED",
+							"FAILED",
+							"CANCELLED",
+							"ABANDONED",
+						]))
+						.to_owned(),
+				),
+			)
 			.order_by(Alias::new("created_at"), Order::Desc)
 			.order_by(Alias::new("id"), Order::Desc)
 			.limit(1)
