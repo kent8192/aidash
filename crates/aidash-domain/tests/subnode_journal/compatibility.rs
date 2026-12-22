@@ -1,5 +1,6 @@
 //! Saved JSON crosses a reader upgrade without running the new writer.
 use super::*;
+use std::collections::BTreeSet;
 use topology::work_queue::execution::{ItemParticipantStatus, ItemPhase};
 
 fn stored(events: &[Event], change: Value) -> Event {
@@ -977,32 +978,243 @@ fn declining_a_hold_ends_every_linked_item_and_its_live_work() {
 	assert_eq!(json!(fold(&events).unwrap()), json!(state));
 }
 
+fn release(credential_generation: u64) -> topology::work_queue::ProfileHoldResolution {
+	topology::work_queue::ProfileHoldResolution::Released {
+		credential_generation,
+	}
+}
+
+fn run_ended(item: usize, seat: &str, phase: aidash_domain::RunPhase) -> Change {
+	let (task, run) = seat_ids(item, seat);
+	Change::RunEnded { run, task, phase }
+}
+
 #[test]
-fn a_released_item_with_a_live_sibling_continues_only_by_readmission() {
-	use topology::work_queue::{ProfileHoldKind, ProfileHoldResolution};
-	let (mut state, _) = running_pairs(1);
-	let hold = hold(51, 1, ProfileHoldKind::SignIn);
-	accept(&mut state, open_hold(&hold, 0, "d"));
-	accept(
+fn a_waiting_item_keeps_its_slot_until_its_last_sibling_stops() {
+	use topology::work_queue::ProfileHoldKind;
+	let (mut state, mut events) = running_pairs(1);
+	events.push(accept(
 		&mut state,
-		resolve_hold(
-			&hold,
-			ProfileHoldResolution::Released {
-				credential_generation: 1,
-			},
-		),
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
+	events.push(accept(&mut state, enqueue(1, 1)));
+	let first = hold(51, 1, ProfileHoldKind::SignIn);
+	events.push(accept(&mut state, open_hold(&first, 0, "d")));
+	// Seat e still works, so the only slot stays taken.
+	assert_eq!(
+		state.queues["q"].state.items["0"].status,
+		Status::WaitingSignIn
 	);
-	let (_, reason) = step(&mut state, dispatch_with(0, task(0, 2), false));
-	assert_eq!(reason, Some(Refusal::StaleHolder));
-	let attempt = state.current_attempt("q", "0").unwrap();
-	assert_eq!(attempt.attempt, 1);
-	assert!(attempt.runs[&seat_ids(0, "e").1].is_live());
-	accept(&mut state, serde_json::from_value(readmit()).unwrap());
-	assert_eq!(seat_status(&state, 0, "e"), ItemParticipantStatus::Working);
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+	assert!(step(&mut state.clone(), dispatch(1)).1.is_some());
+	// The item continues in the slot that it never gave up.
+	events.push(accept(&mut state, resolve_hold(&first, release(1))));
+	let queue = &state.queues["q"];
+	assert_eq!(queue.state.items["0"].status, Status::Running);
+	assert_eq!(queue.executions["0"].phase, ItemPhase::Running);
+	assert_eq!(queue.state.running_count(), 1);
 	assert_eq!(
 		seat_status(&state, 0, "d"),
 		ItemParticipantStatus::RetryPending
 	);
+	assert_eq!(seat_status(&state, 0, "e"), ItemParticipantStatus::Working);
+	assert!(
+		step(
+			&mut state.clone(),
+			serde_json::from_value(readmit()).unwrap()
+		)
+		.1
+		.is_some()
+	);
+
+	// Once the sibling stops as well, the slot is free for another item, and the
+	// released item takes its turn like any other.
+	let second = hold(52, 2, ProfileHoldKind::SignIn);
+	events.push(accept(&mut state, open_hold(&second, 0, "d")));
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+	events.push(accept(
+		&mut state,
+		run_ended(0, "e", aidash_domain::RunPhase::Completed),
+	));
+	assert_eq!(state.queues["q"].state.running_count(), 0);
+	events.push(accept(&mut state, dispatch(1)));
+	events.push(accept(&mut state, resolve_hold(&second, release(2))));
+	assert_eq!(state.queues["q"].state.items["0"].status, Status::Pending);
+	let (_, reason) = step(&mut state.clone(), dispatch_with(0, task(0, 2), false));
+	assert!(reason.is_some());
+	let (_, reason) = step(
+		&mut state.clone(),
+		serde_json::from_value(readmit()).unwrap(),
+	);
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	events.push(accept(&mut state, settle(1, task(1, 1), done())));
+	events.push(accept(
+		&mut state,
+		serde_json::from_value(readmit()).unwrap(),
+	));
+	assert_eq!(state.queues["q"].state.items["0"].status, Status::Running);
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+#[test]
+fn a_seat_waits_until_its_last_hold_is_released_in_either_order() {
+	use topology::work_queue::ProfileHoldKind;
+	let sign_in = hold(61, 1, ProfileHoldKind::SignIn);
+	let outage = hold(62, 1, ProfileHoldKind::AllowanceOutage);
+	for (first, last) in [(&sign_in, &outage), (&outage, &sign_in)] {
+		let (mut state, mut events) = running_pairs(1);
+		for hold in [&sign_in, &outage] {
+			events.push(accept(&mut state, open_hold(hold, 0, "d")));
+		}
+		events.push(accept(&mut state, resolve_hold(first, release(1))));
+		assert_eq!(seat_status(&state, 0, "d"), ItemParticipantStatus::Waiting);
+		let seat = &state.current_attempt("q", "0").unwrap().participants["d"];
+		assert_eq!(seat.held_by_hold_ids, BTreeSet::from([last.hold_id]));
+		assert_eq!(seat.wait_reason.as_deref(), Some(last.reason.as_str()));
+		events.push(accept(&mut state, resolve_hold(last, release(1))));
+		assert_eq!(
+			seat_status(&state, 0, "d"),
+			ItemParticipantStatus::RetryPending
+		);
+		assert_eq!(json!(fold(&events).unwrap()), json!(state));
+	}
+}
+
+fn open_reconciliation(item: usize, participant: &str, request: Uuid) -> Change {
+	Change::ItemReconciliationOpened {
+		queue: "q".into(),
+		item: item.to_string(),
+		attempt: 1,
+		participant: participant.into(),
+		request,
+		reason: "The connection was lost after the prompt.".into(),
+	}
+}
+
+fn close_reconciliation(item: usize, request: Uuid) -> Change {
+	Change::ItemReconciliationClosed {
+		queue: "q".into(),
+		item: item.to_string(),
+		attempt: 1,
+		request,
+	}
+}
+
+#[test]
+fn a_profile_hold_never_answers_an_unreconciled_operation() {
+	use topology::work_queue::ProfileHoldKind;
+	let request = Uuid::from_u128(71);
+	let sign_in = hold(72, 1, ProfileHoldKind::SignIn);
+	for reconciliation_first in [true, false] {
+		let (mut state, mut events) = running_pairs(1);
+		let mut opens = [
+			open_reconciliation(0, "d", request),
+			open_hold(&sign_in, 0, "e"),
+		];
+		if !reconciliation_first {
+			opens.reverse();
+		}
+		for change in opens {
+			events.push(accept(&mut state, change));
+		}
+		// The Run that hit the hold ends. The Run that asks stays alive.
+		events.push(accept(
+			&mut state,
+			run_ended(0, "e", aidash_domain::RunPhase::Completed),
+		));
+		let status = |state: &State| state.queues["q"].state.items["0"].status;
+		assert_eq!(status(&state), Status::NeedsReconciliation);
+		// Both seats wait, so another item may use the slot.
+		assert_eq!(state.queues["q"].state.running_count(), 0);
+		events.push(accept(&mut state, resolve_hold(&sign_in, release(1))));
+		assert_eq!(status(&state), Status::NeedsReconciliation);
+		assert!(
+			step(
+				&mut state.clone(),
+				serde_json::from_value(readmit()).unwrap()
+			)
+			.1
+			.is_some()
+		);
+		events.push(accept(&mut state, close_reconciliation(0, request)));
+		assert_eq!(status(&state), Status::Pending);
+		// The Run that asked is still alive and continues with the answer.
+		assert_eq!(seat_status(&state, 0, "d"), ItemParticipantStatus::Working);
+		let (_, reason) = step(&mut state.clone(), close_reconciliation(0, request));
+		assert_eq!(reason, Some(Refusal::StaleHolder));
+		events.push(accept(
+			&mut state,
+			serde_json::from_value(readmit()).unwrap(),
+		));
+		assert_eq!(status(&state), Status::Running);
+		assert_eq!(json!(fold(&events).unwrap()), json!(state));
+	}
+}
+
+#[test]
+fn a_reconciliation_ends_with_the_run_that_asked() {
+	let request = Uuid::from_u128(81);
+	let (mut state, _) = running_pairs(1);
+	accept(&mut state, open_reconciliation(0, "d", request));
+	// Seat e still works, so the item keeps its slot.
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+	accept(
+		&mut state,
+		run_ended(0, "d", aidash_domain::RunPhase::Cancelled),
+	);
+	let item = &state.queues["q"].state.items["0"];
+	assert!(item.unreconciled.is_empty());
+	assert_eq!(item.status, Status::Running);
+	assert_eq!(
+		seat_status(&state, 0, "d"),
+		ItemParticipantStatus::Cancelled
+	);
+}
+
+#[test]
+fn a_sibling_failure_ends_a_waiting_item_as_failed() {
+	use topology::work_queue::ProfileHoldKind;
+	let sign_in = hold(91, 1, ProfileHoldKind::SignIn);
+	for released_first in [false, true] {
+		let (mut state, mut events) = running_pairs(1);
+		events.push(accept(&mut state, open_hold(&sign_in, 0, "d")));
+		events.push(accept(
+			&mut state,
+			run_ended(0, "e", aidash_domain::RunPhase::Failed),
+		));
+		if released_first {
+			events.push(accept(&mut state, resolve_hold(&sign_in, release(1))));
+		}
+		// A retry or a success cannot come from an item that waits.
+		let (_, reason) = step(
+			&mut state.clone(),
+			settle(0, task(0, 1), Outcome::Retry("again".into())),
+		);
+		assert_eq!(reason, Some(Refusal::StaleHolder));
+		let (failed, effects) = accept_with_effects(
+			&mut state,
+			settle(
+				0,
+				task(0, 1),
+				Outcome::Failed("The file is corrupt.".into()),
+			),
+		);
+		events.push(failed);
+		assert!(effects.contains(&Effect::FailItemTask { task: task(0, 1) }));
+		assert!(effects.contains(&Effect::CancelRun {
+			run: seat_ids(0, "d").1
+		}));
+		if !released_first {
+			events.push(accept(&mut state, resolve_hold(&sign_in, release(1))));
+		}
+		let queue = &state.queues["q"];
+		assert_eq!(queue.state.items["0"].status, Status::Failed);
+		assert_eq!(queue.state.circuit_breaker.consecutive_logical_failures, 1);
+		assert_eq!(json!(fold(&events).unwrap()), json!(state));
+	}
 }
 
 #[test]
@@ -1043,6 +1255,18 @@ fn historical_external_agent_topology_and_legacy_outage_replay_cleanly() {
 			.iter()
 			.any(|v| v.code == "external_agent_ask")
 	);
+	// A new command meets today's rules, whatever the caller checked before.
+	let (_, reason) = step(
+		&mut State::default(),
+		Change::TopologyApplied(Box::new(AppliedTopology {
+			document: doc.clone(),
+			conductor: Uuid::from_u128(78),
+			links: BTreeMap::new(),
+			limits: BTreeMap::new(),
+			bindings: BTreeMap::new(),
+		})),
+	);
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
 	let applied = Event {
 		sender_task: None,
 		sequence: 1,

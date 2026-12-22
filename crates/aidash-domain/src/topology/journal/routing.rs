@@ -1,6 +1,28 @@
 use super::*;
 use crate::topology::{Participant, team};
 
+/// Check a document that a new command applies. Replay skips this: it accepts
+/// what was valid when the document was recorded (ADR 0252).
+pub(super) fn admit(doc: &crate::topology::Topology) -> Result<(), Refusal> {
+	check(doc, crate::topology::ValidationMode::Admission)
+}
+
+fn check(
+	doc: &crate::topology::Topology,
+	mode: crate::topology::ValidationMode,
+) -> Result<(), Refusal> {
+	// The Tenant ceiling is checked at admission and pinned on each pass.
+	// A valid historical Topology may exceed today's default.
+	let support = crate::topology::Support {
+		max_rounds: crate::topology::MAX_ROUNDS_LIMIT,
+		..crate::topology::ALL_PARTICIPANTS
+	};
+	match crate::topology::validate_with_mode(doc, &support, mode).first() {
+		Some(v) => Err(Refusal::Invalid(v.message.clone())),
+		None => Ok(()),
+	}
+}
+
 impl State {
 	/// A replacement may reuse a Participant name. Only its current Task
 	/// (or a running item Task at this queue entry) may write under that name.
@@ -80,15 +102,7 @@ impl State {
 		now: DateTime<Utc>,
 	) -> Result<(), Refusal> {
 		let doc = &applied.document;
-		// The Tenant ceiling is checked at admission and pinned on each pass.
-		// A valid historical Topology may exceed today's default.
-		let support = crate::topology::Support {
-			max_rounds: crate::topology::MAX_ROUNDS_LIMIT,
-			..crate::topology::ALL_PARTICIPANTS
-		};
-		if let Some(v) = crate::topology::validate_for_replay(doc, &support).first() {
-			return Err(Refusal::Invalid(v.message.clone()));
-		}
+		check(doc, crate::topology::ValidationMode::Replay)?;
 		for p in &doc.participants {
 			let reference = match p {
 				Participant::Agent { agent, .. } => Some(agent.as_str()),

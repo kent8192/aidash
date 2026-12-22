@@ -605,6 +605,14 @@ pub struct QueueItemRecord {
 	/// Profile holds this item waits for. It becomes runnable when none is left.
 	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
 	pub held_by_hold_ids: BTreeSet<uuid::Uuid>,
+	/// Requests about external Operations with an unknown outcome. No hold may
+	/// make the item runnable while one is open.
+	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+	pub unreconciled: BTreeSet<uuid::Uuid>,
+	/// The item waits, but another of its Participants may still work. It keeps
+	/// counting against the concurrency limit until that Participant stops.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub keeps_slot: bool,
 }
 
 /// A Participant in the selected item, with no message contents.
@@ -842,6 +850,8 @@ impl WorkQueueState {
 					error: None,
 					acp: None,
 					held_by_hold_ids: BTreeSet::new(),
+					unreconciled: BTreeSet::new(),
+					keeps_slot: false,
 				},
 			);
 		}
@@ -886,10 +896,15 @@ impl WorkQueueState {
 			.count()
 	}
 
+	/// Items that occupy a slot: the running ones, and those that wait while
+	/// one of their Participants still works.
 	pub fn running_count(&self) -> usize {
 		self.items
 			.values()
-			.filter(|item| item.status == QueueItemStatus::Running)
+			.filter(|item| {
+				item.status == QueueItemStatus::Running
+					|| (item.keeps_slot && !item.status.is_terminal())
+			})
 			.count()
 	}
 
@@ -1008,7 +1023,7 @@ impl WorkQueueState {
 		item.summary = summary;
 		item.error = None;
 		item.acp = acp;
-		item.held_by_hold_ids.clear();
+		item.clear_waits();
 		self.circuit_breaker.successes = self.circuit_breaker.successes.saturating_add(1);
 		self.circuit_breaker.consecutive_logical_failures = 0;
 		// The breaker can no longer trip, so earlier failures are final.
@@ -1027,7 +1042,7 @@ impl WorkQueueState {
 		{
 			item.status = QueueItemStatus::Pending;
 			item.error = Some(error);
-			item.held_by_hold_ids.clear();
+			item.clear_waits();
 		}
 	}
 
@@ -1048,7 +1063,7 @@ impl WorkQueueState {
 			item.pass = None;
 			item.attempts = item.attempts.saturating_sub(1);
 			item.capacity_returns = item.capacity_returns.saturating_add(1);
-			item.held_by_hold_ids.clear();
+			item.clear_waits();
 		}
 	}
 
@@ -1060,7 +1075,7 @@ impl WorkQueueState {
 			Some(item) if !item.status.is_terminal() => {
 				item.status = QueueItemStatus::Failed;
 				item.error = Some(error.clone());
-				item.held_by_hold_ids.clear();
+				item.clear_waits();
 			}
 			_ => return false,
 		}
@@ -1193,7 +1208,7 @@ impl WorkQueueState {
 		if let Some(item) = self.items.get_mut(item_id) {
 			item.status = QueueItemStatus::FoldConflict;
 			item.error = Some(conflict);
-			item.held_by_hold_ids.clear();
+			item.clear_waits();
 		}
 	}
 
@@ -1277,13 +1292,67 @@ impl WorkQueueState {
 		}
 	}
 
+	/// Record a request about an external Operation with an unknown outcome.
+	/// The item stops being runnable until every such request is answered.
+	pub fn open_reconciliation(&mut self, item_id: &str, request: uuid::Uuid, reason: String) {
+		if let Some(item) = self
+			.items
+			.get_mut(item_id)
+			.filter(|item| !item.status.is_terminal())
+		{
+			item.unreconciled.insert(request);
+			item.status = QueueItemStatus::NeedsReconciliation;
+			item.error = Some(reason);
+		}
+	}
+
+	/// The request was answered, or its Run ended. Returns whether it was open.
+	pub fn close_reconciliation(&mut self, item_id: &str, request: uuid::Uuid) -> bool {
+		let Some(item) = self
+			.items
+			.get_mut(item_id)
+			.filter(|item| !item.status.is_terminal() && item.unreconciled.remove(&request))
+		else {
+			return false;
+		};
+		if item.unreconciled.is_empty() {
+			item.status = QueueItemStatus::Pending;
+			item.error = None;
+			self.leave_wait(item_id);
+		}
+		true
+	}
+
+	/// Continue the item when nothing it waits for is left. It returns to its
+	/// own slot if it kept one, and otherwise asks for one like any other item.
+	/// Returns whether it left the wait.
+	fn leave_wait(&mut self, item_id: &str) -> bool {
+		let Some(item) = self.items.get_mut(item_id) else {
+			return false;
+		};
+		if item.status == QueueItemStatus::NeedsReconciliation {
+			return false;
+		}
+		if !item.held_by_hold_ids.is_empty() {
+			self.show_profile_wait(item_id);
+			return false;
+		}
+		item.status = if std::mem::take(&mut item.keeps_slot) {
+			QueueItemStatus::Running
+		} else {
+			QueueItemStatus::Pending
+		};
+		true
+	}
+
 	/// Show a waiting item by the first of its open holds, in kind order. An
-	/// item that waits for no hold keeps its status.
+	/// item that waits for no hold keeps its status, and so does one with an
+	/// unreconciled Operation: a hold says nothing about that outcome.
 	fn show_profile_wait(&mut self, item_id: &str) {
 		let Some(item) = self.items.get_mut(item_id) else {
 			return;
 		};
-		if item.status.is_terminal() {
+		if item.status.is_terminal() || item.status == QueueItemStatus::NeedsReconciliation {
 			return;
 		}
 		if let Some(hold) = self
@@ -1375,18 +1444,12 @@ impl WorkQueueState {
 		{
 			return false;
 		}
-		let Some(item) = self
-			.items
-			.get_mut(item_id)
-			.filter(|item| !item.status.is_terminal() && item.held_by_hold_ids.remove(&hold_id))
-		else {
+		if !self.items.get_mut(item_id).is_some_and(|item| {
+			!item.status.is_terminal() && item.held_by_hold_ids.remove(&hold_id)
+		}) {
 			return false;
-		};
-		if item.held_by_hold_ids.is_empty() {
-			item.status = QueueItemStatus::Pending;
-		} else {
-			self.show_profile_wait(item_id);
 		}
+		self.leave_wait(item_id);
 		true
 	}
 
@@ -1436,18 +1499,15 @@ impl WorkQueueState {
 			};
 			match resolution {
 				ProfileHoldResolution::Declined { reason } => {
-					item.held_by_hold_ids.clear();
+					item.clear_waits();
 					item.status = QueueItemStatus::Failed;
 					item.error = Some(reason.clone());
 					effect.failed_items.push(id);
 				}
 				_ => {
 					item.held_by_hold_ids.remove(&hold_id);
-					if item.held_by_hold_ids.is_empty() {
-						item.status = QueueItemStatus::Pending;
+					if self.leave_wait(&id) {
 						effect.released_items.push(id);
-					} else {
-						self.show_profile_wait(&id);
 					}
 				}
 			}
@@ -1503,7 +1563,7 @@ impl WorkQueueState {
 				}
 				item.status = QueueItemStatus::Cancelled;
 				item.error = Some(reason.into());
-				item.held_by_hold_ids.clear();
+				item.clear_waits();
 			}
 		}
 		running_tasks
@@ -1603,6 +1663,19 @@ impl WorkQueueState {
 }
 
 impl QueueItemRecord {
+	/// Forget everything the item waited for, because it left the wait.
+	pub(super) fn clear_waits(&mut self) {
+		self.held_by_hold_ids.clear();
+		self.unreconciled.clear();
+		self.keeps_slot = false;
+	}
+
+	/// Whether the item waits for a profile hold or for a reconciliation.
+	pub(super) fn parked(&self) -> bool {
+		!self.status.is_terminal()
+			&& (!self.held_by_hold_ids.is_empty() || !self.unreconciled.is_empty())
+	}
+
 	pub fn to_manifest_entry(&self) -> ManifestEntry {
 		ManifestEntry {
 			deliveries: Vec::new(),

@@ -374,6 +374,24 @@ pub enum Change {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		participant: Option<String>,
 	},
+	/// A Participant's external Operation has an unknown outcome and `request`
+	/// asks a person about it. The Run stays alive, the item returns its slot, and
+	/// healthy siblings continue (ADR 0252).
+	ItemReconciliationOpened {
+		queue: String,
+		item: String,
+		attempt: u32,
+		participant: String,
+		request: Uuid,
+		reason: String,
+	},
+	/// The request was answered. The Run continues once the item has a slot.
+	ItemReconciliationClosed {
+		queue: String,
+		item: String,
+		attempt: u32,
+		request: Uuid,
+	},
 	/// The Conductor or a person resumed a Breaker Hold (#1849).
 	BreakerResumed {
 		queue: String,
@@ -549,10 +567,15 @@ pub struct AttemptParticipant {
 	pub status: execution::ItemParticipantStatus,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wait_reason: Option<String>,
-	/// The profile hold this participant waits for. Resolving the hold wakes
-	/// every participant that names it, in every item.
+	/// The profile holds this participant waits for. It continues once the last
+	/// one is resolved. Resolving a hold reaches every participant that names it,
+	/// in every item.
+	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+	pub held_by_hold_ids: BTreeSet<Uuid>,
+	/// The request about an external Operation with an unknown outcome. The Run
+	/// stays alive and waits for the answer.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub held_by_hold_id: Option<Uuid>,
+	pub reconciling: Option<Uuid>,
 	#[serde(default)]
 	pub ended: bool,
 	/// True when this participant's Run completed with an open Ask (#1557).
@@ -600,6 +623,22 @@ impl AttemptRecord {
 
 	pub fn has_waiting_for_reply(&self) -> bool {
 		self.participants.values().any(|p| p.waiting_for_reply)
+	}
+
+	/// Whether a Participant that waits for neither a hold nor a reconciliation
+	/// may still work. A live Run counts even while it waits for something else,
+	/// because it continues without asking the queue again.
+	fn has_working_participant(&self) -> bool {
+		self.participants.values().any(|seat| {
+			!seat.ended
+				&& seat.held_by_hold_ids.is_empty()
+				&& seat.reconciling.is_none()
+				&& (seat.status == execution::ItemParticipantStatus::Working
+					|| seat
+						.run
+						.and_then(|run| self.runs.get(&run))
+						.is_some_and(RunRecord::is_live))
+		})
 	}
 }
 
@@ -963,6 +1002,10 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 	}
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
+	} else if let Change::TopologyApplied(applied) = &event.change
+		&& let Err(refusal) = routing::admit(&applied.document)
+	{
+		Err(refusal)
 	} else {
 		let mut next = state.clone();
 		next.apply_transition(&event)
@@ -1418,6 +1461,7 @@ impl State {
 			}
 			RunEnded { run, task, phase } => {
 				self.apply_run_ended(*run, *task, *phase)?;
+				self.queues.values_mut().for_each(Queue::sync_slots);
 			}
 			ItemTaskEnded {
 				queue,
@@ -1631,7 +1675,11 @@ impl State {
 			}
 			Routed(route) => return self.route(route, now).map(|notices| (notices, vec![])),
 			Stopped { scope, reason } => return self.stop(scope, reason, now),
-			_ => return self.queue_change(change, now),
+			_ => {
+				let outcome = self.queue_change(change, now)?;
+				self.queues.values_mut().for_each(Queue::sync_slots);
+				return Ok(outcome);
+			}
 		}
 		Ok((vec![], vec![]))
 	}
@@ -1870,7 +1918,7 @@ impl State {
 				item.error = Some(reason.into());
 				item.awaiting_correction = false;
 				item.judgment_hold = false;
-				item.held_by_hold_ids.clear();
+				item.clear_waits();
 			}
 			if let Some(attempts) = q.attempts.get_mut(item_id) {
 				for attempt_rec in attempts.values_mut() {
@@ -1889,7 +1937,8 @@ impl State {
 							part.status = execution::ItemParticipantStatus::Cancelled;
 							part.wait_reason = None;
 						}
-						part.held_by_hold_id = None;
+						part.held_by_hold_ids.clear();
+						part.reconciling = None;
 						part.ended = true;
 						part.waiting_for_reply = false;
 					}
@@ -2020,13 +2069,16 @@ impl State {
 			.get(&item_id)
 			.map(|exec| exec.open_requests.clone())
 			.unwrap_or_default();
+		let mut abandoned = None;
 		for (seat, part) in &mut attempt_rec.participants {
 			if part.task == task && part.run == Some(run) {
+				// Nobody else can answer for a Run that is gone.
+				abandoned = part.reconciling.take().or(abandoned);
 				// Failure delivery can classify the seat before acknowledging its Run.
 				// The Run has ended, but the replacement is still due. A seat that
 				// waits for a profile hold gets its replacement once released.
 				if part.status == execution::ItemParticipantStatus::RetryPending
-					|| part.held_by_hold_id.is_some()
+					|| !part.held_by_hold_ids.is_empty()
 				{
 					continue;
 				}
@@ -2064,6 +2116,9 @@ impl State {
 					exec_part.wait_reason.clone_from(&part.wait_reason);
 				}
 			}
+		}
+		if let Some(request) = abandoned {
+			q.end_reconciliation(&item_id, request);
 		}
 		self.confirm_end(EndKind::Run, run);
 		Ok(())

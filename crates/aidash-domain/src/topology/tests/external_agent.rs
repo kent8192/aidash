@@ -308,4 +308,45 @@ fn admission_refuses_incompatible_evidence_requirements_for_external_agent_queue
 		&validate_for_replay(&all_ext_doc, &ALL_PARTICIPANTS),
 		"external_agent_evidence_incompatible"
 	));
+	// The host performs a read-back that names nobody.
+	let read_back = EvidenceRequirement::ReadBack {
+		path: "report.md".into(),
+		participant: None,
+	};
+	all_ext_doc.load_balancing[0].evidence_requirements = vec![read_back];
+	assert!(!has_code(
+		&validate(&all_ext_doc, &ALL_PARTICIPANTS),
+		"external_agent_evidence_incompatible"
+	));
+
+	// A mixed queue: an Agent that only the other feeder reaches does not help.
+	let mut routes = base.clone();
+	routes["participants"]
+		.as_array_mut()
+		.unwrap()
+		.push(agent_v("other_feeder"));
+	routes["threads"][1] = thread(
+		"t2",
+		&["other_feeder", "reader_b"],
+		&["other_feeder"],
+		&[],
+		&[("other_feeder", "reader_b")],
+		json!([]),
+	);
+	routes["entry_points"] = json!(["feeder", "other_feeder"]);
+	let command = vec![EvidenceRequirement::Command {
+		command: "lint".into(),
+		participant: None,
+	}];
+	for (document, refused) in [(&base, false), (&routes, true)] {
+		let mut doc: Topology = decode(&document.to_string()).unwrap();
+		doc.load_balancing[0].evidence_requirements = command.clone();
+		assert_eq!(
+			has_code(
+				&validate(&doc, &ALL_PARTICIPANTS),
+				"external_agent_evidence_incompatible"
+			),
+			refused
+		);
+	}
 }

@@ -25,6 +25,8 @@ impl Change {
 			| ItemPhaseChanged { .. }
 			| ProfileHoldOpened { .. }
 			| ProfileHoldResolved { .. }
+			| ItemReconciliationOpened { .. }
+			| ItemReconciliationClosed { .. }
 			| EndWarningRecorded { .. } => true,
 			_ => false,
 		}
@@ -135,7 +137,8 @@ impl State {
 					run: p.run,
 					status: p.status,
 					wait_reason: p.wait_reason.clone(),
-					held_by_hold_id: None,
+					held_by_hold_ids: BTreeSet::new(),
+					reconciling: None,
 					ended,
 					waiting_for_reply: false,
 				},

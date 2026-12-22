@@ -521,7 +521,8 @@ struct QueueContext<'a> {
 	mode: ValidationMode,
 	kinds: &'a BTreeMap<&'a str, ParticipantKind>,
 	members: BTreeSet<&'a str>,
-	all_external_members: bool,
+	/// The first route whose items can reach only External Agent seats.
+	external_only_route: Option<String>,
 	all_queue_members: &'a BTreeSet<&'a str>,
 	/// Each entry origin is `(label, guaranteed_reachable_members_via_entry_and_forward_pass)`.
 	origins: Vec<(String, BTreeSet<&'a str>)>,
@@ -538,11 +539,22 @@ impl<'a> QueueContext<'a> {
 		mode: ValidationMode,
 	) -> Self {
 		let members: BTreeSet<&str> = lb.members.iter().map(String::as_str).collect();
-		let all_external_members = !members.is_empty()
-			&& members
-				.iter()
-				.all(|m| kinds.get(m) == Some(&ParticipantKind::ExternalAgent));
 		let origins_entries = collect_origins(doc, lb, &members);
+		let external_only = |seats: &BTreeSet<&str>| {
+			!seats.is_empty()
+				&& seats
+					.iter()
+					.all(|m| kinds.get(m) == Some(&ParticipantKind::ExternalAgent))
+		};
+		// Another route's Agent never sees the item, so each route counts alone.
+		let external_only_route = if origins_entries.is_empty() {
+			external_only(&members).then(|| "any route".into())
+		} else {
+			origins_entries
+				.iter()
+				.find(|(_, entries)| external_only(&reachable_pass_or_ask(doc, &members, entries)))
+				.map(|(label, _)| label.clone())
+		};
 		let origins = origins_entries
 			.iter()
 			.map(|(label, entries)| {
@@ -563,7 +575,7 @@ impl<'a> QueueContext<'a> {
 			mode,
 			kinds,
 			members,
-			all_external_members,
+			external_only_route,
 			all_queue_members,
 			origins,
 			reachable_any,
@@ -739,19 +751,22 @@ fn validate_list_structure(
 					));
 				}
 			}
+			// The host reads the file back itself when no participant is named.
 			EvidenceRequirement::ReadBack {
 				participant: None, ..
-			}
-			| EvidenceRequirement::Command {
+			} => {}
+			EvidenceRequirement::Command {
 				participant: None, ..
 			} => {
-				if ctx.mode == ValidationMode::Admission && ctx.all_external_members {
+				if ctx.mode == ValidationMode::Admission
+					&& let Some(route) = &ctx.external_only_route
+				{
 					errors.push(Violation::new(
 						Rule::WorkQueues,
 						"external_agent_evidence_incompatible",
 						&base,
 						format!(
-							"Work Queue {:?} contains only External Agent seats and cannot satisfy this Aidash-observed evidence requirement over ACP (ADR 0211, ADR 0252).",
+							"Items that enter Work Queue {:?} by {route} reach only External Agent seats and cannot satisfy this Aidash-observed evidence requirement over ACP (ADR 0211, ADR 0252).",
 							ctx.queue
 						),
 					));

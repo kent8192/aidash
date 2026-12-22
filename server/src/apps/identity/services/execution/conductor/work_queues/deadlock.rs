@@ -236,7 +236,7 @@ fn recovery_owner(
 			.state
 			.profile_holds
 			.iter()
-			.find(|hold| seat.held_by_hold_id == Some(hold.hold_id))
+			.find(|hold| seat.held_by_hold_ids.contains(&hold.hold_id))
 	});
 	match held {
 		Some(hold) => Some(ProgressOwner::Resolver(WaitResolverSummary::ProfileHold {
@@ -599,7 +599,8 @@ mod tests {
 				run: Some(run),
 				status: ItemParticipantStatus::Waiting,
 				wait_reason: None,
-				held_by_hold_id: Some(Uuid::from_u128(7)),
+				held_by_hold_ids: BTreeSet::from([Uuid::from_u128(7)]),
+				reconciling: None,
 				ended: false,
 				waiting_for_reply: false,
 			},

@@ -33,6 +33,8 @@ impl State {
 			| HoldReleased { queue, .. }
 			| ProfileHoldOpened { queue, .. }
 			| ProfileHoldResolved { queue, .. }
+			| ItemReconciliationOpened { queue, .. }
+			| ItemReconciliationClosed { queue, .. }
 			| BreakerResumed { queue, .. }
 			| Readmitted { queue, .. }
 			| JudgeLease { queue, .. }
@@ -548,18 +550,20 @@ impl State {
 						ended_phase: None,
 					});
 				}
-				attempt_rec.participants.insert(
+				let replaced = attempt_rec.participants.insert(
 					participant.clone(),
 					AttemptParticipant {
 						task: *task,
 						run: *run,
 						status: execution::ItemParticipantStatus::Working,
 						wait_reason: None,
-						held_by_hold_id: None,
+						held_by_hold_ids: BTreeSet::new(),
+						reconciling: None,
 						ended: false,
 						waiting_for_reply: false,
 					},
 				);
+				let abandoned = replaced.and_then(|seat| seat.reconciling);
 				let kind = if doc.participants.iter().any(|p| {
 					p.id() == participant
 						&& matches!(p, crate::topology::Participant::ExternalAgent { .. })
@@ -595,6 +599,9 @@ impl State {
 						role_prompt: None,
 						external_agent: external_agent.clone(),
 					});
+				if let Some(request) = abandoned {
+					q.end_reconciliation(item, request);
+				}
 			}
 			ItemRunBound {
 				item,
@@ -628,6 +635,7 @@ impl State {
 					task: *task,
 					ended_phase: None,
 				});
+				let mut abandoned = None;
 				for (seat, part) in &mut attempt_rec.participants {
 					if part.task == *task {
 						part.run = Some(*run);
@@ -635,7 +643,8 @@ impl State {
 						part.waiting_for_reply = false;
 						part.status = execution::ItemParticipantStatus::Working;
 						part.wait_reason = None;
-						part.held_by_hold_id = None;
+						part.held_by_hold_ids.clear();
+						abandoned = part.reconciling.take().or(abandoned);
 						if let Some(exec_part) = q
 							.executions
 							.get_mut(item)
@@ -647,6 +656,9 @@ impl State {
 							exec_part.wait_reason = None;
 						}
 					}
+				}
+				if let Some(request) = abandoned {
+					q.end_reconciliation(item, request);
 				}
 			}
 			ItemParticipantUpdated {
@@ -676,9 +688,11 @@ impl State {
 				part.status = *status;
 				part.wait_reason.clone_from(wait_reason);
 				part.ended = status.is_terminal();
+				let mut abandoned = None;
 				if !matches!(status, execution::ItemParticipantStatus::Waiting) {
-					part.held_by_hold_id = None;
+					part.held_by_hold_ids.clear();
 					part.waiting_for_reply = false;
+					abandoned = part.reconciling.take();
 				}
 				if let Some(exec_part) = q
 					.executions
@@ -687,6 +701,9 @@ impl State {
 				{
 					exec_part.status = *status;
 					exec_part.wait_reason.clone_from(wait_reason);
+				}
+				if let Some(request) = abandoned {
+					q.end_reconciliation(item, request);
 				}
 			}
 			ItemPhaseChanged {
@@ -789,7 +806,8 @@ impl State {
 				let changed = q.state.open_profile_hold(hold.clone(), item.as_deref());
 				if changed && let Some(old) = superseded {
 					q.update_hold_waiters(old, None, |seat| {
-						seat.held_by_hold_id = Some(hold.hold_id);
+						seat.held_by_hold_ids.remove(&old);
+						seat.held_by_hold_ids.insert(hold.hold_id);
 						seat.wait_reason = Some(hold.reason.clone());
 					});
 				}
@@ -809,7 +827,7 @@ impl State {
 							.and_then(|a| a.participants.get_mut(seat))
 						&& !p.status.is_terminal()
 					{
-						p.held_by_hold_id = Some(hold.hold_id);
+						p.held_by_hold_ids.insert(hold.hold_id);
 						q.update_hold_waiters(hold.hold_id, None, |seat| {
 							seat.status = execution::ItemParticipantStatus::Waiting;
 							seat.wait_reason = Some(hold.reason.clone());
@@ -843,14 +861,8 @@ impl State {
 					if q.state
 						.try_profile_hold(*hold_id, *hold_generation, item_id)
 					{
-						q.update_hold_waiters(*hold_id, Some(item_id), |seat| {
-							seat.status = execution::ItemParticipantStatus::RetryPending;
-							seat.wait_reason = None;
-							seat.held_by_hold_id = None;
-						});
-						if let Some(exec) = q.executions.get_mut(item_id) {
-							exec.last_error = None;
-						}
+						q.release_hold_waiters(*hold_id, Some(item_id));
+						q.resume_waits([item_id]);
 					}
 					return Ok((vec![], vec![]));
 				}
@@ -862,18 +874,8 @@ impl State {
 				}
 				match resolution {
 					ProfileHoldResolution::Released { .. } => {
-						q.update_hold_waiters(*hold_id, None, |seat| {
-							seat.status = execution::ItemParticipantStatus::RetryPending;
-							seat.wait_reason = None;
-							seat.held_by_hold_id = None;
-						});
-						// The phase stays `WaitingForRecovery` until `Readmitted`: the
-						// attempt continues under the document it started with.
-						for id in &effect.released_items {
-							if let Some(exec) = q.executions.get_mut(id) {
-								exec.last_error = None;
-							}
-						}
+						q.release_hold_waiters(*hold_id, None);
+						q.resume_waits(effect.released_items.iter().map(String::as_str));
 					}
 					ProfileHoldResolution::Expired { reason } => {
 						q.update_hold_waiters(*hold_id, None, |seat| {
@@ -904,6 +906,76 @@ impl State {
 					// Handled above: it names one item and keeps the hold.
 					ProfileHoldResolution::Trial { .. } => {}
 				}
+			}
+			ItemReconciliationOpened {
+				item,
+				attempt,
+				participant,
+				request,
+				reason,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				if row.attempts != *attempt {
+					return Err(Refusal::StaleHolder);
+				}
+				let seat = q
+					.attempts
+					.get_mut(item)
+					.and_then(|m| m.get_mut(attempt))
+					.and_then(|a| a.participants.get_mut(participant))
+					.ok_or(Refusal::UnknownParticipant)?;
+				if seat.ended || seat.reconciling.is_some_and(|open| open != *request) {
+					return Err(Refusal::StaleHolder);
+				}
+				seat.reconciling = Some(*request);
+				seat.status = execution::ItemParticipantStatus::Waiting;
+				seat.wait_reason = Some(reason.clone());
+				q.state.open_reconciliation(item, *request, reason.clone());
+				if let Some(exec) = q.executions.get_mut(item) {
+					exec.phase = execution::ItemPhase::WaitingForRecovery;
+					exec.last_error = Some(reason.clone());
+				}
+				q.show_seat(item, *attempt, participant);
+			}
+			ItemReconciliationClosed {
+				item,
+				attempt,
+				request,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				if row.attempts != *attempt || !row.unreconciled.contains(request) {
+					return Err(Refusal::StaleHolder);
+				}
+				let seat = q
+					.attempts
+					.get_mut(item)
+					.and_then(|m| m.get_mut(attempt))
+					.and_then(|a| {
+						a.participants
+							.iter_mut()
+							.find(|(_, seat)| seat.reconciling == Some(*request))
+					})
+					.map(|(name, seat)| {
+						seat.reconciling = None;
+						if seat.held_by_hold_ids.is_empty() {
+							// The same Run continues with the answer.
+							seat.status = execution::ItemParticipantStatus::Working;
+							seat.wait_reason = None;
+						}
+						name.clone()
+					});
+				if let Some(name) = seat {
+					q.show_seat(item, *attempt, &name);
+				}
+				q.end_reconciliation(item, *request);
 			}
 			BreakerResumed { by, .. } => {
 				let by = match by {
@@ -940,7 +1012,17 @@ impl State {
 			if i.status.is_terminal() {
 				return Err(Refusal::Ended);
 			}
-			if i.status != QueueItemStatus::Running || i.child_task_id != Some(task) {
+			// A healthy sibling keeps working while the item waits for a hold or a
+			// reconciliation, so its permanent failure still ends the item. The item
+			// may even have left the wait without a slot by the time that arrives.
+			let fails_wait = matches!(outcome, Outcome::Failed(_))
+				&& (i.parked()
+					|| q.executions
+						.get(item)
+						.is_some_and(|e| e.phase == execution::ItemPhase::WaitingForRecovery));
+			if (i.status != QueueItemStatus::Running && !fails_wait)
+				|| i.child_task_id != Some(task)
+			{
 				return Err(Refusal::StaleHolder);
 			}
 			i.attempts
@@ -1009,7 +1091,8 @@ impl State {
 						part.status = execution::ItemParticipantStatus::Cancelled;
 						part.wait_reason = None;
 					}
-					part.held_by_hold_id = None;
+					part.held_by_hold_ids.clear();
+					part.reconciling = None;
 					part.ended = true;
 					part.waiting_for_reply = false;
 				} else if is_completed {
@@ -1100,7 +1183,7 @@ impl Queue {
 				continue;
 			};
 			for (name, seat) in &mut attempt.participants {
-				if seat.held_by_hold_id != Some(hold_id) || seat.status.is_terminal() {
+				if !seat.held_by_hold_ids.contains(&hold_id) || seat.status.is_terminal() {
 					continue;
 				}
 				update(seat);
@@ -1113,6 +1196,83 @@ impl Queue {
 					shown.wait_reason.clone_from(&seat.wait_reason);
 				}
 			}
+		}
+	}
+
+	/// Take `hold_id` from every participant that waits for it. A participant
+	/// retries only when no other hold still stops it.
+	fn release_hold_waiters(&mut self, hold_id: Uuid, only: Option<&str>) {
+		let open: BTreeMap<Uuid, String> = self
+			.state
+			.profile_holds
+			.iter()
+			.map(|hold| (hold.hold_id, hold.reason.clone()))
+			.collect();
+		self.update_hold_waiters(hold_id, only, |seat| {
+			seat.held_by_hold_ids.remove(&hold_id);
+			if seat.held_by_hold_ids.is_empty() {
+				seat.status = execution::ItemParticipantStatus::RetryPending;
+				seat.wait_reason = None;
+			} else {
+				seat.wait_reason = seat
+					.held_by_hold_ids
+					.iter()
+					.find_map(|id| open.get(id).cloned());
+			}
+		});
+	}
+
+	/// Show that items stopped waiting. An item without a slot keeps the phase
+	/// `WaitingForRecovery` until `Readmitted`: its attempt continues under the
+	/// document it started with. An item that kept its slot continues at once.
+	fn resume_waits<'a>(&mut self, items: impl IntoIterator<Item = &'a str>) {
+		for id in items {
+			let Some(row) = self.state.items.get(id).filter(|row| !row.parked()) else {
+				continue;
+			};
+			if let Some(exec) = self.executions.get_mut(id) {
+				exec.last_error = None;
+				if row.status == QueueItemStatus::Running {
+					exec.phase = execution::ItemPhase::Running;
+				}
+			}
+		}
+	}
+
+	/// Forget a request that was answered, or whose Run cannot use the answer.
+	pub(super) fn end_reconciliation(&mut self, item: &str, request: Uuid) {
+		self.state.close_reconciliation(item, request);
+		self.resume_waits([item]);
+	}
+
+	/// Copy the status of one participant of `attempt` to the item's execution.
+	fn show_seat(&mut self, item: &str, attempt: u32, participant: &str) {
+		if let Some(seat) = self
+			.attempts
+			.get(item)
+			.and_then(|m| m.get(&attempt))
+			.and_then(|a| a.participants.get(participant))
+			&& let Some(shown) = self
+				.executions
+				.get_mut(item)
+				.and_then(|exec| exec.participants.get_mut(participant))
+		{
+			shown.status = seat.status;
+			shown.wait_reason.clone_from(&seat.wait_reason);
+		}
+	}
+
+	/// A waiting item keeps its slot exactly while one of its other participants
+	/// may still work (ADR 0252). Otherwise a second item could start next to
+	/// that participant and exceed the limit a person set.
+	pub(super) fn sync_slots(&mut self) {
+		for (id, row) in &mut self.state.items {
+			row.keeps_slot = row.parked()
+				&& self
+					.attempts
+					.get(id)
+					.and_then(|m| m.get(&row.attempts))
+					.is_some_and(AttemptRecord::has_working_participant);
 		}
 	}
 
