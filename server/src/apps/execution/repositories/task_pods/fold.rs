@@ -95,6 +95,9 @@ pub(super) async fn blob(
 	blob_with(blobs.as_ref(), tenant, digest, limit).await
 }
 
+/// Content shorter than this is hashed on the calling task.
+const INLINE_HASH: usize = 64 * 1024;
+
 pub(super) async fn blob_with(
 	blobs: &dyn BlobStore,
 	tenant: &str,
@@ -113,7 +116,16 @@ pub(super) async fn blob_with(
 	if bytes.len() as u64 > limit {
 		return Err(Error::Invalid("Fold input exceeds its size limit".into()));
 	}
-	if sha(&bytes) != digest {
+	// A Fold input may be gigabytes; hashing one inline would stop every other
+	// task of this worker thread.
+	let (found, bytes) = if bytes.len() < INLINE_HASH {
+		(sha(&bytes), bytes)
+	} else {
+		tokio::task::spawn_blocking(move || (sha(&bytes), bytes))
+			.await
+			.map_err(|error| Error::Internal(format!("hashing Fold content stopped: {error}")))?
+	};
+	if found != digest {
 		return Err(Error::Conflict("Task Layer content digest mismatch".into()));
 	}
 	Ok(bytes)
@@ -2487,6 +2499,35 @@ async fn remote_with(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// On a runtime of one thread the other task runs only if hashing gives the
+	/// thread up.
+	#[tokio::test(flavor = "current_thread")]
+	async fn hashing_large_content_lets_other_tasks_run() {
+		use std::sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		};
+		let blobs = aidash_application::ports::blob_store::memory::MemoryBlobStore::default();
+		let bytes = vec![7_u8; 8 << 20];
+		let digest = sha(&bytes);
+		blobs
+			.put_if_absent(
+				"acme",
+				digest,
+				bytes.len() as u64,
+				Box::pin(std::io::Cursor::new(bytes.clone())),
+			)
+			.await
+			.unwrap();
+		let ran = Arc::new(AtomicBool::new(false));
+		let other = ran.clone();
+		tokio::spawn(async move { other.store(true, Ordering::SeqCst) });
+		assert!(!ran.load(Ordering::SeqCst));
+		let read = blob_with(&blobs, "acme", digest, MAX_BYTES).await.unwrap();
+		assert!(ran.load(Ordering::SeqCst));
+		assert_eq!(read, bytes);
+	}
 
 	#[test]
 	fn nested_ignores_and_whiteouts_only_remove_owned_files() {
