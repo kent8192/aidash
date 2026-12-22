@@ -1271,6 +1271,29 @@ pub(crate) async fn load_grant_for_update(
 	tenant: &str,
 	grant_id: Uuid,
 ) -> Result<MemorySharingGrant> {
+	// Readers of shared text and withdrawals lock the source before its grants.
+	// Take the source first here too, or an Unshare and a read of the same
+	// document can wait for each other. A grant never moves to another source.
+	native::query(
+		&Query::select()
+			.column("id")
+			.from("memory_sources")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(
+				Expr::col("id").in_subquery(
+					Query::select()
+						.column("source_id")
+						.from("memory_sharing_grants")
+						.and_where(Expr::col("tenant").eq(tenant))
+						.and_where(Expr::col("id").eq(Expr::value(grant_id)))
+						.to_owned(),
+				),
+			)
+			.lock(LockType::Update)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?;
 	MemorySharingGrant::objects()
 		.filter(MemorySharingGrant::field_tenant().eq(tenant))
 		.filter(MemorySharingGrant::field_id().eq(grant_id))

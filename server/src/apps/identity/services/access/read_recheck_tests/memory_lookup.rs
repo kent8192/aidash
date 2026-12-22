@@ -169,6 +169,17 @@ async fn memory_lookup_grant_recheck_survives_snapshot_purge(#[future] database:
 	sqlx::query("INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,'acme','run','case',1,'personal','complete',false,0,'{}')").bind(source).execute(f.driver()).await.unwrap();
 	sqlx::query("INSERT INTO memory_sharing_grants(id,tenant,source_id,source_revision,scope_kind,granted_by,granted_at) VALUES ($1,'acme',$2,1,'tenant','reader',now())").bind(grant).bind(source).execute(f.driver()).await.unwrap();
 	sqlx::query("INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,source_id,source_revision,grant_id) VALUES ($1,'acme',$2,1,$3,1,$4)").bind(Uuid::new_v4()).bind(id).bind(source).bind(grant).execute(f.driver()).await.unwrap();
+	// A snapshot can appear between two statements of a lookup that names its
+	// revision. The sources of that revision were not there to be checked.
+	sqlx::query("INSERT INTO memory_document_versions(id,tenant,document_id,revision,body,metadata,editor_kind,reason,idempotency_key,created_at) VALUES ($1,'acme',$2,3,'not published yet','{}','host','next','next',now())").bind(Uuid::new_v4()).bind(id).execute(f.driver()).await.unwrap();
+	assert!(
+		f.lookup(
+			"memory_read",
+			json!({"scope":"tenant","path":"topic","revision":3})
+		)
+		.await
+		.is_err()
+	);
 	let mut input = json!({"scope":"tenant","path":"topic","revision":1});
 	let first = f.lookup("memory_read", input.clone()).await.unwrap();
 	assert_eq!(first["char_offset"], READ_BYTES / 3);

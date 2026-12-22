@@ -384,6 +384,13 @@ pub(crate) async fn execute(
 			Lookup::Read(p) => p.revision.unwrap_or(doc.revision),
 			_ => doc.revision,
 		};
+		// Another transaction may publish the next revision between any two
+		// statements here. Its body must not pass on the check of the sources
+		// that it did not have yet, so only a revision known now is readable.
+		if revision > doc.revision {
+			last = Some(doc.id);
+			continue;
+		}
 		let sources = db::provenance(tx, &tenant, doc.id, revision).await?;
 		let authority = db::Authority::load(tx, &tenant, &sources, true).await?;
 		if !authority.permits(&access.subjects, Some(&scope), &sources) {
