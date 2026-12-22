@@ -36,7 +36,9 @@ async fn activate_once(
 	// referencing that uncommitted revision cannot be retained independently;
 	// reconciliation records the durable failure through a separate transaction.
 	let result = result.map_err(|error| match error {
-		Error::Forbidden => Error::Conflict("generated agent admission denied".into()),
+		Error::Forbidden | Error::ForbiddenBecause(_) => {
+			Error::Conflict("generated agent admission denied".into())
+		}
 		error => error,
 	});
 	scope.finish(result).await
@@ -251,6 +253,7 @@ fn admission_rejected(error: &Error) -> bool {
 		error,
 		Error::Unauthorized
 			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::Invalid(_)
 			| Error::Conflict(_)
 			| Error::Domain(aidash_domain::Error::Invalid(_) | aidash_domain::Error::Conflict(_))

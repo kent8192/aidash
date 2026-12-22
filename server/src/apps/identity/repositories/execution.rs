@@ -143,6 +143,14 @@ impl ExecutionGrantRepository for Grants<'_> {
 		.map(|grant| grant.map(Into::into))
 		.map_err(Into::into)
 	}
+	async fn is_external_agent_seat(&self, run: Uuid) -> Result<bool> {
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
+		let mut tx = self.store.pool.begin(&scope).await?;
+		let is_ext =
+			crate::apps::execution::models::Run::is_external_agent_seat_in(&mut *tx, run).await?;
+		tx.commit().await?;
+		Ok(is_ext)
+	}
 }
 
 #[async_trait]
@@ -206,6 +214,11 @@ impl<const NOWAIT: bool> ExecutionGrantSession for GrantSession<'_, NOWAIT> {
 			.fetch_optional(&mut **self.access.tx)
 			.await
 			.map(|grant| grant.map(Into::into))
+			.map_err(Into::into)
+	}
+	async fn is_external_agent_seat(&mut self, run: Uuid) -> Result<bool> {
+		crate::apps::execution::models::Run::is_external_agent_seat_in(&mut **self.access.tx, run)
+			.await
 			.map_err(Into::into)
 	}
 	async fn local_origin(&mut self, task: Uuid) -> Result<Option<TaskOrigin>> {

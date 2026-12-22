@@ -325,7 +325,12 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 	leased.observed_input_seq = latest_seq;
 	let mut leased = f
 		.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	let refused = f
@@ -356,7 +361,7 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 			&TEST_FIXTURE,
 			&leased,
 			worker,
-			"execution.message_summarized",
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
 		)
 		.await
 		.unwrap();

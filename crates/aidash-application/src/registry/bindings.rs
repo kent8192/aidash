@@ -156,17 +156,35 @@ pub async fn resolve_with_model(
 	if conductor {
 		normalized.retain(|item| item.binding.kind != BindingKind::Memory);
 	}
-	let mut builtin_skills = BTreeMap::new();
+	let mut definitions = BTreeMap::new();
 	for binding in builtin_skills::bindings(&config, &agent.registry_deployment) {
 		let target = &binding.binding.target;
 		match catalog.definition(target).await {
 			Ok(entry) => {
-				builtin_skills.insert(target.clone(), entry);
+				definitions.insert(target.clone(), entry);
 				normalized.push(binding);
 			}
 			Err(crate::Error::NotFound(_)) => {}
 			Err(error) => return Err(error),
 		}
+	}
+	// New defaults follow provider installation without rewriting saved Agents.
+	for binding in config.internal_memory_defaults(&agent) {
+		let target = &binding.binding.target;
+		let entry = match catalog.definition(target).await {
+			Ok(entry) => entry,
+			Err(Error::NotFound(_)) => continue,
+			Err(error) => return Err(error),
+		};
+		let descriptor = serde_json::from_value(entry.config.clone())?;
+		match providers.implementation(&descriptor) {
+			Err(Error::Invalid(reason)) if reason.starts_with("PROVIDER_UNAVAILABLE:") => continue,
+			result => {
+				result?;
+			}
+		}
+		definitions.insert(target.clone(), entry);
+		normalized.push(binding);
 	}
 	let overrides = NormalizedBinding::member_overrides(&normalized);
 	let mut pending: Vec<_> = normalized
@@ -177,7 +195,6 @@ pub async fn resolve_with_model(
 			lifecycle: None,
 		})
 		.collect();
-	let mut definitions: BTreeMap<QualifiedRef, Entry> = builtin_skills;
 	// Pin the stored entry, not the normalized copy: the receiving Node
 	// compares this digest with its own Registry row.
 	definitions.insert(agent.clone(), stored_agent_definition);
@@ -419,6 +436,11 @@ pub async fn resolve_with_model(
 			}
 			validate_restrictions(&descriptor.operation, &effective_narrow)?;
 			effective_narrow = descriptor.narrow.intersect(&effective_narrow)?;
+			aidash_domain::tool::conductor::restrict_memory(
+				&agent.id,
+				&descriptor.operation,
+				&mut effective_narrow,
+			)?;
 			validate_concurrency(&contract, &effective_narrow)?;
 			if let Some(tool) =
 				aidash_domain::tool::provider_tools::declaration(&descriptor.provider)

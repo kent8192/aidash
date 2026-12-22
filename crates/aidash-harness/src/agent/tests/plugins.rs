@@ -116,7 +116,7 @@ async fn the_first_step_pins_the_plugin_tools_once_before_the_run_starts(mut fix
 
 #[rstest]
 #[tokio::test]
-async fn oversized_plugin_tool_definitions_stop_before_inference(mut fixture: Fixture) {
+async fn mandatory_plugin_tools_over_the_soft_threshold_reach_inference(mut fixture: Fixture) {
 	let plugin = AgentPluginRef {
 		digest: digest(),
 		name: plugin(),
@@ -178,12 +178,10 @@ async fn oversized_plugin_tool_definitions_stop_before_inference(mut fixture: Fi
 		.remove("exposure");
 
 	advance(&mut fixture).await.unwrap();
-	let Err(Error::Context(failure)) = advance(&mut fixture).await else {
-		panic!("mandatory plugin tools must exhaust the context window");
-	};
-
-	assert_eq!(failure.label(), "context_unreducible");
-	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+	advance(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert!(requests[0].projection_bytes() > window * 4);
 }
 
 #[rstest]

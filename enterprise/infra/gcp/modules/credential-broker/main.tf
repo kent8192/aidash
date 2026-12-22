@@ -14,6 +14,13 @@ locals {
   enabled            = var.enabled && var.environment_kind != "pr"
   tenant_secret_role = var.role == "tenant-secrets"
   name               = local.tenant_secret_role ? "aidash-${var.environment_id}-tenant-secret-broker" : "aidash-${var.environment_id}-credential-broker"
+  // ADR 0229 couples the transport and the disk. The writable root and /tmp
+  // consume container memory and cannot hold an inference spool.
+  inference_spool = var.h2c_inference_spool_gib == null ? null : {
+    name = "inference-spool"
+    path = "/mnt/inference-spool"
+    size = "${var.h2c_inference_spool_gib}Gi"
+  }
   // Leave time to cancel upstream work, return a response and record the audit
   // before Cloud Run closes the request at its platform deadline.
   broker_deadline_secs = var.timeout_secs - 30
@@ -66,18 +73,39 @@ resource "google_cloud_run_v2_service" "broker" {
   deletion_protection  = false
   template {
     service_account                  = var.broker_service_account_email
+    execution_environment            = local.inference_spool == null ? null : "EXECUTION_ENVIRONMENT_GEN2"
     timeout                          = "${var.timeout_secs}s"
     max_instance_request_concurrency = 4
     scaling {
       min_instance_count = coalesce(var.min_instances, var.environment_kind == "production" ? 1 : 0)
       max_instance_count = var.max_instances
     }
+    dynamic "volumes" {
+      for_each = local.inference_spool[*]
+      content {
+        name = volumes.value.name
+        empty_dir {
+          medium     = "DISK"
+          size_limit = volumes.value.size
+        }
+      }
+    }
     // No VPC connector or direct VPC egress: use Cloud Run's default egress.
     containers {
       image = var.image
-      // Bound buffered 16 MiB requests and their JSON/relay copies per instance.
       resources { limits = { cpu = "1", memory = "1Gi" } }
-      ports { container_port = 8080 }
+      ports {
+        // Set the computed port name explicitly so rollback clears h2c.
+        name           = local.inference_spool == null ? "http1" : "h2c"
+        container_port = 8080
+      }
+      dynamic "volume_mounts" {
+        for_each = local.inference_spool[*]
+        content {
+          name       = volume_mounts.value.name
+          mount_path = volume_mounts.value.path
+        }
+      }
       dynamic "env" {
         for_each = merge(
           {
@@ -86,6 +114,9 @@ resource "google_cloud_run_v2_service" "broker" {
             AIDASH_BROKER_REQUESTS_PER_SECOND = tostring(var.requests_per_second)
             AIDASH_BROKER_BURST               = tostring(var.burst)
             AIDASH_BROKER_TIMEOUT_SECS        = tostring(local.broker_deadline_secs)
+          },
+          local.inference_spool == null ? {} : {
+            AIDASH_BROKER_SPOOL_DIR = local.inference_spool.path
           },
           local.tenant_secret_role ? {
             AIDASH_BROKER_ROLE            = "tenant-secrets"

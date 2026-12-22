@@ -1102,7 +1102,8 @@ async fn provider_tokens_and_server_key_worker_issuers_are_refused() {
 		},
 		ops: vec![Operation::Chat],
 		model: "author/model".into(),
-		max_output_tokens: 10,
+		output_limit: None,
+		max_output_tokens: Some(10),
 		cache_breakpoints: false,
 		hosts: vec![],
 	};

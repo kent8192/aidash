@@ -3,7 +3,7 @@ use crate::Error;
 use aidash_domain::{RawRun, RunControl, RunState, TerminalState, context::Context};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::Mutex;
 fn id(value: u128) -> Uuid {
 	Uuid::from_u128(value)
@@ -14,7 +14,7 @@ fn run() -> Run {
 		"id":id(1),"task_id":id(2),"thread_id":id(3),"node":"brave-otter-k3m9q2xa","home_node":"aidash://home",
 		"agent_id":"agent","agent_version":"1","phase":"READY","control":"CANCELLED",
 		"step":4,"revision":7,"observed_input_seq":9,"ledger_worker_ready":true,
-		"error":"old error","lease_owner":id(5),"lease_until":"2030-01-01T00:00:00Z",
+		"causes":{"current_wait":{"kind":"database","detail":"old error"},"last_transient_error":"database"},"lease_owner":id(5),
 		"updated_at":"2030-01-01T00:00:00Z","context":Context::default(),
 		"pending":{"state_version":1,"data":{},"recovery":{"retry":null,"lease_recoveries":1}}
 	}))
@@ -62,9 +62,14 @@ impl ScopedCancellationRepository for Repository {
 		self.record("local_grant")?;
 		Ok(self.local)
 	}
-	async fn save_receiver(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save_receiver(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert_eq!(token, id(5));
-		assert_eq!(event, "execution.cancelled");
+		assert_eq!(event, aidash_domain::run_state::RunEventKind::Cancelled);
 		self.record("save")?;
 		self.saved.lock().unwrap().push(run.clone());
 		Ok(())
@@ -105,9 +110,15 @@ async fn scoped_receiver_cleanup_clears_only_disposition_and_error_without_conta
 	assert_eq!(saved.len(), 1);
 	let mut expected = serde_json::to_value(&run).unwrap();
 	expected["state"] = serde_json::to_value(RunState::Cancelled(TerminalState {})).unwrap();
-	expected["error"] = Value::Null;
+	// Cancelling ends the wait and names the cancel as the cause; the retry
+	// it waited on stays beside it (#1848).
+	expected["causes"] = json!({
+		"current_wait": null,
+		"last_transient_error": "database",
+		"terminal_cause": {"kind": "cancelled"},
+	});
 	assert_eq!(serde_json::to_value(&saved[0]).unwrap(), expected);
-	assert_eq!(run.error.as_deref(), Some("old error"));
+	assert!(run.causes.current_wait.is_some());
 	assert_eq!(run.phase(), aidash_domain::RunPhase::Ready);
 }
 #[rstest]

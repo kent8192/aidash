@@ -82,6 +82,26 @@ pub(crate) async fn safety_paused(
 		}))
 }
 
+pub(super) async fn protected_child(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+	source: ControlSource,
+) -> NativeResult<bool> {
+	let Some((control, origin)) = lock_control(tx, run, LockType::NoKeyUpdate).await? else {
+		return Ok(false);
+	};
+	if control != RunControl::Paused.as_str() {
+		return Ok(false);
+	}
+	let human_parent = source == ControlSource::Tenant;
+	Ok(origin == ControlSource::DeploymentAdministrator.as_str()
+		|| (!human_parent && origin == ControlSource::Tenant.as_str())
+		|| super::interventions::summaries(tx, &[run])
+			.await?
+			.get(&run)
+			.is_some_and(|s| s.protection.protects(human_parent)))
+}
+
 /// A Tenant resume only propagates when it releases a Safety Stop pause.
 pub(crate) async fn lock_for_resume(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
@@ -145,7 +165,7 @@ impl EndScope for Cascade<'_> {
 		let skip = match action {
 			RunControlAction::Pause => safety_paused(self.tx, run, LockType::NoKeyUpdate).await?,
 			RunControlAction::Resume => !safety_paused(self.tx, run, LockType::NoKeyUpdate).await?,
-			RunControlAction::Cancel => false,
+			RunControlAction::Cancel => protected_child(self.tx, run, source).await?,
 		};
 		if skip {
 			return Ok(());
@@ -284,6 +304,9 @@ impl EndScope for NativeCascade<'_> {
 				"native terminal cascade only cancels".into(),
 			));
 		}
+		if protected_child(self.tx, run, source).await? {
+			return Ok(());
+		}
 		crate::apps::execution::models::Run::worker_context(self.tx).await?;
 		let (sql, values) = Query::update()
 			.table(Alias::new("task_executions"))
@@ -314,6 +337,14 @@ impl EndScope for NativeCascade<'_> {
 		let thread: Uuid = QueryRow::from_backend_row(row)
 			.get("thread_id")
 			.ok_or(crate::Error::Forbidden)?;
+		crate::apps::execution::repositories::interventions::transition(
+			self.tx,
+			run,
+			aidash_domain::intervention::Recovery::Automatic,
+			"",
+		)
+		.await?
+		.defer_to_sweep();
 		crate::apps::execution::models::HumanRequest::close_for_run(self.tx, run).await?;
 		crate::apps::execution::repositories::live_previews::mark_stopped_for_run(
 			self.tx,

@@ -175,26 +175,22 @@ pub async fn invoke(
 	// is read in place: neither places a Layer or a Pod for this Run (#1384).
 	if scratch && matches!(name, "file_read" | "file_search") {
 		let named = input["task"].as_str().map(str::to_owned);
+		// Checked before anything is read: the read itself runs with the
+		// Run's transaction released (ADR 0255 §4), and this call is then
+		// made again, which checks it once more before answering.
+		require_scratch_read(scope, run, &area).await?;
+		let query = ScratchQuery::of(name, &input, scope.limits()?)?;
 		if let ScratchSource::Elsewhere {
-			mut context,
+			mut value,
 			read,
 			unfolded,
 		} = scope
-			.scratch_source(run, named.as_deref())
+			.scratch_source(run, named.as_deref(), &query)
 			.await
 			.map_err(scratch_check(
 				scratch_run,
 				"Scratch source access was denied",
 			))? {
-			require_scratch_read(scope, run, &area).await?;
-			context.admission = Some(std::sync::Arc::new(InspectionOnly));
-			let limits = scope.limits()?;
-			let mut value = if name == "file_read" {
-				pod_files::read(&context, parse(input)?, limits.read_bytes).await
-			} else {
-				pod_files::search(&context, parse(input)?, limits).await
-			}
-			.map_err(stale_read)?;
 			value["read"] = read;
 			if !unfolded.is_empty() {
 				value["unfolded"] = json!(unfolded);
@@ -318,7 +314,9 @@ pub fn scratch_access_denied(run: Uuid, check: &'static str) -> Error {
 
 fn scratch_check(run: Option<Uuid>, check: &'static str) -> impl FnOnce(Error) -> Error {
 	move |error| match (run, error) {
-		(Some(run), Error::Forbidden) => scratch_access_denied(run, check),
+		(Some(run), Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			scratch_access_denied(run, check)
+		}
 		(_, error) => error,
 	}
 }
@@ -542,6 +540,53 @@ impl DeferredPodFile {
 	}
 }
 
+/// One `file_read` or `file_search` of a Scratch Space tree that is not the
+/// Run's own Layer, for whoever draws it outside the Run's transaction.
+#[derive(Clone, Debug)]
+pub struct ScratchQuery(Query);
+
+#[derive(Clone, Debug)]
+enum Query {
+	Read(ScratchRead, usize),
+	Search(ScratchSearch, crate::ports::capabilities::files::Limits),
+}
+
+impl ScratchQuery {
+	/// The query of a call to the tool `name`.
+	pub fn of(
+		name: &str,
+		input: &Value,
+		limits: crate::ports::capabilities::files::Limits,
+	) -> Result<Self> {
+		Ok(Self(match name {
+			"file_read" => Query::Read(parse(input.clone())?, limits.read_bytes),
+			"file_search" => Query::Search(parse(input.clone())?, limits),
+			_ => {
+				return Err(Error::Invalid(format!(
+					"{name} reads no Scratch Space tree"
+				)));
+			}
+		}))
+	}
+
+	/// Answer the query from the tree or live Pod behind `context`, which is
+	/// only inspected: nothing is placed or started for it. Reads blobs or
+	/// calls the Runner; the caller holds no transaction.
+	pub async fn run(&self, context: &PodContext) -> Result<Value> {
+		let context = PodContext {
+			admission: Some(std::sync::Arc::new(InspectionOnly)),
+			..context.clone()
+		};
+		match &self.0 {
+			Query::Read(read, bytes) => pod_files::read(&context, read.clone(), *bytes).await,
+			Query::Search(search, limits) => {
+				pod_files::search(&context, search.clone(), *limits).await
+			}
+		}
+		.map_err(stale_read)
+	}
+}
+
 /// A read of another Task may inspect its live Pod, but cannot start one
 /// or adopt a replacement generation on that Task's behalf.
 struct InspectionOnly;
@@ -554,10 +599,7 @@ impl PodAdmission for InspectionOnly {
 }
 
 fn stale_task_read() -> Error {
-	Error::Conflict(
-		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
-			.into(),
-	)
+	Error::StaleTaskPodRead
 }
 
 /// A stale fenced read has no effects to recover. Finish this invocation
@@ -872,12 +914,17 @@ async fn page_image(
 		aidash_domain::media::PageImageSelection {
 			page_image,
 			page: target.page,
-			source_path: file.path.clone(),
+			origin: match source {
+				Some(source) => aidash_domain::media::PageImageOrigin::ReferenceDocument {
+					path: file.path.clone(),
+					source,
+				},
+				None => aidash_domain::media::PageImageOrigin::Reference {
+					path: file.path.clone(),
+				},
+			},
 			visual: (target.visual != Default::default()).then(|| target.visual.clone()),
 			source_digest: digest,
-			drive_entry: None,
-			thread_attachment: None,
-			reference_document: source,
 		}
 	});
 	result["metadata"] = json!(file);

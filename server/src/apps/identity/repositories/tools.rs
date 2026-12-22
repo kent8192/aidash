@@ -245,6 +245,25 @@ impl AgentToolScope for Scope<'_> {
 			{
 				(allowance, routed) =
 					resolve_conducted_authority(&saved, self.run.id, self.run.task_id, allowance);
+				// `conductor_ask` stands beside `topology_request` only while the
+				// Deployment enables Conductor Requests and the Card's Conductor
+				// binding answers with `request_reply` (ADR 0240 §8).
+				if let Some(tools) = routed.as_mut()
+					&& tools.contains(&"topology_request")
+					&& self
+						.access
+						.conductor_requests
+						.load(std::sync::atomic::Ordering::Relaxed)
+				{
+					use crate::authorization::execution::conductor::requests;
+					let card = requests::card_of_team(&mut **self.access.tx, root).await?;
+					if requests::conductor_run(&mut **self.access.tx, card)
+						.await?
+						.is_some_and(|conductor| requests::binds_requests(&conductor))
+					{
+						tools.push(aidash_domain::topology::team::CONDUCTOR_ASK);
+					}
+				}
 			}
 		}
 		Ok(Some(
@@ -743,6 +762,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		)]);
 		q_rt.executions.insert("p1".into(), exec);
@@ -848,6 +868,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		)]);
 		q2_rt.executions.insert("p1".into(), exec);

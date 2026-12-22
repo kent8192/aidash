@@ -76,7 +76,9 @@ async fn area_readable(access: &mut Access, run: Uuid) -> Result<bool> {
 	}
 	match authorize(access, &area, "file.read").await {
 		Ok(()) => Ok(true),
-		Err(crate::Error::Forbidden | crate::Error::NotFound(_)) => Ok(false),
+		Err(
+			crate::Error::Forbidden | crate::Error::ForbiddenBecause(_) | crate::Error::NotFound(_),
+		) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -131,6 +133,36 @@ pub(crate) async fn admit(
 		run_id,
 		thread,
 		config,
+		agent_id,
+	)
+	.await
+	.map_err(Into::into)
+}
+pub(crate) async fn prepare_external_admission(
+	store: &Store,
+	access: &mut Access,
+	task: &Task,
+) -> Result<Option<Uuid>> {
+	application::prepare_external_admission(
+		&mut crate::bootstrap::session_scope(Some(store), access),
+		task,
+	)
+	.await
+	.map_err(Into::into)
+}
+pub(crate) async fn admit_external(
+	store: &Store,
+	access: &mut Access,
+	task: &Task,
+	run_id: Uuid,
+	thread: Option<Uuid>,
+	agent_id: &str,
+) -> Result<()> {
+	application::admit_external(
+		&mut crate::bootstrap::session_scope(Some(store), access),
+		task,
+		run_id,
+		thread,
 		agent_id,
 	)
 	.await
