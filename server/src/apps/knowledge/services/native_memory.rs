@@ -2,7 +2,13 @@
 pub use super::super::repositories::bank_settings::Settings as BankSettings;
 use super::super::repositories::{access::Lease, native_memory as repository, units};
 use crate::{
-	Error, Result, authorization::identity::Actor, database::native, federation::Federation,
+	Error, Result,
+	authorization::{
+		access::{Access, Posture},
+		identity::Actor,
+	},
+	database::native,
+	federation::Federation,
 	store::Store,
 };
 use aidash_application::memory::start_recall_content;
@@ -195,28 +201,35 @@ impl Action {
 /// (ADR 0234).
 pub(crate) struct SavedLease {
 	pub authority: serde_json::Value,
-	pub lists: bool,
-	pub durable: bool,
 	pub proof: bool,
-	pub read_grant: Option<Uuid>,
+	/// `None` for a lease that no Subject's authority limits.
+	pub posture: Option<Posture>,
 	unconfirmed: std::sync::Mutex<aidash_domain::unconfirmed::Tally>,
 }
 
 impl SavedLease {
 	pub(crate) fn from_scoped(lease: &mut Lease<'_>) -> Result<Self> {
-		let authority = lease.saved()?;
-		let lists = lease.access().is_some_and(|access| access.lists);
-		let durable = lease.access().is_some_and(|access| access.durable_audit);
-		let read_grant = lease.access().and_then(|access| access.read_grant);
-		let proof = lease.proof();
 		Ok(Self {
-			authority,
-			lists,
-			durable,
-			proof,
-			read_grant,
+			authority: lease.saved()?,
+			proof: lease.proof(),
+			posture: lease.access().map(|access| access.posture()),
 			unconfirmed: std::sync::Mutex::new(aidash_domain::unconfirmed::Tally::new()),
 		})
+	}
+
+	/// Save the authority of `access` and end its transaction.
+	pub(crate) async fn from_access(mut access: Access) -> Result<Self> {
+		let saved = Self::from_scoped(&mut Lease::Inherited(&mut access));
+		access.finish(saved).await
+	}
+
+	/// Work as the caller that saved this lease did, not as the worker a saved
+	/// job is restored as.
+	async fn resume(&self, lease: &mut Lease<'_>) -> Result<()> {
+		if let (Some(posture), Some(access)) = (&self.posture, lease.access()) {
+			access.resume_posture(posture).await?;
+		}
+		Ok(())
 	}
 
 	pub(crate) async fn scoped<T>(
@@ -226,50 +239,16 @@ impl SavedLease {
 		thread: Uuid,
 		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
 	) -> Result<T> {
-		let lists = self.lists;
-		let durable = self.durable;
-		let read_grant = self.read_grant;
-		let prepare = |lease: &mut Lease<'_>| {
-			if lists {
-				lease.lists();
-			}
-			if durable {
-				lease.durable();
-			}
-			if let Some(grant) = read_grant
-				&& let Some(access) = lease.access()
-			{
-				access.read_grant = Some(grant);
-			}
+		let work = async |lease: &mut Lease<'_>| {
+			self.resume(lease).await?;
+			let result = work(lease).await;
+			self.drain(lease);
+			result
 		};
 		if self.proof {
-			Lease::scoped_restore_proof(
-				outside,
-				store,
-				self.authority.clone(),
-				thread,
-				async |lease| {
-					prepare(lease);
-					let result = work(lease).await;
-					self.drain(lease);
-					result
-				},
-			)
-			.await
+			Lease::scoped_restore_proof(outside, store, self.authority.clone(), thread, work).await
 		} else {
-			Lease::scoped_restore(
-				outside,
-				store,
-				self.authority.clone(),
-				thread,
-				async |lease| {
-					prepare(lease);
-					let result = work(lease).await;
-					self.drain(lease);
-					result
-				},
-			)
-			.await
+			Lease::scoped_restore(outside, store, self.authority.clone(), thread, work).await
 		}
 	}
 
@@ -280,14 +259,11 @@ impl SavedLease {
 		thread: Uuid,
 		work: impl for<'l, 'a> FnOnce(
 			&'l mut Lease<'a>,
-			aidash_application::outside_tx::Within<'l, 'o>,
+			aidash_application::outside_tx::Within<'a, 'o>,
 		) -> futures_util::future::BoxFuture<'l, Result<T>>
 		+ Send
 		+ 'o,
 	) -> futures_util::future::BoxFuture<'o, Result<T>> {
-		let lists = self.lists;
-		let durable = self.durable;
-		let read_grant = self.read_grant;
 		Lease::scoped_restore_boxed(
 			outside,
 			store,
@@ -296,17 +272,7 @@ impl SavedLease {
 			self.proof,
 			move |lease, within| {
 				Box::pin(async move {
-					if lists {
-						lease.lists();
-					}
-					if durable {
-						lease.durable();
-					}
-					if let Some(grant) = read_grant
-						&& let Some(access) = lease.access()
-					{
-						access.read_grant = Some(grant);
-					}
+					self.resume(lease).await?;
 					let result = work(lease, within).await;
 					self.drain(lease);
 					result
@@ -552,7 +518,7 @@ impl super::super::repositories::memory_scope::PhaseLease for Rejoin<'_> {
 		work: Box<
 			dyn for<'l, 'a> FnOnce(
 					&'l mut Lease<'a>,
-					aidash_application::outside_tx::Within<'l, 'o>,
+					aidash_application::outside_tx::Within<'a, 'o>,
 				) -> futures_util::future::BoxFuture<'l, Result<()>>
 				+ Send
 				+ 'o,
@@ -920,61 +886,66 @@ async fn operate_staged_held(
 		start_keyword_scores,
 		reopened: false,
 	};
-	let result = match &input.action {
-		Action::RecallIncludingDormant { query } => Ok(Outcome::Recall(
-			engine
-				.recall_including_dormant(outside, &mut phases, &input.bank, query)
-				.await?,
-		)),
-		Action::Recall { query } => {
-			let recall = if let Some(keywords) = start_keywords {
+	// `?` ends only this block: a refused call must still report that it
+	// reopened a transaction, because the caller then reads again.
+	let result = async {
+		match &input.action {
+			Action::RecallIncludingDormant { query } => Ok(Outcome::Recall(
 				engine
-					.recall_at_task_start(outside, &mut phases, &input.bank, query, keywords)
-					.await?
-			} else {
+					.recall_including_dormant(outside, &mut phases, &input.bank, query)
+					.await?,
+			)),
+			Action::Recall { query } => {
+				let recall = if let Some(keywords) = start_keywords {
+					engine
+						.recall_at_task_start(outside, &mut phases, &input.bank, query, keywords)
+						.await?
+				} else {
+					engine
+						.recall(outside, &mut phases, &input.bank, query)
+						.await?
+				};
+				Ok(Outcome::Recall(recall))
+			}
+			Action::Reflect { query } => Ok(Outcome::Reflection(
 				engine
-					.recall(outside, &mut phases, &input.bank, query)
-					.await?
-			};
-			Ok(Outcome::Recall(recall))
-		}
-		Action::Reflect { query } => Ok(Outcome::Reflection(
-			engine
-				.reflect(outside, &mut phases, &input.bank, query)
-				.await?,
-		)),
-		Action::Retain { text, evidence } => {
-			let retained = engine
-				.retain(
-					outside,
-					&mut phases,
-					&input.bank,
-					input.operation_id,
-					text,
-					evidence,
-				)
-				.await?;
-			Ok(Outcome::Retained {
-				units: retained.units,
-				dropped: retained.dropped,
-			})
-		}
-		Action::Learn { run } => {
-			let (text, evidence) = learning.expect("validated learning input");
-			Ok(Outcome::Candidates(
+					.reflect(outside, &mut phases, &input.bank, query)
+					.await?,
+			)),
+			Action::Retain { text, evidence } => {
+				let retained = engine
+					.retain(
+						outside,
+						&mut phases,
+						&input.bank,
+						input.operation_id,
+						text,
+						evidence,
+					)
+					.await?;
+				Ok(Outcome::Retained {
+					units: retained.units,
+					dropped: retained.dropped,
+				})
+			}
+			Action::Learn { run } => {
+				let (text, evidence) = learning.expect("validated learning input");
+				Ok(Outcome::Candidates(
+					engine
+						.learn(outside, &mut phases, &input.bank, run, &text, &evidence)
+						.await?
+						.candidates,
+				))
+			}
+			Action::Derive { mutation, kind, .. } => Ok(Outcome::Units(
 				engine
-					.learn(outside, &mut phases, &input.bank, run, &text, &evidence)
-					.await?
-					.candidates,
-			))
+					.maintain(outside, &mut phases, mutation, *kind, &derive_units)
+					.await?,
+			)),
+			_ => unreachable!("non-model operations returned above"),
 		}
-		Action::Derive { mutation, kind, .. } => Ok(Outcome::Units(
-			engine
-				.maintain(outside, &mut phases, mutation, *kind, &derive_units)
-				.await?,
-		)),
-		_ => unreachable!("non-model operations returned above"),
-	};
+	}
+	.await;
 	*reopened = phases.reopened;
 	result
 }

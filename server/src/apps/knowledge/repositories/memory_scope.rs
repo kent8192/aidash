@@ -37,7 +37,7 @@ pub(crate) trait PhaseLease: Send + Sync {
 		work: Box<
 			dyn for<'l, 'a> FnOnce(
 					&'l mut Lease<'a>,
-					aidash_application::outside_tx::Within<'l, 'o>,
+					aidash_application::outside_tx::Within<'a, 'o>,
 				) -> futures_util::future::BoxFuture<'l, Result<()>>
 				+ Send
 				+ 'o,
@@ -53,7 +53,7 @@ pub(crate) async fn with_phase<'o, T: Send + 'static>(
 	writes: bool,
 	work: impl for<'l, 'a> FnOnce(
 		&'l mut Lease<'a>,
-		aidash_application::outside_tx::Within<'l, 'o>,
+		aidash_application::outside_tx::Within<'a, 'o>,
 	) -> futures_util::future::BoxFuture<'l, Result<T>>
 	+ Send
 	+ 'o,

@@ -14,36 +14,34 @@ pub(crate) async fn thread_search(
 	thread: Uuid,
 	input: &Value,
 ) -> Result<Value> {
-	let (spec, enabled) = {
-		let mut lease = saved.open(store, thread).await?;
-		let read = async {
-			lease.durable();
-			lease.lists();
-			lease.thread(thread, "semantic.search").await?;
-			lease.thread(thread, "semantic.disclose").await?;
-			let index = crate::apps::knowledge::models::SemanticIndexe::locked(
-				&mut **lease.tx(),
-				thread,
-				false,
-			)
-			.await?;
-			let spec: Option<aidash_domain::semantic::indexing::IndexingSpec> = index
-				.map(|index| serde_json::from_value(index.spec))
-				.transpose()?;
-			let limit = input["limit"].as_u64().map(|value| value as usize);
-			let max_tokens = input["max_tokens"].as_u64().map(|value| value as usize);
-			if limit.is_some_and(|value| value == 0 || value > 20)
-				|| max_tokens.is_some_and(|value| value == 0 || value > 32768)
-			{
-				return Err(Error::Invalid("invalid semantic search limits".into()));
-			}
-			let enabled = spec.as_ref().is_some_and(|spec| spec.enabled);
-			Ok((spec, enabled))
-		}
-		.await;
-		saved.drain(&mut lease);
-		lease.finish(read).await?
-	};
+	let (spec, enabled) = saved
+		.scoped_boxed(outside, store, thread, move |lease, _| {
+			Box::pin(async move {
+				lease.durable();
+				lease.lists();
+				lease.thread(thread, "semantic.search").await?;
+				lease.thread(thread, "semantic.disclose").await?;
+				let index = crate::apps::knowledge::models::SemanticIndexe::locked(
+					&mut **lease.tx(),
+					thread,
+					false,
+				)
+				.await?;
+				let spec: Option<aidash_domain::semantic::indexing::IndexingSpec> = index
+					.map(|index| serde_json::from_value(index.spec))
+					.transpose()?;
+				let limit = input["limit"].as_u64().map(|value| value as usize);
+				let max_tokens = input["max_tokens"].as_u64().map(|value| value as usize);
+				if limit.is_some_and(|value| value == 0 || value > 20)
+					|| max_tokens.is_some_and(|value| value == 0 || value > 32768)
+				{
+					return Err(Error::Invalid("invalid semantic search limits".into()));
+				}
+				let enabled = spec.as_ref().is_some_and(|spec| spec.enabled);
+				Ok((spec, enabled))
+			})
+		})
+		.await?;
 	let limit = input["limit"].as_u64().map(|value| value as usize);
 	let max_tokens = input["max_tokens"].as_u64().map(|value| value as usize);
 	let mut result = if enabled {

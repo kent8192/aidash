@@ -974,7 +974,7 @@ impl super::memory_scope::PhaseLease for Claimed<'_> {
 		work: Box<
 			dyn for<'l, 'a> FnOnce(
 					&'l mut Lease<'a>,
-					aidash_application::outside_tx::Within<'l, 'o>,
+					aidash_application::outside_tx::Within<'a, 'o>,
 				) -> futures_util::future::BoxFuture<'l, Result<()>>
 				+ Send
 				+ 'o,

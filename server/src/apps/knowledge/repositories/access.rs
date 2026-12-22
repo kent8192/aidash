@@ -60,7 +60,7 @@ impl Lease<'_> {
 		store: &'o Store,
 		actor: &'o Actor,
 		_thread: Uuid,
-		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'l, 'o>) -> BoxFuture<'l, Result<T>>
+		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
 		+ Send
 		+ 'o,
 	) -> BoxFuture<'o, Result<T>> {
@@ -106,7 +106,7 @@ impl Lease<'_> {
 		outside: &'o mut OutsideTx,
 		store: &'o Store,
 		scope: &TenancyScope,
-		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'l, 'o>) -> BoxFuture<'l, Result<T>>
+		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
 		+ Send
 		+ 'o,
 	) -> BoxFuture<'o, Result<T>> {
@@ -131,7 +131,7 @@ impl Lease<'_> {
 		outside: &'o mut OutsideTx,
 		store: &'o Store,
 		reason: DeploymentScopeReason,
-		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'l, 'o>) -> BoxFuture<'l, Result<T>>
+		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
 		+ Send
 		+ 'o,
 	) -> BoxFuture<'o, Result<T>> {
@@ -225,7 +225,7 @@ impl Lease<'_> {
 		authority: Value,
 		thread: Uuid,
 		proof: bool,
-		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'l, 'o>) -> BoxFuture<'l, Result<T>>
+		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
 		+ Send
 		+ 'o,
 	) -> BoxFuture<'o, Result<T>> {

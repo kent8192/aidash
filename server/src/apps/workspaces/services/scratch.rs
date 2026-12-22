@@ -659,19 +659,22 @@ pub(crate) async fn allocation(
 		async |outside| {
 			authorize_generation(outside, f, &identity, id, generation).await?;
 			let runner = crate::bootstrap::operation_runner(&f.store)?;
-			runner
+			let value = runner
 				.request(
 					outside,
 					"POST",
 					"/v2/pods/health",
 					Some(&json!({"scratch_space_id": id})),
 				)
-				.await
+				.await;
+			// The Space may have been wiped, or the person's access withdrawn,
+			// while the Runner answered.
+			authorize_generation(outside, f, &identity, id, generation).await?;
+			Ok::<_, Error>(value?)
 		},
 	))
-	.await;
-	authorize_generation(f, &identity, id, generation).await?;
-	Ok(serde_json::from_value(value?)?)
+	.await?;
+	Ok(serde_json::from_value(value)?)
 }
 
 async fn record_system_reset_in(
@@ -839,6 +842,7 @@ mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use crate::apps::identity::services::identity::SubjectIdentity;
+	use crate::database::provider_io::{run_owner, run_root};
 	use crate::store::Store;
 	use aidash_domain::nodes::DeploymentId;
 	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
@@ -965,8 +969,9 @@ mod tests {
 
 		let store_call = store.clone();
 		let pod_uid = input.pod_uid;
-		let call =
-			tokio::spawn(async move { send_system_reset(&store_call, space_id, pod_uid).await });
+		let call = tokio::spawn(run_owner(run_root(async move |outside| {
+			send_system_reset(outside, &store_call, space_id, pod_uid).await
+		})));
 		entered.notified().await;
 
 		// While the Runner call is in flight, the request is already committed as
@@ -998,9 +1003,11 @@ mod tests {
 
 		release.notify_one();
 		call.await.unwrap().unwrap();
-		mark_system_reset_sent(&store, "acme", record_id)
-			.await
-			.unwrap();
+		run_owner(run_root(async |outside| {
+			mark_system_reset_sent(outside, &store, "acme", record_id).await
+		}))
+		.await
+		.unwrap();
 
 		let state: String = sqlx::query_scalar("SELECT state FROM core_records WHERE id = $1")
 			.bind(record_id)

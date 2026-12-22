@@ -91,10 +91,7 @@ impl RunSemanticScope for Scope<'_> {
 			)
 			.await?
 			.ok_or(Error::Forbidden)?;
-			let saved = crate::semantic::native_memory::SavedLease::from_lease(
-				crate::semantic::service::Lease::Scoped(Box::new(access)),
-			)
-			.await?;
+			let saved = crate::semantic::native_memory::SavedLease::from_access(access).await?;
 			crate::semantic::service::context_in(
 				self.store, outside, &saved, self.run, query, budget, self.agent, partial,
 			)

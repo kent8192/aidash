@@ -566,6 +566,20 @@ pub(crate) struct Access {
 	pub(super) environment: Value,
 }
 
+/// How an authority is used, beyond whose it is. An operation that ends its
+/// transaction around each provider call carries this to its next one: the
+/// transport its policies are asked for, and the Run or Remote Grant whose
+/// inputs limit its reads and whose journal records them (ADR 0116, ADR 0234).
+#[derive(Clone)]
+pub(crate) struct Posture {
+	environment: Value,
+	context: Value,
+	pub(crate) lists: bool,
+	pub(crate) durable_audit: bool,
+	read_run: Option<Uuid>,
+	read_grant: Option<Uuid>,
+}
+
 /// All identity-sensitive caches are isolated across selected-disclosure checks.
 pub(crate) struct PublicationContext {
 	identity: SubjectIdentity,
@@ -1721,6 +1735,39 @@ impl Access {
 			&id.to_string(),
 			attributes,
 		)
+	}
+
+	pub(crate) fn posture(&self) -> Posture {
+		Posture {
+			environment: self.environment.clone(),
+			context: self.context.clone(),
+			lists: self.lists,
+			durable_audit: self.durable_audit,
+			read_run: self.read_run,
+			read_grant: self.read_grant,
+		}
+	}
+
+	/// Go on as `posture` in this new transaction. A Run may have lost the
+	/// sign-in it was started from since the last one.
+	pub(crate) async fn resume_posture(&mut self, posture: &Posture) -> Result<()> {
+		if let Some(run) = posture.read_run {
+			let policy = self.pool.dashboard_policy();
+			crate::apps::identity::models::DashboardExecutionOrigin::require_current(
+				&mut **self.tx,
+				run,
+				policy.as_ref(),
+				aidash_application::ports::accounts::Recheck::WithinT,
+			)
+			.await?;
+		}
+		self.environment = posture.environment.clone();
+		self.context = posture.context.clone();
+		self.lists = posture.lists;
+		self.durable_audit = posture.durable_audit;
+		self.read_run = posture.read_run;
+		self.read_grant = posture.read_grant;
+		Ok(())
 	}
 
 	pub fn worker(&mut self) {
