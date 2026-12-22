@@ -281,6 +281,10 @@ pub trait Repository: Send + Sync {
 			.await
 	}
 
+	/// The owner's row once every change of it that is under way has ended. A
+	/// caller whose own commit was not confirmed learns here what became of it.
+	async fn settled_row(&self, owner: &Owner) -> Result<Option<PlanConnection>>;
+
 	/// The owner of one connection, read in one short transaction.
 	async fn owner_of(&self, id: Uuid) -> Result<Option<Owner>>;
 	async fn owner_of_with(&self, outside: &mut OutsideTx, id: Uuid) -> Result<Option<Owner>> {
@@ -1478,11 +1482,19 @@ impl Service {
 				}
 				Ok(created)
 			}
-			Err(error) => {
-				// The resource holds no tokens yet.
-				self.delete_resource(&row.tenant, &resource).await;
-				Err(error)
-			}
+			// The resource holds no tokens yet, but a row that was committed
+			// without an answer to us names it.
+			Err(error) => match self.repository.settled_row(owner).await {
+				Ok(Some(stored)) if stored.id == id => Ok(true),
+				Ok(_) => {
+					self.delete_resource(&row.tenant, &resource).await;
+					Err(error)
+				}
+				Err(_) => {
+					tracing::warn!("an unconfirmed Plan Connection keeps its empty resource");
+					Err(error)
+				}
+			},
 		}
 	}
 
@@ -1603,9 +1615,18 @@ impl Service {
 			)
 			.await
 		{
-			self.destroy_quietly(&mut boundary, &row.tenant, &version)
-				.await;
-			return Err(error);
+			match self.repository.settled_row(owner).await {
+				// The commit took effect and only its answer was lost.
+				Ok(Some(stored)) if stored.pinned_version.as_ref() == Some(&version) => {}
+				Ok(_) => {
+					self.destroy_quietly(&mut boundary, &row.tenant, &version)
+						.await;
+					return Err(error);
+				}
+				// The version may be pinned. A later reconnection or
+				// disconnection finds it either way.
+				Err(_) => return Err(error),
+			}
 		}
 		for version in stale {
 			self.destroy_quietly(&mut boundary, &row.tenant, &version)

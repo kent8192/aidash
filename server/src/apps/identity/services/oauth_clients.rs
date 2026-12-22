@@ -13,6 +13,7 @@ use crate::{
 };
 use aidash_application::{
 	oauth_clients::{Metadata, Put, Repository, ScopeCeiling, Service},
+	provider_credentials::{RECONCILIATION_BATCH_SIZE, Reconciliation},
 	tenant_secrets::Ownership,
 };
 use aidash_domain::identity::tenant_administration::{
@@ -397,6 +398,38 @@ impl Management {
 			.await
 			.map_err(Into::into)
 	}
+}
+/// Finishes interrupted secret changes and deletions of one page of clients.
+/// A client whose Store does not answer is tried again on the next sweep.
+pub async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	after: Option<Uuid>,
+) -> Result<Reconciliation> {
+	let repository = NativeRepository {
+		pool: store.control_pool.clone(),
+	};
+	let service = service(store);
+	let rows = repository
+		.sweep_page(outside, after, RECONCILIATION_BATCH_SIZE)
+		.await?;
+	let mut page = Reconciliation {
+		cleaned: 0,
+		failed: 0,
+		next: (rows.len() == RECONCILIATION_BATCH_SIZE)
+			.then(|| rows.last().map(|(row, _)| row.id))
+			.flatten(),
+	};
+	for (row, retiring) in rows {
+		match service.settle(outside, &row, retiring).await {
+			Ok(cleaned) => page.cleaned += usize::from(cleaned),
+			Err(error) => {
+				page.failed += 1;
+				outside.continue_after(Error::from(error))?;
+			}
+		}
+	}
+	Ok(page)
 }
 /// Called only after the person's last mapping has been removed.
 pub(crate) async fn retire_subject(f: &Federation, tenant: &str, subject: &str) -> Result<()> {

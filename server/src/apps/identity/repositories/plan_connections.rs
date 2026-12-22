@@ -1066,6 +1066,21 @@ impl Repository for NativeRepository {
 		self.read_snapshot_scoped(Some(outside), owner).await
 	}
 
+	async fn settled_row(&self, owner: &Owner) -> Result<Option<PlanConnection>> {
+		let scope = validate_owner(owner)?;
+		run_scoped(&self.pool, None, &scope, async |tx| {
+			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
+			held(
+				tx.as_mut(),
+				&owner.tenant,
+				&owner.subject,
+				Provider::Chatgpt,
+			)
+			.await
+		})
+		.await
+	}
+
 	async fn owner_of(&self, id: Uuid) -> Result<Option<Owner>> {
 		self.owner_of_scoped(None, id).await
 	}

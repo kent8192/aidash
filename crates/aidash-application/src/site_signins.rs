@@ -143,24 +143,19 @@ impl Service {
 				scope.confirm().await?;
 			}
 			// The Store's contents go first, so no value outlives its row.
-			self.destroy_contents(&row).await?;
+			self.destroy_contents(&row.tenant, &row.secret_resource)
+				.await?;
 			scope.remove(row.id).await?;
 			deleted += 1;
 		}
 		scope.commit().await?;
 		Ok(Deletion { deleted })
 	}
-	async fn destroy_contents(&self, row: &SiteSignin) -> Result<()> {
-		for version in self
-			.store
-			.versions(&row.tenant, &row.secret_resource)
-			.await?
-		{
-			self.store.destroy(&row.tenant, &version).await?;
+	async fn destroy_contents(&self, tenant: &str, resource: &str) -> Result<()> {
+		for version in self.store.versions(tenant, resource).await? {
+			self.store.destroy(tenant, &version).await?;
 		}
-		self.store
-			.delete_emptied(&row.tenant, &row.secret_resource)
-			.await
+		self.store.delete_emptied(tenant, resource).await
 	}
 	/// The stored slice of one site. A value that cannot be read or parsed is
 	/// treated as absent: a load then signs the person in to fewer sites, and
@@ -179,20 +174,24 @@ impl Service {
 			.inspect_err(|_| tracing::warn!("a Saved Site Sign-in cannot be parsed"))
 			.ok()
 	}
-	/// After a save committed its new pins: destroys the other versions of the resources it
-	/// wrote. A destroyed version cannot be restored, so this runs only once the pins are
-	/// committed, under the person's lock again, and keeps the pin the store holds now (a later
-	/// save may have moved it) — never one this save merely remembers. A failure leaves stale
-	/// versions for the next save.
+	/// After a save ended, also when it failed or its commit was not answered: destroys what the
+	/// resources it wrote hold beside their pins. A destroyed version cannot be restored, so this
+	/// runs under the person's lock again and keeps the pin the store holds now (a later save may
+	/// have moved it) — never one this save merely remembers. A failure leaves stale versions for
+	/// the next save.
 	async fn drop_unpinned_versions(&self, tenant: &str, person: &str, moved: Vec<String>) {
 		let result = async {
 			let mut scope = self.repository.begin(tenant, person).await?;
 			let rows = scope.list().await?;
 			for resource in &moved {
-				// A row deleted meanwhile destroyed its whole resource already.
-				if let Some(row) = rows.iter().find(|row| &row.secret_resource == resource) {
-					self.drop_old_versions(tenant, resource, &row.pinned_version)
-						.await;
+				match rows.iter().find(|row| &row.secret_resource == resource) {
+					Some(row) => {
+						self.drop_old_versions(tenant, resource, &row.pinned_version)
+							.await;
+					}
+					// The save that made the resource was refused, or the row was
+					// deleted meanwhile.
+					None => self.destroy_contents(tenant, resource).await?,
 				}
 			}
 			scope.commit().await
@@ -312,43 +311,48 @@ impl SiteSignins for Service {
 			));
 		}
 		for row in removals {
-			self.destroy_contents(row).await?;
+			self.destroy_contents(&row.tenant, &row.secret_resource)
+				.await?;
 			scope.remove(row.id).await?;
 		}
 		let mut moved = Vec::new();
-		for (domain, row, encoded) in writes {
-			let id = row.map_or_else(Uuid::now_v7, |row| row.id);
-			let resource = match row {
-				Some(row) => row.secret_resource.clone(),
-				None => {
+		// The scope ends with this block, so the cleanup below can lock again.
+		let saved = async {
+			for (domain, row, encoded) in writes {
+				let id = row.map_or_else(Uuid::now_v7, |row| row.id);
+				let resource = match row {
+					Some(row) => row.secret_resource.clone(),
+					None => self.store.site_signin_resource(id),
+				};
+				moved.push(resource.clone());
+				if row.is_none() {
 					self.store.create_site_signin(tenant, id).await?;
-					self.store.site_signin_resource(id)
 				}
-			};
-			let size = encoded.len() as i64;
-			let pinned = self
-				.store
-				.add_version(tenant, &resource, &SecretString::from(encoded))
-				.await?;
-			scope
-				.upsert(&SiteSignin {
-					id,
-					tenant: tenant.into(),
-					subject: person.into(),
-					domain,
-					secret_resource: resource.clone(),
-					pinned_version: pinned,
-					size_bytes: size,
-					saved_at: Utc::now(),
-				})
-				.await?;
-			moved.push(resource);
+				let size = encoded.len() as i64;
+				let pinned = self
+					.store
+					.add_version(tenant, &resource, &SecretString::from(encoded))
+					.await?;
+				scope
+					.upsert(&SiteSignin {
+						id,
+						tenant: tenant.into(),
+						subject: person.into(),
+						domain,
+						secret_resource: resource,
+						pinned_version: pinned,
+						size_bytes: size,
+						saved_at: Utc::now(),
+					})
+					.await?;
+			}
+			scope.commit().await
 		}
-		scope.commit().await?;
+		.await;
 		if !moved.is_empty() {
 			self.drop_unpinned_versions(tenant, person, moved).await;
 		}
-		Ok(())
+		saved
 	}
 }
 

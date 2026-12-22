@@ -575,11 +575,13 @@ impl RuntimeTasks {
 			let connections = event_streams
 				.as_ref()
 				.and(federation.store.oauth_connections.clone());
+			let store = federation.store.clone();
 			tasks.spawn_service(
 				"provider credential reconciliation",
 				runtime_task(async move {
 					let mut cursor = None;
 					let mut connection_cursor = None;
+					let mut client_cursor = None;
 					loop {
 						if *stopping.borrow() {
 							return Ok(());
@@ -606,6 +608,30 @@ impl RuntimeTasks {
 							.await;
 						if !matches!(swept, Ok(Ok(0))) {
 							tracing::warn!("the names of deleted secrets were not all swept");
+						}
+						let clients = store.clone();
+						match crate::database::provider_io::try_isolated_root(move |outside| {
+							Box::pin(async move {
+								crate::apps::identity::services::oauth_clients::sweep(
+									outside,
+									&clients,
+									client_cursor,
+								)
+								.await
+							})
+						})
+						.await
+						{
+							Ok(Ok(page)) => {
+								client_cursor = page.next;
+								if page.failed != 0 {
+									tracing::warn!(
+										failed = page.failed,
+										"OAuth Client secret cleanup is pending"
+									);
+								}
+							}
+							_ => tracing::warn!("OAuth Client cleanup inventory unavailable"),
 						}
 						if let Some(connections) = &connections {
 							match connections.prune_page(connection_cursor).await {

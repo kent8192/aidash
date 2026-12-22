@@ -81,6 +81,41 @@ impl NativeRepository {
 			.map_err(Into::into)
 	}
 
+	/// One page of every Tenant's clients in ID order, each with whether it is
+	/// being deleted.
+	pub(crate) async fn sweep_page(
+		&self,
+		outside: &mut OutsideTx,
+		after: Option<uuid::Uuid>,
+		limit: usize,
+	) -> crate::Result<Vec<(OAuthClient, bool)>> {
+		let scope = aidash_application::tenancy::TenancyScope::Deployment(
+			aidash_application::tenancy::DeploymentScopeReason::CredentialReconcile,
+		);
+		let rows = self
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				let mut query = ClientRecord::objects().all().order_by(&["id"]).limit(limit);
+				if let Some(id) = after {
+					query = query.filter(ClientRecord::field_id().gt(id));
+				}
+				query
+					.all_with_executor(tx.as_mut())
+					.await
+					.map_err(|error| crate::Error::from(error.into()))
+			})
+			.await?;
+		rows.into_iter()
+			.map(|row| {
+				let retiring = row.retiring;
+				Ok((
+					serde_json::from_value(serde_json::to_value(row)?)?,
+					retiring,
+				))
+			})
+			.collect()
+	}
+
 	pub(crate) async fn read_ceiling(
 		&self,
 		tenant: &str,

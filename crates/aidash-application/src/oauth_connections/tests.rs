@@ -16,10 +16,17 @@ struct Data {
 struct Repo {
 	rows: Arc<Mutex<Data>>,
 	clients: StdMutex<Vec<DynamicClient>>,
+	/// The next registrations fail: applied without an answer, or refused.
+	failing_registrations: StdMutex<Vec<Registration>>,
 	answers: StdMutex<Vec<(String, String)>>,
 	fail_commit: Arc<AtomicBool>,
 	/// The caller's authority ended before the commit.
 	refuse_commit: Arc<AtomicBool>,
+}
+#[derive(Clone, Copy)]
+enum Registration {
+	Unanswered,
+	Refused,
 }
 struct Lease {
 	guard: OwnedMutexGuard<Data>,
@@ -136,8 +143,22 @@ impl Repository for Repo {
 			.cloned())
 	}
 	async fn cache_client(&self, c: &DynamicClient) -> Result<DynamicClient> {
-		self.clients.lock().unwrap().push(c.clone());
-		Ok(c.clone())
+		let failing = self.failing_registrations.lock().unwrap().pop();
+		if matches!(failing, Some(Registration::Refused)) {
+			return Err(Error::Forbidden);
+		}
+		let mut clients = self.clients.lock().unwrap();
+		let stored = clients.iter().find(|row| {
+			row.tenant == c.tenant && row.issuer == c.issuer && row.redirect_uri == c.redirect_uri
+		});
+		let winner = stored.unwrap_or(c).clone();
+		if stored.is_none() {
+			clients.push(c.clone());
+		}
+		match failing {
+			Some(_) => Err(unavailable()),
+			None => Ok(winner),
+		}
 	}
 	async fn dynamic_clients(&self, tenant: &str) -> Result<Vec<DynamicClient>> {
 		Ok(self
@@ -706,6 +727,42 @@ async fn oauth_connections_scope_ceiling_cache_pkce_and_stale_callback() {
 	assert_eq!(f.oauth.exchanged.load(Ordering::SeqCst), 0);
 	f.service.retire_tenant(TENANT).await.unwrap();
 	assert!(f.secrets.0.lock().unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[case::unanswered(&[Registration::Unanswered], true)]
+#[case::refused(&[Registration::Refused, Registration::Refused], false)]
+#[tokio::test]
+async fn oauth_connections_a_failed_registration_keeps_only_a_stored_client_secret(
+	#[case] failing: &[Registration],
+	#[case] stored: bool,
+) {
+	let f = Fixture::new();
+	*f.repo.failing_registrations.lock().unwrap() = failing.to_vec();
+	let begun = f
+		.service
+		.begin(
+			&f.owner,
+			"https://mcp.example/mcp/",
+			&["read".into()],
+			None,
+			&mut Lookup,
+			&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
+			"/settings",
+		)
+		.await;
+	assert_eq!(begun.is_ok(), stored);
+	let clients = f.repo.clients.lock().unwrap().clone();
+	assert_eq!(clients.len(), usize::from(stored));
+	let secrets = f.secrets.0.lock().unwrap();
+	assert_eq!(secrets.len(), clients.len());
+	for client in clients {
+		assert!(
+			secrets[&client.secret_resource]
+				.1
+				.contains_key(&client.pinned_version)
+		);
+	}
 }
 
 #[tokio::test]

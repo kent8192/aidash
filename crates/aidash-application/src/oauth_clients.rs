@@ -599,6 +599,61 @@ impl Service {
 			})
 			.await
 	}
+	/// Finishes what a change or a retirement of `row` left when it stopped: a
+	/// version it wrote and did not pin, or a secret it was deleting. `row` was
+	/// read without a reservation, so the client is reserved before anything is
+	/// removed, and one that is in use is left to its change. Returns whether
+	/// something was cleaned.
+	pub async fn settle(
+		&self,
+		outside: &mut OutsideTx,
+		row: &OAuthClient,
+		retiring: bool,
+	) -> Result<bool> {
+		if !retiring {
+			let (Some(resource), Some(store)) = (&row.secret_resource, &self.store) else {
+				return Ok(false);
+			};
+			let versions = outside
+				.exclusive(async || store.versions(&row.tenant, resource).await)
+				.await?;
+			if versions
+				.iter()
+				.all(|version| Some(version) == row.pinned_version.as_ref())
+			{
+				return Ok(false);
+			}
+		}
+		let (id, change) = (row.id, Uuid::now_v7());
+		let current = self
+			.with_tenant_scope(outside, &row.tenant, move |tx| {
+				Box::pin(async move {
+					let row = tx.clients().await?.into_iter().find(|row| row.id == id);
+					Ok(match row {
+						Some(row)
+							if tx.begin_change(id, change, retiring).await?
+								== ChangeStart::Started =>
+						{
+							Some(row)
+						}
+						_ => None,
+					})
+				})
+			})
+			.await?;
+		let Some(current) = current else {
+			return Ok(false);
+		};
+		if retiring {
+			self.remove(outside, &current, change).await?;
+			return Ok(true);
+		}
+		let cleaned = self.cleanup_unpinned(outside, &current, change).await;
+		if outside.is_usable() {
+			self.release(outside, &current, change).await;
+		}
+		cleaned.map(|()| true)
+	}
 	pub async fn retire_subject(
 		&self,
 		outside: &mut OutsideTx,

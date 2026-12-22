@@ -9,8 +9,15 @@ struct Memory {
 	values: Arc<Mutex<BTreeMap<String, BTreeMap<u32, String>>>>,
 	/// The caller's authority ended before the deletion.
 	refused: Arc<std::sync::atomic::AtomicBool>,
+	/// The next commit fails: rolled back, or applied without an answer.
+	failing: Arc<Mutex<Option<Failing>>>,
 }
-struct Rows(Memory, String, String);
+#[derive(Clone, Copy)]
+enum Failing {
+	RolledBack,
+	Unanswered,
+}
+struct Rows(Memory, String, String, Vec<SiteSignin>);
 #[async_trait]
 impl Scope for Rows {
 	async fn list(&mut self) -> Result<Vec<SiteSignin>> {
@@ -41,13 +48,24 @@ impl Scope for Rows {
 		Ok(())
 	}
 	async fn commit(self: Box<Self>) -> Result<()> {
-		Ok(())
+		match self.0.failing.lock().unwrap().take() {
+			None => return Ok(()),
+			Some(Failing::RolledBack) => *self.0.rows.lock().unwrap() = self.3.clone(),
+			Some(Failing::Unanswered) => {}
+		}
+		Err(Error::Internal("connection lost".into()))
 	}
 }
 #[async_trait]
 impl Repository for Memory {
 	async fn begin(&self, tenant: &str, subject: &str) -> Result<Box<dyn Scope>> {
-		Ok(Box::new(Rows(self.clone(), tenant.into(), subject.into())))
+		let rows = self.rows.lock().unwrap().clone();
+		Ok(Box::new(Rows(
+			self.clone(),
+			tenant.into(),
+			subject.into(),
+			rows,
+		)))
 	}
 	async fn subjects(&self, tenant: &str) -> Result<Vec<String>> {
 		let mut subjects: Vec<_> = self
@@ -170,6 +188,34 @@ async fn nothing_is_loaded_for_a_person_without_sign_ins() {
 	let loaded = service.load("t", "alice").await.unwrap();
 	// Assert
 	assert!(loaded.is_none());
+}
+
+#[rstest::rstest]
+#[case::rolled_back(Failing::RolledBack, "old")]
+#[case::unanswered(Failing::Unanswered, "new")]
+#[tokio::test]
+async fn a_failed_save_leaves_only_the_values_that_are_pinned(
+	#[case] failing: Failing,
+	#[case] kept: &str,
+) {
+	// Arrange
+	let (service, memory) = service();
+	let old = state(vec![cookie("a", "example.com", "old")]);
+	service.save("t", "alice", None, &old).await.unwrap();
+	let new = state(vec![
+		cookie("a", "example.com", "new"),
+		cookie("b", "other.org", "new"),
+	]);
+	*memory.failing.lock().unwrap() = Some(failing);
+	// Act
+	assert!(service.save("t", "alice", None, &new).await.is_err());
+	// Assert
+	let rows = memory.rows.lock().unwrap().len();
+	let values = memory.values.lock().unwrap().clone();
+	assert_eq!(values.len(), rows, "a resource without a row is gone");
+	assert!(values.values().all(|versions| versions.len() == 1));
+	let loaded = service.load("t", "alice").await.unwrap().unwrap();
+	assert!(names(&loaded).contains(&format!("a={kept}")));
 }
 
 #[tokio::test]

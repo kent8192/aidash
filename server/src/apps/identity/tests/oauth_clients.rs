@@ -187,6 +187,80 @@ async fn a_write_that_arrives_after_a_deletion_is_swept(#[future] endpoint: Endp
 	}
 }
 
+#[rstest]
+#[timeout(Duration::from_secs(600))]
+#[tokio::test]
+async fn an_interrupted_secret_change_is_finished_by_the_sweep(
+	#[future] endpoint: EndpointFixture,
+) {
+	let mut f = endpoint.await;
+	tenant_root(&f.runtime, "alpha").await;
+	let store = personal_credentials::configure(&mut f.runtime).await;
+	let service = personal_credentials::clients(&f.runtime);
+	let mut clients = Vec::new();
+	for subject in ["alice", "bob"] {
+		let row = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				let row = service
+					.put(
+						outside,
+						"alpha",
+						subject,
+						None,
+						input(Ownership::Me, Some("pinned-canary")),
+					)
+					.await?;
+				service.get(outside, "alpha", subject, row.id).await
+			},
+		))
+		.await
+		.unwrap();
+		clients.push(row);
+	}
+	let resource = |row: usize| clients[row].secret_resource.clone().unwrap();
+	// Alice's change stopped between its write and its pin; Bob's deletion
+	// stopped before it reached the Store.
+	store
+		.add_version("alpha", &resource(0), &"unpinned-canary".into())
+		.await
+		.unwrap();
+	sqlx::query("UPDATE oauth_clients SET retiring = true, pinned_version = NULL WHERE id = $1")
+		.bind(clients[1].id)
+		.execute(f.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	let page =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::apps::identity::services::oauth_clients::sweep(
+				outside,
+				&f.runtime.store,
+				None,
+			)
+			.await
+		}))
+		.await
+		.unwrap();
+
+	assert_eq!((page.cleaned, page.failed, page.next), (2, 0, None));
+	assert_eq!(
+		store.versions("alpha", &resource(0)).await.unwrap(),
+		[clients[0].pinned_version.clone().unwrap()]
+	);
+	assert!(
+		store
+			.versions("alpha", &resource(1))
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM oauth_clients")
+		.fetch_all(f.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(left, [clients[0].id]);
+}
+
 fn input(owner: Ownership, secret: Option<&str>) -> Put {
 	Put {
 		provider: None,

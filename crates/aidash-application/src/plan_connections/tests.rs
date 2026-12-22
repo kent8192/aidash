@@ -32,6 +32,9 @@ struct Data {
 	failing_commits: usize,
 	/// Commits that succeed before `failing_commits` take effect.
 	passing_commits: usize,
+	/// Commits that apply and then fail, as a connection lost before the
+	/// answer would.
+	unanswered_commits: usize,
 	/// What another worker commits right after the next snapshot is read.
 	after_snapshot: Option<fn(&mut PlanConnection)>,
 }
@@ -116,6 +119,13 @@ impl Data {
 			Ok(())
 		}
 	}
+	fn answer_commit(&mut self) -> Result<()> {
+		if self.unanswered_commits == 0 {
+			return Ok(());
+		}
+		self.unanswered_commits -= 1;
+		Err(Error::Internal("connection lost".into()))
+	}
 	fn expire_claims(&mut self) {
 		let past = Utc::now() - Duration::seconds(1);
 		for state in self.claims.values_mut() {
@@ -161,6 +171,9 @@ impl Repository for Repo {
 			claim,
 			db_now: Utc::now(),
 		})
+	}
+	async fn settled_row(&self, owner: &Owner) -> Result<Option<PlanConnection>> {
+		Ok(self.0.lock().await.owned(owner, Provider::Chatgpt))
 	}
 	async fn owner_of(&self, id: Uuid) -> Result<Option<Owner>> {
 		Ok(self.0.lock().await.rows.get(&id).map(|row| Owner {
@@ -209,6 +222,7 @@ impl Repository for Repo {
 		data.check_commit()?;
 		assert!(data.rows.insert(value.id, value.clone()).is_none());
 		data.events.push(event.into());
+		data.answer_commit()?;
 		Ok(true)
 	}
 	async fn save_reconnected(
@@ -266,7 +280,7 @@ impl Repository for Repo {
 			},
 		);
 		data.events.push(event.into());
-		Ok(())
+		data.answer_commit()
 	}
 	async fn save_state(
 		&self,
@@ -1997,6 +2011,22 @@ async fn reconnecting_another_chatgpt_account_is_refused() {
 		fixture.authorization.calls.lock().unwrap().revoked,
 		vec!["refresh-1"]
 	);
+}
+
+/// The registration and the grant are committed although neither commit is
+/// answered: the pinned version must not be destroyed as a refused one.
+#[tokio::test]
+async fn an_unanswered_commit_keeps_the_version_it_pinned() {
+	let fixture = fixture(1, FakeAuthorization::default());
+	fixture.repo.0.lock().await.unanswered_commits = 2;
+	assert_eq!(
+		connect(&fixture, None, Some("oaiapp_1")).await.unwrap(),
+		Outcome::Connected
+	);
+	let row = only_row(&fixture).await;
+	assert_eq!(row.state, State::Active);
+	assert_eq!(fixture.store.plaintexts().len(), 1);
+	fixture.service.bearer(row.pin()).await.unwrap();
 }
 
 /// A failed replacement Store write is gracefully revoked and discarded.

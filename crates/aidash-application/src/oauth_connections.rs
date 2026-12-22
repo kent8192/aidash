@@ -538,7 +538,8 @@ impl Service {
 				let payload = seal(
 					&serde_json::json!({"client_secret":issued.client_secret.as_ref().map(ExposeSecret::expose_secret)}),
 				)?;
-				self.store
+				let written = self
+					.store
 					.add_client_version(
 						&owner.tenant,
 						&resource,
@@ -550,7 +551,12 @@ impl Service {
 						},
 						&payload,
 					)
-					.await?
+					.await;
+				if written.is_err() {
+					// No row names this resource yet.
+					let _ = self.store.delete(&owner.tenant, &resource).await;
+				}
+				written?
 			} else {
 				String::new()
 			};
@@ -563,11 +569,28 @@ impl Service {
 				secret_resource: resource.clone(),
 				pinned_version: pin,
 			};
-			let winner = match self.repository.cache_client(&candidate).await {
+			let cached = match self.repository.cache_client(&candidate).await {
+				Ok(winner) => Ok(winner),
+				// The commit may have taken effect without an answer. Asked
+				// again, the cache returns the row that was stored.
+				Err(_) => self.repository.cache_client(&candidate).await,
+			};
+			let winner = match cached {
 				Ok(winner) => winner,
-				Err(e) => {
-					let _ = self.store.delete(&owner.tenant, &resource).await;
-					return Err(e);
+				Err(error) => {
+					let stored = self
+						.repository
+						.dynamic_client(&owner.tenant, &server.issuer, redirect_uri.as_str())
+						.await;
+					match stored {
+						Ok(stored) if stored.as_ref().is_none_or(|row| row.id != id) => {
+							let _ = self.store.delete(&owner.tenant, &resource).await;
+						}
+						_ => tracing::warn!(
+							"an unconfirmed OAuth registration keeps its client secret"
+						),
+					}
+					return Err(error);
 				}
 			};
 			if winner.id != id {
