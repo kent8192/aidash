@@ -325,6 +325,10 @@ pub async fn register_definition(
 	system::reject_owner_definition(entry)?;
 	validation::check_registration_pins(entry)?;
 	reject_external_service_bindings(entry)?;
+	if entry.kind == "model" {
+		// A refused model reads nothing, not even for its defaults.
+		validation.validate_in(entry, true)?;
+	}
 	let mut entry = entry.clone();
 	selectors::pin(scope, &mut entry, node).await?;
 	apply_definition_defaults(scope, &mut entry).await;
@@ -341,7 +345,7 @@ pub async fn register_definition(
 	scope.insert_definition(&entry).await
 }
 
-/// The cache and projection settings a new definition gets when it names none.
+/// The wire, cache and projection settings a new definition gets when it names none.
 /// The values are written into the definition, so its bytes, digest and every
 /// Binding snapshot pin them. Stored definitions are never rewritten (ADR 0093):
 /// when this id and version are already registered, a field the stored
@@ -352,6 +356,8 @@ pub async fn register_definition(
 ///
 /// - A model on an allowlisted OpenRouter route declares `explicit` caching
 ///   (ADR 0115).
+/// - An OpenRouter Provider Credential model declares the wire API its family
+///   was found at parity on, `responses` or `chat` (ADR 0251).
 /// - Agents use Native and default to the current structured Harness Contract.
 /// - On models that accept cache breakpoints, Agents default to explicit caching.
 pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entry) {
@@ -360,13 +366,15 @@ pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: 
 	}
 	// Reads nothing for a model this does not apply to; a config this cannot
 	// read is reported by validation.
-	if entry.kind == "model"
-		&& (entry.config.get("cache_mode").is_some()
-			|| !serde_json::from_value::<aidash_domain::model::ModelConfig>(entry.config.clone())
-				.is_ok_and(|config| config.explicit_cache_by_default()))
-	{
-		return;
-	}
+	let model_defaults = if entry.kind == "model" {
+		let defaults = model_defaults(&entry.config);
+		if defaults.is_empty() {
+			return;
+		}
+		defaults
+	} else {
+		vec![]
+	};
 	let stored = if entry.id.is_empty() {
 		None
 	} else {
@@ -383,8 +391,10 @@ pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: 
 			.is_some_and(|stored| stored.config.get(field).is_none())
 	};
 	if entry.kind == "model" {
-		if !stored_omits("cache_mode") {
-			entry.config["cache_mode"] = json!("explicit");
+		for (field, value) in model_defaults {
+			if !stored_omits(field) {
+				entry.config[field] = value;
+			}
 		}
 		return;
 	}
@@ -423,6 +433,25 @@ pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: 
 	{
 		entry.config["prompt_cache"] = json!("explicit");
 	}
+}
+
+/// The defaults for the fields a model definition leaves out.
+fn model_defaults(config: &Value) -> Vec<(&'static str, Value)> {
+	let Ok(model) = serde_json::from_value::<aidash_domain::model::ModelConfig>(config.clone())
+	else {
+		return vec![];
+	};
+	[
+		(
+			"cache_mode",
+			model.explicit_cache_by_default().then(|| json!("explicit")),
+		),
+		("wire_api", model.default_wire_api().map(|api| json!(api))),
+	]
+	.into_iter()
+	.filter(|(field, _)| config.get(field).is_none())
+	.filter_map(|(field, value)| Some((field, value?)))
+	.collect()
 }
 
 #[cfg(test)]
