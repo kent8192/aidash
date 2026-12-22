@@ -89,6 +89,8 @@ spec:
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" "aidash_egress") | quote }} }
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ $.Values.deployment.id | quote }} }
             - { name: AIDASH_SECRET_ATTACHER_HOST, value: {{ printf "%s-backend" $.Release.Name | quote }} }
+            # Script tools reach the App API through the gateway (#1657).
+            - { name: AIDASH_APP_API_URL, value: {{ printf "http://%s-backend:8080/" $.Release.Name | quote }} }
             - { name: AIDASH_EGRESS_IP_GROUP, value: {{ $group | quote }} }
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/capability-profile/profile.json }
             {{- include "aidash.telemetryEnv" (dict "root" $ "service" "aidash-egress" "metricExportIntervalMs" $.Values.telemetry.metricExportIntervalMs) | nindent 12 }}
