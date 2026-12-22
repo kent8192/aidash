@@ -90,9 +90,10 @@ pub struct OutsideIo<'a> {
 }
 
 impl<'a> OutsideIo<'a> {
-	fn lend(outside: &'a mut OutsideTx, operation: &'static str) -> Self {
+	fn lend(outside: &'a mut OutsideTx, operation: &'static str) -> Result<Self> {
+		outside.require_disposed(operation)?;
 		outside.assert_current_task(operation);
-		Self { _loan: PhantomData }
+		Ok(Self { _loan: PhantomData })
 	}
 }
 

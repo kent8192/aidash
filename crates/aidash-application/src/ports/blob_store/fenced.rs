@@ -183,7 +183,7 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 		generation: Option<StorageGeneration>,
 		input: BlobReader,
 	) -> Result<PutResult> {
-		let io = OutsideIo::lend(outside, "BlobStore::put_generation");
+		let io = OutsideIo::lend(outside, "BlobStore::put_generation")?;
 		self.put_if_absent_at(io, tenant, digest, size, generation, input)
 			.await
 	}
@@ -197,7 +197,7 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 		range: Option<Range<u64>>,
 		sink: &mut (dyn AsyncWrite + Send + Unpin),
 	) -> Result<Option<u64>> {
-		let io = OutsideIo::lend(outside, "BlobStore::read_generation");
+		let io = OutsideIo::lend(outside, "BlobStore::read_generation")?;
 		let Some(mut reader) = self.get_at(io, tenant, digest, generation, range).await? else {
 			return Ok(None);
 		};
@@ -216,7 +216,7 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 		generation: Option<StorageGeneration>,
 		size: u64,
 	) -> Result<bool> {
-		let io = OutsideIo::lend(outside, "BlobStore::verify_generation");
+		let io = OutsideIo::lend(outside, "BlobStore::verify_generation")?;
 		verify_at(self, io, tenant, digest, generation, size).await
 	}
 
@@ -227,7 +227,7 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 		digest: Digest,
 		generation: Option<StorageGeneration>,
 	) -> Result<bool> {
-		let io = OutsideIo::lend(outside, "BlobStore::exists_generation");
+		let io = OutsideIo::lend(outside, "BlobStore::exists_generation")?;
 		self.exists_at(io, tenant, digest, generation).await
 	}
 
@@ -238,7 +238,7 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 		digest: Digest,
 		generation: Option<StorageGeneration>,
 	) -> Result<()> {
-		let io = OutsideIo::lend(outside, "BlobStore::delete_generation");
+		let io = OutsideIo::lend(outside, "BlobStore::delete_generation")?;
 		self.delete_at(io, tenant, digest, generation).await
 	}
 
@@ -248,7 +248,7 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 		tenant: &str,
 		input: BlobReader,
 	) -> Result<StagedBlob> {
-		let io = OutsideIo::lend(outside, "BlobStore::stage_stream");
+		let io = OutsideIo::lend(outside, "BlobStore::stage_stream")?;
 		self.stage_stream_at(io, tenant, input).await
 	}
 
@@ -258,12 +258,12 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 		staged: StagedBlob,
 		generation: StorageGeneration,
 	) -> Result<PutResult> {
-		let io = OutsideIo::lend(outside, "BlobStore::publish_staged");
+		let io = OutsideIo::lend(outside, "BlobStore::publish_staged")?;
 		self.publish_staged_at(io, staged, generation).await
 	}
 
 	async fn abort_staged(&self, outside: &mut OutsideTx, staged: StagedBlob) -> Result<()> {
-		let io = OutsideIo::lend(outside, "BlobStore::abort_staged");
+		let io = OutsideIo::lend(outside, "BlobStore::abort_staged")?;
 		self.abort_staged_at(io, staged).await
 	}
 }
@@ -327,6 +327,7 @@ pub async fn upload_missing(
 	source: Arc<dyn BlobSource>,
 	concurrency: NonZeroUsize,
 ) -> Result<Vec<UploadOutcome>> {
+	outside.require_disposed("upload_missing")?;
 	let mut outcomes = Vec::with_capacity(plan.len());
 	if concurrency.get() == 1 {
 		for planned in plan {

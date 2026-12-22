@@ -305,6 +305,17 @@ pub(super) fn unconfirmed_rollback_with(
 		.into()
 }
 
+/// An operation refused on a root whose earlier transaction was not proven
+/// closed. Nothing was opened, and a fresh root may retry it.
+pub(super) fn refused_after_unconfirmed(
+	refusal: aidash_application::outside_tx::UnconfirmedDisposal,
+) -> reinhardt::core::exception::Error {
+	DatabaseError::new(DatabaseErrorKind::Connection, refusal.to_string())
+		.with_code(UNCONFIRMED_ROLLBACK_CODE)
+		.with_source(refusal)
+		.into()
+}
+
 async fn timed<T>(
 	deadline: impl Into<Option<Duration>>,
 	work: impl Future<Output = T>,

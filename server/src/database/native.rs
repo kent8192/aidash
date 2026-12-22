@@ -377,7 +377,11 @@ impl Pool {
 		outside: &'a mut OutsideTx,
 		scope: &'a TenancyScope,
 	) -> InScope<'a> {
-		outside.assert_current_task("Pool::in_scope_with");
+		// A root with an unconfirmed disposal is refused when the statement
+		// runs, where there is a result to carry the refusal.
+		if outside.require_disposed("Pool::in_scope_with").is_ok() {
+			outside.assert_current_task("Pool::in_scope_with");
+		}
 		InScope {
 			pool: self,
 			scope,
@@ -746,6 +750,9 @@ async fn with_disposal_fence<T>(
 	operation: &'static str,
 	work: impl AsyncFnOnce() -> (Result<T>, bool),
 ) -> Result<T> {
+	outside
+		.require_disposed(operation)
+		.map_err(super::limits::refused_after_unconfirmed)?;
 	let fence = outside.disposal_fence(operation);
 	let slot = Arc::new(std::sync::Mutex::new(Some(fence)));
 	let remaining = slot.clone();
