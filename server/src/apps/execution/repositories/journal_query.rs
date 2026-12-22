@@ -202,7 +202,6 @@ impl JournalSessions for Admission<'_> {
 		self.record.data["file_id"] = Value::Null;
 		self.record.data["pending"] = json!(false);
 		self.record.data["receipt_pending"] = json!(false);
-		self.record.data["fresh"] = json!(true);
 		self.record.data["discarded_call_result"] = Value::Null;
 		self.record.state = "ready".into();
 		Ok(())
@@ -329,19 +328,6 @@ pub(crate) async fn execute(
 	}
 	if scope.record.data["profile"] != "journal_eval" {
 		scope.record.data["fingerprint"] = json!("legacy_session");
-	} else if scope.record.data["key"] != key
-		&& scope.record.data["pending"] != true
-		&& scope.record.data["fresh"] != true
-		&& scope.record.state == "ready"
-		&& let Some(session) = scope.record.data["session_id"].as_str()
-		&& !scope.record.data["operation_id"].is_null()
-	{
-		let live = transport
-			.request("GET", &format!("{}/{session}", isolated::SESSIONS), None)
-			.await?;
-		if live["live"] != true {
-			scope.record.data["fingerprint"] = json!("interpreter_lost_or_idle");
-		}
 	}
 	let opened = journal_query::open_session(&mut scope, &authority).await?;
 	let session = match opened {
@@ -487,7 +473,6 @@ pub(crate) async fn execute(
 		return Err(changed());
 	}
 	record.data["pending"] = json!(false);
-	record.data["fresh"] = json!(false);
 	record.data["result_digest"] = observed["result_digest"].clone();
 	record.data["receipt_pending"] = json!(true);
 	core_records::update(&mut access, &mut record).await?;

@@ -95,9 +95,9 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		} else if path.ends_with("/ack") {
 			assert_eq!(body["result_digest"], "proof");
 			json!({"acknowledged":true})
-		} else if path.starts_with("/v2/journal-eval/sessions/") {
-			json!({"live":true})
 		} else {
+			// Includes `GET /v2/journal-eval/sessions/{id}`: a query keeps no
+			// state, so the server never asks whether a session lives (#2196).
 			panic!("unexpected runner request: {path}")
 		};
 		let change = path.ends_with("/query") && change.swap(false, Ordering::SeqCst);
