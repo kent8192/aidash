@@ -236,7 +236,7 @@ impl HomeScope for Scope {
 				"human.answer",
 			)
 			.await?;
-		super::remote_commands::humans::answer(
+		let answered = super::remote_commands::humans::answer(
 			&mut **self.access.tx,
 			grant,
 			admission,
@@ -244,8 +244,17 @@ impl HomeScope for Scope {
 			response,
 			&self.access.identity.subject,
 		)
-		.await
-		.map_err(Into::into)
+		.await?;
+		if request.response.is_none() && self.is_human() {
+			crate::apps::knowledge::services::memory_edit::confirmed(
+				&self.runtime.store,
+				&mut self.access,
+				&answered,
+				Some(grant),
+			)
+			.await?;
+		}
+		Ok(answered)
 	}
 	async fn requester_grant(&mut self, task: Uuid, id: Uuid) -> Result<Option<Grant>> {
 		let result: NativeResult<Option<GrantRow>> = async {

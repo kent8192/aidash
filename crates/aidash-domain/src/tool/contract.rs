@@ -850,6 +850,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		super::preinstalled::MEMORY_AMEND => {
+			behavior.concurrency = Concurrency::MemoryEdit;
 			auth.requirements
 				.push(resource("memory.write", "memory", Agent));
 			behavior.effect = ToolEffect::Idempotent;

@@ -177,6 +177,7 @@ pub(crate) struct ConductedStart<'a> {
 	pub scratch_space_id: Option<Uuid>,
 	/// The result of a closed Thread this one corrects.
 	pub correction: Option<&'a aidash_domain::deliverable::ClosedRootCorrectionRequest>,
+	pub share_intended: bool,
 }
 
 /// Start the Conductor and persist the requester, snapshots and Task Model in
@@ -194,11 +195,15 @@ pub(crate) async fn conducted(
 		playbooks,
 		scratch_space_id,
 		correction,
+		share_intended,
 	} = start;
-	let requirements = match correction {
-		Some(request) => json!({ aidash_domain::deliverable::CLOSED_ROOT_CORRECTION: request }),
-		None => json!({}),
-	};
+	let mut requirements = json!({});
+	if let Some(request) = correction {
+		requirements[aidash_domain::deliverable::CLOSED_ROOT_CORRECTION] = json!(request);
+	}
+	if share_intended {
+		requirements[aidash_domain::memory::l0::SHARE_INTENDED_REQUIREMENT] = json!(true);
+	}
 	use aidash_application::registry::system::conductor;
 	use aidash_domain::threads::playbooks::{PlaybookUse, ThreadPlaybooks};
 	// The choice's shape is checked before anything is written: a Thread runs
@@ -623,9 +628,20 @@ async fn answer_request(
 						return Err(Error::Forbidden);
 					}
 				}
-				f.store
+				let answered = f
+					.store
 					.answer_in(access.tx.as_mut(), id, response, &identity.subject)
-					.await
+					.await?;
+				if request.response.is_none() {
+					crate::apps::knowledge::services::memory_edit::confirmed(
+						&f.store,
+						&mut access,
+						&answered,
+						None,
+					)
+					.await?;
+				}
+				Ok(answered)
 			}
 			AnswerInput::Setting(answer) => {
 				answer_setting_locked(f, identity, &mut access, &run, request, answer).await

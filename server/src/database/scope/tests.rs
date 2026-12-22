@@ -140,7 +140,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/backward/0129_internal_preinstalled_tools.sql",
 			"migrations/registry/sql/backward/0129_keyless_output.sql",
 			"migrations/registry/sql/backward/0129_queue_resume_tool.sql",
-			"migrations/registry/sql/backward/0132_conductor_decision_tools.sql",
+			"migrations/registry/sql/backward/0133_conductor_decision_tools.sql",
 			"migrations/registry/sql/forward/0054_remove_agent_cluster.sql",
 			"migrations/registry/sql/forward/0055_remove_structured_harness_contracts.sql",
 			"migrations/registry/sql/forward/0070_remove_package_index_draft_bindings.sql",

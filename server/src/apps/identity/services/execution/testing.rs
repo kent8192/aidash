@@ -63,6 +63,7 @@ pub async fn start_conducted_handoff(
 			},
 			scratch_space_id: None,
 			correction: None,
+			share_intended: false,
 		},
 	)
 	.await

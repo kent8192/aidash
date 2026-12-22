@@ -9,12 +9,12 @@ BEGIN
   WHERE kind = 'tool'
     AND metadata #>> '{config,operation}' IN ('taint_confirm', 'taint_waive', 'pilot_decide')
  ) THEN
-  RAISE EXCEPTION 'registry 0132_conductor_decision_tools cannot be reversed: definitions declare Conductor decisions'
+  RAISE EXCEPTION 'registry 0133_conductor_decision_tools cannot be reversed: definitions declare Conductor decisions'
    USING ERRCODE = '55000';
  END IF;
- original := pg_get_functiondef('public.aidash_descriptor_before_conductor_decisions_0132(jsonb)'::regprocedure);
- restored := replace(original, 'FUNCTION public.aidash_descriptor_before_conductor_decisions_0132(', 'FUNCTION public.aidash_descriptor_is_valid(');
+ original := pg_get_functiondef('public.aidash_descriptor_before_conductor_decisions_0133(jsonb)'::regprocedure);
+ restored := replace(original, 'FUNCTION public.aidash_descriptor_before_conductor_decisions_0133(', 'FUNCTION public.aidash_descriptor_is_valid(');
  IF restored = original THEN RAISE EXCEPTION 'descriptor contract backup header missing'; END IF;
  EXECUTE restored;
- DROP FUNCTION public.aidash_descriptor_before_conductor_decisions_0132(jsonb);
+ DROP FUNCTION public.aidash_descriptor_before_conductor_decisions_0133(jsonb);
 END $$;

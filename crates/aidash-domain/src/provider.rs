@@ -759,6 +759,18 @@ pub fn cache_control() -> Value {
 	json!({"type":"ephemeral"})
 }
 
+/// Whether an encoded Chat body carries a cache breakpoint. The Responses
+/// counterpart is [`responses::has_breakpoints`].
+pub fn has_breakpoints(body: &Value) -> bool {
+	body["messages"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|message| message["content"].as_array())
+		.flatten()
+		.any(|part| part.get("cache_control").is_some())
+}
+
 impl ModelRequest {
 	/// Canonical Chat payload, shared by Chat transport and accounting.
 	/// Responses accounting measures [`responses::projection_input_body`], which

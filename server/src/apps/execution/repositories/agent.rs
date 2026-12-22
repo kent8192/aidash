@@ -1536,87 +1536,102 @@ impl ExecutionEnvironment for Environment<'_> {
 		Ok(lines?)
 	}
 	async fn run_start_memory(&self, run: &Run, task: &Task) -> Result<Option<StartMemory>> {
-		// This startup recall reads the Thread's local banks. Remote Grant Runs
-		// get their Home context and memory through the federated paths.
-		if !run.is_local(self.federation.store.deployment.as_str()) {
-			return Ok(None);
-		}
-		let builtin = run
-			.context
-			.binding_snapshot
-			.as_ref()
-			.is_some_and(|snapshot| {
-				snapshot.bindings.iter().any(|binding| {
-					binding.excluded_reason.is_none()
-						&& binding.identity.id
-							== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-						&& binding.identity.version
-							== aidash_domain::registry::bindings::memory_defaults::VERSION
-				})
-			});
-		// Start recall reads banks on the Run's Home. A Run executing here for
-		// another Home has none to read, so it starts without a recall rather
-		// than failing on the shared recall's Home-only refusal (#1450).
-		if !builtin || !run.is_local(self.federation.store.deployment.as_str()) {
-			return Ok(None);
-		}
-		let mut text = format!("{}\n{}", task.title, task.description);
-		if text.len() > 8192 {
-			let mut end = 8192;
-			while !text.is_char_boundary(end) {
-				end -= 1;
-			}
-			text.truncate(end);
-		}
-		if text.trim().is_empty() {
-			return Ok(Some(StartMemory {
-				sources: vec![],
-				content: serde_json::json!({"status":"empty"}),
-			}));
-		}
-		let query = aidash_domain::memory::RecallQuery {
-			text,
-			time: None,
-			kinds: vec![],
-			max_tokens: 1024,
+		use aidash_domain::{
+			memory::l0::{task_requests_share_intended, uses_builtin_memory_l0},
+			registry::bindings::AgentBindings,
 		};
+		let Some(snapshot) = run.context.binding_snapshot.as_deref() else {
+			return Ok(None);
+		};
+		// Explicit non-built-in memory providers opt out of Built-in L0.
+		if !uses_builtin_memory_l0(snapshot) {
+			return Ok(None);
+		}
+		if let Some(agent) = snapshot
+			.definitions
+			.iter()
+			.find(|d| d.identity == snapshot.agent)
+		{
+			let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
+			if config.excludes_document_lookup(&snapshot.agent) {
+				return Ok(None);
+			}
+		}
+		let share_intended =
+			run.context.share_intended || task_requests_share_intended(&task.requirements);
+		// Remote Grant Runs fetch L0 only from their Home's authorized
+		// partitions (ADR 0126, 0217, 0218); never read the receiver's Personal.
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			let value: Value = self
+				.native_home()
+				.command(
+					"memory_start_l0",
+					serde_json::json!({
+						"run_id": run.id,
+						"share_intended": share_intended,
+					}),
+				)
+				.await?;
+			if value.is_null() {
+				return Ok(None);
+			}
+			let memory: StartMemory = serde_json::from_value(value)?;
+			return Ok(Some(memory));
+		}
 		let outcome = if let Some(authority) = self
 			.authority
 			.as_ref()
 			.and_then(|authority| authority.guard.local_authority())
 		{
 			authority
-				.memory_start_recall(&self.federation.store, run, query)
+				.memory_start_l0(&self.federation.store, run, task)
 				.await
 		} else {
-			let mut lease = crate::semantic::service::Lease::within(
+			crate::apps::knowledge::services::memory_lookup::l0::start_l0(
 				&self.federation.store,
-				&self.run_store.scope,
-			)
-			.await?;
-			let result = crate::semantic::native_memory::run_start_recall(
-				&self.federation.store,
-				&mut lease,
 				run,
-				query,
+				task,
 			)
-			.await;
-			lease.finish(result).await
+			.await
 		};
-		let outcome = outcome.map_err(aidash_application::Error::from)?;
-		let units = match outcome {
-			crate::semantic::native_memory::Outcome::Recall(
-				aidash_domain::memory::Recall::Ready { units },
-			) => units,
-			_ => Vec::new(),
+		outcome.map_err(aidash_application::Error::from)
+	}
+
+	async fn hydrate_start_l0(
+		&self,
+		run: &Run,
+		documents: &[aidash_domain::memory::l0::DeliveredDocument],
+	) -> Result<Value> {
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			return self
+				.native_home()
+				.command(
+					"memory_hydrate_l0",
+					serde_json::json!({
+						"run_id": run.id,
+						"documents": documents,
+					}),
+				)
+				.await
+				.map_err(Into::into);
+		}
+		let result = if let Some(authority) = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+		{
+			authority
+				.memory_hydrate_l0(&self.federation.store, run, documents)
+				.await
+		} else {
+			crate::apps::knowledge::services::memory_lookup::l0::hydrate_l0(
+				&self.federation.store,
+				run,
+				documents,
+			)
+			.await
 		};
-		Ok(Some(StartMemory {
-			sources: units
-				.iter()
-				.map(aidash_domain::memory::Unit::evidence)
-				.collect(),
-			content: aidash_application::memory::start_recall_content(&units),
-		}))
+		result.map_err(Into::into)
 	}
 
 	async fn hydrate_start_memory(
@@ -1638,12 +1653,25 @@ impl ExecutionEnvironment for Environment<'_> {
 				&self.run_store.scope,
 			)
 			.await?;
-			let result = crate::semantic::native_memory::run_hydrate(
-				&self.federation.store,
-				&mut lease,
-				run,
-				sources,
-			)
+			let result = async {
+				if let Some(access) = lease.access()
+					&& crate::apps::knowledge::services::memory_lookup::lookup_disabled(
+						&mut **access.tx,
+						&access.identity.tenant,
+						run.context.binding_snapshot.as_deref(),
+					)
+					.await?
+				{
+					return Ok(serde_json::json!({"status": "disabled"}));
+				}
+				crate::semantic::native_memory::run_hydrate(
+					&self.federation.store,
+					&mut lease,
+					run,
+					sources,
+				)
+				.await
+			}
 			.await;
 			lease.finish(result).await
 		};
@@ -2626,12 +2654,11 @@ impl Environment<'_> {
 				&self.run_store.scope,
 			)
 			.await?;
-			let query = aidash_application::execution::semantic_context::query_material(
-				run,
+			let query = aidash_domain::context::source::QueryMaterial::for_task(
 				task,
 				inputs,
 				aidash_domain::context::source::MAX_SOURCE_BYTES,
-			)?
+			)
 			.text;
 			let degrade = degrade_on_outage && agent.thread_degrades;
 			let semantic = crate::semantic::service::context_in(

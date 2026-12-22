@@ -89,6 +89,7 @@ impl CollaborationManagement {
 					playbooks,
 					scratch_space_id: input.scratch_space_id,
 					correction: None,
+					share_intended: input.share_intended,
 				},
 			)
 			.await;
@@ -121,6 +122,7 @@ impl CollaborationManagement {
 						target_kind: target_kind.as_str(),
 						node: input.node.as_ref(),
 						scratch_space_id: input.scratch_space_id,
+						share_intended: input.share_intended,
 					},
 				)
 				.await?
@@ -274,6 +276,7 @@ impl CollaborationManagement {
 				playbooks: interaction::StartPlaybooks::Design,
 				scratch_space_id: None,
 				correction: Some(&request),
+				share_intended: false,
 			},
 		)
 		.await

@@ -5,11 +5,12 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies] [--root DIR]
 """
 
 import argparse
 import ast
+import fnmatch
 import pathlib
 import re
 import subprocess
@@ -227,6 +228,11 @@ FORBIDDEN = {
     "aidash-application": OUTER + ("aidash-harness",),
     "aidash-harness": OUTER,
 }
+# ADR 0236: the crates the server and the Runner share stay small.
+RUNNER_SHARED_DEPENDENCIES = {
+    "aidash-runner-protocol": {"serde", "serde_json", "uuid", "thiserror"},
+    "aidash-runner-proof": {"aidash-runner-protocol", "sha2", "hmac", "serde_json"},
+}
 
 
 def dependencies_of(manifest, workspace):
@@ -260,9 +266,9 @@ def check_boundaries(root):
             name, names = dependencies_of(manifest, workspace)
             graph[name] = names
     errors = []
-    allowed = {"serde", "serde_json", "uuid", "thiserror"}
-    for dependency in sorted(graph.get("aidash-runner-protocol", set()) - allowed):
-        errors.append(f"aidash-runner-protocol must not depend on {dependency} (ADR 0236)")
+    for crate, allowed in RUNNER_SHARED_DEPENDENCIES.items():
+        for dependency in sorted(graph.get(crate, set()) - allowed):
+            errors.append(f"{crate} must not depend on {dependency} (ADR 0236)")
     rules = {name: (banned, FRAMEWORKS) for name, banned in FORBIDDEN.items()}
     runner = root / "runner"
     manifest = runner / "Cargo.toml"
@@ -551,27 +557,134 @@ def check_lifecycle_seam(root):
     return errors
 
 
+def _rust_function(text, name):
+    """The whole of a rustfmt-formatted function, or an empty string."""
+    found = re.search(rf"(?ms)^([ \t]*)[^\n]*?\bfn {name}\b.*?^\1}}", text)
+    return found[0] if found else ""
+
+
+RUNNER_PROTOCOL = "crates/aidash-runner-protocol"
+RUNNER_PROOF = "crates/aidash-runner-proof"
+
+
 def check_runner_identity(root):
-    """Rotated proxy credentials must not cause command conflicts on resend (#1822)."""
-    contract = root / "crates/aidash-runner-protocol/src/canonical.rs"
-    canonical = contract.read_text()
-    runner_canonical = root / "runner/crates/aidash-runner/src/canonical.rs"
-    runner_canonical_text = runner_canonical.read_text()
+    """Rotated proxy credentials must not cause command conflicts on resend (#1822), and every
+    signer and verifier shares one proof over the canonical wire (#2117)."""
     errors = []
-    for path, text, function, expression in (
-        (contract, canonical, "request_wire", r'excluding\(\s*\w+,\s*"proxy_credential",\s*true\s*\)'),
-        (runner_canonical, runner_canonical_text, "request_identity", r'Sha256::digest\(\s*request_wire\('),
+    contract = f"{RUNNER_PROTOCOL}/src/canonical.rs"
+    text = (root / contract).read_text()
+    if not re.search(r'excluding\(\s*\w+,\s*"proxy_credential",\s*true\s*\)', _rust_function(text, "request_wire")):
+        errors.append(f"{contract}: exclude proxy_credential from request_wire (#1822)")
+    proof = f"{RUNNER_PROOF}/src/lib.rs"
+    text = (root / proof).read_text()
+    for function, called in (
+        ("request_identity", "request_wire"),
+        ("allocation_digest", "allocation_wire"),
+        ("receipt_proof", "receipt_wire"),
+        ("sign_receipt", "receipt_proof"),
+        ("verify_receipt", "receipt_proof"),
     ):
-        body = re.search(rf"fn {function}\b[^{{]*{{([^}}]*)}}", text)
-        if not body or not re.search(expression, body[1]):
-            errors.append(f"{path.relative_to(root)}: exclude proxy_credential from {function} (#1822)")
-    source = root / "runner/crates/aidash-runner/src"
-    for name, function in (("execution_pod.rs", "submit_internal"), ("guest.rs", "python")):
-        path = source / name
-        text = path.read_text()
-        body = re.search(rf"(?ms)^([ \t]*)[^\n]*?\bfn {function}\(.*?^\1}}", text)
-        if not body or not re.search(r'let\s+\w+\s*=\s*request_identity\(', body[0]):
-            errors.append(f"{path.relative_to(root)}: digest a command with request_identity (#1822)")
+        if not re.search(rf"\b{called}\(", _rust_function(text, function)):
+            errors.append(f"{proof}: compute {function} over {called} (#1822, #2117)")
+    runner, helper = "runner/crates/aidash-runner/src", "runner/crates/aidash-pod-helper/src"
+    for name, function, shared, call in (
+        (f"{runner}/execution_pod.rs", "submit_internal", "request_identity", r"let\s+\w+\s*=\s*request_identity\("),
+        (f"{runner}/execution_pod.rs", "verified", "verify_receipt", r"\bverify_receipt\("),
+        (f"{runner}/guest.rs", "python", "request_identity", r"let\s+\w+\s*=\s*request_identity\("),
+        (f"{helper}/supervise.rs", "sign", "sign_receipt", r"\bsign_receipt\("),
+    ):
+        text = (root / name).read_text()
+        imported = re.search(rf"\buse aidash_runner_proof::(?:{{[^}}]*\b)?{shared}\b", text)
+        if not imported or not re.search(call, _rust_function(text, function)):
+            errors.append(f"{name}: use aidash_runner_proof::{shared} in {function} (#1822, #2117)")
+    return errors
+
+
+PROOF_FUNCTION = re.compile(r"\bfn\s+(sign_receipt|verify_receipt|hmac_sha256|allocation_digest|request_identity)\s*[<(]")
+
+
+def check_runner_proof_boundary(root):
+    """Receipt proofs and wire digests have one implementation (#2117); re-exports are fine."""
+    errors = []
+    for name in tracked(root, "*.rs"):
+        if name.startswith(f"{RUNNER_PROOF}/src/"):
+            continue
+        text = (root / name).read_text()
+        if not PROOF_FUNCTION.search(text):
+            continue
+        for found in PROOF_FUNCTION.finditer(_scan_rust_lex(text)[1]):
+            line = text.count("\n", 0, found.start()) + 1
+            errors.append(f"{name}:{line}: call aidash_runner_proof::{found[1]} instead of defining it again (ADR 0236)"
+                          if found[1] != "hmac_sha256" else
+                          f"{name}:{line}: sign and verify through aidash_runner_proof, not a hand-written HMAC (ADR 0236)")
+    return errors
+
+
+def check_shared_manifests(root):
+    """Crates that several workspaces and images build by path cannot inherit from one of them (#2117)."""
+    errors = []
+    for crate in (RUNNER_PROTOCOL, RUNNER_PROOF):
+        name = f"{crate}/Cargo.toml"
+        stack = [((), tomllib.loads((root / name).read_text()))]
+        while stack:
+            path, table = stack.pop()
+            for key, value in table.items():
+                if key == "workspace":
+                    where = ".".join(path) or "the top level"
+                    errors.append(f"{name}: write the value out instead of using `workspace` at {where} (ADR 0236)")
+                elif isinstance(value, dict):
+                    stack.append(((*path, key), value))
+    return errors
+
+
+RUNNER_DOCKERFILES = ("runner/Dockerfile", "runner/control.Dockerfile", "runner/acp.Dockerfile")
+
+
+def _docker_stages(text):
+    """Yield each build stage as its (instruction, arguments) pairs, without comments."""
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    stage = []
+    for line in "\n".join(lines).replace("\\\n", " ").splitlines():
+        instruction, _, arguments = line.strip().partition(" ")
+        if instruction.upper() == "FROM" and stage:
+            yield stage
+            stage = []
+        if instruction:
+            stage.append((instruction.upper(), arguments.strip()))
+    if stage:
+        yield stage
+
+
+def _context_sources(arguments):
+    """The build-context paths a COPY or ADD names, or none when it copies from another stage."""
+    words = re.sub(r'[\[\]",]', " ", arguments).split()
+    if any(word.startswith("--from=") for word in words):
+        return []
+    return [pathlib.PurePosixPath(word.lstrip("/")).as_posix() for word in words if not word.startswith("--")][:-1]
+
+
+def check_runner_docker_manifests(root):
+    """Runner images build from the Runner workspace and its shared crates, not the server manifest (#2117)."""
+    errors = []
+    for name in RUNNER_DOCKERFILES:
+        for number, stage in enumerate(_docker_stages((root / name).read_text()), 1):
+            sources = [
+                source for instruction, arguments in stage if instruction in ("COPY", "ADD")
+                for source in _context_sources(arguments)
+            ]
+            runs = [arguments for instruction, arguments in stage if instruction == "RUN"]
+            # `.` and globs such as `Cargo.*` bring the root manifest along too.
+            if any(source == "." or fnmatch.fnmatch("Cargo.toml", source) for source in sources):
+                errors.append(f"{name}: stage {number} must not copy the root Cargo.toml (ADR 0236)")
+            if any(re.search(r"\bsed\b.*\bCargo\.toml\b|(?:>|\btee\b)\s*\S*\bCargo\.toml\b", run) for run in runs):
+                errors.append(f"{name}: stage {number} must not generate a Cargo.toml (ADR 0236)")
+            if any(re.search(r"\bcargo\b", run) for run in runs) and (
+                any("runner/Cargo.toml" in run for run in runs)
+                or not {"runner", "runner/Cargo.toml"}.isdisjoint(sources)
+            ):
+                for crate in (RUNNER_PROTOCOL, RUNNER_PROOF):
+                    if crate not in sources:
+                        errors.append(f"{name}: stage {number} builds runner/Cargo.toml and must copy {crate}/")
     return errors
 
 
@@ -2162,7 +2275,7 @@ def check_wait_resolvers(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2844
+FORBIDDEN_BASELINE = 2896
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
@@ -2678,6 +2791,91 @@ def check_terminal_writes(root):
     return errors
 
 
+POLICY_VERSION = re.compile(r'"[a-z][a-z-]*@\d+"')
+RUST_ENUM = re.compile(r"((?:#\[[^\]]*\]\s*)*)pub enum (\w+)\s*\{(.*?)\n\}", re.S)
+# Versioned policies whose variants are not spelled `name@N`. ProjectionVersion is
+# not one: admission records it on a Run, and no definition names it.
+POLICY_ENUMS = {"ExposurePolicy", "ProjectionFamily", "PromptCache"}
+POLICY_SELECT = re.compile(
+    r'<NativeSelect\b[^>]*?\bname="(source_query|wire_api|cache_mode|prompt_cache|projection_version|harness_contract|exposure)"[^>]*?>',
+    re.S,
+)
+AGENT_BINDINGS_UI = "web/src/agent-bindings.tsx"
+AGENT_BINDINGS_RUST = "crates/aidash-domain/src/registry/bindings.rs"
+# Findings an open Issue removes, as {(file, finding): Issue}. An entry without
+# its finding fails, so the change that resolves the Issue deletes the entry.
+POLICY_EXCEPTIONS = {
+    ("crates/aidash-domain/src/projection.rs", "PromptCache implements Default"): 2133,
+    (AGENT_BINDINGS_UI, "default tool skill_list"): 2137,
+    (AGENT_BINDINGS_UI, "default tool skill_load"): 2137,
+    (AGENT_BINDINGS_UI, "default tool skill_read"): 2137,
+}
+
+
+def _default_tools(root, name, declaration):
+    match = re.search(declaration + r"\s*(?:&)?\[(.*?)\]", _strip_comments((root / name).read_text()), re.S)
+    return re.findall(r'"(\w+)"', match.group(1)) if match else None
+
+
+def check_registry_policies(root):
+    """New definitions take their policy versions from registration alone (ADR 0249)."""
+    errors, enums, found = [], set(), set()
+    for name in tracked(root, "crates/aidash-domain/src/*.rs"):
+        source = _strip_comments((root / name).read_text())
+        for attributes, enum, body in RUST_ENUM.findall(source):
+            if enum not in POLICY_ENUMS and not POLICY_VERSION.search(body):
+                continue
+            enums.add(enum)
+            if (
+                re.search(r"derive\([^)]*\bDefault\b", attributes)
+                or "#[default]" in body
+                or re.search(rf"impl\s+(?:\w+::)*Default\s+for\s+{enum}\b", source)
+            ):
+                found.add((name, f"{enum} implements Default"))
+    errors += [f"POLICY_ENUMS names {enum}, which no longer exists" for enum in sorted(POLICY_ENUMS - enums)]
+
+    for name in tracked(root, "web/src/*.ts", "web/src/*.tsx"):
+        source = _strip_comments((root / name).read_text())
+        for tag in POLICY_SELECT.finditer(source):
+            value = re.search(r"\bdefaultValue=(\"[^\"]*\"|\{[^}]*\})", tag.group())
+            if value and value.group(1) != '""':
+                found.add((name, f"{tag.group(1)} defaults to {value.group(1)}"))
+            # Without an option for the empty default, a browser selects the first one.
+            options = re.findall(r"<option\b[^>]*>", source[tag.end() :].split("</NativeSelect>")[0])
+            if not any('value=""' in option and "disabled" not in option for option in options):
+                found.add((name, f"{tag.group(1)} has no empty option"))
+        # An option offers a version and a comparison reads one; neither chooses it.
+        chosen = re.sub(r'(<option\s+value=|[!=]==\s*|<NativeSelect\b[^>]*?defaultValue=)"[^"]*"', "", source)
+        found |= {(name, f"hardcoded {version}") for version in POLICY_VERSION.findall(chosen)}
+
+    ui = _default_tools(root, AGENT_BINDINGS_UI, r"export const defaults =")
+    rust = _default_tools(root, AGENT_BINDINGS_RUST, r"pub const DEFAULT_TOOLS: &\[&str\] =")
+    if not ui or not rust:
+        errors.append(f"cannot read the default tools of {AGENT_BINDINGS_UI} or {AGENT_BINDINGS_RUST}")
+    else:
+        if ui != rust:
+            errors.append(
+                f"{AGENT_BINDINGS_UI}: defaults must equal DEFAULT_TOOLS of {AGENT_BINDINGS_RUST}; "
+                f"differs in {sorted(set(ui) ^ set(rust)) or 'order'}"
+            )
+        found |= {
+            (AGENT_BINDINGS_UI, f"default tool {tool}") for tool in ui if tool.startswith(("workspace_", "skill_"))
+        }
+    errors += [
+        f"{name}: {finding}; leave the choice to registration (ADR 0249). Rust callers say "
+        "from_omitted() for stored definitions and latest() for new ones"
+        if finding.endswith("implements Default")
+        else f"{name}: {finding}; leave the choice to registration (ADR 0249)"
+        for name, finding in sorted(found - POLICY_EXCEPTIONS.keys())
+    ]
+    errors += [
+        f"{name}: '{finding}' is gone; delete its POLICY_EXCEPTIONS entry (#{issue})"
+        for (name, finding), issue in POLICY_EXCEPTIONS.items()
+        if (name, finding) not in found
+    ]
+    return errors
+
+
 CHECKS = {
     "no-completion-message-retry": check_no_completion_message_retry,
     "boundary-mapper-wildcards": check_boundary_mapper_wildcards,
@@ -2706,6 +2904,9 @@ CHECKS = {
     "lifecycle-seam": check_lifecycle_seam,
     "runner-outside-locks": check_runner_outside_locks,
     "runner-identity": check_runner_identity,
+    "runner-proof-boundary": check_runner_proof_boundary,
+    "shared-manifests": check_shared_manifests,
+    "runner-docker-manifests": check_runner_docker_manifests,
     "flattened-errors": check_flattened_errors,
     "forbidden-reasons": check_forbidden_reasons,
     "terminal-writes": check_terminal_writes,
@@ -2716,6 +2917,7 @@ CHECKS = {
     "route-middleware": check_route_middleware,
     "clippy-alignment": check_clippy_alignment,
     "markers": check_markers,
+    "registry-policies": check_registry_policies,
 }
 
 

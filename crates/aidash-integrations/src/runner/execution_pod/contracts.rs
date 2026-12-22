@@ -227,8 +227,14 @@ async fn server_requests() {
 	assert!(client.quiesce_layer(&binding).await.unwrap());
 	let mut archive = Vec::new();
 	for body in [
-		layer_snapshot(&CheckpointKey::Final(one), one, None::<Uuid>, None::<Uuid>),
-		stint_snapshot(id(12)),
+		layer_snapshot(
+			&CheckpointKey::Final(one),
+			Some(claim.as_str()),
+			one,
+			None::<Uuid>,
+			None::<Uuid>,
+		),
+		stint_snapshot(id(12), Some(claim.as_str())),
 	] {
 		let mut reader = client.snapshot_stream(&body, &binding).await.unwrap();
 		archive.clear();
@@ -432,8 +438,7 @@ fn load(name: &str) -> Value {
 
 #[test]
 fn wire_parity() {
-	use hmac::{Hmac, Mac};
-	use sha2::{Digest, Sha256};
+	use aidash_runner_proof::{allocation_digest, request_identity, sign_receipt};
 	let vectors = load("wire-parity-golden.json");
 	let identities = vectors["identities"].as_array().unwrap();
 	assert_eq!(identities.len(), 4);
@@ -442,7 +447,7 @@ fn wire_parity() {
 		request.as_object_mut().unwrap().remove("proxy_credential");
 		let wire = canonical_json(&request, true);
 		assert_eq!(wire, case["wire"]);
-		assert_eq!(format!("{:x}", Sha256::digest(wire)), case["sha256"]);
+		assert_eq!(request_identity(&case["request"]), case["sha256"]);
 	}
 	let proofs = vectors["proofs"].as_array().unwrap();
 	assert_eq!(
@@ -455,15 +460,16 @@ fn wire_parity() {
 	for case in proofs {
 		let wire = canonical_json(&case["result"], true);
 		assert_eq!(wire, case["wire"]);
-		let mut mac =
-			Hmac::<Sha256>::new_from_slice(case["key"].as_str().unwrap().as_bytes()).unwrap();
-		mac.update(wire.as_bytes());
-		assert_eq!(format!("{:x}", mac.finalize().into_bytes()), case["auth"]);
+		let key = case["key"].as_str().unwrap().as_bytes();
+		assert_eq!(sign_receipt(&case["result"], key), case["auth"]);
 	}
 	let allocation = &vectors["allocation"];
 	let wire = canonical_json(&allocation["receipt"], false);
 	assert_eq!(wire, allocation["wire"]);
-	assert_eq!(format!("{:x}", Sha256::digest(wire)), allocation["sha256"]);
+	assert_eq!(
+		allocation_digest(&allocation["receipt"]),
+		allocation["sha256"]
+	);
 	let journal = &vectors["journal"];
 	let saved = canonical_json(&journal["record"], true);
 	let dir = tempfile::tempdir().unwrap();

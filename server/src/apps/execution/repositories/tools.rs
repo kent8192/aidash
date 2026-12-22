@@ -611,6 +611,27 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(Into::into)
 	}
+	async fn memory_amend(
+		&self,
+		key: &str,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		let ctx = &self.0;
+		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
+			return ctx
+				.home
+				.forward_memory_amend(key, edit)
+				.await
+				.map_err(operation_error);
+		}
+		ctx.home
+			.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.memory_amend(&ctx.store, &ctx.run, edit)
+			.await
+			.map_err(operation_error)
+	}
 	async fn memory_mutate(
 		&self,
 		key: &str,

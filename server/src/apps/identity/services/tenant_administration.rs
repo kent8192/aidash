@@ -54,6 +54,7 @@ impl TenantAdministrations {
 				playbooks: super::interaction::StartPlaybooks::Configurator,
 				scratch_space_id: None,
 				correction: None,
+				share_intended: false,
 			},
 		)
 		.await

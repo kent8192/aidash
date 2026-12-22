@@ -956,8 +956,12 @@ pub use super::context_source::{
 };
 
 /// References and transient data from the Run's one initial memory search.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StartMemory {
+	#[serde(default)]
 	pub sources: Vec<aidash_domain::memory::Evidence>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub documents: Vec<aidash_domain::memory::l0::DeliveredDocument>,
 	pub content: Value,
 }
 
@@ -996,6 +1000,16 @@ pub trait ExecutionEnvironment: Send + Sync {
 		_sources: &[aidash_domain::memory::Evidence],
 	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
+	}
+	/// Recheck and hydrate only the exact L0 index entries delivered at Run
+	/// start, returning disabled status immediately if Memory Lookup was turned
+	/// off before the next inference (ADR 0217/0218).
+	async fn hydrate_start_l0(
+		&self,
+		_run: &Run,
+		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
+	) -> Result<Value> {
+		Ok(serde_json::json!({"status": "empty"}))
 	}
 	/// Pending deletion notices under the Run's current Home authority.
 	async fn memory_deletion_notices(

@@ -51,8 +51,8 @@ existing task plan read contract. Reinhardt has no typed operation for
 PostgreSQL function bodies. The reverse migration checks every Tenant and
 refuses to remove the validator while any registered tool uses the operation.
 
-For #2075 (ADR 0253), `registry/0132_conductor_decision_tools` extends the same
-validator after `registry/0131_merge_registry_tools_and_keyless_output` to admit
+For #2075 (ADR 0253), `registry/0133_conductor_decision_tools` extends the same
+validator after `registry/0132_accepted_inputs_query_policy` to admit
 the Conductor's `taint_confirm`, `taint_waive` and `pilot_decide`. Reinhardt has
 no typed operation for PostgreSQL function bodies. The reverse migration checks
 every Tenant and refuses while any registered tool uses one of them.
@@ -1599,3 +1599,18 @@ adds the nullable `resume` column to `authorization_remote_execution` (ADR 0253
 Section 5). The Home keeps the last resume it sent for a grant there, so it can
 send the same one again or end the Task as it was when the Node refuses.
 Reversal drops it, and a resume whose answer was lost can no longer be repeated.
+
+`registry/0132_accepted_inputs_query_policy` replaces
+`public.aidash_source_declaration_is_valid(jsonb,text)` so a Context Source
+declaration must name the `accepted-inputs-first@1` Query Policy (ADR 0249,
+#2135). The upgrade refuses (SQLSTATE `55000`) while a stored definition or a Run
+Binding snapshot uses the retired `task-inputs@1`, either by name or because its
+declaration omits `query`, which meant the same. A published package never
+blocks it: its row is immutable history, and installation refuses one that names
+the retired policy and pins the current one where a package names none.
+Snapshots of the built-in Memory are
+exempt, because Rust still recognizes the bytes of the release that admitted
+those Runs. No stored bytes are rewritten. A definition without a
+`context_source` declares no policy and does not block the upgrade; its adapter
+uses the query order of the running release.
+Reverse migration restores the 0045 body.

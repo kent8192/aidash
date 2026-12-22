@@ -18,12 +18,15 @@ use aidash_domain::{
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+/// `saved` is the definition the snapshot pinned: an earlier Run keeps the built-in
+/// Memory it was admitted with, also in the returned metadata (ADR 0202).
 async fn definition(
 	access: &mut dyn PeerInspectionScope,
 	reference: &EntityRef,
 	kind: &str,
 	action: &str,
 	users: &[EntityRef],
+	saved: Option<&Entry>,
 	definitions: &mut BTreeMap<(String, String), Definition>,
 ) -> Result<Entry> {
 	let entry = if users.is_empty() {
@@ -52,6 +55,10 @@ async fn definition(
 			"executor dependency has the wrong kind".into(),
 		));
 	}
+	let entry = match saved {
+		Some(saved) => aidash_domain::registry::bindings::memory_defaults::as_pinned(entry, saved),
+		None => entry,
+	};
 	definitions.insert(
 		(entry.id.clone(), entry.version.clone()),
 		Definition {
@@ -148,6 +155,7 @@ async fn inspect_in(
 		"agent",
 		"agent.execute",
 		&[],
+		None,
 		&mut definitions,
 	)
 	.await?;
@@ -250,6 +258,7 @@ async fn inspect_in(
 			&pinned.definition.kind,
 			action,
 			&users,
+			Some(&pinned.definition),
 			&mut definitions,
 		)
 		.await?;

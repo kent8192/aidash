@@ -1,10 +1,10 @@
 //! Persistent allocation identity, receipt delivery, and constant-cost activity reads.
-use crate::canonical::allocation_digest;
 use crate::{
 	Controller, Failure, Reply, bad,
 	journal::{mkdir, read, save},
 	unavailable,
 };
+use aidash_runner_proof::allocation_digest;
 use aidash_runner_protocol::control::*;
 use axum::{
 	Json,

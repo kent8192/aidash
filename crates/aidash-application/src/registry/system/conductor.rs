@@ -370,7 +370,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	}
 	Ok([
 		serde_json::from_value(guide)?,
-		serde_json::from_value(agent)?,
+		super::agent_definition(agent)?,
 	])
 }
 

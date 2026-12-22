@@ -166,6 +166,10 @@ async fn check_binding(
 		if current.binding_normalization.is_none() && current.kind == "agent" {
 			current.binding_normalization = saved.definition.binding_normalization.clone();
 		}
+		let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
+			current,
+			&saved.definition,
+		);
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?) != saved.digest {
 			return Err(if is_reference_embedding {
 				embedding_unavailable()
