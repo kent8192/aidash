@@ -18,6 +18,7 @@
 use super::*;
 use crate::{
 	apps::execution::models::{CardHead, ConductorRequestLedgerRow, RunInput},
+	database::lock_order::LockMode,
 	store::Store,
 };
 use aidash_domain::{
@@ -269,9 +270,23 @@ pub(crate) struct CardLedger {
 	pub(crate) ledger: ConductorRequestLedger,
 	revision: i64,
 	stored: bool,
+	/// The lock a Run that receives a notice needs in this transaction. A held
+	/// lock never gets stronger (ADR 0256), so a delivery takes at once what a
+	/// later step asks for.
+	recipient_lock: LockMode,
+	/// The Run this transaction saves, which can be such a recipient itself.
+	saved_run: Option<Uuid>,
 }
 
 impl CardLedger {
+	fn recipient_lock(&self, run: Uuid) -> LockMode {
+		if self.saved_run == Some(run) {
+			LockMode::NoKeyUpdate
+		} else {
+			self.recipient_lock
+		}
+	}
+
 	pub(crate) fn card(&self) -> Uuid {
 		self.ledger.card()
 	}
@@ -310,11 +325,15 @@ pub(crate) async fn read(tx: &mut dyn TransactionExecutor, card: Uuid) -> Result
 			ledger: stored.ledger,
 			revision: stored.revision,
 			stored: true,
+			recipient_lock: LockMode::KeyShare,
+			saved_run: None,
 		},
 		None => CardLedger {
 			ledger: ConductorRequestLedger::new(card, ConductorSeat::Absent),
 			revision: 0,
 			stored: false,
+			recipient_lock: LockMode::KeyShare,
+			saved_run: None,
 		},
 	})
 }
@@ -361,7 +380,7 @@ pub(crate) async fn decide(
 	let mut effects = refresh(store, tx, ledger, held.as_mut()).await?;
 	let (next, decided) = ledger.ledger.decide_as(command, by).map_err(refusal)?;
 	ledger.ledger = next;
-	commit_effects(store, tx, &ledger.ledger, &decided).await?;
+	commit_effects(store, tx, ledger, &decided).await?;
 	effects.extend(decided);
 	finish(store, tx, ledger, &before, held).await?;
 	Ok(effects)
@@ -502,7 +521,7 @@ async fn refresh(
 		.ledger
 		.apply(LedgerCommand::ConductorSeatChanged(seat))
 		.map_err(refusal)?;
-	commit_effects(store, tx, &ledger.ledger, &changed).await?;
+	commit_effects(store, tx, ledger, &changed).await?;
 	effects.extend(changed);
 	if ledger.ledger.requests().next().is_none() {
 		return Ok(effects);
@@ -527,7 +546,7 @@ async fn refresh(
 				None => LedgerCommand::Cancel { request, reason },
 			};
 			let changed = ledger.ledger.apply(command).map_err(refusal)?;
-			commit_effects(store, tx, &ledger.ledger, &changed).await?;
+			commit_effects(store, tx, ledger, &changed).await?;
 			effects.extend(changed);
 		}
 	}
@@ -561,7 +580,7 @@ async fn refresh(
 			continue;
 		};
 		let changed = ledger.ledger.apply(command).map_err(refusal)?;
-		commit_effects(store, tx, &ledger.ledger, &changed).await?;
+		commit_effects(store, tx, ledger, &changed).await?;
 		effects.extend(changed);
 	}
 	Ok(effects)
@@ -687,7 +706,7 @@ async fn recipient_change(
 async fn commit_effects(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
-	ledger: &ConductorRequestLedger,
+	ledger: &CardLedger,
 	effects: &[ConductorRequestEffect],
 ) -> Result<()> {
 	for effect in effects {
@@ -697,12 +716,12 @@ async fn commit_effects(
 				run,
 				input,
 			} => {
-				let entry = entry(ledger, *request)
+				let entry = entry(&ledger.ledger, *request)
 					.ok_or_else(|| Error::Internal("woken request is missing".into()))?;
 				deliver(
 					store,
 					tx,
-					*run,
+					(*run, ledger.recipient_lock(*run)),
 					&conductor_notice(entry),
 					format!("{CONDUCTOR_REQUEST_PREFIX}{input}"),
 					origin_run(entry),
@@ -715,12 +734,12 @@ async fn commit_effects(
 				input,
 				..
 			} => {
-				let entry = entry(ledger, *request)
+				let entry = entry(&ledger.ledger, *request)
 					.ok_or_else(|| Error::Internal("delivered request is missing".into()))?;
 				deliver(
 					store,
 					tx,
-					*run,
+					(*run, ledger.recipient_lock(*run)),
 					&reply_notice(entry),
 					format!("{CONDUCTOR_REPLY_PREFIX}{input}"),
 					entry.decided_by(),
@@ -732,7 +751,7 @@ async fn commit_effects(
 				closure,
 				notify,
 			} => {
-				let entry = entry(ledger, *request)
+				let entry = entry(&ledger.ledger, *request)
 					.ok_or_else(|| Error::Internal("closed request is missing".into()))?;
 				if let TerminalClosure::PersonOrigin { message } = closure {
 					publish_to_person(tx, ledger.card(), *message, entry).await?;
@@ -741,7 +760,7 @@ async fn commit_effects(
 					deliver(
 						store,
 						tx,
-						notify.run,
+						(notify.run, ledger.recipient_lock(notify.run)),
 						&reply_notice(entry),
 						format!("{CONDUCTOR_REPLY_PREFIX}{}", notify.input),
 						entry.decided_by(),
@@ -777,12 +796,12 @@ pub(crate) fn origin_run(request: &ConductorRequest) -> Option<Uuid> {
 async fn deliver(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
-	run: Uuid,
+	(run, lock): (Uuid, LockMode),
 	content: &str,
 	key: String,
 	producer: Option<Uuid>,
 ) -> Result<()> {
-	RunInput::reserve_recipient(&mut *tx, run).await?;
+	RunInput::reserve_recipient(&mut *tx, run, lock).await?;
 	super::work_queues::deliver_notice_in(store, tx, run, content, key, producer, None).await
 }
 
@@ -1422,6 +1441,10 @@ pub(crate) async fn wait_ledger(
 	let Some(mut ledger) = conductor_ledger(store, tx, conductor).await? else {
 		return Ok(None);
 	};
+	// `decide_wait` holds the readers in share mode, and the wait or the
+	// completion it allows saves the Conductor's own Run.
+	ledger.recipient_lock = LockMode::Share;
+	ledger.saved_run = Some(conductor.id);
 	reconcile(store, tx, &mut ledger, None).await?;
 	Ok(Some(ledger))
 }
@@ -1648,6 +1671,7 @@ pub(crate) async fn observe_replies(
 	let Some(mut ledger) = lock(&mut *tx, card).await? else {
 		return Ok(());
 	};
+	ledger.saved_run = Some(run.id);
 	reconcile(store, tx, &mut ledger, None).await?;
 	for (request, reader, input) in unread_deliveries(&ledger.ledger) {
 		let key = format!("{CONDUCTOR_REPLY_PREFIX}{input}");
@@ -1760,6 +1784,7 @@ pub(crate) async fn participant_wait(
 	let Some(mut ledger) = lock(tx, card).await? else {
 		return Ok(Err("The request's Card is gone.".into()));
 	};
+	ledger.saved_run = Some(run.id);
 	reconcile(store, tx, &mut ledger, None).await?;
 	let Some(entry) = entry(&ledger.ledger, request).cloned() else {
 		return Ok(Err(format!(
