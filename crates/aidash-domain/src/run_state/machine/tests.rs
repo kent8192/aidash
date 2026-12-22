@@ -1,9 +1,10 @@
 //! Layer 1 property tests and contract invariants for `RunSlot` / `next` (ADR 0226 §4, ADR 0227 §1–2).
 use super::*;
 use crate::run_state::contracts::*;
-use crate::{StateRequirements, ThinkingState};
+use crate::{RunPhase, StateRequirements, ThinkingState, ToolCallState};
 use proptest::prelude::*;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
+use serde_json::json;
 
 fn now() -> DateTime<Utc> {
 	DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
@@ -442,6 +443,75 @@ fn six_orthogonal_contracts_cover_pauses_settle_and_handoff() {
 		})
 	));
 	assert_eq!(restored.slot.scheduling(), SchedulingContract::WorkerNow);
+}
+
+/// A worker ends an External Agent seat from the wait that woke it, for example
+/// when a person declined the sign-in. Settle Wait keeps the turn of that wait.
+#[rstest::rstest]
+#[case::operation(json!({"reason":"operation","operation_id":Uuid::from_u128(7),"wake_at":now()}))]
+#[case::allowance(json!({"reason":"external_agent_allowance","resets_at":null}))]
+#[case::profile_hold(json!({"reason":"profile_hold","hold_id":Uuid::from_u128(7),"hold_generation":2,"hold":"sign_in"}))]
+#[case::reconciliation(json!({"reason":"reconciliation","request_id":Uuid::from_u128(7),"key":"operation"}))]
+fn a_seat_settles_from_its_wait_and_gets_its_turn_back(#[case] wait: serde_json::Value) {
+	let turn = ToolCallState {
+		response_epoch: 9,
+		included_input_seq: 4,
+		..Default::default()
+	};
+	let mut wait = wait;
+	wait["resume"] = json!(turn);
+	let request_id = Uuid::new_v4();
+	let mut slot = initial_slot();
+	slot.state = RunState::Waiting(Box::new(serde_json::from_value(wait).unwrap()));
+	let entered = next(
+		slot,
+		RunEvent::EnterSettle {
+			request_id,
+			task_id: Uuid::new_v4(),
+			card_id: Uuid::new_v4(),
+		},
+		now(),
+	)
+	.unwrap();
+	assert_eq!(entered.slot.lease_owner, None);
+	assert_eq!(
+		entered.slot.state.settle_wait().map(|(id, _)| id),
+		Some(request_id)
+	);
+	let back = next(entered.slot, RunEvent::HandBackSettle { request_id }, now()).unwrap();
+	assert_eq!(json!(back.slot.state.tool().unwrap()), json!(turn));
+	assert_eq!(back.slot.scheduling(), SchedulingContract::WorkerNow);
+}
+
+/// A seat that was parked with its team, or never started, keeps that state too.
+#[rstest::rstest]
+#[case::parked(json!({"reason":"task_wait","wake_at":now(),"cursor":3,"resume":{"phase":"TOOL_CALL","data":ToolCallState::default()}}), RunPhase::ToolCall)]
+#[case::never_asked(json!({"reason":"task_wait","wake_at":now(),"cursor":3,"resume":{"phase":"READY","data":{}}}), RunPhase::Ready)]
+#[case::backed_off(json!({"reason":"timer","wake_at":now(),"resume":{"phase":"TOOL_CALL","data":ToolCallState::default()}}), RunPhase::ToolCall)]
+#[case::dependencies(json!({"reason":"dependencies","wake_at":now(),"resume":{}}), RunPhase::Ready)]
+fn a_seat_settles_from_a_wait_for_others(
+	#[case] wait: serde_json::Value,
+	#[case] expected: RunPhase,
+) {
+	let state = RunState::Waiting(Box::new(serde_json::from_value(wait).unwrap()));
+	assert_eq!(
+		state.before_settle().unwrap().into_state().phase(),
+		expected
+	);
+}
+
+/// A call that waits for its approval is not an end of the Run.
+#[test]
+fn a_call_that_waits_for_approval_cannot_settle() {
+	let state = RunState::Waiting(Box::new(
+		serde_json::from_value(json!({
+			"reason": "approval",
+			"approval": {"source": "capability", "approval_id": Uuid::from_u128(7)},
+			"resume": ToolCallState::default(),
+		}))
+		.unwrap(),
+	));
+	assert!(state.before_settle().is_err());
 }
 
 #[test]
