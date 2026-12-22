@@ -52,7 +52,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("loser_topic", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("verdict_kind", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("reason_code", FieldType::Text).with_not_null(true),
-				ColumnDefinition::new("stage", FieldType::SmallInteger).with_not_null(true),
+				ColumnDefinition::new("stage", FieldType::Integer).with_not_null(true),
 				ColumnDefinition::new("confidence_millionths", FieldType::Integer)
 					.with_not_null(true),
 				ColumnDefinition::new("shadow", FieldType::Boolean)
@@ -222,7 +222,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("pair_key", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("state", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("reason_code", FieldType::Text).with_not_null(true),
-				ColumnDefinition::new("max_stage", FieldType::SmallInteger).with_not_null(true),
+				ColumnDefinition::new("max_stage", FieldType::Integer).with_not_null(true),
 				ColumnDefinition::new("evaluated_fingerprint", FieldType::Text)
 					.with_not_null(true),
 				ColumnDefinition::new("first_topic", FieldType::Text).with_not_null(true),
@@ -260,7 +260,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("fact_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("fact_document_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("reason_code", FieldType::Text).with_not_null(true),
-				ColumnDefinition::new("stage", FieldType::SmallInteger).with_not_null(true),
+				ColumnDefinition::new("stage", FieldType::Integer).with_not_null(true),
 				ColumnDefinition::new("confidence_millionths", FieldType::Integer)
 					.with_not_null(true),
 				ColumnDefinition::new("acknowledged_at", FieldType::TimestampTz)

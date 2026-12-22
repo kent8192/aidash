@@ -632,7 +632,7 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 			if let Some(edits) = meta["edits"].as_array()
 				&& !edits.is_empty()
 			{
-				input.contributing_nodes.insert(node_name);
+				input.contributing_nodes.insert(node_name.clone());
 				input.read.extend(&refs);
 				for edit in edits {
 					let (_, text, edit_refs): (String, String, Sources) =

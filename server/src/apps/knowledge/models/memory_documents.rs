@@ -444,7 +444,7 @@ pub struct MemoryFactSupersession {
 	#[field(field_type = "text")]
 	pub reason_code: String,
 	#[field]
-	pub stage: i16,
+	pub stage: i32,
 	#[field]
 	pub confidence_millionths: i32,
 	#[field]
@@ -550,7 +550,7 @@ pub struct MemoryReconciliationState {
 	#[field(field_type = "text")]
 	pub reason_code: String,
 	#[field]
-	pub max_stage: i16,
+	pub max_stage: i32,
 	#[field(field_type = "text")]
 	pub evaluated_fingerprint: String,
 	#[field(field_type = "text")]
@@ -582,7 +582,7 @@ pub struct MemoryVerifiedCounterEvidence {
 	#[field(field_type = "text")]
 	pub reason_code: String,
 	#[field]
-	pub stage: i16,
+	pub stage: i32,
 	#[field]
 	pub confidence_millionths: i32,
 	#[field(null = true)]

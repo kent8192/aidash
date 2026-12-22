@@ -47,13 +47,13 @@ use reinhardt::{
 	core::exception::Error as FrameworkError,
 	db::orm::Model,
 	query::{
-		Alias, BinOper, ColumnRef, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query,
+		BinOper, ColumnRef, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query,
 		QueryStatementBuilder, types::PgBinOper,
 	},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -707,7 +707,6 @@ async fn reconcile_scope_with_route(
 			owner: format!("{route_owner}:reconciliation"),
 			limit: budget_cap,
 		};
-		super::memory_learning::dreaming::reserve(&mut access.tx, tenant, &allowance).await?;
 		let duty = super::memory_learning::AuthorizedDuty {
 			external_scopes: vec![],
 			pin: super::memory_learning::DutyPin {
@@ -723,12 +722,18 @@ async fn reconcile_scope_with_route(
 				root_subject: principal,
 				duty: Uuid::nil(),
 			},
-			allowance: Some(allowance),
+			allowance: Some(allowance.clone()),
 		};
-		Ok::<_, Error>((duty, config))
+		Ok::<_, Error>((duty, config, allowance))
 	}
 	.await;
-	let (duty, config) = access.finish(auth_result).await?;
+	let (duty, config, allowance) = access.finish(auth_result).await?;
+	store
+		.control_pool
+		.atomic(&tenancy, async |tx| {
+			super::memory_learning::dreaming::reserve(tx, tenant, &allowance).await
+		})
+		.await?;
 
 	let judge = StoreReconciliationJudge {
 		store: store.clone(),
@@ -780,7 +785,7 @@ pub(crate) struct SupersessionView {
 	pub loser_topic: String,
 	pub verdict_kind: String,
 	pub reason_code: String,
-	pub stage: i16,
+	pub stage: i32,
 	pub confidence_millionths: i32,
 	pub shadow: bool,
 	pub undone_at: Option<DateTime<Utc>>,
@@ -824,7 +829,7 @@ pub(crate) struct CounterEvidenceView {
 	pub fact_id: Uuid,
 	pub fact_document_id: Uuid,
 	pub reason_code: String,
-	pub stage: i16,
+	pub stage: i32,
 	pub confidence_millionths: i32,
 	pub acknowledged_at: Option<DateTime<Utc>>,
 	pub acknowledged_by: Option<String>,
