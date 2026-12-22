@@ -6,6 +6,9 @@
 //!   items share one signed-out account and one item uses a healthy account. The
 //!   sign-in owner is cancelled, the server restarts, the other item takes the
 //!   sign-in over and resumes, and no prompt is dispatched twice.
+//! - #1414, #1938: a standalone seat returns its ACP answer to the Conductor, and
+//!   Work Queue items meet a disconnect after the prompt, a used-up allowance, a
+//!   rate limit and a declined sign-in.
 //! - ADR 0221: `work_handoff` / `Read Recheck` preserves requester visibility
 //!   without synthesizing an internal Agent subject.
 
@@ -19,12 +22,12 @@ use super::work_queue_items::{
 };
 use super::*;
 use aidash_application::ports::{
-	capabilities::reconciliation::{SignInEnd, SignInStart},
+	capabilities::reconciliation::{SignInEnd, SignInStart, SignInWait},
 	execution::ExternalAgentSeatHoldState,
 };
 use aidash_domain::external_agent::{
-	AcpProfileKey, ExternalAgentAuthMode, ExternalAgentAuthorizationBasis, Harness as AcpHarness,
-	JOBS_PATH, SIGN_IN_REQUEST_KIND,
+	AcpProfileKey, ExternalAgentAuthMode, ExternalAgentAuthorizationBasis, HOLD_PROMPT_KIND,
+	Harness as AcpHarness, JOBS_PATH, RECONCILIATION_PROMPT_KIND, SIGN_IN_REQUEST_KIND,
 };
 use aidash_server::authorization::services::execution::{
 	testing::{ExternalAccount, work_queue_evaluation_pass},
@@ -106,6 +109,56 @@ async fn set_external_agent_approval(
 	assert_eq!(status, 200, "{updated}");
 }
 
+/// One External Agent seat that takes the hand-off and answers it.
+fn standalone_topology() -> Value {
+	json!({
+		"participants": [{
+			"id": "worker",
+			"external_agent": "claude-ext@1.0.0",
+			"why": "Handle delegated task directly over ACP."
+		}],
+		"threads": [],
+		"entry_points": ["worker"],
+		"exit_points": ["worker"],
+		"why_entry_exit": "Single direct External Agent seat."
+	})
+}
+
+/// Request `document` as the requester does. The returned model replies let the
+/// Conductor apply it and hand `instruction` to its entry points.
+async fn request_topology(
+	s: &Scenario,
+	document: &Value,
+	goal: &str,
+	instruction: &str,
+) -> [Value; 4] {
+	let (status, posted) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{}/topology/requests", s.thread),
+		json!({"expected_revision": 0, "document": document, "changes": [],
+			"reason": "Use the approved External Agents directly.",
+			"summary": "Seat the approved External Agents."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	[
+		call(
+			"thread_read",
+			json!({"kind": "message", "id": posted["message_id"]}),
+		),
+		call("goal_propose", json!({"goal": goal})),
+		call(
+			"topology_apply",
+			json!({"document": document.to_string(), "revision": 0, "request": posted["message_id"]}),
+		),
+		call(
+			"work_handoff",
+			json!({"instruction": instruction, "question": null}),
+		),
+	]
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn standalone_external_agent_topology_admits_without_synthetic_subject_and_rechecks_approval(
@@ -124,54 +177,18 @@ async fn standalone_external_agent_topology_admits_without_synthetic_subject_and
 	)
 	.await;
 
-	let doc = json!({
-		"participants": [{
-			"id": "worker",
-			"external_agent": "claude-ext@1.0.0",
-			"why": "Handle delegated task directly over ACP."
-		}],
-		"threads": [],
-		"entry_points": ["worker"],
-		"exit_points": ["worker"],
-		"why_entry_exit": "Single direct External Agent seat."
-	});
-	let (status, posted) = common::post(
-		&scenario.app,
-		&scenario.token,
-		&format!("/api/threads/{}/topology/requests", scenario.thread),
-		json!({
-			"expected_revision": 0,
-			"document": doc,
-			"changes": [],
-			"reason": "Use approved External Agent seat directly.",
-			"summary": "Seat claude-ext@1.0.0 as worker."
-		}),
+	let calls = request_topology(
+		&scenario,
+		&standalone_topology(),
+		"Produce the requested report.",
+		"Summarize the latest findings.",
 	)
 	.await;
-	assert_eq!(status, 200, "{posted}");
-	scenario.responses.lock().unwrap().extend([
-		call(
-			"thread_read",
-			json!({"kind": "message", "id": posted["message_id"]}),
-		),
-		call(
-			"goal_propose",
-			json!({"goal": "Produce the requested report."}),
-		),
-		call(
-			"topology_apply",
-			json!({
-				"document": doc.to_string(),
-				"revision": 0,
-				"request": posted["message_id"]
-			}),
-		),
-		call(
-			"work_handoff",
-			json!({"instruction": "Summarize the latest findings.", "question": null}),
-		),
-		say("Handed work to the External Agent seat."),
-	]);
+	scenario.responses.lock().unwrap().extend(
+		calls
+			.into_iter()
+			.chain([say("Handed work to the External Agent seat.")]),
+	);
 
 	let conductor = scenario
 		.advance_until(|r| {
@@ -333,6 +350,8 @@ async fn standalone_external_agent_topology_admits_without_synthetic_subject_and
 const PAGES_QUEUE: &str = "pages";
 const NOTES_QUEUE: &str = "notes";
 const CALLBACK_PORT: u16 = 35_475;
+/// The answer of every turn that ends normally.
+const FINISHED: &str = "The External Agent finished this item.";
 
 #[derive(Clone, Debug)]
 struct AcpJob {
@@ -346,11 +365,52 @@ struct AcpJob {
 	queued: bool,
 }
 
+/// How a scripted prompt ends instead of finishing its turn.
+#[derive(Clone, Copy, Debug)]
+enum Broken {
+	/// The connection is lost after the adapter got the prompt.
+	Disconnected,
+	/// The account's allowance is used up for some seconds more.
+	AllowanceExhausted,
+	/// The provider asks to come back in a moment.
+	RateLimited,
+}
+
+impl Broken {
+	fn reply(self) -> Value {
+		let mut reply = json!({"status":"failed","prompt_queued":false,
+			"history_truncated":false,"records":[]});
+		match self {
+			// Without a session there is no history to read back.
+			Self::Disconnected => {
+				reply["reason"] = json!("disconnected");
+				reply["prompt_queued"] = json!(true);
+			}
+			Self::AllowanceExhausted => {
+				reply["reason"] = json!("allowance_exhausted");
+				reply["resets_at_unix"] = json!(Utc::now().timestamp() + 10);
+			}
+			Self::RateLimited => {
+				reply["reason"] = json!("rate_limited");
+				reply["retry_after_secs"] = json!(2);
+			}
+		}
+		reply
+	}
+}
+
+/// The line that names a Work Queue item in the prompt of its seat.
+fn item_line(item: &str) -> String {
+	format!("Item ID: {item}\n")
+}
+
 /// Jobs by id, in the order they were first submitted. Submitting an id again
 /// returns the first job, as the Runner's journal does.
 #[derive(Default)]
 struct AcpHost {
 	signed_in: BTreeSet<String>,
+	/// By item: how its next prompts end on a signed-in account.
+	broken: BTreeMap<String, VecDeque<Broken>>,
 	jobs: BTreeMap<Uuid, AcpJob>,
 	order: Vec<Uuid>,
 }
@@ -364,8 +424,20 @@ impl AcpHost {
 			let operation = request["operation"].as_str().unwrap().to_owned();
 			let text = request["text"].as_str().unwrap_or_default().to_owned();
 			let signed_in = self.signed_in.contains(&harness);
+			let broken = (operation == "prompt" && signed_in)
+				.then(|| {
+					self.broken
+						.iter_mut()
+						.find(|(item, _)| text.contains(&item_line(item)))
+						.and_then(|(_, endings)| endings.pop_front())
+				})
+				.flatten();
 			let (status, reply, queued) = match (operation.as_str(), signed_in) {
-				("prompt", true) => ("completed", finished_turn(id), true),
+				("prompt", true) => {
+					let reply = broken.map_or_else(|| finished_turn(id), Broken::reply);
+					let queued = reply["prompt_queued"] == true;
+					("completed", reply, queued)
+				}
 				("prompt", false) => (
 					"completed",
 					json!({"status":"failed","reason":"authentication_required",
@@ -411,7 +483,7 @@ impl AcpHost {
 
 	/// How often the adapter of any account got the prompt for `item`.
 	fn queued_prompts(&self, item: &str) -> usize {
-		let line = format!("Item ID: {item}\n");
+		let line = item_line(item);
 		self.of("prompt")
 			.iter()
 			.filter(|(_, job)| job.queued && job.text.contains(&line))
@@ -432,7 +504,7 @@ fn finished_turn(job: Uuid) -> Value {
 	"records":[
 		record(1, "client", "session/prompt", json!({"phase":"queued"})),
 		record(2, "live", "session/update", json!({"sessionUpdate":"agent_message_chunk",
-			"content":{"type":"text","text":"The External Agent finished this item."}})),
+			"content":{"type":"text","text":FINISHED}})),
 		record(3, "live", "session/prompt", json!({"phase":"response","stopReason":"end_turn"})),
 	]})
 }
@@ -662,6 +734,104 @@ async fn open_sign_ins(s: &Scenario) -> Vec<(Uuid, Uuid)> {
 		.collect()
 }
 
+/// Open requests of the kind that a prompt names, such as a reconciliation.
+async fn open_confirmations(s: &Scenario, kind: &str) -> Vec<(Uuid, Value)> {
+	let sql = Query::select()
+		.columns(["id", "prompt"].map(Alias::new))
+		.from(Alias::new("human_requests"))
+		.and_where(Expr::col("kind").eq("CONFIRMATION"))
+		.and_where(Expr::col("response").is_null())
+		.to_string(PostgresQueryBuilder);
+	query(&sql)
+		.fetch_all(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap()
+		.iter()
+		.filter_map(|row| {
+			let prompt: String = row.try_get("prompt").unwrap();
+			let prompt: Value = serde_json::from_str(&prompt).ok()?;
+			(prompt["kind"] == kind).then(|| (row.try_get("id").unwrap(), prompt))
+		})
+		.collect()
+}
+
+async fn answer(s: &Scenario, request: Uuid, answer: Value) {
+	let (status, answered) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/human-requests/{request}/answer"),
+		json!({"answer": answer}),
+	)
+	.await;
+	assert_eq!(status, 200, "{answered}");
+}
+
+/// What the seats' Operations told the scaler of their queue, sorted by kind.
+async fn load_signals(s: &Scenario) -> Vec<String> {
+	let sql = Query::select()
+		.column(Alias::new("kind"))
+		.from(Alias::new("external_agent_aimd_signals"))
+		.to_string(PostgresQueryBuilder);
+	let mut kinds: Vec<String> = query_scalar(&sql)
+		.scalar_all(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	kinds.sort();
+	kinds
+}
+
+/// Seat both External Agents in their queues. The Feeder submits `p1`, `p2` and
+/// `n1`, and the Collector takes each finished item.
+async fn start_two_queues(s: &Scenario) {
+	raise_scratch_limits(s).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	for (id, harness) in [("claude-ext", "claude_code"), ("codex-ext", "codex")] {
+		register_and_approve_external_agent(&s.app, &s.token, &node, id, harness).await;
+	}
+	let calls = request_topology(
+		s,
+		&two_account_topology(),
+		"Write the pages and the note.",
+		"Write both pages and the note.",
+	)
+	.await;
+	let mut plan = RouterPlan::new(&["writer", "noter"], &["feeder", "collector"]);
+	plan.conductor = VecDeque::from(calls);
+	plan.conductor
+		.extend((0..12).map(|_| say("The queues are still working.")));
+	let wave = |queue: &str, items: Value| {
+		call(
+			"queue_enqueue",
+			json!({"queue": queue, "wave": format!("{queue}-wave"), "final": true, "items": items}),
+		)
+	};
+	let mut feeder = VecDeque::from([
+		wave(
+			PAGES_QUEUE,
+			json!([{"item_id": "p1", "instruction": "Write page one."},
+				{"item_id": "p2", "instruction": "Write page two."}]),
+		),
+		wave(
+			NOTES_QUEUE,
+			json!([{"item_id": "n1", "instruction": "Write the note."}]),
+		),
+	]);
+	feeder.extend((0..12).map(|_| say("Both waves are submitted.")));
+	plan.members.insert("feeder".into(), feeder);
+	plan.members.insert(
+		"collector".into(),
+		(0..12)
+			.map(|_| {
+				call(
+					"work_return",
+					json!({"content": "Collected a finished item."}),
+				)
+			})
+			.collect(),
+	);
+	install_router(s, Arc::new(Mutex::new(plan)));
+}
+
 /// The two queues, each with one External Agent seat on its own account.
 fn two_account_topology() -> Value {
 	json!({
@@ -759,76 +929,7 @@ async fn shared_sign_in_hold_survives_cancelling_its_owner_and_a_restart_without
 ) {
 	acp_host.lock().unwrap().signed_in.insert("codex".into());
 	let mut scenario = Scenario::open(&fixture, false, vec![]).await;
-	raise_scratch_limits(&scenario).await;
-	let node = aidash_domain::nodes::NodeName::derived("acme");
-	for (id, harness) in [("claude-ext", "claude_code"), ("codex-ext", "codex")] {
-		register_and_approve_external_agent(&scenario.app, &scenario.token, &node, id, harness)
-			.await;
-	}
-	let doc = two_account_topology();
-	let (status, posted) = common::post(
-		&scenario.app,
-		&scenario.token,
-		&format!("/api/threads/{}/topology/requests", scenario.thread),
-		json!({"expected_revision": 0, "document": doc, "changes": [],
-			"reason": "Use the approved External Agents in both queues.",
-			"summary": "Seat claude-ext and codex-ext."}),
-	)
-	.await;
-	assert_eq!(status, 200, "{posted}");
-
-	let mut plan = RouterPlan::new(&["writer", "noter"], &["feeder", "collector"]);
-	plan.conductor = VecDeque::from([
-		call(
-			"thread_read",
-			json!({"kind": "message", "id": posted["message_id"]}),
-		),
-		call(
-			"goal_propose",
-			json!({"goal": "Write the pages and the note."}),
-		),
-		call(
-			"topology_apply",
-			json!({"document": doc.to_string(), "revision": 0, "request": posted["message_id"]}),
-		),
-		call(
-			"work_handoff",
-			json!({"instruction": "Write both pages and the note.", "question": null}),
-		),
-	]);
-	plan.conductor
-		.extend((0..12).map(|_| say("The queues are still working.")));
-	let wave = |queue: &str, items: Value| {
-		call(
-			"queue_enqueue",
-			json!({"queue": queue, "wave": format!("{queue}-wave"), "final": true, "items": items}),
-		)
-	};
-	let mut feeder = VecDeque::from([
-		wave(
-			PAGES_QUEUE,
-			json!([{"item_id": "p1", "instruction": "Write page one."},
-				{"item_id": "p2", "instruction": "Write page two."}]),
-		),
-		wave(
-			NOTES_QUEUE,
-			json!([{"item_id": "n1", "instruction": "Write the note."}]),
-		),
-	]);
-	feeder.extend((0..12).map(|_| say("Both waves are submitted.")));
-	plan.members.insert("feeder".into(), feeder);
-	plan.members.insert(
-		"collector".into(),
-		(0..12)
-			.map(|_| {
-				call(
-					"work_return",
-					json!({"content": "Collected a finished item."}),
-				)
-			})
-			.collect(),
-	);
-	install_router(&scenario, Arc::new(Mutex::new(plan)));
+	start_two_queues(&scenario).await;
 
 	// 1. The healthy account finishes its item while both pages wait together.
 	let operations = Operations::start(&scenario.runtime);
@@ -991,6 +1092,253 @@ async fn shared_sign_in_hold_survives_cancelling_its_owner_and_a_restart_without
 		"only the two completed items had effects: {:?}",
 		host.jobs
 	);
+}
+
+/// #1414: the hand-off reaches the adapter once, and its answer reaches the
+/// Conductor without a model call for the seat.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
+	acp_host: Arc<Mutex<AcpHost>>,
+	#[from(acp_runner)]
+	#[with(acp_host.clone())]
+	_runner: Arc<FakeRunner>,
+	runner_storage: Arc<tempfile::TempDir>,
+	#[from(acp_runtime)]
+	#[with(_runner.clone(), runner_storage.clone())]
+	_runtime: common::RuntimeFuture,
+	#[future(awt)]
+	#[from(common::native_application)]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), _runtime.clone())]
+	fixture: common::ApplicationFixture,
+) {
+	acp_host
+		.lock()
+		.unwrap()
+		.signed_in
+		.insert("claude_code".into());
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	raise_scratch_limits(&scenario).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	register_and_approve_external_agent(
+		&scenario.app,
+		&scenario.token,
+		&node,
+		"claude-ext",
+		"claude_code",
+	)
+	.await;
+	let calls = request_topology(
+		&scenario,
+		&standalone_topology(),
+		"Produce the requested report.",
+		"Summarize the latest findings.",
+	)
+	.await;
+	let mut plan = RouterPlan::new(&[], &[]);
+	plan.conductor = VecDeque::from(calls);
+	plan.conductor
+		.extend((0..12).map(|_| say("The report is on its way.")));
+	install_router(&scenario, Arc::new(Mutex::new(plan)));
+
+	let operations = Operations::start(&scenario.runtime);
+	drive_until(
+		&scenario,
+		&acp_host,
+		"the Conductor read the seat's answer",
+		|| async {
+			scenario
+				.requests
+				.lock()
+				.unwrap()
+				.iter()
+				.any(|request| request.to_string().contains(FINISHED))
+		},
+	)
+	.await;
+	operations.stop().await;
+	let host = acp_host.lock().unwrap();
+	let prompts = host.of("prompt");
+	assert_eq!(prompts.len(), 1, "{prompts:?}");
+	assert!(prompts[0].1.queued);
+	assert!(
+		prompts[0].1.text.contains("Summarize the latest findings."),
+		"{prompts:?}"
+	);
+}
+
+/// #1938 through real workers. Every item meets one failure of its account:
+///
+/// - `p1` loses the connection after its prompt was sent. Only a person can say
+///   what happens next, so it gives its slot up and asks once.
+/// - `p2` finds the allowance used up. It waits for the reset and then completes,
+///   while `p1` still waits for its answer.
+/// - `n1` is rate limited. It waits in its own Run and uses up no attempt.
+#[rstest::rstest]
+#[tokio::test]
+async fn queue_items_recover_from_a_disconnect_a_used_up_allowance_and_a_rate_limit(
+	acp_host: Arc<Mutex<AcpHost>>,
+	#[from(acp_runner)]
+	#[with(acp_host.clone())]
+	_runner: Arc<FakeRunner>,
+	runner_storage: Arc<tempfile::TempDir>,
+	#[from(acp_runtime)]
+	#[with(_runner.clone(), runner_storage.clone())]
+	_runtime: common::RuntimeFuture,
+	#[future(awt)]
+	#[from(common::native_application)]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), _runtime.clone())]
+	fixture: common::ApplicationFixture,
+) {
+	{
+		let mut host = acp_host.lock().unwrap();
+		host.signed_in
+			.extend(["claude_code".to_owned(), "codex".to_owned()]);
+		for (item, broken) in [
+			("p1", Broken::Disconnected),
+			("p2", Broken::AllowanceExhausted),
+			("n1", Broken::RateLimited),
+		] {
+			host.broken.insert(item.into(), VecDeque::from([broken]));
+		}
+	}
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	start_two_queues(&scenario).await;
+	let operations = Operations::start(&scenario.runtime);
+	let narrowest = std::cell::Cell::new(u64::MAX);
+	drive_until(
+		&scenario,
+		&acp_host,
+		"p2 and n1 completed while p1 waits for a person",
+		|| async {
+			let card = scenario.card().await;
+			if !has_items(&card, PAGES_QUEUE, 2) || !has_items(&card, NOTES_QUEUE, 1) {
+				return false;
+			}
+			let limit = queue_summary(&card, PAGES_QUEUE)["current_concurrency"]
+				.as_u64()
+				.unwrap();
+			narrowest.set(narrowest.get().min(limit));
+			item_record(&card, PAGES_QUEUE, "p1")["status"] == "needs_reconciliation"
+				&& item_record(&card, PAGES_QUEUE, "p2")["status"] == "completed"
+				&& item_record(&card, NOTES_QUEUE, "n1")["status"] == "completed"
+		},
+	)
+	.await;
+	let card = scenario.card().await;
+	let pages = queue_summary(&card, PAGES_QUEUE);
+	assert_eq!(narrowest.get(), 1, "the failures halve two slots: {pages}");
+	assert_eq!(pages["running"], 0, "p1 gave its slot up: {pages}");
+	assert_eq!(pages["circuit_broken"], false, "{pages}");
+	assert!(pages["profile_holds"].is_null(), "{pages}");
+	assert_eq!(
+		load_signals(&scenario).await,
+		["disconnect", "response", "response", "throttle", "throttle"]
+	);
+	assert_eq!(item_record(&card, NOTES_QUEUE, "n1")["attempts"], 1);
+	let (_, limited) = item_runs_and_tasks(&scenario, NOTES_QUEUE, "n1").await;
+	assert_eq!(
+		limited.len(),
+		1,
+		"the same Run came back after the back-off"
+	);
+	{
+		let host = acp_host.lock().unwrap();
+		for item in ["p1", "p2", "n1"] {
+			assert_eq!(host.queued_prompts(item), 1, "{item}: {:?}", host.jobs);
+		}
+	}
+
+	// The person lets p1 run again. It gets a slot back and completes.
+	let asked = open_confirmations(&scenario, RECONCILIATION_PROMPT_KIND).await;
+	assert_eq!(asked.len(), 1, "one question for one uncertain prompt");
+	answer(&scenario, asked[0].0, json!("retry")).await;
+	drive_until(
+		&scenario,
+		&acp_host,
+		"p1 completed after the answer",
+		|| async {
+			item_record(&scenario.card().await, PAGES_QUEUE, "p1")["status"] == "completed"
+		},
+	)
+	.await;
+	operations.stop().await;
+	let (_, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "p1").await;
+	assert_eq!(runs.len(), 1, "the answer resumed the Run that asked");
+	let host = acp_host.lock().unwrap();
+	assert_eq!(
+		host.queued_prompts("p1"),
+		2,
+		"one retry, as the person chose"
+	);
+	assert_eq!(
+		(host.queued_prompts("p2"), host.queued_prompts("n1")),
+		(1, 1)
+	);
+}
+
+/// A person declines the one sign-in that both pages wait for. Both items end,
+/// no prompt is sent, and the other account's queue does not notice.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_declined_sign_in_ends_every_item_that_waits_for_it(
+	acp_host: Arc<Mutex<AcpHost>>,
+	#[from(acp_runner)]
+	#[with(acp_host.clone())]
+	_runner: Arc<FakeRunner>,
+	runner_storage: Arc<tempfile::TempDir>,
+	#[from(acp_runtime)]
+	#[with(_runner.clone(), runner_storage.clone())]
+	_runtime: common::RuntimeFuture,
+	#[future(awt)]
+	#[from(common::native_application)]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), _runtime.clone())]
+	fixture: common::ApplicationFixture,
+) {
+	acp_host.lock().unwrap().signed_in.insert("codex".into());
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	start_two_queues(&scenario).await;
+	let operations = Operations::start(&scenario.runtime);
+	drive_until(
+		&scenario,
+		&acp_host,
+		"one page signs in and the other waits for it",
+		|| async {
+			let card = scenario.card().await;
+			has_items(&card, PAGES_QUEUE, 2)
+				&& queue_summary(&card, PAGES_QUEUE)["waiting_outage"] == 1
+				&& open_sign_ins(&scenario).await.len() == 1
+		},
+	)
+	.await;
+	let (request, _) = open_sign_ins(&scenario).await[0];
+	answer(&scenario, request, json!({"done": false})).await;
+	drive_until(
+		&scenario,
+		&acp_host,
+		"both pages ended and the note completed",
+		|| async {
+			let card = scenario.card().await;
+			let failed = |item| item_record(&card, PAGES_QUEUE, item)["status"] == "failed";
+			failed("p1")
+				&& failed("p2")
+				&& has_items(&card, NOTES_QUEUE, 1)
+				&& item_record(&card, NOTES_QUEUE, "n1")["status"] == "completed"
+		},
+	)
+	.await;
+	operations.stop().await;
+	let card = scenario.card().await;
+	let pages = queue_summary(&card, PAGES_QUEUE);
+	assert_eq!(pages["circuit_broken"], false, "{pages}");
+	assert!(pages["profile_holds"].is_null(), "{pages}");
+	assert!(open_sign_ins(&scenario).await.is_empty());
+	let host = acp_host.lock().unwrap();
+	assert_eq!(
+		(host.queued_prompts("p1"), host.queued_prompts("p2")),
+		(0, 0)
+	);
+	assert_eq!(host.of("authenticate").len(), 1, "nobody is asked again");
 }
 
 // ---------------------------------------------------------------------------
@@ -1238,7 +1586,7 @@ async fn a_key_saved_around_the_wait_releases_it(
 	};
 	let s = Scenario::open(&fixture, false, vec![]).await;
 	let (early, late) = (account(&s, "alice"), account(&s, "bob"));
-	let waiting = early.wait_for_api_key(s.run).await.unwrap();
+	let waiting = early.wait_for_api_key(s.run, Uuid::new_v4()).await.unwrap();
 	sweep(&s, Span::zero()).await;
 	assert_eq!(early.hold_state(s.run, &waiting).await.unwrap(), Open);
 
@@ -1270,14 +1618,180 @@ async fn a_key_saved_around_the_wait_releases_it(
 	.unwrap();
 
 	let run = another_run(&s).await;
-	let joined_after = late.wait_for_api_key(run).await.unwrap();
+	let joined_after = late.wait_for_api_key(run, Uuid::new_v4()).await.unwrap();
 	sweep(&s, Span::minutes(2)).await;
 	assert_eq!(early.hold_state(s.run, &waiting).await.unwrap(), Released);
 	assert_eq!(late.hold_state(run, &joined_after).await.unwrap(), Released);
 
 	// The key did not help. The same version must not release the wait again and
 	// again, and a person is asked instead.
-	let refused = early.wait_for_api_key(s.run).await.unwrap();
+	let refused = early.wait_for_api_key(s.run, Uuid::new_v4()).await.unwrap();
 	sweep(&s, Span::minutes(4)).await;
 	assert_eq!(early.hold_state(s.run, &refused).await.unwrap(), Open);
+}
+
+/// Two delegated Operations of one Run wait for the sign-in of another job, each
+/// with its own subscription.
+#[rstest::rstest]
+#[tokio::test]
+async fn delegated_operations_wait_for_one_sign_in_and_one_of_them_takes_it_over(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let s = Scenario::open(&fixture, false, vec![]).await;
+	let account = account(&s, "alice");
+	let owner = Uuid::new_v4();
+	assert_eq!(
+		account.begin_sign_in(owner, 1).await.unwrap(),
+		SignInStart::Own
+	);
+	// Each waiter as `(operation, its own sign-in job)`.
+	let waiters = [(); 2].map(|()| (Uuid::new_v4(), Uuid::new_v4()));
+	let look = async || {
+		let mut seen = Vec::new();
+		for (operation, job) in waiters {
+			seen.push(
+				account
+					.await_sign_in(s.run, operation, job, 1)
+					.await
+					.unwrap(),
+			);
+		}
+		seen
+	};
+	assert_eq!(look().await, [SignInWait::Waiting, SignInWait::Waiting]);
+	sweep(&s, Span::zero()).await;
+	assert_eq!(look().await, [SignInWait::Waiting, SignInWait::Waiting]);
+
+	// The owner is cancelled. The first waiter drives the sign-in from now on.
+	account
+		.sign_in_ended(owner, SignInEnd::Abandoned)
+		.await
+		.unwrap();
+	sweep(&s, Span::zero()).await;
+	assert_eq!(look().await, [SignInWait::Own, SignInWait::Waiting]);
+
+	account
+		.sign_in_ended(waiters[0].1, SignInEnd::Declined)
+		.await
+		.unwrap();
+	let (operation, job) = waiters[1];
+	assert_eq!(
+		account
+			.await_sign_in(s.run, operation, job, 1)
+			.await
+			.unwrap(),
+		SignInWait::Declined
+	);
+
+	// Somebody asks again and signs in. A new Operation waits and then goes on.
+	let (again, operation, job) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	assert_eq!(
+		account.begin_sign_in(again, 1).await.unwrap(),
+		SignInStart::Own
+	);
+	for (end, expected) in [
+		(None, SignInWait::Waiting),
+		(Some(SignInEnd::SignedIn), SignInWait::Renewed),
+	] {
+		if let Some(end) = end {
+			account.sign_in_ended(again, end).await.unwrap();
+		}
+		assert_eq!(
+			account
+				.await_sign_in(s.run, operation, job, 1)
+				.await
+				.unwrap(),
+			expected
+		);
+	}
+}
+
+/// A worker can stop after a refused Operation subscribed its Run. The Run finds
+/// the hold by that Operation, also when a person declined it meanwhile.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_refused_operation_finds_its_hold_also_after_the_answer(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let s = Scenario::open(&fixture, false, vec![]).await;
+	let account = account(&s, "alice");
+	let operation = Uuid::new_v4();
+	assert_eq!(
+		account.seat_operation_hold(s.run, operation).await.unwrap(),
+		None
+	);
+	let hold = account.wait_for_api_key(s.run, operation).await.unwrap();
+	let expected = Some((hold.hold_id, hold.hold_generation));
+	assert_eq!(
+		account.seat_operation_hold(s.run, operation).await.unwrap(),
+		expected
+	);
+
+	sweep(&s, Span::zero()).await;
+	let asked = open_confirmations(&s, HOLD_PROMPT_KIND).await;
+	assert_eq!(asked.len(), 1);
+	answer(&s, asked[0].0, json!("decline")).await;
+	assert_eq!(
+		account.seat_operation_hold(s.run, operation).await.unwrap(),
+		expected
+	);
+	assert!(matches!(
+		account.hold_state(s.run, &hold).await.unwrap(),
+		ExternalAgentSeatHoldState::Declined { .. }
+	));
+}
+
+/// Items wait on their Card, so ending the hold gives the Card Writer work. A hold
+/// whose last item was cancelled ends without asking anybody.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_item_that_waits_calls_the_card_writer_and_a_cancelled_one_frees_the_account(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let s = Scenario::open(&fixture, false, vec![]).await;
+	let carol = account(&s, "carol");
+	let job = Uuid::new_v4();
+	carol.begin_sign_in(job, 1).await.unwrap();
+	carol.item_waits(s.thread, "p2", true).await.unwrap();
+	carol.sign_in_ended(job, SignInEnd::Expired).await.unwrap();
+	carol.item_waits(s.thread, "p2", false).await.unwrap();
+	sweep(&s, Span::minutes(1)).await;
+	assert!(open_confirmations(&s, HOLD_PROMPT_KIND).await.is_empty());
+	let row = Query::select()
+		.column(Alias::new("due_at"))
+		.from(Alias::new("external_agent_profiles"))
+		.and_where(Expr::col("scope_key").eq(carol.profile.scope_key()))
+		.and_where(Expr::col("due_at").is_not_null())
+		.to_string(PostgresQueryBuilder);
+	assert!(
+		query(&row)
+			.fetch_all(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap()
+			.is_empty(),
+		"the account still has an open hold"
+	);
+
+	for (subject, waits) in [("alice", true), ("bob", false)] {
+		let account = account(&s, subject);
+		let job = Uuid::new_v4();
+		account.begin_sign_in(job, 1).await.unwrap();
+		if waits {
+			account.item_waits(s.thread, "p1", true).await.unwrap();
+		}
+		assert_eq!(
+			account
+				.sign_in_ended(job, SignInEnd::Declined)
+				.await
+				.unwrap(),
+			waits,
+			"{subject}"
+		);
+	}
 }

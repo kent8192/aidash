@@ -542,3 +542,30 @@ pub(crate) async fn queue_signals(
 		scheduling_delayed,
 	})
 }
+
+#[cfg(test)]
+mod tests {
+	use super::AcpSignalKind::{self, Disconnect, Response, Throttle};
+	use serde_json::{Value, json};
+
+	#[rstest::rstest]
+	#[case::finished("completed", json!({"status":"completed"}), Some(Response))]
+	#[case::rate_limited("failed", json!({"status":"rate_limited"}), Some(Throttle))]
+	#[case::allowance_after_the_prompt(
+		"uncertain", json!({"status":"allowance_exhausted"}), Some(Throttle))]
+	#[case::lost_connection("uncertain", json!({"status":"uncertain"}), Some(Disconnect))]
+	#[case::history_recovery("running", json!({"status":"uncertain"}), Some(Disconnect))]
+	#[case::lost_before_the_prompt(
+		"failed", json!({"status":"failed","stop_reason":"disconnected"}), Some(Disconnect))]
+	#[case::in_progress("running", json!({}), None)]
+	#[case::signed_out("failed", json!({"status":"authentication_required"}), None)]
+	#[case::missing_key("failed", json!({"status":"anthropic_api_key_required"}), None)]
+	#[case::cancelled("cancelled", json!({"status":"cancelled"}), None)]
+	fn an_operation_says_what_it_met(
+		#[case] state: &str,
+		#[case] result: Value,
+		#[case] expected: Option<AcpSignalKind>,
+	) {
+		assert_eq!(AcpSignalKind::of(state, &result), expected);
+	}
+}
