@@ -1532,6 +1532,112 @@ async fn attachment_row(
 	id
 }
 
+/// The Space Base that a Task takes now.
+async fn space_base_of(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space_id: Uuid,
+) -> outputs::SpaceBaseAt {
+	let seq = outputs::last_space_file_in(tx, tenant, space_id)
+		.await
+		.unwrap()
+		.expect("a Fold published into the Space");
+	outputs::SpaceBaseAt { space_id, seq }
+}
+
+/// Three Tasks publish X, then Y, then X again at one path of the Space Base. The
+/// last X is a new file, and whoever leaves the path alone has the X of the Base it
+/// started from.
+#[rstest]
+#[tokio::test]
+async fn a_file_that_returns_to_the_space_base_is_another_deliverable(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-returns").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "X, Y, X").await;
+	let (elsewhere, other_run) = env.seed_conducted_card(&mut tx, "Another Card").await;
+	let space_id = Uuid::new_v4();
+	let file = |place: outputs::Place, content: &str| outputs::Output {
+		place,
+		digest: Some(content.repeat(64)),
+		bytes: Some(1),
+	};
+	let folded = || outputs::Place::SpaceBase {
+		space_id,
+		path: "out/a.csv".into(),
+		unchanged_in: None,
+	};
+	let taken = |unchanged_in: Option<outputs::SpaceBaseAt>| outputs::Place::Sandbox {
+		path: "out/a.csv".into(),
+		attached: None,
+		unchanged_in,
+	};
+	let mut folds = Vec::new();
+	for (thread, root, content) in [
+		(card, root_run.task_id, "a"),
+		(card, root_run.task_id, "b"),
+		(card, root_run.task_id, "a"),
+		(elsewhere, other_run.task_id, "a"),
+	] {
+		let (task, run) = producing_task(&env, &mut tx, thread, root).await;
+		// Its layer changed the path, so what it attaches is its own file, although
+		// an earlier Base had the same one there.
+		let own = outputs::record_in(
+			tx.as_mut(),
+			&env.tenant,
+			task.id,
+			Some(run.id),
+			&[file(taken(None), content)],
+		)
+		.await
+		.unwrap();
+		let published = outputs::record_in(
+			tx.as_mut(),
+			&env.tenant,
+			task.id,
+			Some(run.id),
+			&[file(folded(), content)],
+		)
+		.await
+		.unwrap();
+		assert_eq!(own, published);
+		folds.push((
+			published[0],
+			space_base_of(tx.as_mut(), &env.tenant, space_id).await,
+		));
+	}
+	let ids: BTreeSet<_> = folds.iter().map(|(id, _)| *id).collect();
+	assert_eq!(ids.len(), folds.len());
+	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_run.task_id)
+		.await
+		.unwrap();
+	assert_eq!(graph.derived_from(folds[2].0).count(), 0);
+
+	let (reader, run) = producing_task(&env, &mut tx, card, root_run.task_id).await;
+	let mut read = Vec::new();
+	for fold in [0, 2, 3] {
+		read.extend(
+			outputs::record_in(
+				tx.as_mut(),
+				&env.tenant,
+				reader.id,
+				Some(run.id),
+				&[file(taken(Some(folds[fold].1)), "a")],
+			)
+			.await
+			.unwrap(),
+		);
+	}
+	assert_eq!(read[..2], [folds[0].0, folds[2].0]);
+	assert!(
+		!ids.contains(&read[2]),
+		"another Card's file has its own log"
+	);
+	tx.commit().await.unwrap();
+}
+
 /// The Root answers for a file it publishes or attaches although a Task that has
 /// left the plan made it. One it only passed on in a Message is not its answer.
 #[rstest]
@@ -1556,6 +1662,7 @@ async fn the_root_answers_for_files_it_hands_on_from_a_retired_task(
 		place: outputs::Place::SpaceBase {
 			space_id,
 			path: path.into(),
+			unchanged_in: None,
 		},
 		digest: Some(content.repeat(64)),
 		bytes: Some(1),
@@ -1569,6 +1676,7 @@ async fn the_root_answers_for_files_it_hands_on_from_a_retired_task(
 	)
 	.await
 	.unwrap();
+	let base = space_base_of(tx.as_mut(), &env.tenant, space_id).await;
 	let retired = PlanEntry {
 		retired: Some("No longer needed".into()),
 		..finished_entry("collect")
@@ -1590,6 +1698,7 @@ async fn the_root_answers_for_files_it_hands_on_from_a_retired_task(
 			path: "out/b.csv",
 			digest: &"b".repeat(64),
 			bytes: 1,
+			unchanged_in: Some(base),
 			thread: card,
 			attachment,
 		},
@@ -1613,10 +1722,11 @@ async fn the_root_answers_for_files_it_hands_on_from_a_retired_task(
 
 	// It publishes `a.csv` as it lies in the Space Base.
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
-	let published = crate::apps::drives::repository::publish_test_files(
+	let published = crate::apps::drives::repository::publish_test_files_of(
 		&mut access,
 		Some((root_task, root_run.id)),
 		&[("out/a.csv", 'a')],
+		Some(base),
 	)
 	.await;
 	let mut publishing = answer(root_task);
@@ -1705,6 +1815,7 @@ async fn a_message_names_what_its_own_author_published(#[future] database: Datab
 			path: "x.csv",
 			digest: &"a".repeat(64),
 			bytes: 1,
+			unchanged_in: None,
 			thread: card,
 			attachment,
 		},
@@ -1888,6 +1999,7 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 			path: from.into(),
 			digest: content.repeat(64),
 			bytes: Some(1),
+			unchanged_in: None,
 		}),
 	};
 	// A short path is attached first. The longer paths that end with it are other
@@ -1902,6 +2014,7 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 				path,
 				digest: &"e".repeat(64),
 				bytes: 1,
+				unchanged_in: None,
 				thread: card,
 				attachment,
 			},

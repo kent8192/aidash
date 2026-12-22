@@ -1403,6 +1403,7 @@ fn a_missing_file_does_not_hide_a_denied_one(#[from(database)] database: Databas
 			place: Place::SpaceBase {
 				space_id: Uuid::new_v4(),
 				path: "out/b.txt".into(),
+				unchanged_in: None,
 			},
 			..output(drive_id, version, "out/b.txt", b"page b")
 		};
@@ -1573,6 +1574,7 @@ fn a_file_of_another_task_belongs_to_the_result_that_hands_it_over(
 			place: Place::SpaceBase {
 				space_id,
 				path: "out/a.txt".into(),
+				unchanged_in: None,
 			},
 			..output(space_id, 1, "out/a.txt", b"page a")
 		};
@@ -1585,12 +1587,17 @@ fn a_file_of_another_task_belongs_to_the_result_that_hands_it_over(
 		)
 		.await
 		.unwrap();
+		let seq = lineage::outputs::last_space_file_in(tx.as_mut(), &card.env.tenant, space_id)
+			.await
+			.unwrap()
+			.unwrap();
 		tx.commit().await.unwrap();
 
 		let unchanged = Output {
 			place: Place::Sandbox {
 				path: "out/a.txt".into(),
 				attached: None,
+				unchanged_in: Some(lineage::outputs::SpaceBaseAt { space_id, seq }),
 			},
 			..base
 		};
@@ -1625,6 +1632,7 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 			place: Place::SpaceBase {
 				space_id,
 				path: "out/a.txt".into(),
+				unchanged_in: None,
 			},
 			..output(space_id, 1, "out/a.txt", b"page a")
 		};
@@ -1755,6 +1763,7 @@ fn a_space_base_that_moves_between_two_files_is_read_as_one_version(
 			place: Place::SpaceBase {
 				space_id,
 				path: path.into(),
+				unchanged_in: None,
 			},
 			..output(space_id, 1, path, path.as_bytes())
 		});

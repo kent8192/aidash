@@ -117,6 +117,14 @@ pub(super) fn migration() -> Migration {
 			interleave_in_parent: None,
 			partition: None,
 		})
+		// Which Folds the Space Base of a Task Layer rests on, as a position in the
+		// lineage log of workspaces 0155. An older Layer has none: its files keep no
+		// Deliverable of the Space Base.
+		.add_operation(Operation::AddColumn {
+			table: "execution_task_layers".into(),
+			column: ColumnDefinition::new("space_ancestor_seq", FieldType::BigInteger),
+			mysql_options: None,
+		})
 		// Raw SQL exception: forced row security, Tenant policies, DESC and
 		// partial unique indexes and the CURRENT_TIMESTAMP default have no typed
 		// Reinhardt operation.

@@ -1390,6 +1390,18 @@ pub(crate) async fn publish_test_files(
 	producer: Option<(Uuid, Uuid)>,
 	files: &[(&str, char)],
 ) -> aidash_domain::deliverable::DriveVersionRef {
+	publish_test_files_of(access, producer, files, None).await
+}
+
+/// As [`publish_test_files`], of files that the producer left as `unchanged_in` has
+/// them.
+#[cfg(test)]
+pub(crate) async fn publish_test_files_of(
+	access: &mut Access,
+	producer: Option<(Uuid, Uuid)>,
+	files: &[(&str, char)],
+	unchanged_in: Option<lineage::outputs::SpaceBaseAt>,
+) -> aidash_domain::deliverable::DriveVersionRef {
 	let node = NodeName::derived(&access.identity.tenant);
 	let (drive, grant) = drive(access, &node, true).await.unwrap();
 	let mut changes = Vec::with_capacity(files.len());
@@ -1422,6 +1434,7 @@ pub(crate) async fn publish_test_files(
 				path: (*path).into(),
 				digest: content.to_string().repeat(64),
 				bytes: Some(1),
+				unchanged_in,
 			};
 			((*path).into(), source)
 		})

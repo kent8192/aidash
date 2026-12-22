@@ -8,7 +8,13 @@ use super::{dependencies, repository as db, tools::MAINTENANCE};
 use crate::apps::execution::repositories::capability_objects::{PendingObject, SealedObject};
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use crate::{
-	apps::{execution::models::RunInput, workspaces::repositories::lineage::outputs::Source},
+	apps::{
+		execution::{
+			models::RunInput,
+			repositories::task_pods::{self, Unchanged},
+		},
+		workspaces::repositories::lineage::outputs::Source,
+	},
 	database::sweep,
 };
 use aidash_application::{
@@ -64,6 +70,9 @@ struct Plan {
 	/// The sandbox path each published path is copied from.
 	#[serde(default)]
 	sources: BTreeMap<String, String>,
+	/// Which of those files the Task left as its Space Base has them.
+	#[serde(default)]
+	unchanged: Unchanged,
 	requester: String,
 }
 
@@ -80,8 +89,10 @@ impl Plan {
 				else {
 					return None;
 				};
+				let from = self.sources.get(path)?;
 				let source = Source::Sandbox {
-					path: self.sources.get(path)?.clone(),
+					path: from.clone(),
+					unchanged_in: self.unchanged.base_of(from),
 					digest: digest.clone(),
 					bytes: u64::try_from(*size).ok(),
 				};
@@ -146,6 +157,16 @@ pub(super) async fn publish(
 	access.finish(Ok(())).await?;
 
 	let selected = manifest(&context, &input.sources).await?;
+	let unchanged = task_pods::unchanged(
+		store,
+		&tenant,
+		run.task_id,
+		selected
+			.values()
+			.map(|file| (file.path.as_str(), file.sha256.as_str()))
+			.collect(),
+	)
+	.await?;
 	let to_index = match &input.index {
 		IndexSelection::Selector(selector) => {
 			manifest(&context, selector).await?.into_keys().collect()
@@ -245,6 +266,7 @@ pub(super) async fn publish(
 		changes,
 		files: selected.into_values().collect(),
 		sources,
+		unchanged,
 		requester,
 	};
 	let estimated_seconds = estimate_transfer(access.tx.as_mut(), &tenant, &plan).await?;
@@ -536,6 +558,7 @@ pub(crate) async fn archive_exchange(
 		changes,
 		files: vec![],
 		sources: BTreeMap::new(),
+		unchanged: Unchanged::default(),
 		requester: grant.person.clone(),
 	};
 	db::insert(

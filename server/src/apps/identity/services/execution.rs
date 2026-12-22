@@ -4662,9 +4662,16 @@ impl WorkerAuthority {
 				run,
 				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
 				async {
-					deliverables::stage_attachments(store, &tenant, &pod, message, paths)
-						.await
-						.map_err(Into::into)
+					deliverables::stage_attachments(
+						store,
+						&tenant,
+						&pod,
+						run.task_id,
+						message,
+						paths,
+					)
+					.await
+					.map_err(Into::into)
 				},
 			)
 			.await?;
@@ -4720,6 +4727,7 @@ impl WorkerAuthority {
 							path: &attachment.path,
 							digest: &digest,
 							bytes: attachment.size,
+							unchanged_in: attachment.unchanged_in,
 							thread: run.thread_id,
 							attachment: attachment.id,
 						},
