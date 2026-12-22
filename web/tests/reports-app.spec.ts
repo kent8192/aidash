@@ -345,20 +345,20 @@ test("V1: administrators set KGIs and see measurements, pace and failures in the
   const card = frame.locator(`#kgi-${kgi}`);
   await expect(card).toContainText("Tenant KGI");
 
-  // Mid-month 50 is expected of 100: 40 is a fifth behind.
-  addMeasurement(api, "default", kgi, 40, script("alice"));
-  addMeasurement(
-    api,
-    "default",
-    kgi,
-    null,
-    script("alice"),
-    "2026-12-16T03:00:00.000Z",
-    { status: "failed", error: "upstream timeout" },
-  );
+  // Half of December has passed in Tokyo, so 51 of 100 is expected by now.
+  // Written now: a tool's value counts only once the KGI has named the tool.
+  const written = api.now.toISOString();
+  addMeasurement(api, "default", kgi, 40, script("alice"), written, {
+    measuredAt: "2026-12-10T03:00:00.000Z",
+  });
+  addMeasurement(api, "default", kgi, null, script("alice"), written, {
+    measuredAt: "2026-12-16T03:00:00.000Z",
+    status: "failed",
+    error: "upstream timeout",
+  });
   await openReports(page, "default");
   await expect(card).toContainText("40 prs");
-  await expect(card).toContainText("behind pace 20%");
+  await expect(card).toContainText("behind pace 22%");
   await expect(card).toContainText("upstream timeout");
   await expect(card).toContainText("Last good: 40");
   // 03:00 UTC is noon in Tokyo.
@@ -522,7 +522,7 @@ test("V3: a follow's Report Duty is confirmed in the dashboard and rings only th
       .getByRole("button", { name: /App notice.*KGI Shipped PRs: 55 tasks/ }),
   ).toHaveCount(1);
   expect(api.notices.map((n) => n.link)).toEqual([
-    `/nodes/eng/apps/${PLACEMENT_ID}`,
+    `/nodes/default/apps/${PLACEMENT_ID}`,
   ]);
 });
 
