@@ -620,6 +620,103 @@ fn an_unadmittable_fact_is_dropped_without_losing_the_batch(
 	);
 }
 
+/// Every object of a strict schema names all of its properties as required and
+/// allows no others.
+fn assert_strict(schema: &serde_json::Value) {
+	if let Some(properties) = schema["properties"].as_object() {
+		assert_eq!(schema["additionalProperties"], false, "{schema}");
+		let required: BTreeSet<_> = schema["required"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|key| key.as_str().unwrap())
+			.collect();
+		assert_eq!(
+			required,
+			properties.keys().map(String::as_str).collect(),
+			"{schema}"
+		);
+		properties.values().for_each(assert_strict);
+	}
+	if schema["items"].is_object() {
+		assert_strict(&schema["items"]);
+	}
+	for option in schema["anyOf"].as_array().into_iter().flatten() {
+		assert_strict(option);
+	}
+}
+
+fn roundtrip<T: Serialize + serde::de::DeserializeOwned>(
+	answer: serde_json::Value,
+) -> serde_json::Result<serde_json::Value> {
+	serde_json::to_value(serde_json::from_value::<T>(answer)?)
+}
+
+/// The provider enforces the hand-written schema while the host reads the
+/// typed answer, and saved attempts are read back as that type. Both must
+/// accept the same answer, including names that are only repaired later.
+#[rstest::rstest]
+#[case::extraction(
+	extraction::Extraction::response_format(),
+	serde_json::json!([0]),
+	serde_json::json!({"causal":[{"cause":0,"effect":1,"weight":0.5}]}),
+	roundtrip::<extraction::Extraction>
+)]
+#[case::closing(
+	closing::Answer::response_format(),
+	serde_json::json!([{"from_seq":1,"through_seq":2}]),
+	serde_json::json!({"more":false}),
+	roundtrip::<closing::Answer>
+)]
+fn response_schemas_match_the_typed_answers(
+	#[case] format: serde_json::Value,
+	#[case] evidence: serde_json::Value,
+	#[case] mut answer: serde_json::Value,
+	#[case] roundtrip: fn(serde_json::Value) -> serde_json::Result<serde_json::Value>,
+) {
+	let schema = &format["json_schema"]["schema"];
+	assert_eq!(format["json_schema"]["strict"], true);
+	assert_strict(schema);
+	// Both contracts share this shape. It is part of the request digest, so a
+	// change here stops the replay of extraction jobs already in flight.
+	assert_eq!(
+		schema["properties"]["facts"]["items"]["properties"]["entities"],
+		serde_json::json!({"type":"array","items":{
+			"type":"object","additionalProperties":false,
+			"required":["name","category","aliases"],
+			"properties":{
+				"name":{"type":"string"},
+				"category":{"type":"string"},
+				"aliases":{"type":"array","items":{"type":"string"}}
+			}
+		}})
+	);
+	let fact = serde_json::json!({
+		"text":"t","kind":"world","learning":"fact",
+		"occurred":{"start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z"},
+		"entities":[{"name":"Kestrel","category":"device","aliases":["Kestrel"," KESTREL ","","K-1"]}],
+		"evidence":evidence
+	});
+	answer["facts"] = serde_json::json!([fact, fact]);
+	let validator = jsonschema::validator_for(schema).unwrap();
+
+	assert!(validator.is_valid(&answer));
+	let written = roundtrip(answer.clone()).unwrap();
+	assert_eq!(
+		written, answer,
+		"a saved attempt keeps the model's own names"
+	);
+	assert!(validator.is_valid(&written));
+
+	let mut unknown = answer.clone();
+	unknown["facts"][0]["entities"][0]["kind"] = serde_json::json!("x");
+	assert!(!validator.is_valid(&unknown) && roundtrip(unknown).is_err());
+	let mut unnamed = answer;
+	let entity = unnamed["facts"][0]["entities"][0].as_object_mut().unwrap();
+	entity.remove("name");
+	assert!(!validator.is_valid(&unnamed) && roundtrip(unnamed).is_err());
+}
+
 #[test]
 fn the_extraction_contract_offers_no_derived_kind_or_verification() {
 	let format = extraction::Extraction::response_format();
