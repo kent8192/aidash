@@ -31,7 +31,7 @@ pub(crate) struct Detail {
 	pub edits: Vec<Edit>,
 	pub verdicts: Vec<VerdictRecord>,
 	/// Set while the Task stands failed with an attempt that a person may
-	/// continue.
+	/// continue, for a reader who may control its Run.
 	pub stopped: Option<StoppedAttempt>,
 }
 
@@ -159,12 +159,8 @@ pub(crate) async fn detail(tx: &mut dyn TransactionExecutor, task: &Task) -> Res
 		row.try_get::<Option<Value>>(column)
 			.map(|value| value.unwrap_or_else(|| serde_json::json!([])))
 	};
-	let stopped = match task.status {
-		TaskStatus::Failed => resume::stopped_in(tx, task.id).await?,
-		_ => None,
-	};
 	Ok(Detail {
-		stopped,
+		stopped: None,
 		goal: task.goal.clone(),
 		edits: serde_json::from_value(read("goal_history")?)?,
 		verdicts: serde_json::from_value(read("goal_verdicts")?)?,

@@ -68,6 +68,10 @@ struct SavedResume {
 	/// The executing Node refused it, so the Task ended again as it was.
 	#[serde(default)]
 	refused: bool,
+	/// It was sent more than once, so a refusal no longer proves that no send
+	/// started the attempt.
+	#[serde(default)]
+	resent: bool,
 }
 
 impl SavedResume {
@@ -264,7 +268,8 @@ pub(crate) struct Acknowledge {
 
 const NOTE_MAX_CHARS: usize = 2000;
 
-pub(super) async fn stopped_in(
+/// Only for a reader who may control the Run: it names the Run's tool calls.
+pub(crate) async fn stopped_in(
 	tx: &mut dyn TransactionExecutor,
 	task: Uuid,
 ) -> Result<Option<StoppedAttempt>> {
@@ -460,7 +465,9 @@ pub(super) async fn resume_task(
 		.filter(|saved| saved.settlement_id == settlement.id().as_uuid());
 	if retry {
 		return match saved {
-			Some(saved) if saved.operation_id == operation_id && !saved.refused => {
+			Some(mut saved) if saved.operation_id == operation_id && !saved.refused => {
+				saved.resent = true;
+				save(tx, binding.grant_id, &saved, task.revision).await?;
 				Ok(Resumed::Replayed(Some(Resend {
 					grant_id: binding.grant_id,
 					resume: saved.remote(),
@@ -514,6 +521,7 @@ pub(super) async fn resume_task(
 		outcome: ended.try_get("outcome")?,
 		outcome_reason: ended.try_get("outcome_reason")?,
 		refused: false,
+		resent: false,
 	};
 	save(tx, binding.grant_id, &saved, task.revision + 1).await?;
 	Ok(Resumed::Restarted(Some(Resend {
@@ -545,8 +553,10 @@ async fn save(
 	Ok(())
 }
 
-/// The executing Node refused `resume`, so no attempt started. The Task ends
-/// again with the settlement it has, and a person can ask again.
+/// The executing Node refused the only send of `resume`, so no attempt started.
+/// The Task ends again with the settlement it has, and a person can ask again.
+/// After a second send the first may have started the attempt unheard: the Task
+/// then stays with the Run until that ends or a person cancels it.
 pub(crate) async fn withdraw_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -565,6 +575,7 @@ pub(crate) async fn withdraw_in(
 	};
 	let Some(mut saved) = binding.resume.filter(|saved| {
 		!saved.refused
+			&& !saved.resent
 			&& saved.settlement_id == resume.settlement_id
 			&& saved.operation_id == resume.operation_id
 	}) else {
@@ -610,8 +621,9 @@ fn replays(run: &Run, settlement: SettlementId, operation: Uuid) -> Result<bool>
 
 /// Restart a Run this Node executes for another Home. The Home authorized it;
 /// this Node checks that the record is the Run's own failed attempt, and what
-/// only this Node knows: its Budgets and the Run's calls. The caller has
-/// proven the grant and the Run's lease, and that no Safety Stop holds it.
+/// only this Node knows: its Safety Stops, its Budgets and the Run's calls. The
+/// caller has proven the grant and the Run's lease. A repeated request is
+/// answered before any of these, since its attempt already started.
 pub(crate) async fn resume_received_in(
 	tx: &mut dyn TransactionExecutor,
 	run: Run,
@@ -640,6 +652,9 @@ pub(crate) async fn resume_received_in(
 		return Err(Error::Conflict(
 			"Execution has not settled as failed".into(),
 		));
+	}
+	if subnodes::safety_paused(&mut *tx, run.id, LockType::NoKeyUpdate).await? {
+		return Err(refused(ResumeDenied::ResourcesUnavailable));
 	}
 	if !budget_open(&mut *tx, run.id).await? {
 		return Err(refused(ResumeDenied::BudgetUnavailable));

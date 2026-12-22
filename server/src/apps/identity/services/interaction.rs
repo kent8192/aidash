@@ -878,9 +878,16 @@ pub(crate) async fn task_goal(
 		let resource = access.task_resource(&task).await?;
 		access.require(&resource, "task.read").await?;
 		let Some(update) = change else {
-			return goals::detail(&mut **access.tx, &task)
-				.await
-				.map(|detail| (detail, None));
+			let mut detail = goals::detail(&mut **access.tx, &task).await?;
+			if task.status == aidash_domain::TaskStatus::Failed
+				&& let Some(run) = settled_run(&mut access, id).await?
+			{
+				let run = access.resource("run", run, resource.attributes);
+				if access.decide_hint(&run, "run.control").await? {
+					detail.stopped = goals::resume::stopped_in(&mut **access.tx, id).await?;
+				}
+			}
+			return Ok((detail, None));
 		};
 		let authority = match resumable {
 			Some((run, proven)) => {
@@ -937,17 +944,10 @@ pub(crate) async fn acknowledge_call(
 		access.require(&thread, "thread.read").await?;
 		let resource = access.task_resource(&task).await?;
 		access.require(&resource, "task.read").await?;
-		let settled = crate::apps::execution::repositories::settlement::latest_for_task_in(
-			&mut **access.tx,
-			id,
-		)
-		.await?;
-		let Some(aidash_domain::settlement::SettlementOutcome::RunAttempt { run_id, .. }) =
-			settled.as_ref().map(|settled| settled.outcome())
-		else {
-			return Err(Error::Conflict("Task has no settled attempt".into()));
-		};
-		let run = access.resource("run", *run_id, resource.attributes.clone());
+		let run = settled_run(&mut access, id)
+			.await?
+			.ok_or_else(|| Error::Conflict("Task has no settled attempt".into()))?;
+		let run = access.resource("run", run, resource.attributes);
 		access.require(&run, "run.control").await?;
 		goals::resume::acknowledge_in(
 			&mut **access.tx,
@@ -958,10 +958,26 @@ pub(crate) async fn acknowledge_call(
 			&input,
 		)
 		.await?;
-		goals::detail(&mut **access.tx, &task).await
+		let mut detail = goals::detail(&mut **access.tx, &task).await?;
+		detail.stopped = goals::resume::stopped_in(&mut **access.tx, id).await?;
+		Ok(detail)
 	}
 	.await;
 	access.finish(result).await
+}
+
+/// The Run whose attempt `task` last ended on.
+async fn settled_run(access: &mut Access, task: Uuid) -> Result<Option<Uuid>> {
+	use aidash_domain::settlement::SettlementOutcome;
+	let settled = crate::apps::execution::repositories::settlement::latest_for_task_in(
+		&mut **access.tx,
+		task,
+	)
+	.await?;
+	Ok(settled.and_then(|settled| match settled.outcome() {
+		SettlementOutcome::RunAttempt { run_id, .. } => Some(*run_id),
+		_ => None,
+	}))
 }
 
 /// Tell the executing Node to go on. The Home keeps the resume until then: an

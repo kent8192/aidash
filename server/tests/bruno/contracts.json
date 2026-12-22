@@ -75862,7 +75862,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Set while the Task stands failed with an attempt that a person may\ncontinue."
+                "description": "Set while the Task stands failed with an attempt that a person may\ncontinue, for a reader who may control its Run."
               },
               "verdicts": {
                 "items": {
@@ -76155,7 +76155,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Set while the Task stands failed with an attempt that a person may\ncontinue."
+                "description": "Set while the Task stands failed with an attempt that a person may\ncontinue, for a reader who may control its Run."
               },
               "verdicts": {
                 "items": {
@@ -80310,7 +80310,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Set while the Task stands failed with an attempt that a person may\ncontinue."
+                "description": "Set while the Task stands failed with an attempt that a person may\ncontinue, for a reader who may control its Run."
               },
               "verdicts": {
                 "items": {
@@ -82285,7 +82285,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Set while the Task stands failed with an attempt that a person may\ncontinue."
+                "description": "Set while the Task stands failed with an attempt that a person may\ncontinue, for a reader who may control its Run."
               },
               "verdicts": {
                 "items": {
@@ -88796,7 +88796,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Set while the Task stands failed with an attempt that a person may\ncontinue."
+                "description": "Set while the Task stands failed with an attempt that a person may\ncontinue, for a reader who may control its Run."
               },
               "verdicts": {
                 "items": {

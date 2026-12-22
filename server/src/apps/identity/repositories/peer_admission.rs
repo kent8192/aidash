@@ -1380,10 +1380,10 @@ impl PeerAdmissionRepository for Repository<'_> {
 					RemoteExecutionControl::Pause
 						| RemoteExecutionControl::Resume
 						| RemoteExecutionControl::ResumeGoal { .. }
-						| RemoteExecutionControl::ResumeSettlement { .. }
 						| RemoteExecutionControl::Recompact { .. }
 				) {
-					// A Home pause would overwrite the control source that protects the Safety Stop.
+					// A repeated ResumeSettlement is answered under a Safety Stop too, so
+					// `resume_received_in` checks for one itself. A Home pause would overwrite the control source that protects the Safety Stop.
 					require_no_safety_stop(&mut **tx, id, LockType::NoKeyUpdate).await?;
 				}
 				let run = match action {
