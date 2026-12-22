@@ -470,32 +470,6 @@ impl StepAuthority {
 	}
 }
 
-/// Whose Anthropic API key a seat's call carries. A job keeps the owner it was
-/// admitted with, so replacing the key later does not rewrite who was refused.
-async fn seat_secret_scope(
-	access: &mut Access,
-	auth_mode: aidash_domain::external_agent::ExternalAgentAuthMode,
-	admitted: Option<&Value>,
-) -> Result<Option<aidash_domain::external_agent::SecretOwnerScope>> {
-	if auth_mode != aidash_domain::external_agent::ExternalAgentAuthMode::ApiKeyGateway {
-		return Ok(None);
-	}
-	if let Some(input) = admitted {
-		return Ok(serde_json::from_value(input["secret_scope"].clone())?);
-	}
-	let tenant = access.identity.tenant.clone();
-	let subject = access.identity.subject.clone();
-	Ok(
-		crate::apps::execution::repositories::external_agent_profiles::effective_api_key(
-			&mut **access.tx,
-			&tenant,
-			&subject,
-		)
-		.await?
-		.map(|key| key.owner),
-	)
-}
-
 fn unavailable_thread_search(thread: Uuid, disabled: bool) -> Value {
 	let mut result = json!({"thread_id":thread, "matches":[], "estimated_tokens":0,
 		"truncated":false, "thread":{"status":"unavailable", "cause":if disabled {"disabled"} else {"missing"}}});
@@ -2066,7 +2040,6 @@ impl WorkerAuthority {
 					&profile_key,
 				)
 				.await?;
-			let secret_scope = seat_secret_scope(&mut access, request.seat.auth_mode, None).await?;
 			if !store
 				.capabilities
 				.0
@@ -2103,7 +2076,6 @@ impl WorkerAuthority {
 					profile_id: profile_id.to_owned(),
 					profile_key: profile_key.clone(),
 					credential_generation,
-					secret_scope,
 					seat: request.seat,
 					key: request.idempotency_key,
 					seconds: store.capabilities.0.operation_seconds,
@@ -2123,7 +2095,8 @@ impl WorkerAuthority {
 					result: output,
 					profile: profile_key,
 					credential_generation,
-					secret_scope,
+					// The key is chosen when the job is sent.
+					secret_scope: None,
 				},
 			)
 		}
@@ -2166,7 +2139,7 @@ impl WorkerAuthority {
 				)
 				.await?;
 			let secret_scope =
-				seat_secret_scope(&mut access, seat.auth_mode, Some(&operation.input)).await?;
+				aidash_application::external_agent::gateway_key_owner(&operation.result);
 			let mut view = aidash_application::external_agent::view(
 				operation.id,
 				&operation.state,

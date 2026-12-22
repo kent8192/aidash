@@ -659,15 +659,37 @@ impl OperationReconciliationScope for Scope<'_> {
 	async fn external_agent_claude_gateway(
 		&mut self,
 		operation: Uuid,
-	) -> Result<Option<aidash_application::external_agent::ExternalAgentGateway>> {
+		pinned: Option<aidash_domain::external_agent::SecretOwnerScope>,
+	) -> Result<
+		Option<(
+			aidash_application::external_agent::ExternalAgentGateway,
+			aidash_domain::external_agent::SecretOwnerScope,
+		)>,
+	> {
 		use aidash_domain::external_agent::{
 			CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, GATEWAY_HEADER, TOOL,
 		};
 		let tenant = self.access.identity.tenant.clone();
 		let subject = self.access.identity.subject.clone();
-		let tenant_secrets = self.store.tenant_secrets.as_ref().ok_or_else(|| {
+		let unavailable = || {
 			aidash_application::Error::Invalid(aidash_domain::tenant_secrets::UNAVAILABLE.into())
-		})?;
+		};
+		let tenant_secrets = self.store.tenant_secrets.as_ref().ok_or_else(unavailable)?;
+		let owner = match pinned {
+			Some(owner) => owner,
+			None => {
+				external_agent_profiles::effective_api_key(
+					self.access.tx.as_mut(),
+					&tenant,
+					&subject,
+				)
+				.await?
+				.ok_or_else(unavailable)?
+				.owner
+			}
+		};
+		let (person, secret_owner) =
+			crate::apps::execution::repositories::egress::key_of(owner, &subject);
 		// Pre-validate that an active `anthropic_api_key` Tenant Secret permitting
 		// `https://api.anthropic.com` exists before spawning any Pod.
 		let call =
@@ -675,9 +697,9 @@ impl OperationReconciliationScope for Scope<'_> {
 		let _ = tenant_secrets
 			.call_secret_for(
 				&tenant,
-				Some(&subject),
+				person,
 				CLAUDE_API_KEY_SECRET,
-				aidash_domain::tool::SecretOwner::Any,
+				secret_owner,
 				CLAUDE_API_ORIGIN,
 				call,
 			)
@@ -699,15 +721,17 @@ impl OperationReconciliationScope for Scope<'_> {
 				.id,
 			&tenant,
 			&subject,
+			owner,
 			exp,
 		)
 		.await?;
-		Ok(Some(
+		Ok(Some((
 			aidash_application::external_agent::ExternalAgentGateway {
 				base_url: format!("{origin}/v3/external-agent-gateway/{operation}"),
 				headers: [(GATEWAY_HEADER.to_owned(), token)].into(),
 			},
-		))
+			owner,
+		)))
 	}
 	async fn event(&mut self, data: Value) -> Result<()> {
 		self.store

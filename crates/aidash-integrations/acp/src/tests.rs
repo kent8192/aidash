@@ -984,6 +984,25 @@ async fn prompt_records_structured_rate_limit_api_key_rejected_and_unknown_reaso
 			json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": null}),
 		),
 		(
+			super::ErrorCode::INTERNAL_ERROR,
+			json!({"httpStatus": 503, "retryAfterSecs": 30}),
+			TurnError::RateLimited {
+				retry_after_secs: Some(30),
+			},
+			json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": 30}),
+		),
+		// Without a time to come back, the outage is not a throttle.
+		(
+			super::ErrorCode::INTERNAL_ERROR,
+			json!({"httpStatus": 503}),
+			TurnError::AdapterReason {
+				reason: "service_unavailable".into(),
+				resets_at_unix: None,
+				retry_after_secs: None,
+			},
+			json!({"phase": "response", "error": "service_unavailable"}),
+		),
+		(
 			super::ErrorCode::AUTH_REQUIRED,
 			json!({"reason": "api_key_rejected"}),
 			TurnError::ApiKeyRejected,

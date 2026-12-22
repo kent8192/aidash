@@ -58,6 +58,15 @@ impl std::fmt::Debug for ExternalAgentGateway {
 	}
 }
 
+/// Whose API key a Gateway-mode job uses. It is saved with the Operation before the
+/// job is first sent, so it also says that the Runner may already have the job.
+const GATEWAY_KEY_OWNER: &str = "gateway_key_owner";
+
+/// The owner of the API key that `result`'s job was sent with.
+pub fn gateway_key_owner(result: &Value) -> Option<SecretOwnerScope> {
+	serde_json::from_value(result[GATEWAY_KEY_OWNER].clone()).ok()
+}
+
 /// A settled exchange from the current Run and external account.
 pub struct Continuation {
 	pub delegation_id: Uuid,
@@ -199,8 +208,6 @@ pub struct DirectSeatAdmission {
 	pub profile_id: String,
 	pub profile_key: AcpProfileKey,
 	pub credential_generation: u64,
-	/// Whose API key the Gateway injects, when the seat uses one.
-	pub secret_scope: Option<SecretOwnerScope>,
 	pub seat: ExternalAgentSnapshot,
 	pub key: String,
 	pub seconds: u64,
@@ -361,7 +368,6 @@ pub async fn admit_direct_seat<O: Send>(
 				"profile_id": request.profile_id,
 				"profile_key": request.profile_key,
 				"credential_generation": request.credential_generation,
-				"secret_scope": request.secret_scope,
 				"authorization_basis": request.seat.authorization,
 				"job": job,
 				"materials": materials,
@@ -387,6 +393,7 @@ pub fn view(id: Uuid, state: &str, result: &Value) -> Value {
 		}
 		object.remove("runner_acknowledged");
 		object.remove("runner_capabilities");
+		object.remove(GATEWAY_KEY_OWNER);
 		object.insert("operation_id".into(), json!(id));
 		object.entry("status").or_insert_with(|| json!(state));
 	}
@@ -404,6 +411,12 @@ struct Observation {
 	#[serde(default)]
 	artifacts: Vec<TransferFile>,
 	artifacts_error: Option<String>,
+	/// What became of the job's files: `collected`, `absent` or `not_collected`.
+	#[serde(default)]
+	artifacts_state: Option<String>,
+	/// The exit code of the harness's process, when its end was observed.
+	#[serde(default)]
+	exit_code: Option<i64>,
 	/// The harness's permission requests still waiting for an answer.
 	#[serde(default)]
 	permissions: Vec<PendingPermission>,
@@ -675,10 +688,7 @@ fn api_key_missing() -> String {
 /// Names the key that was refused by its owner, so a person does not go and
 /// change a Tenant Secret when their own key was the one in use.
 fn api_key_rejected(operation: &Snapshot) -> String {
-	let owner =
-		serde_json::from_value::<Option<SecretOwnerScope>>(operation.input["secret_scope"].clone())
-			.unwrap_or_default();
-	let key = match owner {
+	let key = match gateway_key_owner(&operation.result) {
 		Some(SecretOwnerScope::Personal) => "the personal secret",
 		Some(SecretOwnerScope::Tenant) => "the Tenant Secret",
 		None => "the secret",
@@ -704,6 +714,9 @@ enum ExternalAgentPlan {
 		permission_wait: Option<u64>,
 		claude_api_key_gateway: bool,
 		gateway: Option<ExternalAgentGateway>,
+		/// The key is gone, but an earlier pass may have sent the job. Only the
+		/// Runner knows, so ask it instead of sending the job or giving up.
+		sent_without_key: bool,
 	},
 }
 
@@ -750,11 +763,16 @@ pub(crate) async fn reconcile(
 			None
 		};
 		let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
+		let key_owner = gateway_key_owner(&operation.result);
 		let mut gateway = None;
+		let mut sent_without_key = false;
 		if let Some(recovery) = &replay {
 			if !recovery.submitted && !cancelling && claude_api_key_gateway {
-				match scope.external_agent_claude_gateway(operation.id).await {
-					Ok(found) => gateway = found,
+				match scope
+					.external_agent_claude_gateway(operation.id, key_owner)
+					.await
+				{
+					Ok(found) => gateway = found.map(|(gateway, _)| gateway),
 					Err(ref error) if is_secret_unavailable(error) => {}
 					Err(error) => return Err(error),
 				}
@@ -764,17 +782,24 @@ pub(crate) async fn reconcile(
 			&& operation.result["dispatch_pending"] == true
 			&& claude_api_key_gateway
 		{
-			match scope.external_agent_claude_gateway(id).await {
-				Ok(Some(found)) => gateway = Some(found),
-				Ok(None) => {
-					api_key_required(&mut operation);
-					return persist(&mut *scope, &operation, &before).await;
-				}
-				Err(ref error) if is_secret_unavailable(error) => {
-					api_key_required(&mut operation);
-					return persist(&mut *scope, &operation, &before).await;
-				}
+			let found = match scope.external_agent_claude_gateway(id, key_owner).await {
+				Ok(found) => found,
+				Err(ref error) if is_secret_unavailable(error) => None,
 				Err(error) => return Err(error),
+			};
+			match found {
+				Some((found, owner)) => {
+					gateway = Some(found);
+					if key_owner.is_none() {
+						operation.result[GATEWAY_KEY_OWNER] = json!(owner);
+						persist(&mut *scope, &operation, &before).await?;
+					}
+				}
+				None if key_owner.is_some() => sent_without_key = true,
+				None => {
+					api_key_required(&mut operation);
+					return persist(&mut *scope, &operation, &before).await;
+				}
 			}
 		}
 		plan = ExternalAgentPlan::Active {
@@ -785,6 +810,7 @@ pub(crate) async fn reconcile(
 			declined,
 			claude_api_key_gateway,
 			gateway,
+			sent_without_key,
 		};
 		Ok(())
 	}
@@ -836,6 +862,7 @@ pub(crate) async fn reconcile(
 			permission_wait,
 			claude_api_key_gateway,
 			gateway,
+			sent_without_key,
 		} => {
 			let health = runner.request("GET", "/v1/health", None).await?;
 			if expected.runner_instance.as_deref() != Some(instance(&health)?) {
@@ -885,6 +912,17 @@ pub(crate) async fn reconcile(
 				runner
 					.request("POST", &format!("{path}/cancel"), None)
 					.await?
+			} else if sent_without_key {
+				let found = runner.request("GET", &path, None).await?;
+				if found["status"] == "absent" {
+					// A cancelled receipt keeps a request that is still on its way
+					// from starting the job after this answer.
+					runner
+						.request("POST", &format!("{path}/cancel"), None)
+						.await?
+				} else {
+					found
+				}
 			} else if expected.result["dispatch_pending"] == true {
 				let materials: Vec<ResolvedMaterial> = if expected.input["materials"].is_null() {
 					vec![]
@@ -978,7 +1016,9 @@ pub(crate) async fn reconcile(
 					}
 					if let Some(reply) = &observation.reply {
 						let precheck = reply.result(&expected);
+						// A sign-in does not settle what a queued prompt already did.
 						if precheck["status"] == "authentication_required"
+							&& !reply.prompt_queued
 							&& !claude_api_key_gateway
 							&& !cancelling
 						{
@@ -1018,6 +1058,13 @@ pub(crate) async fn reconcile(
 					return Ok(());
 				}
 				let before = operation.state.clone();
+				let key_owner = operation.result[GATEWAY_KEY_OWNER].clone();
+				let ended = observation.state.settled().then(|| {
+					[
+						("artifacts_state", json!(observation.artifacts_state)),
+						("exit_code", json!(observation.exit_code)),
+					]
+				});
 				match observation.state {
 					State::AwaitingFiles => match staging_outcome.expect("staging outcome") {
 						StagingOutcome::Started => {
@@ -1109,7 +1156,8 @@ pub(crate) async fn reconcile(
 						};
 						operation.state = match result["status"].as_str() {
 							Some("authentication_required") if claude_api_key_gateway => {
-								let missing = !reply.prompt_queued;
+								// A job that was sent with a key had that key refused.
+								let missing = !reply.prompt_queued && key_owner.is_null();
 								result["status"] = json!(if missing {
 									"anthropic_api_key_required"
 								} else {
@@ -1183,6 +1231,10 @@ pub(crate) async fn reconcile(
 						.into();
 						operation.result = result;
 					}
+					State::Cancelled if sent_without_key && !cancelling => {
+						api_key_required(&mut operation);
+						operation.result["runner_acknowledged"] = json!(false);
+					}
 					State::Cancelled => settled(&mut operation, "cancelled", true),
 					State::Failed => settled(&mut operation, "failed", true),
 					State::Uncertain => {
@@ -1247,6 +1299,15 @@ pub(crate) async fn reconcile(
 								operation.result["runner_capabilities"].clone();
 						}
 						operation.result = next;
+					}
+				}
+				if !key_owner.is_null() {
+					operation.result[GATEWAY_KEY_OWNER] = key_owner;
+				}
+				// A person who settles the turn sees whether it left files behind.
+				for (name, value) in ended.into_iter().flatten() {
+					if !value.is_null() {
+						operation.result[name] = value;
 					}
 				}
 				persist(&mut *scope, &operation, &before).await

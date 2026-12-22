@@ -8,6 +8,12 @@ pub(super) fn migration() -> Migration {
 		.add_dependency("execution", "0322_merge_provider_usage")
 		.database_only(true)
 		.atomic(true)
+		// Whose API key an External Agent job was sent with.
+		.add_operation(Operation::AddColumn {
+			table: "workload_egress_credentials".into(),
+			column: ColumnDefinition::new("key_owner", FieldType::Text),
+			mysql_options: None,
+		})
 		.add_operation(Operation::CreateTable {
 			name: "external_agent_profiles".into(),
 			columns: vec![

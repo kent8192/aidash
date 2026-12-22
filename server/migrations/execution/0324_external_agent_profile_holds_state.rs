@@ -8,6 +8,11 @@ pub(super) fn migration() -> Migration {
 		.add_dependency("execution", "0323_external_agent_profile_holds")
 		.state_only(true)
 		.atomic(true)
+		.add_operation(Operation::AddColumn {
+			table: "workload_egress_credentials".into(),
+			column: ColumnDefinition::new("key_owner", FieldType::Text),
+			mysql_options: None,
+		})
 		.add_operation(Operation::CreateTable {
 			name: "external_agent_profiles".into(),
 			columns: vec![

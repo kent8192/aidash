@@ -476,6 +476,8 @@ fn classify_error_data(data: &serde_json::Value) -> Option<TurnError> {
 		|| error_kind == Some("rate_limited")
 		|| error_kind == Some("rate_limit")
 		|| http_status == Some(429)
+		// A provider that says when to come back asks for back-off (ADR 0193).
+		|| http_status == Some(503) && retry_after_secs.is_some()
 	{
 		return Some(TurnError::RateLimited { retry_after_secs });
 	}
@@ -486,7 +488,11 @@ fn classify_error_data(data: &serde_json::Value) -> Option<TurnError> {
 			retry_after_secs,
 		});
 	}
-	None
+	(http_status == Some(503)).then(|| TurnError::AdapterReason {
+		reason: "service_unavailable".into(),
+		resets_at_unix,
+		retry_after_secs: None,
+	})
 }
 
 impl From<agent_client_protocol::Error> for TurnError {

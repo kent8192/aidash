@@ -158,10 +158,18 @@ pub trait OperationReconciliationScope: Send {
 	fn external_agent_claude_auth_mode(&self) -> aidash_domain::external_agent::ClaudeAuthMode {
 		aidash_domain::external_agent::ClaudeAuthMode::SubscriptionOAuth
 	}
+	/// The Gateway access for a Claude Code job, and whose API key it uses. An
+	/// Operation that was already sent keeps the owner in `pinned`.
 	async fn external_agent_claude_gateway(
 		&mut self,
 		_operation: Uuid,
-	) -> Result<Option<crate::external_agent::ExternalAgentGateway>> {
+		_pinned: Option<aidash_domain::external_agent::SecretOwnerScope>,
+	) -> Result<
+		Option<(
+			crate::external_agent::ExternalAgentGateway,
+			aidash_domain::external_agent::SecretOwnerScope,
+		)>,
+	> {
 		Ok(None)
 	}
 	/// Decide an External Agent harness's permission request as Aidash's own
