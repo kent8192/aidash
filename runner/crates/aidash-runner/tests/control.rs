@@ -2010,7 +2010,10 @@ async fn delete_pod_waits_for_async_pvc_finalizer_and_refuses_stuck_pvc() {
 async fn v3_streamed_layer_checkpoint_returns_tar_empty_when_unbound_and_layer_gone_when_missing() {
 	let cluster = Cluster::default();
 	let root = tempfile::tempdir().unwrap();
-	let server = Server::start(&cluster, root.path()).await;
+	// Configure a tiny checkpoint_max_bytes below archive().len() to prove the
+	// streamed endpoint bypasses the legacy capped exec buffer (#2173).
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"checkpoint_max_bytes": 512})).await;
 	let cases = requests();
 	let ensure_req = cases
 		.iter()

@@ -131,8 +131,18 @@ fn checkpoint_ident(p: &V, checkpoint: &V) -> Reply<String> {
 	}
 }
 
+struct PreparedLayerExec {
+	target: String,
+	container: &'static str,
+	command: Vec<String>,
+	input: Vec<u8>,
+	cap: usize,
+	reader: Option<String>,
+}
+
 impl Controller {
 	pub(super) async fn stream_layer_checkpoint(&self, r: &V) -> Reply<Response> {
+		use futures::StreamExt as _;
 		if r.get("stint_id").is_some() || r["inspect_only"] == true {
 			return Err(bad());
 		}
@@ -145,7 +155,7 @@ impl Controller {
 		}
 		let layer = id(&p["layer_id"])?;
 		let claim = format!("task-layer-{layer}");
-		let _lock = self.execution_lock.lock().await;
+		let lock = self.execution_lock.clone().lock_owned().await;
 		let Some(volume) = self
 			.kube
 			.get_claim(&claim)
@@ -193,14 +203,51 @@ impl Controller {
 		}
 		let mut req = r.clone();
 		req["stint_id"] = json!(ident);
-		let bytes = self.layer_exec(&req, false).await?;
+		let prepared = self.prepare_layer_exec(&req, false).await?;
+		let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(8);
+		let kube = self.kube.clone();
+		tokio::spawn(async move {
+			let _lock = lock;
+			let outcome = kube
+				.exec_stdout_stream(
+					Exec {
+						pod: prepared.target.clone(),
+						container: prepared.container.into(),
+						command: prepared.command,
+						input: prepared.input,
+						cap: 8192,
+						deadline: Duration::from_secs(1800),
+					},
+					tx.clone(),
+				)
+				.await;
+			if let Some(uid) = prepared.reader {
+				let _ = kube
+					.delete(&prepared.target, &uid, Duration::from_secs(60))
+					.await;
+			}
+			if !matches!(outcome, Outcome::Remote(status) if status.status.as_deref() == Some("Success"))
+			{
+				let _ = tx
+					.send(Err(std::io::Error::other("Task Layer archive read failed")))
+					.await;
+			}
+		});
+		let first = match rx.recv().await {
+			Some(Ok(chunk)) if !chunk.is_empty() => chunk,
+			_ => return Err(unavailable()),
+		};
+		let body_stream = futures::stream::once(async move { Ok::<_, std::io::Error>(first) })
+			.chain(futures::stream::unfold(rx, |mut rx| async move {
+				rx.recv().await.map(|item| (item, rx))
+			}));
 		Ok(axum::response::Response::builder()
 			.status(StatusCode::OK)
 			.header(axum::http::header::CONTENT_TYPE, "application/x-tar")
-			.body(axum::body::Body::from(bytes))
+			.body(axum::body::Body::from_stream(body_stream))
 			.unwrap())
 	}
-	async fn layer_exec(&self, r: &V, writable: bool) -> Reply<Vec<u8>> {
+	async fn prepare_layer_exec(&self, r: &V, writable: bool) -> Reply<PreparedLayerExec> {
 		let p = &r["placement"];
 		let pod = name(p);
 		let layer = id(&p["layer_id"])?;
@@ -400,20 +447,31 @@ impl Controller {
 				},
 			)
 		};
+		Ok(PreparedLayerExec {
+			target,
+			container,
+			command,
+			input,
+			cap,
+			reader,
+		})
+	}
+	async fn layer_exec(&self, r: &V, writable: bool) -> Reply<Vec<u8>> {
+		let prepared = self.prepare_layer_exec(r, writable).await?;
 		let out = self
 			.kube
 			.exec(Exec {
-				pod: target.clone(),
-				container: container.into(),
-				command,
-				input,
-				cap,
+				pod: prepared.target.clone(),
+				container: prepared.container.into(),
+				command: prepared.command,
+				input: prepared.input,
+				cap: prepared.cap,
 				deadline: Duration::from_secs(1800),
 			})
 			.await;
-		if let Some(uid) = reader {
+		if let Some(uid) = prepared.reader {
 			self.kube
-				.delete(&target, &uid, Duration::from_secs(60))
+				.delete(&prepared.target, &uid, Duration::from_secs(60))
 				.await
 				.map_err(|_| unavailable())?
 		}
