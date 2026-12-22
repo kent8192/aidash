@@ -1,5 +1,5 @@
 //! Project the caller's readable top-level Threads into independently paged columns.
-use super::card_work::{CardWork, Waits};
+use super::card_work::{CardWork, Sources, Waits};
 use crate::{
 	Result,
 	authorization::{access::Access, execution::conductor::Saved},
@@ -552,6 +552,7 @@ async fn progress(
 	access: &mut Access,
 	root: Uuid,
 	ids: &HashSet<Uuid>,
+	sources: &mut Sources,
 ) -> Result<(Vec<aidash_domain::intervention::Summary>, bool, bool)> {
 	use aidash_domain::{
 		RunState, WaitingState,
@@ -608,6 +609,7 @@ async fn progress(
 			if !access.run_visible(&m).await? {
 				continue;
 			}
+			sources.run(&m);
 			let thread = access.thread(m.thread_id).await?;
 			let resource = access.resource("run", m.id, thread.attributes);
 			if summary.resolvers.contains(&Resolver::RunControl)
@@ -664,7 +666,10 @@ async fn card(
 	if !access.task_visible(&root).await? {
 		return Ok(None);
 	}
-	Ok(place(access, row, root, cutoff)
+	let ended = ended_at(access, undated(&row, &root).into_iter().collect())
+		.await?
+		.remove(&root.id);
+	Ok(place(access, row, root, ended, cutoff)
 		.await?
 		.map(|placed| placed.card))
 }
@@ -677,40 +682,74 @@ pub(super) struct Placed {
 	pub(super) team: Option<Saved>,
 	pub(super) work: CardWork,
 	pub(super) waits: Waits,
+	/// The Runs that say whether the Card is stopped.
+	pub(super) sources: Sources,
 }
 
-/// Place a Card whose Thread and Root the caller has checked. `None` means the
-/// Card ended before `cutoff`, or that nothing says when it did.
-pub(super) async fn place(
+struct Ended {
+	root: Uuid,
+	at: DateTime<Utc>,
+}
+crate::native_record!(Ended { root, at });
+
+/// The Root of an ended Card whose Thread does not record when it ended.
+pub(super) fn undated(row: &Candidate, root: &Task) -> Option<Uuid> {
+	(!row.conducted && Ending::from_root(root.status).is_some()).then_some(root.id)
+}
+
+/// When `roots` ended, by their Task events. One statement dates them all: a Node
+/// keeps every Card it ever ended.
+pub(super) async fn ended_at(
 	access: &mut Access,
-	row: Candidate,
-	root: Task,
-	cutoff: Option<DateTime<Utc>>,
-) -> Result<Option<Placed>> {
-	let ending = Ending::from_root(root.status);
-	let at = if !row.conducted && ending.is_some() {
-		let sql = Query::select()
-			.column(Alias::new("created_at"))
+	roots: Vec<Uuid>,
+) -> Result<BTreeMap<Uuid, DateTime<Utc>>> {
+	if roots.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	let rows: Vec<Ended> = native::query_as(
+		&Query::select()
+			.distinct_on([(Alias::new("tasks"), Alias::new("id"))])
+			.expr_as(Expr::col(("tasks", "id")), Alias::new("root"))
+			.expr_as(Expr::col(("events", "created_at")), Alias::new("at"))
 			.from(Alias::new("events"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(row.id)))
-			.and_where(Expr::col("kind").is_in([
+			.inner_join(
+				"tasks",
+				Expr::col(("events", "thread_id")).equals(("tasks", "thread_id")),
+			)
+			.and_where(Expr::col(("tasks", "id")).is_in(roots.into_iter().map(Expr::value)))
+			.and_where(Expr::col(("events", "kind")).is_in([
 				"task.completed",
 				"task.updated",
 				"task.abandoned",
 			]))
-			.and_where(
-				Expr::cust("COALESCE(data->'task'->>'id',data->>'id')").eq(root.id.to_string()),
-			)
-			.and_where(
-				Expr::cust("COALESCE(data->'task'->>'status',data->>'status')")
-					.eq(root.status.as_str()),
-			)
-			.order_by(Alias::new("sequence"), Order::Desc)
-			.limit(1)
-			.to_string(PostgresQueryBuilder);
-		native::query_scalar(&sql)
-			.scalar_optional(&mut **access.tx)
-			.await?
+			.and_where(Expr::cust(
+				"COALESCE(events.data->'task'->>'id',events.data->>'id') = tasks.id::text",
+			))
+			.and_where(Expr::cust(
+				"COALESCE(events.data->'task'->>'status',events.data->>'status') = tasks.status",
+			))
+			.order_by(("tasks", "id"), Order::Asc)
+			.order_by(("events", "sequence"), Order::Desc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	Ok(rows.into_iter().map(|row| (row.root, row.at)).collect())
+}
+
+/// Place a Card whose Thread and Root the caller has checked. `ended` is what
+/// [`ended_at`] knows of it. `None` means the Card ended before `cutoff`, or that
+/// nothing says when it did.
+pub(super) async fn place(
+	access: &mut Access,
+	row: Candidate,
+	root: Task,
+	ended: Option<DateTime<Utc>>,
+	cutoff: Option<DateTime<Utc>>,
+) -> Result<Option<Placed>> {
+	let ending = Ending::from_root(root.status);
+	let at = if !row.conducted && ending.is_some() {
+		ended
 	} else {
 		row.closed_at
 	};
@@ -763,16 +802,21 @@ pub(super) async fn place(
 	let latest: Option<crate::domain::RunMetadata> = crate::database::query_as(&sql)
 		.fetch_optional(&mut **access.tx)
 		.await?;
-	let legacy_pause =
-		if let Some(run) = latest {
-			run.control == aidash_domain::RunControl::Paused
-				&& !run.causes.current_wait.as_ref().is_some_and(|wait| {
-					wait.kind == aidash_domain::run_state::WaitKind::IdentityStatus
-				}) && access.run_visible(&run).await?
-		} else {
-			false
-		};
-	let (interventions, blocked, can_act) = progress(access, root.id, &ids).await?;
+	let mut sources = Sources::default();
+	let mut legacy_pause = false;
+	if let Some(run) = latest
+		&& run.control == aidash_domain::RunControl::Paused
+		&& !run
+			.causes
+			.current_wait
+			.as_ref()
+			.is_some_and(|wait| wait.kind == aidash_domain::run_state::WaitKind::IdentityStatus)
+		&& access.run_visible(&run).await?
+	{
+		sources.run(&run);
+		legacy_pause = true;
+	}
+	let (interventions, blocked, can_act) = progress(access, root.id, &ids, &mut sources).await?;
 	let root_paused = blocked || legacy_pause && interventions.is_empty();
 	let column = CardState {
 		conducted: row.conducted,
@@ -861,6 +905,7 @@ pub(super) async fn place(
 		team,
 		work,
 		waits,
+		sources,
 	}))
 }
 

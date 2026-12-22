@@ -1665,9 +1665,30 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 	}
 
 	// A Script's Run keeps what it read, so losing a Task later closes the Run.
+	let question = Uuid::new_v4();
+	sqlx::query("INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at) VALUES ($1,$2,$3,$4,'QUESTION','Which edition?',$5,now())")
+		.bind(question).bind(tenant).bind(thread).bind(seen.id).bind(question.to_string()).execute(env.driver()).await.unwrap();
+	sqlx::query("UPDATE task_executions SET pending_human_request_id = $1 WHERE id = $2")
+		.bind(question)
+		.bind(seen.id)
+		.execute(env.driver())
+		.await
+		.unwrap();
 	let script = script_run_token(&env, &alice, &consumer);
 	let (_, report) = graphql_token(&env, &script, query, json!({"node":alpha})).await;
 	assert!(report["errors"].is_null(), "{report}");
+	assert_eq!(
+		report["data"]["workReport"]["kanban_columns"]["your_turn"],
+		1
+	);
+	assert_eq!(
+		env.count(&format!(
+			"SELECT count(*) FROM app_run_reads WHERE run_id='{}' AND source LIKE '%human_request%{question}%'",
+			consumer.id
+		))
+		.await,
+		1
+	);
 	let sources: Vec<(Uuid, Uuid)> = sqlx::query_as(
 		"SELECT thread_id, resource_id FROM authorization_run_reads WHERE run_id = $1 AND resource_kind = 'task'",
 	)
@@ -1676,6 +1697,29 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 	.await
 	.unwrap();
 	assert_eq!(sources, [(thread, seen.task_id)]);
+
+	// The question placed the Card, so losing it closes the Script's Run too.
+	let runs = "{ runs { items { id } } }";
+	let lists_consumer = |page: &Value| {
+		page["data"]["runs"]["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|row| row["id"] == consumer.id.to_string())
+	};
+	let before = env.graphql(&alice, runs, json!({})).await;
+	assert!(lists_consumer(&before), "{before}");
+	let mut policy = two_node_policy(tenant, None);
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "deny-question",
+		"effect": "deny",
+		"subjects": {"ids": ["alice"]},
+		"actions": ["human.read"],
+		"resources": {"kinds": ["*"]}
+	}));
+	env.replace_policy(&auth, tenant, policy).await;
+	let after = env.graphql(&alice, runs, json!({})).await;
+	assert!(!lists_consumer(&after), "{after}");
 
 	// Rights are read live: a viewer who loses the Node loses the report.
 	env.replace_policy(&auth, tenant, two_node_policy(tenant, Some(&beta)))

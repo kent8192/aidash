@@ -1116,6 +1116,87 @@ async fn a_hidden_run_gives_no_failure_facts(#[future] database: DatabaseFixture
 	assert_eq!(hidden.rollup.historical_failed_attempts, 0);
 }
 
+/// A Work Queue settles its Item Task without naming a Run. The end still rests
+/// on whoever worked for the item, so one hidden worker Run keeps it back even
+/// where the queue itself is not shown.
+#[rstest]
+#[tokio::test]
+async fn an_end_without_a_run_needs_every_worker_run(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-hidden-worker").await;
+	let mut tx = env.begin().await;
+	let (card, root) = env.seed_conducted_card(&mut tx, "Hidden worker").await;
+	let item = seed_child_task(
+		&env,
+		&mut tx,
+		card,
+		root.task_id,
+		"Item",
+		TaskStatus::Failed,
+	)
+	.await;
+	let worker = seed_child_task(
+		&env,
+		&mut tx,
+		card,
+		root.task_id,
+		"Worker",
+		TaskStatus::Completed,
+	)
+	.await;
+	native::query(
+		&Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("work_queue_item_task_id"), item)
+			.and_where(Expr::col("id").eq(Expr::value(worker)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let run = seed_run(&env, &mut tx, card, worker, RunControl::Active, false).await;
+	let attempt = AttemptId::for_task(item, 0);
+	let transition = TerminalTransition::from_settlement(
+		SettlementRecord::new(
+			SettlementId::for_attempt(attempt),
+			SettlementOutcome::TaskAttempt {
+				task_id: item,
+				attempt_id: attempt,
+				disposition: unavailable(),
+			},
+			Vec::new(),
+			Vec::new(),
+			Vec::new(),
+			None,
+			Utc::now(),
+		)
+		.unwrap(),
+	)
+	.unwrap();
+	settlement_repo::seed_in(tx.as_mut(), &env.tenant, item, &transition)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let of_item = |report: &ReportSnapshot| {
+		let row = report
+			.failed
+			.iter()
+			.find(|row| row.task_id == Some(item))
+			.expect("the readable Task keeps its status");
+		row.settlement.is_some()
+	};
+	let open = report_for(&env, &env.bob).await;
+	assert!(of_item(&open));
+	assert_eq!(open.rollup.historical_failed_attempts, 1);
+
+	env.hide_run_from(1, "bob", run).await;
+	let hidden = report_for(&env, &env.bob).await;
+	assert!(!of_item(&hidden));
+	assert_eq!(hidden.outcomes, SettledOutcomeCounts::default());
+	assert_eq!(hidden.rollup.historical_failed_attempts, 0);
+}
+
 /// An unanswered external call keeps a failure with a person until somebody
 /// answers it, as in the Goal view.
 #[rstest]
@@ -1404,4 +1485,42 @@ async fn settlement_statements_do_not_grow_with_cards_or_attempts(
 	}
 	assert!(counts[0] > 0, "the recorder must observe the read");
 	assert_eq!(counts[0], counts[1]);
+}
+
+/// A Node keeps every Card it ever ended. Dating them must not take a statement
+/// for each.
+#[rstest]
+#[tokio::test]
+async fn old_cards_are_dated_in_one_statement(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-dating").await;
+	let mut old = 0;
+	for cards in [1, 4] {
+		let mut tx = env.begin().await;
+		for card in 0..cards {
+			let (thread, root) = env
+				.seed_conducted_card(&mut tx, &format!("Old {cards}-{card}"))
+				.await;
+			set_task_status(&mut tx, root.task_id, TaskStatus::Completed).await;
+			native::query(
+				&Query::update()
+					.table(Alias::new("threads"))
+					.value(Alias::new("conducted"), false)
+					.and_where(Expr::col("id").eq(Expr::value(thread)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
+		old += cards;
+		let (report, statements) = statements::recorded(report_for(&env, &env.alice)).await;
+		assert_eq!(report.history.completed, old);
+		let dating = statements
+			.iter()
+			.filter(|sql| sql.contains("task.abandoned"))
+			.count();
+		assert_eq!(dating, 1, "{old} old Cards");
+	}
 }

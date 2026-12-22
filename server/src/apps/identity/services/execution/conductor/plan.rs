@@ -1477,6 +1477,8 @@ pub(crate) struct TeamSight {
 	pub(crate) visible: bool,
 	/// The Nodes that did not answer, once per member they hide.
 	pub(crate) silent: Vec<String>,
+	/// The members' Tasks and Runs the viewer can read.
+	pub(crate) sources: crate::apps::workspaces::repositories::card_work::Sources,
 }
 
 impl TeamSight {
@@ -1559,6 +1561,17 @@ impl TeamSight {
 		}
 		.await;
 		let (task_status, run_status) = checked_outcome?;
+		let mut sources = crate::apps::workspaces::repositories::card_work::Sources::default();
+		for task in &tasks {
+			if matches!(task_status.get(&task.id), Some(RowVisibility::Visible)) {
+				sources.task(task);
+			}
+		}
+		for run in &runs {
+			if matches!(run_status.get(&run.id), Some(RowVisibility::Visible)) {
+				sources.run(run);
+			}
+		}
 		let mut card_visible = false;
 		let mut silent = Vec::new();
 		let mut record = |status: &RowVisibility| match status {
@@ -1588,6 +1601,7 @@ impl TeamSight {
 		Ok(Self {
 			visible: card_visible,
 			silent,
+			sources,
 		})
 	}
 }

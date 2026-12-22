@@ -7,7 +7,7 @@
 //! their own Card, so all of them agree for the same viewer.
 
 use super::{
-	card_work::{CardWork, Silence, Waits},
+	card_work::{CardWork, Silence, Sources, Waits},
 	kanban, lineage,
 };
 use crate::{
@@ -81,13 +81,9 @@ pub(crate) struct CardProjection {
 	root_tainted: bool,
 	/// Present when the viewer may see a team that has Work Queues.
 	queues: Option<Vec<QueueItemStatus>>,
-	/// The records this projection read, for an App Run that keeps them as its
-	/// read dependencies.
-	pub(crate) sources: BTreeSet<Source>,
+	/// The records this projection read.
+	sources: Sources,
 }
-
-/// A Thread, the kind of record read in it and the record.
-pub(crate) type Source = (Uuid, &'static str, Uuid);
 
 /// The Runs a projection needs, each decided once.
 #[derive(Default)]
@@ -173,7 +169,7 @@ impl RunSight {
 			Some(row) => {
 				let readable = out.silence.run(access, row).await?;
 				if readable {
-					out.sources.insert((row.thread_id, "run", run));
+					out.sources.run(row);
 				}
 				readable
 			}
@@ -181,6 +177,30 @@ impl RunSight {
 		};
 		self.readable.insert(run, readable);
 		Ok(readable)
+	}
+
+	/// Whether the viewer may use an end that names no Run. It rests on every
+	/// Task that worked for `task` and on the Run each of them had, so one hidden
+	/// piece keeps the whole back.
+	async fn shows_work(
+		&mut self,
+		access: &mut Access,
+		out: &mut CardProjection,
+		readable: &BTreeMap<Uuid, &Task>,
+		workers: Option<&BTreeSet<Uuid>>,
+		task: Uuid,
+	) -> Result<bool> {
+		for worker in std::iter::once(&task).chain(workers.into_iter().flatten()) {
+			if !readable.contains_key(worker) {
+				return Ok(false);
+			}
+			if let Some(run) = self.latest.get(worker).copied()
+				&& !self.shows(access, out, run).await?
+			{
+				return Ok(false);
+			}
+		}
+		Ok(true)
 	}
 }
 
@@ -239,6 +259,7 @@ async fn readable<'a>(
 ) -> Result<Readable<'a>> {
 	out.silence.merge(&card.work.silence);
 	out.silence.merge(&card.waits.silence);
+	out.sources.merge(&card.waits.sources);
 	let mut threads = BTreeMap::from([(card.thread, true)]);
 	let mut tasks = BTreeMap::new();
 	for task in card.work.tasks.values() {
@@ -251,7 +272,7 @@ async fn readable<'a>(
 			}
 		};
 		if shown {
-			out.sources.insert((task.thread_id, "task", task.id));
+			out.sources.task(task);
 			tasks.insert(task.id, task);
 		}
 	}
@@ -288,7 +309,9 @@ async fn readable<'a>(
 			if !sight.visible {
 				continue;
 			}
+			out.sources.merge(&sight.sources);
 		}
+		out.sources.threads.insert(thread);
 		queues.insert(key, thread);
 		items.extend(
 			team.item_tasks()
@@ -465,19 +488,24 @@ pub(crate) async fn collect(
 	}
 
 	let tenant = access.identity.tenant.clone();
+	let tasks: Vec<Uuid> = shown
+		.iter()
+		.flat_map(|rows| rows.tasks.keys().copied())
+		.collect();
+	// An Item Task is one even where its queue is hidden.
 	let item_tasks: Vec<Uuid> = shown
 		.iter()
-		.flat_map(|rows| rows.items.keys().copied())
+		.flat_map(|rows| rows.items.keys())
+		.chain(&tasks)
+		.copied()
+		.collect::<BTreeSet<_>>()
+		.into_iter()
 		.collect();
 	let item_of = workers(access, &item_tasks).await?;
 	let mut workers_of = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
 	for (&task, &item) in &item_of {
 		workers_of.entry(item).or_default().insert(task);
 	}
-	let tasks: Vec<Uuid> = shown
-		.iter()
-		.flat_map(|rows| rows.tasks.keys().copied())
-		.collect();
 	let mut runs = RunSight::latest_of(access, &tasks).await?;
 	let settled = settlement::latest_of_tasks_in(&mut **access.tx, &tenant, &tasks).await?;
 	let mut failed = BTreeMap::<Uuid, Vec<(Option<Uuid>, u64)>>::new();
@@ -506,16 +534,13 @@ pub(crate) async fn collect(
 					rows.paused.insert(id);
 				}
 			}
-			if detail == Detail::Facts
-				&& item_of.contains_key(&id)
-				&& let Some(run) = runs.latest(id).map(|run| run.id)
-			{
-				runs.shows(access, out, run).await?;
-			}
 			for (run, attempts) in failed.get(&id).into_iter().flatten() {
 				let readable = match run {
 					Some(run) => runs.shows(access, out, *run).await?,
-					None => true,
+					None => {
+						runs.shows_work(access, out, &rows.tasks, workers_of.get(&id), id)
+							.await?
+					}
 				};
 				if readable {
 					*rows.failures.entry(id).or_default() += attempts;
@@ -529,15 +554,13 @@ pub(crate) async fn collect(
 			{
 				continue;
 			}
-			let readable = match end.run {
-				// An end of an earlier attempt says nothing about this one.
-				Some(run) => {
-					runs.latest(id).is_some_and(|latest| latest.id == run)
-						&& runs.shows(access, out, run).await?
-				}
-				None => true,
-			};
-			if readable {
+			// An end of an earlier attempt says nothing about this one.
+			let current = end.run.is_none_or(|run| runs.latest.get(&id) == Some(&run));
+			if current
+				&& runs
+					.shows_work(access, out, &rows.tasks, workers_of.get(&id), id)
+					.await?
+			{
 				rows.ended.insert(id);
 				answered.push(end.record.id());
 			}
@@ -639,20 +662,9 @@ pub(crate) async fn collect(
 						&current,
 					);
 					any_tainted |= tainted;
-					// An end rests on every Participant's work, so one that is
-					// hidden keeps the reason back.
-					let known = detail == Detail::Facts
-						&& item.status.is_terminal()
-						&& current.iter().all(|task| {
-							rows.tasks.contains_key(task)
-								&& runs
-									.latest
-									.get(task)
-									.is_none_or(|run| runs.readable.get(run) == Some(&true))
-						});
 					let facts = item
 						.child_task_id
-						.filter(|_| known)
+						.filter(|_| detail == Detail::Facts && item.status.is_terminal())
 						.and_then(&facts)
 						.filter(|facts| explains(state, facts));
 					if let Some(facts) = &facts {
@@ -739,13 +751,13 @@ struct ReportedCard {
 pub(crate) async fn report(
 	access: &mut Access,
 	node: NodeName,
-) -> Result<(ReportSnapshot, BTreeSet<Source>)> {
+) -> Result<(ReportSnapshot, Sources)> {
 	access.set_node(node.clone());
 	let candidates = kanban::report_candidates(access, &node).await?;
 	let cutoff = kanban::recent_cutoff();
 	let mut silence = Silence::default();
 	let mut history = EndedCardHistory::default();
-	let mut sources = BTreeSet::new();
+	let mut sources = Sources::default();
 	let mut readable = Vec::new();
 	for row in candidates {
 		if silence.thread(access, row.id).await? {
@@ -754,20 +766,29 @@ pub(crate) async fn report(
 	}
 	let ids: Vec<Uuid> = readable.iter().map(|row| row.id).collect();
 	let mut roots = super::conducted::latest_roots(access, &ids).await?;
-	let mut cards = Vec::new();
+	let mut rooted = Vec::new();
 	for row in readable {
 		let Some(root) = roots.remove(&row.id) else {
 			continue;
 		};
-		if !silence.task(access, &root).await? {
-			continue;
+		if silence.task(access, &root).await? {
+			// A Card that is only counted as history was read as well.
+			sources.task(&root);
+			rooted.push((row, root));
 		}
-		// A Card that is only counted as history was read as well.
-		sources.insert((row.id, "task", root.id));
+	}
+	let undated = rooted
+		.iter()
+		.filter_map(|(row, root)| kanban::undated(row, root))
+		.collect();
+	let mut ended = kanban::ended_at(access, undated).await?;
+	let mut cards = Vec::new();
+	for (row, root) in rooted {
+		let ended = ended.remove(&root.id);
 		let ending = Ending::from_root(root.status);
 		let (thread, duty) = (row.id, row.duty_id);
 		let owner = row.created_by == access.identity.subject;
-		match Box::pin(kanban::place(access, row, root, Some(cutoff))).await? {
+		match Box::pin(kanban::place(access, row, root, ended, Some(cutoff))).await? {
 			Some(placed) => cards.push(ReportedCard {
 				thread,
 				duty,
@@ -815,7 +836,8 @@ pub(crate) async fn report(
 		deliverables += projection.deliverables;
 		items.extend(projection.items);
 		failed.extend(projection.failed);
-		sources.extend(projection.sources);
+		sources.merge(&projection.sources);
+		sources.merge(&card.placed.sources);
 		if let Some(statuses) = projection.queues {
 			queues.get_or_insert_default().extend(statuses);
 		}

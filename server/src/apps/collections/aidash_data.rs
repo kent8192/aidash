@@ -58,8 +58,8 @@ use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, JoinType, OnConflict, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, TableRef,
+	Alias, ColumnRef, Expr, ExprTrait, IntoValue, JoinType, OnConflict, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1167,12 +1167,26 @@ pub async fn work_report(
 				let tenant = access.identity.tenant.clone();
 				let mut threads = BTreeMap::<Uuid, Vec<(String, Uuid)>>::new();
 				let mut kinds = BTreeSet::new();
-				for (thread, kind, id) in sources {
+				for (thread, kind, id) in sources.records {
 					threads
 						.entry(thread)
 						.or_default()
 						.push((kind.to_owned(), id));
 					kinds.insert((thread, if kind == "run" { "runs" } else { "tasks" }));
+				}
+				// A team's queue has no row of its own to read again.
+				kinds.extend(sources.threads.into_iter().map(|thread| (thread, "tasks")));
+				for (thread, request) in sources.requests {
+					kinds.insert((thread, "runs"));
+					record_source(
+						access.tx.as_mut(),
+						&tenant,
+						run_id,
+						Some(node.name.as_str()),
+						"runs",
+						AppSource::HumanRequest(request),
+					)
+					.await?;
 				}
 				for (thread, kind) in kinds {
 					record_source(
@@ -3553,8 +3567,12 @@ pub(super) async fn sources_visible(
 	let mut budgets = BTreeSet::new();
 	let mut drives: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
 	let mut agents = BTreeSet::new();
+	let mut requests = BTreeSet::new();
 	for (node, source) in sources {
 		match source {
+			AppSource::HumanRequest(id) => {
+				requests.insert(id);
+			}
 			AppSource::Node => {}
 			AppSource::NodeAdminister => {
 				let Some(name) = node else {
@@ -3631,6 +3649,27 @@ pub(super) async fn sources_visible(
 			AppSource::Agent { id, version } => {
 				agents.insert((node, id, version));
 			}
+		}
+	}
+	if !requests.is_empty() {
+		let rows: Vec<aidash_domain::HumanRequest> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("human_requests"))
+				.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
+				.and_where(Expr::col("id").is_in(requests.iter().copied().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		for request in rows {
+			if !access.human_visible(&request).await? {
+				return Ok(false);
+			}
+			requests.remove(&request.id);
+		}
+		if !requests.is_empty() {
+			return Ok(false);
 		}
 	}
 	if !budgets.is_empty() {

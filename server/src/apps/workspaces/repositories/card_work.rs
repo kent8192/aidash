@@ -65,6 +65,34 @@ impl Silence {
 	}
 }
 
+/// What a read of a Card rested on. An App Run keeps it as its read
+/// dependencies, so losing any of it later closes what the Run made of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sources {
+	/// A Thread, the kind of record read in it and the record.
+	pub(crate) records: BTreeSet<(Uuid, &'static str, Uuid)>,
+	/// Threads whose team was read.
+	pub(crate) threads: BTreeSet<Uuid>,
+	/// Human requests with the Thread each is in.
+	pub(crate) requests: BTreeSet<(Uuid, Uuid)>,
+}
+
+impl Sources {
+	pub(crate) fn task(&mut self, task: &Task) {
+		self.records.insert((task.thread_id, "task", task.id));
+	}
+
+	pub(crate) fn run(&mut self, run: &RunMetadata) {
+		self.records.insert((run.thread_id, "run", run.id));
+	}
+
+	pub(crate) fn merge(&mut self, other: &Self) {
+		self.records.extend(&other.records);
+		self.threads.extend(&other.threads);
+		self.requests.extend(&other.requests);
+	}
+}
+
 /// The Tasks of a Card this viewer can read, its Root among them.
 pub(crate) struct CardWork {
 	pub(crate) tasks: BTreeMap<Uuid, Task>,
@@ -146,6 +174,7 @@ pub(crate) struct Waits {
 	/// The Tasks that wait, whoever can answer.
 	pub(crate) tasks: BTreeSet<Uuid>,
 	pub(crate) silence: Silence,
+	pub(crate) sources: Sources,
 }
 
 impl Waits {
@@ -167,6 +196,7 @@ impl Waits {
 			if !waits.silence.run(access, &run.metadata).await? {
 				continue;
 			}
+			waits.sources.run(&run.metadata);
 			waits.approvals += 1;
 			waits.tasks.insert(run.metadata.task_id);
 			waits.actionable |= may_approve(access, run).await?;
@@ -226,6 +256,10 @@ impl Waits {
 			if !waits.silence.human(access, &request).await? {
 				continue;
 			}
+			waits
+				.sources
+				.requests
+				.insert((request.thread_id, request.id));
 			let resource = access.human_resource(&request).await?;
 			waits.actionable |= access.decide(&resource, "human.answer").await?;
 			if request.kind == "APPROVAL_REQUIRED" || request.kind == "CONFIRMATION" {
