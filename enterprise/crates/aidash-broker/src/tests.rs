@@ -47,6 +47,15 @@ struct ProviderState {
 	paths: Mutex<Vec<String>>,
 	finish: tokio::sync::Notify,
 	completed: AtomicBool,
+	/// The connection of a streamed response ended.
+	closed: tokio::sync::Notify,
+}
+/// Dropped with the streamed response body.
+struct Streaming(Arc<ProviderState>);
+impl Drop for Streaming {
+	fn drop(&mut self) {
+		self.0.closed.notify_one();
+	}
 }
 async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> Response {
 	state.calls.fetch_add(1, Ordering::SeqCst);
@@ -90,7 +99,9 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 		_ => {}
 	}
 	if value.get("stream") == Some(&Value::Bool(true)) {
+		let streaming = Streaming(state.clone());
 		let stream = async_stream::stream! {
+			let _streaming = streaming;
 			yield Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"early\"}}]}\n\n"));
 			state.finish.notified().await;
 			state.completed.store(true, Ordering::SeqCst);
@@ -1430,6 +1441,10 @@ async fn sanitized_errors_and_audits_omit_canary_and_disconnects_are_audited() {
 	let mut stream = r.into_body().into_data_stream();
 	stream.next().await.unwrap().unwrap();
 	drop(stream);
+	// The task that reads the provider's body ends with its client.
+	tokio::time::timeout(Duration::from_secs(5), f.provider.closed.notified())
+		.await
+		.unwrap();
 	let logs = f.logs.0.lock().unwrap();
 	assert_eq!(logs.len(), 3);
 	assert!(

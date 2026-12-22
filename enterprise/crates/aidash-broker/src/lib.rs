@@ -29,7 +29,10 @@ use tokio::time::Instant;
 pub mod connection;
 mod policy;
 pub mod tenant_secret;
+mod upstream;
 mod webhook;
+
+use upstream::Upstream;
 
 const REQUEST_LIMIT: usize = 1024 * 1024;
 // The application's 8 MiB raw-media allowance expands to about 11 MiB in base64.
@@ -663,7 +666,7 @@ fn no_database(_: &'static str) {}
 
 /// Execute one stateless broker relay request inside an owner-scoped
 /// [`aidash_application::OutsideTx`] root (ADR 0234). `aidash-broker` holds
-/// no database pool; Axum response body streaming outlives the handler future.
+/// no database pool. A body that outlives the handler is read by [`Upstream`].
 pub(crate) async fn broker_root<T>(
 	work: impl for<'a> AsyncFnOnce(&'a mut aidash_application::OutsideTx) -> T,
 ) -> T {
@@ -674,17 +677,9 @@ pub(crate) async fn broker_root<T>(
 	.await
 }
 
-async fn selected_catalog_model(
-	mut response: reqwest::Response,
-	model: &str,
-	deadline: Instant,
-) -> Option<Value> {
+async fn selected_catalog_model(mut response: Upstream, model: &str) -> Option<Value> {
 	let mut body = Vec::new();
-	while let Some(chunk) = tokio::time::timeout_at(deadline, response.chunk())
-		.await
-		.ok()?
-		.ok()?
-	{
+	while let Some(chunk) = response.chunk().await.ok()? {
 		if body.len().saturating_add(chunk.len()) > MODEL_ACCESS_CATALOG_LIMIT {
 			return None;
 		}
@@ -796,22 +791,16 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 			.bearer_auth(key.expose_secret())
 			.header(header::CONTENT_TYPE, "application/json")
 			.body(body);
-		let upstream = match outside
-			.exclusive(async || tokio::time::timeout_at(deadline, call.send()).await)
-			.await
-		{
-			Ok(Ok(r)) => r,
+		let mut upstream = match Upstream::send(outside, call, deadline).await {
+			Some(Ok(upstream)) => upstream,
 			_ => return Err(guard.error(StatusCode::BAD_GATEWAY, "provider unavailable")),
 		};
-		let status = upstream.status();
+		let status = upstream.status;
 		if !status.is_success() {
 			let detail = outside
 				.exclusive(async || {
-					let mut stream = upstream.bytes_stream();
 					let mut detail = zeroize::Zeroizing::new(Vec::new());
-					while let Ok(Some(Ok(chunk))) =
-						tokio::time::timeout_at(deadline, stream.next()).await
-					{
+					while let Ok(Some(chunk)) = upstream.chunk().await {
 						if detail.len().saturating_add(chunk.len()) > ERROR_LIMIT {
 							break;
 						}
@@ -844,7 +833,7 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		}
 		if path == MODEL_ACCESS_CATALOG_PATH {
 			let catalog = outside
-				.exclusive(async || selected_catalog_model(upstream, &claims.model, deadline).await)
+				.exclusive(async || selected_catalog_model(upstream, &claims.model).await)
 				.await;
 			let Some(catalog) = catalog else {
 				return Err(guard.error(
@@ -870,22 +859,20 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		)
 			.into_response();
 	}
-	let upstream = upstream.expect("non-catalog relay returns upstream response");
-	let status = upstream.status();
+	let mut upstream = upstream.expect("non-catalog relay returns upstream response");
+	let status = upstream.status;
 	let sse = upstream
-		.headers()
+		.headers
 		.get(header::CONTENT_TYPE)
 		.and_then(|v| v.to_str().ok())
 		.is_some_and(|v| v.starts_with("text/event-stream"));
 	let output: std::pin::Pin<
 		Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>,
 	> = Box::pin(async_stream::try_stream! {
-		let mut stream = upstream.bytes_stream(); let mut total = 0usize; let mut pending = Vec::new();
+		let mut total = 0usize; let mut pending = Vec::new();
 		let mut completed = true;
 		loop {
-			let next = match tokio::time::timeout_at(deadline, stream.next()).await { Ok(v) => v, Err(_) => { completed = false; break; } };
-			let Some(chunk) = next else { break; };
-			let chunk = match chunk { Ok(c) => c, Err(_) => { completed = false; break; } };
+			let chunk = match upstream.chunk().await { Ok(Some(c)) => c, Ok(None) => break, Err(_) => { completed = false; break; } };
 			total = total.saturating_add(chunk.len()); if total > limit { completed = false; break; }
 			if sse {
 				// Keep at most one bounded SSE line; streamed bodies never accumulate.

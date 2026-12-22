@@ -5,7 +5,7 @@
 //! hosts sealed with that version, attaches the value and streams the call.
 //! It never accepts a secret, destination or Tenant from the request, and it
 //! shares no configuration or identity with the Key Material role.
-use crate::Bucket;
+use crate::{Bucket, upstream::Upstream};
 use aidash_capability::{
 	KeyMaterialError, PublicKeys,
 	tenant_secret::{Attach, SealedSecretSource, SecretClaims, SecretSubject, sealed},
@@ -521,36 +521,31 @@ async fn forward(State(broker): State<Arc<TenantSecretBroker>>, request: Request
 	} else {
 		call
 	};
-	// Stateless broker root: `aidash-broker` holds no database pool. The
-	// upstream header wait runs under `outside.exclusive`; Axum streams the
-	// response body after the handler returns.
-	let upstream = match crate::broker_root(async |outside| {
-		outside
-			.exclusive(async || tokio::time::timeout_at(deadline, call.send()).await)
+	// Axum streams the response body after the handler returns; the task that
+	// made the call reads it.
+	let upstream =
+		match crate::broker_root(async |outside| Upstream::send(outside, call, deadline).await)
 			.await
-	})
-	.await
-	{
-		Ok(Ok(response)) => response,
-		Ok(Err(error)) if aidash_integrations::keyless::refused(&error) => {
-			return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
-		}
-		_ => return guard.error(StatusCode::BAD_GATEWAY, UPSTREAM_UNREACHABLE, jti),
-	};
-	forward_response(upstream, guard, deadline, claims.max_response_bytes)
+		{
+			Some(Ok(upstream)) => upstream,
+			Some(Err(error)) if aidash_integrations::keyless::refused(&error) => {
+				return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
+			}
+			_ => return guard.error(StatusCode::BAD_GATEWAY, UPSTREAM_UNREACHABLE, jti),
+		};
+	forward_response(upstream, guard, claims.max_response_bytes)
 }
 
 fn forward_response(
-	upstream: reqwest::Response,
+	mut upstream: Upstream,
 	mut guard: AuditGuard,
-	deadline: Instant,
 	max_response_bytes: Option<u64>,
 ) -> Response {
-	let status = upstream.status();
+	let status = upstream.status;
 	guard.entry.status = status.as_u16();
 	let mut builder = Response::builder().status(status);
-	let connection = connection_tokens(upstream.headers());
-	for (name, value) in upstream.headers() {
+	let connection = connection_tokens(&upstream.headers);
+	for (name, value) in &upstream.headers {
 		// `x-aidash-*` is the broker's own namespace: a destination must not be
 		// able to pass its failure off as the broker's.
 		if !response_hop_by_hop(name.as_str())
@@ -561,27 +556,19 @@ fn forward_response(
 			builder = builder.header(name, value);
 		}
 	}
-	if upstream.headers().get(header::CACHE_CONTROL).is_none() {
+	if upstream.headers.get(header::CACHE_CONTROL).is_none() {
 		builder = builder.header(header::CACHE_CONTROL, "no-store");
 	}
 	let bytes_out = guard.bytes_out.clone();
-	let mut stream = upstream.bytes_stream();
 	let output: std::pin::Pin<
 		Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>,
 	> = Box::pin(async_stream::try_stream! {
 		let mut total = 0u64;
 		let mut complete = true;
 		loop {
-			let next = match tokio::time::timeout_at(deadline, stream.next()).await {
-				Ok(next) => next,
-				Err(_) => {
-					complete = false;
-					break;
-				}
-			};
-			let Some(chunk) = next else { break; };
-			let chunk = match chunk {
-				Ok(chunk) => chunk,
+			let chunk = match upstream.chunk().await {
+				Ok(Some(chunk)) => chunk,
+				Ok(None) => break,
 				Err(_) => {
 					complete = false;
 					break;
