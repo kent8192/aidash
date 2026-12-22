@@ -1,5 +1,5 @@
 use super::*;
-use crate::ports::capabilities::reconciliation::{PermissionVerdict, SignInStart};
+use crate::ports::capabilities::reconciliation::{PermissionVerdict, SignInStart, SignInWait};
 use aidash_domain::capabilities::operations::MountedFile;
 use aidash_domain::{
 	RunControl, RunMetadata, RunPhase,
@@ -36,6 +36,8 @@ struct Trace {
 	bodies: Vec<Value>,
 	credential_generation: u64,
 	sign_in_start: crate::ports::capabilities::reconciliation::SignInStart,
+	sign_in_wait: crate::ports::capabilities::reconciliation::SignInWait,
+	direct_seat: bool,
 	claude_auth_mode: aidash_domain::external_agent::ClaudeAuthMode,
 	claude_gateway: Option<Result<Option<crate::external_agent::ExternalAgentGateway>>>,
 	permission_verdict: crate::ports::capabilities::reconciliation::PermissionVerdict,
@@ -125,6 +127,8 @@ fn repository() -> Repository {
 		bodies: vec![],
 		credential_generation: 1,
 		sign_in_start: crate::ports::capabilities::reconciliation::SignInStart::Own,
+		sign_in_wait: crate::ports::capabilities::reconciliation::SignInWait::Waiting,
+		direct_seat: false,
 		claude_auth_mode: aidash_domain::external_agent::ClaudeAuthMode::SubscriptionOAuth,
 		permission_verdict: crate::ports::capabilities::reconciliation::PermissionVerdict::Reject,
 		permissions_asked: vec![],
@@ -347,6 +351,37 @@ impl OperationReconciliationScope for Scope {
 	) -> Result<crate::ports::capabilities::reconciliation::SignInStart> {
 		self.repository.call("external_agent_begin_sign_in")?;
 		Ok(self.repository.0.lock().unwrap().sign_in_start)
+	}
+	async fn external_agent_await_sign_in(
+		&mut self,
+		operation: Uuid,
+		_job: Uuid,
+		_harness: aidash_domain::external_agent::Harness,
+		_observed_generation: u64,
+	) -> Result<crate::ports::capabilities::reconciliation::SignInWait> {
+		assert_eq!(operation, Uuid::from_u128(1));
+		self.repository.call("external_agent_await_sign_in")?;
+		Ok(self.repository.0.lock().unwrap().sign_in_wait)
+	}
+	async fn external_agent_leave_sign_in(&mut self, operation: Uuid) -> Result<()> {
+		assert_eq!(operation, Uuid::from_u128(1));
+		self.repository.call("external_agent_leave_sign_in")
+	}
+	async fn external_agent_authorization_basis(
+		&mut self,
+	) -> Result<aidash_domain::external_agent::ExternalAgentAuthorizationBasis> {
+		use aidash_domain::external_agent::ExternalAgentAuthorizationBasis as Basis;
+		Ok(if self.repository.0.lock().unwrap().direct_seat {
+			Basis::DirectSeat {
+				seat_id: "worker".into(),
+				topology_revision: 1,
+			}
+		} else {
+			Basis::ToolDelegation
+		})
+	}
+	async fn require_external_agent_seat(&mut self) -> Result<()> {
+		Ok(())
 	}
 	async fn external_agent_sign_in_ended(
 		&mut self,
@@ -1539,9 +1574,12 @@ async fn one_account_asks_for_one_sign_in(
 		trace.health["sign_in"] = json!(true);
 		trace.capabilities.external_agent = true;
 		trace.sign_in_start = start;
+		trace.direct_seat = true;
 		trace.operation.kind = TOOL.into();
 		trace.operation.state = "running".into();
-		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"}});
+		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"},
+			"authorization_basis":aidash_domain::external_agent::ExternalAgentAuthorizationBasis::DirectSeat {
+				seat_id: "worker".into(), topology_revision: 1 }});
 		trace.observed = json!({"operation_id":Uuid::from_u128(1),"status":"completed","reply":{
 			"status":"failed","reason":"authentication_required","prompt_queued":prompt_queued,
 			"history_truncated":false,"records":[]}});
@@ -1556,6 +1594,73 @@ async fn one_account_asks_for_one_sign_in(
 	assert!(crate::external_agent::login_job(&saved.result).is_none());
 	if !flag.is_empty() {
 		assert_eq!(saved.result[flag], true);
+	}
+}
+
+/// A delegation joins the sign-in another Card's job drives. It goes on by itself
+/// however that sign-in ends (ADR 0252 §6).
+#[rstest]
+#[case::signed_in(SignInWait::Renewed, false, "failed", "signed_in")]
+#[case::declined(SignInWait::Declined, false, "failed", "declined")]
+#[case::owner_stopped(SignInWait::Own, false, "running", "")]
+#[case::cancelled(SignInWait::Waiting, true, "cancelled", "abandoned")]
+#[tokio::test]
+async fn a_delegation_waits_for_the_sign_in_of_another_job(
+	repository: Repository,
+	#[case] end: SignInWait,
+	#[case] cancelled: bool,
+	#[case] state: &str,
+	#[case] outcome: &str,
+) {
+	use aidash_domain::external_agent::TOOL;
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.health["sign_in"] = json!(true);
+		trace.capabilities.external_agent = true;
+		trace.sign_in_start = SignInStart::Busy;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"}});
+		trace.observed = json!({"operation_id":Uuid::from_u128(1),"status":"completed","reply":{
+			"status":"failed","reason":"authentication_required","prompt_queued":false,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let saves = {
+		let mut trace = repository.0.lock().unwrap();
+		assert_eq!(trace.operation.state, "running");
+		assert_eq!(trace.operation.result["login"]["waiting"], true);
+		trace.bodies.clear();
+		trace.saved.len()
+	};
+	// Nothing changed: nothing is saved, and the Runner is not asked.
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		assert_eq!(trace.saved.len(), saves);
+		assert!(trace.bodies.is_empty());
+		trace.sign_in_wait = end;
+		if cancelled {
+			trace.operation.state = "cancelling".into();
+		}
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.operation.state, state);
+	assert_eq!(
+		trace
+			.calls
+			.contains(&"external_agent_leave_sign_in".to_owned()),
+		cancelled
+	);
+	let result = &trace.operation.result;
+	if outcome.is_empty() {
+		assert!(crate::external_agent::login_job(result).is_some());
+		assert!(result["login"]["waiting"].is_null());
+	} else {
+		assert_eq!(result["sign_in_outcome"], outcome);
+		assert_eq!(result["retry_after_sign_in"], outcome == "signed_in");
+		assert!(result["login"].is_null());
 	}
 }
 

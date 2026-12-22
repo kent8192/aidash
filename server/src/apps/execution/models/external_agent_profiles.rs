@@ -58,6 +58,9 @@ pub struct ExternalAgentProfileWait {
 	pub attempt: Option<i32>,
 	#[field(field_type = "text", null = true)]
 	pub participant: Option<String>,
+	/// The refused Operation of a Run that waits on its own.
+	#[field(null = true)]
+	pub operation_id: Option<Uuid>,
 	#[field(field_type = "text")]
 	pub status: String,
 	#[field(null = true)]

@@ -1238,6 +1238,12 @@ pub trait ExecutionEnvironment: Send + Sync {
 			"direct External Agent seat holds are unavailable".into(),
 		))
 	}
+	/// Whether the seat may go on after a person answered its reconciliation request.
+	/// A Work Queue item gives its slot back while it waits, so the queue has to let
+	/// it in again first. Asking again changes nothing.
+	async fn external_agent_seat_reconciled(&self, _run: &Run, _request_id: Uuid) -> Result<bool> {
+		Ok(true)
+	}
 	/// Record or park a typed [`aidash_domain::external_agent::ExternalAgentSignal`]
 	/// raised by a direct External Agent seat turn (ADR 0252).
 	async fn handle_external_agent_seat_signal(

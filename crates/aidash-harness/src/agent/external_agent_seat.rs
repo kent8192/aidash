@@ -278,6 +278,9 @@ struct SeatTurn {
 	/// The job ended with a proof that its prompt was never sent, so the next
 	/// wake starts a new turn without asking anyone.
 	may_run_again: bool,
+	/// The answered request about this turn's job. The Run applies the answer once
+	/// its Work Queue item has a slot again.
+	reconciled: Option<Uuid>,
 	end: Option<TurnEnd>,
 	/// The team took the latest answer and may ask again, so the Run stays.
 	stays: bool,
@@ -505,33 +508,9 @@ impl Executor<'_> {
 				WaitingState::Reconciliation {
 					request_id, resume, ..
 				} => {
-					if let Some(guard) = guard {
-						guard.human_read(request_id).await?;
-					}
-					let Some(answer) = home.human_request_by_id(request_id).await?.response else {
-						return self
-							.environment
-							.store()
-							.save_run(run, token, "execution.waiting_for_reconciliation")
-							.await;
-					};
-					let mut turn = SeatTurn::of(&resume)?;
-					match ReconciliationChoice::from_response(&answer)? {
-						ReconciliationChoice::Retry => self.repeat_turn(run, &step, &turn).await,
-						ReconciliationChoice::AcceptPartial => {
-							turn.end = Some(TurnEnd::Response);
-							self.finish_turn(run, &step, turn).await
-						}
-						ReconciliationChoice::Fail => {
-							let reason = "A person ended this External Agent turn because its result was uncertain.";
-							if turn.origin == SeatOrigin::Task {
-								return self.refuse_seat(run, &step, reason.into()).await;
-							}
-							// Only this Ask fails. The others keep their answers.
-							turn.end = Some(TurnEnd::CouldNot(reason.into()));
-							self.finish_turn(run, &step, turn).await
-						}
-					}
+					let turn = SeatTurn::of(&resume)?;
+					self.apply_reconciliation(run, &step, turn, request_id)
+						.await
 				}
 				WaitingState::TaskWait {
 					cursor,
@@ -565,6 +544,58 @@ impl Executor<'_> {
 			RunState::Thinking(_) => Err(no_model_turn()),
 			RunState::Completed(_) | RunState::Failed(_) | RunState::Cancelled(_) => {
 				Err(Error::Conflict("run is not executable".into()))
+			}
+		}
+	}
+
+	/// Go on as a person decided, once the item of a Work Queue seat has a slot.
+	async fn apply_reconciliation(
+		&self,
+		run: &mut Run,
+		step: &SeatStep<'_>,
+		mut turn: SeatTurn,
+		request_id: Uuid,
+	) -> Result<()> {
+		let store = self.environment.store();
+		if let Some(guard) = step.guard {
+			guard.human_read(request_id).await?;
+		}
+		let Some(answer) = step.home.human_request_by_id(request_id).await?.response else {
+			return store
+				.save_run(run, step.token, "execution.waiting_for_reconciliation")
+				.await;
+		};
+		let choice = ReconciliationChoice::from_response(&answer)?;
+		let reason = "A person ended this External Agent turn because its result was uncertain.";
+		// Ending the Run needs no slot.
+		if choice == ReconciliationChoice::Fail && turn.origin == SeatOrigin::Task {
+			return self.refuse_seat(run, step, reason.into()).await;
+		}
+		if !self
+			.environment
+			.external_agent_seat_reconciled(run, request_id)
+			.await?
+		{
+			turn.reconciled = Some(request_id);
+			run.state = RunState::Waiting(Box::new(WaitingState::Timer {
+				wake_at: Utc::now() + chrono::Duration::seconds(POLL_INTERVAL_SECS),
+				resume: ResumeState::ToolCall(turn.state(run)?),
+			}));
+			return store
+				.save_run(run, step.token, "execution.waiting_for_queue_slot")
+				.await;
+		}
+		turn.reconciled = None;
+		match choice {
+			ReconciliationChoice::Retry => self.repeat_turn(run, step, &turn).await,
+			ReconciliationChoice::AcceptPartial => {
+				turn.end = Some(TurnEnd::Response);
+				self.finish_turn(run, step, turn).await
+			}
+			ReconciliationChoice::Fail => {
+				// Only this Ask fails. The others keep their answers.
+				turn.end = Some(TurnEnd::CouldNot(reason.into()));
+				self.finish_turn(run, step, turn).await
 			}
 		}
 	}
@@ -732,6 +763,7 @@ impl Executor<'_> {
 			continuation_scope: attempt.continuation_scope,
 			operation_id: None,
 			may_run_again: false,
+			reconciled: None,
 			end: None,
 			stays: false,
 			held_back: 0,
@@ -765,6 +797,9 @@ impl Executor<'_> {
 		state: &ToolCallState,
 	) -> Result<()> {
 		let mut turn = SeatTurn::of(state)?;
+		if let Some(request) = turn.reconciled {
+			return self.apply_reconciliation(run, step, turn, request).await;
+		}
 		let status = match turn.next() {
 			TurnStep::Finish => return self.finish_turn(run, step, turn).await,
 			TurnStep::Repeat => return self.repeat_turn(run, step, &turn).await,
@@ -1022,11 +1057,7 @@ impl Executor<'_> {
 
 	/// End the Task as `could_not`. A person decided this, so nothing retries it.
 	async fn refuse_seat(&self, run: &mut Run, step: &SeatStep<'_>, reason: String) -> Result<()> {
-		let key = run.completion_key();
-		let mut completion =
-			aidash_domain::deliverable::Completion::new(run.task_id, &key, reason.clone(), None);
-		completion.outcome = Some(aidash_domain::goal::TaskOutcome::CouldNot);
-		completion.outcome_reason = Some(reason);
+		let (key, completion) = refusal(run, reason);
 		self.fail_seat(run, step, &key, &completion).await
 	}
 
@@ -1071,13 +1102,15 @@ impl Executor<'_> {
 				return self.repeat_turn(run, step, &turn).await;
 			}
 			if status.result["sign_in_outcome"] == "declined" {
-				return self
-					.refuse_seat(
-						run,
-						step,
-						"The requester declined the External Agent sign-in.".into(),
-					)
-					.await;
+				let reason = "The requester declined the External Agent sign-in.";
+				let (key, mut completion) = refusal(run, reason.into());
+				// A Work Queue must not take this for a failure of the item's work.
+				completion.external_agent_signal = Some(ExternalAgentSignal::SignInDeclined {
+					profile: status.profile,
+					reason: reason.into(),
+					dispatch: DispatchProof::ProvenUnqueued,
+				});
+				return self.fail_seat(run, step, &key, &completion).await;
 			}
 		}
 		let obs =
@@ -1121,7 +1154,12 @@ impl Executor<'_> {
 			.environment
 			.external_agent_seat_attempt_context(run, &task)
 			.await?;
-		if recovery == SignalRecovery::Retry && !attempt.is_work_queue_item {
+		// A provider's back-off is no failure of the item, so the seat waits for it in
+		// its own Run. A disconnect of a queue item uses up one of its attempts.
+		if recovery == SignalRecovery::Retry
+			&& (!attempt.is_work_queue_item
+				|| matches!(signal, ExternalAgentSignal::RateLimited { .. }))
+		{
 			let wake_at = match &signal {
 				ExternalAgentSignal::RateLimited {
 					retry_after: Some(at),
@@ -1197,6 +1235,16 @@ impl Executor<'_> {
 			}
 		}
 	}
+}
+
+/// The end of a Task that a person decided to end.
+fn refusal(run: &Run, reason: String) -> (String, aidash_domain::deliverable::Completion) {
+	let key = run.completion_key();
+	let mut completion =
+		aidash_domain::deliverable::Completion::new(run.task_id, &key, reason.clone(), None);
+	completion.outcome = Some(aidash_domain::goal::TaskOutcome::CouldNot);
+	completion.outcome_reason = Some(reason);
+	(key, completion)
 }
 
 fn no_model_turn() -> Error {
@@ -1283,6 +1331,7 @@ mod tests {
 			repeats: false,
 			operation_id: None,
 			may_run_again: false,
+			reconciled: None,
 			end: None,
 			stays: false,
 			held_back: 0,

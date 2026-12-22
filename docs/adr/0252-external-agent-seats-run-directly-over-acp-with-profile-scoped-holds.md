@@ -90,6 +90,7 @@ Preserve ADR 0236's split between Runner wire observations and Application/Domai
   - `ApiKeyRejected { profile: AcpProfileKey, secret_name: String, owner_scope: SecretOwnerScope, reason: String, dispatch: DispatchProof }` (entered secret refused with 401/403)
   - `AllowanceExhausted { profile: AcpProfileKey, resets_at: Option<DateTime<Utc>>, reason: String, dispatch: DispatchProof }` (metered fallback and silent vendor switching forbidden by type invariant)
   - `RateLimited { profile: AcpProfileKey, retry_after: Option<DateTime<Utc>>, reason: String, dispatch: DispatchProof }`
+  - `SignInDeclined { profile: AcpProfileKey, reason: String, dispatch: DispatchProof }` (the requester refused the sign-in that this Operation drove; only the host establishes it, and it always fails)
   - `UnknownDisconnect { profile: AcpProfileKey, exchange_id: Uuid, session_id: Option<String>, detail: String, dispatch: DispatchProof }`
 - A result fenced as a stale credential generation keeps its dispatch proof and its replayability verdict. An old generation says nothing about whether the prompt had effects.
 - Adapters cannot report reasons that only the host may establish, such as `disconnected` and `cancelled_before_prompt`.
@@ -139,6 +140,8 @@ Separate Profile state ownership from per-Run and per-Queue recovery:
   - Resolving a hold wakes every Participant that waits for it, in every linked item, whichever Participant the event names.
   - A released item stays in `WaitingForRecovery` until `Readmitted` takes a slot, so it keeps the document its attempt started under. `ItemDispatched` is refused while the attempt is alive.
   - The queue keeps the highest resolved generation per `(profile, kind)` and refuses a `ProfileHoldOpened` at or below it.
+  - A newer generation opens next to an older one whose resolution is not delivered yet. The items of the older one keep waiting for that resolution, so a refusal never turns into a later release.
+  - The item that drove a declined sign-in ends the same way as its waiters: `SignInDeclined` settles it as refused, without a retry and without counting towards the Circuit Breaker.
   - A declined hold ends its items as failed: it ends the Item Task and cancels live sibling Runs and Tasks. It does not count towards the Circuit Breaker.
 - **Journal and Serde backward compatibility.**
   - Persist Work Queue profile holds as an explicit `Vec<ProfileHoldRecord>` keyed by `(hold_id, profile, kind, generation)` (never a `BTreeMap` with a struct key, which fails `serde_json::to_value`), allowing simultaneous auth and outage holds on the same profile.

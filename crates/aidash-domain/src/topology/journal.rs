@@ -173,6 +173,9 @@ pub enum Outcome {
 	},
 	Conflict(String),
 	Failed(String),
+	/// A person refused what the item needs, for example a sign-in. The item fails
+	/// like [`Self::Failed`], and the Circuit Breaker does not count it.
+	Refused(String),
 	Retry(String),
 	SignIn {
 		profile: AcpProfileKey,
@@ -1963,6 +1966,7 @@ impl State {
 					}
 				}
 			}
+			q.state.drop_idle_holds();
 		}
 		for (run, task) in live_runs {
 			self.record_unconfirmed_end(UnconfirmedEnd {

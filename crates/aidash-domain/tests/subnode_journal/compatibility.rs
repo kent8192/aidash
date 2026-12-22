@@ -1083,6 +1083,44 @@ fn a_seat_waits_until_its_last_hold_is_released_in_either_order() {
 	}
 }
 
+#[test]
+fn a_late_refusal_ends_only_the_items_that_waited_for_its_generation() {
+	use topology::work_queue::{ProfileHoldKind, ProfileHoldResolution};
+	let refused = hold(63, 1, ProfileHoldKind::ApiKey);
+	let next = hold(64, 2, ProfileHoldKind::ApiKey);
+	let (mut state, mut events) = running_pairs(2);
+	events.push(accept(&mut state, open_hold(&refused, 0, "d")));
+	// The refusal of the first hold is not delivered yet when item 1 opens the next.
+	events.push(accept(&mut state, open_hold(&next, 1, "d")));
+	let held = |state: &State, item: usize| {
+		state.queues["q"].state.items[&item.to_string()]
+			.held_by_hold_ids
+			.clone()
+	};
+	assert_eq!(held(&state, 0), BTreeSet::from([refused.hold_id]));
+	assert_eq!(held(&state, 1), BTreeSet::from([next.hold_id]));
+	events.push(accept(
+		&mut state,
+		resolve_hold(
+			&refused,
+			ProfileHoldResolution::Declined {
+				reason: "no key".into(),
+			},
+		),
+	));
+	let status = |state: &State, item: &str| state.queues["q"].state.items[item].status;
+	assert_eq!(status(&state, "0"), Status::Failed);
+	assert_eq!(status(&state, "1"), Status::WaitingApiKey);
+	events.push(accept(&mut state, resolve_hold(&next, release(1))));
+	assert_eq!(status(&state, "0"), Status::Failed);
+	assert_eq!(
+		seat_status(&state, 1, "d"),
+		ItemParticipantStatus::RetryPending
+	);
+	assert!(state.queues["q"].state.profile_holds.is_empty());
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
 fn open_reconciliation(item: usize, participant: &str, request: Uuid) -> Change {
 	Change::ItemReconciliationOpened {
 		queue: "q".into(),
@@ -1215,6 +1253,32 @@ fn a_sibling_failure_ends_a_waiting_item_as_failed() {
 		assert_eq!(queue.state.circuit_breaker.consecutive_logical_failures, 1);
 		assert_eq!(json!(fold(&events).unwrap()), json!(state));
 	}
+}
+
+#[test]
+fn a_refused_item_fails_without_the_circuit_breaker_and_leaves_no_hold() {
+	use topology::work_queue::ProfileHoldKind;
+	let (mut state, mut events) = running_pairs(1);
+	// The sibling waits for the account, so the item is parked when the seat that
+	// drove the sign-in learns of the refusal.
+	let api_key = hold(92, 1, ProfileHoldKind::ApiKey);
+	events.push(accept(&mut state, open_hold(&api_key, 0, "d")));
+	let (refused, effects) = accept_with_effects(
+		&mut state,
+		settle(
+			0,
+			task(0, 1),
+			Outcome::Refused("The requester declined.".into()),
+		),
+	);
+	events.push(refused);
+	assert!(effects.contains(&Effect::FailItemTask { task: task(0, 1) }));
+	let queue = &state.queues["q"];
+	assert_eq!(queue.state.items["0"].status, Status::Failed);
+	assert_eq!(queue.state.circuit_breaker.consecutive_logical_failures, 0);
+	assert!(queue.state.circuit_breaker.unsettled.is_empty());
+	assert!(queue.state.profile_holds.is_empty());
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
 }
 
 #[test]

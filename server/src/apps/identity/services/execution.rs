@@ -2203,7 +2203,14 @@ impl WorkerAuthority {
 						"Sign in required after prompt queued"
 					}
 					ExternalAgentSignal::ApiKeyRequired { reason, .. }
-					| ExternalAgentSignal::ApiKeyRejected { reason, .. } => reason.as_str(),
+					| ExternalAgentSignal::ApiKeyRejected { reason, .. }
+					| ExternalAgentSignal::SignInDeclined { reason, .. } => reason.as_str(),
+				};
+				// The Card comes before the Run and its request in the lock order.
+				let item = if item_task.is_some() {
+					conductor::work_queues::SeatItem::lock(&mut access, run).await?
+				} else {
+					None
 				};
 				let req = profiles::open_reconciliation_request(
 					store,
@@ -2215,6 +2222,10 @@ impl WorkerAuthority {
 					detail,
 				)
 				.await?;
+				if let Some(item) = item {
+					item.wait_for_reconciliation(store, &mut access, req.id, detail)
+						.await?;
+				}
 				return Ok(ExternalAgentSeatHoldOutcome::NeedsReconciliation {
 					request_id: req.id,
 				});
@@ -2224,7 +2235,20 @@ impl WorkerAuthority {
 				// siblings go on. Its prompt never left this host.
 				return Ok(ExternalAgentSeatHoldOutcome::CompleteWithSignal);
 			}
-			let target = profiles::WaitSubscriptionTarget::run(run.id);
+			// A worker that stopped before it saved the Run's wait finds the same
+			// subscription, with any answer a person gave meanwhile.
+			let tenant = access.identity.tenant.clone();
+			if let Some((hold_id, hold_generation, hold)) =
+				profiles::seat_operation_hold(&mut **access.tx, &tenant, run.id, operation_id)
+					.await?
+			{
+				return Ok(ExternalAgentSeatHoldOutcome::ProfileHold {
+					hold_id,
+					hold_generation,
+					hold,
+				});
+			}
+			let target = profiles::WaitSubscriptionTarget::seat(run.id, operation_id);
 			let held = |joined: profiles::HoldJoin| ExternalAgentSeatHoldOutcome::ProfileHold {
 				hold_id: joined.hold.hold_id,
 				hold_generation: joined.hold.hold_generation,
@@ -2271,10 +2295,28 @@ impl WorkerAuthority {
 					.await?,
 				)),
 				ExternalAgentSignal::ApiKeyRejected { .. }
+				| ExternalAgentSignal::SignInDeclined { .. }
 				| ExternalAgentSignal::RateLimited { .. }
 				| ExternalAgentSignal::UnknownDisconnect { .. } => {
 					Ok(ExternalAgentSeatHoldOutcome::CompleteWithSignal)
 				}
+			}
+		}
+		.await;
+		access.finish(result).await
+	}
+
+	pub(crate) async fn external_agent_seat_reconciled(
+		&self,
+		store: &Store,
+		run: &Run,
+		request_id: Uuid,
+	) -> Result<bool> {
+		let mut access = Access::under_lease(&*self.access.read().await).await?;
+		let result: Result<_> = async {
+			match conductor::work_queues::SeatItem::lock(&mut access, run).await? {
+				Some(item) => item.reconciled(store, &mut access, request_id).await,
+				None => Ok(true),
 			}
 		}
 		.await;

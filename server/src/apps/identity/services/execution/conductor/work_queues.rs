@@ -228,6 +228,10 @@ pub(crate) enum ItemOutcome {
 		resets_at: Option<DateTime<Utc>>,
 		reason: String,
 	},
+	/// A person refused what the item needs. The Circuit Breaker does not count it.
+	Refused {
+		reason: String,
+	},
 	/// The prompt may have had effects, so a person decides how to continue.
 	AcpNeedsReconciliation {
 		profile: ExternalAcpProfileKey,
@@ -250,6 +254,7 @@ impl From<ItemOutcome> for JournalOutcome {
 			}
 			ItemOutcome::TransientFailure { error } => JournalOutcome::Retry(error),
 			ItemOutcome::LogicalFailure { error } => JournalOutcome::Failed(error),
+			ItemOutcome::Refused { reason } => JournalOutcome::Refused(reason),
 			ItemOutcome::AcpSignInRequired {
 				profile,
 				credential_generation,
@@ -509,7 +514,9 @@ fn settlement_effects(
 		JournalOutcome::Completed { .. } => "completed",
 		JournalOutcome::Conflict(_) => "fold_conflict",
 		JournalOutcome::Retry(_) if record.status != QueueItemStatus::Failed => "retried",
-		JournalOutcome::Retry(_) | JournalOutcome::Failed(_) => "failed",
+		JournalOutcome::Retry(_) | JournalOutcome::Failed(_) | JournalOutcome::Refused(_) => {
+			"failed"
+		}
 		JournalOutcome::SignIn { .. } => "waiting_sign_in",
 		JournalOutcome::Outage { .. } => "waiting_outage",
 		JournalOutcome::Reconcile(_) => "needs_reconciliation",
@@ -3438,6 +3445,33 @@ pub(crate) async fn fail_item_in_tx(
 	reason: &str,
 	already_settled_in_state: bool,
 ) -> Result<()> {
+	end_failed_item_in_tx(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		JournalOutcome::Failed(reason.to_owned()),
+		reason,
+		already_settled_in_state,
+	)
+	.await
+}
+
+/// [`fail_item_in_tx`] with the outcome that the Journal records for the item.
+#[allow(clippy::too_many_arguments)]
+async fn end_failed_item_in_tx(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	settled: JournalOutcome,
+	reason: &str,
+	already_settled_in_state: bool,
+) -> Result<()> {
 	// Bound parent work is settled back to its asker below, after the queue
 	// row is terminal. Paths that stop early still drop it.
 	if state.stream.is_none() {
@@ -3485,13 +3519,20 @@ pub(crate) async fn fail_item_in_tx(
 		.state
 		.queues
 		.get(queue_name)
-		.and_then(|q| q.state.items.get(item_id))
-		.filter(|i| i.status == QueueItemStatus::Running)
-		.and_then(|i| i.child_task_id)
+		.and_then(|q| Some((q, q.state.items.get(item_id)?)))
+		.filter(|(q, item)| {
+			// A sibling's failure also ends an item that waits for a hold or for a
+			// person. Its attempt is alive, so it fails and is not just stopped.
+			item.status == QueueItemStatus::Running
+				|| !item.status.is_terminal()
+					&& q.executions
+						.get(item_id)
+						.is_some_and(|exec| exec.phase == ItemPhase::WaitingForRecovery)
+		})
+		.and_then(|(_, item)| item.child_task_id)
 	{
 		let prior_hold = state.state.queues[queue_name].state.sign_in_hold.clone();
 		let prior_trips = state.state.queues[queue_name].state.circuit_breaker.trips;
-		let settled = JournalOutcome::Failed(reason.to_owned());
 		state
 			.change_in(
 				store,
@@ -3592,6 +3633,7 @@ async fn after_item_failed_in_tx(
 		decision,
 		held_before,
 	} = failed;
+	end_item_waits_in_tx(tx, state, root_thread_id, queue_name, item_id).await?;
 	if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 		queue_rt.update_progress(item_id, |prog| {
 			prog.open_requests.clear();
@@ -3707,6 +3749,28 @@ async fn after_item_failed_in_tx(
 	.await
 }
 
+/// An item that ended waits for no External Agent account any more. Without this,
+/// a request that nobody needs would stay open.
+async fn end_item_waits_in_tx(
+	tx: &mut native::Transaction,
+	state: &Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+) -> Result<()> {
+	let Some(stream) = state.stream.as_ref() else {
+		return Ok(());
+	};
+	external_agent_profiles::end_item_waits(
+		&mut **tx,
+		&stream.tenant,
+		root_thread_id,
+		queue_name,
+		item_id,
+	)
+	.await
+}
+
 /// A replay may already include the cancellation history but still
 /// carry buffered work from before the stop. Preserve delivered receipts.
 fn clear_cancelled_progress(prog: &mut ItemExecutionProgress, reason: &str) {
@@ -3799,6 +3863,7 @@ pub(crate) async fn cancel_item_in_tx(
 		let queue_rt = sync_queue(state, queue_name)?;
 		queue_rt.update_progress(item_id, |prog| clear_cancelled_progress(prog, reason));
 		emit_queue_gauges(&queue_rt.state);
+		end_item_waits_in_tx(tx, state, root_thread_id, queue_name, item_id).await?;
 	}
 	let bound_settled = settle_ended_bound_item_in_tx(
 		store,
@@ -5456,6 +5521,7 @@ fn reconciliation_outcome(signal: &ExternalAgentSignal) -> ItemOutcome {
 		ExternalAgentSignal::ApiKeyRequired { reason, .. }
 		| ExternalAgentSignal::ApiKeyRejected { reason, .. }
 		| ExternalAgentSignal::AllowanceExhausted { reason, .. }
+		| ExternalAgentSignal::SignInDeclined { reason, .. }
 		| ExternalAgentSignal::RateLimited { reason, .. } => (
 			None,
 			None,
@@ -5544,6 +5610,9 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 					Some(at) => format!("External Agent rate limited until {at}: {reason}"),
 					None => format!("External Agent rate limited: {reason}"),
 				},
+			},
+			ExternalAgentSignal::SignInDeclined { reason, .. } => ItemOutcome::Refused {
+				reason: reason.clone(),
 			},
 			ExternalAgentSignal::UnknownDisconnect { detail, .. } => {
 				ItemOutcome::TransientFailure {
@@ -5643,6 +5712,7 @@ async fn open_acp_profile_hold_in_tx(
 		item_id: Some(item_id.to_owned()),
 		attempt: Some(attempt),
 		participant: participant.map(str::to_owned),
+		..WaitSubscriptionTarget::default()
 	};
 	let external_agent_profiles::HoldJoin {
 		hold,
@@ -5710,6 +5780,112 @@ async fn open_acp_profile_hold_in_tx(
 			.await?;
 	}
 	Ok(Some(hold))
+}
+
+/// The place of a direct External Agent seat in its Work Queue item, under the
+/// Card lock.
+pub(crate) struct SeatItem {
+	root: Uuid,
+	state: Saved,
+	queue: String,
+	item: String,
+	participant: String,
+}
+
+impl SeatItem {
+	/// `None` for a seat that works outside a Work Queue.
+	pub(crate) async fn lock(access: &mut Access, run: &Run) -> Result<Option<Self>> {
+		let Some(root) = teams::parent_thread(access, run.thread_id).await? else {
+			return Ok(None);
+		};
+		teams::require_open_root(access, root).await?;
+		let Some(state) = super::saved(access, root).await? else {
+			return Ok(None);
+		};
+		Ok(
+			participant_location(&state.runtime, run.task_id).map(|(queue, item, participant)| {
+				Self {
+					root,
+					state,
+					queue,
+					item,
+					participant,
+				}
+			}),
+		)
+	}
+
+	/// The Run waits for a person, who has to say what happened to its last prompt.
+	/// The item gives its slot back, unless another participant still works, so other
+	/// items go on meanwhile (ADR 0252 §4).
+	pub(crate) async fn wait_for_reconciliation(
+		mut self,
+		store: &Store,
+		access: &mut Access,
+		request: Uuid,
+		reason: &str,
+	) -> Result<()> {
+		let change = JournalChange::ItemReconciliationOpened {
+			queue: self.queue.clone(),
+			item: self.item.clone(),
+			attempt: item_attempt(&self.state, &self.queue, &self.item),
+			participant: self.participant.clone(),
+			request,
+			reason: reason.to_owned(),
+		};
+		self.save(store, access, change, format!("reconcile-opened:{request}"))
+			.await
+	}
+
+	/// A person answered `request`. Returns whether the item has its slot: only then
+	/// may the Run go on. Otherwise the queue lets the item in again like any other
+	/// waiting item, so its concurrency limit holds.
+	pub(crate) async fn reconciled(
+		mut self,
+		store: &Store,
+		access: &mut Access,
+		request: Uuid,
+	) -> Result<bool> {
+		let waits = self
+			.state
+			.state
+			.queues
+			.get(&self.queue)
+			.and_then(|queue| queue.state.items.get(&self.item))
+			.is_some_and(|item| item.unreconciled.contains(&request));
+		if waits {
+			let change = JournalChange::ItemReconciliationClosed {
+				queue: self.queue.clone(),
+				item: self.item.clone(),
+				attempt: item_attempt(&self.state, &self.queue, &self.item),
+				request,
+			};
+			self.save(store, access, change, format!("reconcile-closed:{request}"))
+				.await?;
+		}
+		Ok(self
+			.state
+			.runtime
+			.queues
+			.get(&self.queue)
+			.and_then(|queue| queue.state.items.get(&self.item))
+			.is_some_and(|item| item.status == QueueItemStatus::Running))
+	}
+
+	async fn save(
+		&mut self,
+		store: &Store,
+		access: &mut Access,
+		change: JournalChange,
+		key: String,
+	) -> Result<()> {
+		self.state
+			.change_in(store, &mut **access.tx, change, key)
+			.await?;
+		self.state.runtime.last_change_at = self.state.state.last_change_at;
+		emit_queue_gauges(&sync_queue(&mut self.state, &self.queue)?.state);
+		persist_state_in_tx(&mut **access.tx, self.root, &mut self.state).await
+	}
 }
 
 /// The account signed in again while the item ran, so no hold opens and nobody
@@ -6329,6 +6505,20 @@ async fn settle_in_tx_inner(
 							&queue_name,
 							&item_id,
 							&error,
+							false,
+						)
+						.await?;
+					}
+					ItemOutcome::Refused { reason } => {
+						end_failed_item_in_tx(
+							store,
+							tx,
+							&mut state,
+							root_thread_id,
+							&queue_name,
+							&item_id,
+							JournalOutcome::Refused(reason.clone()),
+							&reason,
 							false,
 						)
 						.await?;
@@ -7023,7 +7213,7 @@ async fn settle_in_tx_inner(
 			ItemOutcome::AcpSignInRequired { .. } => {
 				fail_msg = Some("External Agent requires sign-in.".into());
 			}
-			ItemOutcome::AcpApiKeyRequired { reason, .. } => {
+			ItemOutcome::AcpApiKeyRequired { reason, .. } | ItemOutcome::Refused { reason } => {
 				fail_msg = Some(reason.clone());
 			}
 			ItemOutcome::AcpAllowanceExhausted { reason, .. } => {
@@ -9564,6 +9754,17 @@ mod tests {
 				resets_at: Some(_),
 				..
 			}
+		));
+		let mut declined = completion("");
+		declined.outcome = Some(TaskOutcome::CouldNot);
+		declined.external_agent_signal = Some(ExternalAgentSignal::SignInDeclined {
+			profile: profile.clone(),
+			reason: "declined".into(),
+			dispatch,
+		});
+		assert!(matches!(
+			classify_outcome(&declined),
+			ItemOutcome::Refused { reason } if reason == "declined"
 		));
 		let mut disconnect = completion("");
 		disconnect.external_agent_signal = Some(ExternalAgentSignal::UnknownDisconnect {

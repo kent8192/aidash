@@ -1104,6 +1104,20 @@ impl WorkQueueState {
 		true
 	}
 
+	/// Fail an item because a person refused what it needs. This says nothing about
+	/// the other items, so the Circuit Breaker does not count it (ADR 0252 §6).
+	pub fn record_refusal(&mut self, item_id: &str, reason: String) {
+		if let Some(item) = self
+			.items
+			.get_mut(item_id)
+			.filter(|item| !item.status.is_terminal())
+		{
+			item.status = QueueItemStatus::Failed;
+			item.error = Some(reason);
+			item.clear_waits();
+		}
+	}
+
 	/// Resume a Breaker Hold: its failed items go back to Pending, ahead of the
 	/// rest, and dispatch starts again (#1849). The Conductor has
 	/// [`CONDUCTOR_BREAKER_RESUMES`] resumes; after those only a person may.
@@ -1366,13 +1380,14 @@ impl WorkQueueState {
 		}
 	}
 
-	/// Insert or supersede a generation-scoped hold for `(hold.profile, hold.kind)`.
+	/// Open a generation-scoped hold for `(hold.profile, hold.kind)`, or join it.
 	///
 	/// Rejects generations that are stale or already resolved and conflicting
-	/// `hold_id` assignments, moves items from a superseded hold of the same
-	/// `(profile, kind)` to the newer one, and adds the hold to `item_id`. Items
-	/// that wait for no hold keep running. Returns `true` only when a new hold was
-	/// inserted or an existing hold was superseded by a higher generation.
+	/// `hold_id` assignments, and adds the hold to `item_id`. Items that wait for
+	/// no hold keep running. A newer generation says that the older one was
+	/// resolved, but not how: its items keep waiting for that resolution, which is
+	/// on its way, so a refusal is never replaced by a later release. Returns
+	/// `true` only when a new hold was inserted.
 	pub fn open_profile_hold(&mut self, hold: ProfileHoldRecord, item_id: Option<&str>) -> bool {
 		if self.stopped || self.profile_hold_is_late(&hold) {
 			return false;
@@ -1383,49 +1398,72 @@ impl WorkQueueState {
 			return false;
 		}
 		let hold_id = hold.hold_id;
-		let mut waiting: BTreeSet<String> = item_id
-			.filter(|id| {
-				self.items
-					.get(*id)
-					.is_some_and(|item| !item.status.is_terminal())
-			})
-			.map(str::to_owned)
-			.into_iter()
-			.collect();
-		let changed = match self
+		let newest = self
 			.profile_holds
-			.iter_mut()
-			.find(|h| h.profile == hold.profile && h.kind == hold.kind)
-		{
-			Some(existing) if hold.hold_generation < existing.hold_generation => return false,
-			Some(existing) if hold.hold_generation == existing.hold_generation => {
-				if hold.hold_id != existing.hold_id {
+			.iter()
+			.filter(|h| h.profile == hold.profile && h.kind == hold.kind)
+			.map(|h| (h.hold_generation, h.hold_id))
+			.max_by_key(|(generation, _)| *generation);
+		let is_new = match newest {
+			Some((generation, _)) if hold.hold_generation < generation => return false,
+			Some((generation, id)) if hold.hold_generation == generation => {
+				if id != hold_id {
 					return false;
 				}
 				false
 			}
-			Some(existing) => {
-				let superseded = existing.hold_id;
-				*existing = hold;
-				for item in self.items.values_mut() {
-					if item.held_by_hold_ids.remove(&superseded) {
-						waiting.insert(item.item_id.clone());
-					}
-				}
-				true
-			}
-			None => {
-				self.profile_holds.push(hold);
-				true
-			}
+			_ => true,
 		};
-		for id in &waiting {
-			if let Some(item) = self.items.get_mut(id) {
-				item.held_by_hold_ids.insert(hold_id);
+		if is_new {
+			for old in self.older_holds(&hold) {
+				self.drop_unused_hold(old);
 			}
-			self.show_profile_wait(id);
+			self.profile_holds.push(hold);
 		}
-		changed
+		if let Some(item) = item_id
+			.and_then(|id| self.items.get_mut(id))
+			.filter(|item| !item.status.is_terminal())
+		{
+			item.held_by_hold_ids.insert(hold_id);
+			let id = item.item_id.clone();
+			self.show_profile_wait(&id);
+		}
+		is_new
+	}
+
+	/// The open holds of the same profile and kind with a lower generation.
+	pub(super) fn older_holds(&self, hold: &ProfileHoldRecord) -> Vec<uuid::Uuid> {
+		self.profile_holds
+			.iter()
+			.filter(|old| {
+				old.profile == hold.profile
+					&& old.kind == hold.kind
+					&& old.hold_generation < hold.hold_generation
+			})
+			.map(|old| old.hold_id)
+			.collect()
+	}
+
+	/// `item_id` tried again and no longer waits for `hold_id`.
+	pub(super) fn leave_older_hold(&mut self, item_id: &str, hold_id: uuid::Uuid) {
+		if let Some(item) = self.items.get_mut(item_id) {
+			item.held_by_hold_ids.remove(&hold_id);
+		}
+		self.show_profile_wait(item_id);
+		self.drop_unused_hold(hold_id);
+	}
+
+	fn drop_unused_hold(&mut self, hold_id: uuid::Uuid) {
+		let used = |id: &uuid::Uuid| self.items.values().any(|i| i.held_by_hold_ids.contains(id));
+		self.profile_holds
+			.retain(|hold| hold.hold_id != hold_id || used(&hold.hold_id));
+	}
+
+	/// The last item that waited for a hold ended, so nothing tells this queue how
+	/// the hold is resolved. An item that tries the account joins the hold again.
+	pub(super) fn drop_idle_holds(&mut self) {
+		let used = |id: &uuid::Uuid| self.items.values().any(|i| i.held_by_hold_ids.contains(id));
+		self.profile_holds.retain(|hold| used(&hold.hold_id));
 	}
 
 	/// Let `item_id` try the account while the hold stays open for the others.
@@ -2689,7 +2727,7 @@ mod tests {
 			},
 			Some("i3"),
 		));
-		// Newer generation supersedes H1 and migrates i1 and i2 to H2.
+		// A newer generation opens next to H1, whose resolution is still on its way.
 		assert!(q.open_profile_hold(
 			ProfileHoldRecord {
 				hold_id: h2,
@@ -2719,7 +2757,20 @@ mod tests {
 		));
 		assert_eq!(q.items["i4"].status, QueueItemStatus::Running);
 
-		// Delayed release for H1 is ignored; H2 remains active.
+		// The late refusal of H1 ends the items that waited for H1, and only those.
+		let late = q.resolve_profile_hold(
+			h1,
+			1,
+			&ProfileHoldResolution::Declined {
+				reason: "Requester declined the first sign-in".into(),
+			},
+		);
+		assert!(late.applied);
+		assert_eq!(late.failed_items, vec!["i1", "i2"]);
+		assert_eq!(q.items["i3"].status, QueueItemStatus::WaitingSignIn);
+		assert_eq!(q.profile_holds.len(), 1);
+		assert_eq!(q.profile_holds[0].hold_id, h2);
+		// Delivered twice, it changes nothing.
 		let stale = q.resolve_profile_hold(
 			h1,
 			1,
@@ -2728,8 +2779,6 @@ mod tests {
 			},
 		);
 		assert!(!stale.applied);
-		assert_eq!(q.profile_holds.len(), 1);
-		assert_eq!(q.profile_holds[0].hold_id, h2);
 
 		// Cross-profile hold_id reuse is rejected.
 		assert!(!q.open_profile_hold(
@@ -2756,8 +2805,6 @@ mod tests {
 		);
 		assert!(expired.applied);
 		assert!(q.profile_holds[0].expired);
-		assert_eq!(q.items["i1"].status, QueueItemStatus::WaitingSignIn);
-		assert_eq!(q.items["i2"].status, QueueItemStatus::WaitingSignIn);
 		assert_eq!(q.items["i3"].status, QueueItemStatus::WaitingSignIn);
 
 		// Decline fails only held items without tripping the circuit breaker.
@@ -2770,7 +2817,7 @@ mod tests {
 			},
 		);
 		assert!(declined.applied);
-		assert_eq!(declined.failed_items, vec!["i1", "i2", "i3"]);
+		assert_eq!(declined.failed_items, vec!["i3"]);
 		assert!(q.circuit_breaker.hold.is_none());
 		assert_eq!(q.circuit_breaker.consecutive_logical_failures, 0);
 		assert_eq!(q.items["i4"].status, QueueItemStatus::Running);

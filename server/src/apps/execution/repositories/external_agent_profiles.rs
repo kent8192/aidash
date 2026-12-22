@@ -27,7 +27,7 @@ use crate::{
 };
 use aidash_application::{
 	ports::{
-		capabilities::reconciliation::{SignInEnd, SignInStart},
+		capabilities::reconciliation::{SignInEnd, SignInStart, SignInWait},
 		execution::ExternalAgentSeatHoldState,
 	},
 	tenancy::TenancyScope,
@@ -55,6 +55,40 @@ use reinhardt::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+/// Wakes the loop that hands holds' outcomes to their Cards. The rows it reads are
+/// durable, so a wake lost with this process only costs the time to the next sweep.
+static CARD_WAKES: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Whether a change left something for the Card Writer. Deliver it after the
+/// commit: the Card lock is never taken inside a Coordinator change (ADR 0252 §6).
+#[must_use = "deliver the Card Writer's wake after committing the transaction"]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CardWakes(bool);
+
+impl CardWakes {
+	pub(crate) fn extend(&mut self, other: Self) {
+		self.0 |= other.0;
+	}
+
+	pub(crate) fn deliver(self) {
+		if self.0 {
+			CARD_WAKES.notify_one();
+		}
+	}
+
+	/// The caller cannot see the commit, or drains the Cards itself.
+	pub(crate) fn defer_to_sweep(self) {}
+
+	pub(crate) fn any(self) -> bool {
+		self.0
+	}
+}
+
+/// Resolves once a committed change left something for the Card Writer.
+pub(crate) async fn card_wake() {
+	CARD_WAKES.notified().await;
+}
 
 const WAIT_WAITING: &str = "waiting";
 const WAIT_READY: &str = "ready";
@@ -349,6 +383,11 @@ pub(crate) struct WaitSubscriptionTarget {
 	pub item_id: Option<String>,
 	pub attempt: Option<u32>,
 	pub participant: Option<String>,
+	/// The Operation that was refused. A worker that stops before it saves the
+	/// Run's wait finds the subscription, and any answer to it, by this.
+	pub operation_id: Option<Uuid>,
+	/// The Operation itself waits, and not its Run: a Run can delegate twice.
+	pub delegated: bool,
 }
 
 impl WaitSubscriptionTarget {
@@ -356,6 +395,13 @@ impl WaitSubscriptionTarget {
 		Self {
 			run_id: Some(run),
 			..Self::default()
+		}
+	}
+
+	pub(crate) fn seat(run: Uuid, operation: Uuid) -> Self {
+		Self {
+			operation_id: Some(operation),
+			..Self::run(run)
 		}
 	}
 
@@ -376,6 +422,7 @@ impl WaitSubscriptionTarget {
 				self.item_id,
 				self.attempt,
 				self.participant,
+				self.delegated.then_some(self.operation_id),
 			])
 			.to_string()
 			.as_bytes(),
@@ -523,9 +570,9 @@ impl Locked {
 		kind: ProfileHoldKind,
 		resolution: &ProfileHoldResolution,
 		now: DateTime<Utc>,
-	) -> Result<()> {
+	) -> Result<CardWakes> {
 		let Some(hold) = self.state.slot(kind).take() else {
-			return Ok(());
+			return Ok(CardWakes::default());
 		};
 		if let Some(request) = hold.human_request_id {
 			let done = matches!(resolution, ProfileHoldResolution::Released { .. });
@@ -539,7 +586,7 @@ impl Locked {
 			)
 			.await?;
 		}
-		let waits = waiting(&mut *tx, &self.profile, &hold, None).await?;
+		let waits = waiting(&mut *tx, &self.profile, &hold, None, true).await?;
 		wake(tx, waits, resolution, now).await
 	}
 
@@ -555,10 +602,10 @@ impl Locked {
 		tx: &mut dyn TransactionExecutor,
 		hold: &ProfileHoldEntry,
 		now: DateTime<Utc>,
-	) -> Result<()> {
-		let mut waits = waiting(&mut *tx, &self.profile, hold, None).await?;
+	) -> Result<CardWakes> {
+		let mut waits = waiting(&mut *tx, &self.profile, hold, None, true).await?;
 		let Some(first) = waits.first() else {
-			return Ok(());
+			return Ok(CardWakes::default());
 		};
 		let (id, card) = (first.id, first.card_thread_id);
 		let item = (first.queue_name.clone(), first.item_id.clone());
@@ -576,12 +623,14 @@ impl Locked {
 	}
 }
 
-/// The subscriptions of one hold that are still waiting, oldest first.
+/// The subscriptions of one hold that are still waiting, oldest first. Only a
+/// caller that holds the profile lock may `lock` them (see the lock order above).
 async fn waiting(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
 	hold: &ProfileHoldEntry,
 	limit: Option<usize>,
+	lock: bool,
 ) -> Result<Vec<ExternalAgentProfileWait>> {
 	let mut query = ExternalAgentProfileWait::objects()
 		.filter(ExternalAgentProfileWait::field_tenant().eq(profile.tenant.clone()))
@@ -596,11 +645,10 @@ async fn waiting(
 	if let Some(limit) = limit {
 		query = query.limit(limit);
 	}
-	query
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(db_err)
+	if lock {
+		query = query.select_for_update();
+	}
+	query.all_with_executor(tx).await.map_err(db_err)
 }
 
 /// Record the outcome on each subscription and, for a Run of its own, ask for the
@@ -610,10 +658,11 @@ async fn wake(
 	waits: Vec<ExternalAgentProfileWait>,
 	resolution: &ProfileHoldResolution,
 	now: DateTime<Utc>,
-) -> Result<()> {
+) -> Result<CardWakes> {
 	let Some(first) = waits.first() else {
-		return Ok(());
+		return Ok(CardWakes::default());
 	};
+	let cards = CardWakes(waits.iter().any(|wait| wait.card_thread_id.is_some()));
 	let (sql, values) = Query::update()
 		.table(Alias::new(ExternalAgentProfileWait::table_name()))
 		.value_expr(Alias::new("status"), Expr::value(WAIT_READY))
@@ -641,7 +690,7 @@ async fn wake(
 			}
 		}
 	}
-	Ok(())
+	Ok(cards)
 }
 
 /// Close a request that no longer matters. The caller holds the profile lock, so
@@ -695,6 +744,7 @@ async fn subscribe(
 		}
 		wait.status = WAIT_WAITING.into();
 		wait.run_id = target.run_id;
+		wait.operation_id = target.operation_id;
 		wait.resolution = None;
 		wait.resolved_at = None;
 		wait.delivered_at = None;
@@ -718,6 +768,7 @@ async fn subscribe(
 		item_id: target.item_id,
 		attempt: target.attempt.and_then(|a| i32::try_from(a).ok()),
 		participant: target.participant,
+		operation_id: target.operation_id,
 		status: WAIT_WAITING.to_owned(),
 		resolution: None,
 		created_at,
@@ -821,9 +872,10 @@ pub(crate) async fn sign_in_ended(
 	job: Uuid,
 	request: Option<Uuid>,
 	end: SignInEnd,
-) -> Result<()> {
+) -> Result<CardWakes> {
 	let mut locked = Locked::load_or_create(&mut *tx, profile).await?;
 	let now = Utc::now();
+	let mut wakes = CardWakes::default();
 	let owns = locked
 		.state
 		.sign_in
@@ -835,12 +887,12 @@ pub(crate) async fn sign_in_ended(
 			let next = credential_generation(&locked.row).saturating_add(1);
 			locked.row.credential_generation = stored_generation(next);
 			let released = locked.released();
-			locked
+			wakes = locked
 				.close_hold(store, &mut *tx, ProfileHoldKind::SignIn, &released, now)
 				.await?;
 		}
 		SignInEnd::Declined if owns => {
-			locked
+			wakes = locked
 				.close_hold(
 					store,
 					&mut *tx,
@@ -850,7 +902,7 @@ pub(crate) async fn sign_in_ended(
 				)
 				.await?;
 		}
-		SignInEnd::Expired if owns => locked.expire_sign_in(&mut *tx, now).await?,
+		SignInEnd::Expired if owns => wakes = locked.expire_sign_in(&mut *tx, now).await?,
 		SignInEnd::Abandoned if owns => {
 			let hold = locked.state.sign_in.as_mut().expect("owner has a hold");
 			hold.login = None;
@@ -861,7 +913,154 @@ pub(crate) async fn sign_in_ended(
 	if let Some(request) = request {
 		close_request(store, &mut *tx, request, end == SignInEnd::SignedIn).await?;
 	}
-	locked.save(tx, now).await
+	locked.save(tx, now).await?;
+	Ok(wakes)
+}
+
+/// The newest subscription a refused Operation of `run` made for itself.
+async fn operation_wait(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run: Uuid,
+	operation: Uuid,
+) -> Result<Option<ExternalAgentProfileWait>> {
+	Ok(ExternalAgentProfileWait::objects()
+		.filter(ExternalAgentProfileWait::field_tenant().eq(tenant.to_owned()))
+		.filter(ExternalAgentProfileWait::field_run_id().eq(run))
+		.filter(ExternalAgentProfileWait::field_operation_id().eq(operation))
+		.filter(ExternalAgentProfileWait::field_card_thread_id().is_null())
+		.order_by(&["created_at", "id"])
+		.all_with_executor(tx)
+		.await
+		.map_err(db_err)?
+		.pop())
+}
+
+/// How the sign-in that another job drives went on for a delegated Operation,
+/// which is subscribed to it first when it is not yet. `Own` means that this
+/// Operation was let through and that `job` now drives the sign-in.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn await_sign_in(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	run: Uuid,
+	operation: Uuid,
+	job: Uuid,
+	observed_generation: u64,
+) -> Result<SignInWait> {
+	let wait = operation_wait(&mut *tx, &profile.tenant, run, operation).await?;
+	if let Some(wait) = &wait {
+		if wait.status == WAIT_WAITING {
+			return Ok(SignInWait::Waiting);
+		}
+		match wait
+			.resolution
+			.as_ref()
+			.map(|resolution| serde_json::from_value::<ProfileHoldResolution>(resolution.0.clone()))
+			.transpose()?
+		{
+			Some(ProfileHoldResolution::Declined { .. }) => return Ok(SignInWait::Declined),
+			Some(ProfileHoldResolution::Released { .. }) => return Ok(SignInWait::Renewed),
+			_ => {}
+		}
+	}
+	let start = begin_sign_in(store, &mut *tx, profile, job, observed_generation).await?;
+	if let Some(wait) = &wait {
+		mark_waits_delivered(&mut *tx, &profile.tenant, &[wait.id], Utc::now()).await?;
+	}
+	match start {
+		SignInStart::Own => Ok(SignInWait::Own),
+		SignInStart::Renewed => Ok(SignInWait::Renewed),
+		SignInStart::Busy => {
+			let target = WaitSubscriptionTarget {
+				delegated: true,
+				..WaitSubscriptionTarget::seat(run, operation)
+			};
+			match open_or_join_sign_in(tx, profile, observed_generation, target).await? {
+				SignInHoldJoin::StaleGeneration { .. } => Ok(SignInWait::Renewed),
+				SignInHoldJoin::Opened(_) => Ok(SignInWait::Waiting),
+			}
+		}
+	}
+}
+
+/// End the subscriptions that `rows` selects. Nobody is woken: the waiter itself
+/// is gone. The next [`tick`] closes a hold that has no other waiter.
+async fn end_waits(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	rows: impl IntoIterator<Item = reinhardt::query::SimpleExpr>,
+) -> Result<()> {
+	let mut query = Query::update();
+	query
+		.table(Alias::new(ExternalAgentProfileWait::table_name()))
+		.value_expr(Alias::new("status"), Expr::value(WAIT_DELIVERED))
+		.value_expr(Alias::new("delivered_at"), Expr::value(Utc::now()))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+		.and_where(Expr::col("status").is_in([WAIT_WAITING, WAIT_READY]));
+	for row in rows {
+		query.and_where(row);
+	}
+	let (sql, values) = query.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
+/// A delegated Operation was cancelled while it waited for a sign-in.
+pub(crate) async fn end_operation_wait(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	operation: Uuid,
+) -> Result<()> {
+	end_waits(
+		tx,
+		tenant,
+		[Expr::col("operation_id").eq(Expr::value(operation))],
+	)
+	.await
+}
+
+/// A Work Queue item ended while it waited. The caller holds the Card lock.
+pub(crate) async fn end_item_waits(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	card: Uuid,
+	queue: &str,
+	item: &str,
+) -> Result<()> {
+	end_waits(
+		tx,
+		tenant,
+		[
+			Expr::col("card_thread_id").eq(Expr::value(card)),
+			Expr::col("queue_name").eq(Expr::value(queue.to_owned())),
+			Expr::col("item_id").eq(Expr::value(item.to_owned())),
+		],
+	)
+	.await
+}
+
+/// The hold a seat's refused Operation already subscribed its Run to, also when it
+/// was answered since. A worker can stop between that commit and the Run's own.
+pub(crate) async fn seat_operation_hold(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run: Uuid,
+	operation: Uuid,
+) -> Result<Option<(Uuid, u64, ProfileHoldKind)>> {
+	let Some(wait) = operation_wait(&mut *tx, tenant, run, operation).await? else {
+		return Ok(None);
+	};
+	if wait.status != WAIT_WAITING {
+		// Its wake may be used up, and the Run is about to wait for it.
+		crate::apps::execution::activation::repositories::durable::request_native(tx, run).await?;
+	}
+	Ok(Some((
+		wait.hold_id,
+		u64::try_from(wait.hold_generation.max(1)).unwrap_or(1),
+		parse_hold_kind(&wait.hold_kind)?,
+	)))
 }
 
 impl Locked {
@@ -870,9 +1069,9 @@ impl Locked {
 		&mut self,
 		tx: &mut dyn TransactionExecutor,
 		now: DateTime<Utc>,
-	) -> Result<()> {
+	) -> Result<CardWakes> {
 		let Some(hold) = self.state.sign_in.as_mut() else {
-			return Ok(());
+			return Ok(CardWakes::default());
 		};
 		hold.login = None;
 		hold.human_request_id = None;
@@ -899,8 +1098,8 @@ impl Locked {
 			.and_where(Expr::col("status").eq(Expr::value(WAIT_WAITING)))
 			.and_where(Expr::col("card_thread_id").is_not_null())
 			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
-		Ok(())
+		let noticed = tx.execute(&sql, convert_values(values)).await?;
+		Ok(CardWakes(noticed.rows_affected > 0))
 	}
 }
 
@@ -1196,9 +1395,9 @@ pub(crate) async fn apply_answer(
 	profile: &AcpProfileKey,
 	request: &HumanRequest,
 	response: &Value,
-) -> Result<()> {
+) -> Result<CardWakes> {
 	let Some(mut locked) = Locked::load(&mut *tx, profile).await? else {
-		return Ok(());
+		return Ok(CardWakes::default());
 	};
 	let Some(kind) = KINDS.into_iter().find(|kind| {
 		locked
@@ -1206,9 +1405,10 @@ pub(crate) async fn apply_answer(
 			.hold(*kind)
 			.is_some_and(|hold| hold.human_request_id == Some(request.id))
 	}) else {
-		return Ok(());
+		return Ok(CardWakes::default());
 	};
 	let now = Utc::now();
+	let mut wakes = CardWakes::default();
 	let choice = if HoldPrompt::parse(&request.prompt).is_some() {
 		HoldChoice::from_response(response)?
 	} else {
@@ -1223,7 +1423,7 @@ pub(crate) async fn apply_answer(
 					reason: "The requester declined to continue this External Agent work.".into(),
 				}
 			};
-			locked
+			wakes = locked
 				.close_hold(store, &mut *tx, kind, &resolution, now)
 				.await?;
 		}
@@ -1239,7 +1439,8 @@ pub(crate) async fn apply_answer(
 				.hand_over(now);
 		}
 	}
-	locked.save(tx, now).await
+	locked.save(tx, now).await?;
+	Ok(wakes)
 }
 
 /// An Operation admitted while a hold was open finished its work, so the account
@@ -1249,8 +1450,9 @@ pub(crate) async fn account_answered(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
 	operation: Uuid,
-) -> Result<()> {
+) -> Result<CardWakes> {
 	use crate::apps::execution::capabilities::models::CoreOperations;
+	let mut wakes = CardWakes::default();
 	let open = ExternalAgentProfile::objects()
 		.filter(ExternalAgentProfile::field_tenant().eq(profile.tenant.clone()))
 		.filter(ExternalAgentProfile::field_scope_key().eq(profile.scope_key()))
@@ -1259,7 +1461,7 @@ pub(crate) async fn account_answered(
 		.await
 		.map_err(db_err)?;
 	if open.is_empty() {
-		return Ok(());
+		return Ok(wakes);
 	}
 	let Some(admitted_at) = CoreOperations::objects()
 		.filter(CoreOperations::field_id().eq(operation))
@@ -1270,10 +1472,10 @@ pub(crate) async fn account_answered(
 		.pop()
 		.map(|row| row.created_at)
 	else {
-		return Ok(());
+		return Ok(wakes);
 	};
 	let Some(mut locked) = Locked::load(&mut *tx, profile).await? else {
-		return Ok(());
+		return Ok(wakes);
 	};
 	let now = Utc::now();
 	let released = locked.released();
@@ -1284,12 +1486,15 @@ pub(crate) async fn account_answered(
 			.hold(kind)
 			.is_some_and(|hold| hold.opened_at < admitted_at && hold.login.is_none())
 		{
-			locked
-				.close_hold(store, &mut *tx, kind, &released, now)
-				.await?;
+			wakes.extend(
+				locked
+					.close_hold(store, &mut *tx, kind, &released, now)
+					.await?,
+			);
 		}
 	}
-	locked.save(tx, now).await
+	locked.save(tx, now).await?;
+	Ok(wakes)
 }
 
 /// Profiles whose holds need attention, in the order they became due.
@@ -1331,13 +1536,14 @@ pub(crate) async fn due_profiles(
 }
 
 /// The Run in whose Thread a person sees the hold's request: a waiter itself, or
-/// the Conductor of the Card whose item waits.
+/// the Conductor of the Card whose item waits. Its caller holds no profile lock
+/// yet, so this reads the subscriptions without locking them.
 async fn asking_run(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
 	hold: &ProfileHoldEntry,
 ) -> Result<Option<Run>> {
-	for wait in waiting(&mut *tx, profile, hold, None).await? {
+	for wait in waiting(&mut *tx, profile, hold, None, false).await? {
 		let conductor = match wait.card_thread_id {
 			Some(card) => SubnodeRecord::creator_of_thread(&mut *tx, &profile.tenant, card).await?,
 			None => None,
@@ -1353,7 +1559,8 @@ async fn asking_run(
 	Ok(None)
 }
 
-/// End the subscriptions of Runs that ended while they waited.
+/// End the subscriptions of Runs and Cards that ended while they waited. A Card
+/// ends those of a single item itself ([`end_item_waits`]).
 async fn prune_ended_runs(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
@@ -1372,6 +1579,15 @@ async fn prune_ended_runs(
 			"CANCELLED",
 		]))
 		.to_owned();
+	let open_card = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(Alias::new("subnodes"))
+		.and_where(
+			Expr::col(("subnodes", "thread_id"))
+				.equals(("external_agent_profile_waits", "card_thread_id")),
+		)
+		.and_where(Expr::col(("subnodes", "state")).eq(Expr::value("active")))
+		.to_owned();
 	let (sql, values) = Query::update()
 		.table(Alias::new(ExternalAgentProfileWait::table_name()))
 		.value_expr(Alias::new("status"), Expr::value(WAIT_DELIVERED))
@@ -1379,8 +1595,14 @@ async fn prune_ended_runs(
 		.and_where(Expr::col("tenant").eq(Expr::value(profile.tenant.clone())))
 		.and_where(Expr::col("hold_id").eq(Expr::value(hold.hold_id)))
 		.and_where(Expr::col("status").eq(Expr::value(WAIT_WAITING)))
-		.and_where(Expr::col("card_thread_id").is_null())
-		.and_where(Expr::not_exists(live))
+		.and_where(
+			Expr::col("card_thread_id")
+				.is_null()
+				.and(Expr::not_exists(live))
+				.or(Expr::col("card_thread_id")
+					.is_not_null()
+					.and(Expr::not_exists(open_card))),
+		)
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
 	Ok(())
@@ -1442,9 +1664,11 @@ pub(crate) async fn tick(store: &Store, tenant: &str, id: Uuid, now: DateTime<Ut
 			.iter()
 			.find(|(asked, _)| *asked == kind)
 			.map(|(_, run)| run);
+		// The sweep that called this drains the Cards next.
 		locked
 			.tick_hold(store, tx.as_mut(), kind, asker, now)
-			.await?;
+			.await?
+			.defer_to_sweep();
 	}
 	locked.save(tx.as_mut(), now).await?;
 	tx.commit().await
@@ -1458,25 +1682,26 @@ impl Locked {
 		kind: ProfileHoldKind,
 		asker: Option<&Run>,
 		now: DateTime<Utc>,
-	) -> Result<()> {
+	) -> Result<CardWakes> {
+		let mut wakes = CardWakes::default();
 		let Some(hold) = self
 			.state
 			.slot(kind)
 			.as_mut()
 			.filter(|hold| hold.check_at <= now)
 		else {
-			return Ok(());
+			return Ok(wakes);
 		};
 		if let Some(deadline) = hold.login_deadline() {
 			if deadline > now {
 				// Someone joined. The sign-in itself goes on.
 				hold.check_at = deadline;
-				return Ok(());
+				return Ok(wakes);
 			}
 			if let Some(request) = hold.human_request_id {
 				close_request(store, &mut *tx, request, false).await?;
 			}
-			self.expire_sign_in(&mut *tx, now).await?;
+			wakes.extend(self.expire_sign_in(&mut *tx, now).await?);
 		}
 		let mut hold = self.state.hold(kind).expect("hold is open").clone();
 		prune_ended_runs(&mut *tx, &self.profile, &hold, now).await?;
@@ -1500,14 +1725,15 @@ impl Locked {
 		};
 		// Without waiters the hold has nobody left to protect or to ask.
 		if over
-			|| waiting(&mut *tx, &self.profile, &hold, Some(1))
+			|| waiting(&mut *tx, &self.profile, &hold, Some(1), true)
 				.await?
 				.is_empty()
 		{
-			return self.close_hold(store, tx, kind, &released, now).await;
+			wakes.extend(self.close_hold(store, tx, kind, &released, now).await?);
+			return Ok(wakes);
 		}
 		if hold.take_probe(now) {
-			self.elect(&mut *tx, &hold, now).await?;
+			wakes.extend(self.elect(&mut *tx, &hold, now).await?);
 		}
 		if hold.needs_person()
 			&& hold.ask_after.is_none_or(|at| at <= now)
@@ -1539,7 +1765,7 @@ impl Locked {
 		}
 		hold.check_at = hold.next_check(now);
 		*self.state.slot(kind) = Some(hold);
-		Ok(())
+		Ok(wakes)
 	}
 }
 
@@ -1807,6 +2033,7 @@ mod tests {
 			item_id: Some("a".into()),
 			attempt: Some(1),
 			participant: Some("worker".into()),
+			..WaitSubscriptionTarget::default()
 		};
 		// A readmitted item has a new Run and keeps its subscription.
 		assert_eq!(

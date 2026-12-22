@@ -79,6 +79,18 @@ pub enum SignInStart {
 	Renewed,
 }
 
+/// What an Operation that waits for another job's sign-in finds out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInWait {
+	Waiting,
+	/// The other job stopped, and this Operation drives the sign-in now.
+	Own,
+	/// The account signed in.
+	Renewed,
+	/// A person declined the sign-in for everyone who waits.
+	Declined,
+}
+
 /// How a sign-in job ended. Only `Declined` is a person's refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,6 +151,17 @@ pub trait OperationReconciliationScope: Send {
 		harness: aidash_domain::external_agent::Harness,
 		observed_generation: u64,
 	) -> Result<SignInStart>;
+	/// Wait for the sign-in that another job drives. The first call subscribes
+	/// `operation`; later ones tell how that subscription was settled.
+	async fn external_agent_await_sign_in(
+		&mut self,
+		operation: Uuid,
+		job: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<SignInWait>;
+	/// `operation` was cancelled while it waited.
+	async fn external_agent_leave_sign_in(&mut self, operation: Uuid) -> Result<()>;
 	/// Record how the sign-in `job` ended, and settle everyone who waits for it.
 	async fn external_agent_sign_in_ended(
 		&mut self,

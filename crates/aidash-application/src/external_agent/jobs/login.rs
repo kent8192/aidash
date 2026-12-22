@@ -7,7 +7,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::{
 		reconciliation::{
-			OperationReconciliationRepository, OperationReconciliationScope, SignInEnd,
+			OperationReconciliationRepository, OperationReconciliationScope, SignInEnd, SignInWait,
 		},
 		runner::RunnerTransport,
 	},
@@ -29,6 +29,9 @@ pub(super) struct Login {
 	pub(super) submitted: bool,
 	pub(super) request: Option<Uuid>,
 	pub(super) completed: Option<bool>,
+	/// Another job drives the account's sign-in, and `job_id` was never sent.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub(super) waiting: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(super) runner_capabilities: Option<RunnerCapabilities>,
 }
@@ -40,8 +43,50 @@ impl Login {
 			submitted: false,
 			request: None,
 			completed: None,
+			waiting: false,
 			runner_capabilities,
 		}
+	}
+
+	/// Wait for the sign-in that another job drives, and end the Operation as its
+	/// own sign-in would have. If the other job stops, this one takes over.
+	pub(super) async fn wait(
+		mut self,
+		scope: &mut dyn OperationReconciliationScope,
+		operation: &mut Snapshot,
+		cancelling: bool,
+	) -> Result<()> {
+		if cancelling {
+			scope.external_agent_leave_sign_in(operation.id).await?;
+			finish(operation, SignInEnd::Abandoned, true, true);
+			return Ok(());
+		}
+		let harness = serde_json::from_value::<Harness>(operation.input["job"]["harness"].clone())?;
+		let started_with = match operation.result["credential_generation"]
+			.as_u64()
+			.or_else(|| operation.input["credential_generation"].as_u64())
+		{
+			Some(generation) => generation,
+			None => scope.external_agent_credential_generation(harness).await?,
+		};
+		self.waiting = match scope
+			.external_agent_await_sign_in(operation.id, self.job_id, harness, started_with)
+			.await?
+		{
+			SignInWait::Waiting => true,
+			SignInWait::Own => false,
+			SignInWait::Renewed => {
+				finish(operation, SignInEnd::SignedIn, false, true);
+				return Ok(());
+			}
+			SignInWait::Declined => {
+				finish(operation, SignInEnd::Declined, false, true);
+				return Ok(());
+			}
+		};
+		operation.state = "running".into();
+		operation.result["login"] = serde_json::to_value(&self)?;
+		Ok(())
 	}
 
 	pub(super) async fn drive(

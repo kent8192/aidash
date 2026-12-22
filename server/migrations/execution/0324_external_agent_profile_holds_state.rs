@@ -1,6 +1,6 @@
 // reinhardt-migration-source: 1
 // ORM state for 0323_external_agent_profile_holds (ADR 0252).
-// Physical tenant foreign keys, check constraints, indexes, and RLS live in 0323.
+// Physical tenant and profile foreign keys, check constraints, indexes, and RLS live in 0323.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
@@ -52,6 +52,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("item_id", FieldType::Text),
 				ColumnDefinition::new("attempt", FieldType::Integer),
 				ColumnDefinition::new("participant", FieldType::Text),
+				ColumnDefinition::new("operation_id", FieldType::Uuid),
 				ColumnDefinition::new("status", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("resolution", FieldType::Jsonb),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),

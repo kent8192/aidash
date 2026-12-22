@@ -5455,7 +5455,9 @@ impl Store {
 		.await?;
 		if let Some(profile) = &profile {
 			super::external_agent_profiles::apply_answer(self, tx, profile, &answered, &response)
-				.await?;
+				.await?
+				// The caller owns the commit.
+				.defer_to_sweep();
 		}
 		Ok(answered)
 	}

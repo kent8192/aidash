@@ -796,21 +796,7 @@ impl State {
 				if q.state.profile_hold_is_late(hold) {
 					return Err(Refusal::StaleHolder);
 				}
-				let superseded = q
-					.state
-					.profile_holds
-					.iter()
-					.find(|open| open.profile == hold.profile && open.kind == hold.kind)
-					.map(|open| open.hold_id)
-					.filter(|open| *open != hold.hold_id);
-				let changed = q.state.open_profile_hold(hold.clone(), item.as_deref());
-				if changed && let Some(old) = superseded {
-					q.update_hold_waiters(old, None, |seat| {
-						seat.held_by_hold_ids.remove(&old);
-						seat.held_by_hold_ids.insert(hold.hold_id);
-						seat.wait_reason = Some(hold.reason.clone());
-					});
-				}
+				q.state.open_profile_hold(hold.clone(), item.as_deref());
 				if let Some(item_id) = item
 					&& let Some(row) = q.state.items.get(item_id)
 					&& row.held_by_hold_ids.contains(&hold.hold_id)
@@ -833,6 +819,7 @@ impl State {
 							seat.wait_reason = Some(hold.reason.clone());
 						});
 					}
+					q.leave_older_holds(item_id, current, participant.as_deref(), hold);
 				}
 			}
 			ProfileHoldResolved {
@@ -1015,7 +1002,7 @@ impl State {
 			// A healthy sibling keeps working while the item waits for a hold or a
 			// reconciliation, so its permanent failure still ends the item. The item
 			// may even have left the wait without a slot by the time that arrives.
-			let fails_wait = matches!(outcome, Outcome::Failed(_))
+			let fails_wait = matches!(outcome, Outcome::Failed(_) | Outcome::Refused(_))
 				&& (i.parked()
 					|| q.executions
 						.get(item)
@@ -1050,8 +1037,10 @@ impl State {
 			.ok_or(Refusal::UnknownQueue)?;
 		let mut effects = Vec::new();
 		let mut runs_to_cancel = Vec::new();
-		let is_logical_failure = matches!(outcome, Outcome::Failed(_) | Outcome::Conflict(_))
-			|| matches!(outcome, Outcome::Retry(_) if attempt_num >= 3);
+		let is_failure = matches!(
+			outcome,
+			Outcome::Failed(_) | Outcome::Refused(_) | Outcome::Conflict(_)
+		) || matches!(outcome, Outcome::Retry(_) if attempt_num >= 3);
 		let is_completed = matches!(outcome, Outcome::Completed { .. });
 		let is_capacity = matches!(outcome, Outcome::CapacityReturned);
 		let is_transient_retry = matches!(outcome, Outcome::Retry(_) if attempt_num < 3);
@@ -1067,7 +1056,7 @@ impl State {
 					runs_to_cancel.push((*run, run_rec.task));
 				}
 			}
-			if is_logical_failure {
+			if is_failure {
 				if !attempt_rec.item_task_ended {
 					effects.push(Effect::FailItemTask { task });
 				}
@@ -1083,7 +1072,7 @@ impl State {
 			}
 			attempt_rec.judge_retry_at = None;
 			for part in attempt_rec.participants.values_mut() {
-				if is_logical_failure || is_capacity || is_transient_retry {
+				if is_failure || is_capacity || is_transient_retry {
 					if !part.ended && !part.status.is_terminal() {
 						effects.push(Effect::CancelParticipantTask { task: part.task });
 					}
@@ -1113,7 +1102,7 @@ impl State {
 					exec.phase = execution::ItemPhase::Completed;
 					exec.last_error = None;
 				}
-				Outcome::Conflict(err) | Outcome::Failed(err) => {
+				Outcome::Conflict(err) | Outcome::Failed(err) | Outcome::Refused(err) => {
 					exec.phase = execution::ItemPhase::Failed;
 					exec.last_error = Some(err.clone());
 				}
@@ -1134,9 +1123,7 @@ impl State {
 				}
 			}
 			for part in exec.participants.values_mut() {
-				if (is_logical_failure || is_capacity || is_transient_retry)
-					&& !part.status.is_terminal()
-				{
+				if (is_failure || is_capacity || is_transient_retry) && !part.status.is_terminal() {
 					part.status = execution::ItemParticipantStatus::Cancelled;
 					part.wait_reason = None;
 				} else if is_completed && !part.status.is_terminal() {
@@ -1144,6 +1131,13 @@ impl State {
 					part.wait_reason = None;
 				}
 			}
+		}
+		if q.state
+			.items
+			.get(item)
+			.is_some_and(|i| i.status.is_terminal())
+		{
+			q.state.drop_idle_holds();
 		}
 		for (run, run_task) in runs_to_cancel {
 			self.record_unconfirmed_end(UnconfirmedEnd {
@@ -1195,6 +1189,35 @@ impl Queue {
 					shown.status = seat.status;
 					shown.wait_reason.clone_from(&seat.wait_reason);
 				}
+			}
+		}
+	}
+
+	/// A participant that was refused again waits for the newer hold only. The item
+	/// keeps the older one while another participant still waits for it.
+	fn leave_older_holds(
+		&mut self,
+		item: &str,
+		attempt: u32,
+		participant: Option<&str>,
+		hold: &ProfileHoldRecord,
+	) {
+		for old in self.state.older_holds(hold) {
+			let mut waits = false;
+			if let Some(record) = self
+				.attempts
+				.get_mut(item)
+				.and_then(|m| m.get_mut(&attempt))
+			{
+				for (name, seat) in &mut record.participants {
+					if Some(name.as_str()) == participant {
+						seat.held_by_hold_ids.remove(&old);
+					}
+					waits |= !seat.status.is_terminal() && seat.held_by_hold_ids.contains(&old);
+				}
+			}
+			if !waits {
+				self.state.leave_older_hold(item, old);
 			}
 		}
 	}
@@ -1354,6 +1377,7 @@ impl Outcome {
 			Outcome::Failed(error) => {
 				let _ = state.record_logical_failure(item, error.clone());
 			}
+			Outcome::Refused(reason) => state.record_refusal(item, reason.clone()),
 			Outcome::Retry(error) if attempts >= 3 => {
 				let reason = format!(
 					"Failed {} times for infrastructure reasons: {error}",

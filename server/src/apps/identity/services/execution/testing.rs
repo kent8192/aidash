@@ -358,10 +358,71 @@ impl ExternalAccount<'_> {
 		&self,
 		job: Uuid,
 		end: aidash_application::ports::capabilities::reconciliation::SignInEnd,
-	) -> Result<()> {
+	) -> Result<bool> {
 		let mut tx = self.begin().await?;
-		profiles::sign_in_ended(&self.f.store, tx.as_mut(), &self.profile, job, None, end).await?;
+		let wakes =
+			profiles::sign_in_ended(&self.f.store, tx.as_mut(), &self.profile, job, None, end)
+				.await?;
+		tx.commit().await?;
+		// Whether the Card Writer has something to do.
+		Ok(wakes.any())
+	}
+
+	/// One look of a delegated Operation at the sign-in another job drives.
+	pub async fn await_sign_in(
+		&self,
+		run: Uuid,
+		operation: Uuid,
+		job: Uuid,
+		observed_generation: u64,
+	) -> Result<aidash_application::ports::capabilities::reconciliation::SignInWait> {
+		let mut tx = self.begin().await?;
+		let wait = profiles::await_sign_in(
+			&self.f.store,
+			tx.as_mut(),
+			&self.profile,
+			run,
+			operation,
+			job,
+			observed_generation,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(wait)
+	}
+
+	/// Subscribe a Work Queue item of `card` as the Card Writer does, or end that
+	/// subscription as the item's cancellation does.
+	pub async fn item_waits(&self, card: Uuid, item: &str, waits: bool) -> Result<()> {
+		let mut tx = self.begin().await?;
+		if waits {
+			let target = profiles::WaitSubscriptionTarget {
+				card_thread_id: Some(card),
+				queue_name: Some("pages".into()),
+				item_id: Some(item.to_owned()),
+				attempt: Some(1),
+				participant: Some("worker".into()),
+				..Default::default()
+			};
+			profiles::open_or_join_sign_in(tx.as_mut(), &self.profile, 1, target).await?;
+		} else {
+			profiles::end_item_waits(tx.as_mut(), &self.profile.tenant, card, "pages", item)
+				.await?;
+		}
 		tx.commit().await
+	}
+
+	/// The hold that a refused Operation of a seat's Run subscribed it to.
+	pub async fn seat_operation_hold(
+		&self,
+		run: Uuid,
+		operation: Uuid,
+	) -> Result<Option<(Uuid, u64)>> {
+		let mut tx = self.begin().await?;
+		let hold = profiles::seat_operation_hold(tx.as_mut(), &self.profile.tenant, run, operation)
+			.await?;
+		tx.commit().await?;
+		Ok(hold.map(|(id, generation, _)| (id, generation)))
 	}
 
 	/// Subscribe `run` to the account's sign-in hold.
@@ -386,9 +447,10 @@ impl ExternalAccount<'_> {
 	pub async fn wait_for_api_key(
 		&self,
 		run: Uuid,
+		operation: Uuid,
 	) -> Result<aidash_domain::topology::work_queue::ProfileHoldRecord> {
 		let mut tx = self.begin().await?;
-		let target = profiles::WaitSubscriptionTarget::run(run);
+		let target = profiles::WaitSubscriptionTarget::seat(run, operation);
 		let join =
 			profiles::open_or_join_api_key_hold(tx.as_mut(), &self.profile, "missing", target)
 				.await?;

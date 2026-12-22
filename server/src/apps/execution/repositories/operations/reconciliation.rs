@@ -4,7 +4,7 @@ use crate::apps::execution::capabilities::{
 	serializers::contracts::Area as NativeArea,
 	services::{operations, service, sessions},
 };
-use crate::apps::execution::repositories::external_agent_profiles;
+use crate::apps::execution::repositories::{external_agent_profiles, work_queue_signals};
 use crate::{
 	Result as NativeResult,
 	authorization::{access::Access, identity::SubjectIdentity},
@@ -15,7 +15,7 @@ use aidash_application::{
 	Result,
 	ports::capabilities::reconciliation::{
 		ExternalAgentPermission, Loaded, OperationReconciliationRepository,
-		OperationReconciliationScope, PermissionVerdict, SignInEnd, SignInStart,
+		OperationReconciliationScope, PermissionVerdict, SignInEnd, SignInStart, SignInWait,
 	},
 };
 use aidash_domain::{
@@ -45,6 +45,7 @@ struct Scope<'a> {
 	external_agent_phase: Option<&'static str>,
 	external_agent_state: Option<String>,
 	external_agent_transition: Option<observations::Transition>,
+	external_agent_wakes: external_agent_profiles::CardWakes,
 }
 impl Scope<'_> {
 	/// The account this Operation's person uses for `harness`.
@@ -150,6 +151,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 			external_agent_phase: None,
 			external_agent_state: None,
 			external_agent_transition: None,
+			external_agent_wakes: Default::default(),
 		}))
 	}
 	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()> {
@@ -464,44 +466,20 @@ impl OperationReconciliationScope for Scope<'_> {
 				self.external_agent_state.as_deref(),
 				Some("completed" | "failed" | "uncertain" | "cancelled")
 			);
-			let signal = if !was_settled && operation.state == "completed" {
-				Some((
-					crate::apps::execution::repositories::work_queue_signals::AcpSignalKind::Response,
-					None,
-				))
-			} else if !was_settled
-				&& matches!(operation.state.as_str(), "failed" | "uncertain")
-				&& operation.result["status"] == "rate_limited"
+			if !was_settled
+				&& let Some(kind) =
+					work_queue_signals::AcpSignalKind::of(&operation.state, &operation.result)
 			{
-				let retry_after = operation.result["retry_after_secs"]
-					.as_u64()
-					.map(std::time::Duration::from_secs);
-				Some((
-					crate::apps::execution::repositories::work_queue_signals::AcpSignalKind::Throttle,
-					retry_after,
-				))
-			} else if !was_settled
-				&& previous != "recovering_history"
-				&& matches!(operation.state.as_str(), "running" | "uncertain")
-				&& (operation.result["status"] == "uncertain"
-					// A lost Runner leaves no reply, and so no status.
-					|| operation.state == "uncertain" && operation.result["status"].is_null())
-			{
-				Some((
-					crate::apps::execution::repositories::work_queue_signals::AcpSignalKind::Disconnect,
-					None,
-				))
-			} else {
-				None
-			};
-			if let Some((kind, retry_after)) = signal {
 				let tenant = self.access.identity.tenant.clone();
-				crate::apps::execution::repositories::work_queue_signals::record_acp_signal(
+				work_queue_signals::record_acp_signal(
 					self.access.tx.as_mut(),
 					&tenant,
 					operation.run_id,
+					operation.id,
 					kind,
-					retry_after,
+					operation.result["retry_after_secs"]
+						.as_u64()
+						.map(std::time::Duration::from_secs),
 				)
 				.await?;
 			}
@@ -511,13 +489,14 @@ impl OperationReconciliationScope for Scope<'_> {
 					serde_json::from_value(operation.input["job"]["harness"].clone())
 			{
 				let profile = self.external_agent_profile(harness)?;
-				external_agent_profiles::account_answered(
+				let wakes = external_agent_profiles::account_answered(
 					self.store,
 					self.access.tx.as_mut(),
 					&profile,
 					operation.id,
 				)
 				.await?;
+				self.external_agent_wakes.extend(wakes);
 			}
 			self.external_agent_state = Some(operation.state.clone());
 			self.external_agent_phase = Some(current);
@@ -623,7 +602,7 @@ impl OperationReconciliationScope for Scope<'_> {
 		end: SignInEnd,
 	) -> Result<()> {
 		let profile = self.external_agent_profile(harness)?;
-		external_agent_profiles::sign_in_ended(
+		let wakes = external_agent_profiles::sign_in_ended(
 			self.store,
 			self.access.tx.as_mut(),
 			&profile,
@@ -631,8 +610,36 @@ impl OperationReconciliationScope for Scope<'_> {
 			request,
 			end,
 		)
+		.await?;
+		self.external_agent_wakes.extend(wakes);
+		Ok(())
+	}
+	async fn external_agent_await_sign_in(
+		&mut self,
+		operation: Uuid,
+		job: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<SignInWait> {
+		let profile = self.external_agent_profile(harness)?;
+		let run = self.run.as_ref().expect("reconciliation scope loaded").id;
+		external_agent_profiles::await_sign_in(
+			self.store,
+			self.access.tx.as_mut(),
+			&profile,
+			run,
+			operation,
+			job,
+			observed_generation,
+		)
 		.await
 		.map_err(Into::into)
+	}
+	async fn external_agent_leave_sign_in(&mut self, operation: Uuid) -> Result<()> {
+		let tenant = self.access.identity.tenant.clone();
+		external_agent_profiles::end_operation_wait(self.access.tx.as_mut(), &tenant, operation)
+			.await
+			.map_err(Into::into)
 	}
 	async fn external_agent_credential_generation(
 		&mut self,
@@ -750,9 +757,11 @@ impl OperationReconciliationScope for Scope<'_> {
 		let Scope {
 			access,
 			external_agent_transition,
+			external_agent_wakes,
 			..
 		} = *self;
 		access.finish(result.map_err(Into::into)).await?;
+		external_agent_wakes.deliver();
 		if let Some(transition) = external_agent_transition {
 			transition.record();
 		}

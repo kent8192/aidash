@@ -12,8 +12,8 @@ use crate::database::native::{Decode, Executor, Transaction};
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait as _, Func, JoinType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, TableRef,
+	Alias, Condition, Expr, ExprTrait as _, Func, JoinType, NullOrdering, OnConflict, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
 };
 use uuid::Uuid;
 
@@ -24,8 +24,8 @@ const SCHEDULING_DELAY: Duration = Duration::seconds(10);
 /// read; reading this far back keeps it from falling between two passes. The
 /// caller's halving cooldown absorbs a Throttle seen twice.
 const THROTTLE_SLACK: Duration = Duration::seconds(10);
-/// Throttles read per pass; the longest one decides.
-const THROTTLE_ROWS: u64 = 64;
+/// Names the one row an Operation has per class of ACP observation.
+const ACP_SIGNAL_NAMESPACE: Uuid = Uuid::from_u128(0x2076_0238_0003_4000_8000_0000_0000_0001);
 
 /// The newest or longest Throttle the queue's items met.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,10 +171,34 @@ pub(crate) async fn record_throttle(
 pub(crate) enum AcpSignalKind {
 	Response,
 	Throttle,
+	/// The connection broke, or a person has to reconcile what the turn did.
 	Disconnect,
 }
 
 impl AcpSignalKind {
+	/// What an Operation in `state` with `result` says about the harness's load.
+	/// A refused sign-in or key says nothing about it.
+	pub(crate) fn of(state: &str, result: &serde_json::Value) -> Option<Self> {
+		match (state, result["status"].as_str()) {
+			("completed", _) => Some(Self::Response),
+			("failed" | "uncertain", Some("rate_limited" | "allowance_exhausted")) => {
+				Some(Self::Throttle)
+			}
+			// History recovery keeps the Operation running after the connection broke.
+			("uncertain", _) | ("running", Some("uncertain")) => Some(Self::Disconnect),
+			("failed", _) if result["stop_reason"] == "disconnected" => Some(Self::Disconnect),
+			_ => None,
+		}
+	}
+
+	/// A response and a congestion are separate facts of one Operation.
+	const fn class(self) -> &'static str {
+		match self {
+			Self::Response => "response",
+			Self::Throttle | Self::Disconnect => "congestion",
+		}
+	}
+
 	pub(crate) const fn as_str(self) -> &'static str {
 		match self {
 			Self::Response => "response",
@@ -185,11 +209,13 @@ impl AcpSignalKind {
 }
 
 /// Persist an ACP execution observation so `queue_signals` feeds AIMD scaling
-/// alongside `inference_attempts` (ADR 0252).
+/// alongside `inference_attempts` (ADR 0252). An Operation that passes through
+/// several states, such as history recovery, counts once per class.
 pub(crate) async fn record_acp_signal(
 	executor: impl Executor,
 	tenant: &str,
 	run_id: Uuid,
+	operation: Uuid,
 	kind: AcpSignalKind,
 	retry_after: Option<std::time::Duration>,
 ) -> Result<()> {
@@ -211,7 +237,11 @@ pub(crate) async fn record_acp_signal(
 			.map(Alias::new),
 		)
 		.values_expr(vec![
-			Expr::value(Uuid::new_v4()).into(),
+			Expr::value(Uuid::new_v5(
+				&ACP_SIGNAL_NAMESPACE,
+				format!("{operation}:{}", kind.class()).as_bytes(),
+			))
+			.into(),
 			Expr::value(tenant.to_owned()).into(),
 			Expr::value(run_id).into(),
 			Expr::value(kind.as_str()).into(),
@@ -219,6 +249,7 @@ pub(crate) async fn record_acp_signal(
 			Expr::value(observed_at).into(),
 		])
 		.map_err(crate::Error::Internal)?
+		.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
 		.build(PostgresQueryBuilder);
 	executor.execute(&sql, convert_values(values)).await?;
 	Ok(())
@@ -377,8 +408,14 @@ pub(crate) async fn queue_signals(
 					[Expr::value(now)],
 				)),
 		)
+		// The longest Retry-After decides, however many shorter ones came later.
+		.order_by_expr_with_nulls(
+			Expr::cust("a.throttled_at + a.retry_after_ms * interval '1 millisecond'"),
+			Order::Desc,
+			Some(NullOrdering::Last),
+		)
 		.order_by(("a", "throttled_at"), Order::Desc)
-		.limit(THROTTLE_ROWS);
+		.limit(1);
 	let mut throttle_events: Vec<(DateTime<Utc>, ThrottleSignal)> =
 		rows::<ThrottleRow>(&mut *tx, &throttles)
 			.await?
@@ -410,8 +447,13 @@ pub(crate) async fn queue_signals(
 				.add(Expr::col(("a", "observed_at")).gt(Expr::value(since - THROTTLE_SLACK)))
 				.add(Expr::col(("a", "retry_after_until")).gt(Expr::value(now))),
 		)
+		.order_by_expr_with_nulls(
+			Expr::col(("a", "retry_after_until")),
+			Order::Desc,
+			Some(NullOrdering::Last),
+		)
 		.order_by(("a", "observed_at"), Order::Desc)
-		.limit(THROTTLE_ROWS);
+		.limit(1);
 	throttle_events.extend(
 		rows::<AcpThrottleRow>(&mut *tx, &acp_throttles)
 			.await?

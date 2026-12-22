@@ -749,6 +749,18 @@ pub(crate) async fn reconcile(
 		let login = (!operation.result["login"].is_null())
 			.then(|| serde_json::from_value::<login::Login>(operation.result["login"].clone()))
 			.transpose()?;
+		let login = match login {
+			// Nothing of this Operation runs on the Runner while it waits.
+			Some(login) if login.waiting => {
+				let saved = operation.result["login"].clone();
+				login.wait(&mut *scope, &mut operation, cancelling).await?;
+				if operation.result["login"] == saved {
+					return Ok(());
+				}
+				return persist(&mut *scope, &operation, &before).await;
+			}
+			login => login,
+		};
 		let declined = if let Some(login) = &login
 			&& !cancelling
 			&& let Some(request) = login.request
@@ -1193,6 +1205,8 @@ pub(crate) async fn reconcile(
 									}
 								};
 								let login = login::Login::new(active_capabilities);
+								let delegated = scope.external_agent_authorization_basis().await?
+									== ExternalAgentAuthorizationBasis::ToolDelegation;
 								match scope
 									.external_agent_begin_sign_in(
 										login.job_id,
@@ -1209,6 +1223,14 @@ pub(crate) async fn reconcile(
 										signed_in_again(&mut result, reply.prompt_queued);
 										unresolved
 									}
+									SignInStart::Busy if delegated => {
+										result["login"] = serde_json::to_value(login::Login {
+											waiting: true,
+											..login
+										})?;
+										"running"
+									}
+									// A seat's Run subscribes to the hold itself.
 									SignInStart::Busy => {
 										result["sign_in_pending"] = json!(true);
 										result["message"] = json!(
@@ -1303,6 +1325,12 @@ pub(crate) async fn reconcile(
 				}
 				if !key_owner.is_null() {
 					operation.result[GATEWAY_KEY_OWNER] = key_owner;
+				}
+				if operation.result["login"]["waiting"] == true {
+					// Subscribe in the commit that saves the wait.
+					serde_json::from_value::<login::Login>(operation.result["login"].clone())?
+						.wait(&mut *scope, &mut operation, false)
+						.await?;
 				}
 				// A person who settles the turn sees whether it left files behind.
 				for (name, value) in ended.into_iter().flatten() {

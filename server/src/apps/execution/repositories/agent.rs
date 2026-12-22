@@ -2461,6 +2461,20 @@ impl ExecutionEnvironment for Environment<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn external_agent_seat_reconciled(&self, run: &Run, request_id: Uuid) -> Result<bool> {
+		if run.id != self.step_run.id {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let authority = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)?;
+		authority
+			.external_agent_seat_reconciled(&self.federation.store, run, request_id)
+			.await
+			.map_err(Into::into)
+	}
 	async fn handle_external_agent_seat_signal(
 		&self,
 		run: &Run,

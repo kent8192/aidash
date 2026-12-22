@@ -273,6 +273,15 @@ pub enum ExternalAgentSignal {
 		#[serde(default)]
 		dispatch: DispatchProof,
 	},
+	/// The requester refused the sign-in that this Operation asked for. Only the
+	/// host establishes this. It says nothing about the account or the work, so
+	/// nothing runs again and no Circuit Breaker counts it.
+	SignInDeclined {
+		profile: AcpProfileKey,
+		reason: String,
+		#[serde(default)]
+		dispatch: DispatchProof,
+	},
 	UnknownDisconnect {
 		profile: AcpProfileKey,
 		exchange_id: Uuid,
@@ -293,6 +302,7 @@ impl ExternalAgentSignal {
 			| Self::ApiKeyRejected { profile, .. }
 			| Self::AllowanceExhausted { profile, .. }
 			| Self::RateLimited { profile, .. }
+			| Self::SignInDeclined { profile, .. }
 			| Self::UnknownDisconnect { profile, .. } => profile,
 		}
 	}
@@ -305,6 +315,7 @@ impl ExternalAgentSignal {
 			| Self::ApiKeyRejected { dispatch, .. }
 			| Self::AllowanceExhausted { dispatch, .. }
 			| Self::RateLimited { dispatch, .. }
+			| Self::SignInDeclined { dispatch, .. }
 			| Self::UnknownDisconnect { dispatch, .. } => *dispatch,
 		}
 	}
@@ -338,7 +349,7 @@ impl ExternalAgentSignal {
 				SignalRecovery::Hold(ProfileHoldKind::AllowanceOutage)
 			}
 			Self::RateLimited { .. } | Self::UnknownDisconnect { .. } => SignalRecovery::Retry,
-			Self::ApiKeyRejected { .. } => SignalRecovery::Fail,
+			Self::ApiKeyRejected { .. } | Self::SignInDeclined { .. } => SignalRecovery::Fail,
 		}
 	}
 }
@@ -366,6 +377,7 @@ pub enum ReplayableFailureKind {
 	ApiKeyRejected,
 	AllowanceExhausted,
 	RateLimited,
+	SignInDeclined,
 }
 
 impl ReplayableFailureKind {
@@ -378,6 +390,7 @@ impl ReplayableFailureKind {
 			ExternalAgentSignal::ApiKeyRejected { .. } => Self::ApiKeyRejected,
 			ExternalAgentSignal::AllowanceExhausted { .. } => Self::AllowanceExhausted,
 			ExternalAgentSignal::RateLimited { .. } => Self::RateLimited,
+			ExternalAgentSignal::SignInDeclined { .. } => Self::SignInDeclined,
 		}
 	}
 }
@@ -1030,6 +1043,14 @@ mod tests {
 				},
 			),
 			(
+				"sign_in_declined",
+				ExternalAgentSignal::SignInDeclined {
+					profile: profile.clone(),
+					reason: "declined".into(),
+					dispatch: DispatchProof::Queued,
+				},
+			),
+			(
 				"unknown_disconnect",
 				ExternalAgentSignal::UnknownDisconnect {
 					profile: profile.clone(),
@@ -1095,6 +1116,7 @@ mod tests {
 	#[case(ReplayableFailureKind::ApiKeyRejected)]
 	#[case(ReplayableFailureKind::AllowanceExhausted)]
 	#[case(ReplayableFailureKind::RateLimited)]
+	#[case(ReplayableFailureKind::SignInDeclined)]
 	fn replayability_never_treats_complete_history_as_proof_of_no_side_effects(
 		#[case] failure: ReplayableFailureKind,
 	) {
