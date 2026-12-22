@@ -186,6 +186,27 @@ async fn access_for_run_with_mode(
 	Ok(Some(access))
 }
 
+/// Open the Thread of an attachment that was delivered to `run` from another
+/// team, for the reads that follow in this access. `None` when it was not.
+pub(crate) async fn open_delivered_attachment(
+	access: &mut Access,
+	run: Uuid,
+	attachment: Uuid,
+) -> Result<Option<Uuid>> {
+	let source = crate::apps::execution::models::RunInput::delivered_input_thread(
+		&mut **access.tx,
+		run,
+		"attachment",
+		attachment,
+	)
+	.await?;
+	if let Some(source) = source {
+		access.context["subnode_read_threads"] =
+			json!(conductor::teams::delivery_proof_threads(access, source).await?);
+	}
+	Ok(source)
+}
+
 pub(crate) async fn inherit_run_authority(access: &mut Access, run: &Run) -> Result<()> {
 	aidash_application::authorization::execution::inherit_run(
 		&mut crate::bootstrap::execution_grant_scope(access),
@@ -1143,18 +1164,8 @@ impl WorkerAuthority {
 				{
 					return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 				}
-				let local_input = crate::apps::execution::models::RunInput::delivered_input_thread(
-					&mut **access.tx,
-					run.id,
-					"attachment",
-					attachment_id,
-				)
-				.await?;
+				let local_input = open_delivered_attachment(access, run.id, attachment_id).await?;
 				let source_thread = local_input.unwrap_or(run.thread_id);
-				if let Some(source) = local_input {
-					access.context["subnode_read_threads"] =
-						json!(conductor::teams::delivery_proof_threads(access, source).await?);
-				}
 				let record = match &remote_attachment {
 					Some((record, _)) => {
 						if conductor::teams::node_input_admission(access, &metadata).await?.is_none() {

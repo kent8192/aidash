@@ -136,7 +136,8 @@ impl ThreadSpace {
 	) -> Result<Option<Self>> {
 		if !files
 			.iter()
-			.any(|file| matches!(file.place, DeliverableBinding::SpaceFile { .. }))
+			.flat_map(|file| &file.places)
+			.any(|place| matches!(place, DeliverableBinding::SpaceFile { .. }))
 		{
 			return Ok(None);
 		}
@@ -281,7 +282,7 @@ impl<'a> ConsumerRunReader<'a> {
 		for (file, found) in result.files.iter().zip(&found) {
 			let digest = match found {
 				Found::Absent => {
-					missing.get_or_insert_with(|| place_name(&file.place));
+					missing.get_or_insert_with(|| place_name(file));
 					continue;
 				}
 				// Other content lies at the place; its bytes prove nothing more.
@@ -289,7 +290,7 @@ impl<'a> ConsumerRunReader<'a> {
 				Found::Blob(digest) => match hash(blobs.as_ref(), tenant, digest).await? {
 					Some(read) => read,
 					None => {
-						pending.get_or_insert_with(|| place_name(&file.place));
+						pending.get_or_insert_with(|| place_name(file));
 						continue;
 					}
 				},
@@ -410,7 +411,11 @@ fn unverifiable(error: &Error) -> PilotReadOutcome {
 	PilotReadOutcome::Unverifiable { reason, detail }
 }
 
-fn place_name(place: &DeliverableBinding) -> String {
+/// How the consumer knows a file: by the first place it was handed over at.
+fn place_name(file: &ItemFile) -> String {
+	let Some(place) = file.places.first() else {
+		return "delivered file".into();
+	};
 	match place {
 		DeliverableBinding::DriveVersion {
 			normalized_path,
@@ -456,14 +461,39 @@ async fn standing_of(
 	Ok(standing)
 }
 
-/// Find one file under the consumer's access. `space` is what its Thread mounts.
+/// Find one file under the consumer's access, at the first of its places the
+/// consumer may read. `space` is what its Thread mounts. A file that is gone
+/// from one place while another is denied counts as denied: it still exists.
 pub(super) async fn look_up(
 	access: &mut Access,
 	tenant: &str,
 	space: Option<&ThreadSpace>,
 	file: &ItemFile,
 ) -> Result<Lookup> {
-	Ok(match &file.place {
+	let mut denied = None;
+	let mut unknown = None;
+	for place in &file.places {
+		match look_up_at(access, tenant, space, place).await {
+			Ok(Lookup::Found(Found::Absent)) => {}
+			Ok(found) => return Ok(found),
+			Err(error) if error.is_forbidden() => denied = denied.or(Some(error)),
+			Err(error @ Error::NotFound(_)) => unknown = unknown.or(Some(error)),
+			Err(error) => return Err(error),
+		}
+	}
+	match denied.or(unknown) {
+		Some(error) => Err(error),
+		None => Ok(Lookup::Found(Found::Absent)),
+	}
+}
+
+async fn look_up_at(
+	access: &mut Access,
+	tenant: &str,
+	space: Option<&ThreadSpace>,
+	place: &DeliverableBinding,
+) -> Result<Lookup> {
+	Ok(match place {
 		DeliverableBinding::DriveVersion {
 			drive_id,
 			version,
@@ -507,12 +537,13 @@ pub(super) async fn look_up(
 			attachment_id,
 			..
 		} => {
-			let resource = access.thread(*thread_id).await?;
-			if !access.decide(&resource, "thread.read").await? {
-				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
-				));
+			if attachment_of(access, *thread_id, *attachment_id)
+				.await?
+				.is_none()
+			{
+				return Ok(Lookup::Found(Found::Absent));
 			}
+			// A legacy attachment has its bytes in the row, not in storage.
 			let attachment = ChannelAttachment::objects()
 				.filter(ChannelAttachment::field_tenant().eq(tenant.to_owned()))
 				.filter(ChannelAttachment::field_thread_id().eq(*thread_id))
@@ -541,6 +572,26 @@ pub(super) async fn look_up(
 			));
 		}
 	})
+}
+
+/// The attachment as the ordinary read shows it to the consumer: with its
+/// Message, its Run Input and what was delivered to it from another team.
+async fn attachment_of(
+	access: &mut Access,
+	thread: Uuid,
+	id: Uuid,
+) -> Result<Option<aidash_domain::media::AttachmentRecord>> {
+	let context = access.context.clone();
+	let read = async {
+		if let Some(run) = access.read_run {
+			super::super::super::super::open_delivered_attachment(access, run, id).await?;
+		}
+		access.readable_attachment(thread, id).await
+	}
+	.await;
+	// What was opened for this file must not widen the read of the next one.
+	access.context = context;
+	read
 }
 
 /// The SHA-256 of a stored object, computed while it streams. `None` when it is

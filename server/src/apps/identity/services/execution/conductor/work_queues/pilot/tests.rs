@@ -1265,7 +1265,8 @@ fn a_missing_file_does_not_hide_a_denied_one(#[from(database)] database: Databas
 			panic!("a Run of the collector reads the result");
 		};
 		let files = &mut sample.result.as_mut().unwrap().files;
-		files.sort_by_key(|file| !matches!(file.place, DeliverableBinding::DriveVersion { .. }));
+		files
+			.sort_by_key(|file| !matches!(file.places[0], DeliverableBinding::DriveVersion { .. }));
 		assert_eq!(files.len(), 2);
 		let mut tx = card.env.begin().await;
 		assert_eq!(
@@ -1282,6 +1283,119 @@ fn a_missing_file_does_not_hide_a_denied_one(#[from(database)] database: Databas
 				.await
 				.unwrap(),
 			Standing::Changed
+		);
+		tx.commit().await.unwrap();
+	});
+}
+
+/// The consumer reads an attachment as anyone does: with the Message that carries
+/// it. A copy it may not read does not hide the one it may.
+#[rstest]
+fn an_attachment_is_read_with_its_message(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-attachment", 15).await;
+		let mut tx = card.env.begin().await;
+		let message = MessageRecord::insert_fixture(
+			tx.as_mut(),
+			card.thread,
+			"research",
+			"The page.",
+			"carrying",
+			None,
+		)
+		.await
+		.unwrap();
+		let mut outputs = Vec::new();
+		for message in [None, Some(message.id)] {
+			let attachment_id = Uuid::new_v4();
+			let file = output(Uuid::new_v4(), 1, "page.txt", b"page");
+			let sql = Query::insert()
+				.into_table(Alias::new("channel_attachments"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"message_id",
+						"uploaded_by",
+						"idempotency_key",
+						"filename",
+						"media_type",
+						"sha256",
+						"size_bytes",
+						"content",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(attachment_id),
+					Expr::value(card.env.tenant.clone()),
+					Expr::value(card.thread),
+					Expr::value(message),
+					Expr::value("research"),
+					Expr::value(Uuid::new_v4()),
+					Expr::value("page.txt"),
+					Expr::value("text/plain"),
+					Expr::value(file.digest.clone().unwrap()),
+					Expr::value(4_i64),
+					Expr::value("page"),
+				])
+				.to_string(PostgresQueryBuilder);
+			tx.execute(&sql, vec![]).await.unwrap();
+			outputs.push(Output {
+				place: Place::Attachment {
+					thread_id: card.thread,
+					attachment_id,
+				},
+				..file
+			});
+		}
+		tx.commit().await.unwrap();
+
+		card.finish(1, &outputs[..1]).await;
+		assert_eq!(
+			card.step(Utc::now(), &card.reader()).await,
+			PilotVerificationStepResult::RepairableFailure {
+				attempts: 1,
+				taint_recorded: false,
+				intervention: None,
+			},
+			"nobody was given a file that no Message carries"
+		);
+
+		card.finish(2, &outputs[1..]).await;
+		let host = Host::Subject(&card.env.alice);
+		let mut sample = advance(&card.federation, host, &card.at(Utc::now()), &card.reader())
+			.await
+			.unwrap()
+			.expect("the finished sample starts a check");
+		let Consumer::Reads { run, .. } = sample.consumer else {
+			panic!("a Run of the collector reads the result");
+		};
+		let file = &mut sample.result.as_mut().unwrap().files[0];
+		file.places.insert(
+			0,
+			DeliverableBinding::SpaceFile {
+				deliverable_id: file.deliverable,
+				space_id: Uuid::new_v4(),
+				path: "page.txt".into(),
+				digest: file.digest.clone(),
+			},
+		);
+		assert!(matches!(
+			card.reader().read(&sample, run).await,
+			PilotReadOutcome::Read { mismatched, .. } if mismatched.is_empty()
+		));
+		// Without the copy it may read, the consumer is refused.
+		let file = &mut sample.result.as_mut().unwrap().files[0];
+		file.places.truncate(1);
+		let mut tx = card.env.begin().await;
+		assert_eq!(
+			card.reader()
+				.standing_in(&mut tx, &sample, run, None)
+				.await
+				.unwrap(),
+			Standing::Denied
 		);
 		tx.commit().await.unwrap();
 	});
@@ -1422,7 +1536,7 @@ fn a_space_base_that_moves_between_two_files_is_read_as_one_version(
 				space_base(&card, &mut tx, &after).await;
 				tx.commit().await.unwrap();
 			}
-			let DeliverableBinding::SpaceFile { path, .. } = &file.place else {
+			let DeliverableBinding::SpaceFile { path, .. } = &file.places[0] else {
 				panic!("both files lie in the Space Base");
 			};
 			assert_eq!(

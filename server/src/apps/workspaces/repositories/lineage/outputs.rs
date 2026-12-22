@@ -262,12 +262,14 @@ impl Output {
 /// The locator of an item's whole result. An attempt has one.
 const ITEM_RESULT: &str = "queue_item_result";
 
-/// One file of a settled item, where its consumer reads it.
+/// One file of a settled item and every place a consumer may read it at. A copy
+/// of an attachment has its own place, and not every consumer can read each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ItemFile {
 	pub deliverable: DeliverableId,
 	pub digest: Sha256Digest,
-	pub place: DeliverableBinding,
+	/// Never empty. Places that keep the bytes they were given come first.
+	pub places: Vec<DeliverableBinding>,
 }
 
 /// Everything one settled Work Queue item handed over.
@@ -389,18 +391,25 @@ pub(crate) async fn item_result_in(
 fn readable(graph: &LineageGraph, ids: impl IntoIterator<Item = DeliverableId>) -> Vec<ItemFile> {
 	ids.into_iter()
 		.filter_map(|id| {
-			let place = graph.bindings_for(id).iter().find(|binding| {
-				matches!(
-					binding,
-					DeliverableBinding::DriveVersion { .. }
-						| DeliverableBinding::SpaceFile { .. }
-						| DeliverableBinding::ThreadAttachment { .. }
-				)
-			})?;
+			let mut places: Vec<DeliverableBinding> = graph
+				.bindings_for(id)
+				.iter()
+				.filter(|binding| {
+					matches!(
+						binding,
+						DeliverableBinding::DriveVersion { .. }
+							| DeliverableBinding::SpaceFile { .. }
+							| DeliverableBinding::ThreadAttachment { .. }
+					)
+				})
+				.cloned()
+				.collect();
+			// A Space Base changes in place; the other two never do.
+			places.sort_by_key(|place| matches!(place, DeliverableBinding::SpaceFile { .. }));
 			Some(ItemFile {
 				deliverable: id,
-				digest: place.digest()?.clone(),
-				place: place.clone(),
+				digest: places.first()?.digest()?.clone(),
+				places,
 			})
 		})
 		.collect()

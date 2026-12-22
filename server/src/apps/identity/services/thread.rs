@@ -350,6 +350,22 @@ impl Access {
 			.map_err(Into::into)
 	}
 
+	/// One attachment under the policy of `thread_record`, for a check the host
+	/// makes: no read is tracked. `None` when the Thread has no such attachment.
+	pub(crate) async fn readable_attachment(
+		&mut self,
+		thread: Uuid,
+		id: Uuid,
+	) -> Result<Option<aidash_domain::media::AttachmentRecord>> {
+		aidash_application::authorization::records::readable_attachment(
+			&mut crate::bootstrap::run_visibility_scope(self),
+			thread,
+			id,
+		)
+		.await
+		.map_err(Into::into)
+	}
+
 	pub(crate) async fn thread_children(
 		&mut self,
 		thread_id: Uuid,

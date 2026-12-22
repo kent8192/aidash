@@ -716,6 +716,43 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 	.await
 	.unwrap();
 
+	// An upload that no Message carries is not shown to who reads the Thread. The
+	// other attachment came with a Message.
+	let (unsent, p3) = produced(&root_task.to_string(), AttemptId::new(), 'a');
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p3)
+		.await
+		.unwrap();
+	let sent = attachment_row(tx.as_mut(), &env.tenant, card, 'e').await;
+	let draft = attachment_row(tx.as_mut(), &env.tenant, card, 'a').await;
+	for (deliverable_id, attachment_id, content) in [(d1, sent, 'e'), (unsent, draft, 'a')] {
+		record_binding_in(
+			tx.as_mut(),
+			&env.tenant,
+			root_task,
+			&DeliverableBinding::ThreadAttachment {
+				deliverable_id,
+				thread_id: card,
+				attachment_id,
+				digest: digest(content),
+			},
+		)
+		.await
+		.unwrap();
+	}
+	let carrying = Message::insert_fixture(tx.as_mut(), card, "research", "Done.", "sent", None)
+		.await
+		.unwrap();
+	native::query(
+		&Query::update()
+			.table(Alias::new("channel_attachments"))
+			.value(Alias::new("message_id"), carrying.id)
+			.and_where(Expr::col("id").eq(Expr::value(sent)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+
 	close_goal_met(&mut tx, card, root_task).await;
 	tx.commit().await.unwrap();
 
@@ -764,7 +801,7 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 	// A Deliverable of nobody the caller can read is refused, and so is a
 	// correction written into the closed Thread as an ordinary Task.
 	// So is one whose file the caller cannot read, although its Task is visible.
-	for refused in [DeliverableId::new(), unreadable] {
+	for refused in [DeliverableId::new(), unreadable, unsent] {
 		let mut request = request.clone();
 		request.deliverable_ids = vec![d1, refused];
 		assert!(matches!(

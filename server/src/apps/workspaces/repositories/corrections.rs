@@ -220,9 +220,14 @@ async fn require_readable(
 					.await
 					.map(|_| true)
 				}
-				DeliverableBinding::ThreadAttachment { thread_id, .. } => {
-					access.allowed(*thread_id, "thread.read").await
-				}
+				DeliverableBinding::ThreadAttachment {
+					thread_id,
+					attachment_id,
+					..
+				} => access
+					.readable_attachment(*thread_id, *attachment_id)
+					.await
+					.map(|attachment| attachment.is_some()),
 				// The other places belong to the Task that made it, whose result
 				// the caller was already checked to read.
 				_ => continue,
