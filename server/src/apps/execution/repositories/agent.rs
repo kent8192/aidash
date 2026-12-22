@@ -1473,6 +1473,21 @@ impl Environment<'_> {
 	}
 }
 
+impl Environment<'_> {
+	/// The authority a direct External Agent seat acts with. Only the Run of this step
+	/// has one, and only where its Task lives.
+	fn seat_authority(
+		&self,
+		run: &Run,
+	) -> Result<crate::authorization::execution::WorkerAuthority> {
+		self.authority
+			.as_ref()
+			.filter(|_| run.id == self.step_run.id)
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)
+	}
+}
+
 impl<'a> Environment<'a> {
 	/// The Run's stdio MCP sessions under this step's authority (ADR 0073). None without it.
 	fn stdio_sessions(
@@ -2427,15 +2442,10 @@ impl ExecutionEnvironment for Environment<'_> {
 		run: &Run,
 		task: &Task,
 	) -> Result<ExternalAgentSeatAttemptContext> {
-		if run.id != self.step_run.id || task.id != run.task_id {
+		if task.id != run.task_id {
 			return Err(aidash_application::Error::Forbidden);
 		}
-		let authority = self
-			.authority
-			.as_ref()
-			.and_then(|authority| authority.guard.local_authority())
-			.ok_or(aidash_application::Error::Forbidden)?;
-		authority
+		self.seat_authority(run)?
 			.external_agent_seat_attempt_context(run, task)
 			.await
 			.map_err(Into::into)
@@ -2444,15 +2454,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		&self,
 		run: &Run,
 	) -> Result<aidash_application::ports::execution::ExternalAgentSeatWork> {
-		if run.id != self.step_run.id {
-			return Err(aidash_application::Error::Forbidden);
-		}
-		let authority = self
-			.authority
-			.as_ref()
-			.and_then(|authority| authority.guard.local_authority())
-			.ok_or(aidash_application::Error::Forbidden)?;
-		authority
+		self.seat_authority(run)?
 			.external_agent_seat_work(run)
 			.await
 			.map_err(Into::into)
@@ -2462,15 +2464,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		run: &Run,
 		answer: aidash_application::ports::execution::ExternalAgentSeatReturn,
 	) -> Result<aidash_application::ports::execution::ExternalAgentSeatReturned> {
-		if run.id != self.step_run.id {
-			return Err(aidash_application::Error::Forbidden);
-		}
-		let authority = self
-			.authority
-			.as_ref()
-			.and_then(|authority| authority.guard.local_authority())
-			.ok_or(aidash_application::Error::Forbidden)?;
-		authority
+		self.seat_authority(run)?
 			.external_agent_seat_return(self.federation, run, answer)
 			.await
 			.map_err(Into::into)
@@ -2480,15 +2474,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		run: &Run,
 		request: ExternalAgentSeatJobRequest,
 	) -> Result<ExternalAgentSeatJobStatus> {
-		if run.id != self.step_run.id {
-			return Err(aidash_application::Error::Forbidden);
-		}
-		let authority = self
-			.authority
-			.as_ref()
-			.and_then(|authority| authority.guard.local_authority())
-			.ok_or(aidash_application::Error::Forbidden)?;
-		authority
+		self.seat_authority(run)?
 			.submit_external_agent_seat_job(&self.federation.store, run, request)
 			.await
 			.map_err(Into::into)
@@ -2498,15 +2484,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		run: &Run,
 		operation_id: Uuid,
 	) -> Result<ExternalAgentSeatJobStatus> {
-		if run.id != self.step_run.id {
-			return Err(aidash_application::Error::Forbidden);
-		}
-		let authority = self
-			.authority
-			.as_ref()
-			.and_then(|authority| authority.guard.local_authority())
-			.ok_or(aidash_application::Error::Forbidden)?;
-		authority
+		self.seat_authority(run)?
 			.poll_external_agent_seat_job(run, operation_id)
 			.await
 			.map_err(Into::into)
@@ -2517,29 +2495,13 @@ impl ExecutionEnvironment for Environment<'_> {
 		hold_id: uuid::Uuid,
 		hold_generation: u64,
 	) -> Result<aidash_application::ports::execution::ExternalAgentSeatHoldState> {
-		if run.id != self.step_run.id {
-			return Err(aidash_application::Error::Forbidden);
-		}
-		let authority = self
-			.authority
-			.as_ref()
-			.and_then(|authority| authority.guard.local_authority())
-			.ok_or(aidash_application::Error::Forbidden)?;
-		authority
+		self.seat_authority(run)?
 			.external_agent_seat_hold(run, hold_id, hold_generation)
 			.await
 			.map_err(Into::into)
 	}
 	async fn external_agent_seat_reconciled(&self, run: &Run, request_id: Uuid) -> Result<bool> {
-		if run.id != self.step_run.id {
-			return Err(aidash_application::Error::Forbidden);
-		}
-		let authority = self
-			.authority
-			.as_ref()
-			.and_then(|authority| authority.guard.local_authority())
-			.ok_or(aidash_application::Error::Forbidden)?;
-		authority
+		self.seat_authority(run)?
 			.external_agent_seat_reconciled(&self.federation.store, run, request_id)
 			.await
 			.map_err(Into::into)
@@ -2551,15 +2513,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		signal: &aidash_domain::external_agent::ExternalAgentSignal,
 		needs_reconciliation: bool,
 	) -> Result<ExternalAgentSeatHoldOutcome> {
-		if run.id != self.step_run.id {
-			return Err(aidash_application::Error::Forbidden);
-		}
-		let authority = self
-			.authority
-			.as_ref()
-			.and_then(|authority| authority.guard.local_authority())
-			.ok_or(aidash_application::Error::Forbidden)?;
-		authority
+		self.seat_authority(run)?
 			.handle_external_agent_seat_signal(
 				&self.federation.store,
 				run,
