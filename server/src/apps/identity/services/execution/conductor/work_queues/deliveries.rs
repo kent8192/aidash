@@ -16,11 +16,22 @@ pub(super) fn label(prog: &mut aidash_domain::topology::journal::ItemExecutionPr
 }
 
 fn bind(runtime: &mut teams::Runtime, who: &str, only: Option<&[u64]>, destination: Destination) {
-	let mut ids: BTreeSet<_> = runtime
+	let results = runtime
 		.work
 		.take_released_results(who, only)
 		.into_iter()
 		.collect();
+	bind_results(runtime, who, results, destination);
+}
+
+/// Binds the `results` that one message or handoff carried to `who`.
+pub(super) fn bind_results(
+	runtime: &mut teams::Runtime,
+	who: &str,
+	results: BTreeSet<Uuid>,
+	destination: Destination,
+) {
+	let mut ids = results.clone();
 	if ids.is_empty() {
 		return;
 	}
@@ -33,6 +44,11 @@ fn bind(runtime: &mut teams::Runtime, who: &str, only: Option<&[u64]>, destinati
 					&& delivery.lost_message.is_none()
 				{
 					delivery.destination = destination.clone();
+					if matches!(destination, Destination::Member { .. }) {
+						delivery.sent_with = results.iter().copied().filter(|r| r != id).collect();
+						// It waited only for this message.
+						delivery.waiting_for_evidence = false;
+					}
 				}
 			}
 		});

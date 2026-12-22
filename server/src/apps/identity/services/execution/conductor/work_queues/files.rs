@@ -71,6 +71,7 @@ pub(super) async fn archive(
 		publisher: run.id,
 		sender,
 		request_id: None,
+		files: files.len(),
 	})
 }
 
@@ -151,7 +152,7 @@ pub(super) async fn deliver(
 		exchange.request_id.as_deref(),
 	);
 	let files = sources(tx, exchange).await?;
-	if files.is_empty() {
+	if files.is_empty() || (exchange.files != 0 && files.len() != exchange.files) {
 		return Err(Error::Conflict(
 			"The source attachments are no longer available.".into(),
 		));
@@ -180,6 +181,10 @@ pub(super) async fn deliver(
 	.await?;
 	if inserted {
 		ChannelAttachment::copy_exchange(&mut **tx, &files, &message, &key).await?;
+	} else if attached(tx, message.thread_id, message.id).await?.len() != files.len() {
+		return Err(Error::Conflict(
+			"The delivered attachments are no longer complete.".into(),
+		));
 	}
 	RunInput::team_message(
 		&mut **tx,

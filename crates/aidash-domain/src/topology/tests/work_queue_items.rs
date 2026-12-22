@@ -1464,6 +1464,13 @@ fn grouped_results_keep_separate_references_without_trusting_quoted_addresses() 
 	assert_ne!(refs[0], refs[1]);
 	// A message proves the results it names and no other one that the seat holds.
 	let pieces = &notices[0].pieces;
+	let named: Vec<_> = parent
+		.results_in("collector", pieces)
+		.into_values()
+		.collect();
+	assert_eq!(named, refs);
+	assert!(parent.results_in("collector", &[]).is_empty());
+	assert!(parent.waiting_results("collector").is_empty());
 	let parts = parent.split_by_request("collector", notices[0].messages.clone(), pieces);
 	assert_eq!(parts.len(), 1);
 	assert_eq!(&parts[0].pieces, pieces);

@@ -485,6 +485,7 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 			publisher: Uuid::new_v4(),
 			sender: "feeder".into(),
 			request_id: None,
+			files: 0,
 		}],
 	);
 	progress
@@ -532,6 +533,7 @@ fn a_migrated_seat_keeps_its_open_ask_and_gets_its_files_again() {
 			publisher: Uuid::new_v4(),
 			sender: "feeder".into(),
 			request_id: None,
+			files: 0,
 		}],
 	);
 	// Another seat finished before the move and starts no Run.

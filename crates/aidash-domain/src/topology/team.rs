@@ -791,11 +791,34 @@ impl Work {
 		}
 	}
 
-	/// The released results in a seat's work that no message has carried yet.
+	/// The results among the released `pieces` of `seat`, each by its piece. This comes from
+	/// the host's own record and never from a reference in a text.
+	pub fn results_in(&self, seat: &str, pieces: &[u64]) -> BTreeMap<u64, uuid::Uuid> {
+		self.pieces
+			.iter()
+			.filter(|piece| piece.holder == seat)
+			.filter_map(|piece| Some((piece.release?, piece.delivery?)))
+			.filter(|(release, _)| pieces.contains(release))
+			.collect()
+	}
+
+	/// The results in a seat's work that still wait for other work before their release.
+	pub fn waiting_results(&self, seat: &str) -> BTreeSet<uuid::Uuid> {
+		self.pieces
+			.iter()
+			.filter(|piece| piece.holder == seat && !piece.message.is_empty())
+			.filter_map(|piece| piece.delivery)
+			.collect()
+	}
+
+	/// The results in a seat's work that no message has carried yet, whether they are
+	/// released or still wait.
 	pub fn unsent_results(&self, seat: &str) -> BTreeSet<uuid::Uuid> {
 		self.pieces
 			.iter()
-			.filter(|piece| piece.holder == seat && piece.release.is_some())
+			.filter(|piece| {
+				piece.holder == seat && (piece.release.is_some() || !piece.message.is_empty())
+			})
 			.filter_map(|piece| piece.delivery)
 			.collect()
 	}

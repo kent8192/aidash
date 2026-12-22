@@ -59,7 +59,7 @@ const BLOCKER_AWAITING_RUN: &str = "recipient_awaiting_run";
 const BLOCKER_LEASED: &str = "recipient_run_leased";
 const BLOCKER_GRANT_PENDING: &str = "recipient_grant_pending";
 const BLOCKER_LEDGER_REJECTED: &str = "recipient_ledger_rejected";
-/// A lost message has content that the host cannot check or copy as it was.
+/// A message has content that the host cannot check, copy or prove to be complete.
 const BLOCKER_NOT_RESENDABLE: &str = "message_not_resendable";
 
 /// Last subnode journal sequence audited per Card thread for legacy recovery.
@@ -106,6 +106,7 @@ pub(super) fn collect_pending_recipients(exec: &ItemExecution, referenced: &mut 
 /// Clears held outbox metadata on progress when a Card or queue stops cleanly.
 pub(super) fn clear_progress_on_stop(prog: &mut super::ItemExecutionProgress) {
 	prog.pending_notices.clear();
+	prog.held_results.clear();
 	prog.files.clear();
 	prog.delivered_files.clear();
 	prog.carried_texts.clear();
@@ -152,7 +153,7 @@ pub(super) fn annotate_summary(exec: &ItemExecution, entry: &mut ManifestEntry) 
 			Some(BLOCKER_AWAITING_RUN) | Some(BLOCKER_GRANT_PENDING) => "Waiting for recipient Run",
 			Some(BLOCKER_LEASED) => "Waiting for recipient input ledger",
 			Some(BLOCKER_LEDGER_REJECTED) => "Delivery held pending recipient recovery",
-			Some(BLOCKER_NOT_RESENDABLE) => "Lost result cannot be sent again safely",
+			Some(BLOCKER_NOT_RESENDABLE) => "Result cannot be sent safely",
 			_ => "Waiting to deliver result to recipient",
 		}
 		.into(),
@@ -511,56 +512,114 @@ struct Contents<'a> {
 	files: Vec<Exchange>,
 	/// A stored message that goes again, with the Run that produced it.
 	message: Option<(&'a aidash_domain::Message, Option<Uuid>)>,
+	/// Whether all of it is on record. What is not cannot be checked.
+	complete: bool,
 }
 
-impl Contents<'static> {
-	/// What `item` and the files it holds for `who` put into a notice with `messages`. A
-	/// join can release results of other items into the same notice.
-	fn of_notice(state: &Saved, queue: &str, item: &str, who: &str, messages: &[String]) -> Self {
-		let mut items = BTreeSet::from([(queue.to_owned(), item.to_owned())]);
-		for text in messages {
-			items.extend(named_items(&state.runtime, who, text).0);
+impl Contents<'_> {
+	fn of_item(queue: &str, item: &str, files: Vec<Exchange>) -> Self {
+		Self {
+			items: BTreeSet::from([(queue.to_owned(), item.to_owned())]),
+			files,
+			message: None,
+			complete: true,
 		}
-		let files = state
+	}
+
+	/// Adds the items of `results`, which the host recorded as part of this delivery.
+	fn add_results(&mut self, runtime: &teams::Runtime, results: impl IntoIterator<Item = Uuid>) {
+		for result in results {
+			match deliveries::locate(runtime, result) {
+				Some((queue, item, _)) => {
+					self.items.insert((queue.to_owned(), item.to_owned()));
+				}
+				None => self.complete = false,
+			}
+		}
+	}
+}
+
+/// What a notice of an item brings to its recipient, from the host's own records. The
+/// text of a notice can quote any reference, so nothing is taken from it.
+struct Carried {
+	/// A join can release results of other items into the same notice.
+	results: BTreeSet<Uuid>,
+	files: Vec<Exchange>,
+}
+
+impl Carried {
+	fn of_notice(state: &Saved, queue: &str, item: &str, who: &str, pieces: &[u64]) -> Self {
+		let work = &state.runtime.work;
+		let mut results: BTreeSet<Uuid> = work.results_in(who, pieces).into_values().collect();
+		let Some(exec) = state
 			.runtime
 			.queues
 			.get(queue)
 			.and_then(|q| q.executions.get(item))
-			.and_then(|exec| exec.files.get(who))
-			.cloned()
-			.unwrap_or_default();
-		Self {
-			items,
-			files,
-			message: None,
+		else {
+			return Self {
+				results,
+				files: Vec::new(),
+			};
+		};
+		results.extend(
+			pieces
+				.iter()
+				.filter_map(|piece| exec.held_results.get(piece)),
+		);
+		if pieces.is_empty() {
+			// The host's own words about the item stand for what nothing else will carry.
+			let unsent = work.unsent_results(who);
+			results.extend(
+				exec.deliveries
+					.iter()
+					.filter(|(id, d)| d.recipient == who && unbound(d) && !unsent.contains(*id))
+					.map(|(&id, _)| id),
+			);
 		}
+		let task = seat_member(&state.runtime, who).map(|member| member.task);
+		let files = if files_follow(exec, who, task, |id, d| unbound(d) && results.contains(id)) {
+			exec.files.get(who).cloned().unwrap_or_default()
+		} else {
+			Vec::new()
+		};
+		Self { results, files }
+	}
+
+	fn contents(&self, state: &Saved, queue: &str, item: &str) -> Contents<'static> {
+		let mut contents = Contents::of_item(queue, item, self.files.clone());
+		contents.add_results(&state.runtime, self.results.iter().copied());
+		contents
 	}
 }
 
-/// The items whose results for `who` are named in `text`, and whether every named result
-/// is still on record. A Participant can write such a line too. That only adds a check,
-/// and it never binds a result.
-fn named_items(
-	runtime: &teams::Runtime,
+/// No message has carried this result yet.
+fn unbound(delivery: &Delivery) -> bool {
+	delivery.destination == Destination::Waiting && delivery.lost_message.is_none()
+}
+
+/// Whether the files that a completed item holds for `who` can go to `task` now. Its
+/// recipient decides on a result together with its files, so they go to the Task that has
+/// all of the item's results, or that gets the rest with this delivery (`arrives`).
+fn files_follow(
+	exec: &ItemExecution,
 	who: &str,
-	text: &str,
-) -> (BTreeSet<(String, String)>, bool) {
-	let mut items = BTreeSet::new();
-	let mut known = true;
-	let results = text
-		.lines()
-		.filter_map(|line| line.strip_prefix("delivery_ref: "))
-		.filter_map(|id| Uuid::parse_str(id.trim()).ok());
-	for result in results {
-		match deliveries::locate(runtime, result) {
-			Some((queue, item, delivery)) if delivery.recipient == who => {
-				items.insert((queue.to_owned(), item.to_owned()));
-			}
-			Some(_) => {}
-			None => known = false,
-		}
-	}
-	(items, known)
+	task: Option<Uuid>,
+	arrives: impl Fn(&Uuid, &Delivery) -> bool,
+) -> bool {
+	exec.phase != ItemPhase::Completed
+		|| exec
+			.deliveries
+			.iter()
+			.filter(|(_, d)| d.recipient == who)
+			.all(|(id, d)| {
+				arrives(id, d)
+					|| match &d.destination {
+						Destination::Waiting => false,
+						Destination::Member { task: at, .. } => Some(*at) == task,
+						Destination::Queue { .. } | Destination::Node { .. } => true,
+					}
+			})
 }
 
 async fn verify_recipient_permissions(
@@ -694,6 +753,12 @@ async fn inspect_recipient(
 	who: &str,
 	contents: &Contents<'_>,
 ) -> Result<RecipientCheck> {
+	if !contents.complete {
+		return Ok(RecipientCheck::Hold {
+			code: BLOCKER_NOT_RESENDABLE,
+			notify_conductor: true,
+		});
+	}
 	if !contents
 		.items
 		.iter()
@@ -814,6 +879,7 @@ fn hold_pending_notice(
 	pieces: &[u64],
 	blocker: &'static str,
 ) -> bool {
+	let results = recipient.map(|who| state.runtime.work.results_in(who, pieces));
 	let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
 		return false;
 	};
@@ -830,6 +896,7 @@ fn hold_pending_notice(
 				});
 				changed = true;
 			}
+			prog.held_results.extend(results.into_iter().flatten());
 			for d in prog.deliveries.values_mut() {
 				if recipient.is_some_and(|who| d.recipient == who)
 					&& !d.delivered()
@@ -853,6 +920,7 @@ fn remove_pending_notice(
 	messages: &[String],
 	pieces: &[u64],
 ) {
+	prog.held_results.retain(|piece, _| !pieces.contains(piece));
 	let before = prog.pending_notices.len();
 	prog.pending_notices.retain(|p| {
 		!(p.recipient.as_deref() == recipient && p.messages == messages && p.pieces == pieces)
@@ -865,32 +933,6 @@ fn remove_pending_notice(
 	{
 		prog.pending_notices
 			.retain(|p| p.recipient.as_deref() != Some(who) || !p.pieces.is_empty());
-	}
-}
-
-fn bind_item_deliveries(
-	runtime: &mut teams::Runtime,
-	queue_name: &str,
-	item_id: &str,
-	who: &str,
-	task: Uuid,
-	message: Uuid,
-) {
-	// Another notice still has to carry these.
-	let unsent = runtime.work.unsent_results(who);
-	if let Some(queue_rt) = runtime.queues.get_mut(queue_name) {
-		queue_rt.update_progress(item_id, |prog| {
-			for (id, d) in &mut prog.deliveries {
-				if d.recipient == who
-					&& !d.delivered()
-					&& d.lost_message.is_none()
-					&& !unsent.contains(id)
-				{
-					d.destination = Destination::Member { task, message };
-					d.waiting_for_evidence = false;
-				}
-			}
-		});
 	}
 }
 
@@ -998,6 +1040,7 @@ struct MemberTarget {
 	thread_id: Uuid,
 	run_id: Uuid,
 	producer: Option<Uuid>,
+	carried: Carried,
 }
 
 async fn deliver_member_notice_with_attachments(
@@ -1023,42 +1066,17 @@ async fn deliver_member_notice_with_attachments(
 		.recipient
 		.clone()
 		.ok_or_else(|| Error::Invalid("missing member recipient".into()))?;
-	let exchanges = target_scope
-		.item_id
-		.and_then(|item| {
-			state
-				.runtime
-				.queues
-				.get(target_scope.queue_name)?
-				.executions
-				.get(item)
-		})
-		.and_then(|exec| exec.files.get(&who))
-		.cloned()
-		.unwrap_or_default();
+	let Carried { results, files } = member.carried;
 
 	// Each part of a notice that names its work binds its own results to its own message.
 	// Nothing is left to bind when the seat ended that work while the notice was held
-	// back; the item then says which result it was, unless it holds another notice back.
-	let bound_by_part = !notice.pieces.is_empty()
-		&& (state.runtime.work.holds_any(&who, &notice.pieces)
-			|| target_scope.item_id.is_some_and(|item| {
-				state
-					.runtime
-					.queues
-					.get(target_scope.queue_name)
-					.and_then(|q| q.executions.get(item))
-					.is_some_and(|exec| {
-						exec.pending_notices.iter().any(|held| {
-							held.recipient.as_deref() == Some(who.as_str())
-								&& held.pieces != notice.pieces
-						})
-					})
-			}));
+	// back; the notice's record then says which results it had.
+	let bound_by_part =
+		!notice.pieces.is_empty() && state.runtime.work.holds_any(&who, &notice.pieces);
 	let prior_journal_state = state.state.clone();
 	tx.savepoint("wq_outbox_deliver").await?;
 	let attempt = async {
-		for exchange in &exchanges {
+		for exchange in &files {
 			files::deliver(store, tx, member.run_id, exchange, state.cause()).await?;
 		}
 		teams::deliver_queue_notice(store, tx, state, notice, key.clone(), member.producer).await?;
@@ -1070,17 +1088,17 @@ async fn deliver_member_notice_with_attachments(
 			tx.release_savepoint("wq_outbox_deliver").await?;
 			if let Some(item) = target_scope.item_id {
 				if let Some(queue_rt) = state.runtime.queues.get_mut(target_scope.queue_name) {
-					queue_rt.update_progress(item, |prog| mark_files_sent(prog, &who));
+					queue_rt.update_progress(item, |prog| mark_files_sent(prog, &who, &files));
 				}
 				if !bound_by_part {
-					let msg_id = Message::keyed_id(member.thread_id, &key);
-					bind_item_deliveries(
+					deliveries::bind_results(
 						&mut state.runtime,
-						target_scope.queue_name,
-						item,
 						&who,
-						member.task_id,
-						msg_id,
+						results,
+						Destination::Member {
+							task: member.task_id,
+							message: Message::keyed_id(member.thread_id, &key),
+						},
 					);
 				}
 			}
@@ -1094,13 +1112,21 @@ async fn deliver_member_notice_with_attachments(
 	}
 }
 
-fn mark_files_sent(prog: &mut super::ItemExecutionProgress, who: &str) {
-	if let Some(sent) = prog.files.remove(who) {
-		prog.delivered_files
-			.entry(who.to_owned())
-			.or_default()
-			.extend(sent);
+/// Moves the files in `sent` from the held ones of `who` to the delivered ones.
+fn mark_files_sent(prog: &mut super::ItemExecutionProgress, who: &str, sent: &[Exchange]) {
+	if sent.is_empty() {
+		return;
 	}
+	if let Some(held) = prog.files.get_mut(who) {
+		held.retain(|exchange| !sent.contains(exchange));
+		if held.is_empty() {
+			prog.files.remove(who);
+		}
+	}
+	prog.delivered_files
+		.entry(who.to_owned())
+		.or_default()
+		.extend_from_slice(sent);
 }
 
 /// Message idempotency keys are unique across Threads, while queue and item
@@ -1287,8 +1313,13 @@ async fn process_one_item_notice(
 		};
 	}
 
+	let carried = Carried::of_notice(state, queue_name, item_id, &who, &notice.pieces);
 	// Never deliver a duplicate when the ledger already confirms all deliveries for `who`.
-	if item_already_delivered_in_ledger(&mut **tx, state, queue_name, item_id, &who).await? {
+	// The notice can also carry a result of another item, which that does not confirm.
+	if carried.results.iter().all(|&result| {
+		deliveries::locate(&state.runtime, result).is_some_and(|(_, _, d)| d.delivered())
+	}) && item_already_delivered_in_ledger(&mut **tx, state, queue_name, item_id, &who).await?
+	{
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			queue_rt.update_progress(item_id, |prog| {
 				remove_pending_notice(prog, Some(&who), &notice.messages, &notice.pieces);
@@ -1298,7 +1329,7 @@ async fn process_one_item_notice(
 		return Ok(true);
 	}
 
-	let contents = Contents::of_notice(state, queue_name, item_id, &who, &notice.messages);
+	let contents = carried.contents(state, queue_name, item_id);
 	match inspect_recipient(store, tx, state, &who, &contents).await? {
 		RecipientCheck::Ready {
 			task_id,
@@ -1319,6 +1350,7 @@ async fn process_one_item_notice(
 					thread_id,
 					run_id: run.id,
 					producer,
+					carried,
 				},
 			)
 			.await
@@ -1541,7 +1573,8 @@ async fn deliver_or_defer_pass_notices_inner(
 			}
 			continue;
 		}
-		let contents = Contents::of_notice(state, queue_name, item_id, &who, &notice.messages);
+		let carried = Carried::of_notice(state, queue_name, item_id, &who, &notice.pieces);
+		let contents = carried.contents(state, queue_name, item_id);
 		match inspect_recipient(store, tx, state, &who, &contents).await? {
 			RecipientCheck::Ready {
 				task_id,
@@ -1564,6 +1597,7 @@ async fn deliver_or_defer_pass_notices_inner(
 						thread_id,
 						run_id: run.id,
 						producer,
+						carried,
 					},
 				)
 				.await
@@ -1647,13 +1681,24 @@ fn missing_deliveries(
 	item_id: &str,
 ) -> Vec<(Uuid, Option<Uuid>)> {
 	if prog.deliveries.values().any(|d| d.recipient == recipient) {
+		// Files of a delivered result wait for a seat that has another Task now. Only the
+		// Task that has a result can decide on it, so both go to the new one together.
+		let moved = prog.files.contains_key(recipient)
+			&& prog
+				.deliveries
+				.values()
+				.filter(|d| d.recipient == recipient)
+				.all(Delivery::delivered);
 		return prog
 			.deliveries
 			.iter()
 			.filter(|(_, d)| d.recipient == recipient)
 			.filter_map(|(&id, d)| match &d.destination {
 				Destination::Waiting => Some((id, d.lost_message)),
-				Destination::Member { task, message } if !ledger.has_member(*task, *message) => {
+				Destination::Member { task, message }
+					if !ledger.has_member(*task, *message)
+						|| (moved && expected_task.is_some_and(|now| now != *task)) =>
+				{
 					Some((id, Some(*message)))
 				}
 				_ => None,
@@ -1705,36 +1750,43 @@ fn carried_results(runtime: &teams::Runtime, message: Uuid) -> Vec<(String, Stri
 	carried
 }
 
+/// The text of a stored message without the host's own list of its files at the end. `None`
+/// when that list is not the one of `files`, so that a file of the message is missing.
+fn text_before_files<'a>(
+	key: &str,
+	content: &'a str,
+	files: &[ChannelAttachment],
+) -> Option<&'a str> {
+	if key.ends_with(TEAM_FILE_EXCHANGE_SUFFIX) {
+		content.strip_suffix(teams::exchange_summary(files, |file| file.id).as_str())
+	} else {
+		Some(content)
+	}
+}
+
 /// The key and the text of a copy of a message for `run`. The copies of its `files` have
-/// new IDs, so the host's own list at the end of the text is written again for them. `None`
-/// when that list is not the one the host wrote, or when other text names one of the files.
+/// new IDs, so the host's own list after `body` is written again for them. `None` when
+/// `body` names one of the files itself.
 fn copy_for_run(
 	key: &str,
-	content: &str,
+	body: &str,
 	files: &[ChannelAttachment],
 	run: Uuid,
 ) -> Option<(String, String)> {
-	let (key, body, listed) = match key.strip_suffix(TEAM_FILE_EXCHANGE_SUFFIX) {
-		Some(base) => {
-			let list = teams::exchange_summary(files, |file| file.id);
-			(
-				format!("{base}:run:{run}{TEAM_FILE_EXCHANGE_SUFFIX}"),
-				content.strip_suffix(list.as_str())?,
-				true,
-			)
-		}
-		None => (format!("{key}:run:{run}"), content, false),
-	};
 	if files.iter().any(|file| body.contains(&file.id.to_string())) {
 		return None;
 	}
-	let mut text = body.to_owned();
-	if listed {
-		text.push_str(&teams::exchange_summary(files, |file| {
-			ChannelAttachment::exchanged_id(file.id, &key)
-		}));
-	}
-	Some((key, text))
+	Some(match key.strip_suffix(TEAM_FILE_EXCHANGE_SUFFIX) {
+		Some(base) => {
+			let key = format!("{base}:run:{run}{TEAM_FILE_EXCHANGE_SUFFIX}");
+			let list = teams::exchange_summary(files, |file| {
+				ChannelAttachment::exchanged_id(file.id, &key)
+			});
+			let text = format!("{body}{list}");
+			(key, text)
+		}
+		None => (format!("{key}:run:{run}"), body.to_owned()),
+	})
 }
 
 /// Records why `who` does not get the results of an item, and tells the Conductor.
@@ -1786,37 +1838,47 @@ async fn resend_message(
 		return Ok(None);
 	};
 	let carried = carried_results(&state.runtime, message);
-	let (mut items, all_known) = named_items(&state.runtime, who, &original.content);
-	items.extend(
-		carried
-			.iter()
-			.map(|(queue, item, _)| (queue.clone(), item.clone())),
-	);
 	// The files of an item are messages of their own. An External Agent seat has a message
 	// for each author, and the files of another author belong to another message.
 	let by_author = files::is_external_seat(&state.document, who);
-	let exchanges: Vec<Exchange> = carried
+	let own = |exchange: &&Exchange| !by_author || Some(exchange.publisher) == publication.producer;
+	let task = seat_member(&state.runtime, who).map(|member| member.task);
+	let mut contents = Contents {
+		items: BTreeSet::new(),
+		files: Vec::new(),
+		message: Some((&original, publication.producer)),
+		complete: true,
+	};
+	// The files that each item still holds and that this delivery brings, too.
+	let mut held_files = Vec::with_capacity(carried.len());
+	for (queue, item, results) in &carried {
+		let exec = &state.runtime.queues[queue].executions[item];
+		let sent = exec.delivered_files.get(who).into_iter().flatten();
+		contents.files.extend(sent.filter(own).cloned());
+		let held: Vec<Exchange> = if files_follow(exec, who, task, |id, _| results.contains(id)) {
+			let held = exec.files.get(who).into_iter().flatten();
+			held.filter(own).cloned().collect()
+		} else {
+			Vec::new()
+		};
+		contents.files.extend_from_slice(&held);
+		held_files.push(held);
+		contents.items.insert((queue.clone(), item.clone()));
+		let others = results
+			.iter()
+			.flat_map(|id| exec.deliveries[id].sent_with.iter().copied());
+		contents.add_results(&state.runtime, others);
+	}
+	// A stopped queue sends nothing any more and keeps its receipts as they are.
+	contents.complete &= contents
+		.items
 		.iter()
-		.filter_map(|(queue, item, _)| {
-			state.runtime.queues[queue].executions[item]
-				.delivered_files
-				.get(who)
-		})
-		.flatten()
-		.filter(|exchange| !by_author || Some(exchange.publisher) == publication.producer)
-		.cloned()
-		.collect();
+		.all(|(queue, _)| !state.runtime.queues[queue].state.stopped);
 	let attached = files::attached(tx, original.thread_id, original.id).await?;
 
 	let (code, notify_conductor) = 'held: {
-		// A result that is not on record any more has no item to check.
-		if !all_known {
+		let Some(body) = text_before_files(&key, &original.content, &attached) else {
 			break 'held (BLOCKER_NOT_RESENDABLE, true);
-		}
-		let contents = Contents {
-			items,
-			files: exchanges,
-			message: Some((&original, publication.producer)),
 		};
 		let (task_id, thread_id, run) =
 			match inspect_recipient(store, tx, state, who, &contents).await? {
@@ -1837,7 +1899,7 @@ async fn resend_message(
 		let copy = if same_reader {
 			None
 		} else {
-			match copy_for_run(&key, &original.content, &attached, run.id) {
+			match copy_for_run(&key, body, &attached, run.id) {
 				Some(copy) => Some(copy),
 				None => break 'held (BLOCKER_NOT_RESENDABLE, true),
 			}
@@ -1895,7 +1957,7 @@ async fn resend_message(
 		match attempt {
 			Ok(sent) => {
 				tx.release_savepoint("wq_outbox_resend").await?;
-				for (queue, item, results) in &carried {
+				for ((queue, item, results), held) in carried.iter().zip(&held_files) {
 					if let Some(queue_rt) = state.runtime.queues.get_mut(queue) {
 						queue_rt.update_progress(item, |prog| {
 							for id in results {
@@ -1908,6 +1970,7 @@ async fn resend_message(
 									d.waiting_for_evidence = false;
 								}
 							}
+							mark_files_sent(prog, who, held);
 							push_unique_event(prog, "deliver", Some(who), None);
 						});
 					}
@@ -1958,10 +2021,16 @@ async fn send_held_files(
 	if results.peek().is_none() || !results.all(Delivery::delivered) {
 		return Ok(false);
 	}
-	let contents = Contents::of_notice(state, queue_name, item_id, who, &[]);
-	let Some(first) = contents.files.first().map(|exchange| exchange.source) else {
+	if let Some(member) = seat_member(&state.runtime, who)
+		&& !files_follow(exec, who, Some(member.task), |_, _| false)
+	{
+		return Ok(false);
+	}
+	let files = exec.files.get(who).cloned().unwrap_or_default();
+	let Some(first) = files.first().map(|exchange| exchange.source) else {
 		return Ok(false);
 	};
+	let contents = Contents::of_item(queue_name, item_id, files);
 	let (code, notify_conductor) = match inspect_recipient(store, tx, state, who, &contents).await?
 	{
 		RecipientCheck::Hold {
@@ -1994,7 +2063,7 @@ async fn send_held_files(
 					tx.release_savepoint("wq_outbox_files").await?;
 					if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 						queue_rt.update_progress(item_id, |prog| {
-							mark_files_sent(prog, who);
+							mark_files_sent(prog, who, &contents.files);
 							push_unique_event(prog, "deliver", Some(who), None);
 						});
 					}
@@ -2153,7 +2222,10 @@ async fn recover_legacy_item(
 			.and_then(|q| q.executions.get(item_id))
 			.is_some_and(summary_is_the_result);
 		// Without a message the result has not been sent yet, as for work at a join.
-		let Some(&(delivery_id, _)) = left.iter().find(|(_, message)| legacy || message.is_some())
+		let waiting = state.runtime.work.waiting_results(&recipient);
+		let Some(&(delivery_id, _)) = left
+			.iter()
+			.find(|(id, message)| message.is_some() || (legacy && !waiting.contains(id)))
 		else {
 			continue;
 		};
@@ -3554,6 +3626,10 @@ mod tests {
 
 	impl Merged {
 		async fn new(fx: &OutboxFixture) -> Self {
+			Self::with_texts(fx, ["text of a", "text of b"]).await
+		}
+
+		async fn with_texts(fx: &OutboxFixture, texts: [&str; 2]) -> Self {
 			let mut tasks = [Uuid::nil(); 2];
 			for (task, name) in tasks.iter_mut().zip(["Item a", "Item b"]) {
 				let thread = fx.create_thread(name).await;
@@ -3575,10 +3651,7 @@ mod tests {
 			let doc = saved.document.clone();
 			let held = staged(
 				&doc,
-				&[
-					(results[0], None, "text of a"),
-					(results[1], None, "text of b"),
-				],
+				&[(results[0], None, texts[0]), (results[1], None, texts[1])],
 			);
 			let notices = saved.runtime.work.absorb(&doc, held);
 			assert_eq!(notices.len(), 1);
@@ -3607,6 +3680,30 @@ mod tests {
 			.await
 			.unwrap();
 			tx.commit().await.unwrap();
+		}
+
+		/// Loses the input that shows the message of both results.
+		async fn lose_message(&self, fx: &OutboxFixture) -> Uuid {
+			let message = self.message();
+			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+			drop_input(&mut **access.tx, message).await;
+			access.finish(Ok(())).await.unwrap();
+			message
+		}
+
+		/// Gives item `b` files for the Collector, which are held until it gets them.
+		async fn hold_files_of_b(&mut self, fx: &OutboxFixture) {
+			let thread = fx.create_thread("Author").await;
+			let (_, author) = fx
+				.seed_member_run(thread, "author", SeedState::TerminalFailed)
+				.await;
+			let exchange = exchange_of(fx, thread, author).await;
+			let pages = self.saved.runtime.queues.get_mut("pages").unwrap();
+			pages
+				.update_progress("b", |prog| {
+					prog.files.insert("collector".into(), vec![exchange]);
+				})
+				.unwrap();
 		}
 
 		/// The message that carries both results.
@@ -3733,6 +3830,7 @@ mod tests {
 			publisher,
 			sender: source.sender,
 			request_id: None,
+			files: 1,
 		}
 	}
 
@@ -3762,10 +3860,7 @@ mod tests {
 		let mut lost = None;
 		if again {
 			merged.deliver(&fx).await;
-			let message = merged.message();
-			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
-			drop_input(&mut **access.tx, message).await;
-			access.finish(Ok(())).await.unwrap();
+			let message = merged.lose_message(&fx).await;
 			merged.run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
 			lost = Some(message);
 		}
@@ -3837,17 +3932,7 @@ mod tests {
 	) {
 		let fx = OutboxFixture::new(database.await).await;
 		let mut merged = Merged::new(&fx).await;
-		let thread = fx.create_thread("Author").await;
-		let (_, author) = fx
-			.seed_member_run(thread, "author", SeedState::TerminalFailed)
-			.await;
-		let exchange = exchange_of(&fx, thread, author).await;
-		let pages = merged.saved.runtime.queues.get_mut("pages").unwrap();
-		pages
-			.update_progress("b", |prog| {
-				prog.files.insert("collector".into(), vec![exchange]);
-			})
-			.unwrap();
+		merged.hold_files_of_b(&fx).await;
 		merged.deliver(&fx).await;
 		let message = merged.message();
 
@@ -4067,24 +4152,36 @@ mod tests {
 		access.finish(Ok(())).await.unwrap();
 		assert!(!reconcile_once(&fx, &mut saved).await);
 
-		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
-		drop_input(&mut **access.tx, copy).await;
-		native::query(
-			&Query::delete()
-				.from_table(Alias::new("channel_attachments"))
-				.and_where(Expr::col("id").eq(Expr::value(copies[1].id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **access.tx)
-		.await
-		.unwrap();
-		access.finish(Ok(())).await.unwrap();
-		let last = seat_collector(&fx, &mut saved, SeedState::Live).await;
-		assert!(reconcile_once(&fx, &mut saved).await);
+		// The same Run lost only the message ID of its input. The files are complete first,
+		// and then one of them is missing.
+		for complete in [true, false] {
+			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+			rebind_input(&mut **access.tx, copy, None).await;
+			if !complete {
+				native::query(
+					&Query::delete()
+						.from_table(Alias::new("channel_attachments"))
+						.and_where(Expr::col("id").eq(Expr::value(copies[1].id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **access.tx)
+				.await
+				.unwrap();
+			}
+			access.finish(Ok(())).await.unwrap();
+			assert!(reconcile_once(&fx, &mut saved).await);
+			if complete {
+				assert_eq!(sent_message(&saved, "p1", id), copy);
+			}
+		}
 		let exec = &saved.runtime.queues["pages"].executions["p1"];
 		assert_eq!(exec.deliveries[&id].destination, Destination::Waiting);
 		assert_eq!(exec.deliveries[&id].lost_message, Some(copy));
 		assert!(blocked_by(exec, BLOCKER_NOT_RESENDABLE));
+
+		// Another Run does not get the incomplete message either.
+		let last = seat_collector(&fx, &mut saved, SeedState::Live).await;
+		assert!(!reconcile_once(&fx, &mut saved).await);
 		assert!(
 			fx.store
 				.run_inputs(&fx.scope, last)
@@ -4092,6 +4189,230 @@ mod tests {
 				.unwrap()
 				.is_empty()
 		);
+	}
+
+	/// A Participant quoted the reference of another Card. The host knows from its own
+	/// record what the message carries, so the quote blocks nothing. A result that the
+	/// message did carry and that is not on record any more does.
+	#[rstest::rstest]
+	#[case::quoted(false)]
+	#[case::not_on_record(true)]
+	#[tokio::test]
+	async fn only_recorded_results_decide_whether_a_message_goes_again(
+		#[future] database: DatabaseFixture,
+		#[case] forgotten: bool,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let quote = format!("As they wrote:\ndelivery_ref: {}\nquoted", Uuid::new_v4());
+		let mut merged = Merged::with_texts(&fx, [&quote, "text of b"]).await;
+		let [a, b] = merged.results;
+		merged.deliver(&fx).await;
+		let lost = merged.lose_message(&fx).await;
+		let pages = merged.saved.runtime.queues.get_mut("pages").unwrap();
+		assert_eq!(
+			pages.executions["a"].deliveries[&a].sent_with,
+			BTreeSet::from([b])
+		);
+		if forgotten {
+			pages
+				.update_progress("b", |prog| prog.deliveries.clear())
+				.unwrap();
+		}
+		let run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
+		assert!(reconcile_once(&fx, &mut merged.saved).await);
+		assert!(!reconcile_once(&fx, &mut merged.saved).await);
+		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		if forgotten {
+			assert!(inputs.is_empty());
+			let exec = &merged.saved.runtime.queues["pages"].executions["a"];
+			assert_eq!(exec.deliveries[&a].destination, Destination::Waiting);
+			assert_eq!(exec.deliveries[&a].lost_message, Some(lost));
+			assert!(blocked_by(exec, BLOCKER_NOT_RESENDABLE));
+		} else {
+			assert_eq!(inputs.len(), 1);
+			assert!(inputs[0].content.contains(&quote));
+			assert_ne!(merged.message(), lost);
+		}
+	}
+
+	/// The Collector ended its turn while the notice was held back, so its work does not
+	/// name the results any more. The notice still proves both of them.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn a_held_notice_keeps_its_results_after_the_seat_ended_its_turn(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let mut merged = Merged::new(&fx).await;
+		seat_collector(&fx, &mut merged.saved, SeedState::TerminalFailed).await;
+		merged.deliver(&fx).await;
+		merged.assert_held(None, BLOCKER_ENDED);
+		let doc = merged.saved.document.clone();
+		merged
+			.saved
+			.runtime
+			.work
+			.release(&doc, "collector")
+			.unwrap();
+
+		let run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
+		assert!(reconcile_once(&fx, &mut merged.saved).await);
+		merged.message();
+		let exec = &merged.saved.runtime.queues["pages"].executions["a"];
+		assert!(exec.held_results.is_empty());
+		assert!(!item_has_pending_delivery(exec));
+		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		assert_eq!(inputs.len(), 1);
+		assert!(!reconcile_once(&fx, &mut merged.saved).await);
+	}
+
+	/// The files of `b` were still held when the Collector got a new Task. The new Run gets
+	/// the result with them and can decide on it. A result of its own message stays where
+	/// it was received.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn held_files_take_their_result_to_the_new_task_of_the_seat(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let mut merged = Merged::new(&fx).await;
+		merged.hold_files_of_b(&fx).await;
+		merged.deliver(&fx).await;
+		let first = merged.message();
+		let other = add_completed_item(
+			&mut merged.saved,
+			"pages",
+			"worker",
+			"c",
+			"w3",
+			merged.tasks[0],
+			"collector",
+		);
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		deliver_or_defer_item_notices(
+			&fx.store,
+			&mut tx,
+			&mut merged.saved,
+			fx.card_id,
+			"pages",
+			"c",
+			vec![Notice {
+				recipient: Some("collector".into()),
+				messages: vec![format!("delivery_ref: {other}\ntext of c")],
+				pieces: Vec::new(),
+			}],
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let proved = sent_message(&merged.saved, "c", other);
+
+		let run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
+		let task = merged.saved.runtime.members["collector"].task;
+		assert!(reconcile_once(&fx, &mut merged.saved).await);
+		let message = merged.message();
+		assert_ne!(message, first);
+		assert_eq!(sent_message(&merged.saved, "c", other), proved);
+		let exec = &merged.saved.runtime.queues["pages"].executions["b"];
+		let id = merged.results[1];
+		assert_eq!(
+			exec.deliveries[&id].destination,
+			Destination::Member { task, message }
+		);
+		assert!(exec.files.is_empty());
+		assert_eq!(exec.delivered_files["collector"].len(), 1);
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let reader = RunInput::read_run(&mut **access.tx, run).await.unwrap();
+		access.finish(Ok(())).await.unwrap();
+		deliveries::authorize(
+			&merged.saved,
+			&reader,
+			"collector",
+			&json!({"delivery_ref": id}),
+		)
+		.unwrap();
+		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		assert_eq!(inputs.len(), 2);
+		assert!(inputs[0].content.contains("report.txt"));
+		assert!(inputs[1].content.contains("text of b"));
+		assert!(!reconcile_once(&fx, &mut merged.saved).await);
+	}
+
+	/// A queue that a person closed shares the message. Its receipts and files stay as they
+	/// are, and only the running queue reports that the message is held.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn a_message_shared_with_a_stopped_queue_is_held_and_changes_nothing_there(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let mut merged = Merged::new(&fx).await;
+		let [a, b] = merged.results;
+		// Item `b` belongs to another queue here.
+		let pages = merged.saved.runtime.queues.get_mut("pages").unwrap();
+		pages.executions.remove("b").unwrap();
+		pages.state.items.remove("b").unwrap();
+		let unused = add_completed_item(
+			&mut merged.saved,
+			"sibling",
+			"sibling_worker",
+			"b",
+			"w2",
+			merged.tasks[1],
+			"collector",
+		);
+		let thread = fx.create_thread("Author").await;
+		let (_, author) = fx
+			.seed_member_run(thread, "author", SeedState::TerminalFailed)
+			.await;
+		let exchange = exchange_of(&fx, thread, author).await;
+		let sibling = merged.saved.runtime.queues.get_mut("sibling").unwrap();
+		sibling
+			.update_progress("b", |prog| {
+				let delivery = prog.deliveries.remove(&unused).unwrap();
+				prog.deliveries.insert(b, delivery);
+				prog.delivered_files
+					.insert("collector".into(), vec![exchange]);
+			})
+			.unwrap();
+		merged.deliver(&fx).await;
+		let lost = sent_message(&merged.saved, "a", a);
+		let stopped = |saved: &Saved| {
+			serde_json::to_value(&saved.runtime.queues["sibling"].executions["b"]).unwrap()
+		};
+		let sibling = merged.saved.runtime.queues.get_mut("sibling").unwrap();
+		assert!(matches!(
+			sibling.executions["b"].deliveries[&b].destination,
+			Destination::Member { message, .. } if message == lost
+		));
+		sibling.state.stopped = true;
+		let before = stopped(&merged.saved);
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		drop_input(&mut **access.tx, lost).await;
+		access.finish(Ok(())).await.unwrap();
+
+		let run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
+		assert!(reconcile_once(&fx, &mut merged.saved).await);
+		assert!(!reconcile_once(&fx, &mut merged.saved).await);
+		assert_eq!(stopped(&merged.saved), before);
+		let exec = &merged.saved.runtime.queues["pages"].executions["a"];
+		assert_eq!(exec.deliveries[&a].destination, Destination::Waiting);
+		assert_eq!(exec.deliveries[&a].lost_message, Some(lost));
+		assert!(blocked_by(exec, BLOCKER_NOT_RESENDABLE));
+		assert!(
+			fx.store
+				.run_inputs(&fx.scope, run)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+		let reports = fx
+			.store
+			.run_inputs(&fx.scope, merged.conductor)
+			.await
+			.unwrap();
+		assert_eq!(reports.len(), 1);
+		assert!(reports[0].content.contains("\"queue\":\"pages\""));
 	}
 
 	/// The input is there but lost its message ID. The resend binds it again, and it never

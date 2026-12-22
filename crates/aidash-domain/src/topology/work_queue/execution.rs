@@ -18,6 +18,9 @@ pub struct Exchange {
 	/// The Ask these files belong to. Its receiver must not use them for another one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub request_id: Option<String>,
+	/// How many files `source` was stored with, or 0 when this is not known.
+	#[serde(default)]
+	pub files: usize,
 }
 
 /// Lifecycle phase of one isolated Work Queue Item internal Topology execution (ADR 0209).
@@ -286,6 +289,11 @@ pub struct ItemExecution {
 	pub last_error: Option<String>,
 	#[serde(default)]
 	pub pending_notices: Vec<PendingItemNotice>,
+	/// The result that each piece named in `pending_notices` is, for the pieces that are
+	/// results. The recipient can end its turn while a notice is held back, and its work,
+	/// which has this association until then, goes with that turn.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub held_results: BTreeMap<u64, Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -428,6 +436,7 @@ impl ItemExecution {
 			next_seq: 0,
 			last_error: None,
 			pending_notices: Vec::new(),
+			held_results: BTreeMap::new(),
 		}
 	}
 
@@ -568,6 +577,7 @@ mod tests {
 			publisher: Uuid::new_v4(),
 			sender: "agent:a".into(),
 			request_id: None,
+			files: 0,
 		}
 	}
 
