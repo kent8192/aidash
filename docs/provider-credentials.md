@@ -358,7 +358,9 @@ Creation persists `pending` before provider verification and secret storage.
 Rotation pins a verified new version before disabling the old one. If that
 post-commit disable fails, it returns the committed metadata with a cleanup
 warning; the PostgreSQL active-row inventory retains the reconciliation work.
-The supervised reconciler retries unpinned versions. With background tasks
+A rotation whose record is refused destroys its new version. The active row
+decides after an unanswered commit, so a version it pinned stays. The supervised
+reconciler retries unpinned versions. With background tasks
 disabled, cleanup remains pending until reconciliation resumes. Revocation
 commits its irreversible metadata state and audit before disabling all versions,
 so effective access closes immediately. A failed database commit leaves external
@@ -376,8 +378,8 @@ operation result, including failed creates that leave pending or deleted metadat
 the original operation error is preserved. Cleanup completion events use the same
 Tenant and Provider Credential read-policy checks in state, polling, and SSE.
 A supervised reconciler scans
-expired PostgreSQL pending records, disables unpinned active versions left
-by interrupted rotations, disables all versions of revoked records, and completes
+expired PostgreSQL pending records, destroys versions that an interrupted
+rotation wrote after the pinned one, disables the replaced ones, disables all versions of revoked records, and completes
 deleted tombstones with unfinished cleanup. Each supervised pass processes at most 25 eligible
 metadata records in UUID order, retains its cursor across passes, and waits 60
 seconds after completing a page. A failed candidate is retried on the next sweep

@@ -212,6 +212,37 @@ pub fn retired() -> Error {
 pub fn not_empty() -> Error {
 	Error::Conflict("the stored secret was replaced while it was being deleted".into())
 }
+/// Settles every version `resource` holds beside `pinned`, the one its record
+/// names. The caller holds the record, so no write of the resource is under
+/// way. A version numbered after the pin was written for a change that never
+/// committed: its value was refused and is destroyed. An earlier one was
+/// replaced and is disabled.
+pub(crate) async fn settle_versions(
+	store: &dyn Store,
+	tenant: &str,
+	resource: &str,
+	pinned: &str,
+) -> Result<()> {
+	let number = |version: &str| {
+		version
+			.rsplit_once("/versions/")
+			.and_then(|(_, number)| number.parse::<u64>().ok())
+	};
+	for version in store.versions(tenant, resource).await? {
+		if version == pinned {
+			continue;
+		}
+		if number(&version)
+			.zip(number(pinned))
+			.is_some_and(|(version, pinned)| version > pinned)
+		{
+			store.destroy(tenant, &version).await?;
+		} else {
+			store.disable(tenant, &version).await?;
+		}
+	}
+	Ok(())
+}
 /// What one scope of [`Repository::with_scope`] does.
 pub type ScopeWork<'o> = Box<
 	dyn for<'s> FnOnce(&'s mut dyn Scope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>> + Send + 'o,
@@ -562,10 +593,17 @@ impl Service {
 		row.pinned_version = Some(version);
 		row.state = State::Active;
 		row.revision += 1;
-		scope
-			.save(&row, "provider_credential.created", actor)
-			.await?;
-		scope.commit().await?;
+		let committed = match scope.save(&row, "provider_credential.created", actor).await {
+			Ok(()) => scope.commit().await,
+			Err(error) => {
+				drop(scope);
+				Err(error)
+			}
+		};
+		if let Err(error) = committed {
+			self.settle_failed_write(&row).await;
+			return Err(error);
+		}
 		Ok(Validated {
 			provider_credential: row.into(),
 			warnings: validation.warnings,
@@ -599,7 +637,7 @@ impl Service {
 			.as_deref()
 			.filter(|previous| key_digest.as_deref() != Some(*previous))
 			.and_then(|previous| row.provider.key_settings_url(previous));
-		row.pinned_version = Some(version.clone());
+		row.pinned_version = Some(version);
 		row.fingerprint = fingerprint;
 		row.last4 = last4;
 		row.key_digest = key_digest;
@@ -608,10 +646,13 @@ impl Service {
 		row.revision += 1;
 		let committed = match scope.save(&row, "provider_credential.rotated", actor).await {
 			Ok(()) => scope.commit().await,
-			Err(error) => Err(error),
+			Err(error) => {
+				drop(scope);
+				Err(error)
+			}
 		};
 		if let Err(error) = committed {
-			let _cleanup = self.store.disable(&row.tenant, &version).await;
+			self.settle_failed_write(&row).await;
 			return Err(error);
 		}
 		// The pin and revision are already committed. PostgreSQL's active row
@@ -627,6 +668,15 @@ impl Service {
 			warnings,
 			previous_key_settings_url,
 		})
+	}
+	/// Destroys what a write stored whose record did not commit. The record,
+	/// read again once the write's own transaction has ended, decides: a commit
+	/// that only lost its answer pinned the version, which then stays. What
+	/// fails here is retried by reconciliation from the same record.
+	async fn settle_failed_write(&self, row: &ProviderCredential) {
+		if self.settle_candidate(row, true).await.is_err() {
+			tracing::warn!("a refused Provider Credential value is not destroyed yet");
+		}
 	}
 	/// Stores Key Material that a person pasted or Host Access supplied, as a
 	/// new Provider Credential or, on `Reconnect`, as its new version (#892).
@@ -859,11 +909,19 @@ impl Service {
 		Ok(result)
 	}
 	async fn reconcile_candidate(&self, candidate: ProviderCredential) -> Result<bool> {
+		self.settle_candidate(&candidate, false).await
+	}
+	/// `abandoned` says that the write behind a Pending record has ended.
+	async fn settle_candidate(
+		&self,
+		candidate: &ProviderCredential,
+		abandoned: bool,
+	) -> Result<bool> {
 		let mut scope = self.repository.begin(&candidate.tenant).await?;
 		let mut row = scope.get(candidate.id).await?;
 		let mut cleaned = false;
 		match row.state {
-			State::Pending if row.created_at <= Utc::now() - Duration::minutes(5) => {
+			State::Pending if abandoned || row.created_at <= Utc::now() - Duration::minutes(5) => {
 				// Delete is idempotent across crashes before/after Secret creation.
 				self.store.delete(&row.tenant, &row.secret_resource).await?;
 				row.state = State::Deleted;
@@ -878,16 +936,13 @@ impl Service {
 				cleaned = true;
 			}
 			State::Active => {
-				let pinned = row.require_active()?;
-				for version in self
-					.store
-					.versions(&row.tenant, &row.secret_resource)
-					.await?
-				{
-					if version != pinned {
-						self.store.disable(&row.tenant, &version).await?;
-					}
-				}
+				settle_versions(
+					self.store.as_ref(),
+					&row.tenant,
+					&row.secret_resource,
+					row.require_active()?,
+				)
+				.await?;
 			}
 			State::Revoked => {
 				for version in self

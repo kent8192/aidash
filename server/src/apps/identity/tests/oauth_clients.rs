@@ -1008,9 +1008,14 @@ async fn a_replaced_secret_needs_the_authority_it_commits_under(
 	assert_eq!(created.status(), 200);
 	writing.notified().await;
 	let created: serde_json::Value = created.json().await.unwrap();
+	let metadata = if named {
+		&created
+	} else {
+		&created["provider_credential"]
+	};
 	let (id, revision) = (
-		created["id"].as_str().unwrap().to_owned(),
-		created["revision"].as_i64().unwrap(),
+		metadata["id"].as_str().unwrap().to_owned(),
+		metadata["revision"].as_i64().unwrap(),
 	);
 	let resource = if named {
 		store.secret_resource(id.parse().unwrap())
@@ -1029,7 +1034,7 @@ async fn a_replaced_secret_needs_the_authority_it_commits_under(
 	assert_eq!(
 		store.versions("alpha", &resource).await.unwrap(),
 		versions,
-		"the refused version is not usable"
+		"the refused version is destroyed"
 	);
 	endpoint_fixtures::replace_policy(&f.runtime.store, "alpha", policy(&[action, create])).await;
 	let accepted = write(Some(&id), "third-replaced-secret-canary", revision)
