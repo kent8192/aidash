@@ -378,6 +378,8 @@ pub struct Quiesce {}
 pub enum SnapshotRequest {
 	Layer {
 		checkpoint: Checkpoint,
+		/// The volume incarnation to read; another one answers `layer_gone`.
+		claim_uid: Option<String>,
 		task_generation: u64,
 		versions: Versions,
 	},

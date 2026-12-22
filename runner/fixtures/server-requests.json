@@ -571,6 +571,7 @@
         "id": 1,
         "of": "final"
       },
+      "claim_uid": "00000000-0000-0000-0000-000000000015",
       "lease_expires_at": 1800000030,
       "placement": {
         "base_manifest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",

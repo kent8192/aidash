@@ -49,9 +49,12 @@ pub fn pod_lifecycle(space: uuid::Uuid, pod_generation: std::num::NonZeroU64) ->
 }
 
 /// `Snapshot`: the Runner names a non-final reader by UUID, so an on-demand
-/// copy travels as a Stint and only the server tells them apart.
+/// copy travels as a Stint and only the server tells them apart. The claim is
+/// named so that a volume recreated under the same name is never saved as this
+/// Layer.
 pub fn layer_snapshot(
 	checkpoint: &aidash_domain::scratch::lifecycle::CheckpointKey,
+	claim_uid: Option<&str>,
 	task_generation: std::num::NonZeroU64,
 	base: impl serde::Serialize,
 	inherited: impl serde::Serialize,
@@ -63,6 +66,7 @@ pub fn layer_snapshot(
 	};
 	serde_json::json!({
 		"checkpoint": checkpoint,
+		"claim_uid": claim_uid,
 		"task_generation": task_generation,
 		"versions": {"base": base, "inherited": inherited},
 	})
