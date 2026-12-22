@@ -169,6 +169,7 @@ impl RecordedOutcome {
 	}
 }
 
+#[cfg(test)]
 impl JudgeReceipt {
 	fn replay(&self, fingerprint: &str) -> Result<Decision> {
 		if fingerprint != self.fingerprint {
@@ -302,7 +303,6 @@ pub(crate) enum JudgeStepOutcome {
 		thread: Option<Uuid>,
 	},
 	Deferred {
-		#[allow(dead_code)]
 		request_id: Uuid,
 	},
 	Failed {
@@ -353,9 +353,14 @@ fn decode_pending_judge_request(row: &native::Row) -> Result<PendingJudgeRequest
 async fn discover_oldest_judge_request(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	card: Uuid,
+	deferred: &BTreeSet<Uuid>,
 ) -> Result<Option<PendingJudgeRequest>> {
+	let mut query = Query::select();
+	if !deferred.is_empty() {
+		query.and_where(Expr::col("id").is_not_in(deferred.iter().map(|id| Expr::value(*id))));
+	}
 	let row = native::query(
-		&Query::select()
+		&query
 			.columns(
 				[
 					"id",
@@ -481,14 +486,25 @@ async fn complete_judge_request_in_tx(
 	Ok(())
 }
 
+/// The `card_judge_requests` row that carries a judgment.
+struct HandoffRow {
+	id: Uuid,
+	new: bool,
+}
+
 /// Append a judgment handoff row without acquiring `card_heads` (ADR 0233 §3).
+///
+/// A generation carries one judgment. Handing the same judgment over again, or
+/// losing the race to one that still waits, returns the existing row. A
+/// different judgment for a settled generation is an error: no row would be
+/// left for the Card Writer to apply.
 async fn enqueue_judge_request_in_tx(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	candidate: &JudgeCandidate,
 	payload: &JudgeRequestPayload,
 	is_paid: bool,
 	retry_intent: RetryIntent,
-) -> Result<Uuid> {
+) -> Result<HandoffRow> {
 	let id = Uuid::new_v4();
 	let item_attempt_id = i32::try_from(candidate.attempt)
 		.map_err(|_| Error::Invalid("item attempt out of range".into()))?;
@@ -575,11 +591,17 @@ async fn enqueue_judge_request_in_tx(
 	)
 	.await?;
 	if inserted == 1 {
-		return Ok(id);
+		return Ok(HandoffRow { id, new: true });
 	}
-	let existing: Option<Uuid> = native::query_scalar(
+	let existing = native::query(
 		&Query::select()
-			.column(Alias::new("id"))
+			.columns([Alias::new("id"), Alias::new("logical_judgment_id")])
+			.expr_as(
+				Expr::col("applied_at")
+					.is_null()
+					.and(Expr::col("failed_at").is_null()),
+				Alias::new("pending"),
+			)
 			.from(Alias::new("card_judge_requests"))
 			.and_where(Expr::col("tenant").eq(Expr::value(candidate.tenant.clone())))
 			.and_where(Expr::col("item_task_id").eq(Expr::value(candidate.item_task_id)))
@@ -587,9 +609,69 @@ async fn enqueue_judge_request_in_tx(
 			.and_where(Expr::col("judge_generation").eq(Expr::value(judge_generation)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(tx)
+	.fetch_optional(tx)
 	.await?;
-	Ok(existing.unwrap_or(id))
+	if let Some(row) = existing {
+		let same = row.try_get::<String>("logical_judgment_id")? == logical_id;
+		if same || row.try_get::<bool>("pending")? {
+			return Ok(HandoffRow {
+				id: row.try_get("id")?,
+				new: false,
+			});
+		}
+	}
+	Err(Error::Conflict(
+		"Another judgment already settled this generation.".into(),
+	))
+}
+
+/// Keep a dispatched judgment whose outcome was lost for an explicit
+/// Intervention (ADR 0233 §1). The failed paid row forbids another dispatch of
+/// the generation, and the Card Writer notifies the Conductor from it.
+async fn retain_unknown_outcome(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	candidate: &JudgeCandidate,
+) -> Result<()> {
+	const LOST: &str = "The provider was called, but its outcome was never recorded.";
+	let payload = JudgeRequestPayload {
+		outcome: JudgeRequestOutcome::Failure { error: LOST.into() },
+		evidence: None,
+	};
+	let HandoffRow { id, new } = enqueue_judge_request_in_tx(
+		tx,
+		candidate,
+		&payload,
+		true,
+		RetryIntent::CrashOrContentionRecovery,
+	)
+	.await?;
+	if !new {
+		// The provider's late answer arrived first.
+		return Ok(());
+	}
+	lock_order::execute_update_for_mode(
+		tx,
+		LockResource::CardJudgeRequests,
+		vec![LockKey::Uuid(id)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new("failed_at"), Expr::current_timestamp())
+				.value(Alias::new("last_error"), LOST)
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+		},
+	)
+	.await?;
+	record_intervention_escalation("outcome_unknown_after_crash");
+	tracing::warn!(
+		card = %candidate.root,
+		queue = %candidate.queue_name,
+		item = %candidate.item_id,
+		generation = candidate.exec.judge_generation,
+		"judge outcome is unknown; re-dispatch stays forbidden and an Intervention is queued"
+	);
+	Ok(())
 }
 
 async fn enqueue_judge_handoff(
@@ -599,12 +681,102 @@ async fn enqueue_judge_handoff(
 	payload: &JudgeRequestPayload,
 	is_paid: bool,
 	retry_intent: RetryIntent,
-) -> Result<Uuid> {
+) -> Result<()> {
 	leased_settlement::retry_settlement("judge_handoff", SETTLE_POLICY, |_deadline| async {
 		f.store
 			.control_pool
 			.atomic(scope, async |tx| {
-				enqueue_judge_request_in_tx(tx, candidate, payload, is_paid, retry_intent).await
+				enqueue_judge_request_in_tx(tx, candidate, payload, is_paid, retry_intent)
+					.await
+					.map(|_| ())
+			})
+			.await
+	})
+	.await
+	.map_err(SettlementError::into_error)
+}
+
+/// Hand over a decision reached after the reservation but before dispatch.
+/// Revoking the reservation and queueing the decision commit together, so the
+/// generation can never be dispatched and the Card Writer ends its lease.
+/// Returns `false` when the attempt was dispatched after all.
+async fn hand_off_undispatched(
+	f: &Federation,
+	scope: &TenancyScope,
+	candidate: &JudgeCandidate,
+	decision: &Decision,
+	snapshot: Option<&evidence::Snapshot>,
+) -> Result<bool> {
+	let payload = JudgeRequestPayload::for_decision(decision, snapshot);
+	leased_settlement::retry_settlement("judge_handoff", SETTLE_POLICY, |_deadline| async {
+		f.store
+			.control_pool
+			.atomic(scope, async |tx| {
+				if candidate.card_judge_request_exists(tx).await? {
+					return Ok(true);
+				}
+				if !candidate.revoke(tx).await? {
+					return Ok(false);
+				}
+				enqueue_judge_request_in_tx(
+					tx,
+					candidate,
+					&payload,
+					false,
+					RetryIntent::CrashOrContentionRecovery,
+				)
+				.await?;
+				Ok(true)
+			})
+			.await
+	})
+	.await
+	.map_err(SettlementError::into_error)
+}
+
+/// Save the final outcome of a dispatched generation with its handoff.
+async fn record_outcome_in_tx(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	candidate: &JudgeCandidate,
+	snapshot: &evidence::Snapshot,
+	outcome: &RecordedOutcome,
+) -> Result<()> {
+	let receipt = JudgeReceipt {
+		fingerprint: snapshot.fingerprint.clone(),
+		outcome: outcome.clone(),
+	};
+	SubnodeOperationReceipt::save(
+		tx,
+		&candidate.tenant,
+		candidate.creator_run_id,
+		&candidate.receipt_key(),
+		&candidate.receipt_identity(),
+		serde_json::to_value(receipt)?,
+	)
+	.await?;
+	let (payload, intent) = JudgeRequestPayload::from_recorded_outcome(outcome, Some(snapshot));
+	enqueue_judge_request_in_tx(tx, candidate, &payload, true, intent).await?;
+	Ok(())
+}
+
+/// End a dispatched generation whose next request is known never to have been
+/// sent. Nothing is unknown here, so the item may be judged again later.
+async fn record_unsent(
+	f: &Federation,
+	scope: &TenancyScope,
+	candidate: &JudgeCandidate,
+	snapshot: &evidence::Snapshot,
+	reason: String,
+) -> Result<()> {
+	let outcome = RecordedOutcome::ProviderFailure(reason);
+	leased_settlement::retry_settlement("judge_receipt", RECEIPT_COMMIT_POLICY, |_deadline| async {
+		f.store
+			.control_pool
+			.atomic(scope, async |tx| {
+				if candidate.card_judge_request_exists(tx).await? {
+					return Ok(());
+				}
+				record_outcome_in_tx(tx, candidate, snapshot, &outcome).await
 			})
 			.await
 	})
@@ -894,6 +1066,70 @@ impl JudgeCandidate {
 		Ok(())
 	}
 
+	/// End the lease with the outcome of its judgment. A paid judgment keeps
+	/// its request row, so recording the handoff first closes the generation:
+	/// the next judgment of this item, local or paid, gets a new one.
+	async fn settle_lease(
+		&self,
+		tx: &mut native::Transaction,
+		state: &mut Saved,
+		action: JudgeAction,
+		is_paid: bool,
+	) -> Result<()> {
+		if is_paid && self.exec.judge_until.is_some() {
+			self.lease(tx, state, JudgeAction::HandoffCommitted).await?;
+		}
+		self.lease(tx, state, action).await
+	}
+
+	/// Whether `state` still holds the lease this judgment was made under,
+	/// although the evidence or the item has changed since.
+	fn holds_lease(&self, state: &Saved) -> bool {
+		let Some(queue) = state.runtime.queues.get(&self.queue_name) else {
+			return false;
+		};
+		self.exec.judge_until.is_some()
+			&& state.runtime.stopped.is_none()
+			&& state.state.stopped.is_none()
+			&& !queue.state.stopped
+			&& queue.state.items.get(&self.item_id).is_some_and(|rec| {
+				!rec.status.is_terminal()
+					&& rec.child_task_id == Some(self.item_task_id)
+					&& rec.attempts.max(1) == self.attempt
+			}) && queue.executions.get(&self.item_id).is_some_and(|exec| {
+			exec.judge_until.is_some() && exec.judge_generation == self.exec.judge_generation
+		})
+	}
+
+	/// Drop a judgment of evidence that has changed. Its lease must end with
+	/// it, or the item would wait forever for a judgment already used up.
+	async fn discard(&self, access: &mut Access, state: &mut Saved, is_paid: bool) -> Result<()> {
+		if !self.holds_lease(state) {
+			return Ok(());
+		}
+		let task = goals::task(&mut **access.tx, self.item_task_id, false).await?;
+		if task.status.is_terminal() {
+			return Ok(());
+		}
+		self.settle_lease(access.tx.native_mut(), state, JudgeAction::Release, is_paid)
+			.await?;
+		if let Some(queue) = state.runtime.queues.get_mut(&self.queue_name) {
+			queue.update_progress(&self.item_id, |prog| {
+				super::push_progress_event(
+					prog,
+					"judgment_discarded",
+					None,
+					None,
+					None,
+					None,
+					None,
+					None,
+				);
+			});
+		}
+		persist_state_in_tx(&mut **access.tx, self.root, state).await
+	}
+
 	async fn reserve(&mut self, tx: &mut native::Transaction, state: &mut Saved) -> Result<()> {
 		if self.exec.judge_until.is_some() {
 			if !self.revoke(&mut **tx).await? {
@@ -981,7 +1217,6 @@ enum LocalHandoff {
 
 struct LeasedPlan {
 	goal: String,
-	snapshot: evidence::Snapshot,
 }
 
 async fn drive_settlement_with_provider(
@@ -1061,7 +1296,7 @@ async fn drive_settlement_with_provider(
 								},
 							))
 						} else if let Some(goal) = candidate.goal.clone() {
-							ExecutionPlan::Leased((candidate, LeasedPlan { goal, snapshot }))
+							ExecutionPlan::Leased((candidate, LeasedPlan { goal }))
 						} else {
 							ExecutionPlan::LocalFastPath((
 								candidate,
@@ -1130,16 +1365,30 @@ async fn drive_settlement_with_provider(
 						if !reserved {
 							return Ok(false);
 						}
-						let outcome = run_item_goal_judge(
-							f,
-							scope,
-							&candidate,
-							&leased.goal,
-							&leased.snapshot,
-							nonblocking_lock,
-							provider,
-						)
-						.await;
+						// The evidence names its generation, and the reservation
+						// has just opened a new one.
+						let (outcome, snapshot) =
+							match evidence::collect(f, scope, &candidate, nonblocking_lock).await {
+								Err(error) => (unavailable(error), None),
+								Ok(snapshot) => {
+									let outcome = match snapshot.refusal() {
+										Some(judgment) => Ok(Decision::Verdict(judgment)),
+										None => {
+											run_item_goal_judge(
+												f,
+												scope,
+												&candidate,
+												&leased.goal,
+												&snapshot,
+												nonblocking_lock,
+												provider,
+											)
+											.await
+										}
+									};
+									(outcome, Some(snapshot))
+								}
+							};
 						match outcome {
 							Ok(Decision::Changed) => {
 								// If `prepare_judge_call` stopped before committing a dispatch
@@ -1154,7 +1403,16 @@ async fn drive_settlement_with_provider(
 								.await;
 								Ok(false)
 							}
-							Ok(_) => Ok(true),
+							Ok(decision) => {
+								hand_off_undispatched(
+									f,
+									scope,
+									&candidate,
+									&decision,
+									snapshot.as_ref(),
+								)
+								.await
+							}
 							Err(error) => {
 								let handed_off = f
 									.store
@@ -1225,49 +1483,6 @@ async fn drive_settlement_with_provider(
 	deferred.map_or(Ok(()), Err)
 }
 
-async fn judge_item(
-	f: &Federation,
-	scope: &TenancyScope,
-	candidate: &JudgeCandidate,
-	nonblocking_lock: bool,
-) -> Result<(Decision, Option<evidence::Snapshot>)> {
-	match evidence::collect(f, scope, candidate, nonblocking_lock).await {
-		Err(err) => unavailable(err).map(|d| (d, None)),
-		Ok(snapshot) => {
-			let decision = if let Some(receipt) = &candidate.receipt {
-				receipt.replay(&snapshot.fingerprint)
-			} else if let Some(judgment) = snapshot.refusal() {
-				Ok(Decision::Verdict(judgment))
-			} else if let Some(goal) = &candidate.goal {
-				run_item_goal_judge(
-					f,
-					scope,
-					candidate,
-					goal,
-					&snapshot,
-					nonblocking_lock,
-					&|prepared| {
-						crate::bootstrap::admitted_model_provider(
-							&f.store,
-							prepared.config.clone(),
-							Some(prepared.run_id),
-							prepared.tenant.clone(),
-							None,
-						)
-					},
-				)
-				.await
-			} else {
-				Ok(Decision::Verdict(Judgment {
-					verdict: Verdict::Met,
-					reason: "No written criteria. All declared checks passed.".into(),
-				}))
-			};
-			decision.map(|d| (d, Some(snapshot)))
-		}
-	}
-}
-
 fn is_transient(error: &Error) -> bool {
 	error.is_transient_database()
 }
@@ -1288,6 +1503,7 @@ fn defer_error(deferred: &mut Option<Error>, error: Error) {
 
 /// The caller owns retries. A genuine provider failure becomes one durable
 /// failure on this item, leaving the rest of the pass available to siblings.
+#[cfg(test)]
 async fn settle_candidate(
 	f: &Federation,
 	scope: &TenancyScope,
@@ -1769,6 +1985,7 @@ async fn mirror_dispatch_authorized(
 	}
 }
 
+#[cfg(test)]
 async fn advance_under_lock(
 	f: &Federation,
 	scope: &TenancyScope,
@@ -2338,27 +2555,13 @@ async fn next_judge_candidate_at(
 								),
 								Escalation::Intervention(_)
 							) {
-							record_intervention_escalation("outcome_unknown_after_crash");
-							tracing::warn!(
-								card = %candidate.root,
-								queue = %candidate.queue_name,
-								item = %candidate.item_id,
-								generation = candidate.exec.judge_generation,
-								"expired judge attempt was dispatched with unknown outcome; refusing re-dispatch"
-							);
+							retain_unknown_outcome(&mut **tx, &candidate).await?;
 						}
 						continue;
 					}
 					None if journal_dispatched => {
 						if deadline <= now {
-							record_intervention_escalation("outcome_unknown_after_crash");
-							tracing::warn!(
-								card = %candidate.root,
-								queue = %candidate.queue_name,
-								item = %candidate.item_id,
-								generation = candidate.exec.judge_generation,
-								"expired judge attempt is marked dispatched in journal; refusing re-dispatch"
-							);
+							retain_unknown_outcome(&mut **tx, &candidate).await?;
 						}
 						continue;
 					}
@@ -2481,10 +2684,22 @@ async fn run_item_goal_judge(
 		.await
 		{
 			Ok(Some(prepared)) => prepared,
+			// The first reply was malformed and its retry was never sent.
+			// The generation is spent, but its outcome is known.
+			Ok(None) | Err(_) if index > 0 => {
+				record_unsent(f, scope, candidate, snapshot, INVALID_JUDGMENT.into()).await?;
+				return Err(Error::Invalid(INVALID_JUDGMENT.into()));
+			}
 			Ok(None) => return Ok(Some(Decision::Changed)),
 			Err(err) => return unavailable(err).map(Some),
 		};
-		let provider = provider(&prepared)?;
+		let provider = match provider(&prepared) {
+			Ok(provider) => provider,
+			Err(error) => {
+				record_unsent(f, scope, candidate, snapshot, error.to_string()).await?;
+				return Err(error);
+			}
+		};
 		let mut observation = cache::Observation::new(
 			&f.store,
 			&prepared.scope,
@@ -2562,25 +2777,7 @@ async fn run_item_goal_judge(
 							return Ok(());
 						}
 						if let Some(outcome) = RecordedOutcome::from_response(&response, index) {
-							let receipt = JudgeReceipt {
-								fingerprint: snapshot.fingerprint.clone(),
-								outcome: outcome.clone(),
-							};
-							SubnodeOperationReceipt::save(
-								tx,
-								&prepared.tenant,
-								candidate.creator_run_id,
-								&candidate.receipt_key(),
-								&candidate.receipt_identity(),
-								serde_json::to_value(receipt)?,
-							)
-							.await?;
-							let (payload, intent) = JudgeRequestPayload::from_recorded_outcome(
-								&outcome,
-								Some(snapshot),
-							);
-							enqueue_judge_request_in_tx(tx, candidate, &payload, true, intent)
-								.await?;
+							record_outcome_in_tx(tx, candidate, snapshot, &outcome).await?;
 						}
 						if model_calls::finish_auxiliary(tx, &prepared.receipt, &response).await? {
 							budgets::record_spend(
@@ -2870,6 +3067,7 @@ fn reopen_on_not_yet(
 	outcome
 }
 
+#[cfg(test)]
 async fn record_judge_failure(
 	f: &Federation,
 	scope: &TenancyScope,
@@ -2912,6 +3110,7 @@ async fn record_judge_failure(
 	result
 }
 
+#[cfg(test)]
 async fn record_judge_failure_once(
 	f: &Federation,
 	scope: &TenancyScope,
@@ -2945,8 +3144,16 @@ async fn record_judge_failure_once(
 			else {
 				return Ok(());
 			};
-			record_judge_failure_in_tx(f, &mut access, &mut state, root_thread_id, candidate, error)
-				.await
+			record_judge_failure_in_tx(
+				f,
+				&mut access,
+				&mut state,
+				root_thread_id,
+				candidate,
+				error,
+				false,
+			)
+			.await
 		})
 		.await;
 
@@ -2963,9 +3170,10 @@ async fn record_judge_failure_in_tx(
 	root_thread_id: Uuid,
 	candidate: &JudgeCandidate,
 	error: &str,
+	is_paid: bool,
 ) -> Result<()> {
-	if state.runtime.stopped.is_some() || !matches_snapshot(state, candidate) {
-		return Ok(());
+	if !matches_snapshot(state, candidate) {
+		return candidate.discard(access, state, is_paid).await;
 	}
 	let item_task = goals::task(&mut **access.tx, candidate.item_task_id, false).await?;
 	if item_task.status.is_terminal() {
@@ -2973,7 +3181,7 @@ async fn record_judge_failure_in_tx(
 	}
 	if candidate.exec.judge_until.is_some() {
 		candidate
-			.lease(access.tx.native_mut(), state, JudgeAction::Release)
+			.settle_lease(access.tx.native_mut(), state, JudgeAction::Release, is_paid)
 			.await?;
 	}
 	if let Some(queue_rt) = state.runtime.queues.get_mut(&candidate.queue_name) {
@@ -3054,6 +3262,7 @@ impl<'a> AppliedDecision<'a> {
 	}
 }
 
+#[cfg(test)]
 async fn apply_judgment(
 	f: &Federation,
 	scope: &TenancyScope,
@@ -3092,6 +3301,7 @@ async fn apply_judgment(
 	result
 }
 
+#[cfg(test)]
 async fn apply_judgment_once(
 	f: &Federation,
 	scope: &TenancyScope,
@@ -3144,6 +3354,7 @@ async fn apply_judgment_once(
 				AppliedDecision::from_decision(decision),
 				snapshot,
 				manifests,
+				false,
 			)
 			.await?;
 			Ok(())
@@ -3167,12 +3378,11 @@ async fn apply_judgment_in_tx(
 	decision: AppliedDecision<'_>,
 	snapshot: Option<&evidence::Snapshot>,
 	manifests: Option<Result<storage::LivePodManifests>>,
+	is_paid: bool,
 ) -> Result<ApplyOutcome> {
 	let root_thread_id = candidate.root;
-	if state.runtime.stopped.is_some() {
-		return Ok(ApplyOutcome::Applied);
-	}
 	if !matches_snapshot(state, candidate) {
+		candidate.discard(access, state, is_paid).await?;
 		return Ok(ApplyOutcome::Applied);
 	}
 	let item_task = goals::task(&mut **access.tx, candidate.item_task_id, false).await?;
@@ -3236,7 +3446,7 @@ async fn apply_judgment_in_tx(
 	};
 	if let Some(action) = action {
 		candidate
-			.lease(access.tx.native_mut(), state, action)
+			.settle_lease(access.tx.native_mut(), state, action, is_paid)
 			.await?;
 	}
 	let park = matches!(decision, AppliedDecision::Hold(_));
@@ -3252,8 +3462,8 @@ async fn apply_judgment_in_tx(
 					held: park,
 				},
 				format!(
-					"wq-judgment-hold:{}:{}:{park}",
-					candidate.item_task_id, candidate.exec.judge_generation
+					"wq-judgment-hold:{}:{}:r{}:{park}",
+					candidate.item_task_id, candidate.exec.judge_generation, candidate.judge_round
 				),
 			)
 			.await?;
@@ -3326,8 +3536,10 @@ async fn apply_judgment_in_tx(
 							candidate.queue_name, candidate.item_id
 						),
 						format!(
-							"wq-hold:{}:{}",
-							candidate.item_task_id, candidate.exec.judge_generation
+							"wq-hold:{}:{}:r{}",
+							candidate.item_task_id,
+							candidate.exec.judge_generation,
+							candidate.judge_round
 						),
 						state.cause(),
 					)
@@ -3626,14 +3838,18 @@ async fn apply_judgment_in_tx(
 /// transaction (ADR 0219), validates every existing `matches_snapshot()` and
 /// `apply_judgment_once()` precondition inside a savepoint, then locks and
 /// re-verifies `card_judge_requests` (`SKIP LOCKED`) before committing.
+///
+/// `deferred` names requests that wait for a queue slot this turn. A later
+/// request, whose item may free that slot, is applied ahead of them.
 pub(crate) async fn apply_next_card_judge_request(
 	f: &Federation,
 	scope: &TenancyScope,
 	card: Uuid,
+	deferred: &BTreeSet<Uuid>,
 ) -> Result<JudgeStepOutcome> {
 	let discovered = {
 		let mut tx = f.store.pool.begin(scope).await?;
-		let next = discover_oldest_judge_request(&mut *tx, card).await?;
+		let next = discover_oldest_judge_request(&mut *tx, card, deferred).await?;
 		tx.commit().await?;
 		next
 	};
@@ -3685,7 +3901,7 @@ pub(crate) async fn apply_next_card_judge_request(
 				return Ok(JudgeStepOutcome::Idle);
 			};
 			let Some(current_oldest) =
-				discover_oldest_judge_request(&mut **access.tx, card).await?
+				discover_oldest_judge_request(&mut **access.tx, card, deferred).await?
 			else {
 				return Ok(JudgeStepOutcome::Idle);
 			};
@@ -3695,8 +3911,16 @@ pub(crate) async fn apply_next_card_judge_request(
 			access.tx.native_mut().savepoint("card_judge_apply").await?;
 			let applied = match &payload.outcome {
 				JudgeRequestOutcome::Failure { error } => {
-					record_judge_failure_in_tx(f, &mut access, &mut state, card, &candidate, error)
-						.await?;
+					record_judge_failure_in_tx(
+						f,
+						&mut access,
+						&mut state,
+						card,
+						&candidate,
+						error,
+						is_paid,
+					)
+					.await?;
 					ApplyOutcome::Applied
 				}
 				JudgeRequestOutcome::Verdict { judgment } => {
@@ -3710,6 +3934,7 @@ pub(crate) async fn apply_next_card_judge_request(
 						AppliedDecision::Verdict(judgment),
 						snapshot.as_ref(),
 						manifests,
+						is_paid,
 					)
 					.await?
 				}
@@ -3724,6 +3949,7 @@ pub(crate) async fn apply_next_card_judge_request(
 						AppliedDecision::Hold(reason.as_str()),
 						snapshot.as_ref(),
 						None,
+						is_paid,
 					)
 					.await?
 				}
@@ -3738,6 +3964,7 @@ pub(crate) async fn apply_next_card_judge_request(
 						AppliedDecision::Changed,
 						snapshot.as_ref(),
 						None,
+						is_paid,
 					)
 					.await?
 				}
@@ -3793,15 +4020,29 @@ pub(crate) async fn apply_next_card_judge_request(
 	}
 }
 
-/// Durably route a paid `card_judge_requests` row that reached
-/// `GIVE_UP_AFTER` to explicit Intervention without deleting the row or
-/// re-dispatching the paid call (ADR 0233 §1 & §3).
+/// What became of the Intervention for a failed paid judge request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InterventionRoute {
+	/// Another writer routed it, or the request is gone.
+	Gone,
+	/// The Conductor's input ledger holds the notice.
+	Delivered,
+	/// The item ended, so nobody has to act any more.
+	Obsolete,
+	/// The Conductor is ending. The Card Writer keeps the obligation for its
+	/// successor (ADR 0227 §5).
+	Unreceived,
+}
+
+/// Durably route a failed paid `card_judge_requests` row to explicit
+/// Intervention without deleting the row or re-dispatching the paid call
+/// (ADR 0233 §1 & §3).
 pub(crate) async fn route_paid_judge_failure_to_intervention(
 	f: &Federation,
 	scope: &TenancyScope,
 	card: Uuid,
 	request_id: Uuid,
-) -> Result<bool> {
+) -> Result<InterventionRoute> {
 	let outcome = batch::transaction!(&f.store.pool, scope, async |tx| {
 		crate::apps::execution::models::CardHead::lock_ordered(&mut **tx, card).await?;
 		let row = native::query(
@@ -3834,7 +4075,7 @@ pub(crate) async fn route_paid_judge_failure_to_intervention(
 		.fetch_optional(&mut **tx)
 		.await?;
 		let Some(row) = row else {
-			return Ok(false);
+			return Ok(InterventionRoute::Gone);
 		};
 		let creator_run_id: Uuid = row.try_get("creator_run_id")?;
 		let queue_name: String = row.try_get("queue_name")?;
@@ -3868,15 +4109,26 @@ pub(crate) async fn route_paid_judge_failure_to_intervention(
 			receipt = receipt_key.as_deref().unwrap_or("none"),
 			last_error = last_error.as_deref().unwrap_or("unknown"),
 		);
-		super::notify_run_caused(
-			&f.store,
-			tx,
-			conductor,
-			&message,
-			format!("wq-judge-intervention:{request_id}"),
-			cause,
-		)
-		.await?;
+		let ended = state
+			.as_ref()
+			.is_none_or(|s| s.state.stopped.is_some() || s.state.finished())
+			|| goals::task(&mut **tx, item_task_id, false)
+				.await?
+				.status
+				.is_terminal();
+		if !ended
+			&& !super::notify_run_if_open(
+				&f.store,
+				tx,
+				conductor,
+				&message,
+				format!("wq-judge-intervention:{request_id}"),
+				cause,
+			)
+			.await?
+		{
+			return Ok(InterventionRoute::Unreceived);
+		}
 		let mut lock_query = Query::select();
 		lock_query
 			.column(Alias::new("id"))
@@ -3912,10 +4164,14 @@ pub(crate) async fn route_paid_judge_failure_to_intervention(
 			},
 		)
 		.await?;
-		Ok(true)
+		Ok(if ended {
+			InterventionRoute::Obsolete
+		} else {
+			InterventionRoute::Delivered
+		})
 	})
 	.await?;
-	if outcome {
+	if outcome == InterventionRoute::Delivered {
 		record_intervention_escalation("give_up_paid");
 		tracing::warn!(
 			card = %card,

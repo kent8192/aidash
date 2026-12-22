@@ -395,10 +395,18 @@ impl State {
 				if row.attempts != *attempt
 					|| row.child_task_id != Some(*task)
 					|| record.item_task != *task
-					|| !matches!(
-						exec.phase,
-						execution::ItemPhase::ReadyToJudge | execution::ItemPhase::JudgmentHold
-					) {
+				{
+					return Err(Refusal::StaleHolder);
+				}
+				// A lease can always end, even after its item left the judgeable
+				// phases, or it would block the item when it comes back.
+				let judgeable = matches!(
+					exec.phase,
+					execution::ItemPhase::ReadyToJudge | execution::ItemPhase::JudgmentHold
+				);
+				if !judgeable
+					&& !matches!(action, JudgeAction::Release | JudgeAction::HandoffCommitted)
+				{
 					return Err(Refusal::StaleHolder);
 				}
 				match action {
@@ -452,7 +460,16 @@ impl State {
 							return Err(Refusal::StaleHolder);
 						}
 						exec.judge_until = None;
-						record.judge_dispatch_state = None;
+						// A handed-off judgment keeps its generation for good
+						// (ADR 0233 §3). The item's next judgment needs another.
+						if record.judge_dispatch_state.take()
+							== Some(JudgeDispatchState::HandoffCommitted)
+						{
+							exec.judge_generation = exec
+								.judge_generation
+								.checked_add(1)
+								.ok_or(Refusal::StaleHolder)?;
+						}
 						if *action == JudgeAction::NotYet {
 							exec.judge_not_yet_attempts = exec
 								.judge_not_yet_attempts

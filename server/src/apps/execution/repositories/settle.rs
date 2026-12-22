@@ -45,9 +45,8 @@ pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(5);
 
 /// Logical queue kinds owned by the Card Writer (ADR 0222, ADR 0227, ADR 0233).
 ///
-/// `Intervention` reserves the fourth rotation slot for ADR 0227's
-/// `card_intervention_requests` table; no SQL is issued for it until that
-/// migration lands.
+/// `Intervention` delivers the notices of failed paid judge requests. ADR
+/// 0227's `card_intervention_requests` joins this slot with its own migration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum QueueKind {
 	Settle,
@@ -204,7 +203,10 @@ struct TurnScheduler {
 }
 
 impl TurnScheduler {
-	fn new(start_kind: usize, started: Instant, judge_enabled: bool) -> Self {
+	/// `federated` turns also drain the kinds that need a [`Federation`].
+	///
+	/// [`Federation`]: crate::federation::Federation
+	fn new(start_kind: usize, started: Instant, federated: bool) -> Self {
 		Self {
 			cursor: start_kind % QueueKind::ALL.len(),
 			started,
@@ -216,9 +218,8 @@ impl TurnScheduler {
 			kinds: [
 				KindBudget::new(true),
 				KindBudget::new(true),
-				// ADR 0227 table `card_intervention_requests` lands separately.
-				KindBudget::new(false),
-				KindBudget::new(judge_enabled),
+				KindBudget::new(federated),
+				KindBudget::new(federated),
 			],
 		}
 	}
@@ -276,6 +277,16 @@ impl TurnScheduler {
 		slot.successes += 1;
 		slot.backoff = FIRST_BACKOFF;
 		slot.next_attempt_at = None;
+	}
+
+	/// Counts a try that only set one request aside; the next may run at once.
+	fn record_deferral(&mut self, kind: QueueKind) {
+		self.kinds[kind.index()].attempts += 1;
+	}
+
+	/// Looks at a kind again after another kind gave it new work.
+	fn wake(&mut self, kind: QueueKind) {
+		self.kinds[kind.index()].idle = false;
 	}
 
 	fn record_failure(&mut self, kind: QueueKind, now: Instant, wait: Duration) {
@@ -545,19 +556,35 @@ pub(crate) fn retryable(error: &Error) -> bool {
 /// kind across turns and bounding attempts and successes per kind (ADR 0222,
 /// ADR 0233 §3). Returns the Threads whose Tasks ended, for the caller to
 /// dispatch their next work.
+#[cfg(test)]
 pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Vec<Uuid> {
-	run_turn(store, None, scope, card).await
+	run_turn(store, None, scope, card, Backoff::Wait).await
 }
 
-/// Full Card Writer turn across all currently active queues (`settle_requests`,
-/// `card_effects`, and `card_judge_requests`, keeping the fourth slot ready
-/// for ADR 0227's `card_intervention_requests`).
+/// Full Card Writer turn across all four queue kinds.
 pub(crate) async fn drain_all(
 	federation: &crate::federation::Federation,
 	scope: &TenancyScope,
 	card: Uuid,
 ) -> Vec<Uuid> {
-	run_turn(&federation.store, Some(federation), scope, card).await
+	run_turn(
+		&federation.store,
+		Some(federation),
+		scope,
+		card,
+		Backoff::Wait,
+	)
+	.await
+}
+
+/// What a turn does once only backed-off kinds are left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backoff {
+	/// Wait for them, within the turn's time.
+	Wait,
+	/// End the turn. The sweep comes back to the Card, and until then other
+	/// Cards do not wait behind it.
+	Yield,
 }
 
 async fn run_turn(
@@ -565,14 +592,19 @@ async fn run_turn(
 	federation: Option<&crate::federation::Federation>,
 	scope: &TenancyScope,
 	card: Uuid,
+	backoff: Backoff,
 ) -> Vec<Uuid> {
 	let started = Instant::now();
 	let mut scheduler = TurnScheduler::new(take_start_kind(), started, federation.is_some());
 	let mut threads = Vec::new();
+	// Requests set aside for this turn, so that those behind them proceed.
+	let mut awaiting_slot = BTreeSet::new();
+	let mut undeliverable = BTreeSet::new();
 	loop {
 		let now = Instant::now();
 		let kind = match scheduler.pick_next(now) {
 			NextAction::Run(kind) => kind,
+			NextAction::SleepUntil(_) if backoff == Backoff::Yield => break,
 			NextAction::SleepUntil(at) => {
 				tokio::time::sleep(at.saturating_duration_since(now)).await;
 				continue;
@@ -665,8 +697,55 @@ async fn run_turn(
 				}
 			}
 			QueueKind::Intervention => {
-				// Reserved slot for ADR 0227 (`card_intervention_requests`).
-				scheduler.record_idle(kind);
+				let Some(fed) = federation else {
+					scheduler.record_idle(kind);
+					continue;
+				};
+				use crate::authorization::execution::conductor::work_queues::judge::{
+					InterventionRoute, route_paid_judge_failure_to_intervention,
+				};
+				let request =
+					match next_judge_intervention(store, scope, card, &undeliverable).await {
+						Ok(Some(request)) => request,
+						Ok(None) => {
+							scheduler.record_idle(kind);
+							if undeliverable.is_empty() {
+								clear_slow_waiting(card, kind);
+							}
+							continue;
+						}
+						Err(error) => {
+							tracing::warn!(%card, %error, "finding an undelivered Intervention failed");
+							let wait = jittered(scheduler.backoff_for(kind));
+							scheduler.record_failure(kind, Instant::now(), wait);
+							continue;
+						}
+					};
+				let routed =
+					route_paid_judge_failure_to_intervention(fed, scope, card, request).await;
+				let error = match routed {
+					Ok(InterventionRoute::Unreceived) => None,
+					Ok(_) => {
+						scheduler.record_success(kind);
+						continue;
+					}
+					Err(error) => Some(error),
+				};
+				// One undeliverable notice must not hold back the others.
+				undeliverable.insert(request);
+				scheduler.record_deferral(kind);
+				if let Some(error) = &error {
+					tracing::warn!(%card, %request, %error, "delivering an Intervention failed");
+				}
+				if let Some(elapsed) = record_slow_waiting(card, kind, Instant::now()) {
+					tracing::warn!(
+						%card,
+						%request,
+						queue = kind.as_str(),
+						waited_seconds = elapsed.as_secs(),
+						"an Intervention has waited over a minute for a Conductor"
+					);
+				}
 			}
 			QueueKind::Judge => {
 				let Some(fed) = federation else {
@@ -675,23 +754,29 @@ async fn run_turn(
 				};
 				use crate::authorization::execution::conductor::work_queues::judge::{
 					JudgeStepOutcome, apply_next_card_judge_request,
-					route_paid_judge_failure_to_intervention,
 				};
-				match apply_next_card_judge_request(fed, scope, card).await {
+				match apply_next_card_judge_request(fed, scope, card, &awaiting_slot).await {
 					Ok(JudgeStepOutcome::Idle) => {
 						scheduler.record_idle(kind);
-						clear_slow_waiting(card, kind);
+						if awaiting_slot.is_empty() {
+							clear_slow_waiting(card, kind);
+						}
 					}
 					Ok(JudgeStepOutcome::Applied { thread }) => {
 						if let Some(thread) = thread {
 							threads.push(thread);
 						}
 						scheduler.record_success(kind);
-						clear_slow_waiting(card, kind);
+						if awaiting_slot.is_empty() {
+							clear_slow_waiting(card, kind);
+						}
+						// The applied judgment may have freed a queue slot.
+						awaiting_slot.clear();
 					}
-					Ok(JudgeStepOutcome::Deferred { .. }) => {
-						let defer_now = Instant::now();
-						if let Some(elapsed) = record_slow_waiting(card, kind, defer_now) {
+					Ok(JudgeStepOutcome::Deferred { request_id }) => {
+						awaiting_slot.insert(request_id);
+						scheduler.record_deferral(kind);
+						if let Some(elapsed) = record_slow_waiting(card, kind, Instant::now()) {
 							tracing::warn!(
 								%card,
 								queue = kind.as_str(),
@@ -699,8 +784,6 @@ async fn run_turn(
 								"a judge request has waited over a minute"
 							);
 						}
-						let wait = jittered(scheduler.backoff_for(kind));
-						scheduler.record_failure(kind, defer_now, wait);
 					}
 					Ok(JudgeStepOutcome::Failed {
 						request_id,
@@ -709,20 +792,7 @@ async fn run_turn(
 					}) => {
 						let transient = retryable(&error);
 						match judge_failed(store, scope, request_id, &error, transient).await {
-							Ok(true) if !transient && is_paid => {
-								if let Err(route_err) = route_paid_judge_failure_to_intervention(
-									fed, scope, card, request_id,
-								)
-								.await
-								{
-									tracing::warn!(
-										%card,
-										%request_id,
-										error = %route_err,
-										"routing failed paid judge request to intervention failed"
-									);
-								}
-							}
+							Ok(true) if is_paid => scheduler.wake(QueueKind::Intervention),
 							Ok(_) => {}
 							Err(record) => {
 								tracing::warn!(
@@ -768,6 +838,36 @@ async fn run_turn(
 		}
 	}
 	threads
+}
+
+/// The oldest failed paid judge request of `card` whose Intervention no
+/// Conductor has received, other than those in `skipped`.
+async fn next_judge_intervention(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	skipped: &BTreeSet<Uuid>,
+) -> Result<Option<Uuid>> {
+	let mut query = Query::select();
+	query
+		.column(Alias::new("id"))
+		.from(Alias::new("card_judge_requests"))
+		.and_where(Expr::col("card_id").eq(Expr::value(card)))
+		.and_where(Expr::col("is_paid").eq(Expr::value(true)))
+		.and_where(Expr::col("failed_at").is_not_null())
+		.and_where(Expr::col("intervention_routed_at").is_null())
+		.order_by(Alias::new("failed_at"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc)
+		.limit(1);
+	if !skipped.is_empty() {
+		query.and_where(Expr::col("id").is_not_in(skipped.iter().map(|id| Expr::value(*id))));
+	}
+	let mut tx = store.pool.begin(scope).await?;
+	let next = native::query_scalar(&query.to_string(PostgresQueryBuilder))
+		.scalar_optional(&mut *tx)
+		.await?;
+	tx.commit().await?;
+	Ok(next)
 }
 
 /// Counts a failed try of a `card_judge_requests` row without ever deleting
@@ -1394,8 +1494,9 @@ fn paginate_waiting_cards(
 	(page, next_cursor)
 }
 
-/// Cards with requests, stop effects, or pending judge handoffs waiting,
-/// across Tenants, for the sweep.
+/// Cards with requests, stop effects, pending judge handoffs or undelivered
+/// Interventions waiting, across Tenants.
+#[cfg(test)]
 pub(crate) async fn waiting(store: &Store) -> Result<Vec<(String, Uuid)>> {
 	Ok(waiting_after(store, None, WAITING_PAGE_LIMIT).await?.0)
 }
@@ -1409,21 +1510,29 @@ async fn waiting_after(
 	let mut tx = store.pool.begin(&scope).await?;
 	let mut cards = BTreeSet::new();
 	let mut any_truncated = false;
-	for (table, filter_unapplied) in [
-		("settle_requests", false),
-		("card_effects", false),
-		("card_judge_requests", true),
+	for (table, kind) in [
+		("settle_requests", QueueKind::Settle),
+		("card_effects", QueueKind::Effect),
+		("card_judge_requests", QueueKind::Intervention),
+		("card_judge_requests", QueueKind::Judge),
 	] {
 		let mut query = Query::select();
 		query
 			.distinct()
 			.columns([Alias::new("tenant"), Alias::new("card_id")])
 			.from(Alias::new(table))
-			.and_where(Expr::col("failed_at").is_null())
 			.order_by(Alias::new("tenant"), Order::Asc)
 			.order_by(Alias::new("card_id"), Order::Asc)
 			.limit(limit.saturating_add(1));
-		if filter_unapplied {
+		if kind == QueueKind::Intervention {
+			query
+				.and_where(Expr::col("is_paid").eq(Expr::value(true)))
+				.and_where(Expr::col("failed_at").is_not_null())
+				.and_where(Expr::col("intervention_routed_at").is_null());
+		} else {
+			query.and_where(Expr::col("failed_at").is_null());
+		}
+		if kind == QueueKind::Judge {
 			query.and_where(Expr::col("applied_at").is_null());
 		}
 		if let Some(after) = cursor {
@@ -1453,47 +1562,11 @@ async fn waiting_after(
 	Ok((page, next_cursor))
 }
 
-/// Paid `card_judge_requests` rows that reached `GIVE_UP_AFTER` without yet
-/// routing to explicit Intervention (recovers crashes between `failed_at` and
-/// `intervention_routed_at`).
-async fn pending_judge_interventions(store: &Store) -> Result<Vec<(String, Uuid, Uuid)>> {
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::SettleSweep);
-	let mut tx = store.pool.begin(&scope).await?;
-	let rows = native::query(
-		&Query::select()
-			.columns([
-				Alias::new("tenant"),
-				Alias::new("card_id"),
-				Alias::new("id"),
-			])
-			.from(Alias::new("card_judge_requests"))
-			.and_where(Expr::col("is_paid").eq(Expr::value(true)))
-			.and_where(Expr::col("failed_at").is_not_null())
-			.and_where(Expr::col("intervention_routed_at").is_null())
-			.order_by(Alias::new("failed_at"), Order::Asc)
-			.order_by(Alias::new("id"), Order::Asc)
-			.limit(WAITING_PAGE_LIMIT)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut *tx)
-	.await?;
-	tx.commit().await?;
-	rows.into_iter()
-		.map(|row| {
-			Ok((
-				row.try_get("tenant")?,
-				row.try_get("card_id")?,
-				row.try_get("id")?,
-			))
-		})
-		.collect()
-}
-
 /// Runs the Card Writer for `card` now, off the worker's request, and
 /// dispatches the next work of the Threads whose Tasks it ended.
 pub(crate) fn start(federation: crate::federation::Federation, scope: TenancyScope, card: Uuid) {
 	tokio::spawn(async move {
-		settle_and_dispatch(&federation, &scope, card).await;
+		settle_and_dispatch(&federation, &scope, card, Backoff::Wait).await;
 	});
 }
 
@@ -1501,8 +1574,9 @@ async fn settle_and_dispatch(
 	federation: &crate::federation::Federation,
 	scope: &TenancyScope,
 	card: Uuid,
+	backoff: Backoff,
 ) {
-	let mut threads = drain_all(federation, scope, card).await;
+	let mut threads = run_turn(&federation.store, Some(federation), scope, card, backoff).await;
 	threads.sort_unstable();
 	threads.dedup();
 	for thread in threads {
@@ -1518,8 +1592,8 @@ async fn settle_and_dispatch(
 }
 
 /// Settles requests no one is handling: those a restart left behind, or
-/// whose writer gave up its turn, cycling fairly across Cards and routing
-/// any permanently failed paid judge handoffs to explicit Intervention.
+/// whose writer gave up its turn, cycling fairly across Cards. A Card whose
+/// requests keep failing gets its next try on a later sweep.
 pub(crate) async fn sweep(
 	federation: crate::federation::Federation,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
@@ -1541,7 +1615,9 @@ pub(crate) async fn sweep(
 					.card_cursor = next_cursor;
 				for (tenant, card) in cards {
 					match TenancyScope::tenant(&tenant) {
-						Ok(scope) => settle_and_dispatch(&federation, &scope, card).await,
+						Ok(scope) => {
+							settle_and_dispatch(&federation, &scope, card, Backoff::Yield).await
+						}
 						Err(error) => {
 							tracing::warn!(%card, %error, "Settle Request has an invalid Tenant")
 						}
@@ -1549,40 +1625,6 @@ pub(crate) async fn sweep(
 				}
 			}
 			Err(error) => tracing::warn!(%error, "listing Settle Requests failed"),
-		}
-		match pending_judge_interventions(&federation.store).await {
-			Ok(interventions) => {
-				for (tenant, card, request_id) in interventions {
-					match TenancyScope::tenant(&tenant) {
-						Ok(scope) => {
-							if let Err(error) = crate::authorization::execution::conductor::work_queues::judge::route_paid_judge_failure_to_intervention(
-								&federation,
-								&scope,
-								card,
-								request_id,
-							)
-							.await
-							{
-								tracing::warn!(
-									%card,
-									%request_id,
-									%error,
-									"failed to route pending paid judge intervention"
-								);
-							}
-						}
-						Err(error) => {
-							tracing::warn!(
-								%card,
-								%request_id,
-								%error,
-								"failed paid judge request has an invalid Tenant"
-							);
-						}
-					}
-				}
-			}
-			Err(error) => tracing::warn!(%error, "listing pending judge interventions failed"),
 		}
 		tokio::select! { _ = stopping.changed() => {}, _ = tokio::time::sleep(SWEEP_EVERY) => {} }
 	}
@@ -1596,6 +1638,7 @@ mod tests {
 	fn scheduler_bounds_attempts_and_successes_per_kind_and_advances_past_backoff() {
 		let start = Instant::now();
 		let mut scheduler = TurnScheduler::new(QueueKind::Settle.index(), start, true);
+		scheduler.record_idle(QueueKind::Intervention);
 
 		// Settle fails and enters backoff; Effect and Judge keep advancing immediately.
 		assert_eq!(
@@ -1670,6 +1713,10 @@ mod tests {
 		);
 		assert_eq!(
 			turn_from_effect.pick_next(start),
+			NextAction::Run(QueueKind::Intervention)
+		);
+		assert_eq!(
+			turn_from_effect.pick_next(start),
 			NextAction::Run(QueueKind::Judge)
 		);
 		assert_eq!(
@@ -1677,12 +1724,34 @@ mod tests {
 			NextAction::Run(QueueKind::Settle)
 		);
 
-		// Intervention slot is reserved in the rotation and disabled until ADR 0227 lands.
-		let mut turn_from_intervention =
-			TurnScheduler::new(QueueKind::Intervention.index(), start, true);
+		// Without a Federation only the two kinds that need none take turns.
+		let mut store_only = TurnScheduler::new(QueueKind::Intervention.index(), start, false);
 		assert_eq!(
-			turn_from_intervention.pick_next(start),
-			NextAction::Run(QueueKind::Judge)
+			store_only.pick_next(start),
+			NextAction::Run(QueueKind::Settle)
+		);
+	}
+
+	#[test]
+	fn deferrals_count_as_tries_and_new_work_wakes_an_idle_kind() {
+		let start = Instant::now();
+		let mut scheduler = TurnScheduler::new(QueueKind::Judge.index(), start, true);
+		scheduler.record_idle(QueueKind::Settle);
+		scheduler.record_idle(QueueKind::Effect);
+		scheduler.record_idle(QueueKind::Intervention);
+		// Setting requests aside needs no backoff, but the turn stays bounded.
+		for _ in 0..PER_KIND_ATTEMPT_CAP {
+			assert_eq!(
+				scheduler.pick_next(start),
+				NextAction::Run(QueueKind::Judge)
+			);
+			scheduler.record_deferral(QueueKind::Judge);
+		}
+		assert_eq!(scheduler.pick_next(start), NextAction::Done);
+		scheduler.wake(QueueKind::Intervention);
+		assert_eq!(
+			scheduler.pick_next(start),
+			NextAction::Run(QueueKind::Intervention)
 		);
 	}
 

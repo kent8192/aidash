@@ -6971,9 +6971,24 @@ async fn notify_run_caused(
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
+	notify_run_if_open(store, tx, run_id, content, key, cause)
+		.await
+		.map(|_| ())
+}
+
+/// [`notify_run_caused`], reporting whether the Run's input ledger holds the
+/// notice. A Run that is ending receives nothing and answers `false`.
+async fn notify_run_if_open(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	run_id: Uuid,
+	content: &str,
+	key: String,
+	cause: Option<(i64, &str, Uuid)>,
+) -> Result<bool> {
 	let receiver = RunInput::read_run(&mut **tx, run_id).await?;
 	if crate::apps::execution::services::input_ledger::closing(&receiver) {
-		return Ok(());
+		return Ok(false);
 	}
 	let thread = notice_thread(&mut **tx, store.deployment.as_str(), &receiver).await?;
 	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
@@ -7010,7 +7025,7 @@ async fn notify_run_caused(
 		&[("message".into(), message.id)],
 	)
 	.await?;
-	Ok(())
+	Ok(true)
 }
 
 /// The Thread where a system notice for `run` must live so the Run can read

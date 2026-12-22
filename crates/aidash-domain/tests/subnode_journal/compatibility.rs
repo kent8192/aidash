@@ -670,7 +670,8 @@ fn judge_dispatch_state_blocks_natural_expiry_and_local_not_yet_skips_lease() {
 		);
 	}
 
-	// Settling via Release clears both the lease and the dispatch marker.
+	// Settling via Release clears both the lease and the dispatch marker. The
+	// handed-off generation stays spent, so the item moves to the next one.
 	events.push(accept(&mut state, lease(1, JudgeAction::Release)));
 	assert!(state.queues["q"].executions["0"].judge_until.is_none());
 	assert_eq!(
@@ -680,10 +681,28 @@ fn judge_dispatch_state_blocks_natural_expiry_and_local_not_yet_skips_lease() {
 			.judge_dispatch_state,
 		None
 	);
-	events.push(accept(&mut state, lease(2, JudgeAction::Reserve)));
 	assert_eq!(state.queues["q"].executions["0"].judge_generation, 2);
+	events.push(accept(&mut state, lease(3, JudgeAction::Reserve)));
+	assert_eq!(state.queues["q"].executions["0"].judge_generation, 3);
+
+	// A lease ends even after its item went back to work.
+	events.push(accept(
+		&mut state,
+		Change::ItemPhaseChanged {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			phase: ItemPhase::Running,
+		},
+	));
+	assert!(matches!(
+		decide(&state, command(&state, lease(3, JudgeAction::NotYet))).unwrap(),
+		Decision::Refused { .. }
+	));
+	events.push(accept(&mut state, lease(3, JudgeAction::Release)));
+	assert!(state.queues["q"].executions["0"].judge_until.is_none());
 	let replayed = fold(&events).unwrap();
-	assert_eq!(replayed.queues["q"].executions["0"].judge_generation, 2);
+	assert_eq!(replayed.queues["q"].executions["0"].judge_generation, 3);
 	assert_eq!(
 		replayed.queues["q"].executions["0"].judge_not_yet_attempts,
 		1
