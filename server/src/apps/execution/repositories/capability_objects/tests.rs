@@ -342,6 +342,7 @@ async fn transfer_release_reconciliation_retains_bound_transfers_and_defers_55p0
 		ReconciliationOutcome::DeferredForNextSweep {
 			fence: unbound_fence.clone(),
 			revocation_key: rev_key.clone(),
+			revoked: false,
 		}
 	);
 

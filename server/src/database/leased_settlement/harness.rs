@@ -14,7 +14,11 @@ use crate::{
 use aidash_application::tenancy::TenancyScope;
 use reinhardt::{
 	db::{backends::TransactionExecutor, orm::execution::convert_values},
-	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
+	query::{
+		Alias, ColumnDef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		backend::QueryBuilder as _,
+		dcl::{GrantStatement, Grantee, Privilege},
+	},
 };
 use std::time::Duration;
 use uuid::Uuid;
@@ -47,17 +51,40 @@ pub(crate) struct ProbeTable {
 impl ProbeTable {
 	pub(crate) async fn create(db: &DatabaseFixture, table: &'static str, rows: &[Uuid]) -> Self {
 		validate_identifier(table);
-		for ddl in [
-			format!(
-				"CREATE TABLE {table} (\
-				 id uuid PRIMARY KEY, \
-				 generation bigint NOT NULL DEFAULT 1, \
-				 dispatch_state text NOT NULL DEFAULT 'reserved_never_dispatched', \
-				 released boolean NOT NULL DEFAULT false\
-				 )"
-			),
-			format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO PUBLIC"),
-		] {
+		let create = Query::create_table()
+			.table(table)
+			.col(ColumnDef::new("id").uuid().primary_key(true))
+			.col(
+				ColumnDef::new("generation")
+					.big_integer()
+					.not_null(true)
+					.default(Expr::value(1_i64).into()),
+			)
+			.col(
+				ColumnDef::new("dispatch_state")
+					.text()
+					.not_null(true)
+					.default(Expr::value("reserved_never_dispatched").into()),
+			)
+			.col(
+				ColumnDef::new("released")
+					.boolean()
+					.not_null(true)
+					.default(Expr::value(false).into()),
+			)
+			.to_string(PostgresQueryBuilder);
+		let (grant, _) = PostgresQueryBuilder.build_grant(
+			&GrantStatement::new()
+				.privileges(vec![
+					Privilege::Select,
+					Privilege::Insert,
+					Privilege::Update,
+					Privilege::Delete,
+				])
+				.on_table(table)
+				.grantee(Grantee::Public),
+		);
+		for ddl in [create, grant] {
 			db.owner_connection
 				.execute(ddl.as_str(), vec![])
 				.await
@@ -176,10 +203,14 @@ impl RowLockHolder {
 		Self::hold_row(pool, scope, resource, table.name(), "id", id, mode).await
 	}
 
-	/// Spawn a task that holds the lock for `duration`, then rolls back.
-	pub(crate) fn spawn_release_after(self, duration: Duration) -> tokio::task::JoinHandle<()> {
+	/// Spawn a task that holds the lock until `refused` is signalled, then rolls
+	/// back, so the waiter is certain to have met the lock before it clears.
+	pub(crate) fn spawn_release_on(
+		self,
+		refused: std::sync::Arc<tokio::sync::Notify>,
+	) -> tokio::task::JoinHandle<()> {
 		tokio::spawn(async move {
-			tokio::time::sleep(duration).await;
+			refused.notified().await;
 			self.release().await;
 		})
 	}
@@ -192,7 +223,9 @@ impl RowLockHolder {
 }
 
 /// Acquire one row lock under `deadline`, restoring the prior `lock_timeout` on
-/// success and returning the exact positive timeout applied to this lock.
+/// success. `applied` receives the exact positive timeout of this lock before the
+/// wait starts, so a refused lock reports it too.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn lock_row_with_deadline(
 	tx: &mut dyn TransactionExecutor,
 	deadline: &SettlementDeadline,
@@ -202,9 +235,10 @@ pub(crate) async fn lock_row_with_deadline(
 	key_column: &'static str,
 	id: Uuid,
 	mode: LockMode,
-) -> Result<(Option<native::Row>, Duration)> {
+	applied: &mut Option<Duration>,
+) -> Result<Option<native::Row>> {
 	let guard = deadline.begin_lock(stage, &mut *tx).await?;
-	let applied = guard.applied();
+	*applied = Some(guard.applied());
 	let query = Query::select()
 		.column(Alias::new(key_column))
 		.from(Alias::new(table))
@@ -220,8 +254,7 @@ pub(crate) async fn lock_row_with_deadline(
 		None,
 	)
 	.await;
-	let row = guard.settle(&mut *tx, held).await?;
-	Ok((row, applied))
+	guard.settle(&mut *tx, held).await
 }
 
 /// Target descriptor for one lock step in [`acquire_two_with_deadline`].
@@ -270,7 +303,7 @@ where
 	let mut first_timeout = None;
 	let mut second_timeout = None;
 	let outcome: Result<()> = async {
-		let (_, applied_first) = lock_row_with_deadline(
+		lock_row_with_deadline(
 			&mut *tx,
 			&deadline,
 			stage,
@@ -279,11 +312,11 @@ where
 			first.key_column,
 			first.id,
 			first.mode,
+			&mut first_timeout,
 		)
 		.await?;
-		first_timeout = Some(applied_first);
 		between().await;
-		let (_, applied_second) = lock_row_with_deadline(
+		lock_row_with_deadline(
 			&mut *tx,
 			&deadline,
 			stage,
@@ -292,9 +325,9 @@ where
 			second.key_column,
 			second.id,
 			second.mode,
+			&mut second_timeout,
 		)
 		.await?;
-		second_timeout = Some(applied_second);
 		Ok(())
 	}
 	.await;

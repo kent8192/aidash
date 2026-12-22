@@ -184,12 +184,22 @@ async fn bounded<T>(
 		.unwrap_or_else(|_| Err(unanswered()))
 }
 
+/// The time left for the next database step: the pool's own limit, or less inside
+/// a settlement attempt, whose absolute deadline covers all of its steps (#2016).
+fn within(limit: Option<Duration>) -> Option<Duration> {
+	let settlement = super::leased_settlement::active().map(|deadline| deadline.remaining());
+	match (limit, settlement) {
+		(Some(limit), Some(settlement)) => Some(limit.min(settlement)),
+		(limit, settlement) => limit.or(settlement),
+	}
+}
+
 fn bounded_stream<'a>(deadline: Option<Duration>, stream: RowStream<'a>) -> RowStream<'a> {
 	Box::pin(futures_util::stream::unfold(
 		Some(stream),
 		move |state| async move {
 			let mut stream = state?;
-			match bounded(deadline, async { Ok(stream.next().await) }).await {
+			match bounded(within(deadline), async { Ok(stream.next().await) }).await {
 				Ok(Some(row)) => Some((row, Some(stream))),
 				Ok(None) => None,
 				Err(error) => Some((Err(error), None)),
@@ -299,8 +309,8 @@ impl Bounded {
 	}
 
 	async fn run<T>(&self, work: impl Future<Output = DriverResult<T>>) -> DriverResult<T> {
-		let _permit = self.admit().await?;
-		bounded(self.deadline, work)
+		let _permit = bounded(within(None), self.admit()).await?;
+		bounded(within(self.deadline), work)
 			.await
 			.map_err(|error| named_acquire_error(self.name, self.size, error))
 	}
@@ -325,8 +335,8 @@ impl Bounded {
 	/// transaction of the unit is, but without the gate's lock: nothing that
 	/// commits later can show up in a snapshot that was already checked.
 	pub(super) async fn open_read_only(&self) -> DriverResult<Box<Remembering>> {
-		let permit = self.admit().await?;
-		let inner = bounded(self.deadline, self.inner.begin())
+		let permit = bounded(within(None), self.admit()).await?;
+		let inner = bounded(within(self.deadline), self.inner.begin())
 			.await
 			.map_err(|error| named_acquire_error(self.name, self.size, error))?;
 		let mut tx = BoundedTransaction {
@@ -359,8 +369,8 @@ impl Bounded {
 		&self,
 		work: impl Future<Output = DriverResult<Box<dyn TransactionExecutor>>>,
 	) -> DriverResult<Box<Remembering>> {
-		let permit = self.admit().await?;
-		let inner = bounded(self.deadline, work)
+		let permit = bounded(within(None), self.admit()).await?;
+		let inner = bounded(within(self.deadline), work)
 			.await
 			.map_err(|error| named_acquire_error(self.name, self.size, error))?;
 		let mut tx = BoundedTransaction {
@@ -610,7 +620,12 @@ impl BoundedTransaction {
 		if *gone {
 			return Err(unanswered());
 		}
-		match timed(deadline, work).await {
+		let limit = within(deadline);
+		// Nothing was sent, so the connection can still roll back in order.
+		if limit.is_some_and(|limit| limit.is_zero()) {
+			return Err(unanswered());
+		}
+		match timed(limit, work).await {
 			Ok(result) => result,
 			Err(_) => {
 				*gone = true;

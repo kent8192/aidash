@@ -476,6 +476,7 @@ async fn reconcile_unpaid_release_defers_on_55p03_and_respects_fence_and_interve
 		ReconciliationOutcome::DeferredForNextSweep {
 			fence: fence.clone(),
 			revocation_key: "rev-g1".into(),
+			revoked: true,
 		}
 	);
 
@@ -715,7 +716,8 @@ async fn postgres_staged_lock_contention_recomputes_timeout_and_recovers(
 		LockMode::NoKeyUpdate,
 	)
 	.await;
-	let releaser = holder.spawn_release_after(Duration::from_millis(40));
+	let refused = std::sync::Arc::new(tokio::sync::Notify::new());
+	let releaser = holder.spawn_release_on(refused.clone());
 	let retry_policy = SettlementPolicy {
 		retry: crate::database::retry::Bounded {
 			max_attempts: 10,
@@ -728,6 +730,7 @@ async fn postgres_staged_lock_contention_recomputes_timeout_and_recovers(
 	};
 	let attempts = AtomicU32::new(0);
 	retry_settlement("recover_probe", retry_policy, |deadline| {
+		let refused = refused.clone();
 		let pool = pool.clone();
 		let scope = scope.clone();
 		let table_name = table.name();
@@ -744,19 +747,23 @@ async fn postgres_staged_lock_contention_recomputes_timeout_and_recovers(
 				"id",
 				head_id,
 				LockMode::NoKeyUpdate,
+				&mut None,
 			)
 			.await;
 			match locked {
-				Ok((Some(_), _)) => {
+				Ok(Some(_)) => {
 					tx.commit().await?;
 					Ok(())
 				}
-				Ok((None, _)) => {
+				Ok(None) => {
 					let _ = tx.rollback().await;
 					Err(Error::NotFound("probe row".into()))
 				}
 				Err(error) => {
 					let _ = tx.rollback().await;
+					assert_55p03_transient(&error);
+					// The lock clears only once PostgreSQL has refused it.
+					refused.notify_one();
 					Err(error)
 				}
 			}
@@ -830,6 +837,7 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 					"id",
 					id,
 					LockMode::Update,
+					&mut None,
 				)
 				.await?;
 				let row = table.read_row_in(&mut *tx, id).await?;
@@ -955,4 +963,102 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 		}
 	);
 	assert!(!table.read_row(&pool, &scope, dispatched).await.released);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_attempt_that_ignores_its_deadline_still_ends_with_it(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let pool = db.pool().await;
+	let scope = TenancyScope::NoTenant;
+	let id = Uuid::now_v7();
+	let table = ProbeTable::create(&db, "leased_settlement_ambient_probe", &[id]).await;
+	let holder = RowLockHolder::hold_probe(
+		&pool,
+		&scope,
+		&table,
+		LockResource::Threads,
+		id,
+		LockMode::Update,
+	)
+	.await;
+	let policy = SettlementPolicy {
+		retry: crate::database::retry::Bounded {
+			max_attempts: 1,
+			budget: Duration::from_millis(400),
+			..DEFAULT_POLICY.retry
+		},
+		..DEFAULT_POLICY
+	};
+
+	// The write waits for a row lock implicitly and never looks at the deadline.
+	let started = std::time::Instant::now();
+	let refused = retry_settlement("ambient_probe", policy, |_| async {
+		let mut tx = pool.begin(&scope).await?;
+		table.update_row(&mut *tx, id, 2, "late", false).await?;
+		tx.commit().await
+	})
+	.await
+	.unwrap_err();
+	assert!(started.elapsed() < Duration::from_secs(5));
+	assert!(refused.is_retry_exhausted());
+	assert_55p03_transient(refused.error());
+	assert!(active().is_none());
+	holder.release().await;
+	assert_eq!(table.read_row(&pool, &scope, id).await.generation, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_revocation_leaves_the_release_only_the_rest_of_the_budget() {
+	let deadlines = std::sync::Mutex::new(Vec::new());
+	let outcome = reconcile_unpaid_release(
+		"shared_budget",
+		sample_fence(Uuid::now_v7(), 1),
+		"rev".into(),
+		AttemptState::ReservedNeverDispatched,
+		OutcomeInquirySupport::Unsupported,
+		DEFAULT_POLICY,
+		|deadline| {
+			deadlines.lock().unwrap().push(deadline.deadline());
+			async {
+				tokio::time::sleep(Duration::from_millis(120)).await;
+				Ok(RevocationDecision::RevokedNeverDispatched)
+			}
+		},
+		|_, deadline| {
+			deadlines.lock().unwrap().push(deadline.deadline());
+			async { Ok(ReleaseApplyOutcome::Released) }
+		},
+	)
+	.await
+	.unwrap();
+	assert!(matches!(outcome, ReconciliationOutcome::Released { .. }));
+	let deadlines = deadlines.into_inner().unwrap();
+	assert_eq!(deadlines[0], deadlines[1]);
+
+	// A refused revocation is retried inside the same budget, and running out of it
+	// says that dispatch authority may still stand.
+	let refusals = AtomicU32::new(0);
+	let deferred = reconcile_unpaid_release(
+		"shared_budget",
+		sample_fence(Uuid::now_v7(), 1),
+		"rev".into(),
+		AttemptState::ReservedNeverDispatched,
+		OutcomeInquirySupport::Unsupported,
+		DEFAULT_POLICY,
+		|_| {
+			refusals.fetch_add(1, Ordering::Relaxed);
+			async { Err(db_error("55P03", DatabaseErrorKind::Transaction, "busy")) }
+		},
+		|_, _| async { Ok(ReleaseApplyOutcome::Released) },
+	)
+	.await
+	.unwrap();
+	assert!(refusals.load(Ordering::Relaxed) > 1);
+	assert!(matches!(
+		deferred,
+		ReconciliationOutcome::DeferredForNextSweep { revoked: false, .. }
+	));
 }

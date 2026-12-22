@@ -126,12 +126,13 @@ where
 		// Boxed for the same reason as `until`.
 		let error = match Box::pin(attempt(deadline)).await {
 			Ok(value) => return Ok(value),
-			// A local deadline reached during retry setup must not mask
+			// A local deadline reached during an attempt must not mask
 			// the SQLSTATE returned by the previous transaction.
-			Err(error @ Error::SweepBusy(_))
-				if deadline
-					.saturating_duration_since(tokio::time::Instant::now())
-					.as_millis() == 0 =>
+			Err(error)
+				if local_deadline(&error)
+					&& deadline
+						.saturating_duration_since(tokio::time::Instant::now())
+						.as_millis() == 0 =>
 			{
 				return Err(refusal.unwrap_or(error));
 			}
@@ -163,6 +164,19 @@ where
 			refusal = Some(error);
 		}
 		ceiling = ceiling.saturating_mul(2).min(policy.cap);
+	}
+}
+
+/// Whether this process, not PostgreSQL, ended the attempt: its deadline ran out
+/// before a statement was sent or answered.
+fn local_deadline(error: &Error) -> bool {
+	match error {
+		Error::SweepBusy(_) => true,
+		Error::Framework(error) => error.database_error().is_some_and(|error| {
+			error.kind() == reinhardt::core::exception::DatabaseErrorKind::Timeout
+				&& error.code().is_none()
+		}),
+		_ => false,
 	}
 }
 

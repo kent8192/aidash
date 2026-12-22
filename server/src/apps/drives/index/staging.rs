@@ -512,48 +512,17 @@ where
 	ReleaseFn: FnMut(PreDispatchProof, SettlementDeadline) -> ReleaseFut,
 	ReleaseFut: Future<Output = Result<ReleaseApplyOutcome>>,
 {
-	let revoke_retry_exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let exhausted_flag = revoke_retry_exhausted.clone();
-	let result = leased_settlement::reconcile_unpaid_release(
+	leased_settlement::reconcile_unpaid_release(
 		"drive_index_release",
-		fence.clone(),
-		revocation_key.clone(),
+		fence,
+		revocation_key,
 		state,
 		OutcomeInquirySupport::Unsupported,
 		policy,
-		|_fence| async move {
-			match leased_settlement::retry_settlement("drive_index_revoke", policy, atomic_revoke)
-				.await
-			{
-				Ok(decision) => Ok(decision),
-				Err(SettlementError::RetryExhausted { error, .. }) => {
-					exhausted_flag.store(true, std::sync::atomic::Ordering::Release);
-					Err(error)
-				}
-				Err(other) => Err(other.into_error()),
-			}
-		},
+		atomic_revoke,
 		apply_release,
 	)
-	.await;
-	match result {
-		Ok(outcome) => Ok(outcome),
-		Err(error) if revoke_retry_exhausted.load(std::sync::atomic::Ordering::Acquire) => {
-			tracing::debug!(
-				stage = "drive_index_revoke",
-				subject = %fence.subject_id(),
-				generation = fence.generation(),
-				%revocation_key,
-				%error,
-				"deferring fenced Drive index revocation to next sweep"
-			);
-			Ok(ReconciliationOutcome::DeferredForNextSweep {
-				fence,
-				revocation_key,
-			})
-		}
-		Err(error) => Err(error),
-	}
+	.await
 }
 
 impl Claim {

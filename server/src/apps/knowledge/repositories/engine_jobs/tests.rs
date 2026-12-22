@@ -706,6 +706,7 @@ async fn reconcile_job_release_enforces_fencing_and_retains_dispatched_claims() 
 		ReconciliationOutcome::DeferredForNextSweep {
 			fence: fence.clone(),
 			revocation_key: rev_key.clone(),
+			revoked: false,
 		}
 	);
 

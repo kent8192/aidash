@@ -889,6 +889,7 @@ async fn release_failure_preserves_generation_fence_and_defers_for_next_sweep() 
 		ReconciliationOutcome::DeferredForNextSweep {
 			fence: fence.clone(),
 			revocation_key: rev_key.clone(),
+			revoked: true,
 		}
 	);
 
@@ -914,6 +915,7 @@ async fn release_failure_preserves_generation_fence_and_defers_for_next_sweep() 
 		ReconciliationOutcome::DeferredForNextSweep {
 			fence: fence.clone(),
 			revocation_key: rev_key.clone(),
+			revoked: false,
 		}
 	);
 

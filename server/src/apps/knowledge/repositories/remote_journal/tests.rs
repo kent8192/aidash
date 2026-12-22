@@ -267,6 +267,7 @@ async fn reconcile_attempt_release_never_releases_dispatched_or_uncertain_attemp
 		ReconciliationOutcome::DeferredForNextSweep {
 			fence: fence.clone(),
 			revocation_key: rev_key.clone(),
+			revoked: false,
 		}
 	);
 

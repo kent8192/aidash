@@ -63,7 +63,7 @@ pub(super) async fn reconcile_transfer_release<RevokeFn, RevokeFut, ReleaseFn, R
 	revocation_key: String,
 	state: AttemptState,
 	policy: SettlementPolicy,
-	mut atomic_revoke: RevokeFn,
+	atomic_revoke: RevokeFn,
 	apply_release: ReleaseFn,
 ) -> Result<ReconciliationOutcome>
 where
@@ -72,52 +72,17 @@ where
 	ReleaseFn: FnMut(leased_settlement::PreDispatchProof, SettlementDeadline) -> ReleaseFut,
 	ReleaseFut: std::future::Future<Output = Result<ReleaseApplyOutcome>>,
 {
-	let revoke_retry_exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let exhausted_flag = revoke_retry_exhausted.clone();
-	let result = leased_settlement::reconcile_unpaid_release(
+	leased_settlement::reconcile_unpaid_release(
 		"capability_object_release",
-		fence.clone(),
-		revocation_key.clone(),
+		fence,
+		revocation_key,
 		state,
 		OutcomeInquirySupport::Unsupported,
 		policy,
-		|_fence| async move {
-			match leased_settlement::retry_settlement(
-				"capability_object_revoke",
-				policy,
-				|deadline| atomic_revoke(deadline),
-			)
-			.await
-			{
-				Ok(decision) => Ok(decision),
-				Err(SettlementError::RetryExhausted { error, .. }) => {
-					exhausted_flag.store(true, std::sync::atomic::Ordering::Release);
-					Err(error)
-				}
-				Err(other) => Err(other.into_error()),
-			}
-		},
+		atomic_revoke,
 		apply_release,
 	)
-	.await;
-	match result {
-		Ok(outcome) => Ok(outcome),
-		Err(error) if revoke_retry_exhausted.load(std::sync::atomic::Ordering::Acquire) => {
-			tracing::debug!(
-				stage = "capability_object_revoke",
-				subject = %fence.subject_id(),
-				generation = fence.generation(),
-				%revocation_key,
-				%error,
-				"deferring fenced capability transfer revocation to next sweep"
-			);
-			Ok(ReconciliationOutcome::DeferredForNextSweep {
-				fence,
-				revocation_key,
-			})
-		}
-		Err(error) => Err(error),
-	}
+	.await
 }
 
 fn now() -> SimpleExpr {

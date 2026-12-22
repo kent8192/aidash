@@ -399,6 +399,7 @@ async fn pre_dispatch_releases_safely_while_dispatched_retains_lease() {
 		ReconciliationOutcome::DeferredForNextSweep {
 			fence: fence.clone(),
 			revocation_key: rev_key.clone(),
+			revoked: true,
 		}
 	);
 
@@ -424,6 +425,7 @@ async fn pre_dispatch_releases_safely_while_dispatched_retains_lease() {
 		ReconciliationOutcome::DeferredForNextSweep {
 			fence: fence.clone(),
 			revocation_key: rev_key.clone(),
+			revoked: false,
 		}
 	);
 
