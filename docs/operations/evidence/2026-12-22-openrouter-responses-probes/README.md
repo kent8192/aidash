@@ -23,7 +23,7 @@ In-history exposure (`additional_tools`, #1487) **failed** on this route.
 `probe.py` sends the bodies Aidash's adapters send: salted instructions first,
 append-only history, one volatile user message last, the same markers in the
 same positions. All text is synthetic. Every call set `zdr: true` and
-`require_parameters: true`. It made 1130 recorded calls for 3.11 credits, plus
+`require_parameters: true`. It made 1142 recorded calls for 3.12 credits, plus
 about 0.1 credits of unrecorded trial calls while the script was written. The
 Broker test cost about 0.7 credits more.
 
@@ -89,7 +89,9 @@ below), nor for Gemini 3.1 Flash Lite, where the repeated body read nothing.
 A streamed loop of four real tool calls and an answer, with reasoning items
 replayed at every step:
 
-- All tool calls had the right name and arguments on both APIs. No replayed
+- Every call had the right arguments, and on ten of the eleven models the right
+  name. GPT-6 Luna sometimes called one of the seven unused tools instead of
+  `read_file`: 13 of 48 calls over Chat and 3 of 48 over Responses. No replayed
   reasoning item was rejected. Cache reads grew as in the table above.
 - Every Responses stream ended with `response.completed`, which carried usage
   and cost, and its text deltas matched the final text.

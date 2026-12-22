@@ -516,7 +516,7 @@ def loop(out, model, api, words=2600, effort="medium", steps=FILES + 1):
         def correct(result, wanted=wanted):
             if wanted is None:
                 return [w for w in result["text"].replace(",", " ").split() if w in names] == names
-            return [json.loads(c[2] or "{}").get("path") for c in result["calls"]] == [wanted]
+            return [(c[1], json.loads(c[2] or "{}").get("path")) for c in result["calls"]] == [("read_file", wanted)]
 
         def replayed(_):
             return sum(len(i[2] or []) for i in items if i[0] == "calls")
