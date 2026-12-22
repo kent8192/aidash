@@ -201,7 +201,9 @@ pub fn map_context_failure(failure: ContextRecoveryFailure) -> BoundaryFailure {
 			BoundaryFailure::Budget(BudgetFailureCode::HardLimitReached)
 		}
 		ContextRecoveryFailure::ContextUnreducible
-		| ContextRecoveryFailure::OverflowRetriesExhausted => {
+		| ContextRecoveryFailure::OverflowRetriesExhausted
+		| ContextRecoveryFailure::ContextRetryExhausted
+		| ContextRecoveryFailure::SourceTooLarge => {
 			BoundaryFailure::Context(ContextFailureCode::ContextUnreducible)
 		}
 		ContextRecoveryFailure::SummaryUnavailable => {
@@ -210,7 +212,8 @@ pub fn map_context_failure(failure: ContextRecoveryFailure) -> BoundaryFailure {
 		ContextRecoveryFailure::SummaryInvalid => {
 			BoundaryFailure::Provider(ProviderFailureCode::SummaryStageRejected)
 		}
-		ContextRecoveryFailure::OutputTruncated => {
+		ContextRecoveryFailure::OutputTruncated
+		| ContextRecoveryFailure::ModelContextWindowExceeded => {
 			BoundaryFailure::Provider(ProviderFailureCode::StreamInterrupted)
 		}
 		ContextRecoveryFailure::Refused => {
