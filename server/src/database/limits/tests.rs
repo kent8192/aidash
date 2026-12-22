@@ -85,6 +85,24 @@ fn only_pool_acquire_timeout_returns_the_named_busy_refusal(
 	}
 }
 
+/// A supervised transaction acquires its connection itself. A failure there
+/// keeps SQLx's cause, so that a full pool is named, and never counts as an
+/// unconfirmed disposal: no transaction was opened.
+#[rstest]
+#[case(sqlx::Error::PoolTimedOut, crate::database::fair_share::POOL_BUSY_CODE)]
+#[case(
+	sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+	NOT_OPENED_CODE
+)]
+fn a_failed_acquisition_opened_nothing(#[case] cause: sqlx::Error, #[case] code: &str) {
+	let error = not_opened(Some("work"), 1, map_sqlx_error(cause));
+	assert_eq!(error.database_error().unwrap().code(), Some(code));
+	assert!(!crate::database::native::is_unconfirmed_disposal_framework(
+		&error
+	));
+	assert!(crate::Error::from(error).is_transient_database());
+}
+
 struct HangingTx;
 
 #[async_trait]

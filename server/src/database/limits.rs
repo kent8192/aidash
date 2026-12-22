@@ -116,6 +116,8 @@ pub(super) fn pool_backend_with_deadline(
 		size,
 		fair,
 		publication,
+		#[cfg(test)]
+		begin_pause: std::sync::Mutex::default(),
 	})
 }
 
@@ -356,7 +358,7 @@ fn bounded_stream<'a>(deadline: Option<Duration>, stream: RowStream<'a>) -> RowS
 /// closure: `async_trait` futures cannot name the closure's lifetimes.
 macro_rules! checked {
 	($self:ident, $tx:ident => $call:expr) => {
-		if super::visibility::current().is_some() {
+		if super::visibility::checks() {
 			let mut $tx = $self.start(None).await?;
 			return match $call.await {
 				Ok(value) => {
@@ -384,6 +386,10 @@ pub(super) struct Bounded {
 	size: usize,
 	fair: Option<Arc<FairShare>>,
 	publication: crate::apps::execution::models::event_records::publication::Mode,
+	/// Holds the next tracked `BEGIN` of this pool only, so that a parallel test
+	/// cannot consume it.
+	#[cfg(test)]
+	begin_pause: std::sync::Mutex<Option<TestBeginPause>>,
 }
 
 /// Name what ran out (ADR 0152, ADR 0153): a pool that could not hand out a
@@ -436,45 +442,63 @@ impl Drop for Admission {
 	}
 }
 
+/// Keep SQLx's error as the source: [`named_acquire_error`] looks for it, and a
+/// log must name the cause.
 fn map_sqlx_error(error: sqlx::Error) -> reinhardt::core::exception::Error {
-	match error {
+	let code = match &error {
+		sqlx::Error::Database(db) => db.code().map(|code| code.into_owned()),
+		_ => None,
+	};
+	let kind = match &error {
 		sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => {
-			DatabaseError::new(DatabaseErrorKind::Connection, error.to_string()).into()
+			DatabaseErrorKind::Connection
 		}
-		sqlx::Error::PoolTimedOut => {
-			DatabaseError::new(DatabaseErrorKind::Timeout, error.to_string()).into()
-		}
-		sqlx::Error::Database(db) => {
-			let code = db.code().map(|code| code.into_owned());
-			let kind = code
-				.as_deref()
-				.and_then(classify_code)
-				.unwrap_or(DatabaseErrorKind::Transaction);
-			let mut mapped = DatabaseError::new(kind, db.message().to_owned());
-			if let Some(code) = code {
-				mapped = mapped.with_code(code);
-			}
-			mapped.into()
-		}
-		other => DatabaseError::new(DatabaseErrorKind::Transaction, other.to_string()).into(),
+		sqlx::Error::PoolTimedOut => DatabaseErrorKind::Timeout,
+		_ => code
+			.as_deref()
+			.and_then(classify_code)
+			.unwrap_or(DatabaseErrorKind::Transaction),
+	};
+	let message = match &error {
+		sqlx::Error::Database(db) => db.message().to_owned(),
+		other => other.to_string(),
+	};
+	let mut mapped = DatabaseError::new(kind, message);
+	if let Some(code) = code {
+		mapped = mapped.with_code(code);
 	}
+	mapped.with_source(error).into()
+}
+
+/// No connection was handed out, so no transaction can be open.
+pub(crate) const NOT_OPENED_CODE: &str = "database_connection_not_opened";
+
+/// Name an acquisition failure. One without a code of its own is marked as
+/// "nothing was opened": it has a connection or timeout kind, which otherwise
+/// means that a disposal is unconfirmed.
+fn not_opened(
+	name: Option<&str>,
+	size: usize,
+	error: reinhardt::core::exception::Error,
+) -> reinhardt::core::exception::Error {
+	let error = named_acquire_error(name, size, error);
+	let Some((kind, message)) = error
+		.database_error()
+		.filter(|error| error.code().is_none())
+		.map(|error| (error.kind(), error.message().to_owned()))
+	else {
+		return error;
+	};
+	DatabaseError::new(kind, message)
+		.with_code(NOT_OPENED_CODE)
+		.with_source(error)
+		.into()
 }
 
 #[cfg(test)]
 pub(super) struct TestBeginPause {
 	pub(super) entered: Arc<tokio::sync::Notify>,
 	pub(super) proceed: Arc<tokio::sync::Notify>,
-}
-
-#[cfg(test)]
-static BEGIN_PAUSE: std::sync::LazyLock<std::sync::Mutex<Option<TestBeginPause>>> =
-	std::sync::LazyLock::new(Default::default);
-
-#[cfg(test)]
-pub(super) fn pause_next_begin(pause: TestBeginPause) {
-	*BEGIN_PAUSE
-		.lock()
-		.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
 }
 
 struct Guarded<F> {
@@ -492,6 +516,14 @@ struct Opening {
 }
 
 impl Bounded {
+	#[cfg(test)]
+	pub(super) fn pause_next_begin(&self, pause: TestBeginPause) {
+		*self
+			.begin_pause
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
+	}
+
 	async fn admit(&self) -> DriverResult<Admission> {
 		let independent = super::native::ownership::independent()?;
 		let permit = match &self.fair {
@@ -563,7 +595,7 @@ impl Bounded {
 			self.inner.pool().acquire().await.map_err(map_sqlx_error)
 		})
 		.await
-		.map_err(|error| named_acquire_error(self.name, self.size, error))?;
+		.map_err(|error| not_opened(self.name, self.size, error))?;
 
 		let mut select = Query::select();
 		super::disposal::select_backend_identity(&mut select);
@@ -574,7 +606,8 @@ impl Bounded {
 				.await
 				.map_err(map_sqlx_error)
 		})
-		.await?;
+		.await
+		.map_err(|error| not_opened(self.name, self.size, error))?;
 		let identity = row.into_identity();
 		let mut disposal = super::disposal::take_slot_with_probe(
 			identity,
@@ -583,7 +616,8 @@ impl Bounded {
 
 		#[cfg(test)]
 		{
-			let pause = BEGIN_PAUSE
+			let pause = self
+				.begin_pause
 				.lock()
 				.unwrap_or_else(std::sync::PoisonError::into_inner)
 				.take();
@@ -662,11 +696,18 @@ impl Bounded {
 		mut opening: Opening,
 		already_identified: bool,
 	) -> DriverResult<Box<Remembering>> {
-		// Under a unit of work, the first statements take the gate's shared
-		// lock and compare the epoch (ADR 0153).
-		if let Some((task, label)) = super::visibility::current()
-			&& let Err(error) = super::visibility::check_in(&mut opening.tx, task, label).await
-		{
+		// Under a unit of work (or a parent-correlated child task carrying an
+		// expected Visibility Epoch), the first statements take the gate's
+		// shared lock and compare the epoch (ADR 0153, ADR 0234).
+		let visibility_error = match super::visibility::current() {
+			Some((task, label)) => super::visibility::check_in(&mut opening.tx, task, label)
+				.await
+				.err(),
+			None => super::visibility::check_expected_in(&mut opening.tx)
+				.await
+				.err(),
+		};
+		if let Some(error) = visibility_error {
 			let Opening { mut disposal, tx } = opening;
 			if let Some(d) = disposal.as_mut() {
 				d.register_before_terminal();
@@ -697,7 +738,7 @@ impl Bounded {
 
 	fn stream<'a>(&'a self, stream: RowStream<'a>) -> RowStream<'a> {
 		debug_assert!(
-			super::visibility::current().is_none(),
+			!super::visibility::checks(),
 			"an autocommit row stream cannot be checked against a Visibility Epoch; open a transaction"
 		);
 		Box::pin(

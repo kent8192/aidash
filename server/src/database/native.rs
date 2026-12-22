@@ -101,6 +101,10 @@ impl Pool {
 		);
 		self
 	}
+	#[cfg(test)]
+	pub(super) fn pause_next_begin(&self, pause: super::limits::TestBeginPause) {
+		self.backend.pause_next_begin(pause);
+	}
 	pub(crate) fn with_dashboard_policy(
 		mut self,
 		policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
@@ -782,7 +786,11 @@ pub(super) fn is_unconfirmed_disposal_framework(
 		}
 		if matches!(
 			db.code(),
-			Some(super::fair_share::POOL_BUSY_CODE | super::limits::CONNECTIONS_EXHAUSTED_CODE)
+			Some(
+				super::fair_share::POOL_BUSY_CODE
+					| super::limits::CONNECTIONS_EXHAUSTED_CODE
+					| super::limits::NOT_OPENED_CODE
+			)
 		) {
 			return false;
 		}
