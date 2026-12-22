@@ -165,7 +165,11 @@ publication into two phases (requiring no Runner wire-format changes):
   `capability_objects` are never corrupted by Checkpoint Tree or Space Base
   uploads. Because regular GC treats any surviving reservation row as an owner,
   expired-reservation reclamation must keep pace with chunked materialization
-  uploads.
+  uploads. It runs in a maintenance loop of its own and releases a whole page of
+  rows before it deletes any of their objects, a few at a time. A page starts no
+  delete after 60 seconds; the rest stay behind their deleting markers for
+  reconciliation. A slow object store therefore delays neither other
+  reservations nor the upload sweeps.
 - **Quota accounting for tar + derived files**: Retaining a 1.81 GB tar
   alongside unpacked files can temporarily double stored bytes when
   deduplication does not apply. Classify quota exhaustion separately from

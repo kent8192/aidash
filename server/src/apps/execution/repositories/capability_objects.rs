@@ -3,11 +3,11 @@ pub(crate) mod transfer;
 
 use crate::apps::execution::capabilities::services::core::{Runtime, contracts::FileEntry};
 use crate::{Error, Result, authorization::access::Access};
-use aidash_application::ports::blob_store::StorageGeneration;
+use aidash_application::ports::blob_store::{BlobStore, StorageGeneration};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use reinhardt::query::{Alias, Expr, IntoValue as _, OnConflict, PostgresQueryBuilder, Query};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
@@ -610,6 +610,26 @@ enum Release<'a> {
 	Abandoned(Option<&'a Late>),
 }
 
+/// A reservation row that is gone, and the marker of the object only it
+/// needed. The marker is durable, so the object's delete can happen later or
+/// in another process.
+struct Released {
+	marked: Option<super::blob_fencing::deletion::Marked>,
+}
+
+/// Delete the object of a released reservation and clear its marker. A failed
+/// delete stays behind its marker for reconciliation.
+async fn delete_released(
+	pool: crate::database::native::Pool,
+	blobs: Arc<dyn BlobStore>,
+	marked: super::blob_fencing::deletion::Marked,
+) {
+	let (tenant, digest) = (marked.tenant.clone(), marked.digest);
+	if let Err(error) = super::blob_fencing::deletion::finish_isolated(&pool, blobs, marked).await {
+		tracing::warn!(%tenant, %digest, %error, "released upload's blob deletion pending");
+	}
+}
+
 impl Runtime {
 	fn schedule_release(
 		&self,
@@ -781,6 +801,25 @@ impl Runtime {
 		id: Uuid,
 		release: Release<'_>,
 	) -> Result<bool> {
+		let Some(released) = self.release_row(pool, tenant, id, release).await? else {
+			return Ok(false);
+		};
+		if let Some(marked) = released.marked {
+			delete_released(pool.clone(), self.blob_store().await?, marked).await;
+		}
+		self.remove_upload_files(id).await?;
+		Ok(true)
+	}
+
+	/// Release one reservation row in a transaction of its own, without any
+	/// blob I/O. `None` while the row or its digest is held by someone else.
+	async fn release_row(
+		&self,
+		pool: &crate::database::native::Pool,
+		tenant: &str,
+		id: Uuid,
+		release: Release<'_>,
+	) -> Result<Option<Released>> {
 		let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
 		let lock = format!("core-object:{id}");
 		let acquired: bool = crate::database::native::query_scalar(
@@ -794,7 +833,7 @@ impl Runtime {
 		.scalar_one(&mut *tx)
 		.await?;
 		if !acquired {
-			return Ok(false);
+			return Ok(None);
 		}
 		let mut reservation = Query::select();
 		reservation
@@ -818,7 +857,7 @@ impl Runtime {
 				.fetch_optional(&mut *tx)
 				.await?;
 		let stored = match (row, release) {
-			(None, Release::Expired) => return Ok(false),
+			(None, Release::Expired) => return Ok(None),
 			// A store may finish a put after recovery or the expiry sweep
 			// released its reservation. Reconcile that key once more, still
 			// under the normal publication lock and only if no later
@@ -835,12 +874,12 @@ impl Runtime {
 		let mut marked = None;
 		if let Some((hash, size, generation)) = stored {
 			if !super::blob_fencing::try_lock_digest(&mut tx, tenant, &hash).await? {
-				return Ok(false);
+				return Ok(None);
 			}
 			if super::blob_fencing::deleting(&mut tx, tenant, &hash).await? {
 				// The marker's collector deletes the same digest; release
 				// once it has cleared so that this generation is rechecked.
-				return Ok(false);
+				return Ok(None);
 			}
 			if !catalogued_at(&mut tx, tenant, &hash, generation).await?
 				&& !other_writer(&mut tx, tenant, &hash, id, generation).await?
@@ -866,19 +905,11 @@ impl Runtime {
 		.execute(&mut *tx)
 		.await?;
 		tx.commit().await?;
-		if let Some(marked) = marked {
-			// The reservation is gone either way; a failed delete stays
-			// behind its marker for reconciliation.
-			if let Err(error) = super::blob_fencing::deletion::finish_isolated(
-				pool,
-				self.blob_store().await?,
-				marked,
-			)
-			.await
-			{
-				tracing::warn!(%id, %error, "released upload's blob deletion pending");
-			}
-		}
+		Ok(Some(Released { marked }))
+	}
+
+	/// Remove the local spool and intent of a released reservation.
+	async fn remove_upload_files(&self, id: Uuid) -> Result<()> {
 		for path in [
 			self.object_path(id),
 			self.0.storage.join(".intents").join(id.to_string()),
@@ -890,7 +921,7 @@ impl Runtime {
 				Err(error) => return Err(error.into()),
 			}
 		}
-		Ok(true)
+		Ok(())
 	}
 	/// Remove durable local upload intents and spools for a deleted Tenant.
 	pub(crate) async fn purge_tenant_intents(

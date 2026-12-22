@@ -1,13 +1,16 @@
 //! A transfer can outlive its admitting transaction. Its random reservation
 //! ID is a fencing token. Only the owner of a live token can exchange it for
 //! a reference, in the same transaction as the charge and the reference.
-use super::{Late, MAINTENANCE, Placed, Release, Runtime, Target, Transfer, insert_blob};
+use super::{
+	Late, MAINTENANCE, Placed, Release, Runtime, Target, Transfer, delete_released, insert_blob,
+};
 use crate::{
 	Error, Result,
 	apps::execution::repositories::blob_fencing,
 	database::native::{self, Pool, Transaction},
 };
 use aidash_application::tenancy::TenancyScope;
+use futures_util::StreamExt as _;
 use reinhardt::query::{
 	Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr,
@@ -204,14 +207,22 @@ impl Runtime {
 	/// Release one page of expired transfers and staging reservations. Returns
 	/// where the next page starts while there is one.
 	///
+	/// All rows of the page are released first, so a slow object store never
+	/// holds back a reservation or its quota. Their objects are deleted after
+	/// that, a few at a time, and none starts later than `deletes` after the
+	/// page did. What is left stays behind its durable marker for
+	/// `deletion::reconcile`, which runs in another loop.
+	///
 	/// Advance even on a busy lock or failed delete. Otherwise the same
 	/// inaccessible first page could prevent recovery for every other Tenant.
 	pub(crate) async fn reap_transfers(
 		&self,
 		pool: &Pool,
 		after: Option<Uuid>,
+		deletes: Duration,
 	) -> Result<Option<Uuid>> {
 		const BATCH: u64 = 32;
+		const DELETES: usize = 4;
 		let mut query = Query::select();
 		query
 			.columns(["tenant", "id"])
@@ -233,13 +244,44 @@ impl Runtime {
 			.last()
 			.filter(|_| candidates.len() == BATCH as usize)
 			.map(|(_, id)| *id);
-		for (tenant, id) in candidates {
-			if let Err(error) = self
-				.release_upload(pool, &tenant, id, Release::Expired)
-				.await
-			{
-				tracing::warn!(%error, %id, "expired blob transfer cleanup pending");
+		let started = tokio::time::Instant::now();
+		let mut pending = candidates;
+		loop {
+			let (mut marked, mut held) = (Vec::new(), Vec::new());
+			for (tenant, id) in pending {
+				match self.release_row(pool, &tenant, id, Release::Expired).await {
+					Ok(Some(released)) => {
+						marked.extend(released.marked);
+						if let Err(error) = self.remove_upload_files(id).await {
+							tracing::warn!(%error, %id, "expired blob transfer files remain");
+						}
+					}
+					Ok(None) => held.push((tenant, id)),
+					Err(error) => {
+						tracing::warn!(%error, %id, "expired blob transfer cleanup pending");
+					}
+				}
 			}
+			if marked.is_empty() {
+				break;
+			}
+			let blobs = self.blob_store().await?;
+			futures_util::stream::iter(marked)
+				.for_each_concurrent(DELETES, |marked| {
+					let (pool, blobs) = (pool.clone(), blobs.clone());
+					async move {
+						if started.elapsed() < deletes {
+							delete_released(pool, blobs, marked).await;
+						}
+					}
+				})
+				.await;
+			// Another row of a digest marked above waited for that marker.
+			// Each round releases at least one row, so this ends.
+			if held.is_empty() || started.elapsed() >= deletes {
+				break;
+			}
+			pending = held;
 		}
 		Ok(next)
 	}

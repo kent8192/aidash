@@ -1204,7 +1204,7 @@
     },
     {
       "path": "server/src/apps/execution/repositories/capability_objects.rs",
-      "site": "impl Runtime::release_upload",
+      "site": "impl Runtime::release_row",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -1241,6 +1241,14 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/capability_objects/transfer.rs",
+      "site": "impl Runtime::reap_transfers",
+      "kind": "mux",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Up to four object deletes of one page; each runs on its own task root and this task holds no transaction."
     },
     {
       "path": "server/src/apps/execution/repositories/capacity_limits.rs",
@@ -4953,6 +4961,14 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/uploads/maintenance.rs",
+      "site": "release",
+      "kind": "mux",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
     },
     {
       "path": "server/src/apps/uploads/maintenance.rs",

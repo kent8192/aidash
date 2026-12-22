@@ -706,7 +706,7 @@ impl Rig {
 			after = self
 				.store
 				.capabilities
-				.reap_transfers(&self.store.pool, after)
+				.reap_transfers(&self.store.pool, after, WAIT)
 				.await
 				.unwrap();
 			if after.is_none() {
@@ -1206,6 +1206,70 @@ async fn expired_reservations_release_only_generations_no_writer_shares(
 	assert_eq!(rig.used("acme").await, size);
 }
 
+/// A slow object store holds back neither the page's other releases nor their
+/// deletes, and what one page has no time to delete is left to reconciliation.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_slow_delete_never_holds_back_other_expired_reservations(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let expired: [&[u8]; 3] = [b"given up first", b"given up second", b"given up third"];
+	let give_up = async || {
+		for bytes in expired {
+			let reserved = rig.reserve("acme", Purpose::Fold, bytes).await.unwrap();
+			let stored = rig.upload(reserved, bytes).await;
+			rig.abandon(&stored).await;
+		}
+	};
+	let objects = || -> usize {
+		expired
+			.iter()
+			.map(|bytes| rig.blobs.inner.generations("acme", digest(bytes)).len())
+			.sum()
+	};
+
+	give_up().await;
+	let gate = rig.blobs.hold_next_delete();
+	let store = rig.store.clone();
+	let page = tokio::spawn(async move {
+		store
+			.capabilities
+			.reap_transfers(&store.pool, None, WAIT)
+			.await
+	});
+	timeout(WAIT, gate.entered.notified()).await.unwrap();
+	assert!(rig.reservations("acme").await.is_empty());
+	timeout(WAIT, async {
+		while rig.markers("acme").await > 1 {
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+	})
+	.await
+	.expect("the other objects are deleted beside the held one");
+	assert_eq!(objects(), 1);
+	gate.release.notify_one();
+	assert_eq!(timeout(WAIT, page).await.unwrap().unwrap().unwrap(), None);
+	assert_eq!((objects(), rig.markers("acme").await), (0, 0));
+
+	give_up().await;
+	let next = rig
+		.store
+		.capabilities
+		.reap_transfers(&rig.store.pool, None, Duration::ZERO)
+		.await
+		.unwrap();
+	assert_eq!(next, None);
+	assert!(rig.reservations("acme").await.is_empty());
+	assert_eq!((objects(), rig.markers("acme").await), (3, 3));
+	let cleared = deletion::reconcile(&rig.store.pool, rig.dyn_blobs(), Duration::ZERO, 16)
+		.await
+		.unwrap();
+	assert_eq!(cleared, 3);
+	assert_eq!((objects(), rig.markers("acme").await), (0, 0));
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn tenants_never_share_a_marker_or_a_generation_key(#[future] database: DatabaseFixture) {
@@ -1545,7 +1609,7 @@ async fn a_refused_later_chunk_abandons_the_chunks_already_reserved(
 	// The maintenance loop releases only expired rows, so an empty table proves
 	// it, and it releases the whole chunk in one pass, not one page a minute.
 	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let maintenance = tokio::spawn(crate::apps::uploads::maintenance::run(
+	let maintenance = tokio::spawn(crate::apps::uploads::maintenance::release(
 		rig.store.clone(),
 		stopping,
 	));
