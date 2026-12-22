@@ -6,6 +6,105 @@
 use super::runner::refusal;
 use super::*;
 
+/// A Run alice started in bob's named Scratch Space, which she is a member
+/// of: bob's token, the Space's members URL and the Run.
+async fn shared_space_run(
+	p: &mut Pod,
+	goal: Option<&str>,
+) -> (String, String, aidash_server::domain::Run) {
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let owner = common::subject_credential(&p.f.store, "acme", "bob").await;
+	let space = common::expect(
+		common::post(
+			&p.app,
+			&owner,
+			"/api/scratch-spaces",
+			json!({"node":node,"name":"Reports"}),
+		)
+		.await,
+		200,
+	);
+	let members = format!(
+		"/api/scratch-spaces/{}/members",
+		space["id"].as_str().unwrap()
+	);
+	common::expect(
+		common::post(&p.app, &owner, &members, json!({"subject":"alice"})).await,
+		200,
+	);
+	let opened = common::expect(
+		p.post(
+			"/api/threads",
+			json!({
+				"title":"Report","request":"Attach the report.",
+				"goal":goal,
+				"target_kind":"node","target":{"id":node,"version":"1"},"scratch_space_id":space["id"]
+			}),
+		)
+		.await,
+		200,
+	);
+	p.task = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
+	let run = p.admit().await;
+	(owner, members, run)
+}
+
+/// A person who may no longer use a Scratch Space reads nothing more from it:
+/// neither an image the Runner was still sending when she was removed, nor a
+/// search she could make before.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
+	let mut p = pod.await;
+	let (owner, members, run) = shared_space_run(&mut p, None).await;
+	let search = format!("/api/executions/{}/files/search", run.id);
+	let listing = json!({"scope":"scratch","mode":"path","query":""});
+	let (status, listed) = p.post(&search, listing.clone()).await;
+	assert_eq!(status, 200, "{listed}");
+	assert_eq!(listed["read"]["source"], "space_base", "{listed}");
+
+	let (read_started, read) = tokio::sync::oneshot::channel();
+	{
+		let mut runner = p.runner.lock();
+		runner.files.insert("chart.png".into(), b"image".to_vec());
+		runner.read_started = Some(read_started);
+	}
+	let step = aidash_server::authorization::services::execution::Step::begin(&p.f, &run)
+		.await
+		.unwrap();
+	let refused = {
+		let image = step.scratch_image(&p.f.store, "chart.png");
+		tokio::pin!(image);
+		// The read stays suspended after the Runner got it until the removal
+		// commits.
+		tokio::select! {
+			biased;
+			started = read => started.expect("the Runner reads the image"),
+			result = &mut image => panic!("the image was read before the Runner was asked: {result:?}"),
+		}
+		common::expect(
+			common::post(
+				&p.app,
+				&owner,
+				&format!("{members}/remove"),
+				json!({"subject":"alice"}),
+			)
+			.await,
+			200,
+		);
+		image.await.expect_err("the image is withheld")
+	};
+	assert!(
+		matches!(refused, aidash_server::Error::Forbidden),
+		"{refused:?}"
+	);
+
+	let (status, refused) = p.post(&search, listing).await;
+	assert_ne!(status, 200, "{refused}");
+	assert!(refused.get("matches").is_none(), "{refused}");
+	p.close().await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DuringAttachmentRead {
 	RevokeMembership,
@@ -35,40 +134,8 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		change,
 		DuringAttachmentRead::ReplacePod | DuringAttachmentRead::RevokeCredential
 	);
-	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let owner = common::subject_credential(&p.f.store, "acme", "bob").await;
-	let space = common::expect(
-		common::post(
-			&p.app,
-			&owner,
-			"/api/scratch-spaces",
-			json!({"node":node,"name":"Reports"}),
-		)
-		.await,
-		200,
-	);
-	let members = format!(
-		"/api/scratch-spaces/{}/members",
-		space["id"].as_str().unwrap()
-	);
-	common::expect(
-		common::post(&p.app, &owner, &members, json!({"subject":"alice"})).await,
-		200,
-	);
-	let opened = common::expect(
-		p.post(
-			"/api/threads",
-			json!({
-				"title":"Report","request":"Attach the report.",
-				"goal":(!during_read).then_some("Deliver report.txt."),
-				"target_kind":"node","target":{"id":node,"version":"1"},"scratch_space_id":space["id"]
-			}),
-		)
-		.await,
-		200,
-	);
-	p.task = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
-	let run = p.admit().await;
+	let (owner, members, run) =
+		shared_space_run(&mut p, (!during_read).then_some("Deliver report.txt.")).await;
 	let (read_started, read) = tokio::sync::oneshot::channel();
 	{
 		let mut runner = p.runner.lock();

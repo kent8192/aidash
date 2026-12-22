@@ -27,6 +27,8 @@ pub(in super::super) struct ReadyTree {
 	/// The Space Base the captured files were built over. The Layer may have
 	/// been rebased since; `None` for a copy saved without its provenance.
 	pub space_ancestor: Option<Uuid>,
+	/// The Layer's own base when the copy was captured, under the same rule.
+	pub captured_base: Option<Uuid>,
 	pub upper_manifest: SpaceBaseVersion,
 	pub effective_work: SpaceBaseVersion,
 	pub inherited_layout: SpaceBaseVersion,
@@ -100,6 +102,7 @@ pub(in super::super) async fn tree_of(
 			TreeStatus::Ready(ReadyTree {
 				checkpoint,
 				space_ancestor: row.space_ancestor_id.or(row.input_base_version_id),
+				captured_base: row.input_base_version_id,
 				upper_manifest: version(&mut *tx, upper).await?,
 				effective_work: version(&mut *tx, work).await?,
 				inherited_layout: version(&mut *tx, layout).await?,

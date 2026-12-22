@@ -23,8 +23,12 @@ use crate::{
 	authorization::access::Access,
 	config::ScratchOperatorPolicy,
 };
-use aidash_application::ports::capabilities::{
-	execution_pod::ExecutionPodSettings, files::ScratchSource,
+use aidash_application::{
+	capabilities::files::ScratchQuery,
+	ports::capabilities::{
+		execution_pod::ExecutionPodSettings,
+		files::{Limits, ScratchSource},
+	},
 };
 use aidash_domain::scratch::lifecycle::CheckpointState;
 use reinhardt::query::{Expr, PostgresQueryBuilder, Query};
@@ -606,20 +610,59 @@ pub(super) async fn stow(
 		.id
 }
 
+/// A call of the file tool `name` on a saved tree.
+pub(super) fn query(name: &str, input: serde_json::Value) -> ScratchQuery {
+	let limits = Limits {
+		read_bytes: 1 << 20,
+		search_bytes: 1 << 20,
+		search_seconds: 5,
+	};
+	ScratchQuery::of(name, &input, limits).unwrap()
+}
+
+/// The search that lists every path.
+pub(super) fn listing() -> ScratchQuery {
+	query(
+		"file_search",
+		json!({"query": "", "mode": "path", "scope": "scratch"}),
+	)
+}
+
 /// One pass of a Scratch Space read of `layer`'s saved tree under a short
 /// Access transaction, as a tool's authority makes it.
 pub(super) async fn read_pass(
 	store: &Store,
 	layer: &TaskLayer,
+	query: &ScratchQuery,
 	drawn: Option<&OutsideDone>,
 ) -> crate::Result<ScratchSource> {
+	let asked = view::Asked {
+		query,
+		wipe_generation: 0,
+		drawn,
+	};
 	let mut access = Access::begin_subject(store, "acme", "alice", false)
 		.await
 		.unwrap();
-	let result = view::saved_layer(store, &mut access, layer, drawn)
+	let result = view::saved_layer(&mut access, layer, asked)
 		.await
 		.map_err(crate::Error::from);
 	access.finish(result).await
+}
+
+/// Both passes of a read of a saved tree that is ready: the answer and where
+/// it says it came from.
+pub(super) async fn read_saved(
+	store: &Store,
+	layer: &TaskLayer,
+	query: &ScratchQuery,
+) -> (serde_json::Value, serde_json::Value) {
+	let work = handed_back(read_pass(store, layer, query, None).await);
+	let drawn = work.run(store).await.unwrap();
+	match read_pass(store, layer, query, Some(&drawn)).await.unwrap() {
+		ScratchSource::Elsewhere { value, read, .. } => (value, read),
+		ScratchSource::Own => panic!("a Stowed Layer is read elsewhere"),
+	}
 }
 
 /// The work a first pass handed to the transaction's owner.
@@ -649,9 +692,9 @@ async fn a_stowed_read_waits_for_its_tree_then_reads_it(#[future] database: Data
 	));
 
 	for _ in 0..2 {
-		let work = handed_back(read_pass(&store, &row, None).await);
+		let work = handed_back(read_pass(&store, &row, &listing(), None).await);
 		let drawn = work.run(&store).await.unwrap();
-		match read_pass(&store, &row, Some(&drawn)).await {
+		match read_pass(&store, &row, &listing(), Some(&drawn)).await {
 			Err(crate::Error::TaskPodCapacityPending(pending)) => {
 				assert!(
 					pending.reason.contains("CHECKPOINT_TREE_PENDING"),
@@ -677,19 +720,18 @@ async fn a_stowed_read_waits_for_its_tree_then_reads_it(#[future] database: Data
 
 	drain(&rig).await;
 	ready(&rig, id).await;
-	let work = handed_back(read_pass(&store, &row, None).await);
-	let drawn = work.run(&store).await.unwrap();
-	match read_pass(&store, &row, Some(&drawn)).await.unwrap() {
-		ScratchSource::Elsewhere { read, .. } => {
-			assert_eq!(read["source"], "task_layer");
-			assert_eq!(read["task"], json!(task));
-		}
-		_ => panic!("a Stowed Layer is read elsewhere"),
-	}
+	let (listed, read) = read_saved(&store, &row, &listing()).await;
+	assert_eq!(read["source"], "task_layer");
+	assert_eq!(read["task"], json!(task));
+	let path = listed["matches"][0]["path"].as_str().unwrap();
+	// The contents are read outside too, and answered by a read that stands
+	// alone: the first pass of a second read would draw them again.
+	let (file, _) = read_saved(&store, &row, &query("file_read", json!({"path": path}))).await;
+	assert_eq!(file["content"], "stowed");
 	assert_eq!(
 		blobs.under_transaction(),
 		0,
-		"no blob is read under a transaction"
+		"no manifest and no content is read under a transaction"
 	);
 	assert_eq!(blobs.writes(), 0);
 }
@@ -705,12 +747,12 @@ async fn a_stowed_read_of_an_unbuildable_tree_fails(#[future] database: Database
 	let (task, layer, placed) = placed_layer(&rig).await;
 	let id = stow(&rig, layer, &placed, &archive(b"legacy"), false).await;
 	let row = layer_row(&rig, task).await.unwrap();
-	let work = handed_back(read_pass(&rig.store, &row, None).await);
+	let work = handed_back(read_pass(&rig.store, &row, &listing(), None).await);
 	work.run(&rig.store).await.unwrap();
 	drain(&rig).await;
 	assert!(matches!(tree(&rig, id).await, read::TreeStatus::Failed(_)));
 
-	match read_pass(&rig.store, &row, None).await {
+	match read_pass(&rig.store, &row, &listing(), None).await {
 		Err(crate::Error::Conflict(message)) => {
 			assert!(message.contains("CHECKPOINT_TREE_FAILED"), "{message}");
 		}

@@ -643,32 +643,21 @@ pub(super) async fn request_stowed(
 	Ok(())
 }
 
-/// The work files a Stowed Layer's ready tree reads as, with the Layer's
-/// uninstalled patch laid over it when its upper wrote nothing under
-/// `work/`, as a restore would install it. Reads blobs; the caller holds no
-/// transaction.
+/// The work files a Stowed Layer's ready tree reads as: the tree's upper laid
+/// over the base the Layer has now, which a Rebase may have replaced since the
+/// capture, with the Layer's uninstalled patch where a restore would install
+/// it. Reads blobs; the caller holds no transaction.
 pub(super) async fn stowed_work(
 	store: &Store,
 	tenant: &str,
 	tree: &ReadyTree,
+	base: &SpaceBaseVersion,
+	inherited: Option<&SpaceBaseVersion>,
 	patch: Option<&LayerPatch>,
-) -> Result<fold::Files> {
+) -> Result<fold::Work> {
 	crate::database::provider_io::require_no_transaction("Checkpoint Tree read");
-	let blobs = store.capabilities.blob_store().await?;
-	let mut work = read::effective_work(blobs.as_ref(), tenant, tree).await?;
-	if let Some(patch) = patch {
-		let upper = read::upper_manifest(blobs.as_ref(), tenant, tree).await?;
-		if !upper.keys().any(|path| path.starts_with("work/")) {
-			let mut layout = std::collections::BTreeMap::new();
-			fold::apply_uninstalled_patch_with(
-				blobs.as_ref(),
-				tenant,
-				patch,
-				&mut work,
-				&mut layout,
-			)
-			.await?;
-		}
-	}
-	Ok(work)
+	let draft = Draft::new(store, tenant).await?;
+	let lower = draft.files(base).await?;
+	let upper = read::upper_manifest(draft.blobs(), tenant, tree).await?;
+	fold::effective_work(&draft, &lower, inherited, &upper, patch).await
 }

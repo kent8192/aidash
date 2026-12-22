@@ -15,19 +15,12 @@ use super::super::super::{
 	tests::counting::{Counting, Op, unlocked_while_held},
 };
 use super::inheritance::{
-	counted, give_patch, handed_back, home_only, layer_row, place, read_pass, ready_parent,
+	counted, give_patch, home_only, layer_row, listing, place, query, read_saved, ready_parent,
 	retried, roomy, stow,
 };
 use super::*;
 use crate::apps::{execution::models::task_pods::TaskLayer, workspaces::models::Message};
-use aidash_application::{
-	ports::capabilities::{
-		execution_pod::{FileManifestRequest, ManifestFile},
-		files::ScratchSource,
-	},
-	scratch::space_base::SpaceBaseRepository as _,
-	tenancy::TenancyScope,
-};
+use aidash_application::{scratch::space_base::SpaceBaseRepository as _, tenancy::TenancyScope};
 use aidash_domain::{
 	deliverable::Completion,
 	scratch::{lifecycle::CheckpointState, space_base::SpaceBaseManifest},
@@ -257,35 +250,20 @@ async fn system_changes(
 	Ok(changes.into_iter().map(|c| (c.path, c.removed)).collect())
 }
 
-/// The files a read of the Stowed `task` lists.
-async fn stowed_files(store: &Store, rig: &Rig, task: Uuid) -> Files {
+/// The files a read of the Stowed `task` lists, and what the read says it
+/// read.
+async fn stowed_read(store: &Store, rig: &Rig, task: Uuid) -> (Files, serde_json::Value) {
 	let layer = layer_row(rig, task).await.unwrap();
-	let work = handed_back(read_pass(store, &layer, None).await);
-	let drawn = work.run(store).await.unwrap();
-	let ScratchSource::Elsewhere { context, .. } =
-		read_pass(store, &layer, Some(&drawn)).await.unwrap()
-	else {
-		panic!("a Stowed Layer is read elsewhere");
-	};
-	let listed = context
-		.runtime
-		.file_manifest(&FileManifestRequest {
-			scratch_space_id: rig.space.to_string(),
-			root: ".".into(),
-			ignore_files: Vec::new(),
-			exclude: Vec::new(),
-			include: Vec::new(),
-			max_files: None,
-			after: None,
-			missing_ok: false,
-		})
-		.await
-		.unwrap();
-	listed
-		.files
-		.into_iter()
-		.map(|ManifestFile { path, sha256, .. }| (path, sha256.parse().unwrap()))
-		.collect()
+	let (listed, read) = read_saved(store, &layer, &listing()).await;
+	let mut files = Files::new();
+	for file in listed["matches"].as_array().unwrap() {
+		let path = file["path"].as_str().unwrap();
+		let input = json!({"path": path, "representation": "metadata"});
+		let (found, _) = read_saved(store, &layer, &query("file_read", input)).await;
+		let digest = found["metadata"]["digest"].as_str().unwrap();
+		files.insert(path.to_owned(), digest.parse().unwrap());
+	}
+	(files, read)
 }
 
 /// A child and a retry start from the files the upper leaves over its base,
@@ -516,7 +494,13 @@ async fn inspection_a_stowed_read_and_restore_sizing_agree_on_every_kind_of_memb
 			("/etc/removed".to_owned(), true)
 		]
 	);
-	assert_eq!(stowed_files(&store, &rig, task).await, visible(&rig));
+	let (read_files, read) = stowed_read(&store, &rig, task).await;
+	assert_eq!(read_files, visible(&rig));
+	assert_eq!(
+		read["version"],
+		json!(tree.effective_work.id),
+		"one recorded version holds exactly these files"
+	);
 
 	let row = checkpoint(&rig, layer, tree.checkpoint).await;
 	assert_eq!(row.restore_uncompressed_bytes, Some(EVERY_KIND_BYTES));
@@ -551,14 +535,22 @@ async fn an_uninstalled_patch_means_the_same_to_every_consumer(
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
 	let bytes = home_only();
-	let (task, layer, _) = stowed_ready(&rig, &bytes).await;
+	let (task, layer, tree) = stowed_ready(&rig, &bytes).await;
 	let patched = give_patch(&rig, layer).await;
 	let before = rig.rows(layer).await.layer.patch_version_id;
 	let (store, blobs) = counted(&rig).await;
 	let mut shown = seeded(&rig);
 	shown.insert("patched.txt".into(), patched);
 
-	assert_eq!(stowed_files(&store, &rig, task).await, shown);
+	let (read_files, read) = stowed_read(&store, &rig, task).await;
+	assert_eq!(read_files, shown);
+	assert_eq!(
+		read["version"],
+		json!(null),
+		"no recorded version holds the patched files"
+	);
+	assert_eq!(read["composed_of"]["checkpoint"], json!(tree.checkpoint));
+	assert_eq!(read["composed_of"]["patch"], json!(before));
 	assert_eq!(
 		system_changes(&store, &rig, task).await.unwrap(),
 		[("/home/.profile".to_owned(), false)]

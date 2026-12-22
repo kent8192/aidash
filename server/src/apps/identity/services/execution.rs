@@ -3779,6 +3779,15 @@ impl Step {
 			.with_receiver_authority(self.0.receiver_authority())
 	}
 
+	/// Reads a Scratch Space image for a model request, as the step does.
+	pub async fn scratch_image(&self, store: &Store, path: &str) -> Result<(String, Vec<u8>)> {
+		use aidash_application::ports::execution::media::SelectedMediaScope as _;
+		crate::bootstrap::selected_media(store, &self.0.run, self.0.authority(), None)
+			.scratch_snapshot(path, u64::MAX)
+			.await
+			.map_err(Into::into)
+	}
+
 	/// Commits what the step wrote, as the worker does when it waits.
 	pub async fn commit(&self) -> Result<()> {
 		self.0.suspend().await

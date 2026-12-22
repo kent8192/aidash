@@ -497,6 +497,15 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				aidash_application::capabilities::pod::files::read_snapshot(&pod, path, max_bytes),
 			)
 			.await?;
+		// The refreshed lease does not say whether the Run's starter may still
+		// use the Scratch Space, nor whether it was wiped meanwhile.
+		crate::apps::execution::repositories::operations::pods::recheck_attachment_space(
+			self.store,
+			access,
+			&self.run.metadata(),
+			&pod,
+		)
+		.await?;
 		Ok(snapshot)
 	}
 	async fn reference_document_readable(

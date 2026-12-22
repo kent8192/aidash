@@ -717,16 +717,18 @@ pub(crate) async fn working_directory(
 	))
 }
 
-/// The Scratch Space whose Execution Pod a Run's tools use.
-pub(crate) async fn run_space(
+/// The Scratch Space a Run's tools read and its wipe generation, once the Run
+/// may use it as it may to have its Pod placed there. `None` when this
+/// Deployment has no Runner.
+pub(crate) async fn readable_space(
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
-) -> Result<Uuid> {
-	let policy = policy(store)?;
-	let mut services = scratch::NativeScratchServices { policy: &policy };
-	let (space_id, _) = services.run_binding_metadata(access, run).await?;
-	Ok(space_id)
+	denied: fn(Uuid, &'static str) -> Error,
+) -> Result<Option<(Uuid, i64)>> {
+	Ok(admit(store, access, run, denied)
+		.await?
+		.map(|admitted| (admitted.space.id, admitted.space.wipe_generation)))
 }
 
 /// Stop a Live preview, a Background process of its Run in the Execution Pod.

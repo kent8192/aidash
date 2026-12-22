@@ -251,10 +251,18 @@ impl FileScopePort for Scope<'_> {
 		&mut self,
 		run: &RunMetadata,
 		task: Option<&str>,
+		query: &aidash_application::capabilities::files::ScratchQuery,
 	) -> Result<aidash_application::ports::capabilities::files::ScratchSource> {
 		let store = self.store.ok_or_else(missing)?;
-		super::task_pods::view::scratch_source(store, self.access, run, task, self.outside.as_ref())
-			.await
+		super::task_pods::view::scratch_source(
+			store,
+			self.access,
+			run,
+			task,
+			query,
+			self.outside.as_ref(),
+		)
+		.await
 	}
 	async fn recheck_pod(
 		&mut self,

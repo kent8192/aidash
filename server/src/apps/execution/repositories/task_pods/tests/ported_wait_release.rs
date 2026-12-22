@@ -13,12 +13,12 @@ use crate::apps::execution::repositories::{
 };
 use crate::authorization::access::Access;
 use crate::config::ScratchOperatorPolicy;
-use aidash_application::ports::capabilities::{
-	execution_pod::FileReadRequest, files::ScratchSource,
+use aidash_application::{
+	capabilities::files::ScratchQuery,
+	ports::capabilities::files::{Limits, ScratchSource},
 };
 use aidash_domain::deliverable::Completion;
 use aidash_domain::scratch::lifecycle::{CheckpointKey, CheckpointState, Command};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reinhardt::query::Alias;
 use serde_json::json;
 use std::collections::HashSet;
@@ -485,20 +485,36 @@ async fn system_changes(rig: &Rig, task: Uuid) -> crate::Result<Vec<inspection::
 
 /// Read `layer`'s saved tree as a Tool call does: decide under the Run's
 /// authority, draw with no transaction open, then answer under it again.
-async fn read_saved(rig: &Rig, layer: &TaskLayer) -> crate::Result<ScratchSource> {
+async fn read_saved(rig: &Rig, layer: &TaskLayer, path: &str) -> crate::Result<serde_json::Value> {
+	let limits = Limits {
+		read_bytes: 1024,
+		search_bytes: 1024,
+		search_seconds: 5,
+	};
+	let query = ScratchQuery::of("file_read", &json!({"path": path}), limits).unwrap();
 	let mut drawn = None;
 	loop {
 		let mut access = Access::begin_subject(&rig.store, "acme", "alice", false)
 			.await
 			.unwrap();
-		let result = view::saved_layer(&rig.store, &mut access, layer, drawn.as_ref())
+		let asked = view::Asked {
+			query: &query,
+			wipe_generation: 0,
+			drawn: drawn.as_ref(),
+		};
+		let result = view::saved_layer(&mut access, layer, asked)
 			.await
 			.map_err(crate::Error::from);
 		match access.finish(result).await {
 			Err(crate::Error::OutsideTransaction(work)) if drawn.is_none() => {
 				drawn = Some(work.into_work().run(&rig.store).await?);
 			}
-			answered => return answered,
+			answered => {
+				return answered.map(|source| match source {
+					ScratchSource::Elsewhere { value, .. } => value,
+					ScratchSource::Own => panic!("a Stowed Layer is read elsewhere"),
+				});
+			}
 		}
 	}
 }
@@ -536,7 +552,7 @@ async fn stowed_layer_with_saved_copy_rebases_cleanly_and_restores_on_resume(
 
 	// Reading the Stowed Task before resume must include the archive's upper.
 	// The first read asks for the saved copy's Checkpoint Tree and is retried.
-	match read_saved(&rig, &before_rows).await {
+	match read_saved(&rig, &before_rows, "holder.txt").await {
 		Err(crate::Error::TaskPodCapacityPending(pending)) => {
 			assert!(
 				pending.reason.contains("CHECKPOINT_TREE_PENDING"),
@@ -548,23 +564,10 @@ async fn stowed_layer_with_saved_copy_rebases_cleanly_and_restores_on_resume(
 		Ok(_) => panic!("expected a pending read, got an answer"),
 	}
 	settle_trees(&rig.store).await;
-	let ScratchSource::Elsewhere { context, .. } = read_saved(&rig, &before_rows)
+	let held = read_saved(&rig, &before_rows, "holder.txt")
 		.await
-		.expect("the saved file is readable before resume")
-	else {
-		panic!("a Stowed Layer is read elsewhere");
-	};
-	let chunk = context
-		.runtime
-		.file_read(&FileReadRequest {
-			scratch_space_id: rig.space.to_string(),
-			path: "holder.txt".into(),
-			offset: None,
-			limit: 1024,
-		})
-		.await
-		.unwrap();
-	assert_eq!(STANDARD.decode(chunk.data).unwrap(), b"holder data");
+		.expect("the saved file is readable before resume");
+	assert_eq!(held["content"], "holder data");
 
 	// Another Task advances the Space Base on a non-conflicting path.
 	let other_digest =
@@ -591,6 +594,16 @@ async fn stowed_layer_with_saved_copy_rebases_cleanly_and_restores_on_resume(
 	assert_ne!(rebased.space_ancestor_id, before_rows.space_ancestor_id);
 	assert_eq!(rebased.state, LayerState::Stowed.as_str());
 	assert_eq!(rebased.restore.as_deref(), Some(saved_digest.as_str()));
+
+	// Before it resumes, the Layer reads as its next mount shows it: its own
+	// saved upper over the base the Rebase gave it.
+	for (path, content) in [
+		("holder.txt", "holder data"),
+		("other/file.txt", "other change"),
+	] {
+		let read = read_saved(&rig, &rebased, path).await.unwrap();
+		assert_eq!(read["content"], content, "{path}");
+	}
 
 	// Resuming issues EnsurePod restoring from the saved copy (not fresh).
 	let (_, resumed) = rig.place(task).await;

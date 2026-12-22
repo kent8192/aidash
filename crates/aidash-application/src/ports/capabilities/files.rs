@@ -42,12 +42,12 @@ pub enum ScratchSource {
 	/// The Run's own Task Layer, through its Pod; a Pod is placed if needed.
 	Own,
 	/// Somewhere the Run reads without a Layer of its own: the Space Base, or
-	/// the Task Layer of the Task it named. `read` says which and goes into the
-	/// result; `unfolded` lists the Thread's other Tasks whose work is not in
-	/// the Space Base yet.
+	/// the Task Layer of the Task it named. `value` is what the asked read or
+	/// search answered, drawn with no transaction open; `read` says where it
+	/// came from and goes into the result; `unfolded` lists the Thread's other
+	/// Tasks whose work is not in the Space Base yet.
 	Elsewhere {
-		// Boxed: a Pod context is much larger than `Own`.
-		context: Box<super::pod_operations::PodContext>,
+		value: Value,
 		read: Value,
 		unfolded: Vec<Value>,
 	},
@@ -83,12 +83,14 @@ pub trait FileScopePort: Send {
 	) -> Result<Option<super::pod_operations::PodContext>> {
 		Ok(None)
 	}
-	/// Where a Scratch Space read of the Run goes. `task` is the Card number or
-	/// Task id the call named. Without Execution Pods every read is the Run's own.
+	/// Where a Scratch Space read of the Run goes, and its answer when that is
+	/// not the Run's own Layer. `task` is the Card number or Task id the call
+	/// named. Without Execution Pods every read is the Run's own.
 	async fn scratch_source(
 		&mut self,
 		_run: &RunMetadata,
 		_task: Option<&str>,
+		_query: &crate::capabilities::files::ScratchQuery,
 	) -> Result<ScratchSource> {
 		Ok(ScratchSource::Own)
 	}
