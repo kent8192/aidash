@@ -162,7 +162,7 @@ impl RunInput {
 					.map_or(usize::MAX, |id| reference_size(&input.sender, id))
 					> limit
 				{
-					return Err(Error::Invalid(
+					return Err(Error::RecipientInputLimit(
 						"run message reference exceeds the selected model's input limit".into(),
 					));
 				}
@@ -343,7 +343,7 @@ impl RunInput {
 				Publication::Team(message) | Publication::TopologyRequest(message)
 					if reference_size(sender, message) <= limit => {}
 				Publication::Team(_) => {
-					return Err(Error::Invalid(format!(
+					return Err(Error::RecipientInputLimit(format!(
 						"Recipient Run {run_id} cannot fit a team message reference. Retain the source result and retry with a recipient that has enough input capacity."
 					)));
 				}
@@ -757,7 +757,7 @@ impl RunInput {
 				&& reference_only
 				&& reference_size(&message.sender, message.id) > limit
 			{
-				return Err(Error::Invalid(
+				return Err(Error::RecipientInputLimit(
 					"historical run message reference exceeds the selected model's input limit"
 						.into(),
 				));

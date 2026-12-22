@@ -1208,7 +1208,7 @@ async fn verify_redelivery_reads(
 ) -> Result<RedeliveryReadCheck> {
 	let chain = match recipient_subjects(access, new_run_id).await {
 		Ok(chain) => chain,
-		Err(Error::Forbidden) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 			return Ok(RedeliveryReadCheck::Refused(
 				"restarted Run subject or credential does not match the Card authority".into(),
 			));
@@ -1267,7 +1267,7 @@ async fn verify_redelivery_reads(
 
 		if let Some(source_run) = asker_run {
 			let reads_visible = match view.run_reads_visible(source_run).await {
-				Err(Error::Forbidden) => false,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
 				other => other?,
 			};
 			if !reads_visible {
@@ -1292,7 +1292,7 @@ async fn verify_redelivery_reads(
 			}
 			Ok(refused)
 		}
-		Err(Error::Forbidden | Error::NotFound(_)) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 			let err = view.named_since(mark, Error::Forbidden);
 			if let Error::NodeUnreachable { .. } = err {
 				return Err(err);

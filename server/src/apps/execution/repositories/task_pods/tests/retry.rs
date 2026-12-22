@@ -113,6 +113,8 @@ impl RetryFixture {
 				model: None,
 				cost_nanocredits: None,
 				judged_at: Utc::now(),
+				input_digest: None,
+				identity: None,
 			};
 			let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 			crate::apps::workspaces::repositories::goals::record(&mut *tx, task.id, &record)

@@ -2,7 +2,6 @@
 # Unprivileged External Agent job image. The supervisor mounts a person's
 # account profile and a separate workspace containing the selected materials.
 FROM rust:1.96-bookworm AS acp
-COPY Cargo.toml /build/Cargo.toml
 COPY crates/aidash-runner-protocol/ /build/crates/aidash-runner-protocol/
 WORKDIR /build/crates/aidash-integrations/acp
 COPY crates/aidash-integrations/acp/ ./

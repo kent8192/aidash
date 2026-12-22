@@ -13,6 +13,8 @@ use aidash_domain::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+mod latest_policies;
+
 const NODE: &str = "aidash://local";
 
 /// SHA-256 of the serialized Entries built by ea1b2a69ef, using the same
@@ -627,6 +629,15 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				true,
 			),
 			(
+				conductor::BREAKER_HOLD_VERSION,
+				if name == "task_plan_apply" {
+					"1.3.0"
+				} else {
+					"1.4.0"
+				},
+				true,
+			),
+			(
 				conductor::VERSION,
 				if name == "task_plan_apply" {
 					"1.3.0"
@@ -650,6 +661,7 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				&& matches!(
 					version,
 					conductor::VERSION
+						| conductor::BREAKER_HOLD_VERSION
 						| conductor::MEDIA_EVIDENCE_VERSION
 						| conductor::SETTLEMENT_VERSION
 						| conductor::MIGRATION_VERSION
@@ -723,6 +735,12 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 		),
 		(
 			conductor::MEDIA_EVIDENCE_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::BREAKER_HOLD_VERSION,
 			"1.1.0",
 			"1.3.0",
 			json!(["id"]),

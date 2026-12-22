@@ -20,7 +20,9 @@ pub async fn grant(
 			|| (repository.is_external_agent_seat(run.id).await?
 				&& grant.matches_external_worker(repository.node_id(), run));
 		if !matched {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+			));
 		}
 	}
 	Ok(grant)
@@ -53,7 +55,9 @@ pub async fn inherit_run(scope: &mut dyn ExecutionGrantSession, run: &RunMetadat
 	let grant = scope
 		.optional_grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		))?;
 	let matched = grant.matches_inherited(&scope.identity(), run)
 		|| (scope.is_external_agent_seat(run.id).await?
 			&& grant.matches_external_inherited(&scope.identity(), run));
@@ -73,7 +77,9 @@ pub async fn refresh_worker(
 	let current = scope
 		.optional_grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		))?;
 	let matched = current.matches_refreshed(node, &scope.identity(), run)
 		|| (scope.is_external_agent_seat(run.id).await?
 			&& current.matches_external_refreshed(&scope.identity(), run));
@@ -116,7 +122,9 @@ pub async fn inherit(scope: &mut dyn ExecutionGrantSession, task: Uuid) -> Resul
 	};
 	if let Some(origin) = origin {
 		if !origin.compatible(&scope.identity(), scope.subjects()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
+			));
 		}
 		scope.set_subjects(origin.subject_chain);
 		Ok(inherited)
@@ -131,7 +139,9 @@ pub fn require_agent(bundle: &PolicyBundle, id: &str) -> Result<()> {
 		.get(id)
 		.is_none_or(|subject| subject.kind != SubjectKind::Agent)
 	{
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CapabilityUnapproved,
+		))
 	} else {
 		Ok(())
 	}

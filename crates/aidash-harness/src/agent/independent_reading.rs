@@ -1019,7 +1019,7 @@ mod tests {
 				conversation_memory: true,
 				context_policy: None,
 				tool_parallelism: 2,
-				harness_contract: Default::default(),
+				harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 				prompt_cache: Default::default(),
 			})
 		}
@@ -1055,6 +1055,7 @@ mod tests {
 			self.0.start_memory_called.store(true, Ordering::SeqCst);
 			Ok(Some(StartMemory {
 				sources: vec![],
+				documents: vec![],
 				content: json!({"facts": ["peer transcription"]}),
 			}))
 		}

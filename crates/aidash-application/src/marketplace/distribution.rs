@@ -125,7 +125,7 @@ pub async fn readable(scope: &mut dyn DistributionScope, root: &Version, node: &
 					{
 						continue;
 					}
-					Ok(_) | Err(Error::Forbidden) => {}
+					Ok(_) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
 					Err(error) => return Err(error),
 				}
 			}
@@ -147,7 +147,7 @@ pub async fn summary(
 	let can_read = scope.decide(&resource, "marketplace.read").await?
 		&& match readable(scope, version, node).await {
 			Ok(()) => true,
-			Err(Error::Forbidden) => false,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
 			Err(e) => return Err(e),
 		};
 	if can_read {

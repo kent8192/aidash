@@ -186,6 +186,21 @@ fn every_waiting_and_paused_combination_has_a_typed_resolver() {
 			),
 			_ => assert_eq!(active, RunActivity::Runnable),
 		}
+		// Only a person's answer or approval is not a wait for the system.
+		let person = matches!(
+			state,
+			RunState::Waiting(wait) if matches!(
+				**wait,
+				WaitingState::Human { .. }
+					| WaitingState::Approval { .. }
+					| WaitingState::Reconciliation { .. }
+			)
+		);
+		assert_eq!(
+			active.waits_on_system(),
+			matches!(state, RunState::Waiting(_)) && !person,
+			"{state:?}"
+		);
 
 		// Every Paused(owner) is Suspended with matching owner resolver.
 		for &owner in &pause_owners {

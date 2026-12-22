@@ -2090,21 +2090,20 @@ pub(crate) async fn mark_waits_delivered(
 	if ids.is_empty() {
 		return Ok(());
 	}
-	let rows = || {
-		let mut query = Query::update();
-		query
-			.table(Alias::new(ExternalAgentProfileWait::table_name()))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
-			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)));
-		query
-	};
+	let rows = Query::update()
+		.table(Alias::new(ExternalAgentProfileWait::table_name()))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.to_owned();
 	// Notices first: afterwards every matching row is delivered.
-	let (sql, values) = rows()
+	let (sql, values) = rows
+		.clone()
 		.value_expr(Alias::new("resolution"), Expr::null())
 		.and_where(Expr::col("status").eq(Expr::value(WAIT_WAITING)))
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
-	let (sql, values) = rows()
+	let (sql, values) = rows
+		.clone()
 		.value_expr(Alias::new("status"), Expr::value(WAIT_DELIVERED))
 		.value_expr(Alias::new("delivered_at"), Expr::value(now))
 		.and_where(Expr::col("status").eq(Expr::value(WAIT_READY)))

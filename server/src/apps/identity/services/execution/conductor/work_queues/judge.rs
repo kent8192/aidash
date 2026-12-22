@@ -73,6 +73,7 @@ fn unavailable(err: Error) -> Result<Decision> {
 	match err {
 		Error::Conflict(message) if message == evidence::STALE_MANIFEST => Ok(Decision::Changed),
 		Error::Forbidden
+		| Error::ForbiddenBecause(_)
 		| Error::NotFound(_)
 		| Error::Unavailable(_)
 		| Error::OrchestrationUnavailable => Ok(Decision::Hold(READ_HOLD)),
@@ -2906,6 +2907,8 @@ async fn apply_judgment_once(
 							model: None,
 							cost_nanocredits: None,
 							judged_at: Utc::now(),
+							input_digest: snapshot.map(evidence::Snapshot::digest),
+							identity: None,
 						};
 						goals::record(&mut **access.tx, candidate.item_task_id, &verdict_record)
 							.await?;
@@ -2962,6 +2965,8 @@ async fn apply_judgment_once(
 							model: None,
 							cost_nanocredits: None,
 							judged_at: Utc::now(),
+							input_digest: snapshot.map(evidence::Snapshot::digest),
+							identity: None,
 						};
 						goals::record(&mut **access.tx, candidate.item_task_id, &verdict_record)
 							.await?;

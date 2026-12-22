@@ -75,6 +75,7 @@ pub fn outcome(result: &Result<ModelResponse>) -> Outcome {
 		}
 		Err(
 			Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::Unauthorized
 			| Error::Refused(_)
 			| Error::ProviderRejected { .. }

@@ -6,8 +6,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
     && case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac \
     && echo "$arch-unknown-linux-musl" > /target-triple \
     && rustup target add "$(cat /target-triple)"
-COPY Cargo.toml ./
 COPY crates/aidash-runner-protocol/ crates/aidash-runner-protocol/
+COPY crates/aidash-runner-proof/ crates/aidash-runner-proof/
 COPY runner/Cargo.toml runner/Cargo.lock runner/cli.rs runner/
 COPY runner/crates/ runner/crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -26,8 +26,8 @@ ENTRYPOINT ["/opt/aidash/aidash-pod-helper"]
 # archive snapshot at exact versions. Update them together in a reviewed change.
 FROM rust:1.96-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS control-build
 WORKDIR /build
-COPY Cargo.toml ./
 COPY crates/aidash-runner-protocol/ crates/aidash-runner-protocol/
+COPY crates/aidash-runner-proof/ crates/aidash-runner-proof/
 COPY runner/Cargo.toml runner/Cargo.lock runner/python_session.py runner/cli.rs runner/gvisor.json runner/
 COPY runner/crates/ runner/crates/
 RUN cargo build --locked --release --manifest-path runner/Cargo.toml -p aidash-node-guard -p aidash-runner

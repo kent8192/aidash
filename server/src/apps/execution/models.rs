@@ -9,9 +9,10 @@ pub(crate) mod external_agent_history;
 pub(crate) mod external_agent_profiles;
 pub(crate) mod inference;
 mod inspection;
-mod invocation_records;
+pub(crate) mod invocation_records;
 mod run_progress;
 pub(crate) mod safety_stops;
+pub(crate) mod settlement;
 pub(crate) mod task_evidence;
 pub(crate) mod task_pods;
 

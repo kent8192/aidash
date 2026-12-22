@@ -241,6 +241,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0151_app_aidash_data_row_level_security"),
 	("workspaces", "0152_app_aidash_data_state"),
 	("workspaces", "0153_merge_heartbeats_and_app_data"),
+	("workspaces", "0154_task_abandoned_by_run"),
+	("workspaces", "0155_deliverable_lineage_taint"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -366,8 +368,9 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0320_merge_ask_delivery"),
 	("execution", "0321_merge_context_journals"),
 	("execution", "0322_merge_provider_usage"),
-	("execution", "0323_external_agent_profile_holds"),
-	("execution", "0324_external_agent_profile_holds_state"),
+	("execution", "0323_task_settlements"),
+	("execution", "0324_external_agent_profile_holds"),
+	("execution", "0325_external_agent_profile_holds_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -528,6 +531,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0151_app_aidash_data_row_level_security"),
 	("workspaces", "0152_app_aidash_data_state"),
 	("workspaces", "0153_merge_heartbeats_and_app_data"),
+	("workspaces", "0154_task_abandoned_by_run"),
+	("workspaces", "0155_deliverable_lineage_taint"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -653,8 +658,9 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0320_merge_ask_delivery"),
 	("execution", "0321_merge_context_journals"),
 	("execution", "0322_merge_provider_usage"),
-	("execution", "0323_external_agent_profile_holds"),
-	("execution", "0324_external_agent_profile_holds_state"),
+	("execution", "0323_task_settlements"),
+	("execution", "0324_external_agent_profile_holds"),
+	("execution", "0325_external_agent_profile_holds_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -735,6 +741,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0183_run_inputs_keys"),
 	("identity", "0184_merge_decisions_and_inputs"),
 	("identity", "0185_cache_placement"),
+	("identity", "0186_remote_execution_resume"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -784,6 +791,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0151_app_aidash_data_row_level_security"),
 	("workspaces", "0152_app_aidash_data_state"),
 	("workspaces", "0153_merge_heartbeats_and_app_data"),
+	("workspaces", "0154_task_abandoned_by_run"),
+	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -871,6 +880,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0151_app_aidash_data_row_level_security"),
 	("workspaces", "0152_app_aidash_data_state"),
 	("workspaces", "0153_merge_heartbeats_and_app_data"),
+	("workspaces", "0154_task_abandoned_by_run"),
+	("workspaces", "0155_deliverable_lineage_taint"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -965,8 +976,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0320_merge_ask_delivery"),
 	("execution", "0321_merge_context_journals"),
 	("execution", "0322_merge_provider_usage"),
-	("execution", "0323_external_agent_profile_holds"),
-	("execution", "0324_external_agent_profile_holds_state"),
+	("execution", "0323_task_settlements"),
+	("execution", "0324_external_agent_profile_holds"),
+	("execution", "0325_external_agent_profile_holds_state"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1080,6 +1092,9 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0077_drive_index_staging"),
 	("knowledge", "0078_drive_index_staging_state"),
 	("knowledge", "0082_merge_drive_and_tenant_dreaming"),
+	("knowledge", "0083_memory_verification"),
+	("knowledge", "0084_memory_start_deliveries"),
+	("knowledge", "0085_memory_hint_sources"),
 ];
 
 async fn history_size() -> usize {
@@ -1172,17 +1187,14 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(
-		head("registry"),
-		["0131_merge_registry_tools_and_keyless_output"]
-	);
-	assert_eq!(head("identity"), ["0185_cache_placement"]);
+	assert_eq!(head("registry"), ["0133_conductor_decision_tools"]);
+	assert_eq!(head("identity"), ["0186_remote_execution_resume"]);
 	assert_eq!(
 		head("execution"),
-		["0324_external_agent_profile_holds_state"]
+		["0325_external_agent_profile_holds_state"]
 	);
-	assert_eq!(head("knowledge"), ["0082_merge_drive_and_tenant_dreaming"]);
-	assert_eq!(head("workspaces"), ["0153_merge_heartbeats_and_app_data"]);
+	assert_eq!(head("knowledge"), ["0085_memory_hint_sources"]);
+	assert_eq!(head("workspaces"), ["0155_deliverable_lineage_taint"]);
 	assert_eq!(
 		head("marketplace"),
 		["0013_merge_topology_and_model_relations"]
@@ -2513,14 +2525,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0325_policy_probe")
+		.get_migration("execution", "0326_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0324_external_agent_profile_holds_state".to_owned()
+			"0325_external_agent_profile_holds_state".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2660,6 +2672,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0151_app_aidash_data_row_level_security"),
 			("workspaces", "0152_app_aidash_data_state"),
 			("workspaces", "0153_merge_heartbeats_and_app_data"),
+			("workspaces", "0154_task_abandoned_by_run"),
+			("workspaces", "0155_deliverable_lineage_taint"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -2785,8 +2799,9 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_external_agent_profile_holds"),
-			("execution", "0324_external_agent_profile_holds_state"),
+			("execution", "0323_task_settlements"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3013,7 +3028,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0153_merge_heartbeats_and_app_data".to_owned()
+			"0155_deliverable_lineage_taint".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -4982,6 +4997,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0151_app_aidash_data_row_level_security"),
 			("workspaces", "0152_app_aidash_data_state"),
 			("workspaces", "0153_merge_heartbeats_and_app_data"),
+			("workspaces", "0154_task_abandoned_by_run"),
+			("workspaces", "0155_deliverable_lineage_taint"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -5107,8 +5124,9 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_external_agent_profile_holds"),
-			("execution", "0324_external_agent_profile_holds_state"),
+			("execution", "0323_task_settlements"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -5273,6 +5291,263 @@ async fn native_context_policy_sql_matches_rust(#[future] fresh_database: Migrat
 		.await;
 		assert_eq!(rust, sql, "{config}");
 	}
+}
+
+/// Values the database admits and Rust refuses, as `(field, value, Issue)`. The
+/// migration that resolves the Issue deletes the entry; a stale one fails.
+const ADMITTED_ONLY_BY_SQL: &[(&str, &str, u32)] = &[("exposure", "legacy@1", 2137)];
+
+/// Every word the validators starting with `prefix` mention, so a value only
+/// the database knows is judged as well.
+async fn validator_words(pool: &PgPool, prefix: &str) -> BTreeSet<String> {
+	let query = Query::select()
+		.column("prosrc")
+		.from(Alias::new("pg_proc"))
+		.and_where(Expr::col("proname").like(format!("{prefix}%")))
+		.to_string(PostgresQueryBuilder);
+	let sources: Vec<String> = sqlx::query_scalar(&query).fetch_all(pool).await.unwrap();
+	assert!(!sources.is_empty(), "no validator starts with {prefix}");
+	sources
+		.iter()
+		.flat_map(|source| {
+			source.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@')))
+		})
+		.filter(|word| word.starts_with(|c: char| c.is_ascii_alphabetic()))
+		.map(str::to_owned)
+		.collect()
+}
+
+/// Every string a JSON Schema allows by name.
+fn schema_words(schema: &Value, words: &mut BTreeSet<String>) {
+	match schema {
+		Value::Object(object) => {
+			for (key, value) in object {
+				match (key.as_str(), value) {
+					("const", Value::String(word)) => {
+						words.insert(word.clone());
+					}
+					("enum", Value::Array(allowed)) => {
+						words.extend(allowed.iter().filter_map(Value::as_str).map(str::to_owned));
+					}
+					_ => schema_words(value, words),
+				}
+			}
+		}
+		Value::Array(items) => items.iter().for_each(|item| schema_words(item, words)),
+		_ => {}
+	}
+}
+
+/// The database and Rust admit the same stored values of every versioned policy,
+/// omission and `null` included. The database judges what registration wrote, so
+/// the Rust side is the check on a stored Source, not on a submitted one.
+#[rstest]
+#[tokio::test]
+async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: MigrationFixture) {
+	use aidash_domain::{
+		context::source::SourceDeclaration,
+		registry::{
+			bindings::AgentBindings,
+			fields::{AGENT_REGISTRATION, OnRegister, SOURCE_REGISTRATION},
+		},
+	};
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let agent = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work"});
+	let source = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null},"query":"accepted-inputs-first@1"});
+	let agent_schema = serde_json::to_value(schemars::schema_for!(AgentBindings)).unwrap();
+	let source_schema = serde_json::to_value(schemars::schema_for!(SourceDeclaration)).unwrap();
+	let policies = |table: &'static [(&'static str, OnRegister)]| {
+		table
+			.iter()
+			// `model` is resolved from the catalog; it is not a policy.
+			.filter(|(field, class)| !matches!(class, OnRegister::Authored) && *field != "model")
+			.map(|(field, _)| *field)
+	};
+
+	// Act
+	let mut differences = BTreeSet::new();
+	for (validator, prefix, minimal, schema, fields) in [
+		(
+			"aidash_agent_bindings_is_valid",
+			"aidash_agent_",
+			&agent,
+			&agent_schema,
+			policies(AGENT_REGISTRATION),
+		),
+		(
+			"aidash_source_declaration_is_valid",
+			"aidash_source_declaration_",
+			&source,
+			&source_schema,
+			policies(SOURCE_REGISTRATION),
+		),
+	] {
+		let is_agent = validator == "aidash_agent_bindings_is_valid";
+		let mut words = validator_words(&pool, prefix).await;
+		schema_words(schema, &mut words);
+		words.insert("unknown@99".into());
+		for field in fields {
+			let mut admitted = 0;
+			let candidates = words.iter().map(|word| (word.as_str(), Some(json!(word))));
+			for (word, value) in candidates.chain([("null", Some(Value::Null)), ("omitted", None)])
+			{
+				let mut config = minimal.clone();
+				match value {
+					None => {
+						config.as_object_mut().unwrap().remove(field);
+					}
+					// Exposure names its version beside its budgets.
+					Some(value) if field == "exposure" && !value.is_null() => {
+						config[field] = json!({ "version": value });
+					}
+					Some(value) => config[field] = value,
+				}
+				let (rust, arguments) = if is_agent {
+					(
+						serde_json::from_value::<AgentBindings>(config.clone())
+							.is_ok_and(|agent| agent.validate().is_ok()),
+						vec![config],
+					)
+				} else {
+					(
+						serde_json::from_value::<SourceDeclaration>(config.clone())
+							.is_ok_and(|source| source.validate_admitted().is_ok()),
+						vec![config, json!("workspace_retrieval")],
+					)
+				};
+				let sql = contract_accepts(&pool, validator, arguments).await;
+				if rust != sql {
+					differences.insert((field, word.to_owned(), sql));
+				}
+				// Agreement alone would also hold if both read these as a policy.
+				if field == "query" && matches!(word, "null" | "omitted") {
+					assert!(
+						!rust && !sql,
+						"a stored Source with {word} {field} was admitted"
+					);
+				}
+				admitted += usize::from(rust);
+			}
+			assert!(admitted > 0, "no value of {field} was admitted");
+		}
+	}
+
+	// Assert
+	let expected: BTreeSet<_> = ADMITTED_ONLY_BY_SQL
+		.iter()
+		.map(|(field, value, _)| (*field, (*value).to_owned(), true))
+		.collect();
+	assert_eq!(
+		differences, expected,
+		"(field, value, admitted by SQL): add a Registry migration with every policy change"
+	);
+}
+
+/// No definition is stored, so registration applies every default.
+struct NoDefinitions;
+#[async_trait::async_trait]
+impl aidash_application::ports::registry::DefinitionLookup for NoDefinitions {
+	async fn definition(
+		&mut self,
+		id: &str,
+		_: &str,
+	) -> aidash_application::Result<aidash_domain::registry::Entry> {
+		Err(aidash_application::Error::NotFound(id.into()))
+	}
+}
+
+/// The Model's constraints judge the row, not a function, so this evaluates the
+/// stored CHECK expressions on what registration writes for every value,
+/// omission and `null` included.
+#[rstest]
+#[tokio::test]
+async fn model_policies_admitted_by_sql_match_rust(#[future] fresh_database: MigrationFixture) {
+	use aidash_domain::{
+		model::ModelConfig,
+		registry::{
+			Entry,
+			fields::{MODEL_REGISTRATION, OnRegister},
+		},
+	};
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let mut checks = vec![];
+	for name in [
+		"registry_model_config",
+		"registry_model_cache_mode",
+		"registry_model_wire_api",
+	] {
+		let definition = constraint_definition(&pool, name).await;
+		let expression = definition.strip_prefix("CHECK ").expect(name);
+		// A CHECK that evaluates to NULL admits the row.
+		checks.push(format!("COALESCE({expression}, true)"));
+	}
+	let admits = format!(
+		"SELECT {} FROM (SELECT 'model'::text AS kind, $1::jsonb AS metadata) AS registry",
+		checks.join(" AND ")
+	);
+	let mut words = BTreeSet::from(["unknown@99".to_owned()]);
+	schema_words(
+		&serde_json::to_value(schemars::schema_for!(ModelConfig)).unwrap(),
+		&mut words,
+	);
+
+	// Act
+	let mut differences = vec![];
+	for (model_id, words) in [
+		("anthropic/claude-haiku-5.5", words),
+		// Registration derives no Cache Mode here, and only Rust knows which
+		// slugs accept a named one.
+		("google/gemini-3.8-flash", BTreeSet::new()),
+	] {
+		for (field, _) in MODEL_REGISTRATION
+			.iter()
+			.filter(|(_, class)| !matches!(class, OnRegister::Authored))
+		{
+			let mut admitted = 0;
+			for value in words
+				.iter()
+				.map(|word| Some(json!(word)))
+				.chain([None, Some(Value::Null)])
+			{
+				let mut entry: Entry = serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Fixture"},"config":{"provider":"openrouter","provider_credential":"openrouter","model_id":model_id,"endpoint":"https://openrouter.ai/api/v1","context_window":200_000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}})).unwrap();
+				if let Some(value) = &value {
+					entry.config[*field] = value.clone();
+				}
+				aidash_application::registry::apply_definition_defaults(
+					&mut NoDefinitions,
+					&mut entry,
+				)
+				.await;
+				let rust = serde_json::from_value::<ModelConfig>(entry.config.clone()).is_ok_and(
+					|model| {
+						model.validate_cache_mode().is_ok() && model.validate_wire_api().is_ok()
+					},
+				);
+				let sql: bool = sqlx::query_scalar(&admits)
+					.bind(json!({"config": entry.config}))
+					.fetch_one(&pool)
+					.await
+					.unwrap();
+				if rust != sql {
+					differences.push((model_id, *field, value, sql));
+				}
+				admitted += usize::from(rust);
+			}
+			assert!(admitted > 0, "no value of {field} was admitted");
+		}
+	}
+
+	// Assert
+	assert!(
+		differences.is_empty(),
+		"(model, field, value, admitted by SQL): add a Registry migration with every policy change: {differences:?}"
+	);
 }
 
 #[rstest]
@@ -8345,15 +8620,204 @@ async fn context_sources_migration_accepts_exact_native_policies_and_rejects_mis
 		("provider", json!("unavailable.provider")),
 		("operation", json!("skills")),
 		("query", json!("unknown@1")),
+		("query", json!("task-inputs@1")),
 		("required_home", json!("true")),
 	] {
 		let mut invalid = configured.clone();
 		invalid["context_source"][field] = value;
 		assert!(!accepts(invalid.clone()).await, "{invalid}");
 	}
+	let mut unnamed = configured.clone();
+	unnamed["context_source"]
+		.as_object_mut()
+		.unwrap()
+		.remove("query");
+	assert!(
+		!accepts(unnamed).await,
+		"a stored declaration names its policy"
+	);
 	let mut unknown = configured;
 	unknown["context_source"]["unknown"] = json!(true);
 	assert!(!accepts(unknown).await);
+}
+
+/// The retired Query Policy leaves the contract only once nothing stored still
+/// uses it, by name or by the omission that meant it. Built-in Memory is exempt,
+/// since every earlier local Run pins it.
+#[rstest]
+#[tokio::test]
+async fn the_retired_query_policy_refuses_the_upgrade_while_still_stored(
+	#[future] fresh_database: MigrationFixture,
+) {
+	use aidash_server::apps::registry::{models::Definition, services::states::DefinitionKind};
+	// Arrange: the contract as it was before the retirement.
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|m| m.app_label == "registry" && m.name == "0132_accepted_inputs_query_policy")
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	let config = json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"},
+		"context_source":{"provider":"aidash.native-context/1","operation":"workspace_retrieval",
+			"tools":{"read":[],"write":[],"detail":null},"query":"task-inputs@1"}});
+	let with_query = |query: Option<&str>| {
+		let mut config = config.clone();
+		let declaration = config["context_source"].as_object_mut().unwrap();
+		match query {
+			Some(query) => declaration.insert("query".into(), json!(query)),
+			None => declaration.remove("query"),
+		};
+		config
+	};
+	let accepts = || {
+		contract_accepts(
+			&pool,
+			"aidash_context_is_valid",
+			vec![config.clone(), json!("source")],
+		)
+	};
+	assert!(accepts().await, "rollback restores the earlier contract");
+	let pinned = |id: &str, declaration: serde_json::Value| {
+		json!({"binding_snapshot":{"definitions":[{"definition":{"id":id,"kind":"memory","config":{
+			"context_source":declaration}}}]}})
+	};
+
+	// Act / Assert: a stored definition refuses the upgrade.
+	let undeclared = json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}});
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let mut connection = lease.handle();
+	for (id, config) in [
+		("named", config.clone()),
+		("omitted", with_query(None)),
+		("current", with_query(Some("accepted-inputs-first@1"))),
+		("undeclared", undeclared),
+	] {
+		let stored = Definition::build()
+			.tenant("acme")
+			.id(id)
+			.version("1.0.0")
+			.kind(DefinitionKind::Source)
+			.metadata(
+				json!({"id":id,"version":"1.0.0","kind":"source","name":{"en":"Recent"},
+					"description":{"en":"Migration test"},"config":config})
+				.into(),
+			)
+			.finish();
+		Definition::objects()
+			.create_with_conn(&mut connection, &stored)
+			.await
+			.unwrap();
+	}
+	let mut refused = async |reason: &str| {
+		let error = executor
+			.apply_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains(reason), "{error}");
+	};
+	// The fixture writes directly, outside the workflows that own these tables.
+	sqlx::query("ALTER TABLE registry DISABLE TRIGGER USER")
+		.execute(&pool)
+		.await
+		.unwrap();
+	// Each of the two alone is enough.
+	for id in ["named", "omitted"] {
+		refused("definitions use task-inputs@1").await;
+		assert!(accepts().await, "a refused upgrade keeps the contract");
+		sqlx::query("DELETE FROM registry WHERE id = $1")
+			.bind(id)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+	sqlx::query("ALTER TABLE registry ENABLE TRIGGER USER")
+		.execute(&pool)
+		.await
+		.unwrap();
+
+	// A published package that names the policy is immutable history. It stays
+	// and never blocks the upgrade, with its own triggers in force.
+	sqlx::query("ALTER TABLE marketplace_versions DISABLE TRIGGER USER")
+		.execute(&pool)
+		.await
+		.unwrap();
+	let manifest = json!({"entity":{"kind":"source","config":config}}).to_string();
+	sqlx::query("INSERT INTO marketplace_versions (key, document, repository, owner, package_id, version, kind, source_id, source_version, source_content) VALUES ('fixture', $1, 'r', 'o', 'p', '1', 'source', 'a', '1', '')")
+		.bind(json!({"manifest_source":manifest})).execute(&pool).await.unwrap();
+	sqlx::query("ALTER TABLE marketplace_versions ENABLE TRIGGER USER")
+		.execute(&pool)
+		.await
+		.unwrap();
+	sqlx::query("DELETE FROM marketplace_versions WHERE key = 'fixture'")
+		.execute(&pool)
+		.await
+		.expect_err("a published package cannot be deleted");
+
+	// A Run that pins such a definition does refuse it. A stand-in holds the snapshots, apart from the
+	// Task executions' lifecycle constraints.
+	sqlx::query("ALTER TABLE public.task_executions RENAME TO saved_task_executions")
+		.execute(&pool)
+		.await
+		.unwrap();
+	sqlx::query("CREATE TABLE public.task_executions (context jsonb NOT NULL)")
+		.execute(&pool)
+		.await
+		.unwrap();
+	for (id, declaration) in [
+		("aidash.memory", json!({"query":"task-inputs@1"})),
+		("tenant.current", json!({"query":"accepted-inputs-first@1"})),
+		("tenant.undeclared", serde_json::Value::Null),
+		("tenant.named", json!({"query":"task-inputs@1"})),
+		("tenant.omitted", json!({})),
+	] {
+		sqlx::query("INSERT INTO public.task_executions (context) VALUES ($1)")
+			.bind(pinned(id, declaration))
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+	for id in ["tenant.named", "tenant.omitted"] {
+		refused("Runs pin definitions that use task-inputs@1").await;
+		sqlx::query("DELETE FROM public.task_executions WHERE strpos(context::text, $1) > 0")
+			.bind(id)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+
+	// What is left names the current policy, declares none, or is the built-in
+	// Memory of an earlier Run, so the upgrade applies and keeps every row.
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(!accepts().await);
+	let kept: Vec<String> = sqlx::query_scalar(
+		"SELECT id FROM registry WHERE id IN ('named','omitted','current','undeclared') ORDER BY id",
+	)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(kept, ["current", "undeclared"]);
+	let packages: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM marketplace_versions WHERE key = 'fixture'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(packages, 1);
 }
 
 #[rstest]
@@ -8515,8 +8979,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_external_agent_profile_holds"),
-			("execution", "0324_external_agent_profile_holds_state"),
+			("execution", "0323_task_settlements"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8600,6 +9065,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0151_app_aidash_data_row_level_security"),
 			("workspaces", "0152_app_aidash_data_state"),
 			("workspaces", "0153_merge_heartbeats_and_app_data"),
+			("workspaces", "0154_task_abandoned_by_run"),
+			("workspaces", "0155_deliverable_lineage_taint"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -8801,8 +9268,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_external_agent_profile_holds"),
-			("execution", "0324_external_agent_profile_holds_state"),
+			("execution", "0323_task_settlements"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8886,6 +9354,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0151_app_aidash_data_row_level_security"),
 			("workspaces", "0152_app_aidash_data_state"),
 			("workspaces", "0153_merge_heartbeats_and_app_data"),
+			("workspaces", "0154_task_abandoned_by_run"),
+			("workspaces", "0155_deliverable_lineage_taint"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -9095,8 +9565,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_external_agent_profile_holds"),
-			("execution", "0324_external_agent_profile_holds_state"),
+			("execution", "0323_task_settlements"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9180,6 +9651,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0151_app_aidash_data_row_level_security"),
 			("workspaces", "0152_app_aidash_data_state"),
 			("workspaces", "0153_merge_heartbeats_and_app_data"),
+			("workspaces", "0154_task_abandoned_by_run"),
+			("workspaces", "0155_deliverable_lineage_taint"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -9375,6 +9848,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0151_app_aidash_data_row_level_security"),
 			("workspaces", "0152_app_aidash_data_state"),
 			("workspaces", "0153_merge_heartbeats_and_app_data"),
+			("workspaces", "0154_task_abandoned_by_run"),
+			("workspaces", "0155_deliverable_lineage_taint"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -9859,8 +10334,9 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_external_agent_profile_holds"),
-			("execution", "0324_external_agent_profile_holds_state"),
+			("execution", "0323_task_settlements"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -10053,8 +10529,9 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_external_agent_profile_holds"),
-			("execution", "0324_external_agent_profile_holds_state"),
+			("execution", "0323_task_settlements"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -10224,8 +10701,9 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_external_agent_profile_holds"),
-			("execution", "0324_external_agent_profile_holds_state"),
+			("execution", "0323_task_settlements"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -10395,8 +10873,9 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_external_agent_profile_holds"),
-			("execution", "0324_external_agent_profile_holds_state"),
+			("execution", "0323_task_settlements"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10678,8 +11157,9 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_external_agent_profile_holds"),
-			("execution", "0324_external_agent_profile_holds_state"),
+			("execution", "0323_task_settlements"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
 		])
 		.await;
 
@@ -10876,8 +11356,9 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_external_agent_profile_holds"),
-			("execution", "0324_external_agent_profile_holds_state"),
+			("execution", "0323_task_settlements"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -11612,8 +12093,9 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_external_agent_profile_holds"),
-			("execution", "0324_external_agent_profile_holds_state"),
+			("execution", "0323_task_settlements"),
+			("execution", "0324_external_agent_profile_holds"),
+			("execution", "0325_external_agent_profile_holds_state"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -12439,6 +12921,8 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0129_queue_resume_tool"),
 			("registry", "0130_collection_tools"),
 			("registry", "0131_merge_registry_tools_and_keyless_output"),
+			("registry", "0132_accepted_inputs_query_policy"),
+			("registry", "0133_conductor_decision_tools"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -12688,6 +13172,9 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 		("collection_rule_set", "0130_collection_tools"),
 		("record_query", "0130_collection_tools"),
 		("record_write", "0130_collection_tools"),
+		("taint_confirm", "0133_conductor_decision_tools"),
+		("taint_waive", "0133_conductor_decision_tools"),
+		("pilot_decide", "0133_conductor_decision_tools"),
 	] {
 		let entry = entries
 			.iter()
@@ -13798,7 +14285,7 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 		.rollback_migrations(&[migration_in(
 			&history,
 			"execution",
-			"0324_external_agent_profile_holds_state",
+			"0325_external_agent_profile_holds_state",
 		)])
 		.await
 		.unwrap();
@@ -13806,10 +14293,20 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 		.rollback_migrations(&[migration_in(
 			&history,
 			"execution",
-			"0323_external_agent_profile_holds",
+			"0324_external_agent_profile_holds",
 		)])
 		.await
 		.unwrap();
+	// The lineage migration depends on the settlement tables, so it goes first.
+	for (app, name) in [
+		("workspaces", "0155_deliverable_lineage_taint"),
+		("execution", "0323_task_settlements"),
+	] {
+		executor
+			.rollback_migrations(&[migration_in(&history, app, name)])
+			.await
+			.unwrap();
+	}
 	executor
 		.rollback_migrations(&[migration_in(
 			&history,
@@ -14054,6 +14551,8 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		context_reason: None,
 		summary_exhaustion: None,
 		declinable_call: None,
+		wait_resolver: None,
+		intervention: None,
 	};
 	let mut seed = pool.begin().await.unwrap();
 	sqlx::query("SET LOCAL session_replication_role = replica")
@@ -14076,7 +14575,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		.rollback_migrations(&[migration_in(
 			&history,
 			"execution",
-			"0324_external_agent_profile_holds_state",
+			"0325_external_agent_profile_holds_state",
 		)])
 		.await
 		.unwrap();
@@ -14084,10 +14583,20 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		.rollback_migrations(&[migration_in(
 			&history,
 			"execution",
-			"0323_external_agent_profile_holds",
+			"0324_external_agent_profile_holds",
 		)])
 		.await
 		.unwrap();
+	// The lineage migration depends on the settlement tables, so it goes first.
+	for (app, name) in [
+		("workspaces", "0155_deliverable_lineage_taint"),
+		("execution", "0323_task_settlements"),
+	] {
+		executor
+			.rollback_migrations(&[migration_in(&history, app, name)])
+			.await
+			.unwrap();
+	}
 	executor
 		.rollback_migrations(&[migration_in(
 			&history,
@@ -14390,4 +14899,97 @@ async fn ask_delivery_column_roundtrips(#[future] fresh_database: MigrationFixtu
 				.unwrap();
 		}
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn lineage_reversal_refuses_while_corrections_of_closed_threads_or_taints_exist(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange: a Task that corrects a closed Thread, and a confirmed taint.
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let task = Uuid::new_v4();
+	let mut tx = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL session_replication_role = replica")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO tasks (id, tenant, thread_id, title, description, created_by, requirements)
+		 VALUES ($1, 'acme', $2, 'Correct', 'Fix row 12', 'alice', $3)",
+	)
+	.bind(task)
+	.bind(Uuid::new_v4())
+	.bind(json!({"corrects_closed_root_deliverable": {
+		"root_thread_id": Uuid::new_v4(),
+		"deliverable_ids": [Uuid::new_v4()],
+		"reason": "Row 12 is wrong",
+	}}))
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	sqlx::query(
+		"INSERT INTO workspace_deliverable_lineage_events
+		 (id, tenant, root_task_id, event_kind, source_event_id, deliverable_id, payload)
+		 VALUES ($1, 'acme', $2, 'taint', $3, $4, '{}'::jsonb)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.execute(&pool)
+	.await
+	.unwrap();
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let migration = source
+		.get_migration("workspaces", "0155_deliverable_lineage_taint")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(source.all_migrations().await.unwrap());
+	let upgraded = constraint_definition(&pool, "tasks_content").await;
+
+	// Act / Assert: each kind of record refuses by name and nothing changes.
+	for (reason, remove) in [
+		("Tasks correct a closed Thread", "DELETE FROM tasks"),
+		(
+			"confirmed Deliverable Taints exist",
+			"DELETE FROM workspace_deliverable_lineage_events",
+		),
+	] {
+		let error = executor
+			.rollback_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains(reason), "{error}");
+		assert_eq!(
+			constraint_definition(&pool, "tasks_content").await,
+			upgraded
+		);
+		sqlx::query(remove).execute(&pool).await.unwrap();
+	}
+
+	// Act / Assert: without them the reversal and the upgrade both run.
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(
+		!constraint_definition(&pool, "tasks_content")
+			.await
+			.contains("corrects_closed_root_deliverable")
+	);
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert_eq!(
+		constraint_definition(&pool, "tasks_content").await,
+		upgraded
+	);
 }

@@ -505,7 +505,8 @@ impl Controller {
 				let mut line = canonical_json(
 					&json!({"permission_answer": {"id": request_id, "answer": answer}}),
 					false,
-				);
+				)
+				.into_bytes();
 				line.push(b'\n');
 				if tx.send(line).is_err() {
 					entry["state"] = json!("closed");

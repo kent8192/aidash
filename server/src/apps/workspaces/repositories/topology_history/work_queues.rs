@@ -2465,6 +2465,7 @@ pub(super) async fn reconstruct_at(
 			circuit_broken: recorded_q.circuit_broken,
 			// Replay keeps whether a hold was on, not its live detail.
 			breaker_hold: None,
+			pilot: None,
 			sign_in_hold: recorded_q.sign_in_hold,
 			outage_hold: recorded_q.outage_hold,
 			profile_holds: recorded_q.profile_holds.unwrap_or_default(),

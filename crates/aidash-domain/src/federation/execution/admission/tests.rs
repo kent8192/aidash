@@ -596,3 +596,11 @@ fn a_retained_protected_stop_never_overrides_a_stronger_resolver() {
 	run.intervention = Some(Kind::SafetyStop.summary(Uuid::from_u128(3), true));
 	assert_eq!(run.progress_owner(), ProgressOwner::HumanProtectedStop);
 }
+
+/// A failed Run goes on only through its settlement, which carries the checks
+/// (ADR 0253 Section 5.3). A completion message cannot name one.
+#[test]
+fn no_control_resumes_a_run_by_its_completion_message() {
+	let old = serde_json::json!({"resume_goal":{"message_id":Uuid::from_u128(1)}});
+	assert!(serde_json::from_value::<RemoteExecutionControl>(old).is_err());
+}

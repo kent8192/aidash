@@ -31,6 +31,15 @@ impl ToolOperations for Operations {
 		"aidash://fixture".parse().unwrap()
 	}
 
+	async fn memory_amend(
+		&self,
+		_: &str,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		self.record("memory_amend");
+		Ok(json!({"revision":edit.expected_revision+1}))
+	}
+
 	async fn journal_query(
 		&self,
 		code: &str,
@@ -2972,4 +2981,57 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 		));
 	}
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["lookup"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn memory_amend_refuses_model_verification_conductor_and_background_duty(
+	mut fixture: Fixture,
+) {
+	let tool = &builtins()["memory_amend"];
+	let mut input = json!({"scope":"tenant","path":"a","operation":"create","content":"A","reason":"B","expected_revision":0,"idempotency_key":"C","verified":true});
+	assert!(
+		super::check_call_arguments("memory_amend", &tool.specification().parameters, &input)
+			.is_err()
+	);
+	input.as_object_mut().unwrap().remove("verified");
+	super::check_call_arguments("memory_amend", &tool.specification().parameters, &input).unwrap();
+	let ctx = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	assert_eq!(
+		tool.invoke(&ctx, input.clone(), "normal").await.unwrap()["revision"],
+		1
+	);
+	assert_eq!(
+		fixture.operations.calls.lock().unwrap().pop(),
+		Some("memory_amend")
+	);
+	fixture
+		.run
+		.context
+		.standing_instructions
+		.get_or_insert_with(Default::default)
+		.duty = "scheduled".into();
+	for conductor in [false, true] {
+		if conductor {
+			fixture.run.context.standing_instructions = None;
+			fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+			fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+		}
+		assert!(matches!(
+			tool.invoke(
+				&ToolContext {
+					run: &fixture.run,
+					operations: &fixture.operations
+				},
+				input.clone(),
+				"k"
+			)
+			.await,
+			Err(Error::Forbidden)
+		));
+	}
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }

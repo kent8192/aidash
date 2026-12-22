@@ -77,16 +77,28 @@ pub(super) async fn tenant_shareable(
 	tenant: &str,
 	doc: &Document,
 	refs: &Sources,
-) -> Result<bool> {
+) -> Result<Admission> {
 	if doc.revoked
 		|| !matches!(doc.scope_kind.as_str(), "node" | "tenant")
 		|| value_restricted(&doc.metadata.0)
-		|| refs.is_empty()
 	{
-		return Ok(false);
+		return Ok(Admission::Refused);
 	}
-	if !admit(tx, tenant, refs, None, false).await? {
-		return Ok(false);
+	sources_shareable(tx, tenant, refs).await
+}
+
+/// Whether a Tenant may use text that rests on exactly these sources.
+pub(super) async fn sources_shareable(
+	tx: &mut Tx,
+	tenant: &str,
+	refs: &Sources,
+) -> Result<Admission> {
+	if refs.is_empty() {
+		return Ok(Admission::Refused);
+	}
+	let admission = fences::decide(tx, tenant, refs, None, false).await?;
+	if admission == Admission::Refused {
+		return Ok(admission);
 	}
 	for r in refs {
 		let Some(src) = Source::objects()
@@ -97,7 +109,7 @@ pub(super) async fn tenant_shareable(
 			.map_err(FrameworkError::from)?
 			.pop()
 		else {
-			return Ok(false);
+			return Ok(Admission::Refused);
 		};
 		let grant_scope = if let Some(gid) = r.grant_id {
 			let Some(grant) = Grant::objects()
@@ -108,13 +120,13 @@ pub(super) async fn tenant_shareable(
 				.map_err(FrameworkError::from)?
 				.pop()
 			else {
-				return Ok(false);
+				return Ok(Admission::Refused);
 			};
 			if grant.revoked_at.is_some()
 				|| grant.source_id != r.source_id
 				|| grant.source_revision != r.source_revision
 			{
-				return Ok(false);
+				return Ok(Admission::Refused);
 			}
 			Some(grant.scope_kind)
 		} else {
@@ -125,10 +137,10 @@ pub(super) async fn tenant_shareable(
 			value_restricted(&src.metadata.0),
 			grant_scope.as_deref(),
 		) {
-			return Ok(false);
+			return Ok(Admission::Refused);
 		}
 	}
-	Ok(true)
+	Ok(admission)
 }
 
 /// Automatically draft an unapproved `Skill` or Open-Seat `Playbook` candidate
@@ -621,7 +633,7 @@ pub(crate) async fn distill_tenant(pool: &Pool, tenant: &str) -> Result<TenantDr
 			continue;
 		}
 		let refs = sources(&mut tx, &doc).await?;
-		if tenant_shareable(&mut tx, tenant, &doc, &refs).await? {
+		if tenant_shareable(&mut tx, tenant, &doc, &refs).await? == Admission::Granted {
 			let path = root(&doc);
 			if !path.is_empty() {
 				paths.insert(path);

@@ -43,6 +43,10 @@ pub struct Delivery {
 	pub verified_at_acceptance: bool,
 	#[serde(default)]
 	pub reported_block: bool,
+	/// Post-settlement consumer-authority verification receipt bound directly to
+	/// this individual Delivery without waiting for a wave manifest (ADR 0253 Section 4).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub consumer_receipt: Option<crate::settlement::ConsumerReceipt>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -137,7 +141,49 @@ impl Delivery {
 			lost_message: None,
 			verified_at_acceptance: false,
 			reported_block: false,
+			consumer_receipt: None,
 		}
+	}
+
+	/// Bind a verified [`crate::settlement::ConsumerReceipt`] directly to this
+	/// individual Delivery without waiting for sibling items or a wave manifest.
+	/// It proves the bytes, not the recipient's decision about them, so evidence
+	/// an acceptance still waits for stays open.
+	pub fn bind_consumer_receipt(
+		&mut self,
+		queue: &str,
+		item_id: &str,
+		receipt: crate::settlement::ConsumerReceipt,
+	) -> Result<crate::settlement::DeliverableBinding, &'static str> {
+		let binding = receipt.binding();
+		if binding.route.queue.queue() != queue || binding.delivery.item_id != item_id {
+			return Err("ConsumerReceipt belongs to another Work Queue item.");
+		}
+		if !self.delivered() {
+			return Err("Cannot bind a ConsumerReceipt before the delivery reaches its recipient.");
+		}
+		if !binding.route.endpoints.is_consumer(&self.recipient) {
+			return Err("ConsumerReceipt consumer does not match this delivery's recipient.");
+		}
+		let deliverable_id = receipt.deliverable_id();
+		self.consumer_receipt = Some(receipt);
+		Ok(crate::settlement::DeliverableBinding::WorkQueueDelivery {
+			deliverable_id,
+			queue: queue.to_owned(),
+			item_id: item_id.to_owned(),
+			recipient: self.recipient.clone(),
+			delivery_version: self.version(),
+		})
+	}
+
+	/// Convert the bound [`crate::settlement::ConsumerReceipt`], if present, into
+	/// a lineage [`crate::settlement::DeliverableBinding::ConsumerVerified`] fact.
+	pub fn consumer_verified_binding(&self) -> Option<crate::settlement::DeliverableBinding> {
+		self.consumer_receipt.clone().map(|receipt| {
+			crate::settlement::DeliverableBinding::ConsumerVerified {
+				receipt: Box::new(receipt),
+			}
+		})
 	}
 
 	/// An outgoing handoff binds a Task before the host contacts the peer.
@@ -224,6 +270,8 @@ impl Delivery {
 			&& matches!(next.reason, Some(Reason::Access | Reason::UnconfirmedReply));
 		self.verified_at_acceptance = false;
 		self.reported_block = false;
+		// The receipt proves the version it was read at (ADR 0253 Section 4).
+		self.consumer_receipt = None;
 		self.decisions.push(next);
 		Ok(())
 	}

@@ -911,6 +911,26 @@ async fn abandon_request(
 			completion.harness_failure = Some(reason.clone());
 			completion.outcome_reason = Some(reason);
 			completion.verdict = None;
+			// The Task ends first and settles the attempt, so the cause has to
+			// be on the Run before it.
+			run.causes.terminal_cause = Some(TerminalCause::new(TerminalKind::SettleFailed));
+			native::query(
+				&Query::update()
+					.table(Alias::new("task_executions"))
+					.value_expr(
+						Alias::new("causes"),
+						Expr::cust_with_values(
+							"causes || ?::jsonb",
+							[Expr::value(serde_json::json!({
+								"terminal_cause": run.causes.terminal_cause,
+							}))],
+						),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(run.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await?;
 			let (_, message) = store
 				.complete_in(
 					tx,
@@ -928,7 +948,6 @@ async fn abandon_request(
 				.await?;
 			run.context.final_completion = Some(Box::new(message));
 			run.state = RunState::Failed(TerminalState {});
-			run.causes.terminal_cause = Some(TerminalCause::new(TerminalKind::SettleFailed));
 			run.causes.current_wait = None;
 			run.context.goal_transcript = None;
 			let (saved, closed, wakes) = store

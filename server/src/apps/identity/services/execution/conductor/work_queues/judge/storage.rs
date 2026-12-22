@@ -331,7 +331,13 @@ pub(super) async fn plan_live_pod_targets(
 	}
 	let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
 		Ok(binding) => binding,
-		Err(Error::NotFound(_) | Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_)) => {
+		Err(
+			Error::NotFound(_)
+			| Error::Conflict(_)
+			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Unavailable(_),
+		) => {
 			return Ok(Vec::new());
 		}
 		Err(error) => return Err(error),
@@ -392,7 +398,11 @@ async fn inspect_work_file(
 		let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
 			Ok(binding) => binding,
 			Err(
-				Error::NotFound(_) | Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_),
+				Error::NotFound(_)
+				| Error::Conflict(_)
+				| Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Unavailable(_),
 			) => return Ok(StorageProbe::Unavailable),
 			Err(error) => return Err(error),
 		};
@@ -433,6 +443,7 @@ async fn inspect_live_pod(f: &Federation, target: LivePodTarget) -> Result<Stora
 			Error::NotFound(_)
 			| Error::Conflict(_)
 			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::Unavailable(_)
 			| Error::Invalid(_),
 		) => return Ok(StorageProbe::Unavailable),

@@ -82,7 +82,9 @@ pub async fn recheck(
 				entry: Box::new(entry),
 				seat: Box::new(seat),
 			}),
-			Ok(_) | Err(Error::Forbidden) => Ok(UseRecheck::Blocked(seat.entry)),
+			Ok(_) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				Ok(UseRecheck::Blocked(seat.entry))
+			}
 			Err(error) => Err(error),
 		};
 	}
@@ -125,7 +127,7 @@ async fn approved_agent(
 	};
 	match scope.catalog(&reference, "agent.execute").await {
 		Ok(entry) => Ok(Ok(entry)),
-		Err(Error::Forbidden) => Ok(Err(reference)),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(Err(reference)),
 		Err(error) => Err(error),
 	}
 }
@@ -183,7 +185,9 @@ async fn check_binding(
 		};
 		let mut current = match current {
 			Ok(current) => current,
-			Err(Error::Forbidden) => return Ok(UseRecheck::Blocked(saved.identity.local())),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				return Ok(UseRecheck::Blocked(saved.identity.local()));
+			}
 			Err(error) => return Err(error),
 		};
 		// A Built-in agent is stored without binding normalization; admission
@@ -191,6 +195,10 @@ async fn check_binding(
 		if current.binding_normalization.is_none() && current.kind == "agent" {
 			current.binding_normalization = saved.definition.binding_normalization.clone();
 		}
+		let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
+			current,
+			&saved.definition,
+		);
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?) != saved.digest {
 			return Err(if is_reference_embedding {
 				embedding_unavailable()
@@ -261,7 +269,9 @@ pub async fn authorize_target(
 			scope.check_pinned(&entry).await?;
 			Ok(AuthorizedRunTarget::External(seat))
 		}
-		UseRecheck::Blocked(_) => Err(Error::Forbidden),
+		UseRecheck::Blocked(_) => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		)),
 		UseRecheck::EmbeddingUnavailable(_) => Err(embedding_unavailable()),
 	}
 }

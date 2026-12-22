@@ -13,7 +13,8 @@ use reinhardt::db::backends::TransactionExecutor;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-use crate::apps::execution::repositories::interventions;
+use crate::apps::execution::repositories::{interventions, settlement::terminal::Ending};
+use aidash_domain::settlement::{CancelReason, NonEmptyReason};
 use aidash_domain::topology::journal::{DeferredStops, State, Stop};
 use reinhardt::query::{
 	Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
@@ -151,12 +152,21 @@ pub(crate) async fn apply_stop(
 		match effect {
 			Effect::CancelItemTask { task } | Effect::CancelParticipantTask { task } => {
 				if !protected.contains(task) {
-					transition_terminal(tx, store, *task, TaskStatus::Cancelled).await?;
+					transition_terminal(
+						tx,
+						store,
+						*task,
+						TaskStatus::Cancelled,
+						&Ending::cancelled(stopped(parent)?),
+					)
+					.await?;
 				}
 			}
 			Effect::FailItemTask { task } => {
 				if !protected.contains(task) {
-					transition_terminal(tx, store, *task, TaskStatus::Failed).await?;
+					// Why comes from what the item's Participants settled as.
+					transition_terminal(tx, store, *task, TaskStatus::Failed, &Ending::default())
+						.await?;
 				}
 			}
 			Effect::CancelRun { run } => {
@@ -172,7 +182,8 @@ pub(crate) async fn apply_stop(
 			}
 			Effect::RequestNodeStop { task } => {
 				if !protected.contains(task) {
-					close_open_node_task(tx, store, *task).await?;
+					close_open_node_task(tx, store, *task, &Ending::cancelled(stopped(parent)?))
+						.await?;
 				}
 			}
 		}
@@ -244,11 +255,23 @@ pub(crate) async fn queue_stop(
 	Ok(deferred)
 }
 
+/// Why a stop of the Card's work cancels a Task.
+fn stopped(parent: bool) -> Result<CancelReason> {
+	Ok(if parent {
+		CancelReason::ParentEnded
+	} else {
+		CancelReason::ConductorStopped {
+			reason: NonEmptyReason::parse("The Card no longer needs this work.")?,
+		}
+	})
+}
+
 async fn transition_terminal(
 	tx: &mut dyn TransactionExecutor,
 	store: &crate::store::Store,
 	task_id: Uuid,
 	next: TaskStatus,
+	ending: &Ending<'_>,
 ) -> Result<()> {
 	let task = goals::task(tx, task_id, false).await?;
 	if task.status.is_terminal() {
@@ -256,7 +279,7 @@ async fn transition_terminal(
 	}
 	let owner = task.owner.as_deref().unwrap_or(&task.created_by);
 	store
-		.transition_item_task_in(tx, task_id, task.revision, owner, next)
+		.transition_item_task_in(tx, task_id, task.revision, owner, next, ending)
 		.await?;
 	Ok(())
 }
@@ -265,6 +288,7 @@ async fn close_open_node_task(
 	tx: &mut dyn TransactionExecutor,
 	store: &crate::store::Store,
 	task_id: Uuid,
+	ending: &Ending<'_>,
 ) -> Result<()> {
 	let task = goals::task(tx, task_id, false).await?;
 	// Unclaimed remote Node work is cancelled immediately in the DB; claimed
@@ -272,7 +296,14 @@ async fn close_open_node_task(
 	if task.status == TaskStatus::Open {
 		let owner = task.owner.as_deref().unwrap_or(&task.created_by);
 		store
-			.transition_item_task_in(tx, task_id, task.revision, owner, TaskStatus::Cancelled)
+			.transition_item_task_in(
+				tx,
+				task_id,
+				task.revision,
+				owner,
+				TaskStatus::Cancelled,
+				ending,
+			)
 			.await?;
 	}
 	Ok(())

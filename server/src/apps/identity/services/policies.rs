@@ -207,7 +207,12 @@ impl PendingReviews {
 				(access.node, access.node_address, access.approved_catalog) = previous;
 				match current {
 					Ok(current) => entry.insert(current),
-					Err(Error::Forbidden | Error::NotFound(_) | Error::Invalid(_)) => {
+					Err(
+						Error::Forbidden
+						| Error::ForbiddenBecause(_)
+						| Error::NotFound(_)
+						| Error::Invalid(_),
+					) => {
 						return Ok(None);
 					}
 					Err(error) => return Err(error),
@@ -772,7 +777,12 @@ pub(crate) async fn refresh_requests_on_node(
 		let root = crate::registry::EntityRef { id, version };
 		let current = match request_review_for(access, store, deployment, node, &root).await {
 			Ok(current) => current,
-			Err(Error::Forbidden | Error::NotFound(_) | Error::Invalid(_)) => continue,
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::NotFound(_)
+				| Error::Invalid(_),
+			) => continue,
 			Err(error) => return Err(error),
 		};
 		refresh_requests_for_review(access, &identity.tenant, node, &root, &current, &actor)
@@ -1464,7 +1474,7 @@ impl PolicyAdministration {
 			.await
 			{
 				Ok(current) => current,
-				Err(Error::Forbidden | Error::NotFound(_)) => return Err(Error::Forbidden),
+				Err(Error::NotFound(_)) => return Err(Error::Forbidden),
 				Err(error) => return Err(error),
 			};
 			if current.ready {
@@ -1535,7 +1545,12 @@ impl PolicyAdministration {
 					{
 						Ok(current) => Some(current),
 						// An unreviewable root still lists, without a review.
-						Err(Error::Forbidden | Error::NotFound(_) | Error::Invalid(_)) => None,
+						Err(
+							Error::Forbidden
+							| Error::ForbiddenBecause(_)
+							| Error::NotFound(_)
+							| Error::Invalid(_),
+						) => None,
 						Err(error) => return Err(error),
 					}
 				} else {

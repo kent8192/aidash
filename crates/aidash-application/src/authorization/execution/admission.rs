@@ -28,7 +28,9 @@ async fn admit_pinned(
 	requested: &EntityRef,
 	delegation: bool,
 ) -> Result<(Task, EntityRef)> {
-	let task = scope.task(task_id).await?.ok_or(Error::Forbidden)?;
+	let task = scope.task(task_id).await?.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+	))?;
 	let agent = if requested.is_latest() {
 		let thread = scope.thread(task.thread_id).await?;
 		scope.set_context(thread.attributes.clone());
@@ -94,7 +96,9 @@ async fn admit_pinned(
 				.get(&identity.subject)
 				.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 	} else {
 		let mut subjects = scope.subjects().to_vec();
@@ -104,7 +108,9 @@ async fn admit_pinned(
 	scope.require(&thread, "thread.read").await?;
 	let entry = scope.executable_entry(agent).await?;
 	if !scope.active_installation(&entry).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CapabilityUnapproved,
+		));
 	}
 	if entry.kind != "agent" {
 		return Err(Error::Invalid("executor must be an agent".into()));

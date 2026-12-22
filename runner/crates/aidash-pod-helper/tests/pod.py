@@ -195,8 +195,10 @@ def test_browser():
     (helpers / 'manifest.json').write_bytes(invoke('manifest').stdout)
     Path('/run/aidash').mkdir()
     sys.path.insert(0, '/runner/browser')
-    import session
-    path = session.mcp_socket('test')
+    import mcp_bridge
+    path = '/run/aidash/mcp-browser-test.sock'
+    assert mcp_bridge.command() == ['/.aidash-helpers/aidash-pod-helper', 'mcp']
+    session = mcp_bridge.load_mcp_session()
     script = """
 import json, sys
 for line in sys.stdin:
@@ -206,24 +208,24 @@ for line in sys.stdin:
             {'type':'text','text':m.get('params', {}).get('name','init')}]})), flush=True)
 """
     config = dict(command=[sys.executable, '-c', script], install='', env={}, plugin_data='.')
-    with subprocess.Popen([*session.mcp_bridge.command(), 'serve', path, json.dumps(config)],
+    with subprocess.Popen([*mcp_bridge.command(), 'serve', path, json.dumps(config)],
                           cwd=scratch) as bridge:
         try:
             for _ in range(200):
                 if Path(path).exists():
                     break
                 time.sleep(.02)
-            session.Browser.initialize_mcp(path)
-            answer = subprocess.run([sys.executable, '/runner/browser/ctl.py', 'call', 'test', '3'],
-                                    input=b'{"tool":"browser_snapshot"}', check=True,
-                                    capture_output=True, timeout=8)
-            assert json.loads(answer.stdout) == dict(is_error=False, content=[
-                dict(type='text', text='browser_snapshot')])
+            assert session.ping(path)
+            assert session.call(path, dict(id=1, method='initialize'), 3)['result']['content'][0]['text'] == 'init'
+            assert session.call(path, dict(method='notifications/initialized'), 3) == {}
+            answer = session.call(path, dict(id=2, method='tools/call',
+                                             params=dict(name='browser_snapshot', arguments={})), 3)
+            assert answer['result']['content'] == [dict(type='text', text='browser_snapshot')]
         finally:
             bridge.terminate()
             assert bridge.wait(timeout=7) == 0
     assert not Path(path).exists()
-    print('browser: session initialization and ctl.py CLI with mounted Rust bridge passed')
+    print('browser: session initialization and tool call through the mounted Rust bridge passed')
 
 
 if __name__ == '__main__':

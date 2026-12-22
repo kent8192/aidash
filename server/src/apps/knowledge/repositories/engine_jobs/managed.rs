@@ -212,6 +212,7 @@ pub(super) async fn schedule(store: &Store) -> Result<()> {
 			Ok(())
 			| Err(
 				Error::Forbidden
+				| Error::ForbiddenBecause(_)
 				| Error::CredentialForbidden(_)
 				| Error::Conflict(_)
 				| Error::BudgetExhausted { .. },
@@ -288,6 +289,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 				Ok(_) => resume_consolidation(&mut access, &consolidation).await?,
 				Err(
 					Error::Forbidden
+					| Error::ForbiddenBecause(_)
 					| Error::CredentialForbidden(_)
 					| Error::BudgetExhausted { .. }
 					| Error::Plan(_),
@@ -309,8 +311,13 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 	let discovered = access.finish(result).await?;
 	for run in discovered.runs {
 		match super::closing::schedule_run(store, run).await {
-			Ok(()) | Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
-			}
+			Ok(())
+			| Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::CredentialForbidden(_)
+				| Error::Conflict(_),
+			) => {}
 			Err(error) if error.is_transient_database() => return Err(error),
 			Err(error) => {
 				tracing::warn!(run_id = %run, %error, "closing extraction discovery failed")
@@ -322,6 +329,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 			Ok(())
 			| Err(
 				Error::Forbidden
+				| Error::ForbiddenBecause(_)
 				| Error::CredentialForbidden(_)
 				| Error::Conflict(_)
 				| Error::BudgetExhausted { .. },

@@ -13,11 +13,10 @@ fn stale_read_finishes_with_an_actionable_refusal() {
 			may_have_run: true,
 		}))
 	};
-	assert!(matches!(
-		stale_read(outage(ExecutionPodErrorCode::StaleGeneration)),
-		Error::Conflict(message) if message.contains("STALE_TASK_POD_READ")
-			&& message.contains("published attachment")
-	));
+	let err = stale_read(outage(ExecutionPodErrorCode::StaleGeneration));
+	assert!(matches!(err, Error::StaleTaskPodRead));
+	assert!(err.to_string().contains("STALE_TASK_POD_READ"));
+	assert!(err.to_string().contains("published attachment"));
 	assert!(matches!(
 		stale_read(outage(ExecutionPodErrorCode::PodUnavailable)),
 		Error::Port(_)
@@ -887,7 +886,12 @@ async fn inspecting_another_task_cannot_restart_its_pod() {
 		*refusal.lock().unwrap() = 1;
 		let result = invoke(&mut scope, &run, "file_read", input.clone(), "read").await;
 		assert!(
-			matches!(&result, Err(Error::Conflict(message)) if message.contains("STALE_TASK_POD_READ")),
+			matches!(&result, Err(Error::StaleTaskPodRead))
+				&& result
+					.as_ref()
+					.unwrap_err()
+					.to_string()
+					.contains("STALE_TASK_POD_READ"),
 			"{result:?}"
 		);
 	}
@@ -1780,4 +1784,29 @@ async fn delete_only_apply_patch_requires_write_authority_during_storage_hold() 
 	)
 	.await;
 	assert!(matches!(err, Err(Error::Conflict(ref msg)) if msg == "RUN_NOT_ACTIVE"));
+}
+
+/// A search meets the same moved Pod as a read (#1344): one call, its typed end
+/// and no second attempt under it. The harness turns the error into the answer
+/// that lets the Run go on.
+#[tokio::test]
+async fn a_search_of_a_moved_task_pod_ends_typed_after_one_call() {
+	use aidash_domain::settlement::{BoundaryFailure, PlacementFailureCode};
+
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("report.md", b"settled");
+	*runtime.stale.lock().unwrap() = 1;
+	let (mut scope, run, _) = invoke_fixture("file_search", json!({}));
+	scope.pod = Some(context(runtime.clone()));
+	let input = json!({"task":Uuid::new_v4(),"scope":"scratch","mode":"literal","query":"settled"});
+
+	let error = invoke(&mut scope, &run, "file_search", input, "final-check")
+		.await
+		.expect_err("a moved Task Pod must end the search");
+	assert!(matches!(error, Error::StaleTaskPodRead), "{error:?}");
+	assert_eq!(
+		crate::settlement_mappers::map_application_error(&error),
+		BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration)
+	);
+	assert_eq!(runtime.calls(), ["file_search"]);
 }

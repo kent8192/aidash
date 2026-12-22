@@ -161,6 +161,12 @@ pub const TABLES: &[Table] = &[
 	table("execution", "execution_task_layer_commands", TenantOwned),
 	table("execution", "execution_task_layer_sources", TenantOwned),
 	table("execution", "execution_task_capacity_waits", TenantOwned),
+	table("execution", "execution_task_settlements", TenantOwned),
+	table(
+		"execution",
+		"execution_external_effect_acknowledgements",
+		TenantOwned,
+	),
 	table("execution", "execution_space_base_versions", TenantOwned),
 	table("execution", "core_objects", TenantOwned),
 	table("execution", "core_previews", TenantOwned),
@@ -565,6 +571,11 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "tasks", TenantOwned),
 	table("workspaces", "threads", TenantOwned),
 	table("workspaces", "thread_queue_limits", TenantOwned),
+	table(
+		"workspaces",
+		"workspace_deliverable_lineage_events",
+		TenantOwned,
+	),
 ];
 
 #[cfg(test)]

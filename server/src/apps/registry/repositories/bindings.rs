@@ -304,10 +304,12 @@ pub(crate) async fn check_task_model(
 				result => result,
 			}
 		}
-		Err(Error::Forbidden | Error::AuthorityRefused(_)) => Err(TaskModelUnusable {
-			reasons: vec!["The current authority cannot use this model".into()],
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::AuthorityRefused(_)) => {
+			Err(TaskModelUnusable {
+				reasons: vec!["The current authority cannot use this model".into()],
+			}
+			.into())
 		}
-		.into()),
 		Err(error) => Err(error),
 	}
 }

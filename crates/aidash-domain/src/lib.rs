@@ -19,6 +19,7 @@ pub mod duties;
 pub mod entities;
 pub mod exposure;
 pub mod external_agent;
+pub mod forbidden;
 pub mod goal;
 pub mod identity;
 pub mod intervention;
@@ -49,11 +50,13 @@ pub mod unassigned;
 
 pub mod semantic;
 pub mod setting_requests;
+pub mod settlement;
 pub mod tenancy;
 pub mod tenant_secrets;
 pub mod unconfirmed;
 
 pub use entities::*;
+pub use forbidden::ForbiddenReason;
 
 /// An invariant rejected before any external effect is performed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -68,6 +71,22 @@ pub enum Error {
 	/// intact; a worker with the missing capability can load it.
 	#[error("persisted state needs a newer worker: {0}")]
 	UnsupportedState(String),
+	/// A rule refused the operation. The message never names the reason.
+	#[error("forbidden")]
+	ForbiddenBecause(ForbiddenReason),
+}
+
+impl Error {
+	pub fn is_forbidden(&self) -> bool {
+		self.forbidden_reason().is_some()
+	}
+
+	pub fn forbidden_reason(&self) -> Option<ForbiddenReason> {
+		match self {
+			Self::ForbiddenBecause(reason) => Some(*reason),
+			_ => None,
+		}
+	}
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

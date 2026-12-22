@@ -1,10 +1,14 @@
 //! Task Goals and verdicts, under the Thread's authorization transaction.
 
-use crate::{Error, Result, database::native};
+use crate::{
+	Error, Result, apps::execution::repositories::settlement::terminal::attempt_in,
+	database::native,
+};
 use aidash_domain::{
-	Run, RunInspection, RunState, Task, TaskStatus, ThinkingState,
-	goal::{Edit, Verdict, VerdictRecord, validate_goal},
+	Run, RunState, Task, TaskStatus, ThinkingState,
+	goal::{Edit, VerdictRecord, scope::GoalRevision, validate_goal},
 	run_state::RawRun,
+	settlement::ForbiddenReason,
 };
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
@@ -15,12 +19,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+pub(crate) mod resume;
+
+use resume::Resumed;
+pub(crate) use resume::{Acknowledge, RemoteResume, Resend, RunAuthority, StoppedAttempt};
+
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(rename = "TaskGoalDetail")]
 pub(crate) struct Detail {
 	pub goal: Option<String>,
 	pub edits: Vec<Edit>,
 	pub verdicts: Vec<VerdictRecord>,
+	/// Set while the Task stands failed with an attempt that a person may
+	/// continue, for a reader who may control its Run.
+	pub stopped: Option<StoppedAttempt>,
+}
+
+impl Detail {
+	/// Each edit starts a new revision of the Goal.
+	pub(crate) fn revision(&self) -> GoalRevision {
+		GoalRevision::new(1 + self.edits.len() as u64)
+	}
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -32,6 +51,8 @@ pub(crate) struct Change {
 	pub expected_revision: i64,
 	#[serde(default)]
 	pub resume: bool,
+	#[serde(default)]
+	pub operation_id: Option<Uuid>,
 }
 
 pub(crate) async fn locked_task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<Task> {
@@ -51,7 +72,9 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid, lock: bool)
 	crate::database::query_as(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(tx)
 		.await?
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::ForbiddenBecause(
+			ForbiddenReason::ThreadVisibilityDenied,
+		))
 }
 
 /// A member's status, outcome and completion belong to the same attempt.
@@ -130,13 +153,14 @@ pub(crate) async fn detail(tx: &mut dyn TransactionExecutor, task: &Task) -> Res
 			.and_where(Expr::col("id").eq(Expr::value(task.id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(tx)
+	.fetch_one(&mut *tx)
 	.await?;
 	let read = |column| {
 		row.try_get::<Option<Value>>(column)
 			.map(|value| value.unwrap_or_else(|| serde_json::json!([])))
 	};
 	Ok(Detail {
+		stopped: None,
 		goal: task.goal.clone(),
 		edits: serde_json::from_value(read("goal_history")?)?,
 		verdicts: serde_json::from_value(read("goal_verdicts")?)?,
@@ -155,13 +179,24 @@ pub(crate) async fn record(
 		));
 	}
 	let mut detail = detail(tx, &task).await?;
+	let revision = detail.revision();
+	let attempt = attempt_in(&mut *tx, &task, Some(verdict.run_id))
+		.await?
+		.id()
+		.ok_or_else(|| Error::Conflict("Verdict belongs to a Task nobody started".into()))?;
 	if let Some(existing) = detail.verdicts.iter().find(|existing| {
 		existing.run_id == verdict.run_id
 			&& existing.response_epoch == verdict.response_epoch
 			&& existing.goal == verdict.goal
+			// A resumed Run or an edited Goal is judged again.
+			&& existing.identity.as_ref().is_some_and(|identity| {
+				identity.attempt_id == attempt && identity.goal_revision == revision
+			})
 	}) {
 		return Ok(existing.clone());
 	}
+	// The Home names the verdict. An identity its sender put there says nothing.
+	let verdict = &verdict.identified(Uuid::now_v7(), attempt, revision)?;
 	detail.verdicts.push(verdict.clone());
 	native::query(
 		&Query::update()
@@ -191,17 +226,25 @@ pub(crate) async fn record(
 	Ok(verdict.clone())
 }
 
-pub(crate) struct RemoteResume {
-	pub grant_id: Uuid,
-	pub message_id: Uuid,
-}
-
+/// Edit the Goal of a Task that has not ended. Only [`change_under`] resumes.
 pub(crate) async fn change(
 	tx: &mut dyn TransactionExecutor,
 	task: &Task,
 	actor: &str,
 	input: Change,
-) -> Result<(Detail, Option<RemoteResume>)> {
+) -> Result<(Detail, Option<Resend>)> {
+	change_under(tx, task, actor, input, None).await
+}
+
+/// [`change`] for a caller that also proved the authority over the Task's Run.
+/// Without that proof a resume is refused.
+pub(crate) async fn change_under(
+	tx: &mut dyn TransactionExecutor,
+	task: &Task,
+	actor: &str,
+	input: Change,
+	authority: Option<RunAuthority>,
+) -> Result<(Detail, Option<Resend>)> {
 	validate_goal(input.goal.as_deref())?;
 	if input.goal != task.goal {
 		let pinned: bool = native::query_scalar(
@@ -239,11 +282,19 @@ pub(crate) async fn change(
 		}
 	}
 	if task.created_by != actor {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
+	let tenant: String = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("tenant"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(task.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await?;
 	let retry = input.resume
 		&& task.status == TaskStatus::Running
-		&& task.goal.is_some()
 		&& input.goal == task.goal
 		&& task.revision.checked_sub(1) == Some(input.expected_revision);
 	if !retry && task.revision != input.expected_revision {
@@ -251,59 +302,42 @@ pub(crate) async fn change(
 	}
 	let mut detail = detail(tx, task).await?;
 	let mut remote = None;
+	let mut resumed_task = false;
 	if input.resume {
-		if !retry
-			&& (task.status != TaskStatus::Failed
-				|| input.goal.is_none()
-				|| input.goal == task.goal)
-		{
-			return Err(Error::Conflict(
-				"Resuming requires a rewritten Goal on a failed Task".into(),
-			));
-		}
-		let (message_id, run_id) = last_completion_message(tx, task.id, task.thread_id).await?;
-		if let Some(raw) = locked_execution(tx, run_id).await? {
-			if raw.metadata.task_id != task.id {
-				return Err(Error::Forbidden);
+		match resume::resume_task(&mut *tx, &tenant, task, actor, &input, authority, retry).await? {
+			Resumed::Replayed(resend) => {
+				detail.goal = input.goal;
+				return Ok((detail, resend));
 			}
-			resume(tx, raw.decode()?, message_id).await?;
-		} else {
-			let grant_id = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("grant_id"))
-					.from(Alias::new("authorization_remote_execution"))
-					.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
-					.and_where(Expr::col("admission_id").eq(Expr::value(run_id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut *tx)
-			.await?
-			.ok_or_else(|| Error::Conflict("Execution is unavailable".into()))?;
-			remote = Some(RemoteResume {
-				grant_id,
-				message_id,
-			});
+			Resumed::Restarted(resume) => {
+				remote = resume;
+				resumed_task = true;
+			}
 		}
 	} else if task.status.is_terminal() {
 		return Err(Error::Conflict("Task is terminal".into()));
 	}
-	if input.goal != task.goal {
-		detail.edits.push(Edit {
-			goal: input.goal.clone(),
-			edited_by: actor.to_owned(),
-			edited_at: chrono::Utc::now(),
-		});
+	if input.goal != task.goal || resumed_task {
 		let mut update = Query::update();
 		update
 			.table(Alias::new("tasks"))
-			.value_expr(Alias::new("goal"), Expr::value(input.goal.clone()))
-			.value_expr(
-				Alias::new("goal_history"),
-				Expr::value(serde_json::to_value(&detail.edits)?),
-			)
 			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
 			.and_where(Expr::col("id").eq(Expr::value(task.id)));
-		if input.resume {
+		if input.goal != task.goal {
+			detail.edits.push(Edit {
+				goal: input.goal.clone(),
+				edited_by: actor.to_owned(),
+				edited_at: chrono::Utc::now(),
+			});
+			update
+				.value_expr(Alias::new("goal"), Expr::value(input.goal.clone()))
+				.value_expr(
+					Alias::new("goal_history"),
+					Expr::value(serde_json::to_value(&detail.edits)?),
+				);
+		}
+		if resumed_task {
+			// Same-Goal and rewritten-Goal resumes both reset Task -> RUNNING atomically (#1621).
 			update
 				.value_expr(Alias::new("status"), Expr::value("RUNNING"))
 				.value_expr(Alias::new("completion_key"), Expr::value(None::<String>))
@@ -316,47 +350,6 @@ pub(crate) async fn change(
 	}
 	detail.goal = input.goal;
 	Ok((detail, remote))
-}
-
-pub(crate) async fn last_completion_message(
-	tx: &mut dyn TransactionExecutor,
-	task: Uuid,
-	thread: Uuid,
-) -> Result<(Uuid, Uuid)> {
-	let row = native::query(
-		&Query::select()
-			.columns(["id", "idempotency_key", "completion"].map(Alias::new))
-			.from(Alias::new("messages"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.and_where(Expr::cust_with_values(
-				"(completion->>'task_id')::uuid = ?",
-				[Expr::value(task)],
-			))
-			.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(tx)
-	.await?
-	.ok_or_else(|| Error::Conflict("Task has no failed Completion Message".into()))?;
-	let completion: aidash_domain::deliverable::CompletionDetails =
-		serde_json::from_value(row.try_get("completion")?)?;
-	if completion.outcome != Some(aidash_domain::goal::TaskOutcome::CouldNot)
-		&& !completion
-			.verdict
-			.is_some_and(|judgment| judgment.verdict == Verdict::Impossible)
-	{
-		return Err(Error::Conflict(
-			"Task has no resumable Completion Message".into(),
-		));
-	}
-	let key: String = row.try_get("idempotency_key")?;
-	let run_id = key
-		.split(':')
-		.next()
-		.and_then(|id| Uuid::parse_str(id).ok())
-		.ok_or_else(|| Error::Conflict("Execution is unavailable".into()))?;
-	Ok((row.try_get("id")?, run_id))
 }
 
 pub(crate) async fn locked_execution(
@@ -375,24 +368,16 @@ pub(crate) async fn locked_execution(
 	.await
 }
 
-pub(crate) async fn resume(
+/// Restart a failed Run back to `Thinking` keyed on its settled attempt and resume operation ID.
+async fn restart_settlement(
 	tx: &mut dyn TransactionExecutor,
-	run: Run,
-	message_id: Uuid,
-) -> Result<RunInspection> {
-	if run.context.goal_resume_message == Some(message_id) {
-		return Ok(run.into());
-	}
-	if !matches!(run.state, RunState::Failed(_))
-		|| !run
-			.context
-			.final_completion
-			.as_ref()
-			.is_some_and(|completion| completion.message_id == message_id && completion.failed())
-	{
-		return Err(Error::Conflict("Execution has not settled".into()));
-	}
-	restart(tx, run, message_id).await.map(Into::into)
+	mut run: Run,
+	settlement_id: Uuid,
+	operation_id: Uuid,
+) -> Result<Run> {
+	run.context.goal_resume_settlement = Some(settlement_id);
+	run.context.goal_resume_operation = Some(operation_id);
+	finish_restart(tx, run).await
 }
 
 /// The caller has locked the completed Root Task and accepted this message
@@ -402,9 +387,16 @@ pub(crate) async fn restart(
 	mut run: Run,
 	message_id: Uuid,
 ) -> Result<Run> {
-	run.recovery.handoff_task = None;
 	run.context.goal_resume_message = Some(message_id);
+	finish_restart(tx, run).await
+}
+
+async fn finish_restart(tx: &mut dyn TransactionExecutor, mut run: Run) -> Result<Run> {
+	run.recovery.handoff_task = None;
+	// What the ended attempt gave up is in its own settlement.
+	run.recovery.early_abandoned_tasks.clear();
 	run.context.final_completion = None;
+	run.context.final_settlement = None;
 	run.context.task_outcome = None;
 	run.context.completion_attempt = run
 		.context

@@ -11,6 +11,7 @@ use aidash_domain::{
 			DEFAULT_TOOLS, EXPLICIT_MEMORY_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_ASSET_READ,
 			pre_scratch_tool_version,
 		},
+		fields::{AGENT_SYSTEM, OnSystem},
 	},
 	tool::providers::core_descriptor,
 };
@@ -21,6 +22,29 @@ pub mod configurator;
 pub(crate) mod internal_memory;
 mod preinstalled;
 pub(crate) mod skills;
+
+/// Decode an Agent definition that a builder of this release wrote. The JSON
+/// stays as written, because published versions keep their bytes, but it may set
+/// only what [`AGENT_SYSTEM`] lets a builder choose (ADR 0249).
+fn agent_definition(definition: serde_json::Value) -> Result<Entry> {
+	let entry: Entry = serde_json::from_value(definition)?;
+	let chosen = |field: &str| {
+		AGENT_SYSTEM
+			.iter()
+			.any(|(name, class)| *name == field && *class == OnSystem::Chosen)
+	};
+	let refused = entry
+		.config
+		.as_object()
+		.and_then(|config| config.keys().find(|field| !chosen(field.as_str())).cloned());
+	if let Some(field) = refused {
+		return Err(crate::Error::Invalid(format!(
+			"the system Agent {} sets {field}, which AGENT_SYSTEM does not let it choose",
+			entry.id
+		)));
+	}
+	Ok(entry)
+}
 
 /// Run-only subjects installed alongside the Configurator for each live Node.
 pub fn agent_subjects() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -91,6 +115,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		)
 		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
 		.chain(["queue_wave_read", aidash_domain::tool::conductor::BREAKER_RESUME])
+		.chain(aidash_domain::tool::conductor::DECISION_TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)

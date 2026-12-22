@@ -226,6 +226,14 @@ pub struct Context {
 	pub completion_attempt: u32,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub goal_resume_message: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub goal_resume_settlement: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub goal_resume_operation: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	/// What this Node froze about the current attempt before it told the Home.
+	/// Only the row's value counts; a worker may hold an older one.
+	pub final_settlement: Option<Box<crate::federation::execution::settlement::FrozenSettlement>>,
 	/// The plugin tools the Run pinned at its first step (ADR 0073). `None` means not pinned yet;
 	/// a Run without Agent Plugins never sets it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +249,10 @@ pub struct Context {
 	/// `None` means `RunTarget::InternalAgent`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub external_agent_seat: Option<crate::external_agent::ExternalAgentSnapshot>,
+	/// Caller requested share-intended start mode, omitting Personal L0 so the
+	/// Run carries no Personal read dependencies (ADR 0217).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub share_intended: bool,
 }
 
 /// Stored contexts written before the Context Journal carry bare history
@@ -331,6 +343,12 @@ struct StoredContext {
 	#[serde(default)]
 	goal_resume_message: Option<uuid::Uuid>,
 	#[serde(default)]
+	goal_resume_settlement: Option<uuid::Uuid>,
+	#[serde(default)]
+	goal_resume_operation: Option<uuid::Uuid>,
+	#[serde(default)]
+	final_settlement: Option<Box<crate::federation::execution::settlement::FrozenSettlement>>,
+	#[serde(default)]
 	plugin_tools: Option<crate::agent_plugin::PluginTools>,
 	#[serde(default)]
 	standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
@@ -338,6 +356,8 @@ struct StoredContext {
 	role_prompt: Option<crate::role_prompts::Pinned>,
 	#[serde(default)]
 	external_agent_seat: Option<crate::external_agent::ExternalAgentSnapshot>,
+	#[serde(default)]
+	share_intended: bool,
 }
 
 #[derive(Deserialize)]
@@ -478,10 +498,14 @@ impl<'de> Deserialize<'de> for Context {
 			final_completion: stored.final_completion,
 			completion_attempt: stored.completion_attempt,
 			goal_resume_message: stored.goal_resume_message,
+			goal_resume_settlement: stored.goal_resume_settlement,
+			goal_resume_operation: stored.goal_resume_operation,
+			final_settlement: stored.final_settlement,
 			plugin_tools: stored.plugin_tools,
 			standing_instructions: stored.standing_instructions,
 			role_prompt: stored.role_prompt,
 			external_agent_seat: stored.external_agent_seat,
+			share_intended: stored.share_intended,
 		})
 	}
 }
@@ -1164,6 +1188,10 @@ pub enum ContextEvent {
 	/// Bounded cross-Run memory recalled from the Task at Run start.
 	MemoryRecall {
 		sources: Vec<crate::memory::Evidence>,
+		/// Delivered L0 Memory Index references (without bodies) for live
+		/// hydration and Read Recheck fidelity (ADR 0217/0218).
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		documents: Vec<crate::memory::l0::DeliveredDocument>,
 		/// Hydrated only for a provider request; never persisted in the Journal.
 		#[serde(skip)]
 		#[schemars(skip)]
@@ -1628,6 +1656,7 @@ mod independent_reading_tests {
 				id: Uuid::nil(),
 				revision: 1,
 			}],
+			documents: vec![],
 			content: Some(json!({"facts": ["peer transcription"]})),
 			legacy_unavailable: Default::default(),
 		});

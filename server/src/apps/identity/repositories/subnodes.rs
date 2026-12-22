@@ -805,13 +805,14 @@ pub(crate) async fn usable_tool_bindings(
 					Ok(()) => usable.bindings.push(binding.clone()),
 					Err(
 						crate::Error::Forbidden
+						| crate::Error::ForbiddenBecause(_)
 						| crate::Error::NotFound(_)
 						| crate::Error::AuthorityRefused(_),
 					) => {}
 					Err(error) => return Err(error),
 				}
 			}
-			Err(crate::Error::Forbidden)
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
 			| Err(crate::Error::NotFound(_))
 			| Err(crate::Error::AuthorityRefused(_)) => {}
 			Err(error) => return Err(error),

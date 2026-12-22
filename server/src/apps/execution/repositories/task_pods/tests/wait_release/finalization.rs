@@ -214,6 +214,7 @@ async fn prepared_cancellation_blocks_a_new_stint_and_retains_the_old_layer(
 			task.revision,
 			"alice",
 			TaskStatus::Cancelled,
+			&crate::apps::execution::repositories::settlement::terminal::Ending::default(),
 		)
 		.await
 		.unwrap();
@@ -481,6 +482,7 @@ async fn delayed_mount_yields_to_retirement_and_rejects_the_old_fence(
 			task.revision,
 			"alice",
 			TaskStatus::Cancelled,
+			&crate::apps::execution::repositories::settlement::terminal::Ending::default(),
 		)
 		.await
 		.unwrap();

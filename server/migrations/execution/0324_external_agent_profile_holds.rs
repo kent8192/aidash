@@ -4,8 +4,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0323_external_agent_profile_holds", "execution")
-		.add_dependency("execution", "0322_merge_provider_usage")
+	Migration::new("0324_external_agent_profile_holds", "execution")
+		.add_dependency("execution", "0323_task_settlements")
 		.database_only(true)
 		.atomic(true)
 		// Whose API key an External Agent job was sent with.
@@ -210,9 +210,9 @@ pub(super) fn migration() -> Migration {
 		})
 		// PostgreSQL RLS policies have no Reinhardt migration operation.
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0323_external_agent_profile_holds.sql").into(),
+			sql: include_str!("sql/forward/0324_external_agent_profile_holds.sql").into(),
 			reverse_sql: Some(
-				include_str!("sql/backward/0323_external_agent_profile_holds.sql").into(),
+				include_str!("sql/backward/0324_external_agent_profile_holds.sql").into(),
 			),
 		})
 }

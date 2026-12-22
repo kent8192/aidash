@@ -395,6 +395,19 @@ pub enum Change {
 		attempt: u32,
 		request: Uuid,
 	},
+	/// What the Pilot Gate of a queue decided (ADR 0253 Section 4). The host
+	/// decides before it journals; replay only applies the events.
+	PilotGateRecorded {
+		queue: String,
+		gate: crate::settlement::QueueId,
+		events: Vec<crate::settlement::PilotGateEvent>,
+	},
+	/// The unstarted items an unresolved Deliverable Taint on an input holds from
+	/// here on, replacing the earlier set (ADR 0253 Section 3).
+	TaintHoldsRecorded {
+		queue: String,
+		items: BTreeSet<String>,
+	},
 	/// The Conductor or a person resumed a Breaker Hold (#1849).
 	BreakerResumed {
 		queue: String,
@@ -1101,7 +1114,49 @@ fn check_pinned_binding(
 	Ok(())
 }
 
+/// A Queue Item that ended while it waited, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnstartedEnd {
+	pub queue: String,
+	pub item: String,
+	pub reason: Option<String>,
+}
+
 impl State {
+	/// The Queue Items that wait here and have ended in `next` although no
+	/// attempt was under way. An open attempt answers for such an end through its
+	/// Item Task; nothing else answers for these. A waiting item can only be
+	/// cancelled: [`Change::Settled`] refuses one that does not run.
+	pub fn ended_unstarted(&self, next: &State) -> Vec<UnstartedEnd> {
+		let mut ended = Vec::new();
+		for (name, queue) in &self.queues {
+			let Some(after) = next.queues.get(name) else {
+				continue;
+			};
+			for (id, item) in &queue.state.items {
+				if item.status != QueueItemStatus::Pending {
+					continue;
+				}
+				let Some(now) = after.state.items.get(id) else {
+					continue;
+				};
+				let attempts = queue.attempts.get(id).filter(|all| !all.is_empty());
+				let under_way = match attempts {
+					Some(all) => all.values().any(|attempt| !attempt.item_task_ended),
+					None => item.child_task_id.is_some(),
+				};
+				if now.status == QueueItemStatus::Cancelled && !under_way {
+					ended.push(UnstartedEnd {
+						queue: name.clone(),
+						item: id.clone(),
+						reason: now.error.clone(),
+					});
+				}
+			}
+		}
+		ended
+	}
+
 	pub fn apply(&mut self, event: &Event) -> Result<(), Refusal> {
 		*self = self.clone().appended(event)?;
 		Ok(())
@@ -1272,6 +1327,47 @@ impl State {
 		let q = self.queues.get(queue)?;
 		let rec = q.state.items.get(item)?;
 		q.attempts.get(item)?.get(&rec.attempts)
+	}
+
+	/// The queue and item an Item Task was dispatched for, whether or not the
+	/// item has moved on to another Task since.
+	pub fn item_of_task(&self, task: Uuid) -> Option<(&str, &str)> {
+		self.queues.iter().find_map(|(name, queue)| {
+			let attempted = queue
+				.attempts
+				.iter()
+				.find(|(_, attempts)| attempts.values().any(|a| a.item_task == task))
+				.map(|(item, _)| item);
+			let current = || {
+				queue
+					.state
+					.items
+					.iter()
+					.find(|(_, row)| row.child_task_id == Some(task) || row.retry_of == Some(task))
+					.map(|(item, _)| item)
+			};
+			attempted
+				.or_else(current)
+				.map(|item| (name.as_str(), item.as_str()))
+		})
+	}
+
+	/// Every Item Task dispatched so far, with the queue and item it works for.
+	pub fn item_tasks(&self) -> BTreeMap<Uuid, (&str, &str)> {
+		let mut tasks = BTreeMap::new();
+		for (name, queue) in &self.queues {
+			for (item, row) in &queue.state.items {
+				for task in row.child_task_id.into_iter().chain(row.retry_of) {
+					tasks.insert(task, (name.as_str(), item.as_str()));
+				}
+			}
+			for (item, attempts) in &queue.attempts {
+				for attempt in attempts.values() {
+					tasks.insert(attempt.item_task, (name.as_str(), item.as_str()));
+				}
+			}
+		}
+		tasks
 	}
 
 	pub(super) fn record_unconfirmed_end(&mut self, entry: UnconfirmedEnd) {

@@ -147,6 +147,7 @@ async fn retain_drive(
 					task_id: None,
 					run_id: None,
 					operation_id: None,
+					sources: None,
 				},
 			)
 			.await?;

@@ -60,9 +60,10 @@ fn semantic_failure(error: &Error) -> Failure {
 		Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::NodeUnreachable,
 		) => Failure::Unavailable,
-		Error::Forbidden | Error::Unauthorized | Error::RemoteExecutionRefused(_) => {
-			Failure::Authority
-		}
+		Error::Forbidden
+		| Error::ForbiddenBecause(_)
+		| Error::Unauthorized
+		| Error::RemoteExecutionRefused(_) => Failure::Authority,
 		Error::Invalid(_) | Error::NotFound(_) => Failure::Configuration,
 		_ => Failure::Unavailable,
 	}
@@ -559,21 +560,28 @@ pub async fn control<R: PeerAdmissionRepository>(
 		|| record.source_node != source
 		|| record.grant_id != grant
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	}
 	let run = repository.inspect_run(id).await?;
 	if run.home_node != source || run_grant(repository, &run.metadata).await? != Some(grant) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	};
 	if matches!(
 		action,
 		RemoteExecutionControl::Resume
-			| RemoteExecutionControl::ResumeGoal { .. }
+			| RemoteExecutionControl::ResumeSettlement { .. }
 			| RemoteExecutionControl::Recompact { .. }
 	) {
-		let (scope, _) = worker_lease(repository, &run.metadata)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let (scope, _) =
+			worker_lease(repository, &run.metadata)
+				.await?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+				))?;
 		if matches!(action, RemoteExecutionControl::Recompact { .. })
 			&& scope
 				.bundle()
@@ -581,7 +589,13 @@ pub async fn control<R: PeerAdmissionRepository>(
 				.get(&scope.identity().subject)
 				.is_none_or(|s| s.kind != SubjectKind::User)
 		{
-			return finish(scope, Err(Error::Forbidden)).await;
+			return finish(
+				scope,
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				)),
+			)
+			.await;
 		}
 		finish(scope, Ok(())).await?
 	};

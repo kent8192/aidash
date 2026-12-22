@@ -1,6 +1,9 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.15";
+pub const VERSION: &str = "0.1.16";
+/// The Item Output Folder and the Breaker Hold resume (ADR 0244), before the
+/// Conductor decided about Deliverable Taints and Pilot Gates (ADR 0253).
+pub const BREAKER_HOLD_VERSION: &str = "0.1.15";
 /// Structured media evidence, Queue inputs, and Keyed Asks (ADR 0232, ADR 0239),
 /// before the Item Output Folder and the Breaker Hold resume (#1846, #1849).
 pub const MEDIA_EVIDENCE_VERSION: &str = "0.1.14";
@@ -39,8 +42,9 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 16] = [
+pub const SUPPORTED_VERSIONS: [&str; 17] = [
 	VERSION,
+	BREAKER_HOLD_VERSION,
 	MEDIA_EVIDENCE_VERSION,
 	SETTLEMENT_VERSION,
 	MIGRATION_VERSION,
@@ -69,6 +73,7 @@ pub fn uses_playbooks(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
 			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
@@ -84,6 +89,7 @@ pub fn is_intake_version(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
 			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
@@ -153,12 +159,28 @@ pub fn allows(operation: &str) -> bool {
 				| "agent_discover"
 				| "queue_wave_read"
 				| BREAKER_RESUME
-		)
+		) || DECISION_TOOLS.contains(&operation)
 }
 
-/// The Conductor resumes its own Work Queue's Breaker Hold. Only the current
-/// version binds it, and no other agent may resume a hold.
+/// The Conductor resumes its own Work Queue's Breaker Hold. Versions before
+/// [`BREAKER_HOLD_VERSION`] do not bind it, and no other agent may resume a hold.
 pub const BREAKER_RESUME: &str = "queue_resume";
+
+/// Confirm a reported invalid input as a Deliverable Taint.
+pub const TAINT_CONFIRM: &str = "taint_confirm";
+/// Accept a Deliverable Taint for named uses.
+pub const TAINT_WAIVE: &str = "taint_waive";
+/// Take an exit of a Pilot Gate that is open to the Conductor.
+pub const PILOT_DECIDE: &str = "pilot_decide";
+
+/// What the Conductor of the Root alone decides (ADR 0253 Sections 3 and 4).
+/// Only the current version binds these tools.
+pub const DECISION_TOOLS: &[&str] = &[TAINT_CONFIRM, TAINT_WAIVE, PILOT_DECIDE];
+
+/// Whether `version` can resume a Breaker Hold.
+fn resumes_breaker(version: &str) -> bool {
+	matches!(version, VERSION | BREAKER_HOLD_VERSION)
+}
 
 /// Conductor operations unavailable to a receiving team with an agreed Goal.
 pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
@@ -316,13 +338,15 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 				&& (matches!(
 					version,
 					VERSION
+					| BREAKER_HOLD_VERSION
 					| MEDIA_EVIDENCE_VERSION
 					| SETTLEMENT_VERSION
 					| MIGRATION_VERSION
 					| ASK_VERIFICATION_VERSION
 				)
 					|| operation != "queue_wave_read")
-				&& (version == VERSION || operation != BREAKER_RESUME))
+				&& (resumes_breaker(version) || operation != BREAKER_RESUME)
+				&& (version == VERSION || !DECISION_TOOLS.contains(&operation)))
 				|| (is_intake_version(version)
 					&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
 						|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
@@ -331,6 +355,7 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 			&& !LEGACY_TOOLS.contains(&operation)
 			&& !TASK_PLAN_TOOLS.contains(&operation)
 			&& operation != BREAKER_RESUME
+			&& !DECISION_TOOLS.contains(&operation)
 	}
 }
 
@@ -709,7 +734,8 @@ mod tests {
 
 	#[test]
 	fn work_queue_items_version_keeps_pinned_playbooks_and_threads_versions_supported() {
-		assert_eq!(VERSION, "0.1.15");
+		assert_eq!(VERSION, "0.1.16");
+		assert_eq!(BREAKER_HOLD_VERSION, "0.1.15");
 		assert_eq!(MEDIA_EVIDENCE_VERSION, "0.1.14");
 		assert_eq!(SETTLEMENT_VERSION, "0.1.13");
 		assert_eq!(MIGRATION_VERSION, "0.1.12");
@@ -721,6 +747,7 @@ mod tests {
 		assert_eq!(THREADS_VERSION, "0.1.6");
 		for version in [
 			VERSION,
+			BREAKER_HOLD_VERSION,
 			MEDIA_EVIDENCE_VERSION,
 			SETTLEMENT_VERSION,
 			MIGRATION_VERSION,
@@ -736,6 +763,7 @@ mod tests {
 		}
 		for version in [
 			VERSION,
+			BREAKER_HOLD_VERSION,
 			MEDIA_EVIDENCE_VERSION,
 			SETTLEMENT_VERSION,
 			MIGRATION_VERSION,
@@ -755,15 +783,31 @@ mod tests {
 				matches!(
 					version,
 					VERSION
+						| BREAKER_HOLD_VERSION
 						| MEDIA_EVIDENCE_VERSION
 						| SETTLEMENT_VERSION
 						| MIGRATION_VERSION
 						| ASK_VERIFICATION_VERSION
 				)
 			);
-			assert_eq!(permits(ID, version, BREAKER_RESUME), version == VERSION);
+			assert_eq!(
+				permits(ID, version, BREAKER_RESUME),
+				matches!(version, VERSION | BREAKER_HOLD_VERSION)
+			);
+			for op in DECISION_TOOLS {
+				assert_eq!(
+					permits(ID, version, op),
+					version == VERSION,
+					"{version}: {op}"
+				);
+				assert!(!permits("worker", version, op), "{op}");
+			}
 		}
-		for op in ["queue_delivery_read", "queue_delivery_decide"] {
+		for op in [
+			"queue_delivery_read",
+			"queue_delivery_decide",
+			"report_invalid_input",
+		] {
 			assert!(!permits(ID, VERSION, op), "{op}");
 			assert!(permits("worker", VERSION, op), "{op}");
 		}

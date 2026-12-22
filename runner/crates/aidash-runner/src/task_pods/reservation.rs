@@ -150,6 +150,9 @@ impl Controller {
 		if base_transfer::expire(&self.root).is_err() {
 			tracing::warn!("Base staging cleanup failed")
 		}
+		if self.sweep_layer_readers().await.is_err() {
+			tracing::warn!("Task Layer reader inventory unavailable")
+		}
 		if self.sweep_orphans().await.is_err() {
 			tracing::warn!("Task orphan inventory unavailable")
 		}
