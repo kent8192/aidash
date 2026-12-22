@@ -1555,6 +1555,8 @@ class LockOrderTests(unittest.TestCase):
             '"INSERT INTO card_heads VALUES (...) ON CONFLICT DO UPDATE SET ..."',
             'Query::update().table(Alias::new("tasks"))',
             'Query::delete().from_table(Alias::new("threads"))',
+            'Query::update().table(reinhardt::query::Alias::new("tasks"))',
+            'Query::insert().into_table(\n reinhardt::query::Alias::new("threads"),\n)',
             'Query::insert().into_table(Alias::new("run_inbox_heads"))',
             'MemoryUnit::objects().filter(predicate).update(values)',
             'RunRecord::objects().update_fields_with_conn(tx, fields)',
@@ -1593,6 +1595,21 @@ class LockOrderTests(unittest.TestCase):
         self.assertFalse(static_checks.check_lock_order(self.root, allowlist={}))
         self.file.write_text('let _ = "SELECT id FROM t FOR UPDATE";\n')
         self.assertEqual(len(static_checks.check_lock_order(self.root, allowlist={})), 1)
+
+    def test_a_table_named_at_run_time_requires_review(self):
+        for expression in [
+            "Query::delete().from_table(Alias::new(table))",
+            "Query::update().table(reinhardt::query::Alias::new(*table))",
+            "Query::insert().into_table(target.table())",
+        ]:
+            with self.subTest(expression=expression):
+                self.file.write_text(f"fn purge(table: &str) {{ {expression}; }}")
+                path = self.file.relative_to(self.root).as_posix()
+                self.assertEqual(len(static_checks.runtime_table_errors(self.root, {})), 1)
+                self.assertFalse(static_checks.runtime_table_errors(self.root, {path: 1}))
+        self.file.write_text('fn plain() { Query::delete().from_table(Alias::new("budgets")); }')
+        self.assertFalse(static_checks.runtime_table_errors(self.root, {}))
+        self.assertIn("stale", static_checks.runtime_table_errors(self.root, {"server/src/gone.rs": 1})[0])
 
     def test_repository_has_no_baseline_file(self):
         self.assertFalse((ROOT / "scripts/lock_order_baseline.txt").exists())

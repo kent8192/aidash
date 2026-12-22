@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -1973,15 +1973,92 @@ LOCK_ORDER_ALLOWLIST = {
 RUST_IMPL_FOR_LOCK_TYPE = re.compile(r"\bimpl\b[^\n;\"{}]*\bfor\s+(?:Update|Share)\s*(?:<|\{|where\b)")
 
 
+# DML that names its table outside the patterns above. Tests seed core rows
+# through both forms, so these two rules cover production sources only.
+_DML_TABLE = r"\.(?:table|into_table|from_table)\s*\(\s*"
+QUALIFIED_CORE_DML = re.compile(rf'{_DML_TABLE}(?:\w+\s*::\s*)+Alias\s*::\s*new\s*\(\s*"(?:{CORE_TABLES})"')
+RUNTIME_TABLE_DML = re.compile(
+    rf"{_DML_TABLE}(?:(?:\w+\s*::\s*)*Alias\s*::\s*new\s*\(\s*)?"
+    r"\*?[a-z_]\w*(?:\s*\.\s*\w+(?:\s*\(\s*\))?)*\s*\)"
+)
+# Reviewed statements whose table is a run-time value: path -> count. None of
+# them can name a core table, except in the purges and the Node copy. The purges
+# run theirs through lock_order::execute_table_dml. The Node copy writes a
+# target Cell whose rows clear_previous has locked in rank order.
+# Name a core table to a lock_order helper instead of adding an entry.
+RUNTIME_TABLE_ALLOWLIST = {
+    "server/src/apps/drives/dependencies.rs": 1,
+    "server/src/apps/drives/repository.rs": 4,
+    "server/src/apps/execution/models/run_leases.rs": 2,
+    "server/src/apps/execution/repositories/reclamation.rs": 1,
+    "server/src/apps/execution/services/area_queue_sleep_backfill.rs": 1,
+    "server/src/apps/federation/remote/models/federation_token_ids.rs": 2,
+    "server/src/apps/federation/services/transaction_journal_reset.rs": 1,
+    "server/src/apps/federation/transactions/repositories/authority/persistence.rs": 2,
+    "server/src/apps/identity/repositories/catalog_carry.rs": 1,
+    "server/src/apps/identity/repositories/catalog_mutation.rs": 3,
+    "server/src/apps/identity/repositories/catalog_node_copy.rs": 1,
+    "server/src/apps/identity/repositories/manual_keys.rs": 1,
+    "server/src/apps/identity/repositories/receiving_keys.rs": 1,
+    "server/src/apps/identity/repositories/standing_instructions.rs": 1,
+    "server/src/apps/identity/repositories/tool_asks.rs": 1,
+    "server/src/apps/identity/services/data_protection_backfill.rs": 3,
+    "server/src/apps/identity/services/node_purge/copy/shared.rs": 3,
+    "server/src/apps/identity/services/node_purge/copy/stage.rs": 1,
+    "server/src/apps/identity/services/node_purge/rows.rs": 1,
+    "server/src/apps/identity/services/node_purge.rs": 1,
+    "server/src/apps/knowledge/repositories/deletion_marks.rs": 3,
+    "server/src/apps/marketplace/repositories/storage.rs": 2,
+    "server/src/apps/registry/services/keyless_provider_backfill.rs": 2,
+    "server/src/apps/uploads/repository.rs": 2,
+    "server/src/apps/workspaces/services/thread_backfill.rs": 1,
+    "server/src/database/leased_settlement/harness.rs": 3,
+    "server/src/database/purge.rs": 2,
+}
+
+
+def is_test_source(path):
+    parts = pathlib.PurePosixPath(path)
+    return "tests" in parts.parts or parts.stem == "tests" or parts.stem.endswith("_tests")
+
+
+def runtime_table_errors(root, allowlist=None):
+    allowed = RUNTIME_TABLE_ALLOWLIST if allowlist is None else allowlist
+    errors, seen = [], set()
+    for path, file in rust_files_under(root, "server/src"):
+        if is_test_source(path) or path.startswith("server/src/database/lock_order"):
+            continue
+        clean = strip_rust_comments(file.read_text())
+        count = sum(1 for _ in RUNTIME_TABLE_DML.finditer(clean))
+        if count:
+            seen.add(path)
+        if count != allowed.get(path, 0):
+            errors.append(
+                f"{path}: {count} statement(s) name their table at run time, {allowed.get(path, 0)} reviewed; "
+                "use a database::lock_order helper for a core table, or review RUNTIME_TABLE_ALLOWLIST"
+            )
+    errors.extend(f"remove stale run-time table allowance for {path}" for path in sorted(set(allowed) - seen))
+    return errors
+
+
 def lock_sites(root):
     for path, file in rust_files_under(root, "server/src"):
         if path == "server/src/database/lock_order.rs" or path.startswith("server/src/database/lock_order/"):
             continue
         source = file.read_text()
-        if not (LOCK_SITE.search(source) or MODEL_WRITE.search(source) or SELF_WRITE.search(source) or r'\"' in source):
+        qualified = not is_test_source(path) and QUALIFIED_CORE_DML.search(source)
+        if not (
+            qualified
+            or LOCK_SITE.search(source)
+            or MODEL_WRITE.search(source)
+            or SELF_WRITE.search(source)
+            or r'\"' in source
+        ):
             continue
         clean = strip_rust_comments(source).replace(r'\"', ' "')
         matches = [*LOCK_SITE.finditer(clean), *MODEL_WRITE.finditer(clean)]
+        if qualified:
+            matches.extend(QUALIFIED_CORE_DML.finditer(clean))
         if re.search(rf'table_name\s*=\s*"(?:{CORE_TABLES})"', clean):
             matches.extend(SELF_WRITE.finditer(clean))
         if not matches:
@@ -2024,6 +2101,11 @@ def check_lock_order(root, allowlist=None):
     return errors
 
 
+def check_runtime_tables(root):
+    """ADR 0231: no production DML may reach a core table through a name the lock-order check cannot read."""
+    return runtime_table_errors(root)
+
+
 PURGE_EXCLUDED_PATHS = (
     "server/src/apps/identity/services/node_purge.rs",
     "server/src/apps/identity/services/tenant_purge.rs",
@@ -2052,6 +2134,7 @@ def check_purge_settlement_exclusion(root):
 
 CHECKS = {
     "lock-order": check_lock_order,
+    "runtime-table-dml": check_runtime_tables,
     "purge-settlement-exclusion": check_purge_settlement_exclusion,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
