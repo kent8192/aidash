@@ -52,6 +52,9 @@ pub struct MemoryRemoteReadGate {
 	pub tenant: String,
 	#[field(null = true)]
 	pub deletion_notices: Option<Json<Vec<aidash_domain::memory::DeletionNotice>>>,
+	/// The index rows that the Run got at its start. Null before the start.
+	#[field(null = true)]
+	pub start_delivery: Option<Json<Vec<aidash_domain::memory::l0::DeliveredDocument>>>,
 }
 
 #[model(app_label = "knowledge", table_name = "memory_history")]

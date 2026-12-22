@@ -1,5 +1,5 @@
 // reinhardt-migration-source: 1
-//! The Home remembers which index rows a grant got at the start of its Run.
+//! The Home fixes once which index rows the Run of a grant got at its start.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
@@ -7,7 +7,7 @@ pub(super) fn migration() -> Migration {
 		.add_dependency("knowledge", "0083_memory_verification")
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
-			table: "memory_remote_document_reads".into(),
+			table: "memory_remote_read_gates".into(),
 			column: ColumnDefinition::new("start_delivery", FieldType::Jsonb).with_not_null(false),
 			mysql_options: None,
 		})

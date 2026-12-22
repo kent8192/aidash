@@ -7,7 +7,7 @@ use crate::apps::knowledge::{
 		memory_lookup::{self as journal, Reader},
 	},
 	services::memory_lookup::{
-		l0::{hydrate_documents, hydrate_l0, start_l0},
+		l0::{hydrate_documents, hydrate_l0, start_grant, start_l0},
 		local,
 	},
 };
@@ -788,6 +788,7 @@ async fn a_grant_rehydrates_only_what_its_home_recorded(#[future] database: Data
 		omitted_count: 0,
 	});
 	let mut access = f.access().await;
+	let mut sent = vec![];
 	for (delivered, source) in asked.iter().zip([sources[0], sources[2], sources[0]]) {
 		journal::record(
 			&mut **access.tx,
@@ -805,13 +806,15 @@ async fn a_grant_rehydrates_only_what_its_home_recorded(#[future] database: Data
 		.await
 		.unwrap();
 		if delivered.document_id != unread {
-			let mut sent = delivered.clone();
-			sent.entry_indices = vec![0];
-			journal::record_start(&mut **access.tx, "acme", grant, &sent)
-				.await
-				.unwrap();
+			sent.push(DeliveredDocument {
+				entry_indices: vec![0],
+				..delivered.clone()
+			});
 		}
 	}
+	journal::fix_start(&mut **access.tx, "acme", grant, &sent)
+		.await
+		.unwrap();
 	let bank = Bank {
 		home: format!("{DEPLOYMENT}/{node}"),
 		tenant: "acme".into(),
@@ -834,6 +837,74 @@ async fn a_grant_rehydrates_only_what_its_home_recorded(#[future] database: Data
 	for hidden in ["beta", "gamma", "delta", "epsilon"] {
 		assert!(!text.contains(hidden), "{text}");
 	}
+}
+
+/// The receiver can lose the first answer and send the request again.
+#[rstest]
+#[case::with_rows(true)]
+#[case::empty(false)]
+#[tokio::test]
+async fn a_repeated_start_of_a_grant_adds_nothing_to_the_first_one(
+	#[case] listed: bool,
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let grant = Uuid::new_v4();
+	sqlx::query("INSERT INTO authorization_remote_grants (id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'reader',ARRAY['reader'],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')").bind(grant).bind(f.task).bind(f.thread).bind(node.as_str()).bind(f.identity.credential_id).execute(f.driver()).await.unwrap();
+	let bank = Bank {
+		home: format!("{DEPLOYMENT}/{node}"),
+		tenant: "acme".into(),
+		thread: f.thread,
+		participant: Some(Uuid::new_v4()),
+	};
+	let start = async || {
+		let mut access = f.access().await;
+		let memory = start_grant(&mut access, grant, &bank).await;
+		access.finish(memory).await.unwrap()
+	};
+	let kept = insert_source(&f, 131).await;
+	if listed {
+		let shared = insert_index(
+			&f,
+			25,
+			"tenant",
+			None,
+			None,
+			None,
+			None,
+			TENANT_INDEX_PATH,
+			"- alpha: one",
+		)
+		.await;
+		attach_entry_source(&f, shared, 1, "alpha", kept).await;
+	}
+	let first = start().await;
+	assert_eq!(first.content.to_string().contains("- alpha: one"), listed);
+
+	// Another index gets its first row before the request comes again.
+	insert_index(
+		&f,
+		26,
+		"node",
+		Some(node.as_str()),
+		None,
+		None,
+		None,
+		NODE_INDEX_PATH,
+		"- delta: four",
+	)
+	.await;
+	let second = start().await;
+	assert_eq!(second.documents, first.documents);
+	assert_eq!(second.content, first.content);
+
+	// The fixed rows still follow what the Run may read now.
+	withdraw_source(&f, kept).await;
+	let third = start().await;
+	assert_eq!(third.documents, first.documents);
+	let text = third.content.to_string();
+	assert!(!text.contains("alpha") && !text.contains("delta"), "{text}");
 }
 
 #[rstest]

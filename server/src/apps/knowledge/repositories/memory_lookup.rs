@@ -10,10 +10,9 @@ use aidash_domain::memory::{
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoValue, LockType, OnConflict, Order,
+	Alias, Condition, Expr, ExprTrait, IntoValue, LockBehavior, LockType, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
@@ -322,6 +321,34 @@ impl Authority {
 		refs: &[ProvenanceRef],
 		lock: bool,
 	) -> Result<Self> {
+		Self::read(tx, tenant, refs, |q| {
+			if lock {
+				q.lock(LockType::Share);
+			}
+		})
+		.await
+	}
+
+	/// The same locks without waiting. Whatever a withdrawal holds right now is
+	/// missing from the result, so it is not permitted.
+	pub(crate) async fn try_hold(
+		tx: &mut native::Transaction,
+		tenant: &str,
+		refs: &[ProvenanceRef],
+	) -> Result<Self> {
+		Self::read(tx, tenant, refs, |q| {
+			q.lock(LockType::Share)
+				.lock_behavior(LockBehavior::SkipLocked);
+		})
+		.await
+	}
+
+	async fn read(
+		tx: &mut native::Transaction,
+		tenant: &str,
+		refs: &[ProvenanceRef],
+		lock: impl Fn(&mut SelectStatement),
+	) -> Result<Self> {
 		let mut authority = Self::default();
 		let ids: BTreeSet<Uuid> = refs.iter().map(|r| r.source_id).collect();
 		let grants: BTreeSet<Uuid> = refs.iter().filter_map(|r| r.grant_id).collect();
@@ -345,9 +372,7 @@ impl Authority {
 		.and_where(Expr::col("tenant").eq(tenant))
 		.and_where(Expr::col("id").is_in(ids.iter().map(|id| Expr::value(*id))))
 		.order_by(Alias::new("id"), Order::Asc);
-		if lock {
-			q.lock(LockType::Share);
-		}
+		lock(&mut q);
 		let mut epochs = BTreeMap::new();
 		for row in native::query(&q.to_string(PostgresQueryBuilder))
 			.fetch_all(&mut **tx)
@@ -374,9 +399,7 @@ impl Authority {
 				.and_where(Expr::col("id").is_in(grants.iter().map(|id| Expr::value(*id))))
 				.and_where(Expr::col("revoked_at").is_null())
 				.order_by(Alias::new("id"), Order::Asc);
-			if lock {
-				q.lock(LockType::Share);
-			}
+			lock(&mut q);
 			for row in native::query(&q.to_string(PostgresQueryBuilder))
 				.fetch_all(&mut **tx)
 				.await?
@@ -774,85 +797,55 @@ pub(crate) async fn record(
 	Ok(())
 }
 
-/// The rows of an index revision that a grant got at the start of its Run. The
-/// receiver sends its own list back, so the Home decides from this record alone.
-/// Lookup reads share the row of the journal but never count as this delivery.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct StartDelivery {
-	pub entries: BTreeSet<usize>,
-	pub truncated: bool,
-	pub omitted_count: usize,
-}
-
-/// Add to the start delivery of a grant. [`record`] has written the row before.
-pub(crate) async fn record_start(
+/// What the Run of a grant got at its start, or nothing before that start. A
+/// grant has one Run. The receiver sends its own list back, so the Home decides
+/// from this record alone. Lookup reads never count as this delivery.
+pub(crate) async fn fixed_start(
 	tx: &mut Tx,
 	tenant: &str,
 	grant: Uuid,
-	delivered: &DeliveredDocument,
-) -> Result<()> {
-	let at = |column: &'static str| Expr::col(Alias::new(column));
-	let row = at("tenant")
-		.eq(tenant)
-		.and(at("grant_id").eq(Expr::value(grant)))
-		.and(at("document_id").eq(Expr::value(delivered.document_id)))
-		.and(at("revision").eq(delivered.revision));
-	let earlier: Option<Value> = native::query_scalar(
+) -> Result<Option<Vec<DeliveredDocument>>> {
+	let fixed: Option<Value> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("start_delivery"))
-			.from(Alias::new("memory_remote_document_reads"))
-			.and_where(row.clone())
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *tx)
-	.await?;
-	let mut start: StartDelivery = earlier
-		.map(serde_json::from_value)
-		.transpose()?
-		.unwrap_or_default();
-	start.entries.extend(&delivered.entry_indices);
-	start.truncated |= delivered.truncated;
-	start.omitted_count = start.omitted_count.max(delivered.omitted_count);
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_remote_document_reads"))
-			.value(Alias::new("start_delivery"), json!(start))
-			.and_where(row)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(tx)
-	.await?;
-	Ok(())
-}
-
-/// What a grant got at the start of its Run, by scope and index revision.
-pub(crate) async fn start_deliveries(
-	tx: &mut Tx,
-	tenant: &str,
-	grant: Uuid,
-) -> Result<Vec<(MemoryScope, Uuid, i64, StartDelivery)>> {
-	native::query(
-		&Query::select()
-			.columns(["scope", "document_id", "revision", "start_delivery"].map(Alias::new))
-			.from(Alias::new("memory_remote_document_reads"))
+			.from(Alias::new("memory_remote_read_gates"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("grant_id").eq(Expr::value(grant)))
 			.and_where(Expr::col("start_delivery").is_not_null())
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(tx)
-	.await?
-	.into_iter()
-	.map(|r| {
-		Ok((
-			serde_json::from_value(r.try_get::<Value>("scope")?)?,
-			r.try_get("document_id")?,
-			r.try_get("revision")?,
-			serde_json::from_value(r.try_get("start_delivery")?)?,
-		))
-	})
-	.collect()
+	.scalar_optional(tx)
+	.await?;
+	Ok(fixed.map(serde_json::from_value).transpose()?)
+}
+
+/// Fix the start delivery of a grant, an empty one included. It never changes
+/// again. A start that lost against another one has to begin again, because this
+/// transaction already recorded reads that the Run will not get.
+pub(crate) async fn fix_start(
+	tx: &mut Tx,
+	tenant: &str,
+	grant: Uuid,
+	documents: &[DeliveredDocument],
+) -> Result<()> {
+	super::remote_memory_reads::open_gate(tx, grant).await?;
+	let fixed = native::query(
+		&Query::update()
+			.table(Alias::new("memory_remote_read_gates"))
+			.value(Alias::new("start_delivery"), json!(documents))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("grant_id").eq(Expr::value(grant)))
+			.and_where(Expr::col("start_delivery").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
+	if fixed.rows_affected() == 0 {
+		return Err(Error::Conflict(
+			"the start of this Run is already fixed".into(),
+		));
+	}
+	Ok(())
 }
 
 pub(crate) async fn reads(

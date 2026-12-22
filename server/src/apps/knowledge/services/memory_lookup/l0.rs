@@ -105,9 +105,6 @@ pub(crate) async fn remote_start_l0(
 		return Ok(None);
 	}
 	let tenant = access.identity.tenant.clone();
-	if document_lookup_disabled(&mut **access.tx, &tenant, snapshot).await? {
-		return Ok(None);
-	}
 	let saved: Option<Value> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("semantic"))
@@ -125,6 +122,15 @@ pub(crate) async fn remote_start_l0(
 	if semantic.native().is_none() {
 		return Ok(None);
 	}
+	if document_lookup_disabled(&mut **access.tx, &tenant, snapshot).await? {
+		if db::fixed_start(&mut **access.tx, &tenant, grant)
+			.await?
+			.is_none()
+		{
+			db::fix_start(&mut **access.tx, &tenant, grant, &[]).await?;
+		}
+		return Ok(None);
+	}
 	let mut lease = crate::semantic::service::Lease::Inherited(access);
 	let binding = super::super::remote_memory::tools::binding(store, &mut lease, grant).await?;
 	let bank = binding.write_bank();
@@ -139,18 +145,43 @@ pub(crate) async fn remote_start_l0(
 	{
 		return Ok(None);
 	}
+	start_grant(access, grant, bank).await.map(Some)
+}
+
+/// What the Run of a grant gets at its start from the shared memory of its Home.
+/// The caller has checked that the grant may read `bank`. A request that is sent
+/// again gets the rows of the first one, as far as the Run may still read them.
+/// Rows that the index got since are never added.
+pub(crate) async fn start_grant(
+	access: &mut Access,
+	grant: Uuid,
+	bank: &aidash_domain::memory::Bank,
+) -> Result<StartMemory> {
+	let tenant = access.identity.tenant.clone();
+	let reader = Reader::Grant(grant);
+	if let Some(documents) = db::fixed_start(&mut **access.tx, &tenant, grant).await? {
+		let content = hydrate_documents(access, reader, Some(bank), false, &documents).await?;
+		return Ok(StartMemory {
+			sources: vec![],
+			documents,
+			content,
+		});
+	}
 	let home = NodeAddress::parse(&bank.home)?;
 	let node_authorized = node_allowed(access, &home.node).await?;
 	let shape = RunMemoryShape::RemoteGrant {
 		node: home.node,
 		node_authorized,
 	};
-	let packed = fetch_and_pack(access, Reader::Grant(grant), &shape).await?;
-	Ok(Some(StartMemory {
+	let packed = fetch_and_pack(access, reader, &shape).await?;
+	// A Run keeps its own delivery in its Context Journal. A grant's Run lives
+	// on another host, so the Home has to remember what it sent.
+	db::fix_start(&mut **access.tx, &tenant, grant, &packed.documents).await?;
+	Ok(StartMemory {
 		sources: vec![],
 		documents: packed.documents,
 		content: packed.content,
-	}))
+	})
 }
 
 pub(crate) async fn remote_hydrate_l0(
@@ -318,11 +349,6 @@ async fn fetch_and_pack(
 			proofs,
 		)
 		.await?;
-		// A Run keeps its own delivery in its Context Journal. A grant's Run
-		// lives on another host, so the Home has to remember what it sent.
-		if let Reader::Grant(grant) = reader {
-			db::record_start(&mut **access.tx, &tenant, grant, doc).await?;
-		}
 	}
 	Ok(packed)
 }
@@ -352,7 +378,9 @@ pub(crate) async fn hydrate_documents(
 	// The receiver sends this list, so the Home's own record of the rows that the
 	// grant got at its start decides. Anything else goes through `memory_read`.
 	let mut starts = if let Reader::Grant(grant) = reader {
-		db::start_deliveries(&mut **access.tx, &tenant, grant).await?
+		db::fixed_start(&mut **access.tx, &tenant, grant)
+			.await?
+			.unwrap_or_default()
 	} else {
 		vec![]
 	};
@@ -376,19 +404,19 @@ pub(crate) async fn hydrate_documents(
 			if matches!(delivered.scope, MemoryScope::Personal(_)) {
 				continue;
 			}
-			let Some(at) = starts.iter().position(|(scope, id, revision, _)| {
-				*scope == delivered.scope
-					&& *id == delivered.document_id
-					&& *revision == delivered.revision
+			let Some(at) = starts.iter().position(|start| {
+				start.scope == delivered.scope
+					&& start.document_id == delivered.document_id
+					&& start.revision == delivered.revision
 			}) else {
 				continue;
 			};
-			let (.., start) = starts.swap_remove(at);
+			let start = starts.swap_remove(at);
 			let entries: BTreeSet<usize> = delivered
 				.entry_indices
 				.iter()
 				.copied()
-				.filter(|index| start.entries.contains(index))
+				.filter(|index| start.entry_indices.contains(index))
 				.collect();
 			prior_truncated |= start.truncated;
 			(entries, start.omitted_count)

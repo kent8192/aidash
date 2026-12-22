@@ -272,10 +272,6 @@ pub struct MemoryRemoteDocumentRead {
 	pub scope: Json<aidash_domain::memory::documents::MemoryScope>,
 	#[field]
 	pub provenance: Json<Vec<ProvenanceRef>>,
-	/// The index rows that the Run got at its start. Empty for a document that
-	/// it only read with a lookup tool.
-	#[field(null = true)]
-	pub start_delivery: Option<Json<Value>>,
 }
 
 #[model(app_label = "knowledge", table_name = "memory_synonyms")]
