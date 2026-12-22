@@ -274,16 +274,16 @@ pub(crate) struct CardLedger {
 	/// lock never gets stronger (ADR 0256), so a delivery takes at once what a
 	/// later step asks for.
 	recipient_lock: LockMode,
-	/// The Run this transaction saves, which can be such a recipient itself.
-	saved_run: Option<Uuid>,
+	/// The Run this transaction acts for, which can be such a recipient itself,
+	/// and the lock it needs on that Run.
+	own_run: Option<(Uuid, LockMode)>,
 }
 
 impl CardLedger {
 	fn recipient_lock(&self, run: Uuid) -> LockMode {
-		if self.saved_run == Some(run) {
-			LockMode::NoKeyUpdate
-		} else {
-			self.recipient_lock
+		match self.own_run {
+			Some((own, lock)) if own == run => lock,
+			_ => self.recipient_lock,
 		}
 	}
 
@@ -326,14 +326,14 @@ pub(crate) async fn read(tx: &mut dyn TransactionExecutor, card: Uuid) -> Result
 			revision: stored.revision,
 			stored: true,
 			recipient_lock: LockMode::KeyShare,
-			saved_run: None,
+			own_run: None,
 		},
 		None => CardLedger {
 			ledger: ConductorRequestLedger::new(card, ConductorSeat::Absent),
 			revision: 0,
 			stored: false,
 			recipient_lock: LockMode::KeyShare,
-			saved_run: None,
+			own_run: None,
 		},
 	})
 }
@@ -1418,14 +1418,16 @@ pub(crate) async fn unfinished_children(
 /// the wait may commit, or the Card Writer does not gate this Run. The
 /// ledger is brought up to date first: a Run that ended since the last sweep
 /// still stands in it as the reader of its reply, and would back the wait.
+/// `saves` tells whether this transaction also saves the Conductor's Run.
 pub(crate) async fn conductor_wait(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
 	conductor: &Run,
+	saves: bool,
 	wait: Option<AbandoningWait>,
 	tasks: &[Uuid],
 ) -> Result<Option<(ConductorWaitDenial, Value)>> {
-	let Some(ledger) = wait_ledger(store, tx, conductor).await? else {
+	let Some(ledger) = wait_ledger(store, tx, conductor, saves).await? else {
 		return Ok(None);
 	};
 	decide_wait(store, tx, &ledger, conductor, wait, tasks).await
@@ -1437,14 +1439,20 @@ pub(crate) async fn wait_ledger(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
 	conductor: &Run,
+	saves: bool,
 ) -> Result<Option<CardLedger>> {
 	let Some(mut ledger) = conductor_ledger(store, tx, conductor).await? else {
 		return Ok(None);
 	};
-	// `decide_wait` holds the readers in share mode, and the wait or the
-	// completion it allows saves the Conductor's own Run.
+	// `decide_wait` holds the readers in share mode. A check that saves nothing
+	// leaves the Conductor's own Run to whoever is writing it.
 	ledger.recipient_lock = LockMode::Share;
-	ledger.saved_run = Some(conductor.id);
+	let own = if saves {
+		LockMode::NoKeyUpdate
+	} else {
+		LockMode::KeyShare
+	};
+	ledger.own_run = Some((conductor.id, own));
 	reconcile(store, tx, &mut ledger, None).await?;
 	Ok(Some(ledger))
 }
@@ -1671,7 +1679,7 @@ pub(crate) async fn observe_replies(
 	let Some(mut ledger) = lock(&mut *tx, card).await? else {
 		return Ok(());
 	};
-	ledger.saved_run = Some(run.id);
+	ledger.own_run = Some((run.id, LockMode::NoKeyUpdate));
 	reconcile(store, tx, &mut ledger, None).await?;
 	for (request, reader, input) in unread_deliveries(&ledger.ledger) {
 		let key = format!("{CONDUCTOR_REPLY_PREFIX}{input}");
@@ -1784,7 +1792,7 @@ pub(crate) async fn participant_wait(
 	let Some(mut ledger) = lock(tx, card).await? else {
 		return Ok(Err("The request's Card is gone.".into()));
 	};
-	ledger.saved_run = Some(run.id);
+	ledger.own_run = Some((run.id, LockMode::NoKeyUpdate));
 	reconcile(store, tx, &mut ledger, None).await?;
 	let Some(entry) = entry(&ledger.ledger, request).cloned() else {
 		return Ok(Err(format!(

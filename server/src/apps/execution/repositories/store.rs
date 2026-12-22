@@ -3084,6 +3084,7 @@ impl Store {
 			self,
 			&mut **tx,
 			&conductor,
+			true,
 			None,
 			&[],
 		)
@@ -4582,7 +4583,7 @@ impl Store {
 		match gate {
 			WaitGate::ConductorAbandon { wait, tasks } => {
 				if let Some((denial, _)) =
-					requests::conductor_wait(self, &mut *tx, run, Some(wait), &tasks).await?
+					requests::conductor_wait(self, &mut *tx, run, true, Some(wait), &tasks).await?
 				{
 					tx.commit().await?;
 					return Ok(GatedSave::Denied(Box::new(denial)));
@@ -4650,7 +4651,7 @@ impl Store {
 	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
 		use crate::authorization::execution::conductor::requests;
 		let mut tx = self.pool.begin(scope).await?;
-		let denial = requests::conductor_wait(self, &mut *tx, run, None, &[]).await?;
+		let denial = requests::conductor_wait(self, &mut *tx, run, false, None, &[]).await?;
 		tx.commit().await?;
 		Ok(denial.map(|(denial, _)| Box::new(denial)))
 	}

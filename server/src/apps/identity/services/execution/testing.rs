@@ -934,7 +934,7 @@ pub async fn conductor_wait_around(
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let conductor = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
-	let ledger = requests::wait_ledger(&f.store, &mut *tx, &conductor).await?;
+	let ledger = requests::wait_ledger(&f.store, &mut *tx, &conductor, true).await?;
 	reconciled.await;
 	let denial = match &ledger {
 		Some(ledger) => {
