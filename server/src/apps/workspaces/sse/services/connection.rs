@@ -411,23 +411,26 @@ impl Service {
 			cursor,
 			sender,
 		);
-		Ok(stream(context, control, reader, pages))
+		stream(context, control, reader, pages)
 	}
 }
 
 /// Run the reader and authority monitor beside a body that authorizes each
-/// frame immediately before handing it to the response.
+/// frame immediately before handing it to the response. Without its monitor a
+/// connection would outlive its authority and the shutdown, so a connection
+/// that cannot register both tasks is refused.
 fn stream<T, C>(
 	context: C,
 	control: Arc<Control<T>>,
 	reader: impl Future<Output = Result<()>> + Send + 'static,
 	mut pages: mpsc::Receiver<()>,
-) -> EventStream<T>
+) -> Result<EventStream<T>>
 where
 	T: Send + Sync + 'static,
 	C: Watch<T>,
 {
 	let drains = context.drains();
+	let refused = |_| Error::Unavailable("node is draining".into());
 	let reader_control = control.clone();
 	let reader = provider_io::spawn_detached_root_under(drains.clone(), move |outside| {
 		Box::pin(async move {
@@ -442,11 +445,15 @@ where
 				reader_control.close(Closed::Database);
 			}
 		})
-	});
+	})
+	.map(Stopped)
+	.map_err(refused)?;
 	let monitor = provider_io::spawn_detached_under(
 		drains.clone(),
 		monitor(context.clone(), control.clone()),
-	);
+	)
+	.map(Stopped)
+	.map_err(refused)?;
 	let body_control = control.clone();
 	let stream = async_stream::stream! {
 		let mut closed = body_control.closed.subscribe();
@@ -475,13 +482,17 @@ where
 					let (answer, answered) = oneshot::channel();
 					let (check_context, check_control, check_event) =
 						(context.clone(), body_control.clone(), event.clone());
-					let _checking = Stopped(provider_io::spawn_detached_under(
+					let checking = provider_io::spawn_detached_under(
 						drains.clone(),
 						async move {
 							let frame = check_context.frame(&check_event, &check_control).await;
 							let _ = answer.send((frame, Instant::now()));
 						},
-					));
+					);
+					let Ok(_checking) = checking.map(Stopped) else {
+						body_control.close(Closed::Shutdown);
+						return;
+					};
 					// allow-same-task-mux: pure SSE frame channel wait racing close watch; the frame's DB work runs on its own registered task
 					let answered = tokio::select! {
 						biased;
@@ -497,7 +508,7 @@ where
 							body_control.close(reason);
 							return;
 						}
-						// The process is stopping, so the check was refused or aborted.
+						// The process is stopping, so the check was aborted.
 						Err(_) => {
 							body_control.close(Closed::Shutdown);
 							return;
@@ -520,15 +531,15 @@ where
 		}
 	}
 	.boxed();
-	EventStream {
+	Ok(EventStream {
 		inner: stream,
 		tasks: Tasks {
 			control,
-			_reader: Stopped(reader),
-			_monitor: Stopped(monitor),
+			_reader: reader,
+			_monitor: monitor,
 		},
 		ended: false,
-	}
+	})
 }
 
 async fn read(

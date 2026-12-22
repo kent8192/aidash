@@ -981,7 +981,12 @@ async fn another_run_does_not_make_the_registry_forget_a_claim() {
 	assert!(!claim(run, 10).await, "a delayed older claim stays refused");
 	tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
 	assert!(claim(uuid::Uuid::new_v4(), 1).await);
-	assert!(claim(run, 10).await, "an idle Run is forgotten in the end");
+	assert!(
+		!claim(run, 10).await,
+		"an older claim stays refused after the idle slot is gone"
+	);
+	assert!(!claim(run, 11).await, "so does the same claim");
+	assert!(claim(run, 12).await, "a newer claim is admitted");
 }
 
 #[tokio::test(start_paused = true)]

@@ -308,7 +308,7 @@ impl Service {
 			cursor,
 			sender,
 		);
-		Ok(stream(context, control, reader, pages))
+		stream(context, control, reader, pages)
 	}
 }
 

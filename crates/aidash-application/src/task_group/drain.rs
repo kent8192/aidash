@@ -70,6 +70,8 @@ impl DrainedGeneration {
 pub enum DrainError {
 	#[error("supervisor generation {generation} is draining and refuses new children")]
 	Draining { generation: u64 },
+	#[error("the service is draining and refuses new background tasks")]
+	ServiceDraining,
 	#[error("drain fence supervisor mismatch: expected {expected}, got {actual}")]
 	SupervisorMismatch { expected: u64, actual: u64 },
 	#[error("drain fence generation mismatch: expected {expected}, got {actual}")]
@@ -268,16 +270,26 @@ pub struct RunSlot {
 	claimed_at: tokio::time::Instant,
 }
 
-/// How long an idle Run's last claim is remembered. A claim that committed
-/// before it can reach this process late by a scheduling delay, not by an hour,
-/// and its lease in the database is long gone by then.
-const CLAIM_MEMORY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// How long an idle Run keeps its slot. Its highest claimed revision stays in
+/// [`Runs::retired`] after that.
+const IDLE_SLOT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The slots of the Runs this process executes, and what must outlive them.
+#[derive(Default)]
+struct Runs {
+	slots: HashMap<uuid::Uuid, Arc<tokio::sync::Mutex<RunSlot>>>,
+	/// The highest revision claimed for each Run without a slot. An older claim
+	/// stays refused however late it arrives, so an entry leaves only for a new
+	/// slot of its Run; it is a few bytes for each Run executed since the
+	/// process started.
+	retired: HashMap<uuid::Uuid, i64>,
+}
 
 impl RunSlot {
-	fn new() -> Self {
+	fn new(claimed_revision: Option<i64>) -> Self {
 		Self {
 			supervisor: DrainSupervisor::new(1),
-			claimed_revision: None,
+			claimed_revision,
 			claimed_token: None,
 			claimed_at: tokio::time::Instant::now(),
 		}
@@ -328,7 +340,7 @@ impl AdmittedRun {
 /// Per-Run, per-service, and per-slot registry of surviving [`DrainSupervisor`]
 /// slots shared across execution generations within a process (ADR 0234, #1967).
 pub struct RunDrains {
-	runs: Mutex<HashMap<uuid::Uuid, Arc<tokio::sync::Mutex<RunSlot>>>>,
+	runs: Mutex<Runs>,
 	services: Mutex<HashMap<&'static str, Arc<tokio::sync::Mutex<DrainSupervisor>>>>,
 	slots: Mutex<HashMap<usize, Arc<tokio::sync::Mutex<DrainSupervisor>>>>,
 	worker: std::sync::LazyLock<Arc<tokio::sync::Mutex<DrainSupervisor>>>,
@@ -343,7 +355,7 @@ impl Default for RunDrains {
 impl RunDrains {
 	pub fn new() -> Self {
 		Self {
-			runs: Mutex::new(HashMap::new()),
+			runs: Mutex::default(),
 			services: Mutex::new(HashMap::new()),
 			slots: Mutex::new(HashMap::new()),
 			worker: std::sync::LazyLock::new(|| {
@@ -353,21 +365,34 @@ impl RunDrains {
 	}
 
 	fn run_slot(&self, run: uuid::Uuid) -> Arc<tokio::sync::Mutex<RunSlot>> {
-		let mut map = self
+		let mut runs = self
 			.runs
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner);
-		map.retain(|id, slot| {
-			*id == run
-				|| Arc::strong_count(slot) > 1
-				|| slot.try_lock().map_or(true, |state| {
-					state.supervisor.is_draining()
-						|| state.supervisor.active_count() > 0
-						|| state.claimed_at.elapsed() < CLAIM_MEMORY
-				})
+		let Runs { slots, retired } = &mut *runs;
+		slots.retain(|id, slot| {
+			if *id == run || Arc::strong_count(slot) > 1 {
+				return true;
+			}
+			let Ok(state) = slot.try_lock() else {
+				return true;
+			};
+			if state.supervisor.is_draining()
+				|| state.supervisor.active_count() > 0
+				|| state.claimed_at.elapsed() < IDLE_SLOT
+			{
+				return true;
+			}
+			if let Some(revision) = state.claimed_revision {
+				retired.insert(*id, revision);
+			}
+			false
 		});
-		map.entry(run)
-			.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(RunSlot::new())))
+		slots
+			.entry(run)
+			.or_insert_with(|| {
+				Arc::new(tokio::sync::Mutex::new(RunSlot::new(retired.remove(&run))))
+			})
 			.clone()
 	}
 
@@ -414,6 +439,7 @@ impl RunDrains {
 			.runs
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.slots
 			.get(&run)
 			.cloned()?;
 		let guard = slot.lock().await;
@@ -474,6 +500,7 @@ impl RunDrains {
 			.runs
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.slots
 			.values()
 			.cloned()
 			.collect();

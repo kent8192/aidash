@@ -17,7 +17,7 @@ pub(crate) fn schedule(
 	queue: Arc<dyn BackgroundExtraction>,
 	run: Uuid,
 	ranges: Vec<aidash_application::context::offload::JournalRange>,
-) -> tokio::task::JoinHandle<()> {
+) -> std::result::Result<tokio::task::JoinHandle<()>, aidash_application::task_group::DrainError> {
 	crate::database::provider_io::spawn_detached_under(slot, async move {
 		for range in ranges {
 			let proof = JournalRange {
@@ -372,6 +372,7 @@ mod tests {
 			run,
 			ranges,
 		)
+		.unwrap()
 		.await
 		.unwrap();
 		assert_eq!(

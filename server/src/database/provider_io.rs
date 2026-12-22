@@ -361,6 +361,9 @@ where
 					.into_iter()
 					.map(|item| {
 						item.apply_refusal_note();
+						if item.visibility_stale {
+							super::visibility::adopt_stale_child();
+						}
 						item.value
 					})
 					.collect())
@@ -378,12 +381,12 @@ where
 /// `RunDrains::service_slot` so shutdown awaits physical database disposal
 /// before returning (ADR 0234). Registration happens before this returns, so a
 /// shutdown that starts later always finds the task. While the slot drains,
-/// `work` is dropped instead of starting after the drain; every caller's work
-/// has a durable retry.
+/// `work` is dropped instead of starting after the drain, and the caller gets
+/// the refusal.
 pub(crate) fn spawn_detached_root_under<F>(
 	slot: std::sync::Arc<tokio::sync::Mutex<DrainSupervisor>>,
 	work: F,
-) -> tokio::task::JoinHandle<()>
+) -> std::result::Result<tokio::task::JoinHandle<()>, DrainError>
 where
 	F: for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>
 		+ Send
@@ -401,20 +404,25 @@ where
 fn spawn_registered_detached(
 	slot: std::sync::Arc<tokio::sync::Mutex<DrainSupervisor>>,
 	spawn: impl FnOnce(&DrainSupervisor) -> std::result::Result<IsolatedHandle<()>, DrainError>,
-) -> tokio::task::JoinHandle<()> {
-	// Only a drain keeps this lock across an await.
-	let spawned = match slot.try_lock() {
-		Ok(supervisor) => spawn(&supervisor).ok(),
-		Err(_) => None,
-	};
-	if spawned.is_none() {
-		tracing::warn!("a background task was refused because its service is draining");
-	}
-	tokio::spawn(async move {
-		if let Some(handle) = spawned {
-			let _ = handle.try_join().await;
+) -> std::result::Result<tokio::task::JoinHandle<()>, DrainError> {
+	/// Two registrations never meet at the slot's lock, so a slot found locked
+	/// below is held by a drain, which keeps the lock until it has finished.
+	static REGISTERING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+	let spawned = {
+		let _registering = REGISTERING
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		match slot.try_lock() {
+			Ok(supervisor) => spawn(&supervisor),
+			Err(_) => Err(DrainError::ServiceDraining),
 		}
-	})
+	};
+	let handle = spawned.inspect_err(|error| {
+		tracing::warn!(%error, "a background task was refused");
+	})?;
+	Ok(tokio::spawn(async move {
+		let _ = handle.try_join().await;
+	}))
 }
 
 /// Spawn a detached background task registered with a named [`DrainSupervisor`]
@@ -424,7 +432,7 @@ fn spawn_registered_detached(
 pub(crate) fn spawn_detached_under<F>(
 	slot: std::sync::Arc<tokio::sync::Mutex<DrainSupervisor>>,
 	work: F,
-) -> tokio::task::JoinHandle<()>
+) -> std::result::Result<tokio::task::JoinHandle<()>, DrainError>
 where
 	F: Future<Output = ()> + Send + 'static,
 {
@@ -487,6 +495,9 @@ where
 				let mut notes = vec![None; group.len()];
 				while let Some((index, item)) = group.join_next_indexed().await {
 					notes[index] = item.refusal_note;
+					if item.visibility_stale {
+						super::visibility::adopt_stale_child();
+					}
 					results.push(Ok(item.value));
 				}
 				aidash_application::task_group::merge_refusal_notes(notes);
@@ -928,15 +939,17 @@ mod tests {
 			ExpectedVisibilityEpoch, check_expected_epoch, current_epoch_is_stale,
 			current_expected_epoch, scope_expected_epoch,
 		};
+		async fn current_epoch() -> Option<ExpectedVisibilityEpoch> {
+			current_expected_epoch()
+		}
 		let ((), stale) = scope_expected_epoch(ExpectedVisibilityEpoch(7), async {
 			let inherited = try_isolated_root(|_| Box::pin(async { current_expected_epoch() }))
 				.await
 				.unwrap();
 			assert_eq!(inherited, Some(ExpectedVisibilityEpoch(7)));
-			let grouped =
-				join_isolated_tasks_ordered(vec![async { current_expected_epoch() }; 2], 1)
-					.await
-					.unwrap();
+			let grouped = join_isolated_tasks_ordered(vec![current_epoch(), current_epoch()], 1)
+				.await
+				.unwrap();
 			assert_eq!(grouped, vec![Some(ExpectedVisibilityEpoch(7)); 2]);
 			assert!(!current_epoch_is_stale());
 
@@ -961,6 +974,33 @@ mod tests {
 		assert_eq!(independent, None);
 	}
 
+	/// Every helper that waits for children passes their staleness on, whatever
+	/// the child made of the refusal.
+	#[tokio::test]
+	async fn joined_children_that_swallow_a_stale_refusal_leave_the_caller_stale() {
+		use aidash_application::task_group::{
+			ExpectedVisibilityEpoch, check_expected_epoch, scope_expected_epoch,
+		};
+		async fn swallow() {
+			let _ = check_expected_epoch(8);
+		}
+		let (values, stale) = scope_expected_epoch(
+			ExpectedVisibilityEpoch(7),
+			join_isolated_tasks_ordered(vec![swallow(), swallow()], 2),
+		)
+		.await;
+		assert_eq!(values.unwrap(), vec![(), ()]);
+		assert!(stale);
+
+		let (results, stale) = scope_expected_epoch(
+			ExpectedVisibilityEpoch(7),
+			map_isolated_roots([()], 1, |()| |_| Box::pin(swallow())),
+		)
+		.await;
+		assert!(results.iter().all(std::result::Result::is_ok));
+		assert!(stale);
+	}
+
 	/// A shutdown that starts right after a detached spawn must find the task.
 	#[tokio::test]
 	async fn detached_work_is_registered_before_the_spawn_returns() {
@@ -970,7 +1010,8 @@ mod tests {
 		let task = spawn_detached_under(slot.clone(), async move {
 			let _dropped = dropped_tx;
 			std::future::pending::<()>().await;
-		});
+		})
+		.unwrap();
 		assert_eq!(slot.try_lock().unwrap().active_count(), 1);
 		drains.drain_all().await;
 		assert!(matches!(
@@ -979,12 +1020,56 @@ mod tests {
 		));
 		task.await.unwrap();
 
-		let _draining = slot.lock().await;
-		spawn_detached_under(slot.clone(), async {
-			panic!("work started while its service was draining")
+		// A drain that waits for a disposal refuses new work, and says so.
+		let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+		spawn_detached_under(slot.clone(), async move {
+			let _ = hold_tx.send(aidash_application::task_group::current_disposal_hold());
 		})
+		.unwrap()
 		.await
 		.unwrap();
+		let disposing = hold_rx
+			.await
+			.unwrap()
+			.expect("a registered task has a hold");
+		let mut drain = Box::pin(drains.drain_all());
+		assert!(futures_util::poll!(&mut drain).is_pending());
+		assert!(matches!(
+			spawn_detached_under(slot.clone(), async {
+				panic!("work started while its service was draining")
+			}),
+			Err(DrainError::ServiceDraining)
+		));
+		drop(disposing);
+		drain.await;
+		spawn_detached_under(slot, async {}).unwrap().await.unwrap();
+	}
+
+	/// Registrations that meet at one slot are all admitted: a busy slot is not
+	/// a drain.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn concurrent_registrations_are_all_admitted() {
+		let slot = aidash_application::task_group::RunDrains::new().service_slot("test");
+		let runtime = tokio::runtime::Handle::current();
+		let start = std::sync::Barrier::new(8);
+		let refused: usize = std::thread::scope(|threads| {
+			let workers: Vec<_> = (0..8)
+				.map(|_| {
+					threads.spawn(|| {
+						let _runtime = runtime.enter();
+						start.wait();
+						(0..200)
+							.filter(|_| spawn_detached_under(slot.clone(), async {}).is_err())
+							.count()
+					})
+				})
+				.collect();
+			workers
+				.into_iter()
+				.map(|worker| worker.join().unwrap())
+				.sum()
+		});
+		assert_eq!(refused, 0);
 	}
 
 	#[tokio::test]
