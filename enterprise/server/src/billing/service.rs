@@ -25,8 +25,8 @@ const LABEL_MAX: usize = 64;
 
 /// How long the payment processor may take to answer a Tier change.
 const TIER_CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
-/// How long a Tier change whose outcome is unknown keeps narrowing the limits.
-/// Longer than `TIER_CALL_LIMIT`, so a change still being made never lapses.
+/// How long one request may prepare a Tier change, and how long after it sent
+/// the change it may still wait for the answer. Longer than `TIER_CALL_LIMIT`.
 const TIER_CHANGE_PENDING_SECONDS: i64 = 300;
 
 /// Why the processor's Tier did not become the account's.
@@ -174,7 +174,9 @@ impl Billing {
 	/// No transaction stays open while the processor works (ADR 0234), so the
 	/// change is recorded first. From then on Node creation, restoring a Node and
 	/// attaching a Tenant keep to the smaller of both Tiers' limits, and the
-	/// counts read afterwards cannot grow past `tier`.
+	/// counts read afterwards cannot grow past `tier`. A request that takes too
+	/// long to prepare loses the change and does not send it. A change that was
+	/// sent keeps the smaller limits until its outcome is known.
 	pub async fn change_tier(&self, owner: Uuid, account: Uuid, tier: &str) -> Result<()> {
 		let target: &Tier = self
 			.settings
@@ -182,6 +184,8 @@ impl Billing {
 			.ok_or_else(|| Error::Invalid("unknown Tier".into()))?;
 		let change = Uuid::new_v4();
 		run_owner(aidash_server::database::run_root(async |outside| {
+			let row = self.owned(owner, account).await?;
+			self.settle_tier_change(outside, &row).await?;
 			let tenants = self
 				.pool
 				.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
@@ -206,10 +210,14 @@ impl Billing {
 					Ok(tenants)
 				})
 				.await?;
-			let outcome = match self
+			let ready = match self
 				.tier_change_fits(outside, account, target, &tenants)
 				.await
 			{
+				Ok(()) => self.send_tier_change(outside, owner, account, change).await,
+				refused => refused,
+			};
+			let outcome = match ready {
 				Ok(()) => outside
 					.deadline(TIER_CALL_LIMIT)
 					.run(dispatch_provider(outside, async || {
@@ -233,7 +241,7 @@ impl Billing {
 			let error = match outcome {
 				Ok(()) => None,
 				Err(Settled(error)) => Some(error),
-				// The smaller limits stay until the pending change lapses.
+				// The smaller limits stay until the change is reconciled.
 				Err(UnknownOutcome(error)) => return Err(error),
 			};
 			let ended = self
@@ -243,10 +251,84 @@ impl Billing {
 				})
 				.await;
 			if let Err(error) = ended {
-				// It lapses on its own; the outcome of the change stands.
+				// It is reconciled or lapses later; the outcome stands.
 				tracing::warn!(%account, %error, "a settled Tier change stayed pending");
 			}
 			error.map_or(Ok(()), Err)
+		}))
+		.await
+	}
+
+	/// Marks `change` as sent, if this request still owns it and the account
+	/// still belongs to `owner`. The limits it recorded held without a break
+	/// until now, so what [`Self::tier_change_fits`] counted still fits.
+	async fn send_tier_change(
+		&self,
+		outside: &mut OutsideTx,
+		owner: Uuid,
+		account: Uuid,
+		change: Uuid,
+	) -> Result<()> {
+		self.pool
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+				let row = store::lock_account(tx, account)
+					.await?
+					.filter(|row| row.owner_identity == owner)
+					.ok_or_else(|| Error::NotFound("billing account".into()))?;
+				let now = store::database_now(tx).await?;
+				if row.pending_change(now) != Some(change) {
+					return Err(Error::Conflict("tier_change_expired".into()));
+				}
+				let until = now + Duration::seconds(TIER_CHANGE_PENDING_SECONDS);
+				store::send_tier_change(tx, account, change, now, until).await
+			})
+			.await
+	}
+
+	/// Asks the processor what became of a change that `row`'s account sent and
+	/// nobody waits for any more, then ends it.
+	async fn settle_tier_change(
+		&self,
+		outside: &mut OutsideTx,
+		row: &store::AccountRow,
+	) -> Result<()> {
+		let account = row.id;
+		let Some(change) = row.unsettled_change(Utc::now()) else {
+			return Ok(());
+		};
+		outside
+			.deadline(TIER_CALL_LIMIT)
+			.run(dispatch_provider(outside, async || {
+				self.payments.reconcile_tier(account).await
+			}))
+			.await
+			.map_err(|_| {
+				Error::Unavailable("the payment processor did not answer in time".into())
+			})??;
+		self.pool
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+				store::end_tier_change(tx, account, change).await
+			})
+			.await
+	}
+
+	/// Settles every Tier change whose outcome stayed unknown. One account's
+	/// failure leaves its smaller limits in place and does not stop the others.
+	pub async fn reconcile_tier_changes(&self) -> Result<()> {
+		run_owner(aidash_server::database::run_root(async |outside| {
+			let rows = self
+				.pool
+				.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+					let now = store::database_now(tx).await?;
+					store::unsettled_accounts(tx, now).await
+				})
+				.await?;
+			for row in rows {
+				if let Err(error) = self.settle_tier_change(outside, &row).await {
+					tracing::warn!(account = %row.id, %error, "a Tier change stays unsettled");
+				}
+			}
+			Ok(())
 		}))
 		.await
 	}

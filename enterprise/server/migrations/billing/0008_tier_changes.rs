@@ -1,6 +1,7 @@
 // reinhardt-migration-source: 1
-// A Tier change in flight: the Tier asked for, which request asked for it and
-// until when it narrows the limits. The revision counts what can change the
+// A Tier change in flight: the Tier asked for, which request asked for it, until
+// when that request may work on it and when it went to the processor. A change
+// that was sent narrows the limits until its outcome is known. The revision counts what can change the
 // account's limits, so a decision made from an earlier read can be refused.
 use reinhardt::db::migrations::prelude::*;
 
@@ -25,6 +26,11 @@ pub(super) fn migration() -> Migration {
 		})
 		.add_operation(Operation::AddColumn {
 			table: "billing_accounts".into(),
+			column: ColumnDefinition::new("pending_sent_at", FieldType::TimestampTz),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AddColumn {
+			table: "billing_accounts".into(),
 			column: ColumnDefinition::new("limits_revision", FieldType::BigInteger)
 				.with_not_null(true)
 				.with_default(Some("0".into())),
@@ -36,6 +42,7 @@ pub(super) fn migration() -> Migration {
 				name: "billing_accounts_pending_change".into(),
 				expression: "(pending_tier IS NULL) = (pending_change IS NULL) \
 					AND (pending_tier IS NULL) = (pending_until IS NULL) \
+					AND (pending_sent_at IS NULL OR pending_tier IS NOT NULL) \
 					AND limits_revision >= 0"
 					.into(),
 			},

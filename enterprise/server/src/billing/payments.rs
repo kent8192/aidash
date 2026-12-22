@@ -81,6 +81,17 @@ pub trait PaymentState: Send + Sync {
 	/// pending change. A `Conflict` or `Invalid` error says that the processor
 	/// refused and nothing changed; any other error leaves the outcome unknown.
 	async fn change_tier(&self, account: Uuid, tier: &str) -> Result<()>;
+
+	/// Finds out what became of an earlier [`Self::change_tier`] without a known
+	/// outcome. Success says that the processor's current Tier is the locally
+	/// readable one and that the earlier change can no longer take effect. Until
+	/// then the account keeps to the smaller limits, so an adapter that cannot
+	/// tell returns an error.
+	async fn reconcile_tier(&self, _account: Uuid) -> Result<()> {
+		Err(Error::Unavailable(
+			"the payment processor has not settled the Tier change".into(),
+		))
+	}
 }
 
 /// Reads the Subscriptions that the processor's reports left in
@@ -97,6 +108,11 @@ impl PaymentState for Mirror {
 
 	async fn change_tier(&self, _: Uuid, _: &str) -> Result<()> {
 		Err(Error::Conflict("payment_processor_unavailable".into()))
+	}
+
+	/// This port sends no change, so none can still take effect.
+	async fn reconcile_tier(&self, _: Uuid) -> Result<()> {
+		Ok(())
 	}
 }
 

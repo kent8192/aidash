@@ -1709,6 +1709,125 @@ async fn a_transfer_decides_from_the_state_under_the_capacity_lock(
 	d.finish().await;
 }
 
+/// A processor that does not answer, and can later say what it did.
+#[derive(Default)]
+struct SilentProcessor {
+	settled: std::sync::atomic::AtomicBool,
+	changes: std::sync::atomic::AtomicUsize,
+	/// Moves the time limit of the prepared change into the past.
+	expire: Option<(sqlx::PgPool, Uuid)>,
+}
+#[async_trait::async_trait]
+impl PaymentState for SilentProcessor {
+	async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
+		if let Some((pool, account)) = &self.expire {
+			expire_tier_change(pool, *account).await;
+		}
+		Ok(Some(Subscription {
+			tier: "team".into(),
+			status: Status::Active,
+			grace_ends_at: None,
+		}))
+	}
+	async fn change_tier(&self, _: Uuid, _: &str) -> aidash_server::Result<()> {
+		self.changes
+			.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		Err(aidash_server::Error::Unavailable("no answer".into()))
+	}
+	async fn reconcile_tier(&self, _: Uuid) -> aidash_server::Result<()> {
+		if self.settled.load(std::sync::atomic::Ordering::SeqCst) {
+			Ok(())
+		} else {
+			Err(aidash_server::Error::Unavailable("no answer".into()))
+		}
+	}
+}
+
+async fn expire_tier_change(pool: &sqlx::PgPool, account: Uuid) {
+	sqlx::query(
+		"UPDATE billing_accounts SET pending_until = clock_timestamp() - interval '1 hour' WHERE id = $1",
+	)
+	.bind(account)
+	.execute(pool)
+	.await
+	.unwrap();
+}
+
+/// The time limit of a Tier change covers its preparation only. Once it went to
+/// the processor, the smaller limits hold until its outcome is known.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_sent_tier_change_limits_the_account_until_the_processor_settles_it(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Cloud::new(runtime).await;
+	let alice = d.person("alice").await;
+	let (tenant, context) = d.tenant_of(&alice).await;
+	let account = d.account(&alice, Some("team")).await;
+	let (_, (status, body)) = d.attach(&alice, &context, &alice, &tenant, account).await;
+	assert_eq!(status, 200, "{body}");
+	let mut tiers = sandbox_defaults();
+	tiers["tiers"]["small"] =
+		json!({"tenants":5,"nodes":1,"pod_seconds":3600,"storage_bytes":1073741824});
+	let settings = Arc::new(Settings::from_value(tiers).unwrap());
+	let billing = |payments: Arc<SilentProcessor>| Billing {
+		pool: d.control().clone(),
+		settings: settings.clone(),
+		payments,
+		nodes: Arc::new(aidash_enterprise_server::billing::nodes::StoredNodes(
+			d.control().clone(),
+		)),
+	};
+	let driver = d.federation.store.pool.fixture_driver();
+	let pending = async || {
+		store::tenant_facts(d.control(), &tenant)
+			.await
+			.unwrap()
+			.unwrap()
+			.pending_tier
+	};
+
+	// The preparation took too long: nothing is sent.
+	let slow = Arc::new(SilentProcessor {
+		expire: Some((driver.clone(), account)),
+		..Default::default()
+	});
+	let expired = billing(slow.clone())
+		.change_tier(alice.identity, account, "small")
+		.await;
+	assert!(
+		matches!(&expired, Err(aidash_server::Error::Conflict(code)) if code == "tier_change_expired"),
+		"{expired:?}"
+	);
+	assert_eq!(slow.changes.load(std::sync::atomic::Ordering::SeqCst), 0);
+	assert_eq!(pending().await, None);
+
+	// The processor got the change and never answered.
+	let silent = Arc::new(SilentProcessor::default());
+	let service = billing(silent.clone());
+	let unknown = service.change_tier(alice.identity, account, "small").await;
+	assert!(
+		matches!(unknown, Err(aidash_server::Error::Unavailable(_))),
+		"{unknown:?}"
+	);
+	expire_tier_change(driver, account).await;
+	service.reconcile_tier_changes().await.unwrap();
+	assert_eq!(pending().await.as_deref(), Some("small"));
+	let next = service.change_tier(alice.identity, account, "team").await;
+	assert!(
+		matches!(next, Err(aidash_server::Error::Unavailable(_))),
+		"{next:?}"
+	);
+	assert_eq!(silent.changes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+	silent
+		.settled
+		.store(true, std::sync::atomic::Ordering::SeqCst);
+	service.reconcile_tier_changes().await.unwrap();
+	assert_eq!(pending().await, None);
+	d.finish().await;
+}
+
 /// Replaying an authorized attachment must not consume a different pending move,
 /// rewrite the consent authors, or bypass the HTTP authority/deletion checks.
 #[rstest::rstest]

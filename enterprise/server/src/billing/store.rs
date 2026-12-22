@@ -160,6 +160,7 @@ pub async fn create_account(pool: &Pool, owner: Uuid, label: &str) -> Result<Bil
 		.pending_tier(None)
 		.pending_change(None)
 		.pending_until(None)
+		.pending_sent_at(None)
 		.limits_revision(0)
 		.finish();
 	let statement = Query::insert()
@@ -188,26 +189,44 @@ pub struct AccountRow {
 	pub created_at: DateTime<Utc>,
 	pub limits_revision: i64,
 	pending_tier: Option<String>,
+	pending_change: Option<Uuid>,
 	pending_until: Option<DateTime<Utc>>,
+	pending_sent_at: Option<DateTime<Utc>>,
 }
 
 impl AccountRow {
-	/// The Tier that a change still in flight at `now` asked for.
+	/// The Tier that a change still in flight at `now` asked for. A change that
+	/// was sent to the processor stays in flight until its outcome is known.
 	pub fn pending_tier(&self, now: DateTime<Utc>) -> Option<&str> {
-		self.pending_until
-			.filter(|until| *until > now)
-			.and(self.pending_tier.as_deref())
+		(self.pending_sent_at.is_some() || self.pending_until.is_some_and(|until| until > now))
+			.then_some(self.pending_tier.as_deref())
+			.flatten()
+	}
+
+	/// The change in flight at `now`.
+	pub fn pending_change(&self, now: DateTime<Utc>) -> Option<Uuid> {
+		self.pending_tier(now).and(self.pending_change)
+	}
+
+	/// The change that was sent to the processor by a request that has stopped
+	/// working on it, so that only the processor knows its outcome.
+	pub fn unsettled_change(&self, now: DateTime<Utc>) -> Option<Uuid> {
+		self.pending_sent_at?;
+		self.pending_change
+			.filter(|_| self.pending_until.is_some_and(|until| until <= now))
 	}
 }
 
-const ACCOUNT_COLUMNS: [&str; 7] = [
+const ACCOUNT_COLUMNS: [&str; 9] = [
 	"id",
 	"owner_identity",
 	"label",
 	"created_at",
 	"limits_revision",
 	"pending_tier",
+	"pending_change",
 	"pending_until",
+	"pending_sent_at",
 ];
 
 fn next_revision() -> SimpleExpr {
@@ -231,10 +250,45 @@ pub async fn begin_tier_change(
 			.value(Alias::new("pending_tier"), tier.to_owned())
 			.value(Alias::new("pending_change"), change)
 			.value(Alias::new("pending_until"), until)
+			.value(Alias::new("pending_sent_at"), None::<DateTime<Utc>>)
 			.value_expr(Alias::new("limits_revision"), next_revision())
 			.and_where(Expr::col("id").eq(Expr::value(account))),
 	)
 	.await
+}
+
+/// Records that `change` goes to the processor now. It no longer lapses: only
+/// [`end_tier_change`] ends it. The caller holds the account.
+pub async fn send_tier_change(
+	tx: &mut dyn TransactionExecutor,
+	account: Uuid,
+	change: Uuid,
+	now: DateTime<Utc>,
+	until: DateTime<Utc>,
+) -> Result<()> {
+	execute(
+		tx,
+		Query::update()
+			.table(Alias::new(BillingAccount::table_name()))
+			.value(Alias::new("pending_until"), until)
+			.value(Alias::new("pending_sent_at"), now)
+			.and_where(Expr::col("id").eq(Expr::value(account)))
+			.and_where(Expr::col("pending_change").eq(Expr::value(change))),
+	)
+	.await
+}
+
+/// The accounts with a change that only the processor can settle at `now`.
+pub async fn unsettled_accounts(
+	tx: &mut dyn TransactionExecutor,
+	now: DateTime<Utc>,
+) -> Result<Vec<AccountRow>> {
+	let query = select(BillingAccount::table_name(), &ACCOUNT_COLUMNS)
+		.and_where(Expr::col("pending_sent_at").is_not_null())
+		.and_where(Expr::col("pending_until").lte(Expr::value(now)))
+		.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+		.to_owned();
+	fetch(tx, &query).await
 }
 
 /// Ends `change` if it is still the account's change in flight.
@@ -250,6 +304,7 @@ pub async fn end_tier_change(
 			.value(Alias::new("pending_tier"), None::<String>)
 			.value(Alias::new("pending_change"), None::<Uuid>)
 			.value(Alias::new("pending_until"), None::<DateTime<Utc>>)
+			.value(Alias::new("pending_sent_at"), None::<DateTime<Utc>>)
 			.value_expr(Alias::new("limits_revision"), next_revision())
 			.and_where(Expr::col("id").eq(Expr::value(account)))
 			.and_where(Expr::col("pending_change").eq(Expr::value(change))),

@@ -37,9 +37,14 @@ pub struct BillingAccount {
 	/// Which request asked for `pending_tier`; only it may end the change.
 	#[field(null = true)]
 	pub pending_change: Option<Uuid>,
-	/// When a change whose outcome never became known stops narrowing the limits.
+	/// Until when the request that made the change may still work on it. A change
+	/// that was not sent to the processor by then narrows the limits no longer.
 	#[field(null = true)]
 	pub pending_until: Option<DateTime<Utc>>,
+	/// When the change was sent to the processor. From then on it narrows the
+	/// limits until its outcome is known, however long that takes.
+	#[field(null = true)]
+	pub pending_sent_at: Option<DateTime<Utc>>,
 	/// Counts what changed the account's limits, so that a decision made from
 	/// an earlier read of the Subscription can tell that it is out of date.
 	#[field(default = 0)]

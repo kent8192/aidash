@@ -14,6 +14,7 @@ use aidash_server::database::native::Pool;
 use aidash_server::store::Store;
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -53,13 +54,21 @@ pub fn month_start(now: DateTime<Utc>) -> DateTime<Utc> {
 const TICK: Duration = Duration::from_secs(3600);
 
 /// One pass of the hourly service: the day's storage sample, taken once per
-/// UTC day, and the retention sweep.
+/// UTC day, the retention sweep, and the Tier changes without a known outcome.
 pub async fn maintain(
 	store: Store,
 	settings: Settings,
 	mut stopping: watch::Receiver<bool>,
 ) -> aidash_server::Result<()> {
 	let mut sampled = None::<NaiveDate>;
+	let billing = super::service::Billing {
+		pool: store.control_pool.clone(),
+		settings: Arc::new(settings.clone()),
+		payments: Arc::new(super::payments::Mirror {
+			pool: store.control_pool.clone(),
+		}),
+		nodes: Arc::new(super::nodes::StoredNodes(store.control_pool.clone())),
+	};
 	loop {
 		if *stopping.borrow() {
 			return Ok(());
@@ -84,6 +93,9 @@ pub async fn maintain(
 		.await
 		{
 			tracing::warn!(%error, "the usage retention sweep failed");
+		}
+		if let Err(error) = billing.reconcile_tier_changes().await {
+			tracing::warn!(%error, "reconciling the Tier changes failed");
 		}
 		let _ = tokio::time::timeout(TICK, stopping.changed()).await;
 	}
