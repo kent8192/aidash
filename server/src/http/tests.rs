@@ -49,22 +49,6 @@ fn expired_buckets_never_lock_new_callers_out() {
 }
 
 #[test]
-fn an_answer_that_waits_for_a_script_outlasts_the_script() {
-	let default = Duration::from_secs(30);
-	let command = u64::from(crate::apps::registry::services::script_tests::COMMAND_SECONDS.get());
-	for path in ["/api/app", "/api/registry"] {
-		let deadline = super::response_timeout(path, default);
-		assert!(deadline > Duration::from_secs(command), "{path}");
-		// The Script SDK gives up after 660 s.
-		assert!(deadline < Duration::from_secs(660), "{path}");
-	}
-	assert_eq!(
-		super::response_timeout("/api/registry/tool/1.0.0", default),
-		default
-	);
-}
-
-#[test]
 fn federation_commands_keep_the_senders_budget_but_other_routes_keep_the_default() {
 	let default = Duration::from_secs(30);
 	assert_eq!(

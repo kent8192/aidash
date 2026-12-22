@@ -226,6 +226,7 @@ impl RegistryManagement {
 		{
 			f.registry.validation().validate_in(&entry, true)?;
 			authorize_create(&f.store, &identity, &entry).await?;
+			let _place = crate::http::waiting::place(&identity.tenant)?;
 			let locks =
 				super::script_deps::validate_dependencies(config.language, &config.dependencies)?;
 			let bundles =

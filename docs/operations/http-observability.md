@@ -36,11 +36,15 @@ the sender's 75-second command budget even when `AIDASH_HTTP_TIMEOUT_SECONDS` is
 shorter. A peer discovery read (`/federation/v0.1/scoped/discover`) lists the
 receiver's catalog and decides every entry, so the sender allows it the
 25-second composite-read budget and the receiver's response deadline is never
-shorter. `POST /api/app` holds its answer while the Script tool or Agent it was
-asked to run works, and `POST /api/registry` while a Script tool's example tests
-run, so both routes answer within at least 630 seconds; their bodies must still
-arrive within `AIDASH_HTTP_TIMEOUT_SECONDS`. Such a wait holds one permit of
-`AIDASH_HTTP_CONCURRENCY`. Every other route keeps the configured deadline.
+shorter. Every other route keeps the configured deadline.
+
+An App API call that waits for a Script tool, an Agent or a model, and the
+registration of a Script tool, which runs its example tests, may answer up to
+630 seconds after the request; the request body must still arrive within
+`AIDASH_HTTP_TIMEOUT_SECONDS`. Such calls may hold half of
+`AIDASH_HTTP_CONCURRENCY`, and those of one Tenant an eighth. Beyond that they
+are refused before they start any work: the App API reports the error code
+`UNAVAILABLE`, and the Registry answers **503**.
 
 The native listener acquires an application admission permit before collecting a
 request body. It rejects bodies above 1 MiB by default, 6 MiB for the scoped
