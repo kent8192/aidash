@@ -1174,9 +1174,11 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0135_script_tools_state"]);
-	assert_eq!(
-		head("registry"),
-		["0131_merge_registry_tools_and_keyless_output"]
+	assert!(
+		ancestors[&("registry".to_owned(), "0135_script_tools_state".to_owned())].contains(&(
+			"registry".to_owned(),
+			"0131_merge_registry_tools_and_keyless_output".to_owned()
+		))
 	);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
 	assert_eq!(head("execution"), ["0323_script_tool_model_calls"]);
