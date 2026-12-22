@@ -84,9 +84,6 @@ impl Executor<'_> {
 							.provider_route
 							.as_ref()
 							.map(|route| route.tag.clone()),
-						estimate: request.request_estimate(),
-						shadow_estimates: Vec::new(),
-						calibration_sample: false,
 						cache_identity: request.cache_identity(),
 					},
 				)
@@ -116,6 +113,8 @@ impl Executor<'_> {
 			{
 				probe.window = window;
 				probe.compactions = run.context.prefix_rewrites();
+				// A windowed call continues the main request's Run attachments.
+				probe.rebuild = cache::skill_rendering_changed(&probe.previous, &run.context);
 			}
 			let progress = cache::Silent(probe);
 			let result = tokio::select! {

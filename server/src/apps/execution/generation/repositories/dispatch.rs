@@ -15,7 +15,7 @@ use aidash_domain::generation::{
 use async_trait::async_trait;
 use reinhardt::query::ColumnRef::Asterisk;
 use reinhardt::query::{
-	Alias, Expr, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::{Value, json};
 
@@ -114,20 +114,21 @@ impl DispatchPreparation for Preparation {
 	async fn record(&mut self, attempt: Uuid) -> Result<Record> {
 		let tx = &mut self.transaction;
 		let record: StoredDispatch = {
-			let query_bind_1 = attempt;
-			crate::database::native::query_as(
-				&Query::select()
-					.column(Asterisk)
-					.from(Alias::new("generation_remote_dispatches"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(attempt_id=?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
+			let mut query = Query::select();
+			query
+				.column(Asterisk)
+				.from(Alias::new("generation_remote_dispatches"))
+				.and_where(Expr::col("attempt_id").eq(Expr::value(attempt)));
+			let row = crate::database::lock_order::query_one(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::GenerationRemoteDispatches,
+				vec![crate::database::lock_order::LockKey::Uuid(attempt)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
 			)
-			.fetch_one(&mut **tx)
-			.await?
+			.await?;
+			crate::database::native::Decode::decode(&row, &[])?
 		};
 		Ok(record.into())
 	}

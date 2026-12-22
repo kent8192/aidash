@@ -317,53 +317,58 @@ async fn run_with_ids(
 	agent_id: &str,
 	agent_version: &str,
 ) -> aidash_server::domain::Run {
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	use reinhardt::query::{Alias, Expr, Query};
 	tenant_root_in(store.pool.fixture_driver(), tenant).await;
 	let id = uuid::Uuid::new_v4();
-	let sql = Query::insert()
-		.into_table(Alias::new("task_executions"))
-		.columns(
-			[
-				"id",
-				"task_id",
-				"thread_id",
-				"home_node",
-				"node",
-				"agent_id",
-				"agent_version",
-				"context",
-				"tenant",
-			]
-			.map(Alias::new),
-		)
-		.from_subquery(
-			Query::select()
-				.expr(Expr::cust("$1"))
-				.expr(Expr::cust("$2"))
-				.expr(Expr::cust("$3"))
-				.expr(Expr::cust("$4"))
-				.expr(Expr::cust(
-					"(SELECT name FROM nodes WHERE tenant = $8 AND is_default)",
-				))
-				.expr(Expr::cust("$5"))
-				.expr(Expr::cust("$6"))
-				.expr(Expr::cust("$7"))
-				.expr(Expr::cust("$8"))
-				.to_owned(),
-		)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&sql)
-		.bind(id)
-		.bind(task)
-		.bind(thread)
-		.bind(home)
-		.bind(agent_id)
-		.bind(agent_version)
-		.bind(serde_json::json!(aidash_server::context::Context::default()))
-		.bind(tenant)
-		.execute(store.pool.fixture_driver())
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
-		.expect("the fixture Run is written");
+		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(id),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"context",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(id))
+						.expr(Expr::value(task))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(home))
+						.expr(Expr::cust(format!(
+							"(SELECT name FROM nodes WHERE tenant = '{}' AND is_default)",
+							tenant.replace('\'', "''")
+						)))
+						.expr(Expr::value(agent_id))
+						.expr(Expr::value(agent_version))
+						.expr(Expr::value(serde_json::json!(
+							aidash_server::context::Context::default()
+						)))
+						.expr(Expr::value(tenant))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	store
 		.run(&aidash_application::tenancy::TEST_FIXTURE, id)
 		.await

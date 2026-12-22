@@ -27,12 +27,14 @@ pub(crate) async fn index(
 	} else {
 		LockMode::Share
 	};
+	let keys = vec![LockKey::Uuid(thread)];
+	let behavior = lock_order::late(tx, LockResource::SemanticIndexes, &keys);
 	lock_order::queries::query_optional_as(
 		tx.as_mut(),
 		LockResource::SemanticIndexes,
-		vec![LockKey::Uuid(thread)],
+		keys,
 		mode,
-		None,
+		behavior,
 		query,
 	)
 	.await?

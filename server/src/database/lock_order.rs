@@ -1,18 +1,24 @@
-//! ADR 0231. A scope checks local order at monomorphization. Reopening a
+//! ADR 0256. A scope checks local order at monomorphization. Reopening a
 //! scope cannot reset the physical executor's high-water mark.
 #![allow(dead_code)] // Remaining repository callers migrate in #2016 PRs 3–4.
 
+pub(crate) mod late;
 pub(crate) mod queries;
 mod resources;
 use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
 pub(crate) use queries::{
-	GatewayLock, advisory_xact, execute_checked_insert_for, execute_insert_for, gateway_found,
-	gateway_rows, query_one, scalar_one,
+	GatewayLock, execute_built_row_update, execute_checked_insert_for,
+	execute_fresh_row_returning_optional, execute_insert_for, execute_insert_returning_optional,
+	execute_ordered_update, execute_ordered_update_ids, execute_row_update, execute_table_dml,
+	execute_update_returning_optional, gateway_found, gateway_found_late, gateway_rows,
+	lock_event_keys, locked_ids,
 };
 pub use queries::{
-	execute_fresh_row, execute_update_for, query_all, query_optional, scalar_optional,
-	try_advisory_xact,
+	advisory_xact, advisory_xact_shared, execute_delete_for, execute_fresh_row,
+	execute_insert_for_mode, execute_update_for, execute_update_for_mode, query_all, query_one,
+	query_optional, scalar_all, scalar_one, scalar_optional, try_advisory_xact,
+	try_advisory_xact_shared,
 };
 use reinhardt::db::backends::{Row, TransactionExecutor};
 use reinhardt::query::{
@@ -41,7 +47,9 @@ pub enum LockKey {
 	All,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Declared weakest first. PostgreSQL's conflict sets nest in this order, so
+/// a transaction that holds one mode is granted every weaker mode at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockMode {
 	KeyShare,
 	Share,
@@ -51,7 +59,7 @@ pub enum LockMode {
 
 impl LockMode {
 	pub fn covers(self, required: Self) -> bool {
-		self == Self::Update || required == Self::KeyShare || self == required
+		self >= required
 	}
 	pub(crate) fn sql(self) -> LockType {
 		match self {
@@ -126,7 +134,7 @@ entities!(CardHeads => "card_id", Threads => "id", AuthorizationThreads => "thre
     SemanticRemoteOperations => "id", MemoryEngineJobs => "id", RunInboxHeads => "run_id");
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SortedIds<T>(Vec<T>);
+pub struct SortedIds<T>(Vec<T>);
 impl<T: Ord> FromIterator<T> for SortedIds<T> {
 	fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
 		let mut keys: Vec<_> = iter.into_iter().collect();
@@ -136,13 +144,19 @@ impl<T: Ord> FromIterator<T> for SortedIds<T> {
 	}
 }
 impl<T> SortedIds<T> {
-	pub(crate) fn as_slice(&self) -> &[T] {
+	pub fn new(iter: impl IntoIterator<Item = T>) -> Self
+	where
+		T: Ord,
+	{
+		iter.into_iter().collect()
+	}
+	pub fn as_slice(&self) -> &[T] {
 		&self.0
 	}
-	pub(crate) fn is_empty(&self) -> bool {
+	pub fn is_empty(&self) -> bool {
 		self.0.is_empty()
 	}
-	pub(crate) fn iter(&self) -> std::slice::Iter<'_, T> {
+	pub fn iter(&self) -> std::slice::Iter<'_, T> {
 		self.0.iter()
 	}
 }
@@ -252,6 +266,23 @@ pub(crate) fn below_high_water(
 	}
 }
 
+/// ADR 0256 section 1.8 for a row that only its caller's earlier reads could
+/// name. `None` keeps the ordinary wait: every key is held already or follows
+/// what this transaction holds. `Some` asks for a refusal instead of a wait,
+/// because one key precedes a lock held now. The owner then gets `55P03`, rolls
+/// back and starts over, so no caller may turn that error into a result.
+///
+/// Take a known row at its rank instead. This is not a way around the order.
+pub(crate) fn late(
+	tx: &mut Transaction,
+	resource: LockResource,
+	keys: &[LockKey],
+) -> Option<NonBlocking> {
+	tx.lock_tracker()
+		.history
+		.late(keys.iter().map(|key| (resource, key)))
+}
+
 /// Nonwaiting checks performed by the event gateway and statement trigger
 /// in 0305_event_publication.sql. Neither takes the publication sequence.
 pub(crate) enum LateGuard {
@@ -281,6 +312,44 @@ pub(crate) struct LockedTx<'tx, R> {
 	tx: &'tx mut Transaction,
 	rank: PhantomData<R>,
 }
+/// [`late`] for a caller that has only the erased executor of its transaction.
+pub(crate) async fn late_in(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: &[LockKey],
+) -> Result<Option<NonBlocking>> {
+	late_entries(tx, keys.iter().map(|key| (resource, key.clone())).collect()).await
+}
+
+async fn late_entries(
+	tx: &mut dyn TransactionExecutor,
+	entries: Vec<(LockResource, LockKey)>,
+) -> Result<Option<NonBlocking>> {
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let answer = Arc::new(std::sync::OnceLock::new());
+	let question = Question {
+		entries,
+		answer: answer.clone(),
+	};
+	// The statement never reaches PostgreSQL: the tracker answers for it.
+	let unsent = Query::select()
+		.expr(Expr::value(1))
+		.to_string(PostgresQueryBuilder);
+	QUESTION
+		.scope(
+			RefCell::new(Some(question)),
+			tx.fetch_optional(&unsent, vec![]),
+		)
+		.await?;
+	answer.get().copied().ok_or(Error::LockOrderViolation)
+}
+
+/// Refuse an executor that no tracker watches, before any lock statement is
+/// sent to it. [`Transaction`] is always tracked; an erased executor may not be.
+async fn require_tracker(tx: &mut dyn TransactionExecutor) -> Result<()> {
+	late_entries(tx, Vec::new()).await.map(|_| ())
+}
+
 impl Transaction {
 	pub(crate) fn lock_scope(&mut self) -> LockedTx<'_, Start> {
 		LockedTx {
@@ -289,6 +358,9 @@ impl Transaction {
 		}
 	}
 }
+/// Test probe for the tracker behind an erased executor. Production code locks
+/// through [`Transaction`], whose executor is always tracked.
+#[cfg(test)]
 pub(crate) async fn lock_erased<E: Entity, M: Mode>(
 	tx: &mut dyn TransactionExecutor,
 	ids: SortedIds<Uuid>,
@@ -345,6 +417,27 @@ impl<'tx, R: Level> LockedTx<'tx, R> {
 tokio::task_local! {
 	static REQUEST: RefCell<Option<Request>>;
 }
+tokio::task_local! {
+	static QUESTION: RefCell<Option<Question>>;
+}
+/// What [`late_in`] asks the tracker behind an erased executor. The executor
+/// answers it and sends no statement.
+pub(super) struct Question {
+	entries: Vec<(LockResource, LockKey)>,
+	answer: Arc<std::sync::OnceLock<Option<NonBlocking>>>,
+}
+impl Question {
+	pub(super) fn answer(self, history: &History) {
+		let behavior = history.late(self.entries.iter().map(|(resource, key)| (*resource, key)));
+		let _ = self.answer.set(behavior);
+	}
+}
+pub(super) fn question() -> Option<Question> {
+	QUESTION
+		.try_with(|slot| slot.borrow_mut().take())
+		.ok()
+		.flatten()
+}
 pub(super) fn pending() -> Option<Request> {
 	REQUEST
 		.try_with(|slot| slot.borrow_mut().take())
@@ -360,7 +453,7 @@ pub(super) struct RequestEntry {
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum FreshInsert {
+pub(crate) enum FreshInsert {
 	Root,
 	ChildOf(LockResource, LockKey),
 	Checked,
@@ -438,6 +531,7 @@ async fn acquire<'tx, E: Entity, M: Mode>(
 		fresh_insert: None,
 		reply: reply.clone(),
 	};
+	require_tracker(tx).await?;
 	let (_, receipt) = run_scoped(
 		request,
 		reply,
@@ -471,8 +565,38 @@ impl History {
 			.find(|(key, _)| !self.created.contains(*key))
 			.map(|((res, key), _)| (res, key))
 	}
+
+	/// The same order `Tracker::check` enforces for a waiting request.
+	fn late<'a>(
+		&self,
+		entries: impl IntoIterator<Item = (LockResource, &'a LockKey)>,
+	) -> Option<NonBlocking> {
+		let mut high = self
+			.last_committed()
+			.map(|(resource, key)| (*resource, key.clone()));
+		for (resource, key) in entries {
+			let pair = (resource, key.clone());
+			if self.held.contains_key(&pair) || self.created.contains(&pair) {
+				continue;
+			}
+			let follows = high.as_ref().is_none_or(|last| {
+				if matches!(key, LockKey::All) {
+					last.0 < resource
+				} else {
+					*last < pair
+				}
+			});
+			if !follows {
+				return Some(NonBlocking::Nowait);
+			}
+			high = Some(pair);
+		}
+		None
+	}
 }
 
+/// Carries [`Error::LockOrderViolation`] through framework errors.
+pub(crate) const VIOLATION_CODE: &str = "aidash_lock_order_violation";
 pub(super) static VIOLATIONS: AtomicU64 = AtomicU64::new(0);
 pub(super) struct Tracker {
 	id: u64,
@@ -626,6 +750,12 @@ impl Tracker {
 						.or_insert(mode);
 					ids.push(id);
 				}
+			}
+		} else if request.record_if_affected && rows.is_empty() {
+			// No row returned/affected by a guarded DML statement.
+		} else if request.fresh_insert.is_some() {
+			for entry in request.entries {
+				Arc::make_mut(&mut self.history.created).insert((entry.resource, entry.key));
 			}
 		} else {
 			for entry in request.entries {

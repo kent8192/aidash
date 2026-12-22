@@ -1,13 +1,12 @@
-//! Space-locked database context with Runner-free dependencies (#1735).
+//! Space-locked database context without external I/O (#1735, ADR 0255).
 //!
 //! Only [`Locked`] acquires the Scratch Space advisory lock. It holds no
-//! `Store` and no Runner client, so functions that take `&mut Locked<'_>`
-//! cannot reach the Runner while holding the lock.
+//! `Store`, no Runner client and no `BlobStore`, so functions that take
+//! `&mut Locked<'_>` can reach neither the Runner nor the object store while
+//! holding the lock.
 use crate::{Error, Result, database::native::Transaction};
-use aidash_application::ports::blob_store::BlobStore;
 use aidash_domain::{nodes::DeploymentId, scratch::execution_pod::PodCapacityPolicy};
 use reinhardt::db::backends::TransactionExecutor;
-use std::sync::Arc;
 use uuid::Uuid;
 
 enum Tx<'s> {
@@ -16,13 +15,13 @@ enum Tx<'s> {
 }
 
 /// A database transaction that holds the Scratch Space advisory lock together
-/// with only Runner-free dependencies.
+/// with only dependencies that do no external I/O.
 pub(crate) struct Locked<'s> {
 	tx: Tx<'s>,
-	blobs: Option<Arc<dyn BlobStore>>,
 	deployment: Option<DeploymentId>,
 	storage_profile: Option<super::storage::Profile>,
 	capacity_policy: Option<PodCapacityPolicy>,
+	prepared: Option<super::inherit::Prepared>,
 }
 
 impl<'s> Locked<'s> {
@@ -35,10 +34,10 @@ impl<'s> Locked<'s> {
 		Self::slot_in(&mut *tx, tenant, space).await?;
 		Ok(Locked {
 			tx: Tx::Owned(tx),
-			blobs: None,
 			deployment: None,
 			storage_profile: None,
 			capacity_policy: None,
+			prepared: None,
 		})
 	}
 
@@ -47,10 +46,10 @@ impl<'s> Locked<'s> {
 		Self::slot_in(tx, tenant, space).await?;
 		Ok(Self {
 			tx: Tx::Borrowed(tx),
-			blobs: None,
 			deployment: None,
 			storage_profile: None,
 			capacity_policy: None,
+			prepared: None,
 		})
 	}
 
@@ -63,10 +62,10 @@ impl<'s> Locked<'s> {
 		Ok((
 			Self {
 				tx: Tx::Borrowed(tx),
-				blobs: None,
 				deployment: None,
 				storage_profile: None,
 				capacity_policy: None,
+				prepared: None,
 			},
 			tenant,
 			space,
@@ -76,11 +75,6 @@ impl<'s> Locked<'s> {
 	/// Acquire the PV storage pool lock after the Scratch Space lock.
 	pub(crate) async fn storage_pool(tx: &mut dyn TransactionExecutor, pool: &str) -> Result<()> {
 		Self::slot_in(tx, &format!("storage-pool:{pool}"), Uuid::nil()).await
-	}
-
-	pub(crate) fn with_blobs(mut self, blobs: Arc<dyn BlobStore>) -> Self {
-		self.blobs = Some(blobs);
-		self
 	}
 
 	pub(crate) fn with_deployment(mut self, deployment: DeploymentId) -> Self {
@@ -98,17 +92,34 @@ impl<'s> Locked<'s> {
 		self
 	}
 
+	/// The blob work the transaction's owner did outside it.
+	pub(super) fn with_prepared(mut self, prepared: Option<super::inherit::Prepared>) -> Self {
+		self.prepared = prepared;
+		self
+	}
+
+	pub(super) fn prepared(&self) -> Option<&super::inherit::Prepared> {
+		self.prepared.as_ref()
+	}
+
+	/// Catalogue the prepared blobs, once, before a version naming them is
+	/// recorded.
+	pub(super) async fn promote_prepared(&mut self) -> Result<()> {
+		if let Some(staged) = self
+			.prepared
+			.as_mut()
+			.and_then(super::inherit::Prepared::take_staged)
+		{
+			staged.promote(self.tx()).await?;
+		}
+		Ok(())
+	}
+
 	pub(crate) fn tx(&mut self) -> &mut Transaction {
 		match &mut self.tx {
 			Tx::Owned(tx) => tx,
 			Tx::Borrowed(tx) => tx,
 		}
-	}
-
-	pub(crate) fn blob_arc(&self) -> Result<Arc<dyn BlobStore>> {
-		self.blobs
-			.clone()
-			.ok_or_else(|| Error::Conflict("blob store unavailable under Space lock".into()))
 	}
 
 	pub(crate) fn deployment(&self) -> Option<&DeploymentId> {
@@ -143,27 +154,25 @@ impl<'s> Locked<'s> {
 		tenant: &str,
 		space: Uuid,
 	) -> Result<()> {
-		use reinhardt::query::{
-			Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
-		};
+		use crate::database::lock_order::{self, LockKey, LockResource};
+		use reinhardt::query::{Expr, IntoIden as _, SimpleExpr};
 		if crate::database::sweep::active() {
 			return Self::try_slot_in(tx, tenant, space)
 				.await?
 				.then_some(())
 				.ok_or(Error::SweepBusy("Space capacity ledger"));
 		}
-		crate::database::native::query(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					// lock-wait: foreground edits serialize a complete Space change until commit.
-					"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
-					vec![Expr::value(format!("task-pods:{tenant}:{space}")).into()],
-				))
-				.to_string(PostgresQueryBuilder),
+		let key = format!("task-pods:{tenant}:{space}");
+		lock_order::advisory_xact(
+			tx,
+			LockResource::AdvisoryScratchSpace,
+			LockKey::Text(key.clone()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+			)],
 		)
-		.execute(&mut *tx)
-		.await?;
-		Ok(())
+		.await
 	}
 
 	pub(super) async fn try_slot_in(
@@ -171,18 +180,18 @@ impl<'s> Locked<'s> {
 		tenant: &str,
 		space: Uuid,
 	) -> Result<bool> {
-		use reinhardt::query::{
-			Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
-		};
-		crate::database::native::query_scalar::<bool>(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
-					vec![Expr::value(format!("task-pods:{tenant}:{space}")).into()],
-				))
-				.to_string(PostgresQueryBuilder),
+		use crate::database::lock_order::{self, LockKey, LockResource};
+		use reinhardt::query::{Expr, IntoIden as _, SimpleExpr};
+		let key = format!("task-pods:{tenant}:{space}");
+		lock_order::try_advisory_xact(
+			tx,
+			LockResource::AdvisoryScratchSpace,
+			LockKey::Text(key.clone()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+			)],
 		)
-		.scalar_one(&mut *tx)
 		.await
 	}
 

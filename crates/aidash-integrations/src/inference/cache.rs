@@ -202,6 +202,7 @@ impl<'a> Wire<'a> {
 			generation: self.probe.generation,
 			media_epoch: self.probe.media_epoch,
 			fallback: self.probe.fallback,
+			public_skill_sources: true,
 		};
 		let evidence = match &self.probe.previous {
 			Previous::First => Evidence {
@@ -416,29 +417,47 @@ std::thread_local! {
 	static SERIALIZED_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Serialize a Chat message once. Borrow its model-visible ranges directly
-/// from the HTTP payload, even if a text breakpoint moved past large images.
-/// The API represents marked strings as one text block. A marker itself
-/// is transport metadata and does not belong to the model-visible prefix.
+/// Whether a member of a text part is a cache breakpoint, in the Chat or the
+/// Responses spelling.
+fn is_breakpoint(key: &str) -> bool {
+	matches!(
+		key,
+		"cache_control" | aidash_domain::provider::responses::CACHE_BREAKPOINT_KEY
+	)
+}
+
+/// Serialize a message or tool result once. Borrow its model-visible ranges
+/// directly from the HTTP payload, even if a text breakpoint moved past large
+/// images. A marked string becomes one text block: message content on Chat,
+/// a tool result on Responses, whose messages are arrays either way. A marker
+/// itself is transport metadata and does not belong to the model-visible prefix.
 fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<[&'a [u8]; 3]> {
 	#[cfg(test)]
 	SERIALIZED_ITEMS.set(SERIALIZED_ITEMS.get() + 1);
 	let start = out.len();
-	let parts = item.get("content").and_then(Value::as_array);
+	let (body, text_type) = if item["type"] == "function_call_output" {
+		("output", "input_text")
+	} else {
+		("content", "text")
+	};
+	let parts = item.get(body).and_then(Value::as_array);
 	let Some(parts) = parts.filter(|_| breakpoints) else {
 		serde_json::to_writer(&mut *out, item)?;
 		return Ok([&out[start..], &[], &[]]);
 	};
 	let single = parts.len() == 1
-		&& parts[0]["type"] == "text"
+		&& parts[0]["type"] == text_type
 		&& parts[0]["text"].is_string()
 		&& parts[0].as_object().is_some_and(|part| {
 			part.keys()
-				.all(|name| matches!(name.as_str(), "type" | "text" | "cache_control"))
+				.all(|name| matches!(name.as_str(), "type" | "text") || is_breakpoint(name))
 		});
-	let marked = parts
-		.iter()
-		.rposition(|p| p["type"] == "text" && p.get("cache_control").is_some());
+	let marked = parts.iter().rposition(|part| {
+		matches!(part["type"].as_str(), Some("text" | "input_text"))
+			&& part
+				.as_object()
+				.is_some_and(|part| part.keys().any(|key| is_breakpoint(key)))
+	});
 	if !single && marked.is_none() {
 		serde_json::to_writer(&mut *out, item)?;
 		return Ok([&out[start..], &[], &[]]);
@@ -451,7 +470,7 @@ fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<
 	out.push(b'{');
 	for (i, (name, value)) in item
 		.as_object()
-		.expect("content belongs to a message")
+		.expect("an input item with parts")
 		.iter()
 		.enumerate()
 	{
@@ -459,7 +478,7 @@ fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<
 			out.push(b',');
 		}
 		field(out, name)?;
-		if name != "content" {
+		if name != body {
 			serde_json::to_writer(&mut *out, value)?;
 			continue;
 		}
@@ -486,7 +505,7 @@ fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<
 				serde_json::to_writer(&mut *out, member)?;
 				if single && key == "text" {
 					kept = value_start..out.len();
-				} else if !single && key == "cache_control" {
+				} else if !single && is_breakpoint(key) {
 					before = member_start;
 					// Remove the adjacent comma, whichever side it is on.
 					after = out.len() + usize::from(position == 0);
@@ -766,6 +785,67 @@ fn verified_position(
 	} else {
 		None
 	}
+}
+
+/// Observe cache-prefix diagnostics for a streaming [`WireBody`] without
+/// materializing binary media payloads in memory (ADR 0246).
+pub(super) fn observe_wire_body(
+	wire_body: &aidash_domain::provider::wire::WireBody,
+	parts: &[aidash_domain::provider::ContentPart],
+	request: &ModelRequest,
+	provider: &str,
+	session: Option<&str>,
+	keys: Option<&CacheSaltKeys>,
+	progress: &dyn InferenceProgressSink,
+) -> Result<()> {
+	let Some(probe) = progress.cache_probe() else {
+		return Ok(());
+	};
+	if keys
+		.and_then(|k| k.diagnostic_key(&probe.scope).ok())
+		.is_none()
+	{
+		return Ok(());
+	}
+	use aidash_domain::provider::{ContentPart, wire::WireSegment};
+	use sha2::Digest as _;
+	let mut buf = Vec::new();
+	for segment in &wire_body.segments {
+		match segment {
+			WireSegment::Bytes(bytes) => buf.extend_from_slice(bytes),
+			WireSegment::MediaBase64 { index } => {
+				let Some(part) = parts.get(*index) else {
+					return Err(crate::Error::Invalid(
+						"missing media part for wire slot".into(),
+					));
+				};
+				let token = match part {
+					ContentPart::Handle(handle) => {
+						format!("aidash:handle:{}:{}", handle.sha256, handle.size_bytes)
+					}
+					ContentPart::Image { bytes, .. } | ContentPart::Audio { bytes, .. } => {
+						format!("aidash:raw:{:x}:{}", Sha256::digest(bytes), bytes.len())
+					}
+					ContentPart::EncodedImage { base64, .. } => {
+						format!(
+							"aidash:b64:{:x}:{}",
+							Sha256::digest(base64.as_bytes()),
+							base64.len()
+						)
+					}
+					ContentPart::Text(_) => {
+						return Err(crate::Error::Invalid(
+							"wire media slot points to text".into(),
+						));
+					}
+				};
+				buf.extend_from_slice(token.as_bytes());
+			}
+		}
+	}
+	let body: Value = serde_json::from_slice(&buf)?;
+	let _ = encode(&body, request, provider, session, keys, progress)?;
+	Ok(())
 }
 
 pub(super) fn encode(
@@ -1287,6 +1367,60 @@ mod tests {
 		assert_eq!(next.evidence.cause, Cause::NewInput);
 	}
 
+	/// The Responses marker moves from one tool result to the next, and an
+	/// unmarked request sends the same results as strings.
+	#[rstest]
+	fn responses_markers_move_without_fabricating_a_history_rewrite() {
+		let request = ModelRequest {
+			input_format: InputFormat::Responses,
+			context: ModelContext::native_data(&json!({})),
+			cache_breakpoints: true,
+			..Default::default()
+		};
+		let text = |text: &str, marked: bool| {
+			aidash_domain::provider::responses::input_text(json!(text), marked)
+		};
+		let result = |id: &str, output: Value| json!({"type":"function_call_output","call_id":id,"output":output});
+		let mut body = json!({"input":[
+			{"role":"developer","content":[text("system", true)]},
+			{"role":"user","content":[text("task", false)]},
+			result("a", json!([text("private-history", true)])),
+		]});
+		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		body["input"][2] = result("a", json!([text("private-history", false)]));
+		body["input"]
+			.as_array_mut()
+			.unwrap()
+			.push(result("b", json!([text("new", true)])));
+		let next = observe(
+			&probe("tenant-a", 1, Some(first.snapshot.clone())),
+			&request,
+			&body,
+		);
+		assert_eq!(next.evidence.cause, Cause::NewInput);
+		// Turning markers off changes only their framing.
+		body["input"][0]["content"] = json!([text("system", false)]);
+		body["input"][2] = result("a", json!("private-history"));
+		let unmarked = ModelRequest {
+			cache_breakpoints: false,
+			..request.clone()
+		};
+		let plain = observe(
+			&probe("tenant-a", 1, Some(first.snapshot.clone())),
+			&unmarked,
+			&body,
+		);
+		assert_eq!(plain.evidence.cause, Cause::NewInput);
+		// A changed result is still a rewrite.
+		body["input"][2] = result("a", json!("rewritten"));
+		let changed = observe(
+			&probe("tenant-a", 1, Some(first.snapshot)),
+			&unmarked,
+			&body,
+		);
+		assert_eq!(changed.evidence.cause, Cause::UnexpectedHistory);
+	}
+
 	#[rstest]
 	#[case(json!([{"type":"text","text":"Initial","cache_control":{"type":"ephemeral"}}]),json!("Initial"))]
 	#[case(json!([{"type":"text","text":"Initial"}]),json!("Initial"))]
@@ -1336,6 +1470,64 @@ mod tests {
 		let changed = observe(&next, &request, &request.input_body());
 		assert!(changed.evidence.violation);
 		assert_eq!(changed.evidence.cause, Cause::UnexpectedHead);
+	}
+
+	#[rstest]
+	fn a_pre_2014_skill_envelope_rebuilds_once_without_its_integrity_pins() {
+		use aidash_domain::projection::{
+			ProjectionVersion,
+			native::{Envelope, NativeContext, Source, Trust},
+		};
+		let request = ModelRequest {
+			context: ModelContext::Native(NativeContext {
+				revision: ProjectionVersion::NativeV5,
+				standalone: false,
+				attachments: vec![Envelope {
+					source: Source::ContextSource,
+					provenance: json!({}),
+					revision: None,
+					trust: Trust::Data,
+					content: json!("summary"),
+				}],
+				history: vec![],
+				run_message_summary: None,
+				volatile: "{}".into(),
+				harness: None,
+			}),
+			..Default::default()
+		};
+		// The same persisted Run-volatility Skill contribution, as the previous
+		// binary and this one render it into the stable initial context.
+		let identity = json!({"source":"aidash://node/aidash.pdf","item":"registry_skills/aidash.pdf","range":null});
+		let mut pinned = identity.clone();
+		pinned["revision"] = json!("sha256:pin");
+		let legacy = json!({"context_sources":[{"provenance":{"identity":pinned,
+			"fetched_digest":"sha256:fetched","content_digest":"sha256:content"},"content":"summary"}]});
+		let public =
+			json!({"context_sources":[{"provenance":{"identity":identity},"content":"summary"}]});
+		let turn = |previous: Option<Snapshot>, rebuild, initial: &Value, text| {
+			let mut p = probe("tenant-a", 1, previous);
+			p.rebuild = rebuild;
+			let body = json!({"messages":[{"role":"system","content":"secret-instructions"},
+				{"role":"user","content":initial.to_string()},{"role":"user","content":text}]});
+			observe(&p, &request, &body)
+		};
+		let mut old = turn(None, false, &legacy, "private-history").snapshot;
+		old.public_skill_sources = false;
+		// Re-rendering without a recorded reason is the reported violation.
+		let unplanned = turn(Some(old.clone()), false, &public, "private-history");
+		assert!(unplanned.evidence.violation);
+		assert_eq!(unplanned.evidence.cause, Cause::UnexpectedHistory);
+		assert_eq!(unplanned.evidence.divergence, Some(Section::History));
+		let rebased = turn(Some(old), true, &public, "private-history");
+		assert!(!rebased.evidence.violation);
+		assert_eq!(rebased.evidence.cause, Cause::CompatibilityFallback);
+		assert!(rebased.snapshot.public_skill_sources);
+		// The next unchanged turn keeps the whole prefix without another rebuild.
+		let next = turn(Some(rebased.snapshot), false, &public, "private-history");
+		assert!(!next.evidence.violation);
+		assert_eq!(next.evidence.cause, Cause::NewInput);
+		assert!(next.evidence.identical_input);
 	}
 
 	#[rstest]

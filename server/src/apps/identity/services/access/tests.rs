@@ -203,11 +203,13 @@ fn access() -> Access {
 		read_block: None,
 		memory_cause: None,
 		memory_source_budget: None,
+		conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		walking_run: None,
 		wire: None,
 		node_id: "aidash://home".into(),
 		dependency_frontier: None,
 		recheck_threads: Default::default(),
+		plain_threads: Default::default(),
 		// Same-credential publisher checks perform no database I/O.
 		tx: AccessTransaction::default(),
 		identity,

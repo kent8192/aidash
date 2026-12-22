@@ -50,21 +50,25 @@ pub(crate) async fn register_stdio(access: &mut Access, run: Uuid, space: &str) 
 		subjects: access.subjects.clone(),
 		space: space.to_owned(),
 	};
-	let written = crate::database::native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(
-				Alias::new("stdio_session"),
-				serde_json::to_value(&evidence)?,
-			)
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.and_where(Expr::col("tenant").eq(evidence.tenant))
-			.and_where(Expr::col("phase").is_not_in(TERMINAL))
-			.to_string(PostgresQueryBuilder),
+	let changed = crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(
+					Alias::new("stdio_session"),
+					serde_json::to_value(&evidence).expect("StdioSession serializes"),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.and_where(Expr::col("tenant").eq(evidence.tenant))
+				.and_where(Expr::col("phase").is_not_in(TERMINAL));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
-	if written.rows_affected() == 0 {
+	if changed == 0 {
 		return Err(Error::Forbidden);
 	}
 	Ok(())
@@ -163,26 +167,30 @@ pub(super) async fn stop_if_ended(
 		.map_err(Error::from)?;
 
 	let mut tx = store.pool.begin(&scope).await?;
-	crate::database::native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(
-				Alias::new("stdio_session"),
-				Expr::value(Option::<Value>::None),
-			)
-			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.and_where(
-				Expr::col("stdio_session")
-					.binary(
-						BinOper::PgOperator(PgBinOper::JsonGetAsText),
-						Expr::value("space"),
-					)
-					.eq(space.to_owned()),
-			)
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("stdio_session"),
+					Expr::value(Option::<Value>::None),
+				)
+				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.and_where(
+					Expr::col("stdio_session")
+						.binary(
+							BinOper::PgOperator(PgBinOper::JsonGetAsText),
+							Expr::value("space"),
+						)
+						.eq(space.to_owned()),
+				);
+		},
 	)
-	.execute(&mut *tx)
 	.await?;
 	crate::database::native::query(
 		&Query::update()

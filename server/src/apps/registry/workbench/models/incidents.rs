@@ -20,17 +20,31 @@ impl AgentIncident {
 		id: Uuid,
 		lock: bool,
 	) -> Result<Incident> {
-		let query = Self::objects().filter(Self::field_id().eq(id));
-		let rows = if lock {
-			query.select_for_update().all_with_executor(tx).await
+		if lock {
+			crate::database::lock_order::queries::query_optional_model::<Self>(
+				tx,
+				crate::database::lock_order::LockResource::AgentIncidents,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new(Self::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_owned(),
+			)
+			.await?
 		} else {
-			query.all_with_executor(tx).await
+			Self::objects()
+				.filter(Self::field_id().eq(id))
+				.all_with_executor(tx)
+				.await
+				.map_err(FrameworkError::from)?
+				.into_iter()
+				.next()
 		}
-		.map_err(FrameworkError::from)?;
-		rows.into_iter()
-			.next()
-			.map(Into::into)
-			.ok_or_else(|| Error::NotFound("incident".into()))
+		.map(Into::into)
+		.ok_or_else(|| Error::NotFound("incident".into()))
 	}
 
 	pub(crate) async fn page(
@@ -123,23 +137,33 @@ impl AgentIncident {
 	}
 
 	pub(crate) async fn expired(tx: &mut dyn TransactionExecutor) -> Result<Vec<Incident>> {
-		Ok(Self::objects()
-			.filter(Self::field_status().eq("resolved"))
-			.filter(
-				Self::field_evidence_expires_at()
-					.lte(Some(crate::database::postgres_timestamp(Utc::now()))),
+		let query = Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("status").eq("resolved"))
+			.and_where(
+				Expr::col("evidence_expires_at")
+					.lte(Expr::value(crate::database::postgres_timestamp(Utc::now()))),
 			)
-			.filter(Self::field_evidence_expired_at().is_null())
-			.order_by(&["id"])
+			.and_where(Expr::col("evidence_expired_at").is_null())
+			.order_by(Alias::new("id"), Order::Asc)
 			.limit(100)
-			.select_for_update()
-			.skip_locked()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
+			.to_owned();
+		Ok(
+			crate::database::lock_order::queries::query_all_models::<Self>(
+				tx,
+				crate::database::lock_order::LockResource::AgentIncidents,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::SkipLocked),
+				query,
+				Some("id"),
+			)
+			.await?
 			.into_iter()
 			.map(Into::into)
-			.collect())
+			.collect(),
+		)
 	}
 
 	pub(crate) async fn discard_evidence(

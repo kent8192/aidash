@@ -239,22 +239,18 @@ fn rebuild_from_context(
 			parameters: binding.definition.schema.clone(),
 		});
 	}
-	let mut request = ModelRequest {
+	let request = ModelRequest {
 		instructions,
 		context: ModelContext::Native(aidash_domain::projection::native::native_context(
 			context,
 			&serde_json::Value::Null,
 		)),
 		tools,
-		max_output_tokens: config.provider_max_output_tokens,
+		max_output_tokens: None,
 		response_format: Some(aidash_domain::memory::closing::Answer::response_format()),
 		input_format: InputFormat::for_model(config),
 		..Default::default()
 	};
-	request.fit_output(
-		config.context_window,
-		config.provider_max_output_tokens as usize,
-	)?;
 	Ok(Some(request))
 }
 
@@ -449,7 +445,7 @@ mod tests {
 		assert!(request.instructions.contains("Do the task."));
 		assert_eq!(request.tools.len(), 1);
 		assert_eq!(request.tools[0].name, "file_read");
-		assert!(request.max_output_tokens > 0);
+		assert!(request.max_output_tokens.is_none());
 		assert!(request.response_format.is_some());
 		let body = request.input_body();
 		let messages = body["messages"].as_array().unwrap();

@@ -143,8 +143,19 @@ impl AccessBoundary {
 		}
 		let token = bearer(&request.headers);
 		let mut binding = runtime.store.pool.clone();
+		let mut app_token = false;
 		let actor = if let Some(caller) = request.extensions.get::<super::configurator::Caller>() {
 			Actor::Subject(caller.identity)
+		} else if let Some(token) =
+			token.filter(|token| crate::apps::collections::scope_token::recognizes(token))
+		{
+			if !matches!(request.uri.path(), "/api/app" | "/api/app/drive/content") {
+				return Err(Error::Forbidden);
+			}
+			let (identity, scope) = crate::apps::collections::scope_token::verify(runtime, token)?;
+			request.extensions.insert(scope);
+			app_token = true;
+			Actor::Subject(identity)
 		} else if let Some(token) =
 			token.filter(|token| deployment_administrator_token::recognizes(token))
 		{
@@ -185,7 +196,7 @@ impl AccessBoundary {
 			request.extensions.insert(origin);
 			actor
 		};
-		if let Actor::Subject(identity) = &actor {
+		if !app_token && let Actor::Subject(identity) = &actor {
 			// Even identity-only endpoints that do not open an Access transaction
 			// are new protected operations. User-issued bearer credentials retain
 			// their original source Mapping and must check the common authority.
@@ -292,7 +303,7 @@ impl Middleware for AccessBoundary {
 					// Deployment Administrator grants are Deployment-wide.
 					let mut lease = runtime.store.pool.begin(&TenancyScope::NoTenant).await?;
 					origin
-						.require_deployment_administrator(&mut lease, true)
+						.require_deployment_administrator(lease.as_mut(), true)
 						.await?;
 					Some(lease)
 				} else {

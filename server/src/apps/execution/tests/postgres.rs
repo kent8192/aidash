@@ -411,7 +411,12 @@ async fn a_run_with_a_retired_pin_fails_at_the_next_worker_step(
 	};
 	leased.context.push(previous.clone());
 	store
-		.save_run(&ACME, &leased, token, "execution.fixture")
+		.save_run(
+			&ACME,
+			&leased,
+			token,
+			aidash_domain::run_state::RunEventKind::Thinking,
+		)
 		.await
 		.unwrap();
 	let before = store.run(&ACME, run.id).await.unwrap();
@@ -1006,16 +1011,26 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 	let harness = aidash_server::harness::Harness {
 		federation: federation.clone(),
 	};
-	let outage_pause = Query::update()
-		.table(Alias::new("task_executions"))
-		.value(Alias::new("control"), "PAUSED")
-		.value(Alias::new("error"), "identity status unavailable")
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&outage_pause)
-		.execute(store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("control"), "PAUSED")
+				.value(
+					Alias::new("causes"),
+					json!({"current_wait":{"kind":"identity_status","detail":"identity status unavailable"}}),
+				)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let explicitly_paused = store
 		.control(
 			&ACME,
@@ -1493,10 +1508,7 @@ async fn successful_tool_retry_resets_the_next_invocation_budget(
 						vec![Expr::value(query_bind_2.to_owned()).into()],
 					),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("error"),
-					reinhardt::query::Expr::cust("'prior transient error'"),
-				)
+				.value(Alias::new("causes"), json!({"current_wait":{"kind":"tool_endpoint","detail":"prior transient error"},"last_transient_error":"tool_endpoint"}))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(task_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -2021,13 +2033,27 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 		.unwrap();
 	// A child somebody is running holds the parent. (An open child nobody has
 	// started is an Unassigned Task: the model is told about it instead.)
-	sqlx::query(
-		"UPDATE tasks SET status = 'RUNNING', owner = 'human', revision = revision + 1 WHERE id = $1",
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(child.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "RUNNING")
+				.value("owner", "human")
+				.value_expr(
+					Alias::new("revision"),
+					Expr::col("revision").add(Expr::value(1_i64)),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(child.id)));
+		},
 	)
-	.bind(child.id)
-	.execute(store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let child = store.task(&ACME, child.id).await.unwrap();
 	final_response(&store, parent.id).await;
 	harness.worker_once().await.unwrap();
@@ -2110,12 +2136,24 @@ async fn an_agent_runs_only_on_a_node_that_approved_it(
 		.create_thread(&ACME, "alice", "Build")
 		.await
 		.unwrap();
-	sqlx::query("UPDATE threads SET node = $1 WHERE id = $2")
-		.bind(second_name.as_str())
-		.bind(thread.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			thread.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("node", second_name.as_str())
+				.and_where(Expr::col("id").eq(Expr::value(thread.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let task = f
 		.store
 		.create_task(&ACME, thread.id, &new_task(), "human", None)
@@ -2753,7 +2791,6 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 	#[from(store)]
 	_store_fixture: StoreFixture,
 ) {
-	use aidash_server::database::native;
 	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 	use tokio::time::{Duration, timeout};
 
@@ -2777,19 +2814,23 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 		let mut ending = store.control_pool.begin(&ACME).await.unwrap();
 		// Fire the terminal gate with no Run to lock. Inserting the first Run
 		// must participate even though task_executions has no local Task FK.
-		let change = native::query(
-			&Query::update()
-				.table("tasks")
-				.value("status", "CANCELLED")
-				.value("owner", "alice")
-				.value("revision", task.revision + 1)
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.to_string(PostgresQueryBuilder),
+		let change = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *ending,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(task.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("status", "CANCELLED")
+					.value("owner", "alice")
+					.value("revision", task.revision + 1)
+					.and_where(Expr::col("id").eq(Expr::value(task.id)));
+			},
 		)
-		.execute(&mut *ending)
 		.await
 		.unwrap();
-		assert_eq!(change.rows_affected(), 1);
+		assert_eq!(change, 1);
 		let claim = || store.claim(&ACME, task.id, task.revision, &owner, &agent);
 		let error = timeout(Duration::from_secs(5), claim())
 			.await
