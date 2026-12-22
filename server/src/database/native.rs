@@ -432,21 +432,24 @@ impl Pool {
 		scope: &TenancyScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
-		self.operation(scope, || async {
-			let lease = DatabaseConnectionLease::register(self.connection())?;
-			lease
-				.handle()
-				.atomic(async |tx| {
-					borrowed(async {
-						let name = super::contention::application_name(None);
-						super::scope::enter(tx, scope, Some(&name)).await?;
-						work(tx).await
+		let ended = self
+			.operation(scope, || async {
+				let lease = DatabaseConnectionLease::register(self.connection())?;
+				lease
+					.handle()
+					.atomic(async |tx| {
+						borrowed(async {
+							let name = super::contention::application_name(None);
+							super::scope::enter(tx, scope, Some(&name)).await?;
+							work(tx).await
+						})
+						.await
 					})
 					.await
-				})
-				.await
-		})
-		.await
+			})
+			.await;
+		aidash_application::outside_tx::exchange_may_continue().await;
+		ended
 	}
 	/// Like [`Self::atomic`], acquiring write intent before the first read.
 	#[allow(clippy::disallowed_methods)] // The scope is written before any other statement.
@@ -455,21 +458,24 @@ impl Pool {
 		scope: &TenancyScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
-		self.operation(scope, || async {
-			let lease = DatabaseConnectionLease::register(self.connection())?;
-			lease
-				.handle()
-				.atomic_write(async |tx| {
-					borrowed(async {
-						let name = super::contention::application_name(None);
-						super::scope::enter(tx, scope, Some(&name)).await?;
-						work(tx).await
+		let ended = self
+			.operation(scope, || async {
+				let lease = DatabaseConnectionLease::register(self.connection())?;
+				lease
+					.handle()
+					.atomic_write(async |tx| {
+						borrowed(async {
+							let name = super::contention::application_name(None);
+							super::scope::enter(tx, scope, Some(&name)).await?;
+							work(tx).await
+						})
+						.await
 					})
 					.await
-				})
-				.await
-		})
-		.await
+			})
+			.await;
+		aidash_application::outside_tx::exchange_may_continue().await;
+		ended
 	}
 	/// An executor that runs each statement in its own transaction opened in
 	/// `scope`, for a single statement that needs no surrounding transaction.
@@ -633,10 +639,14 @@ impl Transaction {
 		&self.pool
 	}
 	pub async fn commit(self) -> Result<()> {
-		self.into_owner()?.finish().await
+		let ended = self.into_owner()?.finish().await;
+		aidash_application::outside_tx::exchange_may_continue().await;
+		ended
 	}
 	pub async fn rollback(self) -> Result<()> {
-		Ok(self.into_owner()?.rollback().await?)
+		let ended = self.into_owner()?.rollback().await;
+		aidash_application::outside_tx::exchange_may_continue().await;
+		Ok(ended?)
 	}
 	/// Roll back after `cause` and wait for it, so that a transaction whose
 	/// setup failed is disposed of before its caller goes on. The returned error

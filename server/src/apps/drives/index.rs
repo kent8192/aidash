@@ -864,7 +864,7 @@ impl Embedding<'_> {
 						.await?;
 					// Commit the paid dispatch row before opening the policy
 					// lease so this task never holds two transactions.
-					dispatch.begin().await?;
+					dispatch.begin(Some(&mut *outside)).await?;
 					let mut sending = false;
 					let mut vector = None;
 					let ended =
@@ -888,13 +888,13 @@ impl Embedding<'_> {
 							Ok(())
 						})
 						.await;
-					if !sending && let Err(error) = dispatch.withdraw().await {
+					if !sending && let Err(error) = dispatch.withdraw(Some(&mut *outside)).await {
 						// The attempt stays uncertain, and a person decides.
 						tracing::warn!(%error, "an unsent Drive embedding stays charged");
 					}
 					// Keep a paid vector even if the lease could not end.
 					if let Some(vector) = &vector {
-						dispatch.received(vector).await?;
+						dispatch.received(Some(&mut *outside), vector).await?;
 					}
 					ended?;
 					vector.ok_or(aidash_application::Error::Forbidden)

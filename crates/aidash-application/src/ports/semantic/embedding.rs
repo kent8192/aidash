@@ -50,10 +50,14 @@ pub trait SemanticEmbeddingScope: Send {
 #[async_trait]
 pub trait EmbeddingDispatch: Send + Sync {
 	/// Commit a single dispatch before the first byte can leave the process.
-	async fn begin(&self) -> Result<()>;
+	///
+	/// Pass `outside` whenever the caller has one: the records are transactions,
+	/// and only it learns when one ended without confirmation (ADR 0234). The one
+	/// send that runs under a policy lease has none.
+	async fn begin(&self, outside: Option<&mut crate::OutsideTx>) -> Result<()>;
 	/// Undo [`Self::begin`] for a dispatch that was refused before it was sent.
 	/// Its charge, and the approval it spent, count as never used.
-	async fn withdraw(&self) -> Result<()>;
+	async fn withdraw(&self, outside: Option<&mut crate::OutsideTx>) -> Result<()>;
 	/// Persist the validated receipt even if subsequent settlement fails.
-	async fn received(&self, vector: &[f32]) -> Result<()>;
+	async fn received(&self, outside: Option<&mut crate::OutsideTx>, vector: &[f32]) -> Result<()>;
 }

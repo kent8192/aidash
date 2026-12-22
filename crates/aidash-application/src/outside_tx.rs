@@ -98,9 +98,13 @@ impl Stage {
 		self.step.load(Ordering::Relaxed) == Self::DISPOSING
 	}
 
+	fn exchanging(&self) -> bool {
+		self.step.load(Ordering::Relaxed) == Self::EXCHANGE
+	}
+
 	/// Whether a deadline is ending external I/O, which needs no disposal.
 	fn ends_an_exchange(&self) -> bool {
-		self.stopping.load(Ordering::Relaxed) && self.step.load(Ordering::Relaxed) == Self::EXCHANGE
+		self.stopping.load(Ordering::Relaxed) && self.exchanging()
 	}
 }
 
@@ -132,6 +136,12 @@ impl Deadline {
 		/// How often a passed deadline looks again whether a transaction ended.
 		const RECHECK: Duration = Duration::from_millis(10);
 		let held = tracking::transactions(self.owner);
+		let _limit = tracking::Limit::enter(
+			self.owner,
+			tokio::time::Instant::now() + self.limit,
+			held,
+			self.stage.clone(),
+		);
 		let mut work = Box::pin(work);
 		let mut timer = Box::pin(tokio::time::sleep(self.limit));
 		let mut elapsed = false;
@@ -158,6 +168,16 @@ impl Deadline {
 			self.stage.stopping.store(false, Ordering::Relaxed);
 		}
 		finished.ok_or(DeadlineElapsed)
+	}
+}
+
+/// Wait here for good when the deadline of the exchange that this task runs has
+/// passed, so that the exchange does not go on to send. The database adapter
+/// calls it after it ended a transaction: work that opened one inside an
+/// exchange goes on in the same poll, before its [`Deadline`] can look again.
+pub async fn exchange_may_continue() {
+	if tracking::exchange_expired(tracking::current()) {
+		std::future::pending::<()>().await;
 	}
 }
 
@@ -428,15 +448,30 @@ impl OutsideTx {
 
 	/// Hold the loan through the entire operation, including cleanup.
 	/// Dropping or unwinding before completion poisons this owner.
-	/// Only the end of a [`Self::deadline`] may drop it and keep the owner.
+	/// Only the end of a [`Self::deadline`] may drop it and keep the owner. Once
+	/// that deadline passed, no further exchange starts: this waits until the
+	/// deadline drops it. See [`Self::deadline_passed`].
 	pub async fn exclusive<T>(&mut self, work: impl AsyncFnOnce() -> T) -> T {
+		let passed = self.deadline_passed();
 		self.hold(
 			Stage::EXCHANGE,
 			"exclusive operation",
 			|| true,
-			async || (work().await, true),
+			async || {
+				if passed {
+					std::future::pending::<()>().await;
+				}
+				(work().await, true)
+			},
 		)
 		.await
+	}
+
+	/// Whether a [`Self::deadline`] over the current work has passed. Work that
+	/// recorded what it is about to send takes that record back when it has,
+	/// because the exchange will not start.
+	pub fn deadline_passed(&self) -> bool {
+		tracking::deadline_passed(self.owner)
 	}
 
 	/// Whether this owner may start another operation. It may not once an
@@ -460,8 +495,9 @@ impl OutsideTx {
 	///
 	/// `tokio::time::timeout` drops the work wherever it stands, which poisons
 	/// this owner, so its caller could not record the outcome. A deadline ends
-	/// external I/O at once. It lets a transaction, or any other operation with
-	/// a disposal to confirm, finish first; see [`OpenTransaction`].
+	/// external I/O at once and starts none after it passed. It lets a
+	/// transaction, or any other operation with a disposal to confirm, finish
+	/// first; see [`OpenTransaction`].
 	pub fn deadline(&self, limit: Duration) -> Deadline {
 		Deadline {
 			limit,
@@ -531,7 +567,7 @@ impl OutsideTx {
 mod tracking {
 	use std::{
 		collections::{HashMap, HashSet},
-		sync::{LazyLock, Mutex},
+		sync::{Arc, LazyLock, Mutex},
 	};
 	#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 	pub(super) enum Owner {
@@ -560,6 +596,62 @@ mod tracking {
 		owner_scopes: HashMap<Owner, usize>,
 		poisoned: HashMap<Owner, PoisonEntry>,
 		transactions: HashMap<Owner, usize>,
+		limits: HashMap<Owner, Vec<Limited>>,
+	}
+
+	/// A deadline over the work of one owner.
+	struct Limited {
+		until: tokio::time::Instant,
+		/// The transactions that were open before the work began.
+		held: usize,
+		stage: Arc<super::Stage>,
+	}
+
+	/// Keeps a deadline known while its work runs. Nested ones end in order.
+	pub(super) struct Limit(Owner);
+	impl Limit {
+		pub(super) fn enter(
+			owner: Owner,
+			until: tokio::time::Instant,
+			held: usize,
+			stage: Arc<super::Stage>,
+		) -> Self {
+			let limited = Limited { until, held, stage };
+			lock().limits.entry(owner).or_default().push(limited);
+			Self(owner)
+		}
+	}
+	impl Drop for Limit {
+		fn drop(&mut self) {
+			let mut state = lock();
+			if let Some(limits) = state.limits.get_mut(&self.0) {
+				limits.pop();
+				if limits.is_empty() {
+					state.limits.remove(&self.0);
+				}
+			}
+		}
+	}
+
+	pub(super) fn deadline_passed(owner: Owner) -> bool {
+		let state = lock();
+		state.limits.get(&owner).is_some_and(|limits| {
+			let now = tokio::time::Instant::now();
+			limits.iter().any(|limit| limit.until <= now)
+		})
+	}
+
+	/// Whether an exchange of `owner` runs past its deadline and holds no
+	/// transaction that the deadline would wait for.
+	pub(super) fn exchange_expired(owner: Owner) -> bool {
+		let state = lock();
+		let open = state.transactions.get(&owner).copied().unwrap_or(0);
+		state.limits.get(&owner).is_some_and(|limits| {
+			let now = tokio::time::Instant::now();
+			limits
+				.iter()
+				.any(|limit| limit.until <= now && open <= limit.held && limit.stage.exchanging())
+		})
 	}
 
 	static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
@@ -945,6 +1037,55 @@ mod tests {
 
 					let kept = token.deadline(LIMIT).run(token.exclusive(async || 7)).await;
 					assert_eq!(kept, Ok(7));
+
+					// The transaction ends after the deadline, and the work goes on in
+					// the same poll. Nothing may be sent any more, but it learns that
+					// in time to take its record back.
+					let sent = AtomicBool::new(false);
+					let taken_back = AtomicBool::new(false);
+					let late = token
+						.deadline(LIMIT)
+						.run(async {
+							token
+								.exclusive_disposing("dispatch record", async || {
+									tokio::time::sleep(LIMIT * 2).await;
+									((), true)
+								})
+								.await;
+							if token.deadline_passed() {
+								token
+									.exclusive_disposing("take back", async || {
+										taken_back.store(true, Ordering::SeqCst);
+										((), true)
+									})
+									.await;
+							}
+							token
+								.exclusive(async || sent.store(true, Ordering::SeqCst))
+								.await;
+						})
+						.await;
+					assert_eq!(late, Err(DeadlineElapsed));
+					assert!(taken_back.load(Ordering::SeqCst));
+					assert!(!sent.load(Ordering::SeqCst));
+					assert!(!token.deadline_passed());
+
+					// The same holds for a transaction inside the exchange itself.
+					let late = token
+						.deadline(LIMIT)
+						.run(token.exclusive(async || {
+							let open = OpenTransaction::enter();
+							tokio::time::sleep(LIMIT * 2).await;
+							drop(open);
+							exchange_may_continue().await;
+							sent.store(true, Ordering::SeqCst);
+						}))
+						.await;
+					assert_eq!(late, Err(DeadlineElapsed));
+					assert!(!sent.load(Ordering::SeqCst));
+					token
+						.exclusive(async || exchange_may_continue().await)
+						.await;
 
 					// A transaction that the exchange opened itself is waited for as
 					// well. What follows it in the exchange is not.

@@ -248,7 +248,10 @@ pub trait Repository: Send + Sync {
 		Box::pin(async move {
 			outside
 				.exclusive_disposing("provider credential scope", async move || {
-					(operation.await, true)
+					let ended = operation.await;
+					// The adapter could not confirm how its transaction ended.
+					let unknown = matches!(ended, Err(Error::TemporaryDatabase(_)));
+					(ended, !unknown)
 				})
 				.await
 		})
