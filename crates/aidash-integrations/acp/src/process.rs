@@ -158,44 +158,18 @@ impl From<Result<Outcome, TurnError>> for JobOutcome {
 			Ok(Outcome::AuthenticationInspected) => Self::AuthenticationInspected,
 			Ok(Outcome::Authenticated) => Self::Authenticated,
 			Err(error) => {
-				let (reason, resets_at_unix, retry_after_secs) = match error {
-					TurnError::UnsupportedVersion(_) => ("unsupported_protocol".into(), None, None),
-					TurnError::RestorationUnsupported => {
-						("restoration_unsupported".into(), None, None)
-					}
-					TurnError::HistoryUnsupported => ("history_unsupported".into(), None, None),
-					TurnError::ModelUnavailable => ("model_unavailable".into(), None, None),
-					TurnError::ModelUnconfirmed => ("model_unconfirmed".into(), None, None),
-					TurnError::AuthenticationRequired => {
-						("authentication_required".into(), None, None)
-					}
-					TurnError::AllowanceExhausted { resets_at_unix } => {
-						("allowance_exhausted".into(), resets_at_unix, None)
-					}
-					TurnError::RateLimited { retry_after_secs } => {
-						("rate_limited".into(), None, retry_after_secs)
-					}
-					TurnError::ApiKeyRejected => ("api_key_rejected".into(), None, None),
+				let (resets_at_unix, retry_after_secs) = match &error {
+					TurnError::AllowanceExhausted { resets_at_unix } => (*resets_at_unix, None),
+					TurnError::RateLimited { retry_after_secs } => (None, *retry_after_secs),
 					TurnError::AdapterReason {
-						reason,
 						resets_at_unix,
 						retry_after_secs,
-					} => (reason, resets_at_unix, retry_after_secs),
-					TurnError::AuthenticationUnavailable => {
-						("authentication_unavailable".into(), None, None)
-					}
-					TurnError::InteractiveAuthenticationRequired => {
-						("interactive_authentication_required".into(), None, None)
-					}
-					TurnError::CancelledBeforePrompt => {
-						("cancelled_before_prompt".into(), None, None)
-					}
-					TurnError::Disconnected => ("disconnected".into(), None, None),
-					TurnError::TimedOut => ("timed_out".into(), None, None),
-					TurnError::Protocol(_) => ("protocol_error".into(), None, None),
+						..
+					} => (*resets_at_unix, *retry_after_secs),
+					_ => (None, None),
 				};
 				Self::Failed {
-					reason,
+					reason: error.reason().to_owned(),
 					resets_at_unix,
 					retry_after_secs,
 				}
@@ -241,9 +215,13 @@ pub struct Mounts<'a> {
 	pub adapters: &'a Path,
 	pub profile: &'a Path,
 	pub work: &'a Path,
-	/// Optional job-scoped directory for mutable ACP session state/cache, kept
-	/// separate from master `/profile` credentials. May be disjoint from `work`
-	/// or a dedicated subdirectory inside `work`.
+	/// Optional job-scoped directory for XDG state and cache. May be disjoint
+	/// from `work` or a dedicated subdirectory inside `work`.
+	///
+	/// This does not separate ACP sessions from credentials. `HOME` stays on
+	/// the profile, and a harness that keeps its sessions under `HOME` ignores
+	/// the XDG variables. The Runner therefore never sets this directory and
+	/// does not advertise profile snapshots.
 	pub session: Option<&'a Path>,
 	pub authentication_challenge_file: Option<&'a Path>,
 	/// A Deployment-owned CONNECT proxy selected outside the model request.

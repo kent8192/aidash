@@ -195,7 +195,6 @@ async fn prompt_records_structured_allowance_evidence_without_provider_error_tex
 			json!({"errorKind": "rate_limit", "rateLimit": {"status": "rejected", "resetsAt": 1_800_000_000}}),
 			Some(Some(1_800_000_000)),
 		),
-		(json!({"errorKind": "rate_limit"}), None),
 		(json!({"codexErrorInfo": "rateLimitExceeded"}), None),
 	] {
 		let (client, agent) = tokio::io::duplex(8192);
@@ -967,6 +966,15 @@ async fn prompt_records_structured_rate_limit_api_key_rejected_and_unknown_reaso
 			},
 			json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": 12}),
 		),
+		// Claude reports an ordinary limit with the kind alone.
+		(
+			super::ErrorCode::INTERNAL_ERROR,
+			json!({"errorKind": "rate_limit"}),
+			TurnError::RateLimited {
+				retry_after_secs: None,
+			},
+			json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": null}),
+		),
 		(
 			super::ErrorCode::INTERNAL_ERROR,
 			json!({"httpStatus": 429}),
@@ -1028,4 +1036,30 @@ async fn prompt_records_structured_rate_limit_api_key_rejected_and_unknown_reaso
 		assert_eq!(evidence.payload, expected_payload);
 		assert!(observed.try_recv().is_err());
 	}
+}
+
+#[test]
+fn an_adapter_cannot_state_a_host_fact() {
+	for error in [
+		TurnError::UnsupportedVersion(super::ProtocolVersion::V1),
+		TurnError::RestorationUnsupported,
+		TurnError::HistoryUnsupported,
+		TurnError::ModelUnavailable,
+		TurnError::ModelUnconfirmed,
+		TurnError::AuthenticationUnavailable,
+		TurnError::InteractiveAuthenticationRequired,
+		TurnError::CancelledBeforePrompt,
+		TurnError::Disconnected,
+		TurnError::TimedOut,
+		TurnError::Protocol(super::ErrorCode::INTERNAL_ERROR),
+	] {
+		let data = json!({"reason": error.reason(), "retryAfterSecs": 5});
+		assert_eq!(super::classify_error_data(&data), None, "{data}");
+	}
+	assert_eq!(
+		super::classify_error_data(&json!({"reason": "disconnected", "httpStatus": 429})),
+		Some(TurnError::RateLimited {
+			retry_after_secs: None
+		})
+	);
 }

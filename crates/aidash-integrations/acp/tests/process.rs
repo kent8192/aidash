@@ -486,7 +486,7 @@ fn gateway_config_debug_redacts_header_values() {
 }
 
 #[test]
-fn session_dir_separates_mutable_state_and_reply_preserves_structured_failures() {
+fn session_dir_moves_only_xdg_state_and_reply_preserves_structured_failures() {
 	let root = tempfile::tempdir().unwrap();
 	for dir in ["adapters", "profile", "work", "session"] {
 		fs::create_dir(root.path().join(dir)).unwrap();
