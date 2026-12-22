@@ -25,6 +25,7 @@ use crate::{
 use aidash_domain::{
 	RunControl, RunMetadata, Task, TaskStatus,
 	nodes::NodeName,
+	run_state::{self, RunActivity, RunControlState, WaitKind},
 	settlement::{
 		CurrentWorkState, DeliverableCounts, EndedCardHistory, FailedWorkSummary, LineageGraph,
 		ReportSnapshot, ScopedWorkProjection, SettledDisposition, SettledOutcomeCounts,
@@ -91,7 +92,15 @@ struct RunSight {
 	runs: BTreeMap<Uuid, RunMetadata>,
 	latest: BTreeMap<Uuid, Uuid>,
 	readable: BTreeMap<Uuid, bool>,
+	/// The latest Runs that are suspended on something other than a person.
+	suspended: BTreeSet<Uuid>,
 }
+
+struct Continuation {
+	id: Uuid,
+	pending: serde_json::Value,
+}
+crate::native_record!(Continuation { id, pending });
 
 fn run_columns() -> impl Iterator<Item = Alias> {
 	crate::database::RUN_METADATA_COLUMNS
@@ -125,7 +134,57 @@ impl RunSight {
 			sight.latest.insert(run.task_id, run.id);
 			sight.runs.insert(run.id, run);
 		}
+		sight.find_suspended(access).await?;
 		Ok(sight)
+	}
+
+	/// Tell the Runs that wait for a timer, an outage, a retry, room or other work
+	/// from those that run, by the same rule that wakes them (ADR 0231).
+	async fn find_suspended(&mut self, access: &mut Access) -> Result<()> {
+		let mut active = Vec::new();
+		for run in self.runs.values().filter(|run| !run.phase.is_terminal()) {
+			match run.control {
+				RunControl::Paused => {
+					self.suspended.insert(run.id);
+				}
+				RunControl::Active => active.push(run.id),
+				RunControl::Cancelled => {}
+			}
+		}
+		if active.is_empty() {
+			return Ok(());
+		}
+		let rows: Vec<Continuation> = native::query_as(
+			&Query::select()
+				.columns(["id", "pending"].map(Alias::new))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").is_in(active.into_iter().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		for row in rows {
+			let run = &self.runs[&row.id];
+			// A state this version cannot read says nothing about a wait.
+			let Ok((state, recovery)) = run_state::decode(run.phase, row.pending) else {
+				continue;
+			};
+			let settling = run
+				.causes
+				.current_wait
+				.as_ref()
+				.is_some_and(|wait| wait.kind == WaitKind::Settle);
+			let activity = RunActivity::derive(
+				&state,
+				&recovery,
+				RunControlState::Active,
+				settling.then_some(None),
+			);
+			if activity.waits_on_system() {
+				self.suspended.insert(row.id);
+			}
+		}
+		Ok(())
 	}
 
 	async fn load(&mut self, access: &mut Access, ids: BTreeSet<Uuid>) -> Result<()> {
@@ -214,7 +273,8 @@ struct Readable<'a> {
 	/// Teams whose queues the viewer may see, with the Thread their work is in.
 	queues: BTreeMap<Uuid, Uuid>,
 	items: BTreeMap<Uuid, ItemKey<'a>>,
-	paused: BTreeSet<Uuid>,
+	/// The Tasks whose latest Run is suspended on something other than a person.
+	suspended: BTreeSet<Uuid>,
 	failures: BTreeMap<Uuid, u64>,
 	/// The Tasks whose latest settlement the viewer may use.
 	ended: BTreeSet<Uuid>,
@@ -302,11 +362,8 @@ async fn readable<'a>(
 			}
 		} else {
 			let sight = Box::pin(TeamSight::of(access, thread, team)).await?;
-			for node in sight.silent {
-				// The member rows it hides may be counted above already.
-				if !out.silence.0.contains_key(&node) {
-					out.silence.note(node);
-				}
+			for (row, node) in sight.silent {
+				out.silence.note(row, node);
 			}
 			if !sight.visible {
 				continue;
@@ -325,7 +382,7 @@ async fn readable<'a>(
 		tasks,
 		queues,
 		items,
-		paused: BTreeSet::new(),
+		suspended: BTreeSet::new(),
 		failures: BTreeMap::new(),
 		ended: BTreeSet::new(),
 	})
@@ -528,13 +585,11 @@ pub(crate) async fn collect(
 	for (rows, out) in shown.iter_mut().zip(&mut projections) {
 		for (&id, task) in &rows.tasks {
 			if !task.status.is_terminal()
-				&& let Some(run) = runs.latest(id)
-				&& run.control == RunControl::Paused
+				&& let Some(run) = runs.latest(id).map(|run| run.id)
+				&& runs.suspended.contains(&run)
+				&& runs.shows(access, out, run).await?
 			{
-				let run = run.id;
-				if runs.shows(access, out, run).await? {
-					rows.paused.insert(id);
-				}
+				rows.suspended.insert(id);
 			}
 			for (run, attempts) in failed.get(&id).into_iter().flatten() {
 				let readable = match run {
@@ -608,7 +663,7 @@ pub(crate) async fn collect(
 			let state = current_state_from_task_and_settlement(
 				task.status,
 				card.waits.tasks.contains(&id),
-				rows.paused.contains(&id),
+				rows.suspended.contains(&id),
 				end.map(|end| end.record.outcome()),
 			);
 			let tainted = marks.task(card, task);
@@ -655,7 +710,7 @@ pub(crate) async fn collect(
 					let state = current_state_of_running_item(
 						item.status,
 						!current.is_disjoint(&card.waits.tasks),
-						!current.is_disjoint(&rows.paused),
+						!current.is_disjoint(&rows.suspended),
 					);
 					let name = (key, queue.as_str(), id.as_str());
 					let tainted = marks.item(
@@ -781,6 +836,13 @@ pub(crate) async fn report(
 		if silence.task(access, &root).await? {
 			// A Card that is only counted as history was read as well.
 			sources.task(&root);
+			if row.archived {
+				// The retention pass archived it, so the board no longer has it.
+				if let Some(ending) = Ending::from_root(root.status) {
+					history.record(ending);
+				}
+				continue;
+			}
 			rooted.push((row, root));
 		}
 	}
@@ -865,7 +927,7 @@ pub(crate) async fn report(
 		viewer_id: access.identity.subject.clone(),
 		placement_scope: format!("node:{node}"),
 		policy_revision: access.snapshot.revision,
-		silent_nodes: silence.0,
+		silent_nodes: silence.by_node(),
 	};
 	let projection = ScopedWorkProjection::new(scope, items)?;
 	let snapshot = ReportSnapshot {

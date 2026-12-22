@@ -24,6 +24,7 @@ pub(super) struct Candidate {
 	conducted: bool,
 	has_team: bool,
 	from_another_node: bool,
+	pub(super) archived: bool,
 }
 crate::native_record!(Candidate {
 	duty_id,
@@ -35,6 +36,7 @@ crate::native_record!(Candidate {
 	closed_at,
 	conducted,
 	from_another_node,
+	archived,
 	has_team
 });
 
@@ -143,14 +145,13 @@ pub(super) fn recent_cutoff() -> DateTime<Utc> {
 }
 
 /// Every Card the board of `node` would consider for this viewer, Duty Cards
-/// included. The caller decides `thread.read` and the Root, as the board does.
+/// included, and the ended ones it archived since. The caller decides `thread.read` and the Root, as the board does.
 pub(super) async fn report_candidates(
 	access: &mut Access,
 	node: &NodeName,
 ) -> Result<Vec<Candidate>> {
 	let mut q = candidates(access, node);
-	q.and_where(Expr::col("archived_at").is_null())
-		.order_by(Alias::new("card_number"), Order::Desc);
+	q.order_by(Alias::new("card_number"), Order::Desc);
 	native::query_as(&q.to_string(PostgresQueryBuilder))
 		.fetch_all(&mut **access.tx)
 		.await
@@ -338,6 +339,10 @@ fn readable_candidates(access: &Access, node: &NodeName) -> reinhardt::query::Se
 	.expr_as(
 		Expr::col("incoming_admission").is_not_null(),
 		Alias::new("from_another_node"),
+	)
+	.expr_as(
+		Expr::col("archived_at").is_not_null(),
+		Alias::new("archived"),
 	)
 	.expr_as(root_has_team(), Alias::new("has_team"))
 	.expr_as(card_duty(), Alias::new("duty_id"));

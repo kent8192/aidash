@@ -166,8 +166,14 @@ async fn require_visible_producer(
 		.get(&id)
 		.and_then(|produced| Uuid::parse_str(produced.producer_task()).ok())
 		.ok_or_else(outside_the_result)?;
-	match access.task_read(producer).await {
-		Ok(_) => Ok(()),
+	// `task.read` does not ask for the Thread, so both are checked.
+	let readable = match access.task_read(producer).await {
+		Ok(task) => access.allowed(task.thread_id, "thread.read").await,
+		Err(error) => Err(error),
+	};
+	match readable {
+		Ok(true) => Ok(()),
+		Ok(false) => Err(outside_the_result()),
 		Err(error) if error.is_forbidden() || matches!(error, Error::NotFound(_)) => {
 			Err(outside_the_result())
 		}

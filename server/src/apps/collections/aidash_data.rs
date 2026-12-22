@@ -20,9 +20,8 @@ use crate::{
 			approvals as cap_approvals, records::Record as CapRecord,
 		},
 		identity::{
-			models::AuthorizationRunRead,
 			repositories::{budgets as budget_repo, catalog_requests, nodes as node_repo},
-			services::policies::PendingReviews,
+			services::{policies::PendingReviews, run_inputs::record_reads},
 		},
 		workspaces::repositories::{duties as duty_repo, kanban, reports},
 	},
@@ -50,6 +49,7 @@ use aidash_domain::{
 		},
 	},
 	nodes::NodeName,
+	provenance::{Content, ContentKind},
 	registry::Entry as RegistryEntry,
 	settlement::{ForbiddenReason, ReportSnapshot},
 	threads::kanban::Column,
@@ -915,11 +915,11 @@ pub async fn list_tasks(
 							AppSource::Thread(thread),
 						)
 						.await?;
-						AuthorizationRunRead::record_sources(
+						record_reads(
 							access.tx.as_mut(),
 							run_id,
 							thread,
-							&[("task".to_owned(), id)],
+							&[Content::new(ContentKind::Task, id)],
 						)
 						.await?;
 					}
@@ -1122,11 +1122,11 @@ pub async fn list_runs(
 							AppSource::Thread(thread),
 						)
 						.await?;
-						AuthorizationRunRead::record_sources(
+						record_reads(
 							access.tx.as_mut(),
 							caller_run_id,
 							thread,
-							&[("run".to_owned(), id)],
+							&[Content::new(ContentKind::Run, id)],
 						)
 						.await?;
 					}
@@ -1177,14 +1177,21 @@ pub async fn work_report(
 					)
 					.await?;
 				}
-				let mut threads = BTreeMap::<Uuid, Vec<(String, Uuid)>>::new();
+				let mut threads = BTreeMap::<Uuid, Vec<Content>>::new();
 				let mut kinds = BTreeSet::new();
 				for (thread, kind, id) in sources.records {
-					threads
-						.entry(thread)
-						.or_default()
-						.push((kind.to_owned(), id));
-					kinds.insert((thread, if kind == "run" { "runs" } else { "tasks" }));
+					let content = ContentKind::parse(kind)
+						.map(|kind| Content::new(kind, id))
+						.ok_or_else(|| Error::Internal(format!("unknown content kind: {kind}")))?;
+					threads.entry(thread).or_default().push(content);
+					kinds.insert((
+						thread,
+						if content.kind == ContentKind::Run {
+							"runs"
+						} else {
+							"tasks"
+						},
+					));
 				}
 				// A team's queue has no row of its own to read again.
 				kinds.extend(sources.threads.into_iter().map(|thread| (thread, "tasks")));
@@ -1212,13 +1219,7 @@ pub async fn work_report(
 					.await?;
 				}
 				for (thread, records) in threads {
-					AuthorizationRunRead::record_sources(
-						access.tx.as_mut(),
-						run_id,
-						thread,
-						&records,
-					)
-					.await?;
+					record_reads(access.tx.as_mut(), run_id, thread, &records).await?;
 				}
 				Ok(report)
 			})
@@ -3170,11 +3171,11 @@ pub async fn load_run_for_version(
 				AppSource::Thread(run.thread_id),
 			)
 			.await?;
-			AuthorizationRunRead::record_sources(
+			record_reads(
 				access.tx.as_mut(),
 				caller_run_id,
 				run.thread_id,
-				&[("run".to_owned(), run.id)],
+				&[Content::new(ContentKind::Run, run.id)],
 			)
 			.await?;
 		}

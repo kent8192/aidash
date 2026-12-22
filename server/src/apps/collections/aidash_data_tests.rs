@@ -1697,6 +1697,16 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 	.await
 	.unwrap();
 	assert_eq!(sources, [(thread, seen.task_id)]);
+	// Without its Run Input the recorded read would hide the Script's Run even from
+	// someone who may read everything (ADR 0221).
+	assert_eq!(
+		env.count(&format!(
+			"SELECT count(*) FROM authorization_run_inputs WHERE run_id='{}' AND resource_kind='task' AND resource_id='{}'",
+			consumer.id, seen.task_id
+		))
+		.await,
+		1
+	);
 
 	// The question placed the Card, so losing it closes the Script's Run too.
 	let runs = "{ runs { items { id } } }";

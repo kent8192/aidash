@@ -1197,7 +1197,7 @@ async fn view_state(
 			open_disputes =
 				super::taint::visible_disputes(access, open_disputes, &mut silence).await?;
 		}
-		projection.unconfirmed |= !silence.0.is_empty();
+		projection.unconfirmed |= !silence.is_empty();
 		projection
 			.fields
 			.insert("tainted_tasks".into(), json!(tainted_tasks));
@@ -1215,10 +1215,14 @@ async fn view_state(
 		projection.fields.insert("open_disputes".into(), json!([]));
 	}
 	projection.set_activity(activity);
-	let settlement = Box::pin(settlement(access, thread, &state, &teams, owner)).await?;
-	if let Some(node) = settlement.rollup.silent_nodes.keys().next() {
-		// The Conductor's read names this Node instead of returning a partial plan.
-		silent_node.get_or_insert_with(|| node.clone());
+	let mut settlement = Box::pin(settlement(access, thread, &state, &teams, owner)).await?;
+	// A plan only warns that it is partial (ADR 0133). The Conductor's read names
+	// the Node in its error instead of returning a partial plan.
+	if let Some(node) = std::mem::take(&mut settlement.rollup.silent_nodes)
+		.into_keys()
+		.next()
+	{
+		silent_node.get_or_insert(node);
 	}
 	projection.unconfirmed |= silent_node.is_some();
 	projection.settlement_rollup = Some(settlement.rollup);
@@ -1279,7 +1283,7 @@ async fn settlement(
 			viewer_id: access.identity.subject.clone(),
 			placement_scope: format!("node:{node}"),
 			policy_revision: access.snapshot.revision,
-			silent_nodes: silence.0,
+			silent_nodes: silence.by_node(),
 		},
 		collected.items,
 	)?;
@@ -1464,7 +1468,7 @@ async fn visible_cards_checked(
 			&owned_team
 		};
 		let sight = Box::pin(TeamSight::of(access, *card, team)).await?;
-		if let Some(node) = sight.silent.into_iter().next() {
+		if let Some((_, node)) = sight.silent.into_iter().next() {
 			silent_node.get_or_insert(node);
 		}
 		if sight.visible {
@@ -1485,7 +1489,7 @@ pub(crate) struct TeamSight {
 	/// Task given to another Node, or the team has no work yet.
 	pub(crate) visible: bool,
 	/// The Nodes that did not answer, once per member they hide.
-	pub(crate) silent: Vec<String>,
+	pub(crate) silent: Vec<(Uuid, String)>,
 	/// The members' Tasks and Runs the viewer can read.
 	pub(crate) sources: crate::apps::workspaces::repositories::card_work::Sources,
 }
@@ -1583,9 +1587,9 @@ impl TeamSight {
 		}
 		let mut card_visible = false;
 		let mut silent = Vec::new();
-		let mut record = |status: &RowVisibility| match status {
+		let mut record = |row: Uuid, status: &RowVisibility| match status {
 			RowVisibility::Visible => card_visible = true,
-			RowVisibility::Unconfirmed(node) => silent.push(node.clone()),
+			RowVisibility::Unconfirmed(node) => silent.push((row, node.clone())),
 			RowVisibility::Hidden => {}
 		};
 		for member in team.runtime.members.values() {
@@ -1596,14 +1600,18 @@ impl TeamSight {
 				Some(id) => run_status.get(&id).unwrap_or(&RowVisibility::Hidden),
 				None => &RowVisibility::Visible,
 			};
-			record(&task.and(run));
+			let row = match (member.run, task) {
+				(Some(run), RowVisibility::Visible) => run,
+				_ => member.task,
+			};
+			record(row, &task.and(run));
 		}
 		for id in &node_task_ids {
-			record(task_status.get(id).unwrap_or(&RowVisibility::Hidden));
+			record(*id, task_status.get(id).unwrap_or(&RowVisibility::Hidden));
 		}
 		if team.runtime.members.is_empty() && node_task_ids.is_empty() {
-			for direct in task_status.values().chain(run_status.values()) {
-				record(direct);
+			for (row, direct) in task_status.iter().chain(&run_status) {
+				record(*row, direct);
 			}
 			card_visible |= tasks.is_empty() && runs.is_empty();
 		}
@@ -2968,15 +2976,22 @@ async fn apply_next_group(
 		}
 		if !graph.taints().is_empty() {
 			// The Conductor is shown the whole plan, but a person may have asked for
-			// the correction in a Thread it cannot read.
+			// the correction in a Thread it cannot read. Its lease reaches the same
+			// Threads as in `task_plan_read`.
+			let read = PlanRead {
+				original: access.context.clone(),
+				access: &mut *access,
+			};
+			admit_subnode_threads(read.access, &state).await?;
 			let taints = super::taint::taint_views(
-				access,
+				read.access,
 				graph,
 				graph.taints().values(),
 				true,
 				&mut crate::apps::workspaces::repositories::card_work::Silence::default(),
 			)
 			.await?;
+			drop(read);
 			result["confirmed_taints"] = json!(taints);
 		}
 	}

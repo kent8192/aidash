@@ -14,27 +14,41 @@ use reinhardt::query::{
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// Rows left out because a Node did not answer, per Node (ADR 0133).
+/// Rows left out because a Node did not answer, each with the first Node it
+/// waited for (ADR 0133). A row that several reads meet counts once.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Silence(pub(crate) BTreeMap<String, u64>);
+pub(crate) struct Silence(BTreeMap<Uuid, String>);
 
 impl Silence {
-	pub(crate) fn note(&mut self, node: String) {
-		*self.0.entry(node).or_default() += 1;
+	pub(crate) fn note(&mut self, row: Uuid, node: String) {
+		self.0.entry(row).or_insert(node);
 	}
 
 	pub(crate) fn merge(&mut self, other: &Self) {
-		for (node, rows) in &other.0 {
-			*self.0.entry(node.clone()).or_default() += rows;
+		for (row, node) in &other.0 {
+			self.note(*row, node.clone());
 		}
 	}
 
-	fn shows(&mut self, verdict: RowVisibility) -> bool {
+	pub(crate) fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+
+	/// How many rows each Node left out.
+	pub(crate) fn by_node(&self) -> BTreeMap<String, u64> {
+		let mut nodes = BTreeMap::new();
+		for node in self.0.values() {
+			*nodes.entry(node.clone()).or_default() += 1;
+		}
+		nodes
+	}
+
+	fn shows(&mut self, row: Uuid, verdict: RowVisibility) -> bool {
 		match verdict {
 			RowVisibility::Visible => true,
 			RowVisibility::Hidden => false,
 			RowVisibility::Unconfirmed(node) => {
-				self.note(node);
+				self.note(row, node);
 				false
 			}
 		}
@@ -43,32 +57,48 @@ impl Silence {
 	pub(crate) async fn thread(&mut self, access: &mut Access, thread: Uuid) -> Result<bool> {
 		access.begin_row();
 		let outcome = access.allowed(thread, "thread.read").await;
-		Ok(self.shows(access.classify_row(outcome).await?))
+		Ok(self.shows(thread, access.classify_row(outcome).await?))
 	}
 
 	/// [`Self::task`] for a Task known only by its ID. A missing one is hidden.
 	pub(crate) async fn task_id(&mut self, access: &mut Access, task: Uuid) -> Result<bool> {
 		access.begin_row();
-		let outcome = access.task_read(task).await.map(|_| true);
-		Ok(self.shows(access.classify_row(outcome).await?))
+		let outcome = match access.task_read(task).await {
+			Ok(task) => access.allowed(task.thread_id, "thread.read").await,
+			Err(error) => Err(error),
+		};
+		Ok(self.shows(task, access.classify_row(outcome).await?))
 	}
 
+	/// Whether the viewer can read `task` and the Thread it is in. `task.read` alone
+	/// never asks for the Thread, so a policy that hides only the Thread would let
+	/// its work through (ADR 0173).
 	pub(crate) async fn task(&mut self, access: &mut Access, task: &Task) -> Result<bool> {
 		access.begin_row();
+		let outcome = match access.allowed(task.thread_id, "thread.read").await {
+			Ok(true) => access.task_visible(task).await,
+			refused => refused,
+		};
+		Ok(self.shows(task.id, access.classify_row(outcome).await?))
+	}
+
+	/// [`Self::task`] where the caller has just checked the Thread for many Tasks.
+	async fn task_of_readable_thread(&mut self, access: &mut Access, task: &Task) -> Result<bool> {
+		access.begin_row();
 		let outcome = access.task_visible(task).await;
-		Ok(self.shows(access.classify_row(outcome).await?))
+		Ok(self.shows(task.id, access.classify_row(outcome).await?))
 	}
 
 	pub(crate) async fn run(&mut self, access: &mut Access, run: &RunMetadata) -> Result<bool> {
 		access.begin_row();
 		let outcome = access.run_visible(run).await;
-		Ok(self.shows(access.classify_row(outcome).await?))
+		Ok(self.shows(run.id, access.classify_row(outcome).await?))
 	}
 
 	async fn human(&mut self, access: &mut Access, request: &HumanRequest) -> Result<bool> {
 		access.begin_row();
 		let outcome = access.human_visible(request).await;
-		Ok(self.shows(access.classify_row(outcome).await?))
+		Ok(self.shows(request.id, access.classify_row(outcome).await?))
 	}
 }
 
@@ -113,7 +143,8 @@ pub(crate) struct CardWork {
 }
 
 impl CardWork {
-	/// `root` is the Card's Root Task, which the caller has already checked.
+	/// `root` is the Card's Root Task and `thread` its Thread. The caller has already
+	/// checked both.
 	/// `team` is the Subnode of a team the Card runs without a Task Plan.
 	pub(crate) async fn read(
 		access: &mut Access,
@@ -173,7 +204,7 @@ impl CardWork {
 				continue;
 			}
 			queue.extend(children.remove(&Some(task.id)).unwrap_or_default());
-			if task.id == root.id || work.silence.task(access, &task).await? {
+			if task.id == root.id || work.silence.task_of_readable_thread(access, &task).await? {
 				work.tasks.insert(task.id, task);
 			}
 		}
@@ -347,15 +378,25 @@ mod tests {
 	#[test]
 	fn a_silent_row_is_counted_under_its_node_and_not_shown() {
 		let mut silence = Silence::default();
-		assert!(silence.shows(RowVisibility::Visible));
-		assert!(!silence.shows(RowVisibility::Hidden));
-		assert!(silence.0.is_empty(), "a refusal is not silence");
-		for _ in 0..2 {
-			assert!(!silence.shows(RowVisibility::Unconfirmed("peer".into())));
+		let [first, second, third] = [1, 2, 3].map(Uuid::from_u128);
+		assert!(silence.shows(first, RowVisibility::Visible));
+		assert!(!silence.shows(first, RowVisibility::Hidden));
+		assert!(silence.is_empty(), "a refusal is not silence");
+		for row in [first, second, second] {
+			assert!(!silence.shows(row, RowVisibility::Unconfirmed("peer".into())));
 		}
+		assert_eq!(
+			silence.by_node(),
+			BTreeMap::from([("peer".to_owned(), 2)]),
+			"two rows behind one Node are two, and one row read twice is one"
+		);
 		let mut all = Silence::default();
-		all.note("peer".into());
+		all.note(second, "other".into());
+		all.note(third, "peer".into());
 		all.merge(&silence);
-		assert_eq!(all.0, BTreeMap::from([("peer".to_owned(), 3)]));
+		assert_eq!(
+			all.by_node(),
+			BTreeMap::from([("other".to_owned(), 1), ("peer".to_owned(), 2)])
+		);
 	}
 }

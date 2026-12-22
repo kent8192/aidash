@@ -9,7 +9,9 @@ use crate::apps::identity::services::{
 	access::Access,
 	execution::conductor::{plan, taint},
 };
-use crate::apps::workspaces::repositories::{kanban, topology::test_fixtures::FixtureEnv};
+use crate::apps::workspaces::repositories::{
+	card_work::Silence, kanban, topology::test_fixtures::FixtureEnv,
+};
 use aidash_domain::{
 	NewTask,
 	deliverable::{
@@ -19,7 +21,7 @@ use aidash_domain::{
 	settlement::{
 		AttemptId, ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding,
 		DeliverableId, DeliverableKind, NonEmptyReason, ProducedDeliverable, Sha256Digest,
-		TaintEvaluation,
+		TaintDispute, TaintEvaluation,
 	},
 	threads::kanban::{Column, Cursors},
 	topology::task_plan::{
@@ -834,6 +836,87 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 	assert_eq!(closed_card.column, Column::Ended);
 	assert!(closed_card.has_tainted_deliverables);
 	access.finish(Ok::<_, Error>(())).await.unwrap();
+}
+
+/// `task.read` says nothing about the Thread a Task is in. A viewer who lost only
+/// that Thread sees neither an open dispute from it nor why one was confirmed.
+#[rstest]
+#[tokio::test]
+async fn a_dispute_from_a_hidden_thread_keeps_its_source(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-hidden-dispute").await;
+	let mut tx = env.begin().await;
+	let (_, root) = env.seed_conducted_card(&mut tx, "Disputed").await;
+	let (hidden, reporter) = env.seed_conducted_card(&mut tx, "Reporter").await;
+	let (id, output) = produced("producer", AttemptId::new(), 'a');
+	record_produced_in(tx.as_mut(), &env.tenant, root.task_id, &output)
+		.await
+		.unwrap();
+	let [confirmed, open] =
+		["The confirmed secret", "The open secret"].map(|reason| TaintDispute {
+			dispute_id: Uuid::new_v4(),
+			deliverable_id: id,
+			reported_by_task: reporter.task_id.to_string(),
+			reported_by_attempt: AttemptId::new(),
+			reason: NonEmptyReason::parse(reason).unwrap(),
+			reported_at: Utc::now(),
+		});
+	for dispute in [&confirmed, &open] {
+		record_dispute_in(tx.as_mut(), &env.tenant, root.task_id, dispute)
+			.await
+			.unwrap();
+	}
+	confirm_dispute_in(
+		tx.as_mut(),
+		&env.tenant,
+		root.task_id,
+		Uuid::new_v4(),
+		confirmed.dispute_id,
+		"conductor:test",
+		&confirmed.reason,
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	for shown in [true, false] {
+		if !shown {
+			env.hide_from(1, "bob", "thread", hidden).await;
+		}
+		let mut access = Access::begin(&env.store, &env.bob).await.unwrap();
+		let graph = load_graph_in(&mut **access.tx, &env.tenant, root.task_id)
+			.await
+			.unwrap();
+		let mut silence = Silence::default();
+		let taints = taint::taint_views(
+			&mut access,
+			&graph,
+			graph.taints().values(),
+			false,
+			&mut silence,
+		)
+		.await
+		.unwrap();
+		let disputes = taint::visible_disputes(&mut access, vec![open.clone()], &mut silence)
+			.await
+			.unwrap();
+		let task_only = access.task_read(reporter.task_id).await.is_ok();
+		access.finish(Ok::<_, Error>(())).await.unwrap();
+		assert!(task_only, "the Task itself stays readable");
+		assert!(silence.is_empty());
+		assert_eq!(disputes.len(), usize::from(shown));
+		let taints = json!(taints);
+		assert_eq!(taints.as_array().unwrap().len(), 1);
+		assert_eq!(taints[0]["deliverable_id"], json!(id));
+		assert_eq!(taints.to_string().contains("The confirmed secret"), shown);
+		assert_eq!(
+			taints
+				.to_string()
+				.contains(&confirmed.dispute_id.to_string()),
+			shown
+		);
+	}
 }
 
 /// Close `card` as a Root that met its Goal leaves it. Its Run stays open, as in

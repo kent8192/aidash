@@ -1475,7 +1475,80 @@ async fn a_taint_under_a_second_root_shows_in_both_views(#[future] database: Dat
 	assert_eq!(report.rollup.tainted, 2);
 }
 
-/// A Card that ended before the board's window is history, not a column.
+/// A Run that sleeps until an outage, a timer or a retry is over does not work,
+/// although its Task is running and nobody paused it.
+#[rstest]
+#[tokio::test]
+async fn a_sleeping_run_waits_on_the_system(#[future] database: DatabaseFixture) {
+	use aidash_domain::run_state::{
+		OutageCadence, ReadyState, RecoveryState, ResumeState, RetryState, RunState, WaitingState,
+		encode,
+	};
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-sleeping").await;
+	let wake_at = Utc::now() + chrono::Duration::minutes(5);
+	let resume = ResumeState::Ready(ReadyState {});
+	let outage = RunState::Waiting(Box::new(WaitingState::Outage {
+		service: "model".into(),
+		started_at: Utc::now(),
+		wake_at,
+		cadence: OutageCadence::Service,
+		cause: None,
+		asked: None,
+		resume: resume.clone(),
+	}));
+	let timer = RunState::Waiting(Box::new(WaitingState::Timer { wake_at, resume }));
+	let retry = RecoveryState {
+		retry: Some(RetryState {
+			count: 1,
+			at: wake_at,
+			waits: 0,
+		}),
+		..Default::default()
+	};
+	let mut tx = env.begin().await;
+	let (card, root) = env.seed_conducted_card(&mut tx, "Sleeping").await;
+	for (title, state, recovery) in [
+		("Outage", outage, RecoveryState::default()),
+		("Timer", timer, RecoveryState::default()),
+		("Retry", RunState::Ready(ReadyState {}), retry),
+		(
+			"Works",
+			RunState::Ready(ReadyState {}),
+			RecoveryState::default(),
+		),
+	] {
+		let task = seed_child_task(
+			&env,
+			&mut tx,
+			card,
+			root.task_id,
+			title,
+			TaskStatus::Running,
+		)
+		.await;
+		let run = seed_run(&env, &mut tx, card, task, RunControl::Active, false).await;
+		native::query(
+			&Query::update()
+				.table(Alias::new("task_executions"))
+				.value(Alias::new("phase"), state.phase().as_str())
+				.value(Alias::new("pending"), encode(&state, &recovery).unwrap())
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	let report = report_for(&env, &env.alice).await;
+	assert_eq!(report.rollup.waiting_on_system, 3);
+	assert_eq!(report.rollup.waiting_on_person, 0);
+}
+
+/// A Card that ended before the board's window is history, not a column. It stays
+/// history after the retention pass archived it, until it is deleted.
 #[rstest]
 #[tokio::test]
 async fn a_card_that_ended_long_ago_is_counted_as_history(#[future] database: DatabaseFixture) {
@@ -1501,16 +1574,24 @@ async fn a_card_that_ended_long_ago_is_counted_as_history(#[future] database: Da
 	}
 	tx.commit().await.unwrap();
 
-	let report = report_matching_board(&env, &env.alice).await;
-	assert_eq!(report.kanban_columns.ended, 1);
-	assert_eq!(report.rollup.total, 1);
-	assert_eq!(
-		report.history,
-		EndedCardHistory {
-			completed: 1,
-			..Default::default()
+	for archived in [false, true] {
+		if archived {
+			crate::apps::workspaces::services::thread_retention::sweep(&env.store)
+				.await
+				.unwrap();
 		}
-	);
+		let report = report_matching_board(&env, &env.alice).await;
+		assert_eq!(report.kanban_columns.ended, 1);
+		assert_eq!(report.rollup.total, 1);
+		assert_eq!(
+			report.history,
+			EndedCardHistory {
+				completed: 1,
+				..Default::default()
+			},
+			"archived: {archived}"
+		);
+	}
 }
 
 /// Settlements are read for the whole Node at once and only their latest rows

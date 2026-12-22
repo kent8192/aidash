@@ -72,7 +72,7 @@ pub(super) async fn conductor_of_root(
 /// and with which words belongs to the readers of that Task (ADR 0189).
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
-pub(super) enum TaintView {
+pub(crate) enum TaintView {
 	Whole(Box<TaintRecord>),
 	SourceHidden {
 		taint_id: TaintId,
@@ -95,7 +95,7 @@ impl TaintView {
 
 /// What of `taints` this reader may see. `whole_plan` is a reader who is shown
 /// every entry of the plan, so only a source outside it is checked.
-pub(super) async fn taint_views(
+pub(crate) async fn taint_views(
 	access: &mut Access,
 	graph: &LineageGraph,
 	taints: impl IntoIterator<Item = &TaintRecord>,
@@ -142,7 +142,7 @@ pub(super) async fn taint_views(
 
 /// The disputes a reader who is not shown the whole plan may see: those whose
 /// reporting Task they can read.
-pub(super) async fn visible_disputes(
+pub(crate) async fn visible_disputes(
 	access: &mut Access,
 	disputes: Vec<TaintDispute>,
 	silence: &mut Silence,
