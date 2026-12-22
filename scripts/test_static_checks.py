@@ -1788,6 +1788,101 @@ class ForbiddenReasonTests(unittest.TestCase):
         self.assertEqual(len(self.errors(test_file, path="server/src/tests/a.rs", baseline=0)), 1)
 
 
+class TerminalWriteTests(unittest.TestCase):
+    PORT = "server/src/apps/execution/repositories/settlement/terminal.rs"
+
+    def errors(self, source, path="server/src/apps/new.rs"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(path, textwrap.dedent(source)).commit()
+        return static_checks.check_terminal_writes(tree.root)
+
+    def lines(self, source, **options):
+        return [int(error.split(":")[1]) for error in self.errors(source, **options)]
+
+    def test_each_way_to_end_a_row_outside_the_port_fails(self):
+        for name, source in {
+            "chain": 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "FAILED");',
+            "expression": 'Query::update().table("tasks").value_expr("status", Expr::value(TaskStatus::Cancelled.as_str()));',
+            "computed": 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), status.as_str());',
+            "run": 'Query::update().table(Alias::new("task_executions")).value(Alias::new("phase"), RunPhase::Completed.as_str());',
+            "custom": """Query::update().table(Alias::new("tasks")).value_expr(Alias::new("status"), Expr::cust("'ABANDONED'"));""",
+            "either": 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), if a { "RUNNING" } else { "FAILED" });',
+            "column before table": 'Query::update().value(Alias::new("status"), "FAILED").table(Alias::new("tasks"));',
+            "calls between": 'Query::update().table(Alias::new("tasks")).and_where(Expr::col("id").eq(id)).value(Alias::new("status"), "FAILED");',
+            "builder": 'let mut u = Query::update(); u.table(Alias::new("tasks")).and_where(id); if a { u.value(Alias::new("status"), "FAILED"); }',
+            "bound chain": 'let mut u = Query::update().table(Alias::new("tasks")).to_owned(); u.value(Alias::new("status"), "FAILED");',
+            "builder from outside": 'fn g(u: &mut UpdateStatement) { u.value(Alias::new("status"), "FAILED"); }',
+            "qualified": 'reinhardt::query::Query::update().table(reinhardt::query::Alias::new("tasks")).value(reinhardt::query::Alias::new("status"), "FAILED");',
+            "sql": """sqlx::query("UPDATE tasks SET revision = revision + 1, status = 'FAILED' WHERE id = $1");""",
+            "bound sql": 'sqlx::query(r#"update "task_executions" set phase=$1 where id=$2"#);',
+            "whole row": "TaskRecord::objects().update_with_conn(tx, &task);",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.lines(f"fn f() {{\n{source}\n}} // tasks\n"), [2])
+
+    def test_live_states_other_tables_and_reads_pass(self):
+        for source in (
+            'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "RUNNING");',
+            'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), TaskStatus::Blocked.as_str());',
+            """Query::update().table(Alias::new("task_executions")).value_expr(Alias::new("phase"), Expr::cust("'TOOL_CALL'"));""",
+            'Query::update().table(Alias::new("tasks")).value(Alias::new("goal"), goal).and_where(Expr::col("status").eq("FAILED"));',
+            'Query::update().table(Alias::new("invocations")).value(Alias::new("status"), "COMPLETED"); read("tasks");',
+            'Query::insert().into_table(Alias::new("tasks")).value(Alias::new("status"), "COMPLETED");',
+            """sqlx::query("UPDATE tasks SET status = 'RUNNING' WHERE status = 'FAILED'");""",
+            """// UPDATE tasks SET status = 'FAILED'""",
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.errors(f"fn f() {{\n{source}\n}}\n"), [])
+
+    def test_the_port_and_tests_may_end_a_row(self):
+        write = 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "FAILED");'
+        for path in (self.PORT, "server/src/apps/new/tests/a.rs"):
+            self.assertEqual(self.errors(f"fn f() {{ {write} }}\n", path=path), [])
+        self.assertEqual(
+            self.lines(f"#[cfg(test)]\nmod tests {{ fn f() {{ {write} }} }}\nfn f() {{ {write} }}\n"), [3]
+        )
+
+    def test_a_reviewed_computed_write_covers_its_function_only(self):
+        write = 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), next.as_str());'
+        source = f"fn go() {{ {write} }}\nfn stop() {{ {write} }}\n"
+        path = "server/src/apps/new.rs"
+        with mock.patch.object(static_checks, "COMPUTED_LIFECYCLE_WRITES", {(path, "go")}):
+            self.assertEqual(self.lines(source), [2])
+            [unused] = self.errors("fn go() {}\n")
+        self.assertIn("go no longer writes a computed state", unused)
+
+
+class SettlementSourceTests(unittest.TestCase):
+    def test_resume_never_reads_the_completion_message(self):
+        for path in ("goals.rs", "goals/resume.rs"):
+            tree = Tree()
+            self.addCleanup(tree.cleanup)
+            tree.write(
+                f"server/src/apps/workspaces/repositories/{path}",
+                "// last_completion_message is gone\nfn f() { run.last_completion_message(); }\n",
+            )
+            [error] = static_checks.check_no_completion_message_retry(tree.root)
+            self.assertIn(":2: resume must use", error)
+
+    def test_a_boundary_mapper_has_no_arm_for_the_rest(self):
+        for arm, expected in {
+            "_ => c()": 1,
+            "_ if early => c()": 1,
+            "other => c(other)": 1,
+            "Code::Other(_) => c()": 0,
+            "Code::A | Code::B => c()": 0,
+        }.items():
+            with self.subTest(arm):
+                tree = Tree()
+                self.addCleanup(tree.cleanup)
+                tree.write(
+                    "crates/aidash-application/src/settlement_mappers.rs",
+                    f"fn f() {{ match e {{ Code::X => {{ a() }} {arm}, }} }} // _ => b()\n",
+                )
+                self.assertEqual(len(static_checks.check_boundary_mapper_wildcards(tree.root)), expected)
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

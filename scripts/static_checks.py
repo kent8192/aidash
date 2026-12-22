@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|forbidden-reasons|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -1897,6 +1897,7 @@ def check_no_completion_message_retry(root):
     """Task Goal resume must read immutable Task Settlements, never last_completion_message (#1621)."""
     targets = [
         "server/src/apps/workspaces/repositories/goals.rs",
+        "server/src/apps/workspaces/repositories/goals/resume.rs",
         "server/src/apps/identity/services/interaction.rs",
     ]
     errors = []
@@ -1914,18 +1915,26 @@ def check_no_completion_message_retry(root):
 
 
 def check_boundary_mapper_wildcards(root):
-    """Boundary error mappers must remain exhaustive with zero `_ =>` catch-all arms (ADR 0253)."""
+    """Boundary error mappers name every variant: no arm takes whatever is left (ADR 0253).
+
+    `_ =>`, `_ if .. =>` and a bare binding such as `other =>` all do."""
     rel = "crates/aidash-application/src/settlement_mappers.rs"
     path = root / rel
     if not path.is_file():
         return []
-    cleaned = strip_rust_comments(path.read_text())
+    source = path.read_text()
+    tokens = RustTokens(source)
     errors = []
-    for match in re.finditer(r"(?m)(?:^|[\s,{])_\s*=>", cleaned):
-        line = cleaned.count("\n", 0, match.start()) + 1
-        errors.append(
-            f"{rel}:{line}: wildcard `_ =>` catch-all arm is forbidden in boundary mappers (ADR 0253)"
-        )
+    for opener, text in enumerate(tokens.text):
+        if text != "{":
+            continue
+        for start, end, _ in tokens.arms(opener):
+            if end - start == 1 and re.fullmatch(r"_|[a-z_][a-z0-9_]*", tokens.at(start)):
+                line = source.count("\n", 0, tokens.offset[start]) + 1
+                errors.append(
+                    f"{rel}:{line}: the arm `{tokens.at(start)} =>` takes every variant that is left; "
+                    "a boundary mapper names each one (ADR 0253)"
+                )
     return errors
 
 
@@ -2155,13 +2164,19 @@ class RustTokens:
             self.parent.append(stack[-1] if stack else -1)
             if text in ("(", "[", "{"):
                 stack.append(index)
-        self._children, self._arms = {}, {}
+        self._children, self._arms, self._openers = {}, {}, None
 
     def at(self, index):
         return self.text[index] if 0 <= index < len(self.text) else ""
 
     def end(self, opener):
         return len(self.text) if opener < 0 else self.closer.get(opener, len(self.text))
+
+    def parent_opener(self, closer):
+        """The opening delimiter that `closer` closes."""
+        if self._openers is None:
+            self._openers = {last: first for first, last in self.closer.items()}
+        return self._openers.get(closer, -1)
 
     def children(self, opener):
         """Token indices directly inside `opener`; a nested group appears as its opener only."""
@@ -2404,6 +2419,210 @@ def check_forbidden_reasons(root):
     return errors
 
 
+# The one module that ends a Task or a Run: it writes the settlement in the same transaction.
+TERMINAL_PORT = "server/src/apps/execution/repositories/settlement/terminal.rs"
+# The column of each table that says a Task or a Run ended, the enum behind it, and the values
+# anyone may write because the work goes on.
+LIFECYCLE_COLUMNS = {
+    "tasks": ("status", "TaskStatus", {"Open", "Claimed", "Running", "Blocked"}),
+    "task_executions": ("phase", "RunPhase", {"Ready", "Thinking", "ToolCall", "Waiting"}),
+}
+# These writes take a computed value on a branch that a terminal one never reaches.
+COMPUTED_LIFECYCLE_WRITES = {
+    # The other branch of the `is_terminal` test, or of the `RunEnd` the port returned.
+    ("server/src/apps/execution/repositories/store.rs", "transition_item_task_in"),
+    ("server/src/apps/execution/repositories/store.rs", "save_run_fenced"),
+    ("server/src/apps/execution/repositories/store/run_state.rs", "finish_failure_delivery"),
+    # Admits a tool call of a Run that is about to make it.
+    ("server/src/apps/execution/repositories/store.rs", "persist_tool_input_in"),
+}
+LIFECYCLE_SQL = re.compile(
+    r"""\bUPDATE\s+(?:ONLY\s+)?["\\]*(tasks|task_executions)\b(?P<rest>.*)""", re.I | re.S
+)
+LIFECYCLE_MODELS = {"Task", "TaskRecord", "Run", "RunRecord"}
+
+
+def _string_value(token):
+    """The text of a string literal token, or None."""
+    found = re.fullmatch(r"""b?c?r?(\#*)"(.*)"\1""", token, re.S)
+    return found and found[2]
+
+
+def _call_chain(tokens, index):
+    """The method and path names of the call chain whose `.name(` starts at `index`, with their
+    opening parentheses, and the first word of the chain: `a.b(..).c(..)` gives b, c and `a`."""
+    first = index
+    while True:
+        before = first - 1
+        while tokens.at(before) in (")", "]", "?"):
+            before = tokens.parent_opener(before) - 1 if tokens.at(before) != "?" else before - 1
+        if not IDENTIFIER.match(tokens.at(before)):
+            break
+        while tokens.at(before - 1) == "::":
+            before -= 2
+        if tokens.at(before - 1) != ".":
+            first = before
+            break
+        first = before - 1
+    calls, cursor = [], first
+    while True:
+        while tokens.at(cursor) in (".", "::", "?") or IDENTIFIER.match(tokens.at(cursor)):
+            cursor += 1
+        if tokens.at(cursor) != "(":
+            return tokens.at(first), calls
+        calls.append((tokens.at(cursor - 1), cursor))
+        cursor = tokens.end(cursor) + 1
+
+
+def _lifecycle_tables(tokens, calls):
+    """The guarded tables that the `.table(..)` calls among `calls` name, and whether any call
+    names a table at all."""
+    names = [
+        _string_value(text)
+        for name, opener in calls
+        if name == "table"
+        for text in tokens.text[opener + 1 : tokens.end(opener)]
+    ]
+    return {name for name in names if name in LIFECYCLE_COLUMNS}, any(name == "table" for name, _ in calls)
+
+
+def _enclosing_function(tokens, index):
+    """(start, end) of the outermost `fn` body around `index`."""
+    found, opener = (0, len(tokens.text)), tokens.parent[index]
+    while opener >= 0:
+        if tokens.at(opener) == "{":
+            first = opener
+            while first > 0 and tokens.at(first - 1) not in ("{", "}", ";"):
+                first -= 1
+            if "fn" in tokens.text[first:opener]:
+                found = (first, tokens.end(opener))
+        opener = tokens.parent[opener]
+    return found
+
+
+def _is_live(tokens, first, last, enum, live):
+    """Whether the value in `first..last` can only be a state the work goes on in."""
+    named = 0
+    for index in range(first, last):
+        text = tokens.at(index)
+        literal = _string_value(text)
+        if literal is not None:
+            word = literal.strip("' ").title().replace("_", "")
+        elif tokens.at(index - 1) == "::" and tokens.at(index - 2) == enum:
+            word = text
+        elif IDENTIFIER.match(text) and text not in (
+            enum, "Expr", "value", "cust", "as_str", "to_string", "into", "to_owned", "aidash_domain",
+            "domain", "crate", "reinhardt", "query",
+        ):
+            return False
+        else:
+            continue
+        if word not in live:
+            return False
+        named += 1
+    return named > 0
+
+
+def lifecycle_writes(source):
+    """(line, table, enclosing function) of each write in `source` that may end a Task or a Run."""
+    tokens = RustTokens(source)
+    tests = tokens.test_items()
+    found = []
+
+    def report(index, table):
+        first, _ = _enclosing_function(tokens, index)
+        name = next(
+            (tokens.at(i + 1) for i in range(first, index) if tokens.at(i) == "fn"), ""
+        )
+        found.append((source.count("\n", 0, tokens.offset[index]) + 1, table, name))
+
+    for index, text in enumerate(tokens.text):
+        if any(first <= index < last for first, last in tests):
+            continue
+        statement = _string_value(text)
+        if statement is not None:
+            raw = LIFECYCLE_SQL.search(statement)
+            if raw:
+                column, _, live = LIFECYCLE_COLUMNS[raw[1].lower()]
+                for value in re.findall(
+                    rf"\b{column}\s*=\s*('?[\w$]+)", re.split(r"\bWHERE\b", raw["rest"], flags=re.I)[0]
+                ):
+                    if value.strip("'").title().replace("_", "") not in live:
+                        report(index, raw[1].lower())
+            continue
+        if text != "." or tokens.at(index + 2) != "(":
+            continue
+        method, opener = tokens.at(index + 1), index + 2
+        if method.startswith("update_") and method.endswith("conn"):
+            root, _ = _call_chain(tokens, index)
+            if root in LIFECYCLE_MODELS:
+                report(index, "tasks" if root.startswith("Task") else "task_executions")
+            continue
+        if method not in ("value", "value_expr"):
+            continue
+        commas = tokens.commas(tokens.children(opener))
+        if not commas:
+            continue
+        columns = {_string_value(word) for word in tokens.text[opener + 1 : commas[0]]}
+        if not columns & {column for column, _, _ in LIFECYCLE_COLUMNS.values()}:
+            continue
+        root, calls = _call_chain(tokens, index)
+        if any(name == "insert" for name, _ in calls):
+            continue
+        tables, named = _lifecycle_tables(tokens, calls)
+        if not named:
+            # The builder lives in a variable: `update.table(..)` or `let mut update = ..table(..)`.
+            first, last = _enclosing_function(tokens, index)
+            for other in range(first, last):
+                if tokens.at(other) != "table" or tokens.at(other + 1) != "(":
+                    continue
+                owner, chain = _call_chain(tokens, other - 1)
+                start = next(
+                    (i for i in range(other, first, -1) if tokens.at(i) in (";", "{", "}")), first
+                )
+                if owner == root or root in tokens.text[start:other]:
+                    more, _ = _lifecycle_tables(tokens, chain)
+                    tables |= more
+                    named = True
+            if not named:
+                tables = {table for table, (column, _, _) in LIFECYCLE_COLUMNS.items() if column in columns}
+        for table in sorted(tables):
+            column, enum, live = LIFECYCLE_COLUMNS[table]
+            if column in columns and not _is_live(tokens, commas[0] + 1, tokens.end(opener), enum, live):
+                report(index, table)
+    return found
+
+
+def check_terminal_writes(root):
+    """Only the settlement port ends a Task or a Run (#2075, ADR 0253).
+
+    An end written elsewhere leaves no settlement, so nobody learns why it ended or whether it may
+    run again. A write names a state the work goes on in, or it goes through the port. A computed
+    value counts as an end unless `COMPUTED_LIFECYCLE_WRITES` says why it cannot be one."""
+    errors, unused = [], set(COMPUTED_LIFECYCLE_WRITES)
+    for name in tracked(root, "server/src/*.rs", "enterprise/*.rs"):
+        if name == TERMINAL_PORT or is_test_rs(name):
+            continue
+        source = (root / name).read_text()
+        if "tasks" not in source and "task_executions" not in source and "UpdateStatement" not in source:
+            continue
+        for line, table, function in lifecycle_writes(source):
+            if (name, function) in COMPUTED_LIFECYCLE_WRITES:
+                unused.discard((name, function))
+                continue
+            column = LIFECYCLE_COLUMNS[table][0]
+            errors.append(
+                f"{name}:{line}: this may end a row of {table} without a settlement; write "
+                f"{column} through settlement::terminal, or name the live state it takes (#2075)"
+            )
+    errors.extend(
+        f"{name}: {function} no longer writes a computed state; drop it from COMPUTED_LIFECYCLE_WRITES"
+        for name, function in sorted(unused)
+        if (root / name).is_file()
+    )
+    return errors
+
+
 CHECKS = {
     "no-completion-message-retry": check_no_completion_message_retry,
     "boundary-mapper-wildcards": check_boundary_mapper_wildcards,
@@ -2433,6 +2652,7 @@ CHECKS = {
     "runner-identity": check_runner_identity,
     "flattened-errors": check_flattened_errors,
     "forbidden-reasons": check_forbidden_reasons,
+    "terminal-writes": check_terminal_writes,
     "migrations": check_migrations,
     "boundaries": check_boundaries,
     "model-fields": check_model_fields,
