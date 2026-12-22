@@ -606,7 +606,7 @@ impl ModelProvider for OpenRouterProvider {
 					)));
 				}
 			}
-			let context = crate::data_protection::context(
+			let mut context = crate::data_protection::context(
 				self.access.as_ref(),
 				&self.call_context(
 					Operation::Chat,
@@ -648,6 +648,13 @@ impl ModelProvider for OpenRouterProvider {
 			)?;
 			let (wire_body, session, parts_for_stream) = match replayed {
 				Some((body, replay_session)) => {
+					// A captured prefix keeps the markers it was sent with, so
+					// this call needs the authority to send them again.
+					context
+						.inference
+						.as_mut()
+						.expect("inference context")
+						.cache_breakpoints |= aidash_domain::provider::has_breakpoints(&body);
 					let wire_body =
 						aidash_domain::provider::wire::WireBody::from_json_value(&body)?;
 					cache::observe_wire_body(
@@ -992,9 +999,17 @@ pub fn rebuilt_closing_body(
 			None,
 			aidash_domain::data_protection::Requirement::None,
 		),
-		aidash_domain::provider::InputFormat::Responses => {
+		aidash_domain::provider::InputFormat::Responses if config.uses_plan_connection() => {
 			responses::request_body(config, request, None, None)?
 		}
+		aidash_domain::provider::InputFormat::Responses => responses::openrouter_request_body(
+			config,
+			request,
+			None,
+			None,
+			vec![],
+			aidash_domain::data_protection::Requirement::None,
+		)?,
 	};
 	let (field, appended) = if body["messages"].is_array() {
 		("messages", json!({"role":"user","content":instruction}))
