@@ -161,7 +161,6 @@ async fn run_source_query_once(
 							provider: &binding.provider,
 							policy: &policy,
 							models: models.models(),
-							sources: &[],
 						};
 						let candidates = engine
 							.source_query_candidates(

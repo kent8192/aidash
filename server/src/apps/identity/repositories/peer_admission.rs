@@ -168,7 +168,7 @@ pub(crate) async fn hold_admitted(
 	let description: Description = serde_json::from_value(stored.description)?;
 	let deployment = aidash_domain::nodes::DeploymentId::parse(&access.node_id)?;
 	let source = crate::authorization::peer::Source::resolve(
-		access.tx.try_native_mut()?,
+		access.tx.native_mut(),
 		&deployment,
 		&access.identity.tenant,
 		&run.node,

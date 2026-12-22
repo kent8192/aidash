@@ -62,7 +62,7 @@ async fn lock_rows(
 				SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(area).into()]),
 			))
 			.to_owned(),
-		vec![crate::database::lock_order::LockKey::Uuid(query_bind_1)],
+		vec![crate::database::lock_order::LockKey::Uuid(area)],
 		crate::database::lock_order::LockMode::Update,
 	)
 	.await?
@@ -70,7 +70,7 @@ async fn lock_rows(
 	let operation: Operation = crate::database::lock_order::queries::query_one_as(
 		&mut *tx,
 		crate::database::lock_order::LockResource::CoreOperations,
-		vec![crate::database::lock_order::LockKey::Uuid(query_bind_1)],
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
 		crate::database::lock_order::LockMode::Update,
 		None,
 		sessions::select("core_operations")

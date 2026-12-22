@@ -187,7 +187,7 @@ pub(crate) async fn with_run_access<T>(
 ) -> Result<Option<T>> {
 	Access::scoped_with_setup(
 		outside,
-		async || access_for_run_with_mode(store, run, RunAudit::of(durable_audit)).await,
+		async || access_for_run_with_mode(store, run, RunAudit::of(durable_audit), None).await,
 		work,
 	)
 	.await
@@ -207,7 +207,7 @@ pub(crate) fn with_run_access_boxed<'o, T: Send + 'o>(
 	+ Send
 	+ 'o,
 ) -> futures_util::future::BoxFuture<'o, Result<Option<T>>> {
-	let setup = Box::pin(access_for_run_with_mode(store, run, RunAudit::AtEnd));
+	let setup = Box::pin(access_for_run_with_mode(store, run, RunAudit::AtEnd, None));
 	Access::scoped_boxed(outside, setup, work)
 }
 

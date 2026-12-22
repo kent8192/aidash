@@ -328,14 +328,18 @@ async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database:
 		id: memory_defaults::MEMORY_ID.into(),
 		version: memory_defaults::VERSION.into(),
 	};
-	let participant = memory::create_participant(
-		&store,
-		&actor,
-		thread,
-		memory::CreateParticipant {
-			agent: fixture::reference("a"),
-		},
-	)
+	let participant = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::create_participant(
+			outside,
+			&store,
+			&actor,
+			thread,
+			memory::CreateParticipant {
+				agent: fixture::reference("a"),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let bank = participant.bank;
@@ -351,7 +355,11 @@ async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database:
 		),
 	)
 	.await;
-	let units_written = memory::mutate(&store, &actor, mutation).await.unwrap();
+	let units_written = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::mutate(outside, &store, &actor, mutation).await
+	}))
+	.await
+	.unwrap();
 	let (bank_id, authority, policy, job_id, claim) =
 		crate::database::run_owner(crate::database::run_root(async |outside| {
 			Lease::scoped(outside, &store, &actor, thread, async |seed_lease| {
@@ -507,14 +515,18 @@ async fn bump_bank_locked_rejects_foreign_or_rolled_back_proofs(
 	let database = database.await;
 	let (store, _, thread) = fixture::setup(&database, fixture::bounds()).await;
 	let actor = fixture::administrator(&store).await;
-	let participant = memory::create_participant(
-		&store,
-		&actor,
-		thread,
-		memory::CreateParticipant {
-			agent: fixture::reference("a"),
-		},
-	)
+	let participant = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::create_participant(
+			outside,
+			&store,
+			&actor,
+			thread,
+			memory::CreateParticipant {
+				agent: fixture::reference("a"),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let bank = participant.bank;

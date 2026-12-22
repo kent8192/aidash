@@ -212,14 +212,18 @@ async fn remote_memory_bind_orders_thread_before_participant_and_write_mode_avoi
 	)
 	.await;
 	let actor = fixture::administrator(&store).await;
-	let participant = memory::create_participant(
-		&store,
-		&actor,
-		thread,
-		memory::CreateParticipant {
-			agent: fixture::reference("a"),
-		},
-	)
+	let participant = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::create_participant(
+			outside,
+			&store,
+			&actor,
+			thread,
+			memory::CreateParticipant {
+				agent: fixture::reference("a"),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let selection = aidash_domain::semantic::remote::NativeRequest {

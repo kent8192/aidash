@@ -1076,7 +1076,7 @@ async fn check_run_fence_fields(
 	if crate::database::lock_order::query_optional(
 		tx,
 		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::Uuid(job.run_id)],
+		vec![crate::database::lock_order::LockKey::Uuid(run_id)],
 		crate::database::lock_order::LockMode::Share,
 		Some(crate::database::lock_order::NonBlocking::Nowait),
 		query,

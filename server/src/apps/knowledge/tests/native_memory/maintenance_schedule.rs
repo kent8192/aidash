@@ -38,16 +38,22 @@ async fn maintenance_leaves_its_due_time_when_the_settings_row_is_locked(
 	// Arrange
 	let database = database.await;
 	let (store, _, thread) = setup(&database, bounds).await;
-	let participant = memory::create_participant(
-		&store,
-		&administrator(&store).await,
-		thread,
-		memory::CreateParticipant {
-			agent: reference("a"),
-		},
-	)
-	.await
-	.unwrap();
+	let actor = administrator(&store).await;
+	let participant =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			memory::create_participant(
+				outside,
+				&store,
+				&actor,
+				thread,
+				memory::CreateParticipant {
+					agent: reference("a"),
+				},
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 	let bank: Uuid = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))

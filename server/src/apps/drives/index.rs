@@ -1119,18 +1119,39 @@ struct Embedding<'a> {
 struct AdmittedSend {
 	dispatch: paid::Dispatch,
 	admitted: Arc<AtomicBool>,
+	/// Whether this send is the first of its build that was admitted.
+	first: AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl EmbeddingDispatch for AdmittedSend {
-	async fn begin(&self) -> aidash_application::Result<()> {
-		self.dispatch.begin().await?;
-		self.admitted.store(true, Ordering::Release);
+	async fn begin(
+		&self,
+		mut outside: Option<&mut aidash_application::OutsideTx>,
+	) -> aidash_application::Result<()> {
+		self.dispatch.begin(outside.as_deref_mut()).await?;
+		let earlier = self.admitted.swap(true, Ordering::AcqRel);
+		self.first.store(!earlier, Ordering::Release);
 		Ok(())
 	}
 
-	async fn received(&self, vector: &[f32]) -> aidash_application::Result<()> {
-		self.dispatch.received(vector).await
+	async fn withdraw(
+		&self,
+		outside: Option<&mut aidash_application::OutsideTx>,
+	) -> aidash_application::Result<()> {
+		self.dispatch.withdraw(outside).await?;
+		if self.first.swap(false, Ordering::AcqRel) {
+			self.admitted.store(false, Ordering::Release);
+		}
+		Ok(())
+	}
+
+	async fn received(
+		&self,
+		outside: Option<&mut aidash_application::OutsideTx>,
+		vector: &[f32],
+	) -> aidash_application::Result<()> {
+		self.dispatch.received(outside, vector).await
 	}
 }
 
@@ -1162,6 +1183,11 @@ impl Embedding<'_> {
 			work.build(),
 			portion,
 			|dispatch| async move {
+				let dispatch = AdmittedSend {
+					dispatch,
+					admitted: dispatched.clone(),
+					first: AtomicBool::new(false),
+				};
 				if let IndexWork::Personal(request) = work {
 					// Check consent before preparing the request so a revoked
 					// requester never leaves an uncertain paid attempt or
@@ -1218,10 +1244,7 @@ impl Embedding<'_> {
 					ended?;
 					vector.ok_or(aidash_application::Error::Forbidden)
 				} else {
-					transport.embedding.dispatch = Some(Arc::new(AdmittedSend {
-						dispatch,
-						admitted: dispatched.clone(),
-					}));
+					transport.embedding.dispatch = Some(Arc::new(dispatch));
 					transport
 						.embed(outside, config, input)
 						.await

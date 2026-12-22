@@ -23,6 +23,12 @@ impl plans::Repository for Retirement {
 	async fn read_snapshot(&self, _: &Owner) -> aidash_application::Result<plans::Snapshot> {
 		unreachable!()
 	}
+	async fn settled_row(
+		&self,
+		_: &Owner,
+	) -> aidash_application::Result<Option<aidash_domain::plan_connections::PlanConnection>> {
+		unreachable!()
+	}
 	async fn owner_of(&self, _: Uuid) -> aidash_application::Result<Option<Owner>> {
 		unreachable!()
 	}
