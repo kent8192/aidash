@@ -346,10 +346,10 @@ class RunnerRouteTests(unittest.TestCase):
                     .route("/v3/health", health())
                     .route("/v2/document-jobs", post(submit).layer(DefaultBodyLimit::max(6 << 20)))
                     .route("/v2/document-jobs/{operation}", get(document).delete(forget));
-                for path in ["/v2/{*path}", "/v3/{*path}"] {
-                    app = app.route(path, any(dispatch).layer(limit()));
+                for path in ["/v2/mcp/call", "/v2/browser/call"] {
+                    app = app.route(path, any(relay).layer(limit()));
                 }
-                app
+                app.fallback(|| async { StatusCode::NOT_FOUND })
             }
             #[cfg(test)]
             mod tests { fn fake() { Router::new().route("/v2/document-jobs", any(dispatch)); } }
@@ -359,11 +359,11 @@ class RunnerRouteTests(unittest.TestCase):
     def test_the_second_document_jobs_registration_fails(self):
         [error] = self.errors("""fn routes() {
             for path in ["/v2/browser/call", "/v2/mcp/call"] {
-                app = app.route(path, any(dispatch).layer(DefaultBodyLimit::max(6 << 20)));
+                app = app.route(path, any(relay).layer(DefaultBodyLimit::max(6 << 20)));
             }
             app.route(
                 "/v2/mcp/call",
-                post(dispatch).layer(DefaultBodyLimit::max(23 << 20)),
+                post(relay).layer(DefaultBodyLimit::max(23 << 20)),
             )
         }""")
         self.assertIn(f"{self.LIB}:5: post /v2/mcp/call is already registered at {self.LIB}:3", error)
@@ -382,20 +382,42 @@ class RunnerRouteTests(unittest.TestCase):
                 self.assertIn("is already registered at", error)
         self.assertEqual(self.errors(any_first, 'fn b() { r.route("/v2/x/{id}/y", any(b)); }'), [])
 
-    def test_a_typed_family_does_not_return_to_dispatch(self):
-        for prefix in static_checks.RUNNER_TYPED_ROUTES:
-            for path in (prefix.rstrip("/"), f"{prefix.rstrip('/')}/new", f"{prefix.rstrip('/')}/{{*rest}}"):
-                with self.subTest(path=path):
-                    [error] = self.errors(f'fn a() {{ r.route("{path.replace("{task}", "{id}")}", post(dispatch)); }}')
-                    self.assertIn("do not route it through dispatch", error)
-        self.assertEqual(self.errors("""fn a() {
-            r.route("/v2/document-jobs-archive", post(dispatch)).route("/v3/{*path}", any(dispatch));
-        }"""), [])
-        [error] = self.errors("""fn a() {
-            let legacy = || any(dispatch);
-            r.route("/v2/allocations", legacy());
-        }""")
-        self.assertIn("do not route it through dispatch", error)
+    def test_a_catch_all_route_fails(self):
+        for path in ("/{*path}", "/v2/{*path}", "/v3/{*rest}", "/v3/tasks/{task}/{*route}", "/v4/{*path}"):
+            for file, sources in ((self.LIB, ("{}", "")), (self.API, ("", "{}"))):
+                with self.subTest(path=path, file=file):
+                    route = f'fn a() {{ r.route("{path}", get(typed)); }}'
+                    [error] = self.errors(*(source.format(route) for source in sources))
+                    self.assertIn(f"{file}:1: name each path instead of the catch-all {path}", error)
+        errors = self.errors('fn a() { for path in ["/v2/{*path}", "/v3/{*path}"] { r.route(path, any(relay)); } }')
+        self.assertEqual(len(errors), 2)
+
+    def test_an_untyped_dispatch_fails(self):
+        route = 'fn a() { r.route("/v3/health", get(typed)); }'
+        for source in (
+            'fn a() { r.route("/v2/new", any(dispatch)); }', 'fn a() { r.route("/v2/new", post(dispatch)); }',
+            'fn a() { let old = || any(dispatch);\tr.route("/v2/new", old()); }',
+            f"{route} fn b() {{ r.fallback(dispatch); }}",
+            f"{route} trait ControlPlane {{ async fn dispatch(&self, request: Parts, body: Bytes) -> Reply<Response>; }}",
+        ):
+            with self.subTest(source=source):
+                [error] = self.errors(source)
+                self.assertIn(f"{self.LIB}:1: give the route a typed handler instead of an untyped dispatch", error)
+        [error] = self.errors(route, 'fn b() { r.route("/v2/new", post(dispatch)); }')
+        self.assertIn(f"{self.API}:1: give the route a typed handler", error)
+
+    def test_the_removed_catch_all_fails_in_the_real_router(self):
+        lib = (static_checks.ROOT / self.LIB).read_text()
+        merge = ".merge(api::task_pods("
+        self.assertEqual(lib.count(merge), 1)
+        errors = self.errors(lib.replace(merge, f'.route("/v2/{{*path}}", any(dispatch))\n\t\t{merge}'))
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("untyped dispatch", errors[0])
+        self.assertIn("catch-all /v2/{*path}", errors[1])
+
+    def test_a_module_without_routes_may_name_a_dispatch(self):
+        route = 'fn a() { r.route("/v3/health", get(typed)); }'
+        self.assertEqual(self.errors(route, "impl Jobs { async fn dispatch(&self) {} }"), [])
 
     def test_a_route_the_check_cannot_read_fails(self):
         for source in ('r.route(JOBS, post(a))', 'r.route("/v2/a", router())', 'r.nest("/v2", inner())',

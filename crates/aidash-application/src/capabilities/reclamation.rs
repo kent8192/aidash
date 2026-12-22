@@ -76,10 +76,9 @@ pub async fn reclaim(
 	let path = super::extraction::path(pending.operation);
 	let mut undispatched_absent = false;
 	if !pending.document_job.is_object() {
-		// A row from before the isolated-profile cutover (ADR 0237). No Runner
-		// route can start it any more, so an absence this Runner verifies
-		// settles it; work the Runner still holds, or a Runner refusing until
-		// its drain, keeps the row and its bytes.
+		// This row names no Document job, so no Runner route can start it (ADR
+		// 0237). Only an absence the Runner verifies settles it; any other
+		// answer keeps the row and its bytes.
 		if runner.request("GET", &path, None).await?["status"] != "absent" {
 			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
 		}

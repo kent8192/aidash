@@ -513,13 +513,7 @@ def check_runner_task_pod_state(root):
     return errors
 
 
-# Route families with typed handlers (#2119). A family never goes back to the
-# untyped `ControlPlane::dispatch`; add each one here when its routes move.
-RUNNER_TYPED_ROUTES = (
-    "/v3/task-pods/", "/v3/task-pool/", "/v2/storage-capacity", "/v2/capacity-metrics", "/v2/allocations",
-    "/v2/document-jobs", "/v2/journal-eval/", "/v3/spaces/", "/v3/legacy-spaces/",
-    "/v3/tasks/", "/v3/external-agent-jobs", "/v2/pods/",
-)
+RUNNER_ROUTER = f"{RUNNER_SOURCES}/lib.rs"
 AXUM_ROUTE = re.compile(r"\.\s*(route|nest|nest_service|route_service)\s*\(")
 AXUM_METHOD = re.compile(r"\b(any|get|post|put|patch|delete|head|options|trace|connect)\s*\(")
 METHOD_FILTER = re.compile(r"\bMethodFilter::(\w+)")
@@ -564,13 +558,13 @@ def _route_paths(text, code, start, end):
 
 
 def _route_methods(code, handler):
-    """The methods a method router serves, and the source that names its handler."""
+    """The methods a method router serves."""
     if re.match(r"on\s*\(", handler):
         filters = METHOD_FILTER.findall(handler)
         if not filters:
             argument = re.match(r"on\s*\(\s*(\w+)", handler)
             filters = METHOD_FILTER.findall(_definition(code, argument[1])) if argument else []
-        return {name.lower() for name in filters}, handler
+        return {name.lower() for name in filters}
     methods, at = set(), 0
     while found := AXUM_METHOD.search(handler, at):
         methods.add(found[1])
@@ -578,34 +572,37 @@ def _route_methods(code, handler):
     helper = re.match(r"(\w+)\s*!?\s*\(", handler)
     if helper and not AXUM_METHOD.match(handler):
         # A helper such as `task_call!(stop)` names the method in its definition.
-        definition = _definition(code, helper[1])
-        found = AXUM_METHOD.search(definition)
-        return ({found[1]} if found else set()), handler + definition
-    return methods, handler
+        found = AXUM_METHOD.search(_definition(code, helper[1]))
+        return {found[1]} if found else set()
+    return methods
 
 
 def check_runner_routes(root):
-    """The Runner registers each method and path once, and typed families stay typed (#2119).
+    """Every Runner route is typed and names its path, and each method and path is registered once (#2119).
 
+    A catch-all route answers for a path that no handler knows, and an untyped
+    `dispatch` behind it reads the request by hand. Neither may come back.
     axum merges `any` with a specific method on one path without a word, so a
     second registration replaced the 6 MiB body limit of /v2/document-jobs."""
     errors, served = [], {}
-    typed = [re.sub(r"\{\w+\}", "{}", prefix).rstrip("/") for prefix in RUNNER_TYPED_ROUTES]
     for name, text, code in _runner_production_sources(root):
+        # Other modules may name a function of their own `dispatch`.
+        if name == RUNNER_ROUTER or AXUM_ROUTE.search(code):
+            for match in re.finditer(r"\bdispatch\b", code):
+                errors.append(f"{name}:{code.count(chr(10), 0, match.start()) + 1}: "
+                              "give the route a typed handler instead of an untyped dispatch (#2119)")
         for match in AXUM_ROUTE.finditer(code):
             where = f"{name}:{code.count(chr(10), 0, match.start()) + 1}"
             end, commas = _bracketed(code, match.end() - 1)
             paths = _route_paths(text, code, match.end(), commas[0]) if commas else []
-            methods, handler = _route_methods(code, code[commas[0] + 1:end].strip()) if commas else (set(), "")
+            methods = _route_methods(code, code[commas[0] + 1:end].strip()) if commas else set()
             if match[1] != "route" or not paths or not methods:
                 errors.append(f"{where}: register with .route(\"/path\", method(handler)), so this check can read it")
                 continue
             for path in paths:
                 shape = re.sub(r"\{\w+\}", "{}", path)
-                if re.search(r"\bdispatch\b", handler) and any(
-                    shape == prefix or shape.startswith(f"{prefix}/") for prefix in typed
-                ):
-                    errors.append(f"{where}: {path} has a typed handler; do not route it through dispatch (#2119)")
+                if "{*" in path:
+                    errors.append(f"{where}: name each path instead of the catch-all {path} (#2119)")
                 known = served.setdefault(shape, {})
                 for method in sorted(methods):
                     first = known.get(method) or known.get("any") or (method == "any" and next(iter(known.values()), None))

@@ -7,7 +7,7 @@ use aidash_runner_protocol::{
 		PruneChunk, Quiesce, Quiescent, Released, SnapshotRequest, StorageCapacity, TaskRequest,
 	},
 };
-use axum::body::Body;
+use axum::{body::Body, http::request::Parts};
 use kube_transport::KubeTransport;
 use serde_json::Value;
 use std::{path::PathBuf, sync::OnceLock};
@@ -400,9 +400,5 @@ impl ControlPlane for Controller {
 	}
 	async fn acknowledge(&self, id: Uuid, a: AllocationAck) -> Reply<AllocationAcknowledgement> {
 		self.ack_receipt(id, a).await
-	}
-	/// Every route is typed; nothing answers here (#2119).
-	async fn dispatch(&self, _: Parts, _: Bytes) -> Reply<Response> {
-		Ok(StatusCode::NOT_FOUND.into_response())
 	}
 }

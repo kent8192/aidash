@@ -13,9 +13,9 @@ use axum::{
 	Json, Router,
 	body::Bytes,
 	extract::{DefaultBodyLimit, Path, Query, Request, State},
-	http::{StatusCode, request::Parts},
+	http::StatusCode,
 	response::{IntoResponse, Response},
-	routing::{any, get, post},
+	routing::{get, post},
 };
 use serde::Serialize;
 use std::{collections::HashMap, sync::Arc};
@@ -56,7 +56,6 @@ pub trait ControlPlane: Send + Sync {
 	async fn activity(&self) -> Reply<Activity>;
 	async fn receipts(&self, query: ReceiptQuery) -> Reply<ReceiptPage>;
 	async fn acknowledge(&self, id: Uuid, ack: AllocationAck) -> Reply<AllocationAcknowledgement>;
-	async fn dispatch(&self, request: Parts, body: Bytes) -> Reply<Response>;
 }
 type Plane = Arc<dyn ControlPlane>;
 
@@ -83,10 +82,6 @@ async fn ack(State(p): State<Plane>, Path(id): Path<Uuid>, body: Bytes) -> Respo
 	p.acknowledge(id, payload).await.map(Json).into_response()
 }
 
-async fn dispatch(State(p): State<Plane>, parts: Parts, body: Bytes) -> Response {
-	p.dispatch(parts, body).await.into_response()
-}
-
 fn routes(p: Arc<dyn RunnerApi>) -> Router {
 	let plane: Plane = p.clone();
 	Router::new()
@@ -104,8 +99,6 @@ fn routes(p: Arc<dyn RunnerApi>) -> Router {
 			"/v3/health",
 			get(|State(p): State<Plane>| async move { p.handshake().await.map(Json) }),
 		)
-		.route("/v2/{*path}", any(dispatch))
-		.route("/v3/{*path}", any(dispatch))
 		.merge(api::task_pods(p.clone()))
 		.merge(api::task_layers(p.clone()))
 		.merge(api::execution_pods(p.clone()))

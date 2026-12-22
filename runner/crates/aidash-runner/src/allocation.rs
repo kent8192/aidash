@@ -714,7 +714,7 @@ mod tests {
 	}
 
 	#[test]
-	fn provider_evidence_matches_python_and_rejects_restarts() {
+	fn provider_evidence_matches_the_fixed_vector_and_rejects_restarts() {
 		let fixture: Value =
 			serde_json::from_str(include_str!("../../../fixtures/wire-parity-golden.json"))
 				.unwrap();

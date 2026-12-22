@@ -469,9 +469,6 @@ impl ControlPlane for Controller {
 			acknowledged: true,
 		})
 	}
-	async fn dispatch(&self, _: Parts, _: Bytes) -> Reply<Response> {
-		Ok(axum::http::StatusCode::NOT_FOUND.into_response())
-	}
 }
 
 async fn start(auth: Auth) -> (SocketAddr, Arc<Controller>) {
@@ -826,6 +823,38 @@ async fn task_pod_routes_take_their_own_requests_only() {
 		assert_eq!(exchange(addr, &path, "{}").await.0, 404, "{route}");
 	}
 	assert_eq!(exchange(addr, "GET /v2/health", "").await.0, 404);
+}
+
+/// No catch-all answers for a path the router does not name (#2119).
+#[tokio::test]
+async fn an_unknown_path_is_missing_and_a_known_one_refuses_other_methods() {
+	let (addr, _) = start(Auth::Loopback).await;
+	for path in [
+		"/",
+		"/v1",
+		"/v1/operations",
+		"/v2",
+		"/v2/x",
+		"/v3",
+		"/v3/x/y",
+		"/v4/health",
+	] {
+		for method in ["GET", "POST", "PATCH", "DELETE", "OPTIONS"] {
+			let route = format!("{method} {path}");
+			assert_eq!(exchange(addr, &route, "").await.0, 404, "{route}");
+		}
+	}
+	let ack = "/v1/allocations/00000000-0000-0000-0000-000000000001/ack";
+	for (method, path) in [
+		("POST", "/v1/health"),
+		("POST", "/v1/activity"),
+		("POST", "/v1/allocations/receipts"),
+		("GET", ack),
+		("POST", "/v3/health"),
+	] {
+		let route = format!("{method} {path}");
+		assert_eq!(exchange(addr, &route, "").await.0, 405, "{route}");
+	}
 }
 
 #[tokio::test]

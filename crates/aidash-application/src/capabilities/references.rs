@@ -544,9 +544,9 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 	}
 	let path = extraction::path(operation);
 	if !record.data["document_job"].is_object() {
-		// A row from before the isolated-profile cutover (ADR 0237). No Runner
-		// route can start it any more, so an absence this Runner verifies means
-		// the extraction is lost; work the Runner still holds waits for the drain.
+		// This row names no Document job, so no Runner route can start it (ADR
+		// 0237). An absence the Runner verifies means the extraction is lost;
+		// any other answer keeps the row.
 		if scope.request("GET", &path, None).await?["status"] != "absent" {
 			return Err(Error::Conflict("Missing document job identity".into()));
 		}
