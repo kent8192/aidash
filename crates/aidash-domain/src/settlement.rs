@@ -1,7 +1,8 @@
 //! Canonical domain core for Task Settlement, nested Boundary Failures,
 //! generation-time Deliverable lineage, deadlock-free Pilot Gate admission,
-//! and viewer-scoped status rollups (ADR 0238, #2075).
+//! and viewer-scoped status rollups (ADR 0253, #2075).
 
+pub mod disposition;
 pub mod failure;
 pub mod lineage;
 pub mod pilot;
@@ -11,29 +12,42 @@ pub mod reporting;
 #[cfg(test)]
 mod tests;
 
+pub use disposition::AttemptEvidence;
 pub use failure::{
-	BoundaryFailure, BudgetFailureCode, ContextFailureCode, DatabaseFailureCode, DriveFailureCode,
-	FailureDisclosure, FoldFailureCode, ForbiddenReason, GoalJudgeFailureCode,
-	PlacementFailureCode, ProtocolBoundary, ProviderFailureCode, RedactedCode, RetryClass,
-	RunnerFailureCode, ToolFailureCode,
+	ApplicationFailureCode, BoundaryFailure, BudgetFailureCode, ContextFailureCode,
+	DatabaseFailureCode, DriveFailureCode, FailureDisclosure, FoldFailureCode, ForbiddenReason,
+	GoalJudgeFailureCode, IdentityServiceFailureCode, PlacementFailureCode, ProtocolBoundary,
+	ProviderFailureCode, PublicFailure, RedactedCode, RetryClass, RunnerFailureCode,
+	ToolFailureCode,
 };
 pub use lineage::{
 	ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding, DeliverableId,
-	DeliverableKind, LineageGraph, ProducedDeliverable, TaintDispute, TaintEvaluation, TaintEvent,
-	TaintId, TaintRecord, TaintTarget, TaintTrigger, TaintWaiver, WaiverOperation,
+	DeliverableKind, LineageGraph, ProducedDeliverable, SettledDeliverableRef, TaintDispute,
+	TaintEvaluation, TaintEvent, TaintId, TaintRecord, TaintTarget, TaintTrigger, TaintWaiver,
+	WaiverOperation, WorkInputs,
 };
 pub use pilot::{
-	ConsumerReceipt, DispatchRole, PilotClearance, PilotGateConfig, PilotInterventionReason,
-	PilotVerificationOutcome, QueueAdmissionDecision, QueueAdmissionInput, UnverifiableReason,
-	VerificationAuthority, evaluate_queue_admission,
+	AttemptEnd, CheckFinding, ConsumerReceipt, DispatchRole, GateOperator, GateOperatorKind,
+	GateRefusal, PilotBinding, PilotCheck, PilotClearance, PilotClearanceBasis, PilotDelivery,
+	PilotEndpoints, PilotExit, PilotGate, PilotGateConfig, PilotGateEvent, PilotGateInput,
+	PilotGateStatus, PilotGateView, PilotInterventionReason, PilotRoute, PilotVerificationOutcome,
+	ProofSource, QueueAdmissionDecision, QueueConditions, QueueId, ReadPlaces, SampleProgress,
+	UnverifiableReason, UnverifiableWindow, VerificationAuthority,
 };
 pub use record::{
-	AbandonedChildRecord, AttemptId, AuthorizedResume, CancelReason, ExternalEffectAcknowledgement,
-	GoalChange, LiveResumeCheck, NonEmptyReason, PreStartDisposition, PreStartTarget,
-	QueueItemDisposition, ResumeDenied, RunDisposition, SettlementId, SettlementOutcome,
-	SettlementRecord, Sha256Digest, TerminalTargetState, TerminalTransition, UnrecordedCallRecord,
+	AbandonedChildRecord, AdoptedVerdictRef, AttemptId, AuthorizedResume, CancelReason,
+	EvidenceFingerprint, ExternalEffectAcknowledgement, GoalChange, LiveResumeCheck,
+	NonEmptyReason, PreStartDisposition, PreStartTermination, QueueItemDisposition, ResumeDenied,
+	RunDisposition, SettlementId, SettlementOutcome, SettlementRecord, Sha256Digest,
+	TerminalTargetState, TerminalTransition, UnrecordedCallRecord, UnstartedItemDisposition,
+	acknowledged_calls,
 };
 pub use reporting::{
-	CurrentWorkState, ScopedWorkProjection, ViewerProjectionScope, WorkItemRollupInput,
-	WorkRollupSnapshot, build_rollup,
+	CurrentWorkState, DeliverableCounts, EndedCardHistory, FailedWorkSummary, JudgmentRef,
+	KanbanColumnCounts, QueueOutcomeCounts, ReportSnapshot, ScopedWorkProjection,
+	SettledDisposition, SettledOutcomeCounts, SettlementFacts, StopReason, StoppedCardSummary,
+	ViewerProjectionScope, WorkItemRollupInput, WorkRollupSnapshot, build_rollup,
+	current_state_from_queue_item, current_state_from_task_and_settlement,
+	current_state_of_running_item, is_failed_settlement, settlement_failure,
+	settlement_failure_public_code, summarize_queue_items,
 };

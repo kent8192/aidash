@@ -302,7 +302,7 @@ pub(super) async fn publish_batch(
 		)
 		.to_owned();
 	let mut live = owner.clone();
-	live.and_where(Expr::col((a("r"), a("lease_until"))).gt(Expr::current_timestamp()));
+	live.and_where(crate::apps::execution::models::RunLease::live("r"));
 	let state = Expr::case()
 		.when(
 			Expr::exists(owner),
@@ -311,12 +311,17 @@ pub(super) async fn publish_batch(
 				.else_result(Expr::value("pending")),
 		)
 		.else_result(Expr::value("settled"));
+	let lease_until = Query::select()
+		.column((a("run_leases"), a("until")))
+		.from(a("run_leases"))
+		.and_where(Expr::col((a("run_leases"), a("run_id"))).equals((a("r"), a("id"))))
+		.to_owned();
 	let deadline = Query::select()
 		.expr(SimpleExpr::FunctionCall(
 			"GREATEST".into_iden(),
 			vec![
 				Expr::current_timestamp().into(),
-				Expr::col((a("r"), a("lease_until"))).into(),
+				Expr::subquery(lease_until).into(),
 			],
 		))
 		.from_as(a("task_executions"), a("r"))

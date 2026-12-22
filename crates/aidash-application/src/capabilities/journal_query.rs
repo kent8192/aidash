@@ -34,7 +34,9 @@ pub async fn open_session(
 		}
 	}
 	let session = Session {
-		id: Uuid::new_v4(),
+		id: scope
+			.create(authority.run, &authority.runner_instance)
+			.await?,
 		fingerprint: current,
 	};
 	scope.save(authority.run, &session).await?;

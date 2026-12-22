@@ -323,7 +323,8 @@ impl RegistryManagement {
 			error @ (aidash_application::Error::Upstream(_)
 			| aidash_application::Error::Internal(_)
 			| aidash_application::Error::Unavailable(_)
-			| aidash_application::Error::Forbidden) => {
+			| aidash_application::Error::Forbidden
+			| aidash_application::Error::ForbiddenBecause(_)) => {
 				tracing::debug!(%error, "MCP tool hint unavailable");
 				Error::Invalid("the MCP server could not be read".into())
 			}

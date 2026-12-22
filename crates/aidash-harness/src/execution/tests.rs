@@ -124,9 +124,8 @@ impl Scope {
 				ledger_worker_ready: true,
 				control_revision: 0,
 				control_source: Default::default(),
-				error: None,
+				causes: Default::default(),
 				lease_owner: Some(Uuid::nil()),
-				lease_until: None,
 				updated_at: chrono::Utc::now(),
 			},
 		}
@@ -159,7 +158,7 @@ impl ExecutionRecoveryStore for Scope {
 		run: &Run,
 		token: Uuid,
 		reason: &str,
-		event: &str,
+		event: aidash_application::recovery::Pause,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		assert_eq!(
@@ -172,7 +171,7 @@ impl ExecutionRecoveryStore for Scope {
 			reason.ends_with(": an authority check refused this step"),
 			"{reason}"
 		);
-		assert_eq!(event, "execution.authorization_blocked");
+		assert_eq!(event.event(), "execution.authorization_blocked");
 		self.trace.lock().unwrap().push("pause");
 		Ok(())
 	}
@@ -541,9 +540,8 @@ async fn terminal_delivery_drains_a_burst_without_per_run_sleep(leases: Leases) 
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		})
 		.collect();

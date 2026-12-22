@@ -282,15 +282,24 @@ pub(super) async fn children_with(
 		let before = version(tx, child.base_version_id).await?;
 		let after = version(tx, child.result_version_id.ok_or(Error::Forbidden)?).await?;
 		let incoming = files(blobs, tenant, &after).await?;
+		let earlier = files(blobs, tenant, &before).await?;
 		let conflicts = reconcile(
-			blobs,
-			tx,
+			blobs, tx, tenant, &earlier, &incoming, current, true, special,
+		)
+		.await?;
+		let refused: BTreeSet<&str> = conflicts.iter().map(|(path, _)| path.as_str()).collect();
+		let folded: BTreeMap<String, String> = incoming
+			.iter()
+			.filter(|(path, digest)| {
+				earlier.get(*path) != Some(*digest) && !refused.contains(path.as_str())
+			})
+			.map(|(path, digest)| (path.clone(), digest.to_string()))
+			.collect();
+		crate::apps::workspaces::repositories::lineage::outputs::record_folded_in(
+			&mut **tx,
 			tenant,
-			&files(blobs, tenant, &before).await?,
-			&incoming,
-			current,
-			true,
-			special,
+			child.task_id,
+			&folded,
 		)
 		.await?;
 		if !conflicts.is_empty() {
@@ -453,7 +462,24 @@ pub(super) async fn start_task(
 		return Ok(Vec::new());
 	}
 	let space = layer.scratch_space_id;
-	locks::space(&mut *tx, tenant, space).await?;
+	locks::space(&mut *tx, tenant, space)
+		.await
+		.map_err(|error| match error {
+			Error::TransactionPending => {
+				// The advisory try-lock returned false. Like NOWAIT on the Layer,
+				// retry the Stint, without parking an unsent Tool placement.
+				use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
+				Error::Framework(
+					DatabaseError::new(
+						DatabaseErrorKind::Transaction,
+						"Space capacity ledger is locked",
+					)
+					.with_code("55P03")
+					.into(),
+				)
+			}
+			other => other,
+		})?;
 	locks::layers(&mut *tx, space, task_id, true).await?;
 	let blobs = store.capabilities.blob_store().await?;
 	let mut locked = Locked::space(tx, tenant, space).await?.with_blobs(blobs);
@@ -562,7 +588,9 @@ async fn start_locked(
 				next = observed.clone();
 				next_lower = lower.clone();
 			} else {
-				layer.space_ancestor_id = Some(current.id);
+				let ancestor = SpaceAncestor::current(tx, &current).await?;
+				layer.space_ancestor_id = Some(ancestor.id);
+				layer.space_ancestor_seq = ancestor.seq;
 				layer.base_version_id = bases::version_with(
 					blobs,
 					tx,

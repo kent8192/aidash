@@ -1,5 +1,5 @@
 //! Worker-fenced progress writes on caller-owned native transactions.
-use super::{Run, RunInput};
+use super::{Run, RunInput, RunLease};
 use crate::{Error, Result};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
@@ -10,14 +10,14 @@ use reinhardt::query::{
 };
 use uuid::Uuid;
 
+/// The Run row of `id` while `worker` holds a live lease on it. A takeover
+/// rewrites `lease_owner` under the Run row lock, so the owner check is what
+/// fences a write; the clock in `run_leases` only adds expiry (#1847).
 fn worker_lease(id: Uuid, worker: Uuid) -> Condition {
 	Condition::all()
 		.add(Expr::col("id").eq(Expr::value(id)))
 		.add(Expr::col("lease_owner").eq(Expr::value(worker)))
-		.add(
-			reinhardt::query::SimpleExpr::from(Expr::col("lease_until"))
-				.gt(Expr::current_timestamp()),
-		)
+		.add(RunLease::live(Run::table_name()))
 }
 
 impl RunInput {
@@ -128,6 +128,9 @@ impl Run {
 				"worker lease lost before response effect".into(),
 			));
 		}
+		// Admission locks the inbox head, not the Run row (#1847): wait for a
+		// sender that is admitting, so the check below sees its input.
+		super::RunInbox::lock(tx, id).await?;
 		if RunInput::newer_than(tx, id, sequence).await? {
 			return Err(Error::StaleInference);
 		}
@@ -156,61 +159,19 @@ impl Run {
 		id: Uuid,
 		worker: Uuid,
 	) -> Result<Option<chrono::Duration>> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("lease_until"))
-			.expr_as(Expr::current_timestamp(), Alias::new("now"))
-			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
-			.and_where(Expr::col("lease_until").lte(Expr::current_timestamp()))
-			.build(PostgresQueryBuilder);
-		let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
-			return Ok(None);
-		};
-		let until: chrono::DateTime<chrono::Utc> =
-			row.get("lease_until").map_err(FrameworkError::from)?;
-		let now: chrono::DateTime<chrono::Utc> = row.get("now").map_err(FrameworkError::from)?;
-		Ok(Some(now - until))
+		RunLease::expired(tx, id, worker).await
 	}
 
 	/// Extends the lease for as long as it still names this worker, even after
-	/// it expired: a worker that kept running through a database outage gets its
-	/// own lease back, since nobody took the Run over (#786). A claim replaces the
-	/// owner under the row lock, so this never revives a lease another worker took.
+	/// it expired (#786). Only the lease row is written, so a renewal never
+	/// waits for, or holds up, a writer of the Run (#1847).
 	pub(crate) async fn renew(
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
 		worker: Uuid,
 		seconds: i32,
 	) -> Result<bool> {
-		Self::worker_context(tx).await?;
-		let duration = Expr::value(format!("{seconds} seconds")).cast_as("interval");
-		let (sql, values) = Query::update()
-			.table(Alias::new(Self::table_name()))
-			.value_expr(
-				Alias::new("lease_until"),
-				Expr::current_timestamp().add(duration),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
-			.and_where(
-				crate::apps::execution::repositories::node_cancellations::run_open_condition(
-					Expr::col((Alias::new("task_executions"), Alias::new("id"))).into(),
-					Expr::col((Alias::new("task_executions"), Alias::new("tenant"))).into(),
-				),
-			)
-			.and_where(
-				crate::apps::identity::repositories::nodes::live_node_condition(
-					Expr::col((Alias::new("task_executions"), Alias::new("tenant"))).into(),
-					Expr::col((Alias::new("task_executions"), Alias::new("node"))).into(),
-				),
-			)
-			.build(PostgresQueryBuilder);
-		Ok(tx
-			.execute(&sql, convert_values(values))
-			.await?
-			.rows_affected
-			== 1)
+		RunLease::renew(tx, id, worker, seconds).await
 	}
 
 	/// Durably sets the Lease Recovery count while the worker still holds the
@@ -249,12 +210,11 @@ impl Run {
 		let (sql, values) = Query::update()
 			.table(Alias::new(Self::table_name()))
 			.value_expr(Alias::new("lease_owner"), Expr::null())
-			.value_expr(Alias::new("lease_until"), Expr::null())
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
-		Ok(())
+		RunLease::release(tx, id, worker).await
 	}
 }

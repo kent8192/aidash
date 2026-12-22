@@ -1,12 +1,15 @@
 //! Origin-indexed nested technical failures, retry classification, and
-//! three-tier disclosure boundaries (ADR 0196, ADR 0238, #1736).
+//! three-tier disclosure boundaries (ADR 0196, ADR 0253, #1736).
 
+pub use crate::forbidden::ForbiddenReason;
 use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const MAX_REDACTED_CODE_LEN: usize = 64;
+/// The one public code every authority denial collapses to (ADR 0120).
+const AUTHORITY_DENIED: &str = "authority.denied";
 
 /// Failure-time retry classification. Whether a retry is allowed *now* is still
 /// computed at resume time into [`super::AuthorizedResume`].
@@ -132,21 +135,6 @@ pub enum ToolFailureCode {
 	ExecutionFailed,
 }
 
-/// Internal reason carried by `Error::Forbidden(ForbiddenReason)` without
-/// altering outward HTTP or model text (ADR 0120, #1736).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ForbiddenReason {
-	PolicyDenied,
-	ReadRecheckFailed,
-	CrossNodeGrantRevoked,
-	CapabilityUnapproved,
-	ThreadVisibilityDenied,
-	DriveAccessDenied,
-	AccountSuspended,
-	HandoffProvenanceDenied,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FoldFailureCode {
@@ -198,6 +186,31 @@ pub enum DatabaseFailureCode {
 	InvariantViolation,
 }
 
+/// A service that signs a person or a Run in, or holds what it signs in with.
+/// Its outage is not a refusal, so it is never an `Authority` failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityServiceFailureCode {
+	SignInUnavailable,
+	CredentialStoreUnavailable,
+}
+
+/// A failure Aidash itself met, with no outside service involved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicationFailureCode {
+	InvalidRequest,
+	Conflict,
+	NotFound,
+	MalformedData,
+	QueueLimit,
+	/// Settling the work the Run held kept failing.
+	SettlementFailed,
+	Internal,
+	/// The end recorded no cause. Nobody may guess a retryable one for it.
+	Unclassified,
+}
+
 /// Origin-indexed nested technical failure.
 ///
 /// Pairing an origin with another origin's code fails to compile:
@@ -227,6 +240,8 @@ pub enum BoundaryFailure {
 	Budget(BudgetFailureCode),
 	Context(ContextFailureCode),
 	Database(DatabaseFailureCode),
+	IdentityService(IdentityServiceFailureCode),
+	Application(ApplicationFailureCode),
 	UnknownProtocol {
 		boundary: ProtocolBoundary,
 		redacted_code: RedactedCode,
@@ -299,6 +314,22 @@ impl BoundaryFailure {
 				| DatabaseFailureCode::LockTimeout => RetryClass::SameGoalEligible,
 				DatabaseFailureCode::InvariantViolation => RetryClass::RequiresHuman,
 			},
+			Self::IdentityService(code) => match code {
+				IdentityServiceFailureCode::SignInUnavailable
+				| IdentityServiceFailureCode::CredentialStoreUnavailable => RetryClass::SameGoalEligible,
+			},
+			Self::Application(code) => match code {
+				ApplicationFailureCode::Conflict | ApplicationFailureCode::QueueLimit => {
+					RetryClass::SameGoalEligible
+				}
+				ApplicationFailureCode::InvalidRequest | ApplicationFailureCode::NotFound => {
+					RetryClass::RequiresGoalOrPlanChange
+				}
+				ApplicationFailureCode::MalformedData
+				| ApplicationFailureCode::SettlementFailed
+				| ApplicationFailureCode::Internal
+				| ApplicationFailureCode::Unclassified => RetryClass::RequiresHuman,
+			},
 			Self::UnknownProtocol { .. } => RetryClass::RequiresHuman,
 		}
 	}
@@ -343,7 +374,7 @@ impl BoundaryFailure {
 				"tool.invalid_receipt_authority"
 			}
 			Self::Tool(ToolFailureCode::ExecutionFailed) => "tool.execution_failed",
-			Self::Authority(_) => "authority.denied",
+			Self::Authority(_) => AUTHORITY_DENIED,
 			Self::Fold(FoldFailureCode::Conflict) => "fold.conflict",
 			Self::Fold(FoldFailureCode::VolumeUnavailable) => "fold.volume_unavailable",
 			Self::Fold(FoldFailureCode::DigestMismatch) => "fold.digest_mismatch",
@@ -381,6 +412,26 @@ impl BoundaryFailure {
 			Self::Database(DatabaseFailureCode::InvariantViolation) => {
 				"database.invariant_violation"
 			}
+			Self::IdentityService(IdentityServiceFailureCode::SignInUnavailable) => {
+				"identity.sign_in_unavailable"
+			}
+			Self::IdentityService(IdentityServiceFailureCode::CredentialStoreUnavailable) => {
+				"identity.credential_store_unavailable"
+			}
+			Self::Application(ApplicationFailureCode::InvalidRequest) => {
+				"application.invalid_request"
+			}
+			Self::Application(ApplicationFailureCode::Conflict) => "application.conflict",
+			Self::Application(ApplicationFailureCode::NotFound) => "application.not_found",
+			Self::Application(ApplicationFailureCode::MalformedData) => {
+				"application.malformed_data"
+			}
+			Self::Application(ApplicationFailureCode::QueueLimit) => "application.queue_limit",
+			Self::Application(ApplicationFailureCode::SettlementFailed) => {
+				"application.settlement_failed"
+			}
+			Self::Application(ApplicationFailureCode::Internal) => "application.internal",
+			Self::Application(ApplicationFailureCode::Unclassified) => "application.unclassified",
 			Self::UnknownProtocol {
 				boundary: ProtocolBoundary::Runner,
 				..
@@ -400,14 +451,10 @@ impl BoundaryFailure {
 		}
 	}
 
-	/// Build the three-tier disclosure projection for a specific audience.
-	pub fn disclose_external_or_model(&self) -> FailureDisclosure {
-		FailureDisclosure {
+	/// All that another Node, a list view or a model may learn of this failure.
+	pub fn disclose_external_or_model(&self) -> PublicFailure {
+		PublicFailure {
 			public_code: self.public_code().to_owned(),
-			retry_class: self.retry_class(),
-			same_node_failure: None,
-			scoped_detail: None,
-			subject_thread_id: None,
 		}
 	}
 
@@ -439,16 +486,157 @@ impl BoundaryFailure {
 	}
 }
 
-/// Three-tier disclosure view of a [`BoundaryFailure`].
+/// The outermost disclosure tier: the fixed public code and nothing else, not
+/// even how the failure may be retried.
+///
+/// ```compile_fail
+/// use aidash_domain::settlement::PublicFailure;
+/// let _ = PublicFailure { public_code: "authority.denied".into() };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "PublicFailureWire")]
+pub struct PublicFailure {
+	public_code: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct PublicFailureWire {
+	public_code: String,
+}
+
+impl TryFrom<PublicFailureWire> for PublicFailure {
+	type Error = Error;
+
+	fn try_from(wire: PublicFailureWire) -> Result<Self> {
+		if !is_public_code(&wire.public_code) {
+			return Err(Error::Invalid(
+				"Failure disclosure requires a fixed public code".into(),
+			));
+		}
+		Ok(Self {
+			public_code: wire.public_code,
+		})
+	}
+}
+
+impl PublicFailure {
+	pub fn public_code(&self) -> &str {
+		&self.public_code
+	}
+}
+
+/// What an authorized requester or the Conductor on the same Node may learn of a
+/// [`BoundaryFailure`]. Everyone else gets a [`PublicFailure`].
+///
+/// Only [`BoundaryFailure::disclose_same_node_authorized`] builds one, and
+/// deserialization checks the same rules, so a view can neither carry detail it
+/// must hide nor name a code or a retry class its failure does not have:
+///
+/// ```compile_fail
+/// use aidash_domain::settlement::FailureDisclosure;
+/// let _ = FailureDisclosure { public_code: "authority.denied".into(), ..todo!() };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "FailureDisclosureWire")]
 pub struct FailureDisclosure {
-	pub public_code: String,
-	pub retry_class: RetryClass,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub same_node_failure: Option<BoundaryFailure>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub scoped_detail: Option<String>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub subject_thread_id: Option<Uuid>,
+	public_code: String,
+	retry_class: RetryClass,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	same_node_failure: Option<BoundaryFailure>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	scoped_detail: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	subject_thread_id: Option<Uuid>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FailureDisclosureWire {
+	public_code: String,
+	retry_class: RetryClass,
+	#[serde(default)]
+	same_node_failure: Option<BoundaryFailure>,
+	#[serde(default)]
+	scoped_detail: Option<String>,
+	#[serde(default)]
+	subject_thread_id: Option<Uuid>,
+}
+
+impl TryFrom<FailureDisclosureWire> for FailureDisclosure {
+	type Error = Error;
+
+	fn try_from(wire: FailureDisclosureWire) -> Result<Self> {
+		match &wire.same_node_failure {
+			Some(failure) => {
+				if wire.public_code != failure.public_code()
+					|| wire.retry_class != failure.retry_class()
+				{
+					return Err(Error::Invalid(
+						"Failure disclosure does not match the failure it names".into(),
+					));
+				}
+			}
+			// Only a denial hides which failure it was, so the code and the class
+			// of a view that names none are fixed as well.
+			None => {
+				if wire.public_code != AUTHORITY_DENIED
+					|| wire.retry_class != RetryClass::RequiresHuman
+				{
+					return Err(Error::Invalid(
+						"Failure disclosure must name the failure it describes".into(),
+					));
+				}
+				if wire.scoped_detail.is_some() {
+					return Err(Error::Invalid(
+						"Failure disclosure carries detail its tier hides".into(),
+					));
+				}
+			}
+		}
+		Ok(Self {
+			public_code: wire.public_code,
+			retry_class: wire.retry_class,
+			same_node_failure: wire.same_node_failure,
+			scoped_detail: wire.scoped_detail,
+			subject_thread_id: wire.subject_thread_id,
+		})
+	}
+}
+
+/// Whether `code` has the fixed `origin.code` shape. A newer peer may send a
+/// code this build does not list, but never prose.
+fn is_public_code(code: &str) -> bool {
+	let part = |part: &str| {
+		!part.is_empty()
+			&& part
+				.bytes()
+				.all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+	};
+	code.len() <= MAX_REDACTED_CODE_LEN
+		&& code
+			.split_once('.')
+			.is_some_and(|(origin, name)| part(origin) && part(name))
+}
+
+impl FailureDisclosure {
+	pub fn public_code(&self) -> &str {
+		&self.public_code
+	}
+
+	pub fn retry_class(&self) -> RetryClass {
+		self.retry_class
+	}
+
+	pub fn same_node_failure(&self) -> Option<&BoundaryFailure> {
+		self.same_node_failure.as_ref()
+	}
+
+	pub fn scoped_detail(&self) -> Option<&str> {
+		self.scoped_detail.as_deref()
+	}
+
+	pub fn subject_thread_id(&self) -> Option<Uuid> {
+		self.subject_thread_id
+	}
 }

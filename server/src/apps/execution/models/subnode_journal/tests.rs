@@ -395,6 +395,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 		};
 		let ask = |thread: &str| {
 			Change::Routed(Route::Asked {
+				request_id: None,
 				from: "lead".into(),
 				thread: thread.into(),
 				to: "worker".into(),
@@ -772,6 +773,7 @@ async fn stopping_a_queue_increments_revisions_of_active_item_tasks(
 					item: "p1".into(),
 					task: item.id,
 					budget_refused: false,
+					thread: None,
 				},
 			),
 			("stop", stop.clone()),
@@ -837,6 +839,7 @@ async fn conductor_replays_mixed_journal_read_only_and_fences_legacy_writes(
 	let batch = Change::Taken {
 		queue: "items".into(),
 		budget_refused: false,
+		thread: None,
 		tasks: BTreeMap::from([("p1".into(), first), ("p2".into(), second)]),
 	};
 	for (key, change) in [
@@ -1082,6 +1085,7 @@ async fn failed_item_notification_is_recoverable_without_readmitting_the_task(
 				item: "p1".into(),
 				task,
 				budget_refused: false,
+				thread: None,
 			},
 		),
 		(
