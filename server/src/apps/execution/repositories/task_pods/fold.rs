@@ -750,10 +750,17 @@ async fn selected(tx: &mut Transaction, layer: &TaskLayer) -> Result<Option<Laye
 	inherit::choose(tx, None, layer).await
 }
 
+/// Whether a sandbox is known to have mounted the volume `layer` has. A volume
+/// that is only asked for has no claim yet, and nothing was written to it.
+fn mounted(layer: &TaskLayer) -> bool {
+	layer.has_volume && layer.claim_uid.is_some()
+}
+
 /// Whether a volume without a saved copy can still give one. A Layer that lost
-/// an earlier volume and started afresh has a new one to copy.
+/// an earlier volume and started afresh has a new one to copy once a sandbox
+/// mounted it.
 fn awaits_copy(layer: &TaskLayer) -> bool {
-	layer.has_volume && layer.claim_uid.is_some() && !layer.discarded
+	mounted(layer) && !layer.discarded
 }
 
 /// Why what `layer` wrote will never be folded, when it has no saved copy.
@@ -762,7 +769,7 @@ fn awaits_copy(layer: &TaskLayer) -> bool {
 fn forfeited(layer: &TaskLayer) -> Option<&'static str> {
 	if layer.discarded {
 		Some("its Task Layer was discarded before it could be saved")
-	} else if layer.lost && !layer.has_volume {
+	} else if layer.lost && !mounted(layer) {
 		Some("its Task Layer's volume vanished before it could be saved")
 	} else {
 		None
@@ -933,7 +940,7 @@ pub(crate) async fn complete(
 		|| copying
 		|| !waiting.is_empty()
 		|| !unfolded.is_empty()
-		|| (!layer.has_volume && layer.patch_version_id.is_some())
+		|| (!mounted(&layer) && layer.patch_version_id.is_some())
 		|| (saved.is_none() && forfeited(&layer).is_some());
 	if layer.fold_pending != pending {
 		layer.fold_pending = pending;
@@ -1367,7 +1374,7 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 			wake_checkpoint_work();
 			return Ok(Step::Settled);
 		}
-		None => match layer.patch_version_id.filter(|_| !layer.has_volume) {
+		None => match layer.patch_version_id.filter(|_| !mounted(layer)) {
 			Some(id) => Source::Patch(stint::version(tx, id).await?),
 			None if waiting.is_empty() => {
 				if let Some(why) = forfeited {

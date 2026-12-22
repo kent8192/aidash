@@ -404,7 +404,9 @@ Enforce structural invariants with PostgreSQL constraints:
     published, conflict (named paths were left out), refused (none of the Task's
     own changes were taken) or participant failed (a completed child could not
     hand over all its files). A Layer without a saved copy that was discarded,
-    or whose volume vanished, is refused with that reason; only a Layer nothing
+    or whose volume vanished, is refused with that reason, also when a new
+    volume was asked for since but no sandbox mounted it. A patch laid for a
+    volume no sandbox mounted is folded over the base. Only a Layer nothing
     was lost from publishes nothing and counts as published. The result goes to
     the one message the Task's current completion names, so a reopened Task's
     earlier completions keep theirs. A Work Queue item is released from that result, never from the words

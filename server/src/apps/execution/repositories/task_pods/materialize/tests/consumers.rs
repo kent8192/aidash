@@ -1195,6 +1195,76 @@ async fn a_layer_that_started_afresh_after_a_loss_is_folded(#[future] database: 
 	assert_eq!(folded(&rig, task, id).await, None);
 }
 
+/// A Layer that lost its volume and was placed again has asked for a new one.
+/// Until a sandbox mounts it there is nothing to copy, so completing then
+/// reports the loss, to its parent too.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_loss_is_told_when_the_new_volume_was_never_mounted(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let parent = rig.task().await;
+	let child = rig.child(parent).await;
+	let (layer, _) = rig.place(child).await;
+	sqlx::query("UPDATE execution_task_layers SET lost = true WHERE id = $1")
+		.bind(layer)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let placed = rig.rows(layer).await.layer;
+	assert!(placed.lost && placed.has_volume && placed.claim_uid.is_none());
+
+	let (child_message, _) = complete(&rig.store, &rig, child).await;
+	let (parent_message, _) = complete(&rig.store, &rig, parent).await;
+	// The child's Fold ends first; its parent's waited for it.
+	events::folds(&rig.store).await.unwrap();
+	events::folds(&rig.store).await.unwrap();
+
+	assert!(!rig.rows(layer).await.layer.fold_pending);
+	let result = folded(&rig, child, child_message).await;
+	assert!(
+		matches!(&result, Some(FoldResult::Refused(reason)) if reason.contains("volume vanished")),
+		"{result:?}"
+	);
+	let result = folded(&rig, parent, parent_message).await;
+	assert!(
+		matches!(
+			&result,
+			Some(FoldResult::ParticipantFailed(reason))
+				if reason.contains(&child.to_string()) && reason.contains("volume vanished")
+		),
+		"{result:?}"
+	);
+	assert_eq!(current_files(&rig).await, seeded(&rig));
+}
+
+/// A child's result that a Stint laid as a patch for a volume no sandbox has
+/// mounted yet is folded with the Task: it is written nowhere else.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_patch_for_a_volume_never_mounted_is_folded(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let task = rig.task().await;
+	let (layer, _) = rig.place(task).await;
+	let path = format!("{}/child.txt", home(&rig));
+	finished_child(&rig, task, &path, b"child").await;
+	assert_eq!(start_stint(&rig.store, task).await, Vec::<String>::new());
+	let patched = rig.rows(layer).await.layer;
+	assert!(patched.has_volume && patched.claim_uid.is_none());
+	assert!(patched.patch_version_id.is_some());
+
+	let (id, _) = complete(&rig.store, &rig, task).await;
+	events::folds(&rig.store).await.unwrap();
+
+	assert_eq!(folded(&rig, task, id).await, Some(FoldResult::Published));
+	let mut expected = seeded(&rig);
+	expected.insert(path, sha(b"child"));
+	assert_eq!(current_files(&rig).await, expected);
+}
+
 /// A full batch of Folds whose trees are pending or paused does not keep
 /// maintenance from the one that can be folded.
 #[rstest::rstest]
