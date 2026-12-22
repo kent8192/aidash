@@ -124,6 +124,7 @@ fn sample_claimed(until: chrono::DateTime<chrono::Utc>) -> Claimed {
 		media_type: "text/plain".into(),
 		waits: 1,
 		claimed_until: until,
+		renewals: Vec::new(),
 	}
 }
 
@@ -240,36 +241,6 @@ async fn transient_db_contention_retries_settlement_without_consuming_waits() {
 	assert_eq!(store_attempts.load(Ordering::SeqCst), 1);
 	assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
 
-	// A deferred result is saved again under the same claim instead of leaving
-	// the claim to lapse, which would count as a failed extraction.
-	let deferred = || StorageOutcome::DeferredRetainLease {
-		error: db_error("55P03", DatabaseErrorKind::Timeout, "row busy"),
-		outcome: CommitOutcome::ConfirmedRollback,
-		reason: RetentionReason::ResponseObtainedReceiptPending,
-	};
-	let mut saves = 0;
-	let outcome = store_until_expiry(chrono::Utc::now() + chrono::Duration::minutes(5), || {
-		saves += 1;
-		let outcome = if saves == 1 {
-			deferred()
-		} else {
-			StorageOutcome::Stored
-		};
-		async move { Ok(outcome) }
-	})
-	.await
-	.unwrap();
-	assert!(matches!(outcome, StorageOutcome::Stored));
-	assert_eq!(saves, 2);
-	// A claim about to end is not held on to.
-	let outcome = store_until_expiry(chrono::Utc::now(), || async { Ok(deferred()) })
-		.await
-		.unwrap();
-	assert!(matches!(
-		outcome,
-		StorageOutcome::DeferredRetainLease { .. }
-	));
-
 	// Genuine non-transient storage failure still records `storage_unavailable`.
 	let store_attempts = AtomicU32::new(0);
 	let fallback_calls = AtomicU32::new(0);
@@ -317,62 +288,53 @@ async fn renewal_retries_transient_contention_and_preserves_claim_token() {
 
 	// Transient 55P03 during renewal retries and returns the committed token.
 	let attempts = AtomicU32::new(0);
-	let action = renew_claim_with(
-		"refdoc_extract_renew",
-		fast_policy(),
-		initial_until,
-		now,
-		|_deadline| {
-			let attempt = attempts.fetch_add(1, Ordering::SeqCst);
-			async move {
-				if attempt == 0 {
-					Err(db_error(
-						"55P03",
-						DatabaseErrorKind::Timeout,
-						"lock timeout",
-					))
-				} else {
-					Ok(Some(renewed_until))
-				}
+	let action = renew_claim_with("refdoc_extract_renew", fast_policy(), |_deadline| {
+		let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+		async move {
+			if attempt == 0 {
+				Err(db_error(
+					"55P03",
+					DatabaseErrorKind::Timeout,
+					"lock timeout",
+				))
+			} else {
+				Ok(Some(renewed_until))
 			}
-		},
-	)
+		}
+	})
 	.await;
 	assert!(matches!(action, RenewAction::Continue(Some(until)) if until == renewed_until));
 	assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
-	// Exhausted contention while the lease is still valid keeps running with
-	// the existing token rather than abandoning the in-flight extraction.
-	let action = renew_claim_with(
-		"refdoc_extract_renew",
-		fast_policy(),
-		initial_until,
-		now,
-		|_deadline| async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) },
-	)
-	.await;
-	assert!(matches!(action, RenewAction::Continue(None)));
+	// Neither exhausted contention nor a lost reply abandons the extraction that
+	// is running, also past the end of its lease.
+	for error in [
+		("55P03", DatabaseErrorKind::Timeout),
+		("08007", DatabaseErrorKind::Connection),
+	] {
+		let action = renew_claim_with(
+			"refdoc_extract_renew",
+			fast_policy(),
+			|_deadline| async move { Err(db_error(error.0, error.1, "not confirmed")) },
+		)
+		.await;
+		assert!(matches!(action, RenewAction::Continue(None)), "{action:?}");
+	}
 
-	// Exhausted contention after lease expiry stops instead of extending an
-	// expired claim token.
-	let action = renew_claim_with(
-		"refdoc_extract_renew",
-		fast_policy(),
-		initial_until,
-		initial_until,
-		|_deadline| async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) },
-	)
-	.await;
-	assert!(matches!(action, RenewAction::StopError(error) if error.has_database_code("55P03")));
+	// Every end that was asked for may be the row's claim until one is confirmed.
+	let lease = chrono::Duration::seconds(600);
+	let mut claimed = sample_claimed(now);
+	let first = claimed.ask(lease);
+	let second = claimed.ask(lease);
+	assert!(second > first && first > now);
+	assert_eq!(claimed.renewals, [first, second]);
+	claimed.renewed(second);
+	assert_eq!((claimed.claimed_until, claimed.renewals), (second, vec![]));
 
 	// A missing/stolen claim token stops the worker immediately.
-	let action = renew_claim_with(
-		"refdoc_extract_renew",
-		fast_policy(),
-		initial_until,
-		now,
-		|_deadline| async { Ok(None) },
-	)
+	let action = renew_claim_with("refdoc_extract_renew", fast_policy(), |_deadline| async {
+		Ok(None)
+	})
 	.await;
 	assert!(matches!(action, RenewAction::StopClaimLost));
 }

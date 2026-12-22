@@ -371,12 +371,33 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 			.await
 			.unwrap()
 	);
-	// The other is read without a Runner, as text.
+	// The other is read without a Runner, as text. Its row is busy when the text
+	// is to be saved, and another worker counts the claim as lapsed meanwhile:
+	// the text is still saved, once, and no wait is left behind (#2016).
+	let mut extractions = 0;
 	assert!(
-		work_once(&f.store, async |claimed| extract(&f.store, claimed).await)
-			.await
-			.unwrap()
+		work_once(&f.store, async |claimed| {
+			extractions += 1;
+			let attempt = extract(&f.store, claimed).await;
+			let mut holder = f.store.pool.fixture_driver().begin().await.unwrap();
+			let lapsed = sqlx::query("UPDATE agent_knowledge_extractions SET reason = 'worker_lost', claimed_until = NULL, waits = waits + 1, retry_at = now() + interval '60 seconds' WHERE state = 'extracting'")
+				.execute(&mut *holder)
+				.await
+				.unwrap();
+			assert_eq!(lapsed.rows_affected(), 1);
+			tokio::spawn(async move {
+				tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+				holder.commit().await.unwrap();
+			});
+			attempt
+		})
+		.await
+		.unwrap()
 	);
+	assert_eq!(extractions, 1);
+	for (_, count, delay) in waits().await {
+		assert_eq!((count, delay), (0, None));
+	}
 	assert!(
 		!work_once(&f.store, async |_| -> Attempt {
 			unreachable!("nothing waits")

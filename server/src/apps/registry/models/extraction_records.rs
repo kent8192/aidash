@@ -214,6 +214,28 @@ pub struct Claimed {
 	/// How many times in a row it waited before this attempt.
 	pub(crate) waits: u32,
 	pub(crate) claimed_until: chrono::DateTime<chrono::Utc>,
+	/// Ends asked for by renewals that were not confirmed. A lost COMMIT reply
+	/// may have made any of them the row's current claim.
+	pub(crate) renewals: Vec<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Claimed {
+	/// Note the end the next renewal asks for, before it is sent.
+	pub(crate) fn ask(&mut self, lease: chrono::Duration) -> chrono::DateTime<chrono::Utc> {
+		let last = self
+			.renewals
+			.iter()
+			.fold(self.claimed_until, |last, until| last.max(*until));
+		let until = (pg_now() + lease).max(last + chrono::Duration::microseconds(1));
+		self.renewals.push(until);
+		until
+	}
+
+	/// The renewal to `until` is known to be committed.
+	pub(crate) fn renewed(&mut self, until: chrono::DateTime<chrono::Utc>) {
+		self.claimed_until = until;
+		self.renewals.clear();
+	}
 }
 
 /// Normalize wall-clock timestamps to PostgreSQL `timestamptz` microsecond
@@ -271,9 +293,28 @@ fn lock_query(claimed: &Claimed, only_held: bool) -> SelectStatement {
 	if only_held {
 		query
 			.and_where(Expr::col("state").eq(ExtractionState::Extracting.as_str()))
-			.and_where(Expr::col("claimed_until").eq(Expr::value(claimed.claimed_until)));
+			.and_where(ours(claimed));
 	}
 	query
+}
+
+/// The row still waits for this worker's result: it holds the claim, or its
+/// claim lapsed and nobody has taken the extraction again. The original of a
+/// version never changes, so the result is as good as a repeated extraction's.
+fn ours(claimed: &Claimed) -> SimpleExpr {
+	let held = claimed
+		.renewals
+		.iter()
+		.chain([&claimed.claimed_until])
+		.fold(Expr::col("claimed_until").is_null(), |held, until| {
+			held.or(Expr::col("claimed_until").eq(Expr::value(*until)))
+		});
+	held.and(Expr::col("original_sha256").eq(claimed.original.digest.as_str()))
+}
+
+/// The row holds exactly this claim.
+fn exactly(claimed: &Claimed) -> SimpleExpr {
+	Expr::col("claimed_until").eq(Expr::value(claimed.claimed_until))
 }
 
 async fn lock_row(
@@ -396,6 +437,7 @@ pub(crate) async fn claim_with_deadline(
 			.and_then(|waits| u32::try_from(waits).ok())
 			.ok_or_else(invalid)?,
 		claimed_until: now + lease,
+		renewals: Vec::new(),
 	};
 	if lapsed {
 		lapse(tx, &claimed, now).await?;
@@ -452,11 +494,11 @@ async fn lapse(
 }
 
 /// Restrict `update` to the claimed row while it is still `extracting`, and,
-/// with `claim`, still held by that claim.
+/// with `claim`, still in that state ([`ours`] or [`exactly`]).
 fn held(
 	update: &mut reinhardt::query::UpdateStatement,
 	claimed: &Claimed,
-	claim: Option<chrono::DateTime<chrono::Utc>>,
+	claim: Option<SimpleExpr>,
 ) {
 	update
 		.and_where(Expr::col("tenant").eq(Expr::value(&claimed.tenant)))
@@ -464,19 +506,19 @@ fn held(
 		.and_where(Expr::col("agent_version").eq(Expr::value(&claimed.agent_version)))
 		.and_where(Expr::col("document_index").eq(Expr::value(claimed.document_index)))
 		.and_where(Expr::col("state").eq(ExtractionState::Extracting.as_str()));
-	if let Some(until) = claim {
-		update.and_where(Expr::col("claimed_until").eq(Expr::value(until)));
+	if let Some(claim) = claim {
+		update.and_where(claim);
 	}
 }
 
-/// Extend the claim while the Runner works, bounding lock wait to `deadline`.
-/// Returns `Some(new_until)` only after the update matched `claimed`'s exact
-/// lease token; callers must update `claimed.claimed_until` only after commit.
+/// Extend the claim to `until`, which [`Claimed::ask`] noted, bounding lock wait
+/// to `deadline`. Returns it only if the row was still this worker's; callers
+/// must confirm it with [`Claimed::renewed`] only after commit.
 pub(crate) async fn renew_with_deadline(
 	tx: &mut dyn TransactionExecutor,
 	deadline: &SettlementDeadline,
 	claimed: &Claimed,
-	lease: chrono::Duration,
+	until: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
 	if lock_row(tx, deadline, "refdoc_extract_renew", claimed, true)
 		.await?
@@ -484,15 +526,11 @@ pub(crate) async fn renew_with_deadline(
 	{
 		return Ok(None);
 	}
-	let mut until = pg_now() + lease;
-	if until <= claimed.claimed_until {
-		until = claimed.claimed_until + chrono::Duration::microseconds(1);
-	}
 	let mut update = Query::update();
 	update
 		.table(table())
 		.value(Alias::new("claimed_until"), Expr::value(until));
-	held(&mut update, claimed, Some(claimed.claimed_until));
+	held(&mut update, claimed, Some(ours(claimed)));
 	let (sql, values) = update.build(PostgresQueryBuilder);
 	let renewed = tx
 		.execute(&sql, convert_values(values))
@@ -542,7 +580,7 @@ pub(crate) async fn ready_with_deadline(
 			Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
 		)
 		.value(Alias::new("updated_at"), Expr::value(pg_now()));
-	held(&mut update, claimed, Some(claimed.claimed_until));
+	held(&mut update, claimed, Some(ours(claimed)));
 	let (sql, values) = update.build(PostgresQueryBuilder);
 	if tx
 		.execute(&sql, convert_values(values))
@@ -620,10 +658,15 @@ pub(crate) async fn unfinished_with_deadline(
 			);
 	} else {
 		update
+			// A claim that lapsed before this was saved counted a wait.
+			.value(
+				Alias::new("waits"),
+				Expr::value(i32::try_from(claimed.waits).unwrap_or(i32::MAX)),
+			)
 			.value(Alias::new("state"), ExtractionState::Failed.as_str())
 			.value(Alias::new("retry_at"), Expr::value(none));
 	}
-	held(&mut update, claimed, Some(claimed.claimed_until));
+	held(&mut update, claimed, Some(ours(claimed)));
 	let (sql, values) = update.build(PostgresQueryBuilder);
 	Ok(tx
 		.execute(&sql, convert_values(values))
@@ -658,7 +701,7 @@ pub(crate) async fn revoke_never_dispatched(
 		.table(table())
 		.value(Alias::new("claimed_until"), Expr::value(none))
 		.value(Alias::new("updated_at"), Expr::value(pg_now()));
-	held(&mut update, claimed, Some(claimed.claimed_until));
+	held(&mut update, claimed, Some(exactly(claimed)));
 	let (sql, values) = update.build(PostgresQueryBuilder);
 	if tx
 		.execute(&sql, convert_values(values))
@@ -708,7 +751,7 @@ pub(crate) async fn release_fenced(
 		.table(table())
 		.value(Alias::new("claimed_until"), Expr::value(none))
 		.value(Alias::new("updated_at"), Expr::value(pg_now()));
-	held(&mut update, claimed, Some(claimed.claimed_until));
+	held(&mut update, claimed, Some(exactly(claimed)));
 	let (sql, values) = update.build(PostgresQueryBuilder);
 	if tx
 		.execute(&sql, convert_values(values))
