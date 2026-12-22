@@ -14,10 +14,10 @@
 use super::*;
 use aidash_domain::{
 	external_agent::{
-		AcpProfileKey, ExternalAgentAuthMode, ExternalAgentAuthorizationBasis, ExternalAgentSignal,
-		Harness, OperationReplayability, ProfileHoldKind, ProfileHoldResolution,
-		RECONCILIATION_CHOICES, ReplayEvaluationInput, ReplayableFailureKind,
-		evaluate_replayability,
+		AcpProfileKey, DispatchProof, ExternalAgentAuthMode, ExternalAgentAuthorizationBasis,
+		ExternalAgentSignal, Harness, OperationReplayability, ProfileHoldKind,
+		ProfileHoldResolution, RECONCILIATION_CHOICES, ReplayEvaluationInput,
+		ReplayableFailureKind, evaluate_replayability,
 	},
 	topology::work_queue::{ProfileHoldRecord, QueueItemStatus, WorkQueueState},
 };
@@ -499,7 +499,7 @@ async fn work_queue_external_agent_sign_in_and_outage_multi_hold_summary_and_rec
 	assert_eq!(
 		evaluate_replayability(ReplayEvaluationInput {
 			failure: ReplayableFailureKind::UnknownDisconnect,
-			prompt_queued: true,
+			dispatch: DispatchProof::Queued,
 			idempotency_guaranteed: false,
 			side_effects_structurally_impossible: false,
 			history_complete: true,
@@ -514,6 +514,7 @@ async fn work_queue_external_agent_sign_in_and_outage_multi_hold_summary_and_rec
 			profile,
 			retry_after: Some(chrono::Utc::now() + chrono::Duration::seconds(30)),
 			reason: "429".into(),
+			dispatch: DispatchProof::ProvenUnqueued,
 		},
 		ExternalAgentSignal::RateLimited { .. }
 	));

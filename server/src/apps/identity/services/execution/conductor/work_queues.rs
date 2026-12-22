@@ -50,7 +50,7 @@ use aidash_domain::{
 	deliverable::Completion,
 	external_agent::{
 		AcpProfileKey as ExternalAcpProfileKey, ExternalAgentSignal, ProfileHoldResolution,
-		SecretOwnerScope,
+		SecretOwnerScope, SignalRecovery,
 	},
 	goal::{TaskOutcome, Verdict},
 	nodes::NodeAddress,
@@ -60,7 +60,7 @@ use aidash_domain::{
 	scratch::fold::FoldScope,
 	subnodes::Allowance,
 	topology::{
-		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology,
+		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology, ValidationMode,
 		team::{
 			LoopChoice, Notice, QueuedSlot, can_enqueue, check_queue_replacement, enqueue_entries,
 			note_recipients, queued_slots, source_entries,
@@ -228,9 +228,11 @@ pub(crate) enum ItemOutcome {
 		resets_at: Option<DateTime<Utc>>,
 		reason: String,
 	},
-	AcpUnknownDisconnect {
+	/// The prompt may have had effects, so a person decides how to continue.
+	AcpNeedsReconciliation {
 		profile: ExternalAcpProfileKey,
-		exchange_id: Uuid,
+		/// Known only when the harness itself was lost.
+		exchange_id: Option<Uuid>,
 		session_id: Option<String>,
 		detail: String,
 	},
@@ -271,7 +273,7 @@ impl From<ItemOutcome> for JournalOutcome {
 				reset_at: resets_at.map(|at| at.to_rfc3339()),
 				reason,
 			},
-			ItemOutcome::AcpUnknownDisconnect { detail, .. } => JournalOutcome::Reconcile(detail),
+			ItemOutcome::AcpNeedsReconciliation { detail, .. } => JournalOutcome::Reconcile(detail),
 		}
 	}
 }
@@ -1421,7 +1423,7 @@ pub(crate) async fn enqueue(
 		.ok_or(Error::Forbidden)?;
 	for spec in &specs {
 		queue
-			.validate_item_evidence(&state.document, spec)
+			.validate_item_evidence(&state.document, spec, ValidationMode::Admission)
 			.map_err(Error::Invalid)?;
 	}
 	let entries = enqueue_entries(&state.document, caller, queue_name);
@@ -1613,7 +1615,7 @@ pub(crate) async fn handoff_sources(
 			.ok_or(Error::Forbidden)?;
 		for spec in &mut specs {
 			queue
-				.validate_item_evidence(&state.document, spec)
+				.validate_item_evidence(&state.document, spec, ValidationMode::Admission)
 				.map_err(Error::Invalid)?;
 			spec.instruction = format!("{}\n\nContext: {}", spec.instruction, handoff_instruction);
 		}
@@ -2179,7 +2181,11 @@ async fn cancel_items_failing_evidence(
 			return Ok(());
 		}
 		let rec = &proposed.items[&item_id];
-		let Err(error) = balancing.validate_item_evidence(&state.document, &rec.spec) else {
+		// The queue already accepted this item. Admission-only rules added since
+		// then must not cancel it.
+		let Err(error) =
+			balancing.validate_item_evidence(&state.document, &rec.spec, ValidationMode::Replay)
+		else {
 			return Ok(());
 		};
 		let entries = if rec.entries.is_empty() {
@@ -5374,13 +5380,45 @@ async fn resolve_manifest_path(
 		.collect())
 }
 
+fn reconciliation_outcome(signal: &ExternalAgentSignal) -> ItemOutcome {
+	let (exchange_id, session_id, detail) = match signal {
+		ExternalAgentSignal::UnknownDisconnect {
+			exchange_id,
+			session_id,
+			detail,
+			..
+		} => (Some(*exchange_id), session_id.clone(), detail.clone()),
+		ExternalAgentSignal::SignInRequired { .. } => (
+			None,
+			None,
+			"External Agent requires sign-in, but its prompt may already have run.".into(),
+		),
+		ExternalAgentSignal::ApiKeyRequired { reason, .. }
+		| ExternalAgentSignal::ApiKeyRejected { reason, .. }
+		| ExternalAgentSignal::AllowanceExhausted { reason, .. }
+		| ExternalAgentSignal::RateLimited { reason, .. } => (
+			None,
+			None,
+			format!("The External Agent's prompt may already have run: {reason}"),
+		),
+	};
+	ItemOutcome::AcpNeedsReconciliation {
+		profile: signal.profile().clone(),
+		exchange_id,
+		session_id,
+		detail,
+	}
+}
+
 /// How a child Task ended, from what the completion recorded: the typed
 /// [`ExternalAgentSignal`], the Goal judge's verdict, the Agent's declared
 /// outcome, and the Harness failure, never the completion's prose or string
 /// failure tokens (ADR 0252).
 ///
 /// - A completion carrying an `external_agent_signal` maps exhaustively to a
-///   typed profile-hold, rejection, rate-limit, or disconnect outcome.
+///   typed profile-hold, rejection, rate-limit, or disconnect outcome. One whose
+///   prompt may have been sent always needs reconciliation, because releasing a
+///   hold and retrying both run the prompt again (ADR 0252 §4).
 /// - A completion that did not fail carries a terminal Goal verdict `met` (the
 ///   completion path refuses it otherwise): confirmed success.
 /// - A Goal verdict `impossible` or an Agent `could_not` is a logical failure.
@@ -5389,10 +5427,14 @@ async fn resolve_manifest_path(
 ///   `MAX_ITEM_ATTEMPTS`.
 fn classify_outcome(completion: &Completion) -> ItemOutcome {
 	if let Some(signal) = completion.external_agent_signal.as_ref() {
+		if signal.recovery() == SignalRecovery::Reconcile {
+			return reconciliation_outcome(signal);
+		}
 		return match signal {
 			ExternalAgentSignal::SignInRequired {
 				profile,
 				credential_generation,
+				..
 			} => ItemOutcome::AcpSignInRequired {
 				profile: profile.clone(),
 				credential_generation: *credential_generation,
@@ -5401,6 +5443,7 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 				profile,
 				secret_name,
 				reason,
+				..
 			} => ItemOutcome::AcpApiKeyRequired {
 				profile: profile.clone(),
 				secret_name: secret_name.clone(),
@@ -5426,6 +5469,7 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 				profile,
 				resets_at,
 				reason,
+				..
 			} => ItemOutcome::AcpAllowanceExhausted {
 				profile: profile.clone(),
 				resets_at: *resets_at,
@@ -5441,17 +5485,11 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 					None => format!("External Agent rate limited: {reason}"),
 				},
 			},
-			ExternalAgentSignal::UnknownDisconnect {
-				profile,
-				exchange_id,
-				session_id,
-				detail,
-			} => ItemOutcome::AcpUnknownDisconnect {
-				profile: profile.clone(),
-				exchange_id: *exchange_id,
-				session_id: session_id.clone(),
-				detail: detail.clone(),
-			},
+			ExternalAgentSignal::UnknownDisconnect { detail, .. } => {
+				ItemOutcome::TransientFailure {
+					error: format!("External Agent disconnected before the prompt: {detail}"),
+				}
+			}
 		};
 	}
 	let text = completion.text.as_str();
@@ -6132,20 +6170,20 @@ async fn settle_in_tx_inner(
 							.await?;
 						}
 					}
-					acp @ ItemOutcome::AcpUnknownDisconnect { .. } => {
+					acp @ ItemOutcome::AcpNeedsReconciliation { .. } => {
 						let reason = match &acp {
-							ItemOutcome::AcpUnknownDisconnect {
+							ItemOutcome::AcpNeedsReconciliation {
 								profile,
 								exchange_id,
 								session_id,
 								detail,
 							} => {
 								tracing::warn!(
-									%exchange_id,
+									?exchange_id,
 									?session_id,
 									harness = profile.harness.as_str(),
 									requester = %profile.requester_subject,
-									"External Agent disconnected with uncertain outcome; awaiting reconciliation"
+									"External Agent failed with uncertain outcome; awaiting reconciliation"
 								);
 								detail.clone()
 							}
@@ -6925,7 +6963,7 @@ async fn settle_in_tx_inner(
 			ItemOutcome::AcpAllowanceExhausted { reason, .. } => {
 				fail_msg = Some(reason.clone());
 			}
-			ItemOutcome::AcpUnknownDisconnect { detail, .. } => {
+			ItemOutcome::AcpNeedsReconciliation { detail, .. } => {
 				fail_msg = Some(detail.clone());
 			}
 		}
@@ -8242,8 +8280,10 @@ async fn drain_card_profile_wakes(
 					"profile-hold-resolved:{}:{hold_generation}:{}",
 					wait.hold_id, wait.id
 				);
+				// A decline ends the item's live work, so its effects must run here.
 				let (event, _) = state
-					.append(
+					.append_in(
+						&f.store,
 						&mut **access.tx,
 						JournalChange::ProfileHoldResolved {
 							queue: queue_name.clone(),
@@ -9260,9 +9300,9 @@ mod tests {
 
 		let recon = q.on_item_settled(
 			"c2",
-			ItemOutcome::AcpUnknownDisconnect {
+			ItemOutcome::AcpNeedsReconciliation {
 				profile,
-				exchange_id: Uuid::from_u128(10),
+				exchange_id: Some(Uuid::from_u128(10)),
 				session_id: Some("sess-1".into()),
 				detail: "ACP pod lost mid-turn".into(),
 			},
@@ -9357,10 +9397,13 @@ mod tests {
 			aidash_domain::external_agent::Harness::ClaudeCode,
 		)
 		.unwrap();
+		use aidash_domain::external_agent::DispatchProof;
+		let dispatch = DispatchProof::ProvenUnqueued;
 		let mut sign_in = completion("");
 		sign_in.external_agent_signal = Some(ExternalAgentSignal::SignInRequired {
 			profile: profile.clone(),
 			credential_generation: 2,
+			dispatch,
 		});
 		assert!(matches!(
 			classify_outcome(&sign_in),
@@ -9374,6 +9417,7 @@ mod tests {
 			profile: profile.clone(),
 			secret_name: aidash_domain::external_agent::CLAUDE_API_KEY_SECRET.into(),
 			reason: "missing secret".into(),
+			dispatch,
 		});
 		assert!(matches!(
 			classify_outcome(&api_key_missing),
@@ -9385,6 +9429,7 @@ mod tests {
 			secret_name: aidash_domain::external_agent::CLAUDE_API_KEY_SECRET.into(),
 			owner_scope: SecretOwnerScope::Personal,
 			reason: "401".into(),
+			dispatch,
 		});
 		match classify_outcome(&api_key_rejected) {
 			ItemOutcome::LogicalFailure { error } => {
@@ -9398,6 +9443,7 @@ mod tests {
 			profile: profile.clone(),
 			retry_after: Some(t0()),
 			reason: "429".into(),
+			dispatch,
 		});
 		assert!(matches!(
 			classify_outcome(&rate_limited),
@@ -9408,6 +9454,7 @@ mod tests {
 			profile: profile.clone(),
 			resets_at: Some(t0()),
 			reason: "quota".into(),
+			dispatch,
 		});
 		assert!(matches!(
 			classify_outcome(&allowance),
@@ -9422,11 +9469,32 @@ mod tests {
 			exchange_id: Uuid::from_u128(5),
 			session_id: Some("sess-5".into()),
 			detail: "eof".into(),
+			dispatch,
 		});
 		assert!(matches!(
 			classify_outcome(&disconnect),
-			ItemOutcome::AcpUnknownDisconnect { .. }
+			ItemOutcome::TransientFailure { .. }
 		));
+		// The same failures after the prompt may have left the host.
+		for sent in [DispatchProof::Queued, DispatchProof::Unknown] {
+			for completion in [
+				&sign_in,
+				&api_key_missing,
+				&api_key_rejected,
+				&rate_limited,
+				&allowance,
+				&disconnect,
+			] {
+				let mut wire = serde_json::to_value(completion).unwrap();
+				wire["external_agent_signal"]["dispatch"] = json!(sent);
+				let completion: Completion = serde_json::from_value(wire).unwrap();
+				let outcome = classify_outcome(&completion);
+				assert!(
+					matches!(outcome, ItemOutcome::AcpNeedsReconciliation { .. }),
+					"{sent:?}: {outcome:?}"
+				);
+			}
+		}
 		let mut prose = completion("The subscription allowance is exhausted, shared outage");
 		prose.harness_failure = Some("subscription allowance exhausted".into());
 		assert!(matches!(
@@ -10114,9 +10182,9 @@ mod tests {
 			JournalOutcome::Outage { reason, .. } if reason == "quota"
 		));
 		assert!(matches!(
-			JournalOutcome::from(ItemOutcome::AcpUnknownDisconnect {
+			JournalOutcome::from(ItemOutcome::AcpNeedsReconciliation {
 				profile,
-				exchange_id: Uuid::from_u128(11),
+				exchange_id: Some(Uuid::from_u128(11)),
 				session_id: None,
 				detail: "disconnected".into(),
 			}),
@@ -10152,7 +10220,8 @@ mod tests {
 		assert_eq!(q.summary().profile_holds.len(), 1);
 		assert_eq!(q.items["p1"].status, QueueItemStatus::WaitingSignIn);
 		assert_eq!(q.items["p2"].status, QueueItemStatus::Pending);
-		assert!(q.next_dispatch_batch(admit()).is_empty());
+		// The hold belongs to p1. p2 takes the free slot.
+		assert_eq!(q.next_dispatch_batch(admit()), vec!["p2"]);
 
 		let stale = q.resolve_profile_hold(
 			hold_id,
@@ -10174,8 +10243,10 @@ mod tests {
 		assert!(resolved.applied);
 		assert_eq!(resolved.released_items, vec!["p1"]);
 		assert_eq!(q.items["p1"].status, QueueItemStatus::Pending);
+		// The limit of one still applies while p2 runs.
+		assert!(q.next_dispatch_batch(admit()).is_empty());
+		q.record_success("p2", None, None);
 		assert_eq!(q.next_dispatch_batch(admit()), vec!["p1"]);
-		assert_eq!(q.items["p2"].status, QueueItemStatus::Pending);
 	}
 
 	#[test]

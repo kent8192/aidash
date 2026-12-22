@@ -168,6 +168,9 @@ pub async fn admit<O: Send>(
 		));
 	}
 	scope.admit_sandboxed_tool().await?;
+	let credential_generation = scope
+		.external_agent_credential_generation(delegation.harness)
+		.await?;
 	let id = scope.operation_id();
 	let epoch = scope.area().epoch;
 	let operation = scope
@@ -178,7 +181,7 @@ pub async fn admit<O: Send>(
 			kind: TOOL.into(),
 			epoch,
 			input: json!({"profile_id":profile, "job":job, "delegation":input, "materials":materials,
-				"delegation_id":delegation_id.unwrap_or(id), "continuation_of":delegation.continue_from_exchange}),
+				"credential_generation":credential_generation, "delegation_id":delegation_id.unwrap_or(id), "continuation_of":delegation.continue_from_exchange}),
 		})
 		.await?;
 	scope.result(&operation, 0).await
@@ -1030,6 +1033,29 @@ pub(crate) async fn reconcile(
 								active_capabilities.clone(),
 							)?;
 						let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
+						// Another job may have signed in since this one started. Its
+						// failure says nothing about the current credentials.
+						let signed_in_since = if result["status"] == "authentication_required"
+							&& !claude_api_key_gateway
+							&& let Some(started_with) = observation
+								.credential_generation
+								.or_else(|| operation.input["credential_generation"].as_u64())
+						{
+							let harness = serde_json::from_value::<Harness>(
+								operation.input["job"]["harness"].clone(),
+							)?;
+							started_with
+								< scope.external_agent_credential_generation(harness).await?
+						} else {
+							false
+						};
+						// A queued prompt may have had effects whatever stopped it, so the
+						// reason stays in the result and the state asks for reconciliation.
+						let unresolved = if reply.prompt_queued {
+							"uncertain"
+						} else {
+							"failed"
+						};
 						operation.state = match result["status"].as_str() {
 							Some("authentication_required") if claude_api_key_gateway => {
 								let missing = !reply.prompt_queued;
@@ -1043,14 +1069,23 @@ pub(crate) async fn reconcile(
 								} else {
 									"Anthropic rejected the configured 'anthropic_api_key' Tenant Secret. Update the secret and try again."
 								});
-								"failed"
+								unresolved
 							}
 							Some("api_key_rejected") if claude_api_key_gateway => {
 								result["status"] = json!("anthropic_api_key_rejected");
 								result["message"] = json!(
 									"Anthropic rejected the configured 'anthropic_api_key' Tenant Secret. Update the secret and try again."
 								);
-								"failed"
+								unresolved
+							}
+							Some("authentication_required") if signed_in_since => {
+								result["retry_after_sign_in"] = json!(!reply.prompt_queued);
+								result["message"] = json!(if reply.prompt_queued {
+									"The account signed in again after this work started. The earlier prompt was queued. Check its outcome before sending the same work again."
+								} else {
+									"The account signed in again after this work started. The earlier prompt did not reach the adapter. You can send the authorized delegation again."
+								});
+								unresolved
 							}
 							Some("authentication_required") if !cancelling && sign_in_allowed => {
 								result["login"] = serde_json::to_value(login::Login::new(
@@ -1063,7 +1098,7 @@ pub(crate) async fn reconcile(
 								| "allowance_exhausted"
 								| "rate_limited"
 								| "api_key_rejected",
-							) => "failed",
+							) => unresolved,
 							Some("uncertain") if recovering => "running",
 							Some(status) => status,
 							None => "failed",
@@ -1274,6 +1309,10 @@ fn settled(operation: &mut Snapshot, status: &str, confirmed: bool) {
 	operation.state = status.into();
 	operation.result = json!({"termination_confirmed": confirmed, "runner_acknowledged": !confirmed || operation.runner_instance.is_none(),
 		"effects_may_have_occurred": status == "uncertain"});
+	// The Runner proves that a cancelled or failed job never ran its prompt.
+	if status != "uncertain" {
+		operation.result["prompt_queued"] = json!(false);
+	}
 }
 
 pub(super) fn api_key_gateway_active(
@@ -1298,6 +1337,7 @@ fn api_key_required(operation: &mut Snapshot) {
 		"termination_confirmed": true,
 		"runner_acknowledged": true,
 		"effects_may_have_occurred": false,
+		"prompt_queued": false,
 		"message": "Claude Code requires an active Tenant Secret named 'anthropic_api_key' permitting api.anthropic.com.",
 	});
 }

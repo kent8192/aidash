@@ -5,7 +5,9 @@ use aidash_application::external_agent::observations::{
 	AdapterFailureCode, SignalTranslation, WireObservation, to_external_agent_signal,
 };
 use aidash_domain::{
-	external_agent::{ExternalAgentSignal, ExternalAgentSnapshot, OperationReplayability},
+	external_agent::{
+		AcpProfileKey, DispatchProof, ExternalAgentSignal, ExternalAgentSnapshot, SignalRecovery,
+	},
 	run_input::RunInput,
 };
 use chrono::{DateTime, Utc};
@@ -156,7 +158,7 @@ pub(super) fn wire_observation_from_result(
 		.get("effective_profile_mode")
 		.and_then(|v| serde_json::from_value(v.clone()).ok());
 	WireObservation {
-		prompt_queued: result["prompt_queued"].as_bool().unwrap_or(true),
+		dispatch: DispatchProof::from_observation(result["prompt_queued"].as_bool()),
 		failure_code,
 		resets_at,
 		retry_after,
@@ -165,6 +167,39 @@ pub(super) fn wire_observation_from_result(
 		session_id,
 		detail,
 		effective_profile_mode,
+	}
+}
+
+/// Send every failure whose prompt may have left the host to reconciliation.
+///
+/// Without this, a fenced sign-in failure would run again at once, and an
+/// unclassified one would end the Run as an infrastructure failure, which a
+/// Work Queue retries.
+fn settle_only_proven_failures(
+	translation: SignalTranslation,
+	observation: &WireObservation,
+	profile: AcpProfileKey,
+) -> SignalTranslation {
+	match translation {
+		SignalTranslation::StaleCredentialGeneration {
+			signal,
+			replayability,
+			..
+		} if !replayability.is_safe() => SignalTranslation::Classified { signal },
+		SignalTranslation::Unclassified {
+			code,
+			dispatch,
+			detail,
+		} if dispatch != DispatchProof::ProvenUnqueued => SignalTranslation::Classified {
+			signal: ExternalAgentSignal::UnknownDisconnect {
+				profile,
+				exchange_id: observation.exchange_id,
+				session_id: observation.session_id.clone(),
+				detail: format!("{code}: {detail}"),
+				dispatch,
+			},
+		},
+		other => other,
 	}
 }
 
@@ -493,11 +528,11 @@ impl Executor<'_> {
 			wire_observation_from_result(status.operation_id, &status.state, &status.result, now);
 		let translation = to_external_agent_signal(
 			&obs,
-			status.profile,
+			status.profile.clone(),
 			status.credential_generation,
 			status.secret_scope,
 		);
-		match translation {
+		match settle_only_proven_failures(translation, &obs, status.profile) {
 			SignalTranslation::CancelledBeforePrompt => {
 				self.environment
 					.transition_terminal_run_messages(run, TaskStatus::Cancelled)
@@ -507,21 +542,15 @@ impl Executor<'_> {
 				Ok(())
 			}
 			SignalTranslation::StaleCredentialGeneration { .. } => {
-				// Fenced stale auth failure from an older credential generation:
+				// The prompt was never sent (`settle_only_proven_failures`). Fenced stale auth failure from an older credential generation:
 				// re-run immediately without reopening sign-in (ADR 0252 §5).
 				run.state = RunState::Ready(ReadyState {});
 				store
 					.save_run(run, token, "execution.external_agent_stale_generation")
 					.await
 			}
-			SignalTranslation::Classified {
-				signal,
-				replayability,
-			} => {
-				let needs_reconciliation = matches!(
-					replayability,
-					Some(OperationReplayability::RequiresHumanReconciliation { .. })
-				);
+			SignalTranslation::Classified { signal } => {
+				let needs_reconciliation = signal.recovery() == SignalRecovery::Reconcile;
 				let exchange_id = match &signal {
 					ExternalAgentSignal::UnknownDisconnect { exchange_id, .. } => {
 						Some(*exchange_id)
@@ -812,10 +841,52 @@ mod tests {
 		);
 		assert_eq!(obs.failure_code, Some(AdapterFailureCode::RateLimited));
 		assert_eq!(obs.retry_after.unwrap().timestamp(), 1_800_000_030);
-		assert!(!obs.prompt_queued);
+		assert_eq!(obs.dispatch, DispatchProof::ProvenUnqueued);
 		assert_eq!(obs.exchange_id, exchange_id);
 		assert_eq!(obs.session_id.as_deref(), Some("sess-9"));
 		assert_eq!(obs.credential_generation, Some(4));
 		assert_eq!(obs.detail, "too many requests");
+	}
+
+	#[test]
+	fn only_a_proven_unsent_prompt_may_run_again() {
+		let profile = AcpProfileKey::new("acme", "alice", Harness::ClaudeCode).unwrap();
+		let settle = |state: &str, result: Value| {
+			let obs = wire_observation_from_result(Uuid::from_u128(5), state, &result, Utc::now());
+			let translation = to_external_agent_signal(&obs, profile.clone(), 5, None);
+			settle_only_proven_failures(translation, &obs, profile.clone())
+		};
+		for (state, status) in [
+			("uncertain", "authentication_required"),
+			("uncertain", "rate_limited"),
+			("uncertain", "allowance_exhausted"),
+			("uncertain", "anthropic_api_key_rejected"),
+			("uncertain", "authenticated"),
+			("cancelled", "cancelled"),
+			("failed", "vendor_maintenance"),
+		] {
+			// A result without the fact, and one that says the prompt was sent.
+			for queued in [json!(null), json!(true)] {
+				let settled = settle(
+					state,
+					json!({"status":status,"prompt_queued":queued,"credential_generation":4}),
+				);
+				let SignalTranslation::Classified { signal } = settled else {
+					panic!("{status} with {queued} must reach a person, got {settled:?}");
+				};
+				assert_eq!(signal.recovery(), SignalRecovery::Reconcile, "{status}");
+			}
+		}
+		assert!(matches!(
+			settle(
+				"failed",
+				json!({"status":"authentication_required","prompt_queued":false,"credential_generation":4})
+			),
+			SignalTranslation::StaleCredentialGeneration { .. }
+		));
+		assert_eq!(
+			settle("cancelled", json!({"prompt_queued":false})),
+			SignalTranslation::CancelledBeforePrompt
+		);
 	}
 }

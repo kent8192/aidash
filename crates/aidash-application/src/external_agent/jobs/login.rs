@@ -69,6 +69,12 @@ impl Login {
 						.close_external_agent_sign_in(request, signed_in)
 						.await?;
 				}
+				if signed_in {
+					let harness = serde_json::from_value::<Harness>(
+						operation.input["job"]["harness"].clone(),
+					)?;
+					scope.external_agent_signed_in(harness).await?;
+				}
 				finish(&mut operation, signed_in, cancelling, true);
 				persist(&mut *scope, &operation, &before).await
 			}
@@ -172,7 +178,15 @@ fn finish(
 	cancelling: bool,
 	termination_confirmed: bool,
 ) {
-	operation.state = if cancelling { "cancelled" } else { "failed" }.into();
+	operation.state = if cancelling {
+		"cancelled"
+	} else if operation.result["prompt_queued"] == false {
+		"failed"
+	} else {
+		// Signing in does not settle what the queued prompt already did.
+		"uncertain"
+	}
+	.into();
 	operation.result["status"] = json!(if cancelling {
 		"cancelled"
 	} else if signed_in {

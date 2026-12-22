@@ -112,6 +112,17 @@ pub trait OperationReconciliationScope: Send {
 	async fn close_external_agent_sign_in(&mut self, _request: Uuid, _done: bool) -> Result<()> {
 		Err(crate::Error::Forbidden)
 	}
+	/// The Run's person's current credential generation for `harness`.
+	async fn external_agent_credential_generation(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64>;
+	/// Record that a sign-in job renewed the credentials for `harness`, so
+	/// failures of jobs that started before it no longer ask for a sign-in.
+	async fn external_agent_signed_in(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<()>;
 	async fn external_agent_sign_in_declined(&mut self, _request: Uuid) -> Result<bool> {
 		Ok(false)
 	}

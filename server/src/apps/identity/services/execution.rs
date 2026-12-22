@@ -2093,9 +2093,14 @@ impl WorkerAuthority {
 					seat.harness,
 				)?,
 			};
-			let credential_generation = operation.input["credential_generation"]
-				.as_u64()
-				.unwrap_or(1);
+			// Compare what the job started with against what the profile has now. A
+			// Runner without the capability reports no generation of its own.
+			let credential_generation =
+				crate::apps::execution::repositories::external_agent_profiles::credential_generation_for(
+					&mut access,
+					seat.harness,
+				)
+				.await?;
 			let secret_scope = if seat.auth_mode
 				== aidash_domain::external_agent::ExternalAgentAuthMode::ApiKeyGateway
 			{
@@ -2103,11 +2108,14 @@ impl WorkerAuthority {
 			} else {
 				None
 			};
-			let view = aidash_application::external_agent::view(
+			let mut view = aidash_application::external_agent::view(
 				operation.id,
 				&operation.state,
 				&operation.result,
 			);
+			if view["credential_generation"].is_null() {
+				view["credential_generation"] = operation.input["credential_generation"].clone();
+			}
 			Ok(
 				aidash_application::ports::execution::ExternalAgentSeatJobStatus {
 					operation_id: operation.id,
@@ -2196,6 +2204,7 @@ impl WorkerAuthority {
 				ExternalAgentSignal::SignInRequired {
 					profile,
 					credential_generation,
+					..
 				} => match profiles::open_or_join_sign_in(
 					&mut **access.tx,
 					profile,
@@ -2220,6 +2229,7 @@ impl WorkerAuthority {
 					profile,
 					secret_name,
 					reason,
+					..
 				} => {
 					let joined = profiles::open_or_join_api_key_hold(
 						&mut **access.tx,
@@ -2239,6 +2249,7 @@ impl WorkerAuthority {
 					profile,
 					resets_at,
 					reason,
+					..
 				} => {
 					let joined = profiles::open_or_join_allowance_outage(
 						&mut **access.tx,

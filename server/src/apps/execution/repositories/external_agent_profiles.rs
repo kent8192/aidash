@@ -13,14 +13,14 @@ use super::super::models::external_agent_profiles::{
 	ExternalAgentProfile, ExternalAgentProfileWait,
 };
 use super::outages;
-use crate::{Error, Result, store::Store};
+use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::{recovery::DependencyWait, tenancy::TenancyScope};
 use aidash_domain::{
 	HumanRequest, Run,
 	external_agent::{
-		AcpProfileKey, CLAUDE_API_ORIGIN, ExternalAgentSignal, Harness, ProfileHoldKind,
-		ProfileHoldResolution, RECONCILIATION_CHOICES, ReconciliationChoice, SIGN_IN_SECONDS,
-		SecretOwnerScope,
+		AcpProfileKey, CLAUDE_API_ORIGIN, DispatchProof, ExternalAgentSignal, Harness,
+		ProfileHoldKind, ProfileHoldResolution, RECONCILIATION_CHOICES, ReconciliationChoice,
+		SIGN_IN_SECONDS, SecretOwnerScope,
 	},
 	topology::work_queue::ProfileHoldRecord,
 };
@@ -383,6 +383,44 @@ pub(crate) async fn current_credential_generation(
 		.unwrap_or(1))
 }
 
+/// The current generation of the credentials `access`'s person uses for `harness`.
+pub(crate) async fn credential_generation_for(
+	access: &mut Access,
+	harness: Harness,
+) -> Result<u64> {
+	let tenant = access.identity.tenant.clone();
+	let profile = AcpProfileKey::new(tenant.clone(), access.identity.subject.clone(), harness)?;
+	current_credential_generation(access.tx.as_mut(), &tenant, &profile).await
+}
+
+/// Advance the credential generation after a sign-in job succeeded.
+///
+/// An open `SignIn` hold on the same profile is released, whichever job opened
+/// it: they share the account.
+pub(crate) async fn record_signed_in(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+) -> Result<Vec<Uuid>> {
+	let (mut row, state) = load_or_create_profile_for_update(tx, profile).await?;
+	let current = u64::try_from(row.credential_generation.max(1)).unwrap_or(1);
+	if let Some(hold) = &state.sign_in {
+		return resolve_sign_in(
+			tx,
+			&profile.tenant,
+			profile,
+			hold.hold_id,
+			hold.hold_generation,
+			ProfileHoldResolution::Released {
+				credential_generation: current,
+			},
+		)
+		.await;
+	}
+	row.credential_generation = i64::try_from(current.saturating_add(1)).unwrap_or(i64::MAX);
+	save_profile(tx, &mut row, &state, Utc::now()).await?;
+	Ok(Vec::new())
+}
+
 /// Coalesce onto an active `SignIn` hold or open a new `(hold_id, hold_generation)`.
 /// Rejects stale `observed_credential_generation < current` without opening a hold.
 pub(crate) async fn open_or_join_sign_in(
@@ -730,12 +768,14 @@ pub(crate) fn classify_api_key_rejected(
 	secret_name: impl Into<String>,
 	owner_scope: SecretOwnerScope,
 	reason: impl Into<String>,
+	dispatch: DispatchProof,
 ) -> ExternalAgentSignal {
 	ExternalAgentSignal::ApiKeyRejected {
 		profile,
 		secret_name: secret_name.into(),
 		owner_scope,
 		reason: reason.into(),
+		dispatch,
 	}
 }
 
@@ -1251,6 +1291,7 @@ mod tests {
 			"anthropic_api_key",
 			SecretOwnerScope::Personal,
 			"401 unauthorized",
+			DispatchProof::ProvenUnqueued,
 		);
 		assert_eq!(
 			signal,
@@ -1259,6 +1300,7 @@ mod tests {
 				secret_name: "anthropic_api_key".into(),
 				owner_scope: SecretOwnerScope::Personal,
 				reason: "401 unauthorized".into(),
+				dispatch: DispatchProof::ProvenUnqueued,
 			}
 		);
 	}

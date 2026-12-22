@@ -34,6 +34,7 @@ struct Trace {
 	failure: Option<(String, bool)>,
 	/// Request bodies sent to the runner.
 	bodies: Vec<Value>,
+	credential_generation: u64,
 	claude_auth_mode: aidash_domain::external_agent::ClaudeAuthMode,
 	claude_gateway: Option<Result<Option<crate::external_agent::ExternalAgentGateway>>>,
 	permission_verdict: crate::ports::capabilities::reconciliation::PermissionVerdict,
@@ -121,6 +122,7 @@ fn repository() -> Repository {
 		scopes: 0,
 		failure: None,
 		bodies: vec![],
+		credential_generation: 1,
 		claude_auth_mode: aidash_domain::external_agent::ClaudeAuthMode::SubscriptionOAuth,
 		permission_verdict: crate::ports::capabilities::reconciliation::PermissionVerdict::Reject,
 		permissions_asked: vec![],
@@ -339,6 +341,19 @@ impl OperationReconciliationScope for Scope {
 		assert_eq!(request, Uuid::from_u128(88));
 		assert!(done);
 		self.repository.call("close_external_agent_sign_in")
+	}
+	async fn external_agent_credential_generation(
+		&mut self,
+		_harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64> {
+		Ok(self.repository.0.lock().unwrap().credential_generation)
+	}
+	async fn external_agent_signed_in(
+		&mut self,
+		_harness: aidash_domain::external_agent::Harness,
+	) -> Result<()> {
+		self.repository.0.lock().unwrap().credential_generation += 1;
+		self.repository.call("external_agent_signed_in")
 	}
 	fn external_agent_claude_auth_mode(&self) -> aidash_domain::external_agent::ClaudeAuthMode {
 		self.repository.0.lock().unwrap().claude_auth_mode
@@ -787,7 +802,10 @@ async fn external_agent_reports_authentication_required_whether_the_prompt_was_q
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state, "failed");
+	assert_eq!(
+		saved.state,
+		if prompt_queued { "uncertain" } else { "failed" }
+	);
 	assert_eq!(saved.result["status"], "authentication_required");
 	assert_eq!(saved.result["prompt_queued"], prompt_queued);
 	assert_eq!(saved.result["effects_may_have_occurred"], prompt_queued);
@@ -876,8 +894,10 @@ async fn external_agent_sign_in_uses_the_same_profile_without_repeating_a_queued
 			.calls
 			.contains(&"close_external_agent_sign_in".to_owned())
 	);
+	assert_eq!(saved.state, "uncertain");
 	assert_eq!(saved.result["status"], "authenticated");
 	assert_eq!(saved.result["retry_after_sign_in"], false);
+	assert_eq!(trace.credential_generation, 2);
 	assert_eq!(trace.bodies.len(), 1);
 }
 
@@ -1015,7 +1035,10 @@ async fn claude_api_key_gateway_never_enters_oauth_login_on_authentication_requi
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state, "failed");
+	assert_eq!(
+		saved.state,
+		if prompt_queued { "uncertain" } else { "failed" }
+	);
 	assert_eq!(saved.result["status"], expected_status);
 	assert!(saved.result.get("login").is_none());
 	assert!(
@@ -1282,7 +1305,7 @@ async fn external_agent_preserves_rate_limited_and_api_key_rejected_replies(
 	{
 		let mut trace = repository.0.lock().unwrap();
 		let saved = trace.saved.pop().unwrap();
-		assert_eq!(saved.state, "failed");
+		assert_eq!(saved.state, "uncertain");
 		assert_eq!(saved.result["status"], "rate_limited");
 		assert_eq!(saved.result["retry_after_secs"], 30);
 		assert_eq!(saved.result["effects_may_have_occurred"], true);
@@ -1300,4 +1323,39 @@ async fn external_agent_preserves_rate_limited_and_api_key_rejected_replies(
 	assert_eq!(saved.state, "failed");
 	assert_eq!(saved.result["status"], "anthropic_api_key_rejected");
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
+}
+
+#[rstest]
+#[case::unsent(false, "failed")]
+#[case::sent(true, "uncertain")]
+#[tokio::test]
+async fn a_sign_in_failure_from_older_credentials_never_opens_a_login(
+	repository: Repository,
+	#[case] prompt_queued: bool,
+	#[case] state: &str,
+	#[values(None, Some(4))] observed: Option<u64>,
+) {
+	use aidash_domain::external_agent::TOOL;
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.health["sign_in"] = json!(true);
+		trace.capabilities.external_agent = true;
+		trace.credential_generation = 5;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.input =
+			json!({"profile_id":"profile","credential_generation":4,"job":{"harness":"codex"}});
+		trace.observed = json!({"operation_id":id,"status":"completed",
+			"credential_generation":observed,"reply":{
+			"status":"failed","reason":"authentication_required","prompt_queued":prompt_queued,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state, state);
+	assert_eq!(saved.result["status"], "authentication_required");
+	assert_eq!(saved.result["retry_after_sign_in"], !prompt_queued);
+	assert!(crate::external_agent::login_job(&saved.result).is_none());
 }

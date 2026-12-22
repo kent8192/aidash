@@ -453,7 +453,7 @@ impl OperationReconciliationScope for Scope<'_> {
 					None,
 				))
 			} else if !was_settled
-				&& operation.state == "failed"
+				&& matches!(operation.state.as_str(), "failed" | "uncertain")
 				&& operation.result["status"] == "rate_limited"
 			{
 				let retry_after = operation.result["retry_after_secs"]
@@ -465,8 +465,10 @@ impl OperationReconciliationScope for Scope<'_> {
 				))
 			} else if !was_settled
 				&& previous != "recovering_history"
-				&& (operation.state == "uncertain"
-					|| (operation.state == "running" && operation.result["status"] == "uncertain"))
+				&& matches!(operation.state.as_str(), "running" | "uncertain")
+				&& (operation.result["status"] == "uncertain"
+					// A lost Runner leaves no reply, and so no status.
+					|| operation.state == "uncertain" && operation.result["status"].is_null())
 			{
 				Some((
 					crate::apps::execution::repositories::work_queue_signals::AcpSignalKind::Disconnect,
@@ -579,6 +581,33 @@ impl OperationReconciliationScope for Scope<'_> {
 			&tenant,
 			request,
 			done,
+		)
+		.await?;
+		Ok(())
+	}
+	async fn external_agent_credential_generation(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64> {
+		crate::apps::execution::repositories::external_agent_profiles::credential_generation_for(
+			&mut self.access,
+			harness,
+		)
+		.await
+		.map_err(Into::into)
+	}
+	async fn external_agent_signed_in(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<()> {
+		let profile = aidash_domain::external_agent::AcpProfileKey::new(
+			self.access.identity.tenant.clone(),
+			self.access.identity.subject.clone(),
+			harness,
+		)?;
+		crate::apps::execution::repositories::external_agent_profiles::record_signed_in(
+			self.access.tx.as_mut(),
+			&profile,
 		)
 		.await?;
 		Ok(())
