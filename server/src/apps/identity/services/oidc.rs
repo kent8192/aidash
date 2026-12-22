@@ -2,7 +2,7 @@
 use crate::apps::identity::models::{
 	AuthorizationBundle, AuthorizationCredential, DashboardDeploymentAdministratorGrant,
 	DashboardIdentity, DashboardLoginTransaction, DashboardMapping, DashboardRegistrationRequest,
-	DashboardSession, database_time,
+	DashboardSession, IdentityRestoration, database_time,
 };
 use crate::http::validate;
 use http::header;
@@ -1095,36 +1095,63 @@ impl DashboardSessions {
 		let origin = actor.ok_or(Error::Forbidden)?;
 		let pool = &self.runtime.store.pool;
 		if let Some(authority) = &self.runtime.config.common_auth {
-			let row = pool
-				.atomic(&TenancyScope::NoTenant, async |tx| {
-					origin.require_deployment_administrator(tx, true).await?;
-					DashboardIdentity::find(tx, id).await
-				})
-				.await?;
-			self.runtime
+			let policy = self
+				.runtime
 				.config
 				.dashboard_policy()
-				.ok_or(Error::Forbidden)?
-				.require_identity(&row.issuer)?;
-			// This product-admin RPC is separate from AccountAdministration.
-			// The authentication server must freshly verify the original upstream.
-			authority
-				.restore_identity(
-					id,
-					"Cloud Deployment Administrator restored source identity".into(),
-				)
-				.await?;
-			if row.disabled_at.is_some() {
-				let scope = TenancyScope::Deployment(
-					aidash_application::tenancy::DeploymentScopeReason::IdentityStatus,
-				);
-				pool.atomic(&scope, async |tx| {
+				.ok_or(Error::Forbidden)?;
+			// Nothing holds the administrator's grant during the call below. The
+			// restoration is recorded first, so that whatever ends this request,
+			// one that is not confirmed afterwards is withdrawn.
+			let (row, restoration) = pool
+				.atomic(&TenancyScope::NoTenant, async |tx| {
 					origin.require_deployment_administrator(tx, true).await?;
-					DashboardIdentity::restore_common(tx, id, Utc::now()).await
+					let row = DashboardIdentity::find(tx, id).await?;
+					policy.require_identity(&row.issuer)?;
+					let restoration = IdentityRestoration::begin(tx, id).await?;
+					Ok((row, restoration))
 				})
 				.await?;
-				self.runtime.notify.notify_waiters();
+			// This product-admin RPC is separate from AccountAdministration.
+			// The authentication server must freshly verify the original upstream.
+			let restored = authority
+				.restore_identity(
+					id,
+					restoration,
+					"Cloud Deployment Administrator restored source identity".into(),
+				)
+				.await
+				.map_err(Error::from);
+			let confirmed = match restored {
+				Ok(()) => {
+					let scope = TenancyScope::Deployment(DeploymentScopeReason::IdentityStatus);
+					pool.atomic(&scope, async |tx| {
+						origin.require_deployment_administrator(tx, true).await?;
+						IdentityRestoration::confirm(tx, id, restoration).await?;
+						if row.disabled_at.is_some() {
+							DashboardIdentity::restore_common(tx, id, Utc::now()).await?;
+						}
+						Ok(())
+					})
+					.await
+				}
+				// The service answered that it changed nothing.
+				Err(error @ (Error::Forbidden | Error::Unauthorized)) => {
+					IdentityRestoration::withdrawn(pool, id, restoration).await?;
+					return Err(error);
+				}
+				Err(error) => Err(error),
+			};
+			if let Err(error) = confirmed {
+				if withdraw_restoration(pool, authority, id, restoration)
+					.await
+					.is_err()
+				{
+					tracing::warn!("an unconfirmed identity restoration is withdrawn later");
+				}
+				return Err(error);
 			}
+			self.runtime.notify.notify_waiters();
 			return Ok(http::StatusCode::NO_CONTENT);
 		}
 		crate::bootstrap::dashboard_authority_as(&self.runtime, Some(origin))
@@ -1400,6 +1427,43 @@ async fn exchange_identity(
 	)
 	.await
 	.map_err(Into::into)
+}
+
+/// Undoes a restoration that no administrator confirmed. A confirmation whose
+/// answer was lost left no record, and is kept.
+async fn withdraw_restoration(
+	pool: &crate::database::native::Pool,
+	authority: &aidash_integrations::authentication::Client,
+	identity: Uuid,
+	restoration: Uuid,
+) -> Result<()> {
+	if !IdentityRestoration::withdraw(pool, identity, restoration).await? {
+		return Ok(());
+	}
+	authority
+		.withdraw_restoration(
+			identity,
+			restoration,
+			"the Deployment Administrator's grant was not confirmed after the restoration".into(),
+		)
+		.await?;
+	IdentityRestoration::withdrawn(pool, identity, restoration).await
+}
+
+/// Withdraws the restorations whose request stopped before it settled them, and
+/// those whose withdrawal failed. Returns how many are left for a later pass.
+pub async fn settle_restorations(runtime: &Federation) -> Result<usize> {
+	let Some(authority) = &runtime.config.common_auth else {
+		return Ok(0);
+	};
+	let pool = &runtime.store.pool;
+	let mut failed = 0;
+	for row in IdentityRestoration::unsettled(pool).await? {
+		let settled =
+			withdraw_restoration(pool, authority, row.identity_id, row.restoration_id).await;
+		failed += usize::from(settled.is_err());
+	}
+	Ok(failed)
 }
 
 /// Evidence that a Deployment Administrator's identity, grant, and session or

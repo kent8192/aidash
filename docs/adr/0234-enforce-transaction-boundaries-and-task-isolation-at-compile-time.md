@@ -92,7 +92,11 @@ external effect on the strength of a database retry.
 
 No middleware holds an authority lease around a handler. The transaction that
 writes a change made by a Deployment Administrator locks and checks the grant
-first, so a grant that ended during the request refuses the write.
+first, so a grant that ended during the request refuses the write. A change
+that another service makes, such as restoring an identity in the common
+authentication service, is recorded in such a transaction before the call and
+confirmed in a second one after it. One that is not confirmed is withdrawn,
+from the record if the request itself cannot.
 
 Run the `MemoryScope` Read → Call → Write sequence from outside both
 transactions. Read and commit the inputs, call the provider, then open a

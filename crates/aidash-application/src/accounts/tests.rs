@@ -169,6 +169,8 @@ fn fixture(now: DateTime<Utc>) -> Fixture {
 				status: IdentityStatus::Enabled,
 				disable_epoch: 0,
 				last_valid_at: Some(now),
+				restored_by: None,
+				withdrawn_restorations: Vec::new(),
 			},
 		);
 	}

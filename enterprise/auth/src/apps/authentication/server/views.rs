@@ -325,6 +325,8 @@ impl Http {
 				status: IdentityStatus::Enabled,
 				disable_epoch: 0,
 				last_valid_at: None,
+				restored_by: None,
+				withdrawn_restorations: Vec::new(),
 			});
 		if state.disabled {
 			if identity.status == IdentityStatus::Enabled {

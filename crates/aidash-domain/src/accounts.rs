@@ -36,7 +36,16 @@ pub struct ExternalIdentity {
 	#[serde(default)]
 	pub disable_epoch: u64,
 	pub last_valid_at: Option<DateTime<Utc>>,
+	/// The restoration that enabled the source last.
+	#[serde(default)]
+	pub restored_by: Option<Uuid>,
+	/// Restorations that no longer enable the source, the newest last.
+	#[serde(default)]
+	pub withdrawn_restorations: Vec<Uuid>,
 }
+/// A product withdraws a restoration within minutes of asking for it, and asks
+/// for one per source at a time, so few can still arrive late.
+const WITHDRAWN_RESTORATIONS: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProductSession {
 	pub id: Uuid,
@@ -105,6 +114,8 @@ pub enum AccountError {
 	ProvenanceMismatch,
 	#[error("authentication epoch exhausted")]
 	EpochExhausted,
+	#[error("this restoration was withdrawn")]
+	RestorationWithdrawn,
 }
 impl ExternalIdentity {
 	/// Links are login methods; historical ownership is never cleared by unlink.
@@ -115,6 +126,40 @@ impl ExternalIdentity {
 		self.first_account = Some(account);
 		self.linked = true;
 		Ok(())
+	}
+	/// Enables a disabled source. Returns whether it was disabled. A source that
+	/// is enabled keeps the restoration that enabled it.
+	pub fn restore(&mut self, restoration: Uuid) -> Result<bool, AccountError> {
+		if self.withdrawn_restorations.contains(&restoration) {
+			return Err(AccountError::RestorationWithdrawn);
+		}
+		let disabled = self.status == IdentityStatus::Disabled;
+		if disabled {
+			self.status = IdentityStatus::Enabled;
+			self.restored_by = Some(restoration);
+		}
+		Ok(disabled)
+	}
+	/// Refuses `restoration` from now on and disables the source again if that
+	/// restoration enabled it. Returns whether it did.
+	pub fn withdraw_restoration(&mut self, restoration: Uuid) -> Result<bool, AccountError> {
+		let undo = self.status == IdentityStatus::Enabled && self.restored_by == Some(restoration);
+		if undo {
+			self.disable_epoch = self
+				.disable_epoch
+				.checked_add(1)
+				.ok_or(AccountError::EpochExhausted)?;
+			self.status = IdentityStatus::Disabled;
+		}
+		if !self.withdrawn_restorations.contains(&restoration) {
+			self.withdrawn_restorations.push(restoration);
+			let excess = self
+				.withdrawn_restorations
+				.len()
+				.saturating_sub(WITHDRAWN_RESTORATIONS);
+			self.withdrawn_restorations.drain(..excess);
+		}
+		Ok(undo)
 	}
 	/// Adapters refresh after five minutes; only a failed upstream lookup may
 	/// use the remaining grace. A known disablement always wins.

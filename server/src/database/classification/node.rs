@@ -296,6 +296,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "retired_secret_names"
 		| "credential_store_versions"
 		| "dashboard_identities"
+		| "identity_restorations"
 		| "dashboard_login_transactions"
 		| "dashboard_logout_tokens"
 		| "dashboard_mappings"

@@ -330,6 +330,8 @@ pub const TABLES: &[Table] = &[
 	table("identity", "dashboard_execution_origins", TenantOwned),
 	// External Identities
 	table("identity", "dashboard_identities", DeploymentWide),
+	// restorations asked of the common authentication service
+	table("identity", "identity_restorations", DeploymentWide),
 	// sign-in state
 	table("identity", "dashboard_login_transactions", DeploymentWide),
 	// back-channel logout

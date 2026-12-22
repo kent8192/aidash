@@ -1733,3 +1733,6 @@ while its secret is written, and `identity/0190_retired_secret_resources` keeps
 the name of a deleted Secret Store resource: `credential_store_resources` for the
 PostgreSQL Store, and the Deployment-wide `retired_secret_names`, which outlives
 a Tenant's purge, for a Store outside the database.
+`identity/0191_identity_restorations` records a restoration of an External
+Identity before the common authentication service is asked for it, so that one
+whose administrator lost the grant meanwhile is withdrawn (ADR 0234).

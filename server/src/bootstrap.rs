@@ -772,6 +772,30 @@ impl RuntimeTasks {
 				)),
 			);
 		}
+		if federation.config.common_auth.is_some() {
+			let runtime = federation.clone();
+			tasks.spawn_service(
+				"identity restorations",
+				runtime_task(watched_loop::run(
+					"identity restorations",
+					std::time::Duration::from_secs(30),
+					move |_| {
+						let runtime = runtime.clone();
+						async move {
+							match crate::dashboard_auth::settle_restorations(&runtime).await {
+								Ok(0) => {}
+								Ok(left) => {
+									tracing::warn!(left, "identity restorations are not withdrawn");
+								}
+								Err(error) => {
+									tracing::warn!(%error, "identity restorations were not read");
+								}
+							}
+						}
+					},
+				)),
+			);
+		}
 		// Every replica runs the Duty time triggers; SKIP LOCKED and the tick
 		// key keep a scheduled time to one Task (#557, #1011).
 		let scheduler = federation.clone();

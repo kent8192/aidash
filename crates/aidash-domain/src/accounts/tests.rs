@@ -18,7 +18,35 @@ fn identity(now: DateTime<Utc>) -> ExternalIdentity {
 		status: IdentityStatus::Enabled,
 		disable_epoch: 0,
 		last_valid_at: Some(now),
+		restored_by: None,
+		withdrawn_restorations: Vec::new(),
 	}
+}
+
+// A withdrawal undoes only the restoration that enabled the source, also when
+// that restoration is delivered after it.
+#[rstest]
+fn only_the_enabling_restoration_can_be_withdrawn(mut identity: ExternalIdentity) {
+	let [first, second, late] = [11, 12, 13].map(Uuid::from_u128);
+	identity.status = IdentityStatus::Disabled;
+	identity.disable_epoch = 1;
+	assert_eq!(identity.restore(first), Ok(true));
+	assert_eq!(identity.restore(second), Ok(false));
+	assert_eq!(identity.withdraw_restoration(second), Ok(false));
+	assert_eq!(identity.status, IdentityStatus::Enabled);
+	assert_eq!(identity.withdraw_restoration(first), Ok(true));
+	assert_eq!(identity.withdraw_restoration(first), Ok(false));
+	assert_eq!(identity.status, IdentityStatus::Disabled);
+	assert_eq!(identity.disable_epoch, 2);
+	assert_eq!(identity.withdraw_restoration(late), Ok(false));
+	for withdrawn in [first, second, late] {
+		assert_eq!(
+			identity.restore(withdrawn),
+			Err(AccountError::RestorationWithdrawn)
+		);
+	}
+	assert_eq!(identity.status, IdentityStatus::Disabled);
+	assert_eq!(identity.restore(Uuid::from_u128(14)), Ok(true));
 }
 
 // Protects source and historical Account provenance even after login unlinking.
