@@ -109,13 +109,46 @@ pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &mut Saved) 
 }
 
 pub(super) async fn root_is_open(access: &mut Access, root: Uuid) -> Result<bool> {
-	root_available(access, root, false, false).await
+	root_available(access, root, false, false, None).await
 }
 
 /// A modifying pass may already hold a Run, including the original
 /// Conductor. Read-only history checks never acquire this lock.
 pub(super) async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
-	root_available(access, root, false, true).await
+	root_available(access, root, false, true, None).await
+}
+
+pub(super) async fn lock_open_root_until(
+	access: &mut Access,
+	root: Uuid,
+	deadline: tokio::time::Instant,
+) -> Result<bool> {
+	root_available(access, root, false, true, Some(deadline)).await
+}
+
+/// Wait for the next Card lock at most until `deadline`, also inside a sweep.
+pub(super) async fn limit_root_lock(
+	access: &mut Access,
+	deadline: Option<tokio::time::Instant>,
+) -> Result<()> {
+	if let Some(deadline) = deadline {
+		let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+		if left.as_millis() == 0 {
+			return Err(Error::SweepBusy("judge settlement deadline"));
+		}
+		crate::database::authority_change::limit_locks(
+			&mut **access.tx,
+			// Keep time for rollback and durable revocation. Use the sweep
+			// minimum when setup already consumed the waiting allowance.
+			left.saturating_sub(std::time::Duration::from_millis(40))
+				.clamp(
+					std::time::Duration::from_millis(1),
+					std::time::Duration::from_millis(150),
+				),
+		)
+		.await?;
+	}
+	Ok(())
 }
 
 async fn root_available(
@@ -123,6 +156,7 @@ async fn root_available(
 	root: Uuid,
 	include_closed: bool,
 	lock: bool,
+	deadline: Option<tokio::time::Instant>,
 ) -> Result<bool> {
 	let mut query = Query::select();
 	query
@@ -137,9 +171,11 @@ async fn root_available(
 	if lock {
 		// Card writers wait their turn on the Card's head (ADR 0222), then on
 		// the Thread row that Task triggers still lock until #1847's PR 4.
+		limit_root_lock(access, deadline).await?;
 		if !crate::apps::execution::models::CardHead::lock(&mut **access.tx, root).await? {
 			return Ok(false);
 		}
+		limit_root_lock(access, deadline).await?;
 		// The Card head above already serializes this Card's writers.
 		// lock-wait: the Thread row is held only by short Task writes.
 		query.lock(reinhardt::query::LockType::NoKeyUpdate);
@@ -153,7 +189,7 @@ async fn root_available(
 /// The last return can close the Card while the submitter is still
 /// inspecting its manifest. Only existing, authorized Runs can read history.
 pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) -> Result<()> {
-	if !root_available(access, root, true, false).await? {
+	if !root_available(access, root, true, false, None).await? {
 		return Err(Error::Forbidden);
 	}
 	let context = access.context.clone();
@@ -340,6 +376,13 @@ pub(super) async fn end_replaced_task_in(
 			task.revision,
 			&owner,
 			aidash_domain::TaskStatus::Cancelled,
+			&crate::apps::execution::repositories::settlement::terminal::Ending::cancelled(
+				aidash_domain::settlement::CancelReason::ConductorStopped {
+					reason: aidash_domain::settlement::NonEmptyReason::parse(
+						"A Topology change replaced or removed this Participant.",
+					)?,
+				},
+			),
 		)
 		.await?;
 	Ok(())
@@ -1079,6 +1122,7 @@ async fn conduct_inner(
 		subnode: subnode.map(|s| s.id),
 		stream: Some(super::journal::stream(&mut **management.access.tx, task.thread_id).await?),
 		state: prior_state,
+		pending_stop_effects: false,
 		runtime,
 	};
 	let departed: Vec<_> = state
@@ -1457,6 +1501,10 @@ async fn deliver(
 ) -> Result<Vec<Value>> {
 	let route_sequence = state.state.sequence;
 	let mut dispatch = vec![];
+	let files: Vec<Uuid> = exchange
+		.into_iter()
+		.flat_map(|exchange| exchange.files.iter().map(|file| file.id))
+		.collect();
 	let touched_queues = work_queues::enqueue_pass_notices(
 		&f.store,
 		access.tx.native_mut(),
@@ -1465,6 +1513,7 @@ async fn deliver(
 		sender.task_id,
 		None,
 		None,
+		&files,
 	)
 	.await?;
 	if !touched_queues.is_empty() {
@@ -1621,7 +1670,10 @@ async fn complete_member_tasks(
 			&owner,
 			&key,
 			&completion,
-			crate::store::Publication::by(run.unwrap_or(id), false),
+			crate::store::Publication {
+				run,
+				tracked: false,
+			},
 			None,
 			&[],
 		))
@@ -1888,10 +1940,7 @@ pub(super) async fn deliver_queue_notice(
 			state.cause(),
 		)
 		.await?;
-		if store.keyed_asks_enabled() {
-			work_queues::expert::AskDelivery::bind_initial(&mut **tx, run, &key, member.task)
-				.await?;
-		}
+		work_queues::expert::AskDelivery::bind_initial(&mut **tx, run, &key, member.task).await?;
 		None
 	} else {
 		let message = Message::publish_message(
@@ -2925,6 +2974,19 @@ async fn participate_inner(
 	{
 		return Ok(result);
 	}
+	if op == "report_invalid_input" {
+		let result = taint::report_invalid_input(access, &f.store, run, &input, &key).await?;
+		SubnodeOperationReceipt::save(
+			&mut **access.tx,
+			&access.identity.tenant,
+			run.id,
+			&key,
+			&signature,
+			result.clone(),
+		)
+		.await?;
+		return Ok(result);
+	}
 	if op == "queue_delivery_decide" {
 		let result =
 			work_queues::deliveries::decide(access, f, &mut state, run, &who, &input).await?;
@@ -3240,8 +3302,7 @@ async fn participate_inner(
 	let request_key = format!("team-request:{key}");
 	let request =
 		(op == "topology_request").then(|| Message::keyed_id(run.thread_id, &request_key));
-	let ask_id =
-		(op == "ask" && f.store.keyed_asks_enabled()).then(|| ask_request_id(run.id, &key));
+	let ask_id = (op == "ask").then(|| ask_request_id(run.id, &key));
 	let mut post_body = text.to_owned();
 	let route = match op {
 		"ask" => {
@@ -3418,16 +3479,12 @@ async fn participate_inner(
 		_ => return Err(Error::Forbidden),
 	};
 	let (event, mut notices) = state
-		.append_with_policy(
+		.append(
 			&mut **access.tx,
 			JournalChange::Routed(route),
 			key.clone(),
 			Some(run.task_id),
 			chrono::Utc::now(),
-			topology::journal::AdmissionPolicy {
-				keyed_asks: f.store.keyed_asks_enabled(),
-				..Default::default()
-			},
 		)
 		.await?;
 	if let JournalChange::Refused(reason) = &event.change {
@@ -3845,7 +3902,11 @@ async fn participate_inner(
 				holds_more: more_requests,
 			}),
 			"write_note" => ToolOutcome::TeamAction(TeamActionOutcome::Noted),
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::CapabilityUnapproved,
+				));
+			}
 		}
 	};
 	let waits = outcome.continuation() != ToolContinuation::Continue;
@@ -4242,10 +4303,7 @@ pub(crate) async fn generated(
 		.fetch_one(&mut **access.tx)
 		.await?;
 		admit_notice(access, f, id, &message, &key).await?;
-		if f.store.keyed_asks_enabled() {
-			work_queues::expert::AskDelivery::bind_initial(&mut **access.tx, id, &key, task)
-				.await?;
-		}
+		work_queues::expert::AskDelivery::bind_initial(&mut **access.tx, id, &key, task).await?;
 	}
 	state
 		.change(
@@ -4566,6 +4624,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: topology::journal::State::default(),
+			pending_stop_effects: false,
 			runtime: Runtime::default(),
 		}
 	}
@@ -4841,6 +4900,7 @@ mod tests {
 			message_key: None,
 			planned_completion: None,
 			description: None,
+			deliverable_id: None,
 		};
 		let mut content = String::from("Reply text");
 		append_exchange_summary(&mut content, &[file], key);

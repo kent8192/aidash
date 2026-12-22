@@ -211,20 +211,43 @@ impl ToolCallState {
 	) -> ThinkingState {
 		context.media_inferred_seq = self.media_inferred_seq_before_response;
 		*observed = self.observed_input_seq_before_response;
-		let mut selected_media = Vec::new();
-		for value in self
+		// A fresh read can select the same immutable bytes at a new history
+		// position. Only the latest matching Tool read can still be pending.
+		let latest_read = |selection: &ModelMedia| {
+			context.history.iter().rev().find_map(|entry| {
+				let crate::context::ContextEvent::Tool {
+					media: Some(reference),
+					..
+				} = &entry.event
+				else {
+					return None;
+				};
+				reference
+					.selection
+					.same_source(selection)
+					.then_some(entry.seq)
+			})
+		};
+		// Only legacy deliveries without an anchor need explicit replay.
+		let legacy = self
 			.inferred_selected_media
 			.iter()
-			.filter(|selection| {
-				// Older Runs may have no history anchor for the first delivery.
-				!context.history.iter().any(|entry| {
-					matches!(&entry.event, crate::context::ContextEvent::Tool { media: Some(reference), .. }
-						if reference.selection.same_source(selection))
-				})
-			})
-			.chain(&self.deferred_selected_media)
+			.filter(|item| latest_read(item).is_none());
+		let pending = self
+			.deferred_selected_media
+			.iter()
 			.chain(&self.selected_media)
-		{
+			.filter(|item| {
+				latest_read(item).is_none_or(|seq| {
+					!context
+						.media_replay
+						.omitted
+						.iter()
+						.any(|(key, _)| key.seq == seq)
+				})
+			});
+		let mut selected_media = Vec::new();
+		for value in legacy.chain(pending) {
 			if !selected_media.contains(value) {
 				selected_media.push(value.clone());
 			}
@@ -628,6 +651,27 @@ impl HomePollBackoff {
 	}
 }
 
+/// A retry pause is actionable by a person who passes the Run's ordinary
+/// Resume authorization. Recording this resolver grants no authority.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextRetryResolver {
+	AuthorizedResume,
+}
+
+/// Private detail of the open context retry Intervention. Resume clears this
+/// marker but preserves the rejected request history and pinned retry limit.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextRetryIntervention {
+	pub id: Uuid,
+	pub resolver: ContextRetryResolver,
+	pub rejection_class: String,
+	/// Includes the first rejection, before any retry was used.
+	pub attempts_used: usize,
+	pub retry_limit: u8,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
@@ -674,6 +718,11 @@ pub struct RecoveryState {
 	/// resets it; a second tool-less turn end then reaches the Goal judge.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub plan_not_started_told: bool,
+	/// A provider saw this Run's Skill source envelopes without their integrity pins
+	/// (#2014). Kept for the rest of the Run, so a Worker that renders them pinned
+	/// never resumes it (ADR 0203 rollback boundary).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub public_skill_rendering: bool,
 	/// A new delivery or movement of held work starts a new notice count.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub held_work_revision: Option<u64>,
@@ -699,6 +748,8 @@ pub struct RecoveryState {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub context_reason: Option<crate::context::recovery::Failure>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub context_retry_intervention: Option<ContextRetryIntervention>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub summary_exhaustion: Option<crate::context::recovery::SummaryExhaustion>,
 	/// One person-authorized dispatch, fenced by the consumption count.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -713,7 +764,9 @@ pub struct RecoveryState {
 	/// resume; people never read it, only whether they may decline.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub paused_call: Option<PausedCall>,
-	/// Unassigned Tasks this Run abandoned before it could finish.
+	/// Unassigned Tasks this attempt abandoned before it could finish, as people
+	/// see them on the Run. The Home's own rows decide what the settlement and
+	/// the published answer name (#1952).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub early_abandoned_tasks: Vec<crate::unassigned::UnassignedTask>,
 	/// Calls a person declined, kept until the worker has answered them. Separate from

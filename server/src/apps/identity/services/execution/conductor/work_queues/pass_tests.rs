@@ -69,6 +69,7 @@ async fn queue_card(database: &DatabaseFixture, entries: &[&str]) -> (Store, Ten
 		subnode: None,
 		stream: Some(journal::stream(&mut *tx, card.id).await.unwrap()),
 		state: Default::default(),
+		pending_stop_effects: false,
 		runtime: teams::Runtime::default(),
 	};
 	state
@@ -122,6 +123,7 @@ async fn pass(
 			member: Some("feeder".into()),
 			is_back: false,
 		}),
+		&[],
 	)
 	.await
 	.unwrap();
@@ -222,13 +224,21 @@ async fn retry_failed_item(database: DatabaseFixture) {
 		item: item.clone(),
 		task,
 		budget_refused: false,
+		thread: None,
 	};
 	state
 		.change_in(&store, &mut *tx, dispatch(task.id), "first".into())
 		.await
 		.unwrap();
 	store
-		.transition_in(&mut tx, task.id, task.revision, "alice", TaskStatus::Failed)
+		.transition_in(
+			&mut tx,
+			task.id,
+			task.revision,
+			"alice",
+			TaskStatus::Failed,
+			&crate::apps::execution::repositories::settlement::terminal::Ending::default(),
+		)
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
@@ -275,9 +285,188 @@ async fn retry_failed_item(database: DatabaseFixture) {
 	let attempt = state.state.current_attempt("pages", &item).unwrap();
 	assert_eq!((attempt.item_task, attempt.attempt), (replacement, 2));
 	assert_ne!(
-		item_task_key("k", "pages", &item, 1, 0),
-		item_task_key("k", "pages", &item, 2, 0)
+		item_task_key("k", "pages", &item, 1, 0, None),
+		item_task_key("k", "pages", &item, 2, 0, None)
 	);
+}
+
+#[rstest::rstest]
+fn two_items_and_the_card_settle_apart_under_one_conductor_run(database: DatabaseFuture) {
+	run_settlement_test(database, settle_items_under_one_run);
+}
+
+/// The Conductor's Run ends its items' Tasks and works on. Each item has an
+/// attempt of its own, and the Run's open call belongs to the Run's own end.
+async fn settle_items_under_one_run(database: DatabaseFixture) {
+	use crate::apps::{
+		execution::repositories::settlement::{
+			latest_for_task_in,
+			terminal::{Ending, attempt_in, end_task_in},
+		},
+		workspaces::repositories::{goals, topology::test_fixtures::FixtureEnv},
+	};
+	use aidash_domain::settlement::{AttemptId, QueueItemDisposition, SettlementOutcome};
+
+	async fn end(
+		tx: &mut crate::database::native::Transaction,
+		task: Uuid,
+		run: Uuid,
+		status: TaskStatus,
+	) -> aidash_domain::settlement::SettlementRecord {
+		let locked = goals::locked_task(tx.as_mut(), task).await.unwrap();
+		let attempt = attempt_in(tx.as_mut(), &locked, Some(run)).await.unwrap();
+		let mut update = Query::update();
+		update
+			.table(Alias::new("tasks"))
+			.value_expr(
+				Alias::new("revision"),
+				Expr::col("revision").add(Expr::value(1_i64)),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(task)));
+		end_task_in(
+			tx.as_mut(),
+			&locked,
+			attempt,
+			status,
+			&Ending::default(),
+			&mut update,
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		latest_for_task_in(tx.as_mut(), task)
+			.await
+			.unwrap()
+			.unwrap()
+	}
+
+	let env = FixtureEnv::new(&database, "queue-attempts").await;
+	let mut tx = env.begin().await;
+	let (card, run) = env.seed_conducted_card(&mut tx, "Queue attempts").await;
+	let document = json!({
+		"participants":[
+			{"id":"feeder","agent":"worker@1.0.0","why":"Hand out work"},
+			{"id":"reader","agent":"worker@1.0.0","why":"Read pages"},
+			{"id":"collector","agent":"worker@1.0.0","why":"Collect pages"}
+		],
+		"threads":[
+			{"id":"feed","participants":["feeder","reader"],"writers":["feeder","reader"],"pass":[["feeder","reader"]],"ask":[],"why":"Forward work"},
+			{"id":"collect","participants":["reader","collector"],"writers":["reader","collector"],"pass":[["reader","collector"]],"ask":[],"why":"Forward pages"}
+		],
+		"entry_points":["feeder"],"exit_points":["collector"],"why_entry_exit":"Collect the result",
+		"load_balancing":[{"queue":"pages","members":["reader"],"completion_criteria":"Read","why":"Read pages"}]
+	});
+	env.seed_saved_topology(&mut tx, card, run.id, &document, None)
+		.await;
+	native::query("INSERT INTO invocations (idempotency_key, run_id, tool, input, status, replay_safe, tenant) VALUES ($1, $2, 'workspace_write', '{}', 'STARTED', false, $3)")
+		.bind(format!("{}:write", run.id))
+		.bind(run.id)
+		.bind(env.tenant.as_str())
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let mut items = Vec::new();
+	for item in ["p1", "p2"] {
+		let task = env
+			.store
+			.create_task_in(
+				&mut tx,
+				card,
+				&NewTask {
+					title: item.into(),
+					description: "Read page".into(),
+					goal: None,
+					task_model: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: Some(run.task_id),
+				},
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+		work_queue_signals::mark_work_queue_item(&mut tx, &env.tenant, task.id)
+			.await
+			.unwrap();
+		items.push((item, task.id));
+	}
+	let mut state = journal::read(&mut *tx, card).await.unwrap().unwrap();
+	let mut changes = vec![
+		JournalChange::ParticipantJoined {
+			participant: "feeder".into(),
+			task: Uuid::new_v4(),
+		},
+		JournalChange::Enqueued {
+			queue: "pages".into(),
+			waiter: Some("feeder".into()),
+			wave: Some("w1".into()),
+			items: items
+				.iter()
+				.map(|(item, _)| QueueItemSpec {
+					item_id: (*item).into(),
+					instruction: "Read page".into(),
+					inputs: vec![],
+					completion_criteria: None,
+					evidence_requirements: vec![],
+				})
+				.collect(),
+		},
+	];
+	changes.extend(
+		items
+			.iter()
+			.map(|(item, task)| JournalChange::ItemDispatched {
+				queue: "pages".into(),
+				item: (*item).into(),
+				task: *task,
+				budget_refused: false,
+				thread: None,
+			}),
+	);
+	for (index, change) in changes.into_iter().enumerate() {
+		state
+			.change_in(&env.store, &mut *tx, change, format!("seed-{index}"))
+			.await
+			.unwrap();
+	}
+
+	for ((item, task), status) in items
+		.iter()
+		.zip([TaskStatus::Completed, TaskStatus::Failed])
+	{
+		let settled = end(&mut tx, *task, run.id, status).await;
+		let SettlementOutcome::QueueItemAttempt {
+			queue,
+			item_id,
+			attempt_id,
+			disposition,
+		} = settled.outcome()
+		else {
+			panic!("{settled:?}");
+		};
+		assert_eq!((queue.as_str(), item_id.as_str()), ("pages", *item));
+		assert_eq!(*attempt_id, AttemptId::for_queue_item(*task));
+		assert_eq!(
+			matches!(disposition, QueueItemDisposition::Completed { .. }),
+			status == TaskStatus::Completed
+		);
+		assert!(settled.unrecorded_calls().is_empty());
+		let open: String = native::query_scalar("SELECT status FROM invocations WHERE run_id = $1")
+			.bind(run.id)
+			.scalar_one(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(open, "STARTED", "the Conductor is still in its call");
+	}
+
+	let settled = end(&mut tx, run.task_id, run.id, TaskStatus::Failed).await;
+	assert_eq!(
+		settled.outcome().attempt_id(),
+		Some(AttemptId::for_run(run.id, 0))
+	);
+	assert_eq!(settled.unrecorded_calls().len(), 1);
+	tx.commit().await.unwrap();
 }
 
 #[test]
@@ -524,6 +713,8 @@ async fn exercise_queue(database: DatabaseFixture) {
 			}),
 			playbooks: interaction::StartPlaybooks::Design,
 			scratch_space_id: None,
+			correction: None,
+			share_intended: false,
 		},
 	))
 	.await

@@ -131,13 +131,12 @@ spec:
         - name: installer
           image: {{ $e.installer.image | quote }}
           imagePullPolicy: {{ $e.imagePullPolicy }}
-          command: [python3, -I, /opt/aidash/gvisor_installer.py]
+          command: [/opt/aidash/aidash-node-guard, gvisor-installer, install]
           securityContext: { privileged: true }
           env:
             - name: CLUSTER_NODE_NAME
               valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
             - { name: AIDASH_GVISOR_VERSION, value: {{ $e.gvisor.version | quote }} }
-            - { name: AIDASH_GVISOR_SHA, value: {{ $e.gvisor.sha256 | quote }} }
             - { name: AIDASH_GVISOR_LABEL, value: {{ $e.gvisor.label | quote }} }
             - { name: AIDASH_GVISOR_INSTALLED_LABEL, value: {{ $e.gvisor.installedLabel | quote }} }
             - { name: AIDASH_RUNSC_ROOT, value: {{ $e.paths.runscRoot | quote }} }
@@ -171,7 +170,7 @@ spec:
         - name: guard
           image: {{ $e.guard.image | quote }}
           imagePullPolicy: {{ $e.imagePullPolicy }}
-          command: [python3, -I, /opt/aidash/node_guard.py, watch]
+          command: [/opt/aidash/aidash-node-guard, watch]
           securityContext: { privileged: true }
           env:
             - { name: AIDASH_SANDBOX_NAMESPACE, value: {{ $sandbox | quote }} }
@@ -188,17 +187,7 @@ spec:
             - { name: AIDASH_SENTRY_BINARIES, value: {{ toJson $sentries | quote }} }
           readinessProbe:
             exec:
-              command:
-                - python3
-                - -c
-                - |
-                  import fcntl
-                  f = open('{{ $guardState }}/watch.lock', 'a')
-                  try:
-                      fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                  except BlockingIOError:
-                      exit(0)
-                  exit(1)
+              command: [/opt/aidash/aidash-node-guard, ready]
             periodSeconds: 5
           volumeMounts:
             - { name: node-cache, mountPath: {{ $nodeCache }} }
@@ -256,7 +245,7 @@ rules:
     verbs: [patch]
   - apiGroups: [""]
     resources: [pods/exec]
-    verbs: [create]
+    verbs: [get, create]
   - apiGroups: [""]
     resources: [pods/log]
     verbs: [get]
@@ -281,7 +270,7 @@ rules:
     verbs: [get, list]
   - apiGroups: [""]
     resources: [pods/exec]
-    verbs: [create]
+    verbs: [get, create]
 {{- if $e.pods.storageClassName }}
 ---
 # The Runner reads the storage the cluster can still provision for Task
@@ -371,7 +360,7 @@ metadata:
   name: {{ $name }}-profile
 data:
   profile.json: |-
-    {{- $runner := dict "journal" "/var/lib/aidash/journal" "namespace" $sandbox "image" $image "runtime_class" $runtime "kubectl" "/usr/local/bin/kubectl" "listen_host" "0.0.0.0" "listen_port" 8949 "node_selector" $selector "tolerations" $tolerations "node_guard" (dict "namespace" $trusted "selector" (printf "aidash.run/guard=%s" .Release.Name) "container" "guard" "command" (list "python3" "-I" "/opt/aidash/node_guard.py")) }}
+    {{- $runner := dict "journal" "/var/lib/aidash/journal" "namespace" $sandbox "image" $image "runtime_class" $runtime "kubectl" "/usr/local/bin/kubectl" "listen_host" "0.0.0.0" "listen_port" 8949 "node_selector" $selector "tolerations" $tolerations "node_guard" (dict "namespace" $trusted "selector" (printf "aidash.run/guard=%s" .Release.Name) "container" "guard" "command" (list "/opt/aidash/aidash-node-guard")) }}
     {{- if hasKey $e.runner "uncertainRetentionSeconds" }}{{- $_ := set $runner "uncertain_retention_seconds" $e.runner.uncertainRetentionSeconds }}{{- end }}
     {{- with $e.runner.externalAgentJobs }}
     {{- if .enabled }}
@@ -419,6 +408,7 @@ data:
     {{- toJson (mergeOverwrite (deepCopy $e.limits) $profile) | nindent 4 }}
   {{- if $e.pods.enabled }}
   execution-pods.json: |-
+    {{- if not (has $e.pods.helperBaseAbi (list "" "rust" "python")) }}{{ fail "invalid helperBaseAbi" }}{{ end }}
     {{- $helper := required "execution.pods.helperImage must be digest pinned" $e.pods.helperImage -}}
     {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $helper) -}}{{ fail "execution.pods.helperImage must be digest pinned" }}{{- end -}}
     {{- $proxy := $e.pods.proxy.endpoint -}}
@@ -446,6 +436,8 @@ data:
           "max_command_slots" (int $e.pods.maxCommandSlots) "max_cpu" (int $e.pods.maxCpu) "max_memory_bytes" (int64 $e.pods.maxMemoryBytes)
           "max_capacity_bytes" (int64 $e.pods.maxCapacityBytes) "proxy_endpoint" $proxy
           "proxy_namespace" $proxyNamespace "proxy_selector" $proxySelector -}}
+    {{- if $e.pods.helperBaseAbi -}}{{- $_ := set $pods "helper_base_abi" $e.pods.helperBaseAbi -}}{{- end -}}
+    {{- if $e.pods.helperManifest -}}{{- $_ := set $pods "helper_manifest" $e.pods.helperManifest -}}{{- end -}}
     {{- if $tenantProxies -}}{{- $_ := set $pods "tenant_proxy_endpoints" $tenantProxies -}}{{- end -}}
     {{- if $e.pods.storageClassName -}}{{- $_ := set $pods "storage_class" $e.pods.storageClassName -}}{{- end -}}
     {{- toJson $pods | nindent 4 }}
@@ -480,7 +472,7 @@ spec:
           image: {{ $e.runner.image | quote }}
           imagePullPolicy: {{ $e.imagePullPolicy }}
           command: {{ include "aidash.enrolCommand" (dict "root" $ "role" "runner") }}
-          args: [python3, -I, /opt/aidash/control.py]
+          args: [/opt/aidash/aidash-runner]
           env:
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/profile.json }
             {{- if $e.pods.enabled }}

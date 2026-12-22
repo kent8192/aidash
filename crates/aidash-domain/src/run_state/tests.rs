@@ -355,6 +355,45 @@ fn early_abandoned_tasks_require_a_worker_that_can_preserve_them() {
 	assert!(decode(RunPhase::Thinking, pending).is_ok());
 }
 
+#[test]
+fn a_public_skill_rendering_keeps_pinned_renderers_away_for_the_rest_of_the_run() {
+	// Arrange: a provider saw the Run's Skill envelopes without their pins (#2014).
+	let state = RunState::Thinking(ThinkingState::default());
+	let recovery = RecoveryState {
+		public_skill_rendering: true,
+		..Default::default()
+	};
+	let pinned_renderer: Vec<_> = PersistedCapability::ALL
+		.iter()
+		.copied()
+		.filter(|capability| *capability != PersistedCapability::PublicSkillRendering)
+		.collect();
+
+	// Act
+	let pending = encode(&state, &recovery).unwrap();
+	let requires = StateRequirements::from_pending(&pending).unwrap();
+
+	// Assert: only a Worker that renders envelopes without pins may lease it, the
+	// marker survives a reload, and an envelope that omits the requirement is corrupt.
+	assert_eq!(requires.names(), ["public_skill_rendering"]);
+	assert_eq!(requires.unmet(&pinned_renderer), ["public_skill_rendering"]);
+	assert!(requires.unmet(PersistedCapability::supported()).is_empty());
+	let (_, reloaded) = decode(RunPhase::Thinking, pending.clone()).unwrap();
+	assert!(reloaded.public_skill_rendering);
+	let mut short = pending;
+	short.as_object_mut().unwrap().remove("requires");
+	assert!(matches!(
+		decode(RunPhase::Thinking, short).unwrap_err(),
+		Error::Invalid(message) if message.contains("does not cover")
+	));
+	assert!(
+		encode(&state, &RecoveryState::default())
+			.unwrap()
+			.get("requires")
+			.is_none()
+	);
+}
+
 #[rstest::rstest]
 #[case::parked_participant(true)]
 #[case::refused_conductor(false)]

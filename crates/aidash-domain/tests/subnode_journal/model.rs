@@ -693,7 +693,6 @@ mod requests {
 	use std::sync::{Arc, Mutex};
 
 	const ACTIVE: AdmissionPolicy = AdmissionPolicy {
-		keyed_asks: true,
 		conductor_requests: true,
 	};
 	const CARD: Uuid = Uuid::from_u128(0xca7d);
@@ -2412,7 +2411,6 @@ mod held_requests {
 	use aidash_domain::conductor_request::{ConductorRequestId, RequestStage};
 
 	const ACTIVE: AdmissionPolicy = AdmissionPolicy {
-		keyed_asks: true,
 		conductor_requests: true,
 	};
 	const CARD: Uuid = Uuid::from_u128(0xca7d);

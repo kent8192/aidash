@@ -471,6 +471,24 @@ impl ItemExecution {
 		}
 	}
 
+	/// Start a Breaker Hold retry of this failed item (#1849). The attempt
+	/// starts over, but the previous Participants stay recorded, so each
+	/// replacement Task continues from its predecessor's Task Layer. So does
+	/// what a Migration learned about lost outcomes (ADR 0213).
+	pub fn retry(&mut self, revision: i64) {
+		let previous = std::mem::replace(
+			self,
+			Self::new(self.item_id.clone(), revision, self.entries.clone()),
+		);
+		self.participants = previous.participants;
+		self.submitter_task = previous.submitter_task;
+		self.source_link = previous.source_link;
+		self.history = previous.history;
+		self.next_seq = previous.next_seq;
+		self.outcome_warnings = previous.outcome_warnings;
+		self.push_event("retry", None, None, None, None, None, None);
+	}
+
 	pub fn replace_participant(&mut self, name: &str) {
 		if let Some(old) = self
 			.participants

@@ -8,10 +8,11 @@ pub(crate) mod dependency_outages;
 pub(crate) mod external_agent_history;
 pub(crate) mod inference;
 mod inspection;
-mod invocation_records;
+pub(crate) mod invocation_records;
 pub(crate) use invocation_records::{LostCall, LostOutcome};
 mod run_progress;
 pub(crate) mod safety_stops;
+pub(crate) mod settlement;
 pub(crate) mod task_evidence;
 pub(crate) mod task_pods;
 
@@ -62,8 +63,6 @@ pub mod generation_remote_usage;
 pub(crate) mod cache;
 mod inference_usage;
 pub(crate) use inference_usage::InferenceUsage;
-pub(crate) mod estimate_calibration;
-pub(crate) use estimate_calibration::EstimateCalibrationSample;
 
 pub(crate) mod url_intents;
 

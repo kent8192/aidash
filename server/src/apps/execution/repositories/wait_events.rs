@@ -178,6 +178,27 @@ mod tests {
 		assert_eq!(next.entries.len(), 2);
 	}
 	#[test]
+	fn a_team_wait_matches_terminal_statuses_and_deliverable_duty_events() {
+		let member = Uuid::from_u128(42);
+		let sql = |tasks: Vec<Uuid>| {
+			matching(Uuid::nil(), 0, &WaitFilter::TeamTasks { tasks })
+				.column(Alias::new("generation"))
+				.to_string(PostgresQueryBuilder)
+		};
+		let watched = sql(vec![member]);
+		for status in ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"] {
+			assert!(
+				watched.contains(&format!("thread_task:{member}:{status}")),
+				"missing {status} in {watched}"
+			);
+		}
+		assert!(watched.contains("duty_events"), "{watched}");
+		assert!(watched.contains("duty_plan_waits"), "{watched}");
+		let empty = sql(vec![]);
+		assert!(!empty.contains("thread_task:"), "{empty}");
+		assert!(empty.contains("duty_events"), "{empty}");
+	}
+	#[test]
 	fn wait_filter_sql_escapes_literal_underscore() {
 		let sql = Query::select()
 			.expr(Expr::value(1))

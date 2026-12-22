@@ -13,6 +13,8 @@ use aidash_domain::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+mod latest_policies;
+
 const NODE: &str = "aidash://local";
 
 /// SHA-256 of the serialized Entries built by ea1b2a69ef, using the same
@@ -121,7 +123,7 @@ fn historical_conductor_declarations_keep_their_bytes() {
 }
 
 /// Every declaration served before Conductor Requests (ADR 0240, 7f1d1f8538)
-/// keeps its exact bytes: Agents pinned to Conductor 0.1.3 to 0.1.14 and
+/// keeps its exact bytes: Agents pinned to Conductor 0.1.3 to 0.1.16 and
 /// their tool versions never see the new fields.
 #[test]
 fn declarations_before_conductor_requests_keep_their_bytes() {
@@ -147,12 +149,13 @@ fn declarations_before_conductor_requests_keep_their_bytes() {
 	}
 	// The new versions exist beside them.
 	for reference in [
-		"aidash.conductor@0.1.15",
-		"aidash.conducting-guide@0.1.15",
+		"aidash.conductor@0.1.17",
+		"aidash.conducting-guide@0.1.17",
 		"aidash.topology_apply@1.5.0",
 		"aidash.task_plan_apply@1.4.0",
 		"aidash.task_plan_reject@1.1.0",
 		"aidash.request_reply@1.0.0",
+		"aidash.human_request@1.2.0",
 	] {
 		assert!(actual.contains_key(reference), "{reference}");
 		assert!(!expected.contains_key(reference), "{reference}");
@@ -173,7 +176,7 @@ fn compare_develop_builtin_declarations() {
 		.chain(legacy_task_model_entries(&validation, NODE).unwrap())
 		.chain(legacy_memory_and_skill_entries(&validation, NODE).unwrap())
 		.chain(legacy_conducted_tool_entries(&validation, NODE).unwrap())
-		.chain(legacy_human_entries(&validation, NODE).unwrap())
+		.chain(pinned_human_entries(&validation, NODE).unwrap())
 		.collect::<Vec<_>>();
 	let mut seen = std::collections::BTreeSet::new();
 	let mut changed = vec![];
@@ -390,6 +393,7 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			+ NODE_TOOLS.len()
 			+ NOTIFY_TOOLS.len()
 			+ EVENT_TOOLS.len()
+			+ COLLECTION_TOOLS.len()
 			+ aidash_domain::tool::conductor::TOOLS.len()
 			// The legacy-only declarations the pinned 0.1.3/0.1.4 bind.
 			+ aidash_domain::tool::conductor::LEGACY_TOOLS
@@ -401,6 +405,9 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			+ aidash_domain::tool::configurator::TOOLS.len()
 			// The Workspace tools the Thread tools replace stay declared (#1008).
 			+ aidash_domain::tool::thread_tools::WORKSPACE_TOOLS.len()
+			// The Conductor's Breaker Hold resume (#1849).
+			+ 1
+			+ aidash_domain::tool::conductor::DECISION_TOOLS.len()
 			+ 4
 	);
 	let specifications = validation.node_specifications();
@@ -479,8 +486,12 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
-	let reading_conductor =
-		conductor::definitions_for_version(NODE, conductor::READING_VERSION).unwrap();
+	let decisions_conductor =
+		conductor::definitions_for_version(NODE, conductor::DECISIONS_VERSION).unwrap();
+	let breaker_hold_conductor =
+		conductor::definitions_for_version(NODE, conductor::BREAKER_HOLD_VERSION).unwrap();
+	let media_evidence_conductor =
+		conductor::definitions_for_version(NODE, conductor::MEDIA_EVIDENCE_VERSION).unwrap();
 	let settlement_conductor =
 		conductor::definitions_for_version(NODE, conductor::SETTLEMENT_VERSION).unwrap();
 	let migration_conductor =
@@ -517,7 +528,9 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
-		reading_conductor.as_slice(),
+		decisions_conductor.as_slice(),
+		breaker_hold_conductor.as_slice(),
+		media_evidence_conductor.as_slice(),
 		settlement_conductor.as_slice(),
 		migration_conductor.as_slice(),
 		ask_verification_conductor.as_slice(),
@@ -609,6 +622,7 @@ fn registry_selection_keeps_each_published_tool_pin_unique_and_builtin() {
 			&["1.0.0", "1.1.0", "1.2.0", "1.3.0"][..],
 		),
 		("aidash.playbook_read", &["1.0.0", "1.1.0"][..]),
+		("aidash.human_request", &["1.0.0", "1.1.0", "1.2.0"][..]),
 		(
 			"aidash.topology_check",
 			&["1.0.0", "1.1.0", "1.2.0", "1.3.0"][..],
@@ -658,7 +672,25 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			(conductor::MIGRATION_VERSION, latest, true),
 			(conductor::SETTLEMENT_VERSION, latest, true),
 			(
-				conductor::READING_VERSION,
+				conductor::MEDIA_EVIDENCE_VERSION,
+				if name == "task_plan_apply" {
+					"1.3.0"
+				} else {
+					"1.4.0"
+				},
+				true,
+			),
+			(
+				conductor::BREAKER_HOLD_VERSION,
+				if name == "task_plan_apply" {
+					"1.3.0"
+				} else {
+					"1.4.0"
+				},
+				true,
+			),
+			(
+				conductor::DECISIONS_VERSION,
 				if name == "task_plan_apply" {
 					"1.3.0"
 				} else {
@@ -690,7 +722,9 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				&& matches!(
 					version,
 					conductor::VERSION
-						| conductor::READING_VERSION
+						| conductor::DECISIONS_VERSION
+						| conductor::BREAKER_HOLD_VERSION
+						| conductor::MEDIA_EVIDENCE_VERSION
 						| conductor::SETTLEMENT_VERSION
 						| conductor::MIGRATION_VERSION
 				) {
@@ -760,6 +794,30 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 		),
 		(
 			conductor::MIGRATION_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::SETTLEMENT_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::MEDIA_EVIDENCE_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::BREAKER_HOLD_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::DECISIONS_VERSION,
 			"1.1.0",
 			"1.3.0",
 			json!(["id"]),

@@ -305,7 +305,7 @@ async fn each_attempt_checks_before_reservation_and_resolves_its_credential_only
 	for (scope, attempt) in access.scopes.lock().unwrap().iter().zip(attempts) {
 		assert!(scope.is_decision());
 		let inference = scope.inference.as_ref().unwrap();
-		assert_eq!(inference.max_output_tokens, 0);
+		assert_eq!(inference.max_output_tokens, None);
 		assert_eq!(inference.call, Some(attempt));
 	}
 	// Revocation after preparation fails the dispatch before any request.

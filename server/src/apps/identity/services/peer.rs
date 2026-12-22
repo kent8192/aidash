@@ -520,6 +520,7 @@ pub(crate) async fn task_models_for(
 				Err(
 					crate::Error::TaskModel(_)
 					| crate::Error::Forbidden
+					| crate::Error::ForbiddenBecause(_)
 					| crate::Error::AuthorityRefused(_),
 				) => continue,
 				Err(other) => return Err(other),

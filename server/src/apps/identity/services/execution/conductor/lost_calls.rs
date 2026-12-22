@@ -17,7 +17,9 @@ impl WorkerAuthority {
 		if run.agent_id != aidash_domain::tool::conductor::ID
 			|| !run.is_local(f.config.deployment.as_str())
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CapabilityUnapproved,
+			));
 		}
 		let lease = self.access.read().await;
 		let mut access = Access::under_lease(&lease).await?;

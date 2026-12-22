@@ -9,9 +9,8 @@ use serde::{Deserialize, Serialize};
 /// found so far with a cursor (#1168 decision 10).
 pub const DEFAULT_SEARCH_SECONDS: u64 = 5;
 /// The longest slice a Deployment may set. It protects the Runner's file
-/// call: the file helper is stopped after 30 s (`FILE_OPERATION_SECONDS` in
-/// `runner/files_v2.py`) and its `kubectl exec` after 45 s, and a slice that
-/// ran into either would be refused instead of answering. A slice checks the
+/// call. The file helper stops after 30 s and the exec request after 45 s.
+/// Reaching either deadline would fail the call. A slice checks the
 /// clock between lines and files, so it ends within the line being read;
 /// 20 s leaves 10 s of the helper's budget for that line, the walk to it and
 /// the answer. A longer slice needs a longer helper budget, not a setting.

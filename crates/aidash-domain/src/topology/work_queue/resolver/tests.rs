@@ -108,7 +108,10 @@ fn releasing_overlapping_gates_exposes_the_next_dispatch_condition() {
 	q.record_acp_sign_in_required("other", profile.clone(), "request".into());
 	q.record_acp_allowance_exhausted("other", &profile, Some("unknown".into()), "limit".into());
 	q.stopped = true;
-	q.circuit_breaker.tripped = true;
+	q.circuit_breaker.hold = Some(crate::topology::work_queue::BreakerHold {
+		reason: "test breaker hold".into(),
+		failed_items: std::collections::BTreeSet::from(["other".into()]),
+	});
 	let until = NOW + chrono::Duration::seconds(1);
 	q.scaler.dispatch_hold_until = Some(until);
 	let mut input = DispatchAdmission {
@@ -126,7 +129,7 @@ fn releasing_overlapping_gates_exposes_the_next_dispatch_condition() {
 	check(&q, input, Gate::QueueClosed);
 	q.stopped = false;
 	check(&q, input, Gate::CircuitBreakerOpen);
-	q.circuit_breaker.tripped = false;
+	q.circuit_breaker.hold = None;
 	check(
 		&q,
 		input,

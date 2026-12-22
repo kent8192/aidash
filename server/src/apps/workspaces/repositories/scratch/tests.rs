@@ -1263,3 +1263,103 @@ async fn a_second_first_use_skips_the_heartbeat_instead_of_waiting(
 	assert_eq!(used.timestamp_micros(), first_use.timestamp_micros());
 	check.rollback().await.unwrap();
 }
+
+#[rstest]
+#[tokio::test]
+async fn heartbeat_gateway_and_rollback_preserve_wipe_order(#[future] database: DatabaseFixture) {
+	use reinhardt::db::migrations::{
+		FilesystemSource, MigrationSource, executor::DatabaseMigrationExecutor,
+	};
+	let database = database.await;
+	let tenant = database.tenant("scratch-a").await;
+	let now = Utc::now();
+	let mut space = ScratchSpace {
+		is_default: false,
+		id: Uuid::new_v4(),
+		node: NodeName::derived("scratch-a"),
+		name: "First use".into(),
+		creator: "alice".into(),
+		state: ScratchState::Active,
+		revision: 0,
+		wipe_generation: 0,
+		wipe_completed_generation: 0,
+		settings: ScratchSettings::default(),
+		members: BTreeSet::new(),
+		created_at: now,
+		last_used_at: now,
+	};
+
+	space.wipe_generation = 1;
+	let later = ScratchSpace {
+		id: Uuid::new_v4(),
+		name: "Second".into(),
+		last_used_at: now + chrono::Duration::minutes(4),
+		..space.clone()
+	};
+	let mut tx = database.begin_in(&tenant).await;
+	for row in [&space, &later] {
+		insert(&mut *tx, "scratch-a", row).await.unwrap();
+	}
+	let used = now + chrono::Duration::minutes(6);
+	touch(&mut *tx, "scratch-a", space.id, used).await.unwrap();
+	touch(
+		&mut *tx,
+		"scratch-a",
+		later.id,
+		now + chrono::Duration::minutes(2),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let url = crate::apps::execution::test_database::with_login(&database.url, "aidash_egress");
+	let gateway = crate::database::native::Pool::from(sqlx::PgPool::connect(&url).await.unwrap());
+	let mut tx = gateway.begin(&tenant).await.unwrap();
+	assert_eq!(
+		read(&mut *tx, "scratch-a", space.id)
+			.await
+			.unwrap()
+			.unwrap()
+			.last_used_at
+			.timestamp_micros(),
+		used.timestamp_micros()
+	);
+	tx.commit().await.unwrap();
+	let migration = FilesystemSource::new(
+		std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"),
+	)
+	.all_migrations()
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|m| m.app_label == "workspaces" && m.name == "0146_scratch_space_heartbeats")
+	.unwrap();
+	DatabaseMigrationExecutor::new(database.owner_connection.clone())
+		.rollback_migrations(&[migration])
+		.await
+		.unwrap();
+	let mut check = database.begin_in(&tenant).await;
+	let sql = Query::select()
+		.columns(["id", "last_used_at"].map(Alias::new))
+		.from(Alias::new("scratch_spaces"))
+		.and_where(Expr::col("wipe_generation").gt(0))
+		.order_by("last_used_at", reinhardt::query::Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let rows = crate::database::native::query(&sql)
+		.fetch_all(&mut *check)
+		.await
+		.unwrap();
+	assert_eq!(rows.len(), 2);
+	for (row, (id, time)) in rows
+		.iter()
+		.zip([(later.id, later.last_used_at), (space.id, used)])
+	{
+		assert_eq!(row.try_get::<Uuid>("id").unwrap(), id);
+		assert_eq!(
+			row.try_get::<chrono::DateTime<Utc>>("last_used_at")
+				.unwrap()
+				.timestamp_micros(),
+			time.timestamp_micros()
+		);
+	}
+	check.rollback().await.unwrap();
+}

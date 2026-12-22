@@ -442,6 +442,27 @@ pub enum RunActivity {
 }
 
 impl RunActivity {
+	/// Whether the Run is suspended on something other than a person's answer.
+	pub fn waits_on_system(&self) -> bool {
+		match self {
+			Self::Runnable | Self::Terminal { .. } => false,
+			Self::Suspended(resolver) => match resolver {
+				WaitResolver::HumanRequest { .. } | WaitResolver::CapabilityApproval { .. } => {
+					false
+				}
+				WaitResolver::Timer { .. }
+				| WaitResolver::Operation { .. }
+				| WaitResolver::ActivationWatch { .. }
+				| WaitResolver::CardSettle { .. }
+				| WaitResolver::Intervention { .. }
+				| WaitResolver::IdentityAutoRecovery { .. }
+				| WaitResolver::TenantDeletion { .. }
+				| WaitResolver::AwaitingConductorDecision { .. }
+				| WaitResolver::PendingConductorDelivery { .. } => true,
+			},
+		}
+	}
+
 	/// Derive the authoritative activity and blocking [`WaitResolver`].
 	///
 	/// Precedence when states overlap (ADR 0231 §1):

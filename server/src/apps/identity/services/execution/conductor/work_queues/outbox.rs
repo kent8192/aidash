@@ -522,7 +522,7 @@ async fn verify_recipient_permissions(
 			reader.finish_borrow().await?;
 			return check;
 		}
-		Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => {}
+		Ok(None) | Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 		Err(err) => return Err(err),
 	}
 	Ok(Some(if has_execution_grant(&mut **tx, run.id).await? {
@@ -2479,6 +2479,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		saved.runtime.conductor = conductor;
@@ -2526,7 +2527,7 @@ mod tests {
 			}),
 			[item_id]
 		);
-		q_rt.state.bind_child_task(item_id, child_task);
+		q_rt.state.bind_child_task(item_id, child_task, None);
 		q_rt.state.record_success(item_id, None, None);
 		let delivery_id = Uuid::new_v4();
 		let mut exec = ItemExecution::new(item_id, 1, BTreeSet::from([member.into()]));
@@ -3656,5 +3657,90 @@ mod tests {
 			super::super::item_notice_key(first, "pages", "page-1", "queue", 0)
 		);
 		assert_ne!(card_notice_key(first, &raw), card_notice_key(second, &raw));
+	}
+
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn conductor_notice_refuses_a_busy_conductor_instead_of_waiting(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let item_thread = fx.create_thread("ItemThread").await;
+		let conductor_thread = fx.create_thread("ConductorThread").await;
+		let (item_task, _) = fx
+			.seed_member_run(item_thread, "item", SeedState::Live)
+			.await;
+		let (_, conductor_run) = fx
+			.seed_member_run(conductor_thread, "conductor", SeedState::Live)
+			.await;
+		let mut saved = empty_saved(collector_topology(), Some(conductor_run));
+		add_completed_item(
+			&mut saved,
+			"pages",
+			"worker",
+			"p1",
+			"w1",
+			item_task,
+			"collector",
+		);
+		{
+			let exec = saved
+				.runtime
+				.queues
+				.get_mut("pages")
+				.unwrap()
+				.executions
+				.get_mut("p1")
+				.unwrap();
+			exec.deliveries.clear();
+			exec.pending_notices.push(PendingItemNotice {
+				recipient: None,
+				messages: vec!["page 1 done".into()],
+			});
+		}
+
+		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
+		RunInput::locked_run(&mut *holder, conductor_run)
+			.await
+			.unwrap();
+
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let err = tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			reconcile(&mut access, &fx.store, fx.card_id, &mut saved),
+		)
+		.await
+		.expect("outbox reconcile waited on a busy Conductor Run")
+		.unwrap_err();
+		assert!(
+			err.has_database_code("55P03") && err.is_transient_database(),
+			"{err:?}"
+		);
+		let _ = access.finish(Err::<(), _>(err)).await;
+		{
+			let q = &saved.runtime.queues["pages"];
+			assert_eq!(q.state.items["p1"].status, QueueItemStatus::Completed);
+			let exec = &q.executions["p1"];
+			assert_eq!(exec.phase, ItemPhase::Completed);
+			assert_eq!(exec.pending_notices.len(), 1);
+		}
+		holder.rollback().await.unwrap();
+
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let changed = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		assert!(changed);
+		assert_eq!(run_input_count(&mut **access.tx, conductor_run).await, 1);
+
+		let repeated = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		assert!(!repeated);
+		assert_eq!(run_input_count(&mut **access.tx, conductor_run).await, 1);
+		let exec = &saved.runtime.queues["pages"].executions["p1"];
+		assert_eq!(exec.phase, ItemPhase::Completed);
+		assert!(exec.pending_notices.is_empty());
+		access.finish(Ok(())).await.unwrap();
 	}
 }

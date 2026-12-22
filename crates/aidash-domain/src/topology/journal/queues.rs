@@ -31,6 +31,9 @@ impl State {
 			| Evaluated { queue, .. }
 			| LimitChanged { queue, .. }
 			| HoldReleased { queue, .. }
+			| PilotGateRecorded { queue, .. }
+			| TaintHoldsRecorded { queue, .. }
+			| BreakerResumed { queue, .. }
 			| Readmitted { queue, .. }
 			| ItemMigrated { queue, .. }
 			| JudgeLease { queue, .. }
@@ -53,7 +56,7 @@ impl State {
 			.as_bytes(),
 		);
 		let q = self.queues.get_mut(name).ok_or(Refusal::UnknownQueue)?;
-		if q.state.stopped {
+		if q.state.stopped && !matches!(change, QueueDelivered { .. }) {
 			return Err(Refusal::Stopped);
 		}
 		match change {
@@ -260,9 +263,10 @@ impl State {
 				item,
 				task,
 				budget_refused,
+				thread,
 				..
 			} => {
-				if q.has_earlier_runnable_item(item) {
+				if q.next_runnable(now) != Some(item.as_str()) {
 					return Err(Refusal::Invalid("Dispatch skipped an eligible item".into()));
 				}
 				// A correction with an ended Task must take a fresh slot. Its
@@ -289,12 +293,16 @@ impl State {
 				if !self.used_tasks.insert(*task) {
 					return Err(Refusal::DuplicateTask);
 				}
-				q.state.bind_child_task(item, *task);
+				q.state.bind_child_task(item, *task, *thread);
 				// Keep prior bindings on their attempt for late Run acknowledgements.
 				// They cannot receive work or contribute evidence on the new Task.
 				if q.attempts.contains_key(item)
 					&& let Some(exec) = q.executions.get_mut(item)
 				{
+					if exec.phase.is_terminal() {
+						let rev = exec.revision;
+						exec.retry(rev);
+					}
 					exec.participants.clear();
 					exec.judge_until = None;
 					exec.judge_not_yet_attempts = 0;
@@ -306,6 +314,7 @@ impl State {
 			Taken {
 				tasks,
 				budget_refused,
+				thread,
 				..
 			} => {
 				let ids = q.state.next_dispatch_batch(DispatchAdmission {
@@ -322,7 +331,7 @@ impl State {
 					if !self.used_tasks.insert(*task) {
 						return Err(Refusal::DuplicateTask);
 					}
-					q.state.bind_child_task(item, *task);
+					q.state.bind_child_task(item, *task, *thread);
 					start_attempt(q, item, *task);
 				}
 				q.last_evaluated_at.get_or_insert(now);
@@ -344,13 +353,18 @@ impl State {
 				{
 					return Err(Refusal::StaleHolder);
 				}
-				// Readmission uses the same recorded window as a fresh start.
-				// The record itself identifies the correction being resumed.
-				if q.state.available_slots(DispatchAdmission {
-					budget_refused: false,
-					capacity_waiting: q.capacity_waiting,
-					now,
-				}) == 0 || q.has_earlier_runnable_item(item)
+				// Readmission uses the same recorded window and unified admission
+				// decision as a fresh start. The host brings the item back, so a
+				// correction needs no reply to be its own candidate.
+				let next = q
+					.state
+					.next_runnable(|id| id == item || q.correction_ready(id), now);
+				if next != Some(item.as_str())
+					|| q.state.available_slots(DispatchAdmission {
+						budget_refused: false,
+						capacity_waiting: q.capacity_waiting,
+						now,
+					}) == 0
 				{
 					return Err(Refusal::Invalid(
 						"Readmission must take the first eligible slot".into(),
@@ -759,6 +773,29 @@ impl State {
 					q.state.resume_after_outage();
 				}
 			}
+			PilotGateRecorded { gate, events, .. } => q
+				.state
+				.record_pilot(gate, events)
+				.map_err(|error| Refusal::Invalid(error.to_string()))?,
+			TaintHoldsRecorded { items, .. } => {
+				if !items.iter().all(|id| q.state.items.contains_key(id)) {
+					return Err(Refusal::UnknownItem);
+				}
+				q.state.taint_held.clone_from(items);
+			}
+			BreakerResumed { by, .. } => {
+				let by = match by {
+					LiftBy::Person { subject } if !subject.is_empty() => BreakerResumer::Person,
+					LiftBy::Person { .. } => return Err(Refusal::PersonRequired),
+					LiftBy::Agent => BreakerResumer::Conductor,
+				};
+				q.state
+					.resume_breaker(by)
+					.map_err(|refusal| match refusal {
+						ResumeRefusal::PersonRequired => Refusal::PersonRequired,
+						ResumeRefusal::NotHeld => Refusal::Invalid(refusal.message().into()),
+					})?;
+			}
 			_ => return Err(Refusal::UnknownQueue),
 		}
 		Ok((vec![], vec![]))
@@ -849,7 +886,8 @@ impl State {
 		if let Some(row) = q.state.items.get_mut(item) {
 			row.attempts = row.attempts.saturating_add(1);
 		}
-		q.state.bind_child_task(item, task);
+		// The successor works in the same Item Output Folder.
+		q.state.bind_child_task(item, task, None);
 		start_attempt(q, item, task);
 		if let Some(exec) = q.executions.get_mut(item) {
 			// Seats bind again on the successor's Tasks; what they produced stays.
@@ -903,7 +941,7 @@ impl State {
 			}
 			i.attempts
 		};
-		let circuit_cancelled = outcome.settle_item_with_cancelled(&mut q.state, item)?;
+		outcome.settle_item(&mut q.state, item)?;
 		if !matches!(outcome, Outcome::CapacityReturned) {
 			q.settled_trees.push((task, now));
 		}
@@ -1001,16 +1039,6 @@ impl State {
 				}
 			}
 		}
-		for sibling in circuit_cancelled {
-			self.cancel_item_with_effects(
-				queue_name,
-				&sibling,
-				"Circuit breaker tripped.",
-				now,
-				true,
-				&mut effects,
-			);
-		}
 		for (run, run_task) in runs_to_cancel {
 			self.record_unconfirmed_end(UnconfirmedEnd {
 				kind: EndKind::Run,
@@ -1036,17 +1064,44 @@ impl Queue {
 	}
 
 	/// Corrections become runnable when the pending delivery reaches the
-	/// Journal. They compete with fresh items in the same item ID order.
-	fn has_earlier_runnable_item(&self, item: &str) -> bool {
+	/// Journal, and compete with the other items in the queue's one order.
+	fn next_runnable(&self, now: DateTime<Utc>) -> Option<&str> {
 		self.state
-			.items
-			.values()
-			.take_while(|i| i.item_id.as_str() < item)
-			.any(|i| {
-				i.status == QueueItemStatus::Pending
-					&& !i.judgment_hold
-					&& (!i.awaiting_correction || self.correction_ready(&i.item_id))
-			})
+			.next_runnable(|id| self.correction_ready(id), now)
+	}
+
+	/// The gate events one input leads to, with the corrections that are ready
+	/// among the waiting items.
+	pub fn decide_pilot(
+		&self,
+		queue: &crate::settlement::QueueId,
+		input: &crate::settlement::PilotGateInput,
+		now: DateTime<Utc>,
+	) -> Result<Vec<crate::settlement::PilotGateEvent>, crate::settlement::GateRefusal> {
+		self.state
+			.decide_pilot_with_corrections(queue, input, |id| self.correction_ready(id), now)
+	}
+}
+
+impl Queue {
+	/// The gate events the queue's current rows lead to, with the corrections
+	/// that are ready among the waiting items.
+	pub fn observe_pilot(
+		&self,
+		queue: &crate::settlement::QueueId,
+		config: crate::settlement::PilotGateConfig,
+		endpoints: &crate::settlement::PilotEndpoints,
+		occasion: crate::topology::work_queue::PilotOccasion,
+		now: DateTime<Utc>,
+	) -> Result<Vec<crate::settlement::PilotGateEvent>, crate::settlement::GateRefusal> {
+		self.state.observe_pilot(
+			queue,
+			config,
+			endpoints,
+			occasion,
+			|id| self.correction_ready(id),
+			now,
+		)
 	}
 }
 
@@ -1086,49 +1141,40 @@ fn start_attempt(q: &mut Queue, item: &str, task: Uuid) {
 
 impl Outcome {
 	/// Apply the classified outcome after the Journal has checked the running child Task.
+	/// Apply the classified outcome to `state`.
+	///
+	/// Under ADR 0244, a tripped circuit breaker places the queue on hold
+	/// rather than cancelling sibling items.
 	pub fn settle_item(&self, state: &mut WorkQueueState, item: &str) -> Result<(), Refusal> {
-		let _ = self.settle_item_with_cancelled(state, item)?;
-		Ok(())
-	}
-
-	/// Apply the classified outcome and return any sibling item IDs cancelled by the circuit breaker.
-	pub fn settle_item_with_cancelled(
-		&self,
-		state: &mut WorkQueueState,
-		item: &str,
-	) -> Result<Vec<String>, Refusal> {
 		let attempts = state.items.get(item).ok_or(Refusal::UnknownItem)?.attempts;
-		let cancelled = match self {
+		match self {
 			Outcome::CapacityReturned => {
 				state.record_capacity_return(item);
-				Vec::new()
 			}
 			Outcome::Completed { summary, acp } => {
 				state.record_success(item, summary.clone(), acp.clone());
-				Vec::new()
 			}
 			Outcome::Conflict(error) => {
 				state.record_fold_conflict(item, error.clone());
-				Vec::new()
 			}
-			Outcome::Failed(error) => state.record_logical_failure(item, error.clone()),
+			Outcome::Failed(error) => {
+				let _ = state.record_logical_failure(item, error.clone());
+			}
 			Outcome::Retry(error) if attempts >= 3 => {
 				let reason = format!(
 					"Failed {} times for infrastructure reasons: {error}",
 					attempts
 				);
-				state.record_logical_failure(item, reason)
+				let _ = state.record_logical_failure(item, reason);
 			}
 			Outcome::Retry(error) => {
 				state.record_transient_failure(item, error.clone());
-				Vec::new()
 			}
 			Outcome::SignIn {
 				profile,
 				request_id,
 			} => {
 				state.record_acp_sign_in_required(item, profile.clone(), request_id.clone());
-				Vec::new()
 			}
 			Outcome::Outage {
 				profile,
@@ -1141,14 +1187,12 @@ impl Outcome {
 					reset_at.clone(),
 					reason.clone(),
 				);
-				Vec::new()
 			}
 			Outcome::Reconcile(reason) => {
 				state.record_acp_unknown_disconnect(item, reason.clone());
-				Vec::new()
 			}
-		};
-		Ok(cancelled)
+		}
+		Ok(())
 	}
 }
 

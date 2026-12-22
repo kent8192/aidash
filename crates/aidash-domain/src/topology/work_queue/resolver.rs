@@ -4,7 +4,10 @@ use super::{
 	WorkQueueState,
 	execution::{ItemExecution, ItemParticipant, ItemParticipantStatus, ItemPhase},
 };
-use crate::{run_state::WaitResolverSummary, topology::team::deadlock::ProgressOwner};
+use crate::{
+	run_state::WaitResolverSummary, settlement::QueueAdmissionDecision,
+	topology::team::deadlock::ProgressOwner,
+};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -17,8 +20,18 @@ pub enum QueueAdmissionWait {
 	OutageHold(SharedOutageHold),
 	BudgetRefused,
 	CapacityWaiting,
-	DispatchHoldUntil { until: DateTime<Utc> },
-	ConcurrencyWindowFull { running: usize, limit: usize },
+	DispatchHoldUntil {
+		until: DateTime<Utc>,
+	},
+	ConcurrencyWindowFull {
+		running: usize,
+		limit: usize,
+	},
+	/// An input of the item carries an unresolved Deliverable Taint.
+	TaintedInput,
+	/// The Pilot Gate holds the item until its sample is verified or somebody
+	/// decides.
+	PilotGate(Box<QueueAdmissionDecision>),
 }
 
 impl WorkQueueState {
@@ -31,7 +44,7 @@ impl WorkQueueState {
 		if self.stopped {
 			return Err(QueueClosed);
 		}
-		if self.circuit_breaker.tripped {
+		if self.circuit_breaker.hold.is_some() {
 			return Err(CircuitBreakerOpen);
 		}
 		if let Some(hold) = &self.sign_in_hold {
@@ -61,6 +74,17 @@ impl WorkQueueState {
 
 	pub fn admission_wait(&self, admission: DispatchAdmission) -> Option<QueueAdmissionWait> {
 		self.dispatch_slots(admission).err()
+	}
+
+	/// What holds this one item while the queue as a whole may dispatch.
+	fn item_wait(&self, item_id: &str, now: DateTime<Utc>) -> Option<QueueAdmissionWait> {
+		if self.taint_held.contains(item_id) {
+			return Some(QueueAdmissionWait::TaintedInput);
+		}
+		match self.pilot_admission(item_id, now)? {
+			QueueAdmissionDecision::Admit(_) => None,
+			decision => Some(QueueAdmissionWait::PilotGate(Box::new(decision))),
+		}
 	}
 
 	/// Snapshot-only view. Budget and capacity refusals are external observations.
@@ -255,7 +279,9 @@ impl WorkQueueState {
 		}
 		let admission_activity = || {
 			if item.status == Pending
-				&& let Some(wait) = self.admission_wait(admission)
+				&& let Some(wait) = self
+					.admission_wait(admission)
+					.or_else(|| self.item_wait(&item.item_id, admission.now))
 			{
 				return Suspended(Wait::QueueAdmission(wait));
 			}

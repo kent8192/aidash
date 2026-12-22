@@ -36,7 +36,7 @@ Other paths call providers inside transactions in the same way:
 
      The job then rechecks its sources against the current rows and publishes. Its completion must update exactly one row.
 
-   A job that calls a model more than once, such as Closing Extraction or Observation consolidation, gets one write phase per call. Each call's operation id is deterministic, so a retry replays the facts already published and adds nothing twice.
+   A job that calls a model more than once, such as Closing Extraction or Observation consolidation, gets one write phase per call. Each call's operation id is deterministic, so a retry replays the facts already published and adds nothing twice. Facts of an answer that saw topic hints wait for the write phase of the last call, because a withdrawal can set that answer aside until then ([ADR 0242](0242-dreaming-separates-personal-node-and-tenant-scopes-and-rebuilds-documents-on-source-revocation.md)).
 
 3. **A lost claim publishes nothing.** If the write phase cannot confirm the claim, the job stops without writing. The model's answer stays in `memory_model_operations`, so the next claimant replays it without a second provider request or a second charge.
 4. **A change during the call is retried, not blocked.** A conflict raised after the job reopened a transaction, for a call or to take its write locks, means another writer moved its sources in between. The attempt ends `pending` with `sources_changed_during_call`. The next attempt reads the sources again; if they no longer qualify, its read phase blocks the job as before. Sources still changing on the job's last attempt block it, as a change found before the call does, so discovery can revive it.

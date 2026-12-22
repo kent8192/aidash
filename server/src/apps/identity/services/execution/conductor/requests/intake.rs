@@ -81,7 +81,11 @@ pub(crate) async fn participant_request(
 	let kind = match op {
 		"conductor_ask" => ConductorRequestKind::ConductorQuestion,
 		"topology_request" => ConductorRequestKind::TopologyRequest,
-		_ => return Err(Error::Forbidden),
+		_ => {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CapabilityUnapproved,
+			));
+		}
 	};
 	if kind == ConductorRequestKind::TopologyRequest
 		&& let Some(seat) = &item
@@ -115,7 +119,12 @@ pub(crate) async fn participant_request(
 			ConductorRequestKind::TopologyRequest => "reason",
 		},
 	)?;
-	let subnode = state.subnode.ok_or(Error::Forbidden)?.0;
+	let subnode = state
+		.subnode
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
+		))?
+		.0;
 	// Lock the Card's head before reading the Conductor or its ending state
 	// (ADR 0240 §6, invariants 1 & 4). The caller already locked the Card
 	// before any Subnode head.
@@ -136,11 +145,15 @@ pub(crate) async fn participant_request(
 	let mut proposal = None;
 	let mut review = None;
 	if let Some(change) = change {
-		let plan_root = plan_root.ok_or(Error::Forbidden)?;
+		let plan_root = plan_root.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
+		))?;
 		let proposed = Uuid::new_v5(&run.id, format!("plan-proposal:{key}").as_bytes());
 		if !held {
 			let sender = run.executor_subject(f.config.deployment.as_str());
-			let reviewer = state.runtime.conductor.ok_or(Error::Forbidden)?;
+			let reviewer = state.runtime.conductor.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
+			))?;
 			let result = super::super::plan::propose(
 				access,
 				plan_root,
@@ -195,7 +208,6 @@ pub(crate) async fn participant_request(
 			Some(run.task_id),
 			chrono::Utc::now(),
 			AdmissionPolicy {
-				keyed_asks: f.store.keyed_asks_enabled(),
 				conductor_requests: true,
 			},
 		)

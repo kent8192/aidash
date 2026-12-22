@@ -4,14 +4,17 @@ use aidash_domain::registry::{
 	bindings::{QualifiedRef, builtin_agents},
 };
 pub use aidash_domain::tool::conductor::{
-	ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, INTAKE_VERSION, MIGRATION_VERSION,
-	PLAYBOOK_VERSION, QUEUE_SIZING_VERSION, READING_VERSION, REGISTRY_VERSION, SETTLEMENT_VERSION,
-	THREADS_VERSION, TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
+	ASK_VERIFICATION_VERSION, BREAKER_HOLD_VERSION, DECISIONS_VERSION, DISCOVERY_VERSION, ID,
+	INTAKE_VERSION, MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION, PLAYBOOK_VERSION,
+	QUEUE_SIZING_VERSION, REGISTRY_VERSION, SETTLEMENT_VERSION, THREADS_VERSION, TOPOLOGY_VERSION,
+	VERSION, WORK_QUEUE_ITEMS_VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
 	tool::conductor::{
-		HANDOFF_VERSION, PLANNING_VERSION, REQUEST_TOOLS, TASK_PLAN_TOOLS, tools_for,
+		BREAKER_RESUME, DECISION_TOOLS, HANDOFF_VERSION, LOST_CALL_HUMAN_REQUEST, PLANNING_VERSION,
+		REQUEST_TOOLS, TASK_PLAN_TOOLS, decides_on_results, resumes_breaker,
+		supports_conductor_requests, tools_for,
 	},
 };
 use serde_json::json;
@@ -19,9 +22,11 @@ pub const GUIDE: &str = "aidash.conducting-guide";
 
 /// Every pinned Conductor this release declares, newest first. Registry
 /// reads, startup seeding and Run-only subjects all use this list.
-pub(super) const INSTALLED: [&str; 13] = [
+pub(super) const INSTALLED: [&str; 15] = [
 	VERSION,
-	READING_VERSION,
+	DECISIONS_VERSION,
+	BREAKER_HOLD_VERSION,
+	MEDIA_EVIDENCE_VERSION,
 	SETTLEMENT_VERSION,
 	MIGRATION_VERSION,
 	ASK_VERIFICATION_VERSION,
@@ -47,6 +52,20 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 	definitions_for_version(node, VERSION)
 }
 
+/// The current guide's replacements for the 0.1.10 text (#1846, #1849).
+/// Item output now lives in the Item Output Folder inside the Item Task's
+/// Thread, and a Breaker Hold replaces the cancelling circuit breaker.
+const ITEM_OUTPUT_REPLACEMENTS: [(&str, &str); 2] = [
+	(
+		"under its own Item Task and `/work/queues/<queue>/<item_id>/`, with Participant Tasks started on demand and reused within the item.",
+		"under its own Item Task, with Participant Tasks started on demand and reused within the item. The item instruction names its Item Output Folder. Results written there Fold with the item, so whoever reads them next finds them there.",
+	),
+	(
+		"you wake when the circuit breaker trips,",
+		"you wake when a Breaker Hold starts,",
+	),
+];
+
 const SETTLEMENT_ANCHOR: &str = "When work returns, compare the exact confirmed results with the current Goal. If the Goal is met, give your final answer with the result and checks. If more work is ready, commit its next group. If a decision requires the person, ask them. Report unresolved conditions as unresolved. When an environment fails, inspect the outcome and the conditions for a safe retry before requesting more work.\n";
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
@@ -54,22 +73,37 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let mut instructions = if matches!(
 		version,
 		VERSION
-			| READING_VERSION
+			| DECISIONS_VERSION
+			| BREAKER_HOLD_VERSION
+			| MEDIA_EVIDENCE_VERSION
 			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
 			| ASK_VERIFICATION_VERSION
 			| WORK_QUEUE_ITEMS_VERSION
 	) {
 		let guide = include_str!("conducting-guide-0.1.10.txt");
-		if matches!(version, VERSION | READING_VERSION | SETTLEMENT_VERSION) {
+		if matches!(
+			version,
+			VERSION
+				| DECISIONS_VERSION
+				| BREAKER_HOLD_VERSION
+				| MEDIA_EVIDENCE_VERSION
+				| SETTLEMENT_VERSION
+		) {
 			// Held-work settlement follows the paragraph on returned work (ADR 0216).
 			let (before, after) = guide
 				.split_once(SETTLEMENT_ANCHOR)
 				.expect("the Conducting guide explains returned work");
-			format!(
+			let mut guide = format!(
 				"{before}{SETTLEMENT_ANCHOR}\n{}{after}",
 				include_str!("conducting-settlement.md")
-			)
+			);
+			if resumes_breaker(version) {
+				for (old, new) in ITEM_OUTPUT_REPLACEMENTS {
+					guide = guide.replacen(old, new, 1);
+				}
+			}
+			guide
 		} else {
 			guide.to_owned()
 		}
@@ -146,7 +180,9 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	if matches!(
 		version,
 		VERSION
-			| READING_VERSION
+			| DECISIONS_VERSION
+			| BREAKER_HOLD_VERSION
+			| MEDIA_EVIDENCE_VERSION
 			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
 			| ASK_VERIFICATION_VERSION
@@ -155,7 +191,12 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	}
 	if matches!(
 		version,
-		VERSION | READING_VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION
+		VERSION
+			| DECISIONS_VERSION
+			| BREAKER_HOLD_VERSION
+			| MEDIA_EVIDENCE_VERSION
+			| SETTLEMENT_VERSION
+			| MIGRATION_VERSION
 	) {
 		instructions.push_str(r#"
 ## Plan work migration across Topologies
@@ -164,10 +205,21 @@ Use topology_check to inspect work_pieces. Supply migration with a unique id, re
 Honor Graph View mappings and migration_mode. In automatic mode obtain approval for new rights, disclosures or irreversible loss. In approval_required mode obtain it for each change. Keep a fixed team until the requester permits a change. Only the requester can set approve_migration. Keep private material out of handoffs.
 "#);
 	}
-	if matches!(version, VERSION | READING_VERSION) {
+	if matches!(
+		version,
+		VERSION | DECISIONS_VERSION | BREAKER_HOLD_VERSION | MEDIA_EVIDENCE_VERSION
+	) {
 		instructions.push_str("\nUse one structured media input per item for $input. Independent reading needs a drive source with node and path. Readers submit the same structured source and page privately.\n");
 	}
-	if version == VERSION {
+	if resumes_breaker(version) {
+		instructions.push('\n');
+		instructions.push_str(include_str!("conducting-breaker-hold.md"));
+	}
+	if decides_on_results(version) {
+		instructions.push('\n');
+		instructions.push_str(include_str!("conducting-invalid-inputs.md"));
+	}
+	if supports_conductor_requests(version) {
 		instructions.push_str(include_str!("conducting-requests.md"));
 	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
@@ -180,43 +232,51 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	let mut exposure = ExposurePolicy::Legacy;
 	let mut plan_tools: &[&str] = &[];
 	if aidash_domain::tool::conductor::is_intake_version(version) {
-		exposure =
-			ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
-				// Keep the schema-bearing tools eager and leave room for a
-				// discoverable tool beside the Conductor's initial tool set.
-				schema_bytes: if matches!(
-					version,
-					VERSION
-						| READING_VERSION | SETTLEMENT_VERSION
-						| MIGRATION_VERSION
-						| ASK_VERIFICATION_VERSION
-				) {
-					56_000
-				} else if matches!(
-					version,
-					WORK_QUEUE_ITEMS_VERSION
-						| DISCOVERY_VERSION
-						| REGISTRY_VERSION | PLAYBOOK_VERSION
-						| THREADS_VERSION
-				) {
-					54_000
-				} else {
-					aidash_domain::exposure::DeferredBudgets::default().schema_bytes
-				},
-				skill_bytes: if matches!(
-					version,
-					VERSION
-						| READING_VERSION | SETTLEMENT_VERSION
-						| MIGRATION_VERSION
-						| ASK_VERIFICATION_VERSION
-						| WORK_QUEUE_ITEMS_VERSION
-				) {
-					56_000
-				} else {
-					50_000
-				},
-				..Default::default()
-			});
+		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
+			// Keep the schema-bearing tools eager and leave room for a
+			// discoverable tool beside the Conductor's initial tool set.
+			schema_bytes: if version == VERSION {
+				62_000
+			} else if version == DECISIONS_VERSION {
+				60_000
+			} else if matches!(
+				version,
+				BREAKER_HOLD_VERSION
+					| MEDIA_EVIDENCE_VERSION
+					| SETTLEMENT_VERSION
+					| MIGRATION_VERSION
+					| ASK_VERIFICATION_VERSION
+			) {
+				56_000
+			} else if matches!(
+				version,
+				WORK_QUEUE_ITEMS_VERSION
+					| DISCOVERY_VERSION
+					| REGISTRY_VERSION
+					| PLAYBOOK_VERSION
+					| THREADS_VERSION
+			) {
+				54_000
+			} else {
+				aidash_domain::exposure::DeferredBudgets::default().schema_bytes
+			},
+			skill_bytes: if matches!(version, VERSION | DECISIONS_VERSION) {
+				60_000
+			} else if matches!(
+				version,
+				BREAKER_HOLD_VERSION
+					| MEDIA_EVIDENCE_VERSION
+					| SETTLEMENT_VERSION
+					| MIGRATION_VERSION
+					| ASK_VERIFICATION_VERSION
+					| WORK_QUEUE_ITEMS_VERSION
+			) {
+				56_000
+			} else {
+				50_000
+			},
+			..Default::default()
+		});
 		plan_tools = TASK_PLAN_TOOLS;
 		bindings[0]["exposure"] = json!("eager");
 		bindings.push(json!({"kind":"tool","target":builtin_agents::page_target(node)}));
@@ -232,7 +292,9 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	let wave_read: &[&str] = if matches!(
 		version,
 		VERSION
-			| READING_VERSION
+			| DECISIONS_VERSION
+			| BREAKER_HOLD_VERSION
+			| MEDIA_EVIDENCE_VERSION
 			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
 			| ASK_VERIFICATION_VERSION
@@ -241,20 +303,34 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	} else {
 		&[]
 	};
+	let breaker: &[&str] = if resumes_breaker(version) {
+		&[BREAKER_RESUME]
+	} else {
+		&[]
+	};
+	let decisions: &[&str] = if decides_on_results(version) {
+		DECISION_TOOLS
+	} else {
+		&[]
+	};
 	// Only the current Conductor answers Conductor Requests (ADR 0240).
-	let request_tools: &[&str] =
-		if aidash_domain::tool::conductor::supports_conductor_requests(version) {
-			REQUEST_TOOLS
-		} else {
-			&[]
-		};
+	// It also asks people about lost calls, so it pins that `human_request`.
+	let request_tools = supports_conductor_requests(version)
+		.then(|| REQUEST_TOOLS.iter().chain(&["human_request"]))
+		.into_iter()
+		.flatten();
 	for &name in tools_for(version)
 		.iter()
 		.chain(plan_tools)
 		.chain(wave_read)
+		.chain(breaker)
+		.chain(decisions)
 		.chain(request_tools)
 	{
 		let mut target = QualifiedRef::builtin(node, name);
+		if name == "human_request" {
+			target.version = LOST_CALL_HUMAN_REQUEST.into();
+		}
 		// Every earlier Conductor keeps the declarations before Conductor
 		// Requests; the pins below restore older ones still.
 		if version != VERSION
@@ -293,7 +369,10 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 				}
 				_ => {}
 			}
-		} else if !matches!(version, VERSION | READING_VERSION) {
+		} else if !matches!(
+			version,
+			VERSION | DECISIONS_VERSION | BREAKER_HOLD_VERSION | MEDIA_EVIDENCE_VERSION
+		) {
 			match name {
 				"goal_propose" => target.version = "1.1.0".into(),
 				"topology_check" | "topology_apply" | "task_plan_apply" => {
@@ -323,14 +402,14 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	}
 	Ok([
 		serde_json::from_value(guide)?,
-		serde_json::from_value(agent)?,
+		super::agent_definition(agent)?,
 	])
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_domain::tool::conductor::PREVIOUS_VERSION;
+	use aidash_domain::{registry::bindings::BindingOrigin, tool::conductor::PREVIOUS_VERSION};
 
 	#[test]
 	fn the_guide_examples_parse_as_the_documents_they_show() {
@@ -382,6 +461,9 @@ mod tests {
 			(WORK_QUEUE_ITEMS_VERSION, "1.3.0", "1.3.0"),
 			(ASK_VERIFICATION_VERSION, "1.3.0", "1.3.0"),
 			(MIGRATION_VERSION, "1.3.0", "1.3.0"),
+			(SETTLEMENT_VERSION, "1.3.0", "1.3.0"),
+			(BREAKER_HOLD_VERSION, "1.3.0", "1.3.0"),
+			(DECISIONS_VERSION, "1.3.0", "1.3.0"),
 			(VERSION, "1.3.0", "1.3.0"),
 		] {
 			let [_, mut agent] = definitions_for_version(node, version).unwrap();
@@ -404,7 +486,8 @@ mod tests {
 
 	#[test]
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
-		let [guide, agent] = definitions_for_version("aidash://test", SETTLEMENT_VERSION).unwrap();
+		let [guide, agent] =
+			definitions_for_version("aidash://test", BREAKER_HOLD_VERSION).unwrap();
 		let text = guide.config["instructions"].as_str().unwrap();
 		let [old, _] = definitions_for_version("aidash://test", WORK_QUEUE_ITEMS_VERSION).unwrap();
 		assert_eq!(
@@ -422,8 +505,10 @@ mod tests {
 		assert!(migration_text.starts_with(ask_text));
 		assert!(!migration_text.contains("## Follow a Participant’s final message"));
 		// The held-work settlement release only inserts its section (ADR 0216).
+		let [settlement, _] = definitions_for_version("aidash://test", SETTLEMENT_VERSION).unwrap();
+		let settlement_text = settlement.config["instructions"].as_str().unwrap();
 		assert_eq!(
-			text,
+			settlement_text,
 			migration_text.replacen(
 				SETTLEMENT_ANCHOR,
 				&format!(
@@ -433,6 +518,28 @@ mod tests {
 				1
 			)
 		);
+		// 0.1.15 names the Item Output Folder and explains the Breaker Hold,
+		// after the media input of 0.1.14. Each replaced sentence occurs once in the pinned text.
+		let mut expected = settlement_text.to_owned();
+		for (old, new) in ITEM_OUTPUT_REPLACEMENTS {
+			assert_eq!(expected.matches(old).count(), 1, "{old}");
+			expected = expected.replacen(old, new, 1);
+		}
+		let [media, _] = definitions_for_version("aidash://test", MEDIA_EVIDENCE_VERSION).unwrap();
+		let media_input = media.config["instructions"]
+			.as_str()
+			.unwrap()
+			.strip_prefix(settlement_text)
+			.unwrap();
+		assert!(media_input.contains("structured media input"));
+		expected.push_str(media_input);
+		expected.push('\n');
+		expected.push_str(include_str!("conducting-breaker-hold.md"));
+		assert_eq!(text, expected);
+		assert!(!text.contains("/work/queues/"));
+		assert!(!text.contains("circuit breaker"));
+		assert!(text.contains("Item Output Folder"));
+		assert!(text.contains("queue_resume"));
 		assert!(text.contains("`completion_message_id`"));
 		assert!(text.contains("Orphaned Work"));
 		assert!(text.contains("## Plan work migration across Topologies"));
@@ -613,40 +720,100 @@ mod tests {
 			definitions_for_version(node, ASK_VERIFICATION_VERSION).unwrap();
 		let [migration, migration_agent] =
 			definitions_for_version(node, MIGRATION_VERSION).unwrap();
-		let [current, current_agent] = definitions(node).unwrap();
-		assert_eq!(current.version, "0.1.15");
-		// 0.1.14 stays the Conductor before Conductor Requests (ADR 0240):
-		// same guide without the request section, no request tools.
-		let [reading, reading_agent] = definitions_for_version(node, READING_VERSION).unwrap();
-		assert_eq!(reading.version, "0.1.14");
-		let requests = include_str!("conducting-requests.md");
-		let current_text = current.config["instructions"].as_str().unwrap();
-		assert_eq!(
-			current_text.strip_suffix(requests),
-			reading.config["instructions"].as_str()
-		);
-		let bound = |agent: &Entry| {
-			agent.config["bindings"]
-				.as_array()
-				.unwrap()
-				.iter()
-				.filter_map(|binding| binding["alias"].as_str().map(str::to_owned))
-				.collect::<Vec<_>>()
-		};
-		assert!(
-			bound(&current_agent)
-				.iter()
-				.any(|name| name == "request_reply")
-		);
-		assert!(
-			!bound(&reading_agent)
-				.iter()
-				.any(|name| name == "request_reply")
-		);
-		let [_, settlement_agent] = definitions_for_version(node, SETTLEMENT_VERSION).unwrap();
+		let [settlement, settlement_agent] =
+			definitions_for_version(node, SETTLEMENT_VERSION).unwrap();
 		let mut expected = migration_agent.config.clone();
 		expected["bindings"][0]["target"]["version"] = json!(SETTLEMENT_VERSION);
 		assert_eq!(settlement_agent.config, expected);
+		let [media_evidence, media_evidence_agent] =
+			definitions_for_version(node, MEDIA_EVIDENCE_VERSION).unwrap();
+		assert_eq!(media_evidence.version, "0.1.14");
+		let [decisions, decisions_agent] =
+			definitions_for_version(node, DECISIONS_VERSION).unwrap();
+		assert_eq!(decisions.version, "0.1.16");
+		let [current, current_agent] = definitions(node).unwrap();
+		assert_eq!(current.version, "0.1.17");
+		let [breaker_hold, breaker_hold_agent] =
+			definitions_for_version(node, BREAKER_HOLD_VERSION).unwrap();
+		assert_eq!(breaker_hold.version, "0.1.15");
+		// 0.1.15 adds the Breaker Hold resume on top of 0.1.14.
+		let mut expected = media_evidence_agent.config.clone();
+		expected["bindings"][0]["target"]["version"] = json!(BREAKER_HOLD_VERSION);
+		expected["bindings"].as_array_mut().unwrap().push(json!({
+			"kind":"tool","target":QualifiedRef::builtin(node, BREAKER_RESUME),
+			"alias":BREAKER_RESUME,"exposure":"eager"
+		}));
+		assert_eq!(breaker_hold_agent.config, expected);
+		// 0.1.16 adds the decisions about taints and Pilot Gates.
+		let mut expected = breaker_hold_agent.config.clone();
+		expected["bindings"][0]["target"]["version"] = json!(DECISIONS_VERSION);
+		for budget in ["schema_bytes", "skill_bytes"] {
+			assert_eq!(expected["exposure"][budget], 56_000, "{budget}");
+			expected["exposure"][budget] = json!(60_000);
+		}
+		for name in DECISION_TOOLS {
+			expected["bindings"].as_array_mut().unwrap().push(json!({
+				"kind":"tool","target":QualifiedRef::builtin(node, name),
+				"alias":name,"exposure":"eager"
+			}));
+		}
+		assert_eq!(decisions_agent.config, expected);
+		assert_eq!(
+			decisions.config["instructions"].as_str().unwrap(),
+			format!(
+				"{}\n{}",
+				breaker_hold.config["instructions"].as_str().unwrap(),
+				include_str!("conducting-invalid-inputs.md")
+			)
+		);
+		// The current release answers Conductor Requests (ADR 0240): the change
+		// tools take `resolves`, a rejection takes its reason, and its
+		// human_request can name a lost call.
+		let mut expected = decisions_agent.config.clone();
+		expected["bindings"][0]["target"]["version"] = json!(VERSION);
+		expected["exposure"]["schema_bytes"] = json!(62_000);
+		for binding in expected["bindings"].as_array_mut().unwrap() {
+			let changed = match binding["alias"].as_str() {
+				Some("topology_apply") => "1.5.0",
+				Some("task_plan_apply") => "1.4.0",
+				Some("task_plan_reject") => "1.1.0",
+				_ => continue,
+			};
+			assert_ne!(binding["target"]["version"], changed);
+			binding["target"]["version"] = json!(changed);
+		}
+		for (name, version) in [
+			("request_reply", "1.0.0"),
+			("human_request", LOST_CALL_HUMAN_REQUEST),
+		] {
+			let mut target = QualifiedRef::builtin(node, name);
+			target.version = version.into();
+			expected["bindings"].as_array_mut().unwrap().push(json!({
+				"kind":"tool","target":target,"alias":name,"exposure":"eager"
+			}));
+		}
+		assert_eq!(current_agent.config, expected);
+		assert_eq!(
+			current.config["instructions"].as_str().unwrap(),
+			format!(
+				"{}{}",
+				decisions.config["instructions"].as_str().unwrap(),
+				include_str!("conducting-requests.md")
+			)
+		);
+		// Each Conductor has exactly one human_request, in its required seat.
+		for (agent, version) in [
+			(&decisions_agent, "1.1.0"),
+			(&current_agent, LOST_CALL_HUMAN_REQUEST),
+		] {
+			let bindings = agent.normalized_bindings(node).unwrap();
+			let asks: Vec<_> = bindings
+				.iter()
+				.filter(|item| item.binding.target.id == "aidash.human_request")
+				.map(|item| (item.binding.target.version.as_str(), item.origin))
+				.collect();
+			assert_eq!(asks, [(version, BindingOrigin::Required)]);
+		}
 		assert_eq!(
 			previous.config["instructions"],
 			include_str!("conducting-guide.md")
@@ -726,6 +893,9 @@ mod tests {
 			(work_queue_items, work_queue_items_agent),
 			(ask_verification, ask_verification_agent),
 			(migration, migration_agent),
+			(settlement, settlement_agent),
+			(breaker_hold, breaker_hold_agent),
+			(decisions, decisions_agent),
 			(current, current_agent),
 		] {
 			assert_eq!(

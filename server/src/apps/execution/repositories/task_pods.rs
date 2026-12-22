@@ -1153,12 +1153,13 @@ pub(crate) async fn existing(
 /// The placement of `task`'s Task Layer while the Layer still holds its
 /// volume, in any state: a read of the volume itself (a checkpoint stream)
 /// needs no live sandbox, so a Layer being saved or released can still be
-/// read. NotFound once the volume is gone.
+/// read. NotFound once the volume is gone. The second value is the volume the
+/// server observed, if it did.
 pub(crate) async fn volume_placement(
 	tx: &mut dyn TransactionExecutor,
 	space: Uuid,
 	task: Uuid,
-) -> Result<TaskPlacement> {
+) -> Result<(TaskPlacement, Option<String>)> {
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.filter(TaskPod::field_task_id().eq(Some(task)))
@@ -1167,7 +1168,7 @@ pub(crate) async fn volume_placement(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
-	let held = TaskLayer::objects()
+	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
 		.filter(TaskLayer::field_has_volume().eq(true))
 		.filter(TaskLayer::field_lost().eq(false))
@@ -1176,11 +1177,8 @@ pub(crate) async fn volume_placement(
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.is_some();
-	if !held {
-		return Err(Error::NotFound("Task Pod".into()));
-	}
-	pinned_placement(tx, &pod).await
+		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
+	Ok((pinned_placement(tx, &pod).await?, layer.claim_uid))
 }
 
 mod bases;
@@ -1192,7 +1190,9 @@ pub(crate) mod lifecycle;
 mod locks;
 pub(crate) use locks::lock_for_finalization;
 pub(crate) mod locked;
-pub(super) async fn try_lock_space(
+/// Hold `space` until the transaction ends, so that nobody publishes a Base in it
+/// meanwhile. `false` when somebody else holds it; the transaction stays usable.
+pub(crate) async fn try_lock_space(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	space: Uuid,

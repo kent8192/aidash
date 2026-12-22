@@ -14,6 +14,7 @@ use crate::{
 };
 use aidash_domain::{
 	agent_plugin::PluginTools,
+	harness_contract::{HarnessContract, system_text},
 	model::ModelConfig,
 	provider::{InputFormat, ModelContext, ModelRequest},
 	registry::{
@@ -244,8 +245,8 @@ async fn prepare(
 				.map(|alias| (alias.clone(), b.identity.local()))
 		})
 		.collect();
-	let mut instructions = aidash_domain::harness_contract::system_text(
-		Default::default(),
+	let mut instructions = system_text(
+		HarnessContract::from_omitted(),
 		&Default::default(),
 		"",
 		&[],
@@ -314,25 +315,17 @@ async fn prepare(
 		instructions,
 		context: ModelContext::native_data(&data),
 		tools: tool_specs,
-		max_output_tokens: model_config.provider_max_output_tokens,
+
 		input_format: InputFormat::for_model(&model_config),
 		..Default::default()
 	};
 	let serialized_bytes = request.model_input_body()?.to_string().len();
-	if serialized_bytes > limits.max_input_bytes as usize
-		|| request
-			.clone()
-			.fit_output(
-				model_config.context_window,
-				model_config.provider_max_output_tokens as usize,
-			)
-			.is_err()
-	{
+	if serialized_bytes > limits.max_input_bytes as usize {
 		return Err(Error::Invalid(
-			"test input exceeds configured or model context limits".into(),
+			"test input exceeds configured input limit".into(),
 		));
 	}
-	let context_window = model_config.context_window;
+
 	let model_provider =
 		admission
 			.models
@@ -371,7 +364,7 @@ async fn prepare(
 			profile,
 			tool_references,
 			limits,
-			context_window,
+
 			// A Workbench test keeps its own step limit; Agents have none (#1009).
 			model_provider,
 			request,

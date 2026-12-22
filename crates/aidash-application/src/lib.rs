@@ -3,6 +3,7 @@ pub mod accounts;
 pub mod authorization;
 pub mod browser;
 pub mod catalog;
+pub mod collections;
 pub mod connection_calls;
 pub mod connection_wait;
 pub mod context;
@@ -38,6 +39,7 @@ pub mod research;
 pub mod route_refusal;
 pub mod safety_stop;
 pub mod scratch;
+pub mod settlement_mappers;
 pub mod site_signins;
 pub mod subnode_journal;
 pub mod tenancy;
@@ -45,6 +47,7 @@ pub mod tenant_secrets;
 pub mod upstream;
 pub mod usage;
 pub mod web_request;
+pub mod worker_budget;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -68,6 +71,17 @@ impl PlacementContention {
 	}
 }
 
+/// A domain refusal becomes this layer's own, so a branch on a refusal need not look inside
+/// [`Error::Domain`].
+impl From<aidash_domain::Error> for Error {
+	fn from(error: aidash_domain::Error) -> Self {
+		match error {
+			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
+			error => Self::Domain(error),
+		}
+	}
+}
+
 impl From<PlacementContention> for Error {
 	fn from(contention: PlacementContention) -> Self {
 		Self::TemporaryDatabase(Box::new(contention))
@@ -83,7 +97,7 @@ pub enum Error {
 	#[error("{}", .0.code())]
 	Connection(aidash_domain::agent_plugin::ConnectionCause),
 	#[error(transparent)]
-	Domain(#[from] aidash_domain::Error),
+	Domain(aidash_domain::Error),
 	#[error(transparent)]
 	Json(#[from] serde_json::Error),
 	#[error("{0}")]
@@ -94,6 +108,12 @@ pub enum Error {
 	InvalidDocument(Vec<aidash_domain::topology::Violation>),
 	#[error("{0}")]
 	Conflict(String),
+	#[error(
+		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
+	)]
+	StaleTaskPodRead,
+	#[error("{0}")]
+	RecipientInputLimit(String),
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity: {}", .0.reason)]
@@ -131,6 +151,10 @@ pub enum Error {
 	Unauthorized,
 	#[error("forbidden")]
 	Forbidden,
+	/// A refusal that knows why. Callers read it exactly like [`Error::Forbidden`]; only code and
+	/// logs inside this Node see the reason. A branch on `Forbidden` takes both variants.
+	#[error("forbidden")]
+	ForbiddenBecause(aidash_domain::ForbiddenReason),
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	/// The Run's authority refused a tool call; it pauses naming the tool and
@@ -232,6 +256,8 @@ pub enum Error {
 	/// (ADR 0129).
 	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
 	MemoryClosed,
+	#[error("journal_expired")]
+	JournalExpired,
 	/// A Budget that covers the Run is at its Hard Limit (#1012). `stop`
 	/// pauses the Run for a person; otherwise it sleeps until the Budget has
 	/// room again.
@@ -268,9 +294,14 @@ pub enum Error {
 	/// transport and never answered by a Provider Credential.
 	#[error("{0}")]
 	Plan(#[from] aidash_domain::plan_connections::Failure),
-	/// Provider-proven Context Overflow. Only this enters compact-and-retry.
+	/// A provider-proven input overflow may require a Summary.
 	#[error("the provider reported that the request exceeded its context window")]
 	ContextOverflow,
+	#[error("The Enterprise Broker rejected the request body before sending it to the provider")]
+	BrokerRequestBodyTooLarge,
+	/// A payload-size rejection requires fewer bytes and skips the Summary Stage.
+	#[error("{reason}")]
+	ProviderInputTooLarge { status: u16, reason: String },
 	/// A stored Binding snapshot pins a retired Projection Version or Harness Contract.
 	#[error("PROJECTION_RETIRED: {0}")]
 	ProjectionRetired(String),
@@ -319,6 +350,24 @@ pub enum Error {
 }
 
 impl Error {
+	/// [`Error::Forbidden`], with or without a reason. Refusals that callers see differently,
+	/// such as [`Error::AuthorityRefused`], are not included.
+	pub fn is_forbidden(&self) -> bool {
+		match self {
+			Self::Forbidden | Self::ForbiddenBecause(_) => true,
+			Self::Domain(error) => error.is_forbidden(),
+			_ => false,
+		}
+	}
+
+	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {
+		match self {
+			Self::ForbiddenBecause(reason) => Some(*reason),
+			Self::Domain(error) => error.forbidden_reason(),
+			_ => None,
+		}
+	}
+
 	/// Only the placement owner can identify the resource that caused a wait.
 	pub fn placement_contention(&self) -> Option<&PlacementContention> {
 		match self {
@@ -409,9 +458,23 @@ impl Error {
 		}
 	}
 
+	/// Pre-inference size refusals release the reservation and carry no usage.
+	pub fn input_rejection(&self) -> Option<aidash_domain::context::recovery::InputRejection> {
+		use aidash_domain::context::recovery::InputRejection;
+		match self {
+			Self::ProviderInputTooLarge { .. } => Some(InputRejection::ProviderInputTooLarge),
+			Self::BrokerRequestBodyTooLarge => Some(InputRejection::BrokerRequestBodyTooLarge),
+			Self::ContextOverflow => Some(InputRejection::ContextOverflow),
+			_ => None,
+		}
+	}
+
 	/// The provider answered with a refusal, including a Throttle.
 	pub fn provider_refused(&self) -> bool {
-		matches!(self, Self::ProviderRejected { .. }) || self.provider_throttle().is_some()
+		matches!(
+			self,
+			Self::ProviderRejected { .. } | Self::ProviderInputTooLarge { .. }
+		) || self.provider_throttle().is_some()
 	}
 
 	/// Billable usage of a completed provider call, including a terminal one.

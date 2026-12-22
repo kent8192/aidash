@@ -263,6 +263,7 @@ impl StatusRecovery for Recovery {
 					Ok(()) => None,
 					Err(error) => match access.named(error.into()) {
 						error @ (crate::Error::Forbidden
+						| crate::Error::ForbiddenBecause(_)
 						| crate::Error::Unauthorized
 						| crate::Error::CredentialForbidden(_)
 						| crate::Error::AccountSuspended { .. }
@@ -352,7 +353,11 @@ impl StatusRecovery for Recovery {
 		.await
 		{
 			Ok(()) => {}
-			Err(crate::Error::Forbidden | crate::Error::Unauthorized) => {
+			Err(
+				crate::Error::Forbidden
+				| crate::Error::ForbiddenBecause(_)
+				| crate::Error::Unauthorized,
+			) => {
 				Run::mark_identity_disabled(&mut **access.tx, vec![run]).await?;
 				return access.finish(Ok(false)).await.map_err(Into::into);
 			}

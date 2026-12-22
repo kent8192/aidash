@@ -339,12 +339,18 @@ pub enum Change {
 		item: String,
 		task: Uuid,
 		budget_refused: bool,
+		/// The Item Task's Thread, which assigns the Item Output Folder (#1846).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		thread: Option<Uuid>,
 	},
 	/// The complete batch selected under the original admission rule.
 	Taken {
 		queue: String,
 		tasks: BTreeMap<String, Uuid>,
 		budget_refused: bool,
+		/// The Item Tasks' Thread, which assigns their Item Output Folders (#1846).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		thread: Option<Uuid>,
 	},
 	Settled {
 		queue: String,
@@ -364,6 +370,30 @@ pub enum Change {
 	HoldReleased {
 		queue: String,
 		sign_in: bool,
+	},
+	/// What the Pilot Gate of a queue decided (ADR 0253 Section 4). The host
+	/// decides before it journals; replay only applies the events.
+	PilotGateRecorded {
+		queue: String,
+		gate: crate::settlement::QueueId,
+		events: Vec<crate::settlement::PilotGateEvent>,
+	},
+	/// The unstarted items an unresolved Deliverable Taint on an input holds from
+	/// here on, replacing the earlier set (ADR 0253 Section 3).
+	TaintHoldsRecorded {
+		queue: String,
+		items: BTreeSet<String>,
+	},
+	/// The Conductor or a person resumed a Breaker Hold (#1849).
+	BreakerResumed {
+		queue: String,
+		by: LiftBy,
+	},
+	/// A person closed one Work Queue, typically one in a Breaker Hold. Its
+	/// held failures become final and its pending items are cancelled (#1849).
+	QueueClosed {
+		queue: String,
+		reason: String,
 	},
 	/// A stop with the current decision for each protected or unavailable
 	/// Run. Replay uses these facts, never a later view of Run control.
@@ -952,18 +982,16 @@ pub enum Decision {
 	Duplicate,
 }
 
-/// Compatibility switches for two-phase rollouts. Both default to phase 1:
-/// readers accept the new shapes while new admissions keep writing the old
-/// ones until the writer is activated.
+/// Compatibility switch of a two-phase rollout. It defaults to phase 1: readers
+/// accept the new shapes while new admissions keep writing the old ones until
+/// the writer is activated.
 ///
-/// - `keyed_asks` (ADR 0239): admit keyed Asks.
-/// - `conductor_requests` (ADR 0240 §8): admit routes that carry a Conductor
-///   Request ID, Conductor Questions, Work Queue item senders and stage
-///   records. Until then a Topology Request or Proposal is admitted without
-///   an ID, exactly as before.
+/// `conductor_requests` (ADR 0240 §8) admits routes that carry a Conductor
+/// Request ID, Conductor Questions, Work Queue item senders and stage records.
+/// Until then a Topology Request or Proposal is admitted without an ID, exactly
+/// as before.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionPolicy {
-	pub keyed_asks: bool,
 	pub conductor_requests: bool,
 }
 
@@ -973,7 +1001,7 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 	decide_with(state, command, AdmissionPolicy::default())
 }
 
-/// Decide a command under an explicit admission policy (ADR 0239).
+/// [`decide`] under an explicit admission policy (ADR 0240 §8).
 pub fn decide_with(
 	state: &State,
 	command: Command,
@@ -998,16 +1026,9 @@ pub fn decide_with(
 		additional_send_holds: vec![],
 	};
 	// Admission only. Historical events without a key stay unkeyed in append.
-	// Phase-1 rollout (`keyed_asks = false`) keeps new admissions unkeyed so
-	// mixed-version readers never observe keyed routes before every reader is upgraded.
 	if let Change::Routed(Route::Asked { request_id, .. }) = &mut event.change {
-		if policy.keyed_asks {
-			request_id.get_or_insert_with(|| {
-				super::team::ask_request_id(event.trace_id, &event.dedup_key)
-			});
-		} else {
-			*request_id = None;
-		}
+		request_id
+			.get_or_insert_with(|| super::team::ask_request_id(event.trace_id, &event.dedup_key));
 	}
 	let admitted = conductor_requests::admit(&mut event.change, policy);
 	let result = if state.sequence != command.expected_sequence {
@@ -1105,7 +1126,49 @@ fn check_pinned_binding(
 	Ok(())
 }
 
+/// A Queue Item that ended while it waited, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnstartedEnd {
+	pub queue: String,
+	pub item: String,
+	pub reason: Option<String>,
+}
+
 impl State {
+	/// The Queue Items that wait here and have ended in `next` although no
+	/// attempt was under way. An open attempt answers for such an end through its
+	/// Item Task; nothing else answers for these. A waiting item can only be
+	/// cancelled: [`Change::Settled`] refuses one that does not run.
+	pub fn ended_unstarted(&self, next: &State) -> Vec<UnstartedEnd> {
+		let mut ended = Vec::new();
+		for (name, queue) in &self.queues {
+			let Some(after) = next.queues.get(name) else {
+				continue;
+			};
+			for (id, item) in &queue.state.items {
+				if item.status != QueueItemStatus::Pending {
+					continue;
+				}
+				let Some(now) = after.state.items.get(id) else {
+					continue;
+				};
+				let attempts = queue.attempts.get(id).filter(|all| !all.is_empty());
+				let under_way = match attempts {
+					Some(all) => all.values().any(|attempt| !attempt.item_task_ended),
+					None => item.child_task_id.is_some(),
+				};
+				if now.status == QueueItemStatus::Cancelled && !under_way {
+					ended.push(UnstartedEnd {
+						queue: name.clone(),
+						item: id.clone(),
+						reason: now.error.clone(),
+					});
+				}
+			}
+		}
+		ended
+	}
+
 	pub fn apply(&mut self, event: &Event) -> Result<(), Refusal> {
 		*self = self.clone().appended(event)?;
 		Ok(())
@@ -1237,6 +1300,47 @@ impl State {
 		let q = self.queues.get(queue)?;
 		let rec = q.state.items.get(item)?;
 		q.attempts.get(item)?.get(&rec.attempts)
+	}
+
+	/// The queue and item an Item Task was dispatched for, whether or not the
+	/// item has moved on to another Task since.
+	pub fn item_of_task(&self, task: Uuid) -> Option<(&str, &str)> {
+		self.queues.iter().find_map(|(name, queue)| {
+			let attempted = queue
+				.attempts
+				.iter()
+				.find(|(_, attempts)| attempts.values().any(|a| a.item_task == task))
+				.map(|(item, _)| item);
+			let current = || {
+				queue
+					.state
+					.items
+					.iter()
+					.find(|(_, row)| row.child_task_id == Some(task) || row.retry_of == Some(task))
+					.map(|(item, _)| item)
+			};
+			attempted
+				.or_else(current)
+				.map(|item| (name.as_str(), item.as_str()))
+		})
+	}
+
+	/// Every Item Task dispatched so far, with the queue and item it works for.
+	pub fn item_tasks(&self) -> BTreeMap<Uuid, (&str, &str)> {
+		let mut tasks = BTreeMap::new();
+		for (name, queue) in &self.queues {
+			for (item, row) in &queue.state.items {
+				for task in row.child_task_id.into_iter().chain(row.retry_of) {
+					tasks.insert(task, (name.as_str(), item.as_str()));
+				}
+			}
+			for (item, attempts) in &queue.attempts {
+				for attempt in attempts.values() {
+					tasks.insert(attempt.item_task, (name.as_str(), item.as_str()));
+				}
+			}
+		}
+		tasks
 	}
 
 	pub(super) fn record_unconfirmed_end(&mut self, entry: UnconfirmedEnd) {
@@ -1390,6 +1494,15 @@ impl State {
 				for name in queue_names {
 					self.close_queue_with_effects(&name, reason, now, &mut effects);
 				}
+				dedup_effects(&mut effects);
+				return Ok((vec![], effects));
+			}
+			QueueClosed { queue, reason } => {
+				if !self.queues.contains_key(queue) {
+					return Err(Refusal::UnknownQueue);
+				}
+				let mut effects = Vec::new();
+				self.close_queue_with_effects(queue, reason, now, &mut effects);
 				dedup_effects(&mut effects);
 				return Ok((vec![], effects));
 			}
@@ -1850,6 +1963,8 @@ impl State {
 			// cancel_item_with_effects has settled every eligible item. Closing
 			// intake must not release a protected attempt's concurrency slot.
 			q.state.stopped = true;
+			q.state.circuit_breaker.hold = None;
+			q.state.circuit_breaker.unsettled.clear();
 		}
 	}
 

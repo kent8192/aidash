@@ -11,7 +11,10 @@ use super::{
 	RetryState, RunCauses, RunState, TerminalCause, TerminalKind, TerminalState, TransientError,
 	WaitKind, WaitingState,
 };
-use crate::{ControlSource, Error, Result, Run, RunControl, RunControlAction, intervention};
+use crate::{
+	ControlSource, Error, Result, Run, RunControl, RunControlAction,
+	context::recovery::InputRejection, intervention,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -42,8 +45,10 @@ pub enum RunEventKind {
 	MediaDeferred,
 	IndependentReadingRequired,
 	ContextOverflow,
+	ProviderInputTooLarge,
+	BrokerRequestBodyTooLarge,
 	ContextOffloaded,
-	ContextSummarySkipped,
+	ContextSummaryIneffective,
 	ContextCompacted,
 	ContextSummaryRevoked,
 	ExposureFallback,
@@ -66,7 +71,7 @@ pub enum RunEventKind {
 	SourcesObserved,
 	SemanticDegraded,
 	SemanticRecovered,
-	EstimatePinned,
+	SkillRenderingPinned,
 	PluginToolsPinned,
 	McpCheckpoint,
 	MemoryNotice,
@@ -126,8 +131,10 @@ impl RunEventKind {
 			Self::MediaDeferred => "execution.media_deferred",
 			Self::IndependentReadingRequired => "execution.independent_reading_required",
 			Self::ContextOverflow => "execution.context_overflow",
+			Self::ProviderInputTooLarge => "execution.provider_input_too_large",
+			Self::BrokerRequestBodyTooLarge => "execution.broker_request_body_too_large",
 			Self::ContextOffloaded => "context.offloaded",
-			Self::ContextSummarySkipped => "context.summary_skipped",
+			Self::ContextSummaryIneffective => "context.summary_ineffective",
 			Self::ContextCompacted => "context.compacted",
 			Self::ContextSummaryRevoked => "context.summary_revoked",
 			Self::ExposureFallback => "exposure.fallback",
@@ -150,7 +157,7 @@ impl RunEventKind {
 			Self::SourcesObserved => "execution.sources_observed",
 			Self::SemanticDegraded => "execution.semantic_degraded",
 			Self::SemanticRecovered => "execution.semantic_recovered",
-			Self::EstimatePinned => "execution.estimate_pinned",
+			Self::SkillRenderingPinned => "execution.skill_rendering_pinned",
 			Self::PluginToolsPinned => "execution.plugin_tools_pinned",
 			Self::McpCheckpoint => "execution.mcp_checkpoint",
 			Self::MemoryNotice => "execution.memory_notice",
@@ -193,6 +200,15 @@ impl RunEventKind {
 		}
 	}
 
+	/// The event of a step whose input was refused; the next step shrinks it.
+	pub const fn input_rejected(cause: InputRejection) -> Self {
+		match cause {
+			InputRejection::ContextOverflow => Self::ContextOverflow,
+			InputRejection::ProviderInputTooLarge => Self::ProviderInputTooLarge,
+			InputRejection::BrokerRequestBodyTooLarge => Self::BrokerRequestBodyTooLarge,
+		}
+	}
+
 	/// Checkpoints that continue the same step and keep its worker lease.
 	pub const fn retains_lease(self) -> bool {
 		matches!(
@@ -200,7 +216,7 @@ impl RunEventKind {
 			Self::SourcesObserved
 				| Self::SemanticDegraded
 				| Self::SemanticRecovered
-				| Self::EstimatePinned
+				| Self::SkillRenderingPinned
 				| Self::PluginToolsPinned
 				| Self::McpCheckpoint
 				| Self::MemoryNotice
@@ -1446,6 +1462,8 @@ fn apply_hand_back_settle(mut slot: RunSlot, request_id: Uuid) -> Result<RunTran
 	}
 	slot.state = resume.into_state();
 	slot.causes.current_wait = None;
+	// The cause belonged to the completion this hand-back dropped.
+	slot.causes.terminal_cause = None;
 	let mut effects = RunEffects::base(RunEventKind::Resumed);
 	apply_clearing_and_effects(&mut slot, &mut effects);
 	Ok(RunTransition { slot, effects })

@@ -278,7 +278,9 @@ impl ExecutionStore for RunStore {
 					)
 				}
 				Ok(task) => (Some(task.thread_id), None, None, None),
-				Err(crate::Error::Forbidden) => (None, None, None, None),
+				Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => {
+					(None, None, None, None)
+				}
 				Err(error) => return Err(error.into()),
 			};
 			events.push(ThreadEvent {
@@ -333,13 +335,13 @@ impl ExecutionStore for RunStore {
 		.await?;
 		Ok(())
 	}
-	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
+	async fn pin_skill_rendering(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(
 			&self.store,
 			&self.scope,
 			run,
 			token,
-			aidash_domain::run_state::RunEventKind::EstimatePinned,
+			aidash_domain::run_state::RunEventKind::SkillRenderingPinned,
 		)
 		.await?;
 		Ok(())
@@ -391,15 +393,6 @@ impl ExecutionStore for RunStore {
 			.map_err(Into::into)
 	}
 
-	async fn calibration_samples(
-		&self,
-		upstream_model: &str,
-		projection: aidash_domain::projection::ProjectionVersion,
-	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		Store::calibration_samples(&self.store, upstream_model, projection.number())
-			.await
-			.map_err(Into::into)
-	}
 	async fn save_run(
 		&self,
 		run: &Run,
@@ -907,6 +900,22 @@ impl ExecutionHome for NativeHome {
 		}))
 	}
 
+	async fn plan_wake(
+		&self,
+	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
+		if self.0.run.agent_id != aidash_domain::tool::conductor::ID {
+			return Ok(None);
+		}
+		let authority =
+			self.0
+				.authority
+				.as_ref()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))?;
+		Ok(authority.plan_wake(self.0.run.thread_id).await?)
+	}
+
 	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
 		let authority = self
 			.0
@@ -1242,7 +1251,7 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn human_message_media(
 		&self,
-		messages: &[(i64, Uuid, usize)],
+		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		self.guard
@@ -1475,87 +1484,102 @@ impl ExecutionEnvironment for Environment<'_> {
 		Ok(lines?)
 	}
 	async fn run_start_memory(&self, run: &Run, task: &Task) -> Result<Option<StartMemory>> {
-		// This startup recall reads the Thread's local banks. Remote Grant Runs
-		// get their Home context and memory through the federated paths.
-		if !run.is_local(self.federation.store.deployment.as_str()) {
-			return Ok(None);
-		}
-		let builtin = run
-			.context
-			.binding_snapshot
-			.as_ref()
-			.is_some_and(|snapshot| {
-				snapshot.bindings.iter().any(|binding| {
-					binding.excluded_reason.is_none()
-						&& binding.identity.id
-							== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-						&& binding.identity.version
-							== aidash_domain::registry::bindings::memory_defaults::VERSION
-				})
-			});
-		// Start recall reads banks on the Run's Home. A Run executing here for
-		// another Home has none to read, so it starts without a recall rather
-		// than failing on the shared recall's Home-only refusal (#1450).
-		if !builtin || !run.is_local(self.federation.store.deployment.as_str()) {
-			return Ok(None);
-		}
-		let mut text = format!("{}\n{}", task.title, task.description);
-		if text.len() > 8192 {
-			let mut end = 8192;
-			while !text.is_char_boundary(end) {
-				end -= 1;
-			}
-			text.truncate(end);
-		}
-		if text.trim().is_empty() {
-			return Ok(Some(StartMemory {
-				sources: vec![],
-				content: serde_json::json!({"status":"empty"}),
-			}));
-		}
-		let query = aidash_domain::memory::RecallQuery {
-			text,
-			time: None,
-			kinds: vec![],
-			max_tokens: 1024,
+		use aidash_domain::{
+			memory::l0::{task_requests_share_intended, uses_builtin_memory_l0},
+			registry::bindings::AgentBindings,
 		};
+		let Some(snapshot) = run.context.binding_snapshot.as_deref() else {
+			return Ok(None);
+		};
+		// Explicit non-built-in memory providers opt out of Built-in L0.
+		if !uses_builtin_memory_l0(snapshot) {
+			return Ok(None);
+		}
+		if let Some(agent) = snapshot
+			.definitions
+			.iter()
+			.find(|d| d.identity == snapshot.agent)
+		{
+			let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
+			if config.excludes_document_lookup(&snapshot.agent) {
+				return Ok(None);
+			}
+		}
+		let share_intended =
+			run.context.share_intended || task_requests_share_intended(&task.requirements);
+		// Remote Grant Runs fetch L0 only from their Home's authorized
+		// partitions (ADR 0126, 0217, 0218); never read the receiver's Personal.
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			let value: Value = self
+				.native_home()
+				.command(
+					"memory_start_l0",
+					serde_json::json!({
+						"run_id": run.id,
+						"share_intended": share_intended,
+					}),
+				)
+				.await?;
+			if value.is_null() {
+				return Ok(None);
+			}
+			let memory: StartMemory = serde_json::from_value(value)?;
+			return Ok(Some(memory));
+		}
 		let outcome = if let Some(authority) = self
 			.authority
 			.as_ref()
 			.and_then(|authority| authority.guard.local_authority())
 		{
 			authority
-				.memory_start_recall(&self.federation.store, run, query)
+				.memory_start_l0(&self.federation.store, run, task)
 				.await
 		} else {
-			let mut lease = crate::semantic::service::Lease::within(
+			crate::apps::knowledge::services::memory_lookup::l0::start_l0(
 				&self.federation.store,
-				&self.run_store.scope,
-			)
-			.await?;
-			let result = crate::semantic::native_memory::run_start_recall(
-				&self.federation.store,
-				&mut lease,
 				run,
-				query,
+				task,
 			)
-			.await;
-			lease.finish(result).await
+			.await
 		};
-		let outcome = outcome.map_err(aidash_application::Error::from)?;
-		let units = match outcome {
-			crate::semantic::native_memory::Outcome::Recall(
-				aidash_domain::memory::Recall::Ready { units },
-			) => units,
-			_ => Vec::new(),
+		outcome.map_err(aidash_application::Error::from)
+	}
+
+	async fn hydrate_start_l0(
+		&self,
+		run: &Run,
+		documents: &[aidash_domain::memory::l0::DeliveredDocument],
+	) -> Result<Value> {
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			return self
+				.native_home()
+				.command(
+					"memory_hydrate_l0",
+					serde_json::json!({
+						"run_id": run.id,
+						"documents": documents,
+					}),
+				)
+				.await
+				.map_err(Into::into);
+		}
+		let result = if let Some(authority) = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+		{
+			authority
+				.memory_hydrate_l0(&self.federation.store, run, documents)
+				.await
+		} else {
+			crate::apps::knowledge::services::memory_lookup::l0::hydrate_l0(
+				&self.federation.store,
+				run,
+				documents,
+			)
+			.await
 		};
-		Ok(Some(StartMemory {
-			sources: units
-				.iter()
-				.map(aidash_domain::memory::Unit::evidence)
-				.collect(),
-			content: aidash_application::memory::start_recall_content(&units),
-		}))
+		result.map_err(Into::into)
 	}
 
 	async fn hydrate_start_memory(
@@ -1577,12 +1601,25 @@ impl ExecutionEnvironment for Environment<'_> {
 				&self.run_store.scope,
 			)
 			.await?;
-			let result = crate::semantic::native_memory::run_hydrate(
-				&self.federation.store,
-				&mut lease,
-				run,
-				sources,
-			)
+			let result = async {
+				if let Some(access) = lease.access()
+					&& crate::apps::knowledge::services::memory_lookup::lookup_disabled(
+						&mut **access.tx,
+						&access.identity.tenant,
+						run.context.binding_snapshot.as_deref(),
+					)
+					.await?
+				{
+					return Ok(serde_json::json!({"status": "disabled"}));
+				}
+				crate::semantic::native_memory::run_hydrate(
+					&self.federation.store,
+					&mut lease,
+					run,
+					sources,
+				)
+				.await
+			}
 			.await;
 			lease.finish(result).await
 		};
@@ -1773,6 +1810,30 @@ impl ExecutionEnvironment for Environment<'_> {
 		tx.commit().await?;
 		Ok(result)
 	}
+	async fn delivery_credential(&self, model: &ModelConfig) -> Option<(Uuid, i64)> {
+		if !model.is_openrouter()
+			|| !model
+				.media_routes
+				.iter()
+				.any(|route| route.compression_opt_out.is_some())
+		{
+			return None;
+		}
+		let tenant = self.authority.as_ref()?.guard.tenancy().tenant_name()?;
+		crate::apps::identity::repositories::provider_credentials::delivery_credential(
+			&self.federation.store,
+			tenant.as_str(),
+			self.step_run.id,
+		)
+		.await
+		.ok()
+		.flatten()
+	}
+
+	fn worker_spool(&self) -> Arc<aidash_application::worker_budget::WorkerSpool> {
+		self.federation.store.step_admission.spool().clone()
+	}
+
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
 		// Carries this node's Cache Salt Keys for Native Runs.
 		// The Provider Credential pin is read in the step's own Tenant scope
@@ -1782,12 +1843,27 @@ impl ExecutionEnvironment for Environment<'_> {
 				.as_ref()
 				.map(|authority| authority.guard.tenancy()),
 		);
-		let inner = crate::bootstrap::admitted_model_provider(
+		let media_opener = (!tenant.is_empty()).then(|| {
+			Arc::new(
+				crate::apps::workspaces::repositories::media::handle_opener::StoreMediaOpener {
+					store: self.federation.store.clone(),
+					run: self.step_run.clone(),
+					tenant: tenant.clone(),
+					home: self
+						.authority
+						.as_ref()
+						.filter(|authority| authority.guard.is_remote())
+						.map(|_| self.native_home()),
+				},
+			) as Arc<dyn aidash_application::ports::execution::media::MediaOpener>
+		});
+		let inner = crate::bootstrap::admitted_model_provider_with_media(
 			&self.federation.store,
 			model.clone(),
 			Some(self.step_run.id),
 			tenant.clone(),
 			None,
+			media_opener,
 		)?;
 		if tenant.is_empty() {
 			return Ok(inner);
@@ -1831,7 +1907,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			return Err(aidash_application::Error::Forbidden);
 		}
 		let Some(request) =
-			aidash_domain::deliverable::CorrectionRequest::from_requirements(&task.requirements)?
+			aidash_domain::deliverable::Correction::from_requirements(&task.requirements)?
 		else {
 			return Ok(None);
 		};
@@ -2056,7 +2132,7 @@ impl ExecutionEnvironment for Environment<'_> {
 				.recheck_source_observation(&self.federation.store, content)
 				.await?;
 			if let Some(observed) = content.get("deliverable_correction") {
-				let request = aidash_domain::deliverable::CorrectionRequest::from_requirements(
+				let request = aidash_domain::deliverable::Correction::from_requirements(
 					&content["task"]["requirements"],
 				)?
 				.ok_or(aidash_application::Error::Forbidden)?;
@@ -2197,12 +2273,6 @@ impl ExecutionEnvironment for Environment<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn run_request_headroom(&self, run: &Run) -> Result<usize> {
-		self.federation
-			.run_request_headroom(run)
-			.await
-			.map_err(Into::into)
-	}
 	async fn deliver_run_messages(&self, run: &Run) -> Result<()> {
 		self.federation
 			.deliver_run_messages(run)
@@ -2271,7 +2341,11 @@ impl ExecutionEnvironment for Environment<'_> {
 				.await
 			{
 				Ok(_) => {}
-				Err(crate::Error::NotFound(_) | crate::Error::Forbidden) => return Ok(false),
+				Err(
+					crate::Error::NotFound(_)
+					| crate::Error::Forbidden
+					| crate::Error::ForbiddenBecause(_),
+				) => return Ok(false),
 				Err(error) => return Err(error.into()),
 			}
 		}
@@ -2528,12 +2602,11 @@ impl Environment<'_> {
 				&self.run_store.scope,
 			)
 			.await?;
-			let query = aidash_application::execution::semantic_context::query_material(
-				run,
+			let query = aidash_domain::context::source::QueryMaterial::for_task(
 				task,
 				inputs,
 				aidash_domain::context::source::MAX_SOURCE_BYTES,
-			)?
+			)
 			.text;
 			let degrade = degrade_on_outage && agent.thread_degrades;
 			let semantic = crate::semantic::service::context_in(

@@ -173,7 +173,7 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 		&Default::default(),
 	)
 	.unwrap();
-	request.ensure_fits(64_000).unwrap();
+	assert!(request.projection_bytes() <= 64_000);
 	let ModelContext::Native(cut) = &request.context else {
 		panic!("native judge context")
 	};
@@ -204,7 +204,6 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 			Some(&cache),
 		)
 		.unwrap();
-		request.ensure_fits(window).unwrap();
 		let ModelContext::Native(cut) = request.context else {
 			panic!("expected Native")
 		};
@@ -256,7 +255,7 @@ fn successful_required_commands_fit_a_small_judge_window() {
 		&evidence,
 	)
 	.unwrap();
-	request.ensure_fits(config.context_window).unwrap();
+	assert!(request.projection_bytes() <= config.context_window);
 	let ModelContext::Native(context) = &request.context else {
 		panic!("native judge context")
 	};
@@ -273,36 +272,41 @@ fn successful_required_commands_fit_a_small_judge_window() {
 }
 
 #[test]
-fn goal_judge_uses_the_remaining_window_when_mandatory_input_needs_reply_room() {
-	let mut config = aidash_domain::model::ModelConfig::from_stored(json!({
-		"provider":"openrouter","model_id":"judge","endpoint":"http://fixture.invalid/v1",
-		"context_window":8192,"provider_max_output_tokens":8192,"modalities":["text"],"cost":{}
+fn goal_judge_dispatches_even_when_mandatory_input_exceeds_the_planning_window() {
+	use aidash_domain::goal::evidence::{CommandResult, Evidence};
+	let config = aidash_domain::model::ModelConfig::from_stored(json!({
+		"provider":"openai_compatible","model_id":"judge","endpoint":"http://fixture.invalid/v1",
+		"context_window":1024,"modalities":["text"],"cost":{}
 	}))
 	.unwrap();
-	let transcript = ModelContext::native_data(&json!({}));
-	let answer = "Report verified.";
-	let evidence = aidash_domain::goal::evidence::Evidence::default();
+	let answer = "Report verified. ".repeat(100);
+	let evidence = Evidence {
+		commands: vec![(
+			"verify".into(),
+			Some(CommandResult::new("verify".into(), Some(0), "checked")),
+		)],
+		..Default::default()
+	};
 	let request = crate::agent::completion::judge_request(
-		"Check report",
-		&transcript,
-		answer,
+		"Run `verify`",
+		&ModelContext::native_data(&json!({})),
+		&answer,
 		&config,
 		&evidence,
 	)
 	.unwrap();
-	let estimated_input = request.estimated_total_tokens() - request.max_output_tokens as usize;
-	config.context_window = estimated_input + 32;
-	let request = crate::agent::completion::judge_request(
-		"Check report",
-		&transcript,
-		answer,
-		&config,
-		&evidence,
-	)
-	.unwrap();
-	assert!(config.reply_room(config.context_window) > 32);
-	assert_eq!(request.max_output_tokens, 32);
-	request.ensure_fits(config.context_window).unwrap();
+	assert!(request.projection_bytes() > config.context_window);
+	assert!(request.max_output_tokens.is_none());
+	let ModelContext::Native(context) = &request.context else {
+		panic!("native judge context")
+	};
+	let data: Value = serde_json::from_str(&context.volatile).unwrap();
+	assert_eq!(data["goal"], "Run `verify`");
+	assert_eq!(data["transcript"]["answer"], answer);
+	let observed = &data["aidash_captured_shell_results"][0];
+	assert_eq!(observed["command"], "verify");
+	assert_eq!(observed["exit_code"], 0);
+	assert_eq!(observed["output_truncated_for_judge"], true);
 }
 
 #[tokio::test]

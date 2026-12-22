@@ -768,11 +768,10 @@ async fn request_missing_replies_inner(
 			.as_ref()
 			.map(|(seq, dedup, trace)| (*seq, dedup.as_str(), *trace));
 		notify_run_caused(store, tx, run.id, &content, key.clone(), cause).await?;
-		if store.keyed_asks_enabled()
-			&& RunInput::for_run(&mut **tx, run.id)
-				.await?
-				.iter()
-				.any(|input| input.idempotency_key == key)
+		if RunInput::for_run(&mut **tx, run.id)
+			.await?
+			.iter()
+			.any(|input| input.idempotency_key == key)
 		{
 			AskDelivery {
 				queue: item.queue.clone(),
@@ -1207,7 +1206,7 @@ async fn verify_redelivery_reads(
 ) -> Result<RedeliveryReadCheck> {
 	let chain = match recipient_subjects(access, new_run_id).await {
 		Ok(chain) => chain,
-		Err(Error::Forbidden) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 			return Ok(RedeliveryReadCheck::Refused(
 				"restarted Run subject or credential does not match the Card authority".into(),
 			));
@@ -1266,7 +1265,7 @@ async fn verify_redelivery_reads(
 
 		if let Some(source_run) = asker_run {
 			let reads_visible = match view.run_reads_visible(source_run).await {
-				Err(Error::Forbidden) => false,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
 				other => other?,
 			};
 			if !reads_visible {
@@ -1291,7 +1290,7 @@ async fn verify_redelivery_reads(
 			}
 			Ok(refused)
 		}
-		Err(Error::Forbidden | Error::NotFound(_)) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 			let err = view.named_since(mark, Error::Forbidden);
 			if let Error::NodeUnreachable { .. } = err {
 				return Err(err);
@@ -1510,18 +1509,16 @@ async fn recheck_inner(
 					limit,
 				)
 				.await?;
-				if f.store.keyed_asks_enabled() {
-					let mut delivery = AskDelivery::initial(
-						&queue_name,
-						&item_id,
-						&req.request_id,
-						&req.target,
-						target_task_id,
-						ask_msg.id,
-					);
-					delivery.delivery_kind = DeliveryKind::Redeliver;
-					delivery.record(&mut **access.tx, new_run_id, &key).await?;
-				}
+				let mut delivery = AskDelivery::initial(
+					&queue_name,
+					&item_id,
+					&req.request_id,
+					&req.target,
+					target_task_id,
+					ask_msg.id,
+				);
+				delivery.delivery_kind = DeliveryKind::Redeliver;
+				delivery.record(&mut **access.tx, new_run_id, &key).await?;
 				crate::apps::identity::services::run_inputs::publish(
 					&mut **access.tx,
 					ask_msg.thread_id,

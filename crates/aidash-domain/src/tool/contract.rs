@@ -671,6 +671,10 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "thread_read"
 		| "thread_observe"
 		| "thread_search"
+		| "memory_list"
+		| "memory_grep"
+		| "memory_read"
+		| "memory_amend"
 		| "memory_recall"
 		| "memory_reflect"
 		| "memory_repl"
@@ -700,6 +704,10 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "task_plan_observe"
 		| "team_stop"
 		| "request_reply"
+		| "queue_resume"
+		| "taint_confirm"
+		| "taint_waive"
+		| "pilot_decide"
 		| "work_handoff" => ToolReach::ReceiverAgents,
 		"human_request" | "connection_request" => ToolReach::People,
 		"outbound_get" => ToolReach::ExternalServices,
@@ -719,6 +727,10 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "duty_notify"
 		| "event_emit"
 		| "event_cancel"
+		| "collection_create"
+		| "collection_rule_set"
+		| "record_query"
+		| "record_write"
 		| "playbook_draft"
 		| "node_create"
 		| "node_delete"
@@ -829,6 +841,20 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		"attachment_copy" => {
 			auth.flag = Some(AgentFlag::WorkspaceRetrieval);
 			auth.core = Some(CorePermission::Files);
+			contract.disclosure = DisclosureBoundary::Local;
+		}
+		op if super::preinstalled::MEMORY_LOOKUP.contains(&op) => {
+			auth.requirements
+				.push(resource("memory.read", "memory", Agent));
+			behavior.effect = ToolEffect::ReadOnly;
+			behavior.concurrency = Concurrency::SharedRead;
+			contract.disclosure = DisclosureBoundary::Local;
+		}
+		super::preinstalled::MEMORY_AMEND => {
+			behavior.concurrency = Concurrency::MemoryEdit;
+			auth.requirements
+				.push(resource("memory.write", "memory", Agent));
+			behavior.effect = ToolEffect::Idempotent;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		"memory_mutate" => {
@@ -1064,8 +1090,16 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
-		"task_plan_confirm" | "task_plan_reject" | "team_stop" | "playbook_draft"
-		| "request_reply" => behavior.effect = ToolEffect::Idempotent,
+		"task_plan_confirm"
+		| "task_plan_reject"
+		| "team_stop"
+		| "request_reply"
+		| "queue_resume"
+		| "taint_confirm"
+		| "taint_waive"
+		| "pilot_decide"
+		| "report_invalid_input"
+		| "playbook_draft" => behavior.effect = ToolEffect::Idempotent,
 		"goal_propose" | "topology_apply" => {
 			if name == "goal_propose" {
 				behavior.continuation = Continuation::Wait;
@@ -1102,6 +1136,12 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		"event_emit" | "event_cancel" => {
 			behavior.effect = ToolEffect::Unsafe;
 		}
+		"record_query" => {
+			behavior.effect = ToolEffect::ReadOnly;
+		}
+		"record_write" | "collection_create" | "collection_rule_set" => {
+			behavior.effect = ToolEffect::Unsafe;
+		}
 		_ => return None,
 	}
 	Some(contract)
@@ -1127,6 +1167,10 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"thread_read",
 	"thread_observe",
 	"thread_search",
+	"memory_list",
+	"memory_grep",
+	"memory_read",
+	"memory_amend",
 	"memory_recall",
 	"memory_reflect",
 	"memory_repl",
@@ -1184,6 +1228,10 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"duty_notify",
 	"event_emit",
 	"event_cancel",
+	"collection_create",
+	"collection_rule_set",
+	"record_query",
+	"record_write",
 	"node_create",
 	"node_delete",
 	"aidash_api",
@@ -1201,6 +1249,10 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"task_plan_observe",
 	"team_stop",
 	"request_reply",
+	"queue_resume",
+	"taint_confirm",
+	"taint_waive",
+	"pilot_decide",
 	"ask",
 	"pass",
 	"work_return",
@@ -1211,6 +1263,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"queue_delivery_read",
 	"queue_delivery_decide",
 	"queue_wave_read",
+	"report_invalid_input",
 	"work_handoff",
 	"aidash_api_catalog",
 	"tenant_overview",
@@ -1461,6 +1514,10 @@ mod tests {
 				"thread_read",
 				"thread_observe",
 				"thread_search",
+				"memory_list",
+				"memory_grep",
+				"memory_read",
+				"memory_amend",
 				"memory_recall",
 				"memory_reflect",
 				"memory_repl",
@@ -1502,6 +1559,10 @@ mod tests {
 				"task_plan_observe",
 				"team_stop",
 				"request_reply",
+				"queue_resume",
+				"taint_confirm",
+				"taint_waive",
+				"pilot_decide",
 				"work_handoff",
 				"ask",
 				"pass",
@@ -1512,7 +1573,8 @@ mod tests {
 				"queue_enqueue",
 				"queue_delivery_read",
 				"queue_delivery_decide",
-				"queue_wave_read"
+				"queue_wave_read",
+				"report_invalid_input"
 			])
 		);
 		for name in ["queue_delivery_read", "queue_wave_read"] {
@@ -1575,6 +1637,10 @@ mod tests {
 					"duty_notify",
 					"event_emit",
 					"event_cancel",
+					"collection_create",
+					"collection_rule_set",
+					"record_query",
+					"record_write",
 					"playbook_draft",
 					"node_create",
 					"setting_request",

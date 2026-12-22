@@ -417,6 +417,11 @@ pub(crate) async fn settle_bind(
 	Ok(())
 }
 
+/// The Card whose head a team tool call of `run` holds until [`settle_call`].
+pub(super) async fn call_card(tx: &mut dyn TransactionExecutor, run: &Run) -> Result<Uuid> {
+	Ok(participant_card(tx, run).await?.unwrap_or(run.thread_id))
+}
+
 /// [`settle_bind`] for a team tool call of `run`, once its team state is
 /// saved. A Participant's Pass, Ask or return and a Conductor's change can each
 /// bind a successor or end an independent reading. Every such call locked the
@@ -426,9 +431,7 @@ pub(crate) async fn settle_call(
 	tx: &mut dyn TransactionExecutor,
 	run: &Run,
 ) -> Result<()> {
-	let card = participant_card(&mut *tx, run)
-		.await?
-		.unwrap_or(run.thread_id);
+	let card = call_card(&mut *tx, run).await?;
 	let Some(mut ledger) = lock(&mut *tx, card).await? else {
 		return Ok(());
 	};
@@ -952,7 +955,6 @@ async fn stage_in(
 				None,
 				chrono::Utc::now(),
 				AdmissionPolicy {
-					keyed_asks: store.keyed_asks_enabled(),
 					conductor_requests: true,
 				},
 			)

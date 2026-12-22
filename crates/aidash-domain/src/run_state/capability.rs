@@ -58,6 +58,9 @@ pub enum PersistedCapability {
 	/// A Participant waits on a Conductor Request, or the Conductor counts
 	/// refused turn ends over open ones (ADR 0240).
 	ConductorRequests,
+	/// A provider saw this Run's Skill source envelopes without their integrity
+	/// pins (#2014), so a Worker that renders them pinned must not resume it.
+	PublicSkillRendering,
 }
 impl PersistedCapability {
 	pub const ALL: &'static [Self] = &[
@@ -76,6 +79,7 @@ impl PersistedCapability {
 		Self::ExternalAgentAllowanceWait,
 		Self::SettleWait,
 		Self::ConductorRequests,
+		Self::PublicSkillRendering,
 	];
 
 	/// What this build can load. A worker only leases Runs whose state needs a subset.
@@ -99,6 +103,7 @@ impl PersistedCapability {
 			Self::ExternalAgentAllowanceWait => "external_agent_allowance_wait",
 			Self::SettleWait => "settle_wait",
 			Self::ConductorRequests => "conductor_requests",
+			Self::PublicSkillRendering => "public_skill_rendering",
 		}
 	}
 }
@@ -185,6 +190,10 @@ impl RecoveryState {
 			.chain(
 				(self.conductor_request.is_some() || self.conductor_refusals.is_some())
 					.then_some(PersistedCapability::ConductorRequests),
+			)
+			.chain(
+				self.public_skill_rendering
+					.then_some(PersistedCapability::PublicSkillRendering),
 			)
 	}
 }

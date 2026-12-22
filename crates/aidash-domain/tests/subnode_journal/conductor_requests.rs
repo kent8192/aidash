@@ -7,11 +7,9 @@ use aidash_domain::conductor_request::{
 use aidash_domain::topology::team::Notice;
 
 const ACTIVE: AdmissionPolicy = AdmissionPolicy {
-	keyed_asks: true,
 	conductor_requests: true,
 };
 const PHASE_ONE: AdmissionPolicy = AdmissionPolicy {
-	keyed_asks: true,
 	conductor_requests: false,
 };
 

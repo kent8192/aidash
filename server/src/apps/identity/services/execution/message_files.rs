@@ -14,7 +14,10 @@
 //! Nothing durable exists before phase 3 commits: a staged file is removed
 //! when it drops, so a message refused or failed at any phase leaves none.
 use super::WorkerAuthority;
-use crate::{Error, Result, authorization::access::Access, store::Store};
+use crate::{
+	Error, Result, apps::workspaces::repositories::lineage, authorization::access::Access,
+	store::Store,
+};
 use aidash_application::{capabilities::files::MessageFiles, tenancy::TenancyScope};
 use aidash_domain::Run;
 use serde_json::json;
@@ -266,6 +269,20 @@ impl SendPhases for Local<'_> {
 					staged.size,
 					&staged.digest,
 					self.run.id,
+				)
+				.await?;
+				lineage::outputs::record_attached_in(
+					&mut **lease.access_mut().tx,
+					&admitted.tenant,
+					&lineage::outputs::AttachedFile {
+						task: self.run.task_id,
+						run: Some(self.run.id),
+						path: &file.path,
+						digest: &staged.digest,
+						bytes: staged.size,
+						thread: self.run.thread_id,
+						attachment: attachment.id,
+					},
 				)
 				.await?;
 				ids.push(attachment.id);

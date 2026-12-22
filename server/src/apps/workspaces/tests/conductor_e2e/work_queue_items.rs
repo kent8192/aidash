@@ -209,34 +209,18 @@ pub(super) fn tool_names(body: &Value) -> Vec<String> {
 
 pub(super) fn install_router(scenario: &Scenario, plan: SharedPlan) {
 	scenario.respond_with(move |body| {
-		if run_message_catch_up(body) {
-			// Large notices can be references. The harness requires their
-			// message records before it accepts a page summary.
-			let context = common::captured_context(body);
-			let snapshot = &context["snapshot"];
-			let required = snapshot["run_messages"]
-				.as_array()
-				.into_iter()
-				.flatten()
-				.filter(|entry| entry["requires_thread_read"] == true)
-				.map(|entry| &entry["record"]["id"])
-				.chain(
-					snapshot["deferred_run_message_reads"]
-						.as_array()
-						.into_iter()
-						.flatten(),
-				);
-			for id in required {
-				if !context["history"].as_array().unwrap().iter().any(|event| {
-					event["call"]["name"] == "thread_read"
-						&& &event["call"]["arguments"]["id"] == id
-				}) {
-					return Some(call("thread_read", json!({"kind":"message","id":id})));
-				}
-			}
-			return Some(say(
+		if let Some(reply) = catch_up_reply(
+			body,
+			"Collect the reviewed pages and check outstanding judgments.",
+		) {
+			return Some(reply);
+		}
+		// A long Run is summarized; that must not use up a scripted reply.
+		if body["response_format"]["json_schema"]["name"] == "execution_summary" {
+			return execution_summary_reply(
+				body,
 				"Collect the reviewed pages and check outstanding judgments.",
-			));
+			);
 		}
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);

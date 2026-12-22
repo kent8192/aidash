@@ -517,3 +517,410 @@ async fn sweep_recovery_leases_beyond_a_locked_page_then_revisits_it(
 	assert_eq!(next.id, ids[0]);
 	assert_eq!(next.revision, 1);
 }
+
+#[rstest]
+#[tokio::test]
+async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_application::ports::activation::{Approval, RecoveryCursor, SchedulingScope};
+	use aidash_domain::{
+		ResumeState, Run, RunMetadata, WaitingState,
+		run_state::{PersistedCapability, RawRun},
+	};
+	use async_trait::async_trait;
+	use chrono::{DateTime, Utc};
+	use reinhardt::db::orm::execution::convert_values;
+	use reinhardt::query::{
+		Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	use std::sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	};
+
+	struct ProbingScope<S> {
+		inner: S,
+		store: Store,
+		tenant: String,
+		target: Uuid,
+		probed: Arc<AtomicBool>,
+		probe_error: Arc<tokio::sync::Mutex<Option<String>>>,
+	}
+
+	#[async_trait]
+	impl<S: SchedulingScope> SchedulingScope for ProbingScope<S> {
+		fn capabilities(&self) -> &[PersistedCapability] {
+			self.inner.capabilities()
+		}
+		fn holds_recoveries(&self) -> bool {
+			self.inner.holds_recoveries()
+		}
+		async fn placement_turn(
+			&mut self,
+			run: Uuid,
+			space: Uuid,
+			now: DateTime<Utc>,
+		) -> aidash_application::Result<bool> {
+			self.inner.placement_turn(run, space, now).await
+		}
+		async fn now(&mut self) -> aidash_application::Result<DateTime<Utc>> {
+			self.inner.now().await
+		}
+		async fn lease_recovery_limit(&mut self, run: Uuid) -> aidash_application::Result<u32> {
+			self.inner.lease_recovery_limit(run).await
+		}
+		async fn lease_until(
+			&mut self,
+			run: Uuid,
+		) -> aidash_application::Result<Option<DateTime<Utc>>> {
+			self.inner.lease_until(run).await
+		}
+		async fn candidates(
+			&mut self,
+			target: Option<Uuid>,
+			cursor: RecoveryCursor,
+		) -> aidash_application::Result<Vec<RawRun>> {
+			self.inner.candidates(target, cursor).await
+		}
+		async fn lock_candidate(
+			&mut self,
+			candidate: &RawRun,
+		) -> aidash_application::Result<Option<RawRun>> {
+			self.inner.lock_candidate(candidate).await
+		}
+		async fn human_answered(&mut self, id: Uuid) -> aidash_application::Result<bool> {
+			self.inner.human_answered(id).await
+		}
+		async fn input_after(
+			&mut self,
+			run: Uuid,
+			seq: i64,
+			filter: aidash_domain::run_input::InputWakeFilter,
+		) -> aidash_application::Result<bool> {
+			self.inner.input_after(run, seq, filter).await
+		}
+		async fn operation_finished(
+			&mut self,
+			run: Uuid,
+			operation: Uuid,
+		) -> aidash_application::Result<bool> {
+			self.inner.operation_finished(run, operation).await
+		}
+		async fn next_wait_event(
+			&mut self,
+			run: Uuid,
+			after: i64,
+			filter: &aidash_domain::WaitFilter,
+		) -> aidash_application::Result<Option<DateTime<Utc>>> {
+			// Probe from a separate transaction while due() is inspecting this WAITING Run,
+			// using the exact FOR NO KEY UPDATE NOWAIT lock shape of subnodes::lock_for_queue.
+			if run == self.target && !self.probed.swap(true, Ordering::AcqRel) {
+				let mut other = self
+					.store
+					.pool
+					.begin(&TEST_FIXTURE)
+					.await
+					.unwrap()
+					.into_executor()
+					.await
+					.unwrap();
+				let (sql, values) = Query::select()
+					.column("id")
+					.from("task_executions")
+					.and_where(Expr::col("tenant").eq(self.tenant.clone()))
+					.and_where(Expr::col("id").eq(Expr::value(self.target)))
+					.lock(LockType::NoKeyUpdate)
+					.lock_behavior(LockBehavior::Nowait)
+					.build(PostgresQueryBuilder);
+				if let Err(error) = other.fetch_optional(&sql, convert_values(values)).await {
+					*self.probe_error.lock().await = Some(error.to_string());
+				}
+				let _ = other.rollback().await;
+			}
+			self.inner.next_wait_event(run, after, filter).await
+		}
+		async fn approval(&mut self, id: Uuid) -> aidash_application::Result<Option<Approval>> {
+			self.inner.approval(id).await
+		}
+		async fn dependencies_ready(&mut self, task: Uuid) -> aidash_application::Result<bool> {
+			self.inner.dependencies_ready(task).await
+		}
+		async fn lease(
+			&mut self,
+			run: &Run,
+			token: Uuid,
+			seconds: i32,
+			node: &str,
+		) -> aidash_application::Result<Option<Run>> {
+			self.inner.lease(run, token, seconds, node).await
+		}
+		async fn repair_lease(
+			&mut self,
+			run: &RunMetadata,
+			token: Uuid,
+			seconds: i32,
+		) -> aidash_application::Result<Option<RunMetadata>> {
+			self.inner.repair_lease(run, token, seconds).await
+		}
+		async fn invalid_state(
+			&mut self,
+			owned: &RunMetadata,
+			token: Uuid,
+			state: &RunState,
+			reason: &str,
+			node: &str,
+		) -> aidash_application::Result<()> {
+			self.inner
+				.invalid_state(owned, token, state, reason, node)
+				.await
+		}
+		async fn crash_loop(
+			&mut self,
+			owned: &RunMetadata,
+			token: Uuid,
+			state: &RunState,
+			reason: &str,
+			node: &str,
+			lease_recoveries: u32,
+		) -> aidash_application::Result<()> {
+			self.inner
+				.crash_loop(owned, token, state, reason, node, lease_recoveries)
+				.await
+		}
+		async fn cancel_unloadable(
+			&mut self,
+			owned: &RunMetadata,
+			token: Uuid,
+			state: &RunState,
+		) -> aidash_application::Result<()> {
+			self.inner.cancel_unloadable(owned, token, state).await
+		}
+	}
+
+	// Arrange: an un-due WAITING Run whose wake_at is an hour away.
+	let database = database.await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://waiting-lock-test").unwrap(),
+	)
+	.await
+	.unwrap();
+	database.tenant("acme").await;
+	let mut db = database.lease.handle();
+	let waiting = Record {
+		home_node: format!("{}/{}", store.deployment.as_str(), run.node.as_str()),
+		phase: RunPhase::Waiting,
+		pending: aidash_domain::run_state::encode(
+			&RunState::Waiting(Box::new(WaitingState::TaskWait {
+				wake_at: Utc::now() + Duration::hours(1),
+				cursor: 0,
+				resume: ResumeState::ToolCall(Box::default()),
+			})),
+			&Default::default(),
+		)
+		.unwrap()
+		.into(),
+		..run
+	};
+	Record::objects()
+		.create_with_conn(&mut db, &waiting)
+		.await
+		.unwrap();
+
+	let probed = Arc::new(AtomicBool::new(false));
+	let probe_error = Arc::new(tokio::sync::Mutex::new(None));
+	let mut tx = store
+		.pool
+		.begin(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_executor()
+		.await
+		.unwrap();
+	let mut scope = ProbingScope {
+		inner: crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false),
+		store: store.clone(),
+		tenant: waiting.tenant.clone(),
+		target: waiting.id,
+		probed: probed.clone(),
+		probe_error: probe_error.clone(),
+	};
+
+	// Act
+	let claimed = aidash_application::activation::lease(
+		&mut scope,
+		Uuid::new_v4(),
+		30,
+		None,
+		store.deployment.as_str(),
+		&mut None,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	// Assert
+	assert!(claimed.is_none());
+	assert!(
+		probed.load(Ordering::Acquire),
+		"due() must actually inspect the WAITING Run"
+	);
+	assert_eq!(
+		probe_error.lock().await.as_deref(),
+		None,
+		"scanning an un-due WAITING Run must not block FOR NO KEY UPDATE NOWAIT"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_delivery(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::{FailureTarget, WaitingState};
+	use reinhardt::query::QueryStatementBuilder;
+
+	// Assert the candidate page SQL itself takes no row lock.
+	let sql = crate::apps::execution::repositories::store::run_state::failure_delivery_page(None)
+		.to_string(reinhardt::query::PostgresQueryBuilder);
+	assert!(
+		!sql.contains("FOR UPDATE"),
+		"failure delivery candidate scan must not lock rows in bulk: {sql}"
+	);
+
+	// Arrange: an un-due failure_delivery Run sorts ahead of a due one.
+	let database = database.await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://failure-delivery-lock-test").unwrap(),
+	)
+	.await
+	.unwrap();
+	database.tenant("acme").await;
+	let mut db = database.lease.handle();
+	let future = Record {
+		id: Uuid::new_v4(),
+		task_id: Uuid::new_v4(),
+		phase: RunPhase::Waiting,
+		updated_at: Utc::now() - Duration::minutes(10),
+		pending: aidash_domain::run_state::encode(
+			&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Failed,
+				wake_at: Utc::now() + Duration::hours(1),
+				last_delivery_error: None,
+			})),
+			&Default::default(),
+		)
+		.unwrap()
+		.into(),
+		..run.clone()
+	};
+	let due = Record {
+		id: Uuid::new_v4(),
+		task_id: Uuid::new_v4(),
+		phase: RunPhase::Waiting,
+		updated_at: Utc::now() - Duration::minutes(1),
+		pending: aidash_domain::run_state::encode(
+			&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Failed,
+				wake_at: Utc::now() - Duration::seconds(1),
+				last_delivery_error: None,
+			})),
+			&Default::default(),
+		)
+		.unwrap()
+		.into(),
+		..run
+	};
+	Record::objects()
+		.create_with_conn(&mut db, &future)
+		.await
+		.unwrap();
+	Record::objects()
+		.create_with_conn(&mut db, &due)
+		.await
+		.unwrap();
+
+	// Act
+	let claimed = store
+		.claim_failure_delivery(Uuid::new_v4(), 30)
+		.await
+		.unwrap()
+		.expect("the due failure delivery must be claimed past the future one");
+
+	// Assert
+	assert_eq!(claimed.metadata.id, due.id);
+	let untouched = Record::objects()
+		.filter(Record::field_id().eq(future.id))
+		.get_with_db(&mut db)
+		.await
+		.unwrap();
+	assert_eq!(untouched.lease_owner, None);
+	assert_eq!(untouched.revision, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn atomic_completion_cannot_overtake_a_renewal(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let database = database.await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://atomic-renewal").unwrap(),
+	)
+	.await
+	.unwrap();
+	database.tenant("acme").await;
+	let mut db = database.lease.handle();
+	let owner = Uuid::new_v4();
+	let target = Record {
+		lease_owner: Some(owner),
+		..run
+	};
+	Record::objects()
+		.create_with_conn(&mut db, &target)
+		.await
+		.unwrap();
+	RunLease::objects()
+		.create_with_conn(
+			&mut db,
+			&RunLease {
+				run_id: target.id,
+				tenant: target.tenant.clone(),
+				owner,
+				until: Utc::now() - Duration::minutes(1),
+			},
+		)
+		.await
+		.unwrap();
+	let mut renewal = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	assert!(
+		RunLease::renew(&mut *renewal, target.id, owner, 60)
+			.await
+			.unwrap()
+	);
+	let mut finish = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let (_, leased) = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		Record::lock_with_lease(&mut *finish, target.id),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert!(leased);
+	finish.rollback().await.unwrap();
+	renewal.commit().await.unwrap();
+	let mut retry = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	assert!(
+		Record::lock_with_lease(&mut *retry, target.id)
+			.await
+			.unwrap()
+			.1
+	);
+	retry.rollback().await.unwrap();
+}

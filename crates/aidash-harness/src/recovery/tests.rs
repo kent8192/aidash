@@ -554,6 +554,48 @@ async fn unacknowledged_terminal_delivery_remains_durable(
 		[Write::Save("execution.failure_pending".into())]
 	);
 }
+/// The boundary an adapter named survives into the Run's cause, where its
+/// settlement reads it (ADR 0253).
+#[rstest]
+#[tokio::test]
+async fn a_typed_boundary_ends_the_run_with_that_boundary(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	use aidash_domain::settlement::{BoundaryFailure, PlacementFailureCode};
+	let boundary = BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration);
+	let retry = recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::Boundary {
+			failure: boundary.clone(),
+			message: "the Task Pod moved".into(),
+		},
+		now,
+	)
+	.await
+	.unwrap();
+	assert!(!retry);
+	let run = repository.run.lock().unwrap();
+	let run = run.as_ref().unwrap();
+	assert!(run.state.failure_delivery());
+	assert_eq!(
+		run.causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::HarnessFailure)
+	);
+	assert_eq!(
+		run.causes
+			.terminal_cause
+			.as_ref()
+			.and_then(|cause| cause.failure.as_ref()),
+		Some(&boundary)
+	);
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		[Write::Save("execution.failure_pending".into())]
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_new_lease_owner_prevents_any_recovery_write(repository: Repository, now: DateTime<Utc>) {
@@ -1590,8 +1632,17 @@ fn database_waits_back_off_with_jitter(
 
 /// #1847: any retry that does not wait for the database starts the count again.
 #[rstest]
+#[case::deferred(ExecutionFailure::Deferred)]
+#[case::capacity(ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+	reason: "storage 0.0 GiB free".into(),
+	waited_seconds: 0,
+}))]
 #[tokio::test]
-async fn another_kind_of_retry_resets_database_waits(repository: Repository, now: DateTime<Utc>) {
+async fn another_kind_of_retry_resets_database_waits(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] interruption: ExecutionFailure,
+) {
 	// Arrange
 	for _ in 0..3 {
 		recover(
@@ -1604,17 +1655,16 @@ async fn another_kind_of_retry_resets_database_waits(repository: Repository, now
 		.unwrap();
 	}
 	// Act
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
-			reason: "storage 0.0 GiB free".into(),
-			waited_seconds: 0,
-		}),
-		now,
-	)
-	.await
-	.unwrap();
+	let deferred = matches!(interruption, ExecutionFailure::Deferred);
+	recover(&repository, repository.token, interruption, now)
+		.await
+		.unwrap();
+	if deferred {
+		let saved = repository.run.lock().unwrap();
+		let retry = saved.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+		assert_eq!(retry.waits, 0);
+		assert_eq!(retry.at - now, chrono::Duration::seconds(1));
+	}
 	recover(
 		&repository,
 		repository.token,
@@ -1825,7 +1875,7 @@ async fn tool_retry_follows_outage_cadence_past_five_retries_and_pauses_after_24
 
 #[rstest]
 #[case::failed(RunControl::Active, FailureTarget::Failed)]
-#[case::cancelled(RunControl::Cancelled, FailureTarget::Cancelled)]
+#[case::cancelled(RunControl::Cancelled, FailureTarget::Failed)]
 #[tokio::test]
 async fn a_declared_could_not_survives_a_database_failure_and_a_cancel(
 	repository: Repository,

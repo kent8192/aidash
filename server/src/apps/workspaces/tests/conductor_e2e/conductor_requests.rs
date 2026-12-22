@@ -2916,7 +2916,7 @@ async fn a_legacy_item_request_reaches_the_conductor_from_its_own_run(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use aidash_domain::tool::conductor::READING_VERSION;
+	use aidash_domain::tool::conductor::DECISIONS_VERSION;
 	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&ocr_topology());
@@ -2945,7 +2945,7 @@ async fn a_legacy_item_request_reaches_the_conductor_from_its_own_run(
 		],
 	);
 	let (s, _shared) = open(&fixture, script).await;
-	s.pin_conductor(READING_VERSION).await;
+	s.pin_conductor(DECISIONS_VERSION).await;
 	drive(
 		&s,
 		"the legacy item request reaches the Conductor",
@@ -2983,7 +2983,7 @@ async fn legacy_bindings_coexist_and_never_inherit_an_open_request(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use aidash_domain::tool::conductor::{ID, READING_VERSION};
+	use aidash_domain::tool::conductor::{DECISIONS_VERSION, ID};
 	if legacy {
 		let mut script = Script::team(&["a", "b"]);
 		script.conductor = opening(&star_team(&["b"], "standard"));
@@ -2996,7 +2996,7 @@ async fn legacy_bindings_coexist_and_never_inherit_an_open_request(
 			)],
 		);
 		let (s, shared) = open(&fixture, script).await;
-		s.pin_conductor(READING_VERSION).await;
+		s.pin_conductor(DECISIONS_VERSION).await;
 		drive(
 			&s,
 			"the legacy Topology Request reaches the Conductor",
@@ -3039,7 +3039,7 @@ async fn legacy_bindings_coexist_and_never_inherit_an_open_request(
 	};
 	let root = conductor(&s).await;
 	let legacy: aidash_domain::registry::EntityRef =
-		serde_json::from_value(json!({"id":ID,"version":READING_VERSION})).unwrap();
+		serde_json::from_value(json!({"id":ID,"version":DECISIONS_VERSION})).unwrap();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let refused = aidash_server::authorization::execution::delegate(
 		&s.runtime,
@@ -3125,7 +3125,6 @@ async fn a_return_that_leaves_held_work_goes_on_at_once(
 		]),
 	);
 	let (s, shared) = open(&fixture, script).await;
-	s.runtime.store.set_keyed_asks(true);
 	drive(&s, "the helper holds both Asks", || async {
 		for lead in ["a", "c"] {
 			let asked = prompts(&shared, lead).len() == 1

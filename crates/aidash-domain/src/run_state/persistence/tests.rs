@@ -93,7 +93,7 @@ fn worker_save_keeps_only_the_event_specific_retry_and_wait(
 #[rstest]
 #[case::sources(RunEventKind::SourcesObserved)]
 #[case::degraded(RunEventKind::SemanticDegraded)]
-#[case::estimate(RunEventKind::EstimatePinned)]
+#[case::skill_rendering(RunEventKind::SkillRenderingPinned)]
 #[case::mcp(RunEventKind::McpCheckpoint)]
 #[case::summary_revoked(RunEventKind::ContextSummaryRevoked)]
 #[case::early_abandonment(RunEventKind::UnassignedTasksAbandoned)]

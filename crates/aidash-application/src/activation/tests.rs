@@ -438,6 +438,8 @@ struct State {
 	approval: Mutex<Option<Approval>>,
 	/// Lease clocks by Run, kept apart from the Run as the database keeps them.
 	leases: Mutex<std::collections::HashMap<Uuid, DateTime<Utc>>>,
+	/// Runs whose single-row lock probe returns `None` to simulate lock contention.
+	locked_candidates: Mutex<std::collections::HashSet<Uuid>>,
 }
 impl State {
 	fn record(&self, event: impl Into<String>) {
@@ -482,6 +484,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		lease_recovery_limit: Mutex::new(None),
 		approval: Mutex::new(None),
 		leases: Mutex::default(),
+		locked_candidates: Mutex::default(),
 	}))
 }
 struct Scope {
@@ -533,6 +536,20 @@ impl SchedulingScope for Scope {
 			.into_iter()
 			.filter(|r| target.is_none_or(|id| r.id == id))
 			.collect())
+	}
+	async fn lock_candidate(&mut self, candidate: &RawRun) -> Result<Option<RawRun>> {
+		self.state
+			.record(format!("lock_candidate:{}", candidate.metadata.id));
+		if self
+			.state
+			.locked_candidates
+			.lock()
+			.unwrap()
+			.contains(&candidate.metadata.id)
+		{
+			return Ok(None);
+		}
+		Ok(Some(candidate.clone()))
 	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		self.state.record("answered");
@@ -1547,5 +1564,113 @@ async fn sweep_busy_publish_receipt_preserves_the_epoch_and_drains_sibling_sends
 			.filter(|e| e.as_str() == "published:3")
 			.count(),
 		1
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn waiting_runs_are_never_locked_while_checking_due_and_only_due_run_is_locked(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Arrange: an un-due WAITING Run precedes a due READY Run.
+	let mut waiting = raw(now);
+	waiting.metadata.id = Uuid::from_u128(10);
+	waiting.metadata.phase = RunPhase::Waiting;
+	waiting.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: now + chrono::Duration::hours(1),
+			cursor: 0,
+			resume: aidash_domain::ResumeState::ToolCall(Box::default()),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	let mut ready = raw(now);
+	ready.metadata.id = Uuid::from_u128(11);
+	*repository.0.rows.lock().unwrap() = Some(vec![waiting.clone(), ready.clone()]);
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+
+	// Act
+	let claimed = lease(
+		&mut scope,
+		Uuid::new_v4(),
+		30,
+		None,
+		repository.node_id(),
+		&mut None,
+	)
+	.await
+	.unwrap()
+	.unwrap();
+
+	// Assert: only the chosen READY Run is locked; the un-due WAITING Run is not.
+	assert_eq!(claimed.id, ready.metadata.id);
+	let events = repository.0.events.lock().unwrap();
+	assert!(
+		!events
+			.iter()
+			.any(|e| e == &format!("lock_candidate:{}", waiting.metadata.id))
+	);
+	assert!(
+		events
+			.iter()
+			.any(|e| e == &format!("lock_candidate:{}", ready.metadata.id))
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn locked_full_page_stops_when_next_scan_returns_only_already_seen_runs(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Arrange: a full 128-row READY page where every candidate is locked and the
+	// fake ignores cursors (simulating a vanished cursor restarting from the front).
+	let rows: Vec<_> = (1..=128)
+		.map(|index| {
+			let mut row = raw(now);
+			row.metadata.id = Uuid::from_u128(index as u128);
+			row
+		})
+		.collect();
+	{
+		let mut locked = repository.0.locked_candidates.lock().unwrap();
+		for row in &rows {
+			locked.insert(row.metadata.id);
+		}
+	}
+	*repository.0.rows.lock().unwrap() = Some(rows);
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	let mut cursor = None;
+
+	// Act
+	let claimed = lease(
+		&mut scope,
+		Uuid::new_v4(),
+		30,
+		None,
+		repository.node_id(),
+		&mut cursor,
+	)
+	.await
+	.unwrap();
+
+	// Assert: stops after the duplicate page instead of looping forever.
+	assert!(claimed.is_none());
+	assert_eq!(cursor, None);
+	let events = repository.0.events.lock().unwrap();
+	assert_eq!(
+		events
+			.iter()
+			.filter(|e| e.as_str() == "candidates:all")
+			.count(),
+		2
 	);
 }

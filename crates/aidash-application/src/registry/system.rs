@@ -11,6 +11,7 @@ use aidash_domain::{
 			DEFAULT_TOOLS, EXPLICIT_MEMORY_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_ASSET_READ,
 			pre_scratch_tool_version,
 		},
+		fields::{AGENT_SYSTEM, OnSystem},
 	},
 	tool::providers::core_descriptor,
 };
@@ -18,8 +19,32 @@ use serde_json::json;
 pub mod agents;
 pub mod conductor;
 pub mod configurator;
+pub(crate) mod internal_memory;
 mod preinstalled;
 pub(crate) mod skills;
+
+/// Decode an Agent definition that a builder of this release wrote. The JSON
+/// stays as written, because published versions keep their bytes, but it may set
+/// only what [`AGENT_SYSTEM`] lets a builder choose (ADR 0249).
+fn agent_definition(definition: serde_json::Value) -> Result<Entry> {
+	let entry: Entry = serde_json::from_value(definition)?;
+	let chosen = |field: &str| {
+		AGENT_SYSTEM
+			.iter()
+			.any(|(name, class)| *name == field && *class == OnSystem::Chosen)
+	};
+	let refused = entry
+		.config
+		.as_object()
+		.and_then(|config| config.keys().find(|field| !chosen(field.as_str())).cloned());
+	if let Some(field) = refused {
+		return Err(crate::Error::Invalid(format!(
+			"the system Agent {} sets {field}, which AGENT_SYSTEM does not let it choose",
+			entry.id
+		)));
+	}
+	Ok(entry)
+}
 
 /// Run-only subjects installed alongside the Configurator for each live Node.
 pub fn agent_subjects() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -78,6 +103,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(NODE_TOOLS.iter().copied())
 		.chain(NOTIFY_TOOLS.iter().copied())
 		.chain(EVENT_TOOLS.iter().copied())
+		.chain(COLLECTION_TOOLS.iter().copied())
 		.chain(aidash_domain::tool::configurator::TOOLS.iter().copied())
 		.chain(aidash_domain::tool::conductor::TOOLS.iter().copied())
 		// The pinned 0.1.3/0.1.4 Conductors still bind `topology_search`.
@@ -89,7 +115,8 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		)
 		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
 		.chain(aidash_domain::tool::conductor::REQUEST_TOOLS.iter().copied())
-		.chain(["queue_wave_read"])
+		.chain(["queue_wave_read", aidash_domain::tool::conductor::BREAKER_RESUME])
+		.chain(aidash_domain::tool::conductor::DECISION_TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)
@@ -102,6 +129,15 @@ pub const NOTIFY_TOOLS: &[&str] = &["duty_notify"];
 /// Topic & Delayed Event tools under `core.duties@1` (#1656). Bound
 /// explicitly so `DEFAULT_TOOLS` and saved Agents stay untouched.
 pub const EVENT_TOOLS: &[&str] = &["event_emit", "event_cancel"];
+
+/// Versioned Collection tools under `core.collections@1` (#1655). Bound
+/// explicitly so `DEFAULT_TOOLS` and saved Agents stay untouched.
+pub const COLLECTION_TOOLS: &[&str] = &[
+	"collection_create",
+	"collection_rule_set",
+	"record_query",
+	"record_write",
+];
 
 /// The `core.nodes@1` operations (#1012, ADR 0143). An Agent definition binds
 /// them explicitly, like the Subnode tools: they are not default tools, so
@@ -541,20 +577,26 @@ fn legacy_memory_and_skill_entries(
 	Ok(legacy)
 }
 
-/// The human request before a Topology could address a person Participant
-/// (stage 3 of #1271). Its schema had no `participant` field.
-pub fn legacy_human_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
-	let mut old = entries(validation, node)?
-		.into_iter()
-		.filter(|entry| entry.id == "aidash.human_request")
-		.collect::<Vec<_>>();
-	for entry in &mut old {
+/// The `human_request` versions beside 1.1.0, which every Agent requires.
+/// 1.0.0 predates a person Participant in a Topology (stage 3 of #1271), so its
+/// schema has no `participant`. 1.2.0 asks about a lost tool call (ADR 0240);
+/// only the current Conductor binds it.
+pub fn pinned_human_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+	let mut pinned = Vec::new();
+	for mut entry in entries(validation, node)? {
+		if entry.id != "aidash.human_request" {
+			continue;
+		}
+		let mut lost_call = entry.clone();
+		lost_call.version = aidash_domain::tool::conductor::LOST_CALL_HUMAN_REQUEST.into();
+		crate::tools::conductor::add_uncertain_call(&mut lost_call.schema);
 		entry.version = "1.0.0".into();
 		if let Some(properties) = entry.schema["properties"].as_object_mut() {
 			properties.remove("participant");
 		}
+		pinned.extend([entry, lost_call]);
 	}
-	Ok(old)
+	Ok(pinned)
 }
 
 fn legacy_conducted_tool_entries(
@@ -791,7 +833,7 @@ fn legacy_tool_entries(
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_conducted_tool_entries(validation, node)?)
 		.chain(legacy_agent_discovery_entries(validation, node)?)
-		.chain(legacy_human_entries(validation, node)?)
+		.chain(pinned_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?))
 }
 
@@ -816,6 +858,7 @@ pub fn preinstalled_entries(validation: &DefinitionValidation, node: &str) -> Re
 		.flat_map(|group| group.operations.into_iter().chain([group.bundle]))
 		.collect();
 	entries.push(crate::web_request::definition(node)?);
+	entries.extend(internal_memory::entries(node)?);
 	Ok(entries)
 }
 
@@ -1090,6 +1133,8 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 		// The declarations before Conductor Requests (ADR 0240).
 		|| (reference.version == "1.4.0" && operation == "topology_apply")
 		|| (reference.version == "1.3.0" && operation == "task_plan_apply")
+		|| (reference.version == aidash_domain::tool::conductor::LOST_CALL_HUMAN_REQUEST
+			&& operation == "human_request")
 		|| (reference.version == "1.2.0"
 			&& matches!(
 				reference.id.as_str(),
@@ -1168,6 +1213,21 @@ pub fn is_preinstalled(entry: &Entry) -> bool {
 	preinstalled_descriptor(entry).is_some()
 }
 
+pub fn is_external_preinstalled(entry: &Entry) -> bool {
+	preinstalled_descriptor(entry).is_some_and(|descriptor| {
+		descriptor.preinstalled() == Some(aidash_domain::tool::preinstalled::Preinstalled::External)
+	})
+}
+
+/// Pinned tools whose availability can change independently of their metadata.
+/// Legacy Memory definitions remain Built-ins while sharing the new switches.
+pub fn switchable(entry: &Entry) -> bool {
+	entry.kind == "tool"
+		&& (is_preinstalled(entry)
+			|| entry.id.starts_with("aidash.")
+				&& aidash_domain::tool::preinstalled::MemoryGroup::for_tool(&entry.id).is_some())
+}
+
 /// Web request's read methods are available before its effect approval.
 pub fn can_admit_without_catalog_approval(entry: &Entry) -> bool {
 	approval_exempt(entry)
@@ -1192,16 +1252,21 @@ pub(crate) fn may_have_implicit_approval(reference: &EntityRef) -> bool {
 				id,
 				WEB_REQUEST_ID | "aidash.outbound_get" | "aidash.bundle.outbound_get"
 			) || id.starts_with("aidash.preinstalled.")
-				|| TOOLS.iter().filter(|tool| tool.is_read_only()).any(|tool| {
-					id == tool.id.trim_end_matches("@1")
-						|| id.strip_prefix("aidash.bundle.") == Some(tool.alias)
-				})))
+				|| id.strip_prefix("aidash.").is_some_and(|op| {
+					aidash_domain::tool::preinstalled::MemoryGroup::operation(op).is_some()
+				}) || TOOLS.iter().filter(|tool| tool.is_read_only()).any(|tool| {
+				id == tool.id.trim_end_matches("@1")
+					|| id.strip_prefix("aidash.bundle.") == Some(tool.alias)
+			})))
 }
 
 pub fn approval_exempt(entry: &Entry) -> bool {
 	is_builtin(entry)
 		|| preinstalled_descriptor(entry).is_some_and(|descriptor| {
-			descriptor.preinstalled_effect() == Some(aidash_domain::tool::ToolEffect::ReadOnly)
+			matches!(
+				descriptor.preinstalled(),
+				Some(aidash_domain::tool::preinstalled::Preinstalled::Internal(_))
+			) || descriptor.preinstalled_effect() == Some(aidash_domain::tool::ToolEffect::ReadOnly)
 		}) || entry.kind == "bundle"
 		&& entry.installation.is_none()
 		&& (matches!(

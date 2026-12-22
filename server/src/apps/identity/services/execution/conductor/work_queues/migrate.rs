@@ -170,7 +170,8 @@ pub(crate) async fn migrate_item(
 				queue_name,
 				item_id,
 				successor_attempt,
-				row.capacity_returns
+				row.capacity_returns,
+				None,
 			)
 		);
 		management
@@ -238,7 +239,9 @@ pub(crate) async fn migrate_item(
 			.runtime
 			.queues
 			.get_mut(queue_name)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
+			))?;
 		queue
 			.update_progress(item_id, |prog| {
 				prog.revision = revision;
@@ -270,7 +273,9 @@ pub(crate) async fn migrate_item(
 					)),
 				);
 			})
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
+			))?;
 	}
 	state.append_item_progress(&mut **access.tx).await?;
 
@@ -293,7 +298,6 @@ pub(crate) async fn migrate_item(
 			None,
 			now,
 			aidash_domain::topology::journal::AdmissionPolicy {
-				keyed_asks: f.store.keyed_asks_enabled(),
 				conductor_requests: true,
 			},
 		)
