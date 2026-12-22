@@ -1,31 +1,20 @@
-# Finding, Requesting, and Placing Apps
+# Requests for Tenant Apps
 
-Tenant Apps come from two sources: **built-in apps** (shipped with Aidash, such as Collection view and Reports, needing no approval) and **Marketplace apps** (published Listings checked automatically and approved per version). The Tenant Configurator does not author, preview, register, activate, or choose a Serving Version for apps; publishers and approvers handle those lifecycles.
+A **Tenant App** gives people a screen of its own. It comes from Aidash itself (**built-in**) or from the Marketplace, where each version needs approval. An **App Placement** puts an approved app in one Node or across the Tenant.
 
-## Tools
+## What you can do
 
-### `app_find`
+You have no tool that finds, requests, or places an app, and `aidash_api` reaches no app route. When someone asks for an app:
 
-Search available built-in and Marketplace apps before creating custom workflows. Inspect each candidate's Declared Effects, settings JSON Schema, and bundled Script tools (`<app>.<tool>@<version>`).
+1. Say plainly that you cannot find, request, or place apps. Never report an app as requested or placed.
+2. Ask what the person needs from the screen, and offer the parts you can build:
+   - data in a Collection, read and written with `record_query` and `record_write`;
+   - a calculation or an integration as a Script tool, registered with `tool_add` (see `script-tools.md`);
+   - regular or event-driven work as a Duty (see `duties-and-events.md`).
+3. `marketplace_install` installs what the Marketplace offers for the Registry, such as Tools, Skills, and Agents. It does not place an app.
 
-### `app_request`
+## How apps relate to Script tools
 
-Import a Marketplace app into the Tenant's Registry and open a Catalog Approval Request for its exact version. Approval Review displays the unified Declared Effects of the app version and every bundled Script tool (`records:read`, `records:write`, `aidash:<kind>`, `notify`, `model:<name>`). Bundled tools cannot declare `external:<service>` or `agent:<name|policy>`.
-
-After a Marketplace app is approved by an approver, the approver selects its Serving Version on the app's administration page. Returning to an earlier approved version keeps data intact because Record updates use RFC 7396 JSON Merge Patch. Withdrawing approval stops serving within 60 seconds with no automatic fallback.
-
-### `app_place`
-
-Create, update, or remove an **App Placement** (a placed app with a stable origin under `/nodes/<node>/apps/<placement>/<path>`) in one Node (for Node administrators) or across the Tenant (for Tenant Administrators).
-
-- `app_place` validates the Placement's settings against the app package's JSON Schema and returns validation errors when invalid.
-- One app can be placed many times (for example, an invoice board and a CI summary as two Placements of Collection view).
-- Settings never widen the app version's Declared Effects or approval scope, so updating settings needs no new approval. Each change records who made it.
-- Who may open a Placement can be narrowed within its approval, never widened.
-
-## Security and data model reminders
-
-- Every request from a framed app carries a short-lived **Viewer Token** scoped to the viewer, app version, and App Placement. The App Server reads Placement settings live from the App API rather than trusting browser messages.
-- GET and HEAD requests receive a read-only Viewer Token; writes require POST/PUT/PATCH/DELETE from the app's own origin.
-- Apps call only their own bundled Script tools, never Tenant-authored Script tools.
-- When an app triggers an Agent from a screen, prefer `aidash.agent.start` so the work runs as a Card on the viewer's Kanban and notifies the screen on completion.
+- An app calls only the Script tools bundled in its own package, never a Tenant-authored one.
+- A bundled tool is named `<app>.<tool>` and carries the app's version. It arrives and is approved with the app version, so you never register one yourself.
+- An Agent or a Duty may name a bundled tool by its exact version, like any other Script tool.

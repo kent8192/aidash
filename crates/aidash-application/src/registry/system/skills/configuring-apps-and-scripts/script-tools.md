@@ -6,13 +6,18 @@ A **Script tool** is a transport of the existing Registry `tool` kind — there 
 
 - **Tenant-authored Script tools:** Python, TypeScript (Deno), or shell.
 - **App-bundled Script tools:** Python or TypeScript (Deno) only — shell is disallowed.
-- Command limits are the existing Deployment defaults (600 s timeout, 8 MiB stdout). Calls made from a Tenant App screen stop when the HTTP request ends.
+- One call may take 600 s and write 8 MiB to stdout. A call that a person makes from a Tenant App screen stops when the HTTP request ends.
 - Every caller pins an exact version, e.g. `normalize-invoice@1.2.0`. Publishing a newer version never changes existing callers; switching or rolling back means updating the caller's version pin.
-- Pure Script tools (no Declared Effects) return the same output for the same input, version, and base image. Each invocation record stores the image it ran in.
+- A pure Script tool (no Declared Effects) has no network and no credential, so it cannot use the App API: no Records, no events, no other Script tool. It returns the same output for the same input, version, and base image. Each invocation record stores the image it ran in.
 
 ## Dependencies
 
-Declare dependencies at registration time. Aidash fetches and stores them once in the registered version (or at release build for built-in apps). Nothing is downloaded at run time. A Python package requiring native code missing from the base image is refused.
+Declare dependencies at registration time as `{"ecosystem", "name", "version", ...}`. Aidash fetches each file once, checks it against your digest, and stores it with the version. Nothing is downloaded at run time.
+
+- **Python:** `ecosystem` is `pypi`, with a `sha256` digest. A package with native code that the base image lacks is refused.
+- **TypeScript:** `ecosystem` is `npm` or `jsr`, with an `integrity` or `sha256` digest. A package with a native addon is refused.
+- **Shell:** no dependencies. Use the programs of the base image.
+- List every package, including the ones your packages need themselves. All files of one version together stay within 16 MiB.
 
 ## Declared Effects (unified vocabulary)
 
@@ -36,17 +41,19 @@ Script tools and Tenant Apps share one Declared Effects list:
 | `model:<name>`         | Call a named catalog-approved model via `aidash.model.generate` (no default model)   | Allowed (checked vs Node approvals at run time) |
 | `agent:<name\|policy>` | Run or start an approved Registry Agent or Generated Agent via `aidash.agent`        | **Disallowed**                                  |
 
-Any undeclared call is refused. Inside one Execution Pod, the per-command credential is a convention rather than an OS-level isolation wall (ADR 0136); the outer walls (acting person's authority, Node scope, version approval, and Budget) always hold.
+Name a model or a Registry Agent by its id (`agent:reviewer`, any approved version) or by its exact version (`agent:reviewer@1.0.0`). Any undeclared call is refused. Inside one Execution Pod, the per-command credential is a convention rather than an OS-level isolation wall (ADR 0136); the outer walls (acting person's authority, Node scope, version approval, and Budget) always hold.
 
 ## `replay` and idempotency (ADR 0106)
 
 Declare `replay` explicitly when registering a Script tool with `tool_add`:
 
-- `"read_only"` — No side effects; safe to retry and exempt from per-call approval only when truly read-only.
+- `"read_only"` — Changes nothing; safe to retry and exempt from per-call approval. It cannot stand beside `records:write`, `notify`, or `agent:<name|policy>`: registration refuses that.
 - `"idempotent"` — Carries and honors an idempotency key so retries after an uncertain outcome cannot duplicate effects.
 - `"unsafe"` — Side effects are not deduplicated; an uncertain outcome stops for human reconciliation instead of silent replay.
 
-Never infer replay safety from versioned code alone. Pass `idempotency_key` / `idempotencyKey` / `--idempotency-key` through downstream SDK calls whenever a tool may retry.
+Never infer replay safety from versioned code alone. Pass `idempotency_key` / `idempotencyKey` / `--idempotency-key` to the SDK calls that take one (`events.send`, `events.send_later`, `tools.call`, `model.generate`, `agent.run`, `agent.start`) whenever a tool may retry. The same key with other input is refused. Record writes take no key: `update` and `delete` are guarded by `expected_version`, and before a repeated `insert` you must look for the Record yourself.
+
+A call from a script never waits for a person. If the called tool needs a person's approval, the call is refused with the reason.
 
 ## Example tests and registration workflow
 
@@ -54,7 +61,7 @@ A Script tool version is registered by `tool_add` only if **every example test p
 
 1. Test the script locally in the Scratch Space with `shell`, `code_interpreter`, or `apply_patch`.
 2. Include input/output schemas, Declared Effects, `replay`, dependencies, and representative example tests.
-3. For a Script tool calling `aidash.model.generate`, supply mocked model responses (`AIDASH_SDK_MOCK_MODELS` semantics) in every example test so registration stays deterministic and costs nothing.
+3. For a Script tool calling `aidash.model.generate`, supply mocked model responses in `mock_models` of every example test so registration stays deterministic and costs nothing.
 4. Call `tool_add`, inspect any rejected test or schema error, and fix the draft.
 5. Call `catalog_review_approve` on the exact registered id and version (and target Node scope).
 6. Inspect Declared Effects, example test results, invocation records, and the "try it" action on the Registry tool page.

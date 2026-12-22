@@ -8,7 +8,7 @@ Shell is supported for **Tenant-authored** Script tools and inline Routers/Watch
 
 - `aidash help` — Command overview and topic list.
 - `aidash help <topic>` — Detailed reference for `data`, `records`, `events`, `tools`, `model`, `agent`, `notify`, `me`, `log`, `effects`, or `examples`.
-- Any JSON flag (`--filter`, `--sort`, `--data`, `--patch`, `--payload`, `--input`, `--schema`, `--output-schema`, `--draft`, `--operations`, `--aggregates`, `--group-by`, `--evidence`, `--include-references`, `--call-chain`) accepts a JSON literal, `-` (read from stdin), or `@path` (read from a file). `aidash model generate --input` falls back to raw text if the argument is not valid JSON. `aidash agent --prompt` accepts raw text, `-`, or `@path`.
+- Any JSON flag (`--filter`, `--sort`, `--data`, `--patch`, `--payload`, `--input`, `--schema`, `--output-schema`, `--draft`, `--operations`, `--aggregates`, `--group-by`, `--evidence`, `--include-references`) accepts a JSON literal, `-` (read from stdin), or `@path` (read from a file). `aidash model generate --input` falls back to raw text if the argument is not valid JSON. `aidash agent --prompt` accepts raw text, `-`, or `@path`.
 
 ## Core commands
 
@@ -19,7 +19,7 @@ aidash log info "processed row" --data '{"row": 1}'
 ```
 
 - `aidash log <debug|info|warn|error> MESSAGE [--data JSON]` — Logs to stderr without polluting stdout.
-- `aidash log write <debug|info|warn|error> MESSAGE [--invocation-id UUID] [--data JSON]` — Records a structured log via GraphQL `writeLog`.
+- `aidash log write <debug|info|warn|error> MESSAGE [--data JSON]` — Records a line in the log of the running Script tool call via GraphQL `writeLog`.
 
 ## Collection Records (`aidash data records`)
 
@@ -29,11 +29,11 @@ Pass either `--collection NAME` or `--collection-id ID`, never both.
 - `aidash data records get [--collection NAME | --collection-id ID] --id UUID [--node NODE] [--include-deleted]`
 - `aidash data records versions [--collection NAME | --collection-id ID] --id UUID [--node NODE] [--limit N] [--offset N]`
 - `aidash data records aggregate [--collection NAME | --collection-id ID] --aggregates JSON [--node NODE] [--filter JSON] [--group-by JSON]`
-- `aidash data records insert [--collection NAME | --collection-id ID] --data JSON [--node NODE] [--evidence JSON] [--idempotency-key KEY]`
-- `aidash data records update [--collection NAME | --collection-id ID] --id UUID --expected-version N --patch JSON [--node NODE] [--evidence JSON] [--idempotency-key KEY]`
-- `aidash data records delete [--collection NAME | --collection-id ID] --id UUID --expected-version N [--node NODE] [--evidence JSON] [--idempotency-key KEY]`
-- `aidash data records restore [--collection NAME | --collection-id ID] --id UUID [--node NODE] [--evidence JSON] [--idempotency-key KEY]`
-- `aidash data records batch [--collection NAME | --collection-id ID] --operations JSON [--node NODE] [--idempotency-key KEY]`
+- `aidash data records insert [--collection NAME | --collection-id ID] --data JSON [--node NODE] [--evidence JSON]`
+- `aidash data records update [--collection NAME | --collection-id ID] --id UUID --expected-version N --patch JSON [--node NODE] [--evidence JSON]`
+- `aidash data records delete [--collection NAME | --collection-id ID] --id UUID --expected-version N [--node NODE] [--evidence JSON]`
+- `aidash data records restore [--collection NAME | --collection-id ID] --id UUID [--node NODE] [--evidence JSON]`
+- `aidash data records batch [--collection NAME | --collection-id ID] --operations JSON [--node NODE]`
 
 ## Read-only Aidash data (`aidash data <kind>`)
 
@@ -46,11 +46,12 @@ Pass either `--collection NAME` or `--collection-id ID`, never both.
 
 - `aidash events send --topic TOPIC --payload JSON [--node NODE] [--key KEY] [--idempotency-key KEY]`
 - `aidash events send-later --topic TOPIC --payload JSON --key KEY (--delay-seconds N | --deliver-at RFC3339) [--node NODE] [--idempotency-key KEY]` (also accepts `send_later`)
-- `aidash events cancel --topic TOPIC --key KEY [--node NODE] [--idempotency-key KEY]`
+- `aidash events cancel --topic TOPIC --key KEY [--node NODE]`
 - `aidash tools get --id ID --version VERSION [--node NODE]`
-- `aidash tools call --ref normalize-invoice@1.2.0 --input '{"raw":"inv 42"}' [--node NODE] [--call-chain JSON] [--idempotency-key KEY]`
+- `aidash tools call --ref normalize-invoice@1.2.0 --input '{"raw":"inv 42"}' [--node NODE] [--idempotency-key KEY]`
+  Prints the tool's output, or exits `1` when the call did not succeed.
 - `aidash model generate --model NAME --input TEXT_OR_JSON [--node NODE] [--instructions TEXT] [--schema JSON] [--max-output-tokens N] [--retry-key KEY] [--idempotency-key KEY]`
-- `aidash agent run (--agent REF | --policy-id NAME [--reason TEXT] [--draft JSON]) --title TEXT --prompt TEXT [--output-schema JSON] [--event-key KEY] [--thread-id UUID] [--node NODE] [--idempotency-key KEY] [--timeout-secs N]`
+- `aidash agent run (--agent REF | --policy-id NAME [--reason TEXT] [--draft JSON]) --title TEXT --prompt TEXT [--output-schema JSON] [--thread-id UUID] [--node NODE] [--idempotency-key KEY] [--timeout-secs N]`
 - `aidash agent start --event-key KEY (--agent REF | --policy-id NAME [--reason TEXT] [--draft JSON]) --title TEXT --prompt TEXT [--output-schema JSON] [--thread-id UUID] [--node NODE] [--idempotency-key KEY]`
 
 ## Environment variables

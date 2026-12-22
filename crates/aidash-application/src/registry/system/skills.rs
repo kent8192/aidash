@@ -92,7 +92,7 @@ pub fn definitions() -> Result<Vec<Entry>> {
 pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.0.0";
 #[cfg(test)]
 pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST: &str =
-	"9eb31750f1081614c729fad4531d8904ab095b2265d39597efd461031ffc6d61";
+	"d42c744dd1d7bc99fb781dbd65c535765bbe0340fa01a7762571716329df3b69";
 
 pub fn configuring_apps_and_scripts() -> Result<Entry> {
 	let mut files = Vec::new();
@@ -116,7 +116,7 @@ pub fn configuring_apps_and_scripts() -> Result<Entry> {
 		"kind": "skill",
 		"version": builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION,
 		"name": {"en": "Configuring apps and scripts"},
-		"description": {"en": "Build, test, register, and pin Script tools, wire Duties and events, and find, request, and place apps."},
+		"description": {"en": "Build, test, register, and pin Script tools, wire Duties and events, and answer requests for Tenant Apps."},
 		"tags": ["system"],
 		"schema": {},
 		"config": {
@@ -187,6 +187,8 @@ mod tests {
 		"tenant_overview",
 		"catalog_review_approve",
 		"scratch_space_configure",
+		"marketplace_install",
+		"aidash_api",
 		"tool_add",
 		"skill_read",
 		"shell",
@@ -200,8 +202,6 @@ mod tests {
 		"record_query",
 		"record_write",
 	];
-	// Pending registration from #1658 / #1866; move into MENTIONED_TOOLS once merged.
-	const PENDING_APP_TOOLS: &[&str] = &["app_find", "app_request", "app_place"];
 
 	#[test]
 	fn configuring_apps_and_scripts_body_fits_within_2048_bytes() {
@@ -233,8 +233,13 @@ mod tests {
 				"tool {tool} referenced by configuring-apps-and-scripts has no core provider"
 			);
 		}
-		for app_tool in PENDING_APP_TOOLS {
-			assert!(all_text.contains(app_tool), "{app_tool}");
+		// An app tool may appear only once an Agent can really be given it.
+		for word in all_text.split(|c: char| !c.is_ascii_lowercase() && c != '_') {
+			assert!(
+				!word.starts_with("app_")
+					|| aidash_domain::tool::providers::core_provider(word).is_some(),
+				"the Skill names the tool {word}, which does not exist"
+			);
 		}
 	}
 
