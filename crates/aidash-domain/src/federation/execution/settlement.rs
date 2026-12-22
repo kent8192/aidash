@@ -1,6 +1,77 @@
 //! Saved local evidence narrows post-cancellation Home callbacks to settlement.
-use crate::{RunControl, RunPhase, TaskStatus, run_input::RunInput, run_state::RawRun};
+use crate::{
+	Error, RunControl, RunPhase, TaskStatus, run_input::RunInput, run_state::RawRun,
+	settlement::SettlementRecord,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+/// Which protocol a Node tells a Home about the end of a Run in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "u64", into = "u64")]
+#[schemars(with = "u64")]
+pub enum SettlementVersion {
+	/// The Home did not advertise the next one. The settlement stays here.
+	HomeOnly,
+	/// The message carries the settlement this Node froze.
+	Frozen,
+}
+
+impl SettlementVersion {
+	/// The highest version the Home's capability reply names.
+	pub fn advertised(capability: &Value) -> Self {
+		match capability["settlement_version"].as_u64() {
+			Some(version) if version >= u64::from(Self::Frozen) => Self::Frozen,
+			_ => Self::HomeOnly,
+		}
+	}
+}
+
+impl From<SettlementVersion> for u64 {
+	fn from(version: SettlementVersion) -> Self {
+		match version {
+			SettlementVersion::HomeOnly => 2,
+			SettlementVersion::Frozen => 3,
+		}
+	}
+}
+
+impl TryFrom<u64> for SettlementVersion {
+	type Error = Error;
+	fn try_from(version: u64) -> crate::Result<Self> {
+		match version {
+			2 => Ok(Self::HomeOnly),
+			3 => Ok(Self::Frozen),
+			_ => Err(Error::Invalid("Unsupported settlement version".into())),
+		}
+	}
+}
+
+/// What this Node decided about the end of a Run before it told the Home
+/// (ADR 0253 Section 1). Every resend carries the same version and record: the
+/// Home may have committed a request whose answer was lost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenSettlement {
+	pub version: SettlementVersion,
+	pub record: SettlementRecord,
+}
+
+impl FrozenSettlement {
+	/// Put the record into a message to a Home that asked for one.
+	pub fn attach(&self, message: &mut Value) -> crate::Result<()> {
+		match self.version {
+			SettlementVersion::HomeOnly => {}
+			SettlementVersion::Frozen => {
+				message["settlement_version"] = json!(self.version);
+				message["settlement"] = serde_json::to_value(&self.record)
+					.map_err(|error| Error::Invalid(error.to_string()))?;
+			}
+		}
+		Ok(())
+	}
+}
 
 /// These saved continuations have already chosen their outcome. Stop owners
 /// must deliver them before replacing pending execution with a terminal state.
@@ -73,7 +144,12 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 				})
 		}
 		"run_message_terminal_transition" => {
-			let is_v3 = data.get("settlement_version").is_some();
+			let version = if data.get("settlement_version").is_some() {
+				SettlementVersion::Frozen
+			} else {
+				SettlementVersion::HomeOnly
+			};
+			let is_v3 = version == SettlementVersion::Frozen;
 			let reason = saved_failure
 				.and_then(|target| target.reason())
 				.or_else(|| {
@@ -118,14 +194,8 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 				],
 				(false, false) => &["revision", "status", "run_id", "keys", "through_seq"],
 			};
-			let settlement_ok = if is_v3 {
-				data["settlement_version"] == 3
-					&& terminal.is_some_and(|target| {
-						verify_frozen_settlement(raw, &data["settlement"], Some(target))
-					})
-			} else {
-				true
-			};
+			let settlement_ok = terminal
+				.is_some_and(|target| verify_frozen_settlement(raw, version, data, Some(target)));
 			original_run
 				&& keys_only(shape)
 				&& terminal.is_some_and(|target| data["status"] == json!(target))
@@ -140,49 +210,49 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 				&& finalizing.is_some_and(|(tool, _)| {
 					let saved = &tool.abandoning;
 					let abandon_ids: Vec<_> = saved.iter().map(|task| task.id).collect();
-					let version = data["settlement_version"].as_u64();
-					let shape: &[&str] = match (version, saved.is_empty()) {
-						(Some(2), true) => &[
-							"run_id",
-							"through_seq",
-							"key",
-							"completion",
-							"settlement_version",
-						],
-						(Some(2), false) => &[
-							"run_id",
-							"through_seq",
-							"key",
-							"completion",
-							"settlement_version",
-							"abandon",
-						],
-						(Some(3), true) => &[
-							"run_id",
-							"through_seq",
-							"key",
-							"completion",
-							"settlement_version",
-							"settlement",
-						],
-						(Some(3), false) => &[
-							"run_id",
-							"through_seq",
-							"key",
-							"completion",
-							"settlement_version",
-							"settlement",
-							"abandon",
-						],
-						_ => return false,
+					let Some(version) = data["settlement_version"]
+						.as_u64()
+						.and_then(|version| SettlementVersion::try_from(version).ok())
+					else {
+						return false;
 					};
-					let settlement_ok = if version == Some(3) {
-						verify_frozen_settlement(raw, &data["settlement"], None)
-					} else {
-						true
+					let shape: &[&str] = match (version, saved.is_empty()) {
+						(SettlementVersion::HomeOnly, true) => &[
+							"run_id",
+							"through_seq",
+							"key",
+							"completion",
+							"settlement_version",
+						],
+						(SettlementVersion::HomeOnly, false) => &[
+							"run_id",
+							"through_seq",
+							"key",
+							"completion",
+							"settlement_version",
+							"abandon",
+						],
+						(SettlementVersion::Frozen, true) => &[
+							"run_id",
+							"through_seq",
+							"key",
+							"completion",
+							"settlement_version",
+							"settlement",
+						],
+						(SettlementVersion::Frozen, false) => &[
+							"run_id",
+							"through_seq",
+							"key",
+							"completion",
+							"settlement_version",
+							"settlement",
+							"abandon",
+						],
 					};
 					keys_only(shape)
-						&& settlement_ok && (saved.is_empty() || data["abandon"] == json!(abandon_ids))
+						&& verify_frozen_settlement(raw, version, data, None)
+						&& (saved.is_empty() || data["abandon"] == json!(abandon_ids))
 						&& data["key"] == json!(completion_key)
 						&& data["through_seq"].as_i64() == Some(tool.included_input_seq)
 						&& completion.is_some_and(|saved| saved == &data["completion"])
@@ -197,46 +267,55 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 	}
 }
 
-/// Verify a Federation v3 frozen [`crate::settlement::SettlementRecord`] payload.
-///
-/// When `raw.context["final_settlement"]` is recorded, the callback payload must
-/// match it verbatim so frozen `unrecorded_calls` and outcome details cannot
-/// drift across retries.
+/// Whether `data` says what this Node froze about the end of `raw`, in the
+/// version it chose then. A frozen settlement is sent verbatim, so its calls
+/// and its outcome cannot drift across retries, and never without one.
 fn verify_frozen_settlement(
 	raw: &RawRun,
-	value: &Value,
+	version: SettlementVersion,
+	data: &Value,
 	expected_status: Option<TaskStatus>,
 ) -> bool {
-	let Ok(record) = serde_json::from_value::<crate::settlement::SettlementRecord>(value.clone())
-	else {
-		return false;
+	let frozen = match raw.context.get("final_settlement") {
+		None | Some(Value::Null) => None,
+		Some(value) => match serde_json::from_value::<FrozenSettlement>(value.clone()) {
+			Ok(frozen) => Some(frozen),
+			Err(_) => return false,
+		},
 	};
+	let frozen = match (version, frozen) {
+		(SettlementVersion::HomeOnly, frozen) => {
+			return frozen.is_none_or(|frozen| frozen.version == SettlementVersion::HomeOnly);
+		}
+		(SettlementVersion::Frozen, None) => return false,
+		(SettlementVersion::Frozen, Some(frozen)) => frozen,
+	};
+	let sent = data["settlement_version"].as_u64() == Some(u64::from(version))
+		&& serde_json::from_value::<SettlementRecord>(data["settlement"].clone())
+			.is_ok_and(|record| record == frozen.record);
+	if !sent || frozen.version != version {
+		return false;
+	}
 	let crate::settlement::SettlementOutcome::RunAttempt {
 		task_id, run_id, ..
-	} = record.outcome()
+	} = frozen.record.outcome()
 	else {
 		return false;
 	};
 	if *run_id != raw.metadata.id || *task_id != raw.metadata.task_id {
 		return false;
 	}
-	if let Some(expected_status) = expected_status {
-		let Ok(transition) = crate::settlement::TerminalTransition::from_settlement(record) else {
-			return false;
-		};
-		let crate::settlement::TerminalTargetState::RunAndTask { task_status, .. } =
-			transition.next_state()
-		else {
-			return false;
-		};
-		if task_status != expected_status {
-			return false;
-		}
-	}
-	match raw.context.get("final_settlement") {
-		Some(frozen) => frozen == value,
-		None => true,
-	}
+	expected_status.is_none_or(|expected| {
+		crate::settlement::TerminalTransition::from_settlement(frozen.record.clone()).is_ok_and(
+			|transition| {
+				matches!(
+					transition.next_state(),
+					crate::settlement::TerminalTargetState::RunAndTask { task_status, .. }
+						if task_status == expected
+				)
+			},
+		)
+	})
 }
 
 #[cfg(test)]
@@ -448,6 +527,18 @@ mod tests {
 		.unwrap()
 	}
 
+	#[rstest::rstest]
+	#[case::before_v3(json!({"protocol":2}), SettlementVersion::HomeOnly)]
+	#[case::same(json!({"protocol":2,"settlement_version":3}), SettlementVersion::Frozen)]
+	#[case::newer(json!({"protocol":2,"settlement_version":4}), SettlementVersion::Frozen)]
+	#[case::unreadable(json!({"protocol":2,"settlement_version":"3"}), SettlementVersion::HomeOnly)]
+	fn a_home_gets_the_frozen_settlement_only_when_it_advertised_it(
+		#[case] capability: Value,
+		#[case] expected: SettlementVersion,
+	) {
+		assert_eq!(SettlementVersion::advertised(&capability), expected);
+	}
+
 	#[test]
 	fn settlement_v3_verifies_frozen_record_and_unrecorded_calls_on_completion() {
 		let mut raw = finalizing_run("Done.", vec![]);
@@ -462,7 +553,7 @@ mod tests {
 			crate::settlement::RunDisposition::Completed { verdict_ref: None },
 			vec![call.clone()],
 		);
-		raw.context["final_settlement"] = json!(frozen);
+		raw.context["final_settlement"] = json!({"version":3,"record":frozen});
 		let mut data = completion("Done.", None);
 		data["settlement_version"] = json!(3);
 		data["settlement"] = json!(frozen);
@@ -478,6 +569,21 @@ mod tests {
 		let mut tampered_data = data.clone();
 		tampered_data["settlement"] = json!(tampered);
 		assert!(!allows(&raw, &[], "run_message_complete", &tampered_data));
+
+		// The version is part of what was frozen: it is never lowered, and a
+		// record is never sent to a Home that did not ask for one.
+		let mut lowered = completion("Done.", None);
+		assert!(!allows(&raw, &[], "run_message_complete", &lowered));
+		raw.context["final_settlement"]["version"] = json!(2);
+		assert!(allows(&raw, &[], "run_message_complete", &lowered));
+		assert!(!allows(&raw, &[], "run_message_complete", &data));
+		lowered["settlement"] = json!(frozen);
+		assert!(!allows(&raw, &[], "run_message_complete", &lowered));
+
+		// Nothing frozen, nothing to send.
+		raw.context["final_settlement"] = Value::Null;
+		assert!(!allows(&raw, &[], "run_message_complete", &data));
+		raw.context["final_settlement"] = json!({"version":3,"record":frozen});
 
 		// Unsupported settlement version is rejected.
 		let mut v4_data = data;
@@ -518,7 +624,7 @@ mod tests {
 			"agent_id":"producer","agent_version":"1","phase":"WAITING","control":"CANCELLED",
 			"step":3,"revision":7,"observed_input_seq":0,"ledger_worker_ready":true,"error":"saved failure",
 			"lease_owner":null,"lease_until":null,"updated_at":"2030-01-01T00:00:00Z",
-			"context":{"final_settlement": frozen},"pending":pending
+			"context":{"final_settlement":{"version":3,"record":frozen}},"pending":pending
 		}))
 		.unwrap();
 		let data = json!({

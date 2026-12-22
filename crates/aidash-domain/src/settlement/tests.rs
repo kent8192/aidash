@@ -1720,6 +1720,30 @@ mod attempt_ends {
 			..Default::default()
 		};
 		assert!(evidence.run(RunPhase::Failed).is_err());
+		// A Home before Federation v3 names no verdict, so the Node quotes it.
+		assert!(matches!(
+			AttemptEvidence {
+				unidentified_verdict: true,
+				..evidence
+			}
+			.run(RunPhase::Failed)
+			.unwrap(),
+			RunDisposition::CouldNot { .. }
+		));
+	}
+
+	#[test]
+	fn a_queue_item_whose_fold_conflicts_does_not_settle_as_completed() {
+		let evidence = AttemptEvidence {
+			fold_conflict: true,
+			..Default::default()
+		};
+		assert_eq!(
+			evidence.queue_item(RunPhase::Completed).unwrap(),
+			QueueItemDisposition::Failed {
+				failure: BoundaryFailure::Fold(FoldFailureCode::Conflict)
+			}
+		);
 	}
 
 	#[test]

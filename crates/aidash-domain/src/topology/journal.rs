@@ -1163,6 +1163,29 @@ impl State {
 		q.attempts.get(item)?.get(&rec.attempts)
 	}
 
+	/// The queue and item an Item Task was dispatched for, whether or not the
+	/// item has moved on to another Task since.
+	pub fn item_of_task(&self, task: Uuid) -> Option<(&str, &str)> {
+		self.queues.iter().find_map(|(name, queue)| {
+			let attempted = queue
+				.attempts
+				.iter()
+				.find(|(_, attempts)| attempts.values().any(|a| a.item_task == task))
+				.map(|(item, _)| item);
+			let current = || {
+				queue
+					.state
+					.items
+					.iter()
+					.find(|(_, row)| row.child_task_id == Some(task) || row.retry_of == Some(task))
+					.map(|(item, _)| item)
+			};
+			attempted
+				.or_else(current)
+				.map(|item| (name.as_str(), item.as_str()))
+		})
+	}
+
 	pub(super) fn record_unconfirmed_end(&mut self, entry: UnconfirmedEnd) {
 		if let Err(position) = self
 			.ends_unconfirmed

@@ -2,7 +2,10 @@
 //! causes its Run recorded (ADR 0253 Section 2, #1736, #1848).
 
 use super::{
-	failure::{ApplicationFailureCode, BoundaryFailure, BudgetFailureCode, DatabaseFailureCode},
+	failure::{
+		ApplicationFailureCode, BoundaryFailure, BudgetFailureCode, DatabaseFailureCode,
+		FoldFailureCode,
+	},
 	record::{
 		AdoptedVerdictRef, CancelReason, NonEmptyReason, QueueItemDisposition, RunDisposition,
 	},
@@ -26,6 +29,11 @@ pub struct AttemptEvidence<'a> {
 	pub cancelled: Option<CancelReason>,
 	/// Set when settling the Card found the work with no one to finish it.
 	pub orphaned: Option<&'a str>,
+	/// The Home predates Federation v3: it adopted the verdict but returned no
+	/// identity for it, so this Node can quote the verdict but not refer to it.
+	pub unidentified_verdict: bool,
+	/// The Fold of a completed Queue Item left conflicts behind.
+	pub fold_conflict: bool,
 }
 
 fn words(candidates: [Option<&str>; 3], otherwise: &str) -> Result<NonEmptyReason> {
@@ -114,6 +122,22 @@ impl AttemptEvidence<'_> {
 					Some(TerminalKind::CouldNot) => RunDisposition::CouldNot {
 						reason: self.could_not()?,
 					},
+					Some(TerminalKind::GoalImpossible)
+						if self.adopted.is_none() && self.unidentified_verdict =>
+					{
+						RunDisposition::CouldNot {
+							reason: words(
+								[
+									self.completion
+										.and_then(|c| c.verdict.as_ref())
+										.map(|judgment| judgment.reason.as_str()),
+									self.causes.and_then(RunCauses::end_detail),
+									None,
+								],
+								"The Home judged the goal impossible.",
+							)?,
+						}
+					}
 					Some(TerminalKind::GoalImpossible) => RunDisposition::GoalImpossible {
 						verdict_ref: self.verdict_required()?,
 					},
@@ -152,6 +176,11 @@ impl AttemptEvidence<'_> {
 	/// item has no Budget and no Card of its own, so those ends are failures.
 	pub fn queue_item(&self, phase: RunPhase) -> Result<QueueItemDisposition> {
 		Ok(match self.run(phase)? {
+			RunDisposition::Completed { .. } if self.fold_conflict => {
+				QueueItemDisposition::Failed {
+					failure: BoundaryFailure::Fold(FoldFailureCode::Conflict),
+				}
+			}
 			RunDisposition::Completed { verdict_ref } => {
 				QueueItemDisposition::Completed { verdict_ref }
 			}
