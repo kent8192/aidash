@@ -22,7 +22,7 @@ On the OCR rig on 2026-12-13, the two copies disagreed 984 times in 11 hours (`s
 5. **Each other place has one role.**
    - The placement file inside the Pod is a fence written once from server values; it dies with the Pod.
    - The node guard proves termination. It keeps only facts it can derive again, PID-reuse stamps and its own cleanup retries.
-   - Kubernetes Pods and claims carry physical facts plus Pod and Task generation labels.
+   - Kubernetes Pods carry physical facts plus Pod and Task generation labels. A claim outlives Pods, so its labels name only its Task Layer and Scratch Space, and they never change (#2172). Its UID and the Pod's generation labels fence every operation on it.
    - The blob store holds immutable copies that server rows name by digest. The node cache and half-sent blobs are disposable.
    - The Runner journal keeps operations only (commands, sessions and output, ADR 0009); it holds no Pod or Layer state. The Runner no longer keeps `storage.json`: the server sends the placement and capacity on every call, and the Runner compares them with the claim's spec.
 6. **When a node is gone, every sandbox on it counts as stopped.** A deleted Node object, or one with the same name and a new UID or boot ID, is `node_gone`. The report names the incarnation that ended: its UID, and its boot ID when only that boot ended. The server applies it only to sandboxes recorded on that incarnation, never to a later boot; a sandbox recorded before boot IDs were kept is retired by its Node object or by a complete listing. It is the exit from `termination_unconfirmed` when the node guard went with the node.

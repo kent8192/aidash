@@ -90,12 +90,8 @@ fn builtin_memory(run: &Run) -> bool {
 		.is_some_and(|snapshot| {
 			snapshot.bindings.iter().any(|binding| {
 				binding.excluded_reason.is_none()
-					&& aidash_domain::registry::bindings::memory_defaults::definitions().is_ok_and(
-						|definitions| {
-							definitions
-								.iter()
-								.any(|entry| entry.kind == "memory" && entry == &binding.definition)
-						},
+					&& aidash_domain::registry::bindings::memory_defaults::is_builtin_memory(
+						&binding.definition,
 					)
 			})
 		})

@@ -95,7 +95,7 @@ pub struct AllocationAcknowledgement {
 	pub acknowledged: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Refusal {
 	pub code: ExecutionPodErrorCode,
 	pub message: String,

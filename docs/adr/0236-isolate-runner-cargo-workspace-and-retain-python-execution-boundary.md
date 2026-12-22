@@ -10,6 +10,10 @@ Share the wire contract without making server CI build the Runner's Kubernetes a
 
 The root workspace owns `crates/aidash-runner-protocol` (#2018). Limit its dependencies to `serde`, `serde_json`, `uuid` and `thiserror`. It defines wire DTOs, observations, capability manifests and error codes. Keep unrecognized codes as `Unknown(String)`. Use JSON values for untyped payloads such as `python_result`, MCP and Browser state. Task Pod and Task Layer state machines stay in `aidash-domain` (#1731). Recovery policy, including `recovery_owner()`, stays in `aidash-application`.
 
+`crates/aidash-runner-proof` computes the request identities, allocation digests and receipt proofs over the protocol's canonical wire (#2117). The server, `aidash-runner` and `aidash-pod-helper` share it, so signing and verification have one implementation. Limit its dependencies to `aidash-runner-protocol`, `sha2`, `hmac` and `serde_json`.
+
+Both shared crates have standalone manifests with no `workspace = true` entries. The isolated workspaces and the Docker builds can then use them without the root `Cargo.toml`.
+
 Give `runner/Cargo.toml` its own workspace with a path dependency on `../crates/aidash-runner-protocol`. This follows `enterprise/`, `crates/aidash-integrations/acp/` and `enterprise/infra/gcp/observer/`. No Community manifest may reference Enterprise ([ADR 0032](0032-enterprise-is-a-separate-cargo-workspace.md)). Extend `scripts/static_checks.py` to scan every Runner member manifest.
 
 ## Package by privilege

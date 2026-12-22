@@ -436,6 +436,25 @@ fn plan_requests_ask_for_encrypted_reasoning_only_with_passback() {
 	assert!(body.get("include").is_none());
 }
 
+/// Breakpoints are an OpenRouter control; the plan route never sends them.
+#[tokio::test]
+async fn a_plan_refuses_cache_breakpoints_before_resolving_access() {
+	let (provider, access) = provider("http://127.0.0.1:9", false);
+	let request = ModelRequest {
+		cache_breakpoints: true,
+		..native_request()
+	};
+	let error = provider
+		.infer(request, &Recorder::default())
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(&error, Error::Invalid(message) if message.contains("does not accept cache breakpoints")),
+		"{error:?}"
+	);
+	assert!(access.reports.lock().unwrap().is_empty());
+}
+
 #[test]
 fn audio_input_is_refused_before_any_request() {
 	for mut request in [request(), native_request()] {
@@ -1306,7 +1325,10 @@ mod openrouter {
 	/// The Tenant's Provider Credential is the only accepted source.
 	struct TenantAccess {
 		endpoint: String,
+		model: String,
 		calls: Arc<AtomicUsize>,
+		/// What each inference call asked the issuer to sign.
+		breakpoints: Arc<Mutex<Vec<bool>>>,
 	}
 	#[async_trait]
 	impl ProviderAccess for TenantAccess {
@@ -1318,7 +1340,14 @@ mod openrouter {
 		) -> Result<Access> {
 			assert_eq!(endpoint, "https://openrouter.ai/api/v1");
 			assert!(matches!(source, Source::Tenant { provider } if provider == "openrouter"));
-			assert_eq!(context.inference.as_ref().unwrap().model, "vendor/model");
+			let inference = context.inference.as_ref().unwrap();
+			assert_eq!(inference.model, self.model);
+			if inference.operations == [aidash_application::provider_access::Operation::Chat] {
+				self.breakpoints
+					.lock()
+					.unwrap()
+					.push(inference.cache_breakpoints);
+			}
 			self.calls.fetch_add(1, Ordering::SeqCst);
 			Ok(Access {
 				endpoint: self.endpoint.clone(),
@@ -1364,12 +1393,24 @@ mod openrouter {
 		calls: Arc<AtomicUsize>,
 		level: Option<aidash_domain::data_protection::Level>,
 	) -> (Arc<dyn ModelProvider>, Server) {
+		openrouter_provider_recording(app, config, calls, level, Default::default()).await
+	}
+
+	async fn openrouter_provider_recording(
+		app: Router,
+		config: ModelConfig,
+		calls: Arc<AtomicUsize>,
+		level: Option<aidash_domain::data_protection::Level>,
+		breakpoints: Arc<Mutex<Vec<bool>>>,
+	) -> (Arc<dyn ModelProvider>, Server) {
+		let model = config.model_id.clone();
+		let listed = model.clone();
 		// A call held to Safety Retention, the default for a call made for no
 		// Tenant, reads OpenRouter's ZDR list before it is sent (#963).
-		let app = app.fallback(|uri: axum::http::Uri| async move {
+		let app = app.fallback(move |uri: axum::http::Uri| async move {
 			if uri.path() == "/v1/endpoints/zdr" {
 				Json(
-					json!({"data":[{"model_id":"vendor/model","tag":"vendor/route","safety_retention":false}]}),
+					json!({"data":[{"model_id":listed,"tag":"vendor/route","safety_retention":false}]}),
 				)
 				.into_response()
 			} else {
@@ -1379,7 +1420,9 @@ mod openrouter {
 		let (url, server) = serve(app).await;
 		let access = Arc::new(TenantAccess {
 			endpoint: format!("{url}/v1"),
+			model,
 			calls,
+			breakpoints,
 		});
 		let provider = crate::inference::salted_provider(
 			crate::keyless::Clients::new(
@@ -1754,6 +1797,291 @@ mod openrouter {
 		request
 	}
 
+	/// A provider for `model` that records its bodies and signed breakpoints.
+	/// It has a Tenant of its own, so no other test's ZDR list answers for it.
+	async fn cached_provider(
+		model: &str,
+		cache_mode: Option<&str>,
+	) -> (
+		Arc<dyn ModelProvider>,
+		Server,
+		Arc<Mutex<Vec<Value>>>,
+		Arc<Mutex<Vec<bool>>>,
+	) {
+		let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+		let history = seen.clone();
+		let app = Router::new().route(
+			"/v1/responses",
+			post(move |Json(body): Json<Value>| {
+				let history = history.clone();
+				async move {
+					history.lock().unwrap().push(body);
+					Json(responses_body(json!([
+						{"type":"message","content":[{"type":"output_text","text":"done"}]}
+					])))
+				}
+			}),
+		);
+		let mut config = config("http://unused", false);
+		config.model_id = model.into();
+		config.cache_mode = cache_mode.map(|mode| serde_json::from_value(json!(mode)).unwrap());
+		let signed = Arc::new(Mutex::new(Vec::new()));
+		let (provider, server) = openrouter_provider_recording(
+			app,
+			config,
+			Arc::new(AtomicUsize::new(0)),
+			Some(aidash_domain::data_protection::Level::SafetyRetention),
+			signed.clone(),
+		)
+		.await;
+		(provider, server, seen, signed)
+	}
+
+	/// A native request that ends on the result of one tool call.
+	fn tool_step(breakpoints: bool) -> ModelRequest {
+		let mut request = run_request(Some(uuid::Uuid::from_u128(7)));
+		let ModelContext::Native(native) = &mut request.context else {
+			unreachable!()
+		};
+		native.history = vec![
+			NativeMessage::Assistant {
+				text: None,
+				tool_calls: vec![ToolCall {
+					id: "call-a".into(),
+					name: "search".into(),
+					arguments: json!({"q":"first"}),
+				}],
+				reasoning: None,
+			},
+			NativeMessage::Tool {
+				media: Vec::new(),
+				tool_call_id: "call-a".into(),
+				envelope: envelope(NativeSource::Tool, json!({"found":"first"})),
+			},
+		];
+		request.cache_breakpoints = breakpoints;
+		request
+	}
+
+	/// ADR 0251: Responses marks what Chat marks. Explicit-only routes also
+	/// mark where the previous step ended (ADR 0115).
+	#[rstest::rstest]
+	#[case::gpt("openai/gpt-6.1-terra", true, 3)]
+	#[case::gpt_opted_out("openai/gpt-6.1-terra", false, 0)]
+	#[case::claude("anthropic/claude-fixture", true, 2)]
+	#[case::claude_opted_out("anthropic/claude-fixture", false, 0)]
+	#[tokio::test]
+	async fn marked_requests_carry_responses_breakpoints_and_ask_the_issuer_for_them(
+		#[case] model: &str,
+		#[case] breakpoints: bool,
+		#[case] markers: usize,
+	) {
+		// Arrange
+		let (provider, _server, seen, signed) = cached_provider(model, Some("explicit")).await;
+		// Act
+		provider
+			.infer(tool_step(breakpoints), &Recorder::default())
+			.await
+			.unwrap();
+		// Assert
+		assert_eq!(*signed.lock().unwrap(), [breakpoints]);
+		let seen = seen.lock().unwrap();
+		let body = &seen[0];
+		let text = body.to_string();
+		assert_eq!(text.matches("prompt_cache_breakpoint").count(), markers);
+		assert!(
+			!text.contains("cache_control"),
+			"Responses input does not read it"
+		);
+		assert_eq!(
+			body.get("prompt_cache_options"),
+			model
+				.starts_with("openai/")
+				.then(|| json!({"mode":"explicit"}))
+				.as_ref()
+		);
+		let input = body["input"].as_array().unwrap();
+		let output = &input
+			.iter()
+			.find(|item| item["type"] == "function_call_output")
+			.unwrap()["output"];
+		if breakpoints {
+			let marker = json!({"mode":"explicit"});
+			// The Tenant Cache Salt still starts the marked head.
+			let head = &input[0]["content"][0];
+			assert_eq!(head["prompt_cache_breakpoint"], marker);
+			assert!(
+				head["text"]
+					.as_str()
+					.unwrap()
+					.starts_with("aidash-cache-scope:v1:")
+			);
+			assert_eq!(output[0]["prompt_cache_breakpoint"], marker);
+		} else {
+			assert!(output.is_string(), "{output}");
+		}
+	}
+
+	#[rstest::rstest]
+	#[case::undeclared("anthropic/claude-fixture", None)]
+	#[case::automatic("anthropic/claude-fixture", Some("automatic"))]
+	#[case::outside_the_allowlist("vendor/model", Some("explicit"))]
+	#[tokio::test]
+	async fn undeclared_routes_never_receive_responses_breakpoints(
+		#[case] model: &str,
+		#[case] cache_mode: Option<&str>,
+	) {
+		let (provider, _server, seen, signed) = cached_provider(model, cache_mode).await;
+		let error = provider
+			.infer(tool_step(true), &Recorder::default())
+			.await
+			.unwrap_err();
+		assert!(
+			matches!(&error, Error::Invalid(message) if message.contains("does not accept cache breakpoints")),
+			"{error:?}"
+		);
+		assert!(seen.lock().unwrap().is_empty());
+		assert!(signed.lock().unwrap().is_empty());
+	}
+
+	/// Closing Extraction resends a captured prefix with the markers it was
+	/// first sent with, although its own request asks for none. The issuer
+	/// must sign them, or the Cloud Broker refuses the replay.
+	#[tokio::test]
+	async fn a_replayed_marked_prefix_asks_the_issuer_for_breakpoints() {
+		use aidash_domain::memory::closing::{ReplayRequest, WireRequest};
+
+		struct Retained(Value);
+		impl InferenceProgressSink for Retained {
+			fn offer(&self, _: InferenceProgress) {}
+			fn replay_request(
+				&self,
+				wire: WireApi,
+				provider: &str,
+				model: &str,
+			) -> Result<Option<ReplayRequest>> {
+				let retained = WireRequest {
+					provider: provider.into(),
+					wire,
+					body: self.0.to_string(),
+					session: Some("run-session".into()),
+				};
+				Ok(retained
+					.append_user(wire, provider, model, "extract facts")?
+					.map(|body| ReplayRequest {
+						body,
+						session: retained.session,
+					}))
+			}
+		}
+
+		// Arrange
+		let (provider, _server, seen, signed) =
+			cached_provider("openai/gpt-6.1-terra", Some("explicit")).await;
+		let step = |breakpoints| {
+			let mut request = tool_step(breakpoints);
+			request.max_output_tokens = None;
+			request
+		};
+		provider
+			.infer(step(true), &Recorder::default())
+			.await
+			.unwrap();
+		let captured = seen.lock().unwrap()[0].clone();
+		// Act
+		provider
+			.infer(step(false), &Retained(captured.clone()))
+			.await
+			.unwrap();
+		// Assert
+		let seen = seen.lock().unwrap();
+		let items = captured["input"].as_array().unwrap();
+		assert_eq!(
+			seen[1]["input"].as_array().unwrap()[..items.len()],
+			items[..]
+		);
+		assert!(seen[1].to_string().contains("extract facts"));
+		assert_eq!(*signed.lock().unwrap(), [true, true]);
+	}
+
+	/// ADR 0251: a verified audio route takes the same nested part as Chat.
+	#[rstest::rstest]
+	#[case::declared(true)]
+	#[case::undeclared(false)]
+	#[tokio::test]
+	async fn audio_needs_a_declared_modality_and_a_verified_route(#[case] declared: bool) {
+		// Arrange
+		let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+		let history = seen.clone();
+		let app = Router::new()
+			.route(
+				"/v1/models/vendor/model/endpoints",
+				get(|| async {
+					Json(json!({"data":{"architecture":{"input_modalities":["text","audio"]},"endpoints":[{"tag":"vendor/route","context_length":100000}]}}))
+				}),
+			)
+			.route(
+				"/v1/responses",
+				post(move |Json(body): Json<Value>| {
+					let history = history.clone();
+					async move {
+						history.lock().unwrap().push(body);
+						Json(responses_body(json!([
+							{"type":"message","content":[{"type":"output_text","text":"heard"}]}
+						])))
+					}
+				}),
+			);
+		let now = chrono::Utc::now();
+		let mut config = config("http://unused", false);
+		if declared {
+			config.modalities = vec!["text".into(), "audio".into()];
+		}
+		config.media_routes = vec![aidash_domain::model::MediaRouteEvidence {
+			compression_opt_out: None,
+			tag: "vendor/route".into(),
+			formats: vec!["wav".into()],
+			source: "approval".into(),
+			verified_at: now - chrono::Duration::minutes(1),
+			expires_at: now + chrono::Duration::hours(1),
+		}];
+		let (provider, _server) = openrouter_provider_at(
+			app,
+			config,
+			Arc::new(AtomicUsize::new(0)),
+			Some(aidash_domain::data_protection::Level::SafetyRetention),
+		)
+		.await;
+		let mut request = run_request(None);
+		request.content_parts = vec![ContentPart::Audio {
+			format: "wav".into(),
+			bytes: b"RIFF0000WAVE".to_vec(),
+		}];
+		// Act
+		let result = provider.infer(request, &Recorder::default()).await;
+		// Assert
+		let seen = seen.lock().unwrap();
+		if !declared {
+			assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+			assert!(seen.is_empty());
+			return;
+		}
+		assert_eq!(result.unwrap().text, "heard");
+		let audio: Vec<&Value> = seen[0]["input"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.flat_map(|item| item["content"].as_array().into_iter().flatten())
+			.filter(|part| part["type"] == "input_audio")
+			.collect();
+		assert_eq!(
+			audio,
+			[
+				&json!({"type":"input_audio","input_audio":{"data":"UklGRjAwMDBXQVZF","format":"wav"}})
+			]
+		);
+	}
+
 	/// Decision 3 of #776: every Run step sends the
 	/// sticky-routing id, on the Responses transport as on Chat (ADR 0115).
 	#[tokio::test]
@@ -2045,7 +2373,9 @@ mod openrouter {
 			config,
 			Arc::new(TenantAccess {
 				endpoint: "http://127.0.0.1:9".into(),
+				model: "vendor/model".into(),
 				calls: Arc::new(AtomicUsize::new(0)),
+				breakpoints: Default::default(),
 			}),
 			Context::default(),
 			None,
