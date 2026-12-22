@@ -157,18 +157,19 @@ pub(crate) async fn with_run_access<T>(
 ) -> Result<Option<T>> {
 	Access::scoped_with_setup(
 		outside,
-		async || access_for_run_with_mode(store, run, durable_audit, false).await,
+		async || access_for_run_with_mode(store, run, RunAudit::of(durable_audit)).await,
 		work,
 	)
 	.await
 }
 
-/// [`with_run_access`] for a caller whose own future must be `Send`.
+/// [`with_run_access`] for a caller whose own future must be `Send`, and which
+/// uses what `work` decides only after this returned. The audit waits for the
+/// end of the transaction, so this never holds a second connection.
 pub(crate) fn with_run_access_boxed<'o, T: Send + 'o>(
 	outside: &'o mut aidash_application::OutsideTx,
 	store: &'o Store,
 	run: &'o crate::domain::RunMetadata,
-	durable_audit: bool,
 	work: impl for<'a> FnOnce(
 		&'a mut Access,
 		Within<'a, 'o>,
@@ -176,7 +177,7 @@ pub(crate) fn with_run_access_boxed<'o, T: Send + 'o>(
 	+ Send
 	+ 'o,
 ) -> futures_util::future::BoxFuture<'o, Result<Option<T>>> {
-	let setup = Box::pin(access_for_run_with_mode(store, run, durable_audit, false));
+	let setup = Box::pin(access_for_run_with_mode(store, run, RunAudit::AtEnd));
 	Access::scoped_boxed(outside, setup, work)
 }
 
@@ -185,7 +186,7 @@ pub(crate) async fn access_for_run(
 	run: &crate::domain::RunMetadata,
 	durable_audit: bool,
 ) -> Result<Option<Access>> {
-	access_for_run_with_mode(store, run, durable_audit, false).await
+	access_for_run_with_mode(store, run, RunAudit::of(durable_audit)).await
 }
 
 /// A recovery proof must be read-only before binding the worker, whose initial
@@ -194,29 +195,51 @@ pub(crate) async fn proof_for_run(
 	store: &Store,
 	run: &crate::domain::RunMetadata,
 ) -> Result<Option<Access>> {
-	access_for_run_with_mode(store, run, false, true).await
+	access_for_run_with_mode(store, run, RunAudit::Proof).await
 }
+
+/// When a Run's authority writes its audit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunAudit {
+	/// Each check at once, before the effect that follows it.
+	Durable,
+	/// Decisions with the transaction; registry reads at once.
+	Queued,
+	/// Everything when the transaction ends; see [`Access::defer_audit`].
+	AtEnd,
+	/// Nothing: a recovery proof only reads.
+	Proof,
+}
+
+impl RunAudit {
+	fn of(durable: bool) -> Self {
+		if durable { Self::Durable } else { Self::Queued }
+	}
+}
+
 async fn access_for_run_with_mode(
 	store: &Store,
 	run: &crate::domain::RunMetadata,
-	durable_audit: bool,
-	proof: bool,
+	audit: RunAudit,
 ) -> Result<Option<Access>> {
 	let Some(grant) = grant(store, run).await? else {
 		return Ok(None);
 	};
 	let identity = grant.identity();
-	let mut access = if proof {
+	let mut access = if audit == RunAudit::Proof {
 		Access::begin_proof(store, &identity).await?
 	} else {
 		Access::begin(store, &identity).await?
 	};
+	if audit == RunAudit::AtEnd {
+		access.defer_audit();
+	}
 	let initial = grant.into();
 	let bound = aidash_application::authorization::execution::bind_worker(
 		&mut crate::bootstrap::execution_grant_scope(&mut access),
 		run,
 		&initial,
-		durable_audit,
+		audit == RunAudit::Durable,
 	)
 	.await;
 	if let Err(error) = bound {

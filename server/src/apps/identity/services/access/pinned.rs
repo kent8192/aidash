@@ -126,6 +126,7 @@ impl PinnedAuthority {
 			)
 			.await?;
 			self.resume(&mut access);
+			access.defer_audit();
 			Ok(Some(access))
 		});
 		let scoped = Access::scoped_boxed(outside, setup, work);

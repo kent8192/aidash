@@ -5,6 +5,7 @@ use super::{
 	policy::{Decision, Effect, Evaluation, PolicyBundle, Resource},
 };
 use crate::apps::identity::models::{AuthorizationDecision, DecisionOwner, DecisionRow};
+use crate::apps::identity::repositories::visibility::journals::RegistryReads;
 use crate::database::native::{Pool, SavepointMark};
 use crate::{Error, Result, store::Store};
 use aidash_application::authorization::refusal_note;
@@ -538,6 +539,13 @@ pub(crate) struct Access {
 	pub cached_runs: std::collections::BTreeMap<(Uuid, Uuid), bool>,
 	pub cached_humans: std::collections::BTreeMap<Uuid, bool>,
 	pending_decisions: Vec<(DecisionRow, SavepointMark)>,
+	/// Whether what this authority decides is used only after its transaction
+	/// ended. Its audit then waits for that end and never needs a second
+	/// connection: it commits with the transaction, or alone after a rollback
+	/// (ADR 0220, ADR 0234).
+	audit_at_end: bool,
+	/// Registry reads that wait for the end of an [`Self::audit_at_end`] authority.
+	pending_reads: Vec<RegistryReads>,
 	/// Rows this Access has queued or written, so a repeat adds none.
 	recorded_decisions: std::collections::BTreeMap<RecordedKey, SavepointMark>,
 	/// The Run a Continuation Check or the loop's Read Recheck is made for, while
@@ -722,6 +730,23 @@ impl Access {
 			})
 			.await
 	}
+
+	/// Use this authority only for a transaction that ends before its answer is
+	/// used; see [`Self::audit_at_end`].
+	pub(in crate::apps::identity) fn defer_audit(&mut self) {
+		self.audit_at_end = true;
+	}
+
+	/// Record the registry entries a Run read, before anyone can use them.
+	pub(crate) async fn record_registry_reads(&mut self, reads: RegistryReads) -> Result<()> {
+		if self.audit_at_end {
+			self.pending_reads.push(reads);
+			return Ok(());
+		}
+		self.commit_read_membership(async |tx| reads.write(tx).await)
+			.await
+	}
+
 	// The same compound operation can narrow its subject chain or change the
 	// thread context. Never reuse a read decision from its earlier authority.
 	pub(crate) fn authority_context(&self) -> String {
@@ -1421,6 +1446,8 @@ impl Access {
 				.unwrap_or_else(|| vec![identity.subject.clone()]),
 			delegated_subject: None,
 			durable_audit: false,
+			audit_at_end: false,
+			pending_reads: vec![],
 			audit: true,
 			context: json!({}),
 			inherited_lease: false,
@@ -1679,6 +1706,8 @@ impl Access {
 			subjects: lease.subjects.clone(),
 			delegated_subject: None,
 			durable_audit: false,
+			audit_at_end: false,
+			pending_reads: vec![],
 			audit: true,
 			context: lease.context.clone(),
 			inherited_lease,
@@ -2186,7 +2215,9 @@ impl Access {
 			if self.durable_audit && result.is_ok() {
 				self.commit_durable(vec![]).await?;
 			}
-			if result.is_ok() {
+			if self.audit_at_end {
+				// The end of this authority finishes the increments.
+			} else if result.is_ok() {
 				self.tx.audit_dependency(auxiliary::before_effect()).await?;
 			} else {
 				// A failed business statement may already have poisoned the owner.
@@ -2523,16 +2554,26 @@ impl Access {
 			identity: self.identity,
 			pool: self.pool,
 			pending_decisions: self.pending_decisions,
+			pending_reads: self.pending_reads,
+			audit_at_end: self.audit_at_end,
 			denied: self.denied,
 			unavailable_peers: self.unavailable_peers,
 		};
 		(tx, starts, finisher)
 	}
 
-	/// Dispose of an authority whose setup failed before any work began.
+	/// Dispose of an authority whose setup failed before any work began. A
+	/// refusal the setup met is still recorded.
 	pub(crate) async fn abandon(self, cause: Error) -> Error {
-		let (tx, _starts, _finisher) = self.into_disposal();
-		tx.abandon(cause).await
+		let (tx, _starts, mut finisher) = self.into_disposal();
+		let cause = tx.abandon(cause).await;
+		if !finisher.denied() || crate::database::native::is_unconfirmed_disposal(&cause) {
+			return cause;
+		}
+		match finisher.write_alone(true).await {
+			(Ok(()), _) => cause,
+			(Err(error), _) => error,
+		}
 	}
 
 	pub async fn finish<T>(self, result: Result<T>) -> Result<T> {
@@ -2579,14 +2620,7 @@ impl Access {
 		});
 		let mut disposed = true;
 		if result.is_ok() {
-			let rows = Self::take_decisions(&mut finisher.pending_decisions);
-			if let Err(error) = AuthorizationDecision::append_unrecorded(
-				tx.as_mut(),
-				&finisher.identity.tenant,
-				rows,
-			)
-			.await
-			{
+			if let Err(error) = finisher.write(&mut tx, true).await {
 				disposed = match tx.rollback().await {
 					Ok(()) => true,
 					Err(rollback_error) => {
@@ -2608,11 +2642,7 @@ impl Access {
 			}
 			// A denied decision survives whatever error the caller ends with, so a refusal that
 			// reached the caller as another error can still be explained afterwards.
-			let denied = finisher
-				.pending_decisions
-				.iter()
-				.any(|(row, _)| !row.decision.allowed);
-			if denied
+			let refused = finisher.denied()
 				|| matches!(
 					result,
 					Err(Error::Forbidden
@@ -2620,41 +2650,25 @@ impl Access {
 						| Error::RemoteExecutionRefused(_)
 						| Error::ResumeBlocked(_)
 						| Error::RunHidden(_))
-				) {
+				);
+			if refused || !finisher.pending_reads.is_empty() {
 				// Denials survive rollback with the evaluated policy revision.
-				let scope = match finisher.identity.tenancy() {
-					Ok(scope) => scope,
-					Err(error) => return (Err(error), disposed),
-				};
-				let mut audit = match finisher.pool.begin_audit(&scope).await {
-					Ok(audit) => audit,
-					Err(error) => {
-						if crate::database::native::is_unconfirmed_disposal(&error) {
-							disposed = false;
-						}
-						return (Err(error), disposed);
-					}
-				};
-				let rows = Self::take_decisions(&mut finisher.pending_decisions);
-				if let Err(error) = AuthorizationDecision::append_unrecorded(
-					audit.as_mut(),
-					&finisher.identity.tenant,
-					rows,
-				)
-				.await
-				{
-					if audit.rollback().await.is_err() {
-						disposed = false;
-					}
-					return (Err(error), disposed);
-				}
-				if let Err(error) = audit.commit().await {
-					if crate::database::native::is_unconfirmed_disposal(&error) {
-						disposed = false;
-					}
+				let (written, confirmed) = finisher.write_alone(refused).await;
+				disposed &= confirmed;
+				if let Err(error) = written {
 					return (Err(error), disposed);
 				}
 			}
+		}
+		if finisher.audit_at_end
+			&& disposed
+			&& let Err(error) = auxiliary::before_effect().await
+		{
+			disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+			if result.is_ok() {
+				return (Err(error), disposed);
+			}
+			tracing::warn!(%error, "counting the checks of a refused authority failed");
 		}
 		// The audit rule above looked at the original error; the caller sees
 		// which Node could not answer.
@@ -2666,11 +2680,58 @@ struct AuditFinisher {
 	identity: SubjectIdentity,
 	pool: Pool,
 	pending_decisions: Vec<(DecisionRow, SavepointMark)>,
+	pending_reads: Vec<RegistryReads>,
+	audit_at_end: bool,
 	denied: bool,
 	unavailable_peers: std::collections::BTreeSet<String>,
 }
 
 impl AuditFinisher {
+	fn denied(&self) -> bool {
+		self.pending_decisions
+			.iter()
+			.any(|(row, _)| !row.decision.allowed)
+	}
+
+	/// Write what waited in a transaction of its own, once the authority's
+	/// transaction was rolled back. Also returns whether that transaction ended.
+	async fn write_alone(&mut self, decisions: bool) -> (Result<()>, bool) {
+		let mut rolled_back = true;
+		let written: Result<()> = async {
+			let scope = self.identity.tenancy()?;
+			let mut audit = self.pool.begin_audit(&scope).await?;
+			if let Err(error) = self.write(&mut audit, decisions).await {
+				rolled_back = audit.rollback().await.is_ok();
+				return Err(error);
+			}
+			audit.commit().await
+		}
+		.await;
+		let confirmed = rolled_back
+			&& written
+				.as_ref()
+				.err()
+				.is_none_or(|error| !crate::database::native::is_unconfirmed_disposal(error));
+		(written, confirmed)
+	}
+
+	/// Write the audit rows that waited for the end of the authority in `tx`.
+	async fn write(
+		&mut self,
+		tx: &mut crate::database::native::Transaction,
+		decisions: bool,
+	) -> Result<()> {
+		for reads in std::mem::take(&mut self.pending_reads) {
+			reads.write(tx).await?;
+		}
+		if decisions {
+			let rows = Access::take_decisions(&mut self.pending_decisions);
+			AuthorizationDecision::append_unrecorded(tx.as_mut(), &self.identity.tenant, rows)
+				.await?;
+		}
+		Ok(())
+	}
+
 	fn named(&self, error: Error) -> Error {
 		let silent = (!self.denied)
 			.then(|| self.unavailable_peers.first())

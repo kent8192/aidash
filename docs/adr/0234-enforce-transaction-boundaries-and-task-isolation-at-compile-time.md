@@ -113,7 +113,10 @@ parent can release.
   Cancellation of the loan poisons that owner.
 - **Independent Audit** writes durable refusal evidence on its own
   connection under ADR 0220. Release it after that write even when the
-  business change rolls back.
+  business change rolls back. An authority whose answer is used only after its
+  transaction ended needs no such connection: its audit commits with that
+  transaction, or alone once a rollback has ended it. Only an authority that is
+  kept through an effect has to write its audit beside itself.
 - **Under-lease** permits bounded database work under a protected parent.
   Finish or roll back the inner work and release its connection before
   returning to the parent. Work that must commit by itself, such as a Pod's

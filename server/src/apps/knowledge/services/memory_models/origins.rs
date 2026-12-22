@@ -199,7 +199,7 @@ impl Models {
 		run: &'a RunMetadata,
 		reader: Option<&'a str>,
 	) -> BoxFuture<'a, Result<Option<PinnedAuthority>>> {
-		with_run_access_boxed(outside, &self.store, run, true, move |access, _| {
+		with_run_access_boxed(outside, &self.store, run, move |access, _| {
 			self.admit_origin(access, reader)
 		})
 	}

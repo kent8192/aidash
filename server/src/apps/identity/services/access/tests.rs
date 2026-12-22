@@ -224,6 +224,8 @@ fn access() -> Access {
 		subjects: vec!["alice".into()],
 		delegated_subject: None,
 		durable_audit: false,
+		audit_at_end: false,
+		pending_reads: vec![],
 		audit: false,
 		context: json!({}),
 		inherited_lease: false,

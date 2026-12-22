@@ -270,12 +270,17 @@ impl Origin {
 	}
 
 	async fn deny_model_inference(&self) {
+		self.deny("model.infer").await;
+	}
+
+	/// Deny `action` on every model.
+	async fn deny(&self, action: &str) {
 		let bundle = json!({
 			"tenant": TENANT,
 			"subjects": {"alice": {"kind": "user"}},
 			"policies": [
 				{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},
-				{"id":"no-inference","effect":"deny","subjects":{"any":true},"actions":["model.infer"],"resources":{"kinds":["model"]}}
+				{"id":"denied","effect":"deny","subjects":{"any":true},"actions":[action],"resources":{"kinds":["model"]}}
 			],
 		});
 		Authorization {
@@ -393,48 +398,101 @@ impl Origin {
 	}
 
 	async fn attempts(&self) -> i64 {
-		let mut tx = self.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-		let count = native::query_scalar(
-			&Query::select()
+		self.count(
+			Query::select()
 				.expr(reinhardt::query::Func::count(Expr::col("id").into()))
 				.from(Alias::new("embedding_attempts"))
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_one(&mut *tx)
 		.await
-		.unwrap();
+	}
+
+	/// The Registry entries recorded as read by the Run.
+	async fn registry_reads(&self) -> i64 {
+		self.count(
+			Query::select()
+				.expr(reinhardt::query::Func::count(Expr::col("entry_id").into()))
+				.from(Alias::new("authorization_run_registry_reads"))
+				.and_where(Expr::col("run_id").eq(Expr::value(self.run)))
+				.to_owned(),
+		)
+		.await
+	}
+
+	async fn count(&self, query: reinhardt::query::SelectStatement) -> i64 {
+		let mut tx = self.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let count = native::query_scalar(&query.to_string(PostgresQueryBuilder))
+			.scalar_one(&mut *tx)
+			.await
+			.unwrap();
 		tx.commit().await.unwrap();
 		count
 	}
 }
 
-/// A Run's registry reads are recorded in a transaction of their own (ADR
-/// 0220), so its origin needs a second connection. Work outside a Run records
-/// none and must finish on one.
+/// The pool has one connection, so any second transaction fails here, an
+/// Independent Audit (ADR 0220) included. The evidence is still written.
 #[rstest]
-#[case::managed(Preparation::Managed, 1)]
-#[case::run(Preparation::Run, 2)]
-#[case::index(Preparation::Index, 2)]
+#[case::managed(Preparation::Managed, false)]
+#[case::run(Preparation::Run, true)]
+#[case::index(Preparation::Index, true)]
 #[tokio::test]
 async fn origins_never_open_a_transaction_beside_the_callers_lease(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
 	#[case] preparation: Preparation,
-	#[case] connections: u32,
+	#[case] reads: bool,
 ) {
 	let database = database.await;
 	let (store, _, thread) = setup(&database, bounds).await;
 	let origin = Origin::new(store, thread).await;
-	let store = limited(&origin.store, connections).await;
+	let store = limited(&origin.store, 1).await;
 	run_owner(run_root(async |outside: &mut OutsideTx| {
 		let prepared = origin.prepare(outside, &store, preparation).await;
 		let models = prepared.resolve_origins(outside).await.unwrap();
 		assert_eq!(open(), 0);
 		models.require_origins(outside, None).await.unwrap();
 		assert_eq!(open(), 0);
-		assert_eq!(nested(), 0, "only audits may open a second transaction");
+		assert_eq!(nested(), 0);
 	}))
 	.await;
+	assert_eq!(origin.registry_reads().await > 0, reads);
+}
+
+/// A refusal is recorded after the refused transaction ended, also on one
+/// connection.
+#[rstest]
+#[tokio::test]
+async fn a_refused_origin_records_its_refusal_after_its_transaction_ended(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let origin = Origin::new(store, thread).await;
+	let store = limited(&origin.store, 1).await;
+	run_owner(run_root(async |outside: &mut OutsideTx| {
+		let prepared = origin.prepare(outside, &store, Preparation::Run).await;
+		origin.deny("registry.read").await;
+		assert!(matches!(
+			prepared.resolve_origins(outside).await.map(|_| ()),
+			Err(Error::Forbidden)
+		));
+		assert_eq!(open(), 0);
+	}))
+	.await;
+	let refusals = origin
+		.count(
+			Query::select()
+				.expr(reinhardt::query::Func::count(Expr::col("sequence").into()))
+				.from(Alias::new("authorization_decisions"))
+				.and_where(Expr::col("run_id").eq(Expr::value(origin.run)))
+				.and_where(Expr::col("action").eq("registry.read"))
+				.and_where(Expr::cust("decision->>'allowed' = 'false'"))
+				.to_owned(),
+		)
+		.await;
+	assert!(refusals > 0);
 }
 
 #[rstest]
