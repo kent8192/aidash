@@ -608,6 +608,7 @@ pub async fn stage_queue_correction(
 				progress.pending_notices.push(PendingItemNotice {
 					recipient: Some(name.clone()),
 					messages: vec![format!("Correct {item} for {name}")],
+					pieces: Vec::new(),
 				});
 			}
 		})

@@ -976,6 +976,7 @@ async fn conduct_inner(
 					"The team changed to revision {}. The current Topology is {document}.",
 					revision + 1,
 				)],
+				pieces: Vec::new(),
 			});
 			members.insert(id, m);
 			continue;
@@ -1408,6 +1409,7 @@ pub(super) async fn start_script(
 	let notice = Notice {
 		recipient: Some(entry.clone()),
 		messages: vec![description.to_owned()],
+		pieces: Vec::new(),
 	};
 	deliver(access, f, state, run, task, key, vec![notice], None, &[]).await?;
 	Ok(json!({"task_id":member_task,"wait_seconds":3600}))
@@ -1893,6 +1895,7 @@ pub(super) async fn deliver_queue_notice(
 		let notice = Notice {
 			recipient: recipient.clone(),
 			messages: part.messages,
+			pieces: part.pieces,
 		};
 		deliver_queue_part(store, tx, state, notice, key, part.author.or(producer)).await?;
 	}
@@ -1902,17 +1905,19 @@ pub(super) async fn deliver_queue_notice(
 /// The notice's parts for an External Agent seat, one for each Ask and each Run that
 /// wrote for it, with the key of each part. Every key is its own, so no part replaces
 /// another one.
-fn by_request(state: &Saved, notice: Notice, key: &str) -> Vec<(String, NoticePart)> {
+pub(super) fn by_request(state: &Saved, notice: Notice, key: &str) -> Vec<(String, NoticePart)> {
 	let Notice {
 		recipient,
 		messages,
+		pieces,
 	} = notice;
 	let parts = match &recipient {
-		Some(who) => state.runtime.work.split_by_request(who, messages),
+		Some(who) => state.runtime.work.split_by_request(who, messages, &pieces),
 		None => vec![NoticePart {
 			request: None,
 			author: None,
 			messages,
+			pieces,
 		}],
 	};
 	let mut copies = BTreeMap::<Option<String>, usize>::new();
@@ -2022,6 +2027,7 @@ async fn deliver_queue_part(
 			&who,
 			task,
 			Message::keyed_id(thread, &key),
+			&notice.pieces,
 		);
 	}
 	let journaled_member = state.state.members.contains_key(&who);
@@ -2084,9 +2090,41 @@ async fn deliver_local(
 ) -> Result<()> {
 	let recipient = notice.recipient.clone();
 	let parts = by_request(state, notice, &key);
+	let origins = part_origins(origin, &key, &parts);
+	for ((key, part), (origin, author)) in parts.into_iter().zip(origins) {
+		let subject = match author {
+			Some(author) => Some(work_queues::author_subject(&mut **access.tx, f, author).await?),
+			None => None,
+		};
+		deliver_local_part(
+			access,
+			f,
+			causing_sequence,
+			state,
+			Notice {
+				recipient: recipient.clone(),
+				messages: part.messages,
+				pieces: part.pieces,
+			},
+			subject.as_deref().unwrap_or(sender),
+			origin,
+			key,
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+/// The origin of each part of a notice from `origin`, with the Run that wrote the part
+/// when that is another one.
+fn part_origins<'a>(
+	origin: NoticeOrigin<'a>,
+	key: &str,
+	parts: &[(String, NoticePart)],
+) -> Vec<(NoticeOrigin<'a>, Option<Uuid>)> {
 	// The files of an Ask go with that Ask, not with older ones that were held back.
 	let own = match origin {
-		NoticeOrigin::Exchange(run, ..) => own_ask(&key, run).filter(|own| {
+		NoticeOrigin::Exchange(run, ..) => own_ask(key, run).filter(|own| {
 			parts
 				.iter()
 				.any(|(_, part)| part.request.as_ref() == Some(own))
@@ -2100,46 +2138,36 @@ async fn deliver_local(
 			.any(|(_, part)| part.request.is_none() && part.author == Some(run)),
 		_ => false,
 	};
-	for (key, part) in parts {
-		let origin = match origin {
-			NoticeOrigin::Exchange(run, ..)
-				if passed && part.request.is_none() && part.author.is_none() =>
-			{
-				NoticeOrigin::Run(run)
+	parts
+		.iter()
+		.map(|(_, part)| {
+			let origin = match origin {
+				NoticeOrigin::Exchange(run, ..)
+					if passed && part.request.is_none() && part.author.is_none() =>
+				{
+					NoticeOrigin::Run(run)
+				}
+				NoticeOrigin::Exchange(run, ..) if own.is_some() && part.request != own => {
+					NoticeOrigin::Run(run)
+				}
+				// The person wrote the rest of the notice, not another one's Ask.
+				NoticeOrigin::Requester(_) if part.request.is_some() => NoticeOrigin::System,
+				origin => origin,
+			};
+			// Work can wait at a join until another Run releases it. The Run that wrote
+			// it stays its producer, because the Read Recheck follows the producer's
+			// reads (ADR 0221). The files of an exchange belong to the Run that sent
+			// them.
+			let sender = match origin {
+				NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => Some(run),
+				NoticeOrigin::Requester(_) | NoticeOrigin::System => None,
+			};
+			match part.author.filter(|author| Some(*author) != sender) {
+				Some(author) => (NoticeOrigin::Run(author), Some(author)),
+				None => (origin, None),
 			}
-			NoticeOrigin::Exchange(run, ..) if own.is_some() && part.request != own => {
-				NoticeOrigin::Run(run)
-			}
-			// The person wrote the rest of the notice, not another one's Ask.
-			NoticeOrigin::Requester(_) if part.request.is_some() => NoticeOrigin::System,
-			origin => origin,
-		};
-		// Work can wait at a join until another Run releases it. The Run that wrote it
-		// stays its producer, because the Read Recheck follows the producer's reads
-		// (ADR 0221). The files of an exchange belong to the Run that sent them.
-		let author = part.author.filter(|author| {
-			!matches!(origin, NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) if run == *author)
-		});
-		let subject = match author {
-			Some(author) => Some(work_queues::author_subject(&mut **access.tx, f, author).await?),
-			None => None,
-		};
-		deliver_local_part(
-			access,
-			f,
-			causing_sequence,
-			state,
-			Notice {
-				recipient: recipient.clone(),
-				messages: part.messages,
-			},
-			subject.as_deref().unwrap_or(sender),
-			author.map_or(origin, NoticeOrigin::Run),
-			key,
-		)
-		.await?;
-	}
-	Ok(())
+		})
+		.collect()
 }
 
 /// The ID of the Ask that `run` made in the operation of a notice key
@@ -2253,7 +2281,13 @@ async fn deliver_local_part(
 			.or_else(|| state.runtime.draining_members.get(&participant))
 			.ok_or(Error::Forbidden)?
 			.task;
-		work_queues::deliveries::bind_member(&mut state.runtime, &participant, task, message.id);
+		work_queues::deliveries::bind_member(
+			&mut state.runtime,
+			&participant,
+			task,
+			message.id,
+			&notice.pieces,
+		);
 		let m = state
 			.runtime
 			.members
@@ -2878,6 +2912,7 @@ async fn participate_external_item_reply(
 							prog.pending_notices.push(work_queues::PendingItemNotice {
 								recipient: notice.recipient,
 								messages: notice.messages,
+								pieces: notice.pieces,
 							});
 							deliver_other = true;
 						}
@@ -2956,6 +2991,7 @@ async fn participate_external_item_reply(
 							prog.pending_notices.push(work_queues::PendingItemNotice {
 								recipient: notice.recipient,
 								messages: notice.messages,
+								pieces: notice.pieces,
 							});
 							deliver_any = true;
 						}
@@ -3011,6 +3047,7 @@ async fn participate_external_item_reply(
 				Notice {
 					recipient: Some(reader),
 					messages: vec![format!("Board note from {who}: {text}")],
+					pieces: Vec::new(),
 				},
 				&sender_subject,
 				origin,
@@ -3039,6 +3076,7 @@ async fn participate_external_item_reply(
 					"Exit Point {who} confirmed result {name}. Thread {} Message {version}.",
 					run.thread_id
 				)],
+				pieces: Vec::new(),
 			},
 			&sender_subject,
 			if files.is_empty() {
@@ -3526,6 +3564,7 @@ async fn participate_inner(
 					Notice {
 						recipient: None,
 						messages: vec![notice.clone()],
+						pieces: Vec::new(),
 					},
 					&run.executor_subject(f.config.deployment.as_str()),
 					NoticeOrigin::Run(run.id),
@@ -3700,6 +3739,7 @@ async fn participate_inner(
 				Notice {
 					recipient: None,
 					messages: vec![notice.clone()],
+					pieces: Vec::new(),
 				},
 				&run.executor_subject(f.config.deployment.as_str()),
 				NoticeOrigin::Run(run.id),
@@ -3773,6 +3813,7 @@ async fn participate_inner(
 			ceiling_notices.push(Notice {
 				recipient: None,
 				messages: vec![notice],
+				pieces: Vec::new(),
 			});
 		}
 	}
@@ -3935,6 +3976,7 @@ async fn participate_inner(
 				notices.push(Notice {
 					recipient: None,
 					messages: vec![text],
+					pieces: Vec::new(),
 				});
 			}
 			confirmed = Some(message.id);
@@ -3975,6 +4017,7 @@ async fn participate_inner(
 						notices.push(Notice {
 							recipient: Some(reader),
 							messages: vec![format!("Board note from {who}: {post_body}")],
+							pieces: Vec::new(),
 						});
 					}
 				}
@@ -4028,6 +4071,7 @@ async fn participate_inner(
 				"The current work waits in a cycle: {}.",
 				cycle.join(" → ")
 			)],
+			pieces: Vec::new(),
 		});
 	}
 	dispatch.extend(
@@ -5040,12 +5084,8 @@ mod tests {
 		assert!(!state.runtime.draining_members.contains_key("collector"));
 	}
 
-	#[test]
-	fn append_exchange_summary_preserves_exchanged_attachment_ids() {
-		let file_id = Uuid::new_v4();
-		let key = "team-notice:run:k:0:files";
-		let expected_id = ChannelAttachment::exchanged_id(file_id, key);
-		let file = ChannelAttachment {
+	fn attachment(file_id: Uuid) -> ChannelAttachment {
+		ChannelAttachment {
 			id: file_id,
 			tenant: "acme".into(),
 			thread: reinhardt::db::associations::ForeignKeyField::new(),
@@ -5070,7 +5110,15 @@ mod tests {
 			message_key: None,
 			planned_completion: None,
 			description: None,
-		};
+		}
+	}
+
+	#[test]
+	fn append_exchange_summary_preserves_exchanged_attachment_ids() {
+		let file_id = Uuid::new_v4();
+		let key = "team-notice:run:k:0:files";
+		let expected_id = ChannelAttachment::exchanged_id(file_id, key);
+		let file = attachment(file_id);
 		let mut content = String::from("Reply text");
 		append_exchange_summary(&mut content, &[file], key);
 		assert!(content.contains("Thread Attachments:"));
@@ -5136,6 +5184,48 @@ mod tests {
 				(format!("{first}:copy-1").as_str(), Some(authors[1])),
 			]
 		);
+		// The files of the releasing Pass go with its own text only.
+		let files = [attachment(Uuid::from_u128(1))];
+		let key = "team-notice:run:key:0";
+		let origins = part_origins(
+			NoticeOrigin::Exchange(authors[1], &files, None),
+			key,
+			&parts,
+		);
+		assert!(matches!(
+			origins[..],
+			[
+				(NoticeOrigin::Run(author), Some(_)),
+				(NoticeOrigin::Exchange(run, [_], None), None),
+			] if author == authors[0] && run == authors[1]
+		));
+
+		// A later post with the same text is no part of that work. Its writer and its
+		// files stay with it.
+		let text = parts[0].1.messages[0].clone();
+		let post = Notice {
+			recipient: Some("ext".into()),
+			messages: vec![text.clone()],
+			pieces: Vec::new(),
+		};
+		let parts = by_request(&saved, post, key);
+		assert_eq!(parts.len(), 1);
+		assert_eq!(parts[0].0, key);
+		assert_eq!((&parts[0].1.request, parts[0].1.author), (&None, None));
+		let other = Uuid::from_u128(9);
+		assert!(matches!(
+			part_origins(NoticeOrigin::Exchange(other, &files, None), key, &parts)[..],
+			[(NoticeOrigin::Exchange(run, [_], None), None)] if run == other
+		));
+		let message: aidash_domain::Message = serde_json::from_value(json!({
+			"id": Uuid::from_u128(2), "thread_id": Uuid::from_u128(3), "sender": "alice",
+			"content": text, "idempotency_key": null, "created_at": "2026-12-23T00:00:00Z",
+		}))
+		.unwrap();
+		assert!(matches!(
+			part_origins(NoticeOrigin::Requester(&message), key, &parts)[..],
+			[(NoticeOrigin::Requester(_), None)]
+		));
 	}
 
 	#[test]

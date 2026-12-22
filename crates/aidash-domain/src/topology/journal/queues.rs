@@ -489,6 +489,7 @@ impl State {
 						vec![Notice {
 							recipient: None,
 							messages: vec![format!("Judgment Hold for {name}/{item}. {error}")],
+							pieces: Vec::new(),
 						}],
 						vec![],
 					));

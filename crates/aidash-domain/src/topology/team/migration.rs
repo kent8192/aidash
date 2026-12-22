@@ -243,6 +243,7 @@ impl Work {
 					given: None,
 					// The host wrote this text from the plan.
 					posted_by: None,
+					release: None,
 				});
 			}
 		}
@@ -275,6 +276,7 @@ impl Work {
 							extra_notices.push(Notice {
 								recipient: None,
 								messages: vec![note],
+								pieces: Vec::new(),
 							});
 						} else {
 							next.answers.entry(String::new()).or_default().push(note);
@@ -293,6 +295,7 @@ impl Work {
 						extra_notices.push(Notice {
 							recipient: asker,
 							messages,
+							pieces: Vec::new(),
 						});
 					}
 				}
@@ -620,6 +623,7 @@ mod tests {
 			vec![Notice {
 				recipient: Some("b".into()),
 				messages: vec!["Take over drafting and pass to c".into()],
+				pieces: Vec::new(),
 			}]
 		);
 		assert!(work.held_by("b"));
@@ -738,6 +742,7 @@ mod tests {
 			vec![Notice {
 				recipient: Some("d".into()),
 				messages: vec!["Integrate chapters 1-9".into()],
+				pieces: Vec::new(),
 			}]
 		);
 		let combined = work.pieces();
@@ -871,6 +876,7 @@ mod tests {
 			vec![Notice {
 				recipient: Some("a".into()),
 				messages: vec!["style ok".into(), "facts ok".into()],
+				pieces: Vec::new(),
 			}]
 		);
 		assert!(work.waiting_for("a").is_empty());
@@ -1190,6 +1196,7 @@ mod tests {
 			vec![Notice {
 				recipient: Some("d".into()),
 				messages: vec!["[request_id: req-1]\nFinish part 2".into()],
+				pieces: Vec::new(),
 			}]
 		);
 		let final_notices = work.answer_request(&doc, "d", "req-1", "ans-2").unwrap();
@@ -1198,6 +1205,7 @@ mod tests {
 			vec![Notice {
 				recipient: Some("a".into()),
 				messages: vec!["ans-1".into(), "ans-2".into()],
+				pieces: Vec::new(),
 			}]
 		);
 		assert!(work.waiting_for("a").is_empty());

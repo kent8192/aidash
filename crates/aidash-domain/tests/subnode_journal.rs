@@ -1739,6 +1739,7 @@ fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
 	exec.pending_notices.push(PendingItemNotice {
 		recipient: Some("d".into()),
 		messages: vec!["corrected".into()],
+		pieces: Vec::new(),
 	});
 	let progress = ItemProgress {
 		revision: s.revision,

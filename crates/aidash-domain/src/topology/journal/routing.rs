@@ -264,6 +264,7 @@ impl State {
 					.map(|id| Notice {
 						recipient: Some(id.clone()),
 						messages: vec![text.clone()],
+						pieces: Vec::new(),
 					})
 					.collect())
 			}
@@ -276,6 +277,7 @@ impl State {
 				messages: vec![format!(
 					"Task Plan proposal {proposal} from {from}.\n\n{reason}"
 				)],
+				pieces: Vec::new(),
 			}]),
 			Route::TopologyRequested {
 				from,
@@ -284,6 +286,7 @@ impl State {
 			} => Ok(vec![Notice {
 				recipient: None,
 				messages: vec![format!("Topology Request {message} from {from}: {reason}")],
+				pieces: Vec::new(),
 			}]),
 			Route::NoteRead { participant, .. } => {
 				if self.work.unfinished(participant) {
@@ -435,6 +438,7 @@ impl State {
 					.map(|id| Notice {
 						recipient: Some(id),
 						messages: vec![text.clone()],
+						pieces: Vec::new(),
 					})
 					.collect())
 			}

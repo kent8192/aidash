@@ -323,6 +323,7 @@ fn queue_notices(exec: &mut super::super::ItemExecutionProgress, notices: Vec<No
 			exec.pending_notices.push(PendingItemNotice {
 				recipient: notice.recipient,
 				messages: notice.messages,
+				pieces: notice.pieces,
 			});
 			queued_any = true;
 		}

@@ -27,6 +27,13 @@ pub struct Work {
 	/// only against one delivery of the held pieces (ADR 0216).
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	revisions: BTreeMap<String, u64>,
+	/// Texts handed to External Agent seats so far, for [`Piece::release`].
+	#[serde(default, skip_serializing_if = "is_zero")]
+	releases: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+	*value == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +71,10 @@ struct Piece {
 	/// a join or be sent again, and its reads must stay with that Run (ADR 0221).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	posted_by: Option<uuid::Uuid>,
+	/// Which release of this `Work` handed `given` to its External Agent seat. The
+	/// [`Notice`] names it, because an unrelated post can have the same text.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	release: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -210,11 +221,16 @@ pub struct HeldRequest {
 pub struct Notice {
 	pub recipient: Option<String>,
 	pub messages: Vec<String>,
+	/// The work of an External Agent seat whose texts are in `messages`, by
+	/// [`Given::piece`]. Empty for a note, an answer and every other recipient.
+	pub pieces: Vec<u64>,
 }
 
 /// A text that an External Agent seat was given for work it still holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Given<'a> {
+	/// Names this delivery within its [`Work`].
+	pub piece: u64,
 	/// The request ID, when the work is a keyed Ask.
 	pub request: Option<&'a str>,
 	/// The Run that wrote the text, or `None` when the host did.
@@ -226,9 +242,11 @@ pub struct Given<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct NoticePart {
 	pub request: Option<String>,
-	/// The Run that wrote the texts, or `None` when the host did.
+	/// The Run that wrote the texts, or `None` for a note and for the host's words.
 	pub author: Option<uuid::Uuid>,
 	pub messages: Vec<String>,
+	/// The held work these texts belong to, as in [`Notice::pieces`].
+	pub pieces: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -733,12 +751,31 @@ impl Work {
 		}
 	}
 
-	/// Only pieces drained by wake() have actually reached this handoff.
-	pub fn take_released_results(&mut self, recipient: &str) -> Vec<uuid::Uuid> {
+	/// Only pieces drained by wake() have actually reached this handoff. An External
+	/// Agent seat can get them in several messages: `only` then names the pieces of
+	/// one message, and the references of the others stay.
+	pub fn take_released_results(
+		&mut self,
+		recipient: &str,
+		only: Option<&[u64]>,
+	) -> Vec<uuid::Uuid> {
 		self.pieces
 			.iter_mut()
 			.filter(|piece| piece.holder == recipient && piece.message.is_empty())
+			.filter(|piece| match (only, piece.release) {
+				(Some(only), Some(release)) => only.contains(&release),
+				_ => true,
+			})
 			.filter_map(|piece| piece.delivery.take())
+			.collect()
+	}
+
+	/// The results in an External Agent seat's work that no message has carried yet.
+	pub fn unsent_results(&self, seat: &str) -> BTreeSet<uuid::Uuid> {
+		self.pieces
+			.iter()
+			.filter(|piece| piece.holder == seat && piece.release.is_some())
+			.filter_map(|piece| piece.delivery)
 			.collect()
 	}
 
@@ -760,6 +797,7 @@ impl Work {
 			waiting: BTreeSet::new(),
 			answers: BTreeMap::new(),
 			revisions: BTreeMap::new(),
+			releases: 0,
 		}
 	}
 
@@ -780,6 +818,7 @@ impl Work {
 			waiting: BTreeSet::new(),
 			answers: BTreeMap::new(),
 			revisions: BTreeMap::new(),
+			releases: 0,
 		}
 	}
 
@@ -839,6 +878,7 @@ impl Work {
 			message: text.into(),
 			given: None,
 			posted_by: None,
+			release: None,
 		});
 	}
 
@@ -1137,6 +1177,7 @@ impl Work {
 			.filter(move |piece| piece.holder == seat && piece.message.is_empty())
 			.filter_map(|piece| {
 				Some(Given {
+					piece: piece.release?,
 					request: piece.asker.as_ref().and(piece.request_id.as_deref()),
 					author: piece.posted_by,
 					text: piece.given.as_deref()?,
@@ -1155,39 +1196,47 @@ impl Work {
 
 	/// Split what one notice brings to an External Agent seat by the Ask it belongs to
 	/// and by the Run that wrote it, so that the host can name the Ask in each
-	/// delivery's key and keep each producer. The request ID and the author come from
-	/// the held work and never from a header a Participant wrote. Two Runs can write
-	/// the same text: each has a part of its own, so no author is lost.
+	/// delivery's key and keep each producer. `pieces` comes from the notice: only it
+	/// tells which texts are held work, because a note can have the same text. The
+	/// request ID and the author come from that work and never from a header a
+	/// Participant wrote.
 	/// For every other recipient the notice stays in one part.
-	pub fn split_by_request(&self, seat: &str, messages: Vec<String>) -> Vec<NoticePart> {
-		let given: Vec<_> = self.given(seat).collect();
+	pub fn split_by_request(
+		&self,
+		seat: &str,
+		mut messages: Vec<String>,
+		pieces: &[u64],
+	) -> Vec<NoticePart> {
 		let mut parts = Vec::<NoticePart>::new();
-		let mut added = Vec::new();
-		for message in messages {
-			let mut held = false;
-			for piece in given.iter().filter(|piece| piece.text == message) {
-				held = true;
-				let same = parts.iter_mut().find(|part| {
-					part.request.as_deref() == piece.request && part.author == piece.author
-				});
-				match same {
-					Some(part) if part.messages.contains(&message) => {}
-					Some(part) => part.messages.push(message.clone()),
-					None => parts.push(NoticePart {
-						request: piece.request.map(str::to_owned),
-						author: piece.author,
-						messages: vec![message.clone()],
-					}),
+		for given in self
+			.given(seat)
+			.filter(|given| pieces.contains(&given.piece))
+		{
+			// What stays in `messages` is not held work: the host added it.
+			let Some(index) = messages.iter().position(|text| text == given.text) else {
+				continue;
+			};
+			let text = messages.remove(index);
+			let same = parts.iter_mut().find(|part| {
+				part.request.as_deref() == given.request && part.author == given.author
+			});
+			match same {
+				Some(part) => {
+					part.messages.push(text);
+					part.pieces.push(given.piece);
 				}
-			}
-			if !held {
-				added.push(message);
+				None => parts.push(NoticePart {
+					request: given.request.map(str::to_owned),
+					author: given.author,
+					messages: vec![text],
+					pieces: vec![given.piece],
+				}),
 			}
 		}
 		if !parts.is_empty() && parts.iter().all(|part| part.request.is_some()) {
 			// The host added this to the Asks. Alone it would look like other work.
 			for part in &mut parts {
-				part.messages.extend(added.iter().cloned());
+				part.messages.extend(messages.iter().cloned());
 			}
 			return parts;
 		}
@@ -1195,12 +1244,13 @@ impl Work {
 			.iter()
 			.position(|part| part.request.is_none() && part.author.is_none());
 		if let Some(index) = host {
-			parts[index].messages.extend(added);
-		} else if parts.is_empty() || !added.is_empty() {
+			parts[index].messages.extend(messages);
+		} else if parts.is_empty() || !messages.is_empty() {
 			parts.push(NoticePart {
 				request: None,
 				author: None,
-				messages: added,
+				messages,
+				pieces: Vec::new(),
 			});
 		}
 		// Other work goes before the Asks.
@@ -1397,6 +1447,7 @@ impl Work {
 			notices.push(Notice {
 				recipient: None,
 				messages: vec![manifest.into()],
+				pieces: Vec::new(),
 			});
 		}
 		Ok(PassResult {
@@ -1619,6 +1670,7 @@ impl Work {
 				notices.push(Notice {
 					recipient: address,
 					messages: self.answers.remove(&key).unwrap_or_default(),
+					pieces: Vec::new(),
 				});
 			}
 		}
@@ -1653,16 +1705,26 @@ impl Work {
 				continue;
 			}
 			let keep = matches!(p, super::Participant::ExternalAgent { .. });
-			let messages = self
+			let mut messages = vec![];
+			let mut pieces = vec![];
+			for piece in self
 				.pieces
 				.iter_mut()
 				.filter(|p| p.holder == id && !p.message.is_empty())
-				.map(|piece| piece.take_delivery(keep))
-				.collect();
+			{
+				messages.push(piece.take_delivery(keep));
+				piece.release = None;
+				if keep {
+					self.releases += 1;
+					piece.release = Some(self.releases);
+					pieces.push(self.releases);
+				}
+			}
 			self.moved(id);
 			notices.push(Notice {
 				recipient: Some(id.into()),
 				messages,
+				pieces,
 			});
 		}
 		notices

@@ -267,6 +267,9 @@ pub struct PendingItemNotice {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub recipient: Option<String>,
 	pub messages: Vec<String>,
+	/// As in [`Notice::pieces`](crate::topology::team::Notice::pieces).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub pieces: Vec<u64>,
 }
 
 impl ItemExecution {

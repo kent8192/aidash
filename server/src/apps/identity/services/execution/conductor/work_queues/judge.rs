@@ -1835,6 +1835,7 @@ async fn process_cross_queue_handoff(
 		.map(|entry| super::Notice {
 			recipient: Some(entry.clone()),
 			messages: vec![cross.summary.clone()],
+			pieces: Vec::new(),
 		})
 		.collect::<Vec<_>>();
 	let targets = super::enqueue_pass_notices(

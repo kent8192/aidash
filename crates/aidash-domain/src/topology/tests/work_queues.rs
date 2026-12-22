@@ -284,7 +284,8 @@ fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 				replies,
 				[team::Notice {
 					recipient: None,
-					messages: vec!["second".into(), "first".into()]
+					messages: vec!["second".into(), "first".into()],
+					pieces: Vec::new(),
 				}]
 			);
 		}
@@ -356,7 +357,8 @@ fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
 		result.notices,
 		[team::Notice {
 			recipient: None,
-			messages: vec![manifest.clone()]
+			messages: vec![manifest.clone()],
+			pieces: Vec::new(),
 		}]
 	);
 	assert!(result.destinations.is_empty() && result.ceilings_reached.is_empty());
@@ -380,7 +382,8 @@ fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
 		second.notices,
 		[team::Notice {
 			recipient: None,
-			messages: vec!["Review failed.".into()]
+			messages: vec!["Review failed.".into()],
+			pieces: Vec::new(),
 		}]
 	);
 	assert!(second.destinations.is_empty());
@@ -473,7 +476,8 @@ fn concurrent_manifests_bind_only_the_work_for_their_node_task() {
 			result.notices,
 			[team::Notice {
 				recipient: Some("finish".into()),
-				messages: vec![item.into()]
+				messages: vec![item.into()],
+				pieces: Vec::new(),
 			}]
 		);
 		work.bind_queue("finish", item).unwrap();
@@ -498,7 +502,8 @@ fn concurrent_manifests_bind_only_the_work_for_their_node_task() {
 		work.answer_node(&doc, "finish", second, "ok 2").unwrap(),
 		[team::Notice {
 			recipient: None,
-			messages: vec!["ok 1".into(), "ok 2".into()]
+			messages: vec!["ok 1".into(), "ok 2".into()],
+			pieces: Vec::new(),
 		}]
 	);
 	assert!(!work.unfinished("finish"));

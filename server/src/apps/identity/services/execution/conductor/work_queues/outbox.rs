@@ -721,6 +721,7 @@ fn hold_pending_notice(
 	item_id: &str,
 	recipient: Option<&str>,
 	messages: &[String],
+	pieces: &[u64],
 	blocker: &'static str,
 ) -> bool {
 	let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
@@ -729,14 +730,13 @@ fn hold_pending_notice(
 	queue_rt
 		.update_progress(item_id, |prog| {
 			let mut changed = false;
-			if !prog
-				.pending_notices
-				.iter()
-				.any(|p| p.recipient.as_deref() == recipient && p.messages == messages)
-			{
+			if !prog.pending_notices.iter().any(|p| {
+				p.recipient.as_deref() == recipient && p.messages == messages && p.pieces == pieces
+			}) {
 				prog.pending_notices.push(PendingItemNotice {
 					recipient: recipient.map(str::to_owned),
 					messages: messages.to_vec(),
+					pieces: pieces.to_vec(),
 				});
 				changed = true;
 			}
@@ -761,11 +761,15 @@ fn remove_pending_notice(
 	prog: &mut super::ItemExecutionProgress,
 	recipient: Option<&str>,
 	messages: &[String],
+	pieces: &[u64],
 ) {
 	let before = prog.pending_notices.len();
-	prog.pending_notices
-		.retain(|p| !(p.recipient.as_deref() == recipient && p.messages == messages));
+	prog.pending_notices.retain(|p| {
+		!(p.recipient.as_deref() == recipient && p.messages == messages && p.pieces == pieces)
+	});
+	// A notice that names its work never stands for another one.
 	if prog.pending_notices.len() == before
+		&& pieces.is_empty()
 		&& let Some(who) = recipient
 	{
 		prog.pending_notices
@@ -781,11 +785,13 @@ fn bind_item_deliveries(
 	task: Uuid,
 	message: Uuid,
 ) {
-	let _ = runtime.work.take_released_results(who);
+	let _ = runtime.work.take_released_results(who, Some(&[]));
+	// Another notice still has to carry these to an External Agent seat.
+	let unsent = runtime.work.unsent_results(who);
 	if let Some(queue_rt) = runtime.queues.get_mut(queue_name) {
 		queue_rt.update_progress(item_id, |prog| {
-			for d in prog.deliveries.values_mut() {
-				if d.recipient == who && !d.delivered() {
+			for (id, d) in &mut prog.deliveries {
+				if d.recipient == who && !d.delivered() && !unsent.contains(id) {
 					d.destination = Destination::Member { task, message };
 					d.waiting_for_evidence = false;
 				}
@@ -937,6 +943,7 @@ async fn deliver_member_notice_with_attachments(
 		.cloned()
 		.unwrap_or_default();
 
+	let bound_by_part = !notice.pieces.is_empty();
 	let prior_journal_state = state.state.clone();
 	tx.savepoint("wq_outbox_deliver").await?;
 	let attempt = async {
@@ -961,15 +968,18 @@ async fn deliver_member_notice_with_attachments(
 						}
 					});
 				}
-				let msg_id = Message::keyed_id(member.thread_id, &key);
-				bind_item_deliveries(
-					&mut state.runtime,
-					target_scope.queue_name,
-					item,
-					&who,
-					member.task_id,
-					msg_id,
-				);
+				// Each part of such a notice has bound its own results to its own message.
+				if !bound_by_part {
+					let msg_id = Message::keyed_id(member.thread_id, &key);
+					bind_item_deliveries(
+						&mut state.runtime,
+						target_scope.queue_name,
+						item,
+						&who,
+						member.task_id,
+						msg_id,
+					);
+				}
 			}
 			Ok(Message::keyed_id(member.thread_id, &key))
 		}
@@ -1110,6 +1120,7 @@ async fn process_one_item_notice(
 	let producer = super::item_producer_run(state, queue_name, item_id);
 	let Some(who) = notice.recipient.clone() else {
 		let messages = notice.messages.clone();
+		let pieces = notice.pieces.clone();
 		return match try_deliver_conductor_notice(
 			store,
 			tx,
@@ -1124,15 +1135,16 @@ async fn process_one_item_notice(
 			None => {
 				if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 					queue_rt.update_progress(item_id, |prog| {
-						remove_pending_notice(prog, None, &messages);
+						remove_pending_notice(prog, None, &messages, &pieces);
 						push_unique_event(prog, "deliver", None, None);
 					});
 				}
 				Ok(true)
 			}
 			Some(blocker) => {
-				let changed =
-					hold_pending_notice(state, queue_name, item_id, None, &messages, blocker);
+				let changed = hold_pending_notice(
+					state, queue_name, item_id, None, &messages, &pieces, blocker,
+				);
 				Ok(changed)
 			}
 		};
@@ -1167,7 +1179,7 @@ async fn process_one_item_notice(
 	if item_already_delivered_in_ledger(&mut **tx, state, queue_name, item_id, &who).await? {
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			queue_rt.update_progress(item_id, |prog| {
-				remove_pending_notice(prog, Some(&who), &notice.messages);
+				remove_pending_notice(prog, Some(&who), &notice.messages, &notice.pieces);
 				push_unique_event(prog, "deliver", Some(&who), None);
 			});
 		}
@@ -1181,6 +1193,7 @@ async fn process_one_item_notice(
 			run,
 		} => {
 			let messages = notice.messages.clone();
+			let pieces = notice.pieces.clone();
 			match deliver_member_notice_with_attachments(
 				store,
 				tx,
@@ -1200,7 +1213,7 @@ async fn process_one_item_notice(
 				Ok(_) => {
 					if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 						queue_rt.update_progress(item_id, |prog| {
-							remove_pending_notice(prog, Some(&who), &messages);
+							remove_pending_notice(prog, Some(&who), &messages, &pieces);
 							push_unique_event(prog, "deliver", Some(&who), None);
 						});
 					}
@@ -1214,6 +1227,7 @@ async fn process_one_item_notice(
 						item_id,
 						Some(&who),
 						&messages,
+						&pieces,
 						BLOCKER_LEDGER_REJECTED,
 					);
 					notify_conductor_blocker(
@@ -1240,6 +1254,7 @@ async fn process_one_item_notice(
 				item_id,
 				Some(&who),
 				&notice.messages,
+				&notice.pieces,
 				code,
 			);
 			if notify_conductor {
@@ -1515,22 +1530,23 @@ fn ensure_legacy_waiting_delivery(
 	ledger: &LedgerIndex,
 	item_id: &str,
 ) -> Option<(Uuid, Option<Uuid>)> {
-	if let Some((&id, d)) = prog
-		.deliveries
-		.iter()
-		.find(|(_, d)| d.recipient == recipient)
-	{
-		return match &d.destination {
-			Destination::Waiting => Some((id, None)),
-			Destination::Member { task, message } => {
-				if ledger.has_member(*task, *message) && !prog.files.contains_key(recipient) {
-					None
-				} else {
-					Some((id, Some(*message)))
+	if prog.deliveries.values().any(|d| d.recipient == recipient) {
+		// One recipient can have several results of an item, each with its own message.
+		return prog
+			.deliveries
+			.iter()
+			.filter(|(_, d)| d.recipient == recipient)
+			.find_map(|(&id, d)| match &d.destination {
+				Destination::Waiting => Some((id, None)),
+				Destination::Member { task, message } => {
+					if ledger.has_member(*task, *message) && !prog.files.contains_key(recipient) {
+						None
+					} else {
+						Some((id, Some(*message)))
+					}
 				}
-			}
-			_ => None,
-		};
+				_ => None,
+			});
 	}
 	if legacy_deliver_recipients(exec).contains(recipient)
 		&& (prog.files.contains_key(recipient)
@@ -1670,6 +1686,7 @@ async fn recover_legacy_item(
 		let notice = Notice {
 			recipient: Some(recipient),
 			messages: vec![body],
+			pieces: Vec::new(),
 		};
 		changed |= process_one_item_notice(
 			store,
@@ -1759,6 +1776,7 @@ async fn reconcile_inner(
 				let notice = Notice {
 					recipient: item_notice.recipient,
 					messages: item_notice.messages,
+					pieces: item_notice.pieces,
 				};
 				changed |= process_one_item_notice(
 					store,
@@ -1945,6 +1963,7 @@ mod tests {
 		exec.pending_notices.push(PendingItemNotice {
 			recipient: Some(recipient.to_owned()),
 			messages: vec!["delivery_ref: test\ndone".into()],
+			pieces: Vec::new(),
 		});
 		let mut delivery = Delivery::new(recipient.to_owned(), None);
 		delivery.waiting_for_evidence = true;
@@ -2585,6 +2604,7 @@ mod tests {
 			vec![Notice {
 				recipient: Some("collector".into()),
 				messages: vec![format!("delivery_ref: {id}\npage 1 done")],
+				pieces: Vec::new(),
 			}],
 		)
 		.await
@@ -2612,6 +2632,115 @@ mod tests {
 			})
 			.unwrap();
 		(saved, run, thread, id)
+	}
+
+	/// Two exits of one item reach an External Agent seat as two messages. Each result
+	/// is proved by its own message, so a lost one is seen and sent again.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn results_of_two_authors_are_proved_by_their_own_messages(
+		#[future] database: DatabaseFixture,
+	) {
+		use aidash_domain::topology::team::Work;
+
+		let fx = OutboxFixture::new(database.await).await;
+		let thread = fx.create_thread("Collector").await;
+		let (task, run) = fx
+			.seed_member_run(thread, "collector", SeedState::Live)
+			.await;
+		let thread = fx.create_thread("Item").await;
+		let (item, first_author) = fx
+			.seed_member_run(thread, "first", SeedState::TerminalFailed)
+			.await;
+		let thread = fx.create_thread("Second").await;
+		let (_, second_author) = fx
+			.seed_member_run(thread, "second", SeedState::TerminalFailed)
+			.await;
+		let mut doc = collector_topology();
+		*doc.participants
+			.iter_mut()
+			.find(|seat| seat.id() == "collector")
+			.unwrap() = serde_json::from_value(json!({
+			"id": "collector", "external_agent": "claude-ext@1.0.0", "why": "Collects results"
+		}))
+		.unwrap();
+		let mut saved = empty_saved(doc.clone(), None);
+		saved
+			.runtime
+			.members
+			.insert("collector".into(), test_member(task, Some(run)));
+		let first =
+			add_completed_item(&mut saved, "pages", "worker", "p1", "w1", item, "collector");
+		let second = Uuid::new_v4();
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.update_progress("p1", |prog| {
+				prog.deliveries
+					.insert(second, Delivery::new("collector".into(), None));
+			})
+			.unwrap();
+		let mut held = Work::default();
+		for (id, author) in [(first, first_author), (second, second_author)] {
+			let mut output = Work::default();
+			output.handoff_to(&doc, "collector", "page 1 done");
+			output.record_author(1, author);
+			output.label_results(|_, _| id);
+			held.stage_outputs(output);
+		}
+		let notices = saved.runtime.work.absorb(&doc, held);
+		assert_eq!(notices.len(), 1);
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		deliver_or_defer_item_notices(
+			&fx.store, &mut tx, &mut saved, fx.card_id, "pages", "p1", notices,
+		)
+		.await
+		.unwrap();
+		assert_eq!(run_input_count(&mut *tx, run).await, 2);
+		let exec = saved.runtime.queues["pages"].executions["p1"].clone();
+		assert!(
+			verified_item_deliveries(&mut *tx, &saved, "pages", "p1", &exec)
+				.await
+				.unwrap()
+				.all_verified
+		);
+		tx.rollback().await.unwrap();
+
+		let message = |id: &Uuid| match exec.deliveries[id].destination {
+			Destination::Member { message, .. } => message,
+			ref other => panic!("{other:?}"),
+		};
+		let sent = [first, second].map(|id| (id, message(&id)));
+		assert_ne!(sent[0].1, sent[1].1);
+		for ((_, kept), (lost, lost_message)) in [(sent[0], sent[1]), (sent[1], sent[0])] {
+			let ledger = LedgerIndex {
+				by_task_message: BTreeSet::from([(task, kept)]),
+				..LedgerIndex::default()
+			};
+			let verified =
+				verify_item_against_ledger(&saved, "pages", "p1", &exec, &ledger).unwrap();
+			assert!(!verified.all_verified);
+			assert_eq!(verified.outstanding.len(), 1);
+			let missing = saved
+				.runtime
+				.queues
+				.get_mut("pages")
+				.unwrap()
+				.update_progress("p1", |prog| {
+					ensure_legacy_waiting_delivery(
+						&exec,
+						prog,
+						"collector",
+						Some(task),
+						&ledger,
+						"p1",
+					)
+				})
+				.unwrap();
+			assert_eq!(missing, Some((lost, Some(lost_message))));
+		}
 	}
 
 	#[rstest::rstest]
@@ -3064,10 +3193,12 @@ mod tests {
 				Notice {
 					recipient: Some("collector".into()),
 					messages: vec!["page one".into()],
+					pieces: Vec::new(),
 				},
 				Notice {
 					recipient: None,
 					messages: vec!["wave one".into()],
+					pieces: Vec::new(),
 				},
 			]
 		};
@@ -3227,6 +3358,7 @@ mod tests {
 			vec![Notice {
 				recipient: Some("collector".into()),
 				messages: vec![format!("delivery_ref: {delivery_id}\npage 1 done")],
+				pieces: Vec::new(),
 			}],
 		)
 		.await
@@ -3314,6 +3446,7 @@ mod tests {
 			.push(PendingItemNotice {
 				recipient: Some("collector".into()),
 				messages: vec![format!("delivery_ref: {p1_delivery}\npage 1 done")],
+				pieces: Vec::new(),
 			});
 
 		let s1_delivery = add_completed_item(
@@ -3337,6 +3470,7 @@ mod tests {
 			.push(PendingItemNotice {
 				recipient: Some("other_seat".into()),
 				messages: vec![format!("delivery_ref: {s1_delivery}\nsibling s1 done")],
+				pieces: Vec::new(),
 			});
 
 		// 1. Terminal collector holds `p1` without writing to `ended_run` or replaying to
@@ -3453,6 +3587,7 @@ mod tests {
 			exec.pending_notices.push(PendingItemNotice {
 				recipient: Some("collector".into()),
 				messages: vec![format!("delivery_ref: {p1_delivery}\npage 1 done")],
+				pieces: Vec::new(),
 			});
 			exec.deliveries
 				.get_mut(&p1_delivery)
@@ -3616,6 +3751,7 @@ mod tests {
 			exec.pending_notices.push(PendingItemNotice {
 				recipient: Some("collector".into()),
 				messages: vec![format!("delivery_ref: {delivery_id}\npage 1 done")],
+				pieces: Vec::new(),
 			});
 			exec.deliveries
 				.get_mut(&delivery_id)
@@ -3697,6 +3833,7 @@ mod tests {
 			exec.pending_notices.push(PendingItemNotice {
 				recipient: None,
 				messages: vec!["page 1 done".into()],
+				pieces: Vec::new(),
 			});
 		}
 

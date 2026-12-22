@@ -1314,6 +1314,7 @@ pub(super) async fn enqueue_pass_notices(
 					.extend(notices.into_iter().map(|n| PendingItemNotice {
 						recipient: n.recipient,
 						messages: n.messages,
+						pieces: n.pieces,
 					}));
 				push_progress_event(
 					prog,
@@ -2052,6 +2053,7 @@ async fn dispatch_queue_batch_at(
 						prog.pending_notices.push(PendingItemNotice {
 							recipient: notice.recipient,
 							messages: notice.messages,
+							pieces: notice.pieces,
 						});
 					}
 					readings::stage(prog);
@@ -2356,7 +2358,7 @@ async fn deliver_pending_item_work_inner(
 			}
 			let parts = state.runtime.queues[queue_name].executions[item_id]
 				.work
-				.split_by_request(&recipient, notice.messages);
+				.split_by_request(&recipient, notice.messages, &notice.pieces);
 			for part in parts {
 				if started.contains(&recipient) && (part.request.is_some() || part.author.is_some())
 				{
@@ -2469,6 +2471,7 @@ async fn deliver_pending_item_work_inner(
 				&state.runtime.queues[queue_name].executions[item_id].work,
 				&recipient,
 				notice.messages.clone(),
+				&notice.pieces,
 			)
 		} else {
 			(notice.messages.join("\n\n"), Vec::new())
@@ -2742,11 +2745,17 @@ fn seat_start(
 	work: &aidash_domain::topology::team::Work,
 	seat: &str,
 	messages: Vec<String>,
+	pieces: &[u64],
 ) -> (String, Vec<StartingInput>) {
-	let mut incoming: Vec<String> = messages
-		.into_iter()
-		.filter(|message| !work.given(seat).any(|given| given.text == message))
-		.collect();
+	let mut incoming = messages;
+	for given in work
+		.given(seat)
+		.filter(|given| pieces.contains(&given.piece))
+	{
+		if let Some(index) = incoming.iter().position(|text| text == given.text) {
+			incoming.remove(index);
+		}
+	}
 	let mut inputs = Vec::new();
 	for given in work.given(seat) {
 		if given.request.is_none() && given.author.is_none() {
@@ -2862,6 +2871,7 @@ pub(crate) async fn retry_participant_in_item(
 					queue_name,
 					item_id
 				)],
+				pieces: Vec::new(),
 			});
 		});
 		(old_task, prev_attempts, reason)
@@ -4486,8 +4496,10 @@ async fn participate_in_item_inner(
 				audience,
 			)
 			.await?;
-			for (idx, notice) in notices.into_iter().enumerate() {
+			for (idx, mut notice) in notices.into_iter().enumerate() {
 				if notice.recipient.as_deref() == Some(to) && !target_in_same_item {
+					// They name work of the item and not of the team that delivers it.
+					notice.pieces.clear();
 					if let Some(Participant::Node { node, agent, .. }) =
 						pinned_doc.participants.iter().find(|p| p.id() == to)
 					{
@@ -4559,6 +4571,7 @@ async fn participate_in_item_inner(
 						prog.pending_notices.push(PendingItemNotice {
 							recipient: notice.recipient,
 							messages: notice.messages,
+							pieces: notice.pieces,
 						});
 					});
 				}
@@ -4718,6 +4731,7 @@ async fn participate_in_item_inner(
 								prog.pending_notices.push(PendingItemNotice {
 									recipient: notice.recipient.clone(),
 									messages: notice.messages.clone(),
+									pieces: notice.pieces.clone(),
 								});
 							}
 						}
@@ -4947,6 +4961,7 @@ async fn participate_in_item_inner(
 								prog.pending_notices.push(PendingItemNotice {
 									recipient: notice.recipient.clone(),
 									messages: notice.messages.clone(),
+									pieces: notice.pieces.clone(),
 								});
 							}
 						}
@@ -5160,6 +5175,7 @@ async fn participate_in_item_inner(
 									messages: vec![format!(
 										"Board note from {who} on {written}: {text}"
 									)],
+									pieces: Vec::new(),
 								});
 							}
 						}
@@ -5227,6 +5243,7 @@ pub(super) async fn answer_external_item_request(
 					prog.pending_notices.push(PendingItemNotice {
 						recipient: notice.recipient,
 						messages: notice.messages,
+						pieces: notice.pieces,
 					});
 				}
 			}
@@ -5316,6 +5333,7 @@ pub(crate) async fn answer_external_node_ask_in_item(
 				prog.pending_notices.push(PendingItemNotice {
 					recipient: notice.recipient,
 					messages: notice.messages,
+					pieces: notice.pieces,
 				});
 			}
 		}
@@ -6822,6 +6840,7 @@ async fn settle_in_tx_inner(
 													prog.pending_notices.push(PendingItemNotice {
 														recipient: notice.recipient,
 														messages: notice.messages,
+														pieces: notice.pieces,
 													});
 												}
 											}
@@ -6967,6 +6986,7 @@ async fn settle_in_tx_inner(
 															PendingItemNotice {
 																recipient: notice.recipient,
 																messages: notice.messages,
+																pieces: notice.pieces,
 															},
 														);
 													}
@@ -7659,6 +7679,7 @@ async fn settle_in_tx_inner(
 			.map(|entry| Notice {
 				recipient: Some(entry.clone()),
 				messages: vec![cross.summary.clone()],
+				pieces: Vec::new(),
 			})
 			.collect();
 		let _ = enqueue_pass_notices(
@@ -9210,7 +9231,12 @@ mod tests {
 		let author = Uuid::from_u128(7);
 		work.record_author(1, author);
 		// The Task never shows the Ask, because every turn reads the Task.
-		let (incoming, asks) = seat_start(&work, "worker", notices[0].messages.clone());
+		let (incoming, asks) = seat_start(
+			&work,
+			"worker",
+			notices[0].messages.clone(),
+			&notices[0].pieces,
+		);
 		assert!(!incoming.contains("q1"));
 		assert_eq!(
 			asks,
@@ -9223,21 +9249,25 @@ mod tests {
 		// A replacement Run is asked again although its notice is only the retry text.
 		let retry = "Retry attempt 2".to_owned();
 		assert_eq!(
-			seat_start(&work, "worker", vec![retry.clone()]),
+			seat_start(&work, "worker", vec![retry.clone()], &[]),
 			(retry, asks)
 		);
 		// Two Runs that passed the same text on are both named, also without an Ask.
 		let mut passed = aidash_domain::topology::team::Work::default();
 		let authors = [Uuid::from_u128(8), Uuid::from_u128(9)];
-		let mut messages = Vec::new();
+		let (mut messages, mut pieces) = (Vec::new(), Vec::new());
 		for author in authors {
 			passed.handoff(&doc, "start").unwrap();
 			let pass = passed.pass(&doc, "lead", "same", None, 1).unwrap();
 			passed.record_author(pass.added, author);
-			messages.clone_from(&pass.notices[0].messages);
+			messages.extend(pass.notices[0].messages.clone());
+			pieces.extend(pass.notices[0].pieces.clone());
 		}
-		let (incoming, inputs) = seat_start(&passed, "worker", messages);
+		let (incoming, inputs) = seat_start(&passed, "worker", messages, &pieces);
 		assert!(!incoming.contains("same"));
+		// A note with that text is no work of the seat, so it stays the host's.
+		let (noted, again) = seat_start(&passed, "worker", vec!["same".into()], &[]);
+		assert_eq!((noted.as_str(), &again), ("same", &inputs));
 		assert_eq!(
 			inputs,
 			authors.map(|author| StartingInput {
@@ -9311,6 +9341,7 @@ mod tests {
 		exec.deferred_notices.push(PendingItemNotice {
 			recipient: Some("reviewer".into()),
 			messages: vec!["late".into()],
+			pieces: Vec::new(),
 		});
 		exec.participant_outputs
 			.insert("reader".into(), "partial".into());
@@ -10136,7 +10167,8 @@ mod tests {
 					result.notices,
 					[Notice {
 						recipient: None,
-						messages: vec![manifest]
+						messages: vec![manifest],
+						pieces: Vec::new(),
 					}]
 				);
 				assert!(result.destinations.is_empty());
@@ -10889,6 +10921,7 @@ mod tests {
 		exec.pending_notices.push(PendingItemNotice {
 			recipient: Some("reader".into()),
 			messages: vec!["Revise".into()],
+			pieces: Vec::new(),
 		});
 		cached.executions.insert("p1".into(), exec);
 

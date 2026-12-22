@@ -416,6 +416,7 @@ fn running_item_waits_only_when_no_participant_can_advance() {
 	exec.deferred_notices.push(PendingItemNotice {
 		recipient: None,
 		messages: vec!["reply".into()],
+		pieces: Vec::new(),
 	});
 	assert_eq!(
 		observe(&exec),
@@ -467,6 +468,7 @@ fn conductor_transition_work_keeps_a_waiting_item_runnable() {
 	exec.pending_notices.push(PendingItemNotice {
 		recipient: Some("a".into()),
 		messages: vec!["reply".into()],
+		pieces: Vec::new(),
 	});
 	assert!(exec.transition_due());
 	assert_eq!(activity(&q, &item, Some(&exec)), Runnable);
