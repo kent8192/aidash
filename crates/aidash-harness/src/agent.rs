@@ -3791,8 +3791,12 @@ connection: None,
 						// A Conductor woken while its hand-over or its team is out answers
 						// the person and sleeps again: the handed-over Tasks are no children
 						// of its Task, so without this the reply would be judged as the
-						// final answer (#1271 decision 16, #1384).
-						if run.agent_id == aidash_domain::tool::conductor::ID && (run.recovery.handoff_task.is_some() || run.recovery.team_wait) {
+						// final answer (#1271 decision 16, #1384). A declared failure
+						// is that final answer: it ends the Card and its open
+						// Conductor Requests instead of asking for another wait
+						// (ADR 0240 §6).
+						let could_not = run.context.task_outcome.as_ref().is_some_and(|value| value.outcome == aidash_domain::goal::TaskOutcome::CouldNot);
+						if !could_not && run.agent_id == aidash_domain::tool::conductor::ID && (run.recovery.handoff_task.is_some() || run.recovery.team_wait) {
 							record_model_turn(run, &result.text, &[])?;
 							if !result.text.is_empty() {
 								self.publish_model_text(home.as_ref(), guard, run, token, &result.text).await?;
@@ -3898,7 +3902,6 @@ connection: None,
 						let task = home.task().await?;
 						let judged_goal = task.goal;
 						let declaration = run.context.task_outcome.clone();
-						let could_not = declaration.as_ref().is_some_and(|value| value.outcome == aidash_domain::goal::TaskOutcome::CouldNot);
 						// A Conductor whose Task Plan still has work running waits for its team
 						// instead of being judged (#1418 decisions 2 and 8).
 						if !could_not && let Some(activity) = store.task_plan_activity(run).await? {

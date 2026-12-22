@@ -385,6 +385,55 @@ async fn only_a_normal_completion_waits_for_open_conductor_requests(#[case] coul
 	}
 }
 
+/// A Conductor Request woke the Conductor while its team or its hand-over is
+/// still out, and the Conductor declared a failure. The failure ends the Card; it
+/// is not turned into one more wait, which the open request would refuse
+/// (ADR 0240 §6).
+#[rstest]
+#[case::team(true)]
+#[case::hand_over(false)]
+#[tokio::test]
+async fn a_declared_failure_ends_a_conductor_that_a_request_woke_from_its_wait(#[case] team: bool) {
+	use aidash_domain::conductor_wait::{AbandoningWait, ConductorWaitIntent};
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	let out = Uuid::new_v4();
+	if team {
+		fixture.run.recovery.team_wait = true;
+		fixture.run.recovery.team_tasks = vec![out];
+	} else {
+		fixture.run.recovery.handoff_task = Some(out);
+	}
+	// Any wait asked for now would be refused, as with an open request.
+	fixture
+		.backend
+		.0
+		.wait_denials
+		.lock()
+		.unwrap()
+		.push_back(card_denial(
+			1,
+			ConductorWaitIntent::Abandon {
+				wait: AbandoningWait::TaskWait,
+				awaits: vec![],
+			},
+		));
+	fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+		outcome: TaskOutcome::CouldNot,
+		reason: Some("The requested file is missing.".into()),
+	});
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	assert_eq!(fixture.backend.task_value().status, TaskStatus::Failed);
+	assert_eq!(
+		fixture.backend.0.wait_denials.lock().unwrap().len(),
+		1,
+		"no wait was asked for"
+	);
+}
+
 fn failed_publish() -> aidash_domain::goal::evidence::PublishAttempt {
 	use aidash_domain::goal::evidence::{PublishAttempt, PublishFailure};
 	PublishAttempt {
