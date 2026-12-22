@@ -3548,7 +3548,6 @@ mod tests {
 		});
 
 		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
-		let baseline = in_flight_count();
 		let child_pool = proxied_pool.clone();
 		let child_scope = scope.clone();
 		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
@@ -3576,7 +3575,7 @@ mod tests {
 			.await
 			.expect("child BEGIN must time out at the 150ms deadline");
 		assert!(outcome.is_err(), "timed-out BEGIN must return an error");
-		assert_eq!(in_flight_count(), baseline + 1);
+		assert!(has_identity_entry(&warm_identity));
 		assert_eq!(supervisor.active_count(), 1);
 
 		let mut drain = Box::pin(supervisor.abort_and_drain());
@@ -3593,7 +3592,7 @@ mod tests {
 			.expect("drain must complete once after_release rolls back and resets");
 		assert_eq!(supervisor.next_generation(drained).unwrap().generation(), 2);
 		assert_eq!(supervisor.active_count(), 0);
-		assert_eq!(in_flight_count(), baseline);
+		assert!(!has_identity_entry(&warm_identity));
 		assert_eq!(
 			hook.calls.load(Ordering::SeqCst),
 			calls_before + 1,
@@ -3649,7 +3648,6 @@ mod tests {
 		let mut warm = pool.begin(&scope).await.unwrap();
 		let identity = read_tx_identity(&mut warm).await;
 		warm.rollback().await.unwrap();
-		let baseline = in_flight_count();
 
 		let entered = Arc::new(tokio::sync::Notify::new());
 		let proceed = Arc::new(tokio::sync::Notify::new());
@@ -3669,9 +3667,10 @@ mod tests {
 		let pause = proxy.pause().await;
 		proceed.notify_one();
 		assert!(owner.await.unwrap().is_err(), "BEGIN was not answered");
-		assert_eq!(
-			in_flight_count(),
-			baseline + 1,
+		// Tests outside this module register disposals in the same map, so only
+		// this backend's own entry says anything.
+		assert!(
+			has_identity_entry(&identity),
 			"the ended owner must leave the rollback obligation behind"
 		);
 
@@ -3681,7 +3680,7 @@ mod tests {
 		let direct = crate::database::workload::options(&db.url).unwrap();
 		tokio::time::timeout(Duration::from_secs(5), async {
 			while backend_state(&direct, &identity).await.as_deref() != Some("idle")
-				|| in_flight_count() > baseline
+				|| has_identity_entry(&identity)
 			{
 				tokio::time::sleep(Duration::from_millis(15)).await;
 			}
@@ -3691,6 +3690,6 @@ mod tests {
 		let mut reused = pool.begin(&scope).await.unwrap();
 		assert_eq!(read_tx_identity(&mut reused).await.key, identity.key);
 		reused.rollback().await.unwrap();
-		assert_eq!(in_flight_count(), baseline);
+		assert!(!has_identity_entry(&identity));
 	}
 }

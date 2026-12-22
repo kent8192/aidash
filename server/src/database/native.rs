@@ -791,7 +791,8 @@ pub(super) fn is_unconfirmed_disposal_framework(
 					| super::limits::CONNECTIONS_EXHAUSTED_CODE
 					| super::limits::NOT_OPENED_CODE
 			)
-		) {
+		) || super::limits::never_opened(db)
+		{
 			return false;
 		}
 		matches!(

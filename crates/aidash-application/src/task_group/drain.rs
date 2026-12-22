@@ -243,7 +243,8 @@ pub(super) async fn with_active_context<F: std::future::Future>(
 
 /// Run `work` on the current task with `supervisor` as the owner its isolated
 /// children register with. For work that must stay on its caller's task: the
-/// caller drains `supervisor` once `work` ended, so no child outlives it.
+/// caller drains `supervisor` once `work` ended, so no child outlives it, not
+/// even one that `work` registered with a supervisor of its own.
 pub async fn under_drain_supervisor<F: std::future::Future>(
 	supervisor: DrainSupervisor,
 	work: F,

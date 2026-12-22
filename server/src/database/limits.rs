@@ -473,25 +473,38 @@ fn map_sqlx_error(error: sqlx::Error) -> reinhardt::core::exception::Error {
 /// No connection was handed out, so no transaction can be open.
 pub(crate) const NOT_OPENED_CODE: &str = "database_connection_not_opened";
 
-/// Name an acquisition failure. One without a code of its own is marked as
-/// "nothing was opened": it has a connection or timeout kind, which otherwise
-/// means that a disposal is unconfirmed.
+/// Marks an error as raised before `BEGIN` was sent, whatever SQLSTATE it
+/// carries. A connection or timeout kind otherwise means that a disposal is
+/// unconfirmed.
+#[derive(Debug, thiserror::Error)]
+#[error("no transaction was opened")]
+struct NeverOpened(#[source] reinhardt::core::exception::Error);
+
+/// Whether `error` was raised before `BEGIN` was sent.
+pub(super) fn never_opened(error: &DatabaseError) -> bool {
+	std::error::Error::source(error).is_some_and(|source| source.is::<NeverOpened>())
+}
+
+/// Name an acquisition failure and mark that nothing was opened. A SQLSTATE,
+/// such as 57P03 while PostgreSQL starts, stays the error's code.
 fn not_opened(
 	name: Option<&str>,
 	size: usize,
 	error: reinhardt::core::exception::Error,
 ) -> reinhardt::core::exception::Error {
 	let error = named_acquire_error(name, size, error);
-	let Some((kind, message)) = error
-		.database_error()
-		.filter(|error| error.code().is_none())
-		.map(|error| (error.kind(), error.message().to_owned()))
-	else {
+	let Some((kind, message, code)) = error.database_error().map(|error| {
+		(
+			error.kind(),
+			error.message().to_owned(),
+			error.code().unwrap_or(NOT_OPENED_CODE).to_owned(),
+		)
+	}) else {
 		return error;
 	};
 	DatabaseError::new(kind, message)
-		.with_code(NOT_OPENED_CODE)
-		.with_source(error)
+		.with_code(code)
+		.with_source(NeverOpened(error))
 		.into()
 }
 
@@ -736,12 +749,17 @@ impl Bounded {
 		Ok(owner)
 	}
 
-	fn stream<'a>(&'a self, stream: RowStream<'a>) -> RowStream<'a> {
-		debug_assert!(
-			!super::visibility::checks(),
-			"an autocommit row stream cannot be checked against a Visibility Epoch; open a transaction"
-		);
-		Box::pin(
+	/// An autocommit stream has no transaction to compare the Visibility Epoch
+	/// in, so a caller that is checked is refused instead of reading unchecked.
+	fn stream<'a>(&'a self, stream: RowStream<'a>) -> DriverResult<RowStream<'a>> {
+		if super::visibility::checks() {
+			return Err(DatabaseError::new(
+				DatabaseErrorKind::Unsupported,
+				"an autocommit row stream cannot be checked against a Visibility Epoch; open a transaction",
+			)
+			.into());
+		}
+		Ok(Box::pin(
 			futures_util::stream::once(async move {
 				let permit = self.admit().await?;
 				Ok::<_, reinhardt::core::exception::Error>(
@@ -753,7 +771,7 @@ impl Bounded {
 				)
 			})
 			.try_flatten(),
-		)
+		))
 	}
 }
 
@@ -770,7 +788,7 @@ impl DatabaseBackend for Bounded {
 		let stream = self
 			.inner
 			.fetch_stream_generated(built, chunk_size, context)?;
-		Ok(self.stream(stream))
+		self.stream(stream)
 	}
 	fn database_type(&self) -> DatabaseType {
 		self.inner.database_type()
@@ -877,7 +895,7 @@ impl DatabaseBackend for Bounded {
 		chunk_size: usize,
 	) -> DriverResult<RowStream<'a>> {
 		let stream = self.inner.fetch_stream(sql, params, chunk_size)?;
-		Ok(self.stream(stream))
+		self.stream(stream)
 	}
 	fn fetch_stream_with_context<'a>(
 		&'a self,
@@ -889,7 +907,7 @@ impl DatabaseBackend for Bounded {
 		let stream = self
 			.inner
 			.fetch_stream_with_context(sql, params, chunk_size, context)?;
-		Ok(self.stream(stream))
+		self.stream(stream)
 	}
 	async fn fetch_optional(
 		&self,

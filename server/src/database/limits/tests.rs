@@ -103,6 +103,63 @@ fn a_failed_acquisition_opened_nothing(#[case] cause: sqlx::Error, #[case] code:
 	assert!(crate::Error::from(error).is_transient_database());
 }
 
+/// A server that refuses the connection with a SQLSTATE, as while it starts,
+/// opened nothing either. The SQLSTATE stays readable.
+#[rstest]
+#[case::starting("57P03")]
+#[case::shutting_down("57P01")]
+#[case::connection_exception("08006")]
+fn a_refused_connection_keeps_its_sqlstate_and_opened_nothing(#[case] code: &str) {
+	let refused: reinhardt::core::exception::Error = DatabaseError::new(
+		DatabaseErrorKind::Connection,
+		"the database is not available",
+	)
+	.with_code(code)
+	.into();
+	assert!(
+		crate::database::native::is_unconfirmed_disposal_framework(&refused),
+		"the same answer to a statement proves nothing about its transaction"
+	);
+
+	let error = not_opened(Some("work"), 1, refused);
+
+	assert_eq!(error.database_error().unwrap().code(), Some(code));
+	assert!(!crate::database::native::is_unconfirmed_disposal_framework(
+		&error
+	));
+	let error = crate::Error::from(error);
+	assert!(error.is_transient_database());
+	assert!(error.is_database_unreachable());
+}
+
+/// A child that inherited an expected Visibility Epoch cannot read rows that
+/// were never compared with it, in any build. Nothing is sent to the database.
+#[tokio::test]
+async fn a_checked_child_cannot_open_an_autocommit_stream() {
+	use aidash_application::task_group::visibility::{
+		ExpectedVisibilityEpoch, scope_expected_epoch,
+	};
+	let backend = pool_backend_with_deadline(
+		sqlx::postgres::PgPoolOptions::new()
+			.connect_lazy("postgres://unused@127.0.0.1:1/unused")
+			.unwrap(),
+		None,
+		None,
+		crate::apps::execution::models::event_records::publication::Mode::Commit,
+		None,
+	);
+	let open = || {
+		DatabaseBackend::fetch_stream(backend.as_ref(), "SELECT 1".into(), vec![], 1).map(|_| ())
+	};
+	let (outcome, _) = scope_expected_epoch(ExpectedVisibilityEpoch(7), async { open() }).await;
+	let refused = outcome.expect_err("a checked child opens a transaction instead");
+	assert_eq!(
+		refused.database_error().unwrap().kind(),
+		DatabaseErrorKind::Unsupported
+	);
+	open().expect("an unchecked caller may stream");
+}
+
 struct HangingTx;
 
 #[async_trait]

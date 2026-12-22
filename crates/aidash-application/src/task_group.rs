@@ -269,33 +269,52 @@ struct LeaseGuardFuture<F> {
 	_parent_hold: Option<drain::DisposalHold>,
 }
 
+/// The hold a supervised child runs under, and the enclosing owner's hold it
+/// keeps until its future dropped.
+///
+/// A child under another supervisor than its caller's keeps the caller's owner
+/// waiting too. Work under [`under_drain_supervisor`] has an owner but no lease
+/// of its own: its own transactions may live in state that outlives it, so a
+/// drain must not wait for them. Such a child takes a lease from that owner.
 fn child_holds(
 	lease: Option<&drain::ChildLease>,
 	child_sup: Option<&DrainSupervisor>,
-) -> (Option<drain::DisposalHold>, Option<drain::DisposalHold>) {
+) -> Result<(Option<drain::DisposalHold>, Option<drain::DisposalHold>), DrainError> {
 	let Some(lease) = lease else {
-		return (None, None);
+		return Ok((None, None));
 	};
 	let Some(child_sup) = child_sup else {
-		return (Some(lease.hold()), None);
+		return Ok((Some(lease.hold()), None));
 	};
-	match (
-		drain::current_drain_supervisor(),
-		drain::current_disposal_hold(),
-	) {
-		(Some(parent_sup), Some(parent_hold)) if !parent_sup.same_instance(child_sup) => (
-			Some(lease.hold_with_parent(parent_hold.clone())),
-			Some(parent_hold),
-		),
-		(_, Some(parent_hold)) => match parent_hold.inherited_parent() {
-			Some(grandparent) => (
-				Some(lease.hold_with_parent(grandparent.clone())),
-				Some(grandparent),
+	Ok(
+		match (
+			drain::current_drain_supervisor(),
+			drain::current_disposal_hold(),
+		) {
+			(Some(parent_sup), Some(parent_hold)) if !parent_sup.same_instance(child_sup) => (
+				Some(lease.hold_with_parent(parent_hold.clone())),
+				Some(parent_hold),
 			),
-			None => (Some(lease.hold()), None),
+			(Some(owner), None) if !owner.same_instance(child_sup) => {
+				// Nothing to abort through this lease: the child's own handle or
+				// supervisor cancels it, and the owner only waits.
+				let (_, owned, _, _) = owner.register(CancelPolicy::AwaitCleanup)?;
+				let owner_hold = owned.hold();
+				(
+					Some(lease.hold_with_parent(owner_hold.clone())),
+					Some(owner_hold),
+				)
+			}
+			(_, Some(parent_hold)) => match parent_hold.inherited_parent() {
+				Some(grandparent) => (
+					Some(lease.hold_with_parent(grandparent.clone())),
+					Some(grandparent),
+				),
+				None => (Some(lease.hold()), None),
+			},
+			_ => (Some(lease.hold()), None),
 		},
-		_ => (Some(lease.hold()), None),
-	}
+	)
 }
 
 impl<F: Future> Future for LeaseGuardFuture<F> {
@@ -355,7 +374,7 @@ where
 	let cancel_signal = registered.cancel_signal;
 	let supervisor = registered.supervisor.clone();
 	let active_supervisor = supervisor.as_ref().map(|(sup, _)| sup.clone());
-	let (hold, parent_hold) = child_holds(registered.lease.as_ref(), active_supervisor.as_ref());
+	let (hold, parent_hold) = child_holds(registered.lease.as_ref(), active_supervisor.as_ref())?;
 	let future = LeaseGuardFuture {
 		future: Box::pin(
 			drain::with_active_context(
@@ -576,7 +595,7 @@ impl<T: 'static> TaskGroup<T> {
 		let supervisor = registered.supervisor.clone();
 		let active_supervisor = supervisor.as_ref().map(|(sup, _)| sup.clone());
 		let (hold, parent_hold) =
-			child_holds(registered.lease.as_ref(), active_supervisor.as_ref());
+			child_holds(registered.lease.as_ref(), active_supervisor.as_ref())?;
 		let future = LeaseGuardFuture {
 			future: Box::pin(
 				drain::with_active_context(active_supervisor, hold, async move {
