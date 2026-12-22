@@ -244,27 +244,39 @@ pub struct PlanFailure {
 	public: aidash_domain::settlement::PublicFailure,
 	#[serde(skip)]
 	cause: aidash_domain::settlement::FailureDisclosure,
+	#[serde(skip)]
+	retry_class: aidash_domain::settlement::RetryClass,
 }
 
 impl PlanFailure {
 	pub const LIST_LIMIT: usize = 20;
 
+	/// `retry_class` is the one of the whole settlement: a call that nobody
+	/// recorded keeps a failure with a person that its cause alone would retry.
 	pub fn new(
 		task_id: Uuid,
 		thread_id: Uuid,
 		failure: &aidash_domain::settlement::BoundaryFailure,
+		retry_class: aidash_domain::settlement::RetryClass,
 	) -> Self {
 		Self {
 			task_id,
 			thread_id,
 			public: failure.disclose_external_or_model(),
 			cause: failure.disclose_same_node_authorized(Some(thread_id), None, false),
+			retry_class,
 		}
 	}
 
-	/// Origin, code and retry class, for this Node only.
+	/// Origin and code, for this Node only.
 	pub fn cause(&self) -> &aidash_domain::settlement::FailureDisclosure {
 		&self.cause
+	}
+
+	/// Who may retry the Task, as Reports and a Goal resume judge it. For this
+	/// Node only.
+	pub fn retry_class(&self) -> aidash_domain::settlement::RetryClass {
+		self.retry_class
 	}
 }
 
@@ -662,8 +674,9 @@ pub trait ExecutionHome: Send + Sync {
 	}
 	async fn task(&self) -> Result<Task>;
 	/// The Conductor's Task Plan with what has settled in it, both from one state
-	/// of the plan and with the authority of its Run. `None` without a Task
-	/// Plan, or when the read took too long.
+	/// of the plan and with the authority of its Run. Work it handed out without
+	/// a Task Plan comes with an empty plan. `None` when it handed out nothing,
+	/// or when the read took too long.
 	async fn plan_wake(&self) -> Result<Option<PlanActivity>> {
 		Ok(None)
 	}

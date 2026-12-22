@@ -5228,8 +5228,8 @@ impl<'a> Executor<'a> {
 								thread = %failure.thread_id,
 								public_code = cause.public_code(),
 								failure = ?cause.same_node_failure(),
-								retry_class = ?cause.retry_class(),
-								"a Task of the Conductor's plan failed"
+								retry_class = ?failure.retry_class(),
+								"a Task of the Conductor's work failed"
 							);
 						}
 						if let ResumeState::ToolCall(state) = &mut resume {

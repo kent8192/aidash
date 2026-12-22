@@ -175,10 +175,27 @@ pub(crate) async fn produced_counts_in(
 pub(crate) async fn owning_root_task_id_of_thread_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	mut thread_id: Uuid,
+	thread_id: Uuid,
 ) -> Result<Option<Uuid>> {
-	let mut seen = BTreeSet::new();
-	while seen.insert(thread_id) {
+	let Some(card) = thread_and_parents_in(&mut *tx, tenant, thread_id)
+		.await?
+		.pop()
+	else {
+		return Ok(None);
+	};
+	root_task_id_of_thread_in(tx, tenant, card).await
+}
+
+/// `thread_id` and the Threads it is nested in, its Card last. Empty when the
+/// Tenant has no such Thread. A team's journal is on the parent of the Thread
+/// its members work in.
+async fn thread_and_parents_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	mut thread_id: Uuid,
+) -> Result<Vec<Uuid>> {
+	let mut threads = Vec::new();
+	while !threads.contains(&thread_id) {
 		let parent: Option<Option<Uuid>> = native::query_scalar(
 			&Query::select()
 				.column(Alias::new("card_thread_id"))
@@ -189,13 +206,16 @@ pub(crate) async fn owning_root_task_id_of_thread_in(
 		)
 		.scalar_optional(&mut *tx)
 		.await?;
+		let Some(parent) = parent else {
+			return Ok(Vec::new());
+		};
+		threads.push(thread_id);
 		match parent {
-			Some(Some(card)) => thread_id = card,
-			Some(None) => break,
-			None => return Ok(None),
+			Some(parent) => thread_id = parent,
+			None => break,
 		}
 	}
-	root_task_id_of_thread_in(tx, tenant, thread_id).await
+	Ok(threads)
 }
 
 /// One row of the append-only lineage log. `source` and `deliverable` name the
@@ -807,7 +827,9 @@ pub async fn verify_unblocked_dispatch_in(
 }
 
 /// The names under which `task` is a consumer: the Task itself, then the Work
-/// Queue item it works for, then the Task Plan entry whose Subnode it works in.
+/// Queue item it works for, then the Task Plan entry whose team it works in. An
+/// item is named by the Thread its team's journal is on, not by the nested one
+/// its Item Task is in.
 pub(crate) async fn consumer_keys_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -826,20 +848,22 @@ pub(crate) async fn consumer_keys_in(
 	)
 	.fetch_one(&mut *tx)
 	.await?;
-	let mut team = task.thread_id;
-	if let Some(item_task) = row.try_get::<Option<Uuid>>("work_queue_item_task_id")? {
-		if let Some(thread) = thread_of_task_in(&mut *tx, tenant, item_task).await? {
-			team = thread;
-		}
-		if let Some((queue, item)) = work_queues::item_of_task_in(&mut *tx, item_task).await? {
-			keys.push(work_queue_consumer_key(team, &queue, &item));
-		}
+	let mut threads = thread_and_parents_in(&mut *tx, tenant, task.thread_id).await?;
+	if let Some(item_task) = row.try_get::<Option<Uuid>>("work_queue_item_task_id")?
+		&& let Some(found) = work_queues::item_of_task_in(&mut *tx, item_task).await?
+	{
+		keys.push(work_queue_consumer_key(
+			found.team,
+			&found.queue,
+			&found.item,
+		));
+		threads.push(found.team);
 	}
-	keys.extend(plan_entries_in(tx, tenant, root, &[task.thread_id, team]).await?);
+	keys.extend(plan_entries_in(tx, tenant, root, &threads).await?);
 	Ok(keys)
 }
 
-/// The Task Plan entries whose teams work in `threads`.
+/// The Task Plan entries whose teams have their journal on one of `threads`.
 async fn plan_entries_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

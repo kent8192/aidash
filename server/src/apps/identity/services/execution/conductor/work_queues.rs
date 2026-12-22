@@ -1130,12 +1130,21 @@ pub(crate) fn item_task_location(
 	})
 }
 
+/// What an Item Task was dispatched for.
+pub(crate) struct ItemOfTask {
+	/// The Thread the team's journal is on, which names the item on record. The
+	/// Item Task itself is in a Thread nested in it.
+	pub(crate) team: Uuid,
+	pub(crate) queue: String,
+	pub(crate) item: String,
+}
+
 /// The queue and item an Item Task was dispatched for, read from its Card's
 /// journal. It stays known after the item settled or moved to another Task.
 pub(crate) async fn item_of_task_in(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	task: Uuid,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<ItemOfTask>> {
 	let card: Option<Uuid> = crate::database::native::query_scalar(
 		&Query::select()
 			.expr(reinhardt::query::Func::coalesce(vec![
@@ -1160,7 +1169,11 @@ pub(crate) async fn item_of_task_in(
 		saved
 			.state
 			.item_of_task(task)
-			.map(|(queue, item)| (queue.to_owned(), item.to_owned()))
+			.map(|(queue, item)| ItemOfTask {
+				team: card,
+				queue: queue.to_owned(),
+				item: item.to_owned(),
+			})
 	}))
 }
 

@@ -145,7 +145,7 @@ Rather than adding weak post-commit proof tokens that create circular dependenci
    - The Kanban decides which Cards a report covers and where each stands: Cards that ended more than 30 days ago are counted apart as `history`, and `stopped` lists exactly the Cards of the Stuck column. A Task or Work Queue item that failed on any Card is in `failed`.
    - A Work Queue item counts once, by the queue's own state, including one that ended before it started. Its queue shows whole or not at all, by the rule `task_plan_read` uses for a team.
    - What an end says (public code, retry class, judgment) needs the Run that settled to be readable. Otherwise the Task's own status is all the report gives. The retry class is the one that holds now, with the acknowledgements given so far.
-   - `task_plan_read` and a Conductor's wake carry the same `settlement_rollup` and `deliverables`. An earlier plan revision has neither, because what had settled then is not kept.
+   - `task_plan_read` and a Conductor's wake carry the same `settlement_rollup` and `deliverables`. An earlier plan revision has neither, because what had settled then is not kept. A Conductor that handed out work without a Task Plan gets both in its wake too, beside an empty plan, so it hears why such a Task failed.
    - Taint is read from the lineage of the Thread's first Root, whichever Root is current.
    - Apps read the report through `workReport` of the App API (ADR 0248).
 

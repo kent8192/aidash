@@ -9,7 +9,7 @@ mod cache_tests;
 mod migration;
 
 use super::*;
-use crate::apps::workspaces::models::Publisher;
+use crate::apps::workspaces::{models::Publisher, repositories::card_work::Silence};
 use crate::authorization::access::{RowVisibility, read_lookups::PlanSources};
 use aidash_application::ports::execution::{
 	PlanActivity, PlanFailure, PlanSettlement, PlanTaskActivity, QueueProgress,
@@ -511,14 +511,19 @@ fn activity_of(state: &State, teams: &Teams) -> Result<Option<PlanActivity>> {
 	if state.plan.entries.is_empty() {
 		return Ok(None);
 	}
+	plan_activity(state, teams).map(Some)
+}
+
+/// What the entries of the Task Plan are doing; nothing where it has none.
+fn plan_activity(state: &State, teams: &Teams) -> Result<PlanActivity> {
 	let now = chrono::Utc::now();
-	Ok(Some(PlanActivity {
+	Ok(PlanActivity {
 		now,
 		wait_tasks: active_team_tasks(state, teams).into_iter().collect(),
 		not_started: not_started(state),
 		tasks: task_activities(teams, state, now)?,
 		settlement: None,
-	}))
+	})
 }
 
 async fn has_pending_observation(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
@@ -937,8 +942,9 @@ impl Drop for PlanRead<'_> {
 	}
 }
 
-/// Let a read under the Conductor's lease reach the Threads of the plan's teams.
-async fn admit_subnode_threads(access: &mut Access, state: &State) -> Result<()> {
+/// Let a read under the Conductor's lease reach the Threads of its teams: those
+/// of the plan, and the one the Card at `card` runs without a plan.
+async fn admit_subnode_threads(access: &mut Access, card: Uuid, state: &State) -> Result<()> {
 	if !access.inherited_lease {
 		return Ok(());
 	}
@@ -946,22 +952,18 @@ async fn admit_subnode_threads(access: &mut Access, state: &State) -> Result<()>
 	for subnode in state.subnodes.values() {
 		threads.extend(super::teams::delivery_proof_threads(access, *subnode).await?);
 	}
-	if !state.subnodes.is_empty() {
-		let card_threads: Vec<Uuid> = state.subnodes.values().copied().collect();
-		let children: Vec<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("threads"))
-				.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
-				.and_where(
-					Expr::col("card_thread_id").is_in(card_threads.into_iter().map(Expr::value)),
-				)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_all(&mut **access.tx)
-		.await?;
-		threads.extend(children);
-	}
+	let journals = state.subnodes.values().copied().chain([card]);
+	let children: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
+			.and_where(Expr::col("card_thread_id").is_in(journals.map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **access.tx)
+	.await?;
+	threads.extend(children);
 	threads.sort_unstable();
 	threads.dedup();
 	access.context["subnode_read_threads"] = json!(threads);
@@ -988,7 +990,7 @@ pub(crate) async fn view_for_conductor_with_timeout(
 				&access.journal_cache,
 			)
 			.await?;
-			admit_subnode_threads(access, &state).await?;
+			admit_subnode_threads(access, thread, &state).await?;
 			Box::pin(view_state(access, thread, state, teams)).await
 		})
 		.await?;
@@ -999,6 +1001,14 @@ pub(crate) async fn view_for_conductor_with_timeout(
 		});
 	}
 	Ok(snapshot)
+}
+
+/// Keep the first Node that hid a row. The Conductor gets it as the error of the
+/// whole read, everybody else only as a warning without its name (ADR 0133).
+fn note_silence(silent_node: &mut Option<String>, silence: &Silence) {
+	if let Some(node) = silence.by_node().into_keys().next() {
+		silent_node.get_or_insert(node);
+	}
 }
 
 async fn view_state(
@@ -1194,7 +1204,7 @@ async fn view_state(
 					|| visible_entries.contains(dispute.reported_by_task.as_str())
 			});
 		}
-		let mut silence = crate::apps::workspaces::repositories::card_work::Silence::default();
+		let mut silence = Silence::default();
 		let confirmed_taints =
 			super::taint::taint_views(access, &graph, &confirmed_taints, owner, &mut silence)
 				.await?;
@@ -1202,7 +1212,9 @@ async fn view_state(
 			open_disputes =
 				super::taint::visible_disputes(access, open_disputes, &mut silence).await?;
 		}
-		projection.unconfirmed |= !silence.is_empty();
+		// Where a taint comes from is part of the plan, so a silent source leaves
+		// the Conductor's read as incomplete as a silent team does.
+		note_silence(&mut silent_node, &silence);
 		projection
 			.fields
 			.insert("tainted_tasks".into(), json!(tainted_tasks));
@@ -1246,7 +1258,7 @@ async fn settlement(
 	owner: bool,
 ) -> Result<PlanSettlement> {
 	use crate::apps::workspaces::repositories::{
-		card_work::{CardWork, Silence, Waits},
+		card_work::{CardWork, Waits},
 		conducted, reports,
 	};
 	let mut silence = Silence::default();
@@ -1310,6 +1322,10 @@ async fn settlement(
 /// The plan as the Conductor's own Run is told of it when it wakes. The progress
 /// and the settled counts come from one state of the plan and its teams, so an
 /// item that ends in between cannot be open in one and settled in the other.
+///
+/// Work the Conductor handed out without a Task Plan comes with an empty plan:
+/// how such a Task failed is as important to it (#1736). `None` when there is no
+/// work beside the Root.
 pub(crate) async fn wake_for_conductor(
 	access: &mut Access,
 	thread: Uuid,
@@ -1330,13 +1346,17 @@ pub(crate) async fn wake_for_conductor(
 				&access.journal_cache,
 			)
 			.await?;
-			let Some(mut activity) = activity_of(&state, &teams)? else {
-				return Ok(None);
-			};
-			admit_subnode_threads(access, &state).await?;
+			let mut activity = plan_activity(&state, &teams)?;
+			admit_subnode_threads(access, thread, &state).await?;
 			let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
-			activity.settlement =
-				Some(Box::pin(settlement(access, thread, &state, &teams, owner)).await?);
+			let settled = Box::pin(settlement(access, thread, &state, &teams, owner)).await?;
+			if state.plan.entries.is_empty()
+				&& settled.rollup.total <= 1
+				&& settled.rollup.silent_nodes.is_empty()
+			{
+				return Ok(None);
+			}
+			activity.settlement = Some(settled);
 			Ok(Some(activity))
 		},
 	)
@@ -2997,17 +3017,23 @@ async fn apply_next_group(
 				original: access.context.clone(),
 				access: &mut *access,
 			};
-			admit_subnode_threads(read.access, &state).await?;
+			admit_subnode_threads(read.access, run.thread_id, &state).await?;
+			let mut silence = Silence::default();
 			let taints = super::taint::taint_views(
 				read.access,
 				graph,
 				graph.taints().values(),
 				true,
-				&mut crate::apps::workspaces::repositories::card_work::Silence::default(),
+				&mut silence,
 			)
 			.await?;
 			drop(read);
 			result["confirmed_taints"] = json!(taints);
+			// The change stands, so a silent Node cannot refuse it. The Conductor
+			// is told that a source is missing and reads the plan for the rest.
+			if !silence.is_empty() {
+				result["unconfirmed"] = json!(true);
+			}
 		}
 	}
 	if !dispatch.is_empty() {
@@ -3645,6 +3671,23 @@ mod tests {
 		assert_eq!(Hidden.and(&silent), Hidden);
 		assert_eq!(silent.and(&Visible), silent);
 		assert_eq!(Visible.and(&silent), silent);
+	}
+
+	/// A plan whose only silent row is the source of a taint is partial as well,
+	/// so the Conductor gets the Node as an error and never the plan (GvO-H).
+	#[test]
+	fn a_silent_taint_source_makes_the_whole_read_unconfirmed() {
+		let mut silent_node = None;
+		let mut silence = Silence::default();
+		note_silence(&mut silent_node, &silence);
+		assert_eq!(silent_node, None);
+		silence.note(Uuid::from_u128(1), "aidash://peer/source".into());
+		note_silence(&mut silent_node, &silence);
+		assert_eq!(silent_node.as_deref(), Some("aidash://peer/source"));
+		// A Node that was silent before keeps its place.
+		let mut earlier = Some("aidash://peer/member".to_owned());
+		note_silence(&mut earlier, &silence);
+		assert_eq!(earlier.as_deref(), Some("aidash://peer/member"));
 	}
 
 	#[test]

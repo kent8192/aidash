@@ -73,6 +73,12 @@ impl Saved {
 		self.state.is_stop_settled() && !self.pending_stop_effects
 	}
 
+	/// The number of the last event in this team's journal.
+	#[cfg(test)]
+	pub(crate) fn sequence(&self) -> u64 {
+		self.state.sequence
+	}
+
 	pub(crate) fn migration_signature(&self, id: &str) -> Option<&str> {
 		self.state
 			.migrations
@@ -866,10 +872,11 @@ pub(crate) async fn pin(
 }
 
 impl WorkerAuthority {
-	/// The Task Plan on `thread` with what has settled in it, with the same nested
-	/// authority a `task_plan_read` of this Run gets. The wake must reach the
-	/// Conductor, so a read that takes too long leaves the counts out; the
-	/// Conductor then gets them from `task_plan_read`.
+	/// The Task Plan on `thread` and the work handed out without one, with what
+	/// has settled in them, under the same nested authority a `task_plan_read` of
+	/// this Run gets. The wake must reach the Conductor, so a read that takes too
+	/// long leaves the counts out; the Conductor then gets them from
+	/// `task_plan_read`.
 	pub(crate) async fn plan_wake(
 		&self,
 		thread: Uuid,

@@ -491,7 +491,10 @@ pub(crate) async fn attempt_in(
 			crate::authorization::execution::conductor::work_queues::item_of_task_in(tx, task.id)
 				.await?;
 		let subject = match location {
-			Some((queue, item)) => Subject::Item { queue, item },
+			Some(found) => Subject::Item {
+				queue: found.queue,
+				item: found.item,
+			},
 			// The journal no longer knows the item, so only its Task ends.
 			None => {
 				tracing::warn!(task = %task.id, "an ended Item Task is not in its Card's journal");

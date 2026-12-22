@@ -273,7 +273,8 @@ type ItemKey<'a> = (Uuid, &'a str, &'a str);
 /// The rows of one Card the viewer may use, before anything is counted.
 struct Readable<'a> {
 	tasks: BTreeMap<Uuid, &'a Task>,
-	/// Teams whose queues the viewer may see, with the Thread their work is in.
+	/// Teams whose queues the viewer may see, with the Thread that shows them.
+	/// The team's key names its items on record; the Thread never does.
 	queues: BTreeMap<Uuid, Uuid>,
 	items: BTreeMap<Uuid, ItemKey<'a>>,
 	/// The Tasks whose latest Run is suspended on something other than a person.
@@ -283,15 +284,15 @@ struct Readable<'a> {
 	ended: BTreeSet<Uuid>,
 }
 
-/// The Threads of the Subnodes that Cards run without a plan.
-async fn direct_threads(
+/// The Thread each team works in, by its Subnode. A team is named by the Thread
+/// its journal is on, which is the parent of this one.
+async fn work_threads(
 	access: &mut Access,
 	cards: &[CardScope<'_>],
 ) -> Result<BTreeMap<Uuid, Uuid>> {
 	let ids: Vec<Uuid> = cards
 		.iter()
-		.filter_map(|card| card.teams.get(&card.thread))
-		.filter(|team| !team.runtime.queues.is_empty())
+		.flat_map(|card| card.teams.values())
 		.filter_map(|team| team.subnode)
 		.map(|subnode| subnode.0)
 		.collect();
@@ -317,7 +318,7 @@ async fn direct_threads(
 async fn readable<'a>(
 	access: &mut Access,
 	card: &'a CardScope<'a>,
-	direct: &BTreeMap<Uuid, Uuid>,
+	work_threads: &BTreeMap<Uuid, Uuid>,
 	detail: Detail,
 	out: &mut CardProjection,
 ) -> Result<Readable<'a>> {
@@ -339,7 +340,7 @@ async fn readable<'a>(
 		let thread = team
 			.subnode
 			.filter(|_| key == card.thread)
-			.and_then(|subnode| direct.get(&subnode.0).copied())
+			.and_then(|subnode| work_threads.get(&subnode.0).copied())
 			.unwrap_or(key);
 		let shown = match threads.get(&thread) {
 			Some(shown) => *shown,
@@ -418,6 +419,8 @@ async fn workers(access: &mut Access, items: &[Uuid]) -> Result<BTreeMap<Uuid, U
 /// What the lineage of a Card says about its work.
 struct Marks<'a> {
 	graph: Option<&'a LineageGraph>,
+	/// The Thread each team works in, by its Subnode.
+	work_threads: &'a BTreeMap<Uuid, Uuid>,
 	/// Tainted work by its name in the lineage: a Task ID, a queue item or a
 	/// plan entry.
 	work: BTreeSet<String>,
@@ -429,10 +432,15 @@ struct Marks<'a> {
 }
 
 impl<'a> Marks<'a> {
-	fn of(card: &CardScope<'_>, graph: Option<&'a LineageGraph>) -> Self {
+	fn of(
+		card: &CardScope<'_>,
+		graph: Option<&'a LineageGraph>,
+		work_threads: &'a BTreeMap<Uuid, Uuid>,
+	) -> Self {
 		let Some(graph) = graph else {
 			return Self {
 				graph: None,
+				work_threads,
 				work: BTreeSet::new(),
 				consumers: BTreeSet::new(),
 				teams: BTreeSet::new(),
@@ -448,6 +456,7 @@ impl<'a> Marks<'a> {
 			.collect();
 		Self {
 			graph: Some(graph),
+			work_threads,
 			work,
 			consumers: graph
 				.consumptions()
@@ -467,7 +476,7 @@ impl<'a> Marks<'a> {
 			&& self
 				.teams
 				.iter()
-				.any(|thread| works_in(card, *thread, task))
+				.any(|thread| works_in(card, self.work_threads, *thread, task))
 	}
 
 	/// `workers` are the Tasks of the item's current attempt. What an earlier
@@ -511,11 +520,19 @@ impl<'a> Marks<'a> {
 	}
 }
 
-/// Whether `task` is the work of a member of the team on `thread`.
-fn works_in(card: &CardScope<'_>, thread: Uuid, task: &Task) -> bool {
+/// Whether `task` is the work of the team whose journal is on `thread`.
+fn works_in(
+	card: &CardScope<'_>,
+	work_threads: &BTreeMap<Uuid, Uuid>,
+	thread: Uuid,
+	task: &Task,
+) -> bool {
 	task.thread_id == thread
 		|| card.teams.get(&thread).is_some_and(|team| {
-			team.runtime.node_tasks.contains_key(&task.id)
+			team.subnode
+				.and_then(|subnode| work_threads.get(&subnode.0))
+				.is_some_and(|works| *works == task.thread_id)
+				|| team.runtime.node_tasks.contains_key(&task.id)
 				|| team
 					.runtime
 					.members
@@ -542,10 +559,10 @@ pub(crate) async fn collect(
 ) -> Result<Vec<CardProjection>> {
 	let mut projections = Vec::with_capacity(cards.len());
 	let mut shown = Vec::with_capacity(cards.len());
-	let direct = direct_threads(access, cards).await?;
+	let work_threads = work_threads(access, cards).await?;
 	for card in cards {
 		let mut out = CardProjection::default();
-		shown.push(readable(access, card, &direct, detail, &mut out).await?);
+		shown.push(readable(access, card, &work_threads, detail, &mut out).await?);
 		projections.push(out);
 	}
 
@@ -585,8 +602,9 @@ pub(crate) async fn collect(
 	runs.load(access, earlier).await?;
 
 	let mut answered = Vec::<SettlementId>::new();
+	let mut ended_by = Vec::with_capacity(cards.len());
 	for (rows, out) in shown.iter_mut().zip(&mut projections) {
-		let mut causes = Vec::new();
+		let mut causes = Vec::<(Uuid, Uuid, &TaskSettlement)>::new();
 		for (&id, task) in &rows.tasks {
 			// The failure of an attempt says why the Task ended when it is the
 			// one that ended it.
@@ -612,12 +630,10 @@ pub(crate) async fn collect(
 				if readable {
 					*rows.failures.entry(id).or_default() += attempts;
 					if let Some(end) = last.filter(|end| end.run == *run)
-						&& let Some(failure) = settlement_failure(end.record.outcome())
+						&& settlement_failure(end.record.outcome()).is_some()
 					{
-						causes.push((
-							end.record.settled_at(),
-							PlanFailure::new(id, task.thread_id, failure),
-						));
+						causes.push((id, task.thread_id, end));
+						answered.push(end.record.id());
 					}
 				}
 			}
@@ -640,26 +656,35 @@ pub(crate) async fn collect(
 				answered.push(end.record.id());
 			}
 		}
-		causes.sort_by(|(left, _), (right, _)| right.cmp(left));
-		out.causes = causes.into_iter().map(|(_, cause)| cause).collect();
+		causes.sort_by_key(|(_, _, end)| std::cmp::Reverse(end.record.settled_at()));
+		ended_by.push(causes);
 	}
-	let answers = if detail == Detail::Facts {
-		settlement::acknowledgements_of_in(&mut **access.tx, &answered).await?
-	} else {
-		BTreeMap::new()
-	};
+	// A call nobody recorded keeps its failure with a person until somebody has
+	// answered for it, so the wake needs the answers as much as a report does.
+	let answers = settlement::acknowledgements_of_in(&mut **access.tx, &answered).await?;
+	for (causes, out) in ended_by.into_iter().zip(&mut projections) {
+		out.causes = causes
+			.into_iter()
+			.filter_map(|(task, thread, end)| {
+				let failure = settlement_failure(end.record.outcome())?;
+				let given = answers.get(&end.record.id()).map_or(&[][..], Vec::as_slice);
+				let retry_class = end.record.effective_retry_class(given);
+				Some(PlanFailure::new(task, thread, failure, retry_class))
+			})
+			.collect();
+	}
 
 	// An item that ended while it waited has no Task to find its end by.
 	let mut waited = Vec::new();
 	if detail == Detail::Facts {
 		for (card, rows) in cards.iter().zip(&shown) {
-			for (key, &thread) in &rows.queues {
+			for key in rows.queues.keys() {
 				for (queue, runtime) in &card.teams[key].runtime.queues {
 					let items = runtime.state.items.iter();
 					waited.extend(
 						items
 							.filter(|(_, item)| item.status == QueueItemStatus::Cancelled)
-							.map(|(id, _)| SettlementId::for_unstarted_item(thread, queue, id)),
+							.map(|(id, _)| SettlementId::for_unstarted_item(*key, queue, id)),
 					);
 				}
 			}
@@ -683,7 +708,11 @@ pub(crate) async fn collect(
 
 	for ((card, rows), out) in cards.iter().zip(&shown).zip(&mut projections) {
 		let origin = origins.get(&card.thread);
-		let marks = Marks::of(card, origin.and_then(|root| graphs.get(root)));
+		let marks = Marks::of(
+			card,
+			origin.and_then(|root| graphs.get(root)),
+			&work_threads,
+		);
 		let facts = |task: Uuid| -> Option<SettlementFacts> {
 			let end: &TaskSettlement = settled.get(&task).filter(|_| rows.ended.contains(&task))?;
 			let answers = answers.get(&end.record.id()).map_or(&[][..], Vec::as_slice);
@@ -752,13 +781,13 @@ pub(crate) async fn collect(
 					);
 					let name = (key, queue.as_str(), id.as_str());
 					let tainted = marks.item(
-						thread,
-						&lineage::work_queue_consumer_key(thread, queue, id),
+						key,
+						&lineage::work_queue_consumer_key(key, queue, id),
 						&current,
 					);
 					any_tainted |= tainted;
 					let facts = waited
-						.get(&SettlementId::for_unstarted_item(thread, queue, id))
+						.get(&SettlementId::for_unstarted_item(key, queue, id))
 						.map(|end| SettlementFacts::new(end, &[]))
 						.or_else(|| {
 							item.child_task_id
@@ -816,7 +845,7 @@ pub(crate) async fn collect(
 				Err(_) => card.subnodes.get(producer).is_some_and(|thread| {
 					rows.tasks
 						.values()
-						.any(|task| works_in(card, *thread, task))
+						.any(|task| works_in(card, &work_threads, *thread, task))
 				}),
 			}
 		});

@@ -34,7 +34,7 @@ use aidash_domain::{
 	},
 };
 use chrono::Utc;
-use reinhardt::query::IntoValue;
+use reinhardt::query::{ColumnRef, IntoValue};
 use rstest::rstest;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -470,7 +470,7 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 	)
 	.await
 	.unwrap();
-	seq = team.state.sequence;
+	seq = team.sequence();
 
 	let mut active_plan = ActivePlan::default();
 	active_plan.entries.insert(
@@ -1301,6 +1301,291 @@ async fn a_wake_tells_a_provider_failure_from_a_runner_failure(
 	);
 }
 
+/// A Card can run a team without a Task Plan. The team's journal is on the Card
+/// and its members work in a nested Thread: the record names an item by the first
+/// and the viewer is asked about the second. The Conductor hears how such work
+/// failed as well, although it has no plan to read (#1902, #1736).
+#[rstest]
+#[tokio::test]
+async fn a_team_without_a_plan_reports_its_items_and_wakes_with_causes(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-direct-team").await;
+	let mut tx = env.begin().await;
+	let (card, root) = env.seed_conducted_card(&mut tx, "Direct team").await;
+	let scratch_space_id = crate::apps::workspaces::repositories::scratch::thread_space_id(
+		tx.as_mut(),
+		&env.tenant,
+		card,
+	)
+	.await
+	.unwrap();
+	let nested = env
+		.store
+		.create_thread_in(
+			&mut tx,
+			crate::store::ThreadInsert {
+				card_thread_id: Some(card),
+				id: Uuid::new_v4(),
+				tenant: &env.tenant,
+				node: &env.node,
+				title: "Team",
+				scratch_space_id,
+				created_by: "alice",
+			},
+		)
+		.await
+		.unwrap()
+		.id;
+	env.store
+		.record_thread_tenant_in(&mut tx, nested, &env.tenant, "alice")
+		.await
+		.unwrap();
+	let subnode = Uuid::new_v4();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("subnodes"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"node",
+					"creator_run_id",
+					"creator_task_id",
+					"creator_agent_id",
+					"creator_agent_version",
+					"leader_agent_id",
+					"leader_agent_version",
+					"allowance",
+					"thread_id",
+					"title",
+					"state",
+					"created_at",
+					"creation_key",
+					"creation_fingerprint",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				subnode.into_value(),
+				env.tenant.clone().into_value(),
+				env.store
+					.deployment
+					.node(env.node.clone())
+					.to_string()
+					.into_value(),
+				root.id.into_value(),
+				root.task_id.into_value(),
+				root.agent_id.clone().into_value(),
+				root.agent_version.clone().into_value(),
+				root.agent_id.clone().into_value(),
+				root.agent_version.clone().into_value(),
+				json!({"tools": [], "secrets": []}).into_value(),
+				nested.into_value(),
+				"Team".into_value(),
+				"active".into_value(),
+				Utc::now().into_value(),
+				"direct".into_value(),
+				"direct".into_value(),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+
+	let stream = Stream {
+		tenant: env.tenant.clone(),
+		node: env.node.as_str().into(),
+		card,
+		subnode: card,
+	};
+	let document =
+		aidash_domain::topology::parse(&queue_topology_doc(2).to_string(), &ALL_PARTICIPANTS)
+			.unwrap();
+	let applied = stream
+		.append(
+			&mut *tx,
+			Command {
+				sender_task: None,
+				expected_sequence: 0,
+				cause: None,
+				dedup_key: "direct:apply".into(),
+				trace_id: card,
+				at: Utc::now(),
+				change: Change::TopologyApplied(Box::new(
+					aidash_domain::topology::journal::AppliedTopology {
+						document,
+						conductor: root.id,
+						links: BTreeMap::new(),
+						limits: BTreeMap::new(),
+						bindings: BTreeMap::new(),
+					},
+				)),
+			},
+			Some(subnode),
+		)
+		.await
+		.unwrap();
+	assert!(matches!(
+		applied,
+		Append::Written(ref event, _, _) if !matches!(event.change, Change::Refused(_))
+	));
+	let item = seed_child_task(&env, &mut tx, nested, None, "item-1", TaskStatus::Running).await;
+	let run = seed_run(&env, &mut tx, nested, item, RunControl::Active, false).await;
+	let mut sequence = 1;
+	for (key, change) in [
+		(
+			"direct:enqueue",
+			Change::Enqueued {
+				queue: "ocr".into(),
+				waiter: None,
+				wave: Some("w1".into()),
+				items: ["item-1", "item-2"]
+					.map(|id| QueueItemSpec {
+						item_id: id.into(),
+						instruction: id.into(),
+						inputs: vec![],
+						completion_criteria: None,
+						evidence_requirements: vec![],
+					})
+					.into(),
+			},
+		),
+		(
+			"direct:dispatch",
+			Change::ItemDispatched {
+				queue: "ocr".into(),
+				item: "item-1".into(),
+				task: item,
+				budget_refused: false,
+				thread: Some(nested),
+			},
+		),
+		(
+			"direct:fail",
+			Change::Settled {
+				queue: "ocr".into(),
+				item: "item-1".into(),
+				task: item,
+				outcome: Outcome::Failed("The provider is down".into()),
+			},
+		),
+	] {
+		append_event(
+			&stream,
+			&mut tx,
+			&mut sequence,
+			card,
+			Utc::now(),
+			key,
+			change,
+		)
+		.await;
+	}
+	set_task_status(&mut tx, item, TaskStatus::Failed).await;
+	settle(&env, &mut tx, item, run, unavailable()).await;
+	// A Task of whoever works for the item, in the same nested Thread.
+	let worker =
+		seed_child_task(&env, &mut tx, nested, None, "Worker", TaskStatus::Completed).await;
+	native::query(
+		&Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("work_queue_item_task_id"), item)
+			.and_where(Expr::col("id").eq(Expr::value(worker)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let mut team =
+		crate::apps::identity::services::execution::conductor::journal::read(&mut *tx, card)
+			.await
+			.unwrap()
+			.unwrap();
+	team.change_in(
+		&env.store,
+		&mut *tx,
+		Change::QueuesClosed {
+			reason: "Not needed".into(),
+		},
+		"direct:close".into(),
+	)
+	.await
+	.unwrap();
+	let worker: Task = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(worker)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(
+		lineage::consumer_keys_in(tx.as_mut(), &env.tenant, root.task_id, &worker)
+			.await
+			.unwrap(),
+		[
+			worker.id.to_string(),
+			lineage::work_queue_consumer_key(card, "ocr", "item-1"),
+		]
+	);
+	tx.commit().await.unwrap();
+
+	let report = report_for(&env, &env.alice).await;
+	assert_eq!(
+		report.queue_counts,
+		Some(QueueOutcomeCounts {
+			done: 2,
+			completed: 0,
+			failed: 1,
+			cancelled: 1,
+			running: 0,
+			left: 0,
+		})
+	);
+	assert_eq!(
+		report.outcomes.cancelled, 1,
+		"the end of the item that never started is found"
+	);
+	assert_eq!(report.outcomes.failed, 1);
+
+	// Whoever may not read the nested Thread sees none of it.
+	env.hide_from(1, "bob", "thread", nested).await;
+	let hidden = report_for(&env, &env.bob).await;
+	assert_eq!(hidden.queue_counts, None);
+	assert_eq!(hidden.outcomes, SettledOutcomeCounts::default());
+
+	// The Conductor reads under its own lease, which reaches its Card alone.
+	let mut lease = Access::begin(&env.store, &env.alice).await.unwrap();
+	lease.context = json!({"thread_id": card});
+	let mut access = Access::under_lease(&lease).await.unwrap();
+	let wake = plan::wake_for_conductor(&mut access, card).await;
+	let wake = access
+		.finish(wake)
+		.await
+		.unwrap()
+		.expect("the team's work is told without a plan");
+	lease.finish(Ok::<(), crate::Error>(())).await.unwrap();
+	assert!(wake.tasks.is_empty() && wake.not_started.is_empty());
+	let settled = wake.settlement.unwrap();
+	assert_eq!(settled.rollup.failed, 1);
+	let [failure] = settled.failures.as_slice() else {
+		panic!("one failure: {:?}", settled.failures);
+	};
+	assert_eq!((failure.task_id, failure.thread_id), (item, nested));
+	assert_eq!(
+		failure.cause().same_node_failure(),
+		Some(&BoundaryFailure::Provider(
+			ProviderFailureCode::ServiceUnavailable
+		))
+	);
+	assert_eq!(failure.retry_class(), RetryClass::SameGoalEligible);
+}
+
 /// A Work Queue settles its Item Task without naming a Run. The end still rests
 /// on whoever worked for the item, so one hidden worker Run keeps it back even
 /// where the queue itself is not shown.
@@ -1390,7 +1675,16 @@ async fn the_retry_class_follows_the_acknowledgements(#[future] database: Databa
 	let database = database.await;
 	let env = FixtureEnv::new(&database, "reports-retry-class").await;
 	let mut tx = env.begin().await;
-	let (_, root) = env.seed_conducted_card(&mut tx, "Unrecorded call").await;
+	let (card, root) = env.seed_conducted_card(&mut tx, "Unrecorded call").await;
+	seed_child_task(
+		&env,
+		&mut tx,
+		card,
+		root.task_id,
+		"Earlier work",
+		TaskStatus::Completed,
+	)
+	.await;
 	set_task_status(&mut tx, root.task_id, TaskStatus::Failed).await;
 	let attempt = AttemptId::for_run(root.id, 0);
 	let invocation_id = Uuid::new_v4();
@@ -1422,16 +1716,25 @@ async fn the_retry_class_follows_the_acknowledgements(#[future] database: Databa
 		.unwrap();
 	tx.commit().await.unwrap();
 
-	let class = |report: ReportSnapshot| {
+	// The wake that the Conductor's worker logs says the same as the report.
+	let class = async || {
+		let report = report_for(&env, &env.alice).await;
 		let [card] = report.stopped.as_slice() else {
 			panic!("one stopped Card: {:?}", report.stopped);
 		};
-		card.settlement.as_ref().unwrap().retry_class
+		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+		let wake = plan::wake_for_conductor(&mut access, card.thread_id).await;
+		let wake = access.finish(wake).await.unwrap().unwrap();
+		let failures = wake.settlement.unwrap().failures;
+		let told = failures
+			.iter()
+			.find(|failure| failure.task_id == root.task_id)
+			.expect("the failed Task is told")
+			.retry_class();
+		assert_eq!(told, card.settlement.as_ref().unwrap().retry_class);
+		told
 	};
-	assert_eq!(
-		class(report_for(&env, &env.alice).await),
-		RetryClass::RequiresHuman
-	);
+	assert_eq!(class().await, RetryClass::RequiresHuman);
 	let mut tx = env.begin().await;
 	settlement_repo::acknowledge_in(
 		tx.as_mut(),
@@ -1447,10 +1750,7 @@ async fn the_retry_class_follows_the_acknowledgements(#[future] database: Databa
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	assert_eq!(
-		class(report_for(&env, &env.alice).await),
-		RetryClass::SameGoalEligible
-	);
+	assert_eq!(class().await, RetryClass::SameGoalEligible);
 }
 
 /// The stopped list holds the Cards of the Stuck column and no others.

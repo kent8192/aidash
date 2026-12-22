@@ -6895,11 +6895,13 @@ async fn a_wake_carries_what_has_settled_in_the_plan(mut fixture: Fixture) {
 			disk,
 			thread,
 			&BoundaryFailure::Runner(RunnerFailureCode::DiskFull),
+			RetryClass::RequiresHuman,
 		),
 		PlanFailure::new(
 			denied,
 			thread,
 			&BoundaryFailure::Authority(ForbiddenReason::ReadRecheckFailed),
+			RetryClass::RequiresHuman,
 		),
 	];
 	// The Run on this Node knows the origin, the code and the Thread. A hidden
@@ -6909,7 +6911,7 @@ async fn a_wake_carries_what_has_settled_in_the_plan(mut fixture: Fixture) {
 		cause.same_node_failure(),
 		Some(&BoundaryFailure::Runner(RunnerFailureCode::DiskFull))
 	);
-	assert_eq!(cause.retry_class(), RetryClass::RequiresHuman);
+	assert_eq!(failures[0].retry_class(), RetryClass::RequiresHuman);
 	assert_eq!(cause.subject_thread_id(), Some(thread));
 	assert_eq!(failures[1].cause().same_node_failure(), None);
 	let mut wake = plan_activity(vec![], vec!["now"]);
