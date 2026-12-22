@@ -360,47 +360,57 @@ impl Reservation {
 		loop {
 			tokio::select! {
 				result = &mut operation => return result,
-				_ = tokio::time::sleep(Duration::from_secs(30)) => {
-					leased_settlement::retry_settlement(
-						"capability_transfer_renew",
-						SETTLE_POLICY,
-						|deadline| async move {
-							if deadline.remaining_lock_timeout().is_none() {
-								return Err(Error::SweepBusy("capability_transfer_renew"));
-							}
-							let scope = TenancyScope::tenant(&self.tenant)?;
-							let mut tx = self.pool.begin(&scope).await?;
-							// A stalled stream must stop renewing once purge is due.
-							let guard = deadline
-								.begin_lock("capability_transfer_renew", tx.as_mut())
-								.await?;
-							let held = crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
-								tx.as_mut(),
-								&self.tenant,
-								false,
-							)
-							.await;
-							guard.settle(tx.as_mut(), held).await?;
-							let renewed = native::query(
-								&Query::update()
-									.table(TABLE)
-									.value_expr("lease_until", deadline_expr())
-									.and_where(self.owns())
-									.to_string(PostgresQueryBuilder),
-							)
-							.execute(&mut *tx)
-							.await?
-							.rows_affected();
-							if renewed != 1 {
-								return Err(changed());
-							}
-							tx.commit().await
-						},
-					)
-					.await
-					.map_err(SettlementError::into_error)?;
-				}
+				_ = tokio::time::sleep(Duration::from_secs(30)) => self.renew().await?,
 			}
+		}
+	}
+
+	async fn renew(&self) -> Result<()> {
+		let renewed = leased_settlement::retry_settlement(
+			"capability_transfer_renew",
+			SETTLE_POLICY,
+			|deadline| async move {
+				if deadline.remaining_lock_timeout().is_none() {
+					return Err(Error::SweepBusy("capability_transfer_renew"));
+				}
+				let scope = TenancyScope::tenant(&self.tenant)?;
+				let mut tx = self.pool.begin(&scope).await?;
+				// A stalled stream must stop renewing once purge is due.
+				let guard = deadline
+					.begin_lock("capability_transfer_renew", tx.as_mut())
+					.await?;
+				let held = crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
+					tx.as_mut(),
+					&self.tenant,
+					false,
+				)
+				.await;
+				guard.settle(tx.as_mut(), held).await?;
+				let renewed = native::query(
+					&Query::update()
+						.table(TABLE)
+						.value_expr("lease_until", deadline_expr())
+						.and_where(self.owns())
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut *tx)
+				.await?
+				.rows_affected();
+				if renewed != 1 {
+					return Err(changed());
+				}
+				tx.commit().await
+			},
+		)
+		.await;
+		match renewed {
+			// A busy row costs one beat. The lease outlives several, and a renewal
+			// that comes too late finds the reservation gone.
+			Err(SettlementError::RetryExhausted { error, .. }) => {
+				tracing::debug!(id = %self.id, %error, "transfer lease renewal deferred");
+				Ok(())
+			}
+			renewed => renewed.map_err(SettlementError::into_error),
 		}
 	}
 

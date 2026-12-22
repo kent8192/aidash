@@ -106,21 +106,24 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			} else {
 				ordinary_digest
 			};
-		let claim = journal::claim(repository.journal(), operation.id).await?;
-		let attempt = match claim {
-			Claim::Ready(receipt) if receipt.candidate_digest == candidate_digest => {
-				return Ok(*receipt);
-			}
-			Claim::Ready(_) => {
-				repository.journal().expire_cached(operation.id).await?;
-				match journal::claim(repository.journal(), operation.id).await? {
-					Claim::Attempt(attempt) => attempt,
-					Claim::Ready(_) => {
-						return Err(Error::RemoteSemantic(Failure::Pending));
-					}
+		let mut expired = false;
+		let attempt = loop {
+			match journal::claim(repository.journal(), operation.id).await? {
+				Claim::Attempt(attempt) => break attempt,
+				Claim::Ready { receipt, .. } if receipt.candidate_digest == candidate_digest => {
+					return Ok(*receipt);
+				}
+				Claim::Ready { .. } if expired => {
+					return Err(Error::RemoteSemantic(Failure::Pending));
+				}
+				Claim::Ready { fence, .. } => {
+					repository
+						.journal()
+						.expire_cached(operation.id, fence)
+						.await?;
+					expired = true;
 				}
 			}
-			Claim::Attempt(attempt) => attempt,
 		};
 		let mut dispatch_input = None;
 		let result: Result<Receipt> = async {
@@ -240,7 +243,10 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 					.await?;
 			}
 			receipt.fit_budget(max_tokens)?;
-			journal::complete(repository.journal(), &attempt, &receipt, &corpus).await?;
+			repository
+				.journal()
+				.save(&attempt, &receipt, &corpus)
+				.await?;
 			Ok(receipt)
 		}
 		.await;

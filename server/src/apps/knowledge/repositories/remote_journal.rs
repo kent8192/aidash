@@ -7,6 +7,10 @@ use crate::{Error as NativeError, Result as NativeResult, store::Store};
 
 pub(crate) const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_POLICY;
 
+/// How long a search keeps saving a receipt whose embedding is already paid. It
+/// is short because the search still holds the grant that authorizes the answer.
+const SAVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Generation-fenced identity for one `semantic_remote_operations` row.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn attempt_fence(tenant: &str, record: &State) -> AttemptFence {
@@ -262,7 +266,7 @@ impl JournalRepository for Repository<'_> {
 		.map_err(SettlementError::into_error);
 		result.map(Into::into).map_err(Into::into)
 	}
-	async fn expire_cached(&self, id: Uuid) -> Result<()> {
+	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()> {
 		let result: NativeResult<()> = run_settlement(
 			"remote_journal_expire_cached",
 			SETTLE_POLICY,
@@ -279,8 +283,11 @@ impl JournalRepository for Repository<'_> {
 							.value(a("state"), "PENDING")
 							.value_expr(a("receipt"), Expr::cust("NULL"))
 							.and_where(SimpleExpr::CustomWithExpr(
-								"(id=? AND state='READY')".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
+								"(id=? AND fence=? AND state='READY')".to_owned(),
+								vec![
+									Expr::value(query_bind_1.to_owned()).into(),
+									Expr::value(fence).into(),
+								],
 							))
 							.to_string(PostgresQueryBuilder),
 					)
@@ -292,6 +299,30 @@ impl JournalRepository for Repository<'_> {
 		)
 		.await
 		.map_err(SettlementError::into_error);
+		result.map_err(Into::into)
+	}
+	async fn save(&self, attempt: &Attempt, receipt: &Receipt, corpus_digest: &str) -> Result<()> {
+		let result: NativeResult<()> = leased_settlement::persist_result(
+			"remote_journal_complete",
+			SETTLE_POLICY,
+			SAVE_WINDOW,
+			|deadline| async move {
+				let repository = Repository {
+					store: self.store,
+					scope: self.scope.clone(),
+					deadline: Some(deadline),
+				};
+				aidash_application::semantic::remote_journal::complete(
+					&repository,
+					attempt,
+					receipt,
+					corpus_digest,
+				)
+				.await
+				.map_err(Into::into)
+			},
+		)
+		.await;
 		result.map_err(Into::into)
 	}
 }

@@ -1028,6 +1028,37 @@ where
 	}
 }
 
+/// How long an obtained result waits before it is saved again.
+const PERSIST_PAUSE: Duration = Duration::from_millis(250);
+
+/// Save the result of finished external work, trying again until `window` has
+/// passed. The work behind the result is paid for and must not run a second
+/// time (ADR 0233 §1), so contention, an outage and a lost commit reply all
+/// repeat the save. `attempt` must accept that an earlier try already stored it.
+pub(crate) async fn persist_result<T, Attempt, Fut>(
+	stage: &'static str,
+	policy: SettlementPolicy,
+	window: Duration,
+	mut attempt: Attempt,
+) -> Result<T>
+where
+	Attempt: FnMut(SettlementDeadline) -> Fut,
+	Fut: Future<Output = Result<T>>,
+{
+	let until = tokio::time::Instant::now() + window;
+	loop {
+		match retry_settlement(stage, policy, &mut attempt).await {
+			Ok(value) => return Ok(value),
+			Err(
+				SettlementError::RetryExhausted { .. } | SettlementError::AmbiguousCommit { .. },
+			) if tokio::time::Instant::now() + PERSIST_PAUSE < until => {
+				tokio::time::sleep(PERSIST_PAUSE).await;
+			}
+			Err(error) => return Err(error.into_error()),
+		}
+	}
+}
+
 /// How often a holder returns to a release that contention deferred.
 const RECONCILE_PAUSE: Duration = Duration::from_millis(500);
 

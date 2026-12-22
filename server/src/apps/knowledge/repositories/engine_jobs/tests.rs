@@ -613,6 +613,8 @@ async fn settle_while_claimed_bounds_lock_contention_and_halts_on_08007() {
 	.unwrap_err();
 	assert!(err.has_database_code("55P03"), "{err:?}");
 	assert!(attempts.load(Ordering::SeqCst) >= 2);
+	// The holder goes on saving such an outcome beside the sweep.
+	assert!(super::is_unsettled(&err));
 
 	// 08007 stops on the very first attempt so the claim ledger is reconciled.
 	let attempts = AtomicU32::new(0);
@@ -630,6 +632,8 @@ async fn settle_while_claimed_bounds_lock_contention_and_halts_on_08007() {
 	.unwrap_err();
 	assert!(err.has_database_code("08007"), "{err:?}");
 	assert_eq!(attempts.load(Ordering::SeqCst), 1);
+	assert!(super::is_unsettled(&err));
+	assert!(!super::is_unsettled(&crate::Error::Forbidden));
 }
 
 #[tokio::test]

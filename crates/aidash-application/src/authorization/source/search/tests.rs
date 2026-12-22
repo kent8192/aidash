@@ -338,6 +338,8 @@ struct Journal {
 	native: Option<NativeFixture>,
 	trace: Trace,
 	record: Arc<Mutex<JournalRecord>>,
+	/// A receipt another search stores just before this one expires the cache.
+	superseded_by: Mutex<Option<Receipt>>,
 }
 impl Journal {
 	fn new(trace: Trace) -> Self {
@@ -346,6 +348,7 @@ impl Journal {
 		Self {
 			native: None,
 			trace,
+			superseded_by: Mutex::default(),
 			record: Arc::new(Mutex::new(JournalRecord {
 				id: op.id,
 				home_node: op.home_node,
@@ -388,13 +391,23 @@ impl JournalRepository for Journal {
 	async fn bound(&self, _: Uuid) -> Result<JournalRecord> {
 		panic!("search does not separately reread journal binding")
 	}
-	async fn expire_cached(&self, id: Uuid) -> Result<()> {
+	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()> {
 		assert_eq!(id, operation().id);
 		self.trace.lock().unwrap().push("expire_cache");
 		let mut record = self.record.lock().unwrap();
-		record.state = "WAITING".into();
-		record.receipt = None;
+		if let Some(newer) = self.superseded_by.lock().unwrap().take() {
+			// Another search refreshed the cache between the claim and this write.
+			record.fence += 1;
+			record.receipt = Some(json!(newer));
+		}
+		if record.fence == fence {
+			record.state = "WAITING".into();
+			record.receipt = None;
+		}
 		Ok(())
+	}
+	async fn save(&self, attempt: &Attempt, receipt: &Receipt, corpus_digest: &str) -> Result<()> {
+		crate::semantic::remote_journal::complete(self, attempt, receipt, corpus_digest).await
 	}
 }
 #[async_trait]
@@ -1137,6 +1150,23 @@ async fn changed_candidate_set_expires_cached_receipt_before_claiming_a_new_atte
 	let claim = trace.iter().position(|v| *v == "claim").unwrap();
 	assert!(expiry < claim);
 	assert!(trace.contains(&"complete"));
+}
+#[rstest]
+#[tokio::test]
+async fn expiring_a_stale_receipt_keeps_the_one_another_search_stored_since() {
+	let repo = Repository::new();
+	repo.cached("different candidates");
+	*repo.journal.superseded_by.lock().unwrap() = Some(cached_receipt(&digest(&json!([]))));
+	let receipt = search(&repo, "aidash://receiver", operation())
+		.await
+		.unwrap();
+	assert_eq!(receipt.candidate_digest, digest(&json!([])));
+	let trace = repo.trace.lock().unwrap();
+	assert!(trace.contains(&"expire_cache"));
+	assert!(
+		!trace.contains(&"claim"),
+		"the newer receipt answers without a second paid search"
+	);
 }
 #[rstest]
 #[case(true)]

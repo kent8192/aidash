@@ -23,6 +23,7 @@ struct DelayedReceipt {
 	inner: MemoryBlobStore,
 	written: Notify,
 	resume: Notify,
+	deletes: std::sync::atomic::AtomicU32,
 }
 
 #[async_trait::async_trait]
@@ -59,6 +60,10 @@ impl BlobStore for DelayedReceipt {
 	}
 
 	async fn delete(&self, tenant: &str, digest: Digest) -> aidash_application::Result<()> {
+		self.deletes
+			.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		// Slower than one database settlement may take.
+		tokio::time::sleep(Duration::from_millis(500)).await;
 		self.inner.delete(tenant, digest).await
 	}
 
@@ -197,6 +202,59 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 	let mut actual = Vec::new();
 	reader.read_to_end(&mut actual).await.unwrap();
 	assert_eq!(actual, bytes);
+	assert_eq!(
+		blobs.deletes.load(std::sync::atomic::Ordering::SeqCst),
+		0,
+		"published bytes stay"
+	);
+
+	// Bytes no catalogue row owns are deleted once, however long the store takes.
+	let unowned = b"bytes of an abandoned upload";
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let mut pending = store
+		.capabilities
+		.begin_object_for(
+			&mut tx,
+			"acme",
+			None,
+			"thread_attachment",
+			unowned.len() as u64,
+			false,
+		)
+		.await
+		.unwrap();
+	pending.write_block(unowned).await.unwrap();
+	blobs.resume.notify_one();
+	let sealed = pending.seal(None).await.unwrap();
+	let abandoned = sealed.digest().to_owned();
+	drop(sealed);
+	tx.rollback().await.unwrap();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		while native::query_scalar::<uuid::Uuid>(
+			&Query::select()
+				.column("id")
+				.from("core_blob_uploads")
+				.and_where(Expr::col("tenant").eq("acme"))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(store.control_pool.in_scope(&scope))
+		.await
+		.unwrap()
+		.is_some()
+		{
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+	})
+	.await
+	.expect("a slow store must not keep the reservation");
+	assert_eq!(blobs.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
+	assert!(
+		!blobs
+			.exists("acme", abandoned.parse().unwrap())
+			.await
+			.unwrap()
+	);
 }
 
 fn db_error(
@@ -221,8 +279,8 @@ fn fast_policy() -> crate::database::leased_settlement::SettlementPolicy {
 	}
 }
 
-#[test]
-fn transfer_state_classification_never_treats_bound_upload_as_never_dispatched() {
+/// A bound upload may already have reached the store, so it counts as sent.
+fn assert_bound_uploads_count_as_sent() {
 	use super::transfer::classify_transfer_state;
 	use crate::database::leased_settlement::AttemptState;
 
@@ -255,6 +313,7 @@ async fn transfer_release_reconciliation_retains_bound_transfers_and_defers_55p0
 	use std::sync::atomic::{AtomicU32, Ordering};
 	use uuid::Uuid;
 
+	assert_bound_uploads_count_as_sent();
 	let id = Uuid::now_v7();
 	let upload = Uuid::now_v7();
 	let unbound_fence = transfer_fence("acme", id, upload, false);

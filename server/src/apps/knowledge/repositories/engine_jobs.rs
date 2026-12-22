@@ -705,7 +705,8 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 }
 
 async fn process(store: &Store, id: Uuid) -> Result<bool> {
-	let Some((input, provider, bank, attempts, limit, claim, authority)) =
+	let started = tokio::time::Instant::now();
+	let Some((input, provider, bank, attempts, limit, claim, authority, timeout)) =
 		leased_settlement::retry_settlement(
 			"engine_job_claim",
 			SETTLE_POLICY,
@@ -807,7 +808,7 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 				.await?;
 				claim_tx.commit().await?;
 				Ok(Some((
-					input, provider, bank, attempts, limit, claim, authority,
+					input, provider, bank, attempts, limit, claim, authority, timeout,
 				)))
 			},
 		)
@@ -816,69 +817,120 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 	else {
 		return Ok(false);
 	};
+	let claimed_until =
+		started + std::time::Duration::from_secs(u64::try_from(timeout).unwrap_or_default());
 	let outcome = crate::database::labels::work(
 		input.work(),
 		execute(store, &bank, &provider, id, claim, &input, authority),
 	)
 	.await;
 	let (state, error, consumed) = settled(&outcome, attempts + 1 >= limit);
-	let detail = outcome.as_ref().err().map(error_detail);
-	let detail_ref = &detail;
-	let input_ref = &input;
+	let settlement = Settlement {
+		id,
+		claim,
+		state,
+		error,
+		detail: outcome.as_ref().err().map(error_detail),
+		attempts: (attempts + usize::from(consumed)) as i32,
+		closing: match &input {
+			Input::ClosingRun { run, .. } => Some(*run),
+			_ => None,
+		},
+	};
 	// Only this write restores an attempt the outcome did not use, and a crash leaves
 	// the attempt counted. Outages wait in bounded LeasedSettlement passes while
-	// 08007 stops immediately and lock contention respects the single deadline (#728, #2016).
-	settle_while_claimed_with_deadline(SETTLE_POLICY, |deadline| {
-		let detail = detail_ref.clone();
-		async move {
-			let mut tx = store.pool.begin(&MAINTENANCE).await?;
-			if lock_job_with_deadline(
-				tx.as_mut(),
-				Some(&deadline),
-				"engine_job_settlement",
-				id,
-				Some(claim),
-				None,
-			)
-			.await?
-			.is_none()
-			{
-				return tx.commit().await;
-			}
-			let written = native::query(
-				&Query::update()
-					.table(Alias::new("memory_engine_jobs"))
-					.value(Alias::new("state"), state)
-					.value(Alias::new("last_error"), error)
-					.value(Alias::new("last_error_detail"), detail)
-					.value(
-						Alias::new("attempts"),
-						(attempts + usize::from(consumed)) as i32,
-					)
-					.value(
-						Alias::new("next_attempt"),
-						Utc::now() + Duration::seconds(30),
-					)
-					.value(Alias::new("updated_at"), Utc::now())
-					.and_where(Expr::col("id").eq(Expr::value(id)))
-					.and_where(Expr::col("claim").eq(Expr::value(claim)))
-					.and_where(Expr::col("state").eq("running"))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?
-			.rows_affected();
-			if written == 1
-				&& state != "pending"
-				&& let Input::ClosingRun { run, .. } = input_ref
-			{
-				super::closing_prefixes::discard(&mut *tx, *run).await?;
-			}
-			tx.commit().await
-		}
+	// lock contention respects the single deadline (#728, #2016).
+	let settled = settle_while_claimed_with_deadline(SETTLE_POLICY, |deadline| {
+		settlement.store(store, deadline)
 	})
-	.await?;
-	Ok(outcome.is_ok())
+	.await;
+	match settled {
+		Ok(()) => Ok(outcome.is_ok()),
+		// The row is only busy, or the commit reply was lost. The claim fences the same
+		// write, so it goes on beside the sweep until the claim lapses instead of leaving
+		// the job `running` with an attempt it may never have used (ADR 0233 §2.3).
+		Err(error) if is_unsettled(&error) => {
+			let store = store.clone();
+			let window = claimed_until.saturating_duration_since(tokio::time::Instant::now());
+			tokio::spawn(async move {
+				let stored = leased_settlement::persist_result(
+					"engine_job_settlement",
+					SETTLE_POLICY,
+					window,
+					|deadline| settlement.store(&store, deadline),
+				)
+				.await;
+				if let Err(error) = stored {
+					tracing::warn!(job = %settlement.id, %error, "memory job outcome was not stored");
+				}
+			});
+			Ok(false)
+		}
+		Err(error) => Err(error),
+	}
+}
+
+/// Whether the outcome of a claimed job may still be missing from its row.
+fn is_unsettled(error: &Error) -> bool {
+	crate::database::retry::is_transient(error) || error.has_database_code("08007")
+}
+
+/// What a finished attempt leaves on its job, written only while the claim stands.
+struct Settlement {
+	id: Uuid,
+	claim: Uuid,
+	state: &'static str,
+	error: Option<&'static str>,
+	detail: Option<String>,
+	attempts: i32,
+	/// The closing Run whose kept prefix goes once the job is no longer pending.
+	closing: Option<Uuid>,
+}
+
+impl Settlement {
+	async fn store(&self, store: &Store, deadline: SettlementDeadline) -> Result<()> {
+		let mut tx = store.pool.begin(&MAINTENANCE).await?;
+		if lock_job_with_deadline(
+			tx.as_mut(),
+			Some(&deadline),
+			"engine_job_settlement",
+			self.id,
+			Some(self.claim),
+			None,
+		)
+		.await?
+		.is_none()
+		{
+			return tx.commit().await;
+		}
+		let written = native::query(
+			&Query::update()
+				.table(Alias::new("memory_engine_jobs"))
+				.value(Alias::new("state"), self.state)
+				.value(Alias::new("last_error"), self.error)
+				.value(Alias::new("last_error_detail"), self.detail.clone())
+				.value(Alias::new("attempts"), self.attempts)
+				.value(
+					Alias::new("next_attempt"),
+					Utc::now() + Duration::seconds(30),
+				)
+				.value(Alias::new("updated_at"), Utc::now())
+				.and_where(Expr::col("id").eq(Expr::value(self.id)))
+				.and_where(Expr::col("claim").eq(Expr::value(self.claim)))
+				.and_where(Expr::col("state").eq("running"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?
+		.rows_affected();
+		if written == 1
+			&& self.state != "pending"
+			&& let Some(run) = self.closing
+		{
+			super::closing_prefixes::discard(&mut *tx, run).await?;
+		}
+		tx.commit().await
+	}
 }
 
 fn is_outage_error(error: &Error) -> bool {

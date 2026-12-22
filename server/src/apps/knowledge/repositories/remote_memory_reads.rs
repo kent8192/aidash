@@ -277,19 +277,11 @@ pub(crate) async fn erase_entry_receipts_in(
 
 /// One source-invalidation transition. Locks serialize reply persistence, and
 /// exact operation/admission/digest membership erases only derived local copies.
+/// The transaction and its lock waits belong to the caller, which deletes the source.
 async fn invalidate_receipts_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	affected: SimpleExpr,
-) -> Result<()> {
-	invalidate_receipts_in_with_deadline(tx, tenant, affected, None).await
-}
-
-async fn invalidate_receipts_in_with_deadline(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	affected: SimpleExpr,
-	deadline: Option<&SettlementDeadline>,
 ) -> Result<()> {
 	let scope = Expr::col("tenant")
 		.eq(Expr::value(tenant))
@@ -300,15 +292,7 @@ async fn invalidate_receipts_in_with_deadline(
 		.from(Alias::new("semantic_remote_operations"))
 		.and_where(scope.clone())
 		.order_by(Alias::new("id"), Order::Asc);
-	let guard = match deadline {
-		Some(deadline) => Some(
-			deadline
-				.begin_lock("remote_memory_invalidate", &mut *tx)
-				.await?,
-		),
-		None => None,
-	};
-	let held = crate::database::lock_order::query_all(
+	crate::database::lock_order::query_all(
 		&mut *tx,
 		crate::database::lock_order::LockResource::SemanticRemoteOperations,
 		vec![crate::database::lock_order::LockKey::All],
@@ -318,15 +302,7 @@ async fn invalidate_receipts_in_with_deadline(
 		None,
 		Some("id"),
 	)
-	.await;
-	match guard {
-		Some(guard) => {
-			guard.settle(&mut *tx, held).await?;
-		}
-		None => {
-			held?;
-		}
-	}
+	.await?;
 	let c = |t: &str, f: &str| Expr::col((Alias::new(t), Alias::new(f)));
 	let journals = Query::select()
 		.expr(Expr::value(1_i32))

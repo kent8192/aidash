@@ -1067,7 +1067,7 @@ async fn a_slow_revocation_leaves_the_release_only_the_rest_of_the_budget() {
 async fn a_deferred_release_is_swept_again_until_the_lease_expires() {
 	let fence = sample_fence(Uuid::now_v7(), 1);
 	let deferred = ReconciliationOutcome::DeferredForNextSweep {
-		fence,
+		fence: fence.clone(),
 		revocation_key: "rev".into(),
 		revoked: true,
 	};
@@ -1078,7 +1078,9 @@ async fn a_deferred_release_is_swept_again_until_the_lease_expires() {
 		let outcome = if first {
 			deferred.clone()
 		} else {
-			ReconciliationOutcome::Released { fence }
+			ReconciliationOutcome::Released {
+				fence: fence.clone(),
+			}
 		};
 		async move { Ok(outcome) }
 	})
@@ -1097,4 +1099,51 @@ async fn a_deferred_release_is_swept_again_until_the_lease_expires() {
 	.unwrap();
 	assert_eq!(busy, deferred);
 	assert_eq!(started.elapsed(), Duration::from_millis(1_500));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_obtained_result_is_saved_through_contention_and_a_lost_commit_reply() {
+	let tries = AtomicU32::new(0);
+	let policy = SettlementPolicy {
+		retry: crate::database::retry::Bounded {
+			max_attempts: 1,
+			..DEFAULT_POLICY.retry
+		},
+		..DEFAULT_POLICY
+	};
+	let saved = persist_result("result_probe", policy, Duration::from_secs(5), |_| {
+		let tried = tries.fetch_add(1, Ordering::Relaxed);
+		async move {
+			match tried {
+				0 => Err(db_error("55P03", DatabaseErrorKind::Transaction, "busy")),
+				1 => Err(db_error("08007", DatabaseErrorKind::Connection, "lost")),
+				_ => Ok("saved"),
+			}
+		}
+	})
+	.await
+	.unwrap();
+	assert_eq!(saved, "saved");
+	assert_eq!(tries.load(Ordering::Relaxed), 3);
+
+	// A refusal that waiting cannot cure ends the save at once.
+	let refusals = AtomicU32::new(0);
+	let refused = persist_result("result_probe", policy, Duration::from_secs(5), |_| {
+		refusals.fetch_add(1, Ordering::Relaxed);
+		async { Err::<(), _>(Error::Forbidden) }
+	})
+	.await
+	.unwrap_err();
+	assert!(matches!(refused, Error::Forbidden));
+	assert_eq!(refusals.load(Ordering::Relaxed), 1);
+
+	// Lasting contention ends with the window and reports its own cause.
+	let started = tokio::time::Instant::now();
+	let busy = persist_result("result_probe", policy, Duration::from_secs(1), |_| async {
+		Err::<(), _>(db_error("55P03", DatabaseErrorKind::Transaction, "busy"))
+	})
+	.await
+	.unwrap_err();
+	assert!(busy.has_database_code("55P03"));
+	assert!(started.elapsed() < Duration::from_secs(1));
 }

@@ -544,6 +544,12 @@ pub fn digest(bytes: &[u8]) -> String {
 pub fn validate_path(path: &str) -> Result<()> {
 	aidash_domain::registry::rules::validate_path(path).map_err(Into::into)
 }
+/// A reservation held for its release, and the stored bytes no catalogue row owns.
+struct LockedRelease {
+	tx: crate::database::native::Transaction,
+	orphan: Option<aidash_domain::capabilities::Digest>,
+}
+
 #[derive(Clone, Copy)]
 enum Release<'a> {
 	Expired,
@@ -806,20 +812,49 @@ impl Runtime {
 		release: Release<'_>,
 		policy: SettlementPolicy,
 	) -> std::result::Result<bool, SettlementError> {
-		leased_settlement::retry_settlement("capability_object_release", policy, |deadline| {
-			self.release_upload_once(pool, tenant, id, release, deadline)
-		})
-		.await
+		let locked =
+			leased_settlement::retry_settlement("capability_object_release", policy, |deadline| {
+				self.lock_release(pool, tenant, id, release, deadline)
+			})
+			.await?;
+		let Some(locked) = locked else {
+			return Ok(false);
+		};
+		// The locks keep publication and collection away while the store deletes, so
+		// the transaction stays open, but the delete is no part of the database retry:
+		// it takes as long as the store needs and a refused write never repeats it.
+		// A failure from here on leaves the reservation for the next release.
+		self.finish_release(locked, tenant, id)
+			.await
+			.map_err(
+				|error| match leased_settlement::classify_commit_outcome(&error) {
+					outcome @ CommitOutcome::ConfirmedRollback => SettlementError::RetryExhausted {
+						error,
+						outcome,
+						attempts: 1,
+					},
+					outcome @ (CommitOutcome::UnknownLostReply
+					| CommitOutcome::RollbackUnconfirmed) => SettlementError::AmbiguousCommit {
+						error,
+						outcome,
+						attempts: 1,
+					},
+					CommitOutcome::Failed => SettlementError::NonRetryable { error, attempts: 1 },
+				},
+			)?;
+		Ok(true)
 	}
 
-	async fn release_upload_once(
+	/// Hold the reservation and its blob against publication and collection.
+	/// `None` means another owner has them, or nothing is left to release.
+	async fn lock_release(
 		&self,
 		pool: &crate::database::native::Pool,
 		tenant: &str,
 		id: Uuid,
 		release: Release<'_>,
 		deadline: SettlementDeadline,
-	) -> Result<bool> {
+	) -> Result<Option<LockedRelease>> {
 		if deadline.remaining_lock_timeout().is_none() {
 			return Err(Error::SweepBusy("capability_object_release"));
 		}
@@ -840,7 +875,7 @@ impl Runtime {
 		.await;
 		let acquired = guard.settle(tx.as_mut(), held).await?;
 		if !acquired {
-			return Ok(false);
+			return Ok(None);
 		}
 		let mut reservation = Query::select();
 		reservation
@@ -870,13 +905,14 @@ impl Runtime {
 		.await;
 		let digest: Option<Option<String>> = guard.settle(tx.as_mut(), held).await?;
 		let hash = match (digest, release) {
-			(None, Release::Expired) => return Ok(false),
+			(None, Release::Expired) => return Ok(None),
 			// A store may finish a put after the expiry sweep. Reconcile that
 			// digest once more, still under the normal publication lock and
 			// only if no later reservation or committed catalogue row owns it.
 			(None, Release::Abandoned(late)) => late.map(str::to_owned),
 			(Some(hash), _) => hash,
 		};
+		let mut orphan = None;
 		if let Some(hash) = hash {
 			let lock = format!("core-blob:{tenant}:{hash}");
 			let guard = deadline
@@ -894,7 +930,7 @@ impl Runtime {
 			.await;
 			let acquired = guard.settle(tx.as_mut(), held).await?;
 			if !acquired {
-				return Ok(false);
+				return Ok(None);
 			}
 			let committed: Option<String> = crate::database::native::query_scalar(
 				&Query::select()
@@ -907,11 +943,20 @@ impl Runtime {
 			.scalar_optional(&mut *tx)
 			.await?;
 			if committed.is_none() && !other_writer(&mut tx, tenant, &hash, id).await? {
-				let digest = hash
-					.parse()
-					.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-				self.blob_store().await?.delete(tenant, digest).await?;
+				orphan = Some(
+					hash.parse()
+						.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?,
+				);
 			}
+		}
+		leased_settlement::detach(tx.as_mut()).await?;
+		Ok(Some(LockedRelease { tx, orphan }))
+	}
+
+	async fn finish_release(&self, locked: LockedRelease, tenant: &str, id: Uuid) -> Result<()> {
+		let LockedRelease { mut tx, orphan } = locked;
+		if let Some(digest) = orphan {
+			self.blob_store().await?.delete(tenant, digest).await?;
 		}
 		crate::database::native::query(
 			&Query::delete()
@@ -948,7 +993,7 @@ impl Runtime {
 				Err(error) => return Err(error.into()),
 			}
 		}
-		Ok(true)
+		Ok(())
 	}
 	/// Remove durable local upload intents and spools for a deleted Tenant.
 	pub(crate) async fn purge_tenant_intents(

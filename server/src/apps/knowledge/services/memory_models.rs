@@ -3,6 +3,7 @@ use super::native_memory::definition;
 use crate::apps::execution::repositories::model_calls;
 use crate::apps::identity::repositories::budgets;
 use crate::apps::knowledge::repositories::{access::Lease, native_memory::bank_id};
+use crate::database::leased_settlement;
 use crate::{Error, Result, database::native, registry::Entry, store::Store};
 use aidash_application::{
 	ports::{EmbeddingProvider, memory::*},
@@ -28,6 +29,10 @@ use uuid::Uuid;
 mod cache;
 mod origins;
 use origins::{Authorities, OriginLease};
+
+/// How long a paid model answer keeps being saved. An engine job claim leaves
+/// the same time after its last call.
+const SAVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) struct Models {
 	pub(crate) remote: Option<super::remote_memory_models::Origin>,
@@ -998,9 +1003,24 @@ impl Models {
 		tx.commit().await?;
 		Ok(Prepared::Reserved(Reservation { id, prior_attempts }))
 	}
+	/// Save a paid answer. The save repeats through contention and outages,
+	/// because a lost answer would be asked, and paid for, again (ADR 0233 §1).
 	pub async fn settle<T: Serialize>(
 		&self,
 		reservation: Reservation,
+		output: &Produced<T>,
+	) -> Result<()> {
+		leased_settlement::persist_result(
+			"memory_model_settlement",
+			leased_settlement::DEFAULT_POLICY,
+			SAVE_WINDOW,
+			|_| self.settle_once(reservation.id, output),
+		)
+		.await
+	}
+	async fn settle_once<T: Serialize>(
+		&self,
+		reservation: Uuid,
 		output: &Produced<T>,
 	) -> Result<()> {
 		let mut tx = self
@@ -1030,12 +1050,12 @@ impl Models {
 		attempt_query
 			.column(reinhardt::query::ColumnRef::Asterisk)
 			.from(Alias::new("memory_model_attempts"))
-			.and_where(Expr::col("id").eq(Expr::value(reservation.id)))
+			.and_where(Expr::col("id").eq(Expr::value(reservation)))
 			.and_where(Expr::col("operation_id").eq(Expr::value(self.operation)));
 		let attempt = crate::database::lock_order::query_one(
 			tx.as_mut(),
 			crate::database::lock_order::LockResource::MemoryModelAttempts,
-			vec![crate::database::lock_order::LockKey::Uuid(reservation.id)],
+			vec![crate::database::lock_order::LockKey::Uuid(reservation)],
 			crate::database::lock_order::LockMode::Update,
 			None,
 			attempt_query,
@@ -1097,7 +1117,7 @@ impl Models {
 					Alias::new("output"),
 					Expr::value(serde_json::to_value(output)?),
 				)
-				.and_where(Expr::col("id").eq(Expr::value(reservation.id)))
+				.and_where(Expr::col("id").eq(Expr::value(reservation)))
 				.and_where(Expr::col("state").eq("pending"))
 				.to_string(PostgresQueryBuilder),
 		)

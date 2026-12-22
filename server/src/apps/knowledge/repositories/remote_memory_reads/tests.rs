@@ -589,12 +589,41 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 		else {
 			panic!("new operation requires attempt")
 		};
-		journal::complete(&repository, &attempt, &receipt, "fixture")
+		// The durable rows, not a missing receipt, say whether the attempt was sent.
+		let durable = async || {
+			use crate::apps::knowledge::repositories::remote_journal::attempt_state;
+			let (operation_state, external): (String, String) = sqlx::query_as(
+				"SELECT o.state,a.state FROM semantic_remote_operations o JOIN semantic_remote_attempts a ON a.id=o.attempt_id WHERE o.id=$1",
+			)
+			.bind(operation.id)
+			.fetch_one(pool)
 			.await
 			.unwrap();
+			attempt_state(&operation_state, Some(&external), false)
+		};
+		use crate::database::leased_settlement::AttemptState;
+		assert_eq!(durable().await, AttemptState::ReservedNeverDispatched);
+		journal::dispatched(&repository, &attempt, &serde_json::json!([]))
+			.await
+			.unwrap();
+		assert_eq!(durable().await, AttemptState::DispatchedOutcomeUnknown);
+		// A lost commit reply makes the search save the same receipt again.
+		for _ in 0..2 {
+			repository
+				.save(&attempt, &receipt, "fixture")
+				.await
+				.unwrap();
+		}
+		assert_eq!(durable().await, AttemptState::ReceiptCommitted);
 	}
 	let completed = repository.bound(operation.id).await.unwrap();
 	if blocked_state != Some("PENDING") {
+		// Expiring what an older attempt stored keeps this receipt.
+		repository
+			.expire_cached(operation.id, completed.fence - 1)
+			.await
+			.unwrap();
+		assert_eq!(repository.bound(operation.id).await.unwrap().state, "READY");
 		assert!(
 			completed.fence > prepared.fence,
 			"real Home claim advances shared fence"

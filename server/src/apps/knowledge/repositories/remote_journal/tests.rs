@@ -48,8 +48,8 @@ fn sample_state(id: Uuid, fence: i64, state: &str) -> State {
 	}
 }
 
-#[test]
-fn attempt_state_fails_closed_for_dispatched_uncertain_and_active_operations() {
+/// Dispatched, uncertain and unrecorded attempts all count as sent.
+fn assert_states_fail_closed() {
 	assert_eq!(
 		attempt_state("PENDING", Some("RESERVING"), false),
 		AttemptState::ReservedNeverDispatched
@@ -184,6 +184,7 @@ async fn run_settlement_retries_55p03_and_40p01_and_halts_on_08007() {
 
 #[tokio::test]
 async fn reconcile_attempt_release_never_releases_dispatched_or_uncertain_attempts() {
+	assert_states_fail_closed();
 	let op_id = Uuid::now_v7();
 	let record_v1 = sample_state(op_id, 1, "ACTIVE");
 	let record_v2 = sample_state(op_id, 2, "ACTIVE");
