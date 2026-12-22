@@ -23,7 +23,7 @@ use crate::apps::knowledge::repositories::{
 	bindings, memory_reads,
 	memory_scope::{NativePhases, Scope},
 };
-use crate::apps::knowledge::services::memory_models::Models;
+use crate::apps::knowledge::services::memory_models::{Models, PreparedModels};
 
 const MAX_NODE_BANKS: usize = 256;
 
@@ -142,21 +142,20 @@ async fn run_source_query_once(
 					scope(store, &mut lease, bank, "memory.read").await?;
 					bank_provider(&mut lease, bank, &binding.provider).await?;
 					let models = query_models(
-						store, &mut lease, &binding, bank, &policy, run.id, cycle, operation,
-						&query, mode,
+						store, &mut lease, &binding, bank, &policy, run.id, operation, &query, mode,
 					)
 					.await?;
 					let engine = Engine {
 						provider: &binding.provider,
 						policy: &policy,
-						models: &models,
+						models: models.models(),
 					};
 					let candidates = engine
 						.source_query_candidates(
 							&mut Scope {
 								store,
 								lease: &mut lease,
-								models: &models,
+								models: models.models(),
 								delivered: &mut Vec::new(),
 								start_keyword_scores: None,
 								reopened: false,
@@ -170,7 +169,13 @@ async fn run_source_query_once(
 				}
 				.await;
 				saved.drain(&mut lease);
-				lease.finish(loaded).await
+				let Some((models, candidates)) = lease.finish(loaded).await? else {
+					return Ok(None);
+				};
+				let mut models = models.resolve_origins(outside).await?;
+				models.work_run = Some(run.id);
+				models.cycle = cycle;
+				Ok(Some((models, candidates)))
 			}
 			.await;
 			match prepared {
@@ -407,17 +412,16 @@ async fn query_models(
 	bank: &Bank,
 	policy: &Policy,
 	run: Uuid,
-	cycle: i32,
 	operation: Uuid,
 	query: &SourceQuery,
 	mode: SourceQueryMode,
-) -> Result<Models> {
+) -> Result<PreparedModels> {
 	let digest = content_digest(&serde_json::to_string(&(
 		mode == SourceQueryMode::Semantic,
 		bank,
 		query,
 	))?);
-	let mut models = Models::resolve_node_query(
+	Models::resolve_node_query(
 		store,
 		lease,
 		binding.provider.clone(),
@@ -427,8 +431,5 @@ async fn query_models(
 		digest,
 		run,
 	)
-	.await?;
-	models.work_run = Some(run);
-	models.cycle = cycle;
-	Ok(models)
+	.await
 }

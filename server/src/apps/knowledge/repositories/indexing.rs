@@ -55,7 +55,8 @@ struct Cleanup {
 struct UnitEmbedding {
 	store: Store,
 	replacement: Option<super::paid::Replacement>,
-	models: crate::semantic::services::memory_models::Models,
+	entry: Uuid,
+	models: crate::semantic::services::memory_models::PreparedModels,
 	role: aidash_domain::registry::EntityRef,
 	text: String,
 	allowance: aidash_application::ports::memory::Allowance,
@@ -69,11 +70,19 @@ impl embedding::PendingEmbedding for UnitEmbedding {
 		let Self {
 			store,
 			replacement,
-			mut models,
+			entry,
+			models,
 			role,
 			text,
 			allowance,
 		} = *self;
+		let mut models = models.resolve_origins(outside).await?;
+		models.embedding_origin = Some(crate::generation::embedding::Origin::Index(entry));
+		// A switch replays a saved vector without asking the models, so refuse
+		// a revoked origin before it can replay one or record an attempt.
+		if replacement.is_some() {
+			models.require_origins(outside, None).await?;
+		}
 		super::paid::run_index(&store, replacement, |dispatch| async move {
 			models.embedding_dispatch = dispatch;
 			let produced = models.embed(outside, &role, &text, allowance).await?;
@@ -759,25 +768,21 @@ impl SemanticIndexingSession for Session<'_> {
 			if Some(origin.revision) != row.metadata["unit_revision"].as_i64() {
 				return Err(Error::Forbidden.into());
 			}
-			let mut models =
-				crate::semantic::services::memory_models::Models::resolve_index_origin(
-					&self.store,
-					&mut self.lease,
-					provider,
-					bank,
-					policy.clone(),
-					crate::semantic::native_memory::request_id(entry, &key)?,
-					aidash_domain::semantic::indexing::content_digest(&key),
-					&origin.runs,
-				)
-				.await?;
-			models.embedding_origin = Some(crate::generation::embedding::Origin::Index(entry));
-			if self.replacement.is_some() {
-				models.require_origins(None).await?;
-			}
+			let models = crate::semantic::services::memory_models::Models::resolve_index_origin(
+				&self.store,
+				&mut self.lease,
+				provider,
+				bank,
+				policy.clone(),
+				crate::semantic::native_memory::request_id(entry, &key)?,
+				aidash_domain::semantic::indexing::content_digest(&key),
+				&origin.runs,
+			)
+			.await?;
 			return Ok(Box::new(UnitEmbedding {
 				store: self.store.clone(),
 				replacement: self.replacement.take(),
+				entry,
 				models,
 				role: role.clone(),
 				text: text.to_owned(),

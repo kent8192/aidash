@@ -3,7 +3,11 @@ pub(crate) mod conductor;
 #[doc(hidden)]
 #[path = "execution/testing.rs"]
 pub mod testing;
-use super::{access::Access, catalog, identity::SubjectIdentity};
+use super::{
+	access::{Access, Within},
+	catalog,
+	identity::SubjectIdentity,
+};
 use crate::apps::identity::repositories::execution::Grant;
 use crate::{
 	Error, Result,
@@ -153,6 +157,23 @@ pub(crate) async fn with_run_access<T>(
 		work,
 	)
 	.await
+}
+
+/// [`with_run_access`] for a caller whose own future must be `Send`.
+pub(crate) fn with_run_access_boxed<'o, T: Send + 'o>(
+	outside: &'o mut aidash_application::OutsideTx,
+	store: &'o Store,
+	run: &'o crate::domain::RunMetadata,
+	durable_audit: bool,
+	work: impl for<'a> FnOnce(
+		&'a mut Access,
+		Within<'a, 'o>,
+	) -> futures_util::future::BoxFuture<'a, Result<T>>
+	+ Send
+	+ 'o,
+) -> futures_util::future::BoxFuture<'o, Result<Option<T>>> {
+	let setup = Box::pin(access_for_run_with_mode(store, run, durable_audit, false));
+	Access::scoped_boxed(outside, setup, work)
 }
 
 pub(crate) async fn access_for_run(
