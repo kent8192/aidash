@@ -1106,9 +1106,15 @@ pub(crate) async fn start_with(
 	};
 	// The Card Writer verifies the wait like any other Conductor wait
 	// (ADR 0240 §6): the Duty's Run is new, so no other transaction holds it.
-	if let Some((denial, _)) =
-		conductor::requests::conductor_wait(&f.store, &mut **access.tx, &run, Some(wait), &tasks)
-			.await?
+	if let Some((denial, _)) = conductor::requests::conductor_wait(
+		&f.store,
+		&mut **access.tx,
+		&run,
+		true,
+		Some(wait),
+		&tasks,
+	)
+	.await?
 	{
 		return Err(Error::ConductorWaitDenied(Box::new(denial)));
 	}

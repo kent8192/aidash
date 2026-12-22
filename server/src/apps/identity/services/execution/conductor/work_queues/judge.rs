@@ -4398,7 +4398,7 @@ async fn apply_judgment_in_tx(
 	candidate: &JudgeCandidate,
 	decision: AppliedDecision<'_>,
 	snapshot: Option<&evidence::Snapshot>,
-	manifests: Option<Result<storage::LivePodManifests>>,
+	manifests: Option<Result<storage::FetchedFiles>>,
 	is_paid: bool,
 	requests: Option<&mut super::super::requests::CardLedger>,
 ) -> Result<ApplyOutcome> {

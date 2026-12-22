@@ -3,6 +3,7 @@
 //! input, and a finished Run stops its foreground commands but leaves its
 //! Background processes running.
 use super::*;
+use reinhardt::query::ExprTrait as _;
 
 fn background(command: &str, notify: bool) -> Value {
 	json!({"idempotency_key":Uuid::new_v4(),"command":command,"expected_revision":1,

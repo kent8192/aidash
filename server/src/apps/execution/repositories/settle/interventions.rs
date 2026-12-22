@@ -176,7 +176,12 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 	{
 		// Reserve the FK parent before inbox admission. Any conflict rolls the
 		// entire turn back, including provisional receipts.
-		crate::apps::execution::models::RunInput::reserve_recipient(&mut *tx, recipient).await?;
+		crate::apps::execution::models::RunInput::reserve_recipient(
+			&mut *tx,
+			recipient,
+			crate::database::lock_order::LockMode::KeyShare,
+		)
+		.await?;
 		crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
 			&mut *tx, recipient, card,
 		)

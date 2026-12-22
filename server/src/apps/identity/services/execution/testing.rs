@@ -829,7 +829,12 @@ pub async fn reconcile_pass(f: &Federation) -> Result<()> {
 pub async fn deliver_notice(f: &Federation, run: Uuid, content: &str, key: &str) -> Result<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut tx = f.store.pool.begin(&scope).await?;
-	crate::apps::execution::models::RunInput::reserve_recipient(&mut *tx, run).await?;
+	crate::apps::execution::models::RunInput::reserve_recipient(
+		&mut *tx,
+		run,
+		crate::database::lock_order::LockMode::KeyShare,
+	)
+	.await?;
 	conductor::work_queues::deliver_notice_in(
 		&f.store,
 		&mut *tx,
@@ -894,6 +899,8 @@ pub async fn participant_wait(
 	let participant = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
 	let decision =
 		conductor::requests::participant_wait(&f.store, &mut *tx, &participant, request).await?;
+	// A save of this Run can follow in the same transaction.
+	crate::apps::execution::models::RunInput::queue_receiver(&mut *tx, run).await?;
 	tx.rollback().await?;
 	Ok(decision)
 }
@@ -927,7 +934,7 @@ pub async fn conductor_wait_around(
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let conductor = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
-	let ledger = requests::wait_ledger(&f.store, &mut *tx, &conductor).await?;
+	let ledger = requests::wait_ledger(&f.store, &mut *tx, &conductor, true).await?;
 	reconciled.await;
 	let denial = match &ledger {
 		Some(ledger) => {
@@ -935,6 +942,10 @@ pub async fn conductor_wait_around(
 		}
 		None => None,
 	};
+	if denial.is_none() {
+		// The save of the wait, or the completion, writes the Conductor's Run.
+		crate::apps::execution::models::RunInput::queue_receiver(&mut *tx, run).await?;
+	}
 	decided.await;
 	tx.rollback().await?;
 	Ok(denial.map(|(denial, _)| denial))

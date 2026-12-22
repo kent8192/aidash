@@ -208,15 +208,32 @@ impl RunInput {
 	}
 
 	/// Protect the recipient FK parent before admission takes the leaf inbox lock.
+	/// `lock` is the strongest lock this transaction asks for on the Run: a held
+	/// one never gets stronger (ADR 0256).
 	pub(crate) async fn reserve_recipient(
 		tx: &mut dyn TransactionExecutor,
 		recipient: Uuid,
+		lock: LockMode,
 	) -> Result<()> {
+		// Admission writes the flag of a Run from before the input ledger.
+		let ready = crate::database::native::query_scalar::<bool>(
+			&Query::select()
+				.column("ledger_worker_ready")
+				.from("task_executions")
+				.and_where(Expr::col("id").eq(Expr::value(recipient)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		let lock = match ready {
+			Some(false) => lock.max(LockMode::NoKeyUpdate),
+			_ => lock,
+		};
 		lock_order::scalar_one::<Uuid>(
 			tx,
 			LockResource::TaskExecutions,
 			vec![LockKey::Uuid(recipient)],
-			LockMode::KeyShare,
+			lock,
 			Some(NonBlocking::Nowait),
 			Query::select()
 				.column("id")

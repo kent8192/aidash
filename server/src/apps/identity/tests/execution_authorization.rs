@@ -9823,7 +9823,7 @@ async fn node_deletion_waits_for_a_subnode_write_before_publishing_run_controls(
 	}
 	// A member's write keeps this shared lock until its event is published.
 	let mut write = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	use reinhardt::query::Query;
+	use reinhardt::query::{PostgresQueryBuilder, Query};
 	aidash_server::database::lock_order::scalar_one::<Uuid>(
 		write.as_mut(),
 		aidash_server::database::lock_order::LockResource::Subnodes,
