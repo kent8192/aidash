@@ -1114,7 +1114,7 @@ class HostReceiptContinuationTests(unittest.TestCase):
         self.addCleanup(tree.cleanup)
         return tree
 
-    def test_rejects_raw_team_wait_and_wait_seconds_receipt_keys(self):
+    def test_rejects_raw_team_wait_receipt_keys(self):
         for relative, snippet in (
             (
                 f"{self.BASE}/work_queues.rs",
@@ -1122,7 +1122,7 @@ class HostReceiptContinuationTests(unittest.TestCase):
             ),
             (
                 f"{self.BASE}/work_queues/readings.rs",
-                'fn r(out: &mut Value) { out["wait_seconds"] = json!(0); }\n',
+                'fn r(out: &mut Value) { out["team_wait"] = json!(true); }\n',
             ),
             (
                 f"{self.BASE}/teams.rs",
@@ -1132,16 +1132,10 @@ class HostReceiptContinuationTests(unittest.TestCase):
                 f"{self.BASE}.rs",
                 'fn r(out: &mut Value) { out["team_wait"] = json!(false); }\n',
             ),
-            # The plain Thread wait is built outside the conductor.
-            (
-                "crates/aidash-application/src/tools.rs",
-                'fn wait(seconds: u64) -> Value { json!({"wait_seconds": seconds}) }\n',
-            ),
-            # Closed arguments do not cover the receipt that follows them.
+            # The name of the variable that holds a receipt excuses nothing.
             (
                 f"{self.BASE}/nodes.rs",
-                'fn r() -> Value { let arguments = json!({"wait_seconds": 0}); poll(arguments); '
-                'json!({"team_wait": true}) }\n',
+                'fn r() -> Value { let input = json!({"team_wait": true}); input }\n',
             ),
         ):
             with self.subTest(relative=relative):
@@ -1167,8 +1161,12 @@ class HostReceiptContinuationTests(unittest.TestCase):
                     out.get("team_wait") == Some(&json!(true)) && out["wait_seconds"] == 0
                 }
                 async fn poll(id: Uuid) -> Result<Value> {
-                    let arguments = json!({"operation_id": id, "wait_seconds": 0});
-                    call(arguments).await
+                    call(json!({"operation_id": id, "wait_seconds": 0})).await
+                }
+                async fn poll_in_steps(id: Uuid) -> Result<Value> {
+                    let mut request = json!({"operation_id": id});
+                    request["wait_seconds"] = json!(0);
+                    call(request).await
                 }
                 #[cfg(test)]
                 mod tests {
@@ -1180,11 +1178,6 @@ class HostReceiptContinuationTests(unittest.TestCase):
         tree.write(
             f"{self.BASE}.rs",
             'fn failed(out: &mut Value) { ToolOutcome::Handoff(HandoffOutcome::DispatchFailed).write_receipt(out); }\n',
-        )
-        # Tool-call arguments outside the conductor are not receipts.
-        tree.write(
-            "crates/aidash-harness/src/agent.rs",
-            'fn poll(id: Uuid) -> Value { json!({"operation_id": id, "wait_seconds": 0}) }\n',
         )
         self.assertEqual(static_checks.check_host_receipt_continuations(tree.root), [])
 
@@ -1230,6 +1223,24 @@ class WorkQueueRequestIntakeTests(unittest.TestCase):
                 ),
             ),
             (
+                # The older contract's relay belongs to the intake as well.
+                f"{self.BASE}/work_queues.rs",
+                textwrap.dedent(
+                    """\
+                    async fn item(op: &str) -> Result<Value> {
+                        if matches!(op, "topology_request" | "conductor_ask") {
+                            if contract(store, tx, card).await?.is_none() {
+                                relay_run_text(store, tx, conductor, &msg, key, run.id, cause).await?;
+                                return Ok(json!({}));
+                            }
+                            return super::requests::intake::participant_request(access, f, state, call).await;
+                        }
+                        Ok(json!({}))
+                    }
+                    """
+                ),
+            ),
+            (
                 f"{self.BASE}/work_queues.rs",
                 'fn item(op: &str) -> bool { if op == "conductor_ask" { return true; } false }\n',
             ),
@@ -1258,6 +1269,21 @@ class WorkQueueRequestIntakeTests(unittest.TestCase):
                 #[cfg(test)]
                 mod tests {
                     fn shape() { if op == "topology_request" { notify_run_caused(x); } }
+                }
+                """
+            ),
+        )
+        # The intake decides which contract the Card runs, so its own relay for
+        # the older one is no bypass.
+        tree.write(
+            f"{self.BASE}/requests/intake.rs",
+            textwrap.dedent(
+                """\
+                async fn participant_request(op: &str) -> Result<Value> {
+                    if op == "topology_request" && contract(store, tx, card).await?.is_none() {
+                        return relay_run_text(store, tx, conductor, &msg, key, run.id, cause).await;
+                    }
+                    Ok(json!({}))
                 }
                 """
             ),

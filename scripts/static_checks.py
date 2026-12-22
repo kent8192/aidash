@@ -1019,66 +1019,41 @@ def check_conductor_queue_writes(root):
     return errors
 
 
-_CONTINUATION_KEY = r'"(?:team_wait|wait_seconds)"'
-# A write of a continuation key: an object field, an indexed assignment, or a map edit.
-# Reading one (`receipt.get("team_wait")`, `receipt["team_wait"] == false`) is allowed.
-HOST_RECEIPT_CONTINUATION_KEY = re.compile(
-    rf"{_CONTINUATION_KEY}\s*:(?!:)"
-    rf"|\[\s*{_CONTINUATION_KEY}\s*\]\s*=(?![=>])"
-    rf"|\.\s*(?:insert|entry|remove)\s*\(\s*{_CONTINUATION_KEY}"
+# A write of the team wait key: an object field, an indexed assignment, or a map edit.
+# Reading it (`receipt.get("team_wait")`, `receipt["team_wait"] == false`) is allowed.
+HOST_RECEIPT_TEAM_WAIT = re.compile(
+    r'"team_wait"\s*:(?!:)'
+    r'|\[\s*"team_wait"\s*\]\s*=(?![=>])'
+    r'|\.\s*(?:insert|entry|remove)\s*\(\s*"team_wait"'
 )
-# `json!({..})` that builds the arguments of a tool call, not a receipt.
-TOOL_ARGUMENTS_LITERAL = re.compile(
-    r"\b(?:arguments|args|input)\s*(?::\s*Value\s*)?[=:]\s*(?:serde_json\s*::\s*)?$"
-)
-# Host receipt builders outside the conductor.
-HOST_RECEIPT_SOURCES = ("crates/aidash-application/src/tools.rs",)
-
-
-def _in_tool_arguments(source, offset):
-    """Whether `offset` lies in a `json!(..)` bound to tool-call arguments."""
-    start = source.rfind("json!", 0, offset)
-    if start < 0 or not TOOL_ARGUMENTS_LITERAL.search(source[:start]):
-        return False
-    depth = 0
-    for ch in source[start:offset]:
-        depth += (ch == "(") - (ch == ")")
-    return depth > 0
 
 
 def check_host_receipt_continuations(root):
-    """Host tool receipts announce continuations only through typed domain outcomes (ADR 0240 §4).
+    """Host tool receipts announce a team wait only through typed domain outcomes (ADR 0240 §4).
 
-    A raw `"team_wait"` / `"wait_seconds"` key in a conductor receipt builder let a
-    handler contradict itself (`team_wait: false` with `wait_seconds: 3600`, or
-    `wait_seconds: 0`) and park a Participant that still had work (defects #7, #8).
-    Receipts must come from `ToolOutcome::receipt` / `write_receipt`. Reading a
-    receipt and building a tool call's arguments (such as an operation poll with
-    `wait_seconds: 0`) are not receipt writes and stay allowed.
+    A raw `"team_wait"` key in a conductor receipt builder let a handler
+    contradict itself (`team_wait: false` with `wait_seconds: 3600`) and park a
+    Participant that still had work (defects #7, #8). Receipts must come from
+    `ToolOutcome::receipt` / `write_receipt`. Reading a receipt stays allowed.
+
+    Only `team_wait` is checked: no tool takes it as an argument, so a write of
+    it is always a receipt. `wait_seconds` is a receipt field and an argument
+    (an operation poll) alike, and telling them apart needs the callee's type,
+    not a variable name. There the type is the guard: `ToolContinuation` writes
+    it and the Run reads it, and a team receipt without `team_wait` never parks.
     """
-    sources = list(_conductor_production_sources(root))
+    sources = [(f"{CONDUCTOR_DIR}/{rel}", cleaned) for rel, cleaned in _conductor_production_sources(root)]
     parent = root / f"{CONDUCTOR_DIR}.rs"
     if parent.exists():
-        sources.append(("", _strip_cfg_test_items(_strip_comments(parent.read_text()))))
-    sources = [
-        (f"{CONDUCTOR_DIR}/{rel}" if rel else f"{CONDUCTOR_DIR}.rs", cleaned)
-        for rel, cleaned in sources
-    ]
-    for name in HOST_RECEIPT_SOURCES:
-        if (root / name).exists():
-            cleaned = _strip_cfg_test_items(_strip_comments((root / name).read_text()))
-            sources.append((name, cleaned))
+        sources.append((f"{CONDUCTOR_DIR}.rs", _strip_cfg_test_items(_strip_comments(parent.read_text()))))
     errors = []
     for name, cleaned in sources:
         if name.endswith("_tests.rs") or "/tests/" in name:
             continue
-        for match in HOST_RECEIPT_CONTINUATION_KEY.finditer(cleaned):
-            if _in_tool_arguments(cleaned, match.start()):
-                continue
+        for match in HOST_RECEIPT_TEAM_WAIT.finditer(cleaned):
             line = cleaned.count("\n", 0, match.start()) + 1
-            key = re.search(_CONTINUATION_KEY, match.group()).group()
             errors.append(
-                f"{name}:{line}: do not write {key} into a host tool receipt; derive it "
+                f'{name}:{line}: do not write "team_wait" into a host tool receipt; derive it '
                 "from a typed aidash_domain::ToolOutcome (receipt / write_receipt) (ADR 0240 §4)"
             )
     return errors
@@ -1086,7 +1061,7 @@ def check_host_receipt_continuations(root):
 
 WORK_QUEUE_REQUEST_OP = re.compile(r'"(?:topology_request|conductor_ask)"')
 WORK_QUEUE_REQUEST_BYPASS = re.compile(
-    r"\b(?:notify_run_caused|notify_run|deliver_notice_in|deliver_notice|deliver_local"
+    r"\b(?:notify_run_caused|notify_run|relay_run_text|deliver_notice_in|deliver_notice|deliver_local"
     r"|publish_message|RunInput::\w+)\s*\("
 )
 WORK_QUEUE_REQUEST_INTAKE = "intake::participant_request("
@@ -1100,7 +1075,8 @@ def check_work_queue_request_intake(root):
     ever woke the asking item Participant (defect #1). Every Work Queue branch
     that handles `topology_request` or `conductor_ask` must call
     `requests::intake::participant_request` before any direct notice or inbox
-    write.
+    write. The intake also relays the plain Topology Request of a Card under an
+    older contract (ADR 0240 §8), so a branch for it here is a bypass too.
     """
     errors = []
     for rel, cleaned in _conductor_production_sources(root):
