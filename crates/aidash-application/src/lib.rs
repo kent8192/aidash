@@ -70,6 +70,17 @@ impl PlacementContention {
 	}
 }
 
+/// A domain refusal becomes this layer's own, so a branch on a refusal need not look inside
+/// [`Error::Domain`].
+impl From<aidash_domain::Error> for Error {
+	fn from(error: aidash_domain::Error) -> Self {
+		match error {
+			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
+			error => Self::Domain(error),
+		}
+	}
+}
+
 impl From<PlacementContention> for Error {
 	fn from(contention: PlacementContention) -> Self {
 		Self::TemporaryDatabase(Box::new(contention))
@@ -85,7 +96,7 @@ pub enum Error {
 	#[error("{}", .0.code())]
 	Connection(aidash_domain::agent_plugin::ConnectionCause),
 	#[error(transparent)]
-	Domain(#[from] aidash_domain::Error),
+	Domain(aidash_domain::Error),
 	#[error(transparent)]
 	Json(#[from] serde_json::Error),
 	#[error("{0}")]
@@ -129,6 +140,10 @@ pub enum Error {
 	Unauthorized,
 	#[error("forbidden")]
 	Forbidden,
+	/// A refusal that knows why. Callers read it exactly like [`Error::Forbidden`]; only code and
+	/// logs inside this Node see the reason. A branch on `Forbidden` takes both variants.
+	#[error("forbidden")]
+	ForbiddenBecause(aidash_domain::ForbiddenReason),
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	/// The Run's authority refused a tool call; it pauses naming the tool and
@@ -324,6 +339,24 @@ pub enum Error {
 }
 
 impl Error {
+	/// [`Error::Forbidden`], with or without a reason. Refusals that callers see differently,
+	/// such as [`Error::AuthorityRefused`], are not included.
+	pub fn is_forbidden(&self) -> bool {
+		match self {
+			Self::Forbidden | Self::ForbiddenBecause(_) => true,
+			Self::Domain(error) => error.is_forbidden(),
+			_ => false,
+		}
+	}
+
+	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {
+		match self {
+			Self::ForbiddenBecause(reason) => Some(*reason),
+			Self::Domain(error) => error.forbidden_reason(),
+			_ => None,
+		}
+	}
+
 	/// Only the placement owner can identify the resource that caused a wait.
 	pub fn placement_contention(&self) -> Option<&PlacementContention> {
 		match self {

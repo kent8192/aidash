@@ -1110,13 +1110,17 @@ async fn upload(
 fn permanent_failure(error: &Error) -> bool {
 	matches!(
 		error,
-		Error::Forbidden | Error::Conflict(_) | Error::Invalid(_) | Error::NotFound(_)
+		Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Conflict(_)
+			| Error::Invalid(_)
+			| Error::NotFound(_)
 	)
 }
 
 fn failed_publication(id: Uuid, error: &Error) -> Value {
 	let code = match error {
-		Error::Forbidden => "forbidden",
+		Error::Forbidden | Error::ForbiddenBecause(_) => "forbidden",
 		Error::Conflict(_) => "conflict",
 		Error::NotFound(_) => "not_found",
 		Error::Invalid(_) => "invalid",

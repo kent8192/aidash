@@ -86,6 +86,10 @@ pub enum Error {
 	CredentialUnauthorized(CredentialReason),
 	#[error("forbidden")]
 	Forbidden,
+	/// See [`aidash_application::Error::ForbiddenBecause`]. The API answers it exactly like
+	/// [`Error::Forbidden`]: the reason is never in the response.
+	#[error("forbidden")]
+	ForbiddenBecause(aidash_domain::ForbiddenReason),
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	#[error("forbidden")]
@@ -318,6 +322,7 @@ impl Error {
 			Self::Connection(cause) => (StatusCode::CONFLICT, cause.code().into()),
 			Self::ScratchAccessDenied(_) => (StatusCode::FORBIDDEN, self.to_string()),
 			Self::Forbidden
+			| Self::ForbiddenBecause(_)
 			| Self::CredentialForbidden(_)
 			| Self::AuthorityRefused(_)
 			| Self::RunHidden(_)
@@ -792,6 +797,7 @@ impl From<aidash_domain::Error> for Error {
 			aidash_domain::Error::ScratchSettings(refusal) => Self::ScratchSettings(refusal),
 			aidash_domain::Error::Conflict(message) => Self::Conflict(message),
 			error @ aidash_domain::Error::UnsupportedState(_) => Self::Conflict(error.to_string()),
+			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
 		}
 	}
 }
@@ -825,6 +831,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Refused(code) => Self::Refused(code),
 			ApplicationError::Unauthorized => Self::Unauthorized,
 			ApplicationError::Forbidden => Self::Forbidden,
+			ApplicationError::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
 			ApplicationError::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			ApplicationError::IdentityDisabled => {
 				Self::CredentialForbidden(CredentialReason::IdentityDisabled)
@@ -1000,6 +1007,19 @@ impl From<aidash_application::ports::capabilities::execution_pod::ExecutionPodEr
 }
 
 impl Error {
+	/// [`Error::Forbidden`], with or without a reason. Refusals that callers see differently,
+	/// such as [`Error::CredentialForbidden`], are not included.
+	pub fn is_forbidden(&self) -> bool {
+		matches!(self, Self::Forbidden | Self::ForbiddenBecause(_))
+	}
+
+	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {
+		match self {
+			Self::ForbiddenBecause(reason) => Some(*reason),
+			_ => None,
+		}
+	}
+
 	/// An outside call failed, a Runner refused, or a local failure occurred
 	/// that callers retrying outside failures treat the same way (ADR 0196).
 	pub(crate) fn is_external(&self) -> bool {
@@ -1071,6 +1091,7 @@ impl From<Error> for aidash_application::Error {
 			Error::Unprocessable(message) => Self::Unprocessable(message),
 			Error::FederationDisabled => Self::FederationDisabled,
 			Error::Forbidden => Self::Forbidden,
+			Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
 			Error::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			// The reason is for the HTTP caller; work refused by a credential pauses
 			// like any other refused authority (ADR 0131).

@@ -723,7 +723,13 @@ impl Home {
 		.await
 		{
 			Ok(Some(grant)) => grant,
-			Ok(None) | Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
+			Ok(None)
+			| Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Unauthorized
+				| Error::NotFound(_),
+			) => {
 				return Ok(None);
 			}
 			Err(error) => return Err(error),
@@ -764,7 +770,12 @@ impl Home {
 			.await
 			{
 				Ok(value) => value,
-				Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
+				Err(
+					Error::Forbidden
+					| Error::ForbiddenBecause(_)
+					| Error::Unauthorized
+					| Error::NotFound(_),
+				) => {
 					return Ok(None);
 				}
 				Err(error) => return Err(error),
@@ -795,6 +806,7 @@ impl Home {
 				&& !matches!(
 					error,
 					Error::Forbidden
+						| Error::ForbiddenBecause(_)
 						| Error::TenantDeleted
 						| Error::Unauthorized
 						| Error::AuthorityRefused(_)

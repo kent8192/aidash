@@ -334,7 +334,9 @@ impl ExecutionStore for RunStore {
 					)
 				}
 				Ok(task) => (Some(task.thread_id), None, None, None),
-				Err(crate::Error::Forbidden) => (None, None, None, None),
+				Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => {
+					(None, None, None, None)
+				}
 				Err(error) => return Err(error.into()),
 			};
 			events.push(ThreadEvent {
@@ -2347,7 +2349,11 @@ impl ExecutionEnvironment for Environment<'_> {
 				.await
 			{
 				Ok(_) => {}
-				Err(crate::Error::NotFound(_) | crate::Error::Forbidden) => return Ok(false),
+				Err(
+					crate::Error::NotFound(_)
+					| crate::Error::Forbidden
+					| crate::Error::ForbiddenBecause(_),
+				) => return Ok(false),
 				Err(error) => return Err(error.into()),
 			}
 		}

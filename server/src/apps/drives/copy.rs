@@ -298,7 +298,7 @@ async fn admit(
 		access.audit = audit;
 		match visible {
 			Ok(true) => {}
-			Ok(false) | Err(Error::NotFound(_) | Error::Forbidden) => {
+			Ok(false) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
 				return Ok(Admission::Answer(copy_would_disclose()));
 			}
 			Err(error) => return Err(error),

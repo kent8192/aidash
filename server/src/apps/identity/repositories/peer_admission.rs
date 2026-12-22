@@ -343,7 +343,7 @@ where
 			.require(r, action)
 			.await
 			.map_err(|error| match error {
-				crate::Error::Forbidden => {
+				crate::Error::Forbidden | crate::Error::ForbiddenBecause(_) => {
 					aidash_application::Error::RemoteExecutionRefused(if denied {
 						aidash_domain::federation::execution::Refusal::Policy
 					} else {
@@ -363,7 +363,10 @@ where
 			crate::authorization::catalog::tool_entry(&mut self.access, r, action, "task_delegate")
 				.await,
 		);
-		if matches!(result, Err(crate::Error::Forbidden)) {
+		if matches!(
+			result,
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
+		) {
 			record_missing_catalog(&mut self.access, r, action).await?;
 		}
 		result.map_err(|error| match error {
@@ -387,7 +390,10 @@ where
 		let result = hide_missing_definition(
 			crate::authorization::catalog::closure_entry(&mut self.access, r, action, users).await,
 		);
-		if matches!(result, Err(crate::Error::Forbidden)) {
+		if matches!(
+			result,
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
+		) {
 			if self.access.decision_serial != serial {
 				return Err(aidash_application::Error::RemoteExecutionRefused(
 					if self.access.last_policy_explicit_deny {
@@ -438,8 +444,10 @@ where
 			&mut failure,
 		)
 		.await;
-		if matches!(result, Err(crate::Error::Forbidden))
-			&& let Some((reference, serial)) = failure
+		if matches!(
+			result,
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
+		) && let Some((reference, serial)) = failure
 		{
 			let reason = if self.access.decision_serial != serial {
 				if self.access.last_policy_explicit_deny {

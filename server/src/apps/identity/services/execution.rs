@@ -27,6 +27,7 @@ use uuid::Uuid;
 fn authority_gone_after_effect(error: Error) -> Error {
 	match error {
 		Error::Forbidden
+		| Error::ForbiddenBecause(_)
 		| Error::Unauthorized
 		| Error::CredentialForbidden(_)
 		| Error::CredentialUnauthorized(_) => {
@@ -50,6 +51,7 @@ fn blocked(key: &str, error: Error) -> Result<Value> {
 		| Error::Conflict(_)
 		| Error::NotFound(_)
 		| Error::Forbidden
+		| Error::ForbiddenBecause(_)
 		| Error::ScratchAccessDenied(_)) => {
 			let status = match &error {
 				Error::Invalid(_) => 400,
@@ -1226,7 +1228,7 @@ impl WorkerAuthority {
 						access.audit = audit;
 						match readable {
 							Ok(_) => {}
-							Err(Error::NotFound(_) | Error::Forbidden) => {
+							Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
 								return Ok(copy_would_disclose());
 							}
 							Err(error) => return Err(error),
@@ -1340,7 +1342,7 @@ impl WorkerAuthority {
 		if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
 			return match self.pod_file_tool(store, run, name, input, key).await {
 				Ok(result) => Ok(result),
-				Err(Error::Forbidden) => blocked(
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => blocked(
 					key,
 					scratch_access_denied(run.id, "the Run lacks authority for this Scratch tool")
 						.into(),
@@ -1696,6 +1698,7 @@ impl WorkerAuthority {
 						Ok(original) => original,
 						Err(
 							aidash_application::Error::Forbidden
+							| aidash_application::Error::ForbiddenBecause(_)
 							| aidash_application::Error::NotFound(_),
 						) => continue,
 						Err(error) => return Err(error.into()),
@@ -2874,12 +2877,16 @@ impl WorkerAuthority {
 					}
 					match crate::marketplace::check_pinned(&mut lease, &entry).await {
 						Ok(()) => usable.bindings.push(binding.clone()),
-						Err(Error::Forbidden | Error::NotFound(_) | Error::AuthorityRefused(_)) => {
-						}
+						Err(
+							Error::Forbidden
+							| Error::ForbiddenBecause(_)
+							| Error::NotFound(_)
+							| Error::AuthorityRefused(_),
+						) => {}
 						Err(error) => return Err(error),
 					}
 				}
-				Err(Error::Forbidden)
+				Err(Error::Forbidden | Error::ForbiddenBecause(_))
 				| Err(Error::NotFound(_))
 				| Err(Error::AuthorityRefused(_)) => {}
 				Err(error) => return Err(error),
@@ -3437,7 +3444,7 @@ impl WorkerAuthority {
 			.delegation_task_read(task, &run.metadata())
 			.await
 			.map_err(|error| match error {
-				Error::Forbidden => not_visible(),
+				Error::Forbidden | Error::ForbiddenBecause(_) => not_visible(),
 				error => error,
 			})?;
 		if record.thread_id != run.thread_id {

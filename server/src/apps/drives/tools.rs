@@ -490,7 +490,9 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 		}
 		let grant = match db::grant(access, &NodeName::parse(&drive.node)?).await {
 			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
-			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden) => continue,
+			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				continue;
+			}
 			Err(error) => return Err(error),
 		};
 		let mut entries_query = db::snapshot(&drive, &grant.tenant, drive.head)?;

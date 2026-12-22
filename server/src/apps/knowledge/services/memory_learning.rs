@@ -175,7 +175,12 @@ pub(crate) async fn enrollment(
 				.await
 			{
 				Ok(()) => {}
-				Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => {
+				Err(
+					Error::Forbidden
+					| Error::ForbiddenBecause(_)
+					| Error::AuthorityRefused(_)
+					| Error::NotFound(_),
+				) => {
 					awaiting.push(Awaiting::ExternalConnection {
 						root: scope.tool.clone(),
 					});
@@ -300,7 +305,12 @@ async fn approved_model(
 	.await;
 	match result {
 		Ok(model) => Ok(Some(model)),
-		Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => Ok(None),
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::AuthorityRefused(_)
+			| Error::NotFound(_),
+		) => Ok(None),
 		Err(error) => Err(error),
 	}
 }
@@ -345,7 +355,9 @@ async fn current_payer(
 		.await
 		{
 			Ok(()) => {}
-			Err(Error::Invalid(_) | Error::Forbidden | Error::Plan(_)) => return Ok(None),
+			Err(
+				Error::Invalid(_) | Error::Forbidden | Error::ForbiddenBecause(_) | Error::Plan(_),
+			) => return Ok(None),
 			Err(error) => return Err(error),
 		}
 	}

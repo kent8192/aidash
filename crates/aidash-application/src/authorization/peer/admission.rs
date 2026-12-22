@@ -60,9 +60,10 @@ fn semantic_failure(error: &Error) -> Failure {
 		Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::NodeUnreachable,
 		) => Failure::Unavailable,
-		Error::Forbidden | Error::Unauthorized | Error::RemoteExecutionRefused(_) => {
-			Failure::Authority
-		}
+		Error::Forbidden
+		| Error::ForbiddenBecause(_)
+		| Error::Unauthorized
+		| Error::RemoteExecutionRefused(_) => Failure::Authority,
 		Error::Invalid(_) | Error::NotFound(_) => Failure::Configuration,
 		_ => Failure::Unavailable,
 	}

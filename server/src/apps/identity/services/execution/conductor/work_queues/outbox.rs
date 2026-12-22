@@ -521,7 +521,7 @@ async fn verify_recipient_permissions(
 			reader.finish_borrow().await?;
 			return check;
 		}
-		Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => {}
+		Ok(None) | Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 		Err(err) => return Err(err),
 	}
 	Ok(Some(if has_execution_grant(&mut **tx, run.id).await? {

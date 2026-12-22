@@ -414,7 +414,11 @@ pub async fn description_mode<R: GrantRepository>(
 						return Err(unreachable_before_command(&target));
 					}
 				}
-				Err(Error::Forbidden) if revision_race && attempt < 2 => break,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_))
+					if revision_race && attempt < 2 =>
+				{
+					break;
+				}
 				Err(error) => return Err(error),
 			}
 		}

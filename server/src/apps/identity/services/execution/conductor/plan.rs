@@ -1082,7 +1082,10 @@ async fn project_with_status(
 			}
 			Ok(_) => {}
 			Err(
-				error @ (Error::Forbidden | Error::NotFound(_) | Error::NodeUnreachable { .. }),
+				error @ (Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::NotFound(_)
+				| Error::NodeUnreachable { .. }),
 			) => {
 				access.begin_row();
 				if let RowVisibility::Unconfirmed(node) = access.classify_row(Err(error)).await? {

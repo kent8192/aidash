@@ -318,7 +318,9 @@ pub fn scratch_access_denied(run: Uuid, check: &'static str) -> Error {
 
 fn scratch_check(run: Option<Uuid>, check: &'static str) -> impl FnOnce(Error) -> Error {
 	move |error| match (run, error) {
-		(Some(run), Error::Forbidden) => scratch_access_denied(run, check),
+		(Some(run), Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			scratch_access_denied(run, check)
+		}
 		(_, error) => error,
 	}
 }

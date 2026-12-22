@@ -138,7 +138,7 @@ impl CollectionsError {
 	pub fn code(&self) -> Option<CollectionsErrorCode> {
 		match self {
 			Self::Domain { code, .. } => Some(*code),
-			Self::Server(Error::Forbidden | Error::Unauthorized)
+			Self::Server(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized)
 			| Self::Server(Error::AccountSuspended { .. })
 			| Self::Server(Error::CredentialForbidden(_))
 			| Self::Server(Error::CredentialUnauthorized(_)) => Some(CollectionsErrorCode::Forbidden),

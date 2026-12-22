@@ -72,13 +72,13 @@ pub async fn visible_many_counted_in(
 	for (thread_id, runs) in local {
 		let thread = match scope.thread(thread_id).await {
 			Ok(thread) => thread,
-			Err(Error::Forbidden) => continue,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 			Err(error) => return Err(error),
 		};
 		scope.set_context(thread.attributes.clone());
 		match scope.require(&thread, "thread.read").await {
 			Ok(()) => {}
-			Err(Error::Forbidden) => continue,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 			Err(error) => return Err(error),
 		}
 		decide_prepared(scope, runs, &mut visible, &mut silent).await?;
@@ -98,12 +98,12 @@ async fn decide_prepared(
 	match scope.prepare_visible(&runs).await {
 		Ok(()) => {}
 		// The batch read refused as a whole: decide each Run on its own.
-		Err(Error::Forbidden) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 			for run in runs {
 				let id = run.id;
 				match scope.prepare_visible(std::slice::from_ref(&run)).await {
 					Ok(()) => {}
-					Err(Error::Forbidden) => continue,
+					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 					Err(error) => return Err(error),
 				}
 				if decide(scope, &run, silent).await? {
@@ -129,7 +129,7 @@ async fn decide(
 	scope.begin_run_check();
 	let visible = match scope.run_visible(run).await {
 		Ok(visible) => visible,
-		Err(Error::Forbidden) => false,
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
 		Err(error) => return Err(error),
 	};
 	if let (false, Some(node)) = (visible, scope.take_run_silence()) {

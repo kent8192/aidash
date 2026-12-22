@@ -1072,7 +1072,9 @@ pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bo
 			Some(run) => Box::pin(access.run_reads_visible(run)).await,
 			None => Ok(true),
 		},
-		Ok(false) | Err(Error::NotFound(_) | Error::Forbidden) => Ok(false),
+		Ok(false) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			Ok(false)
+		}
 		Err(error) => Err(error),
 	}
 }

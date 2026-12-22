@@ -28,9 +28,12 @@ pub async fn drive(
 		Box::pin(reconcile(repository, runner, &snapshot, id)).await
 	};
 	match outcome {
-		Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
-			repository.withdraw(&snapshot).await
-		}
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Unauthorized
+			| Error::NotFound(_),
+		) => repository.withdraw(&snapshot).await,
 		other => other,
 	}
 }

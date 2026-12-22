@@ -129,7 +129,7 @@ impl<'a> RecordsCaller<'a> {
 		}
 		.await;
 		if let Err(error) = result {
-			let denied = matches!(error, crate::Error::Forbidden);
+			let denied = error.is_forbidden();
 			let failure = access.finish(Err(error)).await;
 			if denied && let Some(ctx) = self.app {
 				super::aidash_data::audit_denial(

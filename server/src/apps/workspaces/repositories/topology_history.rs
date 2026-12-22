@@ -66,7 +66,7 @@ struct Mark {
 async fn readable(access: &mut Access, thread: Uuid) -> Result<bool> {
 	match access.allowed(thread, "thread.read").await {
 		Ok(allowed) => Ok(allowed),
-		Err(Error::Forbidden | Error::NotFound(_)) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }

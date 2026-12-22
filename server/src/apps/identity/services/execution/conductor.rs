@@ -175,10 +175,12 @@ pub(crate) async fn playbook_document(
 	)
 	.await
 	.map_err(|error| match error {
-		Error::Forbidden | Error::NotFound(_) => Error::Invalid(format!(
-			"The Playbook {}@{} is not approved on this Node.",
-			reference.id, reference.version
-		)),
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+			Error::Invalid(format!(
+				"The Playbook {}@{} is not approved on this Node.",
+				reference.id, reference.version
+			))
+		}
 		error => error,
 	})?;
 	if entry.kind != aidash_domain::playbook::KIND {
@@ -366,7 +368,7 @@ async fn check_handoff_visibility(
 	let sender_thread_visible = view.decide(&source_thread, "thread.read").await?;
 	let visible = if sender_thread_visible {
 		match view.run_reads_visible(source.id).await {
-			Err(Error::Forbidden) => false,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
 			other => other?,
 		}
 	} else {
@@ -419,7 +421,7 @@ async fn memory_source(
 		MemoryCause::Thread(thread) => {
 			let visible = match access.thread(thread).await {
 				Ok(resource) => access.decide(&resource, "thread.read").await?,
-				Err(Error::Forbidden | Error::NotFound(_)) => false,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => false,
 				Err(error) => return Err(error),
 			};
 			if visible {
@@ -475,6 +477,7 @@ async fn check(
 						| Err(
 							Error::NotFound(_)
 							| Error::Forbidden
+							| Error::ForbiddenBecause(_)
 							| Error::AuthorityRefused(_)
 							| Error::Refused(_),
 						) => None,
@@ -533,6 +536,7 @@ async fn check(
 						Err(
 							Error::NotFound(_)
 							| Error::Forbidden
+							| Error::ForbiddenBecause(_)
 							| Error::AuthorityRefused(_)
 							| Error::Refused(_),
 						) => {
@@ -561,6 +565,7 @@ async fn check(
 						match e {
 							Error::TaskModel(_)
 							| Error::Forbidden
+							| Error::ForbiddenBecause(_)
 							| Error::Refused(_)
 							| Error::NotFound(_)
 							| Error::AuthorityRefused(_) => issue(
@@ -632,6 +637,7 @@ async fn check(
 						Err(
 							Error::NotFound(_)
 							| Error::Forbidden
+							| Error::ForbiddenBecause(_)
 							| Error::AuthorityRefused(_)
 							| Error::Refused(_),
 						) => None,

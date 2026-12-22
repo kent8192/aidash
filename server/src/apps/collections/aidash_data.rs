@@ -1259,7 +1259,8 @@ pub async fn list_drive(
 				for node in readable {
 					let (drive, grant) = match drive_repo::drive(access, &node.name, false).await {
 						Ok(pair) => pair,
-						Err(Error::NotFound(_)) | Err(Error::Forbidden) => continue,
+						Err(Error::NotFound(_))
+						| Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 						Err(err) => return Err(err),
 					};
 					let target_version = version.unwrap_or(drive.head);
@@ -3180,7 +3181,7 @@ pub async fn load_evidence_drive_versions(
 			}
 			let (drive, grant) = match drive_repo::drive(&mut access, &source, false).await {
 				Ok(pair) => pair,
-				Err(Error::Forbidden | Error::NotFound(_)) => continue,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
 				Err(error) => return Err(error),
 			};
 			let visible =
@@ -3504,7 +3505,9 @@ pub(super) async fn sources_visible(
 				let (drive, grant) =
 					match drive_repo::drive(access, &NodeName::parse(&name)?, false).await {
 						Ok(pair) => pair,
-						Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+						Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+							return Ok(false);
+						}
 						Err(error) => return Err(error),
 					};
 				if drive.id != id || version > drive.head {
@@ -3569,7 +3572,9 @@ pub(super) async fn sources_visible(
 		let (drive, grant) = match drive_repo::drive(access, &NodeName::parse(&name)?, false).await
 		{
 			Ok(pair) => pair,
-			Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+				return Ok(false);
+			}
 			Err(error) => return Err(error),
 		};
 		if visible_versions_for_drive(access, &drive, &grant, Some(&ids), None)

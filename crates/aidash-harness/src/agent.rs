@@ -249,32 +249,34 @@ impl<'a> Executor<'a> {
 				)));
 			}
 			Err(Error::AuthorityRefused(refusal)) => *refusal,
-			Err(Error::Forbidden | Error::Unauthorized) => match note {
-				Some(note) => AuthorityRefusal {
-					tool: tool.name.to_owned(),
-					check: note.check,
-					action: note.action,
-					subject: note.subject,
-					call: None,
-				},
-				None => {
-					tracing::warn!(
-						run_id = %run.id,
-						tool = tool.name,
-						key,
-						"unclassified tool refusal returned to the model"
-					);
-					let partly = if !tool.replay_safe {
-						PARTLY_HAPPENED
-					} else {
-						""
-					};
-					return Ok(Err(format!(
-						"An internal check refused this call. Changing authority will not help, so \
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {
+				match note {
+					Some(note) => AuthorityRefusal {
+						tool: tool.name.to_owned(),
+						check: note.check,
+						action: note.action,
+						subject: note.subject,
+						call: None,
+					},
+					None => {
+						tracing::warn!(
+							run_id = %run.id,
+							tool = tool.name,
+							key,
+							"unclassified tool refusal returned to the model"
+						);
+						let partly = if !tool.replay_safe {
+							PARTLY_HAPPENED
+						} else {
+							""
+						};
+						return Ok(Err(format!(
+							"An internal check refused this call. Changing authority will not help, so \
 						 another way is needed.{partly} {DO_NOT_REPEAT}"
-					)));
+						)));
+					}
 				}
-			},
+			}
 			Err(error) => return Err(error),
 		};
 		if refusal.tool.is_empty() {
@@ -1188,7 +1190,10 @@ impl<'a> Executor<'a> {
 				{
 					Ok(reservation) => reservation,
 					Err(error) => {
-						let outcome = if matches!(error, Error::Forbidden | Error::Unauthorized) {
+						let outcome = if matches!(
+							error,
+							Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized
+						) {
 							Outcome::Unauthorized
 						} else {
 							Outcome::Unavailable
@@ -4850,7 +4855,7 @@ impl<'a> Executor<'a> {
 								output["findings_exchange_id"] = json!(exchange);
 							}
 							Ok(_) => {}
-							Err(error @ (Error::Forbidden | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
+							Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
 							Err(_) => tracing::info!(run_id=%run.id, %exchange, "External Agent findings unavailable"),
 						}
 					}
@@ -5308,7 +5313,7 @@ impl<'a> Executor<'a> {
 /// the Run's pause for `stage`, with the check its note recorded.
 fn at_stage(stage: &'static str) -> impl FnOnce(Error) -> Error {
 	move |error| match error {
-		Error::Forbidden | Error::Unauthorized => {
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
 			let note = refusal_note::take()
 				.unwrap_or_else(|| RefusalNote::new(RefusalCheck::Unnamed, None));
 			Error::AuthorityRefused(Box::new(AuthorityRefusal {
@@ -6226,7 +6231,12 @@ async fn summary_dependencies_current(
 	for id in &dependencies.message_ids {
 		match home.read_record("message", &id.to_string()).await {
 			Ok(_) => {}
-			Err(Error::NotFound(_) | Error::Forbidden | Error::Unauthorized) => return Ok(false),
+			Err(
+				Error::NotFound(_)
+				| Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Unauthorized,
+			) => return Ok(false),
 			Err(error) => return Err(error),
 		}
 	}

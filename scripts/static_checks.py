@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|forbidden-reasons|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -1611,7 +1611,11 @@ def strip_rust_comments(source):
 
 def is_test_rs(rel):
     parts = pathlib.PurePosixPath(rel).parts
-    return "tests" in parts[:-1] or parts[-1] == "tests.rs" or parts[-1].endswith("_tests.rs")
+    return (
+        any(part == "tests" or part.endswith("_tests") for part in parts[:-1])
+        or parts[-1] == "tests.rs"
+        or parts[-1].endswith("_tests.rs")
+    )
 
 
 def rust_files_under(root, *subdirs):
@@ -2060,6 +2064,310 @@ def check_wait_resolvers(root):
     return errors
 
 
+# Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
+# (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
+# a change that removes constructions lowers it by as many.
+FORBIDDEN_BASELINE = 2881
+# These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
+OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
+ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
+RUST_LEXEME = re.compile(
+    r"""(?P<space>\s+|//[^\n]*)
+    |(?P<comment>/\*)
+    |(?P<token>
+        (?:b|c)?r(?P<hashes>\#*)"[\s\S]*?"(?P=hashes)
+        |(?:b|c)?"(?:\\[\s\S]|[^"\\])*"
+        |b?'(?:\\u\{[^}]*\}|\\x[0-9A-Fa-f]{2}|\\.|[^\\'])'
+        |'\w+
+        |(?:r\#)?\w+
+        |::|=>|->|\.\.=|\.\.|==|!=|<=|>=|&&|\|\||[-+*/%^&|]=
+        |[\s\S]
+    )""",
+    re.X,
+)
+BLOCK_COMMENT_EDGE = re.compile(r"/\*|\*/")
+BLOCK_LIKE = {"{", "if", "match", "while", "loop", "for", "unsafe"}
+IDENTIFIER = re.compile(r"[A-Za-z_]\w*\Z")
+
+
+class RustTokens:
+    """The tokens of one Rust file and the delimiters around them, enough to tell a pattern from
+    an expression. It never looks at a fixed window, so nesting and length do not matter."""
+
+    def __init__(self, source):
+        self.text, self.offset = [], []
+        position = 0
+        while position < len(source):
+            found = RUST_LEXEME.match(source, position)
+            position = found.end()
+            if found["comment"]:
+                depth = 1
+                while depth:
+                    edge = BLOCK_COMMENT_EDGE.search(source, position)
+                    if edge is None:
+                        position = len(source)
+                        break
+                    depth += 1 if edge.group() == "/*" else -1
+                    position = edge.end()
+            elif found["token"]:
+                self.text.append(found["token"])
+                self.offset.append(found.start())
+        self.parent, self.closer, stack = [], {}, []
+        for index, text in enumerate(self.text):
+            if text in (")", "]", "}") and stack:
+                self.closer[stack.pop()] = index
+            self.parent.append(stack[-1] if stack else -1)
+            if text in ("(", "[", "{"):
+                stack.append(index)
+        self._children, self._arms = {}, {}
+
+    def at(self, index):
+        return self.text[index] if 0 <= index < len(self.text) else ""
+
+    def end(self, opener):
+        return len(self.text) if opener < 0 else self.closer.get(opener, len(self.text))
+
+    def children(self, opener):
+        """Token indices directly inside `opener`; a nested group appears as its opener only."""
+        if opener not in self._children:
+            found, index, end = [], opener + 1, self.end(opener)
+            while index < end:
+                found.append(index)
+                index = self.closer.get(index, index) + 1
+            self._children[opener] = found
+        return self._children[opener]
+
+    def commas(self, indices):
+        """The commas among `indices` that separate items, not turbofish arguments."""
+        found, angle = [], 0
+        for index in indices:
+            text = self.text[index]
+            if text == "<" and (angle or self.at(index - 1) == "::"):
+                angle += 1
+            elif text == ">" and angle:
+                angle -= 1
+            elif text == "," and not angle:
+                found.append(index)
+        return found
+
+    def path(self, index):
+        """The `a::b::C` path that ends at `index`."""
+        segments = [self.text[index]]
+        while self.at(index - 1) == "::" and IDENTIFIER.match(self.at(index - 2)):
+            index -= 2
+            segments.insert(0, self.text[index])
+        return segments
+
+    def arms(self, opener):
+        """(start, end, guarded) of each arm pattern in a `match` or `select!` body, or []."""
+        if opener not in self._arms:
+            self._arms[opener] = self._parse_arms(opener)
+        return self._arms[opener]
+
+    def _parse_arms(self, opener):
+        children = self.children(opener)
+        if self.at(opener) != "{" or not any(self.text[index] == "=>" for index in children):
+            return []
+        arms, start, end, body = [], None, None, None
+        commas = set(self.commas(children))
+        for position, index in enumerate(children):
+            text = self.text[index]
+            following = self.text[children[position + 1]] if position + 1 < len(children) else ""
+            if body is not None:
+                block_ends = (
+                    text == "{"
+                    and self.text[body] in BLOCK_LIKE
+                    and following not in ("else", ".", "?", "=", ",")
+                )
+                if index in commas or block_ends:
+                    start = end = body = None
+                continue
+            if start is None:
+                start = index
+            if end is None and text in ("if", "=", "=>"):
+                end, guarded = index, text == "if"
+            if text == "=>":
+                arms.append((start, end, guarded))
+                body = children[position + 1] if following else index
+        return arms
+
+    def pattern(self, index):
+        """The pattern around `index` as (start, end, enclosing group, sibling arms), or None when
+        `index` is in an expression."""
+        node = index
+        while True:
+            opener = self.parent[node]
+            children = self.children(opener)
+            for start, end, _ in self.arms(opener):
+                if start <= node < end:
+                    return start, end, opener, self.arms(opener)
+            if self.at(opener - 1) == "!" and self.at(opener - 2).endswith("matches"):
+                commas = self.commas(children)
+                if commas and commas[0] < node:
+                    end = next(
+                        (i for i in children if i > commas[0] and (i in commas[1:] or self.text[i] == "if")),
+                        self.end(opener),
+                    )
+                    if node < end:
+                        return commas[0] + 1, end, opener, []
+            binding = None
+            for child in children:
+                if child > node:
+                    break
+                if self.text[child] == "let":
+                    binding = child
+                elif self.text[child] in ("=", ":", ";"):
+                    binding = None
+            if binding is not None:
+                end = next(
+                    (i for i in children if i > node and self.text[i] in ("=", ":", ";")), self.end(opener)
+                )
+                return binding + 1, end, opener, []
+            if opener < 0:
+                return None
+            node = opener
+
+    def place(self, index, group):
+        """Where `index` sits inside a pattern whose enclosing group is `group`: the constructor and
+        field of each level, such as (("Err", 0),). Grouping parentheses do not count."""
+        found = []
+        while self.parent[index] != group:
+            opener = self.parent[index]
+            commas = self.commas(self.children(opener))
+            head = self.at(opener - 1) if IDENTIFIER.match(self.at(opener - 1)) else ""
+            field = sum(comma < index for comma in commas)
+            if self.text[opener] == "{":
+                first = max((comma for comma in commas if comma < index), default=opener) + 1
+                field = self.text[first]
+            if head or commas or self.text[opener] != "(":
+                found.insert(0, (head, field))
+            index = opener
+        return found
+
+    def takes_any_reason(self, index):
+        """Whether the `ForbiddenBecause` pattern at `index` matches every reason."""
+        opener = index + 1
+        if self.at(opener) != "(":
+            return False
+        inner = self.text[opener + 1 : self.end(opener)]
+        return inner == [".."] or (
+            len(inner) == 1 and bool(IDENTIFIER.match(inner[0])) and inner[0] == inner[0].lower()
+        )
+
+    def covered(self, index, pattern):
+        """Whether the pattern, or an unguarded sibling arm, takes `ForbiddenBecause` in the same place.
+
+        A guarded arm answers for itself: a sibling cannot take what its guard would have."""
+        start, end, group, arms = pattern
+        spans = [(start, end)]
+        if (start, end, True) not in arms:
+            spans += [(first, last) for first, last, guarded in arms if not guarded]
+        place = self.place(index, group)
+        return any(
+            self.text[other] == "ForbiddenBecause"
+            and self.takes_any_reason(other)
+            and self.place(other, group) == place
+            for first, last in spans
+            for other in range(first, last)
+        )
+
+    def test_items(self):
+        """(start, end) of each item, field or arm under a `#[cfg(test)]` attribute."""
+        found = []
+        for index, text in enumerate(self.text):
+            if text != "cfg" or self.at(index - 1) != "[" or self.at(index - 2) != "#":
+                continue
+            condition = self.text[index + 1 : self.end(index + 1)]
+            if "test" not in condition or "not" in condition:
+                continue
+            attribute, angle = index - 1, 0
+            siblings = self.children(self.parent[index - 2])
+            last = attribute
+            for last in siblings[siblings.index(attribute) + 1 :]:
+                word = self.text[last]
+                angle += (word == "<") - (word == ">")
+                if word in (";", "{") or (word == "," and angle <= 0):
+                    break
+            found.append((index, self.closer.get(last, last) + 1))
+        return found
+
+    def implementing(self, index):
+        """The last word of the type whose `impl` block holds `index`."""
+        opener = self.parent[index]
+        while opener >= 0:
+            if self.text[opener] == "{":
+                first = opener
+                while first > 0 and self.text[first - 1] not in ("{", "}", ";"):
+                    first -= 1
+                header = self.text[first:opener]
+                if "impl" in header:
+                    if "where" in header:
+                        header = header[: header.index("where")]
+                    return header[-1]
+            opener = self.parent[opener]
+        return ""
+
+
+def forbidden_uses(rel, source):
+    """(line, is construction, misses a reason) of each reasonless `Error::Forbidden` in a file.
+
+    Only a production pattern can miss a reason: one that does not take `ForbiddenBecause` too."""
+    names = {"Error", *ERROR_ALIAS.findall(source)}
+    aliases = names - {"Error"}
+    tokens = RustTokens(source)
+    test_items = tokens.test_items()
+    found = []
+    for index, text in enumerate(tokens.text):
+        if text != "Forbidden" or tokens.at(index - 1) != "::":
+            continue
+        path = tokens.path(index)
+        owner = path[-2] if len(path) > 1 else ""
+        if rel.startswith(OWN_ERROR_CRATES):
+            counts = owner in aliases or (owner == "Error" and path[0].startswith("aidash_"))
+        else:
+            counts = owner in names or (owner == "Self" and tokens.implementing(index) in names)
+        if not counts:
+            continue
+        pattern = tokens.pattern(index)
+        line = source.count("\n", 0, tokens.offset[index]) + 1
+        misses = (
+            pattern is not None
+            and not is_test_rs(rel)
+            and not any(first <= index < last for first, last in test_items)
+            and not tokens.covered(index, pattern)
+        )
+        found.append((line, pattern is None, misses))
+    return found
+
+
+def check_forbidden_reasons(root):
+    """A refusal names its reason, and no branch on `Error::Forbidden` misses one that does (#2075).
+
+    Constructions of the reasonless variant, tests included, may only decrease. A production pattern
+    that takes `Error::Forbidden` must take `Error::ForbiddenBecause(_)` too, or a call site that
+    gains a reason would silently leave that branch. A test's pattern states the exact error it
+    expects and fails when the error changes, so tests are free to match one variant."""
+    errors, constructions = [], 0
+    for name in tracked(root, "*.rs"):
+        source = (root / name).read_text()
+        if "Forbidden" not in source:
+            continue
+        for line, constructed, misses in forbidden_uses(name, source):
+            constructions += constructed
+            if misses:
+                errors.append(
+                    f"{name}:{line}: this pattern takes Error::Forbidden but not "
+                    "Error::ForbiddenBecause(_), so a refusal with a reason skips the branch; "
+                    "match both or call is_forbidden() (#2075)"
+                )
+    if constructions > FORBIDDEN_BASELINE:
+        errors.append(
+            f"Error::Forbidden is constructed {constructions} times, up from {FORBIDDEN_BASELINE}; "
+            "return Error::ForbiddenBecause(ForbiddenReason::...) instead (#2075)"
+        )
+    return errors
+
+
 CHECKS = {
     "interventions": check_interventions,
     "wait-resolvers": check_wait_resolvers,
@@ -2086,6 +2394,7 @@ CHECKS = {
     "runner-outside-locks": check_runner_outside_locks,
     "runner-identity": check_runner_identity,
     "flattened-errors": check_flattened_errors,
+    "forbidden-reasons": check_forbidden_reasons,
     "migrations": check_migrations,
     "boundaries": check_boundaries,
     "model-fields": check_model_fields,
