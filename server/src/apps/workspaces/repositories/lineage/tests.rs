@@ -121,6 +121,7 @@ async fn multifile_correction_taints_only_targeted_file_consumer(
 		root_task,
 		&DeliverableBinding::DriveVersion {
 			deliverable_id: d_a,
+			published_by: prod_attempt,
 			drive_id,
 			version: 1,
 			normalized_path: "a.csv".into(),
@@ -135,6 +136,7 @@ async fn multifile_correction_taints_only_targeted_file_consumer(
 		root_task,
 		&DeliverableBinding::DriveVersion {
 			deliverable_id: d_b,
+			published_by: prod_attempt,
 			drive_id,
 			version: 1,
 			normalized_path: "b.csv".into(),
@@ -318,6 +320,7 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 		root_task,
 		&DeliverableBinding::DriveVersion {
 			deliverable_id: d1,
+			published_by: attempt,
 			drive_id: Uuid::new_v4(),
 			version: 1,
 			normalized_path: "facts/input.csv".into(),
@@ -707,6 +710,7 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 		root_task,
 		&DeliverableBinding::DriveVersion {
 			deliverable_id: unreadable,
+			published_by: p2.producer_attempt(),
 			drive_id: Uuid::new_v4(),
 			version: 1,
 			normalized_path: "gone.csv".into(),
@@ -1677,6 +1681,84 @@ async fn the_root_answers_for_files_it_hands_on_from_a_retired_task(
 			.contains("Deliverable Taint")
 	);
 	access.finish(Ok::<_, Error>(())).await.unwrap();
+}
+
+/// A Task publishes the file of another one to the path of that one's own file. A
+/// Message still names what its author published there.
+#[rstest]
+#[tokio::test]
+async fn a_message_names_what_its_own_author_published(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-publisher").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "Two publishers").await;
+	let root_task = root_run.task_id;
+	let (author, author_run) = producing_task(&env, &mut tx, card, root_task).await;
+	let (other, other_run) = producing_task(&env, &mut tx, card, root_task).await;
+	let attachment = attachment_row(tx.as_mut(), &env.tenant, card, 'a').await;
+	outputs::record_attached_in(
+		tx.as_mut(),
+		&env.tenant,
+		&outputs::AttachedFile {
+			task: author.id,
+			run: Some(author_run.id),
+			path: "x.csv",
+			digest: &"a".repeat(64),
+			bytes: 1,
+			thread: card,
+			attachment,
+		},
+	)
+	.await
+	.unwrap();
+	let drive_id = Uuid::new_v4();
+	let copy = outputs::Source::Attachment(attachment);
+	let mut published = Vec::new();
+	for (task, run, version, content, source) in [
+		(author.id, author_run.id, 1, "b", None),
+		(other.id, other_run.id, 2, "a", Some(copy)),
+	] {
+		let file = outputs::Output {
+			place: outputs::Place::Drive {
+				drive_id,
+				version,
+				path: "pub/a.csv".into(),
+				source,
+			},
+			digest: Some(content.repeat(64)),
+			bytes: Some(1),
+		};
+		published.extend(
+			outputs::record_in(tx.as_mut(), &env.tenant, task, Some(run), &[file])
+				.await
+				.unwrap(),
+		);
+	}
+	for (key, run, named) in [
+		("author", author_run.id, published[0]),
+		("other", other_run.id, published[1]),
+	] {
+		let note = Message::insert_fixture(
+			tx.as_mut(),
+			card,
+			"research",
+			"pub/a.csv is ready.",
+			key,
+			Some(run),
+		)
+		.await
+		.unwrap();
+		let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+			.await
+			.unwrap();
+		assert_eq!(
+			graph.produced()[&published[1]].producer_task(),
+			author.id.to_string(),
+			"the copy is still the author's file"
+		);
+		assert_eq!(graph.handed_over(note.id), BTreeSet::from([named]), "{key}");
+	}
+	tx.commit().await.unwrap();
 }
 
 /// Work that rests on one file of an attempt is held for that file only, wherever

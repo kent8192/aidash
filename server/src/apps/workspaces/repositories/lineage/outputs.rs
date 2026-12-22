@@ -194,8 +194,12 @@ impl Output {
 		)?)
 	}
 
-	/// The location, when the commit that made the output already fixed one.
-	fn binding(&self, produced: &ProducedDeliverable) -> Option<DeliverableBinding> {
+	/// The location, when the commit of `attempt` already fixed one.
+	fn binding(
+		&self,
+		produced: &ProducedDeliverable,
+		attempt: AttemptId,
+	) -> Option<DeliverableBinding> {
 		let deliverable_id = produced.id();
 		match &self.place {
 			Place::Drive {
@@ -205,6 +209,7 @@ impl Output {
 				..
 			} => Some(DeliverableBinding::DriveVersion {
 				deliverable_id,
+				published_by: attempt,
 				drive_id: *drive_id,
 				version: *version,
 				normalized_path: path.clone(),
@@ -570,7 +575,7 @@ impl Recorder {
 	}
 
 	fn bind(&mut self, output: &Output, made: &ProducedDeliverable) -> Result<()> {
-		if let Some(binding) = output.binding(made)
+		if let Some(binding) = output.binding(made, self.attempt)
 			&& !self.graph.bindings_for(made.id()).contains(&binding)
 		{
 			self.events.push(LineageEvent::of_content(
@@ -959,24 +964,26 @@ fn of_attempt(graph: &LineageGraph, attempt: AttemptId) -> BTreeSet<DeliverableI
 	all
 }
 
-/// The Drive files of `attempt` that `text` writes out by their whole path, each
-/// in the newest version the attempt committed. A path that lies in several
-/// Drives names none of them.
+/// The Drive files that `attempt` published and `text` writes out by their whole
+/// path, each in the newest version of this attempt. Another one may have
+/// published a file of this attempt again, or other content at the path: that is
+/// not what the text is about. A path published to several Drives names none.
 fn named_in(graph: &LineageGraph, attempt: AttemptId, text: &str) -> Vec<DeliverableId> {
 	fn drive_files(
 		graph: &LineageGraph,
 		id: DeliverableId,
-	) -> impl Iterator<Item = (Uuid, i64, &str)> {
+	) -> impl Iterator<Item = (AttemptId, Uuid, i64, &str)> {
 		graph
 			.bindings_for(id)
 			.iter()
 			.filter_map(|binding| match binding {
 				DeliverableBinding::DriveVersion {
+					published_by,
 					drive_id,
 					version,
 					normalized_path,
 					..
-				} => Some((*drive_id, *version, normalized_path.as_str())),
+				} => Some((*published_by, *drive_id, *version, normalized_path.as_str())),
 				_ => None,
 			})
 	}
@@ -988,13 +995,13 @@ fn named_in(graph: &LineageGraph, attempt: AttemptId, text: &str) -> Vec<Deliver
 			.produced()
 			.keys()
 			.flat_map(|id| drive_files(graph, *id))
-			.map(|(_, _, path)| path)
+			.map(|(_, _, _, path)| path)
 			.collect(),
 	);
 	let mut newest: BTreeMap<&str, BTreeMap<Uuid, (i64, DeliverableId)>> = BTreeMap::new();
-	for id in of_attempt(graph, attempt) {
-		for (drive, version, path) in drive_files(graph, id) {
-			if !written.contains(path) {
+	for id in graph.produced().keys().copied() {
+		for (publisher, drive, version, path) in drive_files(graph, id) {
+			if publisher != attempt || !written.contains(path) {
 				continue;
 			}
 			let known = newest
@@ -1198,7 +1205,8 @@ pub(crate) async fn hand_over_attachments_in(
 		let Some(made) = file.deliverable.and_then(|id| graph.produced().get(&id)) else {
 			continue;
 		};
-		if let Some(binding) = file.output.binding(made)
+		// The place of an attachment names no publisher.
+		if let Some(binding) = file.output.binding(made, made.producer_attempt())
 			&& !graph.bindings_for(made.id()).contains(&binding)
 		{
 			events.push(LineageEvent::of_content(
