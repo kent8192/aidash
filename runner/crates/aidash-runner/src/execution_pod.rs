@@ -196,6 +196,31 @@ fn proxy(config: &Value, c: &str) -> Reply<String> {
 		.ok_or_else(unavailable)?;
 	Ok(format!("http://aidash:{c}@{host}"))
 }
+fn claim_matches_expected(
+	volume: &k8s_openapi::api::core::v1::PersistentVolumeClaim,
+	expected: &Value,
+	placement: &Value,
+) -> bool {
+	if volume.metadata.deletion_timestamp.is_some() {
+		return false;
+	}
+	let actual = volume
+		.metadata
+		.labels
+		.as_ref()
+		.and_then(|labels| serde_json::to_value(labels).ok())
+		.unwrap_or_else(|| json!({}));
+	if !placement.is_null() {
+		let Some(expected_map) = expected.as_object() else {
+			return false;
+		};
+		return expected_map
+			.iter()
+			.all(|(key, value)| actual.get(key) == Some(value));
+	}
+	actual == *expected
+}
+
 fn is_already_admitted(
 	state: &Value,
 	uid: &str,
@@ -1028,9 +1053,11 @@ impl Controller {
 				.await
 				.map_err(|_| fail("volume_unprovisionable"))?
 		};
-		if serde_json::to_value(&volume.metadata.labels).map_err(|_| bad())?
-			!= settings["claim"]["metadata"]["labels"]
-		{
+		if !claim_matches_expected(
+			&volume,
+			&settings["claim"]["metadata"]["labels"],
+			&b["placement"],
+		) {
 			return Err(fail("unconfirmed_layer_volume"));
 		}
 		let path = self.space_file(&name);
@@ -1421,14 +1448,21 @@ impl Controller {
 				.delete_claim(claim, &uid)
 				.await
 				.map_err(|_| fail("purge_unconfirmed"))?;
-			if self
-				.kube
-				.get_claim(claim)
-				.await
-				.map_err(|_| unavailable())?
-				.is_some()
-			{
-				return Err(fail("purge_unconfirmed"));
+			let purge_deadline = tokio::time::Instant::now()
+				+ Duration::from_secs(self.config["claim_purge_seconds"].as_u64().unwrap_or(30));
+			loop {
+				let current = self
+					.kube
+					.get_claim(claim)
+					.await
+					.map_err(|_| unavailable())?;
+				if current.as_ref().and_then(|c| c.metadata.uid.as_deref()) != Some(uid.as_str()) {
+					break;
+				}
+				if tokio::time::Instant::now() >= purge_deadline {
+					return Err(fail("purge_unconfirmed"));
+				}
+				tokio::time::sleep(Duration::from_millis(250)).await;
 			}
 		}
 		std::fs::remove_file(path).map_err(|_| unavailable())?;
@@ -1750,6 +1784,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	}
 	let placement = &b["placement"];
 	let mut labels = json!({});
+	let mut claim_labels = json!({});
 	let claim_name = if placement.is_null() {
 		name.clone()
 	} else {
@@ -1760,6 +1795,10 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 			.as_u64()
 			.filter(|&n| n > 0)
 			.ok_or_else(bad)?;
+		claim_labels = json!({
+			"aidash.run/task-layer": layer,
+			"aidash.run/scratch-space": space,
+		});
 		labels = json!({
 			"aidash.run/task-layer": layer,
 			"aidash.run/scratch-space": space,
@@ -1792,7 +1831,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	{
 		return Err(bad());
 	}
-	let mut claim = json!({"metadata":{"name":claim_name,"labels":labels},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":storage.to_string()}}}});
+	let mut claim = json!({"metadata":{"name":claim_name,"labels":claim_labels},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":storage.to_string()}}}});
 	if let Some(class) = cfg["storage_class"].as_str() {
 		claim["spec"]["storageClassName"] = json!(class)
 	}

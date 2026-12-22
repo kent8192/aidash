@@ -1851,3 +1851,127 @@ async fn v3_ensure_and_stop_serialize_and_preserve_persisted_stop_state() {
 	assert_eq!(persisted_after["unconfirmed_stop"], true);
 	assert_eq!(persisted_after["admitted"], false);
 }
+
+#[tokio::test]
+async fn v3_ensure_reuses_task_layer_pvc_across_generations_with_immutable_labels() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&cluster, root.path()).await;
+	let cases = requests();
+	let ensure_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/ensure"))
+		})
+		.unwrap();
+	let stop_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/stop"))
+		})
+		.unwrap();
+	let ensure_path = ensure_req["path"].as_str().unwrap();
+	let stop_path = stop_req["path"].as_str().unwrap();
+	let gen1_body = ensure_req["body"].clone();
+	let layer_id = gen1_body["placement"]["layer_id"].as_str().unwrap();
+	let space_id = gen1_body["placement"]["scratch_space_id"].as_str().unwrap();
+	let claim_name = format!("task-layer-{layer_id}");
+
+	let first = server.call(ensure_path, Some(&gen1_body)).await;
+	assert_eq!(first["claim"], claim_name);
+
+	// The Task Layer PVC carries only immutable layer/space identity labels,
+	// never ephemeral pod/generation labels (#2172).
+	use aidash_runner::kube_transport::KubeTransport as _;
+	let claim = cluster.get_claim(&claim_name).await.unwrap().unwrap();
+	let claim_labels = claim.metadata.labels.unwrap();
+	assert_eq!(
+		claim_labels
+			.get("aidash.run/task-layer")
+			.map(String::as_str),
+		Some(layer_id)
+	);
+	assert_eq!(
+		claim_labels
+			.get("aidash.run/scratch-space")
+			.map(String::as_str),
+		Some(space_id)
+	);
+	assert!(!claim_labels.contains_key("aidash.run/pod-generation"));
+	assert!(!claim_labels.contains_key("aidash.run/task-generation"));
+
+	// Stop generation 1 and ensure generation 2 / task_generation 3 reusing the
+	// exact same persistent Task Layer PVC without 409 unconfirmed_layer_volume.
+	let stop_res = server.call(stop_path, Some(&stop_req["body"])).await;
+	assert_eq!(stop_res["stopped"], true);
+
+	let mut gen2_body = gen1_body.clone();
+	gen2_body["placement"]["pod_generation"] = json!(2);
+	gen2_body["placement"]["task_generation"] = json!(3);
+	let second = server.call(ensure_path, Some(&gen2_body)).await;
+	assert_eq!(second["claim"], claim_name);
+	assert_eq!(second["generation"], 2);
+	assert_eq!(second["compatible"], true);
+}
+
+#[tokio::test]
+async fn delete_pod_waits_for_async_pvc_finalizer_and_refuses_stuck_pvc() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start_with(&cluster, root.path(), json!({"claim_purge_seconds": 2})).await;
+	let cases = requests();
+	let ensure_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/ensure"))
+		})
+		.unwrap();
+	let delete_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/delete"))
+		})
+		.unwrap();
+	let ensure_path = ensure_req["path"].as_str().unwrap();
+	let delete_path = delete_req["path"].as_str().unwrap();
+
+	let first = server.call(ensure_path, Some(&ensure_req["body"])).await;
+	let claim_name = first["claim"].as_str().unwrap().to_owned();
+
+	// Simulate Kubernetes pvc-protection finalizer keeping the PVC for 2 polls
+	// after DELETE before disappearing: delete_pod must wait and succeed.
+	cluster
+		.delayed_claim_deletes
+		.lock()
+		.unwrap()
+		.insert(claim_name.clone(), 2);
+	let deleted = server.call(delete_path, Some(&delete_req["body"])).await;
+	assert_eq!(deleted["deleted"], true);
+
+	// Now recreate at generation 2 and simulate a PVC whose finalizer never
+	// clears within claim_purge_seconds: delete_pod must return 409 purge_unconfirmed.
+	let mut gen2_ensure = ensure_req["body"].clone();
+	gen2_ensure["placement"]["pod_generation"] = json!(2);
+	gen2_ensure["placement"]["task_generation"] = json!(2);
+	server.call(ensure_path, Some(&gen2_ensure)).await;
+	cluster
+		.delayed_claim_deletes
+		.lock()
+		.unwrap()
+		.insert(claim_name, usize::MAX);
+	let mut gen2_delete = delete_req["body"].clone();
+	gen2_delete["placement"]["pod_generation"] = json!(2);
+	gen2_delete["placement"]["task_generation"] = json!(2);
+	gen2_delete["pod_generation"] = json!(2);
+	let (status, payload) = server.exchange(delete_path, Some(&gen2_delete)).await;
+	assert_eq!(status, 409, "expected purge_unconfirmed: {payload}");
+	assert_eq!(payload["code"], "purge_unconfirmed");
+}

@@ -33,6 +33,7 @@ pub struct Cluster {
 	pub block_journal_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 	pub image_status_barrier:
 		Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+	pub delayed_claim_deletes: Arc<Mutex<HashMap<String, usize>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
@@ -153,6 +154,15 @@ impl KubeTransport for Cluster {
 		)?))
 	}
 	async fn get_claim(&self, name: &str) -> Result<Option<PersistentVolumeClaim>> {
+		let mut delayed = self.delayed_claim_deletes.lock().unwrap();
+		if let Some(remaining) = delayed.get_mut(name) {
+			if *remaining == 0 {
+				delayed.remove(name);
+				self.claims.lock().unwrap().remove(name);
+			} else if *remaining < usize::MAX {
+				*remaining -= 1;
+			}
+		}
 		Ok(self.claims.lock().unwrap().get(name).cloned())
 	}
 	async fn list_claims(&self, _: &str) -> Result<Vec<PersistentVolumeClaim>> {
@@ -222,8 +232,18 @@ impl KubeTransport for Cluster {
 	}
 	async fn delete_claim(&self, name: &str, uid: &str) -> Result<()> {
 		let mut claims = self.claims.lock().unwrap();
-		if let Some(p) = claims.get(name) {
+		if let Some(p) = claims.get_mut(name) {
 			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
+			if self
+				.delayed_claim_deletes
+				.lock()
+				.unwrap()
+				.contains_key(name)
+			{
+				p.metadata.deletion_timestamp =
+					Some(serde_json::from_value(json!("2026-01-01T00:00:00Z")).unwrap());
+				return Ok(());
+			}
 		}
 		claims.remove(name);
 		Ok(())
