@@ -80,9 +80,9 @@ pub(crate) enum Standing {
 pub(crate) trait ConsumerReader: Send + Sync {
 	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome;
 	/// How the result stands for the consumer in the host's own transaction, after
-	/// a read from `space_base`. It stays so until that transaction ends. Asks the database only: a
-	/// Space Base that moved on counts as a change, and the next read opens its
-	/// manifest outside the transaction.
+	/// a read from `space_base`. It stays so until that transaction ends. Asks the
+	/// database only: a Space Base that moved on counts as a change, and the next
+	/// read opens its manifest outside the transaction.
 	async fn standing_in(
 		&self,
 		tx: &mut native::Transaction,

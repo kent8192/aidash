@@ -923,7 +923,6 @@ pub(crate) async fn task_has_unresolved_taint_in(
 /// What each of `items` rests on: what was passed to it, and what the Task Plan
 /// entry of its team took in, as its outputs do. The dispatcher, `taint_waive`
 /// and the Pilot Gate all decide about these inputs.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn work_queue_inputs_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1004,9 +1003,8 @@ pub(crate) struct QueuePass<'a> {
 
 /// Pin what a Pass handed to an item: what the Messages and files it names hand
 /// over, or the output so far of the attempt that passed it when it names none.
-/// Each Pass starts a new set
-/// of pins, so a corrected reply replaces the input it corrects while the earlier
-/// pins stay in the history.
+/// Each Pass starts a new set of pins, so a corrected reply replaces the input it
+/// corrects while the earlier pins stay in the history.
 pub(crate) async fn record_work_queue_pass_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
