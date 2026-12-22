@@ -1,7 +1,6 @@
 //! Read-only query documents consumed by deployment acceptance runners.
 mod acceptance;
 mod cache;
-mod calibration;
 mod egress;
 mod evaluation;
 mod remote_memory;
@@ -39,7 +38,6 @@ impl CapabilityCommand for Diagnostics {
 					.value_parser([
 						"acceptance",
 						"cache",
-						"calibration",
 						"egress",
 						"evaluation",
 						"remote-memory",
@@ -58,7 +56,6 @@ impl CapabilityCommand for Diagnostics {
 		let document = match matches.get_one::<String>("profile").map(String::as_str) {
 			Some("acceptance") => acceptance::document(),
 			Some("cache") => cache::document(matches)?,
-			Some("calibration") => calibration::document(),
 			Some("egress") => egress::document(),
 			Some("evaluation") => evaluation::document(),
 			Some("remote-memory") => remote_memory::document(),
@@ -86,30 +83,6 @@ mod tests {
 		] {
 			assert_eq!(document["pgroonga_ready"], query);
 		}
-	}
-
-	#[test]
-	fn calibration_pools_select_only_aggregates() {
-		// Act
-		let query = super::calibration::pools();
-		// Assert
-		assert!(query.starts_with("SELECT row_to_json(\"e\")"), "{query}");
-		assert!(
-			query.contains("FROM \"estimate_calibration_samples\""),
-			"{query}"
-		);
-		assert!(query.contains("PERCENTILE_DISC(0.99)"), "{query}");
-		assert!(
-			query.contains("GROUP BY \"upstream_model\", \"projection_version\""),
-			"{query}"
-		);
-		for identifier in ["run_id", "tenant", "attempt_id", "\"id\""] {
-			assert!(!query.contains(identifier), "{identifier} in {query}");
-		}
-		assert_eq!(
-			super::calibration::document()["calibration_pools"],
-			serde_json::json!(query)
-		);
 	}
 
 	#[test]

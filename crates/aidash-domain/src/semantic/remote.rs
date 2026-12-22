@@ -143,6 +143,23 @@ impl NativeBinding {
 	pub fn writes_private_bank(&self) -> bool {
 		self.participant.bank.participant.is_some()
 	}
+	/// What a saved grant is compared with: this binding, resolved now, naming the
+	/// built-in Memory by the digests the grant saved. The Node serves the running
+	/// release's bytes under the version earlier releases used (ADR 0202). Any other
+	/// provider change stays a difference.
+	pub fn pinned_by(mut self, saved: &Self) -> Self {
+		use crate::registry::bindings::memory_defaults::describes_builtin_memory;
+		for (current, saved) in self.banks.iter_mut().zip(&saved.banks) {
+			if current.provider != saved.provider
+				&& describes_builtin_memory(&current.provider)
+				&& describes_builtin_memory(&saved.provider)
+			{
+				current.provider.digest = saved.provider.digest.clone();
+				current.provider.configuration_digest = saved.provider.configuration_digest.clone();
+			}
+		}
+		self
+	}
 	/// The banks a tool recall reads: the declared participant and published Thread banks.
 	pub fn read_banks(&self) -> &[NativeBank] {
 		&self.banks
@@ -155,6 +172,18 @@ impl Binding {
 			Self::RequiredHome { native, .. } => native.as_deref(),
 			Self::Disabled { .. } => None,
 		}
+	}
+	/// [`NativeBinding::pinned_by`] for the whole binding of a saved grant.
+	pub fn pinned_by(mut self, saved: &Self) -> Self {
+		if let Self::RequiredHome {
+			native: Some(current),
+			..
+		} = &mut self
+			&& let Some(saved) = saved.native()
+		{
+			**current = (**current).clone().pinned_by(saved);
+		}
+		self
 	}
 }
 
@@ -186,7 +215,7 @@ impl Operation {
 			|| self.grant_id.is_nil()
 			|| self.admission_id.is_nil()
 			|| self.query.trim().is_empty()
-			|| self.query.len() > 32768
+			|| self.query.len() > MAX_QUERY_BYTES
 			|| !(1..=32768).contains(&self.max_tokens)
 			|| self.boundary.step < 0
 			|| self.boundary.input_sequence < 0
@@ -267,6 +296,9 @@ pub struct NativeRecall {
 	pub provider: EntityRef,
 	pub recall: crate::memory::Recall,
 }
+
+/// The longest query a Receiver sends its Home.
+pub const MAX_QUERY_BYTES: usize = 32_768;
 
 /// Deterministic truncation is applied to the bytes actually sent and charged.
 pub fn bounded_query(query: &str, max_bytes: usize) -> (String, bool) {
@@ -418,6 +450,59 @@ mod native_tool_tests {
 				.any(|declared| declared.bank.participant.is_none())
 		);
 		assert_ne!(binding.write_bank(), &binding.read_banks()[0].bank);
+	}
+
+	/// A grant made before the built-in Memory changed under its version still
+	/// matches the Home's current binding; an altered provider does not.
+	#[test]
+	fn a_saved_grant_keeps_the_builtin_memory_of_an_earlier_release() {
+		use crate::registry::{
+			Entry,
+			bindings::memory_defaults::{MEMORY_ID, VERSION, definition},
+			rules::digest,
+		};
+		let describe = |entry: &Entry| Provider {
+			node_id: "aidash://home".into(),
+			entry: EntityRef {
+				id: entry.id.clone(),
+				version: entry.version.clone(),
+			},
+			digest: digest(&serde_json::json!(entry)),
+			configuration_digest: digest(&entry.config),
+		};
+		let with = |entry: &Entry| {
+			let mut binding = binding();
+			for declared in &mut binding.banks {
+				declared.provider = describe(entry);
+			}
+			binding
+		};
+		let served = definition(MEMORY_ID, VERSION).unwrap().unwrap();
+		let current = with(&served);
+		let mut earlier = served.clone();
+		earlier.config["context_source"]["query"] = serde_json::json!("task-inputs@1");
+		let saved = with(&earlier);
+		assert_ne!(current, saved);
+		assert_eq!(current.clone().pinned_by(&saved), saved);
+		let whole = |native: &NativeBinding| Binding::RequiredHome {
+			home_lineage: vec![],
+			execution_lineage: vec![],
+			version: 1,
+			index_revision: 0,
+			index_digest: "index".into(),
+			embedding: Box::new(native.agent.clone()),
+			native: Some(Box::new(native.clone())),
+		};
+		assert_eq!(whole(&current).pinned_by(&whole(&saved)), whole(&saved));
+
+		let mut other_node = saved.clone();
+		other_node.banks[0].provider.node_id = "aidash://other".into();
+		assert_ne!(current.clone().pinned_by(&other_node), other_node);
+
+		earlier.config["policy"]["bounds"]["max_units"] = serde_json::json!(63);
+		let altered = with(&earlier);
+		assert_ne!(whole(&current).pinned_by(&whole(&altered)), whole(&altered));
+		assert_ne!(current.pinned_by(&altered), altered);
 	}
 
 	#[test]

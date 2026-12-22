@@ -203,9 +203,11 @@ async fn accepted_load_and_idle_reduction(
 								Expr::col((Alias::new("pg_locks"), Alias::new("pid")))
 									.equals((Alias::new("pg_stat_activity"), Alias::new("pid"))),
 							)
-							.and_where(
-								Expr::col(Alias::new("application_name")).eq("sse-process-0"),
-							)
+							// A transaction appends its label after `|` (#1847).
+							.and_where(Expr::cust_with_values(
+								"split_part(application_name, '|', 1) = ?",
+								["sse-process-0"],
+							))
 							.and_where(Expr::col("mode").eq("RowExclusiveLock"))
 							.and_where(Expr::cust("relation = 'public.events'::regclass"))
 							.and_where(

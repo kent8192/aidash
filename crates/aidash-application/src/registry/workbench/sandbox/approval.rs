@@ -118,7 +118,7 @@ async fn judge(scope: &mut dyn SandboxScope, id: Uuid, approval: &TestApproval) 
 async fn may_test(scope: &mut dyn SandboxScope, draft: &Draft) -> Result<bool> {
 	match scope.authorize_draft(draft, "agent_draft.test", true).await {
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -127,7 +127,7 @@ async fn may_test(scope: &mut dyn SandboxScope, draft: &Draft) -> Result<bool> {
 fn refused<T>(result: Result<T>) -> Result<Option<T>> {
 	match result {
 		Ok(value) => Ok(Some(value)),
-		Err(Error::Forbidden | Error::Unauthorized) => Ok(None),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => Ok(None),
 		Err(error) => Err(error),
 	}
 }

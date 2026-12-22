@@ -6,7 +6,10 @@ use super::{
 use crate::{
 	Error, Result,
 	ports::capabilities::{
-		reconciliation::OperationReconciliationRepository, runner::RunnerTransport,
+		reconciliation::{
+			OperationReconciliationRepository, OperationReconciliationScope, SignInEnd, SignInWait,
+		},
+		runner::RunnerTransport,
 	},
 };
 use aidash_domain::{
@@ -26,6 +29,9 @@ pub(super) struct Login {
 	pub(super) submitted: bool,
 	pub(super) request: Option<Uuid>,
 	pub(super) completed: Option<bool>,
+	/// Another job drives the account's sign-in, and `job_id` was never sent.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub(super) waiting: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(super) runner_capabilities: Option<RunnerCapabilities>,
 }
@@ -37,8 +43,50 @@ impl Login {
 			submitted: false,
 			request: None,
 			completed: None,
+			waiting: false,
 			runner_capabilities,
 		}
+	}
+
+	/// Wait for the sign-in that another job drives, and end the Operation as its
+	/// own sign-in would have. If the other job stops, this one takes over.
+	pub(super) async fn wait(
+		mut self,
+		scope: &mut dyn OperationReconciliationScope,
+		operation: &mut Snapshot,
+		cancelling: bool,
+	) -> Result<()> {
+		if cancelling {
+			scope.external_agent_leave_sign_in(operation.id).await?;
+			finish(operation, SignInEnd::Abandoned, true, true);
+			return Ok(());
+		}
+		let harness = serde_json::from_value::<Harness>(operation.input["job"]["harness"].clone())?;
+		let started_with = match operation.result["credential_generation"]
+			.as_u64()
+			.or_else(|| operation.input["credential_generation"].as_u64())
+		{
+			Some(generation) => generation,
+			None => scope.external_agent_credential_generation(harness).await?,
+		};
+		self.waiting = match scope
+			.external_agent_await_sign_in(operation.id, self.job_id, harness, started_with)
+			.await?
+		{
+			SignInWait::Waiting => true,
+			SignInWait::Own => false,
+			SignInWait::Renewed => {
+				finish(operation, SignInEnd::SignedIn, false, true);
+				return Ok(());
+			}
+			SignInWait::Declined => {
+				finish(operation, SignInEnd::Declined, false, true);
+				return Ok(());
+			}
+		};
+		operation.state = "running".into();
+		operation.result["login"] = serde_json::to_value(&self)?;
+		Ok(())
 	}
 
 	pub(super) async fn drive(
@@ -64,12 +112,14 @@ impl Login {
 					return Ok(());
 				}
 				let before = operation.state.clone();
-				if !cancelling && let Some(request) = self.request {
-					scope
-						.close_external_agent_sign_in(request, signed_in)
-						.await?;
-				}
-				finish(&mut operation, signed_in, cancelling, true);
+				let end = match (signed_in, cancelling, declined) {
+					(true, ..) => SignInEnd::SignedIn,
+					(false, true, _) => SignInEnd::Abandoned,
+					(false, false, true) => SignInEnd::Declined,
+					(false, false, false) => SignInEnd::Expired,
+				};
+				self.end(&mut *scope, &operation, end).await?;
+				finish(&mut operation, end, cancelling, true);
 				persist(&mut *scope, &operation, &before).await
 			}
 			.await;
@@ -149,7 +199,13 @@ impl Login {
 			}
 			let before = operation.state.clone();
 			if matches!(observed.state, State::Absent) {
-				finish(&mut operation, false, cancelling, false);
+				let end = if cancelling {
+					SignInEnd::Abandoned
+				} else {
+					SignInEnd::Expired
+				};
+				self.end(&mut *scope, &operation, end).await?;
+				finish(&mut operation, end, cancelling, false);
 				return persist(&mut *scope, &operation, &before).await;
 			}
 			if let Some(harness_raw) = &open_sign_in_harness {
@@ -164,15 +220,43 @@ impl Login {
 		.await;
 		scope.finish(outcome).await
 	}
+
+	/// The Runner that held the sign-in job is gone. Its proof about the original
+	/// prompt was saved before the sign-in started, so it still stands.
+	pub(super) async fn abandon(
+		&self,
+		scope: &mut dyn OperationReconciliationScope,
+		operation: &mut Snapshot,
+	) -> Result<()> {
+		self.end(scope, operation, SignInEnd::Abandoned).await?;
+		finish(operation, SignInEnd::Abandoned, false, false);
+		Ok(())
+	}
+
+	async fn end(
+		&self,
+		scope: &mut dyn OperationReconciliationScope,
+		operation: &Snapshot,
+		end: SignInEnd,
+	) -> Result<()> {
+		let harness = serde_json::from_value::<Harness>(operation.input["job"]["harness"].clone())?;
+		scope
+			.external_agent_sign_in_ended(self.job_id, self.request, harness, end)
+			.await
+	}
 }
 
-fn finish(
-	operation: &mut Snapshot,
-	signed_in: bool,
-	cancelling: bool,
-	termination_confirmed: bool,
-) {
-	operation.state = if cancelling { "cancelled" } else { "failed" }.into();
+fn finish(operation: &mut Snapshot, end: SignInEnd, cancelling: bool, termination_confirmed: bool) {
+	let signed_in = end == SignInEnd::SignedIn;
+	operation.state = if cancelling {
+		"cancelled"
+	} else if operation.result["prompt_queued"] == false {
+		"failed"
+	} else {
+		// Signing in does not settle what the queued prompt already did.
+		"uncertain"
+	}
+	.into();
 	operation.result["status"] = json!(if cancelling {
 		"cancelled"
 	} else if signed_in {
@@ -181,6 +265,7 @@ fn finish(
 		"authentication_required"
 	});
 	operation.result["sign_in_completed"] = json!(signed_in);
+	operation.result["sign_in_outcome"] = json!(end);
 	operation.result["retry_after_sign_in"] =
 		json!(signed_in && operation.result["prompt_queued"] == false);
 	operation.result["termination_confirmed"] = json!(termination_confirmed);

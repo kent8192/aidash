@@ -1,9 +1,8 @@
-//! Boundary-typed Runner wire observations and capability negotiation (ADR 0236, ADR 0238).
+//! Boundary-typed Runner wire observations and capability negotiation (ADR 0236, ADR 0252).
 
 use aidash_domain::external_agent::{
-	AcpProfileKey, AcpProfileMode, CLAUDE_API_KEY_SECRET, ExternalAgentSignal,
-	OperationReplayability, ReplayEvaluationInput, ReplayableFailureKind, SecretOwnerScope,
-	evaluate_replayability,
+	AcpProfileKey, AcpProfileMode, CLAUDE_API_KEY_SECRET, DispatchProof, ExternalAgentSignal,
+	OperationReplayability, SecretOwnerScope,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -128,9 +127,14 @@ impl RunnerCapabilities {
 			.contains(&AcpProfileMode::EphemeralSnapshot)
 	}
 
-	/// Select the `profile_mode` to send for a job operation.
-	pub fn preferred_profile_mode(&self, operation: &str, gateway: bool) -> AcpProfileMode {
-		if operation != "authenticate" && self.supports_ephemeral_snapshot(gateway) {
+	/// Select the `profile_mode` to send for an ACP job request.
+	///
+	/// A snapshot is deleted with its Pod and never written back. Only a prompt
+	/// that starts a session can use one: signing in changes the master
+	/// credentials, and an earlier session exists only on the master profile.
+	pub fn preferred_profile_mode(&self, request: &Value, gateway: bool) -> AcpProfileMode {
+		let starts_session = request["operation"] == "prompt" && request["session"].is_null();
+		if starts_session && self.supports_ephemeral_snapshot(gateway) {
 			AcpProfileMode::EphemeralSnapshot
 		} else {
 			AcpProfileMode::MasterSerialized
@@ -141,7 +145,7 @@ impl RunnerCapabilities {
 /// Physical execution facts extracted from a Runner observation / `Reply`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireObservation {
-	pub prompt_queued: bool,
+	pub dispatch: DispatchProof,
 	pub failure_code: Option<AdapterFailureCode>,
 	pub resets_at: Option<DateTime<Utc>>,
 	pub retry_after: Option<DateTime<Utc>>,
@@ -161,43 +165,33 @@ impl WireObservation {
 	}
 }
 
-/// Outcome of mapping a [`WireObservation`] into Domain signals and replayability.
+/// Outcome of mapping a [`WireObservation`] into Domain signals.
+///
+/// Every failure states whether the prompt may have left the host: a signal
+/// carries its own proof, and the other variants name it here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SignalTranslation {
 	None,
+	/// The profile signed in again after this turn started, so no new sign-in
+	/// is needed. The turn may run again only when `replayability` is safe.
 	StaleCredentialGeneration {
-		profile: AcpProfileKey,
-		observed_generation: u64,
+		signal: ExternalAgentSignal,
 		current_generation: u64,
+		replayability: OperationReplayability,
 	},
+	/// Cancelled, and proven never to have reached the adapter.
 	CancelledBeforePrompt,
 	Classified {
 		signal: ExternalAgentSignal,
-		replayability: Option<OperationReplayability>,
 	},
 	Unclassified {
 		code: String,
-		prompt_queued: bool,
+		dispatch: DispatchProof,
 		detail: String,
 	},
 }
 
-fn replayability_for(
-	failure: ReplayableFailureKind,
-	prompt_queued: bool,
-) -> OperationReplayability {
-	evaluate_replayability(ReplayEvaluationInput {
-		failure,
-		prompt_queued,
-		idempotency_guaranteed: false,
-		side_effects_structurally_impossible: false,
-		// History completeness is never treated as proof of zero side effects (ADR 0187).
-		history_complete: false,
-	})
-}
-
-/// Map a Runner wire observation into a closed [`ExternalAgentSignal`] paired
-/// with unified Operation replayability.
+/// Map a Runner wire observation into a closed [`ExternalAgentSignal`].
 ///
 /// Stale-generation `AuthenticationRequired` failures are fenced instead of
 /// reopening sign-in. Unknown adapter reasons and `ApiKeyRejected` failures
@@ -212,102 +206,81 @@ pub fn to_external_agent_signal(
 	let Some(code) = &observation.failure_code else {
 		return SignalTranslation::None;
 	};
-	match code {
+	let dispatch = observation.dispatch;
+	let reason = observation.detail.clone();
+	let unclassified = || SignalTranslation::Unclassified {
+		code: code.as_str().to_owned(),
+		dispatch,
+		detail: observation.detail.clone(),
+	};
+	let signal = match code {
 		AdapterFailureCode::AuthenticationRequired => {
-			if let Some(observed_generation) = observation.credential_generation
-				&& observed_generation < current_credential_generation
-			{
-				return SignalTranslation::StaleCredentialGeneration {
-					profile,
-					observed_generation,
-					current_generation: current_credential_generation,
-				};
-			}
 			let credential_generation = observation
 				.credential_generation
 				.unwrap_or(current_credential_generation);
-			SignalTranslation::Classified {
-				signal: ExternalAgentSignal::SignInRequired {
-					profile,
-					credential_generation,
-				},
-				replayability: Some(replayability_for(
-					ReplayableFailureKind::SignInRequired,
-					observation.prompt_queued,
-				)),
-			}
-		}
-		AdapterFailureCode::ApiKeyRequired => SignalTranslation::Classified {
-			signal: ExternalAgentSignal::ApiKeyRequired {
+			let signal = ExternalAgentSignal::SignInRequired {
 				profile,
-				secret_name: CLAUDE_API_KEY_SECRET.into(),
-				reason: observation.detail.clone(),
-			},
-			replayability: None,
+				credential_generation,
+				dispatch,
+			};
+			if credential_generation < current_credential_generation {
+				return SignalTranslation::StaleCredentialGeneration {
+					replayability: signal.replayability(),
+					signal,
+					current_generation: current_credential_generation,
+				};
+			}
+			signal
+		}
+		AdapterFailureCode::ApiKeyRequired => ExternalAgentSignal::ApiKeyRequired {
+			profile,
+			secret_name: CLAUDE_API_KEY_SECRET.into(),
+			reason,
+			dispatch,
 		},
 		AdapterFailureCode::ApiKeyRejected => match secret_scope {
-			Some(owner_scope) => SignalTranslation::Classified {
-				signal: ExternalAgentSignal::ApiKeyRejected {
-					profile,
-					secret_name: CLAUDE_API_KEY_SECRET.into(),
-					owner_scope,
-					reason: observation.detail.clone(),
-				},
-				replayability: None,
-			},
-			None => SignalTranslation::Unclassified {
-				code: code.as_str().to_owned(),
-				prompt_queued: observation.prompt_queued,
-				detail: observation.detail.clone(),
-			},
-		},
-		AdapterFailureCode::AllowanceExhausted => SignalTranslation::Classified {
-			signal: ExternalAgentSignal::AllowanceExhausted {
+			Some(owner_scope) => ExternalAgentSignal::ApiKeyRejected {
 				profile,
-				resets_at: observation.resets_at,
-				reason: observation.detail.clone(),
+				secret_name: CLAUDE_API_KEY_SECRET.into(),
+				owner_scope,
+				reason,
+				dispatch,
 			},
-			replayability: Some(replayability_for(
-				ReplayableFailureKind::AllowanceExhausted,
-				observation.prompt_queued,
-			)),
+			None => return unclassified(),
 		},
-		AdapterFailureCode::RateLimited => SignalTranslation::Classified {
-			signal: ExternalAgentSignal::RateLimited {
-				profile,
-				retry_after: observation.retry_after,
-				reason: observation.detail.clone(),
-			},
-			replayability: Some(replayability_for(
-				ReplayableFailureKind::RateLimited,
-				observation.prompt_queued,
-			)),
+		AdapterFailureCode::AllowanceExhausted => ExternalAgentSignal::AllowanceExhausted {
+			profile,
+			resets_at: observation.resets_at,
+			reason,
+			dispatch,
 		},
-		AdapterFailureCode::Disconnected => SignalTranslation::Classified {
-			signal: ExternalAgentSignal::UnknownDisconnect {
-				profile,
-				exchange_id: observation.exchange_id,
-				session_id: observation.session_id.clone(),
-				detail: observation.detail.clone(),
-			},
-			replayability: Some(replayability_for(
-				ReplayableFailureKind::UnknownDisconnect,
-				observation.prompt_queued,
-			)),
+		AdapterFailureCode::RateLimited => ExternalAgentSignal::RateLimited {
+			profile,
+			retry_after: observation.retry_after,
+			reason,
+			dispatch,
 		},
-		AdapterFailureCode::CancelledBeforePrompt => SignalTranslation::CancelledBeforePrompt,
-		AdapterFailureCode::Unknown(other) => SignalTranslation::Unclassified {
-			code: other.clone(),
-			prompt_queued: observation.prompt_queued,
-			detail: observation.detail.clone(),
+		AdapterFailureCode::Disconnected => ExternalAgentSignal::UnknownDisconnect {
+			profile,
+			exchange_id: observation.exchange_id,
+			session_id: observation.session_id.clone(),
+			detail: reason,
+			dispatch,
 		},
-	}
+		AdapterFailureCode::CancelledBeforePrompt if dispatch == DispatchProof::ProvenUnqueued => {
+			return SignalTranslation::CancelledBeforePrompt;
+		}
+		AdapterFailureCode::CancelledBeforePrompt | AdapterFailureCode::Unknown(_) => {
+			return unclassified();
+		}
+	};
+	SignalTranslation::Classified { signal }
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_domain::external_agent::{Harness, RECONCILIATION_CHOICES, SafeRetryReason};
+	use aidash_domain::external_agent::{Harness, ProfileHoldKind, SignalRecovery};
 	use serde_json::json;
 
 	fn profile() -> AcpProfileKey {
@@ -316,7 +289,7 @@ mod tests {
 
 	fn base_observation(failure_code: Option<AdapterFailureCode>) -> WireObservation {
 		WireObservation {
-			prompt_queued: false,
+			dispatch: DispatchProof::ProvenUnqueued,
 			failure_code,
 			resets_at: None,
 			retry_after: None,
@@ -356,14 +329,26 @@ mod tests {
 			credential_generation: Some(1),
 			..base_observation(Some(AdapterFailureCode::AuthenticationRequired))
 		};
-		assert_eq!(
-			to_external_agent_signal(&obs, profile(), 2, None),
-			SignalTranslation::StaleCredentialGeneration {
-				profile: profile(),
-				observed_generation: 1,
+		for (dispatch, safe) in [
+			(DispatchProof::ProvenUnqueued, true),
+			(DispatchProof::Queued, false),
+			(DispatchProof::Unknown, false),
+		] {
+			let obs = WireObservation {
+				dispatch,
+				..obs.clone()
+			};
+			let SignalTranslation::StaleCredentialGeneration {
+				signal,
 				current_generation: 2,
-			}
-		);
+				replayability,
+			} = to_external_agent_signal(&obs, profile(), 2, None)
+			else {
+				panic!("an older generation must be fenced");
+			};
+			assert_eq!(replayability.is_safe(), safe, "{dispatch:?}");
+			assert_eq!(signal.dispatch(), dispatch);
+		}
 
 		let current = base_observation(Some(AdapterFailureCode::AuthenticationRequired));
 		assert_eq!(
@@ -372,130 +357,139 @@ mod tests {
 				signal: ExternalAgentSignal::SignInRequired {
 					profile: profile(),
 					credential_generation: 2,
+					dispatch: DispatchProof::ProvenUnqueued,
 				},
-				replayability: Some(OperationReplayability::SafeToAutoRetry {
-					reason: SafeRetryReason::PrePromptFailure,
-				}),
 			}
 		);
 	}
 
 	#[test]
-	fn maps_all_structured_failures_and_pairs_replayability() {
+	fn every_structured_failure_keeps_its_dispatch_proof() {
 		let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
 		let retry_at = WireObservation::retry_after_from_secs(now, 30).unwrap();
 		assert_eq!(retry_at.timestamp(), 1_800_000_030);
 		assert!(WireObservation::retry_after_from_secs(now, u64::MAX).is_none());
 
-		let rate = WireObservation {
-			prompt_queued: true,
-			retry_after: Some(retry_at),
-			..base_observation(Some(AdapterFailureCode::RateLimited))
-		};
-		assert_eq!(
-			to_external_agent_signal(&rate, profile(), 2, None),
-			SignalTranslation::Classified {
-				signal: ExternalAgentSignal::RateLimited {
-					profile: profile(),
-					retry_after: Some(retry_at),
-					reason: "detail".into(),
-				},
-				replayability: Some(OperationReplayability::RequiresHumanReconciliation {
-					failure: ReplayableFailureKind::RateLimited,
-					choices: RECONCILIATION_CHOICES,
-				}),
-			}
-		);
-
-		let allowance = WireObservation {
-			resets_at: Some(now),
-			..base_observation(Some(AdapterFailureCode::AllowanceExhausted))
-		};
-		assert_eq!(
-			to_external_agent_signal(&allowance, profile(), 2, None),
-			SignalTranslation::Classified {
-				signal: ExternalAgentSignal::AllowanceExhausted {
-					profile: profile(),
+		for dispatch in [
+			DispatchProof::ProvenUnqueued,
+			DispatchProof::Queued,
+			DispatchProof::Unknown,
+		] {
+			for (code, signal, unsent) in [
+				(
+					AdapterFailureCode::AuthenticationRequired,
+					ExternalAgentSignal::SignInRequired {
+						profile: profile(),
+						credential_generation: 2,
+						dispatch,
+					},
+					SignalRecovery::Hold(ProfileHoldKind::SignIn),
+				),
+				(
+					AdapterFailureCode::ApiKeyRequired,
+					ExternalAgentSignal::ApiKeyRequired {
+						profile: profile(),
+						secret_name: CLAUDE_API_KEY_SECRET.into(),
+						reason: "detail".into(),
+						dispatch,
+					},
+					SignalRecovery::Hold(ProfileHoldKind::ApiKey),
+				),
+				(
+					AdapterFailureCode::ApiKeyRejected,
+					ExternalAgentSignal::ApiKeyRejected {
+						profile: profile(),
+						secret_name: CLAUDE_API_KEY_SECRET.into(),
+						owner_scope: SecretOwnerScope::Personal,
+						reason: "detail".into(),
+						dispatch,
+					},
+					SignalRecovery::Fail,
+				),
+				(
+					AdapterFailureCode::AllowanceExhausted,
+					ExternalAgentSignal::AllowanceExhausted {
+						profile: profile(),
+						resets_at: Some(now),
+						reason: "detail".into(),
+						dispatch,
+					},
+					SignalRecovery::Hold(ProfileHoldKind::AllowanceOutage),
+				),
+				(
+					AdapterFailureCode::RateLimited,
+					ExternalAgentSignal::RateLimited {
+						profile: profile(),
+						retry_after: Some(retry_at),
+						reason: "detail".into(),
+						dispatch,
+					},
+					SignalRecovery::Retry,
+				),
+				(
+					AdapterFailureCode::Disconnected,
+					ExternalAgentSignal::UnknownDisconnect {
+						profile: profile(),
+						exchange_id: Uuid::from_u128(7),
+						session_id: Some("sess-1".into()),
+						detail: "detail".into(),
+						dispatch,
+					},
+					SignalRecovery::Retry,
+				),
+			] {
+				let observation = WireObservation {
+					dispatch,
 					resets_at: Some(now),
-					reason: "detail".into(),
-				},
-				replayability: Some(OperationReplayability::SafeToAutoRetry {
-					reason: SafeRetryReason::PrePromptFailure,
-				}),
+					retry_after: Some(retry_at),
+					..base_observation(Some(code))
+				};
+				let expected = if dispatch == DispatchProof::ProvenUnqueued {
+					unsent
+				} else {
+					SignalRecovery::Reconcile
+				};
+				assert_eq!(signal.recovery(), expected);
+				assert_eq!(
+					to_external_agent_signal(
+						&observation,
+						profile(),
+						2,
+						Some(SecretOwnerScope::Personal)
+					),
+					SignalTranslation::Classified { signal }
+				);
 			}
-		);
+		}
+	}
 
-		let disconnected = WireObservation {
-			prompt_queued: true,
-			..base_observation(Some(AdapterFailureCode::Disconnected))
-		};
-		assert_eq!(
-			to_external_agent_signal(&disconnected, profile(), 2, None),
-			SignalTranslation::Classified {
-				signal: ExternalAgentSignal::UnknownDisconnect {
-					profile: profile(),
-					exchange_id: Uuid::from_u128(7),
-					session_id: Some("sess-1".into()),
-					detail: "detail".into(),
-				},
-				replayability: Some(OperationReplayability::RequiresHumanReconciliation {
-					failure: ReplayableFailureKind::UnknownDisconnect,
-					choices: RECONCILIATION_CHOICES,
-				}),
-			}
-		);
-
-		let api_req = base_observation(Some(AdapterFailureCode::ApiKeyRequired));
-		assert_eq!(
-			to_external_agent_signal(&api_req, profile(), 2, None),
-			SignalTranslation::Classified {
-				signal: ExternalAgentSignal::ApiKeyRequired {
-					profile: profile(),
-					secret_name: CLAUDE_API_KEY_SECRET.into(),
-					reason: "detail".into(),
-				},
-				replayability: None,
-			}
-		);
-
-		let api_rej = base_observation(Some(AdapterFailureCode::ApiKeyRejected));
-		assert_eq!(
-			to_external_agent_signal(&api_rej, profile(), 2, Some(SecretOwnerScope::Personal)),
-			SignalTranslation::Classified {
-				signal: ExternalAgentSignal::ApiKeyRejected {
-					profile: profile(),
-					secret_name: CLAUDE_API_KEY_SECRET.into(),
-					owner_scope: SecretOwnerScope::Personal,
-					reason: "detail".into(),
-				},
-				replayability: None,
-			}
-		);
-		assert_eq!(
-			to_external_agent_signal(&api_rej, profile(), 2, None),
-			SignalTranslation::Unclassified {
-				code: "api_key_rejected".into(),
-				prompt_queued: false,
-				detail: "detail".into(),
-			}
-		);
-
+	#[test]
+	fn failures_without_a_signal_still_name_their_dispatch_proof() {
 		let cancelled = base_observation(Some(AdapterFailureCode::CancelledBeforePrompt));
 		assert_eq!(
 			to_external_agent_signal(&cancelled, profile(), 2, None),
 			SignalTranslation::CancelledBeforePrompt
 		);
-
-		let unknown = base_observation(Some(AdapterFailureCode::Unknown("vendor_quirk".into())));
-		assert_eq!(
-			to_external_agent_signal(&unknown, profile(), 2, None),
-			SignalTranslation::Unclassified {
-				code: "vendor_quirk".into(),
-				prompt_queued: false,
-				detail: "detail".into(),
+		for dispatch in [DispatchProof::Queued, DispatchProof::Unknown] {
+			for code in [
+				"cancelled_before_prompt",
+				"api_key_rejected",
+				"vendor_quirk",
+			] {
+				let observation = WireObservation {
+					dispatch,
+					..base_observation(Some(AdapterFailureCode::from_wire(code)))
+				};
+				assert_eq!(
+					to_external_agent_signal(&observation, profile(), 2, None),
+					SignalTranslation::Unclassified {
+						code: code.into(),
+						dispatch,
+						detail: "detail".into(),
+					}
+				);
 			}
-		);
-
+		}
 		assert_eq!(
 			to_external_agent_signal(&base_observation(None), profile(), 2, None),
 			SignalTranslation::None
@@ -521,15 +515,15 @@ mod tests {
 			}
 		}));
 		assert_eq!(
-			gateway_only.preferred_profile_mode("prompt", true),
+			gateway_only.preferred_profile_mode(&json!({"operation": "prompt"}), true),
 			AcpProfileMode::EphemeralSnapshot
 		);
 		assert_eq!(
-			gateway_only.preferred_profile_mode("prompt", false),
+			gateway_only.preferred_profile_mode(&json!({"operation": "prompt"}), false),
 			AcpProfileMode::MasterSerialized
 		);
 		assert_eq!(
-			gateway_only.preferred_profile_mode("authenticate", true),
+			gateway_only.preferred_profile_mode(&json!({"operation": "authenticate"}), true),
 			AcpProfileMode::MasterSerialized
 		);
 
@@ -543,16 +537,22 @@ mod tests {
 			}
 		}));
 		assert_eq!(
-			full.preferred_profile_mode("prompt", false),
+			full.preferred_profile_mode(&json!({"operation": "prompt", "session": null}), false),
 			AcpProfileMode::EphemeralSnapshot
 		);
-		assert_eq!(
-			full.preferred_profile_mode("recover_history", false),
-			AcpProfileMode::EphemeralSnapshot
-		);
-		assert_eq!(
-			full.preferred_profile_mode("authenticate", false),
-			AcpProfileMode::MasterSerialized
-		);
+		// These need the master profile even when the Runner offers snapshots.
+		for request in [
+			json!({"operation": "prompt", "session": "s-1"}),
+			json!({"operation": "recover_history", "session": "s-1"}),
+			json!({"operation": "authenticate"}),
+		] {
+			for gateway in [false, true] {
+				assert_eq!(
+					full.preferred_profile_mode(&request, gateway),
+					AcpProfileMode::MasterSerialized,
+					"{request}"
+				);
+			}
+		}
 	}
 }

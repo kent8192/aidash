@@ -516,9 +516,9 @@ test("Keyless registration supports Auto, Maximum and Custom compaction threshol
   await dialog
     .getByLabel("Description", { exact: true })
     .fill("Keyless threshold");
-  await dialog
-    .getByLabel("Maximum output tokens", { exact: true })
-    .fill("16384");
+  await expect(
+    dialog.getByLabel("Maximum output tokens", { exact: true }),
+  ).not.toHaveAttribute("required");
 
   const resolvedThreshold = dialog
     .getByRole("status")
@@ -557,8 +557,8 @@ test("Keyless registration supports Auto, Maximum and Custom compaction threshol
     model_id: "local-qwen",
     context_window: 128000,
     compaction_threshold: 128000,
-    provider_max_output_tokens: 16384,
   });
+  expect(submittedConfigs[0]).not.toHaveProperty("provider_max_output_tokens");
   expect(submittedConfigs[0]).not.toHaveProperty("max_context_window");
   expect(errors).toEqual([]);
 });
@@ -593,11 +593,9 @@ test("Task-start auto-registration preserves default compaction and window behav
   await page.goto("/");
   await page.getByRole("button", { name: "New request", exact: true }).click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Title", { exact: true }).fill("Auto model");
+  await dialog.getByText("Conductor model (optional)", { exact: true }).click();
   await dialog.getByLabel("Request", { exact: true }).fill("Check defaults");
-  await dialog
-    .getByLabel("Coordinator", { exact: true })
-    .selectOption("researcher@1.0.0");
+
   await dialog
     .getByRole("combobox", { name: "Provider model ID" })
     .fill("Large");

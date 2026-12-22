@@ -1,4 +1,7 @@
 //! Native retain/recall/derived-memory/reflect orchestration adapted from Hindsight.
+pub mod dreaming;
+pub mod synthesis;
+pub mod tacit;
 use crate::{Error, Result, ports::memory::*};
 use aidash_domain::{memory::*, registry::EntityRef};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,8 +19,12 @@ pub struct Retained {
 /// the host dropped because it could not admit them.
 #[derive(Debug, Clone)]
 pub struct Learned {
+	pub facts: Vec<Content>,
 	pub candidates: Vec<Candidate>,
 	pub dropped: usize,
+	pub topic_slug: Option<String>,
+	pub title: Option<String>,
+	pub summary: Option<String>,
 }
 
 /// An authority-checked bank snapshot filtered before query execution.
@@ -136,6 +143,7 @@ impl Engine<'_> {
 		text: &str,
 		evidence: &[Evidence],
 		mode: extraction::Mode,
+		hints: &[aidash_domain::memory::dreaming::TopicHint],
 		budget: &mut Budget,
 	) -> Result<extraction::Admitted> {
 		if text.trim().is_empty()
@@ -147,12 +155,13 @@ impl Engine<'_> {
 		}
 		let output = self
 			.models
-			.extract(
+			.extract_with_hints(
 				&self.models.resolve_model(&self.policy.extraction)?,
 				text,
 				evidence,
 				mode,
 				&self.policy.bounds,
+				hints,
 				budget.allowance()?,
 			)
 			.await?;
@@ -187,6 +196,7 @@ impl Engine<'_> {
 				text,
 				evidence,
 				extraction::Mode::Retain,
+				&[],
 				&mut Budget::new(&self.policy.bounds),
 			)
 			.await?;
@@ -252,7 +262,7 @@ impl Engine<'_> {
 		} else {
 			(extraction::Mode::RunCandidate, "memory.candidate.propose")
 		};
-		self.learn_evidence(scope, bank, run, text, evidence, mode, permission)
+		self.learn_evidence(scope, bank, run, text, evidence, mode, &[], permission)
 			.await
 	}
 
@@ -264,6 +274,20 @@ impl Engine<'_> {
 		bank: &Bank,
 		source: &Evidence,
 		text: &str,
+	) -> Result<Learned> {
+		self.learn_versioned_source_with_hints(scope, bank, source, text, &[])
+			.await
+	}
+
+	/// Learn from a versioned source while supplying bounded existing topic
+	/// `(slug, title)` hints from the target scope's `INDEX.md` (ADR 0242).
+	pub async fn learn_versioned_source_with_hints(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		source: &Evidence,
+		text: &str,
+		hints: &[aidash_domain::memory::dreaming::TopicHint],
 	) -> Result<Learned> {
 		self.validate()?;
 		if self.provider.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
@@ -279,6 +303,7 @@ impl Engine<'_> {
 			text,
 			std::slice::from_ref(source),
 			extraction::Mode::VersionedSource,
+			hints,
 			"memory.write",
 		)
 		.await
@@ -293,13 +318,20 @@ impl Engine<'_> {
 		text: &str,
 		evidence: &[Evidence],
 		mode: extraction::Mode,
+		hints: &[aidash_domain::memory::dreaming::TopicHint],
 		permission: &str,
 	) -> Result<Learned> {
 		scope.authorize(bank, self.provider, permission).await?;
 		scope.current(bank, evidence).await?;
 		scope.leave().await?;
 		let extracted = self
-			.extract(text, evidence, mode, &mut Budget::new(&self.policy.bounds))
+			.extract(
+				text,
+				evidence,
+				mode,
+				hints,
+				&mut Budget::new(&self.policy.bounds),
+			)
 			.await?;
 		scope.reenter().await?;
 		// Proposal rechecks every source against the rows as they are now.
@@ -313,7 +345,11 @@ impl Engine<'_> {
 			candidates: scope
 				.propose(bank, source, &extracted.facts, &self.policy.bounds)
 				.await?,
+			facts: extracted.facts,
 			dropped: extracted.dropped.len(),
+			topic_slug: extracted.topic_slug,
+			title: extracted.title,
+			summary: extracted.summary,
 		})
 	}
 

@@ -46,17 +46,44 @@ pub trait SchedulingScope: Send {
 	async fn lease_recovery_limit(&mut self, _run: Uuid) -> Result<u32> {
 		Ok(aidash_domain::run_state::LEASE_RECOVERY_LIMIT)
 	}
-	/// Oldest first, at most 128 rows, FOR UPDATE SKIP LOCKED; target is exact.
+	/// When the lease that holds `run` expires, if a lease holds it. The
+	/// clock is kept apart from the Run, so renewing it does not write the
+	/// Run (#1847).
+	async fn lease_until(&mut self, run: Uuid) -> Result<Option<DateTime<Utc>>>;
+	/// Fair-ordered page of at most 128 eligible Runs. Recovery scans
+	/// (`target.is_none()`) read without row locks so un-due WAITING Runs never
+	/// block concurrent writers across `due()` queries; targeted notifications
+	/// (`target.is_some()`) lock the single exact row `FOR UPDATE NOWAIT`.
 	async fn candidates(
 		&mut self,
 		target: Option<Uuid>,
 		cursor: RecoveryCursor,
 	) -> Result<Vec<RawRun>>;
+	/// For a recovery scan, locks one chosen candidate row `FOR UPDATE SKIP LOCKED`
+	/// while re-checking eligibility and `revision`. Returns `Ok(None)` when the
+	/// row is busy, changed, or no longer eligible.
+	async fn lock_candidate(&mut self, candidate: &RawRun) -> Result<Option<RawRun>>;
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool>;
 	/// Whether the Run accepted an input after sequence `seq`.
 	async fn input_after(&mut self, run: Uuid, seq: i64) -> Result<bool>;
 	/// An operation has reached a terminal state or no longer exists for this Run.
 	async fn operation_finished(&mut self, run: Uuid, operation: Uuid) -> Result<bool>;
+	/// Whether the Run's subscription to this hold generation is resolved and its
+	/// resolution not yet consumed. A subscription that no longer exists counts as
+	/// resolved, so the worker can settle a Run whose hold is gone.
+	async fn profile_hold_resolved(
+		&mut self,
+		run: Uuid,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> Result<bool>;
+	/// Whether the shared outage that the Run joined after its delegated `operation`
+	/// used up the allowance is over. `None` when the Run waits for no such outage.
+	async fn external_agent_allowance_released(
+		&mut self,
+		run: Uuid,
+		operation: Uuid,
+	) -> Result<Option<bool>>;
 	/// First undelivered thread event's coalesced wake time.
 	async fn thread_event_after(&mut self, run: Uuid, cursor: i64)
 	-> Result<Option<DateTime<Utc>>>;

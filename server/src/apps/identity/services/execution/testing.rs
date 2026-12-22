@@ -4,6 +4,7 @@
 //! retirement path without driving the Conductor through a model call. They
 //! are not production entry points: no route calls them.
 use super::{Access, Error, Federation, Result, conductor};
+use crate::apps::execution::repositories::external_agent_profiles as profiles;
 use crate::apps::identity::services::{identity::SubjectIdentity, interaction};
 use crate::apps::workspaces::repositories::goals;
 use aidash_domain::{
@@ -62,6 +63,8 @@ pub async fn start_conducted_handoff(
 				use_: aidash_domain::threads::playbooks::PlaybookUse::AsWritten,
 			},
 			scratch_space_id: None,
+			correction: None,
+			share_intended: false,
 		},
 	)
 	.await
@@ -90,6 +93,7 @@ pub async fn start_conducted_handoff(
 				goal: Some(goal.into()),
 				expected_revision: task.revision,
 				resume: false,
+				operation_id: None,
 			},
 		)
 		.await
@@ -199,7 +203,7 @@ impl super::StepAuthority {
 	}
 
 	/// Run a team operation (`goal_propose`,
-	/// `topology_check`, `topology_apply`, `work_handoff`, `queue_enqueue`) under its lease with a call key the
+	/// `topology_check`, `topology_apply`, `work_handoff`, `queue_enqueue`, `queue_resume`) under its lease with a call key the
 	/// caller chooses, so a test can replay the key as a retried call would
 	/// (#1439). Not a production entry point.
 	pub async fn team_call(
@@ -212,7 +216,16 @@ impl super::StepAuthority {
 	) -> Result<serde_json::Value> {
 		if !matches!(
 			operation,
-			"goal_propose" | "topology_check" | "topology_apply" | "work_handoff" | "queue_enqueue"
+			"goal_propose"
+				| "topology_check"
+				| "topology_apply"
+				| "work_handoff"
+				| "queue_enqueue"
+				| "queue_resume"
+				| "taint_confirm"
+				| "taint_waive"
+				| "pilot_decide"
+				| "report_invalid_input"
 		) {
 			return Err(Error::Forbidden);
 		}
@@ -315,6 +328,287 @@ pub async fn work_queue_evaluation_pass(
 	conductor::work_queues::evaluation_pass_at(f, now).await
 }
 
+/// The coordinator of one external account (ADR 0252 §6), called as the sign-in
+/// job and a waiting seat call it. Not a production entry point: no route calls it.
+#[doc(hidden)]
+pub struct ExternalAccount<'a> {
+	pub f: &'a Federation,
+	pub profile: aidash_domain::external_agent::AcpProfileKey,
+}
+
+#[doc(hidden)]
+impl ExternalAccount<'_> {
+	async fn begin(&self) -> Result<crate::database::native::Transaction> {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(&self.profile.tenant)?;
+		self.f.store.pool.begin(&scope).await
+	}
+
+	pub async fn begin_sign_in(
+		&self,
+		job: Uuid,
+		observed_generation: u64,
+	) -> Result<aidash_application::ports::capabilities::reconciliation::SignInStart> {
+		let mut tx = self.begin().await?;
+		let start = profiles::begin_sign_in(
+			&self.f.store,
+			tx.as_mut(),
+			&self.profile,
+			job,
+			observed_generation,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(start)
+	}
+
+	pub async fn sign_in_ended(
+		&self,
+		job: Uuid,
+		end: aidash_application::ports::capabilities::reconciliation::SignInEnd,
+	) -> Result<bool> {
+		let mut tx = self.begin().await?;
+		let wakes =
+			profiles::sign_in_ended(&self.f.store, tx.as_mut(), &self.profile, job, None, end)
+				.await?;
+		tx.commit().await?;
+		// Whether the Card Writer has something to do.
+		Ok(wakes.any())
+	}
+
+	/// One look of a delegated Operation at the sign-in another job drives.
+	pub async fn await_sign_in(
+		&self,
+		run: Uuid,
+		operation: Uuid,
+		job: Uuid,
+		observed_generation: u64,
+	) -> Result<aidash_application::ports::capabilities::reconciliation::SignInWait> {
+		let mut tx = self.begin().await?;
+		let wait = profiles::await_sign_in(
+			&self.f.store,
+			tx.as_mut(),
+			&self.profile,
+			run,
+			operation,
+			job,
+			observed_generation,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(wait)
+	}
+
+	/// Subscribe a seat's Run in the commit that saves its Operation's refusal.
+	pub async fn seat_waits(&self, run: Uuid, operation: Uuid) -> Result<()> {
+		let mut tx = self.begin().await?;
+		let target = profiles::WaitSubscriptionTarget::seat(run, operation);
+		profiles::open_or_join_sign_in(tx.as_mut(), &self.profile, 1, target).await?;
+		tx.commit().await
+	}
+
+	/// Take the wait of a seat's Run over for its Work Queue item.
+	pub async fn take_seat_sign_in(
+		&self,
+		run: Uuid,
+	) -> Result<Option<aidash_domain::external_agent::ProfileHoldResolution>> {
+		let mut tx = self.begin().await?;
+		let answer = profiles::take_seat_sign_in(tx.as_mut(), &self.profile, run).await?;
+		tx.commit().await?;
+		Ok(answer)
+	}
+
+	/// Whether a committed change called the loop that tells the Card Writer.
+	pub async fn card_writer_was_called() -> bool {
+		tokio::time::timeout(std::time::Duration::ZERO, profiles::card_wake())
+			.await
+			.is_ok()
+	}
+
+	/// Subscribe a Work Queue item of `card` as the Card Writer does, or end that
+	/// subscription as the item's cancellation does.
+	pub async fn item_waits(&self, card: Uuid, item: &str, waits: bool) -> Result<()> {
+		let mut tx = self.begin().await?;
+		if waits {
+			let target = profiles::WaitSubscriptionTarget {
+				card_thread_id: Some(card),
+				queue_name: Some("pages".into()),
+				item_id: Some(item.to_owned()),
+				attempt: Some(1),
+				participant: Some("worker".into()),
+				..Default::default()
+			};
+			profiles::open_or_join_sign_in(tx.as_mut(), &self.profile, 1, target).await?;
+		} else {
+			profiles::end_item_waits(tx.as_mut(), &self.profile.tenant, card, "pages", item)
+				.await?;
+		}
+		tx.commit().await
+	}
+
+	/// The hold that a refused Operation of a seat's Run subscribed it to.
+	pub async fn seat_operation_hold(
+		&self,
+		run: Uuid,
+		operation: Uuid,
+	) -> Result<Option<(Uuid, u64)>> {
+		let mut tx = self.begin().await?;
+		let hold = profiles::seat_operation_hold(tx.as_mut(), &self.profile.tenant, run, operation)
+			.await?;
+		tx.commit().await?;
+		Ok(hold.map(|(id, generation, _)| (id, generation)))
+	}
+
+	/// Subscribe `run` to the account's sign-in hold.
+	pub async fn wait_for_sign_in(
+		&self,
+		run: Uuid,
+		observed_generation: u64,
+	) -> Result<Option<aidash_domain::topology::work_queue::ProfileHoldRecord>> {
+		let mut tx = self.begin().await?;
+		let target = profiles::WaitSubscriptionTarget::run(run);
+		let join =
+			profiles::open_or_join_sign_in(tx.as_mut(), &self.profile, observed_generation, target)
+				.await?;
+		tx.commit().await?;
+		Ok(match join {
+			profiles::SignInHoldJoin::Opened(join) => Some(join.hold),
+			profiles::SignInHoldJoin::StaleGeneration { .. } => None,
+		})
+	}
+
+	/// Subscribe `run` to the hold for a missing API key.
+	pub async fn wait_for_api_key(
+		&self,
+		run: Uuid,
+		operation: Uuid,
+	) -> Result<aidash_domain::topology::work_queue::ProfileHoldRecord> {
+		let mut tx = self.begin().await?;
+		let target = profiles::WaitSubscriptionTarget::seat(run, operation);
+		let join =
+			profiles::open_or_join_api_key_hold(tx.as_mut(), &self.profile, "missing", target)
+				.await?;
+		tx.commit().await?;
+		Ok(join.hold)
+	}
+
+	/// Subscribe `run` to the outage of a used-up allowance without a reset time: a
+	/// seat, or a Run whose delegated `operation` is over.
+	pub async fn wait_for_allowance(
+		&self,
+		run: Uuid,
+		operation: Uuid,
+		delegated: bool,
+	) -> Result<aidash_domain::topology::work_queue::ProfileHoldRecord> {
+		let mut tx = self.begin().await?;
+		let target = if delegated {
+			profiles::WaitSubscriptionTarget::delegation(run, operation)
+		} else {
+			profiles::WaitSubscriptionTarget::seat(run, operation)
+		};
+		let join = profiles::open_or_join_allowance_outage(
+			tx.as_mut(),
+			&self.profile,
+			None,
+			"used up",
+			Some(run),
+			target,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(join.hold)
+	}
+
+	/// What the Run finds out about `hold` when it wakes.
+	pub async fn hold_state(
+		&self,
+		run: Uuid,
+		hold: &aidash_domain::topology::work_queue::ProfileHoldRecord,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatHoldState> {
+		let mut tx = self.begin().await?;
+		let state = profiles::run_hold(
+			tx.as_mut(),
+			&self.profile.tenant,
+			run,
+			hold.hold_id,
+			hold.hold_generation,
+			chrono::Utc::now(),
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(state)
+	}
+}
+
+/// Put the threshold of an activated Pilot Gate out of reach, so scaling and
+/// Breaker E2E fixtures with more than ten items can exercise bulk concurrency.
+/// It is no waiver: that needs an Intervention.
+#[doc(hidden)]
+pub async fn raise_pilot_threshold_for_test(
+	f: &Federation,
+	root_thread_id: Uuid,
+	queue_name: &str,
+) -> Result<()> {
+	use aidash_domain::settlement::{PilotGate, PilotGateConfig, PilotGateInput, QueueId};
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let mut saved = conductor::journal::read(&mut *tx, root_thread_id)
+		.await?
+		.ok_or_else(|| Error::NotFound("Conducted Card not found".into()))?;
+	let stream = saved
+		.stream
+		.clone()
+		.ok_or_else(|| Error::NotFound("Conducted Card not found".into()))?;
+	let gate = QueueId::new(stream.tenant, stream.subnode, queue_name)?;
+	let state = &saved
+		.state
+		.queues
+		.get(queue_name)
+		.ok_or_else(|| Error::NotFound("Work Queue not found".into()))?
+		.state;
+	// Without an activated gate every item may start.
+	let Some((expected_generation, config, endpoints)) =
+		state.pilot_gate.as_ref().and_then(|gate| {
+			Some((
+				gate.config_generation()?,
+				gate.config()?,
+				gate.endpoints()?.clone(),
+			))
+		})
+	else {
+		return Ok(());
+	};
+	let events = state
+		.decide_pilot(
+			&gate,
+			&PilotGateInput::Reconfigure {
+				expected_generation,
+				config: PilotGateConfig {
+					bulk_threshold: u32::MAX,
+					..config
+				},
+				endpoints,
+			},
+			chrono::Utc::now(),
+		)
+		.map_err(|refusal| Error::Conflict(refusal.to_string()))?;
+	if events.is_empty() {
+		return Ok(());
+	}
+	saved
+		.change(
+			&mut *tx,
+			aidash_domain::topology::journal::Change::PilotGateRecorded {
+				queue: queue_name.to_owned(),
+				gate,
+				events,
+			},
+			format!("pilot-threshold-test:{queue_name}:{expected_generation}"),
+		)
+		.await?;
+	tx.commit().await?;
+	Ok(())
+}
+
 /// Settle ready Work Queue items on `root_thread_id` directly so E2E tests
 /// can inspect the typed `Result` returned by the Goal Judge settlement path.
 /// Not a production entry point: no route calls it.
@@ -391,6 +685,7 @@ pub async fn stage_queue_correction(
 				progress.pending_notices.push(PendingItemNotice {
 					recipient: Some(name.clone()),
 					messages: vec![format!("Correct {item} for {name}")],
+					pieces: Vec::new(),
 				});
 			}
 		})

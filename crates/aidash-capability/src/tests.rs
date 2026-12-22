@@ -22,7 +22,8 @@ fn claims() -> Claims {
 		},
 		ops: vec![Operation::Chat],
 		model: "author/model".into(),
-		max_output_tokens: 100,
+		output_limit: None,
+		max_output_tokens: Some(100),
 		cache_breakpoints: false,
 		hosts: vec![],
 	}
@@ -152,6 +153,81 @@ async fn token_signed_before_cache_breakpoints_existed_still_verifies() {
 }
 
 #[tokio::test]
+async fn signed_output_authority_is_explicit_unambiguous_and_operation_specific() {
+	use serde_json::json;
+	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
+	let mut keys = PublicKeys::default();
+	keys.insert(signer.kid().into(), signer.public_key());
+	let mut initial = serde_json::to_value(claims()).unwrap();
+	initial.as_object_mut().unwrap().remove("max_output_tokens");
+	for (fields, expected) in [
+		(
+			json!({"max_output_tokens":42}),
+			Some(OutputLimit::Capped(42)),
+		),
+		(
+			json!({"output_limit":{"capped":42}}),
+			Some(OutputLimit::Capped(42)),
+		),
+		(
+			json!({"output_limit":"model_default"}),
+			Some(OutputLimit::ModelDefault),
+		),
+		(json!({}), None),
+		(json!({"max_output_tokens":0}), None),
+		(json!({"max_output_tokens":null}), None),
+		(json!({"output_limit":null}), None),
+		(json!({"output_limit":{"model_default":null}}), None),
+		(json!({"output_limit":"unknown"}), None),
+		(json!({"output_limit":{"capped":0}}), None),
+		(json!({"output_limit":{"capped":10,"other":1}}), None),
+		(
+			json!({"output_limit":"model_default","max_output_tokens":42}),
+			None,
+		),
+		(
+			json!({"output_limit":"model_default","max_output_tokens":null}),
+			None,
+		),
+		(
+			json!({"output_limit":{"capped":42},"max_output_tokens":42}),
+			None,
+		),
+		(
+			json!({"ops":["discovery"],"output_limit":"model_default"}),
+			None,
+		),
+		(
+			json!({"ops":["embeddings"],"output_limit":{"capped":1}}),
+			None,
+		),
+		(
+			json!({"ops":["decision"],"output_limit":"model_default"}),
+			None,
+		),
+	] {
+		let mut payload = initial.clone();
+		payload
+			.as_object_mut()
+			.unwrap()
+			.extend(fields.as_object().unwrap().clone());
+		let token = jws::mint(&payload, TOKEN_TYPE, signer.kid(), &signer)
+			.await
+			.unwrap();
+		let verified = keys.verify(token.expose_secret(), "worker", "environment", 100);
+		if let Some(expected) = expected {
+			assert_eq!(
+				verified.unwrap().generative_limit(),
+				Some(expected),
+				"{fields}"
+			);
+		} else {
+			assert!(verified.is_err(), "{fields}");
+		}
+	}
+}
+
+#[tokio::test]
 async fn maintenance_subject_records_purpose_separately_from_operation() {
 	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
 	let mut keys = PublicKeys::default();
@@ -240,7 +316,7 @@ async fn decision_tokens_are_alone_for_a_run_without_an_output_bound() {
 		let mut value = claims();
 		value.ops = vec![Operation::Decision];
 		value.model = "typesafe/jev-1.13".into();
-		value.max_output_tokens = 0;
+		value.max_output_tokens = Some(0);
 		value
 	};
 	let token = mint(&decision(), &signer).await.unwrap();
@@ -264,7 +340,7 @@ async fn decision_tokens_are_alone_for_a_run_without_an_output_bound() {
 		let mut value = decision();
 		match change {
 			// A completion bound means nothing for probabilities; refuse rather than ignore it.
-			0 => value.max_output_tokens = 1,
+			0 => value.max_output_tokens = Some(1),
 			// A Decision Attempt never shares a token with inference.
 			1 => value.ops.push(Operation::Chat),
 			2 => value.cache_breakpoints = true,
@@ -378,7 +454,7 @@ async fn observation_discovery_token_cannot_authorize_a_decision() {
 		call: Uuid::from_u128(43),
 	};
 	value.ops = vec![Operation::Discovery];
-	value.max_output_tokens = 1;
+	value.max_output_tokens = Some(1);
 	let token = mint(&value, &signer).await.unwrap();
 	let verified = keys
 		.verify(token.expose_secret(), "worker", "environment", 100)

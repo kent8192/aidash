@@ -6,10 +6,51 @@ use super::{
 	team,
 	validation::{Rule, ValidationMode},
 };
-use crate::registry::rules::validate_path;
+use crate::{media::MediaSourceRef, registry::rules::validate_path};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+
+#[derive(
+	Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(untagged)]
+pub enum QueueItemInputValue {
+	Media(MediaSourceRef),
+	Text(String),
+}
+
+#[derive(
+	Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub enum EvidenceSource {
+	#[serde(rename = "$input")]
+	Input,
+	#[serde(untagged)]
+	Bound(MediaSourceRef),
+	#[serde(untagged)]
+	#[schemars(skip)]
+	LegacyUnqualified(String),
+}
+impl EvidenceSource {
+	pub fn bound(&self) -> Option<&MediaSourceRef> {
+		if let Self::Bound(m) = self {
+			Some(m)
+		} else {
+			None
+		}
+	}
+}
+#[derive(
+	Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffOperation {
+	Ask,
+	Pass,
+	BackPass,
+	WorkReturn,
+}
 
 /// Maximum number of structured evidence requirements allowed per queue or item.
 pub const MAX_EVIDENCE_REQUIREMENTS: usize = 64;
@@ -53,8 +94,7 @@ pub enum EvidenceRequirement {
 	},
 	/// An accepted model request carrying the exact source page as an image.
 	PageImage {
-		#[schemars(length(min = 1, max = 1024))]
-		source: String,
+		source: EvidenceSource,
 		#[schemars(range(min = 1))]
 		page: u32,
 		#[schemars(length(min = 1, max = 256))]
@@ -62,8 +102,7 @@ pub enum EvidenceRequirement {
 	},
 	/// Isolated first readings of the same source page by distinct Participants.
 	IndependentReading {
-		#[schemars(length(min = 1, max = 1024))]
-		source: String,
+		source: EvidenceSource,
 		#[schemars(range(min = 1))]
 		page: u32,
 		#[schemars(length(min = 2, max = 64))]
@@ -75,8 +114,7 @@ pub enum EvidenceRequirement {
 		from: String,
 		#[schemars(length(min = 1, max = 256))]
 		to: String,
-		#[schemars(length(min = 1, max = 64))]
-		operation: String,
+		operation: HandoffOperation,
 	},
 }
 
@@ -85,9 +123,9 @@ enum DedupKey<'a> {
 	File(&'a str, Option<&'a str>),
 	ReadBack(&'a str, Option<&'a str>),
 	Command(&'a str, Option<&'a str>),
-	PageImage(&'a str, u32, &'a str),
-	IndependentReading(&'a str, u32, BTreeSet<&'a str>),
-	Handoff(&'a str, &'a str, &'a str),
+	PageImage(&'a EvidenceSource, u32, &'a str),
+	IndependentReading(&'a EvidenceSource, u32, BTreeSet<&'a str>),
+	Handoff(&'a str, &'a str, &'a HandoffOperation),
 }
 
 impl EvidenceRequirement {
@@ -124,20 +162,14 @@ impl EvidenceRequirement {
 	}
 }
 
-/// Combine queue-level and item-level evidence requirements additively while
-/// preserving first-seen order and removing duplicates.
-pub(super) fn effective_evidence(
-	queue_requirements: &[EvidenceRequirement],
-	item_requirements: &[EvidenceRequirement],
-) -> Vec<EvidenceRequirement> {
+/// Keep the first occurrence after binding each item selector.
+pub(super) fn deduplicate(requirements: &[EvidenceRequirement]) -> Vec<EvidenceRequirement> {
 	let mut seen = HashSet::new();
-	let mut out = Vec::with_capacity(queue_requirements.len() + item_requirements.len());
-	for req in queue_requirements.iter().chain(item_requirements.iter()) {
-		if seen.insert(req.dedup_key()) {
-			out.push(req.clone());
-		}
-	}
-	out
+	requirements
+		.iter()
+		.filter(|req| seen.insert(req.dedup_key()))
+		.cloned()
+		.collect()
 }
 
 /// Validate a queue's `evidence_requirements` and its authored `source.items`
@@ -156,18 +188,29 @@ pub(super) fn validate_queue_form(
 	);
 	if let Some(QueueSource::Items { items }) = &lb.source {
 		for (j, item) in items.iter().enumerate() {
-			if let super::QueueItemInput::Structured(spec) = item {
-				let item_evidence_path =
-					format!("{queue_path}/source/items/{j}/evidence_requirements");
-				validate_list_form(
-					&spec.evidence_requirements,
-					&item_evidence_path,
-					kinds,
-					errors,
-				);
-				let combined = lb.effective_evidence(spec);
-				if combined.len() > MAX_EVIDENCE_REQUIREMENTS {
+			let normalized = super::work_queue::normalize_item(item, j);
+			let spec = &normalized;
+			let item_evidence_path = format!("{queue_path}/source/items/{j}/evidence_requirements");
+			validate_list_form(
+				&spec.evidence_requirements,
+				&item_evidence_path,
+				kinds,
+				errors,
+			);
+			let combined = match lb.effective_evidence(spec) {
+				Ok(v) => v,
+				Err(message) => {
 					errors.push(Violation::new(
+						Rule::WorkQueues,
+						"invalid_evidence_input",
+						item_evidence_path,
+						message,
+					));
+					continue;
+				}
+			};
+			if combined.len() > MAX_EVIDENCE_REQUIREMENTS {
+				errors.push(Violation::new(
 						Rule::WorkQueues,
 						"too_many_evidence_requirements",
 						item_evidence_path,
@@ -175,7 +218,6 @@ pub(super) fn validate_queue_form(
 							"Combine at most {MAX_EVIDENCE_REQUIREMENTS} distinct evidence requirements across a queue and item."
 						),
 					));
-				}
 			}
 		}
 	}
@@ -219,11 +261,13 @@ pub(super) fn check_topology(
 }
 
 /// Validate effective evidence requirements for a single item in `lb` against `doc`.
-/// Used by dynamic item admission paths (e.g. `queue_enqueue`).
+/// New items use [`ValidationMode::Admission`]. Items already stored in a queue
+/// use [`ValidationMode::Replay`], so a rule added later cannot reject them.
 pub(super) fn validate_item_evidence(
 	lb: &LoadBalancing,
 	doc: &Topology,
 	spec: &QueueItemSpec,
+	mode: ValidationMode,
 ) -> Result<(), String> {
 	let kinds: BTreeMap<&str, ParticipantKind> = doc
 		.participants
@@ -231,25 +275,7 @@ pub(super) fn validate_item_evidence(
 		.map(|p| (p.id(), p.kind()))
 		.collect();
 	let mut errors = Vec::new();
-	if lb.evidence_requirements.len() > MAX_EVIDENCE_REQUIREMENTS {
-		return Err(format!(
-			"Declare at most {MAX_EVIDENCE_REQUIREMENTS} evidence requirements per queue."
-		));
-	}
-	if spec.evidence_requirements.len() > MAX_EVIDENCE_REQUIREMENTS {
-		return Err(format!(
-			"Declare at most {MAX_EVIDENCE_REQUIREMENTS} evidence requirements per item."
-		));
-	}
-	let effective = lb.effective_evidence(spec);
-	for req in &effective {
-		if let EvidenceRequirement::IndependentReading { source, .. }
-		| EvidenceRequirement::PageImage { source, .. } = req
-			&& (source == "$input" || validate_path(source).is_err())
-		{
-			return Err("Bind $input to one valid source file on each item.".into());
-		}
-	}
+	let effective = lb.effective_evidence(spec)?;
 	if effective.len() > MAX_EVIDENCE_REQUIREMENTS {
 		return Err(format!(
 			"Combine at most {MAX_EVIDENCE_REQUIREMENTS} distinct evidence requirements across a queue and item."
@@ -275,13 +301,7 @@ pub(super) fn validate_item_evidence(
 		.iter()
 		.flat_map(|entry| entry.members.iter().map(String::as_str))
 		.collect();
-	let ctx = QueueContext::new(
-		doc,
-		lb,
-		&kinds,
-		&all_queue_members,
-		ValidationMode::Admission,
-	);
+	let ctx = QueueContext::new(doc, lb, &kinds, &all_queue_members, mode);
 	validate_list_structure(
 		&lb.evidence_requirements,
 		"/evidence_requirements",
@@ -306,7 +326,19 @@ fn validate_list_form(
 	kinds: &BTreeMap<&str, ParticipantKind>,
 	errors: &mut Vec<Violation>,
 ) {
-	if requirements.len() > MAX_EVIDENCE_REQUIREMENTS {
+	if !requirements.iter().any(|req| {
+		matches!(
+			req,
+			EvidenceRequirement::PageImage {
+				source: EvidenceSource::Input,
+				..
+			} | EvidenceRequirement::IndependentReading {
+				source: EvidenceSource::Input,
+				..
+			}
+		)
+	}) && deduplicate(requirements).len() > MAX_EVIDENCE_REQUIREMENTS
+	{
 		errors.push(Violation::new(
 			Rule::WorkQueues,
 			"too_many_evidence_requirements",
@@ -338,7 +370,18 @@ fn validate_list_form(
 				page,
 				participant,
 			} => {
-				check_safe_path(source, &format!("{base}/source"), errors);
+				match source {
+					EvidenceSource::Bound(target) => {
+						check_safe_path(target.location(), &format!("{base}/source"), errors)
+					}
+					EvidenceSource::Input => (),
+					EvidenceSource::LegacyUnqualified(_) => errors.push(Violation::new(
+						Rule::WorkQueues,
+						"invalid_evidence_path",
+						format!("{base}/source"),
+						"Use a typed media source or $input.",
+					)),
+				}
 				if *page == 0 {
 					errors.push(Violation::new(
 						Rule::WorkQueues,
@@ -354,7 +397,22 @@ fn validate_list_form(
 				page,
 				participants,
 			} => {
-				check_safe_path(source, &format!("{base}/source"), errors);
+				if matches!(source,EvidenceSource::Bound(m) if !matches!(m,MediaSourceRef::Drive{..}))
+				{
+					errors.push(Violation::new(Rule::WorkQueues,"unsupported_independent_source",format!("{base}/source"),"Use a Drive node and path for independent reading. Names alone cannot select a file_id or attachment_id."));
+				}
+				match source {
+					EvidenceSource::Bound(target) => {
+						check_safe_path(target.location(), &format!("{base}/source"), errors)
+					}
+					EvidenceSource::Input => (),
+					EvidenceSource::LegacyUnqualified(_) => errors.push(Violation::new(
+						Rule::WorkQueues,
+						"invalid_evidence_path",
+						format!("{base}/source"),
+						"Use a typed media source or $input.",
+					)),
+				}
 				if *page == 0 {
 					errors.push(Violation::new(
 						Rule::WorkQueues,
@@ -392,21 +450,10 @@ fn validate_list_form(
 			EvidenceRequirement::Handoff {
 				from,
 				to,
-				operation,
+				operation: _,
 			} => {
 				check_participant_id(from, &format!("{base}/from"), kinds, errors);
 				check_participant_id(to, &format!("{base}/to"), kinds, errors);
-				if !matches!(
-					operation.as_str(),
-					"ask" | "work_return" | "pass" | "back_pass"
-				) {
-					errors.push(Violation::new(
-						Rule::WorkQueues,
-						"invalid_handoff_operation",
-						format!("{base}/operation"),
-						"Use \"ask\", \"work_return\", \"pass\", or \"back_pass\" for handoff operation.",
-					));
-				}
 			}
 		}
 	}
@@ -474,7 +521,8 @@ struct QueueContext<'a> {
 	mode: ValidationMode,
 	kinds: &'a BTreeMap<&'a str, ParticipantKind>,
 	members: BTreeSet<&'a str>,
-	all_external_members: bool,
+	/// The first route whose items can reach only External Agent seats.
+	external_only_route: Option<String>,
 	all_queue_members: &'a BTreeSet<&'a str>,
 	/// Each entry origin is `(label, guaranteed_reachable_members_via_entry_and_forward_pass)`.
 	origins: Vec<(String, BTreeSet<&'a str>)>,
@@ -491,11 +539,22 @@ impl<'a> QueueContext<'a> {
 		mode: ValidationMode,
 	) -> Self {
 		let members: BTreeSet<&str> = lb.members.iter().map(String::as_str).collect();
-		let all_external_members = !members.is_empty()
-			&& members
-				.iter()
-				.all(|m| kinds.get(m) == Some(&ParticipantKind::ExternalAgent));
 		let origins_entries = collect_origins(doc, lb, &members);
+		let external_only = |seats: &BTreeSet<&str>| {
+			!seats.is_empty()
+				&& seats
+					.iter()
+					.all(|m| kinds.get(m) == Some(&ParticipantKind::ExternalAgent))
+		};
+		// Another route's Agent never sees the item, so each route counts alone.
+		let external_only_route = if origins_entries.is_empty() {
+			external_only(&members).then(|| "any route".into())
+		} else {
+			origins_entries
+				.iter()
+				.find(|(_, entries)| external_only(&reachable_pass_or_ask(doc, &members, entries)))
+				.map(|(label, _)| label.clone())
+		};
 		let origins = origins_entries
 			.iter()
 			.map(|(label, entries)| {
@@ -516,7 +575,7 @@ impl<'a> QueueContext<'a> {
 			mode,
 			kinds,
 			members,
-			all_external_members,
+			external_only_route,
 			all_queue_members,
 			origins,
 			reachable_any,
@@ -687,24 +746,27 @@ fn validate_list_structure(
 						"external_agent_evidence_incompatible",
 						format!("{base}/participant"),
 						format!(
-							"External Agent {p:?} cannot satisfy this Aidash-observed evidence requirement over ACP (ADR 0211, ADR 0238)."
+							"External Agent {p:?} cannot satisfy this Aidash-observed evidence requirement over ACP (ADR 0211, ADR 0252)."
 						),
 					));
 				}
 			}
+			// The host reads the file back itself when no participant is named.
 			EvidenceRequirement::ReadBack {
 				participant: None, ..
-			}
-			| EvidenceRequirement::Command {
+			} => {}
+			EvidenceRequirement::Command {
 				participant: None, ..
 			} => {
-				if ctx.mode == ValidationMode::Admission && ctx.all_external_members {
+				if ctx.mode == ValidationMode::Admission
+					&& let Some(route) = &ctx.external_only_route
+				{
 					errors.push(Violation::new(
 						Rule::WorkQueues,
 						"external_agent_evidence_incompatible",
 						&base,
 						format!(
-							"Work Queue {:?} contains only External Agent seats and cannot satisfy this Aidash-observed evidence requirement over ACP (ADR 0211, ADR 0238).",
+							"Items that enter Work Queue {:?} by {route} reach only External Agent seats and cannot satisfy this Aidash-observed evidence requirement over ACP (ADR 0211, ADR 0252).",
 							ctx.queue
 						),
 					));
@@ -728,7 +790,7 @@ fn validate_list_structure(
 							"external_agent_evidence_incompatible",
 							p_path,
 							format!(
-								"External Agent {p:?} cannot satisfy independent_reading requirements over ACP (ADR 0211, ADR 0238)."
+								"External Agent {p:?} cannot satisfy independent_reading requirements over ACP (ADR 0211, ADR 0252)."
 							),
 						));
 					}
@@ -784,15 +846,17 @@ fn validate_list_structure(
 					}
 				}
 				if ctx.mode == ValidationMode::Admission
-					&& matches!(operation.as_str(), "ask" | "back_pass")
-					&& ctx.kinds.get(from.as_str()) == Some(&ParticipantKind::ExternalAgent)
+					&& matches!(
+						operation,
+						HandoffOperation::Ask | HandoffOperation::BackPass
+					) && ctx.kinds.get(from.as_str()) == Some(&ParticipantKind::ExternalAgent)
 				{
 					errors.push(Violation::new(
 						Rule::WorkQueues,
 						"external_agent_evidence_incompatible",
 						&base,
 						format!(
-							"External Agent {from:?} cannot originate a {operation:?} evidence handoff over ACP (ADR 0238)."
+							"External Agent {from:?} cannot originate a {operation:?} evidence handoff over ACP (ADR 0252)."
 						),
 					));
 				}
@@ -857,27 +921,32 @@ fn check_member_participant(
 	true
 }
 
-fn handoff_route_declared(ctx: &QueueContext<'_>, from: &str, to: &str, operation: &str) -> bool {
+fn handoff_route_declared(
+	ctx: &QueueContext<'_>,
+	from: &str,
+	to: &str,
+	operation: &HandoffOperation,
+) -> bool {
 	let from_in = ctx.members.contains(from);
 	let to_in = ctx.members.contains(to);
+	use HandoffOperation::*;
 	match operation {
-		"ask" => {
+		Ask => {
 			from_in
 				&& ctx.doc.threads.iter().any(|t| {
 					t.writers.iter().any(|w| w == from)
 						&& t.ask.iter().any(|[a, b]| a == from && b == to)
 				})
 		}
-		"pass" => {
+		Pass => {
 			(from_in || to_in)
 				&& ctx.doc.threads.iter().any(|t| {
 					t.writers.iter().any(|w| w == from)
 						&& t.pass.iter().any(|[a, b]| a == from && b == to)
-						&& (from_in == to_in
-							|| !t.back.iter().any(|b| b.pair[0] == from && b.pair[1] == to))
+						&& !t.back.iter().any(|b| b.pair[0] == from && b.pair[1] == to)
 				})
 		}
-		"back_pass" => {
+		BackPass => {
 			(from_in || to_in)
 				&& ctx.doc.threads.iter().any(|t| {
 					t.writers.iter().any(|w| w == from)
@@ -885,8 +954,7 @@ fn handoff_route_declared(ctx: &QueueContext<'_>, from: &str, to: &str, operatio
 						&& t.back.iter().any(|b| b.pair[0] == from && b.pair[1] == to)
 				})
 		}
-		"work_return" => (from_in || to_in) && can_work_return(ctx, from, to),
-		_ => false,
+		WorkReturn => (from_in || to_in) && can_work_return(ctx, from, to),
 	}
 }
 
@@ -899,42 +967,85 @@ fn can_work_return(ctx: &QueueContext<'_>, from: &str, to: &str) -> bool {
 		.flat_map(|t| t.ask.iter())
 		.filter_map(|[asker, asked]| (asker == to).then_some(asked.as_str()))
 		.collect();
-	for asked in initial_asked {
-		if asked == from {
-			return true;
-		}
-		// Forwarding a held Ask via Pass stays on the same side of the queue boundary.
-		let asked_in = ctx.members.contains(asked);
-		if asked_in != ctx.members.contains(from) {
-			continue;
-		}
-		let mut seen = BTreeSet::from([asked]);
-		let mut todo = VecDeque::from([asked]);
-		while let Some(cur) = todo.pop_front() {
-			for thread in &ctx.doc.threads {
-				if !thread.writers.iter().any(|w| w == cur) {
-					continue;
-				}
-				for [a, b] in &thread.pass {
-					if a == cur {
-						let target = b.as_str();
-						let same_scope = if asked_in {
-							ctx.members.contains(target)
-						} else {
-							!ctx.all_queue_members.contains(target)
-						};
-						if same_scope {
-							if target == from {
-								return true;
-							}
-							if seen.insert(target) {
-								todo.push_back(target);
-							}
+	initial_asked
+		.into_iter()
+		.any(|asked| can_forward(ctx.doc, &ctx.members, ctx.all_queue_members, asked, from))
+}
+
+/// Check the actual Ask target as well as the final holder against the pinned route.
+pub fn reply_route(
+	doc: &Topology,
+	entries: &BTreeSet<String>,
+	asker: &str,
+	asked: &str,
+	holder: &str,
+) -> bool {
+	let Some(queue) = doc
+		.load_balancing
+		.iter()
+		.find(|q| q.members.iter().any(|m| entries.contains(m)))
+	else {
+		return false;
+	};
+	let members = queue
+		.members
+		.iter()
+		.map(String::as_str)
+		.collect::<BTreeSet<_>>();
+	let all = doc
+		.load_balancing
+		.iter()
+		.flat_map(|q| q.members.iter().map(String::as_str))
+		.collect();
+	(members.contains(asker) || members.contains(holder))
+		&& doc
+			.threads
+			.iter()
+			.any(|t| team::Work::declared_ask(doc, asker, &t.id, asked))
+		&& can_forward(doc, &members, &all, asked, holder)
+}
+fn can_forward(
+	doc: &Topology,
+	members: &BTreeSet<&str>,
+	all_queue_members: &BTreeSet<&str>,
+	asked: &str,
+	from: &str,
+) -> bool {
+	if asked == from {
+		return true;
+	}
+	// Forwarding a held Ask via Pass stays on the same side of the queue boundary.
+	let asked_in = members.contains(asked);
+	if asked_in != members.contains(from) {
+		return false;
+	}
+	let mut seen = BTreeSet::from([asked]);
+	let mut todo = VecDeque::from([asked]);
+	while let Some(cur) = todo.pop_front() {
+		for thread in &doc.threads {
+			if !thread.writers.iter().any(|w| w == cur) {
+				continue;
+			}
+			for [a, b] in &thread.pass {
+				if a == cur {
+					let target = b.as_str();
+					let same_scope = if asked_in {
+						members.contains(target)
+					} else {
+						!all_queue_members.contains(target)
+					};
+					if same_scope {
+						if target == from {
+							return true;
+						}
+						if seen.insert(target) {
+							todo.push_back(target);
 						}
 					}
 				}
 			}
 		}
 	}
+
 	false
 }

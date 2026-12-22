@@ -329,7 +329,7 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 			provider_tools: vec![],
 			model: "anthropic/claude-fixture".into(),
 			operations: vec![Operation::Chat],
-			max_output_tokens: 64,
+			max_output_tokens: Some(64),
 			cache_breakpoints: requested,
 			call: None,
 			hosts: vec![],

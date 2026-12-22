@@ -17,6 +17,7 @@ fn capability(alias: &str, kind: CapabilityKind, bytes: usize) -> Capability {
 		detail: json!({"origin": "test"}),
 		mandatory: false,
 		eager: false,
+		budget_exempt: false,
 	}
 }
 fn eager(alias: &str, bytes: usize) -> Capability {

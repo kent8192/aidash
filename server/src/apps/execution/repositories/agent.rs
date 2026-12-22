@@ -121,46 +121,134 @@ impl ExecutionStore for RunStore {
 		Ok(activity)
 	}
 	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents> {
+		use crate::apps::execution::activation::repositories::scheduling;
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{
-			Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			Alias, Expr, ExprTrait, Func, IntoIden, Order, PostgresQueryBuilder, Query,
+			QueryStatementBuilder, SimpleExpr,
 		};
-		let task_events = match run.recovery.handoff_task {
-			Some(task) => format!("thread_task:{task}:%"),
-			None => "thread_task:%".to_owned(),
+		let watched = run.recovery.watched_tasks();
+		let reasons = if let Some(tasks) = watched.as_deref() {
+			scheduling::team_wait_event_condition(tasks)
+		} else {
+			reinhardt::query::Condition::any()
+				.add(Expr::col("reason").like("thread_task:%"))
+				.add(Expr::col("reason").like("context_retry_exhausted:%"))
+				.add(scheduling::deliverable_duty_event_condition())
 		};
-		let reasons = reinhardt::query::Condition::any()
-			.add(Expr::col("reason").like(task_events))
-			.add(Expr::col("reason").like("duty_event:%"));
-		let mut query = Query::select();
-		query
-			.columns([Alias::new("generation"), Alias::new("reason")])
-			.from(Alias::new("run_activations"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("generation").gt(Expr::value(after)))
-			.cond_where(reasons.clone());
-		let (sql, values) = query
-			.order_by(Alias::new("generation"), Order::Desc)
-			.limit(THREAD_EVENT_WINDOW)
-			.build(PostgresQueryBuilder);
+		// When waiting on watched Tasks, keep only the newest terminal
+		// activation per Task before taking the window so repeated transitions
+		// of one Task (such as a reopened handoff) cannot crowd out another
+		// watched member and advance the cursor past it (#2008).
+		let deduped = watched.is_some().then(|| {
+			let reason = Expr::col((Alias::new("run_activations"), Alias::new("reason")));
+			let dedup_key: SimpleExpr = Expr::case()
+				.when(
+					reason.clone().like("thread_task:%"),
+					SimpleExpr::FunctionCall(
+						"substr".into_iden(),
+						vec![
+							reason.into(),
+							Expr::value(1_i32).into(),
+							Expr::value(48_i32).into(),
+						],
+					),
+				)
+				.else_result(
+					SimpleExpr::from(Expr::col((
+						Alias::new("run_activations"),
+						Alias::new("generation"),
+					)))
+					.cast_as("text"),
+				)
+				.into();
+			let mut eligible = Query::select();
+			eligible
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.expr_as(dedup_key, Alias::new("dedup_key"))
+				.from(Alias::new("run_activations"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("generation").gt(Expr::value(after)))
+				.cond_where(reasons.clone());
+			let mut latest = Query::select();
+			latest
+				.distinct_on([Alias::new("dedup_key")])
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.from_subquery(eligible, Alias::new("eligible"))
+				.order_by(Alias::new("dedup_key"), Order::Asc)
+				.order_by(Alias::new("generation"), Order::Desc);
+			latest
+		});
+		let (sql, values) = if let Some(source) = deduped.clone() {
+			Query::select()
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.from_subquery(source, Alias::new("latest"))
+				.order_by(Alias::new("generation"), Order::Desc)
+				.limit(THREAD_EVENT_WINDOW)
+				.build(PostgresQueryBuilder)
+		} else {
+			Query::select()
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.from(Alias::new("run_activations"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("generation").gt(Expr::value(after)))
+				.cond_where(reasons.clone())
+				.order_by(Alias::new("generation"), Order::Desc)
+				.limit(THREAD_EVENT_WINDOW)
+				.build(PostgresQueryBuilder)
+		};
 		let mut tx = self.store.pool.begin(&self.scope).await?;
 		let rows = tx
 			.fetch_all(&sql, convert_values(values))
 			.await
 			.map_err(crate::Error::from)?;
+		let decode = |row: reinhardt::db::backends::Row| -> crate::Result<(i64, String)> {
+			Ok((
+				row.get("generation")
+					.map_err(reinhardt::core::exception::Error::from)?,
+				row.get("reason")
+					.map_err(reinhardt::core::exception::Error::from)?,
+			))
+		};
+		let mut rows = rows
+			.into_iter()
+			.map(decode)
+			.collect::<crate::Result<Vec<_>>>()?;
+		let window_full = rows.len() as u64 == THREAD_EVENT_WINDOW;
+		let oldest_generation = rows.last().map(|row| row.0);
+		// A handoff remains pending until its own result is consumed. Reserve
+		// a slot if other eligible changes filled the entire window first.
+		if window_full
+			&& let Some(child) = run.recovery.handoff_task
+			&& let Some(oldest) = oldest_generation
+		{
+			let terminal = scheduling::terminal_task_reasons(child);
+			if !rows.iter().any(|(_, reason)| terminal.contains(reason)) {
+				let (sql, values) = Query::select()
+					.columns([Alias::new("generation"), Alias::new("reason")])
+					.from(Alias::new("run_activations"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("generation").gt(Expr::value(after)))
+					.and_where(Expr::col("generation").lt(Expr::value(oldest)))
+					.and_where(Expr::col("reason").is_in(terminal))
+					.order_by(Alias::new("generation"), Order::Desc)
+					.limit(1)
+					.build(PostgresQueryBuilder);
+				if let Some(row) = tx
+					.fetch_optional(&sql, convert_values(values))
+					.await
+					.map_err(crate::Error::from)?
+				{
+					rows.pop();
+					rows.push(decode(row)?);
+				}
+			}
+		}
 		let mut events = Vec::with_capacity(rows.len());
 		// A Task may be reopened and fail again before this wake. Only its
 		// newest activation can refer to the Task's current completion key.
 		let mut seen = std::collections::BTreeSet::new();
-		for row in rows {
-			let generation: i64 = row
-				.get("generation")
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
-			let reason: String = row
-				.get("reason")
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
+		for (generation, reason) in rows {
 			if let Some(event) =
 				crate::apps::workspaces::repositories::duty_events::event_of_activation(&reason)
 			{
@@ -199,6 +287,25 @@ impl ExecutionStore for RunStore {
 				}
 				continue;
 			}
+			if let Some(task) = reason.strip_prefix("context_retry_exhausted:") {
+				// An Intervention is a notice, never a Task completion or an
+				// invitation to read the child's private recovery details.
+				events.push(ThreadEvent {
+					generation,
+					task_id: Uuid::parse_str(task).map_err(|_| {
+						aidash_application::Error::Invalid("invalid intervention task".into())
+					})?,
+					thread_id: None,
+					completion_message_id: None,
+					status: context::recovery::Failure::ContextRetryExhausted
+						.label()
+						.into(),
+					outcome: None,
+					outcome_reason: None,
+					duty_event: None,
+				});
+				continue;
+			}
 			let (id, status) = reason
 				.strip_prefix("thread_task:")
 				.and_then(|value| value.split_once(':'))
@@ -227,7 +334,9 @@ impl ExecutionStore for RunStore {
 					)
 				}
 				Ok(task) => (Some(task.thread_id), None, None, None),
-				Err(crate::Error::Forbidden) => (None, None, None, None),
+				Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => {
+					(None, None, None, None)
+				}
 				Err(error) => return Err(error.into()),
 			};
 			events.push(ThreadEvent {
@@ -242,25 +351,32 @@ impl ExecutionStore for RunStore {
 			});
 		}
 		events.reverse();
-		// The window holds the newest events, and the caller moves its cursor to
-		// the newest one it got. Whatever lies between the cursor and the oldest
-		// event returned is never delivered, so count exactly that: an event
-		// committed since the first query is newer and comes with the next wake.
+		// Count before the original window. Swapping in an older handoff
+		// displaces exactly one event, so the number dropped is unchanged.
 		let mut dropped = 0;
-		if events.len() as u64 == THREAD_EVENT_WINDOW
-			&& let Some(oldest) = events.first()
-		{
-			let (sql, values) = Query::select()
-				.expr_as(
-					Func::count(Expr::col("generation").into()),
-					Alias::new("dropped"),
-				)
-				.from(Alias::new("run_activations"))
-				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("generation").gt(Expr::value(after)))
-				.and_where(Expr::col("generation").lt(Expr::value(oldest.generation)))
-				.cond_where(reasons)
-				.build(PostgresQueryBuilder);
+		if window_full && let Some(oldest) = oldest_generation {
+			let (sql, values) = if let Some(source) = deduped {
+				Query::select()
+					.expr_as(
+						Func::count(Expr::col("generation").into()),
+						Alias::new("dropped"),
+					)
+					.from_subquery(source, Alias::new("latest"))
+					.and_where(Expr::col("generation").lt(Expr::value(oldest)))
+					.build(PostgresQueryBuilder)
+			} else {
+				Query::select()
+					.expr_as(
+						Func::count(Expr::col("generation").into()),
+						Alias::new("dropped"),
+					)
+					.from(Alias::new("run_activations"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("generation").gt(Expr::value(after)))
+					.and_where(Expr::col("generation").lt(Expr::value(oldest)))
+					.cond_where(reasons)
+					.build(PostgresQueryBuilder)
+			};
 			let row = tx
 				.fetch_one(&sql, convert_values(values))
 				.await
@@ -307,13 +423,13 @@ impl ExecutionStore for RunStore {
 		.await?;
 		Ok(())
 	}
-	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
+	async fn pin_skill_rendering(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(
 			&self.store,
 			&self.scope,
 			run,
 			token,
-			"execution.estimate_pinned",
+			"execution.skill_rendering_pinned",
 		)
 		.await?;
 		Ok(())
@@ -365,20 +481,33 @@ impl ExecutionStore for RunStore {
 			.map_err(Into::into)
 	}
 
-	async fn calibration_samples(
-		&self,
-		upstream_model: &str,
-		projection: aidash_domain::projection::ProjectionVersion,
-	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		Store::calibration_samples(&self.store, upstream_model, projection.number())
-			.await
-			.map_err(Into::into)
-	}
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
-		Store::save_run(&self.store, &self.scope, run, token, event)
-			.await
-			.map(|_| ())
-			.map_err(Into::into)
+		crate::database::contention::operation(
+			"save_run",
+			Store::save_run(&self.store, &self.scope, run, token, event),
+		)
+		.await
+		.map(|_| ())
+		.map_err(Into::into)
+	}
+	async fn external_agent_allowance_end(
+		&self,
+		run: &Run,
+		operation: Uuid,
+	) -> Result<Option<ExternalAgentSeatHoldState>> {
+		let Some(tenant) = self.scope.tenant_name() else {
+			return Ok(None);
+		};
+		let mut tx = self.store.pool.begin(&self.scope).await?;
+		let ended = crate::apps::execution::repositories::external_agent_profiles::allowance_end(
+			tx.as_mut(),
+			tenant.as_str(),
+			run.id,
+			operation,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(ended)
 	}
 	async fn closing_prefix_enabled(&self, run: &Run) -> Result<bool> {
 		Ok(crate::apps::knowledge::repositories::closing_prefixes::enabled(self, run.id).await?)
@@ -842,6 +971,22 @@ impl ExecutionHome for NativeHome {
 		}))
 	}
 
+	async fn plan_wake(
+		&self,
+	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
+		if self.0.run.agent_id != aidash_domain::tool::conductor::ID {
+			return Ok(None);
+		}
+		let authority =
+			self.0
+				.authority
+				.as_ref()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))?;
+		Ok(authority.plan_wake(self.0.run.thread_id).await?)
+	}
+
 	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
 		let authority = self
 			.0
@@ -1177,7 +1322,7 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn human_message_media(
 		&self,
-		messages: &[(i64, Uuid, usize)],
+		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		self.guard
@@ -1328,6 +1473,21 @@ impl Environment<'_> {
 	}
 }
 
+impl Environment<'_> {
+	/// The authority a direct External Agent seat acts with. Only the Run of this step
+	/// has one, and only where its Task lives.
+	fn seat_authority(
+		&self,
+		run: &Run,
+	) -> Result<crate::authorization::execution::WorkerAuthority> {
+		self.authority
+			.as_ref()
+			.filter(|_| run.id == self.step_run.id)
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)
+	}
+}
+
 impl<'a> Environment<'a> {
 	/// The Run's stdio MCP sessions under this step's authority (ADR 0073). None without it.
 	fn stdio_sessions(
@@ -1410,87 +1570,102 @@ impl ExecutionEnvironment for Environment<'_> {
 		Ok(lines?)
 	}
 	async fn run_start_memory(&self, run: &Run, task: &Task) -> Result<Option<StartMemory>> {
-		// This startup recall reads the Thread's local banks. Remote Grant Runs
-		// get their Home context and memory through the federated paths.
-		if !run.is_local(self.federation.store.deployment.as_str()) {
-			return Ok(None);
-		}
-		let builtin = run
-			.context
-			.binding_snapshot
-			.as_ref()
-			.is_some_and(|snapshot| {
-				snapshot.bindings.iter().any(|binding| {
-					binding.excluded_reason.is_none()
-						&& binding.identity.id
-							== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-						&& binding.identity.version
-							== aidash_domain::registry::bindings::memory_defaults::VERSION
-				})
-			});
-		// Start recall reads banks on the Run's Home. A Run executing here for
-		// another Home has none to read, so it starts without a recall rather
-		// than failing on the shared recall's Home-only refusal (#1450).
-		if !builtin || !run.is_local(self.federation.store.deployment.as_str()) {
-			return Ok(None);
-		}
-		let mut text = format!("{}\n{}", task.title, task.description);
-		if text.len() > 8192 {
-			let mut end = 8192;
-			while !text.is_char_boundary(end) {
-				end -= 1;
-			}
-			text.truncate(end);
-		}
-		if text.trim().is_empty() {
-			return Ok(Some(StartMemory {
-				sources: vec![],
-				content: serde_json::json!({"status":"empty"}),
-			}));
-		}
-		let query = aidash_domain::memory::RecallQuery {
-			text,
-			time: None,
-			kinds: vec![],
-			max_tokens: 1024,
+		use aidash_domain::{
+			memory::l0::{task_requests_share_intended, uses_builtin_memory_l0},
+			registry::bindings::AgentBindings,
 		};
+		let Some(snapshot) = run.context.binding_snapshot.as_deref() else {
+			return Ok(None);
+		};
+		// Explicit non-built-in memory providers opt out of Built-in L0.
+		if !uses_builtin_memory_l0(snapshot) {
+			return Ok(None);
+		}
+		if let Some(agent) = snapshot
+			.definitions
+			.iter()
+			.find(|d| d.identity == snapshot.agent)
+		{
+			let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
+			if config.excludes_document_lookup(&snapshot.agent) {
+				return Ok(None);
+			}
+		}
+		let share_intended =
+			run.context.share_intended || task_requests_share_intended(&task.requirements);
+		// Remote Grant Runs fetch L0 only from their Home's authorized
+		// partitions (ADR 0126, 0217, 0218); never read the receiver's Personal.
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			let value: Value = self
+				.native_home()
+				.command(
+					"memory_start_l0",
+					serde_json::json!({
+						"run_id": run.id,
+						"share_intended": share_intended,
+					}),
+				)
+				.await?;
+			if value.is_null() {
+				return Ok(None);
+			}
+			let memory: StartMemory = serde_json::from_value(value)?;
+			return Ok(Some(memory));
+		}
 		let outcome = if let Some(authority) = self
 			.authority
 			.as_ref()
 			.and_then(|authority| authority.guard.local_authority())
 		{
 			authority
-				.memory_start_recall(&self.federation.store, run, query)
+				.memory_start_l0(&self.federation.store, run, task)
 				.await
 		} else {
-			let mut lease = crate::semantic::service::Lease::within(
+			crate::apps::knowledge::services::memory_lookup::l0::start_l0(
 				&self.federation.store,
-				&self.run_store.scope,
-			)
-			.await?;
-			let result = crate::semantic::native_memory::run_start_recall(
-				&self.federation.store,
-				&mut lease,
 				run,
-				query,
+				task,
 			)
-			.await;
-			lease.finish(result).await
+			.await
 		};
-		let outcome = outcome.map_err(aidash_application::Error::from)?;
-		let units = match outcome {
-			crate::semantic::native_memory::Outcome::Recall(
-				aidash_domain::memory::Recall::Ready { units },
-			) => units,
-			_ => Vec::new(),
+		outcome.map_err(aidash_application::Error::from)
+	}
+
+	async fn hydrate_start_l0(
+		&self,
+		run: &Run,
+		documents: &[aidash_domain::memory::l0::DeliveredDocument],
+	) -> Result<Value> {
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			return self
+				.native_home()
+				.command(
+					"memory_hydrate_l0",
+					serde_json::json!({
+						"run_id": run.id,
+						"documents": documents,
+					}),
+				)
+				.await
+				.map_err(Into::into);
+		}
+		let result = if let Some(authority) = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+		{
+			authority
+				.memory_hydrate_l0(&self.federation.store, run, documents)
+				.await
+		} else {
+			crate::apps::knowledge::services::memory_lookup::l0::hydrate_l0(
+				&self.federation.store,
+				run,
+				documents,
+			)
+			.await
 		};
-		Ok(Some(StartMemory {
-			sources: units
-				.iter()
-				.map(aidash_domain::memory::Unit::evidence)
-				.collect(),
-			content: aidash_application::memory::start_recall_content(&units),
-		}))
+		result.map_err(Into::into)
 	}
 
 	async fn hydrate_start_memory(
@@ -1512,12 +1687,25 @@ impl ExecutionEnvironment for Environment<'_> {
 				&self.run_store.scope,
 			)
 			.await?;
-			let result = crate::semantic::native_memory::run_hydrate(
-				&self.federation.store,
-				&mut lease,
-				run,
-				sources,
-			)
+			let result = async {
+				if let Some(access) = lease.access()
+					&& crate::apps::knowledge::services::memory_lookup::lookup_disabled(
+						&mut **access.tx,
+						&access.identity.tenant,
+						run.context.binding_snapshot.as_deref(),
+					)
+					.await?
+				{
+					return Ok(serde_json::json!({"status": "disabled"}));
+				}
+				crate::semantic::native_memory::run_hydrate(
+					&self.federation.store,
+					&mut lease,
+					run,
+					sources,
+				)
+				.await
+			}
 			.await;
 			lease.finish(result).await
 		};
@@ -1626,6 +1814,12 @@ impl ExecutionEnvironment for Environment<'_> {
 	fn tool_slots(&self) -> Option<&ToolSlots> {
 		Some(&self.federation.store.tool_slots)
 	}
+	fn tool_call<'a>(
+		&self,
+		call: futures_util::future::BoxFuture<'a, ()>,
+	) -> futures_util::future::BoxFuture<'a, ()> {
+		Box::pin(crate::database::held::flow(call))
+	}
 	async fn collect_deliverable(
 		&self,
 		run: &Run,
@@ -1702,6 +1896,30 @@ impl ExecutionEnvironment for Environment<'_> {
 		tx.commit().await?;
 		Ok(result)
 	}
+	async fn delivery_credential(&self, model: &ModelConfig) -> Option<(Uuid, i64)> {
+		if !model.is_openrouter()
+			|| !model
+				.media_routes
+				.iter()
+				.any(|route| route.compression_opt_out.is_some())
+		{
+			return None;
+		}
+		let tenant = self.authority.as_ref()?.guard.tenancy().tenant_name()?;
+		crate::apps::identity::repositories::provider_credentials::delivery_credential(
+			&self.federation.store,
+			tenant.as_str(),
+			self.step_run.id,
+		)
+		.await
+		.ok()
+		.flatten()
+	}
+
+	fn worker_spool(&self) -> Arc<aidash_application::worker_budget::WorkerSpool> {
+		self.federation.store.step_admission.spool().clone()
+	}
+
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
 		// Carries this node's Cache Salt Keys for Native Runs.
 		// The Provider Credential pin is read in the step's own Tenant scope
@@ -1711,12 +1929,27 @@ impl ExecutionEnvironment for Environment<'_> {
 				.as_ref()
 				.map(|authority| authority.guard.tenancy()),
 		);
-		let inner = crate::bootstrap::admitted_model_provider(
+		let media_opener = (!tenant.is_empty()).then(|| {
+			Arc::new(
+				crate::apps::workspaces::repositories::media::handle_opener::StoreMediaOpener {
+					store: self.federation.store.clone(),
+					run: self.step_run.clone(),
+					tenant: tenant.clone(),
+					home: self
+						.authority
+						.as_ref()
+						.filter(|authority| authority.guard.is_remote())
+						.map(|_| self.native_home()),
+				},
+			) as Arc<dyn aidash_application::ports::execution::media::MediaOpener>
+		});
+		let inner = crate::bootstrap::admitted_model_provider_with_media(
 			&self.federation.store,
 			model.clone(),
 			Some(self.step_run.id),
 			tenant.clone(),
 			None,
+			media_opener,
 		)?;
 		if tenant.is_empty() {
 			return Ok(inner);
@@ -1760,7 +1993,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			return Err(aidash_application::Error::Forbidden);
 		}
 		let Some(request) =
-			aidash_domain::deliverable::CorrectionRequest::from_requirements(&task.requirements)?
+			aidash_domain::deliverable::Correction::from_requirements(&task.requirements)?
 		else {
 			return Ok(None);
 		};
@@ -1985,7 +2218,7 @@ impl ExecutionEnvironment for Environment<'_> {
 				.recheck_source_observation(&self.federation.store, content)
 				.await?;
 			if let Some(observed) = content.get("deliverable_correction") {
-				let request = aidash_domain::deliverable::CorrectionRequest::from_requirements(
+				let request = aidash_domain::deliverable::Correction::from_requirements(
 					&content["task"]["requirements"],
 				)?
 				.ok_or(aidash_application::Error::Forbidden)?;
@@ -2126,12 +2359,6 @@ impl ExecutionEnvironment for Environment<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn run_request_headroom(&self, run: &Run) -> Result<usize> {
-		self.federation
-			.run_request_headroom(run)
-			.await
-			.map_err(Into::into)
-	}
 	async fn deliver_run_messages(&self, run: &Run) -> Result<()> {
 		self.federation
 			.deliver_run_messages(run)
@@ -2200,11 +2427,102 @@ impl ExecutionEnvironment for Environment<'_> {
 				.await
 			{
 				Ok(_) => {}
-				Err(crate::Error::NotFound(_) | crate::Error::Forbidden) => return Ok(false),
+				Err(
+					crate::Error::NotFound(_)
+					| crate::Error::Forbidden
+					| crate::Error::ForbiddenBecause(_),
+				) => return Ok(false),
 				Err(error) => return Err(error.into()),
 			}
 		}
 		Ok(true)
+	}
+	async fn external_agent_seat_attempt_context(
+		&self,
+		run: &Run,
+		task: &Task,
+	) -> Result<ExternalAgentSeatAttemptContext> {
+		if task.id != run.task_id {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		self.seat_authority(run)?
+			.external_agent_seat_attempt_context(run, task)
+			.await
+			.map_err(Into::into)
+	}
+	async fn external_agent_seat_work(
+		&self,
+		run: &Run,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatWork> {
+		self.seat_authority(run)?
+			.external_agent_seat_work(run)
+			.await
+			.map_err(Into::into)
+	}
+	async fn external_agent_seat_return(
+		&self,
+		run: &Run,
+		answer: aidash_application::ports::execution::ExternalAgentSeatReturn,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatReturned> {
+		self.seat_authority(run)?
+			.external_agent_seat_return(self.federation, run, answer)
+			.await
+			.map_err(Into::into)
+	}
+	async fn submit_external_agent_seat_job(
+		&self,
+		run: &Run,
+		request: ExternalAgentSeatJobRequest,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		self.seat_authority(run)?
+			.submit_external_agent_seat_job(&self.federation.store, run, request)
+			.await
+			.map_err(Into::into)
+	}
+	async fn poll_external_agent_seat_job(
+		&self,
+		run: &Run,
+		operation_id: Uuid,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		self.seat_authority(run)?
+			.poll_external_agent_seat_job(run, operation_id)
+			.await
+			.map_err(Into::into)
+	}
+	async fn external_agent_seat_hold(
+		&self,
+		run: &Run,
+		hold_id: uuid::Uuid,
+		hold_generation: u64,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatHoldState> {
+		self.seat_authority(run)?
+			.external_agent_seat_hold(run, hold_id, hold_generation)
+			.await
+			.map_err(Into::into)
+	}
+	async fn external_agent_seat_reconciled(&self, run: &Run, request_id: Uuid) -> Result<bool> {
+		self.seat_authority(run)?
+			.external_agent_seat_reconciled(&self.federation.store, run, request_id)
+			.await
+			.map_err(Into::into)
+	}
+	async fn handle_external_agent_seat_signal(
+		&self,
+		run: &Run,
+		operation_id: Uuid,
+		signal: &aidash_domain::external_agent::ExternalAgentSignal,
+		needs_reconciliation: bool,
+	) -> Result<ExternalAgentSeatHoldOutcome> {
+		self.seat_authority(run)?
+			.handle_external_agent_seat_signal(
+				&self.federation.store,
+				run,
+				operation_id,
+				signal,
+				needs_reconciliation,
+			)
+			.await
+			.map_err(Into::into)
 	}
 }
 
@@ -2457,12 +2775,11 @@ impl Environment<'_> {
 				&self.run_store.scope,
 			)
 			.await?;
-			let query = aidash_application::execution::semantic_context::query_material(
-				run,
+			let query = aidash_domain::context::source::QueryMaterial::for_task(
 				task,
 				inputs,
 				aidash_domain::context::source::MAX_SOURCE_BYTES,
-			)?
+			)
 			.text;
 			let degrade = degrade_on_outage && agent.thread_degrades;
 			let semantic = crate::semantic::service::context_in(

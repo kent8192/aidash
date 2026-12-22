@@ -14,6 +14,10 @@ pub trait ExecutionGrantRepository: Send + Sync {
 	/// Every Run executes under a grant; a Run without one belongs to no Tenant
 	/// and is refused (ADR 0043).
 	async fn grant(&self, run: Uuid) -> Result<Option<ExecutionGrant>>;
+	/// True only when the Run's stored context pins a direct External Agent seat (ADR 0252).
+	async fn is_external_agent_seat(&self, _run: Uuid) -> Result<bool> {
+		Ok(false)
+	}
 }
 
 #[async_trait]
@@ -27,6 +31,10 @@ pub trait ExecutionGrantSession: Send {
 	/// Both grant reads hold SHARE locks; required reads preserve missing-row errors.
 	async fn required_grant(&mut self, run: Uuid) -> Result<ExecutionGrant>;
 	async fn optional_grant(&mut self, run: Uuid) -> Result<Option<ExecutionGrant>>;
+	/// True only when the Run's stored context pins a direct External Agent seat (ADR 0252).
+	async fn is_external_agent_seat(&mut self, _run: Uuid) -> Result<bool> {
+		Ok(false)
+	}
 	async fn local_origin(&mut self, task: Uuid) -> Result<Option<TaskOrigin>>;
 	async fn remote_origin(&mut self, task: Uuid) -> Result<Option<TaskOrigin>>;
 	/// Whether a remote grant's output starts the task's local creation chain:

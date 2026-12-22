@@ -539,7 +539,8 @@ fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
 		done,
 		vec![team::Notice {
 			recipient: None,
-			messages: vec!["second result".into(), "first result".into()]
+			messages: vec!["second result".into(), "first result".into()],
+			pieces: Vec::new(),
 		}]
 	);
 }
