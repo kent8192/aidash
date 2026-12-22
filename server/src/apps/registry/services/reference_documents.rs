@@ -19,6 +19,11 @@ use crate::{
 		uploads::service as uploads,
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
+	database::leased_settlement::{
+		self, AttemptFence, AttemptState, CommitOutcome, OutcomeInquirySupport, PreDispatchProof,
+		ReconciliationOutcome, ReleaseApplyOutcome, RetentionReason, RevocationDecision,
+		SettlementDeadline, SettlementError, SettlementPolicy,
+	},
 	store::Store,
 };
 use aidash_application::{
@@ -66,6 +71,7 @@ const TEXT: &str = "text/plain";
 const LEASE_SECONDS: i64 = 600;
 /// How often a held claim is renewed: well inside its lease.
 const RENEW: Duration = Duration::from_secs(120);
+const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_POLICY;
 
 const MAINTENANCE: TenancyScope = TenancyScope::Deployment(
 	aidash_application::tenancy::DeploymentScopeReason::CapabilityMaintenance,
@@ -350,6 +356,273 @@ fn attempt(
 	}
 }
 
+enum PreparedSettlement {
+	Ready {
+		size: i64,
+		sha256: String,
+		bytes: Vec<u8>,
+		details: ExtractionDetails,
+	},
+	Failed(String),
+	Retry(String),
+}
+
+fn prepare_settlement(settled: Settlement) -> Result<PreparedSettlement> {
+	match settled {
+		Settlement::Ready { text, details } => {
+			let bytes = text.into_bytes();
+			let sha256 = aidash_domain::semantic::indexing::content_digest_bytes(&bytes);
+			let size = i64::try_from(bytes.len())
+				.map_err(|_| Error::Invalid("REFERENCE_DOCUMENT_TOO_LARGE".into()))?;
+			Ok(PreparedSettlement::Ready {
+				size,
+				sha256,
+				bytes,
+				details,
+			})
+		}
+		Settlement::Failed(reason) => Ok(PreparedSettlement::Failed(reason)),
+		Settlement::Retry(reason) => Ok(PreparedSettlement::Retry(reason)),
+	}
+}
+
+#[derive(Debug)]
+enum RenewAction {
+	Continue(Option<chrono::DateTime<chrono::Utc>>),
+	StopClaimLost,
+	StopError(Error),
+}
+
+async fn renew_claim_with<F, Fut>(
+	stage: &'static str,
+	policy: SettlementPolicy,
+	current_until: chrono::DateTime<chrono::Utc>,
+	now: chrono::DateTime<chrono::Utc>,
+	attempt: F,
+) -> RenewAction
+where
+	F: FnMut(SettlementDeadline) -> Fut,
+	Fut: Future<Output = Result<Option<chrono::DateTime<chrono::Utc>>>>,
+{
+	match leased_settlement::retry_settlement(stage, policy, attempt).await {
+		Ok(Some(until)) => RenewAction::Continue(Some(until)),
+		Ok(None) => RenewAction::StopClaimLost,
+		Err(SettlementError::RetryExhausted {
+			error, attempts, ..
+		}) if now < current_until => {
+			tracing::warn!(
+				stage,
+				attempts,
+				%current_until,
+				%error,
+				"Reference Document claim renewal hit transient contention while lease remains active"
+			);
+			RenewAction::Continue(None)
+		}
+		Err(error) => RenewAction::StopError(error.into_error()),
+	}
+}
+
+#[derive(Debug)]
+enum StorageOutcome {
+	Stored,
+	FenceLost,
+	/// Transient contention or ambiguous commit reply prevented confirming the
+	/// write. Retain the lease without consuming business `waits`.
+	DeferredRetainLease {
+		error: Error,
+		outcome: CommitOutcome,
+		reason: RetentionReason,
+	},
+	/// A non-transient storage failure was recorded as `storage_unavailable`.
+	RecordedStorageUnavailable,
+}
+
+async fn store_settlement_with<StoreFn, StoreFut, FallbackFn, FallbackFut>(
+	dispatch_state: AttemptState,
+	policy: SettlementPolicy,
+	store_attempt: StoreFn,
+	record_unavailable: FallbackFn,
+) -> Result<StorageOutcome>
+where
+	StoreFn: FnMut(SettlementDeadline) -> StoreFut,
+	StoreFut: Future<Output = Result<bool>>,
+	FallbackFn: FnMut(SettlementDeadline) -> FallbackFut,
+	FallbackFut: Future<Output = Result<bool>>,
+{
+	match leased_settlement::retry_settlement("refdoc_extract_store", policy, store_attempt).await {
+		Ok(true) => Ok(StorageOutcome::Stored),
+		Ok(false) => Ok(StorageOutcome::FenceLost),
+		Err(SettlementError::RetryExhausted {
+			error,
+			outcome,
+			attempts,
+		}) => {
+			let reason = RetentionReason::from_state_without_revocation(dispatch_state);
+			tracing::warn!(
+				stage = "refdoc_extract_store",
+				attempts,
+				commit_outcome = ?outcome,
+				retention_reason = reason.as_str(),
+				%error,
+				"retaining Reference Document lease after transient contention without consuming waits"
+			);
+			Ok(StorageOutcome::DeferredRetainLease {
+				error,
+				outcome,
+				reason,
+			})
+		}
+		Err(SettlementError::AmbiguousCommit {
+			error,
+			outcome,
+			attempts,
+		}) => {
+			let reason = RetentionReason::OutcomeUnknownAfterCrash;
+			tracing::warn!(
+				stage = "refdoc_extract_store",
+				attempts,
+				commit_outcome = ?outcome,
+				retention_reason = reason.as_str(),
+				%error,
+				"retaining Reference Document lease after ambiguous commit without consuming waits"
+			);
+			Ok(StorageOutcome::DeferredRetainLease {
+				error,
+				outcome,
+				reason,
+			})
+		}
+		Err(SettlementError::NonRetryable { error, .. }) => {
+			// What was extracted could not be stored for a non-transient reason.
+			// Count it as a wait so it is retried after backoff rather than
+			// looping immediately when the lease lapses.
+			tracing::warn!(%error, "a Reference Document extraction could not be stored");
+			leased_settlement::retry_settlement(
+				"refdoc_extract_storage_unavailable",
+				policy,
+				record_unavailable,
+			)
+			.await
+			.map_err(SettlementError::into_error)?;
+			Ok(StorageOutcome::RecordedStorageUnavailable)
+		}
+	}
+}
+
+async fn release_claim_with<RevokeFn, RevokeFut, ReleaseFn, ReleaseFut>(
+	fence: AttemptFence,
+	revocation_key: String,
+	dispatch_state: AttemptState,
+	policy: SettlementPolicy,
+	atomic_revoke: RevokeFn,
+	apply_release: ReleaseFn,
+) -> Result<ReconciliationOutcome>
+where
+	RevokeFn: FnMut(SettlementDeadline) -> RevokeFut,
+	RevokeFut: Future<Output = Result<RevocationDecision>>,
+	ReleaseFn: FnMut(PreDispatchProof, SettlementDeadline) -> ReleaseFut,
+	ReleaseFut: Future<Output = Result<ReleaseApplyOutcome>>,
+{
+	let revoke_retry_exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let exhausted_flag = revoke_retry_exhausted.clone();
+	let result = leased_settlement::reconcile_unpaid_release(
+		"refdoc_extract_release",
+		fence.clone(),
+		revocation_key.clone(),
+		dispatch_state,
+		OutcomeInquirySupport::Unsupported,
+		policy,
+		|_fence| async move {
+			match leased_settlement::retry_settlement(
+				"refdoc_extract_revoke",
+				policy,
+				atomic_revoke,
+			)
+			.await
+			{
+				Ok(decision) => Ok(decision),
+				Err(SettlementError::RetryExhausted { error, .. }) => {
+					exhausted_flag.store(true, std::sync::atomic::Ordering::Release);
+					Err(error)
+				}
+				Err(other) => Err(other.into_error()),
+			}
+		},
+		apply_release,
+	)
+	.await;
+	match result {
+		Ok(outcome) => Ok(outcome),
+		Err(error) if revoke_retry_exhausted.load(std::sync::atomic::Ordering::Acquire) => {
+			tracing::debug!(
+				stage = "refdoc_extract_revoke",
+				subject = %fence.subject_id(),
+				generation = fence.generation(),
+				%revocation_key,
+				%error,
+				"deferring fenced Reference Document revocation to next sweep"
+			);
+			Ok(ReconciliationOutcome::DeferredForNextSweep {
+				fence,
+				revocation_key,
+			})
+		}
+		Err(error) => Err(error),
+	}
+}
+
+async fn release_unexecuted_claim(store: &Store, claimed: &Claimed, dispatch_state: AttemptState) {
+	let fence = extraction_records::attempt_fence(claimed);
+	let revocation_key = extraction_records::revocation_key(claimed);
+	let outcome = release_claim_with(
+		fence,
+		revocation_key,
+		dispatch_state,
+		SETTLE_POLICY,
+		|deadline| async move {
+			store
+				.pool
+				.atomic(&MAINTENANCE, async |tx| {
+					extraction_records::revoke_never_dispatched(tx, &deadline, claimed).await
+				})
+				.await
+		},
+		|proof, deadline| async move {
+			store
+				.pool
+				.atomic(&MAINTENANCE, async |tx| {
+					extraction_records::release_fenced(tx, &deadline, claimed, &proof).await
+				})
+				.await
+		},
+	)
+	.await;
+	match outcome {
+		Ok(
+			ReconciliationOutcome::Released { .. } | ReconciliationOutcome::AlreadyReleased { .. },
+		) => {}
+		Ok(other) => {
+			tracing::warn!(
+				agent = %claimed.agent_id,
+				version = %claimed.agent_version,
+				document_index = claimed.document_index,
+				reconciliation = ?other,
+				"Reference Document unexecuted claim release did not clear lease immediately"
+			);
+		}
+		Err(error) => {
+			tracing::warn!(
+				agent = %claimed.agent_id,
+				version = %claimed.agent_version,
+				document_index = claimed.document_index,
+				%error,
+				"Reference Document unexecuted claim release failed"
+			);
+		}
+	}
+}
+
 /// Claim one waiting extraction, run it holding the claim, and store what it
 /// settled to. `false` when nothing waits.
 pub async fn work_once(
@@ -357,14 +630,32 @@ pub async fn work_once(
 	extract: impl AsyncFnOnce(&Claimed) -> Attempt,
 ) -> Result<bool> {
 	let lease = chrono::Duration::seconds(LEASE_SECONDS);
-	let Some(mut claimed) = store
-		.pool
-		.atomic(&MAINTENANCE, async |tx| {
-			extraction_records::claim(tx, lease).await
-		})
-		.await?
+	let Some(mut claimed) = leased_settlement::retry_settlement(
+		"refdoc_extract_claim",
+		SETTLE_POLICY,
+		|deadline| async move {
+			store
+				.pool
+				.atomic(&MAINTENANCE, async |tx| {
+					extraction_records::claim_with_deadline(tx, &deadline, lease).await
+				})
+				.await
+		},
+	)
+	.await
+	.map_err(SettlementError::into_error)?
 	else {
 		return Ok(false);
+	};
+	let dispatch_state = AttemptState::ReservedNeverDispatched;
+	// Validate the Tenant scope before dispatching external extraction work so
+	// an invalid row can release cleanly with a PreDispatchProof.
+	let tenant = match TenancyScope::tenant(&claimed.tenant) {
+		Ok(scope) => scope,
+		Err(error) => {
+			release_unexecuted_claim(store, &claimed, dispatch_state).await;
+			return Err(error);
+		}
 	};
 	let held = claimed.clone();
 	let running = extract(&held);
@@ -375,46 +666,160 @@ pub async fn work_once(
 		tokio::select! {
 			attempt = &mut running => break attempt,
 			_ = renew.tick() => {
-				let renewed = store
-					.pool
-					.atomic(&MAINTENANCE, async |tx| extraction_records::renew(tx, &mut claimed, lease).await)
-					.await?;
-				if !renewed {
-					// Another worker took it over; its result counts.
-					return Ok(true);
+				let snapshot = claimed.clone();
+				let action = renew_claim_with(
+					"refdoc_extract_renew",
+					SETTLE_POLICY,
+					claimed.claimed_until,
+					chrono::Utc::now(),
+					|deadline| {
+						let snapshot = snapshot.clone();
+						async move {
+							store
+								.pool
+								.atomic(&MAINTENANCE, async |tx| {
+									extraction_records::renew_with_deadline(
+										tx, &deadline, &snapshot, lease,
+									)
+									.await
+								})
+								.await
+						}
+					},
+				)
+				.await;
+				match action {
+					RenewAction::Continue(Some(until)) => {
+						claimed.claimed_until = until;
+					}
+					RenewAction::Continue(None) => {}
+					RenewAction::StopClaimLost => {
+						// Another worker took it over; its result counts.
+						return Ok(true);
+					}
+					RenewAction::StopError(error) => return Err(error),
 				}
 			}
 		}
 	};
-	let tenant = TenancyScope::tenant(&claimed.tenant)?;
+	// External extraction returned a result; never release the claim as
+	// unexecuted if saving the result hits contention or an ambiguous commit.
+	let dispatch_state = AttemptState::ResponseObtainedReceiptPending;
 	let settled = settle(attempt);
-	let stored = store
-		.pool
-		.atomic(&tenant, async |tx| match settled {
-			Settlement::Ready { text, details } => {
-				extraction_records::ready(tx, &claimed, text, &details).await
-			}
-			Settlement::Failed(reason) => {
-				extraction_records::unfinished(tx, &claimed, &reason, false).await
-			}
-			Settlement::Retry(reason) => {
-				extraction_records::unfinished(tx, &claimed, &reason, true).await
-			}
-		})
-		.await;
-	if let Err(error) = stored {
-		// What was extracted could not be stored. Left as it is, the claim
-		// would lapse and the extraction start again at once, without end;
-		// counted as a wait, it is tried again after the next backoff.
-		tracing::warn!(%error, "a Reference Document extraction could not be stored");
-		store
-			.pool
-			.atomic(&tenant, async |tx| {
-				extraction_records::unfinished(tx, &claimed, "storage_unavailable", true).await
-			})
-			.await?;
+	let prepared = match prepare_settlement(settled) {
+		Ok(prepared) => prepared,
+		Err(error) => {
+			tracing::warn!(%error, "a Reference Document extraction could not be stored");
+			let claimed_ref = &claimed;
+			let tenant_ref = &tenant;
+			leased_settlement::retry_settlement(
+				"refdoc_extract_storage_unavailable",
+				SETTLE_POLICY,
+				|deadline| async move {
+					store
+						.pool
+						.atomic(tenant_ref, async |tx| {
+							extraction_records::unfinished_with_deadline(
+								tx,
+								&deadline,
+								claimed_ref,
+								"storage_unavailable",
+								true,
+							)
+							.await
+						})
+						.await
+				},
+			)
+			.await
+			.map_err(SettlementError::into_error)?;
+			return Ok(true);
+		}
+	};
+	let prepared_ref = &prepared;
+	let claimed_ref = &claimed;
+	let tenant_ref = &tenant;
+	let outcome = store_settlement_with(
+		dispatch_state,
+		SETTLE_POLICY,
+		|deadline| async move {
+			store
+				.pool
+				.atomic(tenant_ref, async |tx| match prepared_ref {
+					PreparedSettlement::Ready {
+						size,
+						sha256,
+						bytes,
+						details,
+					} => {
+						extraction_records::ready_with_deadline(
+							tx,
+							&deadline,
+							claimed_ref,
+							*size,
+							sha256,
+							bytes,
+							details,
+						)
+						.await
+					}
+					PreparedSettlement::Failed(reason) => {
+						extraction_records::unfinished_with_deadline(
+							tx,
+							&deadline,
+							claimed_ref,
+							reason,
+							false,
+						)
+						.await
+					}
+					PreparedSettlement::Retry(reason) => {
+						extraction_records::unfinished_with_deadline(
+							tx,
+							&deadline,
+							claimed_ref,
+							reason,
+							true,
+						)
+						.await
+					}
+				})
+				.await
+		},
+		|deadline| async move {
+			store
+				.pool
+				.atomic(tenant_ref, async |tx| {
+					extraction_records::unfinished_with_deadline(
+						tx,
+						&deadline,
+						claimed_ref,
+						"storage_unavailable",
+						true,
+					)
+					.await
+				})
+				.await
+		},
+	)
+	.await?;
+	match outcome {
+		StorageOutcome::Stored
+		| StorageOutcome::FenceLost
+		| StorageOutcome::RecordedStorageUnavailable => Ok(true),
+		StorageOutcome::DeferredRetainLease {
+			error,
+			outcome,
+			reason,
+		} => {
+			tracing::debug!(
+				commit_outcome = ?outcome,
+				retention_reason = reason.as_str(),
+				"leaving Reference Document claim retained for reconciliation"
+			);
+			Err(error)
+		}
 	}
-	Ok(true)
 }
 
 /// The extraction worker: it shares the capability worker's lifetime and

@@ -3,6 +3,13 @@
 //! writes, and the work the extraction worker claims and settles.
 use super::{AgentKnowledgeExtraction, AgentKnowledgeText};
 use crate::apps::registry::serializers::contracts::Entry;
+use crate::database::{
+	leased_settlement::{
+		self, AttemptFence, PreDispatchProof, ReleaseApplyOutcome, RetentionReason,
+		RevocationDecision, SettlementDeadline,
+	},
+	lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+};
 use crate::{Error, Result};
 use aidash_domain::registry::{
 	DocumentOriginal,
@@ -209,7 +216,98 @@ pub struct Claimed {
 	pub(crate) claimed_until: chrono::DateTime<chrono::Utc>,
 }
 
-/// Claim the next extraction no worker holds, across Tenants, for `lease`.
+/// Normalize wall-clock timestamps to PostgreSQL `timestamptz` microsecond
+/// precision so in-memory claim tokens match round-tripped database values.
+fn pg_now() -> chrono::DateTime<chrono::Utc> {
+	let now = chrono::Utc::now();
+	chrono::DateTime::from_timestamp_micros(now.timestamp_micros()).unwrap_or(now)
+}
+
+fn row_lock_key(claimed: &Claimed) -> LockKey {
+	LockKey::Text(format!(
+		"{}:{}:{}:{}",
+		claimed.tenant, claimed.agent_id, claimed.agent_version, claimed.document_index
+	))
+}
+
+/// Generation-fenced identity for one claimed extraction lease token.
+pub(crate) fn attempt_fence(claimed: &Claimed) -> AttemptFence {
+	let subject_id = Uuid::new_v5(
+		&Uuid::NAMESPACE_OID,
+		format!(
+			"refdoc:{}:{}:{}:{}",
+			claimed.tenant, claimed.agent_id, claimed.agent_version, claimed.document_index
+		)
+		.as_bytes(),
+	);
+	let attempt_key = format!(
+		"refdoc:{}:{}:{}:w{}",
+		claimed.agent_id, claimed.agent_version, claimed.document_index, claimed.waits
+	);
+	let generation = u64::try_from(claimed.claimed_until.timestamp_micros().max(0)).unwrap_or(0);
+	AttemptFence::new(&claimed.tenant, subject_id, attempt_key, generation)
+}
+
+pub(crate) fn revocation_key(claimed: &Claimed) -> String {
+	format!(
+		"refdoc:{}:{}:{}:w{}:g{}",
+		claimed.agent_id,
+		claimed.agent_version,
+		claimed.document_index,
+		claimed.waits,
+		claimed.claimed_until.timestamp_micros()
+	)
+}
+
+fn lock_query(claimed: &Claimed, only_held: bool) -> SelectStatement {
+	let mut query = Query::select();
+	query
+		.columns(["state", "claimed_until"].map(Alias::new))
+		.from(table())
+		.and_where(Expr::col("tenant").eq(Expr::value(&claimed.tenant)))
+		.and_where(Expr::col("agent_id").eq(Expr::value(&claimed.agent_id)))
+		.and_where(Expr::col("agent_version").eq(Expr::value(&claimed.agent_version)))
+		.and_where(Expr::col("document_index").eq(Expr::value(claimed.document_index)));
+	if only_held {
+		query
+			.and_where(Expr::col("state").eq(ExtractionState::Extracting.as_str()))
+			.and_where(Expr::col("claimed_until").eq(Expr::value(claimed.claimed_until)));
+	}
+	query
+}
+
+async fn lock_row(
+	tx: &mut dyn TransactionExecutor,
+	deadline: &SettlementDeadline,
+	stage: &'static str,
+	claimed: &Claimed,
+	only_held: bool,
+) -> Result<Option<crate::database::native::Row>> {
+	let guard = deadline.begin_lock(stage, &mut *tx).await?;
+	let held = lock_order::query_optional(
+		&mut *tx,
+		LockResource::AgentKnowledgeExtractions,
+		vec![row_lock_key(claimed)],
+		LockMode::Update,
+		None,
+		lock_query(claimed, only_held),
+		None,
+	)
+	.await;
+	guard.settle(&mut *tx, held).await
+}
+
+fn decode_claimed_until(value: &Value) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+	if value.is_null() {
+		return Ok(None);
+	}
+	serde_json::from_value(value.clone())
+		.map(Some)
+		.map_err(|_| Error::Invalid("invalid Reference Document extraction".into()))
+}
+
+/// Claim the next extraction no worker holds, across Tenants, for `lease`,
+/// bounding the row-lock wait to `deadline`.
 /// The caller's transaction is in a Deployment scope.
 ///
 /// An extraction whose last claim lapsed was not settled by the worker that
@@ -217,12 +315,13 @@ pub struct Claimed {
 /// It is counted as a wait and tried again after the next backoff, not at
 /// once, so a document that makes its worker fail is not extracted again and
 /// again without pause.
-pub(crate) async fn claim(
+pub(crate) async fn claim_with_deadline(
 	tx: &mut dyn TransactionExecutor,
+	deadline: &SettlementDeadline,
 	lease: chrono::Duration,
 ) -> Result<Option<Claimed>> {
 	loop {
-		match claim_next(tx, lease).await? {
+		match claim_next(tx, deadline, lease).await? {
 			Next::Claimed(claimed) => return Ok(Some(claimed)),
 			Next::Lapsed => continue,
 			Next::None => return Ok(None),
@@ -237,8 +336,12 @@ enum Next {
 	None,
 }
 
-async fn claim_next(tx: &mut dyn TransactionExecutor, lease: chrono::Duration) -> Result<Next> {
-	let now = chrono::Utc::now();
+async fn claim_next(
+	tx: &mut dyn TransactionExecutor,
+	deadline: &SettlementDeadline,
+	lease: chrono::Duration,
+) -> Result<Next> {
+	let now = pg_now();
 	let selection = Query::select()
 		.columns(
 			[
@@ -269,17 +372,20 @@ async fn claim_next(tx: &mut dyn TransactionExecutor, lease: chrono::Duration) -
 		.order_by(Alias::new("updated_at"), reinhardt::query::Order::Asc)
 		.limit(1)
 		.to_owned();
-	let Some(row) = crate::database::lock_order::query_optional(
-		tx,
-		crate::database::lock_order::LockResource::AgentKnowledgeExtractions,
-		vec![crate::database::lock_order::LockKey::All],
-		crate::database::lock_order::LockMode::Update,
-		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+	let guard = deadline
+		.begin_lock("refdoc_extract_claim", &mut *tx)
+		.await?;
+	let held = lock_order::query_optional(
+		&mut *tx,
+		LockResource::AgentKnowledgeExtractions,
+		vec![LockKey::All],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
 		selection,
 		None,
 	)
-	.await?
-	else {
+	.await;
+	let Some(row) = guard.settle(&mut *tx, held).await? else {
 		return Ok(Next::None);
 	};
 	let row = QueryRow::from_backend_row(row.into_inner()).data;
@@ -375,14 +481,25 @@ fn held(
 	}
 }
 
-/// Extend the claim while the Runner works. `false` once another worker took
-/// it or the row is gone.
-pub(crate) async fn renew(
+/// Extend the claim while the Runner works, bounding lock wait to `deadline`.
+/// Returns `Some(new_until)` only after the update matched `claimed`'s exact
+/// lease token; callers must update `claimed.claimed_until` only after commit.
+pub(crate) async fn renew_with_deadline(
 	tx: &mut dyn TransactionExecutor,
-	claimed: &mut Claimed,
+	deadline: &SettlementDeadline,
+	claimed: &Claimed,
 	lease: chrono::Duration,
-) -> Result<bool> {
-	let until = chrono::Utc::now() + lease;
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+	if lock_row(tx, deadline, "refdoc_extract_renew", claimed, true)
+		.await?
+		.is_none()
+	{
+		return Ok(None);
+	}
+	let mut until = pg_now() + lease;
+	if until <= claimed.claimed_until {
+		until = claimed.claimed_until + chrono::Duration::microseconds(1);
+	}
 	let mut update = Query::update();
 	update
 		.table(table())
@@ -394,24 +511,28 @@ pub(crate) async fn renew(
 		.await?
 		.rows_affected
 		== 1;
-	if renewed {
-		claimed.claimed_until = until;
-	}
-	Ok(renewed)
+	Ok(renewed.then_some(until))
 }
 
 /// Store the extracted text and mark the extraction ready, if the claim still
-/// holds. The caller's transaction is in the extraction's Tenant scope.
-pub(crate) async fn ready(
+/// holds. Acquires `agent_knowledge_extractions` (rank 1440) before inserting
+/// `agent_knowledge_texts` (rank 1460) under `deadline`.
+/// The caller's transaction is in the extraction's Tenant scope.
+pub(crate) async fn ready_with_deadline(
 	tx: &mut dyn TransactionExecutor,
+	deadline: &SettlementDeadline,
 	claimed: &Claimed,
-	text: String,
+	size: i64,
+	sha256: &str,
+	bytes: &[u8],
 	details: &ExtractionDetails,
 ) -> Result<bool> {
-	let bytes = text.into_bytes();
-	let sha256 = aidash_domain::semantic::indexing::content_digest_bytes(&bytes);
-	let size = i64::try_from(bytes.len())
-		.map_err(|_| Error::Invalid("REFERENCE_DOCUMENT_TOO_LARGE".into()))?;
+	if lock_row(tx, deadline, "refdoc_extract_ready", claimed, true)
+		.await?
+		.is_none()
+	{
+		return Ok(false);
+	}
 	let mut update = Query::update();
 	update
 		.table(table())
@@ -422,7 +543,7 @@ pub(crate) async fn ready(
 			Expr::value(serde_json::to_value(details)?),
 		)
 		.value(Alias::new("text_size"), Expr::value(size))
-		.value(Alias::new("text_sha256"), Expr::value(sha256.clone()))
+		.value(Alias::new("text_sha256"), Expr::value(sha256.to_owned()))
 		.value(Alias::new("waits"), Expr::value(0_i32))
 		.value(
 			Alias::new("retry_at"),
@@ -432,7 +553,7 @@ pub(crate) async fn ready(
 			Alias::new("claimed_until"),
 			Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
 		)
-		.value(Alias::new("updated_at"), Expr::value(chrono::Utc::now()));
+		.value(Alias::new("updated_at"), Expr::value(pg_now()));
 	held(&mut update, claimed, Some(claimed.claimed_until));
 	let (sql, values) = update.build(PostgresQueryBuilder);
 	if tx
@@ -463,8 +584,8 @@ pub(crate) async fn ready(
 			reinhardt::query::IntoValue::into_value(claimed.agent_version.clone()),
 			reinhardt::query::IntoValue::into_value(claimed.document_index),
 			reinhardt::query::IntoValue::into_value(size),
-			reinhardt::query::IntoValue::into_value(sha256),
-			reinhardt::query::IntoValue::into_value(bytes),
+			reinhardt::query::IntoValue::into_value(sha256.to_owned()),
+			reinhardt::query::IntoValue::into_value(bytes.to_vec()),
 		])
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
@@ -476,14 +597,21 @@ pub(crate) async fn ready(
 /// wait: 60 s, doubling with each wait in a row, at most an hour (#1168). An
 /// extraction is never given up; the person who registered the version may
 /// cancel it or have it tried at once.
-pub(crate) async fn unfinished(
+pub(crate) async fn unfinished_with_deadline(
 	tx: &mut dyn TransactionExecutor,
+	deadline: &SettlementDeadline,
 	claimed: &Claimed,
 	reason: &str,
 	waits: bool,
 ) -> Result<bool> {
 	use aidash_domain::registry::knowledge::extraction::retry_delay_seconds;
-	let now = chrono::Utc::now();
+	if lock_row(tx, deadline, "refdoc_extract_unfinished", claimed, true)
+		.await?
+		.is_none()
+	{
+		return Ok(false);
+	}
+	let now = pg_now();
 	let none = Option::<chrono::DateTime<chrono::Utc>>::None;
 	let mut update = Query::update();
 	update
@@ -514,6 +642,98 @@ pub(crate) async fn unfinished(
 		.await?
 		.rows_affected
 		== 1)
+}
+
+/// Atomically revoke a proven-never-dispatched extraction claim without
+/// consuming `waits` or touching any newer claim token.
+pub(crate) async fn revoke_never_dispatched(
+	tx: &mut dyn TransactionExecutor,
+	deadline: &SettlementDeadline,
+	claimed: &Claimed,
+) -> Result<RevocationDecision> {
+	let Some(row) = lock_row(tx, deadline, "refdoc_extract_revoke", claimed, false).await? else {
+		return Ok(RevocationDecision::Retain(RetentionReason::AlreadySettled));
+	};
+	let data = QueryRow::from_backend_row(row.into_inner()).data;
+	if data["state"].as_str() != Some(ExtractionState::Extracting.as_str()) {
+		return Ok(RevocationDecision::Retain(RetentionReason::AlreadySettled));
+	}
+	let Some(current_until) = decode_claimed_until(&data["claimed_until"])? else {
+		return Ok(RevocationDecision::AlreadyRevokedNeverDispatched);
+	};
+	if current_until.timestamp_micros() != claimed.claimed_until.timestamp_micros() {
+		return Ok(RevocationDecision::Retain(RetentionReason::FenceMismatch));
+	}
+	let none = Option::<chrono::DateTime<chrono::Utc>>::None;
+	let mut update = Query::update();
+	update
+		.table(table())
+		.value(Alias::new("claimed_until"), Expr::value(none))
+		.value(Alias::new("updated_at"), Expr::value(pg_now()));
+	held(&mut update, claimed, Some(claimed.claimed_until));
+	let (sql, values) = update.build(PostgresQueryBuilder);
+	if tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		== 1
+	{
+		Ok(RevocationDecision::RevokedNeverDispatched)
+	} else {
+		Ok(RevocationDecision::Retain(RetentionReason::FenceMismatch))
+	}
+}
+
+/// Apply a generation-fenced release using a [`PreDispatchProof`], preserving
+/// any newer claim token and never consuming business `waits`.
+pub(crate) async fn release_fenced(
+	tx: &mut dyn TransactionExecutor,
+	deadline: &SettlementDeadline,
+	claimed: &Claimed,
+	proof: &PreDispatchProof,
+) -> Result<ReleaseApplyOutcome> {
+	if let Err(reason) = leased_settlement::verify_fence(proof, &attempt_fence(claimed)) {
+		return Ok(ReleaseApplyOutcome::Retained(reason));
+	}
+	let Some(row) = lock_row(tx, deadline, "refdoc_extract_release", claimed, false).await? else {
+		return Ok(ReleaseApplyOutcome::Retained(
+			RetentionReason::AlreadySettled,
+		));
+	};
+	let data = QueryRow::from_backend_row(row.into_inner()).data;
+	if data["state"].as_str() != Some(ExtractionState::Extracting.as_str()) {
+		return Ok(ReleaseApplyOutcome::Retained(
+			RetentionReason::AlreadySettled,
+		));
+	}
+	let Some(current_until) = decode_claimed_until(&data["claimed_until"])? else {
+		return Ok(ReleaseApplyOutcome::AlreadyReleased);
+	};
+	if current_until.timestamp_micros() != claimed.claimed_until.timestamp_micros() {
+		return Ok(ReleaseApplyOutcome::Retained(
+			RetentionReason::FenceMismatch,
+		));
+	}
+	let none = Option::<chrono::DateTime<chrono::Utc>>::None;
+	let mut update = Query::update();
+	update
+		.table(table())
+		.value(Alias::new("claimed_until"), Expr::value(none))
+		.value(Alias::new("updated_at"), Expr::value(pg_now()));
+	held(&mut update, claimed, Some(claimed.claimed_until));
+	let (sql, values) = update.build(PostgresQueryBuilder);
+	if tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		== 1
+	{
+		Ok(ReleaseApplyOutcome::Released)
+	} else {
+		Ok(ReleaseApplyOutcome::Retained(
+			RetentionReason::FenceMismatch,
+		))
+	}
 }
 
 /// Stop a waiting extraction of `entry`'s document `index`, in the Tenant of
