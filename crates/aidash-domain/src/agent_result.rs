@@ -11,6 +11,7 @@
 mod explanation;
 mod recorded;
 mod statement;
+mod untyped;
 
 pub use explanation::{AgentCode, Explain, Explanation, Means, Quote, QuoteAuthor, SameCall};
 pub use recorded::Recorded;
@@ -107,6 +108,17 @@ impl AgentResult {
 		}
 	}
 
+	/// A success whose call is still waiting. An error stays what it is.
+	pub fn waiting(self) -> Self {
+		match self {
+			Self::Done { data } => Self::Waiting { data },
+			result @ (Self::Waiting { .. }
+			| Self::Rejected { .. }
+			| Self::Failed { .. }
+			| Self::Uncertain { .. }) => result,
+		}
+	}
+
 	pub fn status(&self) -> AgentStatus {
 		match self {
 			Self::Done { .. } => AgentStatus::Done,
@@ -138,13 +150,17 @@ pub enum AgentStatus {
 	Uncertain,
 }
 
-/// A result as it is handed to the model, with the time the call waited when that is long.
+/// A result as it is stored and handed to the model, with what Aidash says beside it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AgentReply {
 	#[serde(flatten)]
 	result: AgentResult,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	waited_seconds: Option<u64>,
+	/// A fact about the Run that the call's own outcome does not carry, such as how close
+	/// the repeat guard is to pausing it.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	notice: Option<Statement>,
 }
 
 impl AgentReply {
@@ -152,7 +168,13 @@ impl AgentReply {
 		Self {
 			result,
 			waited_seconds: (waited >= REPORTED_WAIT).then_some(waited.as_secs()),
+			notice: None,
 		}
+	}
+
+	pub fn noting(mut self, notice: Statement) -> Self {
+		self.notice = Some(notice);
+		self
 	}
 
 	pub fn result(&self) -> &AgentResult {

@@ -175,6 +175,92 @@ fn a_long_wait_is_reported_beside_the_status(#[case] seconds: u64, #[case] expec
 }
 
 #[rstest]
+#[case::error_text(json!({"error": "no such file"}), false, AgentStatus::Uncertain, "no such file")]
+#[case::error_of_a_replay_safe_tool(
+	json!({"error": "no such file"}),
+	true,
+	AgentStatus::Failed,
+	"no such file"
+)]
+#[case::error_object(
+	json!({"error": {"kind": "batch_admission_paused"}}),
+	true,
+	AgentStatus::Failed,
+	r#"{"error":{"kind":"batch_admission_paused"}}"#
+)]
+#[case::refused_with_a_reason(
+	json!({"status": "refused", "reason": "held"}),
+	false,
+	AgentStatus::Uncertain,
+	r#"{"reason":"held","status":"refused"}"#
+)]
+#[case::blocked(
+	json!({"status": "blocked"}),
+	true,
+	AgentStatus::Failed,
+	r#"{"status":"blocked"}"#
+)]
+#[case::outside_tool_error(
+	json!({"is_error": true, "content": []}),
+	false,
+	AgentStatus::Failed,
+	r#"{"content":[],"is_error":true}"#
+)]
+#[case::mcp_spelling(
+	json!({"isError": true}),
+	false,
+	AgentStatus::Failed,
+	r#"{"isError":true}"#
+)]
+fn an_old_form_error_is_quoted_and_never_done(
+	#[case] value: Value,
+	#[case] replay_safe: bool,
+	#[case] status: AgentStatus,
+	#[case] quoted: &str,
+) {
+	let result = AgentResult::from_untyped(value, replay_safe);
+
+	assert_eq!(result.status(), status);
+	let explanation = result.explanation().unwrap();
+	assert_eq!(explanation.may_have_run(), Some(true));
+	assert_eq!(explanation.quotes()[0].author(), &QuoteAuthor::Untyped);
+	assert_eq!(explanation.quotes()[0].text(), quoted);
+}
+
+#[rstest]
+#[case::plain(json!({"content": "text"}))]
+#[case::null_error(json!({"error": null}))]
+#[case::no_outside_error(json!({"is_error": false, "content": []}))]
+// A rejected plan is what `task_plan_reject` was asked to do.
+#[case::rejecting_succeeded(json!({"status": "rejected"}))]
+#[case::nested_item_error(json!({"items": [{"error": "one item"}]}))]
+#[case::not_an_object(json!("text"))]
+fn an_old_form_success_keeps_its_value(#[case] value: Value) {
+	assert_eq!(
+		AgentResult::from_untyped(value.clone(), false),
+		AgentResult::Done { data: value }
+	);
+}
+
+#[rstest]
+fn only_a_success_can_be_waiting() {
+	let waiting = AgentResult::Done { data: json!(1) }.waiting();
+	assert_eq!(waiting.status(), AgentStatus::Waiting);
+	let rejected = AgentResult::rejected(&explanation()).waiting();
+	assert_eq!(rejected.status(), AgentStatus::Rejected);
+}
+
+#[rstest]
+fn a_notice_stands_beside_the_status() {
+	let reply = AgentReply::new(AgentResult::Done { data: json!(1) }, Duration::ZERO)
+		.noting(statement!("The Run is near a pause."));
+	assert_eq!(
+		serde_json::to_value(reply).unwrap(),
+		json!({"status": "done", "data": 1, "notice": "The Run is near a pause."})
+	);
+}
+
+#[rstest]
 #[case::done(AgentResult::Done { data: json!({"a": 1}) })]
 #[case::waiting(AgentResult::Waiting { data: Value::Null })]
 #[case::rejected(AgentResult::rejected(&explanation()))]

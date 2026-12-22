@@ -59,6 +59,9 @@ pub enum QuoteAuthor {
 	Service,
 	Node,
 	Person,
+	/// A tool that still answers in the old, untyped form (#2199). Removed with
+	/// [`AgentResult::from_untyped`](super::AgentResult::from_untyped).
+	Untyped,
 }
 
 /// Words that are not Aidash's, kept apart from the message and never rewritten.
