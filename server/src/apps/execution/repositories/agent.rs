@@ -2604,12 +2604,11 @@ impl Environment<'_> {
 				&self.run_store.scope,
 			)
 			.await?;
-			let query = aidash_application::execution::semantic_context::query_material(
-				run,
+			let query = aidash_domain::context::source::QueryMaterial::for_task(
 				task,
 				inputs,
 				aidash_domain::context::source::MAX_SOURCE_BYTES,
-			)?
+			)
 			.text;
 			let degrade = degrade_on_outage && agent.thread_degrades;
 			let semantic = crate::semantic::service::context_in(

@@ -338,7 +338,7 @@ impl Environment<'_> {
 						tools: SourceTools::default(),
 						pin: PinPolicy::Always,
 						volatility: Volatility::Step,
-						query: QueryPolicy::from_omitted(),
+						query: QueryPolicy::from_omitted().into(),
 						refresh: RefreshPolicy::from_omitted(),
 						disclosure: SourceDisclosure::default(),
 						required_home: false,
@@ -404,7 +404,7 @@ impl Environment<'_> {
 			let mut selected = std::collections::BTreeSet::new();
 			let mut retained = false;
 			for (source, declaration, _) in declarations {
-				let query = query_material(declaration.query, "", &[], MAX_SOURCE_BYTES);
+				let query = query_material("", &[], MAX_SOURCE_BYTES);
 				let request = SourceRequest {
 					run_id: run.id,
 					source,

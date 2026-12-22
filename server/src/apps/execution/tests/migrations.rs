@@ -1166,10 +1166,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(
-		head("registry"),
-		["0131_merge_registry_tools_and_keyless_output"]
-	);
+	assert_eq!(head("registry"), ["0132_accepted_inputs_query_policy"]);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
 	assert_eq!(head("execution"), ["0322_merge_provider_usage"]);
 	assert_eq!(head("knowledge"), ["0082_merge_drive_and_tenant_dreaming"]);
@@ -8471,6 +8468,7 @@ async fn context_sources_migration_accepts_exact_native_policies_and_rejects_mis
 		("provider", json!("unavailable.provider")),
 		("operation", json!("skills")),
 		("query", json!("unknown@1")),
+		("query", json!("task-inputs@1")),
 		("required_home", json!("true")),
 	] {
 		let mut invalid = configured.clone();
@@ -8480,6 +8478,136 @@ async fn context_sources_migration_accepts_exact_native_policies_and_rejects_mis
 	let mut unknown = configured;
 	unknown["context_source"]["unknown"] = json!(true);
 	assert!(!accepts(unknown).await);
+}
+
+/// The retired Query Policy leaves the contract only once nothing stored still
+/// names it. Built-in Memory is exempt, since every earlier local Run pins it.
+#[rstest]
+#[tokio::test]
+async fn the_retired_query_policy_refuses_the_upgrade_while_still_stored(
+	#[future] fresh_database: MigrationFixture,
+) {
+	use aidash_server::apps::registry::{models::Definition, services::states::DefinitionKind};
+	// Arrange: the contract as it was before the retirement.
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|m| m.app_label == "registry" && m.name == "0132_accepted_inputs_query_policy")
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	let config = json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"},
+		"context_source":{"provider":"aidash.native-context/1","operation":"workspace_retrieval",
+			"tools":{"read":[],"write":[],"detail":null},"query":"task-inputs@1"}});
+	let accepts = || {
+		contract_accepts(
+			&pool,
+			"aidash_context_is_valid",
+			vec![config.clone(), json!("source")],
+		)
+	};
+	assert!(accepts().await, "rollback restores the earlier contract");
+	let pinned = |id: &str| {
+		json!({"binding_snapshot":{"definitions":[{"definition":{"id":id,"kind":"memory","config":{
+			"context_source":{"query":"task-inputs@1"}}}}]}})
+	};
+
+	// Act / Assert: a stored definition refuses the upgrade.
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let mut connection = lease.handle();
+	let stored = Definition::build()
+		.tenant("acme")
+		.id("recent")
+		.version("1.0.0")
+		.kind(DefinitionKind::Source)
+		.metadata(
+			json!({"id":"recent","version":"1.0.0","kind":"source","name":{"en":"Recent"},
+				"description":{"en":"Migration test"},"config":config})
+			.into(),
+		)
+		.finish();
+	Definition::objects()
+		.create_with_conn(&mut connection, &stored)
+		.await
+		.unwrap();
+	let mut refused = async |reason: &str| {
+		let error = executor
+			.apply_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains(reason), "{error}");
+	};
+	refused("definitions declare task-inputs@1").await;
+	assert!(accepts().await, "a refused upgrade keeps the contract");
+	// The fixture writes directly, outside the workflows that own these tables.
+	sqlx::query("ALTER TABLE registry DISABLE TRIGGER USER")
+		.execute(&pool)
+		.await
+		.unwrap();
+	sqlx::query("DELETE FROM registry WHERE id = 'recent'")
+		.execute(&pool)
+		.await
+		.unwrap();
+	sqlx::query("ALTER TABLE registry ENABLE TRIGGER USER")
+		.execute(&pool)
+		.await
+		.unwrap();
+
+	// So does a published package.
+	sqlx::query("ALTER TABLE marketplace_versions DISABLE TRIGGER USER")
+		.execute(&pool)
+		.await
+		.unwrap();
+	let manifest = json!({"entity":{"kind":"source","config":config}}).to_string();
+	sqlx::query("INSERT INTO marketplace_versions (key, document, repository, owner, package_id, version, kind, source_id, source_version, source_content) VALUES ('fixture', $1, 'r', 'o', 'p', '1', 'source', 'a', '1', '')")
+		.bind(json!({"manifest_source":manifest})).execute(&pool).await.unwrap();
+	refused("packages declare task-inputs@1").await;
+	sqlx::query("DELETE FROM marketplace_versions WHERE key = 'fixture'")
+		.execute(&pool)
+		.await
+		.unwrap();
+
+	// And a Run that pins one. A stand-in holds the snapshots, apart from the
+	// Task executions' lifecycle constraints.
+	sqlx::query("ALTER TABLE public.task_executions RENAME TO saved_task_executions")
+		.execute(&pool)
+		.await
+		.unwrap();
+	sqlx::query("CREATE TABLE public.task_executions (context jsonb NOT NULL)")
+		.execute(&pool)
+		.await
+		.unwrap();
+	for id in ["aidash.memory", "tenant.memory"] {
+		sqlx::query("INSERT INTO public.task_executions (context) VALUES ($1)")
+			.bind(pinned(id))
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+	refused("Runs pin definitions declaring task-inputs@1").await;
+	sqlx::query("DELETE FROM public.task_executions WHERE context::text LIKE '%tenant.memory%'")
+		.execute(&pool)
+		.await
+		.unwrap();
+
+	// Only the built-in Memory of an earlier Run is left, so the upgrade applies.
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(!accepts().await);
 }
 
 #[rstest]
@@ -12545,6 +12673,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0129_queue_resume_tool"),
 			("registry", "0130_collection_tools"),
 			("registry", "0131_merge_registry_tools_and_keyless_output"),
+			("registry", "0132_accepted_inputs_query_policy"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),

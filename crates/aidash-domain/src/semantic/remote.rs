@@ -186,7 +186,7 @@ impl Operation {
 			|| self.grant_id.is_nil()
 			|| self.admission_id.is_nil()
 			|| self.query.trim().is_empty()
-			|| self.query.len() > 32768
+			|| self.query.len() > MAX_QUERY_BYTES
 			|| !(1..=32768).contains(&self.max_tokens)
 			|| self.boundary.step < 0
 			|| self.boundary.input_sequence < 0
@@ -267,6 +267,9 @@ pub struct NativeRecall {
 	pub provider: EntityRef,
 	pub recall: crate::memory::Recall,
 }
+
+/// The longest query a Receiver sends its Home.
+pub const MAX_QUERY_BYTES: usize = 32_768;
 
 /// Deterministic truncation is applied to the bytes actually sent and charged.
 pub fn bounded_query(query: &str, max_bytes: usize) -> (String, bool) {
