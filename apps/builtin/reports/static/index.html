@@ -27,15 +27,28 @@
   </head>
   <body hx-ext="sse" sse-connect="/_aidash/events">
     <div class="rp-frame">
+      <p
+        id="app-notice"
+        class="rp-alert rp-alert-warning"
+        role="status"
+        hidden
+      ></p>
       <main
         id="app-content"
         class="rp-main"
         hx-get="/view"
-        hx-trigger="load, sse:data_change, rp-refresh from:body"
+        hx-trigger="sse:data_change, rp-refresh from:body"
         hx-swap="innerHTML"
         aria-live="polite"
       >
-        <section class="rp-skeleton" aria-label="Loading Reports">
+        <section
+          class="rp-skeleton"
+          aria-label="Loading Reports"
+          hx-post="/open"
+          hx-trigger="load"
+          hx-target="#app-content"
+          hx-swap="innerHTML"
+        >
           <div class="rp-skeleton-header">
             <div class="rp-skel-bar rp-skel-title"></div>
             <div class="rp-skel-bar rp-skel-pill"></div>

@@ -5,581 +5,77 @@
  * Placement settings are always read live from `POST /api/app`
  * (`placementSettings`), never from query parameters or browser bridge messages
  * (#1658 decision 37). All rendering is deterministic and model-free.
+ *
+ * Every KGI and Certification write below checks the viewer's authority first.
+ * `logic.ts` relies on that: it takes a write through this app as proof that its
+ * writer held the authority at that moment.
  */
 
 import {
-  buildReport,
-  canViewerDecideKgiTakeover,
-  checkLimitForCreate,
-  COLLECTIONS,
-  computePreviousPeriodSnapshot,
-  defaultFollowTargets,
-  type CertificationData,
-  type CompactReportSnapshot,
-  type DecisionItem,
-  type Direction,
-  type DutyItem,
-  type EvaluatedKgi,
-  type EvaluatedKpi,
+  type AppApiClient,
+  AppApiError,
+  type CollectionStatus,
+  createAppApiClient,
+  loadReport,
+  type LoadedReport,
+  managedCollection,
+  MARKER_RECORD_KIND,
+  OPENED_RECORD_KIND,
+  readRecords,
+} from "./app_data.ts";
+import {
+  FOLLOW_RECORD_KIND,
   type FollowData,
-  type FullReport,
-  type IndicatorAggregation,
-  type IndicatorPeriod,
+  initialRouterState,
+  MAX_BATCH_MINUTES,
+  MIN_BATCH_MINUTES,
+  ownFollow,
+} from "./follow.ts";
+import {
+  AGGREGATIONS,
+  canAdministerKgi,
+  COLLECTION_KINDS,
+  type CollectionKind,
+  countForLimit,
+  DIRECTIONS,
+  type EvaluatedKgi,
   type KgiData,
   type KpiData,
-  type MeasurementData,
+  type LimitScope,
+  MEASUREMENT_METHODS,
   type MeasurementMethod,
   normalizeSettings,
-  type PersonInfo,
+  PERIODS,
   type RecordEntry,
+  recordProblem,
   type ReportsPlacementSettings,
   retentionMonthsToDays,
-  type SpendSummary,
-  type TaskItem,
   type ViewerContext,
 } from "./logic.ts";
+import {
+  BUNDLED_MEASUREMENT_TOOL,
+  effectiveTimeZone,
+  neededCollections,
+  type OwnFollow,
+  renderAlertBanner,
+  renderCollectionsBanner,
+  renderFollowDrawer,
+  renderFollowDutyButton,
+  renderKgiCreateDrawer,
+  renderKgiEditDrawer,
+  renderKpiCreateDrawer,
+  renderKpiEditDrawer,
+  renderMeasurementDrawer,
+  renderReportHtml,
+  renderRetentionDriftBanner,
+  servableKgis,
+} from "./views.ts";
 
 const DEFAULT_API_URL = "http://api.aidash.internal/";
 const VIEWER_TOKEN_HEADER = "x-aidash-viewer-token";
-const VALID_DIRECTIONS = new Set<Direction>([
-  "higher_is_better",
-  "lower_is_better",
-]);
-const VALID_PERIODS = new Set<IndicatorPeriod>([
-  "week",
-  "month",
-  "quarter",
-  "cumulative",
-]);
-const VALID_AGGREGATIONS = new Set<IndicatorAggregation>([
-  "sum",
-  "count",
-  "latest",
-  "average",
-]);
-const VALID_METHODS = new Set<MeasurementMethod>([
-  "aidash_records",
-  "marketplace_measurement",
-  "certified_script",
-  "manual_entry",
-  "self_reported",
-]);
-
-const PLACEMENT_SETTINGS_QUERY = `
-  query PlacementSettings {
-    placementSettings {
-      placementId
-      node
-      name
-      settings
-    }
-  }
-`;
-
-const REPORTS_DATA_QUERY = `
-  query ReportsContext {
-    settings {
-      viewer {
-        subject
-        displayName
-        timeZone
-        locale
-      }
-      tenant {
-        name
-        label
-        defaultTimeZone
-      }
-      nodes {
-        name
-        label
-        isDefault
-        defaultTimeZone
-      }
-      budgets {
-        id
-        scopeKind
-        scopeRef
-        period
-        softLimitNanocredits
-        hardLimitNanocredits
-      }
-    }
-    people {
-      members {
-        subject
-        displayName
-        avatarUrl
-        nodeRoles
-        isTenantAdministrator
-      }
-      agents {
-        node
-        id
-        version
-        name
-        description
-      }
-    }
-    decisions(limit: 200, offset: 0) {
-      items {
-        id
-        kind
-        node
-        cardThreadId
-        cardNumber
-        waitingSince
-        waitingSeconds
-        link
-      }
-      total
-      limit
-      offset
-    }
-    tasks(limit: 200, offset: 0) {
-      items {
-        id
-        threadId
-        node
-        threadTitle
-        cardNumber
-        parentId
-        title
-        status
-        kanbanColumn
-        assignedAgent
-        createdBy
-        startedByDuty
-        deadline
-        createdAt
-        updatedAt
-      }
-      total
-      limit
-      offset
-    }
-    duties(limit: 200, offset: 0) {
-      items {
-        id
-        node
-        threadId
-        name
-        enabled
-        halt
-        requester
-        triggers {
-          id
-          kind
-          fromNode
-          node
-          topic
-          collectionName
-          whileBusy
-          schedule
-          timeZone
-          everySeconds
-        }
-        firings {
-          id
-          triggerId
-          source
-          occurredAt
-          outcome
-          taskId
-          runId
-        }
-      }
-      total
-      limit
-      offset
-    }
-    spend(limit: 200, offset: 0) {
-      items {
-        id
-        scopeKind
-        scopeRef
-        period
-        softLimitNanocredits
-        hardLimitNanocredits
-        spentNanocredits
-        unpricedCalls
-        standing
-        windowStart
-        nextReset
-      }
-      total
-      limit
-      offset
-    }
-  }
-`;
-
-const RECORDS_QUERY = `
-  query CollectionRecords(
-    $node: String!
-    $collectionName: String
-    $limit: Int
-    $offset: Int
-  ) {
-    records(
-      node: $node
-      collectionName: $collectionName
-      limit: $limit
-      offset: $offset
-    ) {
-      records {
-        id
-        collectionId
-        version
-        data
-        createdBy
-        createdAt
-        updatedBy
-        updatedAt
-        deletedAt
-      }
-      total
-      limit
-      offset
-    }
-  }
-`;
-
-const RECORD_VERSIONS_QUERY = `
-  query RecordVersions(
-    $node: String!
-    $collectionName: String
-    $recordId: ID!
-    $limit: Int
-    $offset: Int
-  ) {
-    recordVersions(
-      node: $node
-      collectionName: $collectionName
-      recordId: $recordId
-      limit: $limit
-      offset: $offset
-    ) {
-      version
-      provenance {
-        changedBy
-        changedAt
-        runId
-        appVersionId
-        scriptToolVersion
-        causeEventId
-      }
-    }
-  }
-`;
-
-const INSERT_RECORD_MUTATION = `
-  mutation InsertRecord($node: String!, $collectionName: String, $data: JSON!) {
-    insertRecord(node: $node, collectionName: $collectionName, data: $data) {
-      record {
-        id
-        collectionId
-        version
-        data
-        createdBy
-        createdAt
-        updatedBy
-        updatedAt
-      }
-      version
-      changedFields
-    }
-  }
-`;
-
-const UPDATE_RECORD_MUTATION = `
-  mutation UpdateRecord(
-    $node: String!
-    $collectionName: String
-    $id: ID!
-    $expectedVersion: Int!
-    $patch: JSON!
-  ) {
-    updateRecord(
-      node: $node
-      collectionName: $collectionName
-      id: $id
-      expectedVersion: $expectedVersion
-      patch: $patch
-    ) {
-      record {
-        id
-        collectionId
-        version
-        data
-        createdBy
-        createdAt
-        updatedBy
-        updatedAt
-      }
-      version
-      changedFields
-    }
-  }
-`;
-
-const COLLECTION_META_QUERY = `
-  query CollectionMeta($node: String!, $name: String) {
-    collection(node: $node, name: $name) {
-      id
-      name
-      retentionDays
-    }
-  }
-`;
-
-const UPDATE_COLLECTION_RETENTION_MUTATION = `
-  mutation UpdateCollectionRetention(
-    $node: String!
-    $name: String
-    $retentionDays: Int
-  ) {
-    updateCollectionRetention(
-      node: $node
-      name: $name
-      retentionDays: $retentionDays
-    ) {
-      id
-      name
-      retentionDays
-    }
-  }
-`;
-
-interface GraphQLErrorItem {
-  message: string;
-  extensions?: {
-    code?: string;
-    details?: unknown;
-  };
-}
-
-interface GraphQLPayload<T> {
-  data?: T;
-  errors?: GraphQLErrorItem[];
-}
-
-interface RawProvenance {
-  changedBy?: string | null;
-  changedAt?: string | null;
-  runId?: string | null;
-  appVersionId?: string | null;
-  scriptToolVersion?: string | null;
-  causeEventId?: string | null;
-}
-
-interface RawRecordVersionItem {
-  version: number;
-  provenance?: RawProvenance | null;
-}
-
-interface RawRecordItem {
-  id: string;
-  collectionId?: string;
-  version: number;
-  data: Record<string, unknown>;
-  createdBy: string;
-  createdAt: string;
-  updatedBy: string;
-  updatedAt: string;
-  deletedAt?: string | null;
-}
-
-interface PlacementEnvelope {
-  placementId?: string | null;
-  node: string | null;
-  name?: string;
-  settings: ReportsPlacementSettings;
-}
-
-interface RawSettingsBudget {
-  id: string;
-  scopeKind: string;
-  scopeRef: string;
-  period: string;
-  softLimitNanocredits?: number | null;
-  hardLimitNanocredits?: number | null;
-}
-
-interface RawPeopleMember {
-  subject: string;
-  displayName?: string | null;
-  avatarUrl?: string | null;
-  nodeRoles?: unknown;
-  isTenantAdministrator?: boolean;
-}
-
-interface RawPeopleAgent {
-  node: string;
-  id: string;
-  version: string;
-  name?: unknown;
-  description?: unknown;
-}
-
-interface RawPeopleResponse {
-  members?: RawPeopleMember[];
-  agents?: RawPeopleAgent[];
-}
-
-interface RawDecisionItem {
-  id: string;
-  kind: string;
-  node?: string | null;
-  cardThreadId?: string | null;
-  cardNumber?: number | null;
-  waitingSince: string;
-  waitingSeconds: number;
-  link?: string | null;
-}
-
-interface RawTaskItem {
-  id: string;
-  threadId: string;
-  node: string;
-  threadTitle: string;
-  cardNumber?: number | null;
-  parentId?: string | null;
-  title: string;
-  status: string;
-  kanbanColumn?: string | null;
-  assignedAgent?: string | null;
-  createdBy: string;
-  startedByDuty?: string | null;
-  deadline?: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-interface RawDutyTriggerItem {
-  id?: string | null;
-  kind: string;
-  fromNode?: string | null;
-  node?: string | null;
-  topic?: string | null;
-  collectionName?: string | null;
-  whileBusy?: string | null;
-  schedule?: string | null;
-  timeZone?: string | null;
-  everySeconds?: number | null;
-}
-
-interface RawDutyFiringItem {
-  id: string;
-  triggerId: string;
-  source: string;
-  occurredAt: string;
-  outcome: string;
-  taskId?: string | null;
-  runId?: string | null;
-}
-
-interface RawDutyItem {
-  id: string;
-  node: string;
-  threadId: string;
-  name: string;
-  enabled: boolean;
-  halt?: string | null;
-  requester: string;
-  triggers?: RawDutyTriggerItem[];
-  firings?: RawDutyFiringItem[];
-}
-
-interface RawBudgetStandingItem {
-  id: string;
-  scopeKind: string;
-  scopeRef: string;
-  period: string;
-  softLimitNanocredits?: number | null;
-  hardLimitNanocredits?: number | null;
-  spentNanocredits: number;
-  unpricedCalls?: number;
-  standing: string;
-  windowStart: string;
-  nextReset?: string | null;
-}
-
-interface TypedPageResponse<T> {
-  items?: T[];
-  total?: number;
-  limit?: number;
-  offset?: number;
-}
-
-interface ReportsDataResponse {
-  settings: {
-    viewer: {
-      subject: string;
-      displayName?: string | null;
-      timeZone?: string | null;
-      locale?: string | null;
-    };
-    tenant: {
-      name: string;
-      label?: string | null;
-      defaultTimeZone?: string | null;
-    };
-    nodes: Array<{
-      name: string;
-      label?: string | null;
-      isDefault?: boolean;
-      defaultTimeZone?: string | null;
-    }>;
-    budgets?: RawSettingsBudget[];
-  };
-  people?: RawPeopleResponse;
-  decisions?: TypedPageResponse<RawDecisionItem>;
-  tasks?: TypedPageResponse<RawTaskItem>;
-  duties?: TypedPageResponse<RawDutyItem>;
-  spend?: TypedPageResponse<RawBudgetStandingItem>;
-}
-
-interface DriftedRetentionNode {
-  node: string;
-  currentDays: number | null;
-  desiredDays: number;
-}
-
-interface CollectionMeta {
-  id: string;
-  name: string;
-  retentionDays: number | null;
-}
-
-interface LoadedState {
-  placement: PlacementEnvelope;
-  viewer: ViewerContext;
-  people: PersonInfo[];
-  kgis: RecordEntry<KgiData>[];
-  kpis: RecordEntry<KpiData>[];
-  measurements: RecordEntry<MeasurementData>[];
-  certifications: RecordEntry<CertificationData>[];
-  follows: RecordEntry<FollowData>[];
-  decisions: DecisionItem[];
-  tasks: TaskItem[];
-  duties: DutyItem[];
-  spend: SpendSummary;
-  previousSnapshot: CompactReportSnapshot | null;
-  driftedRetentionNodes: DriftedRetentionNode[];
-  report: FullReport;
-}
-
-class AppApiError extends Error {
-  readonly code: string;
-  readonly status: number;
-
-  constructor(message: string, code: string, status: number) {
-    super(message);
-    this.code = code;
-    this.status = status;
-  }
-}
+const ADMISSION_ATTEMPTS = 3;
+const DELETE_BATCH = 200;
+const MAX_NAME_CHARS = 80;
 
 export interface HandlerOptions {
   apiUrl?: string;
@@ -589,2369 +85,1308 @@ export interface HandlerOptions {
 
 function resolveDefaultApiUrl(): string {
   try {
-    const env = Deno.env.get("AIDASH_API_URL");
-    if (env && env.trim().length > 0) {
-      return env.endsWith("/") ? env : `${env}/`;
-    }
+    const env = Deno.env.get("AIDASH_API_URL")?.trim();
+    if (env) return env;
   } catch {
     // Hardened App Pod launches Deno without --allow-env; fall back to fixed host.
   }
   return DEFAULT_API_URL;
 }
 
-function normalizeBaseUrl(raw: string): string {
-  return raw.endsWith("/") ? raw : `${raw}/`;
-}
-
-export function escapeHtml(value: unknown): string {
-  const str = value === null || value === undefined ? "" : String(value);
-  return str
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
-function sanitizeMessage(message: string, viewerToken: string): string {
-  if (!viewerToken) return message;
-  return message.replaceAll(viewerToken, "[redacted]");
-}
-
-function htmlResponse(
-  body: string,
-  status = 200,
-  extraHeaders?: Record<string, string>,
-): Response {
-  const headers = new Headers({
-    "content-type": "text/html; charset=utf-8",
-    "cache-control": "private, no-store",
-    "x-content-type-options": "nosniff",
+function htmlResponse(body: string, status = 200): Response {
+  return new Response(body, {
+    status,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff",
+    },
   });
-  if (extraHeaders) {
-    for (const [k, v] of Object.entries(extraHeaders)) {
-      headers.set(k, v);
+}
+
+const invalid = (message: string) => new AppApiError(message, "INVALID", 422);
+const forbidden = (message: string) =>
+  new AppApiError(message, "FORBIDDEN", 403);
+const notFound = (message: string) =>
+  new AppApiError(message, "NOT_FOUND", 404);
+const conflict = (message: string) =>
+  new AppApiError(message, "VERSION_CONFLICT", 409);
+
+interface Placement {
+  placementId: string | null;
+  node: string | null;
+  settings: ReportsPlacementSettings;
+}
+
+async function readPlacement(client: AppApiClient): Promise<Placement> {
+  const { placementSettings: raw } = await client.graphql<{
+    placementSettings: {
+      placementId: string | null;
+      node: string | null;
+      settings: unknown;
+    } | null;
+  }>(
+    `query Reports_placement { placementSettings { placementId node settings } }`,
+  );
+  if (!raw) {
+    throw new AppApiError(
+      "Placement settings missing from App API.",
+      "INVALID",
+      502,
+    );
+  }
+  let settings = raw.settings;
+  if (typeof settings === "string") {
+    try {
+      settings = JSON.parse(settings);
+    } catch {
+      settings = null;
     }
   }
-  return new Response(body, { status, headers });
+  return {
+    placementId: raw.placementId,
+    node: raw.node?.trim() || null,
+    settings: normalizeSettings(
+      typeof settings === "object" && settings !== null
+        ? (settings as Partial<ReportsPlacementSettings>)
+        : null,
+    ),
+  };
 }
 
-function statusForErrorCode(code: string): number {
-  switch (code) {
-    case "UNAUTHORIZED":
-      return 401;
-    case "FORBIDDEN":
-      return 403;
-    case "NOT_FOUND":
-      return 404;
-    case "VERSION_CONFLICT":
-      return 409;
-    case "INVALID":
-    case "LIMIT_EXCEEDED":
-      return 422;
-    default:
-      return 502;
+function text(form: FormData, name: string): string {
+  const value = form.get(name);
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function texts(form: FormData, name: string): string[] {
+  return [
+    ...new Set(
+      form
+        .getAll(name)
+        .filter((v): v is string => typeof v === "string" && v.trim() !== "")
+        .map((v) => v.trim()),
+    ),
+  ];
+}
+
+function requiredText(form: FormData, name: string, label: string): string {
+  const value = text(form, name);
+  if (!value) throw invalid(`${label} is required.`);
+  return value;
+}
+
+function requiredNumber(form: FormData, name: string, label: string): number {
+  const value = Number(requiredText(form, name, label));
+  if (!Number.isFinite(value)) {
+    throw invalid(`${label} must be a valid number.`);
   }
+  return value;
 }
 
-export function formatInTimeZone(
-  iso: string | null | undefined,
-  timeZone: string,
-  locale = "en",
-): string {
-  if (!iso) return "—";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
+/** A field that must hold one of `allowed`; empty means `fallback`. */
+function choice<T extends string>(
+  form: FormData,
+  name: string,
+  label: string,
+  allowed: readonly T[],
+  fallback: T,
+): T {
+  const value = text(form, name) || fallback;
+  if (!allowed.includes(value as T)) throw invalid(`${label} is not known.`);
+  return value as T;
+}
+
+function paceThreshold(form: FormData, fallback: number): number {
+  if (!text(form, "pace_threshold")) return fallback;
+  const value = requiredNumber(form, "pace_threshold", "Pace threshold");
+  if (value <= 0 || value > 1) {
+    throw invalid("Pace threshold must be above 0 and at most 1.");
+  }
+  return value;
+}
+
+function timeZone(form: FormData, fallback: string): string {
+  const value = text(form, "time_zone") || fallback;
   try {
-    return new Intl.DateTimeFormat(locale || "en", {
-      dateStyle: "medium",
-      timeStyle: "short",
-      timeZone: timeZone || "UTC",
-    }).format(date);
+    new Intl.DateTimeFormat("en", { timeZone: value });
+    return value;
   } catch {
-    return new Intl.DateTimeFormat("en", {
-      dateStyle: "medium",
-      timeStyle: "short",
-      timeZone: "UTC",
-    }).format(date);
+    throw invalid(`"${value}" is not a time zone.`);
   }
 }
 
-function effectiveTimeZone(viewer: ViewerContext): string {
-  return (
-    viewer.timeZone?.trim() || viewer.tenantDefaultTimeZone?.trim() || "UTC"
+function deadline(form: FormData): string | null {
+  const value = text(form, "deadline");
+  if (!value) return null;
+  const at = Date.parse(value);
+  if (Number.isNaN(at)) throw invalid("Deadline must be an ISO-8601 time.");
+  return new Date(at).toISOString();
+}
+
+function successor(form: FormData, state: LoadedReport): string | null {
+  const id = text(form, "successor_id");
+  if (!id) return null;
+  if (!state.people.some((p) => p.id === id && p.kind === "member")) {
+    throw invalid(`Successor "${id}" is not a member in your view.`);
+  }
+  return id;
+}
+
+/** The version the person saw. Acting on another one would act unseen (d9). */
+function requireShownVersion(form: FormData, record: { version: number }) {
+  if (Number(text(form, "expected_version")) !== record.version) {
+    throw conflict(
+      `This changed since you opened it (now v${record.version}). Look at it again.`,
+    );
+  }
+}
+
+async function readForm(request: Request): Promise<FormData> {
+  if (!request.headers.get("content-type")) return new FormData();
+  try {
+    return await request.formData();
+  } catch {
+    throw invalid("The form could not be read.");
+  }
+}
+
+function requireReadableNode(viewer: ViewerContext, node: string) {
+  if (!viewer.readableNodes.includes(node)) {
+    throw forbidden("Node is outside your readable view.");
+  }
+}
+
+function administers(viewer: ViewerContext, node: string): boolean {
+  return viewer.isTenantAdmin || viewer.administeredNodes.includes(node);
+}
+
+function requireCollection(
+  state: LoadedReport,
+  node: string,
+  kind: CollectionKind,
+): CollectionStatus & { id: string } {
+  const collection = managedCollection(state.collections, node, kind);
+  if (!collection) {
+    throw invalid(
+      `Reports is not set up in ${node}: it has no ${kind} Collection of its own there. An administrator of the Node can set it up.`,
+    );
+  }
+  return collection;
+}
+
+async function insertRecord(
+  client: AppApiClient,
+  collection: { node: string; id: string },
+  data: unknown,
+): Promise<string> {
+  const { insertRecord: outcome } = await client.graphql<{
+    insertRecord: { record: { id: string } };
+  }>(
+    `mutation Reports_insert($node: String!, $collection: ID, $data: JSON!) {
+      insertRecord(node: $node, collectionId: $collection, data: $data) { record { id } }
+    }`,
+    { node: collection.node, collection: collection.id, data },
+  );
+  return outcome.record.id;
+}
+
+async function updateRecord(
+  client: AppApiClient,
+  collection: { node: string; id: string },
+  record: { id: string; version: number },
+  patch: unknown,
+): Promise<void> {
+  await client.graphql(
+    `mutation Reports_update($node: String!, $collection: ID, $id: ID!, $expected: Int!, $patch: JSON!) {
+      updateRecord(node: $node, collectionId: $collection, id: $id, expectedVersion: $expected, patch: $patch) { version }
+    }`,
+    {
+      node: collection.node,
+      collection: collection.id,
+      id: record.id,
+      expected: record.version,
+      patch,
+    },
   );
 }
 
-function formatNumber(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) {
-    return "—";
-  }
-  return String(value);
+async function batchWrite(
+  client: AppApiClient,
+  collection: { node: string; id: string },
+  operations: unknown[],
+): Promise<void> {
+  await client.graphql(
+    `mutation Reports_batch($node: String!, $collection: ID, $operations: JSON!) {
+      batchWriteRecords(node: $node, collectionId: $collection, operations: $operations) { changeKind }
+    }`,
+    { node: collection.node, collection: collection.id, operations },
+  );
 }
 
-function formatDelta(delta: number | null | undefined): string {
-  if (delta === null || delta === undefined || !Number.isFinite(delta)) {
-    return "—";
-  }
-  if (delta > 0) return `+${delta}`;
-  return String(delta);
+interface MeasurementChoice {
+  measurementMethod: MeasurementMethod;
+  scriptToolVersion: string | null;
+  marketplaceVersion: string | null;
 }
 
-function formatDuration(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return "0m";
-  if (seconds < 60) return `${Math.floor(seconds)}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 48) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
-}
-
-function progressPercent(value: number | null, target: number | null): number {
-  if (value === null || target === null || target <= 0) return 0;
-  return Math.min(100, Math.max(0, Math.round((value / target) * 100)));
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-const NANOCREDITS_PER_CREDIT = 1e9;
-
-function parseNodeRoles(raw: unknown): Record<string, string> {
-  let value = raw;
-  if (typeof value === "string") {
-    try {
-      value = JSON.parse(value);
-    } catch {
-      return {};
-    }
-  }
-  if (!isPlainObject(value)) return {};
-  const roles: Record<string, string> = {};
-  for (const [node, role] of Object.entries(value)) {
-    if (typeof role === "string" && role.trim()) {
-      roles[node] = role.trim();
-    }
-  }
-  return roles;
-}
-
-function extractLocalizedText(
-  value: unknown,
-  locale: string,
-  fallback: string,
-): string {
-  if (typeof value === "string" && value.trim()) {
-    return value.trim();
-  }
-  if (isPlainObject(value)) {
-    const baseLocale = locale.split("-")[0];
-    const candidates = [locale, baseLocale, "en"];
-    for (const key of candidates) {
-      if (!key) continue;
-      const entry = value[key];
-      if (typeof entry === "string" && entry.trim()) {
-        return entry.trim();
-      }
-    }
-    for (const entry of Object.values(value)) {
-      if (typeof entry === "string" && entry.trim()) {
-        return entry.trim();
-      }
-    }
-  }
-  return fallback;
-}
-
-function nanocreditsToCredits(raw: number | null | undefined): number {
-  if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
-  return raw / NANOCREDITS_PER_CREDIT;
-}
-
-function optionalNanocreditsToCredits(
-  raw: number | null | undefined,
-): number | null {
-  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
-  return raw / NANOCREDITS_PER_CREDIT;
-}
-
-function mapStanding(raw: string): "under" | "soft" | "hard" {
-  if (raw === "hard") return "hard";
-  if (raw === "soft") return "soft";
-  return "under";
-}
-
-function mapDutyHalt(
-  halt: string | null | undefined,
-): DutyItem["stoppedReason"] {
-  if (halt === "requester_left") return "requester_left";
-  if (halt === "hard_limit") return "hard_limit";
-  if (halt === "failures") return "repeated_trigger_failure";
-  return null;
-}
-
-function adaptPeople(
-  raw: RawPeopleResponse | undefined,
-  locale: string,
-): PersonInfo[] {
-  const people: PersonInfo[] = [];
-  const seen = new Set<string>();
-  for (const member of raw?.members ?? []) {
-    if (!member.subject || seen.has(member.subject)) continue;
-    seen.add(member.subject);
-    people.push({
-      id: member.subject,
-      displayName: member.displayName?.trim() || member.subject,
-      kind: "member",
-      isTenantAdmin: Boolean(member.isTenantAdministrator),
-      nodeRoles: parseNodeRoles(member.nodeRoles),
-      left: false,
-    });
-  }
-  for (const agent of raw?.agents ?? []) {
-    if (!agent.id || seen.has(agent.id)) continue;
-    seen.add(agent.id);
-    people.push({
-      id: agent.id,
-      displayName: extractLocalizedText(agent.name, locale, agent.id),
-      kind: "agent",
-      isTenantAdmin: false,
-      nodeRoles: {},
-    });
-  }
-  return people;
-}
-
-function adaptDecisions(
-  items: RawDecisionItem[],
-  defaultNode: string,
-): DecisionItem[] {
-  return items.map((item) => ({
-    id: item.id,
-    kind: item.kind,
-    title:
-      typeof item.cardNumber === "number"
-        ? `${item.kind} #${item.cardNumber}`
-        : undefined,
-    cardId: item.cardThreadId ?? null,
-    node: item.node?.trim() || defaultNode,
-    waitedSeconds: Number.isFinite(item.waitingSeconds)
-      ? item.waitingSeconds
-      : 0,
-    link: item.link ?? null,
-  }));
-}
-
-function adaptTasks(items: RawTaskItem[]): TaskItem[] {
-  return items.map((item) => {
-    const column = item.kanbanColumn ?? "";
-    return {
-      id: item.id,
-      title: item.title,
-      node: item.node,
-      cardId: item.threadId,
-      dutyId: item.startedByDuty ?? null,
-      status: item.status,
-      column,
-      goalJudgment: null,
-      assignedAgent: item.assignedAgent ?? null,
-      deadline: item.deadline ?? null,
-      completedAt:
-        item.status.toUpperCase() === "COMPLETED" ? item.updatedAt : null,
-      stuck: column.toLowerCase() === "stuck",
-      stuckReason: null,
-    };
-  });
-}
-
-function adaptDuties(
-  items: RawDutyItem[],
-  rawTasks: RawTaskItem[],
-  spendItems: RawBudgetStandingItem[],
-): DutyItem[] {
-  const finishedByDuty = new Map<string, number>();
-  for (const task of rawTasks) {
-    if (task.startedByDuty && task.status.toUpperCase() === "COMPLETED") {
-      finishedByDuty.set(
-        task.startedByDuty,
-        (finishedByDuty.get(task.startedByDuty) ?? 0) + 1,
-      );
-    }
-  }
-  const spendByDuty = new Map<string, number>();
-  for (const budget of spendItems) {
-    if (budget.scopeKind !== "duty") continue;
-    const credits = nanocreditsToCredits(budget.spentNanocredits);
-    const prev = spendByDuty.get(budget.scopeRef);
-    spendByDuty.set(
-      budget.scopeRef,
-      prev === undefined ? credits : Math.max(prev, credits),
-    );
-  }
-  return items.map((item) => ({
-    id: item.id,
-    name: item.name,
-    node: item.node,
-    requesterId: item.requester,
-    enabled: Boolean(item.enabled),
-    stoppedReason: mapDutyHalt(item.halt),
-    finishedTasksCount: finishedByDuty.get(item.id) ?? 0,
-    spend: spendByDuty.get(item.id),
-  }));
-}
-
-function computePeriodTotal(items: RawBudgetStandingItem[]): number {
-  for (const tier of ["tenant", "node", "duty", "person"] as const) {
-    const maxByRef = new Map<string, number>();
-    for (const item of items) {
-      if (item.scopeKind !== tier) continue;
-      const credits = nanocreditsToCredits(item.spentNanocredits);
-      const prev = maxByRef.get(item.scopeRef);
-      maxByRef.set(
-        item.scopeRef,
-        prev === undefined ? credits : Math.max(prev, credits),
-      );
-    }
-    if (maxByRef.size > 0) {
-      let total = 0;
-      for (const v of maxByRef.values()) total += v;
-      return total;
-    }
-  }
-  return 0;
-}
-
-function adaptSpend(
-  items: RawBudgetStandingItem[],
-  tenantLabel: string,
-  duties: DutyItem[],
-  people: PersonInfo[],
-): SpendSummary {
-  const dutyById = new Map(duties.map((d) => [d.id, d]));
-  const personById = new Map(people.map((p) => [p.id, p]));
-  return {
-    periodTotal: computePeriodTotal(items),
-    currency: "USD",
-    budgets: items.map((item) => {
-      const scope =
-        item.scopeKind === "tenant"
-          ? "tenant"
-          : item.scopeKind === "node"
-            ? "node"
-            : item.scopeKind === "duty"
-              ? "duty"
-              : "self";
-      const softLimit = optionalNanocreditsToCredits(item.softLimitNanocredits);
-      const hardLimit = optionalNanocreditsToCredits(item.hardLimitNanocredits);
-      const label =
-        scope === "tenant"
-          ? tenantLabel || item.scopeRef
-          : scope === "duty"
-            ? (dutyById.get(item.scopeRef)?.name ?? item.scopeRef)
-            : scope === "self"
-              ? (personById.get(item.scopeRef)?.displayName ?? item.scopeRef)
-              : item.scopeRef;
-      const node =
-        scope === "node"
-          ? item.scopeRef
-          : scope === "duty"
-            ? (dutyById.get(item.scopeRef)?.node ?? null)
-            : null;
-      return {
-        scope,
-        label,
-        node,
-        dutyId: scope === "duty" ? item.scopeRef : null,
-        spent: nanocreditsToCredits(item.spentNanocredits),
-        limit: hardLimit ?? softLimit,
-        softLimit,
-        hardLimit,
-        standing: mapStanding(item.standing),
-      };
-    }),
-  };
-}
-
-function toRecordEntry<T>(
+/** Checks that `pin` names an exact Script tool version this Node can see. */
+async function requireScriptTool(
+  client: AppApiClient,
   node: string,
-  raw: RawRecordItem,
-  latestProvenance?: RawProvenance | null,
-  provenanceQueried = false,
-): RecordEntry<T> {
-  const dataObj = isPlainObject(raw.data) ? raw.data : {};
-  const hasServerProvenance =
-    latestProvenance !== undefined && latestProvenance !== null;
-  const serverChangedBy =
-    typeof latestProvenance?.changedBy === "string" &&
-    latestProvenance.changedBy.trim()
-      ? latestProvenance.changedBy.trim()
-      : null;
-  const serverRunId =
-    typeof latestProvenance?.runId === "string" && latestProvenance.runId.trim()
-      ? latestProvenance.runId.trim()
-      : null;
-  const serverScriptVersion =
-    typeof latestProvenance?.scriptToolVersion === "string" &&
-    latestProvenance.scriptToolVersion.trim()
-      ? latestProvenance.scriptToolVersion.trim()
-      : null;
-
-  const dataClaimsModel =
-    dataObj.source_kind === "model" || dataObj.sourceKind === "model";
-
-  // Never trust data.source_kind / data.script_tool_version to upgrade provenance.
-  let writerKind: "script_tool" | "model" | "unknown" | undefined;
-  if (hasServerProvenance) {
-    if (serverRunId && !serverScriptVersion) {
-      writerKind = "model";
-    } else if (dataClaimsModel) {
-      writerKind = "model";
-    } else if (serverScriptVersion) {
-      writerKind = "script_tool";
-    } else {
-      writerKind = undefined;
+  pin: string,
+): Promise<{ bundledApp: string | null }> {
+  const at = pin.lastIndexOf("@");
+  if (at <= 0 || at === pin.length - 1) {
+    throw invalid(`"${pin}" must name a Script tool as id@version.`);
+  }
+  try {
+    const { scriptTool } = await client.graphql<{
+      scriptTool: { bundledApp: string | null };
+    }>(
+      `query Reports_scriptTool($node: String!, $id: String!, $version: String!) {
+        scriptTool(node: $node, id: $id, version: $version) { bundledApp }
+      }`,
+      { node, id: pin.slice(0, at), version: pin.slice(at + 1) },
+    );
+    return scriptTool;
+  } catch (err) {
+    if (err instanceof AppApiError && err.code === "NOT_FOUND") {
+      throw invalid(`Script tool "${pin}" was not found in ${node}.`);
     }
-  } else if (provenanceQueried) {
-    // Fail closed when recordVersions lacks provenance (#1868 d8, d9, d10).
-    writerKind = dataClaimsModel ? "model" : "unknown";
-  } else {
-    writerKind = dataClaimsModel ? "model" : undefined;
+    throw err;
   }
-
-  return {
-    id: raw.id,
-    node,
-    version: raw.version,
-    data: dataObj as unknown as T,
-    createdBy: raw.createdBy,
-    createdAt: raw.createdAt,
-    updatedBy: raw.updatedBy,
-    updatedAt: raw.updatedAt,
-    provenance: {
-      writerKind,
-      writerId: hasServerProvenance
-        ? (serverChangedBy ?? raw.createdBy)
-        : raw.createdBy,
-      runId: hasServerProvenance ? serverRunId : null,
-      scriptToolVersion: hasServerProvenance ? serverScriptVersion : null,
-    },
-  };
 }
 
-function renderAlertBanner(
-  message: string,
-  tone: "error" | "warning" | "success" = "error",
-): string {
-  const toneClass =
-    tone === "success"
-      ? " rp-alert-success"
-      : tone === "warning"
-        ? " rp-alert-warning"
-        : "";
-  return `<div class="rp-alert${toneClass}" role="alert"><span>${escapeHtml(message)}</span></div>`;
-}
-
-function renderPaceBadge(kgi: EvaluatedKgi): string {
-  if (kgi.pace.status === "behind_pace") {
-    const pct =
-      kgi.pace.deltaRatio !== null
-        ? ` ${Math.round(kgi.pace.deltaRatio * 100)}%`
-        : "";
-    return `<span class="rp-badge rp-badge-warning">behind pace${escapeHtml(pct)}</span>`;
+/** How an indicator is measured, with the exact version that measures it. */
+async function measurementChoice(
+  client: AppApiClient,
+  form: FormData,
+  kind: "kgi" | "kpi",
+  node: string,
+  current: Partial<MeasurementChoice> | null,
+): Promise<MeasurementChoice> {
+  const measurementMethod = choice(
+    form,
+    "measurement_method",
+    "Measurement method",
+    MEASUREMENT_METHODS,
+    current?.measurementMethod ?? "certified_script",
+  );
+  if (kind === "kgi" && measurementMethod === "self_reported") {
+    throw invalid("A number a model wrote never counts for a KGI.");
   }
-  if (kgi.pace.status === "over_pace") {
-    const pct =
-      kgi.pace.deltaRatio !== null
-        ? ` ${Math.round(kgi.pace.deltaRatio * 100)}%`
-        : "";
-    return `<span class="rp-badge rp-badge-warning">over pace${escapeHtml(pct)}</span>`;
-  }
-  if (kgi.pace.status === "on_track") {
-    return `<span class="rp-badge rp-badge-success">on track</span>`;
-  }
-  return `<span class="rp-badge">${escapeHtml(kgi.pace.reason || "pace n/a")}</span>`;
-}
-
-function renderKgiCard(kgi: EvaluatedKgi, viewer: ViewerContext): string {
-  const tz = kgi.timeZone || effectiveTimeZone(viewer);
-  const pct = progressPercent(kgi.currentValue, kgi.target);
-  const fillClass =
-    kgi.pace.status === "behind_pace" || kgi.pace.status === "over_pace"
-      ? " is-behind"
-      : kgi.lifecycle === "ended"
-        ? " is-danger"
-        : "";
-  const badges: string[] = [
-    `<span class="rp-badge rp-badge-brand">${escapeHtml(kgi.scope === "tenant" ? "Tenant KGI" : `Node: ${kgi.node}`)}</span>`,
-    renderPaceBadge(kgi),
-  ];
-  if (kgi.lifecycle === "ended") {
-    badges.push(`<span class="rp-badge rp-badge-danger">ended</span>`);
-  } else if (kgi.lifecycle === "awaiting_takeover") {
-    badges.push(
-      `<span class="rp-badge rp-badge-warning">awaiting takeover</span>`,
-    );
-  } else if (kgi.lifecycle === "taken_over") {
-    badges.push(
-      `<span class="rp-badge">taken over by ${escapeHtml(kgi.effectiveOwnerId)}</span>`,
-    );
-  }
-  if (kgi.certification.state === "certified") {
-    badges.push(
-      `<span class="rp-badge rp-badge-success">${escapeHtml(kgi.certification.label)}</span>`,
-    );
-    if (kgi.certification.certifierLeft) {
-      badges.push(`<span class="rp-badge">certifier left (kept)</span>`);
+  let scriptToolVersion: string | null = null;
+  let marketplaceVersion: string | null = null;
+  if (measurementMethod === "aidash_records") {
+    scriptToolVersion = BUNDLED_MEASUREMENT_TOOL;
+  } else if (measurementMethod === "certified_script") {
+    scriptToolVersion =
+      text(form, "script_tool_version") ||
+      current?.scriptToolVersion ||
+      BUNDLED_MEASUREMENT_TOOL;
+  } else if (measurementMethod === "marketplace_measurement") {
+    marketplaceVersion =
+      text(form, "marketplace_version") || current?.marketplaceVersion || null;
+    if (!marketplaceVersion) {
+      throw invalid("Name the Marketplace measurement as id@version.");
     }
-  } else if (kgi.certification.state === "invalidated") {
-    badges.push(
-      `<span class="rp-badge rp-badge-warning">${escapeHtml(kgi.certification.label)}</span>`,
-    );
-  } else {
-    badges.push(
-      `<span class="rp-badge">${escapeHtml(kgi.certification.label)}</span>`,
-    );
   }
-  if (kgi.excludedModelCount > 0) {
-    badges.push(
-      `<span class="rp-badge">${escapeHtml(`${kgi.excludedModelCount} model value${kgi.excludedModelCount === 1 ? "" : "s"} excluded`)}</span>`,
-    );
+  if (
+    scriptToolVersion &&
+    scriptToolVersion !== (current?.scriptToolVersion ?? null)
+  ) {
+    await requireScriptTool(client, node, scriptToolVersion);
   }
-
-  const certReason = kgi.certification.reason
-    ? `<p class="rp-note">${escapeHtml(kgi.certification.reason)}</p>`
-    : "";
-  const failedNote = kgi.latestFailedAt
-    ? `<p class="rp-note">Measurement failed at ${escapeHtml(formatInTimeZone(kgi.latestFailedAt, tz, viewer.locale))}: ${escapeHtml(kgi.latestFailedError || "failed")}. Last good: ${escapeHtml(formatNumber(kgi.lastGoodValue))} (${escapeHtml(formatInTimeZone(kgi.lastGoodAt, tz, viewer.locale))}).</p>`
-    : "";
-
-  const canTakeover =
-    kgi.lifecycle === "awaiting_takeover" &&
-    canViewerDecideKgiTakeover(kgi, viewer);
-  const canCertify =
-    kgi.scope === "tenant"
-      ? viewer.isTenantAdmin
-      : viewer.isTenantAdmin || viewer.administeredNodes.includes(kgi.node);
-
-  const actions: string[] = [];
-  if (kgi.lifecycle !== "ended") {
-    actions.push(
-      `<button type="button" class="rp-btn rp-btn-sm" hx-get="/forms/kgi/${encodeURIComponent(kgi.id)}" hx-target="#drawer-slot">Edit</button>`,
-      `<button type="button" class="rp-btn rp-btn-sm" data-open-target="duty_template" data-open-id="reports.measurement" data-open-node="${escapeHtml(kgi.node)}" data-open-indicator="${escapeHtml(kgi.id)}">Measurement Duty</button>`,
-      ...(canCertify
-        ? [
-            `<button type="button" class="rp-btn rp-btn-sm rp-btn-primary" hx-post="/kgis/${encodeURIComponent(kgi.id)}/certify" hx-target="#app-content" hx-swap="innerHTML">Certify v${escapeHtml(kgi.version)}</button>`,
-          ]
-        : []),
-      `<button type="button" class="rp-btn rp-btn-sm" hx-post="/kgis/${encodeURIComponent(kgi.id)}/end" hx-target="#app-content" hx-swap="innerHTML">End KGI</button>`,
-    );
-    if (canTakeover) {
-      actions.push(
-        `<button type="button" class="rp-btn rp-btn-sm rp-btn-primary" hx-post="/kgis/${encodeURIComponent(kgi.id)}/takeover" hx-target="#app-content" hx-swap="innerHTML">Take over</button>`,
+  if (
+    marketplaceVersion &&
+    marketplaceVersion !== (current?.marketplaceVersion ?? null)
+  ) {
+    const tool = await requireScriptTool(client, node, marketplaceVersion);
+    if (tool.bundledApp !== null) {
+      throw invalid(
+        `"${marketplaceVersion}" comes with an app; it is not a Marketplace measurement.`,
       );
     }
-  } else {
-    actions.push(
-      `<span class="rp-note">Ended KGIs are never deleted or reopened.</span>`,
-    );
   }
-
-  return `<article id="kgi-${escapeHtml(kgi.id)}" class="rp-card">
-    <div class="rp-card-header">
-      <h3 class="rp-card-title">${escapeHtml(kgi.name)}</h3>
-      <div class="rp-card-meta">${badges.join("")}</div>
-    </div>
-    <div class="rp-metric-row tabular">
-      <span class="rp-metric-value">${escapeHtml(formatNumber(kgi.currentValue))} <small>${escapeHtml(kgi.unit)}</small></span>
-      <span class="rp-metric-target">target ${escapeHtml(formatNumber(kgi.target))} · Δ ${escapeHtml(formatDelta(kgi.delta))}</span>
-    </div>
-    <div class="rp-progress-track"><div class="rp-progress-fill${fillClass}" style="width:${pct}%"></div></div>
-    <div class="rp-card-meta">
-      <span>${escapeHtml(kgi.aggregation)} / ${escapeHtml(kgi.period)}${kgi.deadline ? ` (due ${escapeHtml(formatInTimeZone(kgi.deadline, tz, viewer.locale))})` : ""}</span>
-      <span>TZ: ${escapeHtml(tz)}</span>
-      <span>v${escapeHtml(kgi.version)}</span>
-    </div>
-    ${certReason}
-    ${failedNote}
-    <div class="rp-card-actions">${actions.join("")}</div>
-  </article>`;
-}
-
-function renderKpiCard(kpi: EvaluatedKpi, viewer: ViewerContext): string {
-  const tz = kpi.timeZone || effectiveTimeZone(viewer);
-  const badges: string[] = [];
-  if (kpi.certification.state === "certified") {
-    badges.push(
-      `<span class="rp-badge rp-badge-success">${escapeHtml(kpi.certification.label)}</span>`,
-    );
-    if (kpi.certification.certifierLeft) {
-      badges.push(`<span class="rp-badge">certifier left (kept)</span>`);
-    }
-  } else if (kpi.certification.state === "invalidated") {
-    badges.push(
-      `<span class="rp-badge rp-badge-warning">${escapeHtml(kpi.certification.label)}</span>`,
-    );
-  } else {
-    badges.push(
-      `<span class="rp-badge">${escapeHtml(kpi.certification.label)}</span>`,
-    );
-  }
-
-  if (kpi.selfReported) {
-    badges.push(`<span class="rp-badge rp-badge-warning">self-reported</span>`);
-  }
-  if (kpi.kgiEnded) {
-    badges.push(`<span class="rp-badge rp-badge-danger">KGI ended</span>`);
-  }
-
-  const certReason = kpi.certification.reason
-    ? `<p class="rp-note">${escapeHtml(kpi.certification.reason)}</p>`
-    : "";
-  const failedNote = kpi.latestFailedAt
-    ? `<p class="rp-note">Measurement failed at ${escapeHtml(formatInTimeZone(kpi.latestFailedAt, tz, viewer.locale))}: ${escapeHtml(kpi.latestFailedError || "failed")}. Last good: ${escapeHtml(formatNumber(kpi.lastGoodValue))} (${escapeHtml(formatInTimeZone(kpi.lastGoodAt, tz, viewer.locale))}).</p>`
-    : "";
-
-  const canCertify =
-    viewer.isTenantAdmin || viewer.administeredNodes.includes(kpi.node);
-
-  return `<article id="kpi-${escapeHtml(kpi.id)}" class="rp-card">
-    <div class="rp-card-header">
-      <h3 class="rp-card-title">${escapeHtml(kpi.name)}</h3>
-      <div class="rp-card-meta">${badges.join("")}</div>
-    </div>
-    <div class="rp-metric-row tabular">
-      <span class="rp-metric-value">${escapeHtml(formatNumber(kpi.currentValue))} <small>${escapeHtml(kpi.unit)}</small></span>
-      <span class="rp-metric-target">target ${escapeHtml(formatNumber(kpi.target))} · Δ ${escapeHtml(formatDelta(kpi.delta))}</span>
-    </div>
-    <div class="rp-card-meta">
-      <span>KGI: ${escapeHtml(kpi.kgiName || kpi.kgiId)}</span>
-      <span>Duty: ${escapeHtml(kpi.dutyName || kpi.dutyId)}</span>
-      <span>v${escapeHtml(kpi.version)}</span>
-    </div>
-    ${certReason}
-    ${failedNote}
-    <div class="rp-card-actions">
-      <button type="button" class="rp-btn rp-btn-sm" hx-get="/forms/kpi/${encodeURIComponent(kpi.id)}" hx-target="#drawer-slot">Edit</button>
-      ${canCertify ? `<button type="button" class="rp-btn rp-btn-sm rp-btn-primary" hx-post="/kpis/${encodeURIComponent(kpi.id)}/certify" hx-target="#app-content" hx-swap="innerHTML">Certify v${escapeHtml(kpi.version)}</button>` : ""}
-    </div>
-  </article>`;
+  return { measurementMethod, scriptToolVersion, marketplaceVersion };
 }
 
 /**
- * Pure HTML renderer for the exact 9 Report sections in #1868 decision 2 order.
+ * Carry-over keeps a Certification across one Marketplace version change, on an
+ * administrator's word. It is written with every version change, so an earlier
+ * yes never covers a later version.
  */
-export function renderReportHtml(report: FullReport, bannerHtml = ""): string {
-  const viewer = report.viewer;
-  const tz = effectiveTimeZone(viewer);
-  const warningsHtml = report.limitWarnings
-    .map((w) => renderAlertBanner(w.message, "warning"))
-    .join("");
-
-  // 1. Pending decisions (never folds)
-  const pendingHtml =
-    report.pendingDecisions.length === 0
-      ? `<p class="rp-empty">Nothing waiting on your decision right now.</p>`
-      : `<div class="rp-list">${report.pendingDecisions
-          .map((d) => {
-            const openBtn = d.cardId
-              ? `<button type="button" class="rp-btn rp-btn-sm" data-open-target="card" data-open-id="${escapeHtml(d.cardId)}" data-open-node="${escapeHtml(d.node)}">Open Card</button>`
-              : d.kind === "kgi_takeover"
-                ? `<a class="rp-btn rp-btn-sm" href="#kgi-${escapeHtml(d.id.replace("kgi-takeover:", ""))}">View KGI</a>`
-                : "";
-            return `<div class="rp-list-item">
-            <div>
-              <strong>${escapeHtml(d.title || d.kind)}</strong>
-              <div class="rp-card-meta">
-                <span>${escapeHtml(d.kind)}</span>
-                <span>Node: ${escapeHtml(d.node)}</span>
-                <span class="tabular">waiting ${escapeHtml(formatDuration(d.waitedSeconds))}</span>
-              </div>
-            </div>
-            <div>${openBtn}</div>
-          </div>`;
-          })
-          .join("")}</div>`;
-
-  // 2. KGIs (never folds)
-  const proposedHtml =
-    report.proposedKgis.length === 0
-      ? ""
-      : `<div class="rp-proposed-box">
-      <p class="rp-note"><strong>Proposed KGIs</strong> (written by non-administrators; count for nothing in totals or pace checks):</p>
-      <div class="rp-list">${report.proposedKgis
-        .map(
-          (k) =>
-            `<div class="rp-list-item"><span>${escapeHtml(k.name)} (${escapeHtml(k.node)})</span><span class="rp-badge">proposed</span></div>`,
-        )
-        .join("")}</div></div>`;
-
-  const kgisHtml = `${
-    report.kgis.length === 0
-      ? `<p class="rp-empty">No authorized KGIs in view.</p>`
-      : `<div class="rp-grid">${report.kgis.map((k) => renderKgiCard(k, viewer)).join("")}</div>`
-  }${proposedHtml}`;
-
-  // 3. Certified KPIs (foldable, open by default)
-  const certifiedKpisHtml =
-    report.certifiedKpis.length === 0
-      ? `<p class="rp-empty">No certified KPIs in view.</p>`
-      : `<div class="rp-grid">${report.certifiedKpis.map((k) => renderKpiCard(k, viewer)).join("")}</div>`;
-
-  // 4. Stopped or failed work (foldable, open by default)
-  const stoppedHtml =
-    report.stoppedWork.length === 0
-      ? `<p class="rp-empty">No stopped Duties, stuck Tasks, Hard Limits, or failed measurements.</p>`
-      : `<div class="rp-list">${report.stoppedWork
-          .map((s) => {
-            const badgeClass =
-              s.kind === "hard_limit" ? "rp-badge-danger" : "rp-badge-warning";
-            const action = s.cardId
-              ? `<button type="button" class="rp-btn rp-btn-sm" data-open-target="card" data-open-id="${escapeHtml(s.cardId)}" data-open-node="${escapeHtml(s.node)}">Open Card</button>`
-              : "";
-            const lastGood = s.lastGoodAt
-              ? ` · last good ${escapeHtml(formatNumber(s.lastGoodValue))} (${escapeHtml(formatInTimeZone(s.lastGoodAt, tz, viewer.locale))})`
-              : "";
-            return `<div class="rp-list-item">
-            <div>
-              <strong>${escapeHtml(s.title)}</strong>
-              <div class="rp-card-meta">
-                <span class="rp-badge ${badgeClass}">${escapeHtml(s.kind)}</span>
-                <span>${escapeHtml(s.node)}</span>
-                <span>${escapeHtml(s.reason)}${lastGood}</span>
-              </div>
-            </div>
-            <div>${action}</div>
-          </div>`;
-          })
-          .join("")}</div>`;
-
-  // 5. Duty finished Tasks (foldable, open by default)
-  const dutyTasksHtml =
-    report.dutyFinishedTasks.length === 0
-      ? `<p class="rp-empty">No Duties in view.</p>`
-      : `<div class="rp-table-wrap"><table class="rp-table">
-      <thead><tr><th>Duty</th><th>Node</th><th>Finished</th><th>Change</th><th>Tasks</th></tr></thead>
-      <tbody>${report.dutyFinishedTasks
-        .map(
-          (row) => `<tr>
-            <td>${escapeHtml(row.dutyName)}</td>
-            <td>${escapeHtml(row.node)}</td>
-            <td class="tabular">${escapeHtml(row.finishedCount)}</td>
-            <td class="tabular">${escapeHtml(formatDelta(row.delta))}</td>
-            <td><a class="rp-btn rp-btn-sm" href="${escapeHtml(row.tasksPath)}">View list</a></td>
-          </tr>`,
-        )
-        .join("")}</tbody></table></div>`;
-
-  // 6. Goal judgments (foldable, open by default)
-  const goalsHtml =
-    report.goalJudgments.length === 0
-      ? `<p class="rp-empty">No Goal judgments recorded in view.</p>`
-      : `<div class="rp-list">${report.goalJudgments
-          .map((g) => {
-            const badgeClass =
-              g.judgment === "met"
-                ? "rp-badge-success"
-                : g.judgment === "impossible"
-                  ? "rp-badge-danger"
-                  : "rp-badge-warning";
-            const label =
-              g.judgment === "not_yet_met" ? "not yet met" : g.judgment;
-            return `<div class="rp-list-item">
-            <div>
-              <strong>${escapeHtml(g.title)}</strong>
-              <div class="rp-card-meta"><span>${escapeHtml(g.node)}</span></div>
-            </div>
-            <div class="rp-header-actions">
-              <span class="rp-badge ${badgeClass}">${escapeHtml(label)}</span>
-              ${g.cardId ? `<button type="button" class="rp-btn rp-btn-sm" data-open-target="card" data-open-id="${escapeHtml(g.cardId)}" data-open-node="${escapeHtml(g.node)}">Open Card</button>` : ""}
-            </div>
-          </div>`;
-          })
-          .join("")}</div>`;
-
-  // 7. Spend against Budget (foldable, open by default)
-  const budgetsHtml =
-    report.spend.budgets.length === 0
-      ? `<p class="rp-note">No Budget standings in view.</p>`
-      : `<div class="rp-table-wrap"><table class="rp-table">
-      <thead><tr><th>Scope</th><th>Budget</th><th>Spent</th><th>Soft</th><th>Hard</th><th>Status</th></tr></thead>
-      <tbody>${report.spend.budgets
-        .map((b) => {
-          const statusClass =
-            b.status === "hard_limit"
-              ? "rp-badge-danger"
-              : b.status === "soft_limit"
-                ? "rp-badge-warning"
-                : "rp-badge-success";
-          const statusText =
-            b.status === "hard_limit"
-              ? "Hard Limit"
-              : b.status === "soft_limit"
-                ? "Soft Limit"
-                : "ok";
-          return `<tr>
-            <td>${escapeHtml(b.scope)}</td>
-            <td>${escapeHtml(b.label)}</td>
-            <td class="tabular">${escapeHtml(b.spent)} ${escapeHtml(report.spend.currency)}</td>
-            <td class="tabular">${escapeHtml(formatNumber(b.softLimit))}</td>
-            <td class="tabular">${escapeHtml(formatNumber(b.hardLimit))}</td>
-            <td><span class="rp-badge ${statusClass}">${escapeHtml(statusText)}</span></td>
-          </tr>`;
-        })
-        .join("")}</tbody></table></div>`;
-
-  const topDutiesHtml =
-    report.spend.topDuties.length === 0
-      ? `<p class="rp-note">No Duty spend data recorded.</p>`
-      : `<div class="rp-table-wrap"><table class="rp-table">
-      <thead><tr><th>Top 5 Duties</th><th>Node</th><th>Spend</th><th>Change</th></tr></thead>
-      <tbody>${report.spend.topDuties
-        .map(
-          (d) => `<tr>
-            <td>${escapeHtml(d.dutyName)}</td>
-            <td>${escapeHtml(d.node)}</td>
-            <td class="tabular">${escapeHtml(d.spend)} ${escapeHtml(report.spend.currency)}</td>
-            <td class="tabular">${escapeHtml(formatDelta(d.delta))}</td>
-          </tr>`,
-        )
-        .join("")}</tbody></table></div>`;
-
-  const spendHtml = `<div class="rp-metric-row tabular">
-      <span class="rp-metric-value">${escapeHtml(report.spend.periodTotal)} <small>${escapeHtml(report.spend.currency)}</small></span>
-      <span class="rp-metric-target">period total</span>
-    </div>
-    ${budgetsHtml}
-    ${topDutiesHtml}`;
-
-  // 8. Uncertified KPIs (foldable, FOLDED by default!)
-  const uncertifiedKpisHtml =
-    report.uncertifiedKpis.length === 0
-      ? `<p class="rp-empty">No uncertified or lapsed KPIs.</p>`
-      : `<div class="rp-grid">${report.uncertifiedKpis.map((k) => renderKpiCard(k, viewer)).join("")}</div>`;
-
-  // 9. Duties without KGI (foldable, open by default)
-  const unlinkedDutiesHtml =
-    report.dutiesWithoutKgi.length === 0
-      ? `<p class="rp-empty">Every visible Duty serves an active KGI.</p>`
-      : `<div class="rp-list">${report.dutiesWithoutKgi
-          .map((d) => {
-            const reasonLabel =
-              d.reason === "kgi_ended"
-                ? "linked KGI ended — relink needed"
-                : d.reason === "kgi_proposed_or_missing"
-                  ? "linked KGI is proposed or outside view"
-                  : "no KPI declared";
-            return `<div class="rp-list-item">
-            <div>
-              <strong>${escapeHtml(d.dutyName)}</strong>
-              <div class="rp-card-meta"><span>${escapeHtml(d.node)}</span><span>${escapeHtml(reasonLabel)}</span></div>
-            </div>
-            <span class="rp-badge rp-badge-warning">serving no KGI</span>
-          </div>`;
-          })
-          .join("")}</div>`;
-
-  return `<div class="rp-root">
-    <header class="rp-header">
-      <div class="rp-header-meta">
-        <h1 class="rp-title">Reports</h1>
-        <span class="rp-badge rp-badge-brand">${escapeHtml(viewer.tenantName)}</span>
-        <span class="rp-badge">TZ: ${escapeHtml(tz)}</span>
-        <span class="rp-badge">Retention: ${escapeHtml(report.settings.measurement_retention_months)} mo (${escapeHtml(retentionMonthsToDays(report.settings.measurement_retention_months))} d)</span>
-        <span class="rp-subtitle">Generated ${escapeHtml(formatInTimeZone(report.generatedAt, tz, viewer.locale))} · no model</span>
-      </div>
-      <div class="rp-header-actions">
-        <button type="button" class="rp-btn rp-btn-sm" hx-get="/forms/kgi" hx-target="#drawer-slot">New KGI</button>
-        <button type="button" class="rp-btn rp-btn-sm" hx-get="/forms/kpi" hx-target="#drawer-slot">New KPI</button>
-        <button type="button" class="rp-btn rp-btn-sm" hx-get="/forms/measurement" hx-target="#drawer-slot">Record measurement</button>
-        <button type="button" class="rp-btn rp-btn-sm" hx-get="/forms/follow" hx-target="#drawer-slot">Follow settings</button>
-        <button type="button" class="rp-btn rp-btn-sm rp-btn-primary" data-open-target="duty_template" data-open-id="reports.follow" data-open-node="${escapeHtml(viewer.defaultNode)}" data-open-batch-minutes="${escapeHtml(report.settings.default_follow_rules.default_batch_minutes)}">Open Report Duty</button>
-      </div>
-    </header>
-    ${bannerHtml}
-    ${warningsHtml}
-    <section class="rp-section" data-section-id="pending_decisions">
-      <div class="rp-section-header">
-        <h2 class="rp-section-title">Pending decisions</h2>
-        <span class="rp-badge tabular">${escapeHtml(report.pendingDecisions.length)}</span>
-      </div>
-      <div class="rp-section-body">${pendingHtml}</div>
-    </section>
-    <section class="rp-section" data-section-id="kgis">
-      <div class="rp-section-header">
-        <h2 class="rp-section-title">KGIs</h2>
-        <span class="rp-badge tabular">${escapeHtml(report.kgis.length)}</span>
-      </div>
-      <div class="rp-section-body">${kgisHtml}</div>
-    </section>
-    <details class="rp-section" data-section-id="certified_kpis" open>
-      <summary class="rp-section-header">
-        <h2 class="rp-section-title"><span class="rp-caret"></span>Certified KPIs</h2>
-        <span class="rp-badge tabular">${escapeHtml(report.certifiedKpis.length)}</span>
-      </summary>
-      <div class="rp-section-body">${certifiedKpisHtml}</div>
-    </details>
-    <details class="rp-section" data-section-id="stopped_work" open>
-      <summary class="rp-section-header">
-        <h2 class="rp-section-title"><span class="rp-caret"></span>Stopped or failed work</h2>
-        <span class="rp-badge tabular">${escapeHtml(report.stoppedWork.length)}</span>
-      </summary>
-      <div class="rp-section-body">${stoppedHtml}</div>
-    </details>
-    <details class="rp-section" data-section-id="duty_finished_tasks" open>
-      <summary class="rp-section-header">
-        <h2 class="rp-section-title"><span class="rp-caret"></span>Duty finished Tasks</h2>
-        <span class="rp-badge tabular">${escapeHtml(report.dutyFinishedTasks.length)}</span>
-      </summary>
-      <div class="rp-section-body">${dutyTasksHtml}</div>
-    </details>
-    <details class="rp-section" data-section-id="goal_judgments" open>
-      <summary class="rp-section-header">
-        <h2 class="rp-section-title"><span class="rp-caret"></span>Goal judgments</h2>
-        <span class="rp-badge tabular">${escapeHtml(report.goalJudgments.length)}</span>
-      </summary>
-      <div class="rp-section-body">${goalsHtml}</div>
-    </details>
-    <details class="rp-section" data-section-id="spend" open>
-      <summary class="rp-section-header">
-        <h2 class="rp-section-title"><span class="rp-caret"></span>Spend against Budget</h2>
-        <span class="rp-badge tabular">${escapeHtml(report.spend.periodTotal)} ${escapeHtml(report.spend.currency)}</span>
-      </summary>
-      <div class="rp-section-body">${spendHtml}</div>
-    </details>
-    <details class="rp-section" data-section-id="uncertified_kpis">
-      <summary class="rp-section-header">
-        <h2 class="rp-section-title"><span class="rp-caret"></span>Uncertified KPIs</h2>
-        <span class="rp-badge tabular">${escapeHtml(report.uncertifiedKpis.length)}</span>
-      </summary>
-      <div class="rp-section-body">${uncertifiedKpisHtml}</div>
-    </details>
-    <details class="rp-section" data-section-id="duties_without_kgi" open>
-      <summary class="rp-section-header">
-        <h2 class="rp-section-title"><span class="rp-caret"></span>Duties serving no KGI</h2>
-        <span class="rp-badge tabular">${escapeHtml(report.dutiesWithoutKgi.length)}</span>
-      </summary>
-      <div class="rp-section-body">${unlinkedDutiesHtml}</div>
-    </details>
-  </div>`;
-}
-
-function renderDrawerShell(title: string, bodyHtml: string): string {
-  return `<div class="rp-drawer-backdrop">
-    <aside class="rp-drawer" role="dialog" aria-label="${escapeHtml(title)}">
-      <div class="rp-drawer-header">
-        <h2 class="rp-title">${escapeHtml(title)}</h2>
-        <button type="button" class="rp-btn rp-btn-ghost rp-btn-sm" data-drawer-close="true">Close</button>
-      </div>
-      ${bodyHtml}
-    </aside>
-  </div>`;
-}
-
-function renderKgiCreateDrawer(state: LoadedState): string {
-  const { viewer, placement, kgis, people } = state;
-  const peopleById = new Map(people.map((p) => [p.id, p]));
-  const tenantLimit = checkLimitForCreate({
-    kind: "tenant_kgi",
-    targetId: viewer.defaultNode,
-    limits: placement.settings.limits,
-    existingKgis: kgis,
-    existingKpis: state.kpis,
-    defaultNode: viewer.defaultNode,
-    peopleById,
-  });
-  const nodeOptions = viewer.readableNodes
-    .map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`)
-    .join("");
-  return renderDrawerShell(
-    "New KGI",
-    `<form class="rp-form" hx-post="/kgis" hx-target="#app-content" hx-swap="innerHTML">
-      <p class="rp-hint">Tenant KGIs: ${escapeHtml(tenantLimit.currentCount)}/${escapeHtml(tenantLimit.limit)} · Node limit: ${escapeHtml(placement.settings.limits.node_kgi)}</p>
-      <label class="rp-field"><span class="rp-label">Scope</span>
-        <select class="rp-select" name="scope">
-          <option value="node">Node KGI</option>
-          ${viewer.isTenantAdmin ? `<option value="tenant">Tenant KGI (default Node: ${escapeHtml(viewer.defaultNode)})</option>` : ""}
-        </select>
-      </label>
-      <label class="rp-field"><span class="rp-label">Node</span><select class="rp-select" name="node">${nodeOptions}</select></label>
-      <label class="rp-field"><span class="rp-label">Name</span><input class="rp-input" name="name" required /></label>
-      <label class="rp-field"><span class="rp-label">Unit</span><input class="rp-input" name="unit" value="tasks" required /></label>
-      <label class="rp-field"><span class="rp-label">Direction</span>
-        <select class="rp-select" name="direction"><option value="higher_is_better">Higher is better</option><option value="lower_is_better">Lower is better</option></select>
-      </label>
-      <label class="rp-field"><span class="rp-label">Target</span><input class="rp-input" name="target" type="number" step="any" required /></label>
-      <label class="rp-field"><span class="rp-label">Period</span>
-        <select class="rp-select" name="period"><option value="month">Month</option><option value="week">Week</option><option value="quarter">Quarter</option><option value="cumulative">Cumulative</option></select>
-      </label>
-      <label class="rp-field"><span class="rp-label">Aggregation</span>
-        <select class="rp-select" name="aggregation"><option value="sum">Sum</option><option value="count">Count</option><option value="latest">Latest</option><option value="average">Average</option></select>
-      </label>
-      <label class="rp-field"><span class="rp-label">Measurement method</span>
-        <select class="rp-select" name="measurement_method">
-          <option value="certified_script">Certified Script tool</option>
-          <option value="marketplace_measurement">Marketplace measurement</option>
-          <option value="aidash_records">Aidash records</option>
-          <option value="manual_entry">Manual entry</option>
-        </select>
-      </label>
-      <label class="rp-field"><span class="rp-label">Time zone</span><input class="rp-input" name="time_zone" value="${escapeHtml(effectiveTimeZone(viewer))}" /></label>
-      <label class="rp-field"><span class="rp-label">Pace threshold ratio (default 0.2)</span><input class="rp-input" name="pace_threshold" type="number" step="0.01" min="0.01" max="1" value="0.2" /></label>
-      <label class="rp-field"><span class="rp-label">Deadline (optional, ISO-8601)</span><input class="rp-input" name="deadline" placeholder="2026-12-31T23:59:59Z" /></label>
-      <label class="rp-field"><span class="rp-label">Named successor ID (optional)</span><input class="rp-input" name="successor_id" /></label>
-      <div class="rp-form-actions"><button type="submit" class="rp-btn rp-btn-primary">Create KGI</button></div>
-    </form>`,
-  );
-}
-
-function renderKgiEditDrawer(kgi: RecordEntry<KgiData>): string {
-  return renderDrawerShell(
-    `Edit KGI: ${kgi.data.name}`,
-    `<form class="rp-form" hx-post="/kgis/${encodeURIComponent(kgi.id)}/edit" hx-target="#app-content" hx-swap="innerHTML">
-      <input type="hidden" name="expected_version" value="${escapeHtml(kgi.version)}" />
-      <label class="rp-field"><span class="rp-label">Target</span><input class="rp-input" name="target" type="number" step="any" value="${escapeHtml(kgi.data.target ?? "")}" /></label>
-      <label class="rp-field"><span class="rp-label">Pace threshold ratio</span><input class="rp-input" name="pace_threshold" type="number" step="0.01" min="0.01" max="1" value="${escapeHtml(kgi.data.paceThreshold ?? 0.2)}" /></label>
-      <label class="rp-field"><span class="rp-label">Named successor ID</span><input class="rp-input" name="successor_id" value="${escapeHtml(kgi.data.successorId ?? "")}" /></label>
-      <div class="rp-form-actions"><button type="submit" class="rp-btn rp-btn-primary">Save changes</button></div>
-    </form>`,
-  );
-}
-
-function renderKpiCreateDrawer(state: LoadedState): string {
-  const kgiOpts = state.report.kgis
-    .filter((k) => k.lifecycle !== "ended")
-    .map(
-      (k) =>
-        `<option value="${escapeHtml(k.id)}">${escapeHtml(k.name)} (${escapeHtml(k.node)})</option>`,
-    )
-    .join("");
-  const dutyOpts = state.duties
-    .map(
-      (d) =>
-        `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)} (${escapeHtml(d.node)})</option>`,
-    )
-    .join("");
-  const nodeOpts = state.viewer.readableNodes
-    .map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`)
-    .join("");
-  return renderDrawerShell(
-    "New KPI",
-    `<form class="rp-form" hx-post="/kpis" hx-target="#app-content" hx-swap="innerHTML">
-      <p class="rp-hint">Duty KPI limit: ${escapeHtml(state.placement.settings.limits.duty_kpi)} per Duty. New KPIs appear uncertified until certified by a Node or Tenant Administrator.</p>
-      <label class="rp-field"><span class="rp-label">Node</span><select class="rp-select" name="node">${nodeOpts}</select></label>
-      <label class="rp-field"><span class="rp-label">Served KGI</span><select class="rp-select" name="kgi_id" required>${kgiOpts}</select></label>
-      <label class="rp-field"><span class="rp-label">Duty</span><select class="rp-select" name="duty_id" required>${dutyOpts}</select></label>
-      <label class="rp-field"><span class="rp-label">Name</span><input class="rp-input" name="name" required /></label>
-      <label class="rp-field"><span class="rp-label">Unit</span><input class="rp-input" name="unit" value="tasks" required /></label>
-      <label class="rp-field"><span class="rp-label">Direction</span><select class="rp-select" name="direction"><option value="higher_is_better">Higher is better</option><option value="lower_is_better">Lower is better</option></select></label>
-      <label class="rp-field"><span class="rp-label">Target</span><input class="rp-input" name="target" type="number" step="any" required /></label>
-      <label class="rp-field"><span class="rp-label">Period</span><select class="rp-select" name="period"><option value="month">Month</option><option value="week">Week</option><option value="quarter">Quarter</option><option value="cumulative">Cumulative</option></select></label>
-      <label class="rp-field"><span class="rp-label">Aggregation</span><select class="rp-select" name="aggregation"><option value="sum">Sum</option><option value="count">Count</option><option value="latest">Latest</option><option value="average">Average</option></select></label>
-      <label class="rp-field"><span class="rp-label">Measurement method</span>
-        <select class="rp-select" name="measurement_method">
-          <option value="certified_script">Certified Script tool</option>
-          <option value="marketplace_measurement">Marketplace measurement</option>
-          <option value="aidash_records">Aidash records</option>
-          <option value="manual_entry">Manual entry</option>
-          <option value="self_reported">Self-reported (model)</option>
-        </select>
-      </label>
-      <div class="rp-form-actions"><button type="submit" class="rp-btn rp-btn-primary">Create KPI</button></div>
-    </form>`,
-  );
-}
-
-function renderKpiEditDrawer(kpi: RecordEntry<KpiData>): string {
-  return renderDrawerShell(
-    `Edit KPI: ${kpi.data.name}`,
-    `<form class="rp-form" hx-post="/kpis/${encodeURIComponent(kpi.id)}/edit" hx-target="#app-content" hx-swap="innerHTML">
-      <input type="hidden" name="expected_version" value="${escapeHtml(kpi.version)}" />
-      <p class="rp-hint">Target-only edits preserve Certification. Changing unit, direction, period, aggregation, served KGI, or measurement method lapses Certification.</p>
-      <label class="rp-field"><span class="rp-label">Target</span><input class="rp-input" name="target" type="number" step="any" value="${escapeHtml(kpi.data.target ?? "")}" /></label>
-      <label class="rp-field"><span class="rp-label">Unit</span><input class="rp-input" name="unit" value="${escapeHtml(kpi.data.unit)}" /></label>
-      <label class="rp-field"><span class="rp-label">Direction</span>
-        <select class="rp-select" name="direction">
-          <option value="higher_is_better"${kpi.data.direction === "higher_is_better" ? " selected" : ""}>Higher is better</option>
-          <option value="lower_is_better"${kpi.data.direction === "lower_is_better" ? " selected" : ""}>Lower is better</option>
-        </select>
-      </label>
-      <label class="rp-field"><span class="rp-label">Period</span>
-        <select class="rp-select" name="period">
-          ${[...VALID_PERIODS]
-            .map(
-              (p) =>
-                `<option value="${escapeHtml(p)}"${kpi.data.period === p ? " selected" : ""}>${escapeHtml(p)}</option>`,
-            )
-            .join("")}
-        </select>
-      </label>
-      <label class="rp-field"><span class="rp-label">Aggregation</span>
-        <select class="rp-select" name="aggregation">
-          ${[...VALID_AGGREGATIONS]
-            .map(
-              (a) =>
-                `<option value="${escapeHtml(a)}"${kpi.data.aggregation === a ? " selected" : ""}>${escapeHtml(a)}</option>`,
-            )
-            .join("")}
-        </select>
-      </label>
-      <label class="rp-field"><span class="rp-label">Served KGI ID</span><input class="rp-input" name="kgi_id" value="${escapeHtml(kpi.data.kgiId)}" /></label>
-      <label class="rp-field"><span class="rp-label">Measurement method</span>
-        <select class="rp-select" name="measurement_method">
-          ${[...VALID_METHODS]
-            .map(
-              (m) =>
-                `<option value="${escapeHtml(m)}"${kpi.data.measurementMethod === m ? " selected" : ""}>${escapeHtml(m)}</option>`,
-            )
-            .join("")}
-        </select>
-      </label>
-      <label class="rp-field"><span class="rp-label">Script tool version</span><input class="rp-input" name="script_tool_version" value="${escapeHtml(kpi.data.scriptToolVersion ?? "")}" /></label>
-      <label class="rp-field"><span class="rp-label">Marketplace version</span><input class="rp-input" name="marketplace_version" value="${escapeHtml(kpi.data.marketplaceVersion ?? "")}" /></label>
-      <div class="rp-form-actions"><button type="submit" class="rp-btn rp-btn-primary">Save KPI</button></div>
-    </form>`,
-  );
-}
-
-function renderMeasurementDrawer(state: LoadedState): string {
-  const options = [
-    ...state.report.kgis
-      .filter((k) => k.lifecycle !== "ended")
-      .map(
-        (k) =>
-          `<option value="${escapeHtml(k.node)}|${escapeHtml(k.id)}">KGI: ${escapeHtml(k.name)} (${escapeHtml(k.node)})</option>`,
-      ),
-    ...state.report.certifiedKpis.map(
-      (k) =>
-        `<option value="${escapeHtml(k.node)}|${escapeHtml(k.id)}">KPI: ${escapeHtml(k.name)} (${escapeHtml(k.node)})</option>`,
-    ),
-    ...state.report.uncertifiedKpis.map(
-      (k) =>
-        `<option value="${escapeHtml(k.node)}|${escapeHtml(k.id)}">KPI: ${escapeHtml(k.name)} (${escapeHtml(k.node)})</option>`,
-    ),
-  ].join("");
-  return renderDrawerShell(
-    "Record manual measurement",
-    `<form class="rp-form" hx-post="/measurements" hx-target="#app-content" hx-swap="innerHTML">
-      <label class="rp-field"><span class="rp-label">Indicator</span><select class="rp-select" name="indicator_ref" required>${options}</select></label>
-      <label class="rp-field"><span class="rp-label">Value</span><input class="rp-input" name="value" type="number" step="any" required /></label>
-      <label class="rp-field"><span class="rp-label">Unit</span><input class="rp-input" name="unit" value="tasks" /></label>
-      <div class="rp-form-actions"><button type="submit" class="rp-btn rp-btn-primary">Write measurement</button></div>
-    </form>`,
-  );
-}
-
-function renderFollowDrawer(state: LoadedState): string {
-  const defaults = defaultFollowTargets(
-    state.viewer,
-    state.report.kgis,
-    state.duties,
-    state.placement.settings.default_follow_rules,
-  );
-  const existing = state.follows.find(
-    (f) => f.data.subject === state.viewer.subject,
-  );
-  const mode = existing?.data.mode ?? "all_followed";
-  const batchMinutes =
-    existing?.data.batchMinutes ??
-    state.placement.settings.default_follow_rules.default_batch_minutes;
-  return renderDrawerShell(
-    "Follow settings & Report Duty",
-    `<form class="rp-form" hx-post="/follows" hx-target="#app-content" hx-swap="innerHTML">
-      <p class="rp-hint">Report Duties live in the Tenant's default Node (${escapeHtml(state.viewer.defaultNode)}) and deliver bell-only notices without a model.</p>
-      <label class="rp-field"><span class="rp-label">Scope mode</span>
-        <select class="rp-select" name="mode">
-          <option value="all_followed"${mode === "all_followed" ? " selected" : ""}>Everything followed (${escapeHtml(defaults.kgiIds.length)} KGIs, ${escapeHtml(defaults.dutyIds.length)} Duties)</option>
-          <option value="selected"${mode === "selected" ? " selected" : ""}>Selected items only</option>
-        </select>
-      </label>
-      <label class="rp-field"><span class="rp-label">Batch interval (minutes, 1–10080)</span>
-        <input class="rp-input" name="batch_minutes" type="number" min="1" max="10080" value="${escapeHtml(batchMinutes)}" />
-      </label>
-      <label class="rp-checkbox-row">
-        <input type="checkbox" name="every_time" value="true"${existing?.data.everyTime ? " checked" : ""} />
-        <span>Notify on every Duty completion (disable batching)</span>
-      </label>
-      <div class="rp-form-actions">
-        <button type="submit" class="rp-btn">Save follow Record</button>
-        <button type="button" class="rp-btn rp-btn-primary" data-open-target="duty_template" data-open-id="reports.follow" data-open-node="${escapeHtml(state.viewer.defaultNode)}" data-open-scope="${escapeHtml(mode)}" data-open-batch-minutes="${escapeHtml(batchMinutes)}">Create Report Duty from template</button>
-      </div>
-    </form>`,
-  );
-}
-
-function renderRetentionDriftBanner(nodes: DriftedRetentionNode[]): string {
-  if (nodes.length === 0) return "";
-  const desiredDays = nodes[0].desiredDays;
-  const summary = nodes
-    .map(
-      (n) =>
-        `${n.node} (${n.currentDays === null ? "unset" : `${n.currentDays} d`} → ${n.desiredDays} d)`,
-    )
-    .join(", ");
-  return `<div class="rp-alert rp-alert-warning" role="alert"><span>Measurement retention differs from Placement settings on: ${escapeHtml(summary)}.</span> <button type="button" class="rp-btn rp-btn-sm rp-btn-primary" hx-post="/retention/sync" hx-target="#app-content" hx-swap="innerHTML">Apply retention (${escapeHtml(desiredDays)} d)</button></div>`;
-}
-
-function parseFiniteNumber(
-  raw: FormDataEntryValue | null,
-  label: string,
-): number {
-  const text = typeof raw === "string" ? raw.trim() : "";
-  if (!text) throw new AppApiError(`${label} is required.`, "INVALID", 422);
-  const num = Number(text);
-  if (!Number.isFinite(num)) {
-    throw new AppApiError(`${label} must be a valid number.`, "INVALID", 422);
+function carryOver(
+  form: FormData,
+  next: MeasurementChoice,
+  current: Partial<MeasurementChoice>,
+  canCertify: boolean,
+): { marketplaceCarryOver?: boolean } {
+  if (next.marketplaceVersion === (current.marketplaceVersion ?? null)) {
+    return {};
   }
-  return num;
+  return {
+    marketplaceCarryOver: canCertify && text(form, "carry_over") === "true",
+  };
 }
 
-function parseOptionalNumber(raw: FormDataEntryValue | null): number | null {
-  const text = typeof raw === "string" ? raw.trim() : "";
-  if (!text) return null;
-  const num = Number(text);
-  return Number.isFinite(num) ? num : null;
+/** Only what differs, so an unchanged field keeps the writer it had. */
+function changedOnly(
+  next: Record<string, unknown>,
+  current: Record<string, unknown>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(next).filter(
+      ([key, value]) => (current[key] ?? null) !== (value ?? null),
+    ),
+  );
+}
+
+/** One request: the viewer's authority, clock and Placement, and what it saw. */
+class ReportsRequest {
+  constructor(
+    readonly client: AppApiClient,
+    readonly placement: Placement,
+    private readonly clock: () => Date,
+    public now: Date,
+    public state: LoadedReport,
+  ) {}
+
+  static async open(
+    client: AppApiClient,
+    clock: () => Date,
+    opening: boolean,
+  ): Promise<ReportsRequest> {
+    const now = clock();
+    const placement = await readPlacement(client);
+    const state = await loadReport(client, {
+      now,
+      settings: placement.settings,
+      opening,
+    });
+    return new ReportsRequest(client, placement, clock, now, state);
+  }
+
+  get settings(): ReportsPlacementSettings {
+    return this.placement.settings;
+  }
+
+  get retentionDays(): number {
+    return retentionMonthsToDays(this.settings.measurement_retention_months);
+  }
+
+  async reload(): Promise<void> {
+    this.now = this.clock();
+    this.state = await loadReport(this.client, {
+      now: this.now,
+      settings: this.settings,
+    });
+  }
+
+  page(bannerHtml = "", status = 200): Response {
+    const { state } = this;
+    return htmlResponse(
+      renderReportHtml(
+        state,
+        bannerHtml +
+          renderCollectionsBanner(state.collections, state.viewer) +
+          renderRetentionDriftBanner(
+            this.driftedRetention(),
+            this.retentionDays,
+          ),
+      ),
+      status,
+    );
+  }
+
+  async done(message: string, extraHtml = ""): Promise<Response> {
+    await this.reload();
+    return this.page(renderAlertBanner(message, "success") + extraHtml);
+  }
+
+  driftedRetention(): (CollectionStatus & { id: string })[] {
+    const { collections, viewer } = this.state;
+    return viewer.readableNodes.flatMap((node) => {
+      const own = managedCollection(collections, node, "measurement");
+      return own &&
+        administers(viewer, node) &&
+        own.retentionDays !== this.retentionDays
+        ? [own]
+        : [];
+    });
+  }
+
+  /** Applies the Placement's retention to Reports' own Collections, by ID. */
+  async syncRetention(nodes: readonly string[]): Promise<string[]> {
+    const drifted = this.driftedRetention().filter((c) =>
+      nodes.includes(c.node),
+    );
+    for (const collection of drifted) {
+      await this.client.graphql(
+        `mutation Reports_retention($node: String!, $id: ID, $days: Int) {
+          updateCollectionRetention(node: $node, id: $id, retentionDays: $days) { id }
+        }`,
+        {
+          node: collection.node,
+          id: collection.id,
+          days: this.retentionDays,
+        },
+      );
+    }
+    return drifted.map((c) => c.node);
+  }
+
+  /**
+   * Soft-deletes Reports measurements past the retention period, from the
+   * Collection Reports owns. Anything else in it stays, and an administrator
+   * can restore what was deleted until Aidash purges it.
+   */
+  async expireMeasurements(node: string): Promise<number> {
+    const collection = managedCollection(
+      this.state.collections,
+      node,
+      "measurement",
+    );
+    if (!collection) return 0;
+    const cutoff = this.now.getTime() - this.retentionDays * 86_400_000;
+    const old = (await readRecords(this.client, node, collection.id)).filter(
+      (r) =>
+        r.data.recordKind !== MARKER_RECORD_KIND &&
+        recordProblem("measurement", r.data) === null &&
+        Date.parse(String(r.data.measuredAt)) < cutoff &&
+        Date.parse(r.createdAt) < cutoff,
+    );
+    for (let at = 0; at < old.length; at += DELETE_BATCH) {
+      await batchWrite(
+        this.client,
+        collection,
+        old.slice(at, at + DELETE_BATCH).map((r) => ({
+          op: "delete",
+          id: r.id,
+          expected_version: r.version,
+        })),
+      );
+    }
+    return old.length;
+  }
+
+  /**
+   * Inserts an indicator unless its limit is reached. The insert also changes
+   * the Collection's marker at the version read before the Records, so of two
+   * people adding the last one at once, one starts over and sees the other's.
+   */
+  async admit(
+    kind: "kgi" | "kpi",
+    node: string,
+    data: KgiData | KpiData,
+    scope: LimitScope,
+    targetId: string,
+  ): Promise<void> {
+    const limit = this.settings.limits[scope];
+    for (let attempt = 1; ; attempt += 1) {
+      const collection = requireCollection(this.state, node, kind);
+      const count = countForLimit(
+        scope,
+        targetId,
+        this.state.report.kgis,
+        this.state.kpis,
+      );
+      if (count >= limit) {
+        throw invalid(
+          `The limit of ${limit} is reached (${count} active). End one first, or ask a Tenant Administrator to raise the limit.`,
+        );
+      }
+      const marker = collection.marker as { id: string; version: number };
+      try {
+        await batchWrite(this.client, collection, [
+          {
+            op: "update",
+            id: marker.id,
+            expected_version: marker.version,
+            patch: { lastAdmission: crypto.randomUUID() },
+          },
+          { op: "insert", data },
+        ]);
+        return;
+      } catch (err) {
+        const raced = err instanceof AppApiError && err.status === 409;
+        if (!raced || attempt === ADMISSION_ATTEMPTS) throw err;
+        await this.reload();
+      }
+    }
+  }
+
+  // --- Setup (F1) ---
+
+  async setUpCollections(form: FormData): Promise<Response> {
+    const { viewer, collections } = this.state;
+    const node = requiredText(form, "node", "Node");
+    requireReadableNode(viewer, node);
+    if (!administers(viewer, node)) {
+      throw forbidden(
+        `Only administrators of ${node} may set Reports up there.`,
+      );
+    }
+    const missing = neededCollections(collections, viewer.defaultNode).filter(
+      (c) => c.node === node && c.state === "missing",
+    );
+    for (const { kind } of missing) {
+      const { createCollection } = await this.client.graphql<{
+        createCollection: { id: string };
+      }>(
+        `mutation Reports_createCollection($node: String!, $name: String!, $days: Int) {
+          createCollection(node: $node, name: $name, retentionDays: $days) { id }
+        }`,
+        {
+          node,
+          name: kind,
+          days: kind === "measurement" ? this.retentionDays : null,
+        },
+      );
+      await this.claim(node, kind, createCollection.id);
+    }
+    return this.done(`Reports is set up in ${node}.`);
+  }
+
+  /** An administrator hands an existing Collection to Reports, by its ID. */
+  async adoptCollection(form: FormData): Promise<Response> {
+    const { viewer, collections } = this.state;
+    const node = requiredText(form, "node", "Node");
+    const kind = choice(form, "kind", "Kind", COLLECTION_KINDS, "kgi");
+    const id = requiredText(form, "collection_id", "Collection");
+    requireReadableNode(viewer, node);
+    if (!administers(viewer, node)) {
+      throw forbidden(
+        `Only administrators of ${node} may give Reports a Collection there.`,
+      );
+    }
+    const found = neededCollections(collections, viewer.defaultNode).find(
+      (c) => c.node === node && c.kind === kind && c.state === "foreign",
+    );
+    if (found?.id !== id) {
+      throw conflict("That Collection is no longer waiting to be adopted.");
+    }
+    await this.claim(node, kind, id);
+    return this.done(`Reports now uses the ${kind} Collection of ${node}.`);
+  }
+
+  private claim(
+    node: string,
+    kind: CollectionKind,
+    id: string,
+  ): Promise<string> {
+    return insertRecord(
+      this.client,
+      { node, id },
+      {
+        recordKind: MARKER_RECORD_KIND,
+        collectionKind: kind,
+        collectionId: id,
+      },
+    );
+  }
+
+  async applyRetention(): Promise<Response> {
+    const { viewer } = this.state;
+    const nodes = viewer.readableNodes.filter((n) => administers(viewer, n));
+    if (nodes.length === 0) {
+      throw forbidden(
+        "Only Tenant Administrators or Node Administrators may update measurement retention.",
+      );
+    }
+    const updated = await this.syncRetention(nodes);
+    let expired = 0;
+    for (const node of nodes) expired += await this.expireMeasurements(node);
+    return this.done(
+      `${
+        updated.length > 0
+          ? `Updated measurement retention to ${this.retentionDays} days on: ${updated.join(", ")}.`
+          : `Measurement retention is already ${this.retentionDays} days on every Node you administer.`
+      }${expired > 0 ? ` ${expired} older measurements expired.` : ""}`,
+    );
+  }
+
+  // --- The previous Report (F13) ---
+
+  /** Remembers this opening, so the next Report can say what changed since. */
+  async recordOpening(): Promise<void> {
+    const { state, client } = this;
+    const collection = managedCollection(
+      state.collections,
+      state.viewer.defaultNode,
+      "follow",
+    );
+    if (!collection) return;
+    const openedAt = this.now.toISOString();
+    try {
+      if (state.opened) {
+        await updateRecord(client, collection, state.opened, {
+          openedAt,
+          previousOpenedAt: state.opened.openedAt,
+        });
+      } else {
+        await insertRecord(client, collection, {
+          recordKind: OPENED_RECORD_KIND,
+          subject: state.viewer.subject,
+          openedAt,
+          previousOpenedAt: null,
+        });
+      }
+    } catch (err) {
+      // A second tab was faster, or this person may only read the default Node.
+      // The Report itself is unaffected.
+      if (
+        !(err instanceof AppApiError) ||
+        (err.status !== 409 && err.status !== 403)
+      ) {
+        throw err;
+      }
+    }
+  }
+
+  // --- KGIs ---
+
+  async createKgi(form: FormData): Promise<Response> {
+    const { viewer } = this.state;
+    const scope = choice(form, "scope", "Scope", ["node", "tenant"], "node");
+    if (scope === "tenant") {
+      if (!viewer.isTenantAdmin) {
+        throw forbidden("Only Tenant Administrators may set Tenant KGIs.");
+      }
+      if (viewer.defaultNode === null) {
+        throw forbidden(
+          "Tenant KGIs live in the Tenant's default Node, which is outside this view.",
+        );
+      }
+    }
+    const node =
+      scope === "tenant"
+        ? (viewer.defaultNode as string)
+        : requiredText(form, "node", "Node");
+    requireReadableNode(viewer, node);
+    if (!administers(viewer, node)) {
+      throw forbidden(`Only administrators of ${node} may set its Node KGIs.`);
+    }
+    requireCollection(this.state, node, "kgi");
+    const data: KgiData = {
+      scope,
+      name: requiredText(form, "name", "KGI name"),
+      ...meaning(form),
+      target: requiredNumber(form, "target", "Target"),
+      deadline: deadline(form),
+      timeZone: timeZone(form, effectiveTimeZone(viewer)),
+      ...(await measurementChoice(this.client, form, "kgi", node, null)),
+      successorId: successor(form, this.state),
+      ownerId: viewer.subject,
+      paceThreshold: paceThreshold(
+        form,
+        this.settings.default_follow_rules.default_pace_threshold_ratio,
+      ),
+      status: "active",
+    };
+    await this.admit(
+      "kgi",
+      node,
+      data,
+      scope === "tenant" ? "tenant_kgi" : "node_kgi",
+      scope === "tenant" ? "tenant" : node,
+    );
+    await this.syncRetention([node]);
+    return this.done(`Created KGI "${data.name}".`);
+  }
+
+  /** The KGI as the Report shows it, for a viewer who may decide about it. */
+  private decidableKgi(
+    id: string,
+    action: string,
+  ): { shown: EvaluatedKgi; record: RecordEntry<KgiData> } {
+    const { report, kgis, viewer } = this.state;
+    const shown = report.kgis.find((k) => k.id === id);
+    const record = kgis.find((k) => k.id === id);
+    if (!shown || !record) throw notFound("KGI not found.");
+    if (!canAdministerKgi(shown, viewer)) {
+      throw forbidden(`Not authorized to ${action} this KGI.`);
+    }
+    if (shown.lifecycle === "ended") {
+      throw invalid("Ended KGIs cannot be edited or reopened.");
+    }
+    return { shown, record };
+  }
+
+  async editKgi(id: string, form: FormData): Promise<Response> {
+    const { record } = this.decidableKgi(id, "edit");
+    requireShownVersion(form, record);
+    const measured = await measurementChoice(
+      this.client,
+      form,
+      "kgi",
+      record.node,
+      record.data,
+    );
+    const patch = changedOnly(
+      {
+        ...(text(form, "target")
+          ? { target: requiredNumber(form, "target", "Target") }
+          : {}),
+        ...(text(form, "pace_threshold")
+          ? { paceThreshold: paceThreshold(form, 0) }
+          : {}),
+        ...(form.has("successor_id")
+          ? { successorId: this.keptSuccessor(form, record) }
+          : {}),
+        ...measured,
+        ...carryOver(form, measured, record.data, true),
+      },
+      record.data as unknown as Record<string, unknown>,
+    );
+    if (Object.keys(patch).length > 0) {
+      await updateRecord(
+        this.client,
+        requireCollection(this.state, record.node, "kgi"),
+        record,
+        patch,
+      );
+    }
+    return this.done(`Updated KGI "${record.data.name}".`);
+  }
+
+  /** An unchanged successor may have left; only a new one must be a member. */
+  private keptSuccessor(
+    form: FormData,
+    record: RecordEntry<KgiData>,
+  ): string | null {
+    const id = text(form, "successor_id");
+    return id && id === record.data.successorId
+      ? id
+      : successor(form, this.state);
+  }
+
+  async endKgi(id: string, form: FormData): Promise<Response> {
+    const { record } = this.decidableKgi(id, "end");
+    requireShownVersion(form, record);
+    await updateRecord(
+      this.client,
+      requireCollection(this.state, record.node, "kgi"),
+      record,
+      {
+        status: "ended",
+        endedAt: this.now.toISOString(),
+        endedBy: this.state.viewer.subject,
+      },
+    );
+    return this.done(
+      `Ended KGI "${record.data.name}". Linked KPIs now show "KGI ended".`,
+    );
+  }
+
+  async takeOverKgi(id: string, form: FormData): Promise<Response> {
+    const { shown, record } = this.decidableKgi(id, "take over");
+    if (shown.lifecycle !== "awaiting_takeover") {
+      throw invalid("This KGI is not waiting for anyone to take it over.");
+    }
+    requireShownVersion(form, record);
+    await updateRecord(
+      this.client,
+      requireCollection(this.state, record.node, "kgi"),
+      record,
+      { ownerId: this.state.viewer.subject },
+    );
+    return this.done(`Took over KGI "${record.data.name}".`);
+  }
+
+  async certifyKgi(id: string, form: FormData): Promise<Response> {
+    const { record } = this.decidableKgi(id, "certify");
+    requireShownVersion(form, record);
+    await insertRecord(
+      this.client,
+      requireCollection(this.state, record.node, "certification"),
+      {
+        targetKind: "kgi",
+        kgiId: record.id,
+        certifiedVersion: record.version,
+        certifiedAt: this.now.toISOString(),
+      },
+    );
+    return this.done(
+      `Certified KGI "${record.data.name}" measurement at v${record.version}.`,
+    );
+  }
+
+  // --- KPIs ---
+
+  private requireServableKgi(id: string, node: string): void {
+    if (!servableKgis(this.state.report.kgis, node).some((k) => k.id === id)) {
+      throw invalid(
+        `A KPI in ${node} serves an active KGI of that Node, or a Tenant KGI.`,
+      );
+    }
+  }
+
+  async createKpi(form: FormData): Promise<Response> {
+    const dutyId = requiredText(form, "duty_id", "Duty");
+    const kgiId = requiredText(form, "kgi_id", "Served KGI");
+    const duty = this.state.duties.find((d) => d.id === dutyId);
+    if (!duty) throw invalid("That Duty is outside your view.");
+    this.requireServableKgi(kgiId, duty.node);
+    requireCollection(this.state, duty.node, "kpi");
+    const data: KpiData = {
+      name: requiredText(form, "name", "KPI name"),
+      ...meaning(form),
+      target: requiredNumber(form, "target", "Target"),
+      timeZone: timeZone(form, effectiveTimeZone(this.state.viewer)),
+      ...(await measurementChoice(this.client, form, "kpi", duty.node, null)),
+      kgiId,
+      dutyId,
+      status: "active",
+    };
+    await this.admit("kpi", duty.node, data, "duty_kpi", dutyId);
+    return this.done(
+      `Created KPI "${data.name}" (uncertified until reviewed).`,
+    );
+  }
+
+  private shownKpi(id: string): RecordEntry<KpiData> {
+    const { report, kpis } = this.state;
+    const shown = [...report.certifiedKpis, ...report.uncertifiedKpis].some(
+      (k) => k.id === id,
+    );
+    const record = kpis.find((k) => k.id === id);
+    if (!shown || !record) throw notFound("KPI not found.");
+    return record;
+  }
+
+  async editKpi(id: string, form: FormData): Promise<Response> {
+    const record = this.shownKpi(id);
+    requireShownVersion(form, record);
+    const kgiId = text(form, "kgi_id") || record.data.kgiId;
+    if (kgiId !== record.data.kgiId) {
+      this.requireServableKgi(kgiId, record.node);
+    }
+    const measured = await measurementChoice(
+      this.client,
+      form,
+      "kpi",
+      record.node,
+      record.data,
+    );
+    const patch = changedOnly(
+      {
+        ...(text(form, "target")
+          ? { target: requiredNumber(form, "target", "Target") }
+          : {}),
+        ...meaning(form, record.data),
+        kgiId,
+        ...measured,
+        ...carryOver(
+          form,
+          measured,
+          record.data,
+          administers(this.state.viewer, record.node),
+        ),
+      },
+      record.data as unknown as Record<string, unknown>,
+    );
+    if (Object.keys(patch).length > 0) {
+      await updateRecord(
+        this.client,
+        requireCollection(this.state, record.node, "kpi"),
+        record,
+        patch,
+      );
+    }
+    return this.done(`Updated KPI "${record.data.name}".`);
+  }
+
+  async certifyKpi(id: string, form: FormData): Promise<Response> {
+    const record = this.shownKpi(id);
+    if (!administers(this.state.viewer, record.node)) {
+      throw forbidden(
+        "Only Tenant Administrators or the Duty's Node Administrators may certify KPIs.",
+      );
+    }
+    requireShownVersion(form, record);
+    await insertRecord(
+      this.client,
+      requireCollection(this.state, record.node, "certification"),
+      {
+        targetKind: "kpi",
+        kpiId: record.id,
+        certifiedVersion: record.version,
+        certifiedAt: this.now.toISOString(),
+      },
+    );
+    return this.done(
+      `Certified KPI "${record.data.name}" at v${record.version}.`,
+    );
+  }
+
+  // --- Measurements ---
+
+  async recordMeasurement(form: FormData): Promise<Response> {
+    const ref = text(form, "indicator_ref");
+    const { report } = this.state;
+    const indicator = [
+      ...report.kgis.filter((k) => k.lifecycle !== "ended"),
+      ...report.certifiedKpis,
+      ...report.uncertifiedKpis,
+    ].find((i) => `${i.node}|${i.id}` === ref);
+    if (!indicator) {
+      throw invalid("Select an indicator in your view that has not ended.");
+    }
+    const value = requiredNumber(form, "value", "Value");
+    await insertRecord(
+      this.client,
+      requireCollection(this.state, indicator.node, "measurement"),
+      {
+        indicatorId: indicator.id,
+        value,
+        unit: indicator.unit,
+        status: "ok",
+        measuredAt: this.now.toISOString(),
+        sourceKind: "manual",
+      },
+    );
+    await this.syncRetention([indicator.node]);
+    return this.done(
+      `Recorded manual measurement (${value} ${indicator.unit}) for "${indicator.name}".`,
+    );
+  }
+
+  // --- Follows (F10) ---
+
+  ownFollows(): OwnFollow[] {
+    const { follows, viewer } = this.state;
+    return follows.flatMap((record) => {
+      const data = ownFollow(record, viewer.subject);
+      return data?.status === "active" ? [{ record, data }] : [];
+    });
+  }
+
+  private requireOwnFollow(id: string): OwnFollow {
+    const found = this.ownFollows().find((f) => f.record.id === id);
+    if (!found) throw notFound("Follow not found.");
+    return found;
+  }
+
+  /** Why this person cannot follow Reports, or null. */
+  private followProblem(): string | null {
+    const { viewer, collections } = this.state;
+    if (viewer.defaultNode === null) {
+      return "Report Duties live in the Tenant's default Node, which is outside this view.";
+    }
+    if (!managedCollection(collections, viewer.defaultNode, "follow")) {
+      return `Reports is not set up in ${viewer.defaultNode} yet. An administrator of that Node can set it up.`;
+    }
+    return this.placement.placementId
+      ? null
+      : "This Placement has no page a notice could open.";
+  }
+
+  followDrawer(id: string | null): Response {
+    const problem = this.followProblem();
+    return htmlResponse(
+      renderFollowDrawer(
+        this.state,
+        this.settings,
+        problem ? [] : this.ownFollows(),
+        problem || id === null ? null : this.requireOwnFollow(id),
+        problem,
+      ),
+    );
+  }
+
+  private followFrom(form: FormData): FollowData {
+    const { viewer, report, duties } = this.state;
+    const mode = choice(
+      form,
+      "mode",
+      "Scope",
+      ["all_followed", "selected"],
+      "all_followed",
+    );
+    const picked = (name: string, readable: readonly string[]) => {
+      const ids = mode === "selected" ? texts(form, name) : [];
+      if (ids.some((id) => !readable.includes(id))) {
+        throw invalid("The selection names something outside your view.");
+      }
+      return ids;
+    };
+    const nodeIds = picked("node_ids", viewer.readableNodes);
+    const dutyIds = picked(
+      "duty_ids",
+      duties.filter((d) => !d.reportFollowId).map((d) => d.id),
+    );
+    const kgiIds = picked(
+      "kgi_ids",
+      report.kgis.map((k) => k.id),
+    );
+    if (
+      mode === "selected" &&
+      nodeIds.length + dutyIds.length + kgiIds.length === 0
+    ) {
+      throw invalid("Select at least one Node, Duty or KGI to follow.");
+    }
+    let batchMinutes: number | null = null;
+    if (text(form, "every_time") !== "true") {
+      batchMinutes = text(form, "batch_minutes")
+        ? requiredNumber(form, "batch_minutes", "Batch interval")
+        : this.settings.default_follow_rules.default_batch_minutes;
+      if (
+        !Number.isInteger(batchMinutes) ||
+        batchMinutes < MIN_BATCH_MINUTES ||
+        batchMinutes > MAX_BATCH_MINUTES
+      ) {
+        throw invalid(
+          `Batch interval must be ${MIN_BATCH_MINUTES} to ${MAX_BATCH_MINUTES} whole minutes.`,
+        );
+      }
+    }
+    const name = requiredText(form, "name", "Name");
+    if ([...name].length > MAX_NAME_CHARS) {
+      throw invalid(`Name must be at most ${MAX_NAME_CHARS} characters.`);
+    }
+    const { tenant_kgis, administered_node_kgis, requested_duties } =
+      this.settings.default_follow_rules;
+    // A Tenant-wide Placement has no Node; the dashboard shows it on any.
+    const pageNode = this.placement.node ?? (viewer.defaultNode as string);
+    return {
+      recordKind: FOLLOW_RECORD_KIND,
+      subject: viewer.subject,
+      name,
+      mode,
+      kgiIds,
+      nodeIds,
+      dutyIds,
+      rules: { tenant_kgis, administered_node_kgis, requested_duties },
+      batchMinutes,
+      timeZone: effectiveTimeZone(viewer),
+      link: `/nodes/${encodeURIComponent(pageNode)}/apps/${encodeURIComponent(this.placement.placementId as string)}`,
+      status: "active",
+    };
+  }
+
+  private followCollection(): CollectionStatus & { id: string } {
+    const problem = this.followProblem();
+    if (problem) throw invalid(problem);
+    return requireCollection(
+      this.state,
+      this.state.viewer.defaultNode as string,
+      "follow",
+    );
+  }
+
+  async createFollow(form: FormData): Promise<Response> {
+    const collection = this.followCollection();
+    const data = this.followFrom(form);
+    // What is there now is not news, so the first firing compares with it.
+    const router = await initialRouterState(data, this.state, this.now);
+    const id = await insertRecord(this.client, collection, { ...data, router });
+    await this.reload();
+    const created = this.requireOwnFollow(id);
+    return this.page(
+      renderAlertBanner(
+        `Added the follow "${data.name}". Confirm its Report Duty to be told of changes.`,
+        "success",
+      ) + renderFollowDutyButton(created, this.state),
+    );
+  }
+
+  async editFollow(id: string, form: FormData): Promise<Response> {
+    const collection = this.followCollection();
+    const { record, data: before } = this.requireOwnFollow(id);
+    requireShownVersion(form, record);
+    const data = this.followFrom(form);
+    const router = await initialRouterState(data, this.state, this.now);
+    await updateRecord(this.client, collection, record, { ...data, router });
+    await this.reload();
+    // The Duty holds its triggers and interval itself (F10).
+    const duty = this.state.duties.find((d) => d.reportFollowId === id);
+    const stale =
+      duty && (before.batchMinutes === null) !== (data.batchMinutes === null);
+    return this.page(
+      renderAlertBanner(`Saved the follow "${data.name}".`, "success") +
+        (duty
+          ? renderAlertBanner(
+              `The Report Duty "${duty.name}" keeps the Duties it listens to${stale ? " and how it gathers them" : ""}. If you changed those, edit the Duty too.`,
+              "warning",
+            )
+          : ""),
+    );
+  }
+
+  async endFollow(id: string, form: FormData): Promise<Response> {
+    const collection = this.followCollection();
+    const { record, data } = this.requireOwnFollow(id);
+    requireShownVersion(form, record);
+    await updateRecord(this.client, collection, record, { status: "ended" });
+    return this.done(
+      `Ended the follow "${data.name}". Its Report Duty tells you nothing more.`,
+    );
+  }
+
+  // --- Routes ---
+
+  drawer(kind: string, id: string | null): Response {
+    const { state, settings } = this;
+    if (kind === "follow") return this.followDrawer(id);
+    if (kind === "kgi") {
+      return htmlResponse(
+        id === null
+          ? renderKgiCreateDrawer(state, settings)
+          : renderKgiEditDrawer(
+              this.decidableKgi(id, "edit").record,
+              settings.default_follow_rules.default_pace_threshold_ratio,
+            ),
+      );
+    }
+    if (kind === "kpi") {
+      return htmlResponse(
+        id === null
+          ? renderKpiCreateDrawer(state, settings)
+          : renderKpiEditDrawer(state, this.shownKpi(id)),
+      );
+    }
+    if (kind === "measurement" && id === null) {
+      return htmlResponse(renderMeasurementDrawer(state));
+    }
+    throw notFound("Not found.");
+  }
+
+  /** A refused write leaves the Report on the screen, with the reason above. */
+  async post(parts: string[], form: FormData): Promise<Response> {
+    try {
+      return await this.write(parts, form);
+    } catch (err) {
+      if (!(err instanceof AppApiError)) throw err;
+      return this.page(renderAlertBanner(err.message), err.status);
+    }
+  }
+
+  private async write(parts: string[], form: FormData): Promise<Response> {
+    const [area, id, action] = parts;
+    switch (parts.length === 3 ? `${area}/:id/${action}` : parts.join("/")) {
+      case "open":
+        await this.recordOpening();
+        return this.page();
+      case "collections/setup":
+        return this.setUpCollections(form);
+      case "collections/adopt":
+        return this.adoptCollection(form);
+      case "retention/sync":
+        return this.applyRetention();
+      case "kgis":
+        return this.createKgi(form);
+      case "kgis/:id/edit":
+        return this.editKgi(id, form);
+      case "kgis/:id/end":
+        return this.endKgi(id, form);
+      case "kgis/:id/takeover":
+        return this.takeOverKgi(id, form);
+      case "kgis/:id/certify":
+        return this.certifyKgi(id, form);
+      case "kpis":
+        return this.createKpi(form);
+      case "kpis/:id/edit":
+        return this.editKpi(id, form);
+      case "kpis/:id/certify":
+        return this.certifyKpi(id, form);
+      case "measurements":
+        return this.recordMeasurement(form);
+      case "follows":
+        return this.createFollow(form);
+      case "follows/:id/edit":
+        return this.editFollow(id, form);
+      case "follows/:id/end":
+        return this.endFollow(id, form);
+      default:
+        throw notFound("Not found.");
+    }
+  }
+}
+
+/** What an indicator means; `current` keeps what the form leaves out. */
+function meaning(
+  form: FormData,
+  current?: Pick<KpiData, "unit" | "direction" | "period" | "aggregation">,
+) {
+  return {
+    unit: current
+      ? text(form, "unit") || current.unit
+      : requiredText(form, "unit", "Unit"),
+    direction: choice(
+      form,
+      "direction",
+      "Direction",
+      DIRECTIONS,
+      current?.direction ?? "higher_is_better",
+    ),
+    period: choice(
+      form,
+      "period",
+      "Period",
+      PERIODS,
+      current?.period ?? "month",
+    ),
+    aggregation: choice(
+      form,
+      "aggregation",
+      "Aggregation",
+      AGGREGATIONS,
+      current?.aggregation ?? "sum",
+    ),
+  };
 }
 
 export function createHandler(
   options?: HandlerOptions,
 ): (request: Request) => Promise<Response> {
-  const apiUrl = normalizeBaseUrl(options?.apiUrl ?? resolveDefaultApiUrl());
-  const fetchFn = options?.fetch ?? globalThis.fetch;
-  const nowFn = options?.now ?? (() => new Date());
-
-  async function graphql<T>(
-    viewerToken: string,
-    query: string,
-    variables?: Record<string, unknown>,
-  ): Promise<T> {
-    let response: Response;
-    try {
-      response = await fetchFn(`${apiUrl}api/app`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${viewerToken}`,
-        },
-        body: JSON.stringify({ query, variables: variables ?? {} }),
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new AppApiError(
-        `App API unreachable: ${sanitizeMessage(msg, viewerToken)}`,
-        "UPSTREAM",
-        502,
-      );
-    }
-
-    if (!response.ok) {
-      throw new AppApiError(
-        `App API returned HTTP ${response.status}.`,
-        response.status === 401
-          ? "UNAUTHORIZED"
-          : response.status === 403
-            ? "FORBIDDEN"
-            : "UPSTREAM",
-        response.status === 401 || response.status === 403
-          ? response.status
-          : 502,
-      );
-    }
-
-    let payload: GraphQLPayload<T>;
-    try {
-      payload = (await response.json()) as GraphQLPayload<T>;
-    } catch {
-      throw new AppApiError("Invalid JSON from App API.", "UPSTREAM", 502);
-    }
-
-    if (payload.errors && payload.errors.length > 0) {
-      const first = payload.errors[0];
-      const code = first.extensions?.code || "INTERNAL";
-      const message = sanitizeMessage(
-        payload.errors.map((e) => e.message).join("; "),
-        viewerToken,
-      );
-      throw new AppApiError(message, code, statusForErrorCode(code));
-    }
-    if (!payload.data) {
-      throw new AppApiError("Empty GraphQL data payload.", "UPSTREAM", 502);
-    }
-    return payload.data;
-  }
-
-  async function fetchPlacement(
-    viewerToken: string,
-  ): Promise<PlacementEnvelope> {
-    const data = await graphql<{
-      placementSettings?: {
-        placementId?: string | null;
-        node?: string | null;
-        name?: string;
-        settings?: unknown;
-      } | null;
-    }>(viewerToken, PLACEMENT_SETTINGS_QUERY);
-    const raw = data.placementSettings;
-    if (!raw || !isPlainObject(raw)) {
-      throw new AppApiError(
-        "Placement settings missing from App API.",
-        "INVALID",
-        502,
-      );
-    }
-    let parsedSettings: unknown = raw.settings;
-    if (typeof parsedSettings === "string") {
-      try {
-        parsedSettings = JSON.parse(parsedSettings);
-      } catch {
-        parsedSettings = {};
-      }
-    }
-    return {
-      placementId: raw.placementId ?? null,
-      node:
-        typeof raw.node === "string" && raw.node.trim()
-          ? raw.node.trim()
-          : null,
-      name: raw.name,
-      settings: normalizeSettings(
-        isPlainObject(parsedSettings)
-          ? (parsedSettings as Partial<ReportsPlacementSettings>)
-          : undefined,
-      ),
-    };
-  }
-
-  async function fetchLatestProvenance(
-    viewerToken: string,
-    node: string,
-    collectionName: string,
-    recordId: string,
-  ): Promise<RawProvenance | undefined> {
-    try {
-      const data = await graphql<{
-        recordVersions?: RawRecordVersionItem[];
-      }>(viewerToken, RECORD_VERSIONS_QUERY, {
-        node,
-        collectionName,
-        recordId,
-        limit: 1,
-        offset: 0,
-      });
-      if (
-        !Array.isArray(data.recordVersions) ||
-        data.recordVersions.length === 0
-      ) {
-        return undefined;
-      }
-      return data.recordVersions[0]?.provenance ?? undefined;
-    } catch (err) {
-      if (err instanceof AppApiError && err.code === "NOT_FOUND") {
-        return undefined;
-      }
-      throw err;
-    }
-  }
-
-  async function fetchCollectionMeta(
-    viewerToken: string,
-    node: string,
-    name: string,
-  ): Promise<CollectionMeta | null> {
-    try {
-      const data = await graphql<{
-        collection?: CollectionMeta | null;
-      }>(viewerToken, COLLECTION_META_QUERY, { node, name });
-      if (!data.collection || !isPlainObject(data.collection)) {
-        return null;
-      }
-      return data.collection;
-    } catch (err) {
-      if (err instanceof AppApiError && err.code === "NOT_FOUND") {
-        return null;
-      }
-      throw err;
-    }
-  }
-
-  async function syncMeasurementRetention(
-    viewerToken: string,
-    viewer: ViewerContext,
-    settings: ReportsPlacementSettings,
-    nodesOverride?: string[],
-  ): Promise<{ desiredDays: number; updatedNodes: string[] }> {
-    const desiredDays = retentionMonthsToDays(
-      settings.measurement_retention_months,
-    );
-    const candidates = nodesOverride ?? viewer.readableNodes;
-    const updatedNodes: string[] = [];
-    for (const node of candidates) {
-      if (!viewer.readableNodes.includes(node)) continue;
-      if (!viewer.isTenantAdmin && !viewer.administeredNodes.includes(node)) {
-        continue;
-      }
-      const meta = await fetchCollectionMeta(
-        viewerToken,
-        node,
-        COLLECTIONS.measurement,
-      );
-      if (!meta || meta.retentionDays === desiredDays) {
-        continue;
-      }
-      await graphql(viewerToken, UPDATE_COLLECTION_RETENTION_MUTATION, {
-        node,
-        name: COLLECTIONS.measurement,
-        retentionDays: desiredDays,
-      });
-      updatedNodes.push(node);
-    }
-    return { desiredDays, updatedNodes };
-  }
-
-  async function fetchCollectionRecords<T>(
-    viewerToken: string,
-    node: string,
-    collectionName: string,
-  ): Promise<RecordEntry<T>[]> {
-    const pageLimit = 200;
-    try {
-      const liveRecords: RawRecordItem[] = [];
-      let offset = 0;
-      let fetched = 0;
-      while (true) {
-        const data = await graphql<{
-          records: {
-            records?: RawRecordItem[];
-            total?: number;
-            limit?: number;
-            offset?: number;
-          };
-        }>(viewerToken, RECORDS_QUERY, {
-          node,
-          collectionName,
-          limit: pageLimit,
-          offset,
-        });
-        const page = data.records?.records ?? [];
-        if (page.length === 0) break;
-        fetched += page.length;
-        for (const r of page) {
-          if (!r.deletedAt) liveRecords.push(r);
-        }
-        const total =
-          typeof data.records?.total === "number" &&
-          Number.isFinite(data.records.total)
-            ? data.records.total
-            : NaN;
-        if (Number.isFinite(total) && fetched >= total) break;
-        if (!Number.isFinite(total) && page.length < pageLimit) break;
-        offset += page.length;
-      }
-
-      if (
-        collectionName === COLLECTIONS.kgi ||
-        collectionName === COLLECTIONS.measurement ||
-        collectionName === COLLECTIONS.certification
-      ) {
-        const provenances = await Promise.all(
-          liveRecords.map((r) =>
-            fetchLatestProvenance(viewerToken, node, collectionName, r.id),
-          ),
-        );
-        return liveRecords.map((r, i) =>
-          toRecordEntry<T>(node, r, provenances[i], true),
-        );
-      }
-      return liveRecords.map((r) =>
-        toRecordEntry<T>(node, r, undefined, false),
-      );
-    } catch (err) {
-      if (err instanceof AppApiError && err.code === "NOT_FOUND") {
-        return [];
-      }
-      throw err;
-    }
-  }
-
-  async function loadState(viewerToken: string): Promise<LoadedState> {
-    const placement = await fetchPlacement(viewerToken);
-    const ctx = await graphql<ReportsDataResponse>(
-      viewerToken,
-      REPORTS_DATA_QUERY,
-    );
-    const locale = ctx.settings.viewer.locale || "en";
-    const people = adaptPeople(ctx.people, locale);
-    const selfPerson = people.find((p) => p.id === ctx.settings.viewer.subject);
-    const administeredNodes = Object.entries(selfPerson?.nodeRoles ?? {})
-      .filter(([, role]) => {
-        const lower = role.toLowerCase();
-        return (
-          lower === "admin" ||
-          lower === "administrator" ||
-          lower === "node_admin"
-        );
-      })
-      .map(([node]) => node);
-
-    const settingsNodes = ctx.settings.nodes ?? [];
-    const defaultNode =
-      settingsNodes.find((n) => n.isDefault)?.name ||
-      placement.node ||
-      settingsNodes[0]?.name ||
-      "";
-    const readableNodeSet = new Set<string>(settingsNodes.map((n) => n.name));
-    if (defaultNode) readableNodeSet.add(defaultNode);
-    const readableNodes = [...readableNodeSet];
-
-    const tenantName =
-      ctx.settings.tenant.label?.trim() || ctx.settings.tenant.name;
-    const viewer: ViewerContext = {
-      subject: ctx.settings.viewer.subject,
-      displayName:
-        ctx.settings.viewer.displayName?.trim() || ctx.settings.viewer.subject,
-      timeZone:
-        ctx.settings.viewer.timeZone ||
-        ctx.settings.tenant.defaultTimeZone ||
-        "UTC",
-      locale,
-      tenantName,
-      tenantDefaultTimeZone: ctx.settings.tenant.defaultTimeZone || "UTC",
-      defaultNode,
-      readableNodes,
-      isTenantAdmin: Boolean(selfPerson?.isTenantAdmin),
-      administeredNodes,
-    };
-
-    const rawDecisions = ctx.decisions?.items ?? [];
-    const rawTasks = ctx.tasks?.items ?? [];
-    const rawDuties = ctx.duties?.items ?? [];
-    const rawSpendItems = ctx.spend?.items ?? [];
-
-    const decisions = adaptDecisions(rawDecisions, defaultNode);
-    const tasks = adaptTasks(rawTasks);
-    const duties = adaptDuties(rawDuties, rawTasks, rawSpendItems);
-    const spend = adaptSpend(rawSpendItems, tenantName, duties, people);
-
-    const kgis: RecordEntry<KgiData>[] = [];
-    const kpis: RecordEntry<KpiData>[] = [];
-    const measurements: RecordEntry<MeasurementData>[] = [];
-    const certifications: RecordEntry<CertificationData>[] = [];
-
-    for (const node of readableNodes) {
-      const [nKgis, nKpis, nMeas, nCerts] = await Promise.all([
-        fetchCollectionRecords<KgiData>(viewerToken, node, COLLECTIONS.kgi),
-        fetchCollectionRecords<KpiData>(viewerToken, node, COLLECTIONS.kpi),
-        fetchCollectionRecords<MeasurementData>(
-          viewerToken,
-          node,
-          COLLECTIONS.measurement,
-        ),
-        fetchCollectionRecords<CertificationData>(
-          viewerToken,
-          node,
-          COLLECTIONS.certification,
-        ),
-      ]);
-      kgis.push(...nKgis);
-      kpis.push(...nKpis);
-      measurements.push(...nMeas);
-      certifications.push(...nCerts);
-    }
-
-    const follows = viewer.defaultNode
-      ? await fetchCollectionRecords<FollowData>(
-          viewerToken,
-          viewer.defaultNode,
-          COLLECTIONS.follow,
-        )
-      : [];
-
-    const desiredDays = retentionMonthsToDays(
-      placement.settings.measurement_retention_months,
-    );
-    const adminNodes = readableNodes.filter(
-      (n) => viewer.isTenantAdmin || viewer.administeredNodes.includes(n),
-    );
-    const driftedRetentionNodes: DriftedRetentionNode[] = [];
-    for (const node of adminNodes) {
-      const meta = await fetchCollectionMeta(
-        viewerToken,
-        node,
-        COLLECTIONS.measurement,
-      );
-      if (meta && meta.retentionDays !== desiredDays) {
-        driftedRetentionNodes.push({
-          node,
-          currentDays: meta.retentionDays ?? null,
-          desiredDays,
-        });
-      }
-    }
-
-    const now = nowFn();
-    const previousSnapshot = computePreviousPeriodSnapshot({
-      viewer,
-      now,
-      people,
-      kgis,
-      kpis,
-      measurements,
-    });
-
-    const report = buildReport({
-      viewer,
-      settings: placement.settings,
-      now,
-      people,
-      kgis,
-      kpis,
-      measurements,
-      certifications,
-      decisions,
-      tasks,
-      duties,
-      spend,
-      previousSnapshot,
-    });
-
-    return {
-      placement,
-      viewer,
-      people,
-      kgis,
-      kpis,
-      measurements,
-      certifications,
-      follows,
-      decisions,
-      tasks,
-      duties,
-      spend,
-      previousSnapshot,
-      driftedRetentionNodes,
-      report,
-    };
-  }
+  const apiUrl = options?.apiUrl ?? resolveDefaultApiUrl();
 
   return async function fetch(request: Request): Promise<Response> {
-    const viewerToken = request.headers.get(VIEWER_TOKEN_HEADER)?.trim() || "";
-    if (!viewerToken) {
+    const token = request.headers.get(VIEWER_TOKEN_HEADER)?.trim() || "";
+    if (!token) {
       return htmlResponse(
         renderAlertBanner("Missing viewer session token."),
         401,
       );
     }
-
-    const url = new URL(request.url);
-    const pathname = url.pathname;
-    const method = request.method.toUpperCase();
-
     try {
-      const state = await loadState(viewerToken);
-
-      if (method === "GET" && (pathname === "/" || pathname === "/view")) {
-        return htmlResponse(
-          renderReportHtml(
-            state.report,
-            renderRetentionDriftBanner(state.driftedRetentionNodes),
-          ),
-        );
+      const { pathname } = new URL(request.url);
+      const parts = pathname
+        .split("/")
+        .filter((part) => part !== "")
+        .map(decodeURIComponent);
+      const method = request.method.toUpperCase();
+      if (method !== "GET" && method !== "POST") {
+        throw new AppApiError("Method not allowed.", "INVALID", 405);
       }
-
-      if (method === "GET" && pathname === "/forms/kgi") {
-        return htmlResponse(renderKgiCreateDrawer(state));
+      const form = method === "POST" ? await readForm(request) : null;
+      const page = await ReportsRequest.open(
+        createAppApiClient({
+          apiUrl,
+          token,
+          fetch: options?.fetch ?? globalThis.fetch,
+        }),
+        options?.now ?? (() => new Date()),
+        method === "POST" && pathname === "/open",
+      );
+      if (form) return await page.post(parts, form);
+      if (pathname === "/" || pathname === "/view") return page.page();
+      if (parts[0] === "forms" && (parts.length === 2 || parts.length === 3)) {
+        return page.drawer(parts[1], parts[2] ?? null);
       }
-      if (method === "GET" && pathname === "/forms/kpi") {
-        return htmlResponse(renderKpiCreateDrawer(state));
+      if (pathname === "/duty-template/reports.follow") {
+        return page.followDrawer(null);
       }
-      if (method === "GET" && pathname === "/forms/measurement") {
-        return htmlResponse(renderMeasurementDrawer(state));
-      }
-      if (method === "GET" && pathname === "/forms/follow") {
-        return htmlResponse(renderFollowDrawer(state));
-      }
-      if (method === "GET" && pathname === "/duty-template/reports.follow") {
-        return htmlResponse(renderFollowDrawer(state));
-      }
-
-      const kgiFormMatch = /^\/forms\/kgi\/([^/]+)$/.exec(pathname);
-      if (method === "GET" && kgiFormMatch) {
-        const id = decodeURIComponent(kgiFormMatch[1]);
-        const target = state.kgis.find((k) => k.id === id);
-        if (!target) {
-          return htmlResponse(renderAlertBanner("KGI not found."), 404);
-        }
-        return htmlResponse(renderKgiEditDrawer(target));
-      }
-
-      const kpiFormMatch = /^\/forms\/kpi\/([^/]+)$/.exec(pathname);
-      if (method === "GET" && kpiFormMatch) {
-        const id = decodeURIComponent(kpiFormMatch[1]);
-        const target = state.kpis.find((k) => k.id === id);
-        if (!target) {
-          return htmlResponse(renderAlertBanner("KPI not found."), 404);
-        }
-        return htmlResponse(renderKpiEditDrawer(target));
-      }
-
-      if (method === "POST" && pathname === "/retention/sync") {
-        if (
-          !state.viewer.isTenantAdmin &&
-          state.viewer.administeredNodes.length === 0
-        ) {
-          throw new AppApiError(
-            "Only Tenant Administrators or Node Administrators may update measurement retention.",
-            "FORBIDDEN",
-            403,
-          );
-        }
-        const { desiredDays, updatedNodes } = await syncMeasurementRetention(
-          viewerToken,
-          state.viewer,
-          state.placement.settings,
-        );
-        const refreshed = await loadState(viewerToken);
-        const msg =
-          updatedNodes.length > 0
-            ? `Updated measurement retention to ${desiredDays} days on: ${updatedNodes.join(", ")}.`
-            : `Measurement retention is already set to ${desiredDays} days on all administered Nodes.`;
-        return htmlResponse(
-          renderReportHtml(
-            refreshed.report,
-            renderRetentionDriftBanner(refreshed.driftedRetentionNodes) +
-              renderAlertBanner(msg, "success"),
-          ),
-        );
-      }
-
-      if (method === "POST" && pathname === "/kgis") {
-        const form = await request.formData();
-        const scope = form.get("scope") === "tenant" ? "tenant" : "node";
-        const requestedNode =
-          String(form.get("node") ?? "").trim() || state.viewer.defaultNode;
-        const targetNode =
-          scope === "tenant" ? state.viewer.defaultNode : requestedNode;
-        if (!state.viewer.readableNodes.includes(targetNode)) {
-          throw new AppApiError(
-            "Node is outside your readable view.",
-            "FORBIDDEN",
-            403,
-          );
-        }
-        if (scope === "tenant" && !state.viewer.isTenantAdmin) {
-          throw new AppApiError(
-            "Only Tenant Administrators may set Tenant KGIs.",
-            "FORBIDDEN",
-            403,
-          );
-        }
-        if (
-          scope === "node" &&
-          !state.viewer.isTenantAdmin &&
-          !state.viewer.administeredNodes.includes(targetNode)
-        ) {
-          throw new AppApiError(
-            `Only administrators of ${targetNode} may set its Node KGIs.`,
-            "FORBIDDEN",
-            403,
-          );
-        }
-        const peopleById = new Map(state.people.map((p) => [p.id, p]));
-        const limitCheck = checkLimitForCreate({
-          kind: scope === "tenant" ? "tenant_kgi" : "node_kgi",
-          targetId: targetNode,
-          limits: state.placement.settings.limits,
-          existingKgis: state.kgis,
-          existingKpis: state.kpis,
-          defaultNode: state.viewer.defaultNode,
-          peopleById,
-        });
-        if (!limitCheck.allowed) {
-          return htmlResponse(
-            renderReportHtml(
-              state.report,
-              renderAlertBanner(limitCheck.message || "KGI limit reached."),
-            ),
-            422,
-          );
-        }
-        const name = String(form.get("name") ?? "").trim();
-        const unit = String(form.get("unit") ?? "").trim() || "tasks";
-        if (!name) {
-          throw new AppApiError("KGI name is required.", "INVALID", 422);
-        }
-        const direction = String(
-          form.get("direction") ?? "higher_is_better",
-        ) as Direction;
-        const period = String(form.get("period") ?? "month") as IndicatorPeriod;
-        const aggregation = String(
-          form.get("aggregation") ?? "sum",
-        ) as IndicatorAggregation;
-        const measurementMethod = String(
-          form.get("measurement_method") ?? "certified_script",
-        ) as MeasurementMethod;
-        if (
-          !VALID_DIRECTIONS.has(direction) ||
-          !VALID_PERIODS.has(period) ||
-          !VALID_AGGREGATIONS.has(aggregation) ||
-          !VALID_METHODS.has(measurementMethod)
-        ) {
-          throw new AppApiError("Invalid KGI configuration.", "INVALID", 422);
-        }
-        const data: KgiData = {
-          scope,
-          name,
-          unit,
-          direction,
-          target: parseFiniteNumber(form.get("target"), "Target"),
-          period,
-          deadline: String(form.get("deadline") ?? "").trim() || null,
-          aggregation,
-          timeZone:
-            String(form.get("time_zone") ?? "").trim() ||
-            effectiveTimeZone(state.viewer),
-          measurementMethod,
-          successorId: String(form.get("successor_id") ?? "").trim() || null,
-          ownerId: state.viewer.subject,
-          paceThreshold: parseOptionalNumber(form.get("pace_threshold")) ?? 0.2,
-          status: "active",
-        };
-        await graphql(viewerToken, INSERT_RECORD_MUTATION, {
-          node: targetNode,
-          collectionName: COLLECTIONS.kgi,
-          data,
-        });
-        if (state.driftedRetentionNodes.length > 0) {
-          await syncMeasurementRetention(
-            viewerToken,
-            state.viewer,
-            state.placement.settings,
-            state.driftedRetentionNodes.map((n) => n.node),
-          );
-        }
-        const refreshed = await loadState(viewerToken);
-        return htmlResponse(
-          renderReportHtml(
-            refreshed.report,
-            renderAlertBanner(`Created KGI "${name}".`, "success"),
-          ),
-        );
-      }
-
-      const kgiEditMatch = /^\/kgis\/([^/]+)\/edit$/.exec(pathname);
-      if (method === "POST" && kgiEditMatch) {
-        const id = decodeURIComponent(kgiEditMatch[1]);
-        const target = state.kgis.find((k) => k.id === id);
-        if (!target) {
-          return htmlResponse(renderAlertBanner("KGI not found."), 404);
-        }
-        if (
-          target.data.scope === "tenant"
-            ? !state.viewer.isTenantAdmin
-            : !state.viewer.isTenantAdmin &&
-              !state.viewer.administeredNodes.includes(target.node)
-        ) {
-          throw new AppApiError(
-            "Not authorized to edit this KGI.",
-            "FORBIDDEN",
-            403,
-          );
-        }
-        if (target.data.status === "ended") {
-          return htmlResponse(
-            renderReportHtml(
-              state.report,
-              renderAlertBanner("Ended KGIs cannot be edited or reopened."),
-            ),
-            422,
-          );
-        }
-        const form = await request.formData();
-        const expectedVersion = Number(
-          form.get("expected_version") ?? target.version,
-        );
-        const patch: Record<string, unknown> = {};
-        const targetVal = parseOptionalNumber(form.get("target"));
-        if (targetVal !== null) patch.target = targetVal;
-        const thresholdVal = parseOptionalNumber(form.get("pace_threshold"));
-        if (thresholdVal !== null && thresholdVal > 0 && thresholdVal <= 1) {
-          patch.paceThreshold = thresholdVal;
-        }
-        const successorRaw = form.get("successor_id");
-        if (typeof successorRaw === "string") {
-          patch.successorId = successorRaw.trim() || null;
-        }
-        await graphql(viewerToken, UPDATE_RECORD_MUTATION, {
-          node: target.node,
-          collectionName: COLLECTIONS.kgi,
-          id: target.id,
-          expectedVersion,
-          patch,
-        });
-        const refreshed = await loadState(viewerToken);
-        return htmlResponse(
-          renderReportHtml(
-            refreshed.report,
-            renderAlertBanner(`Updated KGI "${target.data.name}".`, "success"),
-          ),
-        );
-      }
-
-      const kgiEndMatch = /^\/kgis\/([^/]+)\/end$/.exec(pathname);
-      if (method === "POST" && kgiEndMatch) {
-        const id = decodeURIComponent(kgiEndMatch[1]);
-        const target = state.kgis.find((k) => k.id === id);
-        if (!target) {
-          return htmlResponse(renderAlertBanner("KGI not found."), 404);
-        }
-        if (
-          target.data.scope === "tenant"
-            ? !state.viewer.isTenantAdmin
-            : !state.viewer.isTenantAdmin &&
-              !state.viewer.administeredNodes.includes(target.node)
-        ) {
-          throw new AppApiError(
-            "Not authorized to end this KGI.",
-            "FORBIDDEN",
-            403,
-          );
-        }
-        if (target.data.status === "ended") {
-          return htmlResponse(
-            renderReportHtml(
-              state.report,
-              renderAlertBanner("KGI is already ended.", "warning"),
-            ),
-            422,
-          );
-        }
-        await graphql(viewerToken, UPDATE_RECORD_MUTATION, {
-          node: target.node,
-          collectionName: COLLECTIONS.kgi,
-          id: target.id,
-          expectedVersion: target.version,
-          patch: {
-            status: "ended",
-            endedAt: nowFn().toISOString(),
-            endedBy: state.viewer.subject,
-          },
-        });
-        const refreshed = await loadState(viewerToken);
-        return htmlResponse(
-          renderReportHtml(
-            refreshed.report,
-            renderAlertBanner(
-              `Ended KGI "${target.data.name}". Linked KPIs now show "KGI ended".`,
-              "success",
-            ),
-          ),
-        );
-      }
-
-      const kgiTakeoverMatch = /^\/kgis\/([^/]+)\/takeover$/.exec(pathname);
-      if (method === "POST" && kgiTakeoverMatch) {
-        const id = decodeURIComponent(kgiTakeoverMatch[1]);
-        const target = state.kgis.find((k) => k.id === id);
-        if (!target) {
-          return htmlResponse(renderAlertBanner("KGI not found."), 404);
-        }
-        if (
-          !canViewerDecideKgiTakeover(
-            { node: target.node, scope: target.data.scope },
-            state.viewer,
-          )
-        ) {
-          throw new AppApiError(
-            "Not authorized to take over this KGI.",
-            "FORBIDDEN",
-            403,
-          );
-        }
-        await graphql(viewerToken, UPDATE_RECORD_MUTATION, {
-          node: target.node,
-          collectionName: COLLECTIONS.kgi,
-          id: target.id,
-          expectedVersion: target.version,
-          patch: { ownerId: state.viewer.subject },
-        });
-        const refreshed = await loadState(viewerToken);
-        return htmlResponse(
-          renderReportHtml(
-            refreshed.report,
-            renderAlertBanner(
-              `Took over KGI "${target.data.name}".`,
-              "success",
-            ),
-          ),
-        );
-      }
-
-      const kgiCertifyMatch = /^\/kgis\/([^/]+)\/certify$/.exec(pathname);
-      if (method === "POST" && kgiCertifyMatch) {
-        const id = decodeURIComponent(kgiCertifyMatch[1]);
-        const target = state.kgis.find((k) => k.id === id);
-        if (!target) {
-          return htmlResponse(renderAlertBanner("KGI not found."), 404);
-        }
-        const canCertify =
-          target.data.scope === "tenant"
-            ? state.viewer.isTenantAdmin
-            : state.viewer.isTenantAdmin ||
-              state.viewer.administeredNodes.includes(target.node);
-        if (!canCertify) {
-          throw new AppApiError(
-            "Only Tenant Administrators (or the Node's Administrators for Node KGIs) may certify KGI measurements.",
-            "FORBIDDEN",
-            403,
-          );
-        }
-        const cert: CertificationData = {
-          targetKind: "kgi",
-          kgiId: target.id,
-          certifiedVersion: target.version,
-          certifiedBy: state.viewer.subject,
-          certifiedAt: nowFn().toISOString(),
-          certifierRole: state.viewer.isTenantAdmin
-            ? "tenant_admin"
-            : "node_admin",
-          snapshot: {
-            unit: target.data.unit,
-            direction: target.data.direction,
-            period: target.data.period,
-            aggregation: target.data.aggregation,
-            measurementMethod: target.data.measurementMethod,
-            scriptToolVersion: target.data.scriptToolVersion ?? null,
-            marketplaceVersion: target.data.marketplaceVersion ?? null,
-          },
-        };
-        await graphql(viewerToken, INSERT_RECORD_MUTATION, {
-          node: target.node,
-          collectionName: COLLECTIONS.certification,
-          data: cert,
-        });
-        const refreshed = await loadState(viewerToken);
-        return htmlResponse(
-          renderReportHtml(
-            refreshed.report,
-            renderAlertBanner(
-              `Certified KGI "${target.data.name}" measurement at v${target.version}.`,
-              "success",
-            ),
-          ),
-        );
-      }
-
-      if (method === "POST" && pathname === "/kpis") {
-        const form = await request.formData();
-        const dutyId = String(form.get("duty_id") ?? "").trim();
-        const kgiId = String(form.get("kgi_id") ?? "").trim();
-        const node =
-          String(form.get("node") ?? "").trim() || state.viewer.defaultNode;
-        if (!state.viewer.readableNodes.includes(node)) {
-          throw new AppApiError(
-            "Node is outside your readable view.",
-            "FORBIDDEN",
-            403,
-          );
-        }
-        const name = String(form.get("name") ?? "").trim();
-        if (!dutyId || !kgiId || !name) {
-          throw new AppApiError(
-            "Name, KGI, and Duty are required.",
-            "INVALID",
-            422,
-          );
-        }
-        const peopleById = new Map(state.people.map((p) => [p.id, p]));
-        const limitCheck = checkLimitForCreate({
-          kind: "duty_kpi",
-          targetId: dutyId,
-          limits: state.placement.settings.limits,
-          existingKgis: state.kgis,
-          existingKpis: state.kpis,
-          defaultNode: state.viewer.defaultNode,
-          peopleById,
-        });
-        if (!limitCheck.allowed) {
-          return htmlResponse(
-            renderReportHtml(
-              state.report,
-              renderAlertBanner(
-                limitCheck.message || "Duty KPI limit reached.",
-              ),
-            ),
-            422,
-          );
-        }
-        const data: KpiData = {
-          name,
-          unit: String(form.get("unit") ?? "").trim() || "tasks",
-          direction: String(
-            form.get("direction") ?? "higher_is_better",
-          ) as Direction,
-          target: parseFiniteNumber(form.get("target"), "Target"),
-          period: String(form.get("period") ?? "month") as IndicatorPeriod,
-          aggregation: String(
-            form.get("aggregation") ?? "sum",
-          ) as IndicatorAggregation,
-          timeZone: effectiveTimeZone(state.viewer),
-          measurementMethod: String(
-            form.get("measurement_method") ?? "certified_script",
-          ) as MeasurementMethod,
-          kgiId,
-          dutyId,
-          status: "active",
-        };
-        await graphql(viewerToken, INSERT_RECORD_MUTATION, {
-          node,
-          collectionName: COLLECTIONS.kpi,
-          data,
-        });
-        const refreshed = await loadState(viewerToken);
-        return htmlResponse(
-          renderReportHtml(
-            refreshed.report,
-            renderAlertBanner(
-              `Created KPI "${name}" (uncertified until reviewed).`,
-              "success",
-            ),
-          ),
-        );
-      }
-
-      const kpiEditMatch = /^\/kpis\/([^/]+)\/edit$/.exec(pathname);
-      if (method === "POST" && kpiEditMatch) {
-        const id = decodeURIComponent(kpiEditMatch[1]);
-        const target = state.kpis.find((k) => k.id === id);
-        if (!target) {
-          return htmlResponse(renderAlertBanner("KPI not found."), 404);
-        }
-        const form = await request.formData();
-        const expectedVersion = Number(
-          form.get("expected_version") ?? target.version,
-        );
-        const patch: Record<string, unknown> = {};
-        const targetVal = parseOptionalNumber(form.get("target"));
-        if (targetVal !== null) patch.target = targetVal;
-        const unitRaw = String(form.get("unit") ?? "").trim();
-        if (unitRaw) patch.unit = unitRaw;
-        const directionRaw = String(form.get("direction") ?? "").trim();
-        if (VALID_DIRECTIONS.has(directionRaw as Direction)) {
-          patch.direction = directionRaw;
-        }
-        const periodRaw = String(form.get("period") ?? "").trim();
-        if (VALID_PERIODS.has(periodRaw as IndicatorPeriod)) {
-          patch.period = periodRaw;
-        }
-        const aggRaw = String(form.get("aggregation") ?? "").trim();
-        if (VALID_AGGREGATIONS.has(aggRaw as IndicatorAggregation)) {
-          patch.aggregation = aggRaw;
-        }
-        const kgiRaw = String(form.get("kgi_id") ?? "").trim();
-        if (kgiRaw) patch.kgiId = kgiRaw;
-        const methodRaw = String(form.get("measurement_method") ?? "").trim();
-        if (VALID_METHODS.has(methodRaw as MeasurementMethod)) {
-          patch.measurementMethod = methodRaw;
-        }
-        const scriptRaw = form.get("script_tool_version");
-        if (typeof scriptRaw === "string") {
-          patch.scriptToolVersion = scriptRaw.trim() || null;
-        }
-        const marketRaw = form.get("marketplace_version");
-        if (typeof marketRaw === "string") {
-          patch.marketplaceVersion = marketRaw.trim() || null;
-        }
-        await graphql(viewerToken, UPDATE_RECORD_MUTATION, {
-          node: target.node,
-          collectionName: COLLECTIONS.kpi,
-          id: target.id,
-          expectedVersion,
-          patch,
-        });
-        const refreshed = await loadState(viewerToken);
-        return htmlResponse(
-          renderReportHtml(
-            refreshed.report,
-            renderAlertBanner(`Updated KPI "${target.data.name}".`, "success"),
-          ),
-        );
-      }
-
-      const kpiCertifyMatch = /^\/kpis\/([^/]+)\/certify$/.exec(pathname);
-      if (method === "POST" && kpiCertifyMatch) {
-        const id = decodeURIComponent(kpiCertifyMatch[1]);
-        const target = state.kpis.find((k) => k.id === id);
-        if (!target) {
-          return htmlResponse(renderAlertBanner("KPI not found."), 404);
-        }
-        const canCertify =
-          state.viewer.isTenantAdmin ||
-          state.viewer.administeredNodes.includes(target.node);
-        if (!canCertify) {
-          throw new AppApiError(
-            "Only Tenant Administrators or the Duty's Node Administrators may certify KPIs.",
-            "FORBIDDEN",
-            403,
-          );
-        }
-        const cert: CertificationData = {
-          targetKind: "kpi",
-          kpiId: target.id,
-          certifiedVersion: target.version,
-          certifiedBy: state.viewer.subject,
-          certifiedAt: nowFn().toISOString(),
-          certifierRole: state.viewer.isTenantAdmin
-            ? "tenant_admin"
-            : "node_admin",
-          snapshot: {
-            unit: target.data.unit,
-            direction: target.data.direction,
-            period: target.data.period,
-            aggregation: target.data.aggregation,
-            kgiId: target.data.kgiId,
-            measurementMethod: target.data.measurementMethod,
-            scriptToolVersion: target.data.scriptToolVersion ?? null,
-            marketplaceVersion: target.data.marketplaceVersion ?? null,
-          },
-        };
-        await graphql(viewerToken, INSERT_RECORD_MUTATION, {
-          node: target.node,
-          collectionName: COLLECTIONS.certification,
-          data: cert,
-        });
-        const refreshed = await loadState(viewerToken);
-        return htmlResponse(
-          renderReportHtml(
-            refreshed.report,
-            renderAlertBanner(
-              `Certified KPI "${target.data.name}" at v${target.version}.`,
-              "success",
-            ),
-          ),
-        );
-      }
-
-      if (method === "POST" && pathname === "/measurements") {
-        const form = await request.formData();
-        const rawRef = String(form.get("indicator_ref") ?? "");
-        const sep = rawRef.indexOf("|");
-        if (sep <= 0) {
-          throw new AppApiError("Select an indicator.", "INVALID", 422);
-        }
-        const node = rawRef.slice(0, sep).trim();
-        const indicatorId = rawRef.slice(sep + 1).trim();
-        if (!node || !indicatorId) {
-          throw new AppApiError("Select an indicator.", "INVALID", 422);
-        }
-        if (!state.viewer.readableNodes.includes(node)) {
-          throw new AppApiError(
-            "Node is outside your readable view.",
-            "FORBIDDEN",
-            403,
-          );
-        }
-        const value = parseFiniteNumber(form.get("value"), "Value");
-        const data: MeasurementData = {
-          indicatorId,
-          value,
-          unit: String(form.get("unit") ?? "").trim() || "tasks",
-          status: "ok",
-          measuredAt: nowFn().toISOString(),
-          sourceKind: "manual",
-        };
-        await graphql(viewerToken, INSERT_RECORD_MUTATION, {
-          node,
-          collectionName: COLLECTIONS.measurement,
-          data,
-        });
-        await syncMeasurementRetention(
-          viewerToken,
-          state.viewer,
-          state.placement.settings,
-          [
-            ...new Set([
-              node,
-              ...state.driftedRetentionNodes.map((n) => n.node),
-            ]),
-          ],
-        );
-        const refreshed = await loadState(viewerToken);
-        return htmlResponse(
-          renderReportHtml(
-            refreshed.report,
-            renderAlertBanner(
-              `Recorded manual measurement (${value}).`,
-              "success",
-            ),
-          ),
-        );
-      }
-
-      if (method === "POST" && pathname === "/follows") {
-        const form = await request.formData();
-        const mode =
-          form.get("mode") === "selected" ? "selected" : "all_followed";
-        const batchRaw = parseOptionalNumber(form.get("batch_minutes"));
-        const batchMinutes =
-          batchRaw !== null
-            ? Math.min(10_080, Math.max(1, Math.trunc(batchRaw)))
-            : state.placement.settings.default_follow_rules
-                .default_batch_minutes;
-        const everyTime = form.get("every_time") === "true";
-        const defaults = defaultFollowTargets(
-          state.viewer,
-          state.report.kgis,
-          state.duties,
-          state.placement.settings.default_follow_rules,
-        );
-        const existing = state.follows.find(
-          (f) => f.data.subject === state.viewer.subject,
-        );
-        const payload: FollowData = {
-          subject: state.viewer.subject,
-          mode,
-          kgiIds: defaults.kgiIds,
-          nodeIds: state.viewer.administeredNodes,
-          dutyIds: defaults.dutyIds,
-          batchMinutes,
-          everyTime,
-        };
-        if (existing) {
-          await graphql(viewerToken, UPDATE_RECORD_MUTATION, {
-            node: state.viewer.defaultNode,
-            collectionName: COLLECTIONS.follow,
-            id: existing.id,
-            expectedVersion: existing.version,
-            patch: payload,
-          });
-        } else {
-          await graphql(viewerToken, INSERT_RECORD_MUTATION, {
-            node: state.viewer.defaultNode,
-            collectionName: COLLECTIONS.follow,
-            data: payload,
-          });
-        }
-        const refreshed = await loadState(viewerToken);
-        return htmlResponse(
-          renderReportHtml(
-            refreshed.report,
-            renderAlertBanner(
-              `Saved follow preferences in default Node "${state.viewer.defaultNode}".`,
-              "success",
-            ),
-          ),
-        );
-      }
-
-      return htmlResponse(renderAlertBanner("Not found."), 404);
+      throw notFound("Not found.");
     } catch (err) {
       if (err instanceof AppApiError) {
         return htmlResponse(renderAlertBanner(err.message), err.status);
       }
-      const msg = err instanceof Error ? err.message : String(err);
+      const message = err instanceof Error ? err.message : String(err);
       return htmlResponse(
-        renderAlertBanner(sanitizeMessage(msg, viewerToken)),
+        renderAlertBanner(message.replaceAll(token, "[redacted]")),
         500,
       );
     }

@@ -693,3 +693,13 @@ details:not([open]) .rp-caret::before {
     grid-template-columns: 1fr;
   }
 }
+
+.rp-alert[hidden] {
+  display: none;
+}
+
+fieldset.rp-field {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
