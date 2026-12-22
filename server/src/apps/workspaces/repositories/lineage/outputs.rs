@@ -19,7 +19,7 @@ use crate::{
 };
 use aidash_domain::{
 	Message, Task,
-	deliverable::{Completion, OutsideVersion},
+	deliverable::{Completion, DriveVersionRef, OutsideVersion},
 	settlement::{
 		AttemptId, ConfirmedResult, DeliverableBinding, DeliverableId, DeliverableKind,
 		LineageGraph, ProducedDeliverable, Sha256Digest,
@@ -874,6 +874,65 @@ pub(crate) async fn made_in(
 		.collect())
 }
 
+/// The Deliverables that `attachments` and the files of `drive_versions` are,
+/// whoever made them.
+pub(crate) async fn published_in(
+	tx: &mut dyn TransactionExecutor,
+	graph: &LineageGraph,
+	attachments: &[Uuid],
+	drive_versions: &[DriveVersionRef],
+) -> Result<BTreeSet<DeliverableId>> {
+	let mut published: BTreeSet<DeliverableId> = attached_in(tx, attachments)
+		.await?
+		.iter()
+		.filter_map(|file| file.known_in(graph))
+		.collect();
+	let in_version = |binding: &DeliverableBinding| {
+		matches!(
+			binding,
+			DeliverableBinding::DriveVersion { drive_id, version, normalized_path, .. }
+				if drive_versions.iter().any(|published| {
+					published.drive_id == *drive_id
+						&& published.version == *version
+						&& published.paths.contains(normalized_path)
+				})
+		)
+	};
+	if !drive_versions.is_empty() {
+		published.extend(
+			graph
+				.produced()
+				.keys()
+				.filter(|id| graph.bindings_for(**id).iter().any(in_version)),
+		);
+	}
+	Ok(published)
+}
+
+/// What `completion` of `task` answers for: all that the current attempt made, and
+/// every file the completion publishes or attaches, whoever made it. A file of
+/// another Task that the attempt only passed on in an earlier Message is left out
+/// on purpose. It went to whoever that Message was for, whose own work rests on it.
+/// An Outside Version is always the work of the Run that declares it.
+pub(crate) async fn completed_in(
+	tx: &mut dyn TransactionExecutor,
+	graph: &LineageGraph,
+	task: Uuid,
+	completion: &Completion,
+) -> Result<BTreeSet<DeliverableId>> {
+	let mut all = made_in(&mut *tx, graph, task).await?;
+	all.extend(
+		published_in(
+			tx,
+			graph,
+			&completion.attachments,
+			&completion.deliverable.drive_versions,
+		)
+		.await?,
+	);
+	Ok(all)
+}
+
 /// Everything `task` handed over so far on its current attempt: what it made, and
 /// the files of others that it published, attached or passed on.
 pub(crate) async fn handed_over_in(
@@ -1156,35 +1215,18 @@ pub(crate) async fn hand_over_completion_in(
 		return Ok(());
 	};
 	let graph = load_graph_in(&mut *tx, tenant, root).await?;
-	let mut handed: BTreeSet<DeliverableId> = attached_in(&mut *tx, &completion.attachments)
-		.await?
-		.iter()
-		.filter_map(|file| file.known_in(&graph))
-		.collect();
+	let mut handed = published_in(
+		&mut *tx,
+		&graph,
+		&completion.attachments,
+		&completion.deliverable.drive_versions,
+	)
+	.await?;
 	for version in &completion.deliverable.outside_versions {
 		handed.insert(Output::outside(version).id(attempt)?);
 	}
 	handed.insert(DeliverableId::of_output(attempt, ITEM_RESULT));
 	handed.retain(|id| graph.produced().contains_key(id));
-	let published = |binding: &DeliverableBinding| {
-		matches!(
-			binding,
-			DeliverableBinding::DriveVersion { drive_id, version, normalized_path, .. }
-				if completion.deliverable.drive_versions.iter().any(|published| {
-					published.drive_id == *drive_id
-						&& published.version == *version
-						&& published.paths.contains(normalized_path)
-				})
-		)
-	};
-	if !completion.deliverable.drive_versions.is_empty() {
-		handed.extend(
-			graph
-				.produced()
-				.keys()
-				.filter(|id| graph.bindings_for(**id).iter().any(published)),
-		);
-	}
 	hand_over_in(tx, tenant, root, completion.message_id, handed).await
 }
 

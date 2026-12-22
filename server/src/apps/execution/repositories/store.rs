@@ -2758,6 +2758,7 @@ impl Store {
 			crate::authorization::execution::conductor::plan::require_finished(
 				&mut **tx,
 				t.thread_id,
+				&completion,
 			)
 			.await?;
 		}

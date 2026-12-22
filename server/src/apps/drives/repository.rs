@@ -1382,7 +1382,8 @@ pub(crate) async fn publish_test_file(access: &mut Access) -> drive::FileEvidenc
 }
 
 /// Publish new one-byte files in one version, as the work of `producer`, a Task
-/// and its Run. Each digest repeats the given character.
+/// and its Run. Each digest repeats the given character. Each file is published
+/// from the same path in the sandbox of its producer.
 #[cfg(test)]
 pub(crate) async fn publish_test_files(
 	access: &mut Access,
@@ -1414,6 +1415,17 @@ pub(crate) async fn publish_test_files(
 			index: false,
 		});
 	}
+	let sources: BTreeMap<String, lineage::outputs::Source> = files
+		.iter()
+		.map(|(path, content)| {
+			let source = lineage::outputs::Source::Sandbox {
+				path: (*path).into(),
+				digest: content.to_string().repeat(64),
+				bytes: Some(1),
+			};
+			((*path).into(), source)
+		})
+		.collect();
 	let publication = publish(
 		access.tx.native_mut(),
 		&drive,
@@ -1426,7 +1438,7 @@ pub(crate) async fn publish_test_files(
 			task_id: producer.map(|(task, _)| task),
 			run_id: producer.map(|(_, run)| run),
 			operation_id: None,
-			sources: None,
+			sources: producer.is_some().then_some(&sources),
 		},
 	)
 	.await

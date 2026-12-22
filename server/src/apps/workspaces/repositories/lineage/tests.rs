@@ -650,7 +650,7 @@ async fn running_task_continues_while_parent_completion_blocked_and_snapshot_sho
 		.unwrap()
 		.execution = Execution::Finished;
 	store_plan_json(access.tx.native_mut(), card, &all_finished).await;
-	let err = plan::require_finished(&mut **access.tx, card)
+	let err = plan::require_finished(&mut **access.tx, card, &answer(root_task))
 		.await
 		.expect_err("parent completion must be blocked by unwaived taint");
 	assert!(
@@ -1021,6 +1021,11 @@ async fn count_messages(
 		.unwrap()
 }
 
+/// A completion of the Root that publishes and attaches nothing.
+fn answer(root_task: Uuid) -> Completion {
+	Completion::new(root_task, "done", "All done.".into(), None)
+}
+
 fn finished_entry(id: &str) -> PlanEntry {
 	PlanEntry {
 		task: planned_task(id, vec![]),
@@ -1187,7 +1192,7 @@ async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root
 		.unwrap();
 	}
 	store_plan_json(access.tx.native_mut(), card, &plan).await;
-	plan::require_finished(&mut **access.tx, card)
+	plan::require_finished(&mut **access.tx, card, &answer(root_task))
 		.await
 		.expect("nothing is wrong yet");
 	access.finish(Ok::<_, Error>(())).await.unwrap();
@@ -1252,7 +1257,7 @@ async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root
 		);
 	}
 	assert!(
-		plan::require_finished(&mut **access.tx, card)
+		plan::require_finished(&mut **access.tx, card, &answer(root_task))
 			.await
 			.unwrap_err()
 			.to_string()
@@ -1261,7 +1266,7 @@ async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root
 	// Once the work on the wrong file has left the plan, the Root may complete.
 	plan.entries.get_mut("use_a").unwrap().retired = Some("Uses the wrong file".into());
 	store_plan_json(access.tx.native_mut(), card, &plan).await;
-	plan::require_finished(&mut **access.tx, card)
+	plan::require_finished(&mut **access.tx, card, &answer(root_task))
 		.await
 		.unwrap();
 	close_goal_met(access.tx.native_mut(), card, root_task).await;
@@ -1521,6 +1526,157 @@ async fn attachment_row(
 	.await
 	.unwrap();
 	id
+}
+
+/// The Root answers for a file it publishes or attaches although a Task that has
+/// left the plan made it. One it only passed on in a Message is not its answer.
+#[rstest]
+#[tokio::test]
+async fn the_root_answers_for_files_it_hands_on_from_a_retired_task(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-handed-on").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "Reused files").await;
+	let root_task = root_run.task_id;
+	let (earlier, earlier_run) = producing_task(&env, &mut tx, card, root_task).await;
+	let space_id = crate::apps::workspaces::repositories::scratch::thread_space_id(
+		tx.as_mut(),
+		&env.tenant,
+		card,
+	)
+	.await
+	.unwrap();
+	let folded = |path: &str, content: &str| outputs::Output {
+		place: outputs::Place::SpaceBase {
+			space_id,
+			path: path.into(),
+		},
+		digest: Some(content.repeat(64)),
+		bytes: Some(1),
+	};
+	let theirs = outputs::record_in(
+		tx.as_mut(),
+		&env.tenant,
+		earlier.id,
+		Some(earlier_run.id),
+		&[folded("out/a.csv", "a"), folded("out/b.csv", "b")],
+	)
+	.await
+	.unwrap();
+	let retired = PlanEntry {
+		retired: Some("No longer needed".into()),
+		..finished_entry("collect")
+	};
+	let plan = ActivePlan {
+		revision: 1,
+		entries: BTreeMap::from([("collect".into(), retired)]),
+	};
+	store_plan_json(&mut tx, card, &plan).await;
+
+	// The Root passes `b.csv` on in a Message.
+	let attachment = attachment_row(tx.as_mut(), &env.tenant, card, 'b').await;
+	outputs::record_attached_in(
+		tx.as_mut(),
+		&env.tenant,
+		&outputs::AttachedFile {
+			task: root_task,
+			run: Some(root_run.id),
+			path: "out/b.csv",
+			digest: &"b".repeat(64),
+			bytes: 1,
+			thread: card,
+			attachment,
+		},
+	)
+	.await
+	.unwrap();
+	let note = Message::insert_fixture(
+		tx.as_mut(),
+		card,
+		aidash_domain::tool::conductor::ID,
+		"For your review.",
+		"passed-on",
+		Some(root_run.id),
+	)
+	.await
+	.unwrap();
+	outputs::hand_over_attachments_in(tx.as_mut(), &env.tenant, card, note.id, &[attachment])
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	// It publishes `a.csv` as it lies in the Space Base.
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let published = crate::apps::drives::repository::publish_test_files(
+		&mut access,
+		Some((root_task, root_run.id)),
+		&[("out/a.csv", 'a')],
+	)
+	.await;
+	let mut publishing = answer(root_task);
+	publishing.deliverable.drive_versions = vec![published.clone()];
+	let mut attaching = answer(root_task);
+	attaching.attachments = vec![attachment];
+	for completion in [&publishing, &attaching] {
+		plan::require_finished(&mut **access.tx, card, completion)
+			.await
+			.expect("nothing is wrong yet");
+	}
+
+	apply_replace_in(
+		&mut **access.tx,
+		&env.tenant,
+		root_task,
+		"collect",
+		&[theirs[1]],
+		Uuid::new_v4(),
+		&NonEmptyReason::parse("b.csv has the wrong month").unwrap(),
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	plan::require_finished(&mut **access.tx, card, &publishing)
+		.await
+		.expect("the completion neither publishes nor attaches b.csv");
+	assert!(
+		plan::require_finished(&mut **access.tx, card, &attaching)
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("Deliverable Taint")
+	);
+
+	// A person corrects the version that the Root published.
+	let tainted = apply_correction_request_in(
+		&mut **access.tx,
+		&env.tenant,
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		std::slice::from_ref(&published),
+		&[],
+		&NonEmptyReason::parse("The second column is wrong").unwrap(),
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		tainted
+			.iter()
+			.map(|(root, record)| (*root, record.deliverable_id))
+			.collect::<Vec<_>>(),
+		[(root_task, theirs[0])],
+		"the published file is the one the retired Task made"
+	);
+	assert!(
+		plan::require_finished(&mut **access.tx, card, &publishing)
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("Deliverable Taint")
+	);
+	access.finish(Ok::<_, Error>(())).await.unwrap();
 }
 
 /// Work that rests on one file of an attempt is held for that file only, wherever

@@ -542,18 +542,15 @@ async fn has_pending_observation(tx: &mut dyn TransactionExecutor, run: Uuid) ->
 	Ok(pending.is_some())
 }
 
-/// What the Root's completion rests on now: the output of its own attempt, and
-/// for each Task still in the plan what it took in and what was confirmed of it
-/// last. A replaced Task and an earlier confirmation are history.
-async fn current_work(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	root_task: Uuid,
+/// What the Root's completion rests on now: `own`, which is what the Root itself
+/// answers for, and for each Task still in the plan what it took in and what was
+/// confirmed of it last. A replaced Task and an earlier confirmation are history.
+fn current_work(
+	graph: &aidash_domain::settlement::LineageGraph,
+	own: BTreeSet<aidash_domain::settlement::DeliverableId>,
 	state: &State,
-) -> Result<BTreeSet<aidash_domain::settlement::DeliverableId>> {
-	use crate::apps::workspaces::repositories::lineage;
-	let graph = lineage::load_graph_in(&mut *tx, tenant, root_task).await?;
-	let mut current = lineage::outputs::made_in(tx, &graph, root_task).await?;
+) -> BTreeSet<aidash_domain::settlement::DeliverableId> {
+	let mut current = own;
 	let mut latest: BTreeMap<(&str, &str), Uuid> = BTreeMap::new();
 	for result in &state.results {
 		latest.insert((&result.task, &result.name), result.version);
@@ -582,21 +579,44 @@ async fn current_work(
 			current.extend(confirmed);
 		}
 	}
-	Ok(current)
+	current
 }
 
-/// What the completion of `root_task`, conducted in `thread`, rests on now.
+/// What a completion of `root_task`, conducted in `thread`, may rest on now. The
+/// completion is not written yet, so every file the Root handed over counts, and
+/// every one it published.
 pub(super) async fn current_deliverables(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task: Uuid,
 	thread: Uuid,
 ) -> Result<BTreeSet<aidash_domain::settlement::DeliverableId>> {
+	use crate::apps::workspaces::repositories::lineage;
 	let state = stored(&mut *tx, thread).await?;
-	current_work(tx, tenant, root_task, &state).await
+	let graph = lineage::load_graph_in(&mut *tx, tenant, root_task).await?;
+	let versions: Vec<_> =
+		crate::apps::drives::repository::published_versions(&mut *tx, tenant, root_task)
+			.await?
+			.into_iter()
+			.map(|version| aidash_domain::deliverable::DriveVersionRef {
+				drive_id: version.drive_id,
+				version: version.version,
+				paths: version.paths,
+			})
+			.collect();
+	let mut own = lineage::outputs::handed_over_in(&mut *tx, &graph, root_task).await?;
+	own.extend(lineage::outputs::published_in(tx, &graph, &[], &versions).await?);
+	Ok(current_work(&graph, own, &state))
 }
 
-pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
+/// Refuse `completion` of the Root of `thread` while the plan still has work, or
+/// while a confirmed taint reaches what the completion rests on.
+pub(crate) async fn require_finished(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+	completion: &aidash_domain::deliverable::Completion,
+) -> Result<()> {
+	use crate::apps::workspaces::repositories::lineage;
 	let (state, teams) = read_with_teams(tx, thread).await?;
 	if let Some((id, _)) = state.plan.entries.iter().find(|(_, entry)| {
 		entry.retired.is_none()
@@ -627,21 +647,20 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 	.await?;
 	if let Some(tenant) = tenant
 		&& let Some(root_task_id) =
-			crate::apps::workspaces::repositories::lineage::root_task_id_of_thread_in(
-				&mut *tx, &tenant, thread,
-			)
-			.await?
+			lineage::root_task_id_of_thread_in(&mut *tx, &tenant, thread).await?
 	{
-		let current = current_work(&mut *tx, &tenant, root_task_id, &state).await?;
-		let eval =
-			crate::apps::workspaces::repositories::lineage::verify_clean_parent_completion_in(
-				&mut *tx,
-				&tenant,
-				root_task_id,
-				&root_task_id.to_string(),
-				&current,
-			)
-			.await?;
+		let graph = lineage::load_graph_in(&mut *tx, &tenant, root_task_id).await?;
+		let own =
+			lineage::outputs::completed_in(&mut *tx, &graph, root_task_id, completion).await?;
+		let current = current_work(&graph, own, &state);
+		let eval = lineage::verify_clean_parent_completion_in(
+			&mut *tx,
+			&tenant,
+			root_task_id,
+			&root_task_id.to_string(),
+			&current,
+		)
+		.await?;
 		if let aidash_domain::settlement::TaintEvaluation::Blocked { unresolved_taints } = eval {
 			return Err(Error::Refused(format!(
 				"Parent completion blocked by {} unresolved confirmed Deliverable Taint(s).",
