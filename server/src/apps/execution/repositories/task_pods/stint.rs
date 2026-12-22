@@ -827,6 +827,7 @@ async fn start_locked(
 			child.task_id
 		));
 	}
+	notices.extend(fold::take_failed_children(tx, layer.task_id).await?);
 	if current.id != previous || !waiting.is_empty() {
 		match observe(tx, &layer, pod.as_ref()).await? {
 			Observed::Pinned(notice) => notices.push(notice),

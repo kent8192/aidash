@@ -28,7 +28,8 @@ use aidash_application::{
 };
 use aidash_domain::scratch::fold::children::FinalChildren;
 use aidash_domain::scratch::fold::{
-	FoldIgnores, FoldScope, MAX_BYTES, exceeds_limit, file_directory_conflict, regenerable,
+	FoldIgnores, FoldResult, FoldScope, MAX_BYTES, exceeds_limit, file_directory_conflict,
+	regenerable,
 };
 use aidash_domain::{
 	Task,
@@ -350,6 +351,8 @@ struct Folded {
 	inputs: Inputs,
 	/// Appended to the Completion Message.
 	report: String,
+	/// Whether the Task's own changes and its children's results were taken.
+	result: FoldResult,
 	published: Option<Published>,
 	/// What was not published: conflicting versions and ineligible edits.
 	retained: Option<(NewVersion, i64)>,
@@ -364,9 +367,21 @@ struct Published {
 	receipt: serde_json::Value,
 }
 
+/// What merging the eligible changes came to.
+enum Merged {
+	Files {
+		published: Published,
+		/// The paths that were taken.
+		accepted: BTreeSet<String>,
+		/// The paths that were not, each with its reason.
+		conflicts: Vec<String>,
+	},
+	/// The changes could not be evaluated or are too many: none was taken.
+	Refused(String),
+}
+
 /// Merge the eligible changes over the current files and add what results to
-/// `draft`. Returns the accepted paths too. A Fold that cannot be evaluated
-/// publishes nothing and says why in `report`.
+/// `draft`. What was left out is also said in `report`.
 async fn publish(
 	draft: &mut Draft,
 	inputs: &Inputs,
@@ -374,7 +389,7 @@ async fn publish(
 	ancestor: &Files,
 	children: &FinalChildren,
 	report: &mut String,
-) -> Result<(Option<Published>, BTreeSet<String>)> {
+) -> Result<Merged> {
 	let task = &inputs.task;
 	let entries = &upper.entries;
 	let scope = FoldScope::new(
@@ -386,10 +401,10 @@ async fn publish(
 		match ignore_rules(draft, children, ancestor, entries, &scope.thread_directory).await {
 			Ok(rules) => rules,
 			Err(Error::Invalid(reason)) => {
-				report.push_str(&format!(
-					"\nTask Layer retained: .gitignore could not be evaluated ({reason})."
-				));
-				return Ok((None, BTreeSet::new()));
+				let reason =
+					format!("Task Layer retained: .gitignore could not be evaluated ({reason}).");
+				report.push_str(&format!("\n{reason}"));
+				return Ok(Merged::Refused(reason));
 			}
 			Err(error) => return Err(error),
 		};
@@ -423,8 +438,9 @@ async fn publish(
 		_ => n,
 	});
 	if exceeds_limit(bytes, changes.len()) {
-		report.push_str("\n\nTask Layer Fold exceeded 2 GiB or 50,000 files. Publish to the Drive or use the Shared Directory instead.");
-		return Ok((None, BTreeSet::new()));
+		let reason = "Task Layer Fold exceeded 2 GiB or 50,000 files. Publish to the Drive or use the Shared Directory instead.";
+		report.push_str(&format!("\n\n{reason}"));
+		return Ok(Merged::Refused(reason.into()));
 	}
 	let mut current = if task.parent_id.is_some() {
 		ancestor.clone()
@@ -440,19 +456,20 @@ async fn publish(
 	};
 	let merge_ancestor = space_ancestor.as_ref().unwrap_or(ancestor);
 	let mut accepted = BTreeSet::new();
+	let mut conflicts = Vec::new();
 	let mut receipt = BTreeMap::new();
 	// Apply deletions before file/directory replacements.
 	let mut changes: Vec<_> = changes.into_iter().collect();
 	changes.sort_by_key(|(_, e)| !matches!(e, Entry::Deleted));
 	for (p, entry) in changes {
 		if aidash_domain::registry::rules::validate_path(&p).is_err() {
-			report.push_str(&format!("\nFold conflict: {p:?} (invalid_path)"));
+			conflicts.push(format!("{p:?} (invalid_path)"));
 			continue;
 		}
 		let base = merge_ancestor.get(&p).copied();
 		let theirs = current.get(&p).copied();
 		if matches!(entry, Entry::File { .. }) && file_directory_conflict(&current, &p) {
-			report.push_str(&format!("\nFold conflict: {p} (file_directory)"));
+			conflicts.push(format!("{p} (file_directory)"));
 			continue;
 		}
 		let ours = match entry {
@@ -460,12 +477,12 @@ async fn publish(
 				// A child's result passed this check when the child was folded.
 				if scope.plugin_data(&p) && !children.edits.contains_key(&p) {
 					if size > aidash_domain::agent_plugin::stdio_session::MAX_PACKED_DATA_BYTES {
-						report.push_str(&format!("\nFold conflict: {p} (plugin_data_too_large)"));
+						conflicts.push(format!("{p} (plugin_data_too_large)"));
 						continue;
 					}
 					let bytes = draft.read(digest, size).await?;
 					if aidash_domain::agent_plugin::stdio_session::unpack_data(&bytes).is_none() {
-						report.push_str(&format!("\nFold conflict: {p} (invalid_plugin_data)"));
+						conflicts.push(format!("{p} (invalid_plugin_data)"));
 						continue;
 					}
 				}
@@ -473,7 +490,7 @@ async fn publish(
 			}
 			Entry::Deleted => None,
 			_ => {
-				report.push_str(&format!("\nFold conflict: {p} (unsupported_file_type)"));
+				conflicts.push(format!("{p} (unsupported_file_type)"));
 				continue;
 			}
 		};
@@ -534,8 +551,8 @@ async fn publish(
 				current.insert(p, draft.add(bytes));
 			}
 			Resolution::Conflict(c) => {
-				report.push_str(&format!(
-					"\nFold conflict: {p} ({})",
+				conflicts.push(format!(
+					"{p} ({})",
 					serde_json::to_value(c.kind)?.as_str().unwrap()
 				));
 			}
@@ -543,16 +560,20 @@ async fn publish(
 		}
 	}
 	let version = draft.version(current)?;
+	for conflict in &conflicts {
+		report.push_str(&format!("\nFold conflict: {conflict}"));
+	}
 	if let Some(notice) = aidash_domain::scratch::fold::not_folded_notice(&not_folded) {
 		report.push_str(&notice);
 	}
-	Ok((
-		Some(Published {
+	Ok(Merged::Files {
+		published: Published {
 			version,
 			receipt: serde_json::to_value(receipt)?,
-		}),
+		},
 		accepted,
-	))
+		conflicts,
+	})
 }
 
 /// Read, merge and stage a Fold with no transaction open.
@@ -565,6 +586,7 @@ async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> 
 	};
 	let mut report = String::new();
 	let mut folds = Vec::new();
+	let mut left_out = Vec::new();
 	let children = if inputs.children.is_empty() && !matches!(inputs.source, Source::Patch(_)) {
 		FinalChildren::default()
 	} else {
@@ -599,6 +621,12 @@ async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> 
 			report.push_str(notice);
 		}
 		folds = merged;
+		left_out.extend(conflicts.iter().map(|conflict| {
+			format!(
+				"{} ({}) of child Task {}",
+				conflict.path, conflict.kind, conflict.child
+			)
+		}));
 		let baseline = if matches!(inputs.source, Source::Saved { .. }) {
 			before
 		} else {
@@ -606,7 +634,7 @@ async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> 
 		};
 		FinalChildren::from_views(baseline, &after, conflicts)
 	};
-	let (published, accepted) = publish(
+	let merged = publish(
 		&mut draft,
 		&inputs,
 		&Upper::of(&manifest)?,
@@ -615,6 +643,22 @@ async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> 
 		&mut report,
 	)
 	.await?;
+	let (published, accepted, result) = match merged {
+		Merged::Files {
+			published,
+			accepted,
+			conflicts,
+		} => {
+			left_out.extend(conflicts);
+			let result = if left_out.is_empty() {
+				FoldResult::Published
+			} else {
+				FoldResult::Conflict(left_out.join("; "))
+			};
+			(Some(published), accepted, result)
+		}
+		Merged::Refused(reason) => (None, BTreeSet::new(), FoldResult::Refused(reason)),
+	};
 	let retained = final_children::retain(children, &mut draft, &accepted).await?;
 	let staged = if draft.is_empty() {
 		None
@@ -634,6 +678,7 @@ async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> 
 	Ok(Folded {
 		inputs,
 		report,
+		result,
 		published,
 		retained,
 		children: folds,
@@ -690,14 +735,78 @@ pub(super) async fn unfolded_children(
 		.map_err(|error| DbError::from(error).into())
 }
 
+/// The completed children of `parent` that could not hand over all their
+/// files, each named with the reason. A child is answered once: to the next
+/// Stint of `parent`, which can still make up for it, or else to what settles
+/// `parent`'s own Fold. The caller holds the Space, under which a Fold ends.
+pub(super) async fn take_failed_children(
+	tx: &mut Transaction,
+	parent: Uuid,
+) -> Result<Vec<String>> {
+	let children = crate::database::native::query_as::<(Uuid, String)>(
+		&Query::select()
+			.columns(["id", "completion_key"])
+			.from("tasks")
+			.and_where(Expr::col("parent_id").eq(Expr::value(parent)))
+			.and_where(Expr::col("status").eq("COMPLETED"))
+			.and_where(Expr::col("completion_key").is_not_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["id", "completion_key"])
+	.fetch_all(&mut **tx)
+	.await?;
+	if children.is_empty() {
+		return Ok(Vec::new());
+	}
+	let messages: Vec<_> = children
+		.iter()
+		.map(|(task, key)| Completion::message_id(*task, key))
+		.collect();
+	Ok(Message::take_withheld_folds(&mut **tx, &messages)
+		.await?
+		.into_iter()
+		.map(|(task, reason)| {
+			format!("Child Task {task} did not hand over all its files: {reason}")
+		})
+		.collect())
+}
+
+/// What a completing Task leaves to its Fold.
+#[derive(Debug, Default)]
+pub(crate) struct Completing {
+	/// Whether a Fold is left to run. It records what it comes to itself.
+	pub(crate) pending: bool,
+	/// The children that could not hand over all their files, when nothing else
+	/// is left to fold.
+	pub(crate) failed_children: Vec<String>,
+}
+
+impl Completing {
+	const PENDING: Self = Self {
+		pending: true,
+		failed_children: Vec::new(),
+	};
+
+	/// Nothing is left to fold for `task`.
+	async fn settled(tx: &mut Transaction, task: Uuid) -> Result<Self> {
+		Ok(Self {
+			pending: false,
+			failed_children: take_failed_children(tx, task).await?,
+		})
+	}
+}
+
 /// Settle a completing Task's Layer from the database alone, inside the
 /// transaction that completes the Task. With nothing to fold this changes
-/// nothing; otherwise the Layer is left `fold_pending` with its copy and
-/// Checkpoint Tree asked for, and [`complete_pending`] folds it. Answers
-/// whether a Fold is left to run.
-pub(crate) async fn complete(store: &Store, tx: &mut Transaction, task: &Task) -> Result<bool> {
+/// no Layer; otherwise the Layer is left `fold_pending` with its copy and
+/// Checkpoint Tree asked for, and [`complete_pending`] folds it.
+pub(crate) async fn complete(
+	store: &Store,
+	tx: &mut Transaction,
+	task: &Task,
+) -> Result<Completing> {
 	if remote_with(&store.deployment, tx, task.id).await? {
-		return Ok(false);
+		return Ok(Completing::default());
 	}
 	// Completion holds the Task row. Serialize with Stint starts, participant
 	// clears, placement, and other publications before reading any pending result.
@@ -718,7 +827,7 @@ pub(crate) async fn complete(store: &Store, tx: &mut Transaction, task: &Task) -
 	};
 	let Some(lifecycle::Rows { mut layer, .. }) = rows else {
 		let Some(child) = waiting.first().or(unfolded.first()) else {
-			return Ok(false);
+			return Completing::settled(tx, task.id).await;
 		};
 		// A parent may have delegated all work without ever provisioning a
 		// Pod. A Space without a current base folds over the one its child
@@ -742,7 +851,7 @@ pub(crate) async fn complete(store: &Store, tx: &mut Transaction, task: &Task) -
 		);
 		logical.fold_pending = true;
 		lifecycle::insert_without_volume(tx, logical).await?;
-		return Ok(true);
+		return Ok(Completing::PENDING);
 	};
 	let saved = selected(tx, &layer).await?;
 	let copying = saved.is_none() && awaits_copy(&layer);
@@ -765,11 +874,15 @@ pub(crate) async fn complete(store: &Store, tx: &mut Transaction, task: &Task) -
 	} else if copying && layer.state == LayerState::Active.as_str() {
 		inherit::request_copy(tx, &layer).await?;
 	}
-	Ok(pending)
+	if pending {
+		Ok(Completing::PENDING)
+	} else {
+		Completing::settled(tx, task.id).await
+	}
 }
 
-/// What the Completion Message says when a Task's own changes were not
-/// folded, so that its Work Queue item is not released as done.
+/// What the Completion Message says when a Task's own changes were not folded.
+/// Only for people: a Work Queue reads the [`FoldResult`].
 pub(crate) const NOT_FOLDED: &str = "its changes were not folded";
 
 /// Whether `task` is a Work Queue item's own Task. Its item is released only
@@ -831,34 +944,36 @@ pub(crate) async fn lost(tx: &mut Transaction, task: &Task) -> Result<Option<Com
 	{
 		return Ok(None);
 	}
-	Message::extend_completion(
+	let reason = format!("Task Layer removed: {NOT_FOLDED} because it was cleared first.");
+	Message::record_fold(
 		&mut **tx,
 		task.thread_id,
 		task.id,
-		&format!("\n\nTask Layer removed: {NOT_FOLDED} because it was cleared first."),
+		&format!("\n\n{reason}"),
+		&FoldResult::Refused(reason),
 	)
 	.await?;
 	recorded_completion(tx, task.id).await
 }
 
 /// Fold a Task's Layer right after its completion committed, when what the
-/// Fold reads is already there, and answer the Completion Message as it then
-/// reads. The completion stands whatever happens here: a Fold that cannot run
+/// Fold reads is already there, and answer the completion as it then stands.
+/// The completion stands whatever happens here: a Fold that cannot run
 /// now stays pending for maintenance.
 pub(crate) async fn settle_completed(
 	store: &Store,
 	scope: &TenancyScope,
 	task: Uuid,
 	message: Uuid,
-) -> Option<String> {
+) -> Option<Completion> {
 	let (store, scope) = (store.clone(), scope.clone());
 	provider_io::try_isolated_task(async move {
 		wake_checkpoint_work();
 		if let Err(error) = settle_now(&store, &scope, task).await {
 			report_deferred(&error, task);
 		}
-		match message_text(&store, &scope, message).await {
-			Ok(text) => text,
+		match settled_completion(&store, &scope, task, message).await {
+			Ok(completion) => completion,
 			Err(error) => {
 				tracing::warn!(%error, %task, "Completion Message read failed");
 				None
@@ -888,7 +1003,12 @@ async fn settle_now(store: &Store, scope: &TenancyScope, task: Uuid) -> Result<(
 	Ok(())
 }
 
-async fn message_text(store: &Store, scope: &TenancyScope, id: Uuid) -> Result<Option<String>> {
+async fn settled_completion(
+	store: &Store,
+	scope: &TenancyScope,
+	task: Uuid,
+	id: Uuid,
+) -> Result<Option<Completion>> {
 	let mut tx = store.control_pool.begin(scope).await?;
 	let message = Message::objects()
 		.filter(Message::field_id().eq(id))
@@ -897,7 +1017,9 @@ async fn message_text(store: &Store, scope: &TenancyScope, id: Uuid) -> Result<O
 		.map_err(DbError::from)?
 		.pop();
 	tx.commit().await?;
-	Ok(message.map(|message| message.content))
+	message
+		.map(|message| message.into_completion(task))
+		.transpose()
 }
 
 /// Concurrent Fold workers per server process. One Fold that waits for
@@ -924,11 +1046,12 @@ pub(super) struct Folding(Uuid);
 impl Folding {
 	/// `None` while another worker of this process folds `layer`.
 	pub(super) fn start(layer: Uuid) -> Option<Self> {
-		ACTIVE
+		// The lock is given back before a hold exists: dropping one takes it.
+		let started = ACTIVE
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
-			.insert(layer)
-			.then_some(Self(layer))
+			.insert(layer);
+		started.then(|| Self(layer))
 	}
 }
 
@@ -1109,6 +1232,7 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 			Some(id) => Source::Patch(stint::version(tx, id).await?),
 			None if waiting.is_empty() => {
 				settle_empty(tx, space, &task, rows).await?;
+				record_result(tx, &task, String::new(), FoldResult::Published).await?;
 				settle_item(store, tx, &task).await?;
 				locked.commit().await?;
 				notify_parent(&task);
@@ -1171,6 +1295,23 @@ fn notify_parent(task: &Task) {
 	}
 }
 
+/// Record on the Completion Message what `task`'s Fold came to, counting the
+/// children that could not hand over all their files.
+async fn record_result(
+	tx: &mut Transaction,
+	task: &Task,
+	mut report: String,
+	own: FoldResult,
+) -> Result<()> {
+	let failed = take_failed_children(tx, task.id).await?;
+	for child in &failed {
+		report.push_str("\n\n");
+		report.push_str(child);
+	}
+	let result = own.with_children(&failed);
+	Message::record_fold(&mut **tx, task.thread_id, task.id, &report, &result).await
+}
+
 /// End a pending Fold that has nothing left to fold. A Layer that only stood
 /// for the Task's completed children goes with it.
 async fn settle_empty(
@@ -1224,15 +1365,16 @@ async fn refuse(
 	if !waiting.is_empty() {
 		stint::park_pending(&mut **tx, task).await?;
 	}
-	Message::extend_completion(
-		&mut **tx,
-		task.thread_id,
-		task.id,
-		&format!(
-			"\n\nTask Layer retained: {NOT_FOLDED} because its saved checkpoint cannot be read ({}: {}).",
-			error.kind.as_str(),
-			error.detail
-		),
+	let reason = format!(
+		"Task Layer retained: {NOT_FOLDED} because its saved checkpoint cannot be read ({}: {}).",
+		error.kind.as_str(),
+		error.detail
+	);
+	record_result(
+		tx,
+		task,
+		format!("\n\n{reason}"),
+		FoldResult::Refused(reason),
 	)
 	.await
 }
@@ -1295,7 +1437,7 @@ async fn record(
 			.await
 			.map_err(DbError::from)?;
 	}
-	Message::extend_completion(&mut **tx, task.thread_id, task.id, &folded.report).await?;
+	record_result(tx, task, folded.report.clone(), folded.result.clone()).await?;
 	bases::collect_versions(&mut **tx, space).await
 }
 

@@ -2518,8 +2518,8 @@ impl Store {
 				completion.message_id,
 			)
 			.await;
-			if let Some(text) = settled {
-				completion.text = text;
+			if let Some(settled) = settled {
+				completion = settled;
 			}
 		}
 		Ok((task, completion))
@@ -2705,7 +2705,18 @@ impl Store {
 		}
 		let mut fold_pending = false;
 		if !impossible && remote_run_fence.is_none() {
-			fold_pending = super::task_pods::fold::complete(self, tx, &t).await?;
+			let fold = super::task_pods::fold::complete(self, tx, &t).await?;
+			fold_pending = fold.pending;
+			for child in &fold.failed_children {
+				completion.text.push_str("\n\n");
+				completion.text.push_str(child);
+			}
+			if !fold.failed_children.is_empty() {
+				completion.fold = Some(
+					aidash_domain::scratch::fold::FoldResult::Published
+						.with_children(&fold.failed_children),
+				);
+			}
 		} else if impossible {
 			super::task_pods::stint::park_pending(&mut **tx, &t).await?;
 		}

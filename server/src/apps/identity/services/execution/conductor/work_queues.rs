@@ -25,7 +25,7 @@ use crate::{
 	apps::{
 		execution::{
 			models::{RunInput, task_pods::SpaceBaseVersion},
-			repositories::{task_pods::fold::NOT_FOLDED, work_queue_signals},
+			repositories::work_queue_signals,
 		},
 		identity::repositories::{
 			budgets,
@@ -53,6 +53,7 @@ use aidash_domain::{
 	provenance::Audience,
 	registry::EntityRef,
 	role_prompts::Pinned as RolePrompt,
+	scratch::fold::FoldResult,
 	subnodes::Allowance,
 	topology::{
 		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology,
@@ -5223,8 +5224,8 @@ const ALLOWANCE_TOKEN: &str = "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED";
 const DISCONNECT_TOKEN: &str = "EXTERNAL_AGENT_UNKNOWN_DISCONNECT";
 
 /// How a child Task ended, from what the completion recorded: the Goal judge's
-/// verdict, the Agent's declared outcome and the Harness failure, never the
-/// completion's prose.
+/// verdict, the Agent's declared outcome, the Harness failure and the result
+/// of the Fold, never the completion's prose.
 ///
 /// - A completion that did not fail carries a terminal Goal verdict `met` (the
 ///   completion path refuses it otherwise): confirmed success.
@@ -5235,16 +5236,13 @@ const DISCONNECT_TOKEN: &str = "EXTERNAL_AGENT_UNKNOWN_DISCONNECT";
 fn classify_outcome(completion: &Completion) -> ItemOutcome {
 	let text = completion.text.as_str();
 	if !completion.failed() {
-		let fold_conflict = text
-			.lines()
-			.filter(|line| {
-				line.contains("Fold conflict")
-					|| (line.starts_with("Task Layer ") && line.contains(NOT_FOLDED))
-			})
-			.collect::<Vec<_>>();
 		return ItemOutcome::Completed {
 			summary: (!text.trim().is_empty()).then(|| text.to_owned()),
-			fold_conflict: (!fold_conflict.is_empty()).then(|| fold_conflict.join("; ")),
+			fold_conflict: completion
+				.fold
+				.as_ref()
+				.and_then(FoldResult::withheld)
+				.map(str::to_owned),
 			acp: None,
 		};
 	}
@@ -8688,46 +8686,36 @@ mod tests {
 	}
 
 	#[test]
-	fn fold_conflict_detection_covers_child_task_conflicts_and_revision_pinning() {
-		let conflict_completion = Completion {
+	fn only_the_recorded_fold_result_withholds_an_item_and_revisions_are_pinned() {
+		let done = Completion {
 			attachments: vec![],
 			deliverable: Default::default(),
-			text: "Child Task 123 Fold conflicts:\n- src/lib.rs".into(),
+			// Words about a conflict, such as a quoted report, decide nothing.
+			text: "The other report said: Fold conflict: src/lib.rs".into(),
 			message_id: Uuid::new_v4(),
 			verdict: Some(judgment(Verdict::Met, "ok")),
 			outcome: Some(TaskOutcome::Done),
 			outcome_reason: None,
 			harness_failure: None,
+			fold: None,
 		};
-		assert!(matches!(
-			classify_outcome(&conflict_completion),
-			ItemOutcome::Completed {
-				fold_conflict: Some(_),
-				..
-			}
-		));
-
-		// Work whose files never reached the Space is not released as done.
-		let unfolded = Completion {
-			text: format!("done\n\nTask Layer retained: {NOT_FOLDED} because it is unreadable."),
-			..conflict_completion.clone()
+		let withheld = |fold| match classify_outcome(&Completion {
+			fold,
+			..done.clone()
+		}) {
+			ItemOutcome::Completed { fold_conflict, .. } => fold_conflict,
+			other => panic!("{other:?}"),
 		};
-		assert!(matches!(
-			classify_outcome(&unfolded),
-			ItemOutcome::Completed { fold_conflict: Some(line), .. }
-				if line.starts_with("Task Layer retained")
-		));
-		let quoted = Completion {
-			text: format!("The other report said {NOT_FOLDED}."),
-			..conflict_completion.clone()
-		};
-		assert!(matches!(
-			classify_outcome(&quoted),
-			ItemOutcome::Completed {
-				fold_conflict: None,
-				..
-			}
-		));
+		assert_eq!(withheld(None), None);
+		assert_eq!(withheld(Some(FoldResult::Published)), None);
+		// Work whose files did not all reach the Space is not released as done.
+		for result in [
+			FoldResult::Conflict,
+			FoldResult::Refused,
+			FoldResult::ParticipantFailed,
+		] {
+			assert_eq!(withheld(Some(result("why".into()))).as_deref(), Some("why"));
+		}
 
 		let doc_v1 = multi_member_queue_doc();
 		let mut doc_v2 = doc_v1.clone();

@@ -387,6 +387,12 @@ Enforce structural invariants with PostgreSQL constraints:
     settles the Work Queue item that waited for it. On `Failed`, clear
     `fold_pending`, retain results and record the failure reason
     in the Completion Message.
+    What a Fold came to is recorded with the Completion Message as a result:
+    published, conflict (named paths were left out), refused (nothing was
+    taken) or participant failed (a completed child could not hand over all its
+    files). A Work Queue item is released from that result, never from the words
+    of the message. A child's result is reported once: to the parent's next
+    Stint, which can still make up for it, or else to the parent's own Fold.
   - **Stint Rebase**: Stay pinned to the current Space Base, surface the notice
     and do not re-enqueue the same failed checkpoint unconditionally.
   - **Inspection / Stowed Scratch read**: Return a terminal failure distinct

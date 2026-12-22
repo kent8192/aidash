@@ -172,6 +172,10 @@ pub struct Completion {
 	/// nothing or `could_not`. The Agent's `outcome` is kept as declared.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub harness_failure: Option<String>,
+	/// What became of the Task's files. `None` until its Fold ends, and when
+	/// there was nothing to fold.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub fold: Option<crate::scratch::fold::FoldResult>,
 	/// Thread Attachment IDs owned by this message.
 	pub attachments: Vec<Uuid>,
 	pub deliverable: Deliverable,
@@ -199,6 +203,7 @@ impl Completion {
 			outcome: None,
 			outcome_reason: None,
 			harness_failure: None,
+			fold: None,
 			attachments: Vec::new(),
 			deliverable: Deliverable::default(),
 		}

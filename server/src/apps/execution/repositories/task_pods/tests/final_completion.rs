@@ -147,6 +147,51 @@ impl Family {
 			.text
 	}
 
+	/// A Layer of `task` that no sandbox used.
+	async fn unfolded_layer(&self, task: Uuid) {
+		let space = self.thread.scratch_space_id;
+		let lower = bases::ensure(&self.store, "acme", space).await.unwrap();
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		let layer = new_layer(
+			Uuid::new_v4(),
+			"acme",
+			space,
+			task,
+			lower.id,
+			&lower,
+			None,
+			0,
+		);
+		lifecycle::insert_without_volume(&mut tx, layer)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	async fn hold_fold(&self, task: Uuid, pending: bool) {
+		sqlx::query("UPDATE execution_task_layers SET fold_pending = $1 WHERE task_id = $2")
+			.bind(pending)
+			.bind(task)
+			.execute(self.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	/// What a completed `task`'s Fold records when its copy cannot be read.
+	async fn refuse_fold(&self, task: Uuid) {
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		crate::apps::workspaces::models::Message::record_fold(
+			&mut *tx,
+			self.thread.id,
+			task,
+			"\n\nnot folded",
+			&aidash_domain::scratch::fold::FoldResult::Refused("unreadable".into()),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
 	async fn layer(&self, id: Uuid) -> Option<TaskLayer> {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		TaskLayer::objects()
@@ -361,13 +406,28 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	tx.commit().await.unwrap();
 }
 
+/// How the Fold of a Work Queue item's Task ends without everything folded.
+#[derive(Clone, Copy, PartialEq)]
+enum Ending {
+	Conflict,
+	/// The changes cannot be evaluated.
+	Refused,
+	/// The Layer is cleared before the Fold runs.
+	Cleared,
+}
+
+/// Longer than a `.gitignore` that a Fold evaluates.
+static LONG_IGNORE: [u8; (1 << 20) + 1] = [b'#'; (1 << 20) + 1];
+
 /// A Work Queue item is not settled when its Task completes, but by what ends
-/// that Task's Fold: a conflicting Fold, or the loss of the Layer before it.
+/// that Task's Fold: a conflicting or refused Fold, or the loss of the Layer
+/// before it. None of them releases the item as done.
 #[rstest::rstest]
-#[case::conflict(false, "Fold conflicts:")]
-#[case::cleared(true, fold::NOT_FOLDED)]
+#[case::conflict(Ending::Conflict, "Fold conflicts:")]
+#[case::refused(Ending::Refused, "Task Layer retained: .gitignore")]
+#[case::cleared(Ending::Cleared, fold::NOT_FOLDED)]
 fn an_item_waits_for_the_fold_of_its_own_task(
-	#[case] cleared: bool,
+	#[case] ending: Ending,
 	#[case] reason: &'static str,
 	database: DatabaseFuture,
 ) {
@@ -395,6 +455,10 @@ fn an_item_waits_for_the_fold_of_its_own_task(
 		let path = format!("threads/{card}/file");
 		f.child(b"first", &[&path], 100).await;
 		f.child(b"second", &[&path], 200).await;
+		if ending == Ending::Refused {
+			let ignore = format!("threads/{card}/.gitignore");
+			f.child(&LONG_IGNORE, &[&ignore], 300).await;
+		}
 
 		let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
 		f.complete_in(&mut tx, task).await;
@@ -405,7 +469,7 @@ fn an_item_waits_for_the_fold_of_its_own_task(
 		let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
 		assert!(fold::lost(&mut tx, &task).await.unwrap().is_none());
 		tx.commit().await.unwrap();
-		if cleared {
+		if ending == Ending::Cleared {
 			sqlx::query("DELETE FROM execution_task_layers WHERE task_id = $1")
 				.bind(task.id)
 				.execute(f.store.pool.fixture_driver())
@@ -426,6 +490,106 @@ fn an_item_waits_for_the_fold_of_its_own_task(
 		let text = f.complete(task.id).await;
 		assert!(text.contains(reason), "{text}");
 	});
+}
+
+/// A participant's Fold that is refused, before the item's own Task completes or
+/// while that Task's Fold waits for it, keeps the item from being released as
+/// done, although the item's Task has nothing of its own to fold.
+#[rstest::rstest]
+#[case::before(false)]
+#[case::while_waiting(true)]
+fn an_item_is_not_done_when_a_participants_fold_was_refused(
+	#[case] waiting: bool,
+	database: DatabaseFuture,
+) {
+	use crate::authorization::execution::conductor::work_queues::pass_tests;
+	use aidash_domain::topology::work_queue::QueueItemStatus;
+	pass_tests::run_settlement_test(database, move |db| async move {
+		let (mut store, scope, card) = pass_tests::queue_card(&db, &["reader"]).await;
+		let blobs = tempfile::tempdir().unwrap();
+		store.capabilities = store
+			.capabilities
+			.clone()
+			.with_blob_store(std::sync::Arc::new(
+				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+			));
+		let f = Family {
+			thread: store.thread(&scope, card).await.unwrap(),
+			parent: running(&store, &scope, card, None).await,
+			store,
+			scope,
+			_blobs: blobs,
+		};
+		let task = f.parent.id;
+		let item = pass_tests::dispatched_item(&f.store, &f.scope, card, task).await;
+		let child = running(&f.store, &f.scope, card, Some(task)).await.id;
+		if waiting {
+			f.unfolded_layer(child).await;
+		}
+		f.complete(child).await;
+
+		if waiting {
+			// The copy the child's Fold waits for keeps it pending.
+			f.hold_fold(child, true).await;
+			f.complete(task).await;
+			assert_eq!(
+				pass_tests::item_status(&f.store, &f.scope, card, &item).await,
+				QueueItemStatus::Running
+			);
+			f.refuse_fold(child).await;
+			f.hold_fold(child, false).await;
+			events::folds(&f.store).await.unwrap();
+		} else {
+			f.refuse_fold(child).await;
+			f.complete(task).await;
+		}
+
+		assert_eq!(
+			pass_tests::item_status(&f.store, &f.scope, card, &item).await,
+			QueueItemStatus::FoldConflict
+		);
+		let text = f.complete(task).await;
+		assert!(
+			text.contains(&format!("Child Task {child} did not hand over")),
+			"{text}"
+		);
+	});
+}
+
+/// A parent that starts another Stint after a child's Fold was refused is told
+/// so once and can make up for it: its own completion then counts as whole.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stint_takes_a_childs_refused_fold_over(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let f = Family::new(&db).await;
+	f.unfolded_layer(f.parent.id).await;
+	let child = running(&f.store, &f.scope, f.thread.id, Some(f.parent.id))
+		.await
+		.id;
+	f.complete(child).await;
+	f.refuse_fold(child).await;
+
+	let told = |notices: Vec<String>| {
+		notices
+			.iter()
+			.any(|notice| notice.contains(&format!("Child Task {child} did not hand over")))
+	};
+	let start = || stint::start_task(&f.store, f.parent.id, "acme", Uuid::new_v4());
+	assert!(told(start().await.unwrap()));
+	assert!(!told(start().await.unwrap()));
+	assert_eq!(f.complete(f.parent.id).await, "done");
+}
+
+/// Two workers that pick the same Layer do not block each other.
+#[test]
+fn a_layer_is_folded_by_one_worker_at_a_time() {
+	let layer = Uuid::new_v4();
+	let held = fold::Folding::start(layer).expect("nobody folds it");
+	assert!(fold::Folding::start(layer).is_none());
+	assert!(fold::Folding::start(Uuid::new_v4()).is_some());
+	drop(held);
+	assert!(fold::Folding::start(layer).is_some());
 }
 
 /// A person clears a child's saved copy after the parent completed but before
