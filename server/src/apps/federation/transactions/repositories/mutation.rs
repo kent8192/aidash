@@ -146,11 +146,7 @@ async fn require_subnode_writable(
 		let table = match kind {
 			"task" => "tasks",
 			"run" => "task_executions",
-			_ => {
-				return Err(aidash_application::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			_ => return Err(aidash_application::Error::Forbidden),
 		};
 		let target = Query::select()
 			.column(Alias::new("thread_id"))
@@ -166,9 +162,7 @@ async fn require_subnode_writable(
 		.map_err(crate::Error::from)?
 	{
 		let row = QueryRow::from_backend_row(row);
-		let state: String = row.get("state").ok_or(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let state: String = row.get("state").ok_or(crate::Error::Forbidden)?;
 		if state != "active" {
 			return Err(aidash_application::Error::Conflict(
 				"Subnode is dissolved".into(),
@@ -230,9 +224,7 @@ pub(super) async fn require_target_node(
 		.map_err(crate::Error::from)?
 		.is_none()
 	{
-		return Err(aidash_application::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(aidash_application::Error::Forbidden);
 	}
 	Ok(())
 }

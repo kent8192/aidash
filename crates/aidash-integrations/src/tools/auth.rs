@@ -179,9 +179,7 @@ pub(crate) fn validate(
 	{
 		let resource = aidash_domain::oauth_connections::canonical_resource(endpoint)?;
 		if resource != record.resource {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 	}
 	Ok(())

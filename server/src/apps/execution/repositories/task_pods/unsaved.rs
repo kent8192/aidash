@@ -47,9 +47,7 @@ async fn decide(
 	// Locked, so the Task cannot resume while the decision commits.
 	let (thread, status) = inspection::task_info(&mut **access.tx, layer.task_id, true)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	if !administrator {
 		access.require_thread(thread, "thread.read").await?;
 		access.require_thread(thread, "message.create").await?;

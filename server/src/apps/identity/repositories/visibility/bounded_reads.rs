@@ -39,9 +39,7 @@ impl Reads<'_> {
 				.await
 				.map_err(Error::from)?
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		self.selected_run = Some(run.clone());
 		Ok(run)
@@ -192,14 +190,12 @@ impl Scope for Reads<'_> {
 	async fn visible_run(&mut self, id: Uuid) -> Result<Option<RunInspection>> {
 		match self.run_row(id).await {
 			Ok(run) => Ok(Some(run)),
-			Err(Error::Forbidden(_)) => Ok(None),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(None),
 			Err(error) => Err(error),
 		}
 	}
 	async fn runs(&mut self, task: Uuid, cursor: Option<Uuid>) -> Result<Vec<RawRun>> {
-		let threads = [self.task_thread.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?];
+		let threads = [self.task_thread.ok_or(Error::Forbidden)?];
 		let position = match cursor {
 			Some(id) => Some((
 				self.cursor("task_executions", id, Some(("task_id", task)), &threads)
@@ -239,9 +235,7 @@ impl Scope for Reads<'_> {
 			vec![
 				self.selected_run
 					.as_ref()
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?
+					.ok_or(Error::Forbidden)?
 					.thread_id,
 			]
 		} else {

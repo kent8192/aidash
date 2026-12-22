@@ -691,9 +691,7 @@ pub fn plan(review: &ApprovalReview, submission: &ApprovalReviewSubmission) -> R
 			));
 		}
 		if !reviewed.can_approve {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if reviewed.digest.as_deref() != Some(item.digest.as_str())
 			|| reviewed.expected_revision != item.expected_revision
@@ -723,11 +721,7 @@ pub fn plan(review: &ApprovalReview, submission: &ApprovalReviewSubmission) -> R
 					return Err(Error::Invalid("APPROVAL_REVIEW_NO_CHANGE".into()));
 				}
 			}
-			ReviewStatus::NeedsOtherApprover => {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			ReviewStatus::NeedsOtherApprover => return Err(Error::Forbidden),
 			_ => {
 				return Err(Error::Conflict(
 					"APPROVAL_REVIEW_STALE: item is not approvable".into(),
@@ -771,9 +765,7 @@ pub fn plan(review: &ApprovalReview, submission: &ApprovalReviewSubmission) -> R
 				Error::Conflict("APPROVAL_REVIEW_STALE: installation left the closure".into())
 			})?;
 		if !reviewed.can_approve {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let installed = reviewed
 			.installation
@@ -798,11 +790,7 @@ pub fn plan(review: &ApprovalReview, submission: &ApprovalReviewSubmission) -> R
 				}
 				true
 			}
-			ReviewStatus::NeedsOtherApprover => {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			ReviewStatus::NeedsOtherApprover => return Err(Error::Forbidden),
 			_ => {
 				return Err(Error::Conflict(
 					"APPROVAL_REVIEW_STALE: installation is not activatable".into(),

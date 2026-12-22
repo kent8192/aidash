@@ -101,9 +101,7 @@ pub(crate) async fn peer_run_admission(
 	.columns(&["node", "task_id", "tenant", "credential_id", "description"])
 	.fetch_optional(&mut **access.tx)
 	.await?
-	.ok_or(NativeError::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))
+	.ok_or(NativeError::Forbidden)
 }
 
 /// The ticket use case's authority and transaction.
@@ -222,9 +220,7 @@ impl Scope<'_> {
 			.as_deref()
 			!= Some(self.access.identity.subject.as_str())
 		{
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(NativeError::Forbidden);
 		}
 		if row.answered {
 			return Err(NativeError::Conflict("BROWSER_HANDOVER_ANSWERED".into()));
@@ -237,9 +233,7 @@ impl Scope<'_> {
 		let screen =
 			crate::apps::execution::services::human_interaction::handover_screen(&row.prompt)?;
 		if screen.run_id != row.run_id.to_string() {
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(NativeError::Forbidden);
 		}
 		Ok(screen)
 	}
@@ -374,9 +368,9 @@ impl application::Scope for Scope<'_> {
 		authorize_live(self.access, live.run_id)
 			.await
 			.map_err(|error| match error {
-				NativeError::Forbidden(_) | NativeError::NotFound(_) => {
-					NativeError::NotFound("live preview unavailable".into())
-				}
+				NativeError::Forbidden
+				| NativeError::ForbiddenBecause(_)
+				| NativeError::NotFound(_) => NativeError::NotFound("live preview unavailable".into()),
 				error => error,
 			})?;
 		let preview = match preview_of_live(self.access, id).await? {
@@ -602,15 +596,9 @@ impl Gateway {
 			(Some(sender), Some(receiver), Some(source_subject), Some(run_id)) => {
 				(sender, receiver, source_subject, run_id)
 			}
-			_ => {
-				return Err(NativeError::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			_ => return Err(NativeError::Forbidden),
 		};
-		let f = self.runtime.as_ref().ok_or(NativeError::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-		))?;
+		let f = self.runtime.as_ref().ok_or(NativeError::Forbidden)?;
 		let receiver = aidash_domain::nodes::NodeAddress::parse(&receiver)?;
 		let mut access = crate::apps::identity::services::peer::mapped_access(
 			f,
@@ -625,9 +613,7 @@ impl Gateway {
 			|| access.identity.subject != subject
 			|| access.identity.credential_id != credential_id
 		{
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(NativeError::Forbidden);
 		}
 		let sender_node = aidash_domain::nodes::NodeAddress::parse(&sender)?;
 		let registration = crate::apps::identity::repositories::node_registrations::get_locked(
@@ -638,26 +624,20 @@ impl Gateway {
 			true,
 		)
 		.await?
-		.ok_or(NativeError::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(NativeError::Forbidden)?;
 		let expected_origin = if sender_node.deployment == f.config.deployment {
 			f.config.dashboard_origin.as_str()
 		} else {
 			registration
 				.dashboard_origin
 				.as_deref()
-				.ok_or(NativeError::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?
+				.ok_or(NativeError::Forbidden)?
 		};
 		if !registration.enabled
 			|| aidash_domain::preview::origin(expected_origin)?
 				!= aidash_domain::preview::origin(origin)?
 		{
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(NativeError::Forbidden);
 		}
 		let record = peer_run_admission(&mut access, run_id, &sender).await?;
 		let description: aidash_domain::federation::execution::Description =
@@ -670,16 +650,12 @@ impl Gateway {
 			|| description.target_node != receiver.to_string()
 			|| description.expires_at <= Utc::now()
 		{
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(NativeError::Forbidden);
 		}
 		let persisted =
 			crate::apps::execution::models::Run::read_in(&mut **access.tx, run_id, None)
 				.await?
-				.ok_or(NativeError::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(NativeError::Forbidden)?;
 		// A delegated Run is fenced by its immutable admission; H does not
 		// create a local execution grant for it. The File or Live Working Area
 		// read below still checks current mapped-subject policy on every view.
@@ -688,17 +664,13 @@ impl Gateway {
 			|| persisted.task_id != record.task_id
 			|| persisted.thread_id != description.task.thread_id
 		{
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(NativeError::Forbidden);
 		}
 		Ok(access)
 	}
 
 	async fn resolve(&self, host: &str) -> NativeResult<Resolved> {
-		let label = label_of(host, &self.domain).ok_or(NativeError::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-		))?;
+		let label = label_of(host, &self.domain).ok_or(NativeError::Forbidden)?;
 		let label = PreviewLabel::parse(label)?;
 		// File previews were retired with the Working Area; only Live preview
 		// and Browser Handover rows resolve.
@@ -737,9 +709,7 @@ impl Gateway {
 				.in_scope(&TenancyScope::Deployment(PREVIEW_SCOPE)),
 		)
 		.await?;
-		let row = row.ok_or(NativeError::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
-		))?;
+		let row = row.ok_or(NativeError::Forbidden)?;
 		Ok(Resolved {
 			tenant: row.tenant,
 			preview_id: row.id,
@@ -803,15 +773,11 @@ impl Gateway {
 		}) = consumed
 		else {
 			tenant.rollback().await?;
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(NativeError::Forbidden);
 		};
 		if preview_id != preview.preview_id {
 			tenant.rollback().await?;
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(NativeError::Forbidden);
 		}
 		let session = PreviewSecret::generate()?;
 		let expires_at = Utc::now()
@@ -891,7 +857,7 @@ impl Gateway {
 	) -> NativeResult<Option<application::Proxy>> {
 		let resolved = match self.resolve(host).await {
 			Ok(resolved) => resolved,
-			Err(NativeError::Forbidden(_)) => return Ok(None),
+			Err(NativeError::Forbidden | NativeError::ForbiddenBecause(_)) => return Ok(None),
 			Err(error) => return Err(error),
 		};
 		if resolved.kind == aidash_domain::preview::HANDOVER_KIND {
@@ -950,14 +916,10 @@ impl Gateway {
 			peer_run_id: run_id,
 		}) = session
 		else {
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(NativeError::Forbidden);
 		};
 		if (Session { expires_at }).accept(Utc::now()).is_err() {
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(NativeError::Forbidden);
 		}
 		crate::database::authority_change::enter(&self.store.pool, &resolved.tenant).await;
 		let mut access = self
@@ -980,14 +942,10 @@ impl Gateway {
 				.await
 				.map_err(reinhardt::core::exception::Error::from)?
 				.pop()
-				.ok_or(NativeError::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(NativeError::Forbidden)?;
 			let mut live = super::live_previews::domain(row)?;
 			if !matches!(live.state, LiveState::Running | LiveState::Stale) {
-				return Err(NativeError::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(NativeError::Forbidden);
 			}
 			if let Some(reason) = live.expired(now) {
 				live.stopping(reason);
@@ -1008,9 +966,8 @@ impl Gateway {
 			match authorize_live(&mut access, live.run_id).await {
 				Ok(()) => {}
 				Err(
-					error @ (NativeError::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					)
+					error @ (NativeError::Forbidden
+					| NativeError::ForbiddenBecause(_)
 					| NativeError::Unauthorized
 					| NativeError::CredentialUnauthorized(_)
 					| NativeError::CredentialForbidden(_)
@@ -1120,14 +1077,10 @@ impl Gateway {
 			peer_run_id: run_id,
 		}) = session
 		else {
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(NativeError::Forbidden);
 		};
 		if (Session { expires_at }).accept(Utc::now()).is_err() {
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(NativeError::Forbidden);
 		}
 		crate::database::authority_change::enter(&self.store.pool, &resolved.tenant).await;
 		let mut access = self
@@ -1139,34 +1092,30 @@ impl Gateway {
 				(sender, receiver, source, run_id),
 			)
 			.await?;
-		let outcome: NativeResult<String> =
-			async {
-				// The cookie is not authority: the request must still be open and
-				// the session's person must still be the Run's root person.
-				let row = handover_request(&mut access, request_id).await?.ok_or(
-					NativeError::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-				)?;
-				if root_person(&self.store, row.run_id, &resolved.tenant)
-					.await?
-					.as_deref() != Some(access.identity.subject.as_str())
-				{
-					return Err(NativeError::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
-				}
-				if row.answered
-					|| Utc::now()
-						>= row.created_at
-							+ chrono::Duration::seconds(aidash_domain::browser::HANDOVER_SECONDS)
-				{
-					return Err(NativeError::Conflict("PREVIEW_EXPIRED".into()));
-				}
-				let screen = crate::apps::execution::services::human_interaction::handover_screen(
-					&row.prompt,
-				)?;
-				Ok(screen.screen_token)
+		let outcome: NativeResult<String> = async {
+			// The cookie is not authority: the request must still be open and
+			// the session's person must still be the Run's root person.
+			let row = handover_request(&mut access, request_id)
+				.await?
+				.ok_or(NativeError::Forbidden)?;
+			if root_person(&self.store, row.run_id, &resolved.tenant)
+				.await?
+				.as_deref() != Some(access.identity.subject.as_str())
+			{
+				return Err(NativeError::Forbidden);
 			}
-			.await;
+			if row.answered
+				|| Utc::now()
+					>= row.created_at
+						+ chrono::Duration::seconds(aidash_domain::browser::HANDOVER_SECONDS)
+			{
+				return Err(NativeError::Conflict("PREVIEW_EXPIRED".into()));
+			}
+			let screen =
+				crate::apps::execution::services::human_interaction::handover_screen(&row.prompt)?;
+			Ok(screen.screen_token)
+		}
+		.await;
 		let screen_token = access.finish(outcome).await?;
 		// The address the server resolved when it issued the ticket.
 		let pod_host: std::net::IpAddr = resolved

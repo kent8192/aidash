@@ -182,9 +182,7 @@ impl RegistryVerificationScope for Scope {
 		self.touch("require")?;
 		self.decisions.push((resource.clone(), action.into()));
 		if self.denied == Some(action) {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -195,9 +193,7 @@ impl RegistryVerificationScope for Scope {
 	async fn entry(&mut self, reference: &EntityRef) -> Result<Entry> {
 		self.touch("entry")?;
 		match self.entry_error {
-			Some("forbidden") => Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)),
+			Some("forbidden") => Err(Error::Forbidden),
 			Some("missing") => Err(Error::NotFound("definition".into())),
 			Some("opaque") => Err(Error::Port(Box::new(std::io::Error::other(
 				"catalog fault",
@@ -630,7 +626,7 @@ async fn inbound_discovery_denial_is_an_outer_error_and_execution_is_not_asked(m
 	let references = references(&scope);
 	assert!(matches!(
 		verify(&mut scope, &references).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls, vec!["require"]);
 }

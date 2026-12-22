@@ -1211,7 +1211,8 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 		},
 		ops: vec![Operation::Chat],
 		model: "author/model".into(),
-		max_output_tokens: 10,
+		output_limit: Some(aidash_capability::OutputLimit::Capped(10)),
+		max_output_tokens: None,
 		cache_breakpoints: false,
 		hosts: vec![],
 	};

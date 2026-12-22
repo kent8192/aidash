@@ -18,9 +18,7 @@ pub async fn prepare(
 		|| intent.target_node != repository.node_id()
 		|| intent.expires_at <= repository.now()
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut scope = repository.begin(source, &intent.source_subject).await?;
 	let result = async {
@@ -72,9 +70,7 @@ pub async fn prepare(
 				));
 			}
 			let Assignment::Generated { generation } = scope.create(&intent, policy).await? else {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			};
 			*generation
 		};

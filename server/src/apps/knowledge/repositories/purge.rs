@@ -131,15 +131,11 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 			)
 			.scalar_optional(&mut **lease.tx())
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 			repository::lock_thread(&mut lease, thread, true).await?;
 			let unit = units::load(&mut lease, id, false)
 				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			let job = native::query(
 				&Query::select()
 					.column(ColumnRef::Asterisk)
@@ -160,9 +156,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 			}
 			let settings = super::bank_settings::get(&mut lease, &unit.bank)
 				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			let policy = crate::semantic::native_memory::policy(
 				&mut lease,
 				&unit.bank.tenant,
@@ -235,7 +229,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 				// A failing oldest deletion cannot stop later banks or indexing.
 				// Store only redacted categories and the finite retry outcome.
 				let code = match error {
-					Error::Forbidden(_) => "purge_authority_unavailable",
+					Error::Forbidden | Error::ForbiddenBecause(_) => "purge_authority_unavailable",
 					Error::Conflict(_) => "purge_dependency_limit_or_fence",
 					_ => "purge_storage_unavailable",
 				};

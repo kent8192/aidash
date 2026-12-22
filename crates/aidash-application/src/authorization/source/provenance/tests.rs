@@ -120,7 +120,7 @@ async fn revoked_permission_does_not_read_the_source_text() {
 	scope.permitted = false;
 	assert!(matches!(
 		verify(&mut scope, Uuid::from_u128(1)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls, vec!["sources", "entry", "permission"]);
 }
@@ -131,7 +131,7 @@ async fn unavailable_source_remains_an_authority_denial() {
 	scope.text = None;
 	assert!(matches!(
 		verify(&mut scope, Uuid::from_u128(1)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls, vec!["sources", "entry", "permission", "text"]);
 }

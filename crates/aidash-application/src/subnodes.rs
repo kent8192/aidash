@@ -45,11 +45,7 @@ pub async fn create(
 			[person, executor] if !run.is_local(node.deployment.as_str()) && executor == &agent => {
 				person
 			}
-			_ => {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			_ => return Err(Error::Forbidden),
 		};
 		if scope
 			.snapshot()
@@ -58,16 +54,12 @@ pub async fn create(
 			.get(requester)
 			.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		subjects.to_vec()
 	} else {
 		if scope.subjects().last() != Some(&agent) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		vec![agent]
 	};
@@ -94,9 +86,7 @@ pub async fn create(
 			aidash_domain::tool::RefusalCheck::Policy,
 			Some(aidash_domain::identity::tenant_administration::SUBNODE_CREATE),
 		));
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	// Subnodes nest, and neither their number nor their members are capped
 	// (#1012, ADR 0143). A Run a Remote Grant started needs no setting of its
@@ -180,9 +170,7 @@ fn creator(subnode: &Subnode, run: &RunMetadata) -> Result<()> {
 	if subnode.creator_run_id == run.id {
 		Ok(())
 	} else {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 }
 
@@ -197,9 +185,7 @@ fn participant(subnode: &Subnode, run: &RunMetadata) -> Result<()> {
 	if subnode.creator_run_id == run.id || member(subnode, run) {
 		Ok(())
 	} else {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 }
 
@@ -287,9 +273,7 @@ pub async fn dissolve(
 			.await?;
 		let flow = roots.get(&run.task_id);
 		if !same_agent || flow.is_none() || flow != roots.get(&subnode.creator_task_id) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 	}
 	scope
@@ -306,9 +290,7 @@ pub async fn message(
 ) -> Result<()> {
 	let subnode = active(scope, id).await?;
 	if !member(&subnode, run) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	aidash_domain::nonempty(content, "content")?;
 	scope.message_creator(&subnode, run, key, content).await

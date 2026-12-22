@@ -6,6 +6,7 @@
 use super::*;
 use crate::apps::execution::repositories::transfer;
 use crate::apps::identity::serializers::remote_execution_commands::{DeliveryChunk, DeliveryOpen};
+use crate::apps::workspaces::repositories::lineage;
 use aidash_application::{
 	capabilities::transfer::receiver,
 	federation::{deliveries, inbound::Admitted},
@@ -48,9 +49,7 @@ async fn admit(
 	tool: &str,
 ) -> Result<Admission> {
 	if !matches!(tool, "thread_message" | "completion_attachments") {
-		return Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(crate::Error::Forbidden);
 	}
 	use aidash_application::ports::authorization::source::grants::GrantRepository as _;
 	let node = admitted.sender.to_string();
@@ -85,9 +84,7 @@ async fn admit(
 		let row = crate::bootstrap::peer_home_execution_repository(f)
 			.source_grant(grant, &node)
 			.await?
-			.ok_or(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(crate::Error::Forbidden)?;
 		let node_id = f
 			.config
 			.deployment
@@ -274,9 +271,7 @@ pub(crate) async fn commit(
 		.await?
 		.ok_or_else(|| crate::Error::NotFound("transfer unavailable".into()))?;
 	if description.input_digest != digest {
-		return Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(crate::Error::Forbidden);
 	}
 	let node = admitted.sender.to_string();
 	let repository = repository(&f, &admitted, input.grant_id, description);
@@ -310,9 +305,7 @@ pub(crate) async fn commit(
 		descriptions,
 	} = &input.purpose
 	else {
-		return Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(crate::Error::Forbidden);
 	};
 	let (description, files) =
 		match receiver::staged_parts(&repository, &node, identity.clone()).await? {
@@ -427,6 +420,21 @@ async fn post_message(
 				None,
 			)
 			.await?;
+			lineage::outputs::record_attached_in(
+				&mut **lease.access_mut().tx,
+				&admission.tenant,
+				&lineage::outputs::AttachedFile {
+					task: admission.task_id,
+					run: None,
+					path: &file.path,
+					digest: &file.digest,
+					bytes: file.size,
+					unchanged_in: None,
+					thread,
+					attachment: attachment.id,
+				},
+			)
+			.await?;
 			attachments.push(attachment.id);
 			stored.push(json!({
 				"path":file.path,
@@ -528,6 +536,20 @@ async fn stage_completion(
 						id, thread: admission.thread, sender: &admission.owner, message,
 						filename: file.path.rsplit('/').next().unwrap_or(&file.path),
 						media_type: &file.media_type, digest: &digest, size: file.size, object,
+					},
+				).await?;
+				lineage::outputs::record_attached_in(
+					&mut **access.tx,
+					&admission.tenant,
+					&lineage::outputs::AttachedFile {
+						task: admission.task_id,
+						run: None,
+						path: &file.path,
+						digest: &digest,
+						bytes: file.size,
+						unchanged_in: None,
+						thread: admission.thread,
+						attachment: id,
 					},
 				).await?;
 			}

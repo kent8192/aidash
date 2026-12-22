@@ -125,9 +125,7 @@ impl Scope {
 		if self.required {
 			Ok(())
 		} else {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		}
 	}
 }
@@ -337,7 +335,7 @@ async fn missing_records_are_denied_without_a_membership_commit(
 	scope.found = false;
 	assert!(matches!(
 		record(&mut scope, Uuid::from_u128(1), kind, Uuid::from_u128(20)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(scope.tracked.is_empty());
 	assert_eq!(scope.calls.last(), Some(&kind));
@@ -363,7 +361,7 @@ async fn current_record_visibility_precedes_disclosure_and_tracking(
 	scope.visible = false;
 	assert!(matches!(
 		record(&mut scope, Uuid::from_u128(1), kind, record_id(kind)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(scope.tracked.is_empty());
 	assert_eq!(scope.calls.last(), Some(&last));
@@ -374,7 +372,7 @@ async fn event_read_permission_is_checked_before_the_event_row(mut scope: Scope)
 	scope.events_allowed = false;
 	assert!(matches!(
 		record(&mut scope, Uuid::from_u128(1), "event", Uuid::from_u128(14)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		scope.calls,
@@ -388,7 +386,7 @@ async fn event_read_permission_is_checked_before_the_event_row(mut scope: Scope)
 async fn full_thread_read_requires_the_selected_thread_identity(mut scope: Scope) {
 	assert!(matches!(
 		record(&mut scope, Uuid::from_u128(1), "thread", Uuid::from_u128(2)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls, vec!["thread", "require", "thread_row"]);
 	assert!(scope.tracked.is_empty());
@@ -414,7 +412,7 @@ async fn thread_read_denial_precedes_record_lookup(mut scope: Scope) {
 	scope.required = false;
 	assert!(matches!(
 		record(&mut scope, Uuid::from_u128(1), "task", Uuid::from_u128(11)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls, vec!["thread", "require"]);
 	assert!(scope.reads.is_empty());
@@ -641,7 +639,7 @@ async fn message_record_includes_authorized_attachment_metadata(mut scope: Scope
 	scope.visible = false;
 	assert!(matches!(
 		record(&mut scope, Uuid::from_u128(1), "message", id).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 
@@ -672,10 +670,28 @@ async fn attachment_record_requires_current_message_visibility(mut scope: Scope)
 	assert_eq!(output["message_id"], json!(message_id));
 	assert_eq!(scope.tracked.last().unwrap().messages[0].id, message_id);
 	assert!(output["attachment"].get("content").is_none());
+	// The check of the host follows the same policy and tracks no read.
+	let tracked = scope.tracked.len();
+	let thread = Uuid::from_u128(1);
+	let readable = readable_attachment(&mut scope, thread, id).await.unwrap();
+	assert_eq!(readable.unwrap().attachment.id, id);
+	let missing = readable_attachment(&mut scope, thread, Uuid::from_u128(98)).await;
+	assert!(missing.unwrap().is_none());
+	scope.ledger = Some(aidash_domain::provenance::Ledger::default());
+	assert!(matches!(
+		readable_attachment(&mut scope, thread, id).await,
+		Err(Error::Forbidden)
+	));
+	scope.ledger = None;
 	scope.visible = false;
 	assert!(matches!(
-		record(&mut scope, Uuid::from_u128(1), "attachment", id).await,
-		Err(Error::Forbidden(_))
+		readable_attachment(&mut scope, thread, id).await,
+		Err(Error::Forbidden)
+	));
+	assert_eq!(scope.tracked.len(), tracked);
+	assert!(matches!(
+		record(&mut scope, thread, "attachment", id).await,
+		Err(Error::Forbidden)
 	));
 }
 
@@ -733,7 +749,7 @@ async fn run_record_and_children_filter_by_ledger(mut scope: Scope) {
 	scope.ledger = Some(ledger);
 	assert!(matches!(
 		record(&mut scope, Uuid::from_u128(1), "task", Uuid::from_u128(11)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(
 		record(

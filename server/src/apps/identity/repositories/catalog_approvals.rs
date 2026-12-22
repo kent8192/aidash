@@ -134,9 +134,7 @@ pub(crate) async fn require_current(
 		.await?
 		.is_none()
 	{
-		return Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(crate::Error::Forbidden);
 	}
 	Ok(())
 }

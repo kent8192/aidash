@@ -65,6 +65,17 @@ impl Home {
 		)
 		.await
 	}
+	pub(crate) async fn forward_memory_amend(
+		&self,
+		key: &str,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		self.command(
+			"memory_amend",
+			json!({"run_id":self.run.id,"key":key,"edit":edit}),
+		)
+		.await
+	}
 	/// `memory_mutate`: the Home writes only this Agent's participant bank.
 	pub(crate) async fn forward_memory_mutate(
 		&self,
@@ -84,9 +95,7 @@ impl Home {
 		delivery_ref: uuid::Uuid,
 	) -> Result<serde_json::Value> {
 		if self.local() {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		self.command(
 			crate::authorization::remote::execution::queue_deliveries::READ_OPERATION,
@@ -111,9 +120,7 @@ impl Home {
 		let key = validate_decision_key(key)?;
 		let args = parse_decide_args(input)?;
 		if self.local() {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		let mut payload = json!({
 			"run_id": self.run.id,

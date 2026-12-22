@@ -45,9 +45,7 @@ fn plan_provider(provider: &str) -> Result<Provider> {
 /// The owner is the subject of the caller's own Mapping in the path's Tenant,
 /// acting through a dashboard or desktop session.
 fn owner(actor: &Actor, origin: Option<&BrowserOrigin>, tenant: &str) -> Result<Owner> {
-	let origin = origin.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let origin = origin.ok_or(Error::Forbidden)?;
 	match actor {
 		Actor::Subject(identity) if identity.tenant == tenant && origin.mapping_id.is_some() => {
 			Ok(Owner {
@@ -55,9 +53,7 @@ fn owner(actor: &Actor, origin: Option<&BrowserOrigin>, tenant: &str) -> Result<
 				subject: identity.subject.clone(),
 			})
 		}
-		_ => Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)),
+		_ => Err(Error::Forbidden),
 	}
 }
 
@@ -122,15 +118,11 @@ impl PlanConnections {
 			.store
 			.plan_service()
 			.map_err(domain::Failure::from)?;
-		let origin = origin.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let origin = origin.ok_or(Error::Forbidden)?;
 		let context = headers
 			.get("x-aidash-context")
 			.and_then(|value| value.to_str().ok())
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(Error::Forbidden)?
 			.to_owned();
 		// Refuses a shared subject before OpenAI issues anything.
 		let saved_client = service.check(&owner, origin.identity_id).await?;
@@ -196,9 +188,7 @@ impl PlanConnections {
 	) -> Result<Response> {
 		let provider = plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let origin = origin.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let origin = origin.ok_or(Error::Forbidden)?;
 		let completed = self
 			.finish(
 				&owner,
@@ -224,9 +214,7 @@ impl PlanConnections {
 	) -> Result<Response> {
 		let provider = plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let origin = origin.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let origin = origin.ok_or(Error::Forbidden)?;
 		let key = listener_key(&origin, &owner, provider)?;
 		let captured = input
 			.receipt
@@ -325,9 +313,7 @@ impl PlanConnections {
 	) -> Result<Disconnection> {
 		plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let origin = origin.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let origin = origin.ok_or(Error::Forbidden)?;
 		Ok(self
 			.runtime
 			.store

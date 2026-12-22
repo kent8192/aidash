@@ -57,14 +57,10 @@ impl GenerationRequests {
 	) -> Result<Assignment> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		if tenant != identity.tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if let Some(selection) = &input.task_model {
 			// The person may delegate this Task, so they may also pick the model

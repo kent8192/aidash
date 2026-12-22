@@ -103,9 +103,7 @@ impl SourceAuthorityScope for Scope {
 				.skip(1)
 				.any(|s| !self.bundle.subjects.contains_key(s))
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -123,16 +121,12 @@ impl SourceAuthorityScope for Scope {
 				.skip(1)
 				.any(|s| !self.bundle.subjects.contains_key(s))
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		self.calls
 			.push((action.into(), resource.clone(), self.context.clone()));
 		if self.denied == Some(action) {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -190,7 +184,7 @@ async fn a_retired_definition_cannot_authorize_federated_execution(#[case] kind:
 	let mut scope = Scope::new();
 	assert!(matches!(
 		authorize(&mut scope, &task(), "aidash://receiver", &inspection(kind)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 #[rstest]
@@ -213,7 +207,7 @@ async fn source_denial_stops_the_remaining_dependency_checks(#[case] denied: &'s
 			&inspection("model")
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls.last().unwrap().0, denied);
 }
@@ -249,7 +243,7 @@ async fn unsupported_receiver_kind_cannot_gain_execution_authority() {
 			&inspection("future-provider")
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls.last().unwrap().0, "registry.read");
 }
@@ -272,7 +266,7 @@ async fn pinned_context_dependencies_preserve_source_registry_authority(
 	}
 	let result = authorize(&mut scope, &task(), "aidash://receiver", &inspection(kind)).await;
 	if denied {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 	} else {
 		result.unwrap();
 	}

@@ -41,7 +41,7 @@ async fn permitted(access: &mut Access, grant: &db::Grant, request: &Pending) ->
 	}
 	match db::producer_readable(access, &grant.tenant, request.drive_id, request.version).await {
 		Ok(visible) => verified(access, visible),
-		Err(Error::Forbidden(_)) => verified(access, false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => verified(access, false),
 		Err(error) => Err(error),
 	}
 }
@@ -123,9 +123,7 @@ pub(crate) async fn decide(
 		.pop()
 		.ok_or_else(|| Error::NotFound("index retry not found".into()))?;
 	if !permitted(access, grant, &request).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let tx = access.tx.as_mut();
 	if !lock_request_in(tx, &request).await? {
@@ -200,7 +198,7 @@ pub(super) async fn requester(
 	let mut access =
 		match Access::begin_subject(store, &request.tenant, &request.requester, false).await {
 			Ok(access) => access,
-			Err(Error::Forbidden(_)) => {
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 				store
 					.pool
 					.atomic(&TenancyScope::tenant(&request.tenant)?, async |tx| {
@@ -215,7 +213,7 @@ pub(super) async fn requester(
 	access.durable_audit = true;
 	match check(&mut access, request).await {
 		Ok(Some(node)) => Ok(Some((access, node))),
-		Ok(None) | Err(Error::Forbidden(_)) => {
+		Ok(None) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 			let result = end(access.tx.as_mut(), request).await;
 			access.finish(result).await?;
 			Ok(None)

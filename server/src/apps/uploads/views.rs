@@ -78,9 +78,7 @@ async fn with_upload<T>(
 	operation: impl AsyncFnOnce(Access) -> Result<T>,
 ) -> Result<T> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	let routes =
 		crate::apps::identity::services::credential_cells::Routes::load(f, actor, &identity.tenant)
@@ -109,9 +107,7 @@ fn progress(upload: &Upload, status: StatusCode) -> Response {
 /// has found the upload under the person's own authority.
 async fn assemble(f: &Federation, actor: &Actor, id: Uuid) -> Result<Upload> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	service::assemble(&f.store, &identity.tenant, id).await
 }

@@ -232,9 +232,7 @@ impl TenantAdministrator {
 		node_id: String,
 		policy: Option<AccountPolicy>,
 	) -> Result<Self> {
-		let policy = policy.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let policy = policy.ok_or(Error::Forbidden)?;
 		let restricted = policy.issuers.restricted_issuer(&identity.tenant);
 		Ok(Self {
 			identity,
@@ -531,9 +529,7 @@ impl TenantAdministrator {
 			return Ok((evaluation, decision));
 		}
 		*self.denial.lock().expect("denial lock") = Some((evaluation, decision));
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 
 	/// Commits a denial recorded by `require` after its transaction rolled back.
@@ -593,9 +589,7 @@ impl TenantAdministrator {
 				)
 				.await?
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			crate::apps::execution::repositories::cache_report::read(tx, self.tenant(), filters)
 				.await
@@ -962,9 +956,7 @@ impl TenantAdministrator {
 				return Err(Error::Conflict("authorization revision changed".into()));
 			}
 			if self.own_subjects(tx).await?.contains(&subject) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			self.require(
 				tx,

@@ -158,9 +158,7 @@ pub async fn accept(
 			.subject_may_use(&tenant, &receiver.node, &subject)
 			.await?
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		return Ok(Admitted {
 			tenant,
@@ -233,9 +231,7 @@ pub async fn accept(
 			.mapping(&tenant, &receiver.node, &sender, &subject)
 			.await?
 			.filter(|mapping| mapping.enabled)
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		Acting::Mapped {
 			credential_id: mapping.credential_id,
 			subject: subject.clone(),

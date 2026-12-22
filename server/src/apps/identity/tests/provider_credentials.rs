@@ -1591,7 +1591,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
 			.await
 			.unwrap_err(),
-		aidash_application::Error::Forbidden(_)
+		aidash_application::Error::Forbidden
 	));
 	// This Tenant's own pin reaches the credential broker.
 	maintenance.provider_credential_id = Some(b.id);
@@ -1728,7 +1728,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		provider_tools: vec![],
 		model: "test/model".into(),
 		operations: vec![aidash_application::provider_access::Operation::Chat],
-		max_output_tokens: 1024,
+		max_output_tokens: None,
 		cache_breakpoints: false,
 		call: None,
 		hosts: vec![],

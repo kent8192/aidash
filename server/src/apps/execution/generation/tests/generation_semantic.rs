@@ -179,7 +179,7 @@ impl Fixture {
 				.into_iter()
 				.map(|run| {
 					let phase = run.phase();
-					(run.agent_id, phase, run.control, run.error)
+					(run.agent_id, phase, run.control, run.causes)
 				})
 				.collect();
 			panic!(
@@ -939,9 +939,9 @@ async fn killed_embedding_worker_retains_uncertain_usage_and_restart_reserves_a_
 	fixture.response_mode.store(0, Ordering::SeqCst);
 	sqlx::query(
 		&reinhardt::query::Query::update()
-			.table(reinhardt::query::Alias::new("task_executions"))
+			.table(reinhardt::query::Alias::new("run_leases"))
 			.value_expr(
-				reinhardt::query::Alias::new("lease_until"),
+				reinhardt::query::Alias::new("until"),
 				reinhardt::query::Expr::cust("CLOCK_TIMESTAMP() - INTERVAL '1 SECOND'"),
 			)
 			.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -1534,7 +1534,7 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 			if verification == Verification::Unverified {
 				result.unwrap();
 			} else {
-				assert!(matches!(result, Err(aidash_server::Error::Forbidden(_))));
+				assert!(matches!(result, Err(aidash_server::Error::Forbidden)));
 			}
 			let expected_revision = if verification == Verification::Unverified {
 				2
@@ -1551,7 +1551,7 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 			if verification == Verification::Unverified {
 				result.unwrap();
 			} else {
-				assert!(matches!(result, Err(aidash_server::Error::Forbidden(_))));
+				assert!(matches!(result, Err(aidash_server::Error::Forbidden)));
 			}
 			let row = native::query(
 				&Query::select()

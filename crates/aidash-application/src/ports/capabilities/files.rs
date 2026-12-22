@@ -138,9 +138,7 @@ pub trait FileScopePort: Send {
 		_expected: Option<&str>,
 		_target: &aidash_domain::capabilities::extraction::PageTarget,
 	) -> Result<Option<Value>> {
-		Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
-		))
+		Err(crate::Error::Forbidden)
 	}
 	/// Read a location in a Reference file.
 	async fn render_page(

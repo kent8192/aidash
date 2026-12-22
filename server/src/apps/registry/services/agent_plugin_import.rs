@@ -28,9 +28,7 @@ pub async fn import(
 	request: PluginImportRequest,
 ) -> Result<AgentPluginImportResult> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	let mut access = Access::begin(&runtime.store, &identity).await?;
 	let result = async {
@@ -128,9 +126,7 @@ async fn require_library(runtime: &Federation, access: &mut Access, source: &str
 		.config
 		.marketplace
 		.connection(&access.identity.tenant)
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	if connection.owner_tenant_id.as_deref() == Some(&access.identity.tenant) {
 		return Ok(());
 	}
@@ -190,9 +186,7 @@ async fn require_library(runtime: &Federation, access: &mut Access, source: &str
 	if allowed {
 		Ok(())
 	} else {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 }
 
@@ -216,9 +210,7 @@ pub async fn list_tools(
 	};
 	use aidash_capability::tenant_secret::{Attach, SecretSubject};
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	if let Some(secret) = &request.secret {
 		secret.validate()?;

@@ -26,9 +26,7 @@ enum Fault {
 impl Fault {
 	fn error(self) -> Error {
 		match self {
-			Self::Forbidden => {
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			}
+			Self::Forbidden => Error::Forbidden,
 			Self::Unauthorized => Error::Unauthorized,
 			Self::Missing => Error::NotFound("definition".into()),
 			Self::Storage => Error::Internal("storage failed".into()),
@@ -210,7 +208,7 @@ impl ForeignSourceAuthority for Source<'_> {
 fn run() -> RunMetadata {
 	serde_json::from_value(json!({"id":Uuid::from_u128(1),"task_id":Uuid::from_u128(2),"thread_id":Uuid::from_u128(3),
         "node":"brave-otter-k3m9q2xa","home_node":"aidash://home","agent_id":"a","agent_version":"1.0.0","phase":"THINKING","control":"ACTIVE",
-        "step":0,"revision":1,"observed_input_seq":0,"ledger_worker_ready":false,"error":null,"lease_owner":null,"lease_until":null,"updated_at":"2026-10-03T00:00:00Z"})).unwrap()
+        "step":0,"revision":1,"observed_input_seq":0,"ledger_worker_ready":false,"error":null,"lease_owner":null,"updated_at":"2026-10-03T00:00:00Z"})).unwrap()
 }
 #[fixture]
 fn scope(run: RunMetadata) -> Scope {
@@ -634,5 +632,39 @@ async fn binding_context_definitions_keep_current_reader_authority(
 			.iter()
 			.any(|call| call == "source:registry.read")
 	);
+	restored(&scope);
+}
+
+/// A Run admitted before the built-in Memory changed under its version stays
+/// readable; an altered definition does not (#2135, ADR 0202).
+#[rstest]
+#[tokio::test]
+async fn an_earlier_release_of_the_builtin_memory_stays_readable(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	use aidash_domain::registry::bindings::memory_defaults::{MEMORY_ID, VERSION, definition};
+	let served = definition(MEMORY_ID, VERSION).unwrap().unwrap();
+	let mut saved = served.clone();
+	saved.config["context_source"]["query"] = json!("task-inputs@1");
+	scope.entry = served;
+	let pin = |scope: &mut Scope, entry: &Entry| {
+		let inspection = &mut scope.record.as_mut().unwrap().description.inspection;
+		inspection.definitions[0] = Definition {
+			entry: EntityRef {
+				id: entry.id.clone(),
+				version: entry.version.clone(),
+			},
+			kind: entry.kind.clone(),
+			digest: digest(&json!(entry)),
+			metadata: entry.clone(),
+		};
+	};
+	pin(&mut scope, &saved);
+	assert!(visible(&mut scope, &run).await.unwrap());
+
+	saved.config["policy"]["bounds"]["max_units"] = json!(63);
+	pin(&mut scope, &saved);
+	assert!(!visible(&mut scope, &run).await.unwrap());
 	restored(&scope);
 }

@@ -71,14 +71,10 @@ pub(super) async fn validate_admission(
 		}
 		let source = units::load(lease, id, false)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		let settings = super::super::bank_settings::get(lease, &source.bank)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		let policy =
 			crate::semantic::native_memory::policy(lease, &source.bank.tenant, &settings.provider)
 				.await?;

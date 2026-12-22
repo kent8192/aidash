@@ -13,7 +13,10 @@ use uuid::Uuid;
 #[fixture]
 fn terminal_run(mut run: Run) -> Run {
 	run.phase = RunPhase::Failed;
-	run.error = Some("fixture failure".into());
+	run.causes = serde_json::json!({
+		"terminal_cause": {"kind": "harness_failure", "detail": "fixture failure"}
+	})
+	.into();
 	run
 }
 
@@ -126,7 +129,7 @@ async fn terminal_delivery_selects_only_due_remote_inputs(
 	assert_eq!(first.id, records[5].id);
 	assert_eq!(first.phase, aidash_server::domain::RunPhase::Failed);
 	assert_eq!(first.control, aidash_server::domain::RunControl::Active);
-	assert_eq!(first.error.as_deref(), Some("fixture failure"));
+	assert_eq!(first.causes.end_detail(), Some("fixture failure"));
 	let mut delivered = RunInput::objects()
 		.filter(RunInput::field_run_id().eq(first.id))
 		.get_with_db(&mut db)

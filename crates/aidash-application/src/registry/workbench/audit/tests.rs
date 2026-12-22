@@ -91,9 +91,7 @@ impl AuditRepository for Repository {
 			return Err(Error::Internal("incident unavailable".into()));
 		}
 		if self.incident_denied {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(vec![IncidentChange {
 			actor: "incident owner".into(),
@@ -113,9 +111,7 @@ impl AuditScope for Scope<'_> {
 			.calls
 			.push("inspection");
 		if self.repository.denied {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -164,9 +160,7 @@ impl AuditScope for Scope<'_> {
 			.calls
 			.push("draft_authority");
 		if self.repository.hidden.contains(&draft.id) {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -263,7 +257,7 @@ async fn denied_inspection_cannot_enumerate_drafts_or_any_history() {
 			}
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	let state = repo.state.lock().unwrap();
 	assert_eq!(state.calls, vec!["begin", "inspection"]);

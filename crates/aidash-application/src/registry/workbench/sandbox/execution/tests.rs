@@ -266,9 +266,7 @@ impl SandboxScope for Scope<'_> {
 		assert!(shares);
 		self.0.state.lock().unwrap().order.push("current_authority");
 		if self.0.failing("authority") {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -362,9 +360,7 @@ impl ExecutionScope for Scope<'_> {
 			.order
 			.push("pinned_dependencies");
 		if self.0.failing("dependencies") {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(self.0.entry.clone())
 		}
@@ -482,14 +478,13 @@ fn job(model: Arc<Model>) -> Job {
 			incident_evidence_days: 7,
 			revision: 0,
 		},
-		context_window: 20000,
 		model_provider: model,
 		request: ModelRequest {
 			provider_tools: vec![],
 			instructions: "sandbox".into(),
 			context: ModelContext::native_data(&json!({"test_message":"original"})),
 			tools: vec![],
-			max_output_tokens: 128,
+			max_output_tokens: None,
 			response_format: None,
 			media_anchors: Default::default(),
 			content_parts: vec![],
@@ -498,9 +493,7 @@ fn job(model: Arc<Model>) -> Job {
 			tool_choice_none: false,
 			in_history_exposure: false,
 			routing_run: None,
-			disable_provider_transforms: false,
 			input_format: Default::default(),
-			estimate: Default::default(),
 		},
 		initial_conversation: vec![json!({"role":"user","content":"original"})],
 		pinned_draft: draft(7),
@@ -538,7 +531,7 @@ async fn explicit_fixture_is_recorded_and_reauthorized_before_each_inference() {
 	);
 	let requests = model.requests.lock().unwrap();
 	assert_eq!(requests.len(), 2);
-	assert_eq!(requests[1].max_output_tokens, 128);
+	assert_eq!(requests[1].max_output_tokens, None);
 	let aidash_domain::provider::ModelContext::Native(context) = &requests[1].context else {
 		panic!("Native request context");
 	};
@@ -614,7 +607,6 @@ async fn deferred_load_results_reshape_the_next_request() {
 		],
 	);
 	let mut job = job(model.clone());
-	job.context_window = 100_000;
 	let state = ExposureState::default();
 	let (text, tools) = deferred::Deferred::new(&snapshot, None)
 		.unwrap()
@@ -690,7 +682,8 @@ async fn deferred_search_without_room_stops_instead_of_retaining_a_result() {
 		.unwrap();
 	job.request.instructions = format!("sandbox{text}");
 	job.request.tools = tools;
-	job.context_window = job.request.estimated_total_tokens() + 20;
+	job.limits.max_input_bytes =
+		job.request.model_input_body().unwrap().to_string().len() as i32 + 20;
 	job.exposure = Some(SessionExposure {
 		prefix: "sandbox".into(),
 		suffix: String::new(),
@@ -751,7 +744,7 @@ async fn fresh_revocation_after_progress_prevents_a_second_inference(
 	let error = simulate(&execution(repository.clone()), session().id, &job)
 		.await
 		.unwrap_err();
-	assert!(matches!(error, Error::Forbidden(_)));
+	assert!(matches!(error, Error::Forbidden));
 	settle(
 		repository.as_ref(),
 		session().id,
@@ -810,7 +803,6 @@ async fn stopped_session_performs_no_authority_or_inference() {
 
 #[rstest]
 #[case("bytes")]
-#[case("window")]
 #[tokio::test]
 async fn input_budget_rejection_occurs_before_inference(#[case] budget: &str) {
 	let repository = Arc::new(Repository::new());
@@ -818,7 +810,6 @@ async fn input_budget_rejection_occurs_before_inference(#[case] budget: &str) {
 	let mut job = job(model.clone());
 	match budget {
 		"bytes" => job.limits.max_input_bytes = 1,
-		"window" => job.context_window = 1,
 		_ => unreachable!(),
 	}
 	let outcome = simulate(&execution(repository), session().id, &job)
@@ -827,7 +818,7 @@ async fn input_budget_rejection_occurs_before_inference(#[case] budget: &str) {
 	assert_eq!(outcome.status, "blocked");
 	assert_eq!(
 		outcome.error.as_deref(),
-		Some("test context exceeds configured input or model window limit")
+		Some("test context exceeds configured input limit")
 	);
 	assert_eq!(model.requests.lock().unwrap().len(), 0);
 }
@@ -1090,7 +1081,6 @@ fn offering(
 			.unwrap();
 		job.request.instructions = format!("sandbox{text}");
 		job.request.tools = tools;
-		job.context_window = 100_000;
 		job.exposure = Some(SessionExposure {
 			prefix: "sandbox".into(),
 			suffix: String::new(),

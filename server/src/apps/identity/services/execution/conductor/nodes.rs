@@ -78,9 +78,7 @@ pub(super) async fn inspect(
 	.await?
 	.filter(|r| r.enabled);
 	if agent.is_none() && reg.is_none() {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let selected = agent.cloned().unwrap_or_else(executor);
 	let input = InspectInput {
@@ -115,9 +113,7 @@ pub(super) async fn inspect(
 		|| !inspection.binding_snapshot.remote
 		|| (agent.is_none() && inspection.task_model.is_none())
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(inspection)
 }
@@ -148,9 +144,7 @@ pub(super) async fn confirmed_inputs(
 				.thread_record(message.thread_id, "attachment", file.id)
 				.await?;
 			if record["message_id"] != json!(message.id) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			attachments.push(ConfirmedAttachment {
 				id: file.id,
@@ -186,9 +180,7 @@ pub(super) async fn handoff(
 	if let Some(agent) = agent
 		&& !peer::discovery::visible_agent(f, access, run.node.clone(), target, agent).await?
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let plan_root;
 	let goal_task = if root.goal.is_some() {
@@ -196,20 +188,14 @@ pub(super) async fn handoff(
 	} else {
 		let planner = super::teams::parent_thread(access, root.thread_id)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		plan_root = crate::apps::workspaces::repositories::conducted::latest_root(access, planner)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		&plan_root
 	};
 	let prior = arrival(access, goal_task.thread_id).await?;
-	let goal = goal_task.goal.as_deref().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let goal = goal_task.goal.as_deref().ok_or(Error::Forbidden)?;
 	let source = f.config.deployment.node(run.node.clone());
 	let mut route =
 		NodeHandoff::to_node(prior.as_ref(), source.clone(), target.clone(), run.id, goal)?;
@@ -341,23 +327,17 @@ pub(super) async fn reply(
 	let request = id("request")?;
 	let binding = home_execution::binding(access, grant)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	if binding.task_id != task || humans::asking_run(&mut **access.tx, task).await? != Some(run.id)
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let child = access.task_read(task).await?;
 	if child.thread_id != run.thread_id
 		|| child.parent_id != Some(run.task_id)
 		|| child.status.is_terminal()
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let resource = access.task_resource(&child).await?;
 	access
@@ -376,9 +356,7 @@ pub(super) async fn reply(
 					"QUESTION" | "CONFIRMATION" | "INFORMATION_REQUEST"
 				)
 		}) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut response = json!({"answer":answer});
 	if let Some(event) = event {

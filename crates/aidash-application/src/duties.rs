@@ -581,9 +581,7 @@ pub async fn list(scope: &mut dyn DutyScope, listing: Listing) -> Result<Vec<Dut
 		Listing::Mine => {}
 		Listing::Tenant => {
 			if !scope.administers().await? {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 		}
 		Listing::ScratchSpace(_) => {

@@ -1,4 +1,10 @@
+---
+status: superseded by ADR-0235
+---
+
 # Stream the Execution Pod helper per exec
+
+[ADR 0235](0235-ship-execution-pod-helpers-as-a-static-rust-binary.md) supersedes this decision and ships the helpers in the Execution Pod base.
 
 Decided on 2026-11-25 in the long-running execution grilling (#1138). The
 Execution Pod container and its read-only helper mount used the same image as

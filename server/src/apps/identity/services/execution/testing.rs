@@ -62,6 +62,8 @@ pub async fn start_conducted_handoff(
 				use_: aidash_domain::threads::playbooks::PlaybookUse::AsWritten,
 			},
 			scratch_space_id: None,
+			correction: None,
+			share_intended: false,
 		},
 	)
 	.await
@@ -184,9 +186,7 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		if !aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&operation) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		// The harness opens the execution lease again before dispatching a tool.
 		{
@@ -202,7 +202,7 @@ impl super::StepAuthority {
 	}
 
 	/// Run a team operation (`goal_propose`,
-	/// `topology_check`, `topology_apply`, `work_handoff`, `queue_enqueue`) under its lease with a call key the
+	/// `topology_check`, `topology_apply`, `work_handoff`, `queue_enqueue`, `queue_resume`) under its lease with a call key the
 	/// caller chooses, so a test can replay the key as a retried call would
 	/// (#1439). Not a production entry point.
 	pub async fn team_call(
@@ -215,11 +215,18 @@ impl super::StepAuthority {
 	) -> Result<serde_json::Value> {
 		if !matches!(
 			operation,
-			"goal_propose" | "topology_check" | "topology_apply" | "work_handoff" | "queue_enqueue"
+			"goal_propose"
+				| "topology_check"
+				| "topology_apply"
+				| "work_handoff"
+				| "queue_enqueue"
+				| "queue_resume"
+				| "taint_confirm"
+				| "taint_waive"
+				| "pilot_decide"
+				| "report_invalid_input"
 		) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		{
 			let mut access = self.0.access.write().await;
@@ -320,6 +327,76 @@ pub async fn work_queue_evaluation_pass(
 	conductor::work_queues::evaluation_pass_at(f, now).await
 }
 
+/// Put the threshold of an activated Pilot Gate out of reach, so scaling and
+/// Breaker E2E fixtures with more than ten items can exercise bulk concurrency.
+/// It is no waiver: that needs an Intervention.
+#[doc(hidden)]
+pub async fn raise_pilot_threshold_for_test(
+	f: &Federation,
+	root_thread_id: Uuid,
+	queue_name: &str,
+) -> Result<()> {
+	use aidash_domain::settlement::{PilotGate, PilotGateConfig, PilotGateInput, QueueId};
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let mut saved = conductor::journal::read(&mut *tx, root_thread_id)
+		.await?
+		.ok_or_else(|| Error::NotFound("Conducted Card not found".into()))?;
+	let stream = saved
+		.stream
+		.clone()
+		.ok_or_else(|| Error::NotFound("Conducted Card not found".into()))?;
+	let gate = QueueId::new(stream.tenant, stream.subnode, queue_name)?;
+	let state = &saved
+		.state
+		.queues
+		.get(queue_name)
+		.ok_or_else(|| Error::NotFound("Work Queue not found".into()))?
+		.state;
+	// Without an activated gate every item may start.
+	let Some((expected_generation, config, endpoints)) =
+		state.pilot_gate.as_ref().and_then(|gate| {
+			Some((
+				gate.config_generation()?,
+				gate.config()?,
+				gate.endpoints()?.clone(),
+			))
+		})
+	else {
+		return Ok(());
+	};
+	let events = state
+		.decide_pilot(
+			&gate,
+			&PilotGateInput::Reconfigure {
+				expected_generation,
+				config: PilotGateConfig {
+					bulk_threshold: u32::MAX,
+					..config
+				},
+				endpoints,
+			},
+			chrono::Utc::now(),
+		)
+		.map_err(|refusal| Error::Conflict(refusal.to_string()))?;
+	if events.is_empty() {
+		return Ok(());
+	}
+	saved
+		.change(
+			&mut *tx,
+			aidash_domain::topology::journal::Change::PilotGateRecorded {
+				queue: queue_name.to_owned(),
+				gate,
+				events,
+			},
+			format!("pilot-threshold-test:{queue_name}:{expected_generation}"),
+		)
+		.await?;
+	tx.commit().await?;
+	Ok(())
+}
+
 /// Settle ready Work Queue items on `root_thread_id` directly so E2E tests
 /// can inspect the typed `Result` returned by the Goal Judge settlement path.
 /// Not a production entry point: no route calls it.
@@ -345,12 +422,8 @@ pub async fn replace_projected_topology(
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let mut saved = conductor::journal::read(&mut *tx, thread)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
-	let mut applied = saved.state.topology.clone().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+		.ok_or(Error::Forbidden)?;
+	let mut applied = saved.state.topology.clone().ok_or(Error::Forbidden)?;
 	applied.document = document;
 	applied.links = links;
 	let key = format!("graph-revision-{}", saved.revision + 1);
@@ -379,9 +452,7 @@ pub async fn stage_queue_correction(
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let mut saved = conductor::journal::read(&mut *tx, thread)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	journal_item_phase(
 		&f.store,
 		&mut *tx,
@@ -396,9 +467,7 @@ pub async fn stage_queue_correction(
 		.runtime
 		.queues
 		.get_mut(queue)
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?
+		.ok_or(Error::Forbidden)?
 		.update_progress(item, |progress| {
 			for name in &progress.entries {
 				progress.pending_notices.push(PendingItemNotice {
@@ -407,9 +476,7 @@ pub async fn stage_queue_correction(
 				});
 			}
 		})
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	saved.persist_in(&mut *tx, thread).await?;
 	tx.commit().await
 }
@@ -430,9 +497,7 @@ pub async fn recheck_admitting_run(
 		&parent_run.metadata(),
 	)
 	.await?
-	.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	.ok_or(Error::Forbidden)?;
 	let prepared = parent::describe(f, record).await;
 	after_describe().await;
 	let mut owner = Access::begin(&f.store, child).await?;

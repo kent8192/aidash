@@ -197,9 +197,7 @@ pub(crate) async fn require_hold_person(access: &mut Access) -> Result<()> {
 		.get(&access.identity.subject)
 		.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	crate::apps::identity::services::person::require_person(access).await
 }
@@ -715,7 +713,12 @@ async fn read_inner(
 	let can_write = !super::conducted::read_only(&mut access.tx, id).await?
 		&& match access.decide_hint(&thread, "message.create").await {
 			Ok(allowed) => allowed,
-			Err(Error::Forbidden(_) | Error::Conflict(_) | Error::AuthorityRefused(_)) => false,
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Conflict(_)
+				| Error::AuthorityRefused(_),
+			) => false,
 			Err(error) => return Err(error),
 		};
 	let mut card = CardTopology {
@@ -792,7 +795,7 @@ async fn read_inner(
 					let resource = access.task_resource(&task).await?;
 					card.can_lift_send_hold = access.decide_hint(&resource, "task.abandon").await?;
 				}
-				Err(Error::Forbidden(_) | Error::Unauthorized) => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -893,6 +896,22 @@ async fn read_inner(
 			&mut card.work_queues,
 		)
 		.await?;
+		if card.work_queues.iter().any(|q| q.breaker_hold.is_some())
+			&& !crate::authorization::execution::conductor::work_queues::conductor_may_resume(
+				&mut access.tx,
+				saved.runtime.conductor,
+			)
+			.await?
+		{
+			for hold in card
+				.work_queues
+				.iter_mut()
+				.filter_map(|q| q.breaker_hold.as_mut())
+			{
+				hold.conductor_resumes_left = 0;
+				hold.person_required = true;
+			}
+		}
 		card.thread_ids = Some(links);
 		card.topology = Some(TeamDocument {
 			revision: saved.revision,
@@ -904,7 +923,7 @@ async fn read_inner(
 
 #[cfg(test)]
 #[path = "topology_test_fixtures.rs"]
-pub(super) mod test_fixtures;
+pub(crate) mod test_fixtures;
 
 #[cfg(test)]
 mod tests {

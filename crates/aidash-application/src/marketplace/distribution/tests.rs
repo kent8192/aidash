@@ -85,40 +85,28 @@ impl DefinitionScope for Fixture {
 	}
 	async fn raw(&mut self, r: &EntityRef) -> Result<Entry> {
 		self.context = json!({"scope":"dependency"});
-		self.entries.get(&r.id).cloned().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		self.entries.get(&r.id).cloned().ok_or(Error::Forbidden)
 	}
 	async fn installation(&mut self, _: &str) -> Result<Option<Installation>> {
 		Ok(None)
 	}
 	async fn revision(&mut self, _: &str, _: i64) -> Result<Revision> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn require_installation_read(&mut self, _: &Installation, _: i64) -> Result<()> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn catalog(&mut self, r: &EntityRef, _: &str) -> Result<Entry> {
-		self.entries.get(&r.id).cloned().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		self.entries.get(&r.id).cloned().ok_or(Error::Forbidden)
 	}
 	async fn require_export(&mut self, _: &Entry) -> Result<()> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn matching_publication(&mut self, _: &EntityRef, _: &str) -> Result<Option<Version>> {
 		Ok(None)
 	}
 	async fn require_reference_read(&mut self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 }
 #[async_trait]
@@ -171,7 +159,7 @@ async fn withdrawn_audience_blocks_an_otherwise_authorized_package_read() {
 	// Act
 	let result = load(&mut scope, "root", "marketplace.read").await;
 	// Assert: the live audience revision remains in the authority evidence.
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(scope.operations, vec!["marketplace.read"]);
 	assert_eq!(scope.decisions[0].0, "marketplace.read");
 	assert_eq!(scope.revisions, vec![("audience:root".into(), 9)]);
@@ -209,7 +197,7 @@ async fn every_recipient_must_remain_inside_the_ancestor_consent(
 	if allowed {
 		result.unwrap();
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 	}
 	assert_eq!(
 		scope.revisions,

@@ -77,9 +77,7 @@ pub async fn provide(#[inject] runtime: Federation) -> PolicyAdministration {
 fn tenant_subject(actor: Actor, tenant: &str) -> Result<SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) if identity.tenant == tenant => Ok(identity),
-		_ => Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)),
+		_ => Err(Error::Forbidden),
 	}
 }
 
@@ -141,6 +139,88 @@ async fn request_review_for(
 		validation: crate::bootstrap::registry_validation_for(store),
 	};
 	Ok(aidash_application::authorization::catalog::review::review(&mut scope, root).await?)
+}
+
+/// Reviews belong to one authority transaction. The pending list, count and
+/// App decisions all require the same live closure and visible approval item.
+#[derive(Default)]
+pub(crate) struct PendingReviews {
+	reviews: std::collections::BTreeMap<(String, String, String), ApprovalReview>,
+}
+
+impl PendingReviews {
+	pub(crate) async fn pending(
+		&mut self,
+		access: &mut Access,
+		f: &Federation,
+		request: &ApprovalRequest,
+	) -> Result<Option<&ApprovalReview>> {
+		Ok(self
+			.current(access, f, request)
+			.await?
+			.filter(|review| !review.ready && review.items.iter().any(ReviewItem::awaits_approver)))
+	}
+
+	/// A recorded approval pointer still requires a readable, unchanged
+	/// closure and approval authority over a visible item, even after fulfilment.
+	pub(crate) async fn pointer_visible(
+		&mut self,
+		access: &mut Access,
+		f: &Federation,
+		request: &ApprovalRequest,
+	) -> Result<bool> {
+		Ok(request.state != RequestState::Stale
+			&& self
+				.current(access, f, request)
+				.await?
+				.is_some_and(|review| review.items.iter().any(|item| item.can_approve)))
+	}
+
+	async fn current(
+		&mut self,
+		access: &mut Access,
+		f: &Federation,
+		request: &ApprovalRequest,
+	) -> Result<Option<&ApprovalReview>> {
+		let key = (
+			request.node.as_str().to_owned(),
+			request.root.id.clone(),
+			request.root.version.clone(),
+		);
+		let review = match self.reviews.entry(key) {
+			std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+			std::collections::btree_map::Entry::Vacant(entry) => {
+				// The caller may be rechecking a Run on another Node.
+				let previous = (
+					access.node.clone(),
+					access.node_address.clone(),
+					std::mem::take(&mut access.approved_catalog),
+				);
+				let current = request_review_for(
+					access,
+					&f.store,
+					&f.config.deployment,
+					&request.node,
+					&request.root,
+				)
+				.await;
+				(access.node, access.node_address, access.approved_catalog) = previous;
+				match current {
+					Ok(current) => entry.insert(current),
+					Err(
+						Error::Forbidden
+						| Error::ForbiddenBecause(_)
+						| Error::NotFound(_)
+						| Error::Invalid(_),
+					) => {
+						return Ok(None);
+					}
+					Err(error) => return Err(error),
+				}
+			}
+		};
+		Ok((request.closure_digest == review.closure_digest).then_some(&*review))
+	}
 }
 
 /// Record stopping carry as a new revision without changing approval or lineage.
@@ -697,7 +777,12 @@ pub(crate) async fn refresh_requests_on_node(
 		let root = crate::registry::EntityRef { id, version };
 		let current = match request_review_for(access, store, deployment, node, &root).await {
 			Ok(current) => current,
-			Err(Error::Forbidden(_) | Error::NotFound(_) | Error::Invalid(_)) => continue,
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::NotFound(_)
+				| Error::Invalid(_),
+			) => continue,
 			Err(error) => return Err(error),
 		};
 		refresh_requests_for_review(access, &identity.tenant, node, &root, &current, &actor)
@@ -1338,9 +1423,7 @@ impl PolicyAdministration {
 				.await?
 				.ok_or_else(|| Error::NotFound("catalog approval request".into()))?;
 			if request.requester != identity.subject {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let now = database_time(&mut *access.tx).await?;
 			request.withdraw(&identity.subject, now)?;
@@ -1391,11 +1474,7 @@ impl PolicyAdministration {
 			.await
 			{
 				Ok(current) => current,
-				Err(Error::Forbidden(_) | Error::NotFound(_)) => {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
-				}
+				Err(Error::NotFound(_)) => return Err(Error::Forbidden),
 				Err(error) => return Err(error),
 			};
 			if current.ready {
@@ -1408,9 +1487,7 @@ impl PolicyAdministration {
 				return Err(Error::Conflict("CATALOG_APPROVAL_REQUEST_STALE".into()));
 			}
 			if !current.items.iter().any(ReviewItem::awaits_approver) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let now = database_time(&mut *access.tx).await?;
 			request.decline(&identity.subject, &input.reason, now)?;
@@ -1468,7 +1545,12 @@ impl PolicyAdministration {
 					{
 						Ok(current) => Some(current),
 						// An unreviewable root still lists, without a review.
-						Err(Error::Forbidden(_) | Error::NotFound(_) | Error::Invalid(_)) => None,
+						Err(
+							Error::Forbidden
+							| Error::ForbiddenBecause(_)
+							| Error::NotFound(_)
+							| Error::Invalid(_),
+						) => None,
 						Err(error) => return Err(error),
 					}
 				} else {
@@ -1505,50 +1587,16 @@ impl PolicyAdministration {
 			let mut offset = 0u64;
 			let mut matched = 0u64;
 			let mut views = vec![];
-			let mut reviews: std::collections::BTreeMap<(String, String, String), ApprovalReview> =
-				std::collections::BTreeMap::new();
+			let mut reviews = PendingReviews::default();
 			loop {
 				let rows =
 					requests::open_page(&mut access.tx, &tenant, page.node.as_ref(), offset, BATCH)
 						.await?;
 				let count = rows.len() as u64;
 				for request in rows {
-					let key = (
-						request.node.as_str().to_owned(),
-						request.root.id.clone(),
-						request.root.version.clone(),
-					);
-					let current = if let Some(current) = reviews.get(&key) {
-						current.clone()
-					} else {
-						let current = match request_review_for(
-							&mut access,
-							&f.store,
-							&f.config.deployment,
-							&request.node,
-							&request.root,
-						)
-						.await
-						{
-							Ok(current) => current,
-							// Nobody can act on an unreviewable root, so it
-							// does not fail the whole queue.
-							Err(Error::Forbidden(_) | Error::NotFound(_) | Error::Invalid(_)) => {
-								continue;
-							}
-							Err(error) => return Err(error),
-						};
-						reviews.insert(key, current.clone());
-						current
-					};
-					// Derived, never written: a stale closure or a ready review
-					// leaves the pending list.
-					if request.closure_digest != current.closure_digest || current.ready {
-						continue;
-					}
-					if current.items.iter().any(ReviewItem::awaits_approver) {
+					if let Some(current) = reviews.pending(&mut access, &f, &request).await? {
 						if matched >= page.offset {
-							views.push(request_view(&request, Some(&current)));
+							views.push(request_view(&request, Some(current)));
 						}
 						matched += 1;
 						if views.len() as u64 > limit {
@@ -1620,8 +1668,7 @@ impl PolicyAdministration {
 			}
 			let mut offset = 0;
 			let mut count = 0;
-			let mut reviews =
-				std::collections::BTreeMap::<(String, String, String), ApprovalReview>::new();
+			let mut reviews = PendingReviews::default();
 			loop {
 				let rows =
 					requests::open_page(&mut access.tx, &tenant, None, offset, BATCH).await?;
@@ -1630,35 +1677,7 @@ impl PolicyAdministration {
 					if !live_nodes.contains(&request.node) {
 						continue;
 					}
-					let key = (
-						request.node.as_str().to_owned(),
-						request.root.id.clone(),
-						request.root.version.clone(),
-					);
-					let review = if let Some(review) = reviews.get(&key) {
-						review.clone()
-					} else {
-						let review = match request_review_for(
-							&mut access,
-							&f.store,
-							&f.config.deployment,
-							&request.node,
-							&request.root,
-						)
-						.await
-						{
-							Ok(review) => review,
-							Err(Error::Forbidden(_) | Error::NotFound(_) | Error::Invalid(_)) => {
-								continue;
-							}
-							Err(error) => return Err(error),
-						};
-						reviews.insert(key, review.clone());
-						review
-					};
-					if request.closure_digest == review.closure_digest
-						&& !review.ready && review.items.iter().any(ReviewItem::awaits_approver)
-					{
+					if reviews.pending(&mut access, &f, &request).await?.is_some() {
 						count += 1;
 					}
 				}
@@ -1703,9 +1722,7 @@ impl PolicyAdministration {
 		let person = identity
 			.http_session
 			.as_ref()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(Error::Forbidden)?
 			.identity_id;
 		let mut access = Access::begin(&f.store, &identity).await?;
 		let result = async {
@@ -1716,9 +1733,7 @@ impl PolicyAdministration {
 				.await
 				.map_err(FrameworkError::from)?
 				.pop()
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			if let Some(change) = change {
 				person.approval_request_mail = change.enabled;
 				use reinhardt::query::{
@@ -2177,15 +2192,11 @@ impl PolicyAdministration {
 		let f = &routes.home;
 		if input.child {
 			if origin.is_some() {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let identity = tenant_subject(actor, &tenant)?;
 			if identity.subject != input.subject || identity.http_session.is_some() {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let (mut access, mut lease) = routes.issuer(&identity).await?;
 			let result = async {
@@ -2214,9 +2225,7 @@ impl PolicyAdministration {
 		if origin.is_none() {
 			let identity = tenant_subject(actor, &tenant)?;
 			if identity.http_session.is_some() {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let (mut access, mut lease) = routes.issuer(&identity).await?;
 			let result = async {
@@ -2242,9 +2251,7 @@ impl PolicyAdministration {
 					|| issuer.issued_by == "dashboard-oidc"
 					|| !matches!(issuer_kind, Some(SubjectKind::Service | SubjectKind::Agent))
 				{
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				if !DashboardMapping::objects()
 					.filter(DashboardMapping::field_tenant().eq(tenant.clone()))
@@ -2254,9 +2261,7 @@ impl PolicyAdministration {
 					.map_err(FrameworkError::from)?
 					.is_empty()
 				{
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				let kind = access
 					.snapshot
@@ -2426,9 +2431,7 @@ impl PolicyAdministration {
 		}
 		let warnings = PolicyWarning::for_bundle(&input.bundle);
 		let snapshot = if matches!(actor, Actor::DeploymentAdministrator) {
-			let origin = origin.as_ref().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let origin = origin.as_ref().ok_or(Error::Forbidden)?;
 			let revision_actor = format!("deployment_administrator:oidc:{}", origin.identity_id);
 			// A Tenant without a root record is refused with 404: only the Tenant
 			// creation API makes Tenants (ADR 0050).
@@ -2549,9 +2552,7 @@ impl PolicyAdministration {
 					},
 				)
 				.await?;
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		self.administrations()
 			.run(actor, origin, &tenant, async |administrator| {

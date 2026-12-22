@@ -29,9 +29,7 @@ impl PlaybookRecallScope for RecallScope<'_> {
 
 	async fn recall_of(&mut self, reference: &EntityRef) -> Result<Option<PlaybookRecall>> {
 		let Some(tenant) = self.tenant else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		// A Recall of any version the Tenant's entry came from counts.
 		for (package_id, version) in

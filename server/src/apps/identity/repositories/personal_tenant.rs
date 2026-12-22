@@ -101,9 +101,7 @@ async fn create(
 		.disabled_at
 		.is_some()
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let created =
 		tenants::create(tx, node, PERSONAL_LABEL, true, Creator::Identity(identity)).await?;
@@ -116,9 +114,7 @@ async fn create(
 		.pop()
 		.ok_or(Error::Unauthorized)?;
 	if account.disabled_at.is_some() {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let now = database_time(tx).await?;
 	match link {

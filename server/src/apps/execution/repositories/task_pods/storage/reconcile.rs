@@ -439,9 +439,7 @@ async fn reconcile(
 					.0
 					.runner
 					.as_ref()
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?
+					.ok_or(Error::Forbidden)?
 					.image;
 				let limits = crate::apps::execution::services::execution_pod_command::pod_settings(
 					&object, tenant, config, image,

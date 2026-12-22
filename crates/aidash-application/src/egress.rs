@@ -86,9 +86,10 @@ impl DebitRefusal {
 				Some(Self::Inactive)
 			}
 			Error::Refused(code) if code == "egress_budget_exhausted" => Some(Self::ScopeBudget),
-			Error::Forbidden(_) | Error::Unauthorized | Error::AuthorityRefused(_) => {
-				Some(Self::Forbidden)
-			}
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Unauthorized
+			| Error::AuthorityRefused(_) => Some(Self::Forbidden),
 			_ => None,
 		}
 	}
@@ -311,9 +312,7 @@ pub trait EgressScopes: Send + Sync {
 		_method: &str,
 		_path: &str,
 	) -> Result<ExternalAgentGatewayAdmission> {
-		Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(crate::Error::Forbidden)
 	}
 	/// Recheck whether the `external_agent_delegate` operation is still active during a stream.
 	async fn external_agent_gateway_active(

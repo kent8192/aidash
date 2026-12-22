@@ -193,16 +193,12 @@ async fn read_definition(access: &mut Access, reference: &EntityRef) -> Result<E
 pub(crate) async fn metadata(access: &mut Access, reference: &EntityRef) -> Result<Entry> {
 	let entry = read_definition(access, reference).await?;
 	if !aidash_domain::registry::bindings::sources::is_selection_decider(&entry) {
-		return Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(crate::Error::Forbidden);
 	}
 	if let Some(projection) = &entry.installation
 		&& (projection.contract != 1 || projection.tenant != access.identity.tenant)
 	{
-		return Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(crate::Error::Forbidden);
 	}
 	// Decided once per transaction, like `readable`: a walk reaches the same Decider through
 	// every Run that pins it.
@@ -245,17 +241,13 @@ pub(crate) async fn readable(access: &mut Access, reference: &EntityRef) -> Resu
 	let entry = read_definition(access, reference)
 		.await
 		.map_err(|error| match error {
-			crate::Error::NotFound(_) => {
-				crate::Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			}
+			crate::Error::NotFound(_) => crate::Error::Forbidden,
 			other => other,
 		})?;
 	if let Some(projection) = &entry.installation
 		&& (projection.contract != 1 || projection.tenant != access.identity.tenant)
 	{
-		return Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(crate::Error::Forbidden);
 	}
 	access
 		.require(&resource(access, &entry), "registry.read")

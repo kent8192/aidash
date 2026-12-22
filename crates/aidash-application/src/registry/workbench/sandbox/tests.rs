@@ -150,9 +150,7 @@ impl SandboxScope for Scope<'_> {
 		if self.repository.allowed {
 			Ok(())
 		} else {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		}
 	}
 	async fn authorize_tenant(&mut self, tenant: &str, action: &str, id: &str) -> Result<()> {
@@ -169,9 +167,7 @@ impl SandboxScope for Scope<'_> {
 		if self.repository.allowed {
 			Ok(())
 		} else {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		}
 	}
 	async fn limits(&mut self, tenant: &str) -> Result<TestLimits> {
@@ -251,7 +247,7 @@ async fn tenant_limits_require_current_draft_test_authority(#[case] allowed: boo
 			vec!["begin", "draft", "test_authority", "limits_locked"]
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 		assert!(!s.calls.contains(&"limits_locked"));
 	}
 }
@@ -284,7 +280,7 @@ async fn limit_changes_are_authorized_then_validated_within_the_ceilings(
 	}
 	let result = set_limits(&r, "tenant".into(), input).await;
 	assert_eq!(
-		matches!(result, Err(Error::Forbidden(_))),
+		matches!(result, Err(Error::Forbidden)),
 		boundary == "subject"
 	);
 	assert!(result.is_err());
@@ -329,7 +325,7 @@ async fn reading_a_tenants_limits_needs_the_update_action(#[case] allowed: bool)
 		assert_eq!(result.ceilings.max_concurrent, 1);
 		assert_eq!(s.calls, vec!["begin", "tenant_authority", "limits_locked"]);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 		assert!(!s.committed);
 	}
 }
@@ -388,7 +384,7 @@ async fn stop_denial_cannot_change_the_session_or_commit() {
 	r.allowed = false;
 	assert!(matches!(
 		stop(&r, Uuid::from_u128(9)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	let s = r.state.lock().unwrap();
 	assert!(!s.active && !s.committed);

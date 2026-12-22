@@ -179,13 +179,9 @@ fn locate(runtime: &teams::Runtime, id: Uuid) -> Option<(&str, &str, &Delivery)>
 }
 
 pub(crate) fn authorize(state: &Saved, run: &Run, who: &str, input: &Value) -> Result<()> {
-	let (_, _, d) = locate(&state.runtime, reference(input)?).ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let (_, _, d) = locate(&state.runtime, reference(input)?).ok_or(Error::Forbidden)?;
 	if !recipient(&state.runtime, run, who, d) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }
@@ -206,9 +202,7 @@ pub(super) async fn proof_context(
 	let mut tasks = BTreeSet::new();
 	let mut threads = BTreeSet::<Uuid>::new();
 	for &item in items {
-		let exec = q.executions.get(item).ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let exec = q.executions.get(item).ok_or(Error::Forbidden)?;
 		tasks.extend(
 			q.state
 				.items
@@ -304,9 +298,12 @@ async fn evidence(
 	let result = check_evidence(access, q, item, d).await;
 	access.context = previous;
 	match result {
-		Err(Error::Forbidden(_) | Error::NotFound(_) | Error::NodeUnreachable { .. }) => {
-			Ok(Evidence::unavailable())
-		}
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::NotFound(_)
+			| Error::NodeUnreachable { .. },
+		) => Ok(Evidence::unavailable()),
 		other => other,
 	}
 }
@@ -339,7 +336,9 @@ async fn check_evidence(
 		};
 		let resource = match access.thread(*id).await {
 			Ok(resource) => resource,
-			Err(Error::Forbidden(_) | Error::NotFound(_)) => return Ok(Evidence::unavailable()),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+				return Ok(Evidence::unavailable());
+			}
 			Err(e) => return Err(e),
 		};
 		if !access.decide(&resource, "thread.read").await? {
@@ -367,16 +366,12 @@ pub(crate) async fn read(
 		return legacy(access, &state.runtime, run, who, id).await;
 	};
 	if !recipient(&state.runtime, run, who, d) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if let Destination::Member { task, message } = &d.destination
 		&& !super::outbox::ledger_has_member_delivery(&mut **access.tx, *task, *message).await?
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let q = &state.runtime.queues[queue];
 	Ok(response(
@@ -430,9 +425,7 @@ async fn legacy(
 				.fetch_optional(&mut **access.tx)
 				.await?;
 				if found.is_none() {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				let d = Delivery::new(who.to_owned(), legacy_requests(exec, who));
 				return Ok(response(
@@ -445,9 +438,7 @@ async fn legacy(
 			}
 		}
 	}
-	Err(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))
+	Err(Error::Forbidden)
 }
 
 pub(super) fn legacy_requests(exec: &ItemExecution, who: &str) -> Option<BTreeSet<String>> {
@@ -538,9 +529,7 @@ pub(crate) async fn decide(
 		&& let Destination::Member { task, message } = &d.destination
 		&& !super::outbox::ledger_has_member_delivery(&mut **access.tx, *task, *message).await?
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	apply_decision(access, None, f, state, input).await
 }
@@ -553,9 +542,7 @@ pub(crate) async fn apply_decision(
 	input: &Value,
 ) -> Result<Value> {
 	let id = reference(input)?;
-	let (queue, item, d) = locate(&state.runtime, id).ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let (queue, item, d) = locate(&state.runtime, id).ok_or(Error::Forbidden)?;
 	let (expected, next) = decision(input)?;
 	let prior = d.state();
 	let mut updated = d.clone();
@@ -619,9 +606,17 @@ pub(crate) async fn apply_decision(
 				prog.deliveries.insert(id, updated);
 			})
 		})
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
+	// A decision is a new version of the delivery, so a proof of the earlier one
+	// no longer clears the queue.
+	pilot::refresh_delivery_in(
+		&f.store,
+		&mut **access.tx,
+		state,
+		&queue,
+		chrono::Utc::now(),
+	)
+	.await?;
 	Ok(output)
 }
 
@@ -640,19 +635,13 @@ pub(crate) async fn wave(
 	input: &Value,
 ) -> Result<Value> {
 	let (queue, wave) = wave_key(input)?;
-	let q = state.runtime.queues.get(queue).ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let q = state.runtime.queues.get(queue).ok_or(Error::Forbidden)?;
 	if let Some(who) = caller {
 		if q.wave_waiters.get(wave).and_then(|w| w.as_deref()) != Some(who) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 	} else if state.runtime.conductor != Some(run.id) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let selected: BTreeSet<String> = serde_json::from_value(
 		input
@@ -668,9 +657,7 @@ pub(crate) async fn wave(
 	let mut summary = q.summary();
 	summary.items.retain(|e| e.wave == wave);
 	if summary.items.is_empty() {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let ids: Vec<_> = summary
 		.items
@@ -682,9 +669,7 @@ pub(crate) async fn wave(
 			.iter()
 			.any(|id| q.executions.get(*id).and_then(|e| e.submitter_task) != Some(run.task_id))
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let context = proof_context(access, q, &ids, Some(&state.runtime)).await?;
 	let previous = std::mem::replace(&mut access.context, context);
@@ -693,9 +678,7 @@ pub(crate) async fn wave(
 	filtered?;
 	let mut total_outstanding = Vec::new();
 	for entry in summary.items {
-		let exec = q.executions.get(&entry.item_id).ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let exec = q.executions.get(&entry.item_id).ok_or(Error::Forbidden)?;
 		let mut deliveries = Vec::new();
 		let mut item_outstanding = Vec::new();
 		if exec.phase == ItemPhase::Completed {
@@ -766,12 +749,10 @@ pub(crate) async fn conductor_wave(access: &mut Access, run: &Run, input: &Value
 			return wave(access, &state, run, None, input).await;
 		}
 	}
-	Err(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))
+	Err(Error::Forbidden)
 }
 
-fn current_run(runtime: &teams::Runtime, d: &Delivery) -> Option<Uuid> {
+pub(super) fn current_run(runtime: &teams::Runtime, d: &Delivery) -> Option<Uuid> {
 	match &d.destination {
 		Destination::Member { task, .. } => {
 			runtime
@@ -841,7 +822,8 @@ pub(super) async fn recheck(
 						.await
 					{
 						Ok(Some(a)) => a,
-						Ok(None) | Err(Error::Forbidden(_) | Error::NotFound(_)) => continue,
+						Ok(None)
+						| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
 						Err(e) => return Err(e),
 					};
 					let check = evidence(&mut reader, q, item, d)
@@ -889,9 +871,7 @@ pub(super) async fn recheck(
 					prog.deliveries.insert(id, d);
 				})
 			})
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 	}
 	for (target, updates) in notices {
 		let content = json!({"delivery_updates":updates});
@@ -942,9 +922,7 @@ pub(crate) async fn remote_state(
 	)
 	.scalar_one(&mut **access.tx)
 	.await?;
-	let card = card.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let card = card.ok_or(Error::Forbidden)?;
 	if read_only {
 		teams::require_delivery_history(access, card).await?;
 	} else {
@@ -952,17 +930,11 @@ pub(crate) async fn remote_state(
 	}
 	let state = super::super::saved(access, card)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
-	let (_, _, d) = locate(&state.runtime, id).ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+		.ok_or(Error::Forbidden)?;
+	let (_, _, d) = locate(&state.runtime, id).ok_or(Error::Forbidden)?;
 	if !matches!(d.destination,Destination::Node{task:Some(bound),delivered:true,..} if bound==task)
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok((card, state))
 }
@@ -988,9 +960,7 @@ pub(crate) async fn remote_read(
 	state: &Saved,
 	id: Uuid,
 ) -> Result<Value> {
-	let (queue, item, d) = locate(&state.runtime, id).ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let (queue, item, d) = locate(&state.runtime, id).ok_or(Error::Forbidden)?;
 	let q = &state.runtime.queues[queue];
 	let result = remote_evidence(home, mapped, q, item, d).await?;
 	Ok(response(id, q, item, d, result))

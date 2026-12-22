@@ -336,9 +336,7 @@ impl SandboxScope for Scope<'_> {
 			std::future::pending::<()>().await;
 		}
 		if self.repository.failure == Some("authority") {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -665,7 +663,7 @@ async fn admission_preserves_current_authority_locks_and_exact_plugin_indices() 
 	] {
 		assert!(!names.contains(&excluded));
 	}
-	assert_eq!(admitted.job.request.max_output_tokens, 96);
+	assert_eq!(admitted.job.request.max_output_tokens, None);
 	// Agents have no step limit (#1009); the test keeps its own.
 	assert_eq!(admitted.job.limits.max_steps, 3);
 	assert_eq!(admitted.job.pinned_draft.revision, 7);
@@ -1340,7 +1338,7 @@ async fn a_caller_who_may_not_test_the_draft_makes_no_server_answer() {
 	let mut repository = plugin_repository(&["docs"], &sessions);
 	repository.failure = Some("authority");
 	let refused = admit(&repository.admission(), draft().id, input()).await;
-	assert!(matches!(refused, Err(Error::Forbidden(_))));
+	assert!(matches!(refused, Err(Error::Forbidden)));
 	assert!(sessions.listings().is_empty());
 	assert!(!repository.state.lock().unwrap().committed);
 }

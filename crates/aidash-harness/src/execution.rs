@@ -10,6 +10,7 @@ use aidash_application::{
 			worker::{WorkerLeases, WorkerStep},
 		},
 	},
+	recovery::{ExecutionFailure, StepFailure},
 };
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{
@@ -193,9 +194,12 @@ async fn advance_step(
 			}
 		}
 		let failure = if lease_lost {
-			aidash_application::recovery::ExecutionFailure::DatabaseUnavailable
+			ExecutionFailure::DatabaseUnavailable.into()
 		} else {
-			scope.classify_failure(error)
+			StepFailure {
+				boundary: aidash_application::settlement_mappers::map_application_error(&error),
+				failure: scope.classify_failure(error),
+			}
 		};
 		if crate::recovery::recover(scope.recovery_store(), token, failure, chrono::Utc::now())
 			.await?

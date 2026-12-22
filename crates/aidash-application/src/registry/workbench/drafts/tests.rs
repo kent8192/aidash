@@ -136,9 +136,7 @@ impl DraftRepository for Repository {
 			.iter()
 			.find(|entry| entry.id == reference.id && entry.version == reference.version)
 			.cloned()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		Ok((entry, images.iter().map(|_| vec![1.0, 0.0]).collect()))
 	}
 }
@@ -173,9 +171,7 @@ impl DraftAuthority for Scope {
 	async fn lock_identity(&mut self) -> Result<()> {
 		self.record("identity");
 		if self.deny {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -408,7 +404,7 @@ async fn same_agent_id_at_another_version_still_requires_dependency_authority(
 		"aidash://node",
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert!(
 		repository
 			.logs()
@@ -478,7 +474,7 @@ async fn credential_revocation_precedes_revision_checks(draft: Draft, entry: Ent
 			}
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(repository.logs(), ["begin", "read:true", "identity"]);
 }
@@ -787,7 +783,7 @@ async fn nonowners_cannot_share_before_policy_checks(mut draft: Draft) {
 			}
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(repository.logs(), ["begin", "read:true"]);
 }

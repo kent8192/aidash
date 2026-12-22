@@ -56,9 +56,7 @@ impl Endpoints {
 			Destination::PublicOnly => {
 				Err(Error::Invalid("a public endpoint must use https".into()))
 			}
-			Destination::Forbidden => Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)),
+			Destination::Forbidden => Err(Error::Forbidden),
 		}
 	}
 }

@@ -435,9 +435,7 @@ pub(super) async fn authorize_scope(
 	let cancelling = loaded.operation.cancelling(scope.limits(), &loaded.run);
 	if !cancelling {
 		if !scope.configuration().await?.permits(TOOL) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		scope.require_builtin(TOOL).await?;
 	}
@@ -641,11 +639,8 @@ pub(crate) async fn reconcile(
 				} else {
 					serde_json::from_value(expected.input["materials"].clone())?
 				};
-				let mut body = json!({
-					"operation_id": id,
-					"profile_id": expected.input["profile_id"],
-					"job": expected.input["job"]
-				});
+				let mut body =
+					crate::ports::capabilities::runner::external_job(id, &expected.input);
 				if expected.input["job"]["request"]["operation"] == "prompt"
 					&& let Some(wait) = permission_wait
 				{
@@ -933,7 +928,9 @@ async fn answer_permissions(
 			verdict = match scope.external_agent_permission(request).await {
 				Ok(verdict) => verdict,
 				// Authority is gone or the Run ended: nothing is allowed.
-				Err(Error::Forbidden(_) | Error::Conflict(_)) => PermissionVerdict::Reject,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {
+					PermissionVerdict::Reject
+				}
 				Err(error) => return Err(error),
 			};
 			Ok(())
@@ -1090,4 +1087,22 @@ async fn acknowledge(runner: &dyn RunnerTransport, job: Uuid) -> Result<()> {
 		));
 	}
 	Ok(())
+}
+
+#[test]
+fn runner_accepts_external_job() {
+	let cases: Value = serde_json::from_str(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../../runner/fixtures/runner-responses.json"
+	)))
+	.unwrap();
+	let case = cases
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|v| v["path"] == JOBS_PATH)
+		.unwrap();
+	let observation: Observation = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
+	assert!(matches!(observation.state, State::Accepted));
+	assert_eq!(observation.operation_id, Some(Uuid::from_u128(14)));
 }

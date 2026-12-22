@@ -15,7 +15,7 @@ async fn an_origin_outside_the_committed_grant_is_denied_before_dns_resolution()
 			&policy,
 		)
 		.await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 }
 
 #[rstest]
@@ -28,7 +28,7 @@ async fn a_private_dns_answer_is_denied_before_any_http_channel_is_created() {
 	let result = OutboundHttp
 		.fetch("https://127.0.0.1/", &json!(["https://127.0.0.1"]), &policy)
 		.await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 }
 
 #[rstest]

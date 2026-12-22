@@ -156,9 +156,7 @@ impl MemoryScope for Scope {
 		}
 	}
 	async fn mutate(&mut self, _: &Mutation, _: &Bounds) -> Result<Vec<Unit>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn propose(
 		&mut self,
@@ -167,9 +165,7 @@ impl MemoryScope for Scope {
 		_: &[Content],
 		_: &Bounds,
 	) -> Result<Vec<Candidate>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn review(
 		&mut self,
@@ -178,14 +174,10 @@ impl MemoryScope for Scope {
 		_: Option<&Mutation>,
 		_: &Bounds,
 	) -> Result<Option<Unit>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn publish(&mut self, _: &Evidence, _: &Mutation, _: &Bounds) -> Result<Vec<Unit>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn semantic(
 		&mut self,
@@ -197,9 +189,7 @@ impl MemoryScope for Scope {
 		_: Allowance,
 	) -> Result<Produced<Vec<Uuid>>> {
 		if self.semantic_forbidden {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(Produced {
 			output: if self.retention_test {
@@ -282,9 +272,7 @@ impl MemoryModels for Models {
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<extraction::Extraction>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn derive(
 		&self,
@@ -770,7 +758,7 @@ async fn maintenance_cannot_claim_verification_from_synthesis() {
 			);
 		} else {
 			assert!(
-				matches!(result, Err(Error::Forbidden(_))),
+				matches!(result, Err(Error::Forbidden)),
 				"valid unverified synthesis reaches the adapter's admission decision"
 			);
 		}
@@ -915,9 +903,7 @@ impl MemoryScope for DiverseScope {
 		Ok(())
 	}
 	async fn mutate(&mut self, _: &Mutation, _: &Bounds) -> Result<Vec<Unit>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn propose(
 		&mut self,
@@ -926,9 +912,7 @@ impl MemoryScope for DiverseScope {
 		_: &[Content],
 		_: &Bounds,
 	) -> Result<Vec<Candidate>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn review(
 		&mut self,
@@ -937,14 +921,10 @@ impl MemoryScope for DiverseScope {
 		_: Option<&Mutation>,
 		_: &Bounds,
 	) -> Result<Option<Unit>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn publish(&mut self, _: &Evidence, _: &Mutation, _: &Bounds) -> Result<Vec<Unit>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn semantic(
 		&mut self,
@@ -999,9 +979,7 @@ impl MemoryModels for ScoredModels {
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<Vec<Evidence>>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn extract(
 		&self,
@@ -1012,9 +990,7 @@ impl MemoryModels for ScoredModels {
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<extraction::Extraction>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn derive(
 		&self,
@@ -1025,9 +1001,7 @@ impl MemoryModels for ScoredModels {
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<Content>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn rerank(
 		&self,
@@ -1052,9 +1026,7 @@ impl MemoryModels for ScoredModels {
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<ReflectStep>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn tokens(&self, _: &EntityRef, envelope: &str) -> Result<usize> {
 		Ok(if self.1 {

@@ -70,9 +70,7 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 			.entries
 			.lease
 			.access()
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(aidash_application::Error::Forbidden)?;
 		let run =
 			crate::apps::execution::models::RunInput::read_run(&mut **access.tx, input.run_id)
 				.await?;
@@ -93,16 +91,12 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 			.entries
 			.lease
 			.access()
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(aidash_application::Error::Forbidden)?;
 		let run =
 			crate::apps::execution::models::RunInput::read_run(&mut **access.tx, input.run_id)
 				.await?;
 		if run.thread_id != thread {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		super::attachment_images::query(&self.store, self.entries.lease, thread, input, max_bytes)
 			.await

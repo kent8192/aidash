@@ -12,9 +12,7 @@ pub trait ThreadRecordScope: Send {
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool>;
 	/// Worker reads can give the model instructions when a record is outside its Thread.
 	async fn missing_record(&mut self, _kind: &str, _id: Uuid) -> Result<Error> {
-		Ok(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Ok(Error::Forbidden)
 	}
 	async fn thread_row(&mut self, thread_id: Uuid) -> Result<Thread>;
 	async fn task_record(&mut self, thread_id: Uuid, id: Uuid) -> Result<Option<Task>>;

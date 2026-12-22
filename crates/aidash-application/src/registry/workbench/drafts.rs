@@ -93,9 +93,7 @@ pub async fn list<R: DraftRepository>(repository: &R, page: DraftPage) -> Result
 	};
 	// Drafts are Tenant content: a Deployment Administrator lists none (#484).
 	let Principal::Subject { tenant, .. } = &actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	loop {
 		let rows = scope.page(Some(tenant.as_str()), cursor).await?;
@@ -104,7 +102,7 @@ pub async fn list<R: DraftRepository>(repository: &R, page: DraftPage) -> Result
 		for row in rows {
 			match authorize(&mut scope, &row, "agent_draft.read", true).await {
 				Ok(()) => visible.push(row),
-				Err(Error::Forbidden(_)) => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
 				Err(error) => return Err(error),
 			}
 			if visible.len() == 100 {
@@ -157,11 +155,7 @@ pub async fn duplicate<R: DraftRepository>(
 		id,
 		tenant: original.tenant.clone(),
 		owner: match &actor {
-			Principal::DeploymentAdministrator => {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			Principal::DeploymentAdministrator => return Err(Error::Forbidden),
 			Principal::Subject { subject, .. } => subject.clone(),
 		},
 		revision: 1,

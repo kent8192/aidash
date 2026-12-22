@@ -152,9 +152,7 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	crate::bootstrap::require_migrated(&settings).await?;
 	let open = async |url: &str| -> Result<Pool> {
 		let db = crate::database::runtime::connect_maintenance(url, 1).await?;
-		Ok(Pool::from(db.into_postgres().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?))
+		Ok(Pool::from(db.into_postgres().ok_or(Error::Forbidden)?))
 	};
 	let scope = TenancyScope::tenant(tenant)?;
 	let source = open(&source).await?;

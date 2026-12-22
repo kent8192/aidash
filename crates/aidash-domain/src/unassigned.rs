@@ -153,38 +153,13 @@ pub fn decide_children(summary: &ChildTaskSummary, told: &BTreeSet<Uuid>) -> Chi
 	ChildrenDecision::AbandonAndWait(abandon)
 }
 
-/// Fixed separator between the model's answer and the abandoned-subtasks sentence.
+/// What separates the model's answer from the names of the abandoned subtasks.
 const ABANDONED_PREFIX: &str =
 	"\n\nNobody was given these subtasks, so they were abandoned during this Run: ";
 
-/// Render the completion answer with earlier and newly abandoned Tasks, once per ID.
-pub fn completion_answer(
-	answer: &str,
-	early: &[UnassignedTask],
-	abandoning: &[UnassignedTask],
-) -> String {
-	let mut named = early.to_vec();
-	for task in abandoning {
-		if !named.iter().any(|prior| prior.id == task.id) {
-			named.push(task.clone());
-		}
-	}
-	answer_with_abandoned(answer, &named)
-}
-
-/// Reconcile a completion answer against Home's authoritative abandoned child set (#1952).
-///
-/// Strips any previously appended abandonment sentence so early abandonments
-/// lost across a crash window are restored without duplicating entries.
-pub fn reconcile_completion_answer(answer: &str, committed: &[UnassignedTask]) -> String {
-	let base = match answer.rsplit_once(ABANDONED_PREFIX) {
-		Some((prefix, suffix)) if suffix.ends_with('.') => prefix,
-		_ => answer,
-	};
-	answer_with_abandoned(base, committed)
-}
-
-/// The answer followed by the fixed sentence naming the abandoned Tasks.
+/// The answer followed by the fixed sentence naming the abandoned Tasks. Only
+/// the Home calls this, once, with the set it committed (#1952): the answer is
+/// free text, so nobody can tell later which part of it was added.
 pub fn answer_with_abandoned(answer: &str, abandoned: &[UnassignedTask]) -> String {
 	if abandoned.is_empty() {
 		return answer.to_owned();

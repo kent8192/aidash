@@ -39,7 +39,7 @@ pub(crate) async fn control(
 ) -> Result<RemoteExecutionActivation> {
 	if matches!(
 		input.action,
-		RemoteExecutionControl::ResumeGoal { .. } | RemoteExecutionControl::ResumeSettlement { .. }
+		RemoteExecutionControl::ResumeSettlement { .. }
 	) {
 		return Err(crate::Error::Invalid(
 			"Resume the Task through its goal endpoint".into(),

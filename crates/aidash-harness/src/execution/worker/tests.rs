@@ -32,7 +32,7 @@ impl ExecutionRecoveryStore for Scope {
 		_: &Run,
 		_: Uuid,
 		_: &str,
-		_: &str,
+		_: aidash_application::recovery::Pause,
 		_: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		panic!("admission must not recover a run")
@@ -73,9 +73,8 @@ impl WorkerStep for Scope {
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		}
 	}
@@ -92,9 +91,7 @@ impl WorkerStep for Scope {
 	async fn admit(&mut self) -> Result<()> {
 		self.calls.push("admit");
 		if self.denied {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -132,7 +129,7 @@ async fn scoped_cancellation_precedes_live_admission(mut scope: Scope) {
 async fn denied_worker_never_invokes_an_agent(mut scope: Scope) {
 	scope.denied = true;
 	let result = advance(&mut scope, Uuid::nil()).await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(scope.calls, ["cancel", "admit"]);
 }
 

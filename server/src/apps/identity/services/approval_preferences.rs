@@ -691,9 +691,7 @@ impl ApprovalPreferences {
 		let mut access = self.session(actor, origin).await?;
 		let result = async {
 			if access.identity.tenant != tenant {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let node = access_node(&mut access, node.as_ref()).await?;
 			view_decider(&mut *access.tx, &tenant, &node).await
@@ -705,9 +703,7 @@ impl ApprovalPreferences {
 	/// The caller's own session: a dashboard or desktop session of their Mapping.
 	async fn session(&self, actor: Actor, origin: Option<BrowserOrigin>) -> Result<Access> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		super::configurator::mapping(&identity, origin.as_ref())?;
 		identity.check_binding(&self.runtime.store.pool).await?;

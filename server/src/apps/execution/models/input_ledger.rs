@@ -161,7 +161,7 @@ impl RunInput {
 					.map_or(usize::MAX, |id| reference_size(&input.sender, id))
 					> limit
 				{
-					return Err(Error::Invalid(
+					return Err(Error::RecipientInputLimit(
 						"run message reference exceeds the selected model's input limit".into(),
 					));
 				}
@@ -189,6 +189,40 @@ impl RunInput {
 		Self::locked_run_with(tx, run, true).await
 	}
 
+	/// Protect the recipient FK parent before admission takes the leaf inbox lock.
+	pub(crate) async fn reserve_recipient(
+		tx: &mut dyn TransactionExecutor,
+		recipient: Uuid,
+	) -> Result<()> {
+		crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("id")
+				.from("task_executions")
+				.and_where(Expr::col("id").eq(Expr::value(recipient)))
+				.lock(LockType::KeyShare)
+				.lock_behavior(LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(tx)
+		.await?;
+		Ok(())
+	}
+
+	/// Locks the inbox head of `run` and reads the Run without locking its
+	/// row, for a sender that only admits an input (#1847). Waits for another
+	/// sender and for a transaction accepting a response or ending the Run,
+	/// then reads its committed state. Nothing holding the head waits for a
+	/// Run row, so waiting here cannot close a cycle.
+	pub(crate) async fn inbox_receiver(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<RunContract> {
+		if !super::RunInbox::lock(tx, run).await? {
+			return Err(Error::NotFound("run".into()));
+		}
+		Self::read_run(tx, run).await
+	}
+
 	async fn locked_run_with(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -206,9 +240,13 @@ impl RunInput {
 			row.lock(LockType::NoKeyUpdate);
 		}
 		let (sql, values) = row.build(PostgresQueryBuilder);
-		tx.fetch_optional(&sql, convert_values(values))
-			.await?
-			.ok_or_else(|| Error::NotFound("run".into()))?;
+		crate::database::contention::row(
+			"task_executions",
+			run,
+			tx.fetch_optional(&sql, convert_values(values)),
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("run".into()))?;
 		Self::read_run(tx, run).await
 	}
 
@@ -240,12 +278,8 @@ impl RunInput {
 		if !media {
 			nonempty(content, "message")?;
 		}
-		// Some team messages enter via a shared ledger helper without a
-		// prior receiver read. Keep ordinary message admission serialized.
-		let run = match publication {
-			Publication::Team(_) => Self::queue_receiver(tx, run_id).await?,
-			_ => Self::locked_run(tx, run_id).await?,
-		};
+		// Admissions of one Run queue on its inbox head, not its Run row.
+		let run = Self::inbox_receiver(tx, run_id).await?;
 		if let Some(previous) = Self::objects()
 			.filter(Self::field_run_id().eq(run_id))
 			.filter(Self::field_idempotency_key().eq(key))
@@ -289,6 +323,11 @@ impl RunInput {
 			run.lease_owner.is_some(),
 		)?;
 		if !run.ledger_worker_ready {
+			// Only Runs created before the input ledger lack the flag; current
+			// servers create every Run ready. Writing it needs the Run row,
+			// which a sender holding the inbox head must not wait for: the
+			// worker takes the Run row first and the head second (#1847).
+			Self::locked_run_with(tx, run_id, true).await?;
 			let (sql, values) = Query::update()
 				.table(Alias::new("task_executions"))
 				.value_expr(Alias::new("ledger_worker_ready"), Expr::value(true))
@@ -303,7 +342,7 @@ impl RunInput {
 				Publication::Team(message) | Publication::TopologyRequest(message)
 					if reference_size(sender, message) <= limit => {}
 				Publication::Team(_) => {
-					return Err(Error::Invalid(format!(
+					return Err(Error::RecipientInputLimit(format!(
 						"Recipient Run {run_id} cannot fit a team message reference. Retain the source result and retry with a recipient that has enough input capacity."
 					)));
 				}
@@ -371,7 +410,7 @@ impl RunInput {
 		operation: Uuid,
 		notice: &serde_json::Value,
 	) -> Result<()> {
-		let run = match Self::locked_run(tx, run_id).await {
+		let run = match Self::inbox_receiver(tx, run_id).await {
 			Ok(run) => run,
 			Err(Error::NotFound(_)) => return Ok(()),
 			Err(error) => return Err(error),
@@ -646,7 +685,10 @@ impl RunInput {
 		run: Uuid,
 		key: &str,
 	) -> Result<Option<(Uuid, Uuid)>> {
-		let run = Self::locked_run(tx, run).await?;
+		// The admission before this already holds the inbox head. Waiting for
+		// the Run row here would hold a sender behind the receiver's worker
+		// (#1847, #1906).
+		let run = Self::read_run(tx, run).await?;
 		let input = Self::for_run(tx, run.id)
 			.await?
 			.into_iter()
@@ -693,8 +735,8 @@ impl RunInput {
 		if messages.is_empty() {
 			return Ok(());
 		}
-		// Hold one run lock across the entire history batch and new admission.
-		let run = Self::locked_run(tx, run_id).await?;
+		// Hold the inbox head across the entire history batch and new admission.
+		let run = Self::inbox_receiver(tx, run_id).await?;
 		for (key, message) in messages {
 			let (inputs, used) = Self::with_budget(tx, &run, limit).await?;
 			let previous = inputs.iter().find(|input| input.idempotency_key == *key);
@@ -709,7 +751,7 @@ impl RunInput {
 				&& reference_only
 				&& reference_size(&message.sender, message.id) > limit
 			{
-				return Err(Error::Invalid(
+				return Err(Error::RecipientInputLimit(
 					"historical run message reference exceeds the selected model's input limit"
 						.into(),
 				));
@@ -788,3 +830,53 @@ impl RunInput {
 }
 
 use reinhardt::query::IntoValue;
+
+impl RunInput {
+	pub(crate) async fn bind_ask_delivery(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		key: &str,
+		data: serde_json::Value,
+	) -> Result<()> {
+		let (sql, values) = Query::update()
+			.table(Alias::new("run_inputs"))
+			.value_expr(Alias::new("ask_delivery"), Expr::value(data.clone()))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+			.and_where(Expr::col("message_id").is_not_null())
+			.and_where(
+				Condition::any()
+					.add(Expr::col("ask_delivery").is_null())
+					.add(Expr::col("ask_delivery").eq(Expr::value(data))),
+			)
+			.build(PostgresQueryBuilder);
+		if tx
+			.execute(&sql, convert_values(values))
+			.await?
+			.rows_affected
+			!= 1
+		{
+			return Err(Error::Conflict("Ask delivery changed".into()));
+		}
+		Ok(())
+	}
+	pub(crate) async fn ask_deliveries(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<Vec<(String, Option<serde_json::Value>, Uuid)>> {
+		Ok(Self::objects()
+			.filter(Self::field_run_id().eq(run))
+			.all_with_executor(tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.into_iter()
+			.filter(|r| {
+				r.ask_delivery.is_some() || r.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
+			})
+			.filter_map(|r| {
+				let message = r.message_id?;
+				Some((r.idempotency_key, r.ask_delivery.map(|v| v.0), message))
+			})
+			.collect())
+	}
+}

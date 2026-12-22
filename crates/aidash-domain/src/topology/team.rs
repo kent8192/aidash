@@ -10,6 +10,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The scope is the issuing Run or, for host commands, the Card trace.
+pub fn ask_request_id(scope: uuid::Uuid, operation: &str) -> String {
+	format!(
+		"req-{}",
+		uuid::Uuid::new_v5(&scope, format!("ask:{operation}").as_bytes()).simple()
+	)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Work {
 	pieces: Vec<Piece>,
@@ -50,7 +58,49 @@ struct Piece {
 	message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PieceOrigin<'a> {
+	Handoff,
+	Ask {
+		asker: &'a str,
+		thread: Option<&'a str>,
+		request_id: Option<&'a str>,
+	},
+}
+impl PieceOrigin<'_> {
+	pub fn render(self, body: &str) -> String {
+		match self {
+			Self::Ask {
+				request_id: Some(id),
+				..
+			} => format!("[request_id: {id}]\n{body}"),
+			_ => body.to_owned(),
+		}
+	}
+}
 impl Piece {
+	fn origin(&self) -> PieceOrigin<'_> {
+		match &self.asker {
+			Some(asker) => PieceOrigin::Ask {
+				asker,
+				thread: self.ask_thread.as_deref(),
+				request_id: self.request_id.as_deref(),
+			},
+			None => PieceOrigin::Handoff,
+		}
+	}
+	fn take_delivery(&mut self) -> String {
+		let body = std::mem::take(&mut self.message);
+		// Work Queue progress stored before keyed Asks kept the rendered
+		// header in the message. Deliver it once.
+		let header = self.origin().render("");
+		if !header.is_empty() && body.starts_with(&header) {
+			body
+		} else {
+			self.origin().render(&body)
+		}
+	}
+
 	/// Delivered work a Node notice can bind, as in `Work::bind_node`.
 	fn ready_for_node(&self, seat: &str, queued: Option<&str>) -> bool {
 		self.holder == seat
@@ -60,7 +110,86 @@ impl Piece {
 	}
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadyReplyTargets {
+	Empty,
+	/// No Ask carries the supplied ID, and the ready Asks are plain ones,
+	/// which have no ID to copy.
+	Unkeyed,
+	One,
+	Multiple,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReplyRefusal {
+	Stale,
+	Unknown,
+	Unkeyed,
+	Ambiguous,
+}
+impl ReplyRefusal {
+	pub fn message(&self) -> &'static str {
+		match self {
+			Self::Stale => "No matching handoff is ready for this return.",
+			Self::Unknown => {
+				"No matching request is ready for this return. Check the current Ask header [request_id: ...]. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier."
+			}
+			Self::Unkeyed => {
+				"The request waiting for this reply has no request ID. Retry work_return with both request_id and question set to null."
+			}
+			Self::Ambiguous => "Multiple requests are waiting for a reply; specify request_id.",
+		}
+	}
+}
+/// Count matching logical addresses after filtering by the supplied key.
+pub fn resolve_reply<'a>(
+	provided: Option<&str>,
+	targets: impl IntoIterator<Item = PieceOrigin<'a>>,
+) -> Result<(), ReplyRefusal> {
+	use ReadyReplyTargets::*;
+	let ready: BTreeSet<_> = targets.into_iter().collect();
+	let matches = ready
+		.iter()
+		.filter(|origin| {
+			provided.is_none_or(
+				|id| matches!(origin, PieceOrigin::Ask{request_id:Some(key),..} if *key==id),
+			)
+		})
+		.count();
+	// Only plain Asks (and Handoffs) are ready: no ID exists to copy.
+	let unkeyed = || {
+		ready.iter().any(|origin| {
+			matches!(
+				origin,
+				PieceOrigin::Ask {
+					request_id: None,
+					..
+				}
+			)
+		}) && !ready.iter().any(|origin| {
+			matches!(
+				origin,
+				PieceOrigin::Ask {
+					request_id: Some(_),
+					..
+				}
+			)
+		})
+	};
+	let ready = match matches {
+		0 if provided.is_some() && unkeyed() => Unkeyed,
+		0 => Empty,
+		1 => One,
+		_ => Multiple,
+	};
+	match (provided, ready) {
+		(None, Empty) => Err(ReplyRefusal::Stale),
+		(Some(_), Empty) => Err(ReplyRefusal::Unknown),
+		(_, Unkeyed) => Err(ReplyRefusal::Unkeyed),
+		(None, One) | (Some(_), One) => Ok(()),
+		(None, Multiple) | (Some(_), Multiple) => Err(ReplyRefusal::Ambiguous),
+	}
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct HeldRequest {
 	pub request_id: Option<String>,
 	pub asker: Option<String>,
@@ -741,6 +870,13 @@ impl Work {
 		result
 	}
 
+	pub(super) fn declared_ask(doc: &Topology, from: &str, thread: &str, to: &str) -> bool {
+		doc.threads.iter().any(|link| {
+			link.id == thread
+				&& link.writers.iter().any(|w| w == from)
+				&& link.ask.iter().any(|[a, b]| a == from && b == to)
+		})
+	}
 	fn ask_inner(
 		&mut self,
 		doc: &Topology,
@@ -751,12 +887,7 @@ impl Work {
 		request_id: Option<String>,
 	) -> Result<Vec<Notice>, &'static str> {
 		self.can_act(from)?;
-		let declared = doc.threads.iter().any(|link| {
-			link.id == thread
-				&& link.writers.iter().any(|w| w == from)
-				&& link.ask.iter().any(|[a, b]| a == from && b == to)
-		});
-		if !declared {
+		if !Self::declared_ask(doc, from, thread, to) {
 			return Err(UNLINKED_ASK);
 		}
 		let edges = routes(doc);
@@ -931,14 +1062,46 @@ impl Work {
 		}))
 	}
 
-	pub fn held_requests(&self, holder: &str) -> Vec<HeldRequest> {
+	pub fn ready_origins<'a>(
+		&'a self,
+		holder: &'a str,
+		task: Option<uuid::Uuid>,
+	) -> impl Iterator<Item = PieceOrigin<'a>> {
 		self.pieces
 			.iter()
-			.filter(|p| p.holder == holder && p.message.is_empty() && p.queue_item.is_none())
-			.map(|p| HeldRequest {
-				request_id: p.request_id.clone(),
-				asker: p.asker.clone(),
-				ask_thread: p.ask_thread.clone(),
+			.filter(move |p| {
+				p.holder == holder
+					&& p.message.is_empty()
+					&& p.queue_item.is_none()
+					&& p.node_task == task
+			})
+			.map(Piece::origin)
+	}
+	pub fn render_pass(&self, holder: &str, text: &str) -> String {
+		self.ready_origins(holder, None)
+			.map(|o| o.render(text))
+			.collect::<Vec<_>>()
+			.join("\n\n")
+	}
+	pub fn held_requests(&self, holder: &str) -> Vec<HeldRequest> {
+		self.ready_origins(holder, None)
+			.collect::<BTreeSet<_>>()
+			.into_iter()
+			.map(|origin| match origin {
+				PieceOrigin::Handoff => HeldRequest {
+					request_id: None,
+					asker: None,
+					ask_thread: None,
+				},
+				PieceOrigin::Ask {
+					asker,
+					thread,
+					request_id,
+				} => HeldRequest {
+					request_id: request_id.map(str::to_owned),
+					asker: Some(asker.into()),
+					ask_thread: thread.map(str::to_owned),
+				},
 			})
 			.collect()
 	}
@@ -1119,26 +1282,48 @@ impl Work {
 		})
 	}
 
-	fn bound_return(&self, item: &str) -> (Option<String>, Option<String>) {
-		self.pieces
+	fn bound_returns(&self, item: &str) -> Vec<HeldRequest> {
+		let mut origins = self
+			.pieces
 			.iter()
-			.find(|p| p.queue_item.as_deref() == Some(item) && p.asker.is_some())
-			.map(|p| (p.asker.clone(), p.ask_thread.clone()))
-			.unwrap_or((None, None))
+			.filter(|p| p.queue_item.as_deref() == Some(item))
+			.map(|p| HeldRequest {
+				asker: p.asker.clone(),
+				ask_thread: p.ask_thread.clone(),
+				request_id: p.request_id.clone(),
+			})
+			.collect::<BTreeSet<_>>();
+		if origins.is_empty() {
+			origins.insert(HeldRequest {
+				asker: None,
+				ask_thread: None,
+				request_id: None,
+			});
+		}
+		origins.into_iter().collect()
 	}
-
 	/// Absorb pieces extracted from an item's internal `Work` while preserving
 	/// any return address and accumulated rounds bound to `item` in the parent.
 	pub fn settle_outside(&mut self, doc: &Topology, item: &str, mut other: Work) -> Vec<Notice> {
-		let bound_return = self.bound_return(item);
+		let origins = self.bound_returns(item);
 		let bound_rounds = self.bound_rounds(item);
 		self.drop_bound_item(item);
-		for piece in &mut other.pieces {
-			if piece.asker.is_none() && bound_return.0.is_some() {
-				piece.asker = bound_return.0.clone();
-				piece.ask_thread = bound_return.1.clone();
-			}
+		for mut piece in std::mem::take(&mut other.pieces) {
 			merge_rounds(&mut piece.rounds, &bound_rounds);
+			if piece.asker.is_some() {
+				other.pieces.push(piece);
+				continue;
+			}
+			for origin in &origins {
+				let mut copy = piece.clone();
+				if origins.len() > 1 {
+					copy.id = None;
+				}
+				copy.asker = origin.asker.clone();
+				copy.ask_thread = origin.ask_thread.clone();
+				copy.request_id = origin.request_id.clone();
+				other.pieces.push(copy);
+			}
 		}
 		self.absorb(doc, other)
 	}
@@ -1153,19 +1338,21 @@ impl Work {
 		rounds: BTreeMap<String, u64>,
 		text: &str,
 	) -> Vec<Notice> {
-		let (asker, ask_thread) = self.bound_return(item);
+		let origins = self.bound_returns(item);
 		let mut merged = self.bound_rounds(item);
 		merge_rounds(&mut merged, &rounds);
 		self.drop_bound_item(item);
 		for target in targets {
-			self.receive_with(
-				target,
-				asker.clone(),
-				ask_thread.clone(),
-				None,
-				merged.clone(),
-				text,
-			);
+			for origin in &origins {
+				self.receive_with(
+					target,
+					origin.asker.clone(),
+					origin.ask_thread.clone(),
+					origin.request_id.clone(),
+					merged.clone(),
+					text,
+				);
+			}
 		}
 		self.wake(doc)
 	}
@@ -1220,32 +1407,30 @@ impl Work {
 				&& p.queue_item.is_none()
 				&& p.node_task == task
 		};
-		if task.is_none() && request_id.is_none() {
-			let matching: Vec<_> = self.pieces.iter().filter(|p| ready(p)).collect();
-			if matching.iter().any(|p| p.request_id.is_some()) {
-				let distinct: BTreeSet<(Option<&str>, Option<&str>, Option<&str>)> = matching
-					.iter()
-					.map(|p| {
-						(
-							p.request_id.as_deref(),
-							p.asker.as_deref(),
-							p.ask_thread.as_deref(),
-						)
-					})
-					.collect();
-				if distinct.len() > 1 {
-					return Err("Multiple requests are waiting for a reply; specify request_id.");
-				}
-			}
+		// Replay shares this path. Without keyed Asks, one implicit return
+		// answers every plain Ask and Handoff it holds, so only a keyed Ask
+		// makes an omitted ID ambiguous here. Admission also checks a supplied
+		// ID with `resolve_reply` first (Subnode Journal `decide`, Work Queue returns).
+		if task.is_none()
+			&& request_id.is_none()
+			&& self.ready_origins(from, None).any(|origin| {
+				matches!(
+					origin,
+					PieceOrigin::Ask {
+						request_id: Some(_),
+						..
+					}
+				)
+			}) {
+			resolve_reply(None, self.ready_origins(from, None)).map_err(|e| e.message())?;
 		}
 		let held =
 			|p: &Piece| ready(p) && request_id.is_none_or(|id| p.request_id.as_deref() == Some(id));
 		if !self.pieces.iter().any(held) {
-			return Err(if request_id.is_some() {
-				"No matching request is ready for this return. Check the current Ask header [request_id: ...]. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier."
-			} else {
-				"No matching handoff is ready for this return."
-			});
+			return Err(resolve_reply(request_id, self.ready_origins(from, task))
+				.err()
+				.unwrap_or(ReplyRefusal::Stale)
+				.message());
 		}
 		if !doc.exit_points.iter().any(|id| id == from)
 			&& self
@@ -1344,7 +1529,7 @@ impl Work {
 				.pieces
 				.iter_mut()
 				.filter(|p| p.holder == id && !p.message.is_empty())
-				.map(|p| std::mem::take(&mut p.message))
+				.map(Piece::take_delivery)
 				.collect();
 			self.moved(id);
 			notices.push(Notice {
@@ -1546,6 +1731,7 @@ pub const TOOLS: &[&str] = &[
 	"queue_delivery_read",
 	"queue_delivery_decide",
 	"queue_wave_read",
+	"report_invalid_input",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1594,6 +1780,28 @@ pub fn queued_slots(doc: &Topology) -> Vec<QueuedSlot> {
 		}
 	}
 	slots
+}
+
+/// Who receives the results of `queue`: the Participants outside it that its
+/// members pass to. A Back Pass returns work and delivers no result.
+pub fn outside_recipients(doc: &Topology, queue: &str) -> BTreeSet<String> {
+	let Some(slot) = queued_slots(doc)
+		.into_iter()
+		.find(|slot| slot.queue == queue)
+	else {
+		return BTreeSet::new();
+	};
+	doc.threads
+		.iter()
+		.flat_map(|thread| {
+			thread
+				.pass
+				.iter()
+				.filter(|pair| !thread.back.iter().any(|back| back.pair == **pair))
+		})
+		.filter(|[from, to]| slot.members.contains(from) && !slot.members.contains(to))
+		.map(|[_, to]| to.clone())
+		.collect()
 }
 
 /// Upstream feeders outside all Work Queues may enqueue waves into a Work Queue.
@@ -1701,6 +1909,8 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 	// Routing replaces the Subnode coordination list. Every participant
 	// still declares the outcome of its own Task, including a queue item.
 	names.push("task_outcome");
+	// Any participant can hold an input that proves wrong (ADR 0253).
+	names.push("report_invalid_input");
 	let may_enqueue = !in_queue
 		&& slots
 			.iter()

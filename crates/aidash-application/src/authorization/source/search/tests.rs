@@ -173,12 +173,7 @@ fn operation() -> Operation {
 			inputs_digest: digest(&json!(inputs)),
 		},
 		inputs,
-		query: format!(
-			"{}\n{}\n{}",
-			task().title,
-			task().description,
-			message().content
-		),
+		query: "input text\ntitle\nintent".into(),
 		max_tokens: 8192,
 		metadata: json!({}),
 	}
@@ -606,9 +601,7 @@ impl SemanticSearchRepository for Repository {
 		assert_eq!(authority.active, 0);
 		self.trace.lock().unwrap().push("description");
 		if authority.opened > 0 && self.revoked_at_delivery {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		authority.opened += 1;
 		authority.active += 1;
@@ -1009,6 +1002,7 @@ async fn a_live_native_memory_attempt_waits_without_spending_an_outage_retry(
 #[case("revision")]
 #[case("input")]
 #[case("query")]
+#[case("retired_query_order")]
 #[case("input_digest")]
 #[case("receiver")]
 #[tokio::test]
@@ -1020,6 +1014,8 @@ async fn current_authority_and_complete_input_boundary_precede_journal_or_provid
 	let mut op = operation();
 	if denied == "query" {
 		op.query = "forged query".into();
+	} else if denied == "retired_query_order" {
+		op.query = "title\nintent\ninput text".into();
 	} else if denied == "input_digest" {
 		op.boundary.inputs_digest = "forged inputs".into();
 	}
@@ -1027,7 +1023,7 @@ async fn current_authority_and_complete_input_boundary_precede_journal_or_provid
 	if matches!(denied, "disabled" | "input") {
 		assert!(matches!(result, Err(Error::RemoteSemantic(_))));
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 	}
 	assert_eq!(repo.authority.lock().unwrap().active, 0);
 	let trace = repo.trace.lock().unwrap();
@@ -1154,7 +1150,7 @@ async fn queued_revocation_is_observed_after_release_before_cached_or_new_receip
 	}
 	assert!(matches!(
 		search(&repo, "aidash://receiver", operation()).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(repo.authority.lock().unwrap().active, 0);
 	let trace = repo.trace.lock().unwrap();

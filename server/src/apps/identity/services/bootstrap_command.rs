@@ -343,7 +343,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			let config = Config::from_settings(&settings)?;
 			let connection =
 				crate::database::runtime::connect_command(&config.database_url, 4).await?;
-			let pool = Pool::from(connection.into_postgres().ok_or(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?)
+			let pool = Pool::from(connection.into_postgres().ok_or(Error::Forbidden)?)
 				.with_dashboard_policy(config.dashboard_policy());
 			let outcome = bootstrap(&pool, &config, email, tenant).await;
 			pool.close().await;

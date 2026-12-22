@@ -316,25 +316,16 @@ fn an_old_summary_without_the_field_reads_as_empty() {
 	assert!(read.unassigned.is_empty());
 }
 
+/// An answer may quote an earlier notice. None of its words are taken for one.
 #[test]
-fn reconcile_completion_answer_restores_missing_early_abandonments_without_duplicates() {
-	let early = unassigned(1, true, false);
-	let late = unassigned(2, true, false);
-	// Crash lost early abandonment sentence completely:
-	let restored = reconcile_completion_answer("Done.", &[early.clone(), late.clone()]);
+fn an_answer_that_quotes_the_sentence_is_kept_whole() {
+	let quoted = answer_with_abandoned("Before:", &[unassigned(1, true, false)]);
+	let answer = format!("{quoted}\n\nThis time they ran. Nothing is open.");
+	assert_eq!(answer_with_abandoned(&answer, &[]), answer);
 	assert_eq!(
-		restored,
-		"Done.\n\nNobody was given these subtasks, so they were abandoned during this Run: \"Task 1\", \"Task 2\"."
-	);
-	// Partial suffix naming only late task is replaced, not duplicated:
-	let partial = answer_with_abandoned("Done.", std::slice::from_ref(&late));
-	assert_eq!(
-		reconcile_completion_answer(&partial, &[early.clone(), late.clone()]),
-		restored
-	);
-	// Already matching answer is unchanged:
-	assert_eq!(
-		reconcile_completion_answer(&restored, &[early, late]),
-		restored
+		answer_with_abandoned(&answer, &[unassigned(2, true, false)]),
+		format!(
+			"{answer}\n\nNobody was given these subtasks, so they were abandoned during this Run: \"Task 2\"."
+		)
 	);
 }

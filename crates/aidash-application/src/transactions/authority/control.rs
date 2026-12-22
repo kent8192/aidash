@@ -66,13 +66,9 @@ pub async fn preflight(
 	caller: &str,
 	input: &Preflight,
 ) -> Result<()> {
-	let receiver = repository.receiver().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let receiver = repository.receiver().ok_or(Error::Forbidden)?;
 	if !input.permits(caller, receiver) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut scope = repository.mapped(input).await?;
 	scope.gate().await?;
@@ -107,9 +103,7 @@ pub async fn submit(
 		.as_deref()
 		!= Some(&identity.tenant)
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let origin = Origin::from(identity);
 	// The same manifest always gets the same seed, so a resubmission after a
@@ -228,17 +222,13 @@ pub async fn ticket(
 	id: Uuid,
 	node: &str,
 ) -> Result<Preflight> {
-	let origin = repository.origin(id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let origin = repository.origin(id).await?.ok_or(Error::Forbidden)?;
 	let mut scope = repository.source(&origin, SourcePurpose::Protocol).await?;
 	let result = async {
 		scope.trusted(node).await?;
 		let state = scope.status(id).await?;
 		if state.decision.is_some() || !scope.pending_attempt(id, node).await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let manifest: Manifest = serde_json::from_value(state.manifest.clone())?;
 		source_checks(
@@ -265,9 +255,7 @@ pub async fn prepare_admission(
 ) -> Result<Option<Binding>> {
 	let Some(bound) = repository.binding(share.id).await? else {
 		if repository.origin(share.id).await?.is_some() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		return Ok(None);
 	};
@@ -278,9 +266,7 @@ pub async fn prepare_admission(
 		|| bound.request != request(share, &bound.request.origin)?
 		|| caller != bound.request.coordinator
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(Some(bound))
 }
@@ -299,16 +285,12 @@ pub async fn check_admission(
 	)
 	.await?;
 	if Origin::from(&scope.identity()) != bound.local || scope.subjects() != bound.subjects {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if !aidash_domain::nodes::same_deployment(caller, repository.node_id())
 		&& repository.remote_ticket(caller, bound.request.id).await? != bound.request
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }
@@ -414,31 +396,24 @@ pub async fn read_access(
 	input: &Preflight,
 ) -> Result<()> {
 	if caller != input.coordinator {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
-	let bound = repository.binding(input.id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let bound = repository
+		.binding(input.id)
+		.await?
+		.ok_or(Error::Forbidden)?;
 	if bound.request != *input {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut scope = repository.mapped(input).await?;
 	scope.audit(false);
 	if Origin::from(&scope.authority().identity()) != bound.local {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let result = checks(
 		scope.authority(),
 		input,
-		repository.receiver().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?,
+		repository.receiver().ok_or(Error::Forbidden)?,
 		"transaction.read",
 	)
 	.await;

@@ -79,15 +79,11 @@ impl DashboardAuthority {
 						.await?;
 				}
 			}
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let account = scope.register(sign_in).await?;
 		if account.disabled_at.is_some() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if let Some(authority) = &policy.authority {
 			authority.validate_origin(account.id).await?;
@@ -117,9 +113,7 @@ impl DashboardAuthority {
 	/// on every frame (#876 decisions 2, 4 and 5). The local checks still run.
 	pub async fn account_valid_with(&self, account: &Account, recheck: Recheck) -> Result<()> {
 		if account.disabled_at.is_some() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let policy = self
 			.accounts
@@ -131,9 +125,7 @@ impl DashboardAuthority {
 			if policy.issuers.retires_refused() {
 				self.disable(account.id, None).await?;
 			}
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if let Some(authority) = &policy.authority {
 			if matches!(recheck, Recheck::WithinT) {
@@ -164,9 +156,7 @@ impl DashboardAuthority {
 			}
 			Ok(_) => {
 				self.disable(account.id, Some(now)).await?;
-				Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))
+				Err(Error::Forbidden)
 			}
 			Err(_)
 				if account
@@ -223,9 +213,7 @@ impl DashboardAuthority {
 				.await?
 				.disabled
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		scope.restore(identity, started).await
 	}
@@ -256,7 +244,8 @@ impl DashboardAuthority {
 			Err(error)
 				if !matches!(
 					error,
-					Error::Forbidden(_)
+					Error::Forbidden
+						| Error::ForbiddenBecause(_)
 						| Error::IdentityDisabled
 						| Error::AccountSuspended { .. }
 						| Error::IdentityStatusUnavailable

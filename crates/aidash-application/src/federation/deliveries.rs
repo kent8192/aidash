@@ -50,13 +50,9 @@ pub async fn verify(
 	if !matches!(tool, "thread_message" | "completion_attachments") {
 		return Err(Error::Invalid("unknown delivery tool".into()));
 	}
-	let bound = scope.binding(who.grant_id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let bound = scope.binding(who.grant_id).await?.ok_or(Error::Forbidden)?;
 	if bound.admission_id != who.admission_id {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	// The Home stores what a delivery carries itself, so its own Request must name the tool the
 	// Run called, whatever the receiving Node checked (ADR 0139, decision 1).
@@ -78,9 +74,7 @@ pub async fn verify(
 	let task = scope.task(bound.task_id).await?;
 	let owner = aidash_domain::agent_subject(who.node, who.agent, who.version);
 	if task.owner.as_deref().is_some_and(|saved| saved != owner) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if matches!(
 		task.status,
@@ -104,9 +98,7 @@ pub fn require_home(home_node: &str, recipient: &str) -> Result<()> {
 	if home_node == recipient {
 		Ok(())
 	} else {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 }
 #[cfg(test)]

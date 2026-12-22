@@ -150,9 +150,7 @@ pub(crate) async fn set(
 	provider: &EntityRef,
 	expected: i64,
 ) -> Result<Settings> {
-	let id = bank_id(lease, bank, true).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let id = bank_id(lease, bank, true).await?.ok_or(Error::Forbidden)?;
 	let current = get(lease, bank).await?;
 	if expected < 0 || current.as_ref().map_or(0, |c| c.revision) != expected {
 		return Err(Error::Conflict(
@@ -343,7 +341,8 @@ pub(crate) async fn set(
 				)
 				.await
 				{
-					Ok(()) | Err(Error::Forbidden(_) | Error::Conflict(_)) => {}
+					Ok(())
+					| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {}
 					Err(Error::Invalid(_)) => {
 						return Err(Error::Conflict(
 							"replacement memory policy is below existing provenance".into(),
@@ -426,9 +425,7 @@ pub(crate) async fn configure(
 			"policy change operation ID is required".into(),
 		));
 	}
-	let id = bank_id(lease, bank, true).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let id = bank_id(lease, bank, true).await?.ok_or(Error::Forbidden)?;
 	let digest = aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(&(
 		bank, provider, expected,
 	))?);
@@ -449,9 +446,7 @@ pub(crate) async fn configure(
 				"policy change key reused for a different request".into(),
 			));
 		}
-		let current = get(lease, bank).await?.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let current = get(lease, bank).await?.ok_or(Error::Forbidden)?;
 		if current.provider != *provider
 			|| current.revision != receipt.try_get::<i64>("applied_revision")?
 		{

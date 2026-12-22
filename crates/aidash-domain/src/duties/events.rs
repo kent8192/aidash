@@ -53,6 +53,13 @@ pub enum TriggerKind {
 	},
 	/// A durable subscription to events emitted on a Node's topic (#1656, ADR 0214).
 	Topic { node: String, topic: String },
+	/// A durable subscription to record mutations on a Node's collection (#1655).
+	DataChange {
+		node: String,
+		collection: String,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		filter: Option<crate::collections::FilterExpr>,
+	},
 }
 
 impl TriggerKind {
@@ -63,6 +70,7 @@ impl TriggerKind {
 			Self::Watcher => "watcher",
 			Self::NodeEvent { .. } => "node_event",
 			Self::Topic { .. } => "topic",
+			Self::DataChange { .. } => "data_change",
 		}
 	}
 
@@ -96,6 +104,17 @@ impl TriggerKind {
 					)));
 				}
 			}
+			Self::DataChange {
+				node,
+				collection,
+				filter,
+			} => {
+				crate::nodes::NodeName::parse(node)?;
+				crate::collections::CollectionName::parse(collection)?;
+				if let Some(expr) = filter {
+					expr.validate()?;
+				}
+			}
 			_ => {}
 		}
 		Ok(())
@@ -120,9 +139,11 @@ impl TriggerKind {
 			Self::NodeEvent { from_node } => from_node.as_deref().is_none_or(|node| {
 				crate::nodes::NodeAddress::parse(node).is_ok_and(|node| node == *sender)
 			}),
-			Self::Webhook | Self::DutyCompleted { .. } | Self::Watcher | Self::Topic { .. } => {
-				false
-			}
+			Self::Webhook
+			| Self::DutyCompleted { .. }
+			| Self::Watcher
+			| Self::Topic { .. }
+			| Self::DataChange { .. } => false,
 		}
 	}
 }
@@ -224,6 +245,7 @@ pub enum EventSource {
 	Watcher,
 	Topic,
 	Delayed,
+	DataChange,
 }
 
 impl EventSource {
@@ -235,6 +257,7 @@ impl EventSource {
 			Self::Watcher => "watcher",
 			Self::Topic => "topic",
 			Self::Delayed => "delayed",
+			Self::DataChange => "data_change",
 		}
 	}
 
@@ -246,6 +269,7 @@ impl EventSource {
 			"watcher" => Self::Watcher,
 			"topic" => Self::Topic,
 			"delayed" => Self::Delayed,
+			"data_change" => Self::DataChange,
 			other => return Err(Error::Invalid(format!("unknown event source {other}"))),
 		})
 	}
@@ -257,6 +281,7 @@ impl EventSource {
 			TriggerKind::Watcher => Self::Watcher,
 			TriggerKind::NodeEvent { .. } => Self::NodeEvent,
 			TriggerKind::Topic { .. } => Self::Topic,
+			TriggerKind::DataChange { .. } => Self::DataChange,
 		}
 	}
 }
@@ -405,16 +430,20 @@ pub fn routed_task_description(
 }
 
 /// [`task_description`] / [`routed_task_description`] extended for durable
-/// `topic` and `delayed` events (#1656 Section H): names `source`, `topic`,
-/// `key`, `event_id` (and `deliver_at` for `delayed`), preserving the existing
-/// format for webhook/watcher/`duty_completed`/`node_event` sources.
+/// `topic`, `delayed`, and `data_change` events (#1656 Section H, #1655):
+/// names `source`, `topic`/`key` (or `node`/`collection` for `data_change`),
+/// `event_id` (and `deliver_at` for `delayed`), preserving the existing format
+/// for webhook/watcher/`duty_completed`/`node_event` sources.
 pub fn event_task_description(
 	mission: &str,
 	event: &DutyEvent,
 	trigger: &TriggerKind,
 	router: Option<(&str, &str)>,
 ) -> String {
-	if !matches!(event.source, EventSource::Topic | EventSource::Delayed) {
+	if !matches!(
+		event.source,
+		EventSource::Topic | EventSource::Delayed | EventSource::DataChange
+	) {
 		return match router {
 			Some(decision) => routed_task_description(mission, trigger, &event.payload, decision),
 			None => task_description(mission, trigger, &event.payload),
@@ -423,8 +452,21 @@ pub fn event_task_description(
 	let mut data = serde_json::Map::new();
 	data.insert("trigger".into(), serde_json::json!(trigger.as_str()));
 	data.insert("source".into(), serde_json::json!(event.source.as_str()));
-	data.insert("topic".into(), serde_json::json!(event.topic));
-	data.insert("key".into(), serde_json::json!(event.event_key));
+	if event.source == EventSource::DataChange {
+		if let TriggerKind::DataChange {
+			node, collection, ..
+		} = trigger
+		{
+			data.insert("node".into(), serde_json::json!(node));
+			data.insert("collection".into(), serde_json::json!(collection));
+		}
+		if let Some(key) = &event.event_key {
+			data.insert("key".into(), serde_json::json!(key));
+		}
+	} else {
+		data.insert("topic".into(), serde_json::json!(event.topic));
+		data.insert("key".into(), serde_json::json!(event.event_key));
+	}
 	data.insert("event_id".into(), serde_json::json!(event.event_id));
 	if event.source == EventSource::Delayed {
 		data.insert("deliver_at".into(), serde_json::json!(event.received_at));

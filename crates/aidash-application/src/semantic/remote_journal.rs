@@ -51,9 +51,7 @@ pub async fn bound(
 	if record.digest != operation.digest()?
 		|| record.binding != json!({"operation":operation,"semantic":binding})
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	Ok(record)
 }

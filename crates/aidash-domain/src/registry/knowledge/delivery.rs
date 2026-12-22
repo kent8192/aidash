@@ -6,20 +6,20 @@
 //! Stable Prefix quota, which depends only on the Run's model limits, so the
 //! choice never changes between the steps of a Run and full loading never
 //! reaches the Stable Prefix's halving (#1172).
-use crate::{Result, context::estimated_tokens, registry::ReferenceDocument};
+use crate::{Result, registry::ReferenceDocument};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// The most estimated tokens a set may have to be sent whole. Above it, each
+/// The most bytes a set may have to be sent whole. Above it, each
 /// step would spend that much on material most steps do not need (#624).
-pub const FULL_LOAD_TOKENS: usize = 4_000;
+pub const FULL_LOAD_BYTES: usize = 4_000;
 
 /// Namespace of Reference Document file ids. A file id names one document of
 /// one immutable Source version, so it is the same in every Run.
 const FILE_ID_NAMESPACE: Uuid = Uuid::from_u128(0x6a1f_3c2e_8d4b_4f7a_9e21_0624_1168_d0c5);
 
 /// The instruction a table of contents carries.
-pub const CONTENTS_INSTRUCTION: &str = "These Reference Documents are too large to send with every request, so this is their table of contents: one line per document with its file_id, name, pages, estimated tokens and top-level PDF bookmarks. Read a document with file_read {\"scope\":\"reference_documents\",\"file_id\":\"<file_id>\"} and continue from next_offset; search them with file_search {\"scope\":\"reference_documents\",\"mode\":\"literal\",\"query\":\"<text>\"}.";
+pub const CONTENTS_INSTRUCTION: &str = "These Reference Documents are too large to send with every request, so this is their table of contents: one line per document with its file_id, name, pages, bytes and top-level PDF bookmarks. Read a document with file_read {\"scope\":\"reference_documents\",\"file_id\":\"<file_id>\"} and continue from next_offset; search them with file_search {\"scope\":\"reference_documents\",\"mode\":\"literal\",\"query\":\"<text>\"}.";
 
 /// How to list what a cut table of contents leaves out.
 pub const LIST_INSTRUCTION: &str = "file_search {\"scope\":\"reference_documents\",\"mode\":\"path\",\"query\":\"\"} lists every document with its file_id.";
@@ -101,12 +101,12 @@ impl Listed {
 		self.is_image() || self.document.text.len() as u64 == self.text_bytes()
 	}
 
-	/// Estimated tokens of the extracted text.
-	pub fn tokens(&self) -> usize {
+	/// Measured bytes of the extracted text.
+	pub fn extracted_bytes(&self) -> usize {
 		if self.is_image() {
 			0
 		} else {
-			crate::context::estimated_tokens_for_bytes(self.text_bytes())
+			usize::try_from(self.text_bytes()).unwrap_or(usize::MAX)
 		}
 	}
 }
@@ -118,7 +118,7 @@ pub fn file_id(source_id: &str, source_version: &str, index: usize) -> Uuid {
 	)
 }
 
-/// The two budgets, in estimated tokens, derived from the Stable Prefix quota
+/// The two budgets, in bytes, derived from the Stable Prefix quota
 /// (`context::stable_snapshot_quota`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
@@ -131,7 +131,7 @@ pub struct Budget {
 impl Budget {
 	pub fn from_stable_quota(stable_quota: usize) -> Self {
 		Self {
-			full_below: FULL_LOAD_TOKENS.min(stable_quota / 4),
+			full_below: FULL_LOAD_BYTES.min(stable_quota / 4),
 			contents: stable_quota / 4,
 		}
 	}
@@ -147,12 +147,12 @@ pub fn may_load_full(listed: &[Listed], budget: &Budget) -> bool {
 		let mut document = item.document.clone();
 		document.text.clear();
 		empty.push(document);
-		text = text.saturating_add(item.tokens());
+		text = text.saturating_add(item.extracted_bytes());
 	}
 	let Ok(shape) = super::visible_documents(&empty) else {
 		return false;
 	};
-	estimated_tokens(&shape.to_string()).saturating_add(text) < budget.full_below
+	shape.to_string().len().saturating_add(text) < budget.full_below
 }
 
 /// The `reference_documents` value of a request: the documents themselves,
@@ -173,7 +173,7 @@ pub fn render(listed: &[Listed], budget: &Budget) -> Result<Value> {
 					json!({"state": extraction.state, "reason": extraction.reason});
 			}
 		}
-		if estimated_tokens(&full.to_string()) < budget.full_below {
+		if full.to_string().len() < budget.full_below {
 			return Ok(full);
 		}
 	}
@@ -206,7 +206,7 @@ pub fn line(item: &Listed) -> String {
 			.collect::<Vec<_>>();
 		line.push_str(&format!(" | skipped pages: {}", skipped.join(", ")));
 	}
-	line.push_str(&format!(" | ~{} tokens", item.tokens()));
+	line.push_str(&format!(" | {} bytes", item.extracted_bytes()));
 	let top = item
 		.document
 		.bookmarks
@@ -227,7 +227,7 @@ pub fn line(item: &Listed) -> String {
 	line
 }
 
-/// A table of contents that stays within `budget` estimated tokens. When it
+/// A table of contents that stays within `budget` bytes. When it
 /// cannot list every document it says how many it leaves out and how to list
 /// them; the header is kept even if it alone passes the budget.
 pub fn contents(listed: &[Listed], budget: usize) -> Value {
@@ -248,11 +248,11 @@ pub fn contents(listed: &[Listed], budget: usize) -> Value {
 		value
 	};
 	let complete = value(&lines);
-	if estimated_tokens(&complete.to_string()) <= budget {
+	if complete.to_string().len() <= budget {
 		return complete;
 	}
 	let mut shown = 0;
-	while shown < lines.len() && estimated_tokens(&value(&lines[..=shown]).to_string()) <= budget {
+	while shown < lines.len() && value(&lines[..=shown]).to_string().len() <= budget {
 		shown += 1;
 	}
 	value(&lines[..shown])

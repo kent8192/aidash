@@ -265,10 +265,7 @@ pub(crate) async fn tool_context(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<PodContext>> {
-	context_for_tool(store, access, run, true, |_, _| {
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::PolicyDenied)
-	})
-	.await
+	context_for_tool(store, access, run, true, |_, _| Error::Forbidden).await
 }
 
 /// A detached file call keeps the Scratch Space membership stable through settlement.
@@ -277,10 +274,7 @@ pub(crate) async fn settle_file_context(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<PodContext>> {
-	context_for_tool(store, access, run, false, |_, _| {
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::PolicyDenied)
-	})
-	.await
+	context_for_tool(store, access, run, false, |_, _| Error::Forbidden).await
 }
 
 pub(crate) async fn recheck_attachment_space(
@@ -291,11 +285,9 @@ pub(crate) async fn recheck_attachment_space(
 ) -> Result<()> {
 	use crate::apps::execution::repositories::egress_credentials;
 
-	let current = settle_file_context(store, access, run).await?.ok_or(
-		aidash_application::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		),
-	)?;
+	let current = settle_file_context(store, access, run)
+		.await?
+		.ok_or(aidash_application::Error::Forbidden)?;
 	if pod.scratch_space_id() != current.scratch_space_id() {
 		return Err(aidash_application::Error::Conflict(
 			"Task Scratch Space changed".into(),
@@ -308,15 +300,11 @@ pub(crate) async fn recheck_attachment_space(
 	// Another server process, or this one after a long idle, holds a different
 	// secret. Recheck the original credential against its durable Run and
 	// Space binding (#1466).
-	let token = pod.credential.as_ref().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let token = pod.credential.as_ref().ok_or(Error::Forbidden)?;
 	let owner = egress_credentials::lookup(store, &token.0)
 		.await
 		.map_err(|error| match error {
-			NativeError::Unauthorized => {
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			}
+			NativeError::Unauthorized => Error::Forbidden,
 			other => other.into(),
 		})?;
 	if owner.kind != egress_credentials::RUN
@@ -329,9 +317,7 @@ pub(crate) async fn recheck_attachment_space(
 		|| pod.settings != current.settings
 		|| pod.runtime.execution_fence() != current.runtime.execution_fence()
 	{
-		return Err(aidash_application::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(aidash_application::Error::Forbidden);
 	}
 	Ok(())
 }
@@ -368,15 +354,21 @@ pub(crate) async fn context_for_tool(
 			"the Scratch Space belongs to a different Node",
 		));
 	}
+	// Placement commits its own capacity record and the Pod's credentials are
+	// issued on their own connections while this authority holds the Space.
+	// Neither may wait on what the authority holds (ADR 0220, #1847).
 	Ok(Some(
-		context(
-			store,
-			&policy,
-			&space,
-			&tenant,
-			run.id,
-			run.task_id,
-			allocate,
+		crate::database::native::beside(
+			"tool_pod_context",
+			context(
+				store,
+				&policy,
+				&space,
+				&tenant,
+				run.id,
+				run.task_id,
+				allocate,
+			),
 		)
 		.await?,
 	))
@@ -399,12 +391,14 @@ pub(crate) async fn inspection_context(
 		.await?
 		.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
 	if !space.may_use(&starter) || space.node != run.node {
-		return Err(NativeError::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)
-		.into());
+		return Err(NativeError::Forbidden.into());
 	}
-	Ok(context(store, &policy, &space, &tenant, run.id, target, false).await?)
+	// See `context_for_tool`: the lookup must not wait on this authority.
+	Ok(crate::database::native::beside(
+		"inspection_pod_context",
+		context(store, &policy, &space, &tenant, run.id, target, false),
+	)
+	.await?)
 }
 
 /// The Run's Task selects the Duty directory when a Duty started it.
@@ -626,19 +620,14 @@ impl PodOperationRepository for Repository<'_> {
 		let space_id: Uuid = operation.input["scratch_space_id"]
 			.as_str()
 			.and_then(|id| id.parse().ok())
-			.ok_or(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(NativeError::Forbidden)?;
 		let mut tx = self
 			.store
 			.pool
 			.begin(&TenancyScope::tenant(&operation.tenant)?)
 			.await?;
 		if run_revoked(&mut *tx, &operation.tenant, operation.run_id).await? {
-			return Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)
-			.into());
+			return Err(NativeError::Forbidden.into());
 		}
 		let task = crate::database::native::query_scalar::<Uuid>(
 			&Query::select()
@@ -650,9 +639,7 @@ impl PodOperationRepository for Repository<'_> {
 		)
 		.scalar_optional(&mut *tx)
 		.await?
-		.ok_or(NativeError::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(NativeError::Forbidden)?;
 		let space = scratch::hold_for_use(&mut *tx, &operation.tenant, space_id)
 			.await?
 			.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
@@ -767,9 +754,7 @@ impl Repository<'_> {
 			if super::remote_tools::withdrawn(check.tx.as_mut(), run.id, &op.kind).await?
 				|| run_revoked(&mut **check.tx, &op.tenant, op.run_id).await?
 			{
-				return Err(NativeError::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(NativeError::Forbidden);
 			}
 			let policy = policy(self.store)?;
 			let mut services = scratch::NativeScratchServices { policy: &policy };
@@ -778,16 +763,12 @@ impl Repository<'_> {
 				.await?;
 			let current = scratch::hold_for_use(&mut **check.tx, &op.tenant, space)
 				.await?
-				.ok_or(NativeError::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(NativeError::Forbidden)?;
 			if !current.may_use(&starter)
 				|| current.node != run.node
 				|| op.input["scratch_space_id"] != space.to_string()
 			{
-				return Err(NativeError::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(NativeError::Forbidden);
 			}
 			let Some((result, ticket)) = intent else {
 				return Ok(true);

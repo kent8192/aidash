@@ -124,9 +124,8 @@ impl Scope {
 				ledger_worker_ready: true,
 				control_revision: 0,
 				control_source: Default::default(),
-				error: None,
+				causes: Default::default(),
 				lease_owner: Some(Uuid::nil()),
-				lease_until: None,
 				updated_at: chrono::Utc::now(),
 			},
 		}
@@ -159,7 +158,7 @@ impl ExecutionRecoveryStore for Scope {
 		run: &Run,
 		token: Uuid,
 		reason: &str,
-		event: &str,
+		event: aidash_application::recovery::Pause,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		assert_eq!(
@@ -172,7 +171,7 @@ impl ExecutionRecoveryStore for Scope {
 			reason.ends_with(": an authority check refused this step"),
 			"{reason}"
 		);
-		assert_eq!(event, "execution.authorization_blocked");
+		assert_eq!(event.event(), "execution.authorization_blocked");
 		self.trace.lock().unwrap().push("pause");
 		Ok(())
 	}
@@ -214,7 +213,7 @@ impl WorkerStep for Scope {
 			assert!(matches!(error, Error::TransactionPending));
 			return ExecutionFailure::DatabaseUnavailable;
 		}
-		assert!(matches!(error, Error::Forbidden(_)));
+		assert!(matches!(error, Error::Forbidden));
 		ExecutionFailure::Authority(AuthorityFailure::Denied(None))
 	}
 	async fn cancel_scoped(&mut self, _: Uuid) -> Result<bool> {
@@ -240,9 +239,7 @@ impl WorkerStep for Scope {
 		} else if self.outage {
 			Err(Error::TransactionPending)
 		} else {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		}
 	}
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()> {
@@ -300,12 +297,10 @@ async fn permanent_renewal_failure_is_not_retried(leases: Leases) {
 		.renewals
 		.lock()
 		.unwrap()
-		.push_back(Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)));
+		.push_back(Err(Error::Forbidden));
 	assert!(matches!(
 		renew(&leases, leases.run, Uuid::nil(), 60).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(*leases.trace.lock().unwrap(), ["renew"]);
 }
@@ -545,9 +540,8 @@ async fn terminal_delivery_drains_a_burst_without_per_run_sleep(leases: Leases) 
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		})
 		.collect();

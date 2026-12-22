@@ -184,7 +184,7 @@ pub async fn newer(
 		.await;
 		match usable {
 			Ok(()) => latest = Some(Source::of(&candidate, None)),
-			Err(Error::Forbidden(_)) => {}
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
 			Err(error) => return Err(error),
 		}
 	}

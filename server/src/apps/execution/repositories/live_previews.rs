@@ -503,20 +503,14 @@ pub(crate) async fn read_recheck(store: &Store, id: Uuid) -> NativeResult<bool> 
 					.await
 					{
 						Ok(false) => Ok(()),
-						Ok(true) => Err(NativeError::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						)),
+						Ok(true) => Err(NativeError::Forbidden),
 						Err(error) => Err(error),
 					}
 				}
-				Ok(false) => Err(NativeError::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				)),
+				Ok(false) => Err(NativeError::Forbidden),
 				Err(error) => Err(error),
 			},
-			Ok(None) => Err(NativeError::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)),
+			Ok(None) => Err(NativeError::Forbidden),
 			Err(error) => Err(error),
 		}
 	} else {
@@ -530,9 +524,7 @@ pub(crate) async fn read_recheck(store: &Store, id: Uuid) -> NativeResult<bool> 
 			.await
 			{
 				Ok(false) => Ok(()),
-				Ok(true) => Err(NativeError::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				)),
+				Ok(true) => Err(NativeError::Forbidden),
 				Err(error) => Err(error),
 			},
 			Err(error) => Err(error),

@@ -74,14 +74,10 @@ impl GenerationPolicies for NativePolicies {
 	) -> aidash_application::Result<Box<dyn PolicySession>> {
 		// Generation Policies are Tenant settings: only a Subject manages them (#484).
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		};
 		if identity.tenancy()? != *scope {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		let access = Box::new(if exclusive {
 			Access::begin_change(&self.store, identity, &["generation.manage"]).await
@@ -187,6 +183,17 @@ impl PolicySession for Session {
 		tenant: &str,
 		reference: &EntityRef,
 	) -> aidash_application::Result<Option<Value>> {
+		if let Some(expected) =
+			crate::bootstrap::system_declaration(&self.node, &reference.id, &reference.version)?
+			&& crate::apps::identity::repositories::execution_settings::tool_disabled(
+				&mut **self.tx(),
+				tenant,
+				&expected,
+			)
+			.await?
+		{
+			return Ok(None);
+		}
 		if aidash_application::registry::system::builtin_reference(reference) {
 			let node = self.node.clone();
 			let entry = crate::apps::registry::repositories::bindings::system_definition(

@@ -3,11 +3,13 @@ use crate::{Error, Result};
 use aidash_application::ports::memory::MemoryRecovery;
 use aidash_domain::memory::{
 	Unit,
+	documents::SourceRevocationKind,
 	recovery::{Fence, Ledger},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
+	collections::{BTreeMap, BTreeSet},
 	fs::{File, OpenOptions, TryLockError},
 	io::{Read, Write},
 	path::{Path, PathBuf},
@@ -75,15 +77,28 @@ impl FileRecovery {
 		file.try_lock().map_err(|_| Error::SemanticUnavailable)?;
 		Ok(file)
 	}
+	/// Readers of the ledger share it. Only a writer or a restore excludes them.
+	fn read_lock(&self) -> Result<File> {
+		let file = self.lock_file()?;
+		if self.protection_requested()? {
+			file.try_lock_shared()
+				.map_err(|_| Error::SemanticUnavailable)?;
+		} else {
+			file.lock_shared().map_err(storage_error)?;
+		}
+		Ok(file)
+	}
 	// A serving transaction may already hold SQL locks. Competing with
 	// restore or another publication must release them before retry. The
 	// management paths can still wait before taking database ownership.
 	fn serving_lock(&self) -> Result<File> {
 		let file = self.lock_file()?;
-		file.try_lock().map_err(|error| match error {
-			TryLockError::WouldBlock => Error::MemoryClosed,
-			TryLockError::Error(error) => storage_error(error),
-		})?;
+		file.try_lock().map_err(closed_while_busy)?;
+		Ok(file)
+	}
+	fn serving_read_lock(&self) -> Result<File> {
+		let file = self.lock_file()?;
+		file.try_lock_shared().map_err(closed_while_busy)?;
 		Ok(file)
 	}
 	pub fn load(&self) -> Result<Ledger> {
@@ -98,9 +113,7 @@ impl FileRecovery {
 			}
 			let record: UnitFence = read(&path)?;
 			if record.epoch != ledger.epoch || self.unit_path(record.id) != path {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			ledger.units.insert(record.id, record.fence);
 		}
@@ -117,9 +130,7 @@ impl FileRecovery {
 		}
 		let record: UnitFence = read(&path)?;
 		if record.id != id || record.epoch != ledger.epoch {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let mut selected = Ledger::new(self.home.clone());
 		selected.units.insert(id, record.fence.clone());
@@ -153,9 +164,7 @@ impl FileRecovery {
 		let ledger: Ledger = read(&self.directory.join("ledger.cbor"))?;
 		let epoch: uuid::Uuid = read(&self.directory.join("epoch.cbor"))?;
 		if ledger.epoch != epoch {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		ledger.validate(&self.home)?;
 		if !ledger.units.is_empty() {
@@ -201,9 +210,7 @@ impl FileRecovery {
 		let _guard = self.lock()?;
 		let mut ledger = self.load_locked()?;
 		if ledger.epoch != epoch {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if !restoring {
 			self.require_publication(epoch)?;
@@ -216,12 +223,16 @@ impl FileRecovery {
 		let _guard = self.waiting_lock().await?;
 		let ledger = self.load_locked()?;
 		if !ledger.restoring || ledger.epoch != epoch {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		self.publish_locked(&ledger, std::slice::from_ref(unit))
 			.await
+	}
+}
+fn closed_while_busy(error: TryLockError) -> Error {
+	match error {
+		TryLockError::WouldBlock => Error::MemoryClosed,
+		TryLockError::Error(error) => storage_error(error),
 	}
 }
 #[async_trait::async_trait]
@@ -241,7 +252,7 @@ impl MemoryRecovery for FileRecovery {
 		// they end by themselves (ADR 0083), so they answer `MemoryClosed`
 		// and a Run waits for them (ADR 0129). A ledger that cannot be read is
 		// not something time fixes.
-		let _guard = self.serving_lock()?;
+		let _guard = self.serving_read_lock()?;
 		let ledger = self
 			.load_locked()
 			.map_err(|_| aidash_application::Error::SemanticUnavailable)?;
@@ -252,12 +263,52 @@ impl MemoryRecovery for FileRecovery {
 		}
 		Ok(())
 	}
+	fn withdrawals(
+		&self,
+		sources: &BTreeSet<uuid::Uuid>,
+	) -> aidash_application::Result<BTreeMap<uuid::Uuid, Vec<SourceRevocationKind>>> {
+		let _guard = self.read_lock()?;
+		let mut ledger = self.load_locked()?;
+		self.require_publication(ledger.epoch)?;
+		if ledger.restoring {
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		Ok(sources
+			.iter()
+			.map(|id| (*id, ledger.withdrawals.remove(id).unwrap_or_default()))
+			.collect())
+	}
+	async fn withdraw(
+		&self,
+		source: uuid::Uuid,
+		prior: &[SourceRevocationKind],
+		kind: &SourceRevocationKind,
+	) -> aidash_application::Result<()> {
+		let _guard = self.waiting_lock().await?;
+		let mut ledger = self.load_locked()?;
+		self.require_publication(ledger.epoch)?;
+		if ledger.restoring {
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		let log = ledger.withdrawals.entry(source).or_default();
+		if log.as_slice() != prior {
+			// Retry of an uncertain SQL commit can only replay the identical operation.
+			if log.split_last() == Some((kind, prior)) {
+				return Ok(());
+			}
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		log.push(kind.clone());
+		ledger.validate(&self.home)?;
+		atomic_write(&self.directory.join("ledger.cbor"), &ledger)?;
+		Ok(())
+	}
 	fn epoch(&self) -> aidash_application::Result<uuid::Uuid> {
-		let _guard = self.lock()?;
+		let _guard = self.read_lock()?;
 		Ok(self.load_locked()?.epoch)
 	}
 	fn require_current(&self, unit: &Unit) -> aidash_application::Result<()> {
-		let _guard = self.serving_lock()?;
+		let _guard = self.serving_read_lock()?;
 		let ledger = self
 			.load_locked()
 			.map_err(|_| aidash_application::Error::SemanticUnavailable)?;
@@ -354,9 +405,7 @@ pub(crate) fn atomic_write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 			"memory recovery file exceeds its declared size cap".into(),
 		));
 	}
-	let parent = path.parent().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let parent = path.parent().ok_or(Error::Forbidden)?;
 	let temporary = parent.join(format!(".memory-{}.pending", uuid::Uuid::new_v4()));
 	struct Pending(PathBuf);
 	impl Drop for Pending {

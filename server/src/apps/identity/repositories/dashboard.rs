@@ -231,14 +231,16 @@ impl StatusRecovery for Recovery {
 				Run::objects()
 					.filter(Run::field_id().eq(run))
 					.filter(Run::field_control().eq(RunControl::Paused))
-					.filter(Run::field_error().eq(Some("account_suspended".to_owned())))
 			};
 			let paused_run = suspended()
 				.all_with_executor(access.tx.native_mut())
 				.await
 				.map_err(reinhardt::core::exception::Error::from)
 				.map_err(crate::Error::from)?
-				.pop();
+				.pop()
+				.filter(|paused| {
+					paused.paused_for(aidash_domain::run_state::WaitKind::AccountSuspended)
+				});
 			if let Some(paused_run) = paused_run {
 				let Some(epoch) =
 					paused_run.pending.0["recovery"]["account_suspension_epoch"].as_u64()
@@ -262,9 +264,8 @@ impl StatusRecovery for Recovery {
 				let refusal = match allowed {
 					Ok(()) => None,
 					Err(error) => match access.named(error.into()) {
-						error @ (crate::Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						)
+						error @ (crate::Error::Forbidden
+						| crate::Error::ForbiddenBecause(_)
 						| crate::Error::Unauthorized
 						| crate::Error::CredentialForbidden(_)
 						| crate::Error::AccountSuspended { .. }
@@ -321,7 +322,9 @@ impl StatusRecovery for Recovery {
 					recovery.remove("account_suspension_epoch");
 				}
 				row.control = RunControl::Active;
-				row.error = None;
+				if let Some(causes) = row.causes.0.as_object_mut() {
+					causes.remove("current_wait");
+				}
 				row.revision += 1;
 				row.updated_at = Utc::now();
 				Run::objects()
@@ -329,6 +332,17 @@ impl StatusRecovery for Recovery {
 					.await
 					.map_err(reinhardt::core::exception::Error::from)
 					.map_err(crate::Error::from)?;
+				let recovery = row
+					.resume_recovery(&mut **access.tx, self.federation.store.deployment.as_str())
+					.await?;
+				crate::apps::execution::repositories::interventions::transition(
+					&mut **access.tx,
+					run,
+					recovery,
+					"",
+				)
+				.await?
+				.defer_to_sweep();
 				return access.finish(Ok(true)).await.map_err(Into::into);
 			}
 		}
@@ -341,20 +355,12 @@ impl StatusRecovery for Recovery {
 		.await
 		{
 			Ok(()) => {}
-			Err(crate::Error::Forbidden(_) | crate::Error::Unauthorized) => {
-				use reinhardt::query::{
-					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-				};
-				let update = Query::update()
-					.table(Alias::new("task_executions"))
-					.value(Alias::new("error"), "external identity disabled")
-					.and_where(Expr::col("id").eq(Expr::value(run)))
-					.and_where(Expr::col("control").eq(Expr::value("PAUSED")))
-					.and_where(Expr::col("error").eq(Expr::value("identity status unavailable")))
-					.to_string(PostgresQueryBuilder);
-				crate::database::native::query(&update)
-					.execute(&mut **access.tx)
-					.await?;
+			Err(
+				crate::Error::Forbidden
+				| crate::Error::ForbiddenBecause(_)
+				| crate::Error::Unauthorized,
+			) => {
+				Run::mark_identity_disabled(&mut **access.tx, vec![run]).await?;
 				return access.finish(Ok(false)).await.map_err(Into::into);
 			}
 			// The Account was suspended after this Run paused for another reason.
@@ -366,7 +372,13 @@ impl StatusRecovery for Recovery {
 			Err(error) => return Err(error.into()),
 		}
 		let scope = TenancyScope::tenant(&subject.tenant)?;
-		let changed = Run::resume_identity_pause(pool, &scope, run).await;
+		let changed = Run::resume_identity_pause(
+			pool,
+			&scope,
+			run,
+			self.federation.store.deployment.as_str(),
+		)
+		.await;
 		access.finish(changed).await.map_err(Into::into)
 	}
 	async fn restore(&mut self, identity: Uuid, started: DateTime<Utc>) -> Result<()> {

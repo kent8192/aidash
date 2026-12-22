@@ -1,4 +1,4 @@
-//! Exhaustive boundary error mappers into [`BoundaryFailure`] (ADR 0196, ADR 0238, #1736).
+//! Exhaustive boundary error mappers into [`BoundaryFailure`] (ADR 0196, ADR 0253, #1736).
 //!
 //! No catch-all wildcard (`_ =>`) arms are permitted in this module; every new
 //! source variant forces an explicit mapping decision at compile time.
@@ -9,16 +9,18 @@ use crate::{
 		capabilities::execution_pod::{ExecutionPodErrorCode, PodOutage},
 		tools::ListFailure,
 	},
+	recovery::{AuthorityFailure, ExecutionFailure},
 	upstream::Service,
 };
 use aidash_domain::{
 	context::recovery::Failure as ContextRecoveryFailure,
 	plan_connections::Failure as PlanFailure,
+	semantic::Failure as SemanticFailure,
 	settlement::{
-		BoundaryFailure, BudgetFailureCode, ContextFailureCode, DatabaseFailureCode,
-		DriveFailureCode, FoldFailureCode, ForbiddenReason, GoalJudgeFailureCode,
-		PlacementFailureCode, ProtocolBoundary, ProviderFailureCode, RedactedCode,
-		RunnerFailureCode, ToolFailureCode,
+		ApplicationFailureCode, BoundaryFailure, BudgetFailureCode, ContextFailureCode,
+		DatabaseFailureCode, DriveFailureCode, FoldFailureCode, ForbiddenReason,
+		GoalJudgeFailureCode, IdentityServiceFailureCode, PlacementFailureCode, ProtocolBoundary,
+		ProviderFailureCode, RedactedCode, RunnerFailureCode, ToolFailureCode,
 	},
 };
 
@@ -143,7 +145,7 @@ pub fn map_upstream_service(service: Service) -> BoundaryFailure {
 			BoundaryFailure::Tool(ToolFailureCode::EndpointUnavailable)
 		}
 		Service::OAuth | Service::Oidc | Service::IdentityPlatform => {
-			BoundaryFailure::Authority(ForbiddenReason::PolicyDenied)
+			BoundaryFailure::IdentityService(IdentityServiceFailureCode::SignInUnavailable)
 		}
 		Service::Federation => BoundaryFailure::UnknownProtocol {
 			boundary: ProtocolBoundary::Federation,
@@ -159,7 +161,7 @@ pub fn map_upstream_service(service: Service) -> BoundaryFailure {
 			BoundaryFailure::Tool(ToolFailureCode::EndpointUnavailable)
 		}
 		Service::SecretStore | Service::Broker => {
-			BoundaryFailure::Authority(ForbiddenReason::CapabilityUnapproved)
+			BoundaryFailure::IdentityService(IdentityServiceFailureCode::CredentialStoreUnavailable)
 		}
 		Service::Mail => BoundaryFailure::Tool(ToolFailureCode::EndpointUnavailable),
 		Service::BlobStore => {
@@ -420,11 +422,120 @@ pub fn map_database_error(error: DatabaseBoundaryError) -> BoundaryFailure {
 	}
 }
 
+pub fn map_semantic_failure(failure: SemanticFailure) -> BoundaryFailure {
+	match failure {
+		SemanticFailure::Unavailable
+		| SemanticFailure::IndexRepair
+		| SemanticFailure::RetriesExhausted
+		| SemanticFailure::Pending => BoundaryFailure::Tool(ToolFailureCode::EndpointUnavailable),
+		SemanticFailure::ProviderContract => {
+			BoundaryFailure::Provider(ProviderFailureCode::MalformedResponse)
+		}
+		SemanticFailure::EmbeddingModelNotFound | SemanticFailure::DataProtection => {
+			BoundaryFailure::Provider(ProviderFailureCode::ModelUnavailable)
+		}
+		SemanticFailure::Authority => BoundaryFailure::Authority(ForbiddenReason::PolicyDenied),
+		SemanticFailure::ContextBudget => {
+			BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit)
+		}
+		SemanticFailure::DurableMemoryBudget | SemanticFailure::Allowance => {
+			BoundaryFailure::Budget(BudgetFailureCode::HardLimitReached)
+		}
+		SemanticFailure::Configuration | SemanticFailure::Invalidated | SemanticFailure::Stale => {
+			BoundaryFailure::Application(ApplicationFailureCode::Conflict)
+		}
+	}
+}
+
+/// Map a step failure whose original [`Error`] is gone. A worker that still
+/// holds the error uses [`map_application_error`], which knows more.
+pub fn map_execution_failure(failure: &ExecutionFailure) -> BoundaryFailure {
+	match failure {
+		ExecutionFailure::Semantic(reason) => map_semantic_failure(*reason),
+		ExecutionFailure::Context(reason) => map_context_failure(*reason),
+		ExecutionFailure::SummaryExhausted(_) | ExecutionFailure::Budget { .. } => {
+			BoundaryFailure::Budget(BudgetFailureCode::HardLimitReached)
+		}
+		ExecutionFailure::DeciderOutage => {
+			BoundaryFailure::Provider(ProviderFailureCode::ServiceUnavailable)
+		}
+		ExecutionFailure::Authority(AuthorityFailure::IdentityUnavailable) => {
+			BoundaryFailure::IdentityService(IdentityServiceFailureCode::SignInUnavailable)
+		}
+		ExecutionFailure::Authority(AuthorityFailure::AccountSuspended { .. }) => {
+			BoundaryFailure::Authority(ForbiddenReason::AccountSuspended)
+		}
+		ExecutionFailure::Authority(AuthorityFailure::Denied(_)) => {
+			BoundaryFailure::Authority(ForbiddenReason::PolicyDenied)
+		}
+		ExecutionFailure::NodeUnreachable { .. } => federation_unavailable(),
+		ExecutionFailure::MediaRoute(_) => {
+			BoundaryFailure::Provider(ProviderFailureCode::ModelUnavailable)
+		}
+		ExecutionFailure::ServiceOutage(_) | ExecutionFailure::DependencyWait(_) => {
+			BoundaryFailure::Tool(ToolFailureCode::EndpointUnavailable)
+		}
+		ExecutionFailure::PlanAllowance(_) => {
+			BoundaryFailure::Budget(BudgetFailureCode::PlanAllowanceExhausted)
+		}
+		ExecutionFailure::QueueLimit => {
+			BoundaryFailure::Application(ApplicationFailureCode::QueueLimit)
+		}
+		ExecutionFailure::TaskPodCapacityPending(_)
+		| ExecutionFailure::TaskPodCapacityExhausted(_) => {
+			BoundaryFailure::Placement(PlacementFailureCode::CapacityExhausted)
+		}
+		ExecutionFailure::Deferred | ExecutionFailure::DatabaseUnavailable => {
+			BoundaryFailure::Database(DatabaseFailureCode::Unavailable)
+		}
+		ExecutionFailure::ToolRetry { .. } => {
+			BoundaryFailure::Tool(ToolFailureCode::EndpointUnavailable)
+		}
+		ExecutionFailure::Throttle { .. } => {
+			BoundaryFailure::Provider(ProviderFailureCode::RateLimited)
+		}
+		ExecutionFailure::Inference {
+			status: Some(429), ..
+		} => BoundaryFailure::Provider(ProviderFailureCode::RateLimited),
+		ExecutionFailure::Inference {
+			transport: true, ..
+		} => BoundaryFailure::Provider(ProviderFailureCode::ServiceUnavailable),
+		ExecutionFailure::Inference {
+			transport: false,
+			status: Some(408 | 500..=599),
+			..
+		} => BoundaryFailure::Provider(ProviderFailureCode::ServiceUnavailable),
+		ExecutionFailure::Inference {
+			transport: false, ..
+		} => BoundaryFailure::Provider(ProviderFailureCode::ModelUnavailable),
+		ExecutionFailure::ProjectionRetired(_) => {
+			BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest)
+		}
+		ExecutionFailure::Database(_) => {
+			BoundaryFailure::Database(DatabaseFailureCode::InvariantViolation)
+		}
+		ExecutionFailure::Boundary { failure, .. } => failure.clone(),
+		ExecutionFailure::Other(_) => {
+			BoundaryFailure::Application(ApplicationFailureCode::Unclassified)
+		}
+	}
+}
+
+fn federation_unavailable() -> BoundaryFailure {
+	BoundaryFailure::UnknownProtocol {
+		boundary: ProtocolBoundary::Federation,
+		redacted_code: sanitize_unknown("node_unreachable"),
+	}
+}
+
 /// Exhaustively map an application-layer [`Error`] into a [`BoundaryFailure`].
 pub fn map_application_error(error: &Error) -> BoundaryFailure {
 	match error {
-		Error::Forbidden(reason) => map_authority_reason(*reason),
-		Error::Unauthorized => BoundaryFailure::Authority(ForbiddenReason::PolicyDenied),
+		Error::ForbiddenBecause(reason) => map_authority_reason(*reason),
+		// A refusal that names no reason is still a refusal by policy.
+		Error::Forbidden | Error::Unauthorized => {
+			BoundaryFailure::Authority(ForbiddenReason::PolicyDenied)
+		}
 		Error::IdentityDisabled | Error::AccountSuspended { .. } => {
 			BoundaryFailure::Authority(ForbiddenReason::AccountSuspended)
 		}
@@ -440,6 +551,10 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 		Error::ProviderRejected { status: 429, .. } => {
 			BoundaryFailure::Provider(ProviderFailureCode::RateLimited)
 		}
+		Error::ProviderRejected {
+			status: 408 | 500..=599,
+			..
+		} => BoundaryFailure::Provider(ProviderFailureCode::ServiceUnavailable),
 		Error::ProviderRejected { .. }
 		| Error::ProviderRouteUnavailable { .. }
 		| Error::MediaRouteUnavailable { .. }
@@ -454,12 +569,23 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 		Error::Context(failure) | Error::TerminalResponse(failure, _) => {
 			map_context_failure(*failure)
 		}
-		Error::SummaryExhausted(_) | Error::BudgetExhausted { .. } | Error::Refused(_) => {
+		Error::SummaryExhausted(_) | Error::BudgetExhausted { .. } => {
 			BoundaryFailure::Budget(BudgetFailureCode::HardLimitReached)
 		}
 		Error::ContextOverflow => BoundaryFailure::Context(ContextFailureCode::ContextUnreducible),
+		Error::RecipientInputLimit(_)
+		| Error::BrokerRequestBodyTooLarge
+		| Error::ProviderInputTooLarge { .. } => {
+			BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit)
+		}
+		Error::JournalExpired => {
+			BoundaryFailure::Context(ContextFailureCode::TranscriptUnavailable)
+		}
+		Error::StaleTaskPodRead => {
+			BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration)
+		}
 		Error::Plan(failure) => map_plan_failure(failure),
-		Error::Runner(_refusal) => BoundaryFailure::Runner(RunnerFailureCode::TransportError),
+		Error::Runner(refusal) => map_runner_error_code(&refusal.code),
 		Error::Connection(_) | Error::ToolNotDelivered { .. } | Error::ToolRetry { .. } => {
 			BoundaryFailure::Tool(ToolFailureCode::EndpointUnavailable)
 		}
@@ -470,38 +596,47 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 		}
 		Error::TemporaryDatabase(_)
 		| Error::TransactionPending
-		| Error::RunLockContended
 		| Error::ActivationObligationBusy
 		| Error::PolicyBusy { .. } => BoundaryFailure::Database(DatabaseFailureCode::Unavailable),
+		Error::RunLockContended => BoundaryFailure::Database(DatabaseFailureCode::LockTimeout),
 		Error::VisibilityChanged => {
 			BoundaryFailure::Database(DatabaseFailureCode::SerializationConflict)
 		}
-		Error::Internal(_)
-		| Error::Invalid(_)
+		Error::Invalid(_)
 		| Error::InvalidDocument(_)
-		| Error::Conflict(_)
-		| Error::QueueLimit
-		| Error::ApprovalDecided { .. }
-		| Error::NotFound(_)
 		| Error::Unprocessable(_)
 		| Error::TaskModel(_)
-		| Error::Domain(_)
-		| Error::Json(_)
+		| Error::Refused(_)
 		| Error::ProjectionRetired(_) => {
-			BoundaryFailure::Database(DatabaseFailureCode::InvariantViolation)
+			BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest)
 		}
-		Error::Unavailable(_)
-		| Error::OAuthClientSecretsUnavailable
+		Error::Conflict(_) | Error::ApprovalDecided { .. } => {
+			BoundaryFailure::Application(ApplicationFailureCode::Conflict)
+		}
+		Error::NotFound(_) => BoundaryFailure::Application(ApplicationFailureCode::NotFound),
+		Error::Json(_) => BoundaryFailure::Application(ApplicationFailureCode::MalformedData),
+		Error::QueueLimit => BoundaryFailure::Application(ApplicationFailureCode::QueueLimit),
+		Error::Internal(_) => BoundaryFailure::Application(ApplicationFailureCode::Internal),
+		// The Card Writer owns the Run from here, so this is not how it ended.
+		Error::Settling => BoundaryFailure::Application(ApplicationFailureCode::Unclassified),
+		Error::Domain(error) => map_domain_error(error),
+		Error::OAuthClientSecretsUnavailable
 		| Error::ConnectionStoreUnavailable
-		| Error::OrchestrationUnavailable
-		| Error::SemanticUnavailable
-		| Error::MemoryClosed
-		| Error::IdentityStatusUnavailable
-		| Error::FederationDisabled
-		| Error::NodeUnreachable { .. }
 		| Error::BrokerUnavailable { .. }
-		| Error::BrokerRejected { .. }
-		| Error::RemoteSemantic(_) => BoundaryFailure::Runner(RunnerFailureCode::SandboxUnavailable),
+		| Error::BrokerRejected { .. } => {
+			BoundaryFailure::IdentityService(IdentityServiceFailureCode::CredentialStoreUnavailable)
+		}
+		Error::IdentityStatusUnavailable => {
+			BoundaryFailure::IdentityService(IdentityServiceFailureCode::SignInUnavailable)
+		}
+		Error::SemanticUnavailable | Error::MemoryClosed => {
+			BoundaryFailure::Tool(ToolFailureCode::EndpointUnavailable)
+		}
+		Error::RemoteSemantic(failure) => map_semantic_failure(*failure),
+		Error::FederationDisabled | Error::NodeUnreachable { .. } => federation_unavailable(),
+		Error::Unavailable(_) | Error::OrchestrationUnavailable => {
+			BoundaryFailure::Runner(RunnerFailureCode::SandboxUnavailable)
+		}
 		Error::Port(source) => {
 			if let Some(outage) = source.downcast_ref::<PodOutage>() {
 				map_pod_outage(outage)
@@ -520,6 +655,21 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 				}
 			}
 		}
+	}
+}
+
+fn map_domain_error(error: &aidash_domain::Error) -> BoundaryFailure {
+	match error {
+		aidash_domain::Error::ScratchSettings(_) | aidash_domain::Error::Invalid(_) => {
+			BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest)
+		}
+		aidash_domain::Error::Conflict(_) => {
+			BoundaryFailure::Application(ApplicationFailureCode::Conflict)
+		}
+		aidash_domain::Error::UnsupportedState(_) => {
+			BoundaryFailure::Application(ApplicationFailureCode::MalformedData)
+		}
+		aidash_domain::Error::ForbiddenBecause(reason) => map_authority_reason(*reason),
 	}
 }
 

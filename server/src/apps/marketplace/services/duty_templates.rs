@@ -38,9 +38,7 @@ use uuid::Uuid;
 fn subject(actor: &Actor) -> Result<&SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) => Ok(identity),
-		Actor::DeploymentAdministrator => Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)),
+		Actor::DeploymentAdministrator => Err(Error::Forbidden),
 	}
 }
 

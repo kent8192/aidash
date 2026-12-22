@@ -118,18 +118,14 @@ pub async fn approve_reviewed_with_satisfied(
 		}
 		let entry = scope.definition(&approval.entry).await?;
 		if approval.enabled && entry.kind == "playbook" && !scope.direct_person() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		// A reviewed Marketplace activation can apply its selected carry options
 		// after the activation has been validated in the same transaction.
 		if !aidash_domain::marketplace::installations::catalog_update_allowed(&entry)
 			&& !satisfied.contains(&key)
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		scope.require(&entry, CATALOG_APPROVE).await?;
 		super::validate_provider_acknowledgment(
