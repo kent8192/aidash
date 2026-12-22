@@ -25,7 +25,7 @@ append-only history, one volatile user message last, the same markers in the
 same positions. All text is synthetic. Every call set `zdr: true` and
 `require_parameters: true`. It made 1142 recorded calls for 3.12 credits, plus
 about 0.1 credits of unrecorded trial calls while the script was written. The
-Broker test cost about 0.7 credits more.
+Broker test cost about 0.9 credits more.
 
 Numbers below are prompt tokens. "Read" and "write" are the cached tokens the
 provider reported.
@@ -176,19 +176,20 @@ After the fix:
 
 | Model             | Loops per API | Steps that missed a warm cache, Chat / Responses |
 | ----------------- | ------------- | ------------------------------------------------ |
-| Claude Haiku 5.5  | 1             | 0 / 0                                            |
-| Claude Sonnet 5.6 | 1             | 0 / 0                                            |
-| GPT-6 Luna        | 5             | 0 / 0                                            |
-| GPT-6.1 Terra     | 5             | 1 / 0                                            |
-| Gemini 3.8 Flash  | 1             | Caches when it chooses; same steps on both       |
-| Gemini 4 Hydrogen | 1             | Caches when it chooses; same steps on both       |
+| Claude Haiku 5.5  | 2             | 0 / 0                                            |
+| Claude Sonnet 5.6 | 2             | 0 / 0                                            |
+| GPT-6 Luna        | 6             | 0 / 0                                            |
+| GPT-6.1 Terra     | 6             | 1 / 0                                            |
+| Gemini 3.8 Flash  | 2             | Not counted: it caches when it chooses           |
+| Gemini 4 Hydrogen | 2             | Not counted: it caches when it chooses           |
 
 Every loop in the table gave the right answer, and every model replayed
 reasoning over both APIs. In the one miss, OpenRouter moved the conversation
 from OpenAI to Azure, which wrote the prefix again. An earlier run, which did
 not record the provider, had two more misses of the same shape: GPT-6 Luna over
 Chat and GPT-6.1 Terra over Responses. Their cause is not established. The test
-stopped at a miss then; it now allows one per loop.
+stopped at a miss then; it now allows one per loop. A last run of all eight
+cases on the final code passed.
 
 A Tenant at Zero Data Retention that uses Gemini 3.8 Flash, which has Safety
 Retention routes only, was refused before any inference on both APIs. No log
