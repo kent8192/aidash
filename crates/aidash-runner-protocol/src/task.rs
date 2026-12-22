@@ -450,7 +450,7 @@ pub enum PoolRequest {
 		pod_id: Uuid,
 		generation: u64,
 		scratch_space_id: Uuid,
-		settings: EnsurePod,
+		settings: Box<EnsurePod>,
 	},
 	Retire {
 		pod_id: Uuid,
