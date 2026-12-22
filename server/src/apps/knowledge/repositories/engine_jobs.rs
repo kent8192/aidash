@@ -1,6 +1,10 @@
 //! Home-owned bounded engine jobs. Claims, attempts and outcomes survive process cuts.
 //! Inputs contain exact evidence identities, never a second copy of memory bodies.
 use super::{access::Lease, native_memory as repository, units};
+use crate::database::leased_settlement::{
+	self, AttemptFence, AttemptState, OutcomeInquirySupport, ReconciliationOutcome,
+	ReleaseApplyOutcome, RevocationDecision, SettlementDeadline, SettlementError, SettlementPolicy,
+};
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{
 	Error, Result,
@@ -31,7 +35,143 @@ mod tests;
 pub(crate) use completion::completion_ready;
 const MAX_VERSIONED_SOURCE_BYTES: usize = 1024 * 1024;
 const DUTY_AUTHORITY_UNAVAILABLE: &str = "memory_duty_authority_unavailable";
+pub(super) const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_POLICY;
 use offloads::OffloadVersion;
+
+pub(super) fn attempt_fence(
+	tenant: &str,
+	job_id: Uuid,
+	claim: Uuid,
+	attempt_no: u64,
+) -> AttemptFence {
+	AttemptFence::new(
+		tenant,
+		job_id,
+		format!("engine-job:{job_id}:claim:{claim}"),
+		attempt_no,
+	)
+}
+
+pub(super) async fn lock_thread_with_deadline(
+	lease: &mut Lease<'_>,
+	deadline: Option<&SettlementDeadline>,
+	stage: &'static str,
+	thread: Uuid,
+	exclusive: bool,
+) -> Result<()> {
+	let guard = match deadline {
+		Some(deadline) => Some(deadline.begin_lock(stage, lease.tx().as_mut()).await?),
+		None => None,
+	};
+	let held = repository::lock_thread(lease, thread, exclusive).await;
+	match guard {
+		Some(guard) => guard.settle(lease.tx().as_mut(), held).await,
+		None => held,
+	}
+}
+
+pub(super) async fn lock_job_with_deadline(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	deadline: Option<&SettlementDeadline>,
+	stage: &'static str,
+	id: Uuid,
+	claim: Option<Uuid>,
+	behavior: Option<NonBlocking>,
+) -> Result<Option<native::Row>> {
+	let mut job_query = Query::select();
+	job_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_engine_jobs"))
+		.and_where(Expr::col("id").eq(Expr::value(id)));
+	if let Some(claim) = claim {
+		job_query
+			.and_where(Expr::col("claim").eq(Expr::value(claim)))
+			.and_where(Expr::col("state").eq("running"));
+	}
+	let guard = match deadline {
+		Some(deadline) => Some(deadline.begin_lock(stage, &mut *tx).await?),
+		None => None,
+	};
+	let held = lock_order::query_optional(
+		&mut *tx,
+		LockResource::MemoryEngineJobs,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		behavior,
+		job_query,
+		None,
+	)
+	.await;
+	match guard {
+		Some(guard) => guard.settle(&mut *tx, held).await,
+		None => held,
+	}
+}
+
+/// Reconcile release of a claimed engine job under ADR 0233 §1.
+/// Only `ReservedNeverDispatched` jobs with an atomic pre-dispatch revocation
+/// proof may be released; once model execution is authorized or dispatched,
+/// callers must retain the claim and settle via the fenced attempt ledger.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) async fn reconcile_job_release<RevokeFn, RevokeFut, ReleaseFn, ReleaseFut>(
+	fence: AttemptFence,
+	revocation_key: String,
+	state: AttemptState,
+	policy: SettlementPolicy,
+	mut atomic_revoke: RevokeFn,
+	apply_release: ReleaseFn,
+) -> Result<ReconciliationOutcome>
+where
+	RevokeFn: FnMut(SettlementDeadline) -> RevokeFut,
+	RevokeFut: std::future::Future<Output = Result<RevocationDecision>>,
+	ReleaseFn: FnMut(leased_settlement::PreDispatchProof, SettlementDeadline) -> ReleaseFut,
+	ReleaseFut: std::future::Future<Output = Result<ReleaseApplyOutcome>>,
+{
+	let revoke_retry_exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let exhausted_flag = revoke_retry_exhausted.clone();
+	let result = leased_settlement::reconcile_unpaid_release(
+		"engine_job_release",
+		fence.clone(),
+		revocation_key.clone(),
+		state,
+		OutcomeInquirySupport::Unsupported,
+		policy,
+		|_fence| async move {
+			match leased_settlement::retry_settlement("engine_job_revoke", policy, |deadline| {
+				atomic_revoke(deadline)
+			})
+			.await
+			{
+				Ok(decision) => Ok(decision),
+				Err(SettlementError::RetryExhausted { error, .. }) => {
+					exhausted_flag.store(true, std::sync::atomic::Ordering::Release);
+					Err(error)
+				}
+				Err(other) => Err(other.into_error()),
+			}
+		},
+		apply_release,
+	)
+	.await;
+	match result {
+		Ok(outcome) => Ok(outcome),
+		Err(error) if revoke_retry_exhausted.load(std::sync::atomic::Ordering::Acquire) => {
+			tracing::debug!(
+				stage = "engine_job_revoke",
+				subject = %fence.subject_id(),
+				generation = fence.generation(),
+				%revocation_key,
+				%error,
+				"deferring fenced engine job revocation to next sweep"
+			);
+			Ok(ReconciliationOutcome::DeferredForNextSweep {
+				fence,
+				revocation_key,
+			})
+		}
+		Err(error) => Err(error),
+	}
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -125,9 +265,24 @@ async fn enqueue(
 	provider: &EntityRef,
 	policy: &Policy,
 	id: Uuid,
+	input: Input,
+	state: &str,
+	error: Option<&str>,
+) -> Result<()> {
+	enqueue_with_deadline(lease, bank, provider, policy, id, input, state, error, None).await
+}
+
+#[allow(clippy::too_many_arguments)] // Persist independent scope, policy, receipt, input and outcome fields.
+async fn enqueue_with_deadline(
+	lease: &mut Lease<'_>,
+	bank: &Bank,
+	provider: &EntityRef,
+	policy: &Policy,
+	id: Uuid,
 	mut input: Input,
 	state: &str,
 	error: Option<&str>,
+	deadline: Option<&SettlementDeadline>,
 ) -> Result<()> {
 	let bank_id = repository::bank_id(lease, bank, false)
 		.await?
@@ -137,7 +292,15 @@ async fn enqueue(
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("memory_engine_jobs"))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
-	if let Some(existing) = lock_order::query_optional(
+	let guard = match deadline {
+		Some(deadline) => Some(
+			deadline
+				.begin_lock("engine_job_enqueue", lease.tx().as_mut())
+				.await?,
+		),
+		None => None,
+	};
+	let held = lock_order::query_optional(
 		lease.tx().as_mut(),
 		LockResource::MemoryEngineJobs,
 		vec![LockKey::Uuid(id)],
@@ -146,8 +309,12 @@ async fn enqueue(
 		job_query,
 		None,
 	)
-	.await?
-	{
+	.await;
+	let existing = match guard {
+		Some(guard) => guard.settle(lease.tx().as_mut(), held).await?,
+		None => held?,
+	};
+	if let Some(existing) = existing {
 		if existing.try_get::<Uuid>("bank_id")? != bank_id
 			|| existing.try_get::<String>("provider_id")? != provider.id
 			|| existing.try_get::<String>("provider_version")? != provider.version
@@ -451,67 +618,84 @@ async fn schedule_learning(store: &Store) -> Result<()> {
 	Ok(())
 }
 
-async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
+async fn schedule_run(store: &Store, id: Uuid) -> Result<Option<Uuid>> {
 	let run: aidash_domain::Run = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run_id)))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(store.pool.in_scope(&store.run_tenancy(run_id).await?))
+	.fetch_one(store.pool.in_scope(&store.run_tenancy(id).await?))
 	.await?;
 	if run.agent_id == aidash_domain::tool::conductor::ID {
 		return Ok(None);
 	}
-	let access =
-		crate::authorization::execution::access_for_run(store, &run.metadata(), true).await;
-	let mut lease = match access {
-		Ok(Some(access)) => Lease::Scoped(Box::new(access)),
-		Ok(None) => Lease::within(store, &store.thread_tenancy(run.thread_id).await?).await?,
-		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
-			return Ok(None);
+	leased_settlement::retry_settlement("engine_job_schedule_run", SETTLE_POLICY, |deadline| {
+		let run = &run;
+		async move {
+			let access =
+				crate::authorization::execution::access_for_run(store, &run.metadata(), true).await;
+			let mut lease = match access {
+				Ok(Some(access)) => Lease::Scoped(Box::new(access)),
+				Ok(None) => {
+					Lease::within(store, &store.thread_tenancy(run.thread_id).await?).await?
+				}
+				Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
+					return Ok(None);
+				}
+				Err(e) => return Err(e),
+			};
+			let result = async {
+				lock_thread_with_deadline(
+					&mut lease,
+					Some(&deadline),
+					"engine_job_schedule_run",
+					run.thread_id,
+					true,
+				)
+				.await?;
+				let binding = super::bindings::load(lease.tx(), &run.metadata())
+					.await?
+					.ok_or(Error::Forbidden)?;
+				let policy = crate::semantic::native_memory::policy(
+					&mut lease,
+					&binding.bank.tenant,
+					&binding.provider,
+				)
+				.await?;
+				let enabled = policy.learn_from_runs;
+				enqueue_with_deadline(
+					&mut lease,
+					&binding.bank,
+					&binding.provider,
+					&policy,
+					run.id,
+					Input::Learn {
+						run: run.id,
+						revision: run.revision,
+					},
+					if enabled { "pending" } else { "blocked" },
+					(!enabled).then_some("learning_disabled_at_completion"),
+					Some(&deadline),
+				)
+				.await?;
+				if enabled {
+					repository::bank_id(&mut lease, &binding.bank, false).await
+				} else {
+					Ok(None)
+				}
+			}
+			.await;
+			match lease.finish(result).await {
+				Ok(bank) => Ok(bank),
+				Err(Error::Forbidden | Error::Conflict(_)) => Ok(None),
+				Err(e) => Err(e),
+			}
 		}
-		Err(e) => return Err(e),
-	};
-	let result = async {
-		repository::lock_thread(&mut lease, run.thread_id, true).await?;
-		let binding = super::bindings::load(lease.tx(), &run.metadata())
-			.await?
-			.ok_or(Error::Forbidden)?;
-		let policy = crate::semantic::native_memory::policy(
-			&mut lease,
-			&binding.bank.tenant,
-			&binding.provider,
-		)
-		.await?;
-		let enabled = policy.learn_from_runs;
-		enqueue(
-			&mut lease,
-			&binding.bank,
-			&binding.provider,
-			&policy,
-			run.id,
-			Input::Learn {
-				run: run.id,
-				revision: run.revision,
-			},
-			if enabled { "pending" } else { "blocked" },
-			(!enabled).then_some("learning_disabled_at_completion"),
-		)
-		.await?;
-		if enabled {
-			repository::bank_id(&mut lease, &binding.bank, false).await
-		} else {
-			Ok(None)
-		}
-	}
-	.await;
-	match lease.finish(result).await {
-		Ok(bank) => Ok(bank),
-		Err(Error::Forbidden | Error::Conflict(_)) => Ok(None),
-		Err(e) => Err(e),
-	}
+	})
+	.await
+	.map_err(SettlementError::into_error)
 }
 
 /// Safe to run from both the janitor and deterministic recovery tests.
@@ -554,163 +738,261 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 }
 
 async fn process(store: &Store, id: Uuid) -> Result<bool> {
-	let mut claim_tx = store.pool.begin(&MAINTENANCE).await?;
-	let mut claim_query = Query::select();
-	claim_query
-		.column(ColumnRef::Asterisk)
-		.from(Alias::new("memory_engine_jobs"))
-		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.and_where(Expr::col("state").is_in(["pending", "running"]))
-		.and_where(Expr::col("next_attempt").lte(Expr::value(Utc::now())));
-	let Some(row) = lock_order::query_optional(
-		claim_tx.as_mut(),
-		LockResource::MemoryEngineJobs,
-		vec![LockKey::Uuid(id)],
-		LockMode::Update,
-		Some(NonBlocking::SkipLocked),
-		claim_query,
-		None,
-	)
-	.await?
+	let Some((input, provider, bank, attempts, limit, claim, authority)) =
+		leased_settlement::retry_settlement(
+			"engine_job_claim",
+			SETTLE_POLICY,
+			|deadline| async move {
+				let mut claim_tx = store.pool.begin(&MAINTENANCE).await?;
+				let mut claim_query = Query::select();
+				claim_query
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("memory_engine_jobs"))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("state").is_in(["pending", "running"]))
+					.and_where(Expr::col("next_attempt").lte(Expr::value(Utc::now())));
+				let guard = deadline
+					.begin_lock("engine_job_claim", claim_tx.as_mut())
+					.await?;
+				let held = lock_order::query_optional(
+					claim_tx.as_mut(),
+					LockResource::MemoryEngineJobs,
+					vec![LockKey::Uuid(id)],
+					LockMode::Update,
+					Some(NonBlocking::SkipLocked),
+					claim_query,
+					None,
+				)
+				.await;
+				let Some(row) = guard.settle(claim_tx.as_mut(), held).await? else {
+					return Ok(None);
+				};
+				let input: Input = row.try_get("input")?;
+				let provider = EntityRef {
+					id: row.try_get("provider_id")?,
+					version: row.try_get("provider_version")?,
+				};
+				let bank_row = native::query(
+					&Query::select()
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new("memory_banks"))
+						.and_where(Expr::col("id").eq(Expr::value(row.try_get::<Uuid>("bank_id")?)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_one(&mut *claim_tx)
+				.await?;
+				let bank = Bank {
+					home: bank_row.try_get("home")?,
+					tenant: bank_row.try_get("tenant")?,
+					thread: bank_row.try_get("thread_id")?,
+					participant: bank_row.try_get("participant_id")?,
+				};
+				let entry = crate::apps::registry::models::Definition::read_of(
+					&mut *claim_tx,
+					&bank.tenant,
+					&provider.id,
+					&provider.version,
+				)
+				.await?;
+				let policy: ProviderConfig = serde_json::from_value(entry.config)?;
+				policy.policy.validate()?;
+				let limit = policy.policy.bounds.max_retries;
+				let attempts = row.try_get::<i32>("attempts")? as usize;
+				if attempts >= limit {
+					native::query(
+						&Query::update()
+							.table(Alias::new("memory_engine_jobs"))
+							.value(Alias::new("state"), "failed")
+							.value(Alias::new("last_error"), "retry_limit_exhausted")
+							.and_where(Expr::col("id").eq(Expr::value(id)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut *claim_tx)
+					.await?;
+					if let Input::ClosingRun { run, .. } = &input {
+						super::closing_prefixes::discard(&mut *claim_tx, *run).await?;
+					}
+					claim_tx.commit().await?;
+					return Ok(None);
+				}
+				let claim = Uuid::now_v7();
+				// Several bounded model calls may be needed; an abandoned claim becomes due again.
+				let timeout = i64::try_from(policy.policy.bounds.max_model_calls)
+					.unwrap()
+					.saturating_mul(i64::from(policy.policy.bounds.max_call_seconds))
+					.saturating_add(30);
+				let authority: serde_json::Value = row.try_get("authority")?;
+				native::query(
+					&Query::update()
+						.table(Alias::new("memory_engine_jobs"))
+						.value(Alias::new("state"), "running")
+						.value(Alias::new("claim"), claim)
+						.value(Alias::new("attempts"), (attempts + 1) as i32)
+						.value(
+							Alias::new("next_attempt"),
+							Utc::now() + Duration::seconds(timeout),
+						)
+						.value(Alias::new("updated_at"), Utc::now())
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut *claim_tx)
+				.await?;
+				claim_tx.commit().await?;
+				Ok(Some((
+					input, provider, bank, attempts, limit, claim, authority,
+				)))
+			},
+		)
+		.await
+		.map_err(SettlementError::into_error)?
 	else {
 		return Ok(false);
 	};
-	let input: Input = row.try_get("input")?;
-	let provider = EntityRef {
-		id: row.try_get("provider_id")?,
-		version: row.try_get("provider_version")?,
-	};
-	let bank_row = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_banks"))
-			.and_where(Expr::col("id").eq(Expr::value(row.try_get::<Uuid>("bank_id")?)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut *claim_tx)
-	.await?;
-	let bank = Bank {
-		home: bank_row.try_get("home")?,
-		tenant: bank_row.try_get("tenant")?,
-		thread: bank_row.try_get("thread_id")?,
-		participant: bank_row.try_get("participant_id")?,
-	};
-	let entry = crate::apps::registry::models::Definition::read_of(
-		&mut *claim_tx,
-		&bank.tenant,
-		&provider.id,
-		&provider.version,
-	)
-	.await?;
-	let policy: ProviderConfig = serde_json::from_value(entry.config)?;
-	policy.policy.validate()?;
-	let limit = policy.policy.bounds.max_retries;
-	let attempts = row.try_get::<i32>("attempts")? as usize;
-	if attempts >= limit {
-		native::query(
-			&Query::update()
-				.table(Alias::new("memory_engine_jobs"))
-				.value(Alias::new("state"), "failed")
-				.value(Alias::new("last_error"), "retry_limit_exhausted")
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *claim_tx)
-		.await?;
-		if let Input::ClosingRun { run, .. } = &input {
-			super::closing_prefixes::discard(&mut *claim_tx, *run).await?;
-		}
-		claim_tx.commit().await?;
-		return Ok(false);
-	}
-	let claim = Uuid::now_v7();
-	// Several bounded model calls may be needed; an abandoned claim becomes due again.
-	let timeout = i64::try_from(policy.policy.bounds.max_model_calls)
-		.unwrap()
-		.saturating_mul(i64::from(policy.policy.bounds.max_call_seconds))
-		.saturating_add(30);
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_engine_jobs"))
-			.value(Alias::new("state"), "running")
-			.value(Alias::new("claim"), claim)
-			.value(Alias::new("attempts"), (attempts + 1) as i32)
-			.value(
-				Alias::new("next_attempt"),
-				Utc::now() + Duration::seconds(timeout),
-			)
-			.value(Alias::new("updated_at"), Utc::now())
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *claim_tx)
-	.await?;
-	claim_tx.commit().await?;
 	let outcome = crate::database::labels::work(
 		input.work(),
-		execute(
-			store,
-			&bank,
-			&provider,
-			id,
-			claim,
-			&input,
-			row.try_get("authority")?,
-		),
+		execute(store, &bank, &provider, id, claim, &input, authority),
 	)
 	.await;
 	let (state, error, consumed) = settled(&outcome, attempts + 1 >= limit);
 	let detail = outcome.as_ref().err().map(error_detail);
+	let detail_ref = &detail;
+	let input_ref = &input;
 	// Only this write restores an attempt the outcome did not use, and a crash leaves
-	// the attempt counted. Waiting out a database outage here keeps the claim's
-	// attempt from being spent on it (#728).
-	settle_while_claimed(|| async {
-		let mut tx = store.pool.begin(&MAINTENANCE).await?;
-		let written = native::query(
-			&Query::update()
-				.table(Alias::new("memory_engine_jobs"))
-				.value(Alias::new("state"), state)
-				.value(Alias::new("last_error"), error)
-				.value(Alias::new("last_error_detail"), detail.clone())
-				.value(
-					Alias::new("attempts"),
-					(attempts + usize::from(consumed)) as i32,
-				)
-				.value(
-					Alias::new("next_attempt"),
-					Utc::now() + Duration::seconds(30),
-				)
-				.value(Alias::new("updated_at"), Utc::now())
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("claim").eq(Expr::value(claim)))
-				.and_where(Expr::col("state").eq("running"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?
-		.rows_affected();
-		if written == 1
-			&& state != "pending"
-			&& let Input::ClosingRun { run, .. } = &input
-		{
-			super::closing_prefixes::discard(&mut *tx, *run).await?;
+	// the attempt counted. Outages wait in bounded LeasedSettlement passes while
+	// 08007 stops immediately and lock contention respects the single deadline (#728, #2016).
+	settle_while_claimed_with_deadline(SETTLE_POLICY, |deadline| {
+		let detail = detail_ref.clone();
+		async move {
+			let mut tx = store.pool.begin(&MAINTENANCE).await?;
+			if lock_job_with_deadline(
+				tx.as_mut(),
+				Some(&deadline),
+				"engine_job_settlement",
+				id,
+				Some(claim),
+				None,
+			)
+			.await?
+			.is_none()
+			{
+				return tx.commit().await;
+			}
+			let written = native::query(
+				&Query::update()
+					.table(Alias::new("memory_engine_jobs"))
+					.value(Alias::new("state"), state)
+					.value(Alias::new("last_error"), error)
+					.value(Alias::new("last_error_detail"), detail)
+					.value(
+						Alias::new("attempts"),
+						(attempts + usize::from(consumed)) as i32,
+					)
+					.value(
+						Alias::new("next_attempt"),
+						Utc::now() + Duration::seconds(30),
+					)
+					.value(Alias::new("updated_at"), Utc::now())
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("claim").eq(Expr::value(claim)))
+					.and_where(Expr::col("state").eq("running"))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await?
+			.rows_affected();
+			if written == 1
+				&& state != "pending"
+				&& let Input::ClosingRun { run, .. } = input_ref
+			{
+				super::closing_prefixes::discard(&mut *tx, *run).await?;
+			}
+			tx.commit().await
 		}
-		tx.commit().await
 	})
 	.await?;
 	Ok(outcome.is_ok())
 }
 
-/// Run a settlement write again for as long as the database is temporarily
-/// unavailable, even past expiry. The claim and `running` state fence the write;
-/// a re-claim immediately after recovery can still win the race and spend an attempt.
-/// Repeating a committed write changes nothing. Other errors are returned.
-async fn settle_while_claimed<Write, Fut>(write: Write) -> Result<()>
+fn is_outage_error(error: &Error) -> bool {
+	crate::database::retry::is_transient(error)
+		&& !error.has_database_code("55P03")
+		&& !error.has_database_code("40P01")
+		&& !error.has_database_code("40001")
+		&& !matches!(error, Error::SweepBusy(_))
+}
+
+/// Run a single short bounded settlement pass through `LeasedSettlement`.
+/// Lost commit replies (`08007`) and unconfirmed rollbacks halt immediately.
+#[cfg_attr(not(test), allow(dead_code))]
+async fn settle_claim_once<T, Write, Fut>(
+	policy: SettlementPolicy,
+	write: Write,
+) -> std::result::Result<T, SettlementError>
+where
+	Write: FnMut(SettlementDeadline) -> Fut,
+	Fut: std::future::Future<Output = Result<T>>,
+{
+	leased_settlement::retry_settlement("engine_job_settlement", policy, write).await
+}
+
+/// Run a settlement write through `LeasedSettlement`.
+/// - Each pass enforces one absolute wall-clock deadline across retries and locks.
+/// - `08007` / unconfirmed rollback halts immediately without retrying.
+/// - Lock contention (`55P03` / `40P01` / `40001`) stops once `policy` expires.
+/// - Connection/pool outages keep waiting in fresh bounded passes under claim fencing (#728).
+async fn settle_while_claimed_with_deadline<Write, Fut>(
+	policy: SettlementPolicy,
+	mut write: Write,
+) -> Result<()>
+where
+	Write: FnMut(SettlementDeadline) -> Fut,
+	Fut: std::future::Future<Output = Result<()>>,
+{
+	let started = tokio::time::Instant::now();
+	let mut reported = started;
+	let mut ceiling = std::time::Duration::from_millis(50);
+	loop {
+		match settle_claim_once(policy, |deadline| write(deadline)).await {
+			Ok(()) => return Ok(()),
+			Err(SettlementError::AmbiguousCommit { error, .. })
+			| Err(SettlementError::NonRetryable { error, .. }) => return Err(error),
+			Err(SettlementError::RetryExhausted { error, .. }) if is_outage_error(&error) => {
+				let now = tokio::time::Instant::now();
+				if now.duration_since(reported) >= std::time::Duration::from_secs(60) {
+					reported = now;
+					tracing::warn!(
+						what = "engine_job_settlement",
+						waited_seconds = now.duration_since(started).as_secs(),
+						%error,
+						"still waiting for the database"
+					);
+				} else {
+					tracing::debug!(
+						what = "engine_job_settlement",
+						%error,
+						"waiting for the database"
+					);
+				}
+				let fraction = (Uuid::new_v4().as_u128() % 1_000_001) as f64 / 1_000_000.0;
+				tokio::time::sleep(ceiling.mul_f64(fraction)).await;
+				ceiling = ceiling
+					.saturating_mul(2)
+					.min(std::time::Duration::from_secs(2));
+			}
+			Err(SettlementError::RetryExhausted { error, .. }) => return Err(error),
+		}
+	}
+}
+
+/// Compatibility wrapper for closure callers without explicit lock deadlines.
+#[cfg_attr(not(test), allow(dead_code))]
+async fn settle_while_claimed<Write, Fut>(mut write: Write) -> Result<()>
 where
 	Write: FnMut() -> Fut,
 	Fut: std::future::Future<Output = Result<()>>,
 {
-	crate::database::retry::transient("engine_job_settlement", write).await
+	settle_while_claimed_with_deadline(SETTLE_POLICY, |_| write()).await
 }
 
 /// The most bytes of an error's text a job keeps in `last_error_detail`.
@@ -820,6 +1102,17 @@ struct Claimed<'a> {
 
 impl Claimed<'_> {
 	async fn read(&self) -> Result<Lease<'static>> {
+		leased_settlement::retry_settlement("engine_job_read", SETTLE_POLICY, |deadline| {
+			self.read_once(deadline)
+		})
+		.await
+		.map_err(SettlementError::into_error)
+	}
+
+	async fn read_once(&self, deadline: SettlementDeadline) -> Result<Lease<'static>> {
+		if deadline.remaining_lock_timeout().is_none() {
+			return Err(Error::SweepBusy("engine_job_read"));
+		}
 		let mut lease =
 			Lease::restore(self.store, self.authority.clone(), self.bank.thread).await?;
 		let checked = async {
@@ -827,7 +1120,14 @@ impl Claimed<'_> {
 			// concurrent memory writer (`threads` -> `memory_banks`) cannot
 			// deadlock with `units::load` (`memory_banks`) followed by
 			// `repository::list` (`threads`) (#1932).
-			repository::lock_thread(&mut lease, self.bank.thread, false).await?;
+			lock_thread_with_deadline(
+				&mut lease,
+				Some(&deadline),
+				"engine_job_read",
+				self.bank.thread,
+				false,
+			)
+			.await?;
 			self.require_claim(&mut lease, false).await?;
 			if let Some(id) = repository::bank_id(&mut lease, self.bank, false).await? {
 				let rows = native::query(
@@ -853,12 +1153,16 @@ impl Claimed<'_> {
 					.column(Alias::new("id"))
 					.from(Alias::new("memory_banks"))
 					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
-				let _ = crate::database::lock_order::queries::gateway_select_optional(
+				let guard = deadline
+					.begin_lock("engine_job_read", lease.tx().as_mut())
+					.await?;
+				let held = crate::database::lock_order::queries::gateway_select_optional(
 					lease.tx(),
 					bank_query,
 					crate::database::lock_order::GatewayLock::Bank(id),
 				)
-				.await?;
+				.await;
+				let _ = guard.settle(lease.tx().as_mut(), held).await?;
 				let mut extra_participants = std::collections::BTreeSet::new();
 				if let Some(participant) = self.bank.participant {
 					extra_participants.insert(participant);
@@ -885,13 +1189,32 @@ impl Claimed<'_> {
 
 	#[cfg(test)]
 	async fn write(&self) -> Result<Lease<'static>> {
+		leased_settlement::retry_settlement("engine_job_write", SETTLE_POLICY, |deadline| {
+			self.write_once(deadline)
+		})
+		.await
+		.map_err(SettlementError::into_error)
+	}
+
+	#[cfg(test)]
+	async fn write_once(&self, deadline: SettlementDeadline) -> Result<Lease<'static>> {
+		if deadline.remaining_lock_timeout().is_none() {
+			return Err(Error::SweepBusy("engine_job_write"));
+		}
 		let mut lease =
 			Lease::restore(self.store, self.authority.clone(), self.bank.thread).await?;
 		let checked = async {
 			// Canonical order (ADR 0231): threads (1560) -> memory_bank_settings (2650)
 			// -> memory_banks (2660) -> memory_learning_enrollments (2950)
 			// -> memory_engine_jobs (3070).
-			repository::lock_thread(&mut lease, self.bank.thread, true).await?;
+			lock_thread_with_deadline(
+				&mut lease,
+				Some(&deadline),
+				"engine_job_write",
+				self.bank.thread,
+				true,
+			)
+			.await?;
 			crate::semantic::native_memory::bank_provider(&mut lease, self.bank, self.provider)
 				.await?;
 			if let Some(bank_id) = repository::bank_id(&mut lease, self.bank, false).await? {
@@ -900,16 +1223,21 @@ impl Claimed<'_> {
 					.column(Alias::new("id"))
 					.from(Alias::new("memory_banks"))
 					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(bank_id)));
-				let _ = crate::database::lock_order::queries::gateway_select_optional(
+				let guard = deadline
+					.begin_lock("engine_job_write", lease.tx().as_mut())
+					.await?;
+				let held = crate::database::lock_order::queries::gateway_select_optional(
 					lease.tx(),
 					bank_query,
 					crate::database::lock_order::GatewayLock::Bank(bank_id),
 				)
-				.await?;
+				.await;
+				let _ = guard.settle(lease.tx().as_mut(), held).await?;
 			}
 			self.inherit(&mut lease).await?;
 			// Hold the exact claim through admission, so an expired worker cannot publish.
-			self.require_claim(&mut lease, true).await
+			self.require_claim_with_deadline(&mut lease, true, Some(&deadline))
+				.await
 		}
 		.await;
 		match checked {
@@ -924,10 +1252,28 @@ impl Claimed<'_> {
 	/// `memory_engine_jobs (3070)` ahead of `memory_units (2800)`. The caller
 	/// re-checks and locks the exact claim at completion in the same transaction.
 	async fn write_for_work(&self) -> Result<Lease<'static>> {
+		leased_settlement::retry_settlement("engine_job_write", SETTLE_POLICY, |deadline| {
+			self.write_for_work_once(deadline)
+		})
+		.await
+		.map_err(SettlementError::into_error)
+	}
+
+	async fn write_for_work_once(&self, deadline: SettlementDeadline) -> Result<Lease<'static>> {
+		if deadline.remaining_lock_timeout().is_none() {
+			return Err(Error::SweepBusy("engine_job_write"));
+		}
 		let mut lease =
 			Lease::restore(self.store, self.authority.clone(), self.bank.thread).await?;
 		let checked = async {
-			repository::lock_thread(&mut lease, self.bank.thread, true).await?;
+			lock_thread_with_deadline(
+				&mut lease,
+				Some(&deadline),
+				"engine_job_write",
+				self.bank.thread,
+				true,
+			)
+			.await?;
 			crate::semantic::native_memory::bank_provider(&mut lease, self.bank, self.provider)
 				.await?;
 			if let Some(bank_id) = repository::bank_id(&mut lease, self.bank, false).await? {
@@ -936,12 +1282,16 @@ impl Claimed<'_> {
 					.column(Alias::new("id"))
 					.from(Alias::new("memory_banks"))
 					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(bank_id)));
-				let _ = crate::database::lock_order::queries::gateway_select_optional(
+				let guard = deadline
+					.begin_lock("engine_job_write", lease.tx().as_mut())
+					.await?;
+				let held = crate::database::lock_order::queries::gateway_select_optional(
 					lease.tx(),
 					bank_query,
 					crate::database::lock_order::GatewayLock::Bank(bank_id),
 				)
-				.await?;
+				.await;
+				let _ = guard.settle(lease.tx().as_mut(), held).await?;
 			}
 			self.require_claim(&mut lease, false).await?;
 			if let Some(run) = self.run {
@@ -968,6 +1318,15 @@ impl Claimed<'_> {
 	}
 
 	async fn require_claim(&self, lease: &mut Lease<'_>, lock: bool) -> Result<()> {
+		self.require_claim_with_deadline(lease, lock, None).await
+	}
+
+	async fn require_claim_with_deadline(
+		&self,
+		lease: &mut Lease<'_>,
+		lock: bool,
+		deadline: Option<&SettlementDeadline>,
+	) -> Result<()> {
 		let mut select = Query::select();
 		select
 			.column(Alias::new("id"))
@@ -982,7 +1341,15 @@ impl Claimed<'_> {
 				Some(&LockKey::Uuid(self.id)),
 			)
 			.then_some(NonBlocking::Nowait);
-			lock_order::query_optional(
+			let guard = match deadline {
+				Some(deadline) => Some(
+					deadline
+						.begin_lock("engine_job_require_claim", lease.tx().as_mut())
+						.await?,
+				),
+				None => None,
+			};
+			let held = lock_order::query_optional(
 				lease.tx().as_mut(),
 				LockResource::MemoryEngineJobs,
 				vec![LockKey::Uuid(self.id)],
@@ -991,7 +1358,11 @@ impl Claimed<'_> {
 				select,
 				None,
 			)
-			.await?
+			.await;
+			match guard {
+				Some(guard) => guard.settle(lease.tx().as_mut(), held).await?,
+				None => held?,
+			}
 		} else {
 			native::query(&select.to_string(PostgresQueryBuilder))
 				.fetch_optional(&mut **lease.tx())
@@ -1608,7 +1979,10 @@ async fn execute(
 				}
 			}
 		}
-		claimed.require_claim(scope.lease, true).await?;
+		let complete_deadline = SettlementDeadline::from_policy(SETTLE_POLICY);
+		claimed
+			.require_claim_with_deadline(scope.lease, true, Some(&complete_deadline))
+			.await?;
 		let completed = native::query(
 			&Query::update()
 				.table(Alias::new("memory_engine_jobs"))

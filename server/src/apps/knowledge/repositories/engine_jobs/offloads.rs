@@ -222,57 +222,84 @@ impl BackgroundExtraction for OffloadQueue {
 			if !run.is_local(store.deployment.as_str()) {
 				return Err(Error::Forbidden);
 			}
-			let mut lease =
-				match crate::authorization::execution::access_for_run(store, &run.metadata(), true)
-					.await?
-				{
-					Some(access) => Lease::Scoped(Box::new(access)),
-					None => {
-						Lease::within(store, &store.thread_tenancy(run.thread_id).await?).await?
-					}
-				};
-			let result = async {
-				repository::lock_thread(&mut lease, run.thread_id, true).await?;
-				let binding = super::super::bindings::for_run(store, &mut lease, &run)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				if binding.provider.id
-					!= aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-					|| binding.provider.version
-						!= aidash_domain::registry::bindings::memory_defaults::VERSION
-				{
-					return Err(Error::Forbidden);
-				}
-				let policy = crate::semantic::native_memory::policy(
-					&mut lease,
-					&binding.bank.tenant,
-					&binding.provider,
-				)
-				.await?;
-				let bank = repository::bank_id(&mut lease, &binding.bank, false)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				let covered = completed(&mut lease, bank, &binding.provider, range.run).await?;
-				for eligible in eligible(&mut lease, &run, range.from, range.through).await? {
-					for uncovered in covered.uncovered(eligible) {
-						enqueue_range(
-							&mut lease,
-							&binding.bank,
-							&binding.provider,
-							&policy,
-							JournalRange {
-								run: range.run,
-								from: *uncovered.start(),
-								through: *uncovered.end(),
-							},
+			leased_settlement::retry_settlement(
+				"engine_job_offload_enqueue",
+				SETTLE_POLICY,
+				|deadline| {
+					let run = &run;
+					let range = &range;
+					async move {
+						let mut lease = match crate::authorization::execution::access_for_run(
+							store,
+							&run.metadata(),
+							true,
 						)
-						.await?;
+						.await?
+						{
+							Some(access) => Lease::Scoped(Box::new(access)),
+							None => {
+								Lease::within(store, &store.thread_tenancy(run.thread_id).await?)
+									.await?
+							}
+						};
+						let result = async {
+							lock_thread_with_deadline(
+								&mut lease,
+								Some(&deadline),
+								"engine_job_offload_enqueue",
+								run.thread_id,
+								true,
+							)
+							.await?;
+							let binding = super::super::bindings::for_run(store, &mut lease, run)
+								.await?
+								.ok_or(Error::Forbidden)?;
+							if binding.provider.id
+								!= aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+								|| binding.provider.version
+									!= aidash_domain::registry::bindings::memory_defaults::VERSION
+							{
+								return Err(Error::Forbidden);
+							}
+							let policy = crate::semantic::native_memory::policy(
+								&mut lease,
+								&binding.bank.tenant,
+								&binding.provider,
+							)
+							.await?;
+							let bank = repository::bank_id(&mut lease, &binding.bank, false)
+								.await?
+								.ok_or(Error::Forbidden)?;
+							let covered =
+								completed(&mut lease, bank, &binding.provider, range.run).await?;
+							for eligible in
+								eligible(&mut lease, run, range.from, range.through).await?
+							{
+								for uncovered in covered.uncovered(eligible) {
+									enqueue_range(
+										&mut lease,
+										&binding.bank,
+										&binding.provider,
+										&policy,
+										JournalRange {
+											run: range.run,
+											from: *uncovered.start(),
+											through: *uncovered.end(),
+										},
+										&deadline,
+									)
+									.await?;
+								}
+							}
+							Ok(())
+						}
+						.await;
+						lease.finish(result).await
 					}
-				}
-				Ok(())
-			}
-			.await;
-			lease.finish(result).await
+				},
+			)
+			.await
+			.map_err(SettlementError::into_error)
 		}
 		.await;
 		result.map_err(Into::into)
@@ -285,6 +312,7 @@ async fn enqueue_range(
 	provider: &EntityRef,
 	policy: &Policy,
 	range: JournalRange,
+	deadline: &SettlementDeadline,
 ) -> Result<()> {
 	let text =
 		super::super::learning::offloaded_range(lease, bank, &range.evidence()?, &policy.bounds)
@@ -298,7 +326,7 @@ async fn enqueue_range(
 		} else {
 			format!("offloaded:{}:{}:{part}", range.from, range.through)
 		};
-		super::enqueue(
+		super::enqueue_with_deadline(
 			lease,
 			bank,
 			provider,
@@ -313,6 +341,7 @@ async fn enqueue_range(
 			},
 			"pending",
 			None,
+			Some(deadline),
 		)
 		.await?;
 	}

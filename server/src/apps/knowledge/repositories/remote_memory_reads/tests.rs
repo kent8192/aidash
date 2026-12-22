@@ -538,6 +538,7 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 	let repository = crate::apps::knowledge::repositories::remote_journal::Repository {
 		store: &store,
 		scope: scope.clone(),
+		deadline: None,
 	};
 	let prepared = journal::prepare(&repository, &operation, &binding)
 		.await
@@ -708,4 +709,201 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 		native_reads, 0,
 		"Entry-only control cannot pass through Unit invalidation"
 	);
+}
+
+fn db_error(
+	code: &str,
+	kind: reinhardt::core::exception::DatabaseErrorKind,
+	message: &str,
+) -> Error {
+	use reinhardt::core::exception::DatabaseError;
+	Error::Framework(DatabaseError::new(kind, message).with_code(code).into())
+}
+
+fn fast_policy() -> SettlementPolicy {
+	use std::time::Duration;
+	SettlementPolicy {
+		retry: crate::database::retry::Bounded {
+			max_attempts: 4,
+			first: Duration::from_millis(5),
+			cap: Duration::from_millis(15),
+			budget: Duration::from_millis(120),
+		},
+		lock_reserve: Duration::from_millis(10),
+		max_lock_timeout: Duration::from_millis(50),
+	}
+}
+
+#[tokio::test]
+async fn erase_failure_classification_preserves_business_attempts_on_contention_and_08007() {
+	use reinhardt::core::exception::DatabaseErrorKind;
+	use std::sync::atomic::{AtomicU32, Ordering};
+	use std::time::Duration;
+
+	let run_id = Uuid::now_v7();
+	assert_ne!(
+		erase_fence("acme", run_id, 0),
+		erase_fence("acme", run_id, 1)
+	);
+	assert_ne!(
+		erase_fence("acme", run_id, 0),
+		erase_fence("other", run_id, 0)
+	);
+	assert!(
+		SettlementDeadline::from_budget(Duration::ZERO)
+			.remaining_lock_timeout()
+			.is_none()
+	);
+
+	// Transient 55P03 and 40P01 recover within the single deadline pass.
+	let attempts = AtomicU32::new(0);
+	leased_settlement::retry_settlement(
+		"remote_memory_erase_receiver",
+		fast_policy(),
+		|_deadline| {
+			let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+			async move {
+				match attempt {
+					0 => Err(db_error(
+						"55P03",
+						DatabaseErrorKind::Timeout,
+						"lock timeout",
+					)),
+					1 => Err(db_error(
+						"40P01",
+						DatabaseErrorKind::Transaction,
+						"deadlock detected",
+					)),
+					_ => Ok(()),
+				}
+			}
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+	// Sustained 55P03 defers cleanup without consuming business `attempts`.
+	let contention = leased_settlement::retry_settlement(
+		"remote_memory_erase_receiver",
+		fast_policy(),
+		|_deadline| async { Err::<(), _>(db_error("55P03", DatabaseErrorKind::Timeout, "busy")) },
+	)
+	.await
+	.unwrap_err();
+	assert_eq!(
+		classify_erase_failure(&contention),
+		EraseFailureAction::DeferWithoutConsumingAttempt {
+			outcome: CommitOutcome::ConfirmedRollback,
+			reason: RetentionReason::LeaseActiveWithoutRevocation,
+		}
+	);
+
+	// Lost commit reply (08007) halts after 1 attempt without consuming `attempts`.
+	let attempts = AtomicU32::new(0);
+	let ambiguous = leased_settlement::retry_settlement(
+		"remote_memory_erase_receiver",
+		fast_policy(),
+		|_deadline| {
+			attempts.fetch_add(1, Ordering::SeqCst);
+			async {
+				Err::<(), _>(db_error(
+					"08007",
+					DatabaseErrorKind::Connection,
+					"transaction resolution unknown",
+				))
+			}
+		},
+	)
+	.await
+	.unwrap_err();
+	assert_eq!(attempts.load(Ordering::SeqCst), 1);
+	assert_eq!(
+		classify_erase_failure(&ambiguous),
+		EraseFailureAction::DeferWithoutConsumingAttempt {
+			outcome: CommitOutcome::UnknownLostReply,
+			reason: RetentionReason::OutcomeUnknownAfterCrash,
+		}
+	);
+
+	// Re-authorization or invalid-payload errors still consume an attempt.
+	let forbidden = leased_settlement::retry_settlement(
+		"remote_memory_erase_receiver",
+		fast_policy(),
+		|_deadline| async { Err::<(), _>(Error::Forbidden) },
+	)
+	.await
+	.unwrap_err();
+	assert_eq!(
+		classify_erase_failure(&forbidden),
+		EraseFailureAction::ConsumeAttempt
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn record_with_deadline_refuses_expired_deadline_before_locking(
+	#[future] database: DatabaseFixture,
+	bounds: aidash_domain::memory::Bounds,
+) {
+	use std::time::Duration;
+
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let bank = Bank {
+		home: store
+			.deployment
+			.node(aidash_domain::nodes::NodeName::derived("acme"))
+			.to_string(),
+		tenant: "acme".into(),
+		thread,
+		participant: None,
+	};
+	let provider = aidash_domain::semantic::remote::Provider {
+		node_id: bank.home.clone(),
+		entry: builtin_memory(),
+		digest: "fixture".into(),
+		configuration_digest: "fixture".into(),
+	};
+	let binding = NativeBinding {
+		selection: NativeRequest {
+			participant: Uuid::new_v4(),
+			expected_revision: 1,
+			provider: builtin_memory(),
+		},
+		generation: None,
+		participant: aidash_domain::memory::Binding {
+			bank: bank.clone(),
+			participant_revision: 1,
+			agent: reference("a"),
+			provider: builtin_memory(),
+		},
+		agent: provider.clone(),
+		banks: vec![NativeBank {
+			bank,
+			provider,
+			roles: vec![],
+			max_context_tokens: 128,
+			cache_max_age_seconds: 60,
+			cache_max_attempts: 2,
+		}],
+	};
+	let context = NativeContext { banks: vec![] };
+	let expired = SettlementDeadline::from_budget(Duration::ZERO);
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let err = record_with_deadline(
+		&mut tx,
+		Uuid::new_v4(),
+		&binding,
+		&context,
+		4,
+		Some(&expired),
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		matches!(err, Error::SweepBusy("remote_memory_reads_record")),
+		"{err:?}"
+	);
+	tx.rollback().await.unwrap();
 }

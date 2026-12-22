@@ -2608,7 +2608,11 @@ pub(crate) fn semantic_journal_repository(
 	store: &Store,
 	scope: aidash_application::tenancy::TenancyScope,
 ) -> crate::apps::knowledge::repositories::remote_journal::Repository<'_> {
-	crate::apps::knowledge::repositories::remote_journal::Repository { store, scope }
+	crate::apps::knowledge::repositories::remote_journal::Repository {
+		store,
+		scope,
+		deadline: None,
+	}
 }
 pub(crate) fn semantic_journal_scope<'a>(
 	store: &'a Store,
@@ -2619,6 +2623,7 @@ pub(crate) fn semantic_journal_scope<'a>(
 		transaction: crate::apps::knowledge::repositories::remote_journal::Transaction::Borrowed(
 			tx,
 		),
+		deadline: None,
 	}
 }
 

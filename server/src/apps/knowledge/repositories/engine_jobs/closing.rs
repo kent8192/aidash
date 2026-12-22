@@ -58,7 +58,11 @@ pub(crate) fn terminal(run: &Run) -> bool {
 	matches!(run.state, RunState::Completed(_) | RunState::Failed(_))
 }
 
-async fn events(lease: &mut Lease<'_>, run: Uuid) -> Result<Vec<HistoryEntry>> {
+async fn events(
+	lease: &mut Lease<'_>,
+	run: Uuid,
+	deadline: Option<&SettlementDeadline>,
+) -> Result<Vec<HistoryEntry>> {
 	let mut query = Query::select();
 	query
 		.columns(["seq", "event"].map(Alias::new))
@@ -68,7 +72,15 @@ async fn events(lease: &mut Lease<'_>, run: Uuid) -> Result<Vec<HistoryEntry>> {
 		.and_where(Expr::col("run_id").eq(Expr::value(run)))
 		.order_by(Alias::new("seq"), Order::Asc)
 		.limit(MAX_EVENTS + 1);
-	let rows = lock_order::query_all(
+	let guard = match deadline {
+		Some(deadline) => Some(
+			deadline
+				.begin_lock("engine_job_closing_events", lease.tx().as_mut())
+				.await?,
+		),
+		None => None,
+	};
+	let held = lock_order::query_all(
 		lease.tx().as_mut(),
 		LockResource::RunContextEvents,
 		vec![LockKey::All],
@@ -78,7 +90,11 @@ async fn events(lease: &mut Lease<'_>, run: Uuid) -> Result<Vec<HistoryEntry>> {
 		None,
 		None,
 	)
-	.await?;
+	.await;
+	let rows = match guard {
+		Some(guard) => guard.settle(lease.tx().as_mut(), held).await?,
+		None => held?,
+	};
 	if rows.len() as u64 > MAX_EVENTS {
 		return Err(Error::Invalid(
 			"closing Journal exceeds its event bound".into(),
@@ -100,11 +116,21 @@ pub(super) async fn eligible(
 	provider: &EntityRef,
 	run: &Run,
 ) -> Result<Vec<Citation>> {
+	eligible_with_deadline(lease, bank, provider, run, None).await
+}
+
+async fn eligible_with_deadline(
+	lease: &mut Lease<'_>,
+	bank: &Bank,
+	provider: &EntityRef,
+	run: &Run,
+	deadline: Option<&SettlementDeadline>,
+) -> Result<Vec<Citation>> {
 	let bank_id = repository::bank_id(lease, bank, false)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	let coverage = offloads::completed(lease, bank_id, provider, run.id).await?;
-	let entries = events(lease, run.id).await?;
+	let entries = events(lease, run.id, deadline).await?;
 	let sources = external_memory::RunSources::load(lease, run).await?;
 	let entries = retain_eligible(entries, &sources);
 	Ok(closing::eligible_ranges(&entries, &coverage)
@@ -170,7 +196,7 @@ pub(super) async fn learn(
 		)
 		.await?;
 	}
-	let entries = events(scope.lease, run).await?;
+	let entries = events(scope.lease, run, None).await?;
 	let sources = external_memory::RunSources::load(scope.lease, &record).await?;
 	let excluded = excluded_calls(&entries, &sources);
 	let contains_external = sources.has_external_invocation
@@ -401,15 +427,30 @@ pub(super) async fn schedule_run(store: &Store, id: Uuid) -> Result<()> {
 		subject: row.try_get("requester")?,
 		credential_id: row.try_get("credential_id")?,
 	};
-	let mut access = Access::begin(store, &identity).await?;
-	access.worker();
-	access.use_node(node).await?;
-	let mut lease = Lease::Scoped(Box::new(access));
-	let result = prepare(store, &mut lease, id, pin).await;
-	lease.finish(result).await
+	leased_settlement::retry_settlement("engine_job_closing_schedule", SETTLE_POLICY, |deadline| {
+		let identity = &identity;
+		let pin = &pin;
+		let node = &node;
+		async move {
+			let mut access = Access::begin(store, identity).await?;
+			access.worker();
+			access.use_node(node.clone()).await?;
+			let mut lease = Lease::Scoped(Box::new(access));
+			let result = prepare(store, &mut lease, id, pin.clone(), &deadline).await;
+			lease.finish(result).await
+		}
+	})
+	.await
+	.map_err(SettlementError::into_error)
 }
 
-async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) -> Result<()> {
+async fn prepare(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	id: Uuid,
+	duty: DutyPin,
+	deadline: &SettlementDeadline,
+) -> Result<()> {
 	use aidash_domain::registry::bindings::memory_defaults;
 	use reinhardt::query::{BinOper, types::PgBinOper};
 	let run: Run = crate::database::query_as(
@@ -428,7 +469,14 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 	if !access.run_visible(&run).await? {
 		return Err(Error::Forbidden);
 	}
-	repository::lock_thread(lease, run.thread_id, true).await?;
+	lock_thread_with_deadline(
+		lease,
+		Some(deadline),
+		"engine_job_closing_schedule",
+		run.thread_id,
+		true,
+	)
+	.await?;
 	let Some(binding) = super::super::bindings::for_run(store, lease, &run).await? else {
 		return Ok(());
 	};
@@ -491,7 +539,14 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 	if !policy.learn_from_runs {
 		return Ok(());
 	}
-	let ranges = eligible(lease, &binding.bank, &binding.provider, &run).await?;
+	let ranges = eligible_with_deadline(
+		lease,
+		&binding.bank,
+		&binding.provider,
+		&run,
+		Some(deadline),
+	)
+	.await?;
 	let bank = Bank {
 		participant: None,
 		..binding.bank
@@ -501,7 +556,7 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 	let access = lease.access().ok_or(Error::Forbidden)?;
 	let node = access.thread_node(bank.thread).await?;
 	memory_learning::authorize_duty(store, access, &node, &duty).await?;
-	enqueue(
+	enqueue_with_deadline(
 		lease,
 		&bank,
 		&binding.provider,
@@ -515,6 +570,7 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 		},
 		"pending",
 		None,
+		Some(deadline),
 	)
 	.await
 }

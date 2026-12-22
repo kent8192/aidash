@@ -2024,8 +2024,35 @@ def check_lock_order(root, allowlist=None):
     return errors
 
 
+PURGE_EXCLUDED_PATHS = (
+    "server/src/apps/identity/services/node_purge.rs",
+    "server/src/apps/identity/services/tenant_purge.rs",
+)
+PURGE_EXCLUDED_PREFIXES = (
+    "server/src/apps/identity/services/node_purge/",
+    "server/src/apps/identity/services/tenant_purge/",
+)
+
+
+def check_purge_settlement_exclusion(root):
+    """ADR 0233 §4: node_purge and tenant_purge must stay outside LeasedSettlement."""
+    errors = []
+    for path, file in rust_files_under(root, "server/src/apps/identity/services"):
+        if path not in PURGE_EXCLUDED_PATHS and not path.startswith(PURGE_EXCLUDED_PREFIXES):
+            continue
+        clean = strip_rust_comments(file.read_text())
+        for match in re.finditer(r"\bleased_settlement\b", clean):
+            line = clean.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{path}:{line}: purge services are intentionally excluded from "
+                "leased_settlement to preserve in-transaction Restore exclusion (ADR 0233 §4)"
+            )
+    return errors
+
+
 CHECKS = {
     "lock-order": check_lock_order,
+    "purge-settlement-exclusion": check_purge_settlement_exclusion,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,

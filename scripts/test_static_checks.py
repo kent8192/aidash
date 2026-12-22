@@ -1605,6 +1605,36 @@ class LockOrderTests(unittest.TestCase):
         self.assertFalse(static_checks.check_lock_order(self.root, allowlist={}))
 
 
+class PurgeSettlementExclusionTests(unittest.TestCase):
+    def test_comments_are_allowed_and_references_are_rejected(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/identity/services/node_purge.rs",
+            "// Intentionally excluded from leased_settlement (ADR 0233 §4).\npub fn run() {}\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/tenant_purge.rs",
+            "//! Do not migrate onto leased_settlement.\npub fn run() {}\n",
+        )
+        tree.commit()
+        self.assertEqual(static_checks.check_purge_settlement_exclusion(tree.root), [])
+
+        tree.write(
+            "server/src/apps/identity/services/node_purge/rows.rs",
+            "use crate::database::leased_settlement::DEFAULT_POLICY;\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/tenant_purge.rs",
+            "let _ = leased_settlement::DEFAULT_POLICY;\n",
+        )
+        tree.commit()
+        errors = static_checks.check_purge_settlement_exclusion(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("node_purge/rows.rs:1:" in err for err in errors), errors)
+        self.assertTrue(any("tenant_purge.rs:1:" in err for err in errors), errors)
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

@@ -492,3 +492,278 @@ async fn bump_bank_locked_rejects_foreign_or_rolled_back_proofs(
 		Err(Error::LockOrderViolation)
 	));
 }
+
+fn db_error(
+	code: &str,
+	kind: reinhardt::core::exception::DatabaseErrorKind,
+	message: &str,
+) -> Error {
+	use reinhardt::core::exception::DatabaseError;
+	Error::Framework(DatabaseError::new(kind, message).with_code(code).into())
+}
+
+fn fast_policy() -> crate::database::leased_settlement::SettlementPolicy {
+	use std::time::Duration;
+	crate::database::leased_settlement::SettlementPolicy {
+		retry: crate::database::retry::Bounded {
+			max_attempts: 4,
+			first: Duration::from_millis(5),
+			cap: Duration::from_millis(15),
+			budget: Duration::from_millis(120),
+		},
+		lock_reserve: Duration::from_millis(10),
+		max_lock_timeout: Duration::from_millis(50),
+	}
+}
+
+#[tokio::test]
+async fn settle_claim_once_retries_55p03_and_40p01_and_stops_on_08007() {
+	use super::settle_claim_once;
+	use crate::database::leased_settlement::{CommitOutcome, SettlementError};
+	use reinhardt::core::exception::DatabaseErrorKind;
+	use std::sync::atomic::{AtomicU32, Ordering};
+
+	// Transient 55P03 and 40P01 recover within one bounded settlement pass.
+	let attempts = AtomicU32::new(0);
+	settle_claim_once(fast_policy(), |_deadline| {
+		let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+		async move {
+			match attempt {
+				0 => Err(db_error(
+					"55P03",
+					DatabaseErrorKind::Timeout,
+					"lock timeout",
+				)),
+				1 => Err(db_error(
+					"40P01",
+					DatabaseErrorKind::Transaction,
+					"deadlock detected",
+				)),
+				_ => Ok(()),
+			}
+		}
+	})
+	.await
+	.unwrap();
+	assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+	// Persistent 55P03 stops at the single wall-clock deadline.
+	let attempts = AtomicU32::new(0);
+	let err = settle_claim_once(fast_policy(), |_deadline| {
+		attempts.fetch_add(1, Ordering::SeqCst);
+		async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) }
+	})
+	.await
+	.unwrap_err();
+	match err {
+		SettlementError::RetryExhausted {
+			error,
+			outcome,
+			attempts: count,
+		} => {
+			assert!(error.has_database_code("55P03"));
+			assert_eq!(outcome, CommitOutcome::ConfirmedRollback);
+			assert!(count >= 2);
+		}
+		other => panic!("expected RetryExhausted on sustained 55P03, got {other:?}"),
+	}
+
+	// Lost commit reply (08007) halts immediately without retrying.
+	let attempts = AtomicU32::new(0);
+	let err = settle_claim_once(fast_policy(), |_deadline| {
+		attempts.fetch_add(1, Ordering::SeqCst);
+		async {
+			Err(db_error(
+				"08007",
+				DatabaseErrorKind::Connection,
+				"transaction resolution unknown",
+			))
+		}
+	})
+	.await
+	.unwrap_err();
+	match err {
+		SettlementError::AmbiguousCommit {
+			error,
+			outcome,
+			attempts: count,
+		} => {
+			assert!(error.has_database_code("08007"));
+			assert_eq!(outcome, CommitOutcome::UnknownLostReply);
+			assert_eq!(count, 1);
+		}
+		other => panic!("expected AmbiguousCommit on 08007, got {other:?}"),
+	}
+	assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn settle_while_claimed_bounds_lock_contention_and_halts_on_08007() {
+	use super::settle_while_claimed_with_deadline;
+	use reinhardt::core::exception::DatabaseErrorKind;
+	use std::sync::atomic::{AtomicU32, Ordering};
+
+	// Lock contention does not spin indefinitely past the short budget.
+	let attempts = AtomicU32::new(0);
+	let err = settle_while_claimed_with_deadline(fast_policy(), |_deadline| {
+		attempts.fetch_add(1, Ordering::SeqCst);
+		async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) }
+	})
+	.await
+	.unwrap_err();
+	assert!(err.has_database_code("55P03"), "{err:?}");
+	assert!(attempts.load(Ordering::SeqCst) >= 2);
+
+	// 08007 stops on the very first attempt so the claim ledger is reconciled.
+	let attempts = AtomicU32::new(0);
+	let err = settle_while_claimed_with_deadline(fast_policy(), |_deadline| {
+		attempts.fetch_add(1, Ordering::SeqCst);
+		async {
+			Err(db_error(
+				"08007",
+				DatabaseErrorKind::Connection,
+				"transaction resolution unknown",
+			))
+		}
+	})
+	.await
+	.unwrap_err();
+	assert!(err.has_database_code("08007"), "{err:?}");
+	assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn reconcile_job_release_enforces_fencing_and_retains_dispatched_claims() {
+	use super::{attempt_fence, reconcile_job_release};
+	use crate::database::leased_settlement::{
+		AttemptState, ReconciliationOutcome, ReleaseApplyOutcome, RetentionReason,
+		RevocationDecision, SettlementDeadline,
+	};
+	use reinhardt::core::exception::DatabaseErrorKind;
+	use std::sync::atomic::{AtomicU32, Ordering};
+	use std::time::Duration;
+	use uuid::Uuid;
+
+	let job_id = Uuid::now_v7();
+	let claim_a = Uuid::now_v7();
+	let claim_b = Uuid::now_v7();
+	let fence = attempt_fence("acme", job_id, claim_a, 1);
+	let rev_key = format!("engine-job:{job_id}:claim:{claim_a}:revoke");
+
+	assert_ne!(fence, attempt_fence("acme", job_id, claim_b, 1));
+	assert_ne!(fence, attempt_fence("acme", job_id, claim_a, 2));
+	assert_ne!(fence, attempt_fence("other", job_id, claim_a, 1));
+
+	// Expired deadline refuses to mint any positive lock timeout.
+	assert!(
+		SettlementDeadline::from_budget(Duration::ZERO)
+			.remaining_lock_timeout()
+			.is_none()
+	);
+
+	// Never-dispatched claim releases only with a matching PreDispatchProof.
+	let released = reconcile_job_release(
+		fence.clone(),
+		rev_key.clone(),
+		AttemptState::ReservedNeverDispatched,
+		fast_policy(),
+		|_deadline| async { Ok(RevocationDecision::RevokedNeverDispatched) },
+		|proof, _deadline| {
+			let fence = fence.clone();
+			async move {
+				assert!(proof.matches(&fence));
+				Ok(ReleaseApplyOutcome::Released)
+			}
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		released,
+		ReconciliationOutcome::Released {
+			fence: fence.clone()
+		}
+	);
+
+	// Sustained 55P03 on revocation defers without calling apply_release.
+	let release_calls = AtomicU32::new(0);
+	let deferred = reconcile_job_release(
+		fence.clone(),
+		rev_key.clone(),
+		AttemptState::ReservedNeverDispatched,
+		fast_policy(),
+		|_deadline| async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) },
+		|_proof, _deadline| {
+			release_calls.fetch_add(1, Ordering::SeqCst);
+			async { Ok(ReleaseApplyOutcome::Released) }
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(release_calls.load(Ordering::SeqCst), 0);
+	assert_eq!(
+		deferred,
+		ReconciliationOutcome::DeferredForNextSweep {
+			fence: fence.clone(),
+			revocation_key: rev_key.clone(),
+		}
+	);
+
+	// Dispatched, authorized, and receipt-pending claims are never released.
+	for state in [
+		AttemptState::DispatchAuthorized,
+		AttemptState::DispatchedOutcomeUnknown,
+		AttemptState::ResponseObtainedReceiptPending,
+	] {
+		let revoke_calls = AtomicU32::new(0);
+		let release_calls = AtomicU32::new(0);
+		let outcome = reconcile_job_release(
+			fence.clone(),
+			rev_key.clone(),
+			state,
+			fast_policy(),
+			|_deadline| {
+				revoke_calls.fetch_add(1, Ordering::SeqCst);
+				async { Ok(RevocationDecision::RevokedNeverDispatched) }
+			},
+			|_proof, _deadline| {
+				release_calls.fetch_add(1, Ordering::SeqCst);
+				async { Ok(ReleaseApplyOutcome::Released) }
+			},
+		)
+		.await
+		.unwrap();
+		assert_eq!(revoke_calls.load(Ordering::SeqCst), 0);
+		assert_eq!(release_calls.load(Ordering::SeqCst), 0);
+		assert_eq!(
+			outcome,
+			ReconciliationOutcome::EscalatedIntervention {
+				fence: fence.clone(),
+				reason: RetentionReason::OutcomeUnknownAfterCrash,
+			}
+		);
+	}
+
+	// Fence mismatch on apply_release retains the newer claim untouched.
+	let mismatched = reconcile_job_release(
+		fence.clone(),
+		rev_key,
+		AttemptState::ReservedNeverDispatched,
+		fast_policy(),
+		|_deadline| async { Ok(RevocationDecision::RevokedNeverDispatched) },
+		|_proof, _deadline| async {
+			Ok(ReleaseApplyOutcome::Retained(
+				RetentionReason::FenceMismatch,
+			))
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		mismatched,
+		ReconciliationOutcome::Retained {
+			fence,
+			reason: RetentionReason::FenceMismatch,
+		}
+	);
+}

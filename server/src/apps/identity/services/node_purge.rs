@@ -4,6 +4,17 @@
 //! Files drain in batches of 100. The final rows step is deliberately atomic
 //! and unbounded: it locks a transaction-local CTID snapshot before deleting
 //! anchors. Subject/Node admission closure must drain writers before this runs.
+//!
+//! # Intentional Exclusion from `LeasedSettlement` (ADR 0233 §4)
+//!
+//! Do NOT mechanically migrate Node Purge onto `database::leased_settlement`
+//! or move erasure outside its database transaction. Each step intentionally
+//! holds the `node_deletions` row lock (`progress::hold`) for the full
+//! irreversible erasure transaction so a concurrent Restore cannot land
+//! between the check and deletion and cause data loss. Changing this boundary
+//! requires a dedicated, independently verified durable Restore-exclusion
+//! protocol. Enforced statically by `scripts/static_checks.py`
+//! (`purge-settlement-exclusion`).
 use crate::apps::identity::models::{AuthorizationBundle, NodeDeletion, database_time};
 use crate::apps::identity::repositories::{node_purge as progress, nodes};
 use crate::database::{classification, native, purge};
@@ -155,6 +166,11 @@ pub async fn purge_node(store: &Store, deletion: NodeDeletion) -> Result<()> {
 
 /// Executes one production step; exposed for maintenance/manual recovery and
 /// deterministic crash/inter-step integration tests. It never bypasses fencing.
+///
+/// Intentionally excluded from `LeasedSettlement` per ADR 0233 §4: keeps the
+/// `node_deletions` row lock (`progress::hold`) inside the erasure transaction
+/// to exclude concurrent Restore until a dedicated durable Restore-exclusion
+/// protocol is designed and verified.
 pub async fn run_step(store: &Store, deletion: &NodeDeletion, step: PurgeStep) -> Result<()> {
 	loop {
 		let mut tx = store

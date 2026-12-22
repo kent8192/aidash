@@ -2,6 +2,9 @@
 pub(crate) mod transfer;
 
 use crate::apps::execution::capabilities::services::core::{Runtime, contracts::FileEntry};
+use crate::database::leased_settlement::{
+	self, CommitOutcome, SettlementDeadline, SettlementError, SettlementPolicy,
+};
 use crate::{Error, Result, authorization::access::Access};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use reinhardt::query::{Alias, Expr, IntoValue as _, OnConflict, PostgresQueryBuilder, Query};
@@ -21,10 +24,24 @@ pub(crate) async fn lock_blob(
 	tenant: &str,
 	digest: &str,
 ) -> Result<Option<i64>> {
+	lock_blob_with_deadline(tx, tenant, digest, None, "capability_object_blob").await
+}
+
+async fn lock_blob_with_deadline(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	digest: &str,
+	deadline: Option<&SettlementDeadline>,
+	stage: &'static str,
+) -> Result<Option<i64>> {
 	use crate::database::lock_order::{self, LockKey, LockResource};
 	use reinhardt::query::IntoIden;
 	let lock = format!("core-blob:{tenant}:{digest}");
-	lock_order::advisory_xact(
+	let guard = match deadline {
+		Some(deadline) => Some(deadline.begin_lock(stage, tx.as_mut()).await?),
+		None => None,
+	};
+	let held = lock_order::advisory_xact(
 		tx.as_mut(),
 		LockResource::AdvisoryBlob,
 		LockKey::Text(lock.clone()),
@@ -33,7 +50,15 @@ pub(crate) async fn lock_blob(
 			vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
 		)],
 	)
-	.await?;
+	.await;
+	match guard {
+		Some(guard) => {
+			guard.settle(tx.as_mut(), held).await?;
+		}
+		None => {
+			held?;
+		}
+	}
 	let size = crate::database::native::query_scalar(
 		&Query::select()
 			.column("size")
@@ -260,29 +285,65 @@ impl PendingObject {
 			.map_err(|_| Error::Invalid("invalid object digest".into()))?;
 		// Establish the hold under the same lock as GC. An earlier delete
 		// must have finished before the conditional put starts.
-		let mut tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-		let existing = lock_blob(&mut tx, &tenant, &hash).await?;
-		let changed = crate::database::native::query(
-			&Query::update()
-				.table("core_blob_uploads")
-				.value("digest", hash.clone())
-				.and_where(Expr::col("id").eq(Expr::value(self.id)))
-				.and_where(Expr::col("tenant").eq(tenant.as_str()))
-				.and_where(Expr::col("digest").is_null())
-				.to_string(PostgresQueryBuilder),
+		let pool = &self.pool;
+		let runtime = &self.runtime;
+		let id = self.id;
+		let grandfather_existing = self.grandfather_existing;
+		let conversion_credit = self.conversion_credit;
+		let existing = leased_settlement::retry_settlement(
+			"capability_object_hold",
+			transfer::SETTLE_POLICY,
+			|deadline| {
+				let tenant = &tenant;
+				let hash = &hash;
+				async move {
+					if deadline.remaining_lock_timeout().is_none() {
+						return Err(Error::SweepBusy("capability_object_hold"));
+					}
+					let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
+					let existing = lock_blob_with_deadline(
+						&mut tx,
+						tenant,
+						hash,
+						Some(&deadline),
+						"capability_object_hold",
+					)
+					.await?;
+					let changed = crate::database::native::query(
+						&Query::update()
+							.table("core_blob_uploads")
+							.value("digest", hash.clone())
+							.and_where(Expr::col("id").eq(Expr::value(id)))
+							.and_where(Expr::col("tenant").eq(tenant.as_str()))
+							.and_where(Expr::col("digest").is_null())
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut *tx)
+					.await?
+					.rows_affected();
+					if changed != 1 {
+						return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
+					}
+					if !grandfather_existing {
+						runtime
+							.check_upload_quota_with_deadline(
+								&mut tx,
+								tenant,
+								0,
+								true,
+								conversion_credit,
+								Some(&deadline),
+								"capability_object_hold",
+							)
+							.await?;
+					}
+					tx.commit().await?;
+					Ok(existing)
+				}
+			},
 		)
-		.execute(&mut *tx)
-		.await?
-		.rows_affected();
-		if changed != 1 {
-			return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
-		}
-		if !self.grandfather_existing {
-			self.runtime
-				.check_upload_quota(&mut tx, &tenant, 0, true, self.conversion_credit)
-				.await?;
-		}
-		tx.commit().await?;
+		.await
+		.map_err(SettlementError::into_error)?;
 		let mut file = self.file.take().expect("pending upload file");
 		file.rewind().await?;
 		let started = std::time::Instant::now();
@@ -292,41 +353,72 @@ impl PendingObject {
 
 		let transport = started.elapsed();
 		let publication = std::time::Instant::now();
-		let mut tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-		let prior = lock_blob(&mut tx, &tenant, &hash).await?;
-		let locked = std::time::Instant::now();
-		// The original caller owns core-object until publication. A lost
-		// caller connection may already have allowed recovery to run.
-		let held: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
-				.column("id")
-				.from("core_blob_uploads")
-				.and_where(Expr::col("id").eq(Expr::value(self.id)))
-				.and_where(Expr::col("tenant").eq(tenant.as_str()))
-				.and_where(Expr::col("digest").eq(hash.as_str()))
-				.to_string(PostgresQueryBuilder),
+		let size = self.size;
+		let locked = leased_settlement::retry_settlement(
+			"capability_object_publish",
+			transfer::SETTLE_POLICY,
+			|deadline| {
+				let tenant = &tenant;
+				let hash = &hash;
+				async move {
+					if deadline.remaining_lock_timeout().is_none() {
+						return Err(Error::SweepBusy("capability_object_publish"));
+					}
+					let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
+					let prior = lock_blob_with_deadline(
+						&mut tx,
+						tenant,
+						hash,
+						Some(&deadline),
+						"capability_object_publish",
+					)
+					.await?;
+					let locked = std::time::Instant::now();
+					// The original caller owns core-object until publication. A lost
+					// caller connection may already have allowed recovery to run.
+					let held: Option<Uuid> = crate::database::native::query_scalar(
+						&Query::select()
+							.column("id")
+							.from("core_blob_uploads")
+							.and_where(Expr::col("id").eq(Expr::value(id)))
+							.and_where(Expr::col("tenant").eq(tenant.as_str()))
+							.and_where(Expr::col("digest").eq(hash.as_str()))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut *tx)
+					.await?;
+					if held.is_none() {
+						return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
+					}
+					if prior.is_none() {
+						lock_tenant_quota_executor_with_deadline(
+							tx.as_mut(),
+							tenant,
+							Some(&deadline),
+							"capability_object_publish",
+						)
+						.await?;
+						runtime
+							.adjust_quota_tx(
+								&mut tx,
+								tenant,
+								size as i64,
+								"used_bytes",
+								grandfather_existing,
+								conversion_credit,
+							)
+							.await?;
+						insert_blob(&mut tx, tenant, hash, size as i64).await?;
+					} else if prior != Some(size as i64) {
+						return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+					}
+					tx.commit().await?;
+					Ok(locked)
+				}
+			},
 		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		if held.is_none() {
-			return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
-		}
-		if prior.is_none() {
-			self.runtime
-				.adjust_quota_tx(
-					&mut tx,
-					&tenant,
-					self.size as i64,
-					"used_bytes",
-					self.grandfather_existing,
-					self.conversion_credit,
-				)
-				.await?;
-			insert_blob(&mut tx, &tenant, &hash, self.size as i64).await?;
-		} else if prior != Some(self.size as i64) {
-			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-		}
-		tx.commit().await?;
+		.await
+		.map_err(SettlementError::into_error)?;
 		tracing::debug!(
 			id = %self.id, ?transport, publication = ?publication.elapsed(),
 			digest_held = ?locked.elapsed(), "object catalogue committed"
@@ -395,6 +487,15 @@ pub(crate) async fn lock_tenant_quota_executor(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
 ) -> Result<()> {
+	lock_tenant_quota_executor_with_deadline(tx, tenant, None, "capability_object_quota").await
+}
+
+async fn lock_tenant_quota_executor_with_deadline(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	deadline: Option<&SettlementDeadline>,
+	stage: &'static str,
+) -> Result<()> {
 	crate::database::native::query(
 		&Query::insert()
 			.into_table(Alias::new("core_quotas"))
@@ -415,7 +516,11 @@ pub(crate) async fn lock_tenant_quota_executor(
 		.column(Alias::new("tenant"))
 		.from(Alias::new("core_quotas"))
 		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)));
-	let _: String = crate::database::lock_order::scalar_one(
+	let guard = match deadline {
+		Some(deadline) => Some(deadline.begin_lock(stage, &mut *tx).await?),
+		None => None,
+	};
+	let held = crate::database::lock_order::scalar_one::<String>(
 		&mut *tx,
 		crate::database::lock_order::LockResource::CoreQuotas,
 		vec![crate::database::lock_order::LockKey::Text(
@@ -425,7 +530,11 @@ pub(crate) async fn lock_tenant_quota_executor(
 		None,
 		quota_query,
 	)
-	.await?;
+	.await;
+	let _ = match guard {
+		Some(guard) => guard.settle(&mut *tx, held).await?,
+		None => held?,
+	};
 	Ok(())
 }
 
@@ -435,6 +544,7 @@ pub fn digest(bytes: &[u8]) -> String {
 pub fn validate_path(path: &str) -> Result<()> {
 	aidash_domain::registry::rules::validate_path(path).map_err(Into::into)
 }
+#[derive(Clone, Copy)]
 enum Release<'a> {
 	Expired,
 	Abandoned(Option<&'a str>),
@@ -457,11 +567,12 @@ impl Runtime {
 							return;
 						};
 						runtime
-							.release_upload(
+							.release_upload_with_policy(
 								&pool,
 								&tenant,
 								id,
 								Release::Abandoned(digest.as_deref()),
+								transfer::SETTLE_POLICY,
 							)
 							.await
 					};
@@ -470,7 +581,24 @@ impl Runtime {
 						Ok(false) => {
 							tokio::time::sleep(std::time::Duration::from_millis(250)).await
 						}
-						Err(error) => {
+						Err(SettlementError::RetryExhausted { error, .. }) => {
+							tracing::debug!(
+								%id,
+								%error,
+								"upload reservation cleanup hit bounded contention; retrying"
+							);
+							tokio::time::sleep(std::time::Duration::from_millis(250)).await
+						}
+						Err(SettlementError::AmbiguousCommit { error, outcome, .. }) => {
+							tracing::warn!(
+								%id,
+								commit_outcome = ?outcome,
+								%error,
+								"upload reservation cleanup halted on ambiguous commit"
+							);
+							return;
+						}
+						Err(SettlementError::NonRetryable { error, .. }) => {
 							tracing::warn!(%id, %error, "upload reservation cleanup pending");
 							return;
 						}
@@ -488,36 +616,59 @@ impl Runtime {
 		size: i64,
 		grandfather_existing: bool,
 	) -> Result<()> {
-		let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
-		let lock = format!("core-upload-quota:{tenant}");
-		crate::database::lock_order::advisory_xact(
-			tx.as_mut(),
-			crate::database::lock_order::LockResource::AdvisoryUploadQuota,
-			crate::database::lock_order::LockKey::Text(lock.clone()),
-			vec![SimpleExpr::FunctionCall(
-				reinhardt::query::IntoIden::into_iden("hashtextextended"),
-				vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
-			)],
-		)
-		.await?;
-		// Bound temporary spool usage before its digest is known. Once hashed,
-		// check retained capacity with deduplication before remote upload.
-		if !grandfather_existing {
-			self.check_upload_quota(&mut tx, tenant, size, false, 0)
+		leased_settlement::retry_settlement(
+			"capability_object_reserve",
+			transfer::SETTLE_POLICY,
+			|deadline| async move {
+				if deadline.remaining_lock_timeout().is_none() {
+					return Err(Error::SweepBusy("capability_object_reserve"));
+				}
+				let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
+				let lock = format!("core-upload-quota:{tenant}");
+				let guard = deadline
+					.begin_lock("capability_object_reserve", tx.as_mut())
+					.await?;
+				let held = crate::database::lock_order::advisory_xact(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::AdvisoryUploadQuota,
+					crate::database::lock_order::LockKey::Text(lock.clone()),
+					vec![SimpleExpr::FunctionCall(
+						reinhardt::query::IntoIden::into_iden("hashtextextended"),
+						vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+					)],
+				)
+				.await;
+				guard.settle(tx.as_mut(), held).await?;
+				// Bound temporary spool usage before its digest is known. Once hashed,
+				// check retained capacity with deduplication before remote upload.
+				if !grandfather_existing {
+					self.check_upload_quota_with_deadline(
+						&mut tx,
+						tenant,
+						size,
+						false,
+						0,
+						Some(&deadline),
+						"capability_object_reserve",
+					)
+					.await?;
+				}
+				crate::database::native::query(
+					&Query::insert()
+						.into_table(Alias::new("core_blob_uploads"))
+						.columns(["id", "tenant", "size"].map(Alias::new))
+						.values(vec![id.into(), tenant.into(), size.into()])
+						.map_err(Error::Invalid)?
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut *tx)
 				.await?;
-		}
-		crate::database::native::query(
-			&Query::insert()
-				.into_table(Alias::new("core_blob_uploads"))
-				.columns(["id", "tenant", "size"].map(Alias::new))
-				.values(vec![id.into(), tenant.into(), size.into()])
-				.map_err(Error::Invalid)?
-				.to_string(PostgresQueryBuilder),
+				tx.commit().await?;
+				Ok(())
+			},
 		)
-		.execute(&mut *tx)
-		.await?;
-		tx.commit().await?;
-		Ok(())
+		.await
+		.map_err(SettlementError::into_error)
 	}
 
 	async fn check_upload_quota(
@@ -528,9 +679,35 @@ impl Runtime {
 		include_used: bool,
 		conversion_credit: i64,
 	) -> Result<()> {
+		self.check_upload_quota_with_deadline(
+			tx,
+			tenant,
+			additional,
+			include_used,
+			conversion_credit,
+			None,
+			"capability_object_quota",
+		)
+		.await
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	async fn check_upload_quota_with_deadline(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		tenant: &str,
+		additional: i64,
+		include_used: bool,
+		conversion_credit: i64,
+		deadline: Option<&SettlementDeadline>,
+		stage: &'static str,
+	) -> Result<()> {
 		// Serialize the capacity check with commits that charge retained bytes.
 		// The lock is released with this short reservation transaction, before
 		// any bytes are sent to the object store.
+		if deadline.is_some() {
+			lock_tenant_quota_executor_with_deadline(tx.as_mut(), tenant, deadline, stage).await?;
+		}
 		self.adjust_quota_tx(tx, tenant, 0, "used_bytes", false, 0)
 			.await?;
 		let (used, reserved): (i64, i64) = crate::database::native::query_as(
@@ -616,9 +793,42 @@ impl Runtime {
 		id: Uuid,
 		release: Release<'_>,
 	) -> Result<bool> {
+		self.release_upload_with_policy(pool, tenant, id, release, transfer::SETTLE_POLICY)
+			.await
+			.map_err(SettlementError::into_error)
+	}
+
+	async fn release_upload_with_policy(
+		&self,
+		pool: &crate::database::native::Pool,
+		tenant: &str,
+		id: Uuid,
+		release: Release<'_>,
+		policy: SettlementPolicy,
+	) -> std::result::Result<bool, SettlementError> {
+		leased_settlement::retry_settlement("capability_object_release", policy, |deadline| {
+			self.release_upload_once(pool, tenant, id, release, deadline)
+		})
+		.await
+	}
+
+	async fn release_upload_once(
+		&self,
+		pool: &crate::database::native::Pool,
+		tenant: &str,
+		id: Uuid,
+		release: Release<'_>,
+		deadline: SettlementDeadline,
+	) -> Result<bool> {
+		if deadline.remaining_lock_timeout().is_none() {
+			return Err(Error::SweepBusy("capability_object_release"));
+		}
 		let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
 		let lock = format!("core-object:{id}");
-		let acquired = crate::database::lock_order::try_advisory_xact(
+		let guard = deadline
+			.begin_lock("capability_object_release", tx.as_mut())
+			.await?;
+		let held = crate::database::lock_order::try_advisory_xact(
 			tx.as_mut(),
 			crate::database::lock_order::LockResource::AdvisoryCapabilityObject,
 			crate::database::lock_order::LockKey::Text(lock.clone()),
@@ -627,7 +837,8 @@ impl Runtime {
 				vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
 			)],
 		)
-		.await?;
+		.await;
+		let acquired = guard.settle(tx.as_mut(), held).await?;
 		if !acquired {
 			return Ok(false);
 		}
@@ -645,7 +856,10 @@ impl Runtime {
 		} else {
 			None
 		};
-		let digest: Option<Option<String>> = crate::database::lock_order::scalar_optional(
+		let guard = deadline
+			.begin_lock("capability_object_release", tx.as_mut())
+			.await?;
+		let held = crate::database::lock_order::scalar_optional::<Option<String>>(
 			tx.as_mut(),
 			crate::database::lock_order::LockResource::CoreBlobUploads,
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
@@ -653,7 +867,8 @@ impl Runtime {
 			behavior,
 			reservation,
 		)
-		.await?;
+		.await;
+		let digest: Option<Option<String>> = guard.settle(tx.as_mut(), held).await?;
 		let hash = match (digest, release) {
 			(None, Release::Expired) => return Ok(false),
 			// A store may finish a put after the expiry sweep. Reconcile that
@@ -664,7 +879,10 @@ impl Runtime {
 		};
 		if let Some(hash) = hash {
 			let lock = format!("core-blob:{tenant}:{hash}");
-			let acquired = crate::database::lock_order::try_advisory_xact(
+			let guard = deadline
+				.begin_lock("capability_object_release", tx.as_mut())
+				.await?;
+			let held = crate::database::lock_order::try_advisory_xact(
 				tx.as_mut(),
 				crate::database::lock_order::LockResource::AdvisoryBlob,
 				crate::database::lock_order::LockKey::Text(lock.clone()),
@@ -673,7 +891,8 @@ impl Runtime {
 					vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
 				)],
 			)
-			.await?;
+			.await;
+			let acquired = guard.settle(tx.as_mut(), held).await?;
 			if !acquired {
 				return Ok(false);
 			}
@@ -703,7 +922,21 @@ impl Runtime {
 		)
 		.execute(&mut *tx)
 		.await?;
-		tx.commit().await?;
+		if let Err(error) = tx.commit().await {
+			let outcome = leased_settlement::classify_commit_outcome(&error);
+			if matches!(
+				outcome,
+				CommitOutcome::UnknownLostReply | CommitOutcome::RollbackUnconfirmed
+			) {
+				tracing::warn!(
+					%id,
+					commit_outcome = ?outcome,
+					%error,
+					"upload reservation release commit outcome ambiguous"
+				);
+			}
+			return Err(error);
+		}
 		for path in [
 			self.object_path(id),
 			self.0.storage.join(".intents").join(id.to_string()),

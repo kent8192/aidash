@@ -198,3 +198,259 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 	reader.read_to_end(&mut actual).await.unwrap();
 	assert_eq!(actual, bytes);
 }
+
+fn db_error(
+	code: &str,
+	kind: reinhardt::core::exception::DatabaseErrorKind,
+	message: &str,
+) -> crate::Error {
+	use reinhardt::core::exception::DatabaseError;
+	crate::Error::Framework(DatabaseError::new(kind, message).with_code(code).into())
+}
+
+fn fast_policy() -> crate::database::leased_settlement::SettlementPolicy {
+	crate::database::leased_settlement::SettlementPolicy {
+		retry: crate::database::retry::Bounded {
+			max_attempts: 4,
+			first: Duration::from_millis(5),
+			cap: Duration::from_millis(15),
+			budget: Duration::from_millis(120),
+		},
+		lock_reserve: Duration::from_millis(10),
+		max_lock_timeout: Duration::from_millis(50),
+	}
+}
+
+#[test]
+fn transfer_state_classification_never_treats_bound_upload_as_never_dispatched() {
+	use super::transfer::classify_transfer_state;
+	use crate::database::leased_settlement::AttemptState;
+
+	assert_eq!(
+		classify_transfer_state(false, false),
+		AttemptState::ReservedNeverDispatched
+	);
+	let bound_uncommitted = classify_transfer_state(true, false);
+	assert_eq!(bound_uncommitted, AttemptState::DispatchedOutcomeUnknown);
+	assert!(!bound_uncommitted.allows_release());
+	assert!(!bound_uncommitted.allows_expiry_reopen());
+	assert_eq!(
+		classify_transfer_state(true, true),
+		AttemptState::ReceiptCommitted
+	);
+	assert_eq!(
+		classify_transfer_state(false, true),
+		AttemptState::ReceiptCommitted
+	);
+}
+
+#[tokio::test]
+async fn transfer_release_reconciliation_retains_bound_transfers_and_defers_55p03() {
+	use super::transfer::{classify_transfer_state, reconcile_transfer_release, transfer_fence};
+	use crate::database::leased_settlement::{
+		ReconciliationOutcome, ReleaseApplyOutcome, RetentionReason, RevocationDecision,
+		SettlementDeadline,
+	};
+	use reinhardt::core::exception::DatabaseErrorKind;
+	use std::sync::atomic::{AtomicU32, Ordering};
+	use uuid::Uuid;
+
+	let id = Uuid::now_v7();
+	let upload = Uuid::now_v7();
+	let unbound_fence = transfer_fence("acme", id, upload, false);
+	let bound_fence = transfer_fence("acme", id, upload, true);
+	let rev_key = format!("capability-transfer:{upload}:{id}:revoke");
+	assert_ne!(unbound_fence, bound_fence);
+	assert_ne!(unbound_fence, transfer_fence("other", id, upload, false));
+	assert!(
+		SettlementDeadline::from_budget(Duration::ZERO)
+			.remaining_lock_timeout()
+			.is_none()
+	);
+
+	// Bound transfer (put_if_absent may have executed) never releases as unexecuted.
+	let revoke_calls = AtomicU32::new(0);
+	let release_calls = AtomicU32::new(0);
+	let outcome = reconcile_transfer_release(
+		bound_fence.clone(),
+		rev_key.clone(),
+		classify_transfer_state(true, false),
+		fast_policy(),
+		|_deadline| {
+			revoke_calls.fetch_add(1, Ordering::SeqCst);
+			async { Ok(RevocationDecision::RevokedNeverDispatched) }
+		},
+		|_proof, _deadline| {
+			release_calls.fetch_add(1, Ordering::SeqCst);
+			async { Ok(ReleaseApplyOutcome::Released) }
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(revoke_calls.load(Ordering::SeqCst), 0);
+	assert_eq!(release_calls.load(Ordering::SeqCst), 0);
+	assert_eq!(
+		outcome,
+		ReconciliationOutcome::EscalatedIntervention {
+			fence: bound_fence.clone(),
+			reason: RetentionReason::OutcomeUnknownAfterCrash,
+		}
+	);
+
+	// Unbound reservation releases only with a matching PreDispatchProof.
+	let released = reconcile_transfer_release(
+		unbound_fence.clone(),
+		rev_key.clone(),
+		classify_transfer_state(false, false),
+		fast_policy(),
+		|_deadline| async { Ok(RevocationDecision::RevokedNeverDispatched) },
+		|proof, _deadline| {
+			let expected = unbound_fence.clone();
+			async move {
+				assert!(proof.matches(&expected));
+				Ok(ReleaseApplyOutcome::Released)
+			}
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		released,
+		ReconciliationOutcome::Released {
+			fence: unbound_fence.clone()
+		}
+	);
+
+	// Sustained 55P03 during revocation defers without calling apply_release.
+	let release_calls = AtomicU32::new(0);
+	let deferred = reconcile_transfer_release(
+		unbound_fence.clone(),
+		rev_key.clone(),
+		classify_transfer_state(false, false),
+		fast_policy(),
+		|_deadline| async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) },
+		|_proof, _deadline| {
+			release_calls.fetch_add(1, Ordering::SeqCst);
+			async { Ok(ReleaseApplyOutcome::Released) }
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(release_calls.load(Ordering::SeqCst), 0);
+	assert_eq!(
+		deferred,
+		ReconciliationOutcome::DeferredForNextSweep {
+			fence: unbound_fence.clone(),
+			revocation_key: rev_key.clone(),
+		}
+	);
+
+	// Committed catalogue blobs are retained untouched without revocation/release.
+	let revoke_calls = AtomicU32::new(0);
+	let release_calls = AtomicU32::new(0);
+	let retained = reconcile_transfer_release(
+		bound_fence.clone(),
+		rev_key,
+		classify_transfer_state(true, true),
+		fast_policy(),
+		|_deadline| {
+			revoke_calls.fetch_add(1, Ordering::SeqCst);
+			async { Ok(RevocationDecision::RevokedNeverDispatched) }
+		},
+		|_proof, _deadline| {
+			release_calls.fetch_add(1, Ordering::SeqCst);
+			async { Ok(ReleaseApplyOutcome::Released) }
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(revoke_calls.load(Ordering::SeqCst), 0);
+	assert_eq!(release_calls.load(Ordering::SeqCst), 0);
+	assert_eq!(
+		retained,
+		ReconciliationOutcome::Retained {
+			fence: bound_fence,
+			reason: RetentionReason::ReceiptCommitted,
+		}
+	);
+}
+
+#[tokio::test]
+async fn transfer_settlement_retries_55p03_and_40p01_and_halts_on_08007() {
+	use crate::database::leased_settlement::{self, CommitOutcome, SettlementError};
+	use reinhardt::core::exception::DatabaseErrorKind;
+	use std::sync::atomic::{AtomicU32, Ordering};
+
+	// Transient 55P03 and 40P01 recover within one bounded settlement pass.
+	let attempts = AtomicU32::new(0);
+	leased_settlement::retry_settlement("capability_object_publish", fast_policy(), |_deadline| {
+		let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+		async move {
+			match attempt {
+				0 => Err(db_error(
+					"55P03",
+					DatabaseErrorKind::Timeout,
+					"lock timeout",
+				)),
+				1 => Err(db_error(
+					"40P01",
+					DatabaseErrorKind::Transaction,
+					"deadlock detected",
+				)),
+				_ => Ok(()),
+			}
+		}
+	})
+	.await
+	.unwrap();
+	assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+	// Lost commit reply (08007) halts immediately without retrying or double-charging.
+	let attempts = AtomicU32::new(0);
+	let err = leased_settlement::retry_settlement(
+		"capability_object_publish",
+		fast_policy(),
+		|_deadline| {
+			attempts.fetch_add(1, Ordering::SeqCst);
+			async {
+				Err::<(), _>(db_error(
+					"08007",
+					DatabaseErrorKind::Connection,
+					"transaction resolution unknown",
+				))
+			}
+		},
+	)
+	.await
+	.unwrap_err();
+	match err {
+		SettlementError::AmbiguousCommit {
+			error,
+			outcome,
+			attempts: count,
+		} => {
+			assert!(error.has_database_code("08007"));
+			assert_eq!(outcome, CommitOutcome::UnknownLostReply);
+			assert_eq!(count, 1);
+		}
+		other => panic!("expected AmbiguousCommit on 08007, got {other:?}"),
+	}
+	assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+	// Ownership/quota conflicts are never retried.
+	let attempts = AtomicU32::new(0);
+	let err = leased_settlement::retry_settlement(
+		"capability_object_publish",
+		fast_policy(),
+		|_deadline| {
+			attempts.fetch_add(1, Ordering::SeqCst);
+			async { Err::<(), _>(crate::Error::Conflict("UPLOAD_RESERVATION_CHANGED".into())) }
+		},
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(
+		err,
+		SettlementError::NonRetryable { attempts: 1, .. }
+	));
+}

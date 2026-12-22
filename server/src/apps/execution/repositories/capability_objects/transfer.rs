@@ -2,6 +2,10 @@
 //! ID is a fencing token. Only the owner of a live token can exchange it for
 //! a reference, in the same transaction as the charge and the reference.
 use super::{MAINTENANCE, Release, Runtime, insert_blob};
+use crate::database::leased_settlement::{
+	self, AttemptFence, AttemptState, CommitOutcome, OutcomeInquirySupport, ReconciliationOutcome,
+	ReleaseApplyOutcome, RevocationDecision, SettlementDeadline, SettlementError, SettlementPolicy,
+};
 use crate::{
 	Error, Result,
 	database::native::{self, Pool, Transaction},
@@ -14,13 +18,113 @@ use reinhardt::query::{
 use std::time::Duration;
 use uuid::Uuid;
 
+pub(super) const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_POLICY;
+
 const TABLE: &str = "core_blob_uploads";
+
+/// Generation-fenced identity for one capability transfer reservation.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn transfer_fence(
+	tenant: &str,
+	id: Uuid,
+	upload: Uuid,
+	digest_bound: bool,
+) -> AttemptFence {
+	AttemptFence::new(
+		tenant,
+		id,
+		format!("capability-transfer:{upload}:{id}"),
+		if digest_bound { 2 } else { 1 },
+	)
+}
+
+/// Map durable transfer state into [`AttemptState`] (ADR 0233 §1).
+/// Once a digest is bound (`put_if_absent` may have run), the reservation can
+/// never be released as unexecuted; it must be reconciled under `AdvisoryBlob`
+/// and catalogue ownership checks.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn classify_transfer_state(digest_bound: bool, blob_committed: bool) -> AttemptState {
+	if blob_committed {
+		AttemptState::ReceiptCommitted
+	} else if digest_bound {
+		AttemptState::DispatchedOutcomeUnknown
+	} else {
+		AttemptState::ReservedNeverDispatched
+	}
+}
+
+/// Reconcile an unpaid capability transfer release under ADR 0233 §1.
+/// Bound (possibly dispatched) transfers escalate without invoking
+/// `atomic_revoke` or `apply_release`; unbound reservations require an atomic
+/// pre-dispatch revocation proof before release.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) async fn reconcile_transfer_release<RevokeFn, RevokeFut, ReleaseFn, ReleaseFut>(
+	fence: AttemptFence,
+	revocation_key: String,
+	state: AttemptState,
+	policy: SettlementPolicy,
+	mut atomic_revoke: RevokeFn,
+	apply_release: ReleaseFn,
+) -> Result<ReconciliationOutcome>
+where
+	RevokeFn: FnMut(SettlementDeadline) -> RevokeFut,
+	RevokeFut: std::future::Future<Output = Result<RevocationDecision>>,
+	ReleaseFn: FnMut(leased_settlement::PreDispatchProof, SettlementDeadline) -> ReleaseFut,
+	ReleaseFut: std::future::Future<Output = Result<ReleaseApplyOutcome>>,
+{
+	let revoke_retry_exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let exhausted_flag = revoke_retry_exhausted.clone();
+	let result = leased_settlement::reconcile_unpaid_release(
+		"capability_object_release",
+		fence.clone(),
+		revocation_key.clone(),
+		state,
+		OutcomeInquirySupport::Unsupported,
+		policy,
+		|_fence| async move {
+			match leased_settlement::retry_settlement(
+				"capability_object_revoke",
+				policy,
+				|deadline| atomic_revoke(deadline),
+			)
+			.await
+			{
+				Ok(decision) => Ok(decision),
+				Err(SettlementError::RetryExhausted { error, .. }) => {
+					exhausted_flag.store(true, std::sync::atomic::Ordering::Release);
+					Err(error)
+				}
+				Err(other) => Err(other.into_error()),
+			}
+		},
+		apply_release,
+	)
+	.await;
+	match result {
+		Ok(outcome) => Ok(outcome),
+		Err(error) if revoke_retry_exhausted.load(std::sync::atomic::Ordering::Acquire) => {
+			tracing::debug!(
+				stage = "capability_object_revoke",
+				subject = %fence.subject_id(),
+				generation = fence.generation(),
+				%revocation_key,
+				%error,
+				"deferring fenced capability transfer revocation to next sweep"
+			);
+			Ok(ReconciliationOutcome::DeferredForNextSweep {
+				fence,
+				revocation_key,
+			})
+		}
+		Err(error) => Err(error),
+	}
+}
 
 fn now() -> SimpleExpr {
 	SimpleExpr::FunctionCall("clock_timestamp".into_iden(), vec![])
 }
 
-fn deadline() -> SimpleExpr {
+fn deadline_expr() -> SimpleExpr {
 	// Use the writer's clock on all replicas. The heartbeat runs every 30s.
 	now().add(SimpleExpr::FunctionCall(
 		"make_interval".into_iden(),
@@ -152,7 +256,7 @@ impl Runtime {
 					Expr::value(size).into(),
 					Expr::value(upload).into(),
 					Expr::value(assembling).into(),
-					deadline(),
+					deadline_expr(),
 				])
 				.map_err(Error::Invalid)?
 				.to_string(PostgresQueryBuilder),
@@ -223,7 +327,20 @@ impl Runtime {
 				.release_upload(pool, &tenant, id, Release::Expired)
 				.await
 			{
-				tracing::warn!(%error, %id, "expired blob transfer cleanup pending");
+				let outcome = leased_settlement::classify_commit_outcome(&error);
+				if matches!(
+					outcome,
+					CommitOutcome::UnknownLostReply | CommitOutcome::RollbackUnconfirmed
+				) {
+					tracing::warn!(
+						commit_outcome = ?outcome,
+						%error,
+						%id,
+						"expired blob transfer cleanup hit ambiguous commit outcome"
+					);
+				} else {
+					tracing::warn!(%error, %id, "expired blob transfer cleanup pending");
+				}
 			}
 		}
 		Ok(next)
@@ -279,22 +396,44 @@ impl Reservation {
 			tokio::select! {
 				result = &mut operation => return result,
 				_ = tokio::time::sleep(Duration::from_secs(30)) => {
-					let scope = TenancyScope::tenant(&self.tenant)?;
-					let mut tx = self.pool.begin(&scope).await?;
-					// A stalled stream must stop renewing once purge is due.
-					crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
-						tx.as_mut(), &self.tenant, false,
-					).await?;
-					let renewed = native::query(
-						&Query::update().table(TABLE)
-							.value_expr("lease_until", deadline())
-							.and_where(self.owns())
-							.to_string(PostgresQueryBuilder),
-					).execute(&mut *tx).await?.rows_affected();
-					if renewed != 1 {
-						return Err(changed());
-					}
-					tx.commit().await?;
+					leased_settlement::retry_settlement(
+						"capability_transfer_renew",
+						SETTLE_POLICY,
+						|deadline| async move {
+							if deadline.remaining_lock_timeout().is_none() {
+								return Err(Error::SweepBusy("capability_transfer_renew"));
+							}
+							let scope = TenancyScope::tenant(&self.tenant)?;
+							let mut tx = self.pool.begin(&scope).await?;
+							// A stalled stream must stop renewing once purge is due.
+							let guard = deadline
+								.begin_lock("capability_transfer_renew", tx.as_mut())
+								.await?;
+							let held = crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
+								tx.as_mut(),
+								&self.tenant,
+								false,
+							)
+							.await;
+							guard.settle(tx.as_mut(), held).await?;
+							let renewed = native::query(
+								&Query::update()
+									.table(TABLE)
+									.value_expr("lease_until", deadline_expr())
+									.and_where(self.owns())
+									.to_string(PostgresQueryBuilder),
+							)
+							.execute(&mut *tx)
+							.await?
+							.rows_affected();
+							if renewed != 1 {
+								return Err(changed());
+							}
+							tx.commit().await
+						},
+					)
+					.await
+					.map_err(SettlementError::into_error)?;
 				}
 			}
 		}
@@ -308,7 +447,7 @@ impl Reservation {
 			&Query::update()
 				.table(TABLE)
 				.value("digest", hash.to_owned())
-				.value_expr("lease_until", deadline())
+				.value_expr("lease_until", deadline_expr())
 				.and_where(self.owns())
 				.and_where(Expr::col("digest").is_null())
 				.to_string(PostgresQueryBuilder),
