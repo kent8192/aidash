@@ -509,6 +509,29 @@ enum SearchPhase {
 	},
 }
 
+/// Read a query's image again, if its Run may still read it and it is still
+/// the `selected` one.
+async fn reread_image(
+	scope: &mut dyn SemanticRetrievalSession,
+	thread: Uuid,
+	attachment: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
+	max_bytes: usize,
+	selected: &crate::ports::semantic::IndexImage,
+) -> Result<crate::ports::semantic::IndexImage> {
+	if !scope.attachment_seen(attachment).await? {
+		return Err(attachment_not_seen());
+	}
+	let current = scope
+		.query_attachment(thread, attachment, max_bytes)
+		.await?;
+	if current.media_type != selected.media_type || current.bytes != selected.bytes {
+		return Err(Error::Conflict(
+			"image query changed during retrieval".into(),
+		));
+	}
+	Ok(current)
+}
+
 /// Search, returning an outage that waiting can fix as its cause instead of an
 /// error (ADR 0059). Runs Read -> Vector/Embedding I/O (`&mut OutsideTx`) ->
 /// Verify outside both database transactions (ADR 0234).
@@ -531,13 +554,14 @@ async fn search_or_outage(
 		}
 	};
 	// Phase 1a: read authorized candidates and optional query image.
-	let (prepared, query_image) =
+	let (prepared, selected_image) =
 		match with_retrieval_phase(phases, outside, move |scope, _within| {
 			Box::pin(async move {
 				if let Some(attachment) = &input.attachment {
 					if run != Some(attachment.run_id) {
 						return Err(Error::Forbidden);
 					}
+					// Before any candidate is read.
 					if !scope.attachment_seen(attachment).await? {
 						return Err(attachment_not_seen());
 					}
@@ -583,12 +607,10 @@ async fn search_or_outage(
 	}
 	let before_revision = prepared.index.revision;
 	let before_embedding = prepared.spec.embedding.clone();
-	let query_image_meta = query_image
-		.as_ref()
-		.map(|image| (image.media_type.clone(), image.bytes.clone()));
-	// Phase 1b: verify generation is unchanged and reserve the query embedding.
+	let selected_image = selected_image.as_ref();
+	// Phase 1b: verify the generation and the image are unchanged and reserve the query embedding.
+	// The image leaves the Node next, so the Run must still be allowed to read it.
 	let pending = match with_retrieval_phase(phases, outside, {
-		let query_image = query_image.as_ref();
 		let before_embedding = &before_embedding;
 		move |scope, _within| {
 			Box::pin(async move {
@@ -598,9 +620,19 @@ async fn search_or_outage(
 				{
 					return Err(changed_error(controls));
 				}
-				let pending = if let Some(image) = query_image {
+				let pending = if let (Some(attachment), Some(selected_image)) =
+					(&input.attachment, selected_image)
+				{
+					let image = reread_image(
+						scope,
+						thread,
+						attachment,
+						prepared.spec.max_image_bytes,
+						selected_image,
+					)
+					.await?;
 					scope
-						.prepare_embed_image(thread, &prepared.spec.embedding, image, run)
+						.prepare_embed_image(thread, &prepared.spec.embedding, &image, run)
 						.await
 				} else {
 					scope
@@ -666,7 +698,6 @@ async fn search_or_outage(
 	// Phase 3: reopen a fresh scope to verify the index generation, sources and deliver.
 	with_retrieval_phase(phases, outside, {
 		let before_embedding = &before_embedding;
-		let query_image_meta = query_image_meta.as_ref();
 		move |scope, _within| {
 			Box::pin(async move {
 				let prepared = prepare_reads(scope, thread, input, controls, partial).await?;
@@ -685,17 +716,11 @@ async fn search_or_outage(
 				}
 				let max_image_bytes = prepared.spec.max_image_bytes;
 				let result = finish_with_points(scope, prepared, points, false).await?;
-				if let (Some((media_type, bytes)), Some(attachment)) =
-					(query_image_meta, &input.attachment)
+				if let (Some(attachment), Some(selected_image)) =
+					(&input.attachment, selected_image)
 				{
-					let current = scope
-						.query_attachment(thread, attachment, max_image_bytes)
+					reread_image(scope, thread, attachment, max_image_bytes, selected_image)
 						.await?;
-					if current.media_type != *media_type || current.bytes != *bytes {
-						return Err(Error::Conflict(
-							"image query changed during retrieval".into(),
-						));
-					}
 				}
 				Ok(found(result))
 			})

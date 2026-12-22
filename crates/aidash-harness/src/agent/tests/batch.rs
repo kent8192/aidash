@@ -2898,7 +2898,7 @@ async fn tool_batch_merges_refusal_notes_in_call_order_when_completions_reverse(
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
+	let (bench, mut run) = self::bench(
 		&lab,
 		&["file_read", "file_read"],
 		2,
@@ -3094,7 +3094,7 @@ async fn tool_batch_error_precedence_keeps_max_retry_delay_over_placement_and_no
 	);
 	let err = advance(&bench, &mut run).await.unwrap_err();
 	assert!(
-		matches!(err, Error::ToolRetry { retry_after: Some(delay), .. } if delay == Duration::from_secs(5)),
+		matches!(&err, Error::ToolRetry { retry_after: Some(delay), .. } if *delay == Duration::from_secs(5)),
 		"expected ToolRetry with max delay 5s over PlacementContention, got {err:?}"
 	);
 
@@ -3110,7 +3110,7 @@ async fn tool_batch_error_precedence_keeps_max_retry_delay_over_placement_and_no
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
+	let (bench, mut run) = self::bench(
 		&lab,
 		&["file_read", "file_read"],
 		2,
@@ -3118,7 +3118,41 @@ async fn tool_batch_error_precedence_keeps_max_retry_delay_over_placement_and_no
 	);
 	let err = advance(&bench, &mut run).await.unwrap_err();
 	assert!(
-		matches!(err, Error::Conflict(message) if message == "non-external conflict"),
+		matches!(&err, Error::Conflict(message) if message == "non-external conflict"),
 		"expected non-external failure to outrank ToolRetry, got {err:?}"
 	);
+}
+
+#[tokio::test]
+async fn tool_batch_raises_a_childs_panic_after_its_siblings_have_stopped() {
+	let started = Arc::new(Notify::new());
+	let sibling = Arc::clone(&started);
+	let lab = Lab::new(move |_, call| {
+		let sibling = Arc::clone(&sibling);
+		async move {
+			if call.path == "p0" {
+				sibling.notified().await;
+				panic!("call 0 failed");
+			}
+			sibling.notify_one();
+			std::future::pending::<Result<Value>>().await
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	let panic = tokio::time::timeout(
+		PATIENCE,
+		std::panic::AssertUnwindSafe(advance(&bench, &mut run)).catch_unwind(),
+	)
+	.await
+	.expect("the batch must not wait for a call that ended without a result")
+	.unwrap_err();
+	assert_eq!(panic.downcast_ref::<&str>(), Some(&"call 0 failed"));
+	assert_eq!(lab.in_flight.load(SeqCst), 0, "a sibling is still running");
+	assert!(adopted(&run).is_empty());
 }

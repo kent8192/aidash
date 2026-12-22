@@ -108,7 +108,6 @@ impl Executor<'_> {
 				Completed {
 					result: Result<aidash_domain::provider::ModelResponse>,
 					retry: aidash_application::model_calls::PlanRetry,
-					timings: timings::Snapshot,
 				},
 			}
 			let interruption_watch = self
@@ -119,6 +118,7 @@ impl Executor<'_> {
 				None => None,
 			};
 			let task_scope = self.environment.capture_task_scope();
+			let step_times = timings::share();
 			let mut probe = cache::prepare(
 				store,
 				run,
@@ -160,10 +160,10 @@ impl Executor<'_> {
 				independent_child_context(),
 				move |child| {
 					Box::pin(async move {
-						let (value, snapshot) =
+						let (result, retry) =
 							aidash_application::ports::execution::worker::run_in_task_scope(
 								task_scope,
-								timings::capture(async move {
+								step_times.during(async move {
 									// An auxiliary call has no turn in which the model could
 									// correct broken arguments (#1193).
 									let result = timings::model(infer_provider.infer_attempt(
@@ -180,11 +180,7 @@ impl Executor<'_> {
 								}),
 							)
 							.await;
-						AuxiliaryRace::Completed {
-							result: value.0,
-							retry: value.1,
-							timings: snapshot,
-						}
+						AuxiliaryRace::Completed { result, retry }
 					})
 				},
 			) {
@@ -198,12 +194,7 @@ impl Executor<'_> {
 					interrupted.and(Err(Error::TransactionPending))
 				}
 				AuxiliaryRace::Revoked(error) => Err(error),
-				AuxiliaryRace::Completed {
-					result,
-					retry,
-					timings,
-				} => {
-					timings::merge(timings);
+				AuxiliaryRace::Completed { result, retry } => {
 					plan_retry = retry;
 					result
 				}

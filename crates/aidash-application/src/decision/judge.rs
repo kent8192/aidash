@@ -333,7 +333,7 @@ impl DecisionGate<'_> {
 	/// Epoch scopes rather than crossing a `'static` `JoinSet` spawn. Notes
 	/// merge in call order, stale adoption is refused even when a batch
 	/// swallowed the error locally, and failures keep priority
-	/// (non-external > placement contention > external > outage).
+	/// (spent allowance > non-external > placement contention > external > outage).
 	#[allow(clippy::too_many_arguments)]
 	async fn judge_route(
 		&self,
@@ -446,6 +446,9 @@ impl DecisionGate<'_> {
 			stop: true,
 			error: Error::VisibilityChanged,
 		})?;
+		// No other failure may hide a spent allowance: the caller then leaves the
+		// call to a person and records no decision.
+		let mut allowance_failure: Option<Error> = None;
 		let mut non_external_failure: Option<Error> = None;
 		let mut placement_failure: Option<Error> = None;
 		let mut external_failure: Option<Error> = None;
@@ -469,7 +472,9 @@ impl DecisionGate<'_> {
 			}
 			if let Some((_, error)) = batch.failure {
 				unavailable &= batch.next_route;
-				if matches!(error, Error::DeciderOutage) {
+				if matches!(error, Error::Context(Failure::DeciderCallsExhausted)) {
+					allowance_failure = Some(error);
+				} else if matches!(error, Error::DeciderOutage) {
 					if outage_failure.is_none() {
 						outage_failure = Some(error);
 					}
@@ -486,7 +491,8 @@ impl DecisionGate<'_> {
 				}
 			}
 		}
-		if let Some(error) = non_external_failure
+		if let Some(error) = allowance_failure
+			.or(non_external_failure)
 			.or(placement_failure)
 			.or(external_failure)
 			.or(outage_failure)

@@ -215,7 +215,6 @@ impl Executor<'_> {
 						result: Result<ToolRound>,
 						refusal_note: Option<RefusalNote>,
 						visibility_stale: bool,
-						timings: timings::Snapshot,
 					},
 					Input(LiveInput),
 				}
@@ -230,6 +229,7 @@ impl Executor<'_> {
 				let round_args = call.call.arguments.clone();
 				let round_key_owned = round_key.clone();
 				let task_scope = self.environment.capture_task_scope();
+				let step_times = timings::share();
 				let expected_epoch = call.visibility.expected_epoch();
 				let mut round_group: aidash_application::TaskGroup<()> =
 					aidash_application::TaskGroup::new();
@@ -253,10 +253,10 @@ impl Executor<'_> {
 					child_context(expected_epoch),
 					move |child| {
 						Box::pin(async move {
-							let ((result, refusal_note), timings) =
+							let (result, refusal_note) =
 								aidash_application::ports::execution::worker::run_in_task_scope(
 									task_scope,
-									timings::capture(refusal_note::scoped(tool.mcp_round(
+									step_times.during(refusal_note::scoped(tool.mcp_round(
 										child,
 										&state,
 										round_args,
@@ -277,7 +277,6 @@ impl Executor<'_> {
 									result,
 									refusal_note,
 									visibility_stale,
-									timings,
 								})
 								.await;
 						})
@@ -295,9 +294,7 @@ impl Executor<'_> {
 							result,
 							refusal_note,
 							visibility_stale,
-							timings,
 						})) => {
-							timings::merge(timings);
 							round_stale = visibility_stale;
 							break (result, refusal_note);
 						}
@@ -876,7 +873,6 @@ impl Executor<'_> {
 				Completed {
 					result: Result<aidash_domain::provider::ModelResponse>,
 					retry: aidash_application::model_calls::PlanRetry,
-					timings: timings::Snapshot,
 				},
 			}
 			let interruption_watch = self
@@ -884,6 +880,7 @@ impl Executor<'_> {
 				.watch_inference_interruption(run.id, i64::MAX);
 			let refusal_watch = call.guard.watch_inference_refusal().await?;
 			let task_scope = self.environment.capture_task_scope();
+			let step_times = timings::share();
 			let infer_provider = Arc::clone(&provider);
 			let infer_progress = Arc::clone(&progress);
 			let infer_request = request.clone();
@@ -909,10 +906,10 @@ impl Executor<'_> {
 				independent_child_context(),
 				move |child| {
 					Box::pin(async move {
-						let (value, snapshot) =
+						let (result, retry) =
 							aidash_application::ports::execution::worker::run_in_task_scope(
 								task_scope,
-								timings::capture(async move {
+								step_times.during(async move {
 									// Sampling has no turn in which the model could correct
 									// broken arguments (#1193).
 									let result = timings::model(infer_provider.infer_attempt(
@@ -929,11 +926,7 @@ impl Executor<'_> {
 								}),
 							)
 							.await;
-						SamplingRace::Completed {
-							result: value.0,
-							retry: value.1,
-							timings: snapshot,
-						}
+						SamplingRace::Completed { result, retry }
 					})
 				},
 			) {
@@ -945,12 +938,7 @@ impl Executor<'_> {
 			let result = match winner.value {
 				SamplingRace::Interrupted => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
 				SamplingRace::Revoked(error) => Err(error),
-				SamplingRace::Completed {
-					result,
-					retry,
-					timings,
-				} => {
-					timings::merge(timings);
+				SamplingRace::Completed { result, retry } => {
 					plan_retry = retry;
 					result
 				}

@@ -100,6 +100,8 @@ struct Scope {
 	embedded: Option<(Uuid, EmbeddingConfig, String, Option<Uuid>)>,
 	embed_failure: Option<Failure>,
 	attachment_seen: bool,
+	/// The Run may read the attachment this often before it is withdrawn.
+	attachment_reads: usize,
 	/// The next source reads stop at a Node that did not answer (#770).
 	silent_sources: usize,
 	silence: Option<String>,
@@ -121,6 +123,7 @@ impl Scope {
 			embedded: None,
 			embed_failure: None,
 			attachment_seen: false,
+			attachment_reads: usize::MAX,
 			silent_sources: 0,
 			silence: None,
 		}
@@ -217,6 +220,10 @@ impl SemanticRetrievalSession for Scope {
 		_: usize,
 	) -> Result<crate::ports::semantic::IndexImage> {
 		self.touch("query_attachment");
+		if self.attachment_reads == 0 {
+			return Err(Error::Forbidden);
+		}
+		self.attachment_reads -= 1;
 		Ok(crate::ports::semantic::IndexImage {
 			media_type: "image/png".into(),
 			bytes: b"\x89PNG\r\n\x1a\nattachment".to_vec(),
@@ -1490,9 +1497,35 @@ async fn a_selected_attachment_is_embedded_as_the_query() {
 			.iter()
 			.filter(|call| **call == "query_attachment")
 			.count(),
-		2,
-		"the attachment is read again after the vector search"
+		3,
+		"the attachment is read again before it is sent and after the vector search"
 	);
+}
+
+#[tokio::test]
+async fn an_attachment_withdrawn_during_the_point_check_is_never_embedded() {
+	// Arrange
+	let (calls, mut scope, vector) = fixture();
+	let run_id = Uuid::from_u128(12);
+	scope.index.spec["embedding"]["inputs"] = json!(["text", "image"]);
+	scope.attachment_seen = true;
+	scope.attachment_reads = 1;
+
+	// Act
+	let result = run_search(
+		&mut scope,
+		&vector,
+		index().thread_id,
+		&attachment_query(run_id),
+		Some(run_id),
+		None,
+	)
+	.await;
+
+	// Assert
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(calls.lock().unwrap().contains(&"present"));
+	assert!(!scope.image_embedded);
 }
 
 fn silent_entry() -> aidash_domain::unconfirmed::Unconfirmed {

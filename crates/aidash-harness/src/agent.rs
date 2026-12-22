@@ -652,6 +652,8 @@ impl<'a> Executor<'a> {
 		}
 		enum BatchEvent {
 			Interrupted,
+			/// A child ended without a result: it panicked or was aborted.
+			Lost,
 			Finished {
 				offset: usize,
 				key: String,
@@ -662,10 +664,30 @@ impl<'a> Executor<'a> {
 				ack_tx: tokio::sync::oneshot::Sender<()>,
 			},
 		}
+		/// Tells the parent that a call ended, whatever ends it. The watcher
+		/// keeps the channel open, so a silent end would leave the parent waiting.
+		struct Report(Option<tokio::sync::mpsc::Sender<BatchEvent>>);
+		impl Report {
+			async fn finished(mut self, event: BatchEvent) -> bool {
+				let Some(events) = self.0.clone() else {
+					return false;
+				};
+				let sent = events.send(event).await.is_ok();
+				self.0 = None;
+				sent
+			}
+		}
+		impl Drop for Report {
+			fn drop(&mut self) {
+				if let Some(events) = self.0.take() {
+					// The channel has a place for one event of every child.
+					let _ = events.try_send(BatchEvent::Lost);
+				}
+			}
+		}
 		let slots = self.environment.tool_slots().cloned();
 		let task_scope = self.environment.capture_task_scope();
-		let mut group: aidash_application::TaskGroup<timings::Snapshot> =
-			aidash_application::TaskGroup::new();
+		let mut group: aidash_application::TaskGroup<()> = aidash_application::TaskGroup::new();
 		let mut watcher: aidash_application::TaskGroup<()> = aidash_application::TaskGroup::new();
 		let (done_tx, mut done_rx) = tokio::sync::mpsc::channel(dispatch.len().max(1) + 1);
 		let interrupted_slot: std::sync::Arc<
@@ -691,87 +713,85 @@ impl<'a> Executor<'a> {
 			let key = keys[offset].clone();
 			let admitted_run = run.clone();
 			let slots = slots.clone();
-			let done_tx = done_tx.clone();
+			let report = Report(Some(done_tx.clone()));
 			let child_scope = std::sync::Arc::clone(&task_scope);
+			let step_times = timings::share();
 			if let Err(error) = group.try_spawn_root_with_context(
 				outside,
 				child_context(expected_epoch),
 				move |child| {
 					Box::pin(async move {
-						let ((), snapshot) =
-							aidash_application::ports::execution::worker::run_in_task_scope(
-								child_scope,
-								timings::capture(async move {
-									// Keep the Node slot held until the parent persists the
-									// finished delivery result (matching sequential execution).
-									let _permit = match slots {
-										Some(slots) => match slots.acquire().await {
-											Ok(permit) => Some(permit),
-											Err(error) => {
-												let (ack_tx, ack_rx) =
-													tokio::sync::oneshot::channel();
-												let visibility_stale =
+						aidash_application::ports::execution::worker::run_in_task_scope(
+							child_scope,
+							step_times.during(async move {
+								// Keep the Node slot held until the parent persists the
+								// finished delivery result (matching sequential execution).
+								let _permit = match slots {
+									Some(slots) => match slots.acquire().await {
+										Ok(permit) => Some(permit),
+										Err(error) => {
+											let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+											let visibility_stale =
 													aidash_application::task_group::visibility::current_epoch_is_stale();
-												let _ = done_tx
-													.send(BatchEvent::Finished {
-														offset,
-														key,
-														rejected,
-														dispatched: Some((Err(error), None)),
-														denied: None,
-														visibility_stale,
-														ack_tx,
-													})
-													.await;
-												let _ = ack_rx.await;
-												return;
-											}
-										},
-										None => None,
-									};
-									let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-									let message = match input {
-										Err(message) => {
-											let visibility_stale =
-												aidash_application::task_group::visibility::current_epoch_is_stale();
-											BatchEvent::Finished {
+											let event = BatchEvent::Finished {
 												offset,
 												key,
 												rejected,
-												dispatched: None,
-												denied: Some(message),
-												visibility_stale,
-												ack_tx,
-											}
-										}
-										Ok(input) => {
-											let outcome = refusal_note::scoped(timings::tool(
-												tool.dispatch(child, &admitted_run, input, &key),
-											))
-											.await;
-											if let Some(note) = outcome.1.clone() {
-												refusal_note::set(note);
-											}
-											let visibility_stale =
-												aidash_application::task_group::visibility::current_epoch_is_stale();
-											BatchEvent::Finished {
-												offset,
-												key,
-												rejected,
-												dispatched: Some(outcome),
+												dispatched: Some((Err(error), None)),
 												denied: None,
 												visibility_stale,
 												ack_tx,
+											};
+											if report.finished(event).await {
+												let _ = ack_rx.await;
 											}
+											return;
 										}
-									};
-									if done_tx.send(message).await.is_ok() {
-										let _ = ack_rx.await;
+									},
+									None => None,
+								};
+								let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+								let message = match input {
+									Err(message) => {
+										let visibility_stale =
+												aidash_application::task_group::visibility::current_epoch_is_stale();
+										BatchEvent::Finished {
+											offset,
+											key,
+											rejected,
+											dispatched: None,
+											denied: Some(message),
+											visibility_stale,
+											ack_tx,
+										}
 									}
-								}),
-							)
-							.await;
-						snapshot
+									Ok(input) => {
+										let outcome = refusal_note::scoped(timings::tool(
+											tool.dispatch(child, &admitted_run, input, &key),
+										))
+										.await;
+										if let Some(note) = outcome.1.clone() {
+											refusal_note::set(note);
+										}
+										let visibility_stale =
+												aidash_application::task_group::visibility::current_epoch_is_stale();
+										BatchEvent::Finished {
+											offset,
+											key,
+											rejected,
+											dispatched: Some(outcome),
+											denied: None,
+											visibility_stale,
+											ack_tx,
+										}
+									}
+								};
+								if report.finished(message).await {
+									let _ = ack_rx.await;
+								}
+							}),
+						)
+						.await;
 					})
 				},
 			) {
@@ -794,28 +814,46 @@ impl<'a> Executor<'a> {
 			};
 			// Preserve biased cancellation priority when an interruption arrives
 			// alongside a completed sibling result.
-			if let Some(interrupted) = interrupted_slot
+			// Take it in its own statement: the lock guard must not live across an await.
+			let interrupted = interrupted_slot
 				.lock()
 				.unwrap_or_else(std::sync::PoisonError::into_inner)
-				.take()
-			{
+				.take();
+			if let Some(interrupted) = interrupted {
 				group.abort_and_join().await;
 				watcher.abort_and_join().await;
 				interrupted?;
 				return Err(Error::Conflict("run cancelled during tool batch".into()));
 			}
-			let BatchEvent::Finished {
-				offset,
-				key,
-				mut rejected,
-				dispatched,
-				denied,
-				visibility_stale,
-				ack_tx,
-			} = event
-			else {
-				continue;
-			};
+			let (offset, key, mut rejected, dispatched, denied, visibility_stale, ack_tx) =
+				match event {
+					BatchEvent::Finished {
+						offset,
+						key,
+						rejected,
+						dispatched,
+						denied,
+						visibility_stale,
+						ack_tx,
+					} => (
+						offset,
+						key,
+						rejected,
+						dispatched,
+						denied,
+						visibility_stale,
+						ack_tx,
+					),
+					BatchEvent::Interrupted => continue,
+					BatchEvent::Lost => {
+						// Joining the siblings first, this raises the panic of the lost child.
+						watcher.abort_and_join().await;
+						group.abort_and_join().await;
+						return Err(Error::Conflict(
+							"a call of the tool batch ended without a result".into(),
+						));
+					}
+				};
 			remaining -= 1;
 			if visibility_stale {
 				any_stale = true;
@@ -864,16 +902,13 @@ impl<'a> Executor<'a> {
 			finished.push(result);
 		}
 		watcher.abort_and_join().await;
-		let outputs = group.join_all_ordered().await;
+		let children = group.join_all_ordered().await;
 		// Merge child refusal notes in call order even when completions arrived
 		// out of order (ADR 0234).
 		aidash_application::task_group::merge_refusal_notes(
-			outputs.iter().map(|output| output.refusal_note.clone()),
+			children.iter().map(|child| child.refusal_note.clone()),
 		);
-		let stale = any_stale || outputs.iter().any(|output| output.visibility_stale);
-		for output in outputs {
-			timings::merge(output.value);
-		}
+		let stale = any_stale || children.iter().any(|child| child.visibility_stale);
 		if stale {
 			return Err(Error::VisibilityChanged);
 		}
@@ -1570,13 +1605,13 @@ impl<'a> Executor<'a> {
 				Completed {
 					result: Result<aidash_domain::provider::ModelResponse>,
 					retry: aidash_application::model_calls::PlanRetry,
-					timings: timings::Snapshot,
 				},
 			}
 			let interruption_watch = self
 				.environment
 				.watch_inference_interruption(run.id, i64::MAX);
 			let task_scope = self.environment.capture_task_scope();
+			let step_times = timings::share();
 			let infer_provider = std::sync::Arc::clone(&provider);
 			let infer_progress = std::sync::Arc::clone(&progress);
 			let infer_request = request.clone();
@@ -1594,10 +1629,10 @@ impl<'a> Executor<'a> {
 				independent_child_context(),
 				move |child| {
 					Box::pin(async move {
-						let (value, snapshot) =
+						let (result, retry) =
 							aidash_application::ports::execution::worker::run_in_task_scope(
 								task_scope,
-								timings::capture(async move {
+								step_times.during(async move {
 									// A summary has no turn in which the model could correct
 									// broken arguments (#1193).
 									let result = timings::model(infer_provider.infer_attempt(
@@ -1614,11 +1649,7 @@ impl<'a> Executor<'a> {
 								}),
 							)
 							.await;
-						SummaryRace::Completed {
-							result: value.0,
-							retry: value.1,
-							timings: snapshot,
-						}
+						SummaryRace::Completed { result, retry }
 					})
 				},
 			) {
@@ -1636,12 +1667,7 @@ impl<'a> Executor<'a> {
 					)),
 					Err(error) => Err(error),
 				},
-				SummaryRace::Completed {
-					result,
-					retry,
-					timings,
-				} => {
-					timings::merge(timings);
+				SummaryRace::Completed { result, retry } => {
 					plan_retry = retry;
 					result
 				}
@@ -3254,7 +3280,6 @@ impl<'a> Executor<'a> {
 						Provider {
 							result: Result<aidash_domain::provider::ModelResponse>,
 							retry: aidash_application::model_calls::PlanRetry,
-							timings: timings::Snapshot,
 						},
 					}
 					let interruption_watch = self.environment.watch_inference_interruption(run.id, input_seq);
@@ -3268,6 +3293,7 @@ impl<'a> Executor<'a> {
 						store.progress_writer(run, token, attempt)
 					};
 					let task_scope = self.environment.capture_task_scope();
+					let step_times = timings::share();
 					let infer_model = std::sync::Arc::clone(&model);
 					let infer_progress = std::sync::Arc::clone(&progress);
 					let infer_request = request.clone();
@@ -3323,10 +3349,10 @@ impl<'a> Executor<'a> {
 						independent_child_context(),
 						move |child| {
 							Box::pin(async move {
-								let (value, snapshot) =
+								let (result, retry) =
 									aidash_application::ports::execution::worker::run_in_task_scope(
 										provider_scope,
-										timings::capture(async move {
+										step_times.during(async move {
 											let result = timings::model(infer_model.infer_attempt(
 												child,
 												infer_request,
@@ -3343,11 +3369,7 @@ impl<'a> Executor<'a> {
 										}),
 									)
 									.await;
-								StepRace::Provider {
-									result: value.0,
-									retry: value.1,
-									timings: snapshot,
-								}
+								StepRace::Provider { result, retry }
 							})
 						},
 					) {
@@ -3369,8 +3391,7 @@ impl<'a> Executor<'a> {
 							Err(error) => Inference::Interrupted(InterruptionReason::StreamError, error),
 						},
 						StepRace::Revoked(error) => Inference::Interrupted(InterruptionReason::Revoked, error),
-						StepRace::Provider { result, retry, timings } => {
-							timings::merge(timings);
+						StepRace::Provider { result, retry } => {
 							plan_retry = retry;
 							match result {
 								Ok(response) => Inference::Response(Box::new(response)),

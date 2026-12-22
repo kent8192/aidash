@@ -75,11 +75,12 @@ where
 	T: Send + 'static,
 {
 	enum Race<T> {
-		Completed(Result<T>, timings::Snapshot),
+		Completed(Result<T>),
 		Lost,
 		Failed(Error),
 	}
 	let supervisor = admitted.supervisor().clone();
+	let step_times = timings::share();
 	let mut group = TaskGroup::new();
 	if group
 		.try_spawn_root_with_context(
@@ -91,17 +92,17 @@ where
 					let out = slot.clone();
 					task_scope
 						.run(Box::pin(async {
-							let (result, snapshot) = timings::capture(work(child)).await;
+							let result = step_times.during(work(child)).await;
 							*out.lock()
-								.unwrap_or_else(std::sync::PoisonError::into_inner) = Some((result, snapshot));
+								.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
 						}))
 						.await;
-					let (result, snapshot) = slot
+					let result = slot
 						.lock()
 						.unwrap_or_else(std::sync::PoisonError::into_inner)
 						.take()
 						.expect("keepalive work task completed without storing outcome");
-					Race::Completed(result, snapshot)
+					Race::Completed(result)
 				})
 			},
 		)
@@ -140,10 +141,7 @@ where
 	admitted.drain_if_current().await;
 	winner.apply_refusal_note();
 	match winner.value {
-		Race::Completed(result, snapshot) => {
-			timings::merge(snapshot);
-			Ok(Completion::Completed(result))
-		}
+		Race::Completed(result) => Ok(Completion::Completed(result)),
 		Race::Lost => Ok(Completion::Lost),
 		Race::Failed(error) => Err(error),
 	}

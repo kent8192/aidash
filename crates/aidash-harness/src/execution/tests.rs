@@ -974,6 +974,22 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: L
 	.await
 	.unwrap();
 
+	// Calls on tasks of their own time into the parent's step: an overlap
+	// counts once, and an aborted call keeps the time it took.
+	timings::record(RunPhase::ToolCall, 4, async {
+		let finished =
+			tokio::spawn(timings::share().during(timings::tool(sleep(Duration::from_millis(7)))));
+		let aborted =
+			tokio::spawn(timings::share().during(timings::tool(std::future::pending::<()>())));
+		finished.await.unwrap();
+		tick(Duration::from_millis(4)).await;
+		aborted.abort();
+		assert!(aborted.await.unwrap_err().is_cancelled());
+		Ok(())
+	})
+	.await
+	.unwrap();
+
 	// A durable placement wait returns Ok to release the worker. It must
 	// still be distinguishable from an ordinary step without inference.
 	let mut deferred = Scope::new(&leases);
@@ -991,7 +1007,7 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: L
 		.lines()
 		.filter(|line| line.contains("worker step timings"))
 		.collect();
-	assert_eq!(lines.len(), 4, "{output}");
+	assert_eq!(lines.len(), 5, "{output}");
 	assert!(
 		lines[0].contains("lease_ms=23") && lines[0].contains("no_model_reason=\"lease_lost\""),
 		"{output}"
@@ -1014,8 +1030,12 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: L
 	);
 	assert!(lines[2].contains("tool_calls=0"), "{output}");
 	assert!(
-		lines[3].contains("outcome=\"placement_wait\"")
-			&& lines[3].contains("no_model_reason=\"placement_wait\""),
+		lines[3].contains("tool_calls=2") && lines[3].contains("tool_call_ms=11"),
+		"{output}"
+	);
+	assert!(
+		lines[4].contains("outcome=\"placement_wait\"")
+			&& lines[4].contains("no_model_reason=\"placement_wait\""),
 		"{output}"
 	);
 }
