@@ -20,8 +20,10 @@ The Pod helper protocol accepts released versions in majors 2 and 1.
 Unknown optional capabilities and additional fields are safe to advertise.
 
 The base image contains `/opt/aidash/aidash-pod-helper`. The helpers
-init container runs `prepare` to populate /helpers. The other containers
-mount that volume read-only at /.aidash-helpers. The helper also runs
+init container runs `prepare` to populate /helpers. `prepare` writes to the
+scratch volume only after the guard gate opens. The Runner opens the gate
+once it confirmed the UID and the binding of the mounted claim. The other
+containers mount /helpers read-only at /.aidash-helpers. The helper also runs
 directly from the base in the disposable probe, canary and reader Pods.
 
 | Purpose                      | Static helper arguments                                                                                                                                     |

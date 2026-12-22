@@ -711,6 +711,7 @@ async fn run_layer(
 			preservation::pin_inputs(store, &current.layer, placement.fence).await?;
 			let body = aidash_application::ports::capabilities::runner::layer_snapshot(
 				checkpoint,
+				slot.layer.claim_uid.as_deref(),
 				*task_generation,
 				current.layer.base_version_id,
 				current.layer.inherited_version_id,
