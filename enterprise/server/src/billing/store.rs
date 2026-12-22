@@ -161,6 +161,7 @@ pub async fn create_account(pool: &Pool, owner: Uuid, label: &str) -> Result<Bil
 		.pending_change(None)
 		.pending_until(None)
 		.pending_sent_at(None)
+		.pending_sender(None)
 		.limits_revision(0)
 		.finish();
 	let statement = Query::insert()
@@ -192,6 +193,7 @@ pub struct AccountRow {
 	pending_change: Option<Uuid>,
 	pending_until: Option<DateTime<Utc>>,
 	pending_sent_at: Option<DateTime<Utc>>,
+	pending_sender: Option<String>,
 }
 
 impl AccountRow {
@@ -215,9 +217,14 @@ impl AccountRow {
 		self.pending_change
 			.filter(|_| self.pending_until.is_some_and(|until| until <= now))
 	}
+
+	/// Whether the change in flight went out through the processor `name`.
+	pub fn sent_through(&self, name: &str) -> bool {
+		self.pending_sender.as_deref() == Some(name)
+	}
 }
 
-const ACCOUNT_COLUMNS: [&str; 9] = [
+const ACCOUNT_COLUMNS: [&str; 10] = [
 	"id",
 	"owner_identity",
 	"label",
@@ -227,6 +234,7 @@ const ACCOUNT_COLUMNS: [&str; 9] = [
 	"pending_change",
 	"pending_until",
 	"pending_sent_at",
+	"pending_sender",
 ];
 
 fn next_revision() -> SimpleExpr {
@@ -251,18 +259,20 @@ pub async fn begin_tier_change(
 			.value(Alias::new("pending_change"), change)
 			.value(Alias::new("pending_until"), until)
 			.value(Alias::new("pending_sent_at"), None::<DateTime<Utc>>)
+			.value(Alias::new("pending_sender"), None::<String>)
 			.value_expr(Alias::new("limits_revision"), next_revision())
 			.and_where(Expr::col("id").eq(Expr::value(account))),
 	)
 	.await
 }
 
-/// Records that `change` goes to the processor now. It no longer lapses: only
+/// Records that `change` goes to the processor `sender` now. It no longer lapses: only
 /// [`end_tier_change`] ends it. The caller holds the account.
 pub async fn send_tier_change(
 	tx: &mut dyn TransactionExecutor,
 	account: Uuid,
 	change: Uuid,
+	sender: &str,
 	now: DateTime<Utc>,
 	until: DateTime<Utc>,
 ) -> Result<()> {
@@ -272,6 +282,7 @@ pub async fn send_tier_change(
 			.table(Alias::new(BillingAccount::table_name()))
 			.value(Alias::new("pending_until"), until)
 			.value(Alias::new("pending_sent_at"), now)
+			.value(Alias::new("pending_sender"), sender.to_owned())
 			.and_where(Expr::col("id").eq(Expr::value(account)))
 			.and_where(Expr::col("pending_change").eq(Expr::value(change))),
 	)
@@ -305,6 +316,7 @@ pub async fn end_tier_change(
 			.value(Alias::new("pending_change"), None::<Uuid>)
 			.value(Alias::new("pending_until"), None::<DateTime<Utc>>)
 			.value(Alias::new("pending_sent_at"), None::<DateTime<Utc>>)
+			.value(Alias::new("pending_sender"), None::<String>)
 			.value_expr(Alias::new("limits_revision"), next_revision())
 			.and_where(Expr::col("id").eq(Expr::value(account)))
 			.and_where(Expr::col("pending_change").eq(Expr::value(change))),

@@ -7,14 +7,13 @@
 //! and Dedicated. Metering of a Tenant stops while a Tenant Deletion is
 //! recorded for it, and the records outlive the Tenant's purge until the
 //! Deployment's retention period ends. Egress gateway bytes are not metered.
-use super::settings::Settings;
+use super::service::Billing;
 use super::store;
 use aidash_application::usage::{PodTime, StorageSample, UsageEvents};
 use aidash_server::database::native::Pool;
 use aidash_server::store::Store;
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -55,20 +54,14 @@ const TICK: Duration = Duration::from_secs(3600);
 
 /// One pass of the hourly service: the day's storage sample, taken once per
 /// UTC day, the retention sweep, and the Tier changes without a known outcome.
+/// `billing` is what serves the requests, so that a Tier change is settled with
+/// the processor that got it.
 pub async fn maintain(
 	store: Store,
-	settings: Settings,
+	billing: Billing,
 	mut stopping: watch::Receiver<bool>,
 ) -> aidash_server::Result<()> {
 	let mut sampled = None::<NaiveDate>;
-	let billing = super::service::Billing {
-		pool: store.control_pool.clone(),
-		settings: Arc::new(settings.clone()),
-		payments: Arc::new(super::payments::Mirror {
-			pool: store.control_pool.clone(),
-		}),
-		nodes: Arc::new(super::nodes::StoredNodes(store.control_pool.clone())),
-	};
 	loop {
 		if *stopping.borrow() {
 			return Ok(());
@@ -87,7 +80,7 @@ pub async fn maintain(
 		}
 		if let Err(error) = store::sweep(
 			&store.control_pool,
-			cutoff(now, settings.usage_retention_years),
+			cutoff(now, billing.settings.usage_retention_years),
 			now,
 		)
 		.await

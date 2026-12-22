@@ -45,6 +45,9 @@ pub struct BillingAccount {
 	/// limits until its outcome is known, however long that takes.
 	#[field(null = true)]
 	pub pending_sent_at: Option<DateTime<Utc>>,
+	/// The processor it was sent to, the only one that can tell its outcome.
+	#[field(field_type = "text", null = true)]
+	pub pending_sender: Option<String>,
 	/// Counts what changed the account's limits, so that a decision made from
 	/// an earlier read of the Subscription can tell that it is out of date.
 	#[field(default = 0)]

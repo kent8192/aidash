@@ -71,6 +71,10 @@ impl Subscription {
 
 #[async_trait]
 pub trait PaymentState: Send + Sync {
+	/// A lasting name of this processor. A Tier change that went out carries it,
+	/// because no other processor knows what became of that change.
+	fn name(&self) -> &'static str;
+
 	/// The Subscription of `account`, from state Aidash already holds.
 	async fn subscription(&self, account: Uuid) -> Result<Option<Subscription>>;
 
@@ -102,17 +106,16 @@ pub struct Mirror {
 
 #[async_trait]
 impl PaymentState for Mirror {
+	fn name(&self) -> &'static str {
+		"mirror"
+	}
+
 	async fn subscription(&self, account: Uuid) -> Result<Option<Subscription>> {
 		super::store::subscription(&self.pool, account).await
 	}
 
 	async fn change_tier(&self, _: Uuid, _: &str) -> Result<()> {
 		Err(Error::Conflict("payment_processor_unavailable".into()))
-	}
-
-	/// This port sends no change, so none can still take effect.
-	async fn reconcile_tier(&self, _: Uuid) -> Result<()> {
-		Ok(())
 	}
 }
 
@@ -139,6 +142,10 @@ impl FakePayments {
 
 #[async_trait]
 impl PaymentState for FakePayments {
+	fn name(&self) -> &'static str {
+		"fake"
+	}
+
 	async fn subscription(&self, account: Uuid) -> Result<Option<Subscription>> {
 		Ok(self.subscriptions.lock().unwrap().get(&account).cloned())
 	}

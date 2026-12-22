@@ -1273,6 +1273,9 @@ async fn admission_decides_from_held_state_and_dedicated_admits_everything(
 	struct ProcessorDown(Subscription);
 	#[async_trait::async_trait]
 	impl PaymentState for ProcessorDown {
+		fn name(&self) -> &'static str {
+			"test"
+		}
 		async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
 			Ok(Some(self.0.clone()))
 		}
@@ -1495,6 +1498,9 @@ struct DelayedTier {
 }
 #[async_trait::async_trait]
 impl PaymentState for DelayedTier {
+	fn name(&self) -> &'static str {
+		"test"
+	}
 	async fn subscription(&self, account: Uuid) -> aidash_server::Result<Option<Subscription>> {
 		store::subscription(&self.pool, account).await
 	}
@@ -1605,6 +1611,9 @@ struct DelayedRead {
 }
 #[async_trait::async_trait]
 impl PaymentState for DelayedRead {
+	fn name(&self) -> &'static str {
+		"test"
+	}
 	async fn subscription(&self, account: Uuid) -> aidash_server::Result<Option<Subscription>> {
 		let subscription = store::subscription(&self.pool, account).await;
 		self.entered.notify_one();
@@ -1721,6 +1730,9 @@ struct SilentProcessor {
 }
 #[async_trait::async_trait]
 impl PaymentState for SilentProcessor {
+	fn name(&self) -> &'static str {
+		"test"
+	}
 	async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
 		if let Some((pool, account)) = &self.expire {
 			expire_tier_change(pool, *account).await;
@@ -1822,10 +1834,37 @@ async fn a_sent_tier_change_limits_the_account_until_the_processor_settles_it(
 	);
 	assert_eq!(silent.changes.load(std::sync::atomic::Ordering::SeqCst), 1);
 
+	// The hourly pass settles it with the processor that got the change. One
+	// that never saw it cannot, whatever it would answer.
 	silent
 		.settled
 		.store(true, std::sync::atomic::Ordering::SeqCst);
-	service.reconcile_tier_changes().await.unwrap();
+	let pass = async |payments: Arc<dyn PaymentState>| {
+		let (stop, stopping) = tokio::sync::watch::channel(false);
+		let service = Billing {
+			pool: d.control().clone(),
+			settings: settings.clone(),
+			payments,
+			nodes: Arc::new(aidash_enterprise_server::billing::nodes::StoredNodes(
+				d.control().clone(),
+			)),
+		};
+		let (ended, ()) = tokio::join!(
+			aidash_enterprise_server::billing::meter::maintain(
+				d.federation.store.clone(),
+				service,
+				stopping,
+			),
+			async { stop.send(true).unwrap() },
+		);
+		ended.unwrap();
+	};
+	pass(Arc::new(Mirror {
+		pool: d.control().clone(),
+	}))
+	.await;
+	assert_eq!(pending().await.as_deref(), Some("small"));
+	pass(silent).await;
 	assert_eq!(pending().await, None);
 	d.finish().await;
 }
@@ -3723,6 +3762,9 @@ async fn the_covering_tier_caps_schedules_on_cloud_only(
 	struct Held(Option<Subscription>);
 	#[async_trait::async_trait]
 	impl PaymentState for Held {
+		fn name(&self) -> &'static str {
+			"test"
+		}
 		async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
 			Ok(self.0.clone())
 		}

@@ -280,13 +280,14 @@ impl Billing {
 					return Err(Error::Conflict("tier_change_expired".into()));
 				}
 				let until = now + Duration::seconds(TIER_CHANGE_PENDING_SECONDS);
-				store::send_tier_change(tx, account, change, now, until).await
+				store::send_tier_change(tx, account, change, self.payments.name(), now, until).await
 			})
 			.await
 	}
 
 	/// Asks the processor what became of a change that `row`'s account sent and
-	/// nobody waits for any more, then ends it.
+	/// nobody waits for any more, then ends it. A change that went out through
+	/// another processor stays: this one cannot tell what became of it.
 	async fn settle_tier_change(
 		&self,
 		outside: &mut OutsideTx,
@@ -296,6 +297,11 @@ impl Billing {
 		let Some(change) = row.unsettled_change(Utc::now()) else {
 			return Ok(());
 		};
+		if !row.sent_through(self.payments.name()) {
+			return Err(Error::Unavailable(
+				"another payment processor has this Tier change".into(),
+			));
+		}
 		outside
 			.deadline(TIER_CALL_LIMIT)
 			.run(dispatch_provider(outside, async || {
