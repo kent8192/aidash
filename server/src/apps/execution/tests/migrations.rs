@@ -5304,7 +5304,9 @@ fn schema_words(schema: &Value, words: &mut BTreeSet<String>) {
 	}
 }
 
-/// The database and Rust admit the same values of every versioned policy.
+/// The database and Rust admit the same stored values of every versioned policy,
+/// omission and `null` included. The database judges what registration wrote, so
+/// the Rust side is the check on a stored Source, not on a submitted one.
 #[rstest]
 #[tokio::test]
 async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: MigrationFixture) {
@@ -5320,7 +5322,7 @@ async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: Mi
 	fixture.migrate().await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let agent = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work"});
-	let source = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null}});
+	let source = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null},"query":"accepted-inputs-first@1"});
 	let agent_schema = serde_json::to_value(schemars::schema_for!(AgentBindings)).unwrap();
 	let source_schema = serde_json::to_value(schemars::schema_for!(SourceDeclaration)).unwrap();
 	let policies = |table: &'static [(&'static str, OnRegister)]| {
@@ -5355,15 +5357,20 @@ async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: Mi
 		words.insert("unknown@99".into());
 		for field in fields {
 			let mut admitted = 0;
-			let candidates = words.iter().map(|word| (word.as_str(), json!(word)));
-			for (word, value) in candidates.chain([("null", Value::Null)]) {
+			let candidates = words.iter().map(|word| (word.as_str(), Some(json!(word))));
+			for (word, value) in candidates.chain([("null", Some(Value::Null)), ("omitted", None)])
+			{
 				let mut config = minimal.clone();
-				// Exposure names its version beside its budgets.
-				config[field] = if field == "exposure" && !value.is_null() {
-					json!({ "version": value })
-				} else {
-					value
-				};
+				match value {
+					None => {
+						config.as_object_mut().unwrap().remove(field);
+					}
+					// Exposure names its version beside its budgets.
+					Some(value) if field == "exposure" && !value.is_null() => {
+						config[field] = json!({ "version": value });
+					}
+					Some(value) => config[field] = value,
+				}
 				let (rust, arguments) = if is_agent {
 					(
 						serde_json::from_value::<AgentBindings>(config.clone())
@@ -5373,13 +5380,20 @@ async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: Mi
 				} else {
 					(
 						serde_json::from_value::<SourceDeclaration>(config.clone())
-							.is_ok_and(|source| source.validate().is_ok()),
+							.is_ok_and(|source| source.validate_admitted().is_ok()),
 						vec![config, json!("workspace_retrieval")],
 					)
 				};
 				let sql = contract_accepts(&pool, validator, arguments).await;
 				if rust != sql {
 					differences.insert((field, word.to_owned(), sql));
+				}
+				// Agreement alone would also hold if both read these as a policy.
+				if field == "query" && matches!(word, "null" | "omitted") {
+					assert!(
+						!rust && !sql,
+						"a stored Source with {word} {field} was admitted"
+					);
 				}
 				admitted += usize::from(rust);
 			}

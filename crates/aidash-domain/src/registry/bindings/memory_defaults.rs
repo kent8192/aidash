@@ -16,27 +16,39 @@ pub fn is_internal_role(entry: &Entry) -> bool {
 		&& definitions().is_ok_and(|entries| entries.contains(entry))
 }
 
-/// Recognize the complete canonical provider, not just its reserved name.
-pub fn is_builtin_memory(entry: &Entry) -> bool {
-	if entry.id != MEMORY_ID {
-		return false;
-	}
-	let Ok(Some(mut canonical)) = definition(MEMORY_ID, &entry.version) else {
-		return false;
+/// The complete built-in Memory of this release, then of the earlier ones. Runs
+/// pin the exact bytes they were admitted with: the retired Query Policy until
+/// #2135, and before that also the per-call caps.
+fn canonical_forms() -> Result<Vec<Entry>> {
+	let Some(served) = definition(MEMORY_ID, VERSION)? else {
+		return Ok(vec![]);
 	};
-	if entry == &canonical {
-		return true;
-	}
-	// Runs pin the exact bytes they were admitted with: the retired Query Policy
-	// until #2135, and before that also the per-call caps. Only a complete
-	// historical definition gets the built-in closure.
-	canonical.config["context_source"]["query"] = serde_json::json!("task-inputs@1");
-	if entry == &canonical {
-		return true;
-	}
-	canonical.config["policy"]["bounds"]["max_model_tokens"] = serde_json::json!(65_536);
-	canonical.config["policy"]["bounds"]["max_cost_micros"] = serde_json::json!(1_000_000);
-	entry == &canonical
+	let mut retired_query = served.clone();
+	retired_query.config["context_source"]["query"] = serde_json::json!("task-inputs@1");
+	let mut per_call_caps = retired_query.clone();
+	let bounds = &mut per_call_caps.config["policy"]["bounds"];
+	bounds["max_model_tokens"] = serde_json::json!(65_536);
+	bounds["max_cost_micros"] = serde_json::json!(1_000_000);
+	Ok(vec![served, retired_query, per_call_caps])
+}
+
+/// Recognize the complete canonical provider, not just its reserved name. Only a
+/// complete historical definition gets the built-in closure.
+pub fn is_builtin_memory(entry: &Entry) -> bool {
+	entry.id == MEMORY_ID && canonical_forms().is_ok_and(|forms| forms.contains(entry))
+}
+
+/// [`is_builtin_memory`] for a saved descriptor, which keeps only the digests.
+pub fn describes_builtin_memory(provider: &crate::semantic::remote::Provider) -> bool {
+	use crate::registry::rules::digest;
+	provider.entry.id == MEMORY_ID
+		&& provider.entry.version == VERSION
+		&& canonical_forms().is_ok_and(|forms| {
+			forms.iter().any(|form| {
+				digest(&serde_json::json!(form)) == provider.digest
+					&& digest(&form.config) == provider.configuration_digest
+			})
+		})
 }
 
 /// What a Run compares with the digest it pinned. The Node serves the built-in
