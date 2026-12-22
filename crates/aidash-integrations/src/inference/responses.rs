@@ -303,6 +303,9 @@ pub(super) fn openrouter_request_body(
 	if let Some(session) = session {
 		body["session_id"] = json!(session);
 	}
+	if config.explicit_cache_only() {
+		body["prompt_cache_options"] = json!({"mode": "explicit"});
+	}
 	Ok(body)
 }
 

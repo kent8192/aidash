@@ -295,14 +295,20 @@ fn response_media(part: &Value) -> Result<ContentPart, Failure> {
 
 /// A Responses audio part is the nested Chat part and nothing else. The API
 /// also reads `audio_url`, a sibling `format` and a PCM `sample_rate`, which
-/// the adapter never sends, so they are outside the signed authority.
+/// the adapter never sends, so they are outside the signed authority. So is a
+/// format the API refuses for every model: no stored model can route it here.
 fn response_audio(part: &Value) -> Result<ContentPart, Failure> {
 	let closed = |value: &Value, keys: [&str; 2]| {
 		value.as_object().is_some_and(|fields| {
 			fields.len() == keys.len() && keys.iter().all(|key| fields.contains_key(*key))
 		})
 	};
-	if !closed(part, ["type", "input_audio"]) || !closed(&part["input_audio"], ["data", "format"]) {
+	if !closed(part, ["type", "input_audio"])
+		|| !closed(&part["input_audio"], ["data", "format"])
+		|| part["input_audio"]["format"]
+			.as_str()
+			.is_none_or(aidash_domain::model::responses_refuses_audio)
+	{
 		return Err(Failure::ClaimViolation);
 	}
 	media(part)

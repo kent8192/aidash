@@ -207,6 +207,12 @@ impl FramedMessage {
 		}
 	}
 
+	/// Whether a transport has a message of its own to send for this one.
+	/// Provider activity travels beside the turns and has neither.
+	fn says_something(&self) -> bool {
+		!matches!(self.content, FramedContent::Null) || self.tool_calls.is_some()
+	}
+
 	fn mark_last_text(&mut self) -> bool {
 		self.content.mark_last_text()
 	}
@@ -687,7 +693,7 @@ pub fn build_chat_wire_body(
 		msg.extra.remove(EXPOSURE_KEY);
 		msg.extra.remove(reasoning::RESPONSES_ITEMS_KEY);
 	}
-	messages.retain(|msg| !matches!(msg.content, FramedContent::Null) || msg.tool_calls.is_some());
+	messages.retain(FramedMessage::says_something);
 	if controls.is_openrouter
 		&& controls.explicit_cache_only
 		&& request.cache_breakpoints
@@ -879,7 +885,11 @@ pub fn build_responses_wire_body(
 	// step's position is marked again, as on Chat (ADR 0115).
 	if breakpoints
 		&& controls.explicit_cache_only
-		&& let Some(assistant) = messages.iter().rposition(|m| m.role == "assistant")
+		// Provider activity is framed as a message of its own. It is part of the
+		// same step, not the turn that follows the previous position.
+		&& let Some(assistant) = messages
+			.iter()
+			.rposition(|m| m.role == "assistant" && m.says_something())
 	{
 		mark_last_text_in(&mut messages[..assistant]);
 	}
@@ -1430,6 +1440,31 @@ mod tests {
 		let body = openrouter_body(&tool_steps(2), true);
 		assert_eq!(marked_items(&body), (vec![0, 3, 5], 3));
 		assert_eq!(body["prompt_cache_options"], json!({"mode":"explicit"}));
+	}
+
+	/// Provider activity is framed as an assistant message of its own. It must
+	/// not pass for the turn that follows the previous step's position.
+	#[test]
+	fn provider_activity_never_hides_the_previous_responses_breakpoint() {
+		let mut request = tool_steps(2);
+		let ModelContext::Native(native) = &mut request.context else {
+			unreachable!()
+		};
+		let activity = |id: &str| NativeMessage::ProviderActivity {
+			items: vec![json!({
+				"type":"openrouter:advisor","id":id,"instance_name":"advisor_0",
+				"status":"ok","advice":"observable advice"
+			})],
+		};
+		native.history.insert(2, activity("a1"));
+		native.history.push(activity("a2"));
+		let body = openrouter_body(&request, true);
+		// instructions, task, call, result, activity, call, result, activity,
+		// volatile
+		assert_eq!(marked_items(&body), (vec![0, 3, 6], 3));
+		let input = body["input"].as_array().unwrap();
+		assert_eq!(input[4]["type"], "openrouter:advisor");
+		assert_eq!(input[7]["type"], "openrouter:advisor");
 	}
 
 	/// The next step moves the marker and changes nothing else in the prefix.

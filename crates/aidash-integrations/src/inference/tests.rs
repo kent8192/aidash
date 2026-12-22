@@ -2263,7 +2263,10 @@ fn a_size_refusal_from_a_stream_or_a_plan_is_named_at_the_provider() {
 /// instruction, and it is sent without a cache hit.
 #[test]
 fn journal_rebuild_carries_the_prefix_without_a_cache_hit() {
-	use aidash_domain::{memory::closing::ReplayRequest, model::WireApi};
+	use aidash_domain::{
+		memory::closing::ReplayRequest,
+		model::{CacheMode, WireApi},
+	};
 
 	struct Rebuilt(ReplayRequest);
 
@@ -2372,6 +2375,36 @@ fn journal_rebuild_carries_the_prefix_without_a_cache_hit() {
 		assert_eq!(actual.1, None, "{wire:?}");
 		assert_eq!(actual.0["reasoning_effort"], "low", "{wire:?}");
 		assert!(actual.0.get("prompt_cache_key").is_none(), "{wire:?}");
+		assert!(actual.0.get("prompt_cache_options").is_none(), "{wire:?}");
+
+		// A rebuild has no marker, so an explicit-only route must still be told
+		// not to write a cache entry of its own (ADR 0115).
+		for mode in [CacheMode::Explicit, CacheMode::None] {
+			let mut config = config.clone();
+			config.model_id = "openai/gpt-6.1-terra".into();
+			config.cache_mode = Some(mode);
+			let body = rebuilt_closing_body(&config, &request, "extract facts").unwrap();
+			let fallback = json!({"model": config.model_id});
+			let (sent, _) = closing_replay(
+				&config,
+				wire,
+				fallback,
+				None,
+				&Rebuilt(ReplayRequest {
+					body,
+					session: None,
+				}),
+			)
+			.unwrap();
+			assert_eq!(
+				sent["prompt_cache_options"],
+				json!({"mode":"explicit"}),
+				"{wire:?} {mode:?}"
+			);
+			for marker in ["cache_control", "prompt_cache_breakpoint"] {
+				assert!(!sent.to_string().contains(marker), "{sent}");
+			}
+		}
 	}
 }
 

@@ -222,6 +222,12 @@ const RESPONSES_FAMILIES: &[ResponsesFamily] = &[
 /// provider does.
 const RESPONSES_REFUSED_AUDIO: &[&str] = &["aac", "flac"];
 
+/// Whether OpenRouter's Responses API refuses `input_audio` of this format.
+/// Registration and the Credential Broker both ask here.
+pub fn responses_refuses_audio(format: &str) -> bool {
+	RESPONSES_REFUSED_AUDIO.contains(&format)
+}
+
 /// A wire route that could carry Exposure Entries instead of rebuilding the
 /// Request Head (ADR 0188). Each has its own live probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -480,7 +486,7 @@ impl ModelConfig {
 			.iter()
 			.flat_map(|route| &route.formats)
 			.map(String::as_str)
-			.find(|format| RESPONSES_REFUSED_AUDIO.contains(format))
+			.find(|format| responses_refuses_audio(format))
 	}
 
 	/// The wire API a new definition of this model declares when it names none
