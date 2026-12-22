@@ -18,15 +18,11 @@ impl Authority for SharedAuthority {
 	}
 	async fn validate_origin(&self, source: Uuid) -> aidash_application::Result<()> {
 		if source != self.source {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		match self.state.load(Ordering::SeqCst) {
 			0 => Ok(()),
-			1 => Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)),
+			1 => Err(aidash_application::Error::Forbidden),
 			_ => Err(aidash_application::Error::IdentityStatusUnavailable),
 		}
 	}

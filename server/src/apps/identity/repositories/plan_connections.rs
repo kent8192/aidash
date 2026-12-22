@@ -215,9 +215,7 @@ impl Repository for NativeRepository {
 impl NativeScope {
 	fn owns(&self, value: &PlanConnection) -> Result<()> {
 		if value.tenant != self.owner.tenant || value.subject != self.owner.subject {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -406,9 +404,7 @@ pub async fn pinned(
 		aidash_domain::plan_connections::Failure::NotConnected,
 	))?;
 	if !tenant.is_empty() && pin.tenant != tenant {
-		return Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(crate::Error::Forbidden);
 	}
 	Ok(Pin {
 		connection: pin.plan_connection_id,

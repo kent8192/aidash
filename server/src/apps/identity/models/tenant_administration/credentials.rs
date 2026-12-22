@@ -137,9 +137,7 @@ impl TenantAdministrator {
 		)
 		.await?;
 		if aidash_domain::identity::tenant_administration::is_builtin_agent_subject(subject) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if !matches!(kind, Some(SubjectKind::Service | SubjectKind::Agent)) {
 			return Err(Error::Invalid(
@@ -290,9 +288,7 @@ impl TenantAdministrator {
 					json!({}),
 				)
 				.await?;
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let waiting = crate::database::authority_change::raise(tx, self.tenant()).await?;
 			let held = async {
@@ -333,9 +329,7 @@ impl TenantAdministrator {
 						if row.mapping_id.is_some()
 							|| !routes.on_node(&snapshot, &row.subject, node)?
 						{
-							return Err(Error::Forbidden(
-								aidash_domain::settlement::ForbiddenReason::Unspecified,
-							));
+							return Err(Error::Forbidden);
 						}
 						super::super::AuthorizationDecision::append(
 							tx,

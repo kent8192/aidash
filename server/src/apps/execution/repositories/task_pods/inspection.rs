@@ -320,12 +320,9 @@ pub(super) async fn task_info(
 }
 
 pub(crate) async fn clear(access: &mut Access, space: Uuid, task: Uuid) -> Result<()> {
-	let (thread, status) =
-		task_info(&mut **access.tx, task, true)
-			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+	let (thread, status) = task_info(&mut **access.tx, task, true)
+		.await?
+		.ok_or(Error::Forbidden)?;
 	access.require_thread(thread, "thread.read").await?;
 	access.require_thread(thread, "message.create").await?;
 	if !status.is_terminal() {
@@ -442,7 +439,10 @@ pub(crate) struct SystemChangesPlan(SystemSource);
 enum SystemSource {
 	Ready(Vec<SystemChange>),
 	Copy(Box<super::snapshot::Snapshot>),
-	Volume(Box<TaskPlacement>),
+	Volume {
+		binding: Box<TaskPlacement>,
+		claim_uid: Option<String>,
+	},
 }
 
 pub(crate) async fn prepare_system_changes(
@@ -466,7 +466,7 @@ pub(crate) async fn prepare_system_changes(
 	{
 		return Ok(SystemChangesPlan(SystemSource::Copy(Box::new(copy))));
 	}
-	let binding = match super::volume_placement(&mut **tx, space, task).await {
+	let (binding, claim_uid) = match super::volume_placement(&mut **tx, space, task).await {
 		Err(Error::NotFound(_)) => {
 			if let Some(layer) = TaskLayer::objects()
 				.filter(TaskLayer::field_scratch_space_id().eq(space))
@@ -516,7 +516,10 @@ pub(crate) async fn prepare_system_changes(
 		}
 		result => result?,
 	};
-	Ok(SystemChangesPlan(SystemSource::Volume(Box::new(binding))))
+	Ok(SystemChangesPlan(SystemSource::Volume {
+		binding: Box::new(binding),
+		claim_uid,
+	}))
 }
 
 pub(crate) async fn finish_system_changes(
@@ -526,10 +529,11 @@ pub(crate) async fn finish_system_changes(
 	match plan.0 {
 		SystemSource::Ready(changes) => Ok(changes),
 		SystemSource::Copy(snapshot) => system_changes_of(&snapshot).await,
-		SystemSource::Volume(binding) => {
+		SystemSource::Volume { binding, claim_uid } => {
 			let snapshot = super::snapshot::Snapshot::from_volume(
 				crate::bootstrap::operation_runner(store)?,
 				*binding,
+				claim_uid,
 			);
 			system_changes_of(&snapshot).await
 		}

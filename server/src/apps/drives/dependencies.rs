@@ -209,9 +209,7 @@ async fn entries(
 	prefix: bool,
 ) -> Result<Vec<Entry>> {
 	if !grant.authority().reads(drive.closed, path) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut query = db::snapshot(drive, &grant.tenant, version)?;
 	if prefix {
@@ -236,9 +234,7 @@ async fn entries(
 		if versions[&version] {
 			readable.push(entry)
 		} else if !prefix {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 	}
 	Ok(readable)
@@ -300,9 +296,7 @@ pub(super) async fn lock_and_validate(
 		deps.extend(db::rows::<Dependency>(access.tx.as_mut(), &query).await?);
 	}
 	if deps.len() != observation_ids.len() {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let ids: BTreeSet<_> = deps.iter().map(|d| d.drive_id).collect();
 	let mut nodes = BTreeSet::from([node.to_string()]);
@@ -328,9 +322,7 @@ pub(super) async fn lock_and_validate(
 	}
 	let mut evidence = Vec::new();
 	for dep in deps {
-		let (drive, grant) = locked.get(&dep.drive_id).ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let (drive, grant) = locked.get(&dep.drive_id).ok_or(Error::Forbidden)?;
 		let current =
 			members(&entries(access, drive, grant, drive.head, &dep.path, dep.prefix).await?);
 		for path in dep
@@ -345,16 +337,12 @@ pub(super) async fn lock_and_validate(
 				continue;
 			}
 			if !grant.authority().reads(drive.closed, path) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			if let Some(prior) = expected
 				&& !db::producer_readable(access, &tenant, drive.id, prior.version).await?
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			evidence.push(Evidence {
 				drive_id: drive.id,
@@ -374,12 +362,8 @@ pub(super) async fn lock_and_validate(
 		}
 	}
 	let (drive, grant) = locked
-		.remove(&destination.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?)
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.remove(&destination.ok_or(Error::Forbidden)?)
+		.ok_or(Error::Forbidden)?;
 	Ok((drive, grant, evidence))
 }
 
@@ -394,14 +378,10 @@ pub(super) async fn authorize_evidence(access: &mut Access, evidence: &[Evidence
 		let drive = db::rows::<Drive>(access.tx.as_mut(), &query)
 			.await?
 			.pop()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		let grant = db::grant(access, &NodeName::parse(&drive.node)?).await?;
 		if !grant.authority().reads(drive.closed, &item.path) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		for (version, digest) in [
 			(item.expected_version, item.expected_digest.as_ref()),
@@ -410,9 +390,7 @@ pub(super) async fn authorize_evidence(access: &mut Access, evidence: &[Evidence
 			if let (Some(version), Some(digest)) = (version, digest) {
 				let entry = db::file(access, &drive, &grant, &item.path, Some(version)).await?;
 				if &entry.file.digest != digest {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 			}
 		}

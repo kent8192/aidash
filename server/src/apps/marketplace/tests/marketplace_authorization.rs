@@ -1915,10 +1915,16 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 		&b,
 		"POST",
 		&root_path,
-		json!({"expected_revision":1,"config":{},"bindings":bindings,"idempotency_key":Uuid::new_v4()}),
+		json!({"expected_revision":1,"config":{"projection_version":null,"harness_contract":null},"bindings":bindings,"idempotency_key":Uuid::new_v4()}),
 	)
 	.await;
 	assert_eq!(next.0, 200, "{next:?}");
+	// The installed copy names its policies even where the installer nulls them.
+	assert_eq!(next.1["entry"]["config"]["projection_version"], "native");
+	assert_eq!(
+		next.1["entry"]["config"]["harness_contract"],
+		"structured@4"
+	);
 	assert_eq!(next.1["revision"], 2);
 	assert_eq!(next.1["approved"], false);
 	assert_eq!(next.1["installation"]["active_revision"], 1);

@@ -39,9 +39,7 @@ impl Fixture {
 	fn require(&mut self, action: &str) -> Result<()> {
 		self.operations.push(action.into());
 		if self.denied == Some(action) {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -177,6 +175,7 @@ fn request<'a>(reference: &'a EntityRef, kind: &'a str) -> ConversationRequest<'
 		target_kind: kind,
 		node: None,
 		scratch_space_id: None,
+		share_intended: false,
 	}
 }
 
@@ -249,7 +248,7 @@ async fn denial_stops_before_the_protected_effect_and_delegation(
 	let mut scope = Fixture::new("node");
 	scope.denied = Some(denied);
 	let result = conversation(&mut scope, request(&reference, "node")).await;
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert!(!scope.operations.iter().any(|op| op == effect));
 	assert!(!scope.operations.iter().any(|op| op == "delegate"));
 }

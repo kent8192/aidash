@@ -24,6 +24,9 @@ impl Ending {
 	}
 }
 
+/// How long the board keeps an ended Card.
+pub const RECENT_DAYS: i64 = 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "KanbanColumn")]
@@ -33,6 +36,38 @@ pub enum Column {
 	Doing,
 	Stuck,
 	Ended,
+}
+
+/// Progress depends on the leaves of the wait chain. A waiter can
+/// progress when any of the Tasks it observes can advance.
+#[derive(Default)]
+pub struct Progress {
+	pub independent: std::collections::BTreeSet<uuid::Uuid>,
+	pub waits: std::collections::BTreeMap<uuid::Uuid, Vec<uuid::Uuid>>,
+	pub blocked: std::collections::BTreeSet<uuid::Uuid>,
+}
+
+impl Progress {
+	pub fn stalled(&self, root: uuid::Uuid) -> bool {
+		if self.blocked.contains(&root) {
+			return true;
+		}
+		if self.blocked.is_empty() || !self.independent.is_empty() {
+			return false;
+		}
+		let mut stuck = self.blocked.clone();
+		loop {
+			let before = stuck.len();
+			for (&task, dependencies) in &self.waits {
+				if dependencies.is_empty() || dependencies.iter().all(|id| stuck.contains(id)) {
+					stuck.insert(task);
+				}
+			}
+			if before == stuck.len() {
+				return self.waits.keys().all(|task| stuck.contains(task));
+			}
+		}
+	}
 }
 
 pub struct CardState {
@@ -80,6 +115,9 @@ pub struct Card {
 	pub ending: Option<Ending>,
 	pub open_questions: u64,
 	pub open_approvals: u64,
+	/// Only content-free summaries cross the Card boundary.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub interventions: Vec<crate::intervention::Summary>,
 	pub tasks_by_status: std::collections::BTreeMap<String, u64>,
 	pub last_changed_at: chrono::DateTime<chrono::Utc>,
 	pub closed_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -96,7 +134,7 @@ pub struct Card {
 	pub playbooks: Option<super::playbooks::PlaybookView>,
 	/// True when any Deliverable produced under this Card's Root Task has a
 	/// confirmed Deliverable Taint, including on already-closed Roots
-	/// (ADR 0173, ADR 0238, #1510). Never auto-reopens the closed Thread.
+	/// (ADR 0173, ADR 0253, #1510). Never auto-reopens the closed Thread.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub has_tainted_deliverables: bool,
 }
@@ -166,6 +204,21 @@ impl Board {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_team_wait_depends_on_the_remaining_live_leaves() {
+		use uuid::Uuid;
+		let [root, lead, reader, other] = [(); 4].map(|_| Uuid::new_v4());
+		let mut work = Progress::default();
+		work.waits.insert(root, vec![lead]);
+		work.waits.insert(lead, vec![reader]);
+		work.blocked.insert(reader);
+		assert!(work.stalled(root));
+		work.independent.insert(other);
+		assert!(!work.stalled(root));
+		work.blocked.insert(root);
+		assert!(work.stalled(root));
+	}
 
 	#[test]
 	fn card_column_follows_root_lifecycle_and_human_work() {

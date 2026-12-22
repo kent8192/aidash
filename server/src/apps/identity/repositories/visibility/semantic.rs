@@ -17,7 +17,11 @@ impl SemanticDisclosureScope for NativeReads<'_> {
 	async fn unit(&mut self, id: Uuid, thread: Uuid) -> Result<Option<String>> {
 		let mut lease = crate::semantic::service::Lease::Inherited(self.access);
 		match crate::apps::knowledge::repositories::units::text(&mut lease, id, thread).await {
-			Err(crate::Error::Forbidden(_) | crate::Error::Conflict(_)) => Ok(None),
+			Err(
+				crate::Error::Forbidden
+				| crate::Error::ForbiddenBecause(_)
+				| crate::Error::Conflict(_),
+			) => Ok(None),
 			result => result.map_err(Into::into),
 		}
 	}

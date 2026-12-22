@@ -20,9 +20,7 @@ pub async fn authority(scope: &dyn StreamAuthorityStore, thread: Option<Uuid>) -
 	let current = scope.current(thread).await?.ok_or(Error::Unauthorized)?;
 	if current.mapping_id.is_some() {
 		if current.mapping_enabled != Some(true) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		dashboard_status(
 			current
@@ -32,9 +30,7 @@ pub async fn authority(scope: &dyn StreamAuthorityStore, thread: Option<Uuid>) -
 			|issuer| scope.reports_status(issuer),
 		)
 		.map_err(|reason| match reason {
-			DashboardStatusFailure::Forbidden => {
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			}
+			DashboardStatusFailure::Forbidden => Error::Forbidden,
 			DashboardStatusFailure::Unavailable => Error::IdentityStatusUnavailable,
 		})?;
 	}
@@ -43,15 +39,11 @@ pub async fn authority(scope: &dyn StreamAuthorityStore, thread: Option<Uuid>) -
 		bundle: serde_json::from_value(current.document)?,
 	};
 	if !enabled(&snapshot.bundle, scope.subject()) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if let Some(id) = thread {
 		let owner = crate::ports::authorization::threads::ThreadOwner {
-			owner: current.owner_subject.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?,
+			owner: current.owner_subject.ok_or(Error::Forbidden)?,
 			duty_id: current.duty_id,
 			conducted: current.conducted,
 		};
@@ -75,9 +67,7 @@ pub async fn authority(scope: &dyn StreamAuthorityStore, thread: Option<Uuid>) -
 			}
 			// A stream is a person's view, so a Node administrator reads the
 			// Thread's events as a read of the Thread would (#1008, ADR 0140).
-			let node = current.node.as_ref().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let node = current.node.as_ref().ok_or(Error::Forbidden)?;
 			let mut check = super::threads::node_administer(
 				scope.subject().into(),
 				node.clone(),
@@ -90,9 +80,7 @@ pub async fn authority(scope: &dyn StreamAuthorityStore, thread: Option<Uuid>) -
 				|| super::threads::node_administrator_reads(action, &decision, true))
 				&& snapshot.bundle.evaluate(&check).allowed;
 			if !administers {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 		}
 	}
@@ -109,9 +97,7 @@ where
 {
 	let visible = scope.event_threads(thread).await?;
 	if thread.is_some() && visible.is_empty() {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	on_query();
 	let batch = scope.stream_rows(after, thread, &visible).await?;

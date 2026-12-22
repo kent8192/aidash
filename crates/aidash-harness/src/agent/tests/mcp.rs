@@ -278,7 +278,7 @@ async fn sampling_resume_failures_close_the_attempt_and_invocation(
 			matches!(result, Err(Error::Unavailable(message)) if message == "visibility resume failed")
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 	}
 
 	assert_eq!(
@@ -341,7 +341,7 @@ async fn capped_sampling_returns_partial_text_and_max_tokens_without_a_provider_
 	);
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
-	assert_eq!(requests[0].max_output_tokens, 32);
+	assert_eq!(requests[0].max_output_tokens, Some(32));
 	assert_eq!(
 		fixture
 			.backend

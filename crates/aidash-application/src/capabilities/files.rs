@@ -109,9 +109,7 @@ async fn admit(
 				"the Binding belongs to a different Registry Deployment",
 			));
 		}
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let current = scope
 		.entry(&binding.identity.local(), "registry.read")
@@ -320,7 +318,9 @@ pub fn scratch_access_denied(run: Uuid, check: &'static str) -> Error {
 
 fn scratch_check(run: Option<Uuid>, check: &'static str) -> impl FnOnce(Error) -> Error {
 	move |error| match (run, error) {
-		(Some(run), Error::Forbidden(_)) => scratch_access_denied(run, check),
+		(Some(run), Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			scratch_access_denied(run, check)
+		}
 		(_, error) => error,
 	}
 }
@@ -352,9 +352,7 @@ impl PodFileAccess {
 		input: Value,
 	) -> Result<Area> {
 		if run.id != self.run_id {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if scope.policy_revision() != self.policy_revision {
 			return Err(scratch_policy_changed(run.id, name));
@@ -667,14 +665,10 @@ async fn dispatch(
 				.binding_snapshot()?
 				.supports_thread_attachment_selection()
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let mut input = input;
-			let fields = input.as_object_mut().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let fields = input.as_object_mut().ok_or(Error::Forbidden)?;
 			if fields.contains_key("file_id")
 				|| fields.contains_key("scope")
 				|| fields.contains_key("path")
@@ -684,9 +678,7 @@ async fn dispatch(
 					"provide only the attachment_id selector".into(),
 				));
 			}
-			let id = fields.remove("attachment_id").ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let id = fields.remove("attachment_id").ok_or(Error::Forbidden)?;
 			fields.insert("file_id".into(), id);
 			let input: FileRead =
 				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -789,11 +781,7 @@ async fn dispatch(
 				))
 			})??
 		}
-		_ => {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
-		}
+		_ => return Err(Error::Forbidden),
 	}))
 }
 /// The model the Run uses: its Task Model when one was selected, else its
@@ -883,12 +871,17 @@ async fn page_image(
 		aidash_domain::media::PageImageSelection {
 			page_image,
 			page: target.page,
-			source_path: file.path.clone(),
+			origin: match source {
+				Some(source) => aidash_domain::media::PageImageOrigin::ReferenceDocument {
+					path: file.path.clone(),
+					source,
+				},
+				None => aidash_domain::media::PageImageOrigin::Reference {
+					path: file.path.clone(),
+				},
+			},
 			visual: (target.visual != Default::default()).then(|| target.visual.clone()),
 			source_digest: digest,
-			drive_entry: None,
-			thread_attachment: None,
-			reference_document: source,
 		}
 	});
 	result["metadata"] = json!(file);
@@ -1027,9 +1020,7 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 	let text = match std::str::from_utf8(bytes) {
 		Ok(text) => text,
 		Err(error) if error.error_len().is_none() => {
-			std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|_| {
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			})?
+			std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|_| Error::Forbidden)?
 		}
 		Err(_) => {
 			return Err(Error::Invalid(
@@ -1341,9 +1332,7 @@ pub async fn snapshot_message_files(
 	// No count or size cap: Tenant storage bounds the attachments these become
 	// (#1168 decision 12).
 	if !settings(scope, run).await?.core_capabilities.files {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let pod = scope
 		.pod(run)

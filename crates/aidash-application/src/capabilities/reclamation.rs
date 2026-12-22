@@ -20,6 +20,7 @@ struct PendingReferenceRelease {
 	operation: Uuid,
 	dispatch_pending: bool,
 	original: Value,
+	document_job: Value,
 }
 
 fn reference_removing(record: &Record, expired: bool) -> bool {
@@ -46,6 +47,7 @@ fn pending_reference_release(
 		operation,
 		dispatch_pending: record.data["dispatch_pending"] == true,
 		original: record.data["original"].clone(),
+		document_job: record.data["document_job"].clone(),
 	}))
 }
 
@@ -71,27 +73,41 @@ pub async fn reclaim(
 		return Ok(());
 	};
 
-	let observed = runner
-		.request(
-			"POST",
-			&format!("/v1/operations/{}/cancel", pending.operation),
-			None,
-		)
-		.await?;
-	let undispatched_absent = observed["status"] == "absent" && pending.dispatch_pending;
-	if observed["termination_confirmed"] != true && !undispatched_absent {
-		return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
-	}
-	if !undispatched_absent {
-		let original: FileEntry = serde_json::from_value(pending.original.clone())?;
-		let digest = aidash_domain::registry::rules::digest(&json!(["extract/1", id, original]));
-		runner
-			.request(
-				"POST",
-				&format!("/v1/operations/{}/ack", pending.operation),
-				Some(&json!({"digest": digest})),
-			)
+	let path = super::extraction::path(pending.operation);
+	let mut undispatched_absent = false;
+	if !pending.document_job.is_object() {
+		// A row from before the isolated-profile cutover (ADR 0237). No Runner
+		// route can start it any more, so an absence this Runner verifies
+		// settles it; work the Runner still holds, or a Runner refusing until
+		// its drain, keeps the row and its bytes.
+		if runner.request("GET", &path, None).await?["status"] != "absent" {
+			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+		}
+	} else {
+		let body = super::extraction::cancel_body(&json!({
+			"instance": pending.instance,
+			"document_job": pending.document_job,
+		}))?;
+		let observed = runner
+			.request("POST", &format!("{path}/cancel"), Some(&body))
 			.await?;
+		undispatched_absent = observed["status"] == "absent" && pending.dispatch_pending;
+		if observed["termination_confirmed"] != true && !undispatched_absent {
+			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+		}
+		if !undispatched_absent && observed["acknowledged"] != true {
+			let receipt = super::extraction::verify(pending.operation, observed)?;
+			let proof = super::extraction::proof(
+				receipt["result_digest"].as_str().ok_or(Error::Forbidden)?,
+			);
+			if runner
+				.request("POST", &format!("{path}/ack"), Some(&proof))
+				.await?["acknowledged"]
+				!= true
+			{
+				return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+			}
+		}
 	}
 
 	let mut scope = repository.begin().await?;
@@ -154,16 +170,12 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 			}
 			for value in record.data["chunks"]
 				.as_object()
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?
+				.ok_or(Error::Forbidden)?
 				.values()
 			{
 				files.push(serde_json::from_value::<FileEntry>(value.clone())?);
 			}
-			let reserved = record.data["reserved"].as_i64().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let reserved = record.data["reserved"].as_i64().ok_or(Error::Forbidden)?;
 			release_quota = reserved;
 			if record.state != "committed" {
 				record.state = "expired".into();
@@ -179,9 +191,7 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 			}
 			// Only pre-tus References own staging chunks.
 			if let Some(chunks) = record.data.get_mut("chunks") {
-				for chunk in chunks.as_array().ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))? {
+				for chunk in chunks.as_array().ok_or(Error::Forbidden)? {
 					files.push(serde_json::from_value::<FileEntry>(chunk["file"].clone())?);
 				}
 				*chunks = json!([]);
@@ -225,11 +235,7 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 			record.state = "expired".into();
 			record.expires_at = None;
 		}
-		_ => {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
-		}
+		_ => return Err(Error::Forbidden),
 	}
 	for file in files {
 		// A transfer/reference record may delete its own provisional objects
@@ -238,9 +244,7 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 		if let Some(kind) = kind {
 			let expected = provisional_kind(&record.kind, &kind);
 			if !expected {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			scope.erase(&record.tenant, file.file_id).await?;
 		}

@@ -182,9 +182,7 @@ impl PendingObject {
 		self.written = self
 			.written
 			.checked_add(bytes.len() as u64)
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		if self.written > self.size {
 			return Err(Error::Conflict("OBJECT_SIZE_CHANGED".into()));
 		}
@@ -224,9 +222,7 @@ impl PendingObject {
 
 	fn require_tenant(&self, tenant: &str) -> Result<()> {
 		if tenant != self.tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -898,9 +894,7 @@ impl Runtime {
 				let digest = hash
 					.parse()
 					.map_err(|_| Error::Conflict("invalid object ownership intent".into()))?;
-				let tenant = intent["tenant"].as_str().ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				let tenant = intent["tenant"].as_str().ok_or(Error::Forbidden)?;
 				let lock = format!("core-blob:{tenant}:{hash}");
 				let acquired: bool = crate::database::native::query_scalar(
 					&Query::select()
@@ -1069,30 +1063,6 @@ impl Runtime {
 				kind,
 				size,
 				grandfather_existing,
-				conversion_credit: 0,
-			},
-		)
-		.await
-	}
-	/// Exact retained-operation receipt owner only; this does not admit execution.
-	pub(crate) async fn begin_object_in(
-		&self,
-		tx: &mut crate::database::native::Transaction,
-		tenant: &str,
-		id: Uuid,
-		area: Option<Uuid>,
-		kind: &str,
-		size: u64,
-	) -> Result<PendingObject> {
-		self.begin_object_with_quota(
-			tx,
-			tenant,
-			ObjectReservation {
-				id,
-				area,
-				kind,
-				size,
-				grandfather_existing: false,
 				conversion_credit: 0,
 			},
 		)

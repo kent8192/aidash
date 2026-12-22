@@ -48,3 +48,37 @@ def test_wheel_install_checks_publication_space_before_pip(tmp_path, monkeypatch
     assert refusal['code'] == 'wheel_disk_full'
     assert (refusal['needed_bytes'], refusal['free_bytes']) == (needed, free)
     assert str(needed) in refusal['message'] and str(free) in refusal['message']
+
+
+def test_wheel_install_publishes_package_and_manifest(tmp_path, monkeypatch, capsys):
+    import subprocess
+    from sandbox_test_binary import sandbox_binary
+
+    wheel = tmp_path / 'example-1.0-py3-none-any.whl'
+    with zipfile.ZipFile(wheel, 'w') as archive:
+        archive.writestr('example.py', 'value = 42')
+        archive.writestr('example-1.0.dist-info/METADATA', 'Metadata-Version: 2.1\nName: example\nVersion: 1.0\n')
+        archive.writestr('example-1.0.dist-info/WHEEL', 'Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n')
+        archive.writestr('example-1.0.dist-info/RECORD', '')
+    request = dict(image='sandbox', wheels=[dict(path=str(wheel), filename=wheel.name,
+                                                  sha256=hashlib.sha256(wheel.read_bytes()).hexdigest())])
+    installer = Path(__file__).with_name('install.py')
+    monkeypatch.setattr('sys.argv', [str(installer), base64.b64encode(json.dumps(request).encode()).decode()])
+    relative = Path.is_relative_to
+    monkeypatch.setattr(Path, 'is_relative_to', lambda path, other: relative(
+        path, tmp_path if other == '/references/.packages' else other))
+    run = subprocess.run
+
+    def guest_run(args, **kwargs):
+        if args[0] == '/opt/aidash/aidash-sandbox-tools':
+            args = [sandbox_binary(), *args[1:]]
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', guest_run)
+    monkeypatch.setattr('pathlib.Path', lambda *args: tmp_path if args == ('/work',) else Path(*args))
+    runpy.run_path(str(installer), run_name='__main__')
+    report = json.loads(capsys.readouterr().out)
+    assert report['outcome'] == 'installed'
+    overlay = tmp_path / '.aidash-python'
+    assert json.loads((overlay / 'manifest.json').read_text()) == report
+    assert (overlay / 'site-packages/example.py').read_text() == 'value = 42'

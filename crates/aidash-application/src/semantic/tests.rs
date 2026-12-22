@@ -185,11 +185,7 @@ impl SemanticIndexingRepository for Fixture {
 	async fn restore(&self, _: Uuid, _: &Value) -> Result<Box<dyn SemanticIndexingSession>> {
 		self.record("restore")?;
 		match self.0.lock().unwrap().restore_denial {
-			Some("forbidden") => {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
-			}
+			Some("forbidden") => return Err(Error::Forbidden),
 			Some("unauthorized") => return Err(Error::Unauthorized),
 			Some("missing") => return Err(Error::NotFound("identity".into())),
 			_ => {}
@@ -227,9 +223,7 @@ impl SemanticIndexingSession for Session {
 	async fn thread_write(&mut self, _: Uuid) -> Result<()> {
 		self.fixture.record("thread")?;
 		if self.fixture.0.lock().unwrap().thread_denied {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}

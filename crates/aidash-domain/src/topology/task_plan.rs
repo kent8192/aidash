@@ -61,7 +61,7 @@ pub struct TaskDependency {
 	/// Persistent evidence accepted for this particular handoff.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub version: Option<Uuid>,
-	/// Generation-time Deliverable IDs bound to this dependency (ADR 0238, #1510).
+	/// Generation-time Deliverable IDs bound to this dependency (ADR 0253, #1510).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub consumed_deliverables: Vec<crate::settlement::DeliverableId>,
 }

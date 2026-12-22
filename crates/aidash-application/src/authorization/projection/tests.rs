@@ -150,9 +150,7 @@ impl ThreadProjection for Scope {
 		if self.require_allowed {
 			Ok(())
 		} else {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		}
 	}
 	async fn decide(&mut self, _: &Resource, action: &str) -> Result<bool> {
@@ -493,7 +491,7 @@ async fn thread_read_denial_precedes_any_snapshot_rows_or_membership_write(mut s
 	scope.require_allowed = false;
 	assert!(matches!(
 		snapshot(&mut scope, Uuid::from_u128(1), None).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls, vec!["thread", "require"]);
 	assert!(scope.tracked.is_empty());

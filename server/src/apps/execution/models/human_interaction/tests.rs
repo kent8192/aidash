@@ -66,9 +66,8 @@ fn local_run_record(
 		provider_container: None,
 		step: 0,
 		revision: 0,
-		error: None,
+		causes: serde_json::json!({}).into(),
 		lease_owner: None,
-		lease_until: None,
 		created_at: Utc::now(),
 		updated_at: Utc::now(),
 		observed_input_seq: 0,
@@ -881,7 +880,7 @@ async fn transfer_rejects_remote_and_cancelled_runs_without_mutating_requests(
 			.unwrap();
 		assert!(matches!(
 			HumanRequest::transfer_questions(tx.as_mut(), local_from.id, remote_to.id).await,
-			Err(crate::Error::Forbidden(_))
+			Err(crate::Error::Forbidden)
 		));
 		assert!(matches!(
 			HumanRequest::transfer_questions(tx.as_mut(), local_from.id, cancelled_to.id).await,

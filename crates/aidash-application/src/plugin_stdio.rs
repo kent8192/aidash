@@ -407,9 +407,7 @@ impl RunStdio {
 		if run == self.run {
 			Ok(())
 		} else {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		}
 	}
 
@@ -540,7 +538,12 @@ impl RunStdio {
 		if !admitted {
 			match self.host.admit_call().await {
 				Ok(()) => {}
-				Err(Error::Forbidden(_) | Error::Unauthorized | Error::AuthorityRefused(_)) => {
+				Err(
+					Error::Forbidden
+					| Error::ForbiddenBecause(_)
+					| Error::Unauthorized
+					| Error::AuthorityRefused(_),
+				) => {
 					return Err(Setup::new(REFUSED));
 				}
 				Err(Error::Refused(code)) => return Err(Setup::Cause(code.to_ascii_lowercase())),

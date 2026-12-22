@@ -35,9 +35,7 @@ impl Lease {
 		require_thread_read: bool,
 	) -> Result<Self> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		let access = Access::begin(store, &identity).await?;
 		Self::authorize(access, thread, action, require_thread_read).await
@@ -61,7 +59,7 @@ impl Lease {
 		}
 		.await;
 		if let Err(error) = result {
-			let error = if action == "thread.read" && matches!(error, Error::Forbidden(_)) {
+			let error = if action == "thread.read" && error.is_forbidden() {
 				Error::NotFound("channel unavailable".into())
 			} else {
 				error

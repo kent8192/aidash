@@ -103,6 +103,23 @@ pub(crate) async fn get(tx: &mut dyn TransactionExecutor, tenant: &str) -> Resul
 	read(tx, tenant).await
 }
 
+/// Read current switches in the caller's Tenant and transaction, including
+/// for historical Built-in declarations that share a Memory switch.
+pub(crate) async fn tool_disabled(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	entry: &aidash_domain::registry::Entry,
+) -> Result<bool> {
+	if !aidash_application::registry::system::switchable(entry) {
+		return Ok(false);
+	}
+	let settings = get(tx, tenant).await?;
+	Ok(aidash_domain::tool::preinstalled::disabled(
+		&entry.id,
+		&settings.disabled_preinstalled_tools,
+	))
+}
+
 /// The Tenant rounds ceiling for bounded and unbounded Back Passes.
 /// A Tenant that never stored settings reads the default.
 pub(crate) async fn topology_max_rounds(

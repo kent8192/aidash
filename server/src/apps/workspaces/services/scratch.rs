@@ -62,9 +62,7 @@ async fn administers(scope: &mut dyn ScratchScope, space: &ScratchSpace) -> bool
 
 pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	use crate::apps::execution::repositories::task_pods::inspection;
 	enum Response {
@@ -343,9 +341,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				// asking them to confirm Tasks. `app::delete` checks again
 				// under the row lock.
 				if space.is_default || space.creator != scope.person() {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				let running = running_tasks_in_named(scope.access, &space).await?;
 				let confirmed = input
@@ -406,9 +402,7 @@ pub(crate) async fn changes(
 	use base64::Engine as _;
 	use std::collections::{BTreeMap, BTreeSet};
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 
 	authorize_generation(f, &identity, id, page.generation).await?;
@@ -624,9 +618,7 @@ pub(crate) async fn allocation(
 ) -> Result<crate::apps::execution::capabilities::serializers::capacity::AllocationHealth> {
 	use aidash_application::ports::capabilities::runner::RunnerTransport;
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	authorize_generation(f, &identity, id, generation).await?;
 	let runner = crate::bootstrap::operation_runner(&f.store)?;
@@ -775,9 +767,7 @@ pub(crate) async fn reset_system(
 	input: super::super::serializers::scratch::SystemReset,
 ) -> Result<Value> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	let record_id = record_system_reset(f, &identity, id, &input).await?;
 	send_system_reset(&f.store, id, input.pod_uid).await?;

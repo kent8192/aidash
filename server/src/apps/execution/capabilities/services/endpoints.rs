@@ -45,16 +45,12 @@ async fn run_access(f: &Federation, actor: Actor, id: Uuid) -> Result<(Access, R
 	// Authority is checked before existence is disclosed: a missing run and a run
 	// outside the caller's immutable grant both answer with the same 403.
 	let unavailable = |error| match error {
-		Error::Forbidden(_) | Error::NotFound(_) => {
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-		}
+		Error::NotFound(_) => Error::Forbidden,
 		error => error,
 	};
 	let run = crate::apps::execution::models::Run::read_in(&mut **access.tx, id, None)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	execution::inherit_run_authority(&mut access, &run)
 		.await
 		.map_err(unavailable)?;
@@ -77,7 +73,9 @@ async fn viewer_run_access(f: &Federation, actor: Actor, id: Uuid) -> Result<(Ac
 		.run_for_interaction(id)
 		.await
 		.map_err(|error| match error {
-			Error::Forbidden(_) | Error::NotFound(_) => Error::NotFound("run unavailable".into()),
+			Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+				Error::NotFound("run unavailable".into())
+			}
 			error => error,
 		})?;
 	Ok((access, run))
@@ -127,7 +125,7 @@ pub(crate) async fn areas(
 		for area in rows.into_iter().take(50) {
 			match sessions::authorize(&mut access, &area, "file.read").await {
 				Ok(()) => items.push(area),
-				Err(Error::Forbidden(_) | Error::NotFound(_)) => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -188,9 +186,7 @@ async fn dispatch(
 			let (mut access, run) = run_access(&f, actor, id).await?;
 			let result = async {
 				if access.snapshot.revision != policy_revision {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				match service::invoke(&f.store, &mut access, &run, name, input, &key, Some(drawn))
 					.await?
@@ -1080,7 +1076,7 @@ pub(crate) async fn reference_list(
 		for id in ids.into_iter().take(50) {
 			match super::references::inspect(&mut access, id).await {
 				Ok(v) => items.push(v),
-				Err(Error::Forbidden(_) | Error::NotFound(_)) => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 				Err(e) => return Err(e),
 			}
 		}
@@ -1189,9 +1185,11 @@ async fn may_stop(
 	.await
 	{
 		Ok(_) => Ok(true),
-		Err(aidash_application::Error::Forbidden(_) | aidash_application::Error::NotFound(_)) => {
-			Ok(false)
-		}
+		Err(
+			aidash_application::Error::Forbidden
+			| aidash_application::Error::ForbiddenBecause(_)
+			| aidash_application::Error::NotFound(_),
+		) => Ok(false),
 		Err(error) => Err(error.into()),
 	}
 }

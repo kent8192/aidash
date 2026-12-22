@@ -52,7 +52,7 @@ async fn borrowed_parent_rechecks_receiver_policy_and_audits_denial(
 	})
 	.await;
 	assert!(
-		matches!(result, Err(aidash_server::Error::Forbidden(_))),
+		matches!(result, Err(aidash_server::Error::Forbidden)),
 		"{result:?}"
 	);
 	let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
@@ -126,7 +126,7 @@ async fn borrowed_parent_rejects_a_withdrawal_after_home_describes_the_grant(
 	})
 	.await;
 	assert!(
-		matches!(result, Err(aidash_server::Error::Forbidden(_))),
+		matches!(result, Err(aidash_server::Error::Forbidden)),
 		"{result:?}"
 	);
 	p.close().await;

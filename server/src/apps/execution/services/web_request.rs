@@ -27,9 +27,7 @@ impl Tool for WebRequest {
 	}
 
 	async fn invoke(&self, ctx: &ToolContext, input: Value, _key: &str) -> Result<Value> {
-		let authority = ctx.home.tool_authority().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let authority = ctx.home.tool_authority().ok_or(Error::Forbidden)?;
 		authority.web_request(&ctx.store, &ctx.run, input).await
 	}
 }

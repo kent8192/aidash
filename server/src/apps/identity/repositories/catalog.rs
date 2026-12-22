@@ -20,22 +20,27 @@ fn agent_tail_matches(tail: &str, reference: &EntityRef) -> bool {
 }
 
 async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<Value>> {
-	if aidash_application::registry::system::builtin_reference(reference) {
-		return system_document(access, reference, None).await.map(Some);
-	}
+	use aidash_application::registry::system::{
+		builtin_reference, can_admit_without_catalog_approval,
+	};
 	let declared =
 		crate::bootstrap::system_declaration(&access.node_id, &reference.id, &reference.version)?;
 	if let Some(expected) = &declared {
-		if aidash_application::registry::system::is_preinstalled(expected) {
-			let settings =
-				super::execution_settings::get(&mut **access.tx, &access.identity.tenant).await?;
-			if settings.disabled_preinstalled_tools.contains(&reference.id) {
-				return Ok(None);
-			}
+		if super::execution_settings::tool_disabled(
+			&mut **access.tx,
+			&access.identity.tenant,
+			expected,
+		)
+		.await?
+		{
+			return Ok(None);
 		}
-		if aidash_application::registry::system::can_admit_without_catalog_approval(expected) {
+		if can_admit_without_catalog_approval(expected) {
 			return system_document(access, reference, declared).await.map(Some);
 		}
+	}
+	if builtin_reference(reference) {
+		return system_document(access, reference, declared).await.map(Some);
 	}
 	let node = access.catalog_node().await?;
 	let mut query = Query::select()
@@ -240,7 +245,7 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 	documents.retain(|document| {
 		document["id"]
 			.as_str()
-			.is_none_or(|id| !disabled.iter().any(|disabled| disabled == id))
+			.is_none_or(|id| !aidash_domain::tool::preinstalled::disabled(id, &disabled))
 	});
 	Ok(documents)
 }
@@ -264,9 +269,7 @@ async fn system_document(
 			&reference.id,
 			&reference.version,
 		)?
-		.ok_or(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?,
+		.ok_or(crate::Error::Forbidden)?,
 	};
 	if let Some(stored) = access.state_definition(reference) {
 		stored?;
@@ -383,9 +386,11 @@ impl CatalogScope for NativeCatalog<'_> {
 		Ok(restriction.allows(direct_user, &groups))
 	}
 	fn admitted(&self, reference: &EntityRef, action: &str) -> Option<Entry> {
+		// Approval caching does not pin a Tenant's execution settings.
 		self.0
 			.tx
 			.admitted(&self.0.catalog_admission(reference, action))
+			.filter(|entry| !aidash_application::registry::system::switchable(entry))
 	}
 	fn admit(&mut self, reference: &EntityRef, action: &str, entry: &Entry) {
 		let admission = self.0.catalog_admission(reference, action);

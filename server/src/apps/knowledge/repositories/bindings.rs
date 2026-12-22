@@ -88,16 +88,12 @@ pub(crate) async fn for_run(
 		.context
 		.binding_snapshot
 		.as_ref()
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let agent = snapshot
 		.definitions
 		.iter()
 		.find(|definition| definition.identity == snapshot.agent)
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	admit(store, lease, &run.metadata(), &agent.definition).await
 }
 
@@ -143,9 +139,7 @@ pub(crate) async fn load(
 	)
 	.fetch_optional(&mut **tx)
 	.await?
-	.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	.ok_or(Error::Forbidden)?;
 	let revision: i64 = row.try_get("participant_revision")?;
 	let provider = EntityRef {
 		id: row.try_get("provider_id")?,
@@ -196,9 +190,7 @@ pub(crate) async fn admit(
 	)
 	.scalar_optional(&mut **lease.tx())
 	.await?
-	.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	.ok_or(Error::Forbidden)?;
 	let config = configuration(lease, &tenant, agent, store.deployment.as_str()).await?;
 	let Some(provider) = config.memory else {
 		return Ok(None);
@@ -209,9 +201,7 @@ pub(crate) async fn admit(
 		|| agent.id != run.agent_id
 		|| agent.version != run.agent_version
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if let Some(binding) = load(lease.tx(), run).await? {
 		if binding.provider != provider {
@@ -267,9 +257,7 @@ pub(crate) async fn admit(
 		};
 		let principal = lease.saved()?["subject"]
 			.as_str()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(Error::Forbidden)?
 			.to_owned();
 		let mut insert = Query::insert();
 		insert
@@ -406,9 +394,7 @@ pub(crate) async fn configuration(
 			_ => continue,
 		};
 		if binding.target.registry_deployment != node {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let entry = crate::semantic::native_memory::definition(
 			lease,

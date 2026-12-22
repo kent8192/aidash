@@ -1,4 +1,5 @@
 use crate::apps::execution::repositories::node_cancellations::home_commands;
+use crate::apps::execution::repositories::settlement::terminal::{self, Ending};
 use crate::apps::federation::remote::repositories::routes;
 use crate::{
 	Error, Result,
@@ -8,6 +9,7 @@ use crate::{
 	store::{RunResponseMessage, Store},
 };
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::federation::execution::settlement::{FrozenSettlement, SettlementVersion};
 use aidash_domain::federation::route::{Route, Sender};
 use reinhardt::DiError;
 use reinhardt::DiResult;
@@ -281,15 +283,6 @@ impl Federation {
 		.map_err(Into::into)
 	}
 
-	pub(crate) async fn run_request_headroom(&self, run: &Run) -> Result<usize> {
-		aidash_application::execution::headroom::request(
-			&crate::bootstrap::execution_headroom(self),
-			&run.metadata(),
-		)
-		.await
-		.map_err(Into::into)
-	}
-
 	pub async fn deliver_run_messages(&self, run: &Run) -> Result<()> {
 		self.deliver_run_message_metadata(&run.metadata()).await
 	}
@@ -496,9 +489,7 @@ impl Home {
 						.into(),
 				));
 			}
-			let run = self.execution.as_ref().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let run = self.execution.as_ref().ok_or(Error::Forbidden)?;
 			self.federation
 				.store
 				.human_request(&scope, run, kind, prompt, key)
@@ -518,9 +509,7 @@ impl Home {
 					.store
 					.cache_home_human(
 						&scope,
-						self.execution.as_ref().ok_or(Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						))?,
+						self.execution.as_ref().ok_or(Error::Forbidden)?,
 						&request,
 						key,
 					)
@@ -597,9 +586,7 @@ impl Home {
 	}
 	pub async fn discover(&self, search: &Search) -> Result<Discovery> {
 		let Some(authority) = &self.authority else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		authority.discover(&self.federation, search).await
 	}
@@ -621,9 +608,7 @@ impl Home {
 		if self.run.agent_id == aidash_domain::tool::conductor::ID {
 			let authority = match self.receiving_card().await? {
 				Some((authority, _)) => authority,
-				None => self.authority.as_ref().ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?,
+				None => self.authority.as_ref().ok_or(Error::Forbidden)?,
 			};
 			return Ok(aidash_domain::federation::DiscoveryCards::from(
 				&authority
@@ -669,12 +654,7 @@ impl Home {
 		Option<aidash_domain::federation::execution::node_handoff::NodeHandoff>,
 	)> {
 		let scope = self.tenancy().await?;
-		let tenant = scope
-			.tenant_name()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
-			.clone();
+		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?.clone();
 		let (node, handoff): (String, Option<Value>) = self
 			.federation
 			.store
@@ -696,9 +676,7 @@ impl Home {
 				let row = crate::database::native::query(&sql)
 					.fetch_optional(&mut *tx)
 					.await?
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?;
+					.ok_or(Error::Forbidden)?;
 				Ok((row.try_get("node")?, row.try_get("handoff")?))
 			})
 			.await?;
@@ -747,7 +725,13 @@ impl Home {
 		.await
 		{
 			Ok(Some(grant)) => grant,
-			Ok(None) | Err(Error::Forbidden(_) | Error::Unauthorized | Error::NotFound(_)) => {
+			Ok(None)
+			| Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Unauthorized
+				| Error::NotFound(_),
+			) => {
 				return Ok(None);
 			}
 			Err(error) => return Err(error),
@@ -769,9 +753,7 @@ impl Home {
 					.subject_chain
 					.first()
 					.cloned()
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?,
+					.ok_or(Error::Forbidden)?,
 			),
 		};
 		// An attachment of any size arrives in parts (#1168 decision 13). Each
@@ -790,7 +772,12 @@ impl Home {
 			.await
 			{
 				Ok(value) => value,
-				Err(Error::Forbidden(_) | Error::Unauthorized | Error::NotFound(_)) => {
+				Err(
+					Error::Forbidden
+					| Error::ForbiddenBecause(_)
+					| Error::Unauthorized
+					| Error::NotFound(_),
+				) => {
 					return Ok(None);
 				}
 				Err(error) => return Err(error),
@@ -811,9 +798,7 @@ impl Home {
 			let grant =
 				crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
 					.await?
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?;
+					.ok_or(Error::Forbidden)?;
 			let (sender, handoff) = self.admitted_origin(op, &data).await?;
 			Ok::<_, Error>((grant, sender, handoff))
 		}
@@ -822,7 +807,8 @@ impl Home {
 			if op == aidash_domain::identity::commands::connections::CALL
 				&& !matches!(
 					error,
-					Error::Forbidden(_)
+					Error::Forbidden
+						| Error::ForbiddenBecause(_)
 						| Error::TenantDeleted
 						| Error::Unauthorized
 						| Error::AuthorityRefused(_)
@@ -868,9 +854,7 @@ impl Home {
 		if self.local() || self.run.agent_id != aidash_domain::tool::conductor::ID {
 			return Ok(None);
 		}
-		let authority = self.receiver.as_ref().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let authority = self.receiver.as_ref().ok_or(Error::Forbidden)?;
 		Ok(Some((
 			authority,
 			authority.receiving_card(self.run.id).await?,
@@ -922,23 +906,17 @@ impl Home {
 		let record = crate::bootstrap::peer_admission_records(&home.federation.store)
 			.record(home.run.id)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		let mut sender = home.admitted_sender(operation, &data).await?;
 		if record.source_node != home.run.home_node {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		sender.subject = Some(
 			record
 				.subject_chain
 				.first()
 				.cloned()
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?,
+				.ok_or(Error::Forbidden)?,
 		);
 		crate::authorization::peer::authority_request_keeping_not_found(
 			&home.federation,
@@ -972,15 +950,11 @@ impl Home {
 			return Ok(None);
 		};
 		let message = serde_json::from_value(record["message_id"].clone())?;
-		let digest = record["sha256"].as_str().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let digest = record["sha256"].as_str().ok_or(Error::Forbidden)?;
 		let Some((filename, media_type, bytes)) =
 			self.thread_attachment(id, message, digest).await?
 		else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		if record["attachment"]["filename"] != filename
 			|| record["attachment"]["media_type"] != media_type
@@ -1253,9 +1227,7 @@ impl Home {
 			.parse::<Uuid>()
 			.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
 		// The creating Run, remote or not, reads its own Subnode's Thread on this Node.
-		let authority = self.tool_authority().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let authority = self.tool_authority().ok_or(Error::Forbidden)?;
 		let record = authority
 			.subnode_thread_record(self.execution_run()?, thread, kind, id)
 			.await?;
@@ -1338,9 +1310,7 @@ impl Home {
 			return Ok(task.clone());
 		}
 		if self.local() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		self.command("claim", json!({"revision":task.revision,"entry":agent}))
 			.await
@@ -1373,7 +1343,31 @@ impl Home {
 	) -> Result<Task> {
 		let scope = self.tenancy().await?;
 		let task = self.task().await?;
+		// A could_not the Agent declared before the Run failed is how its Task
+		// ends, with the Agent's reason (#1848).
+		let declared = self
+			.run
+			.causes
+			.terminal_cause
+			.as_ref()
+			.filter(|cause| cause.kind == aidash_domain::run_state::TerminalKind::CouldNot)
+			.map(|cause| cause.detail.clone());
 		if self.local() {
+			let reason = reason.or_else(|| declared.as_ref().and_then(|detail| detail.as_deref()));
+			let could_not = declared
+				.clone()
+				.filter(|_| next == TaskStatus::Failed)
+				.map(|reason| aidash_domain::goal::OutcomeDeclaration {
+					outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+					reason,
+				});
+			let ending = Ending {
+				evidence: aidash_domain::settlement::AttemptEvidence {
+					declared: could_not.as_ref(),
+					..Default::default()
+				},
+				..Default::default()
+			};
 			let store = &self.federation.store;
 			let mut tx = store.pool.begin(&scope).await?;
 			let card = crate::authorization::execution::conductor::settlement::lock_card(
@@ -1381,8 +1375,23 @@ impl Home {
 			)
 			.await?;
 			let mut ended = store
-				.transition_in(&mut tx, task.id, task.revision, &self.owner(), next)
+				.transition_in(
+					&mut tx,
+					task.id,
+					task.revision,
+					&self.owner(),
+					next,
+					&ending,
+				)
 				.await?;
+			if let Some(detail) = declared.as_ref().filter(|_| next == TaskStatus::Failed) {
+				crate::authorization::execution::conductor::settlement::could_not(
+					&mut *tx,
+					&mut ended,
+					detail.clone(),
+				)
+				.await?;
+			}
 			crate::authorization::execution::conductor::settlement::failed(
 				store,
 				&mut tx,
@@ -1402,9 +1411,22 @@ impl Home {
 			"keys":[],
 			"through_seq":through_seq
 		});
+		// Only the declared kind crosses the Node boundary (#1848).
+		let reason = reason.or_else(|| {
+			(next == TaskStatus::Failed && declared.is_some())
+				.then(|| aidash_domain::goal::TaskOutcome::CouldNot.as_str())
+		});
 		if let Some(reason) = reason {
 			data["reason"] = json!(reason);
 		}
+		let phase = match next {
+			TaskStatus::Completed => RunPhase::Completed,
+			TaskStatus::Failed => RunPhase::Failed,
+			_ => RunPhase::Cancelled,
+		};
+		let frozen = self.freeze(phase, None).await?;
+		data["key"] = json!(frozen.request_key());
+		frozen.attach(&mut data)?;
 		if let Some(task) = self
 			.optional_command("run_message_terminal_transition", data)
 			.await?
@@ -1414,6 +1436,61 @@ impl Home {
 		// A preceding home version has no durable fence table, so there is no
 		// split fence-consumption operation to race on that peer.
 		self.transition(next).await
+	}
+	/// Fix how this Run ends and the version the Home hears it in, before the
+	/// Home hears anything (ADR 0253 Section 1). A later call returns what the
+	/// first one fixed.
+	async fn freeze(
+		&self,
+		phase: RunPhase,
+		completion: Option<&aidash_domain::deliverable::Completion>,
+	) -> Result<FrozenSettlement> {
+		let scope = self.tenancy().await?;
+		let store = &self.federation.store;
+		let mut tx = store.pool.begin(&scope).await?;
+		let earlier = terminal::frozen_in(&mut *tx, self.run.id, phase).await?;
+		tx.commit().await?;
+		if let Some(earlier) = earlier {
+			return Ok(earlier);
+		}
+		let capability: Value = self
+			.command("run_message_delivery_capability", json!({}))
+			.await?;
+		// The words an Agent or Aidash left on the Run stay on this Node; the
+		// Home learns the kind and the typed failure (#1848). A completion
+		// already carries the reason the Agent gave the Home.
+		let mut causes = self.run.causes.clone();
+		if let Some(cause) = causes.terminal_cause.as_mut() {
+			cause.detail = None;
+		}
+		let declared = (completion.is_none()
+			&& causes.ended_by() == Some(aidash_domain::run_state::TerminalKind::CouldNot))
+		.then_some(aidash_domain::goal::OutcomeDeclaration {
+			outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+			reason: None,
+		});
+		let ending = Ending {
+			evidence: aidash_domain::settlement::AttemptEvidence {
+				causes: Some(&causes),
+				completion,
+				declared: declared.as_ref(),
+				..Default::default()
+			},
+			message: completion.map(|completion| completion.message_id),
+			..Default::default()
+		};
+		let mut tx = store.pool.begin(&scope).await?;
+		crate::apps::execution::models::Run::worker_context(&mut *tx).await?;
+		let frozen = terminal::freeze_in(
+			&mut *tx,
+			self.run.id,
+			phase,
+			&ending,
+			SettlementVersion::advertised(&capability),
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(frozen)
 	}
 	pub(crate) async fn record_goal_verdict(
 		&self,
@@ -1457,20 +1534,32 @@ impl Home {
 	) -> Result<aidash_domain::deliverable::Completion> {
 		if self.local() {
 			let scope = self.tenancy().await?;
-			let (task, message) = self
+			let ended = self
 				.federation
 				.store
-				.complete_from_run(
+				.complete_from_worker(
 					&scope,
 					self.run.task_id,
+					self.run.id,
 					&self.owner(),
 					key,
 					completion,
-					crate::store::Publication::by(self.run.id, self.authority.is_some()),
-					None,
+					self.authority.is_some(),
 					abandon,
 				)
-				.await?;
+				.await;
+			let (task, message) = match ended {
+				Ok(ended) => ended,
+				Err(crate::store::Settling::Failed(error)) => return Err(error),
+				Err(crate::store::Settling::Card(card)) => {
+					crate::apps::execution::repositories::settle::start(
+						self.federation.clone(),
+						scope,
+						card,
+					);
+					return Err(Error::Settling);
+				}
+			};
 			if let Some(authority) = &self.authority {
 				authority
 					.outside_transaction(&self.federation.store, self.execution.as_ref(), async {
@@ -1501,9 +1590,7 @@ impl Home {
 			let abandon = if self.run.agent_id == aidash_domain::tool::conductor::ID {
 				self.receiver
 					.as_ref()
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?
+					.ok_or(Error::Forbidden)?
 					.complete_receiving_card(&self.federation, &self.run, key, completion, abandon)
 					.await?;
 				&[][..]
@@ -1511,20 +1598,27 @@ impl Home {
 				abandon
 			};
 			let through_seq = self.included_input_seq;
-			let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion,"settlement_version":2});
+			let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion});
 			// Absent when empty, so an ordinary completion keeps its shape.
 			if !abandon.is_empty() {
 				data["abandon"] = json!(abandon);
 			}
+			let phase = if completion.failed() {
+				RunPhase::Failed
+			} else {
+				RunPhase::Completed
+			};
+			let frozen = self.freeze(phase, Some(completion)).await?;
+			// A completion names its version even when the Home settles alone.
+			data["settlement_version"] = json!(frozen.version);
+			frozen.attach(&mut data)?;
 			self.command("run_message_complete", data).await
 		}
 	}
 	/// Abandon Unassigned children of the Run's Task without completing it.
 	pub async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
 		if parent != self.run.task_id {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let scope = self.tenancy().await?;
 		if self.local() {
@@ -1552,9 +1646,7 @@ impl Home {
 		reason: &str,
 		draft: Option<&aidash_domain::generation::policy::Draft>,
 	) -> Result<crate::generation::Assignment> {
-		let authority = self.authority.as_ref().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let authority = self.authority.as_ref().ok_or(Error::Forbidden)?;
 		authority
 			.assign(
 				&self.federation,
@@ -1573,9 +1665,7 @@ impl Home {
 	) -> Result<Value> {
 		// The Subnode, its Thread and its members live on this Node, so a remote creator acts
 		// under its receiver authority, never the Home's (ADR 0110, ADR 0139).
-		let authority = self.tool_authority().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let authority = self.tool_authority().ok_or(Error::Forbidden)?;
 		authority
 			.subnode_command(&self.federation, self.execution_run()?, key, command)
 			.await
@@ -1585,9 +1675,7 @@ impl Home {
 		key: &str,
 		input: &aidash_application::subnodes::Create,
 	) -> Result<aidash_domain::subnodes::Subnode> {
-		let authority = self.tool_authority().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let authority = self.tool_authority().ok_or(Error::Forbidden)?;
 		authority
 			.create_subnode(&self.federation, self.execution_run()?, key, input)
 			.await
@@ -1620,9 +1708,7 @@ impl Home {
 		let mut tx = self.federation.store.pool.begin(&scope).await?;
 		let task = goals::locked_task(&mut *tx, child).await?;
 		if task.parent_id != Some(self.run.task_id) || task.thread_id != self.run.thread_id {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		goals::change(
 			&mut *tx,
@@ -1713,9 +1799,7 @@ impl Home {
 				});
 		}
 		if self.local() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let mut command = json!({"key":key,"task_id":task_id,"node_id":node,"agent":agent});
 		// The Home applies the inherited model only to a child without its own,

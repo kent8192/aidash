@@ -69,9 +69,7 @@ impl Tenant {
 		let row = tx
 			.fetch_optional(&sql, convert_values(values))
 			.await?
-			.ok_or(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(crate::Error::Forbidden)?;
 		// A NULL maximum reads as `None` through `QueryRow`: the Deployment's applies.
 		let configured: Option<i64> =
 			reinhardt::db::orm::QueryRow::from_backend_row(row).get("credential_max_seconds");

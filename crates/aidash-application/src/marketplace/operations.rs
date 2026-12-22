@@ -38,9 +38,7 @@ pub fn require_approving(scope: &dyn DeploymentAdministratorScope, tenant: &str)
 	if scope.approving_tenant() == Some(tenant) {
 		Ok(())
 	} else {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 }
 
@@ -53,13 +51,9 @@ pub async fn activate(
 	scope.load_tenant(&input.tenant).await?;
 	scope.distribution_lock(true).await?;
 	scope.enable_writer().await?;
-	let install = scope.installation(id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let install = scope.installation(id).await?.ok_or(Error::Forbidden)?;
 	if install.tenant != input.tenant {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if install.activation_revision != input.expected_activation_revision {
 		return Err(conflict());
@@ -68,9 +62,7 @@ pub async fn activate(
 	if input.enabled {
 		for dependency in &revision.dependencies {
 			if !scope.approved(&input.tenant, dependency).await? {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 		}
 	}

@@ -92,7 +92,7 @@ async fn a_grant_without_a_live_binding_is_refused_before_anything_else(mut scop
 	scope.binding = None;
 	assert!(matches!(
 		verify(&mut scope, &who(1), "thread_message").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls, ["binding"]);
 }
@@ -101,7 +101,7 @@ async fn a_grant_without_a_live_binding_is_refused_before_anything_else(mut scop
 async fn another_runs_admission_is_refused(mut scope: Scope) {
 	assert!(matches!(
 		verify(&mut scope, &who(9), "thread_message").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		scope.calls,
@@ -115,7 +115,7 @@ async fn a_task_another_agent_owns_is_refused(mut scope: Scope) {
 	scope.task.owner = Some(aidash_domain::agent_subject("aidash://peer", "other", "1"));
 	assert!(matches!(
 		verify(&mut scope, &who(1), "thread_message").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 #[rstest]
@@ -151,11 +151,11 @@ fn only_the_home_may_receive() {
 	assert!(require_home("aidash://home/node", "aidash://home/node").is_ok());
 	assert!(matches!(
 		require_home("aidash://home/node", "aidash://other/node"),
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(matches!(
 		require_home("aidash://home/node", "aidash://home/another"),
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 fn requesting(tools: &[&str]) -> FederationToolRequest {
@@ -276,7 +276,7 @@ async fn completion_attachments_need_the_runs_live_binding(mut scope: Scope) {
 	scope.binding = None;
 	assert!(matches!(
 		verify(&mut scope, &who(1), "completion_attachments").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls, ["binding"]);
 }
@@ -285,7 +285,7 @@ async fn completion_attachments_need_the_runs_live_binding(mut scope: Scope) {
 async fn completion_attachments_from_another_admission_are_refused(mut scope: Scope) {
 	assert!(matches!(
 		verify(&mut scope, &who(9), "completion_attachments").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls, ["binding"], "the Task is never read");
 }
@@ -295,7 +295,7 @@ async fn completion_attachments_for_another_agents_task_are_refused(mut scope: S
 	scope.task.owner = Some(aidash_domain::agent_subject("aidash://peer", "other", "1"));
 	assert!(matches!(
 		verify(&mut scope, &who(1), "completion_attachments").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 #[rstest]

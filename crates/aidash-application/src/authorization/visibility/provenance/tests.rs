@@ -168,9 +168,7 @@ impl ReadProvenanceScope for Scope {
 		self.calls
 			.push(format!("catalog:{}:{}", reference.id, reference.version));
 		if self.denied == Some("catalog") {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -956,9 +954,8 @@ fn run() -> RunMetadata {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	}
 }

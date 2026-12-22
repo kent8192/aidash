@@ -114,7 +114,7 @@ fn loaded_skill_missing_instructions_is_rejected() {
 	};
 	assert!(matches!(
 		pinned_context_reserve(&[pinned]),
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 #[rstest::rstest]
@@ -237,9 +237,7 @@ mod exposure {
 		async fn read_skill_file(&mut self, file: &FileEntry) -> Result<Vec<u8>> {
 			self.reads.push(file.file_id);
 			if self.denied.contains(&file.file_id) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			Ok(self
 				.stored
@@ -391,6 +389,18 @@ mod exposure {
 			result["content"],
 			std::str::from_utf8(&scope.files[path]).unwrap()
 		);
+		assert!(!result.to_string().contains(r#""digest":"#));
+		if operation == "skill_load" {
+			assert!(matches!(
+				serde_json::from_value::<SkillLoadOutcome>(result.clone()).unwrap(),
+				SkillLoadOutcome::Pinned(_)
+			));
+		} else {
+			assert!(matches!(
+				serde_json::from_value::<SkillReadOutcome>(result.clone()).unwrap(),
+				SkillReadOutcome::Text { release: None, .. }
+			));
+		}
 		assert_eq!(result.get("digest"), None);
 		assert_eq!(result["skill"].get("digest"), None);
 		if let Some(files) = result["files"].as_array() {
@@ -401,6 +411,25 @@ mod exposure {
 		invoke(&mut scope, &run, operation, exact).await.unwrap();
 		assert_eq!(scope.reads.len(), 2);
 		assert_eq!(scope.updates, 2 * updates);
+	}
+
+	#[tokio::test]
+	async fn binary_skill_read_exposes_only_public_file_metadata() {
+		let skill = metadata();
+		let mut scope = scope(false, &skill);
+		scope.files.insert("guide.md".into(), vec![0xff]);
+		let value = invoke(
+			&mut scope,
+			&run(),
+			"skill_read",
+			json!({"skill_id":skill.skill_id,"path":"guide.md"}),
+		)
+		.await
+		.unwrap();
+		assert_eq!(value["metadata"]["path"], "guide.md");
+		assert_eq!(value["encoding"], "binary");
+		assert!(!value.to_string().contains(r#""digest":"#));
+		assert!(scope.pinned.to_string().contains(r#""digest":"#));
 	}
 
 	#[tokio::test]
@@ -422,6 +451,7 @@ mod exposure {
 					rendering: true,
 					..Default::default()
 				},
+				task_state: false,
 				salt_version: 1,
 			}),
 			..Default::default()
@@ -514,9 +544,8 @@ mod exposure {
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		}
 	}
@@ -959,7 +988,7 @@ mod exposure {
 					"SKILL.md"
 				)
 				.await,
-				Err(Error::Forbidden(_))
+				Err(Error::Forbidden)
 			));
 			assert_eq!(
 				scope.reads,
@@ -972,7 +1001,7 @@ mod exposure {
 		assert!(
 			matches!(
 				invoke(&mut scope, &run(), "skill_read", read.clone()).await,
-				Err(Error::Forbidden(_))
+				Err(Error::Forbidden)
 			),
 			"manual read reaches the same denied private object"
 		);

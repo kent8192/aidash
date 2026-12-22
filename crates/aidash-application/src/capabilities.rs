@@ -52,14 +52,10 @@ pub async fn prepare<O: Send>(
 	let epoch = area.epoch + 1;
 	scope.set_running(epoch).await?;
 	let mut value = json!({"command":input.command,"seconds":seconds});
-	value.as_object_mut().unwrap().extend(
-		extra
-			.as_object()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
-			.clone(),
-	);
+	value
+		.as_object_mut()
+		.unwrap()
+		.extend(extra.as_object().ok_or(Error::Forbidden)?.clone());
 	let operation = scope
 		.accept(AcceptedOperation {
 			id,
@@ -106,7 +102,6 @@ pub mod runner;
 pub mod reconciliation;
 
 pub mod processing;
-mod stopped_logs;
 
 pub mod read_recheck;
 

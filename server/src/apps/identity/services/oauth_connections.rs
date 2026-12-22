@@ -52,9 +52,7 @@ fn owner(actor: &Actor, origin: Option<&BrowserOrigin>, tenant: &str) -> Result<
 				subject: i.subject.clone(),
 			})
 		}
-		_ => Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)),
+		_ => Err(Error::Forbidden),
 	}
 }
 impl Connections {
@@ -69,14 +67,10 @@ impl Connections {
 	}
 	async fn personal_owner(&self, actor: &Actor, tenant: &str) -> Result<(Owner, NativeAccess)> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let access = NativeAccess::begin(&self.runtime.store, identity).await?;
 		if access
@@ -86,11 +80,7 @@ impl Connections {
 			.get(&identity.subject)
 			.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
 		{
-			return access
-				.finish(Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				)))
-				.await;
+			return access.finish(Err(Error::Forbidden)).await;
 		}
 		Ok((
 			Owner {
@@ -137,14 +127,10 @@ impl Connections {
 		actions: &[&str],
 	) -> Result<NativeAccess> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let mut access = NativeAccess::begin(&self.runtime.store, identity).await?;
 		let resource = access.resource(
@@ -160,11 +146,7 @@ impl Connections {
 			}
 		}
 		if !permitted {
-			return access
-				.finish(Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				)))
-				.await;
+			return access.finish(Err(Error::Forbidden)).await;
 		}
 		Ok(access)
 	}
@@ -215,14 +197,10 @@ impl Connections {
 		resource: String,
 	) -> Result<Probe> {
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let mut access = NativeAccess::begin(&self.runtime.store, identity).await?;
 		let registry = access.resource(
@@ -234,11 +212,7 @@ impl Connections {
 		if !access.decide(&registry, "registry.create").await?
 			&& !access.decide(&secret, "secret.use").await?
 		{
-			return access
-				.finish(Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				)))
-				.await;
+			return access.finish(Err(Error::Forbidden)).await;
 		}
 		let result: Result<Probe> = async {
 			// Probe the configured URL as given; the ceiling is keyed by the canonical resource.
@@ -266,25 +240,19 @@ impl Connections {
 	) -> Result<Response> {
 		let f = &self.runtime;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let origin = origin.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let origin = origin.ok_or(Error::Forbidden)?;
 		let config = oidc::required_config(f)?;
 		let (_, access) = self.personal_owner(&actor, &tenant).await?;
 		access.finish(Ok(())).await?;
 		// Desktop sessions and Subject Credentials cannot start this browser flow.
 		let session = oidc::browser_session_from_headers(f, &headers).await?;
 		if session.id != origin.session()?.id {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let context = headers
 			.get("x-aidash-context")
 			.and_then(|v| v.to_str().ok())
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(Error::Forbidden)?
 			.to_owned();
 		let return_to = dashboard_path(
 			input

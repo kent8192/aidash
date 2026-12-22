@@ -26,16 +26,11 @@ pub(crate) async fn require_writable(
 		.lock(LockType::Share)
 		.build(PostgresQueryBuilder);
 	if let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? {
-		let state: String =
-			QueryRow::from_backend_row(row)
-				.get("state")
-				.ok_or(crate::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+		let state: String = QueryRow::from_backend_row(row)
+			.get("state")
+			.ok_or(crate::Error::Forbidden)?;
 		if state != "active" {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 	}
 	Ok(())
@@ -85,6 +80,26 @@ pub(crate) async fn safety_paused(
 			control == RunControl::Paused.as_str()
 				&& source == ControlSource::DeploymentAdministrator.as_str()
 		}))
+}
+
+pub(super) async fn protected_child(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+	source: ControlSource,
+) -> NativeResult<bool> {
+	let Some((control, origin)) = lock_control(tx, run, LockType::NoKeyUpdate).await? else {
+		return Ok(false);
+	};
+	if control != RunControl::Paused.as_str() {
+		return Ok(false);
+	}
+	let human_parent = source == ControlSource::Tenant;
+	Ok(origin == ControlSource::DeploymentAdministrator.as_str()
+		|| (!human_parent && origin == ControlSource::Tenant.as_str())
+		|| super::interventions::summaries(tx, &[run])
+			.await?
+			.get(&run)
+			.is_some_and(|s| s.protection.protects(human_parent)))
 }
 
 /// A Tenant resume only propagates when it releases a Safety Stop pause.
@@ -150,7 +165,7 @@ impl EndScope for Cascade<'_> {
 		let skip = match action {
 			RunControlAction::Pause => safety_paused(self.tx, run, LockType::NoKeyUpdate).await?,
 			RunControlAction::Resume => !safety_paused(self.tx, run, LockType::NoKeyUpdate).await?,
-			RunControlAction::Cancel => false,
+			RunControlAction::Cancel => protected_child(self.tx, run, source).await?,
 		};
 		if skip {
 			return Ok(());
@@ -188,12 +203,8 @@ impl EndScope for NativeCascade<'_> {
 		rows.into_iter()
 			.map(|row| {
 				let row = QueryRow::from_backend_row(row);
-				let id = row.get("id").ok_or(crate::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
-				let thread = row.get("thread_id").ok_or(crate::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				let id = row.get("id").ok_or(crate::Error::Forbidden)?;
+				let thread = row.get("thread_id").ok_or(crate::Error::Forbidden)?;
 				Ok((SubnodeId(id), thread))
 			})
 			.collect()
@@ -293,6 +304,9 @@ impl EndScope for NativeCascade<'_> {
 				"native terminal cascade only cancels".into(),
 			));
 		}
+		if protected_child(self.tx, run, source).await? {
+			return Ok(());
+		}
 		crate::apps::execution::models::Run::worker_context(self.tx).await?;
 		let (sql, values) = Query::update()
 			.table(Alias::new("task_executions"))
@@ -320,12 +334,17 @@ impl EndScope for NativeCascade<'_> {
 			.ok_or_else(|| {
 				aidash_application::Error::Conflict("member Run is already terminal".into())
 			})?;
-		let thread: Uuid =
-			QueryRow::from_backend_row(row)
-				.get("thread_id")
-				.ok_or(crate::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+		let thread: Uuid = QueryRow::from_backend_row(row)
+			.get("thread_id")
+			.ok_or(crate::Error::Forbidden)?;
+		crate::apps::execution::repositories::interventions::transition(
+			self.tx,
+			run,
+			aidash_domain::intervention::Recovery::Automatic,
+			"",
+		)
+		.await?
+		.defer_to_sweep();
 		crate::apps::execution::models::HumanRequest::close_for_run(self.tx, run).await?;
 		crate::apps::execution::repositories::live_previews::mark_stopped_for_run(
 			self.tx,

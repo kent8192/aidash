@@ -675,7 +675,7 @@ async fn person_only_actions_reject_agent_tokens_even_with_explicit_grants_and_d
 				},
 			)
 			.await;
-			assert!(matches!(outcome, Err(Error::Forbidden(_))), "{}", subject);
+			assert!(matches!(outcome, Err(Error::Forbidden)), "{}", subject);
 		}
 		if subject == "reader" {
 			for action in [
@@ -701,7 +701,7 @@ async fn person_only_actions_reject_agent_tokens_even_with_explicit_grants_and_d
 						}
 					)
 					.await,
-					Err(Error::Forbidden(_))
+					Err(Error::Forbidden)
 				));
 			}
 		}

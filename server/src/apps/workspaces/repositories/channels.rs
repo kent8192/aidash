@@ -442,6 +442,15 @@ impl ChannelScope for NativeChannels<'_> {
 			.bind(position)
 			.execute(&mut **self.lease.tx())
 			.await?;
+		let tenant = self.lease.access_mut().identity.tenant.clone();
+		super::lineage::outputs::hand_over_attachments_in(
+			self.lease.tx().as_mut(),
+			&tenant,
+			thread,
+			message,
+			&[id],
+		)
+		.await?;
 		Ok(())
 	}
 	async fn insert_attachment(
@@ -723,9 +732,7 @@ impl ChannelScope for NativeChannels<'_> {
 			.execute(&mut **self.lease.tx())
 			.await?;
 		if updated.rows_affected() != 1 {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		// The words are embedded with the image, so its entry is queued again.
 		let mut lease =

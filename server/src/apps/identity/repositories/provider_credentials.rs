@@ -148,9 +148,7 @@ impl Scope for NativeScope {
 	}
 	async fn save(&mut self, value: &ProviderCredential, event: &str, actor: &str) -> Result<()> {
 		if value.tenant != self.tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
 		Record::objects()
@@ -607,12 +605,32 @@ pub(crate) async fn pinned_credential_id(
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop();
 	match pin {
-		Some(pin) if pin.tenant != tenant => Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)),
+		Some(pin) if pin.tenant != tenant => Err(crate::Error::Forbidden),
 		Some(pin) => Ok(Some(pin.provider_credential_id)),
 		None => Ok(None),
 	}
+}
+
+/// Check the account approved for this Run, including key rotations. Never
+/// use a replacement binding or send credential metadata to another Node.
+pub(crate) async fn delivery_credential(
+	store: &crate::store::Store,
+	tenant: &str,
+	run: Uuid,
+) -> crate::Result<Option<(Uuid, i64)>> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let provider = aidash_domain::provider_credentials::Provider::Openrouter.id();
+	let pin = match pinned_credential_id(tx.as_mut(), tenant, run, provider).await? {
+		Some(id) => {
+			let record = credential_for_provider(tx.as_mut(), tenant, provider, id).await?;
+			record.require_active()?;
+			Some((id, record.revision))
+		}
+		None => None,
+	};
+	tx.commit().await?;
+	Ok(pin)
 }
 
 pub struct AdmittedAccess {
@@ -626,9 +644,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		network_policy: &serde_json::Value,
 	) -> Result<String> {
 		if context.observation.is_some() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		super::data_protection::current(&self.store, context)
 			.await?
@@ -658,9 +674,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		source: &aidash_application::provider_access::Source,
 	) -> Result<aidash_application::provider_access::Access> {
 		if context.observation.is_some() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		// A provider request follows; no transaction of this task may wait on it.
 		crate::database::provider_io::require_no_transaction("provider credential resolve");
@@ -710,9 +724,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		source: &aidash_application::provider_access::Source,
 	) -> Result<()> {
 		if context.observation.is_some() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		use aidash_application::provider_access::Source;
 		let policy = self.permit_source(context, endpoint, source).await?;
@@ -893,9 +905,7 @@ pub(crate) async fn admit_thread(
 			&& let Some(provider) = spec.embedding.provider_credential
 		{
 			if index.tenant != tenant {
-				return Err(crate::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(crate::Error::Forbidden);
 			}
 			aidash_domain::provider_credentials::validate_source(
 				&spec.embedding.endpoint,

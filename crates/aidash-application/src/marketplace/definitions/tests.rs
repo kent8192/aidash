@@ -34,9 +34,7 @@ impl Fixture {
 	fn record(&mut self, name: String) -> Result<()> {
 		self.calls.push(name.clone());
 		if self.denied.as_ref() == Some(&name) {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -52,9 +50,7 @@ impl DefinitionScope for Fixture {
 		self.entries
 			.get(&reference.id)
 			.cloned()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			.ok_or(Error::Forbidden)
 	}
 	async fn installation(&mut self, id: &str) -> Result<Option<Installation>> {
 		self.record(format!("installation:{id}"))?;
@@ -69,9 +65,7 @@ impl DefinitionScope for Fixture {
 	}
 	async fn revision(&mut self, id: &str, _: i64) -> Result<Revision> {
 		self.record(format!("revision:{id}"))?;
-		self.revision.clone().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		self.revision.clone().ok_or(Error::Forbidden)
 	}
 	async fn require_installation_read(
 		&mut self,
@@ -85,9 +79,7 @@ impl DefinitionScope for Fixture {
 		self.entries
 			.get(&reference.id)
 			.cloned()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			.ok_or(Error::Forbidden)
 	}
 	async fn require_export(&mut self, entry: &Entry) -> Result<()> {
 		self.record(format!("registry.export:{}", entry.id))
@@ -176,7 +168,7 @@ async fn hidden_transitive_dependency_prevents_a_partial_graph() {
 			"aidash://local"
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		scope.calls,
@@ -221,7 +213,7 @@ async fn publication_checks_export_before_disclosing_dependency_content() {
 	let root = entry("root", "model", json!({}));
 	assert!(matches!(
 		publication_graph(&mut scope, &root, &[r("agent")], "aidash://local").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		scope.calls,
@@ -247,7 +239,7 @@ async fn foreign_tenant_projection_is_denied_before_installation_lookup() {
 	});
 	assert!(matches!(
 		local(&mut scope, &r("agent")).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls, vec!["raw:agent"]);
 }
@@ -258,7 +250,7 @@ fn remote_agent_tool_is_not_resolved_from_same_named_local_content() {
 		"tool",
 		json!({"registry_deployment":"aidash://remote","provider":"integration.agent@1","operation":"invoke","default_alias":"delegate","tier":"integration","transport":{"transport":"agent","node_id":"remote","agent":r("agent")}}),
 	);
-	assert!(matches!(refs(&tool, "local"), Err(Error::Forbidden(_))));
+	assert!(matches!(refs(&tool, "local"), Err(Error::Forbidden)));
 }
 
 #[tokio::test]
@@ -359,7 +351,7 @@ async fn cross_node_bundle_installation_uses_verified_receiving_node_dependencie
 			receiving
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	scope.denied = None;
 	let mut changed = source.clone();
@@ -375,7 +367,7 @@ async fn cross_node_bundle_installation_uses_verified_receiving_node_dependencie
 			receiving
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	let mut undeclared = source;
 	undeclared.dependencies.clear();
@@ -390,7 +382,7 @@ async fn cross_node_bundle_installation_uses_verified_receiving_node_dependencie
 			receiving
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 
@@ -488,6 +480,34 @@ fn reference_source_package(references: &Value) -> Version {
 		lineage: BTreeSet::new(),
 	}
 }
+/// `entity` published by another Tenant, without dependencies.
+fn package(entity: Entry) -> Version {
+	use sha2::{Digest, Sha256};
+	let source = reference(&entity);
+	let kind = entity.kind.clone();
+	let manifest_source = serde_json::to_string(&aidash_domain::registry::Package {
+		entity,
+		author: "fixture".into(),
+		permissions: vec![],
+		dependencies: vec![],
+		secrets: vec![],
+	})
+	.unwrap();
+	Version {
+		key: "package".into(),
+		repository: "aidash://publisher".into(),
+		owner_tenant: "publisher".into(),
+		package_id: source.id.clone(),
+		version: source.version.clone(),
+		kind,
+		publisher: "fixture".into(),
+		source,
+		digest: format!("sha256:{:x}", Sha256::digest(manifest_source.as_bytes())),
+		manifest_source,
+		dependencies: vec![],
+		lineage: BTreeSet::new(),
+	}
+}
 fn attachments(file: Uuid) -> Value {
 	json!([{"reference_id":file,"digest":"a".repeat(64),"path":"plan.md"}])
 }
@@ -523,7 +543,7 @@ async fn installing_a_source_needs_the_right_to_read_every_file_it_binds() {
 	scope.denied = Some(format!("reference.read:{file}"));
 	assert!(matches!(
 		install(&mut scope, &source, json!({})).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 
@@ -685,4 +705,142 @@ async fn model_installation_overrides_validate_compaction_threshold_against_effe
 	.unwrap();
 	let auto_cfg: ModelConfig = serde_json::from_value(auto_entry.config).unwrap();
 	assert_eq!(auto_cfg.compaction_threshold(), 272_000);
+}
+
+/// An installed copy is a new definition of the Tenant: what the package and the
+/// installer leave out, or null, is pinned as at any registration (ADR 0249).
+#[rstest]
+#[case::model(
+	"model",
+	json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"anthropic/claude-haiku-5.5","endpoint":"https://openrouter.ai/api/v1","context_window":200_000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{},"wire_api":"chat","cache_mode":"none"}),
+	json!({"wire_api":null,"cache_mode":null}),
+	&[("/wire_api", "responses"), ("/cache_mode", "explicit")]
+)]
+#[case::source(
+	"source",
+	json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}}),
+	json!({"context_source":{"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null}}}),
+	&[
+		("/context_source/query", "accepted-inputs-first@1"),
+		("/context_source/refresh", "revision-bound@1"),
+	]
+)]
+#[tokio::test]
+async fn installing_pins_the_policies_that_configuration_leaves_out(
+	#[case] kind: &str,
+	#[case] published: Value,
+	#[case] config: Value,
+	#[case] pinned: &[(&str, &str)],
+) {
+	let source = package(entry("published", kind, published));
+	let validation =
+		crate::marketplace::installations::tests::validation().with_provider_credentials(true);
+	let (installed, _, _) = resolve(
+		&mut Fixture::default(),
+		&validation,
+		&source,
+		&config,
+		&[],
+		&BTreeMap::new(),
+		"aidash://receiver",
+	)
+	.await
+	.unwrap();
+	for (field, value) in pinned {
+		assert_eq!(
+			installed.config.pointer(field),
+			Some(&json!(value)),
+			"{field}"
+		);
+	}
+}
+
+#[tokio::test]
+async fn a_source_declaration_override_must_be_an_object() {
+	let source = package(entry(
+		"published",
+		"source",
+		json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}}),
+	));
+	let error = install(
+		&mut Fixture::default(),
+		&source,
+		json!({"context_source":["aidash.native-context/1","workspace_retrieval",{"read":[],"write":[],"detail":null}]}),
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("context_source must be an object"),
+		"{error}"
+	);
+}
+
+/// Every field of an Agent, a Model and a Source declaration is refused or accepted as classified,
+/// so a new field cannot slip past the dependency protection.
+#[rstest]
+#[case::agent(aidash_domain::registry::fields::AGENT_INSTALLATION)]
+#[case::model(aidash_domain::registry::fields::MODEL_INSTALLATION)]
+#[case::source(aidash_domain::registry::fields::SOURCE_INSTALLATION)]
+fn configuration_overrides_only_the_fields_classified_as_overridable(
+	#[case] table: &[(&str, OnInstall)],
+) {
+	for (field, class) in table {
+		let result = require_overridable(table, &json!({ *field: null }));
+		match class {
+			OnInstall::Overridable => result.unwrap(),
+			OnInstall::Dependency | OnInstall::Protected => {
+				assert!(matches!(result, Err(Error::Invalid(_))), "{field}");
+			}
+		}
+	}
+}
+
+#[rstest]
+#[case::model(json!({"model":r("other")}), "require bindings")]
+#[case::bindings(json!({"bindings":[]}), "require bindings")]
+#[case::removals(json!({"remove_default":[]}), "cannot override remove_default")]
+#[case::embedding(json!({"reference_embedding":null}), "cannot override reference_embedding")]
+#[case::former_tools(json!({"tools":[]}), "require bindings")]
+#[case::unknown(json!({"future_policy":"v2"}), "invalid Agent bindings")]
+#[tokio::test]
+async fn an_installer_cannot_configure_the_dependencies_of_an_agent(
+	#[case] config: Value,
+	#[case] message: &str,
+) {
+	use aidash_domain::registry::Package;
+	use sha2::{Digest, Sha256};
+	let manifest_source = serde_json::to_string(&Package {
+		entity: entry(
+			"agent",
+			"agent",
+			json!({"model":null,"instructions":"Fixture"}),
+		),
+		author: "fixture".into(),
+		permissions: vec![],
+		dependencies: vec![],
+		secrets: vec![],
+	})
+	.unwrap();
+	let source = Version {
+		key: "agent-package".into(),
+		repository: "aidash://publisher".into(),
+		owner_tenant: "publisher".into(),
+		package_id: "agent".into(),
+		version: "1.0.0".into(),
+		kind: "agent".into(),
+		publisher: "fixture".into(),
+		source: r("agent"),
+		digest: format!("sha256:{:x}", Sha256::digest(manifest_source.as_bytes())),
+		manifest_source,
+		dependencies: vec![],
+		lineage: BTreeSet::new(),
+	};
+
+	let error = install(&mut Fixture::default(), &source, config)
+		.await
+		.unwrap_err();
+
+	assert!(error.to_string().contains(message), "{error}");
 }

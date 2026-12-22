@@ -63,11 +63,7 @@ fn selection(command: bool, idle: bool) -> SelectStatement {
 		if idle {
 			let retry = Expr::cust("(r.pending #>> '{recovery,retry,at}')::timestamptz");
 			select
-				.cond_where(
-					Condition::any()
-						.add(Expr::col(("r", "lease_until")).is_null())
-						.add(Expr::col(("r", "lease_until")).lte(Expr::current_timestamp())),
-				)
+				.and_where(crate::apps::execution::models::RunLease::open("r"))
 				.and_where(Expr::col(("r", "phase")).is_in(["READY", "THINKING", "TOOL_CALL"]))
 				.cond_where(requirements_covered(PersistedCapability::supported()))
 				.cond_where(

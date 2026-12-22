@@ -28,7 +28,7 @@ fn request() -> ModelRequest {
 		instructions: "system".into(),
 		context: json!({"text":"東京"}).into(),
 		tools: vec![],
-		max_output_tokens: 4096,
+		max_output_tokens: Some(4096),
 		response_format: None,
 		media_anchors: Default::default(),
 		content_parts: vec![],
@@ -37,9 +37,7 @@ fn request() -> ModelRequest {
 		tool_choice_none: false,
 		in_history_exposure: false,
 		routing_run: None,
-		disable_provider_transforms: false,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	}
 }
 fn attempt() -> Uuid {

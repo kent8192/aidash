@@ -2,6 +2,7 @@
 pub(crate) mod attachment_backfill;
 pub(crate) mod conversations;
 
+pub(crate) mod card_work;
 pub(crate) mod channels;
 pub(crate) mod citations;
 pub mod corrections;
@@ -18,6 +19,7 @@ pub(crate) mod goals;
 pub(crate) mod kanban;
 pub mod lineage;
 pub(crate) mod queue_limits;
+pub(crate) mod reports;
 pub(crate) mod scratch;
 pub(crate) mod team_search;
 pub(crate) mod topology;

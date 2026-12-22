@@ -64,9 +64,7 @@ pub(crate) async fn lock_generation(
 	.scalar_optional(&mut *tx)
 	.await?
 	.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?
-	.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	.ok_or(Error::Forbidden)?;
 	query_scalar::<Uuid>(
 		&Query::select()
 			.column("id")
@@ -436,14 +434,15 @@ pub(super) async fn place_for_tool(
 	.await;
 	// Nonblocking advisory refusals have the same allocation semantics as NOWAIT.
 	match result {
-		Err(Error::SweepBusy(resource)) => Err(Error::Framework(
+		Err(Error::SweepBusy(resource)) => Err(Error::Framework({
+			crate::database::contention::refused_by_aidash("task_pod_placement");
 			DatabaseError::new(
 				DatabaseErrorKind::Transaction,
 				format!("Task Pod placement blocked on {resource}"),
 			)
 			.with_code("55P03")
-			.into(),
-		)),
+			.into()
+		})),
 		result => result,
 	}
 }
@@ -743,7 +742,7 @@ async fn place_locked(
 		None => {
 			let waiting = stint::pending_for(tx, space, task).await?;
 			let version = base_with(blobs.as_ref(), tx, tenant, space).await?;
-			let (space_ancestor_id, version, inherited, retry_notice) =
+			let (space_ancestor, version, inherited, retry_notice) =
 				match fold::child_base(locked, tenant, space, task, version).await? {
 					Ok(base) => base,
 					Err(wait) => return Ok(Err(wait)),
@@ -754,14 +753,12 @@ async fn place_locked(
 				tenant,
 				space,
 				task,
-				space_ancestor_id,
+				space_ancestor,
 				&version,
 				inherited.as_ref(),
 				size.storage_bytes as i64,
 			);
-			let sizing = sizing.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let sizing = sizing.ok_or(Error::Forbidden)?;
 			l.storage_ceiling_bytes = Some(sizing.ceiling as i64);
 			l.history_key = sizing.history_key;
 			stint::first(blobs.as_ref(), tx, &mut l, &version, waiting).await?;
@@ -1069,9 +1066,7 @@ async fn lookup(
 		.ok_or_else(|| Error::NotFound("Task execution".into()))?;
 		query = query.filter(TaskPod::field_task_id().eq(Some(task)));
 	} else if space.is_none() {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut placements = Vec::new();
 	for pod in query
@@ -1118,27 +1113,19 @@ pub(super) async fn pinned_layer(
 	pod: &TaskPod,
 ) -> Result<(TaskLayer, TaskPlacement)> {
 	let layer = TaskLayer::objects()
-		.filter(
-			TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?),
-		)
+		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
 		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let version = SpaceBaseVersion::objects()
 		.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
 		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let binding = to_binding(pod, &layer, version)?;
 	Ok((layer, binding))
 }
@@ -1166,12 +1153,13 @@ pub(crate) async fn existing(
 /// The placement of `task`'s Task Layer while the Layer still holds its
 /// volume, in any state: a read of the volume itself (a checkpoint stream)
 /// needs no live sandbox, so a Layer being saved or released can still be
-/// read. NotFound once the volume is gone.
+/// read. NotFound once the volume is gone. The second value is the volume the
+/// server observed, if it did.
 pub(crate) async fn volume_placement(
 	tx: &mut dyn TransactionExecutor,
 	space: Uuid,
 	task: Uuid,
-) -> Result<TaskPlacement> {
+) -> Result<(TaskPlacement, Option<String>)> {
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.filter(TaskPod::field_task_id().eq(Some(task)))
@@ -1180,12 +1168,8 @@ pub(crate) async fn volume_placement(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
-	let held = TaskLayer::objects()
-		.filter(
-			TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?),
-		)
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
 		.filter(TaskLayer::field_has_volume().eq(true))
 		.filter(TaskLayer::field_lost().eq(false))
 		.limit(1)
@@ -1193,11 +1177,8 @@ pub(crate) async fn volume_placement(
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.is_some();
-	if !held {
-		return Err(Error::NotFound("Task Pod".into()));
-	}
-	pinned_placement(tx, &pod).await
+		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
+	Ok((pinned_placement(tx, &pod).await?, layer.claim_uid))
 }
 
 mod bases;
@@ -1209,7 +1190,9 @@ pub(crate) mod lifecycle;
 mod locks;
 pub(crate) use locks::lock_for_finalization;
 pub(crate) mod locked;
-pub(super) async fn try_lock_space(
+/// Hold `space` until the transaction ends, so that nobody publishes a Base in it
+/// meanwhile. `false` when somebody else holds it; the transaction stays usable.
+pub(crate) async fn try_lock_space(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	space: Uuid,
@@ -1223,6 +1206,8 @@ pub(crate) mod outbox;
 mod preservation;
 mod snapshot;
 pub(crate) mod stint;
+mod unchanged;
+pub(crate) use unchanged::{Unchanged, unchanged};
 pub(crate) mod unsaved;
 pub(crate) mod view;
 pub(crate) mod wait_release;
@@ -1263,12 +1248,8 @@ pub(crate) async fn expand(
 	if total.is_none_or(|n| n > limit) {
 		return Err(Error::QueueLimit);
 	}
-	let id = found.layer_id.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
-	let mut rows = lifecycle::load(tx, id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let id = found.layer_id.ok_or(Error::Forbidden)?;
+	let mut rows = lifecycle::load(tx, id).await?.ok_or(Error::Forbidden)?;
 	if bytes
 		> rows
 			.layer
@@ -1288,14 +1269,10 @@ pub(crate) async fn expand(
 		));
 	}
 	let Some(pod) = rows.pod.clone().filter(|pod| pod.id == found.id) else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	if pod.tenant != tenant || rows.layer.tenant != tenant || rows.layer.task_id != task {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	storage::reconcile::reserve_operator(&mut **tx, &pod, &mut rows.layer, bytes).await?;
 	let bytes_i64 =
@@ -1468,13 +1445,44 @@ async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: boo
 	Ok(deadline.timestamp())
 }
 
+/// The Space Base that a Task Layer lies over. A layer that starts from the tree of
+/// another one lies over the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpaceAncestor {
+	id: Uuid,
+	/// See [`TaskLayer::space_ancestor_seq`].
+	seq: Option<i64>,
+}
+
+impl SpaceAncestor {
+	/// `base` is the current version, and the caller holds its Space: no Fold comes
+	/// between the version and the log.
+	async fn current(
+		tx: &mut crate::database::native::Transaction,
+		base: &SpaceBaseVersion,
+	) -> Result<Self> {
+		use crate::apps::workspaces::repositories::lineage::outputs::last_space_file_in;
+		Ok(Self {
+			id: base.id,
+			seq: last_space_file_in(&mut **tx, &base.tenant, base.scratch_space_id).await?,
+		})
+	}
+
+	fn of(layer: &TaskLayer) -> Self {
+		Self {
+			id: layer.space_ancestor_id.unwrap_or(layer.base_version_id),
+			seq: layer.space_ancestor_seq,
+		}
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 fn new_layer(
 	id: Uuid,
 	tenant: &str,
 	space: Uuid,
 	task: Uuid,
-	space_ancestor_id: Uuid,
+	space_ancestor: SpaceAncestor,
 	version: &SpaceBaseVersion,
 	inherited: Option<&SpaceBaseVersion>,
 	storage_bytes: i64,
@@ -1492,7 +1500,8 @@ fn new_layer(
 				serde_json::json!({"id":v.id,"digest":v.digest,"manifest_bytes":v.manifest_bytes}),
 			)
 		}))
-		.space_ancestor_id(Some(space_ancestor_id))
+		.space_ancestor_id(Some(space_ancestor.id))
+		.space_ancestor_seq(space_ancestor.seq)
 		.result_version_id(None)
 		.result_parked(None)
 		.completion_sequence(None)

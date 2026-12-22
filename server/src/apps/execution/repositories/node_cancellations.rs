@@ -238,9 +238,7 @@ pub(crate) async fn require_fresh_run(
 	.fetch_one(&mut *tx)
 	.await?;
 	if raw.metadata.control != RunControl::Active || raw.metadata.phase.is_terminal() {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	require_admission_open(tx, run).await?;
 	let cancelled: Option<bool> = crate::database::native::query_scalar(
@@ -254,9 +252,7 @@ pub(crate) async fn require_fresh_run(
 	.scalar_optional(tx)
 	.await?;
 	if cancelled == Some(true) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }
@@ -280,9 +276,7 @@ pub(crate) async fn require_fresh_task(
 		task.status,
 		TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Abandoned
 	) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }
@@ -473,9 +467,7 @@ async fn stop_generation(f: &Federation, job: &NodeCancellationJob) -> Result<bo
 	crate::transactions::gate::read_in(&mut tx).await?;
 	let request = crate::generation::lifecycle::load(&mut tx, &job.tenant, job.work_id).await?;
 	if request.node.as_str() != job.node {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if !request.quota_released
 		|| matches!(
@@ -672,7 +664,7 @@ async fn stop_task(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 		return Ok(false);
 	}
 	let task = super::store::finalization::task(&mut tx, job.work_id).await?;
-	super::store::finalization::runs(&mut tx, task.id).await?;
+	super::store::finalization::run_inboxes(&mut tx, task.id).await?;
 	// A local saved finalization/failure still owns this exact Home Task. Its
 	// Run job may be retrying transport, so this tick must leave the Task intact.
 	let thread: aidash_domain::Thread = crate::database::query_as(
@@ -718,6 +710,10 @@ async fn stop_task(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 				task.revision,
 				task.owner.as_deref().unwrap_or("node-lifecycle"),
 				TaskStatus::Cancelled,
+				// The deleted Node takes its Tasks' authority with it.
+				&super::settlement::terminal::Ending::cancelled(
+					aidash_domain::settlement::CancelReason::AuthorityRevoked,
+				),
 			)
 			.await?;
 	}

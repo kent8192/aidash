@@ -202,11 +202,7 @@ fn debit_refusals_use_their_public_codes_and_store_failures_are_temporary() {
 			StatusCode::TOO_MANY_REQUESTS,
 			"egress_budget_exhausted",
 		),
-		(
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-			StatusCode::FORBIDDEN,
-			"egress_forbidden",
-		),
+		(Error::Forbidden, StatusCode::FORBIDDEN, "egress_forbidden"),
 		(
 			Error::Unauthorized,
 			StatusCode::FORBIDDEN,
@@ -527,9 +523,7 @@ impl Authority for FixtureAuthority {
 		digest: &str,
 	) -> Result<Admission> {
 		if token != "operation-token" || service != "images" {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		self.audit
 			.requests
@@ -830,9 +824,7 @@ impl Authority for BrokerAuthority {
 		digest: &str,
 	) -> Result<Admission> {
 		if token != "operation-token" || service != "images" {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		self.audit
 			.requests
@@ -1101,9 +1093,7 @@ impl Authority for DirectAuthority {
 		digest: &str,
 	) -> Result<Admission> {
 		if token != "operation-token" || service != "images" {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		self.audit
 			.requests
@@ -2716,9 +2706,7 @@ impl Authority for ShapedAuthority {
 		_: &str,
 	) -> Result<Admission> {
 		if token != "operation-token" || service != self.service {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		let mut admission = Admission {
 			destination: Destination::Permitted,
@@ -3177,9 +3165,7 @@ impl EgressScopes for GatewayTestScopes {
 			return Err(aidash_application::Error::Unauthorized);
 		}
 		if !self.active.load(Ordering::SeqCst) {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		let route =
 			self.broker_base
@@ -3209,9 +3195,7 @@ impl EgressScopes for GatewayTestScopes {
 			|| tenant != "acme"
 			|| !self.active.load(Ordering::SeqCst)
 		{
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		Ok(())
 	}

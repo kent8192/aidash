@@ -162,16 +162,14 @@ async fn a_changed_schema_comes_back_as_a_recoverable_invalid_error() {
 #[tokio::test]
 async fn a_refused_destination_stays_an_authority_failure() {
 	let pinned = pinned(Value::Null).await;
-	pinned.sessions.reply(Err(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	)));
+	pinned.sessions.reply(Err(Error::Forbidden));
 
 	let error = pinned.tools["acme__docs__search"]
 		.invoke(&pinned.run, json!({"q": "rust"}), "key")
 		.await
 		.unwrap_err();
 
-	assert!(matches!(error, Error::Forbidden(_)));
+	assert!(matches!(error, Error::Forbidden));
 }
 
 #[tokio::test]

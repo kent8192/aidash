@@ -139,20 +139,8 @@ fn run_recovery() -> String {
 			"compactions",
 		),
 		(
-			"COALESCE((context->'recovery'->>'overflow_attempts')::integer, 0)",
+			"COALESCE(jsonb_array_length(context->'recovery'->'rejected'), 0)",
 			"overflow_attempts",
-		),
-		(
-			"(context->'recovery'->>'overflow_request_tokens')::bigint",
-			"overflow_request_tokens",
-		),
-		(
-			"COALESCE((context->'recovery'->>'window_permille')::integer, 1000)",
-			"window_permille",
-		),
-		(
-			"COALESCE((context->'estimate'->>'demoted')::boolean, false)",
-			"estimator_demoted",
 		),
 		("pending->'recovery'->>'context_reason'", "context_reason"),
 	] {

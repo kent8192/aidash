@@ -13,9 +13,7 @@ use std::{collections::BTreeSet, time::Duration};
 /// Apply this before resolving a peer mapping or acquiring its authority lease.
 pub fn require_local_target(reference: &Reference, node: &str) -> Result<()> {
 	if reference.node() != node {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }
@@ -70,7 +68,8 @@ pub async fn check_local(scope: &mut dyn DependencyScope, reference: &Reference)
 	};
 	match result {
 		Err(
-			Error::Forbidden(_)
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::Unauthorized
 			| Error::NotFound(_)
 			| Error::RemoteSemantic(_),

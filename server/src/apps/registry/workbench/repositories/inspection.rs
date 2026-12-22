@@ -52,9 +52,7 @@ impl InspectionRepository for Repository<'_> {
 	async fn begin(&self) -> Result<Box<dyn InspectionScope + '_>> {
 		// Agent versions are Tenant content: only a Subject inspects them (#484).
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		};
 		let lease = Box::new(NativeAccess::begin(&self.runtime.store, identity).await?);
 		Ok(Box::new(Scope {

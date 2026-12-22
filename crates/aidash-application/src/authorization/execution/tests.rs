@@ -25,9 +25,8 @@ fn fixture() -> (RunMetadata, ExecutionGrant, ExecutionPrincipal) {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 	let grant = ExecutionGrant {
@@ -174,9 +173,7 @@ impl ExecutionGrantSession for Scope {
 		assert_eq!(action, "thread.read");
 		self.touch("require")?;
 		if self.denied {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -210,7 +207,7 @@ async fn invalid_scoped_binding_is_refused() {
 	};
 	assert!(matches!(
 		grant(&repository, &run).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(*repository.calls.lock().unwrap(), ["grant"]);
 }
@@ -304,7 +301,7 @@ async fn authority_binding_cannot_bypass_a_thread_denial(#[case] refreshed: bool
 	} else {
 		bind_worker(&mut scope, &fixture().0, &fixture().1, true).await
 	};
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(scope.calls.last(), Some(&"require"));
 }
 
@@ -334,7 +331,7 @@ async fn management_inheritance_retains_the_existing_visibility_errors(#[case] m
 	if mismatch {
 		assert!(matches!(result,Err(Error::NotFound(message)) if message=="run unavailable"));
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 	}
 	assert_eq!(scope.calls, ["optional_grant"]);
 }
@@ -434,7 +431,7 @@ async fn task_origin_cannot_replace_an_already_delegated_authority() {
 	};
 	assert!(matches!(
 		inherit_task(&mut scope, fixture().0.task_id).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls, ["local_origin"]);
 	assert_eq!(scope.subjects, ["root", "different-delegator"]);

@@ -1,9 +1,11 @@
 //! Conducted admission and reference disclosure share the caller's transaction.
 use super::mutations::NativeMutations;
+use crate::apps::execution::repositories::settlement::terminal as terminal_port;
 use crate::apps::workspaces::models::Publisher;
 use crate::{Error, Result, authorization::access::Access};
 use aidash_domain::{
 	Message, Task, Thread,
+	settlement::AttemptEvidence,
 	threads::{
 		kanban::Ending,
 		references::{Reference, numbers},
@@ -12,6 +14,7 @@ use aidash_domain::{
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(crate) async fn latest_root(access: &mut Access, id: Uuid) -> Result<Option<Task>> {
@@ -27,6 +30,33 @@ pub(crate) async fn latest_root(access: &mut Access, id: Uuid) -> Result<Option<
 	crate::database::query_as(&sql)
 		.fetch_optional(&mut **access.tx)
 		.await
+}
+
+/// [`latest_root`] of each of `threads`.
+pub(super) async fn latest_roots(
+	access: &mut Access,
+	threads: &[Uuid],
+) -> Result<BTreeMap<Uuid, Task>> {
+	if threads.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	let sql = Query::select()
+		.distinct_on([Alias::new("thread_id")])
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)))
+		.and_where(Expr::col("parent_id").is_null())
+		.order_by(Alias::new("thread_id"), Order::Asc)
+		.order_by(Alias::new("created_at"), Order::Desc)
+		.order_by(Alias::new("id"), Order::Desc)
+		.to_string(PostgresQueryBuilder);
+	let roots: Vec<Task> = crate::database::query_as(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	Ok(roots
+		.into_iter()
+		.map(|root| (root.thread_id, root))
+		.collect())
 }
 
 async fn reference(access: &mut Access, thread: &Thread, number: i64) -> Result<Reference> {
@@ -299,9 +329,7 @@ pub(crate) async fn decide_reopen(
 ) -> Result<()> {
 	access.require_thread(thread, "thread.read").await?;
 	if !access.allowed(thread, "thread.update").await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	settle_pending(store, access, thread, message, decline).await
 }
@@ -582,21 +610,29 @@ pub(crate) async fn stop_received(
 	};
 	let locked = crate::apps::execution::repositories::store::finalization::task(tx, root).await?;
 	crate::apps::execution::repositories::store::finalization::terminal(tx, &locked).await?;
-	let task: Option<Task> = crate::database::query_as(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(root)))
-			.value(Alias::new("status"), status.as_str())
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-			.and_where(Expr::col("thread_id").in_subquery(card))
-			.and_where(Expr::col("parent_id").is_null())
-			.and_where(Expr::col("owner").eq(run.executor_subject(store.deployment.as_str())))
-			.and_where(Expr::col("status").is_in(["CLAIMED", "RUNNING", "BLOCKED"]))
-			.returning_all()
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?;
+	let mut update = Query::update();
+	update
+		.table(Alias::new("tasks"))
+		.and_where(Expr::col("id").eq(Expr::value(root)))
+		.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+		.and_where(Expr::col("thread_id").in_subquery(card))
+		.and_where(Expr::col("parent_id").is_null())
+		.and_where(Expr::col("owner").eq(run.executor_subject(store.deployment.as_str())))
+		.and_where(Expr::col("status").is_in(["CLAIMED", "RUNNING", "BLOCKED"]));
+	// The Run works on the Home's Task, so this Root Task ends on an attempt of
+	// its own, for the reason the Run ended. The verdict that ended it names the
+	// Home's attempt and is only quoted here.
+	let attempt = terminal_port::attempt_in(&mut *tx, &locked, None).await?;
+	let ending = terminal_port::Ending {
+		evidence: AttemptEvidence {
+			causes: Some(&run.causes),
+			unidentified_verdict: true,
+			..AttemptEvidence::default()
+		},
+		..terminal_port::Ending::default()
+	};
+	let task = terminal_port::end_task_in(&mut *tx, &locked, attempt, status, &ending, &mut update)
+		.await?;
 	if let Some(task) = task {
 		crate::apps::execution::repositories::task_pods::stint::park_pending(tx, &task).await?;
 		store

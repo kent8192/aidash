@@ -6,9 +6,6 @@ use crate::{
 	provider::{ModelContext, ModelRequest},
 };
 
-/// Maximum number of distinct accepted page image deliveries retained on [`super::Context`].
-pub const MAX_ACCEPTED_PAGE_IMAGES: usize = 256;
-
 /// Extract the exact page images actually carried as real image content parts
 /// keyed by `media_anchors` in a finalized `ModelRequest`.
 ///
@@ -44,7 +41,7 @@ pub fn delivered_page_images(request: &ModelRequest) -> Vec<PageImageSelection> 
 				}
 			}
 			if has_image && let ModelMedia::PageImage(page) = &anchored.reference.selection {
-				push_unique_bounded(&mut delivered, page);
+				record_latest(&mut delivered, page);
 			}
 		}
 	}
@@ -52,20 +49,17 @@ pub fn delivered_page_images(request: &ModelRequest) -> Vec<PageImageSelection> 
 }
 
 impl super::Context {
-	/// Record page images accepted in a committed inference, deduplicating
-	/// identical selections and bounding retained provenance to the newest entries.
+	/// Keep delivery evidence for the Run's lifetime. The Work Queue may
+	/// still require a page after replay or compaction removed its anchor.
+	/// Only the selection metadata is retained, in last-delivery order.
 	pub fn record_accepted_page_images(&mut self, delivered: &[PageImageSelection]) {
 		for page in delivered {
-			push_unique_bounded(&mut self.accepted_page_images, page);
+			record_latest(&mut self.accepted_page_images, page);
 		}
 	}
 }
 
-fn push_unique_bounded(target: &mut Vec<PageImageSelection>, item: &PageImageSelection) {
+fn record_latest(target: &mut Vec<PageImageSelection>, item: &PageImageSelection) {
 	target.retain(|prior| prior != item);
 	target.push(item.clone());
-	if target.len() > MAX_ACCEPTED_PAGE_IMAGES {
-		let excess = target.len() - MAX_ACCEPTED_PAGE_IMAGES;
-		target.drain(..excess);
-	}
 }

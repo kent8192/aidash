@@ -1,5 +1,6 @@
 //! Selective writes on the caller's native transaction.
 use super::{Task, Thread};
+use crate::apps::execution::repositories::settlement::terminal;
 use crate::apps::workspaces::serializers::entities::{
 	Message as MessageContract, Task as TaskContract, Thread as ThreadContract,
 };
@@ -161,21 +162,34 @@ impl Task {
 		)
 		.await?;
 		// Do not rewrite topology columns: graph writers take a separate lock.
-		let (sql, values) = Query::update()
+		let mut update = Query::update();
+		update
 			.table(Alias::new(Self::table_name()))
-			.value_expr(Alias::new("status"), Expr::value("COMPLETED"))
 			.value_expr(Alias::new("completion_key"), Expr::value(key))
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(reinhardt::query::Expr::value(1_i64)),
 			)
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.returning_all()
-			.build(PostgresQueryBuilder);
-		let row = tx.fetch_one(&sql, convert_values(values)).await?;
-		Ok((
-			serde_json::from_value(QueryRow::from_backend_row(row).data)?,
-			message,
-		))
+			.and_where(Expr::col("id").eq(Expr::value(task.id)));
+		let attempt = terminal::attempt_in(&mut *tx, task, None).await?;
+		let ending = terminal::Ending {
+			evidence: aidash_domain::settlement::AttemptEvidence {
+				completion: Some(&completion),
+				..Default::default()
+			},
+			message: Some(message.id),
+			..Default::default()
+		};
+		let ended = terminal::end_task_in(
+			tx,
+			task,
+			attempt,
+			aidash_domain::TaskStatus::Completed,
+			&ending,
+			&mut update,
+		)
+		.await?
+		.ok_or_else(|| Error::Conflict("task unavailable".into()))?;
+		Ok((ended, message))
 	}
 }

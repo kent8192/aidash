@@ -150,7 +150,7 @@ fn owners_cannot_declare_research_node_providers() {
 	};
 	assert!(matches!(
 		crate::registry::system::reject_owner_definition(&entry),
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 

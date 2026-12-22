@@ -112,23 +112,17 @@ pub(crate) async fn record(
 		.iter()
 		.map(|bank| bank.cache_max_age_seconds)
 		.min()
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let attempts = binding
 		.banks
 		.iter()
 		.map(|bank| bank.cache_max_attempts)
 		.min()
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let expires = receipt
 		.retrieved_at
 		.checked_add_signed(Duration::seconds(age as i64))
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("memory_receiver_caches"))
@@ -170,9 +164,7 @@ pub(crate) async fn record(
 	)
 	.execute(&mut **tx)
 	.await?;
-	let gate = lock(tx, run).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let gate = lock(tx, run).await?.ok_or(Error::Forbidden)?;
 	if gate.invalidated || gate.state != "pending" || gate.expires_at <= Utc::now() {
 		return Err(Error::RemoteSemantic(
 			aidash_domain::semantic::Failure::Invalidated,

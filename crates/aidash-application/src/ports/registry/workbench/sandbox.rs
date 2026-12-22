@@ -44,9 +44,7 @@ pub trait SandboxScope: Send {
 	/// Lock the actor's identity and Tenant policy, then return that policy.
 	/// Every approval path takes this lock before the session's.
 	async fn approval_policy(&mut self) -> Result<PolicyBundle> {
-		Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(crate::Error::Forbidden)
 	}
 	/// Whether this Deployment admits outbound requests to `origin` at all.
 	fn outbound_admitted(&self, _origin: &str) -> bool {
@@ -54,9 +52,7 @@ pub trait SandboxScope: Send {
 	}
 	/// Replace a session's scenario under the session lock already held.
 	async fn write_scenario(&mut self, _id: Uuid, _scenario: Value) -> Result<TestSession> {
-		Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(crate::Error::Forbidden)
 	}
 }
 #[async_trait]

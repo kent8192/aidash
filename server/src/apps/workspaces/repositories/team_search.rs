@@ -89,7 +89,11 @@ async fn read_hits(
 	for id in ids {
 		let thread = match access.thread(id).await {
 			Ok(thread) => thread,
-			Err(crate::Error::NotFound(_) | crate::Error::Forbidden(_)) => continue,
+			Err(
+				crate::Error::NotFound(_)
+				| crate::Error::Forbidden
+				| crate::Error::ForbiddenBecause(_),
+			) => continue,
 			Err(error) => return Err(error),
 		};
 		if access.decide(&thread, "thread.read").await?

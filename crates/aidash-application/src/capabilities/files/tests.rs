@@ -76,9 +76,7 @@ impl FileScopePort for Scope {
 		self.local_node
 	}
 	fn binding_snapshot(&self) -> Result<&aidash_domain::registry::bindings::BindingSnapshot> {
-		self.snapshot.as_ref().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		self.snapshot.as_ref().ok_or(Error::Forbidden)
 	}
 	fn limits(&self) -> Result<Limits> {
 		Ok(Limits {
@@ -101,9 +99,7 @@ impl FileScopePort for Scope {
 	}
 	async fn entry(&mut self, reference: &EntityRef, _: &str) -> Result<Entry> {
 		if self.deny_entry.as_deref() == Some(reference.id.as_str()) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let snapshot = self.binding_snapshot()?;
 		let mut current = snapshot
@@ -123,9 +119,7 @@ impl FileScopePort for Scope {
 	}
 	async fn check_pinned(&mut self, entry: &Entry) -> Result<()> {
 		if self.deny_pinned.as_deref() == Some(entry.id.as_str()) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -149,6 +143,16 @@ impl FileScopePort for Scope {
 			}]);
 		}
 		Ok(entry)
+	}
+	async fn render_page(
+		&mut self,
+		file: &FileEntry,
+		page: &aidash_domain::capabilities::extraction::PageTarget,
+	) -> Result<Option<PageView>> {
+		Ok(self
+			.render_reference_document_page(file, page)
+			.await?
+			.map(|(_, view)| view))
 	}
 	async fn render_reference_document_page(
 		&mut self,
@@ -200,9 +204,7 @@ impl FileScopePort for Scope {
 	}
 	async fn pod(&mut self, _: &RunMetadata) -> Result<Option<PodContext>> {
 		if self.deny_pod {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(self.pod.clone())
 	}
@@ -862,9 +864,8 @@ fn invoke_fixture(operation: &str, narrow: Value) -> (Scope, RunMetadata, FileEn
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 	file.scope = FileScope::References;
@@ -1101,7 +1102,7 @@ async fn direct_invocations_recheck_the_bound_definition_before_any_effect(
 	if withdrawal == "digest" {
 		assert!(matches!(result, Err(Error::Conflict(_))));
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 	}
 	assert_eq!(scope.opens, 0);
 	assert!(scope.cache_entry.is_none());
@@ -1285,10 +1286,27 @@ async fn a_reference_document_page_names_its_agent_version_and_original() {
 	assert_eq!(selection["page"], 4);
 	assert_eq!(selection["source_digest"], "b".repeat(64));
 	assert_eq!(
-		selection["reference_document"],
+		selection["origin"]["source"],
 		json!({"agent_id": run.agent_id, "agent_version": run.agent_version})
 	);
 	assert_eq!(result.result["page_count"], 9);
+	use aidash_domain::{media::MediaSourceRef, tool::ToolBehavior};
+	let checked=ToolBehavior::checked_page_image(&json!({"scope":"reference_documents","file_id":document.file_id,"representation":"page_image","page":4}),&result.result).unwrap();
+	assert!(matches!(
+		checked.origin.source_ref(),
+		MediaSourceRef::ReferenceDocument { .. }
+	));
+	let file = reference_file("book.pdf", Uuid::new_v4());
+	scope.references = vec![file.clone()];
+	let args = json!({"file_id":file.file_id,"representation":"page_image","page":2});
+	let result = invoke(&mut scope, &run, "file_read", args.clone(), "reference")
+		.await
+		.unwrap();
+	let selection = ToolBehavior::checked_page_image(&args, &result.result).unwrap();
+	assert_eq!(
+		selection.origin.source_ref(),
+		MediaSourceRef::Reference { path: file.path }
+	);
 }
 
 #[tokio::test]
@@ -1461,7 +1479,7 @@ async fn an_attachment_is_not_selected_without_a_thread_attachment_read() {
 		"request",
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden(_))), "{result:?}");
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 }
 
 #[rstest::rstest]
@@ -1768,69 +1786,27 @@ async fn delete_only_apply_patch_requires_write_authority_during_storage_hold() 
 	assert!(matches!(err, Err(Error::Conflict(ref msg)) if msg == "RUN_NOT_ACTIVE"));
 }
 
+/// A search meets the same moved Pod as a read (#1344): one call, its typed end
+/// and no second attempt under it. The harness turns the error into the answer
+/// that lets the Run go on.
 #[tokio::test]
-async fn stale_generation_settles_typed_and_conductor_resolves_immutable_deliverable_binding() {
-	use aidash_domain::settlement::{
-		AttemptId, BoundaryFailure, DeliverableBinding, DeliverableId, DeliverableKind,
-		LineageGraph, PlacementFailureCode, ProducedDeliverable, Sha256Digest,
-	};
+async fn a_search_of_a_moved_task_pod_ends_typed_after_one_call() {
+	use aidash_domain::settlement::{BoundaryFailure, PlacementFailureCode};
 
 	let runtime = Arc::new(Runtime::default());
 	runtime.file("report.md", b"settled");
 	*runtime.stale.lock().unwrap() = 1;
-	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let (mut scope, run, _) = invoke_fixture("file_search", json!({}));
 	scope.pod = Some(context(runtime.clone()));
-	let input = json!({"path":"report.md","task":Uuid::new_v4(),"representation":"metadata"});
+	let input = json!({"task":Uuid::new_v4(),"scope":"scratch","mode":"literal","query":"settled"});
 
-	// Invocation settles cleanly with typed StaleTaskPodRead instead of staying open.
-	let err = invoke(&mut scope, &run, "file_read", input, "final-check")
+	let error = invoke(&mut scope, &run, "file_search", input, "final-check")
 		.await
-		.expect_err("stale placement must finish with typed error");
-	assert!(matches!(err, Error::StaleTaskPodRead));
-	assert!(err.to_string().contains("STALE_TASK_POD_READ"));
+		.expect_err("a moved Task Pod must end the search");
+	assert!(matches!(error, Error::StaleTaskPodRead), "{error:?}");
 	assert_eq!(
-		crate::settlement_mappers::map_application_error(&err),
+		crate::settlement_mappers::map_application_error(&error),
 		BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration)
 	);
-	assert_eq!(runtime.calls(), ["file_manifest"]);
-
-	// Conductor resolves immutable settled DeliverableId + binding directly without scratch reads.
-	let mut graph = LineageGraph::new();
-	let deliverable_id = DeliverableId::new();
-	let digest = Sha256Digest::parse(&"c".repeat(64)).unwrap();
-	let produced = ProducedDeliverable::new(
-		deliverable_id,
-		AttemptId::new(),
-		"worker",
-		DeliverableKind::DriveFile,
-		Some(digest.clone()),
-		Some(7),
-	)
-	.unwrap();
-	graph.record_produced(produced).unwrap();
-	let drive_id = Uuid::new_v4();
-	graph
-		.record_binding(DeliverableBinding::DriveVersion {
-			deliverable_id,
-			drive_id,
-			version: 1,
-			normalized_path: "report.md".into(),
-			digest: digest.clone(),
-		})
-		.unwrap();
-
-	let resolved = graph.resolve_settled_deliverable_references(&[deliverable_id]);
-	assert_eq!(resolved.len(), 1);
-	assert_eq!(resolved[0].deliverable_id, deliverable_id);
-	assert_eq!(resolved[0].digest.as_ref(), Some(&digest));
-	assert!(!resolved[0].tainted);
-	assert!(matches!(
-		resolved[0].bindings.as_slice(),
-		[DeliverableBinding::DriveVersion {
-			drive_id: b_drive,
-			version: 1,
-			normalized_path,
-			..
-		}] if *b_drive == drive_id && normalized_path == "report.md"
-	));
+	assert_eq!(runtime.calls(), ["file_search"]);
 }

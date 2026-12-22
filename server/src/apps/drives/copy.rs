@@ -139,9 +139,7 @@ impl CopyPhases for Phases<'_> {
 	type Admitted = Box<Admitted>;
 	type Reader = aidash_application::ports::blob_store::BlobReader;
 	async fn admit(&mut self) -> Result<std::result::Result<Box<Admitted>, Value>> {
-		let mut access = self.access.take().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let mut access = self.access.take().ok_or(Error::Forbidden)?;
 		let admitted = match admit(self.store, &mut access, self.run, &self.input, true).await {
 			Ok(Admission::Copy(admitted)) => admitted,
 			Ok(Admission::Answer(value)) => return access.finish(Ok(Err(value))).await,
@@ -211,9 +209,7 @@ async fn finish(
 		false,
 	)
 	.await?
-	.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	.ok_or(Error::Forbidden)?;
 	let result = complete(store, &mut access, &current, input, copied, written).await;
 	access.finish(result).await
 }
@@ -275,14 +271,11 @@ async fn admit(
 	let pod = pods::tool_context(store, access, &metadata)
 		.await?
 		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
-	let space_id = Uuid::parse_str(pod.scratch_space_id())
-		.map_err(|_| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
+	let space_id = Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
 	let tenant = access.identity.tenant.clone();
 	let space = scratch::read(&mut **access.tx, &tenant, space_id)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	// Everyone who can read the Scratch Space must be able to read the file.
 	let Some(readers) = scratch::copy_audience(access, &space).await? else {
 		return Ok(Admission::Answer(copy_would_disclose()));
@@ -305,7 +298,7 @@ async fn admit(
 		access.audit = audit;
 		match visible {
 			Ok(true) => {}
-			Ok(false) | Err(Error::NotFound(_) | Error::Forbidden(_)) => {
+			Ok(false) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
 				return Ok(Admission::Answer(copy_would_disclose()));
 			}
 			Err(error) => return Err(error),
