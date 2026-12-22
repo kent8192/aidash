@@ -8,17 +8,14 @@ pub(super) async fn with_deployment_administrator<T>(
 	browser: Option<&crate::dashboard_auth::BrowserOrigin>,
 	work: impl for<'t> AsyncFnOnce(&'t mut crate::database::native::Transaction) -> Result<T>,
 ) -> Result<T> {
+	let browser = browser.ok_or(Error::Forbidden)?;
 	let scope = crate::authorization::identity::Actor::DeploymentAdministrator.tenancy()?;
 	store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
-			if let Some(browser) = browser {
-				browser.require_deployment_administrator(tx, true).await?;
-			}
+			browser.require_deployment_administrator(tx, true).await?;
 			let value = work(tx).await?;
-			if let Some(browser) = browser {
-				browser.require_deployment_administrator(tx, false).await?;
-			}
+			browser.require_deployment_administrator(tx, false).await?;
 			Ok(value)
 		})
 		.await

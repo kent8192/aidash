@@ -3228,9 +3228,18 @@ pub(crate) fn oidc_settings(
 pub(crate) fn dashboard_authority(
 	federation: &Federation,
 ) -> aidash_application::authorization::dashboard::DashboardAuthority {
+	dashboard_authority_as(federation, None)
+}
+
+/// A restore by `origin` checks its grant in the transaction that restores.
+pub(crate) fn dashboard_authority_as(
+	federation: &Federation,
+	origin: Option<crate::apps::identity::oidc::BrowserOrigin>,
+) -> aidash_application::authorization::dashboard::DashboardAuthority {
 	aidash_application::authorization::dashboard::DashboardAuthority {
 		accounts: Arc::new(crate::apps::identity::repositories::dashboard::Repository(
 			federation.clone(),
+			origin,
 		)),
 		status: federation
 			.config

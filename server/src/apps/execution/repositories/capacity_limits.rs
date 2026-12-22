@@ -109,6 +109,68 @@ fn require_administrator(actor: &Actor) -> Result<()> {
 	}
 }
 
+async fn set_in(
+	mut checked: crate::apps::identity::oidc::CheckedDeploymentAdministrator<
+		'_,
+		crate::database::native::Transaction,
+	>,
+	key: &str,
+	limits: &CapacityLimits,
+	expected_revision: i64,
+) -> Result<CoreCapacityLimits> {
+	let tx = checked.executor();
+	let stored = CoreCapacityLimits::objects()
+		.filter(CoreCapacityLimits::field_tenant().eq(key))
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop();
+	if stored.as_ref().map_or(0, |row| row.revision) != expected_revision {
+		return Err(Error::Conflict("CAPACITY_LIMITS_REVISION_CHANGED".into()));
+	}
+	let model = CoreCapacityLimits::build()
+		.tenant(key.to_owned())
+		.retained_bytes(limits.retained_bytes.map(|bytes| bytes as i64))
+		.scratch_capacity_bytes(limits.scratch_capacity_bytes.map(|bytes| bytes as i64))
+		.completion_attachment_files(limits.completion_attachment_files.map(|value| value as i64))
+		.completion_attachment_bytes(limits.completion_attachment_bytes.map(|value| value as i64))
+		.revision(expected_revision + 1)
+		.updated_at(chrono::Utc::now())
+		.finish();
+	if stored.is_some() {
+		CoreCapacityLimits::objects()
+			.save_with_executor(&mut **tx, &model)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?;
+	} else {
+		CoreCapacityLimits::objects()
+			.insert_with_executor(&mut **tx, &model)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?;
+	}
+	Ok(model)
+}
+
+async fn remove_in(
+	mut checked: crate::apps::identity::oidc::CheckedDeploymentAdministrator<
+		'_,
+		crate::database::native::Transaction,
+	>,
+	tenant: &str,
+) -> Result<()> {
+	let tx = checked.executor();
+	crate::database::native::query(
+		&Query::delete()
+			.from_table(Alias::new("core_capacity_limits"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
 /// The Deployment's row and every Tenant override.
 pub(crate) async fn list(
 	outside: &mut aidash_application::OutsideTx,
@@ -158,10 +220,12 @@ pub(crate) async fn set(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	actor: &Actor,
+	origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 	tenant: Option<&str>,
 	input: CapacityLimitsInput,
 ) -> Result<CapacityLimitsRow> {
 	require_administrator(actor)?;
+	let origin = origin.ok_or(Error::Forbidden)?;
 	let limits = CapacityLimits {
 		retained_bytes: input.retained_bytes,
 		scratch_capacity_bytes: input.scratch_capacity_bytes,
@@ -181,41 +245,8 @@ pub(crate) async fn set(
 	let model = store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
-			let stored = CoreCapacityLimits::objects()
-				.filter(CoreCapacityLimits::field_tenant().eq(key))
-				.select_for_update()
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.pop();
-			if stored.as_ref().map_or(0, |row| row.revision) != input.expected_revision {
-				return Err(Error::Conflict("CAPACITY_LIMITS_REVISION_CHANGED".into()));
-			}
-			let model = CoreCapacityLimits::build()
-				.tenant(key.to_owned())
-				.retained_bytes(limits.retained_bytes.map(|bytes| bytes as i64))
-				.scratch_capacity_bytes(limits.scratch_capacity_bytes.map(|bytes| bytes as i64))
-				.completion_attachment_files(
-					limits.completion_attachment_files.map(|value| value as i64),
-				)
-				.completion_attachment_bytes(
-					limits.completion_attachment_bytes.map(|value| value as i64),
-				)
-				.revision(input.expected_revision + 1)
-				.updated_at(chrono::Utc::now())
-				.finish();
-			if stored.is_some() {
-				CoreCapacityLimits::objects()
-					.save_with_executor(&mut **tx, &model)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-			} else {
-				CoreCapacityLimits::objects()
-					.insert_with_executor(&mut **tx, &model)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-			}
-			Ok(model)
+			let checked = origin.prove_deployment_administrator(tx, true).await?;
+			set_in(checked, key, &limits, input.expected_revision).await
 		})
 		.await?;
 	tracing::info!(
@@ -232,9 +263,11 @@ pub(crate) async fn remove(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	actor: &Actor,
+	origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 	tenant: &str,
 ) -> Result<()> {
 	require_administrator(actor)?;
+	let origin = origin.ok_or(Error::Forbidden)?;
 	if tenant == DEPLOYMENT_ROW {
 		return Err(Error::Invalid("invalid tenant".into()));
 	}
@@ -242,15 +275,8 @@ pub(crate) async fn remove(
 	store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
-			crate::database::native::query(
-				&Query::delete()
-					.from_table(Alias::new("core_capacity_limits"))
-					.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut **tx)
-			.await?;
-			Ok(())
+			let checked = origin.prove_deployment_administrator(tx, true).await?;
+			remove_in(checked, tenant).await
 		})
 		.await
 }

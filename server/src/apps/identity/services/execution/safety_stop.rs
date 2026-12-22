@@ -180,11 +180,13 @@ impl Ledger for Stop<'_> {
 pub(crate) async fn stop(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
+	browser: Option<&crate::dashboard_auth::BrowserOrigin>,
 	actor: Actor,
 	id: Uuid,
 	input: SafetyStopInput,
 	operation: Uuid,
 ) -> Result<Receipt> {
+	let browser = browser.ok_or(Error::Forbidden)?;
 	let command = Command::new(
 		&input.tenant,
 		id,
@@ -198,6 +200,7 @@ pub(crate) async fn stop(
 		.store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
+			browser.require_deployment_administrator(tx, true).await?;
 			let mut ledger = Stop {
 				store: &f.store,
 				tx,

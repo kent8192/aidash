@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|flattened-errors|migrations|boundaries|da-revocation|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -2113,6 +2113,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/identity/views/policies.rs", "catalog_review"): 1,
     ("server/src/apps/identity/views/policies.rs", "create_catalog_request"): 1,
     ("server/src/apps/identity/views/policies.rs", "decline_catalog_request"): 1,
+    ("server/src/apps/identity/views/policies.rs", "evaluate"): 1,
     ("server/src/apps/identity/views/policies.rs", "replace"): 1,
     ("server/src/apps/identity/views/policies.rs", "set_catalog"): 1,
     ("server/src/apps/identity/views/policies.rs", "set_catalog_mail_preference"): 1,
@@ -3126,7 +3127,254 @@ def check_outside_deadlines(root):
     return errors
 
 
+DA_MUTATING_ROUTE_CHECKS = {
+    ("server/src/apps/identity/urls.rs", "super::views::tenant_administration::approve"): (
+        "rejects-da",
+        "server/src/apps/identity/services/tenant_administration.rs",
+        "impl TenantAdministrations::administrator",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenant_administration::reject"): (
+        "rejects-da",
+        "server/src/apps/identity/services/tenant_administration.rs",
+        "impl TenantAdministrations::administrator",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenant_administration::disable_mapping"): (
+        "rejects-da",
+        "server/src/apps/identity/services/tenant_administration.rs",
+        "impl TenantAdministrations::administrator",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenants::relabel"): (
+        "rejects-da",
+        "server/src/apps/identity/services/tenants.rs",
+        "impl Tenants::relabel",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenants::delete"): (
+        "checks-da",
+        "server/src/apps/identity/services/tenant_deletions.rs",
+        "impl Steward::authorize",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenants::purge"): (
+        "checks-da",
+        "server/src/apps/identity/services/tenant_deletions.rs",
+        "impl Steward::authorize",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::nodes::purge"): (
+        "checks-da",
+        "server/src/apps/identity/services/nodes.rs",
+        "impl Nodes::change",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::invitations::issue"): (
+        "checks-da",
+        "server/src/apps/identity/services/invitations.rs",
+        "impl Issuer::authorize",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::invitations::revoke"): (
+        "checks-da",
+        "server/src/apps/identity/services/invitations.rs",
+        "impl Issuer::authorize",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::state_management::control"): (
+        "checks-da",
+        "server/src/apps/identity/services/execution/safety_stop.rs",
+        "stop",
+    ),
+    ("server/src/apps/identity/urls.rs", "policies::replace"): (
+        "checks-da",
+        "server/src/apps/identity/services/policies.rs",
+        "impl PolicyAdministration::replace",
+    ),
+    ("server/src/apps/identity/urls.rs", "policies::evaluate"): (
+        "checks-da",
+        "server/src/apps/identity/services/policies.rs",
+        "impl PolicyAdministration::evaluate",
+    ),
+    ("server/src/apps/identity/urls.rs", "sessions::admin_restore_identity"): (
+        "checks-da",
+        "server/src/apps/identity/services/oidc.rs",
+        "impl DashboardSessions::admin_restore_identity",
+    ),
+    ("server/src/apps/identity/urls.rs", "sessions::admin_erase_display"): (
+        "checks-da",
+        "server/src/apps/identity/models/dashboard_administration.rs",
+        "impl DashboardIdentity::erase_display",
+    ),
+    ("server/src/apps/identity/urls.rs", "sessions::admin_approve"): (
+        "checks-da",
+        "server/src/apps/identity/models/dashboard_administration.rs",
+        "impl DashboardRegistrationRequest::approve",
+    ),
+    ("server/src/apps/identity/urls.rs", "sessions::admin_reject"): (
+        "checks-da",
+        "server/src/apps/identity/models/dashboard_administration.rs",
+        "impl DashboardRegistrationRequest::reject",
+    ),
+    ("server/src/apps/identity/urls.rs", "sessions::deployment_administrator_grant"): (
+        "checks-da",
+        "server/src/apps/identity/models/dashboard_administration.rs",
+        "impl DashboardDeploymentAdministratorGrant::change_enabled",
+    ),
+    ("server/src/apps/identity/urls.rs", "sessions::admin_disable_mapping"): (
+        "checks-da",
+        "server/src/apps/identity/models/dashboard_administration.rs",
+        "impl DashboardMapping::disable",
+    ),
+    ("server/src/apps/execution/capabilities/urls.rs", "super::views::capacity::set_deployment"): (
+        "checks-da",
+        "server/src/apps/execution/repositories/capacity_limits.rs",
+        "set",
+    ),
+    ("server/src/apps/execution/capabilities/urls.rs", "super::views::capacity::set_tenant"): (
+        "checks-da",
+        "server/src/apps/execution/repositories/capacity_limits.rs",
+        "set",
+    ),
+    ("server/src/apps/execution/capabilities/urls.rs", "super::views::capacity::remove_tenant"): (
+        "checks-da",
+        "server/src/apps/execution/repositories/capacity_limits.rs",
+        "remove",
+    ),
+    ("server/src/apps/marketplace/urls.rs", "management::recall"): (
+        "checks-da",
+        "server/src/apps/marketplace/services/storage.rs",
+        "with_deployment_administrator",
+    ),
+}
+
+DA_PUBLIC_MUTATING_ROUTE_CHECKS = {
+    ("server/src/apps/identity/urls.rs", "super::views::tenants::create"): (
+        "checks-da",
+        "server/src/apps/identity/services/tenants.rs",
+        "impl Tenants::create",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenants::restore"): (
+        "checks-da",
+        "server/src/apps/identity/services/tenant_deletions.rs",
+        "impl Steward::authorize",
+    ),
+}
+
+_DA_ENDPOINT_RE = re.compile(
+    r"\.endpoint\(\s*([a-zA-Z0-9_:]+)\s*\)\s*"
+    r"\.with_route_middleware\(\s*AccessBoundary::(deployment_administrator|administered)\s*\(",
+    re.DOTALL,
+)
+_HTTP_ROUTE_ATTR_RE = re.compile(
+    r"#\[(?:[a-zA-Z0-9_]+::)*(get|head|options|post|put|patch|delete)\s*\(",
+    re.DOTALL,
+)
+_DA_CHECK_CALL_RE = re.compile(
+    r"\.\s*(?:require|prove)_deployment_administrator\s*\("
+)
+
+
+def _resolve_endpoint_method(root, router_rel, endpoint):
+    fn_name = endpoint.rsplit("::", 1)[-1]
+    mod_parts = endpoint.split("::")[:-1]
+    router_path = root / router_rel
+    base = router_path.parent
+    candidates = []
+    if not mod_parts:
+        candidates.append(router_path)
+    elif mod_parts[0] == "super":
+        candidates.append(base / ("/".join(mod_parts[1:]) + ".rs"))
+    else:
+        candidates.append(base / "views" / ("/".join(mod_parts) + ".rs"))
+        candidates.append(base / ("/".join(mod_parts) + ".rs"))
+    fn_re = re.compile(
+        rf"(?:pub(?:\([^)]*\))?\s+)?async\s+fn\s+{re.escape(fn_name)}\b"
+    )
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        text = candidate.read_text()
+        fm = fn_re.search(text)
+        if not fm:
+            continue
+        window = text[max(0, fm.start() - 500) : fm.start()]
+        attrs = list(_HTTP_ROUTE_ATTR_RE.finditer(window))
+        if attrs:
+            return attrs[-1].group(1).upper()
+    return None
+
+
+def _function_body_text(root, rel, site):
+    path = root / rel
+    if not path.is_file():
+        return None
+    ws, wo = _strip_test_items(*_scan_rust_lex(path.read_text()))
+    for label, start, end in _item_scope_spans(wo):
+        if label == site or label.endswith(f"::{site}"):
+            return wo[start:end]
+    return None
+
+
+def check_da_revocation(root, route_checks=None, public_checks=None):
+    """Ensure every mutating DA/administered route checks DA revocation inside its tx (ADR 0234)."""
+    errors = []
+    if route_checks is None:
+        route_checks = DA_MUTATING_ROUTE_CHECKS
+    if public_checks is None:
+        public_checks = DA_PUBLIC_MUTATING_ROUTE_CHECKS
+    seen = set()
+    scan_dirs = [root / "server/src", root / "enterprise/server/src"]
+    for scan_dir in scan_dirs:
+        if not scan_dir.is_dir():
+            continue
+        for path in sorted(scan_dir.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            if is_test_rs(rel):
+                continue
+            raw = path.read_text()
+            if "AccessBoundary::" not in raw:
+                continue
+            _, wo = _strip_test_items(*_scan_rust_lex(raw))
+            for m in _DA_ENDPOINT_RE.finditer(wo):
+                endpoint, boundary = m.group(1), m.group(2)
+                method = _resolve_endpoint_method(root, rel, endpoint)
+                if method is None:
+                    errors.append(
+                        f"{rel}: cannot resolve HTTP method for {boundary} endpoint {endpoint} (ADR 0234)"
+                    )
+                    continue
+                if method in {"GET", "HEAD", "OPTIONS"}:
+                    continue
+                key = (rel, endpoint)
+                seen.add(key)
+                if key not in route_checks:
+                    errors.append(
+                        f"{rel}: mutating {boundary} route {method} {endpoint} has no entry in DA_MUTATING_ROUTE_CHECKS (ADR 0234)"
+                    )
+    for key in sorted(set(route_checks) - seen):
+        errors.append(
+            f"scripts/static_checks.py: stale DA_MUTATING_ROUTE_CHECKS entry {key!r} (ADR 0234)"
+        )
+    for key, (mode, target_rel, site) in sorted({**route_checks, **public_checks}.items()):
+        body = _function_body_text(root, target_rel, site)
+        if body is None:
+            errors.append(
+                f"{target_rel}: DA revocation target {site} for {key!r} not found (ADR 0234)"
+            )
+            continue
+        if mode == "checks-da":
+            if not _DA_CHECK_CALL_RE.search(body):
+                errors.append(
+                    f"{target_rel}: {site} for {key!r} no longer calls require_deployment_administrator/prove_deployment_administrator (ADR 0234)"
+                )
+        elif mode == "rejects-da":
+            rejects_non_subject = (
+                "Actor::Subject(" in body or "DeploymentAdministrator" in body
+            )
+            if not rejects_non_subject or "Forbidden" not in body:
+                errors.append(
+                    f"{target_rel}: {site} for {key!r} no longer rejects DeploymentAdministrator with Forbidden (ADR 0234)"
+                )
+        else:
+            errors.append(f"scripts/static_checks.py: unknown DA check mode {mode!r} for {key!r}")
+    return errors
+
+
 CHECKS = {
+    "da-revocation": check_da_revocation,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,

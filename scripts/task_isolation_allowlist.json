@@ -515,14 +515,6 @@
       "reason": "PR 8d kept primitive: PinnedAuthority::scoped opens its pinned transaction via Pool::begin until PR 8f seals it (ADR 0234)."
     },
     {
-      "path": "server/src/apps/identity/services/boundary.rs",
-      "site": "impl Middleware for AccessBoundary::process",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "PR 8d kept boundary: holds FOR SHARE on dashboard_identities across next.handle(request), which invokes handlers that open run_root (ADR 0234)."
-    },
-    {
       "path": "server/src/apps/identity/services/execution.rs",
       "site": "access_for_run_with_mode",
       "kind": "tx-owner",

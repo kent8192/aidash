@@ -2189,8 +2189,8 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 		transaction_seed_key: [7; 32],
 		upload_expiry_seconds: 86_400,
 	};
-	let repository =
-		crate::apps::identity::repositories::dashboard::Repository(crate::federation::Federation {
+	let repository = crate::apps::identity::repositories::dashboard::Repository(
+		crate::federation::Federation {
 			sandbox: Default::default(),
 			registry: crate::registry::Registry::new(
 				fixture
@@ -2206,7 +2206,9 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 			config,
 			client: reqwest::Client::new(),
 			notify: Default::default(),
-		});
+		},
+		None,
+	);
 	let denials = "action='run.control' AND decision->>'allowed'='false'";
 	let check = async |expected_denials| {
 		let mut recovery = repository.recovery().await.unwrap();

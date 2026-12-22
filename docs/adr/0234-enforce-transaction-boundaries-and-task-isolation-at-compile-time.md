@@ -90,6 +90,10 @@ If the commit reply is lost, reconcile with the writer using the original
 identity and receipt. A missing receipt alone cannot prove rollback. Never repeat an
 external effect on the strength of a database retry.
 
+No middleware holds an authority lease around a handler. The transaction that
+writes a change made by a Deployment Administrator locks and checks the grant
+first, so a grant that ended during the request refuses the write.
+
 Run the `MemoryScope` Read → Call → Write sequence from outside both
 transactions. Read and commit the inputs, call the provider, then open a
 fresh scope to recheck authority, sources and claim before publishing.
