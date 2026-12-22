@@ -246,7 +246,7 @@ mod tests {
 
 	fn tell(queue: &mut WorkQueueState, input: &PilotGateInput, now: DateTime<Utc>) {
 		let events = queue
-			.decide_pilot(&queue_id(), input, |_| true, now)
+			.decide_pilot_with_corrections(&queue_id(), input, |_| true, now)
 			.unwrap();
 		queue.record_pilot(&queue_id(), &events).unwrap();
 	}

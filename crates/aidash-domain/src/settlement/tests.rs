@@ -6,6 +6,7 @@ use crate::{entities::TaskStatus, topology::work_queue::QueueItemStatus};
 use chrono::{Duration, Utc};
 use proptest::prelude::*;
 use rstest::rstest;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -1605,7 +1606,7 @@ fn task_and_queue_classifiers_preserve_retried_success_and_logical_failures() {
 		run_id: Uuid::new_v4(),
 		attempt_id: AttemptId::new(),
 		disposition: RunDisposition::GoalImpossible {
-			verdict_ref: Uuid::new_v4(),
+			verdict_ref: verdict_for(AttemptId::new()),
 		},
 	};
 	let cancelled_outcome = SettlementOutcome::RunAttempt {

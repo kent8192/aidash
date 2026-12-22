@@ -20,6 +20,7 @@ fn completion(
 		harness_failure: harness_failure.then(|| "no declaration".into()),
 		attachments: Vec::new(),
 		deliverable: Deliverable::default(),
+		external_agent_signal: None,
 	}
 }
 
