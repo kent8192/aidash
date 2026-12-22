@@ -234,7 +234,7 @@ async fn server_requests() {
 			None::<Uuid>,
 			None::<Uuid>,
 		),
-		stint_snapshot(id(12)),
+		stint_snapshot(id(12), Some(claim.as_str())),
 	] {
 		let mut reader = client.snapshot_stream(&body, &binding).await.unwrap();
 		archive.clear();

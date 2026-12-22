@@ -72,9 +72,10 @@ pub fn layer_snapshot(
 	})
 }
 
-/// A Stint reader streams the snapshot of the Stint it names.
-pub fn stint_snapshot(stint: uuid::Uuid) -> Value {
-	serde_json::json!({"stint_id": stint})
+/// A Stint reader streams the snapshot of the Stint it names. The claim is
+/// named for the same reason as in [`layer_snapshot`].
+pub fn stint_snapshot(stint: uuid::Uuid, claim_uid: Option<&str>) -> Value {
+	serde_json::json!({"stint_id": stint, "claim_uid": claim_uid})
 }
 
 /// `DeleteVolume`: release the claim the server named, for its generation.
