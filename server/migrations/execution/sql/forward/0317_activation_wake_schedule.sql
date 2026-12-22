@@ -38,13 +38,157 @@ CREATE FUNCTION public.aidash_try_timestamptz(value text) RETURNS timestamptz
     LANGUAGE plpgsql STABLE
     AS $$
 BEGIN
-    IF value IS NULL OR btrim(value) = '' THEN
+    -- PostgreSQL also accepts words such as 'now' and 'infinity', which the
+    -- domain refuses.
+    IF value IS NULL
+       OR value !~* '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})$' THEN
         RETURN NULL;
     END IF;
     RETURN value::timestamptz;
 EXCEPTION WHEN OTHERS THEN
     RETURN NULL;
 END;
+$$;
+
+-- Whether `value` is null, missing or a string: an `Option<String>`.
+CREATE FUNCTION public.aidash_optional_string(value jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT value IS NULL OR jsonb_typeof(value) IN ('null', 'string');
+$$;
+
+-- Whether every key in `names` holds a value of JSON type `kind` in `data`.
+CREATE FUNCTION public.aidash_fields_are(data jsonb, kind text, names text[]) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT COALESCE(bool_and(jsonb_typeof(data -> name) IS NOT DISTINCT FROM kind), true)
+      FROM unnest(names) AS name;
+$$;
+
+-- The required fields of `ToolCall` in aidash-domain.
+CREATE FUNCTION public.aidash_tool_call_decodable(call jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT jsonb_typeof(call) IS NOT DISTINCT FROM 'object'
+       AND public.aidash_fields_are(call, 'string', ARRAY['id', 'name'])
+       AND call ? 'arguments';
+$$;
+
+-- The required fields of `ThinkingState`. The two `workspace` names are the
+-- aliases it still reads.
+CREATE FUNCTION public.aidash_thinking_state_decodable(state jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT jsonb_typeof(state) IS NOT DISTINCT FROM 'object'
+       AND jsonb_typeof(COALESCE(state->'force_thread_read_compaction',
+                                 state->'force_workspace_read_compaction'))
+           IS NOT DISTINCT FROM 'boolean'
+       AND public.aidash_fields_are(state, 'array',
+               ARRAY['selected_media', 'deferred_run_message_reads']);
+$$;
+
+-- The required fields of `ToolCallState`.
+CREATE FUNCTION public.aidash_tool_state_decodable(state jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT jsonb_typeof(state) IS NOT DISTINCT FROM 'object'
+       AND public.aidash_fields_are(state, 'object', ARRAY['response'])
+       AND public.aidash_fields_are(state, 'number', ARRAY[
+               'response_epoch', 'cursor', 'included_input_seq', 'request_window',
+               'request_tokens', 'media_inferred_seq_before_response',
+               'observed_input_seq_before_response', 'media_intake_through_seq',
+               'run_message_summary_end_seq', 'run_message_summary_limit'])
+       AND public.aidash_fields_are(state, 'boolean', ARRAY[
+               'finalizing', 'deferred_human_media', 'references_read_at_inference',
+               'run_message_catchup'])
+       AND public.aidash_fields_are(state, 'array', ARRAY[
+               'inferred_selected_media', 'deferred_selected_media', 'selected_media',
+               'required_run_message_reads'])
+       AND public.aidash_thinking_state_decodable(state->'deferred_reads');
+$$;
+
+-- `ResumeState`: the phase and the state it carries.
+CREATE FUNCTION public.aidash_resume_decodable(resume jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT COALESCE(
+        CASE resume->>'phase'
+            WHEN 'READY' THEN resume->'data' = '{}'::jsonb
+            WHEN 'THINKING' THEN public.aidash_thinking_state_decodable(resume->'data')
+            WHEN 'TOOL_CALL' THEN public.aidash_tool_state_decodable(resume->'data')
+            ELSE false
+        END,
+        false);
+$$;
+
+-- Whether the domain can decode this wait (`WaitingState` in aidash-domain). It
+-- checks required fields and their JSON types. The waiting audit decodes every
+-- wait in full and finds what a deeper field hides from this check.
+CREATE FUNCTION public.aidash_wait_decodable(data jsonb) RETURNS boolean
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT COALESCE(
+        CASE data->>'reason'
+            WHEN 'outage' THEN
+                public.aidash_fields_are(data, 'string', ARRAY['service', 'cadence'])
+                AND data->>'cadence' IN ('service', 'plan_allowance', 'budget')
+                AND public.aidash_try_timestamptz(data->>'started_at') IS NOT NULL
+                AND public.aidash_try_timestamptz(data->>'wake_at') IS NOT NULL
+                AND public.aidash_optional_string(data->'cause')
+                AND public.aidash_optional_string(data->'asked')
+                AND public.aidash_resume_decodable(data->'resume')
+            WHEN 'task_wait' THEN
+                public.aidash_try_timestamptz(data->>'wake_at') IS NOT NULL
+                AND public.aidash_fields_are(data, 'number', ARRAY['cursor'])
+                AND public.aidash_try_bigint(data->>'cursor') IS NOT NULL
+                AND public.aidash_resume_decodable(data->'resume')
+            WHEN 'workspace' THEN
+                public.aidash_try_timestamptz(data->>'wake_at') IS NOT NULL
+                AND public.aidash_fields_are(data, 'number', ARRAY['cursor'])
+                AND public.aidash_try_bigint(data->>'cursor') IS NOT NULL
+                AND public.aidash_resume_decodable(data->'resume')
+            WHEN 'operation' THEN
+                public.aidash_try_uuid(data->>'operation_id') IS NOT NULL
+                AND public.aidash_try_timestamptz(data->>'wake_at') IS NOT NULL
+                AND public.aidash_tool_state_decodable(data->'resume')
+            WHEN 'external_agent_allowance' THEN
+                (COALESCE(data->'resets_at', 'null'::jsonb) = 'null'::jsonb
+                    OR public.aidash_try_timestamptz(data->>'resets_at') IS NOT NULL)
+                AND public.aidash_tool_state_decodable(data->'resume')
+            WHEN 'dependencies' THEN
+                public.aidash_try_timestamptz(data->>'wake_at') IS NOT NULL
+                AND data->'resume' = '{}'::jsonb
+            WHEN 'timer' THEN
+                public.aidash_try_timestamptz(data->>'wake_at') IS NOT NULL
+                AND public.aidash_resume_decodable(data->'resume')
+            WHEN 'human' THEN
+                public.aidash_try_uuid(data->>'request_id') IS NOT NULL
+                AND (COALESCE(data->'answer_by', 'null'::jsonb) = 'null'::jsonb
+                    OR public.aidash_try_timestamptz(data->>'answer_by') IS NOT NULL)
+                AND public.aidash_resume_decodable(data->'resume')
+            WHEN 'approval' THEN
+                CASE data->'approval'->>'source'
+                    WHEN 'capability' THEN
+                        public.aidash_try_uuid(data->'approval'->>'approval_id') IS NOT NULL
+                    WHEN 'home' THEN
+                        public.aidash_try_uuid(data->'approval'->>'request_id') IS NOT NULL
+                        AND public.aidash_fields_are(data->'approval', 'string', ARRAY['key'])
+                        AND public.aidash_try_timestamptz(data->'approval'->>'expires_at') IS NOT NULL
+                        AND public.aidash_tool_call_decodable(data->'approval'->'call')
+                    ELSE false
+                END
+                AND public.aidash_tool_state_decodable(data->'resume')
+            WHEN 'reconciliation' THEN
+                public.aidash_try_uuid(data->>'request_id') IS NOT NULL
+                AND public.aidash_fields_are(data, 'string', ARRAY['key'])
+                AND public.aidash_tool_state_decodable(data->'resume')
+            WHEN 'failure_delivery' THEN
+                data->>'target' IN ('FAILED', 'QUEUE_LIMIT', 'CANCELLED')
+                AND public.aidash_try_timestamptz(data->>'wake_at') IS NOT NULL
+                AND public.aidash_optional_string(data->'last_delivery_error')
+            ELSE false
+        END,
+        false);
 $$;
 
 CREATE FUNCTION public.aidash_home_poll_delay(recovery jsonb) RETURNS interval
@@ -213,19 +357,8 @@ BEGIN
 
     v_reason := v_data->>'reason';
     -- A payload the domain cannot decode is due at once, so its repair must not
-    -- wait for a timer or an event. Check the fields the schedule never reads.
-    IF CASE v_reason
-           WHEN 'failure_delivery' THEN jsonb_typeof(v_data->'target') IS DISTINCT FROM 'string'
-           WHEN 'outage' THEN jsonb_typeof(v_data->'service') IS DISTINCT FROM 'string'
-                OR public.aidash_try_timestamptz(v_data->>'started_at') IS NULL
-                OR jsonb_typeof(v_data->'cadence') IS DISTINCT FROM 'string'
-           WHEN 'reconciliation' THEN jsonb_typeof(v_data->'key') IS DISTINCT FROM 'string'
-           ELSE false
-       END
-       OR (v_reason <> 'failure_delivery'
-           AND jsonb_typeof(v_data->'resume') IS DISTINCT FROM 'object')
-       OR (v_reason IN ('outage', 'timer', 'task_wait', 'workspace', 'human')
-           AND (v_data->'resume'->>'phase') IS NULL) THEN
+    -- wait for a timer or an event.
+    IF NOT public.aidash_wait_decodable(v_data) THEN
         RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
         RETURN;
     END IF;

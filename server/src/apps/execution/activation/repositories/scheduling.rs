@@ -466,6 +466,8 @@ fn wake_deadlines_query(now: DateTime<Utc>) -> SelectStatement {
 /// Unlocked primary-key-ordered scan of non-paused `WAITING` Runs for the
 /// independent 60-second safety-net audit (ADR 0232 §2.4).
 /// Bypasses `candidate_union()` so unforeseen producer omissions are still caught.
+/// It also returns failure deliveries: the audit decodes each one, leaves the
+/// valid ones to their own worker and offers the rest for repair.
 fn waiting_audit_page_query(
 	capabilities: &[PersistedCapability],
 	after: AuditCursor,
@@ -480,9 +482,6 @@ fn waiting_audit_page_query(
 		.and_where(RunLease::open("task_executions"))
 		.and_where(Expr::cust(
 			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
-		))
-		.and_where(Expr::cust(
-			"(task_executions.wake_kind = 'repair' OR task_executions.pending->'data'->>'reason' IS DISTINCT FROM 'failure_delivery')",
 		))
 		.cond_where(selectable_by(capabilities))
 		.order_by(Alias::new("id"), Order::Asc)
