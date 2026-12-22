@@ -38,8 +38,6 @@ async fn setup_store(db: &DatabaseFixture) -> (Store, Uuid, Uuid, Uuid, String) 
 		.await
 		.unwrap();
 	let space = Uuid::new_v4();
-	let thread = Uuid::new_v4();
-	let task = Uuid::new_v4();
 	let node = NodeName::derived("acme").to_string();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	tx.execute(
@@ -75,64 +73,13 @@ async fn setup_store(db: &DatabaseFixture) -> (Store, Uuid, Uuid, Uuid, String) 
 	)
 	.await
 	.unwrap();
-	lock_order::execute_fresh_row(
-		tx.as_mut(),
-		LockResource::Threads,
-		LockKey::Uuid(thread),
-		None,
-		|insert| {
-			insert
-				.columns(["id", "tenant", "node", "scratch_space_id", "title"].map(Alias::new))
-				.values_panic([
-					Expr::value(thread),
-					Expr::value("acme"),
-					Expr::value(node.as_str()),
-					Expr::value(space),
-					Expr::value("card"),
-				]);
-		},
-	)
-	.await
-	.unwrap();
-	lock_order::execute_fresh_row(
-		tx.as_mut(),
-		LockResource::Tasks,
-		LockKey::Uuid(task),
-		None,
-		|insert| {
-			insert
-				.columns(
-					[
-						"id",
-						"tenant",
-						"thread_id",
-						"node",
-						"title",
-						"status",
-						"created_by",
-					]
-					.map(Alias::new),
-				)
-				.values_panic([
-					Expr::value(task),
-					Expr::value("acme"),
-					Expr::value(thread),
-					Expr::value(node.as_str()),
-					Expr::value("task"),
-					Expr::value("OPEN"),
-					Expr::value("alice"),
-				]);
-		},
-	)
-	.await
-	.unwrap();
 	tx.commit().await.unwrap();
+	let (thread, task) = add_thread_task(&store, space, &node).await;
 	(store, space, thread, task, node)
 }
 
 async fn add_thread_task(store: &Store, space: Uuid, node: &str) -> (Uuid, Uuid) {
 	let thread = Uuid::new_v4();
-	let task = Uuid::new_v4();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	lock_order::execute_fresh_row(
 		tx.as_mut(),
@@ -141,44 +88,23 @@ async fn add_thread_task(store: &Store, space: Uuid, node: &str) -> (Uuid, Uuid)
 		None,
 		|insert| {
 			insert
-				.columns(["id", "tenant", "node", "scratch_space_id", "title"].map(Alias::new))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"scratch_space_id",
+						"title",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
 				.values_panic([
 					Expr::value(thread),
 					Expr::value("acme"),
 					Expr::value(node),
 					Expr::value(space),
 					Expr::value("card"),
-				]);
-		},
-	)
-	.await
-	.unwrap();
-	lock_order::execute_fresh_row(
-		tx.as_mut(),
-		LockResource::Tasks,
-		LockKey::Uuid(task),
-		None,
-		|insert| {
-			insert
-				.columns(
-					[
-						"id",
-						"tenant",
-						"thread_id",
-						"node",
-						"title",
-						"status",
-						"created_by",
-					]
-					.map(Alias::new),
-				)
-				.values_panic([
-					Expr::value(task),
-					Expr::value("acme"),
-					Expr::value(thread),
-					Expr::value(node),
-					Expr::value("task"),
-					Expr::value("OPEN"),
 					Expr::value("alice"),
 				]);
 		},
@@ -186,11 +112,13 @@ async fn add_thread_task(store: &Store, space: Uuid, node: &str) -> (Uuid, Uuid)
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	(thread, task)
+	(thread, add_task(store, thread, "OPEN").await)
 }
 
-async fn add_task(store: &Store, thread: Uuid, node: &str, status: &str) -> Uuid {
+/// Any status but `OPEN` needs an owner.
+async fn add_task(store: &Store, thread: Uuid, status: &str) -> Uuid {
 	let task = Uuid::new_v4();
+	let owner = (status != "OPEN").then(|| "alice".to_owned());
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	lock_order::execute_fresh_row(
 		tx.as_mut(),
@@ -204,9 +132,10 @@ async fn add_task(store: &Store, thread: Uuid, node: &str, status: &str) -> Uuid
 						"id",
 						"tenant",
 						"thread_id",
-						"node",
 						"title",
+						"description",
 						"status",
+						"owner",
 						"created_by",
 					]
 					.map(Alias::new),
@@ -215,9 +144,10 @@ async fn add_task(store: &Store, thread: Uuid, node: &str, status: &str) -> Uuid
 					Expr::value(task),
 					Expr::value("acme"),
 					Expr::value(thread),
-					Expr::value(node),
 					Expr::value("task"),
+					Expr::value("A task of the wake tests."),
 					Expr::value(status),
+					Expr::value(owner),
 					Expr::value("alice"),
 				]);
 		},
@@ -226,6 +156,19 @@ async fn add_task(store: &Store, thread: Uuid, node: &str, status: &str) -> Uuid
 	.unwrap();
 	tx.commit().await.unwrap();
 	task
+}
+
+/// The question a Run waits for: its foreign key needs the row first.
+async fn add_question(store: &Store, id: Uuid, thread: Uuid, run: Uuid) {
+	sqlx::query(
+		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key) VALUES ($1, 'acme', $2, $3, 'QUESTION', 'hi', $1::text)",
+	)
+	.bind(id)
+	.bind(thread)
+	.bind(run)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
 }
 
 async fn insert_run(
@@ -372,26 +315,9 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
-	let (store, space, thread, task, node) = setup_store(&db).await;
+	let (store, space, _thread, _task, node) = setup_store(&db).await;
 	let now = Utc::now();
 	let future = now + Duration::hours(1);
-	let req = Uuid::new_v4();
-	let op = Uuid::new_v4();
-	let approval_cap = Uuid::new_v4();
-	let approval_home = Uuid::new_v4();
-
-	// Seed an active core_operation and pending capability approval so trigger checks them cleanly.
-	sqlx::query(
-		"INSERT INTO core_operations (id, area_id, run_id, credential_id, tenant, principal, request_key, digest, kind, state, epoch, generation, revision, policy_revision, subjects, input, result) \
-		 VALUES ($1, $2, $3, $4, 'acme', 'alice', 'k-op', 'd', 'shell', 'running', 1, 1, 1, 1, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb)",
-	)
-	.bind(op)
-	.bind(Uuid::new_v4())
-	.bind(Uuid::new_v4())
-	.bind(Uuid::new_v4())
-	.execute(store.pool.fixture_driver())
-	.await
-	.unwrap();
 
 	let cases: Vec<(RunState, RecoveryState, Value, &str, &str)> = vec![
 		(
@@ -484,7 +410,7 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 		),
 		(
 			RunState::Waiting(Box::new(WaitingState::Human {
-				request_id: req,
+				request_id: Uuid::new_v4(),
 				answer_by: None,
 				resume: ResumeState::Ready(ReadyState {}),
 			})),
@@ -495,7 +421,7 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 		),
 		(
 			RunState::Waiting(Box::new(WaitingState::Human {
-				request_id: req,
+				request_id: Uuid::new_v4(),
 				answer_by: Some(future),
 				resume: ResumeState::Ready(ReadyState {}),
 			})),
@@ -506,7 +432,7 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 		),
 		(
 			RunState::Waiting(Box::new(WaitingState::Reconciliation {
-				request_id: req,
+				request_id: Uuid::new_v4(),
 				key: "rec".into(),
 				resume: Box::new(ToolCallState::default()),
 			})),
@@ -518,7 +444,7 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 		(
 			RunState::Waiting(Box::new(WaitingState::Approval {
 				approval: ApprovalRef::Home {
-					request_id: approval_home,
+					request_id: Uuid::new_v4(),
 					key: "ah".into(),
 					call: ToolCall {
 						id: "c".into(),
@@ -562,7 +488,7 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 		(
 			RunState::Waiting(Box::new(WaitingState::Approval {
 				approval: ApprovalRef::Capability {
-					approval_id: approval_cap,
+					approval_id: Uuid::new_v4(),
 				},
 				resume: Box::new(ToolCallState::default()),
 			})),
@@ -575,19 +501,43 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 
 	for (state, recovery, ctx, phase, control) in cases {
 		let pending = encode(&state, &recovery).unwrap();
-		let (_, t) = add_thread_task(&store, space, &node).await;
+		let (thread, t) = add_thread_task(&store, space, &node).await;
+		// A Run waits for a question of this deployment only once it exists.
+		let question = match &state {
+			RunState::Waiting(wait) if ctx["binding_snapshot"]["remote"] != json!(true) => {
+				match wait.as_ref() {
+					WaitingState::Human { request_id, .. }
+					| WaitingState::Reconciliation { request_id, .. }
+					| WaitingState::Approval {
+						approval: ApprovalRef::Home { request_id, .. },
+						..
+					} => Some(*request_id),
+					_ => None,
+				}
+			}
+			_ => None,
+		};
+		let ready = encode(&RunState::Ready(ReadyState {}), &Default::default()).unwrap();
+		let (first_phase, first_pending) = match question {
+			Some(_) => ("READY", ready),
+			None => (phase, pending.clone()),
+		};
 		let run = insert_run(
 			&store,
 			thread,
 			t,
 			&node,
-			phase,
+			first_phase,
 			control,
-			pending.clone(),
+			first_pending,
 			ctx.clone(),
 			now,
 		)
 		.await;
+		if let Some(id) = question {
+			add_question(&store, id, thread, run).await;
+			set_wait(&store, run, pending.clone()).await;
+		}
 		let (kind, next_at) = wake_row(&store, run).await;
 		let meta = RunMetadata {
 			id: run,
@@ -622,26 +572,63 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 		}
 	}
 
-	// Malformed row must always classify as repair and stay visible in fair_page.
-	let (_, bad_task) = add_thread_task(&store, space, &node).await;
-	let bad_run = insert_run(
-		&store,
-		thread,
-		bad_task,
-		&node,
-		"WAITING",
-		"ACTIVE",
-		json!({"state_version": 1, "data": {"reason": "unknown_wait"}}),
-		valid_ctx(false),
-		now,
+	// A wait the domain cannot decode must always classify as repair and stay
+	// visible in fair_page, however deep the broken part is.
+	let delivery = encode(
+		&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+			target: FailureTarget::Failed,
+			wake_at: future,
+			last_delivery_error: None,
+		})),
+		&Default::default(),
 	)
-	.await;
-	assert_eq!(
-		wake_row(&store, bad_run).await,
-		(WakeKind::Repair.as_str().into(), None)
+	.unwrap();
+	let timer = encode(
+		&RunState::Waiting(Box::new(WaitingState::Timer {
+			wake_at: future,
+			resume: ResumeState::Ready(ReadyState {}),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	let mut numeric_error = delivery.clone();
+	numeric_error["data"]["last_delivery_error"] = json!(5);
+	let mut no_resume_data = timer.clone();
+	assert!(
+		no_resume_data["data"]["resume"]
+			.as_object_mut()
+			.unwrap()
+			.remove("data")
+			.is_some()
 	);
-	assert!(fair_ids(&store).await.contains(&bad_run));
-	let _ = (task, op);
+	let mut loose_time = timer;
+	loose_time["data"]["wake_at"] = json!("tomorrow");
+	for broken in [
+		json!({"state_version": 1, "data": {"reason": "unknown_wait"}}),
+		numeric_error,
+		no_resume_data,
+		loose_time,
+	] {
+		let (thread, bad_task) = add_thread_task(&store, space, &node).await;
+		let bad_run = insert_run(
+			&store,
+			thread,
+			bad_task,
+			&node,
+			"WAITING",
+			"ACTIVE",
+			broken.clone(),
+			valid_ctx(false),
+			now,
+		)
+		.await;
+		assert_eq!(
+			wake_row(&store, bad_run).await,
+			(WakeKind::Repair.as_str().into(), None),
+			"{broken}"
+		);
+		assert!(fair_ids(&store).await.contains(&bad_run), "{broken}");
+	}
 }
 
 #[rstest]
@@ -819,15 +806,7 @@ async fn sound_superset_producer_contract_and_future_suppression(
 		now,
 	)
 	.await;
-	sqlx::query(
-		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key) VALUES ($1, 'acme', $2, $3, 'QUESTION', 'hi', 'human-wait')",
-	)
-	.bind(req_id)
-	.bind(th4)
-	.bind(human_run)
-	.execute(store.pool.fixture_driver())
-	.await
-	.unwrap();
+	add_question(&store, req_id, th4, human_run).await;
 	let human_wait = encode(
 		&RunState::Waiting(Box::new(WaitingState::Human {
 			request_id: req_id,
@@ -969,8 +948,8 @@ async fn sound_superset_producer_contract_and_future_suppression(
 
 	// 7. task_dependencies satisfaction via dependency completion and via deletion.
 	for delete_instead in [false, true] {
-		let dep = add_task(&store, thread, &node, "RUNNING").await;
-		let wait_task = add_task(&store, thread, &node, "OPEN").await;
+		let dep = add_task(&store, thread, "RUNNING").await;
+		let wait_task = add_task(&store, thread, "OPEN").await;
 		sqlx::query("INSERT INTO task_dependencies (task_id, tenant, thread_id, dependency_id) VALUES ($1, 'acme', $2, $3)")
 			.bind(wait_task)
 			.bind(thread)
@@ -1051,13 +1030,13 @@ async fn phase1_readonly_never_blocks_on_locked_rows_and_ranks_after_prefilter(
 	let db = database.await;
 	let (store, space, card_a, _tk, node) = setup_store(&db).await;
 	let (card_b, tk_b1) = add_thread_task(&store, space, &node).await;
-	let tk_b2 = add_task(&store, card_b, &node, "OPEN").await;
+	let tk_b2 = add_task(&store, card_b, "OPEN").await;
 	let now = Utc::now();
 	let future = now + Duration::hours(1);
 
 	// Card A has 100 older future-waiting Runs and 1 due Run.
 	for i in 0..100 {
-		let tk = add_task(&store, card_a, &node, "OPEN").await;
+		let tk = add_task(&store, card_a, "OPEN").await;
 		insert_run(
 			&store,
 			card_a,
@@ -1078,7 +1057,7 @@ async fn phase1_readonly_never_blocks_on_locked_rows_and_ranks_after_prefilter(
 		)
 		.await;
 	}
-	let tk_a_due = add_task(&store, card_a, &node, "OPEN").await;
+	let tk_a_due = add_task(&store, card_a, "OPEN").await;
 	let a_due = insert_run(
 		&store,
 		card_a,
@@ -1376,7 +1355,7 @@ async fn explain_analyze_uses_index_backed_union_branches(#[future] database: Da
 
 	// Seed a realistic mix: 500 future-waiting Runs, 2 immediate, 2 due timed, 1 input-waiting with unread input.
 	for i in 0..500 {
-		let tk = add_task(&store, thread, &node, "OPEN").await;
+		let tk = add_task(&store, thread, "OPEN").await;
 		insert_run(
 			&store,
 			thread,
@@ -1398,7 +1377,7 @@ async fn explain_analyze_uses_index_backed_union_branches(#[future] database: Da
 		.await;
 	}
 	for _ in 0..2 {
-		let tk = add_task(&store, thread, &node, "OPEN").await;
+		let tk = add_task(&store, thread, "OPEN").await;
 		insert_run(
 			&store,
 			thread,
@@ -1411,7 +1390,7 @@ async fn explain_analyze_uses_index_backed_union_branches(#[future] database: Da
 			now,
 		)
 		.await;
-		let tk2 = add_task(&store, thread, &node, "OPEN").await;
+		let tk2 = add_task(&store, thread, "OPEN").await;
 		insert_run(
 			&store,
 			thread,
