@@ -61,7 +61,7 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 			"bindings":bindings}});
 	Ok([
 		serde_json::from_value(guide)?,
-		serde_json::from_value(agent)?,
+		super::agent_definition(agent)?,
 	])
 }
 

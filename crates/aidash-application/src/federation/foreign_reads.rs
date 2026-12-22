@@ -122,7 +122,10 @@ pub async fn visible(scope: &mut dyn ForeignRunReadScope, run: &RunMetadata) -> 
 				.catalog_entry(&definition.entry, "registry.read")
 				.await;
 			match current {
-				Ok(entry) => entry,
+				Ok(entry) => aidash_domain::registry::bindings::memory_defaults::as_pinned(
+					entry,
+					&definition.metadata,
+				),
 				Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
 				Err(error) => return Err(error),
 			}

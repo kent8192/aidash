@@ -130,7 +130,9 @@ export function modelDefinitionConfig(
     ...(source === "openrouter"
       ? {
           provider_credential: "openrouter",
-          ...(wireApi === "responses" ? { wire_api: "responses" } : {}),
+          // Empty is the server default. An explicit choice is stored even
+          // when it equals today's default, so a new default cannot change it.
+          ...(wireApi ? { wire_api: wireApi } : {}),
           ...(cacheMode ? { cache_mode: cacheMode } : {}),
         }
       : {}),

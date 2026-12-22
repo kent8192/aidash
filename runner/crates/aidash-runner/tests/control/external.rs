@@ -1,4 +1,4 @@
-use super::{Cluster, Server, assert_clean, requests};
+use super::{Cluster, Server, assert_clean, request};
 use serde_json::json;
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;
@@ -8,7 +8,7 @@ async fn authenticated_staging_replays_and_retirement() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
-	let mut req = requests()[29]["body"].clone();
+	let mut req = request(JOBS)["body"].clone();
 	let id = req["operation_id"].as_str().unwrap().to_owned();
 	let file = Uuid::new_v4();
 	let path = format!("{JOBS}/{id}");
@@ -90,7 +90,7 @@ async fn authenticated_staging_replays_and_retirement() {
 async fn cancellation_fences_delayed_jobs() {
 	let root = tempfile::tempdir().unwrap();
 	let server = Server::start(&Cluster::default(), root.path()).await;
-	let req = requests()[29]["body"].clone();
+	let req = request(JOBS)["body"].clone();
 	let path = format!("{JOBS}/{}/cancel", req["operation_id"].as_str().unwrap());
 	assert_eq!(
 		server.call(&path, Some(&json!({}))).await["status"],
@@ -107,7 +107,7 @@ async fn interactive_acp_permission_relay_delivers_answer_and_settles_completed(
 		.interactive_permission
 		.store(true, std::sync::atomic::Ordering::SeqCst);
 	let server = Server::start(&cluster, root.path()).await;
-	let mut req = requests()[29]["body"].clone();
+	let mut req = request(JOBS)["body"].clone();
 	req["operation_id"] = json!(Uuid::new_v4());
 	req["job"]["permission_wait_seconds"] = json!(30);
 	let id = req["operation_id"].as_str().unwrap().to_owned();

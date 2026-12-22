@@ -6,12 +6,13 @@ use crate::{
 	semantic::remote_journal as journal,
 };
 use aidash_domain::{
+	context::source::QueryMaterial,
 	generation::{dispatch::Input, remote},
 	registry::{AgentConfig, rules::digest},
 	semantic::{
 		Failure,
 		indexing::content_digest,
-		remote::{Binding, Operation, Receipt, bounded_query, journal::Claim},
+		remote::{Binding, MAX_QUERY_BYTES, Operation, Receipt, bounded_query, journal::Claim},
 		retrieval::Search,
 	},
 };
@@ -49,16 +50,18 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 		}
 		access.disclosure_mode(operation.grant_id)?;
 		let task = access.disclosure_task(description.task.id).await?;
-		let mut query = format!("{}\n{}", task.title, task.description);
+		let mut inputs = Vec::with_capacity(operation.inputs.len());
 		for input in &operation.inputs {
 			let message = access.input_message(task.thread_id, input.id).await?;
 			if content_digest(&message.content) != input.digest {
 				return Err(Error::RemoteSemantic(Failure::Invalidated));
 			}
-			query.push('\n');
-			query.push_str(&message.content);
+			inputs.push((input.clone(), message.content));
 		}
-		if bounded_query(&query, 32768).0 != operation.query
+		// The Home derives the query from its own texts; the Receiver's is only
+		// compared with it.
+		let authorized = QueryMaterial::for_task(&task, &inputs, MAX_QUERY_BYTES);
+		if authorized.text != operation.query
 			|| operation.boundary.inputs_digest != digest(&json!(operation.inputs))
 			|| task.revision != operation.boundary.task_revision
 		{
@@ -80,7 +83,6 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 		// (ADR 0006), so a missing or revoked Provider Credential Binding fails
 		// at the embedding call, after the same authority checks as before.
 		let spec = access.index_spec(task.thread_id).await?;
-		let transport_truncated = query.len() > 32768;
 		let (query, query_truncated) = bounded_query(&operation.query, spec.max_input_bytes);
 		let max_tokens = operation.max_tokens.min(spec.max_result_tokens);
 		let input = Search {
@@ -216,7 +218,7 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 				executor: input.agent.clone().ok_or(Error::Forbidden)?,
 				binding: description.semantic.clone(),
 				retrieved_at: chrono::Utc::now(),
-				query_truncated: query_truncated || transport_truncated,
+				query_truncated: query_truncated || authorized.truncated,
 				candidate_digest,
 				sources: vec![],
 				result,

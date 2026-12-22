@@ -3612,6 +3612,10 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 		access.tx.try_native_mut()?;
 		let current =
 			catalog::entry(&mut access, &binding.identity.local(), "registry.read").await?;
+		let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
+			current,
+			&binding.definition,
+		);
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?)
 			!= binding.digest
 		{
@@ -3636,7 +3640,10 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 			return Err(aidash_application::Error::Forbidden);
 		}
 		access.tx.try_native_mut()?;
-		let current = catalog::metadata(&mut access, &binding.identity.local()).await?;
+		let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
+			catalog::metadata(&mut access, &binding.identity.local()).await?,
+			&binding.definition,
+		);
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?) != binding.digest
 		{
 			return Err(aidash_application::Error::Conflict(
@@ -3900,13 +3907,7 @@ impl Guard {
 			} else {
 				crate::semantic::services::memory_context::thread_budget(budget)?
 			};
-			let query = aidash_application::execution::semantic_context::query_material(
-				&self.run,
-				task,
-				inputs,
-				aidash_domain::context::source::MAX_SOURCE_BYTES,
-			)?;
-			let semantic = aidash_application::execution::semantic_context::retrieve_with_query(
+			let semantic = aidash_application::execution::semantic_context::retrieve(
 				&crate::bootstrap::run_semantic_repository(
 					store,
 					self.remote.as_ref(),
@@ -3916,7 +3917,6 @@ impl Guard {
 				),
 				task,
 				inputs,
-				&query.text,
 				thread_budget,
 				// Required-Home semantic context never degrades (ADR 0059).
 				degrade_on_outage && self.remote.is_none() && agent.thread_degrades,
