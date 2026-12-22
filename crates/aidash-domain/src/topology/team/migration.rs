@@ -241,6 +241,8 @@ impl Work {
 					rounds: rounds.clone(),
 					message: format_handoff_message(plan, dest, &prior_messages),
 					given: None,
+					// The host wrote this text from the plan.
+					posted_by: None,
 				});
 			}
 		}

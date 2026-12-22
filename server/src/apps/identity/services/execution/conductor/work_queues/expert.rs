@@ -16,7 +16,7 @@
 
 use super::super::{Access, Error, Federation, Result, Saved, journal, recipient_subjects, teams};
 use super::{
-	ItemParticipant, ItemParticipantStatus, OpenRequest, OpenRequestKind, notify_run_caused,
+	ItemParticipant, ItemParticipantStatus, OpenRequest, OpenRequestKind, files, notify_run_caused,
 };
 use crate::apps::execution::models::RunInput;
 use crate::apps::identity::models::AuthorizationRunRead;
@@ -1489,7 +1489,8 @@ async fn recheck_inner(
 			continue;
 		};
 
-		match verify_redelivery_reads(
+		// The asker wrote the files as well, so this check covers their reads too.
+		let mut check = verify_redelivery_reads(
 			access,
 			root_thread_id,
 			new_run_id,
@@ -1498,8 +1499,13 @@ async fn recheck_inner(
 			link,
 			&ask_msg,
 		)
-		.await?
+		.await?;
+		if let (RedeliveryReadCheck::Allowed, Some(exchange)) = (&check, &req.files)
+			&& !files::available(access.tx.native_mut(), exchange).await?
 		{
+			check = RedeliveryReadCheck::Refused("the files of the Ask no longer exist".into());
+		}
+		match check {
 			RedeliveryReadCheck::Allowed => {
 				let limit = MAX_NOTICE_LIMIT.max(ask_msg.content.len().saturating_add(4096));
 				RunInput::team_message(
@@ -1542,6 +1548,16 @@ async fn recheck_inner(
 					&[("message".into(), ask_msg.id)],
 				)
 				.await?;
+				if let Some(exchange) = &req.files {
+					files::deliver(
+						&f.store,
+						access.tx.native_mut(),
+						new_run_id,
+						exchange,
+						state.cause(),
+					)
+					.await?;
+				}
 				if let Some((changed, wait_update)) =
 					state.runtime.queues.get_mut(&queue_name).and_then(|q| {
 						q.update_progress(&item_id, |prog| {
@@ -1810,6 +1826,7 @@ mod tests {
 			thread: "expert-link".to_owned(),
 			kind: OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		});
 		exec.push_event(
 			"ask",
@@ -2097,6 +2114,7 @@ mod tests {
 			thread: "expert-link-2".into(),
 			kind: OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		};
 		item3.participants.insert(
 			"reviewer".into(),

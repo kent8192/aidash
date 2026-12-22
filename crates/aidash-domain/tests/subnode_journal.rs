@@ -1810,6 +1810,7 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 			thread: "d-c".into(),
 			kind: topology::work_queue::execution::OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		});
 	let qs_rev = qs.revision;
 	accept(

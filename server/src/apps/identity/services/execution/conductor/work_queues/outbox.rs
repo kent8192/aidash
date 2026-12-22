@@ -2050,6 +2050,7 @@ mod tests {
 			thread: "collect_pages".into(),
 			kind: OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		});
 		check_pinned_recipients(&doc, "pages", &item).unwrap();
 		let mut removed = doc.clone();

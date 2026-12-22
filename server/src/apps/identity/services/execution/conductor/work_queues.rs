@@ -2353,25 +2353,36 @@ async fn deliver_pending_item_work_inner(
 			if !assigned.is_empty() {
 				readings::release(access, run_id).await?;
 			}
-			let parts = state.runtime.queues[queue_name].executions[item_id]
-				.work
-				.split_by_request(&recipient, notice.messages);
-			for (request, messages) in parts {
+			let work = &state.runtime.queues[queue_name].executions[item_id].work;
+			let parts: Vec<_> = work
+				.split_by_request(&recipient, notice.messages)
+				.into_iter()
+				.map(|(request, messages)| {
+					let poster = request
+						.as_deref()
+						.zip(messages.first())
+						.and_then(|(request, text)| work.poster(&recipient, request, text));
+					(request, messages, poster)
+				})
+				.collect();
+			for (request, messages, poster) in parts {
 				if request
 					.as_ref()
 					.is_some_and(|request| started_with.contains(request))
 				{
 					continue;
 				}
+				let (sender, publisher) =
+					input_author(&mut **access.tx, f, poster, creator_run).await?;
 				deliver_item_notice_in(
 					&f.store,
 					access.tx.native_mut(),
 					subnode.thread_id,
 					run_id,
-					&creator_meta.executor_subject(f.config.deployment.as_str()),
+					&sender,
 					&messages.join("\n\n"),
 					&seat_input_key(queue_name, item_id, &recipient, request.as_deref()),
-					Some(creator_run.id),
+					Some(publisher),
 					state.cause(),
 				)
 				.await?;
@@ -2637,15 +2648,20 @@ async fn deliver_pending_item_work_inner(
 			&& assigned.is_empty()
 		{
 			for (request, text) in asks {
+				let poster = state.runtime.queues[queue_name].executions[item_id]
+					.work
+					.poster(&recipient, &request, &text);
+				let (sender, publisher) =
+					input_author(&mut **access.tx, f, poster, creator_run).await?;
 				deliver_item_notice_in(
 					&f.store,
 					access.tx.native_mut(),
 					subnode.thread_id,
 					run_id,
-					&creator_meta.executor_subject(f.config.deployment.as_str()),
+					&sender,
 					&text,
 					&seat_input_key(queue_name, item_id, &recipient, Some(&request)),
-					Some(creator_run.id),
+					Some(publisher),
 					state.cause(),
 				)
 				.await?;
@@ -2666,6 +2682,23 @@ async fn deliver_pending_item_work_inner(
 	}
 
 	Ok(delivered_any)
+}
+
+/// The sender and the producer of an item input. The Run that wrote an Ask stays its
+/// producer however often the host sends it, because the Read Recheck follows the
+/// producer's reads (ADR 0221). The host writes everything else for the creator.
+async fn input_author(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	f: &Federation,
+	poster: Option<Uuid>,
+	creator: &Run,
+) -> Result<(String, Uuid)> {
+	let deployment = f.config.deployment.as_str();
+	let Some(poster) = poster else {
+		return Ok((creator.metadata().executor_subject(deployment), creator.id));
+	};
+	let run = RunInput::read_run(tx, poster).await?;
+	Ok((run.metadata().executor_subject(deployment), run.id))
 }
 
 /// The key of an input for a running seat. It names the Ask the input belongs to.
@@ -4368,6 +4401,7 @@ async fn participate_in_item_inner(
 							.work
 							.ask_request(&pinned_doc, who, written, to, text, &req_id)
 							.map_err(|e| Error::Refused(e.into()))?;
+						prog.work.record_poster(to, &req_id, run.id);
 						prog.open_requests.push(OpenRequest {
 							request_id: req_id.clone(),
 							asker: who.to_owned(),
@@ -4376,6 +4410,7 @@ async fn participate_in_item_inner(
 							thread: written.to_owned(),
 							kind: open_kind,
 							child_task_id: None,
+							files: None,
 						});
 						push_progress_event(
 							prog,
@@ -4535,6 +4570,18 @@ async fn participate_in_item_inner(
 						state.cause(),
 					)
 					.await?;
+					// The seat may be replaced before it answers.
+					if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
+						queue_rt.update_progress(&item_id, |prog| {
+							if let Some(open) = prog
+								.open_requests
+								.iter_mut()
+								.find(|open| open.request_id == req_id)
+							{
+								open.files = Some(exchange);
+							}
+						});
+					}
 				} else if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
 					queue_rt.update_progress(&item_id, |prog| {
 						prog.files
@@ -4717,6 +4764,11 @@ async fn participate_in_item_inner(
 				if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
 					queue_rt.update_progress(&item_id, |prog| {
 						for recipient in reply_recipients {
+							// Such a seat asks nobody. The answer only released a join
+							// it waited at, so these files belong to none of its work.
+							if files::is_external_seat(&pinned_doc, &recipient) {
+								continue;
+							}
 							prog.files
 								.entry(recipient)
 								.or_default()
@@ -4780,6 +4832,11 @@ async fn participate_in_item_inner(
 							return Err(Error::Refused(format!(
 								"This Pass would hand an open Ask to {holder:?}, outside Work Queue {queue_name:?} item {item_id:?}. Its answer could not return into the item. Reply to the asker, or pass to a Participant inside the item."
 							)));
+						}
+						for (recipient, requests) in &pass_res.requests {
+							for request in requests.iter().flatten() {
+								prog.work.record_poster(recipient, request, run.id);
+							}
 						}
 						let outside = prog.work.stage_exit(&item_members, &pass_res, text);
 
@@ -5002,13 +5059,8 @@ async fn participate_in_item_inner(
 						pass_res.destinations.values().flatten().cloned().collect();
 					queue_rt.update_progress(&item_id, |prog| {
 						for recipient in targets {
-							let copies = files::addressed(
-								&prog.work,
-								&pass_res.notices,
-								&recipient,
-								text,
-								&exchange,
-							);
+							let copies =
+								files::addressed(&pinned_doc, &pass_res, &recipient, &exchange);
 							prog.files.entry(recipient).or_default().extend(copies);
 						}
 					});
@@ -9152,16 +9204,27 @@ mod tests {
 			sender: "agent:lead".into(),
 			request_id: None,
 		};
-		let requests = |recipient: &str, text: &str| {
-			files::addressed(&work, &notices, recipient, text, &exchange)
+		let pass = aidash_domain::topology::team::PassResult {
+			notices: Vec::new(),
+			destinations: BTreeMap::new(),
+			requests: ["worker", "collector"]
+				.map(|to| {
+					let carried = [None, Some("req-1".to_owned())];
+					(to.to_owned(), BTreeSet::from(carried))
+				})
+				.into(),
+			returned_links: None,
+			ceilings_reached: BTreeSet::new(),
+		};
+		let requests = |recipient: &str| {
+			files::addressed(&doc, &pass, recipient, &exchange)
 				.into_iter()
 				.map(|copy| copy.request_id)
 				.collect::<Vec<_>>()
 		};
-		assert_eq!(requests("worker", "q1"), [Some("req-1".to_owned())]);
-		// Files of another message do not join this Ask.
-		assert_eq!(requests("worker", "other"), [None]);
-		assert_eq!(requests("collector", "q1"), [None]);
+		// Only the seat keeps its Asks apart. The Pass held no notice back.
+		assert_eq!(requests("worker"), [None, Some("req-1".to_owned())]);
+		assert_eq!(requests("collector"), [None]);
 	}
 
 	#[test]

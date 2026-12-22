@@ -271,6 +271,16 @@ fn an_external_agent_seat_gets_each_ask_apart_and_can_be_asked_again() {
 	let second = work
 		.ask_request(&doc, "r2", "link-1", "ext", "q2", "req-2")
 		.unwrap();
+	// Whoever sends an Ask again names the Run that wrote it.
+	let poster = uuid::Uuid::from_u128(7);
+	work.record_poster("ext", "req-1", poster);
+	work.record_poster("ext", "req-1", uuid::Uuid::from_u128(8));
+	assert_eq!(
+		work.poster("ext", "req-1", "[request_id: req-1]\nq1"),
+		Some(poster)
+	);
+	assert_eq!(work.poster("ext", "req-1", "q1"), None);
+	assert_eq!(work.poster("ext", "req-2", "[request_id: req-2]\nq2"), None);
 	let mut messages = [&first[0], &second[0]]
 		.map(|n| n.messages[0].clone())
 		.to_vec();

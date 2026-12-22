@@ -60,6 +60,10 @@ struct Piece {
 	/// of that seat has no tool to read what its predecessor was sent (ADR 0252).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	given: Option<String>,
+	/// The Run that wrote `message`, when the host recorded it. Another delivery of
+	/// the same text must keep its reads (ADR 0221).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	posted_by: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -236,6 +240,9 @@ impl RoundCeilingReached {
 pub struct PassResult {
 	pub notices: Vec<Notice>,
 	pub destinations: BTreeMap<String, BTreeSet<String>>,
+	/// The keyed Asks whose work each destination got, and `None` when it got other
+	/// work too. A join can hold the text back, so no notice may name them yet.
+	pub requests: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Return Threads and askers for pieces that broke at an Exit Point.
 	/// Some(empty) means there was a return without an ask Thread.
 	pub returned_links: Option<BTreeMap<String, BTreeSet<String>>>,
@@ -808,6 +815,7 @@ impl Work {
 			rounds,
 			message: text.into(),
 			given: None,
+			posted_by: None,
 		});
 	}
 
@@ -973,6 +981,7 @@ impl Work {
 		let can_return_on_break =
 			(controlled || item.is_some()) && doc.exit_points.iter().any(|id| id == from);
 		let mut destinations = BTreeMap::<String, BTreeSet<String>>::new();
+		let mut requests = BTreeMap::<String, BTreeSet<Option<String>>>::new();
 		let mut ceilings_reached = BTreeSet::new();
 		for piece in pieces {
 			let continuing =
@@ -1018,6 +1027,11 @@ impl Work {
 				copy.delivery = None;
 				copy.queue_item = None;
 				copy.message = text.into();
+				copy.posted_by = None;
+				requests
+					.entry(target.into())
+					.or_default()
+					.insert(copy.asker.as_ref().and(copy.request_id.clone()));
 				for route in routes {
 					if let Some((back, key)) = &route.back {
 						copy.answered = Some(BTreeSet::new());
@@ -1043,6 +1057,7 @@ impl Work {
 		Ok(PassResult {
 			notices: self.complete_answers(doc, text, addresses),
 			destinations,
+			requests,
 			returned_links,
 			ceilings_reached,
 		})
@@ -1100,6 +1115,31 @@ impl Work {
 				let request = piece.asker.as_ref().and(piece.request_id.as_deref());
 				Some((request, piece.given.as_deref()?))
 			})
+	}
+
+	/// Record that `run` wrote the text that `holder` got for this Ask. Call it right
+	/// after the Ask or Pass that wrote it.
+	pub fn record_poster(&mut self, holder: &str, request: &str, run: uuid::Uuid) {
+		for piece in &mut self.pieces {
+			if piece.holder == holder
+				&& piece.request_id.as_deref() == Some(request)
+				&& piece.posted_by.is_none()
+			{
+				piece.posted_by = Some(run);
+			}
+		}
+	}
+
+	/// The Run that wrote `text`, which an External Agent seat was given for an Ask.
+	pub fn poster(&self, seat: &str, request: &str, text: &str) -> Option<uuid::Uuid> {
+		self.pieces
+			.iter()
+			.find(|piece| {
+				piece.holder == seat
+					&& piece.request_id.as_deref() == Some(request)
+					&& piece.given.as_deref() == Some(text)
+			})?
+			.posted_by
 	}
 
 	/// Split what one notice brings to an External Agent seat by the Ask it belongs
@@ -1334,6 +1374,7 @@ impl Work {
 		Ok(PassResult {
 			notices,
 			destinations: BTreeMap::new(),
+			requests: BTreeMap::new(),
 			returned_links: None,
 			ceilings_reached: BTreeSet::new(),
 		})

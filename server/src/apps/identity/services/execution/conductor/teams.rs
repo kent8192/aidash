@@ -4843,6 +4843,7 @@ mod tests {
 			thread: "expert_consult".into(),
 			kind: OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		});
 		q_rt.executions.insert("p1".into(), exec1);
 
@@ -4858,6 +4859,7 @@ mod tests {
 			thread: "expert_consult".into(),
 			kind: OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		});
 		q_rt.executions.insert("p0".into(), exec_done);
 		state.runtime.queues.insert("pages".into(), q_rt);
@@ -4891,6 +4893,7 @@ mod tests {
 			thread: "expert_consult".into(),
 			kind: OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		});
 		state
 			.runtime

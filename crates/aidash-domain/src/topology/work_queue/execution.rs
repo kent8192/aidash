@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Only references cross the Journal. Attachment reads use current access.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exchange {
 	pub source: Uuid,
 	pub thread: Uuid,
@@ -119,6 +119,10 @@ pub struct OpenRequest {
 	pub kind: OpenRequestKind,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub child_task_id: Option<Uuid>,
+	/// The files sent with an Ask to a seat outside the item. A replacement Run of
+	/// that seat gets them again with the Ask, for as long as it is open.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub files: Option<Exchange>,
 }
 
 /// Cross-queue pass or corrective Back Pass staged until the local Item Tasks complete cleanly.

@@ -370,6 +370,7 @@ fn running_item_waits_only_when_no_participant_can_advance() {
 		thread: "t".into(),
 		kind: OpenRequestKind::Internal,
 		child_task_id: None,
+		files: None,
 	});
 	let mut b = exec.participants["a"].clone();
 	b.name = "b".into();

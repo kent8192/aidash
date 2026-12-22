@@ -174,6 +174,7 @@ fn prepare_route_inner(
 							thread: thread.clone(),
 							kind: request_kind(doc, &asker, &target),
 							child_task_id: None,
+							files: None,
 						});
 						super::super::push_progress_event(
 							prog,
