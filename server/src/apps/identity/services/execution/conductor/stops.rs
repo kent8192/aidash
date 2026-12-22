@@ -256,8 +256,7 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
 			&& subnode.state.stopped.is_none()
 		{
-			// Card head and Thread row are already locked NO KEY UPDATE above;
-			// avoid re-acquiring Thread FOR SHARE (which NO KEY UPDATE does not cover).
+			// Card head and Thread row are already locked NO KEY UPDATE above.
 			let live: Option<String> = native::query_scalar(
 				&Query::select()
 					.column(Alias::new("tenant"))

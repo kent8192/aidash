@@ -243,6 +243,12 @@ impl From<FrameworkError> for Error {
 		}) {
 			return Self::StaleInference;
 		}
+		if error
+			.database_error()
+			.is_some_and(|error| error.code() == Some(crate::database::lock_order::VIOLATION_CODE))
+		{
+			return Self::LockOrderViolation;
+		}
 		Self::Framework(error)
 	}
 }

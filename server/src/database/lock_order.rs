@@ -44,7 +44,9 @@ pub enum LockKey {
 	All,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Declared weakest first. PostgreSQL's conflict sets nest in this order, so
+/// a transaction that holds one mode is granted every weaker mode at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockMode {
 	KeyShare,
 	Share,
@@ -54,7 +56,7 @@ pub enum LockMode {
 
 impl LockMode {
 	pub fn covers(self, required: Self) -> bool {
-		self == Self::Update || required == Self::KeyShare || self == required
+		self >= required
 	}
 	pub(crate) fn sql(self) -> LockType {
 		match self {
@@ -298,6 +300,9 @@ impl Transaction {
 		}
 	}
 }
+/// Test probe for the tracker behind an erased executor. Production code locks
+/// through [`Transaction`], whose executor is always tracked.
+#[cfg(test)]
 pub(crate) async fn lock_erased<E: Entity, M: Mode>(
 	tx: &mut dyn TransactionExecutor,
 	ids: SortedIds<Uuid>,
@@ -482,6 +487,8 @@ impl History {
 	}
 }
 
+/// Carries [`Error::LockOrderViolation`] through framework errors.
+pub(crate) const VIOLATION_CODE: &str = "aidash_lock_order_violation";
 pub(super) static VIOLATIONS: AtomicU64 = AtomicU64::new(0);
 pub(super) struct Tracker {
 	id: u64,

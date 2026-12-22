@@ -170,6 +170,14 @@ impl Status {
 fn framework(error: crate::Error) -> FrameworkError {
 	match error {
 		crate::Error::Framework(error) => error,
+		// Keep the type across an ORM or erased commit; `Error::from` maps
+		// the code back.
+		crate::Error::LockOrderViolation => DatabaseError::new(
+			DatabaseErrorKind::Transaction,
+			"database lock order violation",
+		)
+		.with_code(lock_order::VIOLATION_CODE)
+		.into(),
 		other => DatabaseError::new(DatabaseErrorKind::Transaction, other.to_string()).into(),
 	}
 }

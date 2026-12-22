@@ -4,13 +4,13 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use rstest::rstest;
 
 #[test]
-fn postgres_strength_is_a_diamond() {
+fn postgres_strength_is_a_total_order() {
 	use LockMode::*;
 	let modes = [KeyShare, Share, NoKeyUpdate, Update];
 	let expected = [
 		[true, false, false, false],
 		[true, true, false, false],
-		[true, false, true, false],
+		[true, true, true, false],
 		[true; 4],
 	];
 	for (mode, row) in modes.into_iter().zip(expected) {
@@ -221,8 +221,8 @@ async fn physical_order_and_proof_lifetime(#[future] database: DatabaseFixture) 
 	for (from, to) in [
 		(LockMode::Share, LockMode::Update),
 		(LockMode::Share, LockMode::NoKeyUpdate),
-		(LockMode::NoKeyUpdate, LockMode::Share),
 		(LockMode::KeyShare, LockMode::Share),
+		(LockMode::NoKeyUpdate, LockMode::Update),
 	] {
 		let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
 		tx.lock_tracker().production = true;
@@ -246,6 +246,18 @@ async fn physical_order_and_proof_lifetime(#[future] database: DatabaseFixture) 
 		assert!(matches!(tx.commit().await, Err(Error::LockOrderViolation)));
 	}
 	assert!(VIOLATIONS.load(Ordering::Relaxed) >= before + 4);
+
+	// PostgreSQL grants a weaker mode on a row the transaction already holds.
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	tx.lock_scope()
+		.lock::<First, NoKeyUpdate>(ids(&[1]))
+		.await
+		.unwrap();
+	tx.lock_scope()
+		.lock::<First, Share>(ids(&[1]))
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
 }
 
 #[test]

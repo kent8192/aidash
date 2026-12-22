@@ -76,9 +76,7 @@ pub(crate) async fn may_read(
 			&LockKey::Uuid(tid),
 			LockMode::NoKeyUpdate,
 		) {
-			// Our transaction already holds an exclusive write fence on this
-			// Thread; issuing `FOR SHARE` would silently promote it to `UPDATE`
-			// inside PostgreSQL and fail the diamond check.
+			// Our transaction already holds a stronger lock on this Thread.
 			native::query(&query.to_string(PostgresQueryBuilder))
 				.fetch_optional(&mut **tx)
 				.await?

@@ -93,7 +93,7 @@ where
 }
 
 /// Bounds for a short in-place retry of a temporary database failure.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Bounded {
 	pub max_attempts: usize,
 	pub first: Duration,

@@ -726,14 +726,16 @@ mod lost_reply {
 	}
 
 	#[rstest]
-	#[case::applied(true, false)]
-	#[case::absent(false, false)]
-	#[case::cleanup(false, true)]
+	#[case::applied(true, false, true)]
+	#[case::absent(false, false, true)]
+	#[case::cleanup(false, true, true)]
+	#[case::without_events(true, false, false)]
 	#[tokio::test]
 	async fn publication_lost_reply_cannot_authorize_a_second_write(
 		#[future] database: DatabaseFixture,
 		#[case] commit_reached_server: bool,
 		#[case] busy: bool,
+		#[case] publishes: bool,
 	) {
 		let db = database.await;
 		let scope = db.tenant("reconcile").await;
@@ -748,10 +750,14 @@ mod lost_reply {
 			event_records::hold_sequence(&mut *holder).await;
 		}
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let id = store
-			.event(&mut tx, None, "test.receipt", json!({"key":"original"}))
-			.await
-			.unwrap();
+		let id = if publishes {
+			store
+				.event(&mut tx, None, "test.receipt", json!({"key":"original"}))
+				.await
+				.unwrap()
+		} else {
+			uuid::Uuid::nil()
+		};
 		let mut owner = tx.into_owner().unwrap();
 		owner.inner = Box::new(LostReply {
 			inner: owner.inner,
@@ -782,7 +788,7 @@ mod lost_reply {
 			assert!(!response.headers.contains_key("retry-after"));
 		}
 		let rows = store.events(&scope, 0, None, 10).await.unwrap();
-		if commit_reached_server {
+		if commit_reached_server && publishes {
 			let event = store.committed_event(&scope, id).await.unwrap();
 			assert_eq!(event.data, json!({"key":"original"}));
 			assert_eq!(rows.len(), 1);

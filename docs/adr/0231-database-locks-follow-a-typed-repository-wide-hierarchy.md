@@ -36,7 +36,7 @@ The canonical DAG must satisfy all verified architectural edges from the existin
 7. **Same-table multi-row locking**:
    - Multi-row locks require a sorted key collection (`SortedIds<T>`) AND a query shape that guarantees PostgreSQL acquires locks in that deterministic order (e.g., ordered `SELECT ... ORDER BY id FOR ...` or ordered `unnest(...) WITH ORDINALITY` join—never an unordered `WHERE id IN (...)` alone).
 8. **ADR 0220 discover-later escape hatch**:
-   - Acquiring a higher-rank resource discovered after a lower-rank lock is permitted only via an explicit `try_escalate_nowait` helper (`NOWAIT` / `SKIP LOCKED` non-waiting); on refusal (`55P03`), the transaction owner rolls back and re-acquires the known set in canonical order.
+   - Acquiring an earlier (lower-rank) resource discovered after a later (higher-rank) lock is permitted only via an explicit `try_escalate_nowait` helper (`NOWAIT` / `SKIP LOCKED` non-waiting); on refusal (`55P03`), the transaction owner rolls back and re-acquires the known set in canonical order.
    - Note: Cross-connection wait cycles (as in ADR 0220) remain governed by ADR 0220's single-owner and explicit inner-transaction rules; transaction-local tracking cannot observe another connection's locks.
 
 ### 2. Two-layer enforcement: compile-time proofs plus physical-executor rank tracking
