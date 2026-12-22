@@ -47,7 +47,11 @@ impl std::ops::Deref for SavedSnapshot {
 enum Source {
 	/// The Runner streams it from the Layer's volume. Boxed: the client is
 	/// several times the size of the stored variant.
-	Runner(Box<RunnerHttp>),
+	Runner {
+		runner: Box<RunnerHttp>,
+		/// The volume the server observed for this Layer.
+		claim_uid: Option<String>,
+	},
 	/// The immutable archive streamed when the copy was taken.
 	Stored {
 		blobs: std::sync::Arc<dyn BlobStore>,
@@ -81,8 +85,18 @@ impl Snapshot {
 	}
 
 	/// The upper on a volume the caller has placed, through the Runner.
-	pub fn from_volume(runner: RunnerHttp, binding: TaskPlacement) -> Self {
-		Self::with(Source::Runner(Box::new(runner)), binding)
+	pub fn from_volume(
+		runner: RunnerHttp,
+		binding: TaskPlacement,
+		claim_uid: Option<String>,
+	) -> Self {
+		Self::with(
+			Source::Runner {
+				runner: Box::new(runner),
+				claim_uid,
+			},
+			binding,
+		)
 	}
 
 	/// The saved copy of a Layer without a volume; `None` while it holds
@@ -183,8 +197,8 @@ impl Snapshot {
 	async fn archive(&self) -> Result<&(u64, std::fs::File)> {
 		self.archive
 			.get_or_try_init(|| async {
-				let runner = match &self.source {
-					Source::Runner(runner) => runner,
+				let (runner, claim_uid) = match &self.source {
+					Source::Runner { runner, claim_uid } => (runner, claim_uid.as_deref()),
 					Source::Stored {
 						blobs,
 						tenant,
@@ -193,7 +207,9 @@ impl Snapshot {
 				};
 				let mut reader = runner
 					.snapshot_stream(
-						&aidash_application::ports::capabilities::runner::stint_snapshot(self.id),
+						&aidash_application::ports::capabilities::runner::stint_snapshot(
+							self.id, claim_uid,
+						),
 						&self.binding,
 					)
 					.await
