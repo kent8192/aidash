@@ -14,6 +14,7 @@ use aidash_domain::provider::{ModelResponse, ToolCall};
 use aidash_domain::tool::{AuthorityRefusal, RefusalCheck, RefusalKind, RefusedCall};
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
+use reinhardt::query::ExprTrait as _;
 use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -154,7 +155,7 @@ impl World {
 				&run,
 				self.worker,
 				"task_delegate: task.delegate was denied",
-				"execution.authorization_blocked",
+				aidash_application::recovery::Pause::Authority,
 				Some(refusal),
 			)
 			.await
@@ -245,11 +246,22 @@ async fn a_plain_pause_by_a_person_is_not_declinable(
 ) {
 	let w = world(database.await, run).await;
 	// A person paused the Run first; the worker's later refusal does not record a call.
-	sqlx::query("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")
-		.bind(w.id)
-		.execute(w.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = w.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(w.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("control", "PAUSED").and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.id)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	w.pause(&w.refusal(RefusalCheck::Policy, true)).await;
 	assert!(w.recovery().await.get("paused_call").is_none());
 	assert!(matches!(
@@ -316,14 +328,30 @@ async fn decline_records_the_call_from_the_filtered_response(
 		{"id":"discarded", "name":"unadvertised", "arguments":{"wrong":true}},
 		{"id":"kept", "name":"task_delegate", "arguments":{"task_id":"correct"}}
 	]);
-	sqlx::query(
-		"UPDATE task_executions SET pending = jsonb_set(pending, '{data,response,tool_calls}', $1) WHERE id = $2",
+	let mut tx = w.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(w.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("pending"),
+					reinhardt::query::SimpleExpr::CustomWithExpr(
+						"jsonb_set(pending, '{data,response,tool_calls}', ?::jsonb)".into(),
+						vec![reinhardt::query::Expr::value(calls).into()],
+					),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.id)),
+				);
+		},
 	)
-	.bind(calls)
-	.bind(w.id)
-	.execute(w.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let mut refusal = w.refusal(RefusalCheck::Policy, true);
 	refusal.call.as_mut().unwrap().tool_call = Some(aidash_domain::tool::RefusedToolCall {
 		name: "task_delegate".into(),
@@ -424,14 +452,29 @@ async fn declining_keeps_what_resuming_changed_in_the_pending_state(
 	let w = world(database.await, run).await;
 	w.pause(&w.refusal(RefusalCheck::Policy, true)).await;
 	// A pause that also carries a context reason: resuming clears it and opens a new decision.
-	sqlx::query(
-		"UPDATE task_executions SET pending = jsonb_set(pending, '{recovery,context_reason}', \
-		 '\"output_truncated\"'::jsonb, true) WHERE id = $1",
+	let mut tx = w.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(w.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("pending"),
+					reinhardt::query::Expr::cust(
+						"jsonb_set(pending, '{recovery,context_reason}', '\"output_truncated\"'::jsonb, true)",
+					),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.id)),
+				);
+		},
 	)
-	.bind(w.id)
-	.execute(w.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	w.decline(&w.key, "alice").await.unwrap();
 	let recovery = w.recovery().await;
 	assert!(recovery.get("context_reason").is_none(), "{recovery}");
@@ -481,26 +524,56 @@ async fn standing_decline_only_answers_matching_later_refusals(
 		..Default::default()
 	}));
 	w.key = format!("{}:{}:0", w.id, EPOCH + 1);
-	let mut fixture_tx = w.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SELECT set_config('aidash.input_ledger_worker', 'true', true)")
-		.execute(&mut *fixture_tx)
-		.await
-		.unwrap();
-	sqlx::query("UPDATE task_executions SET pending = $1, lease_owner = $2, ledger_worker_ready = true WHERE id = $3")
-		.bind(run_fixtures::pending(state, recovery))
-		.bind(w.worker)
-		.bind(w.id)
-		.execute(&mut *fixture_tx)
-		.await
-		.unwrap();
-	sqlx::query(
-		"INSERT INTO run_leases (run_id, tenant, owner, until) \
-		 SELECT id, tenant, lease_owner, $1 FROM task_executions WHERE id = $2 \
-		 ON CONFLICT (run_id) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until",
+	let mut fixture_tx = w.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query(
+		"SELECT set_config('aidash.input_ledger_worker', 'true', true)",
 	)
-	.bind(Utc::now() + Duration::minutes(1))
-	.bind(w.id)
 	.execute(&mut *fixture_tx)
+	.await
+	.unwrap();
+	let pending_json = run_fixtures::pending(state, recovery);
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *fixture_tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(w.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("pending", pending_json)
+				.value("lease_owner", w.worker)
+				.value("ledger_worker_ready", true)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	let lease_until = Utc::now() + Duration::minutes(1);
+	let lease_source = reinhardt::query::Query::select()
+		.columns(["id", "tenant", "lease_owner"])
+		.expr(reinhardt::query::Expr::value(lease_until))
+		.from("task_executions")
+		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.id)))
+		.to_owned();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		&mut *fixture_tx,
+		aidash_server::database::lock_order::LockResource::RunLeases,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(w.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|insert| {
+			insert
+				.columns(["run_id", "tenant", "owner", "until"])
+				.from_subquery(lease_source)
+				.on_conflict(
+					reinhardt::query::OnConflict::column("run_id")
+						.update_columns(["owner", "until"])
+						.to_owned(),
+				);
+		},
+	)
 	.await
 	.unwrap();
 	fixture_tx.commit().await.unwrap();

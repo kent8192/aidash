@@ -34,6 +34,7 @@ pub(crate) fn failure(error: &Error) -> Failure {
 	match error {
 		Error::RemoteSemantic(reason) => *reason,
 		Error::Forbidden
+		| Error::ForbiddenBecause(_)
 		| Error::Unauthorized
 		| Error::AccountSuspended { .. }
 		| Error::CredentialForbidden(_)
@@ -54,6 +55,8 @@ pub(crate) async fn search(
 		.store
 		.remote_tenancy(operation.admission_id, operation.grant_id)
 		.await?;
+	// The search commits its description lease for the query embedding and
+	// reads its candidates again afterwards (ADR 0224).
 	aidash_application::authorization::source::search::search(
 		&crate::bootstrap::source_semantic_search_repository(&f, &admitted.receiver, scope),
 		node,

@@ -22,7 +22,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, Utc};
 use http::{HeaderMap, header};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use reinhardt::{Response, StatusCode};
 use sha2::{Digest, Sha256};
@@ -189,10 +189,13 @@ pub(crate) async fn authorize(f: &Federation, input: AuthorizeQuery) -> Result<R
 	}
 	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
 	// Serialize bounded admission across replicas using a transaction-owned lock.
-	let lock = Query::select()
-		.expr(Expr::cust("pg_advisory_xact_lock(714234282)"))
-		.to_string(PostgresQueryBuilder);
-	execute_query(&lock).execute(&mut *tx).await?;
+	crate::database::lock_order::advisory_xact(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryMcpOauth,
+		crate::database::lock_order::LockKey::Int(714_234_282),
+		vec![Expr::value(714_234_282_i64).into()],
+	)
+	.await?;
 	let prune = Query::delete()
 		.from_table(table("mcp_authorization_requests"))
 		.and_where(Expr::col(table("expires_at")).lt(Expr::cust("clock_timestamp()")))
@@ -459,7 +462,9 @@ pub(crate) enum TokenError {
 impl From<Error> for TokenError {
 	fn from(error: Error) -> Self {
 		match error {
-			Error::Unauthorized | Error::Forbidden => Self::InvalidGrant,
+			Error::Unauthorized | Error::Forbidden | Error::ForbiddenBecause(_) => {
+				Self::InvalidGrant
+			}
 			other => Self::Server(other),
 		}
 	}
@@ -555,7 +560,12 @@ async fn exchange(f: &Federation, input: TokenRequest) -> std::result::Result<To
 	// a transaction connection.
 	oidc::validate_session_identity(f, browser).await?;
 	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
-	super::desktop::lock_identity(&mut tx, identity_id, LockType::Share).await?;
+	super::desktop::lock_identity(
+		&mut tx,
+		identity_id,
+		crate::database::lock_order::LockMode::Share,
+	)
+	.await?;
 	// Consume the proof atomically; concurrent exchanges issue at most one session.
 	let take = Query::delete()
 		.from_table(table("mcp_authorization_requests"))
@@ -668,10 +678,15 @@ async fn browser_session(
 		.and_where(Expr::col(table("id")).eq(Expr::value(id)));
 	let session: Option<BrowserSession> = match tx {
 		Some(tx) => {
-			query.lock(LockType::Share);
-			query_as(&query.to_string(PostgresQueryBuilder))
-				.fetch_optional(&mut **tx)
-				.await?
+			crate::database::lock_order::queries::query_optional_as(
+				&mut **tx,
+				crate::database::lock_order::LockResource::DashboardSessions,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+			)
+			.await?
 		}
 		None => {
 			query_as(&query.to_string(PostgresQueryBuilder))
@@ -738,17 +753,27 @@ async fn refresh(f: &Federation, input: TokenRequest) -> std::result::Result<Tok
 	let identity_id = candidate.identity_id();
 	oidc::validate_session_identity(f, candidate).await?;
 	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
-	super::desktop::lock_identity(&mut tx, identity_id, LockType::Share).await?;
+	super::desktop::lock_identity(
+		&mut tx,
+		identity_id,
+		crate::database::lock_order::LockMode::Share,
+	)
+	.await?;
 	let query = Query::select()
 		.columns(SESSION_COLUMNS.map(table))
 		.from(table("dashboard_sessions"))
 		.and_where(Expr::col(table("id")).eq(Expr::value(id)))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	let session: BrowserSession = query_as(&query)
-		.fetch_optional(&mut *tx)
-		.await?
-		.ok_or(TokenError::InvalidGrant)?;
+		.to_owned();
+	let session: BrowserSession = crate::database::lock_order::queries::query_optional_as(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::DashboardSessions,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+	)
+	.await?
+	.ok_or(TokenError::InvalidGrant)?;
 	if session.identity_id() != identity_id {
 		return Err(TokenError::InvalidGrant);
 	}

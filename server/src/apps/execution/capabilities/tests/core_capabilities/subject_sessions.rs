@@ -167,7 +167,7 @@ async fn inherited_child_admission_waits_for_deletion_and_rechecks_tombstone(
 	// Hold the Thread row while the delete request queues first; the child's
 	// admission must wait behind it, then observe the committed deletion.
 	let (blocker, blocker_pid) =
-		super::lifecycle_tests::hold_thread_lock(f.c.f.store.pool.fixture_driver(), f.thread).await;
+		super::lifecycle_tests::hold_thread_lock(&f.c.f.store.pool, f.thread).await;
 	let app = f.c.app.clone();
 	let token = f.c.token.clone();
 	let path = format!("/api/threads/{}/delete", f.thread);

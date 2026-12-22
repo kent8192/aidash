@@ -39,18 +39,17 @@ impl Repository for NativeRepository {
 	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
-		let (sql, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
-				)],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?;
+		crate::database::lock_order::advisory_xact(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::AdvisoryProviderCredential,
+			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
+			)],
+		)
+		.await
+		.map_err(crate::Error::from)?;
 		Ok(Box::new(NativeScope {
 			tx,
 			tenant: tenant.into(),
@@ -512,6 +511,46 @@ pub(crate) async fn check_task_route(
 	Ok(())
 }
 
+/// The Tenant's one Provider Credential key (390), which a credential or
+/// binding change takes alone. Admissions only read what they pin, so they share
+/// it and never wait for each other. A local claim takes it before the Task; a
+/// peer admission already holds its credential (520) and yields to a change.
+async fn lock_credentials(tx: &mut dyn TransactionExecutor, tenant: &str) -> crate::Result<()> {
+	crate::database::lock_order::queries::advisory_xact_shared_late(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryProviderCredential,
+		crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
+		)],
+	)
+	.await
+}
+
+/// Take what every admission of a Run in `tenant` locks later, at its rank:
+/// the Tenant row, which keeps the embedding generation, and the credential
+/// key. The caller has not locked the Task or the peer admission yet.
+pub(crate) async fn prelock_admission(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	configured: bool,
+) -> crate::Result<()> {
+	use crate::database::lock_order::LockMode;
+	if tenant.is_empty() {
+		return Ok(());
+	}
+	match super::embedding_settings::lock_tenant(tx, tenant, LockMode::KeyShare).await {
+		// Such a Tenant has no embedding settings and no credential to pin.
+		Err(crate::Error::NotFound(_)) => return Ok(()),
+		locked => locked?,
+	}
+	if configured {
+		lock_credentials(tx, tenant).await?;
+	}
+	Ok(())
+}
+
 async fn admit_providers(
 	tx: &mut dyn TransactionExecutor,
 	run: Uuid,
@@ -534,17 +573,11 @@ async fn admit_providers(
 		}
 		return Ok(());
 	}
+	if providers.is_empty() {
+		return Ok(());
+	}
+	lock_credentials(tx, tenant).await?;
 	for (provider, requirement) in providers {
-		let (lock, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
-				)],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&lock, convert_values(values)).await?;
 		let pin = pinned_credential_id(tx, tenant, run, &provider).await?;
 		let credential_id = match pin {
 			Some(id) => id,
@@ -611,6 +644,28 @@ pub(crate) async fn pinned_credential_id(
 	}
 }
 
+/// Check the account approved for this Run, including key rotations. Never
+/// use a replacement binding or send credential metadata to another Node.
+pub(crate) async fn delivery_credential(
+	store: &crate::store::Store,
+	tenant: &str,
+	run: Uuid,
+) -> crate::Result<Option<(Uuid, i64)>> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let provider = aidash_domain::provider_credentials::Provider::Openrouter.id();
+	let pin = match pinned_credential_id(tx.as_mut(), tenant, run, provider).await? {
+		Some(id) => {
+			let record = credential_for_provider(tx.as_mut(), tenant, provider, id).await?;
+			record.require_active()?;
+			Some((id, record.revision))
+		}
+		None => None,
+	};
+	tx.commit().await?;
+	Ok(pin)
+}
+
 pub struct AdmittedAccess {
 	pub store: crate::store::Store,
 }
@@ -654,6 +709,8 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		if context.observation.is_some() {
 			return Err(Error::Forbidden);
 		}
+		// A provider request follows; no transaction of this task may wait on it.
+		crate::database::provider_io::require_no_transaction("provider credential resolve");
 		use aidash_application::provider_access::Source;
 		let policy = self.permit_source(context, endpoint, source).await?;
 		if let Source::Plan { provider } = source {
@@ -839,8 +896,52 @@ impl AdmittedAccess {
 	}
 }
 
-#[allow(clippy::too_many_arguments)] // Keep the thread and current policy inputs explicit at admission.
-pub(crate) async fn admit_thread(
+pub(crate) type PreloadedEmbeddingProviders = (
+	Vec<aidash_application::embedding::EmbeddingRef>,
+	std::collections::BTreeSet<String>,
+);
+
+/// Reads the Tenant's active and pending embedding references without locking
+/// so callers can include them in an earlier sorted `Registry` (1300) lock pass.
+pub(crate) async fn tenant_embedding_refs(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> crate::Result<Vec<aidash_application::embedding::EmbeddingRef>> {
+	if tenant.is_empty() {
+		return Ok(Vec::new());
+	}
+	let settings = super::embedding_settings::read(tx, tenant).await?;
+	Ok(std::iter::once(settings.active)
+		.chain(settings.pending)
+		.collect())
+}
+
+/// Validates a locked embedding definition and returns its Provider Credential
+/// provider, if any.
+pub(crate) fn embedding_provider_of(
+	entry: &aidash_domain::registry::Entry,
+) -> crate::Result<Option<String>> {
+	if entry.kind != "embedding" {
+		return Err(crate::Error::Invalid(
+			"choose a registered embedding definition".into(),
+		));
+	}
+	let config: aidash_domain::semantic::EmbeddingConfig =
+		serde_json::from_value(entry.config.clone())?;
+	if let Some(provider) = config.provider_credential {
+		aidash_domain::provider_credentials::validate_source(
+			&config.endpoint,
+			&config.provider,
+			Some(&provider),
+		)?;
+		Ok(Some(provider))
+	} else {
+		Ok(None)
+	}
+}
+
+#[allow(clippy::too_many_arguments)] // Keep preloaded embedding providers explicit so Registry (1300) is not locked late.
+pub(crate) async fn admit_thread_with_preloaded(
 	tx: &mut dyn TransactionExecutor,
 	run: Uuid,
 	thread: Uuid,
@@ -849,6 +950,7 @@ pub(crate) async fn admit_thread(
 	floor: aidash_domain::data_protection::Floor,
 	keyless: &aidash_application::provider_access::KeylessAccess,
 	plan: PlanAdmission,
+	preloaded_embedding: Option<&PreloadedEmbeddingProviders>,
 ) -> crate::Result<()> {
 	use reinhardt::query::{Alias, ExprTrait};
 	let (sql, values) = Query::select()
@@ -902,7 +1004,9 @@ pub(crate) async fn admit_thread(
 	// Drive search embeds its query with the Tenant Embedding Model, whatever
 	// the Agent's own model uses (#1476). The pending model is pinned too, so
 	// search keeps working if an Embedding Switch is promoted during the Run.
-	for provider in tenant_embedding_providers(tx, &tenant).await? {
+	for provider in
+		tenant_embedding_providers_with_preloaded(tx, &tenant, preloaded_embedding).await?
+	{
 		providers
 			.entry(provider)
 			.or_insert(PinRequirement::DriveOnly);
@@ -913,26 +1017,50 @@ pub(crate) async fn admit_thread(
 /// The Provider Credential providers of the Tenant's active and pending
 /// embedding models. A model that is not registered or has no Provider
 /// Credential contributes nothing.
-async fn tenant_embedding_providers(
+async fn tenant_embedding_providers_with_preloaded(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
+	preloaded: Option<&PreloadedEmbeddingProviders>,
 ) -> crate::Result<std::collections::BTreeSet<String>> {
-	use super::embedding_settings::{embedding_config, lock_tenant, read};
-	use reinhardt::query::LockType;
+	use super::embedding_settings::lock_tenant;
+	use crate::database::lock_order::LockMode;
 	if tenant.is_empty() {
 		return Ok(Default::default());
 	}
 	// Share the lock a switch takes, so the pinned models are one generation.
-	match lock_tenant(tx, tenant, LockType::KeyShare).await {
+	match lock_tenant(tx, tenant, LockMode::KeyShare).await {
 		Ok(()) => {}
 		// A Tenant without a row has no embedding settings to pin; the pins
 		// are optional, so this never refuses the Run.
 		Err(crate::Error::NotFound(_)) => return Ok(Default::default()),
 		Err(error) => return Err(error),
 	}
-	let settings = read(tx, tenant).await?;
+	let refs = tenant_embedding_refs(tx, tenant).await?;
+	if let Some((preloaded_refs, providers)) = preloaded {
+		if &refs == preloaded_refs {
+			return Ok(providers.clone());
+		}
+		return Err(crate::Error::Conflict(
+			"tenant embedding settings changed during claim".into(),
+		));
+	}
+	embedding_providers(tx, tenant, &refs).await
+}
+
+/// The Provider Credential providers of `refs`, whose definitions (1300) stay
+/// locked. An admission with a finished Binding snapshot reads them before it
+/// locks the Task.
+pub(crate) async fn embedding_providers(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	refs: &[aidash_application::embedding::EmbeddingRef],
+) -> crate::Result<std::collections::BTreeSet<String>> {
+	use super::embedding_settings::embedding_config;
+	let mut refs: Vec<_> = refs.iter().collect();
+	refs.sort_by_key(|reference| format!("{}@{}", reference.id, reference.version));
+	refs.dedup_by_key(|reference| format!("{}@{}", reference.id, reference.version));
 	let mut providers = std::collections::BTreeSet::new();
-	for reference in std::iter::once(&settings.active).chain(settings.pending.as_ref()) {
+	for reference in refs {
 		match embedding_config(tx, tenant, reference).await {
 			Ok(config) => {
 				if let Some(provider) = config.provider_credential {

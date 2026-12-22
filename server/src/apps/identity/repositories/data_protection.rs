@@ -10,7 +10,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 	types::{BinOper, PgBinOper},
 };
 
@@ -402,6 +402,14 @@ pub(crate) async fn record_plan_connection(store: &Store, context: &Context) -> 
 	let Some(run) = context.run else {
 		return Err(Error::Forbidden);
 	};
+	crate::database::labels::work(
+		"plan_disclosure",
+		record_plan_disclosure(store, context, run),
+	)
+	.await
+}
+
+async fn record_plan_disclosure(store: &Store, context: &Context, run: uuid::Uuid) -> Result<()> {
 	let scope = store.run_tenancy(run).await?;
 	let mut tx = store
 		.control_pool
@@ -409,12 +417,26 @@ pub(crate) async fn record_plan_connection(store: &Store, context: &Context) -> 
 		.await?
 		.into_executor()
 		.await?;
-	// Serialize concurrent calls of the same Run so the disclosure is recorded once.
+	// Serialize concurrent calls of the same Run so the disclosure is recorded
+	// once. A lock on the Run row would wait behind any session holding that
+	// row, such as a memory job's foreign-key check, while this call runs
+	// inside the provider request that session may be waiting for (#1823).
+	let key = format!("plan-disclosure:{run}");
+	use reinhardt::query::IntoIden;
+	crate::database::lock_order::advisory_xact(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryDataProtection,
+		crate::database::lock_order::LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+		)],
+	)
+	.await?;
 	let (sql, values) = Query::select()
 		.columns(["id", "task_id", "thread_id", "home_node", "node"].map(Alias::new))
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(run)))
-		.lock(reinhardt::query::LockType::Update)
 		.build(PostgresQueryBuilder);
 	let row = tx
 		.fetch_optional(&sql, convert_values(values))

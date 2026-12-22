@@ -173,12 +173,7 @@ fn operation() -> Operation {
 			inputs_digest: digest(&json!(inputs)),
 		},
 		inputs,
-		query: format!(
-			"{}\n{}\n{}",
-			task().title,
-			task().description,
-			message().content
-		),
+		query: "input text\ntitle\nintent".into(),
 		max_tokens: 8192,
 		metadata: json!({}),
 	}
@@ -324,13 +319,13 @@ impl SemanticRetrievalSession for EmptyRetrieval {
 	async fn digest(&mut self, _: Uuid) -> Result<String> {
 		panic!("unexpected digest effect in disclosure scenario")
 	}
-	async fn embed(
+	async fn prepare_embed(
 		&mut self,
 		_: Uuid,
 		_: &EmbeddingConfig,
 		_: &str,
 		_: Option<Uuid>,
-	) -> Result<Vec<f32>> {
+	) -> Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>> {
 		panic!("unexpected embed effect in disclosure scenario")
 	}
 }
@@ -338,6 +333,8 @@ struct Journal {
 	native: Option<NativeFixture>,
 	trace: Trace,
 	record: Arc<Mutex<JournalRecord>>,
+	/// A receipt another search stores just before this one expires the cache.
+	superseded_by: Mutex<Option<Receipt>>,
 }
 impl Journal {
 	fn new(trace: Trace) -> Self {
@@ -346,6 +343,7 @@ impl Journal {
 		Self {
 			native: None,
 			trace,
+			superseded_by: Mutex::default(),
 			record: Arc::new(Mutex::new(JournalRecord {
 				id: op.id,
 				home_node: op.home_node,
@@ -388,13 +386,23 @@ impl JournalRepository for Journal {
 	async fn bound(&self, _: Uuid) -> Result<JournalRecord> {
 		panic!("search does not separately reread journal binding")
 	}
-	async fn expire_cached(&self, id: Uuid) -> Result<()> {
+	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()> {
 		assert_eq!(id, operation().id);
 		self.trace.lock().unwrap().push("expire_cache");
 		let mut record = self.record.lock().unwrap();
-		record.state = "WAITING".into();
-		record.receipt = None;
+		if let Some(newer) = self.superseded_by.lock().unwrap().take() {
+			// Another search refreshed the cache between the claim and this write.
+			record.fence += 1;
+			record.receipt = Some(json!(newer));
+		}
+		if record.fence == fence {
+			record.state = "WAITING".into();
+			record.receipt = None;
+		}
 		Ok(())
+	}
+	async fn save(&self, attempt: &Attempt, receipt: &Receipt, corpus_digest: &str) -> Result<()> {
+		crate::semantic::remote_journal::complete(self, attempt, receipt, corpus_digest).await
 	}
 }
 #[async_trait]
@@ -1007,6 +1015,7 @@ async fn a_live_native_memory_attempt_waits_without_spending_an_outage_retry(
 #[case("revision")]
 #[case("input")]
 #[case("query")]
+#[case("retired_query_order")]
 #[case("input_digest")]
 #[case("receiver")]
 #[tokio::test]
@@ -1018,6 +1027,8 @@ async fn current_authority_and_complete_input_boundary_precede_journal_or_provid
 	let mut op = operation();
 	if denied == "query" {
 		op.query = "forged query".into();
+	} else if denied == "retired_query_order" {
+		op.query = "title\nintent\ninput text".into();
 	} else if denied == "input_digest" {
 		op.boundary.inputs_digest = "forged inputs".into();
 	}
@@ -1137,6 +1148,23 @@ async fn changed_candidate_set_expires_cached_receipt_before_claiming_a_new_atte
 	let claim = trace.iter().position(|v| *v == "claim").unwrap();
 	assert!(expiry < claim);
 	assert!(trace.contains(&"complete"));
+}
+#[rstest]
+#[tokio::test]
+async fn expiring_a_stale_receipt_keeps_the_one_another_search_stored_since() {
+	let repo = Repository::new();
+	repo.cached("different candidates");
+	*repo.journal.superseded_by.lock().unwrap() = Some(cached_receipt(&digest(&json!([]))));
+	let receipt = search(&repo, "aidash://receiver", operation())
+		.await
+		.unwrap();
+	assert_eq!(receipt.candidate_digest, digest(&json!([])));
+	let trace = repo.trace.lock().unwrap();
+	assert!(trace.contains(&"expire_cache"));
+	assert!(
+		!trace.contains(&"claim"),
+		"the newer receipt answers without a second paid search"
+	);
 }
 #[rstest]
 #[case(true)]

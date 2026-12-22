@@ -1,7 +1,11 @@
 //! Durable Node stop orchestration. The deletion transaction snapshots identities;
 //! recovery invokes the existing lifecycle owners without live Node admission.
 use super::super::models::{Run as RunRecord, node_cancellation_jobs::NodeCancellationJob};
-use crate::{Error, Result, federation::Federation};
+use crate::{
+	Error, Result,
+	database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+	federation::Federation,
+};
 use aidash_application::{
 	ports::activation::SchedulingScope,
 	tenancy::{DeploymentScopeReason, TenancyScope},
@@ -12,7 +16,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr,
 };
 use uuid::Uuid;
@@ -90,8 +94,13 @@ pub(in crate::apps::execution) async fn record(
 	}
 
 	// Run control is irrevocable and the old worker token cannot survive restore.
-	let runs: Vec<RawRun> = crate::database::query_as(
-		&Query::select()
+	let runs: Vec<RawRun> = lock_order::queries::query_all_record(
+		&mut *tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::All],
+		LockMode::Update,
+		None,
+		Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
@@ -105,10 +114,9 @@ pub(in crate::apps::execution) async fn record(
 						.to_owned(),
 				),
 			)
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.order_by(Alias::new("id"), Order::Asc)
+			.to_owned(),
 	)
-	.fetch_all(&mut *tx)
 	.await?;
 	// Lock every end before the first control event takes the event lock.
 	for raw in &runs {
@@ -503,17 +511,19 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 		&scope,
 		async |tx| {
 			crate::transactions::gate::read_in(tx).await?;
-			let raw: Option<RawRun> = crate::database::query_as(
-				&Query::select()
+			let raw: Option<RawRun> = lock_order::queries::query_optional_record(
+				&mut **tx,
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(job.work_id)],
+				LockMode::Update,
+				Some(NonBlocking::Nowait),
+				Query::select()
 					.column(reinhardt::query::ColumnRef::Asterisk)
 					.from(Alias::new("task_executions"))
 					.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
 					.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
-					.lock(LockType::Update)
-					.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
 			)
-			.fetch_optional(&mut **tx)
 			.await?;
 			let Some(mut raw) = raw else {
 				return Err(Error::Conflict("cancellation Run owner disappeared".into()));
@@ -623,10 +633,10 @@ async fn settle_saved_run(
 		.await?;
 	let event = if message.failed() {
 		run.state = RunState::Failed(TerminalState {});
-		"execution.failed"
+		aidash_domain::run_state::RunEventKind::Failed
 	} else {
 		run.state = RunState::Completed(TerminalState {});
-		"execution.completed"
+		aidash_domain::run_state::RunEventKind::Completed
 	};
 	f.store.save_run(scope, &run, token, event).await?;
 	Ok(true)
@@ -710,6 +720,10 @@ async fn stop_task(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 				task.revision,
 				task.owner.as_deref().unwrap_or("node-lifecycle"),
 				TaskStatus::Cancelled,
+				// The deleted Node takes its Tasks' authority with it.
+				&super::settlement::terminal::Ending::cancelled(
+					aidash_domain::settlement::CancelReason::AuthorityRevoked,
+				),
 			)
 			.await?;
 	}

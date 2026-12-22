@@ -59,7 +59,7 @@ impl Lease {
 		}
 		.await;
 		if let Err(error) = result {
-			let error = if action == "thread.read" && matches!(error, Error::Forbidden) {
+			let error = if action == "thread.read" && error.is_forbidden() {
 				Error::NotFound("channel unavailable".into())
 			} else {
 				error

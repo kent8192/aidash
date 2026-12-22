@@ -143,39 +143,7 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 		.await
 		.unwrap();
 	let node = aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme");
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("task_executions"))
-		.columns(
-			[
-				"id",
-				"task_id",
-				"thread_id",
-				"home_node",
-				"node",
-				"agent_id",
-				"agent_version",
-				"context",
-				"tenant",
-			]
-			.map(Alias::new),
-		)
-		.from_subquery(
-			Query::select()
-				.expr(Expr::value(run))
-				.expr(Expr::value(task.id))
-				.expr(Expr::value(thread.id))
-				.expr(Expr::value(node.to_string()))
-				.expr(Expr::value(node.node.as_str()))
-				.expr(Expr::value("fixture-agent"))
-				.expr(Expr::value("1.0.0"))
-				.expr(Expr::value(serde_json::json!(
-					crate::context::Context::default()
-				)))
-				.expr(Expr::value("acme"))
-				.to_owned(),
-		)
-		.build(PostgresQueryBuilder);
+	use reinhardt::query::{Alias, Expr, Query};
 	let pin = RunProviderCredential::build()
 		.id(format!("{run}:openrouter"))
 		.run_id(run)
@@ -184,9 +152,46 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 		.provider_credential(credential.id)
 		.finish();
 	let mut tx = database.begin_in(&tenant).await;
-	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"context",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value(task.id))
+						.expr(Expr::value(thread.id))
+						.expr(Expr::value(node.to_string()))
+						.expr(Expr::value(node.node.as_str()))
+						.expr(Expr::value("fixture-agent"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value(serde_json::json!(
+							crate::context::Context::default()
+						)))
+						.expr(Expr::value("acme"))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	RunProviderCredential::objects()
 		.insert_with_executor(tx.as_mut(), &pin)
 		.await
@@ -214,6 +219,22 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 			},
 		)
 		.await;
+
+	let delivery_pin =
+		crate::apps::identity::repositories::provider_credentials::delivery_credential(
+			&access.store,
+			&context.tenant,
+			run,
+		)
+		.await
+		.ok()
+		.flatten();
+	assert_eq!(
+		delivery_pin,
+		refused
+			.is_none()
+			.then_some((credential.id, credential.revision))
+	);
 
 	// Assert: only the pin's Tenant can read the admitted key. No mutable
 	// Provider binding is needed to resolve an already admitted Run.

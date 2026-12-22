@@ -1644,53 +1644,56 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	)
 	.unwrap();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"task_id",
-					"thread_id",
-					"home_node",
-					"node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"pending",
-					"revision",
-					"tenant",
-					"context",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(id))
-					.expr(Expr::value(task.id))
-					.expr(Expr::value(thread))
-					.expr(Expr::value(
-						aidash_domain::nodes::NodeAddress::derived(
-							store.deployment.as_str(),
-							"acme",
-						)
-						.to_string(),
-					))
-					.expr(Expr::value(
-						aidash_domain::nodes::NodeName::derived("acme").to_string(),
-					))
-					.expr(Expr::value("a"))
-					.expr(Expr::value("1.0.0"))
-					.expr(Expr::value("COMPLETED"))
-					.expr(Expr::value(pending))
-					.expr(Expr::value(1_i64))
-					.expr(Expr::value("acme"))
-					.expr(Expr::value(context.clone()))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::execute_fresh_row(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(id),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"pending",
+						"revision",
+						"tenant",
+						"context",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(id))
+						.expr(Expr::value(task.id))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(
+							aidash_domain::nodes::NodeAddress::derived(
+								store.deployment.as_str(),
+								"acme",
+							)
+							.to_string(),
+						))
+						.expr(Expr::value(
+							aidash_domain::nodes::NodeName::derived("acme").to_string(),
+						))
+						.expr(Expr::value("a"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value("COMPLETED"))
+						.expr(Expr::value(pending))
+						.expr(Expr::value(1_i64))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(context.clone()))
+						.to_owned(),
+				);
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	native::query(
@@ -1743,17 +1746,20 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	.execute(&mut *tx)
 	.await
 	.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(
-				Alias::new("description"),
-				"Edited after execution; never substitute this text.",
-			)
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::execute_update_for(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task.id)],
+		false,
+		|update| {
+			update
+				.value(
+					Alias::new("description"),
+					"Edited after execution; never substitute this text.",
+				)
+				.and_where(Expr::col("id").eq(Expr::value(task.id)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 
@@ -2389,14 +2395,59 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 	bounds: Bounds,
 	runtime_controls: RuntimeControls,
 ) {
+	let database = database.await;
+	let (f, run, _) = memory_run(&database, bounds, runtime_controls).await;
+	let unit = Uuid::now_v7();
+	let units = async || -> i64 {
+		sqlx::query_scalar("SELECT count(*) FROM memory_units WHERE id = $1")
+			.bind(unit)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	};
+	let subnode = late_subnode::seed_subnode(&f, run.id, &["memory_mutate".to_owned()]).await;
+	let end = late_subnode::EndFirst::begin(&f, subnode, run.id).await;
+	late_subnode::stage(
+		&f,
+		run.id,
+		"memory_mutate",
+		json!({"changes":[Change::Add { id: unit, content: content("Remembered after the end") }]}),
+		"late-call",
+	)
+	.await;
+
+	// Act: the call is under way when the end commits.
+	let worker = late_subnode::start_worker(&f);
+	let waiting = end.until_a_call_waits(&f, &worker).await;
+	end.commit().await;
+	worker.await.unwrap();
+
+	// Assert
+	assert_eq!(units().await, 0, "no Memory may be written after the end");
+	late_subnode::assert_waited_at_the_subnode_check(waiting);
+	late_subnode::assert_cancelled(&late_subnode::run_to_its_end(&f, run.id).await);
+}
+
+#[path = "../../execution/tests/support/native_request.rs"]
+mod native_request;
+
+async fn memory_run(
+	database: &DatabaseFixture,
+	bounds: Bounds,
+	runtime_controls: RuntimeControls,
+) -> (
+	aidash_server::federation::Federation,
+	aidash_domain::Run,
+	aidash_server::authorization::identity::SubjectIdentity,
+) {
 	use aidash_domain::{NewTask, qualified_agent};
 	use aidash_server::{authorization::Authorization, config::Config, federation::Federation};
 
 	// Arrange: a Run of an Agent that has a Memory provider, claimed through the
 	// real admission.
-	let database = database.await;
+
 	let (store, registry, thread) = setup_endpoint_flags_with_window(
-		&database,
+		database,
 		bounds,
 		"http://127.0.0.1:1/v1",
 		(false, false, false),
@@ -2538,36 +2589,8 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 	.await
 	.unwrap();
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
-	let unit = Uuid::now_v7();
-	let units = async || -> i64 {
-		sqlx::query_scalar("SELECT count(*) FROM memory_units WHERE id = $1")
-			.bind(unit)
-			.fetch_one(f.store.pool.fixture_driver())
-			.await
-			.unwrap()
-	};
-	let subnode = late_subnode::seed_subnode(&f, run.id, &["memory_mutate".to_owned()]).await;
-	let end = late_subnode::EndFirst::begin(&f, subnode, run.id).await;
-	late_subnode::stage(
-		&f,
-		run.id,
-		"memory_mutate",
-		json!({"changes":[Change::Add { id: unit, content: content("Remembered after the end") }]}),
-		"late-call",
-	)
-	.await;
 
-	// Act: the call is under way when the end commits.
-	let worker = late_subnode::start_worker(&f);
-	let waiting = end.until_a_call_waits(&f, &worker).await;
-	end.commit().await;
-	worker.await.unwrap();
-
-	// Assert
-	assert_eq!(units().await, 0, "no Memory may be written after the end");
-	late_subnode::assert_waited_at_the_subnode_check(waiting);
-	late_subnode::assert_cancelled(&late_subnode::run_to_its_end(&f, run.id).await);
+	(f, run, identity.clone())
 }
-
-#[path = "../../execution/tests/support/native_request.rs"]
-mod native_request;
+#[path = "native_memory/memory_edit.rs"]
+mod memory_edit;

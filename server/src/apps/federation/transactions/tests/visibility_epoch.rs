@@ -4,7 +4,6 @@ use aidash_application::tenancy::TenancyScope;
 use aidash_server::{Error, database::visibility::VisibilityEpoch};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
 };
 use rstest::rstest;
 
@@ -27,16 +26,15 @@ fn advance_epoch() -> String {
 		.to_string(PostgresQueryBuilder)
 }
 
-fn exclusive_gate() -> String {
-	Query::select()
-		.expr_as(
-			SimpleExpr::FunctionCall(
-				"pg_try_advisory_xact_lock".into_iden(),
-				vec![Expr::value(GATE_KEY).into()],
-			),
-			Alias::new("locked"),
-		)
-		.to_string(PostgresQueryBuilder)
+async fn try_exclusive_gate(tx: &mut dyn reinhardt::db::backends::TransactionExecutor) -> bool {
+	aidash_server::database::lock_order::try_advisory_xact(
+		tx,
+		aidash_server::database::lock_order::LockResource::AdvisoryVisibility,
+		aidash_server::database::lock_order::LockKey::Int(GATE_KEY),
+		vec![Expr::value(GATE_KEY).into()],
+	)
+	.await
+	.unwrap()
 }
 
 async fn commit_atomic_transaction(app: &EndpointFixture) {
@@ -81,6 +79,38 @@ async fn a_commit_refuses_the_unit_until_its_holder_resumes(#[future] endpoint: 
 			.commit()
 			.await
 			.unwrap();
+	})
+	.await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_read_only_snapshot_under_a_unit_is_checked_without_the_gate_lock(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	in_task(async move {
+		let store = &app.runtime.store;
+		let _unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
+		let snapshot = store
+			.pool
+			.begin_read_only(&TenancyScope::NoTenant)
+			.await
+			.unwrap();
+		// The open snapshot does not keep a commit out.
+		let mut commit = store
+			.control_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		assert!(try_exclusive_gate(commit.as_mut()).await);
+		commit.rollback().await.unwrap();
+		snapshot.rollback().await.unwrap();
+
+		commit_atomic_transaction(&app).await;
+		let refused = store.pool.begin_read_only(&TenancyScope::NoTenant).await;
+
+		assert!(matches!(refused, Err(Error::StaleInference)));
 	})
 	.await;
 }
@@ -142,14 +172,13 @@ async fn an_idle_unit_holds_nothing_a_commit_waits_for(#[future] endpoint: Endpo
 	in_task(async move {
 		let store = &app.runtime.store;
 		let _unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
-		let mut writer = app.database.connection.begin().await.unwrap();
-		// Act
-		let taken = writer
-			.fetch_one(&exclusive_gate(), vec![])
+		let mut writer = store
+			.control_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
-			.unwrap()
-			.get::<bool>("locked")
 			.unwrap();
+		// Act
+		let taken = try_exclusive_gate(writer.as_mut()).await;
 		let refused = store.pool.begin(&TenancyScope::NoTenant).await;
 		writer.rollback().await.unwrap();
 		let admitted = store.pool.begin(&TenancyScope::NoTenant).await;
@@ -178,22 +207,15 @@ async fn a_transaction_in_flight_keeps_the_commit_out_until_it_ends(
 		let store = &app.runtime.store;
 		let _unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
 		let in_flight = store.pool.begin(&TenancyScope::NoTenant).await.unwrap();
-		let try_lock = exclusive_gate();
-		let mut writer = app.database.connection.begin().await.unwrap();
+		let mut writer = store
+			.control_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
 		// Act
-		let while_open = writer
-			.fetch_one(&try_lock, vec![])
-			.await
-			.unwrap()
-			.get::<bool>("locked")
-			.unwrap();
+		let while_open = try_exclusive_gate(writer.as_mut()).await;
 		in_flight.commit().await.unwrap();
-		let after = writer
-			.fetch_one(&try_lock, vec![])
-			.await
-			.unwrap()
-			.get::<bool>("locked")
-			.unwrap();
+		let after = try_exclusive_gate(writer.as_mut()).await;
 		writer.rollback().await.unwrap();
 		// Assert
 		assert!(!while_open);
@@ -222,27 +244,17 @@ async fn cancelled_work_releases_the_gate_and_cannot_resume_a_stale_epoch(
 			() = &mut job => panic!("the step ended before cancellation"),
 			r = entered => r.unwrap(),
 		}
-		let mut writer = app.database.connection.begin().await.unwrap();
-		let probe = exclusive_gate();
-		assert!(
-			!writer
-				.fetch_one(&probe, vec![])
-				.await
-				.unwrap()
-				.get::<bool>("locked")
-				.unwrap()
-		);
+		let mut writer = store
+			.control_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		assert!(!try_exclusive_gate(writer.as_mut()).await);
 		drop(job);
 		// Rollback on drop may run asynchronously. A probe must never block
 		// the cancelled connection's cleanup or assume a fixed cleanup delay.
 		tokio::time::timeout(std::time::Duration::from_secs(10), async {
-			while !writer
-				.fetch_one(&probe, vec![])
-				.await
-				.unwrap()
-				.get::<bool>("locked")
-				.unwrap()
-			{
+			while !try_exclusive_gate(writer.as_mut()).await {
 				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 			}
 		})

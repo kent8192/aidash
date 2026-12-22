@@ -19,7 +19,7 @@ pub(super) async fn thread_search(
 	lease.thread(thread, "semantic.search").await?;
 	lease.thread(thread, "semantic.disclose").await?;
 	let index =
-		crate::apps::knowledge::models::SemanticIndexe::locked(&mut **lease.tx(), thread, false)
+		crate::apps::knowledge::models::SemanticIndexe::locked_late(lease.tx(), thread, false)
 			.await?;
 	let spec: Option<aidash_domain::semantic::indexing::IndexingSpec> = index
 		.map(|index| serde_json::from_value(index.spec))

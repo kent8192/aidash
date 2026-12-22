@@ -1,5 +1,12 @@
 //! Attempt-level prompt-cache evidence. Never write in the usage transaction.
-use crate::{Error, Result, database::native, store::Store};
+use crate::{
+	Error, Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native,
+	},
+	store::Store,
+};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
 	model_call::Purpose,
@@ -12,8 +19,8 @@ use chrono::{DateTime, Duration, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::orm::{Json, Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, JoinType, LockBehavior, LockType, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement, SimpleExpr, TableRef,
+	Alias, Expr, ExprTrait, IntoIden, JoinType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SelectStatement, SimpleExpr, TableRef,
 };
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -272,8 +279,13 @@ impl Store {
 			.and_where(Expr::col("created_at").lte(Expr::value(daily_cutoff)))
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
-		let due = native::query(
-			&Query::select()
+		let due = lock_order::query_all(
+			tx.as_mut(),
+			LockResource::CacheDiagnostics,
+			vec![LockKey::All],
+			LockMode::Update,
+			Some(NonBlocking::SkipLocked),
+			Query::select()
 				.columns(
 					[
 						"attempt_id",
@@ -309,11 +321,10 @@ impl Store {
 				)
 				.order_by(("d", "created_at"), Order::Asc)
 				.limit(512)
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::SkipLocked)
-				.to_string(PostgresQueryBuilder),
+				.take(),
+			Some(&["d"]),
+			Some("attempt_id"),
 		)
-		.fetch_all(tx.as_mut())
 		.await?;
 		let mut groups = BTreeMap::new();
 		let mut ids = Vec::<Uuid>::new();

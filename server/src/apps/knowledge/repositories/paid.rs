@@ -23,8 +23,8 @@ use reinhardt::{
 		orm::{Model, execution::convert_values},
 	},
 	query::{
-		Alias, Expr, ExprTrait, IntoIden, LockBehavior, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder, SelectStatement, SimpleExpr,
+		Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		SelectStatement, SimpleExpr,
 	},
 };
 use schemars::JsonSchema;
@@ -48,7 +48,7 @@ pub(crate) enum Build {
 }
 
 impl Build {
-	fn key(self) -> String {
+	pub(crate) fn key(self) -> String {
 		match self {
 			Self::Drive(id) => format!("drive/{id}"),
 			Self::Switch(revision) => format!("switch/{revision}"),
@@ -410,6 +410,25 @@ impl Replacement {
 			portion,
 		}
 	}
+}
+
+type Allowance =
+	Option<Box<dyn aidash_application::ports::semantic::embedding::EmbeddingAllowance>>;
+
+pub(crate) async fn run_reserved_index<F>(
+	store: &Store,
+	replacement: Option<Replacement>,
+	reserve: impl Future<Output = aidash_application::Result<Allowance>>,
+	invoke: impl FnOnce(Option<Dispatch>, Allowance) -> F,
+) -> aidash_application::Result<Vec<f32>>
+where
+	F: Future<Output = aidash_application::Result<Vec<f32>>>,
+{
+	// A saved vector or blocked switch bypasses the reservation entirely.
+	run_index(store, replacement, |dispatch| async move {
+		invoke(dispatch, reserve.await?).await
+	})
+	.await
 }
 
 pub(crate) async fn run_index<F>(

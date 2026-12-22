@@ -46,7 +46,12 @@ pub async fn process(
 	};
 	let mut scope = match repository.restore(thread, &authority).await {
 		Ok(scope) => scope,
-		Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Unauthorized
+			| Error::NotFound(_),
+		) => {
 			repository.revoke(thread, id, &authority).await?;
 			return Ok(true);
 		}
@@ -71,7 +76,7 @@ async fn index(
 ) -> Result<bool> {
 	let thread_allowed = match scope.thread_write(thread).await {
 		Ok(()) => true,
-		Err(Error::Forbidden) => false,
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
 		Err(error) => return Err(error),
 	};
 	let plan = scope.plan(thread).await?;
@@ -95,7 +100,12 @@ async fn index(
 				let limit = if supported { spec.max_image_bytes } else { 0 };
 				let image = match scope.image(thread, &source, limit).await {
 					Ok(image) => image,
-					Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => None,
+					Err(
+						Error::Forbidden
+						| Error::ForbiddenBecause(_)
+						| Error::Unauthorized
+						| Error::NotFound(_),
+					) => None,
 					Err(_) => {
 						let (attempts, delay) = indexing::retry(entry.attempts);
 						scope.failed(id, attempts, delay).await?;
@@ -208,19 +218,65 @@ async fn index(
 		// The fresh physical identity commits before any external write.
 		return Ok(true);
 	}
-	let result = async {
-        match &content {
-            IndexContent::Text(text) => indexing::validate_text(text, spec.max_input_bytes)?,
-            IndexContent::Image(image) => image.input().validate(&spec.embedding)?,
-        }
-        vector.ensure_collection(&spec.vector, &plan.collection, spec.embedding.dimensions).await?;
-        let embedding = match &content {
-            IndexContent::Text(text) => scope.embed(thread, &spec.embedding, text, id).await?,
-            IndexContent::Image(image) => scope.embed_image(thread, &spec.embedding, image, id).await?,
-        };
-        vector.upsert(&spec.vector, &plan.collection, entry.point_id, &embedding,
-            json!({"entry_id":id,"revision":entry.revision,"index_revision":plan.revision,"thread_id":thread,"tenant":plan.tenant})).await
-    }.await;
+	let prepared = async {
+		match &content {
+			IndexContent::Text(text) => indexing::validate_text(text, spec.max_input_bytes)?,
+			IndexContent::Image(image) => image.input().validate(&spec.embedding)?,
+		}
+		vector
+			.ensure_collection(&spec.vector, &plan.collection, spec.embedding.dimensions)
+			.await?;
+		match &content {
+			IndexContent::Text(text) => {
+				scope.prepare_embed(thread, &spec.embedding, text, id).await
+			}
+			IndexContent::Image(image) => {
+				scope
+					.prepare_embed_image(thread, &spec.embedding, image, id)
+					.await
+			}
+		}
+	}
+	.await;
+	// The embedding runs with no transaction open (ADR 0224). The entry is
+	// claimed first, so no other indexer embeds it meanwhile, and the claim
+	// is confirmed after the call: a lost claim publishes nothing. An entry
+	// whose revision, authority or index changed during the call is not
+	// published either; it is due again shortly.
+	let result = match prepared {
+		Ok(pending) => {
+			let claim = scope.claim(id, INDEX_CLAIM_SECONDS).await?;
+			scope.leave().await?;
+			let embedding = pending.embed().await;
+			scope.reenter().await?;
+			// Match configuration and Unit writers: Thread, index, then entry.
+			let current_plan = scope.plan(thread).await?;
+			let Some(current) = scope.reclaim(id, &claim).await? else {
+				return Ok(true);
+			};
+			if current_plan.revision != plan.revision
+				|| !unchanged(scope, thread, id, authority, &entry, &current).await?
+			{
+				scope.defer(id).await?;
+				return Ok(true);
+			}
+			match embedding {
+				Ok(embedding) => {
+					vector
+						.upsert(
+							&spec.vector,
+							&plan.collection,
+							entry.point_id,
+							&embedding,
+							json!({"entry_id":id,"revision":entry.revision,"index_revision":plan.revision,"thread_id":thread,"tenant":plan.tenant}),
+						)
+						.await
+				}
+				Err(error) => Err(error),
+			}
+		}
+		Err(error) => Err(error),
+	};
 	match result {
 		Ok(()) => {
 			scope.record_digest(entry.point_id, &digest).await?;
@@ -265,6 +321,36 @@ async fn index(
 		}
 	}
 	Ok(true)
+}
+
+/// How long an entry stays claimed while its embedding is under way. It is
+/// longer than an embedding call may take; an indexer that stopped during
+/// the call leaves the entry due again when it expires.
+pub const INDEX_CLAIM_SECONDS: i64 = 300;
+
+/// Whether the entry an indexer claimed before its embedding call is still
+/// the one it embedded: same revision and point, same saved authority, the
+/// same index generation, and the indexer may still write it.
+async fn unchanged(
+	scope: &mut dyn SemanticIndexingSession,
+	thread: Uuid,
+	id: Uuid,
+	authority: &Value,
+	before: &indexing::IndexingEntry,
+	current: &indexing::IndexingEntry,
+) -> Result<bool> {
+	if current.revision != before.revision || current.point_id != before.point_id {
+		return Ok(false);
+	}
+	if scope.authority(id).await? != *authority {
+		return Ok(false);
+	}
+	match scope.thread_write(thread).await {
+		Ok(()) => {}
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return Ok(false),
+		Err(error) => return Err(error),
+	}
+	Ok(scope.permits("semantic.write").await? && scope.permits("semantic.read").await?)
 }
 
 pub async fn cleanup(

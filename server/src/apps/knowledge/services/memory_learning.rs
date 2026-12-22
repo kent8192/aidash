@@ -1,4 +1,5 @@
 //! Enrollment and dispatch authority for Built-in Memory learning.
+pub(crate) mod dreaming;
 mod provider;
 use crate::{
 	Error, Result, apps::identity::repositories::approval_preferences::is_person,
@@ -68,6 +69,7 @@ use uuid::Uuid;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EnrollmentUpdate {
+	dreaming: Option<dreaming::Update>,
 	pub(crate) expected_revision: i64,
 	pub(crate) selection: Option<Selection>,
 }
@@ -85,6 +87,7 @@ pub(crate) enum Awaiting {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(crate) struct EnrollmentView {
+	dreaming: dreaming::View,
 	pub(crate) node: NodeName,
 	pub(crate) revision: i64,
 	pub(crate) selection: Option<Selection>,
@@ -94,6 +97,7 @@ pub(crate) struct EnrollmentView {
 
 fn view(node: &NodeName, enrollment: Enrollment, awaiting: Vec<Awaiting>) -> EnrollmentView {
 	EnrollmentView {
+		dreaming: Default::default(),
 		node: node.clone(),
 		revision: enrollment.revision,
 		selection: enrollment.selection,
@@ -121,6 +125,9 @@ pub(crate) async fn enrollment(
 		access.require_thread(thread, "thread.read").await?;
 		let node = access.thread_node(thread).await?;
 		access.use_node(node.clone()).await?;
+		if let Some(settings) = update.as_ref().and_then(|u| u.dreaming.as_ref()) {
+			dreaming::configure(&mut access, &runtime.store, &node, settings).await?;
+		}
 		let current = if let Some(update) = &update {
 			memory_enrollment::configure(
 				&mut access,
@@ -168,7 +175,12 @@ pub(crate) async fn enrollment(
 				.await
 			{
 				Ok(()) => {}
-				Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => {
+				Err(
+					Error::Forbidden
+					| Error::ForbiddenBecause(_)
+					| Error::AuthorityRefused(_)
+					| Error::NotFound(_),
+				) => {
 					awaiting.push(Awaiting::ExternalConnection {
 						root: scope.tool.clone(),
 					});
@@ -245,6 +257,17 @@ pub(crate) async fn enrollment(
 		))
 	}
 	.await;
+	let result = match result {
+		Ok(mut response) => {
+			if update_is_requested {
+				let current = memory_enrollment::read(&mut access, &response.node).await?;
+				dreaming::ensure(&mut access, &runtime.store, &response.node, &current).await?;
+			}
+			response.dreaming = dreaming::view(&mut access, &response.node, &runtime.store).await?;
+			Ok(response)
+		}
+		Err(error) => Err(error),
+	};
 	access.finish(result).await
 }
 
@@ -282,7 +305,12 @@ async fn approved_model(
 	.await;
 	match result {
 		Ok(model) => Ok(Some(model)),
-		Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => Ok(None),
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::AuthorityRefused(_)
+			| Error::NotFound(_),
+		) => Ok(None),
 		Err(error) => Err(error),
 	}
 }
@@ -327,7 +355,9 @@ async fn current_payer(
 		.await
 		{
 			Ok(()) => {}
-			Err(Error::Invalid(_) | Error::Forbidden | Error::Plan(_)) => return Ok(None),
+			Err(
+				Error::Invalid(_) | Error::Forbidden | Error::ForbiddenBecause(_) | Error::Plan(_),
+			) => return Ok(None),
 			Err(error) => return Err(error),
 		}
 	}
@@ -466,7 +496,9 @@ pub(crate) struct DutyPin {
 	pub stage: LearningStage,
 }
 
+#[derive(Clone)]
 pub(crate) struct AuthorizedDuty {
+	pub allowance: Option<dreaming::Allowance>,
 	pub external_scopes: Vec<aidash_domain::memory::enrollment::ExternalScope>,
 	pub pin: DutyPin,
 	pub payer: Payer,
@@ -474,9 +506,34 @@ pub(crate) struct AuthorizedDuty {
 	pub charge: identity::budgets::Charge,
 }
 
+/// Check both authority and budget before admitting new work.
+pub(crate) async fn authorize_duty(
+	store: &Store,
+	access: &mut Access,
+	node: &NodeName,
+	pin: &DutyPin,
+) -> Result<AuthorizedDuty> {
+	let duty = duty_authority(store, access, node, pin).await?;
+	let (gate, covering) =
+		identity::budgets::gate_for(&mut *access.tx, &duty.charge, Utc::now()).await?;
+	identity::budgets::admit(gate)?;
+	if matches!(&duty.payer, Payer::OpenRouter { .. })
+		&& !covering.iter().any(|budget| {
+			matches!(
+				budget.definition.scope,
+				aidash_domain::budgets::Scope::Duty { duty_id } if duty_id == pin.duty
+			)
+		}) {
+		return Err(Error::Forbidden);
+	}
+	Ok(duty)
+}
+
+/// Publication rechecks live authority even if the completed call spent the
+/// remaining Budget. Models::admit_reserved gates each subsequent dispatch.
 /// Recheck one enrollment under a shared lock held through dispatch and fact
 /// admission. A settings update takes an exclusive lock and expires old jobs.
-pub(crate) async fn authorize_duty(
+pub(crate) async fn duty_authority(
 	store: &Store,
 	access: &mut Access,
 	node: &NodeName,
@@ -525,19 +582,8 @@ pub(crate) async fn authorize_duty(
 		root_subject: requester,
 		duty: pin.duty,
 	};
-	let (gate, covering) =
-		identity::budgets::gate_for(&mut *access.tx, &charge, Utc::now()).await?;
-	identity::budgets::admit(gate)?;
-	if matches!(&payer, Payer::OpenRouter { .. })
-		&& !covering.iter().any(|budget| {
-			matches!(
-				budget.definition.scope,
-				aidash_domain::budgets::Scope::Duty { duty_id } if duty_id == pin.duty
-			)
-		}) {
-		return Err(Error::Forbidden);
-	}
 	Ok(AuthorizedDuty {
+		allowance: None,
 		external_scopes: selection.external_scopes,
 		pin: pin.clone(),
 		payer,

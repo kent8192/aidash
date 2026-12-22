@@ -3,6 +3,7 @@ use crate::Result;
 use aidash_domain::{memory::*, registry::EntityRef};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub mod objects;
@@ -19,6 +20,18 @@ pub trait MemoryRecovery: Send + Sync {
 		None
 	}
 	fn require_serving(&self) -> Result<()>;
+	/// The withdrawals of each of these sources, in their order, from one read of
+	/// the ledger. A source without any has an empty list.
+	fn withdrawals(
+		&self,
+		sources: &BTreeSet<Uuid>,
+	) -> Result<BTreeMap<Uuid, Vec<documents::SourceRevocationKind>>>;
+	async fn withdraw(
+		&self,
+		source: Uuid,
+		prior: &[documents::SourceRevocationKind],
+		kind: &documents::SourceRevocationKind,
+	) -> Result<()>;
 	fn epoch(&self) -> Result<Uuid>;
 	/// Every canonical read also checks the independently retained body fence.
 	/// A database rewind or uncertain commit cannot be served with an open epoch.
@@ -109,6 +122,19 @@ pub trait MemoryScope: Send {
 	}
 	/// Successful support selection reactivates recall state in the owning transaction.
 	async fn reactivate_support(&mut self, _bank: &Bank, _units: &[Unit]) -> Result<()> {
+		Ok(())
+	}
+	/// Commit what this scope has read and done, and hold no database
+	/// transaction until [`Self::reenter`]. The engine calls it right before a
+	/// model or embedding provider call, which can wait minutes (ADR 0224).
+	/// The defaults suit a scope that holds no transaction, such as a test's.
+	async fn leave(&mut self) -> Result<()> {
+		Ok(())
+	}
+	/// Return after the provider call: reopen the authority, retake the write
+	/// locks and confirm the work is still this caller's. Everything the
+	/// scope publishes afterwards is checked against rows as they are now.
+	async fn reenter(&mut self) -> Result<()> {
 		Ok(())
 	}
 	/// Recheck current source revisions, disclosure and deletion fences, including remote Home receipts.
@@ -240,6 +266,22 @@ pub trait MemoryModels: Send + Sync {
 		bounds: &Bounds,
 		allowance: Allowance,
 	) -> Result<Produced<extraction::Extraction>>;
+	/// Extract facts with bounded existing `(slug, title)` topic hints from the
+	/// target scope's current `INDEX.md` (ADR 0242). Hints are grouping keys only.
+	async fn extract_with_hints(
+		&self,
+		model: &EntityRef,
+		text: &str,
+		evidence: &[Evidence],
+		mode: extraction::Mode,
+		bounds: &Bounds,
+		hints: &[aidash_domain::memory::dreaming::TopicHint],
+		allowance: Allowance,
+	) -> Result<Produced<extraction::Extraction>> {
+		let _ = hints;
+		self.extract(model, text, evidence, mode, bounds, allowance)
+			.await
+	}
 	async fn derive(
 		&self,
 		model: &EntityRef,

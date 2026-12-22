@@ -209,7 +209,7 @@ async fn write_in(
 		}
 		let snapshot = scope.bindings(&spec.template).await?;
 		validate_template_snapshot(&snapshot)?;
-		for (reference, kind) in snapshot
+		let mut components: Vec<_> = snapshot
 			.definitions
 			.iter()
 			.filter(|d| d.identity != snapshot.agent)
@@ -218,7 +218,11 @@ async fn write_in(
 				spec.embedding
 					.iter()
 					.map(|c| (c.provider.clone(), "embedding")),
-			) {
+			)
+			.collect();
+		// Each approval stays locked, so take them in the order of their keys.
+		components.sort_by_key(|(reference, _)| format!("{}:{}", reference.id, reference.version));
+		for (reference, kind) in components {
 			let metadata = scope.approved(tenant, &reference).await?;
 			let entry: aidash_domain::registry::Entry =
 				serde_json::from_value(metadata.ok_or_else(|| {

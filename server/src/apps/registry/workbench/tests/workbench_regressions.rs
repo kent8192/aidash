@@ -1285,51 +1285,66 @@ async fn trust_run_backlog(
 				)
 				.await
 				.unwrap();
-		let query = Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"task_id",
-					"thread_id",
-					"home_node",
-					"node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"tenant",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(
-				reinhardt::query::Query::select()
-					.expr(Expr::cust("$1"))
-					.expr(Expr::cust("$2"))
-					.expr(Expr::cust("$3"))
-					.expr(Expr::cust(
-						"$4 || '/' || (SELECT node FROM threads WHERE id = $3)",
-					))
-					.expr(Expr::cust("(SELECT node FROM threads WHERE id = $3)"))
-					.expr(Expr::cust("$5"))
-					.expr(Expr::cust("'1.0.0'"))
-					.expr(Expr::cust("'COMPLETED'"))
-					.expr(Expr::cust("(SELECT tenant FROM threads WHERE id = $3)"))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder);
 		let run_id = uuid::Uuid::now_v7();
+		let deployment = wb.f.config.deployment.as_str().to_owned();
+		let agent_id = wb.draft["entry"]["id"].as_str().unwrap().to_owned();
+		let mut tx =
+			wb.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			aidash_server::database::lock_order::LockKey::Uuid(run_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"task_id",
+							"thread_id",
+							"home_node",
+							"node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"tenant",
+						]
+						.map(Alias::new),
+					)
+					.from_subquery(
+						reinhardt::query::Query::select()
+							.expr(Expr::value(run_id))
+							.expr(Expr::value(task.id))
+							.expr(Expr::value(thread))
+							.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+								"? || '/' || (SELECT node FROM threads WHERE id = ?)".into(),
+								vec![Expr::value(deployment).into(), Expr::value(thread).into()],
+							))
+							.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+								"(SELECT node FROM threads WHERE id = ?)".into(),
+								vec![Expr::value(thread).into()],
+							))
+							.expr(Expr::value(agent_id))
+							.expr(Expr::value("1.0.0"))
+							.expr(Expr::value("COMPLETED"))
+							.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+								"(SELECT tenant FROM threads WHERE id = ?)".into(),
+								vec![Expr::value(thread).into()],
+							))
+							.to_owned(),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		if n > 0 {
 			hidden_runs.push(run_id);
 		}
-		sqlx::query(&query)
-			.bind(run_id)
-			.bind(task.id)
-			.bind(thread)
-			.bind(wb.f.config.deployment.as_str())
-			.bind(wb.draft["entry"]["id"].as_str().unwrap())
-			.execute(wb.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
 	}
 	assert_eq!(request(&wb.app,&common::administrator_token(&wb.f.store.pool).await,"POST","/api/authorization/acme",json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"hidden-thread","effect":"deny","subjects":{"any":true},"actions":[denied_action],"resources":{"kinds":[if denied_action == "thread.read" {"thread"} else {"run"}],"ids":if denied_action == "thread.read" {json!([hidden["id"]])} else {json!(hidden_runs)}}}]}})).await.0,200);
 	(wb, visible)

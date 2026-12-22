@@ -27,7 +27,7 @@ use crate::{Error, Result, store::Store};
 mod accounting;
 mod authority;
 use accounting::Traffic;
-pub use authority::ScratchAuthority;
+pub use authority::{RunCredentials, ScratchAuthority};
 
 const INITIALIZED_KEPT: usize = 4096;
 
@@ -49,13 +49,15 @@ pub(crate) async fn post_web_traffic(
 		cumulative: i64::try_from(cumulative).map_err(|_| Error::Forbidden)?,
 		day: now.date_naive(),
 	};
-	let stopped = traffic
+	let posted = traffic
 		.post_for_tenant(store, &mut tx, tenant, Some(run))
-		.await?
-		.stop;
+		.await?;
 	tx.commit().await?;
+	if posted.paused {
+		store.run_control_committed(run, aidash_domain::entities::RunControl::Paused);
+	}
 	traffic.observe(Some(run), now);
-	if stopped {
+	if posted.stop {
 		return Err(Error::Refused("egress_budget_exhausted".into()));
 	}
 	Ok(())
@@ -154,15 +156,35 @@ impl DurableScopes {
 		let now = Utc::now();
 		let mut traffic = None;
 		let bytes = if let Some(request) = request {
-			let mut row = RequestRecord::objects()
-				.filter(RequestRecord::field_id().eq(request))
-				.filter(RequestRecord::field_tenant().eq(id.tenant.clone()))
-				.select_for_update()
-				.all_with_executor(&mut *tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.pop()
-				.ok_or(Error::Forbidden)?;
+			use reinhardt::query::ExprTrait as _;
+			let mut req_query = reinhardt::query::Query::select();
+			req_query
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(request)),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("tenant")
+						.eq(reinhardt::query::Expr::value(id.tenant.clone())),
+				);
+			let mut row = crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::EgressRequests,
+				vec![crate::database::lock_order::LockKey::Uuid(request)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				req_query,
+				None,
+			)
+			.await?
+			.map(|row| {
+				serde_json::from_value::<RequestRecord>(
+					reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+				)
+			})
+			.transpose()?
+			.ok_or(Error::Forbidden)?;
 			if Some(row.run_id) != settings.run_id {
 				return Err(Error::Forbidden);
 			}
@@ -227,6 +249,7 @@ impl DurableScopes {
 				.await?;
 		}
 		tx.commit().await?;
+
 		if let Some(traffic) = &traffic {
 			traffic.observe(settings.run_id, now);
 		}
@@ -315,34 +338,81 @@ async fn locked_state(
 	locked_state_now(tx, id).await
 }
 async fn locked_state_now(tx: &mut Transaction, id: &ScopeId) -> Result<ScopeState> {
-	ScopeState::objects()
-		.filter(ScopeState::field_scope_id().eq(id.scratch_space))
-		.filter(ScopeState::field_tenant().eq(id.tenant.clone()))
-		.filter(ScopeState::field_node().eq(id.node.clone()))
-		.select_for_update()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-		.ok_or(Error::Forbidden)
+	use reinhardt::query::ExprTrait as _;
+	let mut query = reinhardt::query::Query::select();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(ScopeState::table_name()))
+		.and_where(
+			reinhardt::query::Expr::col("scope_id")
+				.eq(reinhardt::query::Expr::value(id.scratch_space)),
+		)
+		.and_where(
+			reinhardt::query::Expr::col("tenant")
+				.eq(reinhardt::query::Expr::value(id.tenant.clone())),
+		)
+		.and_where(
+			reinhardt::query::Expr::col("node").eq(reinhardt::query::Expr::value(id.node.clone())),
+		);
+	crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::EgressScopeState,
+		vec![crate::database::lock_order::LockKey::Uuid(id.scratch_space)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.map(|row| {
+		serde_json::from_value::<ScopeState>(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)
+		.map_err(Error::from)
+	})
+	.transpose()?
+	.ok_or(Error::Forbidden)
 }
 async fn locked_connection(
 	tx: &mut Transaction,
 	settings: &ScopeSettings,
 	connection: Uuid,
 ) -> Result<ScopeConnection> {
+	use reinhardt::query::ExprTrait as _;
 	let id = &settings.id;
-	let row = ScopeConnection::objects()
-		.filter(ScopeConnection::field_id().eq(connection))
-		.filter(ScopeConnection::field_tenant().eq(id.tenant.clone()))
-		.filter(ScopeConnection::field_node().eq(id.node.clone()))
-		.filter(ScopeConnection::field_scope_id().eq(id.scratch_space))
-		.select_for_update()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-		.ok_or(Error::Forbidden)?;
+	let mut query = reinhardt::query::Query::select();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(ScopeConnection::table_name()))
+		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(connection)))
+		.and_where(
+			reinhardt::query::Expr::col("tenant")
+				.eq(reinhardt::query::Expr::value(id.tenant.clone())),
+		)
+		.and_where(
+			reinhardt::query::Expr::col("node").eq(reinhardt::query::Expr::value(id.node.clone())),
+		)
+		.and_where(
+			reinhardt::query::Expr::col("scope_id")
+				.eq(reinhardt::query::Expr::value(id.scratch_space)),
+		);
+	let row = crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::EgressScopeConnections,
+		vec![crate::database::lock_order::LockKey::Uuid(connection)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.map(|row| {
+		serde_json::from_value::<ScopeConnection>(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)
+	})
+	.transpose()?
+	.ok_or(Error::Forbidden)?;
 	if row.run_id != settings.run_id {
 		return Err(Error::Forbidden);
 	}
@@ -658,6 +728,7 @@ impl EgressScopes for DurableScopes {
 					.map_err(reinhardt::core::exception::Error::from)?;
 			}
 			tx.commit().await?;
+
 			traffic.observe(row.run_id, Utc::now());
 			if posted.paused
 				&& let Some(run) = row.run_id
@@ -689,13 +760,30 @@ impl EgressScopes for DurableScopes {
 	async fn record(&self, record: ConnectionRecord) -> aidash_application::Result<()> {
 		let result: Result<()> = async {
 			let mut tx = begin_timed(&self.store.pool, &record.scope.tenant).await?;
-			let existing = ScopeConnection::objects()
-				.filter(ScopeConnection::field_id().eq(record.id))
-				.select_for_update()
-				.all_with_executor(&mut *tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.pop();
+			use reinhardt::query::ExprTrait as _;
+			let mut query = reinhardt::query::Query::select();
+			query
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(ScopeConnection::table_name()))
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(record.id)),
+				);
+			let existing = crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::EgressScopeConnections,
+				vec![crate::database::lock_order::LockKey::Uuid(record.id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+				None,
+			)
+			.await?
+			.map(|row| {
+				serde_json::from_value::<ScopeConnection>(
+					reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+				)
+			})
+			.transpose()?;
 			if existing.as_ref().is_some_and(|row| {
 				row.tenant != record.scope.tenant
 					|| row.node != record.scope.node
@@ -794,6 +882,7 @@ impl EgressScopes for DurableScopes {
 					.map_err(reinhardt::core::exception::Error::from)?;
 			}
 			tx.commit().await?;
+
 			if observed {
 				sent.observe(row.run_id, now);
 				accounting::observe_transfer(&self.store.pool, &row, now).await;

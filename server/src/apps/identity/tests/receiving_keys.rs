@@ -394,18 +394,39 @@ async fn receiving_cas_preserves_concurrent_disable_quarantine_and_newer_keys(
 	// Create the Mapping before holding the registration row: its setup takes
 	// Tenant authority, which the concurrent key advancement also holds.
 	let administrator = common::BrowserMapping::new(&f, "acme", "alice").await;
-	let mut blocker = f.store.pool.fixture_driver().begin().await.unwrap();
-	let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-		.fetch_one(&mut *blocker)
+	let mut blocker = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query(
-		"SELECT 1 FROM node_registrations WHERE tenant='acme' AND source_node=$1 FOR UPDATE",
-	)
-	.bind(&source_node)
-	.fetch_one(&mut *blocker)
-	.await
-	.unwrap();
+	let pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+		.scalar_one(&mut *blocker)
+		.await
+		.unwrap();
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+		aidash_server::database::lock_order::scalar_one::<i32>(
+			blocker.as_mut(),
+			aidash_server::database::lock_order::LockResource::NodeRegistrations,
+			vec![aidash_server::database::lock_order::LockKey::Text(format!(
+				"{}:{source_node}",
+				source.receiver.node
+			))],
+			aidash_server::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.expr(Expr::value(1_i32))
+				.from(Alias::new("node_registrations"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value("acme")))
+				.and_where(
+					Expr::col(Alias::new("source_node")).eq(Expr::value(source_node.as_str())),
+				)
+				.to_owned(),
+		)
+		.await
+		.unwrap();
+	}
 	let owned_f = f.clone();
 	let owned_owner = edit_owner.clone();
 	let owned_candidate = candidate.clone();

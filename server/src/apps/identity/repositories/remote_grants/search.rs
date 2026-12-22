@@ -33,6 +33,7 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
+use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 use uuid::Uuid;
 pub(crate) struct Repository<'a> {
 	pub(crate) runtime: &'a Federation,
@@ -204,6 +205,35 @@ impl SemanticSearchScope for Scope {
 			true,
 		)
 		.await
+	}
+	async fn leave(&mut self) -> Result<()> {
+		self.lease.leave().await.map_err(Into::into)
+	}
+	async fn reenter(&mut self) -> Result<()> {
+		let store = self.runtime.store.clone();
+		self.lease.rejoin(&store).await?;
+		// Nothing held the grant row during the embedding, so a revocation may
+		// have committed. Hold it again, as the description lease did, and
+		// refuse the answer if the grant is gone or revoked.
+		let access = self.access()?;
+		let grant = access.read_grant.ok_or(NativeError::Forbidden)?;
+		let revoked = crate::database::lock_order::scalar_optional::<bool>(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+			vec![crate::database::lock_order::LockKey::Uuid(grant)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("revoked"))
+				.from(Alias::new("authorization_remote_grants"))
+				.and_where(Expr::col("id").eq(Expr::value(grant)))
+				.to_owned(),
+		)
+		.await?;
+		if revoked != Some(false) {
+			return Err(NativeError::Forbidden.into());
+		}
+		Ok(())
 	}
 	async fn finish(self, result: Result<Receipt>) -> Result<Receipt> {
 		self.lease

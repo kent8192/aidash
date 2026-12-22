@@ -490,14 +490,15 @@ pub(super) async fn completed_run(store: &Store, bank: &Bank) -> Uuid {
 		row.expr(value);
 	}
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	aidash_server::database::native::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(columns.map(Alias::new))
-			.from_subquery(row)
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::execute_fresh_row(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert.columns(columns.map(Alias::new)).from_subquery(row);
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	if let Some(participant) = bank.participant {

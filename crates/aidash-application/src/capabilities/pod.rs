@@ -9,8 +9,8 @@ use crate::{
 	ports::capabilities::{
 		AcceptedOperation, OperationAdmissionScope,
 		execution_pod::{
-			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode, PodOutage,
-			RecoveryOwner, RunStopReason,
+			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode,
+			ExecutionPodErrorRecovery, PodOutage, RecoveryOwner, RunStopReason,
 		},
 		pod_operations::{PodContext, PodOperation, PodOperationRepository},
 	},
@@ -115,9 +115,9 @@ fn active(state: &str) -> bool {
 	matches!(state, "prepared" | "submitted" | "running" | "cancelling")
 }
 
-/// The request a Pod operation sends. Built the same way on every retry, so
-/// the Runner, which compares the whole body, accepts a repeat as the same
-/// command.
+/// The request a Pod operation sends. Built the same way on every retry
+/// except the Run Credential, which the Runner leaves out of a command's
+/// identity, so it accepts a repeat as the same command (#1822).
 pub fn command_request(operation: &PodOperation, context: &PodContext) -> Result<CommandRequest> {
 	let seconds = operation.input["seconds"]
 		.as_u64()
@@ -597,6 +597,40 @@ async fn submit(
 			code: ExecutionPodErrorCode::StaleGeneration,
 			..
 		}) if dispatch == Dispatch::First => stale_placement(repository, &current).await,
+		Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::CommandConflict,
+			..
+		}) => {
+			// The Runner already holds a request under this id, so an earlier
+			// send arrived and may have run. Its record decides, never "no
+			// effects" (#1822).
+			let (state, result) = match context.runtime.result(&operation.id.to_string()).await {
+				Ok(reply) => observe(operation, &reply, now()),
+				Err(_) => {
+					let mut result = operation.result.clone();
+					if !result.is_object() {
+						result = json!({});
+					}
+					let object = result.as_object_mut().expect("object result");
+					object.remove("dispatch_pending");
+					object.remove("pod_admission_pending");
+					object.insert("termination_confirmed".into(), json!(false));
+					object.insert("effects_may_have_occurred".into(), json!(true));
+					object.insert(
+						"error".into(),
+						error_value(
+							"EXECUTION_UNVERIFIED",
+							"The Runner already holds this command under a different request, and its record could not be read; its effects are unknown. Inspect the Scratch Space before running it again.",
+						),
+					);
+					("uncertain".into(), result)
+				}
+			};
+			repository
+				.save(operation.id, &operation.state, &state, &result)
+				.await?;
+			Ok(())
+		}
 		Err(ExecutionPodError::Remote { code, message, .. })
 			if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_))
 				&& code != ExecutionPodErrorCode::SessionReset =>
@@ -778,9 +812,12 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 				.await?;
 			return Ok(());
 		}
-		Err(Error::Forbidden | Error::NotFound(_) | Error::Unauthorized)
-			if operation.state == "prepared" =>
-		{
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::NotFound(_)
+			| Error::Unauthorized,
+		) if operation.state == "prepared" => {
 			repository
 				.save_attempt(
 					&operation,
@@ -798,7 +835,12 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		// through this Run: its authority was revoked (the Read Recheck stops the
 		// Run's processes) or its Scratch Space is gone. Retrying would keep it
 		// active forever, so it ends with an unknown outcome.
-		Err(Error::Forbidden | Error::NotFound(_) | Error::Unauthorized) => {
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::NotFound(_)
+			| Error::Unauthorized,
+		) => {
 			if operation.input["background"] == true
 				&& let Some(reply) = repository.background_after_context_lost(&operation).await?
 			{

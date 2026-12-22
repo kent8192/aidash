@@ -39,3 +39,9 @@ A Python cell's operation and the stdio MCP session registration keep their Task
 ## Amendment (2026-11-23, #1028)
 
 Scratch Space file reads, searches, patches, saves, copies and attachment imports admit the Call in a short authority transaction. They release the worker's authority and visibility locks before waiting on the Runner. A save stages verified blobs under upload reservations and keeps only object ownership locks until publication commits. A fresh authority transaction checks the current Run, tool admission and Scratch Space before releasing a result or publishing a Working Area manifest. Publication also checks that the Working Area revision still matches the one used to plan the save. A patch or copy already dispatched to the Runner can leave effects in the Scratch Space if authority changes during the Call.
+
+## Amendment (2026-12-18, #1822)
+
+A server process issues one Run Credential for each Run and Scratch Space, keeps it in memory, and reuses it for that Run's Pod calls. It forgets the credential after one hour without use and issues a new one on the next call. Another server process issues its own, so a Run may hold several at once. Only the Agent Browser gets the browser credential, when it starts. Before, every Pod call minted a new random credential and stored its digest.
+
+A credential authorizes traffic; it does not identify a command. The Runner leaves `proxy_credential` out of the identity it compares for a command or Python cell, so a resend after a lost reply is the same command even if it carries another credential. A process keeps the credential it started with. If the Runner still answers a resend with `command_conflict`, the server reads the Runner's record of that operation and follows it. Without the record, the command ends `uncertain` with `EXECUTION_UNVERIFIED`, never as a failure without effects.
