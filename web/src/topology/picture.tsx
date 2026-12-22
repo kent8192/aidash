@@ -37,6 +37,7 @@ import {
   summarizeDeliveries,
   summarizeItemDeliveries,
   translateItemLabel,
+  waitsOutOutage,
 } from "./work-queue-view";
 const memberRef = (p: Member) =>
   "node" in p
@@ -115,12 +116,23 @@ function WorkQueueBadge({
     t,
   );
   const judgmentHoldCount = summary ? countJudgmentHolds(summary.items) : 0;
+  const profileHolds = summary?.profile_holds ?? [];
+  const hasSignInHold =
+    !!summary?.sign_in_hold ||
+    profileHolds.some((hold) => hold.kind === "sign_in");
+  const hasApiKeyHold = profileHolds.some((hold) => hold.kind === "api_key");
+  const hasOutageHold = waitsOutOutage(summary);
+  const needsReconciliation =
+    summary?.items.filter((item) => item.status === "needs_reconciliation")
+      .length ?? 0;
   const hasHold =
     summary?.circuit_broken ||
-    !!summary?.sign_in_hold ||
-    !!summary?.outage_hold ||
+    hasSignInHold ||
+    hasApiKeyHold ||
+    hasOutageHold ||
+    needsReconciliation > 0 ||
+    profileHolds.length > 0 ||
     !!summary?.capacity_waiting ||
-    (summary?.waiting_outage ?? 0) > 0 ||
     judgmentHoldCount > 0;
   return (
     <button
@@ -178,9 +190,13 @@ function WorkQueueBadge({
             </span>
           )}
           {summary.circuit_broken && <span>· {t("wqCircuitBroken")}</span>}
-          {summary.sign_in_hold && <span>· {t("wqSignInRequired")}</span>}
-          {(summary.outage_hold || summary.waiting_outage > 0) && (
-            <span>· {t("wqOutage")}</span>
+          {hasSignInHold && <span>· {t("wqSignInRequired")}</span>}
+          {hasApiKeyHold && <span>· {t("wqApiKeyRequired")}</span>}
+          {hasOutageHold && <span>· {t("wqOutage")}</span>}
+          {needsReconciliation > 0 && (
+            <span>
+              · {t("wqNeedsReconciliation")} {needsReconciliation}
+            </span>
           )}
         </>
       )}
@@ -683,26 +699,72 @@ export function TopologyPicture({
               {t("wqJudgmentHold")}: {judgmentHoldCount}
             </p>
           )}
-          {queueSummary?.circuit_broken && (
+          {queueSummary?.breaker_hold ? (
             <p className="text-xs text-destructive" role="alert">
-              {t("wqCircuitBroken")}
+              {t("wqBreakerHold")} · {queueSummary.breaker_hold.reason} ·{" "}
+              {t("wqBreakerHeldItems")}:{" "}
+              {queueSummary.breaker_hold.failed_items.join(", ")} ·{" "}
+              {queueSummary.breaker_hold.person_required
+                ? t("wqBreakerPersonRequired")
+                : t("wqBreakerConductorResumes").replace(
+                    "{count}",
+                    String(queueSummary.breaker_hold.conductor_resumes_left),
+                  )}
             </p>
+          ) : (
+            queueSummary?.circuit_broken && (
+              <p className="text-xs text-destructive" role="alert">
+                {t("wqCircuitBroken")}
+              </p>
+            )
           )}
-          {queueSummary?.sign_in_hold && (
-            <p className="text-xs text-destructive" role="alert">
-              {t("wqSignInRequired")} ·{" "}
-              {queueSummary.sign_in_hold.profile.harness} (
-              {queueSummary.sign_in_hold.request_id})
-            </p>
-          )}
-          {queueSummary?.outage_hold && (
-            <p className="text-xs text-destructive" role="alert">
-              {t("wqOutage")} · {queueSummary.outage_hold.dependency_scope}:{" "}
-              {queueSummary.outage_hold.reason}
-              {queueSummary.outage_hold.reset_at &&
-                ` (${queueSummary.outage_hold.reset_at})`}
-            </p>
-          )}
+          {queueSummary?.profile_holds &&
+            queueSummary.profile_holds.length > 0 && (
+              <ul
+                aria-label={t("wqProfileHolds")}
+                className="space-y-1 text-xs text-destructive"
+              >
+                {queueSummary.profile_holds.map((hold) => {
+                  const label =
+                    hold.kind === "sign_in"
+                      ? t("wqSignInRequired")
+                      : hold.kind === "api_key"
+                        ? t("wqApiKeyRequired")
+                        : t("wqOutage");
+                  return (
+                    <li
+                      key={`${hold.hold_id}-${hold.kind}-${hold.hold_generation}`}
+                      role="alert"
+                    >
+                      {label} · {hold.profile.harness} (
+                      {hold.profile.requester_subject} · g{hold.hold_generation}
+                      ): {hold.reason}
+                      {hold.resets_at && ` (${hold.resets_at})`}
+                      {hold.expired && ` · ${t("wqHoldExpired")}`}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          {(!queueSummary?.profile_holds ||
+            queueSummary.profile_holds.length === 0) &&
+            queueSummary?.sign_in_hold && (
+              <p className="text-xs text-destructive" role="alert">
+                {t("wqSignInRequired")} ·{" "}
+                {queueSummary.sign_in_hold.profile.harness} (
+                {queueSummary.sign_in_hold.request_id})
+              </p>
+            )}
+          {(!queueSummary?.profile_holds ||
+            queueSummary.profile_holds.length === 0) &&
+            queueSummary?.outage_hold && (
+              <p className="text-xs text-destructive" role="alert">
+                {t("wqOutage")} · {queueSummary.outage_hold.dependency_scope}:{" "}
+                {queueSummary.outage_hold.reason}
+                {queueSummary.outage_hold.reset_at &&
+                  ` (${queueSummary.outage_hold.reset_at})`}
+              </p>
+            )}
           {!queueSummary || !queueSummary.items.length ? (
             <p className="text-xs text-muted-foreground">{t("wqNoItems")}</p>
           ) : (

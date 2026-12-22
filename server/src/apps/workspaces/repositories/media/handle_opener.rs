@@ -1,0 +1,713 @@
+//! Reopenable `MediaOpener` backed by `BlobStore`, DB, Execution Pod, and the
+//! disk-backed worker spool (`AIDASH_WORKER_SPOOL_DIR`, ADR 0246).
+//!
+//! Enforces H6 per storage source:
+//! - Direct 1-pass streaming is allowed ONLY when
+//!   `MediaSource::BlobStore { immutable_verified: true, .. }` AND exact size
+//!   and Tenant scope match on open.
+//! - Mutable sources (Scratch Space), backends lacking read-time integrity
+//!   guarantees (`LocalBlobStore`, default `ObjectBlobStore`), legacy DB-inline
+//!   Thread Attachments, transcoded audio renditions, and remote attachments
+//!   MUST copy to the disk-backed worker spool and verify exact byte length and
+//!   SHA-256 BEFORE returning (zero bytes sent externally on corruption).
+//! - Execution authority is rechecked on initial send, 401 refresh retry,
+//!   history replay, and worker restart.
+use crate::{Error, Result, database::native, store::Store};
+use aidash_application::{
+	ports::{
+		blob_store::BlobReader,
+		execution::media::{MediaOpener, OpenedMedia},
+	},
+	tenancy::TenancyScope,
+	worker_budget::{SpoolFile, SpoolReservation},
+};
+use aidash_domain::{
+	Run,
+	media::{MediaHandle, MediaSource, ModelMedia},
+};
+use async_trait::async_trait;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+};
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use uuid::Uuid;
+
+pub(crate) struct StoreMediaOpener {
+	pub(crate) store: Store,
+	pub(crate) run: Run,
+	pub(crate) tenant: String,
+	pub(crate) home: Option<crate::federation::Home>,
+}
+
+impl StoreMediaOpener {
+	fn tenancy(&self) -> Result<TenancyScope> {
+		TenancyScope::tenant(&self.tenant).map_err(Into::into)
+	}
+
+	async fn verify_run_active(&self) -> Result<()> {
+		let mut tx = self.store.pool.begin(&self.tenancy()?).await?;
+		let active: Option<Uuid> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(self.run.id)))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(self.tenant.clone())))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		if active.is_none() {
+			return Err(Error::Forbidden);
+		}
+		tx.commit().await?;
+		Ok(())
+	}
+
+	async fn begin_access(&self) -> Result<crate::apps::identity::services::access::Access> {
+		let mut tx = self.store.pool.begin(&self.tenancy()?).await?;
+		let subject: Option<String> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("root_subject"))
+				.from(Alias::new("authorization_execution"))
+				.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(self.run.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		tx.commit().await?;
+		let subject = subject.ok_or(Error::Forbidden)?;
+		crate::apps::identity::services::access::Access::begin_subject(
+			&self.store,
+			&self.tenant,
+			&subject,
+			false,
+		)
+		.await
+	}
+
+	async fn spool_scratch_and_verify(
+		&self,
+		handle: &MediaHandle,
+		scratch_path: &str,
+		reservation: Option<&mut SpoolReservation>,
+	) -> Result<OpenedMedia> {
+		let pod = self.pod_context().await?;
+		let file =
+			aidash_application::capabilities::pod::files::snapshot_file(&pod, scratch_path).await?;
+		if file.size != handle.size_bytes || file.sha256 != handle.sha256 {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		let mut spool_file = self
+			.spool_file(handle, "scratch_verify", reservation)
+			.await?;
+		let mut writer = tokio::io::BufWriter::with_capacity(
+			64 * 1024,
+			tokio::fs::OpenOptions::new()
+				.write(true)
+				.create_new(true)
+				.open(spool_file.path())
+				.await
+				.map_err(|e| spool_file.map_io_error(e))?,
+		);
+		let mut hasher = Sha256::new();
+		let mut offset = 0u64;
+		while offset < file.size {
+			let block =
+				aidash_application::capabilities::pod::files::read_part(&pod, &file, offset)
+					.await?;
+			offset = offset
+				.checked_add(block.len() as u64)
+				.filter(|&total| total <= handle.size_bytes)
+				.ok_or_else(|| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+			hasher.update(&block);
+			writer
+				.write_all(&block)
+				.await
+				.map_err(|e| spool_file.map_io_error(e))?;
+		}
+		let actual_sha = format!("{:x}", hasher.finalize());
+		if offset != handle.size_bytes || actual_sha != handle.sha256 {
+			// Dropping `spool_file` immediately unlinks the temp file and releases quota.
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		writer
+			.flush()
+			.await
+			.map_err(|e| spool_file.map_io_error(e))?;
+		drop(writer);
+		spool_file.set_written_bytes(offset);
+		let verified_file = tokio::fs::File::open(spool_file.path())
+			.await
+			.map_err(|e| spool_file.map_io_error(e))?;
+		Ok(OpenedMedia {
+			reader: Box::pin(verified_file),
+			size_bytes: offset,
+			sha256: actual_sha,
+			_guard: Some(Box::new(spool_file)),
+		})
+	}
+
+	/// A spool file for `handle`: from the request's reservation when it has
+	/// one (#1957 H8), otherwise reserved on its own. Never blocks holding a DB
+	/// connection or authority lock.
+	async fn spool_file(
+		&self,
+		handle: &MediaHandle,
+		purpose: &'static str,
+		reservation: Option<&mut SpoolReservation>,
+	) -> Result<SpoolFile> {
+		let file = match reservation {
+			Some(reservation) => reservation.file(handle.size_bytes, purpose),
+			None => {
+				self.store
+					.step_admission
+					.spool()
+					.create(&self.tenant, handle.size_bytes, purpose)
+					.await
+			}
+		};
+		file.map_err(|refusal| aidash_application::Error::from(refusal).into())
+	}
+
+	async fn spool_and_verify(
+		&self,
+		handle: &MediaHandle,
+		mut reader: BlobReader,
+		purpose: &'static str,
+		reservation: Option<&mut SpoolReservation>,
+	) -> Result<OpenedMedia> {
+		let mut spool_file = self.spool_file(handle, purpose, reservation).await?;
+		let mut writer = tokio::io::BufWriter::with_capacity(
+			64 * 1024,
+			tokio::fs::OpenOptions::new()
+				.write(true)
+				.create_new(true)
+				.open(spool_file.path())
+				.await
+				.map_err(|e| spool_file.map_io_error(e))?,
+		);
+		let mut hasher = Sha256::new();
+		let mut count = 0u64;
+		let mut buf = vec![0u8; 64 * 1024];
+		loop {
+			let n = reader.read(&mut buf).await.map_err(|e| {
+				Error::Unavailable(format!(
+					"failed reading media for pre-egress verification: {e}"
+				))
+			})?;
+			if n == 0 {
+				break;
+			}
+			count = count
+				.checked_add(n as u64)
+				.filter(|&total| total <= handle.size_bytes)
+				.ok_or_else(|| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+			hasher.update(&buf[..n]);
+			writer
+				.write_all(&buf[..n])
+				.await
+				.map_err(|e| spool_file.map_io_error(e))?;
+		}
+		let actual_sha = format!("{:x}", hasher.finalize());
+		if count != handle.size_bytes || actual_sha != handle.sha256 {
+			// Dropping `spool_file` immediately unlinks the temp file and releases quota.
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		writer
+			.flush()
+			.await
+			.map_err(|e| spool_file.map_io_error(e))?;
+		drop(writer);
+		spool_file.set_written_bytes(count);
+		let verified_file = tokio::fs::File::open(spool_file.path())
+			.await
+			.map_err(|e| spool_file.map_io_error(e))?;
+		Ok(OpenedMedia {
+			reader: Box::pin(verified_file),
+			size_bytes: count,
+			sha256: actual_sha,
+			_guard: Some(Box::new(spool_file)),
+		})
+	}
+
+	async fn open_raw_reader(&self, handle: &MediaHandle) -> Result<BlobReader> {
+		let blobs = self.store.capabilities.blob_store().await?;
+		match &handle.source {
+			MediaSource::BlobStore { selection, .. } => {
+				let digest = match selection {
+					ModelMedia::PageImage(page) => page.page_image.as_str(),
+					ModelMedia::File(file) => file.expected_digest.as_str(),
+					ModelMedia::DriveFile(drive) => drive.expected_digest.as_str(),
+					ModelMedia::ThreadAttachment(_) | ModelMedia::ScratchImage(_) => {
+						handle.sha256.as_str()
+					}
+				};
+				if digest != handle.sha256 {
+					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+				}
+				let parsed = digest
+					.parse()
+					.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+				blobs
+					.get(&self.tenant, parsed, None)
+					.await?
+					.ok_or_else(|| Error::NotFound("media object unavailable".into()))
+			}
+			MediaSource::LegacyInlineAttachment {
+				attachment_id,
+				message_id,
+			} => {
+				let mut tx = self.store.pool.begin(&self.tenancy()?).await?;
+				let row: Option<(String, i64, Option<Vec<u8>>)> = native::query_as(
+					&Query::select()
+						.columns(["sha256", "size_bytes", "content"].map(Alias::new))
+						.from(Alias::new("channel_attachments"))
+						.and_where(
+							Expr::col(Alias::new("thread_id")).eq(Expr::value(self.run.thread_id)),
+						)
+						.and_where(Expr::col(Alias::new("message_id")).eq(Expr::value(*message_id)))
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(*attachment_id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.columns(&["sha256", "size_bytes", "content"])
+				.fetch_optional(&mut *tx)
+				.await?;
+				tx.commit().await?;
+				let Some((sha, size, Some(bytes))) = row else {
+					return Err(Error::NotFound("attachment unavailable".into()));
+				};
+				if sha != handle.sha256 || u64::try_from(size).ok() != Some(handle.size_bytes) {
+					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+				}
+				Ok(Box::pin(std::io::Cursor::new(bytes)))
+			}
+			MediaSource::TranscodedAudio { .. } => {
+				let parsed = handle
+					.sha256
+					.parse()
+					.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+				blobs
+					.get(&self.tenant, parsed, None)
+					.await?
+					.ok_or_else(|| Error::NotFound("transcoded audio unavailable".into()))
+			}
+			MediaSource::ScratchSpace { .. } => {
+				unreachable!("ScratchSpace streams directly to spool via spool_scratch_and_verify")
+			}
+			MediaSource::RemoteAttachment { selection } => {
+				let home = self.home.as_ref().ok_or(Error::Forbidden)?;
+				let Some((_filename, _media_type, bytes)) = home
+					.thread_attachment(
+						selection.attachment_id,
+						selection.message_id,
+						&selection.expected_digest,
+					)
+					.await?
+				else {
+					return Err(Error::NotFound("attachment unavailable".into()));
+				};
+				Ok(Box::pin(std::io::Cursor::new(bytes)))
+			}
+		}
+	}
+
+	async fn pod_context(
+		&self,
+	) -> Result<aidash_application::ports::capabilities::pod_operations::PodContext> {
+		let mut tx = self.store.pool.begin(&self.tenancy()?).await?;
+		let subject: Option<String> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("root_subject"))
+				.from(Alias::new("authorization_execution"))
+				.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(self.run.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		tx.commit().await?;
+		let subject = subject.ok_or(Error::Forbidden)?;
+		let mut access = crate::apps::identity::services::access::Access::begin_subject(
+			&self.store,
+			&self.tenant,
+			&subject,
+			false,
+		)
+		.await?;
+		let pod = crate::apps::execution::repositories::operations::pods::tool_context(
+			&self.store,
+			&mut access,
+			&self.run.metadata(),
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("Execution Pod".into()))?;
+		access.finish(Ok(())).await?;
+		Ok(pod)
+	}
+}
+
+#[async_trait]
+impl MediaOpener for StoreMediaOpener {
+	async fn recheck_authority(&self, handle: &MediaHandle) -> aidash_application::Result<()> {
+		self.verify_run_active().await?;
+		match &handle.source {
+			MediaSource::BlobStore { selection, .. } => match selection {
+				ModelMedia::PageImage(page) => {
+					if !self.run.is_local(self.store.deployment.as_str()) {
+						return Err(aidash_application::Error::Forbidden);
+					}
+					let mut access = self.begin_access().await?;
+					let out: Result<()> = async {
+						use aidash_domain::media::PageImageOrigin;
+						match &page.origin {
+							PageImageOrigin::ReferenceDocument { source, .. } => {
+								let run = self.run.metadata();
+								if run.agent_id != source.agent_id
+									|| run.agent_version != source.agent_version
+								{
+									return Err(Error::Forbidden);
+								}
+								let Some(snapshot) = self.run.context.binding_snapshot.as_deref()
+								else {
+									return Err(Error::Forbidden);
+								};
+								if !crate::apps::execution::repositories::files::reference_documents::holds_original(
+									&mut access,
+									snapshot,
+									&page.source_digest,
+								)
+								.await?
+								{
+									return Err(Error::Forbidden);
+								}
+							}
+							PageImageOrigin::ThreadAttachment { attachment, .. } => {
+								if !self
+									.run
+									.context
+									.binding_snapshot
+									.as_deref()
+									.is_some_and(|snap| snap.supports_thread_attachment_selection())
+								{
+									return Err(Error::Forbidden);
+								}
+								let record = access
+									.tool_thread_record(
+										self.run.thread_id,
+										self.run.thread_id,
+										"attachment",
+										attachment.attachment_id,
+									)
+									.await?;
+								if record["message_id"] != serde_json::json!(attachment.message_id)
+									|| record["sha256"] != page.source_digest
+									|| attachment.expected_digest != page.source_digest
+								{
+									return Err(Error::Forbidden);
+								}
+							}
+							PageImageOrigin::Drive {
+								entry_id: entry, ..
+							} => {
+								if !crate::apps::drives::repository::source_visible(
+									&mut access,
+									*entry,
+								)
+								.await?
+								{
+									return Err(Error::Forbidden);
+								}
+							}
+							PageImageOrigin::Reference { path } => {
+								use aidash_application::{
+									capabilities::files,
+									ports::capabilities::files::FileScopePort as _,
+								};
+								let mut scope = crate::bootstrap::file_scope(
+									Some(&self.store),
+									&mut access,
+									Some(&self.run),
+								);
+								let config =
+									files::settings(&mut scope, &self.run.metadata()).await?;
+								let readable =
+									scope.bound_references(&config).await?.into_iter().any(
+										|file| {
+											file.path == *path && file.digest == page.source_digest
+										},
+									);
+								if !readable {
+									return Err(Error::Forbidden);
+								}
+							}
+						}
+						Ok(())
+					}
+					.await;
+					access.finish(out).await?;
+				}
+				ModelMedia::DriveFile(drive) => {
+					if !self.run.is_local(self.store.deployment.as_str()) {
+						return Err(aidash_application::Error::Forbidden);
+					}
+					let mut access = self.begin_access().await?;
+					let out: Result<()> = async {
+						if !crate::apps::drives::repository::source_visible(
+							&mut access,
+							drive.drive_entry,
+						)
+						.await?
+						{
+							return Err(Error::Forbidden);
+						}
+						let digest: Option<String> = native::query_scalar(
+							&Query::select()
+								.column(Alias::new("digest"))
+								.from(Alias::new("drive_entries"))
+								.and_where(
+									Expr::col(Alias::new("id")).eq(Expr::value(drive.drive_entry)),
+								)
+								.and_where(
+									Expr::col(Alias::new("tenant"))
+										.eq(Expr::value(self.tenant.clone())),
+								)
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_optional(&mut **access.tx)
+						.await?;
+						if digest.as_deref() != Some(drive.expected_digest.as_str()) {
+							return Err(Error::Forbidden);
+						}
+						Ok(())
+					}
+					.await;
+					access.finish(out).await?;
+				}
+				ModelMedia::File(file) => {
+					let mut tx = self.store.pool.begin(&self.tenancy()?).await?;
+					let row: Option<(String, i64)> = native::query_as(
+						&Query::select()
+							.columns(["digest", "size"].map(Alias::new))
+							.from(Alias::new("core_objects"))
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(file.file_id)))
+							.and_where(
+								Expr::col(Alias::new("tenant"))
+									.eq(Expr::value(self.tenant.clone())),
+							)
+							.to_string(PostgresQueryBuilder),
+					)
+					.columns(&["digest", "size"])
+					.fetch_optional(&mut *tx)
+					.await?;
+					tx.commit().await?;
+					if row != Some((handle.sha256.clone(), handle.size_bytes as i64)) {
+						return Err(aidash_application::Error::Forbidden);
+					}
+				}
+				ModelMedia::ThreadAttachment(att) => {
+					let mut access = self.begin_access().await?;
+					let out: Result<()> = async {
+						let resource = access.thread(self.run.thread_id).await?;
+						access.require(&resource, "thread.read").await?;
+						access
+							.thread_record(self.run.thread_id, "message", att.message_id)
+							.await?;
+						let sha: Option<String> = native::query_scalar(
+							&Query::select()
+								.column(Alias::new("sha256"))
+								.from(Alias::new("channel_attachments"))
+								.and_where(
+									Expr::col(Alias::new("thread_id"))
+										.eq(Expr::value(self.run.thread_id)),
+								)
+								.and_where(
+									Expr::col(Alias::new("message_id"))
+										.eq(Expr::value(att.message_id)),
+								)
+								.and_where(
+									Expr::col(Alias::new("id")).eq(Expr::value(att.attachment_id)),
+								)
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_optional(&mut **access.tx)
+						.await?;
+						if sha.as_deref() != Some(att.expected_digest.as_str()) {
+							return Err(Error::Forbidden);
+						}
+						Ok(())
+					}
+					.await;
+					access.finish(out).await?;
+				}
+				ModelMedia::ScratchImage(_) => {
+					if !self.run.is_local(self.store.deployment.as_str()) {
+						return Err(aidash_application::Error::Forbidden);
+					}
+				}
+			},
+			MediaSource::LegacyInlineAttachment {
+				attachment_id,
+				message_id,
+			} => {
+				let mut access = self.begin_access().await?;
+				let out: Result<()> = async {
+					let resource = access.thread(self.run.thread_id).await?;
+					access.require(&resource, "thread.read").await?;
+					access
+						.thread_record(self.run.thread_id, "message", *message_id)
+						.await?;
+					let sha: Option<String> = native::query_scalar(
+						&Query::select()
+							.column(Alias::new("sha256"))
+							.from(Alias::new("channel_attachments"))
+							.and_where(
+								Expr::col(Alias::new("thread_id"))
+									.eq(Expr::value(self.run.thread_id)),
+							)
+							.and_where(
+								Expr::col(Alias::new("message_id")).eq(Expr::value(*message_id)),
+							)
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(*attachment_id)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **access.tx)
+					.await?;
+					if sha.as_deref() != Some(handle.sha256.as_str()) {
+						return Err(Error::Forbidden);
+					}
+					Ok(())
+				}
+				.await;
+				access.finish(out).await?;
+			}
+			MediaSource::TranscodedAudio { selection, .. }
+			| MediaSource::RemoteAttachment { selection } => {
+				if let Some(home) = &self.home {
+					let metadata = home
+						.read_record("attachment", &selection.attachment_id.to_string())
+						.await?;
+					if metadata["message_id"] != serde_json::json!(selection.message_id) {
+						return Err(aidash_application::Error::Forbidden);
+					}
+					if metadata["sha256"] != selection.expected_digest {
+						return Err(aidash_application::Error::Conflict(
+							"OBJECT_INTEGRITY".into(),
+						));
+					}
+					return Ok(());
+				}
+				let mut access = self.begin_access().await?;
+				let out: Result<()> = async {
+					let resource = access.thread(self.run.thread_id).await?;
+					access.require(&resource, "thread.read").await?;
+					access
+						.thread_record(self.run.thread_id, "message", selection.message_id)
+						.await?;
+					let sha: Option<String> = native::query_scalar(
+						&Query::select()
+							.column(Alias::new("sha256"))
+							.from(Alias::new("channel_attachments"))
+							.and_where(
+								Expr::col(Alias::new("thread_id"))
+									.eq(Expr::value(self.run.thread_id)),
+							)
+							.and_where(
+								Expr::col(Alias::new("message_id"))
+									.eq(Expr::value(selection.message_id)),
+							)
+							.and_where(
+								Expr::col(Alias::new("id"))
+									.eq(Expr::value(selection.attachment_id)),
+							)
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **access.tx)
+					.await?;
+					if sha.as_deref() != Some(selection.expected_digest.as_str()) {
+						return Err(Error::Forbidden);
+					}
+					Ok(())
+				}
+				.await;
+				access.finish(out).await?;
+			}
+			MediaSource::ScratchSpace { .. } => {
+				if !self.run.is_local(self.store.deployment.as_str()) {
+					return Err(aidash_application::Error::Forbidden);
+				}
+			}
+		}
+		Ok(())
+	}
+
+	async fn open(&self, handle: &MediaHandle) -> aidash_application::Result<OpenedMedia> {
+		self.open_with(handle, None).await
+	}
+
+	async fn open_batch(
+		&self,
+		handles: &[&MediaHandle],
+	) -> aidash_application::Result<Vec<OpenedMedia>> {
+		let total = handles
+			.iter()
+			.filter(|handle| handle.requires_pre_egress_spool())
+			.try_fold(0u64, |total, handle| total.checked_add(handle.size_bytes))
+			.ok_or_else(|| {
+				aidash_application::Error::Invalid("request media size overflows u64".into())
+			})?;
+		// Reserve the request's whole spool need before opening any file.
+		let mut reservation = if total > 0 {
+			Some(
+				self.store
+					.step_admission
+					.spool()
+					.reserve(&self.tenant, total, "request_media")
+					.await?,
+			)
+		} else {
+			None
+		};
+		let mut opened = Vec::with_capacity(handles.len());
+		for handle in handles {
+			opened.push(self.open_with(handle, reservation.as_mut()).await?);
+		}
+		Ok(opened)
+	}
+}
+
+impl StoreMediaOpener {
+	async fn open_with(
+		&self,
+		handle: &MediaHandle,
+		reservation: Option<&mut SpoolReservation>,
+	) -> aidash_application::Result<OpenedMedia> {
+		handle.validate_metadata()?;
+		if let MediaSource::ScratchSpace { scratch_path } = &handle.source {
+			return self
+				.spool_scratch_and_verify(handle, scratch_path, reservation)
+				.await
+				.map_err(Into::into);
+		}
+		let reader = self.open_raw_reader(handle).await?;
+		if handle.requires_pre_egress_spool() {
+			let purpose = match &handle.source {
+				MediaSource::ScratchSpace { .. } => unreachable!(),
+				MediaSource::LegacyInlineAttachment { .. } => "inline_attachment_verify",
+				MediaSource::TranscodedAudio { .. } => "transcoded_audio_verify",
+				MediaSource::RemoteAttachment { .. } => "remote_attachment_verify",
+				MediaSource::BlobStore { .. } => "blob_verify",
+			};
+			self.spool_and_verify(handle, reader, purpose, reservation)
+				.await
+				.map_err(Into::into)
+		} else {
+			// Direct 1-pass streaming permitted only for immutable verified BlobStore.
+			Ok(OpenedMedia {
+				reader,
+				size_bytes: handle.size_bytes,
+				sha256: handle.sha256.clone(),
+				_guard: None,
+			})
+		}
+	}
+}

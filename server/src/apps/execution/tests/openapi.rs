@@ -647,3 +647,19 @@ fn openapi_exposes_thread_back_passes_and_work_queue_members(document: Value) {
 			.contains(&json!("members"))
 	);
 }
+
+#[rstest]
+fn openapi_skill_response_types_exclude_integrity_fields(document: Value) {
+	let schemas = &document["components"]["schemas"];
+	for name in [
+		"PublicSkillMetadata",
+		"PublicSkillFileEntry",
+		"PublicSkillFileMetadata",
+		"SkillLoadOutcome",
+		"SkillReadOutcome",
+		"SkillListOutcome",
+	] {
+		assert!(schemas[name].is_object(), "missing {name}");
+		assert!(!schemas[name].to_string().contains(r#""digest""#), "{name}");
+	}
+}

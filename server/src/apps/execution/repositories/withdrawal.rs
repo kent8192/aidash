@@ -114,7 +114,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 		}
 		Ok(WriterStop::from_reply(&reply))
 	}
-	async fn cancel(&self, operation: Uuid, refusal: Option<Value>) -> Result<Value> {
+	async fn cancel(&self, operation: Uuid, _refusal: Option<Value>) -> Result<Value> {
 		// A Pod operation has no `/v1` record: stop the Run's foreground work in
 		// its Pod, and report a stop only when the Runner shows it ended (#745).
 		let row: Option<Operation> = crate::database::native::query_as(
@@ -203,14 +203,8 @@ impl OperationWithdrawalRepository for Repository<'_> {
 				return pod_cancel(self.store, &row).await;
 			}
 		}
-		operations::remote(
-			self.store,
-			reqwest::Method::POST,
-			&format!("/v1/operations/{operation}/cancel"),
-			refusal,
-		)
-		.await
-		.map_err(Into::into)
+		// A retired writer cannot supply a stop proof.
+		Err(aidash_application::Error::Forbidden)
 	}
 }
 #[async_trait]

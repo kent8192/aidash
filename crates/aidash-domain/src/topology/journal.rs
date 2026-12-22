@@ -41,6 +41,8 @@ pub struct ParticipantBinding {
 	pub model: Option<crate::TaskModel>,
 	pub allowance: crate::subnodes::Allowance,
 	pub role_prompt: Option<crate::role_prompts::Pinned>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,6 +97,8 @@ pub enum Route {
 		text: String,
 	},
 	Asked {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		request_id: Option<String>,
 		from: String,
 		thread: String,
 		to: String,
@@ -169,6 +173,9 @@ pub enum Outcome {
 	},
 	Conflict(String),
 	Failed(String),
+	/// A person refused what the item needs, for example a sign-in. The item fails
+	/// like [`Self::Failed`], and the Circuit Breaker does not count it.
+	Refused(String),
 	Retry(String),
 	SignIn {
 		profile: AcpProfileKey,
@@ -314,12 +321,18 @@ pub enum Change {
 		item: String,
 		task: Uuid,
 		budget_refused: bool,
+		/// The Item Task's Thread, which assigns the Item Output Folder (#1846).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		thread: Option<Uuid>,
 	},
 	/// The complete batch selected under the original admission rule.
 	Taken {
 		queue: String,
 		tasks: BTreeMap<String, Uuid>,
 		budget_refused: bool,
+		/// The Item Tasks' Thread, which assigns their Item Output Folders (#1846).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		thread: Option<Uuid>,
 	},
 	Settled {
 		queue: String,
@@ -339,6 +352,79 @@ pub enum Change {
 	HoldReleased {
 		queue: String,
 		sign_in: bool,
+	},
+	ProfileHoldOpened {
+		queue: String,
+		hold: ProfileHoldRecord,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		attempt: Option<u32>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		participant: Option<String>,
+	},
+	ProfileHoldResolved {
+		queue: String,
+		hold_id: Uuid,
+		hold_generation: u64,
+		profile: crate::external_agent::AcpProfileKey,
+		kind: ProfileHoldKind,
+		resolution: ProfileHoldResolution,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		attempt: Option<u32>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		participant: Option<String>,
+	},
+	/// A Participant's external Operation has an unknown outcome and `request`
+	/// asks a person about it. The Run stays alive, the item returns its slot, and
+	/// healthy siblings continue (ADR 0252).
+	ItemReconciliationOpened {
+		queue: String,
+		item: String,
+		attempt: u32,
+		participant: String,
+		request: Uuid,
+		reason: String,
+	},
+	/// The request was answered. The Run continues once the item has a slot.
+	ItemReconciliationClosed {
+		queue: String,
+		item: String,
+		attempt: u32,
+		request: Uuid,
+	},
+	/// What the Pilot Gate of a queue decided (ADR 0253 Section 4). The host
+	/// decides before it journals; replay only applies the events.
+	PilotGateRecorded {
+		queue: String,
+		gate: crate::settlement::QueueId,
+		events: Vec<crate::settlement::PilotGateEvent>,
+	},
+	/// The unstarted items an unresolved Deliverable Taint on an input holds from
+	/// here on, replacing the earlier set (ADR 0253 Section 3).
+	TaintHoldsRecorded {
+		queue: String,
+		items: BTreeSet<String>,
+	},
+	/// The Conductor or a person resumed a Breaker Hold (#1849).
+	BreakerResumed {
+		queue: String,
+		by: LiftBy,
+	},
+	/// A person closed one Work Queue, typically one in a Breaker Hold. Its
+	/// held failures become final and its pending items are cancelled (#1849).
+	QueueClosed {
+		queue: String,
+		reason: String,
+	},
+	/// A stop with the current decision for each protected or unavailable
+	/// Run. Replay uses these facts, never a later view of Run control.
+	GuardedStop {
+		scope: Stop,
+		reason: String,
+		deferred: DeferredStops,
 	},
 	Stopped {
 		scope: Stop,
@@ -389,6 +475,8 @@ pub enum Change {
 		task: Uuid,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		run: Option<Uuid>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 	},
 	/// Bind a new Run to an already-bound Item or Participant Task inside an attempt.
 	ItemRunBound {
@@ -495,6 +583,15 @@ pub struct AttemptParticipant {
 	pub status: execution::ItemParticipantStatus,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wait_reason: Option<String>,
+	/// The profile holds this participant waits for. It continues once the last
+	/// one is resolved. Resolving a hold reaches every participant that names it,
+	/// in every item.
+	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+	pub held_by_hold_ids: BTreeSet<Uuid>,
+	/// The request about an external Operation with an unknown outcome. The Run
+	/// stays alive and waits for the answer.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reconciling: Option<Uuid>,
 	#[serde(default)]
 	pub ended: bool,
 	/// True when this participant's Run completed with an open Ask (#1557).
@@ -542,6 +639,22 @@ impl AttemptRecord {
 
 	pub fn has_waiting_for_reply(&self) -> bool {
 		self.participants.values().any(|p| p.waiting_for_reply)
+	}
+
+	/// Whether a Participant that waits for neither a hold nor a reconciliation
+	/// may still work. A live Run counts even while it waits for something else,
+	/// because it continues without asking the queue again.
+	fn has_working_participant(&self) -> bool {
+		self.participants.values().any(|seat| {
+			!seat.ended
+				&& seat.held_by_hold_ids.is_empty()
+				&& seat.reconciling.is_none()
+				&& (seat.status == execution::ItemParticipantStatus::Working
+					|| seat
+						.run
+						.and_then(|run| self.runs.get(&run))
+						.is_some_and(RunRecord::is_live))
+		})
 	}
 }
 
@@ -749,8 +862,34 @@ pub struct Queue {
 	pub settled_trees: Vec<(Uuid, DateTime<Utc>)>,
 }
 
+/// These Runs have not been cancelled. A contended Run has no
+/// authority decision yet. A protected Run waits for a person.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredStops {
+	pub awaiting_human: BTreeMap<Uuid, Uuid>,
+	pub busy: BTreeMap<Uuid, Uuid>,
+}
+impl DeferredStops {
+	pub fn is_empty(&self) -> bool {
+		self.awaiting_human.is_empty() && self.busy.is_empty()
+	}
+	pub fn contains(&self, id: &Uuid) -> bool {
+		self.awaiting_human.contains_key(id) || self.busy.contains_key(id)
+	}
+	pub fn tasks(&self) -> impl Iterator<Item = Uuid> + '_ {
+		self.awaiting_human
+			.values()
+			.chain(self.busy.values())
+			.copied()
+	}
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
+	#[serde(default, skip_serializing_if = "DeferredStops::is_empty")]
+	pub deferred_stops: DeferredStops,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub parent_cancelled: bool,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	lifecycle_records: bool,
 	pub sequence: u64,
@@ -872,11 +1011,53 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 		send_hold: None,
 		additional_send_holds: vec![],
 	};
+	// Admission only. Historical events without a key stay unkeyed in append.
+	if let Change::Routed(Route::Asked { request_id, .. }) = &mut event.change {
+		request_id
+			.get_or_insert_with(|| super::team::ask_request_id(event.trace_id, &event.dedup_key));
+	}
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
+	} else if let Change::TopologyApplied(applied) = &event.change
+		&& let Err(refusal) = routing::admit(&applied.document)
+	{
+		Err(refusal)
 	} else {
 		let mut next = state.clone();
 		next.apply_transition(&event)
+			.and_then(|outcome| {
+				// Replay accepts historical implicit returns (`Work::answer_held`).
+				// A new participant return may omit its ID only for one logical target
+				// while a keyed Ask is ready. Without one (phase 1 of the ADR 0239
+				// upgrade, or plain Asks admitted before it) no ID exists to select a
+				// target, so an omission keeps the historical rule and answers every
+				// plain Ask and Handoff held; a supplied ID is still checked.
+				// Task-bound Node completions (`node_task: Some(_)`) identify their
+				// delivered batch by Task via `Work::answer_node`, so they stay exempt.
+				if let Change::Routed(Route::Answered {
+					from,
+					request_id,
+					node_task: None,
+					..
+				}) = &event.change
+				{
+					let ready: Vec<_> = state.work.ready_origins(from, None).collect();
+					let keyed = ready.iter().any(|origin| {
+						matches!(
+							origin,
+							super::team::PieceOrigin::Ask {
+								request_id: Some(_),
+								..
+							}
+						)
+					});
+					if request_id.is_some() || keyed {
+						super::team::resolve_reply(request_id.as_deref(), ready)
+							.map_err(routing::route_refusal)?;
+					}
+				}
+				Ok(outcome)
+			})
 			.map(|(mut notices, holds, effects)| {
 				notices.extend(holds.iter().map(SendHold::notice));
 				let mut holds = holds.into_iter();
@@ -933,7 +1114,49 @@ fn check_pinned_binding(
 	Ok(())
 }
 
+/// A Queue Item that ended while it waited, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnstartedEnd {
+	pub queue: String,
+	pub item: String,
+	pub reason: Option<String>,
+}
+
 impl State {
+	/// The Queue Items that wait here and have ended in `next` although no
+	/// attempt was under way. An open attempt answers for such an end through its
+	/// Item Task; nothing else answers for these. A waiting item can only be
+	/// cancelled: [`Change::Settled`] refuses one that does not run.
+	pub fn ended_unstarted(&self, next: &State) -> Vec<UnstartedEnd> {
+		let mut ended = Vec::new();
+		for (name, queue) in &self.queues {
+			let Some(after) = next.queues.get(name) else {
+				continue;
+			};
+			for (id, item) in &queue.state.items {
+				if item.status != QueueItemStatus::Pending {
+					continue;
+				}
+				let Some(now) = after.state.items.get(id) else {
+					continue;
+				};
+				let attempts = queue.attempts.get(id).filter(|all| !all.is_empty());
+				let under_way = match attempts {
+					Some(all) => all.values().any(|attempt| !attempt.item_task_ended),
+					None => item.child_task_id.is_some(),
+				};
+				if now.status == QueueItemStatus::Cancelled && !under_way {
+					ended.push(UnstartedEnd {
+						queue: name.clone(),
+						item: id.clone(),
+						reason: now.error.clone(),
+					});
+				}
+			}
+		}
+		ended
+	}
+
 	pub fn apply(&mut self, event: &Event) -> Result<(), Refusal> {
 		*self = self.clone().appended(event)?;
 		Ok(())
@@ -996,6 +1219,7 @@ impl State {
 			&& !self.has_unfinished_items()
 			&& !self.has_live_item_runs()
 			&& self.ends_unconfirmed.is_empty()
+			&& self.deferred_stops.is_empty()
 			&& !self.has_waiting_for_reply()
 	}
 
@@ -1023,6 +1247,46 @@ impl State {
 		self.ends_unconfirmed
 			.iter()
 			.any(|e| e.kind == EndKind::Run && e.id == run)
+	}
+
+	/// Whether `run` still works for the External Agent seat it was admitted to.
+	///
+	/// A Run that started before a Topology change keeps its seat while the seat
+	/// drains, and an item's Run keeps the seat its attempt pinned. A stopped team,
+	/// a replaced Run and a seat that now names another entry do not.
+	pub fn seats_external_agent(
+		&self,
+		run: Uuid,
+		seat: &str,
+		entry: &crate::registry::EntityRef,
+	) -> bool {
+		if self.stopped.is_some() {
+			return false;
+		}
+		let pinned = |snapshot: Option<&crate::external_agent::ExternalAgentSnapshot>| {
+			snapshot.is_some_and(|snapshot| snapshot.entry == *entry)
+		};
+		let member = self.members.get(seat).is_some_and(|member| {
+			member.run == Some(run)
+				&& !member.stopped
+				&& self
+					.topology
+					.as_ref()
+					.and_then(|applied| applied.bindings.get(seat))
+					.is_some_and(|binding| pinned(binding.external_agent.as_ref()))
+		});
+		member
+			|| self.draining.get(seat).is_some_and(|(member, binding)| {
+				member.run == Some(run)
+					&& !member.stopped
+					&& pinned(binding.external_agent.as_ref())
+			}) || self.queues.values().any(|queue| {
+			queue.executions.values().any(|item| {
+				item.participants.get(seat).is_some_and(|participant| {
+					participant.run == Some(run) && pinned(participant.external_agent.as_ref())
+				})
+			})
+		})
 	}
 
 	pub fn has_live_item_runs(&self) -> bool {
@@ -1053,13 +1317,57 @@ impl State {
 	}
 
 	pub fn is_stop_settled(&self) -> bool {
-		self.stopped.is_some() && !self.has_live_runs() && self.ends_unconfirmed.is_empty()
+		self.stopped.is_some()
+			&& !self.has_live_runs()
+			&& self.ends_unconfirmed.is_empty()
+			&& self.deferred_stops.is_empty()
 	}
 
 	pub fn current_attempt(&self, queue: &str, item: &str) -> Option<&AttemptRecord> {
 		let q = self.queues.get(queue)?;
 		let rec = q.state.items.get(item)?;
 		q.attempts.get(item)?.get(&rec.attempts)
+	}
+
+	/// The queue and item an Item Task was dispatched for, whether or not the
+	/// item has moved on to another Task since.
+	pub fn item_of_task(&self, task: Uuid) -> Option<(&str, &str)> {
+		self.queues.iter().find_map(|(name, queue)| {
+			let attempted = queue
+				.attempts
+				.iter()
+				.find(|(_, attempts)| attempts.values().any(|a| a.item_task == task))
+				.map(|(item, _)| item);
+			let current = || {
+				queue
+					.state
+					.items
+					.iter()
+					.find(|(_, row)| row.child_task_id == Some(task) || row.retry_of == Some(task))
+					.map(|(item, _)| item)
+			};
+			attempted
+				.or_else(current)
+				.map(|item| (name.as_str(), item.as_str()))
+		})
+	}
+
+	/// Every Item Task dispatched so far, with the queue and item it works for.
+	pub fn item_tasks(&self) -> BTreeMap<Uuid, (&str, &str)> {
+		let mut tasks = BTreeMap::new();
+		for (name, queue) in &self.queues {
+			for (item, row) in &queue.state.items {
+				for task in row.child_task_id.into_iter().chain(row.retry_of) {
+					tasks.insert(task, (name.as_str(), item.as_str()));
+				}
+			}
+			for (item, attempts) in &queue.attempts {
+				for attempt in attempts.values() {
+					tasks.insert(attempt.item_task, (name.as_str(), item.as_str()));
+				}
+			}
+		}
+		tasks
 	}
 
 	pub(super) fn record_unconfirmed_end(&mut self, entry: UnconfirmedEnd) {
@@ -1212,6 +1520,15 @@ impl State {
 				dedup_effects(&mut effects);
 				return Ok((vec![], effects));
 			}
+			QueueClosed { queue, reason } => {
+				if !self.queues.contains_key(queue) {
+					return Err(Refusal::UnknownQueue);
+				}
+				let mut effects = Vec::new();
+				self.close_queue_with_effects(queue, reason, now, &mut effects);
+				dedup_effects(&mut effects);
+				return Ok((vec![], effects));
+			}
 			NodeStopRequested { task } | NodeStopConfirmed { task } => {
 				let seat = self.node_tasks.get(task).ok_or(Refusal::UnknownItem)?;
 				if matches!(change, NodeStopRequested { .. }) {
@@ -1229,8 +1546,21 @@ impl State {
 					self.node_tasks.remove(task);
 				}
 			}
+			GuardedStop {
+				scope,
+				reason,
+				deferred,
+			} => {
+				if !matches!(scope, Stop::Subnode | Stop::Orphaned(_) | Stop::Parent) {
+					return Err(Refusal::StaleHolder);
+				}
+				self.deferred_stops = deferred.clone();
+				self.parent_cancelled |= matches!(scope, Stop::Parent);
+				return self.stop(scope, reason, now);
+			}
 			RunEnded { run, task, phase } => {
 				self.apply_run_ended(*run, *task, *phase)?;
+				self.queues.values_mut().for_each(Queue::sync_slots);
 			}
 			ItemTaskEnded {
 				queue,
@@ -1444,7 +1774,11 @@ impl State {
 			}
 			Routed(route) => return self.route(route, now).map(|notices| (notices, vec![])),
 			Stopped { scope, reason } => return self.stop(scope, reason, now),
-			_ => return self.queue_change(change, now),
+			_ => {
+				let outcome = self.queue_change(change, now)?;
+				self.queues.values_mut().for_each(Queue::sync_slots);
+				return Ok(outcome);
+			}
 		}
 		Ok((vec![], vec![]))
 	}
@@ -1466,14 +1800,20 @@ impl State {
 					_ => None,
 				};
 				self.stopped = Some(reason.into());
-				self.work = Work::default();
-				self.pending_nodes.clear();
+				if self.deferred_stops.is_empty() {
+					self.work = Work::default();
+					self.pending_nodes.clear();
+				}
+				let held: BTreeSet<_> = self.deferred_stops.tasks().collect();
 				let mut live_runs_to_cancel = Vec::new();
 				for m in self
 					.members
 					.values_mut()
 					.chain(self.draining.values_mut().map(|(m, _)| m))
 				{
+					if held.contains(&m.task) {
+						continue;
+					}
 					let is_orphan = orphan == Some(m.task);
 					if !m.stopped && !is_orphan {
 						effects.push(Effect::CancelParticipantTask { task: m.task });
@@ -1488,9 +1828,12 @@ impl State {
 					m.pending.clear();
 				}
 				for (run, r) in &self.member_runs {
-					if r.is_live() && orphan != Some(r.task) {
+					if r.is_live() && orphan != Some(r.task) && !self.deferred_stops.contains(run) {
 						live_runs_to_cancel.push((*run, r.task));
 					}
+				}
+				for run in self.deferred_stops.busy.keys() {
+					effects.push(Effect::CancelRun { run: *run });
 				}
 				for (run, task) in live_runs_to_cancel {
 					self.record_unconfirmed_end(UnconfirmedEnd {
@@ -1637,7 +1980,11 @@ impl State {
 			self.cancel_item_with_effects(queue_name, &item_id, reason, now, true, effects);
 		}
 		if let Some(q) = self.queues.get_mut(queue_name) {
-			q.state.close(reason);
+			// cancel_item_with_effects has settled every eligible item. Closing
+			// intake must not release a protected attempt's concurrency slot.
+			q.state.stopped = true;
+			q.state.circuit_breaker.hold = None;
+			q.state.circuit_breaker.unsettled.clear();
 		}
 	}
 
@@ -1650,6 +1997,17 @@ impl State {
 		emit_item_cancel: bool,
 		effects: &mut Vec<Effect>,
 	) {
+		if self
+			.queues
+			.get(queue_name)
+			.and_then(|q| q.attempts.get(item_id))
+			.is_some_and(|attempts| {
+				attempts
+					.values()
+					.any(|a| a.runs.keys().any(|run| self.deferred_stops.contains(run)))
+			}) {
+			return;
+		}
 		let mut live_runs = Vec::new();
 		if let Some(q) = self.queues.get_mut(queue_name) {
 			if let Some(item) = q.state.items.get_mut(item_id)
@@ -1659,6 +2017,7 @@ impl State {
 				item.error = Some(reason.into());
 				item.awaiting_correction = false;
 				item.judgment_hold = false;
+				item.clear_waits();
 			}
 			if let Some(attempts) = q.attempts.get_mut(item_id) {
 				for attempt_rec in attempts.values_mut() {
@@ -1677,6 +2036,8 @@ impl State {
 							part.status = execution::ItemParticipantStatus::Cancelled;
 							part.wait_reason = None;
 						}
+						part.held_by_hold_ids.clear();
+						part.reconciling = None;
 						part.ended = true;
 						part.waiting_for_reply = false;
 					}
@@ -1701,6 +2062,7 @@ impl State {
 					}
 				}
 			}
+			q.state.drop_idle_holds();
 		}
 		for (run, task) in live_runs {
 			self.record_unconfirmed_end(UnconfirmedEnd {
@@ -1807,11 +2169,17 @@ impl State {
 			.get(&item_id)
 			.map(|exec| exec.open_requests.clone())
 			.unwrap_or_default();
+		let mut abandoned = None;
 		for (seat, part) in &mut attempt_rec.participants {
 			if part.task == task && part.run == Some(run) {
+				// Nobody else can answer for a Run that is gone.
+				abandoned = part.reconciling.take().or(abandoned);
 				// Failure delivery can classify the seat before acknowledging its Run.
-				// The Run has ended, but the replacement is still due.
-				if part.status == execution::ItemParticipantStatus::RetryPending {
+				// The Run has ended, but the replacement is still due. A seat that
+				// waits for a profile hold gets its replacement once released.
+				if part.status == execution::ItemParticipantStatus::RetryPending
+					|| !part.held_by_hold_ids.is_empty()
+				{
 					continue;
 				}
 				let has_open_ask = open_requests
@@ -1848,6 +2216,9 @@ impl State {
 					exec_part.wait_reason.clone_from(&part.wait_reason);
 				}
 			}
+		}
+		if let Some(request) = abandoned {
+			q.end_reconciliation(&item_id, request);
 		}
 		self.confirm_end(EndKind::Run, run);
 		Ok(())
@@ -1995,5 +2366,93 @@ mod migration_tests {
 			submit(&after, migration, None),
 			Decision::Refused { .. }
 		));
+	}
+
+	/// A Run may act for an External Agent seat only while the seat is its own.
+	#[test]
+	fn an_external_agent_seat_belongs_to_its_current_run_and_entry() {
+		use crate::external_agent::{
+			ExternalAgentAuthMode, ExternalAgentAuthorizationBasis, ExternalAgentSnapshot, Harness,
+		};
+		let entry = crate::registry::EntityRef {
+			id: "claude-ext".into(),
+			version: "1.0.0".into(),
+		};
+		let other = crate::registry::EntityRef {
+			id: "codex-ext".into(),
+			version: "1.0.0".into(),
+		};
+		let document: Topology = serde_json::from_value(serde_json::json!({
+			"participants":[{"id":"writer","external_agent":"claude-ext@1.0.0","why":"Draft the report."}],
+			"entry_points":["writer"],"exit_points":["writer"],"threads":[],
+			"why_entry_exit":"The writer drafts and returns the report."
+		}))
+		.unwrap();
+		let binding = ParticipantBinding {
+			agent: entry.clone(),
+			model: None,
+			allowance: Default::default(),
+			role_prompt: None,
+			external_agent: Some(ExternalAgentSnapshot {
+				entry: entry.clone(),
+				harness: Harness::ClaudeCode,
+				model: None,
+				guidance: None,
+				auth_mode: ExternalAgentAuthMode::SubscriptionOAuth,
+				authorization: ExternalAgentAuthorizationBasis::DirectSeat {
+					seat_id: "writer".into(),
+					topology_revision: 1,
+				},
+			}),
+		};
+		let (task, run) = (Uuid::from_u128(1), Uuid::from_u128(2));
+		let (next_task, next_run) = (Uuid::from_u128(3), Uuid::from_u128(4));
+		let mut events = Vec::new();
+		for change in [
+			Change::TopologyApplied(Box::new(AppliedTopology {
+				document,
+				conductor: Uuid::from_u128(5),
+				links: Default::default(),
+				limits: Default::default(),
+				bindings: BTreeMap::from([("writer".to_owned(), binding)]),
+			})),
+			Change::ParticipantJoined {
+				participant: "writer".into(),
+				task,
+			},
+		] {
+			push(&mut events, change);
+		}
+		// The Run exists before the team is told of it, and gets nothing until then.
+		let joined = fold(&events).unwrap();
+		assert!(!joined.seats_external_agent(run, "writer", &entry));
+		push(
+			&mut events,
+			Change::RunBound {
+				participant: "writer".into(),
+				run,
+			},
+		);
+		let bound = fold(&events).unwrap();
+		assert!(bound.seats_external_agent(run, "writer", &entry));
+		assert!(!bound.seats_external_agent(run, "writer", &other));
+		assert!(!bound.seats_external_agent(run, "reviewer", &entry));
+		assert!(!bound.seats_external_agent(next_run, "writer", &entry));
+
+		push(
+			&mut events,
+			Change::MemberRestarted {
+				participant: "writer".into(),
+				previous: task,
+				task: next_task,
+				run: next_run,
+			},
+		);
+		let mut restarted = fold(&events).unwrap();
+		assert!(restarted.seats_external_agent(next_run, "writer", &entry));
+		assert!(!restarted.seats_external_agent(run, "writer", &entry));
+
+		restarted.stopped = Some("The requester stopped the team.".into());
+		assert!(!restarted.seats_external_agent(next_run, "writer", &entry));
 	}
 }

@@ -1,6 +1,28 @@
 use super::*;
 use crate::topology::{Participant, team};
 
+/// Check a document that a new command applies. Replay skips this: it accepts
+/// what was valid when the document was recorded (ADR 0252).
+pub(super) fn admit(doc: &crate::topology::Topology) -> Result<(), Refusal> {
+	check(doc, crate::topology::ValidationMode::Admission)
+}
+
+fn check(
+	doc: &crate::topology::Topology,
+	mode: crate::topology::ValidationMode,
+) -> Result<(), Refusal> {
+	// The Tenant ceiling is checked at admission and pinned on each pass.
+	// A valid historical Topology may exceed today's default.
+	let support = crate::topology::Support {
+		max_rounds: crate::topology::MAX_ROUNDS_LIMIT,
+		..crate::topology::ALL_PARTICIPANTS
+	};
+	match crate::topology::validate_with_mode(doc, &support, mode).first() {
+		Some(v) => Err(Refusal::Invalid(v.message.clone())),
+		None => Ok(()),
+	}
+}
+
 impl State {
 	/// A replacement may reuse a Participant name. Only its current Task
 	/// (or a running item Task at this queue entry) may write under that name.
@@ -80,15 +102,7 @@ impl State {
 		now: DateTime<Utc>,
 	) -> Result<(), Refusal> {
 		let doc = &applied.document;
-		// The Tenant ceiling is checked at admission and pinned on each pass.
-		// A valid historical Topology may exceed today's default.
-		let support = crate::topology::Support {
-			max_rounds: crate::topology::MAX_ROUNDS_LIMIT,
-			..crate::topology::ALL_PARTICIPANTS
-		};
-		if let Some(v) = crate::topology::validate(doc, &support).first() {
-			return Err(Refusal::Invalid(v.message.clone()));
-		}
+		check(doc, crate::topology::ValidationMode::Replay)?;
 		for p in &doc.participants {
 			let reference = match p {
 				Participant::Agent { agent, .. } => Some(agent.as_str()),
@@ -210,6 +224,15 @@ impl State {
 		if from.is_some_and(|id| !active(id)) {
 			return Err(Refusal::Unlinked);
 		}
+		// `authorize_sender` checked that the member's Task sent this.
+		let author = from
+			.and_then(|id| self.members.get(id))
+			.and_then(|member| member.run);
+		if let Route::Asked { from, .. } | Route::Passed { from, .. } | Route::Answered { from, .. } =
+			route && !self.work.held_by(from)
+		{
+			return Err(Refusal::StaleHolder);
+		}
 		let notices = match route {
 			Route::Progress { result, .. } => {
 				if result.trim().is_empty() {
@@ -241,6 +264,7 @@ impl State {
 					.map(|id| Notice {
 						recipient: Some(id.clone()),
 						messages: vec![text.clone()],
+						pieces: Vec::new(),
 					})
 					.collect())
 			}
@@ -253,6 +277,7 @@ impl State {
 				messages: vec![format!(
 					"Task Plan proposal {proposal} from {from}.\n\n{reason}"
 				)],
+				pieces: Vec::new(),
 			}]),
 			Route::TopologyRequested {
 				from,
@@ -261,6 +286,7 @@ impl State {
 			} => Ok(vec![Notice {
 				recipient: None,
 				messages: vec![format!("Topology Request {message} from {from}: {reason}")],
+				pieces: Vec::new(),
 			}]),
 			Route::NoteRead { participant, .. } => {
 				if self.work.unfinished(participant) {
@@ -283,15 +309,23 @@ impl State {
 				self.work.handoff(&local, text)
 			}
 			Route::Asked {
+				request_id,
 				from,
 				thread,
 				to,
 				text,
 			} => {
-				if !active(to) {
+				if !active(to) || !team::Work::declared_ask(doc, from, thread, to) {
 					return Err(Refusal::Unlinked);
 				}
-				self.work.ask(doc, from, thread, to, text)
+				let asked = match request_id {
+					Some(id) => self.work.ask_request(doc, from, thread, to, text, id),
+					None => self.work.ask(doc, from, thread, to, text),
+				};
+				if let (Ok(_), Some(run)) = (&asked, author) {
+					self.work.record_author(1, run);
+				}
+				asked
 			}
 			Route::Passed {
 				from,
@@ -302,7 +336,10 @@ impl State {
 				let pass = self
 					.work
 					.pass(doc, from, text, *choice, *max_rounds)
-					.map_err(route_refusal)?;
+					.map_err(invalid)?;
+				if let Some(run) = author {
+					self.work.record_author(pass.added, run);
+				}
 				if !pass.destinations.values().flatten().all(|id| active(id)) {
 					return Err(Refusal::Stopped);
 				}
@@ -401,6 +438,7 @@ impl State {
 					.map(|id| Notice {
 						recipient: Some(id),
 						messages: vec![text.clone()],
+						pieces: Vec::new(),
 					})
 					.collect())
 			}
@@ -417,7 +455,7 @@ impl State {
 				Ok(vec![])
 			}
 		}
-		.map_err(route_refusal)?;
+		.map_err(invalid)?;
 		if notices
 			.iter()
 			.filter_map(|n| n.recipient.as_ref())
@@ -431,11 +469,34 @@ impl State {
 fn invalid(reason: &str) -> Refusal {
 	Refusal::Invalid(reason.into())
 }
-fn route_refusal(reason: &str) -> Refusal {
+pub(super) fn route_refusal(reason: team::ReplyRefusal) -> Refusal {
 	match reason {
-		team::UNLINKED_ASK => Refusal::Unlinked,
-		"No delivered work is ready for this Participant."
-		| "No matching handoff is ready for this return." => Refusal::StaleHolder,
-		_ => invalid(reason),
+		team::ReplyRefusal::Stale => Refusal::StaleHolder,
+		team::ReplyRefusal::Unknown
+		| team::ReplyRefusal::Unkeyed
+		| team::ReplyRefusal::Ambiguous => invalid(reason.message()),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	#[test]
+	fn reply_refusals_preserve_their_class() {
+		use team::{PieceOrigin::*, ReplyRefusal::*, resolve_reply};
+		let ask = Ask {
+			asker: "a",
+			thread: Some("t"),
+			request_id: Some("k"),
+		};
+		assert_eq!(resolve_reply(None, []), Err(Stale));
+		assert_eq!(resolve_reply(Some("stale"), [ask, Handoff]), Err(Unknown));
+		assert_eq!(resolve_reply(None, [ask, Handoff]), Err(Ambiguous));
+		assert_eq!(resolve_reply(Some("k"), [ask, ask, Handoff]), Ok(()));
+		assert_eq!(route_refusal(Stale), Refusal::StaleHolder);
+		for reason in [Unknown, Unkeyed, Ambiguous] {
+			let expected = invalid(reason.message());
+			assert_eq!(route_refusal(reason), expected);
+		}
 	}
 }

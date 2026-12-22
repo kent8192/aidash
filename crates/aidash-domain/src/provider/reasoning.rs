@@ -47,6 +47,37 @@ impl ChatTextField {
 /// Chat transport removes it.
 pub const RESPONSES_ITEMS_KEY: &str = "_reasoning_items";
 
+/// Whether a replayed Responses `reasoning` item holds only what OpenRouter's
+/// schema defines for one: text, opaque provider state and identifiers. The
+/// Credential Broker applies this to client input it cannot otherwise
+/// attribute, so nothing else can travel inside such an item.
+pub fn responses_item_is_closed(item: &Value) -> bool {
+	let texts = |value: &Value, kind: &str| {
+		value.is_null()
+			|| value.as_array().is_some_and(|parts| {
+				parts.iter().all(|part| {
+					part.as_object().is_some_and(|part| {
+						part.len() == 2
+							&& part.get("type").and_then(Value::as_str) == Some(kind)
+							&& part.get("text").is_some_and(Value::is_string)
+					})
+				})
+			})
+	};
+	item.as_object().is_some_and(|fields| {
+		fields.iter().all(|(key, value)| match key.as_str() {
+			"type" => value == "reasoning",
+			"id" => value.is_string(),
+			"status" | "encrypted_content" | "signature" | "format" => {
+				value.is_null() || value.is_string()
+			}
+			"summary" => texts(value, "summary_text"),
+			"content" => texts(value, "reasoning_text"),
+			_ => false,
+		})
+	})
+}
+
 impl Reasoning {
 	/// The reasoning of a Chat Completions message: its `reasoning_details`,
 	/// or else its plain reasoning text. `None` when it has neither.
@@ -126,6 +157,54 @@ impl Reasoning {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The shapes OpenRouter returned for GPT, Claude and Gemini (#2139).
+	#[test]
+	fn every_observed_reasoning_item_is_closed() {
+		for item in [
+			json!({"type":"reasoning","id":"rs-1","status":"completed","summary":[],"encrypted_content":"opaque"}),
+			json!({"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"short"}],"encrypted_content":null}),
+			json!({"type":"reasoning","id":"rs-1","status":"completed","signature":"opaque","content":[{"type":"reasoning_text","text":"think"}],"format":"anthropic-claude-v1"}),
+			json!({"type":"reasoning","id":"rs-1","status":"completed","content":null,"encrypted_content":"opaque"}),
+		] {
+			assert!(responses_item_is_closed(&item), "{item}");
+		}
+	}
+
+	#[test]
+	fn a_reasoning_item_carries_nothing_else() {
+		let valid = json!({"type":"reasoning","id":"rs-1"});
+		assert!(responses_item_is_closed(&valid));
+		for (key, value) in [
+			("type", json!("message")),
+			("id", json!(1)),
+			("tools", json!([])),
+			("prompt_cache_breakpoint", json!({"mode":"explicit"})),
+			(
+				"encrypted_content",
+				json!({"url":"https://example.invalid"}),
+			),
+			("summary", json!("text")),
+			("summary", json!([{"type":"reasoning_text","text":"x"}])),
+			(
+				"content",
+				json!([{"type":"input_image","image_url":"https://example.invalid/x.png"}]),
+			),
+			(
+				"content",
+				json!([{"type":"reasoning_text","text":"x","cache_control":{"type":"ephemeral"}}]),
+			),
+			(
+				"content",
+				json!([{"type":"reasoning_text","text":{"url":"x"}}]),
+			),
+		] {
+			let mut item = valid.clone();
+			item[key] = value;
+			assert!(!responses_item_is_closed(&item), "{item}");
+		}
+		assert!(!responses_item_is_closed(&json!("reasoning")));
+	}
 
 	#[test]
 	fn chat_details_win_over_plain_text_and_keep_every_entry() {

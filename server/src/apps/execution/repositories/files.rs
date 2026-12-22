@@ -13,12 +13,13 @@ use crate::{
 };
 use aidash_application::{
 	Error, Result,
-	capabilities::files::scratch_access_denied,
-	ports::capabilities::files::{Action, FileScopePort, Limits, VerifiedFile},
+	capabilities::{extraction::OriginalSource as _, files::scratch_access_denied},
+	ports::capabilities::files::{Action, FileScopePort, Limits, SeatFile, VerifiedFile},
 };
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{operations::MountedFile, sessions::Area},
+	external_agent::Material,
 	policy::Resource,
 };
 use async_trait::async_trait;
@@ -36,7 +37,34 @@ pub(crate) struct Scope<'a> {
 	pub(crate) drawn: Option<Box<extraction::DrawnPage>>,
 	pub(crate) draw: Option<Box<extraction::DrawPage>>,
 }
+fn file_size(size: i64) -> Result<u64> {
+	u64::try_from(size).map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))
+}
 impl Scope<'_> {
+	/// An attachment of a message the Run received, after the Read Recheck of that
+	/// message (ADR 0221).
+	async fn seat_attachment(
+		&mut self,
+		run: &RunMetadata,
+		message: Uuid,
+		attachment: Uuid,
+	) -> Result<aidash_domain::threads::channels::AttachmentState> {
+		let thread = crate::authorization::execution::conductor::teams::recheck_input_message(
+			self.access,
+			run.id,
+			run.thread_id,
+			message,
+		)
+		.await?;
+		crate::apps::workspaces::models::channel_attachments::ChannelAttachment::state_in(
+			&mut **self.access.tx,
+			thread,
+			attachment,
+		)
+		.await?
+		.filter(|row| row.message_id == Some(message))
+		.ok_or(Error::Forbidden)
+	}
 	async fn page(
 		&mut self,
 		source: extraction::BlobSource,
@@ -259,6 +287,86 @@ impl FileScopePort for Scope<'_> {
 		let store = self.store.ok_or_else(missing)?;
 		let tenant = self.access.identity.tenant.clone();
 		super::operations::pods::run_storage_write_hold(store, &tenant, run).await
+	}
+	async fn seat_file(&mut self, run: &RunMetadata, source: &Material) -> Result<SeatFile> {
+		match source {
+			Material::Attachment {
+				attachment_id,
+				message_id,
+				..
+			} => {
+				let row = self
+					.seat_attachment(run, *message_id, *attachment_id)
+					.await?;
+				Ok(SeatFile {
+					id: row.id,
+					path: row.filename,
+					digest: row.sha256,
+					size: file_size(row.size_bytes)?,
+				})
+			}
+			Material::Drive { node, path, .. } => {
+				let store = self.store.ok_or_else(missing)?;
+				let own = self.run.ok_or_else(missing)?;
+				let (_, entry) =
+					crate::apps::drives::tools::seat_file(store, self.access, own, node, path)
+						.await?;
+				Ok(SeatFile {
+					id: entry.id,
+					path: entry.file.path,
+					digest: entry.file.digest,
+					size: file_size(entry.file.size)?,
+				})
+			}
+			Material::File { .. } | Material::Scratch { .. } => Err(missing()),
+		}
+	}
+	async fn seat_file_part(
+		&mut self,
+		run: &RunMetadata,
+		source: &Material,
+		offset: u64,
+		limit: u64,
+	) -> Result<Vec<u8>> {
+		let store = self.store.ok_or_else(missing)?;
+		match source {
+			Material::Attachment {
+				attachment_id,
+				message_id,
+				..
+			} => {
+				let row = self
+					.seat_attachment(run, *message_id, *attachment_id)
+					.await?;
+				let size = file_size(row.size_bytes)?;
+				let tenant = self.access.identity.tenant.clone();
+				let mut source =
+					extraction::BlobSource::new(store, &tenant, &row.sha256, size).await?;
+				if row.object_id.is_none() {
+					source.legacy_content(row.content.ok_or(Error::Forbidden)?)?;
+				}
+				let mut bytes = source.read_part(offset).await?;
+				bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+				Ok(bytes)
+			}
+			Material::Drive { node, path, .. } => {
+				let own = self.run.ok_or_else(missing)?;
+				let (grant, entry) =
+					crate::apps::drives::tools::seat_file(store, self.access, own, node, path)
+						.await?;
+				let end = offset
+					.saturating_add(limit)
+					.min(file_size(entry.file.size)?);
+				let mut bytes = Vec::new();
+				crate::apps::drives::transfer::open(store, &grant, &entry, Some(offset..end))
+					.await?
+					.read_to_end(&mut bytes)
+					.await
+					.map_err(NativeError::from)?;
+				Ok(bytes)
+			}
+			Material::File { .. } | Material::Scratch { .. } => Err(missing()),
+		}
 	}
 	async fn authorize(&mut self, area: &Area, action: &str) -> Result<()> {
 		aidash_application::capabilities::sessions::authorize(
@@ -518,17 +626,18 @@ impl FileScopePort for Scope<'_> {
 				PageImageSelection {
 					page_image,
 					page: target.page,
-					source_path: row.filename.clone(),
+
 					visual: (target.visual != Default::default()).then(|| target.visual.clone()),
 					source_digest: row.sha256.clone(),
-					drive_entry: None,
-					reference_document: None,
-					thread_attachment: Some(ThreadAttachmentSelection {
-						attachment_id: id,
-						message_id,
-						expected_digest: row.sha256,
-						wav: false,
-					}),
+					origin: aidash_domain::media::PageImageOrigin::ThreadAttachment {
+						filename: row.filename.clone(),
+						attachment: ThreadAttachmentSelection {
+							attachment_id: id,
+							message_id,
+							expected_digest: row.sha256,
+							wav: false,
+						},
+					},
 				}
 			});
 		result["metadata"] = record["attachment"].clone();

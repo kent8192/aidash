@@ -83,6 +83,9 @@ pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 	registry.register_capability(Box::new(
 		crate::apps::identity::services::embedding_settings_command::Command,
 	));
+	registry.register_capability(Box::new(
+		crate::authorization::execution::conductor::work_queues::judge::command::Command,
+	));
 	registry
 }
 
@@ -526,6 +529,13 @@ impl RuntimeTasks {
 				)),
 			);
 		}
+		tasks.spawn_service(
+			"card writer sweep",
+			runtime_task(crate::apps::execution::repositories::settle::sweep(
+				federation.clone(),
+				receiver.clone(),
+			)),
+		);
 		if let Some(provider_credentials) = federation.store.provider_credentials.clone() {
 			let mut stopping = receiver.clone();
 			let connections = event_streams
@@ -794,6 +804,25 @@ impl RuntimeTasks {
 				},
 			)),
 		);
+		// A finished sign-in, a new key or an answered account hands the Cards that
+		// waited for it to the Card Writer at once. The pass above is the fallback.
+		let (wakes, mut stopping) = (recovery_runtime.clone(), receiver.clone());
+		tasks.spawn_service("external-agent-card-wakes", async move {
+			use crate::authorization::execution::conductor::work_queues;
+			while !*stopping.borrow() {
+				tokio::select! {
+					_ = stopping.changed() => break,
+					() = crate::apps::execution::repositories::external_agent_profiles::card_wake() => {}
+				}
+				if let Err(error) =
+					work_queues::drain_external_agent_profile_wakes(&wakes, chrono::Utc::now())
+						.await
+				{
+					tracing::warn!(%error, "External Agent Card wake failed");
+				}
+			}
+			Ok(())
+		});
 		let journal_reconcile = recovery_runtime.clone();
 		tasks.spawn_service(
 			"subnode-journal-reconcile",
@@ -912,6 +941,11 @@ impl RuntimeTasks {
 							{
 								tracing::warn!(%error,"Thread retention sweep failed");
 							}
+							if let Err(error) =
+								crate::apps::collections::maintenance::sweep(&retention).await
+							{
+								tracing::warn!(%error, "Collection retention sweep failed");
+							}
 							if let Err(error) = crate::apps::identity::services::node_purge::sweep(
 								&retention,
 								audit_retention_days,
@@ -989,14 +1023,24 @@ impl RuntimeTasks {
 		if worker_count > 0 {
 			let admission = &worker_runtime.store.step_admission;
 			let effective = worker_count.min(admission.steps());
+			let mem = admission.memory();
+			let spool = admission.spool();
 			tracing::info!(
 				worker_count,
 				effective,
 				work_pool = worker_runtime.store.pool.usage().max,
+				work_steps = admission.work_steps(),
 				step_connections = admission.weight(),
-				"worker slots: {effective} steps run at once (Step Admission: {} Work connections at {} per step)",
+				working_memory_ceiling_bytes = mem.ceiling_bytes(),
+				step_memory_bytes = admission.step_memory_bytes(),
+				spool_dir = ?spool.directory(),
+				spool_limit_bytes = spool.ceiling_bytes(),
+				"worker slots: {effective} steps run at once (Step Admission: {} Work connections at {} per step, {} working-memory bytes at {} per step, spool limit {} bytes)",
 				worker_runtime.store.pool.usage().max,
 				admission.weight(),
+				mem.ceiling_bytes(),
+				admission.step_memory_bytes(),
+				spool.ceiling_bytes(),
 			);
 		}
 		for _ in 0..worker_count {
@@ -1303,10 +1347,10 @@ pub(crate) fn validate_disabled_preinstalled_tools(
 		aidash_application::registry::system::pinned_declarations(&registry_validation(), node)?
 			.filter(aidash_application::registry::system::is_preinstalled)
 			.collect::<Vec<_>>();
-	for id in &ids {
-		if !entries.iter().any(|entry| {
-			entry.id == *id && aidash_application::registry::system::is_preinstalled(entry)
-		}) {
+	for id in &mut ids {
+		if let Some(group) = aidash_domain::tool::preinstalled::MemoryGroup::switch(id) {
+			*id = group.id().into();
+		} else if !entries.iter().any(|entry| entry.id == *id) {
 			return Err(Error::Invalid(format!("unknown Preinstalled tool {id}")));
 		}
 	}
@@ -1324,6 +1368,27 @@ pub(crate) fn preinstalled_tool_options(
 		aidash_application::registry::system::pinned_declarations(&registry_validation(), node)?
 			.filter(aidash_application::registry::system::is_preinstalled)
 	{
+		if let Some(group) = aidash_domain::tool::preinstalled::MemoryGroup::switch(&entry.id) {
+			use aidash_domain::tool::preinstalled::MemoryGroup;
+			let (name, description) = match group {
+				MemoryGroup::Lookup => (
+					"Memory Lookup",
+					"List, search and read Memory documents. Also controls initial indexes and semantic search.",
+				),
+				MemoryGroup::Edit => (
+					"Memory Edit",
+					"Amend Memory documents. Dreaming is controlled separately.",
+				),
+			};
+			options
+				.entry(group.id().into())
+				.or_insert_with(|| PreinstalledTool {
+					id: group.id().into(),
+					name: name.into(),
+					description: description.into(),
+				});
+			continue;
+		}
 		if entry.id == "provider.openrouter.experimental__search_models" {
 			continue;
 		}
@@ -1413,6 +1478,16 @@ impl aidash_application::ports::registry::CoreToolCatalog for NativeCoreToolCata
 			return crate::apps::execution::services::research::providers()
 				.available(&descriptor.provider)
 				.map_err(Into::into);
+		}
+		if matches!(
+			descriptor.preinstalled(),
+			Some(aidash_domain::tool::preinstalled::Preinstalled::Internal(_))
+		) && !crate::tool::builtins().contains_key(&descriptor.operation)
+		{
+			return Err(aidash_application::Error::Invalid(format!(
+				"PROVIDER_UNAVAILABLE: {}",
+				descriptor.operation
+			)));
 		}
 		if descriptor.tier != ToolTier::Sandboxed {
 			return Ok(());
@@ -2195,7 +2270,7 @@ pub(crate) fn worker_resume_repository<'a>(
 	remote: Option<&'a Federation>,
 	access: &'a Arc<tokio::sync::RwLock<crate::authorization::access::Access>>,
 	run: &'a crate::domain::Run,
-	agent: &'a crate::registry::AgentConfig,
+	target: &'a aidash_application::authorization::execution::guard::AuthorizedRunTarget,
 	scratch_space_id: uuid::Uuid,
 ) -> crate::apps::identity::repositories::execution::resume::Resume<'a> {
 	crate::apps::identity::repositories::execution::resume::Resume {
@@ -2204,7 +2279,7 @@ pub(crate) fn worker_resume_repository<'a>(
 		remote,
 		access,
 		run,
-		agent,
+		target,
 	}
 }
 
@@ -2407,6 +2482,8 @@ pub(crate) fn remote_command_scope<'a>(
 }
 
 pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {
+	// ADR 0219: the server never calls the runner while a transaction is open.
+	crate::database::held::check_released("runner_call");
 	let runner = store.capabilities.0.runner.as_ref().ok_or_else(|| {
 		crate::Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into())
 	})?;
@@ -2949,6 +3026,7 @@ pub(crate) fn activation_scheduling_scope(
 		tx,
 		capabilities: aidash_domain::run_state::PersistedCapability::supported(),
 		holds_recoveries,
+		candidate_savepoint: false,
 	}
 }
 
@@ -3351,7 +3429,18 @@ pub(crate) fn admitted_model_provider(
 	tenant: String,
 	maintenance: Option<aidash_application::provider_access::MaintenancePurpose>,
 ) -> Result<Arc<dyn aidash_application::ports::ModelProvider>> {
-	aidash_integrations::inference::salted_provider(
+	admitted_model_provider_with_media(store, config, run, tenant, maintenance, None)
+}
+
+pub(crate) fn admitted_model_provider_with_media(
+	store: &Store,
+	config: aidash_domain::model::ModelConfig,
+	run: Option<uuid::Uuid>,
+	tenant: String,
+	maintenance: Option<aidash_application::provider_access::MaintenancePurpose>,
+	media_opener: Option<Arc<dyn aidash_application::ports::execution::media::MediaOpener>>,
+) -> Result<Arc<dyn aidash_application::ports::ModelProvider>> {
+	aidash_integrations::inference::salted_provider_with_media(
 		store.provider_clients.clone(),
 		config,
 		Arc::new(
@@ -3369,6 +3458,7 @@ pub(crate) fn admitted_model_provider(
 			inference: None,
 		},
 		store.cache_salt.clone(),
+		media_opener,
 	)
 	.map_err(Into::into)
 }

@@ -153,20 +153,16 @@ fn prepare_route_inner(
 				prog.files.remove(&target);
 
 				let req_id = fresh_request_id(prog);
-				let delivered_text = format!("[request_id: {req_id}]\n{feedback}");
+
 				if !prog.work.unfinished(&asker) {
 					let _ = prog
 						.work
 						.handoff_to_with(doc, &asker, None, None, rounds.clone(), "");
 				}
-				match prog.work.correction_request(
-					doc,
-					&asker,
-					&thread,
-					&target,
-					&delivered_text,
-					&req_id,
-				) {
+				match prog
+					.work
+					.correction_request(doc, &asker, &thread, &target, feedback, &req_id)
+				{
 					Ok(notices) => {
 						let asker_task = participants.get(&asker).map(|p| p.task)?;
 						prog.correction_links.insert(req_id.clone(), prior);
@@ -178,6 +174,7 @@ fn prepare_route_inner(
 							thread: thread.clone(),
 							kind: request_kind(doc, &asker, &target),
 							child_task_id: None,
+							files: None,
 						});
 						super::super::push_progress_event(
 							prog,
@@ -326,6 +323,7 @@ fn queue_notices(exec: &mut super::super::ItemExecutionProgress, notices: Vec<No
 			exec.pending_notices.push(PendingItemNotice {
 				recipient: notice.recipient,
 				messages: notice.messages,
+				pieces: notice.pieces,
 			});
 			queued_any = true;
 		}
@@ -484,6 +482,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 	}
@@ -494,13 +493,12 @@ mod tests {
 			origin: source,
 			image: PageImageSelection {
 				visual: None,
-				source_path: "doc.pdf".into(),
+				origin: aidash_domain::media::PageImageOrigin::Reference {
+					path: "doc.pdf".into(),
+				},
 				source_digest: "sha256:source".into(),
 				page: 1,
 				page_image: "sha256:page1".into(),
-				drive_entry: None,
-				thread_attachment: None,
-				reference_document: None,
 			},
 			text: text.to_owned(),
 		}

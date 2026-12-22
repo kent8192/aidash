@@ -370,7 +370,7 @@ impl Pod {
 			assert!(
 				tokio::time::Instant::now() < deadline,
 				"Run did not settle: {:?} {:?}",
-				current.error,
+				current.causes,
 				current.state
 			);
 			if !worked {

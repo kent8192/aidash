@@ -23,7 +23,7 @@ pub async fn structured_output_available(
 	discovery.inference = Some(Inference {
 		model: model.to_owned(),
 		operations: vec![Operation::Discovery],
-		max_output_tokens: 1,
+		max_output_tokens: Some(1),
 		cache_breakpoints: false,
 		provider_tools: Vec::new(),
 		call: None,

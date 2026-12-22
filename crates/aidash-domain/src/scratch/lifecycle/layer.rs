@@ -190,6 +190,10 @@ pub struct Checkpoint {
 	pub requested: bool,
 	/// While `requested`, the answer deadline; otherwise the next attempt.
 	pub retry_at: Option<DateTime<Utc>>,
+	/// The Task generation the outstanding request was sent under. A reply
+	/// from another generation is stale.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub request_generation: Option<NonZeroU64>,
 }
 
 impl Checkpoint {
@@ -201,14 +205,16 @@ impl Checkpoint {
 			attempts: 0,
 			requested: false,
 			retry_at: None,
+			request_generation: None,
 		}
 	}
 
-	/// Mark a snapshot request as sent at `now`.
-	pub fn request(&mut self, now: DateTime<Utc>) {
+	/// Mark a snapshot request as sent at `now` under `task_generation`.
+	pub fn request(&mut self, now: DateTime<Utc>, task_generation: NonZeroU64) {
 		self.state = CheckpointState::Pending;
 		self.requested = true;
 		self.retry_at = Some(now + ANSWER_DEADLINE);
+		self.request_generation = Some(task_generation);
 	}
 
 	/// A request whose answer never came may be sent again.

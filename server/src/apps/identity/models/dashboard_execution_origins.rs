@@ -115,11 +115,30 @@ impl DashboardExecutionOrigin {
 		Run::worker_context(db).await?;
 		let update = Query::update()
 			.table(Alias::new("task_executions"))
-			.value(Alias::new("control"), "PAUSED")
-			.value(Alias::new("error"), "external identity disabled")
+			.value(Alias::new("control"), "PAUSED").value(Alias::new("control_source"),"system")
+			// A disabled identity does not come back by itself: a person decides (#1848).
+			.value_expr(
+				Alias::new("causes"),
+				reinhardt::query::SimpleExpr::CustomWithExpr(
+					"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
+					vec![
+						Expr::value(serde_json::to_value(
+							aidash_domain::run_state::CurrentWait {
+								kind: aidash_domain::run_state::WaitKind::Person,
+								detail: "external identity disabled".to_owned(),
+							},
+						)?)
+						.into(),
+					],
+				),
+			)
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(Expr::value(1_i64)),
+			)
+			.value_expr(
+				Alias::new("control_revision"),
+				Expr::col("control_revision").add(Expr::value(1_i64)),
 			)
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 			.and_where(
@@ -128,9 +147,30 @@ impl DashboardExecutionOrigin {
 					.add(Expr::col("id").in_subquery(legacy)),
 			)
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col("control").ne(Expr::value("CANCELLED")))
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&update).execute(db).await?;
+			.and_where(Expr::col("control").eq("ACTIVE"))
+            .returning([Alias::new("id")])
+            .to_string(PostgresQueryBuilder);
+		let mut wakes =
+			crate::apps::execution::repositories::interventions::PostCommitWakes::empty();
+		for id in crate::database::native::query_scalar::<Uuid>(&update)
+			.scalar_all(&mut *db)
+			.await?
+		{
+			wakes.extend(
+				crate::apps::execution::repositories::interventions::transition(
+					db,
+					id,
+					aidash_domain::intervention::Recovery::NeedsDecision(
+						aidash_domain::intervention::Kind::IdentityDisabled,
+					),
+					"external identity disabled",
+				)
+				.await?,
+			);
+		}
+		// Admin retirement commits inside a transaction executor without a Store
+		// handle; Card Writer's 5-second sweep delivers these durable requests.
+		wakes.defer_to_sweep();
 		Ok(())
 	}
 
@@ -368,20 +408,29 @@ impl DashboardExecutionOrigin {
 		db: &mut E,
 		identity: Uuid,
 	) -> Result<Vec<Uuid>> {
-		Ok(Self::objects()
+		let paused: Vec<Uuid> = Self::objects()
 			.filter(Self::field_identity_id().eq(identity))
 			.filter_in_subquery("run_id", |runs: QuerySet<Run>| {
 				runs.filter(Run::field_control().eq(RunControl::Paused))
-					.filter(Run::field_error().is_in([
-						Some("identity status unavailable".to_owned()),
-						Some("account_suspended".to_owned()),
-					]))
 					.values(&["id"])
 			})?
 			.all_with_db(db)
 			.await?
 			.into_iter()
 			.map(|row| row.run_id())
+			.collect();
+		let waiting = Run::paused_waiting(
+			db,
+			paused.clone(),
+			&[
+				aidash_domain::run_state::WaitKind::IdentityStatus,
+				aidash_domain::run_state::WaitKind::AccountSuspended,
+			],
+		)
+		.await?;
+		Ok(paused
+			.into_iter()
+			.filter(|run| waiting.contains(run))
 			.collect())
 	}
 
