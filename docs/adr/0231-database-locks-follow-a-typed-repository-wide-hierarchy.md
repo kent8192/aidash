@@ -53,6 +53,11 @@ Introduce `server/src/database/lock_order.rs` using a two-layer design that pres
    - **Same-row re-acquisition**: Re-locking an already-held `(resource, id)` at an equal or weaker mode is permitted; implicit lock-strength upgrades (e.g., `Share -> Update`) on an already-locked row are rejected to prevent upgrade deadlocks.
    - **Fail-closed on violation**: Any runtime rank violation panics in debug/test builds and **poisons the transaction as rollback-only** via `poison::Remembering` before returning `Error::LockOrderViolation` (plus a telemetry counter) in production, so callers cannot swallow the error and commit.
 
+3. **Erased executors ask the runtime tracker instead of carrying a proof** (amended 2026-12-23, #2016 review):
+   - Code that receives only `dyn TransactionExecutor` cannot name a `LockProof` in its signature: the proof borrows the `LockedTx` it came from. Requiring one there would change ORM and framework boundaries that this section keeps. A `CardHead` lock behind such a boundary is therefore proved at run time.
+   - The helper first asks the tracker behind the executor, before it sends any lock statement. An executor that no tracker watches is refused with `Error::LockOrderViolation`, so an unproven lock is never taken.
+   - The tracker knows which rows this physical transaction holds, in which mode and up to which savepoint, so the answer is as exact as a proof. It comes at run time, though: code that holds the concrete `native::Transaction` keeps using `LockProof`.
+
 ### 3. Guarded implicit-lock DML, UPSERTs, advisory locks and static checks
 
 Because real deadlocks arise from implicit row locks as well as `SELECT ... FOR ...` (`bump_bank` uses `UPDATE`, while `CardHead::lock()` and `RunInbox::lock()` use `INSERT ... ON CONFLICT DO UPDATE`):
