@@ -466,6 +466,9 @@ async fn mutate_from(
 		// later schedules maintenance.
 		let _ = super::bank_settings::try_lock_for_update_skip_locked(lease, id).await?;
 	}
+	if let Some(id) = existing_bank {
+		claim_affected_banks(lease, id, mutation, bounds).await?;
+	}
 	// Resolve settings (2650), lock `memory_banks` (2660, Update), and lock
 	// `memory_receipts` (2670, Share) BEFORE `units::authorize` locks
 	// `memory_participants` (2730), avoiding 2730 -> 2660, 2730 -> 2670, and
@@ -686,7 +689,8 @@ async fn mutate_from(
 		None => preload_projection(lease, Some(bank_id), mutation, &policy, builtin).await?,
 	};
 	// The changes keep their order; their rows are taken once, by ID. An added
-	// ID has no row yet, and the bank keeps every other writer from adding it.
+	// ID has no row to take: `save` claims it when it writes the row, and is
+	// refused rather than made to wait when the ID comes out of order.
 	let changed_ids: lock_order::SortedIds<Uuid> =
 		mutation.changes.iter().map(Change::id).collect();
 	if !changed_ids.is_empty() {
@@ -706,7 +710,7 @@ async fn mutate_from(
 			behavior,
 			changed_query,
 			None,
-			None,
+			Some("id"),
 		)
 		.await?;
 	}
@@ -1226,11 +1230,11 @@ pub(crate) async fn restore_body(lease: &mut Lease<'_>, bank_id: Uuid, unit: &Un
 	admission.expr(Expr::value(true));
 	let mut admission_columns = columns.clone();
 	admission_columns.push(Alias::new("request_scoped"));
-	lock_order::execute_insert_for(
+	lock_order::queries::execute_insert_late(
 		lease.tx().as_mut(),
 		LockResource::MemoryUnits,
-		vec![LockKey::Uuid(unit.id)],
-		false,
+		LockKey::Uuid(unit.id),
+		LockMode::Update,
 		|insert| {
 			insert
 				.columns(admission_columns)
@@ -1297,11 +1301,11 @@ async fn save_origin(
 	admission.expr(Expr::value(builtin));
 	let mut admission_columns = columns.clone();
 	admission_columns.push(Alias::new("request_scoped"));
-	lock_order::execute_insert_for(
+	lock_order::queries::execute_insert_late(
 		lease.tx().as_mut(),
 		LockResource::MemoryUnits,
-		vec![LockKey::Uuid(unit.id)],
-		false,
+		LockKey::Uuid(unit.id),
+		LockMode::Update,
 		|insert| {
 			insert
 				.columns(admission_columns)
@@ -1842,6 +1846,128 @@ async fn supporting_units(
 	}
 	Ok(support)
 }
+/// The bank a Unit is stored in.
+async fn unit_bank(lease: &mut Lease<'_>, unit: Uuid) -> Result<Option<Uuid>> {
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("bank_id"))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("id").eq(Expr::value(unit)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **lease.tx())
+	.await
+}
+
+/// Take banks for update before anything reads their Units: reading one shares
+/// its bank, and a held lock is never strengthened. The settings come first,
+/// when no one else holds them, because the banks' maintenance is rescheduled.
+/// Banks that precede a held lock are refused rather than waited for.
+async fn claim_banks(lease: &mut Lease<'_>, banks: BTreeSet<Uuid>) -> Result<()> {
+	let mut wanted = Vec::new();
+	for bank in banks {
+		let key = LockKey::Uuid(bank);
+		if lock_order::is_held(
+			lease.tx(),
+			LockResource::MemoryBanks,
+			&key,
+			LockMode::Update,
+		) {
+			continue;
+		}
+		if !lock_order::is_held(
+			lease.tx(),
+			LockResource::MemoryBankSettings,
+			&key,
+			LockMode::KeyShare,
+		) {
+			super::bank_settings::try_lock_for_update_skip_locked(lease, bank).await?;
+		}
+		wanted.push(bank);
+	}
+	if wanted.is_empty() {
+		return Ok(());
+	}
+	let ids = lock_order::SortedIds::new(wanted);
+	let keys: Vec<LockKey> = ids.iter().copied().map(LockKey::Uuid).collect();
+	let mut query = Query::select();
+	query
+		.column(Alias::new("id"))
+		.from(Alias::new("memory_banks"))
+		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.order_by(Alias::new("id"), Order::Asc);
+	let behavior = lock_order::late(lease.tx(), LockResource::MemoryBanks, &keys);
+	lock_order::locked_ids(
+		lease.tx().as_mut(),
+		LockResource::MemoryBanks,
+		keys,
+		LockMode::Update,
+		behavior,
+		query,
+		"id",
+	)
+	.await?;
+	Ok(())
+}
+
+/// Take the mutation's bank together with every other bank whose Units its
+/// changes make stale, such as one a changed Unit was published to. Checking a
+/// change reads Units, and those reads would only share these banks. The Thread
+/// is held, so the dependents found here are the ones `fence_dependents` meets.
+async fn claim_affected_banks(
+	lease: &mut Lease<'_>,
+	own: Uuid,
+	mutation: &Mutation,
+	bounds: &Bounds,
+) -> Result<()> {
+	let mut level: BTreeSet<Uuid> = mutation
+		.changes
+		.iter()
+		.filter(|change| !matches!(change, Change::Add { .. }))
+		.map(Change::id)
+		.collect();
+	let cap = bounds.max_graph_visits.saturating_mul(level.len());
+	let mut seen = level.clone();
+	let mut banks = BTreeSet::from([own]);
+	// `fence_dependents` reports an impact beyond the bound; here it only ends
+	// the search.
+	while !level.is_empty() && seen.len() <= cap {
+		let rows = native::query(
+			&Query::select()
+				.distinct()
+				.columns([("d", "unit_id"), ("memory_units", "bank_id")])
+				.from_as(Alias::new("memory_dependencies"), Alias::new("d"))
+				.inner_join(
+					Alias::new("memory_units"),
+					Expr::col(("d", "unit_id")).equals(("memory_units", "id")),
+				)
+				.and_where(Expr::col(("d", "source_kind")).eq("unit"))
+				.and_where(
+					Expr::col(("d", "source_id")).is_in(level.iter().copied().map(Expr::value)),
+				)
+				.and_where(Expr::col(("memory_units", "deleted")).eq(false))
+				.and_where(Expr::col(("memory_units", "stale")).eq(false))
+				.order_by(("d", "unit_id"), Order::Asc)
+				.limit(cap as u64 + 1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?;
+		level = BTreeSet::new();
+		for row in rows {
+			let unit: Uuid = row.try_get("unit_id")?;
+			if seen.insert(unit) {
+				level.insert(unit);
+				banks.insert(row.try_get("bank_id")?);
+			}
+		}
+	}
+	if banks.len() == 1 {
+		return Ok(());
+	}
+	claim_banks(lease, banks).await
+}
+
 async fn fence_dependents(
 	lease: &mut Lease<'_>,
 	thread: Uuid,
@@ -1877,6 +2003,8 @@ async fn fence_dependents(
 				if !fenced.insert(dependent) {
 					continue;
 				}
+				let bank = unit_bank(lease, dependent).await?.ok_or(Error::Forbidden)?;
+				claim_banks(lease, BTreeSet::from([bank])).await?;
 				let mut unit = units::load(lease, dependent, true)
 					.await?
 					.ok_or(Error::Forbidden)?;
@@ -1890,35 +2018,12 @@ async fn fence_dependents(
 					.filter(|revision| *revision < i64::MAX)
 					.ok_or(Error::Forbidden)?;
 				unit.updated_at = Utc::now();
-				let bank = bank_id(lease, &unit.bank, false)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				let dep_proof = if lock_order::is_held(
-					lease.tx(),
-					LockResource::MemoryBanks,
-					&LockKey::Uuid(bank),
-					LockMode::Update,
-				) {
-					lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(
-						lease.tx(),
-						bank,
-					)
-					.await?
-					.ok_or(Error::Forbidden)?
-				} else {
-					let mut scope = lease.tx().lock_scope();
-					let ids: lock_order::SortedIds<Uuid> = [bank].into_iter().collect();
-					scope
-						.try_escalate_nowait::<lock_order::MemoryBanks, lock_order::Update>(
-							ids,
-							lock_order::NonBlocking::Nowait,
-						)
-						.await?
-						.into_iter()
-						.next()
-						.map(lock_order::LockProof::into_held)
-						.ok_or(Error::Forbidden)?
-				};
+				let dep_proof = lock_order::lock_one_held::<
+					lock_order::MemoryBanks,
+					lock_order::Update,
+				>(lease.tx(), bank)
+				.await?
+				.ok_or(Error::Forbidden)?;
 				save(lease, bank, &unit, operation, actor, None).await?;
 				bump_bank_locked(lease, &dep_proof).await?;
 				super::bank_settings::schedule_maintenance(lease, bank, Utc::now()).await?;

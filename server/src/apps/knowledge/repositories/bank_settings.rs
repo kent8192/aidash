@@ -118,7 +118,8 @@ pub(crate) async fn is_unset(lease: &mut Lease<'_>, bank: uuid::Uuid) -> Result<
 }
 
 /// Take what a policy change writes before anything authorizes it, because an
-/// authorization shares the settings and the bank.
+/// authorization shares the settings and the bank. A bank without settings has
+/// no row to lock here; [`prepare_set`] then adds the first one without waiting.
 pub(crate) async fn claim_for_change(lease: &mut Lease<'_>, bank: &Bank) -> Result<()> {
 	let Some(id) = bank_id(lease, bank, false).await? else {
 		return Ok(());
@@ -284,13 +285,16 @@ pub(crate) async fn prepare_set(
 	// When the bank already existed without settings, claim the PK slot at
 	// rank 2650 before touching higher-rank tables (`memory_participants` 2730,
 	// `semantic_indexes` 2740, `memory_units` 2800). Validation errors roll back.
+	// A caller that authorized the change first holds the bank already. No lock
+	// can be taken on a row that does not exist, so that caller is refused, not
+	// made to wait, when another transaction is adding the same row.
 	if current.is_none() && !created_bank {
 		let now = chrono::Utc::now();
-		lock_order::execute_insert_for(
+		let added = lock_order::queries::execute_insert_late(
 			lease.tx().as_mut(),
 			LockResource::MemoryBankSettings,
-			vec![LockKey::Uuid(id)],
-			false,
+			LockKey::Uuid(id),
+			LockMode::Update,
 			|insert| {
 				insert
 					.columns(
@@ -324,6 +328,11 @@ pub(crate) async fn prepare_set(
 			},
 		)
 		.await?;
+		if added == 0 {
+			return Err(Error::Conflict(
+				"observed memory bank policy revision changed".into(),
+			));
+		}
 	}
 	if !created_bank {
 		let _ = lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(

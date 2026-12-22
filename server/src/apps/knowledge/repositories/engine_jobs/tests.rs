@@ -391,7 +391,7 @@ async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database:
 		lease.tx(),
 		LockResource::MemoryBankSettings,
 		&LockKey::Uuid(bank_id),
-		LockMode::Share,
+		LockMode::Update,
 	));
 	assert!(lock_order::is_held(
 		lease.tx(),
@@ -424,17 +424,19 @@ async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database:
 		&LockKey::Uuid(job_id),
 		LockMode::Update,
 	));
-	// A subsequent blocking lock on `memory_bank_settings` after
-	// `memory_engine_jobs` (rank 3070 > 2650) must be rejected and poison the tx.
+	// A blocking lock on another bank's settings after `memory_engine_jobs`
+	// (rank 3070 > 2650) must be rejected and poison the tx. This bank's own
+	// settings are already held, so taking them again would be allowed.
+	let other_bank = Uuid::now_v7();
 	let mut late_settings = Query::select();
 	late_settings
 		.column(Alias::new("bank_id"))
 		.from(Alias::new("memory_bank_settings"))
-		.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)));
+		.and_where(Expr::col("bank_id").eq(Expr::value(other_bank)));
 	let err = lock_order::query_optional(
 		lease.tx().as_mut(),
 		LockResource::MemoryBankSettings,
-		vec![LockKey::Uuid(bank_id)],
+		vec![LockKey::Uuid(other_bank)],
 		LockMode::Update,
 		None,
 		late_settings,
