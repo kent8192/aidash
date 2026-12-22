@@ -99,10 +99,11 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 	let path = root
 		.join("tenants")
 		.join(tenant_hash)
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
-		.join(digest);
+		.join(digest)
+		.join("g1");
 	tokio::fs::create_dir_all(path.parent().unwrap())
 		.await
 		.unwrap();
@@ -110,11 +111,12 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 	sqlx::query(
 		&Query::insert()
 			.into_table(Alias::new("core_blobs"))
-			.columns(["tenant", "digest", "size"].map(Alias::new))
+			.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
 			.values(vec![
 				"acme".into(),
 				digest.into(),
 				(bytes.len() as i64).into(),
+				1_i64.into(),
 			])
 			.unwrap()
 			.on_conflict(

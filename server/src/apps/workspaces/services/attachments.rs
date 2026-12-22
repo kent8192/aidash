@@ -337,12 +337,16 @@ async fn publish_upload(
 		AttachmentUpload, MediaMeasurements, upload_stored,
 	};
 	let (object_id, digest) = if source.is_some() || file.claim.is_some() {
-		if let Some(home) = source
-			&& file.claim.is_none()
-		{
-			uploads::claim_attachment(home, file, thread).await?;
-		}
-		let id = uploads::receive_attachment(store, lease.access_mut(), file).await?;
+		let shared = match source {
+			Some(home) => {
+				if file.claim.is_none() {
+					uploads::claim_attachment(home, file, thread).await?;
+				}
+				Some(uploads::shared_generation(home, &file.digest).await?)
+			}
+			None => None,
+		};
+		let id = uploads::receive_attachment(store, lease.access_mut(), file, shared).await?;
 		(id, file.digest.clone())
 	} else {
 		uploads::adopt(

@@ -1,10 +1,7 @@
 //! Immutable Tenant-owned blobs backed by an object store.
 //!
 //! Key layout (ADR 0239 §1a):
-//! - legacy: `tenants/{tenant_hash}/sha256/{ab}/{cd}/{hex}`;
-//! - generation `g`: `tenants/{tenant_hash}/sha256-g/{ab}/{cd}/{hex}/g{g}`,
-//!   a sibling namespace so a local file system can hold a legacy file and
-//!   generation objects of the same digest side by side;
+//! - generation `g`: `tenants/{tenant_hash}/sha256-g/{ab}/{cd}/{hex}/g{g}`;
 //! - staged and in-flight writes: `temporary/{tenant_hash}/{uuid}`.
 use crate::{Error, Result};
 use aidash_application::ports::blob_store::{
@@ -71,16 +68,6 @@ impl ObjectBlobStore {
 		Ok(Self::new(Arc::new(store)))
 	}
 
-	fn path(tenant: &str, digest: Digest) -> ObjectPath {
-		let hex = digest.to_string();
-		ObjectPath::from(format!(
-			"tenants/{}/sha256/{}/{}/{hex}",
-			tenant_hash(tenant),
-			&hex[..2],
-			&hex[2..4]
-		))
-	}
-
 	/// The directory that holds every generation of a digest.
 	fn generations_prefix(tenant: &str, digest: Digest) -> ObjectPath {
 		let hex = digest.to_string();
@@ -92,15 +79,12 @@ impl ObjectBlobStore {
 		))
 	}
 
-	fn key(tenant: &str, digest: Digest, generation: Option<StorageGeneration>) -> ObjectPath {
-		match generation {
-			None => Self::path(tenant, digest),
-			Some(generation) => ObjectPath::from(format!(
-				"{}/g{}",
-				Self::generations_prefix(tenant, digest),
-				generation.get()
-			)),
-		}
+	fn key(tenant: &str, digest: Digest, generation: StorageGeneration) -> ObjectPath {
+		ObjectPath::from(format!(
+			"{}/g{}",
+			Self::generations_prefix(tenant, digest),
+			generation.get()
+		))
 	}
 
 	fn temporary_prefix(tenant: &str) -> String {
@@ -131,15 +115,8 @@ impl ObjectBlobStore {
 		Ok(found)
 	}
 
-	/// Any stored copy of a digest with its size: the legacy key first, then
-	/// the highest generation.
+	/// Any stored copy of a digest with its size: the highest generation.
 	async fn any_copy(&self, tenant: &str, digest: Digest) -> Result<Option<(ObjectPath, u64)>> {
-		let legacy = Self::path(tenant, digest);
-		match self.store.head(&legacy).await {
-			Ok(meta) => return Ok(Some((legacy, meta.size))),
-			Err(object_store::Error::NotFound { .. }) => {}
-			Err(error) => return Err(external(error)),
-		}
 		Ok(self
 			.generations(tenant, digest)
 			.await?
@@ -215,6 +192,27 @@ impl ObjectBlobStore {
 		};
 		cleanup?;
 		Ok(result)
+	}
+
+	/// Store at exactly `generation`'s key: another generation of the digest is
+	/// no proof for this one.
+	async fn put_at(
+		&self,
+		tenant: &str,
+		digest: Digest,
+		size: u64,
+		generation: StorageGeneration,
+		input: BlobReader,
+	) -> Result<PutResult> {
+		let destination = Self::key(tenant, digest, generation);
+		match self.store.head(&destination).await {
+			Ok(meta) if meta.size == size => return Ok(PutResult::AlreadyPresent),
+			Ok(_) => return Err(integrity()),
+			Err(object_store::Error::NotFound { .. }) => {}
+			Err(error) => return Err(external(error)),
+		}
+		self.store_at(tenant, &destination, digest, size, input)
+			.await
 	}
 
 	/// Store verified bytes at `destination`, which the caller checked absent.
@@ -307,24 +305,15 @@ impl BlobStore for ObjectBlobStore {
 		size: u64,
 		input: BlobReader,
 	) -> Result<PutResult> {
-		// Key-exact: a generation object is not proof for the legacy key. A
-		// legacy writer catalogues the legacy key, and collection deletes an
-		// uncatalogued generation without regard to legacy writers.
-		let destination = Self::path(tenant, digest);
-		match self.store.head(&destination).await {
-			Ok(meta) if meta.size == size => return Ok(PutResult::AlreadyPresent),
-			Ok(_) => return Err(integrity()),
-			Err(object_store::Error::NotFound { .. }) => {}
-			Err(error) => return Err(external(error)),
-		}
-		self.store_at(tenant, &destination, digest, size, input)
+		self.put_at(tenant, digest, size, StorageGeneration::UNFENCED, input)
 			.await
 	}
 	async fn put_stream(&self, tenant: &str, input: BlobReader) -> Result<StreamedBlob> {
 		// Hash while uploading to a temporary object, then publish it under the
 		// digest it turned out to have (#1731: no staging on local disk).
 		let (temp, digest, size) = self.write_temporary(tenant, input, None).await?;
-		let put = self.publish(&temp, &Self::path(tenant, digest)).await?;
+		let destination = Self::key(tenant, digest, StorageGeneration::UNFENCED);
+		let put = self.publish(&temp, &destination).await?;
 		Ok(StreamedBlob { digest, size, put })
 	}
 	async fn get(
@@ -352,7 +341,6 @@ impl BlobStore for ObjectBlobStore {
 		Ok(self.any_copy(tenant, digest).await?.is_some())
 	}
 	async fn delete(&self, tenant: &str, digest: Digest) -> Result<()> {
-		self.remove(&Self::path(tenant, digest)).await?;
 		for (_, location, _) in self.generations(tenant, digest).await? {
 			self.remove(&location).await?;
 		}
@@ -379,25 +367,17 @@ impl BlobStore for ObjectBlobStore {
 		tenant: &str,
 		digest: Digest,
 		size: u64,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		input: BlobReader,
 	) -> Result<PutResult> {
-		let destination = Self::key(tenant, digest, generation);
-		match self.store.head(&destination).await {
-			Ok(meta) if meta.size == size => return Ok(PutResult::AlreadyPresent),
-			Ok(_) => return Err(integrity()),
-			Err(object_store::Error::NotFound { .. }) => {}
-			Err(error) => return Err(external(error)),
-		}
-		self.store_at(tenant, &destination, digest, size, input)
-			.await
+		self.put_at(tenant, digest, size, generation, input).await
 	}
 	async fn get_at(
 		&self,
 		_io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		range: Option<Range<u64>>,
 	) -> Result<Option<BlobReader>> {
 		self.read(&Self::key(tenant, digest, generation), range)
@@ -408,7 +388,7 @@ impl BlobStore for ObjectBlobStore {
 		_io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> Result<bool> {
 		match self
 			.store
@@ -425,7 +405,7 @@ impl BlobStore for ObjectBlobStore {
 		_io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> Result<()> {
 		self.remove(&Self::key(tenant, digest, generation)).await
 	}
@@ -445,7 +425,7 @@ impl BlobStore for ObjectBlobStore {
 		generation: StorageGeneration,
 	) -> Result<PutResult> {
 		let temp = Self::staged_path(&staged)?;
-		let destination = Self::key(staged.tenant(), staged.digest(), Some(generation));
+		let destination = Self::key(staged.tenant(), staged.digest(), generation);
 		self.publish(&temp, &destination).await
 	}
 	async fn abort_staged_at(&self, _io: OutsideIo<'_>, staged: StagedBlob) -> Result<()> {
@@ -498,7 +478,7 @@ impl BlobStore for LocalBlobStore {
 		tenant: &str,
 		digest: Digest,
 		size: u64,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		input: BlobReader,
 	) -> Result<PutResult> {
 		self.0
@@ -510,7 +490,7 @@ impl BlobStore for LocalBlobStore {
 		io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		range: Option<Range<u64>>,
 	) -> Result<Option<BlobReader>> {
 		self.0.get_at(io, tenant, digest, generation, range).await
@@ -520,7 +500,7 @@ impl BlobStore for LocalBlobStore {
 		io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> Result<bool> {
 		self.0.exists_at(io, tenant, digest, generation).await
 	}
@@ -529,7 +509,7 @@ impl BlobStore for LocalBlobStore {
 		io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> Result<()> {
 		self.0.delete_at(io, tenant, digest, generation).await
 	}
@@ -696,10 +676,10 @@ mod tests {
 			.len()
 	}
 
-	/// ADR 0239 §1a/§1b: generation keys coexist with the legacy key in either
-	/// write order, each delete removes exactly one generation, and staged
-	/// streams leave no temporary object behind.
-	async fn generation_contract(backend: Arc<dyn ObjectStore>, legacy_first: bool) {
+	/// ADR 0239 §1a/§1b: generations of one digest are stored side by side,
+	/// each delete removes exactly one of them, and staged streams leave no
+	/// temporary object behind.
+	async fn generation_contract(backend: Arc<dyn ObjectStore>) {
 		use aidash_application::OutsideTx;
 		use aidash_application::ports::blob_store::FencedBlobs;
 		let store = ObjectBlobStore::new(backend.clone());
@@ -710,26 +690,10 @@ mod tests {
 		OutsideTx::with_owner(OutsideTx::with_root(
 			|_| {},
 			async |outside: &mut OutsideTx| {
-				if legacy_first {
+				for value in [2, 4] {
 					assert_eq!(
 						store
-							.put_if_absent("one", digest, 3, input())
-							.await
-							.unwrap(),
-						PutResult::Inserted
-					);
-				}
-				for value in [1, 2] {
-					assert_eq!(
-						store
-							.put_generation(
-								outside,
-								"one",
-								digest,
-								3,
-								Some(generation(value)),
-								input()
-							)
+							.put_generation(outside, "one", digest, 3, generation(value), input())
 							.await
 							.unwrap(),
 						PutResult::Inserted
@@ -737,7 +701,7 @@ mod tests {
 				}
 				assert_eq!(
 					store
-						.put_generation(outside, "one", digest, 3, Some(generation(2)), input())
+						.put_generation(outside, "one", digest, 3, generation(2), input())
 						.await
 						.unwrap(),
 					PutResult::AlreadyPresent
@@ -749,7 +713,7 @@ mod tests {
 							"one",
 							digest,
 							3,
-							Some(generation(3)),
+							generation(3),
 							Box::pin(std::io::Cursor::new(b"abd")),
 						)
 						.await
@@ -757,64 +721,54 @@ mod tests {
 				);
 				assert!(
 					!store
-						.exists_generation(outside, "one", digest, Some(generation(3)))
+						.exists_generation(outside, "one", digest, generation(3))
 						.await
 						.unwrap()
 				);
-				if !legacy_first {
-					// Legacy readers fall back to a generation.
-					assert!(store.exists("one", digest).await.unwrap());
-					let bytes =
-						read_all(store.get("one", digest, Some(1..3)).await.unwrap().unwrap())
-							.await;
-					assert_eq!(bytes, b"bc");
-					// A legacy writer is key-exact: a generation object does not
-					// stand in for the legacy key it catalogues.
-					assert!(
-						!store
-							.exists_generation(outside, "one", digest, None)
-							.await
-							.unwrap()
-					);
-					assert_eq!(
-						store
-							.put_if_absent("one", digest, 3, input())
-							.await
-							.unwrap(),
-						PutResult::Inserted
-					);
-					let streamed = store.put_stream("one", input()).await.unwrap();
-					assert_eq!(streamed.put, PutResult::AlreadyPresent);
-				}
+				// A digest-only reader answers from any generation; a digest-only
+				// writer is key-exact all the same.
+				assert!(store.exists("one", digest).await.unwrap());
+				let bytes =
+					read_all(store.get("one", digest, Some(1..3)).await.unwrap().unwrap()).await;
+				assert_eq!(bytes, b"bc");
+				assert_eq!(
+					store
+						.put_if_absent("one", digest, 3, input())
+						.await
+						.unwrap(),
+					PutResult::Inserted
+				);
+				let streamed = store.put_stream("one", input()).await.unwrap();
+				assert_eq!(streamed.put, PutResult::AlreadyPresent);
 				assert!(
 					store
-						.exists_generation(outside, "one", digest, None)
+						.exists_generation(outside, "one", digest, StorageGeneration::UNFENCED)
 						.await
 						.unwrap()
 				);
-				// A delayed delete of g1 leaves g2 and the legacy key in place.
+				// A delayed delete of g4 leaves the other generations in place.
 				store
-					.delete_generation(outside, "one", digest, Some(generation(1)))
+					.delete_generation(outside, "one", digest, generation(4))
 					.await
 					.unwrap();
 				store
-					.delete_generation(outside, "one", digest, Some(generation(1)))
+					.delete_generation(outside, "one", digest, generation(4))
 					.await
 					.unwrap();
 				assert!(
 					!store
-						.exists_generation(outside, "one", digest, Some(generation(1)))
+						.exists_generation(outside, "one", digest, generation(4))
 						.await
 						.unwrap()
 				);
 				assert!(
 					store
-						.verify_generation(outside, "one", digest, Some(generation(2)), 3)
+						.verify_generation(outside, "one", digest, generation(2), 3)
 						.await
 						.unwrap()
 				);
 				store
-					.delete_generation(outside, "one", digest, None)
+					.delete_generation(outside, "one", digest, StorageGeneration::UNFENCED)
 					.await
 					.unwrap();
 				assert!(store.exists("one", digest).await.unwrap());
@@ -839,7 +793,7 @@ mod tests {
 				assert_eq!(temporaries(&backend, "two").await, 0);
 				assert!(
 					store
-						.exists_generation(outside, "two", digest, Some(generation(7)))
+						.exists_generation(outside, "two", digest, generation(7))
 						.await
 						.unwrap()
 				);
@@ -856,7 +810,7 @@ mod tests {
 				assert_eq!(temporaries(&backend, "two").await, 0);
 				assert!(
 					!store
-						.exists_generation(outside, "two", digest, Some(generation(8)))
+						.exists_generation(outside, "two", digest, generation(8))
 						.await
 						.unwrap()
 				);
@@ -866,7 +820,7 @@ mod tests {
 			},
 		))
 		.await;
-		// The legacy delete (Tenant and Node purge) removes every generation.
+		// The digest-only delete (Tenant purge) removes every generation.
 		store.delete("one", digest).await.unwrap();
 		assert!(!store.exists("one", digest).await.unwrap());
 		assert!(store.generations("one", digest).await.unwrap().is_empty());
@@ -878,22 +832,13 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn generation_keys_coexist_with_legacy_keys_in_memory_and_local_stores() {
-		for legacy_first in [true, false] {
-			generation_contract(
-				Arc::new(object_store::memory::InMemory::new()),
-				legacy_first,
-			)
-			.await;
-			let dir = tempfile::tempdir().unwrap();
-			generation_contract(
-				Arc::new(
-					object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
-				),
-				legacy_first,
-			)
-			.await;
-		}
+	async fn generations_are_stored_side_by_side_in_memory_and_local_stores() {
+		generation_contract(Arc::new(object_store::memory::InMemory::new())).await;
+		let dir = tempfile::tempdir().unwrap();
+		generation_contract(Arc::new(
+			object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+		))
+		.await;
 	}
 
 	#[tokio::test]

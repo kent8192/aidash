@@ -62,8 +62,13 @@ impl Fixture {
 			db::insert(
 				tx.as_mut(),
 				"core_blobs",
-				["tenant", "digest", "size"],
-				["acme".into(), nibble.repeat(64).into(), 1_i64.into()],
+				["tenant", "digest", "size", "storage_generation"],
+				[
+					"acme".into(),
+					nibble.repeat(64).into(),
+					1_i64.into(),
+					1_i64.into(),
+				],
 			)
 			.await
 			.unwrap();
@@ -205,11 +210,12 @@ async fn drive_file_read_paginates_from_inside_a_utf8_character(
 	db::insert(
 		tx.as_mut(),
 		"core_blobs",
-		["tenant", "digest", "size"],
+		["tenant", "digest", "size", "storage_generation"],
 		[
 			"acme".into(),
 			digest.to_string().into(),
 			(size as i64).into(),
+			1_i64.into(),
 		],
 	)
 	.await

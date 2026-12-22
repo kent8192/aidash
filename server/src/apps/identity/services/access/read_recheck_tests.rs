@@ -4173,8 +4173,8 @@ async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 			.to_string(PostgresQueryBuilder),
 		Query::insert()
 			.into_table("core_blobs")
-			.columns(["tenant", "digest", "size"])
-			.values_panic::<_, Bind>(["acme".into(), digest.into(), 4_i64.into()])
+			.columns(["tenant", "digest", "size", "storage_generation"])
+			.values_panic::<_, Bind>(["acme".into(), digest.into(), 4_i64.into(), 1_i64.into()])
 			.to_string(PostgresQueryBuilder),
 		Query::insert()
 			.into_table("drive_versions")
@@ -5046,7 +5046,7 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		.unwrap();
 	let digest = "a".repeat(64);
 	sqlx::query(
-		"INSERT INTO core_blobs (tenant,digest,size) VALUES ('acme',$1,4) ON CONFLICT DO NOTHING",
+		"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ('acme',$1,4,1) ON CONFLICT DO NOTHING",
 	)
 	.bind(&digest)
 	.execute(f.driver())

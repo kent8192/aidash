@@ -1211,14 +1211,7 @@ async fn stopped_uncertain_output_without_an_ack_flag_is_adopted_and_acknowledge
 			for (file, bytes) in [(&output["output_file"], b"recovered partial".as_slice())] {
 				let digest = file["digest"].as_str().unwrap();
 				assert_eq!(digest, aidash_server::capabilities::objects::digest(bytes));
-				let blob = c
-					.root
-					.join("tenants")
-					.join(aidash_server::capabilities::objects::digest(b"acme"))
-					.join("sha256")
-					.join(&digest[..2])
-					.join(&digest[2..4])
-					.join(digest);
+				let blob = super::lifecycle_tests::blob_path(&c, digest);
 				assert_eq!(tokio::fs::read(blob).await.unwrap(), bytes);
 			}
 			break;
@@ -1411,14 +1404,7 @@ async fn node_deletion_retries_original_terminal_writer_without_rewriting_output
 				assert!(output.get("files").is_none(), "{output}");
 				for (file, bytes) in [(&output["output_file"], b"recovered partial".as_slice())] {
 					let digest = file["digest"].as_str().unwrap();
-					let path = c
-						.root
-						.join("tenants")
-						.join(aidash_server::capabilities::objects::digest(b"acme"))
-						.join("sha256")
-						.join(&digest[..2])
-						.join(&digest[2..4])
-						.join(digest);
+					let path = super::lifecycle_tests::blob_path(&c, digest);
 					assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
 				}
 				let mut semantic = result.clone();

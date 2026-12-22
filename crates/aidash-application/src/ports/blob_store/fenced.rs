@@ -66,7 +66,7 @@ pub trait FencedBlobs: BlobStore {
 		tenant: &str,
 		digest: Digest,
 		size: u64,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		input: BlobReader,
 	) -> Result<PutResult>;
 
@@ -78,7 +78,7 @@ pub trait FencedBlobs: BlobStore {
 		outside: &mut OutsideTx,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		range: Option<Range<u64>>,
 		sink: &mut (dyn AsyncWrite + Send + Unpin),
 	) -> Result<Option<u64>>;
@@ -90,7 +90,7 @@ pub trait FencedBlobs: BlobStore {
 		outside: &mut OutsideTx,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		size: u64,
 	) -> Result<bool>;
 
@@ -99,7 +99,7 @@ pub trait FencedBlobs: BlobStore {
 		outside: &mut OutsideTx,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> Result<bool>;
 
 	/// Idempotently remove exactly `generation`'s object. Collection calls it
@@ -109,7 +109,7 @@ pub trait FencedBlobs: BlobStore {
 		outside: &mut OutsideTx,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> Result<()>;
 
 	/// Phase 1 of two-phase stream publication: write `input` to a temporary
@@ -159,7 +159,7 @@ async fn verify_at<S: BlobStore + ?Sized>(
 	io: OutsideIo<'_>,
 	tenant: &str,
 	digest: Digest,
-	generation: Option<StorageGeneration>,
+	generation: StorageGeneration,
 	size: u64,
 ) -> Result<bool> {
 	let Some(reader) = store.get_at(io, tenant, digest, generation, None).await? else {
@@ -180,7 +180,7 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 		tenant: &str,
 		digest: Digest,
 		size: u64,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		input: BlobReader,
 	) -> Result<PutResult> {
 		let io = OutsideIo::lend(outside, "BlobStore::put_generation")?;
@@ -193,7 +193,7 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 		outside: &mut OutsideTx,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		range: Option<Range<u64>>,
 		sink: &mut (dyn AsyncWrite + Send + Unpin),
 	) -> Result<Option<u64>> {
@@ -213,7 +213,7 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 		outside: &mut OutsideTx,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		size: u64,
 	) -> Result<bool> {
 		let io = OutsideIo::lend(outside, "BlobStore::verify_generation")?;
@@ -225,7 +225,7 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 		outside: &mut OutsideTx,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> Result<bool> {
 		let io = OutsideIo::lend(outside, "BlobStore::exists_generation")?;
 		self.exists_at(io, tenant, digest, generation).await
@@ -236,7 +236,7 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 		outside: &mut OutsideTx,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> Result<()> {
 		let io = OutsideIo::lend(outside, "BlobStore::delete_generation")?;
 		self.delete_at(io, tenant, digest, generation).await
@@ -284,7 +284,7 @@ async fn upload_one(
 			tenant,
 			planned.digest,
 			planned.size,
-			Some(planned.generation),
+			planned.generation,
 			input,
 		)
 		.await?;
@@ -294,7 +294,7 @@ async fn upload_one(
 				outside,
 				tenant,
 				planned.digest,
-				Some(planned.generation),
+				planned.generation,
 				planned.size,
 			)
 			.await?
@@ -417,20 +417,16 @@ mod tests {
 	}
 
 	#[test]
-	fn generations_are_positive_and_decode_null_as_legacy() {
+	fn generations_are_positive() {
 		assert_eq!(StorageGeneration::new(0), None);
 		assert_eq!(StorageGeneration::new(-3), None);
 		assert_eq!(StorageGeneration::new(7).unwrap().get(), 7);
-		assert_eq!(StorageGeneration::from_column(None).unwrap(), None);
-		assert_eq!(
-			StorageGeneration::from_column(Some(9)).unwrap(),
-			Some(generation(9))
-		);
-		assert!(StorageGeneration::from_column(Some(0)).is_err());
+		assert_eq!(StorageGeneration::from_column(9).unwrap(), generation(9));
+		assert!(StorageGeneration::from_column(0).is_err());
 	}
 
 	#[tokio::test]
-	async fn generation_keys_are_isolated_from_each_other_and_from_the_legacy_key() {
+	async fn generation_keys_are_isolated_from_each_other() {
 		let store = MemoryBlobStore::default();
 		let bytes = b"abc";
 		let digest = digest_of(bytes);
@@ -439,7 +435,7 @@ mod tests {
 				let input: BlobReader = Box::pin(std::io::Cursor::new(bytes.to_vec()));
 				(generation, input)
 			};
-			let (g1, input) = put(Some(generation(1)));
+			let (g1, input) = put(generation(1));
 			assert_eq!(
 				store
 					.put_generation(outside, "one", digest, 3, g1, input)
@@ -447,7 +443,7 @@ mod tests {
 					.unwrap(),
 				PutResult::Inserted
 			);
-			let (g2, input) = put(Some(generation(2)));
+			let (g2, input) = put(generation(2));
 			assert_eq!(
 				store
 					.put_generation(outside, "one", digest, 3, g2, input)
@@ -457,57 +453,44 @@ mod tests {
 			);
 			// A delayed delete of generation 1 leaves generation 2 intact.
 			store
-				.delete_generation(outside, "one", digest, Some(generation(1)))
+				.delete_generation(outside, "one", digest, generation(1))
 				.await
 				.unwrap();
 			assert!(
 				!store
-					.exists_generation(outside, "one", digest, Some(generation(1)))
+					.exists_generation(outside, "one", digest, generation(1))
 					.await
 					.unwrap()
 			);
 			assert!(
 				store
-					.verify_generation(outside, "one", digest, Some(generation(2)), 3)
+					.verify_generation(outside, "one", digest, generation(2), 3)
 					.await
 					.unwrap()
 			);
-			assert!(
-				!store
-					.exists_generation(outside, "one", digest, None)
-					.await
-					.unwrap()
-			);
-			// The legacy digest-only read falls back to the surviving generation.
-			let mut legacy = Vec::new();
+			// A digest-only read answers from the surviving generation.
+			let mut read = Vec::new();
 			store
 				.get("one", digest, None)
 				.await
 				.unwrap()
 				.unwrap()
-				.read_to_end(&mut legacy)
+				.read_to_end(&mut read)
 				.await
 				.unwrap();
-			assert_eq!(legacy, bytes);
+			assert_eq!(read, bytes);
 			assert!(!store.exists("two", digest).await.unwrap());
 			let mut sink = Vec::new();
 			assert_eq!(
 				store
-					.read_generation(
-						outside,
-						"one",
-						digest,
-						Some(generation(2)),
-						Some(1..3),
-						&mut sink
-					)
+					.read_generation(outside, "one", digest, generation(2), Some(1..3), &mut sink)
 					.await
 					.unwrap(),
 				Some(2)
 			);
 			assert_eq!(sink, b"bc");
-			// A legacy writer is key-exact: the surviving generation does not
-			// stand in for the legacy key it catalogues.
+			// A digest-only writer is key-exact: the surviving generation does
+			// not stand in for the one it stores at.
 			assert_eq!(
 				store
 					.put_if_absent(
@@ -522,7 +505,7 @@ mod tests {
 			);
 			assert!(
 				store
-					.exists_generation(outside, "one", digest, None)
+					.exists_generation(outside, "one", digest, StorageGeneration::UNFENCED)
 					.await
 					.unwrap()
 			);
@@ -561,7 +544,7 @@ mod tests {
 			assert_eq!(store.staged_count(), 0);
 			assert!(
 				store
-					.verify_generation(outside, "one", digest, Some(generation(5)), 16)
+					.verify_generation(outside, "one", digest, generation(5), 16)
 					.await
 					.unwrap()
 			);
@@ -670,7 +653,7 @@ mod tests {
 		let store = Arc::new(MemoryBlobStore::default());
 		let content = b"expected".to_vec();
 		let digest = digest_of(&content);
-		store.corrupt_for_test("one", digest, Some(generation(3)), b"tampered".to_vec());
+		store.corrupt_for_test("one", digest, generation(3), b"tampered".to_vec());
 		let files = Arc::new(Files {
 			bytes: HashMap::from([(digest, content.clone())]),
 			open: AtomicUsize::new(0),
@@ -710,7 +693,7 @@ mod tests {
 			open_transaction,
 			async |outside| {
 				store
-					.delete_generation(outside, "one", digest, Some(generation(1)))
+					.delete_generation(outside, "one", digest, generation(1))
 					.await
 			},
 		)))

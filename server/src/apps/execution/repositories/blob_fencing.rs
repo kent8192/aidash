@@ -12,8 +12,9 @@
 //! to one storage generation, uploads outside transactions and promotes the
 //! reservations in a short transaction that takes no `BlobStore`
 //! ([`staging`]). Object and tus uploads bind their reservations to a
-//! generation in the same way ([`publication_generation`]), so no writer
-//! reuses a legacy key that a delayed delete may still name.
+//! generation in the same way ([`publication_generation`]). A writer that finds
+//! a catalogued object lost stores it again at a new generation
+//! ([`rebind_lost`]), so no key a delayed delete may still name is reused.
 pub(crate) mod deletion;
 pub(crate) mod staging;
 #[cfg(test)]
@@ -132,7 +133,7 @@ pub(crate) fn fresh_generation() -> StorageGeneration {
 }
 
 /// The size and storage key `core_blobs` records for the digest.
-pub(crate) type Catalogued = (i64, Option<StorageGeneration>);
+pub(crate) type Catalogued = (i64, StorageGeneration);
 
 /// The digest's catalogue row. The caller holds its lock.
 pub(crate) async fn catalogued(
@@ -140,7 +141,7 @@ pub(crate) async fn catalogued(
 	tenant: &str,
 	digest: &str,
 ) -> Result<Option<Catalogued>> {
-	let row: Option<(i64, Option<i64>)> = native::query_as(
+	let row: Option<(i64, i64)> = native::query_as(
 		&Query::select()
 			.columns([Alias::new("size"), Alias::new("storage_generation")])
 			.from(Alias::new("core_blobs"))
@@ -155,6 +156,19 @@ pub(crate) async fn catalogued(
 		Some((size, generation)) => Ok(Some((size, StorageGeneration::from_column(generation)?))),
 		None => Ok(None),
 	}
+}
+
+/// A reservation that still protects its digest. An object reservation has no
+/// lease: it lives until its release.
+fn live_reservation() -> SimpleExpr {
+	Expr::col(Alias::new("lease_until"))
+		.is_null()
+		.or(
+			Expr::col(Alias::new("lease_until")).gt(SimpleExpr::FunctionCall(
+				"clock_timestamp".into_iden(),
+				vec![],
+			)),
+		)
 }
 
 /// The generation a writer of an uncatalogued digest stores its bytes at: the
@@ -172,15 +186,7 @@ pub(crate) async fn publication_generation(
 			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
 			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
 			.and_where(Expr::col(Alias::new("storage_generation")).is_not_null())
-			// An object reservation has no lease: it lives until its release.
-			.and_where(
-				Expr::col(Alias::new("lease_until"))
-					.is_null()
-					.or(Expr::col(Alias::new("lease_until")).gt(SimpleExpr::FunctionCall(
-						"clock_timestamp".into_iden(),
-						vec![],
-					))),
-			)
+			.and_where(live_reservation())
 			.order_by(
 				Alias::new("storage_generation"),
 				reinhardt::query::Order::Desc,
@@ -190,25 +196,84 @@ pub(crate) async fn publication_generation(
 	)
 	.scalar_optional(&mut **tx)
 	.await?;
-	Ok(StorageGeneration::from_column(live)?.unwrap_or_else(fresh_generation))
-}
-
-/// `generation` as a column value (`NULL` is the legacy key).
-pub(crate) fn generation_value(generation: Option<StorageGeneration>) -> SimpleExpr {
-	match generation {
-		Some(generation) => Expr::value(generation.get()).into(),
-		None => SimpleExpr::Custom("NULL".into()),
+	match live {
+		Some(live) => Ok(StorageGeneration::from_column(live)?),
+		None => Ok(fresh_generation()),
 	}
 }
 
-/// `column` holds exactly `generation` (`None` is the legacy key).
-pub(crate) fn same_generation(
-	table: &'static str,
-	generation: Option<StorageGeneration>,
-) -> SimpleExpr {
-	let column = Expr::col((Alias::new(table), Alias::new("storage_generation")));
-	match generation {
-		None => column.is_null(),
-		Some(generation) => column.eq(Expr::value(generation.get())),
+/// `table.storage_generation` is exactly `generation`.
+pub(crate) fn same_generation(table: &'static str, generation: StorageGeneration) -> SimpleExpr {
+	Expr::col((Alias::new(table), Alias::new("storage_generation")))
+		.eq(Expr::value(generation.get()))
+}
+
+/// Move a live reservation that relied on the catalogued object at `lost`,
+/// which is gone from the store, to `repair`, a generation nothing used. The
+/// writer stores the bytes there after this commits and then calls
+/// [`replace_lost`]: whatever removed the object may still have a delete of
+/// `lost` under way (ADR 0239 §1a).
+pub(crate) async fn rebind_lost(
+	tx: &mut Transaction,
+	tenant: &str,
+	digest: &str,
+	reservation: uuid::Uuid,
+	lost: StorageGeneration,
+	repair: StorageGeneration,
+) -> Result<()> {
+	let changed = || Error::Conflict("UPLOAD_RESERVATION_CHANGED".into());
+	lock_digest(tx, tenant, digest).await?;
+	refuse_deleting(tx, tenant, digest).await?;
+	if catalogued(tx, tenant, digest)
+		.await?
+		.is_none_or(|(_, generation)| generation != lost)
+	{
+		// Another writer repaired it, or it was collected.
+		return Err(changed());
 	}
+	let bound = native::query(
+		&Query::update()
+			.table(Alias::new("core_blob_uploads"))
+			.value(Alias::new("storage_generation"), repair.get())
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(reservation)))
+			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
+			.and_where(live_reservation())
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?
+	.rows_affected();
+	if bound != 1 {
+		return Err(changed());
+	}
+	Ok(())
+}
+
+/// Point the catalogue row at `repair`, where the bytes that were lost at
+/// `lost` are stored again. The caller holds the digest lock and read the row
+/// at `lost` under it.
+pub(crate) async fn replace_lost(
+	tx: &mut Transaction,
+	tenant: &str,
+	digest: &str,
+	lost: StorageGeneration,
+	repair: StorageGeneration,
+) -> Result<()> {
+	let replaced = native::query(
+		&Query::update()
+			.table(Alias::new("core_blobs"))
+			.value(Alias::new("storage_generation"), repair.get())
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
+			.and_where(same_generation("core_blobs", lost))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?
+	.rows_affected();
+	if replaced != 1 {
+		return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
+	}
+	Ok(())
 }

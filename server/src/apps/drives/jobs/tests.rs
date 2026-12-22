@@ -514,8 +514,13 @@ impl Publication {
 		db::insert(
 			tx.as_mut(),
 			"core_blobs",
-			["tenant", "digest", "size"],
-			[TENANT.into(), digest.clone().into(), (size as i64).into()],
+			["tenant", "digest", "size", "storage_generation"],
+			[
+				TENANT.into(),
+				digest.clone().into(),
+				(size as i64).into(),
+				1_i64.into(),
+			],
 		)
 		.await
 		.unwrap();

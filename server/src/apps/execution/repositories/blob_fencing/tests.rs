@@ -10,12 +10,9 @@ use super::{
 use crate::{
 	apps::execution::{
 		capabilities::services::core::Runtime,
-		repositories::{
-			capability_objects::{
-				digest as hash_of,
-				transfer::{Reservation, Stored},
-			},
-			reclamation::{BlobReclamation, reclaim_blob},
+		repositories::capability_objects::{
+			digest as hash_of,
+			transfer::{Reservation, Stored},
 		},
 		test_database::{DatabaseFixture, database},
 	},
@@ -24,8 +21,8 @@ use crate::{
 };
 use aidash_application::{
 	ports::blob_store::{
-		BlobReader, BlobSource, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration,
-		memory::MemoryBlobStore,
+		BlobReader, BlobSource, BlobStore, FencedBlobs as _, OutsideIo, PutResult, StagedBlob,
+		StorageGeneration, memory::MemoryBlobStore,
 	},
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
@@ -116,7 +113,7 @@ impl BlobStore for FaultyBlobs {
 		tenant: &str,
 		digest: Digest,
 		size: u64,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		input: BlobReader,
 	) -> aidash_application::Result<PutResult> {
 		self.inner
@@ -129,7 +126,7 @@ impl BlobStore for FaultyBlobs {
 		io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		range: Option<Range<u64>>,
 	) -> aidash_application::Result<Option<BlobReader>> {
 		self.inner
@@ -142,7 +139,7 @@ impl BlobStore for FaultyBlobs {
 		io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> aidash_application::Result<bool> {
 		self.inner.exists_at(io, tenant, digest, generation).await
 	}
@@ -152,7 +149,7 @@ impl BlobStore for FaultyBlobs {
 		io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> aidash_application::Result<()> {
 		let gate = self.gate.lock().unwrap().take();
 		if let Some(gate) = gate {
@@ -397,8 +394,7 @@ impl Rig {
 		assert_eq!(promoted.catalogued, vec![digest(bytes)]);
 		self.catalogued(tenant, digest(bytes))
 			.await
-			.flatten()
-			.expect("a staged publication is catalogued at a generation")
+			.expect("a staged publication is catalogued")
 	}
 
 	/// Publish through the object path; returns the object's id.
@@ -456,49 +452,47 @@ impl Rig {
 		.expect("the object writer's reservation must be released");
 	}
 
-	/// A blob catalogued at its legacy key by a binary older than
-	/// generations, with one object that names it.
-	async fn legacy_object(&self, tenant: &str, bytes: &[u8]) -> Uuid {
-		let (hash, size) = (hash_of(bytes), bytes.len() as i64);
-		self.blobs
-			.put_if_absent(
-				tenant,
-				digest(bytes),
-				size as u64,
-				Box::pin(std::io::Cursor::new(bytes.to_vec())),
-			)
-			.await
-			.unwrap();
-		let pool = self.store.pool.fixture_driver();
-		sqlx::query("INSERT INTO core_blobs (tenant, digest, size) VALUES ($1, $2, $3)")
-			.bind(tenant)
-			.bind(&hash)
-			.bind(size)
-			.execute(pool)
-			.await
-			.unwrap();
-		sqlx::query(
-			"INSERT INTO core_quotas (tenant, used_bytes) VALUES ($1, $2) \
-			 ON CONFLICT (tenant) DO UPDATE SET used_bytes = core_quotas.used_bytes + $2",
-		)
-		.bind(tenant)
-		.bind(size)
-		.execute(pool)
+	/// The digest's object disappears behind the catalogue's back; also what a
+	/// delayed delete of `generation` does.
+	async fn delete_object(&self, tenant: &str, digest: Digest, generation: StorageGeneration) {
+		let (blobs, tenant) = (self.dyn_blobs(), tenant.to_owned());
+		blob_io(move |outside| {
+			Box::pin(async move {
+				blobs
+					.delete_generation(outside, &tenant, digest, generation)
+					.await
+			})
+		})
 		.await
 		.unwrap();
-		let id = Uuid::new_v4();
-		sqlx::query(
-			"INSERT INTO core_objects (id, tenant, kind, digest, size) \
-			 VALUES ($1, $2, 'thread_attachment', $3, $4)",
-		)
-		.bind(id)
-		.bind(tenant)
-		.bind(&hash)
-		.bind(size)
-		.execute(pool)
+	}
+
+	/// Store a pinned digest again whose object is gone, as a snapshot does.
+	async fn repair(
+		&self,
+		mut reservations: Reservations,
+		bytes: &[u8],
+	) -> Result<Reservations, StagingError> {
+		let (pool, blobs, bytes) = (self.store.pool.clone(), self.dyn_blobs(), bytes.to_vec());
+		blob_io(move |outside| {
+			Box::pin(async move {
+				let (d, size) = (digest(&bytes), bytes.len() as u64);
+				let generation = staging::repair(&pool, outside, &mut reservations, d).await?;
+				blobs
+					.put_generation(
+						outside,
+						reservations.tenant(),
+						d,
+						size,
+						generation,
+						Box::pin(std::io::Cursor::new(bytes)),
+					)
+					.await?;
+				reservations.record_repair(d)?;
+				Ok(reservations)
+			})
+		})
 		.await
-		.unwrap();
-		id
 	}
 
 	/// Reserve `bytes` as a tus transfer that is bound and stored.
@@ -550,9 +544,9 @@ impl Rig {
 		tokio::spawn(async move { deletion::finish_isolated(&pool, blobs, marked).await })
 	}
 
-	/// `Some(generation)` when `core_blobs` catalogues the digest.
-	async fn catalogued(&self, tenant: &str, digest: Digest) -> Option<Option<StorageGeneration>> {
-		let row: Option<(String, Option<i64>)> = native::query_as(
+	/// The generation `core_blobs` catalogues the digest at.
+	async fn catalogued(&self, tenant: &str, digest: Digest) -> Option<StorageGeneration> {
+		let row: Option<(String, i64)> = native::query_as(
 			&Query::select()
 				.columns([Alias::new("digest"), Alias::new("storage_generation")])
 				.from(Alias::new("core_blobs"))
@@ -734,14 +728,11 @@ async fn collection_fences_publication_until_its_marker_clears(
 	let size = bytes.len() as i64;
 	let generation = rig.publish("acme", bytes).await;
 	assert_eq!(rig.used("acme").await, size);
-	assert_eq!(
-		rig.blobs.inner.generations("acme", d),
-		vec![Some(generation)]
-	);
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![generation]);
 
 	let gate = rig.blobs.hold_next_delete();
 	let marked = rig.marked("acme", d).await;
-	assert_eq!(marked.generation, Some(generation));
+	assert_eq!(marked.generation, generation);
 	let collector = rig.finish_later(marked);
 	timeout(WAIT, gate.entered.notified()).await.unwrap();
 
@@ -804,38 +795,36 @@ async fn a_delayed_delete_of_an_old_generation_cannot_remove_a_newer_publication
 	// A new writer publishes the digest again at a new generation.
 	let second = rig.publish("acme", bytes).await;
 	assert_ne!(second, first);
-	assert_eq!(rig.blobs.inner.generations("acme", d), vec![Some(second)]);
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![second]);
 
 	// The stalled delete of `first` lands after the new publication. It
 	// names only `first`'s key, and its marker is already gone.
 	gate.release.notify_one();
 	assert!(!timeout(WAIT, stalled).await.unwrap().unwrap().unwrap());
-	assert_eq!(rig.blobs.inner.generations("acme", d), vec![Some(second)]);
-	assert_eq!(rig.catalogued("acme", d).await, Some(Some(second)));
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![second]);
+	assert_eq!(rig.catalogued("acme", d).await, Some(second));
 	assert_eq!(rig.used("acme").await, size, "the quota was released twice");
 }
 
-/// A collector suspended for longer than any timeout may still delete a legacy
-/// key after its marker was taken over, so no writer stores a digest there
-/// again: the object and tus paths republish at a generation too.
+/// A collector suspended for longer than any timeout may still delete a
+/// generation after its marker was taken over. No writer stores a digest there
+/// again: the object and tus paths republish at a generation of their own too.
 #[rstest::rstest]
 #[case::object(false)]
 #[case::tus(true)]
 #[tokio::test]
-async fn a_delayed_delete_of_a_legacy_key_cannot_remove_a_republished_blob(
+async fn object_and_tus_writers_never_reuse_a_collected_generation(
 	#[future] database: DatabaseFixture,
 	#[case] tus: bool,
 ) {
 	let db = database.await;
 	let rig = rig(&db, &["acme"]).await;
-	let bytes = b"collected at its legacy key";
+	let bytes = b"collected and uploaded again";
 	let d = digest(bytes);
-	let object = rig.legacy_object("acme", bytes).await;
-	rig.delete_rows("acme", "core_objects", Some(object)).await;
+	let first = rig.publish("acme", bytes).await;
 
 	let gate = rig.blobs.hold_next_delete();
 	let marked = rig.marked("acme", d).await;
-	assert_eq!(marked.generation, None);
 	let stalled = rig.finish_later(marked);
 	timeout(WAIT, gate.entered.notified()).await.unwrap();
 	assert_eq!(
@@ -851,12 +840,135 @@ async fn a_delayed_delete_of_a_legacy_key_cannot_remove_a_republished_blob(
 	} else {
 		rig.object_publish("acme", bytes).await.unwrap();
 	}
-	let republished = rig.catalogued("acme", d).await.flatten();
-	assert!(republished.is_some(), "a writer reused the legacy key");
+	let second = rig.catalogued("acme", d).await.unwrap();
+	assert_ne!(second, first);
 
 	gate.release.notify_one();
 	assert!(!timeout(WAIT, stalled).await.unwrap().unwrap().unwrap());
-	assert_eq!(rig.blobs.inner.generations("acme", d), vec![republished]);
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![second]);
+}
+
+/// Whatever removed a catalogued object may still have a delete of its key
+/// under way. Every writer that finds it lost stores the bytes at a new
+/// generation, so that delete cannot remove the repair.
+#[rstest::rstest]
+#[case::object("object")]
+#[case::tus("tus")]
+#[case::staged("staged")]
+#[tokio::test]
+async fn a_lost_catalogued_object_is_stored_again_at_a_new_generation(
+	#[future] database: DatabaseFixture,
+	#[case] writer: &str,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes = b"catalogued, then lost from the store";
+	let d = digest(bytes);
+	let size = bytes.len() as i64;
+	let lost = rig.publish("acme", bytes).await;
+	rig.delete_object("acme", d, lost).await;
+
+	match writer {
+		"object" => {
+			rig.object_publish("acme", bytes).await.unwrap();
+		}
+		"tus" => {
+			let (hold, stored) = rig.stored_tus("acme", bytes).await;
+			rig.publish_tus("acme", hold, stored).await;
+		}
+		_ => {
+			let pinned = rig.reserve("acme", Purpose::Snapshot, bytes).await.unwrap();
+			let repaired = rig.repair(pinned, bytes).await.unwrap();
+			assert_eq!(
+				rig.promote(&repaired).await.unwrap(),
+				staging::Promoted::default()
+			);
+		}
+	}
+	let repaired = rig.catalogued("acme", d).await.unwrap();
+	assert_ne!(repaired, lost);
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![repaired]);
+	assert_eq!(rig.used("acme").await, size, "a repair adds no bytes");
+
+	rig.delete_object("acme", d, lost).await;
+	rig.reap().await;
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![repaired]);
+}
+
+/// Two writers find the same object lost. The first promote wins; the other
+/// writer's copy is handed to the sweep, and a repair of a generation that is
+/// no longer catalogued is refused.
+#[rstest::rstest]
+#[tokio::test]
+async fn racing_repairs_keep_one_object(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes = b"lost and repaired twice";
+	let d = digest(bytes);
+	let lost = rig.publish("acme", bytes).await;
+	rig.delete_object("acme", d, lost).await;
+	let (first, second, stale) = (
+		rig.reserve("acme", Purpose::Snapshot, bytes).await.unwrap(),
+		rig.reserve("acme", Purpose::Fold, bytes).await.unwrap(),
+		rig.reserve("acme", Purpose::SpaceBase, bytes)
+			.await
+			.unwrap(),
+	);
+	let first = rig.repair(first, bytes).await.unwrap();
+	let second = rig.repair(second, bytes).await.unwrap();
+	assert_eq!(rig.blobs.inner.generations("acme", d).len(), 2);
+
+	rig.promote(&first).await.unwrap();
+	assert_eq!(rig.promote(&second).await.unwrap().superseded, vec![d]);
+	assert!(matches!(
+		rig.repair(stale.clone(), bytes).await,
+		Err(StagingError::ReservationChanged)
+	));
+	assert!(matches!(
+		rig.promote(&stale).await,
+		Err(StagingError::ReservationChanged)
+	));
+	rig.abandon(&stale).await;
+	rig.reap().await;
+	let kept = first.items()[0].generation;
+	assert_eq!(rig.catalogued("acme", d).await, Some(kept));
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![kept]);
+	assert!(rig.reservations("acme").await.is_empty());
+}
+
+/// A repair whose writer was suspended past its lease ends after the reaper
+/// released its pin. Giving up finds the late object.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_repair_that_ends_after_its_release_is_still_removed(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes = b"repaired after its pin was released";
+	let d = digest(bytes);
+	let lost = rig.publish("acme", bytes).await;
+	rig.delete_object("acme", d, lost).await;
+	let pinned = rig.reserve("acme", Purpose::Snapshot, bytes).await.unwrap();
+	let repaired = rig.repair(pinned, bytes).await.unwrap();
+	let late = repaired.items()[0].generation;
+	sqlx::query("UPDATE core_blob_uploads SET lease_until = clock_timestamp()")
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	rig.reap().await;
+	assert!(rig.reservations("acme").await.is_empty());
+	assert!(rig.blobs.inner.generations("acme", d).is_empty());
+
+	// The suspended put lands now.
+	rig.blobs
+		.inner
+		.corrupt_for_test("acme", d, late, bytes.to_vec());
+	rig.abandon(&repaired).await;
+	rig.reap().await;
+	assert!(rig.blobs.inner.generations("acme", d).is_empty());
+	assert!(rig.reservations("acme").await.is_empty());
+	assert_eq!(rig.catalogued("acme", d).await, Some(lost));
 }
 
 /// A tus transfer and a snapshot store one new digest at once. They share one
@@ -903,7 +1015,7 @@ async fn a_transfer_overtaken_by_another_writer_leaves_no_second_copy(
 }
 
 /// Two Cells with their own databases share one object storage (ADR 0198).
-/// Collection and Node purge in one never remove the other's copy.
+/// Collection in one never removes the other's copy.
 #[rstest::rstest]
 #[tokio::test]
 async fn cells_that_share_storage_never_collect_each_others_copy(
@@ -924,24 +1036,13 @@ async fn cells_that_share_storage_never_collect_each_others_copy(
 	let bytes = b"the same bytes in two Cells";
 	let d = digest(bytes);
 
-	let purged = first.publish("acme", bytes).await;
+	let collected = first.publish("acme", bytes).await;
 	let kept = second.publish("acme", bytes).await;
-	assert_ne!(purged, kept);
-	let mut tx = first.store.pool.begin(&scope("acme")).await.unwrap();
-	assert_eq!(
-		reclaim_blob(&first.store, &mut tx, "acme", &d.to_string())
-			.await
-			.unwrap(),
-		BlobReclamation::Reclaimed
-	);
-	tx.commit().await.unwrap();
-	assert_eq!(first.blobs.inner.generations("acme", d), vec![Some(kept)]);
-
-	first.publish("acme", bytes).await;
+	assert_ne!(collected, kept);
 	let marked = first.marked("acme", d).await;
 	assert!(first.finish_later(marked).await.unwrap().unwrap());
-	assert_eq!(first.blobs.inner.generations("acme", d), vec![Some(kept)]);
-	assert_eq!(second.catalogued("acme", d).await, Some(Some(kept)));
+	assert_eq!(first.blobs.inner.generations("acme", d), vec![kept]);
+	assert_eq!(second.catalogued("acme", d).await, Some(kept));
 }
 
 /// The reaper released the reservation of a writer that was suspended past its
@@ -1005,10 +1106,7 @@ async fn an_uncertain_delete_keeps_its_marker_until_reconciliation(
 	// quota is still charged because the bytes may still exist.
 	assert_eq!(rig.markers("acme").await, 1);
 	assert_eq!(rig.used("acme").await, size);
-	assert_eq!(
-		rig.blobs.inner.generations("acme", d),
-		vec![Some(generation)]
-	);
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![generation]);
 	assert!(matches!(
 		rig.reserve("acme", Purpose::CheckpointTree, bytes).await,
 		Err(StagingError::Deleting(_))
@@ -1060,16 +1158,13 @@ async fn expired_reservations_release_only_generations_no_writer_shares(
 		.reserve("acme", Purpose::StintRebase, bytes)
 		.await
 		.unwrap();
-	let generation = first.items()[0].generation.unwrap();
-	assert_eq!(second.items()[0].generation, Some(generation));
+	let generation = first.items()[0].generation;
+	assert_eq!(second.items()[0].generation, generation);
 	assert!(first.items()[0].upload && second.items()[0].upload);
 	let first = rig.upload(first, bytes).await;
 	let second = rig.upload(second, bytes).await;
 	assert!(first.items()[0].uploaded && second.items()[0].uploaded);
-	assert_eq!(
-		rig.blobs.inner.generations("acme", d),
-		vec![Some(generation)]
-	);
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![generation]);
 
 	// The first writer gives up. The reaper releases its row but keeps the
 	// object, which the second writer still needs.
@@ -1081,21 +1176,15 @@ async fn expired_reservations_release_only_generations_no_writer_shares(
 		vec![(second.items()[0].id.unwrap(), Some(generation.get()))]
 	);
 	assert_eq!(rig.markers("acme").await, 0);
-	assert_eq!(
-		rig.blobs.inner.generations("acme", d),
-		vec![Some(generation)]
-	);
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![generation]);
 	let promoted = rig.promote(&second).await.unwrap();
 	assert_eq!(promoted.catalogued, vec![d]);
-	assert_eq!(rig.catalogued("acme", d).await, Some(Some(generation)));
+	assert_eq!(rig.catalogued("acme", d).await, Some(generation));
 	assert_eq!(rig.used("acme").await, size);
 	assert!(rig.reservations("acme").await.is_empty());
 	// The promoted reservation is gone, so a late reaper pass changes nothing.
 	rig.reap().await;
-	assert_eq!(
-		rig.blobs.inner.generations("acme", d),
-		vec![Some(generation)]
-	);
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![generation]);
 
 	// An abandoned upload nobody shares is deleted by exactly its generation.
 	let lone = b"abandoned by its only writer";
@@ -1141,10 +1230,10 @@ async fn tenants_never_share_a_marker_or_a_generation_key(#[future] database: Da
 	gate.release.notify_one();
 	assert!(timeout(WAIT, collector).await.unwrap().unwrap().unwrap());
 	assert!(rig.blobs.inner.generations("acme", d).is_empty());
-	assert_eq!(rig.blobs.inner.generations("globex", d), vec![Some(globex)]);
+	assert_eq!(rig.blobs.inner.generations("globex", d), vec![globex]);
 	assert_eq!(rig.used("acme").await, 0);
 	assert_eq!(rig.used("globex").await, size);
-	assert_eq!(rig.catalogued("globex", d).await, Some(Some(globex)));
+	assert_eq!(rig.catalogued("globex", d).await, Some(globex));
 }
 
 #[rstest::rstest]
@@ -1208,11 +1297,11 @@ async fn concurrent_promotes_near_the_limit_leave_one_recoverable_refusal(
 async fn a_pin_keeps_a_catalogued_blob_whose_owner_disappears(#[future] database: DatabaseFixture) {
 	let db = database.await;
 	let rig = rig(&db, &["acme"]).await;
-	let bytes = b"already catalogued under a legacy key";
+	let bytes = b"already catalogued for an object";
 	let d = digest(bytes);
-	let object = rig.legacy_object("acme", bytes).await;
-	assert_eq!(rig.catalogued("acme", d).await, Some(None));
-	assert_eq!(rig.blobs.inner.generations("acme", d), vec![None]);
+	let object = rig.object_publish("acme", bytes).await.unwrap();
+	let generation = rig.catalogued("acme", d).await.unwrap();
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![generation]);
 
 	// Without a surviving owner, an existing digest still gets a pin.
 	let pinned = rig
@@ -1220,21 +1309,22 @@ async fn a_pin_keeps_a_catalogued_blob_whose_owner_disappears(#[future] database
 		.await
 		.unwrap();
 	let item = &pinned.items()[0];
-	assert!(item.id.is_some() && !item.upload && item.generation.is_some());
+	assert!(item.id.is_some() && !item.upload);
+	assert_eq!(item.generation, generation);
 
 	// The digest's only owner disappears while collection runs.
 	rig.delete_rows("acme", "core_objects", Some(object)).await;
 	assert_eq!(rig.mark("acme", d).await, Collection::Retained);
-	assert_eq!(rig.blobs.inner.generations("acme", d), vec![None]);
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![generation]);
 	let promoted = rig.promote(&pinned).await.unwrap();
 	assert_eq!(promoted, staging::Promoted::default());
 	assert!(rig.reservations("acme").await.is_empty());
-	assert_eq!(rig.catalogued("acme", d).await, Some(None));
+	assert_eq!(rig.catalogued("acme", d).await, Some(generation));
 
 	// Only the pin protected it: once consumed without a durable owner, the
 	// blob is collectable again.
 	let marked = rig.marked("acme", d).await;
-	assert_eq!(marked.generation, None);
+	assert_eq!(marked.generation, generation);
 	assert!(rig.finish_later(marked).await.unwrap().unwrap());
 	assert!(rig.blobs.inner.generations("acme", d).is_empty());
 

@@ -138,7 +138,7 @@ impl BlobStore for Counting {
 		tenant: &str,
 		digest: Digest,
 		size: u64,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		input: BlobReader,
 	) -> aidash_application::Result<PutResult> {
 		self.put(digest).await;
@@ -151,7 +151,7 @@ impl BlobStore for Counting {
 		io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<BlobReader>> {
 		self.read(digest).await;
@@ -164,7 +164,7 @@ impl BlobStore for Counting {
 		io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> aidash_application::Result<bool> {
 		self.note();
 		self.inner.exists_at(io, tenant, digest, generation).await
@@ -174,7 +174,7 @@ impl BlobStore for Counting {
 		io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> aidash_application::Result<()> {
 		self.write().await;
 		self.inner.delete_at(io, tenant, digest, generation).await

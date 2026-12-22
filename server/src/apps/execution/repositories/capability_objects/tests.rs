@@ -2,7 +2,7 @@
 use super::{Runtime, digest};
 use crate::{
 	apps::execution::{
-		repositories::reclamation::{BlobReclamation, reclaim_blob},
+		repositories::blob_fencing::deletion::{self, Collection},
 		test_database::{DatabaseFixture, database},
 	},
 	database::native,
@@ -63,7 +63,7 @@ impl BlobStore for DelayedReceipt {
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
 		size: u64,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 		input: aidash_application::ports::blob_store::BlobReader,
 	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
 		let result = self
@@ -81,7 +81,7 @@ impl BlobStore for DelayedReceipt {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
 		self.inner
@@ -93,7 +93,7 @@ impl BlobStore for DelayedReceipt {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<bool> {
 		self.inner.exists_at(io, tenant, digest, generation).await
 	}
@@ -102,7 +102,7 @@ impl BlobStore for DelayedReceipt {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<()> {
 		self.inner.delete_at(io, tenant, digest, generation).await
 	}
@@ -186,10 +186,10 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		.unwrap();
 	let mut sweep = store.control_pool.begin(&scope).await.unwrap();
 	assert_eq!(
-		reclaim_blob(&store, &mut sweep, "acme", &hash)
+		deletion::mark_unreferenced(&mut sweep, "acme", &hash)
 			.await
 			.unwrap(),
-		BlobReclamation::Retained,
+		Collection::Retained,
 	);
 	sweep.commit().await.unwrap();
 	let (id, published) = sealed.publish_in(&mut *second, "acme").await.unwrap();
@@ -225,10 +225,10 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 	.expect("both physical reservations must eventually retire");
 	let mut sweep = store.control_pool.begin(&scope).await.unwrap();
 	assert_eq!(
-		reclaim_blob(&store, &mut sweep, "acme", &hash)
+		deletion::mark_unreferenced(&mut sweep, "acme", &hash)
 			.await
 			.unwrap(),
-		BlobReclamation::Retained,
+		Collection::Retained,
 	);
 	let owner = native::query_scalar::<String>(
 		&Query::select()

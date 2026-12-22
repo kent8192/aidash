@@ -1092,8 +1092,8 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	assert!(cached.3 > 44);
 	// Attachment objects are content-addressed blobs in the local store.
 	let blob = async |object: Uuid| {
-		let (tenant, digest): (String, String) =
-			sqlx::query_as("SELECT tenant, digest FROM core_objects WHERE id = $1")
+		let (tenant, digest, generation): (String, String, i64) =
+			sqlx::query_as("SELECT o.tenant, o.digest, b.storage_generation FROM core_objects o JOIN core_blobs b USING (tenant, digest) WHERE o.id = $1")
 				.bind(object)
 				.fetch_one(f.store.pool.fixture_driver())
 				.await
@@ -1106,10 +1106,11 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 			.join(aidash_server::capabilities::objects::digest(
 				tenant.as_bytes(),
 			))
-			.join("sha256")
+			.join("sha256-g")
 			.join(&digest[..2])
 			.join(&digest[2..4])
 			.join(&digest)
+			.join(format!("g{generation}"))
 	};
 	assert_eq!(tokio::fs::read(blob(cached.0).await).await.unwrap(), source);
 	let wav = tokio::fs::read(blob(cached.1).await).await.unwrap();

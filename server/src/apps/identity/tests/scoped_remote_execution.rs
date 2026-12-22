@@ -56,18 +56,21 @@ fn fixture_blob_path(f: &Federation, file: Uuid) -> std::path::PathBuf {
 		.storage
 		.join("tenants")
 		.join(aidash_server::capabilities::objects::digest(b"acme"))
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
 		.join(digest)
+		.join("g1")
 }
 async fn seed_fixture_blob(f: &Federation, file: Uuid) -> String {
 	let digest = aidash_server::capabilities::objects::digest(&file.as_bytes()[..4]);
-	sqlx::query("INSERT INTO core_blobs(tenant,digest,size) VALUES ('acme',$1,4)")
-		.bind(&digest)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	sqlx::query(
+		"INSERT INTO core_blobs(tenant,digest,size,storage_generation) VALUES ('acme',$1,4,1)",
+	)
+	.bind(&digest)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	let path = fixture_blob_path(f, file);
 	tokio::fs::create_dir_all(path.parent().unwrap())
 		.await

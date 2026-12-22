@@ -276,7 +276,7 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
 		size: u64,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 		input: aidash_application::ports::blob_store::BlobReader,
 	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
 		if let Some(whole) = &self.whole {
@@ -317,7 +317,7 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
 		self.inner
@@ -329,7 +329,7 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<bool> {
 		self.inner.exists_at(io, tenant, digest, generation).await
 	}
@@ -338,7 +338,7 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<()> {
 		self.inner.delete_at(io, tenant, digest, generation).await
 	}

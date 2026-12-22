@@ -1,7 +1,7 @@
 //! A transfer can outlive its admitting transaction. Its random reservation
 //! ID is a fencing token. Only the owner of a live token can exchange it for
 //! a reference, in the same transaction as the charge and the reference.
-use super::{Late, MAINTENANCE, Release, Runtime, Target, insert_blob};
+use super::{Late, MAINTENANCE, Placed, Release, Runtime, Target, Transfer, insert_blob};
 use crate::{
 	Error, Result,
 	apps::execution::repositories::blob_fencing,
@@ -92,7 +92,7 @@ async fn try_blob(
 pub(crate) struct Stored {
 	id: Uuid,
 	hash: String,
-	target: Target,
+	placed: Placed,
 }
 
 struct Bound {
@@ -123,7 +123,7 @@ impl Drop for Reservation {
 				self.id,
 				self.bound.take().map(|bound| Late {
 					digest: bound.hash,
-					generation: bound.target.generation,
+					generation: bound.target.writes_at(),
 				}),
 			);
 		}
@@ -326,7 +326,7 @@ impl Reservation {
 				.value("digest", hash.to_owned())
 				.value_expr(
 					"storage_generation",
-					blob_fencing::generation_value(target.generation),
+					Expr::value(target.generation.get()).into(),
 				)
 				.value_expr("lease_until", deadline())
 				.and_where(self.owns())
@@ -360,13 +360,24 @@ impl Reservation {
 			.hash
 			.parse()
 			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		self.runtime
-			.store_verified(&self.tenant, digest, self.size as u64, bound.target, input)
+		let placed = self
+			.runtime
+			.store_verified(
+				Transfer {
+					pool: &self.pool,
+					tenant: &self.tenant,
+					reservation: self.id,
+					digest,
+					size: self.size as u64,
+					target: bound.target,
+				},
+				input,
+			)
 			.await?;
 		Ok(Stored {
 			id: self.id,
 			hash: bound.hash.clone(),
-			target: bound.target,
+			placed,
 		})
 	}
 
@@ -437,7 +448,11 @@ impl Reservation {
 			if size != self.size {
 				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 			}
-			if generation == stored.target.generation {
+			if stored
+				.placed
+				.settle(tx, &self.tenant, hash, generation)
+				.await?
+			{
 				self.consume(tx, Some(hash)).await?;
 			} else {
 				// Another writer catalogued the digest at its own generation
@@ -462,7 +477,7 @@ impl Reservation {
 				0,
 			)
 			.await?;
-		insert_blob(tx, &self.tenant, hash, self.size, stored.target.generation).await?;
+		insert_blob(tx, &self.tenant, hash, self.size, stored.placed.generation).await?;
 		Ok(stored.hash)
 	}
 }

@@ -1496,9 +1496,10 @@ backfilled to `object`, or `tus` when they carry a transfer ID. Staging
 reservations (`snapshot`, `checkpoint_tree`, `fold`, `stint_rebase`,
 `space_base`) must also name an `owner_id`, a digest, a lease and a positive
 `storage_generation`; object and tus reservations get theirs together with
-their digest, or none when the digest's catalogue row names the legacy key.
-`core_blobs.storage_generation` records the generation-scoped
-key a catalogued blob lives under (NULL is the legacy key).
+their digest. `core_blobs.storage_generation` names the generation-scoped key a
+catalogued blob lives under. It has no default and is `NOT NULL`: a store
+written by an earlier build is not supported, so the migration refuses a
+database that catalogues any blob. Create such a database again.
 `core_blob_deletions` holds one deleting marker per Tenant digest while a
 collector deletes one generation's object outside any transaction; it has the
 same forced Tenant row policy as the other blob tables. The server draws
@@ -1512,10 +1513,9 @@ start the new version. Raw SQL is used only for the row policy
 and the purpose backfill, which Reinhardt cannot express, and for the
 reverse-only preconditions. Before reversing, stop every writer and let
 collection finish: the downgrade refuses while any reservation bound to a
-generation, generation-keyed catalogue row or deleting marker remains, because
-an older binary reads only legacy keys and knows no markers. Every new blob is
-generation-keyed, so once the new version has stored one, go back by restoring
-the backup taken before the upgrade.
+generation, catalogued blob or deleting marker remains, because an older binary
+reads no generation keys and knows no markers. Once the new version has stored a
+blob, go back by restoring the backup taken before the upgrade.
 
 `execution/0311_checkpoint_trees` (after `execution/0310_blob_deletion_fencing`)
 and its state-only companion `execution/0312_checkpoint_trees_state` add

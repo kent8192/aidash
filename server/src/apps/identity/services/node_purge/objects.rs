@@ -1,6 +1,7 @@
 //! Physical files are erased while their exact database provenance still
 //! exists. No object row enters the generic metadata DELETE step.
 use super::*;
+use crate::apps::execution::repositories::blob_fencing::deletion;
 use aidash_domain::capabilities::operations::MountedFile;
 use aidash_domain::capabilities::reclamation::provisional_kind;
 use serde_json::Value;
@@ -261,13 +262,29 @@ async fn release_references(
 	tx.execute(&sql, convert_values(values)).await?;
 	Ok(())
 }
+/// One batch of the file step. `true` when nothing is left. A blob goes in two
+/// batches, so that a delete whose answer is lost can never reach a later copy
+/// of the same bytes (ADR 0239 §1a): the first commits a deleting marker and
+/// leaves it in `marked`, the second deletes the object it names. If the purge
+/// stops in between, the ordinary sweep finishes the marker.
 pub(super) async fn erase(
 	store: &Store,
 	tx: &mut native::Transaction,
 	owners: &Owners<'_>,
+	marked: &mut Option<deletion::Marked>,
 ) -> Result<bool> {
 	// Caller retains gate Share NOWAIT, policy/capacity/deletion locks and the
 	// recovery/preflight checks before this first filesystem operation.
+	if let Some(marked) = marked.take() {
+		let blobs = store.capabilities.blob_store().await?;
+		let object = marked.clone();
+		crate::database::provider_io::blob_io_beside_siblings(move |outside| {
+			Box::pin(async move { deletion::delete_marked(blobs.as_ref(), outside, &object).await })
+		})
+		.await?;
+		deletion::clear_in(tx, &marked).await?;
+		return Ok(false);
+	}
 	let batch = ids(&mut **tx, owners, OBJECT_BATCH).await?;
 	if batch.is_empty() {
 		// The object rows committed in earlier batches. Blob bytes are shared
@@ -278,25 +295,22 @@ pub(super) async fn erase(
 			OBJECT_BATCH,
 		)
 		.await?;
-		if digests.is_empty() {
-			return Ok(true);
-		}
 		// The purge driver commits each batch before the next: reclaim a single
 		// digest so object-store I/O never spans several quota updates.
-		let digest = &digests[0];
-		let reclaimed = crate::apps::execution::repositories::reclamation::reclaim_blob(
-			store,
-			tx,
-			owners.tenant,
-			digest,
-		)
-		.await?;
-		// A busy candidate belongs to the ordinary sweep; do not spin while
-		// retaining the Node purge's fencing locks.
-		return Ok(!matches!(
-			reclaimed,
-			crate::apps::execution::repositories::reclamation::BlobReclamation::Reclaimed
-		));
+		let Some(digest) = digests.first() else {
+			return Ok(true);
+		};
+		// A busy or retained candidate belongs to the ordinary sweep; do not
+		// spin while retaining the Node purge's fencing locks.
+		return Ok(
+			match deletion::mark_unreferenced(tx, owners.tenant, digest).await? {
+				deletion::Collection::Marked(fresh) => {
+					*marked = Some(fresh);
+					false
+				}
+				deletion::Collection::Retained | deletion::Collection::Busy => true,
+			},
+		);
 	}
 	release_references(&mut **tx, owners, &batch).await?;
 	for id in batch {

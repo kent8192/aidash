@@ -729,10 +729,10 @@ fn files_under(dir: &std::path::Path) -> usize {
 		.sum()
 }
 
-/// `Some(storage_generation)` when the Tenant's catalogue holds `digest`.
+/// The storage generation the Tenant's catalogue holds `digest` at.
 /// The Rig's own setup already catalogues other blobs.
-async fn catalogued(rig: &Rig, digest: &str) -> Option<Option<i64>> {
-	crate::database::native::query_as::<(String, Option<i64>)>(
+async fn catalogued(rig: &Rig, digest: &str) -> Option<i64> {
+	crate::database::native::query_as::<(String, i64)>(
 		&Query::select()
 			.columns(["digest", "storage_generation"])
 			.from("core_blobs")
@@ -761,7 +761,7 @@ async fn used_bytes(rig: &Rig) -> i64 {
 	.unwrap_or(0)
 }
 
-/// Whether any generation (or the legacy key) of `digest` is stored.
+/// Whether any generation of `digest` is stored.
 async fn stored(rig: &Rig, digest: &str) -> bool {
 	rig.store
 		.capabilities
@@ -805,7 +805,7 @@ async fn sweep_snapshot_publishes_its_stream_through_a_promoted_reservation(
 	assert_eq!(saved.digest.as_deref(), Some(digest.as_str()));
 	let row = catalogued(&rig, &digest).await;
 	assert!(
-		row.flatten().is_some_and(|generation| generation > 0),
+		row.is_some_and(|generation| generation > 0),
 		"a snapshot is catalogued at its storage generation: {row:?}"
 	);
 	assert!(snapshot_reservations(&rig).await.is_empty());
@@ -852,12 +852,14 @@ async fn sweep_snapshot_of_a_collected_digest_defers_without_leaving_bytes(
 					"tenant",
 					"digest",
 					"deletion_generation",
+					"storage_generation",
 					"size",
 					"catalogued",
 				])
 				.values_expr(vec![
 					Expr::value("acme").into(),
 					Expr::value(digest.clone()).into(),
+					Expr::value(1_i64).into(),
 					Expr::value(1_i64).into(),
 					Expr::value(payload.len() as i64).into(),
 					Expr::value(false).into(),
@@ -906,7 +908,7 @@ async fn sweep_snapshot_of_a_collected_digest_defers_without_leaving_bytes(
 	.unwrap();
 	outbox::run_layer_now(&rig.store, layer).await.unwrap();
 	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
-	assert!(catalogued(&rig, &digest).await.flatten().is_some());
+	assert!(catalogued(&rig, &digest).await.is_some());
 	assert!(snapshot_reservations(&rig).await.is_empty());
 	assert_eq!(files_under(&rig.blob_root().join("temporary")), 0);
 	assert_eq!(control.calls().len(), 2);
@@ -1005,44 +1007,39 @@ async fn sweep_snapshot_verifies_an_already_present_generation_before_promoting(
 	let (rig, _control, _server) = barrier_runner(&db, payload.clone(), false).await;
 	let layer = pending_snapshots(&rig, 1, "claim-a").await;
 	let rival = rival_reservation(&rig, &payload, true).await;
-	let generation = rival.items()[0].generation.unwrap();
+	let generation = rival.items()[0].generation;
 
 	outbox::run_layer_now(&rig.store, layer).await.unwrap();
 
 	// The snapshot shared the rival's generation, found its object already
 	// present, read it back and promoted it.
 	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
-	assert_eq!(
-		catalogued(&rig, &digest).await,
-		Some(Some(generation.get()))
-	);
+	assert_eq!(catalogued(&rig, &digest).await, Some(generation.get()));
 	assert_eq!(live_snapshot_reservations(&rig, layer).await, 0);
 	assert_eq!(files_under(&rig.blob_root().join("temporary")), 0);
 }
 
 /// A catalogue row whose object was lost does not prove a saved copy: the
-/// snapshot stores its bytes again before the last volume may go (ADR 0180).
+/// snapshot stores its bytes again before the last volume may go (ADR 0180),
+/// at a new generation, because a delete of the lost one may be under way.
 #[rstest::rstest]
-#[case::generation(false)]
-#[case::legacy(true)]
 #[tokio::test]
 async fn sweep_snapshot_stores_a_catalogued_digest_again_when_its_object_is_lost(
 	#[future] database: DatabaseFixture,
-	#[case] legacy: bool,
 ) {
 	let db = database.await;
 	let payload = tar(&[("notes.txt", b"catalogued, then lost")]);
 	let digest = crate::apps::execution::repositories::capability_objects::digest(&payload);
 	let (rig, _control, _server) = barrier_runner(&db, payload.clone(), false).await;
 	let layer = pending_snapshots(&rig, 1, "claim-a").await;
-	let generation = (!legacy).then_some(41_i64);
+	let lost = 41_i64;
 	sqlx::query(
 		"INSERT INTO core_blobs (tenant, digest, size, storage_generation) \
 		 VALUES ('acme', $1, $2, $3)",
 	)
 	.bind(&digest)
 	.bind(payload.len() as i64)
-	.bind(generation)
+	.bind(lost)
 	.execute(rig.store.pool.fixture_driver())
 	.await
 	.unwrap();
@@ -1054,11 +1051,11 @@ async fn sweep_snapshot_stores_a_catalogued_digest_again_when_its_object_is_lost
 	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
 	assert!(stored(&rig, &digest).await);
 	// The row names the key that holds the bytes, and nothing is charged twice.
-	let named = catalogued(&rig, &digest).await.flatten();
-	assert!(named.is_some());
-	if !legacy {
-		assert_eq!(named, generation);
-	}
+	let named = catalogued(&rig, &digest).await;
+	assert!(
+		named.is_some_and(|generation| generation != lost),
+		"{named:?}"
+	);
 	assert_eq!(used_bytes(&rig).await, before);
 	assert!(snapshot_reservations(&rig).await.is_empty());
 	assert_eq!(files_under(&rig.blob_root().join("temporary")), 0);
@@ -1082,11 +1079,11 @@ async fn sweep_snapshot_refuses_a_corrupt_already_present_generation(
 	// A rival reserved the digest but its generation's object holds other
 	// bytes: an unverified AlreadyPresent would catalogue them.
 	let rival = rival_reservation(&rig, &payload, false).await;
-	let generation = rival.items()[0].generation.unwrap();
+	let generation = rival.items()[0].generation;
 	let digest: Digest = crate::apps::execution::repositories::capability_objects::digest(&payload)
 		.parse()
 		.unwrap();
-	blobs.corrupt_for_test("acme", digest, Some(generation), b"tampered".to_vec());
+	blobs.corrupt_for_test("acme", digest, generation, b"tampered".to_vec());
 
 	outbox::run_layer_now(&rig.store, layer).await.unwrap();
 

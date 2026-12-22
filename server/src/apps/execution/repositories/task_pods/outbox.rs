@@ -11,7 +11,7 @@
 //! being verified therefore never holds the Space (#1716b).
 use super::*;
 use crate::apps::execution::models::task_pods::TaskLayerCommand;
-use crate::apps::execution::repositories::blob_fencing::staging;
+use crate::apps::execution::repositories::blob_fencing::{self, staging};
 use crate::database::sweep;
 use aidash_application::OutsideTx;
 use aidash_application::ports::blob_store::{
@@ -978,12 +978,7 @@ async fn run_layer(
 			}
 			let present = match digest.parse::<Digest>() {
 				Ok(digest) => {
-					store
-						.capabilities
-						.blob_store()
-						.await?
-						.exists(&current.layer.tenant, digest)
-						.await?
+					catalogued_copy_exists(store, current.layer.tenant.clone(), digest).await?
 				}
 				Err(_) => false,
 			};
@@ -1001,6 +996,31 @@ async fn run_layer(
 		// Server-only commands run inside `lifecycle::apply`.
 		_ => Ok(Outcome::Obsolete),
 	}
+}
+
+/// Whether the store still holds the generation the digest's catalogue row
+/// names. Another generation is no proof: nothing protects it.
+async fn catalogued_copy_exists(store: &Store, tenant: String, digest: Digest) -> Result<bool> {
+	let blobs = store.capabilities.blob_store().await?;
+	let pool = store.control_pool.clone();
+	crate::database::provider_io::blob_io_beside_siblings(move |outside| {
+		Box::pin(async move {
+			let scope = TenancyScope::tenant(&tenant)?;
+			let hash = digest.to_string();
+			let row = pool
+				.scoped_with(outside, &scope, async |tx| {
+					blob_fencing::catalogued(tx, &tenant, &hash).await
+				})
+				.await?;
+			let Some((_, generation)) = row else {
+				return Ok(false);
+			};
+			Ok(blobs
+				.exists_generation(outside, &tenant, digest, generation)
+				.await?)
+		})
+	})
+	.await
 }
 
 /// What staging a snapshot stream left for the command.
@@ -1073,16 +1093,18 @@ async fn stage_snapshot(
 				.get(digest)
 				.cloned()
 				.ok_or_else(|| Error::Internal("the snapshot's reservation is missing".into()))?;
-			let generation = reserved
-				.generation
-				.ok_or_else(|| Error::Internal("the snapshot's generation is missing".into()))?;
+			let mut generation = reserved.generation;
 			let renewal = staging::Renewal::start(&pool, outside, &reservations);
 			if !reserved.upload {
 				// Already catalogued: the reservation pins it. The last volume
 				// may be deleted once this snapshot is saved, so a catalogue
-				// row alone does not prove the copy (ADR 0180). While the pin
-				// holds, nothing collects the catalogued key.
-				match catalogued_copy(blobs.as_ref(), outside, &tenant, &reserved).await {
+				// row alone does not prove the copy (ADR 0180), and neither
+				// does another generation, which nothing protects. While the
+				// pin holds, nothing collects the catalogued one.
+				let present = blobs
+					.exists_generation(outside, &tenant, digest, generation)
+					.await;
+				let gone = match present {
 					Ok(true) => {
 						renewal.finish().await;
 						discard_staged(blobs.as_ref(), outside, staged).await;
@@ -1095,14 +1117,22 @@ async fn stage_snapshot(
 					// Its bytes are gone: store them again from this stream.
 					Ok(false) => {
 						tracing::warn!(layer_id = %layer_id, %digest, "a catalogued snapshot lost its bytes; storing it again");
+						staging::repair(&pool, outside, &mut reservations, digest)
+							.await
+							.map(|repair| generation = repair)
 					}
-					Err(error) => {
-						tracing::debug!(%error, layer_id = %layer_id, "Task Layer snapshot check failed");
-						renewal.finish().await;
-						discard_staged(blobs.as_ref(), outside, staged).await;
-						staging::abandon(&pool, outside, &reservations).await?;
-						return Ok(SnapshotStaging::Failed);
-					}
+					Err(error) => Err(error.into()),
+				};
+				if let Err(error) = gone {
+					tracing::debug!(%error, layer_id = %layer_id, "Task Layer snapshot check failed");
+					renewal.finish().await;
+					discard_staged(blobs.as_ref(), outside, staged).await;
+					staging::abandon(&pool, outside, &reservations).await?;
+					return Ok(if error.retryable() {
+						SnapshotStaging::Deferred
+					} else {
+						SnapshotStaging::Failed
+					});
 				}
 			}
 			// An object already at the reserved generation is not catalogued
@@ -1112,7 +1142,7 @@ async fn stage_snapshot(
 				Ok(PutResult::Inserted) => Ok(true),
 				Ok(PutResult::AlreadyPresent) => {
 					blobs
-						.verify_generation(outside, &tenant, digest, Some(generation), bytes)
+						.verify_generation(outside, &tenant, digest, generation, bytes)
 						.await
 				}
 				Err(error) => Err(error),
@@ -1147,23 +1177,6 @@ async fn stage_snapshot(
 		})
 	})
 	.await
-}
-
-/// Whether the object a pinned catalogue row names is stored.
-async fn catalogued_copy(
-	blobs: &dyn BlobStore,
-	outside: &mut OutsideTx,
-	tenant: &str,
-	pinned: &staging::Reserved,
-) -> aidash_application::Result<bool> {
-	if pinned.legacy {
-		// A row received from another Cell names no generation of that
-		// Cell's copy.
-		return blobs.exists(tenant, pinned.digest).await;
-	}
-	blobs
-		.exists_generation(outside, tenant, pinned.digest, pinned.generation)
-		.await
 }
 
 /// Remove a staged snapshot that will not be published. A failure leaves the

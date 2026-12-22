@@ -3,7 +3,9 @@
 // transactions. Reservations name their purpose, owner and storage
 // generation; catalogued blobs record the generation of their key; a durable
 // deleting marker per (tenant, digest) excludes new reservations while a
-// collector deletes one generation's object. Row policies and the backfill of
+// collector deletes one generation's object. No blob stored by an earlier
+// build has a generation, and none is supported: the NOT NULL column refuses a
+// database that holds one. Row policies and the backfill of
 // existing reservations need raw SQL; everything else is typed.
 use reinhardt::db::migrations::prelude::*;
 
@@ -29,7 +31,8 @@ pub(super) fn migration() -> Migration {
 		})
 		.add_operation(Operation::AddColumn {
 			table: "core_blobs".into(),
-			column: ColumnDefinition::new("storage_generation", FieldType::BigInteger),
+			column: ColumnDefinition::new("storage_generation", FieldType::BigInteger)
+				.with_not_null(true),
 			mysql_options: None,
 		})
 		.add_operation(Operation::CreateTable {
@@ -39,7 +42,8 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("digest", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("deletion_generation", FieldType::BigInteger)
 					.with_not_null(true),
-				ColumnDefinition::new("storage_generation", FieldType::BigInteger),
+				ColumnDefinition::new("storage_generation", FieldType::BigInteger)
+					.with_not_null(true),
 				ColumnDefinition::new("size", FieldType::BigInteger).with_not_null(true),
 				ColumnDefinition::new("catalogued", FieldType::Boolean).with_not_null(true),
 				ColumnDefinition::new("started_at", FieldType::TimestampTz)
@@ -65,9 +69,7 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::Check {
 					name: "core_blob_deletions_generations".into(),
-					expression: "deletion_generation > 0 \
-						AND (storage_generation IS NULL OR storage_generation > 0)"
-						.into(),
+					expression: "deletion_generation > 0 AND storage_generation > 0".into(),
 				},
 				Constraint::Check {
 					name: "core_blob_deletions_counts".into(),
@@ -109,13 +111,13 @@ pub(super) fn migration() -> Migration {
 			table: "core_blob_uploads".into(),
 			// Staging reservations are leased, owned, digest-bound and pinned to
 			// one storage generation from the start. Object and tus reservations
-			// get theirs with their digest; it stays NULL for a digest whose
-			// catalogue row names the legacy key.
+			// get theirs together with their digest.
 			constraint: Constraint::Check {
 				name: "core_blob_uploads_staging".into(),
 				expression: "CASE WHEN purpose IN ('object', 'tus') \
-					THEN owner_id IS NULL AND (storage_generation IS NULL \
-						OR storage_generation > 0 AND digest IS NOT NULL) \
+					THEN owner_id IS NULL \
+						AND (digest IS NULL) = (storage_generation IS NULL) \
+						AND (storage_generation IS NULL OR storage_generation > 0) \
 					ELSE owner_id IS NOT NULL AND digest IS NOT NULL \
 						AND lease_until IS NOT NULL AND storage_generation IS NOT NULL AND storage_generation > 0 \
 						AND tus_id IS NULL AND assembling IS NULL END"
@@ -126,7 +128,7 @@ pub(super) fn migration() -> Migration {
 			table: "core_blobs".into(),
 			constraint: Constraint::Check {
 				name: "core_blobs_storage_generation".into(),
-				expression: "storage_generation IS NULL OR storage_generation > 0".into(),
+				expression: "storage_generation > 0".into(),
 			},
 		})
 		.add_operation(Operation::CreateNamedIndex {

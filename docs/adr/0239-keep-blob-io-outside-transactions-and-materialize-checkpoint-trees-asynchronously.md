@@ -95,11 +95,10 @@ Prevent this at both the metadata layer and the physical object layer:
   active, new writers cannot adopt or promote that generation.
 - **Physical key generation isolation**: Store new objects under a
   generation-scoped physical key (`storage_generation` recorded on `core_blobs`
-  and `core_blob_uploads`, with read/delete fallback to legacy ungenerated keys
-  for existing objects). Every writer binds one, including Artifact and TUS
-  uploads: a new object is never stored under a legacy key again, because a
-  delayed `DELETE` may still name it. A generation is a random 62-bit number
-  and never reused. It is not a database sequence, because Cells with their own
+  and `core_blob_uploads`). Every catalogue row and every writer names one,
+  including Artifact and TUS uploads; there is no key without a generation, and
+  stores written by earlier builds are not supported (see the Compatibility
+  gate). A generation is a random 62-bit number and never reused. It is not a database sequence, because Cells with their own
   PostgreSQL ([ADR 0198](0198-cells-of-plain-postgresql.md))
   share one object storage and would draw the same number. A delayed `DELETE`
   targeting generation $g$ can therefore never delete a newer `PUT` at another
@@ -109,8 +108,15 @@ Prevent this at both the metadata layer and the physical object layer:
 - **Uncertain delete reconciliation**: If a worker crashes after issuing
   physical `DELETE` with an unknown outcome, the durable `deleting` row remains
   reconcilable by re-issuing idempotent `DELETE` for that exact
-  `storage_generation` before clearing the deleting state. Node purge also
-  deletes only the generation its catalogue row names.
+  `storage_generation` before clearing the deleting state. Node purge follows
+  the same protocol. It commits the marker with one of its transactions, and
+  deletes the object and clears the marker with the next, so that its own
+  fences, which exclude a Restore, still cover the delete.
+- **A lost object is repaired at a new generation**: A writer that finds a
+  catalogued object gone moves its reservation to a fresh generation, stores the
+  bytes there and points the catalogue row at it. It never writes the lost
+  generation again, because a `DELETE` of it may still be under way, and it
+  never accepts another generation as proof, because nothing protects that one.
 - **An upload that outlives its reservation**: A writer that finishes after its
   reservation expired, or after another writer catalogued another generation,
   records its own generation as an expired reservation. The same sweep then
@@ -516,7 +522,7 @@ and coordinated with `#2015` PR 4–8 and `#2016`:
 
 An older process does not know deleting markers, storage generations, Checkpoint
 Trees or the materialize command. It would republish a digest a collector is
-deleting, look for a generation-keyed object under its legacy key and fail to
+deleting, look for an object under a key without its generation and fail to
 read the command. Old and new versions therefore never run together. This is
 the upgrade order of [docs/orchestration.md](../orchestration.md), and a
 production update already drains and backs up this way
@@ -527,18 +533,22 @@ production update already drains and backs up this way
    That stops all readers, writers, collectors, purges and Node purges of the
    old version. The Runner never calls the BlobStore, so it is not part of the
    gate.
-3. Migrate, then start the new version everywhere. The migration neither moves
-   nor renames existing objects; they stay readable under their legacy keys.
-4. A `DELETE` the old version had already sent may still arrive later. It names a
-   legacy key, and no new object is ever stored under one.
+3. Migrate, then start the new version everywhere.
+
+Stores written by earlier builds are not supported. Those builds kept blobs
+under keys without a generation, which two Cells could share and which a delayed
+`DELETE` could still name. Aidash had no deployment when this was decided, so
+the new version has no path for such keys: the migration refuses a database that
+catalogues a blob without a generation. Create that database and its object
+storage again.
 
 Cells that share one object storage are upgraded together.
 
-Reversing the migration is possible only while no row carries a generation, no
-deleting marker is left and no materialize command or version under construction
-remains; the downgrade checks this and refuses otherwise. Every new blob is
-generation-keyed, so once the new version has stored one, go forward or restore
-the backup from step 1.
+Reversing the migration is possible only while no blob is catalogued, no
+reservation is bound to a generation, no deleting marker is left and no
+materialize command or version under construction remains; the downgrade checks
+this and refuses otherwise. Once the new version has stored a blob, go forward
+or restore the backup from step 1.
 
 ## Required Verification & Regressions
 
@@ -546,8 +556,8 @@ Before closing #2101 and #1903, automated tests and live verification must cover
 
 1. Concurrent GC, reservation expiry, duplicate `PUT`, delayed `DELETE` across
    generations and uncertain-delete recovery on the same `(tenant, digest)`.
-   This includes a delayed `DELETE` of a legacy key after the digest was stored
-   again, and two databases that share one object storage.
+   This includes a delayed `DELETE` of a generation after its digest was stored
+   again or repaired, and two databases that share one object storage.
 2. Cross-tenant identical digest isolation and concurrent promotes near quota
    limits (`QuotaBlocked` recovery without permanent `Failed`).
 3. Saving a newer checkpoint `C2`, Space Base Rebase, hand-over and wipe while

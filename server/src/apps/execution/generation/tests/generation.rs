@@ -387,10 +387,11 @@ async fn index_drive_path(store: &aidash_server::store::Store, path: &str) {
 	let digest = "a".repeat(64);
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("core_blobs"))
-		.columns(["tenant", "digest", "size"].map(Alias::new))
+		.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
 		.values_panic([
 			Expr::value("acme"),
 			Expr::value(&digest),
+			Expr::value(1_i64),
 			Expr::value(1_i64),
 		])
 		.build(PostgresQueryBuilder);

@@ -4360,8 +4360,8 @@ async fn upload_downgrade_preserves_expired_transfers_until_reclamation(
 
 /// ADR 0239: 0310 makes staging reservations name their purpose, owner,
 /// lease and generation, records catalogued generations and keeps deleting
-/// markers. Reversal refuses undrained state (an older binary reads only
-/// legacy keys and knows no markers) and otherwise round-trips, backfilling
+/// markers. Reversal refuses undrained state (an older binary reads no
+/// generation keys and knows no markers) and otherwise round-trips, backfilling
 /// the purpose of reservations written meanwhile.
 #[rstest]
 #[tokio::test]
@@ -4472,8 +4472,9 @@ async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
 			"blob_staging_requires_drain",
 		),
 		(
-			"INSERT INTO core_blob_deletions (tenant, digest, deletion_generation, size, catalogued) \
-			 VALUES ('acme', $1, 9, 3, false)",
+			"INSERT INTO core_blob_deletions \
+			 (tenant, digest, deletion_generation, storage_generation, size, catalogued) \
+			 VALUES ('acme', $1, 9, 7, 3, false)",
 			"DELETE FROM core_blob_deletions WHERE tenant = 'acme' AND digest = $1",
 			"blob_deletions_require_drain",
 		),
@@ -4548,6 +4549,28 @@ async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
 	.execute(&pool)
 	.await
 	.unwrap();
+	// A blob an earlier build stored has no generation, and no build reads its
+	// key any more: the upgrade refuses it instead of losing it.
+	sqlx::query("INSERT INTO core_blobs (tenant, digest, size) VALUES ('acme', $1, 3)")
+		.bind(digest)
+		.execute(&pool)
+		.await
+		.unwrap();
+	let before = recorded_keys(&fixture.connection).await;
+	let unsupported = executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		unsupported.to_string().contains("storage_generation"),
+		"{unsupported}"
+	);
+	assert_eq!(recorded_keys(&fixture.connection).await, before);
+	sqlx::query("DELETE FROM core_blobs WHERE tenant = 'acme' AND digest = $1")
+		.bind(digest)
+		.execute(&pool)
+		.await
+		.unwrap();
 	executor.apply_migrations(&[migration]).await.unwrap();
 	let purposes: Vec<(Uuid, String)> = sqlx::query_as(
 		"SELECT id, purpose FROM core_blob_uploads WHERE tenant = 'acme' ORDER BY purpose",

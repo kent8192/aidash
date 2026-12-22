@@ -2516,7 +2516,7 @@ async fn insert_upstream_source(
 		.unwrap();
 		let digest = "a".repeat(64);
 		sqlx::query(
-			"INSERT INTO core_blobs (tenant,digest,size) VALUES ('acme',$1,4) ON CONFLICT DO NOTHING",
+			"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ('acme',$1,4,1) ON CONFLICT DO NOTHING",
 		)
 		.bind(&digest)
 		.execute(driver)

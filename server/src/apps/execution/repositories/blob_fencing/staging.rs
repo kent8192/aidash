@@ -11,6 +11,8 @@
 //!    caller's lent `&mut OutsideTx` (or the snapshot path publishes its
 //!    staged object), and records which generations were proven. A
 //!    [`Renewal`] extends the leases for as long as that takes.
+//!    A writer that finds a pinned digest's object gone moves the pin to a new
+//!    generation with [`repair`] before it stores the bytes again.
 //! 3. [`promote`] runs in the caller's short transaction, takes no
 //!    `BlobStore`, re-verifies every reservation and catalogue row, registers
 //!    the new `core_blobs` rows with their generation and charges the quota,
@@ -22,7 +24,7 @@
 //! waits on this order.
 use super::{
 	catalogued, deleting_conflict, fresh_generation, lock_digest, publication_generation,
-	refuse_deleting,
+	rebind_lost, refuse_deleting, replace_lost,
 };
 use crate::{
 	Error, Result,
@@ -206,17 +208,17 @@ pub(crate) struct Reserved {
 	pub(crate) id: Option<Uuid>,
 	pub(crate) digest: Digest,
 	pub(crate) size: u64,
-	/// The generation the reservation is bound to (`None` only for an
-	/// owner-protected legacy blob).
-	pub(crate) generation: Option<StorageGeneration>,
+	/// The generation the reservation is bound to: the catalogued one of a
+	/// digest that is already stored, until [`repair`] moves it.
+	pub(crate) generation: StorageGeneration,
 	/// Not catalogued at reservation: its bytes must reach `generation`'s
 	/// key before promote.
 	pub(crate) upload: bool,
 	/// The bytes were proven at `generation`'s key by this batch.
 	pub(crate) uploaded: bool,
-	/// The catalogue row names the legacy key, so a pin's `generation` is not
-	/// where the bytes are.
-	pub(crate) legacy: bool,
+	/// The catalogued generation whose object was gone, so that [`repair`]
+	/// moved the pin to a new one. Promote points the catalogue row there.
+	pub(crate) lost: Option<StorageGeneration>,
 	pub(crate) owner: Option<SurvivingOwner>,
 }
 
@@ -251,12 +253,10 @@ impl Reservations {
 		self.items
 			.iter()
 			.filter(|item| item.upload && !item.uploaded)
-			.filter_map(|item| {
-				Some(PlannedUpload {
-					digest: item.digest,
-					size: item.size,
-					generation: item.generation?,
-				})
+			.map(|item| PlannedUpload {
+				digest: item.digest,
+				size: item.size,
+				generation: item.generation,
 			})
 			.collect()
 	}
@@ -273,7 +273,7 @@ impl Reservations {
 			.iter_mut()
 			.find(|item| item.digest == digest)
 			.ok_or(StagingError::ReservationChanged)?;
-		if !item.upload || item.generation != Some(generation) {
+		if !item.upload || item.generation != generation {
 			return Err(StagingError::ReservationChanged);
 		}
 		item.uploaded = true;
@@ -281,7 +281,7 @@ impl Reservations {
 	}
 
 	/// Record that a pinned digest, whose catalogued bytes were gone, was
-	/// stored again at the pin's generation. Promote points a legacy row there.
+	/// stored again at the generation [`repair`] moved the pin to.
 	pub(crate) fn record_repair(
 		&mut self,
 		digest: Digest,
@@ -290,7 +290,7 @@ impl Reservations {
 			.items
 			.iter_mut()
 			.find(|item| item.digest == digest)
-			.filter(|item| !item.upload && item.id.is_some())
+			.filter(|item| item.lost.is_some())
 			.ok_or(StagingError::ReservationChanged)?;
 		item.uploaded = true;
 		Ok(())
@@ -429,7 +429,7 @@ async fn reserve_in(
 	for item in chunk {
 		let hash = item.digest.to_string();
 		let size = size_column(item.size)?;
-		let (upload, generation, legacy) = match catalogued(tx, tenant, &hash).await? {
+		let (upload, generation) = match catalogued(tx, tenant, &hash).await? {
 			Some((stored, _)) if stored != size => return Err(StagingError::Integrity),
 			Some((_, generation)) => {
 				let named = match surviving.get(&item.digest) {
@@ -446,24 +446,15 @@ async fn reserve_in(
 						generation,
 						upload: false,
 						uploaded: false,
-						legacy: generation.is_none(),
+						lost: None,
 						owner: named,
 					});
 					continue;
 				}
-				// A temporary pin: the catalogued generation, or a fresh one
-				// for a legacy row (a pin writes bytes only to repair a lost copy).
-				(
-					false,
-					generation.unwrap_or_else(fresh_generation),
-					generation.is_none(),
-				)
+				// A temporary pin of the catalogued generation.
+				(false, generation)
 			}
-			None => (
-				true,
-				publication_generation(tx, tenant, &hash).await?,
-				false,
-			),
+			None => (true, publication_generation(tx, tenant, &hash).await?),
 		};
 		let id = Uuid::new_v4();
 		insert_reservation(
@@ -484,10 +475,10 @@ async fn reserve_in(
 			id: Some(id),
 			digest: item.digest,
 			size: item.size,
-			generation: Some(generation),
+			generation,
 			upload,
 			uploaded: false,
-			legacy,
+			lost: None,
 			owner: None,
 		});
 	}
@@ -569,6 +560,36 @@ pub(crate) async fn reserve(
 		}
 	}
 	Ok(reservations)
+}
+
+/// The object of a pinned digest is gone: commit the pin to a generation
+/// nothing used and return it. The caller stores the bytes there and calls
+/// [`Reservations::record_repair`]. The lost generation is never written again,
+/// because a delete of it may still be under way (ADR 0239 §1a).
+pub(crate) async fn repair(
+	pool: &Pool,
+	outside: &mut OutsideTx,
+	reservations: &mut Reservations,
+	digest: Digest,
+) -> std::result::Result<StorageGeneration, StagingError> {
+	let scope = TenancyScope::tenant(&reservations.tenant)?;
+	let tenant = reservations.tenant.clone();
+	let item = reservations
+		.items
+		.iter_mut()
+		.find(|item| item.digest == digest)
+		.filter(|item| !item.upload && item.lost.is_none())
+		.ok_or(StagingError::ReservationChanged)?;
+	let id = item.id.ok_or(StagingError::ReservationChanged)?;
+	let (lost, repair) = (item.generation, fresh_generation());
+	let hash = digest.to_string();
+	pool.scoped_with(outside, &scope, async |tx| {
+		rebind_lost(tx, &tenant, &hash, id, lost, repair).await
+	})
+	.await?;
+	item.generation = repair;
+	item.lost = Some(lost);
+	Ok(repair)
 }
 
 /// Extend every reservation's lease. Refuses when any already lapsed.
@@ -778,7 +799,7 @@ pub(crate) async fn promote(
 				let expected = (
 					Some(hash.clone()),
 					size,
-					item.generation.map(StorageGeneration::get),
+					Some(item.generation.get()),
 					reservations.purpose.as_str().to_owned(),
 					Some(reservations.owner),
 				);
@@ -803,18 +824,21 @@ pub(crate) async fn promote(
 					// the collector's generation-precise release.
 					superseded.extend(item.id);
 					promoted.superseded.push(item.digest);
-				} else if !item.upload && !item.legacy && generation != item.generation {
-					// The pinned key is no longer the catalogued one.
-					return Err(StagingError::ReservationChanged);
-				} else if item.legacy && item.uploaded {
-					if generation.is_none() {
-						rebind(tx, tenant, &hash, item.generation).await?;
+				} else if let Some(lost) = item.lost {
+					if !item.uploaded {
+						return Err(StagingError::ReservationChanged);
+					}
+					if generation == lost {
+						replace_lost(tx, tenant, &hash, lost, item.generation).await?;
 						consumed.extend(item.id);
 					} else {
 						// Another repair won; ours is redundant.
 						superseded.extend(item.id);
 						promoted.superseded.push(item.digest);
 					}
+				} else if generation != item.generation {
+					// The pinned key is no longer the catalogued one.
+					return Err(StagingError::ReservationChanged);
 				} else {
 					consumed.extend(item.id);
 				}
@@ -825,7 +849,6 @@ pub(crate) async fn promote(
 					// row vanished: the reservation no longer protects them.
 					return Err(StagingError::ReservationChanged);
 				}
-				let generation = item.generation.ok_or(StagingError::ReservationChanged)?;
 				native::query(
 					&Query::insert()
 						.into_table(Alias::new("core_blobs"))
@@ -834,7 +857,7 @@ pub(crate) async fn promote(
 							tenant.into(),
 							hash.clone().into(),
 							size.into(),
-							generation.get().into(),
+							item.generation.get().into(),
 						])
 						.map_err(|error| StagingError::Other(Error::Invalid(error)))?
 						.to_string(PostgresQueryBuilder),
@@ -872,28 +895,6 @@ pub(crate) async fn promote(
 		expire(tx, tenant, superseded).await?;
 	}
 	Ok(promoted)
-}
-
-/// Point a legacy catalogue row at the generation its lost bytes were stored
-/// again at. The caller holds the digest lock and read the row under it.
-async fn rebind(
-	tx: &mut Transaction,
-	tenant: &str,
-	digest: &str,
-	generation: Option<StorageGeneration>,
-) -> std::result::Result<(), StagingError> {
-	let generation = generation.ok_or(StagingError::ReservationChanged)?;
-	native::query(
-		&Query::update()
-			.table(Alias::new("core_blobs"))
-			.value(Alias::new("storage_generation"), generation.get())
-			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **tx)
-	.await?;
-	Ok(())
 }
 
 async fn expire(tx: &mut Transaction, tenant: &str, ids: Vec<Uuid>) -> Result<()> {
@@ -949,7 +950,8 @@ pub(crate) async fn abandon(
 			.await?;
 			for item in chunk {
 				let released = item.id.is_some_and(|id| !kept.contains(&id));
-				if released && (item.upload || item.uploaded) {
+				// A put that ended in an error may still have stored bytes.
+				if released && (item.upload || item.lost.is_some()) {
 					record_late(tx, reservations, item).await?;
 				}
 			}
@@ -973,7 +975,7 @@ async fn record_late(
 	{
 		return Ok(());
 	}
-	let (Some(id), Some(generation)) = (item.id, item.generation) else {
+	let Some(id) = item.id else {
 		return Ok(());
 	};
 	insert_reservation(
@@ -985,7 +987,7 @@ async fn record_late(
 			id,
 			digest: &hash,
 			size: size_column(item.size)?,
-			generation,
+			generation: item.generation,
 			lease: Duration::ZERO,
 		},
 	)
