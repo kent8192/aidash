@@ -417,19 +417,24 @@ impl Controller {
 			// A reader sees a session that still runs; only a stop fails.
 			return if reason.is_some() { ended } else { Ok(()) };
 		}
+		let mut stopping = Ok(());
 		if let Some(reason) = reason {
 			r["stop_pending"] = json!(true);
 			r["requested_stop_reason"] = json!(reason);
 			self.persist(r)?;
-			self.helper(&pod, &["stop", &id, &uid])
+			stopping = self
+				.helper(&pod, &["stop", &id, &uid])
 				.await
-				.map_err(|_| fail("stop_failed"))?;
+				.map(|_| ())
+				.map_err(|_| fail("stop_failed"));
 		}
+		// The helper refuses to stop a command that already ended, so its saved
+		// result counts even then. Without one the stop stays pending.
 		let Ok(result) = self.helper(&pod, &["result", &id]).await else {
-			return Ok(());
+			return stopping;
 		};
 		if !verified(r, &result) {
-			return Ok(());
+			return stopping;
 		}
 		for k in [
 			"status",
@@ -642,10 +647,11 @@ impl Controller {
 	}
 	async fn stop_python_interpreter(&self, mut session: Value, pod: &str, uid: &str) -> Reply<()> {
 		let session_op = field(&session, "operation_id")?.to_owned();
-		self.helper(pod, &["stop", &session_op, uid])
-			.await
-			.map_err(|_| fail("stop_failed"))?;
-		let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+		// A refused stop can mean that the interpreter already ended, so its result
+		// is read once.
+		let accepted = self.helper(pod, &["stop", &session_op, uid]).await.is_ok();
+		let wait = Duration::from_secs(if accepted { 15 } else { 0 });
+		let deadline = tokio::time::Instant::now() + wait;
 		loop {
 			if let Ok(result) = self.helper(pod, &["result", &session_op]).await
 				&& authentic(&session, &result)

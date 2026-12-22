@@ -81,6 +81,11 @@ pub struct Cluster {
 	port_busy: Arc<AtomicBool>,
 }
 impl Cluster {
+	/// End a command as its supervisor does: the result is saved, and nothing is
+	/// left to stop.
+	pub fn end_command(&self, id: &str) {
+		self.proofs.lock().unwrap().get_mut(id).unwrap().2 = true;
+	}
 	pub fn pending(&self, name: &str) {
 		let mut claims = self.claims.lock().unwrap();
 		let claim = claims.get_mut(name).unwrap();
@@ -502,8 +507,14 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains("aidash-acp") {
 			json!({"status":"stopped","reason":"cancelled"})
 		} else if r.command.get(1).is_some_and(|s| s == "stop") {
-			if let Some(proof) = self.proofs.lock().unwrap().get_mut(&r.command[2]) {
-				proof.2 = true;
+			let id = &r.command[2];
+			// A command that cannot be stopped keeps its supervisor.
+			let stuck = self.fail_stop_for.lock().unwrap().as_deref() == Some(id.as_str());
+			if let Some(proof) = self.proofs.lock().unwrap().get_mut(id)
+				&& std::mem::replace(&mut proof.2, true)
+				&& !stuck
+			{
+				return failed();
 			}
 			json!({"status":"stopped"})
 		} else if r.command.get(1).is_some_and(|s| s == "result") {
@@ -519,7 +530,7 @@ impl KubeTransport for Cluster {
 						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 					result
 				} else {
-					let mut result = json!({"operation_id":id,"run_id":run,"status":"stopped","stdout":"","stderr":"","exit_code":143,"truncated":false});
+					let mut result = json!({"operation_id":id,"run_id":run,"status":"stopped","stdout":"c2F2ZWQ=","stderr":"","exit_code":143,"truncated":false});
 					result["auth"] =
 						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 					result

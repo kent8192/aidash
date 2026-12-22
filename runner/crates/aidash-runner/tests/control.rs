@@ -1116,7 +1116,8 @@ async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
 
 	// Fourth case: the Runner ends before it saved the cell's result, and the next
 	// one cannot read it at first. A stop from outside waits like the follower, so
-	// the Pod and the result in it stay.
+	// the Pod and the result in it stay. The helper refuses every further stop of
+	// the ended cell, and its result is still saved.
 	let (cluster4, after, pod_name, session4_id, cell4_id) = abandon_cell(
 		&cases,
 		json!({"stop_pending": true, "requested_stop_reason": "stopped"}),
@@ -1124,6 +1125,7 @@ async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
 	.await;
 	*cluster4.fail_stop_for.lock().unwrap() = Some(session4_id.clone());
 	*cluster4.fail_result_for.lock().unwrap() = Some(cell4_id.clone());
+	cluster4.end_command(&cell4_id);
 	let server4 = Server::start(&cluster4, after.path()).await;
 	let python_stop = request("/python/stop");
 	for _ in 0..2 {
@@ -1140,6 +1142,26 @@ async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
 	let cell = command_record(after.path(), &cases[0]["body"], &cell4_id);
 	assert_eq!(cell["status"], "stopped", "{cell}");
 	assert_eq!(cell["exit_code"], 143);
+	assert_eq!(cell["stdout"], "c2F2ZWQ=");
+	assert_eq!(cell["stop_pending"], false);
+
+	// Fifth case: an interpreter that ended on its own needs no stop, so the Pod
+	// stays.
+	let (cluster5, after, pod_name, session5_id, _) = abandon_cell(
+		&cases,
+		json!({"status": "stopped", "exit_code": 143, "stop_pending": false}),
+	)
+	.await;
+	cluster5.end_command(&session5_id);
+	let _server = Server::start(&cluster5, after.path()).await;
+	timeout(Duration::from_secs(5), async {
+		while command_record(after.path(), &cases[0]["body"], &session5_id)["status"] != "stopped" {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the restarted Runner should save how the interpreter ended");
+	assert!(cluster5.get(&pod_name).await.unwrap().is_some());
 }
 /// The journal of a Runner that ended while it stopped the interpreter of an
 /// aborted cell. `cell` holds the changes to the cell's record. Returns the
