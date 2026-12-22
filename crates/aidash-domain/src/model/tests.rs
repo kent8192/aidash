@@ -208,27 +208,20 @@ fn input_formats_follow_the_model_wire_api() {
 	);
 }
 
+/// ADR 0251: the wire API decides neither modality nor Cache Mode. The slug
+/// allowlist still decides which models may declare explicit caching.
 #[test]
-fn responses_definitions_cannot_advertise_unsupported_input_or_explicit_caching() {
+fn responses_definitions_may_declare_audio_and_explicit_caching() {
 	let mut model = openrouter_model(Some("responses"));
 	model.modalities.push("audio".into());
-	assert!(
-		model
-			.validate_wire_api()
-			.unwrap_err()
-			.to_string()
-			.contains("audio")
-	);
-	model.modalities = vec!["text".into()];
 	model.model_id = "anthropic/claude-fixture".into();
 	model.cache_mode = Some(CacheMode::Explicit);
-	assert!(
-		model
-			.validate_wire_api()
-			.unwrap_err()
-			.to_string()
-			.contains("explicit")
-	);
+	model.validate_wire_api().unwrap();
+	model.validate_cache_mode().unwrap();
+	assert!(model.accepts_cache_breakpoints());
+	model.model_id = "google/gemini-fixture".into();
+	assert!(!model.accepts_cache_breakpoints());
+	assert!(model.validate_cache_mode().is_err());
 }
 
 #[rstest::rstest]
@@ -361,18 +354,19 @@ fn only_checked_routes_accept_breakpoints_or_default_to_them(
 }
 
 #[rstest::rstest]
-#[case::keyless_endpoint(|config: &mut serde_json::Value| {
-	config["endpoint"] = serde_json::json!("http://127.0.0.1:11434/v1");
-})]
-#[case::responses_api(|config: &mut serde_json::Value| {
-	config["wire_api"] = serde_json::json!("responses");
-})]
-fn other_transports_keep_the_omitted_cache_mode(#[case] change: fn(&mut serde_json::Value)) {
+#[case::keyless_endpoint("endpoint", "http://127.0.0.1:11434/v1", false)]
+#[case::chat_api("wire_api", "chat", true)]
+#[case::responses_api("wire_api", "responses", true)]
+fn the_route_and_not_the_wire_api_decides_the_default_cache_mode(
+	#[case] field: &str,
+	#[case] value: &str,
+	#[case] explicit: bool,
+) {
 	let mut config =
 		serde_json::to_value(cached_model("anthropic/claude-haiku-5.5", None)).unwrap();
-	change(&mut config);
+	config[field] = serde_json::json!(value);
 	let config: ModelConfig = serde_json::from_value(config).unwrap();
-	assert!(!config.explicit_cache_by_default());
+	assert_eq!(config.explicit_cache_by_default(), explicit);
 }
 
 #[rstest::rstest]

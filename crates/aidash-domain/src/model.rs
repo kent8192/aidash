@@ -386,11 +386,13 @@ impl ModelConfig {
 	/// by a Provider Credential. Plan Connections already use the Responses API,
 	/// and a Keyless endpoint has no such choice, so neither may declare one.
 	/// An explicit `chat` is accepted on a Provider Credential model because it
-	/// preserves today's bytes.
+	/// preserves today's bytes. Both APIs take the same modalities and Cache
+	/// Modes; [`Self::validate_cache_mode`] and the media routes decide those
+	/// (ADR 0251).
 	pub fn validate_wire_api(&self) -> Result<()> {
-		let Some(wire_api) = self.wire_api else {
+		if self.wire_api.is_none() {
 			return Ok(());
-		};
+		}
 		if self.uses_plan_connection() {
 			return Err(Error::Invalid(format!(
 				"model {} uses a Plan Connection, which already speaks the Responses API; wire_api must be omitted",
@@ -408,19 +410,6 @@ impl ModelConfig {
 				"model {} declares wire_api, which requires OpenRouter",
 				self.model_id
 			)));
-		}
-		if wire_api == WireApi::Responses {
-			if self.modalities.iter().any(|modality| modality == "audio") {
-				return Err(Error::Invalid(
-					"The OpenRouter Responses adapter does not accept audio input".into(),
-				));
-			}
-			if self.cache_mode == Some(CacheMode::Explicit) {
-				return Err(Error::Invalid(
-					"The OpenRouter Responses adapter does not support explicit prompt caching"
-						.into(),
-				));
-			}
 		}
 		Ok(())
 	}
@@ -481,8 +470,9 @@ impl ModelConfig {
 			.is_some_and(|route| IN_HISTORY_EXPOSURE_ROUTES.contains(&route))
 	}
 
-	/// Whether this route may receive `cache_control` breakpoints. Only an
-	/// OpenRouter route does; a Keyless endpoint never receives them (#1169).
+	/// Whether this route may receive cache breakpoints, over Chat or the
+	/// Responses API. Only an OpenRouter route does; a Keyless endpoint never
+	/// receives them (#1169).
 	pub fn accepts_cache_breakpoints(&self) -> bool {
 		self.is_openrouter()
 			&& self.cache_mode == Some(CacheMode::Explicit)
@@ -506,15 +496,13 @@ impl ModelConfig {
 	}
 
 	/// Whether a new definition of this model declares `explicit` when it names
-	/// no Cache Mode: an OpenRouter Chat route on an allowlisted slug. A keyless
-	/// endpoint may be anything, so it keeps the omitted default (ADR 0115).
+	/// no Cache Mode: an OpenRouter route on an allowlisted slug, over either
+	/// wire API (ADR 0251). A keyless endpoint may be anything, so it keeps the
+	/// omitted default (ADR 0115).
 	pub fn explicit_cache_by_default(&self) -> bool {
 		self.provider == "openrouter"
 			&& self.endpoint.starts_with("https://openrouter.ai/")
 			&& !self.uses_plan_connection()
-			&& self
-				.wire_api
-				.is_none_or(|wire_api| wire_api == WireApi::Chat)
 			&& EXPLICIT_CACHE_PREFIXES
 				.iter()
 				.any(|prefix| self.model_id.starts_with(prefix))

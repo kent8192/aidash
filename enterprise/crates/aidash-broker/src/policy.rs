@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use aidash_capability::Failure;
-use aidash_domain::provider::ContentPart;
+use aidash_domain::provider::{ContentPart, responses};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
@@ -82,16 +82,40 @@ impl<'de> Visitor<'de> for UniqueMembersVisitor {
 	}
 }
 
-/// Counts every `cache_control` key at any depth, whatever its value.
-fn count_cache_control(value: &Value) -> usize {
+/// Counts every key that marks a cache breakpoint at any depth, whatever its
+/// value: `cache_control`, and the `prompt_cache_breakpoint` that OpenRouter
+/// also reads on a block of either API.
+fn count_breakpoint_keys(value: &Value) -> usize {
 	match value {
 		Value::Object(fields) => fields
 			.iter()
-			.map(|(key, field)| usize::from(key == "cache_control") + count_cache_control(field))
+			.map(|(key, field)| {
+				usize::from(key == "cache_control" || key == responses::CACHE_BREAKPOINT_KEY)
+					+ count_breakpoint_keys(field)
+			})
 			.sum(),
-		Value::Array(values) => values.iter().map(count_cache_control).sum(),
+		Value::Array(values) => values.iter().map(count_breakpoint_keys).sum(),
 		_ => 0,
 	}
+}
+
+/// Admits a text part's breakpoint if it has one: exactly `marker` under `key`,
+/// with the signed authority, at most [`MAX_CACHE_BREAKPOINTS`] times a request.
+/// Neither spelling may name a lifetime, which would raise the cost.
+fn breakpoint(
+	part: &Value,
+	key: &str,
+	marker: &Value,
+	cache_breakpoints: bool,
+	breakpoints: &mut usize,
+) -> Result<(), Failure> {
+	if let Some(value) = part.get(key) {
+		*breakpoints += 1;
+		if !cache_breakpoints || *breakpoints > MAX_CACHE_BREAKPOINTS || value != marker {
+			return Err(Failure::ClaimViolation);
+		}
+	}
+	Ok(())
 }
 
 fn media(part: &Value) -> Result<ContentPart, Failure> {
@@ -204,12 +228,12 @@ pub(crate) fn embedding_input(input: Option<&Value>) -> Result<(), Failure> {
 /// at most four times; every other `cache_control` key is rejected.
 pub(crate) fn chat_input(value: &Value, cache_breakpoints: bool) -> Result<(), Failure> {
 	routing_fields(value)?;
-	// Each admitted breakpoint is counted below; any `cache_control` key left over
+	// Each admitted breakpoint is counted below; any breakpoint key left over
 	// sits somewhere else (tools, message level, non-text part, nested) and is rejected.
 	// JSON parsing bounds nesting; inspect keys, not ordinary message text.
 	let mut breakpoints = 0;
 	chat_messages(value, cache_breakpoints, &mut breakpoints)?;
-	if count_cache_control(value) != breakpoints {
+	if count_breakpoint_keys(value) != breakpoints {
 		return Err(Failure::ClaimViolation);
 	}
 	Ok(())
@@ -233,15 +257,13 @@ fn chat_messages(
 						if part.get("text").and_then(Value::as_str).is_none() {
 							return Err(Failure::ClaimViolation);
 						}
-						if let Some(control) = part.get("cache_control") {
-							*breakpoints += 1;
-							if !cache_breakpoints
-								|| *breakpoints > MAX_CACHE_BREAKPOINTS
-								|| control != &json!({"type": "ephemeral"})
-							{
-								return Err(Failure::ClaimViolation);
-							}
-						}
+						breakpoint(
+							part,
+							"cache_control",
+							&json!({"type": "ephemeral"}),
+							cache_breakpoints,
+							breakpoints,
+						)?;
 						continue;
 					}
 					media(part)?;
@@ -271,10 +293,26 @@ fn response_media(part: &Value) -> Result<ContentPart, Failure> {
 	ContentPart::from_media(mime, bytes).map_err(|_| Failure::ClaimViolation)
 }
 
+/// A Responses audio part is the nested Chat part and nothing else. The API
+/// also reads `audio_url`, a sibling `format` and a PCM `sample_rate`, which
+/// the adapter never sends, so they are outside the signed authority.
+fn response_audio(part: &Value) -> Result<ContentPart, Failure> {
+	let closed = |value: &Value, keys: [&str; 2]| {
+		value.as_object().is_some_and(|fields| {
+			fields.len() == keys.len() && keys.iter().all(|key| fields.contains_key(*key))
+		})
+	};
+	if !closed(part, ["type", "input_audio"]) || !closed(&part["input_audio"], ["data", "format"]) {
+		return Err(Failure::ClaimViolation);
+	}
+	media(part)
+}
+
 /// A Responses body may carry only model-visible messages and the client's own
-/// function calls. It has no `messages` field, and a breakpoint is allowed only
-/// on an `input_text` or `output_text` part, at most four times, exactly as in
-/// chat. Any other `cache_control` key is rejected below.
+/// function calls. It has no `messages` field. At most four breakpoints are
+/// allowed: `prompt_cache_breakpoint` on an `input_text` part, or
+/// `cache_control` on an `input_text` or `output_text` part. A breakpoint key
+/// anywhere else is rejected below.
 pub(crate) fn responses_input(
 	value: &Value,
 	cache_breakpoints: bool,
@@ -299,11 +337,10 @@ pub(crate) fn responses_input(
 						}
 					}
 					Some("function_call_output") => {
-						if item.get("call_id").and_then(Value::as_str).is_none()
-							|| item.get("output").and_then(Value::as_str).is_none()
-						{
+						if item.get("call_id").and_then(Value::as_str).is_none() {
 							return Err(Failure::ClaimViolation);
 						}
+						response_output(item.get("output"), cache_breakpoints, &mut breakpoints)?;
 					}
 					// Replayed provider items are model-authored history. They must
 					// stay inside the closed shape the inference adapter produces.
@@ -321,10 +358,47 @@ pub(crate) fn responses_input(
 		}
 		_ => return Err(Failure::ClaimViolation),
 	}
-	if count_cache_control(value) != breakpoints {
+	if count_breakpoint_keys(value) != breakpoints {
 		return Err(Failure::ClaimViolation);
 	}
 	Ok(())
+}
+
+/// A tool result is one string. A token that signs breakpoints also admits it
+/// as exactly one `input_text` part, the only shape that can carry a marker.
+fn response_output(
+	output: Option<&Value>,
+	cache_breakpoints: bool,
+	breakpoints: &mut usize,
+) -> Result<(), Failure> {
+	match output {
+		Some(Value::String(_)) => Ok(()),
+		Some(Value::Array(parts)) if cache_breakpoints => {
+			let [part] = parts.as_slice() else {
+				return Err(Failure::ClaimViolation);
+			};
+			let closed = part.as_object().is_some_and(|fields| {
+				fields.keys().all(|key| {
+					matches!(key.as_str(), "type" | "text")
+						|| key == responses::CACHE_BREAKPOINT_KEY
+				})
+			});
+			if !closed
+				|| part.get("type").and_then(Value::as_str) != Some("input_text")
+				|| part.get("text").and_then(Value::as_str).is_none()
+			{
+				return Err(Failure::ClaimViolation);
+			}
+			breakpoint(
+				part,
+				responses::CACHE_BREAKPOINT_KEY,
+				&responses::cache_breakpoint(),
+				cache_breakpoints,
+				breakpoints,
+			)
+		}
+		_ => Err(Failure::ClaimViolation),
+	}
 }
 
 fn response_message(
@@ -337,22 +411,33 @@ fn response_message(
 		Some(Value::Array(content)) => {
 			for part in content {
 				match part.get("type").and_then(Value::as_str) {
-					Some("input_text" | "output_text") => {
+					Some(kind @ ("input_text" | "output_text")) => {
 						if part.get("text").and_then(Value::as_str).is_none() {
 							return Err(Failure::ClaimViolation);
 						}
-						if let Some(control) = part.get("cache_control") {
-							*breakpoints += 1;
-							if !cache_breakpoints
-								|| *breakpoints > MAX_CACHE_BREAKPOINTS
-								|| control != &json!({"type": "ephemeral"})
-							{
-								return Err(Failure::ClaimViolation);
-							}
+						breakpoint(
+							part,
+							"cache_control",
+							&json!({"type": "ephemeral"}),
+							cache_breakpoints,
+							breakpoints,
+						)?;
+						// The API defines this marker for input parts only.
+						if kind == "input_text" {
+							breakpoint(
+								part,
+								responses::CACHE_BREAKPOINT_KEY,
+								&responses::cache_breakpoint(),
+								cache_breakpoints,
+								breakpoints,
+							)?;
 						}
 					}
 					Some("input_image") => {
 						response_media(part)?;
+					}
+					Some("input_audio") => {
+						response_audio(part)?;
 					}
 					_ => return Err(Failure::ClaimViolation),
 				}

@@ -208,7 +208,31 @@ impl FramedMessage {
 	}
 
 	fn mark_last_text(&mut self) -> bool {
-		match &mut self.content {
+		self.content.mark_last_text()
+	}
+}
+
+impl FramedContent {
+	/// Whether this content ends a cached prefix.
+	fn is_marked(&self) -> bool {
+		matches!(self, Self::Parts(parts) if parts.iter().any(
+			|part| matches!(part, FramedPart::Json(v) if v.get("cache_control").is_some())
+		))
+	}
+
+	/// Put one text string in a content array, the only shape a breakpoint
+	/// fits. Other content is already an array or has no text.
+	fn into_parts(self) -> Self {
+		match self {
+			Self::Text(text) => Self::Parts(vec![FramedPart::Json(
+				json!({"type": "text", "text": text}),
+			)]),
+			content => content,
+		}
+	}
+
+	fn mark_last_text(&mut self) -> bool {
+		match self {
 			FramedContent::Parts(parts) => {
 				if let Some(FramedPart::Json(val)) = parts
 					.iter_mut()
@@ -222,7 +246,7 @@ impl FramedMessage {
 			}
 			FramedContent::Text(text) => {
 				let text = std::mem::take(text);
-				self.content = FramedContent::Parts(vec![FramedPart::Json(json!({
+				*self = FramedContent::Parts(vec![FramedPart::Json(json!({
 					"type": "text",
 					"text": text,
 					"cache_control": cache_control(),
@@ -443,6 +467,11 @@ fn write_responses_media_part_exact(
 	part: &ContentPart,
 ) -> Result<()> {
 	match part {
+		// Both APIs take the same nested audio part.
+		ContentPart::Audio { .. } => write_chat_media_part_exact(writer, index, part)?,
+		ContentPart::Handle(handle) if handle.is_audio() => {
+			write_chat_media_part_exact(writer, index, part)?
+		}
 		ContentPart::Handle(handle) if handle.is_image() => {
 			writer.push_raw(br#"{"image_url":"data:"#);
 			writer.push_raw(handle.media_type.as_bytes());
@@ -512,7 +541,14 @@ fn write_framed_content_responses(
 				match part {
 					FramedPart::Json(v) => match v["type"].as_str() {
 						Some("text") => {
-							writer.push_raw(br#"{"text":"#);
+							writer.push_raw(b"{");
+							if v.get("cache_control").is_some() {
+								writer.push_json_str(responses::CACHE_BREAKPOINT_KEY)?;
+								writer.push_raw(b":");
+								writer.push_json_value(&responses::cache_breakpoint())?;
+								writer.push_raw(b",");
+							}
+							writer.push_raw(br#""text":"#);
 							writer.push_json_value(&v["text"])?;
 							writer.push_raw(br#","type":"input_text"}"#);
 						}
@@ -769,6 +805,7 @@ pub struct ResponsesWireControls<'a> {
 	pub reasoning_effort: Option<crate::model::ReasoningEffort>,
 	pub provider_preferences: Option<&'a Value>,
 	pub session_id: Option<&'a str>,
+	pub explicit_cache_only: bool,
 	pub streaming: bool,
 }
 
@@ -784,19 +821,34 @@ enum ResponsesItem {
 	},
 }
 
+impl ResponsesItem {
+	fn mark_last_text(&mut self) -> bool {
+		match self {
+			Self::Json(_) => false,
+			Self::Message { content, .. }
+			| Self::FunctionCallOutput {
+				output: content, ..
+			} => content.mark_last_text(),
+		}
+	}
+}
+
 /// Build single-source streaming wire segments for ChatGPT Plan Responses
 /// and OpenRouter Responses without cloning `ModelRequest` or media bytes.
 pub fn build_responses_wire_body(
 	request: &ModelRequest,
 	controls: &ResponsesWireControls<'_>,
 ) -> Result<WireBody> {
-	if request.content_parts.iter().any(|part| match part {
-		ContentPart::Audio { .. } => true,
-		ContentPart::Handle(h) => h.is_audio(),
-		_ => false,
-	}) {
+	if controls.is_plan
+		&& request.content_parts.iter().any(|part| match part {
+			ContentPart::Audio { .. } => true,
+			ContentPart::Handle(h) => h.is_audio(),
+			_ => false,
+		}) {
 		return Err(Error::Invalid("unsupported Responses input".into()));
 	}
+	// Plan usage has no cache markers; its adapter refuses such a request.
+	let breakpoints = !controls.is_plan && request.cache_breakpoints && request.context.caches();
 	let namespaced = controls.is_plan;
 	let replay_activity = !controls.is_plan;
 	let inline_tool_media = controls.is_plan;
@@ -808,7 +860,7 @@ pub fn build_responses_wire_body(
 				native,
 				&request.content_parts,
 				&request.media_anchors,
-				false,
+				breakpoints,
 				inline_tool_media,
 			));
 		}
@@ -823,6 +875,15 @@ pub fn build_responses_wire_body(
 		}
 	}
 
+	// Explicit mode reads only the breakpoints in the request, so the previous
+	// step's position is marked again, as on Chat (ADR 0115).
+	if breakpoints
+		&& controls.explicit_cache_only
+		&& let Some(assistant) = messages.iter().rposition(|m| m.role == "assistant")
+	{
+		mark_last_text_in(&mut messages[..assistant]);
+	}
+
 	let mut input: Vec<ResponsesItem> = Vec::new();
 	let instructions_text = format!(
 		"{}{}",
@@ -832,7 +893,7 @@ pub fn build_responses_wire_body(
 	if !instructions_text.is_empty() {
 		input.push(ResponsesItem::Json(json!({
 			"role": "developer",
-			"content": [{"type": "input_text", "text": instructions_text}],
+			"content": [responses::input_text(json!(instructions_text), breakpoints)],
 		})));
 	}
 	if request.in_history_exposure && !request.tools.is_empty() {
@@ -854,12 +915,16 @@ pub fn build_responses_wire_body(
 					namespaced,
 				)));
 			}
+			let marked = message.content.is_marked();
 			let notices = entry.notice_text();
 			if !notices.is_empty() {
 				input.push(ResponsesItem::Json(json!({
 					"role": "developer",
-					"content": [{"type": "input_text", "text": notices}],
+					"content": [responses::input_text(json!(notices), marked)],
 				})));
+			} else if marked {
+				// An entry that only adds tools has no text of its own to mark.
+				input.iter_mut().rev().any(ResponsesItem::mark_last_text);
 			}
 			continue;
 		}
@@ -925,7 +990,13 @@ pub fn build_responses_wire_body(
 			"tool" => {
 				input.push(ResponsesItem::FunctionCallOutput {
 					call_id: message.tool_call_id.unwrap_or_default(),
-					output: message.content,
+					// Every result of a marked request is an array, so moving
+					// the marker never changes the shape of an earlier result.
+					output: if breakpoints {
+						message.content.into_parts()
+					} else {
+						message.content
+					},
 				});
 			}
 			_ => return Err(Error::Invalid("unsupported Responses message role".into())),
@@ -989,6 +1060,9 @@ pub fn build_responses_wire_body(
 		}
 		if let Some(session) = controls.session_id {
 			fields.insert("session_id".into(), json!(session));
+		}
+		if controls.explicit_cache_only {
+			fields.insert("prompt_cache_options".into(), json!({"mode": "explicit"}));
 		}
 		if controls.streaming {
 			fields.insert("stream".into(), json!(true));
@@ -1234,6 +1308,7 @@ mod tests {
 						reasoning_effort: None,
 						provider_preferences: (!is_plan).then_some(&prefs),
 						session_id: Some("aidash-session-0123456789abcdef0123456789abcdef"),
+						explicit_cache_only: true,
 						streaming: true,
 					},
 				)
@@ -1247,8 +1322,236 @@ mod tests {
 				);
 				let parsed: Value = serde_json::from_slice(&resp_bytes).unwrap();
 				assert_eq!(parsed["model"], "example/responses");
+				let marked = parsed.to_string().contains(responses::CACHE_BREAKPOINT_KEY);
+				assert_eq!(marked, !is_plan, "a plan never receives a breakpoint");
+				assert_eq!(parsed.get("prompt_cache_options").is_some(), !is_plan);
 			}
 		}
+	}
+
+	fn openrouter_body(request: &ModelRequest, explicit_cache_only: bool) -> Value {
+		let body = build_responses_wire_body(
+			request,
+			&ResponsesWireControls {
+				model: "example/responses",
+				salt: None,
+				is_plan: false,
+				provider_tools: &[],
+				reasoning_passback: false,
+				reasoning_effort: None,
+				provider_preferences: None,
+				session_id: None,
+				explicit_cache_only,
+				streaming: false,
+			},
+		)
+		.unwrap();
+		let bytes = assemble(&body, &request.content_parts);
+		assert_eq!(
+			bytes.len() as u64,
+			body.content_length(&request.content_parts).unwrap()
+		);
+		serde_json::from_slice(&bytes).unwrap()
+	}
+
+	/// Indexes of the input items that carry a breakpoint, and their total.
+	fn marked_items(body: &Value) -> (Vec<usize>, usize) {
+		let items = body["input"].as_array().unwrap();
+		let marked = |item: &Value| item.to_string().contains(responses::CACHE_BREAKPOINT_KEY);
+		(
+			(0..items.len()).filter(|i| marked(&items[*i])).collect(),
+			body.to_string()
+				.matches(responses::CACHE_BREAKPOINT_KEY)
+				.count(),
+		)
+	}
+
+	/// One tool step per entry, after the Task attachment.
+	fn tool_steps(steps: usize) -> ModelRequest {
+		let mut request = sample_request_with_len(0);
+		request.content_parts.clear();
+		request.media_anchors.clear();
+		let ModelContext::Native(native) = &mut request.context else {
+			unreachable!()
+		};
+		let envelope = |text: String| Envelope {
+			source: Source::Step,
+			provenance: json!({}),
+			revision: None,
+			trust: crate::projection::native::Trust::Data,
+			content: json!(text),
+		};
+		native.attachments = vec![envelope("task".into())];
+		native.history = (0..steps)
+			.flat_map(|step| {
+				[
+					NativeMessage::Assistant {
+						text: None,
+						tool_calls: vec![ToolCall {
+							id: format!("c{step}"),
+							name: "read".into(),
+							arguments: json!({}),
+						}],
+						reasoning: None,
+					},
+					NativeMessage::Tool {
+						tool_call_id: format!("c{step}"),
+						envelope: envelope(format!("result {step}")),
+						media: vec![],
+					},
+				]
+			})
+			.collect();
+		request
+	}
+
+	/// ADR 0251: a tool loop ends on a `function_call_output`, whose string
+	/// has no place for a marker, so it becomes one `input_text` part.
+	#[test]
+	fn responses_breakpoints_close_the_head_and_the_latest_tool_result() {
+		let body = openrouter_body(&tool_steps(2), false);
+		// instructions, task, call, result, call, result, volatile
+		assert_eq!(marked_items(&body), (vec![0, 5], 2));
+		let input = body["input"].as_array().unwrap();
+		assert_eq!(input[0]["role"], "developer");
+		assert_eq!(input[5]["type"], "function_call_output");
+		assert_eq!(
+			input[5]["output"],
+			json!([{
+				"type":"input_text",
+				"text":input[5]["output"][0]["text"],
+				"prompt_cache_breakpoint":{"mode":"explicit"}
+			}])
+		);
+		assert!(!body.to_string().contains("cache_control"));
+		assert!(body.get("prompt_cache_options").is_none());
+
+		// Explicit mode also marks where the previous step ended.
+		let body = openrouter_body(&tool_steps(2), true);
+		assert_eq!(marked_items(&body), (vec![0, 3, 5], 3));
+		assert_eq!(body["prompt_cache_options"], json!({"mode":"explicit"}));
+	}
+
+	/// The next step moves the marker and changes nothing else in the prefix.
+	#[test]
+	fn a_moved_responses_breakpoint_keeps_the_earlier_items() {
+		fn unmarked(body: &Value) -> Vec<Value> {
+			let mut items = body["input"].as_array().unwrap().clone();
+			for item in &mut items {
+				for field in ["content", "output"] {
+					for part in item
+						.get_mut(field)
+						.and_then(Value::as_array_mut)
+						.into_iter()
+						.flatten()
+					{
+						part.as_object_mut()
+							.unwrap()
+							.remove(responses::CACHE_BREAKPOINT_KEY);
+					}
+				}
+			}
+			items
+		}
+		let (first, second) = (
+			unmarked(&openrouter_body(&tool_steps(2), false)),
+			unmarked(&openrouter_body(&tool_steps(3), false)),
+		);
+		// Everything before the volatile message.
+		assert_eq!(first[..6], second[..6]);
+	}
+
+	#[test]
+	fn an_unmarked_responses_request_keeps_string_tool_results() {
+		let mut request = tool_steps(1);
+		request.cache_breakpoints = false;
+		let body = openrouter_body(&request, false);
+		assert_eq!(marked_items(&body), (vec![], 0));
+		assert!(body["input"][3]["output"].is_string());
+	}
+
+	/// The sent bytes and the body that budgets, digests and diagnostics use
+	/// are built separately and must describe one request.
+	#[test]
+	fn the_streamed_responses_input_matches_the_accounted_one() {
+		let mut request = sample_request_with_len(8);
+		request.content_parts[1] = ContentPart::Audio {
+			format: "wav".into(),
+			bytes: b"RIFF0000WAVEfmt ".to_vec(),
+		};
+		let sent = openrouter_body(&request, false);
+		let accounted = responses::encoded_openrouter_input_body(&request).unwrap();
+		let sent = sent["input"].as_array().unwrap();
+		// The adapter leads with the instructions item.
+		assert_eq!(&sent[1..], accounted["input"].as_array().unwrap());
+		let audio: Vec<&Value> = sent
+			.iter()
+			.flat_map(|item| item["content"].as_array().into_iter().flatten())
+			.filter(|part| part["type"] == "input_audio")
+			.collect();
+		let data = base64::engine::general_purpose::STANDARD.encode(b"RIFF0000WAVEfmt ");
+		assert_eq!(
+			audio,
+			[&json!({"type":"input_audio","input_audio":{"data":data,"format":"wav"}})]
+		);
+	}
+
+	#[test]
+	fn plan_responses_still_refuse_audio() {
+		let mut request = sample_request_with_len(8);
+		request.content_parts[1] = ContentPart::Audio {
+			format: "wav".into(),
+			bytes: b"RIFF0000WAVE".to_vec(),
+		};
+		let error = build_responses_wire_body(
+			&request,
+			&ResponsesWireControls {
+				model: "example/responses",
+				salt: None,
+				is_plan: true,
+				provider_tools: &[],
+				reasoning_passback: true,
+				reasoning_effort: None,
+				provider_preferences: None,
+				session_id: None,
+				explicit_cache_only: false,
+				streaming: true,
+			},
+		)
+		.unwrap_err();
+		assert!(error.to_string().contains("unsupported Responses input"));
+	}
+
+	/// An Exposure Entry becomes an `additional_tools` item, which carries no
+	/// marker; its notices can, and otherwise the text before it does.
+	#[rstest::rstest]
+	#[case::notices(true)]
+	#[case::tools_only(false)]
+	fn an_exposure_entry_never_drops_the_responses_breakpoint(#[case] notices: bool) {
+		let mut request = tool_steps(1);
+		request.in_history_exposure = true;
+		let entry = crate::exposure::ExposureEntry {
+			generation: 0,
+			tools: request.tools.clone(),
+			skills: vec![],
+			withdrawn: if notices { vec!["old".into()] } else { vec![] },
+			available_again: vec![],
+		};
+		let ModelContext::Native(native) = &mut request.context else {
+			unreachable!()
+		};
+		native.history.push(NativeMessage::Exposure { entry });
+		let sent = openrouter_body(&request, false);
+		// instructions, head tools, task, call, result, added tools, [notices], volatile
+		assert_eq!(
+			marked_items(&sent),
+			(vec![0, if notices { 6 } else { 4 }], 2)
+		);
+		let accounted = responses::encoded_openrouter_input_body(&request).unwrap();
+		assert_eq!(
+			&sent["input"].as_array().unwrap()[1..],
+			accounted["input"].as_array().unwrap()
+		);
 	}
 
 	#[test]
