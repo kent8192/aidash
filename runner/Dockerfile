@@ -89,7 +89,7 @@ COPY --from=tools /build/runner/target/release/aidash-sandbox-tools /opt/aidash/
 # Accept probe.py or admission_probe.py from the selected sandbox source.
 COPY runner/[ap]*robe.py /opt/aidash/
 RUN cd /opt/aidash && mkdir -p ipython/profile_default/security ipython/profile_default/startup ipython/profile_default/log ipython/profile_default/pid
-COPY runner/isolated_worker.py runner/profile_io.py runner/journal_access.py runner/journal_client.py runner/script_exec.py runner/extract.py runner/documents.py runner/render_office.py runner/install.py /opt/aidash/
+COPY runner/isolated_worker.py runner/profile_io.py runner/journal_access.py runner/journal_client.py runner/script_exec.py runner/script_launch.py runner/extract.py runner/documents.py runner/render_office.py runner/install.py /opt/aidash/
 ENV PYTHONPATH=/opt/aidash/sdk/python
 ENV DENO_DIR=/opt/aidash/deno-cache
 COPY runner/sdk/python/aidash /opt/aidash/sdk/python/aidash
