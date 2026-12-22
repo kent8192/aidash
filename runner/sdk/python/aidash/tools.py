@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any
 
-from .client import AidashError, AppClient, get_client
+from .client import WAIT_TIMEOUT_SECONDS, AidashError, AppClient, get_client
 
 _QUERY_SCRIPT_TOOL = """
 query ScriptTool($node: String!, $id: String!, $version: String!) {
@@ -30,15 +30,13 @@ mutation CallScriptTool(
   $node: String!,
   $toolRef: String!,
   $input: JSON!,
-  $idempotencyKey: String,
-  $callChain: [String!]!
+  $idempotencyKey: String
 ) {
   callScriptTool(
     node: $node,
     toolRef: $toolRef,
     input: $input,
-    idempotencyKey: $idempotencyKey,
-    callChain: $callChain
+    idempotencyKey: $idempotencyKey
   ) {
     invocationId
     tool
@@ -81,10 +79,13 @@ def call(
     idempotency_key: str | None = None,
     *,
     node: str | None = None,
-    call_chain: Sequence[str] | None = None,
     client: AppClient | None = None,
 ) -> Any:
-    """Invoke a registered Script tool by exact version ref (e.g. `normalize-invoice@1.2.0`)."""
+    """Run a registered Script tool by exact version ref and return its output.
+
+    Raises `AidashError` when the call did not succeed. `code` is
+    `SCRIPT_TOOL_<STATUS>` and `details` is the whole call record.
+    """
     if not ref or not isinstance(ref, str):
         raise AidashError("tool ref is required (e.g. name@version)", code="INVALID")
     c = client or get_client()
@@ -93,20 +94,18 @@ def call(
         "toolRef": ref,
         "input": input,
         "idempotencyKey": idempotency_key,
-        "callChain": list(call_chain) if call_chain is not None else [],
     }
     result = c.graphql(
         _MUTATION_CALL_SCRIPT_TOOL,
         variables,
-        idempotency_key=idempotency_key,
+        timeout=WAIT_TIMEOUT_SECONDS,
     )["callScriptTool"]
-    if isinstance(result, dict):
-        if result.get("output") is not None:
-            return result["output"]
-        if (
-            "output" in result
-            and result.get("status") == "completed"
-            and result.get("error") is None
-        ):
-            return None
-    return result
+    status = result["status"]
+    if status != "succeeded":
+        reason = result.get("error") or f"the call is {status}"
+        raise AidashError(
+            f"Script tool {ref} did not succeed: {reason}",
+            code=f"SCRIPT_TOOL_{status.upper()}",
+            details=result,
+        )
+    return result["output"]

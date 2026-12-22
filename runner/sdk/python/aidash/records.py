@@ -366,7 +366,6 @@ def insert(
     node: str | None = None,
     collection_id: str | None = None,
     evidence: list[dict[str, Any]] | None = None,
-    idempotency_key: str | None = None,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
     """Insert a new Record via GraphQL `insertRecord`."""
@@ -377,11 +376,7 @@ def insert(
         "data": data,
         "evidence": evidence,
     }
-    return c.graphql(
-        _MUTATION_INSERT_RECORD,
-        variables,
-        idempotency_key=idempotency_key,
-    )["insertRecord"]
+    return c.graphql(_MUTATION_INSERT_RECORD, variables)["insertRecord"]
 
 
 def update(
@@ -393,7 +388,6 @@ def update(
     node: str | None = None,
     collection_id: str | None = None,
     evidence: list[dict[str, Any]] | None = None,
-    idempotency_key: str | None = None,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
     """Update a Record with RFC 7396 Merge Patch via GraphQL `updateRecord`."""
@@ -406,11 +400,7 @@ def update(
         "patch": patch,
         "evidence": evidence,
     }
-    return c.graphql(
-        _MUTATION_UPDATE_RECORD,
-        variables,
-        idempotency_key=idempotency_key,
-    )["updateRecord"]
+    return c.graphql(_MUTATION_UPDATE_RECORD, variables)["updateRecord"]
 
 
 def delete(
@@ -421,7 +411,6 @@ def delete(
     node: str | None = None,
     collection_id: str | None = None,
     evidence: list[dict[str, Any]] | None = None,
-    idempotency_key: str | None = None,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
     """Soft-delete a Record via GraphQL `deleteRecord`."""
@@ -433,11 +422,7 @@ def delete(
         "expectedVersion": expected_version,
         "evidence": evidence,
     }
-    return c.graphql(
-        _MUTATION_DELETE_RECORD,
-        variables,
-        idempotency_key=idempotency_key,
-    )["deleteRecord"]
+    return c.graphql(_MUTATION_DELETE_RECORD, variables)["deleteRecord"]
 
 
 def restore(
@@ -447,7 +432,6 @@ def restore(
     node: str | None = None,
     collection_id: str | None = None,
     evidence: list[dict[str, Any]] | None = None,
-    idempotency_key: str | None = None,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
     """Restore a soft-deleted Record via GraphQL `restoreRecord`."""
@@ -458,11 +442,7 @@ def restore(
         "id": record_id,
         "evidence": evidence,
     }
-    return c.graphql(
-        _MUTATION_RESTORE_RECORD,
-        variables,
-        idempotency_key=idempotency_key,
-    )["restoreRecord"]
+    return c.graphql(_MUTATION_RESTORE_RECORD, variables)["restoreRecord"]
 
 
 def batch(
@@ -471,7 +451,6 @@ def batch(
     *,
     node: str | None = None,
     collection_id: str | None = None,
-    idempotency_key: str | None = None,
     client: AppClient | None = None,
 ) -> list[dict[str, Any]]:
     """Execute atomic batch Record writes via GraphQL `batchWriteRecords`."""
@@ -481,8 +460,4 @@ def batch(
         **_collection_vars(collection, collection_id),
         "operations": list(operations),
     }
-    return c.graphql(
-        _MUTATION_BATCH_WRITE_RECORDS,
-        variables,
-        idempotency_key=idempotency_key,
-    )["batchWriteRecords"]
+    return c.graphql(_MUTATION_BATCH_WRITE_RECORDS, variables)["batchWriteRecords"]

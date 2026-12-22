@@ -417,7 +417,6 @@ export const records = {
         data: recordData,
         evidence: options.evidence,
       },
-      options.idempotencyKey,
     );
     return res.insertRecord;
   },
@@ -462,7 +461,6 @@ export const records = {
         patch,
         evidence: options.evidence,
       },
-      options.idempotencyKey,
     );
     return res.updateRecord;
   },
@@ -503,7 +501,6 @@ export const records = {
         expectedVersion,
         evidence: options.evidence,
       },
-      options.idempotencyKey,
     );
     return res.deleteRecord;
   },
@@ -540,7 +537,6 @@ export const records = {
         id,
         evidence: options.evidence,
       },
-      options.idempotencyKey,
     );
     return res.restoreRecord;
   },
@@ -573,7 +569,6 @@ export const records = {
         ...collectionVars(collection, options),
         operations,
       },
-      options.idempotencyKey,
     );
     return res.batchWriteRecords;
   },
@@ -654,6 +649,7 @@ export const events = {
         $topic: String!,
         $payload: JSON!,
         $key: String,
+        $idempotencyKey: String,
         $deliverAt: String
       ) {
         emitEvent(
@@ -661,6 +657,7 @@ export const events = {
           topic: $topic,
           payload: $payload,
           key: $key,
+          idempotencyKey: $idempotencyKey,
           deliverAt: $deliverAt
         ) {
           eventId
@@ -674,8 +671,8 @@ export const events = {
         topic,
         payload,
         key: options.key,
+        idempotencyKey: options.idempotencyKey,
       },
-      options.idempotencyKey,
     );
     return res.emitEvent;
   },
@@ -720,6 +717,7 @@ export const events = {
         $topic: String!,
         $payload: JSON!,
         $key: String,
+        $idempotencyKey: String,
         $deliverAt: String
       ) {
         emitEvent(
@@ -727,6 +725,7 @@ export const events = {
           topic: $topic,
           payload: $payload,
           key: $key,
+          idempotencyKey: $idempotencyKey,
           deliverAt: $deliverAt
         ) {
           eventId
@@ -740,9 +739,9 @@ export const events = {
         topic,
         payload,
         key: options.key,
+        idempotencyKey: options.idempotencyKey,
         deliverAt: resolvedDeliverAt,
       },
-      options.idempotencyKey,
     );
     return res.emitEvent;
   },
@@ -770,7 +769,6 @@ export const events = {
         topic,
         key,
       },
-      options.idempotencyKey,
     );
     return res.cancelEvent;
   },
@@ -818,6 +816,10 @@ export const tools = {
     return res.scriptTool;
   },
 
+  /**
+   * Runs the tool and returns its output. Throws `AidashError` when the call did
+   * not succeed: `code` is `SCRIPT_TOOL_<STATUS>`, `details` the call record.
+   */
   async call(
     ref: string,
     input: unknown,
@@ -835,15 +837,13 @@ export const tools = {
         $node: String!,
         $toolRef: String!,
         $input: JSON!,
-        $idempotencyKey: String,
-        $callChain: [String!]!
+        $idempotencyKey: String
       ) {
         callScriptTool(
           node: $node,
           toolRef: $toolRef,
           input: $input,
-          idempotencyKey: $idempotencyKey,
-          callChain: $callChain
+          idempotencyKey: $idempotencyKey
         ) {
           invocationId
           tool
@@ -861,24 +861,21 @@ export const tools = {
         toolRef: ref,
         input,
         idempotencyKey,
-        callChain: options.callChain ?? [],
       },
-      idempotencyKey,
     );
     const result = res.callScriptTool;
-    if (result && typeof result === "object") {
-      if (result.output !== null && result.output !== undefined) {
-        return result.output;
-      }
-      if (
-        "output" in result &&
-        result.status === "completed" &&
-        result.error === null
-      ) {
-        return null;
-      }
+    if (result.status !== "succeeded") {
+      throw new AidashError(
+        `Script tool ${ref} did not succeed: ${
+          result.error ?? `the call is ${result.status}`
+        }`,
+        {
+          code: `SCRIPT_TOOL_${result.status.toUpperCase()}`,
+          details: result,
+        },
+      );
     }
-    return result;
+    return result.output;
   },
 };
 
@@ -946,7 +943,6 @@ export const model = {
         }
       }`,
       { input: gqlInput },
-      idempotencyKey ?? options.retryKey,
     );
     const result = res.generateWithModel;
     if (schema !== undefined) {
@@ -1004,7 +1000,7 @@ function validateAgentTarget(options: AgentCallOptions): void {
 
 function buildAgentInput(
   node: string,
-  options: AgentCallOptions,
+  options: AgentCallOptions & { eventKey?: string },
 ): Record<string, unknown> {
   const gqlInput: Record<string, unknown> = {
     node,
@@ -1049,7 +1045,6 @@ export const agent = {
         input: buildAgentInput(client.resolveNode(options.node, true), options),
         timeoutSecs: options.timeoutSecs,
       },
-      options.idempotencyKey,
     );
     if (
       options.outputSchema !== undefined &&
@@ -1082,7 +1077,6 @@ export const agent = {
       {
         input: buildAgentInput(client.resolveNode(options.node, true), options),
       },
-      options.idempotencyKey,
     );
     return res.startAgent;
   },
@@ -1162,9 +1156,6 @@ export const log = {
       );
     }
     const gqlInput: Record<string, unknown> = { level, message };
-    if (options.invocationId !== undefined) {
-      gqlInput.invocationId = options.invocationId;
-    }
     if (options.fields !== undefined) {
       gqlInput.fields = options.fields;
     }

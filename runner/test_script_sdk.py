@@ -68,7 +68,7 @@ _SCRIPT_SCHEMA_CONTRACT: dict[str, dict[str, Any]] = {
     "callScriptTool": {
         "op": "mutation",
         "required_args": {"node", "toolRef", "input"},
-        "allowed_args": {"node", "toolRef", "input", "idempotencyKey", "callChain"},
+        "allowed_args": {"node", "toolRef", "input", "idempotencyKey"},
         "allowed_fields": {
             "invocationId",
             "tool",
@@ -76,7 +76,7 @@ _SCRIPT_SCHEMA_CONTRACT: dict[str, dict[str, Any]] = {
             "deduplicated",
             "replay",
             "imageDigest",
-            "output",  # Track 2B adds pub output: Option<Json<Value>>
+            "output",
             "error",
             "logs",
         },
@@ -118,7 +118,6 @@ _SCRIPT_SCHEMA_CONTRACT: dict[str, dict[str, Any]] = {
             "title",
             "prompt",
             "outputSchema",
-            "eventKey",
             "threadId",
             "idempotencyKey",
         },
@@ -165,7 +164,7 @@ _SCRIPT_SCHEMA_CONTRACT: dict[str, dict[str, Any]] = {
     "emitEvent": {
         "op": "mutation",
         "required_args": {"node", "topic", "payload"},
-        "allowed_args": {"node", "topic", "payload", "key", "deliverAt"},
+        "allowed_args": {"node", "topic", "payload", "key", "idempotencyKey", "deliverAt"},
         "allowed_fields": {"eventId", "delayed", "deliverAt", "receivers"},
     },
     "cancelEvent": {
@@ -179,7 +178,7 @@ _SCRIPT_SCHEMA_CONTRACT: dict[str, dict[str, Any]] = {
         "required_args": {"input"},
         "allowed_args": {"input"},
         "input_required": {"level", "message"},
-        "input_allowed": {"invocationId", "level", "message", "fields"},
+        "input_allowed": {"level", "message", "fields"},
         "allowed_fields": {"recorded", "timestamp"},
     },
     # Read-only Aidash data queries mirrored from server/src/apps/collections/graphql.rs (#1866).
@@ -542,7 +541,6 @@ class _MockAppApiServer:
                         "method": "POST",
                         "path": self.path,
                         "auth": self.headers.get("Authorization"),
-                        "idempotency_key": self.headers.get("Idempotency-Key"),
                         "body": body,
                     }
                 )
@@ -930,14 +928,14 @@ class _MockAppApiServer:
                     }
                 if validated_name == "callScriptTool":
                     if "output" not in selection:
-                        raise AssertionError("callScriptTool must select 'output' (Track 2B)")
+                        raise AssertionError("callScriptTool must select 'output'")
                     if self.call_script_tool_override is not None:
                         return {"callScriptTool": self.call_script_tool_override}
                     return {
                         "callScriptTool": {
                             "invocationId": "01950000-0000-7000-8000-000000000001",
                             "tool": variables["toolRef"],
-                            "status": "completed",
+                            "status": "succeeded",
                             "deduplicated": False,
                             "replay": "read_only",
                             "imageDigest": "sha256:img-1",
@@ -968,7 +966,7 @@ class _MockAppApiServer:
                             "runId": "run-1",
                             "status": "completed",
                             "eventTopic": None,
-                            "eventKey": inp.get("eventKey"),
+                            "eventKey": None,
                             "output": {"approved": True, "answer": "done"},
                             "outputText": '{"approved":true,"answer":"done"}',
                             "topologyParticipantAdded": False,
@@ -1065,12 +1063,11 @@ class ScriptSdkTest(unittest.TestCase):
                 3,
             )
             self.assertEqual(
-                aidash.data.records.insert("invoices", {"invoice_id": "INV-1"}, idempotency_key="idem-ins")["version"],
+                aidash.data.records.insert("invoices", {"invoice_id": "INV-1"})["version"],
                 1,
             )
-            self.assertEqual(self.api.requests[-1]["idempotency_key"], "idem-ins")
             self.assertEqual(
-                aidash.data.records.update("invoices", "rec-1", 1, {"status": "paid"}, idempotency_key="idem-upd")["version"],
+                aidash.data.records.update("invoices", "rec-1", 1, {"status": "paid"})["version"],
                 2,
             )
             self.assertEqual(aidash.data.records.delete("invoices", "rec-1", 2)["version"], 3)
@@ -1135,15 +1132,14 @@ class ScriptSdkTest(unittest.TestCase):
                     "normalize-invoice@1.2.0",
                     {"raw": "inv 42"},
                     idempotency_key="idem-t",
-                    call_chain=["parent@1.0.0"],
                 ),
                 {"invoice_id": "INV-42"},
             )
-            # Track 2B: output == None on completed returns None; on non-completed returns full result object.
-            self.api.call_script_tool_override = {
+            self.assertEqual(self.api.requests[-1]["body"]["variables"]["idempotencyKey"], "idem-t")
+            record = {
                 "invocationId": "01950000-0000-7000-8000-000000000002",
                 "tool": "normalize-invoice@1.2.0",
-                "status": "completed",
+                "status": "succeeded",
                 "deduplicated": False,
                 "replay": "read_only",
                 "imageDigest": "sha256:img-1",
@@ -1151,20 +1147,21 @@ class ScriptSdkTest(unittest.TestCase):
                 "error": None,
                 "logs": [],
             }
+            self.api.call_script_tool_override = record
             self.assertIsNone(aidash.tools.call("normalize-invoice@1.2.0", {"raw": "null"}))
-            self.api.call_script_tool_override = {
-                "invocationId": "01950000-0000-7000-8000-000000000003",
-                "tool": "normalize-invoice@1.2.0",
-                "status": "running",
-                "deduplicated": False,
-                "replay": "idempotent",
-                "imageDigest": "sha256:img-1",
-                "output": None,
-                "error": None,
-                "logs": [],
-            }
-            pending = aidash.tools.call("normalize-invoice@1.2.0", {"raw": "pending"})
-            self.assertEqual(pending["status"], "running")
+            # A call that did not succeed is an error, never a value the script goes on with.
+            for status, reason in (
+                ("failed", "exit status 1"),
+                ("cancelled", None),
+                ("uncertain", None),
+                ("running", None),
+            ):
+                self.api.call_script_tool_override = {**record, "status": status, "error": reason, "imageDigest": None}
+                with self.assertRaises(aidash.AidashError) as failed:
+                    aidash.tools.call("normalize-invoice@1.2.0", {"raw": "x"})
+                self.assertEqual(failed.exception.code, f"SCRIPT_TOOL_{status.upper()}")
+                self.assertEqual(failed.exception.details["status"], status)
+                self.assertIn(reason or status, str(failed.exception))
             self.api.call_script_tool_override = None
 
             self.assertEqual(
@@ -1223,7 +1220,6 @@ class ScriptSdkTest(unittest.TestCase):
             written = aidash.log.write(
                 "info",
                 "recorded step",
-                invocation_id="01950000-0000-7000-8000-000000000001",
                 fields={"step": 1},
             )
             self.assertTrue(written["recorded"])
@@ -1319,7 +1315,7 @@ class ScriptSdkTest(unittest.TestCase):
         self.assertEqual(json.loads(r_tg.stdout)["version"], "1.2.0")
 
         r_tc = subprocess.run(
-            [str(SDK_BIN), "tools", "call", "--ref", "normalize-invoice@1.2.0", "--input", '{"raw":"a"}', "--call-chain", '["p@1.0.0"]'],
+            [str(SDK_BIN), "tools", "call", "--ref", "normalize-invoice@1.2.0", "--input", '{"raw":"a"}'],
             env=base_env,
             capture_output=True,
             text=True,
@@ -1382,7 +1378,7 @@ class ScriptSdkTest(unittest.TestCase):
         self.assertEqual(json.loads(r_ags.stdout)["eventKey"], "ek-cli")
 
         r_lw = subprocess.run(
-            [str(SDK_BIN), "log", "write", "info", "cli log", "--invocation-id", "01950000-0000-7000-8000-000000000001", "--data", '{"step":2}'],
+            [str(SDK_BIN), "log", "write", "info", "cli log", "--data", '{"step":2}'],
             env=base_env,
             capture_output=True,
             text=True,
@@ -1479,7 +1475,7 @@ class ScriptSdkTest(unittest.TestCase):
             "const modOut = await aidash.model.generate('m@1.0.0', 'hi', { type: 'object', required: ['category'] });\n"
             "const ag = await aidash.agent.run({ agent: 'rev@1.0.0', title: 'Review', prompt: 'Check' });\n"
             "const agStart = await aidash.agent.start({ policyId: 'auto', reason: 'Draft', title: 'Draft', prompt: 'Write', eventKey: 'ek-1' });\n"
-            "const lw = await aidash.log.write('info', 'ts log', { invocationId: '01950000-0000-7000-8000-000000000001', fields: { ok: true } });\n"
+            "const lw = await aidash.log.write('info', 'ts log', { fields: { ok: true } });\n"
             "const out = { me, notice, total: page.total, tasks: (tasks as { total: number }).total, runs: (runs as { total: number }).total, driveFileVersion: (drive as { files: { version: number }[] }).files[0].version, member: (people as { members: { subject: string }[] }).members[0].subject, duties: (duties as { total: number }).total, decisions: (decisions as { total: number }).total, spend: (spend as { total: number }).total, settings, bytesLen: bytes.length, streamLen, ev, evLater, evCancel, toolInfoId: toolInfo.id, toolOut, modOut, agStatus: ag.status, startKey: agStart.eventKey, logRecorded: lw.recorded };\n"
             "console.log(JSON.stringify(out));\n"
         )

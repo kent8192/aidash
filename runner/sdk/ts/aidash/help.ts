@@ -28,11 +28,11 @@ Effects: records:read (query/get/versions/aggregate), records:write (insert/upda
   data.records.get(collection, id, { node, includeDeleted })
   data.records.versions(collection, recordId, { node, limit, offset })
   data.records.aggregate(collection, aggregates, { node, filter, groupBy })
-  data.records.insert(collection, data, { node, evidence, idempotencyKey })
-  data.records.update(collection, id, expectedVersion, patch, { node, evidence, idempotencyKey })
-  data.records.delete(collection, id, expectedVersion, { node, evidence, idempotencyKey })
-  data.records.restore(collection, id, { node, evidence, idempotencyKey })
-  data.records.batch(collection, operations, { node, idempotencyKey })
+  data.records.insert(collection, data, { node, evidence })
+  data.records.update(collection, id, expectedVersion, patch, { node, evidence })
+  data.records.delete(collection, id, expectedVersion, { node, evidence })
+  data.records.restore(collection, id, { node, evidence })
+  data.records.batch(collection, operations, { node })
 
 Updates use RFC 7396 Merge Patch.
 `,
@@ -40,12 +40,12 @@ Updates use RFC 7396 Merge Patch.
 
   events.send(topic, payload, { node?, key?, idempotencyKey? })
   events.sendLater(topic, payload, { key, delaySeconds | deliverAt, node?, idempotencyKey? })
-  events.cancel(topic, key, { node?, idempotencyKey? })
+  events.cancel(topic, key, { node? })
 `,
   tools: `aidash.tools — Inspect and call pinned registered Script tools (#1657)
 
   tools.get(id, version, { node? })
-  tools.call("normalize-invoice@1.2.0", input, idempotencyKey?, { node?, callChain? })
+  tools.call("normalize-invoice@1.2.0", input, idempotencyKey?, { node? })
 `,
   model: `aidash.model — Single-shot catalog-approved model call (#1657)
 
@@ -58,8 +58,8 @@ When AIDASH_SDK_MOCK_MODELS is set, responses are consumed FIFO with zero networ
 
 Declared Effect: agent:<name|policy>
 
-  agent.run({ agent, title, prompt, outputSchema?, eventKey?, threadId?, node?, idempotencyKey?, timeoutSecs? })
-  agent.run({ policyId, reason?, draft?, title, prompt, outputSchema?, eventKey?, threadId?, node?, idempotencyKey?, timeoutSecs? })
+  agent.run({ agent, title, prompt, outputSchema?, threadId?, node?, idempotencyKey?, timeoutSecs? })
+  agent.run({ policyId, reason?, draft?, title, prompt, outputSchema?, threadId?, node?, idempotencyKey?, timeoutSecs? })
   agent.start({ agent, eventKey, title, prompt, outputSchema?, threadId?, node?, idempotencyKey? })
 `,
   notify: `aidash.notify — Notify the person this script acts for (#1866)
@@ -78,7 +78,7 @@ Declared Effect: notify (no recipient parameter)
   log.info(message, fields?)
   log.warn(message, fields?)
   log.error(message, fields?)
-  log.write(level, message, { invocationId?, fields? })
+  log.write(level, message, { fields? })
 `,
   effects: `Declared Effects (unified vocabulary for Script tools and apps, #1657 & #1866)
 

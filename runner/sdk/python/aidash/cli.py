@@ -98,7 +98,6 @@ def _build_parser() -> argparse.ArgumentParser:
     add_col_args(p_ri)
     p_ri.add_argument("--data", required=True)
     p_ri.add_argument("--evidence")
-    p_ri.add_argument("--idempotency-key")
 
     p_ru = rec_sub.add_parser("update")
     add_col_args(p_ru)
@@ -106,25 +105,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ru.add_argument("--expected-version", type=int, required=True)
     p_ru.add_argument("--patch", required=True)
     p_ru.add_argument("--evidence")
-    p_ru.add_argument("--idempotency-key")
 
     p_rd = rec_sub.add_parser("delete")
     add_col_args(p_rd)
     p_rd.add_argument("--id", required=True)
     p_rd.add_argument("--expected-version", type=int, required=True)
     p_rd.add_argument("--evidence")
-    p_rd.add_argument("--idempotency-key")
 
     p_rr = rec_sub.add_parser("restore")
     add_col_args(p_rr)
     p_rr.add_argument("--id", required=True)
     p_rr.add_argument("--evidence")
-    p_rr.add_argument("--idempotency-key")
 
     p_rb = rec_sub.add_parser("batch")
     add_col_args(p_rb)
     p_rb.add_argument("--operations", required=True)
-    p_rb.add_argument("--idempotency-key")
 
     for kind in ("tasks", "runs", "duties", "decisions", "spend"):
         pk = data_sub.add_parser(kind)
@@ -183,7 +178,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ec.add_argument("--topic", required=True)
     p_ec.add_argument("--key", required=True)
     p_ec.add_argument("--node")
-    p_ec.add_argument("--idempotency-key")
 
     p_tools = sub.add_parser("tools", help="Inspect or call registered Script tools")
     tools_sub = p_tools.add_subparsers(dest="op", required=True)
@@ -195,7 +189,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tc.add_argument("--ref", required=True)
     p_tc.add_argument("--input", required=True)
     p_tc.add_argument("--node")
-    p_tc.add_argument("--call-chain")
     p_tc.add_argument("--idempotency-key")
 
     p_model = sub.add_parser("model", help="Call a catalog-approved model")
@@ -227,7 +220,6 @@ def _build_parser() -> argparse.ArgumentParser:
         if op_name == "start":
             pa.add_argument("--event-key", required=True)
         else:
-            pa.add_argument("--event-key")
             pa.add_argument("--timeout-secs", type=int)
 
     p_log = sub.add_parser("log", help="Write structured JSON log to stderr or via writeLog")
@@ -239,7 +231,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_lw = log_sub.add_parser("write", help="Record a structured log via GraphQL writeLog")
     p_lw.add_argument("log_level", choices=("debug", "info", "warn", "error"))
     p_lw.add_argument("message")
-    p_lw.add_argument("--invocation-id")
     p_lw.add_argument("--data")
 
     return parser
@@ -268,7 +259,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     log.write(
                         args.log_level,
                         args.message,
-                        invocation_id=args.invocation_id,
                         fields=fields,
                     )
                 )
@@ -325,7 +315,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         node=args.node,
                         collection_id=args.collection_id,
                         evidence=_load_json_arg(args.evidence) if args.evidence else None,
-                        idempotency_key=args.idempotency_key,
                     )
                 elif op == "update":
                     result = data.records.update(
@@ -336,7 +325,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         node=args.node,
                         collection_id=args.collection_id,
                         evidence=_load_json_arg(args.evidence) if args.evidence else None,
-                        idempotency_key=args.idempotency_key,
                     )
                 elif op == "delete":
                     result = data.records.delete(
@@ -346,7 +334,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         node=args.node,
                         collection_id=args.collection_id,
                         evidence=_load_json_arg(args.evidence) if args.evidence else None,
-                        idempotency_key=args.idempotency_key,
                     )
                 elif op == "restore":
                     result = data.records.restore(
@@ -355,7 +342,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         node=args.node,
                         collection_id=args.collection_id,
                         evidence=_load_json_arg(args.evidence) if args.evidence else None,
-                        idempotency_key=args.idempotency_key,
                     )
                 else:
                     result = data.records.batch(
@@ -363,7 +349,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         _load_json_arg(args.operations),
                         node=args.node,
                         collection_id=args.collection_id,
-                        idempotency_key=args.idempotency_key,
                     )
                 _print_json(result)
                 return 0
@@ -429,7 +414,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         args.topic,
                         args.key,
                         node=args.node,
-                        idempotency_key=args.idempotency_key,
                     )
                 )
             return 0
@@ -437,19 +421,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.op == "get":
                 _print_json(tools.get(args.id, args.version, node=args.node))
             else:
-                call_chain = _load_json_arg(args.call_chain) if args.call_chain else None
-                if call_chain is not None and (
-                    not isinstance(call_chain, list)
-                    or not all(isinstance(item, str) for item in call_chain)
-                ):
-                    raise AidashError("--call-chain must be a JSON array of strings", code="INVALID")
                 _print_json(
                     tools.call(
                         args.ref,
                         _load_json_arg(args.input),
                         idempotency_key=args.idempotency_key,
                         node=args.node,
-                        call_chain=call_chain,
                     )
                 )
             return 0
@@ -481,7 +458,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         title=args.title,
                         prompt=prompt,
                         output_schema=output_schema,
-                        event_key=args.event_key,
                         thread_id=args.thread_id,
                         node=args.node,
                         idempotency_key=args.idempotency_key,

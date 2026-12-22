@@ -38,11 +38,13 @@ def write(
     level: str,
     message: str,
     *,
-    invocation_id: str | None = None,
     fields: dict[str, Any] | None = None,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
-    """Record a structured log entry via GraphQL `writeLog(input: WriteLogInput!)`."""
+    """Record a log entry on the running Script tool call via GraphQL `writeLog`.
+
+    `recorded` is false once the call's log is full.
+    """
     normalized = level.strip().lower() if isinstance(level, str) else ""
     if normalized not in _VALID_LEVELS:
         raise AidashError(
@@ -63,8 +65,6 @@ def write(
         "level": normalized,
         "message": message,
     }
-    if invocation_id is not None:
-        gql_input["invocationId"] = invocation_id
     if fields is not None:
         gql_input["fields"] = fields
     c = client or get_client()

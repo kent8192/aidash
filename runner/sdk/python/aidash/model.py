@@ -433,7 +433,6 @@ def generate(
     result = c.graphql(
         _MUTATION_GENERATE_WITH_MODEL,
         {"input": gql_input},
-        idempotency_key=idempotency_key or retry_key,
     )["generateWithModel"]
     if schema is not None:
         output = result.get("structuredOutput") if isinstance(result, dict) else None

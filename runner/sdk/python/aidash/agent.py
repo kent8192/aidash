@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .client import AidashError, AppClient, get_client
+from .client import WAIT_TIMEOUT_SECONDS, AidashError, AppClient, get_client
 from .model import validate_json_schema
 
 _AGENT_RESULT_FIELDS = """
@@ -100,14 +100,13 @@ def run(
     title: str,
     prompt: str,
     output_schema: dict[str, Any] | None = None,
-    event_key: str | None = None,
     thread_id: str | None = None,
     node: str | None = None,
     idempotency_key: str | None = None,
     timeout_secs: int | None = None,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
-    """Run an approved Registry Agent or Generated Agent and wait for its answer."""
+    """Run an approved Registry Agent or Generated Agent and wait up to 600 s for its answer."""
     _validate_target(agent, policy_id, draft)
     if timeout_secs is not None and (
         isinstance(timeout_secs, bool) or not isinstance(timeout_secs, int) or timeout_secs <= 0
@@ -124,7 +123,7 @@ def run(
             title=title,
             prompt=prompt,
             output_schema=output_schema,
-            event_key=event_key,
+            event_key=None,
             thread_id=thread_id,
             idempotency_key=idempotency_key,
         ),
@@ -133,7 +132,7 @@ def run(
     result = c.graphql(
         _MUTATION_RUN_AGENT,
         variables,
-        idempotency_key=idempotency_key,
+        timeout=WAIT_TIMEOUT_SECONDS,
     )["runAgent"]
     if output_schema is not None and isinstance(result, dict) and "output" in result:
         validate_json_schema(result["output"], output_schema)
@@ -175,8 +174,4 @@ def start(
             idempotency_key=idempotency_key,
         ),
     }
-    return c.graphql(
-        _MUTATION_START_AGENT,
-        variables,
-        idempotency_key=idempotency_key,
-    )["startAgent"]
+    return c.graphql(_MUTATION_START_AGENT, variables)["startAgent"]
