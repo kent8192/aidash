@@ -365,6 +365,30 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 	for (_, count, delay) in waits().await {
 		assert_eq!((count, delay), (0, None));
 	}
+	// Cancelling ends a running claim for good: after a retry the old worker's
+	// answer must not settle the extraction, whoever runs it next (#2016).
+	let mut position = 0;
+	assert!(
+		work_once(&f.store, async |_| {
+			let running: i32 = sqlx::query_scalar(
+				"SELECT document_index FROM agent_knowledge_extractions WHERE claimed_until IS NOT NULL",
+			)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+			position = usize::try_from(running).unwrap();
+			assert_eq!(act(document(position, "cancel")).await.0, 200);
+			assert_eq!(act(document(position, "retry")).await.0, 200);
+			Attempt::Unreadable("the answer of a cancelled attempt".into())
+		})
+		.await
+		.unwrap()
+	);
+	let (_, kept) = status(status_path).await;
+	assert_eq!(kept["documents"][position]["state"], "extracting", "{kept}");
+	for (_, count, delay) in waits().await {
+		assert_eq!((count, delay), (0, None));
+	}
 	// One document cannot be read; it fails with its own reason.
 	assert!(
 		work_once(&f.store, async |_| Attempt::Unreadable("encrypted".into()))

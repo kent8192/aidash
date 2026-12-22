@@ -123,8 +123,8 @@ fn sample_claimed(until: chrono::DateTime<chrono::Utc>) -> Claimed {
 		},
 		media_type: "text/plain".into(),
 		waits: 1,
+		claim_id: uuid::Uuid::now_v7(),
 		claimed_until: until,
-		renewals: Vec::new(),
 	}
 }
 
@@ -272,18 +272,19 @@ async fn renewal_retries_transient_contention_and_preserves_claim_token() {
 	use std::sync::atomic::{AtomicU32, Ordering};
 
 	let now = chrono::Utc::now();
-	let initial_until = now + chrono::Duration::seconds(300);
 	let renewed_until = now + chrono::Duration::seconds(900);
 
-	// Fence generation tracks the claim token timestamp.
-	let initial_claimed = sample_claimed(initial_until);
-	let renewed_claimed = sample_claimed(renewed_until);
-	let initial_fence = extraction_records::attempt_fence(&initial_claimed);
-	let renewed_fence = extraction_records::attempt_fence(&renewed_claimed);
-	assert_ne!(initial_fence, renewed_fence);
+	// A renewal keeps the fence of its claim; another claim has another one.
+	let first = sample_claimed(now);
+	let mut renewed = first.clone();
+	renewed.claimed_until = renewed_until;
+	let other = sample_claimed(now);
+	let fence = extraction_records::attempt_fence(&first);
+	assert_eq!(fence, extraction_records::attempt_fence(&renewed));
+	assert_ne!(fence, extraction_records::attempt_fence(&other));
 	assert_ne!(
-		extraction_records::revocation_key(&initial_claimed),
-		extraction_records::revocation_key(&renewed_claimed)
+		extraction_records::revocation_key(&first),
+		extraction_records::revocation_key(&other)
 	);
 
 	// Transient 55P03 during renewal retries and returns the committed token.
@@ -321,22 +322,32 @@ async fn renewal_retries_transient_contention_and_preserves_claim_token() {
 		assert!(matches!(action, RenewAction::Continue(None)), "{action:?}");
 	}
 
-	// Every end that was asked for may be the row's claim until one is confirmed.
-	let lease = chrono::Duration::seconds(600);
-	let mut claimed = sample_claimed(now);
-	let first = claimed.ask(lease);
-	let second = claimed.ask(lease);
-	assert!(second > first && first > now);
-	assert_eq!(claimed.renewals, [first, second]);
-	claimed.renewed(second);
-	assert_eq!((claimed.claimed_until, claimed.renewals), (second, vec![]));
-
 	// A missing/stolen claim token stops the worker immediately.
 	let action = renew_claim_with("refdoc_extract_renew", fast_policy(), |_deadline| async {
 		Ok(None)
 	})
 	.await;
 	assert!(matches!(action, RenewAction::StopClaimLost));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_claim_is_looked_up_until_the_database_answers() {
+	let until = chrono::Utc::now() + chrono::Duration::seconds(600);
+	for (last, taken) in [
+		(RenewAction::Continue(Some(until)), Some(until)),
+		(RenewAction::StopClaimLost, None),
+	] {
+		let mut answers = vec![
+			last,
+			RenewAction::Continue(None),
+			RenewAction::Continue(None),
+		];
+		let confirmed = confirm_claim(|| std::future::ready(answers.pop().unwrap()))
+			.await
+			.unwrap();
+		assert_eq!(confirmed, taken);
+		assert!(answers.is_empty());
+	}
 }
 
 #[tokio::test]

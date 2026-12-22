@@ -1093,10 +1093,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(
-		head("registry"),
-		["0128_merge_topology_and_external_agent_descriptor"]
-	);
+	assert_eq!(head("registry"), ["0134_extraction_claims"]);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
 	assert_eq!(head("execution"), ["0318_card_judge_requests"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
