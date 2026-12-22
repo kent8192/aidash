@@ -265,10 +265,6 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 		self.inner.run_message_limit(run).await
 	}
 
-	async fn run_request_headroom(&self, run: &Run) -> Result<usize> {
-		self.inner.run_request_headroom(run).await
-	}
-
 	async fn deliver_run_messages(&self, run: &Run) -> Result<()> {
 		self.inner.deliver_run_messages(run).await
 	}

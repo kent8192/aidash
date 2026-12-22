@@ -191,6 +191,103 @@ where
 	join_isolated_child(supervisor, handle).await
 }
 
+/// Run fenced blob-store I/O (ADR 0255: generation-scoped deletes, staged
+/// stream publication) on its own task root, lending the child its
+/// `&mut OutsideTx` for `FencedBlobs`. For edges that cannot reach a token:
+/// maintenance loops and cleanup tasks already run under an isolated root
+/// they cannot reach, so a nested `run_root` would panic. Code that holds a
+/// token calls `FencedBlobs` directly instead.
+///
+/// The calling task waits for the child, so a transaction it held would span
+/// the I/O exactly as if it ran inline: the call refuses one first. Dropping
+/// the returned future aborts the child, and whoever drains the caller waits
+/// for it.
+pub(crate) async fn blob_io<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> T
+where
+	T: Send + 'static,
+{
+	require_closed("blob io");
+	spawn_blob_io(work).await
+}
+
+/// [`blob_io`] without the caller-side check, for work that shares its task
+/// with siblings. The Task Layer outbox runs up to eight commands concurrently
+/// on one task (`buffer_unordered`). A sibling command's short transaction is
+/// counted on that task while this command holds none, so the caller-side count
+/// cannot tell them apart. The command's own steps keep every transaction
+/// closed before calling (outbox §1716a/b); the child root still checks its own
+/// task.
+pub(crate) async fn blob_io_beside_siblings<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> T
+where
+	T: Send + 'static,
+{
+	spawn_blob_io(work).await
+}
+
+/// Run `work` on a task root of its own beside the blob I/O the caller is about
+/// to do with `outside`, such as the renewal of the leases that I/O relies on.
+/// Dropping the handle aborts it. It is no part of the caller's unit of work,
+/// so it is not held to the caller's Visibility Epoch.
+pub(crate) fn beside_blob_io<T>(
+	outside: &mut OutsideTx,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> IsolatedHandle<T>
+where
+	T: Send + 'static,
+{
+	outside.assert_current_task("beside_blob_io");
+	start_blob_io(None, work)
+}
+
+async fn spawn_blob_io<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> T
+where
+	T: Send + 'static,
+{
+	let output = start_blob_io(super::visibility::inherited(), work)
+		.join()
+		.await;
+	if output.visibility_stale {
+		super::visibility::adopt_stale_child();
+	}
+	output.apply_refusal_note();
+	output.value
+}
+
+/// The child has a supervisor of its own that never drains, so its caller is
+/// never refused, and it passes its caller's drain barrier on.
+fn start_blob_io<T>(
+	expected: Option<aidash_application::task_group::ExpectedVisibilityEpoch>,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> IsolatedHandle<T>
+where
+	T: Send + 'static,
+{
+	let scope = CapturedTaskScope::capture();
+	try_spawn_independent_root(
+		require_closed,
+		CleanupOwner::AbortUnder(DrainSupervisor::new(1)),
+		expected,
+		move |child| Box::pin(super::disposal::run_owner(scope.scope(work(child)))),
+	)
+	.expect("a fresh supervisor is open")
+}
+
 async fn join_isolated_child<T>(
 	supervisor: &DrainSupervisor,
 	handle: IsolatedHandle<T>,

@@ -23,6 +23,7 @@ use aidash_domain::duties::{
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::orm::Model;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -114,6 +115,7 @@ pub struct TriggerView {
 }
 
 /// What a person asks of a Duty's triggers.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Operation {
 	Create(Uuid, CreateTrigger),
 	List(Uuid),
@@ -192,6 +194,8 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 							// The Requester must see the Duty whose Tasks wake this one.
 							app::detail(&mut scope, *source_duty_id).await?;
 						} else if let TriggerKind::Topic { node, .. } = &kind {
+							check_node_permission(scope.access, node, "node.read").await?;
+						} else if let TriggerKind::DataChange { node, .. } = &kind {
 							check_node_permission(scope.access, node, "node.read").await?;
 						}
 						let trigger = DutyTrigger {
@@ -366,7 +370,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 							payload: source_event.payload,
 							payload_visible: !matches!(
 								source_event.source,
-								EventSource::Topic | EventSource::Delayed
+								EventSource::Topic | EventSource::Delayed | EventSource::DataChange
 							),
 							outcome: EventOutcome::Pending,
 							reason: None,
@@ -611,7 +615,9 @@ pub(crate) async fn receive_from_node(
 			match app::detail(&mut scope, trigger.duty_id).await {
 				Ok(_) => Ok(true),
 				Err(
-					aidash_application::Error::NotFound(_) | aidash_application::Error::Forbidden,
+					aidash_application::Error::NotFound(_)
+					| aidash_application::Error::Forbidden
+					| aidash_application::Error::ForbiddenBecause(_),
 				) => Ok(false),
 				Err(error) => Err(error.into()),
 			}
@@ -1209,7 +1215,10 @@ fn new_pending_event(
 		next_retry_at: None,
 		received_at,
 		payload,
-		payload_visible: !matches!(source, EventSource::Topic | EventSource::Delayed),
+		payload_visible: !matches!(
+			source,
+			EventSource::Topic | EventSource::Delayed | EventSource::DataChange
+		),
 		outcome: EventOutcome::Pending,
 		reason: None,
 		task_id: None,
@@ -1315,7 +1324,7 @@ async fn deliver(
 	Ok(event.unwrap_or(recorded))
 }
 
-async fn process_duty(
+pub(crate) async fn process_duty(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
@@ -1569,12 +1578,15 @@ async fn resolve_trigger(
 
 enum PayloadVisibility {
 	Visible,
+	Filtered(String),
 	Refused(String),
 }
 
-/// Checks Section B `node.read` visibility before handover on `topic` or
-/// `delayed` events. Only a definite refusal marks the row `failed`; transient
-/// errors propagate so the event stays `pending` and retries.
+/// Checks Section B `node.read` visibility before handover on `topic`,
+/// `delayed`, or `data_change` events, and evaluates optional `filter_json`
+/// against the referenced record version for `data_change` events. Only a
+/// definite refusal marks the row `failed`; transient errors propagate so the
+/// event stays `pending` and retries.
 async fn ensure_payload_visible(
 	lease: &mut Lease<'_>,
 	kind: &TriggerKind,
@@ -1594,6 +1606,71 @@ async fn ensure_payload_visible(
 				return Ok(PayloadVisibility::Refused(error.to_string()));
 			}
 			Err(error) => return Err(error),
+		}
+	} else if event.source == EventSource::DataChange && !event.payload_visible {
+		let TriggerKind::DataChange { node, filter, .. } = kind else {
+			return Ok(PayloadVisibility::Refused(
+				"data_change event has no data_change trigger".into(),
+			));
+		};
+		match check_node_permission(lease.access_mut(), node, "node.read").await {
+			Ok(_) => {
+				event.payload_visible = true;
+			}
+			Err(error) if super::duties::refused(&error) || requester_refused(&error) => {
+				return Ok(PayloadVisibility::Refused(error.to_string()));
+			}
+			Err(error) => return Err(error),
+		}
+		if let Some(expr) = filter {
+			use crate::apps::collections::models::RecordVersionRow;
+			let tenant = lease.access_mut().identity.tenant.clone();
+			let Some(collection_id) = event
+				.payload
+				.get("collection_id")
+				.and_then(Value::as_str)
+				.and_then(|s| Uuid::parse_str(s).ok())
+			else {
+				return Ok(PayloadVisibility::Refused(
+					"data_change event is missing collection_id".into(),
+				));
+			};
+			let Some(record_id) = event
+				.payload
+				.get("record_id")
+				.and_then(Value::as_str)
+				.and_then(|s| Uuid::parse_str(s).ok())
+			else {
+				return Ok(PayloadVisibility::Refused(
+					"data_change event is missing record_id".into(),
+				));
+			};
+			let Some(version) = event.payload.get("version").and_then(Value::as_i64) else {
+				return Ok(PayloadVisibility::Refused(
+					"data_change event is missing version".into(),
+				));
+			};
+			let row = RecordVersionRow::objects()
+				.filter(RecordVersionRow::field_tenant().eq(tenant))
+				.filter(RecordVersionRow::field_node().eq(node.clone()))
+				.filter(RecordVersionRow::field_collection_id().eq(collection_id))
+				.filter(RecordVersionRow::field_record_id().eq(record_id))
+				.filter(RecordVersionRow::field_version().eq(version))
+				.limit(1)
+				.all_with_executor(lease.tx())
+				.await
+				.map_err(|e| Error::from(reinhardt::core::exception::Error::from(e)))?
+				.pop();
+			let Some(row) = row else {
+				return Ok(PayloadVisibility::Refused(
+					"record version is no longer available for filter evaluation".into(),
+				));
+			};
+			if !aidash_domain::collections::matches_filter(&row.data.0, expr) {
+				return Ok(PayloadVisibility::Filtered(
+					"event did not match data_change trigger filter".into(),
+				));
+			}
 		}
 	}
 	Ok(PayloadVisibility::Visible)
@@ -1635,13 +1712,20 @@ async fn deliver_if_booked(
 		if !repository::has_booking(lease.tx(), tenant, event.trigger_id).await? {
 			return Ok(false);
 		}
-		if let PayloadVisibility::Refused(reason) =
-			ensure_payload_visible(lease, &kind, &mut event).await?
-		{
-			event.outcome = EventOutcome::Failed;
-			event.reason = Some(reason);
-			repository::update_event(lease.tx(), tenant, &event, None).await?;
-			return Ok(true);
+		match ensure_payload_visible(lease, &kind, &mut event).await? {
+			PayloadVisibility::Visible => {}
+			PayloadVisibility::Filtered(reason) => {
+				event.outcome = EventOutcome::Filtered;
+				event.reason = Some(reason);
+				repository::update_event(lease.tx(), tenant, &event, None).await?;
+				return Ok(true);
+			}
+			PayloadVisibility::Refused(reason) => {
+				event.outcome = EventOutcome::Failed;
+				event.reason = Some(reason);
+				repository::update_event(lease.tx(), tenant, &event, None).await?;
+				return Ok(true);
+			}
 		}
 		let Some((task, booked)) =
 			repository::take_booking(lease.tx(), tenant, event.trigger_id).await?
@@ -1748,13 +1832,20 @@ async fn advance_head_event(
 		}
 		let mut run = None;
 		if repository::has_booking(lease.tx(), tenant, event.trigger_id).await? {
-			if let PayloadVisibility::Refused(reason) =
-				ensure_payload_visible(lease, &kind, &mut event).await?
-			{
-				event.outcome = EventOutcome::Failed;
-				event.reason = Some(reason);
-				repository::update_event(lease.tx(), tenant, &event, None).await?;
-				return Ok(HeadStep::ProcessedContinue);
+			match ensure_payload_visible(lease, &kind, &mut event).await? {
+				PayloadVisibility::Visible => {}
+				PayloadVisibility::Filtered(reason) => {
+					event.outcome = EventOutcome::Filtered;
+					event.reason = Some(reason);
+					repository::update_event(lease.tx(), tenant, &event, None).await?;
+					return Ok(HeadStep::ProcessedContinue);
+				}
+				PayloadVisibility::Refused(reason) => {
+					event.outcome = EventOutcome::Failed;
+					event.reason = Some(reason);
+					repository::update_event(lease.tx(), tenant, &event, None).await?;
+					return Ok(HeadStep::ProcessedContinue);
+				}
 			}
 			if let Some((task, booked)) =
 				repository::take_booking(lease.tx(), tenant, event.trigger_id).await?
@@ -1785,13 +1876,20 @@ async fn advance_head_event(
 				{
 					return Ok(HeadStep::Hold);
 				}
-				if let PayloadVisibility::Refused(reason) =
-					ensure_payload_visible(lease, &kind, &mut event).await?
-				{
-					event.outcome = EventOutcome::Failed;
-					event.reason = Some(reason);
-					repository::update_event(lease.tx(), tenant, &event, None).await?;
-					return Ok(HeadStep::ProcessedContinue);
+				match ensure_payload_visible(lease, &kind, &mut event).await? {
+					PayloadVisibility::Visible => {}
+					PayloadVisibility::Filtered(reason) => {
+						event.outcome = EventOutcome::Filtered;
+						event.reason = Some(reason);
+						repository::update_event(lease.tx(), tenant, &event, None).await?;
+						return Ok(HeadStep::ProcessedContinue);
+					}
+					PayloadVisibility::Refused(reason) => {
+						event.outcome = EventOutcome::Failed;
+						event.reason = Some(reason);
+						repository::update_event(lease.tx(), tenant, &event, None).await?;
+						return Ok(HeadStep::ProcessedContinue);
+					}
 				}
 				event.outcome = EventOutcome::Routing;
 				super::duty_scripts::route(f, lease, &duty, router, (&kind, &event), now).await?;
@@ -1814,13 +1912,20 @@ async fn advance_head_event(
 				event.reason = Some(reason);
 			// Section D (5): start Task
 			} else {
-				if let PayloadVisibility::Refused(reason) =
-					ensure_payload_visible(lease, &kind, &mut event).await?
-				{
-					event.outcome = EventOutcome::Failed;
-					event.reason = Some(reason);
-					repository::update_event(lease.tx(), tenant, &event, None).await?;
-					return Ok(HeadStep::ProcessedContinue);
+				match ensure_payload_visible(lease, &kind, &mut event).await? {
+					PayloadVisibility::Visible => {}
+					PayloadVisibility::Filtered(reason) => {
+						event.outcome = EventOutcome::Filtered;
+						event.reason = Some(reason);
+						repository::update_event(lease.tx(), tenant, &event, None).await?;
+						return Ok(HeadStep::ProcessedContinue);
+					}
+					PayloadVisibility::Refused(reason) => {
+						event.outcome = EventOutcome::Failed;
+						event.reason = Some(reason);
+						repository::update_event(lease.tx(), tenant, &event, None).await?;
+						return Ok(HeadStep::ProcessedContinue);
+					}
 				}
 				let description =
 					events::event_task_description(&duty.definition.mission, &event, &kind, None);

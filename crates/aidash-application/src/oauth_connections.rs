@@ -451,7 +451,7 @@ impl Service {
 		};
 		if let Err(error) = saved {
 			// A refused start leaves no resource that no row names.
-			if new && matches!(error, Error::Forbidden) {
+			if new && error.is_forbidden() {
 				let _ = self.store.delete(&owner.tenant, &row.secret_resource).await;
 			}
 			return Err(error);
@@ -955,7 +955,7 @@ impl Service {
 	/// Destroys the version just written for `row` when the commit was refused.
 	/// After another failure the row may name it, so it stays.
 	async fn discard_refused(&self, row: &OAuthConnection, error: &Error) {
-		if matches!(error, Error::Forbidden) {
+		if error.is_forbidden() {
 			let _ = self.store.destroy(&row.tenant, &row.pinned_version).await;
 		}
 	}

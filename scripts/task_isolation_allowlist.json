@@ -3,6 +3,30 @@
   "description": "ADR 0234 site-scoped task-isolation approved roots and provisional baseline allowlist (PR 4-8 shrink and finalize this table).",
   "entries": [
     {
+      "path": "crates/aidash-application/src/memory/dreaming.rs",
+      "site": "impl Drop for Batch::drop",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+    },
+    {
+      "path": "crates/aidash-application/src/memory/dreaming.rs",
+      "site": "run_parallel",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+    },
+    {
+      "path": "crates/aidash-application/src/provider_credentials.rs",
+      "site": "trait Repository::with_scope",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Claims and settles a change of a stored secret in one short transaction; the provider is called between two of them. Sealed with Pool::begin (#2202, ADR 0234)."
+    },
+    {
       "path": "crates/aidash-application/src/task_group.rs",
       "site": "impl TaskGroup::push_inner",
       "kind": "raw-spawn",
@@ -12,7 +36,7 @@
     },
     {
       "path": "crates/aidash-application/src/task_group.rs",
-      "site": "run_child_body",
+      "site": "lend_root",
       "kind": "outside-tx-root",
       "count": 1,
       "stage": "permanent",
@@ -20,11 +44,11 @@
     },
     {
       "path": "crates/aidash-application/src/task_group.rs",
-      "site": "spawn_inner",
+      "site": "spawn_registered",
       "kind": "raw-spawn",
       "count": 1,
       "stage": "permanent",
-      "reason": "Shared TaskGroup JoinSet and spawn_isolated implementation (ADR 0234)."
+      "reason": "The one spawn of every registered task; its DrainSupervisor aborts and joins it (ADR 0234)."
     },
     {
       "path": "crates/aidash-application/src/transactions/authority/control.rs",
@@ -203,6 +227,14 @@
       "reason": "Pure bidirectional egress TCP tunnel pump and supervisor racing timers, reclaim, shutdown, and authority monitor; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
+      "path": "crates/aidash-integrations/src/inference/streaming_body.rs",
+      "site": "send_with_timeouts",
+      "kind": "mux",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+    },
+    {
       "path": "crates/aidash-integrations/src/kubernetes.rs",
       "site": "impl Kubernetes::observe_with_token",
       "kind": "mux",
@@ -315,6 +347,14 @@
       "reason": "Pure in-memory sandbox session supervisor waiting on stop watch, Notify, and JoinSet completion; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
+      "path": "enterprise/auth/src/apps/authentication/server/store.rs",
+      "site": "impl Store::scope",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
       "path": "enterprise/auth/src/bin/manage.rs",
       "site": "mod native::run",
       "kind": "mux",
@@ -363,6 +403,22 @@
       "reason": "Stateless broker secret refresh task with no database pool (ADR 0234)."
     },
     {
+      "path": "enterprise/infra/gcp/observer/src/main.rs",
+      "site": "begin",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/collections/service.rs",
+      "site": "open_app_access",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
       "path": "server/src/apps/execution/capabilities/services/operations.rs",
       "site": "task_layer_checkpoints",
       "kind": "mux",
@@ -379,6 +435,118 @@
       "reason": "Pure timer/wakeup wait between Task Pod observation passes; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
+      "path": "server/src/apps/execution/models/subnode_journal/batch.rs",
+      "site": "<module>",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories.rs",
+      "site": "impl ExecutionRecoveryStore for RecoveryRepository::connection_wait_policy",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/agent.rs",
+      "site": "impl ExecutionStore for RunStore::external_agent_allowance_end",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/agent.rs",
+      "site": "impl ExecutionStore for RunStore::wait_events",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/capability_objects/transfer.rs",
+      "site": "impl Runtime::reap_transfers",
+      "kind": "mux",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Up to four object deletes of one page; each runs on its own task root and this task holds no transaction."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/context_journal.rs",
+      "site": "impl Store::context_journal",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/deliverables.rs",
+      "site": "stage_attachments",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/egress/attachment.rs",
+      "site": "authorize",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/external_agent_profiles.rs",
+      "site": "api_key_changed",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/external_agent_profiles.rs",
+      "site": "tick",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/operations/pods.rs",
+      "site": "context",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/operations/pods.rs",
+      "site": "place",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/operations/pods.rs",
+      "site": "require_writable_storage",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/operations/pods.rs",
+      "site": "storage_write_hold",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
       "path": "server/src/apps/execution/repositories/placement/monitor.rs",
       "site": "watch_releases",
       "kind": "mux",
@@ -387,12 +555,668 @@
       "reason": "Pure stop/Notify/sleep wakeup wait between placement observation passes; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
+      "path": "server/src/apps/execution/repositories/settle.rs",
+      "site": "effect_failed",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settle.rs",
+      "site": "failed",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settle.rs",
+      "site": "start",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settle.rs",
+      "site": "sweep",
+      "kind": "mux",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settle.rs",
+      "site": "waiting",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settle.rs",
+      "site": "wake_interventions",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settle/interventions.rs",
+      "site": "turn",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settlement.rs",
+      "site": "impl SettlementRepositoryPort for SettlementRepository::acknowledge_external_effect",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settlement.rs",
+      "site": "impl SettlementRepositoryPort for SettlementRepository::acknowledgements_for",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settlement.rs",
+      "site": "impl SettlementRepositoryPort for SettlementRepository::by_id",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settlement.rs",
+      "site": "impl SettlementRepositoryPort for SettlementRepository::latest_for_run",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settlement.rs",
+      "site": "impl SettlementRepositoryPort for SettlementRepository::latest_for_task",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settlement.rs",
+      "site": "impl SettlementRepositoryPort for SettlementRepository::settle",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/store.rs",
+      "site": "impl Store::conductor_completion_gate",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/store.rs",
+      "site": "impl Store::conductor_reply",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/store.rs",
+      "site": "impl Store::save_gated_wait",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods.rs",
+      "site": "current_deadline",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods.rs",
+      "site": "lookup",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods.rs",
+      "site": "seen_start",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/bases.rs",
+      "site": "ensure",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/bases.rs",
+      "site": "impl SpaceBaseRepository for Store::publish",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/bases.rs",
+      "site": "remove_thread",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/events.rs",
+      "site": "end_stint",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/events.rs",
+      "site": "end_task",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/events.rs",
+      "site": "page",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/events.rs",
+      "site": "tick_slots",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/fold.rs",
+      "site": "attempt",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/fold.rs",
+      "site": "complete_pending",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/fold.rs",
+      "site": "settle_now",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/fold.rs",
+      "site": "settled_completion",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/inherit.rs",
+      "site": "request_stowed",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/materialize.rs",
+      "site": "collect_abandoned",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/materialize.rs",
+      "site": "maintain",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/materialize.rs",
+      "site": "settle",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/materialize/claim.rs",
+      "site": "claim",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/materialize/claim.rs",
+      "site": "peek",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/materialize/claim.rs",
+      "site": "renew",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/materialize/construct.rs",
+      "site": "finalize",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/materialize/construct.rs",
+      "site": "run",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/observations.rs",
+      "site": "apply_to",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/observations.rs",
+      "site": "candidates",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/observations.rs",
+      "site": "route",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/outbox.rs",
+      "site": "claim",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/outbox.rs",
+      "site": "current",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/outbox.rs",
+      "site": "ensure_settings",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/outbox.rs",
+      "site": "restore_due",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/outbox.rs",
+      "site": "run_layer_with_outside",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Reads the pending Task Layer commands and closes before the Runner is called. Sealed with Pool::begin (#2202, ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/outbox.rs",
+      "site": "run_warm",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/outbox.rs",
+      "site": "settle",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/pool.rs",
+      "site": "reconcile_space",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/pool.rs",
+      "site": "warm_settings",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/preservation.rs",
+      "site": "pin_inputs",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/publication.rs",
+      "site": "impl Draft::sizes",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/stint.rs",
+      "site": "attempt",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/stint.rs",
+      "site": "mounted",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/stint.rs",
+      "site": "needs_mount",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/storage.rs",
+      "site": "write_hold",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/unchanged.rs",
+      "site": "unchanged",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/view.rs",
+      "site": "impl Read::run",
+      "kind": "tx-owner",
+      "count": 3,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wait_release.rs",
+      "site": "can_fit_in_space",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wait_release.rs",
+      "site": "find_candidates",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wait_release.rs",
+      "site": "maintain",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wait_release.rs",
+      "site": "maintain_wait",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wait_release.rs",
+      "site": "notify_unresolvable",
+      "kind": "tx-owner",
+      "count": 3,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wait_release.rs",
+      "site": "release_for_request",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wait_release.rs",
+      "site": "release_for_task_outage",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wait_release.rs",
+      "site": "stow_holder",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wait_release/placement.rs",
+      "site": "impl Request::maintain",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wait_release/placement.rs",
+      "site": "impl Request::need",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/waits.rs",
+      "site": "retry_checkpoint_waiters",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wipe.rs",
+      "site": "discard_deleted",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wipe.rs",
+      "site": "impl ThreadWipe::finish",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wipe.rs",
+      "site": "impl ThreadWipe::target",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wipe.rs",
+      "site": "wipe_candidates",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/wipe.rs",
+      "site": "wipe_thread",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/services/execution_pod_command.rs",
+      "site": "try_place",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
       "path": "server/src/apps/execution/services/lifecycle.rs",
       "site": "impl ProbeServer::start",
       "kind": "raw-spawn",
       "count": 1,
       "stage": "permanent",
       "reason": "Top-level HTTP probe listener task owned by ProbeServer; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/federation/remote/services/runtime.rs",
+      "site": "impl Home::freeze",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/federation/transactions/models/coordinator_records.rs",
+      "site": "recovery_lease",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/federation/transactions/models/participant_records.rs",
+      "site": "impl AtomicParticipant::begin",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/federation/transactions/repositories/admission.rs",
+      "site": "impl AdmissionRepository for Repository::begin",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/models/tenant_administration.rs",
+      "site": "impl TenantAdministrator::record_denial",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/repositories/execution.rs",
+      "site": "impl ExecutionGrantRepository for Grants::is_external_agent_seat",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
       "path": "server/src/apps/identity/repositories/home_execution.rs",
@@ -404,11 +1228,27 @@
     },
     {
       "path": "server/src/apps/identity/repositories/oauth_connections.rs",
-      "site": "impl Repository for NativeRepository::begin",
+      "site": "answer_pending",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/repositories/oauth_connections.rs",
+      "site": "impl NativeRepository::open",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "PR 8d deferred trait: holds owner advisory lock across OAuth token/broker/Secret Store I/O across crates/ and execution/ callers; requires protocol redesign and Cargo verification (ADR 0234)."
+      "reason": "Claims and settles a change of a stored secret in one short transaction; the provider is called between two of them. Sealed with Pool::begin (#2202, ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/repositories/peer_admission.rs",
+      "site": "impl PeerAdmissionRepository for Repository::status_run",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
       "path": "server/src/apps/identity/repositories/peer_mappings.rs",
@@ -428,11 +1268,51 @@
     },
     {
       "path": "server/src/apps/identity/repositories/provider_credentials.rs",
-      "site": "impl Repository for NativeRepository::begin",
+      "site": "delivery_credential",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "PR 8d deferred trait: holds Tenant advisory lock across validator and Secret Store calls (also used by provider_access::TenantAccess); requires protocol redesign and Cargo verification (ADR 0234)."
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/repositories/provider_credentials.rs",
+      "site": "impl NativeRepository::open",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Claims and settles a change of a stored secret in one short transaction; the provider is called between two of them. Sealed with Pool::begin (#2202, ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/repositories/remote_commands/connections/journal.rs",
+      "site": "abandon",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/repositories/remote_commands/connections/journal.rs",
+      "site": "authentication",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/repositories/remote_commands/connections/journal.rs",
+      "site": "finish",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/repositories/remote_commands/connections/journal.rs",
+      "site": "start",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
       "path": "server/src/apps/identity/repositories/remote_grants/persistence.rs",
@@ -444,19 +1324,19 @@
     },
     {
       "path": "server/src/apps/identity/repositories/site_signins.rs",
-      "site": "impl Repository for NativeRepository::begin",
+      "site": "impl NativeRepository::open",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "PR 8d deferred trait: holds person advisory lock across Secret Store / reader calls; requires protocol redesign and Cargo verification (ADR 0234)."
+      "reason": "Claims and settles a change of a stored secret in one short transaction; the provider is called between two of them. Sealed with Pool::begin (#2202, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/repositories/tenant_secrets.rs",
-      "site": "impl Repository for NativeRepository::begin",
+      "site": "impl NativeRepository::open",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "PR 8d deferred trait: holds Tenant advisory lock across Secret Store calls across crates/ and execution/ callers; requires protocol redesign and Cargo verification (ADR 0234)."
+      "reason": "Claims and settles a change of a stored secret in one short transaction; the provider is called between two of them. Sealed with Pool::begin (#2202, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
@@ -484,11 +1364,35 @@
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
+      "site": "impl Access::commit_read_membership",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/access.rs",
       "site": "impl Access::scoped_with_opened_tx",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
       "reason": "PR 8d kept primitive: internal transaction opener backing Access::scoped* (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/access.rs",
+      "site": "impl Access::under_lease_on",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/access.rs",
+      "site": "impl AuditFinisher::write_alone",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Audit write that must survive the refusal of its caller; sealed with Pool::begin (#2202, ADR 0220, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
@@ -505,6 +1409,14 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "PR 8d kept primitive: internal transaction opener backing Access::scoped_boxed* (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/access/auxiliary.rs",
+      "site": "commit_batch",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
       "path": "server/src/apps/identity/services/access/pinned.rs",
@@ -524,11 +1436,267 @@
     },
     {
       "path": "server/src/apps/identity/services/execution.rs",
+      "site": "pod_work_may_commit",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 4",
+      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution.rs",
       "site": "reopen_slot",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "PR 8d kept boundary: AuthoritySlot reopen primitive used by PR 8e execution/ callers (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/conductor/work_queues.rs",
+      "site": "drain_card_profile_wakes",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/conductor/work_queues.rs",
+      "site": "drain_external_agent_profile_wakes",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/conductor/work_queues/judge/command.rs",
+      "site": "run_list",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "PR 8d kept boundary: AuthoritySlot reopen primitive used by PR 8e execution/ callers (ADR 0234)."
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/conductor/work_queues/judge/command.rs",
+      "site": "run_resolve",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/conductor/work_queues/pilot.rs",
+      "site": "verify_samples",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "binding_waits_for_the_card",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "conductor_requests",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "conductor_wait_around",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "deliver_notice",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "end_run_before_the_sweep",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "impl ExternalAccount::await_sign_in",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "impl ExternalAccount::begin",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "impl ExternalAccount::begin_sign_in",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "impl ExternalAccount::hold_state",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "impl ExternalAccount::item_waits",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "impl ExternalAccount::seat_operation_hold",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "impl ExternalAccount::seat_waits",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "impl ExternalAccount::sign_in_ended",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "impl ExternalAccount::take_seat_sign_in",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "impl ExternalAccount::wait_for_allowance",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "impl ExternalAccount::wait_for_api_key",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "impl ExternalAccount::wait_for_sign_in",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "participant_wait",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "raise_pilot_threshold_for_test",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "run_is_writable",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/identity.rs",
+      "site": "impl SubjectIdentity::lock_on_copy",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/interaction.rs",
+      "site": "send_resume",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/node_purge/copy.rs",
+      "site": "check",
+      "kind": "tx-owner",
+      "count": 5,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/node_purge/copy/shared.rs",
+      "site": "refresh",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/node_purge/copy/shared.rs",
+      "site": "subscribe",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/oauth_clients.rs",
+      "site": "retire_subject",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
       "path": "server/src/apps/identity/services/peer/discovery.rs",
@@ -539,10 +1707,306 @@
       "reason": "Remote peer HTTP fan-out bounded to 25 Nodes; each route lookup runs its DB tx on its own task (Federation::route) (ADR 0234)."
     },
     {
+      "path": "server/src/apps/identity/services/reports.rs",
+      "site": "impl ReportProjectionReader for ScopedReportReader::node_report",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/tenant_deletions.rs",
+      "site": "impl TenantDeletions::restore",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/repositories/memory_documents/phase2.rs",
+      "site": "run_dirty",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/repositories/memory_documents/phase2.rs",
+      "site": "run_job",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/repositories/memory_documents/phase2/candidates.rs",
+      "site": "distill_tenant",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/repositories/receiver_caches.rs",
+      "site": "available",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/repositories/receiver_caches.rs",
+      "site": "invalidate",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/repositories/receiver_caches.rs",
+      "site": "purge",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/services/memory_models.rs",
+      "site": "impl Models::prepare",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/services/memory_models.rs",
+      "site": "impl Models::release_reserved",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/services/memory_models.rs",
+      "site": "impl Models::settle",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/services/memory_promotion.rs",
+      "site": "list_grants",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/services/memory_promotion.rs",
+      "site": "preview",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/services/memory_promotion.rs",
+      "site": "promote",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/knowledge/services/memory_promotion.rs",
+      "site": "unshare",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/marketplace/services/management.rs",
+      "site": "record_denial",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Audit write that must survive the refusal of its caller; sealed with Pool::begin (#2202, ADR 0220, ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/uploads/maintenance.rs",
+      "site": "release",
+      "kind": "mux",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::apply_correction_request",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::apply_replace",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::confirm_dispute",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::load_graph",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::record_binding",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::record_confirmed_result",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::record_consumed_input",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::record_derivation",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::record_dispute",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::record_produced",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::record_waivers",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::roots_with_confirmed_taints",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::verify_clean_parent_completion",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::verify_deliverable_reuse",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/lineage.rs",
+      "site": "impl LineageRepositoryPort for LineageRepository::verify_unblocked_dispatch",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/media/handle_opener.rs",
+      "site": "impl MediaOpener for StoreMediaOpener::recheck_authority",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/media/handle_opener.rs",
+      "site": "impl StoreMediaOpener::begin_access",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/media/handle_opener.rs",
+      "site": "impl StoreMediaOpener::open_raw_reader",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/repositories/media/handle_opener.rs",
+      "site": "impl StoreMediaOpener::verify_run_active",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/workspaces/sse/services/broker.rs",
+      "site": "impl Service::listen",
+      "kind": "mux",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+    },
+    {
       "path": "server/src/apps/workspaces/sse/services/broker.rs",
       "site": "impl Service::run",
       "kind": "mux",
-      "count": 3,
+      "count": 2,
       "stage": "permanent",
       "reason": "Pure NATS subscriber connect/receive/backoff loops racing shutdown watches; no DB tx, provider, or Runner work (ADR 0234)."
     },
@@ -558,7 +2022,7 @@
       "path": "server/src/bootstrap.rs",
       "site": "impl RuntimeTasks::start",
       "kind": "mux",
-      "count": 1,
+      "count": 2,
       "stage": "permanent",
       "reason": "Top-level runtime shutdown watch racing Coordinator shutdown and requested watch; no DB tx, provider, or Runner work (ADR 0234)."
     },
@@ -601,6 +2065,14 @@
       "count": 2,
       "stage": "permanent",
       "reason": "Top-level HTTP listener racing OS shutdown signal and joining shutdown drains; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "server/src/bootstrap/migrations.rs",
+      "site": "run",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
       "path": "server/src/bootstrap/workload.rs",
@@ -675,6 +2147,22 @@
       "reason": "Named Cross-Cell protocol owner opens home on the connection its plan reserved (ADR 0234)."
     },
     {
+      "path": "server/src/database/contention.rs",
+      "site": "holders",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/database/contention.rs",
+      "site": "sample_holder",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+    },
+    {
       "path": "server/src/database/disposal.rs",
       "site": "ensure_observer",
       "kind": "raw-spawn",
@@ -683,8 +2171,32 @@
       "reason": "Spawns one bounded per-endpoint DB-only backend termination observer (no provider I/O, no transaction, batched pg_stat_activity query, attested instance identity) when a DisposalHold entry outlives or skips after_release (ADR 0234)."
     },
     {
+      "path": "server/src/database/limits.rs",
+      "site": "pool_backend_with_deadline::impl Bounded::start",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "The bounded backend that every Pool transaction opens on (ADR 0234)."
+    },
+    {
       "path": "server/src/database/native.rs",
       "site": "impl InScope::run_one",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/database/native.rs",
+      "site": "impl Pool::scoped_boxed",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Closes the transaction it opens, for closures behind a trait object (ADR 0234)."
+    },
+    {
+      "path": "server/src/database/native/ownership.rs",
+      "site": "impl Pool::serializable_in_cell",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -739,8 +2251,24 @@
       "reason": "Waits for a detached child that is already registered with its service DrainSupervisor slot (ADR 0234)."
     },
     {
+      "path": "server/src/database/provider_io.rs",
+      "site": "start_blob_io",
+      "kind": "independent-root",
+      "count": 1,
+      "stage": "ADR 0255 Final Enforcement / #2015 PR 8",
+      "reason": "ADR 0255 fenced blob I/O lends the child's own &mut OutsideTx to FencedBlobs and staging transactions at edges that do not yet receive a token (blob_io, blob_io_beside_siblings, beside_blob_io); removed once ADR 0255 §1d threads OutsideTx through every caller."
+    },
+    {
       "path": "server/src/database/scope.rs",
       "site": "begin_fixture_deployment",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/database/setup_roles.rs",
+      "site": "impl reinhardt::commands::CapabilityCommand for Command::execute",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",

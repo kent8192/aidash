@@ -262,7 +262,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		operation: Uuid,
-		refusal: Option<Value>,
+		_refusal: Option<Value>,
 	) -> Result<Value> {
 		// A Pod operation has no `/v1` record: stop the Run's foreground work in
 		// its Pod, and report a stop only when the Runner shows it ended (#745).
@@ -361,15 +361,8 @@ impl OperationWithdrawalRepository for Repository<'_> {
 				return pod_cancel(self.store, outside, &row).await;
 			}
 		}
-		operations::remote(
-			self.store,
-			outside,
-			reqwest::Method::POST,
-			&format!("/v1/operations/{operation}/cancel"),
-			refusal,
-		)
-		.await
-		.map_err(Into::into)
+		// A retired writer cannot supply a stop proof.
+		Err(aidash_application::Error::Forbidden)
 	}
 }
 

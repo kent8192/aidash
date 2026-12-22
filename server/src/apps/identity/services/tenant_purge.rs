@@ -8,15 +8,16 @@
 //! outside the database where nothing but the rows names it, and capability
 //! object files go before the `core_objects` rows that name them.
 use crate::Result;
+use crate::apps::execution::repositories::blob_fencing::{self, deletion as fence};
 use crate::apps::identity::models::{TenantDeletion, database_time};
 use crate::apps::identity::repositories::tenant_purge;
 use crate::database::{classification, native, purge};
 use crate::store::Store;
 use aidash_application::{
 	OutsideTx,
+	ports::blob_store::StorageGeneration,
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
-use aidash_domain::capabilities::Digest;
 use aidash_domain::identity::tenancy::deletion::PurgeStep;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
@@ -30,11 +31,9 @@ const ACTOR: &str = "tenant-purge";
 /// Capability objects erased per transaction.
 const OBJECT_BATCH: u64 = 100;
 /// Blobs released per transaction. Their bytes are deleted before the next one
-/// renews the lease, so with [`BLOB_TIMEOUT`] a batch ends well inside
-/// [`tenant_purge::LEASE`].
-const BLOB_BATCH: u64 = 8;
-/// The longest the Blob Store may take to delete one blob.
-const BLOB_TIMEOUT: Duration = Duration::from_secs(60);
+/// renews the lease, so with [`fence::PHASE_TWO_TIMEOUT`] a batch ends well
+/// inside [`tenant_purge::LEASE`].
+const BLOB_BATCH: u64 = 4;
 /// The longest it may take to delete everything else the Tenant stores, also
 /// inside [`tenant_purge::LEASE`]. What it deleted before then stays deleted.
 const TENANT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -181,8 +180,9 @@ enum Released {
 	Nothing,
 	/// Object rows, which hold no bytes themselves.
 	Objects,
-	/// Blobs whose rows are gone and whose bytes are still stored.
-	Blobs(Vec<Digest>),
+	/// Blobs whose rows are gone and whose bytes are still stored, each behind
+	/// its deleting marker (ADR 0255).
+	Blobs(Vec<fence::Marked>),
 }
 
 /// Erases the Tenant's capability object files and the `core_objects` rows
@@ -214,9 +214,10 @@ async fn capability_objects(store: &Store, deletion: &TenantDeletion) -> Result<
 
 /// Releases rows in short transactions and deletes their bytes between them.
 /// Removing a blob's row under its lock ends every reference to it, so nothing
-/// needs the bytes once that transaction has committed. A purge that stops
-/// before the bytes are gone runs this step again, and the last call removes
-/// whatever the Tenant still stores.
+/// needs the bytes once that transaction has committed. The deleting marker it
+/// commits names the one generation to delete. A purge that stops before the
+/// bytes are gone runs this step again and starts with the markers it left,
+/// and the last call removes whatever the Tenant still stores.
 async fn release_objects(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -249,26 +250,26 @@ async fn release_objects(
 			.await?;
 		match released {
 			Released::Objects => {}
-			Released::Blobs(digests) => {
-				for digest in digests {
-					erase(outside, BLOB_TIMEOUT, blobs.delete(tenant, digest)).await?;
+			Released::Blobs(marked) => {
+				for marked in marked {
+					fence::finish(&store.pool, blobs.as_ref(), outside, &marked).await?;
 				}
 			}
 			Released::Nothing => {
-				return erase(outside, TENANT_TIMEOUT, blobs.delete_tenant(tenant)).await;
+				return erase_rest(outside, blobs.delete_tenant(tenant)).await;
 			}
 		}
 	}
 }
 
-/// Deletes stored bytes with no transaction open, within `limit`.
-async fn erase(
+/// Deletes whatever the Tenant still stores, with no transaction open and
+/// within [`TENANT_TIMEOUT`].
+async fn erase_rest(
 	outside: &mut OutsideTx,
-	limit: Duration,
 	delete: impl Future<Output = aidash_application::Result<()>>,
 ) -> Result<()> {
 	outside
-		.deadline(limit)
+		.deadline(TENANT_TIMEOUT)
 		.run(crate::database::provider_io::dispatch(
 			outside,
 			async move || delete.await,
@@ -307,39 +308,55 @@ async fn release_batch(
 		}
 		return Ok(Released::Objects);
 	}
-	let digests: Vec<String> = native::query_scalar(
+	// Markers of an attempt that stopped, or of another collector. Deleting the
+	// same generation twice changes nothing, and only one of them clears it.
+	let pending = fence::pending(tx, tenant, BLOB_BATCH).await?;
+	if !pending.is_empty() {
+		return Ok(Released::Blobs(pending));
+	}
+	let blobs: Vec<(String, i64, i64)> = native::query_as(
 		&Query::select()
-			.column(Alias::new("digest"))
+			.columns(["digest", "size", "storage_generation"].map(Alias::new))
 			.from(Alias::new("core_blobs"))
 			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
 			.order_by(Alias::new("digest"), Order::Asc)
 			.limit(BLOB_BATCH)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_all(&mut **tx)
+	.columns(&["digest", "size", "storage_generation"])
+	.fetch_all(&mut **tx)
 	.await?;
-	if digests.is_empty() {
+	if blobs.is_empty() {
 		return Ok(Released::Nothing);
 	}
-	let mut released: Vec<Digest> = Vec::with_capacity(digests.len());
-	for digest in digests {
+	let mut released = Vec::with_capacity(blobs.len());
+	for (digest, size, generation) in blobs {
 		// A publication of this digest that is still running ends first.
-		crate::apps::execution::repositories::capability_objects::lock_blob(tx, tenant, &digest)
-			.await?;
-		native::query(
+		blob_fencing::lock_digest(tx, tenant, &digest).await?;
+		if blob_fencing::deleting(tx, tenant, &digest).await? {
+			// A collector marked it meanwhile. The next batch starts with that.
+			continue;
+		}
+		let removed = native::query(
 			&Query::delete()
 				.from_table(Alias::new("core_blobs"))
 				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
 				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(&digest)))
+				.and_where(Expr::col(Alias::new("storage_generation")).eq(Expr::value(generation)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut **tx)
-		.await?;
-		released.push(
-			digest
-				.parse()
-				.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?,
-		);
+		.await?
+		.rows_affected();
+		if removed == 0 {
+			// Collected and stored again since it was listed. List it again.
+			continue;
+		}
+		let parsed = digest
+			.parse()
+			.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		let generation = StorageGeneration::from_column(generation)?;
+		released.push(fence::mark(tx, tenant, parsed, generation, size, true).await?);
 	}
 	Ok(Released::Blobs(released))
 }

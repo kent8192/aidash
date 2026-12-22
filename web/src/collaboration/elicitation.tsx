@@ -1,5 +1,6 @@
 import { requestText } from "./browser-handover-model";
 import { externalAgentSignInText } from "./external-agent-sign-in-model";
+import { parseExternalAgentChoice } from "./external-agent-choice-model";
 import { formTitle } from "./setting-validation";
 import { useMemo, useState } from "react";
 import { Validator, format } from "@cfworker/json-schema";
@@ -74,6 +75,9 @@ export function elicitationMessage(request: HumanRequest): string {
     }
     if (request.kind === "EXTERNAL_AGENT_SIGN_IN")
       return externalAgentSignInText(request);
+    const choice = parseExternalAgentChoice(request);
+    if (choice)
+      return [choice.harness, choice.detail].filter(Boolean).join(": ");
     if (request.kind !== "MCP_ELICITATION") return request.prompt;
     return (JSON.parse(request.prompt) as Form).message;
   } catch {

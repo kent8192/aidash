@@ -42,7 +42,7 @@ pub struct Inference {
 	pub provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
 	pub model: String,
 	pub operations: Vec<Operation>,
-	pub max_output_tokens: u32,
+	pub max_output_tokens: Option<u32>,
 	/// Requests the signed authority to send explicit `cache_control` breakpoints.
 	pub cache_breakpoints: bool,
 	/// The caller's identifier for this provider call, such as a Decision

@@ -20,6 +20,8 @@ struct State {
 	entered: Notify,
 	release: Notify,
 	connecting: Notify,
+	recover_delay: Duration,
+	first_scan: Option<Arc<tokio::sync::Barrier>>,
 }
 #[derive(Clone)]
 struct Repository(Arc<State>);
@@ -46,9 +48,8 @@ fn repository() -> Repository {
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: now,
 		})),
 		recoveries: AtomicUsize::new(0),
@@ -58,6 +59,8 @@ fn repository() -> Repository {
 		entered: Notify::new(),
 		release: Notify::new(),
 		connecting: Notify::new(),
+		first_scan: None,
+		recover_delay: Duration::ZERO,
 	}))
 }
 struct Visibility(Arc<State>);
@@ -105,7 +108,16 @@ impl ActivationRepository for Repository {
 	) -> Result<Option<(Run, Uuid)>> {
 		// A recovery claim must not overlap a fetch from the same finite slot.
 		assert_eq!(self.0.pulls.load(Ordering::Acquire), 0);
-		self.0.recoveries.fetch_add(1, Ordering::AcqRel);
+		if self.0.recoveries.fetch_add(1, Ordering::AcqRel) == 0
+			&& let Some(barrier) = &self.0.first_scan
+		{
+			barrier.wait().await;
+			barrier.wait().await;
+			return Ok(None);
+		}
+		if !self.0.recover_delay.is_zero() {
+			tokio::time::sleep(self.0.recover_delay).await;
+		}
 		Ok(self
 			.0
 			.run
@@ -412,4 +424,182 @@ fn a_delivery_that_went_through_ends_the_contention() {
 
 	// Assert: neither stretch alone reached one minute.
 	assert_eq!(warned, 0);
+}
+
+#[rstest]
+fn a_delayed_pull_failure_cannot_retire_a_replacement(repository: Repository) {
+	let runtime = driver(&repository);
+	let transport =
+		|| -> Arc<dyn ActivationTransport> { Arc::new(Transport(repository.0.clone())) };
+	let first = transport();
+	let replacement = transport();
+	runtime.install(first.clone());
+	assert!(runtime.first_failure(&first));
+	assert!(!runtime.first_failure(&first));
+	runtime.install(replacement.clone());
+	assert!(!runtime.first_failure(&first));
+	assert!(!runtime.failed.load(Ordering::Acquire));
+	assert!(runtime.first_failure(&replacement));
+}
+
+/// One worker slot with a transaction capability of its own.
+fn worker_slot(
+	runtime: &Arc<Runtime>,
+	repository: &Repository,
+	stopping: watch::Receiver<bool>,
+) -> impl Future<Output = Result<()>> + Send + 'static {
+	let runtime = runtime.clone();
+	let repository = Arc::new(repository.clone());
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| runtime.worker(outside, repository, stopping).await,
+	))
+}
+
+async fn recover_once(runtime: &Runtime) -> Result<Option<(Run, Uuid)>> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| runtime.repository.recover(outside).await,
+	))
+	.await
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn idle_worker_slots_share_one_recovery_scan_per_cadence(repository: Repository) {
+	// Arrange: no due Run and no broker (fallback cadence = 1s) with 4 worker slots.
+	*repository.0.run.lock().unwrap() = None;
+	let runtime = Runtime::new(
+		Arc::new(repository.clone()),
+		Arc::new(Connector(repository.0.clone())),
+		Settings {
+			recovery: Duration::from_secs(5),
+			fallback: Duration::from_secs(1),
+			status: Duration::from_secs(30),
+			test_pause_file: None,
+			test_after_ack_pause_file: None,
+		},
+		true,
+	);
+	let (stop, stopping) = watch::channel(false);
+	let mut tasks = JoinSet::new();
+	for _ in 0..4 {
+		tasks.spawn(worker_slot(&runtime, &repository, stopping.clone()));
+	}
+
+	// Act: let all 4 slots run for 900ms (within one fallback cadence).
+	for _ in 0..9 {
+		tokio::task::yield_now().await;
+		tokio::time::advance(Duration::from_millis(100)).await;
+	}
+	let first_window = repository.0.recoveries.load(Ordering::Acquire);
+
+	// Act: cross the next 1s fallback boundary.
+	for _ in 0..3 {
+		tokio::task::yield_now().await;
+		tokio::time::advance(Duration::from_millis(100)).await;
+	}
+	let second_window = repository.0.recoveries.load(Ordering::Acquire);
+
+	stop.send_replace(true);
+	while let Some(result) = tasks.join_next().await {
+		result.unwrap().unwrap();
+	}
+
+	// Assert: all 4 slots together issue one empty recovery scan per cadence, not 4.
+	assert_eq!(first_window, 1, "4 idle slots must share the startup scan");
+	assert_eq!(
+		second_window, 2,
+		"4 idle slots must share the next fallback scan"
+	);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn slow_idle_scan_waits_a_full_cadence_after_completion() {
+	// Arrange: an empty scan that lasts as long as the fallback cadence (1s).
+	let mut state = State {
+		run: Mutex::new(None),
+		recoveries: AtomicUsize::new(0),
+		visibility: AtomicUsize::new(0),
+		pulls: AtomicUsize::new(0),
+		peak_pulls: AtomicUsize::new(0),
+		entered: Notify::new(),
+		release: Notify::new(),
+		connecting: Notify::new(),
+		first_scan: None,
+		recover_delay: Duration::from_secs(1),
+	};
+	let _ = &mut state;
+	let repository = Repository(Arc::new(state));
+	let runtime = Runtime::new(
+		Arc::new(repository.clone()),
+		Arc::new(Connector(repository.0.clone())),
+		Settings {
+			recovery: Duration::from_secs(5),
+			fallback: Duration::from_secs(1),
+			status: Duration::from_secs(30),
+			test_pause_file: None,
+			test_after_ack_pause_file: None,
+		},
+		true,
+	);
+	let (stop, stopping) = watch::channel(false);
+	let mut tasks = JoinSet::new();
+	tasks.spawn(worker_slot(&runtime, &repository, stopping));
+
+	// Act: let the first 1s scan finish, then advance 500ms (< cadence).
+	for _ in 0..15 {
+		tokio::task::yield_now().await;
+		tokio::time::advance(Duration::from_millis(100)).await;
+	}
+	let after_completion = repository.0.recoveries.load(Ordering::Acquire);
+
+	stop.send_replace(true);
+	while let Some(result) = tasks.join_next().await {
+		result.unwrap().unwrap();
+	}
+
+	// Assert: the next scan waits a full cadence after the slow scan finishes.
+	assert_eq!(after_completion, 1);
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn refused_slots_preserve_owner(mut repository: Repository, #[case] cancel: bool) {
+	let barrier = Arc::new(tokio::sync::Barrier::new(2));
+	Arc::get_mut(&mut repository.0).unwrap().first_scan = Some(barrier.clone());
+	let runtime = driver(&repository);
+	let owner = tokio::spawn({
+		let runtime = runtime.clone();
+
+		async move {
+			let guard = runtime.try_start_recovery(Duration::ZERO).unwrap();
+			assert!(recover_once(&runtime).await.unwrap().is_none());
+			guard.finish_idle();
+		}
+	});
+	barrier.wait().await;
+	for _ in 0..2 {
+		let slot = runtime.clone();
+		assert!(
+			tokio::spawn(async move { slot.try_start_recovery(Duration::ZERO).is_none() })
+				.await
+				.unwrap()
+		);
+	}
+	assert_eq!(repository.0.recoveries.load(Ordering::Acquire), 1);
+	assert!(runtime.recovery_window(Duration::ZERO).1);
+	if cancel {
+		owner.abort();
+		assert!(owner.await.unwrap_err().is_cancelled());
+	} else {
+		barrier.wait().await;
+		owner.await.unwrap();
+	}
+	let guard = runtime.try_start_recovery(Duration::ZERO).unwrap();
+	assert!(recover_once(&runtime).await.unwrap().is_some());
+	guard.finish_claimed();
 }

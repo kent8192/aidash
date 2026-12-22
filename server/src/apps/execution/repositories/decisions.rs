@@ -20,8 +20,8 @@ use aidash_domain::{
 	},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -215,7 +215,9 @@ async fn fence(tx: &mut native::Transaction, boundary: &Boundary) -> Result<()> 
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(boundary.run)))
 			.and_where(Expr::col("lease_owner").eq(Expr::value(boundary.worker)))
-			.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
+			.and_where(crate::apps::execution::models::RunLease::live(
+				"task_executions",
+			))
 			.lock(LockType::NoKeyUpdate)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -241,10 +243,9 @@ async fn lease_held_now(tx: &mut native::Transaction, boundary: &Boundary) -> Re
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(boundary.run)))
 			.and_where(Expr::col("lease_owner").eq(Expr::value(boundary.worker)))
-			.and_where(Expr::col("lease_until").gt(SimpleExpr::FunctionCall(
-				"clock_timestamp".into_iden(),
-				vec![],
-			)))
+			.and_where(crate::apps::execution::models::RunLease::live_now(
+				"task_executions",
+			))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **tx)

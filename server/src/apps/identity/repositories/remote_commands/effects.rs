@@ -1,6 +1,7 @@
 //! Native effects reuse the original SQL, locks and Store transaction methods.
 use super::Scope;
 use crate::Result as NativeResult;
+use crate::apps::execution::repositories::settlement::terminal::Ending;
 use aidash_application::{
 	Result,
 	ports::authorization::commands::effects::{
@@ -289,7 +290,33 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					next,
 					through,
 					reason,
+					settlement,
 				} => {
+					// Only the declared kind crosses the Node boundary (#1848). A
+					// frozen settlement says it too.
+					let recorded = settlement.is_some_and(|record| {
+						matches!(
+							record.outcome(),
+							aidash_domain::settlement::SettlementOutcome::RunAttempt {
+								disposition: aidash_domain::settlement::RunDisposition::CouldNot { .. },
+								..
+							}
+						)
+					});
+					let declared = (recorded
+						|| reason == Some(aidash_domain::goal::TaskOutcome::CouldNot.as_str()))
+					.then_some(aidash_domain::goal::OutcomeDeclaration {
+						outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+						reason: None,
+					});
+					let ending = Ending {
+						evidence: aidash_domain::settlement::AttemptEvidence {
+							declared: declared.as_ref(),
+							..Default::default()
+						},
+						received: settlement,
+						..Default::default()
+					};
 					let card = if next.is_terminal() {
 						crate::authorization::execution::conductor::settlement::lock_card(
 							&mut **self.access.tx,
@@ -316,13 +343,29 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 								next,
 								admission,
 								crate::store::TerminalRunMessageInputs::Through(seq),
+								&ending,
 							)
 							.await?
 					} else {
 						store
-							.transition_in(&mut self.access.tx, task.id, revision, owner, next)
+							.transition_in(
+								&mut self.access.tx,
+								task.id,
+								revision,
+								owner,
+								next,
+								&ending,
+							)
 							.await?
 					};
+					if declared.is_some() {
+						crate::authorization::execution::conductor::settlement::could_not(
+							&mut **self.access.tx,
+							&mut value,
+							None,
+						)
+						.await?;
+					}
 					if next.is_terminal() {
 						crate::authorization::execution::conductor::settlement::failed(
 							store,
@@ -348,7 +391,13 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 				}
 				Effect::AbandonUnassigned { ids } => {
 					let abandoned = store
-						.abandon_unassigned_for_in(&mut self.access.tx, task.id, owner, ids)
+						.abandon_unassigned_for_in(
+							&mut self.access.tx,
+							task.id,
+							owner,
+							Some(admission),
+							ids,
+						)
 						.await?;
 					(json!({"abandoned":abandoned}), None)
 				}
@@ -363,6 +412,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 							goal: Some(goal.to_owned()),
 							expected_revision: task.revision,
 							resume: false,
+							operation_id: None,
 						},
 					)
 					.await?;
@@ -381,19 +431,20 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					completion,
 					through,
 					abandon,
+					settlement,
 				} => {
 					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
 					self.close_run_questions(task.id, grant, admission).await?;
 					let (_, message) = store
-						.complete_in(
+						.complete_remote_in(
 							&mut self.access.tx,
 							task.id,
 							owner,
 							key,
 							completion,
-							crate::store::Publication::default(),
-							Some((admission, through)),
+							(admission, through),
 							abandon,
+							settlement,
 						)
 						.await?;
 					for attachment in &message.attachments {
@@ -718,6 +769,62 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		.await;
 		result.map_err(Into::into)
 	}
+	async fn memory_start_l0(&mut self, grant: Uuid, _share_intended: bool) -> Result<Value> {
+		// A grant never gets Personal L0, so sharing intent has nothing to omit.
+		let memory = crate::apps::knowledge::services::memory_lookup::l0::remote_start_l0(
+			&self.runtime.store,
+			self.access,
+			grant,
+			self.bindings,
+		)
+		.await?;
+		Ok(serde_json::to_value(memory)?)
+	}
+	async fn memory_hydrate_l0(
+		&mut self,
+		grant: Uuid,
+		documents: &[aidash_domain::memory::l0::DeliveredDocument],
+	) -> Result<Value> {
+		let content = crate::apps::knowledge::services::memory_lookup::l0::remote_hydrate_l0(
+			&self.runtime.store,
+			self.access,
+			grant,
+			self.bindings,
+			documents,
+		)
+		.await?;
+		Ok(content)
+	}
+	async fn memory_lookup(
+		&mut self,
+		grant: Uuid,
+		operation: &str,
+		mut input: Value,
+	) -> Result<Value> {
+		let pin = self.bindings.ok_or(aidash_application::Error::Forbidden)?;
+		let binding = pin.operation(operation)?;
+		let agent = pin
+			.definitions
+			.iter()
+			.find(|entry| entry.identity == pin.agent)
+			.ok_or(aidash_application::Error::Forbidden)?;
+		let config: aidash_domain::registry::bindings::AgentBindings =
+			serde_json::from_value(agent.definition.config.clone())?;
+		if config.excludes_memory_tool(&pin.agent, &binding.identity.id) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		binding.narrow.apply(&mut input)?;
+		let (request, ere) = aidash_domain::memory::lookup::Lookup::parse(operation, input)?;
+		let data = crate::apps::knowledge::services::memory_lookup::remote(
+			&self.runtime.store,
+			self.access,
+			grant,
+			request,
+			ere,
+		)
+		.await?;
+		Ok(serde_json::to_value(data)?)
+	}
 	async fn memory_recall(
 		&mut self,
 		_grant: Uuid,
@@ -729,6 +836,23 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		Err(aidash_application::Error::Internal(
 			"remote memory_recall must execute outside the command transaction (ADR 0234)".into(),
 		))
+	}
+	async fn memory_amend(
+		&mut self,
+		grant: Uuid,
+		admission: Uuid,
+		_key: &str,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		crate::apps::knowledge::services::memory_edit::remote(
+			&self.runtime.store,
+			self.access,
+			grant,
+			admission,
+			edit,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn memory_mutate(
 		&mut self,

@@ -9,11 +9,14 @@ use aidash_application::{
 			worker::{TaskScope, WorkerLeases, WorkerStep},
 		},
 	},
+	recovery::{ExecutionFailure, StepFailure},
 	repeats::{Repeats, Report},
 	task_group::{AdmittedRun, ChildContext, RunDrains},
 };
+use futures_util::FutureExt as _;
 use std::{
 	future::Future,
+	panic::{AssertUnwindSafe, resume_unwind},
 	sync::{Arc, Mutex},
 	time::Duration,
 };
@@ -54,9 +57,38 @@ async fn renew(leases: &dyn WorkerLeases, run: Uuid, token: Uuid, seconds: i32) 
 	}
 }
 
+/// Renew the lease every third of its duration until a renewal reports it lost
+/// (`Ok`) or fails permanently (`Err`).
+async fn heartbeat(
+	leases: Arc<dyn WorkerLeases>,
+	run: Uuid,
+	token: Uuid,
+	seconds: i32,
+) -> Result<()> {
+	let mut heartbeat = tokio::time::interval(Duration::from_secs((seconds / 3).max(1) as u64));
+	heartbeat.tick().await;
+	loop {
+		heartbeat.tick().await;
+		if !renew(leases.as_ref(), run, token, seconds).await? {
+			return Ok(());
+		}
+	}
+}
+
 /// Losing the lease cancels the in-flight operation before any recovery or finish write.
-/// Runs `work` and lease renewal in separate isolated tasks via `TaskGroup` and joins the
-/// loser before returning (ADR 0234, #1967).
+///
+/// `work` and the heartbeat run in separate isolated tasks (ADR 0234, ADR 0255
+/// section 4), so a step that blocks or stalls its own task cannot stop
+/// renewals, and a renewal waiting on a row lock the step holds cannot stop the
+/// step from committing and releasing it.
+///
+/// - Lease loss, a permanent renewal error or a panic ends the heartbeat and
+///   aborts the step. An ended heartbeat decides the outcome even when the step
+///   finished at the same moment.
+/// - The loser is joined, and the Run's drain supervisor, which owns every
+///   isolated task the step and the renewals started, is drained before this
+///   returns or a panic goes on. Recovery and settlement therefore never
+///   overlap a renewal, a progress write or the physical rollback of one.
 async fn keepalive<T>(
 	outside: &mut OutsideTx,
 	admitted: AdmittedRun,
@@ -76,11 +108,12 @@ where
 {
 	enum Race<T> {
 		Completed(Result<T>),
-		Lost,
-		Failed(Error),
+		HeartbeatEnded,
 	}
 	let supervisor = admitted.supervisor().clone();
 	let step_times = timings::share();
+	let (started, running) = tokio::sync::oneshot::channel();
+	let ended = Arc::new(Mutex::new(None));
 	let mut group = TaskGroup::new();
 	if group
 		.try_spawn_root_with_context(
@@ -88,6 +121,10 @@ where
 			ChildContext::new().abort_under(supervisor.clone()),
 			move |child| {
 				Box::pin(async move {
+					// Start the step only once the heartbeat runs: a step that
+					// blocks its worker thread could otherwise keep the freshly
+					// spawned heartbeat from its first poll.
+					let _ = running.await;
 					let slot = Arc::new(Mutex::new(None));
 					let out = slot.clone();
 					task_scope
@@ -110,22 +147,18 @@ where
 	{
 		return Ok(Completion::Lost);
 	}
+	let heartbeat_ended = ended.clone();
 	if group
 		.try_spawn_with_context(
 			outside,
 			ChildContext::new().abort_under(supervisor),
 			async move {
-				let mut heartbeat =
-					tokio::time::interval(Duration::from_secs((seconds / 3).max(1) as u64));
-				heartbeat.tick().await;
-				loop {
-					heartbeat.tick().await;
-					match renew(leases.as_ref(), run, token, seconds).await {
-						Ok(true) => {}
-						Ok(false) => return Race::Lost,
-						Err(error) => return Race::Failed(error),
-					}
-				}
+				let _ = started.send(());
+				let result = heartbeat(leases, run, token, seconds).await;
+				*heartbeat_ended
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+				Race::HeartbeatEnded
 			},
 		)
 		.is_err()
@@ -134,16 +167,25 @@ where
 		admitted.drain_if_current().await;
 		return Ok(Completion::Lost);
 	}
-	let Some(winner) = group.join_first_unless_draining().await else {
-		admitted.drain_if_current().await;
+	let winner = AssertUnwindSafe(group.join_first_unless_draining())
+		.catch_unwind()
+		.await;
+	admitted.drain_if_current().await;
+	let winner = winner.unwrap_or_else(|panic| resume_unwind(panic));
+	let ended = ended
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.take();
+	if let Some(ended) = ended {
+		return ended.map(|()| Completion::Lost);
+	}
+	let Some(winner) = winner else {
 		return Ok(Completion::Lost);
 	};
-	admitted.drain_if_current().await;
 	winner.apply_refusal_note();
 	match winner.value {
 		Race::Completed(result) => Ok(Completion::Completed(result)),
-		Race::Lost => Ok(Completion::Lost),
-		Race::Failed(error) => Err(error),
+		Race::HeartbeatEnded => unreachable!("an ended heartbeat stores its result first"),
 	}
 }
 
@@ -302,9 +344,12 @@ async fn advance_step(
 			}
 		}
 		let failure = if lease_lost {
-			aidash_application::recovery::ExecutionFailure::DatabaseUnavailable
+			ExecutionFailure::DatabaseUnavailable.into()
 		} else {
-			scope.classify_failure(error)
+			StepFailure {
+				boundary: aidash_application::settlement_mappers::map_application_error(&error),
+				failure: scope.classify_failure(error),
+			}
 		};
 		if crate::recovery::recover(scope.recovery_store(), token, failure, chrono::Utc::now())
 			.await?
@@ -368,7 +413,7 @@ async fn terminal_once(
 	leases: Arc<dyn WorkerLeases>,
 	seconds: i32,
 ) -> Result<bool> {
-	if failure_once(outside, repository, leases, seconds).await? {
+	if failure_once(outside, repository, leases.clone(), seconds).await? {
 		return Ok(true);
 	}
 	terminal::pending(repository).await

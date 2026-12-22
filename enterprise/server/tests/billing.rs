@@ -608,13 +608,15 @@ async fn stored_bytes_are_sampled_daily_through_physical_purge_except_for_delete
 	{
 		// Every object names the content-addressed blob that holds its bytes.
 		let digest = format!("{index:064x}");
-		sqlx::query("INSERT INTO core_blobs (tenant, digest, size) VALUES ($1, $2, $3)")
-			.bind(tenant)
-			.bind(&digest)
-			.bind(size)
-			.execute(d.federation.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		sqlx::query(
+			"INSERT INTO core_blobs (tenant, digest, size, storage_generation) VALUES ($1, $2, $3, 1)",
+		)
+		.bind(tenant)
+		.bind(&digest)
+		.bind(size)
+		.execute(d.federation.store.pool.fixture_driver())
+		.await
+		.unwrap();
 		sqlx::query(
 			"INSERT INTO core_objects (id, tenant, kind, digest, size, created_at) VALUES ($1, $2, 'blob', $3, $4, clock_timestamp())",
 		)
@@ -2021,13 +2023,15 @@ async fn coverage_moves_share_one_half_open_boundary(
 			.execute(pool).await.unwrap();
 		let digest = aidash_server::capabilities::objects::digest(bytes);
 		let size = i64::try_from(bytes.len()).unwrap();
-		sqlx::query("INSERT INTO core_blobs (tenant,digest,size) VALUES ($1,$2,$3)")
-			.bind(tenant)
-			.bind(&digest)
-			.bind(size)
-			.execute(pool)
-			.await
-			.unwrap();
+		sqlx::query(
+			"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ($1,$2,$3,1)",
+		)
+		.bind(tenant)
+		.bind(&digest)
+		.bind(size)
+		.execute(pool)
+		.await
+		.unwrap();
 		sqlx::query("INSERT INTO core_objects (id,tenant,area_id,kind,digest,size) VALUES ($1,$2,$3,'working',$4,$5)").bind(file).bind(tenant).bind(area).bind(&digest).bind(size).execute(pool).await.unwrap();
 		sqlx::query("INSERT INTO core_quotas (tenant,used_bytes) VALUES ($1,$2) ON CONFLICT (tenant) DO UPDATE SET used_bytes=core_quotas.used_bytes+EXCLUDED.used_bytes").bind(tenant).bind(size).execute(pool).await.unwrap();
 		let path = d
@@ -2040,10 +2044,11 @@ async fn coverage_moves_share_one_half_open_boundary(
 			.join(aidash_server::capabilities::objects::digest(
 				tenant.as_bytes(),
 			))
-			.join("sha256")
+			.join("sha256-g")
 			.join(&digest[..2])
 			.join(&digest[2..4])
-			.join(digest);
+			.join(digest)
+			.join("g1");
 		tokio::fs::create_dir_all(path.parent().unwrap())
 			.await
 			.unwrap();

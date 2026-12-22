@@ -52,24 +52,26 @@ pub(crate) async fn post_web_traffic(
 		day: now.date_naive(),
 	};
 	// Called while `web_request::send` holds `&mut OutsideTx` on the parent task.
-	let (stopped, traffic) =
+	let (posted, traffic) =
 		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				let stopped = scoped_timed(outside, &store.pool, &tenant, async |tx| {
-					Ok(traffic
+				let posted = scoped_timed(outside, &store.pool, &tenant, async |tx| {
+					traffic
 						.post_for_tenant(&store, tx, &tenant, Some(run))
-						.await?
-						.stop)
+						.await
 				})
 				.await?;
-				Ok::<_, Error>((stopped, traffic))
+				if posted.paused {
+					store.run_control_committed(run, aidash_domain::entities::RunControl::Paused);
+				}
+				Ok::<_, Error>((posted, traffic))
 			})
 		})
 		.await
 		.map_err(|error| Error::Internal(error.to_string()))?
 		.value?;
 	traffic.observe(Some(run), now);
-	if stopped {
+	if posted.stop {
 		return Err(Error::Refused("egress_budget_exhausted".into()));
 	}
 	Ok(())
@@ -253,6 +255,7 @@ impl DurableScopes {
 			}),
 		)
 		.await?;
+
 		if let Some(traffic) = &traffic {
 			traffic.observe(settings.run_id, now);
 		}
@@ -869,6 +872,7 @@ impl EgressScopes for CallerTask {
 					},
 				)
 				.await?;
+
 				if observed {
 					sent.observe(row.run_id, now);
 					accounting::observe_transfer(outside, &self.store.pool, &row, now).await;

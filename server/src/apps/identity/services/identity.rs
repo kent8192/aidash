@@ -481,6 +481,21 @@ impl SubjectIdentity {
 		Ok(snapshot)
 	}
 
+	/// [`Self::lock_with_mode`] for a saved authority that may hold no
+	/// credential: a Node of the same Tenant acting for one of its subjects
+	/// (ADR 0064). Its policy and its subject are what keeps it valid.
+	pub(crate) async fn lock_saved(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+	) -> Result<Snapshot> {
+		if !self.credential_id.is_nil() {
+			return self.lock_with_mode(tx, false).await;
+		}
+		let snapshot = Authorization::load_with_mode(tx, &self.tenant, false).await?;
+		require_live_subject(&mut **tx, &snapshot, &self.subject).await?;
+		Ok(snapshot)
+	}
+
 	pub(super) async fn lock_under_policy(
 		&self,
 		tx: &mut crate::database::native::Transaction,

@@ -279,11 +279,14 @@ impl TestEnv {
 		let mut blob_insert = Query::insert();
 		blob_insert
 			.into_table(Alias::new("core_blobs"))
-			.columns(["tenant", "digest", "size"].map(Alias::new))
+			.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
 			.values_panic::<_, reinhardt::query::Value>([
 				"acme".into(),
 				hash.clone().into(),
 				(bytes.len() as i64).into(),
+				aidash_application::ports::blob_store::StorageGeneration::UNFENCED
+					.get()
+					.into(),
 			])
 			.on_conflict(
 				reinhardt::query::OnConflict::columns(["tenant", "digest"].map(Alias::new))

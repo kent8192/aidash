@@ -1,4 +1,5 @@
 //! Enrollment and dispatch authority for Built-in Memory learning.
+pub(crate) mod dreaming;
 mod provider;
 use crate::{
 	Error, Result, apps::identity::repositories::approval_preferences::is_person,
@@ -68,6 +69,7 @@ use uuid::Uuid;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EnrollmentUpdate {
+	dreaming: Option<dreaming::Update>,
 	pub(crate) expected_revision: i64,
 	pub(crate) selection: Option<Selection>,
 }
@@ -85,6 +87,7 @@ pub(crate) enum Awaiting {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(crate) struct EnrollmentView {
+	dreaming: dreaming::View,
 	pub(crate) node: NodeName,
 	pub(crate) revision: i64,
 	pub(crate) selection: Option<Selection>,
@@ -94,6 +97,7 @@ pub(crate) struct EnrollmentView {
 
 fn view(node: &NodeName, enrollment: Enrollment, awaiting: Vec<Awaiting>) -> EnrollmentView {
 	EnrollmentView {
+		dreaming: Default::default(),
 		node: node.clone(),
 		revision: enrollment.revision,
 		selection: enrollment.selection,
@@ -112,9 +116,10 @@ struct RouteProbe {
 
 /// The provider's answer for exactly this question. An answer about another
 /// credential or other models says nothing about this one.
-fn answered(probed: Option<&(RouteProbe, bool)>, needed: &RouteProbe) -> Option<bool> {
+fn answered(probed: &[(RouteProbe, bool)], needed: &RouteProbe) -> Option<bool> {
 	probed
-		.filter(|(asked, _)| asked == needed)
+		.iter()
+		.find(|(asked, _)| asked == needed)
 		.map(|(_, available)| *available)
 }
 
@@ -138,19 +143,26 @@ pub(crate) async fn enrollment(
 		return Err(Error::Forbidden);
 	};
 	let store = &runtime.store;
-	let mut probed: Option<(RouteProbe, bool)> = None;
+	// The enrollment and the Dreaming policy can each rest on a route of their own.
+	let mut probed: Vec<(RouteProbe, bool)> = Vec::new();
 	for _ in 0..=ROUTE_PROBES {
 		let mut needed = None;
 		let outcome = Access::scoped(outside, store, &person, async |access| {
-			enroll(
+			let mut response = enroll(
 				runtime,
 				access,
 				thread,
 				update.as_ref(),
-				probed.as_ref(),
+				&probed,
 				&mut needed,
 			)
-			.await
+			.await?;
+			if update.is_some() {
+				let current = memory_enrollment::read(access, &response.node).await?;
+				dreaming::ensure(access, store, &response.node, &current).await?;
+			}
+			response.dreaming = dreaming::view(access, &response.node, store).await?;
+			Ok(response)
 		})
 		.await;
 		let probe = match (outcome, needed) {
@@ -159,7 +171,7 @@ pub(crate) async fn enrollment(
 			(outcome, None) => return outcome,
 		};
 		let available = route_available(outside, store, &person.tenant, &probe).await;
-		probed = Some((probe, available));
+		probed.push((probe, available));
 	}
 	Err(Error::Conflict(
 		"the memory learning route changed while it was checked; try again".into(),
@@ -207,7 +219,7 @@ async fn enroll(
 	access: &mut Access,
 	thread: Uuid,
 	update: Option<&EnrollmentUpdate>,
-	probed: Option<&(RouteProbe, bool)>,
+	probed: &[(RouteProbe, bool)],
 	needed: &mut Option<RouteProbe>,
 ) -> Result<EnrollmentView> {
 	let update_is_requested = update.is_some();
@@ -218,6 +230,9 @@ async fn enroll(
 	access.require_thread(thread, "thread.read").await?;
 	let node = access.thread_node(thread).await?;
 	access.use_node(node.clone()).await?;
+	if let Some(settings) = update.as_ref().and_then(|u| u.dreaming.as_ref()) {
+		dreaming::configure(access, &runtime.store, &node, settings, probed, needed).await?;
+	}
 	let current = if let Some(update) = update {
 		memory_enrollment::configure(
 			access,
@@ -258,7 +273,12 @@ async fn enroll(
 		}
 		match super::super::repositories::external_memory::require_scope(access, scope).await {
 			Ok(()) => {}
-			Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => {
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::AuthorityRefused(_)
+				| Error::NotFound(_),
+			) => {
 				awaiting.push(Awaiting::ExternalConnection {
 					root: scope.tool.clone(),
 				});
@@ -269,21 +289,7 @@ async fn enroll(
 	if !awaiting.is_empty() {
 		return Ok(view(&node, current, awaiting));
 	}
-	let payer = match prepare_payer(access, &runtime.store, selected, &roles).await? {
-		PreparedPayer::Unavailable => None,
-		PreparedPayer::Ready(payer) => Some(payer),
-		PreparedPayer::ProbeOpenRouter(probe) => match answered(probed, &probe) {
-			Some(available) => available.then_some(Payer::OpenRouter {
-				credential: probe.credential,
-			}),
-			None => {
-				*needed = Some(probe);
-				return Err(Error::Conflict(
-					"the memory learning route has not been checked".into(),
-				));
-			}
-		},
-	};
+	let payer = probed_payer(access, &runtime.store, selected, &roles, probed, needed).await?;
 	let Some(payer) = payer else {
 		return Ok(view(&node, current, vec![Awaiting::InferenceRoute]));
 	};
@@ -379,7 +385,12 @@ async fn approved_model(
 	.await;
 	match result {
 		Ok(model) => Ok(Some(model)),
-		Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => Ok(None),
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::AuthorityRefused(_)
+			| Error::NotFound(_),
+		) => Ok(None),
 		Err(error) => Err(error),
 	}
 }
@@ -431,7 +442,9 @@ async fn prepare_payer(
 		.await
 		{
 			Ok(()) => {}
-			Err(Error::Invalid(_) | Error::Forbidden | Error::Plan(_)) => {
+			Err(
+				Error::Invalid(_) | Error::Forbidden | Error::ForbiddenBecause(_) | Error::Plan(_),
+			) => {
 				return Ok(PreparedPayer::Unavailable);
 			}
 			Err(error) => return Err(error),
@@ -468,6 +481,56 @@ async fn prepare_payer(
 		}
 		Route::DeploymentHosted => PreparedPayer::Ready(Payer::DeploymentHosted),
 	})
+}
+
+/// The payer that the provider confirmed. Without its answer this sets `needed`
+/// and fails, so that the caller asks outside the transaction.
+async fn probed_payer(
+	access: &mut Access,
+	store: &Store,
+	selected: &Selection,
+	entries: &[aidash_domain::registry::Entry],
+	probed: &[(RouteProbe, bool)],
+	needed: &mut Option<RouteProbe>,
+) -> Result<Option<Payer>> {
+	Ok(
+		match prepare_payer(access, store, selected, entries).await? {
+			PreparedPayer::Unavailable => None,
+			PreparedPayer::Ready(payer) => Some(payer),
+			PreparedPayer::ProbeOpenRouter(probe) => match answered(probed, &probe) {
+				Some(available) => available.then_some(Payer::OpenRouter {
+					credential: probe.credential,
+				}),
+				None => {
+					*needed = Some(probe);
+					return Err(Error::Conflict(
+						"the memory learning route has not been checked".into(),
+					));
+				}
+			},
+		},
+	)
+}
+
+/// The payer as far as Aidash can tell without the provider. An enrollment
+/// asked the provider before it pinned a payer. This runs inside a dispatch or
+/// read transaction, so it rechecks only what Aidash holds (ADR 0224); the
+/// provider answers for itself when the model is called.
+async fn current_payer(
+	access: &mut Access,
+	store: &Store,
+	selected: &Selection,
+	entries: &[aidash_domain::registry::Entry],
+) -> Result<Option<Payer>> {
+	Ok(
+		match prepare_payer(access, store, selected, entries).await? {
+			PreparedPayer::Unavailable => None,
+			PreparedPayer::Ready(payer) => Some(payer),
+			PreparedPayer::ProbeOpenRouter(probe) => Some(Payer::OpenRouter {
+				credential: probe.credential,
+			}),
+		},
+	)
 }
 
 async fn has_duty_budget(access: &mut Access, node: &NodeName, duty: Uuid) -> Result<bool> {
@@ -559,7 +622,9 @@ pub(crate) struct DutyPin {
 	pub stage: LearningStage,
 }
 
+#[derive(Clone)]
 pub(crate) struct AuthorizedDuty {
+	pub allowance: Option<dreaming::Allowance>,
 	pub external_scopes: Vec<aidash_domain::memory::enrollment::ExternalScope>,
 	pub pin: DutyPin,
 	pub payer: Payer,
@@ -630,17 +695,7 @@ pub(crate) async fn duty_authority(
 	let model = approved_model(access, node, root)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	// The enrollment asked the provider before it pinned this payer. This runs
-	// inside the dispatch transaction, so it rechecks only what Aidash holds
-	// (ADR 0224); the provider answers for itself when the model is called.
-	let current =
-		match prepare_payer(access, store, &selection, std::slice::from_ref(&model)).await? {
-			PreparedPayer::Unavailable => None,
-			PreparedPayer::Ready(payer) => Some(payer),
-			PreparedPayer::ProbeOpenRouter(probe) => Some(Payer::OpenRouter {
-				credential: probe.credential,
-			}),
-		};
+	let current = current_payer(access, store, &selection, std::slice::from_ref(&model)).await?;
 	if current.as_ref() != Some(&payer) {
 		return Err(Error::Forbidden);
 	}
@@ -651,6 +706,7 @@ pub(crate) async fn duty_authority(
 		duty: pin.duty,
 	};
 	Ok(AuthorizedDuty {
+		allowance: None,
 		external_scopes: selection.external_scopes,
 		pin: pin.clone(),
 		payer,
@@ -671,8 +727,8 @@ mod tests {
 			credential: Uuid::from_u128(1),
 			model_ids: vec!["a".into()],
 		};
-		let probed = Some((asked.clone(), true));
-		assert_eq!(answered(probed.as_ref(), &asked), Some(true));
+		let probed = [(asked.clone(), true)];
+		assert_eq!(answered(&probed, &asked), Some(true));
 		for changed in [
 			RouteProbe {
 				credential: Uuid::from_u128(2),
@@ -683,8 +739,16 @@ mod tests {
 				..asked.clone()
 			},
 		] {
-			assert_eq!(answered(probed.as_ref(), &changed), None);
+			assert_eq!(answered(&probed, &changed), None);
 		}
-		assert_eq!(answered(None, &asked), None);
+		assert_eq!(answered(&[], &asked), None);
+		// A request can need two routes: its enrollment's and its Dreaming policy's.
+		let second = RouteProbe {
+			credential: Uuid::from_u128(3),
+			..asked.clone()
+		};
+		let probed = [(asked.clone(), true), (second.clone(), false)];
+		assert_eq!(answered(&probed, &asked), Some(true));
+		assert_eq!(answered(&probed, &second), Some(false));
 	}
 }

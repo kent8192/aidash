@@ -209,7 +209,10 @@ tasks, awaits completion of their rollback/disposal (including retaining the
 parent Tool Batch shared lease and blocking authority withdrawal or
 next-generation lease recovery per ADR 0010 / ADR 0121 until every admitted
 child's cleanup finishes), and only then releases the barrier or advances
-recovery. After sibling cleanup propagate a child panic with
+recovery. A child that registers with a supervisor of its own holds its
+caller's owner as well, including the owner of a worker step that runs on
+its caller's task, so a dropped step cannot leave that child unobserved.
+After sibling cleanup propagate a child panic with
 `resume_unwind`.
 
 Independent maintenance and keepalive tasks establish their own visibility.
@@ -217,7 +220,8 @@ Tool Batch, Decision and Cell children carry the parent's expected
 [Visibility Epoch](0153-visibility-is-checked-per-transaction-and-a-step-waits-for-its-connections-before-it-starts.md).
 Install a task-local check from that value in each child. Check every
 transaction and report staleness to the parent even if a child handles the
-error locally. Refuse stale adoption and resume from fresh state.
+error locally. Refuse an autocommit row stream there: it has no transaction to
+check. Refuse stale adoption and resume from fresh state.
 
 Set task locals per item, including when completion order differs from
 call order.

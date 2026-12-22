@@ -34,13 +34,29 @@ fn trigger_of(row: DutyTriggerRecord) -> Result<DutyTrigger> {
 		row.from_node,
 		row.node,
 		row.topic,
+		row.collection_name,
+		row.filter_json,
 	) {
-		("webhook", None, None, None, None) => TriggerKind::Webhook,
-		("duty_completed", Some(source_duty_id), None, None, None) => {
+		("webhook", None, None, None, None, None, None) => TriggerKind::Webhook,
+		("duty_completed", Some(source_duty_id), None, None, None, None, None) => {
 			TriggerKind::DutyCompleted { source_duty_id }
 		}
-		("node_event", None, from_node, None, None) => TriggerKind::NodeEvent { from_node },
-		("topic", None, None, Some(node), Some(topic)) => TriggerKind::Topic { node, topic },
+		("node_event", None, from_node, None, None, None, None) => {
+			TriggerKind::NodeEvent { from_node }
+		}
+		("topic", None, None, Some(node), Some(topic), None, None) => {
+			TriggerKind::Topic { node, topic }
+		}
+		("data_change", None, None, Some(node), None, Some(collection), filter_json) => {
+			let filter = filter_json
+				.map(|json| serde_json::from_value(json.0))
+				.transpose()?;
+			TriggerKind::DataChange {
+				node,
+				collection,
+				filter,
+			}
+		}
 		_ => return Err(Error::Invalid("invalid Duty Trigger row".into())),
 	};
 	Ok(DutyTrigger {
@@ -157,10 +173,16 @@ async fn check_retained_quota_locked(
 	let (used, reserved) = quota.unwrap_or((0, 0));
 	let events_bytes = retained_table_bytes(&mut *tx, tenant, "duty_events").await?;
 	let delayed_bytes = retained_table_bytes(&mut *tx, tenant, "duty_delayed_events").await?;
+	let collection_records_bytes =
+		retained_table_bytes(&mut *tx, tenant, "collection_records").await?;
+	let collection_versions_bytes =
+		retained_table_bytes(&mut *tx, tenant, "collection_record_versions").await?;
 	let projected = used
 		.saturating_add(reserved)
 		.saturating_add(events_bytes)
 		.saturating_add(delayed_bytes)
+		.saturating_add(collection_records_bytes)
+		.saturating_add(collection_versions_bytes)
 		.saturating_add(delta_bytes);
 	if projected.max(0) as u64 > limit {
 		return Ok(Some(aidash_domain::capacity::storage_quota(
@@ -198,11 +220,38 @@ pub(crate) async fn insert_trigger(
 	thread: Uuid,
 	trigger: &DutyTrigger,
 ) -> Result<()> {
-	let (source, from_node, node, topic) = match &trigger.kind {
-		TriggerKind::Webhook => (None, None, None, None),
-		TriggerKind::DutyCompleted { source_duty_id } => (Some(*source_duty_id), None, None, None),
-		TriggerKind::NodeEvent { from_node } => (None, from_node.clone(), None, None),
-		TriggerKind::Topic { node, topic } => (None, None, Some(node.clone()), Some(topic.clone())),
+	let (source, from_node, node, topic, collection_name, filter_json) = match &trigger.kind {
+		TriggerKind::Webhook => (None, None, None, None, None, None),
+		TriggerKind::DutyCompleted { source_duty_id } => {
+			(Some(*source_duty_id), None, None, None, None, None)
+		}
+		TriggerKind::NodeEvent { from_node } => (None, from_node.clone(), None, None, None, None),
+		TriggerKind::Topic { node, topic } => (
+			None,
+			None,
+			Some(node.clone()),
+			Some(topic.clone()),
+			None,
+			None,
+		),
+		TriggerKind::DataChange {
+			node,
+			collection,
+			filter,
+		} => {
+			let filter_json = filter
+				.as_ref()
+				.map(|expr| serde_json::to_value(expr).map(reinhardt::db::orm::Json))
+				.transpose()?;
+			(
+				None,
+				None,
+				Some(node.clone()),
+				None,
+				Some(collection.clone()),
+				filter_json,
+			)
+		}
 		TriggerKind::Watcher => {
 			return Err(Error::Invalid(
 				"a Watcher is part of its Duty, not a trigger row".into(),
@@ -219,6 +268,8 @@ pub(crate) async fn insert_trigger(
 		.from_node(from_node)
 		.node(node)
 		.topic(topic)
+		.collection_name(collection_name)
+		.filter_json(filter_json)
 		.while_busy(trigger.while_busy.as_str().to_owned())
 		.allow_own_events(trigger.allow_own_events)
 		.created_at(trigger.created_at)
@@ -430,6 +481,159 @@ pub(crate) async fn topic_subscribers(
 			allow_own_events: row.allow_own_events,
 		})
 		.collect())
+}
+
+pub(crate) struct DataChangeSubscriber {
+	pub trigger_id: Uuid,
+	pub duty_id: Uuid,
+	pub allow_own_events: bool,
+}
+
+/// `data_change` triggers matching `(tenant, node, collection_name)`, ordered
+/// deterministically by `(duty_id, id)` so fanout locks Duties in deadlock-free
+/// order (#1655).
+pub(crate) async fn data_change_subscribers(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_name: &str,
+) -> Result<Vec<DataChangeSubscriber>> {
+	let mut rows = DutyTriggerRecord::objects()
+		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyTriggerRecord::field_kind().eq("data_change"))
+		.filter(DutyTriggerRecord::field_node().eq(Some(node.to_owned())))
+		.filter(DutyTriggerRecord::field_collection_name().eq(Some(collection_name.to_owned())))
+		.order_by(&["duty_id", "id"])
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?;
+	Ok(rows
+		.drain(..)
+		.map(|row| DataChangeSubscriber {
+			trigger_id: row.id,
+			duty_id: row.duty_id,
+			allow_own_events: row.allow_own_events,
+		})
+		.collect())
+}
+
+/// Pointer-only metadata emitted into `duty_events` when a collection record
+/// changes (#1655). Never carries record field values.
+#[derive(Debug, Clone)]
+pub(crate) struct DataChangeNotice {
+	pub collection_id: Uuid,
+	pub record_id: Uuid,
+	pub version: i64,
+	pub change_kind: aidash_domain::collections::ChangeKind,
+	pub changed_fields: Vec<String>,
+	pub changed_by: String,
+	pub changed_at: DateTime<Utc>,
+}
+
+/// Enqueues durable `data_change` events for all subscribed Duties in the
+/// writer's transaction (#1655). Locks receiving Duties once in ascending
+/// `duty_id` order and returns the deduplicated affected Duty IDs to wake
+/// after commit.
+pub(crate) async fn enqueue_data_changes(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_name: &str,
+	changes: &[DataChangeNotice],
+	cause: Option<&EventCause>,
+) -> Result<Vec<Uuid>> {
+	if changes.is_empty() {
+		return Ok(Vec::new());
+	}
+	let subscribers = data_change_subscribers(tx, tenant, node, collection_name).await?;
+	if subscribers.is_empty() {
+		return Ok(Vec::new());
+	}
+	let chain_depth = cause.map_or(0, |c| c.chain_depth);
+	let too_deep = chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
+	let cause_task_id = cause.and_then(|c| c.cause_task_id);
+	let cause_duty_id = cause.and_then(|c| c.cause_duty_id);
+
+	// Lock each live subscribed Duty once in deterministic duty_id order.
+	let mut duty_threads = std::collections::BTreeMap::<Uuid, Option<Uuid>>::new();
+	for sub in &subscribers {
+		if cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
+			continue;
+		}
+		if let std::collections::btree_map::Entry::Vacant(entry) = duty_threads.entry(sub.duty_id) {
+			let thread_id = super::duties::load(&mut *tx, tenant, sub.duty_id, true)
+				.await?
+				.map(|duty| duty.thread_id);
+			entry.insert(thread_id);
+		}
+	}
+
+	let mut affected = std::collections::BTreeSet::<Uuid>::new();
+	for change in changes {
+		let payload = serde_json::json!({
+			"node": node,
+			"collection": collection_name,
+			"collection_id": change.collection_id,
+			"record_id": change.record_id,
+			"version": change.version,
+			"change_kind": change.change_kind.as_str(),
+			"changed_fields": change.changed_fields,
+			"changed_by": change.changed_by,
+			"changed_at": change.changed_at,
+		});
+		for sub in &subscribers {
+			if cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
+				continue;
+			}
+			let Some(Some(thread_id)) = duty_threads.get(&sub.duty_id).copied() else {
+				continue;
+			};
+			// Unique event_id per (change, trigger) so multiple triggers on the
+			// same Duty (e.g., distinct filters) do not collide on
+			// duty_events_event_id_uniq.
+			let event_id = Uuid::now_v7();
+			let event = DutyEvent {
+				id: Uuid::now_v7(),
+				duty_id: sub.duty_id,
+				trigger_id: sub.trigger_id,
+				seq: 0,
+				source: EventSource::DataChange,
+				topic: None,
+				event_key: Some(change.record_id.to_string()),
+				event_id,
+				cause_task_id,
+				cause_duty_id,
+				chain_depth,
+				redelivered_from: None,
+				attempts: 0,
+				next_retry_at: None,
+				received_at: change.changed_at,
+				payload: payload.clone(),
+				payload_visible: false,
+				outcome: if too_deep {
+					EventOutcome::Skipped
+				} else {
+					EventOutcome::Pending
+				},
+				reason: too_deep.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
+				task_id: None,
+				router: None,
+			};
+			insert_event(
+				&mut *tx,
+				tenant,
+				thread_id,
+				&event,
+				None,
+				StorageCheck::Refuse,
+			)
+			.await?;
+			if !too_deep {
+				affected.insert(sub.duty_id);
+			}
+		}
+	}
+	Ok(affected.into_iter().collect())
 }
 
 pub(crate) struct EventCause {

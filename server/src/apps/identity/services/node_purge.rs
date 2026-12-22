@@ -174,6 +174,9 @@ pub async fn run_step(
 	deletion: &NodeDeletion,
 	step: PurgeStep,
 ) -> Result<()> {
+	// The blob the previous iteration committed a deleting marker for.
+	let mut marked = None;
+
 	let scope = TenancyScope::tenant(&deletion.tenant)?;
 	loop {
 		let complete = store
@@ -215,7 +218,8 @@ pub async fn run_step(
 					.await?;
 				rows::validate(&mut **tx, &owners).await?;
 				let complete = match step {
-					PurgeStep::CapabilityObjects => objects::erase(store, tx, &owners).await?,
+					PurgeStep::CapabilityObjects => { objects::erase(store, tx, &owners, &mut marked).await?
+			}
 					PurgeStep::Rows => {
 						if !objects::ids(&mut **tx, &owners, 1).await?.is_empty() {
 							return Err(Error::Conflict("Node purge found new files after its file step; close outstanding writers before recovery".into()));

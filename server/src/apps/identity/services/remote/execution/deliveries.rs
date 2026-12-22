@@ -6,6 +6,7 @@
 use super::*;
 use crate::apps::execution::repositories::transfer;
 use crate::apps::identity::serializers::remote_execution_commands::{DeliveryChunk, DeliveryOpen};
+use crate::apps::workspaces::repositories::lineage;
 use aidash_application::{
 	capabilities::transfer::receiver,
 	federation::{deliveries, inbound::Admitted},
@@ -427,6 +428,21 @@ async fn post_message(
 				None,
 			)
 			.await?;
+			lineage::outputs::record_attached_in(
+				&mut **lease.access_mut().tx,
+				&admission.tenant,
+				&lineage::outputs::AttachedFile {
+					task: admission.task_id,
+					run: None,
+					path: &file.path,
+					digest: &file.digest,
+					bytes: file.size,
+					unchanged_in: None,
+					thread,
+					attachment: attachment.id,
+				},
+			)
+			.await?;
 			attachments.push(attachment.id);
 			stored.push(json!({
 				"path":file.path,
@@ -528,6 +544,20 @@ async fn stage_completion(
 						id, thread: admission.thread, sender: &admission.owner, message,
 						filename: file.path.rsplit('/').next().unwrap_or(&file.path),
 						media_type: &file.media_type, digest: &digest, size: file.size, object,
+					},
+				).await?;
+				lineage::outputs::record_attached_in(
+					&mut **access.tx,
+					&admission.tenant,
+					&lineage::outputs::AttachedFile {
+						task: admission.task_id,
+						run: None,
+						path: &file.path,
+						digest: &digest,
+						bytes: file.size,
+						unchanged_in: None,
+						thread: admission.thread,
+						attachment: id,
 					},
 				).await?;
 			}

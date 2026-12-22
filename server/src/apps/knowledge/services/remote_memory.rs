@@ -224,7 +224,8 @@ pub(crate) async fn stamp(
 		&binding.selection,
 		binding.generation.as_ref(),
 	)
-	.await?;
+	.await?
+	.pinned_by(binding);
 	if &current != binding {
 		return Err(Error::RemoteSemantic(
 			aidash_domain::semantic::Failure::Configuration,

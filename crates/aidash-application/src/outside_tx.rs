@@ -161,6 +161,22 @@ impl Deadline {
 	}
 }
 
+/// A root refused an operation because an earlier one ended without proof that
+/// PostgreSQL let go of its transaction: the connection was lost or its
+/// deadline passed. Only a fresh root can continue; the work may be retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("OutsideTx cannot run {operation} after unconfirmed disposal of {prior}")]
+pub struct UnconfirmedDisposal {
+	operation: &'static str,
+	prior: &'static str,
+}
+
+impl From<UnconfirmedDisposal> for crate::Error {
+	fn from(refusal: UnconfirmedDisposal) -> Self {
+		Self::TemporaryDatabase(Box::new(refusal))
+	}
+}
+
 /// Keeps an execution owner's disposal fences alive across sequential
 /// [`OutsideTx::with_root`] calls and releases owner-scoped fences when the
 /// owner tears down.
@@ -384,6 +400,20 @@ impl OutsideTx {
 		};
 		token.assert_current_task("OutsideTx root");
 		work(&mut token).await
+	}
+
+	/// Refuse `operation` with a value when an earlier operation on this root
+	/// left its disposal unconfirmed. The caller only saw an ordinary error
+	/// then, so fallible entry points report this instead of panicking;
+	/// [`Self::assert_current_task`] still panics for misuse of the token.
+	pub fn require_disposed(
+		&self,
+		operation: &'static str,
+	) -> std::result::Result<(), UnconfirmedDisposal> {
+		match self.poisoned {
+			Some(prior) => Err(UnconfirmedDisposal { operation, prior }),
+			None => Ok(()),
+		}
 	}
 
 	/// Check at dispatch or transaction entry, including after deferred setup.

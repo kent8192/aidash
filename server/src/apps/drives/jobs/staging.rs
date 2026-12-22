@@ -7,6 +7,9 @@
 //! owner and `uploaded` reservation state, inserts `drive_job_blobs`, and
 //! consumes both reservation rows atomically.
 use super::*;
+use crate::apps::execution::repositories::capability_objects::drive_staging::{
+	StagedBlob, StagingTarget,
+};
 use crate::authorization::identity::SubjectIdentity;
 use aidash_application::ports::authorization::ExecutionGrantSession;
 use aidash_domain::identity::execution::ExecutionGrant;
@@ -174,6 +177,7 @@ impl<'a> Staging<'a> {
 							tx,
 							&job.tenant,
 							id,
+							job.id,
 							&digest,
 							size,
 							grandfather_existing,
@@ -229,7 +233,7 @@ impl<'a> Staging<'a> {
 		store: &Store,
 		job_key: &ownership::LeaseKey,
 		reservation: &Reservation,
-	) -> Result<Option<i64>> {
+	) -> Result<StagingTarget> {
 		let _turn = job_key.turn().await;
 		let scope = TenancyScope::tenant(&reservation.tenant)?;
 		store
@@ -279,6 +283,7 @@ impl<'a> Staging<'a> {
 		store: &Store,
 		job_key: &ownership::LeaseKey,
 		reservation: &Reservation,
+		staged: StagedBlob,
 	) -> Result<()> {
 		let _turn = job_key.turn().await;
 		let scope = TenancyScope::tenant(&reservation.tenant)?;
@@ -319,6 +324,7 @@ impl<'a> Staging<'a> {
 						&reservation.digest,
 						reservation.size,
 						reservation.grandfather_existing,
+						staged,
 					)
 					.await?;
 				if row.state == "reserved" {

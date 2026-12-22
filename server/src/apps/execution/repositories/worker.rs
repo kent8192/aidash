@@ -20,7 +20,10 @@ use aidash_application::{
 	},
 	recovery::{AuthorityFailure, DependencyWait, ExecutionFailure},
 };
-use aidash_domain::{Run, RunControl, RunMetadata, Task, TaskStatus};
+use aidash_domain::{
+	Run, RunControl, RunMetadata, Task, TaskStatus,
+	settlement::{BoundaryFailure, ContextFailureCode, PlacementFailureCode},
+};
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -124,17 +127,13 @@ pub(crate) struct Step {
 }
 impl Step {
 	/// A lease is only a scheduling claim. Open the Stint after entry
-	/// authorizes a runnable phase and confirms its turn in the Working Area.
-	async fn open_stint(
+	/// authorizes a runnable phase and confirms its turn in the Working Area,
+	/// and start the Task Layer with it.
+	pub(super) async fn open_stint(
 		&mut self,
 		outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 	) -> Result<()> {
-		use reinhardt::query::{
-			Alias, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
-			QueryStatementBuilder as _,
-		};
-
 		if !matches!(
 			self.run.phase(),
 			aidash_domain::RunPhase::Ready
@@ -143,98 +142,151 @@ impl Step {
 		) {
 			return Ok(());
 		}
-		let open = Query::select()
-			.expr(Expr::val(1))
-			.from(Alias::new("stints"))
-			.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
-			.and_where(Expr::col("ended_at").is_null())
-			.to_owned();
-		let execution = Query::select()
-			.expr(Expr::value(Uuid::new_v4()))
-			.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
-			.expr(Expr::current_timestamp())
-			.column(Alias::new("lease_owner"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
-			.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
-			.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
-			.and_where(Expr::col("control").eq("ACTIVE"))
-			.and_where(Expr::exists(open).not())
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.to_owned();
-		let insert = Query::insert()
-			.into_table(Alias::new("stints"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"run_id",
-					"agent_id",
-					"agent_version",
-					"node",
-					"started_at",
-					"lease_owner",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(execution)
-			.on_conflict(OnConflict::new().do_nothing().to_owned())
-			.to_string(PostgresQueryBuilder);
-		let stint = self
-			.federation
-			.store
-			.pool
-			.atomic(&claimed(), async |tx| {
-				crate::database::native::query(&insert)
-					.execute(&mut *tx)
-					.await?;
-				crate::database::native::query_scalar::<Uuid>(
-					&Query::select()
-						.column("id")
-						.from("stints")
-						.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
-						.and_where(Expr::col("ended_at").is_null())
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut *tx)
-				.await
-			})
-			.await?;
-		if let (Some(stint), Some(tenant), Some(guard)) =
-			(stint, self.tenant.as_deref(), self.guard.as_ref())
-			&& self.run.recovery.task_layer_stint != Some(stint)
+		// Most steps go on in a Stint that already started.
+		if let (Some(started), Some(guard)) =
+			(self.run.recovery.task_layer_stint, self.guard.as_ref())
+			&& guard.open_stint().await? == Some(started)
 		{
-			mount_with_capacity_release(
-				outside,
-				guard,
-				&self.federation,
-				self.run.task_id,
-				tenant,
-				true,
-			)
-			.await?;
-			for instruction in
-				super::task_pods::stint::start(&self.federation.store, &self.run, tenant, stint)
-					.await?
-			{
+			return Ok(());
+		}
+		// The Stint is recorded in a transaction of its own, and its mounts
+		// and start place the Task Pod, call the Runner and read saved trees:
+		// none of it holds the Run's lease (ADR 0255 §4), which comes back
+		// checked once they are done.
+		let store = &self.federation.store;
+		let held = match &self.guard {
+			Some(guard) => guard.release().await?,
+			None => false,
+		};
+		let started = start_stint(
+			outside,
+			&self.federation,
+			self.guard.as_ref(),
+			&self.run,
+			self.tenant.as_deref(),
+			token,
+		)
+		.await;
+		if held && let Some(guard) = &self.guard {
+			guard.rejoin(store).await?;
+		}
+		if let Some((stint, instructions)) = started? {
+			for instruction in instructions {
 				use aidash_domain::context::ContextEvent;
 				self.run
 					.context
 					.push(ContextEvent::TaskLayerNotice { stint, instruction });
 			}
-			mount_with_capacity_release(
-				outside,
-				guard,
-				&self.federation,
-				self.run.task_id,
-				tenant,
-				false,
-			)
-			.await?;
 			self.run.recovery.task_layer_stint = Some(stint);
 		}
 		Ok(())
 	}
+}
+
+/// Record the Run's Stint unless one is open, then mount and rebase its Task
+/// Layer unless that Stint did. Returns the Stint it started the Layer for
+/// and what the Agent must be told. The caller holds no lease.
+async fn start_stint(
+	outside: &mut aidash_application::OutsideTx,
+	federation: &Federation,
+	guard: Option<&Guard>,
+	run: &Run,
+	tenant: Option<&str>,
+	token: Uuid,
+) -> Result<Option<(Uuid, Vec<String>)>> {
+	use super::task_pods::stint;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
+		QueryStatementBuilder as _,
+	};
+
+	let open = Query::select()
+		.expr(Expr::val(1))
+		.from(Alias::new("stints"))
+		.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("ended_at").is_null())
+		.to_owned();
+	let execution = Query::select()
+		.expr(Expr::value(Uuid::new_v4()))
+		.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+		.expr(Expr::current_timestamp())
+		.column(Alias::new("lease_owner"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
+		.and_where(crate::apps::execution::models::RunLease::live(
+			"task_executions",
+		))
+		.and_where(Expr::col("control").eq("ACTIVE"))
+		.and_where(Expr::exists(open).not())
+		.lock(reinhardt::query::LockType::NoKeyUpdate)
+		.to_owned();
+	let insert = Query::insert()
+		.into_table(Alias::new("stints"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"run_id",
+				"agent_id",
+				"agent_version",
+				"node",
+				"started_at",
+				"lease_owner",
+			]
+			.map(Alias::new),
+		)
+		.from_subquery(execution)
+		.on_conflict(OnConflict::new().do_nothing().to_owned())
+		.to_string(PostgresQueryBuilder);
+	let store = &federation.store;
+	let opened = store
+		.pool
+		.atomic_with(outside, &claimed(), async |tx| {
+			crate::database::native::query(&insert)
+				.execute(&mut *tx)
+				.await?;
+			crate::database::native::query_scalar::<Uuid>(
+				&Query::select()
+					.column("id")
+					.from("stints")
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("ended_at").is_null())
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await
+		})
+		.await?;
+	let (Some(opened), Some(tenant), Some(guard)) = (opened, tenant, guard) else {
+		return Ok(None);
+	};
+	if run.recovery.task_layer_stint == Some(opened) {
+		return Ok(None);
+	}
+	let claim = stint::Claim::new(guard.run_authority().await, token, opened);
+	mount_with_capacity_release(
+		outside,
+		guard,
+		federation,
+		run.task_id,
+		tenant,
+		true,
+		&claim,
+	)
+	.await?;
+	let instructions = stint::start(store, run.task_id, tenant, &claim).await?;
+	mount_with_capacity_release(
+		outside,
+		guard,
+		federation,
+		run.task_id,
+		tenant,
+		false,
+		&claim,
+	)
+	.await?;
+	Ok(Some((opened, instructions)))
 }
 
 async fn mount_with_capacity_release(
@@ -244,10 +296,11 @@ async fn mount_with_capacity_release(
 	task_id: Uuid,
 	tenant: &str,
 	first: bool,
+	claim: &super::task_pods::stint::Claim,
 ) -> Result<()> {
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode;
 	match guard
-		.mount_task_layer(outside, federation, tenant, first)
+		.mount_task_layer(outside, federation, tenant, first, claim)
 		.await
 	{
 		Ok(()) => Ok(()),
@@ -269,7 +322,7 @@ async fn mount_with_capacity_release(
 			.await? =>
 		{
 			guard
-				.mount_task_layer(outside, federation, tenant, first)
+				.mount_task_layer(outside, federation, tenant, first, claim)
 				.await
 				.map_err(Into::into)
 		}
@@ -463,27 +516,9 @@ impl WorkerStep for Step {
 				tracing::debug!(%error, "Journal Query receipt waits for the reaper");
 			}
 		}
-		if result.is_ok() && !self.offloaded.is_empty() {
-			let queue = std::sync::Arc::new(
-				crate::apps::knowledge::repositories::engine_jobs::offloads::OffloadQueue {
-					store: self.federation.store.clone(),
-				},
-			);
-			// The extraction runs detached after the commit; the step does not wait for it.
-			drop(
-				crate::apps::knowledge::repositories::engine_jobs::offloads::schedule(
-					self.federation
-						.store
-						.run_drains
-						.service_slot("engine_job_offloads"),
-					queue,
-					self.run.id,
-					std::mem::take(&mut self.offloaded),
-				),
-			);
-		} else {
-			self.offloaded.clear();
-		}
+		// Closing Extraction reads the retained Journal after the terminal commit.
+
+		self.offloaded.clear();
 		result
 	}
 	async fn defer_placement(&mut self, token: Uuid, space: Uuid) -> Result<()> {
@@ -623,7 +658,7 @@ impl FailureScope for Failure {
 				&self.record.metadata,
 				self.token,
 				&failure.reason(),
-				"execution.authorization_blocked",
+				failure.pause(),
 				failure.refusal(),
 			)
 			.await
@@ -743,10 +778,16 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		},
 		// The harness owns bounded compact-and-retry; an overflow that escapes
 		// it has exhausted recovery and must pause rather than transport-retry.
+		NativeError::BrokerRequestBodyTooLarge => ExecutionFailure::Inference {
+			transport: false,
+			status: Some(413),
+			message: error.to_string(),
+		},
 		NativeError::ContextOverflow => ExecutionFailure::Context(
 			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted,
 		),
 		NativeError::Forbidden
+		| NativeError::ForbiddenBecause(_)
 		| NativeError::ScratchAccessDenied(_)
 		| NativeError::Unauthorized
 		| NativeError::CredentialForbidden(_) => {
@@ -768,6 +809,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::SweepBusy(_)
 		| NativeError::TransactionPending
 		| NativeError::StaleInference
+		// The harness stops on Settling; the Card Writer ends the Run.
+		| NativeError::Settling
 		| NativeError::PolicyBusy { .. } => ExecutionFailure::Deferred,
 		NativeError::ToolRetry {
 			message,
@@ -793,7 +836,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			retry_after: throttle.retry_after,
 			message: error.to_string(),
 		},
-		NativeError::ProviderRejected { status, .. } => ExecutionFailure::Inference {
+		NativeError::ProviderRejected { status, .. }
+		| NativeError::ProviderInputTooLarge { status, .. } => ExecutionFailure::Inference {
 			transport: false,
 			status: Some(*status),
 			message: error.to_string(),
@@ -809,6 +853,15 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			status: None,
 			message: error.to_string(),
 		},
+		// Typed at their source, so a settlement never reads them back from text.
+		NativeError::StaleTaskPodRead => ExecutionFailure::Boundary {
+			failure: BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration),
+			message: error.to_string(),
+		},
+		NativeError::RecipientInputLimit(_) => ExecutionFailure::Boundary {
+			failure: BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit),
+			message: error.to_string(),
+		},
 		// Every remaining variant is a caller, authority or configuration error
 		// that retrying the step would not fix. They are listed so a new variant
 		// cannot silently become an environment Outage.
@@ -816,6 +869,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::Connection(_)
 		| NativeError::Invalid(_)
 		| NativeError::InvalidDocument(_)
+		| NativeError::JournalExpired
 		| NativeError::ScratchSettings(_)
 		| NativeError::Conflict(_)
 		| NativeError::ApprovalDecided { .. }
@@ -827,6 +881,9 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::RunHidden(_)
 		| NativeError::RemoteExecutionRefused(_)
 		| NativeError::Refused(_)
+		// The harness turns a denied wait into Goal Feedback; one that escapes
+		// it is a refusal the same step cannot overturn by retrying.
+		| NativeError::ConductorWaitDenied(_)
 		| NativeError::RateLimited
 		| NativeError::TenantCreation(_)
 		| NativeError::TenantDeleted
@@ -835,7 +892,9 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::SemanticUnavailable
 		| NativeError::OrchestrationUnavailable
 		| NativeError::ConnectionStoreUnavailable
-		| NativeError::ToolNotDelivered { .. } => ExecutionFailure::Other(error.to_string()),
+		| NativeError::ToolNotDelivered { .. }
+		// Work handed back for a transaction's owner that no owner took.
+		| NativeError::OutsideTransaction(_) => ExecutionFailure::Other(error.to_string()),
 		// The database, not the Run, could not continue. The Run waits and resumes
 		// from its last persisted phase, however long the outage lasts (#728).
 		NativeError::PlacementContention(_)
@@ -845,6 +904,13 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::Io(_) => {
 			if error.is_transient_database() {
 				ExecutionFailure::DatabaseUnavailable
+			} else if match error {
+				NativeError::Database(sqlx::Error::Database(_)) => true,
+				NativeError::Framework(framework) => framework.database_error().is_some(),
+				_ => false,
+			} {
+				// Waiting cannot fix it; it ends the Run as a database error (#1848).
+				ExecutionFailure::Database(error.to_string())
 			} else {
 				ExecutionFailure::Other(error.to_string())
 			}

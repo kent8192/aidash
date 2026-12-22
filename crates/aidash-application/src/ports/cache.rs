@@ -4,12 +4,18 @@ use aidash_domain::{
 	media::MediaKey,
 	projection::CacheScope,
 	provider::{
-		cache::{Diagnostic, HistoryWindow, Previous},
+		cache::{Diagnostic, HistoryWindow, Previous, Section},
 		progress::InferenceProgress,
 	},
 };
 use std::sync::{Mutex, PoisonError};
 use uuid::Uuid;
+
+/// ADR 0203 development check failed during encoding, before provider I/O.
+/// Only the section may enter the failure report, never request content.
+#[derive(Debug, thiserror::Error)]
+#[error("pinned Native prefix contract violated in {0:?}")]
+pub struct PrefixViolation(pub Option<Section>);
 
 #[derive(Debug, Eq, PartialEq)]
 enum IoFailure {

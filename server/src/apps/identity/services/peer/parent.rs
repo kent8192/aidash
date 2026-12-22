@@ -4,16 +4,15 @@
 use crate::{
 	Error, Result,
 	apps::{
-		execution::models::RunInput,
-		identity::repositories::{node_registrations, peer_admission, peer_mappings},
-		knowledge::repositories::receiver_caches,
-		workspaces::repositories::conducted,
+		execution::models::RunInput, identity::repositories::peer_admission,
+		knowledge::repositories::receiver_caches, workspaces::repositories::conducted,
 	},
 	authorization::{
 		Authorization,
 		access::{Access, BorrowedAccess},
 		execution::conductor::teams,
 		identity::{SubjectIdentity, require_live_subject},
+		peer::Source,
 	},
 	database::native,
 	federation::Federation,
@@ -25,9 +24,7 @@ use aidash_application::{
 use aidash_domain::{
 	Run, RunMetadata,
 	federation::execution::{Described, Description, admission::Record},
-	nodes::{NodeAddress, NodeName},
-	policy::identifier,
-	tenancy::TenantName,
+	nodes::NodeName,
 };
 use uuid::Uuid;
 
@@ -123,47 +120,23 @@ async fn mapped_in<'a>(
 	description: &Description,
 	retire: &mut Option<Uuid>,
 ) -> aidash_application::Result<BorrowedAccess<'a>> {
-	let source = NodeAddress::parse(&description.source_node)?;
-	let subject = description.source_subject.as_str();
-	identifier(subject)?;
-	let tenant = TenantName::new(owner.identity.tenant.clone())?;
+	let tenant = owner.identity.tenant.clone();
 	let tx = owner.tx.native_mut();
-	if node_registrations::name_tenant(&mut **tx, receiver.as_str())
-		.await?
-		.as_deref()
-		!= Some(tenant.as_str())
-	{
-		return Err(aidash_application::Error::Forbidden);
-	}
-	let sibling = source.deployment == f.config.deployment
-		&& node_registrations::name_tenant(&mut **tx, source.node.as_str())
-			.await?
-			.ok_or_else(|| aidash_application::Error::NotFound("node not found".into()))?
-			== tenant.as_str();
-	let (mapping, credential_id, local) = if sibling {
-		(None, Uuid::nil(), subject.to_owned())
-	} else {
-		let mapping = peer_mappings::resolved_in(&mut **tx, &tenant, receiver, &source, subject)
-			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let local = peer_mappings::credential_subject_in(&mut **tx, &mapping)
-			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let credential = mapping.credential_id;
-		(Some(mapping), credential, local)
-	};
-	let identity = SubjectIdentity {
-		http_session: None,
-		credential_id,
-		tenant: tenant.to_string(),
-		subject: local,
-	};
+	let source = Source::resolve(
+		tx,
+		&f.config.deployment,
+		&tenant,
+		receiver,
+		&description.source_node,
+		&description.source_subject,
+	)
+	.await?;
+	let identity = source.identity();
 	let snapshot = Authorization::load(tx, &identity.tenant).await?;
 	let mut reader = owner.borrow_recipient(&identity, snapshot)?;
 	let checked: aidash_application::Result<()> = async {
 		let access = &mut *reader;
-		access.set_node(receiver.clone());
-		if let Some(mapping) = mapping {
+		if source.is_mapped() {
 			if let Some(id) = identity.removed_binding_in(&mut access.tx).await? {
 				*retire = Some(id);
 				return Err(aidash_application::Error::Forbidden);
@@ -172,30 +145,12 @@ async fn mapped_in<'a>(
 				.lock_under_policy(&mut access.tx, &access.snapshot)
 				.await
 				.map_err(|error| mappings::authority_error(error.into()))?;
-			mappings::check_mapping(
-				peer_mappings::AccessScope { access },
-				&f.config.deployment,
-				&tenant,
-				receiver,
-				&source,
-				subject,
-				&mapping,
-			)
-			.await?;
 		} else {
-			require_live_subject(&mut **access.tx, &access.snapshot, subject)
+			require_live_subject(&mut **access.tx, &access.snapshot, &identity.subject)
 				.await
 				.map_err(|error| mappings::authority_error(error.into()))?;
-			mappings::same_tenant(
-				peer_mappings::AccessScope {
-					access: &mut *access,
-				},
-				&source,
-				subject,
-			)?;
-			access.use_node(receiver.clone()).await?;
 		}
-		Ok(())
+		source.hold(access).await
 	}
 	.await;
 	if let Err(error) = checked {

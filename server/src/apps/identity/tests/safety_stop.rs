@@ -520,6 +520,25 @@ async fn a_subject_keeps_its_contract_and_may_not_send_administrator_fields(
 		)
 		.await;
 	assert_eq!(status, 400, "{body}");
+	// The persisted write keeps a Safety Stop: the Subject's weaker Pause
+	// changes neither the control source nor the open Intervention (ADR 0101).
+	let (status, body) = w.stop(w.run, Uuid::new_v4(), "pause", 1).await;
+	assert_eq!(status, 200, "{body}");
+	let stopped = w.facts(w.run).await;
+	assert_eq!(stopped["control_source"], "deployment_administrator");
+	let (status, body) = w
+		.post(&w.subject, w.run, None, json!({"action":"pause"}))
+		.await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(w.facts(w.run).await, stopped);
+	assert_eq!(
+		w.count(
+			"SELECT count(*) FROM run_interventions WHERE state = 'open' AND kind = 'safety_stop'"
+		)
+		.await,
+		1,
+		"the Safety Stop's Intervention stays open"
+	);
 	w.f.store.pool.clone().close().await;
 }
 
@@ -532,11 +551,13 @@ async fn an_identity_outage_pause_is_not_left_for_automatic_recovery(
 ) {
 	let w = world(fixture).await;
 	w.execute(
-		"UPDATE task_executions SET control = 'PAUSED', error = 'identity status unavailable' WHERE id IN (SELECT id FROM task_executions ORDER BY id LIMIT 1)",
+		"UPDATE task_executions SET control = 'PAUSED', causes = jsonb_set(causes, '{current_wait}', \
+		 jsonb_build_object('kind', 'identity_status', 'detail', 'identity status unavailable'), true) \
+		 WHERE id IN (SELECT id FROM task_executions ORDER BY id LIMIT 1)",
 	)
 	.await;
 	let paused: Uuid = sqlx::query_scalar(
-		"SELECT id FROM task_executions WHERE error = 'identity status unavailable'",
+		"SELECT id FROM task_executions WHERE causes->'current_wait'->>'kind' = 'identity_status'",
 	)
 	.fetch_one(w.f.store.pool.fixture_driver())
 	.await
@@ -547,12 +568,13 @@ async fn an_identity_outage_pause_is_not_left_for_automatic_recovery(
 	assert_eq!(facts["control_source"], "system");
 	let (status, body) = w.stop(paused, Uuid::new_v4(), "pause", 1).await;
 	assert_eq!(status, 200, "{body}");
-	let marker: Option<String> =
-		sqlx::query_scalar("SELECT error FROM task_executions WHERE id = $1")
-			.bind(paused)
-			.fetch_one(w.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+	let marker: Option<String> = sqlx::query_scalar(
+		"SELECT causes->'current_wait'->>'kind' FROM task_executions WHERE id = $1",
+	)
+	.bind(paused)
+	.fetch_one(w.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	assert_eq!(
 		marker, None,
 		"recovery resumes only rows that carry the outage marker"

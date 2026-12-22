@@ -9,6 +9,8 @@ use serde_json::Value;
 use uuid::Uuid;
 #[derive(Debug)]
 pub struct RunDetails {
+	pub intervention: Option<aidash_domain::intervention::Summary>,
+	pub intervention_detail: Option<String>,
 	pub memory_notice_received: bool,
 	pub provider_tool_activity: Vec<aidash_domain::tool::provider_tools::Activity>,
 	pub egress_requests: Vec<aidash_domain::egress::RequestRecord>,
@@ -79,6 +81,14 @@ pub trait RunDetailsScope: Send {
 		Ok(())
 	}
 	async fn run_visible(&mut self, run: &RunInspection) -> Result<bool>;
+	/// Called only for visible Runs. Remote inspection never fetches detail.
+	async fn intervention(
+		&mut self,
+		_id: Uuid,
+		_local: bool,
+	) -> Result<Option<(aidash_domain::intervention::Summary, Option<String>)>> {
+		Ok(None)
+	}
 	/// What the failed [`Self::run_visible`] found in the Run's reads, in terms
 	/// this reader may see. `None` when the reader's own policy hides the Run.
 	async fn run_reads_block(&mut self, run: &RunInspection) -> Result<Option<RunReadsBlock>>;

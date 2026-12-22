@@ -278,7 +278,12 @@ async fn leased(f: &Federation, _app: &TestApplication, token: &str) -> (Run, Uu
 	}
 	let run = f
 		.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	(run, worker)

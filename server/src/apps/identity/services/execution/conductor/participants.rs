@@ -55,7 +55,12 @@ async fn reader(access: &mut Access, thread: Uuid, person: &str) -> Result<bool>
 	.await
 	{
 		Ok(()) => {}
-		Err(Error::Forbidden | Error::NotFound(_) | Error::AuthorityRefused(_)) => {
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::NotFound(_)
+			| Error::AuthorityRefused(_),
+		) => {
 			return Ok(false);
 		}
 		Err(error) => return Err(error),
@@ -187,6 +192,7 @@ pub(super) async fn check(
 						Ok(_) => (),
 						Err(
 							Error::Forbidden
+							| Error::ForbiddenBecause(_)
 							| Error::TaskModel(_)
 							| Error::Refused(_)
 							| Error::AuthorityRefused(_)
@@ -201,6 +207,7 @@ pub(super) async fn check(
 						),
 						Err(
 							Error::Forbidden
+							| Error::ForbiddenBecause(_)
 							| Error::Refused(_)
 							| Error::AuthorityRefused(_)
 							| Error::RemoteExecutionRefused(_)

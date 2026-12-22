@@ -190,6 +190,7 @@ pub(super) async fn recover_staging(
 							tx,
 							&row.tenant,
 							row.id,
+							job.id,
 							&row.digest,
 							row.size,
 							next_lease,

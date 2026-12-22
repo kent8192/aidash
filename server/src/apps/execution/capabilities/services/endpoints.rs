@@ -63,7 +63,7 @@ async fn with_run_access<T>(
 		// Authority is checked before existence is disclosed: a missing run and a run
 		// outside the caller's immutable grant both answer with the same 403.
 		let unavailable = |error| match error {
-			Error::Forbidden | Error::NotFound(_) => Error::Forbidden,
+			Error::NotFound(_) => Error::Forbidden,
 			error => error,
 		};
 		let run = crate::apps::execution::models::Run::read_in(&mut **access.tx, id, None)
@@ -99,7 +99,9 @@ async fn with_viewer_run_access<T>(
 			.run_for_interaction(id)
 			.await
 			.map_err(|error| match error {
-				Error::Forbidden | Error::NotFound(_) => Error::NotFound("run unavailable".into()),
+				Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+					Error::NotFound("run unavailable".into())
+				}
 				error => error,
 			})?;
 		work(access, run).await
@@ -151,7 +153,7 @@ pub(crate) async fn areas(
 		for area in rows.into_iter().take(50) {
 			match sessions::authorize(access, &area, "file.read").await {
 				Ok(()) => items.push(area),
-				Err(Error::Forbidden | Error::NotFound(_)) => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -188,6 +190,10 @@ pub(crate) async fn file_search(
 ) -> Result<Envelope> {
 	dispatch(outside, f, actor, id, "file_search", json!(input)).await
 }
+/// The most rounds of outside work one file call runs: placing its Task Pod,
+/// then drawing a page or reading a saved tree.
+const OUTSIDE_ROUNDS: usize = 3;
+
 async fn dispatch(
 	outside: &mut OutsideTx,
 	f: Federation,
@@ -204,34 +210,46 @@ async fn dispatch(
 		name,
 		"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
 	);
-	let (policy_revision, metadata, invocation) =
-		with_run_access(outside, &f, actor.clone(), id, async |access, run| {
-			if writes {
-				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
-			}
-			let invocation =
-				service::invoke(&f.store, access, &run, name, input.clone(), &key, None).await?;
-			Ok((access.snapshot.revision, run.metadata(), invocation))
-		})
-		.await?;
-	let request = match invocation {
-		Invocation::Complete(output) => return Ok(*output),
-		Invocation::Page(plan) => {
-			let drawn = plan.execute(&f.store, outside).await?;
-			return with_run_access(outside, &f, actor, id, async |access, run| {
-				if access.snapshot.revision != policy_revision {
+	// Work the call runs outside its transaction (a page to draw, a Task Pod
+	// to place, a saved tree to read) is run here with the authority
+	// committed, then the call is made again under a fresh one, which must
+	// have the policy the first one had.
+	let mut admitted = None;
+	let mut drawn = None;
+	let mut rounds = 0;
+	let (policy_revision, metadata, request) = loop {
+		let (revision, metadata, invocation) =
+			with_run_access(outside, &f, actor.clone(), id, async |access, run| {
+				let revision = access.snapshot.revision;
+				if admitted.is_some_and(|admitted| admitted != revision) {
 					return Err(Error::Forbidden);
 				}
-				match service::invoke(&f.store, access, &run, name, input, &key, Some(drawn))
-					.await?
-				{
-					Invocation::Complete(output) => Ok(*output),
-					_ => Err(Error::Conflict("FILE_CHANGED".into())),
+				if writes {
+					subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 				}
+				let invocation = service::invoke(
+					&f.store,
+					access,
+					&run,
+					name,
+					input.clone(),
+					&key,
+					drawn.take(),
+				)
+				.await?;
+				Ok((revision, run.metadata(), invocation))
 			})
-			.await;
+			.await?;
+		admitted = Some(revision);
+		match invocation {
+			Invocation::Complete(output) => return Ok(*output),
+			Invocation::Pod(request) => break (revision, metadata, request),
+			Invocation::Outside(work) if rounds < OUTSIDE_ROUNDS => {
+				rounds += 1;
+				drawn = Some(work.execute(&f.store, outside).await?);
+			}
+			Invocation::Outside(_) => return Err(Error::Conflict("FILE_CHANGED".into())),
 		}
-		Invocation::Pod(request) => request,
 	};
 	let ran = request.execute(outside, &metadata).await;
 	with_run_access(outside, &f, actor, id, async |access, run| {
@@ -1122,7 +1140,7 @@ pub(crate) async fn reference_list(
 		for id in ids.into_iter().take(50) {
 			match super::references::inspect(access, id).await {
 				Ok(v) => items.push(v),
-				Err(Error::Forbidden | Error::NotFound(_)) => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 				Err(e) => return Err(e),
 			}
 		}
@@ -1235,9 +1253,11 @@ async fn may_stop(
 	.await
 	{
 		Ok(_) => Ok(true),
-		Err(aidash_application::Error::Forbidden | aidash_application::Error::NotFound(_)) => {
-			Ok(false)
-		}
+		Err(
+			aidash_application::Error::Forbidden
+			| aidash_application::Error::ForbiddenBecause(_)
+			| aidash_application::Error::NotFound(_),
+		) => Ok(false),
 		Err(error) => Err(error.into()),
 	}
 }

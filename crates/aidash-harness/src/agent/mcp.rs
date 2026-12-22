@@ -129,7 +129,13 @@ impl Executor<'_> {
 								},
 								_ => return Err(Error::Invalid("invalid MCP wait".into())),
 							}));
-							store.save_run(run, token, "execution.mcp_waiting").await?;
+							store
+								.save_run(
+									run,
+									token,
+									aidash_domain::run_state::RunEventKind::McpWaiting,
+								)
+								.await?;
 							return Ok(None);
 						}
 						Err(error) => {
@@ -201,7 +207,9 @@ impl Executor<'_> {
 				store
 					.reconciliation_request(run, token, &round_key, &prompt)
 					.await?;
-				store.save_run(run, token, "execution.waiting").await?;
+				store
+					.save_run(run, token, aidash_domain::run_state::RunEventKind::Waiting)
+					.await?;
 				return Ok(None);
 			}
 			let round = if invocation.status == "COMPLETED" {
@@ -614,8 +622,10 @@ impl Executor<'_> {
 					.get_for_run(run, &call.agent.model.id, &call.agent.model.version)
 					.await?;
 				let model = super::run_model_config(run, model_entry.config)?;
-				let sample =
-					SamplingRequest::parse(&request.params, model.provider_max_output_tokens)?;
+				let sample = SamplingRequest::parse(
+					&request.params,
+					model.provider_max_output_tokens.unwrap_or(u32::MAX),
+				)?;
 				if let Some(saved) = self
 					.environment
 					.store()
@@ -789,13 +799,9 @@ impl Executor<'_> {
 			context: ModelContext::Sampling(SamplingContext {
 				sampling_messages: sample.messages,
 			}),
-			max_output_tokens: sample.max_tokens,
-			disable_provider_transforms: true,
+			max_output_tokens: Some(sample.max_tokens),
 			..Default::default()
 		};
-		request
-			.fit_output(model.context_window, sample.max_tokens as usize)
-			.map_err(|_| Error::Invalid("MCP_SAMPLING_REQUEST_LIMIT".into()))?;
 		let model_call = aidash_domain::model_call::Dispatch::new(
 			aidash_domain::model_call::Purpose::McpSampling,
 			&request,
@@ -826,10 +832,6 @@ impl Executor<'_> {
 							.provider_route
 							.as_ref()
 							.map(|route| route.tag.clone()),
-						// Sampling does not render the Run's context projection.
-						shadow_estimates: Vec::new(),
-						estimate: request.request_estimate(),
-						calibration_sample: false,
 						cache_identity: None,
 					},
 				)
@@ -874,7 +876,7 @@ impl Executor<'_> {
 			let progress = Arc::new(progress);
 			enum SamplingRace {
 				Interrupted,
-				Revoked(Error),
+				Revoked,
 				Completed {
 					result: Result<aidash_domain::provider::ModelResponse>,
 					retry: aidash_application::model_calls::PlanRetry,
@@ -883,7 +885,6 @@ impl Executor<'_> {
 			let interruption_watch = self
 				.environment
 				.watch_inference_interruption(run.id, i64::MAX);
-			let refusal_watch = call.guard.watch_inference_refusal().await?;
 			let task_scope = self.environment.capture_task_scope();
 			let step_times = timings::share();
 			let infer_provider = Arc::clone(&provider);
@@ -899,10 +900,13 @@ impl Executor<'_> {
 				}) {
 				return Err(Error::Conflict(error.to_string()));
 			}
-			if let Err(error) =
-				group.try_spawn_with_context(outside, independent_child_context(), async move {
-					SamplingRace::Revoked(refusal_watch.await)
-				}) {
+			let (recheck, refusal) = InferenceRecheck::start(outside, Some(call.guard)).await?;
+			if let Some(refusal) = refusal
+				&& let Err(error) =
+					group.try_spawn_with_context(outside, independent_child_context(), async move {
+						let _ = refusal.await;
+						SamplingRace::Revoked
+					}) {
 				group.abort_and_join().await;
 				return Err(Error::Conflict(error.to_string()));
 			}
@@ -940,9 +944,11 @@ impl Executor<'_> {
 			}
 			let winner = group.join_first().await;
 			winner.apply_refusal_note();
+			// A check that already started still decides, whoever won the race.
+			let mut checked = recheck.finish().await;
 			let result = match winner.value {
 				SamplingRace::Interrupted => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
-				SamplingRace::Revoked(error) => Err(error),
+				SamplingRace::Revoked => Err(refused(std::mem::replace(&mut checked, Ok(())))),
 				SamplingRace::Completed { result, retry } => {
 					plan_retry = retry;
 					result
@@ -1005,6 +1011,7 @@ impl Executor<'_> {
 					.resume()
 					.await
 					.map_err(|error| (InterruptionReason::StreamError, error))?;
+				checked.map_err(|error| (InterruptionReason::Revoked, error))?;
 				call.guard
 					.resume()
 					.await

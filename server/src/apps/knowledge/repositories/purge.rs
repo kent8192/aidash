@@ -237,7 +237,7 @@ pub(crate) async fn sweep(
 				// A failing oldest deletion cannot stop later banks or indexing.
 				// Store only redacted categories and the finite retry outcome.
 				let code = match error {
-					Error::Forbidden => "purge_authority_unavailable",
+					Error::Forbidden | Error::ForbiddenBecause(_) => "purge_authority_unavailable",
 					Error::Conflict(_) => "purge_dependency_limit_or_fence",
 					_ => "purge_storage_unavailable",
 				};

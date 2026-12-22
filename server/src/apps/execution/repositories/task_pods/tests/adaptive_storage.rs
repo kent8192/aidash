@@ -92,6 +92,7 @@ async fn start(
 		.await
 		.unwrap(),
 	);
+	ensure_base(store, tenant, space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let placed = place(store, &mut tx, tenant, space, task.id, &settings)
 		.await

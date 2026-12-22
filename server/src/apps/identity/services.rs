@@ -58,6 +58,7 @@ pub(crate) mod manual_keys;
 pub(crate) mod memory_scope;
 pub mod oauth_clients;
 pub(crate) mod org_chart;
+pub mod reports;
 pub(crate) mod secret_authority;
 pub(crate) mod standing_instructions;
 

@@ -6,7 +6,19 @@ mod staging;
 mod tests;
 use super::{dependencies, repository as db, tools::MAINTENANCE};
 use crate::{Error, Result, authorization::access::Access, store::Store};
-use crate::{apps::execution::models::RunInput, database::sweep};
+use crate::{
+	apps::{
+		execution::{
+			models::RunInput,
+			repositories::{
+				operations::pods,
+				task_pods::{self, Unchanged},
+			},
+		},
+		workspaces::repositories::lineage::outputs::Source,
+	},
+	database::sweep,
+};
 use aidash_application::{
 	OutsideTx, TaskGroup,
 	capabilities::pod::files as pod_files,
@@ -36,6 +48,7 @@ use sha2::{Digest as _, Sha256};
 use staging::Staging;
 use std::{
 	collections::{BTreeMap, BTreeSet},
+	ops::ControlFlow,
 	sync::Arc,
 };
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -65,7 +78,39 @@ struct Plan {
 	base: PublishBase,
 	changes: Vec<Change>,
 	files: Vec<ManifestFile>,
+	/// The sandbox path each published path is copied from.
+	#[serde(default)]
+	sources: BTreeMap<String, String>,
+	/// Which of those files the Task left as its Space Base has them.
+	#[serde(default)]
+	unchanged: Unchanged,
 	requester: String,
+}
+
+impl Plan {
+	/// Where each file of the proposal comes from, with the content it had there.
+	/// A merge may publish other content under the same path.
+	fn sources(&self) -> BTreeMap<String, Source> {
+		self.changes
+			.iter()
+			.filter_map(|change| {
+				let Change::Put {
+					path, digest, size, ..
+				} = change
+				else {
+					return None;
+				};
+				let from = self.sources.get(path)?;
+				let source = Source::Sandbox {
+					path: from.clone(),
+					unchanged_in: self.unchanged.base_of(from),
+					digest: digest.clone(),
+					bytes: u64::try_from(*size).ok(),
+				};
+				Some((path.clone(), source))
+			})
+			.collect()
+	}
 }
 
 /// The published source retains the verified blob after the originating Pod stops.
@@ -95,6 +140,56 @@ struct Digest {
 	digest: String,
 }
 
+enum Publishing {
+	/// The status of the job this call already created.
+	Existing(Value),
+	New(Box<AdmittedPublish>),
+}
+
+struct AdmittedPublish {
+	node: NodeName,
+	drive: db::Drive,
+	context: PodContext,
+	requester: String,
+	default_destination: Option<String>,
+}
+
+/// Phase 1 of a publication, in one short transaction.
+async fn admit_publish(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	input: &Publish,
+	operation: Uuid,
+	placed: Option<&pods::OutsideDone>,
+) -> Result<Publishing> {
+	let tenant = access.identity.tenant.clone();
+	let node = publishing_node(access, &run.metadata()).await?;
+	let (drive, grant) = db::drive(access, &node, false).await?;
+	if !grant.may_request_work {
+		return Err(Error::Forbidden);
+	}
+	if let Some(existing) = load(access.tx.as_mut(), &tenant, operation).await? {
+		return status_value(access, &existing)
+			.await
+			.map(Publishing::Existing);
+	}
+	let context = pod(store, access, &run.metadata(), placed).await?;
+	let requester = requester(access.tx.as_mut(), &tenant, run.task_id, &grant.person).await?;
+	let default_destination = if input.destination.trim_matches('/').is_empty() {
+		byproducts_destination(access, run, &grant.person).await?
+	} else {
+		None
+	};
+	Ok(Publishing::New(Box::new(AdmittedPublish {
+		node,
+		drive,
+		context,
+		requester,
+		default_destination,
+	})))
+}
+
 pub(super) async fn publish(
 	outside: &mut OutsideTx,
 	store: &Store,
@@ -105,25 +200,51 @@ pub(super) async fn publish(
 ) -> Result<Value> {
 	let tenant = access.identity.tenant.clone();
 	let operation = Uuid::new_v5(&run.id, format!("drive_publish:{key}").as_bytes());
-	let node = publishing_node(&mut access, &run.metadata()).await?;
-	let (drive, grant) = db::drive(&mut access, &node, false).await?;
-	if !grant.may_request_work {
-		return access.finish(Err(Error::Forbidden)).await;
-	}
-	if let Some(existing) = load(access.tx.as_mut(), &tenant, operation).await? {
-		let value = status_value(&mut access, &existing).await;
-		return access.finish(value).await;
-	}
-	let requester = requester(access.tx.as_mut(), &tenant, run.task_id, &grant.person).await?;
-	let default_destination = if input.destination.trim_matches('/').is_empty() {
-		byproducts_destination(&mut access, run, &grant.person).await?
-	} else {
-		None
+	let metadata = run.metadata();
+	// Placing the Task Pod runs with no transaction open (ADR 0255 §4), so
+	// what is read for the job is read again after it. Phase 3 checks the
+	// Drive and the grant once more.
+	let mut rounds = pods::Rounds::default();
+	let first = admit_publish(store, &mut access, run, &input, operation, None).await;
+	let mut attempt = access.finish(first).await;
+	let admitted = loop {
+		if let ControlFlow::Break(admitted) = rounds.settle(outside, store, attempt).await {
+			break admitted?;
+		}
+		attempt = crate::apps::identity::services::execution::with_run_access(
+			outside,
+			store,
+			&metadata,
+			false,
+			async |access| {
+				admit_publish(store, access, run, &input, operation, rounds.placed()).await
+			},
+		)
+		.await
+		.and_then(|admitted| admitted.ok_or(Error::Forbidden));
 	};
-	let context = pod(store, &mut access, &run.metadata()).await?;
-	access.finish(Ok(())).await?;
+	let AdmittedPublish {
+		node,
+		drive,
+		context,
+		requester,
+		default_destination,
+	} = match admitted {
+		Publishing::Existing(value) => return Ok(value),
+		Publishing::New(admitted) => *admitted,
+	};
 
 	let selected = manifest(outside, &context, &input.sources).await?;
+	let unchanged = task_pods::unchanged(
+		store,
+		&tenant,
+		run.task_id,
+		selected
+			.values()
+			.map(|file| (file.path.as_str(), file.sha256.as_str()))
+			.collect(),
+	)
+	.await?;
 	let to_index = match &input.index {
 		IndexSelection::Selector(selector) => manifest(outside, &context, selector)
 			.await?
@@ -142,7 +263,6 @@ pub(super) async fn publish(
 		Existing(Value),
 		Created { estimated_seconds: u64 },
 	}
-	let metadata = run.metadata();
 	let enqueued = crate::apps::identity::services::execution::with_run_access(
 		outside,
 		store,
@@ -157,6 +277,7 @@ pub(super) async fn publish(
 				return Ok(Enqueued::Existing(status_value(access, &existing).await?));
 			}
 			let mut changes = Vec::new();
+			let mut sources = BTreeMap::new();
 			let mut paths = BTreeSet::new();
 			for file in selected.values() {
 				let path = if destination.is_empty() {
@@ -176,6 +297,7 @@ pub(super) async fn publish(
 					.first_or_octet_stream()
 					.to_string();
 				paths.insert(path.clone());
+				sources.insert(path.clone(), file.path.clone());
 				changes.push(Change::Put {
 					path,
 					digest: file.sha256.clone(),
@@ -232,6 +354,8 @@ pub(super) async fn publish(
 				base: normalize_base(input.base_version)?,
 				changes,
 				files: selected.into_values().collect(),
+				sources,
+				unchanged,
 				requester,
 			};
 			let estimated_seconds = estimate_transfer(access.tx.as_mut(), &tenant, &plan).await?;
@@ -535,6 +659,8 @@ pub(crate) async fn archive_exchange(
 		base: PublishBase::New(NewFile::New),
 		changes,
 		files: vec![],
+		sources: BTreeMap::new(),
+		unchanged: Unchanged::default(),
 		requester: grant.person.clone(),
 	};
 	db::insert(
@@ -718,8 +844,14 @@ async fn publish_exchange(
 		return Err(Error::Forbidden);
 	}
 	owner.require(access.tx.as_mut()).await?;
+	let sources = exchange
+		.attachments
+		.iter()
+		.zip(&job.plan.changes)
+		.map(|(&attachment, change)| (change.path().to_owned(), Source::Attachment(attachment)))
+		.collect::<BTreeMap<_, _>>();
 	db::publish_checked(
-		access.tx.as_mut(),
+		access.tx.native_mut(),
 		&drive,
 		&grant,
 		&job.plan.base,
@@ -730,14 +862,20 @@ async fn publish_exchange(
 			task_id: Some(job.task_id),
 			run_id: Some(job.run_id),
 			operation_id: Some(job.id),
+			sources: Some(&sources),
 		},
 		evidence,
 	)
 	.await
 }
 
-async fn pod(store: &Store, access: &mut Access, run: &RunMetadata) -> Result<PodContext> {
-	crate::apps::execution::repositories::operations::pods::tool_context(store, access, run)
+async fn pod(
+	store: &Store,
+	access: &mut Access,
+	run: &RunMetadata,
+	placed: Option<&pods::OutsideDone>,
+) -> Result<PodContext> {
+	pods::tool_context(store, access, run, placed)
 		.await?
 		.ok_or_else(|| Error::Conflict("Drive publishing requires an Execution Pod".into()))
 }
@@ -1003,31 +1141,39 @@ async fn execute(outside: &mut OutsideTx, store: &Store, owner: &mut Claim<'_>) 
 			context: PodContext,
 		},
 	}
-	let admission = crate::apps::identity::services::execution::with_run_access(
-		outside,
-		store,
-		&metadata,
-		false,
-		async |access| {
-			let node = authorize(access, &run, job).await?;
-			if let Some(exchange) = &job.plan.exchange {
-				let publication = publish_exchange(access, &run, owner, exchange, &node).await?;
-				if matches!(publication, db::Publication::Conflict { .. }) {
-					report_exchange_issue(store.deployment.as_str(), access.tx.as_mut(), job)
+	// Placing the Task Pod runs between two of these transactions, so each one
+	// admits the job again (ADR 0255 §4).
+	let mut rounds = pods::Rounds::default();
+	let admission = loop {
+		let attempt = crate::apps::identity::services::execution::with_run_access(
+			outside,
+			store,
+			&metadata,
+			false,
+			async |access| {
+				let node = authorize(access, &run, job).await?;
+				if let Some(exchange) = &job.plan.exchange {
+					let publication =
+						publish_exchange(access, &run, owner, exchange, &node).await?;
+					if matches!(publication, db::Publication::Conflict { .. }) {
+						report_exchange_issue(store.deployment.as_str(), access.tx.as_mut(), job)
+							.await?;
+					}
+					let value = owner
+						.published(access.tx.native_mut(), store, publication)
 						.await?;
+					return Ok(Admission::Exchange(value));
 				}
-				let value = owner
-					.published(access.tx.native_mut(), store, publication)
-					.await?;
-				return Ok(Admission::Exchange(value));
-			}
-			let admitted = Staging::capture(&run, access).await?;
-			let context = pod(store, access, &metadata).await?;
-			Ok(Admission::Stage { admitted, context })
-		},
-	)
-	.await?
-	.ok_or(Error::Forbidden)?;
+				let context = pod(store, access, &metadata, rounds.placed()).await?;
+				let admitted = Staging::capture(&run, access).await?;
+				Ok(Admission::Stage { admitted, context })
+			},
+		)
+		.await;
+		if let ControlFlow::Break(admission) = rounds.settle(outside, store, attempt).await {
+			break admission?.ok_or(Error::Forbidden)?;
+		}
+	};
 	let (staging, context) = match admission {
 		Admission::Exchange(value) => return Ok(value),
 		Admission::Stage { admitted, context } => {
@@ -1109,8 +1255,9 @@ async fn publish_prepared(
 	owner.require(access.tx.as_mut()).await?;
 	prepared.revalidate(access, run, &drive, &grant).await?;
 	evidence.append(&mut prepared.evidence);
+	let sources = job.plan.sources();
 	let mut result = db::publish_checked(
-		access.tx.as_mut(),
+		access.tx.native_mut(),
 		&drive,
 		&grant,
 		&prepared.base,
@@ -1121,6 +1268,7 @@ async fn publish_prepared(
 			task_id: Some(job.task_id),
 			run_id: Some(job.run_id),
 			operation_id: Some(job.id),
+			sources: Some(&sources),
 		},
 		evidence,
 	)
@@ -1370,24 +1518,27 @@ async fn upload_reserved(
 	}
 	spool.flush().await?;
 	spool.rewind().await?;
-	let existing = Staging::verify_live_before_put(outside, store, job_key, reservation).await?;
+	let target = Staging::verify_live_before_put(outside, store, job_key, reservation).await?;
 	let put = store.capabilities.uncatalogued_put(
 		&store.pool,
 		&reservation.tenant,
 		reservation.id,
 		&reservation.digest,
+		target,
 	);
-	store
+	let staged = store
 		.capabilities
 		.store_drive_staging_blob(
+			&store.pool,
 			&reservation.tenant,
+			reservation.id,
 			&reservation.digest,
 			file.size,
-			existing,
+			target,
 			Box::pin(spool),
 		)
 		.await?;
-	Staging::mark_uploaded(outside, store, job_key, reservation).await?;
+	Staging::mark_uploaded(outside, store, job_key, reservation, staged).await?;
 	put.catalogued();
 	Ok(())
 }
@@ -1405,38 +1556,47 @@ async fn upload_bytes_reserved(
 	if i64::try_from(size).ok() != Some(reservation.size) || hash != reservation.digest {
 		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 	}
-	let existing = Staging::verify_live_before_put(outside, store, job_key, reservation).await?;
+	let target = Staging::verify_live_before_put(outside, store, job_key, reservation).await?;
 	let put = store.capabilities.uncatalogued_put(
 		&store.pool,
 		&reservation.tenant,
 		reservation.id,
 		&reservation.digest,
+		target,
 	);
-	store
+	let staged = store
 		.capabilities
 		.store_drive_staging_blob(
+			&store.pool,
 			&reservation.tenant,
+			reservation.id,
 			&reservation.digest,
 			size,
-			existing,
+			target,
 			Box::pin(std::io::Cursor::new(bytes)),
 		)
 		.await?;
-	Staging::mark_uploaded(outside, store, job_key, reservation).await?;
+	Staging::mark_uploaded(outside, store, job_key, reservation, staged).await?;
 	put.catalogued();
 	Ok(())
 }
 
 fn permanent_failure(error: &Error) -> bool {
-	matches!(
-		error,
-		Error::Forbidden | Error::Conflict(_) | Error::Invalid(_) | Error::NotFound(_)
-	)
+	// A digest under collection can be published once its marker clears.
+	!crate::apps::execution::repositories::blob_fencing::is_deleting(error)
+		&& matches!(
+			error,
+			Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Conflict(_)
+				| Error::Invalid(_)
+				| Error::NotFound(_)
+		)
 }
 
 fn failed_publication(id: Uuid, error: &Error) -> Value {
 	let code = match error {
-		Error::Forbidden => "forbidden",
+		Error::Forbidden | Error::ForbiddenBecause(_) => "forbidden",
 		Error::Conflict(_) => "conflict",
 		Error::NotFound(_) => "not_found",
 		Error::Invalid(_) => "invalid",

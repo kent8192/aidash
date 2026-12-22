@@ -98,13 +98,13 @@ impl Authority {
 		outside: &mut OutsideTx,
 		result: Result<T>,
 	) -> Result<T> {
-		if matches!(result, Err(Error::Forbidden)) && outside.is_usable() {
+		if result.as_ref().is_err_and(Error::is_forbidden) && outside.is_usable() {
 			let recorded = Access::scoped(outside, &self.store, &self.identity, async |access| {
 				(self.check)(access).await
 			})
 			.await;
 			if let Err(error) = recorded
-				&& !matches!(error, Error::Forbidden)
+				&& !error.is_forbidden()
 			{
 				tracing::warn!(%error, "a refused secret change was not recorded");
 			}

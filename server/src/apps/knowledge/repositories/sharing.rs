@@ -160,7 +160,9 @@ pub(crate) async fn can_read_published_node(
 	}
 	let resource = match access.node_resource(&target.node).await {
 		Ok(resource) => resource,
-		Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			return Ok(false);
+		}
 		Err(error) => return Err(error),
 	};
 	access
@@ -977,9 +979,8 @@ mod tests {
 						revision: 1,
 						observed_input_seq: 0,
 						ledger_worker_ready: true,
-						error: None,
+						causes: Default::default(),
 						lease_owner: None,
-						lease_until: None,
 						updated_at: chrono::Utc::now(),
 					};
 					let result = crate::apps::knowledge::services::memory_context::current_unit(

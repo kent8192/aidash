@@ -5,9 +5,10 @@
 use super::*;
 use crate::database::sweep;
 use aidash_application::{
-	ports::capabilities::runner::RunnerTransport as _,
+	ports::capabilities::{execution_pod::task::BaseObservation, runner::RunnerTransport as _},
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
+use aidash_domain::scratch::base_update::BaseUpdate;
 use aidash_domain::scratch::lifecycle::observation::ORPHAN_VOLUME_GRACE;
 use aidash_domain::scratch::lifecycle::{
 	Ignored, Incarnation, Observation, ObservationKind, PodEndReason,
@@ -90,6 +91,9 @@ struct SnapshotPod {
 	/// Why the node cannot take or grow the Pod (#1503); absent when it can.
 	#[serde(default)]
 	capacity: Option<PodCapacityReport>,
+	/// Observed base-image compatibility and update window (ADR 0235).
+	#[serde(default)]
+	base: Option<BaseObservation>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -162,6 +166,8 @@ pub(super) struct Report {
 	/// Present for a snapshot entry: why the node cannot take or grow the
 	/// Pod, or `None` when it can.
 	pub(super) capacity: Option<Option<PodCapacityReport>>,
+	/// Present for a snapshot entry when the Runner observed base-image metadata.
+	pub(super) base: Option<BaseObservation>,
 }
 
 impl Report {
@@ -170,12 +176,33 @@ impl Report {
 			observation,
 			reservation: None,
 			capacity: None,
+			base: None,
 		}
 	}
 }
 
 fn scope() -> TenancyScope {
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance)
+}
+
+/// When the poll's snapshot was true and before when absence is settled, or
+/// `None` when a reply from the future or older than a lease proves nothing
+/// about `now` and must renew nothing.
+fn evidence_window(
+	poll: &Poll,
+	now: DateTime<Utc>,
+) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
+	let (Some(observed_at), Some(settled_at)) = (
+		DateTime::<Utc>::from_timestamp(poll.observed_at, 0),
+		DateTime::<Utc>::from_timestamp(poll.settled_at, 0),
+	) else {
+		return Err(Error::Invalid("invalid Runner observation time".into()));
+	};
+	if observed_at > now + chrono::Duration::seconds(1) || observed_at + LEASE_DURATION <= now {
+		return Ok(None);
+	}
+	// Absence is never proven past what the snapshot saw.
+	Ok(Some((observed_at, settled_at.min(observed_at))))
 }
 
 /// [`poll_with`] on a task that holds no root yet.
@@ -201,19 +228,9 @@ pub(crate) async fn poll_with(
 	let path = format!("/v3/task-pods/observations?boot={boot}&after={after}");
 	let reply = runner.request(outside, "GET", &path, None).await?;
 	let poll: Poll = serde_json::from_value(reply)?;
-	let (Some(observed_at), Some(settled_at)) = (
-		DateTime::<Utc>::from_timestamp(poll.observed_at, 0),
-		DateTime::<Utc>::from_timestamp(poll.settled_at, 0),
-	) else {
-		return Err(Error::Invalid("invalid Runner observation time".into()));
-	};
-	// Absence is never proven past what the snapshot saw.
-	let settled_at = settled_at.min(observed_at);
-	let now = Utc::now();
-	// A reply from the future or older than a lease proves nothing about now.
-	if observed_at > now + chrono::Duration::seconds(1) || observed_at + LEASE_DURATION <= now {
+	let Some((observed_at, settled_at)) = evidence_window(&poll, Utc::now())? else {
 		return Ok(());
-	}
+	};
 	let mut reports = Vec::new();
 	let nodes: HashMap<_, _> = poll
 		.snapshot
@@ -256,6 +273,7 @@ pub(crate) async fn poll_with(
 			},
 			reservation: pod.reservation,
 			capacity: Some(pod.capacity),
+			base: pod.base.clone(),
 		});
 	}
 	let recorded = recorded_nodes(&pods)?;
@@ -721,21 +739,39 @@ pub(super) async fn ingest(
 			}
 			let tenant = rows.layer.tenant.clone();
 			let task = rows.layer.task_id;
-			let applied =
+			let mut applied =
 				lifecycle::apply_rows(tx, rows, &Event::Observed(observation.clone()), now).await?;
 			if applied.step.ignored.is_none() {
 				record_capacity(tx, &tenant, task, current, report).await?;
+				if current
+					&& matches!(observation.kind, ObservationKind::PodStarted { .. })
+					&& let Some(base) = &report.base
+					&& let Some(pod_row) = applied.rows.pod.as_mut()
+					&& let Some(stop_at) = apply_base_update_decision(pod_row, base, now)?
+				{
+					lifecycle::apply_rows(tx, applied.rows, &Event::BaseUpdate { stop_at }, now)
+						.await?;
+				}
 			}
 		}
 		None => match pod {
 			Some(pod) => {
-				lifecycle::apply_warm(
+				let warm = lifecycle::apply_warm(
 					tx,
 					pod,
 					Some((observation.pod_generation, &observation.kind)),
 					now,
 				)
 				.await?;
+				if matches!(observation.kind, ObservationKind::PodStarted { .. })
+					&& let (Some(base), Some(mut warm_row)) = (&report.base, warm)
+					&& observation
+						.pod_generation
+						.is_some_and(|g| g.get() == warm_row.generation as u64)
+					&& let Some(stop_at) = apply_base_update_decision(&mut warm_row, base, now)?
+				{
+					lifecycle::apply_warm_base_update(tx, warm_row, stop_at, now).await?;
+				}
 			}
 			None => lifecycle::count_ignored(
 				Ignored::Unrelated,
@@ -746,6 +782,48 @@ pub(super) async fn ingest(
 		},
 	}
 	Ok(())
+}
+
+/// Compute and attach the UID-bound base-update decision (ADR 0235).
+/// Returns the stop deadline to schedule through the lifecycle seam when an
+/// update is pending or the running Pod base is incompatible.
+fn apply_base_update_decision(
+	row: &mut TaskPod,
+	base: &BaseObservation,
+	now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+	if !(base.update_pending || !base.compatible) {
+		return Ok(None);
+	}
+	let uid = base.pod_uid.to_string();
+	if row.uid.as_deref().is_some_and(|recorded| recorded != uid) {
+		return Ok(None);
+	}
+	let previous: Option<BaseUpdate> = row
+		.base_update
+		.as_ref()
+		.map(|v| serde_json::from_value(v.0.clone()))
+		.transpose()?;
+	let now_secs = now.timestamp();
+	let timed = base
+		.live_processes
+		.iter()
+		.any(|p| p.background && p.deadline.is_some_and(|end| end > now_secs));
+	let update = BaseUpdate::observe(
+		previous,
+		base.pod_uid,
+		now_secs,
+		base.first_update_detected_at,
+		!base.compatible || base.immediate_update_requested,
+		timed,
+	);
+	row.base_update = Some(reinhardt::db::orm::Json(serde_json::to_value(update)?));
+	let stop_at = if update.replace {
+		now
+	} else {
+		DateTime::<Utc>::from_timestamp(update.update_deadline, 0).unwrap_or(now)
+	};
+	Ok(Some(stop_at))
 }
 
 /// A Pod row recorded before nodes carried their identity names only a
@@ -800,6 +878,61 @@ async fn record_capacity(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	/// The polls the Python Runner answers in `runner/fixtures/` (#1730): every
+	/// field and event parses, the cursor advances only past new events, and a
+	/// stale or future reply renews nothing.
+	#[test]
+	fn runner_observation_fixture() {
+		let cases: serde_json::Value = serde_json::from_str(include_str!(concat!(
+			env!("CARGO_MANIFEST_DIR"),
+			"/../runner/fixtures/runner-responses.json"
+		)))
+		.unwrap();
+		let polls: Vec<Poll> = cases
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|case| case["path"] == "/v3/task-pods/observations")
+			.map(|case| serde_json::from_str(case["wire"].as_str().unwrap()).unwrap())
+			.collect();
+		let [first, second, third] = polls.as_slice() else {
+			panic!("expected three observation polls, got {}", polls.len())
+		};
+		assert!(first.boot == second.boot && second.boot == third.boot);
+		assert!(first.next < second.next && second.next == third.next);
+		assert!(third.observations.is_empty());
+		for poll in [first, second] {
+			assert!(poll.complete && !poll.observations.is_empty());
+			// `poll()` drops an unreadable event silently, so each must parse.
+			for event in &poll.observations {
+				serde_json::from_value::<Observation>(event.clone()).unwrap();
+			}
+			let pod = &poll.snapshot.pods[0];
+			assert!(pod.ready && pod.claim_uid.is_some() && pod.reservation.is_some());
+			assert_eq!(poll.snapshot.volumes[0].task_layer_id, pod.task_layer_id);
+			assert!(poll.snapshot.nodes[0].boot_id.is_some());
+		}
+		assert!(matches!(
+			serde_json::from_value::<Observation>(second.observations[0].clone())
+				.unwrap()
+				.kind,
+			ObservationKind::VolumeResized { .. }
+		));
+		let observed = DateTime::<Utc>::from_timestamp(first.observed_at, 0).unwrap();
+		assert_eq!(
+			evidence_window(first, observed).unwrap(),
+			Some((observed, observed))
+		);
+		assert_eq!(
+			evidence_window(first, observed + LEASE_DURATION).unwrap(),
+			None
+		);
+		assert_eq!(
+			evidence_window(first, observed - chrono::Duration::seconds(2)).unwrap(),
+			None
+		);
+		assert_eq!(first.warm_pool_size, 2);
+	}
 
 	/// The poll reply in the shape the Runner sends it (#1731 contract),
 	/// with every Pod fact the server records (#1503).

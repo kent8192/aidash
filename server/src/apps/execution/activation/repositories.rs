@@ -90,6 +90,7 @@ impl ActivationRepository for Repository {
 				let mut claim_scope = scheduling::Scope {
 					capabilities,
 					holds_recoveries,
+					candidate_savepoint: false,
 					tx: tx.as_mut(),
 				};
 				aidash_application::activation::claim_with_scope(

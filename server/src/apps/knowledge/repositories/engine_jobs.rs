@@ -1,6 +1,9 @@
 //! Home-owned bounded engine jobs. Claims, attempts and outcomes survive process cuts.
 //! Inputs contain exact evidence identities, never a second copy of memory bodies.
-use super::{access::Lease, native_memory as repository, units};
+use super::{
+	access::Lease, memory_documents::phase2, memory_lookup::Authority, native_memory as repository,
+	units,
+};
 use crate::{
 	Error, Result,
 	apps::knowledge::services::memory_learning::{self, DutyPin, LearningStage},
@@ -20,6 +23,7 @@ pub(crate) mod closing;
 mod completion;
 mod consolidation;
 mod discovery;
+mod episodes;
 mod managed;
 pub(crate) mod offloads;
 
@@ -50,6 +54,8 @@ pub(crate) enum Input {
 		version: Option<OffloadVersion>,
 	},
 	VersionedSource {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		episode: Option<episodes::Source>,
 		duty: DutyPin,
 		source: Evidence,
 		source_key: String,
@@ -63,6 +69,8 @@ pub(crate) enum Input {
 		origin_run: Option<Uuid>,
 	},
 	ClosingRun {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		episode: Option<episodes::Source>,
 		duty: DutyPin,
 		run: Uuid,
 		revision: i64,
@@ -83,6 +91,39 @@ fn is_first_part(part: &usize) -> bool {
 	*part == 0
 }
 impl Input {
+	fn episode(&self) -> Option<&episodes::Source> {
+		match self {
+			Self::ClosingRun { episode, .. } | Self::VersionedSource { episode, .. } => {
+				episode.as_ref()
+			}
+			_ => None,
+		}
+	}
+	/// Recompute the publishable scope from live sources, including on reentry
+	/// after a provider call. Sharing may have changed while the lease was away.
+	async fn checked_episode(
+		&self,
+		lease: &mut Lease<'_>,
+		bank: &Bank,
+	) -> Result<Option<&episodes::Source>> {
+		let (source, run, proof) = match self {
+			Self::ClosingRun {
+				episode: Some(source),
+				run,
+				..
+			} => (source, Some(*run), None),
+			Self::VersionedSource {
+				episode: Some(source),
+				source: proof,
+				..
+			} => (source, None, Some(proof)),
+			_ => return Ok(None),
+		};
+		if episodes::describe(lease, bank, run, proof).await? != *source {
+			return Err(Error::Forbidden);
+		}
+		Ok(Some(source))
+	}
 	fn origin_run(&self) -> Option<Uuid> {
 		match self {
 			Self::Learn { run, .. } | Self::OffloadedRange { run, .. } => Some(*run),
@@ -479,14 +520,19 @@ async fn schedule_run(
 			let scope = store.thread_tenancy(run.thread_id).await?;
 			Lease::scoped_within(outside, store, &scope, async |lease| work(lease).await).await
 		}
-		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::CredentialForbidden(_)
+			| Error::Conflict(_),
+		) => {
 			return Ok(None);
 		}
 		Err(e) => return Err(e),
 	};
 	match result {
 		Ok(bank) => Ok(bank),
-		Err(Error::Forbidden | Error::Conflict(_)) => Ok(None),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => Ok(None),
 		Err(e) => Err(e),
 	}
 }
@@ -524,13 +570,29 @@ pub(crate) async fn sweep(
 	)
 	.fetch_all(store.pool.in_scope(&MAINTENANCE))
 	.await?;
-	let mut count = 0;
-	for row in rows {
-		if process(outside, store, row.try_get("id")?).await? {
-			count += 1;
+	let ids = rows
+		.iter()
+		.map(|r| r.try_get::<Uuid>("id"))
+		.collect::<Result<Vec<_>>>()?;
+	// Each job waits for providers between its own transactions, so each one runs
+	// on a capability root of its own (ADR 0234).
+	let outcomes = crate::database::provider_io::map_isolated_roots(
+		ids,
+		aidash_application::memory::dreaming::PARALLELISM,
+		|id| {
+			let store = store.clone();
+			move |outside| Box::pin(async move { process(outside, &store, id).await })
+		},
+	)
+	.await;
+	super::memory_documents::phase2::sweep(&store.pool).await?;
+	let mut processed = 0;
+	for outcome in outcomes {
+		if outcome.map_err(|error| Error::Internal(error.to_string()))?? {
+			processed += 1;
 		}
 	}
-	Ok(count)
+	Ok(processed)
 }
 
 async fn process(
@@ -665,7 +727,14 @@ async fn process(
 	let outcome = crate::database::labels::work(
 		input.work(),
 		execute(
-			store, outside, &bank, &provider, id, claim, &input, authority,
+			store,
+			outside,
+			&bank,
+			&provider,
+			id,
+			claim,
+			&input,
+			authority.clone(),
 		),
 	)
 	.await;
@@ -673,7 +742,12 @@ async fn process(
 		// Like a crash, this leaves the attempt counted and the claim to lapse.
 		return outcome.map(|()| true);
 	}
-	let (state, error, consumed) = settled(&outcome, attempts + 1 >= limit);
+	let (state, error, consumed) =
+		if input.episode().is_some() && matches!(outcome, Err(Error::Plan(_))) {
+			("blocked", Some("dreaming_route_unavailable"), false)
+		} else {
+			settled(&outcome, attempts + 1 >= limit)
+		};
 	let detail = outcome.as_ref().err().map(error_detail);
 	// Only this write restores an attempt the outcome did not use, and a crash leaves
 	// the attempt counted. Waiting out a database outage here keeps the claim's
@@ -706,6 +780,33 @@ async fn process(
 				.execute(&mut **tx)
 				.await?
 				.rows_affected();
+				if written == 1
+					&& input
+						.episode()
+						.is_some_and(|source| source.scope() == "personal")
+				{
+					let saved: crate::apps::knowledge::serializers::service::SavedAuthority =
+						serde_json::from_value(authority.clone())?;
+					let reason = match error {
+						Some("budget_exhausted") => Some("budget_exhausted"),
+						Some("dreaming_route_unavailable") => Some("pinned_route_unavailable"),
+						_ => None,
+					};
+					if let Some(reason) = reason {
+						native::query(
+							&Query::update()
+								.table("memory_dreaming_routes")
+								.value("deferral", reason)
+								.and_where(Expr::col("tenant").eq(saved.tenant))
+								.and_where(
+									Expr::col("owner").eq(format!("subject:{}", saved.subject)),
+								)
+								.to_string(PostgresQueryBuilder),
+						)
+						.execute(&mut **tx)
+						.await?;
+					}
+				}
 				if written == 1
 					&& state != "pending"
 					&& let Input::ClosingRun { run, .. } = &input
@@ -789,6 +890,9 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 		// A Budget at its Hard Limit refused the model call before it was
 		// sent (#1012): the job waits for the Budget without using an attempt.
 		Err(Error::BudgetExhausted { .. }) => ("pending", Some("budget_exhausted"), false),
+		Err(Error::Conflict(message)) if message == "dreaming_route_unavailable" => {
+			("blocked", Some("dreaming_route_unavailable"), false)
+		}
 		Err(Error::Conflict(message)) if message == DUTY_AUTHORITY_UNAVAILABLE => {
 			("blocked", Some(DUTY_AUTHORITY_UNAVAILABLE), false)
 		}
@@ -804,9 +908,12 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 				("pending", Some("sources_changed_during_call"), true)
 			}
 		}
-		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
-			("blocked", Some("authority_or_source_changed"), true)
-		}
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::CredentialForbidden(_)
+			| Error::Conflict(_),
+		) => ("blocked", Some("authority_or_source_changed"), true),
 		// A model call whose retry ledger is spent cannot succeed on a later claim.
 		Err(
 			Error::Invalid(_)
@@ -835,14 +942,16 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 /// A conflict found after the job left its first transaction: rows it read
 /// there changed while it was away from the database (ADR 0224). The next
 /// attempt reads them again and replays any recorded model answer.
-const CHANGED_DURING_CALL: &str = "memory_sources_changed_during_call";
+pub(crate) const CHANGED_DURING_CALL: &str = "memory_sources_changed_during_call";
 
 /// The outcome of an error met once `job` had reopened the database after a
-/// provider call. Waiting for review or for the Duty's authority keeps its own.
+/// provider call. Waiting for review, for the pinned route or for the Duty's
+/// authority keeps its own.
 fn changed_during_call(job: Uuid, error: Error) -> Error {
 	match error {
 		Error::Conflict(message)
 			if message != super::candidates::QUEUE_FULL
+				&& message != "dreaming_route_unavailable"
 				&& message != DUTY_AUTHORITY_UNAVAILABLE =>
 		{
 			tracing::info!(%job, %message, "memory job sources changed while it was away from the database");
@@ -870,6 +979,7 @@ struct Claimed<'a> {
 	run: Option<Uuid>,
 	/// The Duty that pays for and authorizes a managed job.
 	duty: Option<&'a DutyPin>,
+	episode: Option<&'a episodes::Source>,
 }
 
 impl Claimed<'_> {
@@ -939,6 +1049,35 @@ impl Claimed<'_> {
 			.ok_or_else(|| Error::Conflict("engine claim was replaced".into()))
 	}
 
+	/// The default Personal route can be pinned even without an explicit Duty.
+	/// A completed call may have spent the remaining budget before publication.
+	async fn authorize_duty(
+		&self,
+		lease: &mut Lease<'_>,
+		duty: &DutyPin,
+		admit: bool,
+	) -> Result<memory_learning::AuthorizedDuty> {
+		let access = lease.access().ok_or(Error::Forbidden)?;
+		let node = access.thread_node(self.bank.thread).await?;
+		let authorized = if let Some(source) = self.episode {
+			memory_learning::dreaming::authorize(self.store, access, &node, duty, source.scope())
+				.await
+		} else if admit {
+			memory_learning::authorize_duty(self.store, access, &node, duty).await
+		} else {
+			memory_learning::duty_authority(self.store, access, &node, duty).await
+		};
+		match authorized {
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::CredentialForbidden(_)
+				| Error::Plan(_),
+			) => Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into())),
+			result => result,
+		}
+	}
+
 	/// The authority the read transaction inherited, inherited again.
 	async fn inherit(&self, lease: &mut Lease<'_>) -> Result<()> {
 		if let Some(run) = self.run {
@@ -956,16 +1095,7 @@ impl Claimed<'_> {
 			}
 		}
 		if let Some(duty) = self.duty {
-			let access = lease.access().ok_or(Error::Forbidden)?;
-			let node = access.thread_node(self.bank.thread).await?;
-			match memory_learning::duty_authority(self.store, access, &node, duty).await {
-				Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
-					return Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()));
-				}
-				result => {
-					result?;
-				}
-			}
+			self.authorize_duty(lease, duty, false).await?;
 		}
 		Ok(())
 	}
@@ -1064,6 +1194,39 @@ async fn observation_change(
 	}))
 }
 
+/// Topic hints that the subjects of this job may still read. The models remember
+/// what the hints rest on, for [`require_hints`] and for a later attempt.
+async fn topic_hints(
+	lease: &mut Lease<'_>,
+	models: &crate::semantic::services::memory_models::Models,
+	tenant: &str,
+	target: &aidash_domain::memory::documents::MemoryScope,
+) -> Result<Vec<aidash_domain::memory::dreaming::TopicHint>> {
+	let subjects = lease.access().ok_or(Error::Forbidden)?.subjects.clone();
+	let hints = phase2::scope_topic_hints(lease.tx(), tenant, target, &subjects).await?;
+	models.offer_hints(phase2::Audience::new(target, &subjects), hints.sources);
+	Ok(hints.topics)
+}
+
+/// Refuse to write anything from an answer that saw a topic hint whose source was
+/// withdrawn in the meantime. A withdrawal that comes later waits for the caller's
+/// transaction. The next attempt asks the model again, without that hint.
+async fn require_hints(
+	lease: &mut Lease<'_>,
+	models: &crate::semantic::services::memory_models::Models,
+) -> Result<()> {
+	let Some((audience, seen)) = models.hints_seen() else {
+		return Ok(());
+	};
+	let seen: Vec<_> = seen.into_iter().collect();
+	let authority = Authority::load(lease.tx(), &models.bank.tenant, &seen, true).await?;
+	if audience.may_read(&authority, &seen) {
+		Ok(())
+	} else {
+		Err(Error::Conflict(CHANGED_DURING_CALL.into()))
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute(
 	store: &Store,
@@ -1102,6 +1265,7 @@ async fn execute(
 		authority: &authority,
 		run: input.origin_run(),
 		duty,
+		episode: input.episode(),
 	};
 	let mut prepared = None;
 	if let Input::VersionedSource {
@@ -1112,18 +1276,7 @@ async fn execute(
 	{
 		let (tenant, drive_file) = claimed
 			.with_read(outside, async |lease| {
-				let access = lease.access().ok_or(Error::Forbidden)?;
-				let node = access.thread_node(bank.thread).await?;
-				if let Err(error) =
-					memory_learning::authorize_duty(store, access, &node, duty).await
-				{
-					return Err(match error {
-						Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_) => {
-							Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into())
-						}
-						error => error,
-					});
-				}
+				claimed.authorize_duty(lease, duty, true).await?;
 				super::learning::prepare_drive_file(lease, bank.thread, file).await
 			})
 			.await?;
@@ -1139,7 +1292,7 @@ async fn execute(
 			.await?,
 		);
 	}
-	let (policy, operation, models) = claimed
+	let Some((policy, operation, models)) = claimed
 		.with_read(outside, async |lease| {
 			let mut policy =
 				crate::semantic::native_memory::policy(lease, &bank.tenant, provider).await?;
@@ -1173,15 +1326,14 @@ async fn execute(
 				// Keyword neighbors remain available without a second paid route.
 				policy.embedding = None;
 			}
+			// Another job has already published this source at this scope.
+			if let Some(source) = input.checked_episode(lease, bank).await?
+				&& source.open(lease).await?.is_none()
+			{
+				return Ok(None);
+			}
 			let models = if let Some(duty) = duty {
-				let access = lease.access().ok_or(Error::Forbidden)?;
-				let node = access.thread_node(bank.thread).await?;
-				let duty = match memory_learning::authorize_duty(store, access, &node, duty).await {
-					Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
-						return Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()));
-					}
-					result => result?,
-				};
+				let duty = claimed.authorize_duty(lease, duty, true).await?;
 				crate::semantic::services::memory_models::Models::resolve_managed(
 					store,
 					lease,
@@ -1217,9 +1369,12 @@ async fn execute(
 				)
 				.await?
 			};
-			Ok((policy, operation, models))
+			Ok(Some((policy, operation, models)))
 		})
-		.await?;
+		.await?
+	else {
+		return Ok(());
+	};
 	let mut models = models.resolve_origins(outside).await?;
 	if matches!(
 		input,
@@ -1329,16 +1484,14 @@ async fn execute(
 							|| !matches!(
 								record.state,
 								aidash_domain::run_state::RunState::Completed(_)
-							) || record.error.is_some()
+							) || !super::units::clean_evidence(&record.causes)
 						{
 							return Err(Error::Conflict("Run is not eligible for learning".into()));
 						}
 						let proof = Evidence::Run {
 							id: *run,
 							revision: *revision,
-							digest: aidash_domain::semantic::indexing::content_digest(
-								&serde_json::to_string(&record)?,
-							),
+							digest: super::units::run_proof_digest(&record)?,
 						};
 						let (text, evidence) =
 							super::learning::input(lease, bank, &proof, &policy.bounds).await?;
@@ -1355,17 +1508,32 @@ async fn execute(
 				run,
 				revision,
 				ranges,
+				..
 			} => {
 				if !policy.learn_from_runs {
 					return Err(Error::Forbidden);
 				}
-				dropped = closing::learn(
-					outside, &claimed, &models, bank, duty, *run, *revision, ranges,
+				let hints = claimed
+					.with_read(outside, async |lease| {
+						let Some(source) = input.checked_episode(lease, bank).await? else {
+							return Ok(Vec::new());
+						};
+						topic_hints(lease, &models, &bank.tenant, &source.origin.scope).await
+					})
+					.await?;
+				let result = closing::learn(
+					outside, &claimed, &models, bank, duty, *run, *revision, ranges, &hints,
 				)
 				.await?;
+				dropped = usize::from(result.incomplete);
 				phases.reopened = true;
 				claimed
 					.with_write(outside, async |lease| {
+						if let Some(source) = input.checked_episode(lease, bank).await? {
+							source
+								.publish(lease, &models, result, (0, 1), &Default::default())
+								.await?;
+						}
 						super::closing_prefixes::discard(&mut **lease.tx(), *run).await
 					})
 					.await?;
@@ -1395,20 +1563,82 @@ async fn execute(
 					})
 					.await?;
 				let text = text.as_deref().filter(|text| !text.trim().is_empty());
+				let mut result = aidash_domain::memory::dreaming::Episode::default();
+				let rationale = if matches!(source, Evidence::HumanResponse { .. }) {
+					text.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+						.and_then(|v| serde_json::from_value(v["rationale"].clone()).ok())
+						.unwrap_or_default()
+				} else {
+					Default::default()
+				};
+				let hints = claimed
+					.with_read(outside, async |lease| {
+						let Some(episode) = input.checked_episode(lease, bank).await? else {
+							return Ok(Vec::new());
+						};
+						topic_hints(lease, &models, &bank.tenant, &episode.origin.scope).await
+					})
+					.await?;
 				match (text, partition) {
 					(Some(text), Some(partition)) => {
 						let parts = partition.parts(text)?;
 						let text = parts.get(*part).ok_or_else(|| {
 							Error::Conflict("versioned memory source part changed".into())
 						})?;
-						dropped = engine
-							.learn_versioned_source(outside, &mut phases, bank, source, text)
-							.await?
-							.dropped;
+						let learned = engine
+							.learn_versioned_source_with_hints(
+								outside,
+								&mut phases,
+								bank,
+								source,
+								text,
+								&hints,
+							)
+							.await?;
+						dropped = learned.dropped;
+						result.merge(learned.facts, dropped > 0);
+						result.merge_meta(learned.topic_slug, learned.title, learned.summary);
 					}
 					(None, None) if *part == 0 => {}
 					_ => return Err(Error::Conflict("versioned memory source changed".into())),
 				}
+				phases.reopened = true;
+				claimed
+					.with_write(outside, async |lease| {
+						let authorized = if let Some(episode) =
+							input.checked_episode(lease, bank).await?
+						{
+							units::current(
+								lease,
+								bank.thread,
+								std::slice::from_ref(source),
+								policy.bounds.max_graph_visits,
+							)
+							.await?;
+							episode
+								.publish(
+									lease,
+									&models,
+									result,
+									(
+										*part,
+										partition.as_ref().map_or(1, OffloadVersion::part_count),
+									),
+									&rationale,
+								)
+								.await?
+						} else {
+							std::collections::BTreeMap::from([(*part, result.facts)])
+						};
+						for (part, facts) in authorized {
+							super::memory_scope::store_source_facts(
+								lease, &models, source, part, &facts,
+							)
+							.await?;
+						}
+						Ok(())
+					})
+					.await?;
 			}
 			Input::Observation { source, .. } | Input::ManagedObservation { source, .. } => {
 				if !policy.maintain_observations {

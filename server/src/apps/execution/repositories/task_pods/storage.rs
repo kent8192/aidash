@@ -303,6 +303,40 @@ pub(super) struct Size {
 	pub warm: u64,
 }
 
+/// What restoring the copy `layer` selected writes to a new volume, as its
+/// Checkpoint Tree verified it (ADR 0255 §2c). `None` until that tree is ready.
+async fn verified_restore_bytes(tx: &mut Transaction, layer: &TaskLayer) -> Result<Option<i64>> {
+	if !restores_copy(layer) {
+		return Ok(None);
+	}
+	Ok(inherit::choose(tx, None, layer)
+		.await?
+		.filter(|row| {
+			row.materialization_state
+				== aidash_domain::scratch::lifecycle::MaterializationState::Ready.as_str()
+		})
+		.and_then(|row| row.restore_uncompressed_bytes))
+}
+
+/// Whether a new volume of `layer` starts from a saved copy.
+fn restores_copy(layer: &TaskLayer) -> bool {
+	!layer.has_volume && layer.restore.is_some()
+}
+
+/// The volume a placement asks for, or what it has to know first.
+pub(super) enum Sizing {
+	Volume(Size),
+	/// The archive is larger than the ceiling allows. It counts tar headers and
+	/// padding, so only the tree of this checkpoint tells whether what it
+	/// restores fits.
+	Checkpoint(Uuid),
+}
+
+/// The size of a new volume for `task`. Until a Stowed Layer's Checkpoint Tree
+/// is ready, the size of its archive stands in for what it restores. That may
+/// ask for a larger volume, but it refuses the placement only once the tree
+/// can no longer answer. The caller commits the request for the tree with its
+/// wait.
 pub(super) async fn size(
 	locked: &mut Locked<'_>,
 	tenant: &str,
@@ -310,7 +344,7 @@ pub(super) async fn size(
 	task: Uuid,
 	configured: u64,
 	layer: Option<&TaskLayer>,
-) -> Result<Size> {
+) -> Result<Sizing> {
 	let ceiling = layer
 		.and_then(|l| l.storage_ceiling_bytes)
 		.map_or(configured, |n| n as u64);
@@ -321,13 +355,13 @@ pub(super) async fn size(
 		warm: ceiling,
 	};
 	let Some(profile) = locked.storage_profile() else {
-		return Ok(fixed);
+		return Ok(Sizing::Volume(fixed));
 	};
 	let capacity_policy = locked.capacity_policy().cloned();
 	let tx = locked.tx();
 	let settings = effective_with_policy(capacity_policy.as_ref(), &mut **tx, tenant).await?;
 	let Some(policy) = profile.policy(&settings, ceiling) else {
-		return Ok(fixed);
+		return Ok(Sizing::Volume(fixed));
 	};
 	let key = if let Some(row) = layer {
 		row.history_key.clone()
@@ -335,22 +369,41 @@ pub(super) async fn size(
 		history_key(tx, task).await?
 	};
 	let bytes = if let Some(row) = layer {
-		let Some(saved) = row.restore_bytes else {
+		let verified = verified_restore_bytes(tx, row).await?;
+		let Some(saved) = verified.or(row.restore_bytes) else {
 			// A pre-migration archive without a measured footprint needs its
 			// last known allocation. Do not guess from the compressed size.
-			return Ok(Size {
+			return Ok(Sizing::Volume(Size {
 				bytes: row.storage_bytes as u64,
 				warm: policy.floor,
 				history_key: key,
 				ceiling,
-			});
+			}));
 		};
-		policy.restore(saved as u64,State::read(row)?.peak).ok_or_else(|| Error::TaskPodCapacityPending(
-            aidash_application::CapacityPending{
-                reason:format!("Task Layer restore needs at least {saved} bytes plus filesystem overhead, ceiling {ceiling} bytes. The saved copy has been retained."),
-                waited_seconds:0,
-            }
-        ))?
+		// A patch no Pod installed yet is written over the restored copy.
+		let saved = if restores_copy(row) {
+			saved.saturating_add(fold::uninstalled_patch_bytes(row)?)
+		} else {
+			saved
+		};
+		match policy.restore(saved as u64, State::read(row)?.peak) {
+			Some(bytes) => bytes,
+			None => {
+				if verified.is_none()
+					&& let Some(checkpoint) = inherit::request_restored(tx, row).await?
+				{
+					return Ok(Sizing::Checkpoint(checkpoint));
+				}
+				return Err(Error::TaskPodCapacityPending(
+					aidash_application::CapacityPending {
+						reason: format!(
+							"Task Layer restore needs at least {saved} bytes plus filesystem overhead, ceiling {ceiling} bytes. The saved copy has been retained."
+						),
+						waited_seconds: 0,
+					},
+				));
+			}
+		}
 	} else if let Some(key) = &key
 		&& let Some((_, h)) = history(&mut **tx, space, key).await?
 	{
@@ -358,12 +411,12 @@ pub(super) async fn size(
 	} else {
 		policy.start
 	};
-	Ok(Size {
+	Ok(Sizing::Volume(Size {
 		bytes,
 		ceiling,
 		history_key: key,
 		warm: policy.floor,
-	})
+	}))
 }
 
 pub(super) fn restoring(layer: &mut TaskLayer) -> Result<()> {

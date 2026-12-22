@@ -211,7 +211,7 @@ async fn drive_destination_readable(
 		let node = NodeName::parse(&node)?;
 		let resource = match access.node_resource(&node).await {
 			Ok(resource) => resource,
-			Err(Error::NotFound(_) | Error::Forbidden) => return Err(Error::Forbidden),
+			Err(Error::NotFound(_)) => return Err(Error::Forbidden),
 			Err(error) => return Err(error),
 		};
 		let administrator = access.decide(&resource, NODE_ADMINISTER).await?;
@@ -781,6 +781,7 @@ async fn shell_observation(
 	let mut scope = super::files::Scope {
 		draw: None,
 		drawn: None,
+		outside: None,
 		store: Some(store),
 		access,
 		run: Some(run),

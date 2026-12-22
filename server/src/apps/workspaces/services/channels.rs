@@ -54,7 +54,7 @@ impl Channels {
 		let store = &runtime.store;
 		let run_inner = async |access: &mut Access, authority_held: bool| -> Result<T> {
 			let resource = access.thread(thread).await.map_err(|error| {
-				if action == "thread.read" && matches!(error, Error::Forbidden) {
+				if action == "thread.read" && error.is_forbidden() {
 					Error::NotFound("channel unavailable".into())
 				} else {
 					error
@@ -63,13 +63,11 @@ impl Channels {
 			if (require_thread_read || action == "thread.read")
 				&& let Err(error) = access.require(&resource, "thread.read").await
 			{
-				return Err(
-					if action == "thread.read" && matches!(error, Error::Forbidden) {
-						Error::NotFound("channel unavailable".into())
-					} else {
-						error
-					},
-				);
+				return Err(if action == "thread.read" && error.is_forbidden() {
+					Error::NotFound("channel unavailable".into())
+				} else {
+					error
+				});
 			}
 			if action != "thread.read" {
 				access.require(&resource, action).await?;

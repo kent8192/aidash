@@ -100,7 +100,7 @@ impl HarnessManagement {
 			async |access| {
 				// A list: a silent Node leaves its Runs unconfirmed instead of failing it (#770).
 				access.lists = true;
-				aidash_application::authorization::bounded_reads::thread_runs(
+				let mut page = aidash_application::authorization::bounded_reads::thread_runs(
 					&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
 						federation: &self.runtime,
 						access,
@@ -112,8 +112,13 @@ impl HarnessManagement {
 					q.live,
 					cursor,
 				)
-				.await
-				.map_err(Into::into)
+				.await?;
+				crate::apps::execution::repositories::interventions::listed(
+					&mut **access.tx,
+					&mut page.items,
+				)
+				.await?;
+				Ok(page)
 			},
 		)
 		.await
@@ -140,7 +145,7 @@ impl HarnessManagement {
 			&identity,
 			async |access| {
 				access.lists = true;
-				aidash_application::authorization::bounded_reads::runs(
+				let mut page = aidash_application::authorization::bounded_reads::runs(
 					&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
 						federation: &self.runtime,
 						access,
@@ -151,8 +156,13 @@ impl HarnessManagement {
 					id,
 					cursor,
 				)
-				.await
-				.map_err(Into::into)
+				.await?;
+				crate::apps::execution::repositories::interventions::listed(
+					&mut **access.tx,
+					&mut page.items,
+				)
+				.await?;
+				Ok(page)
 			},
 		)
 		.await
@@ -717,7 +727,6 @@ impl HarnessManagement {
 								.await?;
 							let model: crate::registry::ModelConfig =
 								crate::registry::ModelConfig::from_stored(model.config)?;
-							let headroom = f_ref.run_request_headroom(run_ref).await?;
 							let batch = aidash_application::execution::media::load(
 								&mut crate::apps::workspaces::repositories::media::ScopedMedia {
 									access,
@@ -729,7 +738,7 @@ impl HarnessManagement {
 									)),
 								},
 								run_ref.thread_id,
-								&[(record.seq, message, headroom)],
+								&[(record.seq, message)],
 								&model,
 							)
 							.await
@@ -758,7 +767,6 @@ impl HarnessManagement {
 								parts,
 							);
 							request.validate()?;
-							request.ensure_fits(headroom)?;
 							Ok(())
 						})
 					},

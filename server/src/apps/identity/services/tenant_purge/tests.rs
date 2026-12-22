@@ -6,7 +6,8 @@ use crate::{
 	store::Store,
 };
 use aidash_application::ports::blob_store::{
-	BlobReader, BlobStore, PutResult, memory::MemoryBlobStore,
+	BlobReader, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration,
+	memory::MemoryBlobStore,
 };
 use aidash_domain::{capabilities::Digest, nodes::DeploymentId};
 use std::{
@@ -51,6 +52,15 @@ impl Probe {
 				.await
 				.unwrap();
 		assert_eq!(rows, 0, "a reference could still name the blob");
+		let markers: i64 = sqlx::query_scalar(
+			"SELECT count(*) FROM core_blob_deletions WHERE tenant = $1 AND digest = $2",
+		)
+		.bind(tenant)
+		.bind(digest.to_string())
+		.fetch_one(&mut *probe)
+		.await
+		.unwrap();
+		assert_eq!(markers, 1, "no committed marker names what is deleted");
 		probe.rollback().await.unwrap();
 	}
 }
@@ -80,7 +90,59 @@ impl BlobStore for Probe {
 		self.inner.exists(tenant, digest).await
 	}
 
-	async fn delete(&self, tenant: &str, digest: Digest) -> aidash_application::Result<()> {
+	async fn delete(&self, _: &str, _: Digest) -> aidash_application::Result<()> {
+		panic!("a purge deletes one generation behind its marker")
+	}
+
+	async fn delete_tenant(&self, tenant: &str) -> aidash_application::Result<()> {
+		assert_eq!(provider_io::open(), 0, "a transaction spans the deletion");
+		self.inner.delete_tenant(tenant).await
+	}
+
+	async fn put_if_absent_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		size: u64,
+		generation: StorageGeneration,
+		input: BlobReader,
+	) -> aidash_application::Result<PutResult> {
+		self.inner
+			.put_if_absent_at(io, tenant, digest, size, generation, input)
+			.await
+	}
+
+	async fn get_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: StorageGeneration,
+		range: Option<Range<u64>>,
+	) -> aidash_application::Result<Option<BlobReader>> {
+		self.inner
+			.get_at(io, tenant, digest, generation, range)
+			.await
+	}
+
+	async fn exists_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: StorageGeneration,
+	) -> aidash_application::Result<bool> {
+		self.inner.exists_at(io, tenant, digest, generation).await
+	}
+
+	async fn delete_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: StorageGeneration,
+	) -> aidash_application::Result<()> {
 		self.nothing_is_held(tenant, digest).await;
 		if self
 			.failures
@@ -93,12 +155,33 @@ impl BlobStore for Probe {
 				"the Blob Store is away".into(),
 			));
 		}
-		self.inner.delete(tenant, digest).await
+		self.inner.delete_at(io, tenant, digest, generation).await
 	}
 
-	async fn delete_tenant(&self, tenant: &str) -> aidash_application::Result<()> {
-		assert_eq!(provider_io::open(), 0, "a transaction spans the deletion");
-		self.inner.delete_tenant(tenant).await
+	async fn stage_stream_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		input: BlobReader,
+	) -> aidash_application::Result<StagedBlob> {
+		self.inner.stage_stream_at(io, tenant, input).await
+	}
+
+	async fn publish_staged_at(
+		&self,
+		io: OutsideIo<'_>,
+		staged: StagedBlob,
+		generation: StorageGeneration,
+	) -> aidash_application::Result<PutResult> {
+		self.inner.publish_staged_at(io, staged, generation).await
+	}
+
+	async fn abort_staged_at(
+		&self,
+		io: OutsideIo<'_>,
+		staged: StagedBlob,
+	) -> aidash_application::Result<()> {
+		self.inner.abort_staged_at(io, staged).await
 	}
 }
 
@@ -147,14 +230,22 @@ async fn purging(database: DatabaseFixture, failures: usize) -> Fixture {
 			)
 			.await
 			.unwrap();
-		sqlx::query("INSERT INTO core_blobs (tenant, digest, size) VALUES ('acme', $1, $2)")
-			.bind(digest.to_string())
-			.bind(bytes.len() as i64)
-			.execute(&pool)
-			.await
-			.unwrap();
+		sqlx::query(
+			"INSERT INTO core_blobs (tenant, digest, size, storage_generation) \
+			 VALUES ('acme', $1, $2, $3)",
+		)
+		.bind(digest.to_string())
+		.bind(bytes.len() as i64)
+		.bind(StorageGeneration::UNFENCED.get())
+		.execute(&pool)
+		.await
+		.unwrap();
 		digests.push(digest);
 	}
+	sqlx::query("INSERT INTO core_quotas (tenant, used_bytes) VALUES ('acme', 11)")
+		.execute(&pool)
+		.await
+		.unwrap();
 	sqlx::query(
 		"INSERT INTO tenant_deletions \
 		 (id, tenant, deleted_at, deleted_by_kind, purge_after, purge_step, purge_failures) \

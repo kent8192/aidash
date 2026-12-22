@@ -19,8 +19,8 @@ use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait as _, Func, IntoIden, JoinType, LockBehavior, LockType,
-	Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait as _, Func, IntoIden, JoinType, LockBehavior, LockType, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -305,9 +305,8 @@ pub(crate) async fn close_pending(
 	Ok(closed)
 }
 
-/// Close pending attempts of Runs without a live worker lease. Every attempt
-/// write is fenced by a live lease, which is never renewed once expired, so no
-/// worker can still finish them. The next start closes them too, but a paused
+/// Close pending attempts only after fencing both the Run and any lease
+/// renewal. The next start closes them too, but a paused
 /// Run is not scheduled, so its worker's lapse would otherwise leave them open.
 pub(crate) async fn close_orphans(
 	tx: &mut dyn TransactionExecutor,
@@ -319,17 +318,9 @@ pub(crate) async fn close_orphans(
 		Query::select()
 			.column((Alias::new("task_executions"), Alias::new("id")))
 			.from(Alias::new("task_executions"))
-			.cond_where(
-				Condition::any()
-					.add(
-						Expr::col((Alias::new("task_executions"), Alias::new("lease_until")))
-							.is_null(),
-					)
-					.add(
-						Expr::col((Alias::new("task_executions"), Alias::new("lease_until")))
-							.lte(Expr::current_timestamp()),
-					),
-			)
+			.and_where(crate::apps::execution::models::RunLease::open(
+				"task_executions",
+			))
 			.and_where(Expr::exists(
 				Query::select()
 					.expr(Expr::value(1_i64))
@@ -348,7 +339,9 @@ pub(crate) async fn close_orphans(
 	.await?;
 	let mut closed = Vec::new();
 	for run in runs {
-		closed.extend(close_pending(tx, node, run.id, None).await?);
+		if crate::apps::execution::models::RunLease::lock_quiescent(tx, run.id).await? {
+			closed.extend(close_pending(tx, node, run.id, None).await?);
+		}
 	}
 	Ok(closed)
 }

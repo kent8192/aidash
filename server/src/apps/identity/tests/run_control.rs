@@ -289,13 +289,15 @@ impl World {
 	/// records the epoch it paused under, as `pause_for_execution` does.
 	async fn paused_for(&self, error: &str) {
 		sqlx::query(
-			"UPDATE task_executions SET error = $1, pending = CASE WHEN $1 = 'account_suspended' \
+			"UPDATE task_executions SET causes = jsonb_set(causes, '{current_wait}', $3, true), \
+			 pending = CASE WHEN $1 = 'account_suspended' \
 			 THEN jsonb_set(pending, '{recovery}', \
 			 COALESCE(pending->'recovery', '{}'::jsonb) || '{\"account_suspension_epoch\": 1}') \
 			 ELSE pending END WHERE id = $2 AND control = 'PAUSED'",
 		)
 		.bind(error)
 		.bind(self.run)
+		.bind(serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(error)).unwrap())
 		.execute(self.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
@@ -353,7 +355,7 @@ async fn a_withdrawal_leaves_a_run_that_only_listed_the_version_readable_and_res
 	let (status, paused) = w.control(&alice, "pause").await;
 	assert_eq!(status, 200, "{paused}");
 	assert_eq!(paused["control"], "PAUSED");
-	for hidden in ["context", "pending", "error", "agent_id"] {
+	for hidden in ["context", "pending", "causes", "agent_id"] {
 		assert!(paused.get(hidden).is_none(), "{hidden} leaked: {paused}");
 	}
 	let (status, resumed) = w.control(&alice, "resume").await;

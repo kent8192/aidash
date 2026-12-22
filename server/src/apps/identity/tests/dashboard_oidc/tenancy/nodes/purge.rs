@@ -12,20 +12,23 @@ fn blob_path(root: &std::path::Path, tenant: &str, file: Uuid) -> std::path::Pat
 		.join(aidash_server::capabilities::objects::digest(
 			tenant.as_bytes(),
 		))
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
 		.join(digest)
+		.join("g1")
 }
 async fn seed_blob(d: &Deployment, tenant: &str, file: Uuid) {
 	let bytes = fixture_bytes(file);
 	let digest = aidash_server::capabilities::objects::digest(&bytes);
-	sqlx::query("INSERT INTO core_blobs (tenant,digest,size) VALUES ($1,$2,4)")
-		.bind(tenant)
-		.bind(digest)
-		.execute(d.federation.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	sqlx::query(
+		"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ($1,$2,4,1)",
+	)
+	.bind(tenant)
+	.bind(digest)
+	.execute(d.federation.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	let path = blob_path(&d.federation.store.capabilities.0.storage, tenant, file);
 	tokio::fs::create_dir_all(path.parent().unwrap())
 		.await
@@ -555,8 +558,8 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 		.unwrap()
 		.pop()
 		.unwrap();
-	let error = aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
+	let error =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			node_purge::run_step(
 				outside,
 				&d.federation.store,
@@ -564,10 +567,9 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 				aidash_domain::nodes::deletion::PurgeStep::FIRST,
 			)
 			.await
-		}),
-	)
-	.await
-	.unwrap_err();
+		}))
+		.await
+		.unwrap_err();
 	assert!(
 		matches!(error,aidash_server::Error::Conflict(ref reason) if reason.contains("durable cancellation settlement"))
 	);
@@ -584,11 +586,9 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	tokio::fs::remove_file(&path).await.unwrap();
 	tokio::fs::create_dir(&path).await.unwrap();
 	assert!(
-		aidash_server::database::provider_io::run_owner(
-			aidash_server::database::provider_io::run_root(async |outside| {
-				node_purge::purge_node(outside, &d.federation.store, claimed).await
-			}),
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed).await
+		}),)
 		.await
 		.is_err()
 	);
@@ -608,11 +608,9 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 		.unwrap();
 
 	for claimed in node_purge::claim(&d.federation.store).await.unwrap() {
-		aidash_server::database::provider_io::run_owner(
-			aidash_server::database::provider_io::run_root(async |outside| {
-				node_purge::purge_node(outside, &d.federation.store, claimed).await
-			}),
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed).await
+		}))
 		.await
 		.unwrap();
 	}
@@ -1110,31 +1108,27 @@ async fn node_purge_fences_expired_claimants_and_yields_to_interstep_tenant_dele
 		.unwrap();
 	assert_ne!(old.purge_lease, fresh.purge_lease);
 	assert!(
-		aidash_server::database::provider_io::run_owner(
-			aidash_server::database::provider_io::run_root(async |outside| {
-				node_purge::run_step(
-					outside,
-					&d.federation.store,
-					&old,
-					PurgeStep::CapabilityObjects,
-				)
-				.await
-			}),
-		)
-		.await
-		.is_err()
-	);
-	aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			node_purge::run_step(
 				outside,
 				&d.federation.store,
-				&fresh,
+				&old,
 				PurgeStep::CapabilityObjects,
 			)
 			.await
-		}),
-	)
+		}),)
+		.await
+		.is_err()
+	);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::run_step(
+			outside,
+			&d.federation.store,
+			&fresh,
+			PurgeStep::CapabilityObjects,
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (status, response) = d
@@ -1146,11 +1140,9 @@ async fn node_purge_fences_expired_claimants_and_yields_to_interstep_tenant_dele
 		.await;
 	assert_eq!(status, 200, "{response}");
 	assert!(
-		aidash_server::database::provider_io::run_owner(
-			aidash_server::database::provider_io::run_root(async |outside| {
-				node_purge::run_step(outside, &d.federation.store, &fresh, PurgeStep::Rows).await
-			}),
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::run_step(outside, &d.federation.store, &fresh, PurgeStep::Rows).await
+		}),)
 		.await
 		.is_err()
 	);
@@ -1315,11 +1307,9 @@ async fn node_purge_starts_only_from_a_committed_request_or_due_deadline(
 	assert_eq!(claimed.len(), 1);
 	assert_eq!(claimed[0].purge_after, before);
 	assert_eq!(claimed[0].purge_step.as_deref(), Some("capability_objects"));
-	aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
-			node_purge::purge_node(outside, &d.federation.store, claimed[0].clone()).await
-		}),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, claimed[0].clone()).await
+	}))
 	.await
 	.unwrap();
 	assert_eq!(
@@ -1572,13 +1562,12 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 		.unwrap()
 		.pop()
 		.unwrap();
-	let error = aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
+	let error =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			node_purge::purge_node(outside, &d.federation.store, claimed).await
-		}),
-	)
-	.await
-	.unwrap_err();
+		}))
+		.await
+		.unwrap_err();
 	if blocker == "gate" {
 		assert!(
 			matches!(error, aidash_server::Error::TransactionPending),
@@ -1662,11 +1651,9 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 		let mut claimed = node_purge::claim(&d.federation.store).await.unwrap();
 		assert_eq!(claimed.len(), 1);
 		assert_eq!(claimed[0].id, deletion);
-		aidash_server::database::provider_io::run_owner(
-			aidash_server::database::provider_io::run_root(async |outside| {
-				node_purge::purge_node(outside, &d.federation.store, claimed.pop().unwrap()).await
-			}),
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed.pop().unwrap()).await
+		}))
 		.await
 		.unwrap();
 		assert!(!blob_path(storage.path(), &tenant, file).exists());
@@ -1746,11 +1733,9 @@ async fn node_purge_drains_mutual_reads_and_invalidates_body_caches_while_preser
 	let mut claimed = node_purge::claim(&d.federation.store).await.unwrap();
 	assert_eq!(claimed.len(), 2);
 	let first = claimed.remove(claimed.iter().position(|r| r.node == target).unwrap());
-	aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
-			node_purge::purge_node(outside, &d.federation.store, first).await
-		}),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, first).await
+	}))
 	.await
 	.unwrap();
 	assert!(!blob_path(storage.path(), &tenant, work[0].1).exists());
@@ -1782,11 +1767,9 @@ async fn node_purge_drains_mutual_reads_and_invalidates_body_caches_while_preser
 		1
 	);
 	assert_eq!(d.count(&format!("SELECT count(*) FROM semantic_remote_operations WHERE id='{sibling_journal}' AND state='INVALIDATED' AND receipt IS NULL")).await, 1);
-	aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
-			node_purge::purge_node(outside, &d.federation.store, claimed.pop().unwrap()).await
-		}),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, claimed.pop().unwrap()).await
+	}))
 	.await
 	.unwrap();
 	assert!(!blob_path(storage.path(), &tenant, work[1].1).exists());
@@ -1945,11 +1928,9 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 			.unwrap()
 			.pop()
 			.unwrap();
-		aidash_server::database::provider_io::run_owner(
-			aidash_server::database::provider_io::run_root(async |outside| {
-				node_purge::purge_node(outside, &d.federation.store, claimed).await
-			}),
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed).await
+		}))
 		.await
 		.unwrap();
 		assert!(!blob_path(storage.path(), &tenant, file).exists());
@@ -2068,11 +2049,9 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 		.unwrap()
 		.pop()
 		.unwrap();
-	aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
-			node_purge::purge_node(outside, &d.federation.store, claimed).await
-		}),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, claimed).await
+	}))
 	.await
 	.unwrap();
 	sqlx::query(
@@ -2121,10 +2100,16 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 	d.finish().await;
 }
 
+/// The purge commits a deleting marker before it deletes an object. When the
+/// store does not confirm the delete, the marker stays: no writer can adopt the
+/// generation that the delete may still reach.
 #[rstest::rstest]
+#[case::deleted(false)]
+#[case::delete_not_confirmed(true)]
 #[tokio::test]
 async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] unconfirmed: bool,
 ) {
 	async fn seed_receipt(
 		d: &Deployment,
@@ -2149,15 +2134,16 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 				.join(aidash_server::capabilities::objects::digest(
 					tenant.as_bytes(),
 				))
-				.join("sha256")
+				.join("sha256-g")
 				.join(&digest[..2])
 				.join(&digest[2..4])
-				.join(&digest);
+				.join(&digest)
+				.join("g1");
 			tokio::fs::create_dir_all(path.parent().unwrap())
 				.await
 				.unwrap();
 			tokio::fs::write(path, bytes).await.unwrap();
-			sqlx::query("INSERT INTO core_blobs (tenant,digest,size) VALUES ($1,$2,$3) ON CONFLICT (tenant,digest) DO NOTHING")
+			sqlx::query("INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ($1,$2,$3,1) ON CONFLICT (tenant,digest) DO NOTHING")
                 .bind(tenant).bind(&digest).bind(bytes.len() as i64).execute(pool).await.unwrap();
 			sqlx::query("INSERT INTO core_objects (id,tenant,area_id,kind,digest,size) VALUES ($1,$2,$3,'working',$4,$5)")
                 .bind(id).bind(tenant).bind(area).bind(&digest).bind(bytes.len() as i64).execute(pool).await.unwrap();
@@ -2231,13 +2217,7 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 		.unwrap()
 		.pop()
 		.unwrap();
-	aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
-			node_purge::purge_node(outside, &d.federation.store, claimed).await
-		}),
-	)
-	.await
-	.unwrap();
+
 	let exclusive_digest = aidash_server::capabilities::objects::digest(exclusive);
 	let shared_digest = aidash_server::capabilities::objects::digest(shared);
 	let path = |digest: &str| {
@@ -2247,11 +2227,49 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 			.join(aidash_server::capabilities::objects::digest(
 				tenant.as_bytes(),
 			))
-			.join("sha256")
+			.join("sha256-g")
 			.join(&digest[..2])
 			.join(&digest[2..4])
 			.join(digest)
+			.join("g1")
 	};
+	if unconfirmed {
+		// A directory in the object's place cannot be deleted as a file.
+		let object = path(&exclusive_digest);
+		tokio::fs::remove_file(&object).await.unwrap();
+		tokio::fs::create_dir(&object).await.unwrap();
+		assert!(
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					node_purge::purge_node(outside, &d.federation.store, claimed).await
+				}
+			),)
+			.await
+			.is_err()
+		);
+		let marked: Vec<(String, i64)> = sqlx::query_as(
+			"SELECT digest, storage_generation FROM core_blob_deletions WHERE tenant=$1",
+		)
+		.bind(&tenant)
+		.fetch_all(pool)
+		.await
+		.unwrap();
+		assert_eq!(marked, vec![(exclusive_digest, 1)]);
+		let catalogued: Vec<String> =
+			sqlx::query_scalar("SELECT digest FROM core_blobs WHERE tenant=$1")
+				.bind(&tenant)
+				.fetch_all(pool)
+				.await
+				.unwrap();
+		assert_eq!(catalogued, vec![shared_digest]);
+		d.finish().await;
+		return;
+	}
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, claimed).await
+	}))
+	.await
+	.unwrap();
 	assert!(!path(&exclusive_digest).exists());
 	assert_eq!(tokio::fs::read(path(&shared_digest)).await.unwrap(), shared);
 	let refs: i64 = sqlx::query_scalar(

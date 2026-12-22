@@ -127,6 +127,8 @@ pub(crate) struct Attachment {
 	pub media_type: String,
 	pub size: u64,
 	pub digest: String,
+	/// The Space Base that has the same file, when the Task did not change it.
+	pub unchanged_in: Option<crate::apps::workspaces::repositories::lineage::outputs::SpaceBaseAt>,
 	pub object: super::capability_objects::SealedObject,
 }
 
@@ -135,6 +137,7 @@ pub(crate) async fn stage_attachments(
 	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	pod: &aidash_application::ports::capabilities::pod_operations::PodContext,
+	task: Uuid,
 	message: Uuid,
 	paths: &[String],
 ) -> Result<(Vec<Attachment>, native::Transaction)> {
@@ -179,8 +182,22 @@ pub(crate) async fn stage_attachments(
 			media_type: media_type.to_owned(),
 			size: file.size,
 			digest: file.sha256.clone(),
+			unchanged_in: None,
 			object: upload.seal(Some(&file.sha256)).await?,
 		});
+	}
+	let unchanged = super::task_pods::unchanged(
+		store,
+		tenant,
+		task,
+		staged
+			.iter()
+			.map(|file| (file.path.as_str(), file.digest.as_str()))
+			.collect(),
+	)
+	.await?;
+	for file in &mut staged {
+		file.unchanged_in = unchanged.base_of(&file.path);
 	}
 	Ok((staged, tx))
 }

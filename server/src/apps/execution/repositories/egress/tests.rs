@@ -645,7 +645,9 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	use crate::apps::execution::repositories::egress::{
 		admit_external_agent_gateway, external_agent_gateway_active, mint_gateway_token,
 	};
-	use aidash_domain::external_agent::{CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, TOOL};
+	use aidash_domain::external_agent::{
+		CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, SecretOwnerScope, TOOL,
+	};
 
 	let database = database.await;
 	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
@@ -678,8 +680,9 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	);
 	let calls = Arc::new(RecordedCalls::default());
 	let secrets = tenant_secrets(&f, encrypted, Some(calls.clone()));
-	// Shared fallback secret + personal secret for alice; personal must win.
-	secrets
+	// A shared and a personal secret for alice. The owner recorded when the job
+	// was sent decides which of them every later call carries.
+	let shared = secrets
 		.put(
 			"acme",
 			CLAUDE_API_KEY_SECRET,
@@ -743,9 +746,15 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 		.await
 		.unwrap();
 	let exp = Utc::now().timestamp() + 300;
-	let token = mint_gateway_token(&mut tx, op_id, run_id, "acme", "alice", exp)
-		.await
-		.unwrap();
+	let mut tokens = Vec::new();
+	for owner in [SecretOwnerScope::Personal, SecretOwnerScope::Tenant] {
+		tokens.push(
+			mint_gateway_token(&mut tx, op_id, run_id, "acme", "alice", owner, exp)
+				.await
+				.unwrap(),
+		);
+	}
+	let [token, tenant_token] = <[String; 2]>::try_from(tokens).unwrap();
 	tx.commit().await.unwrap();
 
 	// 1. Valid running operation admits and mints a fresh broker route for personal secret.
@@ -771,6 +780,12 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 			}
 		);
 	}
+
+	// A job sent with the shared key keeps it although alice now has her own.
+	admit_external_agent_gateway(&f.store, op_id, &tenant_token, "POST", "v1/messages")
+		.await
+		.unwrap();
+	assert_eq!(calls.0.lock().unwrap()[1].secret, shared.id);
 
 	// 2. Wrong operation_id or invalid token is rejected.
 	assert!(matches!(

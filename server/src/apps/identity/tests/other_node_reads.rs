@@ -379,9 +379,9 @@ impl World {
 				worker.worker_once().await.unwrap();
 				let run = self.coordinator().await;
 				assert!(
-					run.error.is_none(),
+					run.causes.current_wait.is_none(),
 					"the coordinator stopped: {:?} {}",
-					run.error,
+					run.causes,
 					serde_json::to_string(&run.recovery).unwrap()
 				);
 				if self.script.stage.load(std::sync::atomic::Ordering::SeqCst) >= requests {
@@ -516,14 +516,14 @@ fn carol_reads_nothing() -> Value {
 /// endpoints (#961), so the fixture's Keyless model endpoint is refused. The
 /// refusal is legitimate; delegation itself worked (#751, item 17).
 fn stops_at_data_protection(receiver: &Run) {
-	assert_eq!(receiver.phase().as_str(), "FAILED", "{:?}", receiver.error);
+	assert_eq!(receiver.phase().as_str(), "FAILED", "{:?}", receiver.causes);
 	assert!(
 		receiver
-			.error
-			.as_deref()
+			.causes
+			.end_detail()
 			.is_some_and(|error| error.contains("forbids Keyless endpoints")),
 		"{:?}",
-		receiver.error
+		receiver.causes
 	);
 }
 
@@ -975,7 +975,7 @@ async fn establish_delegated_read(world: &World, created: usize) -> Task {
 		receiver.phase().as_str(),
 		"COMPLETED",
 		"{:?}",
-		receiver.error
+		receiver.causes
 	);
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -1936,7 +1936,9 @@ async fn a_denied_registry_read_stops_a_running_run_that_found_the_agent(
 				"the coordinator went on: {:?}",
 				run.phase()
 			);
-			if run.error.is_some() || matches!(run.phase().as_str(), "FAILED" | "CANCELLED") {
+			if run.causes.current_wait.is_some()
+				|| matches!(run.phase().as_str(), "FAILED" | "CANCELLED")
+			{
 				return run;
 			}
 			tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1944,6 +1946,11 @@ async fn a_denied_registry_read_stops_a_running_run_that_found_the_agent(
 	})
 	.await
 	.expect("the coordinator stops");
-	assert_ne!(stopped.phase().as_str(), "COMPLETED", "{:?}", stopped.error);
+	assert_ne!(
+		stopped.phase().as_str(),
+		"COMPLETED",
+		"{:?}",
+		stopped.causes
+	);
 	world.close().await;
 }

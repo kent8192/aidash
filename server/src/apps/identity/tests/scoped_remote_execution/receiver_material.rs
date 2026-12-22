@@ -195,8 +195,8 @@ pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 		if let Some(found) = result(&run, round) {
 			return found;
 		}
-		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
-		assert!(!run.phase().is_terminal(), "{:?}", run.error);
+		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
+		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
 		p.step().await;
 	}
 	panic!("tool result not recorded: {:?}", p.run().await);
@@ -600,7 +600,7 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 		p.step().await;
 	}
 	let run = p.run().await;
-	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.error);
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	let snapshot =
 		p.a.store

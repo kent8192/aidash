@@ -403,11 +403,13 @@ impl BudgetRig {
 	}
 
 	async fn run_state(&self, run: Uuid) -> (String, Option<String>) {
-		sqlx::query_as("SELECT control, error FROM task_executions WHERE id = $1")
-			.bind(run)
-			.fetch_one(self.pool())
-			.await
-			.unwrap()
+		sqlx::query_as(
+			"SELECT control, causes->'current_wait'->>'detail' FROM task_executions WHERE id = $1",
+		)
+		.bind(run)
+		.fetch_one(self.pool())
+		.await
+		.unwrap()
 	}
 }
 
@@ -466,7 +468,7 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	let rig = BudgetRig::new(&database, "stop").await;
 	rig.durable.admit_connection(&rig.scope).await.unwrap();
 	sqlx::query(
-		"UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL, lease_until = NULL WHERE id = $1",
+		"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL WHERE id = $1",
 	)
 	.bind(rig.run)
 	.execute(rig.pool())
@@ -481,7 +483,11 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	let result = rig.durable.check_active(&rig.scope, &rig.credential).await;
 	assert!(budget_refused(&result), "{result:?}");
 
-	sqlx::query("UPDATE task_executions SET control = 'PAUSED', error = 'Budget is at its Hard Limit; raise it, then resume the Run' WHERE id = $1")
+	sqlx::query(
+		"UPDATE task_executions SET control = 'PAUSED', causes = jsonb_set(causes, '{current_wait}', \
+		 jsonb_build_object('kind', 'budget', 'detail', 'Budget is at its Hard Limit; raise it, then resume the Run'), true) \
+		 WHERE id = $1",
+	)
 		.bind(rig.sibling)
 		.execute(rig.pool())
 		.await

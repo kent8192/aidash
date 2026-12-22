@@ -16,7 +16,7 @@
 
 use super::super::{Access, Error, Federation, Result, Saved, journal, recipient_subjects, teams};
 use super::{
-	ItemParticipant, ItemParticipantStatus, OpenRequest, OpenRequestKind, notify_run_caused,
+	ItemParticipant, ItemParticipantStatus, OpenRequest, OpenRequestKind, files, notify_run_caused,
 };
 use crate::apps::execution::models::RunInput;
 use crate::apps::identity::models::AuthorizationRunRead;
@@ -27,8 +27,12 @@ use crate::database::Record as _;
 use crate::database::native;
 use crate::store::Store;
 use aidash_domain::Run;
-use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
+use aidash_domain::run_input::{
+	EXTERNAL_ASK_AGAIN_KEY as REDELIVER_KEY_PART, EXTERNAL_ASK_KEY,
+	EXTERNAL_ASK_REMINDER_KEY as REMINDER_KEY_PART, TEAM_NOTICE_PREFIX,
+};
 use aidash_domain::topology::work_queue::QueueEvent;
+use aidash_domain::topology::work_queue::delivery::EvidenceStatus;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::QueryStatementBuilder;
 use reinhardt::query::{
@@ -39,9 +43,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-const REMINDER_KEY_PART: &str = "wq-expert-missing-reply";
 const ENDED_KEY_PART: &str = "wq-expert-ended";
-const REDELIVER_KEY_PART: &str = "wq-expert-redeliver";
 const REFUSED_KEY_PART: &str = "wq-expert-refused";
 const OP_EXPERT_ENDED: &str = "expert_ended";
 const OP_EXPERT_REDELIVERED: &str = "expert_redelivered";
@@ -50,7 +52,7 @@ const MAX_NOTICE_LIMIT: usize = 1_048_576;
 
 /// Liveness classification of a persistent external seat (`OpenRequestKind::ExternalMember`).
 ///
-/// Lease timestamps (`lease_until`, `lease_owner`) are intentionally ignored so an
+/// Leases (`lease_owner` and its `run_leases` clock) are intentionally ignored so an
 /// expired lease awaiting recovery is never misclassified as ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SeatLiveness {
@@ -430,18 +432,19 @@ fn apply_redelivery_refusal_to_item(
 	);
 
 	let payload = json!({
-		"event": "work_queue_expert_redelivery_refused",
-		"card": card,
-		"queue": queue,
-		"item_id": item_id,
-		"seat": req.target,
-		"request_id": req.request_id,
-		"asker": req.asker,
-		"asker_task": req.asker_task,
-		"thread": req.thread,
-		"restarted_run": run_id,
-		"reason": wait,
-	});
+		   "event": "work_queue_expert_redelivery_refused",
+	"evidence":EvidenceStatus::Unverifiable,
+		   "card": card,
+		   "queue": queue,
+		   "item_id": item_id,
+		   "seat": req.target,
+		   "request_id": req.request_id,
+		   "asker": req.asker,
+		   "asker_task": req.asker_task,
+		   "thread": req.thread,
+		   "restarted_run": run_id,
+		   "reason": wait,
+	   });
 	let wake = PendingWake {
 		key: refused_wake_key(queue, item_id, &req.target, &req.request_id, run_id),
 		content: format!("Work Queue expert redelivery refused\n{payload}"),
@@ -765,7 +768,24 @@ async fn request_missing_replies_inner(
 			.cause
 			.as_ref()
 			.map(|(seq, dedup, trace)| (*seq, dedup.as_str(), *trace));
-		notify_run_caused(store, tx, run.id, &content, key, cause).await?;
+		notify_run_caused(store, tx, run.id, &content, key.clone(), cause).await?;
+		if RunInput::for_run(&mut **tx, run.id)
+			.await?
+			.iter()
+			.any(|input| input.idempotency_key == key)
+		{
+			AskDelivery {
+				queue: item.queue.clone(),
+				item: item.item_id.clone(),
+				request_id: item.request.request_id.clone(),
+				participant: item.request.target.clone(),
+				task: run.task_id,
+				source: None,
+				delivery_kind: DeliveryKind::Reminder,
+			}
+			.record(&mut **tx, run.id, &key)
+			.await?;
+		}
 	}
 	Ok(true)
 }
@@ -947,88 +967,187 @@ async fn inspect_open_seats(
 	Ok(liveness)
 }
 
-fn escape_like(value: &str) -> String {
-	value
-		.replace('\\', "\\\\")
-		.replace('%', "\\%")
-		.replace('_', "\\_")
+/// Run, input sequence and message ID are the columns of the owning RunInput.
+/// The source is the original item Thread post, even for reference-only inputs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AskDelivery {
+	queue: String,
+	item: String,
+	request_id: String,
+	participant: String,
+	task: Uuid,
+	source: Option<Uuid>,
+	delivery_kind: DeliveryKind,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+enum DeliveryKind {
+	Initial,
+	Redeliver,
+	Reminder,
 }
 
-/// Only a host-issued Ask or the exact recovery receipt proves delivery.
-/// A reminder or a quoted request ID in another message proves nothing.
-async fn run_received_request(
-	tx: &mut dyn TransactionExecutor,
-	run_id: Uuid,
-	redeliver_key: &str,
-	request_id: &str,
-) -> Result<bool> {
-	let tag = format!("[request_id: {request_id}]");
-	let prefix = format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:");
-	let mut references = Vec::new();
-	for input in RunInput::for_run(tx, run_id).await? {
-		if input.idempotency_key == redeliver_key {
-			return Ok(true);
+impl AskDelivery {
+	pub(super) fn initial(
+		queue: &str,
+		item: &str,
+		id: &str,
+		participant: &str,
+		task: Uuid,
+		source: Uuid,
+	) -> Self {
+		Self {
+			queue: queue.into(),
+			item: item.into(),
+			request_id: id.into(),
+			participant: participant.into(),
+			task,
+			source: Some(source),
+			delivery_kind: DeliveryKind::Initial,
 		}
-		if !input.idempotency_key.starts_with(&prefix) {
-			continue;
-		}
-		if input.content.contains(&tag) {
-			return Ok(true);
-		}
-		if input.reference_only
-			&& let Some(id) = input.message_id
+	}
+	// The pending member journal retains the host key until Run binding.
+	pub(super) fn pending_key(&self) -> Result<String> {
+		Ok(format!(
+			"{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_KEY}{}",
+			serde_json::to_string(self)?
+		))
+	}
+	pub(crate) async fn bind_initial(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		key: &str,
+		task: Uuid,
+	) -> Result<()> {
+		if let Some(payload) = key.strip_prefix(&format!("{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_KEY}"))
 		{
-			references.push(id);
+			let delivery: Self = serde_json::from_str(payload)?;
+			if delivery.task != task || delivery.delivery_kind != DeliveryKind::Initial {
+				return Err(Error::Forbidden);
+			}
+			delivery.record(tx, run, key).await?;
 		}
+		Ok(())
 	}
-	if references.is_empty() {
-		return Ok(false);
+	async fn record(&self, tx: &mut dyn TransactionExecutor, run: Uuid, key: &str) -> Result<()> {
+		RunInput::bind_ask_delivery(tx, run, key, serde_json::to_value(self)?).await
 	}
-	let contents: Vec<String> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("content"))
-			.from(Alias::new("messages"))
-			.and_where(Expr::col("id").is_in(references.into_iter().map(Expr::value)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(tx)
-	.await?;
-	Ok(contents.iter().any(|content| content.contains(&tag)))
 }
 
-async fn other_run_received_request(
+#[derive(Default)]
+struct DeliveryProof {
+	received: bool,
+	sources: BTreeSet<Uuid>,
+	legacy: bool,
+}
+
+impl DeliveryProof {
+	fn observe(
+		&mut self,
+		delivery: &AskDelivery,
+		current: bool,
+		queue: &str,
+		item: &str,
+		req: &OpenRequest,
+		task: Uuid,
+	) {
+		if delivery.queue != queue
+			|| delivery.item != item
+			|| delivery.request_id != req.request_id
+			|| delivery.participant != req.target
+			|| delivery.task != task
+			|| delivery.delivery_kind == DeliveryKind::Reminder
+		{
+			return;
+		}
+		if let Some(source) = delivery.source {
+			self.sources.insert(source);
+			self.received |= current;
+		}
+	}
+	fn status(&self) -> EvidenceStatus {
+		match self.sources.len() {
+			1 if self.received => EvidenceStatus::Verified,
+			0 if self.legacy => EvidenceStatus::Unverifiable,
+			0 | 1 => EvidenceStatus::Absent,
+			_ => EvidenceStatus::Unverifiable,
+		}
+	}
+	fn source(&self) -> Option<Uuid> {
+		if self.sources.len() == 1 {
+			self.sources.first().copied()
+		} else {
+			None
+		}
+	}
+}
+
+/// The source of a delivery the legacy writer left without a structured record:
+/// every delivery before ADR 0239 and, during phase 1 of its upgrade, every new one.
+/// Only keys link it to the Ask, never message content. An initial notice
+/// `wq-ext-ask:<operation>:<index>` names the asker's operation, whose request ID
+/// is `ask_request_id(asker Run, operation)` and whose Thread post is keyed
+/// `wq-ask-post:<operation>:<link>`. A redelivery key names the request and
+/// carries the original post as its message.
+#[allow(clippy::too_many_arguments)]
+fn legacy_source(
+	key: &str,
+	message: Uuid,
+	queue: &str,
+	item: &str,
+	req: &OpenRequest,
+	run: Uuid,
+	askers: &[Uuid],
+	link: Option<Uuid>,
+) -> Option<Uuid> {
+	if key == redeliver_key(queue, item, &req.request_id, run) {
+		return Some(message);
+	}
+	let rest = key.strip_prefix(&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:"))?;
+	if rest.starts_with("v2:") {
+		return None;
+	}
+	let (operation, index) = rest.rsplit_once(':')?;
+	index.parse::<usize>().ok()?;
+	let link = link?;
+	askers
+		.iter()
+		.any(|asker| {
+			aidash_domain::topology::team::ask_request_id(*asker, operation) == req.request_id
+		})
+		.then(|| Message::keyed_id(link, &format!("wq-ask-post:{operation}:{link}")))
+}
+
+async fn delivery_proof(
 	tx: &mut dyn TransactionExecutor,
-	exclude_run_id: Uuid,
-	task_id: Uuid,
-	request_id: &str,
-) -> Result<bool> {
-	let pattern = format!("%[request_id: {}]%", escape_like(request_id));
-	let runs = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
-		.and_where(Expr::col("id").ne(Expr::value(exclude_run_id)))
-		.to_owned();
-	let row = native::query(
-		&Query::select()
-			.column(("ri", "seq"))
-			.from_as(Alias::new("run_inputs"), Alias::new("ri"))
-			.inner_join(
-				Alias::new("messages"),
-				Expr::col(("ri", "message_id")).equals(("messages", "id")),
-			)
-			.and_where(Expr::col(("ri", "run_id")).in_subquery(runs))
-			.and_where(
-				Expr::col(("ri", "idempotency_key"))
-					.like(format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:%")),
-			)
-			.and_where(Expr::col(("messages", "content")).like(pattern))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(tx)
-	.await?;
-	Ok(row.is_some())
+	task: Uuid,
+	current: Uuid,
+	queue: &str,
+	item: &str,
+	req: &OpenRequest,
+	link: Option<Uuid>,
+) -> Result<DeliveryProof> {
+	let mut proof = DeliveryProof::default();
+	let askers: Vec<Uuid> = load_task_runs(tx, req.asker_task)
+		.await?
+		.into_iter()
+		.map(|run| run.id)
+		.collect();
+	for run in load_task_runs(tx, task).await? {
+		for (key, data, message) in RunInput::ask_deliveries(tx, run.id).await? {
+			if let Some(data) = data {
+				let delivery: AskDelivery = serde_json::from_value(data)?;
+				proof.observe(&delivery, run.id == current, queue, item, req, task);
+			} else if let Some(source) =
+				legacy_source(&key, message, queue, item, req, run.id, &askers, link)
+			{
+				proof.sources.insert(source);
+				proof.received |= run.id == current;
+			} else if key.starts_with(&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:")) {
+				proof.legacy = true;
+			}
+		}
+	}
+	Ok(proof)
 }
 
 async fn find_original_ask_message(
@@ -1036,8 +1155,11 @@ async fn find_original_ask_message(
 	root_thread_id: Uuid,
 	link_thread: Option<Uuid>,
 	request: &OpenRequest,
+	source: Option<Uuid>,
 ) -> Result<Option<MessageContract>> {
-	let tag = format!("[request_id: {}]\n", request.request_id);
+	let Some(source) = source else {
+		return Ok(None);
+	};
 	let mut threads = Query::select();
 	threads
 		.column(Alias::new("id"))
@@ -1062,8 +1184,7 @@ async fn find_original_ask_message(
 			.from(Alias::new("messages"))
 			.and_where(Expr::col("thread_id").in_subquery(threads))
 			.and_where(Expr::col("run_id").in_subquery(senders))
-			.and_where(Expr::col("idempotency_key").like("wq-ask-post:%"))
-			.and_where(Expr::col("content").like(format!("{}%", escape_like(&tag))))
+			.and_where(Expr::col("id").eq(Expr::value(source)))
 			.limit(2)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -1073,7 +1194,7 @@ async fn find_original_ask_message(
 		return Ok(None);
 	};
 	let msg = Message::decode(row)?;
-	Ok(msg.content.starts_with(&tag).then(|| msg.into()))
+	Ok(Some(msg.into()))
 }
 
 async fn verify_redelivery_reads(
@@ -1087,7 +1208,7 @@ async fn verify_redelivery_reads(
 ) -> Result<RedeliveryReadCheck> {
 	let chain = match recipient_subjects(access, new_run_id).await {
 		Ok(chain) => chain,
-		Err(Error::Forbidden) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 			return Ok(RedeliveryReadCheck::Refused(
 				"restarted Run subject or credential does not match the Card authority".into(),
 			));
@@ -1146,7 +1267,7 @@ async fn verify_redelivery_reads(
 
 		if let Some(source_run) = asker_run {
 			let reads_visible = match view.run_reads_visible(source_run).await {
-				Err(Error::Forbidden) => false,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
 				other => other?,
 			};
 			if !reads_visible {
@@ -1171,7 +1292,7 @@ async fn verify_redelivery_reads(
 			}
 			Ok(refused)
 		}
-		Err(Error::Forbidden | Error::NotFound(_)) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 			let err = view.named_since(mark, Error::Forbidden);
 			if let Error::NodeUnreachable { .. } = err {
 				return Err(err);
@@ -1303,8 +1424,17 @@ async fn recheck_inner(
 
 	for (queue_name, item_id, req, link, target_task_id, new_run_id) in live_candidates {
 		let key = redeliver_key(&queue_name, &item_id, &req.request_id, new_run_id);
-		let received =
-			run_received_request(&mut **access.tx, new_run_id, &key, &req.request_id).await?;
+		let proof = delivery_proof(
+			&mut **access.tx,
+			target_task_id,
+			new_run_id,
+			&queue_name,
+			&item_id,
+			&req,
+			link,
+		)
+		.await?;
+		let received = proof.status() == EvidenceStatus::Verified;
 		let Some(exec) = state
 			.runtime
 			.queues
@@ -1319,24 +1449,19 @@ async fn recheck_inner(
 			continue;
 		}
 		if action == Redelivery::CheckPriorLedger
-			&& !other_run_received_request(
-				&mut **access.tx,
-				new_run_id,
-				target_task_id,
-				&req.request_id,
-			)
-			.await?
+			&& proof.source().is_none()
+			&& proof.status() == EvidenceStatus::Absent
 		{
 			continue;
 		}
-
-		let receiver = RunInput::queue_receiver(&mut **access.tx, new_run_id).await?;
+		let receiver = RunInput::inbox_receiver(&mut **access.tx, new_run_id).await?;
 		if crate::apps::execution::services::input_ledger::closing(&receiver) {
 			continue;
 		}
 
 		let Some(ask_msg) =
-			find_original_ask_message(&mut **access.tx, root_thread_id, link, &req).await?
+			find_original_ask_message(&mut **access.tx, root_thread_id, link, &req, proof.source())
+				.await?
 		else {
 			if let Some((changed, wait_update, wake)) =
 				state.runtime.queues.get_mut(&queue_name).and_then(|q| {
@@ -1349,7 +1474,7 @@ async fn recheck_inner(
 							prog,
 							&req,
 							new_run_id,
-							"original Ask message record could not be located on Card threads",
+							"unverifiable: missing or ambiguous original Ask delivery on Card threads",
 						)
 					})
 				}) {
@@ -1364,7 +1489,8 @@ async fn recheck_inner(
 			continue;
 		};
 
-		match verify_redelivery_reads(
+		// The asker wrote the files as well, so this check covers their reads too.
+		let mut check = verify_redelivery_reads(
 			access,
 			root_thread_id,
 			new_run_id,
@@ -1373,8 +1499,13 @@ async fn recheck_inner(
 			link,
 			&ask_msg,
 		)
-		.await?
+		.await?;
+		if let (RedeliveryReadCheck::Allowed, Some(exchange)) = (&check, &req.files)
+			&& !files::available(access.tx.native_mut(), exchange).await?
 		{
+			check = RedeliveryReadCheck::Refused("the files of the Ask no longer exist".into());
+		}
+		match check {
 			RedeliveryReadCheck::Allowed => {
 				let limit = MAX_NOTICE_LIMIT.max(ask_msg.content.len().saturating_add(4096));
 				RunInput::team_message(
@@ -1386,6 +1517,16 @@ async fn recheck_inner(
 					limit,
 				)
 				.await?;
+				let mut delivery = AskDelivery::initial(
+					&queue_name,
+					&item_id,
+					&req.request_id,
+					&req.target,
+					target_task_id,
+					ask_msg.id,
+				);
+				delivery.delivery_kind = DeliveryKind::Redeliver;
+				delivery.record(&mut **access.tx, new_run_id, &key).await?;
 				crate::apps::identity::services::run_inputs::publish(
 					&mut **access.tx,
 					ask_msg.thread_id,
@@ -1407,6 +1548,16 @@ async fn recheck_inner(
 					&[("message".into(), ask_msg.id)],
 				)
 				.await?;
+				if let Some(exchange) = &req.files {
+					files::deliver(
+						&f.store,
+						access.tx.native_mut(),
+						new_run_id,
+						exchange,
+						state.cause(),
+					)
+					.await?;
+				}
 				if let Some((changed, wait_update)) =
 					state.runtime.queues.get_mut(&queue_name).and_then(|q| {
 						q.update_progress(&item_id, |prog| {
@@ -1664,6 +1815,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: Some(format!("Waiting for answer from `{target}`.")),
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 		exec.open_requests.push(OpenRequest {
@@ -1674,6 +1826,7 @@ mod tests {
 			thread: "expert-link".to_owned(),
 			kind: OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		});
 		exec.push_event(
 			"ask",
@@ -1710,6 +1863,82 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn a_legacy_delivery_is_linked_by_its_keys_never_by_its_content() {
+		// Arrange: the phase-1 writer keys the notice and the Thread post by the
+		// asker's operation, and the request ID is derived from the same pair.
+		let asker = Uuid::new_v4();
+		let run = Uuid::new_v4();
+		let link = Uuid::new_v4();
+		let message = Uuid::new_v4();
+		let exec = sample_exec("i", "a", Uuid::new_v4(), "b", "unused");
+		let mut req = exec.open_requests[0].clone();
+		req.request_id = aidash_domain::topology::team::ask_request_id(asker, "op:7");
+		let notice = format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:op:7:0");
+		let post = Message::keyed_id(link, &format!("wq-ask-post:op:7:{link}"));
+		let source = |key: &str, askers: &[Uuid], link| {
+			legacy_source(key, message, "q", "i", &req, run, askers, link)
+		};
+
+		// Act + Assert: the initial notice names the original post.
+		assert_eq!(source(&notice, &[asker], Some(link)), Some(post));
+		// Another asker's operation, a missing link or a structured key never links.
+		assert_eq!(source(&notice, &[Uuid::new_v4()], Some(link)), None);
+		assert_eq!(source(&notice, &[asker], None), None);
+		assert_eq!(
+			source(
+				&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:v2:{{}}"),
+				&[asker],
+				Some(link)
+			),
+			None
+		);
+		assert_eq!(
+			source(
+				&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:op:7:x"),
+				&[asker],
+				Some(link)
+			),
+			None
+		);
+		// A legacy redelivery to this Run carries the original post as its message.
+		let redelivered = redeliver_key("q", "i", &req.request_id, run);
+		assert_eq!(source(&redelivered, &[], None), Some(message));
+		let other_run = redeliver_key("q", "i", &req.request_id, Uuid::new_v4());
+		assert_eq!(source(&other_run, &[asker], Some(link)), None);
+		// A reminder never establishes delivery.
+		assert_eq!(
+			source(&reminder_key(run, &req.request_id), &[asker], Some(link)),
+			None
+		);
+	}
+	#[test]
+	fn delivery_uses_the_input_record_across_restarts_and_ignores_reminders() {
+		let task = Uuid::new_v4();
+		let msg = Uuid::new_v4();
+		let exec = sample_exec("i", "a", Uuid::new_v4(), "b", "key");
+		let req = &exec.open_requests[0];
+		let mut proof = DeliveryProof {
+			legacy: true,
+			..Default::default()
+		};
+		assert_eq!(proof.status(), EvidenceStatus::Unverifiable);
+		assert_eq!(proof.source(), None);
+		let mut delivery = AskDelivery::initial("q", "i", "key", "b", task, msg);
+		let stored: AskDelivery =
+			serde_json::from_value(serde_json::to_value(&delivery).unwrap()).unwrap();
+		proof.observe(&stored, false, "q", "i", req, task);
+		assert_eq!(proof.source(), Some(msg));
+		delivery.delivery_kind = DeliveryKind::Reminder;
+		proof.observe(&delivery, true, "q", "i", req, task);
+		assert!(!proof.received);
+		delivery.delivery_kind = DeliveryKind::Redeliver;
+		proof.observe(&delivery, true, "q", "i", req, task);
+		assert_eq!(proof.status(), EvidenceStatus::Verified);
+		delivery.source = Some(Uuid::new_v4());
+		proof.observe(&delivery, true, "q", "i", req, task);
+		assert_eq!(proof.source(), None);
+	}
 	#[test]
 	fn two_asks_answer_one_and_finish_with_unaffected_sibling() {
 		let card = Uuid::new_v4();
@@ -1757,6 +1986,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 
@@ -1884,6 +2114,7 @@ mod tests {
 			thread: "expert-link-2".into(),
 			kind: OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		};
 		item3.participants.insert(
 			"reviewer".into(),
@@ -1896,6 +2127,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: Some("Waiting".into()),
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 		item3.open_requests.push(req_3b);

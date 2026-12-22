@@ -272,13 +272,8 @@ async fn invalidate_receipts_in(
 	Ok(())
 }
 
-pub(crate) async fn record(
-	tx: &mut native::Transaction,
-	grant: Uuid,
-	binding: &NativeBinding,
-	context: &NativeContext,
-	capacity: usize,
-) -> Result<()> {
+/// Create the row that serializes the reads of a grant, and lock it.
+pub(super) async fn open_gate(tx: &mut dyn TransactionExecutor, grant: Uuid) -> Result<()> {
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("memory_remote_read_gates"))
@@ -300,7 +295,7 @@ pub(crate) async fn record(
 			)
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut **tx)
+	.execute(&mut *tx)
 	.await?;
 	native::query(
 		&Query::select()
@@ -310,8 +305,19 @@ pub(crate) async fn record(
 			.lock(LockType::Update)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut **tx)
+	.fetch_one(tx)
 	.await?;
+	Ok(())
+}
+
+pub(crate) async fn record(
+	tx: &mut native::Transaction,
+	grant: Uuid,
+	binding: &NativeBinding,
+	context: &NativeContext,
+	capacity: usize,
+) -> Result<()> {
+	open_gate(&mut **tx, grant).await?;
 	for item in &context.banks {
 		if !binding
 			.banks
@@ -428,6 +434,15 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 	.scalar_optional(&mut **access.tx)
 	.await?;
 	let semantic: Binding = serde_json::from_value(semantic.ok_or(Error::Forbidden)?)?;
+	if !crate::apps::knowledge::services::memory_lookup::visible(
+		access,
+		super::memory_lookup::Reader::Grant(grant),
+		semantic.native().map(|b| b.write_bank()),
+	)
+	.await?
+	{
+		return Err(Error::RemoteSemantic(Failure::Authority));
+	}
 	let home = access.node_id.clone();
 	let mut lease = Lease::Inherited(access);
 	let Some(binding) = semantic.native() else {
@@ -456,7 +471,9 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 		&binding.selection,
 		binding.generation.as_ref(),
 	)
-	.await? != *binding
+	.await?
+	.pinned_by(binding)
+		!= *binding
 	{
 		return Err(Error::RemoteSemantic(Failure::Invalidated));
 	}

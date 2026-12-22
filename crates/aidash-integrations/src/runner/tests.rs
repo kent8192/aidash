@@ -20,6 +20,10 @@ impl Drop for Server {
 }
 async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 	let app = Router::new()
+        .route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
+ .route("/v1/activity",get(||async{Json(json!({"route":"/v1/activity"}))}))
+ .route("/v1/allocations/receipts",get(||async{Json(json!({"route":"/v1/allocations/receipts"}))}))
+ .route("/v1/allocations/{id}/ack",post(|Json(body):Json<Value>|async move{Json(body)}))
         .route("/v2/commands/submit", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
             assert!(!headers.contains_key("authorization"));
             assert_eq!(body["scratch_space_id"], "space-a");
@@ -42,11 +46,29 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 			}),
 		)
 		.route(
-			"/v1/operations/{id}",
-			get(|| async { (StatusCode::NOT_FOUND, Json(json!({"error":"missing"}))) }),
+			"/v2/document-jobs/{id}",
+			get(|| async { (StatusCode::NOT_FOUND, Json(json!({"code":"request_rejected","message":"operation unavailable"})),) }),
 		)
 		.route(
-			"/v1/operations",
+			"/v2/document-jobs/{id}/{action}",
+			post(|| async {
+				(
+					StatusCode::NOT_FOUND,
+					Json(json!({"code":"request_rejected","message":"operation unavailable"})),
+				)
+			}),
+		)
+		.route(
+			"/v3/external-agent-jobs/{id}/inputs/{name}",
+			post(|| async {
+				(
+					StatusCode::CONFLICT,
+					Json(json!({"code":"request_rejected","message":"FILE_CHANGED"})),
+				)
+			}),
+		)
+		.route(
+			"/v2/document-jobs",
 			get(|| async { (StatusCode::NOT_FOUND, Json(json!({"error":"missing"}))) }),
 		)
 		.route(
@@ -63,14 +85,14 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 			get(|| async {
 				(
 					StatusCode::TEMPORARY_REDIRECT,
-					[("location", "/v1/operations/one")],
+					[("location", "/v2/document-jobs/one")],
 					Json(json!({"error":"redirect rejected"})),
 				)
 					.into_response()
 			}),
 		)
 		.route(
-			"/v1/operations/invalid-json",
+			"/v2/document-jobs/invalid-json",
 			get(|| async { (StatusCode::NOT_FOUND, "not-json") }),
 		)
 		.route(
@@ -95,14 +117,31 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 async fn pod_timeout_remains_a_transport_error_with_route_and_deadline() {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let endpoint = format!("http://{}", listener.local_addr().unwrap());
-	let app = Router::new().route(
-		"/v2/mcp/call",
-		post(|| async {
-			Response::new(Body::from_stream(futures_util::stream::pending::<
-				std::result::Result<axum::body::Bytes, std::io::Error>,
-			>()))
-		}),
-	);
+	let app = Router::new()
+		.route(
+			"/v1/health",
+			get(|| async { Json(json!({"route":"/v1/health"})) }),
+		)
+		.route(
+			"/v1/activity",
+			get(|| async { Json(json!({"route":"/v1/activity"})) }),
+		)
+		.route(
+			"/v1/allocations/receipts",
+			get(|| async { Json(json!({"route":"/v1/allocations/receipts"})) }),
+		)
+		.route(
+			"/v1/allocations/{id}/ack",
+			post(|Json(body): Json<Value>| async move { Json(body) }),
+		)
+		.route(
+			"/v2/mcp/call",
+			post(|| async {
+				Response::new(Body::from_stream(futures_util::stream::pending::<
+					std::result::Result<axum::body::Bytes, std::io::Error>,
+				>()))
+			}),
+		);
 	let _server = Server(tokio::spawn(async move {
 		axum::serve(listener, app).await.unwrap()
 	}));
@@ -175,17 +214,50 @@ async fn a_missing_operation_is_distinct_from_a_missing_collection() {
 		async |outside| {
 			assert_eq!(
 				client
-					.request(outside, "GET", "/v1/operations/one", None)
+					.request(outside, "GET", "/v2/document-jobs/one", None)
 					.await
 					.unwrap(),
 				json!({"status":"absent"})
 			);
 			assert!(
-				matches!(client.request(outside,"GET","/v1/operations",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 404: \"missing\"")
+				matches!(client.request(outside,"GET","/v2/document-jobs",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 404: \"missing\"")
 			);
 		},
 	))
 	.await;
+}
+#[rstest]
+#[tokio::test]
+async fn v2_and_v3_rejections_are_read_from_their_message() {
+	let (_server, client, _keys) = fixture().await;
+	let absent = json!({"status":"absent"});
+	assert_eq!(
+		client
+			.request("GET", "/v2/document-jobs/one", None)
+			.await
+			.unwrap(),
+		absent
+	);
+	assert_eq!(
+		client
+			.request("POST", "/v2/document-jobs/one/cancel", Some(&json!({})))
+			.await
+			.unwrap(),
+		absent
+	);
+	// Acknowledging a missing job is an error, not an absence.
+	assert!(matches!(
+		client
+			.request("POST", "/v2/document-jobs/one/ack", Some(&json!({})))
+			.await,
+		Err(Error::Upstream(_))
+	));
+	assert!(matches!(
+		client
+			.request("POST", "/v3/external-agent-jobs/one/inputs/file", Some(&json!({})))
+			.await,
+		Err(Error::Conflict(code)) if code == "FILE_CHANGED"
+	));
 }
 #[rstest]
 #[case::bad_request(400)]
@@ -226,7 +298,7 @@ async fn invalid_json_does_not_masquerade_as_an_absent_operation() {
 		async |outside| {
 			assert!(matches!(
 				client
-					.request(outside, "GET", "/v1/operations/invalid-json", None)
+					.request(outside, "GET", "/v2/document-jobs/invalid-json", None)
 					.await,
 				Err(Error::Upstream(_))
 			));
@@ -347,6 +419,10 @@ async fn execution_pod_v2_transports_process_credentials_and_file_bytes() {
 		EgressCredential, FileWriteRequest, PythonStartRequest,
 	};
 	let app = Router::new()
+		.route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
+ .route("/v1/activity",get(||async{Json(json!({"route":"/v1/activity"}))}))
+ .route("/v1/allocations/receipts",get(||async{Json(json!({"route":"/v1/allocations/receipts"}))}))
+ .route("/v1/allocations/{id}/ack",post(|Json(body):Json<Value>|async move{Json(body)}))
 		.route("/v2/python/start", post(|Json(body): Json<Value>| async move {
 			assert_eq!(body, json!({"scratch_space_id":"s","run_id":"r","proxy_credential":"secret"}));
 			Json(json!({"operation_id":"p","scratch_space_id":"s","run_id":"r","socket_path":"/tmp/p"}))
@@ -418,7 +494,10 @@ async fn execution_pod_v2_transports_process_credentials_and_file_bytes() {
 async fn execution_pod_routes_exchange_their_v2_wire_contracts() {
 	use aidash_application::ports::capabilities::execution_pod::*;
 	use axum::extract::OriginalUri;
-	let app = Router::new().route("/v2/{*tail}", post(|OriginalUri(uri): OriginalUri, Json(body): Json<Value>| async move {
+	let app = Router::new().route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
+ .route("/v1/activity",get(||async{Json(json!({"route":"/v1/activity"}))}))
+ .route("/v1/allocations/receipts",get(||async{Json(json!({"route":"/v1/allocations/receipts"}))}))
+ .route("/v1/allocations/{id}/ack",post(|Json(body):Json<Value>|async move{Json(body)})).route("/v2/{*tail}", post(|OriginalUri(uri): OriginalUri, Json(body): Json<Value>| async move {
 		let response = match uri.path() {
 			"/v2/commands/refuse" => { assert_eq!(body, json!({"operation_id":"op","scratch_space_id":"s","run_id":"r"})); json!({"refused":false,"status":"running"}) },
 			"/v2/background/log" => { assert_eq!(body, json!({"operation_id":"op","stream":"stderr","offset":null,"limit":4})); json!({"data":"AP8=","next_offset":2,"eof":true,"size":2}) },
@@ -515,6 +594,22 @@ async fn prune_reports_a_missing_layer_volume_as_already_gone() {
 	use std::num::NonZeroU64;
 
 	let app = Router::new()
+		.route(
+			"/v1/health",
+			get(|| async { Json(json!({"route":"/v1/health"})) }),
+		)
+		.route(
+			"/v1/activity",
+			get(|| async { Json(json!({"route":"/v1/activity"})) }),
+		)
+		.route(
+			"/v1/allocations/receipts",
+			get(|| async { Json(json!({"route":"/v1/allocations/receipts"})) }),
+		)
+		.route(
+			"/v1/allocations/{id}/ack",
+			post(|Json(body): Json<Value>| async move { Json(body) }),
+		)
 		.route(
 			"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/prune-chunk",
 			post(|| async { Json(json!(true)) }),
@@ -755,6 +850,46 @@ async fn snapshot_stream_releases_outside_tx_on_early_drop_and_cancels_response(
 		.await
 		.expect("server stream was dropped after early client drop")
 		.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_dispatch_and_staging_are_blocked_before_transport() {
+	let (_server, client, keys) = fixture().await;
+	for method in ["GET", "POST"] {
+		for path in [
+			"/v1/operations",
+			"/v1/operations/id/start",
+			"/v1/operations/id/inputs/file?offset=0",
+			"/v1/sessions",
+			"/v1/sessions/id/query",
+			"/v1/sessions/id/stop",
+			"/v1/operations/id/ack",
+			"/v1/operations/id/cancel",
+			"/v1/operations/id",
+		] {
+			assert!(matches!(
+				client.request(method, path, None).await,
+				Err(Error::Forbidden)
+			));
+		}
+	}
+	assert!(keys.peers().is_empty());
+}
+
+#[tokio::test]
+async fn permanent_control_routes_remain_available() {
+	let (_server, client, keys) = fixture().await;
+	for route in ["/v1/health", "/v1/activity", "/v1/allocations/receipts"] {
+		let value = client.request("GET", route, None).await.unwrap();
+		assert_eq!(value["route"], route);
+	}
+	let path = "/v1/allocations/00000000-0000-0000-0000-00000000000f/ack";
+	let proof = json!({"instance":"00000000-0000-0000-0000-000000000010","digest":"a".repeat(64)});
+	assert_eq!(
+		client.request("POST", path, Some(&proof)).await.unwrap(),
+		proof
+	);
+	assert_eq!(keys.peers().len(), 4);
 }
 
 #[test]

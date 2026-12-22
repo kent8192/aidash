@@ -846,14 +846,12 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 			window: 262144,
 			instructions: "",
 			tools: &tools,
-			reply_room: 4096,
 			projection: &aidash_domain::context::RequestProjection::Native(
 				aidash_domain::projection::CacheScope {
 					tenant: String::new(),
 					key_version: 1,
 				},
 			),
-			estimate: Default::default(),
 		};
 		let private = json!({"reference_documents":input["documents"]});
 		// Leave 6,000 units for the system prompt and thread: admission fits,

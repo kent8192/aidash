@@ -19,6 +19,8 @@ pub(super) struct Owner<'a> {
 	pub run: Option<Uuid>,
 	pub id: Uuid,
 	pub subject: Option<&'a str>,
+	/// Whose API key the Gateway injects for an External Agent.
+	pub key_owner: Option<aidash_domain::external_agent::SecretOwnerScope>,
 	pub expires: Option<i64>,
 }
 
@@ -44,6 +46,12 @@ impl Owner<'_> {
 			.run_id(self.run)
 			.owner_id(self.id)
 			.subject(self.subject.map(str::to_owned))
+			.key_owner(
+				self.key_owner
+					.map(serde_json::to_value)
+					.transpose()?
+					.and_then(|owner| owner.as_str().map(str::to_owned)),
+			)
 			.expires(self.expires)
 			.finish();
 		EgressCredential::objects()

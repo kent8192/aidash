@@ -60,6 +60,8 @@ export function TaskPlanGraph({
   const edges = useMemo(() => dependencyEdges(entries, open), [entries, open]);
   const visible = Object.values(entries).filter((entry) => !entry.retired);
   const retired = Object.values(entries).filter((entry) => entry.retired);
+  const tainted = new Set(snapshot.tainted_tasks);
+  const taints = snapshot.confirmed_taints ?? [];
   const register =
     (task: string): RefCallback<HTMLElement> =>
     (element) => {
@@ -302,6 +304,11 @@ export function TaskPlanGraph({
                 <p className="text-sm text-muted-foreground">
                   {task.id} · {t("planState_" + execution)}
                 </p>
+                {tainted.has(task.id) && (
+                  <p className="mt-1 w-fit rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs">
+                    {t("planTaintedTask")}
+                  </p>
+                )}
               </div>
               {canWrite && visible.length > 1 && (
                 <button
@@ -357,6 +364,20 @@ export function TaskPlanGraph({
         >
           {t("planEmpty")}
         </p>
+      )}
+      {taints.length > 0 && (
+        <details className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm">
+          <summary>
+            {t("planTaints")} · {taints.length}
+          </summary>
+          <ul className="mt-2 space-y-1">
+            {taints.map((taint) => (
+              <li key={taint.taint_id} className="break-words">
+                {taint.reason ?? t("planTaintHidden")}
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
       {snapshot.playbooks && <PlaybookPlanPanel plan={snapshot.playbooks} />}
       {controls.canSaveDraft && (

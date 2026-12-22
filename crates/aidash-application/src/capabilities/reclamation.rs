@@ -31,6 +31,7 @@ fn pending_reference_release(
 		operation,
 		dispatch_pending: record.data["dispatch_pending"] == true,
 		original: record.data["original"].clone(),
+		document_job: record.data["document_job"].clone(),
 	}))
 }
 
@@ -83,29 +84,41 @@ pub async fn reclaim(
 		return Ok(());
 	};
 
-	let observed = runner
-		.request(
-			outside,
-			"POST",
-			&format!("/v1/operations/{}/cancel", pending.operation),
-			None,
-		)
-		.await?;
-	let undispatched_absent = observed["status"] == "absent" && pending.dispatch_pending;
-	if observed["termination_confirmed"] != true && !undispatched_absent {
-		return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
-	}
-	if !undispatched_absent {
-		let original: FileEntry = serde_json::from_value(pending.original.clone())?;
-		let digest = aidash_domain::registry::rules::digest(&json!(["extract/1", id, original]));
-		runner
-			.request(
-				outside,
-				"POST",
-				&format!("/v1/operations/{}/ack", pending.operation),
-				Some(&json!({"digest": digest})),
-			)
+	let path = super::extraction::path(pending.operation);
+	let mut undispatched_absent = false;
+	if !pending.document_job.is_object() {
+		// A row from before the isolated-profile cutover (ADR 0237). No Runner
+		// route can start it any more, so an absence this Runner verifies
+		// settles it; work the Runner still holds, or a Runner refusing until
+		// its drain, keeps the row and its bytes.
+		if runner.request(outside, "GET", &path, None).await?["status"] != "absent" {
+			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+		}
+	} else {
+		let body = super::extraction::cancel_body(&json!({
+			"instance": pending.instance,
+			"document_job": pending.document_job,
+		}))?;
+		let observed = runner
+			.request(outside, "POST", &format!("{path}/cancel"), Some(&body))
 			.await?;
+		undispatched_absent = observed["status"] == "absent" && pending.dispatch_pending;
+		if observed["termination_confirmed"] != true && !undispatched_absent {
+			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+		}
+		if !undispatched_absent && observed["acknowledged"] != true {
+			let receipt = super::extraction::verify(pending.operation, observed)?;
+			let proof = super::extraction::proof(
+				receipt["result_digest"].as_str().ok_or(Error::Forbidden)?,
+			);
+			if runner
+				.request(outside, "POST", &format!("{path}/ack"), Some(&proof))
+				.await?["acknowledged"]
+				!= true
+			{
+				return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+			}
+		}
 	}
 
 	repository

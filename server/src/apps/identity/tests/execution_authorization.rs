@@ -169,17 +169,17 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 			assert_eq!(current.control.as_str(), "PAUSED");
 			assert!(
 				current
-					.error
-					.as_deref()
+					.causes
+					.wait_detail()
 					.unwrap_or_default()
 					.contains("federation.execute"),
 				"{:?}",
-				current.error
+				current.causes
 			);
 			cleanup(f, &url, &schema).await;
 			return;
 		}
-		assert_eq!(current.control.as_str(), "ACTIVE", "{:?}", current.error);
+		assert_eq!(current.control.as_str(), "ACTIVE", "{:?}", current.causes);
 		let error = first_result(&json!(current.context))["event"]["result"]["error"]
 			.as_str()
 			.unwrap_or_default()
@@ -506,7 +506,7 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 		"PAUSED",
 		"phase={} error={:?} pending={}",
 		paused.phase().as_str(),
-		paused.error,
+		paused.causes,
 		json!(paused.state)["data"]
 	);
 	assert_eq!(
@@ -1387,7 +1387,7 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		parent_after.control.as_str(),
 		"PAUSED",
 		"delegation must admit the child's own definitions: {:?}",
-		parent_after.error
+		parent_after.causes
 	);
 	assert_eq!(
 		parent_after.context.binding_snapshot, parent_run.context.binding_snapshot,
@@ -1890,7 +1890,7 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 		"PAUSED",
 		"phase={} error={:?} pending={}",
 		paused.phase().as_str(),
-		paused.error,
+		paused.causes,
 		json!(paused.state)["data"]
 	);
 	assert_eq!(json!(paused.state)["data"]["cursor"], 1);
@@ -2323,8 +2323,11 @@ async fn run_with_pending_call(
 				reinhardt::query::Expr::cust("'PAUSED'"),
 			)
 			.value_expr(
-				reinhardt::query::Alias::new("error"),
-				reinhardt::query::Expr::cust("'task_delegate: task.delegate was denied'"),
+				reinhardt::query::Alias::new("causes"),
+				reinhardt::query::Expr::cust(
+					"jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'person', \
+					 'detail', 'task_delegate: task.delegate was denied'), true)",
+				),
 			);
 	}
 	sqlx::query(&update.to_string(reinhardt::query::PostgresQueryBuilder))
@@ -2368,19 +2371,19 @@ async fn delegation_distinguishes_missing_and_unapproved_agents(
 	harness.worker_once().await.unwrap();
 	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	if registered {
-		assert_eq!(run.control.as_str(), "PAUSED", "{:?}", run.error);
+		assert_eq!(run.control.as_str(), "PAUSED", "{:?}", run.causes);
 		assert!(
-			run.error
-				.as_deref()
+			run.causes
+				.wait_detail()
 				.unwrap_or_default()
 				.contains("Catalog Approval"),
 			"{:?}",
-			run.error
+			run.causes
 		);
 		cleanup(f, &url, &schema).await;
 		return;
 	}
-	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
+	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
 	// Built-in Memory's Run-start recall may come first, so find the delegation by its call id.
@@ -2447,7 +2450,7 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 	.await;
 	harness.worker_once().await.unwrap();
 	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-	assert_eq!(run.control.as_str(), "ACTIVE", "error={:?}", run.error);
+	assert_eq!(run.control.as_str(), "ACTIVE", "error={:?}", run.causes);
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
 	let context = json!(run.context);
@@ -2516,7 +2519,7 @@ async fn a_run_paused_by_a_short_node_name_resumes_into_a_rejected_call(
 	);
 	harness.worker_once().await.unwrap();
 	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-	assert_eq!(run.control.as_str(), "ACTIVE", "error={:?}", run.error);
+	assert_eq!(run.control.as_str(), "ACTIVE", "error={:?}", run.causes);
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
 	let error = first_result(&json!(run.context))["event"]["result"]["error"]
@@ -2572,7 +2575,7 @@ async fn a_policy_denied_delegation_pauses_the_run_naming_the_tool_and_the_check
 	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(paused.control.as_str(), "PAUSED");
 	assert_eq!(
-		paused.error.as_deref(),
+		paused.causes.wait_detail(),
 		Some("task_delegate: task.delegate was denied")
 	);
 	let events = f.store.events(&TEST_FIXTURE, 0, None, 1000).await.unwrap();
@@ -2637,15 +2640,15 @@ async fn a_tenant_deletion_during_a_tool_call_still_pauses_the_run(
 		paused.control.as_str(),
 		"PAUSED",
 		"error={:?}",
-		paused.error
+		paused.causes
 	);
 	assert!(
 		paused
-			.error
-			.as_deref()
+			.causes
+			.wait_detail()
 			.is_some_and(|error| error.ends_with(": the Tenant is being deleted")),
 		"{:?}",
-		paused.error
+		paused.causes
 	);
 	assert_eq!(json!(paused.state)["data"]["cursor"], 0);
 	cleanup(f, &url, &schema).await;
@@ -3279,7 +3282,7 @@ async fn step_until(
 	panic!(
 		"the Run did not reach the expected state: phase={} error={:?} state={:?}",
 		current.phase().as_str(),
-		current.error,
+		current.causes,
 		current.state
 	);
 }
@@ -3396,7 +3399,7 @@ async fn worker_inference_reads_the_runs_provider_credential_pin_in_the_steps_te
 		finished.phase().as_str(),
 		"COMPLETED",
 		"{:?}",
-		finished.error
+		finished.causes
 	);
 	assert_eq!(t.inferences.load(Ordering::SeqCst), 1);
 	{
@@ -5848,7 +5851,7 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 		parent_run.control.as_str(),
 		"PAUSED",
 		"the delegator's step must admit its pinned delegated model: {:?}",
-		parent_run.error
+		parent_run.causes
 	);
 	let (status, task) = request(
 		&app,
@@ -5894,7 +5897,7 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 		parent_after.control.as_str(),
 		"PAUSED",
 		"delegation must admit the delegate's own model: {:?}",
-		parent_after.error
+		parent_after.causes
 	);
 	let child_run = f
 		.store
@@ -7632,7 +7635,7 @@ async fn subnode_create_reports_a_missing_member_without_pausing_the_run(
 		run.control,
 		aidash_domain::RunControl::Active,
 		"{:?}",
-		run.error
+		run.causes
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
 	assert!(
@@ -7689,7 +7692,7 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 		run.control,
 		aidash_domain::RunControl::Active,
 		"{:?}",
-		run.error
+		run.causes
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
 	assert!(
@@ -7758,7 +7761,7 @@ async fn a_task_delegate_of_the_subnodes_task_reaches_the_model_as_not_visible(
 		run.control,
 		aidash_domain::RunControl::Active,
 		"{:?}",
-		run.error
+		run.causes
 	);
 	let Some(delegated) = rig
 		.result_of(rig.creator_run, "delegate-subnode-task")
@@ -7768,7 +7771,7 @@ async fn a_task_delegate_of_the_subnodes_task_reaches_the_model_as_not_visible(
 			"a Rejected Call records a result; phase={:?} state={} error={:?}",
 			run.phase(),
 			json!(run.state),
-			run.error
+			run.causes
 		);
 	};
 	assert!(
@@ -7847,7 +7850,7 @@ async fn task_delegate_explains_a_policy_denial_for_the_runs_own_task(
 		run.control,
 		aidash_domain::RunControl::Active,
 		"{:?}",
-		run.error
+		run.causes
 	);
 	let result = rig
 		.result_of(creator, call)
@@ -8006,14 +8009,27 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 		.await
 		.unwrap();
 	leased.state = RunState::Failed(TerminalState {});
-	leased.error = Some("JOURNAL_OPERATION_PENDING".into());
+	leased
+		.causes
+		.end(aidash_domain::run_state::TerminalCause::failed(
+			aidash_domain::run_state::TerminalKind::HarnessFailure,
+			"JOURNAL_OPERATION_PENDING",
+		));
 	let failed = f
 		.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "execution.failed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::Failed,
+		)
 		.await
 		.unwrap();
 	assert_eq!(failed.phase(), RunPhase::Failed);
-	assert_eq!(failed.error.as_deref(), Some("JOURNAL_OPERATION_PENDING"));
+	assert_eq!(
+		failed.causes.end_detail(),
+		Some("JOURNAL_OPERATION_PENDING")
+	);
 
 	for (producer, content) in [
 		(reviewer, notes[0]),
@@ -8176,12 +8192,12 @@ async fn a_cross_node_task_delegate_of_a_task_the_run_cannot_see_reaches_the_mod
 		run.control,
 		aidash_domain::RunControl::Active,
 		"{:?}",
-		run.error
+		run.causes
 	);
 	let result = rig
 		.result_of(rig.creator_run, call)
 		.await
-		.unwrap_or_else(|| panic!("a Rejected Call records a result; error {:?}", run.error));
+		.unwrap_or_else(|| panic!("a Rejected Call records a result; error {:?}", run.causes));
 	assert!(
 		result["error"]
 			.as_str()
@@ -8258,12 +8274,12 @@ async fn a_subnode_task_retried_under_a_changed_authority_reaches_the_model_as_a
 		run.control,
 		aidash_domain::RunControl::Active,
 		"{:?}",
-		run.error
+		run.causes
 	);
 	let result = rig
 		.result_of(rig.creator_run, "subnode-task-again")
 		.await
-		.unwrap_or_else(|| panic!("a Rejected Call records a result; error {:?}", run.error));
+		.unwrap_or_else(|| panic!("a Rejected Call records a result; error {:?}", run.causes));
 	assert!(
 		result["error"]
 			.as_str()
@@ -8813,7 +8829,7 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 		read.control,
 		aidash_domain::RunControl::Active,
 		"{:?}",
-		read.error
+		read.causes
 	);
 	let record = recorded_tool_result(&read, "architect-reads-subnode").unwrap();
 	assert_eq!(record["id"], json!(thread));
@@ -8867,7 +8883,7 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 			run.control,
 			aidash_domain::RunControl::Active,
 			"{call_id}: {:?}",
-			run.error
+			run.causes
 		);
 		assert!(run.recovery.paused_call.is_none());
 		assert_eq!(
@@ -8918,7 +8934,7 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 		member_run.control,
 		aidash_domain::RunControl::Active,
 		"{:?}",
-		member_run.error
+		member_run.causes
 	);
 	assert!(member_run.recovery.paused_call.is_none());
 	for call_id in [
@@ -8984,8 +9000,11 @@ async fn a_paused_subnode_member_run_can_be_cancelled(
 			Expr::value("system"),
 		)
 		.value_expr(
-			reinhardt::query::Alias::new("error"),
-			Expr::value("thread_read: an authority check refused this step"),
+			reinhardt::query::Alias::new("causes"),
+			Expr::cust(
+				"jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'person', \
+				 'detail', 'thread_read: an authority check refused this step'), true)",
+			),
 		)
 		.and_where(Expr::col("id").eq(Expr::value(member.id)))
 		.to_string(reinhardt::query::PostgresQueryBuilder);
@@ -9501,7 +9520,7 @@ fn assert_cancelled(run: &aidash_server::domain::Run) {
 		aidash_domain::RunPhase::Cancelled,
 		"the Run must end as cancelled, not failed or paused: control {:?}, error {:?}",
 		run.control,
-		run.error
+		run.causes
 	);
 	assert_eq!(run.control, aidash_domain::RunControl::Cancelled);
 }
@@ -11027,7 +11046,7 @@ async fn an_agent_registers_a_schedule_only_once_its_person_approves(
 		finished.phase().as_str(),
 		"COMPLETED",
 		"{:?}",
-		finished.error
+		finished.causes
 	);
 	let (registrant, registered_by, title): (String, Option<Uuid>, String) =
 		sqlx::query_as("SELECT requester, created_by_run_id, title FROM duties")
@@ -11243,22 +11262,27 @@ async fn stints_record_the_last_lease_holder_and_lease_recoveries(
 	assert!(worker.worker_once().await.unwrap());
 	// Lease writes pass the input ledger gate as an upgraded worker's do.
 	let lease = async |owner: Option<Uuid>| {
-		let (owner, until) = match owner {
-			Some(owner) => (
-				format!("'{owner}'"),
-				"CURRENT_TIMESTAMP + interval '5 minutes'".to_owned(),
-			),
-			None => ("NULL".to_owned(), "NULL".to_owned()),
-		};
 		let mut tx = driver.begin().await.unwrap();
 		sqlx::query("SELECT set_config('aidash.input_ledger_worker', 'true', true)")
 			.execute(&mut *tx)
 			.await
 			.unwrap();
-		sqlx::query(&format!(
-			"UPDATE task_executions SET lease_owner = {owner}, lease_until = {until} WHERE id = '{}'",
-			run.id
-		))
+		// The owner stays on the Run row; the lease clock lives in run_leases.
+		sqlx::query(
+			"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) \
+			 UPDATE task_executions SET lease_owner = $2 WHERE id = $1",
+		)
+		.bind(run.id)
+		.bind(owner)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		sqlx::query(
+			"INSERT INTO run_leases (run_id, tenant, owner, until) \
+			 SELECT id, tenant, lease_owner, CURRENT_TIMESTAMP + interval '5 minutes' \
+			 FROM task_executions WHERE id = $1 AND lease_owner IS NOT NULL",
+		)
+		.bind(run.id)
 		.execute(&mut *tx)
 		.await
 		.unwrap();

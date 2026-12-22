@@ -132,7 +132,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 				"agent_id",
 				"agent_version",
 				"control",
-				"error",
+				"causes",
 			]
 			.map(Alias::new),
 		)
@@ -148,7 +148,9 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 			"agent".into(),
 			"1.0.0".into(),
 			"PAUSED".into(),
-			"identity status unavailable".into(),
+			reinhardt::query::IntoValue::into_value(serde_json::json!({
+				"current_wait": {"kind": "identity_status", "detail": "identity status unavailable"}
+			})),
 		])
 		.to_string(PostgresQueryBuilder);
 	crate::database::native::query(&insert)
@@ -304,12 +306,27 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	let update = Query::update()
 		.table(Alias::new("task_executions"))
 		.value(Alias::new("control"), "ACTIVE")
-		.value(Alias::new("error"), None::<String>)
+		.value(Alias::new("causes"), serde_json::json!({}))
 		.value(Alias::new("lease_owner"), worker)
-		.value(Alias::new("lease_until"), now + Duration::minutes(5))
 		.and_where(Expr::col("id").eq(Expr::value(run)))
 		.to_string(PostgresQueryBuilder);
 	crate::database::native::query(&update)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let lease = Query::insert()
+		.into_table(Alias::new("run_leases"))
+		.columns(["run_id", "tenant", "owner", "until"].map(Alias::new))
+		.from_subquery(
+			Query::select()
+				.columns(["id", "tenant", "lease_owner"].map(Alias::new))
+				.expr(Expr::value(now + Duration::minutes(5)))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query(&lease)
 		.execute(&mut *tx)
 		.await
 		.unwrap();
@@ -337,7 +354,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 					"agent_version",
 					"phase",
 					"control",
-					"error",
+					"causes",
 				]
 				.map(Alias::new),
 			)
@@ -354,7 +371,13 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 				"1.0.0".into(),
 				phase.into(),
 				control.into(),
-				reinhardt::query::IntoValue::into_value(error),
+				reinhardt::query::IntoValue::into_value(
+					serde_json::to_value(aidash_domain::run_state::RunCauses {
+						current_wait: error.map(aidash_domain::run_state::CurrentWait::paused),
+						..Default::default()
+					})
+					.unwrap(),
+				),
 			])
 			.to_string(PostgresQueryBuilder);
 		crate::database::native::query(&insert)
@@ -407,7 +430,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	for id in [run, outage] {
 		let resumed = pool
 			.scoped(&scope, async |tx| {
-				Run::resume_identity_pause(tx.as_mut(), id).await
+				Run::resume_identity_pause(tx.as_mut(), id, "aidash://fixture").await
 			})
 			.await
 			.unwrap();
@@ -425,7 +448,9 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	for id in [run, outage] {
 		let row = rows.iter().find(|row| row.id == id).unwrap();
 		assert_eq!(row.control, RunControl::Paused);
-		assert_eq!(row.error.as_deref(), Some("external identity disabled"));
+		let wait = row.causes.0["current_wait"].clone();
+		assert_eq!(wait["kind"], "person");
+		assert_eq!(wait["detail"], "external identity disabled");
 		assert_eq!(row.revision, 1);
 	}
 	assert_eq!(
@@ -438,11 +463,11 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		crate::apps::execution::services::states::RunPhase::Completed
 	);
 	assert_eq!(completed.control, RunControl::Active);
-	assert_eq!(completed.error, None);
+	assert_eq!(completed.causes.0["current_wait"], serde_json::Value::Null);
 	assert_eq!(completed.revision, 0);
 	let cancelled = rows.iter().find(|row| row.id == cancelled).unwrap();
 	assert_eq!(cancelled.control, RunControl::Cancelled);
-	assert_eq!(cancelled.error.as_deref(), Some("cancelled"));
+	assert_eq!(cancelled.causes.0["current_wait"]["detail"], "cancelled");
 	assert_eq!(cancelled.revision, 0);
 	let restored = database
 		.fixture(async |tx| DashboardIdentity::find(tx, source).await)

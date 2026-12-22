@@ -12,6 +12,7 @@ pub struct PendingReferenceRelease {
 	pub operation: Uuid,
 	pub dispatch_pending: bool,
 	pub original: Value,
+	pub document_job: Value,
 }
 
 #[async_trait]

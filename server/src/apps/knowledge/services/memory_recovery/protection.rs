@@ -195,6 +195,7 @@ fn retired(error: &Error) -> bool {
 	matches!(
 		error,
 		Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::Unauthorized
 			| Error::NotFound(_)
 			| Error::TenantDeleted

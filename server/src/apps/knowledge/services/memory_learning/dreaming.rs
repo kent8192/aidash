@@ -1,0 +1,527 @@
+//! Subject pins survive enrollment, Agent and Node changes. Only explicit
+//! policy updates replace them. Usage is committed before each provider call.
+use super::*;
+use crate::database::native;
+use aidash_domain::{
+	identity::tenant_administration::{NODE_ADMINISTER, configurator_administrator},
+	memory::dreaming::{DEFAULT_DAILY_CALLS, deferral},
+};
+use reinhardt::query::{
+	ColumnRef, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
+};
+
+const ROUTES: &str = "memory_dreaming_routes";
+const USAGE: &str = "memory_dreaming_usage";
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Update {
+	scope: Target,
+	expected_revision: i64,
+	enabled: bool,
+	daily_calls: Option<i64>,
+	selection: Option<Selection>,
+}
+#[derive(Debug, Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Target {
+	Personal,
+	Node,
+	Tenant,
+	TenantDefault,
+}
+
+#[derive(Debug, Serialize, JsonSchema, Default)]
+pub(crate) struct View {
+	enabled: bool,
+	revision: i64,
+	route: Option<Route>,
+	daily_calls: i64,
+	remaining: i64,
+	deferred: Option<String>,
+	node_revision: i64,
+	tenant_revision: i64,
+	tenant_default_revision: i64,
+}
+
+#[derive(Clone)]
+pub(crate) struct Allowance {
+	pub owner: String,
+	pub limit: i64,
+}
+fn personal(access: &Access) -> String {
+	format!("subject:{}", access.identity.subject)
+}
+fn day() -> i64 {
+	Utc::now().timestamp().div_euclid(86400)
+}
+
+async fn load(access: &mut Access, owner: &str, lock: LockType) -> Result<Option<native::Row>> {
+	native::query(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(ROUTES)
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+			.and_where(Expr::col("owner").eq(owner))
+			.lock(lock)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut *access.tx)
+	.await
+}
+
+async fn remaining(access: &mut Access, owner: &str, limit: i64) -> Result<i64> {
+	let used: Option<i64> = native::query_scalar(
+		&Query::select()
+			.column("calls")
+			.from(USAGE)
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+			.and_where(Expr::col("owner").eq(owner))
+			.and_where(Expr::col("day_number").eq(day()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *access.tx)
+	.await?;
+	Ok((limit - used.unwrap_or(0)).max(0))
+}
+
+pub(crate) async fn reserve(
+	tx: &mut reinhardt::db::orm::AtomicTransaction,
+	tenant: &str,
+	allowance: &Allowance,
+) -> Result<()> {
+	let owner = &allowance.owner;
+	let today = day();
+	native::query(
+		&Query::insert()
+			.into_table(USAGE)
+			.columns(["id", "tenant", "owner", "day_number", "calls"])
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(Uuid::new_v4()))
+					.expr(Expr::value(tenant))
+					.expr(Expr::value(owner))
+					.expr(Expr::value(today))
+					.expr(Expr::value(0i64))
+					.to_owned(),
+			)
+			.on_conflict(
+				OnConflict::columns(["tenant", "owner"])
+					.do_nothing()
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	let row = native::query(
+		&Query::select()
+			.columns(["id", "day_number", "calls"])
+			.from(USAGE)
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("owner").eq(owner.as_str()))
+			.lock(LockType::Update)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut *tx)
+	.await?;
+	let used = if row.try_get::<i64>("day_number")? == today {
+		row.try_get::<i64>("calls")?
+	} else {
+		0
+	};
+	if used >= allowance.limit {
+		return Err(Error::BudgetExhausted {
+			stop: false,
+			message: "Dreaming daily allowance exhausted".into(),
+		});
+	}
+	native::query(
+		&Query::update()
+			.table(USAGE)
+			.value("calls", used + 1)
+			.value("day_number", today)
+			.and_where(Expr::col("id").eq(Expr::value(row.try_get::<Uuid>("id")?)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	Ok(())
+}
+
+async fn save(
+	access: &mut Access,
+	owner: &str,
+	expected: i64,
+	enabled: bool,
+	limit: i64,
+	choice: Option<(&Selection, &Payer)>,
+) -> Result<()> {
+	let mut insert = Query::insert();
+	insert
+		.into_table(ROUTES)
+		.columns([
+			"id",
+			"tenant",
+			"owner",
+			"revision",
+			"enabled",
+			"daily_calls",
+		])
+		.from_subquery(
+			Query::select()
+				.expr(Expr::value(Uuid::new_v4()))
+				.expr(Expr::value(&access.identity.tenant))
+				.expr(Expr::value(owner))
+				.expr(Expr::value(0i64))
+				.expr(Expr::value(true))
+				.expr(Expr::value(DEFAULT_DAILY_CALLS))
+				.to_owned(),
+		)
+		.on_conflict(
+			OnConflict::columns(["tenant", "owner"])
+				.do_nothing()
+				.to_owned(),
+		);
+	native::query(&insert.to_string(PostgresQueryBuilder))
+		.execute(&mut *access.tx)
+		.await?;
+	let mut update = Query::update();
+	update
+		.table(ROUTES)
+		.value("revision", expected.checked_add(1).ok_or(Error::Forbidden)?)
+		.value("enabled", enabled)
+		.value("daily_calls", limit)
+		.value("deferral", None::<String>)
+		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+		.and_where(Expr::col("owner").eq(owner))
+		.and_where(Expr::col("revision").eq(expected));
+	if let Some((selection, payer)) = choice {
+		update
+			.value("selection", serde_json::to_value(selection)?)
+			.value("payer", serde_json::to_value(payer)?);
+	}
+	if native::query(&update.to_string(PostgresQueryBuilder))
+		.execute(&mut *access.tx)
+		.await?
+		.rows_affected()
+		!= 1
+	{
+		return Err(Error::Conflict("Dreaming policy changed".into()));
+	}
+	Ok(())
+}
+
+pub(super) async fn configure(
+	access: &mut Access,
+	store: &Store,
+	node: &NodeName,
+	update: &Update,
+	probed: &[(RouteProbe, bool)],
+	needed: &mut Option<RouteProbe>,
+) -> Result<()> {
+	let owner = match update.scope {
+		Target::Personal => personal(access),
+		Target::Node => {
+			let resource = access.node_resource(node).await?;
+			access.require(&resource, NODE_ADMINISTER).await?;
+			format!("node:{node}")
+		}
+		target => {
+			if !configurator_administrator(
+				&access.snapshot.bundle,
+				&access.identity.subject,
+				store.deployment.as_str(),
+			) {
+				return Err(Error::Forbidden);
+			}
+			if matches!(target, Target::Tenant) {
+				"tenant".into()
+			} else {
+				"default".into()
+			}
+		}
+	};
+	let limit = update.daily_calls.unwrap_or(DEFAULT_DAILY_CALLS);
+	let subject = matches!(update.scope, Target::Personal);
+	if limit <= 0
+		|| (subject && limit > DEFAULT_DAILY_CALLS)
+		|| (!subject
+			&& update.enabled
+			&& (update.daily_calls.is_none() || update.selection.is_none()))
+	{
+		return Err(Error::Invalid(
+			"Dreaming requires a bounded daily allowance and an explicit shared route".into(),
+		));
+	}
+	let choice = if let Some(selection) = &update.selection {
+		if !subject && selection.route == Route::ChatGptPlan {
+			return Err(Error::Forbidden);
+		}
+		let model = approved_model(access, node, &selection.extraction_agent)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		let payer = probed_payer(access, store, selection, &[model], probed, needed)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		Some((selection, payer))
+	} else {
+		None
+	};
+	save(
+		access,
+		&owner,
+		update.expected_revision,
+		update.enabled,
+		limit,
+		choice.as_ref().map(|(s, p)| (*s, p)),
+	)
+	.await
+}
+
+pub(crate) async fn sharing(access: &mut Access, node: &NodeName) -> Result<(bool, bool)> {
+	let mut flags = [false; 2];
+	for (i, owner) in [format!("node:{node}"), "tenant".to_owned()]
+		.into_iter()
+		.enumerate()
+	{
+		if let Some(row) = load(access, &owner, LockType::Share).await? {
+			flags[i] = row.try_get("enabled")?;
+		}
+	}
+	Ok((flags[0], flags[1]))
+}
+
+pub(super) async fn view(access: &mut Access, node: &NodeName, store: &Store) -> Result<View> {
+	let owner = personal(access);
+	let mut view = View {
+		enabled: true,
+		daily_calls: DEFAULT_DAILY_CALLS,
+		deferred: Some("route_unavailable".into()),
+		..Default::default()
+	};
+	if let Some(row) = load(access, &owner, LockType::Share).await? {
+		view.revision = row.try_get("revision")?;
+		view.enabled = row.try_get("enabled")?;
+		view.route = row.try_get::<Option<Payer>>("payer")?.map(|p| p.route());
+		view.daily_calls = row.try_get("daily_calls")?;
+		view.deferred = row.try_get("deferral")?;
+		if let Some(s) = row.try_get::<Option<Selection>>("selection")? {
+			let live = if let Some(m) = approved_model(access, node, &s.extraction_agent).await? {
+				current_payer(access, store, &s, &[m]).await?
+			} else {
+				None
+			};
+			let pin = row.try_get::<Option<Payer>>("payer")?;
+			view.deferred = deferral(view.enabled, pin.as_ref(), live.as_ref(), view.daily_calls)
+				.map(str::to_owned)
+				.or_else(|| view.deferred.filter(|s| s == "budget_exhausted"));
+		}
+	}
+	view.remaining = remaining(access, &owner, view.daily_calls).await?;
+	if !view.enabled {
+		view.deferred = Some("disabled".into())
+	} else if view.remaining == 0 {
+		view.deferred = Some("allowance_exhausted".into())
+	} else if view.route.is_none() {
+		view.deferred = Some("route_unavailable".into())
+	}
+	for (key, revision) in [
+		(format!("node:{node}"), &mut view.node_revision),
+		("tenant".into(), &mut view.tenant_revision),
+		("default".into(), &mut view.tenant_default_revision),
+	] {
+		if let Some(row) = load(access, &key, LockType::Share).await? {
+			*revision = row.try_get("revision")?;
+		}
+	}
+	Ok(view)
+}
+
+async fn initial(
+	access: &mut Access,
+	store: &Store,
+	node: &NodeName,
+	enrollment: &Enrollment,
+) -> Result<Option<(Selection, Payer, i64)>> {
+	if let (Some(s), Some(p)) = (&enrollment.selection, &enrollment.payer) {
+		return Ok(Some((s.clone(), p.clone(), DEFAULT_DAILY_CALLS)));
+	}
+	if identity::plan_connections::held(
+		&mut *access.tx,
+		&access.identity.tenant,
+		&access.identity.subject,
+		Provider::Chatgpt,
+	)
+	.await?
+	.is_some()
+	{
+		let rows = native::query(
+			&Query::select()
+				.columns(["entry_id", "entry_version"])
+				.from("authorization_catalog")
+				.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+				.and_where(Expr::col("node").eq(node.as_str()))
+				.and_where(Expr::col("enabled").eq(true))
+				.and_where(
+					Expr::col("entry_id").in_subquery(
+						Query::select()
+							.column("id")
+							.from("registry")
+							.and_where(Expr::col("kind").eq("agent"))
+							.to_owned(),
+					),
+				)
+				.order_by("entry_id", Order::Asc)
+				.order_by("entry_version", Order::Desc)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut *access.tx)
+		.await?;
+		for row in rows {
+			let root = EntityRef {
+				id: row.try_get("entry_id")?,
+				version: row.try_get("entry_version")?,
+			};
+			let model = match approved_model(access, node, &root).await {
+				Ok(Some(model)) => model,
+				Ok(None) | Err(Error::Invalid(_)) => continue,
+				Err(e) => return Err(e),
+			};
+			let s = Selection {
+				extraction_agent: root.clone(),
+				consolidation_agent: root,
+				route: Route::ChatGptPlan,
+				external_scopes: vec![],
+				historical_drive_versions: vec![],
+			};
+			if let Some(p) = current_payer(access, store, &s, &[model]).await? {
+				return Ok(Some((s, p, DEFAULT_DAILY_CALLS)));
+			}
+		}
+	}
+	if let Some(row) = load(access, "default", LockType::Share).await?
+		&& row.try_get::<bool>("enabled")?
+	{
+		return Ok(Some((
+			row.try_get("selection")?,
+			row.try_get("payer")?,
+			DEFAULT_DAILY_CALLS.min(row.try_get("daily_calls")?),
+		)));
+	}
+	Ok(None)
+}
+
+/// Called from discovery even without an enrolled Duty. No fallback is ever
+/// considered once a concrete payer has been persisted.
+pub(crate) async fn ensure(
+	access: &mut Access,
+	store: &Store,
+	node: &NodeName,
+	current: &Enrollment,
+) -> Result<()> {
+	let owner = personal(access);
+	let row = load(access, &owner, LockType::Update).await?;
+	let mut revision = 0;
+	if let Some(row) = row {
+		if !row.try_get::<bool>("enabled")? || row.try_get::<Option<Payer>>("payer")?.is_some() {
+			return Ok(());
+		}
+		revision = row.try_get("revision")?;
+	}
+	if let Some((s, p, limit)) = initial(access, store, node, current).await? {
+		save(access, &owner, revision, true, limit, Some((&s, &p))).await?;
+	} else if revision == 0 {
+		save(access, &owner, 0, true, DEFAULT_DAILY_CALLS, None).await?;
+	}
+	Ok(())
+}
+
+pub(crate) async fn authorize(
+	store: &Store,
+	access: &mut Access,
+	node: &NodeName,
+	pin: &DutyPin,
+	scope: &str,
+) -> Result<AuthorizedDuty> {
+	if !is_person(&access.snapshot.bundle, &access.identity.subject) {
+		return Err(Error::Forbidden);
+	}
+	access.use_node(node.clone()).await?;
+	let current = memory_enrollment::read_for_dispatch(access, node).await?;
+	if current.revision != pin.revision || current.duty.unwrap_or_default() != pin.duty {
+		return Err(Error::Forbidden);
+	}
+	let owner = match scope {
+		"personal" => personal(access),
+		"node" => format!("node:{node}"),
+		"tenant" => "tenant".into(),
+		_ => return Err(Error::Forbidden),
+	};
+	let unavailable = || Error::Conflict("dreaming_route_unavailable".into());
+	let row = load(access, &owner, LockType::Share)
+		.await?
+		.ok_or_else(unavailable)?;
+	let selection = row
+		.try_get::<Option<Selection>>("selection")?
+		.ok_or_else(unavailable)?;
+	let payer = row
+		.try_get::<Option<Payer>>("payer")?
+		.ok_or_else(unavailable)?;
+	let root = match pin.stage {
+		LearningStage::Extraction => &selection.extraction_agent,
+		LearningStage::Consolidation => &selection.consolidation_agent,
+	};
+	let model = approved_model(access, node, root)
+		.await?
+		.ok_or_else(unavailable)?;
+	let live = match current_payer(access, store, &selection, std::slice::from_ref(&model)).await {
+		Ok(payer) => payer,
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Plan(_)
+			| Error::CredentialForbidden(_),
+		) => {
+			return Err(unavailable());
+		}
+		Err(error) => return Err(error),
+	};
+	let limit = row.try_get("daily_calls")?;
+	if deferral(row.try_get("enabled")?, Some(&payer), live.as_ref(), limit).is_some() {
+		return Err(unavailable());
+	}
+	let tenant = access.identity.tenant.clone();
+	let root_subject = access.identity.subject.clone();
+	if !pin.duty.is_nil() {
+		let duty = duties_repo::load(&mut *access.tx, &tenant, pin.duty, false)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		if duty.halt.is_some()
+			|| duty.requester != root_subject
+			|| duty.credential_id != access.identity.credential_id
+		{
+			return Err(Error::Forbidden);
+		}
+	}
+	Ok(AuthorizedDuty {
+		external_scopes: current
+			.selection
+			.map(|s| s.external_scopes)
+			.unwrap_or_default(),
+		pin: pin.clone(),
+		payer,
+		model,
+		charge: identity::budgets::Charge {
+			tenant,
+			node: node.as_str().to_owned(),
+			root_subject,
+			duty: pin.duty,
+		},
+		allowance: Some(Allowance { owner, limit }),
+	})
+}
+
+#[cfg(test)]
+mod tests;

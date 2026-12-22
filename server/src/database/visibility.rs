@@ -160,6 +160,7 @@ fn mark_stale(task: tokio::task::Id, epoch: Option<i64>) -> bool {
 }
 
 fn pending() -> FrameworkError {
+	super::contention::refused_by_aidash("atomic_visibility");
 	DatabaseError::new(
 		DatabaseErrorKind::Transaction,
 		"atomic transaction visibility pending; retry after recovery",
@@ -414,21 +415,12 @@ impl VisibilityEpoch {
 	/// is waited out.
 	pub async fn resume(&mut self, store: &crate::store::Store) -> Result<()> {
 		self.same_task();
-		let mut delay = Duration::from_millis(250);
-		let epoch = loop {
-			match exempt(read(&store.control_pool)).await {
-				Ok(epoch) => break epoch,
-				Err(Error::TransactionPending) => {
-					tokio::time::sleep(Duration::from_millis(250)).await;
-				}
-				Err(error) if error.is_transient_database() => {
-					tracing::warn!(%error, "retrying the visibility check after a transient database error");
-					tokio::time::sleep(delay).await;
-					delay = delay.saturating_mul(2).min(Duration::from_secs(2));
-				}
-				Err(error) => return Err(error),
-			}
-		};
+		let epoch = super::retry::until(
+			"visibility_check",
+			|error| matches!(error, Error::TransactionPending) || error.is_transient_database(),
+			|| exempt(read(&store.control_pool)),
+		)
+		.await?;
 		let remembered = self.commit_epoch;
 		let was_stale = self
 			.update(|holder| {
@@ -469,4 +461,77 @@ async fn read(pool: &crate::database::native::Pool) -> Result<i64> {
 	let epoch = share_in(tx.as_mut()).await;
 	let _ = tx.rollback().await;
 	epoch?.ok_or(Error::TransactionPending)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::{run_owner, run_root};
+	use aidash_application::{
+		task_group::{ExpectedVisibilityEpoch, spawn_isolated_with_epoch},
+		tenancy::TEST_FIXTURE,
+	};
+	use rstest::rstest;
+
+	/// A correlated child compares its transactions and its autocommit
+	/// statements with the epoch its parent passed on. Swallowing the refusal
+	/// does not make its outcome adoptable.
+	#[rstest]
+	#[tokio::test]
+	#[allow(clippy::disallowed_methods)] // An autocommit statement needs the plain connection.
+	async fn a_child_refuses_database_work_after_its_parents_epoch_moved(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		let _serial = crate::database::disposal::test_lock().await;
+		let pool = db.pool().await;
+		let expected = read(&pool).await.unwrap();
+		let child = |expected: i64| {
+			let pool = pool.clone();
+			run_owner(run_root(async move |outside| {
+				spawn_isolated_with_epoch(outside, ExpectedVisibilityEpoch(expected), async move {
+					let statement = Query::select()
+						.expr(Expr::value(1_i32))
+						.to_string(PostgresQueryBuilder);
+					let begun = match pool.begin(&TEST_FIXTURE).await {
+						Ok(tx) => tx.rollback().await,
+						Err(error) => Err(error),
+					};
+					let autocommit = pool
+						.connection()
+						.fetch_one(&statement, vec![])
+						.await
+						.map(|_| ());
+					(begun, autocommit)
+				})
+				.join()
+				.await
+			}))
+		};
+
+		let fresh = child(expected).await;
+		fresh.value.0.as_ref().unwrap();
+		fresh.value.1.as_ref().unwrap();
+		assert!(!fresh.visibility_stale);
+
+		let advance = Query::update()
+			.table(Alias::new("atomic_gate"))
+			.value_expr(
+				Alias::new("commit_epoch"),
+				Expr::col("commit_epoch").add(Expr::value(1_i64)),
+			)
+			.and_where(Expr::col("singleton").eq(true))
+			.to_string(PostgresQueryBuilder);
+		db.owner_connection.execute(&advance, vec![]).await.unwrap();
+
+		let stale = child(expected).await;
+		let begun = stale.value.0.as_ref().unwrap_err();
+		assert!(begun.has_database_code(VISIBILITY_CHANGED_CODE), "{begun}");
+		assert!(
+			stale.value.1.is_err(),
+			"an autocommit statement is refused as well"
+		);
+		assert!(stale.into_fresh().is_err());
+	}
 }

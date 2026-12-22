@@ -120,7 +120,7 @@ pub async fn list(
 				for row in rows {
 					match require(scope, &row, "agent_incident.read").await {
 						Ok(()) => visible.push(row),
-						Err(Error::Forbidden) => {}
+						Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
 						Err(error) => return Err(error),
 					}
 					if visible.len() == 100 {

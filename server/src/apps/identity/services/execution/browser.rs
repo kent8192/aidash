@@ -24,6 +24,10 @@ impl WorkerAuthority {
 		Arc::new(Host {
 			store: store.clone(),
 			access: self.access.clone(),
+			authority: WorkerAuthority {
+				access: self.access.clone(),
+				remote: self.remote.clone(),
+			},
 			run: run.clone(),
 			local: self.remote.is_none() && run.is_local(store.deployment.as_str()),
 		})
@@ -33,6 +37,8 @@ impl WorkerAuthority {
 struct Host {
 	store: Store,
 	access: Arc<RwLock<AuthoritySlot>>,
+	/// The same lease, for Pod work it runs released.
+	authority: WorkerAuthority,
 	run: Run,
 	local: bool,
 }
@@ -81,26 +87,53 @@ impl Host {
 impl BrowserHost for Host {
 	// Each read runs in its own short transaction under the Run's lease, committed before any
 	// Pod call.
-	async fn pod(&self) -> Result<Option<PodContext>> {
+	async fn pod(&self, outside: &mut aidash_application::OutsideTx) -> Result<Option<PodContext>> {
 		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
 		let tenant = self.access.read().await.identity().tenant.clone();
 		pods::require_app_writable_storage(&self.store, &tenant, self.run.metadata().task_id)
 			.await?;
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
-		let result = async {
-			let context =
-				pods::tool_context(&self.store, &mut access, &self.run.metadata()).await?;
-			// The browser is one of the Run's Pod sessions: the Read Recheck rechecks the
-			// Run's chain for it and stops it with the Run's other sessions on withdrawal.
-			if let Some(context) = &context {
-				pod_sessions::register_stdio(&mut access, self.run.id, context.scratch_space_id())
+		let mut rounds = super::OutsideRounds::default();
+		let attempted = loop {
+			let placed = rounds.take();
+			let attempt = async {
+				let outer = self.access.read().await;
+				let mut access = Access::under_lease(outer.active_ref()?).await?;
+				let result = async {
+					let context = pods::context_under_lease(
+						&self.store,
+						&mut access,
+						&self.run.metadata(),
+						placed.as_ref(),
+						pods::space_refused,
+					)
 					.await?;
+					// The browser is one of the Run's Pod sessions: the Read Recheck
+					// rechecks the Run's chain for it and stops it with the Run's
+					// other sessions on withdrawal.
+					if let Some(context) = &context {
+						pod_sessions::register_stdio(
+							&mut access,
+							self.run.id,
+							context.scratch_space_id(),
+						)
+						.await?;
+					}
+					Ok(context)
+				}
+				.await;
+				access.finish(result).await
 			}
-			Ok(context)
-		}
-		.await;
-		let Some(mut context) = access.finish(result).await? else {
+			.await;
+			if let std::ops::ControlFlow::Break(attempted) = self
+				.authority
+				.settle_outside(outside, &mut rounds, &self.store, &self.run, None, attempt)
+				.await
+			{
+				break attempted;
+			}
+		};
+		let context = attempted?;
+		let Some(mut context) = context else {
 			return Ok(None);
 		};
 		// Only the browser needs this credential, so only it is issued one (#1822).

@@ -262,7 +262,9 @@ impl ToolTransport for HttpTools {
 				// to the broker: the endpoint must still be one this call may use.
 				let endpoint_client = match self.client(endpoint) {
 					Ok(client) => client,
-					Err(Error::Forbidden) => return Ok(tool_policy_refusal()),
+					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+						return Ok(tool_policy_refusal());
+					}
 					Err(error) => return Err(error),
 				};
 				if let Some(resource) = oauth_connection {
@@ -618,7 +620,7 @@ pub(crate) fn tool_service_failure(error: Error, replay_safe: bool) -> Result<Va
 				Ok(json!({"error":detail}))
 			}
 		}
-		Error::Forbidden => Ok(tool_policy_refusal()),
+		Error::Forbidden | Error::ForbiddenBecause(_) => Ok(tool_policy_refusal()),
 		other => Err(other),
 	}
 }

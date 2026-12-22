@@ -1,6 +1,7 @@
 use super::{MAX_RUNNER_RESPONSE_BYTES, RunnerHttp};
 use aidash_application::ports::capabilities::execution_pod::*;
 use aidash_application::upstream::Service;
+use aidash_runner_protocol::task::{BackgroundEnded, OperationRequest, Stopped, Usage};
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -12,11 +13,11 @@ const STOP_POLL: Duration = Duration::from_millis(300);
 
 fn pod_timeout(path: &str, body: &Value) -> Duration {
 	let seconds = match path {
-		// The preview start waits 60 s (runner/execution_pod.py:2638).
+		// The preview start waits 60 s.
 		"/v2/previews/start" => 75,
-		// The stdio process starts within a 300 s window (runner/execution_pod.py:2498).
+		// The stdio process starts within a 300 s window.
 		"/v2/mcp/start" => 315,
-		// The Runner gives the exchange timeout + 10 s (runner/execution_pod.py:2535).
+		// The Runner gives the exchange timeout + 10 s.
 		"/v2/mcp/call" => body
 			.get("timeout_seconds")
 			.and_then(Value::as_u64)
@@ -26,14 +27,14 @@ fn pod_timeout(path: &str, body: &Value) -> Duration {
 		"/v2/browser/start" => 120,
 		"/v2/browser/call" => 180,
 		"/v2/browser/state" | "/v2/browser/stop" => 60,
-		// These routes share the 60 s stop loop (runner/execution_pod.py:2287).
+		// These routes share the 60 s stop loop.
 		"/v2/runs/stop" | "/v2/mcp/stop_run" | "/v2/runs/stop_sessions" | "/v2/python/stop" => 75,
-		// Python start/cell cover Kubernetes lookup via kube() (runner/control.py:420).
+		// Python start/cell cover Kubernetes lookup via kube().
 		"/v2/python/start" | "/v2/python/cell" => 60,
-		// Pod creation includes the 1800 s readiness wait (runner/execution_pod.py:1017, ADR 0113).
+		// Pod creation includes the 1800 s readiness wait (ADR 0113).
 		"/v2/layer/checkpoint" | "/v2/layer/prune" | "/v2/files/usage" => 1900,
 		path if path.starts_with("/v2/pods/") => 1900,
-		// The default covers the 45 s kube() deadline (runner/control.py:420).
+		// The default covers the 45 s kube() deadline.
 		_ => 60,
 	};
 	Duration::from_secs(seconds)
@@ -194,10 +195,6 @@ impl RunnerHttp {
 		outside: &mut aidash_application::OutsideTx,
 		scratch_space_id: uuid::Uuid,
 	) -> Result<u64> {
-		#[derive(serde::Deserialize)]
-		struct Usage {
-			bytes: u64,
-		}
 		let usage: Usage = self
 			.pod_call(
 				outside,
@@ -217,11 +214,7 @@ impl RunnerHttp {
 		operation_id: &str,
 		pod_uid: Option<&str>,
 	) -> Result<bool> {
-		#[derive(serde::Deserialize)]
-		struct Evidence {
-			ended: bool,
-		}
-		let evidence: Evidence = self
+		let evidence: BackgroundEnded = self
 			.pod_call(
 				outside,
 				"/v2/background/ended",
@@ -241,12 +234,7 @@ impl RunnerHttp {
 		scratch_space_id: &str,
 		run_id: &str,
 	) -> Result<()> {
-		#[derive(serde::Deserialize)]
-		struct Confirmation {
-			#[serde(rename = "stopped")]
-			_stopped: Vec<String>,
-		}
-		let _: Confirmation = self
+		let _: Stopped = self
 			.pod_call(
 				outside,
 				"/v2/runs/stop_sessions",
@@ -512,7 +500,13 @@ impl RunnerHttp {
 		operation_id: &str,
 	) -> Result<()> {
 		let mut reply: CommandResult = self
-			.pod_call(outside, path, &json!({"operation_id":operation_id}))
+			.pod_call(
+				outside,
+				path,
+				&OperationRequest {
+					operation_id: operation_id.to_owned(),
+				},
+			)
 			.await?;
 		let deadline = tokio::time::Instant::now() + STOP_CONFIRMATION;
 		loop {
@@ -632,7 +626,9 @@ impl ExecutionPodRuntime for RunnerHttp {
 		self.pod_call(
 			outside,
 			"/v2/commands/result",
-			&json!({"operation_id":operation_id}),
+			&OperationRequest {
+				operation_id: operation_id.to_owned(),
+			},
 		)
 		.await
 	}
@@ -672,7 +668,9 @@ impl ExecutionPodRuntime for RunnerHttp {
 		self.pod_call(
 			outside,
 			"/v2/commands/stop",
-			&json!({"operation_id":operation_id}),
+			&OperationRequest {
+				operation_id: operation_id.to_owned(),
+			},
 		)
 		.await
 	}
@@ -696,7 +694,9 @@ impl ExecutionPodRuntime for RunnerHttp {
 		self.pod_call(
 			outside,
 			"/v2/background/stop",
-			&json!({"operation_id":operation_id}),
+			&OperationRequest {
+				operation_id: operation_id.to_owned(),
+			},
 		)
 		.await
 	}
@@ -714,10 +714,6 @@ impl ExecutionPodRuntime for RunnerHttp {
 		run_id: &str,
 		reason: RunStopReason,
 	) -> Result<Vec<String>> {
-		#[derive(serde::Deserialize)]
-		struct Stopped {
-			stopped: Vec<String>,
-		}
 		let result: Stopped = self
 			.pod_call(
 				outside,
@@ -1265,3 +1261,6 @@ mod timeout_tests {
 		}
 	}
 }
+
+#[cfg(test)]
+mod contracts;

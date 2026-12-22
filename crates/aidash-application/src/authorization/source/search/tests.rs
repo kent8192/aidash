@@ -183,12 +183,7 @@ fn operation() -> Operation {
 			inputs_digest: digest(&json!(inputs)),
 		},
 		inputs,
-		query: format!(
-			"{}\n{}\n{}",
-			task().title,
-			task().description,
-			message().content
-		),
+		query: "input text\ntitle\nintent".into(),
 		max_tokens: 8192,
 		metadata: json!({}),
 	}
@@ -1055,6 +1050,7 @@ async fn a_live_native_memory_attempt_waits_without_spending_an_outage_retry(
 #[case("revision")]
 #[case("input")]
 #[case("query")]
+#[case("retired_query_order")]
 #[case("input_digest")]
 #[case("receiver")]
 #[tokio::test]
@@ -1066,6 +1062,8 @@ async fn current_authority_and_complete_input_boundary_precede_journal_or_provid
 	let mut op = operation();
 	if denied == "query" {
 		op.query = "forged query".into();
+	} else if denied == "retired_query_order" {
+		op.query = "title\nintent\ninput text".into();
 	} else if denied == "input_digest" {
 		op.boundary.inputs_digest = "forged inputs".into();
 	}
