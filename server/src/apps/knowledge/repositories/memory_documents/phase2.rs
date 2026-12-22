@@ -45,6 +45,7 @@ use uuid::Uuid;
 pub(crate) mod candidates;
 pub(crate) mod fences;
 mod publish;
+use fences::Admission;
 pub(crate) use fences::{admit, delete_inputs, delivered};
 pub(crate) use publish::record;
 
@@ -362,10 +363,15 @@ pub(crate) async fn refresh_canonical(
 async fn episode_summary(tx: &mut Tx, job: &Job) -> Result<Option<(String, Sources)>> {
 	let audience = Audience::new(&job.scope, &[]);
 	let gathered = gather(tx, job).await?;
-	for episode in gathered.docs.iter().rev() {
-		if episode.doc_kind != "episode" || episode.revoked {
-			continue;
-		}
+	// A Tenant also learns from the episodes that its Nodes may share.
+	let mut episodes: Vec<&Document> = gathered
+		.docs
+		.iter()
+		.chain(&gathered.external_docs)
+		.filter(|doc| doc.doc_kind == "episode" && !doc.revoked)
+		.collect();
+	episodes.sort_by_key(|episode| std::cmp::Reverse(age(episode)));
+	for episode in episodes {
 		let Some(summary) = episode.metadata.0["summary"]
 			.as_str()
 			.and_then(sanitize_summary)
@@ -583,6 +589,10 @@ async fn run_job(pool: &Pool, job: Job) -> Result<(Attempt, candidates::DraftSta
 	let mut tx = pool.begin(&tenant).await?;
 	let mut input = gather(&mut tx, &job).await?;
 	tx.commit().await?;
+	if input.undecided {
+		// Nothing was written, so a topic that waits for its rebuild still waits.
+		return Ok((Attempt::Withdrawn, candidates::DraftStatus::Skipped));
+	}
 	let signal = std::mem::take(&mut input.signal);
 	let pages = tokio::task::spawn_blocking(move || signal.consolidate())
 		.await
@@ -604,6 +614,8 @@ struct Input {
 	docs: Vec<Document>,
 	external_docs: Vec<Document>,
 	read: Sources,
+	// Whether an input was left out that can turn out to be valid.
+	undecided: bool,
 	signal: Signal,
 	// Titles and summaries are copied to every part and to the index, so each
 	// one carries the sources of the document it came from.
@@ -611,6 +623,7 @@ struct Input {
 	title_sources: Sources,
 	// The summary of the newest episode, and the one that the topic had before.
 	summary: Option<(String, Sources)>,
+	summary_age: Option<(DateTime<Utc>, Uuid)>,
 	topic_summary: Option<(String, Sources)>,
 	verified_summary: Option<(DateTime<Utc>, String, Sources)>,
 	contributing_nodes: BTreeSet<String>,
@@ -656,13 +669,29 @@ fn scoped_query(job: &Job) -> reinhardt::query::SelectStatement {
 	}
 	q
 }
+/// The order in which episodes were learned, whatever scope they belong to.
+fn age(episode: &Document) -> (DateTime<Utc>, Uuid) {
+	(episode.created_at, episode.id)
+}
 impl Input {
+	/// Whether the rebuild may use an input. One that cannot be decided now stops
+	/// the rebuild, because a topic that is built without it loses it.
+	fn admits(&mut self, admission: Admission) -> bool {
+		self.undecided |= admission == Admission::Undecided;
+		admission == Admission::Granted
+	}
 	fn retitle(&mut self, title: String, sources: &Sources) {
 		self.title = title;
 		self.title_sources = sources.clone();
 	}
-	fn summarize(&mut self, meta: &Value, sources: &Sources) {
-		if let Some(summary) = meta["summary"].as_str().and_then(sanitize_summary) {
+	fn summarize(&mut self, episode: &Document, sources: &Sources) {
+		let age = age(episode);
+		if self.summary_age.is_none_or(|newest| newest < age)
+			&& let Some(summary) = episode.metadata.0["summary"]
+				.as_str()
+				.and_then(sanitize_summary)
+		{
+			self.summary_age = Some(age);
 			self.summary = Some((summary, sources.clone()));
 		}
 	}
@@ -762,12 +791,12 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 			// Another source of these edits can be withdrawn by now.
 			let mut kept = vec![];
 			for edit in stored_edits(&doc, &Sources::new())? {
-				let usable = if tenant_dreaming {
+				let admission = if tenant_dreaming {
 					candidates::sources_shareable(tx, &job.tenant, &edit.2).await?
 				} else {
-					admit(tx, &job.tenant, &edit.2, subject(&job.scope), false).await?
+					fences::decide(tx, &job.tenant, &edit.2, subject(&job.scope), false).await?
 				};
-				if usable {
+				if input.admits(admission) {
 					kept.push(edit);
 				}
 			}
@@ -777,7 +806,7 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 		if !doc.revoked {
 			let refs = sources(tx, &doc).await?;
 			if tenant_dreaming
-				&& !candidates::tenant_shareable(tx, &job.tenant, &doc, &refs).await?
+				&& !input.admits(candidates::tenant_shareable(tx, &job.tenant, &doc, &refs).await?)
 			{
 				// Never leak unshared personal, Node-only grant, or restricted
 				// documents into Tenant Dreaming outputs or candidates.
@@ -792,7 +821,7 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 					.or_else(|| meta["action"].as_str().and_then(sanitize_title))
 					.unwrap_or_else(|| doc.title.clone());
 				input.retitle(title, &refs);
-				input.summarize(meta, &refs);
+				input.summarize(&doc, &refs);
 				note_origin_nodes(&mut input, meta);
 				let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
 				let run = serde_json::from_value(meta["origin_run_id"].clone())?;
@@ -865,7 +894,8 @@ async fn confirm(
 			continue;
 		}
 		let refs: Sources = a.inherited_provenance.0.iter().copied().collect();
-		if !admit(tx, &job.tenant, &refs, subject(&job.scope), false).await? {
+		let admission = fences::decide(tx, &job.tenant, &refs, subject(&job.scope), false).await?;
+		if !input.admits(admission) {
 			continue;
 		}
 		input.read.extend(&refs);
@@ -944,7 +974,7 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 			continue;
 		}
 		let refs = sources(tx, &doc).await?;
-		if !candidates::tenant_shareable(tx, &job.tenant, &doc, &refs).await? {
+		if !input.admits(candidates::tenant_shareable(tx, &job.tenant, &doc, &refs).await?) {
 			continue;
 		}
 		let meta = &doc.metadata.0;
@@ -957,7 +987,7 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 				.unwrap_or_else(|| doc.title.clone());
 			input.retitle(title, &refs);
 		}
-		input.summarize(meta, &refs);
+		input.summarize(&doc, &refs);
 		covered_nodes.insert(node_name.clone());
 		input.contributing_nodes.insert(node_name);
 		input.read.extend(&refs);
@@ -992,7 +1022,9 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 		// The Node may not have rebuilt this topic yet. Only its edits are left,
 		// and the Tenant would miss them until the topic changes again.
 		let waiting = awaits_rebuild(&doc);
-		if !waiting && !candidates::tenant_shareable(tx, &job.tenant, &doc, &refs).await? {
+		if !waiting
+			&& !input.admits(candidates::tenant_shareable(tx, &job.tenant, &doc, &refs).await?)
+		{
 			continue;
 		}
 		let meta = &doc.metadata.0;
@@ -1000,7 +1032,8 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 			let mut edits = vec![];
 			if meta["edits"].is_array() {
 				for edit in stored_edits(&doc, &refs)? {
-					if candidates::sources_shareable(tx, &job.tenant, &edit.2).await? {
+					if input.admits(candidates::sources_shareable(tx, &job.tenant, &edit.2).await?)
+					{
 						edits.push(edit);
 					}
 				}

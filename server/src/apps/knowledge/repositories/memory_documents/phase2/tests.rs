@@ -1390,8 +1390,80 @@ async fn confirmation(
 	amendment
 }
 
+/// A Tenant learns from its own episodes and from those that its Nodes may share.
+/// A summary that is chosen again comes from the same ones as in a synthesis.
+#[rstest]
+#[case::from_the_tenant([true, false])]
+#[case::from_a_node([false, true])]
+#[tokio::test]
+async fn a_tenant_summary_comes_from_the_newest_episode_that_it_may_use(
+	#[case] on_a_node: [bool; 2],
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let path = "topics/release.md";
+	let target = job(MemoryScope::Tenant, path);
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	seed_authorization_bundle(&mut tx).await;
+	enable_tenant_dreaming(&mut tx).await;
+	let edited = typed_source(&mut tx, "tenant", false).await.unwrap();
+	let mut topic = Address {
+		tenant: TENANT,
+		scope: &target.scope,
+		path: &DocumentPath::parse(path).unwrap(),
+	}
+	.row(DocumentKind::Topic, "Release", &block("checks", "Sign off"));
+	topic.metadata = json!({"topic":path, "summary":"cleared wording"}).into();
+	Document::objects()
+		.insert_with_executor(&mut *tx, &topic)
+		.await
+		.unwrap();
+	record(&mut tx, &topic, None, &[edited].into())
+		.await
+		.unwrap();
+	let mut newest = edited;
+	for (node, summary) in on_a_node
+		.into_iter()
+		.zip(["older episode", "newer episode"])
+	{
+		let (scope, kind) = if node {
+			(MemoryScope::Node(NodeName::derived(TENANT)), "node")
+		} else {
+			(MemoryScope::Tenant, "tenant")
+		};
+		newest = typed_source(&mut tx, kind, false).await.unwrap();
+		let mut doc = episode(&mut tx, &job(scope, path), [newest].into(), "note")
+			.await
+			.unwrap();
+		doc.metadata.0["summary"] = json!(summary);
+		Document::objects()
+			.save_with_executor(&mut *tx, &doc)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	refresh_canonical(&mut tx, &topic, None).await.unwrap();
+	let first = active(&mut tx, &target).await.unwrap();
+	assert_eq!(first.metadata.0["summary"], "newer episode");
+	assert_eq!(
+		sources(&mut tx, &first).await.unwrap(),
+		[edited, newest].into()
+	);
+	tx.rollback().await.unwrap();
+
+	sweep(&pool).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let synthesized = active(&mut tx, &target).await.unwrap();
+	assert!(synthesized.revision > topic.revision);
+	assert_eq!(synthesized.metadata.0["summary"], "newer episode");
+}
+
 /// A person confirms a section without changing it. The section existed before,
-/// so it stays as an ordinary edit once only the confirmation is withdrawn.
+/// so it stays as an ordinary edit once only the confirmation is withdrawn. A
+/// rebuild that meets another withdrawal halfway waits, and keeps the section.
 #[rstest]
 #[tokio::test]
 async fn a_section_outlives_the_source_of_its_confirmation(#[future] database: DatabaseFixture) {
@@ -1401,6 +1473,9 @@ async fn a_section_outlives_the_source_of_its_confirmation(#[future] database: D
 	let target = job(scope.clone(), "topics/release.md");
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let edited = source(&mut tx).await.unwrap();
+	let shared = sharing_grant(&mut tx, edited, "node", Some(&NodeName::derived(TENANT)))
+		.await
+		.unwrap();
 	let created = Address {
 		tenant: TENANT,
 		scope: &scope,
@@ -1453,6 +1528,37 @@ async fn a_section_outlives_the_source_of_its_confirmation(#[future] database: D
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
+
+	// Only the ledger has the end of this unrelated sharing so far.
+	let mut unsharing = pool.begin(&tenant).await.unwrap();
+	withdraw(
+		&mut unsharing,
+		TENANT,
+		edited.source_id,
+		Kind::Unshare {
+			grant_id: shared.grant_id.unwrap(),
+		},
+	)
+	.await
+	.unwrap();
+	sweep(&pool).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	assert!(active(&mut tx, &target).await.is_err());
+	let waiting = documents(&mut tx, TENANT, vec![shown.id])
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert!(awaits_rebuild(&waiting));
+	let kept = stored_edits(&waiting, &Sources::new()).unwrap();
+	assert!(
+		kept.iter()
+			.any(|(_, text, from)| text.contains("Run checks") && *from == [edited].into()),
+		"{kept:?}"
+	);
+	tx.commit().await.unwrap();
+	unsharing.commit().await.unwrap();
+
 	sweep(&pool).await.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let rebuilt = active(&mut tx, &target).await.unwrap();
@@ -1461,11 +1567,18 @@ async fn a_section_outlives_the_source_of_its_confirmation(#[future] database: D
 		"{}",
 		rebuilt.body
 	);
-	assert_eq!(rebuilt.verification, "unverified");
+	assert!(rebuilt.body.contains("Tag after the build"));
+	assert!(!rebuilt.body.contains("[Verified]"), "{}", rebuilt.body);
+	assert_eq!(rebuilt.metadata.0["confirmed"], json!({}));
+	// The independent episode is the only evidence now.
+	assert_eq!(rebuilt.verification, "recorded");
 	assert_eq!(
 		sources(&mut tx, &rebuilt).await.unwrap(),
 		[edited, learned].into()
 	);
+	let listed = active(&mut tx, &job(scope, INDEX_PATH)).await.unwrap().body;
+	assert!(listed.contains(&target.path), "{listed}");
+	assert!(!listed.contains("[Verified]"), "{listed}");
 }
 
 /// The body of a revoked document can hold withdrawn text.

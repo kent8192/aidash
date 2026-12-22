@@ -88,6 +88,17 @@ pub(crate) async fn histories(
 	}
 	Ok(intact)
 }
+/// Whether text may be used that rests on a set of sources. The worst source
+/// decides.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Admission {
+	Granted,
+	/// The database and the external ledger differ, as they do while a withdrawal
+	/// is being stored. Nobody may read the text now, but it can be valid later,
+	/// so its records must not be dropped.
+	Undecided,
+	Refused,
+}
 pub(crate) async fn admit(
 	tx: &mut Tx,
 	tenant: &str,
@@ -95,11 +106,20 @@ pub(crate) async fn admit(
 	reader: Option<&str>,
 	lock: bool,
 ) -> Result<bool> {
+	Ok(decide(tx, tenant, refs, reader, lock).await? == Admission::Granted)
+}
+pub(super) async fn decide(
+	tx: &mut Tx,
+	tenant: &str,
+	refs: &Sources,
+	reader: Option<&str>,
+	lock: bool,
+) -> Result<Admission> {
 	if tx.pool().memory_recovery().is_none() {
 		return Err(Error::SemanticUnavailable);
 	}
 	if refs.is_empty() {
-		return Ok(true);
+		return Ok(Admission::Granted);
 	}
 	let mut q = Query::select();
 	q.columns(["id", "source_revision", "fence_epoch"])
@@ -139,19 +159,26 @@ pub(crate) async fn admit(
 			.map(|g| (g.id, g))
 			.collect()
 	};
-	Ok(refs.iter().all(|r| {
-		revisions.get(&r.source_id) == Some(&r.source_revision)
-			&& histories
-				.get(&r.source_id)
-				.is_some_and(|kinds| !kinds.iter().any(|k| denies(k, r, reader)))
-			&& r.grant_id.is_none_or(|id| {
-				grants.get(&id).is_some_and(|g| {
-					g.revoked_at.is_none()
-						&& g.source_id == r.source_id
-						&& g.source_revision == r.source_revision
-				})
-			})
-	}))
+	Ok(refs
+		.iter()
+		.map(|r| {
+			let live = revisions.get(&r.source_id) == Some(&r.source_revision)
+				&& r.grant_id.is_none_or(|id| {
+					grants.get(&id).is_some_and(|g| {
+						g.revoked_at.is_none()
+							&& g.source_id == r.source_id
+							&& g.source_revision == r.source_revision
+					})
+				});
+			match histories.get(&r.source_id) {
+				_ if !live => Admission::Refused,
+				None => Admission::Undecided,
+				Some(kinds) if kinds.iter().any(|k| denies(k, r, reader)) => Admission::Refused,
+				Some(_) => Admission::Granted,
+			}
+		})
+		.max()
+		.unwrap_or(Admission::Granted))
 }
 
 /// Only the host's delivery record contributes. In particular do not expand
