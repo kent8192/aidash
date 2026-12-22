@@ -12,13 +12,20 @@ pub(crate) async fn prepare(
 	operation: &Operation,
 	binding: &Binding,
 ) -> Result<Record> {
-	aidash_application::semantic::remote_journal::prepare(
-		&crate::bootstrap::semantic_journal_repository(store, scope.clone()),
-		operation,
-		binding,
+	use crate::apps::knowledge::repositories::remote_journal;
+	remote_journal::run_settlement(
+		"remote_journal_prepare",
+		remote_journal::SETTLE_POLICY,
+		|deadline| async move {
+			let repository = crate::bootstrap::semantic_journal_repository(store, scope.clone())
+				.with_deadline(deadline);
+			aidash_application::semantic::remote_journal::prepare(&repository, operation, binding)
+				.await
+				.map(Into::into)
+				.map_err(Into::into)
+		},
 	)
 	.await
-	.map(Into::into)
 	.map_err(Into::into)
 }
 pub(crate) async fn bound(

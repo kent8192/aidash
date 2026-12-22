@@ -508,6 +508,72 @@ impl BlobStore for ObservedBlobs {
 		self.calls.fetch_add(1, Ordering::SeqCst);
 		self.inner.delete_tenant(tenant).await
 	}
+	async fn put_if_absent_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		size: u64,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+		input: aidash_application::ports::blob_store::BlobReader,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
+		self.inner
+			.put_if_absent_at(io, tenant, digest, size, generation, input)
+			.await
+	}
+	async fn get_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+		range: Option<std::ops::Range<u64>>,
+	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
+		self.inner
+			.get_at(io, tenant, digest, generation, range)
+			.await
+	}
+	async fn exists_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> aidash_application::Result<bool> {
+		self.inner.exists_at(io, tenant, digest, generation).await
+	}
+	async fn delete_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> aidash_application::Result<()> {
+		self.inner.delete_at(io, tenant, digest, generation).await
+	}
+	async fn stage_stream_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		input: aidash_application::ports::blob_store::BlobReader,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::StagedBlob> {
+		self.inner.stage_stream_at(io, tenant, input).await
+	}
+	async fn publish_staged_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		staged: aidash_application::ports::blob_store::StagedBlob,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
+		self.inner.publish_staged_at(io, staged, generation).await
+	}
+	async fn abort_staged_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		staged: aidash_application::ports::blob_store::StagedBlob,
+	) -> aidash_application::Result<()> {
+		self.inner.abort_staged_at(io, staged).await
+	}
 }
 
 async fn try_policy_lock(db: &DatabaseFixture) -> Result<i64> {

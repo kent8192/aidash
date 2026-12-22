@@ -13,6 +13,9 @@ struct Sessions {
 
 #[async_trait]
 impl JournalSessions for Sessions {
+	async fn create(&mut self, _: Uuid, _: &str) -> Result<Uuid> {
+		Ok(Uuid::new_v4())
+	}
 	async fn load(&mut self, run: Uuid) -> Result<Option<Session>> {
 		Ok(self.rows.get(&run).cloned())
 	}

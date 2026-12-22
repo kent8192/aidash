@@ -220,6 +220,22 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 		)
 		.await;
 
+	let delivery_pin =
+		crate::apps::identity::repositories::provider_credentials::delivery_credential(
+			&access.store,
+			&context.tenant,
+			run,
+		)
+		.await
+		.ok()
+		.flatten();
+	assert_eq!(
+		delivery_pin,
+		refused
+			.is_none()
+			.then_some((credential.id, credential.revision))
+	);
+
 	// Assert: only the pin's Tenant can read the admitted key. No mutable
 	// Provider binding is needed to resolve an already admitted Run.
 	if let Some(reason) = refused {

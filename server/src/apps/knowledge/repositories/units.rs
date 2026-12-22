@@ -9,6 +9,66 @@ use reinhardt::query::{
 use serde_json::json;
 use uuid::Uuid;
 
+// Run evidence hashes ordered JSON. Retain the previous writer's bytes for
+// rollback. Match the exact final fields so nested payloads are never edited.
+fn proof_snapshot(run: &aidash_domain::Run, current: &str) -> Result<String> {
+	if run.lease_owner.is_some() {
+		return Err(Error::Conflict("completed Run still has a lease".into()));
+	}
+	let updated = serde_json::to_string(&run.updated_at)?;
+	let causes = serde_json::to_string(&run.causes)?;
+	let suffix = format!(r#","causes":{causes},"lease_owner":null,"updated_at":{updated}}}"#);
+	let prefix = current
+		.strip_suffix(&suffix)
+		.ok_or_else(|| Error::Conflict("unexpected Run proof format".into()))?;
+	let field = if run.causes == Default::default() {
+		// Before 0310 a successful Run always had a null error.
+		r#""error":null"#.to_owned()
+	} else {
+		// Never drop diagnostic fields that the legacy format cannot express.
+		format!(r#""causes":{causes}"#)
+	};
+	Ok(format!(
+		r#"{prefix},{field},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
+	))
+}
+
+pub(super) fn run_proof_digest(run: &aidash_domain::Run) -> Result<String> {
+	Ok(aidash_domain::semantic::indexing::content_digest(
+		&proof_snapshot(run, &serde_json::to_string(run)?)?,
+	))
+}
+
+pub(super) fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Result<bool> {
+	use aidash_domain::semantic::indexing::content_digest;
+	let current = serde_json::to_string(run)?;
+	if content_digest(&current) == digest {
+		return Ok(true);
+	}
+	if run.lease_owner.is_some() {
+		return Ok(false);
+	}
+	// 0310 also issued proofs using causes with the nullable lease clock.
+	let updated = serde_json::to_string(&run.updated_at)?;
+	let suffix = format!(r#","lease_owner":null,"updated_at":{updated}}}"#);
+	if let Some(prefix) = current.strip_suffix(&suffix) {
+		let with_clock =
+			format!(r#"{prefix},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#);
+		if content_digest(&with_clock) == digest {
+			return Ok(true);
+		}
+	}
+	Ok(content_digest(&proof_snapshot(run, &current)?) == digest)
+}
+
+/// A recovered transient error alone does not disqualify a completed Run.
+/// An unsafe call with unknown effects does, even after invocation retention.
+pub(super) fn clean_evidence(causes: &aidash_domain::run_state::RunCauses) -> bool {
+	causes.terminal_cause.is_none()
+		&& causes.current_wait.is_none()
+		&& causes.unrecorded_calls.is_empty()
+}
+
 fn run_memory_visible(reader: Option<Uuid>, run: Uuid, terminal: bool) -> bool {
 	terminal || reader.is_none_or(|reader| reader == run)
 }
@@ -37,7 +97,7 @@ pub(crate) async fn load(lease: &mut Lease<'_>, id: Uuid, exclusive: bool) -> Re
 	let bank = lock_order::queries::gateway_select_optional(
 		lease.tx(),
 		bank_query,
-		GatewayLock::Bank(bank_id),
+		GatewayLock::Bank(bank_id).late(),
 	)
 	.await?
 	.ok_or(Error::Forbidden)?;
@@ -72,19 +132,40 @@ pub(crate) async fn load_with_bank(
 	unit.column(ColumnRef::Asterisk)
 		.from(Alias::new("memory_units"))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
+	// A writer that holds the bank may later mark stale, evict or delete a Unit
+	// it only reads here, and a held lock is never strengthened. Take its Units
+	// for update from the start; other readers wait on the bank already.
+	let key = LockKey::Uuid(id);
+	let exclusive = exclusive
+		|| lock_order::is_held(
+			lease.tx(),
+			LockResource::MemoryBanks,
+			&LockKey::Uuid(bank_id),
+			LockMode::Update,
+		) && !lock_order::is_held(
+			lease.tx(),
+			LockResource::MemoryUnits,
+			&key,
+			LockMode::KeyShare,
+		);
 	let row = if exclusive {
+		let behavior = lock_order::late(
+			lease.tx(),
+			LockResource::MemoryUnits,
+			std::slice::from_ref(&key),
+		);
 		lock_order::query_optional(
 			lease.tx().as_mut(),
 			LockResource::MemoryUnits,
-			vec![LockKey::Uuid(id)],
+			vec![key],
 			LockMode::Update,
-			None,
+			behavior,
 			unit,
 			None,
 		)
 		.await?
 	} else {
-		lock_order::queries::gateway_select_optional(lease.tx(), unit, GatewayLock::Unit(id))
+		lock_order::queries::gateway_select_optional(lease.tx(), unit, GatewayLock::Unit(id).late())
 			.await?
 	};
 	let Some(row) = row else {
@@ -115,6 +196,84 @@ pub(crate) async fn load_with_bank(
 		lease.tx().require_memory_current(&unit)?;
 	}
 	Ok(Some(unit))
+}
+
+/// Hold Units that an earlier read named, in order and in the mode
+/// [`load_with_bank`] gives them. A bank this transaction claimed excludes
+/// everyone else from its Units, so those are taken last without waiting.
+pub(crate) async fn hold(lease: &mut Lease<'_>, ids: impl IntoIterator<Item = Uuid>) -> Result<()> {
+	let mut pending = Vec::new();
+	for id in ids {
+		if !lock_order::is_held(
+			lease.tx(),
+			LockResource::MemoryUnits,
+			&LockKey::Uuid(id),
+			LockMode::KeyShare,
+		) {
+			pending.push(id);
+		}
+	}
+	if pending.is_empty() {
+		return Ok(());
+	}
+	let rows = native::query(
+		&Query::select()
+			.columns(["id", "bank_id"].map(Alias::new))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("id").is_in(pending.into_iter().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **lease.tx())
+	.await?;
+	let mut shared = std::collections::BTreeSet::new();
+	let mut claimed = std::collections::BTreeSet::new();
+	for row in rows {
+		let bank = LockKey::Uuid(row.try_get("bank_id")?);
+		let group = if lock_order::is_held(
+			lease.tx(),
+			LockResource::MemoryBanks,
+			&bank,
+			LockMode::Update,
+		) {
+			&mut claimed
+		} else {
+			&mut shared
+		};
+		group.insert(row.try_get::<Uuid>("id")?);
+	}
+	hold_as(lease, shared, LockMode::Share).await?;
+	hold_as(lease, claimed, LockMode::Update).await
+}
+
+/// Lock exactly these Units, by id.
+pub(crate) async fn hold_as(
+	lease: &mut Lease<'_>,
+	ids: impl IntoIterator<Item = Uuid>,
+	mode: LockMode,
+) -> Result<()> {
+	let ids: lock_order::SortedIds<Uuid> = ids.into_iter().collect();
+	if ids.is_empty() {
+		return Ok(());
+	}
+	let keys: Vec<LockKey> = ids.iter().copied().map(LockKey::Uuid).collect();
+	let behavior = lock_order::late(lease.tx(), LockResource::MemoryUnits, &keys);
+	let mut query = Query::select();
+	query
+		.column(Alias::new("id"))
+		.from(Alias::new("memory_units"))
+		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.order_by(Alias::new("id"), reinhardt::query::Order::Asc);
+	lock_order::locked_ids(
+		lease.tx().as_mut(),
+		LockResource::MemoryUnits,
+		keys,
+		mode,
+		behavior,
+		query,
+		"id",
+	)
+	.await?;
+	Ok(())
 }
 
 pub(crate) fn content(row: &native::Row) -> Result<Content> {
@@ -175,7 +334,7 @@ async fn authorize_inner(
 		lock_order::queries::gateway_select_optional(
 			lease.tx(),
 			bank_query,
-			GatewayLock::Bank(bank_id),
+			GatewayLock::Bank(bank_id).late(),
 		)
 		.await?;
 	}
@@ -235,7 +394,7 @@ async fn authorize_inner(
 			let row = lock_order::queries::gateway_select_optional(
 				&mut access.tx,
 				p_query,
-				GatewayLock::Participant(id),
+				GatewayLock::Participant(id).late(),
 			)
 			.await?
 			.ok_or(Error::Forbidden)?;
@@ -270,7 +429,7 @@ async fn authorize_inner(
 			let row = lock_order::queries::gateway_select_optional(
 				lease.tx(),
 				p_query,
-				GatewayLock::Participant(id),
+				GatewayLock::Participant(id).late(),
 			)
 			.await?
 			.ok_or(Error::Forbidden)?;
@@ -380,7 +539,9 @@ pub(crate) async fn current(
 /// Pre-lock low-rank evidence sources (`< 2650`) referenced directly or
 /// transitively via `Evidence::Unit` so later calls to [`current_for_run`]
 /// after locking `memory_bank_settings` (2650), `memory_banks` (2660), or
-/// `memory_units` (2800) never invert the canonical lock order.
+/// `memory_units` (2800) never invert the canonical lock order. Each source is
+/// taken once, in its strongest needed mode. Sources that a caller only learns
+/// after such a lock are taken without waiting ([`lock_order::late`]).
 /// Returns all Run IDs discovered so callers can also pre-lock
 /// `memory_run_bindings` (2720) -> `memory_participants` (2730).
 pub(crate) async fn prelock_evidence_sources(
@@ -394,20 +555,23 @@ pub(crate) async fn prelock_evidence_sources(
 	}
 	let mut by_thread = std::collections::BTreeMap::new();
 	by_thread.insert(thread, seeds.to_vec());
-	prelock_evidence_sources_batch(lease, &by_thread, reader).await
+	prelock_evidence_sources_batch(lease, &by_thread, reader, None).await
 }
 
 /// Batch variant of [`prelock_evidence_sources`] that locks every thread's
-/// evidence in a single global rank-ascending sweep.
+/// evidence in a single global rank-ascending sweep. `max_visits` ends the
+/// discovery of a graph whose own check refuses more than that; without it,
+/// the whole graph is followed.
 pub(crate) async fn prelock_evidence_sources_batch(
 	lease: &mut Lease<'_>,
 	by_thread: &std::collections::BTreeMap<Uuid, Vec<aidash_domain::memory::Evidence>>,
 	reader: Option<Uuid>,
+	max_visits: Option<usize>,
 ) -> Result<std::collections::BTreeSet<Uuid>> {
 	use aidash_domain::memory::Evidence;
 	use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-	const MAX_PRELOCK_VISITS: usize = 4096;
+	const UNITS_PER_QUERY: usize = 1024;
 	let reader = reader.or_else(|| lease.access().and_then(|access| access.read_run));
 	let mut pending: VecDeque<(Uuid, Evidence)> = by_thread
 		.iter()
@@ -425,6 +589,7 @@ pub(crate) async fn prelock_evidence_sources_batch(
 	let mut human_responses = BTreeMap::<Uuid, Uuid>::new();
 	let mut deliverable_messages = BTreeMap::<Uuid, Uuid>::new();
 	let mut visits = 0usize;
+	let within = |visits: usize| max_visits.is_none_or(|limit| visits <= limit);
 
 	let record_run = |map: &mut BTreeMap<Uuid, LockMode>, id: Uuid, mode: LockMode| {
 		map.entry(id)
@@ -436,11 +601,13 @@ pub(crate) async fn prelock_evidence_sources_batch(
 			.or_insert(mode);
 	};
 
-	while !pending.is_empty() && visits < MAX_PRELOCK_VISITS {
+	while !pending.is_empty() && within(visits) {
 		let mut unit_batch = BTreeMap::<Uuid, Uuid>::new();
-		while let Some((thread, source)) = pending.pop_front() {
-			visits += 1;
-			if visits > MAX_PRELOCK_VISITS {
+		while unit_batch.len() < UNITS_PER_QUERY
+			&& let Some((thread, source)) = pending.pop_front()
+		{
+			visits = visits.saturating_add(1);
+			if !within(visits) {
 				break;
 			}
 			if !seen_evidence.insert((thread, source.clone())) {
@@ -558,6 +725,15 @@ pub(crate) async fn prelock_evidence_sources_batch(
 	// Acquire in strict rank order:
 	// TaskExecutions (1720) -> RunContextEvents (1910) -> Messages (1950) -> HumanRequests (2010).
 	for (run_id, mode) in task_executions {
+		let key = LockKey::Uuid(run_id);
+		if lock_order::is_held(lease.tx(), LockResource::TaskExecutions, &key, mode) {
+			continue;
+		}
+		let behavior = lock_order::late(
+			lease.tx(),
+			LockResource::TaskExecutions,
+			std::slice::from_ref(&key),
+		);
 		let mut query = Query::select();
 		query
 			.column(Alias::new("id"))
@@ -566,15 +742,23 @@ pub(crate) async fn prelock_evidence_sources_batch(
 		let _ = lock_order::query_optional(
 			lease.tx().as_mut(),
 			LockResource::TaskExecutions,
-			vec![LockKey::Uuid(run_id)],
+			vec![key],
 			mode,
-			None,
+			behavior,
 			query,
 			None,
 		)
 		.await?;
 	}
 	for (run, from, through) in journal_ranges {
+		if lock_order::is_held(
+			lease.tx(),
+			LockResource::RunContextEvents,
+			&LockKey::Range(run, from, through),
+			LockMode::Share,
+		) {
+			continue;
+		}
 		let direct = Query::select()
 			.column(Alias::new("seq"))
 			.from(Alias::new(
@@ -588,12 +772,20 @@ pub(crate) async fn prelock_evidence_sources_batch(
 		let _ = lock_order::gateway_rows(
 			lease.tx(),
 			direct,
-			GatewayLock::JournalRange { run, from, through },
+			GatewayLock::JournalRange { run, from, through }.late(),
 			None,
 		)
 		.await?;
 	}
 	for (id, thread) in messages {
+		if lock_order::is_held(
+			lease.tx(),
+			LockResource::Messages,
+			&LockKey::Uuid(id),
+			LockMode::Share,
+		) {
+			continue;
+		}
 		let mut query = Query::select();
 		query
 			.column(Alias::new("id"))
@@ -603,11 +795,19 @@ pub(crate) async fn prelock_evidence_sources_batch(
 		let _ = lock_order::queries::gateway_select_optional(
 			lease.tx(),
 			query,
-			GatewayLock::Message { id, thread },
+			GatewayLock::Message { id, thread }.late(),
 		)
 		.await?;
 	}
 	for (id, thread) in human_responses {
+		if lock_order::is_held(
+			lease.tx(),
+			LockResource::HumanRequests,
+			&LockKey::Uuid(id),
+			LockMode::Share,
+		) {
+			continue;
+		}
 		let mut query = Query::select();
 		query
 			.column(Alias::new("id"))
@@ -617,7 +817,7 @@ pub(crate) async fn prelock_evidence_sources_batch(
 		let _ = lock_order::queries::gateway_select_optional(
 			lease.tx(),
 			query,
-			GatewayLock::HumanResponse { id, thread },
+			GatewayLock::HumanResponse { id, thread }.late(),
 		)
 		.await?;
 	}
@@ -642,7 +842,7 @@ pub(crate) async fn prelock_run_bindings(
 		if let Some(row) = lock_order::queries::gateway_select_optional(
 			lease.tx(),
 			query,
-			GatewayLock::RunBinding(run_id),
+			GatewayLock::RunBinding(run_id).late(),
 		)
 		.await?
 		{
@@ -660,7 +860,7 @@ pub(crate) async fn prelock_run_bindings(
 		let _ = lock_order::queries::gateway_select_optional(
 			lease.tx(),
 			query,
-			GatewayLock::Participant(participant_id),
+			GatewayLock::Participant(participant_id).late(),
 		)
 		.await?;
 	}
@@ -760,7 +960,7 @@ pub(super) async fn drive_file_origin(
 	thread: Uuid,
 	file: &aidash_domain::drive::FileEvidence,
 ) -> Result<crate::apps::drives::repository::MemoryFileOrigin> {
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let node = access.thread_node(thread).await?;
 	let (origin, _) = crate::apps::drives::repository::memory_file(access, &node, file).await?;
 	Ok(origin)
@@ -775,12 +975,18 @@ pub(super) async fn run_source(lease: &mut Lease<'_>, thread: Uuid, id: Uuid) ->
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
 		.and_where(Expr::col("thread_id").eq(Expr::value(thread)));
+	let key = LockKey::Uuid(id);
+	let behavior = lock_order::late(
+		lease.tx(),
+		LockResource::TaskExecutions,
+		std::slice::from_ref(&key),
+	);
 	let run: aidash_domain::RunMetadata = lock_order::queries::query_optional_record(
 		lease.tx().as_mut(),
 		LockResource::TaskExecutions,
-		vec![LockKey::Uuid(id)],
+		vec![key],
 		LockMode::KeyShare,
-		None,
+		behavior,
 		query,
 	)
 	.await?
@@ -806,6 +1012,12 @@ pub(crate) fn sources_in_reader<'a>(
 	Box::pin(async move {
 		use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
 		use aidash_domain::memory::Evidence;
+		// One source is one lock. Several are taken in order and in the mode the
+		// strictest of them needs, however the caller listed them.
+		if evidence.len() > 1 || matches!(evidence, [Evidence::Unit { .. }]) {
+			let by_thread = std::collections::BTreeMap::from([(thread, evidence.to_vec())]);
+			prelock_evidence_sources_batch(lease, &by_thread, reader, Some(max_visits)).await?;
+		}
 		let mut pending: std::collections::VecDeque<_> = evidence
 			.iter()
 			.cloned()
@@ -859,12 +1071,18 @@ pub(crate) fn sources_in_reader<'a>(
 							.from(Alias::new("task_executions"))
 							.and_where(Expr::col("id").eq(Expr::value(run_id)));
 						let run: aidash_domain::RunMetadata = if reader != Some(run_id) {
+							let key = LockKey::Uuid(run_id);
+							let behavior = lock_order::late(
+								lease.tx(),
+								LockResource::TaskExecutions,
+								std::slice::from_ref(&key),
+							);
 							lock_order::queries::query_optional_record(
 								lease.tx().as_mut(),
 								LockResource::TaskExecutions,
-								vec![LockKey::Uuid(run_id)],
+								vec![key],
 								LockMode::KeyShare,
-								None,
+								behavior,
 								select,
 							)
 							.await?
@@ -919,7 +1137,8 @@ pub(crate) fn sources_in_reader<'a>(
 								run: run_id,
 								from,
 								through,
-							},
+							}
+							.late(),
 							None,
 						)
 						.await?;
@@ -1073,12 +1292,18 @@ pub(crate) fn sources_in_reader<'a>(
 							.column(ColumnRef::Asterisk)
 							.from(Alias::new("task_executions"))
 							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+						let key = LockKey::Uuid(id);
+						let behavior = lock_order::late(
+							lease.tx(),
+							LockResource::TaskExecutions,
+							std::slice::from_ref(&key),
+						);
 						let row = lock_order::query_optional(
 							lease.tx().as_mut(),
 							LockResource::TaskExecutions,
-							vec![LockKey::Uuid(id)],
+							vec![key],
 							LockMode::Share,
-							None,
+							behavior,
 							run_query,
 							None,
 						)
@@ -1102,8 +1327,7 @@ pub(crate) fn sources_in_reader<'a>(
 						.fetch_one(&mut **lease.tx())
 						.await?;
 						// A Run that waited or ended without its goal is not clean evidence.
-						if run.causes.terminal_cause.is_some() || run.causes.current_wait.is_some()
-						{
+						if !clean_evidence(&run.causes) {
 							return Err(Error::Conflict(
 								"memory Run evidence has a failed outcome".into(),
 							));
@@ -1133,7 +1357,8 @@ pub(crate) fn sources_in_reader<'a>(
 								GatewayLock::RunReads {
 									run: id,
 									limit: max_visits as i64 + 1,
-								},
+								}
+								.late(),
 								None,
 							)
 							.await?;
@@ -1191,7 +1416,8 @@ pub(crate) fn sources_in_reader<'a>(
 							GatewayLock::InvocationStatuses {
 								run: id,
 								limit: max_visits as i64 + 1,
-							},
+							}
+							.late(),
 							Some("status"),
 						)
 						.await?;
@@ -1211,10 +1437,7 @@ pub(crate) fn sources_in_reader<'a>(
 							));
 						}
 						visibility.require(lease.access(), run.metadata()).await?;
-						if aidash_domain::semantic::indexing::content_digest(
-							&serde_json::to_string(&run)?,
-						) != digest
-						{
+						if !run_digest_matches(&run, &digest)? {
 							return Err(Error::Conflict(
 								"memory Run evidence digest changed".into(),
 							));
@@ -1226,12 +1449,14 @@ pub(crate) fn sources_in_reader<'a>(
 			.await;
 			match step {
 				Ok(()) => {}
-				Err(Error::Forbidden) => match lease.take_row_silence() {
-					Some(node) => {
-						held.get_or_insert(node);
+				Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_))) => {
+					match lease.take_row_silence() {
+						Some(node) => {
+							held.get_or_insert(node);
+						}
+						None => return Err(error),
 					}
-					None => return Err(Error::Forbidden),
-				},
+				}
 				Err(error) => return Err(error),
 			}
 		}

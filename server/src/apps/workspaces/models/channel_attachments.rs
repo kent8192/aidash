@@ -75,8 +75,12 @@ pub struct ChannelAttachment {
 	/// The Image Description its uploader wrote for an image (#622).
 	#[field(field_type = "text", null = true)]
 	pub description: Option<String>,
+	/// The Deliverable this is a copy of, when a Task attached it (ADR 0253).
+	#[field(null = true)]
+	pub deliverable_id: Option<uuid::Uuid>,
 }
 
+use crate::apps::workspaces::repositories::lineage::outputs::hand_over_attachments_in;
 use crate::{Error, Result};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
@@ -115,6 +119,20 @@ impl ChannelAttachment {
 			.next()
 			.map(Into::into))
 	}
+	/// Name the Deliverable that `id` is a copy of. Copies of the row keep it.
+	pub(crate) async fn set_deliverable_in(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		deliverable: aidash_domain::settlement::DeliverableId,
+	) -> Result<()> {
+		let (sql, values) = Query::update()
+			.table(Alias::new("channel_attachments"))
+			.value(Alias::new("deliverable_id"), deliverable.as_uuid())
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		Ok(())
+	}
 	pub(crate) async fn has_media_in(
 		tx: &mut dyn TransactionExecutor,
 		message: Uuid,
@@ -140,8 +158,13 @@ impl ChannelAttachment {
 			.all_with_executor(&mut *tx)
 			.await
 			.map_err(FrameworkError::from)?;
+		let Some(tenant) = attachments.first().map(|file| file.tenant.clone()) else {
+			return Ok(());
+		};
+		let mut copies = Vec::with_capacity(attachments.len());
 		for mut attachment in attachments {
 			attachment.id = Uuid::new_v4();
+			copies.push(attachment.id);
 			attachment.idempotency_key = attachment.id;
 			attachment.thread_id = destination.thread_id;
 			attachment.thread = ForeignKeyField::new();
@@ -152,7 +175,7 @@ impl ChannelAttachment {
 				.await
 				.map_err(FrameworkError::from)?;
 		}
-		Ok(())
+		hand_over_attachments_in(tx, &tenant, destination.thread_id, destination.id, &copies).await
 	}
 
 	/// Bind the previously verified local snapshots to the sender's private Thread.
@@ -218,6 +241,7 @@ impl ChannelAttachment {
 			file.message_key = Some(sender.id);
 			file.position = position as i32;
 		}
+		hand_over_attachments_in(tx, &files[0].tenant, sender.thread_id, sender.id, ids).await?;
 		Ok(files)
 	}
 
@@ -231,9 +255,14 @@ impl ChannelAttachment {
 		destination: &aidash_domain::Message,
 		key: &str,
 	) -> Result<()> {
+		let Some(tenant) = files.first().map(|file| file.tenant.as_str()) else {
+			return Ok(());
+		};
+		let mut copies = Vec::with_capacity(files.len());
 		for file in files {
 			let mut file = file.clone();
 			file.id = Self::exchanged_id(file.id, key);
+			copies.push(file.id);
 			file.idempotency_key = file.id;
 			file.thread_id = destination.thread_id;
 			file.thread = ForeignKeyField::new();
@@ -244,7 +273,7 @@ impl ChannelAttachment {
 				.await
 				.map_err(FrameworkError::from)?;
 		}
-		Ok(())
+		hand_over_attachments_in(tx, tenant, destination.thread_id, destination.id, &copies).await
 	}
 
 	pub(crate) async fn stage_completion(
@@ -473,6 +502,7 @@ impl crate::database::Record for ChannelAttachment {
 			message_key: row.try_get("message_id")?,
 			planned_completion: row.try_get("planned_completion")?,
 			description: row.try_get("description")?,
+			deliverable_id: row.try_get("deliverable_id")?,
 		})
 	}
 }

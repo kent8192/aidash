@@ -98,7 +98,9 @@ Version `1.0.0` also offers `provider.openrouter.advisor`,
 `provider.openrouter.tool_search` and `provider.openrouter.shell` (one-tool
 bundles use the aliases `provider_advisor`, `provider_subagent`,
 `provider_search_models`, `provider_tool_search`, `provider_shell`). This first
-version requires `wire_api: responses` for these tools. Although OpenRouter also
+version requires `wire_api: responses` for these tools. Registration writes it
+for the [model families checked on that API](context-projection.md#chat-completions-or-responses);
+name it yourself for any other model. Although OpenRouter also
 supports advisor, subagent and model search on Chat Completions, Aidash's Chat
 adapter does not receive their complete paired server transcript for faithful
 replay. No Messages transport is added.

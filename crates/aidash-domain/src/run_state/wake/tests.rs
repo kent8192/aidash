@@ -2,8 +2,7 @@ use super::*;
 use crate::{
 	ReadyState, ResumeState, RunPhase, RunState, TerminalState, ToolCallState,
 	run_state::{
-		FailureTarget, OutageCadence, PlacementWait, RetryState, RunCauses, RunMetadata, WaitKind,
-		encode,
+		FailureTarget, OutageCadence, PlacementWait, RetryState, RunCauses, RunMetadata, encode,
 	},
 };
 use chrono::Duration;
@@ -59,13 +58,18 @@ fn terminal_and_paused_are_event_only(
 #[test]
 fn settle_wait_is_event_only_and_cancelled_control_is_immediate() {
 	let t = now();
-	let pending = encode(&RunState::Ready(ReadyState {}), &RecoveryState::default()).unwrap();
-	let mut settled = meta(RunPhase::Ready, RunControl::Active, t);
-	settled.causes.wait(WaitKind::Settle, "settling", None);
-	assert_eq!(
-		wake_schedule(&settled, &pending, &json!({})),
-		WakeSchedule::EVENT_ONLY
-	);
+	let settle = RunState::Waiting(Box::new(WaitingState::Settle {
+		request_id: Uuid::from_u128(5),
+		resume: ResumeState::Ready(ReadyState {}),
+	}));
+	let pending = encode(&settle, &RecoveryState::default()).unwrap();
+	for control in [RunControl::Active, RunControl::Cancelled] {
+		assert_eq!(
+			wake_schedule(&meta(RunPhase::Waiting, control, t), &pending, &json!({})),
+			WakeSchedule::EVENT_ONLY,
+			"{control:?}"
+		);
+	}
 
 	let cancelled = meta(RunPhase::Waiting, RunControl::Cancelled, t);
 	assert_eq!(
@@ -197,6 +201,16 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 			WakeSchedule::timed(wake_at),
 		),
 		(
+			WaitingState::ProfileHold {
+				hold_id: Uuid::from_u128(8),
+				hold_generation: 1,
+				hold: crate::external_agent::ProfileHoldKind::SignIn,
+				resume: Box::new(ToolCallState::default()),
+			},
+			json!({}),
+			WakeSchedule::EVENT_ONLY,
+		),
+		(
 			WaitingState::Dependencies {
 				wake_at,
 				resume: ReadyState {},
@@ -310,5 +324,34 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 		)
 		.unwrap();
 		assert_eq!(wake_schedule(&m, &pending, &ctx), expected, "wait={reason}");
+	}
+}
+
+#[test]
+fn an_unread_page_of_wait_events_continues_at_once() {
+	let t = now();
+	let wait = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: t + Duration::minutes(10),
+		cursor: 5,
+		resume: ResumeState::Ready(ReadyState {}),
+	}));
+	let recovery = RecoveryState {
+		wait_continuation: Some(crate::WaitContinuation {
+			filter: crate::WaitFilter::ThreadActivity,
+			next_cursor: 5,
+			upper_bound_gen: 9,
+		}),
+		..Default::default()
+	};
+	let pending = encode(&wait, &recovery).unwrap();
+	for context in [json!({}), json!({"binding_snapshot": {"remote": true}})] {
+		assert_eq!(
+			wake_schedule(
+				&meta(RunPhase::Waiting, RunControl::Active, t),
+				&pending,
+				&context
+			),
+			WakeSchedule::IMMEDIATE
+		);
 	}
 }

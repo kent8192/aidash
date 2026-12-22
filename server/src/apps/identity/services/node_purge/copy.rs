@@ -193,7 +193,7 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	if stage {
 		let db = open(&config.database_url).await?;
 		let mut claim = db.begin_in_cell(&scope).await?;
-		// Lock Tenants (160) before NodeNames (170) to match ADR 0231.
+		// Lock Tenants (160) before NodeNames (170) to match ADR 0256.
 		let row = crate::database::lock_order::query_one(
 			&mut *claim,
 			crate::database::lock_order::LockResource::Tenants,

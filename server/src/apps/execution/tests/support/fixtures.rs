@@ -8,6 +8,7 @@ use aidash_server::{
 };
 use reinhardt::db::backends::{DatabaseConnection, dialect::PostgresBackend};
 use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
+use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use reinhardt::test::fixtures::http_client;
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -141,7 +142,7 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	assert_eq!(updated.rows_affected(), 1);
 
 	let pending = run
-		.worker_snapshot("execution.outage_waiting")
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::OutageWaiting)
 		.unwrap()
 		.pending;
 	let updated = aidash_server::database::lock_order::execute_update_for_mode(

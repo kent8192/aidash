@@ -5,6 +5,7 @@ use aidash_domain::{Run, RunPhase, nodes::NodeAddress};
 use aidash_server::apps::workspaces::services::duties::pass;
 use aidash_server::{federation::Federation, harness::Harness};
 use chrono::{Duration as Span, Utc};
+use reinhardt::query::ExprTrait as _;
 use reinhardt::{
 	Injectable,
 	test::{fixtures::server::TestServerGuard, stub::StubRouter},
@@ -18,8 +19,12 @@ use uuid::Uuid;
 
 // #1439: E2E coverage of conducted work, one file per topic. Each is a child
 // module so it reuses this harness (`super::Scenario`, `super::call`, ...).
+#[path = "conductor_e2e/conductor_requests.rs"]
+mod conductor_requests;
 #[path = "conductor_e2e/duty_handoff.rs"]
 mod duty_handoff;
+#[path = "conductor_e2e/external_agent_seats.rs"]
+mod external_agent_seats;
 #[path = "conductor_e2e/playbook_authoring.rs"]
 mod playbook_authoring;
 #[path = "conductor_e2e/playbooks.rs"]
@@ -123,6 +128,52 @@ fn run_message_catch_up(request: &Value) -> bool {
 		&& request["messages"]
 			.to_string()
 			.contains("Run-message catch-up:")
+}
+
+/// Answers a catch-up turn: first each message the harness requires to be
+/// read, then `summary`.
+fn catch_up_reply(request: &Value, summary: &str) -> Option<Value> {
+	if !run_message_catch_up(request) {
+		return None;
+	}
+	Some(required_read(request).unwrap_or_else(|| say(summary)))
+}
+
+/// Reads the next message the harness requires before it accepts any other
+/// reply, in any turn. Large notices arrive as references; a reply that skips
+/// them is refused and the Run thinks again forever.
+fn required_read(request: &Value) -> Option<Value> {
+	let offers_read = request["tools"].as_array().is_some_and(|tools| {
+		tools
+			.iter()
+			.any(|tool| tool["function"]["name"] == "thread_read")
+	});
+	if !offers_read {
+		return None;
+	}
+	let context = common::captured_context(request);
+	let snapshot = &context["snapshot"];
+	let required = snapshot["run_messages"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter(|entry| entry["requires_thread_read"] == true)
+		.map(|entry| &entry["record"]["id"])
+		.chain(
+			snapshot["deferred_run_message_reads"]
+				.as_array()
+				.into_iter()
+				.flatten(),
+		);
+	let history = context["history"].as_array().unwrap();
+	required
+		.filter(|id| {
+			!history.iter().any(|event| {
+				event["call"]["name"] == "thread_read" && &event["call"]["arguments"]["id"] == *id
+			})
+		})
+		.map(|id| call("thread_read", json!({"kind":"message","id":id})))
+		.next()
 }
 
 fn execution_summary_reply(body: &Value, prose: &str) -> Option<Value> {
@@ -633,6 +684,10 @@ impl Scenario {
 	}
 	/// A migrated Run keeps the declaration and tool closure of its own release.
 	async fn pin_conductor(&self, version: &str) {
+		self.pin_conductor_tools(version, None).await;
+	}
+
+	async fn pin_conductor_tools(&self, version: &str, goal_version: Option<&str>) {
 		use aidash_application::{
 			ports::registry::DefinitionLookup,
 			registry::bindings::{catalog::LookupCatalog, resolve_with_model},
@@ -673,7 +728,17 @@ impl Scenario {
 		assert_eq!(agent.id, aidash_domain::tool::conductor::ID);
 		agent.version = version.into();
 		let mut lookup = Lookup(&self.runtime.registry);
-		let entry = lookup.definition(&agent.id, version).await.unwrap();
+		let mut entry = lookup.definition(&agent.id, version).await.unwrap();
+		if let Some(pin) = goal_version {
+			let goal = entry.config["bindings"]
+				.as_array_mut()
+				.unwrap()
+				.iter_mut()
+				.find(|binding| binding["target"]["id"] == "aidash.goal_propose")
+				.unwrap();
+			goal["target"]["version"] = json!(pin);
+			entry.normalize_agent(store.deployment.as_str()).unwrap();
+		}
 		let snapshot = resolve_with_model(
 			&mut LookupCatalog {
 				definitions: &mut lookup,
@@ -703,6 +768,24 @@ impl Scenario {
 				.rows_affected(),
 			1
 		);
+		if goal_version.is_some() {
+			// Use Recheck compares the historical pin with the Catalog definition.
+			let historical = Query::update()
+				.table(Alias::new("registry"))
+				.value(Alias::new("metadata"), json!(entry))
+				.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+				.and_where(Expr::col(Alias::new("id")).eq(entry.id.clone()))
+				.and_where(Expr::col(Alias::new("version")).eq(version.to_owned()))
+				.to_string(PostgresQueryBuilder);
+			assert_eq!(
+				aidash_server::database::native::query(&historical)
+					.execute(&mut *tx)
+					.await
+					.unwrap()
+					.rows_affected(),
+				1
+			);
+		}
 		let changed = aidash_server::database::lock_order::execute_update_for_mode(
 			&mut *tx,
 			aidash_server::database::lock_order::LockResource::Tasks,
@@ -3490,16 +3573,15 @@ async fn requester_confirms_only_the_exact_graph_edit(
 		}
 		_ => None,
 	});
-	// The exact document passes the request check. Its lone External Agent seat
-	// is then refused by name, since an External Agent works only as a Work
-	// Queue worker (#1384); before, the refusal came only at hand-over.
+	// The exact document passes the request check and applies the lone External
+	// Agent seat directly (ADR 0252 §1, #1414); an altered document is refused.
 	if alter {
 		assert!(scenario.card().await["topology"].is_null(), "{applied:?}");
 	} else {
 		assert!(
-			applied.as_ref().is_some_and(|r| r
-				.to_string()
-				.contains("can only work as a Work Queue worker")),
+			applied
+				.as_ref()
+				.is_some_and(|r| r.get("revision").is_some()),
 			"{applied:?}"
 		);
 	}
@@ -3989,9 +4071,11 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			.find(|entry| entry["item_id"] == expected_id)
 			.unwrap_or_else(|| panic!("missing item {expected_id} in {queue}"));
 		assert_eq!(item["status"], "completed", "{item}");
-		assert_eq!(
-			item["output_dir"],
-			format!("/work/queues/chapters/{expected_id}/"),
+		// The Item Output Folder lies in the Item Task's Thread (#1846).
+		let dir = item["output_dir"].as_str().unwrap();
+		assert!(
+			dir.starts_with("/work/threads/")
+				&& dir.ends_with(&format!("/queues/chapters/{expected_id}/")),
 			"{item}"
 		);
 		assert!(item["child_task_id"].is_string(), "{item}");
@@ -6295,7 +6379,7 @@ async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
 			&TEST_FIXTURE,
 			&leased,
 			worker,
-			"execution.message_summarized",
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
 		)
 		.await
 		.unwrap();

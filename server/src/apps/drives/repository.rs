@@ -1,5 +1,8 @@
 //! Tenant-scoped Drive manifests. Mutations hold the Drive row through commit.
-use crate::{Error, Result, authorization::access::Access};
+use crate::database::lock_order::{self, LockKey, LockResource};
+use crate::{
+	Error, Result, apps::workspaces::repositories::lineage, authorization::access::Access,
+};
 use aidash_application::drive::{Change, PathState};
 use aidash_domain::{
 	drive::{self, Authority, File, PublishBase, Version, VersionRef},
@@ -12,7 +15,7 @@ use reinhardt::db::{
 	orm::{QueryRow, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoValue, Order, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait, IntoIden, IntoValue, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SelectStatement, SimpleExpr, Value,
 };
 use schemars::JsonSchema;
@@ -24,7 +27,7 @@ pub(super) fn col(name: &str) -> Expr {
 	Expr::col(Alias::new(name))
 }
 
-pub(super) async fn rows<T: DeserializeOwned>(
+pub(crate) async fn rows<T: DeserializeOwned>(
 	tx: &mut dyn TransactionExecutor,
 	query: &SelectStatement,
 ) -> Result<Vec<T>> {
@@ -143,7 +146,7 @@ pub struct Drive {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Grant {
+pub(crate) struct Grant {
 	pub tenant: String,
 	pub person: String,
 	pub administrator: bool,
@@ -172,7 +175,7 @@ pub(super) async fn grant(access: &mut Access, node: &NodeName) -> Result<Grant>
 	})
 }
 
-pub(super) async fn drive(
+pub(crate) async fn drive(
 	access: &mut Access,
 	node: &NodeName,
 	write: bool,
@@ -192,7 +195,7 @@ pub(super) async fn by_node(
 	lock: bool,
 ) -> Result<Drive> {
 	use super::models::DrivesRow;
-	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use crate::database::lock_order::LockMode;
 	use reinhardt::db::orm::Model;
 	let row = if lock {
 		let query = Query::select()
@@ -229,7 +232,7 @@ pub(super) async fn by_node(
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
 	pub id: Uuid,
 	#[serde(flatten)]
 	pub file: File,
@@ -237,7 +240,7 @@ pub(super) struct Entry {
 	pub indexed: bool,
 }
 
-pub(super) fn snapshot(drive: &Drive, tenant: &str, version: i64) -> Result<SelectStatement> {
+pub(crate) fn snapshot(drive: &Drive, tenant: &str, version: i64) -> Result<SelectStatement> {
 	if !(0..=drive.head).contains(&version) {
 		return Err(Error::NotFound("Drive version not found".into()));
 	}
@@ -253,7 +256,7 @@ pub(super) fn snapshot(drive: &Drive, tenant: &str, version: i64) -> Result<Sele
 	Ok(query)
 }
 
-pub(super) fn readable(query: &mut SelectStatement, grant: &Grant) {
+pub(crate) fn readable(query: &mut SelectStatement, grant: &Grant) {
 	if !grant.administrator {
 		query.cond_where(Condition::any().add(col("path").not_like("private/%")).add(
 			col("path").like(format!(
@@ -264,13 +267,13 @@ pub(super) fn readable(query: &mut SelectStatement, grant: &Grant) {
 	}
 }
 
-pub(super) fn escape_like(path: &str) -> String {
+pub(crate) fn escape_like(path: &str) -> String {
 	path.replace('\\', "\\\\")
 		.replace('%', "\\%")
 		.replace('_', "\\_")
 }
 
-pub(super) async fn file(
+pub(crate) async fn file(
 	access: &mut Access,
 	drive: &Drive,
 	grant: &Grant,
@@ -304,25 +307,52 @@ pub(super) async fn find_file(
 	Ok(Some(entry))
 }
 
-pub(super) async fn versions(
+/// Authorize reading a specific Drive file under the caller's live `Access`
+/// scope and return its content digest without holding a DB transaction across
+/// BlobStore I/O (ADR 0253 Section 4).
+pub(crate) async fn authorize_drive_file_digest(
+	access: &mut Access,
+	node: &NodeName,
+	path: &str,
+	version: Option<i64>,
+) -> Result<Option<String>> {
+	let (drive, grant) = drive(access, node, false).await?;
+	Ok(find_file(access, &drive, &grant, path, version)
+		.await?
+		.map(|entry| entry.file.digest))
+}
+
+pub(crate) async fn readable_version_counts(
+	tx: &mut dyn TransactionExecutor,
+	drive: &Drive,
+	grant: &Grant,
+) -> Result<Option<BTreeMap<i64, i64>>> {
+	if grant.administrator {
+		return Ok(None);
+	}
+
+	// Joining through readable paths keeps private-only publications and
+	// their author and Task identifiers out of this person's history.
+	let mut entries = entries_query(drive, &grant.tenant);
+	readable(&mut entries, grant);
+	let entries = rows::<Entry>(tx, &entries).await?;
+	let mut counts = BTreeMap::new();
+	for entry in entries {
+		*counts.entry(entry.file.added_in_version).or_insert(0_i64) += 1;
+		if let Some(version) = entry.removed_in_version {
+			*counts.entry(version).or_insert(0_i64) += 1;
+		}
+	}
+	Ok(Some(counts))
+}
+
+pub(crate) async fn versions(
 	tx: &mut dyn TransactionExecutor,
 	drive: &Drive,
 	grant: &Grant,
 	limit: u64,
 ) -> Result<Vec<Version>> {
-	if !grant.administrator {
-		// Joining through readable paths keeps private-only publications and
-		// their author and Task identifiers out of this person's history.
-		let mut entries = entries_query(drive, &grant.tenant);
-		readable(&mut entries, grant);
-		let entries = rows::<Entry>(tx, &entries).await?;
-		let mut counts = BTreeMap::new();
-		for entry in entries {
-			*counts.entry(entry.file.added_in_version).or_insert(0_i64) += 1;
-			if let Some(version) = entry.removed_in_version {
-				*counts.entry(version).or_insert(0_i64) += 1;
-			}
-		}
+	if let Some(counts) = readable_version_counts(tx, drive, grant).await? {
 		if counts.is_empty() {
 			return Ok(vec![]);
 		}
@@ -372,6 +402,9 @@ pub(super) struct Provenance<'a> {
 	pub task_id: Option<Uuid>,
 	pub run_id: Option<Uuid>,
 	pub operation_id: Option<Uuid>,
+	/// The file each published path was read from, where the publisher took it
+	/// from one that has its own Deliverable.
+	pub sources: Option<&'a BTreeMap<String, lineage::outputs::Source>>,
 }
 
 struct ManifestDelta {
@@ -404,7 +437,7 @@ pub(super) async fn publication_receipt(
 }
 
 pub(super) async fn publish(
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut crate::database::native::Transaction,
 	drive: &Drive,
 	grant: &Grant,
 	base: &PublishBase,
@@ -415,7 +448,7 @@ pub(super) async fn publish(
 }
 
 pub(super) async fn publish_checked(
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut crate::database::native::Transaction,
 	drive: &Drive,
 	grant: &Grant,
 	base: &PublishBase,
@@ -437,11 +470,11 @@ pub(super) async fn publish_checked(
 	}
 	let tenant = &grant.tenant;
 	if let Some(operation) = provenance.operation_id
-		&& let Some(receipt) = publication_receipt(tx, drive, tenant, operation).await?
+		&& let Some(receipt) = publication_receipt(&mut **tx, drive, tenant, operation).await?
 	{
 		return Ok(receipt);
 	}
-	let current = path_states(tx, drive, tenant, &changes).await?;
+	let current = path_states(&mut **tx, drive, tenant, &changes).await?;
 	let conflicts = aidash_application::drive::conflicts(drive.head, base, &current, &changes);
 	if !conflicts.is_empty() || !evidence.is_empty() {
 		let paths = conflicts
@@ -452,8 +485,32 @@ pub(super) async fn publish_checked(
 			.collect();
 		return Ok(Publication::Conflict { paths, evidence });
 	}
+	let trash = changes
+		.iter()
+		.filter_map(|c| match c {
+			Change::Trash { path } => Some(path.as_str()),
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	if !trash.is_empty() {
+		// A Memory Edit keeps the files that its Run read until it commits. Wait
+		// for it here, so that its source is among those withdrawn below.
+		close_to_edits(&mut **tx, drive.id).await?;
+		let query = entries_query(drive, tenant)
+			.and_where(col("path").is_in(trash))
+			.to_owned();
+		let ids = rows::<Entry>(&mut **tx, &query)
+			.await?
+			.into_iter()
+			.map(|e| e.id)
+			.collect::<Vec<_>>();
+		crate::apps::knowledge::repositories::memory_documents::phase2::delete_inputs(
+			tx, tenant, &ids, true,
+		)
+		.await?;
+	}
 	let delta = ManifestDelta { changes, current };
-	let version = write_manifest(tx, drive, tenant, delta, provenance).await?;
+	let version = write_manifest(&mut **tx, drive, tenant, delta, provenance).await?;
 	Ok(Publication::Published { version })
 }
 
@@ -502,6 +559,7 @@ async fn write_manifest(
 	let mut removed = Vec::new();
 	let mut changed = Vec::new();
 	let mut puts = Vec::new();
+	let mut outputs = Vec::new();
 	let mut trash = Vec::new();
 	let mut needs_index = false;
 	let now = Utc::now();
@@ -531,6 +589,19 @@ async fn write_manifest(
 				if prior.is_some() {
 					removed.push(path.clone());
 				}
+				outputs.push(lineage::outputs::Output {
+					place: lineage::outputs::Place::Drive {
+						drive_id: drive.id,
+						version,
+						path: path.clone(),
+						source: provenance
+							.sources
+							.and_then(|sources| sources.get(&path))
+							.cloned(),
+					},
+					digest: Some(digest.clone()),
+					bytes: u64::try_from(size).ok(),
+				});
 				puts.push([
 					id.into(),
 					tenant.to_owned().into(),
@@ -670,13 +741,16 @@ async fn write_manifest(
 		.await?;
 	}
 	update(
-		tx,
+		&mut *tx,
 		"drives",
 		tenant,
 		drive.id,
 		[("head", Expr::value(version).into())],
 	)
 	.await?;
+	if let Some(task) = provenance.task_id {
+		lineage::outputs::record_in(tx, tenant, task, provenance.run_id, &outputs).await?;
+	}
 	Ok(VersionRef {
 		drive_id: drive.id,
 		version,
@@ -757,15 +831,15 @@ pub(crate) async fn published_versions(
 	Ok(publications)
 }
 
-pub(crate) async fn correction_files(
+pub(crate) async fn correction_files_for_versions(
 	access: &mut Access,
-	request: &aidash_domain::deliverable::CorrectionRequest,
+	drive_versions: &[aidash_domain::deliverable::DriveVersionRef],
 	run: Option<&aidash_domain::Run>,
 ) -> Result<Vec<aidash_domain::deliverable::CorrectionFile>> {
 	use aidash_domain::deliverable::CorrectionFile;
 	let tenant = access.identity.tenant.clone();
 	let mut files = Vec::new();
-	for selected in &request.drive_versions {
+	for selected in drive_versions {
 		let query = select("drives", &tenant)
 			.and_where(col("id").eq(Expr::value(selected.drive_id)))
 			.to_owned();
@@ -823,7 +897,7 @@ pub(super) async fn producer_run(
 		.and_then(|row| row.run_id))
 }
 
-pub(super) fn producer_readable<'a>(
+pub(crate) fn producer_readable<'a>(
 	access: &'a mut Access,
 	tenant: &'a str,
 	drive: Uuid,
@@ -890,7 +964,7 @@ pub(crate) async fn memory_file(
 		.and_where(col("id").eq(Expr::value(proof.entry_id)))
 		.and_where(col("digest").eq(Expr::value(proof.digest.as_str())));
 	// Discover the entry's originating version first so all DriveVersions
-	// are locked in ascending order before DriveEntries (ADR 0231).
+	// are locked in ascending order before DriveEntries (ADR 0256).
 	let discovered = rows::<Entry>(access.tx.as_mut(), &entry_query)
 		.await?
 		.pop()
@@ -907,7 +981,8 @@ pub(crate) async fn memory_file(
 			crate::database::lock_order::GatewayLock::DriveVersion {
 				drive: drive.id,
 				version: number,
-			},
+			}
+			.late(),
 		)
 		.await?
 		.ok_or_else(gone)?;
@@ -924,7 +999,8 @@ pub(crate) async fn memory_file(
 			version: proof.version,
 			id: proof.entry_id,
 			digest: proof.digest.clone(),
-		},
+		}
+		.late(),
 	)
 	.await?
 	.ok_or_else(gone)?;
@@ -1020,6 +1096,116 @@ pub(crate) async fn load_sources(
 	rows(tx, &query).await
 }
 
+impl DriveSource {
+	/// The Run that wrote this file, if a Run did.
+	pub(crate) fn producer(&self) -> Option<Uuid> {
+		self.run_id
+	}
+}
+
+/// Keeps a deletion in a Drive and the Memory Edits that rest on its files apart.
+/// An edit shares it, a deletion takes it alone. It is no row lock because an edit
+/// must be able to give up instead of waiting, also where it may not lock Drive
+/// rows at all.
+fn deletion_gate(drive: Uuid) -> Vec<SimpleExpr> {
+	vec![SimpleExpr::FunctionCall(
+		"hashtextextended".into_iden(),
+		vec![
+			Expr::value(format!("drive-deletion:{drive}")).into(),
+			Expr::value(0_i64).into(),
+		],
+	)]
+}
+
+/// Wait for the edits that rest on files of a Drive, and keep new ones out until
+/// the transaction ends.
+pub(crate) async fn close_to_edits(tx: &mut dyn TransactionExecutor, drive: Uuid) -> Result<()> {
+	lock_order::advisory_xact(
+		tx,
+		LockResource::AdvisoryDriveDeletion,
+		LockKey::Uuid(drive),
+		deletion_gate(drive),
+	)
+	.await
+}
+
+/// The outcome of [`hold_files`].
+pub(crate) enum Hold {
+	Held,
+	Deleted,
+	/// A deletion is under way in one of the Drives.
+	Busy,
+}
+
+/// Keep recorded files from being deleted until the transaction ends. This never
+/// waits. A replaced file counts as existing while its path does.
+pub(crate) async fn hold_files(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	files: &BTreeSet<Uuid>,
+) -> Result<Hold> {
+	#[derive(Deserialize)]
+	struct Held {
+		drive_id: Uuid,
+		path: String,
+		added_in_version: i64,
+		removed_in_version: Option<i64>,
+	}
+	if files.is_empty() {
+		return Ok(Hold::Held);
+	}
+	let query = select("drive_entries", tenant)
+		.and_where(col("id").is_in(files.iter().copied().map(Expr::value)))
+		.to_owned();
+	let drives: BTreeSet<Uuid> = rows::<Held>(&mut **tx, &query)
+		.await?
+		.into_iter()
+		.map(|entry| entry.drive_id)
+		.collect();
+	for drive in drives {
+		if !lock_order::try_advisory_xact_shared(
+			&mut **tx,
+			LockResource::AdvisoryDriveDeletion,
+			LockKey::Uuid(drive),
+			deletion_gate(drive),
+		)
+		.await?
+		{
+			return Ok(Hold::Busy);
+		}
+	}
+	// Read again. A deletion can have finished before the gate was taken.
+	let entries = rows::<Held>(&mut **tx, &query).await?;
+	if entries.len() != files.len() {
+		return Ok(Hold::Deleted);
+	}
+	for entry in entries {
+		// A deletion closes the path without a replacement in the same version.
+		let mut removed = entry.removed_in_version;
+		if removed.is_none() {
+			continue;
+		}
+		let revisions: BTreeMap<i64, Option<i64>> = rows::<Held>(
+			&mut **tx,
+			&select("drive_entries", tenant)
+				.and_where(col("drive_id").eq(Expr::value(entry.drive_id)))
+				.and_where(col("path").eq(Expr::value(entry.path.as_str())))
+				.to_owned(),
+		)
+		.await?
+		.into_iter()
+		.map(|entry| (entry.added_in_version, entry.removed_in_version))
+		.collect();
+		while let Some(version) = removed {
+			let Some(next) = revisions.get(&version) else {
+				return Ok(Hold::Deleted);
+			};
+			removed = *next;
+		}
+	}
+	Ok(Hold::Held)
+}
+
 pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bool> {
 	let entry = match access.walk_drive_source(file).or_else(|| {
 		access
@@ -1050,7 +1236,9 @@ pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bo
 			Some(run) => Box::pin(access.run_reads_visible(run)).await,
 			None => Ok(true),
 		},
-		Ok(false) | Err(Error::NotFound(_) | Error::Forbidden) => Ok(false),
+		Ok(false) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			Ok(false)
+		}
 		Err(error) => Err(error),
 	}
 }
@@ -1194,40 +1382,91 @@ pub(crate) async fn published_files(
 
 #[cfg(test)]
 pub(crate) async fn publish_test_file(access: &mut Access) -> drive::FileEvidence {
+	let digest = "a".repeat(64);
+	let path = "rotation.txt";
+	let version = publish_test_files(access, None, &[(path, 'a')]).await;
+	let node = NodeName::derived(&access.identity.tenant);
+	let (drive, grant) = drive(access, &node, false).await.unwrap();
+	let entry = file(access, &drive, &grant, path, None).await.unwrap();
+	drive::FileEvidence {
+		drive_id: drive.id,
+		version: version.version,
+		entry_id: entry.id,
+		digest,
+	}
+}
+
+/// Publish new one-byte files in one version, as the work of `producer`, a Task
+/// and its Run. Each digest repeats the given character. Each file is published
+/// from the same path in the sandbox of its producer.
+#[cfg(test)]
+pub(crate) async fn publish_test_files(
+	access: &mut Access,
+	producer: Option<(Uuid, Uuid)>,
+	files: &[(&str, char)],
+) -> aidash_domain::deliverable::DriveVersionRef {
+	publish_test_files_of(access, producer, files, None).await
+}
+
+/// As [`publish_test_files`], of files that the producer left as `unchanged_in` has
+/// them.
+#[cfg(test)]
+pub(crate) async fn publish_test_files_of(
+	access: &mut Access,
+	producer: Option<(Uuid, Uuid)>,
+	files: &[(&str, char)],
+	unchanged_in: Option<lineage::outputs::SpaceBaseAt>,
+) -> aidash_domain::deliverable::DriveVersionRef {
 	let node = NodeName::derived(&access.identity.tenant);
 	let (drive, grant) = drive(access, &node, true).await.unwrap();
-	let digest = "a".repeat(64);
-	insert(
-		access.tx.as_mut(),
-		"core_blobs",
-		["tenant", "digest", "size"],
-		[
-			grant.tenant.clone().into(),
-			digest.clone().into(),
-			1_i64.into(),
-		],
-	)
-	.await
-	.unwrap();
-	let path = "rotation.txt";
-	let publication = publish(
-		access.tx.as_mut(),
-		&drive,
-		&grant,
-		&PublishBase::New(drive::NewFile::New),
-		vec![Change::Put {
-			path: path.into(),
-			digest: digest.clone(),
+	let mut changes = Vec::with_capacity(files.len());
+	for (path, content) in files {
+		let digest = content.to_string().repeat(64);
+		insert(
+			access.tx.as_mut(),
+			"core_blobs",
+			["tenant", "digest", "size"],
+			[
+				grant.tenant.clone().into(),
+				digest.clone().into(),
+				1_i64.into(),
+			],
+		)
+		.await
+		.unwrap();
+		changes.push(Change::Put {
+			path: (*path).into(),
+			digest,
 			size: 1,
 			media_type: "text/plain".into(),
 			index: false,
-		}],
+		});
+	}
+	let sources: BTreeMap<String, lineage::outputs::Source> = files
+		.iter()
+		.map(|(path, content)| {
+			let source = lineage::outputs::Source::Sandbox {
+				path: (*path).into(),
+				digest: content.to_string().repeat(64),
+				bytes: Some(1),
+				unchanged_in,
+			};
+			((*path).into(), source)
+		})
+		.collect();
+	let publication = publish(
+		access.tx.native_mut(),
+		&drive,
+		&grant,
+		&PublishBase::New(drive::NewFile::New),
+		changes,
 		Provenance {
 			author: &grant.person,
 			requester: &grant.person,
-			task_id: None,
-			run_id: None,
+			task_id: producer.map(|(task, _)| task),
+			run_id: producer.map(|(_, run)| run),
 			operation_id: None,
+			sources: producer.is_some().then_some(&sources),
 		},
 	)
 	.await
@@ -1235,12 +1474,9 @@ pub(crate) async fn publish_test_file(access: &mut Access) -> drive::FileEvidenc
 	let Publication::Published { version } = publication else {
 		panic!("unexpected publication conflict: {publication:?}");
 	};
-	let (drive, grant) = self::drive(access, &node, false).await.unwrap();
-	let entry = file(access, &drive, &grant, path, None).await.unwrap();
-	drive::FileEvidence {
-		drive_id: drive.id,
+	aidash_domain::deliverable::DriveVersionRef {
+		drive_id: version.drive_id,
 		version: version.version,
-		entry_id: entry.id,
-		digest,
+		paths: version.paths,
 	}
 }

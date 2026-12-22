@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 #[path = "scaling/expansion.rs"]
 mod expansion;
 
+#[path = "scaling/pilot.rs"]
+mod pilot;
+
 #[path = "scaling/publication.rs"]
 mod publication;
 
@@ -74,6 +77,12 @@ fn item_of(text: &str) -> Option<String> {
 fn serve(plan: Shared) -> impl FnMut(&Value) -> Option<Value> + Send + 'static {
 	let mut collected = 0;
 	move |body| {
+		// Reads the harness requires must not use up a scripted Conductor turn.
+		if let Some(reply) =
+			required_read(body).or_else(|| catch_up_reply(body, "Waiting for the items."))
+		{
+			return Some(reply);
+		}
 		let text = body.to_string();
 		// The queue's outgoing Pass wakes a separate Participant. Its notice
 		// quotes the Item ID but this is not another item model response.
@@ -130,6 +139,45 @@ async fn open_queue_with(
 	limit: Option<u32>,
 	plan: Plan,
 ) -> (Scenario, Shared) {
+	open_queue_pinned(fixture, doc, limit, plan, None).await
+}
+
+/// `open_queue_with`, with the Conductor pinned at `conductor` when given.
+async fn open_queue_pinned(
+	fixture: &common::ApplicationFixture,
+	doc: Value,
+	limit: Option<u32>,
+	plan: Plan,
+	conductor: Option<&str>,
+) -> (Scenario, Shared) {
+	let (scenario, plan) = open_gated_queue(fixture, doc, limit, plan, conductor).await;
+	if !queue(&scenario).await["pilot"].is_null() {
+		pass_pilot(&scenario).await;
+		work_queue_evaluation_pass(&scenario.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	(scenario, plan)
+}
+
+/// These tests are about the items after the pilot. A queue with ten items or
+/// fewer has none, and then this changes nothing.
+async fn pass_pilot(s: &Scenario) {
+	aidash_server::authorization::services::execution::testing::raise_pilot_threshold_for_test(
+		&s.runtime, s.thread, QUEUE,
+	)
+	.await
+	.unwrap();
+}
+
+/// `open_queue_pinned`, with the Pilot Gate that production starts.
+async fn open_gated_queue(
+	fixture: &common::ApplicationFixture,
+	doc: Value,
+	limit: Option<u32>,
+	plan: Plan,
+	conductor: Option<&str>,
+) -> (Scenario, Shared) {
 	let mut plan = plan;
 	plan.conductor = VecDeque::from([
 		call("goal_propose", json!({"goal": "Process every item."})),
@@ -149,6 +197,9 @@ async fn open_queue_with(
 			),
 		)
 		.await;
+	}
+	if let Some(version) = conductor {
+		scenario.pin_conductor(version).await;
 	}
 	scenario.advance_until(|run| run.recovery.team_wait).await;
 	(scenario, plan)
@@ -1305,9 +1356,46 @@ async fn grow_to_eight(s: &Scenario) {
 	assert_eq!(n(&q, "current_concurrency"), 8, "{q}");
 }
 
+async fn resume_as_person(s: &Scenario) -> (u16, Value) {
+	let resumed = common::request(
+		&s.app,
+		&s.token,
+		"POST",
+		&format!("/api/threads/{}/queues/{QUEUE}/resume", s.thread),
+		json!({}),
+	)
+	.await;
+	// The server's evaluation loop starts the resumed items.
+	evaluate(s).await;
+	resumed
+}
+
+/// The Conductor's `queue_resume`, as the step that calls it ends: the step's
+/// completion starts the resumed items.
+async fn resume_as_conductor(s: &Scenario, key: &str) -> Value {
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let root = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let authority = StepAuthority::begin(&s.runtime, &root).await.unwrap();
+	let result = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue": QUEUE}),
+			key,
+		)
+		.await
+		.unwrap();
+	evaluate(s).await;
+	result
+}
+
+/// Five initial failures hold the queue instead of cancelling it (#1849).
+/// Running items finish and join the hold, the items that never started stay
+/// pending, and a person's resume retries the failures from new Item Tasks.
 #[rstest::rstest]
 #[tokio::test]
-async fn five_impossible_items_with_no_success_trip_the_breaker_without_changing_concurrency(
+async fn five_impossible_items_with_no_success_hold_the_queue_until_a_person_resumes_it(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -1317,25 +1405,329 @@ async fn five_impossible_items_with_no_success_trip_the_breaker_without_changing
 		plan.judge
 			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
 	}
-	let (s, _) = open_queue_with(&fixture, queue_document(12), None, plan).await;
+	let (s, plan) = open_queue_with(&fixture, queue_document(12), None, plan).await;
 	grow_to_eight(&s).await;
-	let q = tick_until_queue(&s, "breaker tripped and nothing left to run", |q| {
+	let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
 		q["circuit_broken"] == true && n(q, "running") == 0
 	})
 	.await;
-	assert_eq!(
-		n(&q, "pending"),
-		0,
-		"the breaker leaves nothing to start: {q}"
-	);
-	assert_eq!(n(&q, "completed"), 0, "{q}");
+	// An item that never started would fail on its first run after the resume.
+	plan.lock().unwrap().judge.clear();
+	// Freed slots start pending items until the fifth failure, so how many
+	// never started depends on timing. None is cancelled.
 	assert!(n(&q, "failed") >= 5, "{q}");
-	assert_eq!(n(&q, "failed") + n(&q, "cancelled"), 12, "{q}");
+	assert_eq!(
+		(
+			n(&q, "pending") + n(&q, "failed"),
+			n(&q, "cancelled"),
+			n(&q, "completed")
+		),
+		(12, 0, 0),
+		"the hold keeps the items that never started: {q}"
+	);
+	let held = items_in(&q, "failed");
+	assert_eq!(q["breaker_hold"]["failed_items"], json!(held), "{q}");
+	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 2, "{q}");
+	assert_eq!(q["breaker_hold"]["person_required"], false, "{q}");
 	assert_eq!(
 		n(&q, "current_concurrency"),
 		8,
 		"outcomes never change concurrency: {q}"
 	);
+	// Each started item names its Item Output Folder in its Item Task's Thread.
+	for id in &held {
+		let item = q["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|item| item["item_id"] == id.as_str())
+			.unwrap();
+		let dir = item["output_dir"].as_str().unwrap();
+		assert!(
+			dir.starts_with("/work/threads/") && dir.ends_with(&format!("/queues/{QUEUE}/{id}/")),
+			"{item}"
+		);
+	}
+	let failed: BTreeMap<String, Uuid> = held
+		.iter()
+		.map(|id| (id.clone(), child_of(&q, id)))
+		.collect();
+	let (status, resumed) = resume_as_person(&s).await;
+	assert_eq!(status, 200, "{resumed}");
+	assert!(resumed["breaker_hold"].is_null(), "{resumed}");
+	assert_eq!(n(&resumed, "pending"), 12, "{resumed}");
+	// Only attempts before the hold were scripted to fail, so every item completes.
+	let q = settled(&s, 12).await;
+	assert_eq!((n(&q, "failed"), n(&q, "cancelled")), (0, 0), "{q}");
+	for (id, first) in failed {
+		assert_ne!(
+			child_of(&q, &id),
+			first,
+			"{id} retries from a new Item Task"
+		);
+	}
+	// Nothing is held any more.
+	let (status, refused) = resume_as_person(&s).await;
+	assert_eq!(status, 409, "{refused}");
+}
+
+/// The Conductor resumes a hold with `queue_resume`. The held items run before
+/// the items that never started, and a replayed call spends no second resume.
+#[rstest::rstest]
+#[tokio::test]
+async fn the_conductor_resumes_a_breaker_hold_and_the_held_items_run_first(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	for id in 1..=6 {
+		plan.judge
+			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
+	}
+	// Two items at a time make the order of starts visible.
+	let (s, _) = open_queue_with(&fixture, queue_document(8), Some(2), plan).await;
+	let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
+		q["circuit_broken"] == true && n(q, "running") == 0
+	})
+	.await;
+	assert_eq!(items_in(&q, "pending"), ["i07", "i08"], "{q}");
+	let held = items_in(&q, "failed");
+	assert_eq!(held, ["i01", "i02", "i03", "i04", "i05", "i06"], "{q}");
+	let first: Vec<Uuid> = held.iter().map(|id| child_of(&q, id)).collect();
+	for _ in 0..2 {
+		let resumed = resume_as_conductor(&s, "resume-1").await;
+		assert_eq!(resumed["status"], "resumed", "{resumed}");
+		assert!(resumed["queue"]["breaker_hold"].is_null(), "{resumed}");
+	}
+	let q = settled(&s, 8).await;
+	let retried: Vec<Uuid> = held.iter().map(|id| child_of(&q, id)).collect();
+	for (before, after) in first.iter().zip(&retried) {
+		assert_ne!(before, after, "a retry starts a new Item Task");
+	}
+	let list = |ids: &[Uuid]| {
+		ids.iter()
+			.map(|id| format!("'{id}'"))
+			.collect::<Vec<_>>()
+			.join(",")
+	};
+	let fresh = [child_of(&q, "i07"), child_of(&q, "i08")];
+	let late = count(
+		&s,
+		&format!(
+			"SELECT count(*) FROM tasks WHERE id IN ({}) AND created_at > (SELECT min(created_at) FROM tasks WHERE id IN ({}))",
+			list(&retried),
+			list(&fresh)
+		),
+	)
+	.await;
+	assert_eq!(late, 0, "every held item starts before a fresh one");
+	// One resume was spent: the replayed call key did not count twice.
+	let folded = folded_queue(&s).await;
+	assert_eq!(folded.state.circuit_breaker.conductor_resumes, 1);
+}
+
+/// The Conductor resumes a hold twice. The third hold is the person's: the
+/// Conductor's resume is refused, the Card's Thread tells the person, and the
+/// person's resume runs the held items to completion (#1849).
+#[rstest::rstest]
+#[tokio::test]
+async fn the_third_breaker_hold_waits_for_a_person(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	for id in 1..=5 {
+		plan.judge.insert(
+			format!("i{id:02}"),
+			VecDeque::from([say(IMPOSSIBLE), say(IMPOSSIBLE), say(IMPOSSIBLE)]),
+		);
+	}
+	let (s, _) = open_queue_with(&fixture, queue_document(6), Some(1), plan).await;
+	for (resume, left) in [("resume-1", 2), ("resume-2", 1)] {
+		let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
+			q["breaker_hold"]["conductor_resumes_left"] == left && n(q, "running") == 0
+		})
+		.await;
+		assert_eq!(items_in(&q, "pending"), ["i06"], "{q}");
+		let resumed = resume_as_conductor(&s, resume).await;
+		assert_eq!(resumed["status"], "resumed", "{resumed}");
+	}
+	let q = tick_until_queue(&s, "a hold only a person may resume", |q| {
+		q["breaker_hold"]["person_required"] == true && n(q, "running") == 0
+	})
+	.await;
+	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 0, "{q}");
+	let refused = resume_as_conductor(&s, "resume-3").await;
+	assert_eq!(refused["status"], "refused", "{refused}");
+	let (status, history) = common::get(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{}/message-history", s.thread),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let told: Vec<_> = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|m| m.to_string().contains("the Conductor has used its resumes"))
+		.collect();
+	assert_eq!(told.len(), 1, "{history}");
+	let (status, resumed) = resume_as_person(&s).await;
+	assert_eq!(status, 200, "{resumed}");
+	let q = settled(&s, 6).await;
+	assert_eq!(n(&q, "failed"), 0, "{q}");
+	assert_eq!(folded_queue(&s).await.state.circuit_breaker.trips, 3);
+}
+
+/// A Conductor pinned before `queue_resume` cannot resume a hold, so its first
+/// hold is already the person's: the Card's Thread tells them (#1849).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_pinned_before_queue_resume_leaves_its_first_hold_to_a_person(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	for id in 1..=5 {
+		plan.judge
+			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
+	}
+	let (s, _) = open_queue_pinned(
+		&fixture,
+		queue_document(6),
+		Some(1),
+		plan,
+		Some(aidash_domain::tool::conductor::SETTLEMENT_VERSION),
+	)
+	.await;
+	let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
+		q["circuit_broken"] == true && n(q, "running") == 0
+	})
+	.await;
+	assert_eq!(items_in(&q, "pending"), ["i06"], "{q}");
+	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 0, "{q}");
+	assert_eq!(q["breaker_hold"]["person_required"], true, "{q}");
+	let (status, history) = common::get(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{}/message-history", s.thread),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let told = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|m| m.to_string().contains("only a person can resume it"))
+		.count();
+	assert_eq!(told, 1, "{history}");
+	let (status, resumed) = resume_as_person(&s).await;
+	assert_eq!(status, 200, "{resumed}");
+	let q = settled(&s, 6).await;
+	assert_eq!(n(&q, "failed"), 0, "{q}");
+}
+
+/// A success during a Breaker Hold resumes the queue by itself and spends no
+/// Conductor resume. i06 waits out a Retry-After, so it is still running when
+/// the fifth failure trips the breaker (#1849).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_success_during_a_breaker_hold_resumes_the_queue(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	for id in 1..=5 {
+		plan.judge
+			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
+	}
+	plan.work.insert(
+		"i06".into(),
+		VecDeque::from([http_failure(429, Some(300)), say("Done i06.")]),
+	);
+	let (s, _) = open_queue_with(&fixture, queue_document(6), None, plan).await;
+	tick_until_queue(&s, "a Breaker Hold while i06 runs", |q| {
+		q["circuit_broken"] == true && items_in(q, "running") == ["i06"]
+	})
+	.await;
+	let w = worker(&s);
+	for _ in 0..200 {
+		if throttle_rows(&s).await > 0 {
+			break;
+		}
+		tick(&w).await;
+	}
+	assert_eq!(throttle_rows(&s).await, 1, "i06 waits out its Retry-After");
+	let q = queue(&s).await;
+	assert_eq!(n(&q, "failed"), 5, "{q}");
+	assert_eq!(items_in(&q, "running"), ["i06"], "{q}");
+	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 2, "{q}");
+	let first: BTreeMap<String, Uuid> = items_in(&q, "failed")
+		.into_iter()
+		.map(|id| {
+			let child = child_of(&q, &id);
+			(id, child)
+		})
+		.collect();
+	// The Retry-After passes and i06 succeeds.
+	let waiting = item_runs(&s, &q).await["i06"].id;
+	exec(
+		&s,
+		"UPDATE inference_attempts SET throttled_at = throttled_at - interval '400 seconds' WHERE throttle_status IS NOT NULL",
+	)
+	.await;
+	{
+		let mut tx = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(waiting)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("pending"),
+						reinhardt::query::Expr::cust(
+							"jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp()))",
+						),
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(waiting)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let q = tick_until_queue(&s, "i06 completed", |q| {
+		items_in(q, "completed").contains(&"i06".to_owned())
+	})
+	.await;
+	assert!(
+		q["breaker_hold"].is_null(),
+		"the success resumes the queue: {q}"
+	);
+	// The server's evaluation loop starts the resumed items.
+	evaluate_at(&s, Utc::now() + Span::seconds(301)).await;
+	let q = settled(&s, 6).await;
+	assert_eq!(n(&q, "failed"), 0, "{q}");
+	for (id, before) in first {
+		assert_ne!(
+			child_of(&q, &id),
+			before,
+			"{id} retries from a new Item Task"
+		);
+	}
+	let breaker = folded_queue(&s).await.state.circuit_breaker;
+	assert_eq!((breaker.trips, breaker.conductor_resumes), (1, 0));
 }
 
 #[rstest::rstest]
@@ -1516,9 +1908,8 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use aidash_server::database::scope::begin_fixture_deployment;
 	use reinhardt::query::{
-		Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
 
 	let (mut s, plan) = open_queue(&fixture, 8, None).await;
@@ -1854,7 +2245,7 @@ async fn open_reader_queue(
 async fn hold_reader(s: &Scenario, reader: Uuid) -> aidash_server::database::native::Transaction {
 	use aidash_server::database::native::query;
 	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let mut holder = s.runtime.store.pool.begin(&scope).await.unwrap();
@@ -2690,7 +3081,7 @@ async fn insert_upstream_source(
 		.unwrap();
 		let digest = "a".repeat(64);
 		sqlx::query(
-			"INSERT INTO core_blobs (tenant,digest,size) VALUES ('acme',$1,4) ON CONFLICT DO NOTHING",
+			"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ('acme',$1,4,1) ON CONFLICT DO NOTHING",
 		)
 		.bind(&digest)
 		.execute(driver)

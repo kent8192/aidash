@@ -34,14 +34,7 @@ pub(super) async fn coverage(tx: &mut dyn TransactionExecutor) -> Result<()> {
 fn tables() -> impl Iterator<Item = &'static str> {
 	crate::bootstrap::build::current()
 		.tables()
-		.filter(|table| {
-			classification::node::ownership(table.name).is_ok_and(|owner| {
-				!matches!(
-					owner,
-					Ownership::Shared | Ownership::Recovery | Ownership::Audit | Ownership::Objects
-				)
-			})
-		})
+		.filter(|table| classification::node::erased(table.name))
 		.map(|table| table.name)
 }
 
@@ -128,10 +121,15 @@ pub(super) async fn validate(tx: &mut dyn TransactionExecutor, owners: &Owners<'
 
 pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>) -> Result<()> {
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
-	// Lock all doomed tables in strict ascending ADR 0231 rank order so tasks (1690),
+	// Lock all doomed tables in strict ascending ADR 0256 rank order so tasks (1690),
 	// semantic_entries (2760), memory_units (2800), and all other owned tables
 	// never invert. Perform dependency clearing (1690) and receipt invalidation
 	// (2760, 2800) before taking CTID snapshots of downstream journal tables.
+	//
+	// The purge holds its deletion row (210) from the first statement of the step
+	// to keep a restore out. The registration tables (190, 200) and rows this step
+	// has locked by UUID therefore come late: they are taken with NOWAIT, and a
+	// refusal leaves the whole step to the next purge pass.
 	let mut ordered_tables: Vec<&'static str> = tables().collect();
 	ordered_tables.sort_by_key(|table| {
 		(
@@ -141,18 +139,19 @@ pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>)
 	});
 	let mut snapshot = BTreeMap::<&'static str, Vec<String>>::new();
 	for table in ordered_tables {
-		let Some(resource) = LockResource::from_table(table) else {
+		let Some((resource, key)) = LockResource::whole_table(table) else {
 			return Err(Error::Conflict(format!(
 				"Node purge table {table} is missing from database::lock_order::LockResource"
 			)));
 		};
+		let behavior = lock_order::late_in(tx, resource, std::slice::from_ref(&key)).await?;
 		if table == "tasks" {
 			let tasks: Vec<Uuid> = lock_order::locked_ids(
 				tx,
 				LockResource::Tasks,
 				vec![LockKey::All],
 				LockMode::Update,
-				None,
+				behavior,
 				Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("tasks"))
@@ -172,7 +171,7 @@ pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>)
 				lock_order::execute_update_for_mode(
 					tx,
 					LockResource::Tasks,
-					vec![LockKey::All],
+					tasks.iter().copied().map(LockKey::Uuid).collect(),
 					LockMode::Update,
 					true,
 					|update| {
@@ -190,7 +189,7 @@ pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>)
 				LockResource::SemanticEntries,
 				vec![LockKey::All],
 				LockMode::Update,
-				None,
+				behavior,
 				Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("semantic_entries"))
@@ -214,7 +213,7 @@ pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>)
 				LockResource::MemoryUnits,
 				vec![LockKey::All],
 				LockMode::Update,
-				None,
+				behavior,
 				Query::select()
 					.columns(["id", "revision"].map(Alias::new))
 					.from(Alias::new("memory_units"))
@@ -238,12 +237,14 @@ pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>)
 				.await?;
 			}
 		}
+		// The rows locked by UUID above are taken again here for their CTIDs.
+		let behavior = lock_order::late_in(tx, resource, std::slice::from_ref(&key)).await?;
 		let ids = lock_order::query_all(
 			tx,
 			resource,
-			vec![LockKey::All],
+			vec![key],
 			LockMode::Update,
-			None,
+			behavior,
 			Query::select()
 				.expr_as(
 					selectors::col(table, "ctid").cast_as(Alias::new("text")),
@@ -279,33 +280,8 @@ pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>)
 			.and_where(Expr::col("tenant").eq(Expr::value(owners.tenant)))
 			.and_where(selectors::ctids(table, ids))
 			.build(PostgresQueryBuilder);
-		if let Some(resource) = LockResource::from_table(table)
-			&& matches!(
-				table,
-				"card_heads"
-					| "subnodes" | "threads"
-					| "tasks" | "task_executions"
-					| "memory_banks"
-					| "memory_bank_settings"
-					| "memory_participants"
-					| "memory_units"
-					| "run_inbox_heads"
-			) {
-			lock_order::queries::execute_dml_unlimited(
-				tx,
-				resource,
-				vec![LockKey::All],
-				LockMode::Update,
-				&sql,
-				values,
-				true,
-			)
-			.await?;
-		} else {
-			// Unbounded until #744 splits it into batches.
-			crate::database::limits::execute_unlimited(&mut *tx, &sql, convert_values(values))
-				.await?;
-		}
+		// Unbounded until #744 splits it into batches.
+		lock_order::execute_table_dml(tx, table, &sql, values).await?;
 	}
 	Ok(())
 }

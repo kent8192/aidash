@@ -52,12 +52,19 @@ async fn lock_tenant(tx: &mut dyn TransactionExecutor, tenant: &str, lock: LockM
 		.from(Alias::new("tenants"))
 		.and_where(Expr::col("name").eq(tenant))
 		.to_owned();
+	let keys = vec![LockKey::Text(tenant.to_owned())];
+	// A reader's key share conflicts only with a settings change, so it may
+	// come late. A change takes the row before it needs anything later.
+	let behavior = match lock {
+		LockMode::KeyShare => lock_order::late_in(tx, LockResource::Tenants, &keys).await?,
+		_ => None,
+	};
 	if lock_order::query_optional(
 		&mut *tx,
 		LockResource::Tenants,
-		vec![LockKey::Text(tenant.to_owned())],
+		keys,
 		lock,
-		None,
+		behavior,
 		query,
 		None,
 	)
@@ -112,6 +119,22 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 pub(crate) async fn get(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> {
 	lock_tenant(tx, tenant, LockMode::KeyShare).await?;
 	read(tx, tenant).await
+}
+
+/// Read current switches in the caller's Tenant and transaction, including
+/// for historical Built-in declarations that share a Memory switch.
+pub(crate) async fn tool_disabled(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	entry: &aidash_domain::registry::Entry,
+) -> Result<bool> {
+	if !aidash_application::registry::system::switchable(entry) {
+		return Ok(false);
+	}
+	let disabled = disabled_preinstalled_tools(tx, tenant).await?;
+	Ok(aidash_domain::tool::preinstalled::disabled(
+		&entry.id, &disabled,
+	))
 }
 
 /// The Tenant rounds ceiling for bounded and unbounded Back Passes.

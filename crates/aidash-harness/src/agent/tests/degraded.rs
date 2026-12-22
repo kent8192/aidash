@@ -35,7 +35,12 @@ impl aidash_application::ports::ExecutionRecoveryStore for Backend {
 			.last()
 			.map(|(_, run)| run.clone()))
 	}
-	async fn save(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		ExecutionStore::save_run(self, run, token, event).await
 	}
 	async fn pause(
@@ -43,7 +48,7 @@ impl aidash_application::ports::ExecutionRecoveryStore for Backend {
 		_: &Run,
 		_: Uuid,
 		_: &str,
-		_: &str,
+		_: aidash_application::recovery::Pause,
 		_: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		unexpected("ExecutionRecoveryStore.pause")

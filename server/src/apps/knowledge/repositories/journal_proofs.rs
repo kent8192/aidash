@@ -142,7 +142,7 @@ pub(crate) async fn load(
 	let Some(row) = lock_order::queries::gateway_select_optional(
 		lease.tx(),
 		query,
-		GatewayLock::JournalProof(key),
+		GatewayLock::JournalProof(key).late(),
 	)
 	.await?
 	else {

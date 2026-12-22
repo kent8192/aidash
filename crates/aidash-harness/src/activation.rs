@@ -173,13 +173,27 @@ pub struct Runtime {
 impl Runtime {
 	/// Wakes idle recovery sleepers without waiting for the bounded sleep cap.
 	/// Records a monotonic epoch before notifying so notifications arriving
-	/// mid-scan or between state check and sleep are never lost (ADR 0232 §3).
+	/// mid-scan or between state check and sleep are never lost (ADR 0257 §3).
 	pub fn notify_recovery(&self) {
 		self.recovery_pace
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 			.request_wake();
 		self.recovery_notify.notify_waiters();
+	}
+	/// Wakes recovery after every signal on `commits`, which local writers raise
+	/// once they have committed. Without it a commit whose broker message is lost
+	/// or late would wait for the next scan. A burst wakes recovery once per retry
+	/// floor, and a signal during that pause is kept for the next round.
+	pub async fn follow(&self, commits: &Notify) -> std::convert::Infallible {
+		// A `Notified` future receives `notify_waiters` from its creation on.
+		let mut signal = Box::pin(commits.notified());
+		loop {
+			signal.as_mut().await;
+			signal.set(commits.notified());
+			self.notify_recovery();
+			tokio::time::sleep(activation::MIN_RETRY_FLOOR).await;
+		}
 	}
 	fn try_start_recovery(&self, cadence: Duration) -> Option<RecoveryGuard<'_>> {
 		let start_epoch = self
@@ -269,9 +283,10 @@ impl Runtime {
 		self.mode(state);
 		while !*stopping.borrow() {
 			let setup = async {
+				let mut after = None;
 				loop {
-					let reconciled = self.repository.reconcile().await?;
-					if reconciled < activation::RECONCILE_BATCH_SIZE {
+					after = self.repository.reconcile(after).await?.next;
+					if after.is_none() {
 						break;
 					}
 				}
@@ -430,7 +445,7 @@ impl Runtime {
 	/// Each invocation is exactly one slot. There is no speculative prefetch:
 	/// the finite one-message batch expires before this slot can do recovery.
 	/// While idle, this slot holds no DB connection, transaction, or step
-	/// admission permit (ADR 0232 §3).
+	/// admission permit (ADR 0257 §3).
 	pub async fn worker(
 		self: Arc<Self>,
 		repository: Arc<dyn ActivationRepository>,
@@ -438,6 +453,7 @@ impl Runtime {
 	) -> Result<()> {
 		let mut broker_rx = self.broker.subscribe();
 		let mut startup = true;
+		let mut audited_last = false;
 		let mut contention = Contention::default();
 		while !*stopping.borrow() {
 			let broker = broker_rx.borrow_and_update().clone();
@@ -454,10 +470,12 @@ impl Runtime {
 			let (audit_remaining, audit_in_flight) = self.audit_window();
 			let recovery_due = recovery_remaining.is_zero() && !recovery_in_flight;
 			let audit_due = audit_remaining.is_zero() && !audit_in_flight;
+			// Neither scan may starve the other: when both are due they take turns.
+			let audit_first = audit_due && (!recovery_due || !audited_last);
 			if recovery_due || audit_due {
 				// Step Admission (ADR 0153): wait, holding nothing, until a step
 				// this slot may claim or recover can get every connection it needs.
-				// The permit is dropped before any idle sleep (ADR 0232 §3).
+				// The permit is dropped before any idle sleep (ADR 0257 §3).
 				let admitted = tokio::select! {
 					admitted = repository.admit_step() => match admitted {
 						Ok(permit) => permit,
@@ -472,7 +490,53 @@ impl Runtime {
 					},
 					_ = stopped(&mut stopping) => break,
 				};
-				if recovery_due && let Some(guard) = self.try_start_recovery(cadence) {
+				if audit_first && let Some(audit_guard) = self.try_start_audit() {
+					audited_last = true;
+					let mut claimed = None;
+					// An unfinished walk goes on at once, and a failed page is tried again
+					// soon: only a complete walk earns the full interval.
+					let mut next_page = activation::MIN_RETRY_FLOOR;
+					let result = async {
+						let visibility = repository.visibility().await?;
+						let started = Instant::now();
+						let page = repository.audit_waiting().await?;
+						let elapsed = started.elapsed();
+						next_page = if page.complete {
+							activation::SAFETY_NET_AUDIT_INTERVAL
+						} else {
+							activation::AUDIT_PAGE_PAUSE
+						};
+						if let Some((run, token)) = page.claimed {
+							claimed = Some((visibility, run, token, elapsed));
+						}
+						Result::Ok(())
+					}
+					.await;
+					audit_guard.finish(next_page);
+					if let Some((visibility, run, token, elapsed)) = claimed {
+						if let Err(error) = crate::execution::timings::with_lease(
+							elapsed,
+							visibility.advance(run, token),
+						)
+						.await
+						{
+							tracing::warn!(%error, "activation safety-net audit claim deferred");
+						}
+						drop(admitted);
+						if *stopping.borrow() {
+							break;
+						}
+						continue;
+					}
+					if let Err(error) = result {
+						tracing::warn!(%error, "activation safety-net audit deferred");
+					}
+					drop(admitted);
+					if *stopping.borrow() {
+						break;
+					}
+				} else if recovery_due && let Some(guard) = self.try_start_recovery(cadence) {
+					audited_last = false;
 					let mut claimed = None;
 					let mut idle_delay = None;
 					let result = async {
@@ -492,6 +556,10 @@ impl Runtime {
 								deadlines,
 								unclaimable_due,
 							} => {
+								// The deadlines are measured from the snapshot, which is as old
+								// as the scan took.
+								let now =
+									now + chrono::Duration::from_std(elapsed).unwrap_or_default();
 								idle_delay = Some(activation::bounded_recovery_sleep(
 									now,
 									deadlines,
@@ -551,49 +619,13 @@ impl Runtime {
 					if *stopping.borrow() {
 						break;
 					}
-				} else if audit_due && let Some(audit_guard) = self.try_start_audit() {
-					let mut claimed = None;
-					let result = async {
-						let visibility = repository.visibility().await?;
-						let started = Instant::now();
-						let run = repository.audit_waiting().await?;
-						let elapsed = started.elapsed();
-						if let Some((run, token)) = run {
-							claimed = Some((visibility, run, token, elapsed));
-						}
-						Result::Ok(())
-					}
-					.await;
-					audit_guard.finish(activation::SAFETY_NET_AUDIT_INTERVAL);
-					if let Some((visibility, run, token, elapsed)) = claimed {
-						if let Err(error) = crate::execution::timings::with_lease(
-							elapsed,
-							visibility.advance(run, token),
-						)
-						.await
-						{
-							tracing::warn!(%error, "activation safety-net audit claim deferred");
-						}
-						drop(admitted);
-						if *stopping.borrow() {
-							break;
-						}
-						continue;
-					}
-					if let Err(error) = result {
-						tracing::warn!(%error, "activation safety-net audit deferred");
-					}
-					drop(admitted);
-					if *stopping.borrow() {
-						break;
-					}
 				} else {
 					drop(admitted);
 				}
 			}
 			let Some(broker) = broker else {
 				// Register the waiter BEFORE re-checking state so no notification
-				// arriving between scan and sleep can be lost (ADR 0232 §3).
+				// arriving between scan and sleep can be lost (ADR 0257 §3).
 				let notified = self.recovery_notify.notified();
 				tokio::pin!(notified);
 				notified.as_mut().enable();
@@ -628,7 +660,7 @@ impl Runtime {
 			}
 			// Fetch uses no_wait without holding a DB connection or step admission
 			// permit, keeping NATS targeted claim delivery independent of the 60s
-			// recovery sleep (ADR 0232 §3).
+			// recovery sleep (ADR 0257 §3).
 			let (recovery_remaining, scan_in_flight) = self.recovery_window(cadence);
 			let (audit_remaining, audit_in_flight) = self.audit_window();
 			let next_scan = recovery_remaining.min(audit_remaining);
