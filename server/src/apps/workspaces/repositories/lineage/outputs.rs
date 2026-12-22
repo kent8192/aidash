@@ -481,7 +481,9 @@ pub(crate) async fn record_in(
 }
 
 /// The last file that a Fold published into `space_id`, as a position in the log.
-/// Whoever holds the Space learns from it which Folds its Base rests on.
+/// Whoever holds the Space learns from it which Folds its Base rests on. Files that
+/// return to a Space Base are published again, so the same version at the same
+/// position means that nothing was published in between.
 pub(crate) async fn last_space_file_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -501,6 +503,32 @@ pub(crate) async fn last_space_file_in(
 	)
 	.scalar_optional(tx)
 	.await
+}
+
+/// The paths of `space_id` that Folds published after `seq`, or ever. A file may have
+/// its old content again and still be another one.
+pub(crate) async fn space_files_since(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space_id: Uuid,
+	seq: Option<i64>,
+) -> Result<BTreeSet<String>> {
+	let mut query = Query::select();
+	query
+		.distinct()
+		.expr(Expr::cust("payload->>'path'"))
+		.from(Alias::new("workspace_deliverable_lineage_events"))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::col("event_kind").eq(Expr::value(KIND_BINDING)))
+		.and_where(Expr::cust("payload->>'stage'").eq(Expr::value("space_file")))
+		.and_where(Expr::cust("payload->>'space_id'").eq(Expr::value(space_id.to_string())));
+	if let Some(seq) = seq {
+		query.and_where(Expr::col("seq").gt(Expr::value(seq)));
+	}
+	let paths: Vec<String> = native::query_scalar(&query.to_string(PostgresQueryBuilder))
+		.scalar_all(tx)
+		.await?;
+	Ok(paths.into_iter().collect())
 }
 
 /// For each file that a Task left as its Space Base has it, the binding of the last
@@ -1095,9 +1123,9 @@ fn named_in(graph: &LineageGraph, attempt: AttemptId, text: &str) -> Vec<Deliver
 		.collect()
 }
 
-/// Which of `paths` `text` writes out as a whole. An occurrence counts when every
-/// other known path that touches it lies inside it: a longer one there leaves the
-/// shorter one unnamed, whether or not the longer one counts itself. A path with
+/// Which of `paths` `text` writes out as a whole. An occurrence does not count when it
+/// lies inside that of a longer known path, whether or not the longer one counts
+/// itself. One that only runs into it is another path. A path with
 /// spaces counts in quotes or code marks only, as nobody can tell otherwise where
 /// it begins.
 fn written_paths<'a>(text: &str, paths: BTreeSet<&'a str>) -> BTreeSet<&'a str> {
@@ -1123,9 +1151,8 @@ fn written_paths<'a>(text: &str, paths: BTreeSet<&'a str>) -> BTreeSet<&'a str> 
 		.iter()
 		.filter(|(span, path)| {
 			stands_alone(span, path)
-				&& found.iter().all(|(other, _)| {
-					let apart = other.end <= span.start || span.end <= other.start;
-					apart || span.start <= other.start && other.end <= span.end
+				&& !found.iter().any(|(other, _)| {
+					other != span && other.start <= span.start && span.end <= other.end
 				})
 		})
 		.map(|(_, path)| *path)

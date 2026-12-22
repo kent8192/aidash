@@ -3363,7 +3363,10 @@ mod tests {
 		);
 		let places = crate::settlement::ReadPlaces {
 			files: Sha256Digest::parse(&"4".repeat(64)).unwrap(),
-			space_base: Some(Sha256Digest::parse(&"5".repeat(64)).unwrap()),
+			space_base: Some(crate::settlement::SpaceBaseRead {
+				version: Sha256Digest::parse(&"5".repeat(64)).unwrap(),
+				position: Some(7),
+			}),
 		};
 		conclude(
 			&mut q,

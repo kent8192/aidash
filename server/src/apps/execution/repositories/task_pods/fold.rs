@@ -324,8 +324,20 @@ async fn publish_with(
 	};
 	let merge_ancestor = space_ancestor.as_ref().unwrap_or(ancestor);
 	let mut accepted = BTreeSet::new();
-	// Files the Task wrote with the content they had before. Nobody changed those of
-	// the first set meanwhile; those of the second have the content of others now.
+	// Files the Task wrote with the content they had before. Nobody published those of
+	// the first set meanwhile; those of the second are files of others now, maybe with
+	// the same content again.
+	let published = if task.parent_id.is_none() {
+		outputs::space_files_since(
+			&mut **tx,
+			tenant,
+			layer.scratch_space_id,
+			layer.space_ancestor_seq,
+		)
+		.await?
+	} else {
+		BTreeSet::new()
+	};
 	let mut kept = BTreeSet::new();
 	let mut overtaken = BTreeSet::new();
 	let mut receipt = BTreeMap::new();
@@ -380,7 +392,7 @@ async fn publish_with(
 		let mut loaded = Loaded(BTreeMap::new());
 		let last_writer = p.starts_with("shared/") || scope.plugin_data(&p);
 		if ours == base {
-			if theirs == base {
+			if theirs == base && !published.contains(&p) {
 				kept.insert(p.clone());
 			} else if !last_writer {
 				overtaken.insert(p.clone());
