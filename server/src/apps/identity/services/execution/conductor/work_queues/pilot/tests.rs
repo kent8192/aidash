@@ -779,10 +779,12 @@ impl ConsumerReader for Scripted<'_> {
 			Answer::Same => PilotReadOutcome::Read {
 				observed: result.digest.clone(),
 				mismatched: Vec::new(),
+				space_base: None,
 			},
 			Answer::Changed => PilotReadOutcome::Read {
 				observed: Sha256Digest::parse(&"c".repeat(64)).unwrap(),
 				mismatched: Vec::new(),
+				space_base: None,
 			},
 			Answer::NotPermittedYet => PilotReadOutcome::Unverifiable {
 				reason: UnverifiableReason::PermissionPending,
@@ -796,6 +798,7 @@ impl ConsumerReader for Scripted<'_> {
 		_tx: &mut native::Transaction,
 		_sample: &Sample,
 		_consumer: Uuid,
+		_space_base: Option<&Sha256Digest>,
 	) -> Result<Standing> {
 		Ok(if self.may_read.load(Ordering::SeqCst) {
 			Standing::Unchanged
@@ -1266,14 +1269,99 @@ fn a_missing_file_does_not_hide_a_denied_one(#[from(database)] database: Databas
 		assert_eq!(files.len(), 2);
 		let mut tx = card.env.begin().await;
 		assert_eq!(
-			reader.standing_in(&mut tx, &sample, run).await.unwrap(),
+			reader
+				.standing_in(&mut tx, &sample, run, None)
+				.await
+				.unwrap(),
 			Standing::Denied
 		);
 		sample.result.as_mut().unwrap().files.truncate(1);
 		assert_eq!(
-			reader.standing_in(&mut tx, &sample, run).await.unwrap(),
+			reader
+				.standing_in(&mut tx, &sample, run, None)
+				.await
+				.unwrap(),
 			Standing::Changed
 		);
+		tx.commit().await.unwrap();
+	});
+}
+
+/// A Space Base changes in place, so a proof covers only the version it read.
+#[rstest]
+fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-space", 15).await;
+		let read = "a".repeat(64);
+		let space_id = {
+			let mut tx = card.env.begin().await;
+			let space_id = crate::apps::workspaces::repositories::scratch::thread_space_id(
+				tx.as_mut(),
+				&card.env.tenant,
+				card.thread,
+			)
+			.await
+			.unwrap();
+			let (sql, values) = Query::insert()
+				.into_table(Alias::new("execution_space_base_versions"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"scratch_space_id",
+						"digest",
+						"manifest_bytes",
+						"is_current",
+						"created_at",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					reinhardt::query::Value::from(Uuid::new_v4()),
+					card.env.tenant.clone().into(),
+					space_id.into(),
+					read.clone().into(),
+					1_i64.into(),
+					true.into(),
+					Utc::now().into(),
+				])
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values)).await.unwrap();
+			tx.commit().await.unwrap();
+			space_id
+		};
+		let file = Output {
+			place: Place::SpaceBase {
+				space_id,
+				path: "out/a.txt".into(),
+			},
+			..output(space_id, 1, "out/a.txt", b"page a")
+		};
+		card.finish(1, &[file]).await;
+		let reader = card.reader();
+		let host = Host::Subject(&card.env.alice);
+		let sample = advance(&card.federation, host, &card.at(Utc::now()), &reader)
+			.await
+			.unwrap()
+			.expect("the finished sample starts a check");
+		let Consumer::Reads { run, .. } = sample.consumer else {
+			panic!("a Run of the collector reads the result");
+		};
+		let mut tx = card.env.begin().await;
+		for (base, standing) in [
+			(Some(read), Standing::Unchanged),
+			(Some("b".repeat(64)), Standing::Changed),
+			(None, Standing::Changed),
+		] {
+			let base = base.map(|digest| Sha256Digest::parse(&digest).unwrap());
+			assert_eq!(
+				reader
+					.standing_in(&mut tx, &sample, run, base.as_ref())
+					.await
+					.unwrap(),
+				standing
+			);
+		}
 		tx.commit().await.unwrap();
 	});
 }

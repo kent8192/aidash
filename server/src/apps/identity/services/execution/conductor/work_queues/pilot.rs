@@ -616,12 +616,14 @@ enum Lost {
 	Changed,
 }
 
-/// Whether what `sample` shows still holds in this transaction. Its consumer's
+/// Whether what a read of `sample` from `space_base` showed still holds in this
+/// transaction. Its consumer's
 /// access and the taints change without any row of the queue.
 async fn lost_in(
 	access: &mut Access,
 	at: &GateAt,
 	sample: &Sample,
+	space_base: Option<&Sha256Digest>,
 	reader: &dyn ConsumerReader,
 ) -> Result<Option<Lost>> {
 	if let Some(delivery) = &sample.check.delivery {
@@ -641,7 +643,7 @@ async fn lost_in(
 		return Ok(None);
 	};
 	let standing = reader
-		.standing_in(access.tx.native_mut(), sample, *run)
+		.standing_in(access.tx.native_mut(), sample, *run, space_base)
 		.await?;
 	Ok(match standing {
 		Standing::Unchanged => None,
@@ -696,7 +698,10 @@ pub(super) async fn recheck_proof_in(
 	let Some(proved) = proved_in(access, state, queue).await? else {
 		return Ok(());
 	};
-	let input = match lost_in(access, at, &proved, reader).await? {
+	let space_base = gate(state, queue)?
+		.and_then(PilotGate::proved_space_base)
+		.cloned();
+	let input = match lost_in(access, at, &proved, space_base.as_ref(), reader).await? {
 		None => return Ok(()),
 		Some(Lost::Authority) => PilotGateInput::ConsumerAuthorityRevoked,
 		Some(Lost::Tainted(id)) => PilotGateInput::DeliverableTainted(id),
@@ -753,11 +758,17 @@ async fn advance_in(
 		}
 		Some(PilotVerificationOutcome::Verified { .. }) => {
 			recheck_proof_in(access, f, state, at, reader).await?;
-			return Ok(None);
+			if matches!(
+				gate(state, queue)?.and_then(PilotGate::verification),
+				Some(PilotVerificationOutcome::Verified { .. })
+			) {
+				return Ok(None);
+			}
+			// Items wait on the proof that just ended, so read again at once.
 		}
 		_ => {}
 	}
-	let check = match current.pending_check() {
+	let check = match gate(state, queue)?.and_then(PilotGate::pending_check) {
 		Some(check) => check.clone(),
 		None => {
 			let events = match decide(state, queue, &PilotGateInput::StartCheck, at.now)? {
@@ -789,6 +800,7 @@ async fn inspect(sample: &Sample, reader: &dyn ConsumerReader) -> PilotReadOutco
 			Some(result) => PilotReadOutcome::Read {
 				observed: result.digest.clone(),
 				mismatched: Vec::new(),
+				space_base: None,
 			},
 			None => PilotReadOutcome::Unverifiable {
 				reason: UnverifiableReason::PublicationPending,
@@ -816,6 +828,7 @@ fn finding(sample: &Sample, outcome: PilotReadOutcome) -> Result<Finding> {
 		PilotReadOutcome::Read {
 			observed,
 			mismatched,
+			space_base,
 		} => {
 			let (Consumer::Reads { role, .. } | Consumer::Accepted { role, .. }) = &sample.consumer
 			else {
@@ -826,6 +839,7 @@ fn finding(sample: &Sample, outcome: PilotReadOutcome) -> Result<Finding> {
 				CheckFinding::Read {
 					observed,
 					authority,
+					space_base,
 				},
 				mismatched,
 				"The consumer read the pilot result.".to_owned(),
@@ -896,14 +910,18 @@ async fn conclude_in(
 	// The read took time, and a clearance needs what still holds here. A digest
 	// that differs stays a fact whoever may read it now.
 	let denied;
-	let clears = matches!(
-		(&found.finding, &check.delivery),
-		(CheckFinding::Read { observed, .. }, Some(delivery)) if *observed == delivery.digest
-	);
-	let lost = if clears {
-		lost_in(access, at, sample, reader).await?
-	} else {
-		None
+	let lost = match (&found.finding, &check.delivery) {
+		(
+			CheckFinding::Read {
+				observed,
+				space_base,
+				..
+			},
+			Some(delivery),
+		) if *observed == delivery.digest => {
+			lost_in(access, at, sample, space_base.as_ref(), reader).await?
+		}
+		_ => None,
 	};
 	let found = match lost {
 		None => found,

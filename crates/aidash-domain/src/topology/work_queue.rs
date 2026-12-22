@@ -2524,6 +2524,7 @@ mod tests {
 				authority: VerificationAuthority::IntendedConsumerRole {
 					role: "collector".into(),
 				},
+				space_base: Some(Sha256Digest::parse(&"5".repeat(64)).unwrap()),
 			},
 			t(3),
 		);
@@ -2532,6 +2533,13 @@ mod tests {
 		else {
 			panic!("matching bytes verify the sample");
 		};
+		assert_eq!(
+			q.pilot_gate
+				.as_ref()
+				.and_then(PilotGate::proved_space_base)
+				.map(Sha256Digest::as_str),
+			Some("5".repeat(64).as_str())
+		);
 		assert_eq!(
 			q.next_dispatch_item(admit(t(3))).as_deref(),
 			Some("item-0002")

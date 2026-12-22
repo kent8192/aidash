@@ -336,6 +336,7 @@ mod tests {
 				authority: VerificationAuthority::IntendedConsumerRole {
 					role: "collector".into(),
 				},
+				space_base: None,
 			},
 		};
 		tell(&mut queue, &conclude, t(3));

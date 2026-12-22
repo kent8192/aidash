@@ -49,6 +49,8 @@ pub(crate) enum PilotReadOutcome {
 	Read {
 		observed: Sha256Digest,
 		mismatched: Vec<Mismatch>,
+		/// The Space Base version that held the consumer's Space files.
+		space_base: Option<Sha256Digest>,
 	},
 	/// A file the item handed over is confirmed absent (repairable, no taint).
 	MissingExpectedOutput(String),
@@ -75,13 +77,15 @@ pub(crate) enum Standing {
 pub(crate) trait ConsumerReader: Send + Sync {
 	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome;
 	/// How the result stands for the consumer at this moment of the host's own
-	/// transaction. Asks the database only, so the manifest of a Space Base is
-	/// left to the next read.
+	/// transaction, after a read from `space_base`. Asks the database only: a
+	/// Space Base that moved on counts as a change, and the next read opens its
+	/// manifest outside the transaction.
 	async fn standing_in(
 		&self,
 		tx: &mut native::Transaction,
 		sample: &Sample,
 		consumer: Uuid,
+		space_base: Option<&Sha256Digest>,
 	) -> Result<Standing>;
 }
 
@@ -161,8 +165,14 @@ impl<'a> ConsumerRunReader<'a> {
 		Ok((access, run.thread_id))
 	}
 
-	/// Find every file through the consumer's current access.
-	async fn locate(&self, tenant: &str, consumer: Uuid, files: &[ItemFile]) -> Result<Vec<Found>> {
+	/// Find every file through the consumer's current access, with the digest of
+	/// the Space Base that was looked at.
+	async fn locate(
+		&self,
+		tenant: &str,
+		consumer: Uuid,
+		files: &[ItemFile],
+	) -> Result<(Vec<Found>, Option<String>)> {
 		let (mut access, thread) = self.access(tenant, consumer).await?;
 		let lookups: Result<Vec<Lookup>> = async {
 			let mut lookups = Vec::with_capacity(files.len());
@@ -176,6 +186,7 @@ impl<'a> ConsumerRunReader<'a> {
 
 		let mut manifests: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 		let mut found = Vec::with_capacity(lookups.len());
+		let mut space_base = None;
 		for lookup in lookups {
 			found.push(match lookup {
 				Lookup::Found(found) => found,
@@ -188,6 +199,7 @@ impl<'a> ConsumerRunReader<'a> {
 						let files = self.manifest(tenant, &space).await?;
 						manifests.insert(space.digest.clone(), files);
 					}
+					space_base = Some(space.digest.clone());
 					match manifests[&space.digest].get(&path) {
 						Some(digest) => Found::Blob(digest.clone()),
 						None => Found::Absent,
@@ -195,7 +207,7 @@ impl<'a> ConsumerRunReader<'a> {
 				}
 			});
 		}
-		Ok(found)
+		Ok((found, space_base))
 	}
 
 	async fn manifest(&self, tenant: &str, space: &Space) -> Result<BTreeMap<String, String>> {
@@ -225,7 +237,7 @@ impl<'a> ConsumerRunReader<'a> {
 				detail: "The pilot sample has no recorded result yet.".into(),
 			});
 		};
-		let found = self.locate(tenant, consumer, &result.files).await?;
+		let (found, _) = self.locate(tenant, consumer, &result.files).await?;
 		let blobs = self.f.store.capabilities.blob_store().await?;
 		let mut observed: Vec<(DeliverableId, Sha256Digest)> = Vec::with_capacity(found.len());
 		let mut mismatched = Vec::new();
@@ -264,7 +276,8 @@ impl<'a> ConsumerRunReader<'a> {
 			observed.push((file.deliverable, digest));
 		}
 		// The read took time. What counts is what the consumer may read now.
-		if self.locate(tenant, consumer, &result.files).await? != found {
+		let (current, space_base) = self.locate(tenant, consumer, &result.files).await?;
+		if current != found {
 			return Ok(PilotReadOutcome::Unverifiable {
 				reason: UnverifiableReason::PublicationPending,
 				detail: "The delivered result changed while the consumer read it.".into(),
@@ -280,6 +293,7 @@ impl<'a> ConsumerRunReader<'a> {
 				)?
 			},
 			mismatched,
+			space_base: space_base.as_deref().map(Sha256Digest::parse).transpose()?,
 		})
 	}
 }
@@ -299,6 +313,7 @@ impl ConsumerReader for ConsumerRunReader<'_> {
 		tx: &mut native::Transaction,
 		sample: &Sample,
 		consumer: Uuid,
+		space_base: Option<&Sha256Digest>,
 	) -> Result<Standing> {
 		let files = sample.result.as_ref().map_or(&[][..], |r| &r.files);
 		let tenant = sample.check.route.queue.tenant();
@@ -318,7 +333,7 @@ impl ConsumerReader for ConsumerRunReader<'_> {
 			Err(error) if error.is_forbidden() => return Ok(Standing::Denied),
 			Err(error) => return Err(error),
 		};
-		let standing = standing_of(&mut access, tenant, run.thread_id, files).await;
+		let standing = standing_of(&mut access, tenant, run.thread_id, files, space_base).await;
 		access.finish_borrow().await?;
 		standing
 	}
@@ -370,6 +385,7 @@ async fn standing_of(
 	tenant: &str,
 	thread: Uuid,
 	files: &[ItemFile],
+	space_base: Option<&Sha256Digest>,
 ) -> Result<Standing> {
 	let mut standing = Standing::Unchanged;
 	for file in files {
@@ -379,7 +395,9 @@ async fn standing_of(
 			}
 			Ok(Lookup::Found(Found::Absent) | Lookup::InSpace { space: None, .. })
 			| Err(Error::NotFound(_)) => false,
-			Ok(Lookup::InSpace { space: Some(_), .. }) => true,
+			Ok(Lookup::InSpace {
+				space: Some(space), ..
+			}) => space_base.is_some_and(|read| read.as_str() == space.digest),
 			Err(error) if error.is_forbidden() => return Ok(Standing::Denied),
 			Err(error) => return Err(error),
 		};

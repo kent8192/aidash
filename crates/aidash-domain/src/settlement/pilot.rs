@@ -226,6 +226,10 @@ pub enum CheckFinding {
 	Read {
 		observed: Sha256Digest,
 		authority: VerificationAuthority,
+		/// The version of the Space Base the consumer's files were read from. A
+		/// Space Base changes in place, so the proof is of this version only.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		space_base: Option<Sha256Digest>,
 	},
 	/// The expected result is confirmed absent.
 	Missing { reason: NonEmptyReason },
@@ -611,6 +615,17 @@ impl PilotGate {
 	/// Whether the items of `wave` are already counted.
 	pub fn knows_wave(&self, wave: &str) -> bool {
 		self.waves.contains_key(wave)
+	}
+
+	/// The Space Base version the live proof was read from, if it read one.
+	pub fn proved_space_base(&self) -> Option<&Sha256Digest> {
+		let active = self.active.as_ref()?;
+		match (&active.standing, &active.last_conclusion) {
+			(Some(Standing::Verified(_)), Some((_, CheckFinding::Read { space_base, .. }))) => {
+				space_base.as_ref()
+			}
+			_ => None,
+		}
 	}
 
 	pub fn epoch(&self) -> Option<u64> {
@@ -1068,6 +1083,7 @@ impl PilotGate {
 			CheckFinding::Read {
 				observed,
 				authority,
+				space_base: _,
 			} => {
 				let delivery = check.delivery.as_ref().ok_or(GateRefusal::Invalid)?;
 				let receipt = ConsumerReceipt::new(

@@ -326,14 +326,17 @@ impl Side {
 			Finding::Readable => CheckFinding::Read {
 				observed: expected,
 				authority: role(CONSUMER),
+				space_base: None,
 			},
 			Finding::WrongContent => CheckFinding::Read {
 				observed: digest(u128::MAX),
 				authority: role(CONSUMER),
+				space_base: None,
 			},
 			Finding::WrongReader => CheckFinding::Read {
 				observed: expected,
 				authority: role("reader"),
+				space_base: None,
 			},
 			Finding::Missing => CheckFinding::Missing {
 				reason: reason("The result file does not exist."),
@@ -539,7 +542,7 @@ impl Side {
 			}
 			Step::RevokeConsumer { .. } => {
 				// Either way the consumer can no longer read what it read.
-				let input = if self.revocations % 2 == 0 {
+				let input = if self.revocations.is_multiple_of(2) {
 					PilotGateInput::ConsumerAuthorityRevoked
 				} else {
 					PilotGateInput::DeliveryChanged
