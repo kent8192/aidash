@@ -34,14 +34,7 @@ pub(super) async fn coverage(tx: &mut dyn TransactionExecutor) -> Result<()> {
 fn tables() -> impl Iterator<Item = &'static str> {
 	crate::bootstrap::build::current()
 		.tables()
-		.filter(|table| {
-			classification::node::ownership(table.name).is_ok_and(|owner| {
-				!matches!(
-					owner,
-					Ownership::Shared | Ownership::Recovery | Ownership::Audit | Ownership::Objects
-				)
-			})
-		})
+		.filter(|table| classification::node::erased(table.name))
 		.map(|table| table.name)
 }
 
@@ -146,12 +139,12 @@ pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>)
 	});
 	let mut snapshot = BTreeMap::<&'static str, Vec<String>>::new();
 	for table in ordered_tables {
-		let Some(resource) = LockResource::from_table(table) else {
+		let Some((resource, key)) = LockResource::whole_table(table) else {
 			return Err(Error::Conflict(format!(
 				"Node purge table {table} is missing from database::lock_order::LockResource"
 			)));
 		};
-		let behavior = lock_order::late_in(tx, resource, &[LockKey::All]).await?;
+		let behavior = lock_order::late_in(tx, resource, std::slice::from_ref(&key)).await?;
 		if table == "tasks" {
 			let tasks: Vec<Uuid> = lock_order::locked_ids(
 				tx,
@@ -245,11 +238,11 @@ pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>)
 			}
 		}
 		// The rows locked by UUID above are taken again here for their CTIDs.
-		let behavior = lock_order::late_in(tx, resource, &[LockKey::All]).await?;
+		let behavior = lock_order::late_in(tx, resource, std::slice::from_ref(&key)).await?;
 		let ids = lock_order::query_all(
 			tx,
 			resource,
-			vec![LockKey::All],
+			vec![key],
 			LockMode::Update,
 			behavior,
 			Query::select()

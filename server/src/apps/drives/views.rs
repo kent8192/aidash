@@ -589,14 +589,13 @@ async fn move_drive(
 		let dest_drive = db::by_node(access.tx.as_mut(), &tenant, destination, false).await?;
 		(source_drive.id, dest_drive.id)
 	};
-	crate::database::lock_order::lock_erased::<
-		crate::database::lock_order::Drives,
-		crate::database::lock_order::Update,
-	>(
-		access.tx.as_mut(),
-		crate::database::lock_order::SortedIds::new([drive_id, other_id]),
-	)
-	.await?;
+	access
+		.tx
+		.lock_scope()
+		.lock::<crate::database::lock_order::Drives, crate::database::lock_order::Update>(
+			crate::database::lock_order::SortedIds::new([drive_id, other_id]),
+		)
+		.await?;
 	let incoming = db::by_node(access.tx.as_mut(), &tenant, source, false).await?;
 	let current = db::by_node(access.tx.as_mut(), &tenant, destination, false).await?;
 	if current.head != 0 {

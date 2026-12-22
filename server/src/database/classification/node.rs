@@ -58,6 +58,11 @@ pub enum Ownership {
 use Ownership::*;
 use Root::*;
 
+/// Whether a Node purge deletes this table's rows of the Node.
+pub fn erased(name: &str) -> bool {
+	ownership(name).is_ok_and(|owner| !matches!(owner, Shared | Recovery | Audit | Objects))
+}
+
 /// Tenant-owned tables require an explicit decision. Canonical DeploymentWide
 /// classification is itself proof that a reviewed table survives Node purge.
 pub fn ownership(name: &str) -> Result<Ownership> {

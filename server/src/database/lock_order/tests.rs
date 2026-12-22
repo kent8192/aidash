@@ -309,6 +309,25 @@ async fn physical_order_and_proof_lifetime(#[future] database: DatabaseFixture) 
 	tx.commit().await.unwrap();
 }
 
+/// The purges find their tables in the classification, so a table without a
+/// resource stops every purge, even one that has no row of it to delete.
+#[test]
+fn every_purged_table_has_a_lock_resource() {
+	use crate::database::classification::{TABLES, node};
+	let missing: Vec<_> = TABLES
+		.iter()
+		.filter(|table| table.purged() || table.audit_history() || node::erased(table.name))
+		.map(|table| table.name)
+		.chain(
+			crate::database::classification::UNLINKED
+				.iter()
+				.map(|(table, _)| *table),
+		)
+		.filter(|table| LockResource::from_table(table).is_none())
+		.collect();
+	assert!(missing.is_empty(), "add a LockResource for {missing:?}");
+}
+
 #[test]
 fn reviewed_wait_paths_increase_strictly() {
 	use LockResource::*;

@@ -342,6 +342,12 @@ async fn late_entries(
 	answer.get().copied().ok_or(Error::LockOrderViolation)
 }
 
+/// Refuse an executor that no tracker watches, before any lock statement is
+/// sent to it. [`Transaction`] is always tracked; an erased executor may not be.
+async fn require_tracker(tx: &mut dyn TransactionExecutor) -> Result<()> {
+	late_entries(tx, Vec::new()).await.map(|_| ())
+}
+
 impl Transaction {
 	pub(crate) fn lock_scope(&mut self) -> LockedTx<'_, Start> {
 		LockedTx {
@@ -523,6 +529,7 @@ async fn acquire<'tx, E: Entity, M: Mode>(
 		fresh_insert: None,
 		reply: reply.clone(),
 	};
+	require_tracker(tx).await?;
 	let (_, receipt) = run_scoped(
 		request,
 		reply,

@@ -44,6 +44,8 @@ resources! {
 	NodeDeletions = 210 => "node_deletions",
 	TenantDeletions = 220 => "tenant_deletions",
 	CellNodeCopies = 230 => "cell_node_copies",
+	CellHomeRevisions = 232 => "cell_home_revisions",
+	CellDirectoryCells = 234 => "cell_directory_cells",
 	NodeCancellationJobs = 240 => "node_cancellation_jobs",
 	TenantExecutionSettings = 250 => "tenant_execution_settings",
 	TenantEmbeddingSettings = 260 => "tenant_embedding_settings",
@@ -150,10 +152,12 @@ resources! {
 	MarketplaceRevisions = 1270 => "marketplace_revisions",
 	MarketplaceProvenance = 1280 => "marketplace_provenance",
 	MarketplacePluginRecalls = 1290 => "marketplace_plugin_recalls",
+	MarketplacePlaybookRecalls = 1295 => "marketplace_playbook_recalls",
 	Registry = 1300 => "registry",
 	RegistryRequests = 1310 => "registry_requests",
 	RegistryAgentModelRefs = 1320 => "registry_agent_model_refs",
 	RegistryAgentResourceRefs = 1330 => "registry_agent_resource_refs",
+	RegistryMemoryRoleRefs = 1335 => "registry_memory_role_refs",
 	CatalogApprovalRequests = 1340 => "catalog_approval_requests",
 	AgentDrafts = 1350 => "agent_drafts",
 	AgentDraftRegistrations = 1360 => "agent_draft_registrations",
@@ -181,6 +185,7 @@ resources! {
 	DutyTicks = 1590 => "duty_ticks",
 	DutyTriggers = 1600 => "duty_triggers",
 	DutyEvents = 1610 => "duty_events",
+	DutyDeliveries = 1615 => "duty_deliveries",
 	DutyDelayedEvents = 1620 => "duty_delayed_events",
 	DutyWebhookSecretDeletions = 1630 => "duty_webhook_secret_deletions",
 	DutyBookings = 1640 => "duty_bookings",
@@ -192,6 +197,7 @@ resources! {
 	TaskDependencies = 1700 => "task_dependencies",
 	TaskPlanRevisions = 1710 => "task_plan_revisions",
 	TaskExecutions = 1720 => "task_executions",
+	Stints = 1725 => "stints",
 	Subnodes = 1730 => "subnodes",
 	SubnodeMembers = 1740 => "subnode_members",
 	SubnodeLimits = 1750 => "subnode_limits",
@@ -241,6 +247,7 @@ resources! {
 	ScratchSpaceHeartbeats = 2180 => "scratch_space_heartbeats",
 	ExecutionTaskPods = 2190 => "execution_task_pods",
 	ExecutionTaskLayers = 2200 => "execution_task_layers",
+	ExecutionTaskLayerSources = 2205 => "execution_task_layer_sources",
 	ExecutionTaskLayerCommands = 2210 => "execution_task_layer_commands",
 	ExecutionLayerCheckpoints = 2220 => "execution_layer_checkpoints",
 	ExecutionLayerCaptures = 2230 => "execution_layer_captures",
@@ -254,6 +261,7 @@ resources! {
 	CoreObjects = 2310 => "core_objects",
 	CoreBlobs = 2320 => "core_blobs",
 	CoreBlobUploads = 2330 => "core_blob_uploads",
+	CoreBlobReferences = 2335 => "core_blob_references",
 	CoreTusUploads = 2340 => "core_tus_uploads",
 	CoreTusUploadParts = 2350 => "core_tus_upload_parts",
 	CoreRecords = 2360 => "core_records",
@@ -320,6 +328,7 @@ resources! {
 	MemoryModelOperations = 2960 => "memory_model_operations",
 	MemoryModelAttempts = 2970 => "memory_model_attempts",
 	MemoryPurgeJobs = 2980 => "memory_purge_jobs",
+	MemoryClosingPrefixes = 2985 => "memory_closing_prefixes",
 	SemanticHistory = 2990 => "semantic_history",
 	SemanticImageLedgers = 3000 => "semantic_image_ledgers",
 	SemanticImagePublications = 3010 => "semantic_image_publications",
@@ -332,6 +341,8 @@ resources! {
 	GenerationPolicies = 3080 => "generation_policies",
 	GenerationPolicyHistory = 3090 => "generation_policy_history",
 	Budgets = 3100 => "budgets",
+	BudgetSpend = 3102 => "budget_spend",
+	BudgetLineage = 3104 => "budget_lineage",
 	GenerationBudgets = 3110 => "generation_budgets",
 	GenerationRequests = 3120 => "generation_requests",
 	GenerationRemoteIntents = 3130 => "generation_remote_intents",
@@ -376,4 +387,27 @@ resources! {
 	AdvisoryAuthorizationDecision = 3520 => "@authorization_decision 71003202,hashtext(tenant)",
 	AuthorizationDecisions = 3530 => "authorization_decisions",
 	AuthorizationDecisionCounts = 3540 => "authorization_decision_counts",
+	ExtensionTables = 3550 => "@extension_tables table name",
+}
+
+impl LockResource {
+	/// The resource and key of all rows of a table known only by its name, as
+	/// the purges know theirs. Tables that a build adds to Community's share one
+	/// resource after every other one and are told apart by their name.
+	pub fn whole_table(table: &str) -> Option<(Self, super::LockKey)> {
+		if let Some(resource) = Self::from_table(table) {
+			return Some((resource, super::LockKey::All));
+		}
+		crate::bootstrap::build::current()
+			.extension
+			.tables()
+			.iter()
+			.any(|extra| extra.name == table)
+			.then(|| {
+				(
+					Self::ExtensionTables,
+					super::LockKey::Text(table.to_owned()),
+				)
+			})
+	}
 }

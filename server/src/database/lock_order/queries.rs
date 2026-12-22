@@ -629,6 +629,7 @@ async fn found(
 		)
 		.to_string(PostgresQueryBuilder);
 	let (request, reply) = make_request(lock.entries(), blocking, None, true, false);
+	super::require_tracker(tx).await?;
 	let result = super::REQUEST
 		.scope(
 			std::cell::RefCell::new(Some(request)),
@@ -789,6 +790,7 @@ async fn advisory_as(
 		try_lock,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (row, receipt) = run_scoped(request, reply, tx.fetch_one(&sql, vec![])).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	if try_lock {
@@ -952,6 +954,7 @@ pub async fn query_all(
 		false,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (rows, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_all(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -982,6 +985,7 @@ pub(crate) async fn query_all_multi(
 		})
 		.collect();
 	let (request, reply) = make_request(request_entries, blocking, None, false, false);
+	super::require_tracker(tx).await?;
 	let (rows, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_all(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1011,6 +1015,7 @@ pub(crate) async fn query_cte_all(
 		})
 		.collect();
 	let (request, reply) = make_request(request_entries, true, None, false, false);
+	super::require_tracker(tx).await?;
 	let (rows, receipt) = run_scoped(
 		request,
 		reply,
@@ -1041,6 +1046,7 @@ pub async fn query_optional(
 		false,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (row, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_optional(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1066,6 +1072,7 @@ pub async fn query_one(
 		false,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (row, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_one(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1094,6 +1101,7 @@ where
 		false,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (value, receipt) = run_scoped_native(
 		request,
 		reply,
@@ -1126,6 +1134,7 @@ where
 		false,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (value, receipt) =
 		run_scoped_native(request, reply, native::query_scalar(&sql).scalar_one(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1154,6 +1163,7 @@ where
 		false,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (values, receipt) =
 		run_scoped_native(request, reply, native::query_scalar(&sql).scalar_all(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1226,6 +1236,7 @@ pub(crate) async fn lock_event_keys(
 		))
 		.to_string(PostgresQueryBuilder);
 	let (request, reply) = make_request(entries, false, None, false, false);
+	super::require_tracker(tx).await?;
 	let (_, receipt) = run_scoped(request, reply, tx.execute(&sql, vec![])).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(())
@@ -1448,6 +1459,7 @@ async fn execute_dml_as(
 		false,
 		record_if_affected,
 	);
+	super::require_tracker(tx).await?;
 	let (result, receipt) = run_scoped(request, reply, tx.execute(sql, vec![])).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(result.rows_affected)
@@ -1605,6 +1617,7 @@ pub(crate) async fn execute_insert_returning_optional(
 		true,
 		fresh_insert,
 	);
+	super::require_tracker(tx).await?;
 	let (row, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_optional(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1660,6 +1673,7 @@ pub async fn execute_fresh_row(
 		true,
 		Some(fresh),
 	);
+	super::require_tracker(tx).await?;
 	let (result, receipt) = run_scoped(request, reply, tx.execute(&sql, vec![])).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(result.rows_affected)
@@ -1686,6 +1700,7 @@ pub(crate) async fn execute_checked_insert_for(
 		true,
 		Some(FreshInsert::Checked),
 	);
+	super::require_tracker(tx).await?;
 	let (result, receipt) = run_scoped(request, reply, tx.execute(&sql, vec![])).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(result.rows_affected)
@@ -1740,6 +1755,7 @@ pub(crate) async fn execute_update_returning_optional(
 	build(&mut update);
 	let sql = update.to_string(PostgresQueryBuilder);
 	let (request, reply) = make_request(entry_vec(resource, keys, mode), true, None, false, true);
+	super::require_tracker(tx).await?;
 	let (row, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_optional(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1759,6 +1775,7 @@ pub(crate) async fn execute_update_returning_all(
 	build(&mut update);
 	let sql = update.to_string(PostgresQueryBuilder);
 	let (request, reply) = make_request(entry_vec(resource, keys, mode), true, None, false, true);
+	super::require_tracker(tx).await?;
 	let (rows, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_all(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1795,6 +1812,7 @@ pub(crate) async fn execute_row_update<T: Record>(
 		false,
 		true,
 	);
+	super::require_tracker(tx).await?;
 	let (row, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_optional(&mut *tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1849,12 +1867,12 @@ pub(crate) async fn execute_table_dml(
 	sql: &str,
 	values: reinhardt::query::Values,
 ) -> Result<u64> {
-	let resource = LockResource::from_table(table).ok_or_else(|| {
+	let (resource, key) = LockResource::whole_table(table).ok_or_else(|| {
 		Error::Conflict(format!(
 			"table {table} is missing from database::lock_order::LockResource"
 		))
 	})?;
-	let behavior = super::late_in(tx, resource, &[LockKey::All]).await?;
+	let behavior = super::late_in(tx, resource, std::slice::from_ref(&key)).await?;
 	let previous = match behavior {
 		Some(_) => Some(refuse_waits(tx).await?),
 		None => None,
@@ -1862,7 +1880,7 @@ pub(crate) async fn execute_table_dml(
 	let affected = execute_dml_unlimited(
 		tx,
 		resource,
-		vec![LockKey::All],
+		vec![key],
 		LockMode::Update,
 		sql,
 		values,
@@ -1895,6 +1913,7 @@ async fn execute_dml_unlimited(
 		false,
 		record_if_affected,
 	);
+	super::require_tracker(tx).await?;
 	let (result, receipt) = run_scoped(
 		request,
 		reply,
