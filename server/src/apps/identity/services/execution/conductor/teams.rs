@@ -2097,16 +2097,27 @@ pub(super) async fn wake(
 }
 
 fn append_exchange_summary(content: &mut String, files: &[ChannelAttachment], key: &str) {
+	content.push_str(&exchange_summary(files, |file| {
+		ChannelAttachment::exchanged_id(file.id, key)
+	}));
+}
+
+/// The host's list of the files of an exchange, which ends the text of its message.
+pub(super) fn exchange_summary(
+	files: &[ChannelAttachment],
+	id: impl Fn(&ChannelAttachment) -> Uuid,
+) -> String {
 	use std::fmt::Write as _;
-	content.push_str("\n\nThread Attachments:");
+	let mut content = String::from("\n\nThread Attachments:");
 	for file in files {
-		let attachment = ChannelAttachment::exchanged_id(file.id, key);
+		let attachment = id(file);
 		let _ = write!(
 			content,
 			"\n- {:?} · attachment {attachment} · SHA-256 {} ({} bytes)",
 			file.filename, file.sha256, file.size_bytes
 		);
 	}
+	content
 }
 
 #[expect(

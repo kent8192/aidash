@@ -106,9 +106,18 @@ async fn sources(
 	tx: &mut crate::database::native::Transaction,
 	exchange: &Exchange,
 ) -> Result<Vec<ChannelAttachment>> {
+	attached(tx, exchange.thread, exchange.source).await
+}
+
+/// The files of a stored message, in the order its sender gave them.
+pub(super) async fn attached(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+	message: Uuid,
+) -> Result<Vec<ChannelAttachment>> {
 	let mut files = ChannelAttachment::objects()
-		.filter(ChannelAttachment::field_thread_id().eq(exchange.thread))
-		.filter(ChannelAttachment::field_message_key().eq(Some(exchange.source)))
+		.filter(ChannelAttachment::field_thread_id().eq(thread))
+		.filter(ChannelAttachment::field_message_key().eq(Some(message)))
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(FrameworkError::from)?;

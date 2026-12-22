@@ -26,13 +26,14 @@ use crate::{
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	Run, RunControl,
-	run_input::TEAM_NOTICE_PREFIX,
+	run_input::{TEAM_FILE_EXCHANGE_SUFFIX, TEAM_NOTICE_PREFIX},
 	topology::{
 		Participant,
 		team::Notice,
 		work_queue::{
 			ManifestEntry,
 			delivery::{Delivery, Destination},
+			execution::Exchange,
 		},
 	},
 };
@@ -58,6 +59,8 @@ const BLOCKER_AWAITING_RUN: &str = "recipient_awaiting_run";
 const BLOCKER_LEASED: &str = "recipient_run_leased";
 const BLOCKER_GRANT_PENDING: &str = "recipient_grant_pending";
 const BLOCKER_LEDGER_REJECTED: &str = "recipient_ledger_rejected";
+/// A lost message has content that the host cannot check or copy as it was.
+const BLOCKER_NOT_RESENDABLE: &str = "message_not_resendable";
 
 /// Last subnode journal sequence audited per Card thread for legacy recovery.
 /// Keeps startup recovery bounded without polling every completed Card every tick.
@@ -148,6 +151,7 @@ pub(super) fn annotate_summary(exec: &ItemExecution, entry: &mut ManifestEntry) 
 			Some(BLOCKER_AWAITING_RUN) | Some(BLOCKER_GRANT_PENDING) => "Waiting for recipient Run",
 			Some(BLOCKER_LEASED) => "Waiting for recipient input ledger",
 			Some(BLOCKER_LEDGER_REJECTED) => "Delivery held pending recipient recovery",
+			Some(BLOCKER_NOT_RESENDABLE) => "Lost result cannot be sent again safely",
 			_ => "Waiting to deliver result to recipient",
 		}
 		.into(),
@@ -498,24 +502,79 @@ async fn has_execution_grant(tx: &mut dyn TransactionExecutor, run_id: Uuid) -> 
 	Ok(found.is_some())
 }
 
+/// Everything that one delivery gives its recipient. All of it is checked with the
+/// recipient's current rights before any of it is sent.
+struct Contents<'a> {
+	/// The items whose results are in it, each with its queue.
+	items: BTreeSet<(String, String)>,
+	files: Vec<Exchange>,
+	/// A stored message that goes again, with the Run that produced it.
+	message: Option<(&'a aidash_domain::Message, Option<Uuid>)>,
+}
+
+impl Contents<'static> {
+	/// What `item` and the files it holds for `who` put into a notice with `messages`. A
+	/// join can release results of other items into the same notice.
+	fn of_notice(state: &Saved, queue: &str, item: &str, who: &str, messages: &[String]) -> Self {
+		let mut items = BTreeSet::from([(queue.to_owned(), item.to_owned())]);
+		for text in messages {
+			items.extend(named_items(&state.runtime, who, text).0);
+		}
+		let files = state
+			.runtime
+			.queues
+			.get(queue)
+			.and_then(|q| q.executions.get(item))
+			.and_then(|exec| exec.files.get(who))
+			.cloned()
+			.unwrap_or_default();
+		Self {
+			items,
+			files,
+			message: None,
+		}
+	}
+}
+
+/// The items whose results for `who` are named in `text`, and whether every named result
+/// is still on record. A Participant can write such a line too. That only adds a check,
+/// and it never binds a result.
+fn named_items(
+	runtime: &teams::Runtime,
+	who: &str,
+	text: &str,
+) -> (BTreeSet<(String, String)>, bool) {
+	let mut items = BTreeSet::new();
+	let mut known = true;
+	let results = text
+		.lines()
+		.filter_map(|line| line.strip_prefix("delivery_ref: "))
+		.filter_map(|id| Uuid::parse_str(id.trim()).ok());
+	for result in results {
+		match deliveries::locate(runtime, result) {
+			Some((queue, item, delivery)) if delivery.recipient == who => {
+				items.insert((queue.to_owned(), item.to_owned()));
+			}
+			Some(_) => {}
+			None => known = false,
+		}
+	}
+	(items, known)
+}
+
 async fn verify_recipient_permissions(
 	store: &Store,
 	tx: &mut native::Transaction,
 	state: &Saved,
-	queue_name: &str,
-	item_id: &str,
-	who: &str,
+	contents: &Contents<'_>,
 	run: &Run,
 ) -> Result<Option<&'static str>> {
-	let Some(q) = state.runtime.queues.get(queue_name) else {
-		return Ok(Some(BLOCKER_DENIED));
-	};
 	match super::recipient::Recipient::Proof(tx)
 		.bind(store, run)
 		.await
 	{
 		Ok(Some(mut reader)) => {
-			let check = check_recipient(&mut reader, state, q, item_id, who, run)
+			let check = check_recipient(&mut reader, state, contents, run)
 				.await
 				.map_err(|error| reader.named(error));
 			reader.finish_borrow().await?;
@@ -534,25 +593,23 @@ async fn verify_recipient_permissions(
 async fn check_recipient(
 	reader: &mut Access,
 	state: &Saved,
-	q: &super::WorkQueueRuntime,
-	item_id: &str,
-	who: &str,
+	contents: &Contents<'_>,
 	run: &Run,
 ) -> Result<Option<&'static str>> {
-	let ctx = deliveries::proof_context(reader, q, &[item_id], Some(&state.runtime)).await?;
-	let prev = std::mem::replace(&mut reader.context, ctx);
-	let item_ok = deliveries::visible(reader, q, item_id).await;
-	reader.context = prev;
-	if !item_ok? {
-		return Ok(Some(BLOCKER_DENIED));
+	for (queue, item) in &contents.items {
+		let Some(q) = state.runtime.queues.get(queue) else {
+			return Ok(Some(BLOCKER_DENIED));
+		};
+		let ctx =
+			deliveries::proof_context(reader, q, &[item.as_str()], Some(&state.runtime)).await?;
+		let prev = std::mem::replace(&mut reader.context, ctx);
+		let item_ok = deliveries::visible(reader, q, item).await;
+		reader.context = prev;
+		if !item_ok? {
+			return Ok(Some(BLOCKER_DENIED));
+		}
 	}
-	let exchanges = q
-		.executions
-		.get(item_id)
-		.and_then(|e| e.files.get(who))
-		.map(Vec::as_slice)
-		.unwrap_or(&[]);
-	for exchange in exchanges {
+	for exchange in &contents.files {
 		let attached = ChannelAttachment::objects()
 			.filter(ChannelAttachment::field_thread_id().eq(exchange.thread))
 			.filter(ChannelAttachment::field_message_key().eq(Some(exchange.source)))
@@ -572,43 +629,75 @@ async fn check_recipient(
 			// The proof and the writer now see the same pending Messages.
 			return Ok(Some(BLOCKER_DENIED));
 		};
-		let contract: crate::apps::workspaces::serializers::entities::Message = msg.into();
-		let mut proof_threads = teams::delivery_proof_threads(reader, exchange.thread).await?;
-		if let Some(existing) = reader.context["subnode_read_threads"].as_array() {
-			for val in existing {
-				if let Some(id) = val.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
-					proof_threads.push(id);
-				}
-			}
-		}
-		let saved_ctx = std::mem::replace(
-			&mut reader.context,
-			json!({
-				"thread_id": run.thread_id,
-				"task_id": run.task_id,
-				"subnode_read_threads": proof_threads,
-			}),
-		);
-		let src_thread = reader.thread(exchange.thread).await?;
-		let can_read = reader.decide(&src_thread, "thread.read").await?
-			&& reader.message_visible(&contract).await?;
-		reader.context = saved_ctx;
-		if !can_read {
+		let contract: aidash_domain::Message = msg.into();
+		if !can_read_message(reader, run, &contract, Some(exchange.publisher)).await? {
 			return Ok(Some(BLOCKER_DENIED));
 		}
 	}
+	// Attachments are shown with their message, so this check covers them too.
+	if let Some((message, producer)) = contents.message
+		&& !can_read_message(reader, run, message, producer).await?
+	{
+		return Ok(Some(BLOCKER_DENIED));
+	}
 	Ok(None)
+}
+
+/// Whether `run` may read `message` now, and everything that its producer read. The Read
+/// Recheck of the Run asks the same of each of its inputs (ADR 0221).
+async fn can_read_message(
+	reader: &mut Access,
+	run: &Run,
+	message: &aidash_domain::Message,
+	producer: Option<Uuid>,
+) -> Result<bool> {
+	let mut proof_threads = teams::delivery_proof_threads(reader, message.thread_id).await?;
+	if let Some(existing) = reader.context["subnode_read_threads"].as_array() {
+		proof_threads.extend(
+			existing
+				.iter()
+				.filter_map(|id| Uuid::parse_str(id.as_str()?).ok()),
+		);
+	}
+	let saved_ctx = std::mem::replace(
+		&mut reader.context,
+		json!({
+			"thread_id": run.thread_id,
+			"task_id": run.task_id,
+			"subnode_read_threads": proof_threads,
+		}),
+	);
+	let check: Result<bool> = async {
+		let thread = reader.thread(message.thread_id).await?;
+		if !reader.decide(&thread, "thread.read").await? || !reader.message_visible(message).await?
+		{
+			return Ok(false);
+		}
+		match producer {
+			Some(producer) if producer != run.id => reader.run_reads_visible(producer).await,
+			_ => Ok(true),
+		}
+	}
+	.await;
+	reader.context = saved_ctx;
+	match check.map_err(|error| reader.named(error)) {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => Ok(false),
+		other => other,
+	}
 }
 
 async fn inspect_recipient(
 	store: &Store,
 	tx: &mut native::Transaction,
 	state: &Saved,
-	queue_name: &str,
-	item_id: &str,
 	who: &str,
+	contents: &Contents<'_>,
 ) -> Result<RecipientCheck> {
-	if !is_declared_seat(state, queue_name, item_id, who) {
+	if !contents
+		.items
+		.iter()
+		.all(|(queue, item)| is_declared_seat(state, queue, item, who))
+	{
 		return Ok(RecipientCheck::Hold {
 			code: BLOCKER_NOT_IN_TOPOLOGY,
 			notify_conductor: true,
@@ -674,7 +763,7 @@ async fn inspect_recipient(
 		});
 	}
 	if let Some(denied_or_pending) =
-		verify_recipient_permissions(store, tx, state, queue_name, item_id, who, &run).await?
+		verify_recipient_permissions(store, tx, state, contents, &run).await?
 	{
 		return Ok(RecipientCheck::Hold {
 			code: denied_or_pending,
@@ -1208,7 +1297,8 @@ async fn process_one_item_notice(
 		return Ok(true);
 	}
 
-	match inspect_recipient(store, tx, state, queue_name, item_id, &who).await? {
+	let contents = Contents::of_notice(state, queue_name, item_id, &who, &notice.messages);
+	match inspect_recipient(store, tx, state, &who, &contents).await? {
 		RecipientCheck::Ready {
 			task_id,
 			thread_id,
@@ -1450,7 +1540,8 @@ async fn deliver_or_defer_pass_notices_inner(
 			}
 			continue;
 		}
-		match inspect_recipient(store, tx, state, queue_name, item_id, &who).await? {
+		let contents = Contents::of_notice(state, queue_name, item_id, &who, &notice.messages);
+		match inspect_recipient(store, tx, state, &who, &contents).await? {
 			RecipientCheck::Ready {
 				task_id,
 				thread_id,
@@ -1555,17 +1646,13 @@ fn missing_deliveries(
 	item_id: &str,
 ) -> Vec<(Uuid, Option<Uuid>)> {
 	if prog.deliveries.values().any(|d| d.recipient == recipient) {
-		// Files that were held back go again with the message of their result.
-		let files = prog.files.contains_key(recipient);
 		return prog
 			.deliveries
 			.iter()
 			.filter(|(_, d)| d.recipient == recipient)
 			.filter_map(|(&id, d)| match &d.destination {
 				Destination::Waiting => Some((id, d.lost_message)),
-				Destination::Member { task, message }
-					if files || !ledger.has_member(*task, *message) =>
-				{
+				Destination::Member { task, message } if !ledger.has_member(*task, *message) => {
 					Some((id, Some(*message)))
 				}
 				_ => None,
@@ -1594,149 +1681,73 @@ fn summary_is_the_result(exec: &ItemExecution) -> bool {
 	exec.output_sources.is_empty() && exec.deliveries.len() <= 1
 }
 
-/// Sends `message` again, which carried `results` to `who`. The stored message has the
-/// text, the author, the Ask and the files, so nothing is taken from the item's summary
-/// or from another result. `None` when it cannot be sent as it was.
+/// The results that `message` carried, by queue and item. A message can carry results of
+/// several items when they waited at the same join.
+fn carried_results(runtime: &teams::Runtime, message: Uuid) -> Vec<(String, String, Vec<Uuid>)> {
+	let mut carried = Vec::new();
+	for (queue, q) in &runtime.queues {
+		for (item, exec) in &q.executions {
+			let results: Vec<Uuid> = exec
+				.deliveries
+				.iter()
+				.filter(|(_, d)| {
+					d.lost_message == Some(message)
+						|| matches!(d.destination, Destination::Member { message: sent, .. } if sent == message)
+				})
+				.map(|(&id, _)| id)
+				.collect();
+			if !results.is_empty() {
+				carried.push((queue.clone(), item.clone(), results));
+			}
+		}
+	}
+	carried
+}
+
+/// The key and the text of a copy of a message for `run`. The copies of its `files` have
+/// new IDs, so the host's own list at the end of the text is written again for them. `None`
+/// when that list is not the one the host wrote, or when other text names one of the files.
+fn copy_for_run(
+	key: &str,
+	content: &str,
+	files: &[ChannelAttachment],
+	run: Uuid,
+) -> Option<(String, String)> {
+	let (key, body, listed) = match key.strip_suffix(TEAM_FILE_EXCHANGE_SUFFIX) {
+		Some(base) => {
+			let list = teams::exchange_summary(files, |file| file.id);
+			(
+				format!("{base}:run:{run}{TEAM_FILE_EXCHANGE_SUFFIX}"),
+				content.strip_suffix(list.as_str())?,
+				true,
+			)
+		}
+		None => (format!("{key}:run:{run}"), content, false),
+	};
+	if files.iter().any(|file| body.contains(&file.id.to_string())) {
+		return None;
+	}
+	let mut text = body.to_owned();
+	if listed {
+		text.push_str(&teams::exchange_summary(files, |file| {
+			ChannelAttachment::exchanged_id(file.id, &key)
+		}));
+	}
+	Some((key, text))
+}
+
+/// Records why `who` does not get the results of an item, and tells the Conductor.
 #[allow(clippy::too_many_arguments)]
-async fn resend_message(
+async fn report_held(
 	store: &Store,
 	tx: &mut native::Transaction,
 	state: &mut Saved,
 	queue_name: &str,
 	item_id: &str,
 	who: &str,
-	message: Uuid,
-	results: &[Uuid],
-) -> Result<Option<bool>> {
-	let Some((original, publication)) = Message::published(&mut **tx, message).await? else {
-		return Ok(None);
-	};
-	let Some(key) = original.idempotency_key.clone() else {
-		return Ok(None);
-	};
-	// The files of the item are messages of their own. Buffer them again, so that the
-	// recipient's right to read them is checked again too.
-	let by_author = files::is_external_seat(&state.document, who);
-	if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-		queue_rt.update_progress(item_id, |prog| {
-			let Some(sent) = prog.delivered_files.remove(who) else {
-				return;
-			};
-			let (again, kept): (Vec<_>, Vec<_>) = sent.into_iter().partition(|exchange| {
-				!by_author || Some(exchange.publisher) == publication.producer
-			});
-			if !kept.is_empty() {
-				prog.delivered_files.insert(who.to_owned(), kept);
-			}
-			if !again.is_empty() {
-				prog.files.entry(who.to_owned()).or_default().extend(again);
-			}
-		});
-	}
-	let (code, notify_conductor) =
-		match inspect_recipient(store, tx, state, queue_name, item_id, who).await? {
-			RecipientCheck::Hold {
-				code,
-				notify_conductor,
-			} => (code, notify_conductor),
-			RecipientCheck::Ready {
-				task_id,
-				thread_id,
-				run,
-			} => {
-				use aidash_domain::provenance::Audience;
-				let same_reader = match publication.audience {
-					Audience::Run(id) => id == run.id,
-					Audience::Thread(id) => id == thread_id,
-					Audience::Item(_) | Audience::Subnode(_) => false,
-				};
-				// The text names the IDs of its own attachments. A copy for another Run
-				// would have new ones.
-				if !same_reader && ChannelAttachment::has_media_in(&mut **tx, original.id).await? {
-					return Ok(None);
-				}
-				let exchanges = state.runtime.queues[queue_name].executions[item_id]
-					.files
-					.get(who)
-					.cloned()
-					.unwrap_or_default();
-				let receives_node_inputs =
-					seat_member(&state.runtime, who).is_some_and(|m| m.receives_node_inputs);
-				let prior = state.state.clone();
-				tx.savepoint("wq_outbox_resend").await?;
-				let attempt = async {
-					for exchange in &exchanges {
-						files::deliver(store, tx, run.id, exchange, state.cause()).await?;
-					}
-					let (sent, key) = if same_reader {
-						(original, key)
-					} else {
-						let key = format!("{key}:run:{}", run.id);
-						let publisher = match (original.run_id, publication.producer) {
-							(Some(author), _) => Publisher::Run(author),
-							(None, Some(author)) => Publisher::SystemRelay(author),
-							(None, None) => Publisher::System,
-						};
-						let copy = Message::publish_message(
-							&mut **tx,
-							NewMessage {
-								thread: thread_id,
-								sender: &original.sender,
-								content: &original.content,
-								key: Some(&key),
-								publisher,
-								cause: state.cause(),
-							},
-							Audience::Run(run.id),
-						)
-						.await?;
-						(copy, key)
-					};
-					super::admit_notice_message(store, &mut **tx, run.id, &sent, &key).await?;
-					teams::wake(
-						tx,
-						state,
-						who.to_owned(),
-						None,
-						receives_node_inputs,
-						format!("wake-again:{key}"),
-					)
-					.await?;
-					Ok::<_, Error>(sent.id)
-				}
-				.await;
-				match attempt {
-					Ok(sent) => {
-						tx.release_savepoint("wq_outbox_resend").await?;
-						if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-							queue_rt.update_progress(item_id, |prog| {
-								for id in results {
-									if let Some(d) = prog.deliveries.get_mut(id) {
-										d.destination = Destination::Member {
-											task: task_id,
-											message: sent,
-										};
-										d.lost_message = None;
-										d.waiting_for_evidence = false;
-									}
-								}
-								mark_files_sent(prog, who);
-								push_unique_event(prog, "deliver", Some(who), None);
-							});
-						}
-						return Ok(Some(true));
-					}
-					Err(err) => {
-						let _ = tx.rollback_to_savepoint("wq_outbox_resend").await;
-						state.state = prior;
-						if batch::requires_rollback(&err) {
-							return Err(err);
-						}
-						(BLOCKER_LEDGER_REJECTED, true)
-					}
-				}
-			}
-		};
+	code: &'static str,
+	notify_conductor: bool,
+) -> Result<bool> {
 	let changed = state
 		.runtime
 		.queues
@@ -1751,7 +1762,267 @@ async fn resend_message(
 		notify_conductor_blocker(store, tx, state, queue_name, Some(item_id), Some(who), code)
 			.await?;
 	}
+	Ok(changed)
+}
+
+/// Sends `message` again to `who`, which no input of the seat shows. The stored message has
+/// the text, the author, the Ask and the files, so nothing is taken from the summary of an
+/// item or from another result. The text cannot be divided: every result, item and file that
+/// belongs to it is checked first, and either all of its results are delivered or none.
+/// `None` when the message does not exist any more.
+async fn resend_message(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &mut Saved,
+	ledger: &mut LedgerIndex,
+	who: &str,
+	message: Uuid,
+) -> Result<Option<bool>> {
+	let Some((original, publication)) = Message::published(&mut **tx, message).await? else {
+		return Ok(None);
+	};
+	let Some(key) = original.idempotency_key.clone() else {
+		return Ok(None);
+	};
+	let carried = carried_results(&state.runtime, message);
+	let (mut items, all_known) = named_items(&state.runtime, who, &original.content);
+	items.extend(
+		carried
+			.iter()
+			.map(|(queue, item, _)| (queue.clone(), item.clone())),
+	);
+	// The files of an item are messages of their own. An External Agent seat has a message
+	// for each author, and the files of another author belong to another message.
+	let by_author = files::is_external_seat(&state.document, who);
+	let exchanges: Vec<Exchange> = carried
+		.iter()
+		.filter_map(|(queue, item, _)| {
+			state.runtime.queues[queue].executions[item]
+				.delivered_files
+				.get(who)
+		})
+		.flatten()
+		.filter(|exchange| !by_author || Some(exchange.publisher) == publication.producer)
+		.cloned()
+		.collect();
+	let attached = files::attached(tx, original.thread_id, original.id).await?;
+
+	let (code, notify_conductor) = 'held: {
+		// A result that is not on record any more has no item to check.
+		if !all_known {
+			break 'held (BLOCKER_NOT_RESENDABLE, true);
+		}
+		let contents = Contents {
+			items,
+			files: exchanges,
+			message: Some((&original, publication.producer)),
+		};
+		let (task_id, thread_id, run) =
+			match inspect_recipient(store, tx, state, who, &contents).await? {
+				RecipientCheck::Ready {
+					task_id,
+					thread_id,
+					run,
+				} => (task_id, thread_id, run),
+				RecipientCheck::Hold {
+					code,
+					notify_conductor,
+				} => break 'held (code, notify_conductor),
+			};
+		use aidash_domain::provenance::Audience;
+		let same_reader = match publication.audience {
+			Audience::Run(id) => id == run.id,
+			Audience::Thread(id) => id == thread_id,
+			Audience::Item(_) | Audience::Subnode(_) => false,
+		};
+		let copy = if same_reader {
+			None
+		} else {
+			match copy_for_run(&key, &original.content, &attached, run.id) {
+				Some(copy) => Some(copy),
+				None => break 'held (BLOCKER_NOT_RESENDABLE, true),
+			}
+		};
+		let receives_node_inputs =
+			seat_member(&state.runtime, who).is_some_and(|m| m.receives_node_inputs);
+		let prior = state.state.clone();
+		tx.savepoint("wq_outbox_resend").await?;
+		let attempt = async {
+			for exchange in &contents.files {
+				files::deliver(store, tx, run.id, exchange, state.cause()).await?;
+			}
+			let (sent, key) = match copy {
+				None => (original.clone(), key),
+				Some((key, text)) => {
+					let publisher = match (original.run_id, publication.producer) {
+						(Some(author), _) => Publisher::Run(author),
+						(None, Some(author)) => Publisher::SystemRelay(author),
+						(None, None) => Publisher::System,
+					};
+					let (copy, inserted) = Message::publish_message_keyed(
+						&mut **tx,
+						NewMessage {
+							thread: thread_id,
+							sender: &original.sender,
+							content: &text,
+							key: Some(&key),
+							publisher,
+							cause: state.cause(),
+						},
+						Audience::Run(run.id),
+					)
+					.await?;
+					if inserted {
+						ChannelAttachment::copy_exchange(&mut **tx, &attached, &copy, &key).await?;
+					}
+					(copy, key)
+				}
+			};
+			super::admit_notice_message(store, &mut **tx, run.id, &sent, &key).await?;
+			// An input with this key can only prove the message it is bound to.
+			RunInput::bind_message(&mut **tx, run.id, &key, sent.id).await?;
+			teams::wake(
+				tx,
+				state,
+				who.to_owned(),
+				None,
+				receives_node_inputs,
+				format!("wake-again:{key}"),
+			)
+			.await?;
+			Ok::<_, Error>(sent.id)
+		}
+		.await;
+		match attempt {
+			Ok(sent) => {
+				tx.release_savepoint("wq_outbox_resend").await?;
+				for (queue, item, results) in &carried {
+					if let Some(queue_rt) = state.runtime.queues.get_mut(queue) {
+						queue_rt.update_progress(item, |prog| {
+							for id in results {
+								if let Some(d) = prog.deliveries.get_mut(id) {
+									d.destination = Destination::Member {
+										task: task_id,
+										message: sent,
+									};
+									d.lost_message = None;
+									d.waiting_for_evidence = false;
+								}
+							}
+							push_unique_event(prog, "deliver", Some(who), None);
+						});
+					}
+				}
+				// The other items of this message come later in the same pass.
+				ledger.by_task_message.insert((task_id, sent));
+				return Ok(Some(true));
+			}
+			Err(err) => {
+				let _ = tx.rollback_to_savepoint("wq_outbox_resend").await;
+				state.state = prior;
+				if batch::requires_rollback(&err) {
+					return Err(err);
+				}
+				(BLOCKER_LEDGER_REJECTED, true)
+			}
+		}
+	};
+	// Each item resets its own results when its turn comes. The reason is recorded on all
+	// of them, except on a queue that stopped and sends nothing any more.
+	let mut changed = false;
+	for (queue, item, _) in &carried {
+		if state.runtime.queues[queue].state.stopped {
+			continue;
+		}
+		changed |= report_held(store, tx, state, queue, item, who, code, notify_conductor).await?;
+	}
 	Ok(Some(changed))
+}
+
+/// Sends the files that an item still holds for `who` when the seat already has all of the
+/// item's results, as after a join released a result through a notice of another item. The
+/// results are proved by their own messages and are not sent again.
+async fn send_held_files(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &mut Saved,
+	queue_name: &str,
+	item_id: &str,
+	who: &str,
+) -> Result<bool> {
+	let exec = &state.runtime.queues[queue_name].executions[item_id];
+	let mut results = exec
+		.deliveries
+		.values()
+		.filter(|d| d.recipient == who)
+		.peekable();
+	if results.peek().is_none() || !results.all(Delivery::delivered) {
+		return Ok(false);
+	}
+	let contents = Contents::of_notice(state, queue_name, item_id, who, &[]);
+	let Some(first) = contents.files.first().map(|exchange| exchange.source) else {
+		return Ok(false);
+	};
+	let (code, notify_conductor) = match inspect_recipient(store, tx, state, who, &contents).await?
+	{
+		RecipientCheck::Hold {
+			code,
+			notify_conductor,
+		} => (code, notify_conductor),
+		RecipientCheck::Ready { run, .. } => {
+			let receives_node_inputs =
+				seat_member(&state.runtime, who).is_some_and(|m| m.receives_node_inputs);
+			let prior = state.state.clone();
+			tx.savepoint("wq_outbox_files").await?;
+			let attempt = async {
+				for exchange in &contents.files {
+					files::deliver(store, tx, run.id, exchange, state.cause()).await?;
+				}
+				teams::wake(
+					tx,
+					state,
+					who.to_owned(),
+					None,
+					receives_node_inputs,
+					format!("wake-files:{first}:{}", run.id),
+				)
+				.await?;
+				Ok::<_, Error>(())
+			}
+			.await;
+			match attempt {
+				Ok(()) => {
+					tx.release_savepoint("wq_outbox_files").await?;
+					if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+						queue_rt.update_progress(item_id, |prog| {
+							mark_files_sent(prog, who);
+							push_unique_event(prog, "deliver", Some(who), None);
+						});
+					}
+					return Ok(true);
+				}
+				Err(err) => {
+					let _ = tx.rollback_to_savepoint("wq_outbox_files").await;
+					state.state = prior;
+					if batch::requires_rollback(&err) {
+						return Err(err);
+					}
+					(BLOCKER_LEDGER_REJECTED, true)
+				}
+			}
+		}
+	};
+	report_held(
+		store,
+		tx,
+		state,
+		queue_name,
+		item_id,
+		who,
+		code,
+		notify_conductor,
+	)
+	.await
 }
 
 async fn recover_legacy_item(
@@ -1761,7 +2032,7 @@ async fn recover_legacy_item(
 	root_thread_id: Uuid,
 	queue_name: &str,
 	item_id: &str,
-	ledger: &LedgerIndex,
+	ledger: &mut LedgerIndex,
 ) -> Result<bool> {
 	let q_members = queued_member_ids(&state.runtime);
 	let (attempts, source_task, recipients, pending_already) = {
@@ -1864,15 +2135,17 @@ async fn recover_legacy_item(
 		let mut left = Vec::new();
 		for (message, ids) in by_message {
 			if let Some(message) = message
-				&& let Some(sent) = resend_message(
-					store, tx, state, queue_name, item_id, &recipient, message, &ids,
-				)
-				.await?
+				&& let Some(sent) =
+					resend_message(store, tx, state, ledger, &recipient, message).await?
 			{
 				changed |= sent;
 			} else {
 				left.extend(ids.into_iter().map(|id| (id, message)));
 			}
+		}
+		if left.is_empty() {
+			changed |= send_held_files(store, tx, state, queue_name, item_id, &recipient).await?;
+			continue;
 		}
 		let legacy = state
 			.runtime
@@ -2050,7 +2323,7 @@ async fn reconcile_inner(
 					.collect()
 			})
 			.unwrap_or_default();
-		let ledger =
+		let mut ledger =
 			LedgerIndex::load(&mut **access.tx, &queue_name, &item_refs, &extra_msgs).await?;
 
 		for item_id in &candidate_items {
@@ -2061,7 +2334,7 @@ async fn reconcile_inner(
 				root_thread_id,
 				&queue_name,
 				item_id,
-				&ledger,
+				&mut ledger,
 			)
 			.await?;
 		}

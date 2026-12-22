@@ -187,7 +187,7 @@ fn recipient(runtime: &teams::Runtime, run: &Run, who: &str, d: &Delivery) -> bo
 	}
 }
 
-fn locate(runtime: &teams::Runtime, id: Uuid) -> Option<(&str, &str, &Delivery)> {
+pub(super) fn locate(runtime: &teams::Runtime, id: Uuid) -> Option<(&str, &str, &Delivery)> {
 	runtime.queues.iter().find_map(|(name, q)| {
 		q.executions
 			.iter()
