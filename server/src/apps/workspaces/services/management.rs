@@ -310,6 +310,19 @@ impl CollaborationManagement {
 		};
 		interaction::task_goal(&self.runtime, &identity, id, change).await
 	}
+
+	pub(crate) async fn task_call_acknowledge(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		call: Uuid,
+		input: crate::apps::workspaces::repositories::goals::Acknowledge,
+	) -> Result<crate::apps::workspaces::repositories::goals::Detail> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		interaction::acknowledge_call(&self.runtime, &identity, id, call, input).await
+	}
 }
 
 impl CollaborationManagement {

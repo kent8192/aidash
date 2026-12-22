@@ -668,6 +668,62 @@ pub async fn verify_unblocked_dispatch_in(
 	))
 }
 
+/// Whether `task` took in a Deliverable that is tainted now and that nobody
+/// waived for it. A consumption names the Task itself, its Queue Item, or the
+/// Task Plan entry whose Subnode it works in.
+pub(crate) async fn task_has_unresolved_taint_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: &aidash_domain::Task,
+) -> Result<bool> {
+	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, task.thread_id).await?
+	else {
+		return Ok(false);
+	};
+	let graph = load_graph_in(&mut *tx, tenant, root).await?;
+	if graph.taints().is_empty() {
+		return Ok(false);
+	}
+	let affected = graph.affected_consumers();
+	if affected.contains(&task.id.to_string()) {
+		return Ok(true);
+	}
+	use crate::authorization::execution::conductor::{plan, work_queues};
+	let row = native::query(
+		&Query::select()
+			.column(Alias::new("work_queue_item_task_id"))
+			.expr_as(
+				reinhardt::query::SimpleExpr::SubQuery(
+					None,
+					Box::new(
+						Query::select()
+							.column(Alias::new("thread_id"))
+							.from(Alias::new("tasks"))
+							.and_where(Expr::col("id").eq(Expr::value(root)))
+							.to_owned(),
+					),
+				),
+				Alias::new("card"),
+			)
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(task.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut *tx)
+	.await?;
+	if let Some(item_task) = row.try_get::<Option<Uuid>>("work_queue_item_task_id")?
+		&& let Some((queue, item)) = work_queues::item_of_task_in(&mut *tx, item_task).await?
+		&& affected.contains(&work_queue_consumer_key(&queue, &item))
+	{
+		return Ok(true);
+	}
+	let (plan, subnodes) = plan::stored_plan_and_subnodes(tx, row.try_get::<Uuid>("card")?).await?;
+	Ok(plan
+		.taint_affected_tasks(&graph)
+		.iter()
+		.any(|entry| subnodes.get(entry) == Some(&task.thread_id)))
+}
+
 pub async fn verify_deliverable_reuse_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

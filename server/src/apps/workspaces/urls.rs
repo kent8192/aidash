@@ -136,6 +136,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::task_goal_change)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(management::task_call_acknowledge)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::task_create)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::task_abandon)

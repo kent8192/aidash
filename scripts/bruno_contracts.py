@@ -1012,6 +1012,18 @@ def render():
             add(endpoint, "Typed Send Hold IDs reject non-integers", 400,
                 path=path.replace("{id}", "{{thread_id}}").replace("{hold}", "invalid"), headers=SUBJECT)
             continue
+        if route["name"] == "task-call-acknowledge":
+            uri = path.replace("{id}", MISSING).replace("{call}", MISSING)
+            body = json.dumps({"settlement_id": MISSING, "note": "Checked by hand"})
+            add(endpoint, "Anonymous call check is rejected", 401, path=uri, body=body)
+            add(endpoint, "An unavailable Task has no calls to check", 404,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "Typed call IDs reject invalid UUIDs", 400,
+                path=path.replace("{id}", MISSING).replace("{call}", "not-a-uuid"),
+                headers=SUBJECT, body=body)
+            add(endpoint, "A call check requires the settlement and a note", 422,
+                path=uri, headers=SUBJECT, body="{}")
+            continue
         if route["name"] == "thread-topology-history":
             uri = path.replace("{id}", "{{thread_id}}")
             add(endpoint, "Anonymous replay is rejected", 401, path=uri)

@@ -81,6 +81,7 @@ fn initial(conducted: bool) -> CardTopology {
 				goal: None,
 				edits: vec![],
 				verdicts: vec![],
+				stopped: None,
 			},
 			cost_nanocredits: None,
 		}),

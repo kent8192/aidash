@@ -752,14 +752,47 @@ impl SettlementRecord {
 		&self,
 		acknowledgements: &[ExternalEffectAcknowledgement],
 	) -> bool {
-		let acked: BTreeSet<Uuid> = acknowledgements
-			.iter()
-			.map(|ack| ack.invocation_id)
-			.collect();
+		self.unanswered(&acknowledged_calls(acknowledgements))
+	}
+
+	fn unanswered(&self, acknowledged: &BTreeSet<Uuid>) -> bool {
 		self.unrecorded_calls
 			.iter()
-			.any(|call| !acked.contains(&call.invocation_id))
+			.any(|call| !acknowledged.contains(&call.invocation_id))
 	}
+
+	/// Whether this end lets its Run continue, apart from anything live: every
+	/// call nobody recorded was checked by a person, and the retry class allows
+	/// it. The Home and the executing Node both ask this, so a resume that the
+	/// Home authorized is judged again where the Run restarts.
+	pub fn permits_resume(
+		&self,
+		acknowledged: &BTreeSet<Uuid>,
+		goal_rewritten: bool,
+	) -> std::result::Result<(), ResumeDenied> {
+		if self.outcome.retry_class() == RetryClass::Never {
+			return Err(ResumeDenied::NeverRetryable);
+		}
+		if self.unanswered(acknowledged) {
+			return Err(ResumeDenied::UnacknowledgedExternalCalls);
+		}
+		match self.outcome.retry_class() {
+			RetryClass::Never => Err(ResumeDenied::NeverRetryable),
+			RetryClass::RequiresHuman => Err(ResumeDenied::RequiresHumanIntervention),
+			RetryClass::RequiresGoalOrPlanChange if !goal_rewritten => {
+				Err(ResumeDenied::RequiresGoalChange)
+			}
+			RetryClass::RequiresGoalOrPlanChange | RetryClass::SameGoalEligible => Ok(()),
+		}
+	}
+}
+
+/// The calls a person answered for.
+pub fn acknowledged_calls(acknowledgements: &[ExternalEffectAcknowledgement]) -> BTreeSet<Uuid> {
+	acknowledgements
+		.iter()
+		.map(|acknowledgement| acknowledgement.invocation_id)
+		.collect()
 }
 
 /// Terminal state derived from a [`SettlementOutcome`] inside a single
@@ -997,28 +1030,13 @@ impl AuthorizedResume {
 		if !live.resources_ready {
 			return Err(ResumeDenied::ResourcesUnavailable);
 		}
-		if settlement.has_unacknowledged_calls(live.acknowledgements) {
-			return Err(ResumeDenied::UnacknowledgedExternalCalls);
-		}
+		let rewritten = matches!(live.goal_change, GoalChange::Rewritten { .. });
+		settlement.permits_resume(&acknowledged_calls(live.acknowledgements), rewritten)?;
 		if !live.pre_dispatch_safe {
 			return Err(ResumeDenied::UnsafeExternalDispatchState);
 		}
-		let retry_class = settlement.effective_retry_class(live.acknowledgements);
-		match retry_class {
-			RetryClass::Never => return Err(ResumeDenied::NeverRetryable),
-			RetryClass::RequiresHuman => return Err(ResumeDenied::RequiresHumanIntervention),
-			RetryClass::RequiresGoalOrPlanChange => {
-				if !matches!(live.goal_change, GoalChange::Rewritten { .. }) {
-					return Err(ResumeDenied::RequiresGoalChange);
-				}
-			}
-			RetryClass::SameGoalEligible => {
-				if live.has_unresolved_taint
-					&& !matches!(live.goal_change, GoalChange::Rewritten { .. })
-				{
-					return Err(ResumeDenied::RequiresGoalChange);
-				}
-			}
+		if live.has_unresolved_taint && !rewritten {
+			return Err(ResumeDenied::RequiresGoalChange);
 		}
 		if let GoalChange::Rewritten { previous, next } = &live.goal_change
 			&& (next.trim().is_empty() || next.trim() == previous.trim())

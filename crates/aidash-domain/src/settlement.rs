@@ -38,7 +38,7 @@ pub use record::{
 	EvidenceFingerprint, ExternalEffectAcknowledgement, GoalChange, LiveResumeCheck,
 	NonEmptyReason, PreStartDisposition, PreStartTarget, QueueItemDisposition, ResumeDenied,
 	RunDisposition, SettlementId, SettlementOutcome, SettlementRecord, Sha256Digest,
-	TerminalTargetState, TerminalTransition, UnrecordedCallRecord,
+	TerminalTargetState, TerminalTransition, UnrecordedCallRecord, acknowledged_calls,
 };
 pub use reporting::{
 	CurrentWorkState, KanbanColumnCounts, QueueOutcomeCounts, ReportSnapshot, ScopedWorkProjection,

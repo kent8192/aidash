@@ -785,6 +785,21 @@ pub(crate) async fn end_task_in(
 	Ok(ended)
 }
 
+/// End a Task again with `record`, the settlement it already has. Only a resume
+/// that never started an attempt is undone this way, so nothing new settles.
+/// `update` carries the caller's fences and other columns.
+pub(crate) async fn restore_in(
+	tx: &mut dyn TransactionExecutor,
+	record: SettlementRecord,
+	update: &mut UpdateStatement,
+) -> Result<Option<Task>> {
+	let status = task_status(TerminalTransition::from_settlement(record)?.next_state())?;
+	update.value_expr(Alias::new("status"), Expr::value(status.as_str()));
+	query_as(&update.returning_all().to_string(PostgresQueryBuilder))
+		.fetch_optional(tx)
+		.await
+}
+
 /// Abandon `task`, whose row the caller has locked. Its attempt, if it had
 /// one, keeps its own settlement; only a Task with none gets one here.
 /// `parent` is the attempt of the parent that gave the child up.

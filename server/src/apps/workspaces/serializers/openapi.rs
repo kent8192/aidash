@@ -315,6 +315,21 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.path(
+		document,
+		views::management::task_call_acknowledge,
+		&["Uuid", "Uuid"],
+	)?;
+	contracts.request::<_, crate::apps::workspaces::repositories::goals::Acknowledge>(
+		document,
+		views::management::task_call_acknowledge,
+	)?;
+	contracts.response::<_, Detail>(
+		document,
+		views::management::task_call_acknowledge,
+		200,
+		"application/json",
+	)?;
 	contracts.request::<_, ThreadInput>(document, views::management::thread_create)?;
 	contracts.path(document, views::management::save_topology, &["Uuid"])?;
 	contracts.path(document, views::management::save_playbook_draft, &["Uuid"])?;

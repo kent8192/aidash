@@ -1399,6 +1399,8 @@ impl PeerAdmissionRepository for Repository<'_> {
 					RemoteExecutionControl::ResumeSettlement {
 						settlement_id,
 						operation_id,
+						acknowledged,
+						goal_rewritten,
 					} => {
 						use crate::apps::execution::repositories::settlement as settlement_repo;
 						use crate::apps::workspaces::repositories::goals;
@@ -1414,10 +1416,10 @@ impl PeerAdmissionRepository for Repository<'_> {
 								.and_where(Expr::col("id").eq(Expr::value(id)))
 								.to_string(PostgresQueryBuilder),
 						)
-						.scalar_one(tx.as_mut())
+						.scalar_one(&mut **tx)
 						.await?;
 						let record = settlement_repo::by_id_in(
-							tx.as_mut(),
+							&mut **tx,
 							&tenant,
 							aidash_domain::settlement::SettlementId::from_uuid(*settlement_id),
 						)
@@ -1425,11 +1427,16 @@ impl PeerAdmissionRepository for Repository<'_> {
 						.ok_or_else(|| {
 							crate::Error::Conflict("Settlement record unavailable".into())
 						})?;
-						goals::resume_remote_settlement(
-							tx.as_mut(),
+						goals::resume::resume_received_in(
+							&mut **tx,
 							raw.decode()?,
 							&record,
-							*operation_id,
+							&goals::RemoteResume {
+								settlement_id: *settlement_id,
+								operation_id: *operation_id,
+								acknowledged: acknowledged.clone(),
+								goal_rewritten: *goal_rewritten,
+							},
 						)
 						.await?
 					}

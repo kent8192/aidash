@@ -109,6 +109,20 @@ pub async fn task_goal_change(
 	crate::http::json(service.task_goal(actor, id, Some(change)).await)
 }
 
+#[post(
+	"/api/tasks/{id}/unrecorded-calls/{call}/acknowledge",
+	name = "task-call-acknowledge",
+	auth = "protected"
+)]
+pub async fn task_call_acknowledge(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path((id, call)): Path<(Uuid, Uuid)>,
+	Json(input): Json<crate::apps::workspaces::repositories::goals::Acknowledge>,
+) -> ViewResult<Response> {
+	crate::http::json(service.task_call_acknowledge(actor, id, call, input).await)
+}
+
 #[get("/api/nodes/{node}/kanban", name = "node-kanban", auth = "protected")]
 pub async fn kanban(
 	#[inject] service: Depends<CollaborationManagement>,

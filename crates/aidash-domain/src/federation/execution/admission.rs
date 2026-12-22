@@ -66,9 +66,14 @@ pub enum RemoteExecutionControl {
 	ResumeGoal {
 		message_id: Uuid,
 	},
+	/// The Home authorized the Run's failed attempt to go on (#1621). The
+	/// executing Node judges its own record again with what the Home alone
+	/// knows: which calls a person answered for, and whether the Goal changed.
 	ResumeSettlement {
 		settlement_id: Uuid,
 		operation_id: Uuid,
+		acknowledged: std::collections::BTreeSet<Uuid>,
+		goal_rewritten: bool,
 	},
 	Recompact {
 		pause_id: Uuid,
