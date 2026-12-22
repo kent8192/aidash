@@ -19,6 +19,15 @@ use std::{
 	time::Duration,
 };
 
+/// The first signal reports that a call arrived; the second lets it continue.
+pub type Barrier = Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+async fn hold(barrier: &Barrier) {
+	let gate = barrier.lock().unwrap().take();
+	if let Some((arrived, release)) = gate {
+		arrived.notify_one();
+		release.notified().await;
+	}
+}
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
 pub struct Cluster {
@@ -31,14 +40,35 @@ pub struct Cluster {
 	pub fail_isolated_retire: Arc<AtomicBool>,
 	pub block_doc_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 	pub block_journal_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
-	pub image_status_barrier:
-		Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+	pub image_status_barrier: Barrier,
 	pub delayed_claim_deletes: Arc<Mutex<HashMap<String, usize>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
+	/// The helper answers `ready` with a failure.
+	pub not_ready: Arc<AtomicBool>,
+	/// The next Pod patch returns a Pod whose deletion has started.
+	pub delete_on_patch: Arc<AtomicBool>,
+	/// The next Pod deletion leaves a Pod of the same name with this UID.
+	pub replace_on_delete: Arc<Mutex<Option<String>>>,
+	/// Claim reads never answer once a claim deletion was accepted.
+	pub hang_after_claim_delete: Arc<AtomicBool>,
+	claim_reads_hang: Arc<AtomicBool>,
+	pub fail_reader_delete: Arc<AtomicBool>,
+	pub retain_volumes: Arc<AtomicBool>,
+	/// Hold the next archive stream open: the first signal reports its start.
+	pub stream_barrier: Barrier,
+	/// The next archive stream is larger than any socket buffer and ends with
+	/// its deadline when the client does not read it.
+	pub endless_stream: Arc<AtomicBool>,
+	/// Hold the creation of the next Layer reader Pod.
+	pub reader_barrier: Barrier,
+	/// Hold the next Pod deletion.
+	pub pod_delete_barrier: Barrier,
+	/// The next Pod creation finds this volume replaced by another one.
+	pub replace_claim_on_create: Arc<Mutex<Option<String>>>,
 	port_busy: Arc<AtomicBool>,
 }
 impl Cluster {
@@ -48,12 +78,45 @@ impl Cluster {
 		claim.status.get_or_insert_default().phase = Some("Pending".into());
 		claim.spec.get_or_insert_default().volume_name = None;
 	}
-	pub fn evict(&self, name: &str) {
+	pub fn bind_claims(&self) {
 		for claim in self.claims.lock().unwrap().values_mut() {
 			claim.status.get_or_insert_default().phase = Some("Bound".into());
 			claim.spec.get_or_insert_default().volume_name = claim.metadata.uid.clone();
 		}
+	}
+	pub fn evict(&self, name: &str) {
+		self.bind_claims();
 		self.pods.lock().unwrap().remove(name).unwrap();
+	}
+	pub fn claim_uid(&self, name: &str) -> String {
+		self.claims.lock().unwrap()[name]
+			.metadata
+			.uid
+			.clone()
+			.unwrap()
+	}
+	pub fn has_claim(&self, name: &str) -> bool {
+		self.claims.lock().unwrap().contains_key(name)
+	}
+	/// Replace a volume by an empty one with the same name and labels.
+	pub fn recreate_claim(&self, name: &str) -> String {
+		let uid = uuid::Uuid::new_v4().to_string();
+		let mut claims = self.claims.lock().unwrap();
+		let claim = claims.get_mut(name).unwrap();
+		claim.metadata.uid = Some(uid.clone());
+		claim.spec.get_or_insert_default().volume_name = Some(uid.clone());
+		uid
+	}
+	pub fn label_claim(&self, name: &str, key: &str, value: &str) {
+		self.claims
+			.lock()
+			.unwrap()
+			.get_mut(name)
+			.unwrap()
+			.metadata
+			.labels
+			.get_or_insert_default()
+			.insert(key.into(), value.into());
 	}
 	pub fn mark_deleting(&self, name: &str) {
 		let mut pods = self.pods.lock().unwrap();
@@ -80,6 +143,13 @@ impl KubeTransport for Cluster {
 	}
 	async fn create(&self, pod: &Pod) -> Result<Pod> {
 		let mut p = ready(pod.clone());
+		if p.name_any().starts_with("layer-read-") {
+			hold(&self.reader_barrier).await;
+		}
+		let replaced = self.replace_claim_on_create.lock().unwrap().take();
+		if let Some(claim) = replaced {
+			self.recreate_claim(&claim);
+		}
 		if p.name_any().starts_with("aidash-image-probe-") {
 			let phase = if self.fail_image_probe.load(Ordering::SeqCst) {
 				"Failed"
@@ -110,9 +180,9 @@ impl KubeTransport for Cluster {
 			.unwrap()
 			.values()
 			.filter(|p| {
-				labels.split(',').all(|term| {
-					term.split_once('=')
-						.is_none_or(|(k, v)| p.labels().get(k).is_some_and(|val| val == v))
+				labels.split(',').all(|term| match term.split_once('=') {
+					Some((k, v)) => p.labels().get(k).is_some_and(|val| val == v),
+					None => term.is_empty() || p.labels().contains_key(term),
 				})
 			})
 			.cloned()
@@ -122,17 +192,30 @@ impl KubeTransport for Cluster {
 		if name.starts_with("operation-") && self.fail_isolated_retire.load(Ordering::SeqCst) {
 			anyhow::bail!("simulated retirement failure");
 		}
+		if name.starts_with("layer-read-") && self.fail_reader_delete.load(Ordering::SeqCst) {
+			anyhow::bail!("simulated reader deletion failure");
+		}
+		hold(&self.pod_delete_barrier).await;
 		let mut pods = self.pods.lock().unwrap();
 		if let Some(p) = pods.get(name) {
 			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
 		}
-		pods.remove(name);
+		if let Some(mut pod) = pods.remove(name)
+			&& let Some(successor) = self.replace_on_delete.lock().unwrap().take()
+		{
+			pod.metadata.uid = Some(successor);
+			pods.insert(name.into(), pod);
+		}
 		Ok(())
 	}
 	async fn patch(&self, name: &str, patch: Value) -> Result<Pod> {
 		let mut pods = self.pods.lock().unwrap();
 		let pod = pods.get_mut(name).unwrap();
 		pod.merge_from(serde_json::from_value(patch)?);
+		if self.delete_on_patch.swap(false, Ordering::SeqCst) {
+			pod.metadata.deletion_timestamp =
+				Some(serde_json::from_value(json!("2026-01-01T00:00:00Z")).unwrap());
+		}
 		Ok(pod.clone())
 	}
 	async fn resize(&self, name: &str, patch: Value) -> Result<Pod> {
@@ -149,11 +232,19 @@ impl KubeTransport for Cluster {
 		else {
 			return Ok(None);
 		};
+		let policy = if self.retain_volumes.load(Ordering::SeqCst) {
+			"Retain"
+		} else {
+			"Delete"
+		};
 		Ok(Some(serde_json::from_value(
-			json!({"metadata":{"name":name},"spec":{"storageClassName":"csi","csi":{"driver":"pd.csi.storage.gke.io","volumeHandle":name},"claimRef":{"name":pvc.metadata.name,"uid":pvc.metadata.uid,"namespace":"sandbox"}}}),
+			json!({"metadata":{"name":name},"spec":{"persistentVolumeReclaimPolicy":policy,"storageClassName":"csi","csi":{"driver":"pd.csi.storage.gke.io","volumeHandle":name},"claimRef":{"name":pvc.metadata.name,"uid":pvc.metadata.uid,"namespace":"sandbox"}}}),
 		)?))
 	}
 	async fn get_claim(&self, name: &str) -> Result<Option<PersistentVolumeClaim>> {
+		if self.claim_reads_hang.load(Ordering::SeqCst) {
+			std::future::pending::<()>().await;
+		}
 		let mut delayed = self.delayed_claim_deletes.lock().unwrap();
 		if let Some(remaining) = delayed.get_mut(name) {
 			if *remaining == 0 {
@@ -231,6 +322,10 @@ impl KubeTransport for Cluster {
 		])
 	}
 	async fn delete_claim(&self, name: &str, uid: &str) -> Result<()> {
+		if self.hang_after_claim_delete.load(Ordering::SeqCst) {
+			self.claim_reads_hang.store(true, Ordering::SeqCst);
+			return Ok(());
+		}
 		let mut claims = self.claims.lock().unwrap();
 		if let Some(p) = claims.get_mut(name) {
 			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
@@ -312,6 +407,11 @@ impl KubeTransport for Cluster {
 				(r.command[5].clone(), key.into(), false),
 			);
 			json!({"status":"running"})
+		} else if r.command.len() == 2 && r.command[1] == "ready" {
+			if self.not_ready.load(Ordering::SeqCst) {
+				return failed();
+			}
+			json!({})
 		} else if r.command.get(1).is_some_and(|s| s == "room") {
 			json!({"pod_uid":r.command[2],"memory_bytes":4096,"memory_limit":2147483648_u64,"threads":5,"process_limit":128})
 		} else if r.command.get(1).is_some_and(|s| s == "probe") {
@@ -327,11 +427,7 @@ impl KubeTransport for Cluster {
 			}
 			json!({"state":"ready","units":1,"output":"extracted.txt"})
 		} else if cmd.contains("image-status") {
-			let gate = self.image_status_barrier.lock().unwrap().take();
-			if let Some((arrived, release)) = gate {
-				arrived.notify_one();
-				release.notified().await;
-			}
+			hold(&self.image_status_barrier).await;
 			json!({"image_changed":false})
 		} else if !cmd.contains("aidash-acp") && r.command.get(1).is_some_and(|s| s == "files") {
 			let op = cmd
@@ -404,6 +500,27 @@ impl KubeTransport for Cluster {
 		};
 		output(serde_json::to_vec(&result).unwrap())
 	}
+	async fn exec_stdout_stream(
+		&self,
+		r: Exec,
+		tx: tokio::sync::mpsc::Sender<std::io::Result<axum::body::Bytes>>,
+	) -> Outcome {
+		if self.endless_stream.swap(false, Ordering::SeqCst) {
+			self.commands.lock().unwrap().push(r.command);
+			for _ in 0..64 {
+				let chunk = axum::body::Bytes::from(vec![0u8; 1 << 20]);
+				match tokio::time::timeout(Duration::from_millis(500), tx.send(Ok(chunk))).await {
+					Ok(Ok(())) => {}
+					_ => return Outcome::Unknown("archive stream deadline".into()),
+				}
+			}
+			panic!("the client read an archive that this test leaves unread");
+		}
+		hold(&self.stream_barrier).await;
+		let result = self.exec(r).await;
+		let _ = tx.send(Ok(result.stdout.data.into())).await;
+		result.outcome
+	}
 	async fn exec_interactive(
 		&self,
 		r: Exec,
@@ -429,6 +546,16 @@ impl KubeTransport for Cluster {
 			stdout.extend_from_slice(b"{\"status\":\"failed\",\"reason\":\"timeout\"}\n");
 		}
 		output(stdout)
+	}
+}
+fn failed() -> Execution {
+	Execution {
+		stdout: Output::default(),
+		stderr: Output::default(),
+		outcome: Outcome::Remote(Box::new(Status {
+			status: Some("Failure".into()),
+			..Default::default()
+		})),
 	}
 }
 fn output(data: Vec<u8>) -> Execution {

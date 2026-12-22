@@ -21,13 +21,30 @@ use std::{
 	collections::{HashMap, HashSet},
 	fs,
 	path::{Path, PathBuf},
+	sync::{Arc, Mutex},
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const OBSERVATION_EVENT_LIMIT: usize = 10_000;
 const BASE_UPDATE_GRACE_SECONDS: i64 = 86_400;
 const OBSERVATION_LEASE_SECONDS: u64 = 30;
+/// How long one start may hold the lock that lease renewals need.
+const OWNER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The Layer and the end signal of every read in progress, by read.
+pub(crate) type LayerReads = Arc<Mutex<HashMap<Uuid, (String, oneshot::Sender<()>)>>>;
+
+/// Which recorded owner lets a request act on a Layer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Owner {
+	/// The request's own placement, which it recorded when it was bound.
+	Recorded,
+	/// Any owner that the request may replace. A volume is released or pruned
+	/// after its Pod ended, and such a request records no placement.
+	Offline,
+}
 
 pub(crate) struct ObservationState {
 	boot: Uuid,
@@ -383,10 +400,98 @@ impl Controller {
 			}
 			if adoption {
 				renew(&dir, generation, deadline)?;
-				return store(&marker, p);
+				store(&marker, p)?;
+				// The new owner may write to the volume from now on.
+				let layer = id(&p["layer_id"])?;
+				self.layer_reads
+					.lock()
+					.map_err(|_| unavailable())?
+					.retain(|_, (read, _)| read.as_str() != layer);
+				return Ok(());
 			}
 		}
 		renew(&dir, generation, deadline)
+	}
+	/// Run `start` while the request owns its Layer. `bind_task` records a new
+	/// owner under the same lock, so no other generation can bind between the
+	/// check and the start of a Pod, a read or a deletion. Every step that acts
+	/// on a Layer after a wait starts here; the long work that follows does not
+	/// hold the lock, because every lease renewal waits for it. A slow
+	/// Kubernetes API gives up for the same reason.
+	pub(crate) async fn while_owner<T>(
+		&self,
+		b: &V,
+		owner: Owner,
+		start: impl Future<Output = Reply<T>>,
+	) -> Reply<T> {
+		let _lock = if b["placement"].is_null() {
+			None
+		} else {
+			Some(self.task_lock.lock().await)
+		};
+		tokio::time::timeout(OWNER_TIMEOUT, async {
+			self.check_owner(b, owner)?;
+			start.await
+		})
+		.await
+		.unwrap_or_else(|_| Err(unavailable()))
+	}
+	/// Refuse a request whose owner, generation or lease ended. The caller holds
+	/// `task_lock`. A grown volume does not change the owner, and its size is
+	/// recorded apart from the placement.
+	fn check_owner(&self, b: &V, owner: Owner) -> Reply<()> {
+		if b["placement"].is_null() {
+			return Ok(());
+		}
+		let mut wanted = b["placement"].clone();
+		let dir = self
+			.global_root
+			.join("task-pods")
+			.join(id(&wanted["pod_id"])?);
+		let generation = positive(&wanted["pod_generation"])?;
+		let mut current = load(&dir.join("placement.json"))?;
+		for p in [&mut wanted, &mut current] {
+			if let Some(capacity) = p.get_mut("capacity").and_then(V::as_object_mut) {
+				capacity.remove("storage_bytes");
+			}
+		}
+		let recorded = current["pod_generation"].as_u64();
+		// The same owners that `bind_task` lets this request follow.
+		let replaceable = current.is_null()
+			|| recorded.is_some_and(|last| last < generation)
+			|| recorded == Some(generation) && current["task_id"].is_null();
+		if current != wanted && !(owner == Owner::Offline && replaceable)
+			|| load(&dir.join("retired.json"))?
+				.as_u64()
+				.is_some_and(|last| last >= generation)
+			|| owner == Owner::Recorded
+				&& !load(&dir.join(allocation(&wanted)).join("retire.json"))?.is_null()
+		{
+			return Err(stale());
+		}
+		// A Warm Pod has no Task and no lease.
+		if !wanted["task_id"].is_null() {
+			self.open_lease(b)?;
+		}
+		Ok(())
+	}
+	/// The deadline of the placement's lease; an ended lease is refused.
+	fn open_lease(&self, b: &V) -> Reply<u64> {
+		let p = &b["placement"];
+		let file = self
+			.global_root
+			.join("task-pods")
+			.join(id(&p["pod_id"])?)
+			.join(format!("lease-{}.json", positive(&p["pod_generation"])?));
+		load(&file)?
+			.as_u64()
+			.filter(|&end| end > now())
+			.ok_or_else(stale)
+	}
+	/// Recheck the owner right before a receipt says that it holds the Pod: the
+	/// server may have retired the generation while the Pod was examined.
+	pub(crate) async fn confirm_allocation(&self, b: &V) -> Reply<()> {
+		self.while_owner(b, Owner::Recorded, async { Ok(()) }).await
 	}
 	fn placements(&self) -> Reply<Vec<(PathBuf, V)>> {
 		let dir = self.root.join("task-pods");
@@ -585,6 +690,8 @@ impl Controller {
 	}
 	async fn pool(&self, r: &V) -> Reply<V> {
 		let _lock = self.execution_lock.lock().await;
+		// A Task that takes this Warm Pod writes the same marker.
+		let marking = self.task_lock.lock().await;
 		let dir = self.task_folder(r)?;
 		let generation = positive(&r["generation"])?;
 		let space = id(&r["scratch_space_id"])?;
@@ -600,16 +707,24 @@ impl Controller {
 			return Err(stale());
 		}
 		if r["action"] == "retire" {
-			if last >= generation {
+			// A marker that is left shows a retirement that did not finish.
+			if last >= generation && old.is_null() {
 				return Ok(json!({"retired":true}));
 			}
+			// No Task can take this generation from here on, and a restart
+			// continues its removal.
+			if last < generation {
+				store(&tombstone, &generation.into())?;
+			}
+			drop(marking);
 			if !old.is_null() {
 				self.execution_scope(&json!({"placement":old}))?
 					.delete_pod(&json!({"placement":old,"scratch_space_id":space}))
 					.await?;
 			}
-			store(&tombstone, &generation.into())?;
-			if marker.exists() {
+			// A later generation may have bound once the Pod was gone.
+			let _marking = self.task_lock.lock().await;
+			if !old.is_null() && load(&marker)? == old {
 				fs::remove_file(marker).map_err(|_| unavailable())?;
 			}
 			return Ok(json!({"retired":true}));
@@ -627,6 +742,7 @@ impl Controller {
 		body["scratch_space_id"] = space.into();
 		body["placement"] = json!({"pod_id":r["pod_id"],"layer_id":r["pod_id"],"scratch_space_id":space,"pod_generation":generation,"task_id":null,"task_generation":null,"manifest_bytes":2,"base_manifest":hex::encode(Sha256::digest(b"{}"))});
 		store(&marker, &body["placement"])?;
+		drop(marking);
 		self.execution_scope(&body)?.ensure_pod(&body).await?;
 		Ok(json!({"accepted":true}))
 	}
@@ -1067,7 +1183,11 @@ impl Controller {
 							base_transfer::chunk(&dir, &r)?.into()
 						}
 					}
-					"layer/checkpoint" if r.get("checkpoint").is_some() => {
+					// `inspect_only` and `snapshot` ask about an archive kept on the
+					// Runner. Everything else streams the volume (ADR 0217).
+					"layer/checkpoint"
+						if r["inspect_only"] != true && r.get("snapshot").is_none() =>
+					{
 						return self.stream_layer_checkpoint(&r).await;
 					}
 					_ if route.starts_with("layer/") => self.layer(&r, route).await?,
