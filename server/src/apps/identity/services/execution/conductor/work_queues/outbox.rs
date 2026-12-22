@@ -3178,8 +3178,6 @@ mod tests {
 	async fn results_of_two_authors_are_proved_by_their_own_messages(
 		#[future] database: DatabaseFixture,
 	) {
-		use aidash_domain::topology::team::Work;
-
 		let fx = OutboxFixture::new(database.await).await;
 		let thread = fx.create_thread("Collector").await;
 		let (task, run) = fx
@@ -3219,19 +3217,14 @@ mod tests {
 					.insert(second, Delivery::new("collector".into(), None));
 			})
 			.unwrap();
-		let results = |ids: [Uuid; 2]| {
-			let mut held = Work::default();
-			for (id, (author, text)) in ids.into_iter().zip([
-				(first_author, "page 1 done"),
-				(second_author, "page 2 done"),
-			]) {
-				let mut output = Work::default();
-				output.handoff_to(&doc, "collector", text);
-				output.record_author(1, author);
-				output.label_results(|_, _| id);
-				held.stage_outputs(output);
-			}
-			held
+		let results = |[one, two]: [Uuid; 2]| {
+			staged(
+				&doc,
+				&[
+					(one, Some(first_author), "page 1 done"),
+					(two, Some(second_author), "page 2 done"),
+				],
+			)
 		};
 		let held = results([first, second]);
 		let notices = saved.runtime.work.absorb(&doc, held);
@@ -3515,6 +3508,648 @@ mod tests {
 		};
 		assert_ne!(own, message);
 		assert_eq!(run_input_count(&mut **access.tx, run).await, 3);
+		access.finish(Ok(())).await.unwrap();
+	}
+
+	/// The output of an item for the Collector, one labelled result for each text, as it
+	/// is staged until the item completes.
+	fn staged(
+		doc: &Topology,
+		results: &[(Uuid, Option<Uuid>, &str)],
+	) -> aidash_domain::topology::team::Work {
+		use aidash_domain::topology::team::{PassResult, Work};
+		let pass = PassResult {
+			notices: Vec::new(),
+			destinations: BTreeMap::from([(
+				"worker".into(),
+				BTreeSet::from(["collector".to_owned()]),
+			)]),
+			requests: BTreeMap::new(),
+			added: 1,
+			returned_links: None,
+			ceilings_reached: BTreeSet::new(),
+		};
+		let mut held = Work::default();
+		for &(id, author, text) in results {
+			let mut work = Work::default();
+			work.handoff_to(doc, "collector", text);
+			if let Some(author) = author {
+				work.record_author(1, author);
+			}
+			let mut output = work.stage_exit(&BTreeSet::new(), &pass, text);
+			output.label_results(|_, _| id);
+			held.stage_outputs(output);
+		}
+		held
+	}
+
+	/// The results of items `a` and `b`, which leave a join in one notice.
+	struct Merged {
+		saved: Saved,
+		notices: Vec<Notice>,
+		tasks: [Uuid; 2],
+		results: [Uuid; 2],
+		conductor: Uuid,
+		run: Uuid,
+	}
+
+	impl Merged {
+		async fn new(fx: &OutboxFixture) -> Self {
+			let mut tasks = [Uuid::nil(); 2];
+			for (task, name) in tasks.iter_mut().zip(["Item a", "Item b"]) {
+				let thread = fx.create_thread(name).await;
+				*task = fx
+					.seed_member_run(thread, name, SeedState::TerminalFailed)
+					.await
+					.0;
+			}
+			let thread = fx.create_thread("Conductor").await;
+			let (_, conductor) = fx
+				.seed_member_run(thread, "conductor", SeedState::Live)
+				.await;
+			let mut saved = empty_saved(collector_topology(), Some(conductor));
+			let results =
+				[("a", "w1", tasks[0]), ("b", "w2", tasks[1])].map(|(item, wave, task)| {
+					add_completed_item(&mut saved, "pages", "worker", item, wave, task, "collector")
+				});
+			let run = seat_collector(fx, &mut saved, SeedState::Live).await;
+			let doc = saved.document.clone();
+			let held = staged(
+				&doc,
+				&[
+					(results[0], None, "text of a"),
+					(results[1], None, "text of b"),
+				],
+			);
+			let notices = saved.runtime.work.absorb(&doc, held);
+			assert_eq!(notices.len(), 1);
+			assert_eq!(notices[0].pieces.len(), 2);
+			Self {
+				saved,
+				notices,
+				tasks,
+				results,
+				conductor,
+				run,
+			}
+		}
+
+		async fn deliver(&mut self, fx: &OutboxFixture) {
+			let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+			deliver_or_defer_item_notices(
+				&fx.store,
+				&mut tx,
+				&mut self.saved,
+				fx.card_id,
+				"pages",
+				"a",
+				std::mem::take(&mut self.notices),
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
+
+		/// The message that carries both results.
+		fn message(&self) -> Uuid {
+			let [a, b] = [("a", 0), ("b", 1)]
+				.map(|(item, index)| sent_message(&self.saved, item, self.results[index]));
+			assert_eq!(a, b);
+			a
+		}
+
+		fn assert_held(&self, lost: Option<Uuid>, code: &str) {
+			for (item, id) in ["a", "b"].into_iter().zip(self.results) {
+				let exec = &self.saved.runtime.queues["pages"].executions[item];
+				assert_eq!(exec.deliveries[&id].destination, Destination::Waiting);
+				assert_eq!(exec.deliveries[&id].lost_message, lost);
+				if lost.is_some() || item == "a" {
+					assert!(blocked_by(exec, code), "{item}");
+				}
+			}
+		}
+	}
+
+	fn blocked_by(exec: &ItemExecution, code: &str) -> bool {
+		exec.history.iter().any(|e| {
+			e.operation == "delivery_blocked"
+				&& e.to.as_deref() == Some("collector")
+				&& e.reason.as_deref() == Some(code)
+		})
+	}
+
+	fn sent_message(saved: &Saved, item: &str, id: Uuid) -> Uuid {
+		match saved.runtime.queues["pages"].executions[item].deliveries[&id].destination {
+			Destination::Member { message, .. } => message,
+			ref other => panic!("{other:?}"),
+		}
+	}
+
+	/// Gives the Collector seat a new Task and Run.
+	async fn seat_collector(fx: &OutboxFixture, saved: &mut Saved, state: SeedState) -> Uuid {
+		let thread = fx.create_thread("Collector").await;
+		let (task, run) = fx.seed_member_run(thread, "collector", state).await;
+		saved
+			.runtime
+			.members
+			.insert("collector".into(), test_member(task, Some(run)));
+		run
+	}
+
+	async fn reconcile_once(fx: &OutboxFixture, saved: &mut Saved) -> bool {
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let changed = reconcile(&mut access, &fx.store, fx.card_id, saved)
+			.await
+			.unwrap();
+		access.finish(Ok(())).await.unwrap();
+		changed
+	}
+
+	/// A file in `message`, as an upload stores it.
+	async fn attach(
+		tx: &mut dyn TransactionExecutor,
+		message: &aidash_domain::Message,
+		filename: &str,
+		position: i32,
+	) {
+		native::query(
+			&Query::insert()
+				.into_table(Alias::new("channel_attachments"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"message_id",
+						"uploaded_by",
+						"idempotency_key",
+						"filename",
+						"media_type",
+						"sha256",
+						"size_bytes",
+						"position",
+						"content",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(Uuid::new_v4()),
+					Expr::value("acme"),
+					Expr::value(message.thread_id),
+					Expr::value(message.id),
+					Expr::value(message.sender.clone()),
+					Expr::value(Uuid::new_v4()),
+					Expr::value(filename),
+					Expr::value("text/plain"),
+					Expr::value("a".repeat(64)),
+					Expr::value(1_i64),
+					Expr::value(position),
+					Expr::value("a"),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(tx)
+		.await
+		.unwrap();
+	}
+
+	/// A file that `publisher` sent from `thread`, as [`files::archive`] keeps it.
+	async fn exchange_of(fx: &OutboxFixture, thread: Uuid, publisher: Uuid) -> Exchange {
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let source = Message::insert_fixture(
+			&mut **access.tx,
+			thread,
+			&fx.agent_subject,
+			"files",
+			&format!("wq-file-source:{}", Uuid::new_v4()),
+			Some(publisher),
+		)
+		.await
+		.unwrap();
+		attach(&mut **access.tx, &source, "report.txt", 0).await;
+		access.finish(Ok(())).await.unwrap();
+		Exchange {
+			source: source.id,
+			thread,
+			publisher,
+			sender: source.sender,
+			request_id: None,
+		}
+	}
+
+	/// Changes the message ID of the one input that shows `message`.
+	async fn rebind_input(tx: &mut dyn TransactionExecutor, message: Uuid, other: Option<Uuid>) {
+		let (sql, values) = Query::update()
+			.table(Alias::new("run_inputs"))
+			.value_expr(Alias::new("message_id"), Expr::value(other))
+			.and_where(Expr::col("message_id").eq(Expr::value(message)))
+			.build(PostgresQueryBuilder);
+		let changed = tx.execute(&sql, convert_values(values)).await.unwrap();
+		assert_eq!(changed.rows_affected, 1);
+	}
+
+	/// One message carries the results of two items. A replacement Run that may read only
+	/// one of them gets nothing, and both results stay reported.
+	#[rstest::rstest]
+	#[case::first_delivery(false)]
+	#[case::sent_again(true)]
+	#[tokio::test]
+	async fn a_merged_message_goes_only_to_a_run_that_may_read_every_item_in_it(
+		#[future] database: DatabaseFixture,
+		#[case] again: bool,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let mut merged = Merged::new(&fx).await;
+		let mut lost = None;
+		if again {
+			merged.deliver(&fx).await;
+			let message = merged.message();
+			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+			drop_input(&mut **access.tx, message).await;
+			access.finish(Ok(())).await.unwrap();
+			merged.run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
+			lost = Some(message);
+		}
+		let auth = crate::authorization::Authorization {
+			pool: fx.store.pool.clone(),
+		};
+		let prior = auth.snapshot("acme").await.unwrap();
+		let mut policy = serde_json::to_value(&prior.bundle).unwrap();
+		policy["policies"].as_array_mut().unwrap().push(json!({
+			"id": "item-b-hidden", "effect": "deny", "subjects": {"ids": [fx.agent_subject]},
+			"actions": ["task.read"],
+			"resources": {"kinds": ["task"], "ids": [merged.tasks[1].to_string()]}
+		}));
+		let denied = auth
+			.replace(
+				"acme",
+				prior.revision,
+				serde_json::from_value(policy).unwrap(),
+				"deployment_administrator",
+			)
+			.await
+			.unwrap();
+
+		if again {
+			assert!(reconcile_once(&fx, &mut merged.saved).await);
+			assert!(!reconcile_once(&fx, &mut merged.saved).await);
+		} else {
+			merged.deliver(&fx).await;
+		}
+		merged.assert_held(lost, BLOCKER_DENIED);
+		assert!(
+			fx.store
+				.run_inputs(&fx.scope, merged.run)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+		let reports = fx
+			.store
+			.run_inputs(&fx.scope, merged.conductor)
+			.await
+			.unwrap();
+		assert_eq!(reports.len(), if again { 2 } else { 1 });
+
+		auth.replace(
+			"acme",
+			denied.revision,
+			prior.bundle,
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+		assert!(reconcile_once(&fx, &mut merged.saved).await);
+		assert_ne!(Some(merged.message()), lost);
+		let inputs = fx.store.run_inputs(&fx.scope, merged.run).await.unwrap();
+		assert_eq!(inputs.len(), 1);
+		for text in ["text of a", "text of b"] {
+			assert_eq!(inputs[0].content.matches(text).count(), 1);
+		}
+		assert!(!reconcile_once(&fx, &mut merged.saved).await);
+	}
+
+	/// A join released the result of item `b` through the notice of item `a`. The files of
+	/// `b` follow on their own, and no result goes twice.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn files_of_a_result_released_by_another_item_follow_without_a_second_copy(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let mut merged = Merged::new(&fx).await;
+		let thread = fx.create_thread("Author").await;
+		let (_, author) = fx
+			.seed_member_run(thread, "author", SeedState::TerminalFailed)
+			.await;
+		let exchange = exchange_of(&fx, thread, author).await;
+		let pages = merged.saved.runtime.queues.get_mut("pages").unwrap();
+		pages
+			.update_progress("b", |prog| {
+				prog.files.insert("collector".into(), vec![exchange]);
+			})
+			.unwrap();
+		merged.deliver(&fx).await;
+		let message = merged.message();
+
+		assert!(reconcile_once(&fx, &mut merged.saved).await);
+		assert_eq!(merged.message(), message);
+		let exec = &merged.saved.runtime.queues["pages"].executions["b"];
+		assert!(exec.files.is_empty());
+		assert_eq!(exec.delivered_files["collector"].len(), 1);
+		let inputs = fx.store.run_inputs(&fx.scope, merged.run).await.unwrap();
+		assert_eq!(inputs.len(), 2);
+		assert!(inputs[1].content.contains("report.txt"));
+		assert!(!reconcile_once(&fx, &mut merged.saved).await);
+	}
+
+	/// The result with files is lost while the seat has no live Run. The other result of
+	/// the same item keeps its proof, and only the lost one reaches the replacement.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn held_files_belong_to_their_own_result(#[future] database: DatabaseFixture) {
+		let fx = OutboxFixture::new(database.await).await;
+		let thread = fx.create_thread("Item").await;
+		let (item, first_author) = fx
+			.seed_member_run(thread, "first", SeedState::TerminalFailed)
+			.await;
+		let (_, second_author) = fx
+			.seed_member_run(
+				fx.create_thread("Second").await,
+				"second",
+				SeedState::TerminalFailed,
+			)
+			.await;
+		let mut doc = collector_topology();
+		*doc.participants
+			.iter_mut()
+			.find(|seat| seat.id() == "collector")
+			.unwrap() = serde_json::from_value(json!({
+			"id": "collector", "external_agent": "claude-ext@1.0.0", "why": "Collects results"
+		}))
+		.unwrap();
+		let mut saved = empty_saved(doc.clone(), None);
+		seat_collector(&fx, &mut saved, SeedState::Live).await;
+		let first =
+			add_completed_item(&mut saved, "pages", "worker", "p1", "w1", item, "collector");
+		let second = Uuid::new_v4();
+		let exchange = exchange_of(&fx, thread, first_author).await;
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.update_progress("p1", |prog| {
+				prog.deliveries
+					.insert(second, Delivery::new("collector".into(), None));
+				prog.files.insert("collector".into(), vec![exchange]);
+			})
+			.unwrap();
+		let held = staged(
+			&doc,
+			&[
+				(first, Some(first_author), "page 1 done"),
+				(second, Some(second_author), "page 2 done"),
+			],
+		);
+		let notices = saved.runtime.work.absorb(&doc, held);
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		deliver_or_defer_item_notices(
+			&fx.store, &mut tx, &mut saved, fx.card_id, "pages", "p1", notices,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let lost = sent_message(&saved, "p1", first);
+		let proved = sent_message(&saved, "p1", second);
+		assert_ne!(lost, proved);
+
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		drop_input(&mut **access.tx, lost).await;
+		access.finish(Ok(())).await.unwrap();
+		seat_collector(&fx, &mut saved, SeedState::TerminalFailed).await;
+		assert!(reconcile_once(&fx, &mut saved).await);
+		assert!(!reconcile_once(&fx, &mut saved).await);
+		let exec = &saved.runtime.queues["pages"].executions["p1"];
+		assert_eq!(exec.deliveries[&first].destination, Destination::Waiting);
+		assert!(blocked_by(exec, BLOCKER_ENDED));
+		assert_eq!(sent_message(&saved, "p1", second), proved);
+
+		let run = seat_collector(&fx, &mut saved, SeedState::Live).await;
+		assert!(reconcile_once(&fx, &mut saved).await);
+		assert_ne!(sent_message(&saved, "p1", first), lost);
+		assert_eq!(sent_message(&saved, "p1", second), proved);
+		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		assert_eq!(inputs.len(), 2);
+		assert!(inputs[0].content.contains("report.txt"));
+		assert!(inputs[1].content.contains("page 1 done"));
+		assert!(!reconcile_once(&fx, &mut saved).await);
+	}
+
+	/// Another seat's Pass with files released the result. A replacement Run gets the same
+	/// text with files of its own, and nothing when the files are not complete any more.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn a_lost_notice_with_attachments_is_copied_for_a_replacement_run(
+		#[future] database: DatabaseFixture,
+	) {
+		use aidash_domain::provenance::Audience;
+
+		let fx = OutboxFixture::new(database.await).await;
+		let (item, _) = fx
+			.seed_member_run(
+				fx.create_thread("Item").await,
+				"item",
+				SeedState::TerminalFailed,
+			)
+			.await;
+		let passer_thread = fx.create_thread("Passer").await;
+		let (_, passer) = fx
+			.seed_member_run(passer_thread, "passer", SeedState::TerminalFailed)
+			.await;
+		let mut saved = empty_saved(collector_topology(), None);
+		let run = seat_collector(&fx, &mut saved, SeedState::Live).await;
+		let id = add_completed_item(&mut saved, "pages", "worker", "p1", "w1", item, "collector");
+		let task = saved.runtime.members["collector"].task;
+
+		// Store the notice as `teams::deliver_local_part` does.
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let thread = goals::task(&mut **access.tx, task, false)
+			.await
+			.unwrap()
+			.thread_id;
+		let source = Message::insert_fixture(
+			&mut **access.tx,
+			passer_thread,
+			&fx.agent_subject,
+			"files",
+			"passed-files",
+			Some(passer),
+		)
+		.await
+		.unwrap();
+		for (position, name) in ["one.txt", "two.txt"].into_iter().enumerate() {
+			attach(&mut **access.tx, &source, name, position as i32).await;
+		}
+		let originals = files::attached(access.tx.native_mut(), passer_thread, source.id)
+			.await
+			.unwrap();
+		let key = format!("{TEAM_NOTICE_PREFIX}{passer}:pass:0{TEAM_FILE_EXCHANGE_SUFFIX}");
+		let body = format!("delivery_ref: {id}\npage 1 done\n\nThe reports are attached.");
+		let list = teams::exchange_summary(&originals, |file| {
+			ChannelAttachment::exchanged_id(file.id, &key)
+		});
+		let (notice, _) = Message::publish_message_keyed(
+			&mut **access.tx,
+			NewMessage {
+				thread,
+				sender: &fx.agent_subject,
+				content: &format!("{body}{list}"),
+				key: Some(&key),
+				publisher: Publisher::Run(passer),
+				cause: None,
+			},
+			Audience::Run(run),
+		)
+		.await
+		.unwrap();
+		ChannelAttachment::copy_exchange(&mut **access.tx, &originals, &notice, &key)
+			.await
+			.unwrap();
+		super::super::admit_notice_message(&fx.store, &mut **access.tx, run, &notice, &key)
+			.await
+			.unwrap();
+		drop_input(&mut **access.tx, notice.id).await;
+		access.finish(Ok(())).await.unwrap();
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.update_progress("p1", |prog| {
+				prog.deliveries.get_mut(&id).unwrap().destination = Destination::Member {
+					task,
+					message: notice.id,
+				};
+			})
+			.unwrap();
+
+		let replacement = seat_collector(&fx, &mut saved, SeedState::Live).await;
+		assert!(reconcile_once(&fx, &mut saved).await);
+		let copy = sent_message(&saved, "p1", id);
+		assert_ne!(copy, notice.id);
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let (message, publication) = Message::published(&mut **access.tx, copy)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(message.run_id, Some(passer));
+		assert_eq!(message.sender, notice.sender);
+		assert_eq!(publication.producer, Some(passer));
+		assert_eq!(publication.audience, Audience::Run(replacement));
+		let copies = files::attached(access.tx.native_mut(), message.thread_id, copy)
+			.await
+			.unwrap();
+		assert_eq!(
+			copies
+				.iter()
+				.map(|file| file.filename.as_str())
+				.collect::<Vec<_>>(),
+			["one.txt", "two.txt"]
+		);
+		assert_eq!(
+			message.content,
+			format!("{body}{}", teams::exchange_summary(&copies, |file| file.id))
+		);
+		assert_ne!(message.content, notice.content);
+		let inputs = fx.store.run_inputs(&fx.scope, replacement).await.unwrap();
+		assert_eq!(inputs.len(), 1);
+		assert_eq!(inputs[0].content, message.content);
+		access.finish(Ok(())).await.unwrap();
+		assert!(!reconcile_once(&fx, &mut saved).await);
+
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		drop_input(&mut **access.tx, copy).await;
+		native::query(
+			&Query::delete()
+				.from_table(Alias::new("channel_attachments"))
+				.and_where(Expr::col("id").eq(Expr::value(copies[1].id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **access.tx)
+		.await
+		.unwrap();
+		access.finish(Ok(())).await.unwrap();
+		let last = seat_collector(&fx, &mut saved, SeedState::Live).await;
+		assert!(reconcile_once(&fx, &mut saved).await);
+		let exec = &saved.runtime.queues["pages"].executions["p1"];
+		assert_eq!(exec.deliveries[&id].destination, Destination::Waiting);
+		assert_eq!(exec.deliveries[&id].lost_message, Some(copy));
+		assert!(blocked_by(exec, BLOCKER_NOT_RESENDABLE));
+		assert!(
+			fx.store
+				.run_inputs(&fx.scope, last)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+	}
+
+	/// The input is there but lost its message ID. The resend binds it again, and it never
+	/// takes over an input that is bound to another message.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn an_input_without_its_message_id_is_bound_again(#[future] database: DatabaseFixture) {
+		let fx = OutboxFixture::new(database.await).await;
+		let mut merged = Merged::new(&fx).await;
+		merged.deliver(&fx).await;
+		let message = merged.message();
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		rebind_input(&mut **access.tx, message, None).await;
+		access.finish(Ok(())).await.unwrap();
+
+		assert!(reconcile_once(&fx, &mut merged.saved).await);
+		assert_eq!(merged.message(), message);
+		assert!(!reconcile_once(&fx, &mut merged.saved).await);
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		assert_eq!(run_input_count(&mut **access.tx, merged.run).await, 1);
+		for item in ["a", "b"] {
+			let exec = &merged.saved.runtime.queues["pages"].executions[item];
+			assert!(
+				verified_item_deliveries(&mut **access.tx, &merged.saved, "pages", item, exec)
+					.await
+					.unwrap()
+					.all_verified
+			);
+		}
+
+		let task = merged.saved.runtime.members["collector"].task;
+		let thread = goals::task(&mut **access.tx, task, false)
+			.await
+			.unwrap()
+			.thread_id;
+		let other = Message::insert_fixture(
+			&mut **access.tx,
+			thread,
+			"system",
+			"another message",
+			"another-message",
+			None,
+		)
+		.await
+		.unwrap()
+		.id;
+		rebind_input(&mut **access.tx, message, Some(other)).await;
+		access.finish(Ok(())).await.unwrap();
+		assert!(reconcile_once(&fx, &mut merged.saved).await);
+		merged.assert_held(Some(message), BLOCKER_LEDGER_REJECTED);
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		assert_eq!(run_input_count(&mut **access.tx, merged.run).await, 1);
+		assert!(
+			ledger_has_member_delivery(&mut **access.tx, task, other)
+				.await
+				.unwrap()
+		);
 		access.finish(Ok(())).await.unwrap();
 	}
 
