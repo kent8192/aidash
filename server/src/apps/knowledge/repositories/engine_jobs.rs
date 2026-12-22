@@ -1283,8 +1283,20 @@ async fn execute(
 					if !policy.learn_from_runs {
 						return Err(Error::Forbidden);
 					}
+					let hints = if let Some(source) = input.checked_episode(scope.lease, bank).await?
+					{
+						super::memory_documents::phase2::scope_topic_hints(
+							scope.lease.tx(),
+							&bank.tenant,
+							&source.origin.scope,
+						)
+						.await?
+					} else {
+						Vec::new()
+					};
 					let result =
-						closing::learn(&mut scope, bank, duty, *run, *revision, ranges).await?;
+						closing::learn(&mut scope, bank, duty, *run, *revision, ranges, &hints)
+							.await?;
 					dropped = usize::from(result.incomplete);
 					scope.writing().await?;
 					if let Some(source) = input.checked_episode(scope.lease, bank).await? {
@@ -1323,6 +1335,18 @@ async fn execute(
 					} else {
 						Default::default()
 					};
+					let hints = if let Some(episode) =
+						input.checked_episode(scope.lease, bank).await?
+					{
+						super::memory_documents::phase2::scope_topic_hints(
+							scope.lease.tx(),
+							&bank.tenant,
+							&episode.origin.scope,
+						)
+						.await?
+					} else {
+						Vec::new()
+					};
 					match (text, partition) {
 						(Some(text), Some(partition)) => {
 							let parts = partition.parts(text)?;
@@ -1330,10 +1354,13 @@ async fn execute(
 								Error::Conflict("versioned memory source part changed".into())
 							})?;
 							let learned = engine
-								.learn_versioned_source(&mut scope, bank, source, text)
+								.learn_versioned_source_with_hints(
+									&mut scope, bank, source, text, &hints,
+								)
 								.await?;
 							dropped = learned.dropped;
 							result.merge(learned.facts, dropped > 0);
+							result.merge_meta(learned.topic_slug, learned.title, learned.summary);
 						}
 						(None, None) if *part == 0 => {}
 						_ => return Err(Error::Conflict("versioned memory source changed".into())),

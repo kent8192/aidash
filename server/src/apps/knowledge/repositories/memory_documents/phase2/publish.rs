@@ -203,33 +203,36 @@ pub(super) async fn commit(
 		if live.len() != current.len() || current.values().any(|d| !live.contains(&d.id)) {
 			return Ok((Attempt::Changed, candidates::DraftStatus::Skipped));
 		}
-		let split = pages.len() > 1 || current.values().any(|d| d.metadata.0["split"] == true);
-		let digest = aidash_domain::semantic::indexing::content_digest(&job.path);
-		let mut redirects = BTreeMap::new();
+		let mut pages = pages;
+		let paths = synthesis::attach_part_links(&job.path, &mut pages)?;
+		let split = pages.len() > 1;
 		let nodes_vec: Vec<String> = input.contributing_nodes.iter().cloned().collect();
 		for (i, page) in pages.into_iter().enumerate() {
-			let path = if split {
-				format!("parts/{}-{}.md", &digest[..32], i + 1)
-			} else {
-				job.path.clone()
-			};
-			if split && i == 0 {
-				redirects.insert(job.path.clone(), path.clone());
-				synthesis::resolve(&job.path, &redirects)?;
-			}
+			let path = &paths[i];
 			let mut doc = next(
 				job,
 				&mut current,
-				&path,
+				path,
 				DocumentKind::Topic,
 				&input.title,
 				page.body.clone(),
 			)?;
 			doc.metadata.0["topic"] = json!(job.path);
 			doc.metadata.0["split"] = json!(split);
-			doc.metadata.0["redirects"] = json!(redirects);
+			if let Some(obj) = doc.metadata.0.as_object_mut() {
+				obj.remove("redirects");
+			}
 			doc.metadata.0["edits"] = json!(page.edits);
 			doc.metadata.0["independent_evidence"] = json!(page.evidence);
+			let summary = input
+				.verified_summary
+				.as_deref()
+				.or(input.summary.as_deref())
+				.and_then(sanitize_summary)
+				.or_else(|| excerpt_from_body(&page.body));
+			if let Some(summary) = summary {
+				doc.metadata.0["summary"] = json!(summary);
+			}
 			let tenant_assessment = if input.tenant_dreaming_active {
 				doc.metadata.0["contributing_nodes"] = json!(nodes_vec);
 				let assessment = aidash_domain::memory::tacit::evaluate_tenant_maturity(
@@ -292,6 +295,15 @@ pub(super) async fn commit(
 	Ok((Attempt::Published, draft_status))
 }
 
+fn parse_maturity(raw: &str) -> KnowledgeMaturity {
+	match raw {
+		"candidate" => KnowledgeMaturity::Candidate,
+		"convention" => KnowledgeMaturity::Convention,
+		"pattern" => KnowledgeMaturity::Pattern,
+		_ => KnowledgeMaturity::Episode,
+	}
+}
+
 pub(super) async fn index(tx: &mut Tx, job: &Job) -> Result<()> {
 	lock(tx, job, "").await?;
 	let mut q = scoped_query(job);
@@ -302,50 +314,56 @@ pub(super) async fn index(tx: &mut Tx, job: &Job) -> Result<()> {
 		.await?;
 	let mut links = vec![];
 	let mut current = BTreeMap::new();
-	for mut doc in documents(tx, &job.tenant, ids).await? {
+	for doc in documents(tx, &job.tenant, ids).await? {
 		if doc.doc_kind == "topic" {
+			// Only list canonical Part 1 entries in INDEX.md; sibling overflow
+			// parts (`*-part2.md`) are navigated from Part 1's `[Next part]` link.
+			if doc.virtual_path != root(&doc) {
+				continue;
+			}
 			let refs = sources(tx, &doc).await?;
 			if admit(tx, &job.tenant, &refs, subject(&job.scope), false).await? {
+				let summary = doc.metadata.0["summary"]
+					.as_str()
+					.and_then(sanitize_summary)
+					.or_else(|| excerpt_from_body(&doc.body))
+					.unwrap_or_default();
+				let independent_evidence =
+					doc.metadata.0["independent_evidence"].as_u64().unwrap_or(0) as usize;
 				links.push(Entry {
 					title: doc.title,
 					path: doc.virtual_path,
+					summary,
+					verified: doc.verification == "verified",
+					maturity: parse_maturity(&doc.maturity),
+					independent_evidence,
+					updated_at: doc.updated_at,
 					sources: refs,
 				});
 			}
-		} else if doc.metadata.0["processed"] != doc.revision {
-			// Rotate the edited index and queue its trail for normal topic compression.
-			// The original ID still owns the durable human amendments.
-			doc.revoked = true;
-			doc.metadata.0["topic"] = json!(format!("index-notes/{}.md", doc.id));
-			doc.metadata.0["rebuild"] = json!(true);
-			save_locked(tx, &doc).await?;
-		} else if doc.virtual_path == "INDEX.md" || doc.metadata.0["navigation"] == true {
+		} else {
 			current.insert(doc.virtual_path.clone(), doc);
 		}
 	}
-	for (i, page) in synthesis::indexes(&job.scope, links)
-		.into_iter()
-		.enumerate()
-	{
-		let path = if i == 0 {
-			"INDEX.md".into()
-		} else {
-			format!("indexes/{i}.md")
-		};
-		let mut doc = next(
-			job,
-			&mut current,
-			&path,
-			DocumentKind::Index,
-			"Memory Index",
-			page.body,
-		)?;
-		doc.metadata.0["navigation"] = json!(true);
-		write(tx, &mut doc).await?;
-		for (key, refs) in page.entries {
-			record(tx, &doc, Some(&key), &refs).await?;
-		}
+	let built = synthesis::index(links);
+	let mut doc = next(
+		job,
+		&mut current,
+		INDEX_PATH,
+		DocumentKind::Index,
+		"Memory Index",
+		built.body,
+	)?;
+	doc.metadata.0["navigation"] = json!(true);
+	doc.metadata.0["bytes"] = json!(built.bytes);
+	doc.metadata.0["lines"] = json!(built.lines);
+	doc.metadata.0["omitted_count"] = json!(built.omitted_count);
+	doc.metadata.0["truncated"] = json!(built.truncated);
+	write(tx, &mut doc).await?;
+	for (key, refs) in built.entries {
+		record(tx, &doc, Some(&key), &refs).await?;
 	}
+	// Retire any legacy overflow index pages (`indexes/1.md`, `MEMORY.md`, etc.).
 	for mut old in current.into_values() {
 		old.revoked = true;
 		save_locked(tx, &old).await?;
