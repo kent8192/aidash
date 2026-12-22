@@ -14040,6 +14040,8 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		run_id: id,
 		phase: RemoteExecutionPhase::Failed,
 		control: RemoteExecutionControlState::Active,
+		wait_resolver: None,
+		intervention: None,
 		causes: serde_json::from_value::<aidash_domain::run_state::RunCauses>(causes(id).await)
 			.unwrap()
 			.redact(REMOTE_WAIT_SENTENCE),
