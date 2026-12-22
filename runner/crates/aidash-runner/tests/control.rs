@@ -112,6 +112,69 @@ impl Server {
 			serde_json::from_str(body).unwrap_or_else(|_| json!(body)),
 		)
 	}
+	async fn exchange_raw(&self, path: &str, body: Option<&Value>) -> (u16, String, Vec<u8>) {
+		let method = if body.is_some() { "POST" } else { "GET" };
+		let data = body.map(Value::to_string).unwrap_or_default();
+		let mut conn = TcpStream::connect(self.0).await.unwrap();
+		let request = format!(
+			"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",
+			data.len()
+		);
+		conn.write_all(request.as_bytes()).await.unwrap();
+		let mut raw = Vec::new();
+		timeout(Duration::from_secs(10), conn.read_to_end(&mut raw))
+			.await
+			.unwrap_or_else(|_| panic!("timeout on {path}"))
+			.unwrap();
+		let split = raw
+			.windows(4)
+			.position(|w| w == b"\r\n\r\n")
+			.expect("HTTP response separator");
+		let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+		let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+		let content_type = head
+			.lines()
+			.find_map(|l| {
+				let (k, v) = l.split_once(':')?;
+				k.eq_ignore_ascii_case("content-type")
+					.then(|| v.trim().to_owned())
+			})
+			.unwrap_or_default();
+		let chunked = head.lines().any(|l| {
+			l.split_once(':').is_some_and(|(k, v)| {
+				k.eq_ignore_ascii_case("transfer-encoding")
+					&& v.to_ascii_lowercase().contains("chunked")
+			})
+		});
+		let body = if chunked {
+			let mut out = Vec::new();
+			let mut rest = &raw[split + 4..];
+			loop {
+				let line_end = rest
+					.windows(2)
+					.position(|w| w == b"\r\n")
+					.expect("chunk size terminator");
+				let size_str = std::str::from_utf8(&rest[..line_end])
+					.unwrap()
+					.split(';')
+					.next()
+					.unwrap()
+					.trim();
+				let size = usize::from_str_radix(size_str, 16).unwrap();
+				rest = &rest[line_end + 2..];
+				if size == 0 {
+					break;
+				}
+				out.extend_from_slice(&rest[..size]);
+				assert_eq!(&rest[size..size + 2], b"\r\n");
+				rest = &rest[size + 2..];
+			}
+			out
+		} else {
+			raw[split + 4..].to_vec()
+		};
+		(status, content_type, body)
+	}
 	async fn call(&self, path: &str, body: Option<&Value>) -> Value {
 		let (status, value) = self.exchange(path, body).await;
 		assert_eq!(status, 200, "{path}: {value}");
@@ -1610,4 +1673,453 @@ async fn task_pod_observations_renews_leases_persists_base_deadline_and_reports_
 			.any(|e| e["kind"] == "pod_gone" && e["pod_id"] == pod_id),
 		"expected pod_gone observation after eviction, got {events:?}"
 	);
+}
+
+fn v3_task_state_path(root: &Path, body: &Value, pod_name: &str) -> std::path::PathBuf {
+	let pod_id = body["placement"]["pod_id"].as_str().unwrap();
+	let pod_gen = body["placement"]["pod_generation"].as_u64().unwrap();
+	root.join("task-pods")
+		.join(pod_id)
+		.join(format!("task-{pod_id}-{pod_gen}"))
+		.join("execution-v2-spaces")
+		.join(format!("{pod_name}.json"))
+}
+
+#[tokio::test]
+async fn concurrent_double_v3_ensure_returns_consistent_receipts_and_updates_slots() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&cluster, root.path()).await;
+	let cases = requests();
+	let ensure_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/ensure"))
+		})
+		.unwrap();
+	let ensure_path = ensure_req["path"].as_str().unwrap();
+	let body = ensure_req["body"].clone();
+	let manifest_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/files/manifest"))
+		})
+		.unwrap();
+
+	// Two concurrent v3 ensure calls against a fresh Pod serialize and return
+	// consistent admitted receipts without re-running guest probes.
+	let (first, second) = tokio::join!(
+		server.exchange(ensure_path, Some(&body)),
+		server.exchange(ensure_path, Some(&body)),
+	);
+	assert_eq!(first.0, 200, "first ensure failed: {}", first.1);
+	assert_eq!(second.0, 200, "second ensure failed: {}", second.1);
+	assert_eq!(first.1["pod"], second.1["pod"]);
+	assert_eq!(first.1["pod_uid"], second.1["pod_uid"]);
+	assert_eq!(first.1["compatible"], true);
+	assert_eq!(second.1["compatible"], true);
+	let pod_name = first.1["pod"].as_str().unwrap().to_owned();
+
+	let probe_calls = cluster
+		.commands
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|cmd| cmd.get(1).is_some_and(|s| s == "probe"))
+		.count();
+	assert_eq!(
+		probe_calls, 2,
+		"expected exactly one user + one user-fork probe across double ensure"
+	);
+
+	// Subsequent file operations still observe the Pod as admitted.
+	let (mf_status, mf_body) = server
+		.exchange(
+			manifest_req["path"].as_str().unwrap(),
+			Some(&manifest_req["body"]),
+		)
+		.await;
+	assert_eq!(mf_status, 200, "files/manifest failed: {mf_body}");
+
+	// Repeated ensure with updated command_slots applies the slot update on the
+	// fast path without re-running guest probes.
+	let mut updated = body.clone();
+	updated["command_slots"] = json!(7);
+	let third = server.call(ensure_path, Some(&updated)).await;
+	assert_eq!(third["pod_uid"], first.1["pod_uid"]);
+	let probe_calls_after = cluster
+		.commands
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|cmd| cmd.get(1).is_some_and(|s| s == "probe"))
+		.count();
+	assert_eq!(probe_calls_after, 2);
+
+	let state_path = v3_task_state_path(root.path(), &body, &pod_name);
+	let persisted: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+	assert_eq!(persisted["admitted"], true);
+	assert_eq!(persisted["command_slots"], 7);
+}
+
+#[tokio::test]
+async fn repeated_v3_ensure_rejects_deleting_pod_before_and_at_receipt_barrier() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Arc::new(Server::start(&cluster, root.path()).await);
+	let cases = requests();
+	let ensure_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/ensure"))
+		})
+		.unwrap();
+	let ensure_path = ensure_req["path"].as_str().unwrap().to_owned();
+	let body = ensure_req["body"].clone();
+
+	let first = server.call(&ensure_path, Some(&body)).await;
+	let pod_name = first["pod"].as_str().unwrap().to_owned();
+
+	// Pause a repeated v3 ensure at image-status (after the initial admitted check
+	// and before receipt publication), then mark the Running Pod as deleting.
+	let arrived = Arc::new(tokio::sync::Notify::new());
+	let release = Arc::new(tokio::sync::Notify::new());
+	*cluster.image_status_barrier.lock().unwrap() = Some((arrived.clone(), release.clone()));
+
+	let server_bg = server.clone();
+	let path_bg = ensure_path.clone();
+	let body_bg = body.clone();
+	let ensure_task =
+		tokio::spawn(async move { server_bg.exchange(&path_bg, Some(&body_bg)).await });
+
+	timeout(Duration::from_secs(5), arrived.notified())
+		.await
+		.expect("repeated ensure should reach image-status barrier");
+
+	cluster.mark_deleting(&pod_name);
+	release.notify_one();
+
+	let (status, payload) = ensure_task.await.unwrap();
+	assert_eq!(
+		status, 409,
+		"repeated ensure must not return a stale 200 receipt for deleting pod: {payload}"
+	);
+	assert_eq!(payload["code"], "termination_unconfirmed");
+
+	// A subsequent ensure against the already-deleting Running Pod is also refused.
+	let (status2, payload2) = server.exchange(&ensure_path, Some(&body)).await;
+	assert_eq!(
+		status2, 409,
+		"expected refusal for deleting pod: {payload2}"
+	);
+	assert_eq!(payload2["code"], "termination_unconfirmed");
+}
+
+#[tokio::test]
+async fn v3_ensure_and_stop_serialize_and_preserve_persisted_stop_state() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Arc::new(Server::start(&cluster, root.path()).await);
+	let cases = requests();
+	let ensure_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/ensure"))
+		})
+		.unwrap();
+	let stop_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/stop"))
+		})
+		.unwrap();
+	let ensure_path = ensure_req["path"].as_str().unwrap().to_owned();
+	let stop_path = stop_req["path"].as_str().unwrap().to_owned();
+	let ensure_body = ensure_req["body"].clone();
+	let stop_body = stop_req["body"].clone();
+
+	let first = server.call(&ensure_path, Some(&ensure_body)).await;
+	let pod_name = first["pod"].as_str().unwrap().to_owned();
+	let state_path = v3_task_state_path(root.path(), &ensure_body, &pod_name);
+
+	// Pause a repeated ensure at image-status and concurrently issue v3 stop on
+	// the same task. dispatch_execution serializes both under execution_lock:
+	// once the barrier releases, ensure finishes first and stop then commits
+	// persisted stop state without any lost revocation.
+	let arrived = Arc::new(tokio::sync::Notify::new());
+	let release = Arc::new(tokio::sync::Notify::new());
+	*cluster.image_status_barrier.lock().unwrap() = Some((arrived.clone(), release.clone()));
+
+	let server_ensure = server.clone();
+	let path_ensure = ensure_path.clone();
+	let body_ensure = ensure_body.clone();
+	let ensure_task = tokio::spawn(async move {
+		server_ensure
+			.exchange(&path_ensure, Some(&body_ensure))
+			.await
+	});
+
+	timeout(Duration::from_secs(5), arrived.notified())
+		.await
+		.expect("repeated ensure should reach image-status barrier");
+
+	let server_stop = server.clone();
+	let path_stop = stop_path.clone();
+	let body_stop = stop_body.clone();
+	let stop_task =
+		tokio::spawn(async move { server_stop.exchange(&path_stop, Some(&body_stop)).await });
+
+	// Yield so stop_task enters the server and queues on execution_lock.
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	assert!(
+		!stop_task.is_finished(),
+		"stop must serialize behind in-flight ensure"
+	);
+	release.notify_one();
+
+	let (ensure_status, ensure_payload) = ensure_task.await.unwrap();
+	let (stop_status, stop_payload) = stop_task.await.unwrap();
+	assert_eq!(ensure_status, 200, "ensure failed: {ensure_payload}");
+	assert_eq!(stop_status, 200, "stop failed: {stop_payload}");
+	assert_eq!(stop_payload["stopped"], true);
+
+	let persisted: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+	assert_eq!(persisted["admitted"], false);
+	assert_eq!(persisted["guard_terminated"], true);
+	assert!(persisted["stopped_at"].is_number());
+
+	// If stop intent leaves unconfirmed_stop=true on disk, a subsequent ensure
+	// must refuse with termination_unconfirmed and preserve the stop state.
+	let mut unconfirmed = persisted.clone();
+	unconfirmed["unconfirmed_stop"] = json!(true);
+	fs::write(&state_path, serde_json::to_vec(&unconfirmed).unwrap()).unwrap();
+	let (after_status, after_payload) = server.exchange(&ensure_path, Some(&ensure_body)).await;
+	assert_eq!(
+		after_status, 409,
+		"ensure must refuse when unconfirmed_stop is persisted: {after_payload}"
+	);
+	assert_eq!(after_payload["code"], "termination_unconfirmed");
+	let persisted_after: Value =
+		serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+	assert_eq!(persisted_after["unconfirmed_stop"], true);
+	assert_eq!(persisted_after["admitted"], false);
+}
+
+#[tokio::test]
+async fn v3_ensure_reuses_task_layer_pvc_across_generations_with_immutable_labels() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&cluster, root.path()).await;
+	let cases = requests();
+	let ensure_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/ensure"))
+		})
+		.unwrap();
+	let stop_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/stop"))
+		})
+		.unwrap();
+	let ensure_path = ensure_req["path"].as_str().unwrap();
+	let stop_path = stop_req["path"].as_str().unwrap();
+	let gen1_body = ensure_req["body"].clone();
+	let layer_id = gen1_body["placement"]["layer_id"].as_str().unwrap();
+	let space_id = gen1_body["placement"]["scratch_space_id"].as_str().unwrap();
+	let claim_name = format!("task-layer-{layer_id}");
+
+	let first = server.call(ensure_path, Some(&gen1_body)).await;
+	assert_eq!(first["claim"], claim_name);
+
+	// The Task Layer PVC carries only immutable layer/space identity labels,
+	// never ephemeral pod/generation labels (#2172).
+	use aidash_runner::kube_transport::KubeTransport as _;
+	let claim = cluster.get_claim(&claim_name).await.unwrap().unwrap();
+	let claim_labels = claim.metadata.labels.unwrap();
+	assert_eq!(
+		claim_labels
+			.get("aidash.run/task-layer")
+			.map(String::as_str),
+		Some(layer_id)
+	);
+	assert_eq!(
+		claim_labels
+			.get("aidash.run/scratch-space")
+			.map(String::as_str),
+		Some(space_id)
+	);
+	assert!(!claim_labels.contains_key("aidash.run/pod-generation"));
+	assert!(!claim_labels.contains_key("aidash.run/task-generation"));
+
+	// Stop generation 1 and ensure generation 2 / task_generation 3 reusing the
+	// exact same persistent Task Layer PVC without 409 unconfirmed_layer_volume.
+	let stop_res = server.call(stop_path, Some(&stop_req["body"])).await;
+	assert_eq!(stop_res["stopped"], true);
+
+	let mut gen2_body = gen1_body.clone();
+	gen2_body["placement"]["pod_generation"] = json!(2);
+	gen2_body["placement"]["task_generation"] = json!(3);
+	let second = server.call(ensure_path, Some(&gen2_body)).await;
+	assert_eq!(second["claim"], claim_name);
+	assert_eq!(second["generation"], 2);
+	assert_eq!(second["compatible"], true);
+}
+
+#[tokio::test]
+async fn delete_pod_waits_for_async_pvc_finalizer_and_refuses_stuck_pvc() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start_with(&cluster, root.path(), json!({"claim_purge_seconds": 2})).await;
+	let cases = requests();
+	let ensure_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/ensure"))
+		})
+		.unwrap();
+	let delete_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/delete"))
+		})
+		.unwrap();
+	let ensure_path = ensure_req["path"].as_str().unwrap();
+	let delete_path = delete_req["path"].as_str().unwrap();
+
+	let first = server.call(ensure_path, Some(&ensure_req["body"])).await;
+	let claim_name = first["claim"].as_str().unwrap().to_owned();
+
+	// Simulate Kubernetes pvc-protection finalizer keeping the PVC for 2 polls
+	// after DELETE before disappearing: delete_pod must wait and succeed.
+	cluster
+		.delayed_claim_deletes
+		.lock()
+		.unwrap()
+		.insert(claim_name.clone(), 2);
+	let deleted = server.call(delete_path, Some(&delete_req["body"])).await;
+	assert_eq!(deleted["deleted"], true);
+
+	// Now recreate at generation 2 and simulate a PVC whose finalizer never
+	// clears within claim_purge_seconds: delete_pod must return 409 purge_unconfirmed.
+	let mut gen2_ensure = ensure_req["body"].clone();
+	gen2_ensure["placement"]["pod_generation"] = json!(2);
+	gen2_ensure["placement"]["task_generation"] = json!(2);
+	server.call(ensure_path, Some(&gen2_ensure)).await;
+	cluster
+		.delayed_claim_deletes
+		.lock()
+		.unwrap()
+		.insert(claim_name, usize::MAX);
+	let mut gen2_delete = delete_req["body"].clone();
+	gen2_delete["placement"]["pod_generation"] = json!(2);
+	gen2_delete["placement"]["task_generation"] = json!(2);
+	gen2_delete["pod_generation"] = json!(2);
+	let (status, payload) = server.exchange(delete_path, Some(&gen2_delete)).await;
+	assert_eq!(status, 409, "expected purge_unconfirmed: {payload}");
+	assert_eq!(payload["code"], "purge_unconfirmed");
+}
+
+#[tokio::test]
+async fn v3_streamed_layer_checkpoint_returns_tar_empty_when_unbound_and_layer_gone_when_missing() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	// Configure a tiny checkpoint_max_bytes below archive().len() to prove the
+	// streamed endpoint bypasses the legacy capped exec buffer (#2173).
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"checkpoint_max_bytes": 512})).await;
+	let cases = requests();
+	let ensure_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/ensure"))
+		})
+		.unwrap();
+	let delete_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/delete"))
+		})
+		.unwrap();
+	let checkpoint_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/layer/checkpoint"))
+				&& c["body"].get("checkpoint").is_some()
+		})
+		.unwrap();
+	let ensure_path = ensure_req["path"].as_str().unwrap();
+	let delete_path = delete_req["path"].as_str().unwrap();
+	let checkpoint_path = checkpoint_req["path"].as_str().unwrap();
+	let checkpoint_body = checkpoint_req["body"].clone();
+
+	let ensured = server.call(ensure_path, Some(&ensure_req["body"])).await;
+	let claim_name = ensured["claim"].as_str().unwrap().to_owned();
+
+	// 1. Bound PVC with final checkpoint returns application/x-tar archive bytes.
+	let (status, content_type, body) = server
+		.exchange_raw(checkpoint_path, Some(&checkpoint_body))
+		.await;
+	assert_eq!(status, 200, "streamed final checkpoint failed");
+	assert_eq!(content_type, "application/x-tar");
+	assert_eq!(body, cluster::archive());
+
+	// 2. Stint checkpoint with canonical UUID also streams application/x-tar.
+	let mut stint_body = checkpoint_body.clone();
+	stint_body["checkpoint"] = json!({"of": "stint", "id": "00000000-0000-0000-0000-000000000009"});
+	let (status, content_type, body) = server
+		.exchange_raw(checkpoint_path, Some(&stint_body))
+		.await;
+	assert_eq!(status, 200, "streamed stint checkpoint failed");
+	assert_eq!(content_type, "application/x-tar");
+	assert_eq!(body, cluster::archive());
+
+	// 3. Invalid checkpoint descriptor returns 400 invalid_request.
+	let mut bad_body = checkpoint_body.clone();
+	bad_body["checkpoint"] = json!({"of": "unknown", "id": 1});
+	let (status, payload) = server.exchange(checkpoint_path, Some(&bad_body)).await;
+	assert_eq!(status, 400);
+	assert_eq!(payload["code"], "invalid_request");
+
+	// 4. Unbound Pending PVC returns the empty 10240-byte tar archive without binding.
+	cluster.pending(&claim_name);
+	let (status, content_type, body) = server
+		.exchange_raw(checkpoint_path, Some(&checkpoint_body))
+		.await;
+	assert_eq!(status, 200);
+	assert_eq!(content_type, "application/x-tar");
+	assert_eq!(body, vec![0u8; 10240]);
+
+	// 5. Missing PVC returns 409 layer_gone.
+	server.call(delete_path, Some(&delete_req["body"])).await;
+	let (status, payload) = server
+		.exchange(checkpoint_path, Some(&checkpoint_body))
+		.await;
+	assert_eq!(status, 409, "expected layer_gone: {payload}");
+	assert_eq!(payload["code"], "layer_gone");
 }

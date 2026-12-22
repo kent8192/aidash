@@ -115,8 +115,151 @@ fn archive_reply(m: &V) -> V {
 	}
 	out
 }
+fn checkpoint_ident(p: &V, checkpoint: &V) -> Reply<String> {
+	let map = checkpoint.as_object().ok_or_else(bad)?;
+	if map.len() != 2 || !map.contains_key("of") || !map.contains_key("id") {
+		return Err(bad());
+	}
+	match map["of"].as_str() {
+		Some("stint") => Ok(id(&map["id"])?.to_owned()),
+		Some("final") => {
+			let number = map["id"].as_i64().filter(|&n| n >= 1).ok_or_else(bad)?;
+			let layer = Uuid::parse_str(id(&p["layer_id"])?).map_err(|_| bad())?;
+			let mut hasher = Sha256::new();
+			hasher.update(layer.as_bytes());
+			hasher.update(format!("final:{number}").as_bytes());
+			let digest = hasher.finalize();
+			let mut bytes = [0u8; 16];
+			bytes.copy_from_slice(&digest[..16]);
+			Ok(Uuid::from_bytes(bytes).to_string())
+		}
+		_ => Err(bad()),
+	}
+}
+
+struct PreparedLayerExec {
+	target: String,
+	container: &'static str,
+	command: Vec<String>,
+	input: Vec<u8>,
+	cap: usize,
+	reader: Option<String>,
+}
+
 impl Controller {
-	async fn layer_exec(&self, r: &V, writable: bool) -> Reply<Vec<u8>> {
+	pub(super) async fn stream_layer_checkpoint(&self, r: &V) -> Reply<Response> {
+		use futures::StreamExt as _;
+		if r.get("stint_id").is_some() || r["inspect_only"] == true {
+			return Err(bad());
+		}
+		let p = &r["placement"];
+		let ident = checkpoint_ident(p, &r["checkpoint"])?;
+		if let Some(tg) = r.get("task_generation")
+			&& tg.as_u64() != p["task_generation"].as_u64()
+		{
+			return Err(stale());
+		}
+		let layer = id(&p["layer_id"])?;
+		let claim = format!("task-layer-{layer}");
+		let layer_lock = self
+			.session_lock(format!("layer:{layer}"))?
+			.lock_owned()
+			.await;
+		let prepared = {
+			let _exec_lock = self.execution_lock.lock().await;
+			let Some(volume) = self
+				.kube
+				.get_claim(&claim)
+				.await
+				.map_err(|_| unavailable())?
+			else {
+				return Err(refusal(
+					StatusCode::CONFLICT,
+					Code::LayerGone,
+					"Task Layer volume no longer exists",
+				));
+			};
+			if volume.metadata.deletion_timestamp.is_some() {
+				return Err(refusal(
+					StatusCode::CONFLICT,
+					Code::LayerGone,
+					"Task Layer volume no longer exists",
+				));
+			}
+			let v = json!(&volume);
+			if v["spec"]["volumeName"].is_null() {
+				let never_bound = v["status"]["phase"] == "Pending"
+					&& v["metadata"]["annotations"]
+						.get("pv.kubernetes.io/bind-completed")
+						.is_none() && v["metadata"]["labels"]["aidash.run/task-layer"]
+					== p["layer_id"]
+					&& v["metadata"]["labels"]["aidash.run/scratch-space"] == p["scratch_space_id"];
+				if never_bound {
+					return Ok(axum::response::Response::builder()
+						.status(StatusCode::OK)
+						.header(axum::http::header::CONTENT_TYPE, "application/x-tar")
+						.body(axum::body::Body::from(vec![0u8; 10240]))
+						.unwrap());
+				}
+				return Err(unavailable());
+			}
+			if v["metadata"]["labels"]["aidash.run/task-layer"] != p["layer_id"]
+				|| v["metadata"]["labels"]["aidash.run/scratch-space"] != p["scratch_space_id"]
+			{
+				return Err(refusal(
+					StatusCode::CONFLICT,
+					Code::UnconfirmedLayerVolume,
+					"Task Layer claim labels do not match placement",
+				));
+			}
+			let mut req = r.clone();
+			req["stint_id"] = json!(ident);
+			self.prepare_layer_exec(&req, false).await?
+		};
+		let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(8);
+		let kube = self.kube.clone();
+		tokio::spawn(async move {
+			let _layer_lock = layer_lock;
+			let outcome = kube
+				.exec_stdout_stream(
+					Exec {
+						pod: prepared.target.clone(),
+						container: prepared.container.into(),
+						command: prepared.command,
+						input: prepared.input,
+						cap: 8192,
+						deadline: Duration::from_secs(1800),
+					},
+					tx.clone(),
+				)
+				.await;
+			if let Some(uid) = prepared.reader {
+				let _ = kube
+					.delete(&prepared.target, &uid, Duration::from_secs(60))
+					.await;
+			}
+			if !matches!(outcome, Outcome::Remote(status) if status.status.as_deref() == Some("Success"))
+			{
+				let _ = tx
+					.send(Err(std::io::Error::other("Task Layer archive read failed")))
+					.await;
+			}
+		});
+		let first = match rx.recv().await {
+			Some(Ok(chunk)) if !chunk.is_empty() => chunk,
+			_ => return Err(unavailable()),
+		};
+		let body_stream = futures::stream::once(async move { Ok::<_, std::io::Error>(first) })
+			.chain(futures::stream::unfold(rx, |mut rx| async move {
+				rx.recv().await.map(|item| (item, rx))
+			}));
+		Ok(axum::response::Response::builder()
+			.status(StatusCode::OK)
+			.header(axum::http::header::CONTENT_TYPE, "application/x-tar")
+			.body(axum::body::Body::from_stream(body_stream))
+			.unwrap())
+	}
+	async fn prepare_layer_exec(&self, r: &V, writable: bool) -> Reply<PreparedLayerExec> {
 		let p = &r["placement"];
 		let pod = name(p);
 		let layer = id(&p["layer_id"])?;
@@ -316,20 +459,31 @@ impl Controller {
 				},
 			)
 		};
+		Ok(PreparedLayerExec {
+			target,
+			container,
+			command,
+			input,
+			cap,
+			reader,
+		})
+	}
+	async fn layer_exec(&self, r: &V, writable: bool) -> Reply<Vec<u8>> {
+		let prepared = self.prepare_layer_exec(r, writable).await?;
 		let out = self
 			.kube
 			.exec(Exec {
-				pod: target.clone(),
-				container: container.into(),
-				command,
-				input,
-				cap,
+				pod: prepared.target.clone(),
+				container: prepared.container.into(),
+				command: prepared.command,
+				input: prepared.input,
+				cap: prepared.cap,
 				deadline: Duration::from_secs(1800),
 			})
 			.await;
-		if let Some(uid) = reader {
+		if let Some(uid) = prepared.reader {
 			self.kube
-				.delete(&target, &uid, Duration::from_secs(60))
+				.delete(&prepared.target, &uid, Duration::from_secs(60))
 				.await
 				.map_err(|_| unavailable())?
 		}

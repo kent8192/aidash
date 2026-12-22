@@ -196,6 +196,50 @@ fn proxy(config: &Value, c: &str) -> Reply<String> {
 		.ok_or_else(unavailable)?;
 	Ok(format!("http://aidash:{c}@{host}"))
 }
+fn claim_matches_expected(
+	volume: &k8s_openapi::api::core::v1::PersistentVolumeClaim,
+	expected: &Value,
+	placement: &Value,
+) -> bool {
+	if volume.metadata.deletion_timestamp.is_some() {
+		return false;
+	}
+	let actual = volume
+		.metadata
+		.labels
+		.as_ref()
+		.and_then(|labels| serde_json::to_value(labels).ok())
+		.unwrap_or_else(|| json!({}));
+	if !placement.is_null() {
+		let Some(expected_map) = expected.as_object() else {
+			return false;
+		};
+		return expected_map
+			.iter()
+			.all(|(key, value)| actual.get(key) == Some(value));
+	}
+	actual == *expected
+}
+
+fn is_already_admitted(
+	state: &Value,
+	uid: &str,
+	phase: Option<&str>,
+	deleting: bool,
+	placement: &Value,
+	warm: bool,
+) -> bool {
+	!warm
+		&& !deleting
+		&& state["admitted"] == true
+		&& state["admitted_pod_uid"] == uid
+		&& state["pod_uid"] == uid
+		&& state["guard_terminated"] != true
+		&& state["unconfirmed_stop"] != true
+		&& phase == Some("Running")
+		&& (placement.is_null() || state["placement"] == *placement)
+}
+
 impl Controller {
 	pub(crate) fn execution_scope(&self, body: &Value) -> Reply<Self> {
 		let mut scope = self.clone();
@@ -983,6 +1027,8 @@ impl Controller {
 			return Err(fail("admission_unverified"));
 		}
 		let name = pod_name(b)?;
+		let lock = self.session_lock(format!("pod:{name}"))?;
+		let _pod_guard = lock.lock().await;
 		let resolved_source = self.image_source()?.to_owned();
 		let settings = manifest(&self.config, b, &resolved_source)?;
 		self.kube
@@ -1007,10 +1053,21 @@ impl Controller {
 				.await
 				.map_err(|_| fail("volume_unprovisionable"))?
 		};
-		if serde_json::to_value(&volume.metadata.labels).map_err(|_| bad())?
-			!= settings["claim"]["metadata"]["labels"]
-		{
+		if !claim_matches_expected(
+			&volume,
+			&settings["claim"]["metadata"]["labels"],
+			&b["placement"],
+		) {
 			return Err(fail("unconfirmed_layer_volume"));
+		}
+		let path = self.space_file(&name);
+		let mut state = if path.try_exists().map_err(|_| unavailable())? {
+			read(&path).map_err(|_| unavailable())?
+		} else {
+			json!({})
+		};
+		if state["unconfirmed_stop"] == true {
+			return Err(fail("termination_unconfirmed"));
 		}
 		let mut pod = match self.pod(&name).await? {
 			Some(p) => p,
@@ -1021,13 +1078,7 @@ impl Controller {
 				.map_err(|_| fail("startup_failed"))?,
 		};
 		let uid = pod.metadata.uid.clone().ok_or_else(unavailable)?;
-		let path = self.space_file(&name);
-		let mut state = if path.try_exists().map_err(|_| unavailable())? {
-			read(&path).map_err(|_| unavailable())?
-		} else {
-			json!({})
-		};
-		if state["unconfirmed_stop"] == true {
+		if pod.metadata.deletion_timestamp.is_some() {
 			return Err(fail("termination_unconfirmed"));
 		}
 		if !b["placement"].is_null() && !state["pod_uid"].is_null() && state["pod_uid"] != uid {
@@ -1052,6 +1103,88 @@ impl Controller {
 		{
 			return Err(fail("settings_mismatch"));
 		}
+		let placement = &b["placement"];
+		let warm = !placement.is_null() && placement["task_id"].is_null();
+		let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+		let deleting = pod.metadata.deletion_timestamp.is_some();
+		if is_already_admitted(&state, &uid, phase, deleting, placement, warm) {
+			let image_changed =
+				self.helper(&name, &["image-status", image]).await?["image_changed"]
+					.as_bool()
+					.ok_or_else(|| fail("image_status_unavailable"))?;
+			// Re-verify persisted state and live Kubernetes Pod status after
+			// awaiting the guest helper so external deletion/eviction or stop
+			// intent cannot be masked by a stale cached receipt.
+			let mut current_state = if path.try_exists().map_err(|_| unavailable())? {
+				read(&path).map_err(|_| unavailable())?
+			} else {
+				return Err(fail("stale_generation"));
+			};
+			if current_state["unconfirmed_stop"] == true
+				|| current_state["guard_terminated"] == true
+			{
+				return Err(fail("termination_unconfirmed"));
+			}
+			let current_pod = self
+				.pod(&name)
+				.await?
+				.ok_or_else(|| fail("stale_generation"))?;
+			if current_pod.metadata.deletion_timestamp.is_some() {
+				return Err(fail("termination_unconfirmed"));
+			}
+			if current_pod.metadata.uid.as_deref() != Some(uid.as_str()) {
+				return Err(fail("stale_generation"));
+			}
+			let current_phase = current_pod.status.as_ref().and_then(|s| s.phase.as_deref());
+			if !is_already_admitted(
+				&current_state,
+				&uid,
+				current_phase,
+				current_pod.metadata.deletion_timestamp.is_some(),
+				placement,
+				warm,
+			) {
+				return Err(fail("stale_generation"));
+			}
+			let slots = b["command_slots"].as_u64().unwrap_or(32);
+			if current_state["command_slots"].as_u64() != Some(slots) {
+				self.kube
+					.patch(
+						&name,
+						json!({"metadata":{"uid":uid,"annotations":{"aidash.run/command-admission":"1","aidash.run/command-slots":slots.to_string()}}}),
+					)
+					.await
+					.map_err(|_| unavailable())?;
+				current_state["command_slots"] = json!(slots);
+				current_state["last_command_at"] = json!(now());
+				save(&path, &current_state).map_err(|_| unavailable())?;
+			}
+			let digest = actual.rsplit_once('@').map(|p| p.1);
+			let observation = json!({
+				"pod_uid": uid,
+				"generation": placement["pod_generation"],
+				"base_digest": digest,
+				"compatible": current_state["compatible"].as_bool().unwrap_or(true),
+				"update_detected": update,
+				"live_processes": self
+					.records()?
+					.iter()
+					.filter(|r| r["pod_uid"] == uid && active(r))
+					.map(public)
+					.collect::<Vec<_>>()
+			});
+			let mut receipt = json!({
+				"protocol": if placement.is_null() { "aidash-runner/2" } else { "aidash-runner/3" },
+				"pod": name,
+				"claim": claim,
+				"image_changed": image_changed
+			});
+			receipt
+				.as_object_mut()
+				.unwrap()
+				.extend(observation.as_object().unwrap().clone());
+			return Ok(receipt);
+		}
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 		state["pod_uid"] = json!(uid);
 		state["pod"] = json!(name);
@@ -1068,6 +1201,9 @@ impl Controller {
 		loop {
 			if pod.metadata.uid.as_ref() != Some(&uid) {
 				return Err(fail("stale_generation"));
+			}
+			if pod.metadata.deletion_timestamp.is_some() {
+				return Err(fail("termination_unconfirmed"));
 			}
 			if let Some(s) = pod.status.as_ref() {
 				match s.phase.as_deref() {
@@ -1227,6 +1363,8 @@ impl Controller {
 	}
 	async fn remove_pod(&self, b: &Value, purge: bool) -> Reply<Value> {
 		let name = pod_name(b)?;
+		let lock = self.session_lock(format!("pod:{name}"))?;
+		let _pod_guard = lock.lock().await;
 		let path = self.space_file(&name);
 		let mut state = if path.try_exists().map_err(|_| unavailable())? {
 			read(&path).map_err(|_| unavailable())?
@@ -1310,14 +1448,21 @@ impl Controller {
 				.delete_claim(claim, &uid)
 				.await
 				.map_err(|_| fail("purge_unconfirmed"))?;
-			if self
-				.kube
-				.get_claim(claim)
-				.await
-				.map_err(|_| unavailable())?
-				.is_some()
-			{
-				return Err(fail("purge_unconfirmed"));
+			let purge_deadline = tokio::time::Instant::now()
+				+ Duration::from_secs(self.config["claim_purge_seconds"].as_u64().unwrap_or(30));
+			loop {
+				let current = self
+					.kube
+					.get_claim(claim)
+					.await
+					.map_err(|_| unavailable())?;
+				if current.as_ref().and_then(|c| c.metadata.uid.as_deref()) != Some(uid.as_str()) {
+					break;
+				}
+				if tokio::time::Instant::now() >= purge_deadline {
+					return Err(fail("purge_unconfirmed"));
+				}
+				tokio::time::sleep(Duration::from_millis(250)).await;
 			}
 		}
 		std::fs::remove_file(path).map_err(|_| unavailable())?;
@@ -1639,6 +1784,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	}
 	let placement = &b["placement"];
 	let mut labels = json!({});
+	let mut claim_labels = json!({});
 	let claim_name = if placement.is_null() {
 		name.clone()
 	} else {
@@ -1649,6 +1795,10 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 			.as_u64()
 			.filter(|&n| n > 0)
 			.ok_or_else(bad)?;
+		claim_labels = json!({
+			"aidash.run/task-layer": layer,
+			"aidash.run/scratch-space": space,
+		});
 		labels = json!({
 			"aidash.run/task-layer": layer,
 			"aidash.run/scratch-space": space,
@@ -1681,7 +1831,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	{
 		return Err(bad());
 	}
-	let mut claim = json!({"metadata":{"name":claim_name,"labels":labels},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":storage.to_string()}}}});
+	let mut claim = json!({"metadata":{"name":claim_name,"labels":claim_labels},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":storage.to_string()}}}});
 	if let Some(class) = cfg["storage_class"].as_str() {
 		claim["spec"]["storageClassName"] = json!(class)
 	}
@@ -1806,5 +1956,77 @@ mod tests {
 		result["auth"] = json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 		assert!(!verified(&record, &result));
 		assert!(public(&record).get("result_proof_key").is_none());
+	}
+
+	#[test]
+	fn already_admitted_requires_running_matching_uid_and_placement() {
+		let placement = json!({"pod_id": "0d6ac82d-e8a0-48d0-bd1b-0ec45954e066", "pod_generation": 1, "task_id": "c5c14b9d-d4f0-4e9a-a990-2676428663cd"});
+		let state = json!({
+			"admitted": true,
+			"admitted_pod_uid": "uid-1",
+			"pod_uid": "uid-1",
+			"guard_terminated": false,
+			"unconfirmed_stop": false,
+			"placement": placement
+		});
+		assert!(is_already_admitted(
+			&state,
+			"uid-1",
+			Some("Running"),
+			false,
+			&placement,
+			false
+		));
+		assert!(!is_already_admitted(
+			&state,
+			"uid-1",
+			Some("Running"),
+			true,
+			&placement,
+			false
+		));
+		assert!(!is_already_admitted(
+			&state,
+			"uid-1",
+			Some("Running"),
+			false,
+			&placement,
+			true
+		));
+		assert!(!is_already_admitted(
+			&state,
+			"uid-2",
+			Some("Running"),
+			false,
+			&placement,
+			false
+		));
+		assert!(!is_already_admitted(
+			&state,
+			"uid-1",
+			Some("Pending"),
+			false,
+			&placement,
+			false
+		));
+		let mut terminated = state.clone();
+		terminated["guard_terminated"] = json!(true);
+		assert!(!is_already_admitted(
+			&terminated,
+			"uid-1",
+			Some("Running"),
+			false,
+			&placement,
+			false
+		));
+		let other_placement = json!({"pod_id": "0d6ac82d-e8a0-48d0-bd1b-0ec45954e066", "pod_generation": 2, "task_id": "c5c14b9d-d4f0-4e9a-a990-2676428663cd"});
+		assert!(!is_already_admitted(
+			&state,
+			"uid-1",
+			Some("Running"),
+			false,
+			&other_placement,
+			false
+		));
 	}
 }

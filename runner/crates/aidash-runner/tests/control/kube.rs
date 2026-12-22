@@ -31,6 +31,9 @@ pub struct Cluster {
 	pub fail_isolated_retire: Arc<AtomicBool>,
 	pub block_doc_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 	pub block_journal_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+	pub image_status_barrier:
+		Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+	pub delayed_claim_deletes: Arc<Mutex<HashMap<String, usize>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
@@ -51,6 +54,12 @@ impl Cluster {
 			claim.spec.get_or_insert_default().volume_name = claim.metadata.uid.clone();
 		}
 		self.pods.lock().unwrap().remove(name).unwrap();
+	}
+	pub fn mark_deleting(&self, name: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		let pod = pods.get_mut(name).unwrap();
+		pod.metadata.deletion_timestamp =
+			Some(serde_json::from_value(json!("2026-01-01T00:00:00Z")).unwrap());
 	}
 }
 fn ready(mut pod: Pod) -> Pod {
@@ -145,6 +154,15 @@ impl KubeTransport for Cluster {
 		)?))
 	}
 	async fn get_claim(&self, name: &str) -> Result<Option<PersistentVolumeClaim>> {
+		let mut delayed = self.delayed_claim_deletes.lock().unwrap();
+		if let Some(remaining) = delayed.get_mut(name) {
+			if *remaining == 0 {
+				delayed.remove(name);
+				self.claims.lock().unwrap().remove(name);
+			} else if *remaining < usize::MAX {
+				*remaining -= 1;
+			}
+		}
 		Ok(self.claims.lock().unwrap().get(name).cloned())
 	}
 	async fn list_claims(&self, _: &str) -> Result<Vec<PersistentVolumeClaim>> {
@@ -214,8 +232,18 @@ impl KubeTransport for Cluster {
 	}
 	async fn delete_claim(&self, name: &str, uid: &str) -> Result<()> {
 		let mut claims = self.claims.lock().unwrap();
-		if let Some(p) = claims.get(name) {
+		if let Some(p) = claims.get_mut(name) {
 			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
+			if self
+				.delayed_claim_deletes
+				.lock()
+				.unwrap()
+				.contains_key(name)
+			{
+				p.metadata.deletion_timestamp =
+					Some(serde_json::from_value(json!("2026-01-01T00:00:00Z")).unwrap());
+				return Ok(());
+			}
 		}
 		claims.remove(name);
 		Ok(())
@@ -299,6 +327,11 @@ impl KubeTransport for Cluster {
 			}
 			json!({"state":"ready","units":1,"output":"extracted.txt"})
 		} else if cmd.contains("image-status") {
+			let gate = self.image_status_barrier.lock().unwrap().take();
+			if let Some((arrived, release)) = gate {
+				arrived.notify_one();
+				release.notified().await;
+			}
 			json!({"image_changed":false})
 		} else if !cmd.contains("aidash-acp") && r.command.get(1).is_some_and(|s| s == "files") {
 			let op = cmd
