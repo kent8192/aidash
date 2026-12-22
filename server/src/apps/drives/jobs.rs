@@ -15,7 +15,7 @@ use aidash_application::{
 		execution_pod::{FileManifestRequest, ManifestFile},
 		pod_operations::PodContext,
 	},
-	task_group::{ChildContext, DrainSupervisor, TaskGroupError, current_drain_supervisor},
+	task_group::{DrainSupervisor, TaskGroupError, current_drain_supervisor},
 	tenancy::TenancyScope,
 };
 use aidash_domain::{
@@ -1215,12 +1215,9 @@ async fn stage_batch(
 	if adopt_digests.is_empty() && pending_files.is_empty() {
 		return Ok(());
 	}
+	let mut slot = None;
 	if !pending_files.is_empty() {
-		let _slot = store
-			.scratch_upload_slots
-			.acquire()
-			.await
-			.map_err(|error| Error::Internal(error.to_string()))?;
+		slot = Some(owner.transfer_slot(outside, store).await?);
 		let to_reserve: Vec<_> = pending_files
 			.iter()
 			.map(|file| (file.sha256.as_str(), file.size))
@@ -1252,7 +1249,9 @@ async fn stage_batch(
 		reservations.extend(reserved);
 	}
 	let digests: Vec<&str> = adopt_digests.into_iter().collect();
-	staging.adopt(outside, owner, &digests, &reservations).await
+	let adopted = staging.adopt(outside, owner, &digests, &reservations).await;
+	drop(slot);
+	adopted
 }
 
 async fn upload_batch_isolated(
@@ -1290,10 +1289,11 @@ async fn run_upload_group(
 		let context = context.clone();
 		let job_key = job_key.clone();
 		let semaphore = Arc::clone(&semaphore);
-		let context_guard = ChildContext::new().abort_under(supervisor.clone());
+		let scope = crate::database::task_scope::CapturedTaskScope::capture();
+		let context_guard = ownership::correlated(&supervisor);
 		if let Err(error) =
 			group.try_spawn_root_with_context(outside, context_guard, move |child_outside| {
-				Box::pin(async move {
+				Box::pin(scope.scope(async move {
 					let _permit = semaphore
 						.acquire_owned()
 						.await
@@ -1307,7 +1307,7 @@ async fn run_upload_group(
 						&reservation,
 					)
 					.await
-				})
+				}))
 			}) {
 			group.abort_and_join().await;
 			return Err(Error::Unavailable(format!(
@@ -1316,9 +1316,17 @@ async fn run_upload_group(
 		}
 	}
 	match group.join_fail_fast().await {
-		Ok(_) => Ok(()),
+		Ok(uploads) => {
+			if uploads.iter().any(|upload| upload.visibility_stale) {
+				crate::database::visibility::adopt_stale_child();
+			}
+			Ok(())
+		}
 		Err(TaskGroupError::Failed(failure)) => {
 			failure.apply_refusal_note();
+			if failure.visibility_stale {
+				crate::database::visibility::adopt_stale_child();
+			}
 			Err(failure.into_error())
 		}
 		Err(TaskGroupError::Cancelled { detail }) => Err(Error::Unavailable(format!(
@@ -1361,6 +1369,12 @@ async fn upload_reserved(
 	spool.flush().await?;
 	spool.rewind().await?;
 	let existing = Staging::verify_live_before_put(outside, store, job_key, reservation).await?;
+	let put = store.capabilities.uncatalogued_put(
+		&store.pool,
+		&reservation.tenant,
+		reservation.id,
+		&reservation.digest,
+	);
 	store
 		.capabilities
 		.store_drive_staging_blob(
@@ -1371,7 +1385,9 @@ async fn upload_reserved(
 			Box::pin(spool),
 		)
 		.await?;
-	Staging::mark_uploaded(outside, store, job_key, reservation).await
+	Staging::mark_uploaded(outside, store, job_key, reservation).await?;
+	put.catalogued();
+	Ok(())
 }
 
 async fn upload_bytes_reserved(
@@ -1388,6 +1404,12 @@ async fn upload_bytes_reserved(
 		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 	}
 	let existing = Staging::verify_live_before_put(outside, store, job_key, reservation).await?;
+	let put = store.capabilities.uncatalogued_put(
+		&store.pool,
+		&reservation.tenant,
+		reservation.id,
+		&reservation.digest,
+	);
 	store
 		.capabilities
 		.store_drive_staging_blob(
@@ -1398,7 +1420,9 @@ async fn upload_bytes_reserved(
 			Box::pin(std::io::Cursor::new(bytes)),
 		)
 		.await?;
-	Staging::mark_uploaded(outside, store, job_key, reservation).await
+	Staging::mark_uploaded(outside, store, job_key, reservation).await?;
+	put.catalogued();
+	Ok(())
 }
 
 fn permanent_failure(error: &Error) -> bool {

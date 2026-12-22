@@ -12,7 +12,7 @@
 use super::*;
 use aidash_application::{
 	TaskGroup,
-	task_group::{ChildContext, DrainSupervisor, current_drain_supervisor},
+	task_group::{ChildContext, DrainSupervisor},
 };
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
@@ -42,6 +42,27 @@ pub(super) struct LeaseKey {
 	pub(super) attempts: i64,
 	pub(super) owner_token: Uuid,
 	pub(super) fence: Option<aidash_domain::scratch::execution_pod::ExecutionFence>,
+	/// The concurrent transfers and renewals of one claim lock the same rows
+	/// without waiting. They take turns here, so that none of them reports
+	/// another as a foreign owner.
+	turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl LeaseKey {
+	/// Hold this only across one short transaction, never across a transfer.
+	pub(super) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+		self.turn.lock().await
+	}
+}
+
+/// The context of a child that does part of this publication: it must still
+/// find the Visibility Epoch its caller is held to. A renewal is not such work.
+pub(super) fn correlated(supervisor: &DrainSupervisor) -> ChildContext {
+	let context = ChildContext::new().abort_under(supervisor.clone());
+	match crate::database::visibility::inherited() {
+		Some(epoch) => context.with_expected_epoch(epoch),
+		None => context,
+	}
 }
 
 pub(super) fn clock() -> SimpleExpr {
@@ -157,6 +178,7 @@ async fn renew_lease(
 	lease: &LeaseKey,
 	expected_until: DateTime<Utc>,
 ) -> Result<DateTime<Utc>> {
+	let _turn = lease.turn().await;
 	let scope = TenancyScope::tenant(&lease.tenant)?;
 	store
 		.control_pool
@@ -236,33 +258,50 @@ async fn renew_lease(
 		.await
 }
 
-async fn renew_with_timeout(
+/// Renew once on a task of its own. A renewal cut short leaves that task's root
+/// unusable, never the root the caller settles the job with.
+async fn renew_apart(
 	outside: &mut OutsideTx,
+	supervisor: &DrainSupervisor,
 	store: &Store,
 	lease: &LeaseKey,
 	expected_until: DateTime<Utc>,
 ) -> Result<DateTime<Utc>> {
+	let (store, lease) = (store.clone(), lease.clone());
+	let mut group = TaskGroup::<Result<DateTime<Utc>>>::new();
+	group
+		.try_spawn_root_with_context(
+			outside,
+			ChildContext::new().abort_under(supervisor.clone()),
+			move |child| {
+				Box::pin(async move { renew_lease(child, &store, &lease, expected_until).await })
+			},
+		)
+		.map_err(draining)?;
 	// Don't let control-pool admission suspend the uploader indefinitely.
 	// An unknown renewal outcome is resolved by the fence.
-	tokio::time::timeout(
-		Duration::from_secs(5),
-		renew_lease(outside, store, lease, expected_until),
-	)
-	.await
-	.map_err(|_| Error::Unavailable("Drive job renewal timed out".into()))?
+	tokio::time::timeout(Duration::from_secs(5), group.join_first())
+		.await
+		.map_err(|_| Error::Unavailable("Drive job renewal timed out".into()))?
+		.value
+}
+
+fn draining(error: aidash_application::task_group::DrainError) -> Error {
+	Error::Unavailable(format!("Drive publication draining: {error}"))
 }
 
 async fn renew_loop<T>(
 	outside: &mut OutsideTx,
+	supervisor: DrainSupervisor,
 	store: Store,
 	lease: LeaseKey,
 	latest: Arc<Mutex<(DateTime<Utc>, Instant)>>,
 ) -> Result<T> {
 	loop {
-		let next_renew_at = latest.lock().unwrap_or_else(PoisonError::into_inner).1;
+		let (expected_until, next_renew_at) =
+			*latest.lock().unwrap_or_else(PoisonError::into_inner);
 		tokio::time::sleep_until(next_renew_at).await;
-		let expected_until = latest.lock().unwrap_or_else(PoisonError::into_inner).0;
-		let next_until = renew_with_timeout(outside, &store, &lease, expected_until).await?;
+		let next_until = renew_apart(outside, &supervisor, &store, &lease, expected_until).await?;
 		let next_at = Instant::now() + RENEW_AFTER;
 		*latest.lock().unwrap_or_else(PoisonError::into_inner) = (next_until, next_at);
 	}
@@ -276,31 +315,32 @@ async fn run_during_group<T: Send + 'static>(
 	supervisor: DrainSupervisor,
 	work: impl for<'w> FnOnce(&'w mut OutsideTx) -> BoxFuture<'w, Result<T>> + Send + 'static,
 ) -> Result<T> {
-	let context = || ChildContext::new().abort_under(supervisor.clone());
-	let renew_latest = Arc::clone(&latest);
 	let renew_store = store.clone();
+	let scope = crate::database::task_scope::CapturedTaskScope::capture();
 	let mut group = TaskGroup::<Result<T>>::new();
-	if let Err(error) = group.try_spawn_root_with_context(outside, context(), work) {
-		return Err(Error::Unavailable(format!(
-			"Drive publication draining: {error}"
-		)));
-	}
-	if let Err(error) =
-		group.try_spawn_root_with_context(outside, context(), move |renew_outside| {
-			Box::pin(renew_loop::<T>(
-				renew_outside,
-				renew_store,
-				lease,
-				renew_latest,
-			))
-		}) {
+	group
+		.try_spawn_root_with_context(outside, correlated(&supervisor), move |child| {
+			Box::pin(scope.scope(work(child)))
+		})
+		.map_err(draining)?;
+	let context = ChildContext::new().abort_under(supervisor.clone());
+	if let Err(error) = group.try_spawn_root_with_context(outside, context, move |child| {
+		Box::pin(renew_loop::<T>(
+			child,
+			supervisor,
+			renew_store,
+			lease,
+			latest,
+		))
+	}) {
 		group.abort_and_join().await;
-		return Err(Error::Unavailable(format!(
-			"Drive publication draining: {error}"
-		)));
+		return Err(draining(error));
 	}
 	let outcome = group.join_first().await;
 	outcome.apply_refusal_note();
+	if outcome.visibility_stale {
+		crate::database::visibility::adopt_stale_child();
+	}
 	outcome.value
 }
 
@@ -309,6 +349,7 @@ pub(super) struct Claim<'a> {
 	owner_token: Uuid,
 	until: DateTime<Utc>,
 	renew_at: Instant,
+	turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<'a> Claim<'a> {
@@ -318,6 +359,7 @@ impl<'a> Claim<'a> {
 			owner_token,
 			until,
 			renew_at: Instant::now() + RENEW_AFTER,
+			turn: Arc::default(),
 		}
 	}
 
@@ -335,6 +377,7 @@ impl<'a> Claim<'a> {
 			attempts: self.job.attempts,
 			owner_token: self.owner_token,
 			fence: self.job.plan.fence,
+			turn: Arc::clone(&self.turn),
 		}
 	}
 
@@ -380,28 +423,21 @@ impl<'a> Claim<'a> {
 		work: impl for<'w> FnOnce(&'w mut OutsideTx) -> BoxFuture<'w, Result<T>> + Send + 'static,
 	) -> Result<T> {
 		let lease = self.lease_key();
-		if Instant::now() >= self.renew_at {
-			let next = renew_with_timeout(outside, store, &lease, self.until).await?;
-			self.until = next;
-			self.renew_at = Instant::now() + RENEW_AFTER;
-		}
-		let latest = Arc::new(Mutex::new((self.until, self.renew_at)));
-		let result = match current_drain_supervisor() {
-			Some(supervisor) => {
-				run_during_group(outside, store, lease, Arc::clone(&latest), supervisor, work).await
+		// A supervisor of its own, not only the enclosing one: `work` may spawn
+		// further tasks, and a job must not be settled before they are gone.
+		crate::database::provider_io::with_local_drain(async |supervisor| {
+			if Instant::now() >= self.renew_at {
+				self.until = renew_apart(outside, &supervisor, store, &lease, self.until).await?;
+				self.renew_at = Instant::now() + RENEW_AFTER;
 			}
-			None => {
-				crate::database::provider_io::with_local_drain(async |supervisor| {
-					run_during_group(outside, store, lease, Arc::clone(&latest), supervisor, work)
-						.await
-				})
-				.await
-			}
-		};
-		let (until, renew_at) = *latest.lock().unwrap_or_else(PoisonError::into_inner);
-		self.until = until;
-		self.renew_at = renew_at;
-		result
+			let latest = Arc::new(Mutex::new((self.until, self.renew_at)));
+			let result =
+				run_during_group(outside, store, lease, Arc::clone(&latest), supervisor, work)
+					.await;
+			(self.until, self.renew_at) = *latest.lock().unwrap_or_else(PoisonError::into_inner);
+			result
+		})
+		.await
 	}
 
 	pub(super) async fn during<T: Send + 'static>(
@@ -412,6 +448,26 @@ impl<'a> Claim<'a> {
 	) -> Result<T> {
 		self.during_root(outside, store, move |_child| Box::pin(work))
 			.await
+	}
+
+	/// Wait for a transfer slot while this claim keeps renewing. Hold it from
+	/// the reservation until adoption.
+	pub(super) async fn transfer_slot(
+		&mut self,
+		outside: &mut OutsideTx,
+		store: &Store,
+	) -> Result<tokio::sync::OwnedSemaphorePermit> {
+		let slots = Arc::clone(&store.scratch_upload_slots);
+		if let Ok(slot) = Arc::clone(&slots).try_acquire_owned() {
+			return Ok(slot);
+		}
+		self.during(outside, store, async move {
+			slots
+				.acquire_owned()
+				.await
+				.map_err(|error| Error::Internal(error.to_string()))
+		})
+		.await
 	}
 
 	/// Original files and optimistic merges use exactly the same handoff.
@@ -462,13 +518,12 @@ impl<'a> Claim<'a> {
 		let result = serde_json::to_value(publication)?;
 		self.finish(tx.as_mut(), "finished", &result, release)
 			.await?;
-		reconcile::release_job_staging_in(
+		reconcile::expire_job_staging_in(
 			store,
 			tx,
 			&self.job.tenant,
 			self.job.id,
 			self.owner_token,
-			false,
 		)
 		.await?;
 		Ok(result)
@@ -537,13 +592,12 @@ impl<'a> Claim<'a> {
 					report_exchange_issue(store.deployment.as_str(), tx.as_mut(), job).await?;
 					let result = failed_publication(job.id, &error);
 					self.finish(tx.as_mut(), "failed", &result, true).await?;
-					reconcile::release_job_staging_in(
+					reconcile::expire_job_staging_in(
 						store,
 						tx,
 						&job.tenant,
 						job.id,
 						self.owner_token,
-						false,
 					)
 					.await?;
 					return Ok(Settled::Failed(result));
@@ -571,17 +625,8 @@ impl<'a> Claim<'a> {
 					)
 					.await?;
 				}
-				// Release this attempt's staging reservations before clearing
-				// `owner_token`, so an immediate retry never waits on its own lease.
-				reconcile::release_job_staging_in(
-					store,
-					tx,
-					&job.tenant,
-					job.id,
-					self.owner_token,
-					true,
-				)
-				.await?;
+				reconcile::expire_job_staging_in(store, tx, &job.tenant, job.id, self.owner_token)
+					.await?;
 				Ok(Settled::Retry(error))
 			})
 			.await?;

@@ -15,6 +15,60 @@ async fn process_test(store: &Store, tenant: &str, id: Uuid) -> Result<Option<Va
 	with_outside(async |outside| process(outside, store, tenant, id).await).await
 }
 
+/// Hold a transaction on a task of its own while `work` runs. `work` opens the
+/// root of this task, which refuses to start beside an open transaction.
+async fn while_held<T>(
+	store: &Store,
+	lock: impl for<'t> FnOnce(
+		&'t mut crate::database::native::Transaction,
+	) -> futures_util::future::BoxFuture<'t, ()>
+	+ Send
+	+ 'static,
+	work: impl Future<Output = T>,
+) -> T {
+	let pool = store.pool.clone();
+	let (locked, ready) = tokio::sync::oneshot::channel();
+	let (release, released) = tokio::sync::oneshot::channel::<()>();
+	let holder = tokio::spawn(async move {
+		let mut held = pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		lock(&mut held).await;
+		locked.send(()).unwrap();
+		let _ = released.await;
+		held.rollback().await.unwrap();
+	});
+	ready.await.expect("the other task holds its lock");
+	let result = tokio::time::timeout(Duration::from_secs(5), work)
+		.await
+		.unwrap();
+	release.send(()).unwrap();
+	holder.await.unwrap();
+	result
+}
+
+/// Lock the one row that `query` selects.
+fn row_lock(
+	query: reinhardt::query::SelectStatement,
+) -> impl for<'t> FnOnce(
+	&'t mut crate::database::native::Transaction,
+) -> futures_util::future::BoxFuture<'t, ()>
++ Send
++ 'static {
+	move |held| {
+		Box::pin(async move {
+			assert_eq!(
+				db::rows::<Value>(held.as_mut(), &query)
+					.await
+					.unwrap()
+					.len(),
+				1
+			);
+		})
+	}
+}
+
 async fn worker(database: &DatabaseFixture) -> Store {
 	Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
@@ -194,17 +248,12 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 	assert_eq!(saved(&database, independent).await.state, "failed");
 	held.rollback().await.unwrap();
 
-	let mut held = database.begin_fixture().await;
 	let row = db::select("drive_jobs", TENANT)
 		.and_where(db::col("id").eq(Expr::value(busy)))
 		.lock(LockType::Update)
 		.to_owned();
-	assert_eq!(db::rows::<Job>(held.as_mut(), &row).await.unwrap().len(), 1);
-	let attempt = tokio::time::timeout(Duration::from_secs(5), process_test(&store, TENANT, busy))
-		.await
-		.unwrap();
+	let attempt = while_held(&store, row_lock(row), process_test(&store, TENANT, busy)).await;
 	assert_eq!(attempt.unwrap(), None);
-	held.rollback().await.unwrap();
 	assert_eq!(saved(&database, busy).await.attempts, 0);
 	tick(&store).await.unwrap();
 	assert_eq!(saved(&database, busy).await.state, "failed");
@@ -471,19 +520,21 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	);
 	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
 
-	let mut busy = database.begin_fixture().await;
-	RunInput::queue_receiver(busy.as_mut(), root.id)
-		.await
-		.unwrap();
-	let blocked = tokio::time::timeout(
-		Duration::from_secs(5),
+	let receiver = root.id;
+	let blocked = while_held(
+		&store,
+		move |busy| {
+			Box::pin(async move {
+				RunInput::queue_receiver(busy.as_mut(), receiver)
+					.await
+					.unwrap();
+			})
+		},
 		with_outside(async |outside| owner.settle_error(outside, &store, Error::Forbidden).await),
 	)
 	.await
-	.unwrap()
 	.unwrap_err();
 	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
-	busy.rollback().await.unwrap();
 	assert_eq!(saved(&database, job.id).await.state, "pending");
 	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
 
@@ -717,6 +768,42 @@ impl Publication {
 		rows
 	}
 
+	/// Run both sweeps once: the Drive rows, then the transfers they leave.
+	/// Return how many Drive rows went.
+	async fn sweep_staging(&self) -> usize {
+		let reaped = with_outside(async |outside| {
+			reconcile::reap_expired_staging(outside, &self.store)
+				.await
+				.unwrap()
+		})
+		.await;
+		self.store
+			.capabilities
+			.reap_transfers(&self.store.pool, None)
+			.await
+			.unwrap();
+		reaped
+	}
+
+	async fn set_job_state(&self, state: &str) {
+		let mut tx = self
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(TENANT).unwrap())
+			.await
+			.unwrap();
+		db::update(
+			tx.as_mut(),
+			"drive_jobs",
+			TENANT,
+			self.id,
+			[("state", Expr::value(state).into())],
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
 	async fn upload_rows(&self, id: Uuid) -> Vec<Value> {
 		let mut tx = self
 			.store
@@ -748,21 +835,14 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 	let mut old = Claim::new(&first, first_token, until);
 	let staging = f.staging().await;
 	// A collector owns this exact catalogue row. No references may appear.
-	let mut gc = database.begin_fixture().await;
 	let row = db::select("core_blobs", TENANT)
 		.and_where(db::col("digest").eq(f.digest.as_str()))
 		.lock(LockType::Update)
 		.to_owned();
-	assert_eq!(
-		db::rows::<Digest>(gc.as_mut(), &row).await.unwrap().len(),
-		1
-	);
-	let blocked = tokio::time::timeout(Duration::from_secs(5), f.adopt(&staging, &old))
+	let blocked = while_held(&f.store, row_lock(row), f.adopt(&staging, &old))
 		.await
-		.unwrap()
 		.unwrap_err();
 	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
-	gc.rollback().await.unwrap();
 	assert_eq!(f.inspect().await, (0, vec![]));
 
 	expire(&database, f.id).await;
@@ -1030,18 +1110,48 @@ async fn drive_job_reconcile_recovers_uploaded_and_reclaims_interrupted_staging(
 	})
 	.await;
 
-	let rows = f.staging_rows().await;
-	assert_eq!(rows.len(), 1);
-	assert_eq!(rows[0].id, uploaded_res.id);
-	assert_eq!(rows[0].owner_token, second_token);
-	assert_eq!(rows[0].state, "uploaded");
-	assert_eq!(f.upload_rows(interrupted_res.id).await.len(), 0);
+	// Recovery leaves the interrupted row expired; the next reservation of the
+	// same content replaces it under a new id.
+	let replacement = with_outside(async |outside| {
+		staging
+			.reserve(
+				outside,
+				&second_owner,
+				&[(interrupted_digest.as_str(), interrupted_size)],
+				true,
+			)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap()
+	})
+	.await;
+	assert_ne!(replacement.id, interrupted_res.id);
+	assert_eq!(f.sweep_staging().await, 0);
+	assert!(f.upload_rows(interrupted_res.id).await.is_empty());
+	assert_eq!(f.upload_rows(replacement.id).await.len(), 1);
+	assert!(
+		f.blobs
+			.exists(TENANT, interrupted_digest.parse().unwrap())
+			.await
+			.unwrap(),
+		"the sweep of the old reservation must keep the bytes of the new one"
+	);
+	expire_staging(&database, replacement.id).await;
+	assert_eq!(f.sweep_staging().await, 1);
+	assert!(f.upload_rows(replacement.id).await.is_empty());
 	assert!(
 		!f.blobs
 			.exists(TENANT, interrupted_digest.parse().unwrap())
 			.await
 			.unwrap()
 	);
+
+	let rows = f.staging_rows().await;
+	assert_eq!(rows.len(), 1);
+	assert_eq!(rows[0].id, uploaded_res.id);
+	assert_eq!(rows[0].owner_token, second_token);
+	assert_eq!(rows[0].state, "uploaded");
 
 	let recovered = staging::Reservation {
 		id: rows[0].id,
@@ -1091,13 +1201,7 @@ async fn drive_job_reconcile_recovers_uploaded_and_reclaims_interrupted_staging(
 		.await
 		.unwrap();
 	expire_staging(&database, orphan_res.id).await;
-	let reaped = with_outside(async |outside| {
-		reconcile::reap_expired_staging(outside, &f.store)
-			.await
-			.unwrap()
-	})
-	.await;
-	assert_eq!(reaped, 1);
+	assert_eq!(f.sweep_staging().await, 1);
 	assert!(f.upload_rows(orphan_res.id).await.is_empty());
 	assert!(
 		!f.blobs
@@ -1127,6 +1231,34 @@ async fn drive_job_active_staging_reservation_protects_blob_from_gc(database: Da
 	.await;
 	let first_owner = Claim::new(&first, first_token, first_until);
 	let staging = f.staging().await;
+	// A collector that checked the owners first must finish its delete before
+	// anything is reserved, or the put would trust bytes about to go.
+	let lock = format!("core-blob:{TENANT}:{digest}");
+	let refused = while_held(
+		&f.store,
+		move |gc| {
+			Box::pin(async move {
+				let query = Query::select()
+					.expr(SimpleExpr::CustomWithExpr(
+						"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
+						vec![Expr::value(lock).into()],
+					))
+					.to_string(PostgresQueryBuilder);
+				crate::database::native::query(&query)
+					.execute(&mut **gc)
+					.await
+					.unwrap();
+			})
+		},
+		with_outside(async |outside| {
+			staging
+				.reserve(outside, &first_owner, &[(digest.as_str(), size)], true)
+				.await
+		}),
+	)
+	.await;
+	assert!(matches!(refused, Err(Error::SweepBusy("Drive blob"))));
+	assert!(f.staging_rows().await.is_empty());
 	let res = with_outside(async |outside| {
 		staging
 			.reserve(outside, &first_owner, &[(digest.as_str(), size)], true)
@@ -1204,26 +1336,15 @@ async fn drive_job_active_staging_reservation_protects_blob_from_gc(database: Da
 	})
 	.await;
 	assert!(matches!(busy, Err(Error::SweepBusy("Drive staging"))));
-	assert_eq!(
-		with_outside(async |outside| {
-			reconcile::reap_expired_staging(outside, &f.store)
-				.await
-				.unwrap()
-		})
-		.await,
-		0
-	);
+	assert_eq!(f.sweep_staging().await, 0);
 
+	// The next claim of a pending job reuses its upload, so the sweep that runs
+	// before the claim must leave it.
 	expire_staging(&database, res.id).await;
-	assert_eq!(
-		with_outside(async |outside| {
-			reconcile::reap_expired_staging(outside, &f.store)
-				.await
-				.unwrap()
-		})
-		.await,
-		1
-	);
+	assert_eq!(f.sweep_staging().await, 0);
+	assert_eq!(f.staging_rows().await.len(), 1);
+	f.set_job_state("failed").await;
+	assert_eq!(f.sweep_staging().await, 1);
 	assert!(f.staging_rows().await.is_empty());
 	assert!(f.upload_rows(res.id).await.is_empty());
 	let mut sweep = f
@@ -1509,4 +1630,129 @@ async fn drive_job_upload_runs_without_an_open_db_transaction(database: Database
 	assert_eq!(f.inspect().await, (1, vec![]));
 	assert!(f.staging_rows().await.is_empty());
 	assert!(f.upload_rows(res.id).await.is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_job_transfers_of_one_claim_take_turns_and_survive_a_retry(database: DatabaseFuture) {
+	let database = database.await;
+	let f = Publication::new(&database).await;
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let owner = Claim::new(&job, token, until);
+	let staging = f.staging().await;
+	let files: Vec<_> = (0..STAGE_CONCURRENCY)
+		.map(|file| {
+			let bytes = format!("file {file}").into_bytes();
+			let digest = crate::apps::execution::repositories::capability_objects::digest(&bytes);
+			(digest, bytes)
+		})
+		.collect();
+	let wanted: Vec<_> = files
+		.iter()
+		.map(|(digest, bytes)| (digest.as_str(), bytes.len() as u64))
+		.collect();
+	let reserved =
+		with_outside(async |outside| staging.reserve(outside, &owner, &wanted, true).await)
+			.await
+			.unwrap();
+	let uploads = reserved.into_iter().zip(files).map(|(reservation, file)| {
+		let (store, key) = (f.store.clone(), owner.lease_key());
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				upload_bytes_reserved(outside, &store, &key, &reservation, file.1).await
+			})
+		})
+	});
+	for upload in futures_util::future::join_all(uploads).await {
+		upload.unwrap().unwrap();
+	}
+	assert!(
+		f.staging_rows()
+			.await
+			.iter()
+			.all(|row| row.state == "uploaded")
+	);
+
+	// Settling only expires the uploads, so the next claim never waits for them.
+	let busy = with_outside(async |outside| {
+		owner
+			.settle_error(outside, &f.store, Error::SweepBusy("Drive blob"))
+			.await
+	})
+	.await;
+	assert!(matches!(busy, Err(Error::SweepBusy(_))));
+	assert_eq!(f.sweep_staging().await, 0);
+	let (next, next_token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	assert_ne!(next_token, token);
+	let next_owner = Claim::new(&next, next_token, until);
+	let again = with_outside(async |outside| {
+		staging
+			.reserve(outside, &next_owner, &wanted[..1], true)
+			.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(again[0].owner_token, next_token);
+}
+
+/// A merge result is new content, so it is refused before the transfer when the
+/// Tenant has no room for it. Files that exist in a Scratch Space may move.
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_job_reservation_counts_what_the_tenant_already_keeps(database: DatabaseFuture) {
+	let database = database.await;
+	let f = Publication::new(&database).await;
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let owner = Claim::new(&job, token, until);
+	let staging = f.staging().await;
+	let mut tx = database.begin_fixture().await;
+	db::insert(
+		tx.as_mut(),
+		"core_capacity_limits",
+		["tenant", "retained_bytes", "revision"],
+		[TENANT.into(), 100_i64.into(), 1_i64.into()],
+	)
+	.await
+	.unwrap();
+	f.store
+		.capabilities
+		.adjust_quota_tx(&mut tx, TENANT, 90, "used_bytes", true, 0)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let digest = "b".repeat(64);
+	let reserve = async |size: u64, grandfather_existing: bool| {
+		with_outside(async |outside| {
+			staging
+				.reserve(
+					outside,
+					&owner,
+					&[(digest.as_str(), size)],
+					grandfather_existing,
+				)
+				.await
+		})
+		.await
+	};
+	assert!(matches!(reserve(20, false).await, Err(Error::Conflict(_))));
+	assert!(f.staging_rows().await.is_empty());
+	assert_eq!(reserve(20, true).await.unwrap().len(), 1);
 }

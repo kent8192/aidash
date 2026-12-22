@@ -3,18 +3,19 @@
 //! Reservations commit before any Runner/pod or blob-store write begins, so no
 //! database transaction stays open during external I/O. Active leases protect
 //! uncatalogued and newly uploaded digests from GC, `reap_transfers`, and
-//! `reconcile_orphan_batch` until Drive adoption consumes them or expiry reaps
-//! them (#2015, ADR 0234).
-use super::{Runtime, insert_blob, other_writer, transfer};
+//! `reconcile_orphan_batch` until Drive adoption consumes them. An expired one
+//! is released by `reap_transfers`, the only place that deletes its bytes
+//! (#2015, ADR 0234).
+use super::{Runtime, insert_blob, transfer};
 use crate::{
 	Error, Result,
-	database::native::{self, Transaction},
+	database::native::{self, Pool, Transaction},
 };
 use aidash_application::ports::blob_store::BlobReader;
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, IntoIden as _, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SimpleExpr,
+	Alias, Expr, ExprTrait as _, IntoIden as _, LockBehavior, LockType, PostgresQueryBuilder,
+	Query, QueryStatementBuilder as _, SimpleExpr,
 };
 use uuid::Uuid;
 
@@ -56,30 +57,43 @@ async fn existing_blob_size(
 	.await
 }
 
-async fn other_drive_staging(
-	tx: &mut Transaction,
-	tenant: &str,
-	digest: &str,
+/// Kept from the start of a put until its blob is catalogued.
+///
+/// A store may finish a put after its worker lost the claim and the reservation
+/// was removed, and nothing would then name those bytes. Dropping this settles
+/// the digest once more, as for every other upload.
+pub(crate) struct UncataloguedPut {
+	runtime: Runtime,
+	pool: Pool,
+	tenant: String,
 	id: Uuid,
-) -> Result<bool> {
-	let other: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("drive_job_staging"))
-			.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
-			.and_where(Expr::col(Alias::new("digest")).eq(digest))
-			.and_where(Expr::col(Alias::new("id")).ne(Expr::value(id)))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?;
-	Ok(other.is_some())
+	digest: Option<String>,
+}
+
+impl UncataloguedPut {
+	pub(crate) fn catalogued(mut self) {
+		self.digest = None;
+	}
+}
+
+impl Drop for UncataloguedPut {
+	fn drop(&mut self) {
+		if let Some(digest) = self.digest.take() {
+			self.runtime.schedule_release(
+				self.pool.clone(),
+				std::mem::take(&mut self.tenant),
+				self.id,
+				Some(digest),
+			);
+		}
+	}
 }
 
 impl Runtime {
 	/// Reserve a `core_blob_uploads` lease row matching a `drive_job_staging`
-	/// entry in the same short transaction.
+	/// entry in the same short transaction. The digest lock is held until that
+	/// commits: a collector either sees the reservation or has already deleted
+	/// the blob, so the put that follows never trusts bytes about to go.
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn reserve_drive_staging(
 		&self,
@@ -91,12 +105,12 @@ impl Runtime {
 		grandfather_existing: bool,
 		lease_until: DateTime<Utc>,
 	) -> Result<()> {
+		if !try_blob_lock(tx, tenant, digest).await? {
+			return Err(Error::SweepBusy("Drive blob"));
+		}
 		let existing = existing_blob_size(tx, tenant, digest).await?;
 		if existing.is_some_and(|prior| prior != size) {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-		}
-		if !grandfather_existing {
-			self.check_upload_quota(tx, tenant, size, false, 0).await?;
 		}
 		native::query(
 			&Query::insert()
@@ -112,7 +126,7 @@ impl Runtime {
 					]
 					.map(Alias::new),
 				)
-				.values_panic([
+				.values_panic::<_, reinhardt::query::Value>([
 					id.into(),
 					tenant.into(),
 					size.into(),
@@ -124,6 +138,10 @@ impl Runtime {
 		)
 		.execute(&mut **tx)
 		.await?;
+		// The reservation above already counts the new bytes.
+		if !grandfather_existing && existing.is_none() {
+			self.check_upload_quota(tx, tenant, 0, true, 0).await?;
+		}
 		Ok(())
 	}
 
@@ -165,7 +183,7 @@ impl Runtime {
 						]
 						.map(Alias::new),
 					)
-					.values_panic([
+					.values_panic::<_, reinhardt::query::Value>([
 						id.into(),
 						tenant.into(),
 						size.into(),
@@ -207,14 +225,29 @@ impl Runtime {
 		Ok(())
 	}
 
-	/// Expire a Drive staging upload lease so recovery can reclaim it immediately
-	/// once a contended digest lock clears.
-	pub(crate) async fn expire_drive_staging_upload(
+	/// Expire the upload leases of settled Drive staging rows, so that the
+	/// transfer sweep releases them and any bytes nothing refers to. A row the
+	/// sweep or a late release already holds is skipped rather than waited for.
+	pub(crate) async fn expire_drive_staging_uploads(
 		&self,
 		tx: &mut Transaction,
 		tenant: &str,
-		id: Uuid,
+		ids: &[Uuid],
 	) -> Result<()> {
+		let mut free = Query::select();
+		free.column(Alias::new("id"))
+			.from(Alias::new(TABLE))
+			.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
+			.and_where(Expr::col(Alias::new("id")).is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col(Alias::new("tus_id")).is_null())
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::SkipLocked);
+		let free: Vec<Uuid> = native::query_scalar(&free.to_string(PostgresQueryBuilder))
+			.scalar_all(&mut **tx)
+			.await?;
+		if free.is_empty() {
+			return Ok(());
+		}
 		native::query(
 			&Query::update()
 				.table(Alias::new(TABLE))
@@ -223,13 +256,29 @@ impl Runtime {
 					SimpleExpr::FunctionCall("clock_timestamp".into_iden(), vec![]),
 				)
 				.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-				.and_where(Expr::col(Alias::new("tus_id")).is_null())
+				.and_where(Expr::col(Alias::new("id")).is_in(free.into_iter().map(Expr::value)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut **tx)
 		.await?;
 		Ok(())
+	}
+
+	/// Take responsibility for the bytes of a put that is about to start.
+	pub(crate) fn uncatalogued_put(
+		&self,
+		pool: &Pool,
+		tenant: &str,
+		id: Uuid,
+		digest: &str,
+	) -> UncataloguedPut {
+		UncataloguedPut {
+			runtime: self.clone(),
+			pool: pool.clone(),
+			tenant: tenant.to_owned(),
+			id,
+			digest: Some(digest.to_owned()),
+		}
 	}
 
 	/// Upload verified bytes into the blob store with no database transaction open.
@@ -369,41 +418,5 @@ impl Runtime {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
 		Ok(existing)
-	}
-
-	/// Release a Drive staging reservation's `core_blob_uploads` row and delete
-	/// any uncatalogued, unreferenced blob bytes under the digest advisory lock.
-	/// Returns `Ok(false)` if the digest lock is contended.
-	pub(crate) async fn release_drive_staging_upload(
-		&self,
-		tx: &mut Transaction,
-		tenant: &str,
-		id: Uuid,
-		digest: &str,
-	) -> Result<bool> {
-		if !try_blob_lock(tx, tenant, digest).await? {
-			return Ok(false);
-		}
-		let committed = existing_blob_size(tx, tenant, digest).await?;
-		if committed.is_none()
-			&& !other_writer(tx, tenant, digest, id).await?
-			&& !other_drive_staging(tx, tenant, digest, id).await?
-		{
-			let parsed: aidash_domain::capabilities::Digest = digest
-				.parse()
-				.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-			self.blob_store().await?.delete(tenant, parsed).await?;
-		}
-		native::query(
-			&Query::delete()
-				.from_table(Alias::new(TABLE))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-				.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
-				.and_where(Expr::col(Alias::new("tus_id")).is_null())
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-		Ok(true)
 	}
 }

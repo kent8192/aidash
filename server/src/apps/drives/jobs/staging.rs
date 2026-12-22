@@ -90,10 +90,13 @@ impl<'a> Staging<'a> {
 				.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 			let signed_size =
 				i64::try_from(size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
-			self.store
-				.capabilities
-				.check_part_volume(signed_size)
-				.await?;
+			// Files that already exist in a Scratch Space may always move.
+			if !grandfather_existing {
+				self.store
+					.capabilities
+					.check_part_volume(signed_size)
+					.await?;
+			}
 			checked.push((digest.to_owned(), signed_size));
 		}
 		let job = owner.job;
@@ -132,26 +135,37 @@ impl<'a> Staging<'a> {
 						.await?
 						.pop()
 					{
-						if row.owner_token != owner_token || row.lease_until <= now {
-							return Err(Error::SweepBusy("Drive staging"));
+						if row.lease_until > now {
+							if row.owner_token != owner_token {
+								return Err(Error::SweepBusy("Drive staging"));
+							}
+							if row.size != size {
+								return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+							}
+							store
+								.capabilities
+								.verify_drive_staging_upload(tx, &job.tenant, row.id, &digest, size)
+								.await?;
+							reservations.push(Reservation {
+								id: row.id,
+								tenant: job.tenant.clone(),
+								job_id: job.id,
+								owner_token,
+								digest,
+								size,
+								grandfather_existing,
+							});
+							continue;
 						}
-						if row.size != size {
-							return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-						}
-						store
-							.capabilities
-							.verify_drive_staging_upload(tx, &job.tenant, row.id, &digest, size)
-							.await?;
-						reservations.push(Reservation {
-							id: row.id,
-							tenant: job.tenant.clone(),
-							job_id: job.id,
-							owner_token,
-							digest,
-							size,
-							grandfather_existing,
-						});
-						continue;
+						// Replace an expired reservation under a new id. A late put or
+						// release of the old one then cannot touch this one.
+						db::delete(
+							tx.as_mut(),
+							"drive_job_staging",
+							&job.tenant,
+							db::col("id").eq(Expr::value(row.id)),
+						)
+						.await?;
 					}
 					let id = Uuid::new_v4();
 					store
@@ -216,6 +230,7 @@ impl<'a> Staging<'a> {
 		job_key: &ownership::LeaseKey,
 		reservation: &Reservation,
 	) -> Result<Option<i64>> {
+		let _turn = job_key.turn().await;
 		let scope = TenancyScope::tenant(&reservation.tenant)?;
 		store
 			.pool
@@ -265,6 +280,7 @@ impl<'a> Staging<'a> {
 		job_key: &ownership::LeaseKey,
 		reservation: &Reservation,
 	) -> Result<()> {
+		let _turn = job_key.turn().await;
 		let scope = TenancyScope::tenant(&reservation.tenant)?;
 		store
 			.pool
@@ -342,12 +358,6 @@ impl<'a> Staging<'a> {
 		if digests.is_empty() && reservations.is_empty() {
 			return Ok(());
 		}
-		let _slot = self
-			.store
-			.scratch_upload_slots
-			.acquire()
-			.await
-			.map_err(|error| Error::Internal(error.to_string()))?;
 		let metadata = self.run.metadata();
 		crate::apps::identity::services::execution::with_run_access(
 			outside,
