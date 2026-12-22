@@ -9,7 +9,7 @@
 //! blobs that adds) is a [`Preparation`] the transaction's owner runs outside
 //! any transaction before it places again with the [`Prepared`] result.
 use super::{
-	Locked, PlacementWait, bases, fold, lifecycle,
+	Locked, PlacementWait, SpaceAncestor, bases, fold, lifecycle,
 	materialize::read::{self, ReadyTree, TreeStatus},
 	publication::{Draft, NewVersion, Staged},
 	stint, waits,
@@ -112,7 +112,7 @@ pub(super) enum Inherited {
 	Adopted {
 		work: SpaceBaseVersion,
 		inherited: SpaceBaseVersion,
-		space_ancestor: Option<Uuid>,
+		space_ancestor: Option<SpaceAncestor>,
 	},
 	/// The checkpoint, or its tree, is on its way.
 	Wait(PlacementWait),

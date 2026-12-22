@@ -10,8 +10,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0324_blob_deletion_fencing", "execution")
-		.add_dependency("execution", "0323_task_settlements")
+	Migration::new("0328_blob_deletion_fencing", "execution")
+		.add_dependency("execution", "0327_conductor_request_ledgers")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
@@ -81,8 +81,8 @@ pub(super) fn migration() -> Migration {
 			partition: None,
 		})
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0324_blob_deletion_fencing.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0324_blob_deletion_fencing.sql").into()),
+			sql: include_str!("sql/forward/0328_blob_deletion_fencing.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0328_blob_deletion_fencing.sql").into()),
 		})
 		.add_operation(Operation::AlterColumn {
 			table: "core_blob_uploads".into(),

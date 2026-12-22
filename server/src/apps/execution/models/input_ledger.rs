@@ -11,7 +11,8 @@ use crate::apps::workspaces::serializers::entities::{
 use crate::domain::nonempty;
 use crate::{Error, Result};
 use aidash_domain::run_input::{
-	CONFIRMED_PLAN_INPUT_PREFIX, TEAM_FILE_EXCHANGE_SUFFIX, TEAM_NOTICE_PREFIX,
+	CONFIRMED_PLAN_INPUT_PREFIX, EXTERNAL_ASK_AGAIN_KEY, TEAM_FILE_EXCHANGE_SUFFIX,
+	TEAM_NOTICE_PREFIX,
 };
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
@@ -23,7 +24,7 @@ use reinhardt::query::{
 };
 use uuid::Uuid;
 
-pub(crate) const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
+use aidash_domain::run_input::BACKGROUND_EXIT_PREFIX;
 
 enum Publication {
 	Append { publisher: Publisher },
@@ -33,6 +34,24 @@ enum Publication {
 }
 
 impl RunInput {
+	/// The sequence of the input `key` in the inbox of `run`.
+	pub(crate) async fn sequence(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		key: &str,
+	) -> Result<Option<i64>> {
+		crate::database::native::query_scalar::<i64>(
+			&Query::select()
+				.column(Alias::new("seq"))
+				.from(Alias::new("run_inputs"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(tx)
+		.await
+	}
+
 	pub(crate) async fn request_wake(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -81,17 +100,9 @@ impl RunInput {
 			.map_err(FrameworkError::from)?
 			.into_iter()
 			.map(|record| {
-				let is_data = record
-					.idempotency_key
-					.starts_with(aidash_domain::run_input::SUBNODE_RESULT_PREFIX)
-					|| record
-						.idempotency_key
-						.starts_with(aidash_domain::run_input::NODE_QUESTION_PREFIX)
-					|| record.idempotency_key.starts_with(BACKGROUND_EXIT_PREFIX)
-					|| record.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
-					|| record
-						.idempotency_key
-						.starts_with(aidash_domain::run_input::TEAM_CONTEXT_PREFIX);
+				let is_data =
+					aidash_domain::run_input::RunInputKind::classify(&record.idempotency_key)
+						.is_data();
 				InputContract {
 					seq: record.seq,
 					sender: record.sender,
@@ -206,6 +217,30 @@ impl RunInput {
 		.scalar_one(tx)
 		.await?;
 		Ok(())
+	}
+
+	/// Keeps the Run as it is until this transaction ends: nobody can end,
+	/// stop or save it meanwhile. For a decision that relies on the Run being
+	/// alive. Refuses (55P03) while another transaction writes the Run.
+	pub(crate) async fn hold_reader(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<RunContract> {
+		let (sql, values) = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.lock(LockType::Share)
+			.lock_behavior(LockBehavior::Nowait)
+			.build(PostgresQueryBuilder);
+		crate::database::contention::row(
+			"task_executions",
+			run,
+			tx.fetch_optional(&sql, convert_values(values)),
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("run".into()))?;
+		Self::read_run(tx, run).await
 	}
 
 	/// Locks the inbox head of `run` and reads the Run without locking its
@@ -615,6 +650,11 @@ impl RunInput {
 					.add(
 						Expr::col(("run_inputs", "idempotency_key"))
 							.like(format!("{TEAM_NOTICE_PREFIX}%{TEAM_FILE_EXCHANGE_SUFFIX}")),
+					)
+					// An Ask sent again is the asker's own post, in the asker's Thread.
+					.add(
+						Expr::col(("run_inputs", "idempotency_key"))
+							.like(format!("{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_AGAIN_KEY}:%")),
 					),
 			)
 			.to_owned()

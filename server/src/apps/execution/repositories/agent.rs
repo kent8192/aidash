@@ -28,9 +28,6 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// How many of a Run's newest Thread task changes one wake reports.
-const THREAD_EVENT_WINDOW: u64 = 32;
-
 #[async_trait]
 impl ExecutionStore for RunStore {
 	async fn duty_script(&self, run: &Run) -> Result<aidash_domain::duties::scripts::TaskScript> {
@@ -120,135 +117,66 @@ impl ExecutionStore for RunStore {
 		tx.commit().await?;
 		Ok(activity)
 	}
-	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents> {
-		use crate::apps::execution::activation::repositories::scheduling;
+	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents> {
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{
-			Alias, Expr, ExprTrait, Func, IntoIden, Order, PostgresQueryBuilder, Query,
-			QueryStatementBuilder, SimpleExpr,
+			Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
-		let watched = run.recovery.watched_tasks();
-		let reasons = if let Some(tasks) = watched.as_deref() {
-			scheduling::team_wait_event_condition(tasks)
+		// Read eligibility, payloads and current completion records from one snapshot.
+		let mut tx = self.store.pool.begin_serializable(&self.scope).await?;
+		let upper_bound_gen = if let Some(page) = &run.recovery.wait_continuation {
+			page.upper_bound_gen
 		} else {
-			reinhardt::query::Condition::any()
-				.add(Expr::col("reason").like("thread_task:%"))
-				.add(Expr::col("reason").like("context_retry_exhausted:%"))
-				.add(scheduling::deliverable_duty_event_condition())
-		};
-		// When waiting on watched Tasks, keep only the newest terminal
-		// activation per Task before taking the window so repeated transitions
-		// of one Task (such as a reopened handoff) cannot crowd out another
-		// watched member and advance the cursor past it (#2008).
-		let deduped = watched.is_some().then(|| {
-			let reason = Expr::col((Alias::new("run_activations"), Alias::new("reason")));
-			let dedup_key: SimpleExpr = Expr::case()
-				.when(
-					reason.clone().like("thread_task:%"),
-					SimpleExpr::FunctionCall(
-						"substr".into_iden(),
-						vec![
-							reason.into(),
-							Expr::value(1_i32).into(),
-							Expr::value(48_i32).into(),
-						],
-					),
-				)
-				.else_result(
-					SimpleExpr::from(Expr::col((
-						Alias::new("run_activations"),
-						Alias::new("generation"),
-					)))
-					.cast_as("text"),
-				)
-				.into();
-			let mut eligible = Query::select();
-			eligible
-				.columns([Alias::new("generation"), Alias::new("reason")])
-				.expr_as(dedup_key, Alias::new("dedup_key"))
-				.from(Alias::new("run_activations"))
-				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("generation").gt(Expr::value(after)))
-				.cond_where(reasons.clone());
-			let mut latest = Query::select();
-			latest
-				.distinct_on([Alias::new("dedup_key")])
-				.columns([Alias::new("generation"), Alias::new("reason")])
-				.from_subquery(eligible, Alias::new("eligible"))
-				.order_by(Alias::new("dedup_key"), Order::Asc)
-				.order_by(Alias::new("generation"), Order::Desc);
-			latest
-		});
-		let (sql, values) = if let Some(source) = deduped.clone() {
-			Query::select()
-				.columns([Alias::new("generation"), Alias::new("reason")])
-				.from_subquery(source, Alias::new("latest"))
+			let (sql, values) = super::wait_events::matching(run.id, after, filter)
+				.column(Alias::new("generation"))
 				.order_by(Alias::new("generation"), Order::Desc)
-				.limit(THREAD_EVENT_WINDOW)
-				.build(PostgresQueryBuilder)
-		} else {
-			Query::select()
+				.limit(1)
+				.build(PostgresQueryBuilder);
+			match tx
+				.fetch_optional(&sql, convert_values(values))
+				.await
+				.map_err(crate::Error::from)?
+			{
+				Some(row) => row
+					.get("generation")
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)?,
+				None => after,
+			}
+		};
+		let mut page = super::wait_events::Page::default();
+		let mut next_cursor = after;
+		'scan: while next_cursor < upper_bound_gen {
+			let (sql, values) = super::wait_events::matching(run.id, next_cursor, filter)
 				.columns([Alias::new("generation"), Alias::new("reason")])
-				.from(Alias::new("run_activations"))
-				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("generation").gt(Expr::value(after)))
-				.cond_where(reasons.clone())
-				.order_by(Alias::new("generation"), Order::Desc)
-				.limit(THREAD_EVENT_WINDOW)
-				.build(PostgresQueryBuilder)
-		};
-		let mut tx = self.store.pool.begin(&self.scope).await?;
-		let rows = tx
-			.fetch_all(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?;
-		let decode = |row: reinhardt::db::backends::Row| -> crate::Result<(i64, String)> {
-			Ok((
-				row.get("generation")
-					.map_err(reinhardt::core::exception::Error::from)?,
-				row.get("reason")
-					.map_err(reinhardt::core::exception::Error::from)?,
-			))
-		};
-		let mut rows = rows
-			.into_iter()
-			.map(decode)
-			.collect::<crate::Result<Vec<_>>>()?;
-		let window_full = rows.len() as u64 == THREAD_EVENT_WINDOW;
-		let oldest_generation = rows.last().map(|row| row.0);
-		// A handoff remains pending until its own result is consumed. Reserve
-		// a slot if other eligible changes filled the entire window first.
-		if window_full
-			&& let Some(child) = run.recovery.handoff_task
-			&& let Some(oldest) = oldest_generation
-		{
-			let terminal = scheduling::terminal_task_reasons(child);
-			if !rows.iter().any(|(_, reason)| terminal.contains(reason)) {
-				let (sql, values) = Query::select()
-					.columns([Alias::new("generation"), Alias::new("reason")])
-					.from(Alias::new("run_activations"))
-					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-					.and_where(Expr::col("generation").gt(Expr::value(after)))
-					.and_where(Expr::col("generation").lt(Expr::value(oldest)))
-					.and_where(Expr::col("reason").is_in(terminal))
-					.order_by(Alias::new("generation"), Order::Desc)
-					.limit(1)
-					.build(PostgresQueryBuilder);
-				if let Some(row) = tx
-					.fetch_optional(&sql, convert_values(values))
-					.await
-					.map_err(crate::Error::from)?
-				{
-					rows.pop();
-					rows.push(decode(row)?);
+				.and_where(Expr::col("generation").lte(Expr::value(upper_bound_gen)))
+				.order_by(Alias::new("generation"), Order::Asc)
+				.limit(64)
+				.build(PostgresQueryBuilder);
+			let rows = tx
+				.fetch_all(&sql, convert_values(values))
+				.await
+				.map_err(crate::Error::from)?;
+			if rows.is_empty() {
+				break;
+			}
+			for row in rows {
+				let generation = row
+					.get("generation")
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)?;
+				let reason = row
+					.get("reason")
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)?;
+				if !page.accept(generation, reason) {
+					break 'scan;
 				}
+				next_cursor = generation;
 			}
 		}
-		let mut events = Vec::with_capacity(rows.len());
-		// A Task may be reopened and fail again before this wake. Only its
-		// newest activation can refer to the Task's current completion key.
-		let mut seen = std::collections::BTreeSet::new();
-		for (generation, reason) in rows {
+		let mut events = Vec::new();
+		for (generation, reason) in page.entries {
 			if let Some(event) =
 				crate::apps::workspaces::repositories::duty_events::event_of_activation(&reason)
 			{
@@ -256,50 +184,50 @@ impl ExecutionStore for RunStore {
 					&mut *tx, run.id, event,
 				)
 				.await?;
-				if let Some((event, kind)) = delivered {
-					let mut duty_event = serde_json::json!({
-						"kind": "duty_event",
-						"event_id": event.id,
-						"trigger_id": event.trigger_id,
-						"trigger": kind,
-						"received_at": event.received_at,
-						"payload": event.payload,
-					});
-					// What the Duty's Router handed this Task, data like the
-					// event itself (#1011 D3).
-					if let Some(aidash_domain::duties::scripts::RouterAction::Deliver {
-						input,
-						..
-					}) = &event.router
-					{
-						duty_event["input"] = serde_json::json!(input);
-					}
-					events.push(ThreadEvent {
-						generation,
-						task_id: Uuid::nil(),
-						thread_id: None,
-						completion_message_id: None,
-						status: "duty_event".into(),
-						outcome: None,
-						outcome_reason: None,
-						duty_event: Some(duty_event),
-					});
+				let (event, kind) = delivered.ok_or_else(|| {
+					aidash_application::Error::Conflict(
+						"scheduled Duty delivery is unavailable".into(),
+					)
+				})?;
+				let mut duty_event = serde_json::json!({
+					"kind": "duty_event",
+					"event_id": event.id,
+					"trigger_id": event.trigger_id,
+					"trigger": kind,
+					"received_at": event.received_at,
+					"payload": event.payload,
+				});
+				// What the Duty's Router handed this Task, data like the
+				// event itself (#1011 D3).
+				if let Some(aidash_domain::duties::scripts::RouterAction::Deliver {
+					input, ..
+				}) = &event.router
+				{
+					duty_event["input"] = serde_json::json!(input);
 				}
+				events.push(ThreadEvent {
+					generation,
+					task_id: Uuid::nil(),
+					thread_id: None,
+					completion_message_id: None,
+					status: "duty_event".into(),
+					outcome: None,
+					outcome_reason: None,
+					duty_event: Some(duty_event),
+				});
 				continue;
 			}
-			if let Some(task) = reason.strip_prefix("context_retry_exhausted:") {
-				// An Intervention is a notice, never a Task completion or an
-				// invitation to read the child's private recovery details.
+			if let Some((label, task)) = reason.split_once(':')
+				&& context::recovery::Failure::TASK_INTERVENTIONS.contains(&label)
+			{
 				events.push(ThreadEvent {
 					generation,
 					task_id: Uuid::parse_str(task).map_err(|_| {
 						aidash_application::Error::Invalid("invalid intervention task".into())
 					})?,
+					status: label.into(),
 					thread_id: None,
 					completion_message_id: None,
-					status: context::recovery::Failure::ContextRetryExhausted
-						.label()
-						.into(),
 					outcome: None,
 					outcome_reason: None,
 					duty_event: None,
@@ -316,11 +244,27 @@ impl ExecutionStore for RunStore {
 				.map_err(|_| aidash_application::Error::Invalid("invalid thread task".into()))?;
 			let task =
 				crate::apps::workspaces::repositories::goals::task(&mut *tx, task_id, false).await;
-			let newest = seen.insert(task_id);
+			let newest = if task
+				.as_ref()
+				.is_ok_and(|task| task.status.as_str() == status && task.status.is_terminal())
+			{
+				let (sql, values) = Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("run_activations"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("generation").gt(Expr::value(generation)))
+					.and_where(Expr::col("reason").like(format!(r"thread\_task:{task_id}:%")))
+					.limit(1)
+					.build(PostgresQueryBuilder);
+				tx.fetch_optional(&sql, convert_values(values))
+					.await
+					.map_err(crate::Error::from)?
+					.is_none()
+			} else {
+				false
+			};
 			let (thread_id, completion_message_id, outcome, outcome_reason) = match task {
-				Ok(task)
-					if newest && task.status.as_str() == status && task.status.is_terminal() =>
-				{
+				Ok(task) if newest => {
 					let message =
 						crate::apps::workspaces::repositories::goals::completion_message_id(
 							&mut *tx, &task,
@@ -350,45 +294,13 @@ impl ExecutionStore for RunStore {
 				duty_event: None,
 			});
 		}
-		events.reverse();
-		// Count before the original window. Swapping in an older handoff
-		// displaces exactly one event, so the number dropped is unchanged.
-		let mut dropped = 0;
-		if window_full && let Some(oldest) = oldest_generation {
-			let (sql, values) = if let Some(source) = deduped {
-				Query::select()
-					.expr_as(
-						Func::count(Expr::col("generation").into()),
-						Alias::new("dropped"),
-					)
-					.from_subquery(source, Alias::new("latest"))
-					.and_where(Expr::col("generation").lt(Expr::value(oldest)))
-					.build(PostgresQueryBuilder)
-			} else {
-				Query::select()
-					.expr_as(
-						Func::count(Expr::col("generation").into()),
-						Alias::new("dropped"),
-					)
-					.from(Alias::new("run_activations"))
-					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-					.and_where(Expr::col("generation").gt(Expr::value(after)))
-					.and_where(Expr::col("generation").lt(Expr::value(oldest)))
-					.cond_where(reasons)
-					.build(PostgresQueryBuilder)
-			};
-			let row = tx
-				.fetch_one(&sql, convert_values(values))
-				.await
-				.map_err(crate::Error::from)?;
-			let count: i64 = row
-				.get("dropped")
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
-			dropped = u64::try_from(count).unwrap_or_default();
-		}
 		tx.commit().await?;
-		Ok(ThreadEvents { events, dropped })
+		Ok(WaitEvents {
+			events,
+			next_cursor,
+			has_more: page.has_more,
+			upper_bound_gen,
+		})
 	}
 	async fn observe_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(
@@ -396,7 +308,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.sources_observed",
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
 		)
 		.await?;
 		Ok(())
@@ -407,7 +319,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.semantic_degraded",
+			aidash_domain::run_state::RunEventKind::SemanticDegraded,
 		)
 		.await?;
 		Ok(())
@@ -418,7 +330,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.semantic_recovered",
+			aidash_domain::run_state::RunEventKind::SemanticRecovered,
 		)
 		.await?;
 		Ok(())
@@ -429,7 +341,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.skill_rendering_pinned",
+			aidash_domain::run_state::RunEventKind::SkillRenderingPinned,
 		)
 		.await?;
 		Ok(())
@@ -440,7 +352,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.plugin_tools_pinned",
+			aidash_domain::run_state::RunEventKind::PluginToolsPinned,
 		)
 		.await?;
 		Ok(())
@@ -451,7 +363,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.memory_notice",
+			aidash_domain::run_state::RunEventKind::MemoryNotice,
 		)
 		.await?;
 		Ok(())
@@ -462,7 +374,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.mcp_checkpoint",
+			aidash_domain::run_state::RunEventKind::McpCheckpoint,
 		)
 		.await?;
 		Ok(())
@@ -481,7 +393,12 @@ impl ExecutionStore for RunStore {
 			.map_err(Into::into)
 	}
 
-	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save_run(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		crate::database::contention::operation(
 			"save_run",
 			Store::save_run(&self.store, &self.scope, run, token, event),
@@ -489,6 +406,56 @@ impl ExecutionStore for RunStore {
 		.await
 		.map(|_| ())
 		.map_err(Into::into)
+	}
+	async fn save_gated_wait(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+		gate: WaitGate,
+	) -> Result<GatedSave> {
+		crate::database::contention::operation(
+			"save_gated_wait",
+			Store::save_gated_wait(&self.store, &self.scope, run, token, event, gate),
+		)
+		.await
+		.map_err(Into::into)
+	}
+	async fn conductor_reply(
+		&self,
+		run: &Run,
+		request: aidash_domain::conductor_request::ConductorRequestId,
+	) -> Result<ConductorReplyGate> {
+		Store::conductor_reply(&self.store, &self.scope, run, request)
+			.await
+			.map_err(Into::into)
+	}
+	async fn conductor_completion_gate(
+		&self,
+		run: &Run,
+	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
+		Store::conductor_completion_gate(&self.store, &self.scope, run)
+			.await
+			.map_err(Into::into)
+	}
+	async fn external_agent_allowance_end(
+		&self,
+		run: &Run,
+		operation: Uuid,
+	) -> Result<Option<ExternalAgentSeatHoldState>> {
+		let Some(tenant) = self.scope.tenant_name() else {
+			return Ok(None);
+		};
+		let mut tx = self.store.pool.begin(&self.scope).await?;
+		let ended = crate::apps::execution::repositories::external_agent_profiles::allowance_end(
+			tx.as_mut(),
+			tenant.as_str(),
+			run.id,
+			operation,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(ended)
 	}
 	async fn closing_prefix_enabled(&self, run: &Run) -> Result<bool> {
 		Ok(crate::apps::knowledge::repositories::closing_prefixes::enabled(self, run.id).await?)
@@ -1479,6 +1446,21 @@ impl Environment<'_> {
 	}
 }
 
+impl Environment<'_> {
+	/// The authority a direct External Agent seat acts with. Only the Run of this step
+	/// has one, and only where its Task lives.
+	fn seat_authority(
+		&self,
+		run: &Run,
+	) -> Result<crate::authorization::execution::WorkerAuthority> {
+		self.authority
+			.as_ref()
+			.filter(|_| run.id == self.step_run.id)
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)
+	}
+}
+
 impl<'a> Environment<'a> {
 	/// The Run's stdio MCP sessions under this step's authority (ADR 0073). None without it.
 	fn stdio_sessions(
@@ -2430,6 +2412,93 @@ impl ExecutionEnvironment for Environment<'_> {
 			}
 		}
 		Ok(true)
+	}
+	async fn external_agent_seat_attempt_context(
+		&self,
+		run: &Run,
+		task: &Task,
+	) -> Result<ExternalAgentSeatAttemptContext> {
+		if task.id != run.task_id {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		self.seat_authority(run)?
+			.external_agent_seat_attempt_context(run, task)
+			.await
+			.map_err(Into::into)
+	}
+	async fn external_agent_seat_work(
+		&self,
+		run: &Run,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatWork> {
+		self.seat_authority(run)?
+			.external_agent_seat_work(run)
+			.await
+			.map_err(Into::into)
+	}
+	async fn external_agent_seat_return(
+		&self,
+		run: &Run,
+		answer: aidash_application::ports::execution::ExternalAgentSeatReturn,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatReturned> {
+		self.seat_authority(run)?
+			.external_agent_seat_return(self.federation, run, answer)
+			.await
+			.map_err(Into::into)
+	}
+	async fn submit_external_agent_seat_job(
+		&self,
+		run: &Run,
+		request: ExternalAgentSeatJobRequest,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		self.seat_authority(run)?
+			.submit_external_agent_seat_job(&self.federation.store, run, request)
+			.await
+			.map_err(Into::into)
+	}
+	async fn poll_external_agent_seat_job(
+		&self,
+		run: &Run,
+		operation_id: Uuid,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		self.seat_authority(run)?
+			.poll_external_agent_seat_job(run, operation_id)
+			.await
+			.map_err(Into::into)
+	}
+	async fn external_agent_seat_hold(
+		&self,
+		run: &Run,
+		hold_id: uuid::Uuid,
+		hold_generation: u64,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatHoldState> {
+		self.seat_authority(run)?
+			.external_agent_seat_hold(run, hold_id, hold_generation)
+			.await
+			.map_err(Into::into)
+	}
+	async fn external_agent_seat_reconciled(&self, run: &Run, request_id: Uuid) -> Result<bool> {
+		self.seat_authority(run)?
+			.external_agent_seat_reconciled(&self.federation.store, run, request_id)
+			.await
+			.map_err(Into::into)
+	}
+	async fn handle_external_agent_seat_signal(
+		&self,
+		run: &Run,
+		operation_id: Uuid,
+		signal: &aidash_domain::external_agent::ExternalAgentSignal,
+		needs_reconciliation: bool,
+	) -> Result<ExternalAgentSeatHoldOutcome> {
+		self.seat_authority(run)?
+			.handle_external_agent_seat_signal(
+				&self.federation.store,
+				run,
+				operation_id,
+				signal,
+				needs_reconciliation,
+			)
+			.await
+			.map_err(Into::into)
 	}
 }
 

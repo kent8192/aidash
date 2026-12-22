@@ -288,6 +288,14 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			materials,
 		})
 	}
+	async fn external_agent_credential_generation(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64> {
+		super::external_agent_profiles::credential_generation_for(self.access, harness)
+			.await
+			.map_err(Into::into)
+	}
 	async fn verified_health(&mut self, python: bool) -> Result<()> {
 		operations::verified_health(self.store, python)
 			.await

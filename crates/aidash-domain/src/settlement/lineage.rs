@@ -190,6 +190,9 @@ impl ProducedDeliverable {
 pub enum DeliverableBinding {
 	DriveVersion {
 		deliverable_id: DeliverableId,
+		/// The attempt that committed this version. It may be another one than the
+		/// producer of the file.
+		published_by: AttemptId,
 		drive_id: Uuid,
 		version: i64,
 		normalized_path: String,

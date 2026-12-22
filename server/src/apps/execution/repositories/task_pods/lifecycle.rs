@@ -654,6 +654,7 @@ async fn store(
 					.input_inherited_version_id(None)
 					.input_patch_provenance(None)
 					.space_ancestor_id(None)
+					.space_ancestor_seq(None)
 					.capture_task_generation(None)
 					.derivation_format_version(None)
 					.archive_bytes(None)
@@ -960,6 +961,8 @@ pub(crate) struct Capture {
 	pub base: Uuid,
 	pub inherited: Option<Uuid>,
 	pub space_ancestor: Option<Uuid>,
+	/// See [`TaskLayer::space_ancestor_seq`].
+	pub space_ancestor_seq: Option<i64>,
 	pub patch_version: Option<Uuid>,
 	/// The patch version and the boot patch as they were, never the patch
 	/// a consumer would apply at read time.
@@ -973,6 +976,7 @@ impl Capture {
 			base: layer.base_version_id,
 			inherited: layer.inherited_version_id,
 			space_ancestor: layer.space_ancestor_id,
+			space_ancestor_seq: layer.space_ancestor_seq,
 			patch_version: layer.patch_version_id,
 			patch: serde_json::json!({
 				"patch_version_id": layer.patch_version_id,
@@ -1004,6 +1008,7 @@ pub(crate) async fn record_capture(
 	row.input_base_version_id = Some(capture.base);
 	row.input_inherited_version_id = capture.inherited;
 	row.space_ancestor_id = capture.space_ancestor;
+	row.space_ancestor_seq = capture.space_ancestor_seq;
 	row.input_patch_provenance = Some(Json(capture.patch.clone()));
 	row.capture_task_generation = Some(int(capture.task_generation)?);
 	row.derivation_format_version = Some(

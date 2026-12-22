@@ -853,7 +853,13 @@ async fn start_locked(
 	let Some(current) = bases::current_version(&mut **tx, space).await? else {
 		return Ok(Step::NoBase(space));
 	};
-	let previous = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
+	let ancestor = SpaceAncestor::current(tx, &current).await?;
+	let previous = SpaceAncestor::of(&layer).id;
+	if current.id == previous {
+		// Folds may have brought the same files back since. The lowers stay as they
+		// are, but what the Task left alone now is what the last of them published.
+		layer.space_ancestor_seq = ancestor.seq;
+	}
 	let (waiting, unfolded) = ready(tx, space, layer.task_id).await?;
 	let mut notices = if layer.last_stint_id.is_none() {
 		notices(&layer)?
@@ -898,7 +904,7 @@ async fn start_locked(
 				let Some(rebased) = rebased.filter(|rebased| rebased.inputs.same(&inputs)) else {
 					return Ok(Step::Rebase(Box::new(inputs)));
 				};
-				apply(tx, &mut layer, waiting, rebased).await?;
+				apply(tx, &mut layer, ancestor, waiting, rebased).await?;
 				notices.extend(rebased.notices.iter().cloned());
 			}
 		}
@@ -1094,10 +1100,11 @@ async fn rebase(store: &Store, tenant: &str, inputs: Inputs) -> Result<Rebased> 
 	})
 }
 
-/// Record a computed rebase whose inputs still hold.
+/// Record a computed rebase onto `ancestor` whose inputs still hold.
 async fn apply(
 	tx: &mut Transaction,
 	layer: &mut TaskLayer,
+	ancestor: SpaceAncestor,
 	waiting: Vec<TaskLayer>,
 	rebased: &Rebased,
 ) -> Result<()> {
@@ -1105,7 +1112,8 @@ async fn apply(
 		staged.promote(tx).await?;
 	}
 	if let Some(lower) = &rebased.lower {
-		layer.space_ancestor_id = Some(rebased.inputs.new.id);
+		layer.space_ancestor_id = Some(ancestor.id);
+		layer.space_ancestor_seq = ancestor.seq;
 		layer.base_version_id = lower
 			.record(tx, &layer.tenant, layer.scratch_space_id)
 			.await?

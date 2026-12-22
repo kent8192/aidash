@@ -7,7 +7,7 @@
 //! tree that is still being built is waited for, and one that never will be
 //! is reported without losing what was saved.
 use super::super::super::{
-	PlacementWait, cluster, events,
+	PlacementWait, SpaceAncestor, cluster, events,
 	fold::Files,
 	inspection, new_layer,
 	publication::Draft,
@@ -235,7 +235,10 @@ async fn finished_child(rig: &Rig, parent: Uuid, path: &str, bytes: &[u8]) -> Ta
 		"acme",
 		rig.space,
 		child,
-		lower.id,
+		SpaceAncestor {
+			id: lower.id,
+			seq: None,
+		},
 		&lower,
 		None,
 		0,
@@ -367,18 +370,27 @@ async fn a_child_of_a_rebased_layer_keeps_the_ancestor_its_tree_was_captured_ove
 	let rig = Rig::new(&db, None).await;
 	let settings = roomy(&rig);
 	let captured = seed(&rig).await;
-	let (parent, layer, tree) = ready_parent(&rig, &every_kind(&rig)).await;
+	let (parent, layer) = running_layer(&rig).await;
+	let rest_on = async |version: Uuid, seq: i64| {
+		sqlx::query(
+			"UPDATE execution_task_layers SET base_version_id = $1, space_ancestor_id = $1, space_ancestor_seq = $2 WHERE id = $3",
+		)
+		.bind(version)
+		.bind(seq)
+		.bind(layer)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	};
+	rest_on(captured.id, 7).await;
+	let copy = save_copy(&rig, layer, &every_kind(&rig), true).await;
+	request(&rig, layer, copy).await;
+	drain(&rig).await;
+	let tree = ready(&rig, copy).await;
 	let mut next = seeded(&rig);
 	next.insert("shared/new.txt".into(), sha(b"other"));
 	let taken = advance(&rig, next, &[b"other"]).await;
-	sqlx::query(
-		"UPDATE execution_task_layers SET base_version_id = $1, space_ancestor_id = $1 WHERE id = $2",
-	)
-	.bind(taken.id)
-	.bind(layer)
-	.execute(rig.store.pool.fixture_driver())
-	.await
-	.unwrap();
+	rest_on(taken.id, 9).await;
 
 	let child = rig.child(parent).await;
 	assert!(
@@ -391,6 +403,21 @@ async fn a_child_of_a_rebased_layer_keeps_the_ancestor_its_tree_was_captured_ove
 	let row = layer_row(&rig, child).await.unwrap();
 	assert_eq!(row.base_version_id, tree.effective_work.id);
 	assert_eq!(row.space_ancestor_id, Some(captured.id));
+	assert_eq!(row.space_ancestor_seq, Some(7));
+
+	// The Layer is back on the version of the capture, which a later Fold brought
+	// back: the files left alone are the ones that Fold published.
+	rest_on(captured.id, 11).await;
+	let child = rig.child(parent).await;
+	assert!(
+		place(&rig.store, &rig, child, &settings)
+			.await
+			.unwrap()
+			.is_ok()
+	);
+	let row = layer_row(&rig, child).await.unwrap();
+	assert_eq!(row.space_ancestor_id, Some(captured.id));
+	assert_eq!(row.space_ancestor_seq, Some(11));
 }
 
 /// A Fold publishes the eligible files and deletions of the upper and of a
@@ -1292,7 +1319,10 @@ async fn folds_waiting_for_a_tree_take_no_slot_of_the_batch(#[future] database: 
 			"acme",
 			rig.space,
 			owner,
-			base.id,
+			SpaceAncestor {
+				id: base.id,
+				seq: None,
+			},
 			&base,
 			None,
 			0,

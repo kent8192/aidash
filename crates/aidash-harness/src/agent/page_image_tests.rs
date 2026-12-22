@@ -200,20 +200,30 @@ impl ExecutionCatalog for HarnessBackend {
 
 #[async_trait]
 impl ExecutionStore for HarnessBackend {
-	async fn workspace_events(&self, _: &Run, _: i64) -> Result<ThreadEvents> {
-		Ok(ThreadEvents::default())
+	async fn wait_events(
+		&self,
+		_: &Run,
+		_: i64,
+		_: &aidash_domain::WaitFilter,
+	) -> Result<WaitEvents> {
+		Ok(WaitEvents::default())
 	}
 	async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
 		Ok(0)
 	}
-	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save_run(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		if self
 			.0
 			.fail_save_event
 			.lock()
 			.unwrap()
-			.take_if(|kind| *kind == event)
+			.take_if(|kind| *kind == event.as_str())
 			.is_some()
 		{
 			return Err(Error::Unavailable("save failed".into()));
@@ -222,7 +232,7 @@ impl ExecutionStore for HarnessBackend {
 			.writes
 			.lock()
 			.unwrap()
-			.push((event.to_owned(), run.clone()));
+			.push((event.as_str().to_owned(), run.clone()));
 		Ok(())
 	}
 	async fn start_inference(&self, _: &Run, _: Uuid, _: InferenceAttemptId) -> Result<()> {

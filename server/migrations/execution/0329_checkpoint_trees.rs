@@ -11,8 +11,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0325_checkpoint_trees", "execution")
-		.add_dependency("execution", "0324_blob_deletion_fencing")
+	Migration::new("0329_checkpoint_trees", "execution")
+		.add_dependency("execution", "0328_blob_deletion_fencing")
 		.database_only(true)
 		.atomic(true)
 		// Capture provenance, fixed when the snapshot is saved (§2b).
@@ -34,6 +34,11 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::AddColumn {
 			table: "execution_layer_checkpoints".into(),
 			column: ColumnDefinition::new("space_ancestor_id", FieldType::Uuid),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AddColumn {
+			table: "execution_layer_checkpoints".into(),
+			column: ColumnDefinition::new("space_ancestor_seq", FieldType::BigInteger),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
@@ -418,8 +423,8 @@ pub(super) fn migration() -> Migration {
 			mysql_options: None,
 		})
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0325_checkpoint_trees.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0325_checkpoint_trees.sql").into()),
+			sql: include_str!("sql/forward/0329_checkpoint_trees.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0329_checkpoint_trees.sql").into()),
 		})
 		.add_operation(Operation::CreateNamedIndex {
 			table: "execution_task_capacity_waits".into(),

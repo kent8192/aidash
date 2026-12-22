@@ -237,7 +237,7 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 			&TEST_FIXTURE,
 			&stale,
 			stale_worker,
-			"execution.message_received",
+			aidash_domain::run_state::RunEventKind::MessageReceived,
 		)
 		.await
 		.unwrap_err();
@@ -911,7 +911,12 @@ async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.expect("the provider request included the reference");
 	let leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
@@ -963,7 +968,12 @@ async fn the_commit_fence_persists_the_completion_basis(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
@@ -1167,7 +1177,12 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
@@ -1334,7 +1349,12 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	let publish_worker = Uuid::new_v4();
@@ -1469,7 +1489,12 @@ async fn rejected_catchup_summary_consumes_one_step(
 		"run_message_summary_limit":8
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	assert!(
@@ -1538,7 +1563,12 @@ async fn empty_media_observation_consumes_a_step(
 		"observed_input_seq_before_response":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	assert!(
@@ -1612,7 +1642,12 @@ async fn reference_only_inputs_suppress_uninformed_tool_calls(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	f.store
@@ -1988,7 +2023,7 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 			&TEST_FIXTURE,
 			&leased,
 			worker,
-			"execution.message_summarized",
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
 		)
 		.await
 		.unwrap();
@@ -2016,7 +2051,7 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 			&TEST_FIXTURE,
 			&leased,
 			worker,
-			"execution.message_summarized",
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
 		)
 		.await
 		.unwrap();
@@ -2042,7 +2077,7 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 			&TEST_FIXTURE,
 			&leased,
 			worker,
-			"execution.message_summarized",
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
 		)
 		.await
 		.unwrap();

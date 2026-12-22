@@ -7978,7 +7978,12 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 		));
 	let failed = f
 		.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "execution.failed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::Failed,
+		)
 		.await
 		.unwrap();
 	assert_eq!(failed.phase(), RunPhase::Failed);

@@ -602,6 +602,7 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 			thread: Uuid::new_v4(),
 			publisher: Uuid::new_v4(),
 			sender: "feeder".into(),
+			request_id: None,
 		}],
 	);
 	progress
@@ -610,6 +611,7 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 	progress.pending_notices.push(PendingItemNotice {
 		recipient: Some("reader".into()),
 		messages: vec!["corrected".into()],
+		pieces: Vec::new(),
 	});
 	reset_attempt_progress(&mut progress, true);
 	assert!(progress.participant_outputs.is_empty());
@@ -619,6 +621,50 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 	reset_attempt_progress(&mut progress, false);
 	assert!(progress.pending_notices.is_empty());
 	assert_eq!(progress.files["reader"].len(), 1);
+}
+
+#[test]
+fn a_migrated_seat_keeps_its_open_ask_and_gets_its_files_again() {
+	let ask = |asker: &str| topology::work_queue::execution::OpenRequest {
+		request_id: format!("ask-{asker}"),
+		asker: asker.into(),
+		asker_task: Uuid::from_u128(1),
+		target: "reviewer".into(),
+		thread: "review".into(),
+		kind: topology::work_queue::execution::OpenRequestKind::Internal,
+		child_task_id: None,
+		files: None,
+	};
+	let mut progress = ItemExecutionProgress::from_execution(&ItemExecution::new(
+		"page",
+		1,
+		BTreeSet::from(["reader".into()]),
+	));
+	progress.open_requests = vec![ask("reader"), ask("checker")];
+	let source = Uuid::new_v4();
+	progress.delivered_files.insert(
+		"reader".into(),
+		vec![topology::work_queue::execution::Exchange {
+			source,
+			thread: Uuid::new_v4(),
+			publisher: Uuid::new_v4(),
+			sender: "feeder".into(),
+			request_id: None,
+		}],
+	);
+	// Another seat finished before the move and starts no Run.
+	let read = progress.delivered_files["reader"].clone();
+	progress.delivered_files.insert("done".into(), read.clone());
+	rebind_carried_seat(&mut progress, "reader", Uuid::from_u128(2));
+	assert_eq!(progress.files["reader"][0].source, source);
+	// Its files stay delivered: queued again, nobody would ever read them and
+	// the queue could not settle.
+	assert_eq!(progress.files.len(), 1);
+	assert_eq!(progress.delivered_files.len(), 1);
+	assert_eq!(progress.delivered_files["done"][0].source, read[0].source);
+	// Only the seat that bound again takes its Ask along.
+	assert_eq!(progress.open_requests[0].asker_task, Uuid::from_u128(2));
+	assert_eq!(progress.open_requests[1].asker_task, Uuid::from_u128(1));
 }
 
 #[rstest::rstest]

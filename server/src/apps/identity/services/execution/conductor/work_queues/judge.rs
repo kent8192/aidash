@@ -670,6 +670,29 @@ struct SettlementAttempt<'a> {
 	root_locked: &'a AtomicBool,
 }
 
+/// [`requests::hold_for_bind`](super::super::requests::hold_for_bind) with the
+/// same short wait as [`lock_and_load_state_for_settle`], because it takes the
+/// first Card lock of a finished judgment.
+async fn hold_for_bind_for_settle(
+	access: &mut Access,
+	root_thread_id: Uuid,
+	nonblocking_lock: bool,
+	attempt: SettlementAttempt<'_>,
+) -> Result<Option<super::super::requests::CardLedger>> {
+	if !nonblocking_lock && !crate::database::sweep::active() {
+		attempt.root_locked.store(true, Ordering::Relaxed);
+		return super::super::requests::hold_for_bind(&mut **access.tx, root_thread_id).await;
+	}
+	let previous =
+		crate::database::authority_change::current_setting(&mut **access.tx, "lock_timeout")
+			.await?;
+	teams::limit_root_lock(access, Some(attempt.deadline)).await?;
+	let held = super::super::requests::hold_for_bind(&mut **access.tx, root_thread_id).await?;
+	crate::database::authority_change::set_local(&mut **access.tx, "lock_timeout", previous)
+		.await?;
+	Ok(held)
+}
+
 /// Let a finished judgment wait briefly for the Card's writer lock (ADR 0222)
 /// even inside a sweep pass's 1 ms `lock_timeout`, then restore the prior
 /// transaction-local timeout before taking any subsequent lock.
@@ -844,6 +867,8 @@ async fn advance_under_lock_at(
 		let mut chosen: Option<JudgeCandidate> = None;
 		let result: Result<()> = crate::database::native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
+			let mut requests =
+				super::super::requests::hold_for_bind(&mut **access.tx, root_thread_id).await?;
 			let Some(mut state) =
 				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
 			else {
@@ -902,6 +927,13 @@ async fn advance_under_lock_at(
 			if !pass.selected.is_empty() {
 				if changed || pass.wake {
 					persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+					super::super::requests::settle_bind(
+						&f.store,
+						&mut **access.tx,
+						requests.as_mut(),
+						&mut state,
+					)
+					.await?;
 				}
 				return Ok(());
 			}
@@ -1873,6 +1905,7 @@ async fn process_cross_queue_handoff(
 		.map(|entry| super::Notice {
 			recipient: Some(entry.clone()),
 			messages: vec![cross.summary.clone()],
+			pieces: Vec::new(),
 		})
 		.collect::<Vec<_>>();
 	let targets = super::enqueue_pass_notices(
@@ -1888,6 +1921,7 @@ async fn process_cross_queue_handoff(
 			member: cross.source_member,
 			is_back: true,
 		}),
+		&[],
 	)
 	.await?;
 	if targets.is_empty() {
@@ -1944,7 +1978,7 @@ async fn next_judge_candidate_at(
 						if a.judge_retry_at.is_some_and(|retry_at| retry_at > now) {
 							return None;
 						}
-						if exec.phase == ItemPhase::JudgmentHold && a.judge_failures > 3 {
+						if exec.phase == ItemPhase::JudgmentHold && a.judge_exhausted() {
 							return None;
 						}
 					}
@@ -2667,6 +2701,9 @@ async fn apply_judgment_once(
 
 		let result: Result<()> = crate::database::native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
+			let mut requests =
+				hold_for_bind_for_settle(&mut access, root_thread_id, nonblocking_lock, attempt)
+					.await?;
 			let Some(mut state) = lock_and_load_state_for_settle(
 				&mut access,
 				root_thread_id,
@@ -3093,6 +3130,15 @@ async fn apply_judgment_once(
 			}
 
 			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+			if !should_complete_item {
+				super::super::requests::settle_bind(
+					&f.store,
+					&mut **access.tx,
+					requests.as_mut(),
+					&mut state,
+				)
+				.await?;
+			}
 
 			if should_complete_item {
 				let complete_key =
@@ -3140,7 +3186,11 @@ mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use crate::domain::TaskStatus;
-	use aidash_domain::topology::{self, work_queue::QueueItemStatus};
+	use aidash_domain::topology::{
+		self,
+		team::deadlock::{ProgressOwner, WaitNode},
+		work_queue::QueueItemStatus,
+	};
 	use std::collections::BTreeMap;
 
 	#[test]
@@ -4109,6 +4159,7 @@ mod tests {
 			model: None,
 			allowance: aidash_domain::subnodes::Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 		let spec = |id: &str| aidash_domain::topology::QueueItemSpec {
 			item_id: id.into(),
@@ -4583,6 +4634,25 @@ mod tests {
 			ItemPhase::JudgmentHold
 		);
 		assert!(final_saved.runtime.queues["pages"].state.items["p1"].judgment_hold);
+		// Only the Conductor moves the exhausted item now, so a Conductor
+		// waiting on it is refused; its sibling is still the queue's to judge.
+		let graph = super::super::card_liveness_wait_graph([&final_saved], &BTreeMap::new());
+		let item = |item_id: &str| WaitNode::QueueItem {
+			subnode: final_saved.subnode.map(|subnode| subnode.0),
+			queue: "pages".into(),
+			item_id: item_id.into(),
+		};
+		assert_eq!(
+			graph.owner(&item("p1")),
+			Some(&ProgressOwner::ConductorDispatch)
+		);
+		assert_eq!(graph.owner(&item("p2")), Some(&ProgressOwner::Runnable));
+		assert!(
+			!graph
+				.find_unresolvable_for_conductor_wait(&[item("p1")])
+				.missing_progress
+				.is_empty()
+		);
 		// Sibling p2 applied its own recheck exactly once without consuming a failure.
 		assert_eq!(
 			final_saved
@@ -4872,6 +4942,7 @@ mod tests {
 					participant: "reader".into(),
 					task: reader_task.id,
 					run: Some(reader_run.id),
+					external_agent: None,
 				},
 				"bind-reader-p1".into(),
 				None,

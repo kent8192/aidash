@@ -1,5 +1,7 @@
 #[path = "subnode_journal/compatibility.rs"]
 mod compatibility;
+#[path = "subnode_journal/conductor_requests.rs"]
+mod conductor_requests;
 #[path = "subnode_journal/model.rs"]
 mod model;
 
@@ -18,7 +20,9 @@ fn command(state: &State, change: Change) -> Command {
 			Route::Asked { from, .. }
 			| Route::Passed { from, .. }
 			| Route::Answered { from, .. }
-			| Route::PlanProposed { from, .. },
+			| Route::PlanProposed { from, .. }
+			| Route::TopologyRequested { from, .. }
+			| Route::ConductorAsked { from, .. },
 		) => Some(from),
 		Change::Enqueued { waiter, .. } => waiter.as_ref(),
 		_ => None,
@@ -705,6 +709,86 @@ fn breaking_a_loop_at_an_exit_point_replays_the_return() {
 	assert!(replayed.finished());
 }
 
+/// The Ask waits at a join until another Run passes its own work. The Journal still
+/// names the Run that wrote each text.
+#[test]
+fn an_ask_that_another_run_releases_keeps_its_author() {
+	let members = ["a", "b", "c", "d"];
+	let mut agents = members
+		.map(|id| json!({"id":id,"agent":"worker@1.0.0","why":"work"}))
+		.to_vec();
+	agents.push(json!({"id":"ext","external_agent":"claude-ext@1.0.0","why":"answer"}));
+	let link = |from: &str, to: &str, kind: &str| {
+		let mut link = json!({
+			"id":format!("{from}-{to}"), "participants":[from, to], "writers":[from, to],
+			"ask":[], "pass":[], "why":"work"
+		});
+		link[kind] = json!([[from, to]]);
+		link
+	};
+	let topology = json!({
+		"participants":agents,
+		"threads":[
+			link("a", "b", "pass"), link("a", "c", "pass"), link("a", "d", "pass"),
+			link("b", "ext", "pass"), link("c", "ext", "pass"), link("d", "ext", "ask"),
+		],
+		"entry_points":["a"], "exit_points":["d", "ext"], "why_entry_exit":"work",
+	});
+	let (mut s, mut events) = start_team(topology, &["a", "b", "c", "d", "ext"]);
+	let run = |index: u128| Uuid::from_u128(700 + index);
+	for (index, id) in (0..).zip(members) {
+		events.push(accept(
+			&mut s,
+			Change::RunBound {
+				participant: id.into(),
+				run: run(index),
+			},
+		));
+	}
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::HandedOff {
+			text: "start".into(),
+		}),
+	));
+	let pass = |from: &str| {
+		Change::Routed(Route::Passed {
+			from: from.into(),
+			text: format!("from {from}"),
+			choice: None,
+			max_rounds: 1,
+		})
+	};
+	events.push(accept(&mut s, pass("a")));
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::Asked {
+			request_id: Some("req-1".into()),
+			from: "d".into(),
+			thread: "d-ext".into(),
+			to: "ext".into(),
+			text: "q".into(),
+		}),
+	));
+	events.push(accept(&mut s, pass("b")));
+	assert_eq!(s.work.given("ext").count(), 0);
+	events.push(accept(&mut s, pass("c")));
+	let replayed = fold(&events).unwrap();
+	let given = replayed
+		.work
+		.given("ext")
+		.map(|given| (given.request, given.author))
+		.collect::<Vec<_>>();
+	assert_eq!(
+		given,
+		[
+			(Some("req-1"), Some(run(3))),
+			(None, Some(run(1))),
+			(None, Some(run(2))),
+		]
+	);
+}
+
 fn queue_attempt(s: &mut State, events: &mut Vec<Event>, i: usize) -> Change {
 	events.push(accept(
 		s,
@@ -1000,6 +1084,7 @@ fn proposal(text: &str) -> Change {
 		from: "a".into(),
 		proposal: Uuid::new_v4(),
 		reason: text.into(),
+		request_id: None,
 	})
 }
 
@@ -1313,6 +1398,7 @@ proptest! {
 				participant: "d".into(),
 				task: p_task,
 				run: Some(p_run),
+				external_agent: None,
 			});
 			item_runs.push((p_run, p_task));
 		}
@@ -1387,6 +1473,7 @@ proptest! {
 				participant: "d".into(),
 				task: p_task,
 				run: Some(p_run),
+				external_agent: None,
 			});
 			runs.push((p_run, p_task));
 		}
@@ -1552,6 +1639,7 @@ fn bind_seat(name: &str, task: Uuid, run: Uuid) -> Change {
 		participant: name.into(),
 		task,
 		run: Some(run),
+		external_agent: None,
 	}
 }
 
@@ -1693,6 +1781,7 @@ fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
 	exec.pending_notices.push(PendingItemNotice {
 		recipient: Some("d".into()),
 		messages: vec!["corrected".into()],
+		pieces: Vec::new(),
 	});
 	let progress = ItemProgress {
 		revision: s.revision,
@@ -1827,6 +1916,7 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 			participant: "d".into(),
 			task: pt,
 			run: Some(pr1),
+			external_agent: None,
 		},
 	);
 	let mut exec = topology::work_queue::execution::ItemExecution::new(
@@ -1843,6 +1933,7 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 			thread: "d-c".into(),
 			kind: topology::work_queue::execution::OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		});
 	let qs_rev = qs.revision;
 	accept(

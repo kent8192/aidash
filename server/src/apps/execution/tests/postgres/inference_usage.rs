@@ -482,7 +482,12 @@ async fn terminal_failure_closes_only_unsettled_run_usage(
 
 	run.state = aidash_server::domain::RunState::Failed(aidash_server::domain::TerminalState {});
 	store
-		.save_run(&ACME, &run, token, "execution.failed")
+		.save_run(
+			&ACME,
+			&run,
+			token,
+			aidash_domain::run_state::RunEventKind::Failed,
+		)
 		.await
 		.unwrap();
 
@@ -1029,7 +1034,12 @@ async fn summary_dispatch_proof_is_atomic_and_independent_from_compaction_outcom
 				})),
 			));
 			store
-				.save_run(&ACME, &response, token, "model.completed")
+				.save_run(
+					&ACME,
+					&response,
+					token,
+					aidash_domain::run_state::RunEventKind::ModelCompleted,
+				)
 				.await
 				.unwrap();
 		} else {

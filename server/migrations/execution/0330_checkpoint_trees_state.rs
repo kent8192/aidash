@@ -1,12 +1,12 @@
 // reinhardt-migration-source: 1
 // ORM state for Checkpoint Trees (ADR 0255). Physical defaults,
 // foreign keys, CHECKs, indexes and the capacity wait columns (which no model
-// maps) live in 0325_checkpoint_trees.
+// maps) live in 0329_checkpoint_trees.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0326_checkpoint_trees_state", "execution")
-		.add_dependency("execution", "0325_checkpoint_trees")
+	Migration::new("0330_checkpoint_trees_state", "execution")
+		.add_dependency("execution", "0329_checkpoint_trees")
 		.state_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
@@ -30,6 +30,12 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::AddColumn {
 			table: "execution_layer_checkpoints".into(),
 			column: ColumnDefinition::new("space_ancestor_id", FieldType::Uuid)
+				.with_not_null(false),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AddColumn {
+			table: "execution_layer_checkpoints".into(),
+			column: ColumnDefinition::new("space_ancestor_seq", FieldType::BigInteger)
 				.with_not_null(false),
 			mysql_options: None,
 		})

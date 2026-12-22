@@ -9,7 +9,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { requestText } from "./collaboration/browser-handover-model";
+import { elicitationMessage } from "./collaboration/elicitation";
 import {
   Bell,
   CalendarX2,
@@ -287,7 +287,7 @@ function frame(
           : request.kind === "APPROVAL_REQUIRED"
             ? "approval"
             : "input",
-      detail: requestText(request).slice(0, 180),
+      detail: elicitationMessage(request).slice(0, 180),
       threadTitle:
         node === data.deployment.id
           ? (data.threads.find((thread) => thread.id === request.thread_id)

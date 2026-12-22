@@ -120,9 +120,11 @@ impl WorkQueueState {
 		};
 		let end = match row.status {
 			QueueItemStatus::Running => None,
-			// The outage or the sign-in holds the whole queue, and the same
-			// attempt goes on after it.
-			QueueItemStatus::WaitingOutage => return Ok(()),
+			// The item waits for an external account or for the end of an outage, and
+			// the same attempt goes on after it.
+			QueueItemStatus::WaitingSignIn
+			| QueueItemStatus::WaitingApiKey
+			| QueueItemStatus::WaitingOutage => return Ok(()),
 			QueueItemStatus::Pending | QueueItemStatus::NeedsReconciliation => {
 				if let Some(SampleProgress::Running(attempt_id)) = seen.gate.sample_progress() {
 					seen.tell(&PilotGateInput::AttemptEnded {
@@ -375,12 +377,15 @@ mod tests {
 		assert!((4..=11).all(|n| !queue.item_admitted(&id(n), t(9))));
 	}
 
-	#[test]
-	fn a_returned_sample_uses_no_repair_and_stays_the_sample() {
+	#[rstest]
+	#[case(QueueItemStatus::WaitingOutage)]
+	#[case(QueueItemStatus::WaitingSignIn)]
+	#[case(QueueItemStatus::WaitingApiKey)]
+	fn a_returned_sample_uses_no_repair_and_stays_the_sample(#[case] waiting: QueueItemStatus) {
 		let mut queue = bulk();
 		set(&mut queue, 1, QueueItemStatus::Running);
 		observe(&mut queue, MOVED, "collector", t(1));
-		set(&mut queue, 1, QueueItemStatus::WaitingOutage);
+		set(&mut queue, 1, waiting);
 		assert!(observe(&mut queue, MOVED, "collector", t(2)).is_empty());
 		queue.items.get_mut(&id(1)).unwrap().status = QueueItemStatus::Pending;
 		observe(&mut queue, MOVED, "collector", t(3));

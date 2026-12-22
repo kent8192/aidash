@@ -263,6 +263,38 @@ pub(crate) async fn read(
 	}
 }
 
+/// The Drive file an External Agent seat's item declares as input, read as the
+/// seat's own Run. Like `file_read`, it records what the Run depends on.
+pub(crate) async fn seat_file(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	node: &str,
+	path: &str,
+) -> Result<(db::Grant, db::Entry)> {
+	if !run.is_local(store.deployment.as_str()) {
+		return Err(Error::Forbidden);
+	}
+	let node = store.deployment.parse_tool_node(node)?;
+	let (drive, grant) = db::drive(access, &node, false).await?;
+	let (version, _) =
+		super::dependencies::version(access, run, &drive, &grant, None, false).await?;
+	let path = aidash_domain::drive::path(path)?;
+	let entry = db::file(access, &drive, &grant, path, Some(version)).await?;
+	super::dependencies::record(
+		access,
+		run,
+		&drive,
+		path,
+		version,
+		false,
+		std::slice::from_ref(&entry),
+	)
+	.await?;
+	db::record_reads(access, run, [entry.id]).await?;
+	Ok((grant, entry))
+}
+
 /// Return the effective start relative to the fetched window and a complete UTF-8 slice.
 fn drive_text_range(
 	bytes: &[u8],

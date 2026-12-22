@@ -18,14 +18,14 @@ use crate::apps::execution::repositories::{
 };
 use crate::apps::{
 	execution::{
-		models::{subnode_journal::batch, task_pods::LayerCheckpoint},
+		models::{CardHead, subnode_journal::batch, task_pods::LayerCheckpoint},
 		repositories::work_queue_signals,
 	},
 	workspaces::{
 		models::Message,
 		repositories::{
 			goals,
-			lineage::outputs::{self, Output, Place},
+			lineage::outputs::{self, Output, Place, SpaceBaseAt},
 		},
 	},
 };
@@ -315,6 +315,11 @@ struct Inputs {
 	/// The Space Base a root Task's starting snapshot was built over, when
 	/// that is not the Layer's base.
 	space_ancestor: Option<SpaceBaseVersion>,
+	/// That Space Base with the Folds it rests on.
+	rests_on: Option<SpaceBaseAt>,
+	/// The paths that Folds published since; none for a child, which publishes
+	/// nothing to the Space.
+	published_since: BTreeSet<String>,
 	inherited: Option<SpaceBaseVersion>,
 	children: Vec<stint::ChildInput>,
 	agents: BTreeSet<String>,
@@ -365,6 +370,9 @@ impl Inputs {
 			&& self.lower.id == other.lower.id
 			&& self.prior.id == other.prior.id
 			&& id(&self.space_ancestor) == id(&other.space_ancestor)
+			// The same version returns after other Folds, but not the same files.
+			&& self.rests_on == other.rests_on
+			&& self.published_since == other.published_since
 			&& id(&self.inherited) == id(&other.inherited)
 			&& stint::same_children(&self.children, &other.children)
 			&& self.agents == other.agents
@@ -484,6 +492,11 @@ async fn publish(
 	};
 	let merge_ancestor = space_ancestor.as_ref().unwrap_or(ancestor);
 	let mut accepted = BTreeSet::new();
+	// Files the Task wrote with the content they had before. Nobody published those of
+	// the first set meanwhile; those of the second are files of others now, maybe with
+	// the same content again.
+	let mut kept = BTreeSet::new();
+	let mut overtaken = BTreeSet::new();
 	let mut conflicts = Vec::new();
 	let mut receipt = BTreeMap::new();
 	// Apply deletions before file/directory replacements.
@@ -524,6 +537,13 @@ async fn publish(
 		};
 		let mut loaded = Loaded(BTreeMap::new());
 		let last_writer = p.starts_with("shared/") || scope.plugin_data(&p);
+		if ours == base {
+			if theirs == base && !inputs.published_since.contains(&p) {
+				kept.insert(p.clone());
+			} else if !last_writer {
+				overtaken.insert(p.clone());
+			}
+		}
 		if !last_writer
 			&& base != ours
 			&& theirs != base
@@ -588,7 +608,7 @@ async fn publish(
 		}
 	}
 	let outputs = accepted
-		.iter()
+		.difference(&overtaken)
 		.filter_map(|path| {
 			let digest = current.get(path)?.to_string();
 			Some(Output {
@@ -597,6 +617,7 @@ async fn publish(
 					None => Place::SpaceBase {
 						space_id: inputs.prior.scratch_space_id,
 						path: path.clone(),
+						unchanged_in: inputs.rests_on.filter(|_| kept.contains(path)),
 					},
 				},
 				digest: Some(digest),
@@ -913,11 +934,11 @@ pub(crate) async fn complete(
 		// A parent may have delegated all work without ever provisioning a
 		// Pod. A Space without a current base folds over the one its child
 		// started from.
-		let base = match bases::current_version(&mut **tx, space).await? {
-			Some(version) => version,
+		let (ancestor, base) = match bases::current_version(&mut **tx, space).await? {
+			Some(version) => (SpaceAncestor::current(tx, &version).await?, version),
 			None => {
-				let ancestor = child.space_ancestor_id.unwrap_or(child.base_version_id);
-				stint::version(tx, ancestor).await?
+				let ancestor = SpaceAncestor::of(child);
+				(ancestor, stint::version(tx, ancestor.id).await?)
 			}
 		};
 		let mut logical = new_layer(
@@ -925,7 +946,7 @@ pub(crate) async fn complete(
 			&tenant,
 			space,
 			task.id,
-			base.id,
+			ancestor,
 			&base,
 			None,
 			0,
@@ -971,6 +992,30 @@ pub(crate) const NOT_FOLDED: &str = "its changes were not folded";
 /// after its Fold (ADR 0209, ADR 0211), so whoever ends the Fold settles it.
 pub(crate) async fn settles_item(tx: &mut Transaction, task: Uuid) -> Result<bool> {
 	Ok(work_queue_signals::queue_item_root(tx, task).await? == Some(task))
+}
+
+/// Take the right to write the Card that the Work Queue item of `task` belongs to,
+/// before the Space: a Participant that completes takes both in this order, and
+/// [`settle_item`] writes the Card at the end. No other Fold writes a Card.
+async fn lock_item_card(tx: &mut Transaction, task: Uuid) -> Result<()> {
+	if !settles_item(tx, task).await? {
+		return Ok(());
+	}
+	// An item's own Task lives on the Card's Thread.
+	let card: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column("thread_id")
+			.from("tasks")
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	if let Some(card) = card {
+		// A Card that is gone has nothing to write, which settling finds as well.
+		CardHead::lock(&mut **tx, card).await?;
+	}
+	Ok(())
 }
 
 /// Settle the Work Queue item of `task` in the transaction that ended its
@@ -1296,10 +1341,11 @@ enum Step {
 async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) -> Result<Step> {
 	let tenant = initial.tenant.as_str();
 	let space = initial.scratch_space_id;
-	let tx = store
+	let mut tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
+	lock_item_card(&mut tx, initial.task_id).await?;
 	let mut locked = Locked::space(tx, tenant, space).await?;
 	let tx = locked.tx();
 	let Some(task): Option<Task> = crate::database::query_as(
@@ -1400,6 +1446,11 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 		}
 		_ => None,
 	};
+	let published_since = if task.parent_id.is_none() {
+		outputs::space_files_since(&mut **tx, tenant, space, layer.space_ancestor_seq).await?
+	} else {
+		BTreeSet::new()
+	};
 	let inherited = match layer.inherited_version_id {
 		Some(id) => Some(stint::version(tx, id).await?),
 		None => None,
@@ -1422,6 +1473,8 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 		lower: stint::version(tx, layer.base_version_id).await?,
 		prior,
 		space_ancestor,
+		rests_on: unchanged::space_base_at(layer),
+		published_since,
 		inherited,
 		children: stint::child_inputs(tx, &waiting).await?,
 		agents,
@@ -1640,13 +1693,23 @@ pub(super) async fn request_copy_if_needed(
 
 type ChildBase = std::result::Result<
 	(
-		Uuid,
+		SpaceAncestor,
 		SpaceBaseVersion,
 		Option<SpaceBaseVersion>,
 		Option<String>,
 	),
 	PlacementWait,
 >;
+
+/// The Space Base under a copy of `layer`. A Rebase since the capture may have
+/// moved the Layer to another one. While it lies over the same version, the
+/// Layer knows the last Fold that brought that version back.
+fn captured_ancestor(layer: &TaskLayer, captured: Option<SpaceAncestor>) -> SpaceAncestor {
+	let now = SpaceAncestor::of(layer);
+	captured
+		.filter(|captured| captured.id != now.id)
+		.unwrap_or(now)
+}
 
 /// Build the private work manifest over the parent's pinned ancestor. New Tasks
 /// reference this detached version and never promote it to current for the Space.
@@ -1668,6 +1731,7 @@ pub(super) async fn child_base(
 		.cloned()
 		.ok_or_else(|| Error::Invalid("missing DeploymentId in Locked".into()))?;
 	let tx = locked.tx();
+	let current = SpaceAncestor::current(tx, &base).await?;
 	let parent = crate::database::native::query_scalar::<Option<Uuid>>(
 		&Query::select()
 			.column("parent_id")
@@ -1687,10 +1751,10 @@ pub(super) async fn child_base(
 		{
 			return snapshot_of(locked, tenant, space, task, source, base, true).await;
 		}
-		return Ok(Ok((base.id, base, None, None)));
+		return Ok(Ok((current, base, None, None)));
 	};
 	if remote_with(&deployment, tx, task).await? {
-		return Ok(Ok((base.id, base, None, None)));
+		return Ok(Ok((current, base, None, None)));
 	}
 	match retry_source(tx, task, parent, space).await? {
 		RetrySource::None => {}
@@ -1709,7 +1773,7 @@ pub(super) async fn child_base(
 						None => None,
 					};
 					return Ok(Ok((
-						layer.space_ancestor_id.unwrap_or(layer.base_version_id),
+						SpaceAncestor::of(&layer),
 						version,
 						inherited,
 						Some("This retry continues from the previous attempt's saved tree; its Task Layer volume was released.".into()),
@@ -1717,7 +1781,7 @@ pub(super) async fn child_base(
 				}
 			}
 			return Ok(Ok((
-				base.id,
+				current,
 				base,
 				None,
 				Some(format!(
@@ -1728,7 +1792,6 @@ pub(super) async fn child_base(
 		RetrySource::Layer(found) => {
 			let (_, layer) = *found;
 			inspection::require_complete(&layer)?;
-			let space_ancestor = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
 			match inherit::from_layer(locked, tenant, space, task, &layer).await? {
 				inherit::Inherited::Adopted {
 					work,
@@ -1736,7 +1799,7 @@ pub(super) async fn child_base(
 					space_ancestor: captured,
 				} => {
 					return Ok(Ok((
-						captured.unwrap_or(space_ancestor),
+						captured_ancestor(&layer, captured),
 						work,
 						Some(inherited),
 						Some("This Task continues from the previous attempt's Task Layer.".into()),
@@ -1751,14 +1814,14 @@ pub(super) async fn child_base(
 			};
 			if let Some(version) = recovered {
 				return Ok(Ok((
-					space_ancestor,
+					SpaceAncestor::of(&layer),
 					version,
 					None,
 					Some("The previous attempt's Task Layer could not be read, so this retry continues from its last verified checkpoint.".into()),
 				)));
 			}
 			return Ok(Ok((
-				base.id,
+				current,
 				base,
 				None,
 				Some("The previous attempt's Task Layer could not be read and has no verified checkpoint; this retry starts from an empty base.".into()),
@@ -1782,12 +1845,7 @@ pub(super) async fn child_base(
 				Some(id) => Some(stint::version(tx, id).await?),
 				None => None,
 			};
-			return Ok(Ok((
-				layer.space_ancestor_id.unwrap_or(version.id),
-				version,
-				inherited,
-				None,
-			)));
+			return Ok(Ok((SpaceAncestor::of(&layer), version, inherited, None)));
 		}
 		let (ancestor, version, inherited, notice) =
 			match snapshot_of(locked, tenant, space, task, source, base, true).await? {
@@ -1874,11 +1932,8 @@ async fn snapshot_of(
 					inherited,
 					space_ancestor,
 				} => {
-					let space_ancestor = space_ancestor
-						.or(source_layer.space_ancestor_id)
-						.unwrap_or(source_layer.base_version_id);
 					return Ok(Ok((
-						space_ancestor,
+						captured_ancestor(source_layer, space_ancestor),
 						work,
 						Some(inherited),
 						announce.then(|| {
@@ -1914,7 +1969,7 @@ async fn snapshot_of(
 				None => None,
 			};
 			return Ok(Ok((
-				layer.space_ancestor_id.unwrap_or(layer.base_version_id),
+				SpaceAncestor::of(&layer),
 				version,
 				inherited,
 				Some(format!(
@@ -1924,7 +1979,7 @@ async fn snapshot_of(
 		}
 	}
 	Ok(Ok((
-		base.id,
+		SpaceAncestor::current(tx, &base).await?,
 		base,
 		None,
 		announce.then(|| {

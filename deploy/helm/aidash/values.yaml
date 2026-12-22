@@ -316,6 +316,15 @@ execution:
       gatewayIP: ""
       gatewayPort: 0
       gatewayOrigin: ""
+      # How a job will copy a profile: serialized, csi_clone or snapshotter_pod.
+      # It has no effect yet. Every job uses the master profile, because nothing
+      # stores ACP sessions across Pods (ADR 0252).
+      snapshotStrategy: serialized
+      # Harnesses with a recorded test that a refresh from a copied token does
+      # not invalidate the master profile. None has one yet.
+      snapshotHarnesses: []
+      # How long a clone may take to bind, or a copy to finish.
+      snapshotWaitSeconds: 120
     # Build from the trusted ref, never the deployed PR source.
     image: aidash-runner:0.1.0
     existingSecret: ""

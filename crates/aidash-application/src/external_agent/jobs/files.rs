@@ -3,7 +3,7 @@ use crate::{
 	Error, Result,
 	capabilities::{files, pod::files as scratch},
 	ports::capabilities::{
-		files::FileScopePort, pod_operations::PodContext,
+		execution_pod::ManifestFile, files::FileScopePort, pod_operations::PodContext,
 		reconciliation::OperationReconciliationRepository, runner::RunnerTransport,
 	},
 };
@@ -32,36 +32,30 @@ pub struct ResolvedMaterial {
 	pub file: TransferFile,
 }
 
-pub async fn resolve(
-	scope: &mut dyn FileScopePort,
-	run: &RunMetadata,
-	source: Material,
-) -> Result<ResolvedMaterial> {
-	let area = scope.for_run(run).await?;
-	scope.authorize(&area, "file.read").await?;
-	let (id, path, digest, size) = match &source {
-		Material::File {
-			file_id,
-			expected_digest,
-		} => {
-			let file = mounted(scope, run, &area, *file_id).await?;
-			if &file.digest != expected_digest {
-				return Err(Error::Conflict("FILE_CHANGED".into()));
-			}
-			(file.file_id, file.path, file.digest, file.size)
-		}
+/// A Scratch Space file at the version a manifest listed. The same version always
+/// gets the same ID, so an admission that runs again asks for the same files.
+pub fn scratch_material(file: ManifestFile) -> Result<ResolvedMaterial> {
+	let key = Sha256::digest(format!("{}\n{}", file.sha256, file.path));
+	let id = Uuid::from_slice(&key[..16]).expect("16 bytes");
+	at(
 		Material::Scratch {
-			path,
-			expected_digest,
-		} => {
-			let pod = scope.pod(run).await?.ok_or_else(unavailable)?;
-			let file = scratch::snapshot_file(&pod, path).await?;
-			if &file.sha256 != expected_digest {
-				return Err(Error::Conflict("FILE_CHANGED".into()));
-			}
-			(Uuid::new_v4(), file.path, file.sha256, file.size)
-		}
-	};
+			path: file.path.clone(),
+			expected_digest: file.sha256.clone(),
+		},
+		id,
+		&file.path,
+		file.sha256,
+		file.size,
+	)
+}
+
+fn at(
+	source: Material,
+	id: Uuid,
+	path: &str,
+	digest: String,
+	size: u64,
+) -> Result<ResolvedMaterial> {
 	let name = path.rsplit('/').next().expect("file path");
 	let path = format!("materials/{id}/{name}");
 	validate_path(&path)?;
@@ -74,6 +68,50 @@ pub async fn resolve(
 			size,
 		},
 	})
+}
+
+pub async fn resolve(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	source: Material,
+) -> Result<ResolvedMaterial> {
+	let area = scope.for_run(run).await?;
+	scope.authorize(&area, "file.read").await?;
+	match &source {
+		Material::File {
+			file_id,
+			expected_digest,
+		} => {
+			let file = mounted(scope, run, &area, *file_id).await?;
+			if &file.digest != expected_digest {
+				return Err(Error::Conflict("FILE_CHANGED".into()));
+			}
+			at(source, file.file_id, &file.path, file.digest, file.size)
+		}
+		Material::Scratch {
+			path,
+			expected_digest,
+		} => {
+			let pod = scope.pod(run).await?.ok_or_else(unavailable)?;
+			let file = scratch::snapshot_file(&pod, path).await?;
+			if &file.sha256 != expected_digest {
+				return Err(Error::Conflict("FILE_CHANGED".into()));
+			}
+			scratch_material(file)
+		}
+		Material::Attachment {
+			expected_digest, ..
+		}
+		| Material::Drive {
+			expected_digest, ..
+		} => {
+			let file = scope.seat_file(run, &source).await?;
+			if &file.digest != expected_digest {
+				return Err(Error::Conflict("FILE_CHANGED".into()));
+			}
+			at(source, file.id, &file.path, file.digest, file.size)
+		}
+	}
 }
 
 async fn mounted(
@@ -166,6 +204,25 @@ pub async fn prepare_part(
 				offset,
 			})
 		}
+		Material::Attachment {
+			expected_digest, ..
+		}
+		| Material::Drive {
+			expected_digest, ..
+		} => {
+			let file = scope.seat_file(run, &material.source).await?;
+			if &file.digest != expected_digest || file.size != size {
+				return Err(Error::Conflict("FILE_CHANGED".into()));
+			}
+			if remaining == 0 {
+				return Ok(MaterialPartPlan::Ready(Vec::new()));
+			}
+			Ok(MaterialPartPlan::Ready(
+				scope
+					.seat_file_part(run, &material.source, offset, remaining.min(4 << 20))
+					.await?,
+			))
+		}
 	}
 }
 
@@ -189,7 +246,7 @@ pub async fn finish_part(plan: MaterialPartPlan) -> Result<Vec<u8>> {
 			}
 			scratch::read_part(
 				&pod,
-				&crate::ports::capabilities::execution_pod::ManifestFile {
+				&ManifestFile {
 					path,
 					size,
 					sha256: expected_digest,
@@ -246,4 +303,30 @@ pub(super) async fn upload(
 
 fn unavailable() -> Error {
 	Error::Conflict("Scratch Space is unavailable".into())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn listed(path: &str, version: char) -> ManifestFile {
+		serde_json::from_value(json!({
+			"path": path, "size": 3, "sha256": version.to_string().repeat(64),
+		}))
+		.unwrap()
+	}
+
+	#[test]
+	fn one_version_of_a_scratch_file_is_always_the_same_material() {
+		let first = scratch_material(listed("out/a.md", 'a')).unwrap();
+		let again = scratch_material(listed("out/a.md", 'a')).unwrap();
+		assert_eq!(first.file.id, again.file.id);
+		assert_eq!(first.file.path, again.file.path);
+		assert!(first.file.path.ends_with("/a.md"), "{}", first.file.path);
+		for other in [listed("out/a.md", 'b'), listed("in/a.md", 'a')] {
+			let other = scratch_material(other).unwrap();
+			assert_ne!(first.file.id, other.file.id);
+			assert_ne!(first.file.path, other.file.path);
+		}
+	}
 }

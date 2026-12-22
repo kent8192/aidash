@@ -121,6 +121,7 @@ async fn multifile_correction_taints_only_targeted_file_consumer(
 		root_task,
 		&DeliverableBinding::DriveVersion {
 			deliverable_id: d_a,
+			published_by: prod_attempt,
 			drive_id,
 			version: 1,
 			normalized_path: "a.csv".into(),
@@ -135,6 +136,7 @@ async fn multifile_correction_taints_only_targeted_file_consumer(
 		root_task,
 		&DeliverableBinding::DriveVersion {
 			deliverable_id: d_b,
+			published_by: prod_attempt,
 			drive_id,
 			version: 1,
 			normalized_path: "b.csv".into(),
@@ -318,6 +320,7 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 		root_task,
 		&DeliverableBinding::DriveVersion {
 			deliverable_id: d1,
+			published_by: attempt,
 			drive_id: Uuid::new_v4(),
 			version: 1,
 			normalized_path: "facts/input.csv".into(),
@@ -707,6 +710,7 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 		root_task,
 		&DeliverableBinding::DriveVersion {
 			deliverable_id: unreadable,
+			published_by: p2.producer_attempt(),
 			drive_id: Uuid::new_v4(),
 			version: 1,
 			normalized_path: "gone.csv".into(),
@@ -1528,6 +1532,112 @@ async fn attachment_row(
 	id
 }
 
+/// The Space Base that a Task takes now.
+async fn space_base_of(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space_id: Uuid,
+) -> outputs::SpaceBaseAt {
+	let seq = outputs::last_space_file_in(tx, tenant, space_id)
+		.await
+		.unwrap()
+		.expect("a Fold published into the Space");
+	outputs::SpaceBaseAt { space_id, seq }
+}
+
+/// Three Tasks publish X, then Y, then X again at one path of the Space Base. The
+/// last X is a new file, and whoever leaves the path alone has the X of the Base it
+/// started from.
+#[rstest]
+#[tokio::test]
+async fn a_file_that_returns_to_the_space_base_is_another_deliverable(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-returns").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "X, Y, X").await;
+	let (elsewhere, other_run) = env.seed_conducted_card(&mut tx, "Another Card").await;
+	let space_id = Uuid::new_v4();
+	let file = |place: outputs::Place, content: &str| outputs::Output {
+		place,
+		digest: Some(content.repeat(64)),
+		bytes: Some(1),
+	};
+	let folded = || outputs::Place::SpaceBase {
+		space_id,
+		path: "out/a.csv".into(),
+		unchanged_in: None,
+	};
+	let taken = |unchanged_in: Option<outputs::SpaceBaseAt>| outputs::Place::Sandbox {
+		path: "out/a.csv".into(),
+		attached: None,
+		unchanged_in,
+	};
+	let mut folds = Vec::new();
+	for (thread, root, content) in [
+		(card, root_run.task_id, "a"),
+		(card, root_run.task_id, "b"),
+		(card, root_run.task_id, "a"),
+		(elsewhere, other_run.task_id, "a"),
+	] {
+		let (task, run) = producing_task(&env, &mut tx, thread, root).await;
+		// Its layer changed the path, so what it attaches is its own file, although
+		// an earlier Base had the same one there.
+		let own = outputs::record_in(
+			tx.as_mut(),
+			&env.tenant,
+			task.id,
+			Some(run.id),
+			&[file(taken(None), content)],
+		)
+		.await
+		.unwrap();
+		let published = outputs::record_in(
+			tx.as_mut(),
+			&env.tenant,
+			task.id,
+			Some(run.id),
+			&[file(folded(), content)],
+		)
+		.await
+		.unwrap();
+		assert_eq!(own, published);
+		folds.push((
+			published[0],
+			space_base_of(tx.as_mut(), &env.tenant, space_id).await,
+		));
+	}
+	let ids: BTreeSet<_> = folds.iter().map(|(id, _)| *id).collect();
+	assert_eq!(ids.len(), folds.len());
+	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_run.task_id)
+		.await
+		.unwrap();
+	assert_eq!(graph.derived_from(folds[2].0).count(), 0);
+
+	let (reader, run) = producing_task(&env, &mut tx, card, root_run.task_id).await;
+	let mut read = Vec::new();
+	for fold in [0, 2, 3] {
+		read.extend(
+			outputs::record_in(
+				tx.as_mut(),
+				&env.tenant,
+				reader.id,
+				Some(run.id),
+				&[file(taken(Some(folds[fold].1)), "a")],
+			)
+			.await
+			.unwrap(),
+		);
+	}
+	assert_eq!(read[..2], [folds[0].0, folds[2].0]);
+	assert!(
+		!ids.contains(&read[2]),
+		"another Card's file has its own log"
+	);
+	tx.commit().await.unwrap();
+}
+
 /// The Root answers for a file it publishes or attaches although a Task that has
 /// left the plan made it. One it only passed on in a Message is not its answer.
 #[rstest]
@@ -1552,6 +1662,7 @@ async fn the_root_answers_for_files_it_hands_on_from_a_retired_task(
 		place: outputs::Place::SpaceBase {
 			space_id,
 			path: path.into(),
+			unchanged_in: None,
 		},
 		digest: Some(content.repeat(64)),
 		bytes: Some(1),
@@ -1565,6 +1676,7 @@ async fn the_root_answers_for_files_it_hands_on_from_a_retired_task(
 	)
 	.await
 	.unwrap();
+	let base = space_base_of(tx.as_mut(), &env.tenant, space_id).await;
 	let retired = PlanEntry {
 		retired: Some("No longer needed".into()),
 		..finished_entry("collect")
@@ -1586,6 +1698,7 @@ async fn the_root_answers_for_files_it_hands_on_from_a_retired_task(
 			path: "out/b.csv",
 			digest: &"b".repeat(64),
 			bytes: 1,
+			unchanged_in: Some(base),
 			thread: card,
 			attachment,
 		},
@@ -1609,10 +1722,11 @@ async fn the_root_answers_for_files_it_hands_on_from_a_retired_task(
 
 	// It publishes `a.csv` as it lies in the Space Base.
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
-	let published = crate::apps::drives::repository::publish_test_files(
+	let published = crate::apps::drives::repository::publish_test_files_of(
 		&mut access,
 		Some((root_task, root_run.id)),
 		&[("out/a.csv", 'a')],
+		Some(base),
 	)
 	.await;
 	let mut publishing = answer(root_task);
@@ -1679,6 +1793,85 @@ async fn the_root_answers_for_files_it_hands_on_from_a_retired_task(
 	access.finish(Ok::<_, Error>(())).await.unwrap();
 }
 
+/// A Task publishes the file of another one to the path of that one's own file. A
+/// Message still names what its author published there.
+#[rstest]
+#[tokio::test]
+async fn a_message_names_what_its_own_author_published(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-publisher").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "Two publishers").await;
+	let root_task = root_run.task_id;
+	let (author, author_run) = producing_task(&env, &mut tx, card, root_task).await;
+	let (other, other_run) = producing_task(&env, &mut tx, card, root_task).await;
+	let attachment = attachment_row(tx.as_mut(), &env.tenant, card, 'a').await;
+	outputs::record_attached_in(
+		tx.as_mut(),
+		&env.tenant,
+		&outputs::AttachedFile {
+			task: author.id,
+			run: Some(author_run.id),
+			path: "x.csv",
+			digest: &"a".repeat(64),
+			bytes: 1,
+			unchanged_in: None,
+			thread: card,
+			attachment,
+		},
+	)
+	.await
+	.unwrap();
+	let drive_id = Uuid::new_v4();
+	let copy = outputs::Source::Attachment(attachment);
+	let mut published = Vec::new();
+	for (task, run, version, content, source) in [
+		(author.id, author_run.id, 1, "b", None),
+		(other.id, other_run.id, 2, "a", Some(copy)),
+	] {
+		let file = outputs::Output {
+			place: outputs::Place::Drive {
+				drive_id,
+				version,
+				path: "pub/a.csv".into(),
+				source,
+			},
+			digest: Some(content.repeat(64)),
+			bytes: Some(1),
+		};
+		published.extend(
+			outputs::record_in(tx.as_mut(), &env.tenant, task, Some(run), &[file])
+				.await
+				.unwrap(),
+		);
+	}
+	for (key, run, named) in [
+		("author", author_run.id, published[0]),
+		("other", other_run.id, published[1]),
+	] {
+		let note = Message::insert_fixture(
+			tx.as_mut(),
+			card,
+			"research",
+			"pub/a.csv is ready.",
+			key,
+			Some(run),
+		)
+		.await
+		.unwrap();
+		let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+			.await
+			.unwrap();
+		assert_eq!(
+			graph.produced()[&published[1]].producer_task(),
+			author.id.to_string(),
+			"the copy is still the author's file"
+		);
+		assert_eq!(graph.handed_over(note.id), BTreeSet::from([named]), "{key}");
+	}
+	tx.commit().await.unwrap();
+}
+
 /// Work that rests on one file of an attempt is held for that file only, wherever
 /// the file was used.
 #[rstest]
@@ -1708,6 +1901,9 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 	publish("out/b.csv", 'b').await;
 	publish("報告.csv", '1').await;
 	publish("最終報告.csv", '2').await;
+	publish("最終 報告.csv", '3').await;
+	publish("out/summary.csv", '4').await;
+	publish("csv format", '5').await;
 
 	// A note hands over the file it names, although the Run had made both.
 	let mut tx = env.begin().await;
@@ -1749,23 +1945,49 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 		BTreeSet::from([a])
 	);
 
-	// The name of one file ends with the whole name of another one. Only the
-	// longer one is written here.
-	let longer = published("最終報告.csv");
-	let named = Message::insert_fixture(
-		tx.as_mut(),
-		card,
-		"research",
-		"「最終報告.csv」を確認してください。",
-		"longer-file",
-		Some(run.id),
-	)
-	.await
-	.unwrap();
-	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+	// The name of one file ends with the whole name of another one. The longer one
+	// is meant wherever it is written, even if the text goes on there, and a name
+	// with a space is clear in quotes only.
+	for (n, (text, files)) in [
+		(
+			"「最終報告.csv」を確認してください。",
+			&["最終報告.csv"][..],
+		),
+		("成果物は最終 報告.csv。", &[][..]),
+		("最終 報告.csv.bak は古いものです。", &[][..]),
+		("「最終 報告.csv」です。", &["最終 報告.csv"][..]),
+		(
+			"`最終 報告.csv` と 報告.csv",
+			&["最終 報告.csv", "報告.csv"][..],
+		),
+		// The other name only runs into this one.
+		(
+			"The out/summary.csv format is documented.",
+			&["out/summary.csv"][..],
+		),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let named = Message::insert_fixture(
+			tx.as_mut(),
+			card,
+			"research",
+			text,
+			&format!("longer-file-{n}"),
+			Some(run.id),
+		)
 		.await
 		.unwrap();
-	assert_eq!(graph.handed_over(named.id), BTreeSet::from([longer]));
+		let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+			.await
+			.unwrap();
+		assert_eq!(
+			graph.handed_over(named.id),
+			files.iter().copied().map(published).collect(),
+			"{text}"
+		);
+	}
 
 	// The layer file that was published is the same Deliverable, because the
 	// publisher names it. Equal content or a similar path is no reason.
@@ -1784,6 +2006,7 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 			path: from.into(),
 			digest: content.repeat(64),
 			bytes: Some(1),
+			unchanged_in: None,
 		}),
 	};
 	// A short path is attached first. The longer paths that end with it are other
@@ -1798,6 +2021,7 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 				path,
 				digest: &"e".repeat(64),
 				bytes: 1,
+				unchanged_in: None,
 				thread: card,
 				attachment,
 			},

@@ -245,7 +245,9 @@ materialization runs). Fix immutable capture provenance at checkpoint save time:
 - `input_base_version_id` and `input_inherited_version_id` (explicitly named
   separately from output `output_effective_work_version_id`,
   `output_upper_manifest_version_id` and `output_inherited_layout_version_id`),
-- `input_patch_provenance` and `space_ancestor_id`,
+- `input_patch_provenance`, `space_ancestor_id` and `space_ancestor_seq`, the
+  position of that Space Base in the lineage log (ADR 0253 §3), so a child of a
+  Layer rebased since then does not take later Folds for its own start,
 - `derivation_format_version`.
 
 Do not guess provenance from live Layer state for legacy pre-migration
@@ -397,7 +399,9 @@ Enforce structural invariants with PostgreSQL constraints:
     neither the Materializer nor the Layer outbox. The Fold's transaction also
     settles the Work Queue item that waited for it and the item's attempt (ADR
     0253 settles an item only after its Fold): the completion before it leaves
-    that attempt open, and a conflict or refusal settles it as failed. On `Failed`, clear
+    that attempt open, and a conflict or refusal settles it as failed. It takes
+    the item's Card before the Space, as every other completion on that Card
+    does. On `Failed`, clear
     `fold_pending`, retain results and record the failure reason
     in the Completion Message.
     What a Fold came to is recorded with the Completion Message as a result:

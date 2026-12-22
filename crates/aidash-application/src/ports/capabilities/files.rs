@@ -58,6 +58,14 @@ pub trait VerifiedFile: Send {
 	async fn fill_buf(&mut self) -> Result<&[u8]>;
 	fn consume(&mut self, count: usize);
 }
+/// An exact version of a file selected by the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatFile {
+	pub id: uuid::Uuid,
+	pub path: String,
+	pub digest: String,
+	pub size: u64,
+}
 #[async_trait]
 pub trait FileScopePort: Send {
 	fn local_node(&self) -> &str;
@@ -107,6 +115,28 @@ pub trait FileScopePort: Send {
 		_run: &RunMetadata,
 	) -> Result<Option<crate::CapacityPending>> {
 		Ok(None)
+	}
+	/// Recheck and locate a file the host selected for a direct External Agent seat.
+	async fn seat_file(
+		&mut self,
+		_run: &RunMetadata,
+		_source: &aidash_domain::external_agent::Material,
+	) -> Result<SeatFile> {
+		Err(crate::Error::NotFound(
+			"External Agent material unavailable".into(),
+		))
+	}
+	/// Recheck a [`Self::seat_file`] and read at most `limit` of its bytes.
+	async fn seat_file_part(
+		&mut self,
+		_run: &RunMetadata,
+		_source: &aidash_domain::external_agent::Material,
+		_offset: u64,
+		_limit: u64,
+	) -> Result<Vec<u8>> {
+		Err(crate::Error::NotFound(
+			"External Agent material unavailable".into(),
+		))
 	}
 	async fn authorize(&mut self, area: &Area, action: &str) -> Result<()>;
 	async fn execute(

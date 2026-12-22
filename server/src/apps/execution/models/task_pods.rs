@@ -84,6 +84,11 @@ pub struct TaskLayer {
 		null = true
 	)]
 	pub space_ancestor: ForeignKeyField<SpaceBaseVersion>,
+	/// The last file a Fold had published into the Space when this Layer took its
+	/// Space Base, as a position in the lineage log (ADR 0253 Section 3). The ID of
+	/// the version does not tell: a version is used again when its files return.
+	#[field(null = true)]
+	pub space_ancestor_seq: Option<i64>,
 	#[rel(
 		foreign_key,
 		shared_fields = ["tenant", "scratch_space_id"],
@@ -375,6 +380,9 @@ pub struct LayerCheckpoint {
 	pub input_patch_provenance: Option<Json<Value>>,
 	#[field(null = true)]
 	pub space_ancestor_id: Option<Uuid>,
+	/// See [`TaskLayer::space_ancestor_seq`].
+	#[field(null = true)]
+	pub space_ancestor_seq: Option<i64>,
 	#[field(null = true)]
 	pub capture_task_generation: Option<i64>,
 	#[field(null = true)]

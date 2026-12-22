@@ -247,7 +247,22 @@
                   "minimum": 0,
                   "maximum": 65535
                 },
-                "gatewayOrigin": { "type": "string" }
+                "gatewayOrigin": { "type": "string" },
+                "snapshotStrategy": {
+                  "enum": ["serialized", "csi_clone", "snapshotter_pod"]
+                },
+                "snapshotHarnesses": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {
+                    "enum": ["claude_code", "codex", "antigravity"]
+                  }
+                },
+                "snapshotWaitSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 3600
+                }
               }
             },
             "enabled": {

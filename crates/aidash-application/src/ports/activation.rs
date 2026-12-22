@@ -65,27 +65,37 @@ pub trait SchedulingScope: Send {
 	async fn lock_candidate(&mut self, candidate: &RawRun) -> Result<Option<RawRun>>;
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool>;
 	/// Whether the Run accepted an input after sequence `seq`.
-	async fn input_after(&mut self, run: Uuid, seq: i64) -> Result<bool>;
-	/// An operation has reached a terminal state or no longer exists for this Run.
-	async fn operation_finished(&mut self, run: Uuid, operation: Uuid) -> Result<bool>;
-	/// First undelivered thread event's coalesced wake time.
-	async fn thread_event_after(&mut self, run: Uuid, cursor: i64)
-	-> Result<Option<DateTime<Utc>>>;
-	/// Whether the Run accepted after sequence `seq` an input that wakes a team wait
-	/// (a person's message, a team notice, a Node question); data inputs do not.
-	async fn team_input_after(&mut self, run: Uuid, seq: i64) -> Result<bool> {
-		self.input_after(run, seq).await
-	}
-	/// First undelivered event that can end a team wait on `tasks`: a terminal status of
-	/// one of them or a Duty event. Same coalesced wake time as `thread_event_after`.
-	async fn team_event_after(
+	async fn input_after(
 		&mut self,
 		run: Uuid,
-		cursor: i64,
-		_tasks: &[Uuid],
-	) -> Result<Option<DateTime<Utc>>> {
-		self.thread_event_after(run, cursor).await
-	}
+		seq: i64,
+		filter: aidash_domain::run_input::InputWakeFilter,
+	) -> Result<bool>;
+	/// An operation has reached a terminal state or no longer exists for this Run.
+	async fn operation_finished(&mut self, run: Uuid, operation: Uuid) -> Result<bool>;
+	/// Whether the Run's subscription to this hold generation is resolved and its
+	/// resolution not yet consumed. A subscription that no longer exists counts as
+	/// resolved, so the worker can settle a Run whose hold is gone.
+	async fn profile_hold_resolved(
+		&mut self,
+		run: Uuid,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> Result<bool>;
+	/// Whether the shared outage that the Run joined after its delegated `operation`
+	/// used up the allowance is over. `None` when the Run waits for no such outage.
+	async fn external_agent_allowance_released(
+		&mut self,
+		run: Uuid,
+		operation: Uuid,
+	) -> Result<Option<bool>>;
+	/// First undelivered thread event's coalesced wake time.
+	async fn next_wait_event(
+		&mut self,
+		run: Uuid,
+		after: i64,
+		filter: &aidash_domain::WaitFilter,
+	) -> Result<Option<DateTime<Utc>>>;
 	async fn approval(&mut self, id: Uuid) -> Result<Option<Approval>>;
 	async fn dependencies_ready(&mut self, task: Uuid) -> Result<bool>;
 	/// Compare revision, install the lease, advance revision and persist recovery state.

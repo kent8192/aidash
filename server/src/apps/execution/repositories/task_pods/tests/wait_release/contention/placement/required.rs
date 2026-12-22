@@ -42,7 +42,10 @@ impl Queue {
 			"acme",
 			rig.space,
 			child.id,
-			lower.id,
+			task_pods::SpaceAncestor {
+				id: lower.id,
+				seq: None,
+			},
 			&lower,
 			None,
 			0,

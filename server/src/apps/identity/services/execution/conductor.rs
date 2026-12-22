@@ -2,6 +2,8 @@
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
 #[path = "conductor/journal.rs"]
 pub(crate) mod journal;
+#[path = "conductor/lost_calls.rs"]
+mod lost_calls;
 #[path = "conductor/migration.rs"]
 pub(crate) mod migration;
 #[path = "conductor/nodes.rs"]
@@ -10,6 +12,8 @@ mod nodes;
 pub(crate) mod participants;
 #[path = "conductor/plan.rs"]
 pub(crate) mod plan;
+#[path = "conductor/requests.rs"]
+pub(crate) mod requests;
 
 #[path = "conductor/settlement.rs"]
 pub(crate) mod settlement;
@@ -38,6 +42,7 @@ use crate::{
 use aidash_application::{ports::subnodes::ManageScope, subnodes::Create};
 use aidash_domain::{
 	Run, TaskModel,
+	external_agent::{ExternalAgentAuthMode, Harness, SeatSpec},
 	playbook::Playbook,
 	registry::{AgentConfig, EntityRef},
 	subnodes::{Allowance, SubnodeId},
@@ -306,14 +311,7 @@ fn format_reference(reference: &EntityRef) -> String {
 	format!("{}@{}", reference.id, reference.version)
 }
 
-pub(crate) struct Team {
-	pub(crate) agent: EntityRef,
-	/// The model chosen for an Agent whose definition names none.
-	pub(crate) model: Option<TaskModel>,
-	pub(crate) allowance: Allowance,
-	pub(crate) external: bool,
-}
-
+#[cfg(test)]
 pub(crate) async fn require_handoff_reads(
 	access: &mut Access,
 	source: &aidash_domain::RunMetadata,
@@ -321,10 +319,26 @@ pub(crate) async fn require_handoff_reads(
 	node: &str,
 	task: &aidash_domain::Task,
 ) -> Result<()> {
-	let subject = aidash_domain::agent_subject(node, &receiver.id, &receiver.version);
+	require_handoff_reads_for(access, source, receiver, false, node, task).await
+}
+
+/// Verify handoff visibility for internal or direct External Agent seats.
+/// External Agent seats retain the delegating requester's subject chain
+/// verbatim without appending a synthetic internal `agent_subject` (ADR 0252 §1).
+pub(crate) async fn require_handoff_reads_for(
+	access: &mut Access,
+	source: &aidash_domain::RunMetadata,
+	receiver: &EntityRef,
+	is_external_agent: bool,
+	node: &str,
+	task: &aidash_domain::Task,
+) -> Result<()> {
 	let mut chain = access.subjects.clone();
-	if chain.last() != Some(&subject) {
-		chain.push(subject);
+	if !is_external_agent {
+		let subject = aidash_domain::agent_subject(node, &receiver.id, &receiver.version);
+		if chain.last() != Some(&subject) {
+			chain.push(subject);
+		}
 	}
 	check_handoff_visibility(access, source, receiver, task, chain, None).await
 }
@@ -462,7 +476,7 @@ async fn check(
 	store: &crate::store::Store,
 	doc: &mut Topology,
 	live: participants::Live<'_>,
-) -> Result<(Vec<Violation>, BTreeMap<String, Team>)> {
+) -> Result<(Vec<Violation>, BTreeMap<String, SeatSpec>)> {
 	// The maximum rounds belong to a person, who sets the Tenant's execution
 	// settings. The Conductor's document is checked against that value, never
 	// a constant the model could choose (ADR 0193).
@@ -635,11 +649,10 @@ async fn check(
 					granted.secrets = usable_secrets;
 					team.insert(
 						id.clone(),
-						Team {
+						SeatSpec::InternalAgent {
 							agent: agent_ref,
 							model: selection,
 							allowance: granted,
-							external: false,
 						},
 					);
 				}
@@ -651,7 +664,35 @@ async fn check(
 					match catalog::resolve(access, &reference, "external_agent", "agent.execute")
 						.await
 					{
-						Ok(entry) => Some(EntityRef::from(&entry)),
+						Ok(entry) => {
+							let harness = entry
+								.config
+								.get("harness")
+								.cloned()
+								.and_then(|v| serde_json::from_value::<Harness>(v).ok());
+							let model = entry
+								.config
+								.get("model")
+								.and_then(Value::as_str)
+								.map(str::to_owned);
+							let guidance = entry
+								.config
+								.get("guidance")
+								.and_then(Value::as_str)
+								.map(str::to_owned);
+							harness.map(|harness| {
+								(
+									EntityRef::from(&entry),
+									harness,
+									model,
+									guidance,
+									ExternalAgentAuthMode::for_harness_and_offering(
+										harness,
+										store.offering,
+									),
+								)
+							})
+						}
 						Err(
 							Error::NotFound(_)
 							| Error::Forbidden
@@ -664,15 +705,16 @@ async fn check(
 				} else {
 					None
 				};
-				if let Some(agent) = resolved {
-					*external_agent = format_reference(&agent);
+				if let Some((entry, harness, model, guidance, auth_mode)) = resolved {
+					*external_agent = format_reference(&entry);
 					team.insert(
 						id.clone(),
-						Team {
-							agent,
-							model: None,
-							allowance: Allowance::default(),
-							external: true,
+						SeatSpec::ExternalAgent {
+							entry,
+							harness,
+							model,
+							guidance,
+							auth_mode,
 						},
 					);
 				} else {
@@ -1096,6 +1138,19 @@ impl WorkerAuthority {
 			} else {
 				invoke(&mut access, f, local, op, input.clone(), key).await
 			};
+			// A read binds nobody and holds no Card head.
+			let binds = !matches!(
+				op,
+				"queue_delivery_read" | "queue_wave_read" | "topology_check" | "task_plan_read"
+			);
+			let result = match result {
+				Ok(output) if binds => {
+					Box::pin(requests::settle_call(&f.store, &mut **access.tx, local))
+						.await
+						.map(|()| output)
+				}
+				result => result,
+			};
 			let result = batch::finish(&mut **access.tx, result).await;
 			if participant && matches!(op, "pass" | "work_return") {
 				// These operations run the full Card pass below, after releasing
@@ -1238,10 +1293,15 @@ impl WorkerAuthority {
 		}
 		if !failed_dispatches.is_empty() {
 			output["dispatch_failures"] = json!(failed_dispatches);
-			output["team_wait"] = json!(false);
-			if let Some(output) = output.as_object_mut() {
-				output.remove("wait_seconds");
+			// The caller stays awake to handle the failed dispatches.
+			if participant {
+				aidash_domain::ToolOutcome::TeamAction(
+					aidash_domain::TeamActionOutcome::DispatchFailed,
+				)
+			} else {
+				aidash_domain::ToolOutcome::Handoff(aidash_domain::HandoffOutcome::DispatchFailed)
 			}
+			.write_receipt(&mut output);
 		}
 		if participant && matches!(op, "pass" | "work_return") {
 			// The tool receipt is already committed. Release the authority
@@ -1534,7 +1594,10 @@ pub(super) async fn invoke(
 			)?);
 		}
 		"task_plan_confirm" => return plan::confirm(access, f, run, input).await,
-		"task_plan_reject" => return plan::reject(access, run, input).await,
+		"task_plan_reject" => return plan::reject(access, f, run, input).await,
+		"request_reply" => {
+			return requests::resolution::request_reply(access, f, run, input, key).await;
+		}
 		"task_plan_observe" => return plan::observe(access, run, input, key).await,
 		"team_stop" => {
 			let reason = input["reason"]
@@ -1549,9 +1612,11 @@ pub(super) async fn invoke(
 			return Ok(json!({"stopped":true,"unended_runs":unended,"discarded":discarded}));
 		}
 		aidash_domain::tool::conductor::BREAKER_RESUME => {
+			hold_card(access, run).await?;
 			return resume_queue(access, run, &input, key).await;
 		}
 		op if aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op) => {
+			hold_card(access, run).await?;
 			return decide(access, f, run, op, input, key).await;
 		}
 		_ => {}
@@ -1583,6 +1648,17 @@ pub(super) async fn invoke(
 		_ => TeamCall::Tool(op),
 	};
 	team_operation(access, f, run, &task, call, input, key).await
+}
+
+/// Take the head that [`requests::settle_call`] needs at the end of the call
+/// before the call locks a team's own head. Every other writer takes them in
+/// this order (ADR 0240 Section 6).
+async fn hold_card(access: &mut Access, run: &Run) -> Result<()> {
+	let card = requests::call_card(&mut **access.tx, run).await?;
+	if !crate::apps::execution::models::CardHead::lock(&mut **access.tx, card).await? {
+		return Err(Error::NotFound("The Card is gone.".into()));
+	}
+	Ok(())
 }
 
 /// What only the live Conductor of the Root decides (ADR 0253). A repeated call
@@ -1620,7 +1696,7 @@ async fn decide(
 /// Its own team and those its Task Plan started count. The name alone does not
 /// choose between two of them that still work: a repeated call goes to the team
 /// that answered it first, and any other call is refused with the teams that
-/// share the name.
+/// share the name. A team works until the Task Plan calls it ended.
 async fn queue_team(access: &mut Access, run: &Run, queue: &str, key: &str) -> Result<Saved> {
 	let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
 	if !roots.contains(&run.thread_id) {
@@ -1643,6 +1719,7 @@ async fn queue_team(access: &mut Access, run: &Run, queue: &str, key: &str) -> R
 		state.runtime.stopped.is_none()
 			&& state.state.stopped.is_none()
 			&& !state.state.queues[queue].state.stopped
+			&& plan::execution_of(state) != aidash_domain::topology::task_plan::Execution::Finished
 	};
 	if found.iter().any(|(_, state)| works(state)) {
 		found.retain(|(_, state)| works(state));
@@ -1884,16 +1961,18 @@ async fn team_operation(
 		if let Some(state) = saved(access, run.thread_id).await?
 			&& state.is_team()
 		{
-			output["team_tasks"] = json!(
-				state
+			// Answering a Node's question from a team waits on the whole team.
+			aidash_domain::ToolOutcome::Handoff(aidash_domain::HandoffOutcome::Team {
+				tasks: state
 					.runtime
 					.members
 					.values()
 					.map(|m| m.task)
 					.chain(state.runtime.node_tasks.keys().copied())
-					.collect::<Vec<_>>()
-			);
-			output["team_wait"] = json!(true);
+					.collect(),
+				wait_tasks: None,
+			})
+			.write_receipt(&mut output);
 		}
 		return record_receipt(access, run, op, &input, key, output).await;
 	}
@@ -1936,6 +2015,13 @@ async fn team_operation(
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
+	// What the change resolves is checked whole before anything is applied,
+	// and committed after it (ADR 0240 §3).
+	let resolution = if op == "topology_apply" {
+		requests::resolution::Resolution::prepare(access, run, &input, true).await?
+	} else {
+		None
+	};
 	if op == "topology_apply"
 		&& let Some(old) = &saved
 	{
@@ -1951,11 +2037,17 @@ async fn team_operation(
 			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
 				return Err(Error::Refused(format!("Write a new why for {path}.")));
 			}
+			let resolved_request = resolution
+				.as_ref()
+				.is_some_and(requests::resolution::Resolution::justifies);
 			if input["request"].is_null() {
-				if input["migration"].is_null() {
+				if input["migration"].is_null() && !resolved_request {
 					return Err(Error::Refused("Name the Topology Request message behind this change or supply a migration with new evidence.".into()));
 				}
-			} else {
+			} else if !resolution
+				.as_ref()
+				.is_some_and(requests::resolution::Resolution::request_is_id)
+			{
 				let request = input["request"]
 					.as_str()
 					.and_then(|v| v.parse::<Uuid>().ok())
@@ -2033,7 +2125,14 @@ async fn team_operation(
 	{
 		write_playbooks(access, run.thread_id, &record).await?;
 	}
-	Ok(output)
+	match resolution {
+		Some(resolution) if output["revision"].is_number() => {
+			resolution
+				.finish_topology_apply(access, f, run, &input, key, output)
+				.await
+		}
+		_ => Ok(output),
+	}
 }
 
 async fn record_receipt(

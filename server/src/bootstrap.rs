@@ -231,6 +231,7 @@ async fn initialize_as(
 		})
 		.with_data_protection_floor(settings.deployment.floor())
 		.with_offering(settings.deployment.offering)
+		.with_conductor_requests(settings.deployment.conductor_requests_enabled)
 		.with_test_limit_ceilings(settings.workbench_test_limits.ceilings()?)
 		.with_duties(settings.duties.poll()?)
 		.with_preview_limits(settings.preview_limits.limits()?)
@@ -805,6 +806,25 @@ impl RuntimeTasks {
 				},
 			)),
 		);
+		// A finished sign-in, a new key or an answered account hands the Cards that
+		// waited for it to the Card Writer at once. The pass above is the fallback.
+		let (wakes, mut stopping) = (recovery_runtime.clone(), receiver.clone());
+		tasks.spawn_service("external-agent-card-wakes", async move {
+			use crate::authorization::execution::conductor::work_queues;
+			while !*stopping.borrow() {
+				tokio::select! {
+					_ = stopping.changed() => break,
+					() = crate::apps::execution::repositories::external_agent_profiles::card_wake() => {}
+				}
+				if let Err(error) =
+					work_queues::drain_external_agent_profile_wakes(&wakes, chrono::Utc::now())
+						.await
+				{
+					tracing::warn!(%error, "External Agent Card wake failed");
+				}
+			}
+			Ok(())
+		});
 		let journal_reconcile = recovery_runtime.clone();
 		tasks.spawn_service(
 			"subnode-journal-reconcile",
@@ -2277,7 +2297,7 @@ pub(crate) fn worker_resume_repository<'a>(
 	remote: Option<&'a Federation>,
 	access: &'a Arc<tokio::sync::RwLock<crate::authorization::access::Access>>,
 	run: &'a crate::domain::Run,
-	agent: &'a crate::registry::AgentConfig,
+	target: &'a aidash_application::authorization::execution::guard::AuthorizedRunTarget,
 	scratch_space_id: uuid::Uuid,
 ) -> crate::apps::identity::repositories::execution::resume::Resume<'a> {
 	crate::apps::identity::repositories::execution::resume::Resume {
@@ -2286,7 +2306,7 @@ pub(crate) fn worker_resume_repository<'a>(
 		remote,
 		access,
 		run,
-		agent,
+		target,
 	}
 }
 

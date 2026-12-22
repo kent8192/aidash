@@ -766,7 +766,7 @@ async fn place_locked(
 					inherit::Lower::Empty,
 				))));
 			};
-			let (space_ancestor_id, version, inherited, retry_notice) =
+			let (space_ancestor, version, inherited, retry_notice) =
 				match fold::child_base(locked, tenant, space, task, version).await? {
 					Ok(base) => base,
 					Err(PlacementWait::Prepare(preparation)) => {
@@ -800,7 +800,7 @@ async fn place_locked(
 				tenant,
 				space,
 				task,
-				space_ancestor_id,
+				space_ancestor,
 				&version,
 				inherited.as_ref(),
 				size.storage_bytes as i64,
@@ -1263,6 +1263,8 @@ mod preservation;
 mod publication;
 mod snapshot;
 pub(crate) mod stint;
+mod unchanged;
+pub(crate) use unchanged::{Unchanged, unchanged};
 pub(crate) mod unsaved;
 pub(crate) mod view;
 pub(crate) mod wait_release;
@@ -1500,13 +1502,44 @@ async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: boo
 	Ok(deadline.timestamp())
 }
 
+/// The Space Base that a Task Layer lies over. A layer that starts from the tree of
+/// another one lies over the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpaceAncestor {
+	id: Uuid,
+	/// See [`TaskLayer::space_ancestor_seq`].
+	seq: Option<i64>,
+}
+
+impl SpaceAncestor {
+	/// `base` is the current version, and the caller holds its Space: no Fold comes
+	/// between the version and the log.
+	async fn current(
+		tx: &mut crate::database::native::Transaction,
+		base: &SpaceBaseVersion,
+	) -> Result<Self> {
+		use crate::apps::workspaces::repositories::lineage::outputs::last_space_file_in;
+		Ok(Self {
+			id: base.id,
+			seq: last_space_file_in(&mut **tx, &base.tenant, base.scratch_space_id).await?,
+		})
+	}
+
+	fn of(layer: &TaskLayer) -> Self {
+		Self {
+			id: layer.space_ancestor_id.unwrap_or(layer.base_version_id),
+			seq: layer.space_ancestor_seq,
+		}
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 fn new_layer(
 	id: Uuid,
 	tenant: &str,
 	space: Uuid,
 	task: Uuid,
-	space_ancestor_id: Uuid,
+	space_ancestor: SpaceAncestor,
 	version: &SpaceBaseVersion,
 	inherited: Option<&SpaceBaseVersion>,
 	storage_bytes: i64,
@@ -1524,7 +1557,8 @@ fn new_layer(
 				serde_json::json!({"id":v.id,"digest":v.digest,"manifest_bytes":v.manifest_bytes}),
 			)
 		}))
-		.space_ancestor_id(Some(space_ancestor_id))
+		.space_ancestor_id(Some(space_ancestor.id))
+		.space_ancestor_seq(space_ancestor.seq)
 		.result_version_id(None)
 		.result_parked(None)
 		.completion_sequence(None)

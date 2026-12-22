@@ -855,6 +855,38 @@ class ChartsTest(unittest.TestCase):
         plain_profile = json.loads(select(plain_objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
         self.assertNotIn('gateway_ip', plain_profile['runner']['external_agent_jobs'])
 
+    def test_external_agent_snapshots_are_opt_in_and_can_read_their_storage_class(self):
+        acp = {'enabled': True, 'image': 'acp' + DIGEST, 'storageClassName': 'csi-rwop',
+               'proxyIP': '192.0.2.20', 'proxyPort': 3128}
+
+        def objects(settings):
+            execution = {'sandboxImage': 'sandbox' + DIGEST,
+                         'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST,
+                                    'externalAgentJobs': settings},
+                         'guard': {'enabled': True, 'image': 'control' + DIGEST}}
+            return render(self.aidash, dict(self.base, execution=execution), 'app', namespace='tenant-app')
+
+        def profile(rendered):
+            return json.loads(select(rendered, 'ConfigMap', '-execution-profile')['data']['profile.json'])
+
+        plain = objects(acp)
+        self.assertNotIn('snapshot_strategy', profile(plain)['runner']['external_agent_jobs'])
+        self.assertFalse([value for value in plain if value['kind'] == 'ClusterRole'
+                          and value['metadata']['name'].endswith('-external-agent-storage')])
+
+        clones = objects({**acp, 'snapshotStrategy': 'csi_clone'})
+        settings = profile(clones)['runner']['external_agent_jobs']
+        self.assertEqual(settings['snapshot_strategy'], 'csi_clone')
+        self.assertEqual(settings['snapshot_harnesses'], [])
+        self.assertEqual(settings['snapshot_wait_seconds'], 120)
+        self.assertEqual(select(clones, 'ClusterRole', '-external-agent-storage')['rules'], [
+            {'apiGroups': ['storage.k8s.io'], 'resources': ['storageclasses'],
+             'resourceNames': ['csi-rwop'], 'verbs': ['get']}])
+        for invalid in ({'snapshotStrategy': 'shared'}, {'snapshotHarnesses': ['gemini']},
+                        {'snapshotWaitSeconds': 0}):
+            with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                objects({**acp, **invalid})
+
     def test_egress_refuses_an_unconfigured_address_runner_or_managed_store(self):
         execution = {'sandboxImage': 'sandbox' + DIGEST,
                      'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST},

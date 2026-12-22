@@ -329,6 +329,12 @@ impl OperationAdmissionScope<Uuid> for Scope {
 		self.record("continuation")?;
 		self.external_continuation.take().ok_or(Error::Forbidden)
 	}
+	async fn external_agent_credential_generation(
+		&mut self,
+		_harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64> {
+		Ok(3)
+	}
 	async fn resolve_external_material(
 		&mut self,
 		source: aidash_domain::external_agent::Material,
@@ -432,6 +438,7 @@ async fn external_agent_continuation_restages_the_original_material_under_its_or
 	let input = &scope.accepted[0].input;
 	assert_eq!(input["delegation_id"], json!(delegation));
 	assert_eq!(input["continuation_of"], json!(exchange));
+	assert_eq!(input["credential_generation"], 3);
 	assert_eq!(input["job"]["request"]["session"], "slide-session");
 	assert_eq!(input["job"]["request"]["model"], "reported-model");
 	assert_eq!(input["materials"].as_array().unwrap().len(), 1);

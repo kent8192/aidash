@@ -113,6 +113,14 @@ Reinhardt has no typed operation for PostgreSQL function bodies. The reverse
 migration checks every Tenant and refuses to remove the validator while
 any registered tool uses the operation.
 
+For #2098, `registry/0134_request_reply` extends the same validator after
+`registry/0128_merge_topology_and_external_agent_descriptor`. Conductor
+0.1.17 answers Conductor Requests with `request_reply` (ADR 0240), a
+Conductor provider operation with the task plan read's descriptor shape;
+without it every Tenant creation fails the `registry_tool_config` check. The
+reverse migration checks every Tenant and refuses while any registered tool
+declares `request_reply`.
+
 For #1289, `execution/0296_tenant_references` and
 `workspaces/0141_tenant_references` add direct foreign keys to `tenants(name)`
 for Task capacity waits, Task Layer sources, Duty plan waits, Task Plan node
@@ -1578,7 +1586,9 @@ creates `execution_task_settlements` and
 `execution_external_effect_acknowledgements` (ADR 0253, #2075). Both are keyed
 by Tenant first, because one database can hold the Home and the executing side
 of a Run in different Tenants. Checks tie each subject to its identifiers and
-its dispositions. `workspaces/0154_task_abandoned_by_run` records which Run and
+its dispositions. It also adds the nullable `space_ancestor_seq` to
+`execution_task_layers`, which records the Folds that the Space Base of a layer
+rests on. `workspaces/0154_task_abandoned_by_run` records which Run and
 which attempt gave a child Task up. `workspaces/0155_deliverable_lineage_taint`
 (after both) creates `workspace_deliverable_lineage_events`, adds the nullable
 `deliverable_id` to `channel_attachments`, which names the Deliverable an
@@ -1615,7 +1625,34 @@ those Runs. No stored bytes are rewritten. A definition without a
 uses the query order of the running release.
 Reverse migration restores the 0045 body.
 
-`execution/0324_blob_deletion_fencing` (after `execution/0323_task_settlements`)
+`execution/0324_external_agent_profile_holds` (database-only, after
+`0323_task_settlements`) creates `external_agent_profiles`,
+`external_agent_profile_waits`, and `external_agent_aimd_signals` with Tenant
+foreign keys, check constraints, lookup indexes, and forced Tenant RLS policies
+in SQL assets (ADR 0252). `external_agent_profiles.due_at` says when a hold must be
+looked at again and has a partial index, so the sweep reads only due accounts;
+`external_agent_aimd_signals.retry_after_until` says until when a throttled harness
+asked to wait. `execution/0325_external_agent_profile_holds_state`
+records the matching ORM state.
+
+`execution/0326_settle_wait_state` (after `0325_external_agent_profile_holds_state`)
+gives `settle_requests` a `request_id` and moves every Run whose request is in
+flight to the Settle Wait state that names it (ADR 0227 Section 1). It also
+replaces `aidash_stint_transition()`, so that entering Settle Wait does not end
+the Stint. Apply it before starting the new binary. Reversal puts each waiting
+Run back in the phase it resumes.
+
+`execution/0327_conductor_request_ledgers` (after `0326_settle_wait_state`)
+creates `conductor_request_ledgers`,
+one row per Card holding its Conductor Request ledger (ADR 0240). The Card
+Writer writes it only while it holds the Card's `card_heads` row. SQL assets
+add the tenant-scoped foreign key to `threads`, the forced Tenant row policy
+and the partial index the 30-second Card sweep reads, which Reinhardt has no
+typed operations for. Nothing is backfilled: a Card gets its row when its
+Conductor (0.1.17 or later) runs with `[deployment] conductor_requests_enabled`.
+Roll back the writers before reversing it; reversal drops every open request.
+
+`execution/0328_blob_deletion_fencing` (after `execution/0327_conductor_request_ledgers`)
 prepares blob I/O outside transactions (ADR 0255, #2101, #1903). Every
 `core_blob_uploads` reservation now names its `purpose`: existing rows are
 backfilled to `object`, or `tus` when they carry a transfer ID. Staging
@@ -1643,11 +1680,11 @@ generation, catalogued blob or deleting marker remains, because an older binary
 reads no generation keys and knows no markers. Once the new version has stored a
 blob, go back by restoring the backup taken before the upgrade.
 
-`execution/0325_checkpoint_trees` (after `execution/0324_blob_deletion_fencing`)
-and its state-only companion `execution/0326_checkpoint_trees_state` add
+`execution/0329_checkpoint_trees` (after `execution/0328_blob_deletion_fencing`)
+and its state-only companion `execution/0330_checkpoint_trees_state` add
 Checkpoint Trees (ADR 0255, #2101, #1903). A saved checkpoint records
 its fixed capture provenance (input base and inherited versions, Space
-ancestor, patch provenance as JSON, capture Task generation, derivation
+ancestor with its position in the lineage log, patch provenance as JSON, capture Task generation, derivation
 format and archive size) and its materialization (state, counted attempts,
 error, request and update times, the three published versions and the
 retained and restore byte counts). CHECKs tie the states together: a ready
@@ -1670,7 +1707,7 @@ their own Tenant. Typed operations create every column and index and every
 other constraint. Raw SQL is used only for the wait's foreign key, whose
 `SET NULL (checkpoint_id)` keeps the Tenant and has no typed form, and for the
 reverse-only drain checks. An older binary cannot read a materialize command and
-would collect the inputs of a pending tree, so the upgrade order of 0324 applies:
+would collect the inputs of a pending tree, so the upgrade order of 0328 applies:
 drain the server and every worker, migrate, then start the new version (ADR 0255,
 Compatibility gate). Before
 reversing, stop the

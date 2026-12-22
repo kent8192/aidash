@@ -21,6 +21,7 @@ fn completion(
 		attachments: Vec::new(),
 		deliverable: Deliverable::default(),
 		fold: None,
+		external_agent_signal: None,
 	}
 }
 

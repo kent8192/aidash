@@ -214,7 +214,10 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 		"acme",
 		space,
 		failed.id,
-		lower.id,
+		SpaceAncestor {
+			id: lower.id,
+			seq: None,
+		},
 		&seeded,
 		None,
 		0,
@@ -360,7 +363,10 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 		"acme",
 		space,
 		feeder.id,
-		lower.id,
+		SpaceAncestor {
+			id: lower.id,
+			seq: None,
+		},
 		&lower,
 		None,
 		0,
@@ -381,7 +387,7 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 	.unwrap()
 	.unwrap();
 	assert_eq!(first.id, initial.id);
-	assert_eq!(first_ancestor, lower.id);
+	assert_eq!(first_ancestor.id, lower.id);
 	tx.commit().await.unwrap();
 	let newer_digest = store_blob(&f.store, b"updated input").await;
 	let newer = store_files(&f.store, space, [("input.txt", newer_digest)]).await;
@@ -457,7 +463,10 @@ async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited
 		"acme",
 		space,
 		first.id,
-		lower.id,
+		SpaceAncestor {
+			id: lower.id,
+			seq: None,
+		},
 		&lower,
 		Some(&inherited),
 		0,
@@ -472,7 +481,7 @@ async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited
 			.await
 			.unwrap()
 			.unwrap();
-	assert_eq!(ancestor, ancestor_id);
+	assert_eq!(ancestor.id, ancestor_id);
 	assert_eq!(
 		restored_inherited.as_ref().map(|v| v.id),
 		Some(inherited.id)
@@ -513,7 +522,10 @@ async fn host_owned_item_preserves_inherited_layout_for_all_item_children(
 		"acme",
 		space,
 		feeder.id,
-		lower.id,
+		SpaceAncestor {
+			id: lower.id,
+			seq: None,
+		},
 		&lower,
 		Some(&inherited),
 		0,
@@ -604,7 +616,10 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 			"acme",
 			space,
 			feeder.id,
-			s0.id,
+			SpaceAncestor {
+				id: s0.id,
+				seq: None,
+			},
 			&s0,
 			None,
 			0,
@@ -642,7 +657,10 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 			"acme",
 			space,
 			reader.id,
-			s0.id,
+			SpaceAncestor {
+				id: s0.id,
+				seq: None,
+			},
 			&pinned_base,
 			None,
 			0,

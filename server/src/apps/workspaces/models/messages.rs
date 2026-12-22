@@ -107,6 +107,8 @@ struct StoredCompletion {
 	/// Whether the parent Task was told of a `fold` that withheld files.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	fold_reported: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	external_agent_signal: Option<aidash_domain::external_agent::ExternalAgentSignal>,
 }
 
 impl Message {
@@ -119,6 +121,7 @@ impl Message {
 			harness_failure,
 			fold,
 			fold_reported: _,
+			external_agent_signal,
 		} = serde_json::from_value(stored.0)?;
 		if details.task_id != task_id {
 			return Err(Error::Conflict("Completion belongs to another Task".into()));
@@ -131,6 +134,7 @@ impl Message {
 			outcome_reason: details.outcome_reason,
 			harness_failure,
 			fold,
+			external_agent_signal,
 			attachments: details.attachments,
 			deliverable: details.deliverable,
 		})
@@ -171,6 +175,7 @@ impl Message {
 			harness_failure: completion.harness_failure.clone(),
 			fold: completion.fold.clone(),
 			fold_reported: false,
+			external_agent_signal: completion.external_agent_signal.clone(),
 		};
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("messages"))
@@ -442,6 +447,28 @@ impl Message {
 			.key
 			.map_or_else(Uuid::new_v4, |key| Self::keyed_id(new.thread, key));
 		Self::publish(tx, id, new, Some(audience), &[]).await
+	}
+
+	/// A stored message with the producer and the audience it was published with.
+	pub(crate) async fn published(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<Option<(MessageContract, Publication)>> {
+		let Some(message) = Self::objects()
+			.filter(Self::field_id().eq(id))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop()
+		else {
+			return Ok(None);
+		};
+		let publication = crate::apps::identity::services::run_inputs::published(
+			tx,
+			Content::new(ContentKind::Message, id),
+		)
+		.await?;
+		Ok(publication.map(|publication| (message.into(), publication)))
 	}
 
 	/// Composer posts retain their random IDs, including posts with a replay key.

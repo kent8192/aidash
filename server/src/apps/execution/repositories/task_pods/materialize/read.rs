@@ -2,7 +2,10 @@
 //! consumers: child and retry inheritance, Stowed reads, Fold, Stint Rebase,
 //! inspection and restore sizing. Each consumer applies its own patch
 //! semantics on top.
-use super::super::fold::{self, Files, UNSUPPORTED_KIND, cannot_represent};
+use super::super::{
+	SpaceAncestor,
+	fold::{self, Files, UNSUPPORTED_KIND, cannot_represent},
+};
 use super::derive::{LAYOUT_JSON, UPPER_JSON};
 use crate::{
 	Error, Result,
@@ -26,7 +29,7 @@ pub(in super::super) struct ReadyTree {
 	pub checkpoint: Uuid,
 	/// The Space Base the captured files were built over. The Layer may have
 	/// been rebased since; `None` for a copy saved without its provenance.
-	pub space_ancestor: Option<Uuid>,
+	pub space_ancestor: Option<SpaceAncestor>,
 	/// The Layer's own base when the copy was captured, under the same rule.
 	pub captured_base: Option<Uuid>,
 	pub upper_manifest: SpaceBaseVersion,
@@ -101,7 +104,13 @@ pub(in super::super) async fn tree_of(
 			};
 			TreeStatus::Ready(ReadyTree {
 				checkpoint,
-				space_ancestor: row.space_ancestor_id.or(row.input_base_version_id),
+				space_ancestor: row
+					.space_ancestor_id
+					.or(row.input_base_version_id)
+					.map(|id| SpaceAncestor {
+						id,
+						seq: row.space_ancestor_seq,
+					}),
 				captured_base: row.input_base_version_id,
 				upper_manifest: version(&mut *tx, upper).await?,
 				effective_work: version(&mut *tx, work).await?,

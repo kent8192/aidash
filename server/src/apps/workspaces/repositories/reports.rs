@@ -26,7 +26,7 @@ use aidash_application::ports::execution::PlanFailure;
 use aidash_domain::{
 	RunControl, RunMetadata, Task, TaskStatus,
 	nodes::NodeName,
-	run_state::{self, RunActivity, RunControlState, WaitKind},
+	run_state::{self, RunActivity, RunControlState},
 	settlement::{
 		CurrentWorkState, DeliverableCounts, EndedCardHistory, FailedWorkSummary, LineageGraph,
 		ReportSnapshot, ScopedWorkProjection, SettledDisposition, SettledOutcomeCounts,
@@ -172,16 +172,11 @@ impl RunSight {
 			let Ok((state, recovery)) = run_state::decode(run.phase, row.pending) else {
 				continue;
 			};
-			let settling = run
-				.causes
-				.current_wait
-				.as_ref()
-				.is_some_and(|wait| wait.kind == WaitKind::Settle);
 			let activity = RunActivity::derive(
 				&state,
 				&recovery,
 				RunControlState::Active,
-				settling.then_some(None),
+				state.settle_wait().map(|(request, _)| Some(request)),
 			);
 			if activity.waits_on_system() {
 				self.suspended.insert(row.id);

@@ -96,7 +96,12 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 			.map(Some)
 			.map_err(Into::into)
 	}
-	async fn save(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		self.store
 			.save_run(&worker::claimed(), run, token, event)
 			.await
@@ -142,6 +147,7 @@ pub(crate) mod cache_report;
 pub(crate) mod context_journal;
 pub mod decisions;
 pub(crate) mod external_agent_history;
+pub(crate) mod external_agent_profiles;
 pub(crate) mod inference;
 pub(crate) mod model_calls;
 pub(crate) mod task_evidence;
@@ -213,3 +219,4 @@ pub(crate) mod subnodes;
 
 /// Scope egress persistence adapter, composed with live Scratch Space authority.
 pub mod scope_egress;
+pub(crate) mod wait_events;

@@ -230,6 +230,8 @@ impl Turn {
 		};
 		let work = native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
+			let mut requests =
+				super::super::requests::hold_for_bind(&mut **access.tx, self.root).await?;
 			if !super::teams::lock_open_root(&mut access, self.root).await? {
 				return Ok(None);
 			}
@@ -284,6 +286,13 @@ impl Turn {
 					.await?
 					.is_empty()
 				{
+					super::super::requests::settle_bind(
+						&f.store,
+						&mut **access.tx,
+						requests.as_mut(),
+						&mut state,
+					)
+					.await?;
 					let remaining = state
 						.runtime
 						.queues

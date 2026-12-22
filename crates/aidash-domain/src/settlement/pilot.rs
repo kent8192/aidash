@@ -238,10 +238,21 @@ pub enum ProofSource {
 pub struct ReadPlaces {
 	/// The digest of the places, one for each file in the order of the result.
 	pub files: Sha256Digest,
-	/// The version of the Space Base that held those of them that lie in one. A
-	/// Space Base changes in place, so the proof is of this version only.
+	/// The Space Base that held those of them that lie in one. It changes in place,
+	/// so the proof is of what it was then only.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub space_base: Option<Sha256Digest>,
+	pub space_base: Option<SpaceBaseRead>,
+}
+
+/// A Space Base as a consumer read it. The digest alone does not tell: the same
+/// files can return after others were published in between.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceBaseRead {
+	pub version: Sha256Digest,
+	/// The last file that was published into the Space, as a position that only
+	/// rises. `None` before the first one.
+	pub position: Option<i64>,
 }
 
 /// What the reader observed. The gate decides what it means.

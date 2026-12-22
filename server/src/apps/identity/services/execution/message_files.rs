@@ -15,7 +15,9 @@
 //! when it drops, so a message refused or failed at any phase leaves none.
 use super::WorkerAuthority;
 use crate::{
-	Error, Result, apps::workspaces::repositories::lineage, authorization::access::Access,
+	Error, Result,
+	apps::{execution::repositories::task_pods, workspaces::repositories::lineage},
+	authorization::access::Access,
 	store::Store,
 };
 use aidash_application::{capabilities::files::MessageFiles, tenancy::TenancyScope};
@@ -262,6 +264,19 @@ impl SendPhases for Local<'_> {
 		{
 			return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 		}
+		let unchanged = task_pods::unchanged(
+			self.store,
+			&admitted.tenant,
+			self.run.task_id,
+			admitted
+				.files
+				.files
+				.iter()
+				.zip(&staged)
+				.map(|((file, _), staged)| (file.path.as_str(), staged.digest.as_str()))
+				.collect(),
+		)
+		.await?;
 		let outer = self.worker.access.read().await;
 		let mut access = Access::under_lease(&outer).await?;
 		let checked: Result<bool> = async {
@@ -306,6 +321,7 @@ impl SendPhases for Local<'_> {
 						path: &file.path,
 						digest: &staged.digest,
 						bytes: staged.size,
+						unchanged_in: unchanged.base_of(&file.path),
 						thread: self.run.thread_id,
 						attachment: attachment.id,
 					},

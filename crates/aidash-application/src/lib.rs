@@ -144,6 +144,10 @@ pub enum Error {
 	/// Key, so nothing is sent to another Deployment.
 	#[error("federation_disabled")]
 	FederationDisabled,
+	/// The Card Writer refused a Conductor's wait or completion (ADR 0240 §6).
+	/// The Conductor thinks again with the denial as Goal feedback.
+	#[error(transparent)]
+	ConductorWaitDenied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
 	/// The build's admission gate refused new work; the code is shown to the caller.
 	#[error("{0}")]
 	Refused(String),

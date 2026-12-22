@@ -427,6 +427,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 						secrets: Default::default(),
 					},
 					role_prompt: None,
+					external_agent: None,
 				},
 			)]),
 			limits: Default::default(),
@@ -1666,6 +1667,7 @@ async fn task_plan_reads_open_interventions_even_on_a_warm_journal(
 			participant: "worker".into(),
 			task,
 			run: Some(id),
+			external_agent: None,
 		}
 	} else {
 		Change::RunBound {
@@ -1697,7 +1699,7 @@ async fn task_plan_reads_open_interventions_even_on_a_warm_journal(
 				&fx.scope,
 				&run,
 				owner,
-				"execution.waiting_for_external_agent_allowance",
+				aidash_domain::run_state::RunEventKind::WaitingForExternalAgentAllowance,
 			)
 			.await
 			.unwrap();

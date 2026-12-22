@@ -1,7 +1,9 @@
 //! Agent lifecycle and inference authority are tested without a database or HTTP.
 use super::*;
 use aidash_application::capabilities::approvals::JudgeRequest;
-use aidash_application::ports::{InferenceProgressSink, ModelProvider};
+use aidash_application::ports::{
+	InferenceProgressSink, ModelProvider, execution::ExternalAgentSeatHoldState,
+};
 use aidash_application::recovery::ExecutionFailure;
 use aidash_domain::capabilities::skills::SkillMetadata;
 use aidash_domain::context::recovery::{Attempt, Outcome, Settlement};
@@ -128,8 +130,6 @@ struct State {
 	plan_activity: Mutex<Option<aidash_application::ports::execution::PlanActivity>>,
 	/// What the Home says has settled in the Conductor's Task Plan.
 	plan_wake: Mutex<Option<aidash_application::ports::execution::PlanActivity>>,
-	/// How many older events the store left out of `workspace_events`.
-	events_dropped: AtomicU64,
 	owned_tasks_pending: AtomicBool,
 	token: Uuid,
 	task: Mutex<Task>,
@@ -273,6 +273,8 @@ struct State {
 	closed_sessions: Mutex<Vec<Uuid>>,
 	/// The next save of this event kind fails once, as when the worker crashes before it commits.
 	failing_save: Mutex<Option<&'static str>>,
+	/// How the shared outage ended that the Run joined for this Operation.
+	allowance_ended: Mutex<Option<(Uuid, Option<ExternalAgentSeatHoldState>)>>,
 	/// The authority's tool checks pass instead of being unexpected.
 	permit_tools: bool,
 	/// The authority's tool checks refuse the call with this argument error.
@@ -295,6 +297,10 @@ struct State {
 	/// A person's answer that lands just before the system closes the Home
 	/// request, as when both race for it.
 	answered_just_before_close: Mutex<Option<Value>>,
+	/// Refusals the Card Writer gives the next Conductor waits, in order.
+	wait_denials: Mutex<VecDeque<aidash_domain::conductor_wait::ConductorWaitDenial>>,
+	/// Why the Card Writer refuses every completion of the Conductor.
+	completion_denial: Mutex<Option<aidash_domain::conductor_wait::ConductorWaitDenial>>,
 	/// Answers of `approval_judgement` in call order; once empty, nothing is the
 	/// approval Decider's to judge.
 	approval_judgements: Mutex<VecDeque<Option<JudgeRequest>>>,
@@ -445,6 +451,33 @@ fn unexpected(operation: &str) -> ! {
 
 #[async_trait]
 impl ExecutionStore for Backend {
+	async fn save_gated_wait(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+		_: aidash_application::ports::execution::WaitGate,
+	) -> Result<aidash_application::ports::execution::GatedSave> {
+		use aidash_application::ports::execution::GatedSave;
+		let denial = self.0.wait_denials.lock().unwrap().pop_front();
+		if let Some(denial) = denial {
+			return Ok(GatedSave::Denied(Box::new(denial)));
+		}
+		self.save_run(run, token, event).await?;
+		Ok(GatedSave::Saved)
+	}
+	async fn conductor_completion_gate(
+		&self,
+		_: &Run,
+	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
+		Ok(self
+			.0
+			.completion_denial
+			.lock()
+			.unwrap()
+			.clone()
+			.map(Box::new))
+	}
 	async fn previous_cache_request(
 		&self,
 		_: &Run,
@@ -481,40 +514,66 @@ impl ExecutionStore for Backend {
 			self.0.owned_tasks_pending.load(Ordering::Acquire) || self.0.failed_children,
 		))
 	}
-	async fn workspace_events(&self, _: &Run, after: i64) -> Result<ThreadEvents> {
-		Ok(ThreadEvents {
-			events: self
-				.0
-				.workspace_events
-				.lock()
-				.unwrap()
-				.iter()
-				.filter(|event| event.generation > after)
-				.cloned()
-				.collect(),
-			dropped: self.0.events_dropped.load(Ordering::Acquire),
+	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents> {
+		let rows = self.0.workspace_events.lock().unwrap();
+		let upper_bound_gen = run.recovery.wait_continuation.as_ref().map_or_else(
+			|| rows.last().map_or(after, |e| e.generation),
+			|page| page.upper_bound_gen,
+		);
+		let mut matching = rows.iter().filter(|e| {
+			e.generation > after
+				&& e.generation <= upper_bound_gen
+				&& (e.duty_event.is_some()
+					|| aidash_domain::context::recovery::Failure::TASK_INTERVENTIONS
+						.contains(&e.status.as_str())
+					|| filter.tasks().is_none_or(|tasks| {
+						tasks.contains(&e.task_id)
+							&& WaitFilter::ENDING.contains(&e.status.as_str())
+					}))
+		});
+		let events: Vec<_> = matching.by_ref().take(32).cloned().collect();
+		Ok(WaitEvents {
+			next_cursor: events.last().map_or(after, |e| e.generation),
+			events,
+			has_more: matching.next().is_some(),
+			upper_bound_gen,
 		})
 	}
-	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn external_agent_allowance_end(
+		&self,
+		_: &Run,
+		operation: Uuid,
+	) -> Result<Option<ExternalAgentSeatHoldState>> {
+		let ended = self.0.allowance_ended.lock().unwrap().clone();
+		let (expected, state) = ended.expect("the test runs no allowance wait");
+		assert_eq!(operation, expected);
+		Ok(state)
+	}
+	async fn save_run(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		if self
 			.0
 			.failing_save
 			.lock()
 			.unwrap()
-			.take_if(|kind| *kind == event)
+			.take_if(|kind| *kind == event.as_str())
 			.is_some()
 		{
 			return Err(Error::Unavailable("save failed".into()));
 		}
-		if event == "model.completed" {
+		if event == aidash_domain::run_state::RunEventKind::ModelCompleted {
 			// The store closes the pending attempt as accepted in the same transaction.
 			let mut attempts = self.0.attempts.lock().unwrap();
 			if let Some((_, outcomes)) = attempts.iter_mut().rfind(|(_, o)| o.is_empty()) {
 				outcomes.push(ProgressOutcome::Accepted);
 			}
 		}
-		self.persist(run, event, None)
+		self.persist(run, event.as_str(), None)
 	}
 	async fn start_inference(
 		&self,
@@ -711,8 +770,12 @@ impl ExecutionStore for Backend {
 				invocations.remove(key);
 			}
 		}
-		self.save_run(run, token, "execution.connection_refused")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::ConnectionRefused,
+		)
+		.await
 	}
 	async fn finish_tool_result(
 		&self,
@@ -1961,7 +2024,6 @@ fn fixture() -> Fixture {
 		held_work_revision: Mutex::new(None),
 		plan_activity: Mutex::new(None),
 		plan_wake: Mutex::new(None),
-		events_dropped: AtomicU64::new(0),
 		owned_tasks_pending: AtomicBool::new(false),
 		token,
 		task: Mutex::new(Task {
@@ -2091,6 +2153,7 @@ fn fixture() -> Fixture {
 		plugin_listings: Default::default(),
 		closed_sessions: Mutex::new(vec![]),
 		failing_save: Mutex::new(None),
+		allowance_ended: Mutex::new(None),
 		permit_tools: false,
 		reject_tools: None,
 		tool_call_approvals: Mutex::new(VecDeque::new()),
@@ -2101,6 +2164,8 @@ fn fixture() -> Fixture {
 		unconfirmed_child: None,
 		answer_deadline: None,
 		answered_just_before_close: Mutex::new(None),
+		wait_denials: Mutex::new(VecDeque::new()),
+		completion_denial: Mutex::new(None),
 		approval_judgements: Mutex::new(VecDeque::new()),
 		settlements: Mutex::new(vec![]),
 		settle_ignored: false,
@@ -3788,7 +3853,7 @@ async fn long_context_preserves_the_newest_tool_result_when_it_fits(
 	let token = fixture.backend.0.token;
 	let window = fixture.run.state.tool().unwrap().request_window;
 	Executor::new(&fixture.backend)
-		.save_tool_result(&mut fixture.run, token, window, latest.seq)
+		.save_tool_result(&mut fixture.run, token, window, latest.seq, None)
 		.await
 		.unwrap();
 	assert!(
@@ -6502,6 +6567,50 @@ async fn a_woken_document_operation_completes_through_document_poll(
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
+/// The delegated exchange is over. Whatever ends the wait, the Run goes on with its
+/// receipt and learns why, and nothing is sent again.
+#[rstest]
+#[case::shared_release(Some(ExternalAgentSeatHoldState::Released), None, "shared_release")]
+#[case::declined(
+	Some(ExternalAgentSeatHoldState::Declined { reason: "no".into() }),
+	Some(-1),
+	"declined"
+)]
+#[case::own_reset(None, Some(-1), "reported_reset")]
+#[case::new_input(None, Some(60), "new_input")]
+#[tokio::test]
+async fn an_allowance_wait_ends_with_its_receipt_and_the_reason(
+	mut fixture: Fixture,
+	#[case] ended: Option<ExternalAgentSeatHoldState>,
+	#[case] reset_in: Option<i64>,
+	#[case] reason: &str,
+) {
+	let operation = Uuid::new_v4();
+	*fixture.backend.0.allowance_ended.lock().unwrap() = Some((operation, ended));
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "external_agent", json!({}))],
+	);
+	let mut resume = Box::new(fixture.run.state.tool().unwrap().clone());
+	resume.wait_result = Some(json!({"status": "allowance_exhausted", "operation_id": operation}));
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+		resets_at: reset_in.map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds)),
+		resume,
+	}));
+	advance_sources(&mut fixture).await.unwrap();
+	let receipt = fixture
+		.run
+		.state
+		.tool()
+		.unwrap()
+		.wait_result
+		.clone()
+		.unwrap();
+	assert_eq!(receipt["allowance_resume_reason"], reason);
+	assert_eq!(receipt["status"], "allowance_exhausted");
+	assert_eq!(last_write(&fixture).0, "execution.resumed");
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fixture) {
@@ -6535,8 +6644,9 @@ async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fi
 #[rstest]
 #[case::apply("task_plan_apply")]
 #[case::observe("task_plan_observe")]
+#[case::wait("workspace_wait")]
 #[tokio::test]
-async fn new_input_keeps_plan_changes_without_running_the_rest_of_the_turn(
+async fn new_input_keeps_wait_changes_without_running_the_rest_of_the_turn(
 	mut fixture: Fixture,
 	#[case] operation: &str,
 ) {
@@ -6553,7 +6663,7 @@ async fn new_input_keeps_plan_changes_without_running_the_rest_of_the_turn(
 		"thread_id":Uuid::new_v4(), "completion_message_id":Uuid::new_v4()
 	}]);
 	fixture.run.state.tool_mut().unwrap().wait_result = Some(json!({
-		"reason":"thread_event","changes":changes,"dropped_changes":2,"open_tasks":0
+		"reason":"thread_event","changes":changes,"has_more":true,"open_tasks":0
 	}));
 	fixture.backend.add_input("Please check the transcription.");
 	let observed = fixture.run.observed_input_seq;
@@ -6572,7 +6682,7 @@ async fn new_input_keeps_plan_changes_without_running_the_rest_of_the_turn(
 	let (call, result) = results.next().expect("completed plan wait");
 	assert_eq!(call.id, "plan");
 	assert_eq!(result["changes"], changes);
-	assert_eq!(result["dropped_changes"], 2);
+	assert_eq!(result["has_more"], true);
 	assert!(results.next().is_none());
 }
 
@@ -6603,6 +6713,75 @@ fn team_wait_never_infers_acceptance(
 	);
 }
 
+/// ADR 0240 defect #7: a `work_return` that answers one request while the
+/// Participant still holds more goes on at once. Neither the typed receipt nor
+/// the legacy `team_wait: false` + `wait_seconds: 3600` override parks it in a
+/// 300 or 3600 second Task Wait.
+#[rstest]
+#[case::typed(ToolOutcome::WorkReturn(WorkReturnOutcome::MoreHeldWork).receipt())]
+#[case::legacy_override(json!({"team_wait": false, "wait_seconds": 3600}))]
+#[tokio::test]
+async fn work_return_with_more_held_work_continues_without_waiting(
+	mut fixture: Fixture,
+	#[case] mut receipt: Value,
+) {
+	receipt["status"] = json!("returned");
+	let tool = Scripted::new(
+		ToolSpec {
+			name: "work_return".into(),
+			description: "Team action".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"work_return",
+	);
+	*tool.outputs.lock().unwrap() = [receipt.clone()].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("work_return".into(), tool.clone());
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-1",
+			"work_return",
+			json!({"content": "first answer"}),
+		)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(tool.invocations(), 1);
+	assert_ne!(fixture.run.phase(), RunPhase::Waiting, "{receipt}");
+	assert!(!fixture.run.recovery.team_wait);
+	assert!(fixture.run.context.events().any(|event| matches!(
+		event,
+		ContextEvent::Tool { call, .. } if call.name == "work_return"
+	)));
+}
+
+/// A Binding may give `task_wait` the model-facing name of a team tool. The
+/// operation behind it still decides how the receipt is read.
+#[rstest]
+#[tokio::test]
+async fn a_task_wait_bound_under_a_team_tools_name_still_waits(mut fixture: Fixture) {
+	let mut tool = Scripted::core_descriptor("task_wait");
+	Arc::get_mut(&mut tool).unwrap().specification.name = "ask".into();
+	*tool.outputs.lock().unwrap() = [json!({"wait_seconds": 60})].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("ask".into(), tool.clone());
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "ask", json!({"seconds": 60}))],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(tool.invocations(), 1);
+	let RunState::Waiting(wait) = &fixture.run.state else {
+		panic!("the wait was read as a team receipt and skipped")
+	};
+	assert!(matches!(wait.as_ref(), WaitingState::TaskWait { .. }));
+	assert!(!fixture.run.recovery.team_wait);
+}
+
 #[rstest]
 #[case::return_deadline("work_return", "returned", false)]
 #[case::pass_before_deadline("pass", "passed", true)]
@@ -6622,10 +6801,16 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		},
 		name,
 	);
-	*tool.outputs.lock().unwrap() = [json!({
-		"team_wait":true, "wait_seconds":3600, "status":status, "private":"not for replay"
-	})]
-	.into();
+	let outcome = match name {
+		"work_return" => ToolOutcome::WorkReturn(WorkReturnOutcome::ReturnedIdle),
+		"pass" => ToolOutcome::TeamAction(TeamActionOutcome::Passed { holds_more: false }),
+		_ => ToolOutcome::TeamAction(TeamActionOutcome::Asked),
+	};
+	let mut receipt = outcome.receipt();
+	receipt["status"] = json!(status);
+	receipt["private"] = json!("not for replay");
+
+	*tool.outputs.lock().unwrap() = [receipt].into();
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
 		.custom
@@ -7047,7 +7232,7 @@ async fn a_wake_carries_what_has_settled_in_the_plan(mut fixture: Fixture) {
 
 #[rstest]
 #[tokio::test]
-async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
+async fn wait_filter_keeps_pages_when_input_supersedes_a_tool_call(mut fixture: Fixture) {
 	let wait = Scripted::new(
 		ToolSpec {
 			name: "workspace_wait".into(),
@@ -7060,7 +7245,6 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 	let task = Uuid::new_v4();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
-	state.events_dropped.store(8, Ordering::Release);
 	state.workspace_events.lock().unwrap().push(ThreadEvent {
 		thread_id: None,
 		completion_message_id: None,
@@ -7071,14 +7255,58 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 		outcome_reason: None,
 		duty_event: None,
 	});
+	for generation in 43..=74 {
+		state.workspace_events.lock().unwrap().push(ThreadEvent {
+			generation,
+			task_id: Uuid::nil(),
+			thread_id: None,
+			completion_message_id: None,
+			status: "duty_event".into(),
+			outcome: None,
+			outcome_reason: None,
+			duty_event: Some(json!({"kind":"duty_event","number":generation})),
+		});
+	}
 	respond(
 		&mut fixture.run,
 		vec![call("call-1", "workspace_wait", json!({}))],
 	);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture
+			.run
+			.recovery
+			.wait_continuation
+			.as_ref()
+			.unwrap()
+			.next_cursor,
+		73
+	);
+	fixture.backend.add_input("Check the deliveries");
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["reason"] == "thread_event" && result["changes"].as_array().is_some_and(|changes| changes.len() == 1) && result["dropped_changes"] == 8)));
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	// Both pages answer the call together: Evidence would be projected after
+	// the call's result, so the first page would reach the model last.
+	assert!(!fixture.run.context.events().any(|event| matches!(event,
+		ContextEvent::Evidence { items } if items.iter().any(|item| item.key == "thread_events"))));
+	let result = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { result, .. } if result["reason"] == "input" => Some(result),
+			_ => None,
+		})
+		.expect("the wait answers its call");
+	assert_eq!(result["has_more"], false);
+	let changes = result["changes"].as_array().unwrap();
+	assert_eq!(changes.len(), 33);
+	assert_eq!(changes[0]["task_id"], json!(task));
+	for (i, change) in changes.iter().enumerate().skip(1) {
+		assert_eq!(change["number"], 42 + i);
+	}
 }
 
 #[rstest]
@@ -7146,7 +7374,7 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 	*fixture.backend.0.child_summary.lock().unwrap() = Some(completed);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result == &json!({"reason":"thread_event","changes":[{"kind":"terminal_tasks_changed"}],"dropped_changes":0,"open_tasks":0}))));
+	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result == &json!({"reason":"thread_event","changes":[{"kind":"terminal_tasks_changed"}],"has_more":false,"open_tasks":0}))));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
@@ -8972,7 +9200,7 @@ async fn a_pre_2014_witness_rebuilds_the_run_skill_envelope_once_before_dispatch
 	assert_eq!(pinned_skill_rendering_saves(&canonical), 1);
 	let pending = canonical
 		.run
-		.worker_snapshot("execution.skill_rendering_pinned")
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::SkillRenderingPinned)
 		.unwrap()
 		.pending;
 	let requires = StateRequirements::from_pending(&pending).unwrap();
@@ -9273,15 +9501,110 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 	// keeps it, so a crash after that checkpoint still reaches the bound.
 	assert_eq!(fixture.run.recovery.lease_recoveries, 2);
 	let writes = fixture.backend.0.writes.lock().unwrap();
+	let kind_of = |name: &str| {
+		use aidash_domain::run_state::RunEventKind::*;
+		[
+			Started,
+			Thinking,
+			ModelCompleted,
+			ToolRecorded,
+			RepeatPaused,
+			ConductorRequestsStalled,
+			WaitingForConductor,
+			ConductorWaitRefused,
+			MessageReceived,
+			MessageReadRequired,
+			MessageSummaryRequired,
+			MessageSummarized,
+			MediaObservationRequired,
+			MediaDeferred,
+			IndependentReadingRequired,
+			ContextOverflow,
+			ProviderInputTooLarge,
+			BrokerRequestBodyTooLarge,
+			ContextOffloaded,
+			ContextSummaryIneffective,
+			ContextCompacted,
+			ContextSummaryRevoked,
+			ExposureFallback,
+			AnswerInvalid,
+			GoalChanged,
+			GoalNotYet,
+			GoalWaiting,
+			HeldWorkNotice,
+			PlanNotStartedTold,
+			PlaybookReasonsRequired,
+			UnassignedTasksTold,
+			UnassignedTasksAbandoned,
+			ApprovedByAuto,
+			ReadDeferred,
+			SkillReadDeferred,
+			JournalReadDeferred,
+			DescriptionDeferred,
+			SearchDeferred,
+			ObservationDeferred,
+			SourcesObserved,
+			SemanticDegraded,
+			SemanticRecovered,
+			SkillRenderingPinned,
+			PluginToolsPinned,
+			McpCheckpoint,
+			MemoryNotice,
+			Waiting,
+			WaitingForHandoff,
+			WaitingForTeam,
+			WaitingForThread,
+			WaitingForOperation,
+			WaitingForApproval,
+			WaitingForToolApproval,
+			WaitingForExternalAgentAllowance,
+			ExternalAgentTurnPrepared,
+			WaitingForProfileHold,
+			WaitingForReconciliation,
+			WaitingForQueueSlot,
+			WaitingToSend,
+			WaitingForExternalAgentRetry,
+			ConnectionWaiting,
+			ConnectionRefused,
+			McpWaiting,
+			SettleWaiting,
+			Resumed,
+			OutageResumed,
+			Recovered,
+			Retrying,
+			SemanticRetrying,
+			DeciderRetrying,
+			NodeRetrying,
+			OutageWaiting,
+			FailurePending,
+			FailureDeferredForConnection,
+			AuthorizationBlocked,
+			BudgetExhausted,
+			MediaRouteBlocked,
+			ServiceUnavailable,
+			PlanAllowanceExhausted,
+			NodeUnreachable,
+			SemanticBlocked,
+			ContextBlocked,
+			Completed,
+			Failed,
+			Cancelled,
+			Reconciled,
+		]
+		.into_iter()
+		.find(|kind| kind.as_str() == name)
+		.unwrap_or_else(|| panic!("unknown event {name}"))
+	};
 	assert!(
 		writes
 			.iter()
-			.any(|(kind, _)| !aidash_domain::run_state::persistence::retains_lease(kind))
+			.any(|(kind, _)| !kind_of(kind).retains_lease())
 	);
 	for (kind, run) in writes.iter() {
+		let event = kind_of(kind);
 		let stored =
-			run.worker_snapshot(kind).unwrap().pending["recovery"]["lease_recoveries"].clone();
-		if aidash_domain::run_state::persistence::retains_lease(kind) {
+			run.worker_snapshot(event).unwrap().pending["recovery"]["lease_recoveries"].clone();
+		if event.retains_lease() {
 			assert_eq!(stored, 2, "{kind}");
 		} else {
 			assert_eq!(stored, Value::Null, "{kind}");
@@ -9346,7 +9669,7 @@ async fn intake_keeps_parallel_results_in_the_journal_before_offloading(mut fixt
 	let original = fixture.run.context.history.clone();
 	let token = fixture.backend.0.token;
 	Executor::new(&fixture.backend)
-		.save_tool_result(&mut fixture.run, token, 1000, 1)
+		.save_tool_result(&mut fixture.run, token, 1000, 1, None)
 		.await
 		.unwrap();
 	let saved = fixture
@@ -9701,7 +10024,8 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 ) {
 	let child = Uuid::new_v4();
 	let handoff = Scripted::core_descriptor(operation);
-	*handoff.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
+	*handoff.outputs.lock().unwrap() =
+		[ToolOutcome::Handoff(HandoffOutcome::Single { task_id: child }).receipt()].into();
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	backend.custom.insert(operation.into(), handoff);
 	if operation == "goal_propose" {
@@ -10175,6 +10499,82 @@ async fn a_thinking_handoff_wait_answers_the_person_and_keeps_waiting(mut fixtur
 	assert_eq!(published[0], "Completed task");
 }
 
+/// The refusal of `wait` on a Card with `open` undecided requests and no work
+/// under way.
+fn card_denial(
+	open: usize,
+	intent: aidash_domain::conductor_wait::ConductorWaitIntent,
+) -> aidash_domain::conductor_wait::ConductorWaitDenial {
+	use aidash_domain::conductor_request::{
+		ConductorRequestKind, ConductorRequestLedger, ConductorSeat, LedgerCommand, OpenRequest,
+		RequestOrigin,
+	};
+	let mut ledger = ConductorRequestLedger::new(
+		Uuid::from_u128(0xca7d),
+		ConductorSeat::Accepting {
+			run: Uuid::from_u128(0xc1),
+		},
+	);
+	for key in 0..open {
+		ledger
+			.apply(LedgerCommand::Open(OpenRequest {
+				admission_key: key.to_string(),
+				kind: ConductorRequestKind::TopologyRequest,
+				origin: RequestOrigin::Person {
+					message: Uuid::from_u128(0x3e55),
+				},
+				proposal: None,
+				text: "Split the review".into(),
+				journal: None,
+			}))
+			.unwrap();
+	}
+	aidash_domain::conductor_wait::CardWaitSnapshot::new(&ledger, Default::default())
+		.evaluate(intent)
+		.map(|_| ())
+		.unwrap_err()
+}
+
+/// A person's message kept the team wait, and the last member ended before the
+/// Conductor answered. Nothing is left to sleep on, so the next turn end is a
+/// completion, not a second refusal that pauses the Run.
+#[rstest]
+#[tokio::test]
+async fn a_turn_end_after_the_last_member_ended_forgets_the_wait_and_completes(
+	mut fixture: Fixture,
+) {
+	use aidash_domain::conductor_wait::{AbandoningWait, ConductorWaitIntent};
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.backend.0.task.lock().unwrap().status = TaskStatus::Running;
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![Uuid::new_v4()];
+	fixture
+		.backend
+		.0
+		.wait_denials
+		.lock()
+		.unwrap()
+		.push_back(card_denial(
+			0,
+			ConductorWaitIntent::Abandon {
+				wait: AbandoningWait::TaskWait,
+				awaits: vec![],
+			},
+		));
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(last_write(&fixture).0, "execution.conductor_wait_refused");
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	assert_eq!(fixture.run.control, RunControl::Active);
+	assert!(!fixture.run.recovery.team_wait);
+	assert!(fixture.run.recovery.team_tasks.is_empty());
+	assert_eq!(fixture.run.recovery.conductor_refusals, None);
+
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+}
+
 #[rstest]
 fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fixture) {
 	let run = &mut fixture.run;
@@ -10186,16 +10586,32 @@ fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fix
 	let error = json!({"error":"offset must be positive"});
 	for trusted in [true, false, true] {
 		let mut output = error.clone();
-		observe_tool_result(run, &call, &mut output, trusted);
+		assert!(observe_tool_result(run, &call, &mut output, trusted).is_none());
 		assert!(output.get("warning").is_none());
 	}
 	let mut second = error.clone();
-	observe_tool_result(run, &call, &mut second, true);
+	assert!(observe_tool_result(run, &call, &mut second, true).is_none());
 	assert!(second.get("warning").is_some());
 	assert_eq!(run.control, RunControl::Active);
-	observe_tool_result(run, &call, &mut error.clone(), true);
-	assert_eq!(run.control, RunControl::Paused);
-	let wait = run.causes.current_wait.as_ref().unwrap();
+	let observation = observe_tool_result(run, &call, &mut error.clone(), true)
+		.expect("third refusal emits RepeatRefusalLimit observation");
+	assert_eq!(
+		run.control,
+		RunControl::Active,
+		"harness observation does not mutate Run control directly"
+	);
+	let transition = aidash_domain::run_state::machine::next(
+		aidash_domain::run_state::RunSlot::from_run(run),
+		aidash_domain::run_state::RunEvent::Observed(observation),
+		chrono::Utc::now(),
+	)
+	.unwrap();
+	assert_eq!(transition.slot.control, RunControl::Paused);
+	assert_eq!(
+		transition.effects.event_kind,
+		aidash_domain::run_state::RunEventKind::RepeatPaused
+	);
+	let wait = transition.slot.causes.current_wait.as_ref().unwrap();
 	assert_eq!(wait.kind, aidash_domain::run_state::WaitKind::Person);
 	assert!(wait.detail.contains("Repeat Pause"));
 }
@@ -10352,6 +10768,8 @@ async fn a_team_wait_without_news_keeps_its_first_ceiling(mut fixture: Fixture) 
 	assert_eq!(event, "execution.waiting_for_team");
 }
 
+/// #2008: a team and a single hand-over share one event cursor, so each end
+/// is consumed when it arrives and leaves the other watched.
 #[rstest]
 #[case::member(false)]
 #[case::handoff(true)]
@@ -10412,4 +10830,143 @@ async fn mixed_wait_keeps_the_unfinished_watch(
 		ContextEvent::Evidence { items } if items.iter().any(|item|
 			item.content[0]["task_id"] == json!(finished) && item.content[0]["status"] == "FAILED")
 	)));
+}
+
+/// #2008: the hand-over ends in the first of two pages, before Duty events.
+#[rstest]
+#[tokio::test]
+async fn an_early_handoff_end_is_consumed_before_the_cursor_passes_it(mut fixture: Fixture) {
+	let member = Uuid::new_v4();
+	let child = Uuid::new_v4();
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![member];
+	fixture.run.recovery.handoff_task = Some(child);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+		cursor: 0,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.extend((1..=33).map(|generation| {
+			ThreadEvent {
+				thread_id: None,
+				completion_message_id: None,
+				generation,
+				task_id: if generation == 1 { child } else { Uuid::nil() },
+				status: if generation == 1 {
+					"COMPLETED"
+				} else {
+					"duty_event"
+				}
+				.into(),
+				outcome: None,
+				outcome_reason: None,
+				duty_event: (generation > 1)
+					.then(|| json!({"kind":"duty_event","number":generation})),
+			}
+		}));
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.recovery.handoff_task, None);
+	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(32));
+	assert!(fixture.run.recovery.wait_continuation.is_some());
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(33));
+	assert!(fixture.run.recovery.wait_continuation.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn wait_filter_drains_snapshot_across_restarts_with_input(mut fixture: Fixture) {
+	let member = Uuid::new_v4();
+	let child = Uuid::new_v4();
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![member];
+	fixture.run.recovery.handoff_task = Some(child);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+		cursor: 0,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	let event = |generation| ThreadEvent {
+		generation,
+		thread_id: None,
+		completion_message_id: None,
+		task_id: match generation {
+			1 => member,
+			2 => child,
+			_ => Uuid::nil(),
+		},
+		status: match generation {
+			1 => "COMPLETED",
+			2 => "context_retry_exhausted",
+			_ => "duty_event",
+		}
+		.into(),
+		outcome: None,
+		outcome_reason: None,
+		duty_event: (generation > 2).then(|| json!({"kind":"duty_event","number":generation})),
+	};
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.extend((1..=65).map(event));
+	fixture.backend.add_input("Please check the transcription.");
+	for cursor in [32, 64, 65] {
+		advance_sources(&mut fixture).await.unwrap();
+		assert_eq!(fixture.run.recovery.thread_event_cursor, Some(cursor));
+		assert_eq!(fixture.run.recovery.handoff_task, Some(child));
+		assert_eq!(fixture.run.recovery.team_wait, cursor < 65);
+		if cursor < 65 {
+			let pending = fixture.run.stored_pending().unwrap();
+			assert!(
+				pending["requires"]
+					.as_array()
+					.unwrap()
+					.contains(&json!("wait_continuation"))
+			);
+			(fixture.run.state, fixture.run.recovery) =
+				aidash_domain::run_state::decode(fixture.run.phase(), pending).unwrap();
+			let page = fixture.run.recovery.wait_continuation.as_ref().unwrap();
+			assert_eq!(
+				page.filter,
+				WaitFilter::TeamTasks {
+					tasks: vec![member, child]
+				}
+			);
+			assert_eq!((page.next_cursor, page.upper_bound_gen), (cursor, 65));
+			if cursor == 32 {
+				fixture
+					.backend
+					.0
+					.workspace_events
+					.lock()
+					.unwrap()
+					.push(event(66));
+			}
+		}
+	}
+	assert!(fixture.run.recovery.wait_continuation.is_none());
+	assert!(fixture.run.recovery.team_tasks.is_empty());
+	let mut changes: Vec<&Value> = Vec::new();
+	for event in fixture.run.context.events() {
+		if let ContextEvent::Evidence { items } = event {
+			for item in items.iter().filter(|item| item.key == "thread_events") {
+				changes.extend(item.content.as_array().unwrap());
+			}
+		}
+	}
+	assert_eq!(changes.len(), 65);
+	assert_eq!(changes[0]["task_id"], json!(member));
+	assert_eq!(changes[1]["status"], "context_retry_exhausted");
+	for (i, change) in changes.iter().enumerate().skip(2) {
+		assert_eq!(change["number"], i + 1);
+	}
 }

@@ -936,6 +936,7 @@ mod tests {
 			allowance: aidash_domain::subnodes::Allowance::default(),
 			model: None,
 			role_prompt: None,
+			external_agent: None,
 		};
 		saved
 			.change(
@@ -1176,6 +1177,7 @@ mod tests {
 				outside_versions: vec![],
 			},
 			fold: None,
+			external_agent_signal: None,
 		};
 		crate::database::native::query(
 			&Query::insert()
