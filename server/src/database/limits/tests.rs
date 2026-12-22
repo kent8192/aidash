@@ -139,9 +139,15 @@ fn slow_commit(reply: Duration, sent: &Arc<AtomicUsize>) -> Box<BoundedTransacti
 	})
 }
 
+/// A settlement waits longer for its COMMIT than for anything it can repeat.
 #[rstest]
+#[case::slow(Duration::from_secs(4), true)]
+#[case::lost(Duration::from_secs(60), false)]
 #[tokio::test(start_paused = true)]
-async fn a_late_commit_reply_ends_the_settlement_with_an_unknown_outcome() {
+async fn a_commit_is_unknown_only_after_its_own_limit(
+	#[case] reply: Duration,
+	#[case] answered: bool,
+) {
 	use crate::apps::execution::models::event_records::publication::Publication;
 	use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementError, retry_settlement};
 	// Arrange
@@ -149,16 +155,20 @@ async fn a_late_commit_reply_ends_the_settlement_with_an_unknown_outcome() {
 	let started = tokio::time::Instant::now();
 	// Act
 	let result = retry_settlement("late_commit", DEFAULT_POLICY, |_| {
-		let tx = slow_commit(Duration::from_secs(1), &sent);
+		let tx = slow_commit(reply, &sent);
 		async move { crate::Result::Ok(Publication::default().committed(tx.commit().await)?) }
 	})
 	.await;
-	// Assert: the budget ended the wait, and the COMMIT was not repeated.
-	assert_eq!(started.elapsed(), DEFAULT_POLICY.retry.budget);
-	assert!(
-		matches!(result, Err(SettlementError::AmbiguousCommit { .. })),
-		"{result:?}"
-	);
+	// Assert: the COMMIT was sent once, whatever its answer.
+	assert_eq!(started.elapsed(), reply.min(COMMIT_ANSWER));
+	if answered {
+		assert!(result.is_ok(), "{result:?}");
+	} else {
+		assert!(
+			matches!(result, Err(SettlementError::AmbiguousCommit { .. })),
+			"{result:?}"
+		);
+	}
 	assert_eq!(sent.load(Ordering::Relaxed), 1);
 }
 

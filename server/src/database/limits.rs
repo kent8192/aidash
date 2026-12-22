@@ -194,6 +194,22 @@ fn within(limit: Option<Duration>) -> Option<Duration> {
 	}
 }
 
+/// How long the answer to a COMMIT is waited for at least, also when a settlement
+/// has less time left. A settlement's budget (200 ms by default) bounds waits that
+/// can be tried again. A COMMIT cannot: once it is sent, giving up only turns a
+/// slow answer into an unknown outcome, and its owner has to look that up. An
+/// answer later than this is no longer a busy disk but a lost connection.
+const COMMIT_ANSWER: Duration = Duration::from_secs(5);
+
+/// The time to wait for the answer to a COMMIT.
+fn within_commit(limit: Option<Duration>) -> Option<Duration> {
+	match (limit, within(limit)) {
+		(Some(limit), Some(left)) => Some(left.max(COMMIT_ANSWER).min(limit)),
+		(None, left) => left.map(|left| left.max(COMMIT_ANSWER)),
+		(limit, None) => limit,
+	}
+}
+
 /// Refuse a COMMIT that a settlement attempt has no time left to wait for. The
 /// caller rolls back, so the attempt is known not to have been committed.
 pub(super) fn time_to_commit() -> DriverResult<()> {
@@ -919,7 +935,7 @@ impl TransactionExecutor for BoundedTransaction {
 		}
 		// Once sent, a COMMIT without an answer may have taken effect.
 		// `Publication::committed` reports it as unknown, never as retryable.
-		bounded(within(self.deadline), self.inner.commit()).await
+		bounded(within_commit(self.deadline), self.inner.commit()).await
 	}
 	async fn rollback(self: Box<Self>) -> DriverResult<()> {
 		let limit = within(self.deadline);
