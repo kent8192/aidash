@@ -45,4 +45,11 @@ pub const APP_RESERVED_PREFIX: &str = "/_aidash/";
 /// Gateway-hosted SSE endpoint carrying pointer-only notices without waking the App Pod.
 pub const APP_EVENTS_PATH: &str = "/_aidash/events";
 /// Configurator tools introduced for Tenant Apps (#1658 decision 34).
-pub const APP_TOOLS: &[&str] = &["app_find", "app_request", "app_place"];
+pub const APP_TOOLS: &[&str] = &[
+	"app_find",
+	"app_request",
+	"app_place",
+	"app_scaffold",
+	"app_validate",
+	"app_register",
+];

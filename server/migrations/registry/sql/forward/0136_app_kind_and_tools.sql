@@ -43,7 +43,7 @@ LANGUAGE plpgsql IMMUTABLE STRICT AS $$
 BEGIN
  IF value->>'provider' = 'core.apps@1' THEN
   IF value->>'operation' IS NULL
-   OR value->>'operation' NOT IN ('app_find', 'app_request', 'app_place')
+   OR value->>'operation' NOT IN ('app_find', 'app_request', 'app_place', 'app_scaffold', 'app_validate', 'app_register')
    OR value->>'default_alias' IS DISTINCT FROM value->>'operation' THEN
    RETURN false;
   END IF;
@@ -53,7 +53,7 @@ BEGIN
    'default_alias', 'duty_notify'
   ));
  END IF;
- IF value->>'operation' IN ('app_find', 'app_request', 'app_place') THEN
+ IF value->>'operation' IN ('app_find', 'app_request', 'app_place', 'app_scaffold', 'app_validate', 'app_register') THEN
   RETURN false;
  END IF;
  RETURN public.aidash_descriptor_before_apps_0136(value);

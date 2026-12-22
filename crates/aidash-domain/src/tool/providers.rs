@@ -110,7 +110,7 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		"collection_create" | "collection_rule_set" | "record_query" | "record_write" => {
 			"core.collections@1"
 		}
-		"app_find" | "app_request" | "app_place" => "core.apps@1",
+		op if crate::apps::APP_TOOLS.contains(&op) => "core.apps@1",
 		op if super::conductor::TOOLS.contains(&op)
 			|| super::conductor::LEGACY_TOOLS.contains(&op)
 			|| super::conductor::TASK_PLAN_TOOLS.contains(&op)

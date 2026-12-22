@@ -134,6 +134,21 @@ pub fn route(name: &str) -> Option<Route> {
 			"/api/app-placements",
 			"Create, update, or remove an App Placement after validating its settings schema.",
 		),
+		"app_scaffold" => (
+			"GET",
+			"/api/tenant-apps",
+			"Generate a starter Tenant App package from apps/template or fork an existing built-in or installed app for customization.",
+		),
+		"app_validate" => (
+			"POST",
+			"/api/tenant-apps/install",
+			"Validate a Tenant App manifest, package files, CDN SRI pinning, bundled tools, settings schema, and modular template conventions.",
+		),
+		"app_register" => (
+			"POST",
+			"/api/tenant-apps/install",
+			"Register a validated new or customized Tenant App version in the Tenant Registry (requires human approval and Serving Version selection before serving).",
+		),
 		"agent_create" | "agent_plugin_add" | "skill_add" => (
 			"POST",
 			"/api/workbench/drafts",
@@ -301,6 +316,36 @@ fn inputs(name: &str) -> Value {
 				"expected_revision":integer
 			}),
 			vec!["action"],
+		),
+		"app_scaffold" => (
+			json!({
+				"source":{"type":"string","enum":["template","existing"]},
+				"slug":string,
+				"app_id":string,
+				"name":string,
+				"description":string,
+				"version":string,
+				"from_app_id":string,
+				"from_version":string
+			}),
+			vec!["slug"],
+		),
+		"app_validate" => (
+			json!({
+				"manifest":object,
+				"files":{"type":"object","additionalProperties":string}
+			}),
+			vec!["manifest", "files"],
+		),
+		"app_register" => (
+			json!({
+				"manifest":object,
+				"files":{"type":"object","additionalProperties":string},
+				"customized_from":string,
+				"request_approval_node":string,
+				"reason":string
+			}),
+			vec!["manifest", "files"],
 		),
 		_ => unreachable!("undeclared Configurator operation"),
 	};

@@ -1,19 +1,22 @@
-//! Tenant Configurator tool handlers: `app_find`, `app_request`, and `app_place` (#1658 d12, d34).
+//! Tenant Configurator tool handlers: `app_find`, `app_request`, `app_place`,
+//! `app_scaffold`, `app_validate`, and `app_register` (#1658 d12, d34).
 //!
 //! No Configurator tool may choose, change, or roll back an app's `serving_version`.
 use super::{
 	builtins::{self, BuiltinAppPackage},
 	repository,
 	service::{
-		self, CreatePlacementRequest, TenantAppsError, UpdatePlacementRequest, ViewerRestrictionDto,
+		self, CreatePlacementRequest, MarketplacePackageBundle, TenantAppsError,
+		UpdatePlacementRequest, ViewerRestrictionDto,
 	},
 };
 use crate::{
 	apps::identity::services::{access::Access, configurator::Caller},
 	federation::Federation,
 };
+use aidash_application::apps::validate_package_bundle;
 use aidash_domain::{
-	apps::{AppSource, PlacementScopeKind},
+	apps::{AppManifest, AppSource, PlacementScopeKind},
 	identity::tenant_administration::{COLLECTION, MARKETPLACE_INSTALL, NODE_READ},
 	nodes::NodeName,
 };
@@ -22,7 +25,58 @@ use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use uuid::Uuid;
+
+const MAX_MODULAR_SERVER_LINES: usize = 400;
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ScaffoldSource {
+	#[default]
+	Template,
+	Existing,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppScaffoldInput {
+	#[serde(default)]
+	source: ScaffoldSource,
+	slug: String,
+	#[serde(default)]
+	app_id: Option<String>,
+	#[serde(default)]
+	name: Option<String>,
+	#[serde(default)]
+	description: Option<String>,
+	#[serde(default)]
+	version: Option<String>,
+	#[serde(default)]
+	from_app_id: Option<String>,
+	#[serde(default)]
+	from_version: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppValidateInput {
+	manifest: AppManifest,
+	files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppRegisterInput {
+	manifest: AppManifest,
+	files: BTreeMap<String, String>,
+	#[serde(default)]
+	customized_from: Option<String>,
+	#[serde(default)]
+	request_approval_node: Option<String>,
+	#[serde(default)]
+	reason: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,6 +176,9 @@ pub(crate) async fn execute(
 				"app_find" => handle_app_find(f, &subject_identity, builtins, input).await,
 				"app_request" => handle_app_request(f, &subject_identity, builtins, input).await,
 				"app_place" => handle_app_place(f, &subject_identity, builtins, input).await,
+				"app_scaffold" => handle_app_scaffold(f, &subject_identity, builtins, input).await,
+				"app_validate" => handle_app_validate(input),
+				"app_register" => handle_app_register(f, &subject_identity, builtins, input).await,
 				other => Err(aidash_application::Error::Invalid(format!(
 					"unknown Tenant App tool '{other}'"
 				))),
@@ -376,4 +433,437 @@ async fn handle_app_place(
 			Ok(json!({ "ok": true, "removed": true, "placement_id": placement_id }))
 		}
 	}
+}
+
+fn validate_slug(slug: &str) -> aidash_application::Result<()> {
+	let bytes = slug.as_bytes();
+	let ok = !bytes.is_empty()
+		&& bytes.len() <= 64
+		&& bytes[0].is_ascii_lowercase()
+		&& bytes
+			.iter()
+			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+	if !ok {
+		return Err(aidash_application::Error::Invalid(format!(
+			"invalid app slug '{slug}': must start with a lowercase letter and contain only [a-z0-9-] (1..=64 chars)"
+		)));
+	}
+	Ok(())
+}
+
+fn title_case_slug(slug: &str) -> String {
+	slug.split('-')
+		.filter(|part| !part.is_empty())
+		.map(|part| {
+			let mut chars = part.chars();
+			match chars.next() {
+				Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+				None => String::new(),
+			}
+		})
+		.collect::<Vec<_>>()
+		.join(" ")
+}
+
+fn replace_html_title(html: &str, title: &str) -> String {
+	if let (Some(start), Some(end)) = (html.find("<title>"), html.find("</title>"))
+		&& start < end
+	{
+		let mut out = String::with_capacity(html.len() + title.len());
+		out.push_str(&html[..start + "<title>".len()]);
+		out.push_str(title);
+		out.push_str(&html[end..]);
+		return out;
+	}
+	html.to_owned()
+}
+
+fn rewrite_scaffold_package(
+	mut manifest: AppManifest,
+	mut files: BTreeMap<String, String>,
+	slug: &str,
+	app_id: String,
+	version: String,
+	name: String,
+	description: Option<String>,
+) -> aidash_application::Result<(AppManifest, BTreeMap<String, String>)> {
+	manifest.id = app_id;
+	manifest.version = version;
+	manifest.name = name.clone();
+	manifest.source = AppSource::Marketplace;
+	if let Some(desc) = description {
+		manifest.description = desc;
+	}
+	if let Some(obj) = manifest.settings_schema.as_object_mut() {
+		obj.insert(
+			"$id".into(),
+			json!(format!(
+				"https://aidash.internal/apps/marketplace/{slug}/settings.schema.json"
+			)),
+		);
+		obj.insert("title".into(), json!(format!("{name} Placement Settings")));
+	}
+	files.remove("README.md");
+	let manifest_json = serde_json::to_string_pretty(&manifest)
+		.map_err(|err| aidash_application::Error::Invalid(err.to_string()))?;
+	files.insert("app.json".into(), format!("{manifest_json}\n"));
+	let index_key = format!("{}/index.html", manifest.static_dir);
+	if let Some(index_html) = files.get(&index_key).cloned() {
+		files.insert(index_key, replace_html_title(&index_html, &name));
+	}
+	Ok((manifest, files))
+}
+
+fn collect_template_warnings(
+	manifest: &AppManifest,
+	files: &BTreeMap<String, String>,
+) -> Vec<String> {
+	let mut warnings = Vec::new();
+	if let Some(entry_source) = files.get(&manifest.entry) {
+		let lines = entry_source.lines().count();
+		if lines > MAX_MODULAR_SERVER_LINES {
+			warnings.push(format!(
+				"{} has {lines} lines (recommended <= {MAX_MODULAR_SERVER_LINES}); split handlers, views, and GraphQL clients following apps/template/",
+				manifest.entry
+			));
+		}
+	}
+	if !files.contains_key("lib/html.ts") {
+		warnings.push(
+			"missing lib/html.ts; prefer auto-escaping html tagged templates over manual escapeHtml() string concatenation".into(),
+		);
+	}
+	if !files.contains_key("lib/router.ts") {
+		warnings.push(
+			"missing lib/router.ts; prefer URLPattern-based Router over regex if-chains".into(),
+		);
+	}
+	if !files.keys().any(|k| k.starts_with("views/")) {
+		warnings.push(
+			"no views/ directory found; separate HTMX HTML builders into views/ modules".into(),
+		);
+	}
+	if !files.keys().any(|k| k.starts_with("routes/")) {
+		warnings.push(
+			"no routes/ directory found; separate HTTP route handlers into routes/ modules".into(),
+		);
+	}
+	warnings
+}
+
+async fn handle_app_scaffold(
+	f: &Federation,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	input: Value,
+) -> aidash_application::Result<Value> {
+	let parsed: AppScaffoldInput = serde_json::from_value(input)?;
+	let slug = parsed.slug.trim().to_owned();
+	validate_slug(&slug)?;
+	let target_id = parsed
+		.app_id
+		.as_deref()
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+		.map(ToOwned::to_owned)
+		.unwrap_or_else(|| format!("custom.{slug}"));
+	let target_version = parsed
+		.version
+		.as_deref()
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+		.unwrap_or("0.1.0")
+		.to_owned();
+	let target_name = parsed
+		.name
+		.as_deref()
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+		.map(ToOwned::to_owned)
+		.unwrap_or_else(|| title_case_slug(&slug));
+	let target_description = parsed
+		.description
+		.as_deref()
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+		.map(ToOwned::to_owned);
+
+	match parsed.source {
+		ScaffoldSource::Template => {
+			if builtins::find_builtin(builtins, &target_id).is_some() {
+				return Err(aidash_application::Error::Invalid(format!(
+					"app_id '{target_id}' conflicts with a built-in app; choose a custom app_id"
+				)));
+			}
+			let template =
+				builtins::load_template_package().map_err(aidash_application::Error::from)?;
+			let raw_files = template
+				.read_all_files()
+				.map_err(aidash_application::Error::from)?;
+			let description =
+				target_description.or_else(|| Some(format!("{target_name} Tenant App.")));
+			let (manifest, files) = rewrite_scaffold_package(
+				template.manifest,
+				raw_files,
+				&slug,
+				target_id,
+				target_version,
+				target_name,
+				description,
+			)?;
+			Ok(json!({
+				"source": "template",
+				"customized_from": Value::Null,
+				"partial_source": false,
+				"manifest": manifest,
+				"files": files,
+				"next_steps": [
+					"Write files into the Scratch Space, customize api/, domain/, views/, routes/, and static/",
+					"Run `deno test` on your tests/",
+					"Call `app_validate`, then `app_register` (and `app_request` if approval is not requested inline)"
+				],
+			}))
+		}
+		ScaffoldSource::Existing => {
+			let from_app_id = parsed
+				.from_app_id
+				.as_deref()
+				.map(str::trim)
+				.filter(|s| !s.is_empty())
+				.ok_or_else(|| {
+					aidash_application::Error::Invalid(
+						"from_app_id is required when source is 'existing'".into(),
+					)
+				})?;
+			let from_version = parsed
+				.from_version
+				.as_deref()
+				.map(str::trim)
+				.filter(|s| !s.is_empty());
+
+			if let Some(builtin) = builtins::find_builtin(builtins, from_app_id) {
+				if let Some(ver) = from_version
+					&& ver != builtin.manifest.version
+				{
+					return Err(aidash_application::Error::NotFound(format!(
+						"built-in app '{from_app_id}' is at version '{}', not '{ver}'",
+						builtin.manifest.version
+					)));
+				}
+				if target_id == from_app_id
+					|| builtins::find_builtin(builtins, &target_id).is_some()
+				{
+					return Err(aidash_application::Error::Invalid(format!(
+						"cannot overwrite built-in app '{from_app_id}'; choose a derived app_id such as 'custom.{slug}'"
+					)));
+				}
+				let base_version = builtin.manifest.version.clone();
+				let raw_files = builtin
+					.read_all_files()
+					.map_err(aidash_application::Error::from)?;
+				let (manifest, files) = rewrite_scaffold_package(
+					builtin.manifest.clone(),
+					raw_files,
+					&slug,
+					target_id,
+					target_version,
+					target_name,
+					target_description,
+				)?;
+				let customized_from = format!("{from_app_id}@{base_version}");
+				return Ok(json!({
+					"source": "existing",
+					"customized_from": customized_from,
+					"partial_source": false,
+					"manifest": manifest,
+					"files": files,
+					"next_steps": [
+						"Apply focused customizations in the Scratch Space while keeping Record schemas merge-patch compatible",
+						"Run `deno test` to verify customized behavior",
+						"Call `app_validate`, then `app_register` with `customized_from` set"
+					],
+				}));
+			}
+
+			if builtins::find_builtin(builtins, &target_id).is_some() {
+				return Err(aidash_application::Error::Invalid(format!(
+					"app_id '{target_id}' conflicts with a built-in app; choose a custom app_id"
+				)));
+			}
+
+			let mut access = Access::begin(&f.store, identity).await?;
+			let tenant = access.identity.tenant.clone();
+			let stored_opt: crate::Result<Option<repository::StoredAppVersion>> = async {
+				if let Some(ver) = from_version {
+					repository::get_app_version(access.tx.native_mut(), &tenant, from_app_id, ver)
+						.await
+				} else {
+					let versions =
+						repository::list_app_versions(access.tx.native_mut(), &tenant, from_app_id)
+							.await?;
+					Ok(versions.into_iter().next())
+				}
+			}
+			.await;
+			let stored = access.finish(stored_opt).await?.ok_or_else(|| {
+				aidash_application::Error::NotFound(format!(
+					"app '{from_app_id}' was not found in built-in apps or the Tenant Registry"
+				))
+			})?;
+			let base_version = stored.manifest.version.clone();
+			if target_id == from_app_id && target_version == base_version {
+				return Err(aidash_application::Error::Invalid(format!(
+					"bump version (currently '{base_version}') or choose a new app_id when customizing '{from_app_id}'"
+				)));
+			}
+
+			let (raw_files, partial_source) = if !stored.package_files.is_empty() {
+				(stored.package_files, false)
+			} else {
+				let mut reconstructed = BTreeMap::new();
+				let static_prefix = format!("{}/", stored.manifest.static_dir);
+				for (rel, b64) in &stored.static_assets_b64 {
+					reconstructed.insert(format!("{static_prefix}{rel}"), format!("base64:{b64}"));
+				}
+				for (entry, src) in &stored.bundled_tool_sources {
+					reconstructed.insert(entry.clone(), src.clone());
+				}
+				(reconstructed, true)
+			};
+
+			let (manifest, files) = rewrite_scaffold_package(
+				stored.manifest,
+				raw_files,
+				&slug,
+				target_id,
+				target_version,
+				target_name,
+				target_description,
+			)?;
+			let customized_from = format!("{from_app_id}@{base_version}");
+			Ok(json!({
+				"source": "existing",
+				"customized_from": customized_from,
+				"partial_source": partial_source,
+				"manifest": manifest,
+				"files": files,
+				"next_steps": [
+					"Apply focused customizations in the Scratch Space and add/update tests",
+					"Call `app_validate`, then `app_register` with `customized_from` set"
+				],
+			}))
+		}
+	}
+}
+
+fn handle_app_validate(input: Value) -> aidash_application::Result<Value> {
+	let parsed: AppValidateInput = serde_json::from_value(input)?;
+	let allowlist = builtins::default_cdn_allowlist();
+	let file_paths: Vec<String> = parsed.files.keys().cloned().collect();
+	let warnings = collect_template_warnings(&parsed.manifest, &parsed.files);
+	match validate_package_bundle(
+		&parsed.manifest,
+		&file_paths,
+		&allowlist,
+		parsed.manifest.source,
+	) {
+		Ok(validated) => Ok(json!({
+			"ok": true,
+			"app_id": validated.manifest.id,
+			"version": validated.manifest.version,
+			"manifest_digest": validated.manifest_digest,
+			"effective_effects": validated
+				.effective_effects
+				.iter()
+				.map(ToString::to_string)
+				.collect::<Vec<_>>(),
+			"file_count": validated.files.len(),
+			"errors": [],
+			"warnings": warnings,
+		})),
+		Err(err) => Ok(json!({
+			"ok": false,
+			"errors": err
+				.to_string()
+				.split("; ")
+				.map(str::trim)
+				.filter(|s| !s.is_empty())
+				.collect::<Vec<_>>(),
+			"warnings": warnings,
+		})),
+	}
+}
+
+async fn handle_app_register(
+	f: &Federation,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	input: Value,
+) -> aidash_application::Result<Value> {
+	let mut parsed: AppRegisterInput = serde_json::from_value(input)?;
+	if builtins::find_builtin(builtins, &parsed.manifest.id).is_some() {
+		return Err(aidash_application::Error::Invalid(format!(
+			"cannot register or overwrite built-in app '{}'; use a custom app_id",
+			parsed.manifest.id
+		)));
+	}
+	// Configurator-registered apps always enter the Marketplace/approval lifecycle
+	// and never auto-approve or modify serving_version.
+	parsed.manifest.source = AppSource::Marketplace;
+	if !parsed.files.contains_key("app.json") {
+		let manifest_json = serde_json::to_string_pretty(&parsed.manifest)
+			.map_err(|err| aidash_application::Error::Invalid(err.to_string()))?;
+		parsed
+			.files
+			.insert("app.json".into(), format!("{manifest_json}\n"));
+	}
+	let warnings = collect_template_warnings(&parsed.manifest, &parsed.files);
+	let app_id = parsed.manifest.id.clone();
+	let version = parsed.manifest.version.clone();
+	let allowlist = builtins::default_cdn_allowlist();
+	let summary = service::install_marketplace_package(
+		f,
+		identity,
+		builtins,
+		&allowlist,
+		MarketplacePackageBundle {
+			manifest: parsed.manifest,
+			files: parsed.files,
+			customized_from: parsed.customized_from,
+		},
+	)
+	.await
+	.map_err(map_error)?;
+
+	let approval_request = if let Some(node) = parsed
+		.request_approval_node
+		.as_deref()
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+	{
+		Some(
+			handle_app_request(
+				f,
+				identity,
+				builtins,
+				json!({
+					"app_id": app_id,
+					"version": version,
+					"node": node,
+					"reason": parsed.reason,
+				}),
+			)
+			.await?,
+		)
+	} else {
+		None
+	};
+
+	Ok(json!({
+		"ok": true,
+		"app": summary,
+		"approval_request": approval_request,
+		"warnings": warnings,
+		"serving_version_unchanged": true,
+	}))
 }

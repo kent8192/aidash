@@ -87,6 +87,9 @@ pub const TOOLS: &[&str] = &[
 	"app_find",
 	"app_request",
 	"app_place",
+	"app_scaffold",
+	"app_validate",
+	"app_register",
 ];
 
 /// Match literal path segments before the router decodes parameters. Every

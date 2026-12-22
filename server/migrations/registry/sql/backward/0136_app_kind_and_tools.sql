@@ -16,7 +16,7 @@ BEGIN
   WHERE kind = 'tool'
     AND (
      metadata #>> '{config,provider}' = 'core.apps@1'
-     OR metadata #>> '{config,operation}' IN ('app_find', 'app_request', 'app_place')
+     OR metadata #>> '{config,operation}' IN ('app_find', 'app_request', 'app_place', 'app_scaffold', 'app_validate', 'app_register')
     )
  ) THEN
   RAISE EXCEPTION 'registry 0136_app_kind_and_tools cannot be reversed: definitions declare app tools'

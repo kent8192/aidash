@@ -341,6 +341,8 @@ fn default_ticket_path() -> String {
 pub struct MarketplacePackageBundle {
 	pub manifest: AppManifest,
 	pub files: BTreeMap<String, String>,
+	#[serde(default)]
+	pub customized_from: Option<String>,
 }
 
 /// Optional lifecycle callback connecting Serving Version changes, withdrawals,
@@ -1248,6 +1250,13 @@ pub async fn install_marketplace_package(
 			manifest_digest: validated.manifest_digest,
 			static_assets_b64,
 			bundled_tool_sources: tool_sources,
+			package_files: bundle.files.clone(),
+			customized_from: bundle
+				.customized_from
+				.as_deref()
+				.map(str::trim)
+				.filter(|s| !s.is_empty())
+				.map(ToOwned::to_owned),
 			created_at: now,
 		};
 		repository::upsert_app_version(&mut **access.tx, &tenant, &stored).await?;
