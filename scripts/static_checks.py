@@ -2127,8 +2127,14 @@ TASK_MUX_RE = re.compile(
     r"|\b(?:FuturesUnordered|FuturesOrdered)\b"
     r"|\.\s*(?:buffered|buffer_unordered|for_each_concurrent|try_for_each_concurrent)\s*\("
 )
-# The open parenthesis of a call, after optional type arguments.
-_TASK_CALL_RE = r"\s*(?:::\s*<[^;{}]*?>\s*)?\("
+# What follows a function's path when it is called: its arguments, or the start
+# of its type arguments. Those may hold any type, `[u8; 32]` too, so nothing
+# after `<` is read.
+_TASK_CALL_RE = r"\s*(?:\(|::\s*<)"
+# The type arguments between a type and its function, brackets included.
+_TASK_TYPE_ARGS_RE = (
+    r"(?:::\s*<(?:[^;{}\[\]]|\[(?:[^\[\]]|\[[^\[\]]*\])*\]|\{[^{}]*\})*?>\s*)?"
+)
 _TASK_SPAWN_NAME_RE = r"spawn(?:_local)?(?:_on)?"
 _TASK_SPAWN_RE = _TASK_SPAWN_NAME_RE + _TASK_CALL_RE
 # `JoinSet` and `Handle` stand for every local name of the two types: see
@@ -2137,7 +2143,7 @@ TASK_RAW_SPAWN_RE = (
     r"\btokio\s*::\s*(?:task\s*::\s*)?" + _TASK_SPAWN_RE
     + r"|\b(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*(?:(?:try_)?current\s*\(\s*\)\s*\.\s*)?"
     + _TASK_SPAWN_RE
-    + r"|\bJoinSet\s*(?:::\s*<[^;{}]*?>\s*)?::\s*" + _TASK_SPAWN_RE
+    + r"|\bJoinSet\s*" + _TASK_TYPE_ARGS_RE + r"::\s*" + _TASK_SPAWN_RE
 )
 _TASK_BORROW_RE = r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?"
 _TASK_LOCK_WRAPPER_RE = (
@@ -2205,7 +2211,7 @@ TASK_TX_OWNER_RE = re.compile(
     r"|(?:\b\w+\s*)?\.\s*" + _TASK_BEGIN_NAMES_RE + r"\s*\("
     r"|\bself\s*\.\s*begin\s*\((?:[^,()]|\([^()]*\))*\)"
     r"|\.\s*connection\s*\(\s*\)\s*\.\s*begin\s*\("
-    r"|\b(?:NativeAccess|Access|Lease)\s*::\s*begin\w*\s*\("
+    r"|\b(?:NativeAccess|Access|Lease|Pool)\s*::\s*begin\w*\s*\("
 )
 # A pool under another name: a local bound to a pool or to `Pool::...(...)`, or a
 # `Pool` parameter or field.
@@ -2220,6 +2226,12 @@ TASK_POOL_FN_RE = re.compile(
     r"(?:\bfn\s+(\w+)\s*(?:<[^(){}]*>)?\s*\([^{};]*\)"
     r"|\blet\s+(\w+)\s*=\s*(?:async\s+)?(?:move\s+)?\|[^|]*\|)"
     r"\s*->\s*(?:" + _TASK_PATH_RE + r"(?:Result|Option)\s*<\s*)?" + _TASK_PATH_RE + r"Pool\b"
+)
+_TASK_ARGS_RE = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
+# From a call that returns a pool to the `begin` at the end of the same chain.
+_TASK_BEGIN_CHAIN_RE = (
+    r"\s*" + _TASK_ARGS_RE
+    + r"(?:\s*\?|\s*\.\s*await\b|\s*\.\s*\w+\s*" + _TASK_ARGS_RE + r")*?" + _TASK_BEGIN_RE
 )
 TASK_USE_RE = re.compile(r"\b(pub(?:\s*\([^)]*\))?\s+)?use\s+(?:::\s*)?([^;]+);")
 TASK_MUX_MACROS = frozenset({"select", "join", "try_join"})
@@ -2571,6 +2583,12 @@ def _scan_task_isolation_hits(wo):
             + r")\s*\("
         )
         pools |= {m.group(1) for m in from_fn.finditer(wo)}
+    # A pool that the chain which opens it never names.
+    heads = [re.escape(name) for name in sorted(pool_fns)] + [r"Pool\s*::\s*\w+"]
+    for match in re.finditer(r"\b(?:" + "|".join(heads) + r")" + _TASK_BEGIN_CHAIN_RE, wo):
+        if match.end() not in begin_ends:
+            begin_ends.add(match.end())
+            raw_hits.append(("tx-owner", match.start(), re.sub(r"\s+", " ", match.group(0))))
     if pools:
         begin_re = re.compile(
             r"\b(?:self\s*\.\s*)?(?:" + "|".join(sorted(map(re.escape, pools))) + r")" + _TASK_BEGIN_RE
