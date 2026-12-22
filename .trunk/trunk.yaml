@@ -39,6 +39,9 @@ lint:
         - deploy/helm/**/templates/**
         - enterprise/infra/gcp/helm/**/templates/**
         - enterprise/deploy/**/templates/**
+        # Rust and Python compare their generated JSON byte for byte (#1730).
+        - runner/fixtures/server-requests.json
+        - runner/fixtures/wire-parity-golden.json
         # Compact JSON is the byte-exact baseline for legacy policy serialization.
         - tests/fixtures/native_memory_policy_baseline.json
         # Compact JSON is the byte-exact baseline for legacy model requests.

@@ -4,6 +4,7 @@ use aidash_domain::{
 	scratch::{ScratchSettings, ScratchState},
 };
 use chrono::Utc;
+use reinhardt::query::IntoValue as _;
 use rstest::rstest;
 
 use crate::apps::execution::test_database::{DatabaseFixture, database};
@@ -52,16 +53,21 @@ async fn space_and_settings_are_tenant_scoped_and_transactional(
 	// A foreign-key check holds KEY SHARE. A stale touch must not wait for it,
 	// and repeated fresh touches must leave the first timestamp intact.
 	let mut key_holder = database.begin_in(&tenant_a).await;
-	let (sql, values) = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("scratch_spaces"))
-		.and_where(Expr::col("id").eq(Expr::value(space.id)))
-		.lock(LockType::KeyShare)
-		.build(PostgresQueryBuilder);
-	key_holder
-		.fetch_optional(&sql, convert_values(values))
-		.await
-		.unwrap();
+	crate::database::lock_order::query_optional(
+		key_holder.as_mut(),
+		crate::database::lock_order::LockResource::ScratchSpaces,
+		vec![crate::database::lock_order::LockKey::Uuid(space.id)],
+		crate::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("scratch_spaces"))
+			.and_where(Expr::col("id").eq(Expr::value(space.id)))
+			.to_owned(),
+		None,
+	)
+	.await
+	.unwrap();
 	let mut runner = database.begin_in(&tenant_a).await;
 	tokio::time::timeout(
 		std::time::Duration::from_secs(5),
@@ -165,6 +171,9 @@ async fn space_and_settings_are_tenant_scoped_and_transactional(
 	let mut expected = vec![default, space.id];
 	expected.sort();
 	assert_eq!(ids, expected);
+	// `load` holds `NoKeyUpdate`; `delete` takes `Update` in its own transaction (ADR 0256).
+	tx.commit().await.unwrap();
+	let mut tx = database.begin_in(&tenant_a).await;
 	delete(&mut *tx, "scratch-a", space.id).await.unwrap();
 	tx.commit().await.unwrap();
 	let mut tx = database.begin_in(&tenant_a).await;
@@ -321,35 +330,42 @@ async fn remote_runs_share_the_receiving_node_default(
 			])
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(vals)).await.unwrap();
-		let (sql, vals) = Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"task_id",
-					"thread_id",
-					"home_node",
-					"node",
-					"created_at",
-					"agent_id",
-					"agent_version",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				id.into_value(),
-				tenant.into_value(),
-				task.into_value(),
-				thread.into_value(),
-				"aidash://home".into_value(),
-				node.as_str().into_value(),
-				Utc::now().into_value(),
-				"agent".into_value(),
-				"1".into_value(),
-			])
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(vals)).await.unwrap();
+		crate::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::LockKey::Uuid(id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"home_node",
+							"node",
+							"created_at",
+							"agent_id",
+							"agent_version",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						id.into_value(),
+						tenant.into_value(),
+						task.into_value(),
+						thread.into_value(),
+						"aidash://home".into_value(),
+						node.as_str().into_value(),
+						Utc::now().into_value(),
+						"agent".into_value(),
+						"1".into_value(),
+					]);
+			},
+		)
+		.await
+		.unwrap();
 		let (sql, vals) = Query::insert()
 			.into_table(Alias::new("authorization_remote_admissions"))
 			.columns(
@@ -430,17 +446,25 @@ async fn remote_runs_share_the_receiving_node_default(
 			None
 		} else {
 			let mut tx = database.begin_in(&scope).await;
-			let (sql, values) = Query::select()
-				.column(Alias::new("name"))
-				.from(Alias::new("nodes"))
-				.and_where(Expr::col("tenant").eq(tenant.as_str()))
-				.and_where(Expr::col("name").eq(node.as_str()))
-				.lock(LockType::KeyShare)
-				.build(PostgresQueryBuilder);
-			tx.fetch_optional(&sql, convert_values(values))
-				.await
-				.unwrap()
-				.unwrap();
+			crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Nodes,
+				vec![crate::database::lock_order::LockKey::Text(format!(
+					"{tenant}:{node}"
+				))],
+				crate::database::lock_order::LockMode::KeyShare,
+				None,
+				Query::select()
+					.column(Alias::new("name"))
+					.from(Alias::new("nodes"))
+					.and_where(Expr::col("tenant").eq(tenant.as_str()))
+					.and_where(Expr::col("name").eq(node.as_str()))
+					.to_owned(),
+				None,
+			)
+			.await
+			.unwrap()
+			.unwrap();
 			Some(tx)
 		};
 		let mut adapter = ScratchAdapter {
@@ -535,7 +559,7 @@ async fn thread_run_loses_scratch_authority_when_starter_is_removed(
 ) {
 	use crate::apps::identity::services::{access::Access, identity::SubjectIdentity};
 	use aidash_application::scratch::scratch_space_for_run;
-	use reinhardt::query::{IntoValue as _, QueryStatementBuilder as _};
+	use reinhardt::query::IntoValue as _;
 	use serde_json::json;
 
 	let database = database.await;
@@ -561,31 +585,38 @@ async fn thread_run_loses_scratch_authority_when_starter_is_removed(
 	};
 	let mut tx = database.begin_in(&scope).await;
 	insert(&mut *tx, tenant, &space).await.unwrap();
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("threads"))
-		.columns(
-			[
-				"id",
-				"tenant",
-				"node",
-				"title",
-				"revision",
-				"scratch_space_id",
-				"created_by",
-			]
-			.map(Alias::new),
-		)
-		.values_panic([
-			thread.into_value(),
-			tenant.into_value(),
-			node.as_str().into_value(),
-			"Shared work".into_value(),
-			0_i64.into_value(),
-			space.id.into_value(),
-			"bob".into_value(),
-		])
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await.unwrap();
+	crate::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Threads,
+		crate::database::lock_order::LockKey::Uuid(thread),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"title",
+						"revision",
+						"scratch_space_id",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					thread.into_value(),
+					tenant.into_value(),
+					node.as_str().into_value(),
+					"Shared work".into_value(),
+					0_i64.into_value(),
+					space.id.into_value(),
+					"bob".into_value(),
+				]);
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	let bundle: aidash_domain::policy::PolicyBundle = serde_json::from_value(json!({
         "tenant":tenant,"subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},
@@ -938,17 +969,46 @@ async fn wipe_pending_space_commits_discards_before_legacy_purge_without_holding
 		.fetch_one(pool)
 		.await
 		.unwrap();
-	sqlx::query(
-		"INSERT INTO tasks (id, tenant, thread_id, node, title, description, status, created_by, owner)
-		 VALUES ($1, 'acme', $2, $3, 'Wipe task', 'Desc', 'RUNNING', 'alice', 'alice')",
+	let mut seed_tx = store.pool.begin(&scope).await.unwrap();
+	crate::database::lock_order::execute_fresh_row(
+		seed_tx.as_mut(),
+		crate::database::lock_order::LockResource::Tasks,
+		crate::database::lock_order::LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"node",
+						"title",
+						"description",
+						"status",
+						"created_by",
+						"owner",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					task.into_value(),
+					"acme".into_value(),
+					thread.id.into_value(),
+					node.as_str().into_value(),
+					"Wipe task".into_value(),
+					"Desc".into_value(),
+					"RUNNING".into_value(),
+					"alice".into_value(),
+					"alice".into_value(),
+				]);
+		},
 	)
-	.bind(task)
-	.bind(thread.id)
-	.bind(&node)
-	.execute(pool)
 	.await
 	.unwrap();
+	seed_tx.commit().await.unwrap();
 
+	crate::apps::execution::repositories::task_pods::ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let settings = place_wipe_task(&store, &mut tx, space, task).await;
 	let warm_id = Uuid::new_v4();
@@ -1050,27 +1110,37 @@ async fn wipe_pending_space_commits_discards_before_legacy_purge_without_holding
 	gate.wait_for_runner(&mut second).await;
 
 	let mut check_tx = db.begin_in(&scope).await;
-	let (sql, values) = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("scratch_spaces"))
-		.and_where(Expr::col("id").eq(Expr::value(space)))
-		.lock(LockType::NoKeyUpdate)
-		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-		.build(PostgresQueryBuilder);
-	let locked_row = check_tx.fetch_optional(&sql, convert_values(values)).await;
+	let locked_row = crate::database::lock_order::query_optional(
+		check_tx.as_mut(),
+		crate::database::lock_order::LockResource::ScratchSpaces,
+		vec![crate::database::lock_order::LockKey::Uuid(space)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("scratch_spaces"))
+			.and_where(Expr::col("id").eq(Expr::value(space)))
+			.to_owned(),
+		None,
+	)
+	.await
+	.map(|row| row.is_some());
 	assert!(
-		matches!(locked_row, Ok(Some(_))),
+		matches!(locked_row, Ok(true)),
 		"scratch_spaces lock must not be held across Runner call: {locked_row:?}"
 	);
-	let space_lock_ok: bool = crate::database::native::query_scalar(
-		&Query::select()
-			.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-				"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("task-pods:acme:{space}")).into()],
-			))
-			.to_string(PostgresQueryBuilder),
+	let space_lock_ok: bool = crate::database::lock_order::try_advisory_xact(
+		check_tx.as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryScratchSpace,
+		crate::database::lock_order::LockKey::Uuid(space),
+		vec![reinhardt::query::SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![
+				Expr::value(format!("task-pods:acme:{space}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
 	)
-	.scalar_one(&mut *check_tx)
 	.await
 	.unwrap();
 	assert!(
@@ -1118,41 +1188,111 @@ async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
 		.fetch_one(pool)
 		.await
 		.unwrap();
-	sqlx::query(
-		"INSERT INTO tasks (id, tenant, thread_id, node, title, description, status, created_by)
-		 VALUES ($1, 'acme', $2, $3, 'Run task', 'Desc', 'CANCELLED', 'alice')",
+	let mut seed_tx = store.pool.begin(&scope).await.unwrap();
+	let run_id = Uuid::new_v4();
+	crate::database::lock_order::execute_fresh_row(
+		seed_tx.as_mut(),
+		crate::database::lock_order::LockResource::Tasks,
+		crate::database::lock_order::LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"node",
+						"title",
+						"description",
+						"status",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					task.into_value(),
+					"acme".into_value(),
+					thread.id.into_value(),
+					node.as_str().into_value(),
+					"Run task".into_value(),
+					"Desc".into_value(),
+					"CANCELLED".into_value(),
+					"alice".into_value(),
+				]);
+		},
 	)
-	.bind(task)
-	.bind(thread.id)
-	.bind(&node)
-	.execute(pool)
 	.await
 	.unwrap();
-	sqlx::query(
-		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending)
-		 VALUES ($1, 'acme', $2, $3, $4, $5, 'agent', '1', 'CANCELLED', 'CANCELLED', $6)",
+	crate::database::lock_order::execute_fresh_row(
+		seed_tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockKey::Uuid(run_id),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"control",
+						"pending",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					run_id.into_value(),
+					"acme".into_value(),
+					task.into_value(),
+					thread.id.into_value(),
+					node.as_str().into_value(),
+					format!("aidash://machines/{node}").into_value(),
+					"agent".into_value(),
+					"1".into_value(),
+					"CANCELLED".into_value(),
+					"CANCELLED".into_value(),
+					serde_json::json!({"data": {}, "state_version": 1}).into_value(),
+				]);
+		},
 	)
-	.bind(Uuid::new_v4())
-	.bind(task)
-	.bind(thread.id)
-	.bind(&node)
-	.bind(format!("aidash://machines/{node}"))
-	.bind(serde_json::json!({"data": {}, "state_version": 1}))
-	.execute(pool)
 	.await
 	.unwrap();
+	seed_tx.commit().await.unwrap();
 	// stop_run only contacts the Runner for placements with a volume.
+	crate::apps::execution::repositories::task_pods::ensure_base(
+		&store,
+		"acme",
+		thread.scratch_space_id,
+	)
+	.await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	place_wipe_task(&store, &mut tx, thread.scratch_space_id, task).await;
 	tx.commit().await.unwrap();
 
-	sqlx::query(
-		"UPDATE threads SET scratch_wipe_requested = true, deleted_at = CURRENT_TIMESTAMP WHERE id = $1",
+	let mut mark_tx = store.pool.begin(&scope).await.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		mark_tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(thread.id)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("scratch_wipe_requested"), true)
+				.value_expr(Alias::new("deleted_at"), Expr::current_timestamp())
+				.and_where(Expr::col("id").eq(Expr::value(thread.id)));
+		},
 	)
-	.bind(thread.id)
-	.execute(pool)
 	.await
 	.unwrap();
+	mark_tx.commit().await.unwrap();
 
 	let image = format!("sandbox@sha256:{}", "a".repeat(64));
 	let policy = crate::config::ScratchOperatorPolicy::default();
@@ -1169,17 +1309,24 @@ async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
 
 	// While stop_run is stalled at the Runner, no threads row lock is held.
 	let mut check_tx = db.begin_in(&scope).await;
-	let (sql, values) = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("threads"))
-		.and_where(Expr::col("id").eq(Expr::value(thread.id)))
-		.and_where(Expr::col("scratch_wipe_requested").eq(true))
-		.lock(LockType::NoKeyUpdate)
-		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-		.build(PostgresQueryBuilder);
-	let locked = check_tx.fetch_optional(&sql, convert_values(values)).await;
+	let locked = crate::database::lock_order::query_optional(
+		check_tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(thread.id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread.id)))
+			.and_where(Expr::col("scratch_wipe_requested").eq(true))
+			.to_owned(),
+		None,
+	)
+	.await
+	.map(|row| row.is_some());
 	assert!(
-		matches!(locked, Ok(Some(_))),
+		matches!(locked, Ok(true)),
 		"the pending request must remain visible and unlocked during stop_run: {locked:?}"
 	);
 	check_tx.rollback().await.unwrap();

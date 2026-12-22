@@ -14,9 +14,12 @@
 //! 4. a Runner restart at any moment loses nothing: unless the volume
 //!    vanished or a person discarded the Layer, the last write the server
 //!    allowed is what the Layer keeps;
-//! 5. every state that is not final has a way out (the drain terminates).
+//! 5. every state that is not final has a way out (the drain terminates);
+//! 6. a Checkpoint Tree never unsaves its checkpoint, every stored slot
+//!    satisfies the database CHECKs, and no tree is left pending (ADR 0255).
 use aidash_domain::scratch::lifecycle::{
-	self, Command, Event, Layer, LayerState, Observation, ObservationKind, PodEndReason, Slot,
+	self, CheckpointTree, Command, Event, Layer, LayerState, MaterializationErrorKind,
+	MaterializationState, Observation, ObservationKind, PodEndReason, Slot,
 };
 use chrono::{DateTime, Duration, Utc};
 use proptest::prelude::*;
@@ -52,23 +55,38 @@ struct Plan {
 enum Transition {
 	Place,
 	Wait,
-	End { stop_after: i64 },
+	End {
+		stop_after: i64,
+	},
 	HandOver,
 	StintEnd,
 	Write,
 	Deliver(usize),
 	Advance(i64),
 	RunnerRestart,
-	LosePod { reported: bool },
+	LosePod {
+		reported: bool,
+	},
 	LoseNode,
 	VanishVolume,
-	FailSnapshot { counted: bool },
-	GrowthWanted { fits: bool },
+	FailSnapshot {
+		counted: bool,
+	},
+	GrowthWanted {
+		fits: bool,
+	},
 	RefuseGrowth,
-	Sample { urgent: bool, recovered: bool },
+	Sample {
+		urgent: bool,
+		recovered: bool,
+	},
 	Discard,
 	SaveAgain,
 	DeleteThread,
+	/// A waiting child asks for the tree of the n-th checkpoint.
+	RequestTree(usize),
+	/// The next derivation fails or pauses this way.
+	FailTree(MaterializationErrorKind),
 }
 
 struct Plans;
@@ -121,6 +139,13 @@ impl ReferenceStateMachine for Plans {
 			),
 			(1, Just(Transition::Discard).boxed()),
 			(1, Just(Transition::SaveAgain).boxed()),
+			(3, (0usize..4).prop_map(Transition::RequestTree).boxed()),
+			(
+				1,
+				prop::sample::select(MaterializationErrorKind::ALL)
+					.prop_map(Transition::FailTree)
+					.boxed(),
+			),
 		];
 		if !plan.thread_deleted {
 			match plan.task {
@@ -248,6 +273,10 @@ struct Harness {
 	written: u32,
 	/// The volume vanished, so property 4 does not apply.
 	lossy: bool,
+	/// How the next derivation ends; `None` publishes a tree.
+	tree_fault: Option<MaterializationErrorKind>,
+	/// Row ids the seam gave final copies.
+	rows: u128,
 }
 
 impl Harness {
@@ -271,6 +300,8 @@ impl Harness {
 			served: BTreeMap::new(),
 			written: 0,
 			lossy: false,
+			tree_fault: None,
+			rows: 0,
 		}
 	}
 
@@ -297,9 +328,35 @@ impl Harness {
 	/// server's placement loop does; other refusals are dropped.
 	fn server(&mut self, event: Event) {
 		let had_volume = self.slot.layer.has_volume;
+		let materializing = matches!(
+			event,
+			Event::MaterializationRequested { .. }
+				| Event::MaterializationRequeued { .. }
+				| Event::Materialized { .. }
+				| Event::MaterializationBlocked { .. }
+				| Event::MaterializationFailed { .. }
+		);
+		let copies = |slot: &Slot| {
+			slot.checkpoints
+				.iter()
+				.map(|c| (c.key, c.state, c.digest.clone()))
+				.collect::<Vec<_>>()
+		};
+		let before = copies(&self.slot);
 		match lifecycle::next(&self.slot, &event, self.now) {
 			Ok(step) => {
 				self.slot = step.slot;
+				// Property 6: a tree never changes the checkpoint it derives.
+				if materializing {
+					assert_eq!(copies(&self.slot), before, "{event:?}");
+				}
+				// The seam names a new final copy with its row id.
+				for checkpoint in &mut self.slot.checkpoints {
+					if checkpoint.id.is_none() {
+						self.rows += 1;
+						checkpoint.id = Some(Uuid::from_u128(0xf000 + self.rows));
+					}
+				}
 				if !had_volume && self.slot.layer.has_volume {
 					self.reservation += 1;
 				}
@@ -459,6 +516,31 @@ impl Harness {
 				self.queue.push_back(reaction);
 			}
 			Command::ReturnReservation => self.reservation -= 1,
+			Command::MaterializeCheckpoint { checkpoint_id } => {
+				// The dedicated Materializer answers through the seam.
+				let event = match self.tree_fault.take() {
+					None => Event::Materialized {
+						checkpoint: checkpoint_id,
+						tree: CheckpointTree {
+							upper_manifest: checkpoint_id,
+							effective_work: checkpoint_id,
+							inherited_layout: checkpoint_id,
+							retained_bytes: 1,
+							restore_bytes: 1,
+						},
+					},
+					Some(MaterializationErrorKind::Quota) => Event::MaterializationBlocked {
+						checkpoint: checkpoint_id,
+						detail: "quota".into(),
+					},
+					Some(kind) => Event::MaterializationFailed {
+						checkpoint: checkpoint_id,
+						kind,
+						detail: "fault".into(),
+					},
+				};
+				self.queue.push_back(Reaction::Server(event));
+			}
 			Command::ForgetPod
 			| Command::WithdrawGrowth
 			| Command::NoticeFreshStart
@@ -562,6 +644,9 @@ impl Harness {
 		if self.slot.pod.as_ref().is_none_or(lifecycle::Pod::quiet) {
 			let running: Vec<_> = self.pods.iter().filter(|pod| pod.alive).collect();
 			assert!(running.is_empty(), "quiet while {running:?} run");
+		}
+		for checkpoint in &self.slot.checkpoints {
+			assert!(checkpoint.consistent(), "property 6: {checkpoint:?}");
 		}
 		let generation = self.slot.layer.task_generation.get();
 		assert!(
@@ -678,6 +763,17 @@ impl Harness {
 			Transition::Discard => self.server(Event::Discard),
 			Transition::SaveAgain => self.server(Event::SaveAgain),
 			Transition::DeleteThread => self.server(Event::ThreadDeleted),
+			Transition::RequestTree(index) => {
+				if let Some(id) = self
+					.slot
+					.checkpoints
+					.get(*index % self.slot.checkpoints.len().max(1))
+					.and_then(|c| c.id)
+				{
+					self.server(Event::MaterializationRequested { checkpoint: id });
+				}
+			}
+			Transition::FailTree(kind) => self.tree_fault = Some(*kind),
 		}
 	}
 
@@ -685,6 +781,7 @@ impl Harness {
 	/// world answers everything. Properties 1 and 5: this settles.
 	fn drain(&mut self) {
 		self.fail_next = None;
+		self.tree_fault = None;
 		self.want_place = false;
 		if !self.slot.layer.task_ended {
 			self.server(Event::TaskEnded { stop_at: self.now });
@@ -714,6 +811,12 @@ impl Harness {
 			&& self.volume.is_none()
 			&& !self.pods.iter().any(|pod| pod.alive)
 			&& self.slot.pod.as_ref().is_none_or(lifecycle::Pod::quiet)
+			// Property 6: every requested tree settles.
+			&& self
+				.slot
+				.checkpoints
+				.iter()
+				.all(|c| c.materialization.state != MaterializationState::Pending)
 	}
 }
 

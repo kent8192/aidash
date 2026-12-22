@@ -562,6 +562,7 @@ async fn finish(
 					Ok(()) => continue,
 					Err(
 						Error::Forbidden
+						| Error::ForbiddenBecause(_)
 						| Error::Unauthorized
 						| Error::Conflict(_)
 						| Error::Invalid(_),
@@ -684,12 +685,9 @@ async fn finish(
 		{
 			let metadata: serde_json::Value = row.try_get("metadata")?;
 			let state: String = row.try_get("state")?;
-			if let Some(index) = crate::semantic::models::SemanticIndexe::locked(
-				&mut **lease.tx(),
-				bank.thread,
-				false,
-			)
-			.await?
+			if let Some(index) =
+				crate::semantic::models::SemanticIndexe::locked_late(lease.tx(), bank.thread, false)
+					.await?
 			{
 				reusable = matches!(state.as_str(), "PENDING" | "READY")
 					&& metadata["unit_revision"].as_i64() == Some(unit.revision)

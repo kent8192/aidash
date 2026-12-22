@@ -251,17 +251,27 @@ async fn pool_room(
 		.filter(TaskLayer::field_has_volume().eq(true));
 	// A reservation in another Space still spends this physical pool.
 	// Retain the foreground operator's existing pool-lock contract.
-	let reservations = if sweep::active() {
-		ledger
-			.order_by(&["id"])
-			.select_for_update()
-			.nowait()
-			.all_with_executor(tx)
-			.await
+	let reservations: Vec<TaskLayer> = if sweep::active() {
+		crate::database::lock_order::queries::query_all_models(
+			tx,
+			crate::database::lock_order::LockResource::ExecutionTaskLayers,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+				.and_where(reinhardt::query::Expr::col("storage_pool").eq(pool.to_owned()))
+				.and_where(reinhardt::query::Expr::col("pending_bytes").is_not_null())
+				.and_where(reinhardt::query::Expr::col("has_volume").eq(true))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await?
 	} else {
-		ledger.all_with_executor(tx).await
-	}
-	.map_err(DbError::from)?;
+		ledger.all_with_executor(tx).await.map_err(DbError::from)?
+	};
 	let room = reservations.iter().fold(free, |n, row| {
 		n.saturating_sub(row.pending_bytes.unwrap_or(0) as u64)
 	});
@@ -331,13 +341,21 @@ async fn reconcile(
 	let Some(mut rows) = lifecycle::load(&mut tx, layer_id).await? else {
 		return Ok(());
 	};
-	let pods = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?;
+	let pods: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
 	let current = rows.pod.as_ref().is_some_and(|p| {
 		p.id == found.id
 			&& p.task_id == Some(task)

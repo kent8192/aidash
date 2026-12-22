@@ -1,6 +1,6 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
-use reinhardt::query::{Expr, LockType};
+use reinhardt::query::Expr;
 use sha2::{Digest, Sha256};
 
 #[rstest::rstest]
@@ -14,15 +14,19 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 	let fixture = root;
 	let ws = fixture.threads[0];
 	let event = fixture.emit(ws, 1).await;
-	let mut barrier = fixture.f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
-			.expr(Expr::cust(
-				"pg_advisory_xact_lock(71003202, hashtext('acme'))",
-			))
-			.to_string(PostgresQueryBuilder),
+	let mut barrier = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	crate::database::lock_order::advisory_xact(
+		barrier.as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryAuthorizationDecision,
+		crate::database::lock_order::LockKey::Text("acme".into()),
+		vec![
+			Expr::value(71_003_202_i64).into(),
+			reinhardt::query::SimpleExpr::FunctionCall(
+				reinhardt::query::IntoIden::into_iden("hashtext"),
+				vec![Expr::value("acme").into()],
+			),
+		],
 	)
-	.execute(&mut *barrier)
 	.await
 	.unwrap();
 	let sequence_sql = Query::select()
@@ -297,15 +301,20 @@ async fn notification_during_initial_authority_read_is_retained(
 	let (stop, subscriber) = subscription;
 	let ws = fixture.threads[0];
 	let before = fixture.emit(ws, 1).await;
-	let mut ownership = fixture.f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
+	let mut ownership = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	crate::database::lock_order::query_all(
+		ownership.as_mut(),
+		crate::database::lock_order::LockResource::AuthorizationThreads,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.column(Alias::new("thread_id"))
 			.from(Alias::new("authorization_threads"))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
+		None,
 	)
-	.execute(&mut *ownership)
 	.await
 	.unwrap();
 	// Initial liveness uses a read-only snapshot, but the canonical page reader

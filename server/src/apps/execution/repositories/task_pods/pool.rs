@@ -129,14 +129,22 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 	};
 	let mut locked = Locked::space(tx, tenant, space).await?;
 	let settings = warm_from(store, locked.tx(), tenant, &object).await?;
-	let mut pods = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.order_by(&["id"])
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut **locked.tx())
-		.await
-		.map_err(DbError::from)?;
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let mut pods: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut **locked.tx(),
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
 	let now = Utc::now();
 	let active = pods
 		.iter()
@@ -204,15 +212,23 @@ pub(super) async fn drain_unused(
 	space: Uuid,
 ) -> Result<bool> {
 	let mut locked = Locked::space(tx, tenant, space).await?;
-	let spares = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.filter(TaskPod::field_task_id().is_null())
-		.order_by(&["id"])
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut **locked.tx())
-		.await
-		.map_err(DbError::from)?;
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let spares: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut **locked.tx(),
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.and_where(reinhardt::query::Expr::col("task_id").is_null())
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
 	let draining = !spares.is_empty();
 	let now = Utc::now();
 	for pod in spares {

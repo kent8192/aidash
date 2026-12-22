@@ -127,17 +127,29 @@ async fn an_admission_does_not_wait_for_the_workers_open_run_write(
 ) {
 	// Arrange: the worker is writing its Run row and has not committed.
 	let inbox = Inbox::new(database.await, run).await;
+	use reinhardt::query::ExprTrait as _;
 	let mut worker = inbox.begin().await;
-	worker
-		.execute(
-			&format!(
-				"UPDATE task_executions SET updated_at = now() WHERE id = '{}'",
-				inbox.run
-			),
-			vec![],
-		)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *worker,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			inbox.run,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("updated_at"),
+					reinhardt::query::Expr::current_timestamp(),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(inbox.run)),
+				);
+		},
+	)
+	.await
+	.unwrap();
 
 	// Act: a sender admits an input meanwhile.
 	let mut sender = inbox.begin().await;

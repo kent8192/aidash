@@ -117,25 +117,38 @@ impl TenantAdministrator {
 	/// a service or agent subject that no Mapping ever named, under
 	/// `credential.issue`. A credential for a person's subject would act as that
 	/// person in every decision and audit.
+	/// Like [`Self::authorize_issuable`], appending the decision immediately.
 	pub(crate) async fn require_issuable(
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		snapshot: &Snapshot,
 		subject: &str,
 	) -> Result<()> {
+		let (evaluation, decision) = self.authorize_issuable(tx, snapshot, subject).await?;
+		super::super::AuthorizationDecision::append(tx, self.tenant(), &evaluation, &decision).await
+	}
+
+	/// Checks that `subject` is issuable without acquiring the audit cursor yet.
+	async fn authorize_issuable(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		snapshot: &Snapshot,
+		subject: &str,
+	) -> Result<(
+		aidash_domain::policy::Evaluation,
+		aidash_domain::policy::Decision,
+	)> {
 		let kind = snapshot
 			.bundle
 			.subjects
 			.get(subject)
 			.map(|entry| entry.kind.clone());
-		self.require(
-			tx,
+		let audit = self.authorize(
 			snapshot,
 			rules::CREDENTIAL_ISSUE,
 			subject,
 			json!({"kind": kind}),
-		)
-		.await?;
+		)?;
 		if aidash_domain::identity::tenant_administration::is_builtin_agent_subject(subject) {
 			return Err(Error::Forbidden);
 		}
@@ -162,7 +175,7 @@ impl TenantAdministrator {
 					.into(),
 			));
 		}
-		Ok(())
+		Ok(audit)
 	}
 
 	/// Issues a credential for this member's own subject, bound to its
@@ -185,12 +198,11 @@ impl TenantAdministrator {
 			.pool
 			.atomic(&self.scope()?, async |tx| {
 				let snapshot = self.lock(tx, false).await?;
-				if own {
+				let (evaluation, decision) = if own {
 					credentials::validate_lifetime(lifetime)?;
-					self.require(tx, &snapshot, rules::CREDENTIAL_CREATE, subject, json!({}))
-						.await?;
+					self.authorize(&snapshot, rules::CREDENTIAL_CREATE, subject, json!({}))?
 				} else {
-					self.require_issuable(tx, &snapshot, subject).await?;
+					let audit = self.authorize_issuable(tx, &snapshot, subject).await?;
 					let maximum = super::super::Tenant::credential_maximum(
 						tx,
 						self.tenant(),
@@ -199,14 +211,15 @@ impl TenantAdministrator {
 					)
 					.await?;
 					credentials::validate_tenant_lifetime(lifetime, maximum)?;
-				}
+					audit
+				};
 				if !crate::authorization::identity::enabled(&snapshot, subject) {
 					return Err(Error::Invalid(
 						"credential subject must exist and be enabled, including its delegators"
 							.into(),
 					));
 				}
-				routes
+				let issued = routes
 					.issue(
 						tx,
 						&snapshot,
@@ -219,7 +232,15 @@ impl TenantAdministrator {
 							mapping: own.then_some(self.mapping_id),
 						},
 					)
-					.await
+					.await?;
+				super::super::AuthorizationDecision::append(
+					tx,
+					self.tenant(),
+					&evaluation,
+					&decision,
+				)
+				.await?;
+				Ok(issued)
 			})
 			.await?;
 		Ok(IssuedCredential { credential, token })
@@ -342,20 +363,30 @@ impl TenantAdministrator {
 					})
 					.await;
 			}
-			if found
+			let audit = if found
 				.as_ref()
 				.is_none_or(|credential| credential.mapping_id != Some(self.mapping_id))
 			{
-				self.require(
-					tx,
+				Some(self.authorize(
 					&snapshot,
 					rules::CREDENTIAL_REVOKE,
 					&id.to_string(),
 					json!({}),
+				)?)
+			} else {
+				None
+			};
+			let revoked = AuthorizationCredential::revoke_in(tx, self.tenant(), id).await?;
+			if let Some((evaluation, decision)) = audit {
+				super::super::AuthorizationDecision::append(
+					tx,
+					self.tenant(),
+					&evaluation,
+					&decision,
 				)
 				.await?;
 			}
-			AuthorizationCredential::revoke_in(tx, self.tenant(), id).await
+			Ok(revoked)
 		})
 		.await
 	}

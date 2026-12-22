@@ -4,9 +4,11 @@ use crate::{
 };
 use aidash_domain::{
 	Task,
+	context::source::{MAX_SOURCE_BYTES, QueryMaterial},
 	semantic::{
 		InputRead,
 		degraded::{marker, partial},
+		remote::MAX_QUERY_BYTES,
 	},
 };
 use serde_json::Value;
@@ -19,25 +21,11 @@ pub async fn retrieve(
 	budget: usize,
 	degrade: bool,
 ) -> Result<Option<Value>> {
-	let mut query = format!("{}\n{}", task.title, task.description);
-	for (_, text) in inputs {
-		query.push('\n');
-		query.push_str(text);
-	}
-	retrieve_with_query(repository, task, inputs, &query, budget, degrade).await
-}
-pub async fn retrieve_with_query(
-	repository: &dyn RunSemanticRepository,
-	task: &Task,
-	inputs: &[(InputRead, String)],
-	query: &str,
-	budget: usize,
-	degrade: bool,
-) -> Result<Option<Value>> {
 	if repository.remote() {
 		repository.suspend().await?;
+		let query = QueryMaterial::for_task(task, inputs, MAX_QUERY_BYTES);
 		let result = repository
-			.remote_context(task, inputs, query, budget)
+			.remote_context(task, inputs, &query.text, budget)
 			.await?;
 		repository.refresh_remote().await?;
 		// The receipt keeps its field; the model sees it only when something was
@@ -49,8 +37,9 @@ pub async fn retrieve_with_query(
 			receipt
 		}));
 	}
+	let query = QueryMaterial::for_task(task, inputs, MAX_SOURCE_BYTES);
 	let mut scope = repository.local_scope().await?;
-	let (result, incomplete) = match scope.retrieve(query, budget, degrade).await? {
+	let (result, incomplete) = match scope.retrieve(&query.text, budget, degrade).await? {
 		// A degraded slot read no entry, so it begins no dependency journal.
 		ThreadContext::Unavailable(cause) if degrade => return Ok(Some(marker(cause))),
 		// The READY part of an incomplete index still depends on what it read.
@@ -80,37 +69,6 @@ pub async fn retrieve_with_query(
 #[cfg(test)]
 mod tests;
 
-/// Native combined retrieval has one query. Admission requires every effective
-/// source policy to agree, including declarations that keep the default.
-pub fn query_material(
-	run: &aidash_domain::Run,
-	task: &Task,
-	inputs: &[(InputRead, String)],
-	max_bytes: usize,
-) -> Result<aidash_domain::context::source::QueryMaterial> {
-	use aidash_domain::context::source::{self, AcceptedQueryInput, QueryPolicy};
-	let policy = run
-		.context
-		.binding_snapshot
-		.as_deref()
-		.map(aidash_domain::registry::bindings::sources::semantic_query_policy)
-		.transpose()?
-		.unwrap_or(QueryPolicy::TaskInputsV1);
-	let accepted = inputs
-		.iter()
-		.map(|(read, text)| AcceptedQueryInput {
-			sequence: read.sequence,
-			text: text.clone(),
-		})
-		.collect::<Vec<_>>();
-	Ok(source::query_material(
-		policy,
-		&format!("{}\n{}", task.title, task.description),
-		&accepted,
-		max_bytes,
-	))
-}
-
 /// The native combined provider's reusable read key. The Harness delegates
 /// this material to the environment so other providers can use their own keys.
 pub fn retrieval_key(
@@ -121,16 +79,10 @@ pub fn retrieval_key(
 ) -> Result<aidash_domain::context::sources::RetrievalKey> {
 	Ok(aidash_domain::context::sources::RetrievalKey::new(
 		run.id,
-		frame.task,
+		&QueryMaterial::for_task(frame.task, frame.inputs, MAX_SOURCE_BYTES),
 		frame.inputs.iter().map(|(read, _)| read.clone()).collect(),
 		frame.budget,
 		bindings.into(),
 		scope,
-	)
-	.with_query_material(&query_material(
-		run,
-		frame.task,
-		frame.inputs,
-		aidash_domain::context::source::MAX_SOURCE_BYTES,
-	)?))
+	))
 }
