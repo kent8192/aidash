@@ -185,7 +185,7 @@ async fn apply(
 		thread,
 		grant,
 	};
-	let tx = &mut **access.tx;
+	let tx = &mut *access.tx;
 	let address = Address {
 		tenant,
 		scope: &scope,
@@ -332,7 +332,7 @@ pub(crate) async fn confirmed(
 		thread: request.thread_id,
 		grant,
 	};
-	let tx = &mut **access.tx;
+	let tx = &mut *access.tx;
 	let edit = &preview.edit;
 	let address = Address {
 		tenant: reader.tenant,

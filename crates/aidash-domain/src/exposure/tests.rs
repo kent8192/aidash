@@ -1123,7 +1123,7 @@ fn memory_lookup_is_eager_and_budget_exempt_when_builtin_l0_is_enabled() {
 	{
 		agent_def.definition.config["remove_default"] = json!(["memory_lookup"]);
 	}
-	let filtered_catalog = catalog(&removed_snapshot, &run.specs, &[], None).unwrap();
+	let filtered_catalog = super::catalog(&removed_snapshot, &run.specs, &[], None).unwrap();
 	for lookup in ["memory_list", "memory_grep", "memory_read"] {
 		assert!(
 			filtered_catalog.iter().all(|c| c.alias != lookup),

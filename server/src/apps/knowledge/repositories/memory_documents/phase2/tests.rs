@@ -327,6 +327,8 @@ async fn optimistic_retry_rebuild_preserves_confirmation_and_restore_fails_close
 		superseded_by: None,
 		inherited_provenance: vec![kept].into(),
 		erased_at: None,
+		cleared_at: None,
+		cleared_by: None,
 	};
 	Amendment::objects()
 		.insert_with_executor(&mut *tx, &amendment)
@@ -603,6 +605,8 @@ async fn index_ranks_verified_first_retires_overflow_pages_and_splits_in_place(
 				superseded_by: None,
 				inherited_provenance: vec![s1].into(),
 				erased_at: None,
+				cleared_at: None,
+				cleared_by: None,
 			},
 		)
 		.await
@@ -979,6 +983,8 @@ async fn multi_node_tenant_dreaming_excludes_leaks_and_separates_maturity_from_v
 				superseded_by: None,
 				inherited_provenance: vec![src_node_verified].into(),
 				erased_at: None,
+				cleared_at: None,
+				cleared_by: None,
 			},
 		)
 		.await
