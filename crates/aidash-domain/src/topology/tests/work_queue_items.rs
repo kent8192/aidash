@@ -1576,3 +1576,33 @@ fn an_ask_passed_out_of_an_item_is_caught_but_ordinary_work_leaves() {
 		Some("c")
 	);
 }
+
+#[rstest::rstest]
+#[case::unknown_field(
+	serde_json::json!({"item_id":"b","instructions":"Read page 2."}),
+	"items[1]: unknown field `instructions`"
+)]
+#[case::missing_field(serde_json::json!({"item_id":"b"}), "items[1]: missing field `instruction`")]
+#[case::wrong_type(
+	serde_json::json!({"item_id":2,"instruction":"Read page 2."}),
+	"items[1]: `item_id`: invalid type: integer `2`, expected a string"
+)]
+#[case::wrong_input(
+	serde_json::json!({"item_id":"b","instruction":"Read.","inputs":["a",{"kind":"tape"}]}),
+	"items[1]: `inputs[1]`"
+)]
+#[case::wrong_item(serde_json::json!(7), "items[1]: an item is a string or an object")]
+fn a_refused_queue_item_names_its_index_and_field(
+	#[case] second: serde_json::Value,
+	#[case] expected: &str,
+) {
+	let items = serde_json::json!(["page-1", second]);
+	let listed = queue_items(items.clone()).unwrap_err().to_string();
+	let sourced = serde_json::from_value::<QueueSource>(serde_json::json!({ "items": items }))
+		.unwrap_err()
+		.to_string();
+	for error in [listed, sourced] {
+		assert!(error.starts_with(expected), "{error}");
+		assert!(!error.contains("untagged"), "{error}");
+	}
+}

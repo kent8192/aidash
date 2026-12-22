@@ -439,4 +439,56 @@ mod tests {
 		// The call does not change the short sentence a Run's `error` shows.
 		assert_eq!(refusal.to_string(), "task_delegate: policy denied the call");
 	}
+
+	#[rstest]
+	#[case::stale_holder(Refusal::StaleHolder, "stale_holder", "StaleHolder")]
+	#[case::invalid(
+		Refusal::Invalid("Only an Exit Point may return to the Conductor.".into()),
+		"team_refused",
+		"Invalid("
+	)]
+	fn a_team_refusal_reaches_the_agent_without_rust_names(
+		#[case] refusal: Refusal,
+		#[case] code: &str,
+		#[case] leaked: &str,
+	) {
+		let reason = refusal.to_string();
+		let receipt = serde_json::json!({"status":"refused","code":"refused","reason":reason,
+			"refusal":ReceiptRefusal::Team(refusal)});
+		let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
+		assert_eq!(result["status"], "rejected", "{result}");
+		assert_eq!(result["error"]["code"], code, "{result}");
+		assert!(!result.to_string().contains(leaked), "{result}");
+		assert!(!reason.contains(leaked), "{reason}");
+	}
+
+	#[rstest]
+	#[case::nothing_kept(false, "rejected")]
+	#[case::part_kept(true, "failed")]
+	fn a_refusal_after_a_kept_part_is_not_rejected(
+		#[case] part_committed: bool,
+		#[case] status: &str,
+	) {
+		let receipt = serde_json::json!({"status":"refused","part_committed":part_committed,
+			"refusal":ReceiptRefusal::Team(Refusal::Ended)});
+		let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
+		assert_eq!(result["status"], status, "{result}");
+	}
+
+	#[rstest]
+	fn a_refused_drive_read_says_what_it_needs() {
+		let receipt = serde_json::json!({"status":"blocked","refusal":ReceiptRefusal::DriveAccess});
+		let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
+		assert_eq!(result["status"], "rejected", "{result}");
+		assert_eq!(result["error"]["code"], "drive_access_refused", "{result}");
+		let message = result["error"]["message"].as_str().unwrap();
+		assert!(message.contains("Drive Read Grant"), "{message}");
+	}
+
+	#[rstest]
+	#[case::done(serde_json::json!({"status":"completed","refusal":"drive_access"}))]
+	#[case::unnamed(serde_json::json!({"status":"refused","reason":"no"}))]
+	fn a_receipt_that_names_no_refusal_is_left_to_its_tool(#[case] receipt: serde_json::Value) {
+		assert!(ReceiptRefusal::result(&receipt).is_none());
+	}
 }

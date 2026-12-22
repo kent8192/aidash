@@ -3089,3 +3089,17 @@ async fn memory_amend_refuses_model_verification_conductor_and_background_duty(
 	}
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }
+
+/// The schema check runs before the tool, so it too names the item and the field (#2190).
+#[rstest]
+fn a_queue_item_the_schema_refuses_names_its_index_and_field() {
+	let spec = builtins()["queue_enqueue"].specification().parameters;
+	let input = json!({"queue":"pages","items":["page-1",{"item_id":"b","instruction":"Read.","priority":1}]});
+
+	let error = super::check_call_arguments("queue_enqueue", &spec, &input)
+		.unwrap_err()
+		.to_string();
+
+	assert!(error.contains("/items/1"), "{error}");
+	assert!(error.contains("priority"), "{error}");
+}

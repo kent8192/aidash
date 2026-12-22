@@ -5532,11 +5532,19 @@ mod tests {
 	fn send_refusal_formats_send_held_and_other_refusals() {
 		assert_eq!(
 			send_refusal(&topology::journal::Refusal::SendHeld),
-			json!({"status":"refused","code":"send_held","reason":"send_held"})
+			json!({"status":"refused","code":"send_held","reason":"send_held",
+				"refusal":{"team":"send_held"}})
 		);
 		assert_eq!(
-			send_refusal(&topology::journal::Refusal::Stopped),
-			json!({"status":"refused","code":"refused","reason":"Stopped"})
+			send_refusal(&topology::journal::Refusal::StaleHolder),
+			json!({"status":"refused","code":"refused",
+				"reason":topology::journal::Refusal::StaleHolder.to_string(),
+				"refusal":{"team":"stale_holder"}})
+		);
+		assert!(
+			!topology::journal::Refusal::StaleHolder
+				.to_string()
+				.contains("StaleHolder")
 		);
 	}
 }
