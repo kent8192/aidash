@@ -73,12 +73,17 @@ async fn receipt(
 	id: Uuid,
 	tenant: &str,
 ) -> Result<Option<Receipt>> {
+	// Purge reads a receipt after it locked the Runs, and an absent receipt left
+	// no lock behind.
+	let keys = vec![crate::database::lock_order::LockKey::Uuid(id)];
+	let resource = crate::database::lock_order::LockResource::AuthorizationRemoteTerminalReceipts;
+	let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
 	crate::database::lock_order::queries::query_optional_as(
 		tx,
-		crate::database::lock_order::LockResource::AuthorizationRemoteTerminalReceipts,
-		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		resource,
+		keys,
 		crate::database::lock_order::LockMode::Share,
-		None,
+		behavior,
 		Query::select()
 			.column(Asterisk)
 			.from(Alias::new(TABLE))
@@ -202,13 +207,16 @@ async fn project(
 	{
 		return Err(blocked());
 	}
+	let keys = vec![crate::database::lock_order::LockKey::Uuid(record.id)];
+	let resource = crate::database::lock_order::LockResource::TaskExecutions;
+	let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
 	let raw: Option<aidash_domain::run_state::RawRun> =
 		crate::database::lock_order::queries::query_optional_record(
 			tx,
-			crate::database::lock_order::LockResource::TaskExecutions,
-			vec![crate::database::lock_order::LockKey::Uuid(record.id)],
+			resource,
+			keys,
 			crate::database::lock_order::LockMode::Update,
-			None,
+			behavior,
 			Query::select()
 				.column(Asterisk)
 				.from(Alias::new("task_executions"))
@@ -391,14 +399,17 @@ pub(crate) async fn sources_in(
 	tenant: &str,
 	node: &str,
 ) -> Result<Vec<String>> {
+	let keys = vec![crate::database::lock_order::LockKey::Text(format!(
+		"{tenant}:{node}"
+	))];
+	let resource = crate::database::lock_order::LockResource::AuthorizationRemoteTerminalReceipts;
+	let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
 	let saved: Vec<Receipt> = crate::database::lock_order::queries::query_all_as(
 		&mut *tx,
-		crate::database::lock_order::LockResource::AuthorizationRemoteTerminalReceipts,
-		vec![crate::database::lock_order::LockKey::Text(format!(
-			"{tenant}:{node}"
-		))],
+		resource,
+		keys,
 		crate::database::lock_order::LockMode::Share,
-		None,
+		behavior,
 		Query::select()
 			.column(Asterisk)
 			.from(Alias::new(TABLE))

@@ -232,9 +232,10 @@ pub(crate) async fn record(
 		.and_where(Expr::col("expires_at").gt(Expr::value(now)))
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
-	stop_runs(tx, tenant).await?;
-	// A restore leaves them stopped, as it leaves stopped Runs (#557).
+	// Duties before Runs (ADR 0231). A restore leaves them stopped, as it
+	// leaves stopped Runs (#557).
 	crate::apps::workspaces::services::duties::stop_for_tenant(tx, tenant).await?;
+	stop_runs(tx, tenant).await?;
 	Ok(row)
 }
 

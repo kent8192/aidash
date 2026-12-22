@@ -378,13 +378,22 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 		return Ok(None);
 	};
 	Locked::slot_in(&mut *tx, &found.tenant, found.scratch_space_id).await?;
-	let behavior = crate::database::sweep::active()
+	let sweeping = crate::database::sweep::active()
 		.then_some(crate::database::lock_order::NonBlocking::Nowait);
 	use reinhardt::query::{Expr, ExprTrait as _};
+	// A placement has locked its Space's Pods by ID already, and it loads one
+	// slot after another. The Space row above keeps every other writer of these
+	// rows out, so a late one is free or belongs to this transaction.
+	let every = [crate::database::lock_order::LockKey::All];
+	let pods = crate::database::lock_order::LockResource::ExecutionTaskPods;
+	let behavior = match sweeping {
+		Some(behavior) => Some(behavior),
+		None => crate::database::lock_order::late_in(&mut *tx, pods, &every).await?,
+	};
 	let pod: Option<TaskPod> = crate::database::lock_order::queries::query_all_models(
 		&mut *tx,
-		crate::database::lock_order::LockResource::ExecutionTaskPods,
-		vec![crate::database::lock_order::LockKey::All],
+		pods,
+		every.to_vec(),
 		crate::database::lock_order::LockMode::Update,
 		behavior,
 		reinhardt::query::Query::select()
@@ -397,10 +406,16 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 	)
 	.await?
 	.pop();
+	let layers = crate::database::lock_order::LockResource::ExecutionTaskLayers;
+	let key = vec![crate::database::lock_order::LockKey::Uuid(layer_id)];
+	let behavior = match sweeping {
+		Some(behavior) => Some(behavior),
+		None => crate::database::lock_order::late_in(&mut *tx, layers, &key).await?,
+	};
 	let Some(layer) = crate::database::lock_order::queries::query_optional_model::<TaskLayer>(
 		&mut *tx,
-		crate::database::lock_order::LockResource::ExecutionTaskLayers,
-		vec![crate::database::lock_order::LockKey::Uuid(layer_id)],
+		layers,
+		key,
 		crate::database::lock_order::LockMode::Update,
 		behavior,
 		reinhardt::query::Query::select()
@@ -413,11 +428,16 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 	else {
 		return Ok(None);
 	};
+	let copies = crate::database::lock_order::LockResource::ExecutionLayerCheckpoints;
+	let behavior = match sweeping {
+		Some(behavior) => Some(behavior),
+		None => crate::database::lock_order::late_in(&mut *tx, copies, &every).await?,
+	};
 	let mut checkpoints: Vec<LayerCheckpoint> =
 		crate::database::lock_order::queries::query_all_models(
 			&mut *tx,
-			crate::database::lock_order::LockResource::ExecutionLayerCheckpoints,
-			vec![crate::database::lock_order::LockKey::All],
+			copies,
+			every.to_vec(),
 			crate::database::lock_order::LockMode::Update,
 			behavior,
 			reinhardt::query::Query::select()

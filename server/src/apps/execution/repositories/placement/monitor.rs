@@ -10,7 +10,7 @@ use crate::{
 	Result,
 	database::{
 		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
-		native::{ReadOnlyTx, query},
+		native::ReadOnlyTx,
 	},
 	store::Store,
 };
@@ -194,31 +194,38 @@ async fn signal(
 			if locked.is_none() {
 				return Ok(false);
 			}
-			let mut update = Query::update();
-			update
-				.table(table)
-				.value_expr(
-					Alias::new(field),
-					SimpleExpr::CustomWithExpr(
-						path.into(),
-						vec![Expr::value(serde_json::to_value(&wait)?).into()],
-					),
-				)
-				.cond_where(matches.clone());
 			if candidate.generation.is_none() {
 				// The ordinary activation trigger publishes this transition. No
 				// separate notification transaction or execution event is needed.
 				RunRecord::worker_context(tx.as_mut()).await?;
-				update.value_expr(
-					Alias::new("revision"),
-					Expr::col("revision").add(Expr::value(1_i64)),
-				);
 			}
-			Ok(query(&update.to_string(PostgresQueryBuilder))
-				.execute(&mut **tx)
-				.await?
-				.rows_affected()
-				== 1)
+			let value = serde_json::to_value(&wait)?;
+			let changed = lock_order::execute_update_for_mode(
+				&mut **tx,
+				resource,
+				vec![LockKey::Uuid(candidate.id)],
+				LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value_expr(
+							Alias::new(field),
+							SimpleExpr::CustomWithExpr(
+								path.into(),
+								vec![Expr::value(value).into()],
+							),
+						)
+						.cond_where(matches.clone());
+					if candidate.generation.is_none() {
+						update.value_expr(
+							Alias::new("revision"),
+							Expr::col("revision").add(Expr::value(1_i64)),
+						);
+					}
+				},
+			)
+			.await?;
+			Ok(changed == 1)
 		})
 		.await?;
 	if changed && warn {

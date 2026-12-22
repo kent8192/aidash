@@ -40,7 +40,9 @@ async fn lock_content(tx: &mut Transaction, tenant: &str, digest: Digest) -> Res
 			Err(Error::SweepBusy("Blob publication"))
 		};
 	}
-	lock_order::advisory_xact(
+	// A Fold learns the digests it writes only after it locked the inbox and
+	// the Space. Another writer of the same content then refuses it.
+	lock_order::queries::advisory_xact_late(
 		tx.as_mut(),
 		LockResource::AdvisoryBlob,
 		LockKey::Text(key_text),

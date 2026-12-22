@@ -392,9 +392,10 @@ pub(crate) async fn publish_peer_task(
 
 // Transaction scoped, independent of the compatible locks on threads.
 // Acquire before publication inserts and before the admission history snapshot.
-async fn guard_thread(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
+// A pass that tells several Runs reaches a later Thread after an inbox head.
+pub(crate) async fn guard_thread(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
 	let key = format!("aidash:thread-audience:{thread}");
-	crate::database::lock_order::advisory_xact(
+	crate::database::lock_order::queries::advisory_xact_late(
 		tx,
 		crate::database::lock_order::LockResource::AdvisoryRunInput,
 		crate::database::lock_order::LockKey::Uuid(thread),

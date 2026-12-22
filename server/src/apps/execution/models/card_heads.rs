@@ -24,7 +24,9 @@ pub struct CardHead {
 impl CardHead {
 	/// Waits for and takes the right to write the team state of `card` until
 	/// the transaction ends, creating the head on first use. `false` when the
-	/// Card's Thread does not exist or was deleted.
+	/// Card's Thread does not exist or was deleted. A transaction that already
+	/// holds a later lock is refused instead of waiting (ADR 0231 §1.8), so a
+	/// writer names its Cards before anything else.
 	pub(crate) async fn lock_ordered(tx: &mut dyn TransactionExecutor, card: Uuid) -> Result<bool> {
 		let source = Query::select()
 			.column(Alias::new("id"))
@@ -34,12 +36,11 @@ impl CardHead {
 			.and_where(Expr::col("deleted_at").is_null())
 			.to_owned();
 		// Rewriting `tenant` with itself only takes the row lock.
-		let affected = lock_order::execute_insert_for_mode(
+		let affected = lock_order::queries::execute_insert_late(
 			tx,
 			LockResource::CardHeads,
-			vec![LockKey::Uuid(card)],
+			LockKey::Uuid(card),
 			LockMode::NoKeyUpdate,
-			true,
 			|insert| {
 				insert
 					.columns(["card_id", "tenant"].map(Alias::new))

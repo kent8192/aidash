@@ -30,7 +30,8 @@ pub struct RunInbox {
 impl RunInbox {
 	/// Locks the inbox head of `run` until the transaction ends, creating it
 	/// on first use. Waits for another sender, a response being accepted or
-	/// the Run's end. `false` when the Run does not exist.
+	/// the Run's end. `false` when the Run does not exist. A transaction that
+	/// already holds a later lock is refused instead of waiting (ADR 0231 §1.8).
 	pub(crate) async fn lock_ordered(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
 		let source = Query::select()
 			.column(Alias::new("id"))
@@ -39,12 +40,11 @@ impl RunInbox {
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.to_owned();
 		// Rewriting `tenant` with itself only takes the row lock.
-		let affected = lock_order::execute_insert_for_mode(
+		let affected = lock_order::queries::execute_insert_late(
 			tx,
 			LockResource::RunInboxHeads,
-			vec![LockKey::Uuid(run)],
+			LockKey::Uuid(run),
 			LockMode::NoKeyUpdate,
-			true,
 			|insert| {
 				insert
 					.columns(["run_id", "tenant"].map(Alias::new))

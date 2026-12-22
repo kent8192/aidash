@@ -1243,6 +1243,10 @@ pub(super) async fn invoke(
 	access.require(&thread, "thread.read").await?;
 	let read_only = matches!(op, "topology_check" | "task_plan_read" | "queue_wave_read");
 	if !read_only {
+		if op == "task_plan_apply" {
+			// The new plan may restart its Subnodes' teams as well as this one.
+			teams::prelock_plan(access, run.thread_id).await?;
+		}
 		teams::require_open_root(access, run.thread_id).await?;
 	}
 	let task = goals::task(&mut **access.tx, run.task_id, !read_only).await?;

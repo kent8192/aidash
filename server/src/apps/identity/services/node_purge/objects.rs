@@ -136,12 +136,15 @@ pub(super) async fn ids(
 			Expr::col("id").into(),
 			&provisional.into_iter().collect::<Vec<_>>(),
 		)));
+	let resource = crate::database::lock_order::LockResource::CoreObjects;
+	let keys = vec![crate::database::lock_order::LockKey::All];
+	let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
 	let mut selected: BTreeSet<Uuid> = crate::database::lock_order::locked_ids(
 		tx,
-		crate::database::lock_order::LockResource::CoreObjects,
-		vec![crate::database::lock_order::LockKey::All],
+		resource,
+		keys,
 		crate::database::lock_order::LockMode::Update,
-		None,
+		behavior,
 		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("core_objects"))

@@ -268,14 +268,16 @@ pub(super) async fn lock_authorization_threads(
 		.and_where(Expr::col("thread_id").is_in(ids.iter().copied().map(Expr::value)))
 		.order_by(Alias::new("thread_id"), reinhardt::query::Order::Asc)
 		.to_owned();
-	let _ = crate::database::lock_order::query_all(
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	let keys: Vec<_> = ids.into_iter().map(LockKey::Uuid).collect();
+	// One pass can check several recipients after it told an earlier one.
+	let behavior = lock_order::late_in(tx, LockResource::AuthorizationThreads, &keys).await?;
+	let _ = lock_order::query_all(
 		tx,
-		crate::database::lock_order::LockResource::AuthorizationThreads,
-		ids.into_iter()
-			.map(crate::database::lock_order::LockKey::Uuid)
-			.collect(),
-		crate::database::lock_order::LockMode::Share,
-		None,
+		LockResource::AuthorizationThreads,
+		keys,
+		LockMode::Share,
+		behavior,
 		query,
 		None,
 		None,

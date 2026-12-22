@@ -1606,40 +1606,53 @@ pub(crate) async fn fills_person_seat(
 	Ok(false)
 }
 
-async fn require_approvals(access: &mut Access, root: Uuid, task: &PlannedTask) -> Result<()> {
-	for approval in &task.approvals {
-		let row = crate::database::lock_order::query_optional(
-			&mut **access.tx,
-			crate::database::lock_order::LockResource::HumanRequests,
-			vec![crate::database::lock_order::LockKey::Uuid(*approval)],
-			crate::database::lock_order::LockMode::Share,
-			None,
-			Query::select()
-				.columns(["response", "answered_by"].map(Alias::new))
-				.from(Alias::new("human_requests"))
-				.and_where(Expr::col("id").eq(Expr::value(*approval)))
-				.and_where(Expr::col("thread_id").eq(Expr::value(root)))
-				.and_where(Expr::col("kind").eq("APPROVAL_REQUIRED"))
-				.to_owned(),
-			None,
-		)
-		.await?;
-		let available = match row {
-			Some(row) => {
-				let answer: Option<Value> = row.try_get("response")?;
-				let approver: Option<String> = row.try_get("answered_by")?;
-				approver.is_some_and(|name| {
-					access
-						.snapshot
-						.bundle
-						.subjects
-						.get(&name)
-						.is_some_and(|subject| subject.enabled)
-				}) && answer.is_some_and(|answer| answer == true || answer["approved"] == true)
-			}
-			None => false,
-		};
-		if !available {
+/// Every Task needs its own current approvals. The Tasks share one key order,
+/// so the approvals of the whole transition are locked in one read (ADR 0231).
+async fn require_approvals(access: &mut Access, root: Uuid, tasks: &[&PlannedTask]) -> Result<()> {
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource, SortedIds};
+	let ids = SortedIds::new(tasks.iter().flat_map(|task| task.approvals.iter().copied()));
+	if ids.is_empty() {
+		return Ok(());
+	}
+	let keys: Vec<LockKey> = ids.iter().copied().map(LockKey::Uuid).collect();
+	let resource = LockResource::HumanRequests;
+	let behavior = lock_order::late_in(&mut **access.tx, resource, &keys).await?;
+	let rows = lock_order::query_all(
+		&mut **access.tx,
+		resource,
+		keys,
+		LockMode::Share,
+		behavior,
+		Query::select()
+			.columns(["id", "response", "answered_by"].map(Alias::new))
+			.from(Alias::new("human_requests"))
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(root)))
+			.and_where(Expr::col("kind").eq("APPROVAL_REQUIRED"))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned(),
+		None,
+		Some("id"),
+	)
+	.await?;
+	let mut approved = BTreeSet::new();
+	for row in rows {
+		let answer: Option<Value> = row.try_get("response")?;
+		let approver: Option<String> = row.try_get("answered_by")?;
+		if approver.is_some_and(|name| {
+			access
+				.snapshot
+				.bundle
+				.subjects
+				.get(&name)
+				.is_some_and(|subject| subject.enabled)
+		}) && answer.is_some_and(|answer| answer == true || answer["approved"] == true)
+		{
+			approved.insert(row.try_get::<Uuid>("id")?);
+		}
+	}
+	for task in tasks {
+		if let Some(approval) = task.approvals.iter().find(|id| !approved.contains(id)) {
 			return Err(Error::Refused(format!(
 				"Task {} requires current approval {approval} on this Card.",
 				task.id
@@ -2193,7 +2206,6 @@ async fn apply_next_group(
 				migration::check_task(id, previous.as_ref(), &topology, plan)?;
 			}
 		}
-		require_approvals(access, run.thread_id, task).await?;
 		let messages = evidence(access, run.thread_id, &confirmed, task).await?;
 		let node_inputs = if topology.participants.iter().any(|seat| {
 			matches!(seat, Participant::Node { .. })
@@ -2205,6 +2217,13 @@ async fn apply_next_group(
 		};
 		checked.insert(id, (topology, team, messages, node_inputs, previous));
 	}
+	let tasks: Vec<&PlannedTask> = transition
+		.admit
+		.iter()
+		.chain(&transition.reconfigure)
+		.map(|id| &transition.plan.entries[id].task)
+		.collect();
+	require_approvals(access, run.thread_id, &tasks).await?;
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}

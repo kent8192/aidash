@@ -907,7 +907,8 @@ pub(crate) async fn memory_file(
 			crate::database::lock_order::GatewayLock::DriveVersion {
 				drive: drive.id,
 				version: number,
-			},
+			}
+			.late(),
 		)
 		.await?
 		.ok_or_else(gone)?;
@@ -924,7 +925,8 @@ pub(crate) async fn memory_file(
 			version: proof.version,
 			id: proof.entry_id,
 			digest: proof.digest.clone(),
-		},
+		}
+		.late(),
 	)
 	.await?
 	.ok_or_else(gone)?;

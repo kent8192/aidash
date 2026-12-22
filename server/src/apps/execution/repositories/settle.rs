@@ -1210,6 +1210,13 @@ async fn step(store: &Store, tx: &mut native::Transaction, card: Uuid) -> Result
 	let Some(discovered) = discover_next(tx, card).await? else {
 		return Ok(Step::Idle);
 	};
+	// complete_in shares the Card's Thread row. A participant works in another
+	// Thread, so take the Card's here, before the Task and the request.
+	crate::authorization::execution::conductor::settlement::lock_card(
+		&mut **tx,
+		discovered.task_id,
+	)
+	.await?;
 	let task = super::store::finalization::task(&mut **tx, discovered.task_id).await?;
 	let (control, revision, waiting): (String, i64, bool) = {
 		let mut run_query = Query::select();
@@ -1390,6 +1397,12 @@ async fn abandon_request(
 				return Ok(None);
 			}
 			let task_thread = if fail_task {
+				// The Card's Thread comes before the Task, as in `step`.
+				crate::authorization::execution::conductor::settlement::lock_card(
+					&mut **tx,
+					discovered.task_id,
+				)
+				.await?;
 				Some(
 					super::store::finalization::task(&mut **tx, discovered.task_id)
 						.await?

@@ -47,7 +47,7 @@ impl TenantAdministrations {
 			.atomic(&administrator.scope()?, async |tx| {
 				let audit = if let Some(mut update) = update {
 					let (_, audit) = administrator
-						.locked_authorized(tx, TENANT_UPDATE, true)
+						.locked_settings(tx, TENANT_UPDATE, true)
 						.await?;
 					update.disabled_preinstalled_tools = update
 						.disabled_preinstalled_tools

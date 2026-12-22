@@ -161,7 +161,10 @@ impl Run {
 			.all_with_executor(tx)
 			.await
 			.map_err(|error| crate::Error::from(reinhardt::core::exception::Error::from(error)))?;
-		for row in rows.into_iter().filter(Self::waits_for_identity) {
+		// Each update locks its row, so go through them in key order (ADR 0231).
+		let mut rows: Vec<_> = rows.into_iter().filter(Self::waits_for_identity).collect();
+		rows.sort_unstable_by_key(|row| row.id);
+		for row in rows {
 			// A disabled identity does not come back by itself: a person decides.
 			let mut causes = row.run_causes();
 			causes.wait(

@@ -191,12 +191,14 @@ async fn discover_sources(
 			.from(Alias::new(table))
 			.order_by(Alias::new("id"), Order::Asc);
 		let rows: Vec<reinhardt::db::backends::Row> = if lock {
+			// A Node purge reads them after it locked its peers' admissions.
+			let behavior = lock_order::late_in(&mut *tx, resource, &[LockKey::All]).await?;
 			lock_order::query_all(
 				tx,
 				resource,
 				vec![LockKey::All],
 				LockMode::Share,
-				None,
+				behavior,
 				query,
 				None,
 				Some("id"),

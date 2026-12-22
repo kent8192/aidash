@@ -55,74 +55,49 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 				.add(Expr::col(("r", "id")).equals(("c", "entry_id")))
 				.add(Expr::col(("r", "version")).equals(("c", "entry_version"))),
 		)
-		.and_where(Expr::col(("c", "tenant")).eq(Expr::cust("$1")))
-		.and_where(Expr::col(("c", "entry_id")).eq(Expr::cust("$2")))
-		.and_where(Expr::col(("c", "entry_version")).eq(Expr::cust("$3")))
-		.and_where(Expr::col(("c", "node")).eq(Expr::cust("$4")))
+		.and_where(Expr::col(("c", "tenant")).eq(Expr::value(access.identity.tenant.as_str())))
+		.and_where(Expr::col(("c", "entry_id")).eq(Expr::value(reference.id.as_str())))
+		.and_where(Expr::col(("c", "entry_version")).eq(Expr::value(reference.version.as_str())))
+		.and_where(Expr::col(("c", "node")).eq(Expr::value(node.as_str())))
 		.and_where(Expr::col(("c", "enabled")))
 		.to_owned();
-	let document: Option<Value> = if !access.inherited_lease {
-		if gateway_locks::deployment(&access.tx) {
-			let mut locked = query.clone();
-			locked
-				.and_where(
-					Expr::col(("c", "tenant")).eq(Expr::value(access.identity.tenant.as_str())),
-				)
-				.and_where(Expr::col(("c", "entry_id")).eq(Expr::value(reference.id.as_str())))
-				.and_where(
-					Expr::col(("c", "entry_version")).eq(Expr::value(reference.version.as_str())),
-				)
-				.and_where(Expr::col(("c", "node")).eq(Expr::value(node.as_str())));
-			let row = lock_order::query_optional(
-				&mut **access.tx,
-				LockResource::AuthorizationCatalog,
-				vec![LockKey::Text(format!(
-					"{}:{}@{}",
-					node.as_str(),
-					reference.id,
-					reference.version
-				))],
-				LockMode::Share,
-				None,
-				locked,
-				Some(&["c"]),
-			)
-			.await?;
-			match row {
-				Some(row) => row.try_get("metadata").ok(),
-				None => None,
-			}
-		} else if !lock_order::gateway_found(
+	let row = if !access.inherited_lease && gateway_locks::deployment(&access.tx) {
+		let keys = vec![LockKey::Text(format!(
+			"{}:{}@{}",
+			node.as_str(),
+			reference.id,
+			reference.version
+		))];
+		let behavior = lock_order::late(&mut access.tx, LockResource::AuthorizationCatalog, &keys);
+		lock_order::query_optional(
 			&mut **access.tx,
-			GatewayLock::CatalogApproval {
-				node: node.as_str().to_owned(),
-				entry: reference.id.clone(),
-				version: reference.version.clone(),
-			},
+			LockResource::AuthorizationCatalog,
+			keys,
+			LockMode::Share,
+			behavior,
+			query,
+			Some(&["c"]),
 		)
 		.await?
+	} else {
+		if !access.inherited_lease
+			&& !lock_order::gateway_found_late(
+				&mut **access.tx,
+				GatewayLock::CatalogApproval {
+					node: node.as_str().to_owned(),
+					entry: reference.id.clone(),
+					version: reference.version.clone(),
+				},
+			)
+			.await?
 		{
 			return Ok(None);
-		} else {
-			let query = query.to_string(PostgresQueryBuilder);
-			crate::database::native::query_scalar(&query)
-				.bind(&access.identity.tenant)
-				.bind(&reference.id)
-				.bind(&reference.version)
-				.bind(node.as_str())
-				.scalar_optional(&mut **access.tx)
-				.await?
 		}
-	} else {
-		let query = query.to_string(PostgresQueryBuilder);
-		crate::database::native::query_scalar(&query)
-			.bind(&access.identity.tenant)
-			.bind(&reference.id)
-			.bind(&reference.version)
-			.bind(node.as_str())
-			.scalar_optional(&mut **access.tx)
+		crate::database::native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut **access.tx)
 			.await?
 	};
+	let document: Option<Value> = row.map(|row| row.try_get("metadata")).transpose()?;
 
 	if document.is_some()
 		&& let Some(entry) = declared
@@ -240,12 +215,14 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			.order_by((Alias::new("c"), Alias::new("entry_id")), Order::Asc)
 			.order_by((Alias::new("c"), Alias::new("entry_version")), Order::Asc)
 			.to_owned();
+		let keys = vec![LockKey::Text(format!("{}:*", node.as_str()))];
+		let behavior = lock_order::late(&mut access.tx, LockResource::AuthorizationCatalog, &keys);
 		lock_order::query_all(
 			&mut **access.tx,
 			LockResource::AuthorizationCatalog,
-			vec![LockKey::Text(format!("{}:*", node.as_str()))],
+			keys,
 			LockMode::Share,
-			None,
+			behavior,
 			query,
 			Some(&["c"]),
 			None,
@@ -256,6 +233,10 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 		.collect::<Result<Vec<Value>>>()?
 	};
 
+	// The approvals (920) precede the built-in definitions (1300) they name.
+	if access.has_state_preload() {
+		access.prepare_state_builtin_definitions().await?;
+	}
 	// Hold the build's declarations across the read even if a concurrent
 	// request for another Deployment replaces the shared cache.
 	let pinned = crate::bootstrap::pinned_system_catalog(&access.node_id)?;

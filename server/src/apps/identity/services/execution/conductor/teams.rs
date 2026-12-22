@@ -126,6 +126,47 @@ pub(super) async fn lock_open_root_until(
 	root_available(access, root, false, true, Some(deadline)).await
 }
 
+/// Take the Card's head and Thread before the worker's own Thread authority.
+/// Nothing is decided here: the pass asks again, under both, whether the Card
+/// is open.
+pub(crate) async fn prelock_root(
+	access: &mut Access,
+	root: Uuid,
+	deadline: Option<tokio::time::Instant>,
+) -> Result<()> {
+	use crate::database::authority_change::{current_setting, set_local};
+	if deadline.is_none() {
+		root_available(access, root, true, true, None).await?;
+		return Ok(());
+	}
+	// The deadline limits only the wait for the Card.
+	let previous = current_setting(&mut **access.tx, "lock_timeout").await?;
+	root_available(access, root, true, true, deadline).await?;
+	set_local(&mut **access.tx, "lock_timeout", previous).await
+}
+
+/// Take the heads of a Card and of its open Subnodes in one order, before the
+/// Thread rows that follow them (ADR 0231). A Subnode created meanwhile is
+/// refused rather than waited for when the plan reaches it.
+pub(super) async fn prelock_plan(access: &mut Access, card: Uuid) -> Result<()> {
+	let mut cards: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("card_thread_id").eq(Expr::value(card)))
+			.and_where(Expr::col("closed_at").is_null())
+			.and_where(Expr::col("deleted_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **access.tx)
+	.await?;
+	cards.push(card);
+	for card in crate::database::lock_order::SortedIds::new(cards).iter() {
+		crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, *card).await?;
+	}
+	Ok(())
+}
+
 async fn limit_root_lock(
 	access: &mut Access,
 	deadline: Option<tokio::time::Instant>,

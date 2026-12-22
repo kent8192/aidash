@@ -107,9 +107,8 @@ async fn reserve_effects(tx: &mut dyn TransactionExecutor, effects: &[Effect]) -
 			Expr::col("id").is_in(tasks.into_iter().map(Expr::value)),
 		)
 		.await?;
-		for task in active {
-			finalization::run_inboxes(tx, task.id).await?;
-		}
+		let active: Vec<_> = active.iter().map(|task| task.id).collect();
+		finalization::task_inboxes(tx, &active).await?;
 	}
 	for run in runs {
 		let current = RunInput::queue_receiver(tx, run).await?;

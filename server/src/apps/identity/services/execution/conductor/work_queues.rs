@@ -7336,10 +7336,18 @@ async fn during_pass<F: std::future::Future>(evaluating: bool, work: F) -> F::Ou
 	}
 }
 
-async fn pass_access(store: &Store, creator: &Run, evaluating: bool) -> Result<Option<Access>> {
+/// The authority of a pass that writes the Card `root`, whose head and Thread
+/// are already held.
+async fn pass_access(
+	store: &Store,
+	creator: &Run,
+	root: Uuid,
+	evaluating: bool,
+	deadline: Option<tokio::time::Instant>,
+) -> Result<Option<Access>> {
 	during_pass(
 		evaluating,
-		super::super::access_for_run(store, &creator.metadata(), true),
+		super::super::access_for_card_pass(store, &creator.metadata(), root, deadline),
 	)
 	.await
 }
@@ -7408,7 +7416,15 @@ async fn subnode_pass_once(
 		Err(Error::NotFound(_)) => return Ok(None),
 		Err(e) => return Err(e),
 	};
-	let Some(mut access) = pass_access(&f.store, &creator_run, evaluate_at.is_some()).await? else {
+	let Some(mut access) = pass_access(
+		&f.store,
+		&creator_run,
+		root_thread_id,
+		evaluate_at.is_some(),
+		None,
+	)
+	.await?
+	else {
 		return Ok(None);
 	};
 	// Scaling changes are counted only once the pass commits (#1455).

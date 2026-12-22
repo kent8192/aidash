@@ -141,8 +141,20 @@ impl ThreadScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn lock_for_deletion(&mut self, thread: Uuid) -> Result<()> {
-		// Serialization has already taken the Tenant sharing lock. Reserve
-		// the Card and then its trigger targets without waiting under it.
+		// Serialization has already taken the Tenant sharing lock. Cancelling
+		// the work below writes the Card's team, so the heads come first (ADR
+		// 0231). A caller that locked the Thread's authority is refused instead
+		// of waiting for a busy Card.
+		let cards: Vec<Uuid> = crate::database::native::query_scalar(
+			&card_threads(thread).to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **self.access.tx)
+		.await?;
+		for card in lock_order::SortedIds::new(cards).iter() {
+			crate::apps::execution::models::CardHead::lock_ordered(self.access.tx.as_mut(), *card)
+				.await?;
+		}
+		// Reserve the Card and then its trigger targets without waiting.
 		let mut root_query = Query::select();
 		root_query
 			.column("id")
@@ -167,13 +179,14 @@ impl ThreadScope for Scope<'_> {
 			.from("threads")
 			.and_where(Expr::col("card_thread_id").eq(Expr::value(thread)))
 			.order_by("id", Order::Asc);
-		lock_order::scalar_all::<Uuid>(
+		lock_order::locked_ids(
 			self.access.tx.as_mut(),
 			LockResource::Threads,
 			vec![LockKey::Uuid(thread)],
 			LockMode::Update,
 			Some(NonBlocking::Nowait),
 			nested_query,
+			"id",
 		)
 		.await?;
 		Ok(())
@@ -276,9 +289,12 @@ impl ThreadScope for Scope<'_> {
 				Expr::col("thread_id").eq(Expr::value(thread)),
 			)
 			.await?;
-			for task in &tasks {
-				finalization::run_inboxes(&mut **self.access.tx, task.id).await?;
-			}
+			// The Runs of every Task share one key order.
+			finalization::task_inboxes(
+				&mut **self.access.tx,
+				&tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+			)
+			.await?;
 			let terminal = ["COMPLETED", "FAILED", "CANCELLED"];
 			let mut runs_query = Query::select();
 			runs_query

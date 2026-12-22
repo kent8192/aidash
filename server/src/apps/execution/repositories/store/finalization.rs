@@ -138,12 +138,19 @@ pub(crate) async fn active(
 /// Local admission participates even when no Run exists yet. There is no
 /// task_id FK on task_executions (a peer's Home can live in another Cell).
 pub(crate) async fn run_inboxes(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
+	task_inboxes(tx, &[task]).await
+}
+
+/// [`run_inboxes`] for every one of `tasks`, whose Runs share one key order.
+pub(crate) async fn task_inboxes(tx: &mut dyn TransactionExecutor, tasks: &[Uuid]) -> Result<()> {
+	if tasks.is_empty() {
+		return Ok(());
+	}
 	let runs = native::query_scalar::<Uuid>(
 		&Query::select()
 			.column("id")
 			.from("task_executions")
-			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.order_by("tenant", Order::Asc)
+			.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
 			.order_by("id", Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)

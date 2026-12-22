@@ -469,14 +469,15 @@ pub(crate) async fn delete(tx: &mut dyn TransactionExecutor, tenant: &str, id: U
 	let Some(row) = record(tx, tenant, id, true).await? else {
 		return Err(Error::NotFound("duty not found".into()));
 	};
+	// Lock order (ADR 0231): the Duty, its triggers, its Tasks, then their Runs.
+	super::duty_events::delete_duty_secrets(tx, tenant, id).await?;
+	preserve_flow_ancestry(tx, tenant, id).await?;
 	// Its open Router and Watcher Tasks stop before their script rows go
 	// with it (#1011).
 	super::duty_scripts::cancel_open(tx, tenant, row.id).await?;
-	preserve_flow_ancestry(tx, tenant, id).await?;
 	// Ticks go with their Duty through the cascading key; its Budgets go
 	// too, while its spend stays in the ledger (#1012).
 	crate::apps::identity::repositories::budgets::delete_for_duty(tx, tenant, row.id).await?;
-	super::duty_events::delete_duty_secrets(tx, tenant, id).await?;
 	DutyRecord::objects()
 		.delete_with_executor(tx, row.id)
 		.await
@@ -516,17 +517,17 @@ async fn preserve_flow_ancestry(
 	.scalar_one(&mut *tx)
 	.await?;
 	if let Some(parent) = parent {
-		crate::database::lock_order::execute_update_for_mode(
+		crate::database::lock_order::execute_ordered_update(
 			&mut *tx,
 			crate::database::lock_order::LockResource::Tasks,
-			vec![crate::database::lock_order::LockKey::All],
 			crate::database::lock_order::LockMode::Update,
-			true,
-			|update| {
-				update
-					.value_expr(Alias::new("deleted_duty_parent_id"), Expr::value(parent))
+			|tasks| {
+				tasks
 					.and_where(Expr::col("tenant").eq(tenant))
 					.and_where(Expr::col("duty_id").eq(Expr::value(duty)));
+			},
+			|update| {
+				update.value_expr(Alias::new("deleted_duty_parent_id"), Expr::value(parent));
 			},
 		)
 		.await?;

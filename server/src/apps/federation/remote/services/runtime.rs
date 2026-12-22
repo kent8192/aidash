@@ -1360,23 +1360,27 @@ impl Home {
 				.transition_in(&mut tx, task.id, task.revision, &self.owner(), next)
 				.await?;
 			if let Some(detail) = declared.filter(|_| next == TaskStatus::Failed) {
-				use reinhardt::query::{ExprTrait, QueryStatementBuilder};
+				use reinhardt::query::ExprTrait;
 				let outcome = aidash_domain::goal::TaskOutcome::CouldNot;
-				crate::database::native::query(
-					&reinhardt::query::Query::update()
-						.table(reinhardt::query::Alias::new("tasks"))
-						.value(reinhardt::query::Alias::new("outcome"), outcome.as_str())
-						.value(
-							reinhardt::query::Alias::new("outcome_reason"),
-							detail.clone(),
-						)
-						.and_where(
-							reinhardt::query::Expr::col("id")
-								.eq(reinhardt::query::Expr::value(ended.id)),
-						)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
+				crate::database::lock_order::execute_update_for_mode(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::Tasks,
+					vec![crate::database::lock_order::LockKey::Uuid(ended.id)],
+					crate::database::lock_order::LockMode::NoKeyUpdate,
+					true,
+					|update| {
+						update
+							.value(reinhardt::query::Alias::new("outcome"), outcome.as_str())
+							.value(
+								reinhardt::query::Alias::new("outcome_reason"),
+								detail.clone(),
+							)
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(ended.id)),
+							);
+					},
 				)
-				.execute(&mut *tx)
 				.await?;
 				ended.outcome = Some(outcome);
 				ended.outcome_reason = detail;

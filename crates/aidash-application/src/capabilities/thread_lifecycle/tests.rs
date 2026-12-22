@@ -186,8 +186,8 @@ async fn a_refused_deletion_touches_nothing_of_the_thread(
 	let side_effects = [
 		"lock_for_deletion",
 		"visible_thread",
-		"delete_attachments",
 		"stop_schedules",
+		"delete_attachments",
 		"mark_deleted",
 		"stop_work",
 		"create:thread_tombstone",

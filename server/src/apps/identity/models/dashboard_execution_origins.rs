@@ -117,12 +117,19 @@ impl DashboardExecutionOrigin {
 			kind: aidash_domain::run_state::WaitKind::Person,
 			detail: "external identity disabled".to_owned(),
 		})?;
-		crate::database::lock_order::execute_update_for_mode(
+		crate::database::lock_order::execute_ordered_update(
 			db,
 			crate::database::lock_order::LockResource::TaskExecutions,
-			vec![crate::database::lock_order::LockKey::All],
 			crate::database::lock_order::LockMode::Update,
-			true,
+			|runs| {
+				runs.and_where(
+					reinhardt::query::Condition::any()
+						.add(Expr::col("id").in_subquery(saved))
+						.add(Expr::col("id").in_subquery(legacy)),
+				)
+				.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+				.and_where(Expr::col("control").ne(Expr::value("CANCELLED")));
+			},
 			|update| {
 				update
 					.value(Alias::new("control"), "PAUSED")
@@ -138,14 +145,7 @@ impl DashboardExecutionOrigin {
 						Alias::new("revision"),
 						Expr::col("revision").add(Expr::value(1_i64)),
 					)
-					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-					.and_where(
-						reinhardt::query::Condition::any()
-							.add(Expr::col("id").in_subquery(saved))
-							.add(Expr::col("id").in_subquery(legacy)),
-					)
-					.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-					.and_where(Expr::col("control").ne(Expr::value("CANCELLED")));
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp());
 			},
 		)
 		.await?;

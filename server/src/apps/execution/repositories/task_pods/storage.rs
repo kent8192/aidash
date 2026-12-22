@@ -141,9 +141,11 @@ pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Resul
 /// operator may have expanded one above today's default.
 pub(crate) async fn pin_existing(store: &Store, policy: &PodCapacityPolicy) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-	let mut tx = store.pool.begin(&scope).await?;
 	let mut ceilings = std::collections::HashMap::new();
 	loop {
+		// One transaction per batch: a second read of the table would ask again
+		// for rows this one still holds, and a batch keeps its result alone.
+		let mut tx = store.pool.begin(&scope).await?;
 		let rows: Vec<TaskLayer> = crate::database::lock_order::queries::query_all_models(
 			&mut *tx,
 			crate::database::lock_order::LockResource::ExecutionTaskLayers,
@@ -186,6 +188,7 @@ pub(crate) async fn pin_existing(store: &Store, policy: &PodCapacityPolicy) -> R
 				.await
 				.map_err(DbError::from)?;
 		}
+		tx.commit().await?;
 	}
 }
 

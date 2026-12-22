@@ -1683,8 +1683,14 @@ async fn release_unpaid_judge_lease(
 					Err(Error::NotFound(_)) => return Ok(ReleaseApplyOutcome::AlreadyReleased),
 					Err(err) => return Err(err),
 				};
-				let Some(mut access) =
-					super::pass_access(&f.store, &creator_run, nonblocking_lock).await?
+				let Some(mut access) = super::pass_access(
+					&f.store,
+					&creator_run,
+					candidate.root,
+					nonblocking_lock,
+					Some(deadline.deadline()),
+				)
+				.await?
 				else {
 					return Ok(ReleaseApplyOutcome::Retained(
 						RetentionReason::FenceUnavailable,
@@ -1823,8 +1829,14 @@ async fn reserve_for_paid_judge(
 						Err(Error::NotFound(_)) => return Ok(None),
 						Err(err) => return Err(err),
 					};
-					let Some(mut access) =
-						super::pass_access(&f.store, &creator_run, nonblocking_lock).await?
+					let Some(mut access) = super::pass_access(
+						&f.store,
+						&creator_run,
+						snapshot.root,
+						nonblocking_lock,
+						Some(deadline.deadline()),
+					)
+					.await?
 					else {
 						return Ok(None);
 					};
@@ -1925,8 +1937,14 @@ async fn mirror_dispatch_authorized(
 						Err(Error::NotFound(_)) => return Ok(()),
 						Err(err) => return Err(err),
 					};
-					let Some(mut access) =
-						super::pass_access(&f.store, &creator_run, nonblocking_lock).await?
+					let Some(mut access) = super::pass_access(
+						&f.store,
+						&creator_run,
+						candidate.root,
+						nonblocking_lock,
+						Some(deadline.deadline()),
+					)
+					.await?
 					else {
 						return Ok(());
 					};
@@ -2023,7 +2041,14 @@ async fn advance_under_lock_inner(
 			Err(Error::NotFound(_)) => return Ok(None),
 			Err(err) => return Err(err),
 		};
-		let Some(mut access) = super::pass_access(&f.store, &creator_run, nonblocking_lock).await?
+		let Some(mut access) = super::pass_access(
+			&f.store,
+			&creator_run,
+			root_thread_id,
+			nonblocking_lock,
+			None,
+		)
+		.await?
 		else {
 			return Ok(None);
 		};
@@ -2824,9 +2849,13 @@ async fn prepare_judge_call(
 ) -> Result<Option<PreparedJudgeCall>> {
 	let manifests = evidence::prefetch(f, scope, candidate).await?;
 	let judge_run = f.store.run(scope, candidate.creator_run_id).await?;
-	let mut access = super::pass_access(&f.store, &judge_run, nonblocking_lock)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	// Nothing here writes the Card, so this authority does not wait for it.
+	let mut access = super::during_pass(
+		nonblocking_lock,
+		crate::authorization::execution::access_for_run(&f.store, &judge_run.metadata(), true),
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
 
 	let result: Result<Option<PreparedJudgeCall>> = crate::database::native::borrowed(async {
 		let tenant = access.identity.tenant.clone();
@@ -3127,7 +3156,14 @@ async fn record_judge_failure_once(
 			Err(Error::NotFound(_)) => return Ok(()),
 			Err(err) => return Err(err),
 		};
-		let Some(mut access) = super::pass_access(&f.store, &creator_run, nonblocking_lock).await?
+		let Some(mut access) = super::pass_access(
+			&f.store,
+			&creator_run,
+			root_thread_id,
+			nonblocking_lock,
+			Some(attempt.deadline),
+		)
+		.await?
 		else {
 			return Ok(());
 		};
@@ -3327,7 +3363,14 @@ async fn apply_judgment_once(
 			Err(Error::NotFound(_)) => return Ok(()),
 			Err(err) => return Err(err),
 		};
-		let Some(mut access) = super::pass_access(&f.store, &creator_run, nonblocking_lock).await?
+		let Some(mut access) = super::pass_access(
+			&f.store,
+			&creator_run,
+			root_thread_id,
+			nonblocking_lock,
+			Some(attempt.deadline),
+		)
+		.await?
 		else {
 			return Ok(());
 		};
@@ -3892,7 +3935,9 @@ pub(crate) async fn apply_next_card_judge_request(
 			Ok(run) => run,
 			Err(err) => return Err(err),
 		};
-		let Some(mut access) = super::pass_access(&f.store, &creator_run, false).await? else {
+		let Some(mut access) =
+			super::pass_access(&f.store, &creator_run, card, false, None).await?
+		else {
 			return Err(Error::RunLockContended);
 		};
 		let result: Result<JudgeStepOutcome> = crate::database::native::borrowed(async {

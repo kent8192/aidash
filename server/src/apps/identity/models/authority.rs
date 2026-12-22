@@ -167,7 +167,7 @@ impl AuthorizationBundle {
 		let row = if matches!(lock, LockMode::Share)
 			&& !crate::database::gateway_locks::in_deployment_scope(tx).await?
 		{
-			if !crate::database::lock_order::gateway_found(
+			if !crate::database::lock_order::gateway_found_late(
 				tx,
 				crate::database::lock_order::GatewayLock::Policy(tenant.to_owned()),
 			)
@@ -320,7 +320,7 @@ impl AuthorizationCredential {
 			.ok_or(Error::Unauthorized)?;
 		let parent: Option<Uuid> = QueryRow::from_backend_row(row).get("parent_id");
 		if let Some(parent) = parent {
-			if !crate::database::lock_order::gateway_found(
+			if !crate::database::lock_order::gateway_found_late(
 				tx,
 				crate::database::lock_order::GatewayLock::Credential {
 					id: parent,
@@ -500,25 +500,31 @@ impl AuthorizationCredential {
 			.await?
 			.and_then(|row| QueryRow::from_backend_row(row).get("identity_id"));
 		let locked_identity = match preview_identity {
-			Some(identity) => crate::database::lock_order::query_optional(
-				tx,
-				crate::database::lock_order::LockResource::DashboardIdentities,
-				vec![crate::database::lock_order::LockKey::Uuid(identity)],
-				crate::database::lock_order::LockMode::KeyShare,
-				None,
-				Query::select()
-					.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
-					.from(Alias::new(DashboardIdentity::table_name()))
-					.and_where(Expr::col("id").eq(Expr::value(identity)))
-					.to_owned(),
-				None,
-			)
-			.await?
-			.map(crate::database::native::Row::into_inner),
+			Some(identity) => {
+				use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+				let keys = vec![LockKey::Uuid(identity)];
+				let behavior =
+					lock_order::late_in(tx, LockResource::DashboardIdentities, &keys).await?;
+				lock_order::query_optional(
+					tx,
+					LockResource::DashboardIdentities,
+					keys,
+					LockMode::KeyShare,
+					behavior,
+					Query::select()
+						.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
+						.from(Alias::new(DashboardIdentity::table_name()))
+						.and_where(Expr::col("id").eq(Expr::value(identity)))
+						.to_owned(),
+					None,
+				)
+				.await?
+				.map(crate::database::native::Row::into_inner)
+			}
 			None => None,
 		};
 		let lock_child = async |tx: &mut dyn TransactionExecutor| -> Result<bool> {
-			crate::database::lock_order::gateway_found(
+			crate::database::lock_order::gateway_found_late(
 				tx,
 				crate::database::lock_order::GatewayLock::Credential {
 					id,
@@ -530,7 +536,7 @@ impl AuthorizationCredential {
 		};
 		let lock_parent_row =
 			async |tx: &mut dyn TransactionExecutor, parent: Uuid| -> Result<bool> {
-				crate::database::lock_order::gateway_found(
+				crate::database::lock_order::gateway_found_late(
 					tx,
 					crate::database::lock_order::GatewayLock::Credential {
 						id: parent,
@@ -602,7 +608,7 @@ impl AuthorizationCredential {
 			Some(mapping) => crate::database::lock_order::GatewayLock::Mapping(mapping),
 			None => crate::database::lock_order::GatewayLock::CredentialMapping(id),
 		};
-		if !crate::database::lock_order::gateway_found(tx, mapping_lock).await? {
+		if !crate::database::lock_order::gateway_found_late(tx, mapping_lock).await? {
 			return if issued_through.is_some() {
 				Err(Error::Forbidden)
 			} else {

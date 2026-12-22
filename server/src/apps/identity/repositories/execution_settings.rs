@@ -52,12 +52,19 @@ async fn lock_tenant(tx: &mut dyn TransactionExecutor, tenant: &str, lock: LockM
 		.from(Alias::new("tenants"))
 		.and_where(Expr::col("name").eq(tenant))
 		.to_owned();
+	let keys = vec![LockKey::Text(tenant.to_owned())];
+	// A reader's key share conflicts only with a settings change, so it may
+	// come late. A change takes the row before it needs anything later.
+	let behavior = match lock {
+		LockMode::KeyShare => lock_order::late_in(tx, LockResource::Tenants, &keys).await?,
+		_ => None,
+	};
 	if lock_order::query_optional(
 		&mut *tx,
 		LockResource::Tenants,
-		vec![LockKey::Text(tenant.to_owned())],
+		keys,
 		lock,
-		None,
+		behavior,
 		query,
 		None,
 	)

@@ -218,15 +218,20 @@ impl PolicySession for Session {
 						Expr::value(reference.version.clone()).into(),
 					],
 				));
+			let resource = crate::database::lock_order::LockResource::AuthorizationCatalog;
+			let keys = vec![crate::database::lock_order::LockKey::Text(format!(
+				"{tenant}:{}:{}",
+				reference.id, reference.version
+			))];
+			// The template's bindings may have locked later tables already.
+			let behavior =
+				crate::database::lock_order::late_in(tx.as_mut(), resource, &keys).await?;
 			crate::database::lock_order::query_optional(
 				tx.as_mut(),
-				crate::database::lock_order::LockResource::AuthorizationCatalog,
-				vec![crate::database::lock_order::LockKey::Text(format!(
-					"{tenant}:{}:{}",
-					reference.id, reference.version
-				))],
+				resource,
+				keys,
 				crate::database::lock_order::LockMode::Share,
-				None,
+				behavior,
 				query,
 				Some(&["c"]),
 			)

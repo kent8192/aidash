@@ -267,6 +267,13 @@ impl RunInput {
 		if !media {
 			nonempty(content, "message")?;
 		}
+		// An appended input also becomes a message of the Run's Thread, whose
+		// audience key (2035) precedes the inbox head (3500). A Run never moves
+		// to another Thread, so the unlocked read names the right key.
+		if matches!(publication, Publication::Append { .. }) {
+			let thread = Self::read_run(tx, run_id).await?.thread_id;
+			crate::apps::identity::services::run_inputs::guard_thread(tx, thread).await?;
+		}
 		// Admissions of one Run queue on its inbox head, not its Run row.
 		let run = Self::inbox_receiver(tx, run_id).await?;
 		if let Some(previous) = Self::objects()
