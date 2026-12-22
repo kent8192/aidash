@@ -66,6 +66,60 @@ fn stored_node(node: &str) -> aidash_domain::nodes::NodeName {
 	aidash_domain::nodes::NodeName::parse(node).expect("a stored Node name is valid")
 }
 
+/// The admission `id`, shared until the transaction of `access` ends.
+async fn locked_record(access: &mut Access, id: Uuid) -> NativeResult<State> {
+	crate::apps::execution::repositories::node_cancellations::require_admission_open(
+		&mut **access.tx,
+		id,
+	)
+	.await?;
+	let row: Record = crate::database::native::query_as(
+		&Query::select()
+			.column(Asterisk)
+			.from(Alias::new("authorization_remote_admissions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+			.lock(LockType::Share)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **access.tx)
+	.await?;
+	Ok(row.into())
+}
+
+/// Check the admission of `run`, which another Home owns, in a transaction
+/// that already holds the mapped policy and credential: it still binds the
+/// authority of `access`, whose whole chain may read the Home's Thread. Both
+/// hold until that transaction ends. The Home is not asked: its own grant is
+/// checked whenever the Run's lease comes back.
+pub(crate) async fn hold_admitted(
+	access: &mut Access,
+	run: &aidash_domain::RunMetadata,
+) -> NativeResult<()> {
+	use aidash_application::authorization::peer::admission::{describe_task, home_thread};
+	let record = locked_record(access, run.id).await?;
+	let description: Description = serde_json::from_value(record.description.clone())?;
+	let identity = ExecutionPrincipal {
+		tenant: access.identity.tenant.clone(),
+		subject: access.identity.subject.clone(),
+		credential_id: access.identity.credential_id,
+	};
+	if record.node != run.node
+		|| !record.matches_run(run, &description)
+		|| !record.matches(&identity, &access.subjects, &description)?
+	{
+		return Err(crate::Error::Forbidden);
+	}
+	describe_task(&mut access.context, &description);
+	access.worker();
+	let thread = access.resource(
+		"thread",
+		home_thread(&run.home_node, &description),
+		serde_json::json!({}),
+	);
+	access.require(&thread, "thread.read").await?;
+	crate::generation::foreign::require_active(access, &description, run.id).await
+}
+
 /// Save the Home's Federation Tool Request of `description`, as it has just been described, on
 /// the admission `id`, when that admission still binds `identity` and `subjects` to it and stores
 /// another Request (ADR 0139, decision 12). Answers whether it wrote.
@@ -480,38 +534,9 @@ where
 		result.map_err(Into::into)
 	}
 	async fn required_record(&mut self, id: Uuid) -> Result<State> {
-		crate::apps::execution::repositories::node_cancellations::require_admission_open(
-			&mut **self.access.tx,
-			id,
-		)
-		.await?;
-		let result: NativeResult<State> = async {
-			let access = &mut *self.access;
-			let run_id = id;
-			let row: Record = {
-				let query_bind_1 = run_id;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(Asterisk)
-						.from(Alias::new("authorization_remote_admissions"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_one(&mut **access.tx)
-				.await?
-			};
-			Ok(row.into())
-		}
-		.await;
-		result.map_err(Into::into)
+		locked_record(&mut self.access, id)
+			.await
+			.map_err(Into::into)
 	}
 	async fn require_active(&mut self, d: &Description, id: Uuid) -> Result<()> {
 		crate::generation::foreign::require_active(&mut self.access, d, id)

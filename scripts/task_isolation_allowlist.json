@@ -1684,7 +1684,7 @@
     },
     {
       "path": "server/src/apps/execution/repositories/operations/read_recheck.rs",
-      "site": "stop_pod_run",
+      "site": "mark_revoked",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",

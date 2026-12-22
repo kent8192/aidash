@@ -177,7 +177,7 @@ pub(crate) mod reconciliation;
 pub(crate) mod pod_sessions;
 pub(crate) mod pods;
 mod processing;
-mod read_recheck;
+pub(crate) mod read_recheck;
 pub(crate) mod remote_tools;
 #[cfg(test)]
 pub(crate) use read_recheck::stop_pending_run_with_runner;

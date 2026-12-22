@@ -232,6 +232,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 				store,
 				&mut access,
 				&run.metadata(),
+				crate::apps::execution::repositories::operations::pods::Placer::Server,
 				async |access: &mut Access| {
 					access.rejoin(store).await?;
 					let again = admit(access).await?;

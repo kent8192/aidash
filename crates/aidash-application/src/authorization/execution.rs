@@ -64,6 +64,17 @@ pub async fn refresh_worker(
 	run: &RunMetadata,
 ) -> Result<()> {
 	scope.refresh(run.id).await?;
+	hold_worker(scope, node, run).await
+}
+
+/// Check `run`'s current grant and read its Thread for the whole delegation
+/// chain, in a transaction that already holds the policy and the credential.
+/// Both checks hold until that transaction ends.
+pub async fn hold_worker(
+	scope: &mut dyn ExecutionGrantSession,
+	node: &str,
+	run: &RunMetadata,
+) -> Result<()> {
 	let current = scope
 		.optional_grant(run.id)
 		.await?

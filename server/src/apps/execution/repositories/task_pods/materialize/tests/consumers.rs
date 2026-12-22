@@ -23,7 +23,11 @@ use crate::apps::{execution::models::task_pods::TaskLayer, workspaces::models::M
 use aidash_application::{scratch::space_base::SpaceBaseRepository as _, tenancy::TenancyScope};
 use aidash_domain::{
 	deliverable::Completion,
-	scratch::{lifecycle::CheckpointState, space_base::SpaceBaseManifest},
+	scratch::{
+		fold::FoldResult,
+		lifecycle::{CheckpointState, SAVE_ATTEMPTS},
+		space_base::SpaceBaseManifest,
+	},
 };
 use serde_json::json;
 
@@ -169,6 +173,40 @@ async fn finish_task(store: Store, scope: TenancyScope, task: Uuid) -> (Uuid, St
 
 async fn complete(store: &Store, rig: &Rig, task: Uuid) -> (Uuid, String) {
 	finish_task(store.clone(), rig.scope.clone(), task).await
+}
+
+/// Complete `task` and leave its Fold to the Fold workers.
+async fn complete_unfolded(rig: &Rig, task: Uuid) {
+	let key = format!("complete-{task}");
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	rig.store
+		.complete_in(
+			&mut tx,
+			task,
+			"alice",
+			&key,
+			&Completion::new(task, &key, "done".into(), None),
+			Default::default(),
+			None,
+			&[],
+		)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+/// What the Completion Message `id` of `task` says its Fold came to.
+async fn folded(rig: &Rig, task: Uuid, id: Uuid) -> Option<FoldResult> {
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let message = Message::objects()
+		.filter(Message::field_id().eq(id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.expect("the Completion Message is stored");
+	tx.commit().await.unwrap();
+	message.into_completion(task).unwrap().fold
 }
 
 async fn message(rig: &Rig, id: Uuid) -> String {
@@ -715,15 +753,11 @@ async fn a_held_fold_upload_leaves_every_other_loop_free(#[future] database: Dat
 	let (other, next) = running_layer(&rig).await;
 	let copy = save_copy(&rig, next, &archive(b"other"), true).await;
 	request(&rig, next, copy).await;
-	for (task, layer) in [(task, layer), (other, next)] {
-		rig.end_task(task).await;
-		sqlx::query("UPDATE execution_task_layers SET fold_pending = true WHERE id = $1")
-			.bind(layer)
-			.execute(rig.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	}
 	let pending = async |layer| rig.rows(layer).await.layer.fold_pending;
+	for (task, layer) in [(task, layer), (other, next)] {
+		complete_unfolded(&rig, task).await;
+		assert!(pending(layer).await);
+	}
 	let (store, blobs) = counted(&rig).await;
 
 	unlocked_while_held(
@@ -768,6 +802,8 @@ enum Meanwhile {
 #[case::taken_over(Meanwhile::TakenOver)]
 #[case::space_lost(Meanwhile::Lost(Lost::Space))]
 #[case::run_revoked(Meanwhile::Lost(Lost::Run))]
+#[case::thread_unreadable(Meanwhile::Lost(Lost::Read))]
+#[case::grant_gone(Meanwhile::Lost(Lost::Grant))]
 #[tokio::test]
 async fn a_rebase_holds_no_lock_while_it_uploads(
 	#[future] database: DatabaseFixture,
@@ -786,7 +822,7 @@ async fn a_rebase_holds_no_lock_while_it_uploads(
 	advance(&rig, next.clone(), &[b"other"]).await;
 	let (store, blobs) = counted(&rig).await;
 	let claim = rig.leased(task).await;
-	let held = claim.clone();
+	let held = claim.claim.clone();
 	let before = rig.rows(layer).await.layer;
 
 	let started = unlocked_while_held(
@@ -1029,6 +1065,136 @@ async fn a_fold_without_a_tree_ends_with_a_notice_and_keeps_every_result(
 	assert_eq!(message(&rig, id).await, text);
 }
 
+/// A completed Task whose files are gone before any copy was saved, because a
+/// person discarded the Layer that could not be saved or because its volume
+/// vanished, published nothing. Its Fold says so, and so does its parent's.
+#[rstest::rstest]
+#[case::discarded(true, "was discarded")]
+#[case::lost(false, "volume vanished")]
+#[tokio::test]
+async fn a_fold_whose_files_are_gone_is_refused_and_told_to_the_parent(
+	#[future] database: DatabaseFixture,
+	#[case] discarded: bool,
+	#[case] why: &str,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let parent = rig.task().await;
+	let child = rig.child(parent).await;
+	let (layer, placed) = rig.place(child).await;
+	let mut now = lifecycle::clock(Utc::now());
+	rig.step(layer, observed(&placed, started("claim-1"), now), now)
+		.await;
+	let (child_message, _) = complete(&rig.store, &rig, child).await;
+	let (parent_message, _) = complete(&rig.store, &rig, parent).await;
+	assert!(rig.rows(layer).await.layer.fold_pending);
+
+	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
+		.await;
+	rig.step(layer, Event::Tick, now).await;
+	let stopped = rig
+		.step(
+			layer,
+			observed(
+				&placed,
+				ObservationKind::PodGone {
+					uid: "uid-1".into(),
+					reason: PodEndReason::Stopped,
+				},
+				now,
+			),
+			now,
+		)
+		.await;
+	let generation = stopped.step.slot.layer.task_generation;
+	if discarded {
+		let copy = stopped
+			.step
+			.slot
+			.checkpoints
+			.iter()
+			.map(|copy| copy.key)
+			.find(|key| matches!(key, CheckpointKey::Final(_)))
+			.expect("the final copy is taken once no sandbox writes");
+		for _ in 0..SAVE_ATTEMPTS {
+			let failed = Event::SaveFailed {
+				task_generation: generation,
+				checkpoint: copy,
+				counted: true,
+			};
+			rig.step(layer, failed, now).await;
+			// Past the longest wait between two attempts.
+			now += chrono::Duration::minutes(20);
+			rig.step(layer, Event::Tick, now).await;
+		}
+		assert_eq!(rig.slot(layer).await.layer.state, LayerState::Unsaved);
+		events::folds(&rig.store).await.unwrap();
+		assert!(
+			rig.rows(layer).await.layer.fold_pending,
+			"it can still be saved again"
+		);
+		rig.step(layer, Event::Discard, now).await;
+	} else {
+		let gone = ObservationKind::VolumeGone {
+			claim_uid: Some("claim-1".into()),
+		};
+		rig.step(layer, layer_report(layer, generation, gone), now)
+			.await;
+		assert!(rig.rows(layer).await.layer.lost);
+	}
+
+	// The child's Fold ends first; its parent's waited for it.
+	events::folds(&rig.store).await.unwrap();
+	events::folds(&rig.store).await.unwrap();
+
+	assert!(!rig.rows(layer).await.layer.fold_pending);
+	let result = folded(&rig, child, child_message).await;
+	assert!(
+		matches!(&result, Some(FoldResult::Refused(reason)) if reason.contains(why)),
+		"{result:?}"
+	);
+	let text = message(&rig, child_message).await;
+	assert!(text.contains("its changes were not folded"), "{text}");
+	let result = folded(&rig, parent, parent_message).await;
+	assert!(
+		matches!(
+			&result,
+			Some(FoldResult::ParticipantFailed(reason))
+				if reason.contains(&child.to_string()) && reason.contains(why)
+		),
+		"{result:?}"
+	);
+	assert_eq!(current_files(&rig).await, seeded(&rig));
+}
+
+/// A Layer that lost an earlier volume and started afresh is copied from its
+/// new one like any other, instead of being completed without its files.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_layer_that_started_afresh_after_a_loss_is_folded(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let (task, layer) = running_layer(&rig).await;
+	sqlx::query("UPDATE execution_task_layers SET lost = true WHERE id = $1")
+		.bind(layer)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	let (id, _) = complete(&rig.store, &rig, task).await;
+
+	let rows = rig.rows(layer).await;
+	assert!(rows.layer.fold_pending);
+	assert_eq!(
+		rows.checkpoints.len(),
+		1,
+		"a copy of the volume is asked for"
+	);
+	assert_eq!(folded(&rig, task, id).await, None);
+}
+
 /// A full batch of Folds whose trees are pending or paused does not keep
 /// maintenance from the one that can be folded.
 #[rstest::rstest]
@@ -1075,12 +1241,8 @@ async fn folds_waiting_for_a_tree_take_no_slot_of_the_batch(#[future] database: 
 	}
 	drain(&rig).await;
 	ready(&rig, copy).await;
-	rig.end_task(task).await;
-	sqlx::query("UPDATE execution_task_layers SET fold_pending = true WHERE id = $1")
-		.bind(layer)
-		.execute(rig.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	complete_unfolded(&rig, task).await;
+	assert!(rig.rows(layer).await.layer.fold_pending);
 
 	events::folds(&rig.store).await.unwrap();
 

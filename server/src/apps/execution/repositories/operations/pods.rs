@@ -33,8 +33,8 @@ use aidash_application::{
 use aidash_domain::{RunMetadata, scratch::ScratchSpace};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _,
+	Alias, Condition, Expr, ExprTrait as _, IntoIden as _, JoinType, Order, PostgresQueryBuilder,
+	Query, QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use std::{ops::ControlFlow, sync::Arc};
@@ -87,6 +87,56 @@ pub(crate) async fn has_prepared_command(
 		.is_some())
 }
 
+/// Distinct from every other advisory lock namespace in the server.
+const RUN_REVOCATION_LOCK: i64 = 2_101_001;
+
+/// Take the lock `function` names on whether `run` is revoked, until the
+/// transaction ends. A Run without a revocation has no row to lock, so both
+/// sides take this lock: exclusively to revoke, shared by a transaction that
+/// commits work for the Run only while it is not revoked.
+async fn lock_revocation(
+	executor: impl crate::database::native::Executor,
+	function: &'static str,
+	run: Uuid,
+) -> NativeResult<()> {
+	let key = SimpleExpr::FunctionCall(
+		"hashtextextended".into_iden(),
+		vec![
+			Expr::value(run.to_string()).into(),
+			Expr::value(RUN_REVOCATION_LOCK).into(),
+		],
+	);
+	crate::database::native::query(
+		&Query::select()
+			.expr(SimpleExpr::FunctionCall(function.into_iden(), vec![key]))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(executor)
+	.await?;
+	Ok(())
+}
+
+/// Keep `run` from being revoked until the transaction ends. Read
+/// [`run_revoked`] after it: a revocation that committed first is seen then,
+/// and a later one waits.
+async fn hold_unrevoked(
+	executor: impl crate::database::native::Executor,
+	run: Uuid,
+) -> NativeResult<()> {
+	// lock-wait: a revocation holds it for one insert.
+	lock_revocation(executor, "pg_advisory_xact_lock_shared", run).await
+}
+
+/// Wait for every transaction that is committing work for `run`, before the
+/// revocation is recorded. Taken first in its transaction.
+pub(super) async fn lock_to_revoke(
+	executor: impl crate::database::native::Executor,
+	run: Uuid,
+) -> NativeResult<()> {
+	// lock-wait: every shared holder keeps it for one short transaction.
+	lock_revocation(executor, "pg_advisory_xact_lock", run).await
+}
+
 /// Whether the Read Recheck has marked this Run revoked (ADR 0136). A marked
 /// Run starts nothing new in the Pod, so a call after the stop cannot slip in.
 async fn run_revoked(
@@ -134,7 +184,21 @@ pub(crate) struct RunAuthority {
 	/// The Deployment the authority was checked on.
 	deployment: String,
 	run: RunMetadata,
+	/// The worker the work is done for; `None` for the server's own work.
+	lease: Option<Lease>,
 }
+
+/// A worker's lease of a Run, and the Stint open under it.
+#[derive(Clone, Copy)]
+struct Lease {
+	token: Uuid,
+	stint: Option<Uuid>,
+}
+
+/// How often a Run row another transaction holds is tried again, and the pause
+/// between two tries.
+const LEASE_TRIES: usize = 40;
+const LEASE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl std::fmt::Debug for RunAuthority {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -151,12 +215,27 @@ impl RunAuthority {
 			subjects: access.subjects.clone(),
 			deployment: access.node_id.clone(),
 			run: run.clone(),
+			lease: None,
 		}
 	}
 
-	/// Phase 1 checked again in `tx`, which keeps it true until it ends: the
-	/// policy, the credential, the Run's binding and the Scratch Space stay
-	/// locked. Returns the Space, whose identity and wipe generation the caller
+	/// The same authority for a worker that holds the Run under `token`, with
+	/// `stint` open: work of a worker that lost either is refused.
+	pub(crate) fn leased(self, token: Uuid, stint: Option<Uuid>) -> Self {
+		Self {
+			lease: Some(Lease { token, stint }),
+			..self
+		}
+	}
+
+	/// Phase 1 checked again in `tx`, which keeps it true until it ends. It
+	/// covers, in the order they are locked: the policy and the credential, the
+	/// Run's current grant with `thread.read` for its whole delegation chain,
+	/// the absence of a revocation, the worker's lease, the Run's binding and
+	/// the Scratch Space. Everything the Run records about work done outside a
+	/// transaction commits behind it: a placement, a mount and a Stint Rebase.
+	///
+	/// Returns the Space, whose identity and wipe generation the caller
 	/// compares with what its work was done for. Called before `tx` locks
 	/// anything else, because it waits behind a change of the policy.
 	pub(crate) async fn hold(
@@ -174,10 +253,107 @@ impl RunAuthority {
 		.await?;
 		let mut access = Access::borrow(tx, &self.deployment, None, &self.identity, snapshot);
 		access.subjects.clone_from(&self.subjects);
+		self.hold_grant(&mut access).await?;
+		hold_unrevoked(&mut **access.tx, self.run.id).await?;
+		if let Some(lease) = self.lease {
+			self.hold_lease(&mut access, lease).await?;
+		}
 		let space = usable_space(&mut access, &self.run, |_, _| Error::Forbidden).await?;
 		access.finish_borrow().await?;
 		Ok(space)
 	}
+
+	/// The Run's grant, or its admission when another Home owns the Run, still
+	/// names this chain, and everyone on it may read the Thread.
+	async fn hold_grant(&self, access: &mut Access) -> NativeResult<()> {
+		if self.run.is_local(&self.deployment) {
+			crate::apps::execution::repositories::node_cancellations::require_run_open(
+				&mut **access.tx,
+				self.run.id,
+			)
+			.await?;
+			aidash_application::authorization::execution::hold_worker(
+				&mut crate::bootstrap::execution_grant_scope(access),
+				&self.deployment,
+				&self.run,
+			)
+			.await?;
+		} else {
+			crate::apps::identity::repositories::peer_admission::hold_admitted(access, &self.run)
+				.await?;
+		}
+		if access.subjects != self.subjects {
+			return Err(NativeError::Forbidden);
+		}
+		Ok(())
+	}
+
+	/// The worker still holds the Run: its lease runs, nobody stopped the Run
+	/// and its Stint is open. A takeover waits until the transaction ends. The
+	/// row is never waited for in the database, since its holder may want what
+	/// this transaction holds; a renewal of the lease is over in a moment.
+	async fn hold_lease(&self, access: &mut Access, lease: Lease) -> NativeResult<()> {
+		let mut held = Query::select();
+		held.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
+			.and_where(Expr::col("lease_owner").eq(Expr::value(lease.token)))
+			// The transaction can have waited since it began.
+			.and_where(Expr::col("lease_until").gt(Expr::cust("clock_timestamp()")))
+			.and_where(Expr::col("control").eq("ACTIVE"));
+		if let Some(stint) = lease.stint {
+			held.and_where(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from("stints")
+					.and_where(Expr::col("id").eq(Expr::value(stint)))
+					.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
+					.and_where(Expr::col("ended_at").is_null())
+					.to_owned(),
+			));
+		}
+		let locked = held
+			.clone()
+			.lock(reinhardt::query::LockType::NoKeyUpdate)
+			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
+			.to_string(PostgresQueryBuilder);
+		let held = held.to_string(PostgresQueryBuilder);
+		for _ in 0..LEASE_TRIES {
+			if crate::database::native::query_scalar::<Uuid>(&locked)
+				.scalar_optional(&mut **access.tx)
+				.await?
+				.is_some()
+			{
+				return Ok(());
+			}
+			if crate::database::native::query_scalar::<Uuid>(&held)
+				.scalar_optional(&mut **access.tx)
+				.await?
+				.is_none()
+			{
+				return Err(NativeError::Conflict("worker lease lost".into()));
+			}
+			tokio::time::sleep(LEASE_PAUSE).await;
+		}
+		Err(NativeError::TransactionPending)
+	}
+}
+
+/// The Run's open Stint.
+pub(crate) async fn open_stint(
+	executor: impl crate::database::native::Executor,
+	run: Uuid,
+) -> NativeResult<Option<Uuid>> {
+	crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("stints")
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("ended_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(executor)
+	.await
 }
 
 /// The Scratch Space `run` may work in now, held for use until the transaction
@@ -439,6 +615,23 @@ impl std::fmt::Debug for Admitted {
 }
 
 impl Admitted {
+	/// Place for `authority` instead of the one phase 1 was checked under: the
+	/// same Run, held by a worker for the Stint it is starting.
+	pub(crate) fn held_by(self, authority: RunAuthority) -> Self {
+		Self { authority, ..self }
+	}
+
+	/// Place for the worker that runs `run`, under the lease and the Stint it
+	/// has now. A Run no worker leases has neither to check.
+	async fn for_worker(self, access: &mut Access, run: &RunMetadata) -> NativeResult<Self> {
+		let Some(token) = run.lease_owner else {
+			return Ok(self);
+		};
+		let stint = open_stint(&mut **access.tx, run.id).await?;
+		let authority = self.authority.clone().leased(token, stint);
+		Ok(self.held_by(authority))
+	}
+
 	/// Phase 2: place the Task's Pod and issue the Run's credential. The
 	/// calling task holds no transaction: inheriting a checkpoint's tree
 	/// reads and stages blobs between placement attempts.
@@ -611,6 +804,15 @@ pub(crate) async fn browser_credential(
 		.unwrap_or_default()
 }
 
+/// Who has a Run's Task Pod placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placer {
+	/// The worker that leases the Run: each placement holds its lease.
+	Worker,
+	/// The server, for work that outlives the step that started it.
+	Server,
+}
+
 /// The Pod a Run's tools reach, from the Scratch Space bound to the Run as it
 /// is now, placed if it has none. None when this Deployment has no Runner.
 ///
@@ -625,9 +827,13 @@ pub(crate) async fn tool_context(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<PodContext>> {
-	tool_context_rejoining(store, access, run, async |access: &mut Access| {
-		access.rejoin(store).await.map_err(Into::into)
-	})
+	tool_context_rejoining(
+		store,
+		access,
+		run,
+		Placer::Server,
+		async |access: &mut Access| access.rejoin(store).await.map_err(Into::into),
+	)
 	.await
 }
 
@@ -637,11 +843,15 @@ pub(crate) async fn tool_context_rejoining(
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
+	placer: Placer,
 	rejoin: impl AsyncFnOnce(&mut Access) -> Result<()>,
 ) -> Result<Option<PodContext>> {
-	let Some(admitted) = admit(store, access, run, |_, _| Error::Forbidden).await? else {
+	let Some(mut admitted) = admit(store, access, run, |_, _| Error::Forbidden).await? else {
 		return Ok(None);
 	};
+	if placer == Placer::Worker {
+		admitted = admitted.for_worker(access, run).await?;
+	}
 	if !access.owns_transaction() {
 		return Err(outside(OutsideWork::Place(Box::new(admitted))));
 	}
@@ -690,7 +900,9 @@ pub(crate) async fn context_under_lease(
 	};
 	match placed {
 		Some(OutsideDone::Placed(placed)) => placed.recheck(access, &admitted).await.map(Some),
-		Some(OutsideDone::Read(_)) | None => Err(outside(OutsideWork::Place(Box::new(admitted)))),
+		Some(OutsideDone::Read(_)) | None => Err(outside(OutsideWork::Place(Box::new(
+			admitted.for_worker(access, run).await?,
+		)))),
 	}
 }
 
@@ -928,6 +1140,8 @@ async fn active_command_run(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	op: &PodOperation,
 ) -> NativeResult<bool> {
+	// Before the Run row, as `RunAuthority::hold` takes them.
+	hold_unrevoked(&mut *tx, op.run_id).await?;
 	let active = crate::database::native::query_scalar::<Uuid>(
 		&Query::select()
 			.column("id")
@@ -1140,6 +1354,8 @@ impl Repository<'_> {
 			subjects: serde_json::from_value(snapshot.subjects)?,
 			deployment: self.store.deployment.as_str().to_owned(),
 			run,
+			// The command outlived the step that prepared it.
+			lease: None,
 		})
 	}
 
@@ -1174,6 +1390,8 @@ impl Repository<'_> {
 			access.subjects = serde_json::from_value(snapshot.subjects)?;
 			let mut check = access.rechecking(op.run_id);
 			let run = check.run_for_action(op.run_id).await?;
+			// Before the Scratch Space, as `RunAuthority::hold` takes them.
+			hold_unrevoked(&mut **check.tx, op.run_id).await?;
 			if super::remote_tools::withdrawn(check.tx.as_mut(), run.id, &op.kind).await?
 				|| run_revoked(&mut **check.tx, &op.tenant, op.run_id).await?
 			{

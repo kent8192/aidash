@@ -8,7 +8,7 @@ use crate::{
 		execution::repositories::{operations::pods, subnodes::require_writable, task_pods},
 		identity::repositories::subnodes::{Creation, Management},
 	},
-	authorization::{Authorization, access::Access, identity::SubjectIdentity},
+	authorization::{access::Access, identity::SubjectIdentity},
 	database::native::{self, Pool, Transaction},
 	federation::Federation,
 };
@@ -98,9 +98,11 @@ struct Queue {
 	rig: Rig,
 	federation: Federation,
 	observer: Pool,
-	/// Who the reader's Run acts for: a real credential, which placement
-	/// checks again when the Tool's transaction comes back (ADR 0239 §4).
+	/// Who the reader's Run acts for: a real credential and grant, which
+	/// placement checks again in its own transaction and when the Tool's comes
+	/// back (ADR 0239 §4).
 	identity: SubjectIdentity,
+	subjects: Vec<String>,
 	subnode: SubnodeId,
 	creator: Uuid,
 	reader: RunMetadata,
@@ -174,21 +176,10 @@ impl Queue {
 			.await;
 		let reader = rig.store.run(&rig.scope, run).await.unwrap().metadata();
 		let sibling = running(&rig.store, &rig.scope, thread, None).await.id;
-		let credential = Authorization {
-			pool: rig.store.pool.clone(),
-		}
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap()
-		.credential;
-		let identity = SubjectIdentity {
-			http_session: None,
-			credential_id: credential.id,
-			tenant: "acme".into(),
-			subject: "alice".into(),
-		};
+		let (identity, subjects) = super::super::machines::grant(&rig.store, &reader).await;
 		Self {
 			identity,
+			subjects,
 			rig,
 			federation,
 			observer: db.pool().await,
@@ -219,6 +210,7 @@ impl Queue {
 		let mut access = Access::begin(&self.rig.store, &self.identity)
 			.await
 			.unwrap();
+		access.subjects.clone_from(&self.subjects);
 		require_writable(access.tx.native_mut(), self.reader.thread_id)
 			.await
 			.unwrap();
@@ -456,6 +448,7 @@ async fn place_meanwhile(
 		store,
 		&mut tool,
 		&queue.reader,
+		pods::Placer::Worker,
 		async |access: &mut Access| {
 			// Placement ran with the tool's transaction committed (ADR 0239 §4).
 			assert!(

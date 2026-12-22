@@ -223,12 +223,7 @@ async fn start_stint(
 	if run.recovery.task_layer_stint == Some(opened) {
 		return Ok(None);
 	}
-	let claim = stint::Claim {
-		run: run.id,
-		token,
-		stint: opened,
-		authority: guard.run_authority().await,
-	};
+	let claim = stint::Claim::new(guard.run_authority().await, token, opened);
 	mount_with_capacity_release(guard, store, run.task_id, tenant, true, &claim).await?;
 	let instructions = stint::start(store, run.task_id, tenant, &claim).await?;
 	mount_with_capacity_release(guard, store, run.task_id, tenant, false, &claim).await?;

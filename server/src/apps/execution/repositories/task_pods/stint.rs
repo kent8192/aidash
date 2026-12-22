@@ -543,50 +543,29 @@ pub(crate) const RUNNER_PIN_NOTICE: &str = "The Task is pinned to its previous S
 /// the next Stint tries again.
 pub(crate) const TREE_PIN_NOTICE: &str = "The Task is pinned to its previous Space Base while its saved checkpoint is prepared for the Rebase.";
 
-/// The Stint a worker opened, the lease it holds the Run under and who the Run
-/// acts for. Starting a Stint reads blobs, uploads and calls the Runner with
-/// that lease released (ADR 0239 §4), so whatever such work records checks all
-/// of it again.
+/// The Stint a worker opened, and the Run's authority under the worker's lease
+/// and that Stint. Starting a Stint reads blobs, uploads and calls the Runner
+/// with the lease released (ADR 0239 §4), so whatever such work records checks
+/// all of it again ([`RunAuthority::hold`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Claim {
-	pub(crate) run: Uuid,
-	/// The lease token.
-	pub(crate) token: Uuid,
-	pub(crate) stint: Uuid,
-	pub(crate) authority: RunAuthority,
+	stint: Uuid,
+	authority: RunAuthority,
 }
 
 impl Claim {
-	/// Hold the Run for `tx` while its starter may still use its Scratch Space,
-	/// this lease still runs, nobody stopped the Run and its Stint is open. A
-	/// takeover and a change of the authority wait until `tx` ends. Taken before
-	/// any other lock. Returns the Space, for [`same_space`].
-	async fn hold(&self, tx: &mut Transaction) -> Result<ScratchSpace> {
-		let space = self.authority.hold(tx).await?;
-		let open = Query::select()
-			.expr(Expr::value(1))
-			.from("stints")
-			.and_where(Expr::col("id").eq(Expr::value(self.stint)))
-			.and_where(Expr::col("run_id").eq(Expr::value(self.run)))
-			.and_where(Expr::col("ended_at").is_null())
-			.to_owned();
-		crate::database::native::query_scalar::<Uuid>(
-			&Query::select()
-				.column("id")
-				.from("task_executions")
-				.and_where(Expr::col("id").eq(Expr::value(self.run)))
-				.and_where(Expr::col("lease_owner").eq(Expr::value(self.token)))
-				.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
-				.and_where(Expr::col("control").eq("ACTIVE"))
-				.and_where(Expr::exists(open))
-				.lock(reinhardt::query::LockType::NoKeyUpdate)
-				.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **tx)
-		.await?
-		.map(|_| space)
-		.ok_or_else(|| Error::Conflict("worker lease lost".into()))
+	/// `authority` as the worker holding the Run under `token` with `stint`
+	/// open has it.
+	pub(crate) fn new(authority: RunAuthority, token: Uuid, stint: Uuid) -> Self {
+		Self {
+			stint,
+			authority: authority.leased(token, Some(stint)),
+		}
+	}
+
+	/// What the Run's work is recorded under.
+	pub(crate) fn authority(&self) -> &RunAuthority {
+		&self.authority
 	}
 }
 
@@ -770,7 +749,7 @@ async fn attempt(
 	let scope = TenancyScope::tenant(tenant)?;
 	let mut tx = store.control_pool.begin(&scope).await?;
 	let held = match claim {
-		Some(claim) => Some(claim.hold(&mut tx).await?),
+		Some(claim) => Some(claim.authority.hold(&mut tx).await?),
 		None => None,
 	};
 	let Some(layer) = TaskLayer::objects()
@@ -1189,7 +1168,7 @@ pub(crate) async fn mounted(
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
 	if let Some(claim) = claim {
-		let held = claim.hold(&mut tx).await?;
+		let held = claim.authority.hold(&mut tx).await?;
 		same_space(&held, placement.scratch_space_id)?;
 	}
 	lock_generation(&mut *tx, tenant, fence).await?;
