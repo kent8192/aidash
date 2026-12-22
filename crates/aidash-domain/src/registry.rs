@@ -39,6 +39,24 @@ pub struct Entry {
 	pub config: Value,
 }
 
+impl Entry {
+	/// Whether this Agent still says `prompt_cache: explicit`, which stored
+	/// definitions may but new ones may not (ADR 0115).
+	pub fn says_explicit_prompt_cache(&self) -> bool {
+		self.kind == "agent" && self.config["prompt_cache"] == "explicit"
+	}
+
+	/// Omits a copied `prompt_cache: explicit`, which means the same, so that a
+	/// new Agent derived from a stored one can be registered.
+	pub fn omit_explicit_prompt_cache(&mut self) {
+		if self.says_explicit_prompt_cache()
+			&& let Some(config) = self.config.as_object_mut()
+		{
+			config.remove("prompt_cache");
+		}
+	}
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct EntityRef {
 	pub id: String,
@@ -208,7 +226,7 @@ pub struct AgentConfig {
 	pub projection_version: Option<crate::projection::ProjectionPin>,
 	/// As written in the definition; `None` means `structured@4`.
 	pub harness_contract: Option<crate::harness_contract::HarnessContractPin>,
-	/// As written in the definition; `None` means `off` (ADR 0019).
+	/// As written in the definition; `None` means enabled (ADR 0115).
 	pub prompt_cache: Option<crate::projection::PromptCache>,
 	pub agent_plugins: Vec<crate::agent_plugin::AgentPluginRef>,
 	pub agent_plugin_settings: crate::agent_plugin::PluginSettings,

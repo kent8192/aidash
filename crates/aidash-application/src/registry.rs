@@ -316,6 +316,26 @@ fn reject_external_service_bindings(entry: &Entry) -> Result<()> {
 	Ok(())
 }
 
+/// New Agents omit `prompt_cache` to cache or say `off` (ADR 0115). Replaying a
+/// registration that stored `explicit` stays idempotent.
+pub(crate) async fn reject_explicit_prompt_cache(
+	scope: &mut dyn DefinitionLookup,
+	entry: &Entry,
+) -> Result<()> {
+	if !entry.says_explicit_prompt_cache()
+		|| scope
+			.definition(&entry.id, &entry.version)
+			.await
+			.is_ok_and(|stored| stored.says_explicit_prompt_cache())
+	{
+		return Ok(());
+	}
+	Err(Error::Invalid(
+		"Agent prompt_cache \"explicit\" is no longer accepted: omit prompt_cache to use prompt caching, or set \"off\""
+			.into(),
+	))
+}
+
 pub async fn register_definition(
 	scope: &mut dyn DefinitionWriter,
 	validation: &DefinitionValidation,
@@ -328,6 +348,7 @@ pub async fn register_definition(
 	let mut entry = entry.clone();
 	selectors::pin(scope, &mut entry, node).await?;
 	apply_definition_defaults(scope, &mut entry).await;
+	reject_explicit_prompt_cache(scope, &entry).await?;
 	bindings::normalize_agent(
 		&mut bindings::catalog::LookupCatalog {
 			definitions: scope,
@@ -353,7 +374,8 @@ pub async fn register_definition(
 /// - A model on an allowlisted OpenRouter route declares `explicit` caching
 ///   (ADR 0115).
 /// - Agents use Native and default to the current structured Harness Contract.
-/// - On models that accept cache breakpoints, Agents default to explicit caching.
+/// - Agents do not get `prompt_cache`: omitted means enabled, decided per Run
+///   (ADR 0115). An Agent stored with `explicit` keeps it on replay.
 pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entry) {
 	if !matches!(entry.kind.as_str(), "agent" | "model") || !entry.config.is_object() {
 		return;
@@ -391,22 +413,6 @@ pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: 
 	if entry.config.get("model").is_none() && !stored_omits("model") {
 		entry.config["model"] = Value::Null;
 	}
-	let model = entry.config.get("model").and_then(|model| {
-		Some((
-			model.get("id")?.as_str()?.to_owned(),
-			model.get("version")?.as_str()?.to_owned(),
-		))
-	});
-	// An unknown or invalid model is reported by reference validation.
-	let model = match model {
-		Some((id, version)) => match scope.definition(&id, &version).await {
-			Ok(model) if model.kind == "model" => {
-				aidash_domain::model::ModelConfig::from_stored(model.config).ok()
-			}
-			_ => None,
-		},
-		None => None,
-	};
 	for (field, value) in [
 		("projection_version", "native"),
 		("harness_contract", "structured@4"),
@@ -416,10 +422,9 @@ pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: 
 		}
 	}
 	if entry.config.get("prompt_cache").is_none()
-		&& !stored_omits("prompt_cache")
-		&& model
+		&& stored
 			.as_ref()
-			.is_some_and(aidash_domain::model::ModelConfig::accepts_cache_breakpoints)
+			.is_some_and(Entry::says_explicit_prompt_cache)
 	{
 		entry.config["prompt_cache"] = json!("explicit");
 	}

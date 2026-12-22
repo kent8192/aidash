@@ -458,6 +458,7 @@ pub async fn create_in_drafted(
 	let mut definition = template;
 	definition.id = format!("generated-{}", id.simple());
 	definition.binding_normalization = None;
+	definition.omit_explicit_prompt_cache();
 	if !definition.tags.iter().any(|t| t == "generated") {
 		definition.tags.push("generated".into());
 	}

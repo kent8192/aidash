@@ -736,6 +736,10 @@ impl Executor<'_> {
 				scope,
 				UsagePurpose::Auxiliary,
 				Some(aidash_domain::model_call::Purpose::McpSampling),
+				CacheDecision {
+					resolution: model.resolve_prompt_cache(call.agent.prompt_cache),
+					breakpoints: request.cache_breakpoints,
+				},
 			)
 			.await;
 			let mut recheck = InferenceRecheck::default();

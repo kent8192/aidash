@@ -637,7 +637,6 @@ impl DefinitionValidation {
 			config.harness_contract,
 		)
 		.map_err(Error::ProjectionRetired)?;
-		model.require_prompt_cache(config.prompt_cache.unwrap_or_default())?;
 		if let Some(budgets) = config.exposure_policy().budgets() {
 			return self.deferred_headroom(
 				snapshot,

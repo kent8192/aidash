@@ -150,6 +150,7 @@ pub async fn duplicate<R: DraftRepository>(
 	let source_version = entry.version.clone();
 	entry.id = id.to_string();
 	entry.version = "1.0.0".into();
+	entry.omit_explicit_prompt_cache();
 	new_draft_defaults(&mut entry)?;
 	let prospective = Draft {
 		id,

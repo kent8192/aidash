@@ -48,6 +48,7 @@ pub(super) async fn prepare(
 	scope: Option<CacheScope>,
 	purpose: UsagePurpose,
 	role: Option<Purpose>,
+	prompt_cache: CacheDecision,
 ) -> Option<CacheProbe> {
 	let scope = scope?;
 	let previous = previous_or_gap(
@@ -56,6 +57,7 @@ pub(super) async fn prepare(
 	)
 	.await;
 	let mut probe = CacheProbe::new(scope, previous);
+	probe.prompt_cache = Some(prompt_cache);
 	if purpose == UsagePurpose::Main {
 		probe.compactions = run.context.prefix_rewrites();
 		probe.generation = u64::from(run.context.exposure.head_generation);
@@ -125,9 +127,10 @@ pub(super) async fn settle(
 	usage: &UsageOutcome,
 	settlement: impl Future<Output = Result<()>>,
 ) -> Result<()> {
-	let Some(mut diagnostic) = probe.and_then(CacheProbe::take) else {
+	let Some((probe, mut diagnostic)) = probe.and_then(|probe| Some((probe, probe.take()?))) else {
 		return settlement.await;
 	};
+	diagnostic.evidence.prompt_cache = probe.prompt_cache;
 	diagnostic.evidence.features = run.context.cache_pin.map(|pin| pin.features);
 	if let UsageOutcome::Completed(report) = usage {
 		diagnostic

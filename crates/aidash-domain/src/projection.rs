@@ -91,15 +91,18 @@ impl std::fmt::Display for RetiredProjection {
 	}
 }
 
-/// An Agent definition's prompt-caching opt-in, pinned with the Run's Binding
-/// snapshot (ADR 0019). Omitted means `off`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// What an Agent definition says about prompt caching. Omitted means enabled:
+/// the Run follows its effective model (ADR 0115). There is no `Default`, so an
+/// omission is always read through
+/// [`crate::model::ModelConfig::resolve_prompt_cache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptCache {
-	#[default]
+	/// Aidash places no cache breakpoints. The Tenant Cache Salt, the
+	/// Sticky-routing id and the provider's own automatic caching stay.
 	Off,
-	/// Send `cache_control` breakpoints at the end of `system` and of the
-	/// Stable Prefix part, on a model that declares `explicit` caching.
+	/// Reads the same as omitting the field. Only stored definitions carry it;
+	/// new registrations are refused.
 	Explicit,
 }
 

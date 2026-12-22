@@ -3,6 +3,7 @@ use super::*;
 use aidash_domain::{
 	harness_contract::HarnessContract,
 	model_call::{Dispatch, Outcome, Purpose},
+	projection::PromptCache,
 	provider::ModelRequest,
 	registry::EntityRef,
 };
@@ -14,6 +15,8 @@ pub(super) struct Call<'a> {
 	pub window: Option<aidash_domain::provider::cache::HistoryWindow>,
 	pub purpose: Purpose,
 	pub harness_contract: HarnessContract,
+	/// The Agent's choice; it is resolved against this call's own model.
+	pub prompt_cache: Option<PromptCache>,
 	pub retry_key: Option<String>,
 }
 
@@ -36,6 +39,7 @@ impl Executor<'_> {
 			window,
 			purpose,
 			harness_contract,
+			prompt_cache,
 			retry_key,
 		} = call;
 		let provider = self.environment.provider(config.clone())?;
@@ -106,6 +110,10 @@ impl Executor<'_> {
 				scope.clone(),
 				UsagePurpose::Auxiliary,
 				Some(purpose),
+				CacheDecision {
+					resolution: config.resolve_prompt_cache(prompt_cache),
+					breakpoints: request.cache_breakpoints,
+				},
 			)
 			.await;
 			if let Some(probe) = &mut probe

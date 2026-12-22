@@ -65,8 +65,8 @@ without text whose every call is dropped is removed whole. The Summary Stage
 absorbs whole turns that reached an accepted inference and lie outside the
 protected turns.
 
-With `prompt_cache: explicit`, the history breakpoint sits on the last history
-message, or on the last attachment when there is no history.
+When a request carries cache breakpoints, the history breakpoint sits on the
+last history message, or on the last attachment when there is no history.
 
 ## Cache Salt Key
 
@@ -140,7 +140,7 @@ cached retrieval and retrieves once more. See [protocol](../protocol.md).
 
 ## Prompt caching
 
-Prompt caching is on by default for new definitions ([ADR 0115](../adr/0115-prompt-caching-is-on-by-default-and-its-method-follows-the-route.md)). Registration writes the settings below into a definition that names none. Stored definitions and pinned Runs do not change.
+Prompt caching is on by default ([ADR 0115](../adr/0115-prompt-caching-is-on-by-default-and-its-method-follows-the-route.md)). The model definition says how its route caches, and an Agent only opts out.
 
 A model version declares its route's behaviour with `cache_mode`:
 
@@ -150,7 +150,11 @@ A model version declares its route's behaviour with `cache_mode`:
 | `automatic`       | The route caches matching prefixes without request markers.                                       |
 | `explicit`        | The route caches up to `cache_control` breakpoints. Accepted only for the IDs in the table below. |
 
-Registration writes `explicit` on a new model whose ID is in the table, on OpenRouter's Chat API at `https://openrouter.ai/`. An Agent version uses it through `prompt_cache` (`off` or `explicit`). Registration writes `explicit` on a new Agent when its model accepts breakpoints. Both opt-outs are explicit: `prompt_cache: off`, or `cache_mode: none` on the model.
+Registration writes `explicit` on a new model whose ID is in the table, on OpenRouter's Chat API at `https://openrouter.ai/`. A stored model definition does not change.
+
+An Agent definition that omits `prompt_cache` has caching on. Each Run decides once its effective model is known, whether the Agent names the model or a person chooses it for the Task: it sends breakpoints when that model accepts them, and otherwise runs without them. `prompt_cache: off` stops the breakpoints Aidash places. It keeps the Tenant Cache Salt and `session_id`, and it does not stop a provider's own automatic caching, such as on a ChatGPT plan or Gemini. `cache_mode: none` on the model is the other opt-out.
+
+Definitions registered before #2133 may say `prompt_cache: explicit`. It still reads as on, but a new registration that says it is refused: omit the field instead.
 
 | Model IDs                                  | What a request sends                                                                          |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------- |
@@ -160,7 +164,14 @@ Registration writes `explicit` on a new model whose ID is in the table, on OpenR
 
 A breakpoint is `{"type":"ephemeral"}`. `system` becomes a single text block that starts with the Tenant Cache Salt. The volatile part and media parts are never marked. Run-message catch-up and media-deferral steps narrow or clear the tools, which precede the cached prefix, so they carry no breakpoints. The fallback byte count includes breakpoint framing regardless of cache settings. Provider-reported input normally anchors the next compaction check (ADR 0245).
 
-`prompt_cache: explicit` requires a model that declares `cache_mode: explicit` for a listed ID. Registration, publication, installation and each inference check this pairing. An opt-in is never dropped silently, and no other route ever receives `cache_control`.
+Only a model that declares `cache_mode: explicit` for a listed ID ever receives `cache_control`. The Cache Diagnostic of each attempt an Agent makes records the decision in `evidence.prompt_cache`: `breakpoints` says whether that request carried them, and `resolution` says why.
+
+| `resolution`         | When                                                                                                                                                                              |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `off`                | The Agent says `prompt_cache: off`, or the model says `cache_mode: none` for a listed ID.                                                                                         |
+| `markers`            | The model accepts breakpoints. A catch-up or media-deferral step, a standalone summary and MCP sampling still go without them.                                                    |
+| `provider_automatic` | The provider caches on its own: a Plan Connection, a model that declares `cache_mode: automatic`, or an OpenRouter ID that starts with `deepseek/`, `google/gemini` or `openai/`. |
+| `unsupported`        | Anything else, such as a Keyless endpoint, or a Claude model that does not declare `cache_mode: explicit`.                                                                        |
 
 Without markers, GPT-5.6 and later write through the last message of every request at 1.25× the input price and read only the start of the prefix. `cache_mode: none` sends explicit mode there too, which really turns caching off. A model that omits `cache_mode` keeps its implicit writes, so its stored bytes do not change.
 

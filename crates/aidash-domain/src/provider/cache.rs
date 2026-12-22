@@ -244,12 +244,39 @@ pub struct Snapshot {
 	pub public_skill_sources: bool,
 }
 
+/// How prompt caching applies to an Agent's requests on one model (ADR 0115).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheResolution {
+	/// The route takes breakpoints and Aidash places them.
+	Markers,
+	/// The provider caches matching prefixes without breakpoints.
+	ProviderAutomatic,
+	/// The route is not known to cache this request.
+	Unsupported,
+	/// The Agent or the model definition turned Aidash's breakpoints off.
+	Off,
+}
+
+/// The caching decision of one attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheDecision {
+	pub resolution: CacheResolution,
+	/// Whether this request carried breakpoints. A `markers` attempt can go
+	/// without them, as catch-up and media-deferral steps do.
+	pub breakpoints: bool,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
 	/// Operating choices pinned by this Run. No Tenant, key or prompt material.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub features: Option<crate::projection::rollout::Features>,
+	/// Absent on attempts no Agent made and on rows written before #2133.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub prompt_cache: Option<CacheDecision>,
 	pub previous: Option<Uuid>,
 	/// Settled input of the linked attempt at dispatch. Includes the mutable
 	/// suffix and any later displaced input. Never includes prior output.

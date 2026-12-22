@@ -1,5 +1,5 @@
 //! Model configuration and accepted media-route invariants.
-use crate::{Error, Result};
+use crate::{Error, Result, projection::PromptCache, provider::cache::CacheResolution};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -87,7 +87,8 @@ pub struct ModelConfig {
 	pub cost: Value,
 	/// How the provider route caches prompt prefixes (ADR 0019). Omitted means
 	/// `none` and is not serialized, so existing model definitions keep bytes.
-	/// Only `explicit` lets an opted-in Agent send cache breakpoints.
+	/// Runs send cache breakpoints only on `explicit`, unless the Agent turns
+	/// them off.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub cache_mode: Option<CacheMode>,
 }
@@ -167,6 +168,10 @@ pub const OPENAI_COMPATIBLE: &str = "openai_compatible";
 /// breakpoints. A declaration alone never sends them elsewhere (ADR 0019,
 /// ADR 0115). Each prefix here was confirmed on a live route.
 pub const EXPLICIT_CACHE_PREFIXES: &[&str] = &["anthropic/", "openai/gpt-5.6", "openai/gpt-6"];
+
+/// Other OpenRouter slug prefixes whose providers cache matching prefixes
+/// without markers (ADR 0019, ADR 0115).
+const AUTOMATIC_CACHE_PREFIXES: &[&str] = &["deepseek/", "google/gemini", "openai/"];
 
 /// The prefixes above whose provider also writes through the last message of
 /// every unmarked request, at the same premium. Their requests use explicit mode.
@@ -544,19 +549,34 @@ impl ModelConfig {
 		Ok(())
 	}
 
-	/// Explicit prompt caching requires a model that accepts cache breakpoints (ADR 0019).
-	pub fn require_prompt_cache(&self, prompt_cache: crate::projection::PromptCache) -> Result<()> {
-		if prompt_cache == crate::projection::PromptCache::Off {
-			return Ok(());
+	/// How an Agent's Runs cache prompts on this model, the only place that
+	/// combines the Agent's choice with the route (ADR 0115). `off` covers both
+	/// opt-outs: the Agent's, and `cache_mode: none` on a route that would
+	/// otherwise take breakpoints.
+	pub fn resolve_prompt_cache(&self, agent: Option<PromptCache>) -> CacheResolution {
+		match agent {
+			Some(PromptCache::Off) => return CacheResolution::Off,
+			None | Some(PromptCache::Explicit) => {}
 		}
-		if !self.accepts_cache_breakpoints() {
-			return Err(Error::Invalid(format!(
-				"Agent prompt_cache explicit requires model {} to declare cache_mode explicit with a supported slug prefix: {}",
-				self.model_id,
-				EXPLICIT_CACHE_PREFIXES.join(", ")
-			)));
+		if self.accepts_cache_breakpoints() {
+			return CacheResolution::Markers;
 		}
-		Ok(())
+		if self.uses_plan_connection() || self.cache_mode == Some(CacheMode::Automatic) {
+			return CacheResolution::ProviderAutomatic;
+		}
+		let on = |prefixes: &[&str]| {
+			self.is_openrouter()
+				&& prefixes
+					.iter()
+					.any(|prefix| self.model_id.starts_with(prefix))
+		};
+		if self.cache_mode == Some(CacheMode::None) && on(EXPLICIT_CACHE_PREFIXES) {
+			CacheResolution::Off
+		} else if on(AUTOMATIC_CACHE_PREFIXES) {
+			CacheResolution::ProviderAutomatic
+		} else {
+			CacheResolution::Unsupported
+		}
 	}
 
 	pub fn require_media_types<'a>(
