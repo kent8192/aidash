@@ -4,7 +4,7 @@ status: accepted
 
 # 0255. Agent results are typed, state facts and leave the next action to the Agent
 
-Decided on 2026-12-22 in the [#2199](https://github.com/kent8192/aidash/issues/2199) grilling; the shape of the result was fixed on 2026-12-23. It covers [#2188](https://github.com/kent8192/aidash/issues/2188), [#2189](https://github.com/kent8192/aidash/issues/2189) and [#2190](https://github.com/kent8192/aidash/issues/2190). It amends [ADR 0120](0120-a-refusal-after-the-gate-pauses-only-when-a-person-on-the-runs-node-can-lift-it.md), [ADR 0129](0129-a-run-waits-out-a-service-that-does-not-answer-and-goes-on-by-itself.md), [ADR 0183](0183-park-environment-failures.md), [ADR 0106](0106-tool-calls-are-failed-or-uncertain-and-an-idempotent-declaration-makes-a-call-replay-safe.md) and [ADR 0186](0186-correct-harmless-tool-input.md).
+Decided on 2026-12-22 in the [#2199](https://github.com/kent8192/aidash/issues/2199) grilling; the shape of the result was fixed on 2026-12-23. It covers [#2188](https://github.com/kent8192/aidash/issues/2188), [#2189](https://github.com/kent8192/aidash/issues/2189) and [#2190](https://github.com/kent8192/aidash/issues/2190). It amends [ADR 0120](0120-a-refusal-after-the-gate-pauses-only-when-a-person-on-the-runs-node-can-lift-it.md), [ADR 0129](0129-a-run-waits-out-a-service-that-does-not-answer-and-goes-on-by-itself.md), [ADR 0183](0183-park-environment-failures.md), [ADR 0106](0106-tool-calls-are-failed-or-uncertain-and-an-idempotent-declaration-makes-a-call-replay-safe.md), [ADR 0186](0186-correct-harmless-tool-input.md) and [ADR 0253](0253-task-settlement-typed-failures-and-deliverable-lineage.md).
 
 ## Context
 
@@ -52,7 +52,7 @@ Aidash's own words and quoted words are separate fields. A quote names its autho
 Each tool declares who checks an outcome Aidash does not know: the Agent for what it can inspect itself, such as scratch files, and a person for outside sends and payments. The order is:
 
 1. Aidash's own records.
-2. The Agent, only if the Run has the tool that reads what is in question.
+2. The Agent, when the tool names the Agent as its checker and the Run has the tool that reads what is in question.
 3. A person.
 
 Tool names become a type. A tool does not compile until it declares its replay safety and its outcome checker. Tenant HTTP and MCP tools default to unsafe.
@@ -69,7 +69,7 @@ For the Runner's answers:
 
 | Answer                                                                 | What happens                                                                                |
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| The Agent can act on it                                                | It returns to the Agent without a wait.                                                     |
+| A definite answer, such as one the Agent can act on                    | It returns to the Agent without a wait.                                                     |
 | No answer, or a condition that ends by itself                          | Aidash waits up to 24 hours.                                                                |
 | A condition a person must fix, such as a missing image or a crash loop | Retries after 2, 4, 8, 16 and 32 seconds, then a person is told that an operator is needed. |
 | A code Aidash does not know                                            | The same as a condition a person must fix.                                                  |
@@ -95,8 +95,8 @@ Stored results in the old form are not read. Development and trial databases are
 ## Considered Options
 
 - **Name the next action in a `next` field.** Proposed in the grilling and rejected by the owner: the next action is the Agent's to decide.
-- **Free error text with a success or error flag.** Codex and Claude Code were compared. Codex has typed variants with free text and a success flag. Claude Code has an error flag with free text that mixes facts with directives. Aidash instead requires the fields above and keeps orders out.
-- **Keep waiting up to 24 hours on a code Aidash does not know.** Rejected. The 24-hour wait is only for no answer, or an answer with a known end condition. #2188 showed a wait that could not end.
+- **Free error text with a success or error flag.** Codex and Claude Code were compared. Codex has typed variants with free text and a success flag. Claude Code's local transcripts hold an error flag with free text that mixes facts with directives. Aidash instead requires the fields above and keeps orders out.
+- **Keep waiting up to 24 hours on a code Aidash does not know.** Rejected. The 24-hour wait is only for no answer, or an answer with a known end condition. #2188 showed a 24-hour wait that could never succeed.
 - **Report a changed Scratch Space volume as an unknown outcome.** Rejected: Aidash can say what changed.
 - **Give the reason for every refusal.** Rejected for resources the Agent cannot see, because a refusal must not reveal that they exist.
 - **Build a second continuation for the model's result.** Rejected: `ToolContinuation` already decides what the Run does.
@@ -106,5 +106,5 @@ Stored results in the old form are not read. Development and trial databases are
 
 - Some HTTP statuses change, where `Forbidden` was used for something other than authority.
 - Old stored results cannot be read, so this is a breaking change.
-- A model now reads why a visible resource was refused. The refusal reasons added in #2092 were previously kept from models.
+- A model now reads why a visible resource was refused. The refusal reasons added in #2092 were previously kept from models ([ADR 0253](0253-task-settlement-typed-failures-and-deliverable-lineage.md)), which this ADR amends.
 - Types, Clippy and a static check reject a refusal hidden in a successful result, a catch-all arm in the code that explains errors, and new uses of the old form. The count of old-form uses may only go down.

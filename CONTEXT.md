@@ -1035,7 +1035,7 @@ An operation of a Tenant's HTTP or MCP tool definition that the definition's ver
 _Avoid_: Read-only hint, safe tool
 
 **Rejected Call**:
-A tool call that Aidash refuses or cannot carry out, before any of it has run, for a reason no change of authority on the Run's own Node could lift: its arguments are wrong, what it names is missing or not visible to the Run, the current state does not allow it, a boundary of the Run stands in the way, or another Node denied it. It comes back to the model as the call's error, stating why and what means the Run has, without saying what the Agent should do, and the Run goes on. A refusal for lack of authority over a resource the Agent can see gives the reason and the kind of permission needed; over one it cannot see, it reads as if the resource did not exist. A refusal that a change of authority on that Node could lift is never one; that is an Authority Pause.
+A tool call that Aidash refuses or cannot carry out, before any of it has run, for a reason no change of authority on the Run's own Node could lift: its arguments are wrong, what it names is missing or not visible to the Run, the current state does not allow it, a boundary of the Run stands in the way, or another Node denied it. It comes back to the model as the call's error, stating why and any means the Run has, without saying what the Agent should do, and the Run goes on. A refusal for lack of authority over a resource the Agent can see gives the reason and the kind of permission needed; over one it cannot see, it reads as if the resource did not exist. A refusal that a change of authority on that Node could lift is never one; that is an Authority Pause.
 _Avoid_: denied call, forbidden call, authority error (for argument mistakes)
 
 **Failed Call**:
