@@ -434,8 +434,23 @@ pub enum Change {
 #[serde(rename_all = "snake_case")]
 pub enum JudgeAction {
 	Reserve,
+	AuthorizeDispatch,
+	OutcomeUnknown,
+	HandoffCommitted,
 	Release,
 	NotYet,
+	LocalNotYet,
+}
+
+/// Durable judge dispatch state mirrored into the Journal so natural
+/// `judge_until` expiry cannot reopen or increment `judge_generation` for an
+/// authorized, dispatched, outcome-unknown, or handed-off attempt (ADR 0233 §1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeDispatchState {
+	DispatchAuthorized,
+	DispatchedOutcomeUnknown,
+	HandoffCommitted,
 }
 
 /// Judge backoff delays in minutes across the three retries before `JudgmentHold` (#1715).
@@ -520,6 +535,8 @@ pub struct AttemptRecord {
 	pub judge_retry_at: Option<DateTime<Utc>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub last_judge_error: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judge_dispatch_state: Option<JudgeDispatchState>,
 }
 
 impl AttemptRecord {
@@ -533,6 +550,7 @@ impl AttemptRecord {
 			judge_failures: 0,
 			judge_retry_at: None,
 			last_judge_error: None,
+			judge_dispatch_state: None,
 		}
 	}
 

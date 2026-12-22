@@ -35,6 +35,22 @@ pub enum ItemPhase {
 }
 
 impl ItemPhase {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pending => "pending",
+			Self::Running => "running",
+			Self::ReadyForCrossQueue => "ready_for_cross_queue",
+			Self::WaitingForCorrection => "waiting_for_correction",
+			Self::WaitingForRecovery => "waiting_for_recovery",
+			Self::ReadyToJudge => "ready_to_judge",
+			Self::JudgmentHold => "judgment_hold",
+			Self::AwaitingFold => "awaiting_fold",
+			Self::Completed => "completed",
+			Self::Failed => "failed",
+			Self::Cancelled => "cancelled",
+		}
+	}
+
 	pub fn is_terminal(self) -> bool {
 		matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
 	}

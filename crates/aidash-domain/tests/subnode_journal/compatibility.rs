@@ -598,3 +598,94 @@ fn judgment_reservation_survives_replay_and_fences_a_late_verdict() {
 		0
 	);
 }
+
+#[test]
+fn judge_dispatch_state_blocks_natural_expiry_and_local_not_yet_skips_lease() {
+	let (mut state, mut events) = setup(1);
+	events.push(accept(&mut state, dispatch(0)));
+	events.push(accept(
+		&mut state,
+		Change::ItemPhaseChanged {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			phase: ItemPhase::ReadyToJudge,
+		},
+	));
+	let lease = |generation, action| Change::JudgeLease {
+		queue: "q".into(),
+		item: "0".into(),
+		attempt: 1,
+		task: task(0, 1),
+		generation,
+		action,
+	};
+
+	// Local no-lease NotYet increments round without reserving a lease.
+	let local = accept(&mut state, lease(0, JudgeAction::LocalNotYet));
+	assert!(matches!(local.change, Change::JudgeLease { .. }));
+	events.push(local);
+	let exec = &state.queues["q"].executions["0"];
+	assert_eq!(exec.judge_generation, 0);
+	assert!(exec.judge_until.is_none());
+	assert_eq!(exec.judge_not_yet_attempts, 1);
+
+	// DispatchAuthorized, OutcomeUnknown, and HandoffCommitted each block Reserve past expiry.
+	events.push(accept(&mut state, lease(1, JudgeAction::Reserve)));
+	let expires = state.queues["q"].executions["0"].judge_until.unwrap();
+	assert!(matches!(
+		decide(&state, command(&state, lease(1, JudgeAction::LocalNotYet))).unwrap(),
+		Decision::Refused { .. }
+	));
+	events.push(accept(&mut state, lease(1, JudgeAction::AuthorizeDispatch)));
+	for blocked_state in [
+		JudgeDispatchState::DispatchAuthorized,
+		JudgeDispatchState::DispatchedOutcomeUnknown,
+		JudgeDispatchState::HandoffCommitted,
+	] {
+		match blocked_state {
+			JudgeDispatchState::DispatchAuthorized => {}
+			JudgeDispatchState::DispatchedOutcomeUnknown => {
+				events.push(accept(&mut state, lease(1, JudgeAction::OutcomeUnknown)));
+			}
+			JudgeDispatchState::HandoffCommitted => {
+				events.push(accept(&mut state, lease(1, JudgeAction::HandoffCommitted)));
+			}
+		}
+		assert_eq!(
+			state
+				.current_attempt("q", "0")
+				.unwrap()
+				.judge_dispatch_state,
+			Some(blocked_state)
+		);
+		let mut after_expiry = command(&state, lease(2, JudgeAction::Reserve));
+		after_expiry.at = expires + chrono::Duration::minutes(1);
+		assert!(
+			matches!(
+				decide(&state, after_expiry).unwrap(),
+				Decision::Refused { .. }
+			),
+			"natural expiry must not reopen {blocked_state:?}"
+		);
+	}
+
+	// Settling via Release clears both the lease and the dispatch marker.
+	events.push(accept(&mut state, lease(1, JudgeAction::Release)));
+	assert!(state.queues["q"].executions["0"].judge_until.is_none());
+	assert_eq!(
+		state
+			.current_attempt("q", "0")
+			.unwrap()
+			.judge_dispatch_state,
+		None
+	);
+	events.push(accept(&mut state, lease(2, JudgeAction::Reserve)));
+	assert_eq!(state.queues["q"].executions["0"].judge_generation, 2);
+	let replayed = fold(&events).unwrap();
+	assert_eq!(replayed.queues["q"].executions["0"].judge_generation, 2);
+	assert_eq!(
+		replayed.queues["q"].executions["0"].judge_not_yet_attempts,
+		1
+	);
+}

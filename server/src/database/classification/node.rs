@@ -192,6 +192,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "settle_requests"
 		| "run_task_snapshots"
 		| "subnode_operation_receipts" => Link("run_id", Run),
+		"card_judge_requests" => Link("creator_run_id", Run),
 		"generation_budgets" => Link("request_id", Request),
 		"generation_remote_usage" => RemoteUsageRows,
 		"generation_embedding_usage" => Link("thread_id", Thread),

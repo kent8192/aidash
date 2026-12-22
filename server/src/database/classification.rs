@@ -238,6 +238,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "card_heads", TenantOwned),
 	// a team-wide stop's effect left for the Card Writer (#1847)
 	table("execution", "card_effects", TenantOwned),
+	// a Work Queue judgment handoff applied by the Card Writer (#2016, ADR 0233)
+	table("execution", "card_judge_requests", TenantOwned),
 	// a finishing Run's request to have its Card's held work settled (#1847)
 	table("execution", "settle_requests", TenantOwned),
 	// Safety Stop audit and replay receipts; no key to a Run (ADR 0101)

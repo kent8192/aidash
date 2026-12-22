@@ -216,7 +216,28 @@ async fn receipt_refusal_retries_only_accounting(#[future] database: DatabaseFix
 		.await
 		.unwrap()
 		.unwrap();
-	let replay = next_judge_candidate_at(
+	let pending_rows: Vec<(bool, Option<String>, bool, bool)> = native::query_as(
+		&Query::select()
+			.columns([Alias::new("is_paid"), Alias::new("receipt_key")])
+			.expr_as(Expr::col("applied_at").is_not_null(), Alias::new("applied"))
+			.expr_as(Expr::col("failed_at").is_not_null(), Alias::new("failed"))
+			.from(Alias::new("card_judge_requests"))
+			.and_where(Expr::col("card_id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["is_paid", "receipt_key", "applied", "failed"])
+	.fetch_all(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(pending_rows.len(), 1);
+	assert!(pending_rows[0].0, "handoff must be marked paid");
+	assert_eq!(
+		pending_rows[0].1.as_deref(),
+		Some(candidate.receipt_key().as_str())
+	);
+	assert!(!pending_rows[0].2 && !pending_rows[0].3);
+	// Pending handoff blocks re-reservation even after natural lease expiry.
+	let reopened = next_judge_candidate_at(
 		&mut tx,
 		&mut state,
 		creator,
@@ -225,13 +246,8 @@ async fn receipt_refusal_retries_only_accounting(#[future] database: DatabaseFix
 		Utc::now() + chrono::Duration::minutes(6),
 	)
 	.await
-	.unwrap()
 	.unwrap();
-	assert_eq!(
-		replay.exec.judge_generation,
-		candidate.exec.judge_generation
-	);
-	assert!(replay.receipt.is_some());
+	assert!(reopened.is_none());
 	let spend: Vec<i64> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("spent_nanocredits"))
@@ -243,11 +259,30 @@ async fn receipt_refusal_retries_only_accounting(#[future] database: DatabaseFix
 	.unwrap();
 	assert_eq!(spend.iter().sum::<i64>(), 17);
 	tx.rollback().await.unwrap();
-	let outcome = judge_item(&restarted, &scope, &replay, false).await;
-	assert!(matches!(outcome, Ok((Decision::Verdict(_), _))));
-	settle_candidate(&restarted, &scope, &replay, outcome, false)
+
+	crate::apps::execution::repositories::settle::drain_all(&restarted, &scope, card).await;
+	let mut after_tx = restarted.store.pool.begin(&scope).await.unwrap();
+	let after_state = super::super::super::super::journal::read(&mut *after_tx, card)
 		.await
+		.unwrap()
 		.unwrap();
+	assert!(
+		after_state.runtime.queues["pages"].executions["p1"]
+			.judge_until
+			.is_none()
+	);
+	let applied: bool = native::query_scalar(
+		&Query::select()
+			.expr(Expr::col("applied_at").is_not_null())
+			.from(Alias::new("card_judge_requests"))
+			.and_where(Expr::col("item_task_id").eq(Expr::value(candidate.item_task_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *after_tx)
+	.await
+	.unwrap();
+	assert!(applied, "paid handoff row must be retained with applied_at");
+	after_tx.rollback().await.unwrap();
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
 }
 
@@ -294,4 +329,472 @@ async fn missing_result_after_dispatch_blocks_expiry_and_duplicate_dispatch(
 	assert!(next.is_none());
 	assert!(candidate.fence(&mut *tx, Dispatch::Started).await.is_err());
 	tx.rollback().await.unwrap();
+}
+
+async fn seed_creator_stint(access: &mut Access, creator: Uuid) {
+	let execution = Query::select()
+		.expr(Expr::value(Uuid::new_v4()))
+		.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+		.expr(Expr::current_timestamp())
+		.expr(Expr::value(Uuid::new_v4()))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(creator)))
+		.to_owned();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("stints"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
+					"node",
+					"started_at",
+					"lease_owner",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(execution)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await
+	.unwrap();
+}
+
+async fn cancel_task_for_test(store: &crate::store::Store, scope: &TenancyScope, task_id: Uuid) {
+	let mut tx = store.pool.begin(scope).await.unwrap();
+	lock_order::execute_update_for_mode(
+		&mut *tx,
+		LockResource::Tasks,
+		vec![LockKey::Uuid(task_id)],
+		LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("status"), TaskStatus::Cancelled.as_str())
+				.and_where(Expr::col("id").eq(Expr::value(task_id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn normal_entry_point_retries_55p03_handoff_once_and_settles_via_card_writer(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let goal = "Verify the generated report.";
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		second_task,
+		mut access,
+		..
+	} = judge_pair(&database, Some(goal)).await;
+	seed_creator_stint(&mut access, creator).await;
+	access.finish(Ok(())).await.unwrap();
+	cancel_task_for_test(&fed.store, &scope, second_task).await;
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+
+	// Inject transient 55P03 on the first `card_judge_requests` insert right
+	// after the Stub Provider responds, proving the entire receipt + spend +
+	// handoff transaction rolls back and retries cleanly.
+	sqlx::raw_sql(
+		r#"
+		CREATE SEQUENCE judge_handoff_attempt;
+		CREATE FUNCTION refuse_first_judge_handoff() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+		BEGIN
+			IF nextval('judge_handoff_attempt') = 1 THEN
+				RAISE EXCEPTION 'judge handoff busy' USING ERRCODE='55P03';
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER refuse_first_judge_handoff
+			BEFORE INSERT ON card_judge_requests
+			FOR EACH ROW EXECUTE FUNCTION refuse_first_judge_handoff();
+		"#,
+	)
+	.execute(&database.owner_connection.clone().into_postgres().unwrap())
+	.await
+	.unwrap();
+
+	let stub = Arc::new(Stub(AtomicUsize::new(0)));
+	tokio::time::timeout(
+		Duration::from_secs(10),
+		drive_settlement_with_provider(&fed, &scope, card, false, None, &|_| Ok(stub.clone())),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+
+	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
+
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	let trigger_attempts: i64 =
+		native::query_scalar("SELECT last_value FROM judge_handoff_attempt")
+			.scalar_one(&mut *tx)
+			.await
+			.unwrap();
+	assert_eq!(trigger_attempts, 2);
+
+	let spend: Vec<i64> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("spent_nanocredits"))
+			.from(Alias::new("budget_spend"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(spend.iter().sum::<i64>(), 17);
+
+	let rows: Vec<(bool, Option<String>, bool, bool)> = native::query_as(
+		&Query::select()
+			.columns([Alias::new("is_paid"), Alias::new("receipt_key")])
+			.expr_as(Expr::col("applied_at").is_not_null(), Alias::new("applied"))
+			.expr_as(Expr::col("failed_at").is_not_null(), Alias::new("failed"))
+			.from(Alias::new("card_judge_requests"))
+			.and_where(Expr::col("item_task_id").eq(Expr::value(first)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["is_paid", "receipt_key", "applied", "failed"])
+	.fetch_all(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(rows.len(), 1);
+	assert!(rows[0].0 && rows[0].1.is_some() && rows[0].2 && !rows[0].3);
+
+	let mut state = super::super::super::super::journal::read(&mut *tx, card)
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(
+		state.runtime.queues["pages"].executions["p1"]
+			.judge_until
+			.is_none()
+	);
+	assert!(
+		next_judge_candidate_at(
+			&mut tx,
+			&mut state,
+			creator,
+			card,
+			&BTreeSet::new(),
+			Utc::now() + chrono::Duration::minutes(6),
+		)
+		.await
+		.unwrap()
+		.is_none()
+	);
+	tx.rollback().await.unwrap();
+
+	// Simulated restart and follow-up sweep must never invoke the provider or
+	// charge spend a second time.
+	let restarted = judge_test_federation(fed.store.clone());
+	drive_settlement_with_provider(&restarted, &scope, card, false, None, &|_| Ok(stub.clone()))
+		.await
+		.unwrap();
+	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
+	let item_task = restarted.store.task(&scope, first).await.unwrap();
+	assert_eq!(item_task.status, TaskStatus::Completed);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn genuinely_undispatched_refusal_releases_promptly_with_pre_dispatch_proof(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Verify output.")).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	access.finish(Ok(())).await.unwrap();
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+
+	// While CardHead stays busy past the short retry budget, revocation proof is
+	// persisted and release is deferred without releasing a newer generation.
+	let mut holder = fed.store.pool.begin(&scope).await.unwrap();
+	assert!(CardHead::lock_ordered(&mut *holder, card).await.unwrap());
+	release_unpaid_judge_lease(&fed, &scope, &candidate, true, true).await;
+	holder.rollback().await.unwrap();
+
+	// Once the Card unlocks, the next reconciliation releases the revoked lease.
+	release_unpaid_judge_lease(&fed, &scope, &candidate, true, true).await;
+	let mut check = fed.store.pool.begin(&scope).await.unwrap();
+	let after = super::super::super::super::journal::read(&mut *check, card)
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(
+		after.runtime.queues["pages"].executions["p1"]
+			.judge_until
+			.is_none()
+	);
+	assert!(matches!(
+		candidate.dispatch(&mut *check).await.unwrap(),
+		Some(Dispatch::Revoked)
+	));
+	check.rollback().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn local_no_lease_fast_path_for_goal_none(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		second_task,
+		access,
+		..
+	} = judge_pair(&database, None).await;
+	access.finish(Ok(())).await.unwrap();
+	cancel_task_for_test(&fed.store, &scope, second_task).await;
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+
+	let stub = Arc::new(Stub(AtomicUsize::new(0)));
+	drive_settlement_with_provider(&fed, &scope, card, false, None, &|_| Ok(stub.clone()))
+		.await
+		.unwrap();
+
+	assert_eq!(stub.0.load(Ordering::SeqCst), 0);
+	let mut check = fed.store.pool.begin(&scope).await.unwrap();
+	let state = super::super::super::super::journal::read(&mut *check, card)
+		.await
+		.unwrap()
+		.unwrap();
+	let exec = &state.runtime.queues["pages"].executions["p1"];
+	assert!(exec.judge_until.is_none());
+	assert_eq!(exec.judge_generation, 0);
+	let remaining: i64 = native::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("COUNT(*)"))
+			.from(Alias::new("card_judge_requests"))
+			.and_where(Expr::col("item_task_id").eq(Expr::value(first)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *check)
+	.await
+	.unwrap();
+	assert_eq!(remaining, 0);
+	check.rollback().await.unwrap();
+	let item_task = fed.store.task(&scope, first).await.unwrap();
+	assert_eq!(item_task.status, TaskStatus::Completed);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn local_no_lease_fast_path_for_snapshot_refusal(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		second_task,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Produce missing.txt")).await;
+	let queue = saved.runtime.queues.get_mut("pages").unwrap();
+	queue.update_progress("p1", |prog| {
+		prog.evidence_requirements
+			.push(aidash_domain::topology::EvidenceRequirement::File {
+				path: "missing.txt".into(),
+				participant: None,
+			});
+	});
+	persist_state_in_tx(&mut **access.tx, card, &mut saved)
+		.await
+		.unwrap();
+	access.finish(Ok(())).await.unwrap();
+	cancel_task_for_test(&fed.store, &scope, second_task).await;
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+
+	let stub = Arc::new(Stub(AtomicUsize::new(0)));
+	drive_settlement_with_provider(&fed, &scope, card, false, None, &|_| Ok(stub.clone()))
+		.await
+		.unwrap();
+
+	assert_eq!(stub.0.load(Ordering::SeqCst), 0);
+	let mut check = fed.store.pool.begin(&scope).await.unwrap();
+	let state = super::super::super::super::journal::read(&mut *check, card)
+		.await
+		.unwrap()
+		.unwrap();
+	let exec = &state.runtime.queues["pages"].executions["p1"];
+	assert!(exec.judge_until.is_none());
+	assert_eq!(exec.judge_generation, 0);
+	assert_eq!(exec.judge_not_yet_attempts, 1);
+	let remaining: i64 = native::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("COUNT(*)"))
+			.from(Alias::new("card_judge_requests"))
+			.and_where(Expr::col("item_task_id").eq(Expr::value(first)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *check)
+	.await
+	.unwrap();
+	assert_eq!(remaining, 0);
+	check.rollback().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn paid_failed_at_after_give_up_is_retained_and_routed_to_intervention(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Verify output.")).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	access.finish(Ok(())).await.unwrap();
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+
+	let request_id = Uuid::new_v4();
+	let receipt_key = candidate.receipt_key();
+	let receipt_identity = candidate.receipt_identity();
+	let logical_id = candidate.logical_judgment_id(true, "verdict");
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	lock_order::execute_checked_insert_for(
+		&mut *tx,
+		LockResource::CardJudgeRequests,
+		LockKey::Uuid(request_id),
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"card_id",
+						"creator_run_id",
+						"queue_name",
+						"item_id",
+						"item_task_id",
+						"item_attempt_id",
+						"judge_generation",
+						"logical_judgment_id",
+						"is_paid",
+						"receipt_key",
+						"receipt_identity",
+						"retry_intent",
+						"snapshot_revision",
+						"snapshot_phase",
+						"judge_round",
+						"goal",
+						"candidate_snapshot",
+						"payload",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(request_id),
+					Expr::value("acme"),
+					Expr::value(card),
+					Expr::value(creator),
+					Expr::value("pages"),
+					Expr::value("p1"),
+					Expr::value(first),
+					Expr::value(1_i32),
+					Expr::value(candidate.exec.judge_generation as i64),
+					Expr::value(logical_id),
+					Expr::value(true),
+					Expr::value(receipt_key.clone()),
+					Expr::value(receipt_identity),
+					Expr::value("crash_or_contention_recovery"),
+					Expr::value(candidate.exec.revision),
+					Expr::value(candidate.exec.phase.as_str()),
+					Expr::value(0_i32),
+					Expr::value(candidate.goal.clone()),
+					Expr::value(serde_json::to_value(&candidate).unwrap()),
+					// Deterministic non-transient decode failure hitting GIVE_UP_AFTER = 3.
+					Expr::value(json!({"outcome": {"kind": "corrupt_payload"}})),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+
+	let mut check = fed.store.pool.begin(&scope).await.unwrap();
+	let row: (i32, bool, bool, bool) = native::query_as(
+		&Query::select()
+			.column(Alias::new("failures"))
+			.expr_as(Expr::col("failed_at").is_not_null(), Alias::new("failed"))
+			.expr_as(Expr::col("applied_at").is_not_null(), Alias::new("applied"))
+			.expr_as(
+				Expr::col("intervention_routed_at").is_not_null(),
+				Alias::new("routed"),
+			)
+			.from(Alias::new("card_judge_requests"))
+			.and_where(Expr::col("id").eq(Expr::value(request_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["failures", "failed", "applied", "routed"])
+	.fetch_one(&mut *check)
+	.await
+	.unwrap();
+	assert_eq!(row.0, 3);
+	assert!(row.1, "failed_at must be set after GIVE_UP_AFTER");
+	assert!(!row.2, "failed paid row must not be marked applied");
+	assert!(
+		row.3,
+		"failed paid row must be retained and routed to explicit intervention"
+	);
+
+	let mut state = super::super::super::super::journal::read(&mut *check, card)
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(
+		next_judge_candidate_at(
+			&mut check,
+			&mut state,
+			creator,
+			card,
+			&BTreeSet::new(),
+			Utc::now() + chrono::Duration::minutes(6),
+		)
+		.await
+		.unwrap()
+		.is_none(),
+		"failed paid row must continue blocking automatic re-reservation"
+	);
+	check.rollback().await.unwrap();
+
+	let ledger = fed.store.run_inputs(&scope, creator).await.unwrap();
+	assert!(ledger.iter().any(|entry| {
+		entry.content.contains("Intervention required") && entry.content.contains(&receipt_key)
+	}));
 }

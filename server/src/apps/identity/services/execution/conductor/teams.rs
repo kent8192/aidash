@@ -131,21 +131,15 @@ async fn limit_root_lock(
 	deadline: Option<tokio::time::Instant>,
 ) -> Result<()> {
 	if let Some(deadline) = deadline {
-		let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-		if left.as_millis() == 0 {
-			return Err(Error::SweepBusy("judge settlement deadline"));
-		}
-		crate::database::authority_change::limit_locks(
-			&mut **access.tx,
-			// Keep time for rollback and durable revocation. Use the sweep
-			// minimum when setup already consumed the waiting allowance.
-			left.saturating_sub(std::time::Duration::from_millis(40))
-				.clamp(
-					std::time::Duration::from_millis(1),
-					std::time::Duration::from_millis(150),
-				),
-		)
-		.await?;
+		let settlement_deadline =
+			crate::database::leased_settlement::SettlementDeadline::from_instant(
+				deadline,
+				crate::database::leased_settlement::DEFAULT_POLICY.lock_reserve,
+				crate::database::leased_settlement::DEFAULT_POLICY.max_lock_timeout,
+			);
+		settlement_deadline
+			.apply_remaining_lock_timeout("judge settlement deadline", &mut **access.tx)
+			.await?;
 	}
 	Ok(())
 }

@@ -346,6 +346,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0315_trigger_locks"),
 	("execution", "0316_card_effects"),
 	("execution", "0317_activation_wake_schedule"),
+	("execution", "0318_card_judge_requests"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -611,6 +612,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0315_trigger_locks"),
 	("execution", "0316_card_effects"),
 	("execution", "0317_activation_wake_schedule"),
+	("execution", "0318_card_judge_requests"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -894,6 +896,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0315_trigger_locks"),
 	("execution", "0316_card_effects"),
 	("execution", "0317_activation_wake_schedule"),
+	("execution", "0318_card_judge_requests"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1095,7 +1098,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
-	assert_eq!(head("execution"), ["0317_activation_wake_schedule"]);
+	assert_eq!(head("execution"), ["0318_card_judge_requests"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0146_scratch_space_heartbeats"]);
 	assert_eq!(
@@ -2597,14 +2600,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0318_policy_probe")
+		.get_migration("execution", "0319_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0317_activation_wake_schedule".to_owned()
+			"0318_card_judge_requests".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2849,6 +2852,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_activation_wake_schedule"),
+			("execution", "0318_card_judge_requests"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -5179,6 +5183,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_activation_wake_schedule"),
+			("execution", "0318_card_judge_requests"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8572,6 +8577,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_activation_wake_schedule"),
+			("execution", "0318_card_judge_requests"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8836,6 +8842,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_activation_wake_schedule"),
+			("execution", "0318_card_judge_requests"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9108,6 +9115,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_activation_wake_schedule"),
+			("execution", "0318_card_judge_requests"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9859,6 +9867,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_activation_wake_schedule"),
+			("execution", "0318_card_judge_requests"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -10038,6 +10047,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_activation_wake_schedule"),
+			("execution", "0318_card_judge_requests"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -10249,6 +10259,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_activation_wake_schedule"),
+			("execution", "0318_card_judge_requests"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -10405,6 +10416,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_activation_wake_schedule"),
+			("execution", "0318_card_judge_requests"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10685,6 +10697,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_activation_wake_schedule"),
+			("execution", "0318_card_judge_requests"),
 		])
 		.await;
 
@@ -10868,6 +10881,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_activation_wake_schedule"),
+			("execution", "0318_card_judge_requests"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -11589,6 +11603,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_activation_wake_schedule"),
+			("execution", "0318_card_judge_requests"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -13694,6 +13709,15 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 			.unwrap();
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
 		.with_migration_history(history.clone());
+	// 0318 depends on 0317, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(
+			&history,
+			"execution",
+			"0318_card_judge_requests",
+		)])
+		.await
+		.unwrap();
 	// 0317 depends on 0316, so it goes back first.
 	executor
 		.rollback_migrations(&[migration_in(
@@ -13879,6 +13903,15 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 			.unwrap();
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
 		.with_migration_history(history.clone());
+	// 0318 depends on 0317, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(
+			&history,
+			"execution",
+			"0318_card_judge_requests",
+		)])
+		.await
+		.unwrap();
 	// 0317 depends on 0316, so it goes back first.
 	executor
 		.rollback_migrations(&[migration_in(
@@ -14182,4 +14215,260 @@ async fn populated_upgrade_preserves_checkpoints_and_blocks_unconfirmed_stops(
 	assert_eq!(saved, digest);
 	assert!(sqlx::query_scalar::<_,bool>("SELECT relforcerowsecurity AND to_regprocedure('public.aidash_record_stint_end()') IS NOT NULL FROM pg_class WHERE oid='public.execution_layer_checkpoints'::regclass").fetch_one(&mut *tx).await.unwrap());
 	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls_back(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+
+	let (thread, task, run) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let mut seed = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	seed.execute("SET LOCAL session_replication_role = replica", vec![])
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *seed,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		aidash_server::database::lock_order::LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"thread_id",
+					"title",
+					"description",
+					"status",
+					"revision",
+					"created_by",
+				])
+				.values_panic([
+					task.into(),
+					"acme".into(),
+					thread.into(),
+					"Judge item".into(),
+					"Item task".into(),
+					"RUNNING".into(),
+					1_i64.into(),
+					"alice".into(),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *seed,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"control_source",
+					"pending",
+					"context",
+					"revision",
+				])
+				.values_panic([
+					run.into(),
+					"acme".into(),
+					task.into(),
+					thread.into(),
+					"acme".into(),
+					"aidash://migration/acme".into(),
+					"agent".into(),
+					"1.0.0".into(),
+					"THINKING".into(),
+					"ACTIVE".into(),
+					"tenant".into(),
+					json!([]).into(),
+					json!({}).into(),
+					1_i64.into(),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	seed.commit().await.unwrap();
+
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	// RLS must be enabled and forced with the tenant_isolation policy.
+	let (rls, force_rls, policy_count): (bool, bool, i64) = sqlx::query_as(
+		"SELECT c.relrowsecurity, c.relforcerowsecurity, \
+		 (SELECT count(*) FROM pg_policies p WHERE p.schemaname = 'public' \
+		  AND p.tablename = 'card_judge_requests' AND p.policyname = 'tenant_isolation') \
+		 FROM pg_class c WHERE c.oid = 'public.card_judge_requests'::regclass",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert!(rls && force_rls && policy_count == 1);
+
+	// `card_id` is a routing hint only: zero FKs may reference `card_heads`.
+	let card_head_fks: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM pg_constraint \
+		 WHERE conrelid = 'public.card_judge_requests'::regclass \
+		 AND contype = 'f' AND confrelid = 'public.card_heads'::regclass",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(card_head_fks, 0);
+
+	// Tenant FK to `tenants(name)` must exist.
+	let tenant_fks: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM pg_constraint \
+		 WHERE conrelid = 'public.card_judge_requests'::regclass \
+		 AND contype = 'f' AND confrelid = 'public.tenants'::regclass",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(tenant_fks, 1);
+
+	// Local no-receipt row with a deterministic non-empty logical ID succeeds.
+	let insert_sql = "INSERT INTO public.card_judge_requests (\
+		id, tenant, card_id, creator_run_id, queue_name, item_id, item_task_id, \
+		item_attempt_id, judge_generation, logical_judgment_id, is_paid, \
+		receipt_key, receipt_identity, snapshot_revision, snapshot_phase, \
+		candidate_snapshot, payload\
+		) VALUES ($1, 'acme', $2, $3, 'pages', 'p1', $4, 1, $5, $6, $7, $8, $9, 1, 'ready_to_judge', '{}'::jsonb, '{}'::jsonb)";
+	sqlx::query(insert_sql)
+		.bind(Uuid::new_v4())
+		.bind(Uuid::new_v4()) // unreferenced routing hint (no card_heads row)
+		.bind(run)
+		.bind(task)
+		.bind(0_i64)
+		.bind("wq-judge-local:1:a1:g0:r0:met")
+		.bind(false)
+		.bind(None::<&str>)
+		.bind(None::<&str>)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+
+	// Paid row succeeds with receipt fields, and duplicate (tenant, task, attempt, gen)
+	// fails with 23505 even when receipt_key differs.
+	sqlx::query(insert_sql)
+		.bind(Uuid::new_v4())
+		.bind(Uuid::new_v4())
+		.bind(run)
+		.bind(task)
+		.bind(1_i64)
+		.bind("wq-judge-paid:1:a1:g1")
+		.bind(true)
+		.bind(Some("rcpt-a"))
+		.bind(Some("ident-a"))
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query("SAVEPOINT dup_gen")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let dup = sqlx::query(insert_sql)
+		.bind(Uuid::new_v4())
+		.bind(Uuid::new_v4())
+		.bind(run)
+		.bind(task)
+		.bind(1_i64)
+		.bind("wq-judge-paid:1:a1:g1-other")
+		.bind(true)
+		.bind(Some("rcpt-b"))
+		.bind(Some("ident-b"))
+		.execute(&mut *tx)
+		.await
+		.unwrap_err();
+	assert_eq!(
+		dup.as_database_error().unwrap().code().as_deref(),
+		Some("23505")
+	);
+	sqlx::query("ROLLBACK TO SAVEPOINT dup_gen")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+
+	// Empty logical_judgment_id and paid row missing receipt_key both fail CHECK (23514).
+	for (sp, logical_id, is_paid, receipt_key, receipt_identity) in [
+		("bad_local", "   ", false, None, None),
+		("bad_paid", "wq-judge-paid:bad", true, None, None),
+	] {
+		sqlx::query(&format!("SAVEPOINT {sp}"))
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		let err = sqlx::query(insert_sql)
+			.bind(Uuid::new_v4())
+			.bind(Uuid::new_v4())
+			.bind(run)
+			.bind(task)
+			.bind(2_i64)
+			.bind(logical_id)
+			.bind(is_paid)
+			.bind(receipt_key)
+			.bind(receipt_identity)
+			.execute(&mut *tx)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			err.as_database_error().unwrap().code().as_deref(),
+			Some("23514")
+		);
+		sqlx::query(&format!("ROLLBACK TO SAVEPOINT {sp}"))
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(history.clone());
+	let target = [migration_in(
+		&history,
+		"execution",
+		"0318_card_judge_requests",
+	)];
+	executor.rollback_migrations(&target).await.unwrap();
+	assert!(
+		sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.card_judge_requests') IS NULL")
+			.fetch_one(&pool)
+			.await
+			.unwrap()
+	);
+	executor.apply_migrations(&target).await.unwrap();
+	assert!(
+		sqlx::query_scalar::<_, bool>(
+			"SELECT to_regclass('public.card_judge_requests') IS NOT NULL"
+		)
+		.fetch_one(&pool)
+		.await
+		.unwrap()
+	);
 }
