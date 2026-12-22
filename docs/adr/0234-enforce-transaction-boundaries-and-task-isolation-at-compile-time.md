@@ -144,6 +144,15 @@ Two companion protocols must land before sealing the database APIs.
   refresh outcome uncertain/reconciliation-required and reconcile or require
   explicit recovery rather than re-sending a rotating refresh token.
 
+A write to the Secret Store happens with no transaction open, so its owner's
+claim can expire before the call arrives. The Store itself therefore refuses a
+late call. A resource lives once: deleting it retires its name, and every later
+create or write of that name fails. A cleanup that destroys versions one by one
+deletes the resource only while it is empty, so it cannot remove what a newer
+owner of the same record wrote. PostgreSQL decides both under the resource's
+row lock. Secret Manager keeps an empty, expiring secret with the label
+`retired` under the name.
+
 The sole ADR 0224 exception is the Drive personal index (#1908). Keep the
 requester's policy lease for consent protection and mark exactly one send
 with a single-use exception token. It cannot create an `OutsideTx` or

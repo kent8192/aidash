@@ -578,19 +578,24 @@ impl Service {
 	}
 
 	async fn destroy(&self, outside: &mut OutsideTx, row: &OAuthClient) -> Result<()> {
-		let Some(resource) = &row.secret_resource else {
-			return Ok(());
+		let store = match &self.store {
+			Some(store) if store.supports_oauth_client_secrets() => store,
+			_ if row.secret_resource.is_none() => return Ok(()),
+			_ => return Err(Error::OAuthClientSecretsUnavailable),
 		};
-		let store = self
-			.store
-			.as_ref()
-			.ok_or(Error::OAuthClientSecretsUnavailable)?;
+		// The name is retired also when the row holds no secret: a change whose
+		// reservation lapsed may still be writing the first one, and no row
+		// would lead to it afterwards.
+		let resource = row
+			.secret_resource
+			.clone()
+			.unwrap_or_else(|| store.oauth_client_resource(row.id));
 		outside
 			.exclusive(async || {
-				for version in store.versions(&row.tenant, resource).await? {
+				for version in store.versions(&row.tenant, &resource).await? {
 					store.destroy(&row.tenant, &version).await?;
 				}
-				store.delete(&row.tenant, resource).await
+				store.delete(&row.tenant, &resource).await
 			})
 			.await
 	}

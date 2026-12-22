@@ -42,7 +42,23 @@ pub trait Store: Send + Sync {
 	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>>;
 	async fn disable(&self, tenant: &str, version: &str) -> Result<()>;
 	async fn destroy(&self, tenant: &str, version: &str) -> Result<()>;
+	/// Ends a resource for good, with every version it still holds. A resource
+	/// lives once: a later create or write of the same name is refused, so a
+	/// writer that lost its claim on the owning record cannot bring the secret
+	/// back. A record that starts a new life takes a new name.
 	async fn delete(&self, tenant: &str, resource: &str) -> Result<()>;
+	/// Ends a resource whose versions the caller has destroyed one by one. It
+	/// is refused with a conflict while the resource holds a version: a newer
+	/// owner of the same record wrote it, so the caller's claim has expired. A
+	/// Store inside the database decides this and deletes atomically. The
+	/// default checks first and suits a Store whose callers hold a lock over
+	/// the whole cleanup.
+	async fn delete_emptied(&self, tenant: &str, resource: &str) -> Result<()> {
+		if !self.versions(tenant, resource).await?.is_empty() {
+			return Err(not_empty());
+		}
+		self.delete(tenant, resource).await
+	}
 	/// Whether this Store implements OAuth Client secret storage.
 	fn supports_oauth_client_secrets(&self) -> bool {
 		false
@@ -185,6 +201,15 @@ pub trait Store: Send + Sync {
 	) -> Result<String> {
 		self.add_version(tenant, resource, value).await
 	}
+}
+/// A write named a resource that was deleted. The writer decided on it before
+/// the deletion; the record that owned the resource has ended or moved on.
+pub fn retired() -> Error {
+	Error::Conflict("the stored secret was deleted".into())
+}
+/// A cleanup found a version it did not destroy, which a newer owner wrote.
+pub fn not_empty() -> Error {
+	Error::Conflict("the stored secret was replaced while it was being deleted".into())
 }
 /// Every mutating scope serializes one Tenant, including quota and binding races.
 #[async_trait]

@@ -2237,14 +2237,15 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 	use aidash_server::apps::identity::models::secret_store::{Resource, Version};
 	use reinhardt::db::orm::Model;
 	let mut tx = f.database.begin_fixture().await;
-	assert!(
-		Resource::objects()
-			.all()
-			.all_with_executor(tx.as_mut())
-			.await
-			.unwrap()
-			.is_empty()
-	);
+	// Only the name of the deleted resource stays, so nothing can reuse it.
+	let resources = Resource::objects()
+		.all()
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap();
+	assert_eq!(resources.len(), 1);
+	assert_eq!(resources[0].resource, resource);
+	assert!(resources[0].retired_at.is_some());
 	assert!(
 		Version::objects()
 			.all()
@@ -2264,6 +2265,60 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 	] {
 		assert!(!persisted.contains(&value), "canary leaked");
 	}
+}
+
+/// A cleanup or a change that lost its claim reaches the Store after the next
+/// owner. It can neither delete what that owner wrote nor bring back a secret
+/// that owner deleted.
+#[rstest]
+#[tokio::test]
+async fn postgres_store_refuses_the_late_calls_of_an_expired_owner(
+	#[future] endpoint: EndpointFixture,
+) {
+	use aidash_application::Error;
+	use aidash_application::provider_access::KeyMaterialReader;
+	let f = endpoint.await;
+	let store = postgres_store(&f, &"33".repeat(32), vec![]).await;
+	let id = Uuid::now_v7();
+	let resource = store.plan_resource(id);
+	store.create_plan("alpha", id).await.unwrap();
+	let old = store
+		.add_version("alpha", &resource, &"first-owner-key".into())
+		.await
+		.unwrap();
+	// The expired owner destroyed what it had listed; then it was reconnected.
+	store.destroy("alpha", &old).await.unwrap();
+	let new = store
+		.add_version("alpha", &resource, &"second-owner-key".into())
+		.await
+		.unwrap();
+	let late = store.delete_emptied("alpha", &resource).await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+	let kept = store.read("alpha", &resource, &new).await.unwrap();
+	assert_eq!(kept.expose_secret(), "second-owner-key");
+
+	let id = Uuid::now_v7();
+	let client = store.oauth_client_resource(id);
+	store.create_oauth_client("alpha", id).await.unwrap();
+	// An interrupted write continues with the resource it created.
+	store.create_oauth_client("alpha", id).await.unwrap();
+	store.delete("alpha", &client).await.unwrap();
+	let late = store.create_oauth_client("alpha", id).await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+	let late = store
+		.add_version("alpha", &client, &"late-client-secret".into())
+		.await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+	assert!(store.versions("alpha", &client).await.unwrap().is_empty());
+
+	// A deletion that comes before the create it raced with also wins.
+	let id = Uuid::now_v7();
+	store
+		.delete("alpha", &store.oauth_client_resource(id))
+		.await
+		.unwrap();
+	let late = store.create_oauth_client("alpha", id).await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
 }
 
 #[rstest]

@@ -3031,7 +3031,11 @@ impl Service {
 			)?;
 			self.repository.extend_ending(owner, ending.claim).await?;
 		}
-		gone(self.store.delete(&row.tenant, &row.secret_resource).await)
+		gone(
+			self.store
+				.delete_emptied(&row.tenant, &row.secret_resource)
+				.await,
+		)
 	}
 
 	async fn destroy_quietly(&self, boundary: &mut TxBoundary<'_>, tenant: &str, version: &str) {

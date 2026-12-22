@@ -13,6 +13,9 @@ pub struct Resource {
 	pub next_version: i64,
 	#[field]
 	pub created_at: DateTime<Utc>,
+	/// Set once, when the resource is deleted. The row then only keeps the name.
+	#[field(null = true)]
+	pub retired_at: Option<DateTime<Utc>>,
 }
 #[model(app_label = "identity", table_name = "credential_store_versions")]
 #[derive(Serialize, Deserialize)]

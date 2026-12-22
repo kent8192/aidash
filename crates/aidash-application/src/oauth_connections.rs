@@ -1304,7 +1304,11 @@ impl Service {
 				}
 				gone(self.store.destroy(&row.tenant, &pin).await)?;
 			}
-			gone(self.store.delete(&row.tenant, &row.secret_resource).await)?;
+			gone(
+				self.store
+					.delete_emptied(&row.tenant, &row.secret_resource)
+					.await,
+			)?;
 			scope.delete(id).await?;
 			scope.commit().await?;
 			return Ok(Disconnection { revoked });
@@ -1338,7 +1342,11 @@ impl Service {
 			}
 			gone(self.store.destroy(&row.tenant, &pin).await)?;
 		}
-		gone(self.store.delete(&row.tenant, &row.secret_resource).await)?;
+		gone(
+			self.store
+				.delete_emptied(&row.tenant, &row.secret_resource)
+				.await,
+		)?;
 		scope.delete(id).await?;
 		scope.commit().await?;
 		Ok(Disconnection { revoked })

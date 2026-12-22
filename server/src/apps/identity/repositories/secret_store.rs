@@ -7,7 +7,9 @@ use super::super::models::secret_store::{RegisteredKey, Resource, Version};
 use crate::database::native::Transaction;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
-	Error, OutsideTx, Result, provider_access::KeyMaterialReader, provider_credentials::Store,
+	Error, OutsideTx, Result,
+	provider_access::KeyMaterialReader,
+	provider_credentials::{Store, not_empty, retired},
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -264,6 +266,7 @@ impl PostgresStore {
 			.tenant(tenant.to_owned())
 			.next_version(1)
 			.created_at(Utc::now())
+			.retired_at(None)
 			.finish();
 		Resource::objects()
 			.insert_with_executor(tx, &row)
@@ -271,6 +274,91 @@ impl PostgresStore {
 			.map_err(db_error)?;
 		Ok(())
 	}
+	/// Registers `resource` unless its name is already taken, then locks the
+	/// row. A name of another Tenant is refused.
+	async fn ensure_resource(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Resource> {
+		let (sql, values) = Query::insert()
+			.into_table(Alias::new("credential_store_resources"))
+			.columns(["resource", "tenant", "next_version", "created_at"])
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(resource))
+					.expr(Expr::value(tenant))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value(Utc::now()))
+					.to_owned(),
+			)
+			.on_conflict(
+				OnConflict::column(Alias::new("resource"))
+					.do_nothing()
+					.to_owned(),
+			)
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values))
+			.await
+			.map_err(db_error)?;
+		Self::locked_resource(tx, tenant, resource)
+			.await?
+			.ok_or_else(|| invalid("Secret Store Tenant mismatch"))
+	}
+
+	/// Locks the resource's row. The row orders every write and deletion of
+	/// the resource, so a check made here holds until the transaction ends.
+	async fn locked_resource(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Option<Resource>> {
+		let row = Resource::objects()
+			.filter(Resource::field_resource().eq(resource))
+			.select_for_update()
+			.all_with_executor(tx)
+			.await
+			.map_err(db_error)?
+			.into_iter()
+			.next();
+		if row.as_ref().is_some_and(|row| row.tenant != tenant) {
+			return Err(invalid("Secret Store Tenant mismatch"));
+		}
+		Ok(row)
+	}
+
+	/// Ends the resource for good. The name stays behind, also when nothing
+	/// was ever stored under it: a create or a write that was decided before
+	/// this deletion and arrives after it must be refused.
+	async fn retire_resource(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		resource: &str,
+		only_empty: bool,
+	) -> Result<()> {
+		let mut row = Self::ensure_resource(&mut *tx, tenant, resource).await?;
+		if row.retired_at.is_some() {
+			return Ok(());
+		}
+		let versions = Version::objects()
+			.filter(Version::field_resource().eq(resource))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(db_error)?;
+		if only_empty && !versions.is_empty() {
+			return Err(not_empty());
+		}
+		for version in versions {
+			delete_version(&mut *tx, resource, version.version).await?;
+		}
+		row.retired_at = Some(Utc::now());
+		Resource::objects()
+			.save_with_executor(tx, &row)
+			.await
+			.map_err(db_error)?;
+		Ok(())
+	}
+
 	async fn add_version_in(
 		&self,
 		tx: &mut dyn TransactionExecutor,
@@ -278,18 +366,11 @@ impl PostgresStore {
 		resource: &str,
 		key_material: &SecretString,
 	) -> Result<String> {
-		let rows = Resource::objects()
-			.filter(Resource::field_resource().eq(resource))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(db_error)?;
-		let mut row = rows
-			.into_iter()
-			.next()
+		let mut row = Self::locked_resource(&mut *tx, tenant, resource)
+			.await?
 			.ok_or_else(|| invalid("Secret Store resource is missing"))?;
-		if row.tenant != tenant {
-			return Err(invalid("Secret Store Tenant mismatch"));
+		if row.retired_at.is_some() {
+			return Err(retired());
 		}
 		let n = row.next_version;
 		row.next_version = n
@@ -661,15 +742,12 @@ impl PostgresStore {
 		outside: Option<&mut OutsideTx>,
 		tenant: &str,
 		resource: &str,
+		only_empty: bool,
 	) -> Result<()> {
 		resource_id(resource)?;
 		let scope = TenancyScope::tenant(tenant)?;
 		run_scoped(&self.pool, outside, &scope, native_db_error, async |tx| {
-			Resource::objects()
-				.delete_with_executor(tx.as_mut(), resource.to_owned())
-				.await
-				.map_err(db_error)?;
-			Ok(())
+			Self::retire_resource(tx.as_mut(), tenant, resource, only_empty).await
 		})
 		.await
 	}
@@ -756,26 +834,10 @@ impl Store for PostgresStore {
 		let resource = self.oauth_client_resource(id);
 		resource_id(&resource)?;
 		self.scoped(&TenancyScope::tenant(tenant)?, async |tx| {
-			let (sql, values) = Query::insert()
-				.into_table(Alias::new("credential_store_resources"))
-				.columns(["resource", "tenant", "next_version", "created_at"])
-				.from_subquery(
-					Query::select()
-						.expr(Expr::value(resource))
-						.expr(Expr::value(tenant))
-						.expr(Expr::value(1_i64))
-						.expr(Expr::value(Utc::now()))
-						.to_owned(),
-				)
-				.on_conflict(
-					OnConflict::column(Alias::new("resource"))
-						.do_nothing()
-						.to_owned(),
-				)
-				.build(PostgresQueryBuilder);
-			tx.execute(&sql, convert_values(values))
-				.await
-				.map_err(db_error)?;
+			let row = Self::ensure_resource(tx.as_mut(), tenant, &resource).await?;
+			if row.retired_at.is_some() {
+				return Err(retired());
+			}
 			Ok(())
 		})
 		.await
@@ -854,7 +916,7 @@ impl Store for PostgresStore {
 		self.destroy_scoped(Some(outside), tenant, version).await
 	}
 	async fn delete(&self, tenant: &str, resource: &str) -> Result<()> {
-		self.delete_scoped(None, tenant, resource).await
+		self.delete_scoped(None, tenant, resource, false).await
 	}
 	async fn delete_with(
 		&self,
@@ -862,7 +924,11 @@ impl Store for PostgresStore {
 		tenant: &str,
 		resource: &str,
 	) -> Result<()> {
-		self.delete_scoped(Some(outside), tenant, resource).await
+		self.delete_scoped(Some(outside), tenant, resource, false)
+			.await
+	}
+	async fn delete_emptied(&self, tenant: &str, resource: &str) -> Result<()> {
+		self.delete_scoped(None, tenant, resource, true).await
 	}
 }
 

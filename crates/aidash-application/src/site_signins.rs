@@ -150,7 +150,9 @@ impl Service {
 		{
 			self.store.destroy(&row.tenant, &version).await?;
 		}
-		self.store.delete(&row.tenant, &row.secret_resource).await
+		self.store
+			.delete_emptied(&row.tenant, &row.secret_resource)
+			.await
 	}
 	/// The stored slice of one site. A value that cannot be read or parsed is
 	/// treated as absent: a load then signs the person in to fewer sites, and

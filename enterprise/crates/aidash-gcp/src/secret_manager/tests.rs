@@ -599,3 +599,65 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 		Err(Error::Unavailable(_))
 	));
 }
+
+/// A change whose claim expired may still run after the client was deleted and
+/// cleaned up. It must not bring the secret back under the same name.
+#[tokio::test]
+async fn a_deleted_secret_keeps_its_name_from_a_late_writer() {
+	use axum::{
+		Json, Router,
+		body::Bytes,
+		http::{Method, StatusCode, Uri},
+	};
+	use std::collections::BTreeMap;
+	use std::sync::{Arc, Mutex};
+	let secrets = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
+	let held = secrets.clone();
+	let app = Router::new().fallback(move |method: Method, uri: Uri, body: Bytes| {
+		let held = held.clone();
+		async move {
+			let answer = |status: StatusCode, value: Value| {
+				(status, [("Metadata-Flavor", "Google")], Json(value))
+			};
+			if uri.path() == "/token" {
+				let token = json!({"access_token":"metadata","expires_in":3600});
+				return answer(StatusCode::OK, token);
+			}
+			let mut held = held.lock().unwrap();
+			if let Some(name) = uri.query().and_then(|q| q.strip_prefix("secretId=")) {
+				if held.contains_key(name) {
+					return answer(StatusCode::CONFLICT, json!({}));
+				}
+				held.insert(name.into(), serde_json::from_slice(&body).unwrap());
+				return answer(StatusCode::OK, json!({}));
+			}
+			let name = uri.path().rsplit('/').next().unwrap().to_owned();
+			match (method, held.get(&name).cloned()) {
+				(Method::GET, Some(secret)) => answer(StatusCode::OK, secret),
+				(Method::DELETE, Some(_)) => {
+					held.remove(&name);
+					answer(StatusCode::OK, json!({}))
+				}
+				_ => answer(StatusCode::NOT_FOUND, json!({})),
+			}
+		}
+	});
+	let (url, _server) = serve(app).await;
+	let mut store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
+	store.api = format!("{url}/v1");
+	store.metadata = format!("{url}/token");
+	let id = Uuid::now_v7();
+	let resource = store.oauth_client_resource(id);
+	store.create_oauth_client("alpha", id).await.unwrap();
+	// An interrupted write continues with the secret it created.
+	store.create_oauth_client("alpha", id).await.unwrap();
+	store.delete("alpha", &resource).await.unwrap();
+	let late = store.create_oauth_client("alpha", id).await;
+	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+	// A repeated deletion keeps the marker, which Secret Manager expires itself.
+	store.delete("alpha", &resource).await.unwrap();
+	let secrets = secrets.lock().unwrap();
+	let marker = &secrets[resource.rsplit('/').next().unwrap()];
+	assert_eq!(marker["labels"][RETIRED], "true");
+	assert_eq!(marker["ttl"], RETIRED_TTL);
+}
