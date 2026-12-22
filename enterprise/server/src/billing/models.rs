@@ -30,6 +30,20 @@ pub struct BillingAccount {
 	pub label: String,
 	#[field]
 	pub created_at: DateTime<Utc>,
+	/// The Tier that a change in flight asked the processor for. Until the
+	/// change ends, the smaller of its limits and the current Tier's apply.
+	#[field(field_type = "text", null = true)]
+	pub pending_tier: Option<String>,
+	/// Which request asked for `pending_tier`; only it may end the change.
+	#[field(null = true)]
+	pub pending_change: Option<Uuid>,
+	/// When a change whose outcome never became known stops narrowing the limits.
+	#[field(null = true)]
+	pub pending_until: Option<DateTime<Utc>>,
+	/// Counts what changed the account's limits, so that a decision made from
+	/// an earlier read of the Subscription can tell that it is out of date.
+	#[field(default = 0)]
+	pub limits_revision: i64,
 }
 
 /// The Subscription of a Billing Account as Aidash last learned it. Admission

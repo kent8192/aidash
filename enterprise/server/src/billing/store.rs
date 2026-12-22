@@ -134,6 +134,15 @@ pub async fn record_subscription(
 		)
 		.to_owned();
 	pool.atomic(&TenancyScope::NoTenant, async |tx| {
+		// An attachment decided from the replaced Subscription must notice.
+		execute(
+			tx,
+			Query::update()
+				.table(Alias::new(BillingAccount::table_name()))
+				.value_expr(Alias::new("limits_revision"), next_revision())
+				.and_where(Expr::col("id").eq(Expr::value(account))),
+		)
+		.await?;
 		execute(tx, &statement).await?;
 		Ok(())
 	})
@@ -148,6 +157,10 @@ pub async fn create_account(pool: &Pool, owner: Uuid, label: &str) -> Result<Bil
 		.owner_identity(owner)
 		.label(label)
 		.created_at(Utc::now())
+		.pending_tier(None)
+		.pending_change(None)
+		.pending_until(None)
+		.limits_revision(0)
 		.finish();
 	let statement = Query::insert()
 		.into_table(Alias::new(BillingAccount::table_name()))
@@ -173,9 +186,76 @@ pub struct AccountRow {
 	pub owner_identity: Uuid,
 	pub label: String,
 	pub created_at: DateTime<Utc>,
+	pub limits_revision: i64,
+	pending_tier: Option<String>,
+	pending_until: Option<DateTime<Utc>>,
 }
 
-const ACCOUNT_COLUMNS: [&str; 4] = ["id", "owner_identity", "label", "created_at"];
+impl AccountRow {
+	/// The Tier that a change still in flight at `now` asked for.
+	pub fn pending_tier(&self, now: DateTime<Utc>) -> Option<&str> {
+		self.pending_until
+			.filter(|until| *until > now)
+			.and(self.pending_tier.as_deref())
+	}
+}
+
+const ACCOUNT_COLUMNS: [&str; 7] = [
+	"id",
+	"owner_identity",
+	"label",
+	"created_at",
+	"limits_revision",
+	"pending_tier",
+	"pending_until",
+];
+
+fn next_revision() -> SimpleExpr {
+	Expr::cust("limits_revision + 1").into()
+}
+
+/// Records that `change` asks the processor for `tier`. The caller holds the
+/// account and the capacity lock of every Tenant it covers, so each later
+/// decision about capacity sees the pending Tier.
+pub async fn begin_tier_change(
+	tx: &mut dyn TransactionExecutor,
+	account: Uuid,
+	tier: &str,
+	change: Uuid,
+	until: DateTime<Utc>,
+) -> Result<()> {
+	execute(
+		tx,
+		Query::update()
+			.table(Alias::new(BillingAccount::table_name()))
+			.value(Alias::new("pending_tier"), tier.to_owned())
+			.value(Alias::new("pending_change"), change)
+			.value(Alias::new("pending_until"), until)
+			.value_expr(Alias::new("limits_revision"), next_revision())
+			.and_where(Expr::col("id").eq(Expr::value(account))),
+	)
+	.await
+}
+
+/// Ends `change` if it is still the account's change in flight.
+pub async fn end_tier_change(
+	tx: &mut dyn TransactionExecutor,
+	account: Uuid,
+	change: Uuid,
+) -> Result<()> {
+	execute(
+		tx,
+		Query::update()
+			.table(Alias::new(BillingAccount::table_name()))
+			.value(Alias::new("pending_tier"), None::<String>)
+			.value(Alias::new("pending_change"), None::<Uuid>)
+			.value(Alias::new("pending_until"), None::<DateTime<Utc>>)
+			.value_expr(Alias::new("limits_revision"), next_revision())
+			.and_where(Expr::col("id").eq(Expr::value(account)))
+			.and_where(Expr::col("pending_change").eq(Expr::value(change))),
+	)
+	.await
+}
 
 pub async fn accounts_of(pool: &Pool, owner: Uuid) -> Result<Vec<AccountRow>> {
 	let query = select(BillingAccount::table_name(), &ACCOUNT_COLUMNS)
@@ -489,6 +569,8 @@ pub struct TenantFacts {
 	pub personal: bool,
 	pub creator: Option<Uuid>,
 	pub account: Option<Uuid>,
+	/// The Tier that a change of the account's Subscription in flight asked for.
+	pub pending_tier: Option<String>,
 	/// The External Identity of each enabled Mapping.
 	pub mappings: Vec<Uuid>,
 }
@@ -513,11 +595,24 @@ pub async fn tenant_facts(pool: &Pool, tenant: &str) -> Result<Option<TenantFact
 	)
 	.and_where(Expr::col("name").eq(Expr::value(tenant)))
 	.to_owned();
-	let (root, account) = pool
+	let (root, account, pending_tier) = pool
 		.atomic(&TenancyScope::NoTenant, async |tx| {
 			let root = fetch::<RootRow>(tx, &root).await?.into_iter().next();
 			let account = attached_account(tx, tenant).await?;
-			Ok((root, account))
+			let pending_tier = match account {
+				Some(account) => {
+					let query = select(BillingAccount::table_name(), &ACCOUNT_COLUMNS)
+						.and_where(Expr::col("id").eq(Expr::value(account)))
+						.to_owned();
+					let now = database_now(tx).await?;
+					fetch::<AccountRow>(tx, &query)
+						.await?
+						.first()
+						.and_then(|row| row.pending_tier(now).map(ToOwned::to_owned))
+				}
+				None => None,
+			};
+			Ok((root, account, pending_tier))
 		})
 		.await?;
 	let Some(root) = root else {
@@ -541,6 +636,7 @@ pub async fn tenant_facts(pool: &Pool, tenant: &str) -> Result<Option<TenantFact
 			.then_some(root.created_by_identity)
 			.flatten(),
 		account,
+		pending_tier,
 		mappings: mappings.into_iter().map(|row| row.identity_id).collect(),
 	}))
 }

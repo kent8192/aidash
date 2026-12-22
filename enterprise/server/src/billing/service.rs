@@ -10,7 +10,7 @@ use super::payments::PaymentState;
 use super::rules;
 use super::settings::{Settings, Tier};
 use super::store::{self, UsageRow};
-use aidash_application::tenancy::TenancyScope;
+use aidash_application::{OutsideTx, tenancy::TenancyScope};
 use aidash_server::database::{dispatch_provider, native::Pool, run_owner};
 use aidash_server::{Error, Result};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -22,6 +22,21 @@ use uuid::Uuid;
 const CONSENT_DAYS: i64 = 7;
 const MAX_USAGE_DAYS: i64 = 366;
 const LABEL_MAX: usize = 64;
+
+/// How long the payment processor may take to answer a Tier change.
+const TIER_CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a Tier change whose outcome is unknown keeps narrowing the limits.
+/// Longer than `TIER_CALL_LIMIT`, so a change still being made never lapses.
+const TIER_CHANGE_PENDING_SECONDS: i64 = 300;
+
+/// Why the processor's Tier did not become the account's.
+enum TierChangeFailure {
+	/// Nothing changed at the processor.
+	Settled(Error),
+	/// The processor may have made the change.
+	UnknownOutcome(Error),
+}
+use TierChangeFailure::{Settled, UnknownOutcome};
 
 pub struct Billing {
 	pub pool: Pool,
@@ -156,51 +171,107 @@ impl Billing {
 	/// Moves the account's Subscription to `tier`, which the account's Tenants
 	/// must fit: the Tenant limit and the Node limit both count.
 	///
-	/// Uses Read → Call → Write so neither `NodeCount::nodes` nor
-	/// `PaymentState` runs while a database transaction is open (ADR 0234).
+	/// No transaction stays open while the processor works (ADR 0234), so the
+	/// change is recorded first. From then on Node creation, restoring a Node and
+	/// attaching a Tenant keep to the smaller of both Tiers' limits, and the
+	/// counts read afterwards cannot grow past `tier`.
 	pub async fn change_tier(&self, owner: Uuid, account: Uuid, tier: &str) -> Result<()> {
 		let target: &Tier = self
 			.settings
 			.paid(tier)
 			.ok_or_else(|| Error::Invalid("unknown Tier".into()))?;
+		let change = Uuid::new_v4();
 		run_owner(aidash_server::database::run_root(async |outside| {
-			// Phase 1 (Read): verify ownership and snapshot covered Tenants.
-			let mut tenants = self
+			let tenants = self
 				.pool
-				.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
-					let row = store::lock_account(&mut **tx, account)
+				.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+					let row = store::lock_account(tx, account)
 						.await?
 						.ok_or_else(|| Error::NotFound("billing account".into()))?;
 					if row.owner_identity != owner {
 						return Err(Error::NotFound("billing account".into()));
 					}
-					store::covered_tenants(&mut **tx, account).await
+					let mut tenants = store::covered_tenants(tx, account).await?;
+					tenants.sort();
+					for tenant in &tenants {
+						aidash_server::authorization::services::nodes::lock_capacity(tx, tenant)
+							.await?;
+					}
+					let now = store::database_now(tx).await?;
+					if row.pending_tier(now).is_some() {
+						return Err(Error::Conflict("tier_change_in_progress".into()));
+					}
+					let until = now + Duration::seconds(TIER_CHANGE_PENDING_SECONDS);
+					store::begin_tier_change(tx, account, tier, change, until).await?;
+					Ok(tenants)
 				})
 				.await?;
-			tenants.sort();
-			// Phase 2 (Call): check subscription and live Node counts outside any transaction.
-			let subscription =
-				dispatch_provider(outside, async || self.payments.subscription(account).await)
-					.await?;
-			if subscription.is_none() {
-				return Err(refused(rules::LimitRefusal::NoActiveSubscription));
-			}
-			let mut most_nodes = 0;
-			for tenant in &tenants {
-				most_nodes = most_nodes.max(self.nodes.nodes(tenant).await?);
-			}
-			if let Some(refusal) =
-				rules::tier_change_refusal(target, count(tenants.len()), most_nodes)
+			let outcome = match self
+				.tier_change_fits(outside, account, target, &tenants)
+				.await
 			{
-				return Err(refused(refusal));
+				Ok(()) => outside
+					.deadline(TIER_CALL_LIMIT)
+					.run(dispatch_provider(outside, async || {
+						self.payments.change_tier(account, tier).await
+					}))
+					.await
+					.map_err(|_| {
+						// The processor may still have changed the Subscription.
+						UnknownOutcome(Error::Unavailable(
+							"the payment processor did not answer in time".into(),
+						))
+					})
+					.and_then(|sent| {
+						sent.map_err(|error| match error {
+							Error::Conflict(_) | Error::Invalid(_) => Settled(error),
+							error => UnknownOutcome(error),
+						})
+					}),
+				Err(refused) => Err(Settled(refused)),
+			};
+			let error = match outcome {
+				Ok(()) => None,
+				Err(Settled(error)) => Some(error),
+				// The smaller limits stay until the pending change lapses.
+				Err(UnknownOutcome(error)) => return Err(error),
+			};
+			let ended = self
+				.pool
+				.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+					store::end_tier_change(tx, account, change).await
+				})
+				.await;
+			if let Err(error) = ended {
+				// It lapses on its own; the outcome of the change stands.
+				tracing::warn!(%account, %error, "a settled Tier change stayed pending");
 			}
-			// Phase 3 (Call): publish Tier change outside any database transaction.
-			dispatch_provider(outside, async || {
-				self.payments.change_tier(account, tier).await
-			})
-			.await
+			error.map_or(Ok(()), Err)
 		}))
 		.await
+	}
+
+	/// Checks a recorded Tier change against what the account covers now.
+	async fn tier_change_fits(
+		&self,
+		outside: &mut OutsideTx,
+		account: Uuid,
+		target: &Tier,
+		tenants: &[String],
+	) -> Result<()> {
+		let subscription =
+			dispatch_provider(outside, async || self.payments.subscription(account).await).await?;
+		if subscription.is_none() {
+			return Err(refused(rules::LimitRefusal::NoActiveSubscription));
+		}
+		let mut most_nodes = 0;
+		for tenant in tenants {
+			most_nodes = most_nodes.max(self.nodes.nodes(tenant).await?);
+		}
+		match rules::tier_change_refusal(target, count(tenants.len()), most_nodes) {
+			Some(refusal) => Err(refused(refusal)),
+			None => Ok(()),
+		}
 	}
 
 	/// Records `party`'s consent, by `identity`, to attaching `tenant` to
@@ -208,8 +279,10 @@ impl Billing {
 	/// The caller has authenticated `identity` as `party`; for the account's
 	/// owner this checks that it owns the account.
 	///
-	/// Uses Read → Call → Write so neither `PaymentState::subscription` nor
-	/// `NodeCount::nodes` runs while a database transaction is open (ADR 0234).
+	/// Uses Read → Call → Write so that `PaymentState::subscription` does not run
+	/// while a database transaction is open (ADR 0234). The account's revision
+	/// tells whether that answer still holds; the Nodes are counted under the
+	/// Tenant's capacity lock.
 	pub async fn consent(
 		&self,
 		party: Party,
@@ -219,15 +292,15 @@ impl Billing {
 	) -> Result<Consented> {
 		enum Preflight {
 			Attached,
-			ReadyToAttach,
+			ReadyToAttach { revision: i64 },
 			Waiting,
 		}
 		enum Attempt {
 			Done(Consented),
-			NeedPrefetch,
+			NeedPrefetch { revision: i64 },
 		}
 		run_owner(aidash_server::database::run_root(async |outside| {
-			let mut prefetched: Option<(Option<super::payments::Subscription>, u32)> = None;
+			let mut prefetched: Option<(Option<super::payments::Subscription>, i64)> = None;
 			loop {
 				if prefetched.is_none() {
 					let preflight = self
@@ -248,7 +321,9 @@ impl Billing {
 							let now = store::database_now(&mut **tx).await?;
 							let consents = store::consents(&mut **tx, tenant, account, now).await?;
 							if consents.iter().any(|c| c.party == party.other()) {
-								Ok(Preflight::ReadyToAttach)
+								Ok(Preflight::ReadyToAttach {
+									revision: row.limits_revision,
+								})
 							} else {
 								Ok(Preflight::Waiting)
 							}
@@ -256,21 +331,22 @@ impl Billing {
 						.await?;
 					match preflight {
 						Preflight::Attached => return Ok(Consented::Attached),
-						Preflight::ReadyToAttach => {
+						Preflight::ReadyToAttach { revision } => {
 							let subscription = dispatch_provider(outside, async || {
 								self.payments.subscription(account).await
 							})
 							.await?;
-							let nodes = self.nodes.nodes(tenant).await?;
-							prefetched = Some((subscription, nodes));
+							prefetched = Some((subscription, revision));
 						}
 						Preflight::Waiting => {}
 					}
 				}
+				// The Tenant's own scope, in which its Nodes can be counted.
+				let scope = TenancyScope::tenant(tenant)?;
 				let snapshot = prefetched.as_ref();
 				let attempt = self
 					.pool
-					.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+					.atomic_with(outside, &scope, async |tx| {
 						let row = store::lock_account(tx, account)
 							.await?
 							.ok_or_else(|| Error::NotFound("billing account".into()))?;
@@ -293,11 +369,13 @@ impl Billing {
 						let now = store::database_now(tx).await?;
 						let current_consents = store::consents(tx, tenant, account, now).await?;
 						if current_consents.iter().any(|c| c.party == party.other())
-							&& snapshot.is_none()
+							&& snapshot.is_none_or(|(_, revision)| *revision != row.limits_revision)
 						{
-							// The other party consented between preflight and locking; fetch
-							// subscription and live Node count outside the transaction first.
-							return Ok(Attempt::NeedPrefetch);
+							// The other party consented, or the account's limits changed,
+							// since they were read: ask again outside the transaction.
+							return Ok(Attempt::NeedPrefetch {
+								revision: row.limits_revision,
+							});
 						}
 						store::consent(
 							tx,
@@ -313,22 +391,30 @@ impl Billing {
 						let Some(other) = consents.iter().find(|c| c.party == party.other()) else {
 							return Ok(Attempt::Done(Consented::AwaitingOtherParty));
 						};
-						let Some((subscription, nodes)) = snapshot else {
-							return Ok(Attempt::NeedPrefetch);
+						let Some((subscription, _)) = snapshot else {
+							return Ok(Attempt::NeedPrefetch {
+								revision: row.limits_revision,
+							});
 						};
+						let nodes = self.nodes.nodes_in(tx, tenant).await?;
 						let (administrator, owner) = match party {
 							Party::TenantAdministrator => (identity, other.identity_id),
 							Party::AccountOwner => (other.identity_id, identity),
 						};
 						let covered = store::covered_tenants(tx, account).await?;
 						let others = covered.iter().filter(|covered| *covered != tenant).count();
-						if let Some(refusal) = rules::attach_refusal(
+						let pending = row
+							.pending_tier(now)
+							.and_then(|pending| self.settings.paid(pending));
+						let refusal = rules::attach_refusal(
 							&self.settings,
 							subscription.as_ref(),
 							count(others),
-							*nodes,
+							nodes,
 							now,
-						) {
+						)
+						.or_else(|| rules::tier_change_refusal(pending?, count(others + 1), nodes));
+						if let Some(refusal) = refusal {
 							return Err(refused(refusal));
 						}
 						store::attach(tx, tenant, account, administrator, owner, now).await?;
@@ -337,13 +423,12 @@ impl Billing {
 					.await?;
 				match attempt {
 					Attempt::Done(outcome) => return Ok(outcome),
-					Attempt::NeedPrefetch => {
+					Attempt::NeedPrefetch { revision } => {
 						let subscription = dispatch_provider(outside, async || {
 							self.payments.subscription(account).await
 						})
 						.await?;
-						let nodes = self.nodes.nodes(tenant).await?;
-						prefetched = Some((subscription, nodes));
+						prefetched = Some((subscription, revision));
 					}
 				}
 			}

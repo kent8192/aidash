@@ -74,10 +74,12 @@ pub trait PaymentState: Send + Sync {
 	/// The Subscription of `account`, from state Aidash already holds.
 	async fn subscription(&self, account: Uuid) -> Result<Option<Subscription>>;
 
-	/// Moves the Subscription to `tier`. The caller has already checked the
-	/// limits while holding the covered Tenants' capacity locks. Success must
-	/// publish the new locally readable Subscription before returning, so a
-	/// waiting Node creation observes its new limit.
+	/// Moves the Subscription to `tier`. The caller has recorded the change as
+	/// pending under the covered Tenants' capacity locks and checked the limits
+	/// after that; it holds no transaction. Success must publish the new locally
+	/// readable Subscription before returning, because the caller then ends the
+	/// pending change. A `Conflict` or `Invalid` error says that the processor
+	/// refused and nothing changed; any other error leaves the outcome unknown.
 	async fn change_tier(&self, account: Uuid, tier: &str) -> Result<()>;
 }
 

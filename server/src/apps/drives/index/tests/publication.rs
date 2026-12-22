@@ -1,6 +1,14 @@
 //! Isolation, recovery and visibility at the public cache boundary.
 use super::*;
 
+/// Publishes on a task root of its own, as the indexing sweep does.
+async fn publish_now(store: &Store, request: &Pending, claim: &staging::Claim) -> Result<()> {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| publish(store, outside, request, claim).await,
+	))
+	.await
+}
+
 #[test]
 fn pinned_input_foreign_key_matches_the_staging_columns() {
 	use crate::apps::drives::models::DriveIndexInput;
@@ -108,7 +116,7 @@ async fn copies_share_passages_but_unsupported_files_do_not_inherit_text(
 		.await;
 	let plan = f.claim(&later).await;
 	assert!(plan.missing.is_empty());
-	publish(&f.store, &later, &plan.claim).await.unwrap();
+	publish_now(&f.store, &later, &plan.claim).await.unwrap();
 	assert_eq!(f.hits("alice").await.len(), 3);
 	assert_eq!(log.lock().unwrap().len(), 1);
 }
@@ -424,12 +432,16 @@ async fn replacement_owner_fences_previous_dispatch_and_adopts_sealed_files_with
 	drop(prepared);
 	assert_eq!(log.lock().unwrap().len(), 2);
 	assert!(f.records("drive_passages").await.is_empty());
-	assert!(publish(&f.store, &request, &first.claim).await.is_err());
+	assert!(publish_now(&f.store, &request, &first.claim).await.is_err());
 	assert_eq!(f.request(request.version).await.state, "pending");
 	expire(&f, &second.claim).await;
 	let third = f.claim(&request).await;
 	assert!(third.missing.is_empty());
-	assert!(publish(&f.store, &request, &second.claim).await.is_err());
+	assert!(
+		publish_now(&f.store, &request, &second.claim)
+			.await
+			.is_err()
+	);
 	assert!(f.hits("alice").await.is_empty());
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| run_plan(&f.store, outside, TENANT, work, &embedding, third).await,
@@ -614,7 +626,7 @@ async fn publication_revalidates_the_requester_and_search_checks_current_private
 	.replace(TENANT, 1, serde_json::from_value(rules).unwrap(), "fixture")
 	.await
 	.unwrap();
-	publish(&f.store, &request, &plan.claim).await.unwrap();
+	publish_now(&f.store, &request, &plan.claim).await.unwrap();
 	assert_eq!(f.request(request.version).await.state, "access_lost");
 	assert_eq!(f.request(previous.version).await.state, "ready");
 	assert_eq!(f.records("drive_passages").await.len(), 1);
@@ -674,7 +686,7 @@ async fn new_model_invalidates_the_personal_owner_even_before_the_first_send(
 		.await
 		.is_err()
 	);
-	publish(&f.store, &request, &first.claim).await.unwrap();
+	publish_now(&f.store, &request, &first.claim).await.unwrap();
 	assert!(f.records("embedding_attempts").await.is_empty());
 	assert_eq!(f.request(request.version).await.state, "pending");
 	tick(&f.store).await.unwrap();

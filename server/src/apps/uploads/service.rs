@@ -672,7 +672,12 @@ async fn assemble_once(
 		}
 	})
 	.await?;
-	hold.committed();
+	// Only a commit that consumed the reservation ends it. An upload that was
+	// locked or expired publishes nothing, so its reservation, which holds the
+	// Tenant's assembly turn, is released as the hold drops.
+	if matches!(step, Step::Verified(_) | Step::DigestMismatch) {
+		hold.committed();
+	}
 	tracing::debug!(
 		%id, ?copy, ?transport, publication = ?publication.elapsed(),
 		row_held = ?locked.elapsed(), "upload assembly committed"

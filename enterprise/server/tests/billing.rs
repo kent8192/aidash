@@ -1514,7 +1514,7 @@ impl PaymentState for DelayedTier {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_tier_downgrade_and_node_creation_share_the_capacity_lock(
+async fn a_pending_tier_downgrade_already_limits_node_creation(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
 	let mut d = Cloud::new(runtime).await;
@@ -1554,39 +1554,33 @@ async fn a_tier_downgrade_and_node_creation_share_the_capacity_lock(
 			_ = payments.entered.notified() => {},
 			result = &mut change => panic!("processor did not wait: {result:?}"),
 		}
-		let path = format!("/api/tenants/{tenant}/nodes");
-		let create = d.call(
-			&alice,
-			"POST",
-			&path,
-			Some(&context),
-			json!({"label":"Concurrent"}),
-		);
-		tokio::pin!(create);
-		// The request must reach the database capacity lock, rather than being
-		// allowed to commit under the old paid Tier while the processor waits.
-		let blocked = async {
-			loop {
-				let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory' AND query LIKE '%pg_advisory_xact_lock%'")
-					.fetch_one(d.federation.store.pool.fixture_driver()).await.unwrap();
-				if waiting > 0 {
-					break;
-				}
-				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-			}
-		};
-		let attempted = tokio::select! {
-			result = &mut create => Some(result),
-			result = tokio::time::timeout(std::time::Duration::from_secs(5), blocked) => { result.expect("Node creation must wait at the capacity lock"); None },
-		};
-		payments.release.notify_one();
-		change.await.unwrap();
-		let (status, body) = match attempted {
-			Some(result) => result,
-			None => create.await,
-		};
+		// The smaller Tier already counts, and nobody waits for the processor.
+		let (status, body) = d
+			.call(
+				&alice,
+				"POST",
+				&format!("/api/tenants/{tenant}/nodes"),
+				Some(&context),
+				json!({"label":"Concurrent"}),
+			)
+			.await;
 		assert_eq!(status, 403, "creation must see the downgraded Tier: {body}");
 		assert_eq!(body["error"], "node_limit_reached");
+		let (status, body) = d
+			.call(
+				&alice,
+				"POST",
+				&format!("/api/billing/accounts/{account}/tier"),
+				None,
+				json!({"tier":"team"}),
+			)
+			.await;
+		assert_eq!(
+			(status, &body["error"]),
+			(409, &json!("tier_change_in_progress"))
+		);
+		payments.release.notify_one();
+		change.await.unwrap();
 		assert_eq!(
 			store::subscription(d.control(), account)
 				.await
@@ -1597,6 +1591,121 @@ async fn a_tier_downgrade_and_node_creation_share_the_capacity_lock(
 		);
 	}
 
+	d.finish().await;
+}
+
+/// Pauses while the Subscription is read, so a test can act before the reader
+/// uses the answer. Its processor never says what became of a Tier change.
+struct DelayedRead {
+	pool: aidash_server::database::native::Pool,
+	entered: tokio::sync::Notify,
+	release: tokio::sync::Notify,
+}
+#[async_trait::async_trait]
+impl PaymentState for DelayedRead {
+	async fn subscription(&self, account: Uuid) -> aidash_server::Result<Option<Subscription>> {
+		let subscription = store::subscription(&self.pool, account).await;
+		self.entered.notify_one();
+		self.release.notified().await;
+		subscription
+	}
+	async fn change_tier(&self, _: Uuid, _: &str) -> aidash_server::Result<()> {
+		Err(aidash_server::Error::Unavailable("no answer".into()))
+	}
+}
+
+/// What was read before the Tenant's capacity lock must not decide a transfer:
+/// neither the Nodes nor the receiving account's Tier.
+#[rstest::rstest]
+#[case::another_node(true)]
+#[case::another_tier(false)]
+#[tokio::test]
+async fn a_transfer_decides_from_the_state_under_the_capacity_lock(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] another_node: bool,
+) {
+	let d = Cloud::new(runtime).await;
+	let alice = d.person("alice").await;
+	let (tenant, context) = d.tenant_of(&alice).await;
+	let source = d.account(&alice, Some("team")).await;
+	let (_, (status, body)) = d.attach(&alice, &context, &alice, &tenant, source).await;
+	assert_eq!(status, 200, "{body}");
+	let mut tiers = sandbox_defaults();
+	tiers["tiers"]["small"] =
+		json!({"tenants":5,"nodes":1,"pod_seconds":3600,"storage_bytes":1073741824});
+	let payments = Arc::new(DelayedRead {
+		pool: d.control().clone(),
+		entered: Default::default(),
+		release: Default::default(),
+	});
+	let billing = Billing {
+		pool: d.control().clone(),
+		settings: Arc::new(Settings::from_value(tiers).unwrap()),
+		payments: payments.clone(),
+		nodes: Arc::new(aidash_enterprise_server::billing::nodes::StoredNodes(
+			d.control().clone(),
+		)),
+	};
+	let before = if another_node { "small" } else { "team" };
+	let target = d.account(&alice, Some(before)).await;
+	let waiting = billing
+		.consent(Party::TenantAdministrator, alice.identity, &tenant, target)
+		.await
+		.unwrap();
+	assert_eq!(waiting, Consented::AwaitingOtherParty);
+	let add_node = async || {
+		let (status, created) = d
+			.call(
+				&alice,
+				"POST",
+				&format!("/api/tenants/{tenant}/nodes"),
+				Some(&context),
+				json!({"label":"Second"}),
+			)
+			.await;
+		assert_eq!(status, 201, "{created}");
+	};
+	if !another_node {
+		add_node().await;
+	}
+	{
+		let transfer = billing.consent(Party::AccountOwner, alice.identity, &tenant, target);
+		tokio::pin!(transfer);
+		tokio::select! {
+			_ = payments.entered.notified() => {},
+			result = &mut transfer => panic!("the Subscription was not read: {result:?}"),
+		}
+		if another_node {
+			add_node().await;
+		} else {
+			d.subscribe(target, "small", Status::Active).await;
+			// The answer is out of date, so it is read once more.
+			payments.release.notify_one();
+			tokio::select! {
+				_ = payments.entered.notified() => {},
+				result = &mut transfer => panic!("an outdated Subscription decided: {result:?}"),
+			}
+		}
+		payments.release.notify_one();
+		let refused = transfer.await;
+		assert!(
+			matches!(&refused, Err(aidash_server::Error::Conflict(code)) if code == "tier_node_limit"),
+			"{refused:?}"
+		);
+	}
+	// Without an answer from the processor the smaller Tier keeps counting.
+	payments.release.notify_one();
+	let unknown = billing.change_tier(alice.identity, target, "small").await;
+	assert!(
+		matches!(unknown, Err(aidash_server::Error::Unavailable(_))),
+		"{unknown:?}"
+	);
+	let pending: Option<String> = d
+		.scalar(&format!(
+			"SELECT pending_tier FROM billing_accounts WHERE id = '{target}'"
+		))
+		.await;
+	assert_eq!(pending.as_deref(), Some("small"));
 	d.finish().await;
 }
 

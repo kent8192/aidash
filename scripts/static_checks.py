@@ -804,6 +804,7 @@ PROTOCOLS = {
     "identity/models/tenant_administration.rs": {"record_denial": {"begin_audit"}},
     "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
     "identity/models/tenant_administration/credentials.rs": {"revoke_credential": {"atomic_in_cell"}},
+    "marketplace/services/management.rs": {"record_denial": {"begin_audit"}},
     "identity/services/node_purge/copy.rs": {"check": {"serializable_in_cell", "begin_in_cell"}},
     "identity/services/node_purge/copy/shared.rs": {"refresh": {"serializable_in_cell"}},
     "execution/repositories/egress/attachment.rs": {"authorize": {"begin_in_cell"}},
