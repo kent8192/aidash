@@ -457,8 +457,12 @@ pub(super) async fn publish_checked(
 		})
 		.collect::<Vec<_>>();
 	if !trash.is_empty() {
+		// A Memory Edit holds the entries that its Run read until it commits.
+		// Wait for it here, so that its source is among those withdrawn below.
 		let query = entries_query(drive, tenant)
 			.and_where(col("path").is_in(trash))
+			.order_by(Alias::new("id"), Order::Asc)
+			.lock(LockType::NoKeyUpdate)
 			.to_owned();
 		let ids = rows::<Entry>(&mut **tx, &query)
 			.await?
@@ -1040,6 +1044,77 @@ pub(crate) async fn load_sources(
 		.and_where(Expr::col(entry("id")).is_in(files.iter().copied().map(Expr::value)))
 		.to_owned();
 	rows(tx, &query).await
+}
+
+impl DriveSource {
+	/// The Run that wrote this file, if a Run did.
+	pub(crate) fn producer(&self) -> Option<Uuid> {
+		self.run_id
+	}
+}
+
+/// Hold recorded files until the transaction ends, and report whether all of
+/// them still exist. A replaced file counts as existing while its path does.
+pub(crate) async fn hold_files(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	files: &BTreeSet<Uuid>,
+) -> Result<bool> {
+	#[derive(Deserialize)]
+	struct Held {
+		drive_id: Uuid,
+		path: String,
+		digest: String,
+		added_in_version: i64,
+		removed_in_version: Option<i64>,
+	}
+	for id in files {
+		let entry = select("drive_entries", tenant)
+			.and_where(col("id").eq(Expr::value(*id)))
+			.to_owned();
+		let Some(found) = rows::<Held>(&mut **tx, &entry).await?.pop() else {
+			return Ok(false);
+		};
+		let held = crate::database::gateway_locks::select(
+			tx,
+			entry,
+			LockType::Share,
+			"public.aidash_lock_drive_entry(?, ?, ?, ?)",
+			vec![
+				Expr::value(found.drive_id).into(),
+				Expr::value(found.added_in_version).into(),
+				Expr::value(*id).into(),
+				Expr::value(found.digest.as_str()).into(),
+			],
+		)
+		.await?;
+		let Some(held) = rows::<Held>(&mut **tx, &held).await?.pop() else {
+			return Ok(false);
+		};
+		// A deletion closes the path without a replacement in the same version.
+		let mut removed = held.removed_in_version;
+		if removed.is_none() {
+			continue;
+		}
+		let revisions: BTreeMap<i64, Option<i64>> = rows::<Held>(
+			&mut **tx,
+			&select("drive_entries", tenant)
+				.and_where(col("drive_id").eq(Expr::value(held.drive_id)))
+				.and_where(col("path").eq(Expr::value(held.path.as_str())))
+				.to_owned(),
+		)
+		.await?
+		.into_iter()
+		.map(|entry| (entry.added_in_version, entry.removed_in_version))
+		.collect();
+		while let Some(version) = removed {
+			let Some(next) = revisions.get(&version) else {
+				return Ok(false);
+			};
+			removed = *next;
+		}
+	}
+	Ok(true)
 }
 
 pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bool> {

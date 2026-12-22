@@ -1029,6 +1029,16 @@ async fn observation_change(
 	}))
 }
 
+/// Topic hints that the subjects of this job may still read.
+async fn topic_hints(
+	lease: &mut Lease<'_>,
+	tenant: &str,
+	target: &aidash_domain::memory::documents::MemoryScope,
+) -> Result<Vec<aidash_domain::memory::dreaming::TopicHint>> {
+	let subjects = lease.access().ok_or(Error::Forbidden)?.subjects.clone();
+	super::memory_documents::phase2::scope_topic_hints(lease.tx(), tenant, target, &subjects).await
+}
+
 async fn execute(
 	store: &Store,
 	bank: &Bank,
@@ -1285,12 +1295,7 @@ async fn execute(
 					}
 					let hints = if let Some(source) = input.checked_episode(scope.lease, bank).await?
 					{
-						super::memory_documents::phase2::scope_topic_hints(
-							scope.lease.tx(),
-							&bank.tenant,
-							&source.origin.scope,
-						)
-						.await?
+						topic_hints(scope.lease, &bank.tenant, &source.origin.scope).await?
 					} else {
 						Vec::new()
 					};
@@ -1338,12 +1343,7 @@ async fn execute(
 					let hints = if let Some(episode) =
 						input.checked_episode(scope.lease, bank).await?
 					{
-						super::memory_documents::phase2::scope_topic_hints(
-							scope.lease.tx(),
-							&bank.tenant,
-							&episode.origin.scope,
-						)
-						.await?
+						topic_hints(scope.lease, &bank.tenant, &episode.origin.scope).await?
 					} else {
 						Vec::new()
 					};

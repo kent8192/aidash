@@ -208,12 +208,22 @@ async fn a_confirmed_section_stays_protected_in_another_part_of_its_topic(
 	let (pool, tenant) = setup(&db).await;
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let scope = own();
+	let amendment = Uuid::new_v4();
 	let mut parts = vec![];
-	for (path, body) in [
-		("topics/release.md", block("tags", "Tag the build")),
+	for (path, body, confirmed) in [
+		(
+			"topics/release.md",
+			block("tags", "Tag the build"),
+			json!({}),
+		),
 		(
 			"topics/release-part2.md",
-			block("checks-moved", "Run checks"),
+			format!(
+				"{}\n{}",
+				block("twin", "Run checks"),
+				block("checks-moved", "Run checks")
+			),
+			json!({amendment.to_string():"checks-moved"}),
 		),
 	] {
 		let mut doc = Address {
@@ -222,38 +232,78 @@ async fn a_confirmed_section_stays_protected_in_another_part_of_its_topic(
 			path: &DocumentPath::parse(path).unwrap(),
 		}
 		.row(DocumentKind::Topic, "Release", &body);
-		doc.metadata = json!({"topic":"topics/release.md"}).into();
+		doc.metadata = json!({"topic":"topics/release.md", "confirmed":confirmed}).into();
+		// The first part shows what is confirmed on any part.
+		doc.verification = "verified".into();
 		Document::objects()
 			.insert_with_executor(&mut *tx, &doc)
 			.await
 			.unwrap();
 		parts.push(doc);
 	}
+	let other = Uuid::new_v4();
+	for (id, section, wording) in [
+		(amendment, "checks", "Run checks"),
+		(other, "tags", "Tag the build"),
+	] {
+		Amendment::objects()
+			.insert_with_executor(
+				&mut *tx,
+				&Amendment {
+					id,
+					tenant: "acme".into(),
+					document: ForeignKeyField::new(),
+					document_id: parts[0].id,
+					stable_section_id: section.into(),
+					exact_wording: wording.into(),
+					applicability: "production".into(),
+					author_subject: "alice".into(),
+					confirmed_by: "alice".into(),
+					confirmed_at: Utc::now(),
+					superseded_by: None,
+					cleared_at: None,
+					cleared_by: None,
+					inherited_provenance: Vec::new().into(),
+					erased_at: None,
+				},
+			)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	// An erasure holds a direction of another part. The edit does not wait for it.
+	let mut erasure = pool.begin(&tenant).await.unwrap();
 	Amendment::objects()
-		.insert_with_executor(
-			&mut *tx,
-			&Amendment {
-				id: Uuid::new_v4(),
-				tenant: "acme".into(),
-				document: ForeignKeyField::new(),
-				document_id: parts[0].id,
-				stable_section_id: "checks".into(),
-				exact_wording: "Run checks".into(),
-				applicability: "production".into(),
-				author_subject: "alice".into(),
-				confirmed_by: "alice".into(),
-				confirmed_at: Utc::now(),
-				superseded_by: None,
-				cleared_at: None,
-				cleared_by: None,
-				inherited_provenance: Vec::new().into(),
-				erased_at: None,
-			},
-		)
+		.filter(Amendment::field_id().eq(other))
+		.select_for_update()
+		.all_with_executor(&mut *erasure)
 		.await
 		.unwrap();
-	let moved = active(&mut tx, &parts[1]).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	// Only the mapped section is protected, not the other one with its wording.
+	let moved = tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		active(&mut tx, &parts[1], true),
+	)
+	.await
+	.expect("no lock on a direction of another part")
+	.unwrap();
+	erasure.rollback().await.unwrap();
 	assert_eq!(moved.len(), 1);
-	assert_eq!(moved[0].stable_section_id, "checks-moved");
-	assert_eq!(moved[0].document_id, parts[0].id);
+	assert_eq!(moved[0].section, "checks-moved");
+	assert_eq!(moved[0].row.document_id, parts[0].id);
+	assert!(active(&mut tx, &parts[0], true).await.unwrap().is_empty());
+
+	// A mapping to a direction that no longer holds stops the edit.
+	let mut cleared = moved.into_iter().next().unwrap().row;
+	cleared.cleared_at = Some(Utc::now());
+	Amendment::objects()
+		.save_with_executor(&mut *tx, &cleared)
+		.await
+		.unwrap();
+	assert!(matches!(
+		active(&mut tx, &parts[1], false).await,
+		Err(Error::Forbidden)
+	));
 }

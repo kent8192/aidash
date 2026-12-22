@@ -453,8 +453,10 @@ pub(crate) fn drive_entry() -> Expr {
 	Expr::cust("metadata #>> '{source,file,entry_id}'")
 }
 
-/// The caller holds the Thread or Drive write lock already. A Drive source
-/// names an immutable entry; replacements alone do not withdraw earlier versions.
+/// The caller holds the Threads or Drive entries for update already. An edit that
+/// read one of them holds it as well, so either its source is found here or the
+/// edit sees the deletion. A Drive source names an immutable entry; replacements
+/// alone do not withdraw earlier versions.
 pub(crate) async fn delete_inputs(
 	tx: &mut Tx,
 	tenant: &str,
@@ -493,7 +495,10 @@ pub(crate) async fn delete_inputs(
 		.and_where(Expr::col("tenant").eq(tenant))
 		.and_where(Expr::col("do_not_relearn").eq(false))
 		.cond_where(affected)
-		.order_by("id", Order::Asc);
+		.order_by("id", Order::Asc)
+		// Each withdrawal also locks an index. Hold every source before the
+		// first one, because an edit takes them in that order.
+		.lock(LockType::Update);
 	for id in native::query_scalar::<Uuid>(&q.to_string(PostgresQueryBuilder))
 		.scalar_all(&mut **tx)
 		.await?

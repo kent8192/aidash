@@ -1,12 +1,16 @@
 //! Memory Edit holds the active path and source proofs until the enclosing
 //! authority transaction commits the revision, provenance and human answer.
 use super::{
+	external_memory,
 	memory_documents::{Address, Audit, phase2, snapshot},
 	memory_lookup::Authority,
+	memory_promotion::{MAX_RUN_WALK, load_run},
 };
 use crate::{
 	Error, Result,
 	apps::{
+		collections::aidash_models::AppRunReadRow,
+		drives::repository as drives,
 		identity::models::{
 			AuthorizationExecution, AuthorizationRunOutput, AuthorizationRunRead,
 			AuthorizationRunRemoteRead, AuthorizationThread,
@@ -25,9 +29,9 @@ use crate::{
 };
 use aidash_domain::{
 	memory::{
-		documents::{MemoryScope, PersonalOwner, ProvenanceRef},
+		documents::{DocumentKind, MemoryScope, PersonalOwner, ProvenanceRef},
 		dreaming::{excerpt_from_body, sanitize_summary},
-		edit::{Amend, Piece, Proposal, Publication, pieces},
+		edit::{Amend, Proposal, Publication, mark_confirmed},
 	},
 	nodes::NodeName,
 };
@@ -40,8 +44,8 @@ use reinhardt::{
 		orm::{Model, execution::convert_values},
 	},
 	query::{
-		Alias, Condition, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query,
-		QueryStatementBuilder, SimpleExpr,
+		Alias, Condition, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query,
+		QueryStatementBuilder,
 	},
 };
 use serde_json::json;
@@ -50,57 +54,81 @@ use uuid::Uuid;
 
 type Tx = dyn TransactionExecutor;
 
-pub(crate) async fn lock(tx: &mut Tx, address: &Address<'_>) -> Result<Option<Document>> {
-	// The path has no row to lock on create. Use the same key for every writer.
-	let key = serde_json::to_string(&("memory_edit", address.tenant, address.scope, address.path))?;
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![Expr::value(key).into(), Expr::value(0_i64).into()],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	address.find(tx, true).await
+/// Lock the document at `address` against every other writer. `known` is the
+/// state that `inputs` was collected for, and those inputs are already held, so
+/// the locks follow the order described at [`phase2::lock_topic`].
+pub(crate) async fn lock(
+	tx: &mut native::Transaction,
+	address: &Address<'_>,
+	known: Option<&Document>,
+	index: bool,
+) -> Result<Option<Document>> {
+	let new;
+	let topic = match known {
+		Some(doc) => doc,
+		// The path has no row to lock on create. The topic has a lock anyway.
+		None => {
+			new = address.new_document(DocumentKind::Topic, address.path.as_str(), "");
+			&new
+		}
+	};
+	phase2::lock_topic(tx, topic, index).await?;
+	address.find(&mut **tx, true).await
 }
 
-/// The confirmed directions that hold in this document. A rebuild can move a
-/// confirmed section to another part of the topic, or give it a new ID there, so
-/// each one gets the ID of the section that has its wording now.
-pub(crate) async fn active(tx: &mut native::Transaction, doc: &Document) -> Result<Vec<Amendment>> {
-	let mut documents = phase2::topic_documents(tx, doc).await?;
-	documents.push(doc.id);
-	let mut rows = Amendment::objects()
-		.filter(Amendment::field_tenant().eq(&doc.tenant))
-		.filter(Amendment::field_document_id().is_in(documents))
-		.order_by(&["id"])
-		.select_for_update()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(FrameworkError::from)?;
-	rows.retain(|a| {
-		a.erased_at.is_none()
-			&& a.cleared_at.is_none()
-			&& a.superseded_by.is_none()
-			&& (a.document_id == doc.id || doc.body.contains(&a.exact_wording))
-	});
-	for a in &mut rows {
-		let mut ids = pieces(&doc.body)
-			.into_iter()
-			.filter_map(|piece| match piece {
-				Piece::Section { id, content } if content == a.exact_wording => Some(id),
-				_ => None,
-			})
-			.collect::<BTreeSet<_>>();
-		if !ids.contains(a.stable_section_id.as_str())
-			&& let Some(id) = ids.pop_first()
+/// A direction in force, with the section of the document that it confirms now.
+pub(crate) struct Confirmed {
+	pub section: String,
+	pub row: Amendment,
+}
+
+/// The directions in force in this document, found by the mapping stored with
+/// it. Another section with the same wording is never taken for one of them.
+/// With `lock`, only these rows are locked. Their sources are inputs of the edit
+/// and held already, so an erasure of one of them waits there, not here.
+pub(crate) async fn active(
+	tx: &mut native::Transaction,
+	doc: &Document,
+	lock: bool,
+) -> Result<Vec<Confirmed>> {
+	let mut sections = phase2::confirmed_sections(doc);
+	if sections.is_empty() {
+		// Only another part of the topic can have made this one verified.
+		if doc.verification == "verified"
+			&& !(phase2::is_canonical(doc)
+				&& phase2::topic_parts(tx, doc)
+					.await?
+					.iter()
+					.any(|part| !phase2::confirmed_sections(part).is_empty()))
 		{
-			a.stable_section_id = id.to_owned();
+			return Err(Error::Forbidden);
 		}
+		return Ok(vec![]);
 	}
-	Ok(rows)
+	let rows = Amendment::objects()
+		.filter(Amendment::field_tenant().eq(&doc.tenant))
+		.filter(Amendment::field_id().is_in(sections.keys().copied().collect::<Vec<_>>()))
+		.order_by(&["id"]);
+	let rows = if lock {
+		rows.select_for_update().all_with_executor(&mut **tx).await
+	} else {
+		rows.all_with_executor(&mut **tx).await
+	}
+	.map_err(FrameworkError::from)?;
+	let found: Vec<_> = rows
+		.into_iter()
+		.filter(phase2::in_force)
+		.filter_map(|row| {
+			let section = sections.remove(&row.id)?;
+			Some(Confirmed { section, row })
+		})
+		.collect();
+	// A mapped direction that no longer holds means the document is out of date.
+	if sections.is_empty() {
+		Ok(found)
+	} else {
+		Err(Error::Forbidden)
+	}
 }
 
 pub(crate) async fn save(tx: &mut Tx, doc: &Document) -> Result<()> {
@@ -189,6 +217,32 @@ async fn thread_boundary(
 	})
 }
 
+/// Whether a Run called an external service or read app data. No one recorded
+/// who may see such content, so it never leaves the reader's own memory. The
+/// same rule blocks Episode Promotion.
+async fn read_outside(tx: &mut native::Transaction, tenant: &str, run: Uuid) -> Result<bool> {
+	let Some(record) = load_run(tx, tenant, run).await? else {
+		return Ok(true);
+	};
+	Ok(
+		external_memory::RunSources::load_with_tx(&mut **tx, &record)
+			.await?
+			.has_external_invocation
+			|| native::query(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new(AppRunReadRow::table_name()))
+					.and_where(Expr::col("tenant").eq(tenant))
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **tx)
+			.await?
+			.is_some(),
+	)
+}
+
 #[derive(Default)]
 pub(crate) struct Inputs {
 	refs: HashSet<ProvenanceRef>,
@@ -198,10 +252,36 @@ pub(crate) struct Inputs {
 	/// them, so that deleting one of them still reaches the document.
 	drive_entries: BTreeSet<Uuid>,
 	threads: BTreeSet<Uuid>,
+	/// Runs whose reads are part of these inputs.
+	runs: HashSet<Uuid>,
+	/// These are the inputs behind a source that an earlier Run wrote, not those
+	/// of the edit. They only decide how far that source may travel.
+	origin: bool,
+}
+
+/// The Run that a source in the reader's own memory was learned from. What that
+/// Run had read is not part of the source, so its boundary has to be derived.
+fn origin_run(subject: &str, source: &Source) -> Result<Option<Uuid>> {
+	let origin = &source.metadata.0["origin"];
+	if source.source_kind == "drive"
+		|| origin["scope"]
+			!= json!(MemoryScope::Personal(PersonalOwner::Subject(
+				subject.into()
+			))) {
+		return Ok(None);
+	}
+	let run: Option<Uuid> =
+		serde_json::from_value(origin["origin_run_id"].clone()).map_err(|_| Error::Forbidden)?;
+	// Only a message or an answer that a person wrote has no Run behind it.
+	if run.is_none() && !matches!(source.source_kind.as_str(), "message" | "response") {
+		return Err(Error::Forbidden);
+	}
+	Ok(run)
 }
 
 /// How far the holder of a source lets its content travel, judged from what the
-/// host stored with it. Dreaming stores an `origin`, Memory Edit an owner.
+/// host stored with it. Dreaming stores an `origin`, Memory Edit an owner. For a
+/// source with an [`origin_run`], the reads of that Run narrow the result.
 async fn publication(
 	tx: &mut Tx,
 	tenant: &str,
@@ -426,6 +506,159 @@ impl Inputs {
 		self.refs.extend(refs);
 	}
 
+	/// Collect what these Runs, and every Run behind what they read, had read.
+	async fn walk(
+		&mut self,
+		tx: &mut native::Transaction,
+		tenant: &str,
+		subject: &str,
+		home: Option<Uuid>,
+		mut runs: Vec<Uuid>,
+	) -> Result<()> {
+		let mut threads: HashSet<Uuid> = home.into_iter().collect();
+		while let Some(run) = runs.pop() {
+			if !self.runs.insert(run) {
+				continue;
+			}
+			if self.origin && self.runs.len() > MAX_RUN_WALK {
+				return Err(Error::Forbidden);
+			}
+			self.direct(&mut **tx, tenant, subject, "run", run).await?;
+			self.delivered(&mut **tx, tenant, subject, run, false)
+				.await?;
+			let legacy = MemoryRunRead::objects()
+				.filter(MemoryRunRead::field_run_id().eq(run))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(FrameworkError::from)?;
+			if !legacy.is_empty()
+				|| !SemanticRunRead::for_run(&mut **tx, run).await?.is_empty()
+				|| !AuthorizationRunRemoteRead::for_run(&mut **tx, run, true)
+					.await?
+					.is_empty() || read_outside(tx, tenant, run).await?
+			{
+				self.boundaries.push(Publication::Restricted);
+			}
+			for (thread, kind, id) in AuthorizationRunRead::for_run(&mut **tx, run).await? {
+				threads.insert(thread);
+				self.direct(&mut **tx, tenant, subject, &kind, id).await?;
+				match kind.as_str() {
+					"run" => runs.push(id),
+					"task" => runs
+						.extend(AuthorizationExecution::source_run_for_task(&mut **tx, id).await?),
+					// The publication of a file does not name its producer among
+					// the Run outputs. The version that added the file does.
+					"drive_file" => {
+						let file = drives::load_sources(&mut **tx, tenant, &[id])
+							.await?
+							.pop()
+							.ok_or(Error::Forbidden)?;
+						runs.extend(file.producer());
+					}
+					_ => {}
+				}
+				runs.extend(AuthorizationRunOutput::producers(&mut **tx, thread, &kind, id).await?);
+			}
+		}
+		for thread in threads {
+			if Some(thread) != home {
+				self.threads.insert(thread);
+			}
+			self.direct(&mut **tx, tenant, subject, "thread", thread)
+				.await?;
+			self.boundaries
+				.push(thread_boundary(&mut **tx, tenant, thread, subject).await?);
+		}
+		Ok(())
+	}
+
+	/// Hold the Threads and files behind this edit until it commits. A deletion
+	/// that comes later finds the source of the edit and withdraws it. After an
+	/// earlier one, the edit has to stop, even if no source was ever recorded.
+	async fn hold(&self, tx: &mut native::Transaction, tenant: &str, home: Uuid) -> Result<()> {
+		let threads: BTreeSet<Uuid> = self.threads.iter().copied().chain([home]).collect();
+		let rows = native::query(
+			&Query::select()
+				.columns(["id", "deleted_at"].map(Alias::new))
+				.from(Alias::new(Thread::table_name()))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("id").is_in(threads.iter().map(|id| Expr::value(*id))))
+				.order_by(Alias::new("id"), Order::Asc)
+				// A deletion takes the full row lock. Ordinary updates of a
+				// Thread go on.
+				.lock(LockType::KeyShare)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **tx)
+		.await?;
+		if rows.len() != threads.len() {
+			return Err(Error::Forbidden);
+		}
+		for row in rows {
+			if row
+				.try_get::<Option<chrono::DateTime<Utc>>>("deleted_at")?
+				.is_some()
+			{
+				return Err(Error::Forbidden);
+			}
+		}
+		if drives::hold_files(tx, tenant, &self.drive_entries).await? {
+			Ok(())
+		} else {
+			Err(Error::Forbidden)
+		}
+	}
+
+	/// The sources that this document names now, with the index row of each.
+	async fn links(tx: &mut Tx, doc: &Document) -> Result<Vec<(ProvenanceRef, Option<String>)>> {
+		Ok(Link::objects()
+			.filter(Link::field_tenant().eq(&doc.tenant))
+			.filter(Link::field_document_id().eq(doc.id))
+			.filter(Link::field_document_revision().eq(doc.revision))
+			.all_with_executor(tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.into_iter()
+			.map(|link| {
+				let reference = ProvenanceRef {
+					source_id: link.source_id,
+					source_revision: link.source_revision,
+					grant_id: link.grant_id,
+				};
+				(reference, link.index_entry_key)
+			})
+			.collect())
+	}
+
+	/// Add the sources of the document that the edit changes.
+	async fn document(&mut self, tx: &mut Tx, doc: &Document, active: &[Confirmed]) -> Result<()> {
+		// Confirmed wording can survive snapshot retention and a rebuild.
+		for confirmed in active {
+			self.refs
+				.extend(confirmed.row.inherited_provenance.0.iter().copied());
+		}
+		for (reference, key) in Self::links(tx, doc).await? {
+			if let Some(key) = key {
+				self.index_links.insert((reference, key));
+			}
+			self.refs.insert(reference);
+		}
+		Ok(())
+	}
+
+	/// Whether the locked document still rests on the sources held for it. The
+	/// first part of a topic can gain sources without a new revision.
+	pub(crate) async fn covers(
+		&self,
+		tx: &mut native::Transaction,
+		doc: &Document,
+		active: &[Confirmed],
+	) -> Result<bool> {
+		let mut current = Self::default();
+		current.document(&mut **tx, doc, active).await?;
+		Ok(current.refs.is_subset(&self.refs) && current.index_links.is_subset(&self.index_links))
+	}
+
 	/// Check every collected source at once, and hold them against a withdrawal
 	/// until the edit commits. A shared lock is enough, and lets edits of other
 	/// documents that read the same sources proceed.
@@ -439,7 +672,7 @@ impl Inputs {
 		if refs.is_empty() {
 			return Ok(());
 		}
-		let authority = Authority::load(tx, tenant, &refs, true).await?;
+		let authority = Authority::load(tx, tenant, &refs, !self.origin).await?;
 		if !authority.permits(&[subject.to_owned()], None, &refs) {
 			return Err(Error::Forbidden);
 		}
@@ -453,6 +686,7 @@ impl Inputs {
 			.into_iter()
 			.map(|source| (source.id, source))
 			.collect();
+		let mut origins = vec![];
 		for r in refs {
 			let boundary = if let Some(id) = r.grant_id {
 				match authority.grant_scope(id).ok_or(Error::Forbidden)? {
@@ -462,9 +696,38 @@ impl Inputs {
 				}
 			} else {
 				let source = stored.get(&r.source_id).ok_or(Error::Forbidden)?;
-				publication(tx, tenant, subject, source).await?
+				match publication(&mut **tx, tenant, subject, source).await? {
+					Publication::Restricted => Publication::Restricted,
+					own => match origin_run(subject, source) {
+						Ok(run) => {
+							origins.extend(run.filter(|run| !self.runs.contains(run)));
+							own
+						}
+						Err(_) => Publication::Restricted,
+					},
+				}
 			};
 			self.boundaries.push(boundary);
+		}
+		// Nothing can narrow the result further once a single input is restricted.
+		if !origins.is_empty() && !self.boundaries.contains(&Publication::Restricted) {
+			let mut behind = Self {
+				runs: std::mem::take(&mut self.runs),
+				origin: true,
+				..Default::default()
+			};
+			let outcome = match behind.walk(tx, tenant, subject, None, origins).await {
+				Ok(()) => Box::pin(behind.sources(tx, tenant, subject)).await,
+				Err(error) => Err(error),
+			};
+			self.runs = behind.runs;
+			match outcome {
+				Ok(()) => self.boundaries.extend(behind.boundaries),
+				// Gone, withdrawn or no longer readable. The reader keeps the
+				// source, but nobody can show that it may be published.
+				Err(Error::Forbidden) => self.boundaries.push(Publication::Restricted),
+				Err(error) => return Err(error),
+			}
 		}
 		Ok(())
 	}
@@ -478,88 +741,31 @@ pub(crate) struct Reader<'a> {
 	pub grant: Option<Uuid>,
 }
 
+/// Everything the edit rests on, held until it commits. `doc` is what the caller
+/// found before it locked the topic. [`Inputs::covers`] checks it afterwards.
 pub(crate) async fn inputs(
 	tx: &mut native::Transaction,
 	reader: &Reader<'_>,
 	target: &MemoryScope,
-	doc: &Document,
-	active: &[Amendment],
+	doc: Option<&Document>,
 ) -> Result<Inputs> {
 	let mut inputs = Inputs::default();
-	// Confirmed wording can survive snapshot retention and a document rebuild.
-	for amendment in active {
-		inputs
-			.refs
-			.extend(amendment.inherited_provenance.0.iter().copied());
-	}
 	let tenant = reader.tenant;
 	let subject = reader.subject;
 	if let Some(grant) = reader.grant {
 		inputs.boundaries.push(Publication::Restricted);
-		inputs.delivered(tx, tenant, subject, grant, true).await?;
+		inputs
+			.delivered(&mut **tx, tenant, subject, grant, true)
+			.await?;
 	} else {
-		let mut runs = vec![reader.run];
-		let mut threads = HashSet::from([reader.thread]);
-		let mut seen = HashSet::new();
-		while let Some(run) = runs.pop() {
-			if !seen.insert(run) {
-				continue;
-			}
-			inputs.direct(tx, tenant, subject, "run", run).await?;
-			inputs.delivered(tx, tenant, subject, run, false).await?;
-			let legacy = MemoryRunRead::objects()
-				.filter(MemoryRunRead::field_run_id().eq(run))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(FrameworkError::from)?;
-			if !legacy.is_empty()
-				|| !SemanticRunRead::for_run(tx, run).await?.is_empty()
-				|| !AuthorizationRunRemoteRead::for_run(tx, run, true)
-					.await?
-					.is_empty()
-			{
-				inputs.boundaries.push(Publication::Restricted);
-			}
-			for (thread, kind, id) in AuthorizationRunRead::for_run(tx, run).await? {
-				threads.insert(thread);
-				inputs.direct(tx, tenant, subject, &kind, id).await?;
-				match kind.as_str() {
-					"run" => runs.push(id),
-					"task" => {
-						runs.extend(AuthorizationExecution::source_run_for_task(tx, id).await?)
-					}
-					_ => {}
-				}
-				runs.extend(AuthorizationRunOutput::producers(tx, thread, &kind, id).await?);
-			}
-		}
-		for thread in threads {
-			if thread != reader.thread {
-				inputs.threads.insert(thread);
-			}
-			inputs.direct(tx, tenant, subject, "thread", thread).await?;
-			inputs
-				.boundaries
-				.push(thread_boundary(tx, tenant, thread, subject).await?);
-		}
+		inputs
+			.walk(tx, tenant, subject, Some(reader.thread), vec![reader.run])
+			.await?;
 	}
-	for link in Link::objects()
-		.filter(Link::field_tenant().eq(tenant))
-		.filter(Link::field_document_id().eq(doc.id))
-		.filter(Link::field_document_revision().eq(doc.revision))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(FrameworkError::from)?
-	{
-		let reference = ProvenanceRef {
-			source_id: link.source_id,
-			source_revision: link.source_revision,
-			grant_id: link.grant_id,
-		};
-		if let Some(key) = link.index_entry_key {
-			inputs.index_links.insert((reference, key));
-		}
-		inputs.refs.insert(reference);
+	inputs.hold(tx, tenant, reader.thread).await?;
+	if let Some(doc) = doc {
+		let active = active(tx, doc, false).await?;
+		inputs.document(&mut **tx, doc, &active).await?;
 	}
 	inputs.sources(tx, tenant, subject).await?;
 	inputs.admit(target)?;
@@ -567,12 +773,12 @@ pub(crate) async fn inputs(
 }
 
 pub(crate) async fn persist(
-	tx: &mut Tx,
+	tx: &mut native::Transaction,
 	doc: &mut Document,
 	reader: &Reader<'_>,
 	mut inputs: Inputs,
 	edit: &Amend,
-	confirmation: Option<(&str, Vec<Amendment>)>,
+	confirmation: Option<(&str, Vec<Confirmed>)>,
 ) -> Result<()> {
 	let now = Utc::now();
 	let publishable = inputs
@@ -599,7 +805,7 @@ pub(crate) async fn persist(
 		.into(),
 	};
 	Source::objects()
-		.insert_with_executor(tx, &source)
+		.insert_with_executor(&mut **tx, &source)
 		.await
 		.map_err(FrameworkError::from)?;
 	inputs.refs.insert(ProvenanceRef {
@@ -610,10 +816,17 @@ pub(crate) async fn persist(
 	let is_confirmation = confirmation.is_some();
 	// What the index shows as `[Verified]`: the newest direction still in force.
 	let mut confirmed = None;
-	let editor = if let Some((actor, mut active)) = confirmation {
+	let editor = if let Some((actor, active)) = confirmation {
 		let section = edit.section();
 		let clear = edit.proposal == Some(Proposal::Clear);
 		let id = Uuid::new_v4();
+		let (replaced, kept): (Vec<_>, Vec<_>) =
+			active.into_iter().partition(|a| a.section == section);
+		let mut sections = phase2::confirmed_sections(doc);
+		let mut marked: BTreeMap<String, String> = kept
+			.iter()
+			.map(|a| (a.section.clone(), a.row.applicability.clone()))
+			.collect();
 		if !clear {
 			let row = Amendment {
 				id,
@@ -621,10 +834,7 @@ pub(crate) async fn persist(
 				document: ForeignKeyField::new(),
 				// A successor has to belong to the document of the direction it
 				// replaces, even after the section moved to another part.
-				document_id: active
-					.iter()
-					.find(|a| a.stable_section_id == section)
-					.map_or(doc.id, |a| a.document_id),
+				document_id: replaced.first().map_or(doc.id, |a| a.row.document_id),
 				stable_section_id: section.clone(),
 				exact_wording: edit.wording(&doc.body)?.into(),
 				applicability: edit.applicability.clone().ok_or(Error::Forbidden)?,
@@ -638,18 +848,20 @@ pub(crate) async fn persist(
 				erased_at: None,
 			};
 			Amendment::objects()
-				.insert_with_executor(tx, &row)
+				.insert_with_executor(&mut **tx, &row)
 				.await
 				.map_err(FrameworkError::from)?;
+			sections.insert(id, section.clone());
+			marked.insert(section, row.applicability);
 			confirmed = Some(row.exact_wording);
 		} else {
-			confirmed = active
+			confirmed = kept
 				.iter()
-				.filter(|a| a.stable_section_id != section)
-				.max_by_key(|a| a.confirmed_at)
-				.map(|a| a.exact_wording.clone());
+				.max_by_key(|a| a.row.confirmed_at)
+				.map(|a| a.row.exact_wording.clone());
 		}
-		for old in active.iter_mut().filter(|a| a.stable_section_id == section) {
+		for Confirmed { row: mut old, .. } in replaced {
+			sections.remove(&old.id);
 			if clear {
 				old.cleared_at = Some(now);
 				old.cleared_by = Some(actor.into())
@@ -657,16 +869,20 @@ pub(crate) async fn persist(
 				old.superseded_by = Some(id)
 			}
 			Amendment::objects()
-				.save_with_executor(tx, old)
+				.save_with_executor(&mut **tx, &old)
 				.await
 				.map_err(FrameworkError::from)?;
 		}
-		doc.verification = if clear && active.iter().all(|a| a.stable_section_id == section) {
+		doc.verification = if sections.is_empty() {
 			"unverified"
 		} else {
 			"verified"
 		}
 		.into();
+		// The labels in the body come from the directions, so they change in the
+		// same revision as the directions do.
+		doc.body = mark_confirmed(&doc.body, &marked);
+		doc.metadata.0["confirmed"] = json!(sections);
 		"human"
 	} else {
 		"agent"
@@ -697,14 +913,14 @@ pub(crate) async fn persist(
 	doc.metadata.0["verification"] = json!(doc.verification);
 	if doc.revision == 1 {
 		Document::objects()
-			.insert_with_executor(tx, doc)
+			.insert_with_executor(&mut **tx, doc)
 			.await
 			.map_err(FrameworkError::from)?;
 	} else {
-		save(tx, doc).await?;
+		save(&mut **tx, doc).await?;
 	}
 	snapshot(
-		tx,
+		&mut **tx,
 		doc,
 		Audit {
 			editor_kind: editor,
@@ -720,7 +936,7 @@ pub(crate) async fn persist(
 	for (r, index_entry_key) in inputs.refs.into_iter().map(|r| (r, None)).chain(inherited) {
 		Link::objects()
 			.insert_with_executor(
-				tx,
+				&mut **tx,
 				&Link {
 					id: Uuid::new_v4(),
 					tenant: doc.tenant.clone(),
@@ -736,6 +952,9 @@ pub(crate) async fn persist(
 			)
 			.await
 			.map_err(FrameworkError::from)?;
+	}
+	if is_confirmation {
+		phase2::refresh_canonical(tx, doc).await?;
 	}
 	Ok(())
 }

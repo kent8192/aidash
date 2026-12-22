@@ -1,11 +1,12 @@
 //! Model input and deterministic, section-local document changes (ADR 0217).
 use super::{
 	documents::{DocumentPath, MemoryScope},
-	synthesis::MAX_SECTION_BYTES,
+	synthesis::{MAX_SECTION_BYTES, PAGE_BYTES},
 };
 use crate::{Error, Result, nodes::NodeName};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +56,11 @@ const START: &str = "<!-- memory-section:";
 const END: &str = "<!-- /memory-section -->";
 /// Heading written above an appended section.
 const AMENDMENT: &str = "### Amendment ";
+/// Label that only the host writes in a body.
+const VERIFIED: &str = "[Verified]";
+/// Host line above a confirmed section. The wording itself exists only once, in
+/// the section, so the two cannot disagree after an edit.
+const CONDITION: &str = "[Verified] Applies when: ";
 
 /// One part of a document body: a stable section, or a line outside every section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,8 +104,50 @@ pub fn is_amendment_heading(line: &str) -> bool {
 	line.starts_with(AMENDMENT)
 }
 
-/// The statements in a body or a stored edit, without section markers,
-/// amendment headings and blank lines.
+/// The host lines that mark the section after them as confirmed.
+pub fn conditions(applicability: &str) -> String {
+	applicability
+		.lines()
+		.filter(|line| !line.trim().is_empty())
+		.map(|line| format!("{CONDITION}{line}\n"))
+		.collect()
+}
+
+/// Whether a line was written by [`conditions`].
+pub fn is_condition(line: &str) -> bool {
+	line.starts_with(CONDITION)
+}
+
+/// Rewrite the host lines of a body from the directions in force. `confirmed`
+/// maps a section ID to its applicability. Everything else stays as it is.
+pub fn mark_confirmed(body: &str, confirmed: &BTreeMap<String, String>) -> String {
+	let mut text = String::with_capacity(body.len());
+	for piece in pieces(body) {
+		match piece {
+			Piece::Section { id, content } => {
+				if let Some(applicability) = confirmed.get(id) {
+					if !text.is_empty() && !text.ends_with('\n') {
+						text.push('\n');
+					}
+					text.push_str(&conditions(applicability));
+				}
+				text.push_str(&block(id, content));
+			}
+			Piece::Line(line) if line.starts_with(VERIFIED) => {}
+			Piece::Line(line) => {
+				text.push_str(line);
+				text.push('\n');
+			}
+		}
+	}
+	if !body.ends_with('\n') && text.ends_with('\n') {
+		text.pop();
+	}
+	text
+}
+
+/// The statements in a body or a stored edit, without section markers, host
+/// lines, amendment headings and blank lines.
 pub fn statements(text: &str) -> impl Iterator<Item = &str> {
 	pieces(text)
 		.into_iter()
@@ -108,7 +156,7 @@ pub fn statements(text: &str) -> impl Iterator<Item = &str> {
 			Piece::Line(line) => line.lines(),
 		})
 		.map(str::trim)
-		.filter(|line| !line.is_empty() && !is_amendment_heading(line))
+		.filter(|line| !line.is_empty() && !is_amendment_heading(line) && !is_condition(line))
 }
 
 impl Amend {
@@ -261,6 +309,15 @@ impl Amend {
 					{
 						return Err(Error::Invalid(
 							"verification proposal does not match section state".into(),
+						));
+					}
+					// Both have to stay in one part, or the label loses its section.
+					let wording = self.content.as_deref().unwrap_or(&body[range.clone()]);
+					let conditions = conditions(self.applicability.as_deref().unwrap_or_default());
+					if conditions.len() + block(&section, wording).len() + 1 > PAGE_BYTES {
+						return Err(Error::Invalid(
+							"the wording and its applicability must fit in one part of the topic; shorten the applicability or split the section"
+								.into(),
 						));
 					}
 				} else if protected {
@@ -439,6 +496,54 @@ mod tests {
 			statements(&body).collect::<Vec<_>>(),
 			["intro", "# Rules", "A", "B", "tail"]
 		);
+	}
+
+	#[test]
+	fn host_lines_follow_the_directions_in_force_and_nothing_else_changes() {
+		let body = format!(
+			"intro\n\n{}\n### Amendment 2026-12-19 — why\n\n{}",
+			block("a", "Sign off"),
+			block("b", "Sign off")
+		);
+		let of = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+			entries
+				.iter()
+				.map(|(id, when)| ((*id).to_owned(), (*when).to_owned()))
+				.collect()
+		};
+		assert_eq!(mark_confirmed(&body, &of(&[])), body);
+		// Only the confirmed one of two sections with the same wording is marked.
+		let marked = mark_confirmed(&body, &of(&[("b", "production\n\non  Fridays")]));
+		assert_eq!(
+			marked,
+			body.replace(
+				&block("b", "Sign off"),
+				&format!(
+					"[Verified] Applies when: production\n[Verified] Applies when: on  Fridays\n{}",
+					block("b", "Sign off")
+				)
+			)
+		);
+		assert_eq!(
+			statements(&marked).collect::<Vec<_>>(),
+			statements(&body).collect::<Vec<_>>()
+		);
+		let changed = mark_confirmed(&marked, &of(&[("b", "always")]));
+		assert_eq!(changed.matches("[Verified]").count(), 1);
+		assert!(changed.contains("[Verified] Applies when: always\n"));
+		assert_eq!(mark_confirmed(&changed, &of(&[])), body);
+
+		// A direction that could not stay in one part is refused.
+		let mut edit: Amend = serde_json::from_value(json!({
+			"scope":"personal","path":"a.md","operation":"propose_verification",
+			"expected_revision":1,"reason":"policy","idempotency_key":"v",
+			"section_id":"b","applicability":"production"
+		}))
+		.unwrap();
+		let date = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+		edit.preview(&body, false, date).unwrap();
+		edit.applicability = Some("x".repeat(PAGE_BYTES));
+		assert!(edit.preview(&body, false, date).is_err());
 	}
 }
 

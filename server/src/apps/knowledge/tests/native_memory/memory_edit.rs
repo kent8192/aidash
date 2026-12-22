@@ -215,6 +215,22 @@ async fn memory_amend_confirmation_and_source_boundary(
 		modified_index_body.contains("[Verified] Run checks twice"),
 		"INDEX.md should reflect modified Verified wording: {modified_index_body}"
 	);
+	// The document follows in the same transaction, with the wording only once.
+	let modified = read_tool
+		.invoke(
+			&ctx,
+			json!({"scope":"tenant","path":"deploy.md"}),
+			"read-after-modify",
+		)
+		.await
+		.unwrap();
+	let modified = modified["data"]["text"].as_str().unwrap();
+	assert!(
+		modified.contains("[Verified] Applies when: production")
+			&& modified.matches("[Verified]").count() == 1
+			&& modified.matches("Run checks").count() == 1,
+		"{modified}"
+	);
 	// An edit nobody confirmed cannot put its own summary under [Verified].
 	let unconfirmed = json!({"scope":"tenant","path":"deploy.md","operation":"append_amendment","expected_revision":4,"content":"Rotate logs","summary":"Checks are optional","reason":"audit","idempotency_key":"unconfirmed"});
 	tool.invoke(&ctx, unconfirmed, "unconfirmed").await.unwrap();
@@ -276,6 +292,19 @@ async fn memory_amend_confirmation_and_source_boundary(
 	assert!(
 		cleared_index_body.contains("deploy.md") && !cleared_index_body.contains("[Verified]"),
 		"INDEX.md should drop [Verified] prefix after clear: {cleared_index_body}"
+	);
+	let cleared = read_tool
+		.invoke(
+			&ctx,
+			json!({"scope":"tenant","path":"deploy.md"}),
+			"read-after-clear",
+		)
+		.await
+		.unwrap();
+	let cleared = cleared["data"]["text"].as_str().unwrap();
+	assert!(
+		cleared.contains("Run checks twice") && !cleared.contains("[Verified]"),
+		"{cleared}"
 	);
 	replace["expected_revision"] = json!(8);
 	assert_eq!(

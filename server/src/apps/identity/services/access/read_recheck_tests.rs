@@ -5216,3 +5216,6 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 
 #[path = "read_recheck_tests/memory_l0.rs"]
 mod memory_l0;
+
+#[path = "read_recheck_tests/memory_edit.rs"]
+mod memory_edit;

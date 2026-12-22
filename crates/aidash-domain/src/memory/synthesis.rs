@@ -3,7 +3,7 @@ use super::{
 	Verification,
 	documents::{DocumentPath, IndexAllocation, KnowledgeMaturity, ProvenanceRef},
 	dreaming::{sanitize_summary, sanitize_title},
-	edit::{Piece, block, is_amendment_heading, pieces},
+	edit::{Piece, block, conditions, is_amendment_heading, is_condition, pieces},
 };
 use crate::Result;
 use chrono::{DateTime, Utc};
@@ -18,6 +18,8 @@ pub type Sources = BTreeSet<ProvenanceRef>;
 pub const TOPIC_BYTES: usize = 16 * 1024;
 /// Reserved tail bytes so a split part can append `[Next part](...)` without exceeding `TOPIC_BYTES`.
 const NEXT_PART_RESERVE: usize = 192;
+/// Bytes of one part that hold content.
+pub(super) const PAGE_BYTES: usize = TOPIC_BYTES - NEXT_PART_RESERVE;
 /// Largest stored section, markers included. It leaves room in a part for the
 /// note that marks a section as superseded.
 pub const MAX_SECTION_BYTES: usize = 15 * 1024;
@@ -48,7 +50,12 @@ pub struct Fact {
 	pub sources: Sources,
 }
 
+/// A dated edit: the date, its text, and the sources of that text.
+pub type Edit = (String, String, Sources);
+
 pub struct Direction {
+	/// The amendment that recorded the confirmation.
+	pub id: Uuid,
 	/// Stable ID of the section that a person confirmed.
 	pub section: String,
 	pub confirmed_on: String,
@@ -61,15 +68,20 @@ pub struct Direction {
 pub struct Signal {
 	pub episodes: Vec<Fact>,
 	pub confirmed: Vec<Direction>,
-	pub edits: Vec<(String, String, Sources)>,
+	/// Everything else that was written by hand. A confirmed section is taken
+	/// out with [`take_section`], so that it is written only once.
+	pub edits: Vec<Edit>,
 }
 
 #[derive(Default, Debug)]
 pub struct Page {
 	pub body: String,
-	pub edits: Vec<(String, String, Sources)>,
+	pub edits: Vec<Edit>,
 	pub sources: Sources,
-	pub confirmed: bool,
+	/// The amendments in force on this page, with the section each one confirms.
+	/// The stored page keeps this mapping, because wording and section IDs do
+	/// not identify a confirmation once the topic was rebuilt.
+	pub confirmed: BTreeMap<Uuid, String>,
 	pub contradiction: bool,
 	pub evidence: usize,
 }
@@ -82,7 +94,7 @@ impl Page {
 		}
 	}
 	pub fn verification(&self) -> Verification {
-		if self.confirmed {
+		if !self.confirmed.is_empty() {
 			Verification::Verified
 		} else if self.contradiction {
 			Verification::Contradicted
@@ -151,14 +163,18 @@ struct Written {
 	ids: BTreeSet<String>,
 }
 impl Written {
-	/// The stored blocks for one section, or none if it is already written.
-	/// Text too large for one part continues in further sections.
-	fn blocks(&mut self, id: &str, content: &str, page_budget: usize) -> Vec<String> {
+	/// The stored blocks for one edited section, or none if it is already written.
+	fn edited(&mut self, id: &str, content: &str) -> Vec<(String, String)> {
 		if !self.seen.insert((id.to_owned(), content.to_owned())) {
 			return vec![];
 		}
+		self.blocks(id, content)
+	}
+	/// The stored blocks for one section, each with its ID. Text too large for
+	/// one part continues in further sections.
+	fn blocks(&mut self, id: &str, content: &str) -> Vec<(String, String)> {
 		// The line break after the block and a short ID suffix.
-		let limit = page_budget.saturating_sub(block(id, "").len() + 16).max(4);
+		let limit = PAGE_BYTES.saturating_sub(block(id, "").len() + 16).max(4);
 		let mut blocks = vec![];
 		let mut rest = content;
 		while !rest.is_empty() {
@@ -169,7 +185,8 @@ impl Written {
 				unique = format!("{id}-{n}");
 				n += 1;
 			}
-			blocks.push(block(&unique, head));
+			let text = block(&unique, head);
+			blocks.push((unique, text));
 			rest = tail;
 		}
 		blocks
@@ -190,12 +207,7 @@ fn shorten(line: &str) -> String {
 /// body also holds lines that the host rendered from other inputs. Those come
 /// back from the inputs themselves, so only sections and the headings of new
 /// amendments are taken from the body.
-pub fn amended(
-	prior: Vec<(String, String, Sources)>,
-	date: &str,
-	body: &str,
-	sources: &Sources,
-) -> Vec<(String, String, Sources)> {
+pub fn amended(prior: Vec<Edit>, date: &str, body: &str, sources: &Sources) -> Vec<Edit> {
 	let current: Vec<String> = pieces(body)
 		.into_iter()
 		.filter_map(|piece| match piece {
@@ -217,9 +229,29 @@ pub fn amended(
 	edits
 }
 
+/// Remove a section from the edits of the document that holds it.
+pub fn take_section(edits: &mut Vec<Edit>, id: &str) -> Option<Edit> {
+	for i in 0..edits.len() {
+		let (date, text, sources) = &mut edits[i];
+		let Some(content) = pieces(text).into_iter().find_map(|piece| match piece {
+			Piece::Section { id: found, content } if found == id => Some(content.to_owned()),
+			_ => None,
+		}) else {
+			continue;
+		};
+		let taken = (date.clone(), content, sources.clone());
+		*text = text.replacen(&block(id, &taken.1), "", 1);
+		if text.trim().is_empty() {
+			edits.remove(i);
+		}
+		return Some(taken);
+	}
+	None
+}
+
 impl Signal {
 	pub fn consolidate(self) -> Vec<Page> {
-		let page_budget = TOPIC_BYTES - NEXT_PART_RESERVE;
+		let page_budget = PAGE_BYTES;
 		let mut claims = BTreeMap::<String, Claim>::new();
 		for f in self.episodes {
 			let text = f.text.trim().to_owned();
@@ -230,7 +262,7 @@ impl Signal {
 		let mut pages = vec![];
 		let mut append = |mut text: &str,
 		                  sources: &Sources,
-		                  confirmed: bool,
+		                  confirmed: Option<(Uuid, &str)>,
 		                  contradiction: bool,
 		                  evidence: usize,
 		                  edit: Option<(&str, &str)>| {
@@ -248,49 +280,39 @@ impl Signal {
 				if let Some((date, line)) = edit {
 					page.edits.push((date.into(), line.into(), sources.clone()));
 				}
-				page.confirmed |= confirmed;
+				if let Some((id, section)) = confirmed {
+					page.confirmed.insert(id, section.to_owned());
+				}
 				page.contradiction |= contradiction;
 				page.evidence = page.evidence.max(evidence);
 				text = &text[n..];
 			}
 		};
-		for d in &self.confirmed {
-			append(
-				&format!(
-					"[Verified] {}\nApplies when: {}\n",
-					&d.wording, &d.applicability
-				),
-				&d.sources,
-				true,
-				false,
-				0,
-				None,
-			);
-		}
 		// Sections stay addressable: memory_amend finds them by their markers.
 		// The confirmed ones come first, are never compressed, and come back
 		// when a rebuild lost the document that held them.
 		let mut written = Written::default();
 		for d in &self.confirmed {
-			let kept = self.edits.iter().find_map(|(date, body, refs)| {
-				pieces(body).into_iter().find_map(|piece| match piece {
-					Piece::Section { id, content } if content == d.wording => {
-						Some((date.as_str(), id, refs))
-					}
-					_ => None,
-				})
-			});
-			let (date, id, refs) =
-				kept.unwrap_or((d.confirmed_on.as_str(), d.section.as_str(), &d.sources));
-			for block in written.blocks(id, &d.wording, page_budget) {
+			let mut host = conditions(&d.applicability);
+			for (i, (id, block)) in written
+				.blocks(&d.section, &d.wording)
+				.into_iter()
+				.enumerate()
+			{
+				if host.len() + block.len() + 1 > page_budget {
+					append(&host, &d.sources, None, false, 0, None);
+					host.clear();
+				}
 				append(
-					&format!("{block}\n"),
-					refs,
-					true,
+					&format!("{host}{block}\n"),
+					&d.sources,
+					// An overlong wording is addressed by its first section.
+					(i == 0).then_some((d.id, id.as_str())),
 					false,
 					0,
-					Some((date, &block)),
+					Some((&d.confirmed_on, &block)),
 				);
+				host.clear();
 			}
 		}
 		for (text, mut claim) in claims {
@@ -307,7 +329,7 @@ impl Signal {
 			append(
 				&format!("- [{label}, {count} independent] {text}\n"),
 				&claim.sources,
-				false,
+				None,
 				contradicted,
 				count,
 				None,
@@ -321,18 +343,17 @@ impl Signal {
 			for piece in pieces(&body) {
 				let line = match piece {
 					Piece::Section { id, content } => {
-						let confirmed = self.confirmed.iter().any(|d| d.wording == content);
-						let content = if compress && !confirmed {
+						let content = if compress {
 							let lines: Vec<_> = content.lines().map(shorten).collect();
 							lines.join("\n")
 						} else {
 							content.to_owned()
 						};
-						for block in written.blocks(id, &content, page_budget) {
+						for (_, block) in written.edited(id, &content) {
 							append(
 								&format!("{block}\n"),
 								&refs,
-								false,
+								None,
 								false,
 								0,
 								Some((&date, &block)),
@@ -340,6 +361,8 @@ impl Signal {
 						}
 						continue;
 					}
+					// The host writes these again from the directions themselves.
+					Piece::Line(line) if is_condition(line) => continue,
 					Piece::Line(line) => line.trim(),
 				};
 				if line.is_empty() || !seen.insert((line.to_string(), refs.clone())) {
@@ -353,7 +376,7 @@ impl Signal {
 				append(
 					&format!("- [{date}] {line}\n"),
 					&refs,
-					false,
+					None,
 					false,
 					0,
 					Some((&date, &line)),
@@ -524,6 +547,7 @@ mod tests {
 		let wording = "do not release";
 		let condition = "  until signed  日本語  ";
 		s.confirmed.push(Direction {
+			id: Uuid::from_u128(1),
 			section: "policy".into(),
 			confirmed_on: "2026-12-02".into(),
 			wording: wording.into(),
@@ -560,6 +584,12 @@ mod tests {
 		for text in [wording, condition, "Contradicted", "2026-12-01", "…"] {
 			assert!(body.contains(text))
 		}
+		// The wording exists once, under the label that states its condition.
+		assert_eq!(body.matches(wording).count(), 1);
+		assert!(body.starts_with(&format!(
+			"[Verified] Applies when: {condition}\n{}\n",
+			block("policy", wording)
+		)));
 	}
 	#[test]
 	fn sections_stay_addressable_through_repeated_synthesis() {
@@ -589,22 +619,29 @@ mod tests {
 				),
 			);
 		}
-		let synthesize = |edits| {
-			let mut signal = Signal {
+		let direction = Uuid::from_u128(1);
+		let synthesize = |mut edits: Vec<Edit>| {
+			let (confirmed_on, wording, sources) = take_section(&mut edits, "rule").unwrap();
+			Signal {
 				edits,
+				confirmed: vec![Direction {
+					id: direction,
+					section: "rule".into(),
+					confirmed_on,
+					wording,
+					applicability: "always".into(),
+					sources,
+				}],
 				..Default::default()
-			};
-			signal.confirmed.push(Direction {
-				section: "rule".into(),
-				confirmed_on: "2026-12-19".into(),
-				wording: "# Rule\n\nSign off".into(),
-				applicability: "always".into(),
-				sources: refs.clone(),
-			});
-			signal.consolidate()
+			}
+			.consolidate()
 		};
 		let pages = synthesize(edits);
-		assert!(pages.len() > 1 && pages[0].confirmed);
+		assert!(pages.len() > 1);
+		assert_eq!(
+			pages[0].confirmed,
+			BTreeMap::from([(direction, "rule".to_owned())])
+		);
 		assert_eq!(
 			create.wording(&pages[0].body).unwrap(),
 			"# Rule\n\nSign off"
@@ -622,10 +659,13 @@ mod tests {
 			"content":"Notify the on-call"
 		}));
 		let body = replace.preview(&holder.body, false, date).unwrap();
-		let next = amended(holder.edits.clone(), "2026-12-20", &body, &refs);
+		let mut next = amended(holder.edits.clone(), "2026-12-20", &body, &refs);
 		assert_eq!(next.len(), holder.edits.len());
 		assert!(next.iter().all(|(_, text, _)| !text.contains("- [2026-")));
 		assert_eq!(next.last().unwrap().0, "2026-12-20");
+		if !std::ptr::eq(holder, &pages[0]) {
+			next.extend(pages[0].edits.clone());
+		}
 		let pages = synthesize(next);
 		assert_eq!(
 			create.wording(&pages[0].body).unwrap(),
@@ -651,6 +691,33 @@ mod tests {
 		assert_eq!(
 			clash[0].body,
 			format!("{}\n{}\n", block("s", "one"), block("s-2", "two"))
+		);
+
+		// Equal wording does not make two sections one confirmation.
+		let twins = Signal {
+			confirmed: vec![Direction {
+				id: direction,
+				section: "a".into(),
+				confirmed_on: "2026-12-19".into(),
+				wording: "Sign off".into(),
+				applicability: "production".into(),
+				sources: refs.clone(),
+			}],
+			edits: vec![("2026-12-19".into(), block("b", "Sign off"), refs.clone())],
+			..Default::default()
+		}
+		.consolidate();
+		assert_eq!(
+			twins[0].body,
+			format!(
+				"[Verified] Applies when: production\n{}\n{}\n",
+				block("a", "Sign off"),
+				block("b", "Sign off")
+			)
+		);
+		assert_eq!(
+			twins[0].confirmed,
+			BTreeMap::from([(direction, "a".to_owned())])
 		);
 	}
 

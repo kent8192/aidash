@@ -38,7 +38,7 @@ impl Fixture {
 		let (request, ere) = Lookup::parse(name, input)?;
 		Ok(json!(local(&self.store, &run, request, ere).await?))
 	}
-	async fn document(&self, n: u128, path: &str, body: &str) -> Uuid {
+	pub(super) async fn document(&self, n: u128, path: &str, body: &str) -> Uuid {
 		let id = Uuid::from_u128(n);
 		sqlx::query("INSERT INTO memory_documents(id,tenant,scope_kind,virtual_path,doc_kind,title,body,categories,maturity,verification,revision,revoked,metadata,created_at,updated_at) VALUES ($1,'acme','tenant',$2,'topic',$2,$3,'[\"procedure\"]','pattern','unverified',1,false,'{}',now(),now())")
  .bind(id).bind(path).bind(body).execute(self.driver()).await.unwrap();

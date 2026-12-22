@@ -24,9 +24,9 @@ use aidash_domain::{
 			MAX_TOPIC_HINTS, TopicHint, excerpt_from_body, normalize_slug, parse_index_hints,
 			sanitize_summary, sanitize_title,
 		},
-		edit::statements,
+		edit::{block, statements},
 		l0::{entry_provenance, parse_index_entries},
-		synthesis::{self, Direction, Entry, Fact, Signal, Sources},
+		synthesis::{self, Direction, Edit, Entry, Fact, Signal, Sources},
 	},
 	nodes::NodeName,
 };
@@ -91,11 +91,13 @@ pub(crate) fn topic(meta: &Value) -> String {
 /// Read up to [`MAX_TOPIC_HINTS`] `(slug, title)` hints from the target scope's
 /// active `INDEX.md` for Phase 1 extraction (ADR 0242). Hints are grouping keys
 /// only and carry no provenance across episodes. They still leave the host in a
-/// model request, so a row counts only while all of its sources are readable.
+/// model request, so a row counts only while `subjects`, on whose authority the
+/// request runs, and the owner of a personal scope may read all of its sources.
 pub(crate) async fn scope_topic_hints(
 	tx: &mut Tx,
 	tenant: &str,
 	scope: &MemoryScope,
+	subjects: &[String],
 ) -> Result<Vec<TopicHint>> {
 	let job = Job {
 		tenant: tenant.to_owned(),
@@ -123,7 +125,11 @@ pub(crate) async fn scope_topic_hints(
 		.unwrap_or_default();
 	let refs: Vec<ProvenanceRef> = rows.iter().map(|(_, r)| *r).collect();
 	let authority = Authority::load(tx, tenant, &refs, false).await?;
-	let readers: Vec<String> = subject(scope).map(str::to_owned).into_iter().collect();
+	let readers: Vec<String> = subjects
+		.iter()
+		.cloned()
+		.chain(subject(scope).map(str::to_owned))
+		.collect();
 	let mut readable = String::new();
 	for entry in parse_index_entries(&body) {
 		if authority.permits(&readers, Some(scope), &entry_provenance(&entry, &rows)) {
@@ -134,24 +140,124 @@ pub(crate) async fn scope_topic_hints(
 	Ok(parse_index_hints(&readable, MAX_TOPIC_HINTS))
 }
 
-/// Every document of the topic that `doc` belongs to, revoked ones included.
-/// A rebuild can move a confirmed section to another of these documents.
-pub(crate) async fn topic_documents(tx: &mut Tx, doc: &Document) -> Result<Vec<Uuid>> {
+/// The amendments that confirm a section of this document, with its ID. Every
+/// writer of a topic keeps this mapping. A rebuild can move a section to another
+/// part or give it a new ID, and two sections can have the same wording.
+pub(crate) fn confirmed_sections(doc: &Document) -> BTreeMap<Uuid, String> {
+	serde_json::from_value(doc.metadata.0["confirmed"].clone()).unwrap_or_default()
+}
+
+/// Whether the index lists the topic by this document.
+pub(crate) fn is_canonical(doc: &Document) -> bool {
+	doc.virtual_path == root(doc)
+}
+
+/// Keep other writers of the topic out, and with `index` also the writers of the
+/// scope's index. The caller already holds the sources that it read. Taking
+/// sources, topic, index and rows in this order is what publication and
+/// withdrawal do as well, so none of them can wait for each other in a circle.
+pub(crate) async fn lock_topic(tx: &mut Tx, doc: &Document, index: bool) -> Result<()> {
+	let job = Job {
+		tenant: doc.tenant.clone(),
+		scope: scope(doc)?,
+		path: String::new(),
+	};
+	publish::lock(tx, &job, &root(doc)).await?;
+	if index {
+		publish::lock(tx, &job, "").await?;
+	}
+	Ok(())
+}
+
+/// The live parts of the topic that `doc` belongs to.
+pub(crate) async fn topic_parts(tx: &mut Tx, doc: &Document) -> Result<Vec<Document>> {
 	let path = root(doc);
 	let mut q = scoped_query(&Job {
 		tenant: doc.tenant.clone(),
 		scope: scope(doc)?,
 		path: String::new(),
 	});
-	q.and_where(Expr::col("doc_kind").eq("topic")).and_where(
-		metadata("topic")
-			.eq(path.as_str())
-			.or(Expr::col("virtual_path").eq(path.as_str())),
-	);
-	native::query_scalar(&q.to_string(PostgresQueryBuilder))
+	q.and_where(Expr::col("doc_kind").eq("topic"))
+		.and_where(Expr::col("revoked").eq(false))
+		.and_where(
+			metadata("topic")
+				.eq(path.as_str())
+				.or(Expr::col("virtual_path").eq(path.as_str())),
+		);
+	let ids = native::query_scalar(&q.to_string(PostgresQueryBuilder))
 		.scalar_all(&mut **tx)
-		.await
+		.await?;
+	documents(tx, &doc.tenant, ids).await
 }
+
+/// Bring the first part of a topic in line with every direction in force, on any
+/// of its parts. The index shows only that part, so without this a confirmation
+/// on a later part would stay invisible, and a cleared one would stay listed,
+/// until the next sweep. The caller holds the locks of [`lock_topic`].
+pub(crate) async fn refresh_canonical(tx: &mut Tx, doc: &Document) -> Result<()> {
+	let parts = topic_parts(tx, doc).await?;
+	let confirmed: Vec<Uuid> = parts
+		.iter()
+		.flat_map(|part| confirmed_sections(part).into_keys())
+		.collect();
+	let newest = if confirmed.is_empty() {
+		None
+	} else {
+		Amendment::objects()
+			.filter(Amendment::field_tenant().eq(&doc.tenant))
+			.filter(Amendment::field_id().is_in(confirmed))
+			.order_by(&["confirmed_at", "id"])
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.into_iter()
+			.rfind(in_force)
+	};
+	let Some(mut first) = parts.into_iter().find(is_canonical) else {
+		return Ok(());
+	};
+	let known = sources(tx, &first).await?;
+	if let Some(newest) = newest {
+		first.verification = "verified".into();
+		if let Some(summary) = sanitize_summary(&newest.exact_wording) {
+			first.metadata.0["summary"] = json!(summary);
+			// The row now repeats this wording, so it follows its sources too.
+			let missing = newest
+				.inherited_provenance
+				.0
+				.into_iter()
+				.filter(|r| !known.contains(r))
+				.collect();
+			record(tx, &first, None, &missing).await?;
+		}
+	} else if first.verification == "verified" {
+		first.verification = "unverified".into();
+	}
+	first.metadata.0["verification"] = json!(first.verification);
+	first.updated_at = Utc::now();
+	publish::save_locked(tx, &first).await
+}
+
+pub(crate) fn in_force(a: &Amendment) -> bool {
+	a.erased_at.is_none() && a.cleared_at.is_none() && a.superseded_by.is_none()
+}
+
+/// The number of a part that an earlier release wrote to `parts/<hash>-<n>.md`,
+/// without a first part at the topic's own path. A topic that somebody created
+/// under `parts/` never has this form.
+fn legacy_part(path: &str) -> Option<&str> {
+	let (hash, number) = path
+		.strip_prefix("parts/")?
+		.strip_suffix(".md")?
+		.split_once('-')?;
+	(hash.len() == 32
+		&& hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+		&& !number.is_empty()
+		&& number.bytes().all(|b| b.is_ascii_digit()))
+	.then_some(number)
+}
+/// The same rule as [`legacy_part`] for a query.
+const LEGACY_PART: &str = "virtual_path ~ '^parts/[0-9a-f]{32}-[0-9]+[.]md$'";
 
 /// Synchronously regenerate the scope's deterministic `INDEX.md` inside an
 /// existing tenant-scoped transaction (used by Phase 2 and `memory_amend`).
@@ -231,11 +337,10 @@ fn dirty_query() -> reinhardt::query::SelectStatement {
 					metadata("processed")
 						.is_null()
 						.or(metadata("processed").ne(Expr::col("revision").cast_as("text")))
-						// Earlier releases split a topic into `parts/` only, without
-						// a first part at the topic's own path.
+						// Parts of an earlier release move to the topic's own path.
 						.or(Expr::col("doc_kind")
 							.eq("topic")
-							.and(Expr::col("virtual_path").like("parts/%"))
+							.and(Expr::cust(LEGACY_PART))
 							.and(metadata("topic").ne(Expr::col("virtual_path"))))
 						.or(Expr::col("doc_kind")
 							.eq("index")
@@ -471,6 +576,10 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 	let ids = native::query_scalar(&q.to_string(PostgresQueryBuilder))
 		.scalar_all(&mut **tx)
 		.await?;
+	let mut topics = Vec::<Uuid>::new();
+	let mut edits = Vec::<(Uuid, Vec<Edit>)>::new();
+	// The document that holds each confirmed section now, unless it was revoked.
+	let mut held = BTreeMap::<Uuid, (Option<Uuid>, String)>::new();
 	for doc in documents(tx, &job.tenant, ids).await? {
 		if root(&doc) != job.path {
 			continue;
@@ -485,30 +594,11 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 		}
 		let meta = &doc.metadata.0;
 		if doc.doc_kind != "episode" {
-			for a in Amendment::objects()
-				.filter(Amendment::field_document_id().eq(doc.id))
-				.filter(Amendment::field_tenant().eq(&job.tenant))
-				.order_by(&["confirmed_at", "id"])
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(FrameworkError::from)?
-			{
-				if a.erased_at.is_some() || a.cleared_at.is_some() || a.superseded_by.is_some() {
-					continue;
+			topics.push(doc.id);
+			for (amendment, section) in confirmed_sections(&doc) {
+				if !doc.revoked || !held.contains_key(&amendment) {
+					held.insert(amendment, ((!doc.revoked).then_some(doc.id), section));
 				}
-				let refs: Sources = a.inherited_provenance.0.into_iter().collect();
-				if !admit(tx, &job.tenant, &refs, subject(&job.scope), false).await? {
-					continue;
-				}
-				input.read.extend(&refs);
-				input.confirm(a.confirmed_at, &a.exact_wording, &refs);
-				input.signal.confirmed.push(Direction {
-					section: a.stable_section_id,
-					confirmed_on: a.confirmed_at.date_naive().to_string(),
-					wording: a.exact_wording,
-					applicability: a.applicability,
-					sources: refs,
-				});
 			}
 		}
 		if !doc.revoked {
@@ -567,29 +657,81 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 					if meta["edits"].is_array() {
 						// The rest of this body was rendered from other inputs.
 						let prior = serde_json::from_value(meta["edits"].clone())?;
-						input
-							.signal
-							.edits
-							.extend(synthesis::amended(prior, &date, &doc.body, &refs));
+						edits.push((doc.id, synthesis::amended(prior, &date, &doc.body, &refs)));
 					} else {
-						input.signal.edits.push((date, doc.body.clone(), refs));
+						edits.push((doc.id, vec![(date, doc.body.clone(), refs)]));
 					}
-				} else if let Some(edits) = meta["edits"].as_array() {
-					for edit in edits {
-						input
-							.signal
-							.edits
-							.push(serde_json::from_value(edit.clone())?)
-					}
+				} else if meta["edits"].is_array() {
+					edits.push((doc.id, serde_json::from_value(meta["edits"].clone())?));
 				}
 			}
 		}
 		input.docs.push(doc);
 	}
+	confirm(tx, job, &mut input, topics, held, &mut edits).await?;
+	input.signal.edits = edits.into_iter().flat_map(|(_, edits)| edits).collect();
 	if tenant_dreaming {
 		gather_node_inputs(tx, job, &mut input).await?;
 	}
 	Ok(input)
+}
+
+/// Collect the directions in force, and move the section that each one confirms
+/// out of the edits, so that the topic holds it once.
+async fn confirm(
+	tx: &mut Tx,
+	job: &Job,
+	input: &mut Input,
+	topics: Vec<Uuid>,
+	mut held: BTreeMap<Uuid, (Option<Uuid>, String)>,
+	edits: &mut [(Uuid, Vec<Edit>)],
+) -> Result<()> {
+	if topics.is_empty() {
+		return Ok(());
+	}
+	for a in Amendment::objects()
+		.filter(Amendment::field_tenant().eq(&job.tenant))
+		.filter(Amendment::field_document_id().is_in(topics))
+		.order_by(&["confirmed_at", "id"])
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(FrameworkError::from)?
+	{
+		if !in_force(&a) {
+			continue;
+		}
+		let mut refs: Sources = a.inherited_provenance.0.iter().copied().collect();
+		if !admit(tx, &job.tenant, &refs, subject(&job.scope), false).await? {
+			continue;
+		}
+		input.read.extend(&refs);
+		input.confirm(a.confirmed_at, &a.exact_wording, &refs);
+		// Without a mapping, the section is where it was confirmed.
+		let (holder, section) = held
+			.remove(&a.id)
+			.unwrap_or((Some(a.document_id), a.stable_section_id));
+		let mut confirmed_on = a.confirmed_at.date_naive().to_string();
+		if let Some((_, edits)) = edits.iter_mut().find(|(id, _)| Some(*id) == holder)
+			&& let Some((date, content, from)) = synthesis::take_section(edits, &section)
+		{
+			if content == a.exact_wording {
+				confirmed_on = date;
+				refs.extend(from);
+			} else {
+				// Not what the person confirmed, so it stays an ordinary edit.
+				edits.push((date, block(&section, &content), from));
+			}
+		}
+		input.signal.confirmed.push(Direction {
+			id: a.id,
+			section,
+			confirmed_on,
+			wording: a.exact_wording,
+			applicability: a.applicability,
+			sources: refs,
+		});
+	}
+	Ok(())
 }
 
 async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result<()> {

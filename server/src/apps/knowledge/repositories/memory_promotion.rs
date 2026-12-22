@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use uuid::Uuid;
 
-const MAX_RUN_WALK: usize = 256;
+pub(crate) const MAX_RUN_WALK: usize = 256;
 
 fn json_text(column: &'static str, key: &'static str) -> reinhardt::query::SimpleExpr {
 	Expr::col(column).binary(

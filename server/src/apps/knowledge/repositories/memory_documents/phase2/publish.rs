@@ -235,6 +235,7 @@ pub(super) async fn commit(
 				obj.remove("redirects");
 			}
 			doc.metadata.0["edits"] = json!(page.edits);
+			doc.metadata.0["confirmed"] = json!(page.confirmed);
 			doc.metadata.0["independent_evidence"] = json!(page.evidence);
 			if let Some(summary) = summary {
 				doc.metadata.0["summary"] = json!(summary);
@@ -258,7 +259,7 @@ pub(super) async fn commit(
 				doc.maturity = json!(initial_maturity).as_str().unwrap().into();
 				// Host-only Verified comes strictly from this Tenant document's
 				// own confirmed memory_amendments, never from Dreaming or Nodes.
-				let verification = if page.confirmed {
+				let verification = if !page.confirmed.is_empty() {
 					aidash_domain::memory::Verification::Verified
 				} else {
 					assessment.verification
@@ -332,11 +333,9 @@ pub(super) async fn index(tx: &mut Tx, job: &Job) -> Result<()> {
 			// parts (`*-part2.md`) are navigated from Part 1's `[Next part]` link.
 			// A topic split by an earlier release keeps its `parts/<hash>-1.md`
 			// row until the sweep has rebuilt it at its own path.
-			let path = root(&doc);
-			let legacy_first = !topics.contains(&path)
-				&& doc.virtual_path.starts_with("parts/")
-				&& doc.virtual_path.ends_with("-1.md");
-			if doc.virtual_path != path && !legacy_first {
+			let legacy_first =
+				!topics.contains(&root(&doc)) && legacy_part(&doc.virtual_path) == Some("1");
+			if !is_canonical(&doc) && !legacy_first {
 				continue;
 			}
 			let refs = sources(tx, &doc).await?;

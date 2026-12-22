@@ -4,10 +4,13 @@ use crate::{
 	Error, Result,
 	apps::{
 		identity::repositories::{execution_settings, remote_commands::humans},
-		knowledge::repositories::{
-			access::Lease,
-			memory_documents::{Address, phase2},
-			memory_edit::{self as repo, Reader},
+		knowledge::{
+			models::memory_documents::MemoryDocument as Document,
+			repositories::{
+				access::Lease,
+				memory_documents::{Address, phase2},
+				memory_edit::{self as repo, Reader},
+			},
 		},
 	},
 	authorization::access::Access,
@@ -191,12 +194,20 @@ async fn apply(
 		scope: &scope,
 		path: &edit.path,
 	};
-	let existing = repo::lock(tx, &address).await?;
+	// These change what the index shows, so they rewrite it with the document.
+	let reindex = edit.operation != Operation::ProposeVerification
+		&& (matches!(
+			edit.operation,
+			Operation::Create | Operation::MarkSuperseded
+		) || edit.summary.is_some());
+	let known = address.find(&mut **tx, false).await?;
+	let inputs = repo::inputs(tx, &reader, &scope, known.as_ref()).await?;
+	let existing = repo::lock(tx, &address, known.as_ref(), reindex).await?;
 	let revision = existing.as_ref().map_or(0, |d| d.revision);
+	let unchanged =
+		known.map(|d| (d.id, d.revision)) == existing.as_ref().map(|d| (d.id, revision));
 	let mut doc = existing
 		.unwrap_or_else(|| address.new_document(DocumentKind::Topic, edit.path.as_str(), ""));
-	let active = repo::active(tx, &doc).await?;
-	let inputs = repo::inputs(tx, &reader, &scope, &doc, &active).await?;
 	let key = digest(&json!(edit.idempotency_key));
 	let receipt = &doc.metadata.0["receipts"][&key];
 	let section = edit.section();
@@ -215,10 +226,11 @@ async fn apply(
 			json!({"error":{"kind":"revision_conflict","current_revision":revision,"message":"Re-read the document and re-evaluate the change before retrying."}}),
 		);
 	}
-	let old = active.iter().find(|a| a.stable_section_id == section);
-	if doc.verification == "verified" && active.is_empty() {
-		return Err(Error::Forbidden);
+	let active = repo::active(tx, &doc, true).await?;
+	if !unchanged || !inputs.covers(tx, &doc, &active).await? {
+		return Err(changed());
 	}
+	let old = active.iter().find(|a| a.section == section);
 	let body = edit.preview(&doc.body, old.is_some(), Utc::now().date_naive())?;
 	if edit.operation == Operation::ProposeVerification {
 		let preview = Confirmation {
@@ -228,7 +240,7 @@ async fn apply(
 			stable_section_id: section,
 			before: edit.wording(&doc.body)?.into(),
 			exact_wording: edit.wording(&body)?.into(),
-			previous_applicability: old.map(|a| a.applicability.clone()),
+			previous_applicability: old.map(|a| a.row.applicability.clone()),
 			applicability: edit.applicability.clone(),
 			action: edit.proposal.unwrap_or(Proposal::Promote),
 			author: subject.clone(),
@@ -265,20 +277,20 @@ async fn apply(
 		// The binding lives only on the locked document, never in model arguments.
 		doc.metadata.0["pending_verification"][request.id.to_string()] =
 			json!(digest(&json!([run, grant, prompt])));
-		repo::save(tx, &doc).await?;
+		repo::save(&mut **tx, &doc).await?;
 		return Ok(json!({"human_request_id":request.id,"status":"pending_verification"}));
 	}
 	doc.body = body;
 	doc.revision = revision + 1;
 	repo::persist(tx, &mut doc, &reader, inputs, edit, None).await?;
-	if matches!(
-		edit.operation,
-		Operation::Create | Operation::MarkSuperseded
-	) || edit.summary.is_some()
-	{
+	if reindex {
 		phase2::rebuild_index(tx, tenant, &scope).await?;
 	}
 	Ok(json!({"document_id":doc.id,"revision":doc.revision,"section_id":section}))
+}
+
+fn changed() -> Error {
+	Error::Conflict("Memory changed. Re-read and propose the change again.".into())
 }
 
 /// Called inside the human.answer transaction, after authentication and the
@@ -339,14 +351,24 @@ pub(crate) async fn confirmed(
 		scope,
 		path: &edit.path,
 	};
-	let mut doc = repo::lock(tx, &address).await?.ok_or(Error::Forbidden)?;
-	if doc.id != preview.document_id
-		|| doc.revision != preview.revision
-		|| edit.expected_revision != doc.revision
-	{
-		return Err(Error::Conflict(
-			"Memory changed. Re-read and propose verification again.".into(),
-		));
+	let current = |doc: &Document| {
+		doc.id == preview.document_id
+			&& doc.revision == preview.revision
+			&& doc.revision == edit.expected_revision
+	};
+	let known = address
+		.find(&mut **tx, false)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	if !current(&known) {
+		return Err(changed());
+	}
+	let inputs = repo::inputs(tx, &reader, scope, Some(&known)).await?;
+	let mut doc = repo::lock(tx, &address, Some(&known), true)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	if !current(&doc) {
+		return Err(changed());
 	}
 	let bound = digest(&json!([request.run_id, grant, request.prompt]));
 	if doc.metadata.0["pending_verification"][request.id.to_string()] != bound
@@ -354,9 +376,11 @@ pub(crate) async fn confirmed(
 	{
 		return Err(Error::Forbidden);
 	}
-	let active = repo::active(tx, &doc).await?;
-	let inputs = repo::inputs(tx, &reader, scope, &doc, &active).await?;
-	let protected = active.iter().any(|a| a.stable_section_id == edit.section());
+	let active = repo::active(tx, &doc, true).await?;
+	if !inputs.covers(tx, &doc, &active).await? {
+		return Err(changed());
+	}
+	let protected = active.iter().any(|a| a.section == edit.section());
 	let body = edit.preview(&doc.body, protected, Utc::now().date_naive())?;
 	if edit.wording(&doc.body)? != preview.before || edit.wording(&body)? != preview.exact_wording {
 		return Err(Error::Forbidden);

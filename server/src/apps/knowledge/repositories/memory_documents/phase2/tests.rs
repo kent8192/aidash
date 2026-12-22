@@ -657,7 +657,9 @@ async fn index_ranks_verified_first_retires_overflow_pages_and_splits_in_place(
 	assert!(retired.revoked);
 
 	// 3. `scope_topic_hints` reads up to 200 (slug, title) pairs from INDEX.md.
-	let hints = scope_topic_hints(&mut tx, TENANT, &scope).await.unwrap();
+	let hints = scope_topic_hints(&mut tx, TENANT, &scope, &["alice".into()])
+		.await
+		.unwrap();
 	assert_eq!(hints[0].slug, "deploy-rules");
 	assert_eq!(hints[0].title, "Deploy Rules");
 	assert!(hints.iter().any(|h| h.slug == "large-runbook"));
@@ -681,7 +683,7 @@ async fn revise(tx: &mut Tx, doc: &mut Document, body: String) {
 async fn sections_stay_editable_after_synthesis_and_after_clearing(
 	#[future] database: DatabaseFixture,
 ) {
-	use aidash_domain::memory::edit::{Amend, block};
+	use aidash_domain::memory::edit::Amend;
 	let db = database.await;
 	let (pool, tenant) = setup(&db).await;
 	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
@@ -765,13 +767,22 @@ async fn sections_stay_editable_after_synthesis_and_after_clearing(
 		.await
 		.unwrap();
 	let body = doc.body.clone();
+	doc.metadata.0["confirmed"] = json!({amendment.id.to_string():"checks"});
 	revise(&mut tx, &mut doc, body).await;
 	tx.commit().await.unwrap();
 	sweep(&pool).await.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let mut doc = active(&mut tx, &target).await.unwrap();
-	assert!(doc.body.contains("[Verified] Run checks three times"));
-	assert!(doc.body.contains(&block("checks", before)));
+	let confirmed = format!(
+		"[Verified] Applies when: production\n{}",
+		block("checks", before)
+	);
+	assert!(doc.body.contains(&confirmed), "{}", doc.body);
+	assert_eq!(doc.body.matches(before).count(), 1, "{}", doc.body);
+	assert_eq!(
+		confirmed_sections(&doc),
+		BTreeMap::from([(amendment.id, "checks".to_owned())])
+	);
 	let row = active(&mut tx, &index).await.unwrap().body;
 	assert!(row.contains("[Verified] Run checks three times"), "{row}");
 
@@ -783,6 +794,7 @@ async fn sections_stay_editable_after_synthesis_and_after_clearing(
 		.await
 		.unwrap();
 	let body = doc.body.clone();
+	doc.metadata.0["confirmed"] = json!({});
 	revise(&mut tx, &mut doc, body).await;
 	tx.commit().await.unwrap();
 	sweep(&pool).await.unwrap();
@@ -892,7 +904,9 @@ async fn copied_titles_summaries_and_hints_follow_their_own_sources(
 	let rebuilt = active(&mut tx, &target).await.unwrap();
 	assert_eq!(rebuilt.title, "Runbook");
 	assert_eq!(rebuilt.metadata.0["summary"], "all steps");
-	let hints = scope_topic_hints(&mut tx, TENANT, &scope).await.unwrap();
+	let hints = scope_topic_hints(&mut tx, TENANT, &scope, &["alice".into()])
+		.await
+		.unwrap();
 	assert_eq!(hints.len(), 1);
 	assert_eq!(hints[0].title, "Runbook");
 
@@ -910,11 +924,64 @@ async fn copied_titles_summaries_and_hints_follow_their_own_sources(
 			.contains("Runbook")
 	);
 	assert!(
-		scope_topic_hints(&mut tx, TENANT, &scope)
+		scope_topic_hints(&mut tx, TENANT, &scope, &["alice".into()])
 			.await
 			.unwrap()
 			.is_empty()
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn hints_of_a_shared_index_follow_what_each_subject_may_read(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let mut refs = vec![];
+	for path in ["topics/open.md", "topics/closed.md"] {
+		let reference = typed_source(&mut tx, "tenant", false).await.unwrap();
+		episode(
+			&mut tx,
+			&job(MemoryScope::Tenant, path),
+			[reference].into(),
+			"shared note",
+		)
+		.await
+		.unwrap();
+		refs.push(reference);
+	}
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	withdraw(
+		&mut tx,
+		TENANT,
+		refs[1].source_id,
+		Kind::AccessLoss {
+			subject: "bob".into(),
+		},
+	)
+	.await
+	.unwrap();
+	for (subjects, wanted) in [
+		(vec!["carol"], vec!["closed", "open"]),
+		(vec!["bob"], vec!["open"]),
+		// Every subject in the chain has to be allowed to read a row.
+		(vec!["carol", "bob"], vec!["open"]),
+	] {
+		let subjects: Vec<String> = subjects.into_iter().map(str::to_owned).collect();
+		let mut slugs: Vec<_> = scope_topic_hints(&mut tx, TENANT, &MemoryScope::Tenant, &subjects)
+			.await
+			.unwrap()
+			.into_iter()
+			.map(|hint| hint.slug)
+			.collect();
+		slugs.sort();
+		assert_eq!(slugs, wanted, "{subjects:?}");
+	}
 }
 
 #[rstest]
@@ -928,10 +995,8 @@ async fn a_topic_split_by_an_earlier_release_stays_listed_and_is_rebuilt_in_plac
 	let target = job(scope.clone(), "topics/legacy.md");
 	let index = job(scope.clone(), INDEX_PATH);
 	let mut tx = pool.begin(&tenant).await.unwrap();
-	for (part, text) in [
-		("parts/0f-1.md", "first half"),
-		("parts/0f-2.md", "second half"),
-	] {
+	let parts = [1, 2].map(|n| format!("parts/{}-{n}.md", "0f".repeat(16)));
+	for (part, text) in parts.iter().zip(["first half", "second half"]) {
 		let kept = source(&mut tx).await.unwrap();
 		let mut doc = Address {
 			tenant: TENANT,
@@ -941,7 +1006,7 @@ async fn a_topic_split_by_an_earlier_release_stays_listed_and_is_rebuilt_in_plac
 		.row(DocumentKind::Topic, "Legacy", text);
 		doc.metadata = json!({
 			"topic":target.path, "split":true, "processed":1,
-			"redirects":{target.path.clone():"parts/0f-1.md"},
+			"redirects":{target.path.clone():parts[0]},
 			"edits":[("2026-11-01", text, [kept])]
 		})
 		.into();
@@ -953,8 +1018,8 @@ async fn a_topic_split_by_an_earlier_release_stays_listed_and_is_rebuilt_in_plac
 	}
 	rebuild_index(&mut tx, TENANT, &scope).await.unwrap();
 	let listed = active(&mut tx, &index).await.unwrap().body;
-	assert!(listed.contains("(parts/0f-1.md)"), "{listed}");
-	assert!(!listed.contains("parts/0f-2.md"), "{listed}");
+	assert!(listed.contains(&format!("({})", parts[0])), "{listed}");
+	assert!(!listed.contains(&parts[1]), "{listed}");
 	tx.commit().await.unwrap();
 
 	sweep(&pool).await.unwrap();
@@ -969,6 +1034,111 @@ async fn a_topic_split_by_an_earlier_release_stays_listed_and_is_rebuilt_in_plac
 	assert!(!listed.contains("parts/"), "{listed}");
 	tx.commit().await.unwrap();
 	assert_eq!(sweep(&pool).await.unwrap(), 0);
+
+	// A topic that somebody put under `parts/` is not such a leftover, not even
+	// once it is split. Another sweep finds nothing to do.
+	let own = job(scope.clone(), "parts/release.md");
+	let long = (0..180)
+		.map(|i| format!("step {i:03}: {}", "手順".repeat(36)))
+		.collect::<Vec<_>>()
+		.join("\n");
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let kept = source(&mut tx).await.unwrap();
+	episode(&mut tx, &own, [kept].into(), &long).await.unwrap();
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+	let split = job(scope.clone(), "parts/release-part2.md");
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let mut revisions = vec![];
+	for part in [&own, &split] {
+		revisions.push(active(&mut tx, part).await.unwrap().revision);
+	}
+	tx.commit().await.unwrap();
+	assert_eq!(sweep(&pool).await.unwrap(), 0);
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	for (part, revision) in [&own, &split].into_iter().zip(revisions) {
+		assert_eq!(active(&mut tx, part).await.unwrap().revision, revision);
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_confirmation_on_a_later_part_shows_on_the_first_one_at_once(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let kept = source(&mut tx).await.unwrap();
+	let mut parts = vec![];
+	for path in ["topics/release.md", "topics/release-part2.md"] {
+		let mut doc = Address {
+			tenant: TENANT,
+			scope: &scope,
+			path: &DocumentPath::parse(path).unwrap(),
+		}
+		.row(DocumentKind::Topic, "Release", &block("checks", "Sign off"));
+		doc.metadata = json!({"topic":"topics/release.md", "summary":"old summary"}).into();
+		Document::objects()
+			.insert_with_executor(&mut *tx, &doc)
+			.await
+			.unwrap();
+		parts.push(doc);
+	}
+	let mut amendment = Amendment {
+		id: Uuid::new_v4(),
+		tenant: TENANT.into(),
+		document: ForeignKeyField::new(),
+		document_id: parts[1].id,
+		stable_section_id: "checks".into(),
+		exact_wording: "Sign off".into(),
+		applicability: "production".into(),
+		author_subject: "alice".into(),
+		confirmed_by: "alice".into(),
+		confirmed_at: Utc::now(),
+		superseded_by: None,
+		inherited_provenance: vec![kept].into(),
+		erased_at: None,
+		cleared_at: None,
+		cleared_by: None,
+	};
+	Amendment::objects()
+		.insert_with_executor(&mut *tx, &amendment)
+		.await
+		.unwrap();
+	let listed = job(scope.clone(), INDEX_PATH);
+	for confirmed in [true, false] {
+		if !confirmed {
+			amendment.cleared_at = Some(Utc::now());
+			Amendment::objects()
+				.save_with_executor(&mut *tx, &amendment)
+				.await
+				.unwrap();
+		}
+		parts[1].metadata.0["confirmed"] = if confirmed {
+			json!({amendment.id.to_string():amendment.stable_section_id})
+		} else {
+			json!({})
+		};
+		Document::objects()
+			.save_with_executor(&mut *tx, &parts[1])
+			.await
+			.unwrap();
+		refresh_canonical(&mut tx, &parts[1]).await.unwrap();
+		rebuild_index(&mut tx, TENANT, &scope).await.unwrap();
+		let row = active(&mut tx, &listed).await.unwrap().body;
+		assert_eq!(row.contains("[Verified] Sign off"), confirmed, "{row}");
+		assert!(!row.contains("part2"), "{row}");
+	}
+	let first = documents(&mut tx, TENANT, vec![parts[0].id])
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(first.verification, "unverified");
+	// Its index row repeated the wording, so erasing the source reaches it.
+	assert!(sources(&mut tx, &first).await.unwrap().contains(&kept));
 }
 
 #[rstest]
