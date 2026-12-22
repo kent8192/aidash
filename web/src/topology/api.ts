@@ -193,7 +193,7 @@ export type TaskPlanSnapshot = {
     released: boolean;
   }[];
   results: { task: string; name: string; version: string; by: Confirmer }[];
-  /** Tasks that produced or used a Deliverable known to be wrong (ADR 0253). */
+  /** Tasks that used a Deliverable known to be wrong (ADR 0253). */
   tainted_tasks?: string[];
   /** A reader who may not see who reported the taint gets no reason. */
   confirmed_taints?: {

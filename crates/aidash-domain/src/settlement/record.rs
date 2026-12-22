@@ -115,6 +115,16 @@ impl SettlementId {
 		))
 	}
 
+	/// The settlement of a Queue Item nobody worked on when it ended. `team` is
+	/// the Thread of the team that owns the queue. An ended item stays ended, so
+	/// its place alone names the settlement.
+	pub fn for_unstarted_item(team: Uuid, queue: &str, item_id: &str) -> Self {
+		Self(Uuid::new_v5(
+			&SETTLEMENT_ID_NAMESPACE,
+			format!("unstarted:{team}:{}:{queue}:{item_id}", queue.len()).as_bytes(),
+		))
+	}
+
 	pub fn from_uuid(id: Uuid) -> Self {
 		Self(id)
 	}

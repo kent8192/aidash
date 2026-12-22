@@ -21,9 +21,10 @@ use aidash_domain::{
 	NewTask, RunControl, TaskStatus,
 	settlement::{
 		AttemptId, BoundaryFailure, DeliverableId, DeliverableKind, ExternalEffectAcknowledgement,
-		ForbiddenReason, NonEmptyReason, ProducedDeliverable, ProviderFailureCode,
-		QueueOutcomeCounts, RetryClass, RunDisposition, RunnerFailureCode, SettlementOutcome,
-		SettlementRecord, Sha256Digest, TerminalTransition, UnrecordedCallRecord,
+		ForbiddenReason, NonEmptyReason, PreStartTermination, ProducedDeliverable,
+		ProviderFailureCode, QueueOutcomeCounts, RetryClass, RunDisposition, RunnerFailureCode,
+		SettlementOutcome, SettlementRecord, Sha256Digest, TerminalTransition,
+		UnrecordedCallRecord,
 	},
 	threads::kanban::{Card as KanbanCard, Column as BoardColumn, Cursors},
 	topology::{
@@ -451,18 +452,25 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 	)
 	.await;
 	set_task_status(&mut tx, fold_tid, TaskStatus::Failed).await;
-	append_event(
-		&stream,
-		&mut tx,
-		&mut seq,
-		card_thread,
-		now,
-		"q1902:close",
+	// The host's own path closes the queue, as a stop does.
+	let mut team = crate::apps::identity::services::execution::conductor::journal::read(
+		&mut *tx,
+		subnode_thread.id,
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	team.change_in(
+		&env.store,
+		&mut *tx,
 		Change::QueuesClosed {
 			reason: "Conductor stopped Task".into(),
 		},
+		"q1902:close".into(),
 	)
-	.await;
+	.await
+	.unwrap();
+	seq = team.state.sequence;
 
 	let mut active_plan = ActivePlan::default();
 	active_plan.entries.insert(
@@ -624,6 +632,31 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 	assert_eq!(report.rollup.total, 7);
 	assert_eq!(report.rollup.failed, 5);
 	assert_eq!(report.rollup.cancelled, 1);
+	// Its end is on record too, once, and is not taken for the end of the Root.
+	assert_eq!(report.outcomes.cancelled, 1);
+	let mut tx = env.begin().await;
+	let id = SettlementId::for_unstarted_item(queue.team, "ocr", "item-6");
+	let record = settlement_repo::by_id_in(tx.as_mut(), &env.tenant, id)
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(matches!(
+		record.outcome(),
+		SettlementOutcome::PreStartTermination {
+			end: PreStartTermination::QueueItem { item_id, .. }
+		} if item_id == "item-6"
+	));
+	let root = lineage::root_task_id_of_thread_in(tx.as_mut(), &env.tenant, card_thread)
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(
+		settlement_repo::latest_for_task_in(tx.as_mut(), root)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	tx.commit().await.unwrap();
 	assert_eq!(report.failed.len(), 5);
 	assert!(
 		report

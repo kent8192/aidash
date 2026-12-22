@@ -1036,7 +1036,49 @@ fn check_pinned_binding(
 	Ok(())
 }
 
+/// A Queue Item that ended while it waited, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnstartedEnd {
+	pub queue: String,
+	pub item: String,
+	pub reason: Option<String>,
+}
+
 impl State {
+	/// The Queue Items that wait here and have ended in `next` although no
+	/// attempt was under way. An open attempt answers for such an end through its
+	/// Item Task; nothing else answers for these. A waiting item can only be
+	/// cancelled: [`Change::Settled`] refuses one that does not run.
+	pub fn ended_unstarted(&self, next: &State) -> Vec<UnstartedEnd> {
+		let mut ended = Vec::new();
+		for (name, queue) in &self.queues {
+			let Some(after) = next.queues.get(name) else {
+				continue;
+			};
+			for (id, item) in &queue.state.items {
+				if item.status != QueueItemStatus::Pending {
+					continue;
+				}
+				let Some(now) = after.state.items.get(id) else {
+					continue;
+				};
+				let attempts = queue.attempts.get(id).filter(|all| !all.is_empty());
+				let under_way = match attempts {
+					Some(all) => all.values().any(|attempt| !attempt.item_task_ended),
+					None => item.child_task_id.is_some(),
+				};
+				if now.status == QueueItemStatus::Cancelled && !under_way {
+					ended.push(UnstartedEnd {
+						queue: name.clone(),
+						item: id.clone(),
+						reason: now.error.clone(),
+					});
+				}
+			}
+		}
+		ended
+	}
+
 	pub fn apply(&mut self, event: &Event) -> Result<(), Refusal> {
 		*self = self.clone().appended(event)?;
 		Ok(())

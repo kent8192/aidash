@@ -1321,7 +1321,17 @@ proptest! {
 		}
 		let orphan_task = s.members["b"].task;
 		let scope = if orphaned { Stop::Orphaned(orphan_task) } else { Stop::Subnode };
+		let before = s.clone();
 		let (_, effects) = accept_with_effects(&mut s, stop(scope));
+
+		// Only item 2 ended without an attempt that answers for it.
+		let unstarted: Vec<_> = before
+			.ended_unstarted(&s)
+			.into_iter()
+			.map(|end| (end.queue, end.item))
+			.collect();
+		prop_assert_eq!(unstarted, vec![("q".to_owned(), "2".to_owned())]);
+		prop_assert!(s.ended_unstarted(&s).is_empty());
 
 		// Unstarted item 2 has no Item Task and produces no CancelItemTask.
 		prop_assert_eq!(s.queues["q"].state.items["2"].status, Status::Cancelled);

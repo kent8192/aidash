@@ -13,7 +13,10 @@ use super::{abandoned_children_in, by_attempt_in, by_id_in, latest_for_task_in, 
 use crate::{
 	Error, Result,
 	apps::execution::models::{Invocation, invocation_records::invocation_id_for_key},
-	apps::workspaces::repositories::{goals, lineage::outputs},
+	apps::workspaces::repositories::{
+		goals,
+		lineage::{self, outputs},
+	},
 	database::{contention, native, query_as},
 };
 use aidash_domain::{
@@ -26,9 +29,9 @@ use aidash_domain::{
 		AbandonedChildRecord, AdoptedVerdictRef, AttemptEvidence, AttemptId, CancelReason,
 		NonEmptyReason, PreStartDisposition, PreStartTermination, RunDisposition, SettlementId,
 		SettlementOutcome, SettlementRecord, TerminalTargetState, TerminalTransition,
-		UnrecordedCallRecord,
+		UnrecordedCallRecord, UnstartedItemDisposition,
 	},
-	topology::work_queue::QueueItemStatus,
+	topology::{journal::UnstartedEnd, work_queue::QueueItemStatus},
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
@@ -1135,6 +1138,51 @@ pub(crate) async fn freeze_in(
 	.execute(tx)
 	.await?;
 	Ok(frozen)
+}
+
+/// Store how Queue Items ended that nobody worked on, in the transaction that
+/// journals their end. They have no Task, so the Root Task of their team holds
+/// the rows, and the readers of a Task's own end leave them out.
+pub(crate) async fn end_unstarted_items_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	team: Uuid,
+	ended: &[UnstartedEnd],
+	parent_ended: bool,
+	at: DateTime<Utc>,
+) -> Result<()> {
+	let root = lineage::owning_root_task_id_of_thread_in(&mut *tx, tenant, team)
+		.await?
+		.ok_or_else(|| Error::Internal("the team of a Work Queue has no Root Task".into()))?;
+	for end in ended {
+		let reason = if parent_ended {
+			CancelReason::ParentEnded
+		} else {
+			CancelReason::ConductorStopped {
+				reason: lineage::format_reason_or_default(
+					end.reason.as_deref().unwrap_or_default(),
+					"The Card no longer needs this work.",
+				),
+			}
+		};
+		let transition = TerminalTransition::from_settlement(SettlementRecord::new(
+			SettlementId::for_unstarted_item(team, &end.queue, &end.item),
+			SettlementOutcome::PreStartTermination {
+				end: PreStartTermination::QueueItem {
+					queue: end.queue.clone(),
+					item_id: end.item.clone(),
+					disposition: UnstartedItemDisposition::Cancelled { reason },
+				},
+			},
+			Vec::new(),
+			Vec::new(),
+			Vec::new(),
+			None,
+			at,
+		)?)?;
+		record_in(&mut *tx, tenant, root, &transition).await?;
+	}
+	Ok(())
 }
 
 /// Commit the end that `transition` names, for a state machine that yields the

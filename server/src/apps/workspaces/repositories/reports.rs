@@ -649,6 +649,24 @@ pub(crate) async fn collect(
 		BTreeMap::new()
 	};
 
+	// An item that ended while it waited has no Task to find its end by.
+	let mut waited = Vec::new();
+	if detail == Detail::Facts {
+		for (card, rows) in cards.iter().zip(&shown) {
+			for (key, &thread) in &rows.queues {
+				for (queue, runtime) in &card.teams[key].runtime.queues {
+					let items = runtime.state.items.iter();
+					waited.extend(
+						items
+							.filter(|(_, item)| item.status == QueueItemStatus::Cancelled)
+							.map(|(id, _)| SettlementId::for_unstarted_item(thread, queue, id)),
+					);
+				}
+			}
+		}
+	}
+	let waited = settlement::by_ids_in(&mut **access.tx, &tenant, &waited).await?;
+
 	let threads: Vec<Uuid> = cards.iter().map(|card| card.thread).collect();
 	let origins = lineage::lineage_roots_in(&mut **access.tx, &tenant, &threads).await?;
 	let roots: Vec<Uuid> = origins.values().copied().collect();
@@ -739,10 +757,14 @@ pub(crate) async fn collect(
 						&current,
 					);
 					any_tainted |= tainted;
-					let facts = item
-						.child_task_id
-						.filter(|_| detail == Detail::Facts && item.status.is_terminal())
-						.and_then(&facts)
+					let facts = waited
+						.get(&SettlementId::for_unstarted_item(thread, queue, id))
+						.map(|end| SettlementFacts::new(end, &[]))
+						.or_else(|| {
+							item.child_task_id
+								.filter(|_| detail == Detail::Facts && item.status.is_terminal())
+								.and_then(&facts)
+						})
 						.filter(|facts| explains(state, facts));
 					if let Some(facts) = &facts {
 						out.outcomes.record(facts);

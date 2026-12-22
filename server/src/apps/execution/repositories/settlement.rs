@@ -335,6 +335,14 @@ pub(crate) async fn by_attempt_in(
 	decoded(payload)
 }
 
+/// Leaves out the Queue Items that ended without a Task of their own: their
+/// rows are kept under the Root Task, whose end they are not.
+fn ends_the_task() -> reinhardt::query::SimpleExpr {
+	Expr::col("attempt_id")
+		.is_not_null()
+		.or(Expr::col("queue_item_id").is_null())
+}
+
 pub(crate) async fn latest_for_task_in(
 	tx: &mut dyn TransactionExecutor,
 	task_id: Uuid,
@@ -344,6 +352,7 @@ pub(crate) async fn latest_for_task_in(
 			.column(Alias::new("payload"))
 			.from(Alias::new("execution_task_settlements"))
 			.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+			.and_where(ends_the_task())
 			.order_by(Alias::new("settled_at"), Order::Desc)
 			.order_by(Alias::new("created_at"), Order::Desc)
 			.limit(1)
@@ -448,6 +457,7 @@ pub(crate) async fn latest_of_tasks_in(
 			.from(Alias::new("execution_task_settlements"))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
+			.and_where(ends_the_task())
 			.order_by(Alias::new("task_id"), Order::Asc)
 			.order_by(Alias::new("settled_at"), Order::Desc)
 			.order_by(Alias::new("created_at"), Order::Desc)
@@ -467,6 +477,34 @@ pub(crate) async fn latest_of_tasks_in(
 		))
 	})
 	.collect()
+}
+
+/// The settlements among `ids` that exist.
+pub(crate) async fn by_ids_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	ids: &[SettlementId],
+) -> Result<BTreeMap<SettlementId, SettlementRecord>> {
+	if ids.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	let payloads: Vec<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("payload"))
+			.from(Alias::new("execution_task_settlements"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("id").is_in(ids.iter().map(|id| Expr::value(id.as_uuid()))))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(tx)
+	.await?;
+	payloads
+		.into_iter()
+		.map(|payload| {
+			let record: SettlementRecord = serde_json::from_value(payload)?;
+			Ok((record.id(), record))
+		})
+		.collect()
 }
 
 /// How many attempts of a Task failed, counted per Run that settled them.

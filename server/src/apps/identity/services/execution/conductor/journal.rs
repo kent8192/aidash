@@ -978,9 +978,34 @@ impl Saved {
 		{
 			Append::Written(event, notices, effects) => {
 				let previous_work = self.state.work.clone();
-				self.state
-					.apply(&event)
-					.map_err(|why| Error::Internal(format!("Invalid committed change: {why:?}")))?;
+				let next =
+					self.state.clone().appended(&event).map_err(|why| {
+						Error::Internal(format!("Invalid committed change: {why:?}"))
+					})?;
+				// An item with a Task is settled where that Task ends.
+				let ended = self.state.ended_unstarted(&next);
+				if !ended.is_empty() {
+					let parent = matches!(
+						&event.change,
+						Change::Stopped {
+							scope: journal::Stop::Parent,
+							..
+						} | Change::GuardedStop {
+							scope: journal::Stop::Parent,
+							..
+						}
+					);
+					crate::apps::execution::repositories::settlement::terminal::end_unstarted_items_in(
+						&mut *tx,
+						&stream.tenant,
+						stream.subnode,
+						&ended,
+						parent,
+						event.at,
+					)
+					.await?;
+				}
+				self.state = next;
 				// A wake, cost or Run binding can be interleaved with item routing.
 				// Only transitions that actually changed shared work may refresh it.
 				if changed(&self.state.work, &previous_work)? {
