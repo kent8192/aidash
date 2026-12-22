@@ -793,7 +793,21 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 	)
 	.await;
 
+	// The durable revocations of the attempts: `released` says that the
+	// generation of the row was revoked.
+	let revocations = ProbeTable::create(
+		&db,
+		"leased_settlement_revocation_probe",
+		&[releasable, newer_gen, dispatched],
+	)
+	.await;
+
 	let mut seed = pool.begin(&scope).await.unwrap();
+	// Generation 1 was revoked before generation 2 began.
+	revocations
+		.update_row(&mut *seed, newer_gen, 1, "reserved_never_dispatched", true)
+		.await
+		.unwrap();
 	table
 		.update_row(&mut *seed, newer_gen, 2, "reserved_never_dispatched", false)
 		.await
@@ -815,7 +829,7 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 			max_attempts: 2,
 			first: Duration::from_millis(10),
 			cap: Duration::from_millis(20),
-			budget: Duration::from_millis(120),
+			budget: Duration::from_millis(500),
 		},
 		lock_reserve: Duration::from_millis(20),
 		max_lock_timeout: Duration::from_millis(60),
@@ -870,6 +884,47 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 		}
 	};
 
+	let decisions = std::sync::Mutex::new(Vec::new());
+	// Persist the revocation in a transaction of its own, or find the one a prior
+	// call persisted, and only then report that the attempt never left.
+	let revoke = |id: Uuid, deadline: SettlementDeadline| {
+		let pool = pool.clone();
+		let scope = scope.clone();
+		let (table, revocations, decisions) = (&table, &revocations, &decisions);
+		async move {
+			let mut tx = pool.begin(&scope).await?;
+			lock_row_with_deadline(
+				&mut *tx,
+				&deadline,
+				"fence_probe",
+				LockResource::Threads,
+				revocations.name(),
+				"id",
+				id,
+				LockMode::Update,
+				&mut None,
+			)
+			.await?;
+			let revoked = revocations.read_row_in(&mut *tx, id).await?;
+			let attempt = table.read_row_in(&mut *tx, id).await?;
+			let decision = if revoked.released && revoked.generation == 1 {
+				RevocationDecision::AlreadyRevokedNeverDispatched
+			} else if attempt.generation == 1
+				&& attempt.dispatch_state == "reserved_never_dispatched"
+			{
+				revocations
+					.update_row(&mut *tx, id, 1, &attempt.dispatch_state, true)
+					.await?;
+				RevocationDecision::RevokedNeverDispatched
+			} else {
+				RevocationDecision::Retain(RetentionReason::FenceMismatch)
+			};
+			tx.commit().await?;
+			decisions.lock().unwrap().push(decision);
+			Ok::<_, Error>(decision)
+		}
+	};
+
 	// Busy row defers release on 55P03 without marking released.
 	let holder = RowLockHolder::hold_probe(
 		&pool,
@@ -887,7 +942,7 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 		AttemptState::ReservedNeverDispatched,
 		OutcomeInquirySupport::Unsupported,
 		short_policy,
-		|_| async { Ok(RevocationDecision::RevokedNeverDispatched) },
+		|deadline| revoke(releasable, deadline),
 		|proof, deadline| apply_fenced_release(releasable, proof, deadline),
 	)
 	.await
@@ -897,6 +952,13 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 		ReconciliationOutcome::DeferredForNextSweep { .. }
 	));
 	assert!(!table.read_row(&pool, &scope, releasable).await.released);
+	assert!(
+		revocations
+			.read_row(&pool, &scope, releasable)
+			.await
+			.released,
+		"the revocation outlives the deferred release"
+	);
 	holder.release().await;
 
 	// Next sweep releases the proven-never-dispatched row.
@@ -907,7 +969,7 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 		AttemptState::ReservedNeverDispatched,
 		OutcomeInquirySupport::Unsupported,
 		short_policy,
-		|_| async { Ok(RevocationDecision::AlreadyRevokedNeverDispatched) },
+		|deadline| revoke(releasable, deadline),
 		|proof, deadline| apply_fenced_release(releasable, proof, deadline),
 	)
 	.await
@@ -919,6 +981,14 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 		}
 	);
 	assert!(table.read_row(&pool, &scope, releasable).await.released);
+	assert_eq!(
+		*decisions.lock().unwrap(),
+		[
+			RevocationDecision::RevokedNeverDispatched,
+			RevocationDecision::AlreadyRevokedNeverDispatched,
+		],
+		"the next sweep reads the revocation back instead of making it again"
+	);
 
 	// Stale generation fence must never release generation 2.
 	let retained = reconcile_unpaid_release(
@@ -928,7 +998,7 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 		AttemptState::ReservedNeverDispatched,
 		OutcomeInquirySupport::Unsupported,
 		short_policy,
-		|_| async { Ok(RevocationDecision::AlreadyRevokedNeverDispatched) },
+		|deadline| revoke(newer_gen, deadline),
 		|proof, deadline| apply_fenced_release(newer_gen, proof, deadline),
 	)
 	.await
@@ -950,7 +1020,7 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 		AttemptState::DispatchedOutcomeUnknown,
 		OutcomeInquirySupport::Unsupported,
 		short_policy,
-		|_| async { Ok(RevocationDecision::RevokedNeverDispatched) },
+		|deadline| revoke(dispatched, deadline),
 		|proof, deadline| apply_fenced_release(dispatched, proof, deadline),
 	)
 	.await
@@ -963,6 +1033,27 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 		}
 	);
 	assert!(!table.read_row(&pool, &scope, dispatched).await.released);
+	assert!(
+		!revocations
+			.read_row(&pool, &scope, dispatched)
+			.await
+			.released,
+		"an attempt that may have left is never revoked"
+	);
+}
+
+#[test]
+fn a_repeated_escalation_logs_in_full_once_per_attempt() {
+	let subject = Uuid::now_v7();
+	let report = |generation| {
+		repeated_escalation(
+			"repeated_escalation_probe",
+			&sample_fence(subject, generation),
+		)
+	};
+	assert_eq!(report(1), Report::First);
+	assert_eq!(report(1), Report::Quiet);
+	assert_eq!(report(2), Report::First, "a new attempt is a new failure");
 }
 
 #[rstest]

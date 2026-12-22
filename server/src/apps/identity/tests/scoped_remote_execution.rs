@@ -8170,6 +8170,74 @@ async fn a_cross_node_producer_cycle_terminates_and_still_requires_receiver_auth
 	p.close().await;
 }
 
+/// #2016: a reservation asks for a budget while it holds its attempt, so a
+/// budget that another attempt is charging refuses it. That refusal must delay the
+/// reservation, not abort the attempt.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_busy_budget_delays_a_reservation_without_aborting_its_attempt(
+	#[future(awt)]
+	#[with(true, true)]
+	scoped_pair: Pair,
+) {
+	use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+	let p = scoped_pair;
+	let request: Uuid = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("request_id"))
+			.from(Alias::new("generation_budgets"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(p.b.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let mut other = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::query_one(
+		other.as_mut(),
+		LockResource::GenerationBudgets,
+		vec![LockKey::Uuid(request)],
+		LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("request_id"))
+			.from(Alias::new("generation_budgets"))
+			.and_where(Expr::col("request_id").eq(Expr::value(request)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	let dispatches = async || -> Vec<String> {
+		sqlx::query_scalar(
+			&Query::select()
+				.column(Alias::new("state"))
+				.from(Alias::new("generation_remote_dispatches"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(p.b.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	let release = async {
+		// The attempt is recorded before its budget is asked for.
+		while dispatches().await.is_empty() {
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+		other.rollback().await.unwrap();
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(180), async {
+		tokio::join!(step_to_model_request(&p, 1), release)
+	})
+	.await
+	.expect("the reservation goes on once the budget is free");
+	let states = dispatches().await;
+	assert!(
+		!states.is_empty() && states.iter().all(|state| state != "ABORTED"),
+		"{states:?}"
+	);
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn generated_home_allowance_failure_releases_only_predispatch_receiver_reservations(

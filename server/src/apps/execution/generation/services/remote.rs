@@ -3,9 +3,15 @@
 pub(crate) mod dispatch;
 #[path = "remote/protocol.rs"]
 pub(crate) mod protocol;
-use crate::{Result, authorization::access::Access, store::Store};
+use crate::{
+	Result,
+	authorization::access::Access,
+	database::retry::{Bounded, transient_bounded},
+	store::Store,
+};
 pub use aidash_domain::generation::remote::Ancestor;
 pub(crate) use aidash_domain::generation::remote::{Finalization, Purpose, Reserved, Usage};
+use std::time::Duration;
 
 pub(crate) async fn lineage(access: &mut Access, node: &str) -> Result<Vec<Ancestor>> {
 	aidash_application::generation::reservation::lineage(
@@ -15,19 +21,43 @@ pub(crate) async fn lineage(access: &mut Access, node: &str) -> Result<Vec<Ances
 	.await
 	.map_err(Into::into)
 }
+/// How long a reservation waits out other attempts on the same budget.
+const RESERVATION_RETRY: Bounded = Bounded {
+	max_attempts: 8,
+	first: Duration::from_millis(25),
+	cap: Duration::from_millis(250),
+	budget: Duration::from_secs(5),
+};
+
+/// Reserve in a transaction of its own. That transaction holds the attempt before
+/// the budgets, so a budget another attempt is charging refuses it instead of
+/// making it wait. This is the owner that starts it over: a caller that saw the
+/// refusal would abort an attempt that nothing forbids. A repeat is safe, because
+/// the attempt and its digest identify a reservation that was saved already.
 pub(crate) async fn reserve(
 	access: &mut Access,
 	store: &Store,
 	usage: &Usage,
 ) -> Result<Vec<Reserved>> {
 	let tenancy = access.tenancy()?;
-	aidash_application::generation::reservation::reserve(
-		&mut crate::bootstrap::generation_usage_authority_scope(access),
-		&crate::bootstrap::generation_reservation_repository(store, tenancy),
-		usage,
+	let repository = &crate::bootstrap::generation_reservation_repository(store, tenancy);
+	// Attempts run one after another; the mutex only lends `access` to each.
+	let access = &tokio::sync::Mutex::new(access);
+	transient_bounded(
+		"generation_reservation",
+		RESERVATION_RETRY,
+		|_| async move {
+			let mut access = access.lock().await;
+			aidash_application::generation::reservation::reserve(
+				&mut crate::bootstrap::generation_usage_authority_scope(&mut access),
+				repository,
+				usage,
+			)
+			.await
+			.map_err(Into::into)
+		},
 	)
 	.await
-	.map_err(Into::into)
 }
 /// Called only by the bound dispatcher's authenticated finalization path.
 pub(crate) async fn finalize(store: &Store, usage: &Usage, result: &Finalization) -> Result<()> {

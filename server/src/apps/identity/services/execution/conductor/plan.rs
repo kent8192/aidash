@@ -1652,7 +1652,7 @@ async fn require_approvals(access: &mut Access, root: Uuid, tasks: &[&PlannedTas
 		}
 	}
 	for task in tasks {
-		if let Some(approval) = task.approvals.iter().find(|id| !approved.contains(id)) {
+		if let Some(approval) = task.approvals.iter().find(|id| !approved.contains(*id)) {
 			return Err(Error::Refused(format!(
 				"Task {} requires current approval {approval} on this Card.",
 				task.id

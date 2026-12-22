@@ -16,8 +16,12 @@
 #![allow(dead_code)] // PRs 8–10 migrate leased workflow callers onto this module (#2016).
 
 use crate::{Error, Result};
+use aidash_application::repeats::{Repeats, Report};
 use reinhardt::db::backends::TransactionExecutor;
-use std::time::Duration;
+use std::{
+	sync::{LazyLock, Mutex},
+	time::Duration,
+};
 use uuid::Uuid;
 
 /// Default short settlement retry policy (matching `work_queues/judge.rs`).
@@ -1192,6 +1196,19 @@ where
 	}
 }
 
+/// A sweep meets the same escalated attempt on every pass (ADR 0195: a repeated
+/// warning is keyed). A new generation is a new attempt and logs in full.
+fn repeated_escalation(stage: &'static str, fence: &AttemptFence) -> Report {
+	static SEEN: LazyLock<Mutex<Repeats>> = LazyLock::new(Default::default);
+	SEEN.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.failed(
+			stage,
+			&format!("{}:{}", fence.subject_id(), fence.generation()),
+			std::time::Instant::now(),
+		)
+}
+
 /// Reconcile an unpaid leased attempt safely (ADR 0233 §1 & §2.3):
 /// 1. Escalate dispatched/outcome-unknown attempts without outcome inquiry to
 ///    explicit Intervention without ever calling `atomic_revoke` or `apply_release`.
@@ -1223,14 +1240,28 @@ where
 	if let Escalation::Intervention(reason) = evaluate_crash_recovery(state, inquiry) {
 		record_release_decision(stage, "escalated_intervention", reason.as_str());
 		record_reconcile(stage, "retained");
-		tracing::warn!(
-			stage,
-			subject = %fence.subject_id(),
-			generation = fence.generation(),
-			state = state.as_str(),
-			reason = reason.as_str(),
-			"escalating outcome-unknown leased attempt to intervention without re-dispatch"
-		);
+		let subject = fence.subject_id();
+		let generation = fence.generation();
+		match repeated_escalation(stage, &fence) {
+			Report::First => tracing::warn!(
+				stage,
+				%subject,
+				generation,
+				state = state.as_str(),
+				reason = reason.as_str(),
+				"escalating outcome-unknown leased attempt to intervention without re-dispatch"
+			),
+			Report::Summary { repeats, since } => tracing::warn!(
+				stage,
+				%subject,
+				generation,
+				repeats,
+				seconds = since.as_secs(),
+				reason = reason.as_str(),
+				"outcome-unknown leased attempt still waits for intervention"
+			),
+			Report::Quiet => {}
+		}
 		return Ok(ReconciliationOutcome::EscalatedIntervention { fence, reason });
 	}
 	let started = tokio::time::Instant::now();
