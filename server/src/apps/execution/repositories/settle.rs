@@ -535,10 +535,9 @@ async fn effect_failed(
 		);
 	}
 	let mut tx = store.pool.begin(scope).await?;
-	if !CardHead::lock(&mut *tx, card).await? {
-		tx.rollback().await?;
-		return Ok(());
-	}
+	// A deleted Card has no head to lock, but its effect is still tried, so its
+	// failure still counts. The update locks the row itself.
+	CardHead::lock(&mut *tx, card).await?;
 	native::query(&update.to_string(PostgresQueryBuilder))
 		.execute(&mut *tx)
 		.await?;

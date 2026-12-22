@@ -192,6 +192,47 @@ async fn a_fresh_process_settles_a_request_left_behind(#[future(awt)] database: 
 	);
 }
 
+/// A deleted Card has no head to lock, and its broken stop effect still counts
+/// each failure: the writer gives up on it instead of retrying for ever.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_deleted_cards_broken_stop_effect_is_given_up(#[future(awt)] database: DatabaseFixture) {
+	database.tenant("acme").await;
+	let store = store(&database).await;
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let card = store
+		.create_thread(&scope, "alice", "Deleted Card")
+		.await
+		.unwrap()
+		.id;
+	let effect = Uuid::new_v4();
+	let driver = store.pool.fixture_driver();
+	sqlx::query(
+		"INSERT INTO card_effects (id, tenant, card_id, position, effect) \
+		 VALUES ($1, 'acme', $2, 0, '{\"no_such_effect\":{}}')",
+	)
+	.bind(effect)
+	.bind(card)
+	.execute(driver)
+	.await
+	.unwrap();
+	sqlx::query("UPDATE threads SET deleted_at = now() WHERE id = $1")
+		.bind(card)
+		.execute(driver)
+		.await
+		.unwrap();
+
+	settle::drain(&store, &scope, card).await;
+
+	let (failures, given_up): (i32, bool) =
+		sqlx::query_as("SELECT failures, failed_at IS NOT NULL FROM card_effects WHERE id = $1")
+			.bind(effect)
+			.fetch_one(driver)
+			.await
+			.unwrap();
+	assert_eq!((failures, given_up), (3, true));
+}
+
 /// Only the request a Run names owns its Settle Wait: neither another
 /// generation's row nor one the Card Writer gave up on backs the save.
 #[rstest::rstest]
