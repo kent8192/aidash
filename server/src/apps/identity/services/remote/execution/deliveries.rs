@@ -145,6 +145,7 @@ fn key(input_key: &str) -> Result<()> {
 
 /// Stage a delivery's manifest. A repeat finds the delivery by its key and answers from it.
 pub(crate) async fn prepare(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: DeliveryOpen,
@@ -175,12 +176,19 @@ pub(crate) async fn prepare(
 			if tool == "completion_attachments" {
 				use crate::apps::execution::repositories::capacity_limits;
 				let scope = aidash_application::tenancy::TenancyScope::tenant(&admission.tenant)?;
-				let mut tx = f.store.pool.begin(&scope).await?;
-				let limits =
-					capacity_limits::effective(&mut *tx, &admission.tenant, &f.store.capacity)
+				f.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let limits = capacity_limits::effective(
+							&mut **tx,
+							&admission.tenant,
+							&f.store.capacity,
+						)
 						.await?;
-				limits.check_completion_attachments(input.files.len(), bytes)?;
-				tx.commit().await?;
+						limits.check_completion_attachments(input.files.len(), bytes)?;
+						Ok(())
+					})
+					.await?;
 			}
 			delivery::description(
 				id,

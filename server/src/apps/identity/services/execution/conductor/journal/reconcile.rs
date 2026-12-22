@@ -381,11 +381,15 @@ pub(crate) async fn reconcile_subnode(
 		}
 		let mut grants_settled = true;
 		for grant in stop.grants {
-			grants_settled &=
-				crate::apps::identity::repositories::home_execution::stop_planned_grant(
-					f, &tenant, grant,
-				)
-				.await?;
+			grants_settled &= crate::database::provider_io::run_owner(
+				crate::database::provider_io::run_root(async |outside| {
+					crate::apps::identity::repositories::home_execution::stop_planned_grant(
+						outside, f, &tenant, grant,
+					)
+					.await
+				}),
+			)
+			.await?;
 		}
 		if !grants_settled {
 			continue;

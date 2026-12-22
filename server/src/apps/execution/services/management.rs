@@ -186,14 +186,22 @@ impl HarnessManagement {
 		let f = self.runtime.clone();
 
 		if let Some(scope) = scoped(&f, actor) {
-			let state = scope
-				.state(
-					crate::apps::federation::peer::services::identity::publication(&f).await?,
-					&f,
-					query.node.as_deref(),
-					query.events_before,
-				)
-				.await?;
+			let deployment =
+				crate::apps::federation::peer::services::identity::publication(&f).await?;
+			let state = crate::database::provider_io::run_owner(
+				crate::database::provider_io::run_root(async |outside| {
+					scope
+						.state(
+							outside,
+							deployment,
+							&f,
+							query.node.as_deref(),
+							query.events_before,
+						)
+						.await
+				}),
+			)
+			.await?;
 			return crate::marketplace::state_response(&scope.store, &scope.identity, state).await;
 		}
 		// A Deployment Administrator holds no Tenant authority (#484, #301): the
@@ -299,28 +307,41 @@ impl HarnessManagement {
 	}
 	pub(crate) async fn run_subnodes(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 	) -> Result<Vec<crate::apps::execution::serializers::subnodes::SubnodeView>> {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		crate::apps::identity::services::execution::subnodes::list(&self.runtime, &identity, id)
-			.await
+		crate::apps::identity::services::execution::subnodes::list(
+			outside,
+			&self.runtime,
+			&identity,
+			id,
+		)
+		.await
 	}
 	pub(crate) async fn dissolve_subnode(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 	) -> Result<crate::apps::execution::serializers::subnodes::Dissolved> {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		crate::apps::identity::services::execution::subnodes::dissolve(&self.runtime, &identity, id)
-			.await
+		crate::apps::identity::services::execution::subnodes::dissolve(
+			outside,
+			&self.runtime,
+			&identity,
+			id,
+		)
+		.await
 	}
 	pub(crate) async fn run_control(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 		input: ControlInput,
@@ -362,7 +383,7 @@ impl HarnessManagement {
 				ManagementAction::Cancel
 			}
 		};
-		management::control(f, actor, id, RunManagementInput { action }).await
+		management::control(outside, f, actor, id, RunManagementInput { action }).await
 	}
 	/// The caller's Runs that an Account suspension paused. A Deployment
 	/// Administrator has no Runs of its own and is refused, as on resume.
@@ -437,8 +458,20 @@ impl HarnessManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		interaction::message_keyed(&f, &identity, id, &input.content, input.idempotency_key)
-			.await?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				interaction::message_keyed(
+					outside,
+					&f,
+					&identity,
+					id,
+					&input.content,
+					input.idempotency_key,
+				)
+				.await
+			},
+		))
+		.await?;
 		Ok(SentResponse { sent: true })
 	}
 	pub(crate) async fn human_answer(
@@ -451,7 +484,10 @@ impl HarnessManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		interaction::answer(&f, &identity, id, response).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| interaction::answer(outside, &f, &identity, id, response).await,
+		))
+		.await
 	}
 	pub(crate) async fn setting_answer(
 		&self,
@@ -462,7 +498,12 @@ impl HarnessManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		interaction::setting_answer(&self.runtime, &identity, id, input).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				interaction::setting_answer(outside, &self.runtime, &identity, id, input).await
+			},
+		))
+		.await
 	}
 	pub(crate) async fn events(&self, actor: Actor, q: EventQuery) -> Result<Response> {
 		let f = self.runtime.clone();
@@ -470,7 +511,14 @@ impl HarnessManagement {
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);
 		};
-		let page = scope.events_with_cursor(q.after, q.thread_id, 500).await?;
+		let page = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				scope
+					.events_with_cursor(outside, q.after, q.thread_id, 500)
+					.await
+			},
+		))
+		.await?;
 		let cursor = page.cursor;
 		let mut response =
 			crate::marketplace::events::response(&scope.store, &scope.identity, page).await?;

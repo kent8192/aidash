@@ -42,6 +42,7 @@ pub(crate) async fn admission(
 }
 
 pub(crate) async fn context(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &crate::domain::Run,
 	tenancy: &TenancyScope,
@@ -122,17 +123,13 @@ pub(crate) async fn context(
 	{
 		return Err(Error::RemoteSemantic(Failure::ProviderContract));
 	}
-	let mut tx = f.store.pool.begin(tenancy).await?;
-	let value = persist_reply_in(
-		&f.store,
-		&mut tx,
-		run.id,
-		&operation,
-		&receipt,
-		prepared.fence,
-	)
-	.await?;
-	tx.commit().await?;
+	let value = f
+		.store
+		.pool
+		.scoped_with(outside, tenancy, async |tx| {
+			persist_reply_in(&f.store, tx, run.id, &operation, &receipt, prepared.fence).await
+		})
+		.await?;
 	Ok(Some(value))
 }
 

@@ -537,17 +537,23 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 	.await
 	.unwrap();
 	let created = serde_json::to_value(
-		management
-			.complete_authorization(
-				alpha_actor.clone(),
-				"alpha".into(),
-				Provider::Openrouter,
-				Target::Connect { id: Uuid::now_v7() },
-				canary,
-				&"verifier".into(),
-			)
-			.await
-			.unwrap(),
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				management
+					.complete_authorization(
+						outside,
+						alpha_actor.clone(),
+						"alpha".into(),
+						Provider::Openrouter,
+						Target::Connect { id: Uuid::now_v7() },
+						canary,
+						&"verifier".into(),
+					)
+					.await
+			}),
+		)
+		.await
+		.unwrap(),
 	)
 	.unwrap();
 	assert!(!created.to_string().contains(canary));
@@ -627,31 +633,43 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 	assert_eq!(disclosed["id"], id);
 	assert!(!disclosed.to_string().contains(canary));
 	let second = serde_json::to_value(
-		management
-			.complete_authorization(
-				alpha_actor.clone(),
-				"alpha".into(),
-				Provider::Openrouter,
-				Target::Connect { id: Uuid::now_v7() },
-				canary,
-				&"verifier".into(),
-			)
-			.await
-			.unwrap(),
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				management
+					.complete_authorization(
+						outside,
+						alpha_actor.clone(),
+						"alpha".into(),
+						Provider::Openrouter,
+						Target::Connect { id: Uuid::now_v7() },
+						canary,
+						&"verifier".into(),
+					)
+					.await
+			}),
+		)
+		.await
+		.unwrap(),
 	)
 	.unwrap();
 	assert!(!second.to_string().contains(canary));
 	assert!(matches!(
-		management
-			.complete_authorization(
-				alpha_actor.clone(),
-				"alpha".into(),
-				Provider::Openrouter,
-				Target::Connect { id: Uuid::now_v7() },
-				canary,
-				&"verifier".into(),
-			)
-			.await,
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				management
+					.complete_authorization(
+						outside,
+						alpha_actor.clone(),
+						"alpha".into(),
+						Provider::Openrouter,
+						Target::Connect { id: Uuid::now_v7() },
+						canary,
+						&"verifier".into(),
+					)
+					.await
+			}),
+		)
+		.await,
 		Err(AuthorizationFailure {
 			error: aidash_server::Error::Conflict(_),
 			key_settings_url: None,
@@ -747,20 +765,26 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 		.unwrap();
 	assert_eq!(response.status_code(), 409);
 	let rotated = serde_json::to_value(
-		management
-			.complete_authorization(
-				alpha_actor.clone(),
-				"alpha".into(),
-				Provider::Openrouter,
-				Target::Reconnect {
-					id: Uuid::parse_str(id).unwrap(),
-					expected_revision: revision,
-				},
-				canary,
-				&"verifier".into(),
-			)
-			.await
-			.unwrap(),
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				management
+					.complete_authorization(
+						outside,
+						alpha_actor.clone(),
+						"alpha".into(),
+						Provider::Openrouter,
+						Target::Reconnect {
+							id: Uuid::parse_str(id).unwrap(),
+							expected_revision: revision,
+						},
+						canary,
+						&"verifier".into(),
+					)
+					.await
+			}),
+		)
+		.await
+		.unwrap(),
 	)
 	.unwrap();
 	assert!(!rotated.to_string().contains(canary));
@@ -3571,35 +3595,47 @@ async fn subject_mutations_return_committed_results_when_decision_audit_fails(
 	let mut tx = f.database.owner_connection.begin().await.unwrap();
 	tx.execute(&statement, vec![]).await.unwrap();
 	tx.commit().await.unwrap();
-	let created = management
-		.complete_authorization(
-			actor.clone(),
-			"alpha".into(),
-			Provider::Openrouter,
-			Target::Connect { id: Uuid::now_v7() },
-			"valid-provider-key-1234",
-			&"verifier".into(),
-		)
-		.await
-		.unwrap()
-		.provider_credential;
+	let created = aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			management
+				.complete_authorization(
+					outside,
+					actor.clone(),
+					"alpha".into(),
+					Provider::Openrouter,
+					Target::Connect { id: Uuid::now_v7() },
+					"valid-provider-key-1234",
+					&"verifier".into(),
+				)
+				.await
+		}),
+	)
+	.await
+	.unwrap()
+	.provider_credential;
 	let id = created.id;
 	assert_eq!(created.revision, 2);
-	let rotated = management
-		.complete_authorization(
-			actor,
-			"alpha".into(),
-			Provider::Openrouter,
-			Target::Reconnect {
-				id,
-				expected_revision: created.revision,
-			},
-			"rotated-provider-key-5678",
-			&"verifier".into(),
-		)
-		.await
-		.unwrap()
-		.provider_credential;
+	let rotated = aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			management
+				.complete_authorization(
+					outside,
+					actor,
+					"alpha".into(),
+					Provider::Openrouter,
+					Target::Reconnect {
+						id,
+						expected_revision: created.revision,
+					},
+					"rotated-provider-key-5678",
+					&"verifier".into(),
+				)
+				.await
+		}),
+	)
+	.await
+	.unwrap()
+	.provider_credential;
 	assert_eq!(rotated.revision, 3);
 	let binding = assert_json(
 		subject
@@ -3777,17 +3813,23 @@ async fn failed_subject_creates_preserve_the_operation_error_and_durable_allow_a
 		runtime.store.provider_credentials = Some(service.clone());
 		let management = Management { runtime };
 		let canary = "failed-create-key-material-canary-9a72";
-		let failure = management
-			.complete_authorization(
-				actor.clone(),
-				"alpha".into(),
-				Provider::Openrouter,
-				Target::Connect { id: Uuid::now_v7() },
-				canary,
-				&"verifier".into(),
-			)
-			.await
-			.unwrap_err();
+		let failure = aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				management
+					.complete_authorization(
+						outside,
+						actor.clone(),
+						"alpha".into(),
+						Provider::Openrouter,
+						Target::Connect { id: Uuid::now_v7() },
+						canary,
+						&"verifier".into(),
+					)
+					.await
+			}),
+		)
+		.await
+		.unwrap_err();
 		// The provider already issued the key, so its settings page survives.
 		assert!(failure.key_settings_url.is_some());
 		let error = failure.error;

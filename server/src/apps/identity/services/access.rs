@@ -729,6 +729,28 @@ impl Access {
 			action: action.into(),
 		}
 	}
+	/// Open an `Access` transaction under `outside`, returning `Ok(None)` when
+	/// opening fails without an unconfirmed physical disposal (ADR 0234).
+	pub(crate) async fn scoped_if_available<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<Option<T>> {
+		Self::scoped_with_setup(
+			outside,
+			async || match Self::begin_with_lock(store, identity, false).await {
+				Ok(access) => Ok(Some(access)),
+				Err(error) if crate::database::native::is_unconfirmed_disposal(&error) => {
+					Err(error)
+				}
+				Err(_) => Ok(None),
+			},
+			work,
+		)
+		.await
+	}
+
 	/// Open an `Access` transaction under `outside`, run `work`, commit on `Ok`
 	/// or roll back (preserving durable denials) on `Err`, and confirm physical
 	/// transaction disposal before running any post-commit hooks on `outside`

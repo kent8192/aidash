@@ -368,16 +368,22 @@ pub(super) async fn subject_actor(
 			.await
 			.unwrap();
 	for (id, version) in entries {
-		let _ = authorization
-			.set_catalog(
-				"acme",
-				&aidash_domain::nodes::NodeName::derived("acme"),
-				&EntityRef { id, version },
-				0,
-				true,
-				"fixture",
-			)
-			.await;
+		let _ = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				authorization
+					.set_catalog(
+						outside,
+						"acme",
+						&aidash_domain::nodes::NodeName::derived("acme"),
+						&EntityRef { id, version },
+						0,
+						true,
+						"fixture",
+					)
+					.await
+			},
+		))
+		.await;
 	}
 	let issued = authorization
 		.issue_credential("acme", subject, 3600, "fixture")

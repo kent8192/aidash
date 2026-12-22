@@ -555,10 +555,16 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 		.unwrap()
 		.pop()
 		.unwrap();
-	let error = node_purge::run_step(
-		&d.federation.store,
-		&claimed,
-		aidash_domain::nodes::deletion::PurgeStep::FIRST,
+	let error = aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			node_purge::run_step(
+				outside,
+				&d.federation.store,
+				&claimed,
+				aidash_domain::nodes::deletion::PurgeStep::FIRST,
+			)
+			.await
+		}),
 	)
 	.await
 	.unwrap_err();
@@ -578,9 +584,13 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	tokio::fs::remove_file(&path).await.unwrap();
 	tokio::fs::create_dir(&path).await.unwrap();
 	assert!(
-		node_purge::purge_node(&d.federation.store, claimed)
-			.await
-			.is_err()
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				node_purge::purge_node(outside, &d.federation.store, claimed).await
+			}),
+		)
+		.await
+		.is_err()
 	);
 
 	assert_eq!(d.count(&format!("SELECT count(*) FROM node_deletions WHERE id='{deletion}' AND purge_step='capability_objects' AND purge_failures=1 AND purge_lease IS NULL AND purge_after>clock_timestamp()+interval '29 days'")).await,1);
@@ -598,9 +608,13 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 		.unwrap();
 
 	for claimed in node_purge::claim(&d.federation.store).await.unwrap() {
-		node_purge::purge_node(&d.federation.store, claimed)
-			.await
-			.unwrap();
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				node_purge::purge_node(outside, &d.federation.store, claimed).await
+			}),
+		)
+		.await
+		.unwrap();
 	}
 
 	assert_eq!(
@@ -1096,13 +1110,33 @@ async fn node_purge_fences_expired_claimants_and_yields_to_interstep_tenant_dele
 		.unwrap();
 	assert_ne!(old.purge_lease, fresh.purge_lease);
 	assert!(
-		node_purge::run_step(&d.federation.store, &old, PurgeStep::CapabilityObjects)
-			.await
-			.is_err()
-	);
-	node_purge::run_step(&d.federation.store, &fresh, PurgeStep::CapabilityObjects)
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				node_purge::run_step(
+					outside,
+					&d.federation.store,
+					&old,
+					PurgeStep::CapabilityObjects,
+				)
+				.await
+			}),
+		)
 		.await
-		.unwrap();
+		.is_err()
+	);
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			node_purge::run_step(
+				outside,
+				&d.federation.store,
+				&fresh,
+				PurgeStep::CapabilityObjects,
+			)
+			.await
+		}),
+	)
+	.await
+	.unwrap();
 	let (status, response) = d
 		.as_deployment_administrator(
 			"POST",
@@ -1112,9 +1146,13 @@ async fn node_purge_fences_expired_claimants_and_yields_to_interstep_tenant_dele
 		.await;
 	assert_eq!(status, 200, "{response}");
 	assert!(
-		node_purge::run_step(&d.federation.store, &fresh, PurgeStep::Rows)
-			.await
-			.is_err()
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				node_purge::run_step(outside, &d.federation.store, &fresh, PurgeStep::Rows).await
+			}),
+		)
+		.await
+		.is_err()
 	);
 	assert_eq!(
 		d.count(&format!("SELECT count(*) FROM nodes WHERE name='{target}'"))
@@ -1277,9 +1315,13 @@ async fn node_purge_starts_only_from_a_committed_request_or_due_deadline(
 	assert_eq!(claimed.len(), 1);
 	assert_eq!(claimed[0].purge_after, before);
 	assert_eq!(claimed[0].purge_step.as_deref(), Some("capability_objects"));
-	node_purge::purge_node(&d.federation.store, claimed[0].clone())
-		.await
-		.unwrap();
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed[0].clone()).await
+		}),
+	)
+	.await
+	.unwrap();
 	assert_eq!(
 		d.count(&format!("SELECT count(*) FROM nodes WHERE name='{node}'"))
 			.await,
@@ -1530,9 +1572,13 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 		.unwrap()
 		.pop()
 		.unwrap();
-	let error = node_purge::purge_node(&d.federation.store, claimed)
-		.await
-		.unwrap_err();
+	let error = aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed).await
+		}),
+	)
+	.await
+	.unwrap_err();
 	if blocker == "gate" {
 		assert!(
 			matches!(error, aidash_server::Error::TransactionPending),
@@ -1616,9 +1662,13 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 		let mut claimed = node_purge::claim(&d.federation.store).await.unwrap();
 		assert_eq!(claimed.len(), 1);
 		assert_eq!(claimed[0].id, deletion);
-		node_purge::purge_node(&d.federation.store, claimed.pop().unwrap())
-			.await
-			.unwrap();
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				node_purge::purge_node(outside, &d.federation.store, claimed.pop().unwrap()).await
+			}),
+		)
+		.await
+		.unwrap();
 		assert!(!blob_path(storage.path(), &tenant, file).exists());
 		assert_eq!(
 			d.count(&format!(
@@ -1696,9 +1746,13 @@ async fn node_purge_drains_mutual_reads_and_invalidates_body_caches_while_preser
 	let mut claimed = node_purge::claim(&d.federation.store).await.unwrap();
 	assert_eq!(claimed.len(), 2);
 	let first = claimed.remove(claimed.iter().position(|r| r.node == target).unwrap());
-	node_purge::purge_node(&d.federation.store, first)
-		.await
-		.unwrap();
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, first).await
+		}),
+	)
+	.await
+	.unwrap();
 	assert!(!blob_path(storage.path(), &tenant, work[0].1).exists());
 	assert_eq!(
 		tokio::fs::read(blob_path(storage.path(), &tenant, work[1].1))
@@ -1728,9 +1782,13 @@ async fn node_purge_drains_mutual_reads_and_invalidates_body_caches_while_preser
 		1
 	);
 	assert_eq!(d.count(&format!("SELECT count(*) FROM semantic_remote_operations WHERE id='{sibling_journal}' AND state='INVALIDATED' AND receipt IS NULL")).await, 1);
-	node_purge::purge_node(&d.federation.store, claimed.pop().unwrap())
-		.await
-		.unwrap();
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed.pop().unwrap()).await
+		}),
+	)
+	.await
+	.unwrap();
 	assert!(!blob_path(storage.path(), &tenant, work[1].1).exists());
 	for table in [
 		"memory_remote_reads",
@@ -1887,9 +1945,13 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 			.unwrap()
 			.pop()
 			.unwrap();
-		node_purge::purge_node(&d.federation.store, claimed)
-			.await
-			.unwrap();
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				node_purge::purge_node(outside, &d.federation.store, claimed).await
+			}),
+		)
+		.await
+		.unwrap();
 		assert!(!blob_path(storage.path(), &tenant, file).exists());
 		assert_eq!(
 			d.count(&format!("SELECT count(*) FROM threads WHERE id='{thread}'"))
@@ -2006,9 +2068,13 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 		.unwrap()
 		.pop()
 		.unwrap();
-	node_purge::purge_node(&d.federation.store, claimed)
-		.await
-		.unwrap();
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed).await
+		}),
+	)
+	.await
+	.unwrap();
 	sqlx::query(
 		"UPDATE node_deletions SET purged_at=clock_timestamp()-interval '366 days' WHERE id=$1",
 	)
@@ -2165,9 +2231,13 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 		.unwrap()
 		.pop()
 		.unwrap();
-	node_purge::purge_node(&d.federation.store, claimed)
-		.await
-		.unwrap();
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed).await
+		}),
+	)
+	.await
+	.unwrap();
 	let exclusive_digest = aidash_server::capabilities::objects::digest(exclusive);
 	let shared_digest = aidash_server::capabilities::objects::digest(shared);
 	let path = |digest: &str| {

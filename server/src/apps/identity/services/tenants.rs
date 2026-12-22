@@ -15,7 +15,7 @@ use crate::apps::identity::serializers::tenants::{
 };
 use crate::apps::identity::services::http_auth::bearer;
 use crate::apps::workspaces::serializers::tasks::PageQuery;
-use crate::authorization::{access::NativeAccess, identity::Actor};
+use crate::authorization::identity::Actor;
 use crate::database::native::Pool;
 use crate::federation::Federation;
 use crate::http::validate;
@@ -266,6 +266,7 @@ impl Tenants {
 	/// a browser Mapping, in the transaction that checks the authority.
 	pub(crate) async fn relabel(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -279,41 +280,42 @@ impl Tenants {
 		if identity.tenant != tenant {
 			return Err(Error::Forbidden);
 		}
-		let mut access = NativeAccess::begin(&self.runtime.store, &identity).await?;
-		let resource = Resource {
-			tenant: tenant.clone(),
-			kind: "tenant".into(),
-			id: tenant.clone(),
-			attributes: json!({}),
-		};
-		if let Err(error) = access.require(&resource, TENANT_UPDATE).await {
-			return access.finish(Err(error)).await;
-		}
-		let result = async {
-			let (tx, _) = access.tenant_transaction();
-			let label = tenants::relabel(tx, &tenant, &input.label).await?;
-			AdministrationActor::Identity {
-				identity: origin.identity_id,
-				mapping: origin.mapping_id,
-			}
-			.record(
-				tx,
-				AdministrationEvent {
-					action: TENANT_UPDATE,
-					identity: None,
-					registration: None,
-					mapping: None,
-					tenant: Some(&tenant),
-					// The event concerns the Tenant; who acted is in the actor.
-					subject: None,
-					invitation: None,
-				},
-			)
-			.await?;
-			Ok::<_, Error>(label)
-		}
-		.await;
-		let label = access.finish(result).await?;
+		let label = crate::authorization::access::Access::scoped(
+			outside,
+			&self.runtime.store,
+			&identity,
+			async |access| {
+				let resource = Resource {
+					tenant: tenant.clone(),
+					kind: "tenant".into(),
+					id: tenant.clone(),
+					attributes: json!({}),
+				};
+				access.require(&resource, TENANT_UPDATE).await?;
+				let tx = access.tx.as_mut();
+				let label = tenants::relabel(tx, &tenant, &input.label).await?;
+				AdministrationActor::Identity {
+					identity: origin.identity_id,
+					mapping: origin.mapping_id,
+				}
+				.record(
+					tx,
+					AdministrationEvent {
+						action: TENANT_UPDATE,
+						identity: None,
+						registration: None,
+						mapping: None,
+						tenant: Some(&tenant),
+						// The event concerns the Tenant; who acted is in the actor.
+						subject: None,
+						invitation: None,
+					},
+				)
+				.await?;
+				Ok(label)
+			},
+		)
+		.await?;
 		Ok(TenantLabel {
 			name: tenant,
 			label,

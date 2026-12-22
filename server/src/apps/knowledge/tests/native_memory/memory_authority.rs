@@ -168,22 +168,27 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		id: node.node.to_string(),
 		version: "1".into(),
 	};
-	let conversation = aidash_server::authorization::interaction::conversation(
-		&f,
-		identity,
-		aidash_application::threads::ConversationRequest {
-			task_model: None,
-			title: "Conversation",
-			request: "Delegate research",
-			goal: None,
-			target: &target,
-			target_kind: "node",
-			node: None,
-			scratch_space_id: None,
-		},
-	)
-	.await
-	.unwrap();
+	let conversation =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::authorization::interaction::conversation(
+				outside,
+				&f,
+				identity,
+				aidash_application::threads::ConversationRequest {
+					task_model: None,
+					title: "Conversation",
+					request: "Delegate research",
+					goal: None,
+					target: &target,
+					target_kind: "node",
+					node: None,
+					scratch_space_id: None,
+				},
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 	aidash_server::authorization::execution::delegate(
 		&f,
 		identity,

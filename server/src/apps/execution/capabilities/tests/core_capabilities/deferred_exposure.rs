@@ -850,20 +850,24 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 		)
 		.await
 		.unwrap();
-	aidash_server::authorization::Authorization {
-		pool: d.c.f.store.pool.clone(),
-	}
-	.set_catalog(
-		"globex",
-		&aidash_domain::nodes::NodeName::derived("globex"),
-		&aidash_server::registry::EntityRef {
-			id: "zebra-foreign".into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: d.c.f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"globex",
+			&aidash_domain::nodes::NodeName::derived("globex"),
+			&aidash_server::registry::EntityRef {
+				id: "zebra-foreign".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	const FORGED: [&str; 5] = [

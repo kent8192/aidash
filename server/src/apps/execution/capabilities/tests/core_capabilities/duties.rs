@@ -4240,17 +4240,21 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 		id: board_id.clone(),
 		version: "1.0.0".into(),
 	};
-	aidash_server::authorization::Authorization {
-		pool: c.f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&board_ref,
-		0,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: c.f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&board_ref,
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let Actor::Subject(identity) = (Authorization {

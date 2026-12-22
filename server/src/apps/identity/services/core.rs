@@ -57,9 +57,20 @@ impl Authorization {
 		bundle: PolicyBundle,
 		actor: &str,
 	) -> Result<Snapshot> {
-		Ok(crate::bootstrap::authorization(self.pool.clone())
-			.replace(tenant, expected_revision, bundle, actor)
-			.await?)
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let actor = actor.to_owned();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				crate::bootstrap::authorization(pool)
+					.replace(outside, &tenant, expected_revision, bundle, &actor)
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?;
+		output.apply_refusal_note();
+		Ok(output.value?)
 	}
 
 	pub(crate) async fn load(
@@ -183,15 +194,37 @@ impl Authorization {
 	}
 
 	pub async fn evaluate(&self, tenant: &str, input: &Evaluation) -> Result<Decision> {
-		Ok(crate::bootstrap::authorization(self.pool.clone())
-			.evaluate(tenant, input)
-			.await?)
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let input = input.clone();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				crate::bootstrap::authorization(pool)
+					.evaluate(outside, &tenant, &input)
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?;
+		output.apply_refusal_note();
+		Ok(output.value?)
 	}
 
 	pub async fn simulate(&self, tenant: &str, input: &Evaluation) -> Result<Decision> {
-		Ok(crate::bootstrap::authorization(self.pool.clone())
-			.simulate(tenant, input)
-			.await?)
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let input = input.clone();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				crate::bootstrap::authorization(pool)
+					.simulate(outside, &tenant, &input)
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?;
+		output.apply_refusal_note();
+		Ok(output.value?)
 	}
 
 	pub async fn revisions(&self, tenant: &str, after: i64, limit: i64) -> Result<Vec<Value>> {

@@ -923,20 +923,24 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 	assert_eq!(status, 201, "{sibling}");
 	let sibling_name =
 		aidash_domain::nodes::NodeName::parse(sibling["name"].as_str().unwrap()).unwrap();
-	aidash_server::authorization::Authorization {
-		pool: scenario.runtime.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&sibling_name,
-		&aidash_domain::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"fixture",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: scenario.runtime.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&sibling_name,
+			&aidash_domain::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"fixture",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (status, registered) = common::post(

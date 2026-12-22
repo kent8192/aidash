@@ -34,7 +34,11 @@ impl RegistryManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let entries = catalog::list(&f.store, &identity, &search).await?;
+		let entries =
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| catalog::list(outside, &f.store, &identity, &search).await,
+			))
+			.await?;
 		crate::marketplace::registry_response(&f.store, &identity, entries, false).await
 	}
 	pub(crate) async fn registry_get(
@@ -46,7 +50,12 @@ impl RegistryManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let entry = catalog::get(&f.store, &identity, &EntityRef { id, version }).await?;
+		let entry = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				catalog::get(outside, &f.store, &identity, &EntityRef { id, version }).await
+			}),
+		)
+		.await?;
 		crate::marketplace::registry_response(&f.store, &identity, vec![entry], true).await
 	}
 	/// The versions in the subject's Tenant it may read, each with its approval

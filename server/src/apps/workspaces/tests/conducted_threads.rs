@@ -50,13 +50,18 @@ async fn ended_card_accepts_one_reopen_decision_and_preserves_the_root(
 	let app = endpoint.await;
 	let token = tenant_token(&app.runtime.store, "acme").await;
 	let threads = service(&app, &token).await;
-	let (thread, root) = threads
-		.open_conducted(
-			"Trip",
-			"Plan the trip",
-			None,
-			&app.runtime.config.scratch_policy,
-		)
+	let (thread, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(
+					outside,
+					"Trip",
+					"Plan the trip",
+					None,
+					&app.runtime.config.scratch_policy,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	let path = format!("/api/nodes/{}/kanban", thread.node);
@@ -67,17 +72,21 @@ async fn ended_card_accepts_one_reopen_decision_and_preserves_the_root(
 		json!(thread.id)
 	);
 	assert!(
-		threads
-			.create_task(
-				thread.id,
-				&serde_json::from_value(
-					json!({"title":"Second","description":"Second","requirements":{},"dependencies":[]})
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.create_task(
+					outside,
+					thread.id,
+					&serde_json::from_value(
+						json!({"title":"Second","description":"Second","requirements":{},"dependencies":[]}),
+					)
+					.unwrap(),
+					None,
 				)
-				.unwrap(),
-				None
-			)
-			.await
-			.is_err()
+				.await
+		}))
+		.await
+		.is_err()
 	);
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let store = &app.runtime.store;
@@ -144,17 +153,26 @@ async fn ended_card_accepts_one_reopen_decision_and_preserves_the_root(
 	)
 	.await;
 	assert_eq!(status, 409, "{body}");
-	let (followup, _) = threads
-		.open_conducted(
-			"Follow up",
-			&format!("Read @T-{}", ended["number"]),
-			None,
-			&app.runtime.config.scratch_policy,
-		)
+	let (followup, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(
+					outside,
+					"Follow up",
+					&format!("Read @T-{}", ended["number"]),
+					None,
+					&app.runtime.config.scratch_policy,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(
-		threads.request_references(followup.id).await.unwrap()[0]
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.request_references(outside, followup.id).await
+		}))
+		.await
+		.unwrap()[0]
 			.final_answer
 			.as_deref(),
 		Some("Book the ferry.")
@@ -173,15 +191,23 @@ async fn ended_card_accepts_one_reopen_decision_and_preserves_the_root(
 		.await;
 		assert_eq!(status, 200, "{posted}");
 		let message = serde_json::from_value(posted["message"]["id"].clone()).unwrap();
-		threads
-			.decide_reopen(thread.id, message, reason)
-			.await
-			.unwrap();
-		assert!(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			threads
-				.decide_reopen(thread.id, message, reason)
+				.decide_reopen(outside, thread.id, message, reason)
 				.await
-				.is_err()
+		}))
+		.await
+		.unwrap();
+		assert!(
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					threads
+						.decide_reopen(outside, thread.id, message, reason)
+						.await
+				}
+			))
+			.await
+			.is_err()
 		);
 	}
 	let seen = app.runtime.store.task(&scope, root.id).await.unwrap();
@@ -218,8 +244,12 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	let alice = service(&app, &token).await;
 	let threads = service(&app, &bob).await;
 	let policy = &app.runtime.config.scratch_policy;
-	let (private, _) = alice
-		.open_conducted("Private", "Secret request", None, policy)
+	let (private, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			alice
+				.open_conducted(outside, "Private", "Secret request", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	let (status, body) = request(
@@ -284,12 +314,20 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	)
 	.await;
 	assert_eq!(hidden_snapshot.0, missing_snapshot.0);
-	let unavailable = threads
-		.open_conducted("ref", &format!("See @T-{hidden}"), None, policy)
+	let unavailable =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "ref", &format!("See @T-{hidden}"), None, policy)
+				.await
+		}))
 		.await
 		.unwrap_err();
-	let absent = threads
-		.open_conducted("ref", "See @T-999999", None, policy)
+	let absent =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "ref", "See @T-999999", None, policy)
+				.await
+		}))
 		.await
 		.unwrap_err();
 	assert_eq!(unavailable.to_string(), absent.to_string());
@@ -302,8 +340,12 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (public, _) = alice
-		.open_conducted("Public", "Shared request", None, policy)
+	let (public, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			alice
+				.open_conducted(outside, "Public", "Shared request", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	let (_, board) = request(&app, &bob, "GET", &path, Value::Null).await;
@@ -336,15 +378,19 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 		assert_eq!(status, 400, "{body}");
 	}
 
-	threads
-		.open_conducted(
-			"ref",
-			&format!("See @T-{}", cards[0]["number"]),
-			None,
-			policy,
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		threads
+			.open_conducted(
+				outside,
+				"ref",
+				&format!("See @T-{}", cards[0]["number"]),
+				None,
+				policy,
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 }
 
 // #724: a named space lists the Cards each member may read, a Card the member
@@ -368,8 +414,12 @@ async fn a_named_space_lists_readable_cards_and_a_deleted_space_refuses_reopenin
 	let bob = subject_credential(store, "acme", "bob").await;
 	let alice = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
-	let (private, root) = alice
-		.open_conducted("Private", "Secret request", None, policy)
+	let (private, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			alice
+				.open_conducted(outside, "Private", "Secret request", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	let (status, body) = request(
@@ -381,8 +431,12 @@ async fn a_named_space_lists_readable_cards_and_a_deleted_space_refuses_reopenin
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (shared, _) = alice
-		.open_conducted("Shared", "Shared request", None, policy)
+	let (shared, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			alice
+				.open_conducted(outside, "Shared", "Shared request", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	let (status, space) = request(
@@ -542,11 +596,27 @@ async fn archive_keeps_references_until_the_current_tenant_retention_expires(
 	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
+	let t1 = threads.clone();
+	let p1 = policy.clone();
+	let t2 = threads.clone();
+	let p2 = policy.clone();
 	let (a, b) = tokio::join!(
-		threads.open_conducted("Older", "古い依頼", None, policy),
-		threads.open_conducted("Still open", "Continue", None, policy)
+		tokio::spawn(async move {
+			aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+				t1.open_conducted(outside, "Older", "古い依頼", None, &p1)
+					.await
+			}))
+			.await
+		}),
+		tokio::spawn(async move {
+			aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+				t2.open_conducted(outside, "Still open", "Continue", None, &p2)
+					.await
+			}))
+			.await
+		})
 	);
-	let ((thread, root), (open, _)) = (a.unwrap(), b.unwrap());
+	let ((thread, root), (open, _)) = (a.unwrap().unwrap(), b.unwrap().unwrap());
 	let path = format!("/api/nodes/{}/kanban", thread.node);
 	let (_, board) = request(&app, &token, "GET", &path, Value::Null).await;
 	let cards = board["planning"]["cards"].as_array().unwrap();
@@ -590,11 +660,26 @@ async fn archive_keeps_references_until_the_current_tenant_retention_expires(
 	let (_, board) = request(&app, &token, "GET", &path, Value::Null).await;
 	assert!(board["ended"]["cards"].as_array().unwrap().is_empty());
 	assert_eq!(board["planning"]["cards"][0]["thread_id"], json!(open.id));
-	let (with_ref, _) = threads
-		.open_conducted("Followup", &format!("See @T-{number}"), None, policy)
+	let (with_ref, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(
+					outside,
+					"Followup",
+					&format!("See @T-{number}"),
+					None,
+					policy,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
-	let snapshots = threads.request_references(with_ref.id).await.unwrap();
+	let snapshots =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.request_references(outside, with_ref.id).await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(snapshots[0].request.as_deref(), Some("古い依頼"));
 	assert_eq!(snapshots[0].title, "Older");
 	assert!(snapshots[0].final_answer.is_none());
@@ -626,13 +711,28 @@ async fn archive_keeps_references_until_the_current_tenant_retention_expires(
 	}))
 	.await
 	.unwrap();
-	assert!(threads.snapshot(thread.id).await.is_err());
-	assert!(threads.snapshot(open.id).await.is_ok());
 	assert!(
-		threads
-			.open_conducted("Gone", &format!("See @T-{number}"), None, policy)
-			.await
-			.is_err()
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.snapshot(outside, thread.id).await
+		}))
+		.await
+		.is_err()
+	);
+	assert!(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.snapshot(outside, open.id).await
+		}))
+		.await
+		.is_ok()
+	);
+	assert!(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Gone", &format!("See @T-{number}"), None, policy)
+				.await
+		}))
+		.await
+		.is_err()
 	);
 }
 
@@ -647,9 +747,18 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
-	let direct = threads.create("Direct", None, None, policy).await.unwrap();
-	let (conducted, root) = threads
-		.open_conducted("Failed", "Try", None, policy)
+	let direct =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.create(outside, "Direct", None, None, policy).await
+		}))
+		.await
+		.unwrap();
+	let (conducted, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Failed", "Try", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	store
@@ -670,14 +779,24 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 	assert_eq!(failed["thread_id"], json!(conducted.id));
 	assert!(failed["closed_at"].is_null());
 	let input = serde_json::from_value(json!({"title":"First","description":"Request"})).unwrap();
-	let prior = threads.create_task(direct.id, &input, None).await.unwrap();
+	let prior =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.create_task(outside, direct.id, &input, None).await
+		}))
+		.await
+		.unwrap();
 	store
 		.abandon_task(&scope, prior.id, prior.revision, "Ended")
 		.await
 		.unwrap();
 	let (_, board) = request(&app, &token, "GET", &path, Value::Null).await;
 	assert_eq!(board["ended"]["cards"][0]["thread_id"], json!(direct.id));
-	let next = threads.create_task(direct.id, &input, None).await.unwrap();
+	let next =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.create_task(outside, direct.id, &input, None).await
+		}))
+		.await
+		.unwrap();
 	assert_ne!(next.id, prior.id);
 	let cursor = failed["number"].as_i64().unwrap();
 	let (status, board) = request(
@@ -716,10 +835,13 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 	.await;
 	assert_eq!(status, 200, "{posted}");
 	let request_id = serde_json::from_value(posted["message"]["id"].clone()).unwrap();
-	threads
-		.decide_reopen(conducted.id, request_id, None)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		threads
+			.decide_reopen(outside, conducted.id, request_id, None)
+			.await
+	}))
+	.await
+	.unwrap();
 	let reopened = store.task(&scope, root.id).await.unwrap();
 	assert_eq!(reopened.status, aidash_domain::TaskStatus::Open);
 	assert!(reopened.owner.is_none());
@@ -727,8 +849,12 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 		json!({"title":"Continue", "description":"Follow up on the request", "parent_id":root.id}),
 	)
 	.unwrap();
-	let child = threads
-		.create_task(conducted.id, &followup, None)
+	let child =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.create_task(outside, conducted.id, &followup, None)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(child.parent_id, Some(root.id));
@@ -801,20 +927,28 @@ async fn planning_cursor_continues_after_fifty_readable_cards(#[future] endpoint
 	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
-	let (oldest, _) = threads
-		.open_conducted("First", "First request", None, policy)
+	let (oldest, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "First", "First request", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	for number in 2..=51 {
-		threads
-			.open_conducted(
-				&format!("Request {number}"),
-				"Plan it",
-				Some(&oldest.node),
-				policy,
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(
+					outside,
+					&format!("Request {number}"),
+					"Plan it",
+					Some(&oldest.node),
+					policy,
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	}
 	let path = format!("/api/nodes/{}/kanban", oldest.node);
 	let (status, first) = request(&app, &token, "GET", &path, Value::Null).await;
@@ -914,8 +1048,12 @@ async fn a_closed_card_in_a_named_space_is_listed_as_ended_with_its_duty(
 	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
-	let (thread, root) = threads
-		.open_conducted("Closed", "Close it", None, policy)
+	let (thread, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Closed", "Close it", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	let (status, space) = request(
@@ -989,10 +1127,21 @@ async fn a_named_space_pages_fifty_cards_and_leaves_archived_ones_out(
 	let policy = &app.runtime.config.scratch_policy;
 	let mut ids = Vec::new();
 	for number in 1..=52 {
-		let (thread, _) = threads
-			.open_conducted(&format!("Request {number}"), "Plan it", None, policy)
-			.await
-			.unwrap();
+		let (thread, _) = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				threads
+					.open_conducted(
+						outside,
+						&format!("Request {number}"),
+						"Plan it",
+						None,
+						policy,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		ids.push((thread.id, thread.node));
 	}
 	let (status, space) = request(
@@ -1087,12 +1236,20 @@ async fn reading_a_space_uses_thread_read_and_skips_unreadable_running_tasks(
 	let bob = subject_credential(store, "acme", "bob").await;
 	let alice = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
-	let (hidden, hidden_root) = alice
-		.open_conducted("Hidden", "Secret request", None, policy)
+	let (hidden, hidden_root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			alice
+				.open_conducted(outside, "Hidden", "Secret request", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
-	let (visible, visible_root) = alice
-		.open_conducted("Visible", "Shared request", None, policy)
+	let (visible, visible_root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			alice
+				.open_conducted(outside, "Visible", "Shared request", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	// The direct Thread defaults to not node-readable. Bob may still read it
@@ -1317,13 +1474,18 @@ async fn posting_to_an_open_failed_thread_keeps_the_message_and_the_same_failed_
 	let app = endpoint.await;
 	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
-	let (thread, root) = threads
-		.open_conducted(
-			"Report",
-			"Check the report",
-			None,
-			&app.runtime.config.scratch_policy,
-		)
+	let (thread, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(
+					outside,
+					"Report",
+					"Check the report",
+					None,
+					&app.runtime.config.scratch_policy,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	claim_task(&app, &root).await;
@@ -1361,22 +1523,38 @@ async fn a_failed_thread_left_idle_for_thirty_days_closes_as_abandoned(
 	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
-	let (idle, _) = threads
-		.open_conducted("Idle", "Check the report", None, policy)
+	let (idle, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Idle", "Check the report", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
-	let (written, _) = threads
-		.open_conducted("Written", "Check the plan", None, policy)
+	let (written, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Written", "Check the plan", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
-	let (soon, _) = threads
-		.open_conducted("Soon", "Check the dates", None, policy)
+	let (soon, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Soon", "Check the dates", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	// A Thread with an old write that failed only now must not borrow the age
 	// of that write: "stayed failed" counts from the Root's failure.
-	let (recent, _) = threads
-		.open_conducted("Recent", "Check the wording", None, policy)
+	let (recent, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Recent", "Check the wording", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	fail_and_idle(&app, idle.id, 31).await;
@@ -1476,8 +1654,12 @@ async fn a_reopened_thread_that_fails_again_gets_a_fresh_thirty_days(
 	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
-	let (thread, root) = threads
-		.open_conducted("Reopened", "Check the plan", None, policy)
+	let (thread, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Reopened", "Check the plan", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	fail_and_idle(&app, thread.id, 31).await;
@@ -1501,10 +1683,13 @@ async fn a_reopened_thread_that_fails_again_gets_a_fresh_thirty_days(
 	.await;
 	assert_eq!(status, 200, "{posted}");
 	let request_id = serde_json::from_value(posted["message"]["id"].clone()).unwrap();
-	threads
-		.decide_reopen(thread.id, request_id, None)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		threads
+			.decide_reopen(outside, thread.id, request_id, None)
+			.await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(
 		store.task(&scope, root.id).await.unwrap().status,
 		aidash_domain::TaskStatus::Open
@@ -1553,8 +1738,12 @@ async fn a_question_no_run_waits_for_neither_shows_your_turn_nor_keeps_the_card_
 	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
-	let (thread, root) = threads
-		.open_conducted("Orphan", "Check the report", None, policy)
+	let (thread, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Orphan", "Check the report", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	// The claim creates a Run, but it is not waiting for the question below.
@@ -1614,22 +1803,31 @@ async fn a_descendant_still_being_worked_on_keeps_the_failed_thread_open(
 	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
-	let (thread, root) = threads
-		.open_conducted("Busy", "Check the report", None, policy)
+	let (thread, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Busy", "Check the report", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
-	let child = threads
-		.create_task(
-			thread.id,
-			&serde_json::from_value(json!({
-				"title":"Check the numbers",
-				"description":"Keep checking the numbers",
-				"requirements":{},
-				"parent_id":root.id
-			}))
-			.unwrap(),
-			None,
-		)
+	let child =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.create_task(
+					outside,
+					thread.id,
+					&serde_json::from_value(json!({
+						"title":"Check the numbers",
+						"description":"Keep checking the numbers",
+						"requirements":{},
+						"parent_id":root.id
+					}))
+					.unwrap(),
+					None,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	start_task(&app, &child).await;
@@ -1681,36 +1879,50 @@ async fn an_idle_failed_thread_abandons_its_unstarted_descendants_and_closes(
 	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
-	let (thread, root) = threads
-		.open_conducted("Stalled", "Check the report", None, policy)
+	let (thread, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Stalled", "Check the report", None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
-	let child = threads
-		.create_task(
-			thread.id,
-			&serde_json::from_value(json!({
-				"title":"Check the numbers",
-				"description":"Check the numbers once",
-				"requirements":{},
-				"parent_id":root.id
-			}))
-			.unwrap(),
-			None,
-		)
+	let child =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.create_task(
+					outside,
+					thread.id,
+					&serde_json::from_value(json!({
+						"title":"Check the numbers",
+						"description":"Check the numbers once",
+						"requirements":{},
+						"parent_id":root.id
+					}))
+					.unwrap(),
+					None,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
-	let grandchild = threads
-		.create_task(
-			thread.id,
-			&serde_json::from_value(json!({
-				"title":"Check one column",
-				"description":"Check the totals column",
-				"requirements":{},
-				"parent_id":child.id
-			}))
-			.unwrap(),
-			None,
-		)
+	let grandchild =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.create_task(
+					outside,
+					thread.id,
+					&serde_json::from_value(json!({
+						"title":"Check one column",
+						"description":"Check the totals column",
+						"requirements":{},
+						"parent_id":child.id
+					}))
+					.unwrap(),
+					None,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	fail_and_idle(&app, thread.id, 31).await;
@@ -1786,22 +1998,38 @@ async fn direct_threads_are_archived_and_deleted_on_the_same_horizons(
 	let token = node_owner(&app).await;
 	let threads = service(&app, &token).await;
 	let policy = &app.runtime.config.scratch_policy;
-	let archived = threads
-		.create("Once direct", None, None, policy)
+	let archived =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.create(outside, "Once direct", None, None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
-	let expired = threads
-		.create("Long gone", None, None, policy)
+	let expired =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.create(outside, "Long gone", None, None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
-	let open = threads
-		.create("Still open", None, None, policy)
+	let open =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.create(outside, "Still open", None, None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	set_closed_days_ago(&app, archived.id, 31).await;
 	set_closed_days_ago(&app, expired.id, 400).await;
 	assert!(
-		threads.snapshot(expired.id).await.is_ok(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.snapshot(outside, expired.id).await
+		}))
+		.await
+		.is_ok(),
 		"the Thread exists before the sweep"
 	);
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
@@ -1815,17 +2043,29 @@ async fn direct_threads_are_archived_and_deleted_on_the_same_horizons(
 		"an open Thread is not archived"
 	);
 	assert!(
-		threads.snapshot(archived.id).await.is_ok(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.snapshot(outside, archived.id).await
+		}))
+		.await
+		.is_ok(),
 		"an archived Thread is still readable"
 	);
 	assert!(
-		threads.snapshot(expired.id).await.is_err(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.snapshot(outside, expired.id).await
+		}))
+		.await
+		.is_err(),
 		"a Thread past the deletion horizon is gone"
 	);
 	// A Tenant may shorten the 365 days. The archived-at instant is derived
 	// from closure, so a Thread already past the shorter period goes at once.
-	let shortened = threads
-		.create("Tenant shortened", None, None, policy)
+	let shortened =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.create(outside, "Tenant shortened", None, None, policy)
+				.await
+		}))
 		.await
 		.unwrap();
 	set_closed_days_ago(&app, shortened.id, 32).await;
@@ -1853,7 +2093,11 @@ async fn direct_threads_are_archived_and_deleted_on_the_same_horizons(
 	.await
 	.unwrap();
 	assert!(
-		threads.snapshot(shortened.id).await.is_err(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.snapshot(outside, shortened.id).await
+		}))
+		.await
+		.is_err(),
 		"the Tenant's shorter retention applies to a Thread already archived"
 	);
 }

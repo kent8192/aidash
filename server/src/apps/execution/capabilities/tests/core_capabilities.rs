@@ -1094,20 +1094,24 @@ async fn withdrawing_the_agents_approval_stops_an_approved_request_before_it_is_
 		})
 		.unwrap()
 		.revision;
-	authorization
-		.set_catalog(
-			"acme",
-			&run.node,
-			&aidash_server::registry::EntityRef {
-				id: run.agent_id.clone(),
-				version: run.agent_version.clone(),
-			},
-			revision,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&run.node,
+				&aidash_server::registry::EntityRef {
+					id: run.agent_id.clone(),
+					version: run.agent_version.clone(),
+				},
+				revision,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let WorkerControl { stop, receiver } = worker_control;
 	let worker = tokio::spawn(aidash_server::capabilities::operations::run(
 		c.f.store.clone(),

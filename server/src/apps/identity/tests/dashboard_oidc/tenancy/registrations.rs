@@ -1229,9 +1229,13 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 		.into_iter()
 		.find(|row| row.node == node)
 		.unwrap();
-	node_purge::purge_node(&d.federation.store, deletion)
-		.await
-		.unwrap();
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, deletion).await
+		}),
+	)
+	.await
+	.unwrap();
 	sqlx::query("UPDATE node_deletions SET purged_at=clock_timestamp()-interval '366 days' WHERE tenant=$1 AND node=$2 AND restored_at IS NULL")
 		.bind(&tenant).bind(&node).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 	node_purge::erase_audit(&d.federation.store, 365)

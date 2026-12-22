@@ -6,7 +6,7 @@ use super::super::{
 use super::oidc::{self, BrowserOrigin};
 use crate::{
 	Error, Result,
-	authorization::{access::NativeAccess, identity::Actor},
+	authorization::{access::Access, identity::Actor},
 	federation::Federation,
 };
 use aidash_application::{
@@ -65,133 +65,135 @@ impl Connections {
 				Error::NotFound("OAuth Connections are unavailable on this Deployment".into())
 			})
 	}
-	async fn personal_owner(&self, actor: &Actor, tenant: &str) -> Result<(Owner, NativeAccess)> {
+	async fn personal_owner(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: &Actor,
+		tenant: &str,
+	) -> Result<Owner> {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
 		if identity.tenant != tenant {
 			return Err(Error::Forbidden);
 		}
-		let access = NativeAccess::begin(&self.runtime.store, identity).await?;
-		if access
-			.snapshot
-			.bundle
-			.subjects
-			.get(&identity.subject)
-			.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
-		{
-			return access.finish(Err(Error::Forbidden)).await;
-		}
-		Ok((
-			Owner {
+		Access::scoped(outside, &self.runtime.store, identity, async |access| {
+			if access
+				.snapshot
+				.bundle
+				.subjects
+				.get(&identity.subject)
+				.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
+			{
+				return Err(Error::Forbidden);
+			}
+			Ok(Owner {
 				tenant: tenant.into(),
 				subject: identity.subject.clone(),
-			},
-			access,
-		))
+			})
+		})
+		.await
 	}
 	pub(crate) async fn list(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		_origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<Vec<Metadata>> {
-		let (owner, access) = self.personal_owner(&actor, &tenant).await?;
-		access
-			.finish(self.service()?.list(&owner).await.map_err(Into::into))
-			.await
+		let owner = self.personal_owner(outside, &actor, &tenant).await?;
+		self.service()?.list(&owner).await.map_err(Into::into)
 	}
 	pub(crate) async fn disconnect(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		_origin: Option<BrowserOrigin>,
 		tenant: String,
 		id: Uuid,
 	) -> Result<Disconnection> {
-		let (owner, access) = self.personal_owner(&actor, &tenant).await?;
-		access
-			.finish(
-				self.service()?
-					.disconnect(&owner, id)
-					.await
-					.map_err(Into::into),
-			)
+		let owner = self.personal_owner(outside, &actor, &tenant).await?;
+		self.service()?
+			.disconnect(&owner, id)
 			.await
+			.map_err(Into::into)
 	}
 	async fn authorize(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: &Actor,
 		tenant: &str,
 		subject: &str,
 		resource_type: &str,
 		actions: &[&str],
-	) -> Result<NativeAccess> {
+	) -> Result<()> {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
 		if identity.tenant != tenant {
 			return Err(Error::Forbidden);
 		}
-		let mut access = NativeAccess::begin(&self.runtime.store, identity).await?;
-		let resource = access.resource(
-			resource_type,
-			subject,
-			serde_json::json!({"subject":subject}),
-		);
-		let mut permitted = false;
-		for action in actions {
-			if access.decide(&resource, action).await? {
-				permitted = true;
-				break;
+		Access::scoped(outside, &self.runtime.store, identity, async |access| {
+			let resource = access.resource(
+				resource_type,
+				subject,
+				serde_json::json!({"subject":subject}),
+			);
+			for action in actions {
+				if access.decide(&resource, action).await? {
+					return Ok(());
+				}
 			}
-		}
-		if !permitted {
-			return access.finish(Err(Error::Forbidden)).await;
-		}
-		Ok(access)
+			Err(Error::Forbidden)
+		})
+		.await
 	}
 	pub(crate) async fn members(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		subject: String,
 	) -> Result<Vec<Metadata>> {
-		let access = self
-			.authorize(
-				&actor,
-				&tenant,
-				&subject,
-				"connection",
-				&["connection.administer"],
-			)
-			.await?;
-		let result = self.service()?.list(&Owner { tenant, subject }).await;
-		access.finish(result.map_err(Into::into)).await
+		self.authorize(
+			outside,
+			&actor,
+			&tenant,
+			&subject,
+			"connection",
+			&["connection.administer"],
+		)
+		.await?;
+		self.service()?
+			.list(&Owner { tenant, subject })
+			.await
+			.map_err(Into::into)
 	}
 	pub(crate) async fn force_disconnect(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		subject: String,
 		id: Uuid,
 	) -> Result<Disconnection> {
-		let access = self
-			.authorize(
-				&actor,
-				&tenant,
-				&subject,
-				"connection",
-				&["connection.administer"],
-			)
-			.await?;
-		let result = self
-			.service()?
+		self.authorize(
+			outside,
+			&actor,
+			&tenant,
+			&subject,
+			"connection",
+			&["connection.administer"],
+		)
+		.await?;
+		self.service()?
 			.force_disconnect(&Owner { tenant, subject }, id)
-			.await;
-		access.finish(result.map_err(Into::into)).await
+			.await
+			.map_err(Into::into)
 	}
 	pub(crate) async fn probe(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		resource: String,
@@ -202,36 +204,37 @@ impl Connections {
 		if identity.tenant != tenant {
 			return Err(Error::Forbidden);
 		}
-		let mut access = NativeAccess::begin(&self.runtime.store, identity).await?;
-		let registry = access.resource(
-			"registry",
-			format!("tool/{COLLECTION}"),
-			serde_json::json!({"kind":"tool"}),
-		);
-		let secret = access.resource("secret", COLLECTION, serde_json::json!({"name":COLLECTION}));
-		if !access.decide(&registry, "registry.create").await?
-			&& !access.decide(&secret, "secret.use").await?
-		{
-			return access.finish(Err(Error::Forbidden)).await;
-		}
-		let result: Result<Probe> = async {
-			// Probe the configured URL as given; the ceiling is keyed by the canonical resource.
-			let canonical = aidash_domain::oauth_connections::canonical_resource(&resource)?;
-			let service = self.service()?;
-			let probe = service.probe(&resource).await?;
-			let scope_ceiling = service.policy.scope_ceiling(&tenant, &canonical).await?;
-			Ok(Probe {
-				oauth: probe.oauth,
-				scopes_supported: probe.scopes_supported,
-				issuer: probe.issuer,
-				scope_ceiling,
-			})
-		}
-		.await;
-		access.finish(result).await
+		Access::scoped(outside, &self.runtime.store, identity, async |access| {
+			let registry = access.resource(
+				"registry",
+				format!("tool/{COLLECTION}"),
+				serde_json::json!({"kind":"tool"}),
+			);
+			let secret =
+				access.resource("secret", COLLECTION, serde_json::json!({"name":COLLECTION}));
+			if !access.decide(&registry, "registry.create").await?
+				&& !access.decide(&secret, "secret.use").await?
+			{
+				return Err(Error::Forbidden);
+			}
+			Ok(())
+		})
+		.await?;
+		// Probe the configured URL as given; the ceiling is keyed by the canonical resource.
+		let canonical = aidash_domain::oauth_connections::canonical_resource(&resource)?;
+		let service = self.service()?;
+		let probe = service.probe(&resource).await?;
+		let scope_ceiling = service.policy.scope_ceiling(&tenant, &canonical).await?;
+		Ok(Probe {
+			oauth: probe.oauth,
+			scopes_supported: probe.scopes_supported,
+			issuer: probe.issuer,
+			scope_ceiling,
+		})
 	}
 	pub(crate) async fn start(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		headers: HeaderMap,
@@ -242,8 +245,7 @@ impl Connections {
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
 		let origin = origin.ok_or(Error::Forbidden)?;
 		let config = oidc::required_config(f)?;
-		let (_, access) = self.personal_owner(&actor, &tenant).await?;
-		access.finish(Ok(())).await?;
+		self.personal_owner(outside, &actor, &tenant).await?;
 		// Desktop sessions and Subject Credentials cannot start this browser flow.
 		let session = oidc::browser_session_from_headers(f, &headers).await?;
 		if session.id != origin.session()?.id {
@@ -350,6 +352,7 @@ impl Connections {
 	}
 	pub(crate) async fn callback(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		headers: HeaderMap,
 		query: CallbackQuery,
 	) -> Result<Response> {
@@ -378,8 +381,8 @@ impl Connections {
 		);
 		let (actor, origin) = oidc::actor_from_headers(f, &scoped, &Method::GET).await?;
 		let current = owner(&actor, Some(&origin), &pending.tenant)?;
-		let (_, access) = self.personal_owner(&actor, &pending.tenant).await?;
-		access.finish(Ok(())).await?;
+		self.personal_owner(outside, &actor, &pending.tenant)
+			.await?;
 		if origin.session()?.id != pending.session_id || current.subject != pending.subject {
 			return Err(Error::Unauthorized);
 		}

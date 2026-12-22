@@ -482,24 +482,28 @@ async fn exercise_queue(database: DatabaseFixture) {
 	else {
 		panic!("expected subject credential")
 	};
-	let opened = Box::pin(interaction::conducted(
-		&f,
-		&identity,
-		interaction::ConductedStart {
-			title: "Conduct ADR 0224",
-			request: "Read page one",
-			node: None,
-			task_model: Some(aidash_domain::TaskModel {
-				model: EntityRef {
-					id: "model".into(),
-					version: "1.0.0".into(),
-				},
-				reasoning_effort: None,
-			}),
-			playbooks: interaction::StartPlaybooks::Design,
-			scratch_space_id: None,
-		},
-	))
+	let opened = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Box::pin(interaction::conducted(
+			outside,
+			&f,
+			&identity,
+			interaction::ConductedStart {
+				title: "Conduct ADR 0224",
+				request: "Read page one",
+				node: None,
+				task_model: Some(aidash_domain::TaskModel {
+					model: EntityRef {
+						id: "model".into(),
+						version: "1.0.0".into(),
+					},
+					reasoning_effort: None,
+				}),
+				playbooks: interaction::StartPlaybooks::Design,
+				scratch_space_id: None,
+			},
+		))
+		.await
+	}))
 	.await
 	.expect("start Conductor");
 	let card = opened.thread;
@@ -827,24 +831,28 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 	else {
 		panic!("expected subject credential")
 	};
-	let opened = Box::pin(interaction::conducted(
-		&f,
-		&identity,
-		interaction::ConductedStart {
-			title: "Scoped post-commit",
-			request: "Dispatch pending queue item after commit",
-			node: None,
-			task_model: Some(aidash_domain::TaskModel {
-				model: EntityRef {
-					id: "model".into(),
-					version: "1.0.0".into(),
-				},
-				reasoning_effort: None,
-			}),
-			playbooks: interaction::StartPlaybooks::Design,
-			scratch_space_id: None,
-		},
-	))
+	let opened = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Box::pin(interaction::conducted(
+			outside,
+			&f,
+			&identity,
+			interaction::ConductedStart {
+				title: "Scoped post-commit",
+				request: "Dispatch pending queue item after commit",
+				node: None,
+				task_model: Some(aidash_domain::TaskModel {
+					model: EntityRef {
+						id: "model".into(),
+						version: "1.0.0".into(),
+					},
+					reasoning_effort: None,
+				}),
+				playbooks: interaction::StartPlaybooks::Design,
+				scratch_space_id: None,
+			},
+		))
+		.await
+	}))
 	.await
 	.expect("start Conductor");
 	let card = opened.thread;
@@ -1826,24 +1834,28 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 	else {
 		panic!("expected subject credential")
 	};
-	let _opened = Box::pin(interaction::conducted(
-		&f,
-		&identity,
-		interaction::ConductedStart {
-			title: "Stale claim fence",
-			request: "Guard live generation B from delayed claim A",
-			node: None,
-			task_model: Some(aidash_domain::TaskModel {
-				model: EntityRef {
-					id: "model".into(),
-					version: "1.0.0".into(),
-				},
-				reasoning_effort: None,
-			}),
-			playbooks: interaction::StartPlaybooks::Design,
-			scratch_space_id: None,
-		},
-	))
+	let _opened = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Box::pin(interaction::conducted(
+			outside,
+			&f,
+			&identity,
+			interaction::ConductedStart {
+				title: "Stale claim fence",
+				request: "Guard live generation B from delayed claim A",
+				node: None,
+				task_model: Some(aidash_domain::TaskModel {
+					model: EntityRef {
+						id: "model".into(),
+						version: "1.0.0".into(),
+					},
+					reasoning_effort: None,
+				}),
+				playbooks: interaction::StartPlaybooks::Design,
+				scratch_space_id: None,
+			},
+		))
+		.await
+	}))
 	.await
 	.unwrap();
 

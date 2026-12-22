@@ -32,6 +32,7 @@ pub async fn provide(#[inject] runtime: Federation) -> TenantAdministrations {
 impl TenantAdministrations {
 	pub(crate) async fn configurator_thread(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -44,6 +45,7 @@ impl TenantAdministrations {
 			return Err(Error::Forbidden);
 		}
 		super::interaction::conducted(
+			outside,
 			&self.runtime,
 			&identity,
 			super::interaction::ConductedStart {

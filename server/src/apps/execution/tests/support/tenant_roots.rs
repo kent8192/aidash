@@ -489,17 +489,21 @@ pub async fn approve_agent_on(
 		if current.as_ref().is_some_and(|binding| binding.enabled) {
 			continue;
 		}
-		authorization
-			.set_catalog(
-				tenant,
-				&node.node,
-				&reference,
-				current.map_or(0, |binding| binding.revision),
-				true,
-				"deployment_administrator",
-			)
-			.await
-			.expect("the definition is approved");
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					tenant,
+					&node.node,
+					&reference,
+					current.map_or(0, |binding| binding.revision),
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.expect("the definition is approved");
 	}
 }
 

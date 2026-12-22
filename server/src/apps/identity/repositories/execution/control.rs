@@ -8,7 +8,8 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	ports::authorization::runs::{RunControlRepository, RunControlScope},
 };
 use aidash_domain::{
@@ -18,11 +19,13 @@ use aidash_domain::{
 	run_state::RunReadsBlock,
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use reinhardt::query::{
 	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
+use std::marker::PhantomData;
 use uuid::Uuid;
 pub(crate) struct Controls<'a> {
 	pub(crate) federation: &'a Federation,
@@ -30,30 +33,51 @@ pub(crate) struct Controls<'a> {
 }
 struct Scope<'a> {
 	federation: &'a Federation,
-	access: Access,
+	access: &'a mut Access,
 }
 /// The local permissions a manual resume checks, under `access`, for the automatic resume that
-/// an Authentication Administrator's choice stands in for (#876 decision 16). The access comes
-/// back for the resume itself.
+/// an Authentication Administrator's choice stands in for (#876 decision 16).
 pub(crate) async fn recheck_resume(
 	federation: &Federation,
-	access: Access,
+	access: &mut Access,
 	id: Uuid,
-) -> (Access, Result<()>) {
+) -> Result<()> {
 	let mut scope = Scope { federation, access };
-	let result = aidash_application::authorization::runs::authorize_resume(&mut scope, id)
+	aidash_application::authorization::runs::authorize_resume(&mut scope, id)
 		.await
-		.map(|_| ());
-	(scope.access, result)
+		.map(|_| ())
 }
-#[async_trait]
 impl RunControlRepository for Controls<'_> {
-	async fn begin(&self) -> Result<Box<dyn RunControlScope + '_>> {
-		let access = Access::begin(&self.federation.store, self.identity).await?;
-		Ok(Box::new(Scope {
-			federation: self.federation,
-			access,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn RunControlScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let federation = self.federation;
+		let store = &federation.store;
+		let identity = self.identity;
+		let fut =
+			Access::scoped_boxed_mode(outside, store, identity, false, move |access, _within| {
+				Box::pin(async move {
+					let mut scope = Scope { federation, access };
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			});
+		Box::pin(async move { fut.await.map_err(Into::into) })
+	}
+	fn committed(&self, run: &RunInspection) {
+		self.federation
+			.store
+			.run_control_committed(run.id, run.control);
 	}
 	fn notify(&self) {
 		self.federation.notify.notify_waiters();
@@ -141,7 +165,7 @@ impl RunControlScope for Scope<'_> {
 			.await?
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let person = std::mem::replace(&mut self.access.subjects, grant.subject_chain);
-		let blocked = super::guard::use_block(&mut self.access, &metadata, true).await;
+		let blocked = super::guard::use_block(self.access, &metadata, true).await;
 		// Who may be told its name is decided as the person, so restore their subjects first.
 		self.access.subjects = person;
 		let Some(reference) = blocked? else {
@@ -159,7 +183,7 @@ impl RunControlScope for Scope<'_> {
 			Err(error) => return Err(error.into()),
 		};
 		aidash_application::authorization::catalog::use_block(
-			&mut crate::bootstrap::catalog_scope(&mut self.access),
+			&mut crate::bootstrap::catalog_scope(self.access),
 			&reference,
 			entry.as_ref(),
 		)
@@ -260,12 +284,5 @@ impl RunControlScope for Scope<'_> {
 			.await
 			.map(|declined| declined.run)
 			.map_err(Into::into)
-	}
-	async fn finish(self: Box<Self>, result: Result<RunInspection>) -> Result<RunInspection> {
-		let run = self.access.finish(result.map_err(Into::into)).await?;
-		self.federation
-			.store
-			.run_control_committed(run.id, run.control);
-		Ok(run)
 	}
 }

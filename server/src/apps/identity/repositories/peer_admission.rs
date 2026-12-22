@@ -1335,21 +1335,40 @@ impl PeerAdmissionRepository for Repository<'_> {
 		rest_of_run: bool,
 		tool_ask_key: Option<&str>,
 	) -> Result<(RunInspection, aidash_domain::run_state::PausedCall)> {
-		let store = &self.runtime.store;
+		let store = self.runtime.store.clone();
+		let call = call.to_owned();
+		let tool_ask_key = tool_ask_key.map(str::to_owned);
 		let scope = store.run_tenancy(id).await?;
-		let mut tx = store.pool.begin(&scope).await?;
-		crate::transactions::gate::read_in(&mut tx).await?;
-		if let Some(key) = tool_ask_key {
-			require_home_ask(&mut *tx, id, call, key).await?;
-		} else {
-			require_no_safety_stop(&mut *tx, id, LockType::Update).await?;
-		}
-		// The receiver's event says the Home declined it, and never names the Home's person.
-		let declined = store
-			.decline_call_in(&mut tx, id, call, "home", rest_of_run)
-			.await?;
-		tx.commit().await?;
-		store.run_control_committed(id, declined.run.control);
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						crate::transactions::gate::read_in(tx).await?;
+						if let Some(key) = tool_ask_key.as_deref() {
+							require_home_ask(&mut **tx, id, &call, key)
+								.await
+								.map_err(crate::Error::from)?;
+						} else {
+							require_no_safety_stop(&mut **tx, id, LockType::Update)
+								.await
+								.map_err(crate::Error::from)?;
+						}
+						// The receiver's event says the Home declined it, and never names the Home's person.
+						store
+							.decline_call_in(tx, id, &call, "home", rest_of_run)
+							.await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| aidash_application::Error::Conflict("node is draining".into()))?;
+		output.apply_refusal_note();
+		let declined = output.value?;
+		self.runtime
+			.store
+			.run_control_committed(id, declined.run.control);
 		Ok((declined.run, declined.call))
 	}
 	fn messages(&self, run: &Run) -> Box<dyn AdmissionMessages + '_> {

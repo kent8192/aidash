@@ -4715,12 +4715,22 @@ impl Guard {
 }
 
 pub async fn resume(f: &Federation, identity: &SubjectIdentity, id: Uuid) -> Result<RunInspection> {
-	aidash_application::authorization::runs::resume(
-		&crate::bootstrap::run_control_repository(f, identity),
-		id,
-	)
+	let f = f.clone();
+	let identity = identity.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			aidash_application::authorization::runs::resume(
+				&crate::bootstrap::run_control_repository(&f, &identity),
+				outside,
+				id,
+			)
+			.await
+		})
+	})
 	.await
-	.map_err(Into::into)
+	.map_err(|_| Error::Conflict("node is draining".into()))?;
+	output.apply_refusal_note();
+	output.value.map_err(Into::into)
 }
 
 pub async fn recompact(
@@ -4729,13 +4739,23 @@ pub async fn recompact(
 	id: Uuid,
 	pause_id: Uuid,
 ) -> Result<RunInspection> {
-	aidash_application::authorization::runs::recompact(
-		&crate::bootstrap::run_control_repository(f, identity),
-		id,
-		pause_id,
-	)
+	let f = f.clone();
+	let identity = identity.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			aidash_application::authorization::runs::recompact(
+				&crate::bootstrap::run_control_repository(&f, &identity),
+				outside,
+				id,
+				pause_id,
+			)
+			.await
+		})
+	})
 	.await
-	.map_err(Into::into)
+	.map_err(|_| Error::Conflict("node is draining".into()))?;
+	output.apply_refusal_note();
+	output.value.map_err(Into::into)
 }
 
 /// The Runs `identity` started that an Account suspension paused, in Run
@@ -4779,14 +4799,25 @@ pub async fn decline_call(
 	call: &str,
 	rest_of_run: bool,
 ) -> Result<RunInspection> {
-	aidash_application::authorization::runs::decline_call(
-		&crate::bootstrap::run_control_repository(f, identity),
-		id,
-		call,
-		rest_of_run,
-	)
+	let f = f.clone();
+	let identity = identity.clone();
+	let call = call.to_owned();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			aidash_application::authorization::runs::decline_call(
+				&crate::bootstrap::run_control_repository(&f, &identity),
+				outside,
+				id,
+				&call,
+				rest_of_run,
+			)
+			.await
+		})
+	})
 	.await
-	.map_err(Into::into)
+	.map_err(|_| Error::Conflict("node is draining".into()))?;
+	output.apply_refusal_note();
+	output.value.map_err(Into::into)
 }
 
 pub async fn details(f: &Federation, identity: &SubjectIdentity, id: Uuid) -> Result<RunDetails> {
@@ -4798,12 +4829,23 @@ pub async fn details_page(
 	id: Uuid,
 	page: aidash_application::ports::authorization::run_details::InspectionPage,
 ) -> Result<RunDetails> {
-	let details = aidash_application::authorization::run_details::inspect(
-		&crate::bootstrap::run_details_repository(f, identity),
-		id,
-		page,
-	)
-	.await?;
+	let f = f.clone();
+	let identity = identity.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			aidash_application::authorization::run_details::inspect(
+				&crate::bootstrap::run_details_repository(&f, &identity),
+				outside,
+				id,
+				page,
+			)
+			.await
+		})
+	})
+	.await
+	.map_err(|_| Error::Conflict("node is draining".into()))?;
+	output.apply_refusal_note();
+	let details = output.value?;
 	Ok(RunDetails {
 		memory_notice_received: details.memory_notice_received.then_some(true),
 		provider_tool_activity: details.provider_tool_activity,
@@ -4827,12 +4869,13 @@ pub async fn details_page(
 }
 
 pub async fn discover(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	node: Option<aidash_domain::nodes::NodeName>,
 	search: &Search,
 ) -> Result<Discovery> {
-	super::peer::discovery::discover(f, identity, node, search).await
+	super::peer::discovery::discover(outside, f, identity, node, search).await
 }
 
 pub(crate) async fn cancel_if_scoped(store: &Store, run: &Run, token: Uuid) -> Result<bool> {

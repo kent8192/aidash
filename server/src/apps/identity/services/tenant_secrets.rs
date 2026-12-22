@@ -4,7 +4,7 @@
 use super::super::serializers::tenant_secrets::{Revision, Write};
 use crate::{
 	Error, Result,
-	authorization::{access::NativeAccess, identity::Actor},
+	authorization::{access::Access, identity::Actor},
 	federation::Federation,
 };
 use aidash_application::tenant_secrets::{Metadata, Ownership, Put, Service};
@@ -39,91 +39,101 @@ impl Management {
 		}
 	}
 	/// The decision on `name` for any of `actions`, recorded with the Tenant's
-	/// decisions once the operation finishes.
+	/// decisions before the operation runs outside the authority transaction.
 	async fn authorize(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: &Actor,
 		tenant: &str,
 		name: &str,
 		actions: &[&str],
-	) -> Result<NativeAccess> {
+	) -> Result<()> {
 		let identity = self.subject(actor, tenant)?;
-		let mut access = NativeAccess::begin(&self.runtime.store, identity).await?;
-		let resource = access.resource("secret", name, json!({"name": name}));
-		let mut allowed = false;
-		for action in actions {
-			if access.decide(&resource, action).await? {
-				allowed = true;
-				break;
+		Access::scoped(outside, &self.runtime.store, identity, async |access| {
+			let resource = access.resource("secret", name, json!({"name": name}));
+			for action in actions {
+				if access.decide(&resource, action).await? {
+					return Ok(());
+				}
 			}
-		}
-		if !allowed {
-			return access.finish(Err(Error::Forbidden)).await;
-		}
-		Ok(access)
+			Err(Error::Forbidden)
+		})
+		.await
 	}
 	/// Whoever may manage or use Tenant Secrets sees their names and hosts.
-	pub async fn list(&self, actor: Actor, tenant: String) -> Result<Vec<Metadata>> {
+	pub async fn list(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		tenant: String,
+	) -> Result<Vec<Metadata>> {
 		let service = self.service()?;
-		let access = self
-			.authorize(&actor, &tenant, COLLECTION, &[SECRET_MANAGE, SECRET_USE])
-			.await?;
-		let result = service
+		self.authorize(
+			outside,
+			&actor,
+			&tenant,
+			COLLECTION,
+			&[SECRET_MANAGE, SECRET_USE],
+		)
+		.await?;
+		service
 			.list_for(&tenant, &self.subject(&actor, &tenant)?.subject)
-			.await;
-		access.finish(result.map_err(Into::into)).await
+			.await
+			.map_err(Into::into)
 	}
 	pub async fn get(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		name: String,
 		owner: Ownership,
 	) -> Result<Metadata> {
 		let service = self.service()?;
-		let access = self
-			.authorize(
-				&actor,
-				&tenant,
-				&name,
-				if owner == Ownership::Me {
-					&[SECRET_USE]
-				} else {
-					&[SECRET_MANAGE, SECRET_USE]
-				},
-			)
-			.await?;
-		let result = service
+		self.authorize(
+			outside,
+			&actor,
+			&tenant,
+			&name,
+			if owner == Ownership::Me {
+				&[SECRET_USE]
+			} else {
+				&[SECRET_MANAGE, SECRET_USE]
+			},
+		)
+		.await?;
+		service
 			.get_owned(
 				&tenant,
 				owner.subject(&self.subject(&actor, &tenant)?.subject),
 				&name,
 			)
-			.await;
-		access.finish(result.map_err(Into::into)).await
+			.await
+			.map_err(Into::into)
 	}
 	pub async fn put(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		name: String,
 		input: Write,
 	) -> Result<Metadata> {
 		let service = self.service()?;
-		let access = self
-			.authorize(
-				&actor,
-				&tenant,
-				&name,
-				if input.owner == Ownership::Me {
-					&[SECRET_USE]
-				} else {
-					&[SECRET_MANAGE]
-				},
-			)
-			.await?;
+		self.authorize(
+			outside,
+			&actor,
+			&tenant,
+			&name,
+			if input.owner == Ownership::Me {
+				&[SECRET_USE]
+			} else {
+				&[SECRET_MANAGE]
+			},
+		)
+		.await?;
 		let subject = self.subject(&actor, &tenant)?.subject.clone();
-		let result = service
+		service
 			.put_owned(
 				&tenant,
 				input.owner.subject(&subject),
@@ -135,31 +145,32 @@ impl Management {
 				},
 				&subject,
 			)
-			.await;
-		access.finish(result.map_err(Into::into)).await
+			.await
+			.map_err(Into::into)
 	}
 	pub async fn delete(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		name: String,
 		input: Revision,
 	) -> Result<Metadata> {
 		let service = self.service()?;
-		let access = self
-			.authorize(
-				&actor,
-				&tenant,
-				&name,
-				if input.owner == Ownership::Me {
-					&[SECRET_USE]
-				} else {
-					&[SECRET_MANAGE]
-				},
-			)
-			.await?;
+		self.authorize(
+			outside,
+			&actor,
+			&tenant,
+			&name,
+			if input.owner == Ownership::Me {
+				&[SECRET_USE]
+			} else {
+				&[SECRET_MANAGE]
+			},
+		)
+		.await?;
 		let subject = self.subject(&actor, &tenant)?.subject.clone();
-		let result = service
+		service
 			.delete_owned(
 				&tenant,
 				input.owner.subject(&subject),
@@ -167,7 +178,7 @@ impl Management {
 				input.expected_revision,
 				&subject,
 			)
-			.await;
-		access.finish(result.map_err(Into::into)).await
+			.await
+			.map_err(Into::into)
 	}
 }

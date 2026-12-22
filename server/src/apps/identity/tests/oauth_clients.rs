@@ -49,29 +49,48 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 	};
 	let policy = NativeConnectionPolicy { pool };
 	let unrelated = personal_credentials::seed(&f.runtime, "beta", "other").await;
-	let shared = service
-		.put(
-			"alpha",
-			"admin",
-			None,
-			input(Ownership::Tenant, Some("shared-canary")),
-		)
+	let shared =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service
+				.put(
+					outside,
+					"alpha",
+					"admin",
+					None,
+					input(Ownership::Tenant, Some("shared-canary")),
+				)
+				.await
+		}))
 		.await
 		.unwrap();
-	let alice = service
-		.put(
-			"alpha",
-			"alice",
-			None,
-			input(Ownership::Me, Some("alice-canary")),
-		)
+	let alice =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service
+				.put(
+					outside,
+					"alpha",
+					"alice",
+					None,
+					input(Ownership::Me, Some("alice-canary")),
+				)
+				.await
+		}))
 		.await
 		.unwrap();
-	let bob = service
-		.put("alpha", "bob", None, input(Ownership::Me, None))
+	let bob =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service
+				.put(outside, "alpha", "bob", None, input(Ownership::Me, None))
+				.await
+		}))
 		.await
 		.unwrap();
-	let public_row = service.get("alpha", "bob", bob.id).await.unwrap();
+	let public_row =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service.get(outside, "alpha", "bob", bob.id).await
+		}))
+		.await
+		.unwrap();
 	assert!(public_row.secret_resource.is_none());
 	assert!(public_row.pinned_version.is_none());
 	let (personal, tenant) = policy
@@ -87,19 +106,32 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 	assert!(other_personal.is_none());
 	assert!(other_tenant.is_none());
 
-	let list = service.list("alpha", "alice").await.unwrap();
+	let list =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service.list(outside, "alpha", "alice").await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(list.len(), 2);
 	assert!(!list.iter().any(|row| row.id == bob.id));
 	let public = serde_json::to_string(&list).unwrap();
 	assert!(!public.contains("canary"));
 	assert!(!public.contains("secret_resource"));
 	assert!(
-		service
-			.delete("alpha", Some("alice"), bob.id)
-			.await
-			.is_err()
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service
+				.delete(outside, "alpha", Some("alice"), bob.id)
+				.await
+		}))
+		.await
+		.is_err()
 	);
-	let row = service.get("alpha", "alice", alice.id).await.unwrap();
+	let row =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service.get(outside, "alpha", "alice", alice.id).await
+		}))
+		.await
+		.unwrap();
 	let payload = f
 		.runtime
 		.store
@@ -117,8 +149,12 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 	let resource = row.secret_resource.unwrap();
 	let mut rotation = input(Ownership::Me, Some("new-canary"));
 	rotation.expected_revision = alice.revision;
-	let rotated = service
-		.put("alpha", "alice", Some(alice.id), rotation)
+	let rotated =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service
+				.put(outside, "alpha", "alice", Some(alice.id), rotation)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(rotated.revision, alice.revision + 1);
@@ -128,20 +164,29 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 	renamed.client_id = "other-client-id".into();
 	renamed.expected_revision = rotated.revision;
 	assert!(matches!(
-		service.put("alpha", "alice", Some(alice.id), renamed).await,
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service.put(outside, "alpha", "alice", Some(alice.id), renamed).await
+		})).await,
 		Err(aidash_application::Error::Conflict(message)) if message.starts_with("oauth_client_secret_required")
 	));
 	let mut kept = input(Ownership::Me, None);
 	kept.expected_revision = rotated.revision;
 	assert_eq!(
-		service
-			.put("alpha", "alice", Some(alice.id), kept)
-			.await
-			.unwrap()
-			.revision,
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service
+				.put(outside, "alpha", "alice", Some(alice.id), kept)
+				.await
+		}))
+		.await
+		.unwrap()
+		.revision,
 		rotated.revision + 1
 	);
-	service.retire_subject("alpha", "alice").await.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		service.retire_subject(outside, "alpha", "alice").await
+	}))
+	.await
+	.unwrap();
 	assert!(store.versions("alpha", &resource).await.unwrap().is_empty());
 	let (personal, tenant) = policy
 		.registered_clients("alpha", "alice", "https://AUTH.example.test/issuer/")
@@ -150,16 +195,26 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 	assert!(personal.is_none());
 	assert_eq!(tenant.unwrap().id, shared.id);
 	assert_eq!(
-		service.get("alpha", "bob", bob.id).await.unwrap().id,
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service.get(outside, "alpha", "bob", bob.id).await
+		}))
+		.await
+		.unwrap()
+		.id,
 		bob.id
 	);
-	let ceiling = service
-		.put_ceiling(
-			"alpha",
-			"https://mcp.example.test/tools/",
-			vec!["write".into(), "read".into(), "read".into()],
-			0,
-		)
+	let ceiling =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service
+				.put_ceiling(
+					outside,
+					"alpha",
+					"https://mcp.example.test/tools/",
+					vec!["write".into(), "read".into(), "read".into()],
+					0,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(ceiling.resource, "https://mcp.example.test/tools");
@@ -178,18 +233,26 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 		None
 	);
 	assert!(
-		service
-			.put_ceiling("alpha", &ceiling.resource, vec![], 0)
-			.await
-			.is_err()
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service
+				.put_ceiling(outside, "alpha", &ceiling.resource, vec![], 0)
+				.await
+		}))
+		.await
+		.is_err()
 	);
-	let updated = service
-		.put_ceiling(
-			"alpha",
-			&ceiling.resource,
-			vec!["read".into()],
-			ceiling.revision,
-		)
+	let updated =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service
+				.put_ceiling(
+					outside,
+					"alpha",
+					&ceiling.resource,
+					vec!["read".into()],
+					ceiling.revision,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(updated.revision, ceiling.revision + 1);
@@ -200,19 +263,27 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 			.unwrap(),
 		Some(vec!["read".into()])
 	);
-	let other = service
-		.put_ceiling(
-			"alpha",
-			"https://mcp.example.test/other",
-			vec!["write".into()],
-			0,
-		)
+	let other =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service
+				.put_ceiling(
+					outside,
+					"alpha",
+					"https://mcp.example.test/other",
+					vec!["write".into()],
+					0,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
-	service
-		.delete_ceiling("alpha", &ceiling.resource)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		service
+			.delete_ceiling(outside, "alpha", &ceiling.resource)
+			.await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(
 		policy
 			.scope_ceiling("alpha", &ceiling.resource)
@@ -227,9 +298,20 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 			.unwrap(),
 		Some(vec!["write".into()])
 	);
-	service.retire_tenant("alpha").await.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		service.retire_tenant(outside, "alpha").await
+	}))
+	.await
+	.unwrap();
 	personal_credentials::assert_present(store.as_ref(), "beta", &unrelated, true).await;
-	assert!(service.list("alpha", "bob").await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service.list(outside, "alpha", "bob").await
+		}))
+		.await
+		.unwrap()
+		.is_empty()
+	);
 	assert!(
 		store
 			.versions("alpha", &store.oauth_client_resource(shared.id))
@@ -292,7 +374,12 @@ async fn oauth_client_http_checks_personal_and_tenant_actions_and_ceiling_encodi
 	let id = row["id"].as_str().unwrap();
 	let service = personal_credentials::clients(&f.runtime);
 	let client_id = row["id"].as_str().unwrap().parse().unwrap();
-	let original = service.get("alpha", "alice", client_id).await.unwrap();
+	let original =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service.get(outside, "alpha", "alice", client_id).await
+		}))
+		.await
+		.unwrap();
 	let resource = original.secret_resource.as_deref().unwrap();
 	let versions = store.versions("alpha", resource).await.unwrap();
 	for replacement in [None, Some("replacement-canary")] {
@@ -305,7 +392,11 @@ async fn oauth_client_http_checks_personal_and_tenant_actions_and_ceiling_encodi
 			rejected.json::<serde_json::Value>().await.unwrap()["error"],
 			"oauth_client_issuer_immutable"
 		);
-		let unchanged = service.get("alpha", "alice", client_id).await.unwrap();
+		let unchanged = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| service.get(outside, "alpha", "alice", client_id).await,
+		))
+		.await
+		.unwrap();
 		assert_eq!(unchanged.issuer, original.issuer);
 		assert_eq!(unchanged.client_id, original.client_id);
 		assert_eq!(unchanged.revision, original.revision);
@@ -327,10 +418,19 @@ async fn oauth_client_http_checks_personal_and_tenant_actions_and_ceiling_encodi
 			.unwrap();
 		assert_eq!(payload.expose_secret(), "http-client-canary");
 	}
-	personal_credentials::clients(&f.runtime)
-		.put("alpha", "admin", None, input(Ownership::Tenant, None))
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		personal_credentials::clients(&f.runtime)
+			.put(
+				outside,
+				"alpha",
+				"admin",
+				None,
+				input(Ownership::Tenant, None),
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let list = client.get(&url).bearer_auth(&alice).send().await.unwrap();
 	assert_eq!(list.status(), 200);
 	let list: serde_json::Value = list.json().await.unwrap();
@@ -536,11 +636,26 @@ async fn scoped_client_manager_uses_the_stored_issuer_for_all_record_actions(
 	let service = personal_credentials::clients(&f.runtime);
 	let mut allowed = input(Ownership::Tenant, None);
 	allowed.issuer = "https://allowed.example.test".into();
-	let allowed = service.put("alpha", "admin", None, allowed).await.unwrap();
+	let allowed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service.put(outside, "alpha", "admin", None, allowed).await
+		}))
+		.await
+		.unwrap();
 	let mut blocked = input(Ownership::Tenant, Some("blocked-client-canary"));
 	blocked.issuer = "https://blocked.example.test".into();
-	let blocked = service.put("alpha", "admin", None, blocked).await.unwrap();
-	let original = service.get("alpha", "alice", blocked.id).await.unwrap();
+	let blocked =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service.put(outside, "alpha", "admin", None, blocked).await
+		}))
+		.await
+		.unwrap();
+	let original =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service.get(outside, "alpha", "alice", blocked.id).await
+		}))
+		.await
+		.unwrap();
 	let resource = original.secret_resource.as_deref().unwrap();
 	let versions = store.versions("alpha", resource).await.unwrap();
 	let authorization = aidash_server::authorization::Authorization {
@@ -597,7 +712,12 @@ async fn scoped_client_manager_uses_the_stored_issuer_for_all_record_actions(
 		.map(|row| row["id"].as_str().unwrap().to_owned())
 		.collect();
 	assert_eq!((put_status, ids), (403, vec![allowed.id.to_string()]));
-	let unchanged = service.get("alpha", "alice", blocked.id).await.unwrap();
+	let unchanged =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service.get(outside, "alpha", "alice", blocked.id).await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(unchanged.issuer, original.issuer);
 	assert_eq!(unchanged.client_id, original.client_id);
 	assert_eq!(unchanged.revision, original.revision);

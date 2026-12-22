@@ -290,15 +290,18 @@ impl Watch<Event> for Context {
 								.await
 								.map_err(|_| Closed::Authority)
 						} else {
-							Ok(scope
-								.can_emit_listing(event)
-								.await
-								.map_err(|_| Closed::Authority)?
-								.then(|| {
-									event
-										.cloud_event(self.f.store.deployment.as_str())
-										.to_string()
-								}))
+							Ok(crate::database::provider_io::run_owner(
+								crate::database::provider_io::run_root(async |outside| {
+									scope.can_emit_listing(outside, event).await
+								}),
+							)
+							.await
+							.map_err(|_| Closed::Authority)?
+							.then(|| {
+								event
+									.cloud_event(self.f.store.deployment.as_str())
+									.to_string()
+							}))
 						}
 					}
 					.await;
@@ -525,12 +528,17 @@ async fn read(
 			Err(error) => return Err(error),
 		};
 		control.waiting_for_gate(&context.service, false);
-		let page = context
-			.scope
-			.stream_page(cursor, context.thread, || {
-				context.service.record_read(reasons)
-			})
-			.await;
+		let page = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				context
+					.scope
+					.stream_page(outside, cursor, context.thread, || {
+						context.service.record_read(reasons)
+					})
+					.await
+			},
+		))
+		.await;
 		drop(visibility);
 		let (events, scanned, more) = match page {
 			// A commit during the page: read it again from the same cursor (ADR 0153).

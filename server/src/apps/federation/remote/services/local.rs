@@ -340,9 +340,17 @@ async fn dispatch(
 		}
 		("POST", ["scoped", "execution", "deliveries", "prepare"]) => {
 			let input = checked!(body, remote_execution::commands::DeliveryOpen);
-			respond(
-				boxed(|| remote_execution::commands::delivery_prepare(f, admitted, input)).await,
-			)
+			let result = match crate::database::provider_io::try_isolated_root(move |outside| {
+				Box::pin(remote_execution::commands::delivery_prepare(
+					outside, f, admitted, input,
+				))
+			})
+			.await
+			{
+				Ok(result) => result,
+				Err(error) => Err(Error::Conflict(error.to_string())),
+			};
+			respond(result)
 		}
 		("POST", ["scoped", "execution", "deliveries", "chunks"]) => {
 			let input = checked!(body, remote_execution::commands::DeliveryChunk);

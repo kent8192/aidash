@@ -3,7 +3,7 @@
 //! of a person's sign-ins when they leave the Tenant.
 use crate::{
 	Error, Result,
-	authorization::{access::NativeAccess, identity::Actor},
+	authorization::{access::Access, identity::Actor},
 	federation::Federation,
 };
 use aidash_application::{
@@ -28,80 +28,102 @@ impl SiteSignins {
 		})
 	}
 	/// The caller as a person of the Tenant, like a person's own connections.
-	async fn person(&self, actor: &Actor, tenant: &str) -> Result<(String, NativeAccess)> {
+	async fn person(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: &Actor,
+		tenant: &str,
+	) -> Result<String> {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
 		if identity.tenant != tenant {
 			return Err(Error::Forbidden);
 		}
-		let access = NativeAccess::begin(&self.runtime.store, identity).await?;
-		if access
-			.snapshot
-			.bundle
-			.subjects
-			.get(&identity.subject)
-			.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
-		{
-			return access.finish(Err(Error::Forbidden)).await;
-		}
-		Ok((identity.subject.clone(), access))
+		Access::scoped(outside, &self.runtime.store, identity, async |access| {
+			if access
+				.snapshot
+				.bundle
+				.subjects
+				.get(&identity.subject)
+				.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
+			{
+				return Err(Error::Forbidden);
+			}
+			Ok(identity.subject.clone())
+		})
+		.await
 	}
 	/// A Tenant Administrator: the permission to force-disconnect another
 	/// person's connections covers deleting their sign-ins (ADR 0164).
-	async fn administrator(&self, actor: &Actor, tenant: &str) -> Result<NativeAccess> {
+	async fn administrator(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: &Actor,
+		tenant: &str,
+	) -> Result<()> {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
 		if identity.tenant != tenant {
 			return Err(Error::Forbidden);
 		}
-		let mut access = NativeAccess::begin(&self.runtime.store, identity).await?;
-		let resource = access.resource("connection", "site-signins", serde_json::json!({}));
-		if !access
-			.decide(
-				&resource,
-				aidash_domain::identity::tenant_administration::CONNECTION_ADMINISTER,
-			)
-			.await?
-		{
-			return access.finish(Err(Error::Forbidden)).await;
-		}
-		Ok(access)
+		Access::scoped(outside, &self.runtime.store, identity, async |access| {
+			let resource = access.resource("connection", "site-signins", serde_json::json!({}));
+			if !access
+				.decide(
+					&resource,
+					aidash_domain::identity::tenant_administration::CONNECTION_ADMINISTER,
+				)
+				.await?
+			{
+				return Err(Error::Forbidden);
+			}
+			Ok(())
+		})
+		.await
 	}
 	/// The caller's sites, never a value.
-	pub(crate) async fn mine(&self, actor: Actor, tenant: String) -> Result<Vec<Summary>> {
-		let (subject, access) = self.person(&actor, &tenant).await?;
-		let result = self.service()?.list(&tenant, &subject).await;
-		access.finish(result.map_err(Into::into)).await
+	pub(crate) async fn mine(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		tenant: String,
+	) -> Result<Vec<Summary>> {
+		let subject = self.person(outside, &actor, &tenant).await?;
+		self.service()?
+			.list(&tenant, &subject)
+			.await
+			.map_err(Into::into)
 	}
 	pub(crate) async fn delete_mine(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		domain: String,
 	) -> Result<Deletion> {
-		let (subject, access) = self.person(&actor, &tenant).await?;
-		let result = self
-			.service()?
+		let subject = self.person(outside, &actor, &tenant).await?;
+		self.service()?
 			.delete_domain(&tenant, &subject, &domain)
-			.await;
-		access.finish(result.map_err(Into::into)).await
+			.await
+			.map_err(Into::into)
 	}
 	/// Deletes one person's sign-ins, or everyone's when `subject` is `None`.
 	pub(crate) async fn administer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		subject: Option<String>,
 	) -> Result<Deletion> {
-		let access = self.administrator(&actor, &tenant).await?;
+		self.administrator(outside, &actor, &tenant).await?;
 		let service = self.service()?;
-		let result = match subject {
+		match subject {
 			Some(subject) => service.delete_person(&tenant, &subject).await,
 			None => service.delete_tenant(&tenant).await,
-		};
-		access.finish(result.map_err(Into::into)).await
+		}
+		.map_err(Into::into)
 	}
 }
 

@@ -172,20 +172,24 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&node,
-			&aidash_domain::registry::EntityRef {
-				id: "fixture".into(),
-				version: "1.0.0".into(),
-			},
-			0,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&node,
+				&aidash_domain::registry::EntityRef {
+					id: "fixture".into(),
+					version: "1.0.0".into(),
+				},
+				0,
+				true,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let settings = aidash_domain::scratch::ScratchSettings {
 		external_services: ["fixture".to_owned()].into(),
 		..Default::default()

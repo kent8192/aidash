@@ -120,9 +120,22 @@ async fn provider_credentials(store: &Store, tenant: &str) -> Result<()> {
 	if let Some(service) = &store.oauth_connections {
 		service.retire_tenant(tenant).await?;
 	}
-	super::oauth_clients::service(store)
-		.retire_tenant(tenant)
-		.await?;
+	{
+		let store = store.clone();
+		let tenant = tenant.to_owned();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				super::oauth_clients::service(&store)
+					.retire_tenant(outside, &tenant)
+					.await
+					.map_err(crate::Error::from)
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value?;
+	}
 	if let Some(service) = &store.plan_connections {
 		service.retire_tenant(tenant, ACTOR).await?;
 	}
@@ -148,97 +161,139 @@ async fn capability_objects(store: &Store, tenant: &str) -> Result<()> {
 		.await?;
 	// The Tenant is already inaccessible and its deletion row is locked. Drop
 	// revision and receipt references before erasing its logical objects.
+	// Each Work-pool batch runs on an isolated root so it never shares the
+	// caller task holding the restoration_pool deletion lease (ADR 0234).
 	{
-		let mut tx = store.pool.begin(&scope()).await?;
-		let (sql, values) = Query::delete()
-			.from_table(Alias::new("core_blob_references"))
-			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-			.build(PostgresQueryBuilder);
-		// Unbounded until #744 splits it into batches.
-		crate::database::limits::execute_unlimited(&mut *tx, &sql, convert_values(values)).await?;
-		tx.commit().await?;
+		let store = store.clone();
+		let tenant = tenant.to_owned();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope(), async |tx| {
+						let (sql, values) = Query::delete()
+							.from_table(Alias::new("core_blob_references"))
+							.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&tenant)))
+							.build(PostgresQueryBuilder);
+						// Unbounded until #744 splits it into batches.
+						crate::database::limits::execute_unlimited(
+							&mut **tx,
+							&sql,
+							convert_values(values),
+						)
+						.await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value?;
 	}
 	loop {
-		let mut tx = store.pool.begin(&scope()).await?;
-		let ids: Vec<Uuid> = {
-			let tx = &mut tx;
-			native::query_scalar(
-				&Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("core_objects"))
-					.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-					.limit(OBJECT_BATCH)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_all(&mut **tx)
-			.await?
-		};
-		if ids.is_empty() {
-			let digests: Vec<String> = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("digest"))
-					.from(Alias::new("core_blobs"))
-					.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-					.limit(OBJECT_BATCH)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_all(&mut *tx)
-			.await?;
-			if digests.is_empty() {
-				tx.commit().await?;
-				store
-					.capabilities
-					.purge_tenant_intents(&store.pool, tenant)
-					.await?;
-				store
-					.capabilities
-					.blob_store()
-					.await?
-					.delete_tenant(tenant)
-					.await?;
-				return Ok(());
-			}
-			for digest in digests {
-				let lock = format!("core-blob:{tenant}:{digest}");
-				native::query(
-					&Query::select()
-						.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-							"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-							vec![Expr::value(lock).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut *tx)
-				.await?;
-				let parsed = digest
-					.parse()
-					.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
-				store
-					.capabilities
-					.blob_store()
-					.await?
-					.delete(tenant, parsed)
-					.await?;
-				native::query(
-					&Query::delete()
-						.from_table(Alias::new("core_blobs"))
-						.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-						.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut *tx)
-				.await?;
-			}
-			tx.commit().await?;
-			continue;
-		}
-		for id in ids {
+		let batch_store = store.clone();
+		let batch_tenant = tenant.to_owned();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				batch_store
+					.pool
+					.scoped_with(outside, &scope(), async |tx| {
+						let ids: Vec<Uuid> = native::query_scalar(
+							&Query::select()
+								.column(Alias::new("id"))
+								.from(Alias::new("core_objects"))
+								.and_where(
+									Expr::col(Alias::new("tenant")).eq(Expr::value(&batch_tenant)),
+								)
+								.limit(OBJECT_BATCH)
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_all(&mut **tx)
+						.await?;
+						if ids.is_empty() {
+							let digests: Vec<String> = native::query_scalar(
+								&Query::select()
+									.column(Alias::new("digest"))
+									.from(Alias::new("core_blobs"))
+									.and_where(
+										Expr::col(Alias::new("tenant"))
+											.eq(Expr::value(&batch_tenant)),
+									)
+									.limit(OBJECT_BATCH)
+									.to_string(PostgresQueryBuilder),
+							)
+							.scalar_all(&mut **tx)
+							.await?;
+							if digests.is_empty() {
+								return Ok(true);
+							}
+							for digest in digests {
+								let lock = format!("core-blob:{batch_tenant}:{digest}");
+								native::query(
+									&Query::select()
+										.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+											"(pg_advisory_xact_lock(hashtextextended(?, 0)))"
+												.into(),
+											vec![Expr::value(lock).into()],
+										))
+										.to_string(PostgresQueryBuilder),
+								)
+								.execute(&mut **tx)
+								.await?;
+								let parsed = digest.parse().map_err(|_| {
+									crate::Error::Conflict("OBJECT_INTEGRITY".into())
+								})?;
+								batch_store
+									.capabilities
+									.blob_store()
+									.await?
+									.delete(&batch_tenant, parsed)
+									.await?;
+								native::query(
+									&Query::delete()
+										.from_table(Alias::new("core_blobs"))
+										.and_where(
+											Expr::col(Alias::new("tenant"))
+												.eq(Expr::value(&batch_tenant)),
+										)
+										.and_where(
+											Expr::col(Alias::new("digest")).eq(Expr::value(digest)),
+										)
+										.to_string(PostgresQueryBuilder),
+								)
+								.execute(&mut **tx)
+								.await?;
+							}
+							return Ok(false);
+						}
+						for id in ids {
+							batch_store
+								.capabilities
+								.erase_committed(tx, &batch_tenant, id, true)
+								.await?;
+						}
+						Ok(false)
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		if output.value? {
 			store
 				.capabilities
-				.erase_committed(&mut tx, tenant, id, true)
+				.purge_tenant_intents(&store.pool, tenant)
 				.await?;
+			store
+				.capabilities
+				.blob_store()
+				.await?
+				.delete_tenant(tenant)
+				.await?;
+			return Ok(());
 		}
-		tx.commit().await?;
 	}
 }
 

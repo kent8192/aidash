@@ -3165,20 +3165,24 @@ async fn node_deletion_settles_generation_once_after_restore(
 	// release only its allocation and must not disable the sibling executor.
 	// Model approval was copied when the sibling Node was created.
 	for id in ["http", "research"] {
-		aidash_server::authorization::Authorization {
-			pool: f.store.pool.clone(),
-		}
-		.set_catalog(
-			"acme",
-			&sibling,
-			&aidash_domain::registry::EntityRef {
-				id: id.into(),
-				version: "1.0.0".into(),
-			},
-			0,
-			true,
-			"deployment_administrator",
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: f.store.pool.clone(),
+			}
+			.set_catalog(
+				outside,
+				"acme",
+				&sibling,
+				&aidash_domain::registry::EntityRef {
+					id: id.into(),
+					version: "1.0.0".into(),
+				},
+				0,
+				true,
+				"deployment_administrator",
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	}

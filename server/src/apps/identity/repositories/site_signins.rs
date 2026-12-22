@@ -80,24 +80,32 @@ impl Repository for NativeRepository {
 		}))
 	}
 	async fn subjects(&self, tenant: &str) -> Result<Vec<String>> {
-		let mut tx = self
-			.pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?
-			.into_executor()
-			.await?;
-		let mut subjects: Vec<_> = Record::objects()
-			.filter(Record::field_tenant().eq(tenant))
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(framework)?
-			.into_iter()
-			.map(|r| r.subject)
-			.collect();
-		tx.commit().await.map_err(crate::Error::from)?;
-		subjects.sort();
-		subjects.dedup();
-		Ok(subjects)
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let scope = TenancyScope::tenant(&tenant)?;
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					let mut subjects: Vec<_> = Record::objects()
+						.filter(Record::field_tenant().eq(tenant.as_str()))
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)
+						.map_err(crate::Error::from)?
+						.into_iter()
+						.map(|r| r.subject)
+						.collect();
+					subjects.sort();
+					subjects.dedup();
+					Ok(subjects)
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value.map_err(Into::into)
 	}
 }
 #[async_trait]

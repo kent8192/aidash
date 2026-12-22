@@ -38,7 +38,7 @@ pub async fn retrieve_with_query(
 ) -> Result<Option<Value>> {
 	if repository.remote() {
 		let result = repository
-			.remote_context(task, inputs, query, budget)
+			.remote_context(outside, task, inputs, query, budget)
 			.await?;
 		repository.refresh_remote().await?;
 		// The receipt keeps its field; the model sees it only when something was

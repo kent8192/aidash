@@ -32,7 +32,10 @@ impl CollaborationManagement {
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);
 		};
-		scope.task_page(page.offset).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| scope.task_page(outside, page.offset).await,
+		))
+		.await
 	}
 	/// Open a Thread and its Root Task from a request to a Node or a
 	/// Conductor, with Playbooks when supplied.
@@ -76,17 +79,23 @@ impl CollaborationManagement {
 					use_: input.playbook_use,
 				}
 			};
-			return interaction::conducted(
-				&f,
-				&identity,
-				interaction::ConductedStart {
-					title: &title,
-					request,
-					node: input.node.as_ref(),
-					task_model: input.task_model,
-					playbooks,
-					scratch_space_id: input.scratch_space_id,
-				},
+			return crate::database::provider_io::run_owner(
+				crate::database::provider_io::run_root(async |outside| {
+					interaction::conducted(
+						outside,
+						&f,
+						&identity,
+						interaction::ConductedStart {
+							title: &title,
+							request,
+							node: input.node.as_ref(),
+							task_model: input.task_model,
+							playbooks,
+							scratch_space_id: input.scratch_space_id,
+						},
+					)
+					.await
+				}),
 			)
 			.await;
 		}
@@ -106,22 +115,30 @@ impl CollaborationManagement {
 				let Actor::Subject(identity) = actor else {
 					return Err(Error::Forbidden);
 				};
-				Ok(interaction::conversation(
-					&f,
-					&identity,
-					aidash_application::threads::ConversationRequest {
-						task_model: input.task_model,
-						title: &input.title,
-						request,
-						goal: input.goal.as_deref(),
-						target,
-						target_kind: target_kind.as_str(),
-						node: input.node.as_ref(),
-						scratch_space_id: input.scratch_space_id,
-					},
+				Ok(
+					crate::database::provider_io::run_owner(
+						crate::database::provider_io::run_root(async |outside| {
+							interaction::conversation(
+								outside,
+								&f,
+								&identity,
+								aidash_application::threads::ConversationRequest {
+									task_model: input.task_model,
+									title: &input.title,
+									request,
+									goal: input.goal.as_deref(),
+									target,
+									target_kind: target_kind.as_str(),
+									node: input.node.as_ref(),
+									scratch_space_id: input.scratch_space_id,
+								},
+							)
+							.await
+						}),
+					)
+					.await?
+					.into(),
 				)
-				.await?
-				.into())
 			}
 			(None, None) => Err(Error::Invalid(
 				"A Thread starts from a request, a Playbook or a Node.".into(),
@@ -245,10 +262,11 @@ impl CollaborationManagement {
 		actor: Actor,
 		id: Uuid,
 	) -> Result<crate::apps::workspaces::repositories::topology::CardTopology> {
-		scoped(&self.runtime, actor)
-			.ok_or_else(|| Error::NotFound("Thread".into()))?
-			.topology(id)
-			.await
+		let scope = scoped(&self.runtime, actor).ok_or_else(|| Error::NotFound("Thread".into()))?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| scope.topology(outside, id).await,
+		))
+		.await
 	}
 	pub(crate) async fn thread_get(
 		&self,
@@ -260,7 +278,10 @@ impl CollaborationManagement {
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);
 		};
-		scope.card_detail(id, events_before).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| scope.card_detail(outside, id, events_before).await,
+		))
+		.await
 	}
 	pub(crate) async fn thread_update(
 		&self,
@@ -272,7 +293,14 @@ impl CollaborationManagement {
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);
 		};
-		scope.update(id, input.revision, &input.title).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				scope
+					.update(outside, id, input.revision, &input.title)
+					.await
+			},
+		))
+		.await
 	}
 	pub(crate) async fn task_create(
 		&self,
@@ -298,13 +326,19 @@ impl CollaborationManagement {
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);
 		};
-		scope
-			.create_task(
-				id,
-				&input,
-				headers.get("idempotency-key").and_then(|h| h.to_str().ok()),
-			)
-			.await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				scope
+					.create_task(
+						outside,
+						id,
+						&input,
+						headers.get("idempotency-key").and_then(|h| h.to_str().ok()),
+					)
+					.await
+			},
+		))
+		.await
 	}
 	pub(crate) async fn task_abandon(
 		&self,
@@ -316,7 +350,13 @@ impl CollaborationManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		interaction::abandon(&f, &identity, id, input.revision, &input.reason).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				interaction::abandon(outside, &f, &identity, id, input.revision, &input.reason)
+					.await
+			},
+		))
+		.await
 	}
 }
 
@@ -330,7 +370,12 @@ impl CollaborationManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		interaction::task_goal(&self.runtime, &identity, id, change).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				interaction::task_goal(outside, &self.runtime, &identity, id, change).await
+			},
+		))
+		.await
 	}
 }
 

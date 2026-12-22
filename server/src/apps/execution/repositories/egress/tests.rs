@@ -97,20 +97,26 @@ pub(crate) async fn set_approval(
 		.unwrap()
 		.into_iter()
 		.find(|binding| binding.entry_id == id && binding.entry_version == version);
-	authorization
-		.set_catalog(
-			"acme",
-			node,
-			&EntityRef {
-				id: id.to_owned(),
-				version: version.to_owned(),
-			},
-			current.map_or(0, |binding| binding.revision),
-			enabled,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					node,
+					&EntityRef {
+						id: id.to_owned(),
+						version: version.to_owned(),
+					},
+					current.map_or(0, |binding| binding.revision),
+					enabled,
+					"deployment_administrator",
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 }
 
 async fn insert_space(f: &crate::federation::Federation, services: &[&str]) -> Uuid {

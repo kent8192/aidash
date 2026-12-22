@@ -14,7 +14,7 @@ use crate::apps::identity::services::oidc::{
 };
 use crate::database::native::{Transaction, query as execute_query, query_as, query_scalar};
 use crate::{Error, Result, federation::Federation};
-use aidash_application::tenancy::TenancyScope;
+use aidash_application::{OutsideTx, tenancy::TenancyScope};
 use aidash_domain::identity::mcp_clients::{
 	self, ACCESS_PREFIX, Lifetimes, REFRESH_PREFIX, Refresh, SuccessorState,
 };
@@ -148,7 +148,11 @@ fn valid_challenge(challenge: &str) -> bool {
 /// document, records it, and sends the browser on to the consent page.
 /// Nothing is redirected to the client before its redirect URI is checked
 /// against its own document.
-pub(crate) async fn authorize(f: &Federation, input: AuthorizeQuery) -> Result<Response> {
+pub(crate) async fn authorize(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	input: AuthorizeQuery,
+) -> Result<Response> {
 	let config = own_server(f)?;
 	let client = mcp_clients::client_id(&input.client_id)?;
 	if input.response_type != "code" {
@@ -187,68 +191,73 @@ pub(crate) async fn authorize(f: &Federation, input: AuthorizeQuery) -> Result<R
 			"redirect_uri is not listed in the client metadata document".into(),
 		));
 	}
-	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
-	// Serialize bounded admission across replicas using a transaction-owned lock.
-	let lock = Query::select()
-		.expr(Expr::cust("pg_advisory_xact_lock(714234282)"))
-		.to_string(PostgresQueryBuilder);
-	execute_query(&lock).execute(&mut *tx).await?;
-	let prune = Query::delete()
-		.from_table(table("mcp_authorization_requests"))
-		.and_where(Expr::col(table("expires_at")).lt(Expr::cust("clock_timestamp()")))
-		.to_string(PostgresQueryBuilder);
-	execute_query(&prune).execute(&mut *tx).await?;
-	let count = Query::select()
-		.expr(Expr::cust("count(*)"))
-		.from(table("mcp_authorization_requests"))
-		.to_string(PostgresQueryBuilder);
-	let count: i64 = query_scalar(&count).scalar_one(&mut *tx).await?;
-	if count >= MAX_PENDING_REQUESTS {
-		return Err(Error::RateLimited);
-	}
-	let id = Uuid::new_v4();
-	let insert = Query::insert()
-		.into_table(table("mcp_authorization_requests"))
-		.columns(
-			[
-				"id",
-				"client_id",
-				"client_name",
-				"redirect_uri",
-				"state",
-				"challenge",
-				"resource",
-				"origin",
-				"expires_at",
-			]
-			.map(table),
-		)
-		.from_subquery(
-			Query::select()
-				.expr(Expr::cust("$1"))
-				.expr(Expr::cust("$2"))
-				.expr(Expr::cust("$3"))
-				.expr(Expr::cust("$4"))
-				.expr(Expr::cust("$5"))
-				.expr(Expr::cust("$6"))
-				.expr(Expr::cust("$7"))
-				.expr(Expr::cust("$8"))
-				.expr(Expr::cust("clock_timestamp()+interval '10 minutes'"))
-				.to_owned(),
-		)
-		.to_string(PostgresQueryBuilder);
-	execute_query(&insert)
-		.bind(id)
-		.bind(metadata.client_id)
-		.bind(metadata.client_name)
-		.bind(input.redirect_uri)
-		.bind(input.state)
-		.bind(input.code_challenge)
-		.bind(resource)
-		.bind(config.public_origin)
-		.execute(&mut *tx)
+	let id = f
+		.store
+		.pool
+		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+			// Serialize bounded admission across replicas using a transaction-owned lock.
+			let lock = Query::select()
+				.expr(Expr::cust("pg_advisory_xact_lock(714234282)"))
+				.to_string(PostgresQueryBuilder);
+			execute_query(&lock).execute(&mut **tx).await?;
+			let prune = Query::delete()
+				.from_table(table("mcp_authorization_requests"))
+				.and_where(Expr::col(table("expires_at")).lt(Expr::cust("clock_timestamp()")))
+				.to_string(PostgresQueryBuilder);
+			execute_query(&prune).execute(&mut **tx).await?;
+			let count = Query::select()
+				.expr(Expr::cust("count(*)"))
+				.from(table("mcp_authorization_requests"))
+				.to_string(PostgresQueryBuilder);
+			let count: i64 = query_scalar(&count).scalar_one(&mut **tx).await?;
+			if count >= MAX_PENDING_REQUESTS {
+				return Err(Error::RateLimited);
+			}
+			let id = Uuid::new_v4();
+			let insert = Query::insert()
+				.into_table(table("mcp_authorization_requests"))
+				.columns(
+					[
+						"id",
+						"client_id",
+						"client_name",
+						"redirect_uri",
+						"state",
+						"challenge",
+						"resource",
+						"origin",
+						"expires_at",
+					]
+					.map(table),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::cust("$1"))
+						.expr(Expr::cust("$2"))
+						.expr(Expr::cust("$3"))
+						.expr(Expr::cust("$4"))
+						.expr(Expr::cust("$5"))
+						.expr(Expr::cust("$6"))
+						.expr(Expr::cust("$7"))
+						.expr(Expr::cust("$8"))
+						.expr(Expr::cust("clock_timestamp()+interval '10 minutes'"))
+						.to_owned(),
+				)
+				.to_string(PostgresQueryBuilder);
+			execute_query(&insert)
+				.bind(id)
+				.bind(metadata.client_id)
+				.bind(metadata.client_name)
+				.bind(input.redirect_uri)
+				.bind(input.state)
+				.bind(input.code_challenge)
+				.bind(resource)
+				.bind(config.public_origin)
+				.execute(&mut **tx)
+				.await?;
+			Ok(id)
+		})
 		.await?;
-	tx.commit().await?;
 	Ok(Response::new(StatusCode::SEE_OTHER).with_location(&format!("/oauth/consent?request={id}")))
 }
 
@@ -386,6 +395,7 @@ pub(crate) async fn consent_page(
 /// Records the person's decision and returns the browser to the client with
 /// a code, or with `access_denied`.
 pub(crate) async fn consent(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	headers: HeaderMap,
 	input: Consent,
@@ -402,49 +412,54 @@ pub(crate) async fn consent(
 		"deny" => false,
 		_ => return Err(Error::Invalid("decision must be allow or deny".into())),
 	};
-	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
-	let code = random_secret();
-	let mine = Condition::all()
-		.add(Expr::col(table("id")).eq(Expr::value(input.request)))
-		.add(Expr::col(table("browser_session_id")).eq(Expr::value(session.id)))
-		.add(Expr::col(table("code_hash")).is_null())
-		.add(Expr::col(table("expires_at")).gt(Expr::cust("clock_timestamp()")))
-		.add(Expr::col(table("origin")).eq(Expr::value(config.public_origin)));
-	let pending: Pending = if allow {
-		let update = Query::update()
-			.table(table("mcp_authorization_requests"))
-			.value_expr(table("code_hash"), Expr::value(digest(&code)))
-			.value_expr(
-				table("expires_at"),
-				Expr::cust("clock_timestamp()+interval '60 seconds'"),
-			)
-			.cond_where(mine)
-			.returning(PENDING_COLUMNS.map(table))
-			.to_string(PostgresQueryBuilder);
-		query_as(&update).fetch_optional(&mut *tx).await?
-	} else {
-		let delete = Query::delete()
-			.from_table(table("mcp_authorization_requests"))
-			.cond_where(mine)
-			.returning(PENDING_COLUMNS.map(table))
-			.to_string(PostgresQueryBuilder);
-		query_as(&delete).fetch_optional(&mut *tx).await?
-	}
-	.ok_or(Error::Unauthorized)?;
-	let mut callback = mcp_clients::redirect_uri(&pending.redirect_uri)?;
-	{
-		let mut pairs = callback.query_pairs_mut();
-		if allow {
-			pairs.append_pair("code", &code);
-		} else {
-			pairs.append_pair("error", "access_denied");
-		}
-		if let Some(state) = &pending.state {
-			pairs.append_pair("state", state);
-		}
-		pairs.append_pair("iss", config.public_origin);
-	}
-	tx.commit().await?;
+	let callback = f
+		.store
+		.pool
+		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+			let code = random_secret();
+			let mine = Condition::all()
+				.add(Expr::col(table("id")).eq(Expr::value(input.request)))
+				.add(Expr::col(table("browser_session_id")).eq(Expr::value(session.id)))
+				.add(Expr::col(table("code_hash")).is_null())
+				.add(Expr::col(table("expires_at")).gt(Expr::cust("clock_timestamp()")))
+				.add(Expr::col(table("origin")).eq(Expr::value(config.public_origin)));
+			let pending: Pending = if allow {
+				let update = Query::update()
+					.table(table("mcp_authorization_requests"))
+					.value_expr(table("code_hash"), Expr::value(digest(&code)))
+					.value_expr(
+						table("expires_at"),
+						Expr::cust("clock_timestamp()+interval '60 seconds'"),
+					)
+					.cond_where(mine)
+					.returning(PENDING_COLUMNS.map(table))
+					.to_string(PostgresQueryBuilder);
+				query_as(&update).fetch_optional(&mut **tx).await?
+			} else {
+				let delete = Query::delete()
+					.from_table(table("mcp_authorization_requests"))
+					.cond_where(mine)
+					.returning(PENDING_COLUMNS.map(table))
+					.to_string(PostgresQueryBuilder);
+				query_as(&delete).fetch_optional(&mut **tx).await?
+			}
+			.ok_or(Error::Unauthorized)?;
+			let mut callback = mcp_clients::redirect_uri(&pending.redirect_uri)?;
+			{
+				let mut pairs = callback.query_pairs_mut();
+				if allow {
+					pairs.append_pair("code", &code);
+				} else {
+					pairs.append_pair("error", "access_denied");
+				}
+				if let Some(state) = &pending.state {
+					pairs.append_pair("state", state);
+				}
+				pairs.append_pair("iss", config.public_origin);
+			}
+			Ok(callback)
+		})
+		.await?;
 	Ok(Response::new(StatusCode::SEE_OTHER).with_location(callback.as_str()))
 }
 
@@ -490,18 +505,23 @@ impl TokenError {
 }
 
 pub(crate) async fn token(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	input: TokenRequest,
 ) -> std::result::Result<Tokens, TokenError> {
 	own_server(f)?;
 	match input.grant_type.as_str() {
-		"authorization_code" => exchange(f, input).await,
-		"refresh_token" => refresh(f, input).await,
+		"authorization_code" => exchange(outside, f, input).await,
+		"refresh_token" => refresh(outside, f, input).await,
 		_ => Err(TokenError::UnsupportedGrantType),
 	}
 }
 
-async fn exchange(f: &Federation, input: TokenRequest) -> std::result::Result<Tokens, TokenError> {
+async fn exchange(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	input: TokenRequest,
+) -> std::result::Result<Tokens, TokenError> {
 	let config = required_config(f)?;
 	let lifetimes = lifetimes()?;
 	let (Some(code), Some(verifier), Some(redirect_uri), Some(client_id)) = (
@@ -554,98 +574,103 @@ async fn exchange(f: &Federation, input: TokenRequest) -> std::result::Result<To
 	// Provider validation may use pooled connections; finish it before taking
 	// a transaction connection.
 	oidc::validate_session_identity(f, browser).await?;
-	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
-	super::desktop::lock_identity(&mut tx, identity_id, LockType::Share).await?;
-	// Consume the proof atomically; concurrent exchanges issue at most one session.
-	let take = Query::delete()
-		.from_table(table("mcp_authorization_requests"))
-		.cond_where(proof)
-		.returning(PENDING_COLUMNS.map(table))
-		.to_string(PostgresQueryBuilder);
-	let pending: Pending = query_as(&take)
-		.fetch_optional(&mut *tx)
-		.await?
-		.ok_or(TokenError::InvalidGrant)?;
-	if pending.browser_session_id != Some(browser_id) {
-		return Err(TokenError::InvalidGrant);
-	}
-	let browser = browser_session(f, Some(&mut tx), browser_id).await?;
-	if browser.identity_id() != identity_id || !browser_current(&browser, &config) {
-		return Err(TokenError::InvalidGrant);
-	}
-	let session_id = Uuid::new_v4();
-	let tokens = Tokens::bearer(
-		format!("{ACCESS_PREFIX}{}", random_secret()),
-		format!("{REFRESH_PREFIX}{}", random_secret()),
-		lifetimes.access,
-	);
-	let insert = Query::insert()
-		.into_table(table("dashboard_sessions"))
-		.columns(
-			[
-				"id",
-				"identity_id",
-				"token_hash",
-				"csrf_hash",
-				"created_at",
-				"last_activity_at",
-				"expires_at",
-				"desktop",
-				"desktop_idle_seconds",
-				"access_expires_at",
-				"provider_sid",
-				"auth_time",
-			]
-			.map(table),
-		)
-		.from_subquery(
-			Query::select()
-				.expr(Expr::cust("$1"))
-				.expr(Expr::cust("$2"))
-				.expr(Expr::cust("$3"))
-				.expr(Expr::cust("$4"))
-				.expr(Expr::cust("clock_timestamp()"))
-				.expr(Expr::cust("clock_timestamp()"))
-				.expr(Expr::cust("clock_timestamp()+make_interval(secs => $5)"))
-				.expr(Expr::val(true))
-				.expr(Expr::cust("$6"))
-				.expr(Expr::cust("clock_timestamp()+make_interval(secs => $7)"))
-				.expr(Expr::val(browser.provider_sid.clone()))
-				.expr(Expr::val(browser.auth_time))
-				.to_owned(),
-		)
-		.to_string(PostgresQueryBuilder);
-	execute_query(&insert)
-		.bind(session_id)
-		.bind(identity_id)
-		.bind(digest(&tokens.access_token))
-		.bind(digest(&random_secret()))
-		.bind(lifetimes.absolute as f64)
-		.bind(lifetimes.idle)
-		.bind(lifetimes.access as f64)
-		.execute(&mut *tx)
+	let tokens = f
+		.store
+		.pool
+		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+			super::desktop::lock_identity(tx, identity_id, LockType::Share).await?;
+			// Consume the proof atomically; concurrent exchanges issue at most one session.
+			let take = Query::delete()
+				.from_table(table("mcp_authorization_requests"))
+				.cond_where(proof)
+				.returning(PENDING_COLUMNS.map(table))
+				.to_string(PostgresQueryBuilder);
+			let pending: Pending = query_as(&take)
+				.fetch_optional(&mut **tx)
+				.await?
+				.ok_or(Error::Unauthorized)?;
+			if pending.browser_session_id != Some(browser_id) {
+				return Err(Error::Unauthorized);
+			}
+			let browser = browser_session(f, Some(tx), browser_id).await?;
+			if browser.identity_id() != identity_id || !browser_current(&browser, &config) {
+				return Err(Error::Unauthorized);
+			}
+			let session_id = Uuid::new_v4();
+			let tokens = Tokens::bearer(
+				format!("{ACCESS_PREFIX}{}", random_secret()),
+				format!("{REFRESH_PREFIX}{}", random_secret()),
+				lifetimes.access,
+			);
+			let insert = Query::insert()
+				.into_table(table("dashboard_sessions"))
+				.columns(
+					[
+						"id",
+						"identity_id",
+						"token_hash",
+						"csrf_hash",
+						"created_at",
+						"last_activity_at",
+						"expires_at",
+						"desktop",
+						"desktop_idle_seconds",
+						"access_expires_at",
+						"provider_sid",
+						"auth_time",
+					]
+					.map(table),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::cust("$1"))
+						.expr(Expr::cust("$2"))
+						.expr(Expr::cust("$3"))
+						.expr(Expr::cust("$4"))
+						.expr(Expr::cust("clock_timestamp()"))
+						.expr(Expr::cust("clock_timestamp()"))
+						.expr(Expr::cust("clock_timestamp()+make_interval(secs => $5)"))
+						.expr(Expr::val(true))
+						.expr(Expr::cust("$6"))
+						.expr(Expr::cust("clock_timestamp()+make_interval(secs => $7)"))
+						.expr(Expr::val(browser.provider_sid.clone()))
+						.expr(Expr::val(browser.auth_time))
+						.to_owned(),
+				)
+				.to_string(PostgresQueryBuilder);
+			execute_query(&insert)
+				.bind(session_id)
+				.bind(identity_id)
+				.bind(digest(&tokens.access_token))
+				.bind(digest(&random_secret()))
+				.bind(lifetimes.absolute as f64)
+				.bind(lifetimes.idle)
+				.bind(lifetimes.access as f64)
+				.execute(&mut **tx)
+				.await?;
+			let record = Query::insert()
+				.into_table(table("mcp_sessions"))
+				.columns(["id", "session_id", "client_id", "client_name", "created_at"].map(table))
+				.from_subquery(
+					Query::select()
+						.expr(Expr::cust("$1"))
+						.expr(Expr::cust("$1"))
+						.expr(Expr::cust("$2"))
+						.expr(Expr::cust("$3"))
+						.expr(Expr::cust("clock_timestamp()"))
+						.to_owned(),
+				)
+				.to_string(PostgresQueryBuilder);
+			execute_query(&record)
+				.bind(session_id)
+				.bind(pending.client_id)
+				.bind(pending.client_name)
+				.execute(&mut **tx)
+				.await?;
+			insert_refresh(tx, session_id, &tokens.refresh_token).await?;
+			Ok(tokens)
+		})
 		.await?;
-	let record = Query::insert()
-		.into_table(table("mcp_sessions"))
-		.columns(["id", "session_id", "client_id", "client_name", "created_at"].map(table))
-		.from_subquery(
-			Query::select()
-				.expr(Expr::cust("$1"))
-				.expr(Expr::cust("$1"))
-				.expr(Expr::cust("$2"))
-				.expr(Expr::cust("$3"))
-				.expr(Expr::cust("clock_timestamp()"))
-				.to_owned(),
-		)
-		.to_string(PostgresQueryBuilder);
-	execute_query(&record)
-		.bind(session_id)
-		.bind(pending.client_id)
-		.bind(pending.client_name)
-		.execute(&mut *tx)
-		.await?;
-	insert_refresh(&mut tx, session_id, &tokens.refresh_token).await?;
-	tx.commit().await?;
 	Ok(tokens)
 }
 
@@ -702,7 +727,11 @@ async fn insert_refresh(tx: &mut Transaction, session: Uuid, token: &str) -> Res
 	Ok(())
 }
 
-async fn refresh(f: &Federation, input: TokenRequest) -> std::result::Result<Tokens, TokenError> {
+async fn refresh(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	input: TokenRequest,
+) -> std::result::Result<Tokens, TokenError> {
 	let lifetimes = lifetimes()?;
 	let (Some(presented), Some(client_id)) =
 		(input.refresh_token.as_deref(), input.client_id.as_deref())
@@ -737,114 +766,121 @@ async fn refresh(f: &Federation, input: TokenRequest) -> std::result::Result<Tok
 	let candidate = browser_session(f, None, id).await?;
 	let identity_id = candidate.identity_id();
 	oidc::validate_session_identity(f, candidate).await?;
-	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
-	super::desktop::lock_identity(&mut tx, identity_id, LockType::Share).await?;
-	let query = Query::select()
-		.columns(SESSION_COLUMNS.map(table))
-		.from(table("dashboard_sessions"))
-		.and_where(Expr::col(table("id")).eq(Expr::value(id)))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	let session: BrowserSession = query_as(&query)
-		.fetch_optional(&mut *tx)
-		.await?
-		.ok_or(TokenError::InvalidGrant)?;
-	if session.identity_id() != identity_id {
-		return Err(TokenError::InvalidGrant);
-	}
-	valid_session(&session, false)?;
-	let successor = Query::select()
-		.column(table("successor_hash"))
-		.from(table("mcp_refresh_credentials"))
-		.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(presented))))
-		.and_where(Expr::col(table("session_id")).eq(Expr::value(id)))
-		.to_string(PostgresQueryBuilder);
-	let successor: Option<Vec<u8>> = query_scalar(&successor)
-		.scalar_optional(&mut *tx)
-		.await?
-		.ok_or(TokenError::InvalidGrant)?;
-	let state = match &successor {
-		None => None,
-		Some(hash) => {
-			let used = Query::select()
+	let tokens = f
+		.store
+		.pool
+		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+			super::desktop::lock_identity(tx, identity_id, LockType::Share).await?;
+			let query = Query::select()
+				.columns(SESSION_COLUMNS.map(table))
+				.from(table("dashboard_sessions"))
+				.and_where(Expr::col(table("id")).eq(Expr::value(id)))
+				.lock(LockType::Update)
+				.to_string(PostgresQueryBuilder);
+			let session: BrowserSession = query_as(&query)
+				.fetch_optional(&mut **tx)
+				.await?
+				.ok_or(Error::Unauthorized)?;
+			if session.identity_id() != identity_id {
+				return Err(Error::Unauthorized);
+			}
+			valid_session(&session, false)?;
+			let successor = Query::select()
 				.column(table("successor_hash"))
 				.from(table("mcp_refresh_credentials"))
-				.and_where(Expr::col(table("token_hash")).eq(Expr::value(hash.clone())))
+				.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(presented))))
+				.and_where(Expr::col(table("session_id")).eq(Expr::value(id)))
 				.to_string(PostgresQueryBuilder);
-			let used: Option<Option<Vec<u8>>> =
-				query_scalar(&used).scalar_optional(&mut *tx).await?;
-			Some(match used {
-				Some(None) => {
-					// A lost response is recoverable only shortly after the
-					// successor was issued; later, the old token is a replay.
-					let recent = Query::select()
-						.expr(Expr::cust(format!(
-							"created_at > clock_timestamp() - make_interval(secs => {})",
-							mcp_clients::RECOVERY_SECONDS
-						)))
+			let successor: Option<Vec<u8>> = query_scalar(&successor)
+				.scalar_optional(&mut **tx)
+				.await?
+				.ok_or(Error::Unauthorized)?;
+			let state = match &successor {
+				None => None,
+				Some(hash) => {
+					let used = Query::select()
+						.column(table("successor_hash"))
 						.from(table("mcp_refresh_credentials"))
 						.and_where(Expr::col(table("token_hash")).eq(Expr::value(hash.clone())))
 						.to_string(PostgresQueryBuilder);
-					if query_scalar::<bool>(&recent).scalar_one(&mut *tx).await? {
-						SuccessorState::Unused
-					} else {
-						SuccessorState::Stale
-					}
+					let used: Option<Option<Vec<u8>>> =
+						query_scalar(&used).scalar_optional(&mut **tx).await?;
+					Some(match used {
+						Some(None) => {
+							// A lost response is recoverable only shortly after the
+							// successor was issued; later, the old token is a replay.
+							let recent = Query::select()
+								.expr(Expr::cust(format!(
+									"created_at > clock_timestamp() - make_interval(secs => {})",
+									mcp_clients::RECOVERY_SECONDS
+								)))
+								.from(table("mcp_refresh_credentials"))
+								.and_where(
+									Expr::col(table("token_hash")).eq(Expr::value(hash.clone())),
+								)
+								.to_string(PostgresQueryBuilder);
+							if query_scalar::<bool>(&recent).scalar_one(&mut **tx).await? {
+								SuccessorState::Unused
+							} else {
+								SuccessorState::Stale
+							}
+						}
+						// Used, or already replaced: either way the old token was replayed.
+						_ => SuccessorState::Used,
+					})
 				}
-				// Used, or already replaced: either way the old token was replayed.
-				_ => SuccessorState::Used,
-			})
-		}
-	};
-	let next = format!("{REFRESH_PREFIX}{}", random_secret());
-	match mcp_clients::refresh(state) {
-		Refresh::Revoke => {
-			revoke(&mut tx, id).await?;
-			tx.commit().await?;
-			return Err(TokenError::InvalidGrant);
-		}
-		Refresh::Recover => {
-			let drop = Query::delete()
-				.from_table(table("mcp_refresh_credentials"))
-				.and_where(
-					Expr::col(table("token_hash")).eq(Expr::value(successor.unwrap_or_default())),
-				)
+			};
+			let next = format!("{REFRESH_PREFIX}{}", random_secret());
+			match mcp_clients::refresh(state) {
+				Refresh::Revoke => {
+					revoke(tx, id).await?;
+					return Ok(None);
+				}
+				Refresh::Recover => {
+					let drop = Query::delete()
+						.from_table(table("mcp_refresh_credentials"))
+						.and_where(
+							Expr::col(table("token_hash"))
+								.eq(Expr::value(successor.unwrap_or_default())),
+						)
+						.to_string(PostgresQueryBuilder);
+					execute_query(&drop).execute(&mut **tx).await?;
+				}
+				Refresh::Issue => {}
+			}
+			insert_refresh(tx, id, &next).await?;
+			let link = Query::update()
+				.table(table("mcp_refresh_credentials"))
+				.value_expr(table("successor_hash"), Expr::value(digest(&next)))
+				.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(presented))))
 				.to_string(PostgresQueryBuilder);
-			execute_query(&drop).execute(&mut *tx).await?;
-		}
-		Refresh::Issue => {}
-	}
-	insert_refresh(&mut tx, id, &next).await?;
-	let link = Query::update()
-		.table(table("mcp_refresh_credentials"))
-		.value_expr(table("successor_hash"), Expr::value(digest(&next)))
-		.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(presented))))
-		.to_string(PostgresQueryBuilder);
-	execute_query(&link).execute(&mut *tx).await?;
-	let tokens = Tokens::bearer(
-		format!("{ACCESS_PREFIX}{}", random_secret()),
-		next,
-		lifetimes.access,
-	);
-	let update = Query::update()
-		.table(table("dashboard_sessions"))
-		.value_expr(
-			table("token_hash"),
-			Expr::value(digest(&tokens.access_token)),
-		)
-		.value_expr(
-			table("access_expires_at"),
-			Expr::cust("clock_timestamp()+make_interval(secs => $1)"),
-		)
-		.value_expr(table("last_activity_at"), Expr::cust("clock_timestamp()"))
-		.and_where(Expr::col(table("id")).eq(Expr::value(id)))
-		.to_string(PostgresQueryBuilder);
-	execute_query(&update)
-		.bind(lifetimes.access as f64)
-		.execute(&mut *tx)
+			execute_query(&link).execute(&mut **tx).await?;
+			let tokens = Tokens::bearer(
+				format!("{ACCESS_PREFIX}{}", random_secret()),
+				next,
+				lifetimes.access,
+			);
+			let update = Query::update()
+				.table(table("dashboard_sessions"))
+				.value_expr(
+					table("token_hash"),
+					Expr::value(digest(&tokens.access_token)),
+				)
+				.value_expr(
+					table("access_expires_at"),
+					Expr::cust("clock_timestamp()+make_interval(secs => $1)"),
+				)
+				.value_expr(table("last_activity_at"), Expr::cust("clock_timestamp()"))
+				.and_where(Expr::col(table("id")).eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder);
+			execute_query(&update)
+				.bind(lifetimes.access as f64)
+				.execute(&mut **tx)
+				.await?;
+			Ok(Some(tokens))
+		})
 		.await?;
-	tx.commit().await?;
-	Ok(tokens)
+	tokens.ok_or(TokenError::InvalidGrant)
 }
 
 async fn revoke(tx: &mut Transaction, id: Uuid) -> Result<()> {
@@ -860,7 +896,11 @@ async fn revoke(tx: &mut Transaction, id: Uuid) -> Result<()> {
 
 /// RFC 7009 revocation: a refresh or access token of an MCP session ends
 /// that session. Unknown tokens are not an error.
-pub(crate) async fn revoke_token(f: &Federation, input: RevocationRequest) -> Result<()> {
+pub(crate) async fn revoke_token(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	input: RevocationRequest,
+) -> Result<()> {
 	own_server(f)?;
 	let column = if input.token.starts_with(REFRESH_PREFIX) {
 		Query::select()
@@ -885,15 +925,18 @@ pub(crate) async fn revoke_token(f: &Federation, input: RevocationRequest) -> Re
 	} else {
 		return Ok(());
 	};
-	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
-	if let Some(id) = query_scalar::<Uuid>(&column)
-		.scalar_optional(&mut *tx)
-		.await?
-	{
-		revoke(&mut tx, id).await?;
-	}
-	tx.commit().await?;
-	Ok(())
+	f.store
+		.pool
+		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+			if let Some(id) = query_scalar::<Uuid>(&column)
+				.scalar_optional(&mut **tx)
+				.await?
+			{
+				revoke(tx, id).await?;
+			}
+			Ok(())
+		})
+		.await
 }
 
 fn valid_session(session: &BrowserSession, access: bool) -> Result<()> {

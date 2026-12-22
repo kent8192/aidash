@@ -14,6 +14,7 @@ use crate::apps::identity::{
 };
 use crate::authorization::{access::Access, identity::Actor, identity::SubjectIdentity};
 use crate::{Error, Result, federation::Federation};
+use aidash_application::OutsideTx;
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::orm::Model;
 use reinhardt::injectable;
@@ -512,6 +513,7 @@ pub(crate) async fn catalog_row(
 
 /// Resolve real people with active Mappings and verify their current review authority.
 async fn request_mail_recipients(
+	outside: &mut OutsideTx,
 	f: &crate::federation::Federation,
 	tenant: &str,
 	node: &aidash_domain::nodes::NodeName,
@@ -523,7 +525,7 @@ async fn request_mail_recipients(
 	let candidates = f
 		.store
 		.pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			let mappings = DashboardMapping::objects()
 				.filter(DashboardMapping::field_tenant().eq(tenant.to_owned()))
 				.filter(DashboardMapping::field_enabled().eq(true))
@@ -555,20 +557,25 @@ async fn request_mail_recipients(
 			tenant: tenant.to_owned(),
 			subject,
 		};
-		let mut access = match Access::begin_proof(&f.store, &identity).await {
-			Ok(access) => access,
+		let eligible = match Access::scoped_proof(outside, &f.store, &identity, async |access| {
+			Ok(
+				match request_review_for(access, &f.store, &f.config.deployment, node, root).await {
+					Ok(review) => {
+						review.closure_digest == digest
+							&& !review.ready && review.items.iter().any(ReviewItem::awaits_approver)
+					}
+					Err(_) => false,
+				},
+			)
+		})
+		.await
+		{
+			Ok(eligible) => eligible,
+			Err(error) if crate::database::native::is_unconfirmed_disposal(&error) => {
+				return Err(error);
+			}
 			Err(_) => continue,
 		};
-		let eligible =
-			match request_review_for(&mut access, &f.store, &f.config.deployment, node, root).await
-			{
-				Ok(review) => {
-					review.closure_digest == digest
-						&& !review.ready && review.items.iter().any(ReviewItem::awaits_approver)
-				}
-				Err(_) => false,
-			};
-		access.finish(Ok(())).await?;
 		if eligible {
 			recipients.insert(email);
 		}
@@ -727,14 +734,14 @@ impl PolicyAdministration {
 	/// Administrator reads none (ADR 0029).
 	pub(crate) async fn catalog(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		node: aidash_domain::nodes::NodeName,
 	) -> Result<Vec<Binding>> {
 		let f = self.runtime.clone();
 		let identity = tenant_subject(actor, &tenant)?;
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = async {
+		Access::scoped(outside, &f.store, &identity, async |access| {
 			let resource = access.resource(
 				"registry",
 				aidash_domain::identity::tenant_administration::COLLECTION,
@@ -767,21 +774,20 @@ impl PolicyAdministration {
 						.and_then(|value| serde_json::from_value(value.0).ok()),
 				})
 				.collect())
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 	/// The reviewed closure of one root on one Node.
 	pub(crate) async fn review(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		query: CatalogReviewQuery,
 	) -> Result<ApprovalReview> {
 		let f = self.runtime.clone();
 		let identity = tenant_subject(actor, &tenant)?;
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = async {
+		Access::scoped(outside, &f.store, &identity, async |access| {
 			let node = query.node;
 			crate::apps::identity::repositories::nodes::get(
 				&mut **access.tx,
@@ -792,7 +798,7 @@ impl PolicyAdministration {
 			access.set_node(node.clone());
 			let root = review_entry(&query.entry)?;
 			let mut scope = ReviewScope {
-				access: &mut access,
+				access,
 				live_nodes: None,
 				include_node_revisions: true,
 				node: f.config.deployment.node(node),
@@ -802,23 +808,22 @@ impl PolicyAdministration {
 				aidash_application::authorization::catalog::review::review(&mut scope, &root)
 					.await?,
 			)
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 
 	/// What withdrawing one approved version affects on one Node. Reading it
 	/// needs the right to withdraw it; the withdrawal itself is never blocked.
 	pub(crate) async fn withdrawal_impact(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		query: CatalogImpactQuery,
 	) -> Result<aidash_application::authorization::catalog::withdrawal::WithdrawalImpact> {
 		let f = self.runtime.clone();
 		let identity = tenant_subject(actor, &tenant)?;
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = async {
+		Access::scoped(outside, &f.store, &identity, async |access| {
 			let node = query.node;
 			crate::apps::identity::repositories::nodes::get(
 				&mut **access.tx,
@@ -833,7 +838,7 @@ impl PolicyAdministration {
 			};
 			let mut scope =
 				crate::apps::identity::repositories::catalog_withdrawal::WithdrawalScope {
-					access: &mut access,
+					access,
 					node: f.config.deployment.node(node),
 				};
 			Ok(
@@ -842,15 +847,15 @@ impl PolicyAdministration {
 				)
 				.await?,
 			)
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 
 	/// Decide the reviewed subset and activate its Marketplace copies in the
 	/// same transaction. The closure is recomputed before any write.
 	pub(crate) async fn submit_review(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		input: ApprovalReviewSubmission,
@@ -858,130 +863,133 @@ impl PolicyAdministration {
 		let f = self.runtime.clone();
 		let principal = actor_principal(&actor);
 		let identity = tenant_subject(actor, &tenant)?;
-		let mut access = Access::begin_change(
+		Access::scoped_change(
+			outside,
 			&f.store,
 			&identity,
 			&[aidash_application::authorization::catalog::approvals::CATALOG_APPROVE],
-		)
-		.await?;
-		let result = async {
-			let node = input.node.clone();
-			crate::apps::identity::repositories::nodes::get(
-				&mut **access.tx,
-				&tenant,
-				node.as_str(),
-			)
-			.await?;
-			access.set_node(node.clone());
-			let node_address = f.config.deployment.node(node.clone());
-			let current = {
-				let mut scope = ReviewScope {
-					access: &mut access,
-					live_nodes: None,
-					include_node_revisions: false,
-					node: node_address.clone(),
-					validation: crate::bootstrap::registry_validation_for(&f.store),
+			async |access| {
+				let node = input.node.clone();
+				crate::apps::identity::repositories::nodes::get(
+					&mut **access.tx,
+					&tenant,
+					node.as_str(),
+				)
+				.await?;
+				access.set_node(node.clone());
+				let node_address = f.config.deployment.node(node.clone());
+				let current = {
+					let mut scope = ReviewScope {
+						access,
+						live_nodes: None,
+						include_node_revisions: false,
+						node: node_address.clone(),
+						validation: crate::bootstrap::registry_validation_for(&f.store),
+					};
+					aidash_application::authorization::catalog::review::review(
+						&mut scope,
+						&input.root,
+					)
+					.await?
 				};
-				aidash_application::authorization::catalog::review::review(&mut scope, &input.root)
-					.await?
-			};
-			if let Some(request_id) = input.request {
-				let request = requests::by_id(&mut access.tx, &tenant, request_id)
-					.await?
-					.ok_or_else(|| Error::Conflict("APPROVAL_REQUEST_STALE".into()))?;
-				if !request.state.is_open()
-					|| request.closure_digest != current.closure_digest
-					|| request.root != input.root
-					|| request.node != input.node
-				{
-					return Err(Error::Conflict("APPROVAL_REQUEST_STALE".into()));
+				if let Some(request_id) = input.request {
+					let request = requests::by_id(&mut access.tx, &tenant, request_id)
+						.await?
+						.ok_or_else(|| Error::Conflict("APPROVAL_REQUEST_STALE".into()))?;
+					if !request.state.is_open()
+						|| request.closure_digest != current.closure_digest
+						|| request.root != input.root
+						|| request.node != input.node
+					{
+						return Err(Error::Conflict("APPROVAL_REQUEST_STALE".into()));
+					}
 				}
-			}
-			let plan = aidash_application::authorization::catalog::review::plan(&current, &input)?;
-			let mut extra_subjects = std::collections::BTreeSet::new();
-			// A dependency restriction may name the reviewed agent root before
-			// that root is approved: the review's secure default proposes it, and
-			// the root's approval may need the dependency first. Naming it only
-			// passes restriction validation; the agent becomes a policy subject
-			// when its own approval succeeds.
-			if current
-				.items
-				.iter()
-				.any(|item| item.reference == input.root && item.kind == "agent")
-			{
-				extra_subjects.insert(aidash_domain::qualified_agent(
-					&node_address,
-					&input.root.id,
-					&input.root.version,
-				));
-			}
-			// The same holds for the closure agents the review names as an item's
-			// consumers: a delegated agent's dependency may be approved first,
-			// with the proposed restriction naming that agent (ADR 0095).
-			for item in &current.items {
-				extra_subjects.extend(item.consumers.iter().cloned());
-			}
-			for approval in &plan.approvals {
-				if let Some(item) = current
+				let plan =
+					aidash_application::authorization::catalog::review::plan(&current, &input)?;
+				let mut extra_subjects = std::collections::BTreeSet::new();
+				// A dependency restriction may name the reviewed agent root before
+				// that root is approved: the review's secure default proposes it, and
+				// the root's approval may need the dependency first. Naming it only
+				// passes restriction validation; the agent becomes a policy subject
+				// when its own approval succeeds.
+				if current
 					.items
 					.iter()
-					.find(|item| item.reference == approval.entry)
-					&& item.kind == "agent"
+					.any(|item| item.reference == input.root && item.kind == "agent")
 				{
 					extra_subjects.insert(aidash_domain::qualified_agent(
 						&node_address,
-						&item.reference.id,
-						&item.reference.version,
+						&input.root.id,
+						&input.root.version,
 					));
 				}
-			}
-			for activation in &plan.installations {
-				if let Some(item) = current.items.iter().find(|item| {
-					item.installation.as_ref().is_some_and(|installed| {
-						installed.installation == activation.installation
-							&& installed.revision == activation.revision
-					})
-				}) && item.kind == "agent"
-				{
-					extra_subjects.insert(aidash_domain::qualified_agent(
-						&node_address,
-						&item.reference.id,
-						&item.reference.version,
-					));
+				// The same holds for the closure agents the review names as an item's
+				// consumers: a delegated agent's dependency may be approved first,
+				// with the proposed restriction naming that agent (ADR 0095).
+				for item in &current.items {
+					extra_subjects.extend(item.consumers.iter().cloned());
 				}
-			}
-			for activation in plan.installations.iter().chain(&plan.restrictions) {
-				let Some(restriction) = &activation.restriction else {
-					continue;
-				};
-				restriction.validate()?;
-				for subject in &restriction.subjects {
-					if !access.snapshot.bundle.subjects.contains_key(subject)
-						&& !extra_subjects.contains(subject)
+				for approval in &plan.approvals {
+					if let Some(item) = current
+						.items
+						.iter()
+						.find(|item| item.reference == approval.entry)
+						&& item.kind == "agent"
 					{
-						return Err(Error::Invalid(format!(
-							"CATALOG_RESTRICTION_UNKNOWN_SUBJECT: {subject}"
-						)));
+						extra_subjects.insert(aidash_domain::qualified_agent(
+							&node_address,
+							&item.reference.id,
+							&item.reference.version,
+						));
 					}
 				}
-				for group in &restriction.groups {
-					if !access
-						.snapshot
-						.bundle
-						.groups
-						.get(group)
-						.is_some_and(|group| group.assignable)
+				for activation in &plan.installations {
+					if let Some(item) = current.items.iter().find(|item| {
+						item.installation.as_ref().is_some_and(|installed| {
+							installed.installation == activation.installation
+								&& installed.revision == activation.revision
+						})
+					}) && item.kind == "agent"
 					{
-						return Err(Error::Invalid(format!(
-							"CATALOG_RESTRICTION_NOT_ASSIGNABLE: {group}"
-						)));
+						extra_subjects.insert(aidash_domain::qualified_agent(
+							&node_address,
+							&item.reference.id,
+							&item.reference.version,
+						));
 					}
 				}
-			}
-			// A local Deployment-wide approval may depend on an installation in this
-			// submission only if that installation is also approved on every Node.
-			let deployment_activations =
-				plan.installations
+				for activation in plan.installations.iter().chain(&plan.restrictions) {
+					let Some(restriction) = &activation.restriction else {
+						continue;
+					};
+					restriction.validate()?;
+					for subject in &restriction.subjects {
+						if !access.snapshot.bundle.subjects.contains_key(subject)
+							&& !extra_subjects.contains(subject)
+						{
+							return Err(Error::Invalid(format!(
+								"CATALOG_RESTRICTION_UNKNOWN_SUBJECT: {subject}"
+							)));
+						}
+					}
+					for group in &restriction.groups {
+						if !access
+							.snapshot
+							.bundle
+							.groups
+							.get(group)
+							.is_some_and(|group| group.assignable)
+						{
+							return Err(Error::Invalid(format!(
+								"CATALOG_RESTRICTION_NOT_ASSIGNABLE: {group}"
+							)));
+						}
+					}
+				}
+				// A local Deployment-wide approval may depend on an installation in this
+				// submission only if that installation is also approved on every Node.
+				let deployment_activations = plan
+					.installations
 					.iter()
 					.filter_map(|activation| {
 						current.items.iter().find(|item| {
@@ -995,202 +1003,213 @@ impl PolicyAdministration {
 					})
 					.map(|item| (item.reference.id.clone(), item.reference.version.clone()))
 					.collect();
-			// An activation-only submission has no local approval to decide.
-			let bindings = if plan.approvals.is_empty() {
-				vec![]
-			} else {
-				approve_scoped(
-					&mut access,
-					&f.config.deployment,
-					&node,
-					&plan.approvals,
-					&plan.satisfied_by_activation,
-					&deployment_activations,
-					&extra_subjects,
-				)
-				.await?
-			};
-			// Restriction-only edits never activate, so a newer staged revision
-			// does not block editing the active one (#590).
-			if !plan.restrictions.is_empty() {
-				let set = aidash_application::authorization::catalog::review::restriction_set(
-					&tenant, &node, &current, &plan,
-				)?;
-				aidash_application::marketplace::operations::restriction::restrict_reviewed(
-					&mut crate::bootstrap::marketplace_tenant_activation_scope_at(
-						&f.store,
-						&mut access.tx,
-						principal.clone(),
-						tenant.clone(),
-						node.clone(),
-					),
-					&set,
-				)
-				.await?;
-			}
-			let mut installations = vec![];
-			if !plan.installations.is_empty() {
-				let set = aidash_application::authorization::catalog::review::approval_set(
-					&tenant, &node, &current, &plan,
-				)?;
-				installations =
-					aidash_application::marketplace::operations::approval_set::activate_reviewed(
+				// An activation-only submission has no local approval to decide.
+				let bindings = if plan.approvals.is_empty() {
+					vec![]
+				} else {
+					approve_scoped(
+						access,
+						&f.config.deployment,
+						&node,
+						&plan.approvals,
+						&plan.satisfied_by_activation,
+						&deployment_activations,
+						&extra_subjects,
+					)
+					.await?
+				};
+				// Restriction-only edits never activate, so a newer staged revision
+				// does not block editing the active one (#590).
+				if !plan.restrictions.is_empty() {
+					let set = aidash_application::authorization::catalog::review::restriction_set(
+						&tenant, &node, &current, &plan,
+					)?;
+					aidash_application::marketplace::operations::restriction::restrict_reviewed(
 						&mut crate::bootstrap::marketplace_tenant_activation_scope_at(
 							&f.store,
 							&mut access.tx,
-							principal,
+							principal.clone(),
 							tenant.clone(),
 							node.clone(),
 						),
-						&crate::bootstrap::registry_validation_for(&f.store),
 						&set,
-						f.store.deployment.as_str(),
 					)
 					.await?;
-				let mut entries = vec![];
-				for activation in &plan.installations {
-					if let Some(item) = current.items.iter().find(|item| {
-						item.installation.as_ref().is_some_and(|installed| {
-							installed.installation == activation.installation
-								&& installed.revision == activation.revision
-						})
-					}) && item.kind == "agent"
-					{
-						entries.push(
-							crate::apps::registry::models::Definition::read_in(
-								&mut *access.tx,
-								&item.reference.id,
-								&item.reference.version,
-							)
-							.await?,
-						);
-					}
 				}
-				crate::apps::identity::repositories::catalog_approvals::admit_agents(
-					&mut access,
-					&node_address,
-					&entries,
-				)
-				.await?;
-				let mut scoped = Vec::new();
-				for activation in &plan.installations {
-					let item = current
-						.items
-						.iter()
-						.find(|item| {
+				let mut installations = vec![];
+				if !plan.installations.is_empty() {
+					let set = aidash_application::authorization::catalog::review::approval_set(
+						&tenant, &node, &current, &plan,
+					)?;
+					installations =
+						aidash_application::marketplace::operations::approval_set::activate_reviewed(
+							&mut crate::bootstrap::marketplace_tenant_activation_scope_at(
+								&f.store,
+								&mut access.tx,
+								principal,
+								tenant.clone(),
+								node.clone(),
+							),
+							&crate::bootstrap::registry_validation_for(&f.store),
+							&set,
+							f.store.deployment.as_str(),
+						)
+						.await?;
+					let mut entries = vec![];
+					for activation in &plan.installations {
+						if let Some(item) = current.items.iter().find(|item| {
 							item.installation.as_ref().is_some_and(|installed| {
 								installed.installation == activation.installation
 									&& installed.revision == activation.revision
 							})
-						})
-						.ok_or_else(|| {
-							Error::Conflict("reviewed installation disappeared".into())
-						})?;
-					let row = AuthorizationCatalog::objects()
-						.filter(AuthorizationCatalog::field_tenant().eq(tenant.clone()))
-						.filter(AuthorizationCatalog::field_node().eq(node.as_str().to_owned()))
-						.filter(
-							AuthorizationCatalog::field_entry_key().eq(item.reference.id.clone()),
-						)
-						.filter(
-							AuthorizationCatalog::field_entry_version()
-								.eq(item.reference.version.clone()),
-						)
-						.all_with_executor(&mut **access.tx)
-						.await
-						.map_err(FrameworkError::from)?
-						.pop()
-						.ok_or_else(|| Error::Conflict("activated approval disappeared".into()))?;
-					scoped.push(
-						aidash_application::authorization::catalog::approvals::Approval {
-							expected_node_revisions: activation.expected_node_revisions.clone(),
-							entry: item.reference.clone(),
-							enabled: true,
-							expected_revision: row.revision,
-							carry_over: activation.carry_over.or(item.carry_over).unwrap_or(true),
-							scope: activation.scope.or(item.scope).unwrap_or(
-								aidash_domain::identity::catalog::ApprovalScope::Deployment,
-							),
-							provider_warning_acknowledged: activation.provider_warning_acknowledged,
-							groups: None,
-							restriction: row
-								.restriction
-								.map(|value| serde_json::from_value(value.0))
-								.transpose()?,
-						},
-					);
-				}
-				approve_scoped(
-					&mut access,
-					&f.config.deployment,
-					&node,
-					&scoped,
-					&plan.satisfied_by_activation,
-					&deployment_activations,
-					&extra_subjects,
-				)
-				.await?;
-			}
-			let after = {
-				let mut scope = ReviewScope {
-					access: &mut access,
-					live_nodes: None,
-					include_node_revisions: false,
-					node: node_address.clone(),
-					validation: crate::bootstrap::registry_validation_for(&f.store),
-				};
-				aidash_application::authorization::catalog::review::review(&mut scope, &input.root)
-					.await?
-			};
-			refresh_requests_for_review(
-				&mut access,
-				&tenant,
-				&node,
-				&input.root,
-				&after,
-				&request_audit_actor(&identity),
-			)
-			.await?;
-			// A Deployment-wide approval may have fulfilled requests on the
-			// other Nodes too; this Node's were refreshed above.
-			let deployment_wide = plan.approvals.iter().any(|approval| {
-				approval.scope == aidash_domain::identity::catalog::ApprovalScope::Deployment
-			}) || !deployment_activations.is_empty();
-			if deployment_wide {
-				let others: Vec<_> = crate::apps::identity::repositories::nodes::list_live(
-					&mut **access.tx,
-					&tenant,
-				)
-				.await?
-				.into_iter()
-				.map(|other| other.name)
-				.filter(|other| other != &node)
-				.collect();
-				for other in others {
-					refresh_requests_on_node(
-						&mut access,
-						&f.store,
+						}) && item.kind == "agent"
+						{
+							entries.push(
+								crate::apps::registry::models::Definition::read_in(
+									&mut *access.tx,
+									&item.reference.id,
+									&item.reference.version,
+								)
+								.await?,
+							);
+						}
+					}
+					crate::apps::identity::repositories::catalog_approvals::admit_agents(
+						access,
+						&node_address,
+						&entries,
+					)
+					.await?;
+					let mut scoped = Vec::new();
+					for activation in &plan.installations {
+						let item = current
+							.items
+							.iter()
+							.find(|item| {
+								item.installation.as_ref().is_some_and(|installed| {
+									installed.installation == activation.installation
+										&& installed.revision == activation.revision
+								})
+							})
+							.ok_or_else(|| {
+								Error::Conflict("reviewed installation disappeared".into())
+							})?;
+						let row = AuthorizationCatalog::objects()
+							.filter(AuthorizationCatalog::field_tenant().eq(tenant.clone()))
+							.filter(AuthorizationCatalog::field_node().eq(node.as_str().to_owned()))
+							.filter(
+								AuthorizationCatalog::field_entry_key()
+									.eq(item.reference.id.clone()),
+							)
+							.filter(
+								AuthorizationCatalog::field_entry_version()
+									.eq(item.reference.version.clone()),
+							)
+							.all_with_executor(&mut **access.tx)
+							.await
+							.map_err(FrameworkError::from)?
+							.pop()
+							.ok_or_else(|| {
+								Error::Conflict("activated approval disappeared".into())
+							})?;
+						scoped.push(
+							aidash_application::authorization::catalog::approvals::Approval {
+								expected_node_revisions: activation.expected_node_revisions.clone(),
+								entry: item.reference.clone(),
+								enabled: true,
+								expected_revision: row.revision,
+								carry_over: activation
+									.carry_over
+									.or(item.carry_over)
+									.unwrap_or(true),
+								scope: activation.scope.or(item.scope).unwrap_or(
+									aidash_domain::identity::catalog::ApprovalScope::Deployment,
+								),
+								provider_warning_acknowledged: activation
+									.provider_warning_acknowledged,
+								groups: None,
+								restriction: row
+									.restriction
+									.map(|value| serde_json::from_value(value.0))
+									.transpose()?,
+							},
+						);
+					}
+					approve_scoped(
+						access,
 						&f.config.deployment,
-						&identity,
-						&other,
+						&node,
+						&scoped,
+						&plan.satisfied_by_activation,
+						&deployment_activations,
+						&extra_subjects,
 					)
 					.await?;
 				}
-				access.set_node(node.clone());
-			}
-			Ok(CatalogReviewResult {
-				bindings,
-				installations,
-			})
-		}
-		.await;
-		access.finish(result).await
+				let after = {
+					let mut scope = ReviewScope {
+						access,
+						live_nodes: None,
+						include_node_revisions: false,
+						node: node_address.clone(),
+						validation: crate::bootstrap::registry_validation_for(&f.store),
+					};
+					aidash_application::authorization::catalog::review::review(
+						&mut scope,
+						&input.root,
+					)
+					.await?
+				};
+				refresh_requests_for_review(
+					access,
+					&tenant,
+					&node,
+					&input.root,
+					&after,
+					&request_audit_actor(&identity),
+				)
+				.await?;
+				// A Deployment-wide approval may have fulfilled requests on the
+				// other Nodes too; this Node's were refreshed above.
+				let deployment_wide = plan.approvals.iter().any(|approval| {
+					approval.scope == aidash_domain::identity::catalog::ApprovalScope::Deployment
+				}) || !deployment_activations.is_empty();
+				if deployment_wide {
+					let others: Vec<_> = crate::apps::identity::repositories::nodes::list_live(
+						&mut **access.tx,
+						&tenant,
+					)
+					.await?
+					.into_iter()
+					.map(|other| other.name)
+					.filter(|other| other != &node)
+					.collect();
+					for other in others {
+						refresh_requests_on_node(
+							access,
+							&f.store,
+							&f.config.deployment,
+							&identity,
+							&other,
+						)
+						.await?;
+					}
+					access.set_node(node.clone());
+				}
+				Ok(CatalogReviewResult {
+					bindings,
+					installations,
+				})
+			},
+		)
+		.await
 	}
 
 	/// Ask an approver to review one root. A request grants nothing and one
 	/// open request per requester, root and Node is idempotent.
 	pub(crate) async fn create_request(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		input: CatalogRequestInput,
@@ -1200,8 +1219,7 @@ impl PolicyAdministration {
 		let requester = identity.subject.clone();
 		// A request changes no policy, and `requests::lock` serializes requests,
 		// so any member can make one without holding up the Tenant's work.
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = async {
+		let (view, created) = Access::scoped(outside, &f.store, &identity, async |access| {
 			crate::apps::identity::repositories::nodes::get(
 				&mut **access.tx,
 				&tenant,
@@ -1209,14 +1227,14 @@ impl PolicyAdministration {
 			)
 			.await?;
 			crate::apps::knowledge::services::memory_learning::provision_requested_role(
-				&mut access,
+				access,
 				&f,
 				&input.node,
 				&input.root,
 			)
 			.await?;
 			let current = request_review_for(
-				&mut access,
+				access,
 				&f.store,
 				&f.config.deployment,
 				&input.node,
@@ -1256,7 +1274,7 @@ impl PolicyAdministration {
 			})?;
 			requests::insert(&mut access.tx, &request).await?;
 			record_request_event(
-				&mut access,
+				access,
 				&request_audit_actor(&identity),
 				CATALOG_REQUEST_CREATE,
 				&tenant,
@@ -1264,9 +1282,8 @@ impl PolicyAdministration {
 			)
 			.await?;
 			Ok((request_view(&request, Some(&current)), true))
-		}
-		.await;
-		let (view, created) = access.finish(result).await?;
+		})
+		.await?;
 		if created
 			&& f.config
 				.smtp
@@ -1284,9 +1301,20 @@ impl PolicyAdministration {
 					use aidash_application::ports::catalog_mail::{
 						CatalogRequestMailer, CatalogRequestNotice,
 					};
-					let recipients =
-						request_mail_recipients(&f, &tenant, &mail_node, &mail_root, &mail_digest)
-							.await;
+					let recipients = crate::database::provider_io::run_owner(
+						crate::database::provider_io::run_root(async |outside| {
+							request_mail_recipients(
+								outside,
+								&f,
+								&tenant,
+								&mail_node,
+								&mail_root,
+								&mail_digest,
+							)
+							.await
+						}),
+					)
+					.await;
 					match recipients {
 						Ok(recipients) => {
 							if let Ok(mut link) = reqwest::Url::parse(&f.config.dashboard_origin) {
@@ -1328,14 +1356,14 @@ impl PolicyAdministration {
 	/// Withdraw one's own open request.
 	pub(crate) async fn withdraw_request(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		id: Uuid,
 	) -> Result<CatalogApprovalRequestView> {
 		let f = self.runtime.clone();
 		let identity = tenant_subject(actor, &tenant)?;
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = async {
+		Access::scoped(outside, &f.store, &identity, async |access| {
 			requests::lock(&mut access.tx, &tenant).await?;
 			let mut request = requests::by_id(&mut access.tx, &tenant, id)
 				.await?
@@ -1347,7 +1375,7 @@ impl PolicyAdministration {
 			request.withdraw(&identity.subject, now)?;
 			requests::save(&mut access.tx, &request).await?;
 			record_request_event(
-				&mut access,
+				access,
 				&request_audit_actor(&identity),
 				CATALOG_REQUEST_WITHDRAW,
 				&tenant,
@@ -1355,15 +1383,15 @@ impl PolicyAdministration {
 			)
 			.await?;
 			Ok(request_view(&request, None))
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 
 	/// Decline an open request as someone who could approve at least one item
 	/// of its current review.
 	pub(crate) async fn decline_request(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		id: Uuid,
@@ -1371,8 +1399,7 @@ impl PolicyAdministration {
 	) -> Result<CatalogApprovalRequestView> {
 		let f = self.runtime.clone();
 		let identity = tenant_subject(actor, &tenant)?;
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = async {
+		Access::scoped(outside, &f.store, &identity, async |access| {
 			requests::lock(&mut access.tx, &tenant).await?;
 			let mut request = requests::by_id(&mut access.tx, &tenant, id)
 				.await?
@@ -1383,7 +1410,7 @@ impl PolicyAdministration {
 				));
 			}
 			let current = match request_review_for(
-				&mut access,
+				access,
 				&f.store,
 				&f.config.deployment,
 				&request.node,
@@ -1411,7 +1438,7 @@ impl PolicyAdministration {
 			request.decline(&identity.subject, &input.reason, now)?;
 			requests::save(&mut access.tx, &request).await?;
 			record_request_event(
-				&mut access,
+				access,
 				&request_audit_actor(&identity),
 				CATALOG_REQUEST_DECLINE,
 				&tenant,
@@ -1419,14 +1446,14 @@ impl PolicyAdministration {
 			)
 			.await?;
 			Ok(request_view(&request, Some(&current)))
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 
 	/// The requester's own requests. Reads derive stale/fulfilled without writing.
 	pub(crate) async fn mine_requests(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		page: CatalogRequestPage,
@@ -1435,8 +1462,7 @@ impl PolicyAdministration {
 		let identity = tenant_subject(actor, &tenant)?;
 		let requester = identity.subject.clone();
 		let limit = page.limit.clamp(1, 100);
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = async {
+		Access::scoped(outside, &f.store, &identity, async |access| {
 			let rows = requests::mine(
 				&mut access.tx,
 				&tenant,
@@ -1453,7 +1479,7 @@ impl PolicyAdministration {
 				// the next exclusive write path persists that state.
 				let review = if request.state.is_open() {
 					match request_review_for(
-						&mut access,
+						access,
 						&f.store,
 						&f.config.deployment,
 						&request.node,
@@ -1475,15 +1501,15 @@ impl PolicyAdministration {
 				requests: views,
 				next_offset: more.then_some(page.offset + limit),
 			})
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 
 	/// Open requests where this principal can approve at least one visible
 	/// item. Hidden items contribute only to the count.
 	pub(crate) async fn pending_requests(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		page: CatalogRequestPage,
@@ -1491,8 +1517,7 @@ impl PolicyAdministration {
 		let f = self.runtime.clone();
 		let identity = tenant_subject(actor, &tenant)?;
 		let limit = page.limit.clamp(1, 100);
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = async {
+		Access::scoped(outside, &f.store, &identity, async |access| {
 			// The pending filter is in memory, so scan open requests in pages
 			// until the requested window is filled or the rows are exhausted.
 			// This keeps pagination correct past any fixed batch size.
@@ -1517,7 +1542,7 @@ impl PolicyAdministration {
 						current.clone()
 					} else {
 						let current = match request_review_for(
-							&mut access,
+							access,
 							&f.store,
 							&f.config.deployment,
 							&request.node,
@@ -1562,21 +1587,20 @@ impl PolicyAdministration {
 				requests,
 				next_offset: more.then_some(page.offset + limit),
 			})
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 
 	/// Count all eligible pending requests across the Tenant's Nodes.
 	pub(crate) async fn pending_request_count(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 	) -> Result<CatalogPendingCount> {
 		let f = self.runtime.clone();
 		let identity = tenant_subject(actor, &tenant)?;
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = async {
+		Access::scoped(outside, &f.store, &identity, async |access| {
 			const BATCH: u64 = 256;
 			let live_nodes =
 				crate::apps::identity::repositories::nodes::list_live(&mut **access.tx, &tenant)
@@ -1634,7 +1658,7 @@ impl PolicyAdministration {
 						review.clone()
 					} else {
 						let review = match request_review_for(
-							&mut access,
+							access,
 							&f.store,
 							&f.config.deployment,
 							&request.node,
@@ -1682,13 +1706,13 @@ impl PolicyAdministration {
 				);
 			}
 			Ok(CatalogPendingCount { count })
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 
 	pub(crate) async fn catalog_mail_preference(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		change: Option<CatalogMailPreference>,
@@ -1700,8 +1724,7 @@ impl PolicyAdministration {
 			.as_ref()
 			.ok_or(Error::Forbidden)?
 			.identity_id;
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let result = async {
+		Access::scoped(outside, &f.store, &identity, async |access| {
 			use crate::apps::identity::models::DashboardIdentity;
 			let mut person = DashboardIdentity::objects()
 				.filter(DashboardIdentity::field_id().eq(person))
@@ -1727,13 +1750,13 @@ impl PolicyAdministration {
 			Ok(CatalogMailPreference {
 				enabled: person.approval_request_mail,
 			})
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 
 	pub(crate) async fn set_catalog(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		input: CatalogInput,
@@ -1761,6 +1784,7 @@ impl PolicyAdministration {
 		};
 		Ok(self
 			.approve_with_withdrawal(
+				outside,
 				actor,
 				tenant,
 				input.node,
@@ -1774,6 +1798,7 @@ impl PolicyAdministration {
 	/// Approvals of one dependency closure in one transaction.
 	pub(crate) async fn approve(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		node: aidash_domain::nodes::NodeName,
@@ -1802,6 +1827,7 @@ impl PolicyAdministration {
 			)
 			.collect();
 		self.approve_with_withdrawal(
+			outside,
 			actor,
 			tenant,
 			node,
@@ -1814,6 +1840,7 @@ impl PolicyAdministration {
 
 	async fn approve_with_withdrawal(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		tenant: String,
 		node: aidash_domain::nodes::NodeName,
@@ -1831,329 +1858,333 @@ impl PolicyAdministration {
 		// A withdrawn or disabled approval deletes the Subnodes its Agent
 		// version created on that Node, once the change commits (#1012).
 		let withdraws = withdraw_carried || approvals.iter().any(|approval| !approval.enabled);
-		let mut access = Access::begin_change(
+		let bindings = Access::scoped_change(
+			outside,
 			&f.store,
 			&identity,
 			&[aidash_application::authorization::catalog::approvals::CATALOG_APPROVE],
-		)
-		.await?;
-		if let Err(error) = crate::apps::identity::repositories::nodes::get(
-			&mut **access.tx,
-			&tenant,
-			node.as_str(),
-		)
-		.await
-		{
-			return access.finish(Err(error)).await;
-		}
-		let result = async {
-			aidash_application::authorization::catalog::approvals::validate_direct_count(
-				approvals.len(),
-			)?;
-			if let Some(options) = options {
-				for (first, (carry, scope)) in approvals.iter_mut().zip(options) {
+			async |access| {
+				crate::apps::identity::repositories::nodes::get(
+					&mut **access.tx,
+					&tenant,
+					node.as_str(),
+				)
+				.await?;
+				aidash_application::authorization::catalog::approvals::validate_direct_count(
+					approvals.len(),
+				)?;
+				if let Some(options) = options {
+					for (first, (carry, scope)) in approvals.iter_mut().zip(options) {
+						let row = AuthorizationCatalog::objects()
+							.filter(AuthorizationCatalog::field_tenant().eq(tenant.clone()))
+							.filter(AuthorizationCatalog::field_node().eq(node.as_str().to_owned()))
+							.filter(
+								AuthorizationCatalog::field_entry_key().eq(first.entry.id.clone()),
+							)
+							.filter(
+								AuthorizationCatalog::field_entry_version()
+									.eq(first.entry.version.clone()),
+							)
+							.all_with_executor(&mut **access.tx)
+							.await
+							.map_err(FrameworkError::from)?
+							.into_iter()
+							.next();
+						first.carry_over =
+							carry.unwrap_or_else(|| row.as_ref().is_none_or(|r| r.carry_over));
+						first.scope =
+							scope.unwrap_or_else(|| match row.as_ref().map(|r| r.scope.as_str()) {
+								Some("node") => {
+									aidash_domain::identity::catalog::ApprovalScope::Node
+								}
+								_ => aidash_domain::identity::catalog::ApprovalScope::Deployment,
+							});
+					}
+				}
+				let mut stop_descendants = Vec::new();
+				if withdraw_carried || stop_carrying {
+					let root = approvals
+						.first()
+						.cloned()
+						.ok_or_else(|| Error::Invalid("missing withdrawal".into()))?;
+					let rows = entry_rows(&mut **access.tx, &tenant, &node, &root.entry.id).await?;
+					let lineage = carried_lineage(&lineage_edges(&rows), &root.entry.version);
+					for row in rows.into_iter().filter(|row| {
+						row.entry_version != root.entry.version
+							&& lineage.contains(&row.entry_version)
+					}) {
+						if stop_carrying {
+							stop_descendants.push(Binding {
+								tenant: tenant.clone(),
+								node: node.clone(),
+								entry_id: row.entry_key.clone(),
+								entry_version: row.entry_version.clone(),
+								enabled: row.enabled,
+								revision: row.revision,
+								restriction: None,
+							});
+						}
+						if !withdraw_carried || !row.enabled {
+							continue;
+						}
+						approvals.push(
+							aidash_application::authorization::catalog::approvals::Approval {
+								expected_node_revisions: Default::default(),
+								entry: crate::registry::EntityRef {
+									id: row.entry_key,
+									version: row.entry_version,
+								},
+								enabled: false,
+								expected_revision: row.revision,
+								carry_over: false,
+								scope: root.scope,
+								provider_warning_acknowledged: false,
+								groups: None,
+								restriction: None,
+							},
+						);
+					}
+				}
+				let mut bindings = Vec::new();
+				if stop_carrying
+					&& !withdraw_carried
+					&& approvals.len() == 1
+					&& approvals[0].enabled
+					&& approvals[0].groups.is_none()
+					&& approvals[0].restriction.is_none()
+				{
+					use aidash_application::ports::catalog::CatalogApprovalScope;
+					let decision = &approvals[0];
+					access.set_node(node.clone());
+					let definition =
+						crate::apps::identity::repositories::catalog_approvals::definition(
+							&mut access.tx,
+							&decision.entry,
+						)
+						.await?;
+					TenantCatalog {
+						access,
+						node: f.config.deployment.node(node.clone()),
+						deployment_scope_orchestrated: false,
+					}
+					.require(&definition, "catalog.approve")
+					.await?;
 					let row = AuthorizationCatalog::objects()
 						.filter(AuthorizationCatalog::field_tenant().eq(tenant.clone()))
 						.filter(AuthorizationCatalog::field_node().eq(node.as_str().to_owned()))
-						.filter(AuthorizationCatalog::field_entry_key().eq(first.entry.id.clone()))
+						.filter(
+							AuthorizationCatalog::field_entry_key().eq(decision.entry.id.clone()),
+						)
 						.filter(
 							AuthorizationCatalog::field_entry_version()
-								.eq(first.entry.version.clone()),
+								.eq(decision.entry.version.clone()),
 						)
 						.all_with_executor(&mut **access.tx)
 						.await
 						.map_err(FrameworkError::from)?
 						.into_iter()
-						.next();
-					first.carry_over =
-						carry.unwrap_or_else(|| row.as_ref().is_none_or(|r| r.carry_over));
-					first.scope =
-						scope.unwrap_or_else(|| match row.as_ref().map(|r| r.scope.as_str()) {
-							Some("node") => aidash_domain::identity::catalog::ApprovalScope::Node,
-							_ => aidash_domain::identity::catalog::ApprovalScope::Deployment,
-						});
+						.next()
+						.filter(|row| row.enabled && row.revision == decision.expected_revision)
+						.ok_or_else(|| Error::Conflict("catalog revision changed".into()))?;
+					// Stopping only changes carry-over, so the stored scope decides
+					// where: a Deployment-wide approval stops on every Node, or a
+					// later version would still carry on the others and be copied
+					// to new Nodes.
+					approvals[0].scope = if row.scope == "deployment" {
+						aidash_domain::identity::catalog::ApprovalScope::Deployment
+					} else {
+						aidash_domain::identity::catalog::ApprovalScope::Node
+					};
+					bindings.push(Binding {
+						tenant: tenant.clone(),
+						node: node.clone(),
+						entry_id: row.entry_key,
+						entry_version: row.entry_version,
+						enabled: row.enabled,
+						revision: row.revision,
+						restriction: row
+							.restriction
+							.map(|value| serde_json::from_value(value.0))
+							.transpose()?,
+					});
+				} else if withdraw_carried {
+					for chunk in approvals.chunks(128) {
+						bindings.extend(
+							approve_scoped(
+								access,
+								&f.config.deployment,
+								&node,
+								chunk,
+								&std::collections::BTreeSet::new(),
+								&std::collections::BTreeSet::new(),
+								&std::collections::BTreeSet::new(),
+							)
+							.await?,
+						);
+					}
+				} else {
+					bindings = approve_scoped(
+						access,
+						&f.config.deployment,
+						&node,
+						&approvals,
+						&std::collections::BTreeSet::new(),
+						&std::collections::BTreeSet::new(),
+						&std::collections::BTreeSet::new(),
+					)
+					.await?;
 				}
-			}
-			let mut stop_descendants = Vec::new();
-			if withdraw_carried || stop_carrying {
+
+				if stop_carrying {
+					let binding = bindings
+						.first()
+						.cloned()
+						.ok_or_else(|| Error::Invalid("missing withdrawal".into()))?;
+					bindings[0] = stop_carrying_revision(
+						access,
+						&f.config.deployment,
+						&node,
+						&binding,
+						&identity.subject,
+					)
+					.await?;
+					for descendant in &mut stop_descendants {
+						if let Some(updated) = bindings.iter().find(|b| {
+							b.entry_id == descendant.entry_id
+								&& b.entry_version == descendant.entry_version
+						}) {
+							// Stop carrying on the withdrawn revision; the state read
+							// before the withdrawal would re-enable the version.
+							descendant.revision = updated.revision;
+							descendant.enabled = updated.enabled;
+						}
+						*descendant = stop_carrying_revision(
+							access,
+							&f.config.deployment,
+							&node,
+							descendant,
+							&identity.subject,
+						)
+						.await?;
+					}
+				}
 				let root = approvals
 					.first()
 					.cloned()
 					.ok_or_else(|| Error::Invalid("missing withdrawal".into()))?;
-				let rows = entry_rows(&mut **access.tx, &tenant, &node, &root.entry.id).await?;
-				let lineage = carried_lineage(&lineage_edges(&rows), &root.entry.version);
-				for row in rows.into_iter().filter(|row| {
-					row.entry_version != root.entry.version && lineage.contains(&row.entry_version)
-				}) {
-					if stop_carrying {
-						stop_descendants.push(Binding {
-							tenant: tenant.clone(),
-							node: node.clone(),
-							entry_id: row.entry_key.clone(),
-							entry_version: row.entry_version.clone(),
-							enabled: row.enabled,
-							revision: row.revision,
-							restriction: None,
-						});
-					}
-					if !withdraw_carried || !row.enabled {
-						continue;
-					}
-					approvals.push(
-						aidash_application::authorization::catalog::approvals::Approval {
-							expected_node_revisions: Default::default(),
-							entry: crate::registry::EntityRef {
-								id: row.entry_key,
-								version: row.entry_version,
-							},
-							enabled: false,
-							expected_revision: row.revision,
-							carry_over: false,
-							scope: root.scope,
-							provider_warning_acknowledged: false,
-							groups: None,
-							restriction: None,
-						},
-					);
-				}
-			}
-			let mut bindings = Vec::new();
-			if stop_carrying
-				&& !withdraw_carried
-				&& approvals.len() == 1
-				&& approvals[0].enabled
-				&& approvals[0].groups.is_none()
-				&& approvals[0].restriction.is_none()
-			{
-				use aidash_application::ports::catalog::CatalogApprovalScope;
-				let decision = &approvals[0];
-				access.set_node(node.clone());
-				let definition =
-					crate::apps::identity::repositories::catalog_approvals::definition(
-						&mut access.tx,
-						&decision.entry,
+				// A Deployment-wide withdrawal or stop reaches each other Node that
+				// holds the version Deployment-wide, with the lineage of that Node:
+				// a carry that succeeded on only some Nodes wrote Node-scoped rows
+				// there, which no Deployment-scoped write reaches (decisions 6 and
+				// 18 of #873). Each Node's rows need `catalog.approve` on that Node.
+				let everywhere =
+					root.scope == aidash_domain::identity::catalog::ApprovalScope::Deployment;
+				if everywhere && (withdraw_carried || stop_carrying) {
+					let others: Vec<_> = crate::apps::identity::repositories::nodes::list_live(
+						&mut **access.tx,
+						&tenant,
 					)
-					.await?;
-				TenantCatalog {
-					access: &mut access,
-					node: f.config.deployment.node(node.clone()),
-					deployment_scope_orchestrated: false,
-				}
-				.require(&definition, "catalog.approve")
-				.await?;
-				let row = AuthorizationCatalog::objects()
-					.filter(AuthorizationCatalog::field_tenant().eq(tenant.clone()))
-					.filter(AuthorizationCatalog::field_node().eq(node.as_str().to_owned()))
-					.filter(AuthorizationCatalog::field_entry_key().eq(decision.entry.id.clone()))
-					.filter(
-						AuthorizationCatalog::field_entry_version()
-							.eq(decision.entry.version.clone()),
-					)
-					.all_with_executor(&mut **access.tx)
-					.await
-					.map_err(FrameworkError::from)?
+					.await?
 					.into_iter()
-					.next()
-					.filter(|row| row.enabled && row.revision == decision.expected_revision)
-					.ok_or_else(|| Error::Conflict("catalog revision changed".into()))?;
-				// Stopping only changes carry-over, so the stored scope decides
-				// where: a Deployment-wide approval stops on every Node, or a
-				// later version would still carry on the others and be copied
-				// to new Nodes.
-				approvals[0].scope = if row.scope == "deployment" {
-					aidash_domain::identity::catalog::ApprovalScope::Deployment
-				} else {
-					aidash_domain::identity::catalog::ApprovalScope::Node
-				};
-				bindings.push(Binding {
-					tenant: tenant.clone(),
-					node: node.clone(),
-					entry_id: row.entry_key,
-					entry_version: row.entry_version,
-					enabled: row.enabled,
-					revision: row.revision,
-					restriction: row
-						.restriction
-						.map(|value| serde_json::from_value(value.0))
-						.transpose()?,
-				});
-			} else if withdraw_carried {
-				for chunk in approvals.chunks(128) {
-					bindings.extend(
-						approve_scoped(
-							&mut access,
-							&f.config.deployment,
-							&node,
-							chunk,
-							&std::collections::BTreeSet::new(),
-							&std::collections::BTreeSet::new(),
-							&std::collections::BTreeSet::new(),
-						)
-						.await?,
-					);
-				}
-			} else {
-				bindings = approve_scoped(
-					&mut access,
-					&f.config.deployment,
-					&node,
-					&approvals,
-					&std::collections::BTreeSet::new(),
-					&std::collections::BTreeSet::new(),
-					&std::collections::BTreeSet::new(),
-				)
-				.await?;
-			}
-
-			if stop_carrying {
-				let binding = bindings
-					.first()
-					.cloned()
-					.ok_or_else(|| Error::Invalid("missing withdrawal".into()))?;
-				bindings[0] = stop_carrying_revision(
-					&mut access,
-					&f.config.deployment,
-					&node,
-					&binding,
-					&identity.subject,
-				)
-				.await?;
-				for descendant in &mut stop_descendants {
-					if let Some(updated) = bindings.iter().find(|b| {
-						b.entry_id == descendant.entry_id
-							&& b.entry_version == descendant.entry_version
-					}) {
-						// Stop carrying on the withdrawn revision; the state read
-						// before the withdrawal would re-enable the version.
-						descendant.revision = updated.revision;
-						descendant.enabled = updated.enabled;
-					}
-					*descendant = stop_carrying_revision(
-						&mut access,
-						&f.config.deployment,
-						&node,
-						descendant,
-						&identity.subject,
-					)
-					.await?;
-				}
-			}
-			let root = approvals
-				.first()
-				.cloned()
-				.ok_or_else(|| Error::Invalid("missing withdrawal".into()))?;
-			// A Deployment-wide withdrawal or stop reaches each other Node that
-			// holds the version Deployment-wide, with the lineage of that Node:
-			// a carry that succeeded on only some Nodes wrote Node-scoped rows
-			// there, which no Deployment-scoped write reaches (decisions 6 and
-			// 18 of #873). Each Node's rows need `catalog.approve` on that Node.
-			let everywhere =
-				root.scope == aidash_domain::identity::catalog::ApprovalScope::Deployment;
-			if everywhere && (withdraw_carried || stop_carrying) {
-				let others: Vec<_> = crate::apps::identity::repositories::nodes::list_live(
-					&mut **access.tx,
-					&tenant,
-				)
-				.await?
-				.into_iter()
-				.map(|other| other.name)
-				.filter(|other| other != &node)
-				.collect();
-				for other in others {
-					let rows =
-						entry_rows(&mut **access.tx, &tenant, &other, &root.entry.id).await?;
-					if !rows.iter().any(|row| {
-						row.entry_version == root.entry.version && row.scope == "deployment"
-					}) {
-						continue;
-					}
-					let lineage = carried_lineage(&lineage_edges(&rows), &root.entry.version);
-					if withdraw_carried {
-						let withdrawals: Vec<_> = rows
-							.iter()
-							.filter(|row| {
-								row.enabled
-									&& row.entry_version != root.entry.version
-									&& lineage.contains(&row.entry_version)
-							})
-							.map(|row| {
-								aidash_application::authorization::catalog::approvals::Approval {
-									expected_node_revisions: Default::default(),
-									entry: crate::registry::EntityRef {
-										id: row.entry_key.clone(),
-										version: row.entry_version.clone(),
+					.map(|other| other.name)
+					.filter(|other| other != &node)
+					.collect();
+					for other in others {
+						let rows =
+							entry_rows(&mut **access.tx, &tenant, &other, &root.entry.id).await?;
+						if !rows.iter().any(|row| {
+							row.entry_version == root.entry.version && row.scope == "deployment"
+						}) {
+							continue;
+						}
+						let lineage = carried_lineage(&lineage_edges(&rows), &root.entry.version);
+						if withdraw_carried {
+							let withdrawals: Vec<_> = rows
+								.iter()
+								.filter(|row| {
+									row.enabled
+										&& row.entry_version != root.entry.version
+										&& lineage.contains(&row.entry_version)
+								})
+								.map(|row| {
+									aidash_application::authorization::catalog::approvals::Approval {
+										expected_node_revisions: Default::default(),
+										entry: crate::registry::EntityRef {
+											id: row.entry_key.clone(),
+											version: row.entry_version.clone(),
+										},
+										enabled: false,
+										expected_revision: row.revision,
+										carry_over: false,
+										scope: root.scope,
+										provider_warning_acknowledged: false,
+										groups: None,
+										restriction: None,
+									}
+								})
+								.collect();
+							for chunk in withdrawals.chunks(128) {
+								access.set_node(other.clone());
+								aidash_application::authorization::catalog::approvals::approve_reviewed_with_satisfied(
+									&mut TenantCatalog {
+										access,
+										node: f.config.deployment.node(other.clone()),
+										deployment_scope_orchestrated: true,
 									},
-									enabled: false,
-									expected_revision: row.revision,
-									carry_over: false,
-									scope: root.scope,
-									provider_warning_acknowledged: false,
-									groups: None,
-									restriction: None,
-								}
-							})
-							.collect();
-						for chunk in withdrawals.chunks(128) {
-							access.set_node(other.clone());
-							aidash_application::authorization::catalog::approvals::approve_reviewed_with_satisfied(
-								&mut TenantCatalog {
-									access: &mut access,
-									node: f.config.deployment.node(other.clone()),
-									deployment_scope_orchestrated: true,
-								},
-								chunk,
-								&std::collections::BTreeSet::new(),
-								&std::collections::BTreeSet::new(),
-							)
-							.await?;
+									chunk,
+									&std::collections::BTreeSet::new(),
+									&std::collections::BTreeSet::new(),
+								)
+								.await?;
+							}
+						}
+						if stop_carrying {
+							for row in entry_rows(&mut **access.tx, &tenant, &other, &root.entry.id)
+								.await?
+								.into_iter()
+								.filter(|row| {
+									row.carry_over && lineage.contains(&row.entry_version)
+								}) {
+								stop_carrying_revision(
+									access,
+									&f.config.deployment,
+									&other,
+									&Binding {
+										tenant: tenant.clone(),
+										node: other.clone(),
+										entry_id: row.entry_key,
+										entry_version: row.entry_version,
+										enabled: row.enabled,
+										revision: row.revision,
+										restriction: None,
+									},
+									&identity.subject,
+								)
+								.await?;
+							}
 						}
 					}
-					if stop_carrying {
-						for row in entry_rows(&mut **access.tx, &tenant, &other, &root.entry.id)
-							.await?
-							.into_iter()
-							.filter(|row| row.carry_over && lineage.contains(&row.entry_version))
-						{
-							stop_carrying_revision(
-								&mut access,
-								&f.config.deployment,
-								&other,
-								&Binding {
-									tenant: tenant.clone(),
-									node: other.clone(),
-									entry_id: row.entry_key,
-									entry_version: row.entry_version,
-									enabled: row.enabled,
-									revision: row.revision,
-									restriction: None,
-								},
-								&identity.subject,
-							)
-							.await?;
-						}
-					}
+					access.set_node(node.clone());
 				}
-				access.set_node(node.clone());
-			}
-			refresh_requests_on_nodes(
-				&mut access,
-				&f.store,
-				&f.config.deployment,
-				&identity,
-				&node,
-				everywhere
-					|| approvals.iter().any(|approval| {
-						approval.scope
-							== aidash_domain::identity::catalog::ApprovalScope::Deployment
-					}),
-			)
-			.await?;
-			Ok(bindings)
-		}
-		.await;
-		let bindings = access.finish(result).await?;
+				refresh_requests_on_nodes(
+					access,
+					&f.store,
+					&f.config.deployment,
+					&identity,
+					&node,
+					everywhere
+						|| approvals.iter().any(|approval| {
+							approval.scope
+								== aidash_domain::identity::catalog::ApprovalScope::Deployment
+						}),
+				)
+				.await?;
+				Ok(bindings)
+			},
+		)
+		.await?;
 		if withdraws {
-			super::creator_removal::sweep(&f.store, &tenant).await;
+			super::creator_removal::sweep(outside, &f.store, &tenant).await;
 		}
 		Ok(bindings)
 	}
@@ -2383,6 +2414,7 @@ impl PolicyAdministration {
 	}
 	pub(crate) async fn replace(
 		&self,
+		outside: &mut OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -2394,7 +2426,8 @@ impl PolicyAdministration {
 		let deleted = f
 			.store
 			.pool
-			.atomic(
+			.atomic_with(
+				outside,
 				&aidash_application::tenancy::TenancyScope::tenant(&tenant)?,
 				async |tx| {
 					crate::apps::identity::repositories::tenant_deletions::is_deleted(tx, &tenant)
@@ -2435,7 +2468,7 @@ impl PolicyAdministration {
 		};
 		// A saved policy may disable an Agent subject, which deletes the
 		// Subnodes that Agent version created (#1012).
-		super::creator_removal::sweep(&f.store, &tenant).await;
+		super::creator_removal::sweep(outside, &f.store, &tenant).await;
 		let pending_transactions =
 			crate::transactions::authority::pending(&f, &tenant, None).await?;
 		let status = if pending_transactions.is_empty() {

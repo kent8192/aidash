@@ -273,9 +273,13 @@ async fn purge_and_expire(node: &Node, target: &str) {
 		.into_iter()
 		.find(|row| row.node == target)
 		.unwrap();
-	node_purge::purge_node(&node.f.store, deletion)
-		.await
-		.unwrap();
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			node_purge::purge_node(outside, &node.f.store, deletion).await
+		}),
+	)
+	.await
+	.unwrap();
 	sqlx::query("UPDATE node_deletions SET purged_at=clock_timestamp()-interval '366 days' WHERE tenant='acme' AND node=$1 AND purged_at IS NOT NULL").bind(target).execute(node.f.store.pool.fixture_driver()).await.unwrap();
 	node_purge::erase_audit(&node.f.store, 365).await.unwrap();
 	for table in [

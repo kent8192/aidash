@@ -79,8 +79,12 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 		store: f.store.clone(),
 		identity,
 	};
-	let summary = scope
-		.child_task_summary(parent.thread_id, parent_id)
+	let summary =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope
+				.child_task_summary(outside, parent.thread_id, parent_id)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert!(summary.has_pending && !summary.has_failed);
@@ -105,8 +109,12 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 		.0,
 		200
 	);
-	let summary = scope
-		.child_task_summary(parent.thread_id, parent_id)
+	let summary =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope
+				.child_task_summary(outside, parent.thread_id, parent_id)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert!(!summary.has_pending && !summary.has_failed);
@@ -447,12 +455,23 @@ async fn retained_snapshot_revocation(
 		store: f.store.clone(),
 		identity,
 	};
-	let buffered = scope.events(0, Some(thread), 500).await.unwrap();
+	let (buffered, allowed_before) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			let buffered = scope.events(outside, 0, Some(thread), 500).await?;
+			let protected = buffered
+				.iter()
+				.find(|event| event.kind == "tool.completed")
+				.unwrap();
+			let allowed = scope.can_emit(outside, protected).await?;
+			Ok::<_, aidash_server::Error>((buffered, allowed))
+		}))
+		.await
+		.unwrap();
 	let protected = buffered
 		.iter()
 		.find(|event| event.kind == "tool.completed")
 		.unwrap();
-	assert!(scope.can_emit(protected).await.unwrap());
+	assert!(allowed_before);
 	let denial = if events_only {
 		json!({"id":"revoke-events","effect":"deny","subjects":{"ids":["alice"]},"actions":["thread.events"],"resources":{"kinds":["thread"],"ids":[thread]}})
 	} else {
@@ -471,7 +490,11 @@ async fn retained_snapshot_revocation(
 		200
 	);
 	assert!(
-		!scope.can_emit(protected).await.unwrap(),
+		!aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope.can_emit(outside, protected).await
+		}))
+		.await
+		.unwrap(),
 		"buffered raw journals must be rechecked"
 	);
 	assert_eq!(

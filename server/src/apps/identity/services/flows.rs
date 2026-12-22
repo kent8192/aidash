@@ -79,6 +79,7 @@ struct StoppedFlow {
 
 /// Fence each producer, then walk again for work it committed before its fence.
 async fn stop_producers(
+	outside: &mut aidash_application::OutsideTx,
 	f: &crate::federation::Federation,
 	scope: &TenancyScope,
 	tenant: &str,
@@ -173,10 +174,10 @@ async fn stop_producers(
 			use crate::apps::identity::repositories::home_execution;
 			let outcome = match (revoked, ended) {
 				(true, true) => Ok(StopOutcome::AlreadyStopped),
-				(false, true) => home_execution::revoke_flow_grant(f, tenant, grant)
+				(false, true) => home_execution::revoke_flow_grant(outside, f, tenant, grant)
 					.await
 					.map(|()| StopOutcome::AlreadyStopped),
-				(_, false) => home_execution::cancel_flow_grant(f, tenant, grant)
+				(_, false) => home_execution::cancel_flow_grant(outside, f, tenant, grant)
 					.await
 					.map(|()| StopOutcome::Stopped),
 			};
@@ -198,6 +199,7 @@ impl TenantAdministrations {
 	/// item that fails does not keep the rest running.
 	pub(crate) async fn stop_flow(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -207,8 +209,7 @@ impl TenantAdministrations {
 		// A browser session only: no Agent stops a flow, even its own.
 		let administrator = self.administrator(actor, origin, &tenant).await?;
 		let deployment = f.config.deployment.to_string();
-		let mut access = Access::begin(&f.store, &administrator.identity).await?;
-		let result = async {
+		Access::scoped(outside, &f.store, &administrator.identity, async |access| {
 			let mut graph = NativeFlowGraph {
 				tx: &mut *access.tx,
 				tenant: tenant.clone(),
@@ -224,7 +225,7 @@ impl TenantAdministrations {
 			let mut allowed = false;
 			for run in root_runs {
 				match crate::authorization::execution::management::readable(
-					&mut access,
+					access,
 					run,
 					&deployment,
 				)
@@ -246,7 +247,7 @@ impl TenantAdministrations {
 				}
 			}
 			if !allowed {
-				allowed = match may_control_remote_root(&mut access, &tenant, root).await {
+				allowed = match may_control_remote_root(access, &tenant, root).await {
 					Ok(allowed) => allowed,
 					Err(Error::Forbidden | Error::NotFound(_)) => false,
 					Err(error) => return Err(error),
@@ -263,9 +264,8 @@ impl TenantAdministrations {
 				return Err(Error::Forbidden);
 			}
 			Ok(())
-		}
-		.await;
-		access.finish(result).await?;
+		})
+		.await?;
 		let scope = TenancyScope::tenant(&tenant)?;
 		crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&f.store.pool,
@@ -298,7 +298,7 @@ impl TenantAdministrations {
 			},
 		)
 		.await?;
-		let stopped_flow = stop_producers(f, &scope, &tenant, root).await?;
+		let stopped_flow = stop_producers(outside, f, &scope, &tenant, root).await?;
 		let tasks: Vec<Uuid> = stopped_flow.flow.tasks.iter().copied().collect();
 
 		// Subnodes outlive a creator that completed; end the ones still active.
@@ -320,23 +320,26 @@ impl TenantAdministrations {
 			creators.entry(creator).or_default().push(subnode);
 		}
 		for (creator, ids) in creators {
-			let ended: Result<()> = async {
-				let mut tx = f.store.pool.begin(&scope).await?.into_executor().await?;
-				crate::apps::execution::repositories::subnodes::lock_for_end(tx.as_mut(), creator)
-					.await?;
-				f.store
-					.subnode_control_in(
-						tx.as_mut(),
-						creator,
-						RunControlAction::Cancel,
-						ControlSource::Tenant,
-						Some("dissolved"),
+			let ended: Result<()> = f
+				.store
+				.pool
+				.scoped_with(outside, &scope, async |tx| {
+					crate::apps::execution::repositories::subnodes::lock_for_end(
+						&mut **tx, creator,
 					)
 					.await?;
-				tx.commit().await?;
-				Ok(())
-			}
-			.await;
+					f.store
+						.subnode_control_in(
+							&mut **tx,
+							creator,
+							RunControlAction::Cancel,
+							ControlSource::Tenant,
+							Some("dissolved"),
+						)
+						.await?;
+					Ok(())
+				})
+				.await;
 			for id in ids {
 				subnodes.push(match &ended {
 					Ok(()) => stopped(id, StopOutcome::Stopped),

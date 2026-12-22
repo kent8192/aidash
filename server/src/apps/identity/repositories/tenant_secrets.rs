@@ -59,36 +59,60 @@ impl Repository for NativeRepository {
 		limit: usize,
 	) -> Result<Vec<TenantSecret>> {
 		// Cleanup reads every Tenant's rows.
+		let pool = self.pool.clone();
 		let scope = aidash_application::tenancy::TenancyScope::Deployment(
 			aidash_application::tenancy::DeploymentScopeReason::CredentialReconcile,
 		);
-		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
-		let mut query = Record::objects()
-			.filter(
-				Record::field_state()
-					.ne("deleted")
-					.or(Record::field_pinned_version().is_not_null()),
-			)
-			.order_by(&["id"])
-			.limit(limit.clamp(1, RECONCILIATION_BATCH_SIZE));
-		if let Some(after) = after {
-			query = query.filter(Record::field_id().gt(after));
-		}
-		let rows = query.all_with_executor(tx.as_mut()).await.map_err(failed)?;
-		tx.commit().await.map_err(crate::Error::from)?;
-		rows.into_iter().map(contract).collect()
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					let mut query = Record::objects()
+						.filter(
+							Record::field_state()
+								.ne("deleted")
+								.or(Record::field_pinned_version().is_not_null()),
+						)
+						.order_by(&["id"])
+						.limit(limit.clamp(1, RECONCILIATION_BATCH_SIZE));
+					if let Some(after) = after {
+						query = query.filter(Record::field_id().gt(after));
+					}
+					query
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)
+						.map_err(crate::Error::from)
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value?.into_iter().map(contract).collect()
 	}
 	async fn all(&self, tenant: &str) -> Result<Vec<TenantSecret>> {
-		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
-		let rows = Record::objects()
-			.filter(Record::field_tenant().eq(tenant))
-			.order_by(&["id"])
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(failed)?;
-		tx.commit().await.map_err(crate::Error::from)?;
-		rows.into_iter().map(contract).collect()
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					Record::objects()
+						.filter(Record::field_tenant().eq(tenant.as_str()))
+						.order_by(&["id"])
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)
+						.map_err(crate::Error::from)
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value?.into_iter().map(contract).collect()
 	}
 }
 #[async_trait]

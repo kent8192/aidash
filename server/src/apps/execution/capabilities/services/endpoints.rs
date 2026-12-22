@@ -1183,12 +1183,22 @@ async fn may_stop(
 	if requester {
 		return Ok(true);
 	}
-	match aidash_application::authorization::runs::authorize_run(
-		&crate::bootstrap::run_control_repository(f, &identity),
-		id,
-	)
+	let f_check = f.clone();
+	let identity_check = identity.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			aidash_application::authorization::runs::authorize_run(
+				&crate::bootstrap::run_control_repository(&f_check, &identity_check),
+				outside,
+				id,
+			)
+			.await
+		})
+	})
 	.await
-	{
+	.map_err(|_| Error::Conflict("node is draining".into()))?;
+	output.apply_refusal_note();
+	match output.value {
 		Ok(_) => Ok(true),
 		Err(aidash_application::Error::Forbidden | aidash_application::Error::NotFound(_)) => {
 			Ok(false)
@@ -1217,11 +1227,22 @@ pub(crate) async fn live_preview_stop(
 	.await?
 	.is_some_and(|grant| grant.root_subject == identity.subject);
 	if !requester {
-		aidash_application::authorization::runs::authorize_run(
-			&crate::bootstrap::run_control_repository(&f, &identity),
-			id,
-		)
-		.await?;
+		let f_check = f.clone();
+		let identity_check = identity.clone();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				aidash_application::authorization::runs::authorize_run(
+					&crate::bootstrap::run_control_repository(&f_check, &identity_check),
+					outside,
+					id,
+				)
+				.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?;
+		output.apply_refusal_note();
+		output.value?;
 	}
 	let status = previews::status(&f.store, &mut access, &run, domain.clone()).await;
 	let status = access.finish(status).await?;

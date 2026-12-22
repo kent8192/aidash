@@ -650,7 +650,14 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 			tenant_purge::purge_tenant(store, deletion).await.unwrap();
 		} else {
 			let deletion = node_purge::claim(store).await.unwrap().pop().unwrap();
-			node_purge::purge_node(store, deletion).await.unwrap();
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| {
+					node_purge::purge_node(outside, store, deletion)
+						.await
+						.unwrap();
+				},
+			))
+			.await;
 		}
 	};
 	let finish_charge = async {

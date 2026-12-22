@@ -1,15 +1,17 @@
 //! Registered OAuth Clients and per-resource scope ceilings. Client secrets
 //! are write-only and live in the Secret Store, never in response metadata.
 use crate::{
-	Error, Result,
+	Error, OutsideTx, Result,
+	outside_tx::Within,
 	provider_credentials::{ClientBinding, Store},
 	tenant_secrets::Ownership,
 };
 use aidash_domain::oauth_connections::{OAuthClient, admissible_scopes, canonical_resource};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use secrecy::{ExposeSecret, SecretString};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// Validate the transport boundary without changing the issuer's exact identity.
@@ -79,11 +81,18 @@ pub trait Scope: Send {
 	async fn save_ceiling(&mut self, row: &ScopeCeiling, new: bool) -> Result<()>;
 	async fn remove_ceiling(&mut self, resource: &str) -> Result<()>;
 	async fn answer_setting(&mut self, request: Uuid, client: Uuid, subject: &str) -> Result<()>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
-#[async_trait]
 pub trait Repository: Send + Sync {
-	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		tenant: &'o str,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn Scope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 }
 pub struct Service {
 	pub repository: Arc<dyn Repository>,
@@ -93,38 +102,83 @@ fn visible(row: &OAuthClient, subject: &str) -> bool {
 	row.owner.is_none() || row.owner.as_deref() == Some(subject)
 }
 impl Service {
-	pub async fn list(&self, tenant: &str, subject: &str) -> Result<Vec<Metadata>> {
-		let mut tx = self.repository.begin(tenant).await?;
-		let rows = tx.clients().await?;
-		tx.commit().await?;
+	async fn with_tenant_scope<'o, T: Send + 'static>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		tenant: &'o str,
+		work: impl for<'s> FnOnce(&'s mut dyn Scope) -> BoxFuture<'s, Result<T>> + Send + 'o,
+	) -> Result<T> {
+		let slot = Arc::new(Mutex::new(None::<T>));
+		let slot_for_work = Arc::clone(&slot);
+		self.repository
+			.with_scope(
+				outside,
+				tenant,
+				Box::new(move |scope, _within| {
+					Box::pin(async move {
+						let value = work(scope).await?;
+						*slot_for_work.lock().expect("oauth clients scope slot") = Some(value);
+						Ok(())
+					})
+				}),
+			)
+			.await?;
+		slot.lock()
+			.expect("oauth clients scope slot")
+			.take()
+			.ok_or_else(|| Error::Internal("oauth clients scope lost its value".into()))
+	}
+
+	pub async fn list(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		subject: &str,
+	) -> Result<Vec<Metadata>> {
+		let rows = self
+			.with_tenant_scope(outside, tenant, |tx| Box::pin(tx.clients()))
+			.await?;
 		Ok(rows
 			.into_iter()
 			.filter(|row| visible(row, subject))
 			.map(Into::into)
 			.collect())
 	}
-	pub async fn get(&self, tenant: &str, subject: &str, id: Uuid) -> Result<OAuthClient> {
-		let mut tx = self.repository.begin(tenant).await?;
-		let row = tx
-			.clients()
-			.await?
-			.into_iter()
-			.find(|row| row.id == id && visible(row, subject));
-		tx.commit().await?;
+	pub async fn get(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		subject: &str,
+		id: Uuid,
+	) -> Result<OAuthClient> {
+		let subject = subject.to_owned();
+		let row = self
+			.with_tenant_scope(outside, tenant, move |tx| {
+				Box::pin(async move {
+					Ok(tx
+						.clients()
+						.await?
+						.into_iter()
+						.find(|row| row.id == id && visible(row, &subject)))
+				})
+			})
+			.await?;
 		row.ok_or_else(|| Error::NotFound("OAuth Client".into()))
 	}
 	pub async fn put(
 		&self,
+		outside: &mut OutsideTx,
 		tenant: &str,
 		subject: &str,
 		id: Option<Uuid>,
 		input: Put,
 	) -> Result<Metadata> {
-		self.put_with_setting(tenant, subject, id, input, None)
+		self.put_with_setting(outside, tenant, subject, id, input, None)
 			.await
 	}
 	pub async fn put_with_setting(
 		&self,
+		outside: &mut OutsideTx,
 		tenant: &str,
 		subject: &str,
 		id: Option<Uuid>,
@@ -149,167 +203,201 @@ impl Service {
 			provider.validate()?;
 		}
 		let owner = input.owner.subject(subject).map(str::to_owned);
-		let mut tx = self.repository.begin(tenant).await?;
-		let rows = tx.clients().await?;
-		let current = match id {
-			Some(id) => Some(
-				rows.iter()
-					.find(|row| row.id == id && row.owner == owner)
-					.ok_or_else(|| Error::NotFound("OAuth Client".into()))?
-					.clone(),
-			),
-			None => rows
-				.iter()
-				.find(|row| row.owner == owner && row.issuer == issuer)
-				.cloned(),
-		};
-		// A registration's issuer also binds its write-only secret and policy
-		// scope. Retargeting requires a new registration, never an update.
-		if current.as_ref().is_some_and(|row| row.issuer != issuer) {
-			return Err(Error::Conflict("oauth_client_issuer_immutable".into()));
-		}
-		if input.client_secret.is_some()
-			&& self
-				.store
-				.as_ref()
-				.is_none_or(|store| !store.supports_oauth_client_secrets())
-		{
-			return Err(Error::OAuthClientSecretsUnavailable);
-		}
-		if current.as_ref().map_or(0, |row| row.revision) != input.expected_revision {
-			return Err(Error::Conflict("stale OAuth Client revision".into()));
-		}
-		if rows.iter().any(|row| {
-			row.owner == owner
-				&& row.issuer == issuer
-				&& current.as_ref().is_none_or(|current| current.id != row.id)
-		}) {
-			return Err(Error::Conflict(
-				"an OAuth Client for this issuer exists".into(),
-			));
-		}
-		if current
+		let has_secret = input.client_secret.is_some();
+		let has_secret_store = self
+			.store
 			.as_ref()
-			.is_some_and(|row| row.secret_resource.is_some() && row.pinned_version.is_none())
-			&& input.client_secret.is_none()
-		{
-			return Err(Error::Conflict(
-				"OAuth Client secret write is pending; supply its secret again".into(),
-			));
-		}
-		// The stored secret version is sealed with its client_id; keeping it under a new
-		// ID would save a registration whose token exchanges the broker always refuses.
-		if current
-			.as_ref()
-			.is_some_and(|row| row.secret_resource.is_some() && row.client_id != input.client_id)
-			&& input.client_secret.is_none()
-		{
-			return Err(Error::Conflict(
-				"oauth_client_secret_required: changing the client ID requires its secret".into(),
-			));
-		}
-		if let Some(current) = &current
-			&& input.provider.is_some()
-			&& current.provider != input.provider
-		{
-			return Err(Error::Conflict(
-				"OAuth provider endpoints are immutable. Register a new client to change them."
-					.into(),
-			));
-		}
-		let new = current.is_none();
+			.is_some_and(|store| store.supports_oauth_client_secrets());
+		let store_ref = self.store.clone();
+		let issuer_check = issuer.clone();
+		let client_id_check = input.client_id.clone();
+		let provider_check = input.provider.clone();
+		let subject_owned = subject.to_owned();
+		let expected_revision = input.expected_revision;
 		let now = Utc::now();
-		let mut row = current.unwrap_or_else(|| OAuthClient {
-			provider: input.provider,
-			id: Uuid::now_v7(),
-			tenant: tenant.into(),
-			owner,
-			issuer: issuer.clone(),
-			client_id: input.client_id.clone(),
-			secret_resource: None,
-			pinned_version: None,
-			created_at: now,
-			updated_at: now,
-			revision: 0,
-		});
-		// Persist the resource inventory before the external Store write. An
-		// interrupted write remains discoverable by retirement and purge.
-		if input.client_secret.is_some() && row.secret_resource.is_none() {
-			row.secret_resource = Some(
-				self.store
-					.as_ref()
-					.ok_or(Error::OAuthClientSecretsUnavailable)?
-					.oauth_client_resource(row.id),
-			);
-		}
-		if new || (input.client_secret.is_some() && row.pinned_version.is_none()) {
-			tx.save_client(&row, new).await?;
-			tx.commit().await?;
-			tx = self.repository.begin(tenant).await?;
-			row = tx
-				.clients()
-				.await?
-				.into_iter()
-				.find(|candidate| candidate.id == row.id)
-				.ok_or_else(|| Error::Conflict("OAuth Client retired".into()))?;
-			if row.revision != input.expected_revision {
-				return Err(Error::Conflict("OAuth Client changed".into()));
-			}
+		let prepared = self
+			.with_tenant_scope(outside, tenant, move |tx| {
+				Box::pin(async move {
+					let rows = tx.clients().await?;
+					let current = match id {
+						Some(id) => Some(
+							rows.iter()
+								.find(|row| row.id == id && row.owner == owner)
+								.ok_or_else(|| Error::NotFound("OAuth Client".into()))?
+								.clone(),
+						),
+						None => rows
+							.iter()
+							.find(|row| row.owner == owner && row.issuer == issuer_check)
+							.cloned(),
+					};
+					// A registration's issuer also binds its write-only secret and policy
+					// scope. Retargeting requires a new registration, never an update.
+					if current
+						.as_ref()
+						.is_some_and(|row| row.issuer != issuer_check)
+					{
+						return Err(Error::Conflict("oauth_client_issuer_immutable".into()));
+					}
+					if has_secret && !has_secret_store {
+						return Err(Error::OAuthClientSecretsUnavailable);
+					}
+					if current.as_ref().map_or(0, |row| row.revision) != expected_revision {
+						return Err(Error::Conflict("stale OAuth Client revision".into()));
+					}
+					if rows.iter().any(|row| {
+						row.owner == owner
+							&& row.issuer == issuer_check
+							&& current.as_ref().is_none_or(|current| current.id != row.id)
+					}) {
+						return Err(Error::Conflict(
+							"an OAuth Client for this issuer exists".into(),
+						));
+					}
+					if current.as_ref().is_some_and(|row| {
+						row.secret_resource.is_some() && row.pinned_version.is_none()
+					}) && !has_secret
+					{
+						return Err(Error::Conflict(
+							"OAuth Client secret write is pending; supply its secret again".into(),
+						));
+					}
+					// The stored secret version is sealed with its client_id; keeping it under a new
+					// ID would save a registration whose token exchanges the broker always refuses.
+					if current.as_ref().is_some_and(|row| {
+						row.secret_resource.is_some() && row.client_id != client_id_check
+					}) && !has_secret
+					{
+						return Err(Error::Conflict(
+							"oauth_client_secret_required: changing the client ID requires its secret".into(),
+						));
+					}
+					if let Some(current) = &current
+						&& provider_check.is_some()
+						&& current.provider != provider_check
+					{
+						return Err(Error::Conflict(
+							"OAuth provider endpoints are immutable. Register a new client to change them.".into(),
+						));
+					}
+					let new = current.is_none();
+					let mut row = current.unwrap_or_else(|| OAuthClient {
+						provider: provider_check,
+						id: Uuid::now_v7(),
+						tenant: tenant.into(),
+						owner,
+						issuer: issuer_check.clone(),
+						client_id: client_id_check.clone(),
+						secret_resource: None,
+						pinned_version: None,
+						created_at: now,
+						updated_at: now,
+						revision: 0,
+					});
+					// Persist the resource inventory before the external Store write. An
+					// interrupted write remains discoverable by retirement and purge.
+					if has_secret && row.secret_resource.is_none() {
+						row.secret_resource = Some(
+							store_ref
+								.as_ref()
+								.ok_or(Error::OAuthClientSecretsUnavailable)?
+								.oauth_client_resource(row.id),
+						);
+					}
+					if !has_secret {
+						row.client_id = client_id_check;
+						row.updated_at = now;
+						row.revision += 1;
+						tx.save_client(&row, new).await?;
+						if let Some(request) = setting {
+							tx.answer_setting(request, row.id, &subject_owned).await?;
+						}
+						return Ok((row, true));
+					}
+					if new || row.pinned_version.is_none() {
+						tx.save_client(&row, new).await?;
+					}
+					Ok((row, false))
+				})
+			})
+			.await?;
+		let (mut row, committed) = prepared;
+		if committed {
+			return Ok(row.into());
 		}
 
-		let added = if let Some(secret) = input.client_secret {
-			let store = self
-				.store
-				.as_ref()
-				.ok_or(Error::OAuthClientSecretsUnavailable)?;
-			store.create_oauth_client(tenant, row.id).await?;
-			let resource = store.oauth_client_resource(row.id);
-			let pin = store
-				.add_client_version(
-					tenant,
-					&resource,
-					ClientBinding {
-						configured_resource: row
-							.provider
-							.as_ref()
-							.map(|p| canonical_resource(&p.resource))
-							.transpose()?,
-						issuer: row
-							.provider
-							.as_ref()
-							.map(|p| &p.token_endpoint)
-							.unwrap_or(&issuer)
-							.clone(),
-						client_id: input.client_id.clone(),
-						redirect_uri: None,
-					},
-					&secret,
-				)
-				.await?;
-			row.secret_resource = Some(resource);
-			row.pinned_version = Some(pin.clone());
-			Some(pin)
-		} else {
-			None
+		let secret = input
+			.client_secret
+			.expect("uncommitted path always carries a secret");
+		let store = self
+			.store
+			.as_ref()
+			.ok_or(Error::OAuthClientSecretsUnavailable)?;
+		store.create_oauth_client(tenant, row.id).await?;
+		let resource = store.oauth_client_resource(row.id);
+		let pin = store
+			.add_client_version(
+				tenant,
+				&resource,
+				ClientBinding {
+					configured_resource: row
+						.provider
+						.as_ref()
+						.map(|p| canonical_resource(&p.resource))
+						.transpose()?,
+					issuer: row
+						.provider
+						.as_ref()
+						.map(|p| &p.token_endpoint)
+						.unwrap_or(&issuer)
+						.clone(),
+					client_id: input.client_id.clone(),
+					redirect_uri: None,
+				},
+				&secret,
+			)
+			.await?;
+		let row_id = row.id;
+		let client_id_save = input.client_id;
+		let subject_save = subject.to_owned();
+		let pin_save = pin.clone();
+		let resource_save = resource.clone();
+		let saved = self
+			.with_tenant_scope(outside, tenant, move |tx| {
+				Box::pin(async move {
+					let mut current = tx
+						.clients()
+						.await?
+						.into_iter()
+						.find(|candidate| candidate.id == row_id)
+						.ok_or_else(|| Error::Conflict("OAuth Client retired".into()))?;
+					if current.revision != expected_revision {
+						return Err(Error::Conflict("OAuth Client changed".into()));
+					}
+					current.secret_resource = Some(resource_save);
+					current.pinned_version = Some(pin_save);
+					current.client_id = client_id_save;
+					current.updated_at = now;
+					current.revision += 1;
+					tx.save_client(&current, false).await?;
+					if let Some(request) = setting {
+						tx.answer_setting(request, current.id, &subject_save)
+							.await?;
+					}
+					Ok(current)
+				})
+			})
+			.await;
+		row = match saved {
+			Ok(row) => row,
+			Err(error) => {
+				if let Some(store) = &self.store {
+					let _ = store.destroy(tenant, &pin).await;
+				}
+				return Err(error);
+			}
 		};
-		row.client_id = input.client_id;
-		row.updated_at = now;
-		row.revision += 1;
-		let result = async {
-			tx.save_client(&row, false).await?;
-			if let Some(request) = setting {
-				tx.answer_setting(request, row.id, subject).await?;
-			}
-			tx.commit().await
-		}
-		.await;
-		if let Err(error) = result {
-			if let (Some(pin), Some(store)) = (added, &self.store) {
-				let _ = store.destroy(tenant, &pin).await;
-			}
-			return Err(error);
-		}
-		if self.cleanup_unpinned(&row).await.is_err() {
+		if self.cleanup_unpinned(outside, &row).await.is_err() {
 			tracing::warn!("OAuth Client updated; old secret version cleanup is pending");
 		}
 
@@ -317,27 +405,47 @@ impl Service {
 	}
 	/// Ownership was selected by the authenticated management service. A UUID
 	/// alone cannot address another person's registration.
-	pub async fn delete(&self, tenant: &str, owner: Option<&str>, id: Uuid) -> Result<()> {
-		let mut tx = self.repository.begin(tenant).await?;
-		let row = tx
-			.clients()
-			.await?
-			.into_iter()
-			.find(|row| row.id == id && row.owner.as_deref() == owner)
-			.ok_or_else(|| Error::NotFound("OAuth Client".into()))?;
+	pub async fn delete(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		owner: Option<&str>,
+		id: Uuid,
+	) -> Result<()> {
+		let owner = owner.map(str::to_owned);
+		let row = self
+			.with_tenant_scope(outside, tenant, move |tx| {
+				Box::pin(async move {
+					tx.clients()
+						.await?
+						.into_iter()
+						.find(|row| row.id == id && row.owner.as_deref() == owner.as_deref())
+						.ok_or_else(|| Error::NotFound("OAuth Client".into()))
+				})
+			})
+			.await?;
 		self.destroy(&row).await?;
-		tx.remove_client(id).await?;
-		tx.commit().await
+		self.with_tenant_scope(outside, tenant, move |tx| {
+			Box::pin(async move { tx.remove_client(id).await })
+		})
+		.await
 	}
-	async fn cleanup_unpinned(&self, saved: &OAuthClient) -> Result<()> {
+	async fn cleanup_unpinned(&self, outside: &mut OutsideTx, saved: &OAuthClient) -> Result<()> {
 		// Re-read the current pin under the same mutation lock: another
 		// replacement may already have committed since this write finished.
-		let mut tx = self.repository.begin(&saved.tenant).await?;
-		if let Some(row) = tx
-			.clients()
-			.await?
-			.into_iter()
-			.find(|row| row.id == saved.id)
+		let saved_id = saved.id;
+		let row = self
+			.with_tenant_scope(outside, &saved.tenant, move |tx| {
+				Box::pin(async move {
+					Ok(tx
+						.clients()
+						.await?
+						.into_iter()
+						.find(|row| row.id == saved_id))
+				})
+			})
+			.await?;
+		if let Some(row) = row
 			&& let Some(resource) = &row.secret_resource
 		{
 			let store = self
@@ -350,7 +458,7 @@ impl Service {
 				}
 			}
 		}
-		tx.commit().await
+		Ok(())
 	}
 
 	async fn destroy(&self, row: &OAuthClient) -> Result<()> {
@@ -366,35 +474,64 @@ impl Service {
 		}
 		Ok(())
 	}
-	pub async fn retire_subject(&self, tenant: &str, subject: &str) -> Result<()> {
-		self.retire(tenant, Some(subject)).await
+	pub async fn retire_subject(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		subject: &str,
+	) -> Result<()> {
+		self.retire(outside, tenant, Some(subject)).await
 	}
-	pub async fn retire_tenant(&self, tenant: &str) -> Result<()> {
-		self.retire(tenant, None).await
+	pub async fn retire_tenant(&self, outside: &mut OutsideTx, tenant: &str) -> Result<()> {
+		self.retire(outside, tenant, None).await
 	}
-	async fn retire(&self, tenant: &str, subject: Option<&str>) -> Result<()> {
-		let mut tx = self.repository.begin(tenant).await?;
-		for row in tx
-			.clients()
-			.await?
-			.into_iter()
-			.filter(|row| subject.is_none() || row.owner.as_deref() == subject)
-		{
+	async fn retire(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		subject: Option<&str>,
+	) -> Result<()> {
+		let subject = subject.map(str::to_owned);
+		let rows = self
+			.with_tenant_scope(outside, tenant, move |tx| {
+				Box::pin(async move {
+					Ok(tx
+						.clients()
+						.await?
+						.into_iter()
+						.filter(|row| {
+							subject.is_none() || row.owner.as_deref() == subject.as_deref()
+						})
+						.collect::<Vec<_>>())
+				})
+			})
+			.await?;
+		for row in rows {
 			self.destroy(&row).await?;
-			tx.remove_client(row.id).await?;
+			let id = row.id;
+			self.with_tenant_scope(outside, tenant, move |tx| {
+				Box::pin(async move { tx.remove_client(id).await })
+			})
+			.await?;
 		}
-		tx.commit().await
+		Ok(())
 	}
-	pub async fn ceiling(&self, tenant: &str, resource: &str) -> Result<Option<ScopeCeiling>> {
+	pub async fn ceiling(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Option<ScopeCeiling>> {
 		let resource =
 			canonical_resource(resource).map_err(|error| Error::Invalid(error.to_string()))?;
-		let mut tx = self.repository.begin(tenant).await?;
-		let row = tx.ceiling(&resource).await?;
-		tx.commit().await?;
-		Ok(row)
+		self.with_tenant_scope(outside, tenant, move |tx| {
+			Box::pin(async move { tx.ceiling(&resource).await })
+		})
+		.await
 	}
 	pub async fn put_ceiling(
 		&self,
+		outside: &mut OutsideTx,
 		tenant: &str,
 		resource: &str,
 		scopes: Vec<String>,
@@ -404,28 +541,37 @@ impl Service {
 			canonical_resource(resource).map_err(|error| Error::Invalid(error.to_string()))?;
 		let scopes = admissible_scopes(&scopes, None, None, None)
 			.map_err(|error| Error::Invalid(error.to_string()))?;
-		let mut tx = self.repository.begin(tenant).await?;
-		let current = tx.ceiling(&resource).await?;
-		if current.as_ref().map_or(0, |row| row.revision) != expected {
-			return Err(Error::Conflict("stale scope ceiling revision".into()));
-		}
-		let row = ScopeCeiling {
-			tenant: tenant.into(),
-			resource,
-			scopes,
-			updated_at: Utc::now(),
-			revision: expected + 1,
-		};
-		tx.save_ceiling(&row, current.is_none()).await?;
-		tx.commit().await?;
-		Ok(row)
+		self.with_tenant_scope(outside, tenant, move |tx| {
+			Box::pin(async move {
+				let current = tx.ceiling(&resource).await?;
+				if current.as_ref().map_or(0, |row| row.revision) != expected {
+					return Err(Error::Conflict("stale scope ceiling revision".into()));
+				}
+				let row = ScopeCeiling {
+					tenant: tenant.into(),
+					resource,
+					scopes,
+					updated_at: Utc::now(),
+					revision: expected + 1,
+				};
+				tx.save_ceiling(&row, current.is_none()).await?;
+				Ok(row)
+			})
+		})
+		.await
 	}
-	pub async fn delete_ceiling(&self, tenant: &str, resource: &str) -> Result<()> {
+	pub async fn delete_ceiling(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<()> {
 		let resource =
 			canonical_resource(resource).map_err(|error| Error::Invalid(error.to_string()))?;
-		let mut tx = self.repository.begin(tenant).await?;
-		tx.remove_ceiling(&resource).await?;
-		tx.commit().await
+		self.with_tenant_scope(outside, tenant, move |tx| {
+			Box::pin(async move { tx.remove_ceiling(&resource).await })
+		})
+		.await
 	}
 }
 

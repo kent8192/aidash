@@ -246,23 +246,32 @@ impl StdioPluginHost for StdioHost {
 			.is_local(self.store.deployment.as_str())
 			.then_some(self.run.thread_id);
 		let data = json!({"plugin": plugin.as_str(), "cause": cause});
-		let result = async {
-			let mut tx = self.store.pool.begin(&self.tenancy).await?;
-			self.store
-				.run_event(
-					&mut tx,
-					self.run.id,
-					thread,
-					"agent_plugin_data_not_saved",
-					data,
-				)
-				.await?;
-			tx.commit().await?;
-			crate::Result::Ok(())
-		}
+		let store = self.store.clone();
+		let tenancy = self.tenancy.clone();
+		let run_id = self.run.id;
+		let result = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &tenancy, async |tx| {
+						store
+							.run_event(tx, run_id, thread, "agent_plugin_data_not_saved", data)
+							.await
+					})
+					.await
+			})
+		})
 		.await;
-		if let Err(error) = result {
-			tracing::warn!(run_id = %self.run.id, %error, "plugin data failure not recorded");
+		match result {
+			Ok(output) => {
+				output.apply_refusal_note();
+				if let Err(error) = output.value {
+					tracing::warn!(run_id = %self.run.id, %error, "plugin data failure not recorded");
+				}
+			}
+			Err(error) => {
+				tracing::warn!(run_id = %self.run.id, %error, "plugin data failure not recorded");
+			}
 		}
 	}
 }

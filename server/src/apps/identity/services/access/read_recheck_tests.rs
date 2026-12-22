@@ -2212,20 +2212,26 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 	.execute(fixture.driver())
 	.await
 	.unwrap();
-	Authorization {
-		pool: fixture.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&crate::registry::EntityRef {
-			id: entry.id,
-			version: entry.version,
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			Authorization {
+				pool: fixture.store.pool.clone(),
+			}
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&crate::registry::EntityRef {
+					id: entry.id,
+					version: entry.version,
+				},
+				0,
+				true,
+				"fixture",
+			)
+			.await
 		},
-		0,
-		true,
-		"fixture",
-	)
+	))
 	.await
 	.unwrap();
 	let (operation, _) = running_targets(&fixture).await;

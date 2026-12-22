@@ -45,10 +45,15 @@ async fn a_catalog_admission_does_not_cross_nodes_in_one_transaction(
 		version: entry.version.clone(),
 	};
 	let default = aidash_domain::nodes::NodeName::derived("acme");
-	authorization
-		.set_catalog("acme", &default, &reference, 0, true, "fixture")
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			authorization
+				.set_catalog(outside, "acme", &default, &reference, 0, true, "fixture")
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let second = pool
 		.atomic(&tenancy, async |tx| {
 			crate::apps::identity::repositories::nodes::create(

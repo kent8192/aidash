@@ -100,20 +100,24 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 			.await
 			.unwrap();
 	} else if mode == "catalog" {
-		authorization
-			.set_catalog(
-				"acme",
-				&sibling,
-				&aidash_domain::registry::EntityRef {
-					id: "research".into(),
-					version: "1.0.0".into(),
-				},
-				1,
-				false,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&sibling,
+					&aidash_domain::registry::EntityRef {
+						id: "research".into(),
+						version: "1.0.0".into(),
+					},
+					1,
+					false,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	}
 	let reference = json!({"id":"research", "version":"1.0.0"});
 	let (status, body) = request(
@@ -263,17 +267,21 @@ async fn owner_prepares_remote_grant_for_agent_approved_only_on_a_sibling_node(
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&reference,
-			1,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&reference,
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, body) = request(&app, &token, "POST", &format!("/api/tasks/{task}/remote-grants"), json!({"id":Uuid::new_v4(), "node_id":address.to_string(), "agent":reference, "ttl_seconds":3600, "semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 200, "{body}");
 	// A missing executor is a refusal and must leave a decision even when the
@@ -2153,11 +2161,21 @@ async fn the_state_run_window_stops_at_denied_runs_and_stream_cursor_skips_denie
 		store: f.store.clone(),
 		identity,
 	};
-	let (events, cursor) = scope.poll_events(before, None, 100).await.unwrap();
+	let (events, cursor) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope.poll_events(outside, before, None, 100).await
+		}))
+		.await
+		.unwrap();
 	assert!(events.is_empty());
 	assert_eq!(cursor, last.sequence);
 	assert_eq!(
-		scope.poll_events(cursor, None, 100).await.unwrap().1,
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope.poll_events(outside, cursor, None, 100).await
+		}))
+		.await
+		.unwrap()
+		.1,
 		cursor
 	);
 	cleanup(f, &url, &schema).await;
@@ -2748,15 +2766,20 @@ async fn catalog_history_failure_rolls_back_the_approval_and_preserves_retry(
 		.await
 		.unwrap();
 	// Act
-	let error = authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&reference,
-			1,
-			false,
-			"deployment_administrator",
-		)
+	let error =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&aidash_domain::nodes::NodeName::derived("acme"),
+					&reference,
+					1,
+					false,
+					"deployment_administrator",
+				)
+				.await
+		}))
 		.await
 		.unwrap_err();
 	// Assert: the original database constraint, not a synthetic application
@@ -2808,15 +2831,20 @@ async fn catalog_history_failure_rolls_back_the_approval_and_preserves_retry(
 			.rows_affected(),
 		1
 	);
-	let binding = authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&reference,
-			1,
-			false,
-			"deployment-administrator-retry",
-		)
+	let binding =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&aidash_domain::nodes::NodeName::derived("acme"),
+					&reference,
+					1,
+					false,
+					"deployment-administrator-retry",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(binding.revision, 2);
@@ -5085,7 +5113,13 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 		store: f.store.clone(),
 		identity,
 	};
-	assert!(cached.snapshot(thread).await.is_ok());
+	assert!(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			cached.snapshot(outside, thread).await
+		}))
+		.await
+		.is_ok()
+	);
 	assert_eq!(
 		request(
 			&app,
@@ -6036,20 +6070,24 @@ async fn approval_review_approves_local_items_and_activates_marketplace_on_a_non
 		.register(&tenant, serde_json::from_value(source.clone()).unwrap())
 		.await
 		.unwrap();
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&node,
-		&aidash_domain::registry::EntityRef {
-			id: "review-source".into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&node,
+			&aidash_domain::registry::EntityRef {
+				id: "review-source".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (status, package) = request(

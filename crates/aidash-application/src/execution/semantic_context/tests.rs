@@ -136,6 +136,7 @@ impl RunSemanticRepository for Repository {
 	}
 	async fn remote_context(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		task: &Task,
 		inputs: &[(InputRead, String)],
 		query: &str,

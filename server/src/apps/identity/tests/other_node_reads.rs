@@ -598,17 +598,21 @@ async fn a_withdrawn_approval_on_the_other_node_hides_nothing(#[future(awt)] pro
 		.into_iter()
 		.find(|binding| binding.entry_id == reference.id)
 		.expect("the approval exists");
-	authorization
-		.set_catalog(
-			"acme",
-			&world.sibling.node,
-			&reference,
-			binding.revision,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&world.sibling.node,
+				&reference,
+				binding.revision,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	for path in [&path, &run] {
 		let (status, body) = world.get(path).await;
 		assert_eq!(status, 200, "{path}: {body}");
@@ -1367,15 +1371,20 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 		.into_iter()
 		.find(|entry| entry.entry_id == reference.id)
 		.unwrap();
-	let revoked = authorization
-		.set_catalog(
-			"acme",
-			&world.sibling.node,
-			&reference,
-			binding.revision,
-			false,
-			"deployment_administrator",
-		)
+	let revoked =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&world.sibling.node,
+					&reference,
+					binding.revision,
+					false,
+					"deployment_administrator",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	let (status, refused_by_peer) =
@@ -1392,17 +1401,21 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 		json!([]),
 		"{refused_by_peer}"
 	);
-	authorization
-		.set_catalog(
-			"acme",
-			&world.sibling.node,
-			&reference,
-			revoked.revision,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&world.sibling.node,
+				&reference,
+				revoked.revision,
+				true,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, current) = request(
 		&world.app,
 		&common::administrator_token(&world.f.store.pool).await,

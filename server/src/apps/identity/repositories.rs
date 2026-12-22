@@ -3,13 +3,16 @@ use super::models::{AuthorizationBundle, AuthorizationDecision};
 use crate::database::native::Pool;
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
 	authorization::Snapshot,
+	outside_tx::Within,
 	ports::{AuthorizationScope, AuthorizationStore, AuthorizationTransaction},
 };
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use reinhardt::db::backends::TransactionExecutor;
+use std::marker::PhantomData;
 
 pub struct PolicyRepository {
 	pub pool: Pool,
@@ -52,12 +55,12 @@ impl AuthorizationScope for SqlPolicyScope<'_> {
 	}
 }
 
-struct PolicyTransaction(Box<dyn TransactionExecutor>);
+struct PolicyTransaction<'a>(&'a mut dyn TransactionExecutor);
 
 #[async_trait]
-impl AuthorizationScope for PolicyTransaction {
+impl AuthorizationScope for PolicyTransaction<'_> {
 	async fn load(&mut self, tenant: &str) -> Result<Snapshot> {
-		NativePolicyScope(self.0.as_mut()).load(tenant).await
+		NativePolicyScope(self.0).load(tenant).await
 	}
 
 	async fn record_decision(
@@ -66,14 +69,14 @@ impl AuthorizationScope for PolicyTransaction {
 		input: &Evaluation,
 		decision: &Decision,
 	) -> Result<()> {
-		NativePolicyScope(self.0.as_mut())
+		NativePolicyScope(self.0)
 			.record_decision(tenant, input, decision)
 			.await
 	}
 }
 
 #[async_trait]
-impl AuthorizationTransaction for PolicyTransaction {
+impl AuthorizationTransaction for PolicyTransaction<'_> {
 	async fn replace(
 		&mut self,
 		tenant: &str,
@@ -85,34 +88,46 @@ impl AuthorizationTransaction for PolicyTransaction {
 		// Nothing has locked the policy yet, so this replacement waits for its
 		// row as an Authority Change. A first policy has no running work to wait for.
 		if expected_revision != 0 {
-			match AuthorizationBundle::lock_frozen(self.0.as_mut(), tenant, true).await {
+			match AuthorizationBundle::lock_frozen(self.0, tenant, true).await {
 				// `replace` answers a missing policy as it always has.
 				Ok(_) | Err(crate::Error::NotFound(_)) => {}
 				Err(error) => return Err(error.into()),
 			}
 		}
-		Ok(AuthorizationBundle::replace(
-			self.0.as_mut(),
-			tenant,
-			expected_revision,
-			document,
-			actor,
-			None,
+		Ok(
+			AuthorizationBundle::replace(self.0, tenant, expected_revision, document, actor, None)
+				.await?,
 		)
-		.await?)
-	}
-
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.0.commit().await.map_err(crate::Error::from)?;
-		Ok(())
 	}
 }
 
-#[async_trait]
 impl AuthorizationStore for PolicyRepository {
-	async fn begin(&self, scope: &TenancyScope) -> Result<Box<dyn AuthorizationTransaction>> {
-		let transaction = self.pool.begin(scope).await?.into_executor().await?;
-		Ok(Box::new(PolicyTransaction(transaction)))
+	fn with_transaction<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		scope: &'o TenancyScope,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn AuthorizationTransaction,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.pool;
+		Box::pin(async move {
+			pool.scoped_boxed(outside, scope, move |tx, _within| {
+				Box::pin(async move {
+					let mut transaction = PolicyTransaction(tx.as_mut());
+					work(&mut transaction, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			})
+			.await
+			.map_err(Into::into)
+		})
 	}
 }
 

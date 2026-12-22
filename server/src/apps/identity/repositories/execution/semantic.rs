@@ -36,6 +36,7 @@ impl RunSemanticRepository for ContextRepository<'_> {
 	}
 	async fn remote_context(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		task: &Task,
 		inputs: &[(InputRead, String)],
 		query: &str,
@@ -49,7 +50,7 @@ impl RunSemanticRepository for ContextRepository<'_> {
 			tenancy
 		};
 		crate::apps::identity::services::peer::semantic::context(
-			federation, self.run, &tenancy, task, inputs, query, budget,
+			outside, federation, self.run, &tenancy, task, inputs, query, budget,
 		)
 		.await
 		.map_err(Into::into)

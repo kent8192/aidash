@@ -53,7 +53,12 @@ pub(in crate::apps::execution::generation::repositories) async fn reconcile(
 			version: agent_version,
 		};
 		// Any partial cleanup is safe to replay: the sweep only ends active Subnodes.
-		let next = match creator_removal::end_retired_creators(store, &tenant, &node, &agent).await
+		let next = match crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				creator_removal::end_retired_creators(outside, store, &tenant, &node, &agent).await
+			}),
+		)
+		.await
 		{
 			Ok(()) => Expr::cust("NULL"),
 			Err(error) => {

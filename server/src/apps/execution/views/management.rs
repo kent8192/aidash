@@ -116,7 +116,12 @@ pub async fn run_subnodes(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.run_subnodes(actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.run_subnodes(outside, actor, id).await,
+		))
+		.await,
+	)
 }
 #[post(
 	"/api/subnodes/{id}/dissolve",
@@ -128,7 +133,12 @@ pub async fn subnode_dissolve(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.dissolve_subnode(actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.dissolve_subnode(outside, actor, id).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -142,7 +152,12 @@ pub async fn run_control(
 	Path(id): Path<Uuid>,
 	Json(input): Json<ControlInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.run_control(actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.run_control(outside, actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 /// The caller's Runs that an Account suspension paused, which

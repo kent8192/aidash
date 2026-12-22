@@ -947,9 +947,15 @@ impl RuntimeTasks {
 							{
 								tracing::warn!(%error,"Thread retention sweep failed");
 							}
-							if let Err(error) = crate::apps::identity::services::node_purge::sweep(
-								&retention,
-								audit_retention_days,
+							if let Err(error) = crate::database::provider_io::run_owner(
+								crate::database::provider_io::run_root(async |outside| {
+									crate::apps::identity::services::node_purge::sweep(
+										outside,
+										&retention,
+										audit_retention_days,
+									)
+									.await
+								}),
 							)
 							.await
 							{

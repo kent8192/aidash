@@ -533,7 +533,20 @@ async fn actor_from_headers_with_recheck(
 		tenant: mapping.tenant,
 		subject: mapping.subject,
 	};
-	let _lease = Access::begin(&f.store, &identity).await?;
+	let lease_store = f.store.clone();
+	let lease_identity = identity.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			Access::scoped(outside, &lease_store, &lease_identity, async |_access| {
+				Ok(())
+			})
+			.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value?;
 	Ok((
 		Actor::Subject(identity),
 		BrowserOrigin {
@@ -565,6 +578,7 @@ pub async fn session_identity(
 /// Administrator context, a Subject Credential and a Mapping of another
 /// Tenant are refused.
 pub async fn authorize_mapping(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 	method: &Method,
@@ -578,10 +592,12 @@ pub async fn authorize_mapping(
 	if identity.tenant != tenant {
 		return Err(Error::Forbidden);
 	}
-	let mut access = crate::authorization::access::NativeAccess::begin(&f.store, &identity).await?;
-	let resource = access.resource("tenant", tenant, serde_json::json!({}));
-	let allowed = access.decide(&resource, action).await;
-	if access.finish(allowed).await? {
+	let allowed = Access::scoped(outside, &f.store, &identity, async |access| {
+		let resource = access.resource("tenant", tenant, serde_json::json!({}));
+		access.decide(&resource, action).await
+	})
+	.await?;
+	if allowed {
 		Ok(origin.identity_id)
 	} else {
 		Err(Error::Forbidden)

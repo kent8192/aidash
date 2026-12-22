@@ -374,20 +374,24 @@ async fn generated_embedding_catalog_policy_and_provider_changes_cannot_increase
 ) {
 	let fixture = semantic_fixture_1;
 	if reason == "catalog" {
-		aidash_server::authorization::Authorization {
-			pool: fixture.f.store.pool.clone(),
-		}
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&aidash_server::registry::EntityRef {
-				id: "embedding".into(),
-				version: "1.0.0".into(),
-			},
-			1,
-			false,
-			"deployment_administrator",
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: fixture.f.store.pool.clone(),
+			}
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&aidash_server::registry::EntityRef {
+					id: "embedding".into(),
+					version: "1.0.0".into(),
+				},
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	} else if reason == "policy" {
@@ -1850,20 +1854,24 @@ async fn completed_learning_origin_remains_live_through_failed_index_retry(
 	.fetch_one(fixture.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	aidash_server::authorization::Authorization {
-		pool: fixture.f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: agent_id,
-			version: agent_version,
-		},
-		approval_revision,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: fixture.f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: agent_id,
+				version: agent_version,
+			},
+			approval_revision,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (status, deleted) = common::post(

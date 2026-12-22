@@ -5,7 +5,7 @@ use super::super::{
 };
 use crate::{
 	Error, Result,
-	authorization::{access::NativeAccess, identity::Actor},
+	authorization::{access::Access, identity::Actor},
 	federation::Federation,
 };
 use aidash_application::{
@@ -67,36 +67,45 @@ pub fn decode_resource(encoded: &str) -> Result<String> {
 impl Management {
 	async fn authorize(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: &Actor,
 		tenant: &str,
 		kind: &str,
 		key: &str,
 		actions: &[&str],
-	) -> Result<NativeAccess> {
+	) -> Result<()> {
 		let identity = subject(actor, tenant)?;
-		let mut access = NativeAccess::begin(&self.runtime.store, identity).await?;
-		let resource = access.resource(kind, key, json!({"name":key}));
-		for action in actions {
-			if access.decide(&resource, action).await? {
-				return Ok(access);
+		Access::scoped(outside, &self.runtime.store, identity, async |access| {
+			let resource = access.resource(kind, key, json!({"name":key}));
+			for action in actions {
+				if access.decide(&resource, action).await? {
+					return Ok(());
+				}
 			}
-		}
-		access.finish(Err(Error::Forbidden)).await
+			Err(Error::Forbidden)
+		})
+		.await
 	}
-	pub async fn list(&self, actor: Actor, tenant: String) -> Result<Vec<Metadata>> {
-		let mut access = self
-			.authorize(
-				&actor,
-				&tenant,
-				"secret",
-				COLLECTION,
-				&[SECRET_USE, SECRET_MANAGE],
-			)
+	pub async fn list(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		tenant: String,
+	) -> Result<Vec<Metadata>> {
+		self.authorize(
+			outside,
+			&actor,
+			&tenant,
+			"secret",
+			COLLECTION,
+			&[SECRET_USE, SECRET_MANAGE],
+		)
+		.await?;
+		let identity = subject(&actor, &tenant)?;
+		let rows = service(&self.runtime.store)
+			.list(outside, &tenant, &identity.subject)
 			.await?;
-		let result: Result<Vec<Metadata>> = async {
-			let rows = service(&self.runtime.store)
-				.list(&tenant, &subject(&actor, &tenant)?.subject)
-				.await?;
+		Access::scoped(outside, &self.runtime.store, identity, async |access| {
 			let mut visible = Vec::new();
 			for row in rows {
 				let action = if row.owner == Ownership::Me {
@@ -110,27 +119,32 @@ impl Management {
 				}
 			}
 			Ok(visible)
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 
-	pub async fn get(&self, actor: Actor, tenant: String, id: Uuid) -> Result<Metadata> {
+	pub async fn get(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		tenant: String,
+		id: Uuid,
+	) -> Result<Metadata> {
 		let identity = subject(&actor, &tenant)?;
 		let service = service(&self.runtime.store);
-		let row = service.get(&tenant, &identity.subject, id).await?;
+		let row = service.get(outside, &tenant, &identity.subject, id).await?;
 		let action = if row.owner.is_some() {
 			SECRET_USE
 		} else {
 			SECRET_MANAGE
 		};
-		let access = self
-			.authorize(&actor, &tenant, "secret", &row.issuer, &[action])
+		self.authorize(outside, &actor, &tenant, "secret", &row.issuer, &[action])
 			.await?;
-		access.finish(Ok(row.into())).await
+		Ok(row.into())
 	}
 	pub async fn put(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		id: Option<Uuid>,
@@ -145,7 +159,7 @@ impl Management {
 		let service = service(&self.runtime.store);
 		let identity = subject(&actor, &tenant)?;
 		let stored_issuer = if let Some(id) = id {
-			let row = service.get(&tenant, &identity.subject, id).await?;
+			let row = service.get(outside, &tenant, &identity.subject, id).await?;
 			if row.owner.as_deref() != input.owner.subject(&identity.subject) {
 				return Err(Error::NotFound("OAuth Client".into()));
 			}
@@ -153,57 +167,63 @@ impl Management {
 		} else {
 			issuer.clone()
 		};
-		let mut access = self
-			.authorize(&actor, &tenant, "secret", &stored_issuer, &[action])
-			.await?;
-		let client_id = match (
-			super::configurator::current(identity),
-			input.client_id_request,
-			input.client_id,
-		) {
-			(Some(caller), Some(id), None) if input.client_secret.is_none() => {
-				let request = crate::apps::execution::models::HumanRequest::read_in(
-					access.tx.as_mut(),
-					id,
-					false,
-				)
-				.await?
-				.ok_or(Error::Forbidden)?;
-				if request.run_id != caller.run
-					|| request.thread_id != caller.thread
-					|| request.kind != aidash_domain::setting_requests::KIND
-					|| request.answered_by.as_deref() != Some(identity.subject.as_str())
-				{
-					return Err(Error::Forbidden);
-				}
-				let form: aidash_domain::setting_requests::Form =
-					serde_json::from_str(&request.prompt)?;
-				if !matches!(form, aidash_domain::setting_requests::Form::Text { .. }) {
-					return Err(Error::Forbidden);
-				}
-				request
-					.response
-					.as_ref()
-					.and_then(|answer| answer["person_data"]["client_id"].as_str())
-					.ok_or_else(|| {
-						Error::Invalid(
-							"Ask the person for the client ID using a text field named client_id."
-								.into(),
-						)
-					})?
-					.to_owned()
+		let input_client_id = input.client_id;
+		let input_client_id_request = input.client_id_request;
+		let has_secret = input.client_secret.is_some();
+		let client_id = Access::scoped(outside, &self.runtime.store, identity, async |access| {
+			let resource = access.resource("secret", &stored_issuer, json!({"name":stored_issuer}));
+			if !access.decide(&resource, action).await? {
+				return Err(Error::Forbidden);
 			}
-			(None, None, Some(id)) => id,
-			_ => {
-				return Err(Error::Invalid(
-                    "Supply the client ID through an answered text Setting Request and the secret through a secret form.".into(),
-                ));
+			match (
+				super::configurator::current(identity),
+				input_client_id_request,
+				input_client_id,
+			) {
+				(Some(caller), Some(id), None) if !has_secret => {
+					let request = crate::apps::execution::models::HumanRequest::read_in(
+						access.tx.as_mut(),
+						id,
+						false,
+					)
+					.await?
+					.ok_or(Error::Forbidden)?;
+					if request.run_id != caller.run
+						|| request.thread_id != caller.thread
+						|| request.kind != aidash_domain::setting_requests::KIND
+						|| request.answered_by.as_deref() != Some(identity.subject.as_str())
+					{
+						return Err(Error::Forbidden);
+					}
+					let form: aidash_domain::setting_requests::Form =
+						serde_json::from_str(&request.prompt)?;
+					if !matches!(form, aidash_domain::setting_requests::Form::Text { .. }) {
+						return Err(Error::Forbidden);
+					}
+					request
+						.response
+						.as_ref()
+						.and_then(|answer| answer["person_data"]["client_id"].as_str())
+						.ok_or_else(|| {
+							Error::Invalid(
+								"Ask the person for the client ID using a text field named client_id."
+									.into(),
+							)
+						})
+						.map(str::to_owned)
+				}
+				(None, None, Some(id)) => Ok(id),
+				_ => Err(Error::Invalid(
+					"Supply the client ID through an answered text Setting Request and the secret through a secret form.".into(),
+				)),
 			}
-		};
-		let result = service
+		})
+		.await?;
+		service
 			.put(
+				outside,
 				&tenant,
-				&subject(&actor, &tenant)?.subject,
+				&identity.subject,
 				id,
 				Put {
 					owner: input.owner,
@@ -214,87 +234,103 @@ impl Management {
 					expected_revision: input.expected_revision,
 				},
 			)
-			.await;
-		access.finish(result.map_err(Into::into)).await
+			.await
+			.map_err(Into::into)
 	}
-	pub async fn delete(&self, actor: Actor, tenant: String, id: Uuid) -> Result<()> {
+	pub async fn delete(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		tenant: String,
+		id: Uuid,
+	) -> Result<()> {
 		let identity = subject(&actor, &tenant)?;
 		let service = service(&self.runtime.store);
-		let row = service.get(&tenant, &identity.subject, id).await?;
+		let row = service.get(outside, &tenant, &identity.subject, id).await?;
 		let action = if row.owner.is_some() {
 			SECRET_USE
 		} else {
 			SECRET_MANAGE
 		};
-		let access = self
-			.authorize(&actor, &tenant, "secret", &row.issuer, &[action])
+		self.authorize(outside, &actor, &tenant, "secret", &row.issuer, &[action])
 			.await?;
-		let result = service.delete(&tenant, row.owner.as_deref(), id).await;
-		access.finish(result.map_err(Into::into)).await
+		service
+			.delete(outside, &tenant, row.owner.as_deref(), id)
+			.await
+			.map_err(Into::into)
 	}
 	pub async fn ceiling(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		encoded: String,
 	) -> Result<Option<ScopeCeiling>> {
 		let resource = decode_resource(&encoded)?;
-		let access = self
-			.authorize(
-				&actor,
-				&tenant,
-				"connection_scopes",
-				&resource,
-				&[CONNECTION_SCOPES_UPDATE],
-			)
-			.await?;
-		let result = service(&self.runtime.store)
-			.ceiling(&tenant, &resource)
-			.await;
-		access.finish(result.map_err(Into::into)).await
+		self.authorize(
+			outside,
+			&actor,
+			&tenant,
+			"connection_scopes",
+			&resource,
+			&[CONNECTION_SCOPES_UPDATE],
+		)
+		.await?;
+		service(&self.runtime.store)
+			.ceiling(outside, &tenant, &resource)
+			.await
+			.map_err(Into::into)
 	}
 	pub async fn put_ceiling(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		encoded: String,
 		input: CeilingWrite,
 	) -> Result<ScopeCeiling> {
 		let resource = decode_resource(&encoded)?;
-		let access = self
-			.authorize(
-				&actor,
+		self.authorize(
+			outside,
+			&actor,
+			&tenant,
+			"connection_scopes",
+			&resource,
+			&[CONNECTION_SCOPES_UPDATE],
+		)
+		.await?;
+		service(&self.runtime.store)
+			.put_ceiling(
+				outside,
 				&tenant,
-				"connection_scopes",
 				&resource,
-				&[CONNECTION_SCOPES_UPDATE],
+				input.scopes,
+				input.expected_revision,
 			)
-			.await?;
-		let result = service(&self.runtime.store)
-			.put_ceiling(&tenant, &resource, input.scopes, input.expected_revision)
-			.await;
-		access.finish(result.map_err(Into::into)).await
+			.await
+			.map_err(Into::into)
 	}
 	pub async fn delete_ceiling(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		encoded: String,
 	) -> Result<()> {
 		let resource = decode_resource(&encoded)?;
-		let access = self
-			.authorize(
-				&actor,
-				&tenant,
-				"connection_scopes",
-				&resource,
-				&[CONNECTION_SCOPES_UPDATE],
-			)
-			.await?;
-		let result = service(&self.runtime.store)
-			.delete_ceiling(&tenant, &resource)
-			.await;
-		access.finish(result.map_err(Into::into)).await
+		self.authorize(
+			outside,
+			&actor,
+			&tenant,
+			"connection_scopes",
+			&resource,
+			&[CONNECTION_SCOPES_UPDATE],
+		)
+		.await?;
+		service(&self.runtime.store)
+			.delete_ceiling(outside, &tenant, &resource)
+			.await
+			.map_err(Into::into)
 	}
 }
 /// Called only after the person's last mapping has been removed.
@@ -324,7 +360,21 @@ pub(crate) async fn retire_subject(f: &Federation, tenant: &str, subject: &str) 
 	if let Some(secrets) = &f.store.tenant_secrets {
 		secrets.retire_subject(tenant, subject).await?;
 	}
-	service(&f.store).retire_subject(tenant, subject).await?;
+	let store = f.store.clone();
+	let tenant_owned = tenant.to_owned();
+	let subject_owned = subject.to_owned();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			service(&store)
+				.retire_subject(outside, &tenant_owned, &subject_owned)
+				.await
+				.map_err(crate::Error::from)
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value?;
 	tx.commit().await?;
 	Ok(())
 }

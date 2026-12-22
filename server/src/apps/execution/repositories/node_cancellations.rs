@@ -394,12 +394,18 @@ async fn process(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 		"run" => stop_run(f, job).await,
 		"generation" => stop_generation(f, job).await,
 		"grant" => {
-			crate::apps::identity::repositories::home_execution::cancel_deleted_node_grant(
-				f,
-				&job.tenant,
-				&job.node,
-				job.work_id,
-			)
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| {
+					crate::apps::identity::repositories::home_execution::cancel_deleted_node_grant(
+						outside,
+						f,
+						&job.tenant,
+						&job.node,
+						job.work_id,
+					)
+					.await
+				},
+			))
 			.await
 		}
 		"intent" => {

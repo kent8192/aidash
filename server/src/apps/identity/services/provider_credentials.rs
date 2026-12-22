@@ -4,7 +4,7 @@ use super::super::serializers::provider_credentials::{
 };
 use crate::{
 	Error, Result,
-	authorization::{access::NativeAccess, identity::Actor},
+	authorization::{access::Access, identity::Actor},
 	federation::Federation,
 };
 use aidash_application::{
@@ -28,60 +28,15 @@ pub struct Management {
 pub async fn provide(#[inject] runtime: Federation) -> Management {
 	Management { runtime }
 }
-struct Authority(Option<NativeAccess>);
-impl Authority {
-	async fn finish<T>(self, value: Result<T>) -> Result<T> {
-		match self.0 {
-			Some(access) => access.finish(value).await,
-			None => value,
-		}
+fn log_audit_failure<T>(audit_error: Option<Error>, value: Result<T>) -> Result<T> {
+	if audit_error.is_some() {
+		tracing::error!(
+			audit_status = "failed",
+			operation_status = if value.is_ok() { "committed" } else { "failed" },
+			"Provider Credential mutation audit could not be finalized"
+		);
 	}
-	/// An authorized mutation attempt may commit preliminary metadata even
-	/// when its final result is an error. Audit the allow decision independently
-	/// and retain the owning repository's original operation result.
-	async fn finish_operation<T>(self, value: Result<T>) -> Result<T> {
-		if let Some(access) = self.0
-			&& access.finish(Ok(())).await.is_err()
-		{
-			tracing::error!(
-				audit_status = "failed",
-				operation_status = if value.is_ok() { "committed" } else { "failed" },
-				"Provider Credential mutation audit could not be finalized"
-			);
-		}
-		value
-	}
-}
-
-struct ListAudit {
-	access: Option<NativeAccess>,
-	finished: bool,
-}
-impl ListAudit {
-	async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
-		if let Some(access) = self.access.take()
-			&& let Err(error) = access.finish(Ok(())).await
-		{
-			self.finished = true;
-			tracing::error!(
-				audit_status = "failed",
-				"Provider Credential list audit could not be finalized"
-			);
-			return Err(error);
-		}
-		self.finished = true;
-		result
-	}
-}
-impl Drop for ListAudit {
-	fn drop(&mut self) {
-		if !self.finished {
-			tracing::error!(
-				audit_status = "failed",
-				"Provider Credential list audit was cancelled before finalization"
-			);
-		}
-	}
+	value
 }
 impl Management {
 	fn service(&self) -> Result<Arc<Service>> {
@@ -102,13 +57,14 @@ impl Management {
 	}
 	async fn authorize(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: &Actor,
 		tenant: &str,
 		id: &str,
 		provider: Provider,
 		kind: &str,
 		verb: &str,
-	) -> Result<Authority> {
+	) -> Result<()> {
 		self.tenant(actor, tenant)?;
 		let resource = Resource {
 			tenant: tenant.into(),
@@ -119,12 +75,54 @@ impl Management {
 		let action = format!("{kind}.{verb}");
 		match actor {
 			Actor::Subject(identity) => {
-				let mut access = NativeAccess::begin(&self.runtime.store, identity).await?;
-				let result = access.require(&resource, &action).await;
-				if let Err(error) = result {
-					return access.finish(Err(error)).await;
+				Access::scoped(outside, &self.runtime.store, identity, async |access| {
+					access.require(&resource, &action).await
+				})
+				.await
+			}
+			// Tenant content: the boundary refuses administrators first (#484).
+			Actor::DeploymentAdministrator => Err(Error::Forbidden),
+		}
+	}
+	/// An authorized mutation attempt may commit preliminary metadata even
+	/// when its final result is an error. Keep the decision-audit failure
+	/// separate once `access.require` has allowed the mutation.
+	async fn authorize_operation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: &Actor,
+		tenant: &str,
+		id: &str,
+		provider: Provider,
+		kind: &str,
+		verb: &str,
+	) -> Result<Option<Error>> {
+		self.tenant(actor, tenant)?;
+		let resource = Resource {
+			tenant: tenant.into(),
+			kind: kind.into(),
+			id: id.into(),
+			attributes: json!({"provider":provider.id()}),
+		};
+		let action = format!("{kind}.{verb}");
+		match actor {
+			Actor::Subject(identity) => {
+				let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+				let allowed_flag = Arc::clone(&allowed);
+				let outcome =
+					Access::scoped(outside, &self.runtime.store, identity, async |access| {
+						access.require(&resource, &action).await?;
+						allowed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+						Ok(())
+					})
+					.await;
+				match outcome {
+					Ok(()) => Ok(None),
+					Err(error) if allowed.load(std::sync::atomic::Ordering::SeqCst) => {
+						Ok(Some(error))
+					}
+					Err(error) => Err(error),
 				}
-				Ok(Authority(Some(access)))
 			}
 			// Tenant content: the boundary refuses administrators first (#484).
 			Actor::DeploymentAdministrator => Err(Error::Forbidden),
@@ -146,6 +144,7 @@ impl Management {
 	/// the target Provider Credential. The callback decides again.
 	pub async fn permit_authorization(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: &Actor,
 		tenant: &str,
 		provider: Provider,
@@ -164,6 +163,7 @@ impl Management {
 			}
 		}
 		self.authorize(
+			outside,
 			actor,
 			tenant,
 			&target.id().to_string(),
@@ -171,8 +171,6 @@ impl Management {
 			"provider_credential",
 			Self::authorization_verb(target),
 		)
-		.await?
-		.finish(Ok(()))
 		.await
 	}
 	/// The Provider Authorization write path: exchanges the code under a live
@@ -180,6 +178,7 @@ impl Management {
 	/// sees Key Material; it flows from the exchange port into the Store.
 	pub async fn complete_authorization(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		provider: Provider,
@@ -188,8 +187,9 @@ impl Management {
 		verifier: &SecretString,
 	) -> std::result::Result<Validated, AuthorizationFailure<Error>> {
 		let service = self.service()?;
-		let authority = self
-			.authorize(
+		let audit_error = self
+			.authorize_operation(
+				outside,
 				&actor,
 				&tenant,
 				&target.id().to_string(),
@@ -212,19 +212,22 @@ impl Management {
 			Ok(validated) => (Ok(validated), None),
 			Err(failure) => (Err(failure.error.into()), failure.key_settings_url),
 		};
-		authority
-			.finish_operation(result)
-			.await
-			.map_err(|error| AuthorizationFailure {
-				error,
-				key_settings_url,
-			})
+		log_audit_failure(audit_error, result).map_err(|error| AuthorizationFailure {
+			error,
+			key_settings_url,
+		})
 	}
 	/// Stores Key Material a person pasted, under the same live
 	/// `provider_credential.create` or `.rotate` decision Provider Authorization
 	/// uses (#892). The Deployment's Offering decides whether pasting is
 	/// accepted at all; a new Provider Credential is bound like a connection.
-	pub async fn supply(&self, actor: Actor, tenant: String, input: Supply) -> Result<Supplied> {
+	pub async fn supply(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		tenant: String,
+		input: Supply,
+	) -> Result<Supplied> {
 		let service = self.service()?;
 		let provider = Provider::credential(&input.provider)?;
 		let target = match (input.provider_credential_id, input.expected_revision) {
@@ -239,8 +242,9 @@ impl Management {
 				));
 			}
 		};
-		let authority = self
-			.authorize(
+		let audit_error = self
+			.authorize_operation(
+				outside,
 				&actor,
 				&tenant,
 				&target.id().to_string(),
@@ -260,9 +264,12 @@ impl Management {
 			)
 			.await
 			.map_err(Error::from);
-		let validated = authority.finish_operation(result).await?;
+		let validated = log_audit_failure(audit_error, result)?;
 		let bound = match target {
-			Target::Connect { id } => self.bind_if_unbound(actor, tenant, provider, id).await,
+			Target::Connect { id } => {
+				self.bind_if_unbound(outside, actor, tenant, provider, id)
+					.await
+			}
 			Target::Reconnect { id, .. } => {
 				let mut scope = service
 					.repository
@@ -287,6 +294,7 @@ impl Management {
 	/// the binding could not be updated.
 	pub(crate) async fn bind_if_unbound(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		provider: Provider,
@@ -317,6 +325,7 @@ impl Management {
 		};
 		let result = self
 			.bind(
+				outside,
 				actor,
 				tenant,
 				provider.id().into(),
@@ -334,34 +343,29 @@ impl Management {
 		}
 		result.is_ok()
 	}
-	pub async fn list(&self, actor: Actor, tenant: String, page: Page) -> Result<Vec<Metadata>> {
+	pub async fn list(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		tenant: String,
+		page: Page,
+	) -> Result<Vec<Metadata>> {
 		self.service()?;
 		self.tenant(&actor, &tenant)?;
-		let access = match &actor {
-			Actor::Subject(identity) => {
-				Some(NativeAccess::begin(&self.runtime.store, identity).await?)
-			}
+		let identity = match &actor {
+			Actor::Subject(identity) => identity,
 			Actor::DeploymentAdministrator => return Err(Error::Forbidden),
 		};
-		let mut audit = ListAudit {
-			access,
-			finished: false,
-		};
-		let result = async {
+		Access::scoped(outside, &self.runtime.store, identity, async |access| {
 			let limit = page.limit.clamp(1, 200);
 			let mut source_offset = 0;
 			let mut visible_offset = page.offset;
 			let batch_size = 200;
 			let mut result = Vec::new();
 			loop {
-				let (tx, tenant) = audit
-					.access
-					.as_mut()
-					.ok_or(Error::Forbidden)?
-					.tenant_transaction();
 				let rows = crate::apps::identity::repositories::provider_credentials::list_in(
-					tx,
-					tenant,
+					access.tx.as_mut(),
+					&access.identity.tenant,
 					source_offset,
 					batch_size,
 				)
@@ -369,15 +373,13 @@ impl Management {
 				let exhausted = rows.len() < batch_size;
 				source_offset += rows.len();
 				for row in rows {
-					if let Some(access) = &mut audit.access {
-						let resource = access.resource(
-							"provider_credential",
-							row.id,
-							json!({"provider":row.provider.id()}),
-						);
-						if !access.decide(&resource, "provider_credential.read").await? {
-							continue;
-						}
+					let resource = access.resource(
+						"provider_credential",
+						row.id,
+						json!({"provider":row.provider.id()}),
+					);
+					if !access.decide(&resource, "provider_credential.read").await? {
+						continue;
 					}
 					// Pagination counts only records visible to this actor.
 					if visible_offset > 0 {
@@ -393,18 +395,29 @@ impl Management {
 					return Ok(result);
 				}
 			}
-		}
-		.await;
-		// Finish every evaluated decision even if reading a later batch fails.
-		audit.finish(result).await
+		})
+		.await
+		.inspect_err(|_| {
+			tracing::error!(
+				audit_status = "failed",
+				"Provider Credential list audit could not be finalized"
+			);
+		})
 	}
-	pub async fn get(&self, actor: Actor, tenant: String, id: Uuid) -> Result<Metadata> {
+	pub async fn get(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		tenant: String,
+		id: Uuid,
+	) -> Result<Metadata> {
 		let service = self.service()?;
 		self.tenant(&actor, &tenant)?;
 		let mut scope = service.repository.begin(&tenant).await?;
 		let row = scope.get(id).await?;
 		scope.commit().await?;
 		self.authorize(
+			outside,
 			&actor,
 			&tenant,
 			&id.to_string(),
@@ -412,12 +425,12 @@ impl Management {
 			"provider_credential",
 			"read",
 		)
-		.await?
-		.finish(Ok(row.into()))
-		.await
+		.await?;
+		Ok(row.into())
 	}
 	pub async fn control(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		id: Uuid,
@@ -429,8 +442,9 @@ impl Management {
 		let mut scope = service.repository.begin(&tenant).await?;
 		let row = scope.get(id).await?;
 		scope.commit().await?;
-		let authority = self
-			.authorize(
+		let audit_error = self
+			.authorize_operation(
+				outside,
 				&actor,
 				&tenant,
 				&id.to_string(),
@@ -448,10 +462,11 @@ impl Management {
 				.revoke(&tenant, id, input.expected_revision, Self::actor(&actor))
 				.await
 		};
-		authority.finish_operation(result.map_err(Into::into)).await
+		log_audit_failure(audit_error, result.map_err(Into::into))
 	}
 	pub async fn bindings(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		provider: Option<String>,
@@ -467,27 +482,28 @@ impl Management {
 			.into_iter()
 			.filter(|r| provider.is_none_or(|p| p == r.provider))
 		{
-			let authority = self
-				.authorize(
-					&actor,
-					&tenant,
-					row.provider.id(),
-					row.provider,
-					"provider_credential_binding",
-					"read",
-				)
-				.await?;
-			result.push(authority.finish(Ok(row)).await?);
+			self.authorize(
+				outside,
+				&actor,
+				&tenant,
+				row.provider.id(),
+				row.provider,
+				"provider_credential_binding",
+				"read",
+			)
+			.await?;
+			result.push(row);
 		}
 		Ok(result)
 	}
 	pub async fn get_binding(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		provider: String,
 	) -> Result<Binding> {
-		self.bindings(actor, tenant, Some(provider))
+		self.bindings(outside, actor, tenant, Some(provider))
 			.await?
 			.into_iter()
 			.next()
@@ -495,6 +511,7 @@ impl Management {
 	}
 	pub async fn bind(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		provider: String,
@@ -502,8 +519,9 @@ impl Management {
 	) -> Result<Binding> {
 		let service = self.service()?;
 		let provider = Provider::credential(&provider)?;
-		let authority = self
-			.authorize(
+		let audit_error = self
+			.authorize_operation(
+				outside,
 				&actor,
 				&tenant,
 				provider.id(),
@@ -512,19 +530,16 @@ impl Management {
 				"update",
 			)
 			.await?;
-		authority
-			.finish_operation(
-				service
-					.bind(
-						&tenant,
-						provider,
-						input.provider_credential_id,
-						input.expected_revision,
-						Self::actor(&actor),
-					)
-					.await
-					.map_err(Into::into),
+		let result = service
+			.bind(
+				&tenant,
+				provider,
+				input.provider_credential_id,
+				input.expected_revision,
+				Self::actor(&actor),
 			)
 			.await
+			.map_err(Into::into);
+		log_audit_failure(audit_error, result)
 	}
 }

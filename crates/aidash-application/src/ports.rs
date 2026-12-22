@@ -1,9 +1,10 @@
 //! Ports describe atomic business operations, not database query syntax.
 pub mod cache;
 use crate::tenancy::TenancyScope;
-use crate::{Result, authorization::Snapshot};
+use crate::{OutsideTx, Result, authorization::Snapshot, outside_tx::Within};
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 
 /// A transaction keeps policy locks until commit or rollback on drop.
 /// Implementations must use the same transaction for the policy, its history,
@@ -19,7 +20,7 @@ pub trait AuthorizationScope: Send {
 	) -> Result<()>;
 }
 
-/// An owned transaction can replace policy and commit; borrowed scopes cannot.
+/// A scoped transaction can replace policy; closure return commits or rolls back.
 #[async_trait]
 pub trait AuthorizationTransaction: AuthorizationScope {
 	async fn replace(
@@ -29,12 +30,22 @@ pub trait AuthorizationTransaction: AuthorizationScope {
 		bundle: &PolicyBundle,
 		actor: &str,
 	) -> Result<i64>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
 
-#[async_trait]
 pub trait AuthorizationStore: Send + Sync {
-	async fn begin(&self, scope: &TenancyScope) -> Result<Box<dyn AuthorizationTransaction>>;
+	fn with_transaction<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		scope: &'o TenancyScope,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn AuthorizationTransaction,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 }
 
 #[async_trait]

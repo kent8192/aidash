@@ -106,60 +106,79 @@ impl Repository for NativeRepository {
 		after: Option<Uuid>,
 		limit: usize,
 	) -> Result<Vec<OAuthConnection>> {
+		let pool = self.pool.clone();
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::CredentialReconcile);
-		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
-		let mut query = Record::objects()
-			.filter(Record::field_state().eq("active"))
-			.order_by(&["id"])
-			.limit(limit.clamp(
-				1,
-				aidash_application::provider_credentials::RECONCILIATION_BATCH_SIZE,
-			));
-		if let Some(id) = after {
-			query = query.filter(Record::field_id().gt(id));
-		}
-		let rows = query
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(framework)?;
-		tx.commit().await.map_err(crate::Error::from)?;
-		rows.into_iter().map(contract).collect()
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					let mut query = Record::objects()
+						.filter(Record::field_state().eq("active"))
+						.order_by(&["id"])
+						.limit(limit.clamp(
+							1,
+							aidash_application::provider_credentials::RECONCILIATION_BATCH_SIZE,
+						));
+					if let Some(id) = after {
+						query = query.filter(Record::field_id().gt(id));
+					}
+					query
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)
+						.map_err(crate::Error::from)
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value?.into_iter().map(contract).collect()
 	}
 	async fn owners(&self, tenant: &str) -> Result<Vec<Owner>> {
-		let mut tx = self
-			.pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?
-			.into_executor()
-			.await?;
-		let mut owners: Vec<_> = Record::objects()
-			.filter(Record::field_tenant().eq(tenant))
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(framework)?
-			.into_iter()
-			.map(|r| r.subject)
-			.collect();
-		// Include pending-only owners so retirement cancels every callback.
-		owners.extend(
-			OAuthAuthorization::objects()
-				.filter(OAuthAuthorization::field_tenant().eq(tenant))
-				.all_with_executor(tx.as_mut())
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let scope = TenancyScope::tenant(&tenant)?;
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					let mut owners: Vec<_> = Record::objects()
+						.filter(Record::field_tenant().eq(tenant.as_str()))
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)
+						.map_err(crate::Error::from)?
+						.into_iter()
+						.map(|r| r.subject)
+						.collect();
+					// Include pending-only owners so retirement cancels every callback.
+					owners.extend(
+						OAuthAuthorization::objects()
+							.filter(OAuthAuthorization::field_tenant().eq(tenant.as_str()))
+							.all_with_executor(&mut **tx)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)
+							.map_err(crate::Error::from)?
+							.into_iter()
+							.map(|r| r.subject),
+					);
+					owners.sort();
+					owners.dedup();
+					Ok(owners
+						.into_iter()
+						.map(|subject| Owner {
+							tenant: tenant.clone(),
+							subject,
+						})
+						.collect())
+				})
 				.await
-				.map_err(framework)?
-				.into_iter()
-				.map(|r| r.subject),
-		);
-		tx.commit().await.map_err(crate::Error::from)?;
-		owners.sort();
-		owners.dedup();
-		Ok(owners
-			.into_iter()
-			.map(|subject| Owner {
-				tenant: tenant.into(),
-				subject,
 			})
-			.collect())
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value.map_err(Into::into)
 	}
 	async fn dynamic_client(
 		&self,
@@ -167,103 +186,144 @@ impl Repository for NativeRepository {
 		issuer: &str,
 		redirect_uri: &str,
 	) -> Result<Option<DynamicClient>> {
-		let mut tx = self
-			.pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?
-			.into_executor()
-			.await?;
-		let row = cached(tx.as_mut(), tenant, issuer, redirect_uri).await?;
-		tx.commit().await.map_err(crate::Error::from)?;
-		Ok(row.map(dynamic))
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let issuer = issuer.to_owned();
+		let redirect_uri = redirect_uri.to_owned();
+		let scope = TenancyScope::tenant(&tenant)?;
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					OAuthDynamicClient::objects()
+						.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
+						.filter(OAuthDynamicClient::field_issuer().eq(issuer.as_str()))
+						.filter(OAuthDynamicClient::field_redirect_uri().eq(redirect_uri.as_str()))
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)
+						.map_err(crate::Error::from)
+						.map(|mut rows| rows.pop().map(dynamic))
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value.map_err(Into::into)
 	}
 	async fn cache_client(&self, c: &DynamicClient) -> Result<DynamicClient> {
-		let mut tx = self
-			.pool
-			.begin(&TenancyScope::tenant(&c.tenant)?)
-			.await?
-			.into_executor()
-			.await?;
-		lock(
-			tx.as_mut(),
-			serde_json::json!([c.tenant, c.issuer, c.redirect_uri]).to_string(),
-			554_003,
-		)
-		.await?;
-		let winner =
-			if let Some(r) = cached(tx.as_mut(), &c.tenant, &c.issuer, &c.redirect_uri).await? {
-				dynamic(r)
-			} else {
-				let record = OAuthDynamicClient::build()
-					.id(c.id)
-					.tenant(c.tenant.clone())
-					.issuer(c.issuer.clone())
-					.redirect_uri(c.redirect_uri.clone())
-					.client_id(c.client_id.clone())
-					.secret_resource(c.secret_resource.clone())
-					.pinned_version(c.pinned_version.clone())
-					.finish();
-				OAuthDynamicClient::objects()
-					.insert_with_executor(tx.as_mut(), &record)
-					.await
-					.map_err(framework)?;
-				c.clone()
-			};
-		tx.commit().await.map_err(crate::Error::from)?;
-		Ok(winner)
+		let pool = self.pool.clone();
+		let c = c.clone();
+		let scope = TenancyScope::tenant(&c.tenant)?;
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					let key = serde_json::json!([c.tenant, c.issuer, c.redirect_uri]).to_string();
+					let (sql, values) = Query::select()
+						.expr(SimpleExpr::FunctionCall(
+							"pg_advisory_xact_lock".into_iden(),
+							vec![SimpleExpr::FunctionCall(
+								"hashtextextended".into_iden(),
+								vec![Expr::value(key).into(), Expr::value(554_003_i64).into()],
+							)],
+						))
+						.build(PostgresQueryBuilder);
+					tx.execute(&sql, convert_values(values))
+						.await
+						.map_err(crate::Error::from)?;
+					let existing = OAuthDynamicClient::objects()
+						.filter(OAuthDynamicClient::field_tenant().eq(c.tenant.as_str()))
+						.filter(OAuthDynamicClient::field_issuer().eq(c.issuer.as_str()))
+						.filter(
+							OAuthDynamicClient::field_redirect_uri().eq(c.redirect_uri.as_str()),
+						)
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)
+						.map_err(crate::Error::from)?
+						.pop();
+					if let Some(r) = existing {
+						Ok(dynamic(r))
+					} else {
+						let record = OAuthDynamicClient::build()
+							.id(c.id)
+							.tenant(c.tenant.clone())
+							.issuer(c.issuer.clone())
+							.redirect_uri(c.redirect_uri.clone())
+							.client_id(c.client_id.clone())
+							.secret_resource(c.secret_resource.clone())
+							.pinned_version(c.pinned_version.clone())
+							.finish();
+						OAuthDynamicClient::objects()
+							.insert_with_executor(&mut **tx, &record)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)
+							.map_err(crate::Error::from)?;
+						Ok(c)
+					}
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value.map_err(Into::into)
 	}
 	async fn dynamic_clients(&self, tenant: &str) -> Result<Vec<DynamicClient>> {
-		let mut tx = self
-			.pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?
-			.into_executor()
-			.await?;
-		let rows = OAuthDynamicClient::objects()
-			.filter(OAuthDynamicClient::field_tenant().eq(tenant))
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(framework)?;
-		tx.commit().await.map_err(crate::Error::from)?;
-		Ok(rows.into_iter().map(dynamic).collect())
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let scope = TenancyScope::tenant(&tenant)?;
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					OAuthDynamicClient::objects()
+						.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)
+						.map_err(crate::Error::from)
+						.map(|rows| rows.into_iter().map(dynamic).collect())
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value.map_err(Into::into)
 	}
 	async fn delete_dynamic_client(&self, tenant: &str, id: Uuid) -> Result<()> {
-		let mut tx = self
-			.pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?
-			.into_executor()
-			.await?;
-		let query = OAuthDynamicClient::objects()
-			.filter(OAuthDynamicClient::field_tenant().eq(tenant))
-			.filter(OAuthDynamicClient::field_id().eq(id))
-			.delete_query()
-			.map_err(framework)?;
-		let (sql, values) = query.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?;
-		tx.commit().await.map_err(crate::Error::from)?;
-		Ok(())
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let scope = TenancyScope::tenant(&tenant)?;
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					let query = OAuthDynamicClient::objects()
+						.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
+						.filter(OAuthDynamicClient::field_id().eq(id))
+						.delete_query()
+						.map_err(reinhardt::core::exception::Error::from)
+						.map_err(crate::Error::from)?;
+					let (sql, values) = query.build(PostgresQueryBuilder);
+					tx.execute(&sql, convert_values(values))
+						.await
+						.map_err(crate::Error::from)?;
+					Ok(())
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value.map_err(Into::into)
 	}
 	async fn answer_requests(&self, owner: &Owner, resource: &str) -> Result<()> {
 		Ok(answer_pending(&self.pool, &self.execution, owner, resource).await?)
 	}
-}
-async fn cached(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	issuer: &str,
-	redirect: &str,
-) -> Result<Option<OAuthDynamicClient>> {
-	Ok(OAuthDynamicClient::objects()
-		.filter(OAuthDynamicClient::field_tenant().eq(tenant))
-		.filter(OAuthDynamicClient::field_issuer().eq(issuer))
-		.filter(OAuthDynamicClient::field_redirect_uri().eq(redirect))
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?
-		.pop())
 }
 fn dynamic(r: OAuthDynamicClient) -> DynamicClient {
 	DynamicClient {
@@ -533,19 +593,28 @@ impl aidash_application::ports::registry::DefinitionLookup for ToolLookup {
 		id: &str,
 		version: &str,
 	) -> Result<aidash_domain::registry::Entry> {
-		let mut tx = self
-			.pool
-			.begin(&TenancyScope::tenant(&self.tenant)?)
-			.await?
-			.into_executor()
-			.await?;
-		let value = aidash_application::ports::registry::DefinitionLookup::definition(
-			&mut crate::apps::registry::repositories::NativeScope(tx.as_mut()),
-			id,
-			version,
-		)
-		.await?;
-		tx.commit().await.map_err(crate::Error::from)?;
-		Ok(value)
+		let pool = self.pool.clone();
+		let id = id.to_owned();
+		let version = version.to_owned();
+		let scope = TenancyScope::tenant(&self.tenant)?;
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					Ok(
+						aidash_application::ports::registry::DefinitionLookup::definition(
+							&mut crate::apps::registry::repositories::NativeScope(&mut **tx),
+							&id,
+							&version,
+						)
+						.await,
+					)
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value?
 	}
 }

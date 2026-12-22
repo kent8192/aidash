@@ -3,11 +3,13 @@ use super::super::models::oauth_clients::{
 	OAuthClient as ClientRecord, ScopeCeiling as CeilingRecord,
 };
 use aidash_application::{
-	Error, Result,
+	Error, OutsideTx, Result,
 	oauth_clients::{Repository, Scope, ScopeCeiling},
+	outside_tx::Within,
 };
 use aidash_domain::oauth_connections::OAuthClient;
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use reinhardt::{
 	db::{
 		backends::TransactionExecutor,
@@ -15,48 +17,73 @@ use reinhardt::{
 	},
 	query::{Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr},
 };
+use std::marker::PhantomData;
 
 #[derive(Clone)]
 pub struct NativeRepository {
 	pub pool: crate::database::native::Pool,
 }
-struct NativeScope {
-	tx: Box<dyn TransactionExecutor>,
+struct NativeScope<'a> {
+	tx: &'a mut dyn TransactionExecutor,
 	tenant: String,
 }
 fn failed(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	crate::Error::from(error.into()).into()
 }
-#[async_trait]
 impl Repository for NativeRepository {
-	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
-		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
-		let (sql, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(tenant).into(), Expr::value(554_002_i64).into()],
-				)],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		tenant: &'o str,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn Scope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.pool;
+		Box::pin(async move {
+			let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+			let tenant_owned = tenant.to_owned();
+			pool.scoped_boxed(outside, &scope, move |tx, _within| {
+				Box::pin(async move {
+					let (sql, values) = Query::select()
+						.expr(SimpleExpr::FunctionCall(
+							"pg_advisory_xact_lock".into_iden(),
+							vec![SimpleExpr::FunctionCall(
+								"hashtextextended".into_iden(),
+								vec![
+									Expr::value(tenant_owned.as_str()).into(),
+									Expr::value(554_002_i64).into(),
+								],
+							)],
+						))
+						.build(PostgresQueryBuilder);
+					tx.as_mut()
+						.execute(&sql, convert_values(values))
+						.await
+						.map_err(crate::Error::from)?;
+					let mut scope = NativeScope {
+						tx: tx.as_mut(),
+						tenant: tenant_owned,
+					};
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			})
 			.await
-			.map_err(crate::Error::from)?;
-		Ok(Box::new(NativeScope {
-			tx,
-			tenant: tenant.into(),
-		}))
+			.map_err(Into::into)
+		})
 	}
 }
 #[async_trait]
-impl Scope for NativeScope {
+impl Scope for NativeScope<'_> {
 	async fn clients(&mut self) -> Result<Vec<OAuthClient>> {
 		let rows = ClientRecord::objects()
 			.filter(ClientRecord::field_tenant().eq(&self.tenant))
 			.order_by(&["issuer", "id"])
-			.all_with_executor(self.tx.as_mut())
+			.all_with_executor(&mut *self.tx)
 			.await
 			.map_err(failed)?;
 		rows.into_iter()
@@ -70,12 +97,12 @@ impl Scope for NativeScope {
 		let record: ClientRecord = serde_json::from_value(serde_json::to_value(row)?)?;
 		if new {
 			ClientRecord::objects()
-				.insert_with_executor(self.tx.as_mut(), &record)
+				.insert_with_executor(&mut *self.tx, &record)
 				.await
 				.map_err(failed)?;
 		} else {
 			ClientRecord::objects()
-				.save_with_executor(self.tx.as_mut(), &record)
+				.save_with_executor(&mut *self.tx, &record)
 				.await
 				.map_err(failed)?;
 		}
@@ -83,7 +110,7 @@ impl Scope for NativeScope {
 	}
 	async fn remove_client(&mut self, id: uuid::Uuid) -> Result<()> {
 		ClientRecord::objects()
-			.delete_with_executor(self.tx.as_mut(), id)
+			.delete_with_executor(&mut *self.tx, id)
 			.await
 			.map_err(failed)?;
 		Ok(())
@@ -92,7 +119,7 @@ impl Scope for NativeScope {
 		let row = CeilingRecord::objects()
 			.filter(CeilingRecord::field_tenant().eq(&self.tenant))
 			.filter(CeilingRecord::field_resource().eq(resource))
-			.all_with_executor(self.tx.as_mut())
+			.all_with_executor(&mut *self.tx)
 			.await
 			.map_err(failed)?
 			.into_iter()
@@ -107,12 +134,12 @@ impl Scope for NativeScope {
 		let record: CeilingRecord = serde_json::from_value(serde_json::to_value(row)?)?;
 		if new {
 			CeilingRecord::objects()
-				.insert_with_executor(self.tx.as_mut(), &record)
+				.insert_with_executor(&mut *self.tx, &record)
 				.await
 				.map_err(failed)?;
 		} else {
 			CeilingRecord::objects()
-				.save_with_executor(self.tx.as_mut(), &record)
+				.save_with_executor(&mut *self.tx, &record)
 				.await
 				.map_err(failed)?;
 		}
@@ -140,7 +167,7 @@ impl Scope for NativeScope {
 		subject: &str,
 	) -> Result<()> {
 		use crate::apps::execution::models::HumanRequest;
-		let tx = self.tx.as_mut();
+		let tx = &mut *self.tx;
 		let row = HumanRequest::read_in(tx, request, false)
 			.await?
 			.ok_or(Error::Forbidden)?;
@@ -158,10 +185,6 @@ impl Scope for NativeScope {
 			Some(row.thread_id),
 		)
 		.await?;
-		Ok(())
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.tx.commit().await.map_err(crate::Error::from)?;
 		Ok(())
 	}
 }

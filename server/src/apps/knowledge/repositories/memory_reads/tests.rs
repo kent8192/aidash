@@ -62,16 +62,15 @@ async fn subject(store: &Store) -> Actor {
 		.await
 		.unwrap();
 	for id in ["m", "e", "a"] {
-		authorization
-			.set_catalog(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(async |outside| { authorization
+			.set_catalog(outside,
 				"acme",
 				&aidash_domain::nodes::NodeName::derived("acme"),
 				&reference(id),
 				0,
 				true,
 				"deployment_administrator",
-			)
-			.await
+			).await })).await
 			// The fixture Subject may have approved it already.
 			.ok();
 	}

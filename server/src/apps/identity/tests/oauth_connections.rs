@@ -489,10 +489,19 @@ async fn oauth_connections_subject_credentials_manage_only_their_persons_connect
 		),
 		store: None,
 	};
-	ceilings
-		.put_ceiling("acme", "https://mcp.example/mcp", vec!["read".into()], 0)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		ceilings
+			.put_ceiling(
+				outside,
+				"acme",
+				"https://mcp.example/mcp",
+				vec!["read".into()],
+				0,
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let app = common::application(f.clone()).await;
 	let base = "/api/tenants/acme/connections";
 	let (status, _) = common::get(

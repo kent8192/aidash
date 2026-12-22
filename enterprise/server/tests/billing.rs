@@ -2201,9 +2201,13 @@ async fn coverage_moves_share_one_half_open_boundary(
 		(claimed.id, claimed.tenant.as_str(), claimed.node.as_str()),
 		(deletion, tenant.as_str(), target.node.as_str())
 	);
-	node_purge::purge_node(&d.federation.store, claimed)
-		.await
-		.unwrap();
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed).await
+		}),
+	)
+	.await
+	.unwrap();
 	assert!(!target.path.exists());
 	assert_eq!(tokio::fs::read(&sibling.path).await.unwrap(), b"keep-data");
 	let remaining: (i64, i64, i64, i64) = sqlx::query_as(

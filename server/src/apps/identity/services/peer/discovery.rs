@@ -16,14 +16,16 @@ use serde_json::json;
 use std::collections::BTreeSet;
 
 pub(crate) async fn discover(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	node: Option<NodeName>,
 	search: &Search,
 ) -> Result<Discovery> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let result = discover_in(f, &mut access, node, search).await;
-	access.finish(result).await
+	Access::scoped(outside, &f.store, identity, async |access| {
+		discover_in(f, access, node, search).await
+	})
+	.await
 }
 
 /// Discovery from `node` of the caller's Tenant, its default Node when none is

@@ -288,6 +288,56 @@ async fn worker_lease_in(
 
 /// Keep cleanup outside the borrowed future. Even a rejected resume must
 /// release the worker locks before erasing quotations or retiring an Identity.
+pub(crate) struct RecheckFailure {
+	pub(crate) error: Error,
+	pub(crate) erase_run: Option<crate::domain::RunMetadata>,
+	pub(crate) retire_binding: Option<Uuid>,
+}
+
+/// Borrowed counterpart of [`require`] for `Access::scoped` callers.
+pub(crate) async fn check_in(
+	f: &Federation,
+	owner: &mut Access,
+	id: Uuid,
+	prepared: Option<Box<Prepared>>,
+) -> std::result::Result<(), RecheckFailure> {
+	let parent = RunInput::read_run(&mut **owner.tx, id)
+		.await
+		.map_err(|error| RecheckFailure {
+			error,
+			erase_run: None,
+			retire_binding: None,
+		})?;
+	let run = parent.metadata();
+	let mut retire = None;
+	let result = native::borrowed(Box::pin(worker_lease_in(
+		f,
+		owner,
+		&run,
+		prepared,
+		&mut retire,
+	)))
+	.await;
+	match result {
+		Ok(()) => Ok(()),
+		Err(error) => {
+			let erase = matches!(
+				error,
+				Error::RemoteSemantic(
+					aidash_domain::semantic::Failure::Invalidated
+						| aidash_domain::semantic::Failure::Authority
+						| aidash_domain::semantic::Failure::Configuration
+				)
+			);
+			Err(RecheckFailure {
+				error,
+				erase_run: erase.then_some(run),
+				retire_binding: retire,
+			})
+		}
+	}
+}
+
 pub(crate) async fn require(
 	f: &Federation,
 	mut owner: Access,

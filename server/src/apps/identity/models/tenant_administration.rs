@@ -537,8 +537,8 @@ impl TenantAdministrator {
 		let Some((evaluation, decision)) = self.denial.lock().expect("denial lock").take() else {
 			return Ok(());
 		};
-		let mut tx = pool.begin(&self.scope()?).await?.into_executor().await?;
-		AuthorizationDecision::append(tx.as_mut(), self.tenant(), &evaluation, &decision).await?;
+		let mut tx = pool.begin_audit(&self.scope()?).await?;
+		AuthorizationDecision::append(&mut **tx, self.tenant(), &evaluation, &decision).await?;
 		tx.commit().await?;
 		Ok(())
 	}

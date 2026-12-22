@@ -97,17 +97,21 @@ async fn approve(f: &Federation, tenant: &str, entry: &EntityRef) {
 			}
 		}
 	}
-	Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		tenant,
-		&aidash_domain::nodes::NodeName::derived(tenant),
-		entry,
-		0,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			tenant,
+			&aidash_domain::nodes::NodeName::derived(tenant),
+			entry,
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 }
@@ -282,20 +286,24 @@ async fn tenant_publication_pending_installation_and_revisions(
 		403
 	);
 	assert!(
-		Authorization {
-			pool: f.store.pool.clone()
-		}
-		.set_catalog(
-			"b",
-			&aidash_domain::nodes::NodeName::derived("b"),
-			&EntityRef {
-				id: entry.id.clone(),
-				version: entry.version.clone()
-			},
-			0,
-			true,
-			"deployment_administrator"
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			Authorization {
+				pool: f.store.pool.clone(),
+			}
+			.set_catalog(
+				outside,
+				"b",
+				&aidash_domain::nodes::NodeName::derived("b"),
+				&EntityRef {
+					id: entry.id.clone(),
+					version: entry.version.clone(),
+				},
+				0,
+				true,
+				"deployment_administrator",
+			)
+			.await
+		}))
 		.await
 		.is_err()
 	);
@@ -320,20 +328,26 @@ async fn tenant_publication_pending_installation_and_revisions(
 	assert_eq!(approver, "viewer");
 	for enabled in [false, true] {
 		assert!(
-			Authorization {
-				pool: f.store.pool.clone()
-			}
-			.set_catalog(
-				"a",
-				&aidash_domain::nodes::NodeName::derived("a"),
-				&EntityRef {
-					id: entry.id.clone(),
-					version: entry.version.clone()
-				},
-				1,
-				enabled,
-				"deployment_administrator"
-			)
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					Authorization {
+						pool: f.store.pool.clone(),
+					}
+					.set_catalog(
+						outside,
+						"a",
+						&aidash_domain::nodes::NodeName::derived("a"),
+						&EntityRef {
+							id: entry.id.clone(),
+							version: entry.version.clone(),
+						},
+						1,
+						enabled,
+						"deployment_administrator",
+					)
+					.await
+				}
+			))
 			.await
 			.is_err(),
 			"projection catalog writes must use activation"
@@ -1513,17 +1527,21 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		available.0, 200,
 		"default file Tools require an admitted working area: {available:?}"
 	);
-	authorization
-		.set_catalog(
-			"a",
-			&aidash_domain::nodes::NodeName::derived("a"),
-			&reference("model"),
-			1,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"a",
+				&aidash_domain::nodes::NodeName::derived("a"),
+				&reference("model"),
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let denied = request(&app, &a, "GET", &area_path, Value::Null).await;
 	assert_eq!(
 		denied.0, 403,
@@ -1541,17 +1559,21 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		.0,
 		403
 	);
-	authorization
-		.set_catalog(
-			"a",
-			&aidash_domain::nodes::NodeName::derived("a"),
-			&reference("model"),
-			2,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"a",
+				&aidash_domain::nodes::NodeName::derived("a"),
+				&reference("model"),
+				2,
+				true,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(
 		request(
 			&app,
@@ -2470,17 +2492,23 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 		let dependency = boundary == "dependency";
 		let task = tokio::spawn(async move {
 			if dependency {
-				Authorization {
-					pool: f2.store.pool.clone(),
-				}
-				.set_catalog(
-					"c",
-					&aidash_domain::nodes::NodeName::derived("c"),
-					&reference("race-dependency"),
-					1,
-					false,
-					"deployment_administrator",
-				)
+				aidash_server::database::run_owner(aidash_server::database::run_root(
+					async |outside| {
+						Authorization {
+							pool: f2.store.pool.clone(),
+						}
+						.set_catalog(
+							outside,
+							"c",
+							&aidash_domain::nodes::NodeName::derived("c"),
+							&reference("race-dependency"),
+							1,
+							false,
+							"deployment_administrator",
+						)
+						.await
+					},
+				))
 				.await
 				.unwrap();
 			} else {
@@ -2954,7 +2982,12 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 	assert_eq!(page.1["cursor"], visible.sequence);
 	assert_eq!(page.1["partial"], false);
 	assert_eq!(page.1["events"][0]["sequence"], visible.sequence);
-	let (events, cursor) = reader.poll_events(after, None, 1000).await.unwrap();
+	let (events, cursor) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			reader.poll_events(outside, after, None, 1000).await
+		}))
+		.await
+		.unwrap();
 	assert!(
 		events.is_empty(),
 		"one poll must stop before the distant visible event"
@@ -2963,7 +2996,12 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 		cursor, denied_cursor,
 		"audits and foreign tenants must not consume the candidate budget"
 	);
-	let (events, cursor) = reader.poll_events(cursor, None, 1000).await.unwrap();
+	let (events, cursor) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			reader.poll_events(outside, cursor, None, 1000).await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(
 		events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
 		vec![visible.sequence]

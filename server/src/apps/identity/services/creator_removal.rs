@@ -40,8 +40,12 @@ const RETIREMENT_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// Ends what a committed change made unusable. It holds none of the change's
 /// locks. A failure is logged, not returned: the change itself stands, and the
 /// next withdrawal, policy save or retirement in the Tenant sweeps again.
-pub(crate) async fn sweep(store: &Store, tenant: &str) {
-	match end_removed_creators(store, tenant, None).await {
+pub(crate) async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+) {
+	match end_removed_creators(outside, store, tenant, None).await {
 		Ok(ended) if !ended.is_empty() => {
 			tracing::info!(
 				tenant,
@@ -63,16 +67,18 @@ pub(crate) async fn sweep(store: &Store, tenant: &str) {
 /// Clean up one retired version. The worker retains its pending marker if
 /// any creator could not be checked or ended in this pass.
 pub(crate) async fn end_retired_creators(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	node: &NodeAddress,
 	agent: &EntityRef,
 ) -> Result<()> {
-	end_removed_creators(store, tenant, Some((node, agent))).await?;
+	end_removed_creators(outside, store, tenant, Some((node, agent))).await?;
 	Ok(())
 }
 
 async fn end_removed_creators(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	retired: Option<(&NodeAddress, &EntityRef)>,
@@ -80,7 +86,7 @@ async fn end_removed_creators(
 	let scope = TenancyScope::tenant(tenant)?;
 	let candidates = store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			if retired.is_some() {
 				crate::database::authority_change::limit_locks(tx, RETIREMENT_LOCK_WAIT).await?;
 			}
@@ -90,7 +96,7 @@ async fn end_removed_creators(
 	let mut ended = vec![];
 	let mut failure = None;
 	for creator in candidates {
-		match end_one(store, &scope, tenant, creator, retired.is_some()).await {
+		match end_one(outside, store, &scope, tenant, creator, retired.is_some()).await {
 			Ok(true) => ended.push(creator),
 			Ok(false) => {}
 			Err(error) => {
@@ -111,45 +117,36 @@ async fn end_removed_creators(
 }
 
 async fn end_one(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	tenant: &str,
 	creator: Uuid,
 	retryable: bool,
 ) -> Result<bool> {
-	let mut tx = store.pool.begin(scope).await?.into_executor().await?;
-	if retryable {
-		// Bound time spent waiting for locks without limiting the cascade itself.
-		crate::database::authority_change::limit_locks(tx.as_mut(), RETIREMENT_LOCK_WAIT).await?;
-	}
-	let ended = aidash_application::subnodes::end_if_creator_removed(
-		&mut Removal {
-			cascade: Cascade {
-				store,
-				tx: tx.as_mut(),
-			},
-			tenant,
-			policy: None,
-		},
-		creator,
-	)
-	.await;
-	match ended {
-		Ok(true) => {
-			tx.commit().await?;
-			Ok(true)
-		}
-		Ok(false) => {
-			tx.rollback().await?;
-			Ok(false)
-		}
-		Err(error) => {
-			if let Err(rollback) = tx.rollback().await {
-				tracing::debug!(%rollback, "creator removal rollback failed");
+	store
+		.pool
+		.scoped_with(outside, scope, async |tx| {
+			if retryable {
+				// Bound time spent waiting for locks without limiting the cascade itself.
+				crate::database::authority_change::limit_locks(&mut **tx, RETIREMENT_LOCK_WAIT)
+					.await?;
 			}
-			Err(error.into())
-		}
-	}
+			aidash_application::subnodes::end_if_creator_removed(
+				&mut Removal {
+					cascade: Cascade {
+						store,
+						tx: &mut **tx,
+					},
+					tenant,
+					policy: None,
+				},
+				creator,
+			)
+			.await
+			.map_err(Into::into)
+		})
+		.await
 }
 
 /// One active Subnode's creator, as the candidate read sees it.
