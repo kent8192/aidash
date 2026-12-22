@@ -30,6 +30,7 @@ fn bind(runtime: &mut teams::Runtime, who: &str, only: Option<&[u64]>, destinati
 				if ids.remove(id)
 					&& delivery.recipient == who
 					&& delivery.destination == Destination::Waiting
+					&& delivery.lost_message.is_none()
 				{
 					delivery.destination = destination.clone();
 				}

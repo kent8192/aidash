@@ -2022,16 +2022,34 @@ async fn deliver_queue_part(
 	};
 	let task = member.task;
 	// A seat without a Run gets the message when it starts. No later message carries
-	// the work that this notice names, so it is bound now and the ledger proves it.
-	if pending.is_none() || !notice.pieces.is_empty() {
-		work_queues::deliveries::bind_member(
-			&mut state.runtime,
-			&who,
-			task,
-			Message::keyed_id(thread, &key),
-			&notice.pieces,
-		);
-	}
+	// this work, so it is bound now and the ledger proves it.
+	work_queues::deliveries::bind_member(
+		&mut state.runtime,
+		&who,
+		task,
+		Message::keyed_id(thread, &key),
+		&notice.pieces,
+	);
+	wake(
+		tx,
+		state,
+		who,
+		pending,
+		receives_node_inputs,
+		format!("wake:{key}"),
+	)
+	.await
+}
+
+/// End the wait of member `who`, which has got new input.
+pub(super) async fn wake(
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	who: String,
+	pending: Option<(Uuid, String)>,
+	receives_node_inputs: bool,
+	key: String,
+) -> Result<()> {
 	let journaled_member = state.state.members.contains_key(&who);
 	if journaled_member {
 		state
@@ -2042,7 +2060,7 @@ async fn deliver_queue_part(
 					pending: pending.clone(),
 					receives_node_inputs,
 				},
-				format!("wake:{key}"),
+				key,
 			)
 			.await?;
 	}

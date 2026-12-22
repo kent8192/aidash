@@ -8051,7 +8051,6 @@ pub(crate) async fn deliver_notice_in(
 ) -> Result<()> {
 	let receiver = RunInput::inbox_receiver(&mut *tx, run_id).await?;
 	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
-	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let message = Message::publish_message(
 		&mut *tx,
 		NewMessage {
@@ -8065,12 +8064,24 @@ pub(crate) async fn deliver_notice_in(
 		Audience::Run(run_id),
 	)
 	.await?;
+	admit_notice_message(store, tx, run_id, &message, &key).await
+}
+
+/// Admit a stored notice to the input ledger of `run_id`. A second call changes nothing.
+pub(super) async fn admit_notice_message(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run_id: Uuid,
+	message: &aidash_domain::Message,
+	key: &str,
+) -> Result<()> {
+	let limit = 1_048_576_usize.max(message.content.len().saturating_add(4096));
 	RunInput::team_message(
 		&mut *tx,
 		store.deployment.as_str(),
 		run_id,
-		&message,
-		&key,
+		message,
+		key,
 		limit,
 	)
 	.await?;

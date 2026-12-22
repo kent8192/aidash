@@ -33,6 +33,10 @@ pub struct Delivery {
 	pub decisions: Vec<Decision>,
 	#[serde(default)]
 	pub waiting_for_evidence: bool,
+	/// The message that carried this result, when no input of its recipient shows it.
+	/// Only that message, sent again, delivers the result.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub lost_message: Option<Uuid>,
 	/// Whether the host verified the required evidence when accepting.
 	/// This records the check for the Goal, never a reusable read grant.
 	#[serde(default)]
@@ -130,6 +134,7 @@ impl Delivery {
 			destination: Destination::Waiting,
 			decisions: Vec::new(),
 			waiting_for_evidence: false,
+			lost_message: None,
 			verified_at_acceptance: false,
 			reported_block: false,
 		}

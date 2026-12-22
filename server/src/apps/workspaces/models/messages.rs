@@ -389,6 +389,28 @@ impl Message {
 		Self::publish(tx, id, new, Some(audience), &[]).await
 	}
 
+	/// A stored message with the producer and the audience it was published with.
+	pub(crate) async fn published(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<Option<(MessageContract, Publication)>> {
+		let Some(message) = Self::objects()
+			.filter(Self::field_id().eq(id))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop()
+		else {
+			return Ok(None);
+		};
+		let publication = crate::apps::identity::services::run_inputs::published(
+			tx,
+			Content::new(ContentKind::Message, id),
+		)
+		.await?;
+		Ok(publication.map(|publication| (message.into(), publication)))
+	}
+
 	/// Composer posts retain their random IDs, including posts with a replay key.
 	pub(crate) async fn publish_person(
 		tx: &mut dyn TransactionExecutor,
