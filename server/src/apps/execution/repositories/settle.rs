@@ -804,6 +804,20 @@ async fn authorized(tx: &mut native::Transaction, request: &SettleRequest) -> Re
 	Ok((task.thread_id, true))
 }
 
+/// Puts the model's last reply in the history of a Run the Card Writer ends. The
+/// worker left before it could save it. A missing reply does not keep the Card's
+/// work unsettled, but it is never silent.
+fn record_reply(run: &mut Run) -> Result<()> {
+	use aidash_harness::agent::{FinalTurn, record_final_turn};
+	match record_final_turn(run)? {
+		FinalTurn::Recorded | FinalTurn::NoModel => {}
+		FinalTurn::Missing => {
+			tracing::warn!(run_id = %run.id, "a Run in Settle Wait keeps no final reply; its history ends without one");
+		}
+	}
+	Ok(())
+}
+
 async fn step(
 	store: &Store,
 	tx: &mut native::Transaction,
@@ -826,7 +840,7 @@ async fn step(
 	}
 	let mut run = RunInput::read_run(&mut **tx, request.run_id).await?;
 	let before = run.clone();
-	aidash_harness::agent::record_final_turn(&mut run)?;
+	record_reply(&mut run)?;
 	let completion: Completion = serde_json::from_value(request.completion.0.clone())?;
 	if run.context.is_external_agent_seat()
 		&& !completion.failed()
@@ -989,7 +1003,7 @@ async fn abandon_request(
 			);
 			let mut run = RunInput::read_run(&mut **tx, request.run_id).await?;
 			let before = run.clone();
-			aidash_harness::agent::record_final_turn(&mut run)?;
+			record_reply(&mut run)?;
 			let mut completion: Completion = serde_json::from_value(request.completion.0.clone())?;
 			completion.harness_failure = Some(reason.clone());
 			completion.outcome_reason = Some(reason);

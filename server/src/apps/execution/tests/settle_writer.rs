@@ -1770,3 +1770,292 @@ async fn a_busy_card_yields_to_an_independent_card(#[future(awt)] database: Data
 		[busy]
 	);
 }
+
+/// A Run that its worker still holds in `state`, so that the test can leave the
+/// Settle Request the way the worker's completion does.
+struct Held {
+	store: Store,
+	scope: TenancyScope,
+	card: Uuid,
+	task: Task,
+	run: Uuid,
+	database: DatabaseFixture,
+}
+
+impl Held {
+	async fn new(
+		database: DatabaseFixture,
+		context: aidash_domain::context::Context,
+		state: aidash_domain::RunState,
+	) -> Self {
+		database.tenant("acme").await;
+		let store = store(&database).await;
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let card = store
+			.create_thread(&scope, "alice", "Held Run")
+			.await
+			.unwrap()
+			.id;
+		let task = running(&store, &scope, card, None).await;
+		let owner = Uuid::new_v4();
+		let record = Record {
+			task_id: task.id,
+			thread_id: card,
+			home_node: "aidash://settle-writer".into(),
+			context: json!(context).into(),
+			lease_owner: Some(owner),
+			..run()
+		};
+		let mut db = database.lease.handle();
+		Record::objects()
+			.create_with_conn(&mut db, &record)
+			.await
+			.unwrap();
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		crate::apps::execution::models::RunLease::take(tx.as_mut(), record.id, owner, 60)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		let held = Self {
+			store,
+			scope,
+			card,
+			task,
+			run: record.id,
+			database,
+		};
+		held.save(state).await;
+		held
+	}
+
+	async fn save(&self, state: aidash_domain::RunState) {
+		sqlx::query("UPDATE task_executions SET phase = $2, pending = $3 WHERE id = $1")
+			.bind(self.run)
+			.bind(state.phase().as_str())
+			.bind(aidash_domain::run_state::encode(&state, &Default::default()).unwrap())
+			.execute(self.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	/// The worker's completion leaves the end of the Run to the Card Writer.
+	async fn leave(&self, completion: &Completion) {
+		let mut tx = self.store.pool.begin(&self.scope).await.unwrap();
+		settle::enter(
+			&mut tx,
+			self.card,
+			self.task.id,
+			self.run,
+			"alice",
+			&completion.message_id.to_string(),
+			completion,
+			crate::apps::execution::repositories::store::Publication::by(self.run, false),
+			&[],
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	async fn requests(&self) -> i64 {
+		sqlx::query_scalar(
+			"SELECT count(*) FROM settle_requests WHERE run_id = $1 AND failed_at IS NULL",
+		)
+		.bind(self.run)
+		.fetch_one(self.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	}
+}
+
+/// The worker saves the final response, then leaves before it can save the
+/// history. The Card Writer puts the reply there, once, however the Run ends.
+#[rstest::rstest]
+#[case::settled(false)]
+#[case::given_up(true)]
+#[tokio::test]
+async fn the_card_writer_stores_the_final_reply_once(
+	#[future(awt)] database: DatabaseFixture,
+	#[case] gives_up: bool,
+) {
+	use aidash_domain::context::ContextEvent;
+	use aidash_domain::{RunState, ToolCallState};
+	const REPLY: &str = "The report is checked.";
+	let held = Held::new(
+		database,
+		Default::default(),
+		RunState::ToolCall(Box::new(ToolCallState {
+			response: aidash_domain::provider::ModelResponse {
+				text: REPLY.into(),
+				usage_complete: true,
+				..Default::default()
+			},
+			response_epoch: 5,
+			finalizing: true,
+			..Default::default()
+		})),
+	)
+	.await;
+	let completion = Completion::new(held.task.id, "final", REPLY.into(), None);
+	held.leave(&completion).await;
+
+	// A new Store stands for the restarted process; it never saw the worker.
+	let restarted = store(&held.database).await;
+	if gives_up {
+		let created_at = sqlx::query_scalar(
+			"UPDATE settle_requests SET failures = 3, last_error = 'no route' WHERE run_id = $1 RETURNING created_at",
+		)
+		.bind(held.run)
+		.fetch_one(restarted.pool.fixture_driver())
+		.await
+		.unwrap();
+		settle::give_up(
+			&restarted,
+			&held.scope,
+			held.card,
+			settle::Attempt {
+				run: held.run,
+				created_at,
+			},
+		)
+		.await
+		.unwrap();
+	}
+	settle::drain(&restarted, &held.scope, held.card).await;
+
+	let ended = restarted.run(&held.scope, held.run).await.unwrap();
+	assert_eq!(
+		ended.phase(),
+		if gives_up {
+			aidash_domain::RunPhase::Failed
+		} else {
+			aidash_domain::RunPhase::Completed
+		}
+	);
+	let replies: Vec<(i64, &str)> = ended
+		.context
+		.events()
+		.filter_map(|event| match event {
+			ContextEvent::Assistant { epoch, text, .. } => Some((*epoch, text.as_str())),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(replies, [(5, REPLY)]);
+	assert_eq!(held.requests().await, 0);
+}
+
+/// What an External Agent seat that holds team work waits for when a person ends
+/// it: a declined sign-in, or an uncertain turn the person gives up.
+#[derive(Clone, Copy, Debug)]
+enum SeatWait {
+	SignIn,
+	Reconciliation,
+}
+
+/// The Card Writer ends such a seat from its wait as `could_not`. When the
+/// authority changed meanwhile, a worker gets the seat's own turn back and
+/// reads the person's answer again.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_seat_that_a_person_ended_settles_from_its_wait(
+	#[future(awt)] database: DatabaseFixture,
+	#[values(SeatWait::SignIn, SeatWait::Reconciliation)] wait: SeatWait,
+	#[values(false, true)] handed_back: bool,
+) {
+	use aidash_domain::external_agent::{
+		ExternalAgentAuthMode, ExternalAgentAuthorizationBasis, ExternalAgentSnapshot, Harness,
+		ProfileHoldKind,
+	};
+	use aidash_domain::run_state::TerminalKind;
+	use aidash_domain::{RunPhase, RunState, ToolCallState, WaitingState};
+	let turn = ToolCallState {
+		response: aidash_domain::provider::ModelResponse {
+			tool_calls: vec![aidash_domain::provider::ToolCall {
+				id: "external_agent_seat:2".into(),
+				name: "external_agent_seat".into(),
+				arguments: json!({"turn": 2}),
+			}],
+			usage_complete: true,
+			..Default::default()
+		},
+		response_epoch: 9,
+		..Default::default()
+	};
+	let seat = ExternalAgentSnapshot {
+		entry: aidash_domain::registry::EntityRef {
+			id: "claude-ext".into(),
+			version: "1.0.0".into(),
+		},
+		harness: Harness::ClaudeCode,
+		model: None,
+		guidance: None,
+		auth_mode: ExternalAgentAuthMode::SubscriptionOAuth,
+		authorization: ExternalAgentAuthorizationBasis::DirectSeat {
+			seat_id: "worker".into(),
+			topology_revision: 1,
+		},
+	};
+	let held = Held::new(
+		database,
+		aidash_domain::context::Context::admitted_external_agent(seat, Default::default()),
+		RunState::ToolCall(Box::new(turn.clone())),
+	)
+	.await;
+	let waiting = match wait {
+		SeatWait::SignIn => WaitingState::ProfileHold {
+			hold_id: Uuid::new_v4(),
+			hold_generation: 1,
+			hold: ProfileHoldKind::SignIn,
+			resume: Box::new(turn.clone()),
+		},
+		SeatWait::Reconciliation => {
+			let run = held.store.run(&held.scope, held.run).await.unwrap();
+			let request = held
+				.store
+				.human_request(
+					&held.scope,
+					&run,
+					"CONFIRMATION",
+					"What happened to this turn?",
+					"reconcile",
+				)
+				.await
+				.unwrap();
+			WaitingState::Reconciliation {
+				request_id: request.id,
+				key: "operation".into(),
+				resume: Box::new(turn.clone()),
+			}
+		}
+	};
+	held.save(RunState::Waiting(Box::new(waiting))).await;
+
+	let reason = "A person ended this External Agent turn.";
+	let mut completion = Completion::new(held.task.id, "refused", reason.into(), None);
+	completion.outcome = Some(aidash_domain::goal::TaskOutcome::CouldNot);
+	completion.outcome_reason = Some(reason.into());
+	held.leave(&completion).await;
+	if handed_back {
+		sqlx::query(
+			"UPDATE task_executions SET control_revision = control_revision + 1 WHERE id = $1",
+		)
+		.bind(held.run)
+		.execute(held.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	}
+	settle::drain(&held.store, &held.scope, held.card).await;
+
+	let run = held.store.run(&held.scope, held.run).await.unwrap();
+	let task = held.store.task(&held.scope, held.task.id).await.unwrap();
+	assert_eq!(held.requests().await, 0);
+	if handed_back {
+		assert_eq!(json!(run.state.tool().unwrap()), json!(turn));
+		assert_eq!(task.status, TaskStatus::Running);
+	} else {
+		assert_eq!(run.phase(), RunPhase::Failed);
+		assert_eq!(run.causes.ended_by(), Some(TerminalKind::CouldNot));
+		assert_eq!(task.status, TaskStatus::Failed);
+		assert_eq!(run.context.events().len(), 0, "no model wrote a reply");
+	}
+}

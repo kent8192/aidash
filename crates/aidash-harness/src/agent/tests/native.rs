@@ -557,8 +557,12 @@ async fn a_native_final_answer_is_a_model_turn_without_calls(mut fixture: Fixtur
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert
-	record_final_turn(&mut checkpoint).unwrap();
-	record_final_turn(&mut checkpoint).unwrap();
+	for _ in 0..2 {
+		assert_eq!(
+			record_final_turn(&mut checkpoint).unwrap(),
+			FinalTurn::Recorded
+		);
+	}
 	assert_eq!(
 		checkpoint.context.events().collect::<Vec<_>>(),
 		[&turn(5, "Final answer", &[])]
@@ -569,6 +573,47 @@ async fn a_native_final_answer_is_a_model_turn_without_calls(mut fixture: Fixtur
 		saved.context.events().collect::<Vec<_>>(),
 		[&turn(5, "Final answer", &[])]
 	);
+}
+
+/// The Card Writer reads the Run in Settle Wait, which keeps the final response.
+#[rstest]
+fn the_final_answer_is_found_in_settle_wait(mut fixture: Fixture) {
+	let settle = |run: &mut Run| {
+		run.suspend(|resume| WaitingState::Settle {
+			request_id: Uuid::from_u128(1),
+			resume,
+		})
+		.unwrap();
+	};
+	respond(&mut fixture.run, vec![]);
+	let tool = fixture.run.state.tool_mut().unwrap();
+	tool.response.text = "Final answer".into();
+	tool.response_epoch = 5;
+	tool.finalizing = true;
+	let mut settling = fixture.run.clone();
+	settle(&mut settling);
+	for _ in 0..2 {
+		assert_eq!(
+			record_final_turn(&mut settling).unwrap(),
+			FinalTurn::Recorded
+		);
+	}
+	assert_eq!(
+		settling.context.events().collect::<Vec<_>>(),
+		[&turn(5, "Final answer", &[])]
+	);
+
+	// A response that never became final is reported, not passed over.
+	let mut unfinished = fixture.run.clone();
+	unfinished.state.tool_mut().unwrap().finalizing = false;
+	settle(&mut unfinished);
+	let mut without_response = fixture.run.clone();
+	without_response.state = RunState::default();
+	settle(&mut without_response);
+	for mut run in [unfinished, without_response] {
+		assert_eq!(record_final_turn(&mut run).unwrap(), FinalTurn::Missing);
+		assert_eq!(run.context.events().len(), 0);
+	}
 }
 
 #[rstest]
