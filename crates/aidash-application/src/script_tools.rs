@@ -2,12 +2,16 @@
 //! Tenant ever runs in the server process: example tests go to
 //! [`script::TEST_PATH`] and calls to the Run's own Task Pod.
 use crate::ports::capabilities::{
-	execution_pod::{ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime},
+	execution_pod::{ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime, PodOutage},
+	pod_operations::PodContext,
 	runner::RunnerTransport,
 };
 use crate::{Error, Result};
-use aidash_runner_protocol::script::{
-	self, ScriptReceipt, ScriptRun, ScriptStatus, ScriptStop, ScriptTest,
+use aidash_domain::tool::script::{ScriptLanguage, ScriptToolConfig};
+pub use aidash_runner_protocol::script as protocol;
+use protocol::{
+	self as script, ScriptArtifact, ScriptProgram, ScriptReceipt, ScriptRun, ScriptRunLanguage,
+	ScriptStatus, ScriptStop, ScriptTest,
 };
 use std::time::Duration;
 use tokio::time::Instant;
@@ -18,6 +22,25 @@ const GRACE: Duration = Duration::from_secs(60);
 /// Failed requests in a row before the outcome counts as unknown.
 const LOST_ANSWERS: u32 = 5;
 const RETRY: Duration = Duration::from_secs(1);
+/// Between two looks at a Pod whose files are still being copied in.
+const STAGING: Duration = Duration::from_secs(2);
+
+/// What the Runner executes for a registered version. Its example tests and its
+/// calls run the same program.
+pub fn program(config: &ScriptToolConfig, artifacts: Vec<ScriptArtifact>) -> ScriptProgram {
+	ScriptProgram {
+		language: match config.language {
+			ScriptLanguage::Python => ScriptRunLanguage::Python,
+			ScriptLanguage::Shell => ScriptRunLanguage::Shell,
+			ScriptLanguage::TypeScript => ScriptRunLanguage::TypeScript,
+		},
+		source: config.source.clone(),
+		effects: config.declared_effects.clone(),
+		bundled_app: config.bundled_app.is_some(),
+		image: config.image.clone(),
+		artifacts,
+	}
+}
 
 /// How one command ended, as far as the Runner's answers show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +91,41 @@ pub async fn run_test(runner: &dyn RunnerTransport, test: &ScriptTest) -> Result
 			));
 		}
 		tokio::time::sleep(RETRY).await;
+	}
+}
+
+/// Starts the Pod a command needs and waits for it. Nothing of the script has
+/// run when this fails, so the caller may start again later.
+pub async fn ready(pod: &PodContext) -> Result<()> {
+	loop {
+		match pod.ensure().await {
+			Ok(_) => return Ok(()),
+			// The copy is a job of its own and ends by itself (#1424).
+			Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::SpaceBaseStaging,
+				..
+			}) => tokio::time::sleep(STAGING).await,
+			Err(ExecutionPodError::Remote { code, message, .. }) => {
+				return Err(Error::Port(match pod.refused(&code, &message).await {
+					Some(wait) => Box::new(wait),
+					None => Box::new(PodOutage {
+						code,
+						message,
+						may_have_run: false,
+					}),
+				}));
+			}
+			// These already say when to try again.
+			Err(ExecutionPodError::Transport(
+				error @ (Error::Port(_) | Error::TaskPodCapacityPending(_)),
+			)) => return Err(error),
+			Err(ExecutionPodError::Transport(error)) => {
+				return Err(Error::ToolNotDelivered {
+					message: error.to_string(),
+					retry_after: None,
+				});
+			}
+		}
 	}
 }
 

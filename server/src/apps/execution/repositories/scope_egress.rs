@@ -489,7 +489,8 @@ impl EgressScopes for DurableScopes {
 		// The Space's own settings carry no Run; the Home's hosts and the credential's
 		// all-hosts choice (the Agent Browser's, ADR 0163) come from the credential.
 		current.allowed_hosts.home_ceiling = scope.allowed_hosts.home_ceiling;
-		if authority::is_browser_credential(credential) {
+		current.services = scope.services;
+		if authority::decides_hosts(credential) {
 			current.allowed_hosts.allow_all = scope.allowed_hosts.allow_all;
 			current.allowed_hosts.hosts = scope.allowed_hosts.hosts;
 		}
@@ -505,6 +506,12 @@ impl EgressScopes for DurableScopes {
 	) -> aidash_application::Result<ExternalAdmission> {
 		let settings = self.resolve(credential).await?;
 		let settings = self.check_active(&settings, credential).await?;
+		if !settings.permits_service(service) {
+			return Ok(ExternalAdmission::Refused(ServiceRefusal {
+				code: aidash_domain::egress::SERVICE_NOT_DECLARED,
+				available: vec![],
+			}));
+		}
 		let mut admission = match self
 			.authority
 			.admit_external(&settings, service, method, path, digest)
@@ -579,7 +586,8 @@ impl EgressScopes for DurableScopes {
 		// Re-read on every check, so the 5 s tunnel monitor also ends a connection the Home's
 		// hosts no longer name, as far as the admission has seen the change.
 		current.allowed_hosts.home_ceiling = authenticated.allowed_hosts.home_ceiling;
-		if authority::is_browser_credential(credential) {
+		current.services = authenticated.services;
+		if authority::decides_hosts(credential) {
 			current.allowed_hosts.allow_all = authenticated.allowed_hosts.allow_all;
 			current.allowed_hosts.hosts = authenticated.allowed_hosts.hosts;
 		}
@@ -918,6 +926,11 @@ impl EgressScopes for DurableScopes {
 		)
 		.await
 		.map_err(application_error)
+	}
+	async fn app_api_active(&self, credential: &str) -> aidash_application::Result<()> {
+		super::tools::script::app_api_active(&self.store, credential)
+			.await
+			.map_err(application_error)
 	}
 }
 /// What one side of a debit has taken ahead of a charge both sides have

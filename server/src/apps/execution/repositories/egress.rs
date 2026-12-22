@@ -50,6 +50,7 @@ pub(crate) async fn mint_gateway_token(
 		space: None,
 		run: Some(run),
 		id: operation,
+		invocation: None,
 		subject: Some(subject),
 		expires: Some(expires),
 	}

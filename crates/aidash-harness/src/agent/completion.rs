@@ -26,6 +26,24 @@ impl Executor<'_> {
 			.await
 	}
 
+	/// The Task refused the form of the final answer (#1657 d21). The Agent
+	/// reads why and answers again; only its Budget bounds how often.
+	pub(super) async fn correct_answer(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		reason: &str,
+	) -> Result<()> {
+		let text = run.state.tool()?.response.text.clone();
+		record_model_turn(run, &text, &[])?;
+		run.context.push(ContextEvent::GoalFeedback {
+			instruction: format!(
+				"The Task did not accept your final answer: {reason}. Answer again with only the corrected final answer."
+			),
+		});
+		self.restart_after_goal_edit(run, token).await
+	}
+
 	/// Outer `None` means this step saved a continuation. Inner `None`
 	/// means the Task has no Goal and may complete.
 	#[allow(clippy::too_many_arguments)]

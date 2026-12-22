@@ -4418,6 +4418,8 @@ pub(crate) mod safety_stop;
 mod browser;
 #[path = "execution/plugin_stdio.rs"]
 mod plugin_stdio;
+#[path = "execution/script_command.rs"]
+pub(crate) mod script_command;
 #[path = "execution/subnodes.rs"]
 pub(crate) mod subnodes;
 

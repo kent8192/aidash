@@ -1431,6 +1431,13 @@ async fn forward_app_api(
 		method: method.to_string(),
 	};
 	let deadline = tokio::time::Instant::now() + remaining;
+	// A command that ended, or a Run that lost its authority, stops its open
+	// requests as well as its next ones.
+	let (monitor, mut active_rx) = spawn_monitor(move || {
+		let (scopes, token) = (scopes.clone(), token.clone());
+		async move { scopes.app_api_active(&token).await }
+	});
+	let monitor_guard = AbortOnDrop(monitor);
 	let mut incoming = request.into_body().into_data_stream();
 	let upload = async_stream::try_stream! {
 		loop {
@@ -1443,12 +1450,13 @@ async fn forward_app_api(
 		}
 	}
 	.map_err(|error: BoxError| error);
-	let response = match tokio::time::timeout_at(
-		deadline,
-		upstream.body(reqwest::Body::wrap_stream(upload)).send(),
-	)
-	.await
-	{
+	let response = match tokio::select! {
+		refusal = stopped(&mut active_rx) => return refusal.response(),
+		response = tokio::time::timeout_at(
+			deadline,
+			upstream.body(reqwest::Body::wrap_stream(upload)).send(),
+		) => response,
+	} {
 		Ok(Ok(response)) => response,
 		Ok(Err(error)) => {
 			upstream_failed(&label, &upstream_cause(error));
@@ -1484,8 +1492,19 @@ async fn forward_app_api(
 	}
 	let mut downstream = response.bytes_stream();
 	let output = async_stream::try_stream! {
+		let _monitor = monitor_guard;
 		loop {
-			let next = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, downstream.next())).await;
+			let checked = tokio::select! {
+				refusal = stopped(&mut active_rx) => Err(refusal),
+				next = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, downstream.next())) => Ok(next),
+			};
+			let next = match checked {
+				Ok(next) => next,
+				Err(refusal) => {
+					Err(io_error(refusal.code))?;
+					unreachable!()
+				}
+			};
 			let next = match next {
 				Ok(Ok(next)) => next,
 				_ => {
@@ -2110,14 +2129,17 @@ pub fn external_agent_target(rest: &str, query: Option<&str>) -> Result<Url, Box
 	Ok(url)
 }
 
-fn spawn_gateway_monitor(
-	scopes: Arc<dyn EgressScopes>,
-	operation_id: uuid::Uuid,
-	tenant: String,
+/// Asks `check` every few seconds while a stream is open and reports the first
+/// refusal, or an authority that stays unreachable.
+fn spawn_monitor<F>(
+	check: impl Fn() -> F + Send + Sync + 'static,
 ) -> (
 	tokio::task::JoinHandle<()>,
 	watch::Receiver<Option<Refusal>>,
-) {
+)
+where
+	F: Future<Output = aidash_application::Result<()>> + Send + 'static,
+{
 	let (active_tx, active_rx) = watch::channel(None);
 	let monitor = tokio::spawn(async move {
 		let mut interval = tokio::time::interval(Duration::from_secs(4));
@@ -2126,12 +2148,7 @@ fn spawn_gateway_monitor(
 		let mut failures = 0;
 		loop {
 			interval.tick().await;
-			match tokio::time::timeout(
-				Duration::from_secs(1),
-				scopes.external_agent_gateway_active(operation_id, &tenant),
-			)
-			.await
-			{
+			match tokio::time::timeout(Duration::from_secs(1), check()).await {
 				Ok(Ok(())) => failures = 0,
 				Ok(Err(error)) if Refusal::of(&error) != Refusal::UNAVAILABLE => {
 					let _ = active_tx.send(Some(Refusal::of(&error)));
@@ -2320,7 +2337,15 @@ async fn forward_external_agent_gateway(
 		service: "external_agent_gateway".to_owned(),
 		method: request.method().to_string(),
 	};
-	let (monitor, mut active_rx) = spawn_gateway_monitor(scopes, operation_id, admission.tenant);
+	let tenant = admission.tenant;
+	let (monitor, mut active_rx) = spawn_monitor(move || {
+		let (scopes, tenant) = (scopes.clone(), tenant.clone());
+		async move {
+			scopes
+				.external_agent_gateway_active(operation_id, &tenant)
+				.await
+		}
+	});
 	let monitor_guard = AbortOnDrop(monitor);
 	let head = request.method() == hyper::Method::HEAD;
 	let mut incoming = request.into_body().into_data_stream();

@@ -289,9 +289,46 @@ impl Executor<'_> {
 			.full_output(run, guard, &tools, invocation.language, &output)
 			.await?;
 		let stdout = scripts::script_output(&text).map_err(Error::Invalid)?;
+		self.complete_script(run, token, home, guard, stdout).await
+	}
+
+	/// The one step of a Run made for a Script tool call (#1657 d9): it waits for
+	/// the command without holding authority and completes with its JSON output.
+	pub(super) async fn script_tool_step(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		home: &dyn ExecutionHome,
+		guard: Option<&dyn ExecutionAuthority>,
+		visibility: &mut dyn ExecutionVisibility,
+		invocation: Uuid,
+	) -> Result<()> {
+		visibility.suspend().await?;
+		let output = timings::tool(self.environment.run_script_tool(run, invocation)).await;
+		if let Some(guard) = guard {
+			guard.suspend().await?;
+		}
+		let resumed = visibility.resume().await;
+		if let Some(guard) = guard {
+			guard.resume().await?;
+		}
+		resumed?;
+		let text = serde_json::to_string(&output?)?;
+		self.complete_script(run, token, home, guard, text).await
+	}
+
+	/// Ends a Run without a model: `text` becomes its Task's completion.
+	async fn complete_script(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		home: &dyn ExecutionHome,
+		guard: Option<&dyn ExecutionAuthority>,
+		text: String,
+	) -> Result<()> {
 		let key = run.completion_key();
 		let mut completion =
-			aidash_domain::deliverable::Completion::new(run.task_id, &key, stdout, None);
+			aidash_domain::deliverable::Completion::new(run.task_id, &key, text, None);
 		self.environment
 			.collect_deliverable(run, &mut completion, &[])
 			.await?;
@@ -304,7 +341,10 @@ impl Executor<'_> {
 			result => result?,
 		};
 		run.state = RunState::Completed(TerminalState {});
-		store.save_run(run, token, "execution.completed").await
+		self.environment
+			.store()
+			.save_run(run, token, "execution.completed")
+			.await
 	}
 
 	async fn wait_for_operation(

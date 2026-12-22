@@ -1,7 +1,7 @@
 //! Caller identity shape, Placement-scoped Node narrowing, token claims, and
 //! notification validation for the App API (#1866 d4, d6, d13, d16).
 use super::effects::{AidashDataKind, DeclaredEffect, DeclaredEffects};
-use crate::{Error, Result, nodes::NodeName};
+use crate::{Error, Result, nodes::NodeName, registry::EntityRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -76,14 +76,22 @@ impl PlacementScope {
 pub struct AppCallerScope {
 	pub caller_kind: AppCallerKind,
 	pub app_version_id: Option<Uuid>,
+	/// The app version `app_version_id` stands for, set by the server that
+	/// issued the token. Tools an app brings may only be called with it.
+	pub app: Option<EntityRef>,
 	pub placement: Option<PlacementScope>,
 	pub placement_settings: Value,
+	/// The Node a command's Run works on. The caller reaches no other Node,
+	/// whatever the acting person may reach (#1657).
+	pub node: Option<NodeName>,
 	/// `None` means no effect manifest restriction (direct browser session).
 	pub declared_effects: Option<DeclaredEffects>,
 	pub run_id: Option<Uuid>,
 	pub run_task_id: Option<Uuid>,
 	pub duty_id: Option<Uuid>,
 	pub script_tool_version: Option<String>,
+	/// The running Script tool call this command belongs to.
+	pub invocation_id: Option<Uuid>,
 }
 
 impl AppCallerScope {
@@ -92,28 +100,39 @@ impl AppCallerScope {
 		Self {
 			caller_kind: AppCallerKind::BrowserSession,
 			app_version_id: None,
+			app: None,
 			placement: None,
 			placement_settings: Value::Object(serde_json::Map::new()),
+			node: None,
 			declared_effects: None,
 			run_id: None,
 			run_task_id: None,
 			duty_id: None,
 			script_tool_version: None,
+			invocation_id: None,
 		}
 	}
 
 	/// Inline Router/Watcher code without a version: Records only (#1866 d6).
-	pub fn inline_script(run_id: Uuid, run_task_id: Option<Uuid>, duty_id: Option<Uuid>) -> Self {
+	pub fn inline_script(
+		node: NodeName,
+		run_id: Uuid,
+		run_task_id: Option<Uuid>,
+		duty_id: Option<Uuid>,
+	) -> Self {
 		Self {
 			caller_kind: AppCallerKind::InlineScript,
 			app_version_id: None,
+			app: None,
 			placement: None,
 			placement_settings: Value::Object(serde_json::Map::new()),
+			node: Some(node),
 			declared_effects: Some(DeclaredEffects::new([DeclaredEffect::RecordsRead])),
 			run_id: Some(run_id),
 			run_task_id,
 			duty_id,
 			script_tool_version: None,
+			invocation_id: None,
 		}
 	}
 
@@ -173,19 +192,42 @@ impl AppCallerScope {
 	}
 
 	pub fn require_node(&self, node: &NodeName) -> Result<()> {
-		match &self.placement {
-			None => Ok(()),
-			Some(placement) if placement.allows_node(node) => Ok(()),
-			Some(_) => Err(Error::Invalid(format!(
-				"node '{node}' is outside this Placement's scope"
-			))),
+		if self.allows_node(node) {
+			Ok(())
+		} else {
+			Err(Error::Invalid(format!(
+				"node '{node}' is outside this caller's scope"
+			)))
 		}
 	}
 
 	pub fn allows_node(&self, node: &NodeName) -> bool {
-		self.placement
-			.as_ref()
-			.is_none_or(|placement| placement.allows_node(node))
+		self.node.as_ref().is_none_or(|own| own == node)
+			&& self
+				.placement
+				.as_ref()
+				.is_none_or(|placement| placement.allows_node(node))
+	}
+
+	/// The one Node this caller reaches, when its scope names one.
+	pub fn only_node(&self) -> Option<&NodeName> {
+		self.node.as_ref().or(match &self.placement {
+			Some(PlacementScope::Node { node, .. }) => Some(node),
+			_ => None,
+		})
+	}
+
+	/// An app calls only the Script tools it brings (#1657 d31). Every other
+	/// caller is held by the tool's own approval instead.
+	pub fn require_bundled_app(&self, bundled: Option<&EntityRef>) -> Result<()> {
+		if self.caller_kind != AppCallerKind::ViewerToken
+			|| (bundled.is_some() && self.app.as_ref() == bundled)
+		{
+			return Ok(());
+		}
+		Err(Error::Invalid(
+			"an app may call only the Script tools it brings".into(),
+		))
 	}
 }
 
@@ -198,9 +240,13 @@ pub struct AppTokenClaims {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub app_version_id: Option<Uuid>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub app: Option<EntityRef>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub placement: Option<PlacementScope>,
 	#[serde(default)]
 	pub placement_settings: Value,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub node: Option<NodeName>,
 	pub declared_effects: DeclaredEffects,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub run_id: Option<Uuid>,
@@ -210,6 +256,8 @@ pub struct AppTokenClaims {
 	pub duty_id: Option<Uuid>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub script_tool_version: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub invocation_id: Option<Uuid>,
 	pub exp: i64,
 }
 
@@ -224,17 +272,20 @@ impl AppTokenClaims {
 		AppCallerScope {
 			caller_kind: self.caller_kind,
 			app_version_id: self.app_version_id,
+			app: self.app,
 			placement: self.placement,
 			placement_settings: if self.placement_settings.is_null() {
 				Value::Object(serde_json::Map::new())
 			} else {
 				self.placement_settings
 			},
+			node: self.node,
 			declared_effects: Some(declared_effects),
 			run_id: self.run_id,
 			run_task_id: self.run_task_id,
 			duty_id: self.duty_id,
 			script_tool_version: self.script_tool_version,
+			invocation_id: self.invocation_id,
 		}
 	}
 }

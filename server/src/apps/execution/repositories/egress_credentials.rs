@@ -18,6 +18,8 @@ pub(super) struct Owner<'a> {
 	pub space: Option<Uuid>,
 	pub run: Option<Uuid>,
 	pub id: Uuid,
+	/// The Script tool call a command credential is for (#1657).
+	pub invocation: Option<Uuid>,
 	pub subject: Option<&'a str>,
 	pub expires: Option<i64>,
 }
@@ -45,6 +47,7 @@ impl Owner<'_> {
 			.owner_id(self.id)
 			.subject(self.subject.map(str::to_owned))
 			.expires(self.expires)
+			.invocation_id(self.invocation)
 			.finish();
 		EgressCredential::objects()
 			.insert_with_executor(&mut **tx, &row)
@@ -105,7 +108,8 @@ pub(super) async fn lookup(store: &Store, token: &str) -> Result<EgressCredentia
 				// gateway's Run revocation check still apply.
 				!matches!(r.phase, RunPhase::Failed | RunPhase::Cancelled)
 					&& r.control != RunControl::Cancelled
-					&& (r.phase != RunPhase::Completed || kind == RUN)
+					&& (r.phase != RunPhase::Completed
+						|| kind == RUN || kind == super::tools::script::INLINE_SCRIPT)
 			});
 		if !active {
 			return Err(Error::Forbidden);

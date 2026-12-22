@@ -334,6 +334,8 @@ pub enum TaskScript {
 	Model,
 	/// A Task a Duty started to run this script.
 	Script(Invocation),
+	/// A Task made to run one Script tool call: the ID of its invocation (#1657).
+	Tool(Uuid),
 	/// A Task a Duty started to run a script that went with its Duty. Its
 	/// Run fails rather than fall through to a model turn.
 	Gone,

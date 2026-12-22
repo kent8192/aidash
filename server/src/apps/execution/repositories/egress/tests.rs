@@ -150,6 +150,7 @@ async fn insert_space(f: &crate::federation::Federation, services: &[&str]) -> U
 fn scope(space: Uuid, run: Option<Uuid>) -> ScopeSettings {
 	ScopeSettings {
 		run_id: run,
+		services: None,
 		id: ScopeId {
 			tenant: "acme".to_owned(),
 			node: tenant_roots::fixture_node_name("acme").to_string(),

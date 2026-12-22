@@ -297,4 +297,7 @@ pub struct EgressCredential {
 	pub subject: Option<String>,
 	#[field(null = true)]
 	pub expires: Option<i64>,
+	/// The Script tool call a command credential belongs to (#1657).
+	#[field(null = true)]
+	pub invocation_id: Option<Uuid>,
 }

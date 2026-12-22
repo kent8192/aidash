@@ -431,6 +431,13 @@ pub trait ToolOperations: Send + Sync {
 			"Collections are unavailable to this Run".into(),
 		))
 	}
+	/// Runs a Script tool the Agent called, in this Run's own Execution Pod, and
+	/// waits for its answer (#1657 d9). `key` names the journaled tool call.
+	async fn script_tool(&self, _key: &str, _tool: &EntityRef, _input: Value) -> Result<Value> {
+		Err(crate::Error::Invalid(
+			"Script tools are unavailable to this Run".into(),
+		))
+	}
 	async fn memory_lookup(
 		&self,
 		_request: aidash_domain::memory::lookup::Lookup,

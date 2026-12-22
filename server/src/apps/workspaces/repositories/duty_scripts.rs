@@ -229,49 +229,18 @@ pub(crate) async fn cancel_open(
 	tenant: &str,
 	duty: Uuid,
 ) -> Result<()> {
-	let cancelled = native::query_scalar::<Uuid>(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("control"), "CANCELLED")
-			.value(
-				Alias::new("control_source"),
-				aidash_domain::entities::ControlSource::System.as_str(),
-			)
-			.value_expr(
-				Alias::new("control_revision"),
-				Expr::col("control_revision").add(Expr::value(1_i64)),
-			)
-			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+	crate::apps::execution::repositories::run_stops::stop_runs(
+		tx,
+		tenant,
+		Query::select()
+			.column(Alias::new("task_id"))
+			.from(Alias::new("duty_script_runs"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(
-				Expr::col("task_id").in_subquery(
-					Query::select()
-						.column(Alias::new("task_id"))
-						.from(Alias::new("duty_script_runs"))
-						.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-						.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
-						.and_where(Expr::col("settled_at").is_null())
-						.to_owned(),
-				),
-			)
-			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col("control").ne("CANCELLED"))
-			.returning(["id"])
-			.to_string(PostgresQueryBuilder),
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+			.and_where(Expr::col("settled_at").is_null())
+			.to_owned(),
 	)
-	.scalar_all(&mut *tx)
-	.await?;
-	for run in cancelled {
-		crate::apps::execution::repositories::interventions::transition(
-			tx,
-			run,
-			aidash_domain::intervention::Recovery::Automatic,
-			"",
-		)
-		.await?
-		.defer_to_sweep();
-	}
-	Ok(())
+	.await
 }
 
 /// Whether the Duty's previous Watcher run is still under way.

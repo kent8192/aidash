@@ -270,6 +270,31 @@ impl ToolOperations for Operations {
 		)
 		.await
 	}
+	async fn script_tool(&self, key: &str, tool: &EntityRef, input: Value) -> Result<Value> {
+		use crate::authorization::execution::script_command::ScriptCall;
+		use script::command::{ScriptEnd, execute};
+		let authority = self.0.home.authority.as_ref().ok_or_else(|| {
+			aidash_application::Error::Invalid(
+				"a Script tool runs only on the Deployment that owns its Run".into(),
+			)
+		})?;
+		let call = ScriptCall::Bound {
+			key,
+			tool,
+			input: &input,
+		};
+		match execute(&self.0.store, authority, &self.0.run, call).await? {
+			ScriptEnd::Succeeded(output) => Ok(output),
+			// The Agent reads why and may call again with another input.
+			ScriptEnd::Failed(reason) => Ok(json!({"error": reason})),
+			// The harness then asks a person, as for any lost answer.
+			ScriptEnd::Uncertain(reason) => Err(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::Runner,
+				"run Script tool",
+				reason,
+			)),
+		}
+	}
 
 	async fn connection_person(&self) -> Result<bool> {
 		// A Run executing for another Home has no authority here to look the chain root up;

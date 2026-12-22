@@ -2291,10 +2291,8 @@ impl Store {
 		actor: &str,
 	) -> Result<Task> {
 		let id = task.id;
-		let active_children: bool = {
-			let query_bind_1 = id;
-			crate::database::native::query_scalar(&reinhardt::query::Query::select().expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM tasks WHERE parent_id = ? AND NOT status IN ('COMPLETED', 'ABANDONED')))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).scalar_one(&mut **tx).await?
-		};
+		let active_children =
+			crate::apps::workspaces::models::Task::unfinished_children(&mut **tx, id).await?;
 		if active_children {
 			return Err(Error::Conflict(
 				"resolve or abandon this task's children first".into(),
@@ -2709,140 +2707,15 @@ impl Store {
 		if t.status != crate::domain::TaskStatus::Running {
 			return Err(Error::Conflict("only a running task can complete".into()));
 		}
-		if !impossible
-			&& (t
-				.requirements
-				.get("script_output_schema")
-				.is_some_and(serde_json::Value::is_object)
-				|| t.requirements
-					.get("script_event_key")
-					.and_then(serde_json::Value::as_str)
-					.is_some())
-		{
-			let schema = t
-				.requirements
-				.get("script_output_schema")
-				.filter(|value| value.is_object());
-			match crate::apps::collections::app_api_script::verify_agent_completion_output(
-				&completion.text,
-				schema,
-			) {
-				crate::apps::collections::app_api_script::CompletionCheck::Accepted(value) => {
-					if let Some(event_key) = t
-						.requirements
-						.get("script_event_key")
-						.and_then(serde_json::Value::as_str)
-					{
-						use crate::apps::workspaces::repositories::{
-							duties as duty_repo, duty_events as duty_event_repo,
-						};
-						use aidash_domain::duties::events::{DutyEvent, EventOutcome, EventSource};
-						let thread_row = crate::database::native::query(
-							&reinhardt::query::Query::select()
-								.columns(["tenant", "node"].map(reinhardt::query::Alias::new))
-								.from(reinhardt::query::Alias::new("threads"))
-								.and_where(
-									reinhardt::query::Expr::col("id")
-										.eq(reinhardt::query::Expr::value(t.thread_id)),
-								)
-								.to_string(reinhardt::query::PostgresQueryBuilder),
-						)
-						.fetch_optional(&mut **tx)
-						.await?;
-						if let Some(row) = thread_row {
-							let tenant: String = row.try_get("tenant")?;
-							let node: String = row.try_get("node")?;
-							let cause =
-								duty_event_repo::resolve_cause(&mut **tx, &tenant, t.id).await?;
-							let too_deep =
-								cause.chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
-							let event_id = Uuid::new_v5(
-								&Uuid::NAMESPACE_OID,
-								format!("agent.completed:{}:{event_key}", t.id).as_bytes(),
-							);
-							let now = chrono::Utc::now();
-							let payload = serde_json::json!({
-								"task_id": t.id,
-								"event_key": event_key,
-								"output": value,
-							});
-							for sub in duty_event_repo::topic_subscribers(
-								&mut **tx,
-								&tenant,
-								&node,
-								"agent.completed",
-							)
-							.await?
-							{
-								let Some(duty) =
-									duty_repo::load(&mut **tx, &tenant, sub.duty_id, true).await?
-								else {
-									continue;
-								};
-								if duty_event_repo::has_event_id(
-									&mut **tx, &tenant, duty.id, event_id,
-								)
-								.await?
-								{
-									continue;
-								}
-								let event = DutyEvent {
-									id: Uuid::now_v7(),
-									duty_id: duty.id,
-									trigger_id: sub.trigger_id,
-									seq: 0,
-									source: EventSource::Topic,
-									topic: Some("agent.completed".to_owned()),
-									event_key: Some(event_key.to_owned()),
-									event_id,
-									cause_task_id: cause.cause_task_id,
-									cause_duty_id: cause.cause_duty_id,
-									chain_depth: cause.chain_depth,
-									redelivered_from: None,
-									attempts: 0,
-									next_retry_at: None,
-									received_at: now,
-									payload: payload.clone(),
-									payload_visible: false,
-									outcome: if too_deep {
-										EventOutcome::Skipped
-									} else {
-										EventOutcome::Pending
-									},
-									reason: too_deep.then(|| {
-										aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()
-									}),
-									task_id: None,
-									router: None,
-								};
-								duty_event_repo::insert_event(
-									&mut **tx,
-									&tenant,
-									duty.thread_id,
-									&event,
-									None,
-									duty_event_repo::StorageCheck::Refuse,
-								)
-								.await?;
-							}
-						}
-					}
-				}
-				crate::apps::collections::app_api_script::CompletionCheck::Mismatch {
-					feedback,
-				} => {
-					return Err(Error::Unprocessable(feedback));
-				}
-			}
+		if !impossible {
+			super::tools::script::completion::accept(self, &mut **tx, &t, &completion.text).await?;
 		}
 		// After the key replay above, so a replayed completion abandons nothing.
 		// A child handed over since the Run looked is kept and then blocks the
 		// completion below, which rolls these abandonments back with it.
 		self.abandon_unassigned_in(tx, id, abandon, owner).await?;
-		let unresolved: bool = {
-			let query_bind_1 = id;
-			crate::database::native::query_scalar(&reinhardt::query::Query::select().expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM tasks WHERE parent_id = ? AND NOT status IN ('COMPLETED', 'ABANDONED')))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).scalar_one(&mut **tx).await?
-		};
+		let unresolved =
+			crate::apps::workspaces::models::Task::unfinished_children(&mut **tx, id).await?;
 		if unresolved {
 			return Err(Error::Conflict("task has unresolved children".into()));
 		}
@@ -2954,26 +2827,6 @@ impl Store {
 			.fetch_one(&mut **tx)
 			.await?
 		};
-		settle_script_invocation(
-			&mut **tx,
-			t.thread_id,
-			&t.requirements,
-			if impossible {
-				crate::apps::registry::repositories::script_tools::InvocationStatus::Failed
-			} else {
-				crate::apps::registry::repositories::script_tools::InvocationStatus::Succeeded
-			},
-			if impossible {
-				completion
-					.outcome_reason
-					.as_deref()
-					.or(Some(completion.text.as_str()))
-			} else {
-				None
-			},
-			false,
-		)
-		.await?;
 		event_records::record(
 			&mut **tx,
 			Some(t.thread_id),
@@ -4478,6 +4331,8 @@ impl Store {
 			&& !task.status.is_terminal()
 		{
 			finalization::after_runs(&mut tx, task).await?;
+		} else {
+			super::tools::script::settlement::task_ended(tx.as_mut(), run.task_id).await?;
 		}
 		HumanRequestRecord::close_for_run(tx.as_mut(), run.id).await?;
 		let saved: crate::domain::run_state::RawRun = crate::database::query_as(
@@ -4590,15 +4445,6 @@ impl Store {
 							.and_then(|d| d.reason.as_deref())
 							.unwrap_or("cancelled"),
 					),
-				)
-				.await?;
-				settle_script_invocation(
-					tx.as_mut(),
-					run.thread_id,
-					&task.requirements,
-					crate::apps::registry::repositories::script_tools::InvocationStatus::Cancelled,
-					Some("cancelled"),
-					true,
 				)
 				.await?;
 				self.event(&mut tx, Some(run.thread_id), "task.updated", json!(task))
@@ -7266,76 +7112,6 @@ mod unrecorded_calls;
 
 #[cfg(test)]
 mod gateway_pool_tests;
-
-async fn settle_script_invocation(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	thread_id: Uuid,
-	requirements: &serde_json::Value,
-	status: crate::apps::registry::repositories::script_tools::InvocationStatus,
-	error: Option<&str>,
-	uncertain_on_unsafe: bool,
-) -> Result<()> {
-	let Some(invocation_id) = requirements
-		.get("script_invocation_id")
-		.and_then(serde_json::Value::as_str)
-		.and_then(|raw| Uuid::parse_str(raw).ok())
-	else {
-		return Ok(());
-	};
-	let tenant: Option<String> = crate::database::native::query_scalar(
-		&Query::select()
-			.column(Alias::new("tenant"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	let Some(tenant) = tenant else {
-		return Ok(());
-	};
-	crate::apps::execution::repositories::tools::script::revoke_invocation_credentials_in(
-		&mut *tx,
-		&tenant,
-		invocation_id,
-	)
-	.await?;
-	let Some(inv) = crate::apps::registry::repositories::script_tools::get_invocation(
-		&mut *tx,
-		&tenant,
-		invocation_id,
-	)
-	.await?
-	else {
-		return Ok(());
-	};
-	if inv.status.is_terminal() {
-		return Ok(());
-	}
-	let now = chrono::Utc::now();
-	if uncertain_on_unsafe && inv.replay == aidash_domain::tool::script::ScriptReplay::Unsafe {
-		crate::apps::registry::repositories::script_tools::mark_uncertain(
-			&mut *tx,
-			&tenant,
-			invocation_id,
-			"cancelled while running",
-			now,
-		)
-		.await?;
-	} else {
-		crate::apps::registry::repositories::script_tools::finish_invocation(
-			&mut *tx,
-			&tenant,
-			invocation_id,
-			status,
-			error,
-			None,
-			now,
-		)
-		.await?;
-	}
-	Ok(())
-}
 
 /// Deployment opt-in for the role-prompt evaluation. Read only at Run admission.
 pub(crate) fn role_prompts_enabled() -> bool {

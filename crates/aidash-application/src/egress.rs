@@ -208,12 +208,24 @@ impl Default for TunnelLimits {
 pub struct ScopeSettings {
 	/// Run associated with a process credential; preparation has no Run.
 	pub run_id: Option<Uuid>,
+	/// The only External services this credential may use: a Script tool's
+	/// declared ones (#1657). `None` leaves the Scratch Space's own set.
+	pub services: Option<std::collections::BTreeSet<String>>,
 	pub id: aidash_domain::egress::ScopeId,
 	pub allowed_hosts: aidash_domain::egress::AllowedHosts,
 	pub budget: aidash_domain::egress::DailyBudget,
 	pub anomaly: aidash_domain::egress::AnomalyRule,
 	pub operator_allows_all: bool,
 	pub tunnel_limits: TunnelLimits,
+}
+
+impl ScopeSettings {
+	/// Whether this credential may ask for `service` at all.
+	pub fn permits_service(&self, service: &str) -> bool {
+		self.services
+			.as_ref()
+			.is_none_or(|services| services.contains(service))
+	}
 }
 
 /// Metadata for a completed connection; URL paths and bodies are never recorded.
@@ -357,6 +369,11 @@ pub trait EgressScopes: Send + Sync {
 		_method: &str,
 		_path: &str,
 	) -> Result<AppApiAdmission> {
+		Err(crate::Error::Forbidden)
+	}
+	/// Recheck during a stream whether the command behind `credential` may
+	/// still call the App API.
+	async fn app_api_active(&self, _credential: &str) -> Result<()> {
 		Err(crate::Error::Forbidden)
 	}
 }

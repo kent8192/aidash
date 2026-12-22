@@ -217,6 +217,7 @@ mod tests {
 	async fn credential_and_budget_are_scoped() {
 		let settings = ScopeSettings {
 			run_id: None,
+			services: None,
 			id: ScopeId {
 				tenant: "tenant".into(),
 				node: "node".into(),

@@ -6,6 +6,9 @@ use aidash_domain::scratch::{HostAllowlist, ScratchState};
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use crate::apps::execution::repositories::tools::script::{
+	INLINE_SCRIPT, SCRIPT_COMMAND, active_command,
+};
 use crate::apps::execution::repositories::{
 	egress::ServiceSecrets, egress_credentials as credentials,
 };
@@ -55,10 +58,12 @@ impl RunCredentials {
 	}
 }
 
-pub(crate) fn is_browser_credential(credential: &str) -> bool {
+/// Whether the credential's own hosts replace the Scratch Space's: the Agent
+/// Browser's wider choice (ADR 0163), or none for a Script tool (#1657).
+pub(crate) fn decides_hosts(credential: &str) -> bool {
 	credential
 		.split_once('.')
-		.is_some_and(|(kind, _)| kind == credentials::BROWSER)
+		.is_some_and(|(kind, _)| kind == credentials::BROWSER || kind == SCRIPT_COMMAND)
 }
 
 /// Applies a Scratch Space's current settings under the operator's and Tenant's
@@ -95,6 +100,7 @@ impl ScratchAuthority {
 			space: Some(space),
 			run: (kind != credentials::PREPARATION).then_some(owner),
 			id: owner,
+			invocation: None,
 			subject: None,
 			expires: None,
 		}
@@ -129,6 +135,16 @@ impl ScratchAuthority {
 		run: Uuid,
 	) -> crate::Result<String> {
 		self.reuse(credentials::BROWSER, tenant, space, run).await
+	}
+	/// The credential of a Duty's inline Router or Watcher script. The App API
+	/// answers it with Records only; hosts and services stay the Run's (#1657).
+	pub async fn inline_script_credential(
+		&self,
+		tenant: &str,
+		space: Uuid,
+		run: Uuid,
+	) -> crate::Result<String> {
+		self.reuse(INLINE_SCRIPT, tenant, space, run).await
 	}
 	pub async fn preparation_credential(
 		&self,
@@ -190,6 +206,7 @@ impl ScratchAuthority {
 		};
 		Ok(Some(ScopeSettings {
 			run_id: None,
+			services: None,
 			id: ScopeId {
 				tenant: tenant.to_owned(),
 				node: found.node.to_string(),
@@ -216,9 +233,11 @@ impl ScopeAuthority for ScratchAuthority {
 			.ok_or(aidash_application::Error::Unauthorized)?;
 		let tenant = record.tenant;
 		let run = record.owner_id;
+		let invocation = record.invocation_id;
 		let kind = record.kind;
 		let preparation = kind == credentials::PREPARATION;
 		let mut home_ceiling = None;
+		let mut services = None;
 		if !preparation {
 			use crate::apps::execution::capabilities::models::egress::RunRevocation;
 			use reinhardt::db::orm::Model;
@@ -244,9 +263,22 @@ impl ScopeAuthority for ScratchAuthority {
 					run,
 				)
 				.await;
+			let command = if kind == SCRIPT_COMMAND {
+				Some(active_command(&mut *tx, &tenant, run, invocation).await)
+			} else {
+				None
+			};
 			tx.commit().await?;
 			if !revoked.is_empty() {
 				return Err(aidash_application::Error::Forbidden);
+			}
+			// A Script tool reaches only the External services it declares.
+			if let Some(command) = command {
+				services = Some(
+					command
+						.map_err(aidash_application::Error::from)?
+						.external_services(),
+				);
 			}
 			home_ceiling = ceiling.map_err(aidash_application::Error::from)?;
 		}
@@ -256,6 +288,12 @@ impl ScopeAuthority for ScratchAuthority {
 			.ok_or(aidash_application::Error::Unauthorized)?;
 		settings.run_id = if preparation { None } else { Some(run) };
 		settings.allowed_hosts.home_ceiling = home_ceiling;
+		settings.services = services;
+		if kind == SCRIPT_COMMAND {
+			// No Declared Effect names a host, so a Script tool opens none.
+			settings.allowed_hosts.allow_all = false;
+			settings.allowed_hosts.hosts = vec![];
+		}
 		if kind == credentials::BROWSER {
 			// Any host the Agent Browser asks for, held to the Deployment's
 			// off-switch and the Tenant's explicit host list through

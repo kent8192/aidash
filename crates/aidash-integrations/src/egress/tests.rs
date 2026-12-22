@@ -1313,6 +1313,7 @@ fn scope_settings() -> aidash_application::egress::ScopeSettings {
 	use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget, ScopeId};
 	aidash_application::egress::ScopeSettings {
 		run_id: None,
+		services: None,
 		id: ScopeId {
 			tenant: "tenant".into(),
 			node: "node".into(),

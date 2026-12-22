@@ -460,7 +460,8 @@ impl ToolTransport for HttpTools {
 				}
 			}
 			ToolConfig::Script { .. } => Err(Error::Invalid(
-				"script tools execute through the Script tool runner".into(),
+				"a Script tool runs in its Run's Execution Pod, not through a tool transport"
+					.into(),
 			)),
 			_ => Err(Error::Invalid(
 				"tool configuration has no external transport".into(),

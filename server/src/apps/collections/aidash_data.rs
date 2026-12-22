@@ -35,7 +35,7 @@ use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	RunMetadata, Task,
 	app_api::{
-		AidashDataKind, AppCallerKind, AppCallerScope, PlacementScope, validate_notification_link,
+		AidashDataKind, AppCallerKind, AppCallerScope, validate_notification_link,
 		validate_notification_text,
 	},
 	collections::{
@@ -2522,7 +2522,7 @@ async fn record_budget_reads(
 }
 
 fn is_node_scoped(scope: &AppCallerScope, requested_node: Option<&str>) -> bool {
-	requested_node.is_some() || matches!(scope.placement, Some(PlacementScope::Node { .. }))
+	requested_node.is_some() || scope.only_node().is_some()
 }
 
 /// Lists spend and Budget standing within the viewer's view (`aidash:spend`).
@@ -2760,10 +2760,7 @@ pub async fn send_notification(
 	}
 	let id = Uuid::now_v7();
 	let now = Utc::now();
-	let node = scope.placement.as_ref().and_then(|p| match p {
-		PlacementScope::Node { node, .. } => Some(node.as_str().to_owned()),
-		PlacementScope::Tenant { .. } => None,
-	});
+	let node = scope.only_node().map(|node| node.as_str().to_owned());
 	let source_kind = match scope.caller_kind {
 		AppCallerKind::BrowserSession => "browser_session",
 		AppCallerKind::ViewerToken => "viewer_token",

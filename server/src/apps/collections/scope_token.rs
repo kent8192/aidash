@@ -47,6 +47,9 @@ fn valid_caller(claims: &AppTokenClaims) -> bool {
 		AppCallerKind::BrowserSession => false,
 		AppCallerKind::ViewerToken => {
 			claims.app_version_id.is_some()
+				&& claims.app.is_some()
+				&& claims.node.is_none()
+				&& claims.invocation_id.is_none()
 				&& claims
 					.placement
 					.as_ref()
@@ -58,13 +61,18 @@ fn valid_caller(claims: &AppTokenClaims) -> bool {
 		}
 		AppCallerKind::ScriptRun => {
 			claims.run_id.is_some()
+				&& claims.node.is_some()
+				&& claims.invocation_id.is_some()
 				&& claims
 					.script_tool_version
 					.as_ref()
 					.is_some_and(|version| !version.trim().is_empty())
 		}
 		AppCallerKind::InlineScript => {
-			claims.run_id.is_some() && claims.script_tool_version.is_none()
+			claims.run_id.is_some()
+				&& claims.node.is_some()
+				&& claims.invocation_id.is_none()
+				&& claims.script_tool_version.is_none()
 		}
 	}
 }

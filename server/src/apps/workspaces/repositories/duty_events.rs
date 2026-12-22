@@ -865,6 +865,85 @@ pub(crate) async fn resolve_cause(
 	))
 }
 
+/// One event for the Duties that listen to a topic of a Node.
+pub(crate) struct TopicEvent<'a> {
+	pub node: &'a str,
+	pub topic: &'a str,
+	pub key: Option<&'a str>,
+	/// A Duty takes one event with this ID, however often it is sent.
+	pub event_id: Uuid,
+	pub payload: &'a serde_json::Value,
+	pub source: EventSource,
+	pub received_at: DateTime<Utc>,
+	pub storage: StorageCheck,
+}
+
+/// Which Duties took a [`TopicEvent`], and which of them have work to do now.
+#[derive(Debug, Default)]
+pub(crate) struct Delivered {
+	pub receivers: usize,
+	pub wake: Vec<Uuid>,
+}
+
+/// Records `event` for every Duty that listens. A Duty gets no event it caused
+/// itself unless its trigger allows that, and a chain that grew too long is
+/// recorded as skipped. The sender's authority is checked before this.
+pub(crate) async fn deliver_topic(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	event: &TopicEvent<'_>,
+	cause: &EventCause,
+) -> Result<Delivered> {
+	let too_deep = cause.chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
+	let mut delivered = Delivered::default();
+	for sub in topic_subscribers(tx, tenant, event.node, event.topic).await? {
+		if cause.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
+			continue;
+		}
+		// Lock receiving Duties in duty_id order so seq follows commit order per
+		// Duty and latest_per_key cannot race.
+		let Some(duty) = super::duties::load(tx, tenant, sub.duty_id, true).await? else {
+			continue;
+		};
+		delivered.receivers += 1;
+		if has_event_id(tx, tenant, duty.id, event.event_id).await? {
+			continue;
+		}
+		let row = DutyEvent {
+			id: Uuid::now_v7(),
+			duty_id: duty.id,
+			trigger_id: sub.trigger_id,
+			seq: 0,
+			source: event.source,
+			topic: Some(event.topic.to_owned()),
+			event_key: event.key.map(str::to_owned),
+			event_id: event.event_id,
+			cause_task_id: cause.cause_task_id,
+			cause_duty_id: cause.cause_duty_id,
+			chain_depth: cause.chain_depth,
+			redelivered_from: None,
+			attempts: 0,
+			next_retry_at: None,
+			received_at: event.received_at,
+			payload: event.payload.clone(),
+			payload_visible: false,
+			outcome: if too_deep {
+				EventOutcome::Skipped
+			} else {
+				EventOutcome::Pending
+			},
+			reason: too_deep.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
+			task_id: None,
+			router: None,
+		};
+		insert_event(tx, tenant, duty.thread_id, &row, None, event.storage).await?;
+		if !too_deep {
+			delivered.wake.push(duty.id);
+		}
+	}
+	Ok(delivered)
+}
+
 /// Checks whether a non-redelivery row with `(tenant, duty_id, event_id)`
 /// already exists for idempotent `event_emit` replay (#1656 Section H).
 pub(crate) async fn has_event_id(

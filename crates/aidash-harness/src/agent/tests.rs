@@ -308,6 +308,8 @@ struct State {
 	judged_states: Mutex<Vec<Value>>,
 	/// The Duty script the Run executes instead of a model (#1011).
 	duty_script: aidash_domain::duties::scripts::TaskScript,
+	/// How the Script tool call the Run was made for ends (#1657).
+	script_tool: Mutex<Option<Result<Value>>>,
 }
 impl Backend {
 	fn record(&self, name: &'static str) {
@@ -1484,6 +1486,10 @@ impl ExecutionEnvironment for Backend {
 		}
 	}
 
+	async fn run_script_tool(&self, _run: &Run, _invocation: Uuid) -> Result<Value> {
+		self.record("environment.run_script_tool");
+		self.0.script_tool.lock().unwrap().take().unwrap()
+	}
 	async fn poll_operation(&self, _run: &Run, operation: &str, input: Value) -> Result<Value> {
 		if !matches!(operation, "shell_poll" | "document_poll") {
 			return Err(Error::Forbidden);
@@ -2085,6 +2091,7 @@ fn fixture() -> Fixture {
 		approval_evidence: Mutex::new(vec![]),
 		judged_states: Mutex::new(vec![]),
 		duty_script: Default::default(),
+		script_tool: Mutex::new(None),
 	}));
 	Fixture { backend, run }
 }
