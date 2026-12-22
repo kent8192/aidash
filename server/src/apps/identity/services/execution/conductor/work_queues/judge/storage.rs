@@ -353,6 +353,7 @@ pub(super) async fn plan_live_pod_targets(
 }
 
 pub(super) async fn fetch_live_pod_manifests(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	targets: Vec<LivePodTarget>,
 ) -> Result<LivePodManifests> {
@@ -360,7 +361,7 @@ pub(super) async fn fetch_live_pod_manifests(
 	for target in targets {
 		let key = ManifestKey::new(&target.binding, &target.rel);
 		if let std::collections::btree_map::Entry::Vacant(entry) = manifests.entries.entry(key) {
-			entry.insert(inspect_live_pod(f, target).await?);
+			entry.insert(inspect_live_pod(outside, f, target).await?);
 		}
 	}
 	Ok(manifests)
@@ -417,7 +418,11 @@ async fn inspect_work_file(
 	}
 }
 
-async fn inspect_live_pod(f: &Federation, target: LivePodTarget) -> Result<StorageProbe> {
+async fn inspect_live_pod(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	target: LivePodTarget,
+) -> Result<StorageProbe> {
 	let LivePodTarget {
 		tenant,
 		binding,
@@ -438,26 +443,21 @@ async fn inspect_live_pod(f: &Federation, target: LivePodTarget) -> Result<Stora
 		) => return Ok(StorageProbe::Unavailable),
 		Err(error) => return Err(error),
 	};
-	let manifest = match crate::database::provider_io::run_owner(
-		crate::database::provider_io::run_root(async |outside| {
-			runner
-				.file_manifest(
-					outside,
-					&FileManifestRequest {
-						scratch_space_id: space_id.to_string(),
-						root: rel.to_owned(),
-						ignore_files: Vec::new(),
-						exclude: Vec::new(),
-						include: Vec::new(),
-						max_files: Some(2),
-						after: None,
-						missing_ok: true,
-					},
-				)
-				.await
-		}),
-	)
-	.await
+	let manifest = match runner
+		.file_manifest(
+			outside,
+			&FileManifestRequest {
+				scratch_space_id: space_id.to_string(),
+				root: rel.to_owned(),
+				ignore_files: Vec::new(),
+				exclude: Vec::new(),
+				include: Vec::new(),
+				max_files: Some(2),
+				after: None,
+				missing_ok: true,
+			},
+		)
+		.await
 	{
 		Ok(result) => result,
 		Err(error) => return Ok(classify_manifest_error(&error)),

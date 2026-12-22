@@ -168,13 +168,28 @@ impl ToolOperations for Operations {
 		crate::bootstrap::build::offering() != aidash_domain::offering::Offering::Cloud
 	}
 
-	async fn book_trigger(&self, trigger: Uuid) -> Result<Value> {
-		crate::apps::workspaces::services::duty_events::book(&self.0.store, &self.0.run, trigger)
-			.await
-			.map_err(Into::into)
+	async fn book_trigger(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		trigger: Uuid,
+	) -> Result<Value> {
+		crate::apps::workspaces::services::duty_events::book(
+			outside,
+			&self.0.store,
+			&self.0.run,
+			trigger,
+		)
+		.await
+		.map_err(Into::into)
 	}
 
-	async fn duty(&self, key: &str, operation: &str, input: Value) -> Result<Value> {
+	async fn duty(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		operation: &str,
+		input: Value,
+	) -> Result<Value> {
 		if operation == "duty_notify" {
 			// An event leaves for another Node's Duty (#1013); it needs the
 			// Federation transport, not a Duty of this Node.
@@ -188,6 +203,7 @@ impl ToolOperations for Operations {
 		}
 		if operation == "event_emit" {
 			return crate::apps::workspaces::services::duty_events::emit(
+				outside,
 				&self.0.home.federation,
 				&self.0.run,
 				key,
@@ -198,6 +214,7 @@ impl ToolOperations for Operations {
 		}
 		if operation == "event_cancel" {
 			return crate::apps::workspaces::services::duty_events::cancel(
+				outside,
 				&self.0.home.federation,
 				&self.0.run,
 				input,
@@ -206,6 +223,7 @@ impl ToolOperations for Operations {
 			.map_err(Into::into);
 		}
 		crate::apps::workspaces::services::duties::agent_tool(
+			outside,
 			&self.0.home.federation,
 			&self.0.run,
 			key,

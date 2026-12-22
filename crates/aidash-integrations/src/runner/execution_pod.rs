@@ -602,12 +602,12 @@ impl ExecutionPodRuntime for RunnerHttp {
 		}
 		Ok(receipt)
 	}
-	async fn started(&self, _outside: &mut aidash_application::OutsideTx) -> Result<bool> {
+	async fn started(&self, outside: &mut aidash_application::OutsideTx) -> Result<bool> {
 		use aidash_application::scratch::space_base::PodStart;
 		let (Some(directory), Some(bound)) = (&self.directory, &self.placement) else {
 			return Ok(true);
 		};
-		match directory.pod_start(&bound.placement).await? {
+		match directory.pod_start(outside, &bound.placement).await? {
 			PodStart::Running => Ok(true),
 			PodStart::Starting => Ok(false),
 			PodStart::Replaced => Err(ExecutionPodError::Remote {

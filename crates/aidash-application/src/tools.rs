@@ -1083,7 +1083,7 @@ impl Builtin {
 				if let Some(trigger) = input.get("on_trigger") {
 					let trigger: uuid::Uuid = serde_json::from_value(trigger.clone())
 						.map_err(|error| Error::Invalid(error.to_string()))?;
-					ctx.operations.book_trigger(trigger).await?;
+					ctx.operations.book_trigger(outside, trigger).await?;
 				}
 				Ok(
 					json!({"wait_seconds":input["seconds"].as_u64().unwrap_or(300).clamp(1,aidash_domain::run_state::MAX_WAIT_SECONDS)}),
@@ -1210,7 +1210,7 @@ impl Builtin {
 			| "capability_unload"
 			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
-			| "event_emit" | "event_cancel" => ctx.operations.duty(key, self.name, input).await,
+			| "event_emit" | "event_cancel" => ctx.operations.duty(outside, key, self.name, input).await,
 			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
 				.contains(&op)
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)

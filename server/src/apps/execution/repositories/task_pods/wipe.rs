@@ -309,7 +309,7 @@ pub(crate) async fn wipe_thread(
 		settings.task_capacity = None;
 		settings.use_task_placement(&binding);
 		tx.commit().await?;
-		await_running(store, &binding).await?;
+		await_running(outside, store, &binding).await?;
 		let writer = bound_runner(store, tenant, binding.clone()).await?;
 		aidash_application::capabilities::pod::try_ensure_staged(outside, &writer, &settings)
 			.await

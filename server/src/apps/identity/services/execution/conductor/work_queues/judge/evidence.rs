@@ -224,7 +224,7 @@ pub(super) async fn prefetch(
 	)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	storage::fetch_live_pod_manifests(f, targets).await
+	storage::fetch_live_pod_manifests(outside, f, targets).await
 }
 
 /// Never combine the readers' permissions. A fresh access transaction rechecks transitive

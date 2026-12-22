@@ -2,7 +2,7 @@
 //! what each flow made, and one action stops a flow (#1012, ADR 0143).
 use super::*;
 use aidash_server::apps::identity::services::nodes::agent_tool as node_tool;
-use aidash_server::apps::workspaces::services::duties::agent_tool as duty_tool;
+use common::duty_tools::agent_tool as duty_tool;
 use reinhardt::query::{Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query};
 
 /// The fixture's policy with `deny` added: actions refused to `subjects`.

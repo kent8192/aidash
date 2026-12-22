@@ -205,6 +205,8 @@ pub use application::{
 	application_with, application_with_event_streams, application_with_settings,
 	direct_application, native_application, streaming_http_client,
 };
+#[path = "duty_tools.rs"]
+pub mod duty_tools;
 #[path = "peer.rs"]
 mod peer;
 #[path = "federation.rs"]

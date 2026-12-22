@@ -3,8 +3,9 @@
 //! access, the Duty's own Thread and the Agent tools.
 use super::deferred_exposure_tests::scripted_core;
 use super::*;
-use aidash_server::apps::workspaces::services::duties::{agent_tool, pass};
+use aidash_server::apps::workspaces::services::duties::pass;
 use chrono::{DateTime, Duration as Span, Utc};
+use common::duty_tools::agent_tool;
 
 fn definition(title: &str, every_seconds: i64) -> Value {
 	json!({
@@ -1309,7 +1310,7 @@ async fn a_booked_event_wakes_the_run_that_booked_it(#[future] capability_fixtur
 	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
 	let trigger_id: Uuid = serde_json::from_value(trigger["id"].clone()).unwrap();
 	let run = admit(&c).await;
-	aidash_server::apps::workspaces::services::duty_events::book(&c.f.store, &run, trigger_id)
+	common::duty_tools::book(&c.f.store, &run, trigger_id)
 		.await
 		.unwrap();
 	// Act
@@ -2619,7 +2620,7 @@ async fn a_booking_goes_when_its_run_ends(#[future] capability_fixture: CoreFixt
 	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
 	let trigger_id: Uuid = serde_json::from_value(trigger["id"].clone()).unwrap();
 	let run = admit(&c).await;
-	aidash_server::apps::workspaces::services::duty_events::book(&c.f.store, &run, trigger_id)
+	common::duty_tools::book(&c.f.store, &run, trigger_id)
 		.await
 		.unwrap();
 	let driver = c.f.store.pool.fixture_driver();
@@ -2659,7 +2660,7 @@ async fn deleting_a_duty_trigger_invalidates_its_webhook_and_drops_its_bookings(
 	let url = trigger["url"].as_str().unwrap();
 	let secret = trigger["secret"].as_str().unwrap();
 	let run = admit(&c).await;
-	aidash_server::apps::workspaces::services::duty_events::book(&c.f.store, &run, trigger_id)
+	common::duty_tools::book(&c.f.store, &run, trigger_id)
 		.await
 		.unwrap();
 	let bookings = async || -> i64 {
@@ -2749,7 +2750,7 @@ async fn a_successor_takes_over_the_dutys_thread_and_its_bookings_go(
 	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
 	let trigger_id: Uuid = serde_json::from_value(trigger["id"].clone()).unwrap();
 	let run = admit(&c).await;
-	aidash_server::apps::workspaces::services::duty_events::book(&c.f.store, &run, trigger_id)
+	common::duty_tools::book(&c.f.store, &run, trigger_id)
 		.await
 		.unwrap();
 	let driver = c.f.store.pool.fixture_driver();
@@ -3094,9 +3095,7 @@ async fn a_successor_discards_a_booking_already_in_flight(
 		.await
 		.unwrap();
 	let (status, resumed) = {
-		let booking = aidash_server::apps::workspaces::services::duty_events::book(
-			&c.f.store, &run, trigger_id,
-		);
+		let booking = common::duty_tools::book(&c.f.store, &run, trigger_id);
 		tokio::pin!(booking);
 		let booking_pid = tokio::select! {
 			pid = super::lifecycle_tests::wait_for_blocked_connection(driver, blocker_pid) => pid,
@@ -5519,7 +5518,7 @@ async fn out_of_order_booking_wakes_run_and_deleted_trigger_skips_at_head(
 	// Book t_booked on a waiting Run and send an event on t_booked behind t_removed.
 	let run = intake_fixtures::admit_new_run(&c).await;
 	let booked_id: Uuid = serde_json::from_value(t_booked["id"].clone()).unwrap();
-	aidash_server::apps::workspaces::services::duty_events::book(&c.f.store, &run, booked_id)
+	common::duty_tools::book(&c.f.store, &run, booked_id)
 		.await
 		.unwrap();
 	let (s_booked, booked_reply) = send_event(
@@ -5666,7 +5665,7 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 	.await;
 	assert_eq!(topic_trigger["while_busy"], "latest_per_key");
 
-	let emit_k1_old = aidash_server::apps::workspaces::services::duty_events::emit(
+	let emit_k1_old = common::duty_tools::emit(
 		&c.f,
 		&emitter_run,
 		"call-latest-k1-old",
@@ -5674,7 +5673,7 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 	)
 	.await
 	.unwrap();
-	let emit_k2 = aidash_server::apps::workspaces::services::duty_events::emit(
+	let emit_k2 = common::duty_tools::emit(
 		&c.f,
 		&emitter_run,
 		"call-latest-k2",
@@ -5682,7 +5681,7 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 	)
 	.await
 	.unwrap();
-	let emit_unkeyed = aidash_server::apps::workspaces::services::duty_events::emit(
+	let emit_unkeyed = common::duty_tools::emit(
 		&c.f,
 		&emitter_run,
 		"call-latest-none",
@@ -5690,7 +5689,7 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 	)
 	.await
 	.unwrap();
-	let emit_k1_new = aidash_server::apps::workspaces::services::duty_events::emit(
+	let emit_k1_new = common::duty_tools::emit(
 		&c.f,
 		&emitter_run,
 		"call-latest-k1-new",
@@ -6047,7 +6046,7 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 		"resources": {"kinds": ["node"], "ids": [node]},
 	}));
 	common::replace_policy(&c.f.store, "acme", no_use).await;
-	let err = aidash_server::apps::workspaces::services::duty_events::emit(
+	let err = common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-denied",
@@ -6060,7 +6059,7 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 
 	// Emit twice with the same (run.id, call_key) -> shared event_id, exactly 1 row per subscriber.
-	let first = aidash_server::apps::workspaces::services::duty_events::emit(
+	let first = common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-emit-1",
@@ -6069,7 +6068,7 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 	.await
 	.unwrap();
 	assert_eq!(first["receivers"], 2);
-	let replay = aidash_server::apps::workspaces::services::duty_events::emit(
+	let replay = common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-emit-1",
@@ -6135,7 +6134,7 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 	assert_eq!(after_a[0]["task_id"], json!(task_a));
 
 	// Emitting to an unsubscribed topic records 0 receivers without error.
-	let unreceived = aidash_server::apps::workspaces::services::duty_events::emit(
+	let unreceived = common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-unmatched",
@@ -6210,7 +6209,7 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 
 	// Emit a matching payload onto `skip-secrets` while busy AND while node.read still passes:
 	// the skipped row keeps payload_visible = false, so fanout_observation must not match it.
-	let skipped_emit = aidash_server::apps::workspaces::services::duty_events::emit(
+	let skipped_emit = common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-secret-skip",
@@ -6233,7 +6232,7 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 		"skipped hidden-payload topic event must never satisfy an observation wait"
 	);
 
-	let emitted = aidash_server::apps::workspaces::services::duty_events::emit(
+	let emitted = common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-secret",
@@ -6347,7 +6346,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 	.await;
 
 	// Emit external depth-0 event to start Duty's first Task.
-	let root_emit = aidash_server::apps::workspaces::services::duty_events::emit(
+	let root_emit = common::duty_tools::emit(
 		&c.f,
 		&seed_run,
 		"call-depth-0",
@@ -6513,7 +6512,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 		}
 
 		// Self-trigger without allow_own_events creates 0 rows across every step kind.
-		let blocked = aidash_server::apps::workspaces::services::duty_events::emit(
+		let blocked = common::duty_tools::emit(
 			&c.f,
 			&emitter_run,
 			&format!("call-blocked-{expected_hop}"),
@@ -6526,7 +6525,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 		// Finish parent Task so next hop starts cleanly when opted-in event emits.
 		finish_task(&c, parent_task).await;
 
-		let chained = aidash_server::apps::workspaces::services::duty_events::emit(
+		let chained = common::duty_tools::emit(
 			&c.f,
 			&emitter_run,
 			&format!("call-chain-{expected_hop}"),
@@ -6547,7 +6546,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 	let delegated9 = intake_fixtures::admit_child_run(&c, depth8_task).await;
 	finish_task(&c, depth8_task).await;
 
-	let stopped = aidash_server::apps::workspaces::services::duty_events::emit(
+	let stopped = common::duty_tools::emit(
 		&c.f,
 		&delegated9,
 		"call-chain-9",
@@ -6575,7 +6574,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 		deep_parent = child.task_id;
 	}
 	let deep_run = intake_fixtures::admit_child_run(&c, deep_parent).await;
-	let err = aidash_server::apps::workspaces::services::duty_events::emit(
+	let err = common::duty_tools::emit(
 		&c.f,
 		&deep_run,
 		"call-too-deep-walk",
@@ -6600,7 +6599,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 	.await;
 	let orphan_run = intake_fixtures::admit_new_run(&c).await;
 	intake_fixtures::set_task_thread(&c, orphan_run.task_id, orphan_child).await;
-	let unresolved_err = aidash_server::apps::workspaces::services::duty_events::emit(
+	let unresolved_err = common::duty_tools::emit(
 		&c.f,
 		&orphan_run,
 		"call-unresolved-card",
@@ -6641,7 +6640,7 @@ async fn delayed_event_correlation_replaces_cancels_and_fires_once_with_late_res
 	let deadline_b = t0 + Span::seconds(90);
 
 	// Schedule key A, overwrite key A at new deadline, schedule key B.
-	aidash_server::apps::workspaces::services::duty_events::emit(
+	common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-delay-a1",
@@ -6649,7 +6648,7 @@ async fn delayed_event_correlation_replaces_cancels_and_fires_once_with_late_res
 	)
 	.await
 	.unwrap();
-	aidash_server::apps::workspaces::services::duty_events::emit(
+	common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-delay-a2",
@@ -6657,7 +6656,7 @@ async fn delayed_event_correlation_replaces_cancels_and_fires_once_with_late_res
 	)
 	.await
 	.unwrap();
-	let delayed_b = aidash_server::apps::workspaces::services::duty_events::emit(
+	let delayed_b = common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-delay-b",
@@ -6671,21 +6670,15 @@ async fn delayed_event_correlation_replaces_cancels_and_fires_once_with_late_res
 	assert_eq!(intake_fixtures::delayed_event_count(&c).await, 2);
 
 	// Satisfy key alpha before its deadline by cancelling it.
-	let cancel_a = aidash_server::apps::workspaces::services::duty_events::cancel(
-		&c.f,
-		&run,
-		json!({"topic": "deadlines", "key": "alpha"}),
-	)
-	.await
-	.unwrap();
+	let cancel_a =
+		common::duty_tools::cancel(&c.f, &run, json!({"topic": "deadlines", "key": "alpha"}))
+			.await
+			.unwrap();
 	assert_eq!(cancel_a["cancelled"], true);
-	let cancel_again = aidash_server::apps::workspaces::services::duty_events::cancel(
-		&c.f,
-		&run,
-		json!({"topic": "deadlines", "key": "alpha"}),
-	)
-	.await
-	.unwrap();
+	let cancel_again =
+		common::duty_tools::cancel(&c.f, &run, json!({"topic": "deadlines", "key": "alpha"}))
+			.await
+			.unwrap();
 	assert_eq!(cancel_again["cancelled"], false);
 
 	// Before deadline B, nothing fires.
@@ -6718,7 +6711,7 @@ async fn delayed_event_correlation_replaces_cancels_and_fires_once_with_late_res
 	assert!(description.contains("\"deliver_at\":"), "{description}");
 
 	// Late arrival for correlation key beta remains traceable under the same event_key.
-	let late = aidash_server::apps::workspaces::services::duty_events::emit(
+	let late = common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-late-b",
@@ -6890,7 +6883,7 @@ async fn completion_and_watcher_skip_at_storage_limit_and_delayed_events_paginat
 		intake_fixtures::insert_delayed_pad_event(&c, &node, "unused", &format!("pad-{i}"), older)
 			.await;
 	}
-	aidash_server::apps::workspaces::services::duty_events::emit(
+	common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-paged-target",
@@ -6936,7 +6929,7 @@ async fn router_holds_all_events_over_budget_and_topic_keys_trim_within_256_byte
 	intake_fixtures::record_duty_spend(&c, id, 10).await;
 
 	// Point 11: key trims whitespace, blank key becomes Null, >256 bytes fails cleanly.
-	let blank = aidash_server::apps::workspaces::services::duty_events::emit(
+	let blank = common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-blank-key",
@@ -6945,7 +6938,7 @@ async fn router_holds_all_events_over_budget_and_topic_keys_trim_within_256_byte
 	.await
 	.unwrap();
 	assert_eq!(blank["receivers"], 1);
-	let trimmed = aidash_server::apps::workspaces::services::duty_events::emit(
+	let trimmed = common::duty_tools::emit(
 		&c.f,
 		&run,
 		"call-trimmed-key",
@@ -6956,7 +6949,7 @@ async fn router_holds_all_events_over_budget_and_topic_keys_trim_within_256_byte
 	assert_eq!(trimmed["receivers"], 1);
 	let long_key = "k".repeat(257);
 	assert!(
-		aidash_server::apps::workspaces::services::duty_events::emit(
+		common::duty_tools::emit(
 			&c.f,
 			&run,
 			"call-long-key",
@@ -6966,7 +6959,7 @@ async fn router_holds_all_events_over_budget_and_topic_keys_trim_within_256_byte
 		.is_err()
 	);
 	assert!(
-		aidash_server::apps::workspaces::services::duty_events::cancel(
+		common::duty_tools::cancel(
 			&c.f,
 			&run,
 			json!({"topic": "alerts", "key": "k".repeat(257)}),
@@ -7046,7 +7039,7 @@ async fn concurrent_senders_to_distinct_duties_cannot_exceed_retained_bytes_and_
 	intake_fixtures::set_retained_bytes_limit(&c, Some(baseline + 40)).await;
 	let deliver_at = Utc::now() + Span::seconds(60);
 	// Initial delayed payload ~22 bytes.
-	aidash_server::apps::workspaces::services::duty_events::emit(
+	common::duty_tools::emit(
 		&c.f,
 		&run,
 		"delay-quota-1",
@@ -7055,7 +7048,7 @@ async fn concurrent_senders_to_distinct_duties_cannot_exceed_retained_bytes_and_
 	.await
 	.unwrap();
 	// Replacing same key with ~26 bytes (40 total, delta = +4) fits because old bytes are credited under lock.
-	aidash_server::apps::workspaces::services::duty_events::emit(
+	common::duty_tools::emit(
 		&c.f,
 		&run,
 		"delay-quota-2",
@@ -7064,7 +7057,7 @@ async fn concurrent_senders_to_distinct_duties_cannot_exceed_retained_bytes_and_
 	.await
 	.unwrap();
 	// Replacing with > 40 bytes refuses with STORAGE_QUOTA.
-	let over = aidash_server::apps::workspaces::services::duty_events::emit(
+	let over = common::duty_tools::emit(
 		&c.f,
 		&run,
 		"delay-quota-3",

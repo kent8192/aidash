@@ -178,8 +178,19 @@ fn scope() -> TenancyScope {
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance)
 }
 
-/// Poll the Runner once and apply what it saw.
+/// [`poll_with`] on a task that holds no root yet.
 pub(crate) async fn poll(store: &Store) -> Result<()> {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| poll_with(outside, store).await,
+	))
+	.await
+}
+
+/// Poll the Runner once and apply what it saw.
+pub(crate) async fn poll_with(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
 	let _pass = sweep::Pass::start("pod_observations");
 	let (boot, after) = (*CURSOR.lock().expect("cursor")).unwrap_or((Uuid::nil(), 0));
 	// Capture candidates before asking the Runner. An overlapping poll can
@@ -188,10 +199,7 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 	let (pods, layers) = candidates(store).await?;
 	let runner = crate::bootstrap::operation_runner(store)?;
 	let path = format!("/v3/task-pods/observations?boot={boot}&after={after}");
-	let reply = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| runner.request(outside, "GET", &path, None).await,
-	))
-	.await?;
+	let reply = runner.request(outside, "GET", &path, None).await?;
 	let poll: Poll = serde_json::from_value(reply)?;
 	let (Some(observed_at), Some(settled_at)) = (
 		DateTime::<Utc>::from_timestamp(poll.observed_at, 0),

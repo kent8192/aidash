@@ -413,7 +413,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 	/// Books the next event of a Duty Trigger for this Run (#1011, decision
 	/// B): the event then wakes this Run instead of starting a new Task.
-	async fn book_trigger(&self, _trigger: Uuid) -> Result<Value> {
+	async fn book_trigger(&self, _outside: &mut crate::OutsideTx, _trigger: Uuid) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"Duty events are unavailable to this Run".into(),
 		))
@@ -421,7 +421,13 @@ pub trait ToolOperations: Send + Sync {
 	/// A Duty tool call (#1011, ADR 0134). The Home acts for the person at the
 	/// root of the Run's chain and refuses a federated Run and a Run whose
 	/// chain starts at no person.
-	async fn duty(&self, _key: &str, _operation: &str, _input: Value) -> Result<Value> {
+	async fn duty(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_key: &str,
+		_operation: &str,
+		_input: Value,
+	) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"Duties are unavailable to this Run".into(),
 		))

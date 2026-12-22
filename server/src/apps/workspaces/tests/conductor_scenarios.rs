@@ -4327,7 +4327,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 		.run(&TEST_FIXTURE, member)
 		.await
 		.unwrap();
-	let duty = aidash_server::apps::workspaces::services::duties::agent_tool(
+	let duty = common::duty_tools::agent_tool(
 		&scenario.runtime,
 		&worker,
 		"receipt-duty",

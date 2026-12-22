@@ -2050,6 +2050,7 @@ fn refuse_configurator_duty(caller: &str, agent: Option<&EntityRef>) -> Result<(
 /// up Duties too (#1012). Its approval was already decided by that person's
 /// Approval Mode and Approval Rules before the call ran.
 pub async fn agent_tool(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	run: &aidash_domain::Run,
 	key: &str,
@@ -2085,9 +2086,7 @@ pub async fn agent_tool(
 		tenant: tenant.clone(),
 		subject: requester.clone(),
 	};
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			Access::scoped(outside, store, &identity, async |access| {
+	Access::scoped(outside, store, &identity, async |access| {
 				let run_thread = access.thread(run.thread_id).await?;
 				let mut scope = Adapter {
 					access,
@@ -2218,9 +2217,6 @@ pub async fn agent_tool(
 			_ => return Err(Error::Invalid("unknown Duty tool".into())),
 		})
 	})
-	.await
-		},
-	))
 	.await
 }
 

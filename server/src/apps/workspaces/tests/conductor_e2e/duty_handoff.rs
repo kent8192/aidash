@@ -596,7 +596,7 @@ async fn an_event_a_team_member_booked_wakes_the_conductor(
 	assert_ne!(member.id, conductor.id);
 
 	// A member books the next event, then the event arrives.
-	aidash_server::apps::workspaces::services::duty_events::book(
+	common::duty_tools::book(
 		&team.runtime.store,
 		&member,
 		serde_json::from_value(trigger["id"].clone()).unwrap(),
