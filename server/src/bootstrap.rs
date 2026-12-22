@@ -337,6 +337,37 @@ struct EgressGateway {
 	settings: aidash_integrations::egress::GatewaySettings,
 }
 
+/// The App API the gateway forwards Script tool calls to. Unset or blank turns the
+/// route off; a value that is not a plain HTTP(S) origin stops startup.
+fn app_api_address(
+	raw: Option<std::ffi::OsString>,
+) -> Result<Option<aidash_integrations::egress::AppApiAddress>> {
+	let invalid = || {
+		Error::Invalid(
+			"AIDASH_APP_API_URL must be an http or https URL with a host and no credentials, query or fragment"
+				.into(),
+		)
+	};
+	let Some(raw) = raw else { return Ok(None) };
+	let raw = raw.into_string().map_err(|_| invalid())?;
+	if raw.trim().is_empty() {
+		return Ok(None);
+	}
+	let base_url = reqwest::Url::parse(raw.trim()).map_err(|_| invalid())?;
+	if !matches!(base_url.scheme(), "http" | "https")
+		|| base_url.host_str().is_none()
+		|| !base_url.username().is_empty()
+		|| base_url.password().is_some()
+		|| base_url.query().is_some()
+		|| base_url.fragment().is_some()
+	{
+		return Err(invalid());
+	}
+	Ok(Some(aidash_integrations::egress::AppApiAddress {
+		base_url,
+	}))
+}
+
 impl EgressGateway {
 	async fn bind(store: &Store, config: &Config, group: Option<String>) -> Result<Self> {
 		use crate::apps::execution::repositories::scope_egress::{DurableScopes, ScratchAuthority};
@@ -360,11 +391,7 @@ impl EgressGateway {
 			&config.transaction_seed_key,
 		)?
 		.to_vec();
-		let app_api = std::env::var("AIDASH_APP_API_URL")
-			.ok()
-			.filter(|value| !value.trim().is_empty())
-			.and_then(|raw| reqwest::Url::parse(raw.trim()).ok())
-			.map(|base_url| aidash_integrations::egress::AppApiAddress { base_url });
+		let app_api = app_api_address(std::env::var_os("AIDASH_APP_API_URL"))?;
 		Ok(Self {
 			listener: tokio::net::TcpListener::bind(egress.listen).await?,
 			scopes: Arc::new(
@@ -1105,6 +1132,37 @@ async fn runtime_task(
 	})
 }
 
+#[cfg(test)]
+mod app_api_address_tests {
+	use super::app_api_address;
+
+	#[test]
+	fn unset_or_blank_turns_the_route_off() {
+		assert!(app_api_address(None).unwrap().is_none());
+		assert!(app_api_address(Some("  ".into())).unwrap().is_none());
+	}
+
+	#[test]
+	fn a_valid_origin_is_kept() {
+		let address = app_api_address(Some("http://aidash.internal:8080".into()))
+			.unwrap()
+			.unwrap();
+		assert_eq!(address.base_url.as_str(), "http://aidash.internal:8080/");
+	}
+
+	#[test]
+	fn an_invalid_value_stops_startup() {
+		for raw in [
+			"not a url",
+			"ftp://aidash.internal",
+			"http://user:secret@aidash.internal",
+			"http://aidash.internal/?token=1",
+			"http://aidash.internal/#part",
+		] {
+			assert!(app_api_address(Some(raw.into())).is_err(), "{raw}");
+		}
+	}
+}
 #[cfg(test)]
 mod database_failure_tests {
 	use super::*;
