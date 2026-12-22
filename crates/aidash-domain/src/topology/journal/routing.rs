@@ -108,7 +108,17 @@ impl State {
 		for b in applied.bindings.values() {
 			check_pinned_binding(&b.agent, b.model.as_ref())?;
 		}
+		if ConfirmedPlanInput::distinct(applied.confirmed_inputs.iter().copied())
+			!= applied.confirmed_inputs
+		{
+			return Err(invalid("A confirmed plan input is listed twice"));
+		}
 		if let Some(old) = &self.topology {
+			// Delivered inputs cannot be taken back, and items already started
+			// read them from here instead of keeping their own copy (ADR 0249).
+			if old.confirmed_inputs != applied.confirmed_inputs {
+				return Err(invalid("A started Subnode keeps its confirmed plan inputs"));
+			}
 			for p in &old.document.participants {
 				if let Participant::Node { id, node, .. } = p
 					&& self.work.unfinished(id)

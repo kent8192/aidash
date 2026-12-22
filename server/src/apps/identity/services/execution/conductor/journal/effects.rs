@@ -923,6 +923,7 @@ mod tests {
 						("reader".into(), binding.clone()),
 						("collector".into(), binding),
 					]),
+					confirmed_inputs: Default::default(),
 				})),
 				"apply".into(),
 			)
@@ -968,6 +969,7 @@ mod tests {
 					item: "p1".into(),
 					task: item_task.id,
 					budget_refused: false,
+					thread: None,
 				},
 				"dispatch".into(),
 			)

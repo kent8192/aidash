@@ -1,5 +1,7 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+#[path = "conductor/entry_inputs.rs"]
+mod entry_inputs;
 #[path = "conductor/journal.rs"]
 pub(crate) mod journal;
 #[path = "conductor/migration.rs"]
@@ -1706,7 +1708,7 @@ async fn handoff_goal(
 	.await
 }
 
-enum TeamCall<'a> {
+pub(super) enum TeamCall<'a> {
 	/// Only an explicit Conductor apply can depart from a Playbook.
 	PlaybookApply {
 		record: ThreadPlaybooks,
@@ -1716,7 +1718,7 @@ enum TeamCall<'a> {
 	Handoff,
 }
 
-async fn team_operation(
+pub(super) async fn team_operation(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,
@@ -1773,7 +1775,7 @@ async fn team_operation(
 		}
 		return record_receipt(access, run, op, &input, key, output).await;
 	}
-	let mut saved = saved(access, run.thread_id).await?;
+	let saved = saved(access, run.thread_id).await?;
 	if op == "topology_apply" && !input["migration"].is_null() {
 		let current = saved.as_ref().ok_or_else(|| {
 			Error::Refused("Apply an initial Topology before a migration.".into())
@@ -1801,11 +1803,6 @@ async fn team_operation(
 		}
 		_ => false,
 	};
-	if matches!(op, "topology_check" | "topology_apply")
-		&& let Some(state) = &mut saved
-	{
-		work_queues::restore_pinned_documents(state);
-	}
 	if op == "topology_check" {
 		return Ok(migration::preview(saved.as_ref(), &input, &doc, violations));
 	}
@@ -1903,7 +1900,20 @@ async fn team_operation(
 	// Every Topology runs as a team, whatever its size, so a restart hands a
 	// Participant's Task Layer to its replacement the same way (#1384).
 	nodes::require_idle_on_change(access, task, saved.as_ref(), &doc).await?;
-	let output = teams::conduct(access, f, run, task, doc, team, op, &input, key, &[], &[]).await?;
+	let output = teams::conduct(
+		access,
+		f,
+		run,
+		task,
+		doc,
+		team,
+		op,
+		&input,
+		key,
+		&[],
+		entry_inputs::PlanInputsSpec::Preserve,
+	)
+	.await?;
 	if output["revision"].is_number()
 		&& let Some(record) = update
 	{

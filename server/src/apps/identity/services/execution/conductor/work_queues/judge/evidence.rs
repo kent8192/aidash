@@ -113,7 +113,7 @@ fn handoff(
 							&& matches!(r.operation.as_str(), "host_return" | "work_return")
 					}))
 		})?;
-		if let Some(doc) = &exec.document
+		if let Some(doc) = exec.pinned_document()
 			&& !aidash_domain::topology::evidence::reply_route(
 				doc,
 				&exec.entries,
@@ -246,7 +246,7 @@ pub(super) async fn prefetch(
 	for (name, path) in read_back_paths(&runs, &c.output_dir).0 {
 		paths_by_run.entry(name).or_default().push(path);
 	}
-	for requirement in &c.exec.evidence_requirements {
+	for requirement in c.exec.evidence_requirements() {
 		if let Requirement::File { path, participant }
 		| Requirement::ReadBack { path, participant } = requirement
 		{
@@ -334,7 +334,7 @@ pub(super) async fn assemble(
 			return Err(Error::Forbidden);
 		}
 		let commands: Vec<_> = exec
-			.evidence_requirements
+			.evidence_requirements()
 			.iter()
 			.filter_map(|req| match req {
 				Requirement::Command {
@@ -397,7 +397,7 @@ pub(super) async fn assemble(
 			json!({"request_id":id,"sender":reply.sender,"task_id":reply.task,"text":reply.text}),
 		);
 	}
-	let mut packet = packet::assemble(&records, &exec.evidence_requirements, &order)?;
+	let mut packet = packet::assemble(&records, exec.evidence_requirements(), &order)?;
 	if packet.ambiguous {
 		return Err(Error::Forbidden);
 	}
@@ -422,7 +422,7 @@ pub(super) async fn assemble(
 	}
 	packet.omitted += remaining;
 	let mut drafts = Vec::new();
-	for requirement in &exec.evidence_requirements {
+	for requirement in exec.evidence_requirements() {
 		let (observation, who, gap) = match requirement {
 			Requirement::Command { .. } => continue,
 			Requirement::File { path, participant }
@@ -523,7 +523,7 @@ pub(super) async fn assemble(
 			packet.failures.push((who, gap));
 		}
 	}
-	let metadata = json!({"item_task_id":c.item_task_id,"revision":exec.revision,"round":c.judge_round,"generation":exec.judge_generation,
+	let metadata = json!({"item_task_id":c.item_task_id,"revision":exec.pinned().map(|pin| pin.revision),"round":c.judge_round,"generation":exec.judge_generation,
         "attempt":c.attempt,"superseded_requests":exec.correction_links,"sources":sources,"checks":packet.checks,"omitted":packet.omitted,"page_images":images,"verified_read_backs":read_backs});
 	let data = json!({"goal":c.goal,"item_id":c.item_id,"queue":c.queue_name,"participants":c.participants_summary,
         "transcript":{"answer":c.summary,"first_readings":drafts,"outside_replies":replies},
@@ -532,7 +532,7 @@ pub(super) async fn assemble(
 	let fingerprint = digest(&json!([
 		data,
 		packet.digest,
-		exec.evidence_requirements,
+		exec.evidence_requirements(),
 		packet.failures
 	]));
 	let history = json!({"metadata":metadata,"fingerprint":fingerprint});
@@ -550,7 +550,7 @@ mod tests {
 
 	#[test]
 	fn reply_is_bound_to_the_latest_ask_and_both_participant_attempts() {
-		let mut exec = ItemExecution::new("page", 1, BTreeSet::new());
+		let mut exec = ItemExecution::new("page", BTreeSet::new());
 		let check = |exec: &ItemExecution| {
 			handoff(exec, "reviewer", "reader", &HandoffOperation::WorkReturn)
 		};
@@ -651,7 +651,7 @@ mod tests {
 	}
 	#[test]
 	fn forwarded_answer_and_mixed_pass_routes_are_distinct() {
-		let mut exec = ItemExecution::new("p", 1, BTreeSet::new());
+		let mut exec = ItemExecution::new("p", BTreeSet::new());
 		for (op, from, to, id) in [
 			("ask", "a", "b", Some("id")),
 			("pass", "b", "c", None),

@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use reinhardt::query::{
 	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
 // Like the Journal cursor, this follows the physical connection through
@@ -169,6 +169,23 @@ struct Turn {
 	creator: Uuid,
 	after: Option<String>,
 	remaining: usize,
+	/// Queues whose start failed on this wake. Nothing about them is stored, so
+	/// the next evaluation tries them again.
+	failed: BTreeSet<String>,
+}
+
+/// What one start transaction did.
+enum Step {
+	Idle,
+	Started {
+		queue: String,
+		remaining: usize,
+	},
+	/// The transaction rolled back, and only this queue caused it.
+	Failed {
+		queue: String,
+		error: Error,
+	},
 }
 
 impl Turn {
@@ -178,6 +195,7 @@ impl Turn {
 			creator,
 			after: None,
 			remaining: usize::MAX,
+			failed: BTreeSet::new(),
 		}
 	}
 
@@ -190,8 +208,19 @@ impl Turn {
 		// Retry only this start on a Journal sequence conflict. A committed
 		// prefix, including evaluation, can never enter the retry closure.
 		let next = batch::retry!(async { self.start_one(f, scope, evaluation).await }).await?;
-		let Some((queue, remaining)) = next else {
-			return Ok(false);
+		let (queue, remaining) = match next {
+			Step::Idle => return Ok(false),
+			Step::Started { queue, remaining } => (queue, remaining),
+			Step::Failed { queue, error } => {
+				tracing::warn!(
+					card = %self.root,
+					%queue,
+					%error,
+					"Work Queue start deferred until the next evaluation"
+				);
+				self.failed.insert(queue);
+				return Ok(true);
+			}
 		};
 		self.after = Some(queue);
 		// Concurrent new arrivals have their own wakes. Bound this wake to
@@ -206,23 +235,24 @@ impl Turn {
 		f: &Federation,
 		scope: &TenancyScope,
 		evaluation: Option<DateTime<Utc>>,
-	) -> Result<Option<(String, usize)>> {
+	) -> Result<Step> {
 		let creator = match f.store.run(scope, self.creator).await {
 			Ok(run) => run,
-			Err(Error::NotFound(_)) => return Ok(None),
+			Err(Error::NotFound(_)) => return Ok(Step::Idle),
 			Err(e) => return Err(e),
 		};
 		let Some(mut access) = super::pass_access(&f.store, &creator, evaluation.is_some()).await?
 		else {
-			return Ok(None);
+			return Ok(Step::Idle);
 		};
+		let mut culprit = None;
 		let work = native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
 			if !super::teams::lock_open_root(&mut access, self.root).await? {
-				return Ok(None);
+				return Ok(Step::Idle);
 			}
 			let Some(mut state) = super::super::saved(&mut access, self.root).await? else {
-				return Ok(None);
+				return Ok(Step::Idle);
 			};
 			if state.runtime.stopped.is_some()
 				|| state.state.stopped.is_some()
@@ -230,20 +260,20 @@ impl Turn {
 				|| state.state.finished()
 				|| state.runtime.conductor != Some(self.creator)
 			{
-				return Ok(None);
+				return Ok(Step::Idle);
 			}
 			let mut queues: Vec<_> = state
 				.runtime
 				.queues
 				.iter()
-				.filter(|(_, q)| has_work(q))
+				.filter(|(name, q)| !self.failed.contains(*name) && has_work(q))
 				.map(|(name, _)| name.clone())
 				.collect();
 			if queues.is_empty() {
-				return Ok(None);
+				return Ok(Step::Idle);
 			}
 			let Some(subnode) = state.subnode else {
-				return Ok(None);
+				return Ok(Step::Idle);
 			};
 			// A wake carries no authority. Lock the real creator before the Subnode,
 			// then reread the Run while both records are still protected.
@@ -252,11 +282,11 @@ impl Turn {
 			if locked.creator_run_id != self.creator
 				|| locked.state != aidash_domain::subnodes::State::Active
 			{
-				return Ok(None);
+				return Ok(Step::Idle);
 			}
 			let creator = super::RunInput::read_run(&mut **access.tx, self.creator).await?;
 			if crate::apps::execution::services::input_ledger::closing(&creator) {
-				return Ok(None);
+				return Ok(Step::Idle);
 			}
 			if let Some(after) = &self.after {
 				let offset = queues.partition_point(|name| name <= after);
@@ -268,24 +298,48 @@ impl Turn {
 					self.root, self.creator, state.state.sequence
 				);
 				let now = evaluation.map_or_else(Utc::now, |at| at.max(Utc::now()));
-				if !dispatch_queue_batch_at(&mut access, f, &mut state, &creator, &queue, &key, now)
-					.await?
-					.is_empty()
+				let started = match dispatch_queue_batch_at(
+					&mut access,
+					f,
+					&mut state,
+					&creator,
+					&queue,
+					&key,
+					now,
+				)
+				.await
 				{
+					Ok(started) => started,
+					Err(error) => {
+						culprit = Some(queue);
+						return Err(error);
+					}
+				};
+				if !started.is_empty() {
 					let remaining = state
 						.runtime
 						.queues
-						.values()
-						.filter(|q| !q.capacity_waiting && !q.state.window_full())
-						.map(runnable)
+						.iter()
+						.filter(|(name, q)| {
+							!self.failed.contains(*name)
+								&& !q.capacity_waiting && !q.state.window_full()
+						})
+						.map(|(_, q)| runnable(q))
 						.sum();
-					return Ok(Some((queue, remaining)));
+					return Ok(Step::Started { queue, remaining });
 				}
 			}
-			Ok(None)
+			Ok(Step::Idle)
 		});
 		let result = super::during_pass(evaluation.is_some(), work).await;
 		let result = batch::finish(&mut **access.tx, result).await;
-		access.finish(result).await
+		// The error still reaches `finish`, so everything this turn wrote rolls
+		// back before a sibling queue gets its own transaction.
+		match (access.finish(result).await, culprit) {
+			(Err(error), Some(queue)) if !batch::requires_rollback(&error) => {
+				Ok(Step::Failed { queue, error })
+			}
+			(result, _) => result,
+		}
 	}
 }

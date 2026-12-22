@@ -2005,14 +2005,14 @@ fn matches_snapshot(state: &Saved, c: &JudgeCandidate) -> bool {
 		&& rec.child_task_id == Some(c.item_task_id)
 		&& rec.attempts.max(1) == c.attempt
 		&& rec.output_dir == c.output_dir
-		&& exec.revision == c.exec.revision
+		// One Item Task keeps one pin: its document and evidence cannot differ.
+		&& exec.pinned().map(|pin| pin.item_task_id) == c.exec.pinned().map(|pin| pin.item_task_id)
 		&& exec.phase == c.exec.phase
 		&& exec.judge_until.is_some()
 		&& c.exec.judge_until.is_some()
 		&& exec.judge_generation == c.exec.judge_generation
 		&& exec.judge_not_yet_attempts == c.judge_round
 		&& exec.next_seq == c.exec.next_seq
-		&& exec.evidence_requirements == c.exec.evidence_requirements
 		&& exec.participant_outputs == c.exec.participant_outputs
 		&& exec.output_sources == c.exec.output_sources
 		&& exec.participants.len() == c.exec.participants.len()
@@ -2363,7 +2363,7 @@ fn reopen_progress_on_not_yet(
 	if not_yet_attempt >= MAX_JUDGE_NOT_YET {
 		return NotYetOutcome::Exceed;
 	}
-	let doc = prog.document.as_ref().unwrap_or(fallback_doc).clone();
+	let doc = exec_ro.pinned_document().unwrap_or(fallback_doc).clone();
 	let feedback = format!(
 		"Goal check returned not_yet for Work Queue {:?} item {:?}: {}\nPlease resolve and pass or return your final result.",
 		queue_name, item_id, reason
@@ -3094,7 +3094,7 @@ async fn apply_judgment_once(
 #[path = "judge/tests"]
 mod tests {
 	mod judge_recovery;
-	use super::super::{JournalChange, sync_queues};
+	use super::super::{JournalChange, fixtures, sync_queues};
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use crate::domain::TaskStatus;
@@ -3178,8 +3178,8 @@ mod tests {
 			.members
 			.retain(|m| m != "reviewer");
 
-		let mut exec = ItemExecution::new("page-1", 1, BTreeSet::from(["reader".to_owned()]));
-		exec.document = Some(pinned_doc);
+		let mut exec = ItemExecution::new("page-1", BTreeSet::from(["reader".to_owned()]));
+		fixtures::start(&mut exec, fixtures::pin(&pinned_doc));
 		exec.phase = ItemPhase::ReadyToJudge;
 		exec.last_exit_participant = Some("reviewer".to_owned());
 
@@ -3246,7 +3246,7 @@ mod tests {
 			attempt: 1,
 			judge_round: 0,
 			goal: Some("Verify".into()),
-			exec: ItemExecution::new("page-1", 1, BTreeSet::new()),
+			exec: ItemExecution::new("page-1", BTreeSet::new()),
 			output_dir: String::new(),
 			root: Uuid::new_v4(),
 			creator_run_id: Uuid::new_v4(),
@@ -3546,7 +3546,7 @@ mod tests {
 			("completed", ItemPhase::Completed),
 			("folding", ItemPhase::AwaitingFold),
 		] {
-			let mut exec = ItemExecution::new(id, 1, BTreeSet::from(["reader".to_owned()]));
+			let mut exec = ItemExecution::new(id, BTreeSet::from(["reader".to_owned()]));
 			exec.phase = phase;
 			q.executions.insert(id.into(), exec);
 		}
@@ -3766,9 +3766,9 @@ mod tests {
 				],
 			)
 			.unwrap();
-		q_state.bind_child_task("p_future", t_future);
-		q_state.bind_child_task("p_exhausted", t_exhausted);
-		q_state.bind_child_task("p_due", t_due);
+		q_state.bind_child_task("p_future", t_future, None);
+		q_state.bind_child_task("p_exhausted", t_exhausted, None);
+		q_state.bind_child_task("p_due", t_due, None);
 		q_state.items.get_mut("p_future").unwrap().status = QueueItemStatus::Running;
 		q_state.items.get_mut("p_exhausted").unwrap().status = QueueItemStatus::Pending;
 		q_state.items.get_mut("p_exhausted").unwrap().judgment_hold = true;
@@ -3781,7 +3781,7 @@ mod tests {
 			("p_exhausted", ItemPhase::JudgmentHold),
 			("p_due", ItemPhase::ReadyToJudge),
 		] {
-			let mut exec = ItemExecution::new(id, 1, BTreeSet::from(["reader".to_owned()]));
+			let mut exec = ItemExecution::new(id, BTreeSet::from(["reader".to_owned()]));
 			exec.phase = phase;
 			q_rt.executions.insert(id.into(), exec);
 		}
@@ -4097,6 +4097,7 @@ mod tests {
 							("reviewer".into(), binding.clone()),
 							("collector".into(), binding),
 						]),
+						confirmed_inputs: Default::default(),
 					},
 				)),
 				"topo-1".into(),
@@ -4171,6 +4172,7 @@ mod tests {
 						item: id.into(),
 						task: tid,
 						budget_refused: false,
+						thread: None,
 					},
 					format!("dispatch-{id}"),
 					None,

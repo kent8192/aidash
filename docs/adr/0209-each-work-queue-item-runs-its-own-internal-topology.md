@@ -4,6 +4,8 @@ status: accepted
 
 # Each Work Queue Item runs its own internal Topology
 
+[ADR 0249](0249-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) pins each attempt's `PinnedRevision` at `ItemDispatched`, reads immutable confirmed plan inputs from `AppliedTopology`, defers their Run Input admission past Independent Reading isolation, and places queues in Authority Hold on deferred revocation.
+
 In the [OCR pilot](https://github.com/kent8192/aidash/issues/1536), two Readers read their pages. Neither could ask its Reviewer. Validation accepted the link, but the team had no delivered work for either Reader. A single shared inbox would let the first Reader consume the second page's review.
 
 ## Decisions agreed on 2026-12-12

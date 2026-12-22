@@ -1,13 +1,15 @@
 //! First readings are committed privately before normal Work, files and tools are delivered.
 use super::*;
-use aidash_domain::topology::{EvidenceRequirement, work_queue::execution::FirstReading};
+use aidash_domain::topology::{
+	EvidenceRequirement, journal::ItemExecutionProgress, work_queue::execution::FirstReading,
+};
 use aidash_domain::{
 	media::{IndependentReadingReceipt, MediaSourceRef},
 	topology::EvidenceSource,
 };
 
 pub(super) fn pages(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource, u32)> {
-	exec.evidence_requirements
+	exec.evidence_requirements()
 		.iter()
 		.filter_map(|req| match req {
 			EvidenceRequirement::IndependentReading {
@@ -46,7 +48,7 @@ pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
 }
 fn still_waiting(exec: &ItemExecution, readings: &[FirstReading], who: &str) -> bool {
 	!pages(exec, who).is_empty()
-		&& exec.evidence_requirements.iter().any(|req| match req {
+		&& exec.evidence_requirements().iter().any(|req| match req {
 			EvidenceRequirement::IndependentReading {
 				source,
 				page,
@@ -60,9 +62,9 @@ fn still_waiting(exec: &ItemExecution, readings: &[FirstReading], who: &str) -> 
 
 /// Only admit readers proven reachable by a mandatory route at validation. This initial
 /// delivery carries no work, answers, predecessor files or authority to Pass.
-pub(super) fn stage(prog: &mut aidash_domain::topology::journal::ItemExecutionProgress) {
+pub(super) fn stage(prog: &mut ItemExecutionProgress, requirements: &[EvidenceRequirement]) {
 	let mut readers = BTreeSet::new();
-	for req in &prog.evidence_requirements {
+	for req in requirements {
 		if let EvidenceRequirement::IndependentReading { participants, .. } = req {
 			readers.extend(participants.iter().cloned());
 		}
@@ -206,22 +208,29 @@ pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-	use super::*;
+	use super::{super::fixtures, *};
 	use IndependentReadingReceipt::*;
 	use aidash_domain::media::{PageImageOrigin, PageImageSelection};
 	#[test]
 	fn both_readers_must_commit_both_pages_before_release() {
-		let mut exec = ItemExecution::new("item", 1, BTreeSet::new());
+		let mut exec = ItemExecution::new("item", BTreeSet::new());
+		let document = serde_json::from_value(json!({
+			"participants": [], "threads": [], "entry_points": [], "exit_points": [],
+			"why_entry_exit": "Readings only"
+		}))
+		.unwrap();
+		let mut pin = fixtures::pin(&document);
 		let node = "able-oak-abcd1234";
 		let path = "book.pdf";
 		for page in [1, 2] {
-			exec.evidence_requirements
+			pin.evidence_requirements
 				.push(EvidenceRequirement::IndependentReading {
 					source: EvidenceSource::Bound(MediaSourceRef::drive(node, path).unwrap()),
 					participants: vec!["a".into(), "b".into()],
 					page,
 				});
 		}
+		fixtures::start(&mut exec, pin);
 		for who in ["a", "b"] {
 			exec.participants.insert(
 				who.into(),

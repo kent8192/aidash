@@ -81,6 +81,7 @@ async fn queue_card(database: &DatabaseFixture, entries: &[&str]) -> (Store, Ten
 				links: Default::default(),
 				bindings: Default::default(),
 				limits: Default::default(),
+				confirmed_inputs: Default::default(),
 			})),
 			"apply".into(),
 		)
@@ -223,6 +224,7 @@ async fn retry_failed_item(database: DatabaseFixture) {
 		item: item.clone(),
 		task,
 		budget_refused: false,
+		thread: None,
 	};
 	state
 		.change_in(&store, &mut *tx, dispatch(task.id), "first".into())
@@ -276,8 +278,8 @@ async fn retry_failed_item(database: DatabaseFixture) {
 	let attempt = state.state.current_attempt("pages", &item).unwrap();
 	assert_eq!((attempt.item_task, attempt.attempt), (replacement, 2));
 	assert_ne!(
-		item_task_key("k", "pages", &item, 1, 0),
-		item_task_key("k", "pages", &item, 2, 0)
+		item_task_key("k", "pages", &item, 1, 0, None),
+		item_task_key("k", "pages", &item, 2, 0, None)
 	);
 }
 
@@ -285,7 +287,6 @@ async fn retry_failed_item(database: DatabaseFixture) {
 fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 	let mut progress = ItemExecutionProgress::from_execution(&ItemExecution::new(
 		"page",
-		1,
 		BTreeSet::from(["reader".into()]),
 	));
 	let source = Uuid::new_v4();

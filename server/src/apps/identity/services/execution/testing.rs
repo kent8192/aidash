@@ -265,6 +265,60 @@ impl super::StepAuthority {
 		Ok(receipt)
 	}
 
+	/// Apply the current Topology of `subnode` again through the tool's own
+	/// path, with the Conductor of that Subnode as the caller. The caller has no
+	/// Task Plan there, so it cannot name the confirmed inputs (ADR 0249).
+	#[doc(hidden)]
+	pub async fn reapply_subnode(
+		&self,
+		f: &Federation,
+		run: &Run,
+		subnode: Uuid,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		use crate::apps::execution::models::subnode_journal::batch;
+		let mut lease = self.0.access.write().await;
+		super::refresh_access_for_run(&mut lease, &f.store, run).await?;
+		let result = batch::scope(async {
+			crate::authorization::catalog::list_in(&mut lease, &Default::default()).await?;
+			let mut access = Access::under_lease(&lease).await?;
+			batch::begin(&mut **access.tx).await?;
+			let result = async {
+				let saved = conductor::journal::read(&mut **access.tx, subnode)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				let task = crate::apps::workspaces::repositories::conducted::latest_root(
+					&mut access,
+					subnode,
+				)
+				.await?
+				.ok_or(Error::Forbidden)?;
+				let mut caller = run.clone();
+				caller.thread_id = subnode;
+				let input = serde_json::json!({
+					"revision": saved.revision,
+					"document": serde_json::to_string(&saved.document)?,
+				});
+				conductor::team_operation(
+					&mut access,
+					f,
+					&caller,
+					&task,
+					conductor::TeamCall::Tool("topology_apply"),
+					input,
+					key,
+				)
+				.await
+			}
+			.await;
+			let result = batch::finish(&mut **access.tx, result).await;
+			access.finish(result).await
+		})
+		.await;
+		lease.suspend().await?;
+		result
+	}
+
 	/// `task_plan_read` preparation (`plan::view`) under the Run's lease,
 	/// excluding tool dispatch and receipt persistence.
 	#[doc(hidden)]
@@ -332,6 +386,17 @@ pub async fn work_queue_settle_ready_items(
 ) -> Result<()> {
 	conductor::work_queues::judge::settle_ready_items(f, scope, root_thread_id, nonblocking_lock)
 		.await
+}
+
+/// `Federation::run_message_limit`, read as a Work Queue delivery reads it: on
+/// one open transaction, where a second connection is refused (ADR 0249).
+#[doc(hidden)]
+pub async fn message_limit_in_transaction(f: &Federation, run: &Run) -> Result<usize> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let limit = crate::database::native::borrowed(f.message_limit_in(&mut *tx, run)).await?;
+	tx.commit().await?;
+	Ok(limit)
 }
 
 /// Exercise Graph View reads with a resolved remote Participant and physical links.

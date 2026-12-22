@@ -2,6 +2,8 @@
 
 Decided on 2026-12-17 in #1846 and #1849. This supersedes in part [ADR 0193](0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md): the host-assigned output prefix `/work/queues/<queue>/<item_id>/` and the circuit breaker that cancelled the rest of the queue. It keeps the Fold Scope of [ADR 0180](0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md) and the Item Task of [ADR 0209](0209-each-work-queue-item-runs-its-own-internal-topology.md).
 
+[ADR 0249](0249-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) adds Authority Hold as a separate hold for confirmed-input revocations so they do not depend on Breaker Hold's pre-first-success rule.
+
 ## Context
 
 In the #1818 OCR benchmark, Reader Participants wrote their text under `/work/queues/<queue>/<item>/`. That prefix sat outside the Fold Scope, which covers a Task's own `threads/` and `duties/` folders, `shared/` and plugin data. A warning from #1448 told the Readers their output would not reach the Space Base. Some moved their output elsewhere and some abandoned it, so the Judge found nothing to read. Failed Tasks do not Fold, so the failed items kept their captures in their Task Layers only. After the first five items failed, the circuit breaker cancelled the remaining 929 items.

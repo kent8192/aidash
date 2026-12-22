@@ -26,7 +26,6 @@ impl State {
 			| QueueDelivered { queue, .. }
 			| JudgmentHold { queue, .. }
 			| ItemDispatched { queue, .. }
-			| Taken { queue, .. }
 			| Settled { queue, .. }
 			| Evaluated { queue, .. }
 			| LimitChanged { queue, .. }
@@ -134,8 +133,7 @@ impl State {
 					.map_err(Refusal::Invalid)?;
 				q.state.set_source_task(&ids, *source);
 				q.wave_waiters.insert(wave, None);
-				let mut exec =
-					initial_execution(&q.state.items[&item.item_id], self.revision as i64);
+				let mut exec = initial_execution(&q.state.items[&item.item_id]);
 				exec.initial_work = initial_work.as_deref().cloned();
 				q.executions.insert(item.item_id.clone(), exec);
 			}
@@ -290,6 +288,14 @@ impl State {
 				if !self.used_tasks.insert(*task) {
 					return Err(Refusal::DuplicateTask);
 				}
+				let pin = pin_revision(
+					self.topology.as_ref().ok_or(Refusal::Unlinked)?,
+					self.revision,
+					&self.playbook_instructions,
+					q.state.items.get(item).ok_or(Refusal::UnknownItem)?,
+					name,
+					*task,
+				)?;
 				q.state.bind_child_task(item, *task, *thread);
 				// Keep prior bindings on their attempt for late Run acknowledgements.
 				// They cannot receive work or contribute evidence on the new Task.
@@ -297,40 +303,14 @@ impl State {
 					&& let Some(exec) = q.executions.get_mut(item)
 				{
 					if exec.phase.is_terminal() {
-						let rev = exec.revision;
-						exec.retry(rev);
+						exec.retry();
 					}
 					exec.participants.clear();
 					exec.judge_until = None;
 					exec.judge_not_yet_attempts = 0;
 					exec.last_error = None;
 				}
-				start_attempt(q, item, *task);
-				q.last_evaluated_at.get_or_insert(now);
-			}
-			Taken {
-				tasks,
-				budget_refused,
-				thread,
-				..
-			} => {
-				let ids = q.state.next_dispatch_batch(DispatchAdmission {
-					budget_refused: *budget_refused,
-					capacity_waiting: q.capacity_waiting,
-					now,
-				});
-				if ids.is_empty() || !ids.iter().eq(tasks.keys()) {
-					return Err(Refusal::Invalid(
-						"Dispatch batch differs from queue admission".into(),
-					));
-				}
-				for (item, task) in tasks {
-					if !self.used_tasks.insert(*task) {
-						return Err(Refusal::DuplicateTask);
-					}
-					q.state.bind_child_task(item, *task, *thread);
-					start_attempt(q, item, *task);
-				}
+				start_attempt(q, item, pin);
 				q.last_evaluated_at.get_or_insert(now);
 			}
 			Readmitted {
@@ -499,8 +479,8 @@ impl State {
 				let doc = q
 					.executions
 					.get(item)
-					.and_then(|exec| exec.document.as_ref())
-					.unwrap_or(doc);
+					.and_then(execution::ItemExecution::pinned_document)
+					.ok_or(Refusal::StaleHolder)?;
 				let slot = queued_slots(doc)
 					.into_iter()
 					.find(|s| s.queue == *name)
@@ -555,10 +535,7 @@ impl State {
 				} else {
 					execution::ItemParticipantKind::Agent
 				};
-				let exec = q
-					.executions
-					.entry(item.clone())
-					.or_insert_with(|| initial_execution(row, self.revision as i64));
+				let exec = q.executions.get_mut(item).ok_or(Refusal::StaleHolder)?;
 				exec.participants
 					.entry(participant.clone())
 					.and_modify(|p| {
@@ -685,12 +662,7 @@ impl State {
 				if row.attempts != *attempt {
 					return Err(Refusal::StaleHolder);
 				}
-				let entries = row.entries.clone();
-				let rev = self.revision as i64;
-				let exec = q
-					.executions
-					.entry(item.clone())
-					.or_insert_with(|| execution::ItemExecution::new(item.clone(), rev, entries));
+				let exec = q.executions.get_mut(item).ok_or(Refusal::StaleHolder)?;
 				exec.phase = *phase;
 				if *phase == execution::ItemPhase::WaitingForCorrection {
 					if let Some(row) = q.state.items.get_mut(item) {
@@ -750,6 +722,7 @@ impl State {
 						ResumeRefusal::PersonRequired => Refusal::PersonRequired,
 						ResumeRefusal::NotHeld => Refusal::Invalid(refusal.message().into()),
 					})?;
+				q.release_ended_pins();
 			}
 			_ => return Err(Refusal::UnknownQueue),
 		}
@@ -779,6 +752,9 @@ impl State {
 			i.attempts
 		};
 		outcome.settle_item(&mut q.state, item)?;
+		// A capacity return unbinds this Item Task, and a success can reopen
+		// the failed items of a Breaker Hold.
+		q.release_ended_pins();
 		if !matches!(outcome, Outcome::CapacityReturned) {
 			q.settled_trees.push((task, now));
 		}
@@ -893,6 +869,22 @@ impl State {
 }
 
 impl Queue {
+	/// An item bound to no Item Task starts a new attempt next, so it follows
+	/// the latest revision again until that dispatch pins one (ADR 0249).
+	fn release_ended_pins(&mut self) {
+		for (id, exec) in &mut self.executions {
+			if exec.pinned().is_some()
+				&& self
+					.state
+					.items
+					.get(id)
+					.is_some_and(|row| row.child_task_id.is_none())
+			{
+				exec.unstart();
+			}
+		}
+	}
+
 	fn correction_ready(&self, item: &str) -> bool {
 		self.executions.get(item).is_some_and(|exec| {
 			exec.phase == execution::ItemPhase::WaitingForCorrection
@@ -915,11 +907,10 @@ impl Queue {
 	}
 }
 
-// A participant binding may precede the first progress delta. Materialize
-// its execution from the journaled item so later metadata keeps the binding.
-fn initial_execution(row: &QueueItemRecord, revision: i64) -> execution::ItemExecution {
-	let mut exec =
-		execution::ItemExecution::new(row.item_id.clone(), revision, row.entries.clone());
+// A dispatch may precede the first progress delta. Materialize its execution
+// from the journaled item so later metadata keeps the attempt.
+fn initial_execution(row: &QueueItemRecord) -> execution::ItemExecution {
+	let mut exec = execution::ItemExecution::new(row.item_id.clone(), row.entries.clone());
 	exec.phase = match row.status {
 		QueueItemStatus::Pending if row.judgment_hold => execution::ItemPhase::JudgmentHold,
 		QueueItemStatus::Pending if row.awaiting_correction => {
@@ -938,15 +929,56 @@ fn initial_execution(row: &QueueItemRecord, revision: i64) -> execution::ItemExe
 	exec
 }
 
-fn start_attempt(q: &mut Queue, item: &str, task: Uuid) {
+/// Everything a new attempt runs with, read from the revision in force now.
+fn pin_revision(
+	applied: &AppliedTopology,
+	revision: u64,
+	playbook_instructions: &BTreeMap<String, String>,
+	row: &QueueItemRecord,
+	queue: &str,
+	item_task_id: Uuid,
+) -> Result<execution::PinnedRevision, Refusal> {
+	let slot = applied
+		.document
+		.load_balancing
+		.iter()
+		.find(|slot| slot.queue == queue)
+		.ok_or(Refusal::UnknownQueue)?;
+	Ok(execution::PinnedRevision {
+		item_task_id,
+		revision,
+		document: applied.document.without_sources(),
+		bindings: members_of(slot, &applied.bindings),
+		playbook_instructions: members_of(slot, playbook_instructions),
+		evidence_requirements: slot
+			.effective_evidence(&row.spec)
+			.map_err(Refusal::Invalid)?,
+	})
+}
+
+fn members_of<T: Clone>(
+	slot: &crate::topology::LoadBalancing,
+	all: &BTreeMap<String, T>,
+) -> BTreeMap<String, T> {
+	all.iter()
+		.filter(|(id, _)| slot.members.contains(*id))
+		.map(|(id, value)| (id.clone(), value.clone()))
+		.collect()
+}
+
+fn start_attempt(q: &mut Queue, item: &str, pin: execution::PinnedRevision) {
+	let row = &q.state.items[item];
 	Queue::bind_attempt(
 		q.attempts.entry(item.to_owned()).or_default(),
-		q.state.items[item].attempts,
-		task,
+		row.attempts,
+		pin.item_task_id,
 	);
-	if let Some(exec) = q.executions.get_mut(item) {
-		exec.phase = execution::ItemPhase::Running;
-	}
+	let exec = q
+		.executions
+		.entry(item.to_owned())
+		.or_insert_with(|| initial_execution(row));
+	exec.phase = execution::ItemPhase::Running;
+	exec.start_attempt(pin);
 }
 
 impl Outcome {
@@ -1007,32 +1039,14 @@ impl Outcome {
 }
 
 impl State {
-	pub(super) fn advance_items(
-		&mut self,
-		progress: &ItemProgress,
-		now: DateTime<Utc>,
-	) -> Result<(), Refusal> {
+	pub(super) fn advance_items(&mut self, progress: &ItemProgress) -> Result<(), Refusal> {
 		if progress.revision != self.revision {
 			return Err(Refusal::StaleHolder);
 		}
 		if self.stopped.is_some() && progress.work.as_ref().is_some_and(|work| !work.is_empty()) {
 			return Err(Refusal::Stopped);
 		}
-		match &progress.queues {
-			QueueDeltas::Legacy(queues) if !queues.is_empty() => {
-				if self.stopped.is_some() {
-					return Err(Refusal::Stopped);
-				}
-				if self.requires_lifecycle_writer() {
-					return Err(Refusal::Invalid(
-						"Legacy item state after lifecycle records".into(),
-					));
-				}
-				self.advance_legacy(queues, now)?;
-			}
-			QueueDeltas::Legacy(_) => {}
-			QueueDeltas::Progress(queues) => self.advance_progress(queues)?,
-		}
+		self.advance_progress(&progress.queues)?;
 		if let Some(work) = &progress.work {
 			self.work.clone_from(work);
 		}
@@ -1048,125 +1062,8 @@ impl State {
 		Ok(())
 	}
 
-	/// A legacy delta can introduce items and replace executions.
-	fn advance_legacy(
-		&mut self,
-		queues: &BTreeMap<String, Queue>,
-		now: DateTime<Utc>,
-	) -> Result<(), Refusal> {
-		let mut settled = false;
-		let slots = std::cell::OnceCell::new();
-		let current_slots = |doc: &Topology| {
-			slots.get_or_init(|| {
-				queued_slots(doc)
-					.into_iter()
-					.map(|slot| (slot.queue.clone(), slot))
-					.collect::<BTreeMap<_, _>>()
-			})
-		};
-		for (name, delta) in queues {
-			if !delta.attempts.is_empty() {
-				return Err(Refusal::StaleHolder);
-			}
-			// A failed transition always discards its working state. Move the
-			// existing maps so a one-item event never clones its siblings.
-			let prior = self.queues.remove(name).ok_or(Refusal::UnknownQueue)?;
-			if &delta.state.queue != name || delta.state.wave_counter < prior.state.wave_counter {
-				return Err(Refusal::StaleHolder);
-			}
-			if prior.state.stopped && !delta.state.stopped {
-				return Err(Refusal::Stopped);
-			}
-			let mut next = delta.clone();
-			next.attempts = prior.attempts;
-			let mut records = prior.state.items;
-			let mut executions = prior.executions;
-			for (id, row) in std::mem::take(&mut next.state.items) {
-				let old = records.get(&id);
-				if row.item_id != id
-					|| old.is_some_and(|o| {
-						o.wave != row.wave || o.status.is_terminal() && o.status != row.status
-					}) {
-					return Err(Refusal::StaleHolder);
-				}
-				if old.is_none() {
-					let slot = current_slots(self.document()?)
-						.get(name)
-						.ok_or(Refusal::UnknownQueue)?;
-					if row.entries.is_empty()
-						|| !row.entries.is_subset(&slot.entries)
-						|| !row.entries.contains(&row.entry)
-					{
-						return Err(Refusal::Unlinked);
-					}
-					if row
-						.entries
-						.iter()
-						.any(|e| self.inactive_participants.contains(e))
-					{
-						return Err(Refusal::Stopped);
-					}
-				}
-				if let Some(task) = row.child_task_id
-					&& old.and_then(|o| o.child_task_id) != Some(task)
-				{
-					self.reserve(task)?;
-				}
-				settled |= row.status.is_terminal() && old.is_none_or(|o| !o.status.is_terminal());
-				records.insert(id, row);
-			}
-			for (id, exec) in std::mem::take(&mut next.executions) {
-				let row = records.get(&id).ok_or(Refusal::UnknownItem)?;
-				if exec.item_id != id || exec.revision < 0 || exec.revision as u64 > self.revision {
-					return Err(Refusal::StaleHolder);
-				}
-				let current = self.document()?;
-				let pinned;
-				let slot = if let Some(doc) = &exec.document {
-					pinned = queued_slots(doc).into_iter().find(|s| s.queue == *name);
-					pinned.as_ref()
-				} else {
-					current_slots(current).get(name)
-				}
-				.ok_or(Refusal::UnknownQueue)?;
-				for (who, participant) in &exec.participants {
-					if !slot.members.contains(who) || &participant.name != who {
-						return Err(Refusal::Unlinked);
-					}
-					if executions
-						.get(&id)
-						.and_then(|e| e.participants.get(who))
-						.is_none_or(|p| p.task != participant.task)
-						&& Some(participant.task) != row.child_task_id
-					{
-						self.reserve(participant.task)?;
-					}
-				}
-				executions.insert(id, exec);
-			}
-			next.state.items = records;
-			next.executions = executions;
-			// Only the rows included in this delta can change the last legacy
-			// binding. Retain attempts established by Taken and earlier waves.
-			for id in delta
-				.state
-				.items
-				.keys()
-				.chain(delta.executions.keys())
-				.collect::<BTreeSet<_>>()
-			{
-				self.restore_legacy_binding(&mut next, id);
-			}
-			self.queues.insert(name.clone(), next);
-		}
-		if settled {
-			self.last_change_at = Some(now);
-		}
-		Ok(())
-	}
-
-	/// Only metadata can follow a stop. Keep the lifecycle fields already
-	/// established by dispatch, Run bindings, settlement and stop records.
+	/// Only metadata can follow a stop. Keep the lifecycle fields and the pin
+	/// already established by dispatch, Run bindings, settlement and stops.
 	fn advance_progress(
 		&mut self,
 		queues: &BTreeMap<String, QueueProgress>,
@@ -1174,30 +1071,27 @@ impl State {
 		for (name, delta) in queues {
 			let prior = self.queues.get_mut(name).ok_or(Refusal::UnknownQueue)?;
 			for (id, exec_delta) in &delta.executions {
-				if exec_delta.item_id != *id
-					|| exec_delta.revision < 0
-					|| exec_delta.revision as u64 > self.revision
-				{
+				if exec_delta.item_id != *id {
 					return Err(Refusal::StaleHolder);
 				}
 				let row = prior.state.items.get(id).ok_or(Refusal::UnknownItem)?;
-				let doc = exec_delta
-					.document
-					.as_ref()
-					.or_else(|| self.topology.as_ref().map(|t| &t.document));
-				if let Some(doc) = doc {
-					let slot = queued_slots(doc)
-						.into_iter()
-						.find(|s| s.queue == *name)
-						.ok_or(Refusal::UnknownQueue)?;
-					if !exec_delta.entries.is_subset(&slot.entries) {
-						return Err(Refusal::Unlinked);
-					}
+				let doc = prior
+					.executions
+					.get(id)
+					.and_then(execution::ItemExecution::pinned_document)
+					.or_else(|| self.topology.as_ref().map(|t| &t.document))
+					.ok_or(Refusal::Unlinked)?;
+				let slot = queued_slots(doc)
+					.into_iter()
+					.find(|s| s.queue == *name)
+					.ok_or(Refusal::UnknownQueue)?;
+				if !exec_delta.entries.is_subset(&slot.entries) {
+					return Err(Refusal::Unlinked);
 				}
 				let target = prior
 					.executions
 					.entry(id.clone())
-					.or_insert_with(|| initial_execution(row, exec_delta.revision));
+					.or_insert_with(|| initial_execution(row));
 				exec_delta.apply_to(target);
 			}
 			prior.wave_waiters.clone_from(&delta.wave_waiters);

@@ -6,6 +6,8 @@ status: accepted
 
 [ADR 0215](0215-work-queues-can-start-items-in-smaller-groups.md) defines single-item Work Queue dispatch, replay of earlier full batches and retries when the Card or a receiving Run is busy.
 
+[ADR 0249](0249-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) adds immutable `confirmed_inputs` to `AppliedTopology`, pins each attempt's `PinnedRevision` at `ItemDispatched`, and adds `AuthorityHold` queue transitions.
+
 ## Decision
 
 Append one stream per Subnode. The Journal event is also the message delivered

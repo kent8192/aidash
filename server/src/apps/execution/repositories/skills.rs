@@ -17,6 +17,7 @@ use aidash_domain::{
 	capabilities::{operations::MountedFile, records::Record, skills::Pinned},
 };
 use async_trait::async_trait;
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
@@ -88,33 +89,35 @@ pub(crate) struct Headroom<'a> {
 impl SkillHeadroom for Headroom<'_> {
 	async fn pinned_data(&mut self, id: Uuid) -> Result<Option<Value>> {
 		let result: NativeResult<Option<Value>> = async {
-			let store = self.store;
-			let run = RunId { id };
-			let scope = store.run_tenancy(run.id).await?;
-
-			let data: Option<Value> = {
-				let query_bind_1 = run.id;
-				crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("data"))
-						.from(Alias::new("core_records"))
-						.and_where(
-							Expr::col(Alias::new("id")).eq(Expr::value(query_bind_1.to_owned())),
-						)
-						.and_where(
-							Expr::col(Alias::new("kind"))
-								.eq(reinhardt::query::Expr::value("skills")),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(store.pool.in_scope(&scope))
-				.await?
-			};
-			Ok(data)
+			let scope = self.store.run_tenancy(id).await?;
+			crate::database::native::query_scalar(&pinned_query(id))
+				.scalar_optional(self.store.pool.in_scope(&scope))
+				.await
 		}
 		.await;
 		result.map_err(Into::into)
 	}
+}
+
+/// The same record on a transaction the caller keeps open.
+pub(crate) struct BorrowedHeadroom<'a>(pub(crate) &'a mut dyn TransactionExecutor);
+#[async_trait]
+impl SkillHeadroom for BorrowedHeadroom<'_> {
+	async fn pinned_data(&mut self, id: Uuid) -> Result<Option<Value>> {
+		crate::database::native::query_scalar(&pinned_query(id))
+			.scalar_optional(&mut *self.0)
+			.await
+			.map_err(Into::into)
+	}
+}
+
+fn pinned_query(run: Uuid) -> String {
+	Query::select()
+		.column(Alias::new("data"))
+		.from(Alias::new("core_records"))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
+		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value("skills")))
+		.to_string(PostgresQueryBuilder)
 }
 /// Current revision of a Run's pinned Skill record. A plain read: reuse of the
 /// Skill context it keys is rechecked against current authority.
@@ -134,7 +137,4 @@ pub(crate) async fn revision(store: &Store, run: Uuid) -> Result<Option<i64>> {
 	}
 	.await;
 	revision.map_err(Into::into)
-}
-struct RunId {
-	id: Uuid,
 }

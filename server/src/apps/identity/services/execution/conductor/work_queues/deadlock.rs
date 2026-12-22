@@ -55,7 +55,7 @@ fn graph_for_work(state: &Saved, work: &aidash_domain::topology::team::Work) -> 
 			if exec.phase.is_terminal() {
 				continue;
 			}
-			let doc = exec.document.as_ref().unwrap_or(&state.document);
+			let doc = exec.pinned_document().unwrap_or(&state.document);
 			let mut members = queue_members_in_doc(doc, queue_name)
 				.unwrap_or_else(|| queue_rt.slot.members.clone());
 			members.extend(exec.participants.keys().cloned());
@@ -432,6 +432,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: Default::default(),
 		}
 	}
@@ -505,7 +506,7 @@ mod tests {
 		let mut state = saved();
 		let slot = queued_slots(&state.document).pop().unwrap();
 		let mut queue = WorkQueueRuntime::new("pages", None, slot);
-		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()]));
+		let mut exec = ItemExecution::new("p1", BTreeSet::from(["reader".into()]));
 		let run = Uuid::new_v4();
 		exec.participants.insert(
 			"reader".into(),

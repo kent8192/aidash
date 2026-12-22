@@ -286,6 +286,18 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 					format!("No Participant has ID {member:?}. Use a declared Participant ID."),
 				);
 			}
+			// Every member needs a local Participant Task per item, which a Node
+			// cannot have (ADR 0249).
+			if c.kinds.get(member.as_str()) == Some(&ParticipantKind::Node) {
+				c.error(
+					Rule::WorkQueues,
+					"node_queue_member",
+					&path,
+					format!(
+						"{member:?} is a Node and cannot work inside a Work Queue. Keep it outside the queue and ask it or pass to it from a member."
+					),
+				);
+			}
 			let owner = queued_members.entry(member).or_insert(i);
 			if *owner != i {
 				c.error(

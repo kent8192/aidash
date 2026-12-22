@@ -3,14 +3,12 @@
 use super::*;
 
 impl Change {
-	/// Empty queue maps have exactly the same wire representation in both
-	/// formats. They cannot establish the writer generation on replay.
+	/// Whether this change records an item or Run lifecycle, after which every
+	/// Run cancellation of the stream is acknowledged by a `RunEnded`.
 	pub fn requires_lifecycle_writer(&self) -> bool {
 		use Change::*;
 		match self {
-			ItemsAdvanced(progress) => {
-				matches!(&progress.queues, QueueDeltas::Progress(q) if !q.is_empty())
-			}
+			ItemsAdvanced(progress) => !progress.queues.is_empty(),
 			GuardedStop { .. }
 			| QueuePassAdmitted { .. }
 			| ItemDispatched { .. }
@@ -30,8 +28,7 @@ impl Change {
 }
 
 impl State {
-	/// Whether the stream has crossed the boundary after which legacy
-	/// snapshots would clobber lifecycle decisions.
+	/// Whether the stream already holds a lifecycle record.
 	pub fn requires_lifecycle_writer(&self) -> bool {
 		self.lifecycle_records
 	}
@@ -53,8 +50,7 @@ impl State {
 }
 
 impl Queue {
-	/// Taken, single dispatch and full legacy snapshots may each establish
-	/// a child. Metadata for that child must keep its attempt intact.
+	/// Record the attempt a dispatch starts for `task`.
 	pub(super) fn bind_attempt(
 		attempts: &mut BTreeMap<u32, AttemptRecord>,
 		number: u32,
@@ -76,67 +72,5 @@ impl Queue {
 			record.runs = runs;
 		}
 		record
-	}
-}
-
-impl State {
-	/// A legacy execution is a snapshot of the current seats. Only its
-	/// last live bindings and outstanding cancellations need Run tracking.
-	pub(super) fn restore_legacy_binding(&self, queue: &mut Queue, id: &str) {
-		let row = &queue.state.items[id];
-		let Some(task) = row.child_task_id else {
-			return;
-		};
-		let attempt = Queue::bind_attempt(
-			queue.attempts.entry(id.to_owned()).or_default(),
-			row.attempts,
-			task,
-		);
-		attempt.item_task_ended |= row.status.is_terminal();
-		let Some(exec) = queue.executions.get(id) else {
-			return;
-		};
-		// A full legacy delta may replace a seat without an explicit end.
-		// Reconcile still needs the Task binding for every pending RunEnded.
-		for (name, prior) in &attempt.participants {
-			if let Some(run) = prior.run
-				&& !self.has_unconfirmed_run_end(run)
-				&& (attempt.item_task_ended
-					|| exec.participants.get(name).is_none_or(|p| {
-						p.task != prior.task || p.run != Some(run) || p.status.is_terminal()
-					})) {
-				attempt.runs.remove(&run);
-			}
-		}
-		if attempt.item_task_ended {
-			return;
-		}
-		attempt
-			.participants
-			.retain(|name, _| exec.participants.contains_key(name));
-		for (name, p) in &exec.participants {
-			let ended = p.status.is_terminal();
-			if !ended && let Some(run) = p.run {
-				attempt.runs.insert(
-					run,
-					RunRecord {
-						run,
-						task: p.task,
-						ended_phase: None,
-					},
-				);
-			}
-			attempt.participants.insert(
-				name.clone(),
-				AttemptParticipant {
-					task: p.task,
-					run: p.run,
-					status: p.status,
-					wait_reason: p.wait_reason.clone(),
-					ended,
-					waiting_for_reply: false,
-				},
-			);
-		}
 	}
 }

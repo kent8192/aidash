@@ -8,6 +8,7 @@ mod cache_tests;
 #[path = "plan/migration.rs"]
 mod migration;
 
+use super::entry_inputs::PlanInputsSpec;
 use super::*;
 use crate::apps::workspaces::models::Publisher;
 use crate::authorization::access::{RowVisibility, read_lookups::PlanSources};
@@ -16,7 +17,9 @@ use aidash_domain::threads::playbooks::{
 	FilledSeat, PendingTask, PendingTaskStatus, PlaybookItem, PlaybookUse, PlaybookView,
 	SeatAssignment,
 };
-use aidash_domain::topology::work_queue::QueueItemStatus;
+use aidash_domain::topology::{
+	EntryPoint, journal::ConfirmedPlanInput, work_queue::QueueItemStatus,
+};
 use aidash_domain::{
 	Message, Task,
 	topology::task_plan::{
@@ -2234,10 +2237,15 @@ async fn apply_next_group(
 		}
 		require_approvals(access, run.thread_id, task).await?;
 		let messages = evidence(access, run.thread_id, &confirmed, task).await?;
-		let node_inputs = if topology.participants.iter().any(|seat| {
-			matches!(seat, Participant::Node { .. })
-				&& topology.entry_points.iter().any(|entry| entry == seat.id())
-		}) {
+		let to_node = topology
+			.classified_entry_points()
+			.into_iter()
+			.any(|entry| match entry {
+				EntryPoint::Node { .. } => true,
+				// A local Entry Point receives the Messages themselves.
+				EntryPoint::Persistent { .. } | EntryPoint::Queued { .. } => false,
+			});
+		let node_inputs = if to_node {
 			nodes::confirmed_inputs(access, &messages).await?
 		} else {
 			Vec::new()
@@ -2310,7 +2318,13 @@ async fn apply_next_group(
 		{
 			apply["playbook_instructions"] = written.clone();
 		}
-		let plan_inputs: Vec<Uuid> = messages.iter().map(|m| m.id).collect();
+		let plan_inputs = messages
+			.iter()
+			.map(|message| ConfirmedPlanInput {
+				message_id: message.id,
+				thread_id: message.thread_id,
+			})
+			.collect();
 		teams::conduct(
 			access,
 			f,
@@ -2322,13 +2336,13 @@ async fn apply_next_group(
 			&apply,
 			&format!("{operation}:apply"),
 			&[],
-			&plan_inputs,
+			PlanInputsSpec::Set(plan_inputs),
 		)
 		.await?;
 		inherit_approval_mode(access, run.thread_id, &subnode).await?;
 		if previous.is_some() {
 			let current = read_team(&mut **access.tx, subnode.thread_id).await?;
-			teams::require_entry_inputs(access, f, &current, &messages).await?;
+			entry_inputs::require_entry_inputs(access, f, &current).await?;
 			continue;
 		}
 		let mut text = format!("Task {id}\n\n{}", subnode.description);
@@ -2340,12 +2354,12 @@ async fn apply_next_group(
 				message.thread_id, message.id
 			);
 		}
-		let team_document = read_team(&mut **access.tx, subnode.thread_id).await?;
+		let applied = read_team(&mut **access.tx, subnode.thread_id).await?;
 		let (errors, workers) = check(access, &f.store, &mut document, Some((f, run))).await?;
 		if !errors.is_empty() {
 			return Err(Error::Refused(json!(errors).to_string()));
 		}
-		teams::require_entry_inputs(access, f, &team_document, &messages).await?;
+		entry_inputs::require_entry_inputs(access, f, &applied).await?;
 		let handoff = teams::conduct(
 			access,
 			f,
@@ -2357,7 +2371,7 @@ async fn apply_next_group(
 			&json!({"instruction":text}),
 			&format!("{operation}:handoff"),
 			&node_inputs,
-			&[],
+			PlanInputsSpec::Preserve,
 		)
 		.await?;
 		if let Some(requests) = handoff["dispatch"].as_array() {

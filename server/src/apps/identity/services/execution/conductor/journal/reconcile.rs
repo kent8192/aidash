@@ -790,6 +790,7 @@ pub(crate) mod tests {
 						("lead".into(), binding.clone()),
 						("worker".into(), binding),
 					]),
+					confirmed_inputs: Default::default(),
 				})),
 				"topo-1".into(),
 				None,

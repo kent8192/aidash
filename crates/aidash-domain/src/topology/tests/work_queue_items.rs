@@ -712,15 +712,32 @@ fn validation_rejects_incoming_asks_unusable_entries_and_bad_replacements() {
 
 	// check_queue_replacement preserves valid pending items and rejects stranding edits.
 	let valid_doc = ocr_doc();
-	let pending = vec![BTreeSet::from(["reader".to_string()])];
-	assert!(team::check_queue_replacement(&valid_doc, "ocr", &pending).is_ok());
+	let pending = |entry: &str, from_source| {
+		[team::PendingEntries {
+			entries: BTreeSet::from([entry.to_string()]),
+			from_source,
+		}]
+	};
+	assert!(team::check_queue_replacement(&valid_doc, "ocr", &pending("reader", false)).is_ok());
 
 	let mut removed_queue = valid_doc.clone();
 	removed_queue.load_balancing.clear();
-	assert!(team::check_queue_replacement(&removed_queue, "ocr", &pending).is_err());
+	assert!(
+		team::check_queue_replacement(&removed_queue, "ocr", &pending("reader", false)).is_err()
+	);
+	assert!(team::check_queue_replacement(&valid_doc, "ocr", &pending("reviewer", false)).is_err());
 
-	let stranded = vec![BTreeSet::from(["reviewer".to_string()])];
-	assert!(team::check_queue_replacement(&valid_doc, "ocr", &stranded).is_err());
+	// `reader` still takes items passed by a team member, but no longer
+	// receives the confirmed plan inputs that a `source` item depends on.
+	let mut sourced = valid_doc.clone();
+	sourced.entry_points.push("reader".into());
+	assert!(team::check_queue_replacement(&sourced, "ocr", &pending("reader", true)).is_ok());
+	let refusal =
+		team::check_queue_replacement(&valid_doc, "ocr", &pending("reader", true)).unwrap_err();
+	assert!(
+		refusal.contains("removes Entry Point \"reader\""),
+		"{refusal}"
+	);
 }
 
 #[test]
@@ -1106,7 +1123,7 @@ fn correction_keeps_history_and_counts_each_delivery_once() {
 fn a_downstream_goal_can_require_verified_acceptance_without_blocking_item_completion() {
 	use work_queue::{
 		delivery::{Action, Decision, Delivery, Destination},
-		execution::{ItemExecution, ItemPhase},
+		execution::{ItemExecution, ItemPhase, PinnedRevision},
 	};
 	let mut doc = ocr_doc();
 	doc.load_balancing[0].acceptance = Some(AcceptanceRequirement {
@@ -1114,8 +1131,15 @@ fn a_downstream_goal_can_require_verified_acceptance_without_blocking_item_compl
 		require_evidence: true,
 	});
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
-	let mut item = ItemExecution::new("page", 1, BTreeSet::from(["reader".into()]));
-	item.document = Some(doc.clone());
+	let mut item = ItemExecution::new("page", BTreeSet::from(["reader".into()]));
+	item.start_attempt(PinnedRevision {
+		item_task_id: uuid::Uuid::new_v4(),
+		revision: 1,
+		document: doc.clone(),
+		bindings: BTreeMap::new(),
+		playbook_instructions: BTreeMap::new(),
+		evidence_requirements: vec![],
+	});
 	item.phase = ItemPhase::Completed;
 	assert!(!item.acceptance_met("ocr"));
 	let id = uuid::Uuid::new_v4();

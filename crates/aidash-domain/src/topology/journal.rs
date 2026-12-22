@@ -33,6 +33,32 @@ pub struct AppliedTopology {
 	pub limits: BTreeMap<String, u32>,
 	#[serde(default)]
 	pub bindings: BTreeMap<String, ParticipantBinding>,
+	/// Task Plan dependencies every Entry Point receives, in declared order
+	/// with one entry per Message. They never change once the Subnode started
+	/// (ADR 0249).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub confirmed_inputs: Vec<ConfirmedPlanInput>,
+}
+
+/// A confirmed Task Plan result handed to the Entry Points of a Subnode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmedPlanInput {
+	pub message_id: Uuid,
+	/// The Thread holding the Message when the plan confirmed it.
+	pub thread_id: Uuid,
+}
+
+impl ConfirmedPlanInput {
+	/// Keep the first of each Message, in declared order. Two dependencies can
+	/// name the same confirmed version.
+	pub fn distinct(inputs: impl IntoIterator<Item = Self>) -> Vec<Self> {
+		let mut seen = BTreeSet::new();
+		inputs
+			.into_iter()
+			.filter(|input| seen.insert(input.message_id))
+			.collect()
+	}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -233,10 +259,6 @@ pub enum Change {
 	PlaybookInstructionDelivered {
 		participant: String,
 	},
-	/// Confirmed Task Plan dependency message IDs pinned for Entry Points (ADR 0189).
-	ConfirmedPlanInputs {
-		messages: Vec<Uuid>,
-	},
 	ParticipantJoined {
 		participant: String,
 		task: Uuid,
@@ -321,15 +343,6 @@ pub enum Change {
 		task: Uuid,
 		budget_refused: bool,
 		/// The Item Task's Thread, which assigns the Item Output Folder (#1846).
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		thread: Option<Uuid>,
-	},
-	/// The complete batch selected under the original admission rule.
-	Taken {
-		queue: String,
-		tasks: BTreeMap<String, Uuid>,
-		budget_refused: bool,
-		/// The Item Tasks' Thread, which assigns their Item Output Folders (#1846).
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		thread: Option<Uuid>,
 	},
@@ -597,19 +610,9 @@ pub enum Refusal {
 #[serde(deny_unknown_fields)]
 pub struct ItemProgress {
 	pub revision: u64,
-	pub queues: QueueDeltas,
+	pub queues: BTreeMap<String, QueueProgress>,
 	pub work: Option<Work>,
 	pub draining: Option<BTreeMap<String, (Member, ParticipantBinding)>>,
-}
-
-/// The wire tag stayed `items_advanced`. A legacy delta has a required
-/// `state` and `capacity_waiting` in every queue. Do not discard those fields
-/// when reading progress, or accept a mixture of both shapes in one record.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum QueueDeltas {
-	Legacy(BTreeMap<String, Queue>),
-	Progress(BTreeMap<String, QueueProgress>),
 }
 
 /// Non-lifecycle queue fields carried by `Change::ItemsAdvanced`.
@@ -627,8 +630,9 @@ pub struct QueueProgress {
 
 /// Non-lifecycle routing, delivery, and evidence fields for an item execution.
 ///
-/// Lifecycle fields (`phase`, `participants`, `judge_*`, `last_error`) and queue
-/// item status/attempts are excluded so `ItemsAdvanced` cannot mutate lifecycle state.
+/// Lifecycle fields (`phase`, `participants`, `judge_*`, `last_error`), the
+/// attempt's `PinnedRevision` and queue item status/attempts are excluded so
+/// `ItemsAdvanced` cannot mutate lifecycle state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemExecutionProgress {
@@ -637,11 +641,6 @@ pub struct ItemExecutionProgress {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submitter_task: Option<Uuid>,
 	pub item_id: String,
-	pub revision: i64,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub document: Option<Topology>,
-	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-	pub playbook_instructions: BTreeMap<String, String>,
 	#[serde(default)]
 	pub entries: BTreeSet<String>,
 	#[serde(default)]
@@ -658,8 +657,6 @@ pub struct ItemExecutionProgress {
 	pub initial_work: Option<Work>,
 	#[serde(default)]
 	pub participant_outputs: BTreeMap<String, String>,
-	#[serde(default)]
-	pub evidence_requirements: Vec<crate::topology::EvidenceRequirement>,
 	#[serde(default)]
 	pub output_sources: BTreeMap<String, execution::ItemSource>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -696,9 +693,6 @@ impl ItemExecutionProgress {
 			deliveries: exec.deliveries.clone(),
 			submitter_task: exec.submitter_task,
 			item_id: exec.item_id.clone(),
-			revision: exec.revision,
-			document: exec.document.clone(),
-			playbook_instructions: exec.playbook_instructions.clone(),
 			entries: exec.entries.clone(),
 			links: exec.links.clone(),
 			files: exec.files.clone(),
@@ -707,7 +701,6 @@ impl ItemExecutionProgress {
 			held_outside: exec.held_outside.clone(),
 			initial_work: exec.initial_work.clone(),
 			participant_outputs: exec.participant_outputs.clone(),
-			evidence_requirements: exec.evidence_requirements.clone(),
 			output_sources: exec.output_sources.clone(),
 			routed_replies: exec.routed_replies.clone(),
 			participant_start: exec.participant_start.clone(),
@@ -728,10 +721,6 @@ impl ItemExecutionProgress {
 	pub fn apply_to(&self, exec: &mut execution::ItemExecution) {
 		exec.deliveries.clone_from(&self.deliveries);
 		exec.submitter_task = self.submitter_task;
-		exec.revision = self.revision;
-		exec.document.clone_from(&self.document);
-		exec.playbook_instructions
-			.clone_from(&self.playbook_instructions);
 		exec.entries.clone_from(&self.entries);
 		exec.links.clone_from(&self.links);
 		exec.files.clone_from(&self.files);
@@ -741,8 +730,6 @@ impl ItemExecutionProgress {
 		exec.initial_work.clone_from(&self.initial_work);
 		exec.participant_outputs
 			.clone_from(&self.participant_outputs);
-		exec.evidence_requirements
-			.clone_from(&self.evidence_requirements);
 		exec.output_sources.clone_from(&self.output_sources);
 		exec.routed_replies.clone_from(&self.routed_replies);
 		exec.participant_start.clone_from(&self.participant_start);
@@ -814,8 +801,6 @@ pub struct State {
 	pub topology: Option<Box<AppliedTopology>>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub playbook_instructions: BTreeMap<String, String>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub confirmed_plan_inputs: Vec<Uuid>,
 	pub members: BTreeMap<String, Member>,
 	#[serde(default)]
 	pub draining: BTreeMap<String, (Member, ParticipantBinding)>,
@@ -1199,6 +1184,13 @@ impl State {
 		})
 	}
 
+	/// The Task Plan results every Entry Point of this Subnode receives.
+	pub fn confirmed_inputs(&self) -> &[ConfirmedPlanInput] {
+		self.topology
+			.as_ref()
+			.map_or(&[], |applied| applied.confirmed_inputs.as_slice())
+	}
+
 	fn document(&self) -> Result<&Topology, Refusal> {
 		self.topology
 			.as_ref()
@@ -1403,7 +1395,7 @@ impl State {
 				}
 			}
 			// Only progress can carry metadata past a stop (ADR 0218).
-			ItemsAdvanced(progress) => self.advance_items(progress, now)?,
+			ItemsAdvanced(progress) => self.advance_items(progress)?,
 			_ if self.stopped.is_some() => return Err(Refusal::Stopped),
 			WorkMigrated { record, document } => {
 				if self.topology.is_none()
@@ -1444,15 +1436,6 @@ impl State {
 				if self.playbook_instructions.remove(participant).is_none() {
 					return Err(Refusal::StaleHolder);
 				}
-			}
-			ConfirmedPlanInputs { messages } => {
-				let _ = self.document()?;
-				let mut unique = BTreeSet::new();
-				self.confirmed_plan_inputs = messages
-					.iter()
-					.copied()
-					.filter(|id| unique.insert(*id))
-					.collect();
 			}
 			ParticipantJoined { participant, task } => {
 				if !self
@@ -2067,6 +2050,7 @@ mod migration_tests {
 			links: Default::default(),
 			limits: Default::default(),
 			bindings: Default::default(),
+			confirmed_inputs: Default::default(),
 		};
 		let task = Uuid::new_v4();
 		push(

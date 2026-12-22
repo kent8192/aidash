@@ -973,6 +973,20 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 		.received
 		.try_recv()
 		.unwrap_or_else(|error| panic!("no inference ({error}): {}", diagnostic_state["runs"]));
+	let run: Uuid = serde_json::from_value(diagnostic_state["runs"][0]["id"].clone()).unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let run = f.store.run(&scope, run).await.unwrap();
+	let borrowed =
+		aidash_server::authorization::services::execution::testing::message_limit_in_transaction(
+			f, &run,
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		borrowed,
+		f.run_message_limit(&run).await.unwrap(),
+		"private documents and Skills count the same on the caller's transaction"
+	);
 	let context: Value = crate::native_request::captured_context(&body);
 	let delivered = &context["snapshot"]["reference_documents"];
 	if large_documents {

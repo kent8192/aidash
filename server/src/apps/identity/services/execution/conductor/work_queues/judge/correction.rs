@@ -331,6 +331,7 @@ fn queue_notices(exec: &mut super::super::ItemExecutionProgress, notices: Vec<No
 
 #[cfg(test)]
 mod tests {
+	use super::super::super::fixtures;
 	use super::*;
 	use aidash_domain::{
 		media::PageImageSelection,
@@ -504,8 +505,8 @@ mod tests {
 	#[test]
 	fn closed_ask_correction_issues_new_linked_request_and_preserves_unaffected_work() {
 		let doc = ocr_ask_doc();
-		let mut exec = ItemExecution::new("page-1", 1, BTreeSet::from(["reader".to_owned()]));
-		exec.document = Some(doc.clone());
+		let mut exec = ItemExecution::new("page-1", BTreeSet::from(["reader".to_owned()]));
+		fixtures::start(&mut exec, fixtures::pin(&doc));
 		add_participant(&mut exec, "reader", ItemParticipantStatus::Returned);
 		add_participant(&mut exec, "reviewer", ItemParticipantStatus::Returned);
 
@@ -704,10 +705,9 @@ mod tests {
 		let doc = multi_doc();
 		let mut exec = ItemExecution::new(
 			"page-2",
-			1,
 			BTreeSet::from(["reader".to_owned(), "helper".to_owned()]),
 		);
-		exec.document = Some(doc.clone());
+		fixtures::start(&mut exec, fixtures::pin(&doc));
 		for seat in ["reader", "reviewer", "specialist", "helper"] {
 			add_participant(&mut exec, seat, ItemParticipantStatus::Returned);
 		}
@@ -853,7 +853,6 @@ mod tests {
 		let doc = multi_doc();
 		let mut exec = ItemExecution::new(
 			"page-5",
-			1,
 			BTreeSet::from(["reader".to_owned(), "helper".to_owned()]),
 		);
 		for seat in ["reader", "reviewer", "helper"] {
@@ -891,7 +890,7 @@ mod tests {
 	#[test]
 	fn empty_targets_falls_back_to_last_exit_or_entry_and_rejects_unknown_seats() {
 		let doc = ocr_ask_doc();
-		let mut exec = ItemExecution::new("page-3", 1, BTreeSet::from(["reader".to_owned()]));
+		let mut exec = ItemExecution::new("page-3", BTreeSet::from(["reader".to_owned()]));
 		exec.record_output("reader", "Old draft".into());
 		exec.record_output("reviewer", "Preserved review".into());
 		exec.phase = ItemPhase::ReadyToJudge;
@@ -908,7 +907,7 @@ mod tests {
 		);
 
 		// Unknown target returns false without leaving exec in Running.
-		let mut missing = ItemExecution::new("page-4", 1, BTreeSet::new());
+		let mut missing = ItemExecution::new("page-4", BTreeSet::new());
 		missing.phase = ItemPhase::ReadyToJudge;
 		assert!(!route(
 			&mut missing,

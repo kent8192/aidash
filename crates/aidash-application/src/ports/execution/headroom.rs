@@ -5,14 +5,14 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
 
+/// What sizing one Run's prompt reads. A caller that already holds a
+/// transaction answers these from it (ADR 0249).
 #[async_trait]
-pub trait Definitions: Send + Sync {
-	fn node(&self) -> &str;
+pub trait PromptSources: Send + Sync {
 	async fn snapshot(
 		&self,
 		run: &RunMetadata,
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot>;
-	async fn definition(&self, run: &RunMetadata, id: &str, version: &str) -> Result<Entry>;
 	/// The `reference_documents` value of these private Sources under
 	/// `budget`: their documents, or their table of contents (#624).
 	async fn documents(
@@ -31,4 +31,10 @@ pub trait Definitions: Send + Sync {
 	) -> Result<aidash_domain::standing_instructions::StandingInstructions> {
 		Ok(Default::default())
 	}
+}
+
+#[async_trait]
+pub trait Definitions: PromptSources {
+	fn node(&self) -> &str;
+	async fn definition(&self, run: &RunMetadata, id: &str, version: &str) -> Result<Entry>;
 }
