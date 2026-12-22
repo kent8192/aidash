@@ -1,16 +1,22 @@
 //! Extractive synthesis over Phase 1 facts. No model call or authority change.
 use super::{
 	Verification,
-	documents::{DocumentPath, IndexAllocation, KnowledgeMaturity, MemoryScope, ProvenanceRef},
+	documents::{DocumentPath, IndexAllocation, KnowledgeMaturity, ProvenanceRef},
+	dreaming::{sanitize_summary, sanitize_title},
 };
-use crate::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::Result;
+use chrono::{DateTime, Utc};
+use std::{
+	cmp::Reverse,
+	collections::{BTreeMap, BTreeSet},
+};
 use uuid::Uuid;
 
 pub type Sources = BTreeSet<ProvenanceRef>;
-/// A byte is a conservative upper bound for a byte-level tokenizer, including
-/// punctuation, newlines and non-ASCII text.
-pub const TOPIC_BYTES: usize = 2000;
+/// Per-part UTF-8 byte ceiling for synthesized `Memory Topic` documents (ADR 0241 / ADR 0242).
+pub const TOPIC_BYTES: usize = 16 * 1024;
+/// Reserved tail bytes so a split part can append `[Next part](...)` without exceeding `TOPIC_BYTES`.
+const NEXT_PART_RESERVE: usize = 192;
 
 #[derive(Clone)]
 pub struct Fact {
@@ -116,6 +122,7 @@ fn opposes(a: &str, b: &str) -> bool {
 
 impl Signal {
 	pub fn consolidate(self) -> Vec<Page> {
+		let page_budget = TOPIC_BYTES - NEXT_PART_RESERVE;
 		let mut claims = BTreeMap::<String, Claim>::new();
 		for f in self.episodes {
 			let text = f.text.trim().to_owned();
@@ -133,12 +140,12 @@ impl Signal {
 			while !text.is_empty() {
 				if pages
 					.last()
-					.is_none_or(|p: &Page| p.body.len() + text.len() > TOPIC_BYTES)
+					.is_none_or(|p: &Page| p.body.len() + text.len() > page_budget)
 				{
 					pages.push(Page::default());
 				}
 				let page = pages.last_mut().unwrap();
-				let n = text.floor_char_boundary((TOPIC_BYTES - page.body.len()).min(text.len()));
+				let n = text.floor_char_boundary((page_budget - page.body.len()).min(text.len()));
 				page.body.push_str(&text[..n]);
 				page.sources.extend(sources);
 				if let Some((date, line)) = edit {
@@ -183,7 +190,7 @@ impl Signal {
 				None,
 			);
 		}
-		let compress = self.edits.iter().map(|(_, s, _)| s.len()).sum::<usize>() > TOPIC_BYTES;
+		let compress = self.edits.iter().map(|(_, s, _)| s.len()).sum::<usize>() > page_budget;
 		let mut seen = BTreeSet::new();
 		let newest = self.edits.len().saturating_sub(1);
 		for (i, (date, body, refs)) in self.edits.into_iter().enumerate() {
@@ -191,7 +198,7 @@ impl Signal {
 				if !seen.insert((line.to_string(), refs.clone())) {
 					continue;
 				}
-				let end = if line.len() > TOPIC_BYTES - 64 || (compress && i != newest) {
+				let end = if line.len() > page_budget - 64 || (compress && i != newest) {
 					line.floor_char_boundary(line.len().min(192))
 				} else {
 					line.len()
@@ -211,69 +218,119 @@ impl Signal {
 	}
 }
 
-pub fn resolve<'a>(mut path: &'a str, redirects: &'a BTreeMap<String, String>) -> Result<&'a str> {
-	let mut seen = BTreeSet::new();
-	while let Some(next) = redirects.get(path) {
-		if !seen.insert(path) {
-			return Err(Error::Invalid("cyclic memory redirect".into()));
-		}
-		path = next;
-	}
-	DocumentPath::parse(path)?;
+/// Keep Part 1 at `canonical` (`topics/<slug>.md`) and spill subsequent parts
+/// into sibling files (`topics/<slug>-part2.md`, `topics/<slug>-part3.md`, ...).
+pub fn split_part_path(canonical: &str, part_index: usize) -> Result<String> {
+	let path = if part_index == 0 {
+		canonical.to_owned()
+	} else if let Some(stem) = canonical.strip_suffix(".md") {
+		format!("{stem}-part{}.md", part_index + 1)
+	} else {
+		format!("{canonical}-part{}", part_index + 1)
+	};
+	DocumentPath::parse(&path)?;
 	Ok(path)
+}
+
+/// Compute sibling part paths and append `[Next part](...)` links to every
+/// non-final part while keeping every part within [`TOPIC_BYTES`].
+pub fn attach_part_links(canonical: &str, pages: &mut [Page]) -> Result<Vec<String>> {
+	let paths: Vec<String> = (0..pages.len())
+		.map(|i| split_part_path(canonical, i))
+		.collect::<Result<Vec<_>>>()?;
+	for i in 0..pages.len().saturating_sub(1) {
+		let link = format!("\n[Next part]({})\n", paths[i + 1]);
+		if pages[i].body.len() + link.len() <= TOPIC_BYTES {
+			pages[i].body.push_str(&link);
+		}
+	}
+	Ok(paths)
 }
 
 pub struct Entry {
 	pub path: String,
 	pub title: String,
+	pub summary: String,
+	pub verified: bool,
+	pub maturity: KnowledgeMaturity,
+	pub independent_evidence: usize,
+	pub updated_at: DateTime<Utc>,
 	pub sources: Sources,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 pub struct Index {
 	pub body: String,
 	pub entries: BTreeMap<String, Sources>,
+	pub bytes: usize,
+	pub lines: usize,
+	pub omitted_count: usize,
+	pub truncated: bool,
 }
 
-/// Stable domain order for periodic reorganization. Overflow pages remain
-/// reachable by a content-free link which conveys no additional provenance.
-pub fn indexes(scope: &MemoryScope, mut links: Vec<Entry>) -> Vec<Index> {
-	let allocation = IndexAllocation::default();
-	let cap = match scope {
-		MemoryScope::Personal(_) => allocation.personal,
-		MemoryScope::Node(_) => allocation.node,
-		MemoryScope::Tenant => allocation.tenant,
-	};
-	links.sort_by(|a, b| (&a.title, &a.path).cmp(&(&b.title, &b.path)));
-	let mut pages = vec![Index::default()];
-	for link in links {
-		let safe: String = link
-			.title
-			.chars()
-			.filter(|c| c.is_alphanumeric() || *c == ' ')
-			.take(24)
-			.collect();
-		let mut line = format!("- [{safe}]({})\n", link.path);
-		if line.len() > cap - 48 {
-			line = format!("- {safe} (see memory_list)\n")
-		}
-		let n = pages.len();
-		let page = pages.last_mut().unwrap();
-		if page.body.len() + line.len() > cap - 48 {
-			page.body.push_str(&format!("[More](indexes/{n}.md)\n"));
-			pages.push(Index::default());
-		}
-		let page = pages.last_mut().unwrap();
-		page.body.push_str(&line);
-		page.entries.insert(link.path, link.sources);
+fn maturity_rank(maturity: KnowledgeMaturity) -> u8 {
+	match maturity {
+		KnowledgeMaturity::Candidate | KnowledgeMaturity::Convention => 0,
+		KnowledgeMaturity::Pattern => 1,
+		KnowledgeMaturity::Episode => 2,
 	}
-	pages
+}
+
+/// Build a single bounded `INDEX.md` page ordered by:
+/// `Verified` first -> `KnowledgeMaturity` -> `independent_evidence` desc ->
+/// `updated_at` desc -> `virtual_path` asc (ADR 0241 / ADR 0242).
+pub fn index(mut links: Vec<Entry>) -> Index {
+	links.sort_by(|a, b| {
+		(
+			!a.verified,
+			maturity_rank(a.maturity),
+			Reverse(a.independent_evidence),
+			Reverse(a.updated_at),
+			a.path.as_str(),
+		)
+			.cmp(&(
+				!b.verified,
+				maturity_rank(b.maturity),
+				Reverse(b.independent_evidence),
+				Reverse(b.updated_at),
+				b.path.as_str(),
+			))
+	});
+
+	let mut out = Index::default();
+	let total = links.len();
+	for (i, link) in links.into_iter().enumerate() {
+		if out.lines >= IndexAllocation::MAX_SCOPE_LINES {
+			out.omitted_count = total - i;
+			out.truncated = true;
+			break;
+		}
+		let title = sanitize_title(&link.title).unwrap_or_else(|| link.path.clone());
+		let summary = sanitize_summary(&link.summary);
+		let line = match (link.verified, summary) {
+			(true, Some(s)) => format!("- [{title}]({}) — [Verified] {s}\n", link.path),
+			(true, None) => format!("- [{title}]({}) — [Verified]\n", link.path),
+			(false, Some(s)) => format!("- [{title}]({}) — {s}\n", link.path),
+			(false, None) => format!("- [{title}]({})\n", link.path),
+		};
+		if out.body.len() + line.len() > IndexAllocation::MAX_SCOPE_BYTES {
+			out.omitted_count = total - i;
+			out.truncated = true;
+			break;
+		}
+		out.body.push_str(&line);
+		out.lines += 1;
+		out.entries.insert(link.path, link.sources);
+	}
+	out.bytes = out.body.len();
+	out
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::memory::documents::PersonalOwner;
+	use chrono::TimeZone;
+
 	fn source() -> Sources {
 		BTreeSet::from([ProvenanceRef {
 			source_id: Uuid::new_v4(),
@@ -300,7 +357,7 @@ mod tests {
 		assert_eq!(p.sources.len(), 6);
 	}
 	#[test]
-	fn verified_conditions_survive_compression_and_counterevidence() {
+	fn verified_conditions_survive_compression_and_in_place_part_splitting() {
 		let mut s = Signal::default();
 		let wording = "do not release";
 		let condition = "  until signed  日本語  ";
@@ -316,15 +373,24 @@ mod tests {
 			contradicted: false,
 			sources: source(),
 		});
-		for i in 0..24 {
+		for i in 0..160 {
 			s.edits.push((
 				"2026-12-01".into(),
 				format!("note {i} {}", "更新".repeat(90)),
 				source(),
 			))
 		}
-		let pages = s.consolidate();
-		assert!(pages.len() > 1 && pages.iter().all(|p| p.body.len() <= TOPIC_BYTES));
+		let mut pages = s.consolidate();
+		let paths = attach_part_links("topics/release-policy.md", &mut pages).unwrap();
+		assert!(pages.len() > 1);
+		assert_eq!(paths[0], "topics/release-policy.md");
+		assert_eq!(paths[1], "topics/release-policy-part2.md");
+		assert!(
+			pages[0]
+				.body
+				.contains("[Next part](topics/release-policy-part2.md)")
+		);
+		assert!(pages.iter().all(|p| p.body.len() <= TOPIC_BYTES));
 		assert_eq!(pages[0].verification(), Verification::Verified);
 		let body = pages.into_iter().map(|p| p.body).collect::<String>();
 		for text in [wording, condition, "Contradicted", "2026-12-01", "…"] {
@@ -332,32 +398,79 @@ mod tests {
 		}
 	}
 	#[test]
-	fn navigation_has_bounded_pages_and_no_circular_redirects() {
-		let mut redirects = BTreeMap::from([("a".into(), "b".into()), ("b".into(), "c".into())]);
-		assert_eq!(resolve("a", &redirects).unwrap(), "c");
-		redirects.insert("c".into(), "a".into());
-		assert!(resolve("a", &redirects).is_err());
-		let entries = (0..100)
+	fn index_orders_by_verified_maturity_evidence_recency_and_bounds_25kib_200_lines() {
+		let t1 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+		let t2 = Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap();
+		let entries = vec![
+			Entry {
+				path: "topics/ep-new.md".into(),
+				title: "Episode New".into(),
+				summary: "recent single episode".into(),
+				verified: false,
+				maturity: KnowledgeMaturity::Episode,
+				independent_evidence: 1,
+				updated_at: t2,
+				sources: source(),
+			},
+			Entry {
+				path: "topics/conv-hi.md".into(),
+				title: "Convention Hi".into(),
+				summary: "high evidence".into(),
+				verified: false,
+				maturity: KnowledgeMaturity::Convention,
+				independent_evidence: 5,
+				updated_at: t1,
+				sources: source(),
+			},
+			Entry {
+				path: "topics/conv-lo.md".into(),
+				title: "Convention Lo".into(),
+				summary: "lower evidence".into(),
+				verified: false,
+				maturity: KnowledgeMaturity::Convention,
+				independent_evidence: 3,
+				updated_at: t2,
+				sources: source(),
+			},
+			Entry {
+				path: "topics/verified-old.md".into(),
+				title: "Verified Rule".into(),
+				summary: "must approve before deploy".into(),
+				verified: true,
+				maturity: KnowledgeMaturity::Episode,
+				independent_evidence: 1,
+				updated_at: t1,
+				sources: source(),
+			},
+		];
+		let built = index(entries);
+		assert!(!built.truncated);
+		assert_eq!(built.omitted_count, 0);
+		assert_eq!(built.lines, 4);
+		let lines: Vec<_> = built.body.lines().collect();
+		assert!(lines[0].contains("topics/verified-old.md") && lines[0].contains("[Verified]"));
+		assert!(lines[1].contains("topics/conv-hi.md"));
+		assert!(lines[2].contains("topics/conv-lo.md"));
+		assert!(lines[3].contains("topics/ep-new.md"));
+
+		// 250 entries cap at 200 lines (no overflow pages) and report omitted_count = 50.
+		let many = (0..250)
 			.map(|i| Entry {
-				path: format!("topics/{i}.md"),
-				title: "手順".into(),
+				path: format!("topics/item-{i:03}.md"),
+				title: format!("Item {i:03}"),
+				summary: "concise summary".into(),
+				verified: false,
+				maturity: KnowledgeMaturity::Episode,
+				independent_evidence: 1,
+				updated_at: t1,
 				sources: source(),
 			})
 			.collect();
-		let pages = indexes(
-			&MemoryScope::Personal(PersonalOwner::Subject("alice".into())),
-			entries,
-		);
-		assert!(pages.len() > 1);
-		assert!(pages.iter().all(|p| p.body.len() <= 400));
-		assert_eq!(
-			pages
-				.iter()
-				.flat_map(|p| p.entries.values())
-				.flatten()
-				.collect::<BTreeSet<_>>()
-				.len(),
-			100
-		);
+		let capped = index(many);
+		assert!(capped.truncated);
+		assert_eq!(capped.lines, IndexAllocation::MAX_SCOPE_LINES);
+		assert_eq!(capped.omitted_count, 50);
+		assert!(capped.bytes <= IndexAllocation::MAX_SCOPE_BYTES);
+		assert!(!capped.body.contains("indexes/"));
 	}
 }

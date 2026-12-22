@@ -16,8 +16,12 @@ use aidash_application::{
 use aidash_domain::{
 	memory::{
 		documents::{
-			DocumentKind, DocumentPath, MemoryScope, PersonalOwner, ProvenanceRef,
-			SourceRevocationKind as Kind,
+			DocumentKind, DocumentPath, INDEX_PATH, KnowledgeMaturity, MemoryScope, PersonalOwner,
+			ProvenanceRef, SourceRevocationKind as Kind,
+		},
+		dreaming::{
+			MAX_TOPIC_HINTS, TopicHint, excerpt_from_body, normalize_slug, parse_index_hints,
+			sanitize_summary, sanitize_title,
 		},
 		synthesis::{self, Direction, Entry, Fact, Signal, Sources},
 	},
@@ -71,14 +75,53 @@ fn subject(scope: &MemoryScope) -> Option<&str> {
 }
 
 pub(crate) fn topic(meta: &Value) -> String {
-	let name = meta["domain"][0]
+	let slug = meta["topic_slug"]
 		.as_str()
-		.or_else(|| meta["domain"].as_str())
-		.or_else(|| meta["action"].as_str())
-		.unwrap_or("general");
+		.and_then(normalize_slug)
+		.or_else(|| meta["domain"][0].as_str().and_then(normalize_slug))
+		.or_else(|| meta["domain"].as_str().and_then(normalize_slug))
+		.or_else(|| meta["action"].as_str().and_then(normalize_slug))
+		.unwrap_or_else(|| "general".into());
+	format!("topics/{slug}.md")
+}
 
-	let digest = aidash_domain::semantic::indexing::content_digest(name);
-	format!("topics/{}.md", &digest[..24])
+/// Read up to [`MAX_TOPIC_HINTS`] `(slug, title)` hints from the target scope's
+/// active `INDEX.md` for Phase 1 extraction (ADR 0242). Hints are grouping keys
+/// only and carry no provenance across episodes.
+pub(crate) async fn scope_topic_hints(
+	tx: &mut Tx,
+	tenant: &str,
+	scope: &MemoryScope,
+) -> Result<Vec<TopicHint>> {
+	let job = Job {
+		tenant: tenant.to_owned(),
+		scope: scope.clone(),
+		path: String::new(),
+	};
+	let mut q = scoped_query(&job);
+	q.clear_selects()
+		.column("body")
+		.and_where(Expr::col("revoked").eq(false))
+		.and_where(Expr::col("doc_kind").eq("index"))
+		.and_where(Expr::col("virtual_path").eq(INDEX_PATH))
+		.limit(1);
+	let body: Option<String> = native::query_scalar(&q.to_string(PostgresQueryBuilder))
+		.scalar_optional(&mut **tx)
+		.await?;
+	Ok(body
+		.map(|text| parse_index_hints(&text, MAX_TOPIC_HINTS))
+		.unwrap_or_default())
+}
+
+/// Synchronously regenerate the scope's deterministic `INDEX.md` inside an
+/// existing tenant-scoped transaction (used by Phase 2 and `memory_amend`).
+pub(crate) async fn rebuild_index(tx: &mut Tx, tenant: &str, scope: &MemoryScope) -> Result<()> {
+	let job = Job {
+		tenant: tenant.to_owned(),
+		scope: scope.clone(),
+		path: String::new(),
+	};
+	publish::index(tx, &job).await
 }
 fn root(doc: &Document) -> String {
 	if let Some(path) = doc.metadata.0["topic"].as_str() {
@@ -268,6 +311,8 @@ struct Input {
 	read: Sources,
 	signal: Signal,
 	title: String,
+	summary: Option<String>,
+	verified_summary: Option<String>,
 	contributing_nodes: BTreeSet<String>,
 	procedure_like: bool,
 	multi_task_like: bool,
@@ -359,6 +404,14 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 		if root(&doc) != job.path {
 			continue;
 		}
+		// Retired legacy `index-notes/` rows are never synthesized into topics,
+		// but clear any lingering `rebuild` marker on revoked rows cleanly.
+		if doc.doc_kind == "index" {
+			if doc.revoked && doc.metadata.0["rebuild"] == true {
+				input.docs.push(doc);
+			}
+			continue;
+		}
 		let meta = &doc.metadata.0;
 		if doc.doc_kind != "episode" {
 			for a in Amendment::objects()
@@ -377,35 +430,14 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 					continue;
 				}
 				input.read.extend(&refs);
+				if let Some(wording) = sanitize_summary(&a.exact_wording) {
+					input.verified_summary = Some(wording);
+				}
 				input.signal.confirmed.push(Direction {
 					wording: a.exact_wording,
 					applicability: a.applicability,
 					sources: refs,
 				});
-			}
-		}
-		if doc.doc_kind == "index" && doc.metadata.0["rebuild"] == true {
-			// A replaced edited index is an immutable input. Only unkeyed edit
-			// provenance belongs to the notes; topic links stay separate.
-			let refs: Sources = links(tx, &doc, doc.revision)
-				.await?
-				.iter()
-				.filter(|l| l.index_entry_key.is_none())
-				.map(reference)
-				.collect();
-			if admit(tx, &job.tenant, &refs, subject(&job.scope), false).await? {
-				input.read.extend(&refs);
-				input.title = "Index notes".into();
-				let text = doc
-					.body
-					.lines()
-					.filter(|line| !line.starts_with("- [") && !line.starts_with("[More]("))
-					.collect::<Vec<_>>()
-					.join("\n");
-				input
-					.signal
-					.edits
-					.push((doc.updated_at.date_naive().to_string(), text, refs));
 			}
 		}
 		if !doc.revoked {
@@ -419,11 +451,15 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 			}
 			input.read.extend(&refs);
 			if doc.doc_kind == "episode" {
-				input.title = meta["domain"][0]
+				input.title = meta["title"]
 					.as_str()
-					.or_else(|| meta["action"].as_str())
-					.unwrap_or(&doc.title)
-					.into();
+					.and_then(sanitize_title)
+					.or_else(|| meta["domain"][0].as_str().and_then(sanitize_title))
+					.or_else(|| meta["action"].as_str().and_then(sanitize_title))
+					.unwrap_or_else(|| doc.title.clone());
+				if let Some(summary) = meta["summary"].as_str().and_then(sanitize_summary) {
+					input.summary = Some(summary);
+				}
 				note_origin_nodes(&mut input, meta);
 				let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
 				let run = serde_json::from_value(meta["origin_run_id"].clone())?;
@@ -452,6 +488,11 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 			} else {
 				if input.title.is_empty() {
 					input.title = doc.title.clone()
+				}
+				if input.summary.is_none()
+					&& let Some(summary) = meta["summary"].as_str().and_then(sanitize_summary)
+				{
+					input.summary = Some(summary);
 				}
 				if meta["processed"] != doc.revision {
 					input.signal.edits.push((
@@ -522,11 +563,15 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 		}
 		let meta = &doc.metadata.0;
 		if input.title.is_empty() {
-			input.title = meta["domain"][0]
+			input.title = meta["title"]
 				.as_str()
-				.or_else(|| meta["action"].as_str())
-				.unwrap_or(&doc.title)
-				.into();
+				.and_then(sanitize_title)
+				.or_else(|| meta["domain"][0].as_str().and_then(sanitize_title))
+				.or_else(|| meta["action"].as_str().and_then(sanitize_title))
+				.unwrap_or_else(|| doc.title.clone());
+		}
+		if let Some(summary) = meta["summary"].as_str().and_then(sanitize_summary) {
+			input.summary = Some(summary);
 		}
 		covered_nodes.insert(node_name.clone());
 		input.contributing_nodes.insert(node_name);
@@ -592,6 +637,11 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 		if input.title.is_empty() {
 			input.title = doc.title.clone();
 		}
+		if input.summary.is_none()
+			&& let Some(summary) = meta["summary"].as_str().and_then(sanitize_summary)
+		{
+			input.summary = Some(summary);
+		}
 		let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
 		let run = serde_json::from_value(meta["origin_run_id"].clone())?;
 		let mut pushed = false;
@@ -599,7 +649,10 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 		// Node-level Verified amendments never auto-verify Tenant scope.
 		for line in doc.body.lines() {
 			let trimmed = line.trim();
-			if trimmed.is_empty() || trimmed.starts_with("Applies when:") {
+			if trimmed.is_empty()
+				|| trimmed.starts_with("Applies when:")
+				|| trimmed.starts_with("[Next part](")
+			{
 				continue;
 			}
 			let stripped_verified = trimmed.strip_prefix("[Verified] ").map(str::trim);

@@ -260,6 +260,22 @@ pub trait MemoryModels: Send + Sync {
 		bounds: &Bounds,
 		allowance: Allowance,
 	) -> Result<Produced<extraction::Extraction>>;
+	/// Extract facts with bounded existing `(slug, title)` topic hints from the
+	/// target scope's current `INDEX.md` (ADR 0242). Hints are grouping keys only.
+	async fn extract_with_hints(
+		&self,
+		model: &EntityRef,
+		text: &str,
+		evidence: &[Evidence],
+		mode: extraction::Mode,
+		bounds: &Bounds,
+		hints: &[aidash_domain::memory::dreaming::TopicHint],
+		allowance: Allowance,
+	) -> Result<Produced<extraction::Extraction>> {
+		let _ = hints;
+		self.extract(model, text, evidence, mode, bounds, allowance)
+			.await
+	}
 	async fn derive(
 		&self,
 		model: &EntityRef,

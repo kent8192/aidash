@@ -726,6 +726,32 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		.await;
 		result.map_err(Into::into)
 	}
+	async fn memory_start_l0(&mut self, grant: Uuid, share_intended: bool) -> Result<Value> {
+		let memory = crate::apps::knowledge::services::memory_lookup::l0::remote_start_l0(
+			&self.runtime.store,
+			self.access,
+			grant,
+			self.bindings,
+			share_intended,
+		)
+		.await?;
+		Ok(serde_json::to_value(memory)?)
+	}
+	async fn memory_hydrate_l0(
+		&mut self,
+		grant: Uuid,
+		documents: &[aidash_domain::memory::l0::DeliveredDocument],
+	) -> Result<Value> {
+		let content = crate::apps::knowledge::services::memory_lookup::l0::remote_hydrate_l0(
+			&self.runtime.store,
+			self.access,
+			grant,
+			self.bindings,
+			documents,
+		)
+		.await?;
+		Ok(content)
+	}
 	async fn memory_lookup(
 		&mut self,
 		grant: Uuid,
@@ -780,6 +806,23 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		}
 		.await;
 		result.map_err(Into::into)
+	}
+	async fn memory_amend(
+		&mut self,
+		grant: Uuid,
+		admission: Uuid,
+		_key: &str,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		crate::apps::knowledge::services::memory_edit::remote(
+			&self.runtime.store,
+			self.access,
+			grant,
+			admission,
+			edit,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn memory_mutate(
 		&mut self,

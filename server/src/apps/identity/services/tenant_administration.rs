@@ -53,6 +53,7 @@ impl TenantAdministrations {
 				task_model: input.task_model,
 				playbooks: super::interaction::StartPlaybooks::Configurator,
 				scratch_space_id: None,
+				share_intended: false,
 			},
 		)
 		.await

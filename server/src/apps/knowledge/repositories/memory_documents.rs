@@ -11,6 +11,11 @@ use reinhardt::db::{
 	associations::ForeignKeyField,
 	orm::{AtomicTransaction, Model, query::FieldAssignment},
 };
+use reinhardt::{
+	core::exception::Error as FrameworkError,
+	db::{backends::TransactionExecutor, orm::execution::convert_values},
+	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
+};
 use uuid::Uuid;
 
 pub(crate) struct Address<'a> {
@@ -21,7 +26,14 @@ pub(crate) struct Address<'a> {
 
 impl Address<'_> {
 	/// All dimensions of the active path key, including Home and Duty generation.
-	pub async fn load(&self, tx: &mut AtomicTransaction) -> Result<Option<Document>> {
+	pub async fn load(&self, tx: &mut dyn TransactionExecutor) -> Result<Option<Document>> {
+		self.find(tx, false).await
+	}
+	pub async fn find(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		lock: bool,
+	) -> Result<Option<Document>> {
 		let query = Document::objects()
 			.filter(Document::field_tenant().eq(self.tenant))
 			.filter(Document::field_virtual_path().eq(self.path.as_str()))
@@ -56,22 +68,33 @@ impl Address<'_> {
 				}
 			}
 		};
-		Ok(query.all_with_db(tx).await?.pop())
+		let rows = if lock {
+			query.select_for_update().all_with_executor(tx).await
+		} else {
+			query.all_with_executor(tx).await
+		};
+		Ok(rows.map_err(FrameworkError::from)?.pop())
 	}
 
 	/// Start unverified. Confirmation belongs to the separate amendment path.
 	pub async fn create(
 		&self,
-		tx: &mut AtomicTransaction,
+		tx: &mut dyn TransactionExecutor,
 		kind: DocumentKind,
 		title: &str,
 		body: &str,
 		audit: Audit<'_>,
 	) -> Result<Document> {
 		let row = self.row(kind, title, body);
-		Document::objects().create_with_conn(tx, &row).await?;
+		Document::objects()
+			.insert_with_executor(tx, &row)
+			.await
+			.map_err(FrameworkError::from)?;
 		snapshot(tx, &row, audit).await?;
 		Ok(row)
+	}
+	pub(crate) fn new_document(&self, kind: DocumentKind, title: &str, body: &str) -> Document {
+		self.row(kind, title, body)
 	}
 	pub(crate) fn row(&self, kind: DocumentKind, title: &str, body: &str) -> Document {
 		let now = Utc::now();
@@ -147,20 +170,24 @@ pub(crate) struct Audit<'a> {
 /// Keep at most the latest 32 consecutive revisions. Retention never touches
 /// provenance or confirmed amendments, which have independent lifetimes.
 pub(crate) async fn snapshot(
-	tx: &mut AtomicTransaction,
+	tx: &mut dyn TransactionExecutor,
 	row: &Document,
 	audit: Audit<'_>,
 ) -> Result<()> {
 	const SNAPSHOTS: i64 = 32;
 	let version = version(row, audit);
-	Version::objects().create_with_conn(tx, &version).await?;
+	Version::objects()
+		.insert_with_executor(tx, &version)
+		.await
+		.map_err(FrameworkError::from)?;
 	if row.revision > SNAPSHOTS {
-		Version::objects()
-			.filter(Version::field_tenant().eq(&row.tenant))
-			.filter(Version::field_document_id().eq(row.id))
-			.filter(Version::field_revision().lte(row.revision - SNAPSHOTS))
-			.delete_with_conn(tx)
-			.await?;
+		let (sql, values) = Query::delete()
+			.from_table(Alias::new(Version::table_name()))
+			.and_where(Expr::col("tenant").eq(row.tenant.as_str()))
+			.and_where(Expr::col("document_id").eq(Expr::value(row.id)))
+			.and_where(Expr::col("revision").lte(row.revision - SNAPSHOTS))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
 	}
 	Ok(())
 }

@@ -6,10 +6,35 @@ use serde_json::json;
 
 impl Fixture {
 	async fn lookup(&self, name: &str, input: Value) -> Result<Value> {
-		let run = self
+		let mut run = self
 			.store
 			.run(&TenancyScope::tenant("acme")?, self.run)
 			.await?;
+		run.home_node = format!("{DEPLOYMENT}/{}", run.node);
+		let agent = aidash_domain::agent_subject(&run.home_node, &run.agent_id, &run.agent_version);
+		let (revision, mut raw): (i64, Value) = sqlx::query_as(
+			"SELECT revision, document FROM authorization_bundles WHERE tenant = 'acme'",
+		)
+		.fetch_one(self.driver())
+		.await
+		.unwrap();
+		if raw["subjects"].get(&agent).is_none() {
+			raw["subjects"][&agent] = json!({"kind": "agent", "node": run.node.as_str()});
+			self.replace_policy(revision, raw).await;
+		}
+		let chain = vec!["reader".to_owned(), agent];
+		sqlx::query("UPDATE task_executions SET home_node = $1 WHERE id = $2")
+			.bind(&run.home_node)
+			.bind(self.run)
+			.execute(self.driver())
+			.await
+			.unwrap();
+		sqlx::query("UPDATE authorization_execution SET subject_chain = $1 WHERE run_id = $2")
+			.bind(&chain)
+			.bind(self.run)
+			.execute(self.driver())
+			.await
+			.unwrap();
 		let (request, ere) = Lookup::parse(name, input)?;
 		Ok(json!(local(&self.store, &run, request, ere).await?))
 	}

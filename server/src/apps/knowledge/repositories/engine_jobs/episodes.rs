@@ -202,7 +202,7 @@ pub(super) async fn describe(
 				}
 				owner = PersonalOwner::Duty {
 					duty_id,
-					thread_generation: generation.as_u128() as i64 & i64::MAX,
+					thread_generation: PersonalOwner::duty_thread_generation(generation),
 				};
 			}
 		}
@@ -299,20 +299,33 @@ impl Source {
 			} else {
 				serde_json::from_value(meta["parts"].clone())?
 			};
+			let mut prior_meta: BTreeMap<usize, (Option<String>, Option<String>, Option<String>)> =
+				if meta["part_meta"].is_null() {
+					BTreeMap::new()
+				} else {
+					serde_json::from_value(meta["part_meta"].clone())?
+				};
 			prior.insert(part, (episode.facts, episode.incomplete));
+			prior_meta.insert(part, (episode.topic_slug, episode.title, episode.summary));
 			episode = Episode::default();
 			if prior.len() < total {
 				meta["parts"] = json!(prior);
+				meta["part_meta"] = json!(prior_meta);
 				episode.incomplete = true;
 			} else {
 				meta.as_object_mut().unwrap().remove("parts");
-				for (_, (facts, partial)) in prior {
+				meta.as_object_mut().unwrap().remove("part_meta");
+				for (idx, (facts, partial)) in prior {
 					episode.merge(facts, partial);
+					if let Some((slug, title, summary)) = prior_meta.remove(&idx) {
+						episode.merge_meta(slug, title, summary);
+					}
 				}
 			}
 		}
 		if episode.status() == "complete" {
 			let path = DocumentPath::parse(&format!("episodes/{}.md", self.id))?;
+			let default_title = format!("{} episode", self.kind);
 			let mut doc = Address {
 				tenant: &bank.tenant,
 				path: &path,
@@ -320,7 +333,7 @@ impl Source {
 			}
 			.row(
 				DocumentKind::Episode,
-				&format!("{} episode", self.kind),
+				episode.title.as_deref().unwrap_or(&default_title),
 				&episode.markdown(),
 			);
 			doc.metadata = episode

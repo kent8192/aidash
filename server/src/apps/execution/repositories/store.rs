@@ -1879,6 +1879,8 @@ impl Store {
 			let mut context = crate::context::Context::admitted(snapshot, standing);
 			self.pin_native_cache(&mut context);
 			context.role_prompt = role_prompt;
+			context.share_intended =
+				aidash_domain::memory::l0::task_requests_share_intended(&claimed.requirements);
 			// Persist the local execution with the claim; no crash can strand a
 			// claimed task between the control API and its worker queue.
 			{

@@ -508,6 +508,158 @@ async fn tenant_scope_synthesizes_and_erased_index_notes_keep_rebuild_marker(
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn index_ranks_verified_first_retires_overflow_pages_and_splits_in_place(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let verified_job = job(scope.clone(), "topics/deploy-rules.md");
+	let episode_job = job(scope.clone(), "topics/zz-recent.md");
+	let big_job = job(scope.clone(), "topics/large-runbook.md");
+	let index_job = job(scope.clone(), INDEX_PATH);
+
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let s1 = source(&mut tx).await.unwrap();
+	let s2 = source(&mut tx).await.unwrap();
+	let s3 = source(&mut tx).await.unwrap();
+
+	let mut ep_verified = episode(&mut tx, &verified_job, [s1].into(), "require approval")
+		.await
+		.unwrap();
+	ep_verified.metadata.0["topic_slug"] = json!("deploy-rules");
+	ep_verified.metadata.0["title"] = json!("Deploy Rules");
+	ep_verified.metadata.0["summary"] = json!("episode summary");
+	Document::objects()
+		.save_with_executor(&mut *tx, &ep_verified)
+		.await
+		.unwrap();
+
+	let mut ep_plain = episode(&mut tx, &episode_job, [s2].into(), "single observation")
+		.await
+		.unwrap();
+	ep_plain.metadata.0["topic_slug"] = json!("zz-recent");
+	ep_plain.metadata.0["title"] = json!("Recent Note");
+	ep_plain.metadata.0["summary"] = json!("plain episode summary");
+	Document::objects()
+		.save_with_executor(&mut *tx, &ep_plain)
+		.await
+		.unwrap();
+
+	// Seed a legacy overflow index page (`indexes/1.md`) to verify retirement.
+	let legacy_overflow = Address {
+		tenant: TENANT,
+		scope: &scope,
+		path: &DocumentPath::parse("indexes/1.md").unwrap(),
+	}
+	.row(
+		DocumentKind::Index,
+		"Legacy Overflow",
+		"- [Old](topics/old.md)\n",
+	);
+	Document::objects()
+		.insert_with_executor(&mut *tx, &legacy_overflow)
+		.await
+		.unwrap();
+
+	// Seed an oversized episode (> 16 KiB) to verify in-place Part 1 splitting.
+	let large_text = (0..180)
+		.map(|i| format!("step {i:03}: {}", "手順".repeat(36)))
+		.collect::<Vec<_>>()
+		.join("\n");
+	let mut ep_big = episode(&mut tx, &big_job, [s3].into(), &large_text)
+		.await
+		.unwrap();
+	ep_big.metadata.0["topic_slug"] = json!("large-runbook");
+	ep_big.metadata.0["title"] = json!("Large Runbook");
+	ep_big.metadata.0["summary"] = json!("multi-part runbook");
+	Document::objects()
+		.save_with_executor(&mut *tx, &ep_big)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	sweep(&pool).await.unwrap();
+
+	// Attach a host-confirmed Verified amendment to `topics/deploy-rules.md` and rebuild.
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let mut deploy_doc = active(&mut tx, &verified_job).await.unwrap();
+	Amendment::objects()
+		.insert_with_executor(
+			&mut *tx,
+			&Amendment {
+				id: Uuid::new_v4(),
+				tenant: TENANT.into(),
+				document: ForeignKeyField::new(),
+				document_id: deploy_doc.id,
+				stable_section_id: "s1".into(),
+				exact_wording: "Always get lead sign-off before prod deploy".into(),
+				applicability: "production releases".into(),
+				author_subject: "alice".into(),
+				confirmed_by: "alice".into(),
+				confirmed_at: Utc::now(),
+				superseded_by: None,
+				inherited_provenance: vec![s1].into(),
+				erased_at: None,
+			},
+		)
+		.await
+		.unwrap();
+	deploy_doc.metadata.0["rebuild"] = json!(true);
+	Document::objects()
+		.save_with_executor(&mut *tx, &deploy_doc)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	sweep(&pool).await.unwrap();
+
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	// 1. Part 1 stays at canonical path; Part 2 lives at sibling `-part2.md`.
+	let part1 = active(&mut tx, &big_job).await.unwrap();
+	let part2 = active(
+		&mut tx,
+		&job(scope.clone(), "topics/large-runbook-part2.md"),
+	)
+	.await
+	.unwrap();
+	assert!(
+		part1
+			.body
+			.contains("[Next part](topics/large-runbook-part2.md)")
+	);
+	assert!(part1.body.len() <= synthesis::TOPIC_BYTES);
+	assert!(part2.body.len() <= synthesis::TOPIC_BYTES);
+
+	// 2. INDEX.md puts Verified first with its confirmed summary, omits Part 2,
+	//    and retires the legacy `indexes/1.md` overflow page.
+	let idx = active(&mut tx, &index_job).await.unwrap();
+	let lines: Vec<_> = idx.body.lines().collect();
+	assert!(
+		lines[0].contains("topics/deploy-rules.md")
+			&& lines[0].contains("[Verified] Always get lead sign-off before prod deploy"),
+		"unexpected top line: {:?}",
+		lines
+	);
+	assert!(!idx.body.contains("large-runbook-part2.md"));
+	assert!(!idx.body.contains("indexes/1.md"));
+	let retired = documents(&mut tx, TENANT, vec![legacy_overflow.id])
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert!(retired.revoked);
+
+	// 3. `scope_topic_hints` reads up to 200 (slug, title) pairs from INDEX.md.
+	let hints = scope_topic_hints(&mut tx, TENANT, &scope).await.unwrap();
+	assert_eq!(hints[0].slug, "deploy-rules");
+	assert_eq!(hints[0].title, "Deploy Rules");
+	assert!(hints.iter().any(|h| h.slug == "large-runbook"));
+	assert!(hints.iter().any(|h| h.slug == "zz-recent"));
+}
+
 async fn add_node(db: &DatabaseFixture, node: &NodeName, label: &str) {
 	let mut seed = db.begin_fixture().await;
 	for q in [

@@ -82,10 +82,185 @@ impl Rationale {
 	}
 }
 
+/// Maximum Unicode scalar characters for a normalized `topic_slug` (ADR 0242).
+pub const MAX_SLUG_CHARS: usize = 48;
+/// Maximum UTF-8 bytes for a single-line index summary (ADR 0241 / ADR 0242).
+pub const MAX_SUMMARY_BYTES: usize = 120;
+/// Maximum existing `(slug, title)` hints supplied to Phase 1 extraction (ADR 0242).
+pub const MAX_TOPIC_HINTS: usize = 200;
+const MAX_TITLE_CHARS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicHint {
+	pub slug: String,
+	pub title: String,
+}
+
+/// Normalize a model- or metadata-supplied slug into a safe `DocumentPath`
+/// component (lowercase Unicode/ASCII alphanumerics, `-`, `_`, max 48 chars).
+pub fn normalize_slug(raw: &str) -> Option<String> {
+	let mut out = String::new();
+	let mut chars = 0usize;
+	let mut pending_dash = false;
+	for ch in raw.trim().chars().flat_map(char::to_lowercase) {
+		if ch.is_alphanumeric() || ch == '_' {
+			if pending_dash && !out.is_empty() {
+				if chars + 1 > MAX_SLUG_CHARS || out.len() + 1 > 110 {
+					break;
+				}
+				out.push('-');
+				chars += 1;
+			}
+			pending_dash = false;
+			if chars + 1 > MAX_SLUG_CHARS || out.len() + ch.len_utf8() > 110 {
+				break;
+			}
+			out.push(ch);
+			chars += 1;
+		} else if !out.is_empty() {
+			pending_dash = true;
+		}
+	}
+	let trimmed = out.trim_matches(['-', '_']);
+	if trimmed.is_empty() {
+		return None;
+	}
+	let candidate = trimmed.to_owned();
+	super::documents::DocumentPath::parse(&format!("topics/{candidate}.md")).ok()?;
+	Some(candidate)
+}
+
+/// Collapse whitespace and remove Markdown link brackets from a topic title.
+pub fn sanitize_title(raw: &str) -> Option<String> {
+	let mut out = String::new();
+	let mut count = 0usize;
+	let mut last_space = true;
+	for ch in raw.chars() {
+		if matches!(ch, '[' | ']') {
+			continue;
+		}
+		if ch.is_whitespace() || ch.is_control() {
+			if !last_space && count < MAX_TITLE_CHARS {
+				out.push(' ');
+				count += 1;
+				last_space = true;
+			}
+		} else {
+			if count >= MAX_TITLE_CHARS {
+				break;
+			}
+			out.push(ch);
+			count += 1;
+			last_space = false;
+		}
+	}
+	let trimmed = out.trim();
+	(!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Normalize a one-line summary and cap it at [`MAX_SUMMARY_BYTES`] on a UTF-8 boundary.
+pub fn sanitize_summary(raw: &str) -> Option<String> {
+	let mut collapsed = String::new();
+	let mut last_space = true;
+	for ch in raw.chars() {
+		if ch.is_whitespace() || ch.is_control() {
+			if !last_space {
+				collapsed.push(' ');
+				last_space = true;
+			}
+		} else {
+			collapsed.push(ch);
+			last_space = false;
+		}
+	}
+	let trimmed = collapsed.trim();
+	if trimmed.is_empty() {
+		return None;
+	}
+	if trimmed.len() <= MAX_SUMMARY_BYTES {
+		return Some(trimmed.to_owned());
+	}
+	let ellipsis = "…";
+	let limit = MAX_SUMMARY_BYTES - ellipsis.len();
+	let end = trimmed.floor_char_boundary(limit.min(trimmed.len()));
+	let prefix = trimmed[..end].trim_end();
+	if prefix.is_empty() {
+		return None;
+	}
+	Some(format!("{prefix}{ellipsis}"))
+}
+
+/// Derive a deterministic one-line summary from the first non-heading content line.
+pub fn excerpt_from_body(body: &str) -> Option<String> {
+	for raw_line in body.lines() {
+		let trimmed = raw_line.trim();
+		if trimmed.is_empty()
+			|| trimmed.starts_with('#')
+			|| trimmed.starts_with("<!--")
+			|| trimmed == "---"
+			|| trimmed.starts_with("[Next part](")
+		{
+			continue;
+		}
+		let stripped = trimmed
+			.strip_prefix("- ")
+			.or_else(|| trimmed.strip_prefix("* "))
+			.unwrap_or(trimmed)
+			.trim();
+		if let Some(summary) = sanitize_summary(stripped) {
+			return Some(summary);
+		}
+	}
+	None
+}
+
+/// Extract up to `max` `(slug, title)` hints from a scope's current `INDEX.md`.
+pub fn parse_index_hints(body: &str, max: usize) -> Vec<TopicHint> {
+	let mut hints = Vec::new();
+	let mut seen = BTreeSet::new();
+	for line in body.lines() {
+		if hints.len() >= max {
+			break;
+		}
+		let trimmed = line.trim();
+		let Some(rest) = trimmed
+			.strip_prefix("- [")
+			.or_else(|| trimmed.strip_prefix("* ["))
+		else {
+			continue;
+		};
+		let Some((title, after_mid)) = rest.split_once("](") else {
+			continue;
+		};
+		let Some((path, _)) = after_mid.split_once(')') else {
+			continue;
+		};
+		let Some(stem) = path
+			.trim()
+			.strip_prefix("topics/")
+			.and_then(|p| p.strip_suffix(".md"))
+		else {
+			continue;
+		};
+		let Some(slug) = normalize_slug(stem) else {
+			continue;
+		};
+		if !seen.insert(slug.clone()) {
+			continue;
+		}
+		let title = sanitize_title(title).unwrap_or_else(|| slug.clone());
+		hints.push(TopicHint { slug, title });
+	}
+	hints
+}
+
 #[derive(Default)]
 pub struct Episode {
 	pub facts: Vec<Content>,
 	pub incomplete: bool,
+	pub topic_slug: Option<String>,
+	pub title: Option<String>,
+	pub summary: Option<String>,
 }
 impl Episode {
 	pub fn merge(&mut self, facts: Vec<Content>, incomplete: bool) {
@@ -101,6 +276,26 @@ impl Episode {
 				self.facts.push(fact)
 			}
 		}
+	}
+	pub fn merge_meta(
+		&mut self,
+		topic_slug: Option<String>,
+		title: Option<String>,
+		summary: Option<String>,
+	) {
+		if self.topic_slug.is_none() {
+			self.topic_slug = topic_slug.as_deref().and_then(normalize_slug);
+		}
+		if self.title.is_none() {
+			self.title = title.as_deref().and_then(sanitize_title);
+		}
+		if self.summary.is_none() {
+			self.summary = summary.as_deref().and_then(sanitize_summary);
+		}
+	}
+	pub fn merge_episode(&mut self, other: Episode) {
+		self.merge(other.facts, other.incomplete);
+		self.merge_meta(other.topic_slug, other.title, other.summary);
 	}
 	pub fn status(&self) -> &'static str {
 		if self.incomplete {
@@ -141,6 +336,7 @@ impl Episode {
 		json!({"origin_case_id":origin.independent_evidence(),"origin_run_id":origin.origin_run_id,
         "third_party_restricted":origin.third_party_restricted,"domain":domains,"system":system,"action":action,
         "aliases":aliases,"failure_kind":failure,"facts":self.facts,
+        "topic_slug":self.topic_slug,"title":self.title,"summary":self.summary,
         "human_stated_rationale":rationale.human_stated_rationale,"context_inferred_rationale":rationale.context_inferred_rationale})
 	}
 }
@@ -224,5 +420,47 @@ mod tests {
 			Some("allowance_exhausted")
 		);
 		assert_eq!(deferral(true, Some(&pin), Some(&pin), 1), None);
+	}
+
+	#[test]
+	fn slug_summary_and_index_hint_helpers_normalize_and_bound_inputs() {
+		assert_eq!(
+			normalize_slug("  Deploy / Checklist_v2!!  ").as_deref(),
+			Some("deploy-checklist_v2")
+		);
+		assert_eq!(
+			normalize_slug("../etc/passwd").as_deref(),
+			Some("etc-passwd")
+		);
+		assert_eq!(normalize_slug("///---").as_deref(), None);
+		let long_slug = normalize_slug(&"a".repeat(80)).unwrap();
+		assert_eq!(long_slug.chars().count(), MAX_SLUG_CHARS);
+
+		let long_summary =
+			sanitize_summary(&format!("line1\n\tline2 {}", "あ".repeat(60))).unwrap();
+		assert!(long_summary.len() <= MAX_SUMMARY_BYTES);
+		assert!(!long_summary.contains('\n'));
+		assert!(long_summary.ends_with('…'));
+
+		let index_body = "\
+- [Deploy Rules](topics/deploy-rules.md) — [Verified] require sign-off
+- [API Retry](topics/api-retry.md) — backoff on 429
+- [Duplicate](topics/deploy-rules.md) — ignored duplicate
+- [Ignored Non-Topic](notes/other.md) — skip
+";
+		let hints = parse_index_hints(index_body, MAX_TOPIC_HINTS);
+		assert_eq!(
+			hints,
+			vec![
+				TopicHint {
+					slug: "deploy-rules".into(),
+					title: "Deploy Rules".into(),
+				},
+				TopicHint {
+					slug: "api-retry".into(),
+					title: "API Retry".into(),
+				},
+			]
+		);
 	}
 }

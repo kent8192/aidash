@@ -228,12 +228,21 @@ pub struct Fact {
 pub struct Answer {
 	pub facts: Vec<Fact>,
 	pub more: bool,
+	#[serde(default)]
+	pub topic_slug: Option<String>,
+	#[serde(default)]
+	pub title: Option<String>,
+	#[serde(default)]
+	pub summary: Option<String>,
 }
 
 pub struct Admitted {
 	pub facts: Vec<Content>,
 	pub dropped: Vec<Dropped>,
 	pub more: bool,
+	pub topic_slug: Option<String>,
+	pub title: Option<String>,
+	pub summary: Option<String>,
 }
 
 impl Answer {
@@ -245,7 +254,7 @@ impl Answer {
 		let definition = &mut format["json_schema"];
 		definition["name"] = serde_json::json!("closing_extraction");
 		let schema = &mut definition["schema"];
-		schema["required"] = serde_json::json!(["facts", "more"]);
+		schema["required"] = serde_json::json!(["facts", "more", "topic_slug", "title", "summary"]);
 		schema["properties"]
 			.as_object_mut()
 			.expect("extraction properties")
@@ -314,6 +323,18 @@ impl Answer {
 			facts,
 			dropped,
 			more: self.more,
+			topic_slug: self
+				.topic_slug
+				.as_deref()
+				.and_then(super::dreaming::normalize_slug),
+			title: self
+				.title
+				.as_deref()
+				.and_then(super::dreaming::sanitize_title),
+			summary: self
+				.summary
+				.as_deref()
+				.and_then(super::dreaming::sanitize_summary),
 		}
 	}
 }
