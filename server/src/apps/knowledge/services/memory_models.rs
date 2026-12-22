@@ -1111,10 +1111,12 @@ impl Models {
 			));
 		}
 		// The hints were read in an earlier transaction. A source withdrawn since
-		// must not reach the provider, so the job fetches its hints again.
+		// must not reach the provider, so the job fetches its hints again. The
+		// others stay held until the reservation commits, so a later withdrawal
+		// finds a call that is on its way. One that is under way counts as done.
 		if let Some(audience) = &audience {
 			let shown: Vec<_> = shown.iter().copied().collect();
-			let authority = Authority::load(&mut tx, &self.bank.tenant, &shown, false).await?;
+			let authority = Authority::try_hold(&mut tx, &self.bank.tenant, &shown).await?;
 			if !audience.may_read(&authority, &shown) {
 				return Err(Error::Conflict(CHANGED_DURING_CALL.into()));
 			}

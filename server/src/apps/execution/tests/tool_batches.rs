@@ -2665,13 +2665,16 @@ async fn sweep_again(b: &Batching) {
 /// An extraction request names existing topics. When the source behind one is
 /// withdrawn before publication, nothing of the answer may be published, and
 /// the recorded answer may not be replayed either. When it is withdrawn before
-/// the call is reserved, the request may not leave at all.
+/// the call is reserved, the request may not leave at all. A reservation that has
+/// checked the source holds it, so the withdrawal comes after the reservation.
 #[rstest::rstest]
-#[case::before_the_call(true)]
-#[case::during_the_call(false)]
+#[case::before_the_call(Some("memory_model_operations"), 0)]
+#[case::while_the_call_is_reserved(Some("memory_model_attempts"), 1)]
+#[case::during_the_call(None, 1)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
-	#[case] before_the_call: bool,
+	#[case] reservation_waits_for: Option<&str>,
+	#[case] sent: usize,
 	#[future(awt)]
 	#[from(common::runtime)]
 	runtime: RuntimeFixture,
@@ -2713,7 +2716,7 @@ async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
 	};
 	let mut first = answer(Some("Project Osprey"));
 	first["hold"] = json!(true);
-	if !before_the_call {
+	if sent == 1 {
 		b.responses.lock().unwrap().push_back(first);
 	}
 	let requests = || -> Vec<String> {
@@ -2735,14 +2738,20 @@ async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
 			.filter(|metadata: &Value| metadata["action"] == "run")
 			.collect()
 	};
-	// The job has its hints when it reserves the call, and stops there.
+	// Maintenance comes first in a sweep and would stop at the same tables.
+	sqlx::query("UPDATE memory_bank_settings SET next_maintenance = now() + interval '1 hour'")
+		.execute(&pool)
+		.await
+		.unwrap();
+	// The job has its hints when it reserves the call, and stops there. It checks
+	// them between the writes to the two tables.
 	let mut reservation = pool.begin().await.unwrap();
 	let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
 		.fetch_one(&mut *reservation)
 		.await
 		.unwrap();
-	if before_the_call {
-		sqlx::query("LOCK TABLE memory_model_operations IN SHARE MODE")
+	if let Some(table) = reservation_waits_for {
+		sqlx::query(&format!("LOCK TABLE {table} IN SHARE MODE"))
 			.execute(&mut *reservation)
 			.await
 			.unwrap();
@@ -2750,7 +2759,7 @@ async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
 	let store = b.f.store.clone();
 	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
 	tokio::time::timeout(Duration::from_secs(60), async {
-		if !before_the_call {
+		if reservation_waits_for.is_none() {
 			b.gate.entered.notified().await;
 			return;
 		}
@@ -2767,15 +2776,36 @@ async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
 	})
 	.await
 	.expect("Closing Extraction must reserve and call its model");
-	let sent = usize::from(!before_the_call);
-	assert_eq!(requests().len(), sent);
+	assert_eq!(
+		requests().len(),
+		usize::from(reservation_waits_for.is_none())
+	);
+	let mut withdrawal = tokio::spawn({
+		let pool = pool.clone();
+		async move { delete_source(&pool, hinted).await }
+	});
+	let checked = reservation_waits_for == Some("memory_model_attempts");
+	if checked {
+		assert!(
+			tokio::time::timeout(Duration::from_secs(1), &mut withdrawal)
+				.await
+				.is_err(),
+			"the reservation holds the source that it has checked"
+		);
+		reservation.rollback().await.unwrap();
+		tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
+			.await
+			.expect("the reserved call is sent");
+		withdrawal.await.unwrap();
+	} else {
+		withdrawal.await.unwrap();
+		reservation.rollback().await.unwrap();
+	}
 	assert!(
 		requests()
 			.iter()
 			.all(|request| request.contains("project-osprey"))
 	);
-	delete_source(&pool, hinted).await;
-	reservation.rollback().await.unwrap();
 	b.gate.release.notify_one();
 	sweep.await.unwrap().unwrap();
 	assert_eq!(requests().len(), sent, "a withdrawn hint is never sent");
