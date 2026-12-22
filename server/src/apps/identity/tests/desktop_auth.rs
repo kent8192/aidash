@@ -959,13 +959,25 @@ async fn desktop_exchange_rechecks_revocation_after_waiting_for_identity(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let exchange = approved_handoff(&app).await;
-	let mut tx = f.store.pool.driver().begin().await.unwrap();
-	let lock = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("dashboard_identities"))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&lock).fetch_one(&mut *tx).await.unwrap();
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::scalar_one::<uuid::Uuid>(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::DashboardIdentities,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_identities"))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let pending = tokio::spawn({
 		let app = app.clone();
 		let exchange = exchange.clone();

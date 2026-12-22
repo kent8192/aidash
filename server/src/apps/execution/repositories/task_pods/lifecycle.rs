@@ -438,6 +438,191 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 	}))
 }
 
+/// Pre-lock every Pod, target Layer, pending command and checkpoint of a Space
+/// purge in strict ADR 0231 order (`2190 -> 2200 -> 2210 -> 2220`) before
+/// applying transitions across multiple Layers and Warm Pods.
+pub(super) async fn load_for_purge(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space: Uuid,
+	layer_ids: &[Uuid],
+) -> Result<(Vec<Rows>, Vec<TaskPod>)> {
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let mut pods: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
+	let mut pods_by_layer = std::collections::BTreeMap::<Uuid, TaskPod>::new();
+	let mut warm_pods = Vec::new();
+	for pod in pods.drain(..) {
+		match pod.layer_id {
+			Some(layer_id) => {
+				pods_by_layer.insert(layer_id, pod);
+			}
+			None => warm_pods.push(pod),
+		}
+	}
+	if layer_ids.is_empty() {
+		return Ok((Vec::new(), warm_pods));
+	}
+	let sorted = crate::database::lock_order::SortedIds::new(layer_ids.iter().copied());
+	let layers: Vec<TaskLayer> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		sorted
+			.iter()
+			.copied()
+			.map(crate::database::lock_order::LockKey::Uuid)
+			.collect(),
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+			.and_where(
+				reinhardt::query::Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)),
+			)
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
+	let _: Vec<TaskLayerCommand> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayerCommands,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskLayerCommand::table_name()))
+			.and_where(reinhardt::query::Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
+	let checkpoints: Vec<LayerCheckpoint> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionLayerCheckpoints,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(LayerCheckpoint::table_name()))
+			.and_where(
+				reinhardt::query::Expr::col("layer_id")
+					.is_in(sorted.iter().copied().map(Expr::value)),
+			)
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
+	let mut checkpoints_by_layer = std::collections::BTreeMap::<Uuid, Vec<LayerCheckpoint>>::new();
+	for checkpoint in checkpoints {
+		checkpoints_by_layer
+			.entry(checkpoint.layer_id)
+			.or_default()
+			.push(checkpoint);
+	}
+	let rows = layers
+		.into_iter()
+		.map(|layer| {
+			let id = layer.id;
+			let mut layer_checkpoints = checkpoints_by_layer.remove(&id).unwrap_or_default();
+			layer_checkpoints.sort_by_key(|c| c.position);
+			Rows {
+				layer,
+				pod: pods_by_layer.remove(&id),
+				checkpoints: layer_checkpoints,
+				template: None,
+			}
+		})
+		.collect();
+	Ok((rows, warm_pods))
+}
+
+/// Apply `apply_warm` to an already locked Warm Pod row.
+pub(super) async fn apply_warm_row(
+	tx: &mut dyn TransactionExecutor,
+	row: TaskPod,
+	observation: Option<(Option<NonZeroU64>, &ObservationKind)>,
+	now: DateTime<Utc>,
+) -> Result<Option<TaskPod>> {
+	let now = clock(now);
+	let pod_id = row.id;
+	let before = pod_of(&row)?;
+	let (pod, commands, ignored) = before.next_warm(observation, now);
+	if let Some(why) = ignored {
+		count_ignored(why, &Event::Tick, None, Some(pod_id));
+	}
+	if pod == before && commands.is_empty() {
+		return Ok(Some(row));
+	}
+	store_warm_exec(tx, row, &pod, &commands, now).await
+}
+
+/// Apply `retire_warm` to an already locked Warm Pod row.
+pub(super) async fn retire_warm_row(
+	tx: &mut dyn TransactionExecutor,
+	row: TaskPod,
+	now: DateTime<Utc>,
+) -> Result<Option<TaskPod>> {
+	let now = clock(now);
+	let (pod, commands) = pod_of(&row)?.retire();
+	store_warm_exec(tx, row, &pod, &commands, now).await
+}
+
+async fn store_warm_exec(
+	tx: &mut dyn TransactionExecutor,
+	mut row: TaskPod,
+	pod: &Pod,
+	commands: &[Command],
+	now: DateTime<Utc>,
+) -> Result<Option<TaskPod>> {
+	write_pod(&mut row, pod, now)?;
+	TaskPod::objects()
+		.save_with_executor(&mut *tx, &row)
+		.await
+		.map_err(DbError::from)?;
+	for command in commands {
+		if matches!(command, Command::ForgetPod) {
+			discard_commands(tx, None, Some(row.id)).await?;
+			TaskPod::objects()
+				.delete_with_executor(&mut *tx, row.id)
+				.await
+				.map_err(DbError::from)?;
+			return Ok(None);
+		}
+		queue(
+			tx,
+			&row.tenant,
+			row.scratch_space_id,
+			None,
+			Some(row.id),
+			command,
+			now,
+		)
+		.await?;
+	}
+	Ok(Some(row))
+}
+
 /// Store `slot` over `rows`, returning the rows as stored.
 async fn store(
 	tx: &mut dyn TransactionExecutor,
@@ -996,37 +1181,12 @@ pub(super) async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Opti
 
 async fn store_warm(
 	tx: &mut Transaction,
-	mut row: TaskPod,
+	row: TaskPod,
 	pod: &Pod,
 	commands: &[Command],
 	now: DateTime<Utc>,
 ) -> Result<Option<TaskPod>> {
-	write_pod(&mut row, pod, now)?;
-	TaskPod::objects()
-		.save_with_executor(&mut **tx, &row)
-		.await
-		.map_err(DbError::from)?;
-	for command in commands {
-		if matches!(command, Command::ForgetPod) {
-			discard_commands(tx, None, Some(row.id)).await?;
-			TaskPod::objects()
-				.delete_with_executor(&mut **tx, row.id)
-				.await
-				.map_err(DbError::from)?;
-			return Ok(None);
-		}
-		queue(
-			tx,
-			&row.tenant,
-			row.scratch_space_id,
-			None,
-			Some(row.id),
-			command,
-			now,
-		)
-		.await?;
-	}
-	Ok(Some(row))
+	store_warm_exec(&mut **tx, row, pod, commands, now).await
 }
 
 /// A report or a clock tick for a Warm Pod. `None` when the row is gone.

@@ -15,8 +15,8 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, OrmExecutor, QueryRow};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SelectStatement, SimpleExpr,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement,
+	SimpleExpr,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -239,7 +239,7 @@ enum Next {
 
 async fn claim_next(tx: &mut dyn TransactionExecutor, lease: chrono::Duration) -> Result<Next> {
 	let now = chrono::Utc::now();
-	let (sql, values) = Query::select()
+	let selection = Query::select()
 		.columns(
 			[
 				"tenant",
@@ -268,13 +268,21 @@ async fn claim_next(tx: &mut dyn TransactionExecutor, lease: chrono::Duration) -
 		)
 		.order_by(Alias::new("updated_at"), reinhardt::query::Order::Asc)
 		.limit(1)
-		.lock(LockType::Update)
-		.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-		.build(PostgresQueryBuilder);
-	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		.to_owned();
+	let Some(row) = crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::AgentKnowledgeExtractions,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		selection,
+		None,
+	)
+	.await?
+	else {
 		return Ok(Next::None);
 	};
-	let row = QueryRow::from_backend_row(row).data;
+	let row = QueryRow::from_backend_row(row.into_inner()).data;
 	let lapsed = !row["claimed_until"].is_null();
 	let invalid = || Error::Invalid("invalid Reference Document extraction".into());
 	let claimed = Claimed {

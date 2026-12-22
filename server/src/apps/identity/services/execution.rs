@@ -362,22 +362,22 @@ pub(crate) async fn set_task_model(
 	task: Uuid,
 	selection: Option<&aidash_domain::TaskModel>,
 ) -> Result<()> {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _};
 	if let Some(selection) = selection {
-		crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("tasks"))
-				.value_expr(
-					Alias::new("task_model"),
-					Expr::value(serde_json::to_value(selection)?),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.and_where(Expr::col("status").eq(Expr::value("OPEN")))
-				.to_string(PostgresQueryBuilder),
+		let value = serde_json::to_value(selection)?;
+		crate::database::lock_order::execute_update_for_mode(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("task_model"), Expr::value(value))
+					.and_where(Expr::col("id").eq(Expr::value(task)))
+					.and_where(Expr::col("status").eq(Expr::value("OPEN")));
+			},
 		)
-		.execute(&mut **access.tx)
 		.await?;
 	}
 	Ok(())

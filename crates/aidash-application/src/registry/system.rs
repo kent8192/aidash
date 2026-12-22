@@ -896,33 +896,59 @@ pub async fn seed(
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.chain(preinstalled_entries(validation, node)?)
 		.collect();
-	for entry in dependencies_first(entries, node) {
-		// Keep the historical declaration resolvable, and wait for official
-		// documentation before installing this experimental provider tool.
-		if matches!(
-			entry.id.as_str(),
-			"provider.openrouter.experimental__search_models"
-				| "aidash.bundle.provider_search_models"
-		) {
-			continue;
-		}
-		aidash_domain::registry::rules::validate_metadata(&entry, false)?;
+	let entries: Vec<_> = entries
+		.into_iter()
+		.filter(|entry| {
+			!matches!(
+				entry.id.as_str(),
+				"provider.openrouter.experimental__search_models"
+					| "aidash.bundle.provider_search_models"
+			)
+		})
+		.collect();
+	for entry in &entries {
+		aidash_domain::registry::rules::validate_metadata(entry, false)?;
+	}
+	// Pre-acquire Registry (1300) Share locks in deterministic ascending
+	// "{id}@{version}" order before dependency-ordered writes (ADR 0231).
+	let mut lock_keys: Vec<(String, String)> = scope.prepare_seed(&entries).await?;
+	lock_keys.extend(
+		entries
+			.iter()
+			.map(|entry| (entry.id.clone(), entry.version.clone())),
+	);
+	lock_keys.sort_by(|a, b| format!("{}@{}", a.0, a.1).cmp(&format!("{}@{}", b.0, b.1)));
+	lock_keys.dedup();
+	let mut existing = std::collections::BTreeMap::new();
+	for (id, version) in lock_keys {
 		// Restart may precede recovery of a prepared transaction. Even an
 		// INSERT that does nothing takes Registry's statement-level write guard.
-		match scope.definition(&entry.id, &entry.version).await {
-			Ok(saved) if saved == entry => {}
-			Ok(_) => {
+		let saved = match scope.definition(&id, &version).await {
+			Ok(saved) => Some(saved),
+			Err(crate::Error::NotFound(_)) => None,
+			Err(error) => return Err(error),
+		};
+		existing.insert((id, version), saved);
+	}
+	for entry in dependencies_first(entries, node) {
+		match existing
+			.get(&(entry.id.clone(), entry.version.clone()))
+			.and_then(Option::as_ref)
+		{
+			Some(saved) if saved == &entry => {}
+			Some(_) => {
 				tracing::warn!(
 					id = %entry.id,
 					version = %entry.version,
 					"system declaration differs from this build; overwriting it with the build's bytes"
 				);
 				scope.replace_system_definition(&entry).await?;
+				existing.insert((entry.id.clone(), entry.version.clone()), Some(entry));
 			}
-			Err(crate::Error::NotFound(_)) => {
+			None => {
 				scope.insert_definition(&entry).await?;
+				existing.insert((entry.id.clone(), entry.version.clone()), Some(entry));
 			}
-			Err(error) => return Err(error),
 		}
 	}
 	Ok(())

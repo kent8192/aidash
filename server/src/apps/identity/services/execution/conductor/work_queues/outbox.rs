@@ -510,8 +510,14 @@ async fn verify_recipient_permissions(
 	let Some(q) = state.runtime.queues.get(queue_name) else {
 		return Ok(Some(BLOCKER_DENIED));
 	};
+	let mut proof_threads =
+		deliveries::collect_proof_threads(&mut **tx, q, &[item_id], Some(&state.runtime)).await?;
+	proof_threads.insert(run.thread_id);
+	if let Some(exchanges) = q.executions.get(item_id).and_then(|e| e.files.get(who)) {
+		proof_threads.extend(exchanges.iter().map(|e| e.thread));
+	}
 	match super::recipient::Recipient::Proof(tx)
-		.bind(store, run)
+		.bind_with_threads(store, run, &proof_threads)
 		.await
 	{
 		Ok(Some(mut reader)) => {
@@ -642,7 +648,7 @@ async fn inspect_recipient(
 			notify_conductor: false,
 		});
 	};
-	let run = match RunInput::inbox_receiver(&mut **tx, run_id).await {
+	let run = match RunInput::read_run(&mut **tx, run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => {
 			return Ok(RecipientCheck::Hold {
@@ -652,27 +658,15 @@ async fn inspect_recipient(
 		}
 		Err(err) => return Err(err),
 	};
-	if run.phase().is_terminal()
-		|| run.control == RunControl::Cancelled
-		|| run.state.failure_delivery()
-	{
+	if let Some((code, notify_conductor)) = recipient_run_blocker(&run) {
 		return Ok(RecipientCheck::Hold {
-			code: BLOCKER_ENDED,
-			notify_conductor: true,
+			code,
+			notify_conductor,
 		});
 	}
-	if input_ledger::closing(&run) {
-		return Ok(RecipientCheck::Hold {
-			code: BLOCKER_CLOSING,
-			notify_conductor: true,
-		});
-	}
-	if !run.ledger_worker_ready && run.lease_owner.is_some() {
-		return Ok(RecipientCheck::Hold {
-			code: BLOCKER_LEASED,
-			notify_conductor: false,
-		});
-	}
+	// Verify recipient authority (AuthorizationBundles 140 .. AuthorizationThreads 1570)
+	// before delivery publishes the notice (AdvisoryRunInput 2035) and locks
+	// RunInboxHeads (3500) inside `RunInput::team_message` (ADR 0231).
 	if let Some(denied_or_pending) =
 		verify_recipient_permissions(store, tx, state, queue_name, item_id, who, &run).await?
 	{
@@ -686,6 +680,22 @@ async fn inspect_recipient(
 		thread_id: task.thread_id,
 		run: Box::new(run),
 	})
+}
+
+fn recipient_run_blocker(run: &Run) -> Option<(&'static str, bool)> {
+	if run.phase().is_terminal()
+		|| run.control == RunControl::Cancelled
+		|| run.state.failure_delivery()
+	{
+		return Some((BLOCKER_ENDED, true));
+	}
+	if input_ledger::closing(run) {
+		return Some((BLOCKER_CLOSING, true));
+	}
+	if !run.ledger_worker_ready && run.lease_owner.is_some() {
+		return Some((BLOCKER_LEASED, false));
+	}
+	None
 }
 
 fn push_unique_event(
@@ -1007,7 +1017,7 @@ async fn try_deliver_conductor_notice(
 	let Some(conductor) = state.runtime.conductor else {
 		return Ok(Some(BLOCKER_MISSING));
 	};
-	let run = match RunInput::inbox_receiver(&mut **tx, conductor).await {
+	let run = match RunInput::read_run(&mut **tx, conductor).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(Some(BLOCKER_ENDED)),
 		Err(err) => return Err(err),
@@ -2658,6 +2668,9 @@ mod tests {
 
 		// The pass owner can read this Thread. The recipient's agent cannot.
 		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		deliveries::prelock_recheck_threads(&mut **owner.tx, &saved.runtime, &[thread])
+			.await
+			.unwrap();
 		let resource = owner.thread(thread).await.unwrap();
 		owner.require(&resource, "thread.read").await.unwrap();
 		native::borrowed(deliveries::recheck(

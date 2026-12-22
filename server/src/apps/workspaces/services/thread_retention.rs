@@ -33,21 +33,28 @@ pub async fn sweep(store: &Store) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 	let mut tx = store.pool.begin(&scope).await?;
 	let threshold = Utc::now() - Duration::days(30);
-	let sql = Query::update()
-		.table(Alias::new("threads"))
-		.value_expr(
-			Alias::new("archived_at"),
-			Expr::col("closed_at").add(Expr::cust("INTERVAL '30 days'")),
-		)
-		.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-		// Direct and conducted Threads follow one rule; a nested Thread waits
-		// for its Card so the two never archive on different days.
-		.and_where(Expr::col("card_thread_id").is_null())
-		.and_where(Expr::col("closed_at").lte(Expr::value(threshold)))
-		.and_where(Expr::col("archived_at").is_null())
-		.and_where(Expr::col("deleted_at").is_null())
-		.to_string(PostgresQueryBuilder);
-	native::query(&sql).execute(&mut *tx).await?;
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("archived_at"),
+					Expr::col("closed_at").add(Expr::cust("INTERVAL '30 days'")),
+				)
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+				// Direct and conducted Threads follow one rule; a nested Thread waits
+				// for its Card so the two never archive on different days.
+				.and_where(Expr::col("card_thread_id").is_null())
+				.and_where(Expr::col("closed_at").lte(Expr::value(threshold)))
+				.and_where(Expr::col("archived_at").is_null())
+				.and_where(Expr::col("deleted_at").is_null());
+		},
+	)
+	.await?;
 	let settings = Query::select()
 		.column(Alias::new("archived_thread_retention_days"))
 		.from(Alias::new("tenant_execution_settings"))
@@ -197,15 +204,21 @@ async fn close_idle_failure(store: &Store, tenant: &str, id: Uuid) -> Result<()>
 	// subqueries read the snapshot from before it waited for the lock, so
 	// reading the last write in the locking statement would miss a message
 	// committed during the wait.
-	let sql = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("threads"))
-		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.and_where(Expr::col("closed_at").is_null())
-		.and_where(Expr::col("deleted_at").is_null())
-		.lock(reinhardt::query::LockType::NoKeyUpdate)
-		.to_string(PostgresQueryBuilder);
-	let locked: Option<Uuid> = native::query_scalar(&sql).scalar_optional(&mut *tx).await?;
+	let locked: Option<Uuid> = crate::database::lock_order::scalar_optional(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("closed_at").is_null())
+			.and_where(Expr::col("deleted_at").is_null())
+			.to_owned(),
+	)
+	.await?;
 	if locked.is_none() {
 		return Ok(());
 	}

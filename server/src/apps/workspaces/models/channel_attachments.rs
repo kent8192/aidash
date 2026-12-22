@@ -163,15 +163,30 @@ impl ChannelAttachment {
 		ids: &[Uuid],
 		capacity: &aidash_domain::capacity::DeploymentCapacity,
 	) -> Result<Vec<Self>> {
-		let mut files = Self::objects()
-			.filter(Self::field_thread_id().eq(sender.thread_id))
-			.filter(Self::field_uploaded_by().eq(sender.sender.clone()))
-			.filter(Self::field_planned_completion().eq(Some(exchange)))
-			.filter(Self::field_id().is_in(ids.to_vec()))
-			.select_for_update()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(FrameworkError::from)?;
+		let sorted = crate::database::lock_order::SortedIds::new(ids.iter().copied());
+		let query = Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("thread_id").eq(Expr::value(sender.thread_id)))
+			.and_where(Expr::col("uploaded_by").eq(Expr::value(&sender.sender)))
+			.and_where(Expr::col("planned_completion").eq(Expr::value(exchange)))
+			.and_where(Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned();
+		let mut files = crate::database::lock_order::queries::query_all_models::<Self>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::ChannelAttachments,
+			sorted
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+			Some("id"),
+		)
+		.await?;
 		if files.len() != ids.len()
 			|| files
 				.iter()
@@ -289,16 +304,30 @@ impl ChannelAttachment {
 				"Invalid Completion Message attachment count".into(),
 			));
 		}
-		let rows = Self::objects()
-			.filter(Self::field_thread_id().eq(thread))
-			.filter(Self::field_uploaded_by().eq(sender.to_owned()))
-			.filter(Self::field_planned_completion().eq(Some(message)))
-			.filter(Self::field_id().is_in(ids.to_vec()))
-			.order_by(&["id"])
-			.select_for_update()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(FrameworkError::from)?;
+		let sorted = crate::database::lock_order::SortedIds::new(ids.iter().copied());
+		let query = Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.and_where(Expr::col("uploaded_by").eq(Expr::value(sender)))
+			.and_where(Expr::col("planned_completion").eq(Expr::value(message)))
+			.and_where(Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned();
+		let rows = crate::database::lock_order::queries::query_all_models::<Self>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::ChannelAttachments,
+			sorted
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+			Some("id"),
+		)
+		.await?;
 		if rows.len() != ids.len()
 			|| rows
 				.iter()
@@ -344,15 +373,29 @@ impl ChannelAttachment {
 		if ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() {
 			return Err(Error::Invalid("attachment ids must be unique".into()));
 		}
-		let mut records = Self::objects()
-			.filter(Self::field_thread_id().eq(thread))
-			.filter(Self::field_uploaded_by().eq(principal.to_owned()))
-			.filter(Self::field_id().is_in(ids.to_vec()))
-			.order_by(&["id"])
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?;
+		let sorted = crate::database::lock_order::SortedIds::new(ids.iter().copied());
+		let query = Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.and_where(Expr::col("uploaded_by").eq(Expr::value(principal)))
+			.and_where(Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned();
+		let mut records = crate::database::lock_order::queries::query_all_models::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::ChannelAttachments,
+			sorted
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+			Some("id"),
+		)
+		.await?;
 		if records.len() != ids.len() {
 			return Err(Error::NotFound("attachment unavailable".into()));
 		}

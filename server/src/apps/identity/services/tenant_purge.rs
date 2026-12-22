@@ -198,17 +198,20 @@ async fn capability_objects(store: &Store, tenant: &str) -> Result<()> {
 					.await?;
 				return Ok(());
 			}
+			let mut digests = digests;
+			digests.sort();
+			digests.dedup();
 			for digest in digests {
 				let lock = format!("core-blob:{tenant}:{digest}");
-				native::query(
-					&Query::select()
-						.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-							"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-							vec![Expr::value(lock).into()],
-						))
-						.to_string(PostgresQueryBuilder),
+				crate::database::lock_order::advisory_xact(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::AdvisoryBlob,
+					crate::database::lock_order::LockKey::Text(lock.clone()),
+					vec![reinhardt::query::SimpleExpr::FunctionCall(
+						reinhardt::query::IntoIden::into_iden("hashtextextended"),
+						vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+					)],
 				)
-				.execute(&mut *tx)
 				.await?;
 				let parsed = digest
 					.parse()

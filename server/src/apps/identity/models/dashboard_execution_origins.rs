@@ -113,39 +113,42 @@ impl DashboardExecutionOrigin {
 		// already-admitted short operation may finish; the next boundary sees
 		// PAUSED, and its stale Run revision cannot overwrite this stop.
 		Run::worker_context(db).await?;
-		let update = Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("control"), "PAUSED")
-			// A disabled identity does not come back by itself: a person decides (#1848).
-			.value_expr(
-				Alias::new("causes"),
-				reinhardt::query::SimpleExpr::CustomWithExpr(
-					"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
-					vec![
-						Expr::value(serde_json::to_value(
-							aidash_domain::run_state::CurrentWait {
-								kind: aidash_domain::run_state::WaitKind::Person,
-								detail: "external identity disabled".to_owned(),
-							},
-						)?)
-						.into(),
-					],
-				),
-			)
-			.value_expr(
-				Alias::new("revision"),
-				Expr::col("revision").add(Expr::value(1_i64)),
-			)
-			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-			.and_where(
-				reinhardt::query::Condition::any()
-					.add(Expr::col("id").in_subquery(saved))
-					.add(Expr::col("id").in_subquery(legacy)),
-			)
-			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col("control").ne(Expr::value("CANCELLED")))
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&update).execute(db).await?;
+		let current_wait = serde_json::to_value(aidash_domain::run_state::CurrentWait {
+			kind: aidash_domain::run_state::WaitKind::Person,
+			detail: "external identity disabled".to_owned(),
+		})?;
+		crate::database::lock_order::execute_update_for_mode(
+			db,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), "PAUSED")
+					// A disabled identity does not come back by itself: a person decides (#1848).
+					.value_expr(
+						Alias::new("causes"),
+						reinhardt::query::SimpleExpr::CustomWithExpr(
+							"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
+							vec![Expr::value(current_wait).into()],
+						),
+					)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.and_where(
+						reinhardt::query::Condition::any()
+							.add(Expr::col("id").in_subquery(saved))
+							.add(Expr::col("id").in_subquery(legacy)),
+					)
+					.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+					.and_where(Expr::col("control").ne(Expr::value("CANCELLED")));
+			},
+		)
+		.await?;
 		Ok(())
 	}
 

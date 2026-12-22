@@ -219,12 +219,42 @@ async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
 		let subnode = late_subnode::seed_subnode(&w.f, member.id, &[]).await;
 		// The shared fixture initially points to the member as creator.
 		// Wire each Subnode to the Run in the level above it.
-		sqlx::query("UPDATE subnodes SET creator_run_id = r.id, creator_task_id = r.task_id FROM task_executions r WHERE subnodes.id = $1 AND r.id = $2")
-			.bind(subnode)
-			.bind(runs.last().unwrap())
-			.execute(w.f.store.pool.fixture_driver())
+		{
+			use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+			let creator = *runs.last().unwrap();
+			let mut tx =
+				w.f.store
+					.pool
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
+					.await
+					.unwrap();
+			let creator_task: Uuid = aidash_server::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("task_id"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(creator)))
+					.to_string(reinhardt::query::PostgresQueryBuilder),
+			)
+			.scalar_one(&mut *tx)
 			.await
 			.unwrap();
+			aidash_server::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				aidash_server::database::lock_order::LockResource::Subnodes,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(subnode)],
+				aidash_server::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value(Alias::new("creator_run_id"), creator)
+						.value(Alias::new("creator_task_id"), creator_task)
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(subnode)));
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
 		runs.push(member.id);
 		subnodes.push(subnode);
 	}
@@ -404,15 +434,56 @@ async fn a_stop_pauses_replays_and_never_resumes(
 	assert_eq!(w.count("SELECT count(*) FROM run_safety_stops").await, 1);
 
 	// Worker progress does not make a stop stale.
-	w.execute("UPDATE task_executions SET revision = revision + 5")
-		.await;
+	{
+		use reinhardt::query::{Alias, Expr};
+		let mut tx =
+			w.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::All],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update.value_expr(Alias::new("revision"), Expr::cust("revision + 5"));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	let (status, body) = w.stop(w.run, Uuid::new_v4(), "pause", 2).await;
 	assert_eq!(status, 200, "{body}");
 	// Pausing a Run the Tenant paused is accepted; the source changes.
-	w.execute(
-		"UPDATE task_executions SET control = 'PAUSED', control_revision = 10, control_source = 'tenant'",
-	)
-	.await;
+	{
+		use reinhardt::query::Alias;
+		let mut tx =
+			w.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::All],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), "PAUSED")
+					.value(Alias::new("control_revision"), 10_i64)
+					.value(Alias::new("control_source"), "tenant");
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	let (status, body) = w.stop(w.run, Uuid::new_v4(), "pause", 10).await;
 	assert_eq!(
 		(status, body["outcome"].clone()),
@@ -531,18 +602,48 @@ async fn an_identity_outage_pause_is_not_left_for_automatic_recovery(
 	fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
-	w.execute(
-		"UPDATE task_executions SET control = 'PAUSED', causes = jsonb_set(causes, '{current_wait}', \
-		 jsonb_build_object('kind', 'identity_status', 'detail', 'identity status unavailable'), true) \
-		 WHERE id IN (SELECT id FROM task_executions ORDER BY id LIMIT 1)",
-	)
-	.await;
-	let paused: Uuid = sqlx::query_scalar(
-		"SELECT id FROM task_executions WHERE causes->'current_wait'->>'kind' = 'identity_status'",
-	)
-	.fetch_one(w.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
+	let paused: Uuid = {
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, Order, Query};
+		let mut tx =
+			w.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		let target: Uuid = aidash_server::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.order_by(Alias::new("id"), Order::Asc)
+				.limit(1)
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(target)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), "PAUSED")
+					.value_expr(
+						Alias::new("causes"),
+						Expr::cust(
+							"jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'identity_status', 'detail', 'identity status unavailable'), true)",
+						),
+					)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(target)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		target
+	};
 	// An unaware writer of `control` still moves the revision, as the system.
 	let facts = w.facts(paused).await;
 	assert_eq!(facts["control_revision"], 1);
@@ -637,21 +738,26 @@ async fn a_stop_does_not_wait_for_the_workers_own_run_references(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder as _,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 	let w = world(fixture).await;
-	let mut authority = w.f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
+	let mut authority =
+		w.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::scalar_one::<Uuid>(
+		authority.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(w.run)],
+		aidash_server::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(w.run)))
-			.lock(LockType::KeyShare)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *authority)
 	.await
 	.unwrap();
 

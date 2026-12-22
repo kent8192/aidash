@@ -189,7 +189,7 @@ async fn erased_savepoint_rollback_invalidates_authority_locks(
 #[tokio::test]
 async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: DatabaseFixture) {
 	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
 	let db = database.await;
 	db.tenant("locked").await;
@@ -198,10 +198,20 @@ async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: Database
 		.column("name")
 		.from("tenants")
 		.and_where(Expr::col("name").eq("locked"))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
+		.to_owned();
 	let mut blocker = pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(&lock).execute(&mut *blocker).await.unwrap();
+	crate::database::lock_order::query_all(
+		&mut *blocker,
+		crate::database::lock_order::LockResource::Tenants,
+		vec![crate::database::lock_order::LockKey::Text("locked".into())],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		lock.clone(),
+		None,
+		None,
+	)
+	.await
+	.unwrap();
 	let mut owner = pool.begin(&TEST_FIXTURE).await.unwrap();
 	let write = Query::update()
 		.table(Alias::new("nodes"))
@@ -217,7 +227,16 @@ async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: Database
 		1
 	);
 	{
-		let mut waiting = Box::pin(native::query(&lock).execute(&mut *owner));
+		let mut waiting = Box::pin(crate::database::lock_order::query_all(
+			&mut *owner,
+			crate::database::lock_order::LockResource::Tenants,
+			vec![crate::database::lock_order::LockKey::Text("locked".into())],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			lock,
+			None,
+			None,
+		));
 		assert!(futures_util::poll!(&mut waiting).is_pending());
 	}
 	blocker.rollback().await.unwrap();

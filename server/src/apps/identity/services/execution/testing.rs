@@ -9,9 +9,7 @@ use crate::apps::workspaces::repositories::goals;
 use aidash_domain::{
 	Run, Task, TaskModel, Thread, nodes::NodeName, registry::EntityRef, run_state::WaitingState,
 };
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait};
 use uuid::Uuid;
 
 /// What [`start_conducted_handoff`] leaves behind.
@@ -135,17 +133,22 @@ pub async fn start_conducted_handoff(
 			cursor: 0,
 			resume,
 		})?;
-		crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("task_executions"))
-				.value(Alias::new("phase"), "WAITING")
-				.value(Alias::new("pending"), run.stored_pending()?)
-				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-				.and_where(Expr::col("id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
-				.to_string(PostgresQueryBuilder),
+		let pending = run.stored_pending()?;
+		crate::database::lock_order::execute_update_for_mode(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "WAITING")
+					.value(Alias::new("pending"), pending)
+					.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+					.and_where(Expr::col("id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("revision").eq(Expr::value(run.revision)));
+			},
 		)
-		.execute(&mut **access.tx)
 		.await?;
 		Ok((thread, task, run, agent_task))
 	}

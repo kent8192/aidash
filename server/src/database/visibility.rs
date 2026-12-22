@@ -199,21 +199,28 @@ const WRITER_RETRY: Duration = Duration::from_millis(200);
 pub(crate) async fn exclude_in(tx: &mut dyn TransactionExecutor) -> DriverResult<()> {
 	let started = std::time::Instant::now();
 	while started.elapsed() < WRITER_TRIES {
-		let (sql, values) = gate_lock("pg_try_advisory_xact_lock");
-		if tx
-			.fetch_one(&sql, convert_values(values))
-			.await?
-			.get::<bool>("locked")
-			.map_err(FrameworkError::from)?
+		if super::lock_order::try_advisory_xact(
+			tx,
+			super::lock_order::LockResource::AdvisoryVisibility,
+			super::lock_order::LockKey::Int(GATE_KEY),
+			vec![Expr::value(GATE_KEY).into()],
+		)
+		.await
+		.map_err(|error| DatabaseError::new(DatabaseErrorKind::Transaction, error.to_string()))?
 		{
 			return Ok(());
 		}
 		tokio::time::sleep(WRITER_RETRY).await;
 	}
 	metrics::counter!("aidash_visibility_writer_queued_total").increment(1);
-	let (sql, values) = gate_lock("pg_advisory_xact_lock");
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+	super::lock_order::advisory_xact(
+		tx,
+		super::lock_order::LockResource::AdvisoryVisibility,
+		super::lock_order::LockKey::Int(GATE_KEY),
+		vec![Expr::value(GATE_KEY).into()],
+	)
+	.await
+	.map_err(|error| DatabaseError::new(DatabaseErrorKind::Transaction, error.to_string()).into())
 }
 
 /// The check a transaction opened under a unit runs first (ADR 0153).

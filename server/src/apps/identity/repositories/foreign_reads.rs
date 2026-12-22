@@ -1,7 +1,10 @@
 //! Shared row locks and source-authority restoration stay in the native adapter.
 use crate::{
 	authorization::{access::Access, catalog, identity::SubjectIdentity},
-	database::{gateway_locks, native, text_array},
+	database::{
+		lock_order::{self, GatewayLock},
+		native,
+	},
 };
 use aidash_application::{
 	Result,
@@ -17,33 +20,34 @@ use aidash_domain::{
 	registry::{EntityRef, Entry},
 };
 use async_trait::async_trait;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, SelectStatement,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query};
 use serde_json::Value;
 use uuid::Uuid;
 
 pub(crate) struct NativeForeignReads<'a>(pub(crate) &'a mut Access);
 
 impl NativeForeignReads<'_> {
-	async fn locked_admission(&mut self, run: &RunMetadata) -> crate::Result<SelectStatement> {
+	async fn locked_admission(
+		&mut self,
+		run: &RunMetadata,
+		columns: &[&str],
+	) -> crate::Result<Option<native::Row>> {
 		let query = Query::select()
+			.columns(columns.iter().copied().map(Alias::new))
 			.from(Alias::new("authorization_remote_admissions"))
 			.and_where(Expr::col("id").eq(Expr::value(run.id)))
 			.and_where(Expr::col("tenant").eq(self.0.identity.tenant.as_str()))
 			.and_where(Expr::col("source_node").eq(run.home_node.as_str()))
 			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
 			.to_owned();
-		gateway_locks::select(
+		lock_order::queries::gateway_select_optional(
 			&mut self.0.tx,
 			query,
-			LockType::Share,
-			"public.aidash_lock_remote_admission(?, ?, ?)",
-			vec![
-				Expr::value(run.id).into(),
-				Expr::value(run.home_node.as_str()).into(),
-				Expr::value(run.task_id).into(),
-			],
+			GatewayLock::RemoteAdmission {
+				run: run.id,
+				source: run.home_node.clone(),
+				task: run.task_id,
+			},
 		)
 		.await
 	}
@@ -61,23 +65,20 @@ impl ForeignRunReadScope for NativeForeignReads<'_> {
 		self.0.decide(resource, action).await.map_err(Into::into)
 	}
 	async fn admission(&mut self, run: &RunMetadata) -> Result<Option<AdmissionEvidence>> {
-		let mut query = self.locked_admission(run).await?;
-		query.columns(["credential_id", "subject_chain", "description"].map(Alias::new));
-		let record: Option<(Uuid, Vec<String>, Value)> =
-			native::query_as(&query.to_string(PostgresQueryBuilder))
-				.columns(&["credential_id", "subject_chain", "description"])
-				.fetch_optional(&mut **self.0.tx)
-				.await?;
-
-		record
-			.map(|(credential_id, subjects, value)| {
-				Ok(AdmissionEvidence {
-					credential_id,
-					subjects,
-					description: serde_json::from_value(value)?,
-				})
-			})
-			.transpose()
+		let Some(row) = self
+			.locked_admission(run, &["credential_id", "subject_chain", "description"])
+			.await?
+		else {
+			return Ok(None);
+		};
+		let credential_id: Uuid = row.try_get("credential_id")?;
+		let subjects: Vec<String> = row.try_get("subject_chain")?;
+		let value: Value = row.try_get("description")?;
+		Ok(Some(AdmissionEvidence {
+			credential_id,
+			subjects,
+			description: serde_json::from_value(value)?,
+		}))
 	}
 	async fn mapped_credential(
 		&mut self,
@@ -102,16 +103,15 @@ impl ForeignRunReadScope for NativeForeignReads<'_> {
 			.scalar_one(&mut **self.0.tx)
 			.await?;
 			if same_tenant {
-				let mut query = self.locked_admission(run).await?;
-				query.columns(["credential_id", "subject_chain"].map(Alias::new));
-				let admission: Option<(Uuid, Vec<String>)> =
-					native::query_as(&query.to_string(PostgresQueryBuilder))
-						.columns(&["credential_id", "subject_chain"])
-						.fetch_optional(&mut **self.0.tx)
-						.await?;
-				return Ok(admission.and_then(|(credential, subjects)| {
-					(subjects.first() == Some(&d.source_subject)).then_some(credential)
-				}));
+				let Some(row) = self
+					.locked_admission(run, &["credential_id", "subject_chain"])
+					.await?
+				else {
+					return Ok(None);
+				};
+				let credential: Uuid = row.try_get("credential_id")?;
+				let subjects: Vec<String> = row.try_get("subject_chain")?;
+				return Ok((subjects.first() == Some(&d.source_subject)).then_some(credential));
 			}
 		}
 		let node = run.node.as_str();
@@ -126,21 +126,19 @@ impl ForeignRunReadScope for NativeForeignReads<'_> {
 			.and_where(Expr::col("source_subject").eq(subject))
 			.and_where(Expr::col("enabled").eq(true))
 			.to_owned();
-		let query = gateway_locks::select(
+		let row = lock_order::queries::gateway_select_optional(
 			&mut self.0.tx,
 			query,
-			LockType::Share,
-			"public.aidash_lock_peer_mapping(?, ?, ?)",
-			vec![
-				Expr::value(node).into(),
-				Expr::value(source).into(),
-				Expr::value(subject).into(),
-			],
+			GatewayLock::PeerMapping {
+				node: node.to_owned(),
+				source: source.to_owned(),
+				subject: subject.to_owned(),
+			},
 		)
 		.await?;
-		Ok(native::query_scalar(&query.to_string(PostgresQueryBuilder))
-			.scalar_optional(&mut **self.0.tx)
-			.await?)
+		row.map(|row| row.try_get("credential_id"))
+			.transpose()
+			.map_err(Into::into)
 	}
 	async fn source_snapshot(&mut self, credential_id: Uuid, root: &str) -> Result<Snapshot> {
 		if credential_id.is_nil() {
@@ -169,24 +167,28 @@ impl ForeignRunReadScope for NativeForeignReads<'_> {
 		credential_id: Uuid,
 		terminal_statuses: &[&str],
 	) -> Result<Option<Entry>> {
-		let sql = gateway_locks::locked_rows(
-			"public.aidash_lock_retired_foreign_definition(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-			vec![
-				Expr::value(run.home_node.as_str()).into(),
-				Expr::value(run.task_id).into(),
-				Expr::value(d.grant_id).into(),
-				Expr::value(run.id).into(),
-				Expr::value(run.agent_id.as_str()).into(),
-				Expr::value(run.agent_version.as_str()).into(),
-				Expr::value(d.inspection.generation.clone()).into(),
-				Expr::value(credential_id).into(),
-				text_array(terminal_statuses.iter().copied()),
-			],
+		let rows = lock_order::gateway_rows(
+			&mut self.0.tx,
+			Query::select().to_owned(),
+			GatewayLock::RetiredForeignDefinition {
+				home: run.home_node.clone(),
+				task: run.task_id,
+				grant: d.grant_id,
+				run: run.id,
+				agent: run.agent_id.clone(),
+				version: run.agent_version.clone(),
+				intent: serde_json::json!(d.inspection.generation),
+				credential: credential_id,
+				statuses: terminal_statuses.iter().map(|s| (*s).to_owned()).collect(),
+			},
 			Some("metadata"),
-		);
-		let value: Option<Value> = native::query_scalar(&sql)
-			.scalar_optional(&mut **self.0.tx)
-			.await?;
+		)
+		.await?;
+		let value: Option<Value> = rows
+			.into_iter()
+			.next()
+			.map(|row| row.try_get("metadata"))
+			.transpose()?;
 		Ok(value.map(serde_json::from_value).transpose()?)
 	}
 	fn source_authority(

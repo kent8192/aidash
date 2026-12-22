@@ -484,6 +484,7 @@ async fn allocate(
 	mode: PlacementMode,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
 	let blobs = store.capabilities.blob_store().await?;
+	bases::lock_default_base(tx, tenant).await?;
 	let mut locked = Locked::borrow(tx, tenant, space)
 		.await?
 		.with_blobs(blobs)
@@ -1347,41 +1348,27 @@ pub(crate) async fn purge_space(
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;
-	for layer in layers {
-		if !layer.thread_deleted
-			|| !layer.discarded
-			|| !layer.task_ended
-			|| layer.state == LayerState::Released.as_str()
-		{
-			lifecycle::apply(tx, layer.id, &Event::ThreadDeleted, now).await?;
-		}
+	let purge_layer_ids: Vec<Uuid> = layers
+		.into_iter()
+		.filter(|layer| {
+			!layer.thread_deleted
+				|| !layer.discarded
+				|| !layer.task_ended
+				|| layer.state == LayerState::Released.as_str()
+		})
+		.map(|layer| layer.id)
+		.collect();
+	let (layer_rows, warm_pods) =
+		lifecycle::load_for_purge(&mut **tx, tenant, space, &purge_layer_ids).await?;
+	for rows in layer_rows {
+		lifecycle::apply_rows(&mut **tx, rows, &Event::ThreadDeleted, now).await?;
 	}
-	let warm_pods: Vec<TaskPod> = {
-		use reinhardt::query::{Expr, ExprTrait as _};
-		crate::database::lock_order::queries::query_all_models(
-			&mut **tx,
-			crate::database::lock_order::LockResource::ExecutionTaskPods,
-			vec![crate::database::lock_order::LockKey::All],
-			crate::database::lock_order::LockMode::Update,
-			Some(crate::database::lock_order::NonBlocking::Nowait),
-			reinhardt::query::Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(reinhardt::query::Alias::new(TaskPod::table_name()))
-				.and_where(reinhardt::query::Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
-				.and_where(reinhardt::query::Expr::col("layer_id").is_null())
-				.order_by("id", reinhardt::query::Order::Asc)
-				.to_owned(),
-			Some("id"),
-		)
-		.await?
-	};
 	for pod in warm_pods {
 		let state = PodState::parse(&pod.state);
 		if state.is_some_and(PodState::live) && state != Some(PodState::Draining) {
-			lifecycle::retire_warm(tx, pod.id, now).await?;
+			lifecycle::retire_warm_row(&mut **tx, pod, now).await?;
 		} else if state.is_some_and(|s| !s.live()) && !retiring(&pod) {
-			lifecycle::apply_warm(tx, pod.id, None, now).await?;
+			lifecycle::apply_warm_row(&mut **tx, pod, None, now).await?;
 		}
 	}
 	use reinhardt::query::{

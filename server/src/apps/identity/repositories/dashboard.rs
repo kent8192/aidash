@@ -277,14 +277,30 @@ impl StatusRecovery for Recovery {
 				};
 				// A concurrent control can change the pause while the owner is being
 				// checked. Apply the decision only to the pause we just examined.
-				let row = suspended()
-					.filter(Run::field_revision().eq(revision))
-					.select_for_update()
-					.all_with_executor(access.tx.native_mut())
-					.await
-					.map_err(reinhardt::core::exception::Error::from)
-					.map_err(crate::Error::from)?
-					.pop();
+				let row = crate::database::lock_order::queries::query_optional_model::<Run>(
+					access.tx.native_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(run)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					reinhardt::query::Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(reinhardt::query::Alias::new("task_executions"))
+						.and_where(reinhardt::query::ExprTrait::eq(
+							reinhardt::query::Expr::col("id"),
+							reinhardt::query::Expr::value(run),
+						))
+						.and_where(reinhardt::query::ExprTrait::eq(
+							reinhardt::query::Expr::col("control"),
+							reinhardt::query::Expr::value("PAUSED"),
+						))
+						.and_where(reinhardt::query::ExprTrait::eq(
+							reinhardt::query::Expr::col("revision"),
+							reinhardt::query::Expr::value(revision),
+						))
+						.to_owned(),
+				)
+				.await?;
 				let Some(mut row) = row else {
 					access.discard_pending_decisions();
 					return access.finish(Ok(false)).await.map_err(Into::into);
@@ -344,36 +360,36 @@ impl StatusRecovery for Recovery {
 		{
 			Ok(()) => {}
 			Err(crate::Error::Forbidden | crate::Error::Unauthorized) => {
-				use reinhardt::query::{
-					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-				};
+				use reinhardt::query::{Alias, Expr, ExprTrait};
 				// A disabled identity does not come back by itself: a person decides (#1848).
-				let update = Query::update()
-					.table(Alias::new("task_executions"))
-					.value_expr(
-						Alias::new("causes"),
-						reinhardt::query::SimpleExpr::CustomWithExpr(
-							"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
-							vec![
-								Expr::value(serde_json::to_value(
-									aidash_domain::run_state::CurrentWait {
-										kind: aidash_domain::run_state::WaitKind::Person,
-										detail: "external identity disabled".to_owned(),
-									},
-								)?)
-								.into(),
-							],
-						),
-					)
-					.and_where(Expr::col("id").eq(Expr::value(run)))
-					.and_where(Expr::col("control").eq(Expr::value("PAUSED")))
-					.and_where(Expr::cust(
-						"causes->'current_wait'->>'kind' = 'identity_status'",
-					))
-					.to_string(PostgresQueryBuilder);
-				crate::database::native::query(&update)
-					.execute(&mut **access.tx)
-					.await?;
+				let wait = serde_json::to_value(aidash_domain::run_state::CurrentWait {
+					kind: aidash_domain::run_state::WaitKind::Person,
+					detail: "external identity disabled".to_owned(),
+				})?;
+				crate::database::lock_order::execute_update_for_mode(
+					&mut **access.tx,
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(run)],
+					crate::database::lock_order::LockMode::Update,
+					true,
+					|update| {
+						update
+							.value_expr(
+								Alias::new("causes"),
+								reinhardt::query::SimpleExpr::CustomWithExpr(
+									"jsonb_set(causes, '{current_wait}', ?::jsonb, true)"
+										.to_owned(),
+									vec![Expr::value(wait).into()],
+								),
+							)
+							.and_where(Expr::col("id").eq(Expr::value(run)))
+							.and_where(Expr::col("control").eq(Expr::value("PAUSED")))
+							.and_where(Expr::cust(
+								"causes->'current_wait'->>'kind' = 'identity_status'",
+							));
+					},
+				)
+				.await?;
 				return access.finish(Ok(false)).await.map_err(Into::into);
 			}
 			// The Account was suspended after this Run paused for another reason.

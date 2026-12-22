@@ -2,7 +2,10 @@
 use crate::{
 	Result,
 	authorization::access::Access,
-	database::gateway_locks,
+	database::{
+		gateway_locks,
+		lock_order::{self, GatewayLock, LockKey, LockMode, LockResource},
+	},
 	registry::{EntityRef, Entry},
 };
 use aidash_application::ports::catalog::CatalogScope;
@@ -10,7 +13,7 @@ use aidash_domain::identity::catalog::CatalogRestriction;
 use aidash_domain::policy::Resource;
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, JoinType, LockType, Order, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait, JoinType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, TableRef,
 };
 use serde_json::Value;
@@ -27,9 +30,12 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 		crate::bootstrap::system_declaration(&access.node_id, &reference.id, &reference.version)?;
 	if let Some(expected) = &declared {
 		if aidash_application::registry::system::is_preinstalled(expected) {
-			let settings =
-				super::execution_settings::get(&mut **access.tx, &access.identity.tenant).await?;
-			if settings.disabled_preinstalled_tools.contains(&reference.id) {
+			let disabled = super::execution_settings::disabled_preinstalled_tools(
+				&mut **access.tx,
+				&access.identity.tenant,
+			)
+			.await?;
+			if disabled.contains(&reference.id) {
 				return Ok(None);
 			}
 		}
@@ -38,7 +44,7 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 		}
 	}
 	let node = access.catalog_node().await?;
-	let mut query = Query::select()
+	let query = Query::select()
 		.column((Alias::new("r"), Alias::new("metadata")))
 		.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
 		.join(
@@ -55,31 +61,68 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 		.and_where(Expr::col(("c", "node")).eq(Expr::cust("$4")))
 		.and_where(Expr::col(("c", "enabled")))
 		.to_owned();
-	if !access.inherited_lease {
+	let document: Option<Value> = if !access.inherited_lease {
 		if gateway_locks::deployment(&access.tx) {
-			query.lock(LockType::Share).lock_tables([Alias::new("c")]);
-		} else if !gateway_locks::found(
+			let mut locked = query.clone();
+			locked
+				.and_where(
+					Expr::col(("c", "tenant")).eq(Expr::value(access.identity.tenant.as_str())),
+				)
+				.and_where(Expr::col(("c", "entry_id")).eq(Expr::value(reference.id.as_str())))
+				.and_where(
+					Expr::col(("c", "entry_version")).eq(Expr::value(reference.version.as_str())),
+				)
+				.and_where(Expr::col(("c", "node")).eq(Expr::value(node.as_str())));
+			let row = lock_order::query_optional(
+				&mut **access.tx,
+				LockResource::AuthorizationCatalog,
+				vec![LockKey::Text(format!(
+					"{}:{}@{}",
+					node.as_str(),
+					reference.id,
+					reference.version
+				))],
+				LockMode::Share,
+				None,
+				locked,
+				Some(&["c"]),
+			)
+			.await?;
+			match row {
+				Some(row) => row.try_get("metadata").ok(),
+				None => None,
+			}
+		} else if !lock_order::gateway_found(
 			&mut **access.tx,
-			"public.aidash_lock_catalog_approval(?, ?, ?)",
-			vec![
-				Expr::value(node.as_str()).into(),
-				Expr::value(reference.id.as_str()).into(),
-				Expr::value(reference.version.as_str()).into(),
-			],
+			GatewayLock::CatalogApproval {
+				node: node.as_str().to_owned(),
+				entry: reference.id.clone(),
+				version: reference.version.clone(),
+			},
 		)
 		.await?
 		{
 			return Ok(None);
+		} else {
+			let query = query.to_string(PostgresQueryBuilder);
+			crate::database::native::query_scalar(&query)
+				.bind(&access.identity.tenant)
+				.bind(&reference.id)
+				.bind(&reference.version)
+				.bind(node.as_str())
+				.scalar_optional(&mut **access.tx)
+				.await?
 		}
-	}
-	let query = query.to_string(PostgresQueryBuilder);
-	let document: Option<Value> = crate::database::native::query_scalar(&query)
-		.bind(&access.identity.tenant)
-		.bind(&reference.id)
-		.bind(&reference.version)
-		.bind(node.as_str())
-		.scalar_optional(&mut **access.tx)
-		.await?;
+	} else {
+		let query = query.to_string(PostgresQueryBuilder);
+		crate::database::native::query_scalar(&query)
+			.bind(&access.identity.tenant)
+			.bind(&reference.id)
+			.bind(&reference.version)
+			.bind(node.as_str())
+			.scalar_optional(&mut **access.tx)
+			.await?
+	};
 
 	if document.is_some()
 		&& let Some(entry) = declared
@@ -90,8 +133,8 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 }
 async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 	let node = access.catalog_node().await?;
-	let query = if access.inherited_lease {
-		Query::select()
+	let mut documents: Vec<Value> = if access.inherited_lease {
+		let query = Query::select()
 			.column((Alias::new("r"), Alias::new("metadata")))
 			.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
 			.join(
@@ -140,9 +183,14 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			)
 			.order_by((Alias::new("c"), Alias::new("entry_id")), Order::Asc)
 			.order_by((Alias::new("c"), Alias::new("entry_version")), Order::Asc)
-			.to_string(PostgresQueryBuilder)
+			.to_string(PostgresQueryBuilder);
+		crate::database::native::query_scalar(&query)
+			.bind(&access.identity.tenant)
+			.bind(node.as_str())
+			.scalar_all(&mut **access.tx)
+			.await?
 	} else {
-		Query::select()
+		let query = Query::select()
 			.column((Alias::new("r"), Alias::new("metadata")))
 			.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
 			.join(
@@ -178,7 +226,7 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 							Alias::new("c"),
 							Alias::new("tenant"),
 						)))
-						.eq(Expr::cust("$1")),
+						.eq(Expr::value(access.identity.tenant.as_str())),
 					)
 					.add(Expr::col((Alias::new("c"), Alias::new("enabled"))))
 					.add(
@@ -186,20 +234,27 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 							Alias::new("c"),
 							Alias::new("node"),
 						)))
-						.eq(Expr::cust("$2")),
+						.eq(Expr::value(node.as_str())),
 					),
 			)
 			.order_by((Alias::new("c"), Alias::new("entry_id")), Order::Asc)
 			.order_by((Alias::new("c"), Alias::new("entry_version")), Order::Asc)
-			.lock(LockType::Share)
-			.lock_tables([Alias::new("c")])
-			.to_string(PostgresQueryBuilder)
+			.to_owned();
+		lock_order::query_all(
+			&mut **access.tx,
+			LockResource::AuthorizationCatalog,
+			vec![LockKey::Text(format!("{}:*", node.as_str()))],
+			LockMode::Share,
+			None,
+			query,
+			Some(&["c"]),
+			None,
+		)
+		.await?
+		.into_iter()
+		.map(|row| row.try_get("metadata"))
+		.collect::<Result<Vec<Value>>>()?
 	};
-	let mut documents: Vec<Value> = crate::database::native::query_scalar(&query)
-		.bind(&access.identity.tenant)
-		.bind(node.as_str())
-		.scalar_all(&mut **access.tx)
-		.await?;
 
 	// Hold the build's declarations across the read even if a concurrent
 	// request for another Deployment replaces the shared cache.
@@ -223,6 +278,9 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			.into_iter()
 			.filter(aidash_application::registry::system::can_admit_without_catalog_approval),
 	);
+	declared.sort_by(|left, right| {
+		format!("{}@{}", left.id, left.version).cmp(&format!("{}@{}", right.id, right.version))
+	});
 	for entry in declared.into_iter().filter(|entry| {
 		!aidash_application::registry::system::is_preinstalled(entry)
 			|| aidash_application::registry::system::can_admit_without_catalog_approval(entry)
@@ -234,9 +292,11 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			documents.push(system_document(access, &reference, Some(entry)).await?);
 		}
 	}
-	let disabled = super::execution_settings::get(&mut **access.tx, &access.identity.tenant)
-		.await?
-		.disabled_preinstalled_tools;
+	let disabled = super::execution_settings::disabled_preinstalled_tools(
+		&mut **access.tx,
+		&access.identity.tenant,
+	)
+	.await?;
 	documents.retain(|document| {
 		document["id"]
 			.as_str()

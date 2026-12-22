@@ -309,7 +309,7 @@ pub(crate) async fn ended(
 	// A Node may have been dispatched after the Conductor began waiting.
 	// Its Task is then absent from the wait's original list of Tasks.
 	if wake_for_node {
-		let receiver = RunInput::inbox_receiver(&mut **tx, conductor).await?;
+		let receiver = RunInput::read_run(&mut **tx, conductor).await?;
 		if !closing(&receiver)
 			&& (!receiver.is_local(store.deployment.as_str())
 				|| !goals::task(&mut **tx, receiver.task_id, false)

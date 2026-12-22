@@ -13,7 +13,7 @@ use reinhardt::DiResult;
 use reinhardt::Injectable;
 use reinhardt::InjectionContext;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::query::{Alias, Condition, Expr, LockType, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Condition, Expr, PostgresQueryBuilder, Query};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use sha2::{Digest, Sha256};
 
@@ -486,6 +486,20 @@ impl SubjectIdentity {
 		self.session_current(tx, true).await
 	}
 
+	/// Re-validates the policy/session checks for a borrowed recipient that uses
+	/// the owner's already-locked Credential in the same transaction, avoiding
+	/// a redundant late `DashboardMappings` (530) probe when no mapping row existed.
+	pub(super) async fn recheck_same_credential(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		snapshot: &Snapshot,
+	) -> Result<()> {
+		let common_policy = tx.pool().dashboard_policy();
+		self.validate_common(tx, common_policy.as_ref()).await?;
+		require_live_subject(&mut **tx, snapshot, &self.subject).await?;
+		self.session_current(tx, true).await
+	}
+
 	/// Check another saved publisher on the already-held policy transaction.
 	pub(crate) async fn lock_credential(
 		&self,
@@ -563,11 +577,7 @@ impl SubjectIdentity {
 }
 
 impl HttpSession {
-	pub(crate) async fn current<E: TransactionExecutor + ?Sized>(
-		&self,
-		tx: &mut E,
-		lock: bool,
-	) -> Result<()> {
+	pub(crate) async fn current(&self, tx: &mut dyn TransactionExecutor, lock: bool) -> Result<()> {
 		if let Some(authority) = &self.common_authority {
 			authority
 				.check_interactive(
@@ -578,21 +588,35 @@ impl HttpSession {
 				.await?;
 		}
 		let mut query = Query::select();
-		query.column(Alias::new("id")).from(Alias::new("dashboard_sessions"))
-			.and_where(Expr::cust("id=$1 AND identity_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp() AND last_activity_at>clock_timestamp()-$3::bigint*interval '1 second'"));
+		query
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_sessions"))
+			.and_where(Expr::col("id").eq(Expr::value(self.id)))
+			.and_where(Expr::col("identity_id").eq(Expr::value(self.identity_id)))
+			.and_where(Expr::col("revoked_at").is_null())
+			.and_where(Expr::cust("expires_at > clock_timestamp()"))
+			.and_where(Expr::cust_with_values(
+				"last_activity_at > clock_timestamp() - ?::bigint * interval '1 second'",
+				[Expr::value(self.idle_seconds)],
+			));
 		if let Some(expires) = self.access_expires_at {
 			query.and_where(Expr::value(expires).gt(Expr::cust("clock_timestamp()")));
 		}
-		if lock {
-			query.lock(LockType::Share);
-		}
-		let valid: Option<Uuid> =
+		let valid: Option<Uuid> = if lock {
+			crate::database::lock_order::scalar_optional(
+				&mut *tx,
+				crate::database::lock_order::LockResource::DashboardSessions,
+				vec![crate::database::lock_order::LockKey::Uuid(self.id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+			)
+			.await?
+		} else {
 			crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
-				.bind(self.id)
-				.bind(self.identity_id)
-				.bind(self.idle_seconds)
 				.scalar_optional(&mut *tx)
-				.await?;
+				.await?
+		};
 		if valid.is_none() {
 			return Err(Error::Unauthorized);
 		}

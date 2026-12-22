@@ -260,6 +260,9 @@ pub(crate) struct ClaimFinalization {
 	run_id: Uuid,
 	binding_snapshot: aidash_domain::registry::bindings::BindingSnapshot,
 	plan_admission: crate::apps::identity::repositories::provider_credentials::PlanAdmission,
+	preloaded_embedding: Option<
+		crate::apps::identity::repositories::provider_credentials::PreloadedEmbeddingProviders,
+	>,
 }
 
 /// How a Run's message is attributed. `run` is the Run that published it on
@@ -1734,6 +1737,21 @@ impl Store {
 		.await?;
 		Ok(aidash_domain::nodes::NodeName::parse(&name)?)
 	}
+	async fn thread_node_and_tenant_in(
+		tx: &mut crate::database::native::Transaction,
+		thread: Uuid,
+	) -> Result<(aidash_domain::nodes::NodeName, String)> {
+		let sql = Query::select()
+			.columns([Alias::new("node"), Alias::new("tenant")])
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder);
+		let (name, tenant): (String, String) = crate::database::native::query_as(&sql)
+			.columns(&["node", "tenant"])
+			.fetch_one(&mut **tx)
+			.await?;
+		Ok((aidash_domain::nodes::NodeName::parse(&name)?, tenant))
+	}
 	pub(crate) async fn claim_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -1744,6 +1762,35 @@ impl Store {
 		admitted: Option<&aidash_domain::registry::bindings::BindingSnapshot>,
 	) -> Result<(Task, Option<ClaimFinalization>)> {
 		let id = task.id;
+		// Resolve Registry bindings (1300) and Tenant embedding definitions
+		// before locking Tasks (1690) when no admitted snapshot is supplied (ADR 0231).
+		let pre_snapshot = if admitted.is_none()
+			&& let Ok((node, tenant)) = Self::thread_node_and_tenant_in(tx, task.thread_id).await
+			&& owner == qualified_agent(&self.deployment.node(node), &agent.id, &agent.version)
+		{
+			let embedding_refs =
+				crate::apps::identity::repositories::provider_credentials::tenant_embedding_refs(
+					&mut **tx, &tenant,
+				)
+				.await?;
+			Some((
+				task.task_model.clone(),
+				embedding_refs.clone(),
+				crate::apps::registry::repositories::bindings::snapshot_mode_with_embeddings(
+					tx,
+					self.deployment.as_str(),
+					agent,
+					false,
+					true,
+					self.provider_credentials.is_some(),
+					task.task_model.as_ref(),
+					&embedding_refs,
+				)
+				.await,
+			))
+		} else {
+			None
+		};
 		let locked = finalization::task(tx, id).await?;
 		if locked.thread_id != task.thread_id
 			|| locked.revision != revision
@@ -1799,19 +1846,21 @@ impl Store {
 		let node_name = node.as_str().to_owned();
 		let address = self.deployment.node(node);
 		let finalization = if owner == qualified_agent(&address, &agent.id, &agent.version) {
-			let snapshot = if let Some(snapshot) = admitted {
-				snapshot.clone()
+			let (snapshot, preloaded_embedding) = if let Some(snapshot) = admitted {
+				(snapshot.clone(), None)
+			} else if let Some((resolved_model, embedding_refs, snapshot)) = pre_snapshot {
+				if resolved_model != claimed.task_model {
+					return Err(Error::Conflict(
+						"task already claimed, revision changed, or dependencies are incomplete"
+							.into(),
+					));
+				}
+				let (snapshot, embedding_providers) = snapshot?;
+				(snapshot, Some((embedding_refs, embedding_providers)))
 			} else {
-				crate::apps::registry::repositories::bindings::snapshot_mode(
-					tx,
-					self.deployment.as_str(),
-					agent,
-					false,
-					true,
-					self.provider_credentials.is_some(),
-					claimed.task_model.as_ref(),
-				)
-				.await?
+				return Err(Error::Conflict(
+					"task already claimed, revision changed, or dependencies are incomplete".into(),
+				));
 			};
 			let config = aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?;
 			config.required_model()?;
@@ -2113,6 +2162,7 @@ impl Store {
 				} else {
 					crate::apps::identity::repositories::provider_credentials::PlanAdmission::Refused
 				},
+				preloaded_embedding,
 			})
 		} else {
 			None
@@ -2129,7 +2179,7 @@ impl Store {
 		finalization: Option<ClaimFinalization>,
 	) -> Result<()> {
 		if let Some(finalization) = finalization {
-			crate::apps::identity::repositories::provider_credentials::admit_thread(
+			crate::apps::identity::repositories::provider_credentials::admit_thread_with_preloaded(
 				&mut **tx,
 				finalization.run_id,
 				claimed.thread_id,
@@ -2138,6 +2188,7 @@ impl Store {
 				self.data_protection_floor,
 				&self.keyless,
 				finalization.plan_admission,
+				finalization.preloaded_embedding.as_ref(),
 			)
 			.await?;
 			finalization::run_inboxes(tx, claimed.id).await?;

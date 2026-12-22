@@ -826,15 +826,34 @@ impl Access {
 		}
 		let ids: BTreeSet<_> = wanted.iter().map(|(id, _)| id.as_str()).collect();
 		let versions: BTreeSet<_> = wanted.iter().map(|(_, version)| version.as_str()).collect();
-		let (sql, values) = Query::select()
+		let query = Query::select()
 			.columns(["id", "version", "metadata"].map(Alias::new))
 			.from(Alias::new("registry"))
 			.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
 			.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
 			.and_where(Expr::col("version").is_in(versions.into_iter().map(Expr::value)))
-			.lock(reinhardt::query::LockType::Share)
-			.build(PostgresQueryBuilder);
-		let entries: Vec<StateDefinition> = self.fetch_rows(&sql, values).await?;
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.order_by(Alias::new("version"), reinhardt::query::Order::Asc)
+			.to_owned();
+		let entries: Vec<StateDefinition> = crate::database::lock_order::query_all(
+			self.tx.native_mut(),
+			crate::database::lock_order::LockResource::Registry,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			query,
+			None,
+			None,
+		)
+		.await?
+		.into_iter()
+		.map(|row| {
+			serde_json::from_value(
+				reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+			)
+			.map_err(Into::into)
+		})
+		.collect::<Result<Vec<_>>>()?;
 		if let Some(rows) = self.read_lookups.state.as_mut() {
 			rows.definitions.asked.extend(wanted.iter().cloned());
 			for entry in entries {
@@ -922,11 +941,31 @@ impl Access {
 				.and_where(
 					Expr::col("key").is_in(wanted.iter().map(|key| Expr::value(key.as_str()))),
 				);
-			if lock {
-				query.lock(reinhardt::query::LockType::Share);
-			}
-			let (sql, values) = query.build(PostgresQueryBuilder);
-			let rows: Vec<StateDocument> = self.fetch_rows(&sql, values).await?;
+			let rows: Vec<StateDocument> = if lock {
+				query.order_by(Alias::new("key"), reinhardt::query::Order::Asc);
+				crate::database::lock_order::query_all(
+					self.tx.native_mut(),
+					crate::database::lock_order::LockResource::MarketplaceInstallations,
+					vec![crate::database::lock_order::LockKey::All],
+					crate::database::lock_order::LockMode::Share,
+					None,
+					query,
+					None,
+					None,
+				)
+				.await?
+				.into_iter()
+				.map(|row| {
+					serde_json::from_value(
+						reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+					)
+					.map_err(Into::into)
+				})
+				.collect::<Result<Vec<_>>>()?
+			} else {
+				let (sql, values) = query.build(PostgresQueryBuilder);
+				self.fetch_rows(&sql, values).await?
+			};
 			for row in rows {
 				loaded.found.insert(row.key, row.document);
 			}
@@ -1125,7 +1164,7 @@ impl Access {
 		let threads: Vec<StateThread> = self.fetch_rows(&sql, values).await?;
 		// The Duty rides in the owner statement, so `/api/state` keeps its
 		// statement count (#849) while its Threads carry `duty_id` (#1008).
-		let (sql, values) = Query::select()
+		let query = Query::select()
 			.columns(["thread_id", "owner_subject"].map(Alias::new))
 			.expr_as(
 				crate::apps::identity::repositories::nodes::conducted_thread(
@@ -1153,9 +1192,30 @@ impl Access {
 			)
 			.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
 			.and_where(Expr::col("thread_id").is_in(ids.iter().copied().map(Expr::value)))
-			.lock(reinhardt::query::LockType::Share)
-			.build(PostgresQueryBuilder);
-		let owners: Vec<StateOwner> = self.fetch_rows(&sql, values).await?;
+			.order_by(Alias::new("thread_id"), reinhardt::query::Order::Asc)
+			.to_owned();
+		let owners: Vec<StateOwner> = crate::database::lock_order::query_all(
+			self.tx.native_mut(),
+			crate::database::lock_order::LockResource::AuthorizationThreads,
+			ids.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Share,
+			None,
+			query,
+			None,
+			None,
+		)
+		.await?
+		.into_iter()
+		.map(|row| {
+			serde_json::from_value(
+				reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+			)
+			.map_err(Into::into)
+		})
+		.collect::<Result<Vec<_>>>()?;
 		for thread in threads {
 			self.tx.thread_nodes.insert(thread.id, thread.node);
 		}
@@ -1332,24 +1392,9 @@ impl Access {
 			)
 			.from_subquery(memory_ids, Alias::new("item"));
 		query.union_all(memory_query);
-		// A referenced locking CTE holds exactly the same shared row locks as the
-		// single-Run binding lookup, through the enclosing transaction.
-		let mut bindings_query = Query::select();
-		bindings_query
-			.column(Alias::new("run_id"))
-			.from(Alias::new("memory_run_bindings"))
-			.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)))
-			.lock(reinhardt::query::LockType::Share);
-		query.with_cte("state_locked_bindings", bindings_query);
-		let mut binding_rows = Query::select();
-		binding_rows
-			.expr_as(Expr::value("binding").cast_as("text"), Alias::new("kind"))
-			.expr_as(
-				SimpleExpr::FunctionCall("to_jsonb".into_iden(), vec![Expr::col("item").into()]),
-				Alias::new("row"),
-			)
-			.from_as(Alias::new("state_locked_bindings"), Alias::new("item"));
-		query.union_all(binding_rows);
+		// Referenced locking CTEs hold the same shared row locks through the
+		// enclosing transaction; order Registry (1300) before MemoryRunBindings (2720).
+		let mut cte_entries = Vec::new();
 		if !early_definitions.is_empty() {
 			let ids: BTreeSet<_> = early_definitions
 				.iter()
@@ -1366,8 +1411,18 @@ impl Access {
 				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
 				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
 				.and_where(Expr::col("version").is_in(versions.into_iter().map(Expr::value)))
-				.lock(reinhardt::query::LockType::Share);
+				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+				.order_by(Alias::new("version"), reinhardt::query::Order::Asc);
+			crate::database::lock_order::queries::lock_cte(
+				&mut locked,
+				crate::database::lock_order::LockMode::Share,
+			);
 			query.with_cte("state_locked_definitions", locked);
+			cte_entries.push((
+				crate::database::lock_order::LockResource::Registry,
+				crate::database::lock_order::LockKey::All,
+				crate::database::lock_order::LockMode::Share,
+			));
 			let mut rows = Query::select();
 			rows.expr_as(
 				Expr::value("definition").cast_as("text"),
@@ -1380,8 +1435,45 @@ impl Access {
 			.from_as(Alias::new("state_locked_definitions"), Alias::new("item"));
 			query.union_all(rows);
 		}
+		let mut bindings_query = Query::select();
+		bindings_query
+			.column(Alias::new("run_id"))
+			.from(Alias::new("memory_run_bindings"))
+			.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("run_id"), reinhardt::query::Order::Asc);
+		crate::database::lock_order::queries::lock_cte(
+			&mut bindings_query,
+			crate::database::lock_order::LockMode::Share,
+		);
+		query.with_cte("state_locked_bindings", bindings_query);
+		cte_entries.push((
+			crate::database::lock_order::LockResource::MemoryRunBindings,
+			crate::database::lock_order::LockKey::All,
+			crate::database::lock_order::LockMode::Share,
+		));
+		let mut binding_rows = Query::select();
+		binding_rows
+			.expr_as(Expr::value("binding").cast_as("text"), Alias::new("kind"))
+			.expr_as(
+				SimpleExpr::FunctionCall("to_jsonb".into_iden(), vec![Expr::col("item").into()]),
+				Alias::new("row"),
+			)
+			.from_as(Alias::new("state_locked_bindings"), Alias::new("item"));
+		query.union_all(binding_rows);
 		let (sql, values) = query.build(PostgresQueryBuilder);
-		let batch: Vec<StateBatchRow> = self.fetch_rows(&sql, values).await?;
+		let batch: Vec<StateBatchRow> = crate::database::lock_order::queries::query_cte_all(
+			self.tx.native_mut(),
+			cte_entries,
+			&sql,
+			values,
+		)
+		.await?
+		.into_iter()
+		.map(|row| {
+			serde_json::from_value(reinhardt::db::orm::QueryRow::from_backend_row(row).data)
+				.map_err(Into::into)
+		})
+		.collect::<Result<Vec<_>>>()?;
 		let (
 			mut tasks,
 			mut run_outputs,
@@ -1528,15 +1620,34 @@ impl Access {
 				.iter()
 				.map(|(_, version)| version.as_str())
 				.collect();
-			let (sql, values) = Query::select()
+			let query = Query::select()
 				.columns(["id", "version", "metadata"].map(Alias::new))
 				.from(Alias::new("registry"))
 				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
 				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
 				.and_where(Expr::col("version").is_in(versions.into_iter().map(Expr::value)))
-				.lock(reinhardt::query::LockType::Share)
-				.build(PostgresQueryBuilder);
-			let entries: Vec<StateDefinition> = self.fetch_rows(&sql, values).await?;
+				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+				.order_by(Alias::new("version"), reinhardt::query::Order::Asc)
+				.to_owned();
+			let entries: Vec<StateDefinition> = crate::database::lock_order::query_all(
+				self.tx.native_mut(),
+				crate::database::lock_order::LockResource::Registry,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+				None,
+				None,
+			)
+			.await?
+			.into_iter()
+			.map(|row| {
+				serde_json::from_value(
+					reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+				)
+				.map_err(Into::into)
+			})
+			.collect::<Result<Vec<_>>>()?;
 			for entry in entries {
 				let key = (entry.id, entry.version);
 				if missing.contains(&key) {

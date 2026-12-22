@@ -3,7 +3,7 @@
 //! a complete file or a prefix whose paid inputs are reusable via dispatch receipts.
 use super::*;
 use chrono::{DateTime, Utc};
-use reinhardt::query::{LockBehavior, SelectStatement};
+use reinhardt::query::SelectStatement;
 
 mod publication;
 
@@ -165,13 +165,21 @@ impl Snapshot {
 		target: &str,
 		lock: bool,
 	) -> Result<Self> {
-		let mut query = sources(tenant, work);
-		if lock {
-			query
-				.lock(LockType::Share)
-				.lock_behavior(LockBehavior::Nowait);
-		}
-		let live = db::rows::<db::Entry>(tx, &query).await?;
+		let query = sources(tenant, work);
+		let live = if lock {
+			crate::database::lock_order::queries::query_all_models::<db::Entry>(
+				tx,
+				crate::database::lock_order::LockResource::DriveEntries,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Share,
+				Some(crate::database::lock_order::NonBlocking::Nowait),
+				query,
+				None,
+			)
+			.await?
+		} else {
+			db::rows::<db::Entry>(tx, &query).await?
+		};
 		let cache = published(tx, tenant, &live).await?;
 		let mut pinned: BTreeMap<_, _> = db::rows::<Pin>(tx, &pins(tenant, build))
 			.await?
@@ -287,9 +295,15 @@ pub(super) async fn claim(
 		IndexWork::Personal(request) => Some(request.id),
 		IndexWork::Switch(_) => None,
 	};
-	let current = db::rows::<Build>(tx, builds(tenant, work).lock(LockType::Update))
-		.await?
-		.pop();
+	let current = crate::database::lock_order::queries::query_optional_model::<Build>(
+		tx,
+		crate::database::lock_order::LockResource::DriveIndexBuilds,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		builds(tenant, work).to_owned(),
+	)
+	.await?;
 	let clock = now(tx).await?;
 	let mut existing = None;
 	if let Some(build) = current {
@@ -408,12 +422,18 @@ impl Claim {
 			.and_where(db::col("revision").eq(self.revision))
 			.and_where(db::col("target").eq(Expr::value(&self.target)))
 			.and_where(db::col("lease_until").gt(Expr::cust("clock_timestamp()")))
-			.lock(LockType::Update)
 			.to_owned();
-		db::rows::<Build>(tx, &query)
-			.await?
-			.pop()
-			.ok_or_else(changed)?;
+		crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::DriveIndexBuilds,
+			vec![crate::database::lock_order::LockKey::Uuid(self.id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.ok_or_else(changed)?;
 		Ok(())
 	}
 
@@ -623,11 +643,21 @@ pub(super) async fn switch(
 	{
 		return Ok(false);
 	}
-	let mut query = builds(tenant, work);
-	if publish {
-		query.lock(LockType::Update);
-	}
-	let Some(build) = db::rows::<Build>(tx, &query).await?.pop() else {
+	let query = builds(tenant, work);
+	let found = if publish {
+		crate::database::lock_order::queries::query_optional_model::<Build>(
+			tx,
+			crate::database::lock_order::LockResource::DriveIndexBuilds,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await?
+	} else {
+		db::rows::<Build>(tx, &query).await?.pop()
+	};
+	let Some(build) = found else {
 		// A Thread-only Tenant need not wait for a Drive worker.
 		return Ok(db::rows::<db::Entry>(tx, sources(tenant, work).limit(1))
 			.await?

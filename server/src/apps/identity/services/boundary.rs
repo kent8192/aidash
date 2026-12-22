@@ -292,7 +292,7 @@ impl Middleware for AccessBoundary {
 					// Deployment Administrator grants are Deployment-wide.
 					let mut lease = runtime.store.pool.begin(&TenancyScope::NoTenant).await?;
 					origin
-						.require_deployment_administrator(&mut lease, true)
+						.require_deployment_administrator(lease.as_mut(), true)
 						.await?;
 					Some(lease)
 				} else {

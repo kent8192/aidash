@@ -12,9 +12,10 @@ pub(crate) use queries::{
 	lock_event_keys, locked_ids,
 };
 pub use queries::{
-	advisory_xact, execute_delete_for, execute_fresh_row, execute_insert_for_mode,
-	execute_update_for, execute_update_for_mode, query_all, query_one, query_optional, scalar_all,
-	scalar_one, scalar_optional, try_advisory_xact,
+	advisory_xact, advisory_xact_shared, execute_delete_for, execute_fresh_row,
+	execute_insert_for_mode, execute_update_for, execute_update_for_mode, query_all, query_one,
+	query_optional, scalar_all, scalar_one, scalar_optional, try_advisory_xact,
+	try_advisory_xact_shared,
 };
 use reinhardt::db::backends::{Row, TransactionExecutor};
 use reinhardt::query::{

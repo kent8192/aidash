@@ -958,14 +958,12 @@ impl TenantAdministrator {
 			if self.own_subjects(tx).await?.contains(&subject) {
 				return Err(Error::Forbidden);
 			}
-			self.require(
-				tx,
+			let (evaluation, decision) = self.authorize(
 				&snapshot,
 				rules::SUBJECT_GROUP_UPDATE,
 				&subject,
 				json!({"groups": input.groups}),
-			)
-			.await?;
+			)?;
 			if rules::replace_assignable_memberships(&mut snapshot.bundle, &subject, &input.groups)?
 			{
 				self.require_remaining_administrator(tx, &snapshot.bundle, None)
@@ -986,6 +984,7 @@ impl TenantAdministrator {
 					)
 					.await?;
 			}
+			AuthorizationDecision::append(tx, self.tenant(), &evaluation, &decision).await?;
 			Ok(Membership {
 				groups: rules::memberships(&snapshot.bundle, &subject),
 				subject,

@@ -10,8 +10,8 @@ use aidash_application::{
 use aidash_domain::{Message, policy::Resource};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, OnConflict, PostgresQueryBuilder,
-	Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -70,15 +70,18 @@ impl Scope<'_> {
 		grant: Uuid,
 		admission: Uuid,
 	) -> NativeResult<()> {
-		let id: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
+		let id: Option<Uuid> = crate::database::lock_order::scalar_optional(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("tasks"))
 				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(&mut **self.access.tx)
 		.await?;
 		if id.is_none() {
 			return Err(crate::Error::Forbidden);

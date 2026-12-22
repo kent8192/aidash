@@ -156,27 +156,60 @@ async fn dependency_relations_prevent_target_deletion_and_thread_changes(
 		.await
 		.unwrap();
 	let mut db = database.lease.handle();
-	assert!(
-		Task::objects()
-			.delete_with_conn(&mut db, target.id)
-			.await
-			.is_err()
-	);
+	{
+		let mut tx = database.begin_fixture().await;
+		let deleted = aidash_server::database::lock_order::execute_delete_for(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				target.id,
+			)],
+			true,
+			|delete| {
+				delete.and_where(reinhardt::query::Expr::col("id").eq(target.id));
+			},
+		)
+		.await;
+		assert!(deleted.is_err());
+		tx.rollback().await.unwrap();
+	}
 	for id in [source.id, target.id] {
-		assert!(
-			Task::objects()
-				.filter(Task::field_id().eq(id))
-				.update_fields_with_conn(&mut db, [(Task::field_thread_id(), other.id)])
-				.await
-				.is_err()
-		);
+		let mut tx = database.begin_fixture().await;
+		let moved = aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("thread_id"), other.id)
+					.and_where(reinhardt::query::Expr::col("id").eq(id));
+			},
+		)
+		.await;
+		assert!(moved.is_err());
+		tx.rollback().await.unwrap();
 		let unchanged = Task::objects().get(id).get_with_db(&mut db).await.unwrap();
 		assert_eq!(unchanged.thread_id, thread.id);
 	}
-	Task::objects()
-		.delete_with_conn(&mut db, source.id)
+	{
+		let mut tx = database.begin_fixture().await;
+		aidash_server::database::lock_order::execute_delete_for(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				source.id,
+			)],
+			true,
+			|delete| {
+				delete.and_where(reinhardt::query::Expr::col("id").eq(source.id));
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	let edges = TaskDependency::objects()
 		.filter(TaskDependency::field_task_key().eq(source.id))
 		.all_with_db(&mut db)
@@ -186,10 +219,23 @@ async fn dependency_relations_prevent_target_deletion_and_thread_changes(
 		edges.is_empty(),
 		"deleting the source must cascade its edge projection"
 	);
-	Task::objects()
-		.delete_with_conn(&mut db, target.id)
+	{
+		let mut tx = database.begin_fixture().await;
+		aidash_server::database::lock_order::execute_delete_for(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				target.id,
+			)],
+			true,
+			|delete| {
+				delete.and_where(reinhardt::query::Expr::col("id").eq(target.id));
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 }
 
 #[rstest]

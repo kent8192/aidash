@@ -84,9 +84,20 @@ pub(super) async fn transfer(
 			.expr(Expr::value(1_i32))
 			.from(Alias::new(table))
 			.limit(0)
-			.lock_exclusive()
-			.to_string(PostgresQueryBuilder);
-		target.fetch_all(&lock, vec![]).await?;
+			.to_owned();
+		let resource = crate::database::lock_order::LockResource::from_table(table)
+			.unwrap_or(crate::database::lock_order::LockResource::Nodes);
+		crate::database::lock_order::query_all(
+			target,
+			resource,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			lock,
+			None,
+			None,
+		)
+		.await?;
 		let relation =
 			|| Expr::cust_with_values("?::regclass", [Expr::value(format!("public.{table}"))]);
 		let catalog = Query::select()
@@ -227,23 +238,44 @@ async fn clear_previous(
 		"CREATE TEMP TABLE prior_node_rows (relation text, location tid, PRIMARY KEY (relation, location)) ON COMMIT DROP",
 		vec![],
 	).await?;
-	for &table in tables {
-		if table == "nodes" {
-			continue;
-		}
+	let mut lock_tables: Vec<&'static str> =
+		tables.iter().copied().filter(|t| *t != "nodes").collect();
+	lock_tables.sort_by_key(|table| {
+		(
+			crate::database::lock_order::LockResource::from_table(table)
+				.map_or(u16::MAX, |resource| resource.rank().0),
+			*table,
+		)
+	});
+	for table in lock_tables {
 		let mut prior = Query::select();
 		prior
 			.expr(Expr::value(table))
 			.column("ctid")
 			.from(Alias::new(table))
-			.and_where(selection(table, previous)?.expect("same table selection"))
-			.lock(reinhardt::query::LockType::Update);
+			.and_where(selection(table, previous)?.expect("same table selection"));
+		let resource = crate::database::lock_order::LockResource::from_table(table)
+			.unwrap_or(crate::database::lock_order::LockResource::Nodes);
+		crate::database::lock_order::queries::lock_cte(
+			&mut prior,
+			crate::database::lock_order::LockMode::Update,
+		);
 		let (sql, values) = Query::insert()
 			.into_table(("pg_temp", "prior_node_rows"))
 			.columns(["relation", "location"])
 			.from_subquery(prior)
 			.build(PostgresQueryBuilder);
-		target.execute(&sql, convert_values(values)).await?;
+		crate::database::lock_order::queries::query_cte_all(
+			target,
+			vec![(
+				resource,
+				crate::database::lock_order::LockKey::All,
+				crate::database::lock_order::LockMode::Update,
+			)],
+			&sql,
+			values,
+		)
+		.await?;
 	}
 	for &table in tables.iter().rev() {
 		if table == "nodes" {

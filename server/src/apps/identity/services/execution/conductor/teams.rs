@@ -4032,7 +4032,15 @@ async fn admit_notice(
 	message: &aidash_domain::Message,
 	key: &str,
 ) -> Result<()> {
-	let receiver = RunInput::inbox_receiver(&mut **access.tx, run).await?;
+	let receiver = RunInput::read_run(&mut **access.tx, run).await?;
+	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0231).
+	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
+		&mut **access.tx,
+		run,
+		message.thread_id,
+	)
+	.await?;
 	let limit = match f.run_message_limit(&receiver).await {
 		// Applying a saved team and handing it work can admit the receiver
 		// in this transaction, before other connections can read its Run.
@@ -4042,15 +4050,6 @@ async fn admit_notice(
 		}
 		result => result?,
 	};
-	RunInput::team_message(
-		&mut **access.tx,
-		f.config.deployment.as_str(),
-		run,
-		message,
-		key,
-		limit,
-	)
-	.await?;
 	crate::apps::identity::services::run_inputs::publish(
 		&mut **access.tx,
 		message.thread_id,
@@ -4063,6 +4062,15 @@ async fn admit_notice(
 			audience: aidash_domain::provenance::Audience::Run(run),
 			subnode_handoff: false,
 		},
+	)
+	.await?;
+	RunInput::team_message(
+		&mut **access.tx,
+		f.config.deployment.as_str(),
+		run,
+		message,
+		key,
+		limit,
 	)
 	.await?;
 	crate::apps::identity::models::AuthorizationRunRead::record_sources(

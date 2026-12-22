@@ -45,8 +45,10 @@ impl TenantAdministrations {
 			.store
 			.pool
 			.atomic(&administrator.scope()?, async |tx| {
-				if let Some(mut update) = update {
-					administrator.locked_for(tx, TENANT_UPDATE, true).await?;
+				let audit = if let Some(mut update) = update {
+					let (_, audit) = administrator
+						.locked_authorized(tx, TENANT_UPDATE, true)
+						.await?;
 					update.disabled_preinstalled_tools = update
 						.disabled_preinstalled_tools
 						.map(|ids| {
@@ -71,15 +73,28 @@ impl TenantAdministrations {
 						},
 					)
 					.await?;
-				}
-				read_execution_settings(
+					Some(audit)
+				} else {
+					None
+				};
+				let settings = read_execution_settings(
 					tx,
 					&tenant,
 					&self.runtime.store.capacity,
 					policy,
 					self.runtime.store.deployment.as_str(),
 				)
-				.await
+				.await?;
+				if let Some((evaluation, decision)) = audit {
+					crate::apps::identity::models::AuthorizationDecision::append(
+						tx,
+						administrator.tenant(),
+						&evaluation,
+						&decision,
+					)
+					.await?;
+				}
+				Ok(settings)
 			})
 			.await;
 		self.finish(&administrator, result).await
@@ -121,8 +136,10 @@ impl TenantAdministrations {
 			.store
 			.pool
 			.atomic(&administrator.scope()?, async |tx| {
-				if let Some(update) = update {
-					administrator.locked_for(tx, TENANT_UPDATE, true).await?;
+				let audit = if let Some(update) = update {
+					let (_, audit) = administrator
+						.locked_authorized(tx, TENANT_UPDATE, true)
+						.await?;
 					goal_judge::set(tx, &tenant, update.model.as_ref()).await?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					by.record(
@@ -138,12 +155,21 @@ impl TenantAdministrations {
 						},
 					)
 					.await?;
+					Some(audit)
+				} else {
+					None
+				};
+				let model = goal_judge::read(tx, &tenant).await?;
+				if let Some((evaluation, decision)) = audit {
+					crate::apps::identity::models::AuthorizationDecision::append(
+						tx,
+						administrator.tenant(),
+						&evaluation,
+						&decision,
+					)
+					.await?;
 				}
-				Ok(
-					super::super::serializers::execution_settings::GoalJudgeModel {
-						model: goal_judge::read(tx, &tenant).await?,
-					},
-				)
+				Ok(super::super::serializers::execution_settings::GoalJudgeModel { model })
 			})
 			.await;
 		self.finish(&administrator, result).await
@@ -164,8 +190,10 @@ impl TenantAdministrations {
 			.store
 			.pool
 			.atomic(&administrator.scope()?, async |tx| {
-				if let Some(update) = update {
-					administrator.locked_for(tx, TENANT_UPDATE, true).await?;
+				let audit = if let Some(update) = update {
+					let (_, audit) = administrator
+						.locked_authorized(tx, TENANT_UPDATE, true)
+						.await?;
 					conductor_model::set(tx, &tenant, update.task_model.as_ref()).await?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					by.record(
@@ -181,12 +209,21 @@ impl TenantAdministrations {
 						},
 					)
 					.await?;
+					Some(audit)
+				} else {
+					None
+				};
+				let task_model = conductor_model::read(tx, &tenant).await?;
+				if let Some((evaluation, decision)) = audit {
+					crate::apps::identity::models::AuthorizationDecision::append(
+						tx,
+						administrator.tenant(),
+						&evaluation,
+						&decision,
+					)
+					.await?;
 				}
-				Ok(
-					super::super::serializers::execution_settings::ConductorModel {
-						task_model: conductor_model::read(tx, &tenant).await?,
-					},
-				)
+				Ok(super::super::serializers::execution_settings::ConductorModel { task_model })
 			})
 			.await;
 		self.finish(&administrator, result).await

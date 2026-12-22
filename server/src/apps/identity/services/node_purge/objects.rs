@@ -136,24 +136,24 @@ pub(super) async fn ids(
 			Expr::col("id").into(),
 			&provisional.into_iter().collect::<Vec<_>>(),
 		)));
-	let (sql, values) = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("core_objects"))
-		.and_where(predicate)
-		.order_by(Alias::new("id"), Order::Asc)
-		.limit(limit)
-		.lock(LockType::Update)
-		.build(PostgresQueryBuilder);
-	let mut selected = tx
-		.fetch_all(&sql, convert_values(values))
-		.await?
-		.into_iter()
-		.map(|row| {
-			row.get("id")
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(Into::into)
-		})
-		.collect::<Result<BTreeSet<Uuid>>>()?;
+	let mut selected: BTreeSet<Uuid> = crate::database::lock_order::locked_ids(
+		tx,
+		crate::database::lock_order::LockResource::CoreObjects,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("core_objects"))
+			.and_where(predicate)
+			.order_by(Alias::new("id"), Order::Asc)
+			.limit(limit)
+			.to_owned(),
+		"id",
+	)
+	.await?
+	.into_iter()
+	.collect();
 	// Deleting either object cascades its attachment row. Capture the whole
 	// connected set before erasing any file, including shared WAV renditions.
 	let mut frontier = selected.iter().copied().collect::<Vec<_>>();

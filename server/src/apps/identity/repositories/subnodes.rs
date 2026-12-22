@@ -1,6 +1,7 @@
 //! Run-scoped Subnode creation under the caller's retained authority.
 use crate::{
 	apps::{execution::models::subnodes::SubnodeRecord, identity::services::access::Access},
+	database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
 	federation::Federation,
 };
 use aidash_application::{
@@ -20,8 +21,7 @@ use chrono::Utc;
 use reinhardt::{
 	db::orm::{Model, execution::convert_values},
 	query::{
-		Alias, ColumnRef, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder,
+		Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	},
 };
 use serde_json::{Value, json};
@@ -222,21 +222,24 @@ impl CreateScope for Creation<'_> {
 		input: &Create,
 	) -> Result<Option<Subnode>> {
 		// Lock the creator first, fencing terminal transition and parallel creates.
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.lock(LockType::NoKeyUpdate)
-			.build(PostgresQueryBuilder);
-		let row = self
-			.access
-			.tx
-			.native_mut()
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
+			.and_where(Expr::col("id").eq(Expr::value(run.id)));
+		let row = lock_order::query_optional(
+			self.access.tx.native_mut(),
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(run.id)],
+			LockMode::NoKeyUpdate,
+			None,
+			query,
+			None,
+		)
+		.await
+		.map_err(crate::Error::from)?
+		.ok_or(aidash_application::Error::Forbidden)?;
+		let row = reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner());
 		let phase: String = row.get("phase").ok_or(crate::Error::Forbidden)?;
 		let control: String = row.get("control").ok_or(crate::Error::Forbidden)?;
 		if matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED") || control == "CANCELLED"
@@ -422,28 +425,31 @@ async fn lock_pair(
 		.and_where(Expr::col("id").eq(Expr::value(id.0)));
 	// Dispatch can already own Task Pod and event locks. A sweep also needs to
 	// reach other candidates while either record is unavailable (#1746, #1734).
-	if matches!(usage, PairUse::Queue) || crate::database::sweep::active() {
-		run.lock(LockType::NoKeyUpdate)
-			.lock_behavior(LockBehavior::Nowait);
-		subnode
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait);
-	} else {
-		// lock-wait: foreground management serializes the creator through commit.
-		run.lock(LockType::NoKeyUpdate);
-		// lock-wait: after the creator, serialize foreground edits of this Subnode.
-		subnode.lock(LockType::Update);
-	}
-	let (sql, values) = run.build(PostgresQueryBuilder);
-	tx.fetch_optional(&sql, convert_values(values))
-		.await?
-		.ok_or(crate::Error::Forbidden)?;
-	let (sql, values) = subnode.build(PostgresQueryBuilder);
-	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+	let behavior = (matches!(usage, PairUse::Queue) || crate::database::sweep::active())
+		.then_some(NonBlocking::Nowait);
+	lock_order::query_optional(
+		tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(creator)],
+		LockMode::NoKeyUpdate,
+		behavior,
+		run,
+		None,
+	)
+	.await?
+	.ok_or(crate::Error::Forbidden)?;
+	let Some(record) = lock_order::queries::query_optional_model::<SubnodeRecord>(
+		tx,
+		LockResource::Subnodes,
+		vec![LockKey::Uuid(id.0)],
+		LockMode::Update,
+		behavior,
+		subnode,
+	)
+	.await?
+	else {
 		return Ok(None);
 	};
-	let record: SubnodeRecord =
-		serde_json::from_value(reinhardt::db::orm::QueryRow::from_backend_row(row).data)?;
 	if record.creator_run_id != creator {
 		return Err(crate::Error::Conflict(
 			"Subnode creator changed during acquisition".into(),
@@ -836,14 +842,22 @@ pub(crate) async fn require_admission(
 		return Err(crate::Error::Forbidden);
 	}
 	let tenant = access.identity.tenant.clone();
-	let rows = SubnodeRecord::objects()
-		.filter(SubnodeRecord::field_tenant().eq(tenant.clone()))
-		.filter(SubnodeRecord::field_thread_id().eq(task.thread_id))
-		.select_for_update()
-		.all_with_executor(access.tx.native_mut())
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?;
-	let Some(subnode) = rows.into_iter().next() else {
+	let mut subnode_query = Query::select();
+	subnode_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("subnodes"))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
+		.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)));
+	let Some(subnode) = lock_order::queries::query_optional_model::<SubnodeRecord>(
+		access.tx.native_mut(),
+		LockResource::Subnodes,
+		vec![LockKey::Uuid(task.thread_id)],
+		LockMode::Update,
+		None,
+		subnode_query,
+	)
+	.await?
+	else {
 		return Ok(());
 	};
 	if subnode.state != "active" {
@@ -972,35 +986,34 @@ impl Management<'_> {
 		)
 		.await?;
 		// A replay can return the original Task. Never restart a terminal item.
-		if task.status == crate::domain::TaskStatus::Open {
-			let updated: crate::domain::Task = crate::database::query_as(
-				&Query::update()
-					.table(Alias::new("tasks"))
-					.value(
-						Alias::new("status"),
-						crate::domain::TaskStatus::Running.as_str(),
-					)
-					.value(Alias::new("owner"), creator.clone())
-					.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
-					.and_where(Expr::col("id").eq(Expr::value(task.id)))
-					.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
-					.and_where(Expr::col("revision").eq(task.revision))
-					.and_where(Expr::col("status").eq("OPEN"))
-					.returning_all()
-					.to_string(PostgresQueryBuilder),
+		let updated = if task.status == crate::domain::TaskStatus::Open {
+			let updated_row = lock_order::execute_update_returning_optional(
+				&mut **self.access.tx,
+				LockResource::Tasks,
+				vec![LockKey::Uuid(task.id)],
+				LockMode::Update,
+				|update| {
+					update
+						.value(
+							Alias::new("status"),
+							crate::domain::TaskStatus::Running.as_str(),
+						)
+						.value(Alias::new("owner"), creator.clone())
+						.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
+						.and_where(Expr::col("id").eq(Expr::value(task.id)))
+						.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
+						.and_where(Expr::col("revision").eq(task.revision))
+						.and_where(Expr::col("status").eq("OPEN"))
+						.returning_all();
+				},
 			)
-			.fetch_one(&mut **self.access.tx)
-			.await?;
-			self.federation
-				.store
-				.event(
-					&mut self.access.tx,
-					Some(updated.thread_id),
-					"task.updated",
-					json!(updated),
-				)
-				.await?;
-		}
+			.await?
+			.ok_or_else(|| crate::Error::Conflict("Task changed".into()))?;
+			let updated: crate::domain::Task = crate::database::Record::decode(&updated_row)?;
+			Some(updated)
+		} else {
+			None
+		};
 		if let Some(source) = source_task {
 			crate::apps::execution::repositories::task_pods::record_layer_source(
 				self.access.tx.native_mut(),
@@ -1038,6 +1051,18 @@ impl Management<'_> {
 					"task",
 					task.id,
 					audience,
+				)
+				.await?;
+		}
+		// Emit after run_inputs::publish so AdvisoryRunInput (2035) precedes Events (3490).
+		if let Some(updated) = updated {
+			self.federation
+				.store
+				.event(
+					&mut self.access.tx,
+					Some(updated.thread_id),
+					"task.updated",
+					json!(updated),
 				)
 				.await?;
 		}
@@ -1194,20 +1219,21 @@ impl Management<'_> {
 			.await?;
 		}
 		if let Some(range) = journal_range {
-			let (sql, values) = Query::update()
-				.table(Alias::new("tasks"))
-				.value_expr(
-					Alias::new("journal_range"),
-					Expr::value(serde_json::to_value(range)?),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.build(PostgresQueryBuilder);
-			self.access
-				.tx
-				.as_mut()
-				.execute(&sql, convert_values(values))
-				.await
-				.map_err(crate::Error::from)?;
+			let range_value = serde_json::to_value(range)?;
+			lock_order::execute_update_for_mode(
+				self.access.tx.as_mut(),
+				LockResource::Tasks,
+				vec![LockKey::Uuid(task.id)],
+				LockMode::Update,
+				true,
+				|update| {
+					update
+						.value_expr(Alias::new("journal_range"), Expr::value(range_value))
+						.and_where(Expr::col("id").eq(Expr::value(task.id)));
+				},
+			)
+			.await
+			.map_err(crate::Error::from)?;
 			crate::apps::identity::services::run_inputs::record_run_read(
 				self.access.tx.as_mut(),
 				run.id,
@@ -1217,21 +1243,25 @@ impl Management<'_> {
 			.await?;
 		}
 		if let Some(item_task_id) = work_queue_item_task_id {
-			let (sql, values) = Query::update()
-				.table(Alias::new("tasks"))
-				.value_expr(
-					Alias::new("work_queue_item_task_id"),
-					Expr::value(item_task_id),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.and_where(Expr::col("tenant").eq(Expr::value(&self.access.identity.tenant)))
-				.build(PostgresQueryBuilder);
-			self.access
-				.tx
-				.as_mut()
-				.execute(&sql, convert_values(values))
-				.await
-				.map_err(crate::Error::from)?;
+			let tenant = self.access.identity.tenant.clone();
+			lock_order::execute_update_for_mode(
+				self.access.tx.as_mut(),
+				LockResource::Tasks,
+				vec![LockKey::Uuid(task.id)],
+				LockMode::Update,
+				true,
+				|update| {
+					update
+						.value_expr(
+							Alias::new("work_queue_item_task_id"),
+							Expr::value(item_task_id),
+						)
+						.and_where(Expr::col("id").eq(Expr::value(task.id)))
+						.and_where(Expr::col("tenant").eq(Expr::value(tenant)));
+				},
+			)
+			.await
+			.map_err(crate::Error::from)?;
 		}
 		if let Some(predecessor) = predecessor_layer_task {
 			crate::apps::execution::repositories::task_pods::hand_over(

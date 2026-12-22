@@ -6,8 +6,7 @@ use aidash_application::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _,
+	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 use uuid::Uuid;
 
@@ -214,17 +213,23 @@ impl MediaAttachments for ScopedMedia<'_> {
 					.from(Alias::new("channel_attachments"))
 					.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
 					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(attachment.id)))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder);
-				let row: Option<Rendition> = crate::database::native::query_as(&locked)
-					.columns(&[
-						"sha256",
-						"size_bytes",
-						"wav_object_id",
-						"wav_sha256",
-						"wav_size_bytes",
-					])
-					.fetch_optional(&mut **cache_access.tx)
+					.to_owned();
+				let row: Option<Rendition> =
+					crate::database::lock_order::queries::query_optional_columns(
+						&mut **cache_access.tx,
+						crate::database::lock_order::LockResource::ChannelAttachments,
+						vec![crate::database::lock_order::LockKey::Uuid(attachment.id)],
+						crate::database::lock_order::LockMode::Update,
+						None,
+						locked,
+						&[
+							"sha256",
+							"size_bytes",
+							"wav_object_id",
+							"wav_sha256",
+							"wav_size_bytes",
+						],
+					)
 					.await?;
 				let row =
 					row.ok_or_else(|| crate::Error::NotFound("attachment unavailable".into()))?;

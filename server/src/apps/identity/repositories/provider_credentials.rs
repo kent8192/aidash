@@ -39,18 +39,17 @@ impl Repository for NativeRepository {
 	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
-		let (sql, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
-				)],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?;
+		crate::database::lock_order::advisory_xact(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::AdvisoryProviderCredential,
+			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
+			)],
+		)
+		.await
+		.map_err(crate::Error::from)?;
 		Ok(Box::new(NativeScope {
 			tx,
 			tenant: tenant.into(),
@@ -535,16 +534,16 @@ async fn admit_providers(
 		return Ok(());
 	}
 	for (provider, requirement) in providers {
-		let (lock, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
-				)],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&lock, convert_values(values)).await?;
+		crate::database::lock_order::advisory_xact(
+			tx,
+			crate::database::lock_order::LockResource::AdvisoryProviderCredential,
+			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
+			)],
+		)
+		.await?;
 		let pin = pinned_credential_id(tx, tenant, run, &provider).await?;
 		let credential_id = match pin {
 			Some(id) => id,
@@ -841,8 +840,52 @@ impl AdmittedAccess {
 	}
 }
 
-#[allow(clippy::too_many_arguments)] // Keep the thread and current policy inputs explicit at admission.
-pub(crate) async fn admit_thread(
+pub(crate) type PreloadedEmbeddingProviders = (
+	Vec<aidash_application::embedding::EmbeddingRef>,
+	std::collections::BTreeSet<String>,
+);
+
+/// Reads the Tenant's active and pending embedding references without locking
+/// so callers can include them in an earlier sorted `Registry` (1300) lock pass.
+pub(crate) async fn tenant_embedding_refs(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> crate::Result<Vec<aidash_application::embedding::EmbeddingRef>> {
+	if tenant.is_empty() {
+		return Ok(Vec::new());
+	}
+	let settings = super::embedding_settings::read(tx, tenant).await?;
+	Ok(std::iter::once(settings.active)
+		.chain(settings.pending)
+		.collect())
+}
+
+/// Validates a locked embedding definition and returns its Provider Credential
+/// provider, if any.
+pub(crate) fn embedding_provider_of(
+	entry: &aidash_domain::registry::Entry,
+) -> crate::Result<Option<String>> {
+	if entry.kind != "embedding" {
+		return Err(crate::Error::Invalid(
+			"choose a registered embedding definition".into(),
+		));
+	}
+	let config: aidash_domain::semantic::EmbeddingConfig =
+		serde_json::from_value(entry.config.clone())?;
+	if let Some(provider) = config.provider_credential {
+		aidash_domain::provider_credentials::validate_source(
+			&config.endpoint,
+			&config.provider,
+			Some(&provider),
+		)?;
+		Ok(Some(provider))
+	} else {
+		Ok(None)
+	}
+}
+
+#[allow(clippy::too_many_arguments)] // Keep preloaded embedding providers explicit so Registry (1300) is not locked late.
+pub(crate) async fn admit_thread_with_preloaded(
 	tx: &mut dyn TransactionExecutor,
 	run: Uuid,
 	thread: Uuid,
@@ -851,6 +894,7 @@ pub(crate) async fn admit_thread(
 	floor: aidash_domain::data_protection::Floor,
 	keyless: &aidash_application::provider_access::KeylessAccess,
 	plan: PlanAdmission,
+	preloaded_embedding: Option<&PreloadedEmbeddingProviders>,
 ) -> crate::Result<()> {
 	use reinhardt::query::{Alias, ExprTrait};
 	let (sql, values) = Query::select()
@@ -904,7 +948,9 @@ pub(crate) async fn admit_thread(
 	// Drive search embeds its query with the Tenant Embedding Model, whatever
 	// the Agent's own model uses (#1476). The pending model is pinned too, so
 	// search keeps working if an Embedding Switch is promoted during the Run.
-	for provider in tenant_embedding_providers(tx, &tenant).await? {
+	for provider in
+		tenant_embedding_providers_with_preloaded(tx, &tenant, preloaded_embedding).await?
+	{
 		providers
 			.entry(provider)
 			.or_insert(PinRequirement::DriveOnly);
@@ -915,26 +961,35 @@ pub(crate) async fn admit_thread(
 /// The Provider Credential providers of the Tenant's active and pending
 /// embedding models. A model that is not registered or has no Provider
 /// Credential contributes nothing.
-async fn tenant_embedding_providers(
+async fn tenant_embedding_providers_with_preloaded(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
+	preloaded: Option<&PreloadedEmbeddingProviders>,
 ) -> crate::Result<std::collections::BTreeSet<String>> {
-	use super::embedding_settings::{embedding_config, lock_tenant, read};
-	use reinhardt::query::LockType;
+	use super::embedding_settings::{embedding_config, lock_tenant};
+	use crate::database::lock_order::LockMode;
 	if tenant.is_empty() {
 		return Ok(Default::default());
 	}
 	// Share the lock a switch takes, so the pinned models are one generation.
-	match lock_tenant(tx, tenant, LockType::KeyShare).await {
+	match lock_tenant(tx, tenant, LockMode::KeyShare).await {
 		Ok(()) => {}
 		// A Tenant without a row has no embedding settings to pin; the pins
 		// are optional, so this never refuses the Run.
 		Err(crate::Error::NotFound(_)) => return Ok(Default::default()),
 		Err(error) => return Err(error),
 	}
-	let settings = read(tx, tenant).await?;
+	let refs = tenant_embedding_refs(tx, tenant).await?;
+	if let Some((preloaded_refs, providers)) = preloaded {
+		if &refs == preloaded_refs {
+			return Ok(providers.clone());
+		}
+		return Err(crate::Error::Conflict(
+			"tenant embedding settings changed during claim".into(),
+		));
+	}
 	let mut providers = std::collections::BTreeSet::new();
-	for reference in std::iter::once(&settings.active).chain(settings.pending.as_ref()) {
+	for reference in &refs {
 		match embedding_config(tx, tenant, reference).await {
 			Ok(config) => {
 				if let Some(provider) = config.provider_credential {

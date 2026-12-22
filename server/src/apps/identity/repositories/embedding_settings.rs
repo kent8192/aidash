@@ -6,8 +6,7 @@ use aidash_domain::semantic::EmbeddingConfig;
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Func, LockBehavior, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Func, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -152,32 +151,48 @@ pub(crate) fn live_thread(index_table: &'static str) -> reinhardt::query::Simple
 pub(crate) async fn lock_tenant(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	lock: LockType,
+	lock: crate::database::lock_order::LockMode,
 ) -> Result<()> {
-	let sql = Query::select()
+	let query = Query::select()
 		.column(Alias::new("name"))
 		.from(Alias::new("tenants"))
 		.and_where(Expr::col("name").eq(tenant))
-		.lock(lock)
-		.to_string(PostgresQueryBuilder);
-	native::query(&sql)
-		.fetch_optional(tx)
-		.await?
-		.ok_or_else(|| Error::NotFound("tenant not found".into()))?;
+		.to_owned();
+	crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::Tenants,
+		vec![crate::database::lock_order::LockKey::Text(
+			tenant.to_owned(),
+		)],
+		lock,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.ok_or_else(|| Error::NotFound("tenant not found".into()))?;
 	Ok(())
 }
 
 /// The activation transaction can already hold source locks and foreign-key
 /// references. Yield on contention rather than queueing for a lock upgrade.
 pub(crate) async fn try_lock_switch(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
-	let sql = Query::select()
+	let query = Query::select()
 		.column(Alias::new("name"))
 		.from(Alias::new("tenants"))
 		.and_where(Expr::col("name").eq(tenant))
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
-	native::query(&sql).fetch_one(tx).await?;
+		.to_owned();
+	crate::database::lock_order::query_one(
+		tx,
+		crate::database::lock_order::LockResource::Tenants,
+		vec![crate::database::lock_order::LockKey::Text(
+			tenant.to_owned(),
+		)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		query,
+	)
+	.await?;
 	Ok(())
 }
 
@@ -185,7 +200,7 @@ pub(crate) async fn lock_active_config(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 ) -> Result<EmbeddingConfig> {
-	lock_tenant(tx, tenant, LockType::KeyShare).await?;
+	lock_tenant(tx, tenant, crate::database::lock_order::LockMode::KeyShare).await?;
 	let reference = tenant_embedding(
 		&EmbeddingSettings(tokio::sync::Mutex::new(&mut *tx)),
 		tenant,
@@ -247,7 +262,7 @@ pub(crate) async fn decide_retry(
 			"decide a retry separately from confirming a model".into(),
 		));
 	}
-	lock_tenant(tx, tenant, LockType::Update).await?;
+	lock_tenant(tx, tenant, crate::database::lock_order::LockMode::Update).await?;
 	let current = read(tx, tenant).await?;
 	if current.revision != update.expected_revision
 		|| current.pending.as_ref() != Some(&update.embedding)
@@ -290,7 +305,7 @@ pub(crate) async fn change(
 	tenant: &str,
 	update: Update,
 ) -> Result<Option<Estimate>> {
-	lock_tenant(tx, tenant, LockType::Update).await?;
+	lock_tenant(tx, tenant, crate::database::lock_order::LockMode::Update).await?;
 	let current = read(tx, tenant).await?;
 	if update.retry.is_some() {
 		return Err(Error::Invalid(
@@ -381,19 +396,25 @@ pub(crate) async fn claim(
 	tenant: &str,
 	revision: i64,
 ) -> Result<Option<SwitchClaim>> {
-	let sql = Query::select()
+	let query = Query::select()
 		.column(Alias::new("pending"))
 		.from(Alias::new(TABLE))
 		.and_where(Expr::col("tenant").eq(tenant))
 		.and_where(Expr::col("revision").eq(revision))
 		.and_where(Expr::col("pending").is_not_null())
 		.and_where(Expr::col("next_attempt").lte(Expr::cust("clock_timestamp()")))
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::SkipLocked)
-		.to_string(PostgresQueryBuilder);
-	let Some(target) = native::query_scalar::<EmbeddingRef>(&sql)
-		.scalar_optional(&mut *tx)
-		.await?
+		.to_owned();
+	let Some(target) = crate::database::lock_order::scalar_optional::<EmbeddingRef>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TenantEmbeddingSettings,
+		vec![crate::database::lock_order::LockKey::Text(
+			tenant.to_owned(),
+		)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		query,
+	)
+	.await?
 	else {
 		return Ok(None);
 	};
@@ -465,14 +486,25 @@ impl SwitchClaim {
 			.from(Alias::new(TABLE))
 			.and_where(self.live()?);
 		if lock {
-			query
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait);
-		}
-		native::query(&query.to_string(PostgresQueryBuilder))
-			.fetch_optional(tx)
+			crate::database::lock_order::query_optional(
+				tx,
+				crate::database::lock_order::LockResource::TenantEmbeddingSettings,
+				vec![crate::database::lock_order::LockKey::Text(
+					self.tenant.clone(),
+				)],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::Nowait),
+				query,
+				None,
+			)
 			.await?
-			.ok_or_else(changed)?;
+		} else {
+			native::query(&query.to_string(PostgresQueryBuilder))
+				.fetch_optional(tx)
+				.await?
+				.map(native::Row::from)
+		}
+		.ok_or_else(changed)?;
 		Ok(())
 	}
 

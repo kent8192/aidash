@@ -15,8 +15,8 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, ColumnRef, Condition, Expr, ExprTrait as _, LockType, Order, PostgresQueryBuilder,
-	Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -71,8 +71,7 @@ fn owners_query(subject: &str) -> reinhardt::query::SelectStatement {
 	let mut query = owner_query(subject);
 	query
 		.column((Alias::new("authorization_threads"), Alias::new("thread_id")))
-		.order_by(Alias::new("thread_id"), Order::Asc)
-		.lock(LockType::Share);
+		.order_by(Alias::new("thread_id"), Order::Asc);
 	query
 }
 fn owned((owner, duty_id, conducted): (String, Option<Uuid>, bool)) -> ThreadOwner {
@@ -108,23 +107,23 @@ pub(crate) async fn locked_thread_owner(
 	query
 		.and_where(Expr::col("thread_id").eq(Expr::value(id)))
 		.and_where(Expr::col("tenant").eq(tenant));
-	let query = crate::database::gateway_locks::select(
+	let row = crate::database::lock_order::queries::gateway_select_optional(
 		tx,
 		query,
-		LockType::Share,
-		"public.aidash_lock_thread_owner(?, ?)",
-		vec![Expr::value(id).into(), Expr::value(subject).into()],
+		crate::database::lock_order::GatewayLock::ThreadOwner {
+			thread: id,
+			subject: subject.to_owned(),
+		},
 	)
 	.await?;
-	Ok(
-		crate::database::native::query_as::<(String, Option<Uuid>, bool)>(
-			&query.to_string(PostgresQueryBuilder),
-		)
-		.columns(&["owner_subject", "duty_id", "conducted"])
-		.fetch_optional(tx)
-		.await?
-		.map(owned),
-	)
+	row.map(|row| {
+		Ok(owned((
+			row.try_get("owner_subject")?,
+			row.try_get("duty_id")?,
+			row.try_get("conducted")?,
+		)))
+	})
+	.transpose()
 }
 #[async_trait]
 impl ThreadResourceScope for Reads<'_> {
@@ -146,39 +145,35 @@ impl ThreadResourceScope for Reads<'_> {
 		}
 		let result: NativeResult<Option<ThreadOwner>> = async {
 			let mut query = owner_query(&self.access.identity.subject);
-			query.and_where(
-				Condition::all()
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("thread_id")))
-							.eq(Expr::cust("$1")),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant")))
-							.eq(Expr::cust("$2")),
-					),
-			);
-			if lock {
-				query = crate::database::gateway_locks::select(
+			query
+				.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(id)))
+				.and_where(
+					Expr::col(Alias::new("tenant")).eq(Expr::value(&self.access.identity.tenant)),
+				);
+			let row = if lock {
+				crate::database::lock_order::queries::gateway_select_optional(
 					&mut self.access.tx,
 					query,
-					LockType::Share,
-					"public.aidash_lock_thread_owner(?, ?)",
-					vec![
-						Expr::value(id).into(),
-						Expr::value(&self.access.identity.subject).into(),
-					],
+					crate::database::lock_order::GatewayLock::ThreadOwner {
+						thread: id,
+						subject: self.access.identity.subject.clone(),
+					},
 				)
-				.await?;
-			}
-			let owner = crate::database::native::query_as::<(String, Option<Uuid>, bool)>(
-				&query.to_string(PostgresQueryBuilder),
-			)
-			.columns(&["owner_subject", "duty_id", "conducted"])
-			.bind(id)
-			.bind(&self.access.identity.tenant)
-			.fetch_optional(&mut **self.access.tx)
-			.await?
-			.map(owned);
+				.await?
+			} else {
+				crate::database::native::query(&query.to_string(PostgresQueryBuilder))
+					.fetch_optional(&mut **self.access.tx)
+					.await?
+			};
+			let owner = row
+				.map(|row| {
+					Ok::<_, crate::Error>(owned((
+						row.try_get("owner_subject")?,
+						row.try_get("duty_id")?,
+						row.try_get("conducted")?,
+					)))
+				})
+				.transpose()?;
 			if let Some(owner) = &owner {
 				self.access.tx.remember_thread_owner(id, lock, owner);
 			}
@@ -220,19 +215,29 @@ impl ThreadAuthorityScope for Reads<'_> {
 		let result: NativeResult<Vec<(Uuid, ThreadOwner)>> = async {
 			let mut query = owners_query(&self.access.identity.subject);
 			query.and_where(
-				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant"))).eq(
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(self.access.identity.tenant.clone()).into()],
-					),
-				),
+				Expr::col(Alias::new("tenant")).eq(Expr::value(&self.access.identity.tenant)),
 			);
-			let rows = crate::database::native::query_as::<(String, Option<Uuid>, bool, Uuid)>(
-				&query.to_string(PostgresQueryBuilder),
+			let rows = crate::database::lock_order::queries::query_all(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::AuthorizationThreads,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+				None,
+				Some("thread_id"),
 			)
-			.columns(&["owner_subject", "duty_id", "conducted", "thread_id"])
-			.fetch_all(&mut **self.access.tx)
-			.await?;
+			.await?
+			.into_iter()
+			.map(|row| {
+				Ok::<_, crate::Error>((
+					row.try_get("owner_subject")?,
+					row.try_get("duty_id")?,
+					row.try_get("conducted")?,
+					row.try_get("thread_id")?,
+				))
+			})
+			.collect::<NativeResult<Vec<_>>>()?;
 			Ok(owned_rows(rows))
 		}
 		.await;
@@ -242,24 +247,35 @@ impl ThreadAuthorityScope for Reads<'_> {
 		let result: NativeResult<Vec<(Uuid, ThreadOwner)>> = async {
 			let mut query = owners_query(&self.access.identity.subject);
 			query.and_where(
-				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant")))
-					.eq(Expr::cust("$1")),
+				Expr::col(Alias::new("tenant")).eq(Expr::value(&self.access.identity.tenant)),
 			);
-			if selected.is_some() {
-				query.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("thread_id")))
-						.eq(Expr::cust("$2")),
-				);
-			}
-			let sql = query.to_string(PostgresQueryBuilder);
-			let mut query =
-				crate::database::native::query_as::<(String, Option<Uuid>, bool, Uuid)>(&sql)
-					.columns(&["owner_subject", "duty_id", "conducted", "thread_id"])
-					.bind(&self.access.identity.tenant);
-			if let Some(id) = selected {
-				query = query.bind(id);
-			}
-			let rows = query.fetch_all(&mut **self.access.tx).await?;
+			let keys = if let Some(id) = selected {
+				query.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(id)));
+				vec![crate::database::lock_order::LockKey::Uuid(id)]
+			} else {
+				vec![crate::database::lock_order::LockKey::All]
+			};
+			let rows = crate::database::lock_order::queries::query_all(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::AuthorizationThreads,
+				keys,
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+				None,
+				Some("thread_id"),
+			)
+			.await?
+			.into_iter()
+			.map(|row| {
+				Ok::<_, crate::Error>((
+					row.try_get("owner_subject")?,
+					row.try_get("duty_id")?,
+					row.try_get("conducted")?,
+					row.try_get("thread_id")?,
+				))
+			})
+			.collect::<NativeResult<Vec<_>>>()?;
 			Ok(owned_rows(rows))
 		}
 		.await;

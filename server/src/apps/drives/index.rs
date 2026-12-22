@@ -14,7 +14,7 @@ use aidash_application::{
 use aidash_domain::semantic::{EmbeddingConfig, EmbeddingInput, EmbeddingInputKind};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, IntoValue, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use schemars::JsonSchema;
@@ -278,20 +278,38 @@ async fn lock_request_in(tx: &mut dyn TransactionExecutor, pending: &Pending) ->
 		.expr(Expr::value(1_i32))
 		.from(Alias::new("tenants"))
 		.and_where(db::col("name").eq(Expr::value(tenant)))
-		.lock(LockType::Share)
 		.to_owned();
-	let (sql, values) = tenant_fence.build(PostgresQueryBuilder);
-	tx.fetch_optional(&sql, reinhardt::db::orm::execution::convert_values(values))
-		.await?;
+	crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::Tenants,
+		vec![crate::database::lock_order::LockKey::Text(
+			tenant.to_owned(),
+		)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		tenant_fence,
+		None,
+	)
+	.await?;
 	let request = db::select("drive_index_requests", tenant)
 		.and_where(db::col("id").eq(Expr::value(pending.id)))
 		.and_where(db::col("version").eq(pending.version))
 		.and_where(db::col("drive_id").eq(Expr::value(pending.drive_id)))
 		.and_where(db::col("requester").eq(Expr::value(&pending.requester)))
 		.and_where(db::col("state").eq(Expr::value(&pending.state)))
-		.lock(LockType::Update)
 		.to_owned();
-	if db::rows::<Pending>(tx, &request).await?.is_empty() {
+	if crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::DriveIndexRequests,
+		vec![crate::database::lock_order::LockKey::Uuid(pending.id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		request,
+		None,
+	)
+	.await?
+	.is_none()
+	{
 		return Ok(false);
 	}
 	Ok(true)
@@ -449,10 +467,19 @@ async fn lock_drive(tx: &mut dyn TransactionExecutor, request: &Pending, node: &
 	let drive = db::select("drives", tenant)
 		.and_where(db::col("id").eq(Expr::value(request.drive_id)))
 		.and_where(db::col("node").eq(Expr::value(node)))
-		.lock(LockType::Share)
-		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 		.to_owned();
-	if db::rows::<db::Drive>(tx, &drive).await?.is_empty() {
+	if crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::Drives,
+		vec![crate::database::lock_order::LockKey::Uuid(request.drive_id)],
+		crate::database::lock_order::LockMode::Share,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		drive,
+		None,
+	)
+	.await?
+	.is_none()
+	{
 		return Err(Error::Conflict("Drive moved during indexing".into()));
 	}
 	Ok(())
@@ -659,19 +686,31 @@ async fn lock_pending(
 	revision: i64,
 ) -> Result<Option<crate::database::native::Transaction>> {
 	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
-	embedding_settings::lock_tenant(tx.as_mut(), tenant, LockType::KeyShare).await?;
+	embedding_settings::lock_tenant(
+		tx.as_mut(),
+		tenant,
+		crate::database::lock_order::LockMode::KeyShare,
+	)
+	.await?;
 	let settings = db::select("tenant_embedding_settings", tenant)
 		.and_where(db::col("revision").eq(revision))
-		.lock(LockType::Update)
 		.to_owned();
 	#[derive(Deserialize)]
 	struct PendingSetting {
 		pending: Option<EmbeddingRef>,
 	}
-	let current = db::rows::<PendingSetting>(tx.as_mut(), &settings)
-		.await?
-		.pop()
-		.and_then(|row| row.pending);
+	let current = crate::database::lock_order::queries::query_optional_model::<PendingSetting>(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TenantEmbeddingSettings,
+		vec![crate::database::lock_order::LockKey::Text(
+			tenant.to_owned(),
+		)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		settings,
+	)
+	.await?
+	.and_then(|row| row.pending);
 	if current.as_ref() != Some(reference)
 		|| paid::blocked(tx.as_mut(), tenant, paid::Build::Switch(revision)).await?
 	{
@@ -1272,36 +1311,52 @@ async fn recheck_hits(
 	heads: &BTreeMap<String, (Uuid, bool)>,
 	hits: &mut Vec<Hit>,
 ) -> Result<()> {
-	use reinhardt::query::LockBehavior;
 	if hits.is_empty() {
 		return Ok(());
 	}
 	let drives = db::select("drives", tenant)
 		.and_where(db::col("node").is_in(hits.iter().map(|hit| hit.node.as_str())))
 		.order_by(Alias::new("id"), Order::Asc)
-		.lock(LockType::Share)
-		.lock_behavior(LockBehavior::Nowait)
 		.to_owned();
-	let current: BTreeSet<_> = db::rows::<db::Drive>(tx, &drives)
-		.await?
-		.into_iter()
-		.filter(|drive| heads.get(&drive.node) == Some(&(drive.id, drive.closed)))
-		.map(|drive| drive.node)
-		.collect();
+	let current: BTreeSet<_> = crate::database::lock_order::queries::query_all_models::<db::Drive>(
+		tx,
+		crate::database::lock_order::LockResource::Drives,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Share,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		drives,
+		Some("id"),
+	)
+	.await?
+	.into_iter()
+	.filter(|drive| heads.get(&drive.node) == Some(&(drive.id, drive.closed)))
+	.map(|drive| drive.node)
+	.collect();
+	let entry_ids = crate::database::lock_order::SortedIds::new(hits.iter().map(|hit| hit.entry));
 	let query = db::select("drive_entries", tenant)
-		.and_where(db::col("id").is_in(hits.iter().map(|hit| Expr::value(hit.entry))))
+		.and_where(db::col("id").is_in(entry_ids.iter().copied().map(Expr::value)))
 		.and_where(db::col("removed_in_version").is_null())
 		.and_where(db::col("indexed").eq(true))
 		.and_where(Expr::exists(ready_publication(tenant)))
 		.order_by(Alias::new("id"), Order::Asc)
-		.lock(LockType::Share)
-		.lock_behavior(LockBehavior::Nowait)
 		.to_owned();
-	let live: BTreeSet<_> = db::rows::<db::Entry>(tx, &query)
-		.await?
-		.into_iter()
-		.map(|e| e.id)
-		.collect();
+	let live: BTreeSet<_> = crate::database::lock_order::queries::query_all_models::<db::Entry>(
+		tx,
+		crate::database::lock_order::LockResource::DriveEntries,
+		entry_ids
+			.iter()
+			.copied()
+			.map(crate::database::lock_order::LockKey::Uuid)
+			.collect(),
+		crate::database::lock_order::LockMode::Share,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		query,
+		Some("id"),
+	)
+	.await?
+	.into_iter()
+	.map(|e| e.id)
+	.collect();
 	hits.retain(|hit| current.contains(&hit.node) && live.contains(&hit.entry));
 	Ok(())
 }

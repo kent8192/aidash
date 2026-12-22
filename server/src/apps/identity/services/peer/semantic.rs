@@ -148,7 +148,7 @@ pub(crate) async fn persist_reply_in(
 	prepared_fence: i64,
 ) -> Result<Value> {
 	use crate::database::native;
-	use reinhardt::query::{ExprTrait, LockType};
+	use reinhardt::query::ExprTrait;
 	let tenant =
 		crate::database::scope::parent_tenant(&mut **tx, "task_executions", "id", run).await?;
 	let digest = operation.digest()?;
@@ -162,8 +162,31 @@ pub(crate) async fn persist_reply_in(
 		return Err(Error::RemoteSemantic(Failure::ProviderContract));
 	}
 	let value = serde_json::to_value(receipt)?;
-	let row = native::query(
-		&Query::select()
+	// Lock AuthorizationRemoteGrants (960) before SemanticRemoteOperations (3020)
+	// so the READY fence fallback never inverts 3020 -> 960.
+	let node: Option<String> = crate::database::lock_order::scalar_optional(
+		&mut **tx,
+		crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+		vec![crate::database::lock_order::LockKey::Uuid(
+			operation.grant_id,
+		)],
+		crate::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
+			.column(Alias::new("node"))
+			.from(Alias::new("authorization_remote_grants"))
+			.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
+			.and_where(Expr::col("id").eq(Expr::value(operation.grant_id)))
+			.to_owned(),
+	)
+	.await?;
+	let row = crate::database::lock_order::query_optional(
+		&mut **tx,
+		crate::database::lock_order::LockResource::SemanticRemoteOperations,
+		vec![crate::database::lock_order::LockKey::Uuid(operation.id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.columns(["state", "fence", "receipt", "error"].map(Alias::new))
 			.from(Alias::new("semantic_remote_operations"))
 			.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
@@ -172,10 +195,9 @@ pub(crate) async fn persist_reply_in(
 			.and_where(Expr::col("admission_id").eq(Expr::value(run)))
 			.and_where(Expr::col("home_node").eq(Expr::value(&operation.home_node)))
 			.and_where(Expr::col("digest").eq(Expr::value(&digest)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
 	)
-	.fetch_optional(&mut **tx)
 	.await?
 	.ok_or(Error::RemoteSemantic(Failure::Invalidated))?;
 	let state: String = row.try_get("state")?;
@@ -199,17 +221,6 @@ pub(crate) async fn persist_reply_in(
 				// A local Home claim advances the shared operation fence. Only
 				// its already-completed exact reply with verified Home authority
 				// can satisfy this exception; READY alone is never enough.
-				let node: Option<String> = native::query_scalar(
-					&Query::select()
-						.column(Alias::new("node"))
-						.from(Alias::new("authorization_remote_grants"))
-						.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
-						.and_where(Expr::col("id").eq(Expr::value(operation.grant_id)))
-						.lock(LockType::KeyShare)
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?;
 				let home = node
 					.and_then(|node| aidash_domain::nodes::NodeName::parse(&node).ok())
 					.map(|node| store.deployment.node(node).to_string());

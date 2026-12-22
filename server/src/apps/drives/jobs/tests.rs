@@ -140,19 +140,21 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 	let independent = enqueue(&database).await.id;
 	let mut held = database.begin_fixture().await;
 	// An old publisher still holds this original key across its whole copy.
-	let legacy = Query::select()
-		.expr_as(
-			SimpleExpr::CustomWithExpr(
-				"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("drive-job:{busy}")).into()],
-			),
-			Alias::new("acquired"),
-		)
-		.to_owned();
-	assert_eq!(
-		db::rows::<Value>(held.as_mut(), &legacy).await.unwrap(),
-		[json!({"acquired":true})]
-	);
+	let legacy = crate::database::lock_order::try_advisory_xact(
+		held.as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryDriveJob,
+		crate::database::lock_order::LockKey::Uuid(busy),
+		vec![SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![
+				Expr::value(format!("drive-job:{busy}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await
+	.unwrap();
+	assert!(legacy);
 	tokio::time::timeout(Duration::from_secs(5), tick(&store))
 		.await
 		.unwrap()
@@ -164,9 +166,20 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 	let mut held = database.begin_fixture().await;
 	let row = db::select("drive_jobs", TENANT)
 		.and_where(db::col("id").eq(Expr::value(busy)))
-		.lock(LockType::Update)
 		.to_owned();
-	assert_eq!(db::rows::<Job>(held.as_mut(), &row).await.unwrap().len(), 1);
+	assert!(
+		crate::database::lock_order::queries::query_optional_model::<Job>(
+			held.as_mut(),
+			crate::database::lock_order::LockResource::DriveJobs,
+			vec![crate::database::lock_order::LockKey::Uuid(busy)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			row,
+		)
+		.await
+		.unwrap()
+		.is_some()
+	);
 	let attempt = tokio::time::timeout(Duration::from_secs(5), process(&store, TENANT, busy))
 		.await
 		.unwrap();
@@ -605,11 +618,22 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 	let mut gc = database.begin_fixture().await;
 	let row = db::select("core_blobs", TENANT)
 		.and_where(db::col("digest").eq(f.digest.as_str()))
-		.lock(LockType::Update)
 		.to_owned();
-	assert_eq!(
-		db::rows::<Digest>(gc.as_mut(), &row).await.unwrap().len(),
-		1
+	assert!(
+		crate::database::lock_order::queries::query_optional_model::<Digest>(
+			gc.as_mut(),
+			crate::database::lock_order::LockResource::CoreBlobs,
+			vec![crate::database::lock_order::LockKey::Text(format!(
+				"{TENANT}:{}",
+				f.digest
+			))],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			row,
+		)
+		.await
+		.unwrap()
+		.is_some()
 	);
 	let blocked = tokio::time::timeout(Duration::from_secs(5), f.adopt(&staging, &old))
 		.await

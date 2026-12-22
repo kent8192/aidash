@@ -47,12 +47,34 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 			.await
 			.unwrap();
 	}
-	sqlx::query("UPDATE tasks SET status = 'ABANDONED' WHERE thread_id = $1 AND parent_id = $2")
-		.bind(parent.thread_id)
-		.bind(parent_id)
-		.execute(f.store.pool.fixture_driver())
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("status"), "ABANDONED")
+				.and_where(
+					reinhardt::query::Expr::col("thread_id")
+						.eq(reinhardt::query::Expr::value(parent.thread_id)),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("parent_id")
+						.eq(reinhardt::query::Expr::value(parent_id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
 		"SELECT id FROM tasks WHERE thread_id = $1 AND parent_id = $2 ORDER BY id",
 	)
@@ -62,11 +84,39 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 	.await
 	.unwrap();
 	let open_children = [ids[ids.len() - 2], ids[ids.len() - 1]];
-	sqlx::query("UPDATE tasks SET status = 'OPEN' WHERE id = ANY($1)")
-		.bind(open_children.as_slice())
-		.execute(f.store.pool.fixture_driver())
+	let sorted_open = aidash_server::database::lock_order::SortedIds::new(open_children);
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		sorted_open
+			.iter()
+			.copied()
+			.map(aidash_server::database::lock_order::LockKey::Uuid)
+			.collect(),
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("status"), "OPEN")
+				.and_where(
+					reinhardt::query::Expr::col("id").is_in(
+						sorted_open
+							.iter()
+							.copied()
+							.map(reinhardt::query::Expr::value),
+					),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
@@ -715,14 +765,24 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 				let mut context = run.context.clone();
 				context.history = journal.history.clone();
 				context.journal = journal.journal;
-				updated += RunRecord::objects()
-					.filter(RunRecord::field_id().eq(run.id))
-					.update_fields_with_conn(
-						db,
-						[(RunRecord::field_context(), Json(json!(context)))],
-					)
-					.await
-					.unwrap();
+				let context_value = json!(context);
+				updated += aidash_server::database::lock_order::execute_update_for_mode(
+					db,
+					aidash_server::database::lock_order::LockResource::TaskExecutions,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+					aidash_server::database::lock_order::LockMode::Update,
+					true,
+					|update| {
+						update
+							.value(reinhardt::query::Alias::new("context"), context_value)
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(run.id)),
+							);
+					},
+				)
+				.await
+				.unwrap();
 			}
 			assert_eq!(
 				updated, 2,

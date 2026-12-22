@@ -313,27 +313,57 @@ async fn offload_extraction_waits_on_the_plan_without_holding_the_run(
 		.expect("Offload Extraction calls the Plan provider");
 
 	// While the Plan provider answers, the Run's writers take its rows at once.
-	let mut step = pool.begin().await.unwrap();
-	sqlx::query("SELECT 1 FROM task_executions WHERE id = $1 FOR UPDATE NOWAIT")
-		.bind(run.id)
-		.execute(&mut *step)
-		.await
-		.expect("the Run row is free during the Plan call");
-	sqlx::query("SELECT 1 FROM threads WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
-		.bind(run.thread_id)
-		.execute(&mut *step)
+	let mut step = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+		aidash_server::database::lock_order::scalar_one::<i32>(
+			step.as_mut(),
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				run.thread_id,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+			Query::select()
+				.expr(Expr::value(1_i32))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.thread_id)))
+				.to_owned(),
+		)
 		.await
 		.expect("the Thread row is free during the Plan call");
-	sqlx::query(
-		"SELECT 1 FROM run_context_events WHERE run_id = $1 AND seq BETWEEN $2 AND $3 \
-		 FOR UPDATE NOWAIT",
-	)
-	.bind(run.id)
-	.bind(from)
-	.bind(through)
-	.execute(&mut *step)
-	.await
-	.expect("the offloaded Journal rows are free during the Plan call");
+		aidash_server::database::lock_order::scalar_one::<i32>(
+			step.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+			Query::select()
+				.expr(Expr::value(1_i32))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
+				.to_owned(),
+		)
+		.await
+		.expect("the Run row is free during the Plan call");
+		aidash_server::database::lock_order::scalar_all::<i32>(
+			step.as_mut(),
+			aidash_server::database::lock_order::LockResource::RunContextEvents,
+			vec![aidash_server::database::lock_order::LockKey::Range(
+				run.id, from, through,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+			Query::select()
+				.expr(Expr::value(1_i32))
+				.from(Alias::new("run_context_events"))
+				.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
+				.and_where(Expr::col(Alias::new("seq")).between(from, through))
+				.to_owned(),
+		)
+		.await
+		.expect("the offloaded Journal rows are free during the Plan call");
+	}
 	step.rollback().await.unwrap();
 	// A transaction held across the call would be idle for longer than the
 	// check's 500 ms threshold by now.

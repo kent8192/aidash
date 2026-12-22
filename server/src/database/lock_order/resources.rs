@@ -11,6 +11,12 @@ macro_rules! resources {
         impl LockResource {
             pub const fn rank(self) -> Rank {Rank(self as u16)}
             pub const fn name(self) -> &'static str {match self {$(Self::$variant => $name,)*}}
+            pub fn from_table(table: &str) -> Option<Self> {
+                match table {
+                    $($name => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
         }
     }
 }
@@ -23,7 +29,6 @@ resources! {
 	AdvisoryAtomicAdmit = 50 => "@atomic_admit atomic:admit:{manifest}",
 	AdvisoryAtomic = 60 => "@atomic atomic:{id}",
 	AdvisoryAuthorityChange = 70 => "@authority_change hash(tenant,71003768)",
-	AdvisoryDistribution = 80 => "@distribution 74003201",
 	AdvisoryPersonalTenant = 90 => "@personal_tenant hash(identity,71003248)",
 	AdvisoryTenantCreation = 100 => "@tenant_creation hash(identity,23800238)",
 	AdvisoryTenantDeletion = 110 => "@tenant_deletion hash(tenant,391351)",
@@ -51,7 +56,6 @@ resources! {
 	AdvisorySiteSignin = 330 => "@site_signin hash(key,1183001)",
 	AdvisoryInvitation = 340 => "@invitation hash(tenant,23800239)",
 	AdvisoryApprovalPreference = 350 => "@approval_preference hash(owner,408001)",
-	AdvisoryAuthorizationDecision = 360 => "@authorization_decision 71003202,hashtext(tenant)",
 	AdvisoryCatalogRequest = 370 => "@catalog_request catalog-approval-requests:{tenant}",
 	AdvisoryProviderAuthorization = 380 => "@provider_authorization 71003258",
 	AdvisoryProviderCredential = 390 => "@provider_credential hash(tenant,71003236)",
@@ -98,6 +102,7 @@ resources! {
 	ProviderAuthorizations = 800 => "provider_authorizations",
 	ProviderCredentials = 810 => "provider_credentials",
 	ProviderCredentialBindings = 820 => "provider_credential_bindings",
+	AdvisoryDistribution = 825 => "@distribution 74003201",
 	AtomicGate = 830 => "atomic_gate",
 	AtomicCoordinators = 840 => "atomic_coordinators",
 	AtomicPreflights = 850 => "atomic_preflights",
@@ -111,6 +116,8 @@ resources! {
 	AuthorizationCatalogHistory = 930 => "authorization_catalog_history",
 	AuthorizationPeerMappings = 940 => "authorization_peer_mappings",
 	AuthorizationPeerMappingHistory = 950 => "authorization_peer_mapping_history",
+	AdvisoryPeerAdmission = 955 => "@peer_admission hash(receiver:source:task,71003209)",
+	AdvisoryRemoteGrantCommand = 956 => "@remote_grant_command hash(grant,71003801)",
 	AuthorizationRemoteGrants = 960 => "authorization_remote_grants",
 	AuthorizationRemoteGrantReads = 970 => "authorization_remote_grant_reads",
 	AuthorizationRemoteAdmissions = 980 => "authorization_remote_admissions",
@@ -120,8 +127,6 @@ resources! {
 	AuthorizationRemoteOutputs = 1020 => "authorization_remote_outputs",
 	AuthorizationRemoteTerminalReceipts = 1030 => "authorization_remote_terminal_receipts",
 	AuthorizationRevisions = 1040 => "authorization_revisions",
-	AuthorizationDecisions = 1050 => "authorization_decisions",
-	AuthorizationDecisionCounts = 1060 => "authorization_decision_counts",
 	AuthorizationPublications = 1070 => "authorization_publications",
 	AuthorizationTaskOrigins = 1080 => "authorization_task_origins",
 	AuthorizationRunInputs = 1090 => "authorization_run_inputs",
@@ -168,7 +173,6 @@ resources! {
 	AdvisoryDutyRegistration = 1500 => "@duty_registration hash(tenant,557)",
 	AdvisorySession = 1510 => "@session core:{tenant}:{subject}:{key}",
 	AdvisoryCoreShare = 1520 => "@core_share core-share:{tenant}",
-	AdvisoryRunInput = 1530 => "@run_input hash(aidash:thread-audience:{thread},71500221)",
 	AdvisoryThreadWait = 1540 => "@thread_wait hash(aidash:thread-wait:{run},71500644)",
 	CardHeads = 1550 => "card_heads",
 	Threads = 1560 => "threads",
@@ -219,6 +223,7 @@ resources! {
 	HumanRequests = 2010 => "human_requests",
 	Delegations = 2020 => "delegations",
 	UrlIntents = 2030 => "url_intents",
+	AdvisoryRunInput = 2035 => "@run_input hash(aidash:thread-audience:{thread},71500221)",
 	AdvisoryUploadQuota = 2040 => "@upload_quota core-upload-quota:{tenant}",
 	AdvisoryCapabilityObject = 2050 => "@capability_object core-object:{id}",
 	AdvisoryBlob = 2060 => "@blob core-blob:{tenant}:{digest}",
@@ -368,4 +373,7 @@ resources! {
 	Events = 3490 => "events",
 	RunInboxHeads = 3500 => "run_inbox_heads",
 	AdvisoryEventPublicationSequence = 3510 => "@event_publication_sequence",
+	AdvisoryAuthorizationDecision = 3520 => "@authorization_decision 71003202,hashtext(tenant)",
+	AuthorizationDecisions = 3530 => "authorization_decisions",
+	AuthorizationDecisionCounts = 3540 => "authorization_decision_counts",
 }

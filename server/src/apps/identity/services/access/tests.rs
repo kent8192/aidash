@@ -208,6 +208,7 @@ fn access() -> Access {
 		node_id: "aidash://home".into(),
 		dependency_frontier: None,
 		recheck_threads: Default::default(),
+		plain_threads: Default::default(),
 		// Same-credential publisher checks perform no database I/O.
 		tx: AccessTransaction::default(),
 		identity,

@@ -1941,6 +1941,38 @@ MODEL_WRITE = re.compile(rf"\b(?:{CORE_MODELS}){ORM_WRITE}")
 SELF_WRITE = re.compile(r"Self" + ORM_WRITE + r"|\.(?:table|into_table|from_table)\s*\(\s*(?:Alias::new\()?Self::table_name")
 
 
+# ADR 0231 strict mode allowlist: exact (path, function, token) -> count.
+# No baseline file remains; every other acquisition outside database::lock_order
+# is rejected. Add an entry only for pure SQL builders, non-Remembering
+# connections, deliberate test-only DDL/upgrade simulations, or string assertions.
+LOCK_ORDER_ALLOWLIST = {
+    # Pure SQL migration-seed string builders (never execute directly).
+    "server/src/apps/operations/services/migration_seeds/playbooks.rs threads_forward .table(Alias::new(\"threads": 1,
+    "server/src/apps/operations/services/migration_seeds/playbooks.rs threads_backward .table(Alias::new(\"threads": 1,
+    "server/src/apps/workspaces/services/duty_start_backfill.rs forward .table(Alias::new(\"tasks": 1,
+    # Raw non-Remembering connections (migrations & pre-transaction probes).
+    "server/src/bootstrap/migrations.rs run pg_advisory_xact_lock": 1,
+    "server/src/database/authority_change.rs is_clear pg_try_advisory_xact_lock_shared": 1,
+    "server/src/database/visibility.rs share_in pg_try_advisory_xact_lock_shared": 1,
+    # Test-only ad-hoc DDL tables / ledger marker locks inside database tests.
+    "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORUPDATE": 1,
+    "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORSHARE": 1,
+    "server/src/database/contention/tests.rs row_lock FORUPDATE": 1,
+    "server/src/database/native/ownership/tests.rs a_transaction_beside_a_held_one_refuses_its_locks FORUPDATE": 1,
+    "server/src/database/native/poison/tests.rs a_busy_recovery_ledger_returns_the_database_owner_before_release pg_try_advisory_xact_lock": 1,
+    # Deliberate mid-check Share -> Update upgrade simulation in test.
+    "server/src/apps/identity/services/access/read_recheck_tests.rs a_write_a_subnode_fences_is_checked_afresh_inside_a_check UPDATEsubnodes": 1,
+    # String assertions / pg_stat_activity LIKE patterns in tests.
+    "server/src/apps/identity/services/access/read_recheck_tests.rs auxiliary_counts_follow_the_cursor_across_two_rechecks_and_an_effect pg_advisory_xact_lock": 1,
+    "server/src/apps/identity/tests/execution_authorization.rs child_execution_retains_parent_authority_and_supports_credential_rotation_and_cancellation pg_advisory_xact_lock": 1,
+    "server/src/apps/identity/tests/execution_authorization.rs a_call_after_the_end_is_refused FORSHARE": 1,
+    "server/src/apps/marketplace/tests/marketplace_authorization.rs revoked_authority_cannot_commit_a_waiting_installation aidash_lock_credential": 1,
+    "server/src/apps/marketplace/tests/marketplace_authorization.rs revoked_authority_cannot_commit_a_waiting_installation aidash_lock_policy": 1,
+    "server/src/apps/marketplace/tests/marketplace_authorization.rs live_dependency_and_consent_leases_order_installation_with_revocation aidash_lock_policy": 1,
+}
+RUST_IMPL_FOR_LOCK_TYPE = re.compile(r"\bimpl\b[^\n;\"{}]*\bfor\s+(?:Update|Share)\s*(?:<|\{|where\b)")
+
+
 def lock_sites(root):
     for path, file in rust_files_under(root, "server/src"):
         if path == "server/src/database/lock_order.rs" or path.startswith("server/src/database/lock_order/"):
@@ -1963,16 +1995,22 @@ def lock_sites(root):
                 following = next(functions, None)
             line = clean.count("\n", 0, match.start()) + 1
             token = "".join(match.group().split())
+            if token.lower() in {"forupdate", "forshare"}:
+                line_start = clean.rfind("\n", 0, match.start()) + 1
+                line_end = clean.find("\n", match.end())
+                if line_end == -1:
+                    line_end = len(clean)
+                if RUST_IMPL_FOR_LOCK_TYPE.search(clean[line_start:line_end]):
+                    continue
             if "::objects()" in token:
                 token = token.split("::objects()")[0] + "::objects()." + token.rsplit(".", 1)[1]
             yield f"{path} {function} {token}", line
 
 
-def check_lock_order(root):
+def check_lock_order(root, allowlist=None):
     from collections import Counter
 
-    baseline = root / "scripts/lock_order_baseline.txt"
-    allowed = Counter(baseline.read_text().splitlines() if baseline.exists() else [])
+    allowed = Counter(LOCK_ORDER_ALLOWLIST if allowlist is None else allowlist)
     errors = []
     for site, line in lock_sites(root):
         if allowed[site]:

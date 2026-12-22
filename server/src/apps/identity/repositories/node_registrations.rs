@@ -203,13 +203,12 @@ pub(crate) async fn get_locked(
 		.and_where(Expr::col("node").eq(Expr::value(node)))
 		.and_where(Expr::col("source_node").eq(Expr::value(source.to_string())));
 	if lock
-		&& !crate::database::gateway_locks::found(
+		&& !crate::database::lock_order::gateway_found(
 			tx,
-			"public.aidash_lock_registration(?, ?)",
-			vec![
-				Expr::value(node).into(),
-				Expr::value(source.to_string()).into(),
-			],
+			crate::database::lock_order::GatewayLock::Registration {
+				node: node.to_owned(),
+				source: source.to_string(),
+			},
 		)
 		.await?
 	{

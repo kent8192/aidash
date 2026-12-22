@@ -1330,7 +1330,7 @@ async fn recheck_inner(
 			continue;
 		}
 
-		let receiver = RunInput::inbox_receiver(&mut **access.tx, new_run_id).await?;
+		let receiver = RunInput::read_run(&mut **access.tx, new_run_id).await?;
 		if crate::apps::execution::services::input_ledger::closing(&receiver) {
 			continue;
 		}
@@ -1377,15 +1377,6 @@ async fn recheck_inner(
 		{
 			RedeliveryReadCheck::Allowed => {
 				let limit = MAX_NOTICE_LIMIT.max(ask_msg.content.len().saturating_add(4096));
-				RunInput::team_message(
-					&mut **access.tx,
-					f.store.deployment.as_str(),
-					new_run_id,
-					&ask_msg,
-					&key,
-					limit,
-				)
-				.await?;
 				crate::apps::identity::services::run_inputs::publish(
 					&mut **access.tx,
 					ask_msg.thread_id,
@@ -1398,6 +1389,15 @@ async fn recheck_inner(
 						audience: aidash_domain::provenance::Audience::Run(new_run_id),
 						subnode_handoff: false,
 					},
+				)
+				.await?;
+				RunInput::team_message(
+					&mut **access.tx,
+					f.store.deployment.as_str(),
+					new_run_id,
+					&ask_msg,
+					&key,
+					limit,
 				)
 				.await?;
 				AuthorizationRunRead::record_sources(

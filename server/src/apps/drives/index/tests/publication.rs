@@ -118,7 +118,6 @@ async fn copies_share_passages_but_unsupported_files_do_not_inherit_text(
 async fn slow_provider_releases_business_rows_and_another_tenant_finishes(
 	#[from(test_database::database)] database: test_database::DatabaseFuture,
 ) {
-	use reinhardt::query::LockBehavior;
 	let pause = Arc::new(Pause::default());
 	let (provider, log) = provider_with_pause(usize::MAX, Some(pause.clone())).await;
 	let f = Fixture::new(database.await, &provider.url).await;
@@ -133,19 +132,38 @@ async fn slow_provider_releases_business_rows_and_another_tenant_finishes(
 			.begin(&TenancyScope::tenant(TENANT).unwrap())
 			.await
 			.unwrap();
-		for table in [
-			"drives",
-			"drive_entries",
-			"drive_index_requests",
-			"drive_index_builds",
-			"drive_index_inputs",
-			"tenant_embedding_settings",
+		for (table, resource) in [
+			("drives", crate::database::lock_order::LockResource::Drives),
+			(
+				"drive_entries",
+				crate::database::lock_order::LockResource::DriveEntries,
+			),
+			(
+				"drive_index_requests",
+				crate::database::lock_order::LockResource::DriveIndexRequests,
+			),
+			(
+				"drive_index_builds",
+				crate::database::lock_order::LockResource::DriveIndexBuilds,
+			),
+			(
+				"drive_index_inputs",
+				crate::database::lock_order::LockResource::DriveIndexInputs,
+			),
+			(
+				"tenant_embedding_settings",
+				crate::database::lock_order::LockResource::TenantEmbeddingSettings,
+			),
 		] {
-			let locked = db::rows::<Value>(
+			let locked = crate::database::lock_order::query_all(
 				tx.as_mut(),
-				db::select(table, TENANT)
-					.lock(LockType::Update)
-					.lock_behavior(LockBehavior::Nowait),
+				resource,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::Nowait),
+				db::select(table, TENANT).to_owned(),
+				None,
+				None,
 			)
 			.await
 			.unwrap();
@@ -459,9 +477,13 @@ async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transac
 	assert_eq!(f.request(next.version).await.state, "ready");
 	let scope = TenancyScope::tenant(TENANT).unwrap();
 	let mut tx = f.store.pool.begin(&scope).await.unwrap();
-	embedding_settings::lock_tenant(tx.as_mut(), TENANT, LockType::Update)
-		.await
-		.unwrap();
+	embedding_settings::lock_tenant(
+		tx.as_mut(),
+		TENANT,
+		crate::database::lock_order::LockMode::Update,
+	)
+	.await
+	.unwrap();
 	assert!(
 		!publish_reembedding(tx.as_mut(), TENANT, &target, selection.revision)
 			.await
@@ -476,9 +498,13 @@ async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transac
 	tick(&f.store).await.unwrap();
 	assert_eq!(log.lock().unwrap().len(), 6);
 	let mut tx = f.store.pool.begin(&scope).await.unwrap();
-	embedding_settings::lock_tenant(tx.as_mut(), TENANT, LockType::Update)
-		.await
-		.unwrap();
+	embedding_settings::lock_tenant(
+		tx.as_mut(),
+		TENANT,
+		crate::database::lock_order::LockMode::Update,
+	)
+	.await
+	.unwrap();
 	assert!(
 		publish_reembedding(tx.as_mut(), TENANT, &target, selection.revision)
 			.await

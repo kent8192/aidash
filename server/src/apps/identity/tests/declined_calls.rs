@@ -233,22 +233,46 @@ impl World {
 			..Default::default()
 		};
 		let phase = serde_json::to_value(state.phase()).unwrap();
-		sqlx::query(
-			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', \
-			 causes = jsonb_set(causes, '{current_wait}', $3, true) WHERE id = $4",
+		let encoded = encode(&state, &recovery).unwrap();
+		let phase_value = phase.as_str().unwrap().to_owned();
+		let wait = serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(
+			"task_delegate: task.delegate was denied",
+		))
+		.unwrap();
+		let mut tx = self
+			.f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(self.run)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("pending"), encoded)
+					.value(reinhardt::query::Alias::new("phase"), phase_value)
+					.value(reinhardt::query::Alias::new("control"), "PAUSED")
+					.value_expr(
+						reinhardt::query::Alias::new("causes"),
+						reinhardt::query::Expr::cust_with_values(
+							"jsonb_set(causes, '{current_wait}', ?, true)",
+							[reinhardt::query::Expr::value(wait)],
+						),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("id")
+							.eq(reinhardt::query::Expr::value(self.run)),
+					);
+			},
 		)
-		.bind(encode(&state, &recovery).unwrap())
-		.bind(phase.as_str().unwrap())
-		.bind(
-			serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(
-				"task_delegate: task.delegate was denied",
-			))
-			.unwrap(),
-		)
-		.bind(self.run)
-		.execute(self.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	async fn journal(&self, status: &str) {
@@ -343,9 +367,42 @@ impl World {
 			response_epoch: epoch,
 			..Default::default()
 		}));
-		sqlx::query("WITH released AS (DELETE FROM run_leases WHERE run_id = $2) UPDATE task_executions SET pending = $1, phase = 'TOOL_CALL', control = 'ACTIVE', lease_owner = NULL WHERE id = $2")
-            .bind(encode(&state, &recovery).unwrap()).bind(run_id)
-            .execute(self.f.store.pool.fixture_driver()).await.unwrap();
+		let encoded = encode(&state, &recovery).unwrap();
+		let mut tx = self
+			.f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("pending"), encoded)
+					.value(reinhardt::query::Alias::new("phase"), "TOOL_CALL")
+					.value(reinhardt::query::Alias::new("control"), "ACTIVE")
+					.value_expr(
+						reinhardt::query::Alias::new("lease_owner"),
+						reinhardt::query::Expr::value(Option::<Uuid>::None),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run_id)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		sqlx::query("DELETE FROM run_leases WHERE run_id = $1")
+			.bind(run_id)
+			.execute(self.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
 		format!("{run_id}:{epoch}:0")
 	}
 
@@ -492,11 +549,29 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 			.find(|run| run.task_id == child.id)
 			.expect("parent delegation admitted the child Run");
 	assert!(child_run.recovery.standing_declines.is_empty());
-	sqlx::query("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")
-		.bind(w.run)
-		.execute(w.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx =
+		w.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(w.run)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("control"), "PAUSED")
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.run)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	w.deny_delegation().await;
 	let child_key = w.script_call(child_run.id, EPOCH + 2, child.id).await;
 	w.worker().await;

@@ -12,7 +12,7 @@ use reinhardt::db::{
 	orm::{QueryRow, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoValue, LockType, Order, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait, IntoValue, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SelectStatement, SimpleExpr, Value,
 };
 use schemars::JsonSchema;
@@ -192,19 +192,34 @@ pub(super) async fn by_node(
 	lock: bool,
 ) -> Result<Drive> {
 	use super::models::DrivesRow;
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::db::orm::Model;
-	let query = DrivesRow::objects()
-		.filter(DrivesRow::field_tenant().eq(tenant.to_owned()))
-		.filter(DrivesRow::field_node().eq(node.as_str().to_owned()));
-	let rows = if lock {
-		query.select_for_update().all_with_executor(tx).await
+	let row = if lock {
+		let query = Query::select()
+			.expr(Expr::asterisk())
+			.from(Alias::new(DrivesRow::table_name()))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("node").eq(Expr::value(node.as_str())))
+			.to_owned();
+		lock_order::queries::query_optional_model::<DrivesRow>(
+			tx,
+			LockResource::Drives,
+			vec![LockKey::Text(format!("{tenant}:{node}"))],
+			LockMode::Update,
+			None,
+			query,
+		)
+		.await?
 	} else {
-		query.all_with_executor(tx).await
-	};
-	let row = rows
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-		.ok_or_else(|| Error::NotFound("Drive not found".into()))?;
+		DrivesRow::objects()
+			.filter(DrivesRow::field_tenant().eq(tenant.to_owned()))
+			.filter(DrivesRow::field_node().eq(node.as_str().to_owned()))
+			.all_with_executor(tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+	}
+	.ok_or_else(|| Error::NotFound("Drive not found".into()))?;
 	Ok(Drive {
 		id: row.id,
 		node: row.node,
@@ -870,42 +885,55 @@ pub(crate) async fn memory_file(
 			.and_where(col("version").eq(Expr::value(number)))
 			.to_owned()
 	};
-	let selected_query = crate::database::gateway_locks::select(
-		&mut access.tx,
-		version(proof.version),
-		LockType::KeyShare,
-		"public.aidash_lock_drive_version(?, ?)",
-		vec![
-			Expr::value(drive.id).into(),
-			Expr::value(proof.version).into(),
-		],
-	)
-	.await?;
-	let selected = rows::<MemoryFileOrigin>(access.tx.as_mut(), &selected_query)
-		.await?
-		.pop()
-		.ok_or_else(gone)?;
-	let mut query = snapshot(&drive, &grant.tenant, proof.version)?;
-	query
+	let mut entry_query = snapshot(&drive, &grant.tenant, proof.version)?;
+	entry_query
 		.and_where(col("id").eq(Expr::value(proof.entry_id)))
 		.and_where(col("digest").eq(Expr::value(proof.digest.as_str())));
-	let query = crate::database::gateway_locks::select(
-		&mut access.tx,
-		query,
-		LockType::Share,
-		"public.aidash_lock_drive_entry(?, ?, ?, ?)",
-		vec![
-			Expr::value(drive.id).into(),
-			Expr::value(proof.version).into(),
-			Expr::value(proof.entry_id).into(),
-			Expr::value(proof.digest.as_str()).into(),
-		],
-	)
-	.await?;
-	let entry = rows::<Entry>(access.tx.as_mut(), &query)
+	// Discover the entry's originating version first so all DriveVersions
+	// are locked in ascending order before DriveEntries (ADR 0231).
+	let discovered = rows::<Entry>(access.tx.as_mut(), &entry_query)
 		.await?
 		.pop()
 		.ok_or_else(gone)?;
+	let added = discovered.file.added_in_version;
+	let mut versions = vec![proof.version, added];
+	versions.sort_unstable();
+	versions.dedup();
+	let mut locked_versions = BTreeMap::new();
+	for number in versions {
+		let row = crate::database::lock_order::queries::gateway_select_optional(
+			&mut access.tx,
+			version(number),
+			crate::database::lock_order::GatewayLock::DriveVersion {
+				drive: drive.id,
+				version: number,
+			},
+		)
+		.await?
+		.ok_or_else(gone)?;
+		let origin: MemoryFileOrigin = serde_json::from_value(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)?;
+		locked_versions.insert(number, origin);
+	}
+	let entry_row = crate::database::lock_order::queries::gateway_select_optional(
+		&mut access.tx,
+		entry_query,
+		crate::database::lock_order::GatewayLock::DriveEntry {
+			drive: drive.id,
+			version: proof.version,
+			id: proof.entry_id,
+			digest: proof.digest.clone(),
+		},
+	)
+	.await?
+	.ok_or_else(gone)?;
+	let entry: Entry = serde_json::from_value(
+		reinhardt::db::orm::QueryRow::from_backend_row(entry_row.into_inner()).data,
+	)?;
+	if entry.file.added_in_version != added {
+		return Err(gone());
+	}
 	if !grant.authority().reads(drive.closed, &entry.file.path) {
 		return Err(Error::Forbidden);
 	}
@@ -924,24 +952,7 @@ pub(crate) async fn memory_file(
 			return Err(gone());
 		}
 	}
-	let origin = if entry.file.added_in_version == proof.version {
-		selected
-	} else {
-		{
-			let added = entry.file.added_in_version;
-			let selected = crate::database::gateway_locks::select(
-				&mut access.tx,
-				version(added),
-				LockType::KeyShare,
-				"public.aidash_lock_drive_version(?, ?)",
-				vec![Expr::value(drive.id).into(), Expr::value(added).into()],
-			)
-			.await?;
-			rows::<MemoryFileOrigin>(access.tx.as_mut(), &selected).await
-		}?
-		.pop()
-		.ok_or_else(gone)?
-	};
+	let origin = locked_versions.remove(&added).ok_or_else(gone)?;
 	if let Some(run) = origin.run_id
 		&& !Box::pin(access.run_reads_visible(run)).await?
 	{

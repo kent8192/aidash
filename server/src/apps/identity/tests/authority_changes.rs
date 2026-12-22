@@ -80,16 +80,24 @@ async fn client(app: &EndpointFixture, tenant: &str, subject: &str) -> Arc<APICl
 /// A transaction that keeps `tenant`'s policy row shared, as a running step does.
 async fn hold(pool: &Pool, tenant: &str) -> Transaction {
 	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
-	let sql = Query::select()
-		.column(Alias::new("revision"))
-		.from(Alias::new("authorization_bundles"))
-		.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
-	aidash_server::database::native::query(&sql)
-		.execute(&mut tx)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::query_all(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::AuthorizationBundles,
+		vec![aidash_server::database::lock_order::LockKey::Text(
+			tenant.to_owned(),
+		)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
+			.column(Alias::new("revision"))
+			.from(Alias::new("authorization_bundles"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
+			.to_owned(),
+		None,
+		None,
+	)
+	.await
+	.unwrap();
 	tx
 }
 
@@ -358,15 +366,22 @@ async fn revoking_a_credential_in_use_is_refused_at_the_limit(#[future] endpoint
 		.unwrap();
 	// A running step keeps its credential shared as well as the policy.
 	let mut step = pool.begin(&TEST_FIXTURE).await.unwrap();
-	aidash_server::database::native::query(
-		&Query::select()
+	aidash_server::database::lock_order::query_all(
+		step.as_mut(),
+		aidash_server::database::lock_order::LockResource::AuthorizationCredentials,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			issued.credential.id,
+		)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("authorization_credentials"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(issued.credential.id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
+		None,
 	)
-	.execute(&mut step)
 	.await
 	.unwrap();
 	assert!(matches!(
@@ -552,15 +567,22 @@ async fn a_deployment_administrator_disabling_a_mapping_is_an_authority_change(
 			.unwrap();
 	// A running step keeps the Mapping's credential shared.
 	let mut step = pool.begin(&TEST_FIXTURE).await.unwrap();
-	aidash_server::database::native::query(
-		&Query::select()
+	aidash_server::database::lock_order::query_all(
+		step.as_mut(),
+		aidash_server::database::lock_order::LockResource::AuthorizationCredentials,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			credential,
+		)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("authorization_credentials"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(credential)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
+		None,
 	)
-	.execute(&mut step)
 	.await
 	.unwrap();
 

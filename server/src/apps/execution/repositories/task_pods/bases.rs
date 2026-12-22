@@ -49,6 +49,15 @@ async fn lock_content(tx: &mut Transaction, tenant: &str, digest: Digest) -> Res
 	.await
 }
 
+/// Acquire the default empty Space Base manifest lock (`AdvisoryBlob = 2060`)
+/// before `AdvisoryScratchSpace (2140)` or `ExecutionTaskPods (2190)` so
+/// first-time placement never inverts the lock hierarchy (ADR 0231).
+pub(super) async fn lock_default_base(tx: &mut Transaction, tenant: &str) -> Result<()> {
+	let bytes = SpaceBaseManifest::default().canonical_bytes();
+	let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
+	lock_content(tx, tenant, digest).await
+}
+
 #[cfg(test)]
 pub(super) async fn store_content(
 	store: &Store,

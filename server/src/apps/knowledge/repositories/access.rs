@@ -321,6 +321,15 @@ impl Lease<'_> {
 			}
 		}
 		if let Some(a) = self.access() {
+			if crate::apps::identity::services::access::subnode_thread_write(action)
+				&& a.read_run.is_none()
+			{
+				crate::apps::workspaces::models::Thread::lock_for_authorization(
+					&mut **a.tx,
+					thread,
+				)
+				.await?;
+			}
 			let resource = a.thread(thread).await?;
 			a.require(&resource, "thread.read").await?;
 			a.require(&resource, action).await?;

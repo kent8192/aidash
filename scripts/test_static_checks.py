@@ -1568,25 +1568,41 @@ class LockOrderTests(unittest.TestCase):
                 self.file.write_text(expression.replace("\\n", "\n"))
                 self.assertTrue(static_checks.check_lock_order(self.root))
 
-    def test_baseline_does_not_exempt_a_file_or_duplicate(self):
+    def test_strict_mode_ignores_baseline_file_and_checks_allowlist(self):
         site = 'query.lock(LockType::Update);'
         self.file.write_text(f'fn old() {{ {site} }}')
+        entry = next(static_checks.lock_sites(self.root))[0]
+        # A legacy baseline file must no longer exempt any site in strict mode.
         baseline = self.root / 'scripts/lock_order_baseline.txt'
         baseline.parent.mkdir()
-        baseline.write_text(next(static_checks.lock_sites(self.root))[0] + "\n")
-        self.assertFalse(static_checks.check_lock_order(self.root))
+        baseline.write_text(entry + "\n")
+        self.assertEqual(len(static_checks.check_lock_order(self.root, allowlist={})), 1)
+        # An explicit exact allowlist entry allows only the counted occurrences.
+        self.assertFalse(static_checks.check_lock_order(self.root, allowlist={entry: 1}))
         self.file.write_text(f'fn old() {{ {site} {site} }} fn new() {{ {site} }}')
-        self.assertEqual(len(static_checks.check_lock_order(self.root)), 2)
-
+        self.assertEqual(len(static_checks.check_lock_order(self.root, allowlist={entry: 1})), 2)
+        # Removing an allowlisted acquisition flags the stale entry.
         self.file.write_text("fn old() {}")
-        self.assertIn("stale", static_checks.check_lock_order(self.root)[0])
+        self.assertIn("stale", static_checks.check_lock_order(self.root, allowlist={entry: 1})[0])
+
+    def test_rust_impl_for_update_or_share_is_not_treated_as_sql_lock(self):
+        self.file.write_text(
+            "impl<'de> Deserialize<'de> for Update {}\n"
+            "impl Display for Share {}\n"
+        )
+        self.assertFalse(static_checks.check_lock_order(self.root, allowlist={}))
+        self.file.write_text('let _ = "SELECT id FROM t FOR UPDATE";\n')
+        self.assertEqual(len(static_checks.check_lock_order(self.root, allowlist={})), 1)
+
+    def test_repository_has_no_baseline_file(self):
+        self.assertFalse((ROOT / "scripts/lock_order_baseline.txt").exists())
 
     def test_read_only_and_guard_module_are_allowed(self):
         self.file.write_text('// FOR UPDATE\nQuery::select().from(Alias::new("tasks"));')
         module = self.file.parent / "database/lock_order.rs"
         module.parent.mkdir()
         module.write_text("LockType::Share")
-        self.assertFalse(static_checks.check_lock_order(self.root))
+        self.assertFalse(static_checks.check_lock_order(self.root, allowlist={}))
 
 
 class CommandTests(unittest.TestCase):

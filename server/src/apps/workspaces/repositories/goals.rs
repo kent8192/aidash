@@ -1,6 +1,12 @@
 //! Task Goals and verdicts, under the Thread's authorization transaction.
 
-use crate::{Error, Result, database::native};
+use crate::{
+	Error, Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource},
+		native,
+	},
+};
 use aidash_domain::{
 	Run, RunInspection, RunState, Task, TaskStatus, ThinkingState,
 	goal::{Edit, Verdict, VerdictRecord, validate_goal},
@@ -8,7 +14,7 @@ use aidash_domain::{
 };
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -46,7 +52,16 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid, lock: bool)
 		.from(Alias::new("tasks"))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
 	if lock {
-		query.lock(LockType::Update);
+		return lock_order::queries::query_optional_record(
+			tx,
+			LockResource::Tasks,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			None,
+			query,
+		)
+		.await?
+		.ok_or(Error::Forbidden);
 	}
 	crate::database::query_as(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(tx)
@@ -163,17 +178,21 @@ pub(crate) async fn record(
 		return Ok(existing.clone());
 	}
 	detail.verdicts.push(verdict.clone());
-	native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value_expr(
-				Alias::new("goal_verdicts"),
-				Expr::value(serde_json::to_value(detail.verdicts)?),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
+	lock_order::execute_update_for_mode(
+		tx,
+		LockResource::Tasks,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("goal_verdicts"),
+					Expr::value(serde_json::to_value(&detail.verdicts).unwrap_or_default()),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+		},
 	)
-	.execute(&mut *tx)
 	.await?;
 	let conducted: bool = native::query_scalar(
 		&Query::select()
@@ -307,26 +326,29 @@ pub(crate) async fn change(
 			edited_by: actor.to_owned(),
 			edited_at: chrono::Utc::now(),
 		});
-		let mut update = Query::update();
-		update
-			.table(Alias::new("tasks"))
-			.value_expr(Alias::new("goal"), Expr::value(input.goal.clone()))
-			.value_expr(
-				Alias::new("goal_history"),
-				Expr::value(serde_json::to_value(&detail.edits)?),
-			)
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-			.and_where(Expr::col("id").eq(Expr::value(task.id)));
-		if input.resume {
-			update
-				.value_expr(Alias::new("status"), Expr::value("RUNNING"))
-				.value_expr(Alias::new("completion_key"), Expr::value(None::<String>))
-				.value_expr(Alias::new("outcome"), Expr::value(None::<String>))
-				.value_expr(Alias::new("outcome_reason"), Expr::value(None::<String>));
-		}
-		native::query(&update.to_string(PostgresQueryBuilder))
-			.execute(tx)
-			.await?;
+		let edits = serde_json::to_value(&detail.edits)?;
+		lock_order::execute_update_for_mode(
+			tx,
+			LockResource::Tasks,
+			vec![LockKey::Uuid(task.id)],
+			LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("goal"), Expr::value(input.goal.clone()))
+					.value_expr(Alias::new("goal_history"), Expr::value(edits))
+					.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+					.and_where(Expr::col("id").eq(Expr::value(task.id)));
+				if input.resume {
+					update
+						.value_expr(Alias::new("status"), Expr::value("RUNNING"))
+						.value_expr(Alias::new("completion_key"), Expr::value(None::<String>))
+						.value_expr(Alias::new("outcome"), Expr::value(None::<String>))
+						.value_expr(Alias::new("outcome_reason"), Expr::value(None::<String>));
+				}
+			},
+		)
+		.await?;
 	}
 	detail.goal = input.goal;
 	Ok((detail, remote))
@@ -377,15 +399,19 @@ pub(crate) async fn locked_execution(
 	tx: &mut dyn TransactionExecutor,
 	run: Uuid,
 ) -> Result<Option<RawRun>> {
-	crate::database::query_as(
-		&Query::select()
-			.expr(Expr::col(ColumnRef::Asterisk))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.expr(Expr::col(ColumnRef::Asterisk))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run)));
+	lock_order::queries::query_optional_record(
+		tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run)],
+		LockMode::Update,
+		None,
+		query,
 	)
-	.fetch_optional(tx)
 	.await
 }
 
@@ -432,29 +458,30 @@ pub(crate) async fn restart(
 	run.causes.current_wait = None;
 	run.causes.terminal_cause = None;
 	let next = run.step.saturating_add(1);
-	let changed = native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(Alias::new("phase"), Expr::value("THINKING"))
-			.value_expr(Alias::new("step"), Expr::value(next))
-			.value_expr(Alias::new("pending"), Expr::value(run.stored_pending()?))
-			.value_expr(
-				Alias::new("context"),
-				Expr::value(serde_json::to_value(&run.context)?),
-			)
-			.value_expr(Alias::new("control"), Expr::value("ACTIVE"))
-			.value_expr(
-				Alias::new("causes"),
-				Expr::value(serde_json::to_value(&run.causes)?),
-			)
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("revision").eq(run.revision))
-			.to_string(PostgresQueryBuilder),
+	let pending = run.stored_pending()?;
+	let context = serde_json::to_value(&run.context)?;
+	let causes = serde_json::to_value(&run.causes)?;
+	let changed = crate::database::lock_order::execute_update_for_mode(
+		tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(Alias::new("phase"), Expr::value("THINKING"))
+				.value_expr(Alias::new("step"), Expr::value(next))
+				.value_expr(Alias::new("pending"), Expr::value(pending))
+				.value_expr(Alias::new("context"), Expr::value(context))
+				.value_expr(Alias::new("control"), Expr::value("ACTIVE"))
+				.value_expr(Alias::new("causes"), Expr::value(causes))
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("revision").eq(run.revision));
+		},
 	)
-	.execute(tx)
 	.await?;
-	if changed.rows_affected() != 1 {
+	if changed != 1 {
 		return Err(Error::Conflict("Execution changed".into()));
 	}
 	run.step = next;

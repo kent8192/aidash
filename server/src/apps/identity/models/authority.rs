@@ -6,6 +6,7 @@ use super::{
 use crate::apps::identity::serializers::contracts::Snapshot;
 use crate::apps::identity::serializers::identity::Credential;
 use crate::database::authority_change;
+use crate::database::lock_order::LockMode;
 use crate::{Error, Result};
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
@@ -14,7 +15,7 @@ use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, QueryRow};
 use reinhardt::query::OnConflict;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr,
 };
 use serde_json::Value;
@@ -124,10 +125,10 @@ impl AuthorizationBundle {
 	) -> Result<Snapshot> {
 		if exclusive {
 			let waiting = authority_change::raise(tx, tenant).await?;
-			let held = Self::read_locked(tx, tenant, LockType::Update).await;
+			let held = Self::read_locked(tx, tenant, LockMode::Update).await;
 			waiting.settle(tx, held).await
 		} else {
-			Self::read_locked(tx, tenant, LockType::Share).await
+			Self::read_locked(tx, tenant, LockMode::Share).await
 		}
 	}
 
@@ -137,7 +138,7 @@ impl AuthorizationBundle {
 		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
 	) -> Result<Snapshot> {
-		let snapshot = Self::read_locked(tx, tenant, LockType::Update).await?;
+		let snapshot = Self::read_locked(tx, tenant, LockMode::Update).await?;
 		if crate::apps::identity::repositories::tenant_deletions::is_deleted(tx, tenant).await? {
 			return Err(Error::TenantDeleted);
 		}
@@ -150,35 +151,48 @@ impl AuthorizationBundle {
 		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
 	) -> Result<Snapshot> {
-		Self::read_locked(tx, tenant, LockType::Update).await
+		Self::read_locked(tx, tenant, LockMode::Update).await
 	}
 
 	async fn read_locked(
 		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
-		lock: LockType,
+		lock: LockMode,
 	) -> Result<Snapshot> {
 		let mut query = Query::select();
 		query
 			.columns(["revision", "document"].map(Alias::new))
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)));
-		if matches!(lock, LockType::Share)
+		let row = if matches!(lock, LockMode::Share)
 			&& !crate::database::gateway_locks::in_deployment_scope(tx).await?
 		{
-			if !crate::database::gateway_locks::found(tx, "public.aidash_lock_policy()", vec![])
-				.await?
+			if !crate::database::lock_order::gateway_found(
+				tx,
+				crate::database::lock_order::GatewayLock::Policy(tenant.to_owned()),
+			)
+			.await?
 			{
 				return Err(Error::NotFound("authorization policy".into()));
 			}
+			let (sql, values) = query.build(PostgresQueryBuilder);
+			tx.fetch_optional(&sql, convert_values(values)).await?
 		} else {
-			query.lock(lock);
-		}
-		let (sql, values) = query.build(PostgresQueryBuilder);
-		let row = tx
-			.fetch_optional(&sql, convert_values(values))
+			crate::database::lock_order::query_optional(
+				tx,
+				crate::database::lock_order::LockResource::AuthorizationBundles,
+				vec![crate::database::lock_order::LockKey::Text(
+					tenant.to_owned(),
+				)],
+				lock,
+				None,
+				query,
+				None,
+			)
 			.await?
-			.ok_or_else(|| Error::NotFound("authorization policy".into()))?;
+			.map(crate::database::native::Row::into_inner)
+		}
+		.ok_or_else(|| Error::NotFound("authorization policy".into()))?;
 		let row = QueryRow::from_backend_row(row).data;
 		let mut bundle = serde_json::from_value(row["document"].clone())?;
 		crate::apps::identity::services::configurator::constrain(&mut bundle)?;
@@ -306,14 +320,13 @@ impl AuthorizationCredential {
 			.ok_or(Error::Unauthorized)?;
 		let parent: Option<Uuid> = QueryRow::from_backend_row(row).get("parent_id");
 		if let Some(parent) = parent {
-			if !crate::database::gateway_locks::found(
+			if !crate::database::lock_order::gateway_found(
 				tx,
-				"public.aidash_lock_credential(?, ?, ?)",
-				vec![
-					Expr::value(parent).into(),
-					Expr::value(subject).into(),
-					Expr::value(true).into(),
-				],
+				crate::database::lock_order::GatewayLock::Credential {
+					id: parent,
+					subject: subject.to_owned(),
+					parent: true,
+				},
 			)
 			.await?
 			{
@@ -455,22 +468,97 @@ impl AuthorizationCredential {
 		subject: &str,
 		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	) -> Result<()> {
-		if !crate::database::gateway_locks::found(
-			tx,
-			"public.aidash_lock_credential(?, ?, ?)",
-			vec![
-				Expr::value(id).into(),
-				Expr::value(subject).into(),
-				Expr::value(false).into(),
-			],
-		)
-		.await?
+		// Discover parent and mapped identity unlocked first so locks follow
+		// canonical order: DashboardIdentities (510) -> AuthorizationCredentials
+		// (520, ascending UUID) -> DashboardMappings (530) (ADR 0231).
+		let (sql, values) = Query::select()
+			.columns(["parent_id", "mapping_id"].map(Alias::new))
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.build(PostgresQueryBuilder);
+		let preview = tx.fetch_optional(&sql, convert_values(values)).await?;
+		let (preview_parent, preview_mapping): (Option<Uuid>, Option<Uuid>) = match preview {
+			Some(row) => {
+				let data = QueryRow::from_backend_row(row);
+				(data.get("parent_id"), data.get("mapping_id"))
+			}
+			None => {
+				Self::explain_ended(tx, id, tenant, subject).await?;
+				return Err(Error::Unauthorized);
+			}
+		};
+		let (sql, values) = Query::select()
+			.column(Alias::new("identity_id"))
+			.from(Alias::new(DashboardMapping::table_name()))
+			.and_where(match preview_mapping {
+				Some(mapping) => Expr::col("id").eq(Expr::value(mapping)),
+				None => Expr::col("credential_id").eq(Expr::value(id)),
+			})
+			.build(PostgresQueryBuilder);
+		let preview_identity: Option<Uuid> = tx
+			.fetch_optional(&sql, convert_values(values))
+			.await?
+			.and_then(|row| QueryRow::from_backend_row(row).get("identity_id"));
+		let locked_identity = match preview_identity {
+			Some(identity) => crate::database::lock_order::query_optional(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(identity)],
+				crate::database::lock_order::LockMode::KeyShare,
+				None,
+				Query::select()
+					.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
+					.from(Alias::new(DashboardIdentity::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(identity)))
+					.to_owned(),
+				None,
+			)
+			.await?
+			.map(crate::database::native::Row::into_inner),
+			None => None,
+		};
+		let lock_child = async |tx: &mut dyn TransactionExecutor| -> Result<bool> {
+			crate::database::lock_order::gateway_found(
+				tx,
+				crate::database::lock_order::GatewayLock::Credential {
+					id,
+					subject: subject.to_owned(),
+					parent: false,
+				},
+			)
+			.await
+		};
+		let lock_parent_row =
+			async |tx: &mut dyn TransactionExecutor, parent: Uuid| -> Result<bool> {
+				crate::database::lock_order::gateway_found(
+					tx,
+					crate::database::lock_order::GatewayLock::Credential {
+						id: parent,
+						subject: subject.to_owned(),
+						parent: true,
+					},
+				)
+				.await
+			};
+		if let Some(parent) = preview_parent
+			&& parent < id
 		{
+			let parent_ok = lock_parent_row(tx, parent).await?;
+			if !lock_child(tx).await? {
+				Self::explain_ended(tx, id, tenant, subject).await?;
+				return Err(Error::Unauthorized);
+			}
+			if !parent_ok {
+				return Err(Error::CredentialUnauthorized(
+					crate::error::CredentialReason::ParentEnded,
+				));
+			}
+		} else if !lock_child(tx).await? {
 			Self::explain_ended(tx, id, tenant, subject).await?;
 			return Err(Error::Unauthorized);
 		}
 		let (sql, values) = Query::select()
-			.columns(["id", "mapping_id"].map(Alias::new))
+			.columns(["id", "parent_id", "mapping_id"].map(Alias::new))
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
@@ -488,14 +576,33 @@ impl AuthorizationCredential {
 		let credential = QueryRow::from_backend_row(credential).data;
 		let issued_through: Option<Uuid> =
 			serde_json::from_value(credential["mapping_id"].clone())?;
-		Self::lock_parent(tx, id, tenant, subject).await?;
-		let (function, key) = match issued_through {
-			Some(mapping) => ("public.aidash_lock_mapping(?)", mapping),
-			None => ("public.aidash_lock_credential_mapping(?)", id),
+		let actual_parent: Option<Uuid> = serde_json::from_value(credential["parent_id"].clone())?;
+		if actual_parent != preview_parent {
+			return Err(Error::Unauthorized);
+		}
+		if let Some(parent) = actual_parent {
+			if !lock_parent_row(tx, parent).await? {
+				return Err(Error::CredentialUnauthorized(
+					crate::error::CredentialReason::ParentEnded,
+				));
+			}
+			let (sql, values) = Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(parent)))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.build(PostgresQueryBuilder);
+			tx.fetch_optional(&sql, convert_values(values))
+				.await?
+				.ok_or(Error::CredentialUnauthorized(
+					crate::error::CredentialReason::ParentEnded,
+				))?;
+		}
+		let mapping_lock = match issued_through {
+			Some(mapping) => crate::database::lock_order::GatewayLock::Mapping(mapping),
+			None => crate::database::lock_order::GatewayLock::CredentialMapping(id),
 		};
-		if !crate::database::gateway_locks::found(tx, function, vec![Expr::value(key).into()])
-			.await?
-		{
+		if !crate::database::lock_order::gateway_found(tx, mapping_lock).await? {
 			return if issued_through.is_some() {
 				Err(Error::Forbidden)
 			} else {
@@ -524,18 +631,11 @@ impl AuthorizationCredential {
 				return Err(Error::Forbidden);
 			}
 			let identity: Uuid = mapping.get("identity_id").map_err(FrameworkError::from)?;
-			let (sql, values) = Query::select()
-				.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
-				.from(Alias::new(DashboardIdentity::table_name()))
-				.and_where(Expr::col("id").eq(Expr::value(identity)))
-				// Serialize Identity Disablement with the authorized operation, while
-				// letting a sign-in refresh Display Attributes or session freshness.
-				.lock(LockType::KeyShare)
-				.build(PostgresQueryBuilder);
-			let identity = tx
-				.fetch_optional(&sql, convert_values(values))
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let identity = if preview_identity == Some(identity) {
+				locked_identity.ok_or(Error::Forbidden)?
+			} else {
+				return Err(Error::Forbidden);
+			};
 			let identity = QueryRow::from_backend_row(identity).data;
 			let disabled: Option<DateTime<Utc>> =
 				serde_json::from_value(identity["disabled_at"].clone())?;

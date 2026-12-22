@@ -16,6 +16,62 @@ use reinhardt::query::{
 use uuid::Uuid;
 
 pub(crate) enum GatewayLock {
+	Policy(String),
+	Credential {
+		id: Uuid,
+		subject: String,
+		parent: bool,
+	},
+	Registration {
+		node: String,
+		source: String,
+	},
+	Mapping(Uuid),
+	CredentialMapping(Uuid),
+	PeerMapping {
+		node: String,
+		source: String,
+		subject: String,
+	},
+	CatalogApproval {
+		node: String,
+		entry: String,
+		version: String,
+	},
+	Definition {
+		id: String,
+		version: String,
+	},
+	RemoteAdmission {
+		run: Uuid,
+		source: String,
+		task: Uuid,
+	},
+	ThreadOwner {
+		thread: Uuid,
+		subject: String,
+	},
+	DriveVersion {
+		drive: Uuid,
+		version: i64,
+	},
+	DriveEntry {
+		drive: Uuid,
+		version: i64,
+		id: Uuid,
+		digest: String,
+	},
+	RetiredForeignDefinition {
+		home: String,
+		task: Uuid,
+		grant: Uuid,
+		run: Uuid,
+		agent: String,
+		version: String,
+		intent: serde_json::Value,
+		credential: Uuid,
+		statuses: Vec<String>,
+	},
 	BankSettings(Uuid),
 	Unit(Uuid),
 	Bank(Uuid),
@@ -24,17 +80,33 @@ pub(crate) enum GatewayLock {
 	Publication(Uuid),
 	JournalProof(Uuid),
 	RemoteGrant(Uuid),
-	Message { id: Uuid, thread: Uuid },
-	HumanResponse { id: Uuid, thread: Uuid },
+	Message {
+		id: Uuid,
+		thread: Uuid,
+	},
+	HumanResponse {
+		id: Uuid,
+		thread: Uuid,
+	},
 	OauthConnection(Uuid),
 	ExternalInvocation(String),
 	Tenant(String),
 	Sharing(String),
 	SourceThread(Uuid),
 	Requester(Uuid),
-	JournalRange { run: Uuid, from: i64, through: i64 },
-	RunReads { run: Uuid, limit: i64 },
-	InvocationStatuses { run: Uuid, limit: i64 },
+	JournalRange {
+		run: Uuid,
+		from: i64,
+		through: i64,
+	},
+	RunReads {
+		run: Uuid,
+		limit: i64,
+	},
+	InvocationStatuses {
+		run: Uuid,
+		limit: i64,
+	},
 }
 
 impl GatewayLock {
@@ -46,6 +118,90 @@ impl GatewayLock {
 			mode,
 		};
 		match self {
+			Self::Policy(tenant) => vec![entry(
+				AuthorizationBundles,
+				LockKey::Text(tenant.clone()),
+				LockMode::Share,
+			)],
+			Self::Credential { id, .. } => vec![entry(
+				AuthorizationCredentials,
+				LockKey::Uuid(*id),
+				LockMode::Share,
+			)],
+			Self::Registration { node, source } => vec![entry(
+				NodeRegistrations,
+				LockKey::Text(format!("{node}:{source}")),
+				LockMode::Share,
+			)],
+			Self::Mapping(id) => vec![entry(
+				DashboardMappings,
+				LockKey::Uuid(*id),
+				LockMode::Share,
+			)],
+			Self::CredentialMapping(credential) => vec![entry(
+				DashboardMappings,
+				LockKey::Uuid(*credential),
+				LockMode::Share,
+			)],
+			Self::PeerMapping {
+				node,
+				source,
+				subject,
+			} => vec![entry(
+				AuthorizationPeerMappings,
+				LockKey::Text(format!("{node}:{source}:{subject}")),
+				LockMode::Share,
+			)],
+			Self::CatalogApproval {
+				node,
+				entry: item,
+				version,
+			} => vec![entry(
+				AuthorizationCatalog,
+				LockKey::Text(format!("{node}:{item}@{version}")),
+				LockMode::Share,
+			)],
+			Self::Definition { id, version } => vec![entry(
+				Registry,
+				LockKey::Text(format!("{id}@{version}")),
+				LockMode::Share,
+			)],
+			Self::RemoteAdmission { run, .. } => vec![entry(
+				AuthorizationRemoteAdmissions,
+				LockKey::Uuid(*run),
+				LockMode::Share,
+			)],
+			Self::ThreadOwner { thread, .. } => vec![entry(
+				AuthorizationThreads,
+				LockKey::Uuid(*thread),
+				LockMode::Share,
+			)],
+			Self::DriveVersion { drive, version } => vec![entry(
+				DriveVersions,
+				LockKey::Range(*drive, *version, *version),
+				LockMode::KeyShare,
+			)],
+			Self::DriveEntry { id, .. } => {
+				vec![entry(DriveEntries, LockKey::Uuid(*id), LockMode::Share)]
+			}
+			Self::RetiredForeignDefinition {
+				agent,
+				version,
+				run,
+				..
+			} => vec![
+				entry(
+					AuthorizationCatalog,
+					LockKey::Text(format!("{agent}@{version}")),
+					LockMode::Share,
+				),
+				entry(
+					Registry,
+					LockKey::Text(format!("{agent}@{version}")),
+					LockMode::Share,
+				),
+				entry(GenerationRequests, LockKey::Uuid(*run), LockMode::Share),
+			],
 			Self::BankSettings(id) => vec![entry(
 				MemoryBankSettings,
 				LockKey::Uuid(*id),
@@ -125,6 +281,122 @@ impl GatewayLock {
 
 	fn sql_call(&self) -> (&'static str, Vec<SimpleExpr>) {
 		match self {
+			Self::Policy(_) => ("public.aidash_lock_policy()", vec![]),
+			Self::Credential {
+				id,
+				subject,
+				parent,
+			} => (
+				"public.aidash_lock_credential(?, ?, ?)",
+				vec![
+					Expr::value(*id).into(),
+					Expr::value(subject.as_str()).into(),
+					Expr::value(*parent).into(),
+				],
+			),
+			Self::Registration { node, source } => (
+				"public.aidash_lock_registration(?, ?)",
+				vec![
+					Expr::value(node.as_str()).into(),
+					Expr::value(source.as_str()).into(),
+				],
+			),
+			Self::Mapping(id) => (
+				"public.aidash_lock_mapping(?)",
+				vec![Expr::value(*id).into()],
+			),
+			Self::CredentialMapping(credential) => (
+				"public.aidash_lock_credential_mapping(?)",
+				vec![Expr::value(*credential).into()],
+			),
+			Self::PeerMapping {
+				node,
+				source,
+				subject,
+			} => (
+				"public.aidash_lock_peer_mapping(?, ?, ?)",
+				vec![
+					Expr::value(node.as_str()).into(),
+					Expr::value(source.as_str()).into(),
+					Expr::value(subject.as_str()).into(),
+				],
+			),
+			Self::CatalogApproval {
+				node,
+				entry,
+				version,
+			} => (
+				"public.aidash_lock_catalog_approval(?, ?, ?)",
+				vec![
+					Expr::value(node.as_str()).into(),
+					Expr::value(entry.as_str()).into(),
+					Expr::value(version.as_str()).into(),
+				],
+			),
+			Self::Definition { id, version } => (
+				"public.aidash_lock_definition(?, ?)",
+				vec![
+					Expr::value(id.as_str()).into(),
+					Expr::value(version.as_str()).into(),
+				],
+			),
+			Self::RemoteAdmission { run, source, task } => (
+				"public.aidash_lock_remote_admission(?, ?, ?)",
+				vec![
+					Expr::value(*run).into(),
+					Expr::value(source.as_str()).into(),
+					Expr::value(*task).into(),
+				],
+			),
+			Self::ThreadOwner { thread, subject } => (
+				"public.aidash_lock_thread_owner(?, ?)",
+				vec![
+					Expr::value(*thread).into(),
+					Expr::value(subject.as_str()).into(),
+				],
+			),
+			Self::DriveVersion { drive, version } => (
+				"public.aidash_lock_drive_version(?, ?)",
+				vec![Expr::value(*drive).into(), Expr::value(*version).into()],
+			),
+			Self::DriveEntry {
+				drive,
+				version,
+				id,
+				digest,
+			} => (
+				"public.aidash_lock_drive_entry(?, ?, ?, ?)",
+				vec![
+					Expr::value(*drive).into(),
+					Expr::value(*version).into(),
+					Expr::value(*id).into(),
+					Expr::value(digest.as_str()).into(),
+				],
+			),
+			Self::RetiredForeignDefinition {
+				home,
+				task,
+				grant,
+				run,
+				agent,
+				version,
+				intent,
+				credential,
+				statuses,
+			} => (
+				"public.aidash_lock_retired_foreign_definition(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				vec![
+					Expr::value(home.as_str()).into(),
+					Expr::value(*task).into(),
+					Expr::value(*grant).into(),
+					Expr::value(*run).into(),
+					Expr::value(agent.as_str()).into(),
+					Expr::value(version.as_str()).into(),
+					Expr::value(intent.clone()).into(),
+					Expr::value(*credential).into(),
+					crate::database::text_array(statuses.iter().map(String::as_str)),
+				],
+			),
 			Self::BankSettings(id) => (
 				"public.aidash_lock_bank_settings(?)",
 				vec![Expr::value(*id).into()],
@@ -373,12 +645,23 @@ where
 	Ok((value, receipt))
 }
 
-/// Execute a transaction-scoped advisory lock (`pg_advisory_xact_lock` or
-/// `pg_try_advisory_xact_lock`) tracked under its registered logical resource.
+/// Execute a transaction-scoped advisory lock (`pg_advisory_xact_lock*` or
+/// `pg_try_advisory_xact_lock*`) tracked under its registered logical resource.
 pub(crate) async fn advisory(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	key: LockKey,
+	expr: SimpleExpr,
+	try_lock: bool,
+) -> Result<bool> {
+	advisory_mode(tx, resource, key, LockMode::Update, expr, try_lock).await
+}
+
+async fn advisory_mode(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	mode: LockMode,
 	expr: SimpleExpr,
 	try_lock: bool,
 ) -> Result<bool> {
@@ -389,7 +672,7 @@ pub(crate) async fn advisory(
 		vec![RequestEntry {
 			resource,
 			key,
-			mode: LockMode::Update,
+			mode,
 		}],
 		!try_lock,
 		None,
@@ -414,11 +697,32 @@ pub async fn advisory_xact(
 	args: Vec<SimpleExpr>,
 ) -> Result<()> {
 	use reinhardt::query::IntoIden;
-	advisory(
+	advisory_mode(
 		tx,
 		resource,
 		key,
+		LockMode::Update,
 		SimpleExpr::FunctionCall("pg_advisory_xact_lock".into_iden(), args),
+		false,
+	)
+	.await?;
+	Ok(())
+}
+
+/// Acquire a blocking shared transaction-scoped advisory lock tracked under `resource`.
+pub async fn advisory_xact_shared(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	args: Vec<SimpleExpr>,
+) -> Result<()> {
+	use reinhardt::query::IntoIden;
+	advisory_mode(
+		tx,
+		resource,
+		key,
+		LockMode::Share,
+		SimpleExpr::FunctionCall("pg_advisory_xact_lock_shared".into_iden(), args),
 		false,
 	)
 	.await?;
@@ -433,11 +737,31 @@ pub async fn try_advisory_xact(
 	args: Vec<SimpleExpr>,
 ) -> Result<bool> {
 	use reinhardt::query::IntoIden;
-	advisory(
+	advisory_mode(
 		tx,
 		resource,
 		key,
+		LockMode::Update,
 		SimpleExpr::FunctionCall("pg_try_advisory_xact_lock".into_iden(), args),
+		true,
+	)
+	.await
+}
+
+/// Try to acquire a nonblocking shared transaction-scoped advisory lock tracked under `resource`.
+pub async fn try_advisory_xact_shared(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	args: Vec<SimpleExpr>,
+) -> Result<bool> {
+	use reinhardt::query::IntoIden;
+	advisory_mode(
+		tx,
+		resource,
+		key,
+		LockMode::Share,
+		SimpleExpr::FunctionCall("pg_try_advisory_xact_lock_shared".into_iden(), args),
 		true,
 	)
 	.await
@@ -496,6 +820,39 @@ pub(crate) async fn query_all_multi(
 	let (request, reply) = make_request(request_entries, blocking, None, false, false);
 	let (rows, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_all(tx)).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(rows)
+}
+
+/// Attach a row lock directly to a CTE subquery (which will be embedded in a
+/// larger statement executed through [`query_cte_all`]).
+pub(crate) fn lock_cte(cte: &mut SelectStatement, mode: LockMode) {
+	apply_lock(cte, mode, None, None);
+}
+
+/// Execute a statement that already carries one or more locked CTEs built with
+/// [`lock_cte`], recording every entry with `Remembering` in strict rank order.
+pub(crate) async fn query_cte_all(
+	tx: &mut dyn TransactionExecutor,
+	entries: Vec<(LockResource, LockKey, LockMode)>,
+	sql: &str,
+	values: reinhardt::query::Values,
+) -> Result<Vec<reinhardt::db::backends::Row>> {
+	let request_entries = entries
+		.into_iter()
+		.map(|(resource, key, mode)| RequestEntry {
+			resource,
+			key,
+			mode,
+		})
+		.collect();
+	let (request, reply) = make_request(request_entries, true, None, false, false);
+	let (rows, receipt) = run_scoped(
+		request,
+		reply,
+		tx.fetch_all(sql, reinhardt::db::orm::execution::convert_values(values)),
+	)
+	.await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(rows)
 }
@@ -1195,6 +1552,37 @@ pub(crate) async fn execute_update_returning_all(
 		run_scoped_native(request, reply, native::query(&sql).fetch_all(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(rows)
+}
+
+/// Execute an unbounded tracked DML statement (for batch purge paths until #744).
+pub(crate) async fn execute_dml_unlimited(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	sql: &str,
+	values: reinhardt::query::Values,
+	record_if_affected: bool,
+) -> Result<u64> {
+	let (request, reply) = make_request(
+		entry_vec(resource, keys, mode),
+		true,
+		None,
+		false,
+		record_if_affected,
+	);
+	let (result, receipt) = run_scoped(
+		request,
+		reply,
+		crate::database::limits::execute_unlimited(
+			tx,
+			sql,
+			reinhardt::db::orm::execution::convert_values(values),
+		),
+	)
+	.await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(result.rows_affected)
 }
 
 /// Build and execute a tracked `DELETE` whose target table is fixed to `resource`.
