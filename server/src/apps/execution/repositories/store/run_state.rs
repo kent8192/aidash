@@ -310,9 +310,18 @@ impl Store {
 		};
 		let m = &delivery.metadata;
 		let mut tx = self.pool.begin(scope).await?;
-		let query = Query::update()
+		let end = if state.phase().is_terminal() {
+			Some(terminal_port::run_end_in(tx.as_mut(), m.id, state.phase()).await?)
+		} else {
+			None
+		};
+		let state = match &end {
+			Some(end) => terminal_port::ended_state(end.phase())?,
+			None => state,
+		};
+		let mut query = Query::update();
+		query
 			.table(a("task_executions"))
-			.value(a("phase"), state.phase().as_str())
 			.value_expr(
 				a("pending"),
 				Expr::value(crate::domain::run_state::encode(
@@ -332,12 +341,26 @@ impl Store {
 			))
 			.and_where(Expr::cust(
 				"phase='WAITING' AND set_config('aidash.input_ledger_worker','true',true)='true'",
-			))
-			.to_string(PostgresQueryBuilder);
-		let updated = crate::database::native::query(&query)
-			.execute(&mut *tx)
-			.await?;
-		if updated.rows_affected() != 1 {
+			));
+		let updated = match end {
+			Some(end) => {
+				// The Run saved why it failed before it told its Home.
+				end.commit_in(tx.as_mut(), &Ending::default(), &mut query)
+					.await?
+					.is_some()
+			}
+			None => {
+				let sql = query
+					.value(a("phase"), state.phase().as_str())
+					.to_string(PostgresQueryBuilder);
+				crate::database::native::query(&sql)
+					.execute(&mut *tx)
+					.await?
+					.rows_affected()
+					== 1
+			}
+		};
+		if !updated {
 			return Err(Error::Conflict(
 				"failure delivery lease or revision lost".into(),
 			));
@@ -363,54 +386,6 @@ impl Store {
 				m.id,
 				m.task_id,
 				state.phase(),
-			)
-			.await?;
-			let (_, unrecorded_calls) =
-				crate::apps::execution::models::Invocation::close_unrecorded_records(
-					tx.as_mut(),
-					m.id,
-					false,
-				)
-				.await?;
-			let run_row = crate::database::native::query(
-				&Query::select()
-					.columns([a("tenant"), a("context")])
-					.from(a("task_executions"))
-					.and_where(Expr::col(a("id")).eq(Expr::value(m.id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_one(&mut *tx)
-			.await?;
-			let tenant: String = run_row.try_get("tenant")?;
-			let context: serde_json::Value = run_row.try_get("context")?;
-			let completion_attempt = context
-				.get("completion_attempt")
-				.and_then(|v| v.as_u64())
-				.and_then(|v| u32::try_from(v).ok())
-				.unwrap_or(0);
-			let disposition = if state.phase() == aidash_domain::RunPhase::Cancelled {
-				aidash_domain::settlement::RunDisposition::Cancelled {
-					reason: aidash_domain::settlement::CancelReason::RequesterCancelled,
-				}
-			} else if state.phase() == aidash_domain::RunPhase::Completed {
-				aidash_domain::settlement::RunDisposition::Completed { verdict_ref: None }
-			} else {
-				aidash_domain::settlement::RunDisposition::Failed {
-					failure: aidash_domain::settlement::BoundaryFailure::Provider(
-						aidash_domain::settlement::ProviderFailureCode::ServiceUnavailable,
-					),
-				}
-			};
-			crate::apps::execution::repositories::settlement::record_run_attempt_in(
-				tx.as_mut(),
-				&tenant,
-				m.task_id,
-				m.id,
-				completion_attempt,
-				disposition,
-				Vec::new(),
-				unrecorded_calls,
-				None,
 			)
 			.await?;
 		}

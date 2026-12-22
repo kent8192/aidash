@@ -693,6 +693,9 @@ impl HomeScope for Scope {
 				TaskStatus::Cancelled,
 				admission,
 				crate::store::TerminalRunMessageInputs::Keys(keys),
+				&crate::apps::execution::repositories::settlement::terminal::Ending::cancelled(
+					aidash_domain::settlement::CancelReason::RequesterCancelled,
+				),
 			)
 			.await
 			.map_err(Into::into)
@@ -1080,6 +1083,10 @@ async fn cancel_grant(
 				TaskStatus::Cancelled,
 				bound.admission_id,
 				crate::store::TerminalRunMessageInputs::Keys(&keys),
+				// The grant this Run worked under was revoked.
+				&crate::apps::execution::repositories::settlement::terminal::Ending::cancelled(
+					aidash_domain::settlement::CancelReason::AuthorityRevoked,
+				),
 			)
 			.await?;
 		crate::database::native::query(

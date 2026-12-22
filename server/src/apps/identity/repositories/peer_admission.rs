@@ -1407,8 +1407,18 @@ impl PeerAdmissionRepository for Repository<'_> {
 								aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
 							),
 						)?;
+						let tenant: String = crate::database::native::query_scalar(
+							&Query::select()
+								.column(Alias::new("tenant"))
+								.from(Alias::new("task_executions"))
+								.and_where(Expr::col("id").eq(Expr::value(id)))
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_one(tx.as_mut())
+						.await?;
 						let record = settlement_repo::by_id_in(
 							tx.as_mut(),
+							&tenant,
 							aidash_domain::settlement::SettlementId::from_uuid(*settlement_id),
 						)
 						.await?

@@ -229,7 +229,14 @@ async fn retry_failed_item(database: DatabaseFixture) {
 		.await
 		.unwrap();
 	store
-		.transition_in(&mut tx, task.id, task.revision, "alice", TaskStatus::Failed)
+		.transition_in(
+			&mut tx,
+			task.id,
+			task.revision,
+			"alice",
+			TaskStatus::Failed,
+			&crate::apps::execution::repositories::settlement::terminal::Ending::default(),
+		)
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();

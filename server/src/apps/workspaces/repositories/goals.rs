@@ -1,9 +1,12 @@
 //! Task Goals and verdicts, under the Thread's authorization transaction.
 
-use crate::{Error, Result, database::native};
+use crate::{
+	Error, Result, apps::execution::repositories::settlement::terminal::attempt_in,
+	database::native,
+};
 use aidash_domain::{
 	Run, RunControl, RunInspection, RunState, Task, TaskStatus, ThinkingState,
-	goal::{Edit, VerdictRecord, validate_goal},
+	goal::{Edit, VerdictRecord, scope::GoalRevision, validate_goal},
 	run_state::RawRun,
 	settlement::{
 		AuthorizedResume, ForbiddenReason, GoalChange, LiveResumeCheck, SettlementOutcome,
@@ -25,6 +28,13 @@ pub(crate) struct Detail {
 	pub goal: Option<String>,
 	pub edits: Vec<Edit>,
 	pub verdicts: Vec<VerdictRecord>,
+}
+
+impl Detail {
+	/// Each edit starts a new revision of the Goal.
+	pub(crate) fn revision(&self) -> GoalRevision {
+		GoalRevision::new(1 + self.edits.len() as u64)
+	}
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -163,13 +173,24 @@ pub(crate) async fn record(
 		));
 	}
 	let mut detail = detail(tx, &task).await?;
+	let revision = detail.revision();
+	let attempt = attempt_in(&mut *tx, &task, Some(verdict.run_id))
+		.await?
+		.id()
+		.ok_or_else(|| Error::Conflict("Verdict belongs to a Task nobody started".into()))?;
 	if let Some(existing) = detail.verdicts.iter().find(|existing| {
 		existing.run_id == verdict.run_id
 			&& existing.response_epoch == verdict.response_epoch
 			&& existing.goal == verdict.goal
+			// A resumed Run or an edited Goal is judged again.
+			&& existing.identity.as_ref().is_some_and(|identity| {
+				identity.attempt_id == attempt && identity.goal_revision == revision
+			})
 	}) {
 		return Ok(existing.clone());
 	}
+	// The Home names the verdict. An identity its sender put there says nothing.
+	let verdict = &verdict.identified(Uuid::now_v7(), attempt, revision)?;
 	detail.verdicts.push(verdict.clone());
 	native::query(
 		&Query::update()

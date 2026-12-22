@@ -1128,6 +1128,50 @@ pub(crate) fn item_task_location(
 	})
 }
 
+/// The queue and item an Item Task was dispatched for, read from its Card's
+/// journal. It stays known after the item settled or moved to another Task.
+pub(crate) async fn item_of_task_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	task: Uuid,
+) -> Result<Option<(String, String)>> {
+	let card: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::coalesce(vec![
+				Expr::col(("tasks", "node_handoff_card_id")).into(),
+				Expr::col(("threads", "card_thread_id")).into(),
+				Expr::col(("tasks", "thread_id")).into(),
+			]))
+			.from("tasks")
+			.inner_join(
+				"threads",
+				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
+			)
+			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	let Some(card) = card else {
+		return Ok(None);
+	};
+	Ok(super::journal::read(tx, card).await?.and_then(|saved| {
+		saved
+			.state
+			.item_of_task(task)
+			.map(|(queue, item)| (queue.to_owned(), item.to_owned()))
+	}))
+}
+
+/// The conflicts a Fold wrote into a completion's report, if it left any.
+pub(crate) fn fold_conflict(completion: &Completion) -> Option<String> {
+	let conflicts = completion
+		.text
+		.lines()
+		.filter(|line| line.contains("Fold conflict"))
+		.collect::<Vec<_>>();
+	(!conflicts.is_empty()).then(|| conflicts.join("; "))
+}
+
 /// Find the Participant ID owning a running Work Queue child Task, if any.
 pub(crate) fn participant_for_task(runtime: &teams::Runtime, task_id: Uuid) -> Option<String> {
 	if let Some((_, _, participant)) = participant_location(runtime, task_id) {
@@ -2817,7 +2861,6 @@ pub(crate) async fn complete_item_participants_in_tx(
 			.cloned()
 			.unwrap_or_else(|| format!("Participant {name} finished item {exec_item_id}."));
 		let completion = Completion::new(task_id, &key, text, None);
-		let pub_run = run_opt.unwrap_or(task_id);
 		store
 			.complete_in(
 				tx,
@@ -2825,7 +2868,10 @@ pub(crate) async fn complete_item_participants_in_tx(
 				&owner,
 				&key,
 				&completion,
-				crate::store::Publication::by(pub_run, false),
+				crate::store::Publication {
+					run: run_opt,
+					tracked: false,
+				},
 				None,
 				&[],
 			)
@@ -5417,13 +5463,9 @@ const DISCONNECT_TOKEN: &str = "EXTERNAL_AGENT_UNKNOWN_DISCONNECT";
 fn classify_outcome(completion: &Completion) -> ItemOutcome {
 	let text = completion.text.as_str();
 	if !completion.failed() {
-		let fold_conflict = text
-			.lines()
-			.filter(|line| line.starts_with("Fold conflict:") || line.contains("Fold conflict"))
-			.collect::<Vec<_>>();
 		return ItemOutcome::Completed {
 			summary: (!text.trim().is_empty()).then(|| text.to_owned()),
-			fold_conflict: (!fold_conflict.is_empty()).then(|| fold_conflict.join("; ")),
+			fold_conflict: fold_conflict(completion),
 			acp: None,
 		};
 	}

@@ -8,7 +8,7 @@ pub(crate) mod dependency_outages;
 pub(crate) mod external_agent_history;
 pub(crate) mod inference;
 mod inspection;
-mod invocation_records;
+pub(crate) mod invocation_records;
 mod run_progress;
 pub(crate) mod safety_stops;
 pub(crate) mod settlement;

@@ -1,20 +1,20 @@
-//! Single transactional persistence path for immutable Task Settlement records
-//! and append-only external-effect acknowledgements (ADR 0238, #1195, #1621, #1952).
+//! Task Settlement records and append-only external-effect acknowledgements
+//! (ADR 0253, #1195, #1621, #1952).
+//!
+//! Only [`terminal`] stores a settlement, and always beside the terminal state
+//! it belongs to. Readers use this module.
+
+pub(crate) mod terminal;
 
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::{
-	ports::settlement::SettlementRepository as SettlementRepositoryPort, tenancy::TenancyScope,
+	ports::settlement::{SettlementRepository as SettlementRepositoryPort, TerminalFence},
+	tenancy::TenancyScope,
 };
-use aidash_domain::{
-	Run, RunPhase,
-	deliverable::Completion,
-	goal::{TaskOutcome, Verdict},
-	settlement::{
-		AbandonedChildRecord, AttemptId, BoundaryFailure, CancelReason,
-		ExternalEffectAcknowledgement, NonEmptyReason, PreStartDisposition, PreStartTarget,
-		ProviderFailureCode, QueueItemDisposition, RetryClass, RunDisposition, SettlementId,
-		SettlementOutcome, SettlementRecord, TerminalTransition, UnrecordedCallRecord,
-	},
+use aidash_domain::settlement::{
+	AttemptId, ExternalEffectAcknowledgement, NonEmptyReason, PreStartDisposition, PreStartTarget,
+	QueueItemDisposition, RetryClass, RunDisposition, SettlementId, SettlementOutcome,
+	SettlementRecord, TerminalTransition,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -25,60 +25,33 @@ use reinhardt::query::{
 use serde_json::Value;
 use uuid::Uuid;
 
-const ATTEMPT_ID_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0001_0000_7000_8000_0000_0000_0001);
-const SETTLEMENT_ID_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0002_0000_7000_8000_0000_0000_0002);
-
-/// Deterministic immutable attempt ID for `(run_id, completion_attempt)`.
-///
-/// Resuming a Run increments `completion_attempt`, so successive attempts on
-/// the same `run_id` receive distinct IDs while replays of the same attempt
-/// converge idempotently.
-pub(crate) fn attempt_id_for_run(run_id: Uuid, completion_attempt: u32) -> AttemptId {
-	AttemptId::from_uuid(Uuid::new_v5(
-		&ATTEMPT_ID_NAMESPACE,
-		format!("run:{run_id}:attempt:{completion_attempt}").as_bytes(),
-	))
+/// The indexed columns of a stored settlement. `task_id` is the Task the
+/// attempt belongs to, so a Queue Item is found by its Item Task as well.
+struct OutcomeColumns<'a> {
+	subject_kind: &'static str,
+	task_id: Option<Uuid>,
+	run_id: Option<Uuid>,
+	attempt_id: Option<Uuid>,
+	queue_name: Option<&'a str>,
+	queue_item_id: Option<&'a str>,
+	disposition_kind: &'static str,
+	retry_class: &'static str,
+	failure_public_code: Option<&'static str>,
 }
 
-/// Deterministic settlement ID for an attempt so duplicate settlement attempts
-/// collide cleanly on the idempotent primary/attempt index.
-pub(crate) fn settlement_id_for_attempt(attempt_id: AttemptId) -> SettlementId {
-	SettlementId::from_uuid(Uuid::new_v5(
-		&SETTLEMENT_ID_NAMESPACE,
-		format!("attempt:{}", attempt_id.as_uuid()).as_bytes(),
-	))
+fn run_kind(disposition: &RunDisposition) -> (&'static str, Option<&'static str>) {
+	match disposition {
+		RunDisposition::Completed { .. } => ("completed", None),
+		RunDisposition::CouldNot { .. } => ("could_not", None),
+		RunDisposition::GoalImpossible { .. } => ("goal_impossible", None),
+		RunDisposition::BudgetStop => ("budget_stop", None),
+		RunDisposition::Cancelled { .. } => ("cancelled", None),
+		RunDisposition::OrphanedWork { .. } => ("orphaned_work", None),
+		RunDisposition::Failed { failure } => ("failed", Some(failure.public_code())),
+	}
 }
 
-/// Deterministic settlement ID for a pre-start termination.
-pub(crate) fn settlement_id_for_pre_start(
-	task_id: Uuid,
-	revision: i64,
-	kind: &str,
-) -> SettlementId {
-	SettlementId::from_uuid(Uuid::new_v5(
-		&SETTLEMENT_ID_NAMESPACE,
-		format!("prestart:{task_id}:{revision}:{kind}").as_bytes(),
-	))
-}
-
-fn non_empty_reason(raw: Option<&str>, fallback: &str) -> NonEmptyReason {
-	raw.and_then(|value| NonEmptyReason::parse(value).ok())
-		.unwrap_or_else(|| NonEmptyReason::parse(fallback).expect("non-empty fallback"))
-}
-
-fn outcome_columns(
-	outcome: &SettlementOutcome,
-) -> (
-	&'static str,
-	Option<Uuid>,
-	Option<Uuid>,
-	Option<Uuid>,
-	Option<&str>,
-	Option<&str>,
-	&'static str,
-	&'static str,
-	Option<&'static str>,
-) {
+fn outcome_columns(outcome: &SettlementOutcome) -> OutcomeColumns<'_> {
 	let retry_class = match outcome.retry_class() {
 		RetryClass::SameGoalEligible => "same_goal_eligible",
 		RetryClass::RequiresGoalOrPlanChange => "requires_goal_or_plan_change",
@@ -92,26 +65,36 @@ fn outcome_columns(
 			attempt_id,
 			disposition,
 		} => {
-			let (kind, code) = match disposition {
-				RunDisposition::Completed { .. } => ("completed", None),
-				RunDisposition::CouldNot { .. } => ("could_not", None),
-				RunDisposition::GoalImpossible { .. } => ("goal_impossible", None),
-				RunDisposition::BudgetStop => ("budget_stop", None),
-				RunDisposition::Cancelled { .. } => ("cancelled", None),
-				RunDisposition::OrphanedWork { .. } => ("orphaned_work", None),
-				RunDisposition::Failed { failure } => ("failed", Some(failure.public_code())),
-			};
-			(
-				"run_attempt",
-				Some(*task_id),
-				Some(*run_id),
-				Some(attempt_id.as_uuid()),
-				None,
-				None,
-				kind,
+			let (disposition_kind, failure_public_code) = run_kind(disposition);
+			OutcomeColumns {
+				subject_kind: "run_attempt",
+				task_id: Some(*task_id),
+				run_id: Some(*run_id),
+				attempt_id: Some(attempt_id.as_uuid()),
+				queue_name: None,
+				queue_item_id: None,
+				disposition_kind,
 				retry_class,
-				code,
-			)
+				failure_public_code,
+			}
+		}
+		SettlementOutcome::TaskAttempt {
+			task_id,
+			attempt_id,
+			disposition,
+		} => {
+			let (disposition_kind, failure_public_code) = run_kind(disposition);
+			OutcomeColumns {
+				subject_kind: "task_attempt",
+				task_id: Some(*task_id),
+				run_id: None,
+				attempt_id: Some(attempt_id.as_uuid()),
+				queue_name: None,
+				queue_item_id: None,
+				disposition_kind,
+				retry_class,
+				failure_public_code,
+			}
 		}
 		SettlementOutcome::QueueItemAttempt {
 			queue,
@@ -119,24 +102,24 @@ fn outcome_columns(
 			attempt_id,
 			disposition,
 		} => {
-			let (kind, code) = match disposition {
+			let (disposition_kind, failure_public_code) = match disposition {
 				QueueItemDisposition::Completed { .. } => ("completed", None),
 				QueueItemDisposition::CouldNot { .. } => ("could_not", None),
 				QueueItemDisposition::GoalImpossible { .. } => ("goal_impossible", None),
 				QueueItemDisposition::Cancelled { .. } => ("cancelled", None),
 				QueueItemDisposition::Failed { failure } => ("failed", Some(failure.public_code())),
 			};
-			(
-				"queue_item_attempt",
-				None,
-				None,
-				Some(attempt_id.as_uuid()),
-				Some(queue.as_str()),
-				Some(item_id.as_str()),
-				kind,
+			OutcomeColumns {
+				subject_kind: "queue_item_attempt",
+				task_id: None,
+				run_id: None,
+				attempt_id: Some(attempt_id.as_uuid()),
+				queue_name: Some(queue),
+				queue_item_id: Some(item_id),
+				disposition_kind,
 				retry_class,
-				code,
-			)
+				failure_public_code,
+			}
 		}
 		SettlementOutcome::PreStartTermination {
 			target,
@@ -148,56 +131,60 @@ fn outcome_columns(
 					(None, Some(queue.as_str()), Some(item_id.as_str()))
 				}
 			};
-			let (kind, code) = match disposition {
+			let (disposition_kind, failure_public_code) = match disposition {
 				PreStartDisposition::Failed { failure } => ("failed", Some(failure.public_code())),
 				PreStartDisposition::Cancelled { .. } => ("cancelled", None),
 				PreStartDisposition::Abandoned { .. } => ("abandoned", None),
 			};
-			(
-				"pre_start_termination",
+			OutcomeColumns {
+				subject_kind: "pre_start_termination",
 				task_id,
-				None,
-				None,
+				run_id: None,
+				attempt_id: None,
 				queue_name,
 				queue_item_id,
-				kind,
+				disposition_kind,
 				retry_class,
-				code,
-			)
+				failure_public_code,
+			}
 		}
 	}
 }
 
-/// Persist a [`TerminalTransition`]'s [`SettlementRecord`] inside `tx`.
-///
-/// Idempotent on `attempt_id` (when present) or `id`, preserving the first
-/// committed record for an attempt (for example, `complete_in`'s record with
-/// `completion_message_id` and `abandoned_children`).
-pub(crate) async fn record_in(
+/// A stored settlement answers a repeated write of the same content. Any other
+/// content for the attempt is a second, contradicting end.
+fn same_or_conflict(
+	stored: SettlementRecord,
+	record: &SettlementRecord,
+) -> Result<SettlementRecord> {
+	if stored.same_settlement(record) {
+		Ok(stored)
+	} else {
+		Err(Error::Conflict(
+			"The attempt is already settled differently".into(),
+		))
+	}
+}
+
+/// Store the settlement of `transition` for the Task `task`. The caller writes
+/// the terminal state in the same transaction, so this stays inside the module.
+async fn record_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
+	task: Uuid,
 	transition: &TerminalTransition,
 ) -> Result<SettlementRecord> {
 	let record = transition.settlement();
 	let payload = serde_json::to_value(record)?;
-	let (
-		subject_kind,
-		task_id,
-		run_id,
-		attempt_id,
-		queue_name,
-		queue_item_id,
-		disposition_kind,
-		retry_class,
-		failure_public_code,
-	) = outcome_columns(record.outcome());
-	let conflict_clause = if attempt_id.is_some() {
-		"ON CONFLICT (attempt_id) WHERE attempt_id IS NOT NULL DO NOTHING"
+	let columns = outcome_columns(record.outcome());
+	// Reinhardt Query has no conflict target on a partial index.
+	let conflict = if columns.attempt_id.is_some() {
+		"ON CONFLICT (tenant, attempt_id) WHERE attempt_id IS NOT NULL DO NOTHING"
 	} else {
-		"ON CONFLICT (id) DO NOTHING"
+		"ON CONFLICT (tenant, id) DO NOTHING"
 	};
 	let sql = format!(
-		"{} {conflict_clause}",
+		"{} {conflict}",
 		Query::insert()
 			.into_table(Alias::new("execution_task_settlements"))
 			.columns([
@@ -219,15 +206,15 @@ pub(crate) async fn record_in(
 			.values_panic([
 				Expr::value(record.id().as_uuid()),
 				Expr::value(tenant),
-				Expr::value(subject_kind),
-				Expr::value(task_id),
-				Expr::value(run_id),
-				Expr::value(attempt_id),
-				Expr::value(queue_name),
-				Expr::value(queue_item_id),
-				Expr::value(disposition_kind),
-				Expr::value(retry_class),
-				Expr::value(failure_public_code),
+				Expr::value(columns.subject_kind),
+				Expr::value(columns.task_id.unwrap_or(task)),
+				Expr::value(columns.run_id),
+				Expr::value(columns.attempt_id),
+				Expr::value(columns.queue_name),
+				Expr::value(columns.queue_item_id),
+				Expr::value(columns.disposition_kind),
+				Expr::value(columns.retry_class),
+				Expr::value(columns.failure_public_code),
 				Expr::value(record.completion_message_id()),
 				Expr::value(payload),
 				Expr::value(record.settled_at()),
@@ -238,50 +225,82 @@ pub(crate) async fn record_in(
 	if inserted.rows_affected() == 1 {
 		return Ok(record.clone());
 	}
-	if let Some(attempt_id) = attempt_id {
-		if let Some(existing) = by_attempt_in(tx, AttemptId::from_uuid(attempt_id)).await? {
-			return Ok(existing);
-		}
+	let stored = match record.outcome().attempt_id() {
+		Some(attempt) => by_attempt_in(tx, tenant, attempt).await?,
+		None => by_id_in(tx, tenant, record.id()).await?,
 	}
-	by_id_in(tx, record.id())
-		.await?
-		.ok_or_else(|| Error::Internal("settlement insert conflicted but row missing".into()))
+	.ok_or_else(|| Error::Internal("settlement insert conflicted but row missing".into()))?;
+	same_or_conflict(stored, record)
+}
+
+/// Settle one attempt of a Run whose rows a test already wrote as ended.
+#[cfg(test)]
+pub(crate) async fn seed_run_attempt_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: Uuid,
+	run: Uuid,
+	attempt: u32,
+	disposition: RunDisposition,
+) -> Result<SettlementRecord> {
+	let attempt = AttemptId::for_run(run, attempt);
+	let transition = TerminalTransition::from_settlement(SettlementRecord::new(
+		SettlementId::for_attempt(attempt),
+		SettlementOutcome::RunAttempt {
+			task_id: task,
+			run_id: run,
+			attempt_id: attempt,
+			disposition,
+		},
+		Vec::new(),
+		Vec::new(),
+		Vec::new(),
+		None,
+		Utc::now(),
+	)?)?;
+	record_in(tx, tenant, task, &transition).await
+}
+
+fn decoded(payload: Option<Value>) -> Result<Option<SettlementRecord>> {
+	payload
+		.map(|value| serde_json::from_value(value).map_err(Into::into))
+		.transpose()
 }
 
 pub(crate) async fn by_id_in(
 	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
 	id: SettlementId,
 ) -> Result<Option<SettlementRecord>> {
 	let payload: Option<Value> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("payload"))
 			.from(Alias::new("execution_task_settlements"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("id").eq(Expr::value(id.as_uuid())))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(tx)
 	.await?;
-	payload
-		.map(|value| serde_json::from_value(value).map_err(Into::into))
-		.transpose()
+	decoded(payload)
 }
 
 pub(crate) async fn by_attempt_in(
 	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
 	attempt_id: AttemptId,
 ) -> Result<Option<SettlementRecord>> {
 	let payload: Option<Value> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("payload"))
 			.from(Alias::new("execution_task_settlements"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("attempt_id").eq(Expr::value(attempt_id.as_uuid())))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(tx)
 	.await?;
-	payload
-		.map(|value| serde_json::from_value(value).map_err(Into::into))
-		.transpose()
+	decoded(payload)
 }
 
 pub(crate) async fn latest_for_task_in(
@@ -300,9 +319,7 @@ pub(crate) async fn latest_for_task_in(
 	)
 	.scalar_optional(tx)
 	.await?;
-	payload
-		.map(|value| serde_json::from_value(value).map_err(Into::into))
-		.transpose()
+	decoded(payload)
 }
 
 pub(crate) async fn latest_for_run_in(
@@ -321,9 +338,7 @@ pub(crate) async fn latest_for_run_in(
 	)
 	.scalar_optional(tx)
 	.await?;
-	payload
-		.map(|value| serde_json::from_value(value).map_err(Into::into))
-		.transpose()
+	decoded(payload)
 }
 
 pub(crate) async fn acknowledgements_for_in(
@@ -367,9 +382,26 @@ pub(crate) async fn acknowledge_in(
 	settlement_id: SettlementId,
 	acknowledgement: &ExternalEffectAcknowledgement,
 ) -> Result<ExternalEffectAcknowledgement> {
-	let settlement = by_id_in(tx, settlement_id)
-		.await?
-		.ok_or_else(|| Error::NotFound("task settlement".into()))?;
+	let (payload, task, run): (Value, Uuid, Option<Uuid>) = native::query(
+		&Query::select()
+			.columns(["payload", "task_id", "run_id"].map(Alias::new))
+			.from(Alias::new("execution_task_settlements"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("id").eq(Expr::value(settlement_id.as_uuid())))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut *tx)
+	.await?
+	.map(|row| {
+		Ok::<_, Error>((
+			row.try_get("payload")?,
+			row.try_get("task_id")?,
+			row.try_get("run_id")?,
+		))
+	})
+	.transpose()?
+	.ok_or_else(|| Error::NotFound("task settlement".into()))?;
+	let settlement: SettlementRecord = serde_json::from_value(payload)?;
 	if !settlement
 		.unrecorded_calls()
 		.iter()
@@ -385,13 +417,15 @@ pub(crate) async fn acknowledge_in(
 		));
 	}
 	let sql = format!(
-		"{} ON CONFLICT (invocation_id) DO NOTHING",
+		"{} ON CONFLICT (tenant, invocation_id) DO NOTHING",
 		Query::insert()
 			.into_table(Alias::new("execution_external_effect_acknowledgements"))
 			.columns([
 				Alias::new("invocation_id"),
 				Alias::new("tenant"),
 				Alias::new("settlement_id"),
+				Alias::new("task_id"),
+				Alias::new("run_id"),
 				Alias::new("acknowledged_by"),
 				Alias::new("note"),
 				Alias::new("acknowledged_at"),
@@ -400,6 +434,8 @@ pub(crate) async fn acknowledge_in(
 				Expr::value(acknowledgement.invocation_id),
 				Expr::value(tenant),
 				Expr::value(settlement_id.as_uuid()),
+				Expr::value(task),
+				Expr::value(run),
 				Expr::value(acknowledgement.acknowledged_by.as_str()),
 				Expr::value(acknowledgement.note.as_str()),
 				Expr::value(acknowledgement.acknowledged_at),
@@ -419,6 +455,7 @@ pub(crate) async fn acknowledge_in(
 				Alias::new("acknowledged_at"),
 			])
 			.from(Alias::new("execution_external_effect_acknowledgements"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("invocation_id").eq(Expr::value(acknowledgement.invocation_id)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -444,180 +481,27 @@ pub(crate) async fn acknowledge_in(
 	})
 }
 
-/// Read the authoritative set of child Tasks abandoned by `run_id` under `parent_id` (#1952).
-pub(crate) async fn abandoned_children_for_run_in(
+/// The children of `parent` that its attempt gave up, early or at its end, as
+/// this Home committed them (#1952).
+pub(crate) async fn abandoned_children_in(
 	tx: &mut dyn TransactionExecutor,
-	parent_id: Uuid,
-	run_id: Uuid,
+	parent: Uuid,
+	attempt: AttemptId,
 ) -> Result<Vec<(Uuid, String)>> {
-	let rows = native::query(
+	native::query(
 		&Query::select()
 			.columns([Alias::new("id"), Alias::new("title")])
 			.from(Alias::new("tasks"))
-			.and_where(Expr::col("parent_id").eq(Expr::value(parent_id)))
-			.and_where(Expr::col("abandoned_by_run_id").eq(Expr::value(run_id)))
+			.and_where(Expr::col("parent_id").eq(Expr::value(parent)))
+			.and_where(Expr::col("abandoned_by_attempt_id").eq(Expr::value(attempt.as_uuid())))
 			.order_by(Alias::new("id"), Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_all(tx)
-	.await?;
-	let mut children = Vec::with_capacity(rows.len());
-	for row in rows {
-		children.push((row.try_get("id")?, row.try_get("title")?));
-	}
-	Ok(children)
-}
-
-/// Derive a [`RunDisposition`] from a terminal [`Run`] and optional explicit typed failure.
-pub(crate) fn classify_run_disposition(
-	run: &Run,
-	phase: RunPhase,
-	explicit_failure: Option<BoundaryFailure>,
-) -> RunDisposition {
-	match phase {
-		RunPhase::Completed => RunDisposition::Completed {
-			verdict_ref: run
-				.context
-				.final_completion
-				.as_ref()
-				.and_then(|c| c.verdict.as_ref().map(|_| c.message_id)),
-		},
-		RunPhase::Cancelled => RunDisposition::Cancelled {
-			reason: CancelReason::RequesterCancelled,
-		},
-		RunPhase::Failed => {
-			if let Some(completion) = &run.context.final_completion {
-				if completion.outcome == Some(TaskOutcome::CouldNot) {
-					return RunDisposition::CouldNot {
-						reason: non_empty_reason(
-							completion.outcome_reason.as_deref(),
-							"Task could not be completed",
-						),
-					};
-				}
-				if completion
-					.verdict
-					.as_ref()
-					.is_some_and(|v| v.verdict == Verdict::Impossible)
-				{
-					return RunDisposition::GoalImpossible {
-						verdict_ref: completion.message_id,
-					};
-				}
-			}
-			if let Some(decl) = &run.context.task_outcome
-				&& decl.outcome == TaskOutcome::CouldNot
-			{
-				return RunDisposition::CouldNot {
-					reason: non_empty_reason(decl.reason.as_deref(), "Task could not be completed"),
-				};
-			}
-			RunDisposition::Failed {
-				failure: explicit_failure.unwrap_or(BoundaryFailure::Provider(
-					ProviderFailureCode::ServiceUnavailable,
-				)),
-			}
-		}
-		_ => RunDisposition::Failed {
-			failure: explicit_failure.unwrap_or(BoundaryFailure::Provider(
-				ProviderFailureCode::ServiceUnavailable,
-			)),
-		},
-	}
-}
-
-/// Derive a [`RunDisposition`] from a [`Completion`] inside `complete_in`.
-pub(crate) fn classify_completion_disposition(
-	completion: &Completion,
-	orphaned_reason: Option<&str>,
-) -> RunDisposition {
-	if let Some(reason) = orphaned_reason {
-		return RunDisposition::OrphanedWork {
-			reason: non_empty_reason(Some(reason), "Work became orphaned before completion"),
-		};
-	}
-	if completion.outcome == Some(TaskOutcome::CouldNot) {
-		return RunDisposition::CouldNot {
-			reason: non_empty_reason(
-				completion.outcome_reason.as_deref(),
-				"Task could not be completed",
-			),
-		};
-	}
-	if completion
-		.verdict
-		.as_ref()
-		.is_some_and(|v| v.verdict == Verdict::Impossible)
-	{
-		return RunDisposition::GoalImpossible {
-			verdict_ref: completion.message_id,
-		};
-	}
-	if completion.harness_failure.is_some() {
-		return RunDisposition::Failed {
-			failure: BoundaryFailure::Provider(ProviderFailureCode::ServiceUnavailable),
-		};
-	}
-	RunDisposition::Completed {
-		verdict_ref: completion.verdict.as_ref().map(|_| completion.message_id),
-	}
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_run_attempt_in(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	task_id: Uuid,
-	run_id: Uuid,
-	completion_attempt: u32,
-	disposition: RunDisposition,
-	abandoned_children: Vec<AbandonedChildRecord>,
-	unrecorded_calls: Vec<UnrecordedCallRecord>,
-	completion_message_id: Option<Uuid>,
-) -> Result<SettlementRecord> {
-	let attempt_id = attempt_id_for_run(run_id, completion_attempt);
-	let settlement_id = settlement_id_for_attempt(attempt_id);
-	let record = SettlementRecord::new(
-		settlement_id,
-		SettlementOutcome::RunAttempt {
-			task_id,
-			run_id,
-			attempt_id,
-			disposition,
-		},
-		Vec::new(),
-		abandoned_children,
-		unrecorded_calls,
-		completion_message_id,
-		Utc::now(),
-	)?;
-	let transition = TerminalTransition::from_settlement(record)?;
-	record_in(tx, tenant, &transition).await
-}
-
-pub(crate) async fn record_pre_start_task_in(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	task_id: Uuid,
-	revision: i64,
-	kind: &str,
-	disposition: PreStartDisposition,
-) -> Result<SettlementRecord> {
-	let settlement_id = settlement_id_for_pre_start(task_id, revision, kind);
-	let record = SettlementRecord::new(
-		settlement_id,
-		SettlementOutcome::PreStartTermination {
-			target: PreStartTarget::Task { task_id },
-			disposition,
-		},
-		Vec::new(),
-		Vec::new(),
-		Vec::new(),
-		None,
-		Utc::now(),
-	)?;
-	let transition = TerminalTransition::from_settlement(record)?;
-	record_in(tx, tenant, &transition).await
+	.await?
+	.into_iter()
+	.map(|row| Ok((row.try_get("id")?, row.try_get("title")?)))
+	.collect()
 }
 
 pub struct SettlementRepository {
@@ -626,10 +510,11 @@ pub struct SettlementRepository {
 
 #[async_trait]
 impl SettlementRepositoryPort for SettlementRepository {
-	async fn record_transition(
+	async fn settle(
 		&self,
 		scope: &TenancyScope,
 		transition: &TerminalTransition,
+		fence: &TerminalFence,
 	) -> aidash_application::Result<SettlementRecord> {
 		let tenant = scope
 			.tenant_name()
@@ -637,7 +522,7 @@ impl SettlementRepositoryPort for SettlementRepository {
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
 		let mut tx = self.store.pool.begin(scope).await.map_err(Error::from)?;
-		let record = record_in(tx.as_mut(), tenant.as_str(), transition).await?;
+		let record = terminal::apply_in(tx.as_mut(), tenant.as_str(), transition, fence).await?;
 		tx.commit().await.map_err(Error::from)?;
 		Ok(record)
 	}
@@ -647,8 +532,13 @@ impl SettlementRepositoryPort for SettlementRepository {
 		scope: &TenancyScope,
 		id: SettlementId,
 	) -> aidash_application::Result<Option<SettlementRecord>> {
+		let tenant = scope
+			.tenant_name()
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))?;
 		let mut tx = self.store.pool.begin(scope).await.map_err(Error::from)?;
-		let record = by_id_in(tx.as_mut(), id).await?;
+		let record = by_id_in(tx.as_mut(), tenant.as_str(), id).await?;
 		tx.commit().await.map_err(Error::from)?;
 		Ok(record)
 	}

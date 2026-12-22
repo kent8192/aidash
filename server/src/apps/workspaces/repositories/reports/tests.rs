@@ -567,7 +567,7 @@ async fn retried_task_and_conductor_reports_parity_match_without_double_counting
 		false,
 	)
 	.await;
-	settlement_repo::record_run_attempt_in(
+	settlement_repo::seed_run_attempt_in(
 		tx.as_mut(),
 		&env.tenant,
 		retried_task,
@@ -576,22 +576,16 @@ async fn retried_task_and_conductor_reports_parity_match_without_double_counting
 		RunDisposition::Failed {
 			failure: BoundaryFailure::Provider(ProviderFailureCode::ServiceUnavailable),
 		},
-		vec![],
-		vec![],
-		None,
 	)
 	.await
 	.unwrap();
-	settlement_repo::record_run_attempt_in(
+	settlement_repo::seed_run_attempt_in(
 		tx.as_mut(),
 		&env.tenant,
 		retried_task,
 		retried_run,
 		1,
 		RunDisposition::Completed { verdict_ref: None },
-		vec![],
-		vec![],
-		None,
 	)
 	.await
 	.unwrap();
@@ -605,7 +599,7 @@ async fn retried_task_and_conductor_reports_parity_match_without_double_counting
 		false,
 	)
 	.await;
-	settlement_repo::record_run_attempt_in(
+	settlement_repo::seed_run_attempt_in(
 		tx.as_mut(),
 		&env.tenant,
 		failed_task,
@@ -614,9 +608,6 @@ async fn retried_task_and_conductor_reports_parity_match_without_double_counting
 		RunDisposition::Failed {
 			failure: BoundaryFailure::Authority(ForbiddenReason::ReadRecheckFailed),
 		},
-		vec![],
-		vec![],
-		None,
 	)
 	.await
 	.unwrap();
@@ -678,7 +669,7 @@ async fn retried_task_and_conductor_reports_parity_match_without_double_counting
 	assert_eq!(report.stopped.len(), 1);
 	assert_eq!(report.stopped[0].task_id, failed_task);
 	assert_eq!(report.stopped[0].thread_id, card_thread);
-	// ADR 0120/0238: authority reason collapses to public code only.
+	// ADR 0120/0253: authority reason collapses to public code only.
 	assert_eq!(
 		report.stopped[0].failure_public_code.as_deref(),
 		Some("authority.denied")
@@ -708,7 +699,7 @@ async fn hidden_threads_are_excluded_and_silent_nodes_are_surfaced(
 	.await
 	.unwrap();
 	set_task_status(&mut tx, secret_root_run.task_id, TaskStatus::Failed).await;
-	settlement_repo::record_run_attempt_in(
+	settlement_repo::seed_run_attempt_in(
 		tx.as_mut(),
 		&env.tenant,
 		secret_root_run.task_id,
@@ -717,9 +708,6 @@ async fn hidden_threads_are_excluded_and_silent_nodes_are_surfaced(
 		RunDisposition::Failed {
 			failure: BoundaryFailure::Authority(ForbiddenReason::PolicyDenied),
 		},
-		vec![],
-		vec![],
-		None,
 	)
 	.await
 	.unwrap();

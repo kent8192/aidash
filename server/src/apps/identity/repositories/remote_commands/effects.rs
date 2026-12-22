@@ -1,6 +1,7 @@
 //! Native effects reuse the original SQL, locks and Store transaction methods.
 use super::Scope;
 use crate::Result as NativeResult;
+use crate::apps::execution::repositories::settlement::terminal::Ending;
 use aidash_application::{
 	Result,
 	ports::authorization::commands::effects::{
@@ -289,7 +290,23 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					next,
 					through,
 					reason,
+					settlement,
 				} => {
+					// Only the declared kind crosses the Node boundary (#1848).
+					let declared = (reason
+						== Some(aidash_domain::goal::TaskOutcome::CouldNot.as_str()))
+					.then_some(aidash_domain::goal::OutcomeDeclaration {
+						outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+						reason: None,
+					});
+					let ending = Ending {
+						evidence: aidash_domain::settlement::AttemptEvidence {
+							declared: declared.as_ref(),
+							..Default::default()
+						},
+						received: settlement,
+						..Default::default()
+					};
 					let card = if next.is_terminal() {
 						crate::authorization::execution::conductor::settlement::lock_card(
 							&mut **self.access.tx,
@@ -316,14 +333,22 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 								next,
 								admission,
 								crate::store::TerminalRunMessageInputs::Through(seq),
+								&ending,
 							)
 							.await?
 					} else {
 						store
-							.transition_in(&mut self.access.tx, task.id, revision, owner, next)
+							.transition_in(
+								&mut self.access.tx,
+								task.id,
+								revision,
+								owner,
+								next,
+								&ending,
+							)
 							.await?
 					};
-					if reason == Some(aidash_domain::goal::TaskOutcome::CouldNot.as_str()) {
+					if declared.is_some() {
 						crate::authorization::execution::conductor::settlement::could_not(
 							&mut **self.access.tx,
 							&mut value,
@@ -396,19 +421,20 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					completion,
 					through,
 					abandon,
+					settlement,
 				} => {
 					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
 					self.close_run_questions(task.id, grant, admission).await?;
 					let (_, message) = store
-						.complete_in(
+						.complete_remote_in(
 							&mut self.access.tx,
 							task.id,
 							owner,
 							key,
 							completion,
-							crate::store::Publication::default(),
-							Some((admission, through)),
+							(admission, through),
 							abandon,
+							settlement,
 						)
 						.await?;
 					for attachment in &message.attachments {
