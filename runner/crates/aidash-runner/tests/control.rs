@@ -112,6 +112,36 @@ impl Server {
 			serde_json::from_str(body).unwrap_or_else(|_| json!(body)),
 		)
 	}
+	async fn exchange_raw(&self, path: &str, body: Option<&Value>) -> (u16, String, Vec<u8>) {
+		let method = if body.is_some() { "POST" } else { "GET" };
+		let data = body.map(Value::to_string).unwrap_or_default();
+		let mut conn = TcpStream::connect(self.0).await.unwrap();
+		let request = format!(
+			"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",
+			data.len()
+		);
+		conn.write_all(request.as_bytes()).await.unwrap();
+		let mut raw = Vec::new();
+		timeout(Duration::from_secs(10), conn.read_to_end(&mut raw))
+			.await
+			.unwrap_or_else(|_| panic!("timeout on {path}"))
+			.unwrap();
+		let split = raw
+			.windows(4)
+			.position(|w| w == b"\r\n\r\n")
+			.expect("HTTP response separator");
+		let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+		let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+		let content_type = head
+			.lines()
+			.find_map(|l| {
+				let (k, v) = l.split_once(':')?;
+				k.eq_ignore_ascii_case("content-type")
+					.then(|| v.trim().to_owned())
+			})
+			.unwrap_or_default();
+		(status, content_type, raw[split + 4..].to_vec())
+	}
 	async fn call(&self, path: &str, body: Option<&Value>) -> Value {
 		let (status, value) = self.exchange(path, body).await;
 		assert_eq!(status, 200, "{path}: {value}");
@@ -1974,4 +2004,86 @@ async fn delete_pod_waits_for_async_pvc_finalizer_and_refuses_stuck_pvc() {
 	let (status, payload) = server.exchange(delete_path, Some(&gen2_delete)).await;
 	assert_eq!(status, 409, "expected purge_unconfirmed: {payload}");
 	assert_eq!(payload["code"], "purge_unconfirmed");
+}
+
+#[tokio::test]
+async fn v3_streamed_layer_checkpoint_returns_tar_empty_when_unbound_and_layer_gone_when_missing() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&cluster, root.path()).await;
+	let cases = requests();
+	let ensure_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/ensure"))
+		})
+		.unwrap();
+	let delete_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/delete"))
+		})
+		.unwrap();
+	let checkpoint_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/layer/checkpoint"))
+				&& c["body"].get("checkpoint").is_some()
+		})
+		.unwrap();
+	let ensure_path = ensure_req["path"].as_str().unwrap();
+	let delete_path = delete_req["path"].as_str().unwrap();
+	let checkpoint_path = checkpoint_req["path"].as_str().unwrap();
+	let checkpoint_body = checkpoint_req["body"].clone();
+
+	let ensured = server.call(ensure_path, Some(&ensure_req["body"])).await;
+	let claim_name = ensured["claim"].as_str().unwrap().to_owned();
+
+	// 1. Bound PVC with final checkpoint returns application/x-tar archive bytes.
+	let (status, content_type, body) = server
+		.exchange_raw(checkpoint_path, Some(&checkpoint_body))
+		.await;
+	assert_eq!(status, 200, "streamed final checkpoint failed");
+	assert_eq!(content_type, "application/x-tar");
+	assert_eq!(body, cluster::archive());
+
+	// 2. Stint checkpoint with canonical UUID also streams application/x-tar.
+	let mut stint_body = checkpoint_body.clone();
+	stint_body["checkpoint"] = json!({"of": "stint", "id": "00000000-0000-0000-0000-000000000009"});
+	let (status, content_type, body) = server
+		.exchange_raw(checkpoint_path, Some(&stint_body))
+		.await;
+	assert_eq!(status, 200, "streamed stint checkpoint failed");
+	assert_eq!(content_type, "application/x-tar");
+	assert_eq!(body, cluster::archive());
+
+	// 3. Invalid checkpoint descriptor returns 400 invalid_request.
+	let mut bad_body = checkpoint_body.clone();
+	bad_body["checkpoint"] = json!({"of": "unknown", "id": 1});
+	let (status, payload) = server.exchange(checkpoint_path, Some(&bad_body)).await;
+	assert_eq!(status, 400);
+	assert_eq!(payload["code"], "invalid_request");
+
+	// 4. Unbound Pending PVC returns the empty 10240-byte tar archive without binding.
+	cluster.pending(&claim_name);
+	let (status, content_type, body) = server
+		.exchange_raw(checkpoint_path, Some(&checkpoint_body))
+		.await;
+	assert_eq!(status, 200);
+	assert_eq!(content_type, "application/x-tar");
+	assert_eq!(body, vec![0u8; 10240]);
+
+	// 5. Missing PVC returns 409 layer_gone.
+	server.call(delete_path, Some(&delete_req["body"])).await;
+	let (status, payload) = server
+		.exchange(checkpoint_path, Some(&checkpoint_body))
+		.await;
+	assert_eq!(status, 409, "expected layer_gone: {payload}");
+	assert_eq!(payload["code"], "layer_gone");
 }

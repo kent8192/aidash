@@ -1067,6 +1067,9 @@ impl Controller {
 							base_transfer::chunk(&dir, &r)?.into()
 						}
 					}
+					"layer/checkpoint" if r.get("checkpoint").is_some() => {
+						return self.stream_layer_checkpoint(&r).await;
+					}
 					_ if route.starts_with("layer/") => self.layer(&r, route).await?,
 					_ => return Ok(StatusCode::NOT_FOUND.into_response()),
 				}

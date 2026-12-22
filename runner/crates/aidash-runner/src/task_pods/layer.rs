@@ -115,7 +115,91 @@ fn archive_reply(m: &V) -> V {
 	}
 	out
 }
+fn checkpoint_ident(p: &V, checkpoint: &V) -> Reply<String> {
+	let map = checkpoint.as_object().ok_or_else(bad)?;
+	if map.len() != 2 || !map.contains_key("of") || !map.contains_key("id") {
+		return Err(bad());
+	}
+	match map["of"].as_str() {
+		Some("stint") => Ok(id(&map["id"])?.to_owned()),
+		Some("final") => {
+			let number = map["id"].as_i64().filter(|&n| n >= 1).ok_or_else(bad)?;
+			let layer = Uuid::parse_str(id(&p["layer_id"])?).map_err(|_| bad())?;
+			Ok(Uuid::new_v5(&layer, format!("final:{number}").as_bytes()).to_string())
+		}
+		_ => Err(bad()),
+	}
+}
+
 impl Controller {
+	pub(super) async fn stream_layer_checkpoint(&self, r: &V) -> Reply<Response> {
+		if r.get("stint_id").is_some() || r["inspect_only"] == true {
+			return Err(bad());
+		}
+		let p = &r["placement"];
+		let ident = checkpoint_ident(p, &r["checkpoint"])?;
+		if let Some(tg) = r.get("task_generation")
+			&& tg.as_u64() != p["task_generation"].as_u64()
+		{
+			return Err(stale());
+		}
+		let layer = id(&p["layer_id"])?;
+		let claim = format!("task-layer-{layer}");
+		let _lock = self.execution_lock.lock().await;
+		let Some(volume) = self
+			.kube
+			.get_claim(&claim)
+			.await
+			.map_err(|_| unavailable())?
+		else {
+			return Err(refusal(
+				StatusCode::CONFLICT,
+				Code::LayerGone,
+				"Task Layer volume no longer exists",
+			));
+		};
+		if volume.metadata.deletion_timestamp.is_some() {
+			return Err(refusal(
+				StatusCode::CONFLICT,
+				Code::LayerGone,
+				"Task Layer volume no longer exists",
+			));
+		}
+		let v = json!(&volume);
+		if v["spec"]["volumeName"].is_null() {
+			let never_bound = v["status"]["phase"] == "Pending"
+				&& v["metadata"]["annotations"]
+					.get("pv.kubernetes.io/bind-completed")
+					.is_none() && v["metadata"]["labels"]["aidash.run/task-layer"]
+				== p["layer_id"]
+				&& v["metadata"]["labels"]["aidash.run/scratch-space"] == p["scratch_space_id"];
+			if never_bound {
+				return Ok(axum::response::Response::builder()
+					.status(StatusCode::OK)
+					.header(axum::http::header::CONTENT_TYPE, "application/x-tar")
+					.body(axum::body::Body::from(vec![0u8; 10240]))
+					.unwrap());
+			}
+			return Err(unavailable());
+		}
+		if v["metadata"]["labels"]["aidash.run/task-layer"] != p["layer_id"]
+			|| v["metadata"]["labels"]["aidash.run/scratch-space"] != p["scratch_space_id"]
+		{
+			return Err(refusal(
+				StatusCode::CONFLICT,
+				Code::UnconfirmedLayerVolume,
+				"Task Layer claim labels do not match placement",
+			));
+		}
+		let mut req = r.clone();
+		req["stint_id"] = json!(ident);
+		let bytes = self.layer_exec(&req, false).await?;
+		Ok(axum::response::Response::builder()
+			.status(StatusCode::OK)
+			.header(axum::http::header::CONTENT_TYPE, "application/x-tar")
+			.body(axum::body::Body::from(bytes))
+			.unwrap())
+	}
 	async fn layer_exec(&self, r: &V, writable: bool) -> Reply<Vec<u8>> {
 		let p = &r["placement"];
 		let pod = name(p);
