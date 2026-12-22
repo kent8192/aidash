@@ -38,6 +38,12 @@ pub trait OperationAdmissionScope<O: Send>: Send {
 	) -> Result<crate::external_agent::Continuation> {
 		Err(crate::Error::Forbidden)
 	}
+	/// The Run's person's current credential generation for `harness`. Admission
+	/// stores it, so an old job's sign-in failure can be told from a new one.
+	async fn external_agent_credential_generation(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64>;
 	async fn verified_health(&mut self, python: bool) -> Result<()>;
 	/// Whether the build admits another Sandboxed tool in the Run's Tenant.
 	async fn admit_sandboxed_tool(&mut self) -> Result<()>;

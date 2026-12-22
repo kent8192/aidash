@@ -1,8 +1,11 @@
 //! Why a Task waits for room for its Task Pod, and for how long (#1384
 //! decisions 10 and 11, #1503).
 use super::super::super::models::task_pods::{TaskLayer, TaskPod};
-use crate::{Result, database::native::Transaction};
-use aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings;
+use crate::{Result, database::native::Transaction, store::Store};
+use aidash_application::{
+	ports::capabilities::execution_pod::ExecutionPodSettings,
+	tenancy::{DeploymentScopeReason, TenancyScope},
+};
 use aidash_domain::scratch::{
 	execution_pod::PodCapacity,
 	lifecycle::{CheckpointState, LayerState, MaterializationState},
@@ -12,8 +15,8 @@ use reinhardt::{
 	core::exception::Error as DbError,
 	db::{backends::TransactionExecutor, orm::Model},
 	query::{
-		Alias, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
-		QueryStatementBuilder as _,
+		Alias, Expr, ExprTrait as _, LockBehavior, LockType, OnConflict, PostgresQueryBuilder,
+		Query, QueryStatementBuilder as _,
 	},
 };
 use std::collections::{HashMap, HashSet};
@@ -21,10 +24,6 @@ use uuid::Uuid;
 
 /// Holders named in a reason; the rest are counted.
 const NAMED_HOLDERS: usize = 10;
-
-/// `execution_task_capacity_waits.category` values.
-const CAPACITY_CATEGORY: &str = "capacity";
-const CHECKPOINT_CATEGORY: &str = "checkpoint";
 
 /// Why a Task waits for room for its Task Pod. The kind keeps a stronger
 /// reason from being overwritten by a later, weaker placement attempt (#1503).
@@ -67,12 +66,9 @@ impl WaitKind {
 
 	/// The capacity deadline governs only shortages. A Task waiting for its
 	/// own checkpoint, or its Checkpoint Tree, waits on progress instead
-	/// (ADR 0239 §3c).
-	pub(crate) const fn category(self) -> &'static str {
-		match self {
-			Self::Checkpoint => CHECKPOINT_CATEGORY,
-			_ => CAPACITY_CATEGORY,
-		}
+	/// (ADR 0255 §3c).
+	const fn shortage(self) -> bool {
+		!matches!(self, Self::Checkpoint)
 	}
 
 	fn parse(value: &str) -> Self {
@@ -119,11 +115,11 @@ struct StoredWait {
 	since: DateTime<Utc>,
 }
 
-/// A wait keeps its start while its category holds; a change between a
-/// capacity shortage and a checkpoint wait starts the clock afresh.
+/// A wait keeps its start while a shortage follows a shortage; a change
+/// between a shortage and a checkpoint wait starts the clock afresh.
 fn kept_since(existing: Option<&StoredWait>, kind: WaitKind, now: DateTime<Utc>) -> DateTime<Utc> {
 	existing
-		.filter(|wait| wait.kind.category() == kind.category())
+		.filter(|wait| wait.kind.shortage() == kind.shortage())
 		.map_or(now, |wait| wait.since)
 }
 
@@ -153,8 +149,9 @@ async fn current(tx: &mut Transaction, task: Uuid) -> Result<Option<StoredWait>>
 	}))
 }
 
-/// Writes the wait whole: every caller computes `since` with `kept_since`
-/// (or carries one it read), and only a checkpoint wait names a checkpoint.
+/// Write the wait; every caller computes `since` with `kept_since` or carries
+/// one it read. The checkpoint an earlier wait pinned stays: a shortage that
+/// comes between does not send the Task to a newer one (ADR 0255 §2c).
 async fn upsert(
 	tx: &mut Transaction,
 	tenant: &str,
@@ -163,19 +160,23 @@ async fn upsert(
 	kind: WaitKind,
 	reason: &str,
 ) -> Result<()> {
-	upsert_pinned(tx, tenant, task, since, kind, reason, None).await
+	write(tx, tenant, task, since, kind, reason, None).await
 }
 
-async fn upsert_pinned(
+/// `pin` replaces the pinned checkpoint, with none when it holds `None`.
+async fn write(
 	tx: &mut Transaction,
 	tenant: &str,
 	task: Uuid,
 	since: DateTime<Utc>,
 	kind: WaitKind,
 	reason: &str,
-	checkpoint: Option<Uuid>,
+	pin: Option<Option<Uuid>>,
 ) -> Result<()> {
-	debug_assert!(checkpoint.is_none() || kind == WaitKind::Checkpoint);
+	let mut changed = vec!["since", "reason", "kind"];
+	if pin.is_some() {
+		changed.push("checkpoint_id");
+	}
 	crate::database::native::query(
 		&Query::insert()
 			.into_table(Alias::new("execution_task_capacity_waits"))
@@ -186,7 +187,6 @@ async fn upsert_pinned(
 					"since",
 					"reason",
 					"kind",
-					"category",
 					"checkpoint_id",
 				]
 				.map(Alias::new),
@@ -197,12 +197,11 @@ async fn upsert_pinned(
 				Expr::value(since),
 				Expr::value(reason.to_owned()),
 				Expr::value(kind.as_str().to_owned()),
-				Expr::value(kind.category().to_owned()),
-				Expr::value(checkpoint),
+				Expr::value(pin.flatten()),
 			])
 			.on_conflict(
 				OnConflict::columns(["task_id"])
-					.update_columns(["since", "reason", "kind", "category", "checkpoint_id"])
+					.update_columns(changed)
 					.to_owned(),
 			)
 			.to_string(PostgresQueryBuilder),
@@ -349,30 +348,29 @@ pub(crate) async fn record_checkpoint(
 	let since = kept_since(existing.as_ref(), WaitKind::Checkpoint, Utc::now());
 	let reason =
 		"The Task's Pod cannot be placed until its Task Layer checkpoint is saved.".to_owned();
-	upsert_pinned(
+	write(
 		tx,
 		tenant,
 		task,
 		since,
 		WaitKind::Checkpoint,
 		&reason,
-		checkpoint,
+		Some(checkpoint),
 	)
 	.await?;
 	Ok(CapacityWait { since, reason })
 }
 
-/// The checkpoint `task`'s current checkpoint wait pinned on its first wait,
-/// if any. Inheritance stays on it while it is still saved or being captured,
-/// so a parent that keeps saving newer checkpoints cannot starve the waiter
-/// (ADR 0239 §2c).
+/// The checkpoint `task` pinned on its first checkpoint wait, if any, whatever
+/// it waits for now. Inheritance stays on it while it is still saved or being
+/// captured, so a parent that keeps saving newer checkpoints cannot starve the
+/// waiter (ADR 0255 §2c). The pin goes with the wait, once the Task is placed.
 pub(crate) async fn pinned_checkpoint(tx: &mut Transaction, task: Uuid) -> Result<Option<Uuid>> {
 	Ok(crate::database::native::query_scalar::<Option<Uuid>>(
 		&Query::select()
 			.column("checkpoint_id")
 			.from("execution_task_capacity_waits")
 			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.and_where(Expr::col("category").eq(CHECKPOINT_CATEGORY))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut **tx)
@@ -382,7 +380,7 @@ pub(crate) async fn pinned_checkpoint(tx: &mut Transaction, task: Uuid) -> Resul
 
 /// Whether the checkpoint `task` pinned is still on its way: its capture is
 /// outstanding, or it is saved and its Checkpoint Tree is being built. Such a
-/// wait ends on progress, not on the capacity deadline (ADR 0239 §3c); an
+/// wait ends on progress, not on the capacity deadline (ADR 0255 §3c); an
 /// unpinned one, or one whose checkpoint stopped, keeps the deadline.
 pub(crate) async fn checkpoint_progressing(tx: &mut Transaction, task: Uuid) -> Result<bool> {
 	let progressing = crate::database::native::query_scalar::<i32>(
@@ -398,7 +396,8 @@ pub(crate) async fn checkpoint_progressing(tx: &mut Transaction, task: Uuid) -> 
 				Expr::col(("execution_task_capacity_waits", "task_id")).eq(Expr::value(task)),
 			)
 			.and_where(
-				Expr::col(("execution_task_capacity_waits", "category")).eq(CHECKPOINT_CATEGORY),
+				Expr::col(("execution_task_capacity_waits", "kind"))
+					.eq(WaitKind::Checkpoint.as_str()),
 			)
 			.cond_where(
 				reinhardt::query::Condition::any()
@@ -421,6 +420,61 @@ pub(crate) async fn checkpoint_progressing(tx: &mut Transaction, task: Uuid) -> 
 	.scalar_optional(&mut **tx)
 	.await?;
 	Ok(progressing.is_some())
+}
+
+/// Let every Task that waits for `checkpoint` try its placement again now
+/// instead of after its backoff (ADR 0255 §3c). Called once the checkpoint's
+/// tree is ready or failed for good. A Run that is recording its retry at this
+/// moment, or a crash before this commits, costs only the rest of that backoff:
+/// the retry stored with the Run still comes.
+pub(super) async fn retry_checkpoint_waiters(store: &Store, checkpoint: Uuid) -> Result<()> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let runs = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column(("task_executions", "id"))
+			.from("task_executions")
+			.inner_join(
+				"execution_task_capacity_waits",
+				Expr::col(("execution_task_capacity_waits", "task_id"))
+					.equals(("task_executions", "task_id")),
+			)
+			.and_where(
+				Expr::col(("execution_task_capacity_waits", "checkpoint_id"))
+					.eq(Expr::value(checkpoint)),
+			)
+			.and_where(
+				Expr::col(("execution_task_capacity_waits", "kind"))
+					.eq(WaitKind::Checkpoint.as_str()),
+			)
+			.and_where(Expr::col(("task_executions", "lease_owner")).is_null())
+			.and_where(Expr::cust(
+				"(task_executions.pending #>> '{recovery,retry,at}')::timestamptz > clock_timestamp()",
+			))
+			.lock(LockType::NoKeyUpdate)
+			.lock_tables([Alias::new("task_executions")])
+			.lock_behavior(LockBehavior::SkipLocked)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await?;
+	if !runs.is_empty() {
+		crate::database::native::query(
+			&Query::update()
+				.table(Alias::new("task_executions"))
+				.value_expr(
+					Alias::new("pending"),
+					Expr::cust(
+						"jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp()))",
+					),
+				)
+				.and_where(Expr::col("id").is_in(runs.into_iter().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+	}
+	tx.commit().await
 }
 
 fn preserves_existing_on_report(existing: WaitKind, incoming: WaitKind) -> bool {
@@ -893,6 +947,7 @@ mod tests {
 			.reservation_cpu_millis(Some(250))
 			.reservation_memory_bytes(Some(512 << 20))
 			.ready_since(None)
+			.base_update(None)
 			.placement_backoff_ms(0)
 			.next_placement_at(None)
 			.lease_expires_at(None)

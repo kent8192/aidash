@@ -3,14 +3,90 @@
 //! the outbox survives a restart, Runner observations rebuild the same slot,
 //! and an ended Task's Layer releases and returns its reservation (#1577).
 use super::{final_completion::running, *};
-use crate::apps::execution::models::task_pods::TaskLayerCommand;
+use crate::apps::execution::{
+	models::task_pods::TaskLayerCommand, repositories::operations::pods::RunAuthority,
+};
+use crate::authorization::{Authorization, access::Access, identity::SubjectIdentity};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::scratch::lifecycle::{
 	CheckpointKey, Command, Observation, ObservationKind, Outcome, PodEndReason, Slot,
 };
+use aidash_domain::{RunMetadata, RunPhase, entities::RunControl};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+/// What a Run can lose while work runs with its lease released.
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) enum Lost {
+	/// Its starter may no longer use the Scratch Space.
+	Space,
+	/// The Run is revoked.
+	Run,
+	/// Its agent may no longer read the Thread; its starter still may.
+	Read,
+	/// Its grant is gone.
+	Grant,
+}
+
+/// A Run a worker leases, with its open Stint.
+#[derive(Clone, Debug)]
+pub(in super::super) struct Leased {
+	pub(in super::super) run: Uuid,
+	pub(in super::super) claim: stint::Claim,
+}
+
+/// Grant `run`, inserted without an admission, to `alice`, who started it, and
+/// its agent, as an admission does. Returns who it acts for and the chain.
+pub(in super::super) async fn grant(
+	store: &Store,
+	run: &RunMetadata,
+) -> (SubjectIdentity, Vec<String>) {
+	let agent = run.executor_subject(store.deployment.as_str());
+	let authorization = Authorization {
+		pool: store.pool.clone(),
+	};
+	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
+	if bundle["subjects"].get(&agent).is_none() {
+		bundle["subjects"][&agent] = json!({"kind": "agent", "node": run.node});
+		authorization
+			.replace(
+				"acme",
+				snapshot.revision,
+				serde_json::from_value(bundle).unwrap(),
+				"deployment_administrator",
+			)
+			.await
+			.unwrap();
+	}
+	let credential = authorization
+		.issue_credential("acme", "alice", 3600, "fixture")
+		.await
+		.unwrap()
+		.credential
+		.id;
+	let chain = vec!["alice".to_owned(), agent];
+	sqlx::query(
+		"INSERT INTO authorization_execution (run_id, task_id, thread_id, tenant, credential_id, root_subject, subject_chain)
+		 VALUES ($1, $2, $3, 'acme', $4, 'alice', $5)",
+	)
+	.bind(run.id)
+	.bind(run.task_id)
+	.bind(run.thread_id)
+	.bind(credential)
+	.bind(&chain)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let identity = SubjectIdentity {
+		http_session: None,
+		credential_id: credential,
+		tenant: "acme".into(),
+		subject: "alice".into(),
+	};
+	(identity, chain)
+}
 
 pub(in super::super) struct Rig {
 	pub(in super::super) store: Store,
@@ -111,20 +187,11 @@ impl Rig {
 	/// Place `task` through the production path; the Layer and its Pod row
 	/// come from the seam.
 	pub(in super::super) async fn place(&self, task: Uuid) -> (Uuid, TaskPlacement) {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let placed = try_place(
-			&self.store,
-			&mut tx,
-			"acme",
-			self.space,
-			task,
-			&self.settings,
-			None,
-		)
-		.await
-		.unwrap()
-		.expect("an empty Space fits one Task Pod");
-		tx.commit().await.unwrap();
+		let placed =
+			super::place_inheriting(&self.store, &self.scope, self.space, task, &self.settings)
+				.await
+				.unwrap()
+				.expect("an empty Space fits one Task Pod");
 		let layer = self.layer_of(task).await;
 		(layer, placed)
 	}
@@ -243,6 +310,151 @@ impl Rig {
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
+	}
+
+	/// An open Stint of `task`'s Run, which a worker holds the lease of.
+	pub(in super::super) async fn leased(&self, task: Uuid) -> Leased {
+		let pool = self.store.pool.fixture_driver();
+		let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+			.bind(self.thread)
+			.fetch_one(pool)
+			.await
+			.unwrap();
+		let (token, stint) = (Uuid::new_v4(), Uuid::new_v4());
+		let run = RunMetadata {
+			id: Uuid::new_v4(),
+			task_id: task,
+			thread_id: self.thread,
+			node: node.parse().unwrap(),
+			home_node: format!("{}/{node}", self.store.deployment.as_str()),
+			agent_id: "agent".into(),
+			agent_version: "1".into(),
+			phase: RunPhase::Ready,
+			control: RunControl::Active,
+			control_revision: 0,
+			control_source: Default::default(),
+			step: 0,
+			revision: 0,
+			observed_input_seq: 0,
+			ledger_worker_ready: false,
+			causes: Default::default(),
+			lease_owner: Some(token),
+			updated_at: Utc::now(),
+		};
+		sqlx::query(
+			"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending, lease_owner)
+			 VALUES ($1, 'acme', $2, $3, $4, $5, 'agent', '1', 'READY', 'ACTIVE', $6, $7)",
+		)
+		.bind(run.id)
+		.bind(task)
+		.bind(self.thread)
+		.bind(&node)
+		.bind(&run.home_node)
+		.bind(json!({"data": {}, "state_version": 1}))
+		.bind(token)
+		.execute(pool)
+		.await
+		.unwrap();
+		sqlx::query(
+			"INSERT INTO run_leases (run_id, tenant, owner, until)
+			 VALUES ($1, 'acme', $2, now() + interval '1 hour')",
+		)
+		.bind(run.id)
+		.bind(token)
+		.execute(pool)
+		.await
+		.unwrap();
+		sqlx::query(
+			"INSERT INTO stints (id, tenant, run_id, agent_id, agent_version, node, started_at, lease_owner)
+			 VALUES ($1, 'acme', $2, 'agent', '1', $3, now(), $4)",
+		)
+		.bind(stint)
+		.bind(run.id)
+		.bind(&node)
+		.bind(token)
+		.execute(pool)
+		.await
+		.unwrap();
+		let (identity, chain) = grant(&self.store, &run).await;
+		let mut access = Access::begin(&self.store, &identity).await.unwrap();
+		access.subjects = chain;
+		let authority = RunAuthority::of(&access, &run);
+		access.finish(Ok(())).await.unwrap();
+		Leased {
+			run: run.id,
+			claim: stint::Claim::new(authority, token, stint),
+		}
+	}
+
+	/// `leased`'s Run loses what it was authorized by.
+	pub(in super::super) async fn lose(&self, leased: &Leased, lost: Lost) {
+		let (sql, id) = match lost {
+			// It becomes a private Space of somebody else.
+			Lost::Space => (
+				"UPDATE scratch_spaces SET is_default = false, creator = 'bob' WHERE id = $1",
+				self.space,
+			),
+			Lost::Run => (
+				"INSERT INTO egress_run_revocations (run_id, tenant, revoked_at, reason) VALUES ($1, 'acme', now(), 'fixture')",
+				leased.run,
+			),
+			Lost::Grant => (
+				"DELETE FROM authorization_execution WHERE run_id = $1",
+				leased.run,
+			),
+			Lost::Read => return self.deny_the_agent_its_thread().await,
+		};
+		sqlx::query(sql)
+			.bind(id)
+			.execute(self.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	/// The policy stops every agent, and nobody else, from reading Threads.
+	async fn deny_the_agent_its_thread(&self) {
+		let authorization = Authorization {
+			pool: self.store.pool.clone(),
+		};
+		let snapshot = authorization.snapshot("acme").await.unwrap();
+		let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
+		let agents: Vec<_> = bundle["subjects"]
+			.as_object()
+			.unwrap()
+			.iter()
+			.filter(|(_, subject)| subject["kind"] == "agent")
+			.map(|(id, _)| id.clone())
+			.collect();
+		let policies = bundle["policies"].as_array_mut().unwrap();
+		if policies.iter().any(|policy| policy["id"] == "no-thread") {
+			return;
+		}
+		policies.push(json!({
+			"id": "no-thread",
+			"effect": "deny",
+			"subjects": {"ids": agents},
+			"actions": ["thread.read"],
+			"resources": {"kinds": ["thread"]},
+		}));
+		authorization
+			.replace(
+				"acme",
+				snapshot.revision,
+				serde_json::from_value(bundle).unwrap(),
+				"deployment_administrator",
+			)
+			.await
+			.unwrap();
+	}
+
+	/// Another worker takes `leased`'s Run over.
+	pub(in super::super) async fn take_over(&self, leased: &Leased) {
+		sqlx::query("UPDATE task_executions SET lease_owner = $1 WHERE id = $2")
+			.bind(Uuid::new_v4())
+			.bind(leased.run)
+			.execute(self.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	}
 
 	/// A finished Stint of `task`, so a Stint checkpoint can name it.
@@ -861,6 +1073,7 @@ async fn a_placement_in_the_space_proceeds_while_a_copy_is_verified(
 		now,
 	)
 	.await;
+	catalogue(&rig.store, Digest::from_bytes([5; 32])).await;
 	let store = rig.store.clone();
 	let verifying = tokio::spawn(async move { outbox::run(&store).await });
 	gate.entered.notified().await;
@@ -881,13 +1094,26 @@ async fn a_placement_in_the_space_proceeds_while_a_copy_is_verified(
 	verifying.await.unwrap().unwrap();
 }
 
+/// Catalogue `digest` without its bytes, so checking it asks the store.
+pub(super) async fn catalogue(store: &Store, digest: Digest) {
+	sqlx::query(
+		"INSERT INTO core_blobs (tenant, digest, size, storage_generation) \
+		 VALUES ('acme', $1, 16, 1)",
+	)
+	.bind(digest.to_string())
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+}
+
 #[derive(Default)]
 pub(super) struct Gate {
 	pub(super) entered: tokio::sync::Notify,
 	pub(super) release: tokio::sync::Notify,
 }
 
-/// A blob store whose `exists` waits at the gate.
+/// A blob store that waits at the gate before it says whether it holds an
+/// object.
 pub(super) struct GatedBlobs {
 	pub(super) inner: Arc<dyn aidash_application::ports::blob_store::BlobStore>,
 	pub(super) gate: Arc<Gate>,
@@ -929,7 +1155,7 @@ impl aidash_application::ports::blob_store::BlobStore for GatedBlobs {
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
 		size: u64,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 		input: aidash_application::ports::blob_store::BlobReader,
 	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
 		self.inner
@@ -941,7 +1167,7 @@ impl aidash_application::ports::blob_store::BlobStore for GatedBlobs {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
 		self.inner
@@ -953,8 +1179,10 @@ impl aidash_application::ports::blob_store::BlobStore for GatedBlobs {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<bool> {
+		self.gate.entered.notify_one();
+		self.gate.release.notified().await;
 		self.inner.exists_at(io, tenant, digest, generation).await
 	}
 	async fn delete_at(
@@ -962,7 +1190,7 @@ impl aidash_application::ports::blob_store::BlobStore for GatedBlobs {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<()> {
 		self.inner.delete_at(io, tenant, digest, generation).await
 	}
@@ -1163,4 +1391,148 @@ async fn only_an_ended_tasks_unsaved_layer_is_discardable(#[future] database: Da
 	] {
 		assert!(!gate(state, true, false), "{state:?}");
 	}
+}
+
+/// Place the Task Pod of `leased`'s Run in `space`, as its worker does.
+async fn place_leased(
+	rig: &Rig,
+	leased: &Leased,
+	space: &aidash_domain::scratch::ScratchSpace,
+	task: Uuid,
+) -> Result<TaskPlacement> {
+	crate::apps::execution::repositories::operations::pods::place(
+		&rig.store,
+		leased.claim.authority(),
+		&Default::default(),
+		space,
+		"acme",
+		task,
+		&rig.settings.image,
+		&mut rig.settings.clone(),
+	)
+	.await
+}
+
+async fn space_of(rig: &Rig) -> aidash_domain::scratch::ScratchSpace {
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let space =
+		crate::apps::workspaces::repositories::scratch::hold_for_use(&mut *tx, "acme", rig.space)
+			.await
+			.unwrap()
+			.unwrap();
+	tx.commit().await.unwrap();
+	space
+}
+
+/// Placement prepares inherited trees and the Runner stages the Layer with the
+/// Run's lease released. A Run that lost its authority meanwhile gets no Pod,
+/// and the Layer that was staged for it is not recorded as mounted.
+#[rstest::rstest]
+#[case::space(Lost::Space)]
+#[case::run(Lost::Run)]
+#[case::thread(Lost::Read)]
+#[case::grant(Lost::Grant)]
+#[tokio::test]
+async fn a_run_without_authority_is_neither_placed_nor_mounted(
+	#[future] database: DatabaseFixture,
+	#[case] lost: Lost,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (mounting, placing) = (rig.task().await, rig.task().await);
+	let (layer, staged) = rig.place(mounting).await;
+	let before = rig.rows(layer).await.layer;
+	let (mount, placer) = (rig.leased(mounting).await, rig.leased(placing).await);
+	let space = space_of(&rig).await;
+	rig.lose(&mount, lost).await;
+	rig.lose(&placer, lost).await;
+
+	let mounted = stint::mounted(&rig.store, "acme", &staged, Some(&mount.claim)).await;
+	assert!(
+		matches!(&mounted, Err(error) if error.is_forbidden()),
+		"{mounted:?}"
+	);
+	assert_eq!(rig.rows(layer).await.layer, before);
+
+	let placed = place_leased(&rig, &placer, &space, placing).await;
+	assert!(
+		matches!(&placed, Err(error) if error.is_forbidden()),
+		"{placed:?}"
+	);
+	assert_eq!(rig.pods().await.len(), 1, "only the first Task has a Pod");
+}
+
+/// A placement and a mount belong to the worker that asked for them. One that
+/// lost the Run, or whose Stint ended, while the tree was prepared or the
+/// Layer staged records neither.
+#[rstest::rstest]
+#[case::taken_over("UPDATE task_executions SET lease_owner = gen_random_uuid() WHERE id = $1")]
+#[case::expired("UPDATE run_leases SET until = now() - interval '1 second' WHERE run_id = $1")]
+#[case::stopped("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")]
+#[case::stint_ended("UPDATE stints SET ended_at = now(), end_reason = 'stopped' WHERE run_id = $1")]
+#[tokio::test]
+async fn a_worker_that_lost_its_run_neither_places_nor_mounts(
+	#[future] database: DatabaseFixture,
+	#[case] lost: &'static str,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (mounting, placing) = (rig.task().await, rig.task().await);
+	let (layer, staged) = rig.place(mounting).await;
+	let before = rig.rows(layer).await.layer;
+	let (mount, placer) = (rig.leased(mounting).await, rig.leased(placing).await);
+	let space = space_of(&rig).await;
+	for run in [mount.run, placer.run] {
+		let changed = sqlx::query(lost)
+			.bind(run)
+			.execute(rig.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(changed.rows_affected(), 1);
+	}
+
+	let mounted = stint::mounted(&rig.store, "acme", &staged, Some(&mount.claim)).await;
+	let placed = place_leased(&rig, &placer, &space, placing).await;
+
+	for refused in [mounted, placed.map(drop)] {
+		assert!(
+			matches!(&refused, Err(crate::Error::Conflict(reason)) if reason == "worker lease lost"),
+			"{refused:?}"
+		);
+	}
+	assert_eq!(rig.rows(layer).await.layer, before);
+	assert_eq!(rig.pods().await.len(), 1, "only the first Task has a Pod");
+}
+
+/// A revocation and a transaction that commits work for the Run exclude each
+/// other: the revocation waits for the commit, and nothing commits after it.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_revocation_waits_for_work_the_run_is_committing(#[future] database: DatabaseFixture) {
+	use crate::apps::execution::repositories::operations::read_recheck::mark_revoked;
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let leased = rig.leased(task).await;
+	let authority = leased.claim.authority();
+	let mut committing = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	authority.hold(&mut committing).await.unwrap();
+
+	let (store, run) = (rig.store.clone(), leased.run);
+	let mut revoking = tokio::spawn(async move { mark_revoked(&store, "acme", run).await });
+	assert!(
+		tokio::time::timeout(std::time::Duration::from_millis(500), &mut revoking)
+			.await
+			.is_err(),
+		"the Run was revoked under work that is committing"
+	);
+	committing.commit().await.unwrap();
+	revoking.await.unwrap().unwrap();
+
+	let mut late = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let refused = authority.hold(&mut late).await.map(drop);
+	assert!(
+		matches!(&refused, Err(error) if error.is_forbidden()),
+		"{refused:?}"
+	);
 }

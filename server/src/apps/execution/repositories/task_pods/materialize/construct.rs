@@ -1,4 +1,4 @@
-//! Build a claimed checkpoint's tree and publish it (ADR 0239 §3b).
+//! Build a claimed checkpoint's tree and publish it (ADR 0255 §3b).
 //!
 //! 1. Derive the four artifacts from the archive spool, outside any
 //!    transaction.
@@ -10,7 +10,9 @@
 //!    attempt wait.
 //! 3. Phase B, per [`staging::CHUNK`] digests: reserve, upload outside any
 //!    transaction, then promote and record the version members in one short
-//!    transaction. No transaction is open during blob I/O.
+//!    transaction. No transaction is open during blob I/O. These transactions
+//!    grow with the tree, so they use the pool of background work and leave
+//!    the control pool to claims and state transitions (ADR 0152).
 //! 4. Phase C ([`finalize`]), one transaction fenced by the claim: verify the
 //!    versions, finish their construction, apply `Materialized` through the
 //!    seam and delete the command.
@@ -50,7 +52,6 @@ use std::{
 	collections::{BTreeSet, HashMap},
 	num::NonZeroUsize,
 	sync::{Arc, atomic::AtomicBool},
-	time::Instant,
 };
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -170,7 +171,7 @@ async fn build(
 	// means the tree holding the lowest shared version always proceeds.
 	let scope = claim::scope();
 	let slots = store
-		.control_pool
+		.pool
 		.scoped_with(outside, &scope, async |tx| {
 			let versions = derived.versions();
 			let mut order = [0, 1, 2];
@@ -220,10 +221,9 @@ async fn build(
 		if let Some(failure) = interrupted() {
 			return Err(failure);
 		}
-		let started = Instant::now();
 		let mut reservations = staging::reserve(
 			&runtime,
-			&store.control_pool,
+			&store.pool,
 			outside,
 			&claimed.tenant,
 			Purpose::CheckpointTree,
@@ -234,6 +234,7 @@ async fn build(
 		.await?;
 		let staged = async {
 			staging::upload(
+				&store.pool,
 				blobs.clone(),
 				outside,
 				&mut reservations,
@@ -241,12 +242,9 @@ async fn build(
 				UPLOADS,
 			)
 			.await?;
-			if started.elapsed() >= Purpose::CheckpointTree.lease() / 2 {
-				staging::renew(&store.control_pool, outside, &reservations).await?;
-			}
 			let digests: BTreeSet<Digest> = chunk.iter().map(|planned| planned.digest).collect();
 			store
-				.control_pool
+				.pool
 				.scoped_with(outside, &scope, async |tx| {
 					staging::promote(tx, &reservations)
 						.await
@@ -273,9 +271,7 @@ async fn build(
 		}
 		.await;
 		if let Err(error) = staged {
-			if let Err(cleanup) =
-				staging::abandon(&store.control_pool, outside, &reservations).await
-			{
+			if let Err(cleanup) = staging::abandon(&store.pool, outside, &reservations).await {
 				tracing::warn!(error = %cleanup, "Checkpoint Tree reservations left to lapse");
 			}
 			return Err(error.into());
@@ -417,7 +413,7 @@ async fn plan(
 	}
 	for chunk in catalogued.chunks(staging::CHUNK) {
 		let found = store
-			.control_pool
+			.pool
 			.scoped_with(outside, &claim::scope(), async |tx| {
 				let rows = query(
 					&Query::select()
@@ -485,7 +481,8 @@ impl BlobSource for TreeSource {
 	}
 }
 
-/// Phase C: publish the built tree in one transaction fenced by the claim.
+/// Phase C: publish the built tree in one transaction fenced by the claim. `Ok`
+/// means that this attempt committed it.
 pub(super) async fn finalize(
 	store: &Store,
 	claimed: &Claimed,
@@ -503,7 +500,7 @@ pub(super) async fn finalize(
 		.ok_or(Failure::Stale)?;
 	if !claim::hold(&mut *tx, claimed).await.map_err(transient)? {
 		// The claim lapsed: whoever holds it now publishes.
-		return Ok(());
+		return Err(Failure::Stale);
 	}
 	if !rows
 		.checkpoints

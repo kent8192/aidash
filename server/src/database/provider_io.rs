@@ -15,8 +15,8 @@
 use aidash_application::{
 	OutsideTx, TaskGroup,
 	task_group::{
-		ChildContext, CleanupOwner, DrainError, DrainSupervisor, IsolatedOutput, TaskGroupError,
-		try_spawn_independent_root,
+		ChildContext, CleanupOwner, DrainError, DrainSupervisor, IsolatedHandle, IsolatedOutput,
+		TaskGroupError, try_spawn_independent_root,
 	},
 };
 use std::{future::Future, pin::Pin};
@@ -59,6 +59,7 @@ pub(crate) async fn known_exception<F: Future>(path: &'static str, work: F) -> F
 /// worker step or provider call on its own Tokio task, so its short-lived
 /// transactions never collide with the caller task's per-task transaction count
 /// (ADR 0224, #1967). Dropping the returned future aborts the spawned task.
+#[cfg(test)]
 pub(crate) async fn isolated_task<F>(work: F) -> F::Output
 where
 	F: Future + Send + 'static,
@@ -67,19 +68,70 @@ where
 	isolated_task_scoped(work).await.value
 }
 
+/// Run `work` against a freshly created local [`DrainSupervisor`], always
+/// awaiting [`DrainSupervisor::abort_and_drain`] on `Ok`, `Err`, and panic
+/// unwind before returning or resuming the original panic (ADR 0234).
+pub(crate) async fn with_local_drain<T>(work: impl AsyncFnOnce(DrainSupervisor) -> T) -> T {
+	use futures_util::FutureExt as _;
+	use std::panic::AssertUnwindSafe;
+
+	let supervisor = DrainSupervisor::new(1);
+	let outcome = AssertUnwindSafe(work(supervisor.clone()))
+		.catch_unwind()
+		.await;
+	supervisor.abort_and_drain().await;
+	match outcome {
+		Ok(value) => value,
+		Err(panic) => std::panic::resume_unwind(panic),
+	}
+}
+
 /// Like [`isolated_task`], returning the child's isolated `refusal_note` and
 /// Visibility Epoch staleness flag so the caller can merge or reject adoption.
 /// Registers with a fresh [`DrainSupervisor`] when the caller does not hold a
-/// longer-lived one.
+/// longer-lived one, draining physical disposals before returning or unwinding.
+#[cfg(test)]
 pub(crate) async fn isolated_task_scoped<F>(work: F) -> IsolatedOutput<F::Output>
 where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
-	let supervisor = DrainSupervisor::new(1);
-	isolated_task_under(&supervisor, work)
-		.await
-		.expect("fresh supervisor is open")
+	with_local_drain(async move |supervisor| {
+		isolated_task_under(&supervisor, work)
+			.await
+			.expect("fresh supervisor is open")
+	})
+	.await
+}
+
+/// Like [`isolated_task`], inheriting the enclosing [`DrainSupervisor`] when
+/// present so parent cancellation keeps the recovery/authority fence held until
+/// physical disposal completes, and returning [`DrainError`] if that supervisor
+/// is already draining (ADR 0234, #1967).
+pub(crate) async fn try_isolated_task<F>(work: F) -> std::result::Result<F::Output, DrainError>
+where
+	F: Future + Send + 'static,
+	F::Output: Send + 'static,
+{
+	Ok(try_isolated_task_scoped(work).await?.value)
+}
+
+pub(crate) async fn try_isolated_task_scoped<F>(
+	work: F,
+) -> std::result::Result<IsolatedOutput<F::Output>, DrainError>
+where
+	F: Future + Send + 'static,
+	F::Output: Send + 'static,
+{
+	match aidash_application::task_group::current_drain_supervisor() {
+		Some(supervisor) => isolated_task_under(&supervisor, work).await,
+		None => Ok(with_local_drain(async move |supervisor| {
+			isolated_task_under(&supervisor, work)
+				.await
+				.expect("fresh supervisor is open")
+		})
+		.await),
+	}
 }
 
 /// Run an isolated database task registered with a surviving [`DrainSupervisor`]
@@ -102,7 +154,7 @@ where
 	Ok(handle.join().await)
 }
 
-/// Run fenced blob-store I/O (ADR 0239: generation-scoped deletes, staged
+/// Run fenced blob-store I/O (ADR 0255: generation-scoped deletes, staged
 /// stream publication) on its own task root, lending the child its
 /// `&mut OutsideTx` for `FencedBlobs`. For edges that cannot reach a token:
 /// maintenance loops and cleanup tasks already run under an isolated root
@@ -124,12 +176,14 @@ where
 	spawn_blob_io(work).await
 }
 
-/// [`blob_io`] for the Task Layer outbox, which runs up to eight commands
-/// concurrently on one task (`buffer_unordered`). A sibling command's short
-/// transaction is counted on that task while this command holds none, so the
-/// caller-side count cannot tell them apart. The command's own steps keep
-/// every transaction closed before calling (outbox §1716a/b); the child root
-/// still checks its own task.
+/// [`blob_io`] without the caller-side check. Object and tus writers and Node
+/// purge still call it with their transaction open until #2015 moves them out;
+/// they waited for the same I/O inline before. The Task Layer outbox runs up
+/// to eight commands concurrently on one task (`buffer_unordered`). A sibling
+/// command's short transaction is counted on that task while this command
+/// holds none, so the caller-side count cannot tell them apart. The command's
+/// own steps keep every transaction closed before calling (outbox §1716a/b);
+/// the child root still checks its own task.
 pub(crate) async fn blob_io_beside_siblings<T>(
 	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
 	+ Send
@@ -141,6 +195,22 @@ where
 	spawn_blob_io(work).await
 }
 
+/// Run `work` on a task root of its own beside the blob I/O the caller is about
+/// to do with `outside`, such as the renewal of the leases that I/O relies on.
+/// Dropping the handle aborts it.
+pub(crate) fn beside_blob_io<T>(
+	outside: &mut OutsideTx,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> IsolatedHandle<T>
+where
+	T: Send + 'static,
+{
+	outside.assert_current_task("beside_blob_io");
+	start_blob_io(work)
+}
+
 async fn spawn_blob_io<T>(
 	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
 	+ Send
@@ -149,12 +219,30 @@ async fn spawn_blob_io<T>(
 where
 	T: Send + 'static,
 {
+	start_blob_io(work).join().await.value
+}
+
+fn start_blob_io<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> IsolatedHandle<T>
+where
+	T: Send + 'static,
+{
 	// The sweep's lock bound is task-local and would not reach the child: a
 	// sweep pass's reservation or marker transaction would otherwise wait on
 	// a lock without limit instead of skipping the item (`sweep::bounded`).
 	let bounded = super::sweep::active();
-	let supervisor = DrainSupervisor::new(1);
-	let handle = try_spawn_independent_root(
+	// Cancelling the caller must leave an owner that waits for this child. A
+	// supervised caller passes its own hold on to the child; a worker step has
+	// a supervisor but no hold, and that supervisor stays open until the step
+	// ended (`task_group::under_drain_supervisor`).
+	let supervisor = match aidash_application::task_group::current_drain_supervisor() {
+		Some(supervisor) if !aidash_application::task_group::has_disposal_hold() => supervisor,
+		_ => DrainSupervisor::new(1),
+	};
+	try_spawn_independent_root(
 		require_closed,
 		CleanupOwner::AbortUnder(supervisor),
 		None,
@@ -168,31 +256,16 @@ where
 			}))
 		},
 	)
-	.expect("fresh supervisor is open");
-	handle.join().await.value
+	.expect("the supervisor stays open while its caller runs")
 }
 
 /// Run independent background loops through [`TaskGroup`] fail-fast mode on a
-/// dedicated coordinator root (ADR 0220, ADR 0224, ADR 0234, #1928). Giving
-/// the coordinator its own task root prevents `duplicate OutsideTx root` when
-/// maintenance groups nest (such as `operations::run` invoking
-/// `reclamation::run`).
-pub(crate) async fn join_isolated<T, E>(
-	loops: impl IntoIterator<
-		Item = Pin<Box<dyn Future<Output = std::result::Result<T, E>> + Send + 'static>>,
-	>,
-) -> std::result::Result<Vec<IsolatedOutput<T>>, TaskGroupError<E>>
-where
-	T: Send + 'static,
-	E: Send + 'static,
-{
-	let supervisor = DrainSupervisor::new(1);
-	join_isolated_under(&supervisor, loops).await
-}
-
-/// Run independent background loops registered with a surviving
-/// [`DrainSupervisor`] so parent cancellation fences recovery until the
-/// coordinator and every admitted child loop finish disposal (ADR 0234).
+/// dedicated coordinator root (ADR 0220, ADR 0224, ADR 0234, #1928) registered
+/// with a surviving [`DrainSupervisor`] so parent cancellation fences recovery
+/// until the coordinator and every admitted child loop finish physical
+/// disposal. Giving the coordinator its own task root prevents
+/// `duplicate OutsideTx root` when maintenance groups nest (such as
+/// `operations::run` invoking `reclamation::run`).
 pub(crate) async fn join_isolated_under<T, E>(
 	supervisor: &DrainSupervisor,
 	loops: impl IntoIterator<

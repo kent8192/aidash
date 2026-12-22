@@ -30,7 +30,7 @@ pub(crate) enum Invocation {
 pub(crate) enum Outside {
 	/// Draw a staged document's page.
 	Page(Box<super::extraction::DrawPage>),
-	/// Place the Run's Task Pod or read a saved tree (ADR 0239 §4).
+	/// Place the Run's Task Pod or read a saved tree (ADR 0255 §4).
 	Scratch(Box<OutsideWork>),
 }
 

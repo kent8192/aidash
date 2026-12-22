@@ -104,7 +104,7 @@ impl BrowserHost for Host {
 						&mut access,
 						&self.run.metadata(),
 						outside.as_ref(),
-						|_, _| aidash_application::Error::Forbidden,
+						pods::space_refused,
 					)
 					.await?;
 					// The browser is one of the Run's Pod sessions: the Read Recheck

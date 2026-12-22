@@ -30,11 +30,11 @@ impl Queue {
 			Some(self.reader.task_id),
 		)
 		.await;
-		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		task_pods::Locked::slot_in(&mut *tx, "acme", rig.space)
+		let lower = task_pods::bases::ensure(&rig.store, "acme", rig.space)
 			.await
 			.unwrap();
-		let lower = task_pods::base(&rig.store, &mut tx, "acme", rig.space)
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		task_pods::Locked::slot_in(&mut *tx, "acme", rig.space)
 			.await
 			.unwrap();
 		let mut layer = task_pods::new_layer(
@@ -42,7 +42,10 @@ impl Queue {
 			"acme",
 			rig.space,
 			child.id,
-			lower.id,
+			task_pods::SpaceAncestor {
+				id: lower.id,
+				seq: None,
+			},
 			&lower,
 			None,
 			0,
@@ -324,7 +327,7 @@ async fn busy_placement_row_releases_the_whole_attempt(
 
 impl Queue {
 	/// File operations use a child Access under a lease, which hands the
-	/// placement back to its owner (ADR 0239 §4). Return the failure only
+	/// placement back to its owner (ADR 0255 §4). Return the failure only
 	/// after both owners have finished and released their connections.
 	async fn file_placement_failure(&self) -> Error {
 		use aidash_application::ports::capabilities::files::FileScopePort as _;
@@ -333,7 +336,7 @@ impl Queue {
 		let run = store.run(&self.rig.scope, self.reader.id).await.unwrap();
 		let mut placed = None;
 		loop {
-			let mut owner = self.access().await;
+			let mut owner = self.caller().await;
 			let mut child = Access::under_lease(&owner).await.unwrap();
 			let pids = [pid(&mut owner).await, pid(&mut child).await];
 			require_writable(child.tx.native_mut(), self.reader.thread_id)

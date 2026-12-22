@@ -593,7 +593,7 @@ async fn publication_rejects_unowned_executors_and_cached_identity_ranges(
 		.begin()
 		.await
 		.unwrap();
-	crate::database::scope::enter(unowned.as_mut(), &scope)
+	crate::database::scope::enter(unowned.as_mut(), &scope, None)
 		.await
 		.unwrap();
 	let cause = write(unowned.as_mut(), "no owner").await.unwrap_err();

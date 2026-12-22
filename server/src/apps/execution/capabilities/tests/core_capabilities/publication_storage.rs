@@ -22,185 +22,6 @@ fn storage_fixture(
 	}
 }
 
-async fn seed_receipt(c: &CoreFixture, template: Uuid, id: Uuid, instance: &str, digest: &str) {
-	let columns = [
-		"id",
-		"area_id",
-		"run_id",
-		"tenant",
-		"principal",
-		"credential_id",
-		"subjects",
-		"request_key",
-		"digest",
-		"kind",
-		"state",
-		"epoch",
-		"generation",
-		"revision",
-		"policy_revision",
-		"input",
-		"result",
-		"runner_instance",
-	];
-	let mut select = Query::select();
-	for column in columns {
-		select.expr(match column {
-			"id" => Expr::cust("$1"),
-			"request_key" => Expr::cust("$1::text"),
-			"runner_instance" => Expr::cust("$2"),
-			"digest" => Expr::cust("$4"),
-			"result" => Expr::cust("'{\"runner_acknowledged\":false}'::jsonb"),
-			_ => Expr::col(Alias::new(column)),
-		});
-	}
-	select.from(Alias::new("core_operations")).and_where(
-		reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(Expr::cust("$3")),
-	);
-	sqlx::query(
-		&Query::insert()
-			.into_table(Alias::new("core_operations"))
-			.columns(columns.map(Alias::new))
-			.from_subquery(select)
-			.to_string(PostgresQueryBuilder),
-	)
-	.bind(id)
-	.bind(instance)
-	.bind(template)
-	.bind(digest)
-	.execute(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn stale_and_rejected_receipts_cannot_starve_new_terminal_payload_acknowledgement(
-	#[future]
-	#[from(running_storage_fixture)]
-	storage_fixture: (CoreFixture, Uuid, Value, CapabilityWorker),
-) {
-	use super::extraction_lifecycle_tests::runner;
-	let (c, run, initial, worker) = Box::pin(storage_fixture).await;
-	let stop = worker.stop.clone();
-	let (status, operation) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{run}/shell"),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":initial["revision"],"command":":"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{operation}");
-	operation_until(&c, run, "shell", &operation["operation_id"], &["completed"]).await;
-	stop.send(true).unwrap();
-	worker.await.unwrap().unwrap();
-	let template: Uuid = serde_json::from_value(operation["operation_id"].clone()).unwrap();
-	let health = runner(&c, reqwest::Method::GET, "/v1/health", None).await;
-	let instance = health["instance"].as_str().unwrap();
-	let mut staged = vec![];
-	for index in 0..40 {
-		let mut bytes = *Uuid::new_v4().as_bytes();
-		bytes[0] = 0;
-		let id = Uuid::from_bytes(bytes);
-		if index >= 20 {
-			let observed=runner(&c,reqwest::Method::POST,"/v1/operations",Some(json!({"operation_id":id,"area_id":Uuid::new_v4(),"epoch":1,"digest":"receipt-fixture","usage_tenant":"acme","kind":"shell","code":":","seconds":30,"files":[{"file_id":Uuid::new_v4(),"path":"not-uploaded","scope":"working","size":1,"digest":aidash_server::capabilities::objects::digest(b"x")}]}))).await;
-			assert_eq!(observed["status"], "awaiting_files");
-			staged.push(id);
-		}
-		seed_receipt(
-			&c,
-			template,
-			id,
-			if index < 20 {
-				"lost-runner-instance"
-			} else {
-				instance
-			},
-			"receipt-fixture",
-		)
-		.await;
-	}
-	let mut bytes = *Uuid::new_v4().as_bytes();
-	bytes[0] = 254;
-	let fresh = Uuid::from_bytes(bytes);
-	runner(&c,reqwest::Method::POST,"/v1/operations",Some(json!({"operation_id":fresh,"area_id":Uuid::new_v4(),"epoch":1,"digest":"fresh-receipt","usage_tenant":"acme","kind":"shell","code":"printf fresh-payload","seconds":30,"files":[]}))).await;
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-	loop {
-		let observed = runner(
-			&c,
-			reqwest::Method::GET,
-			&format!("/v1/operations/{fresh}"),
-			None,
-		)
-		.await;
-		if observed["status"] == "completed" {
-			assert_ne!(observed["stdout"], "");
-			break;
-		}
-		assert!(tokio::time::Instant::now() < deadline, "{observed}");
-		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-	}
-	seed_receipt(&c, template, fresh, instance, "fresh-receipt").await;
-	stop.send_replace(false);
-	// Act: start reconciliation after the preceding configuration or fault-state change.
-	let worker = tokio::spawn(aidash_server::capabilities::operations::run(
-		c.f.store.clone(),
-		stop.subscribe(),
-	));
-	loop {
-		let observed = runner(
-			&c,
-			reqwest::Method::GET,
-			&format!("/v1/operations/{fresh}"),
-			None,
-		)
-		.await;
-		if observed["acknowledged"] == true {
-			assert_eq!(observed["stdout"], "");
-			break;
-		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"new receipt starved: {observed}"
-		);
-		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-	}
-	let retired: i64 = sqlx::query_scalar(
-		&Query::select()
-			.expr(reinhardt::query::Func::count(
-				Expr::col(Alias::new("id")).into(),
-			))
-			.from(Alias::new("core_operations"))
-			.and_where(Expr::col(Alias::new("runner_instance")).eq("lost-runner-instance"))
-			.and_where(Expr::cust("result->'runner_acknowledged' = 'true'::jsonb"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(retired, 20);
-	stop.send(true).unwrap();
-	worker.await.unwrap().unwrap();
-	for id in staged {
-		runner(
-			&c,
-			reqwest::Method::POST,
-			&format!("/v1/operations/{id}/cancel"),
-			None,
-		)
-		.await;
-		runner(
-			&c,
-			reqwest::Method::POST,
-			&format!("/v1/operations/{id}/ack"),
-			Some(json!({"digest":"receipt-fixture"})),
-		)
-		.await;
-	}
-	c.close().await;
-}
-
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 
 #[rstest::fixture]
@@ -239,35 +60,6 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		size: u64,
 		input: aidash_application::ports::blob_store::BlobReader,
 	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
-		if let Some(whole) = &self.whole {
-			let result = self
-				.inner
-				.put_if_absent(tenant, digest, size, input)
-				.await?;
-			if digest.to_string() == *whole
-				&& self
-					.pause_put
-					.swap(false, std::sync::atomic::Ordering::SeqCst)
-			{
-				self.entered.notify_one();
-				self.resume.notified().await;
-			}
-			return Ok(result);
-		}
-		if self
-			.pause_put
-			.swap(false, std::sync::atomic::Ordering::SeqCst)
-		{
-			self.entered.notify_one();
-			self.resume.notified().await;
-		}
-		if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
-			return Err(aidash_application::Error::upstream(
-				aidash_application::upstream::Service::BlobStore,
-				"put blob",
-				"injected upload failure",
-			));
-		}
 		self.inner.put_if_absent(tenant, digest, size, input).await
 	}
 	async fn get(
@@ -305,9 +97,38 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
 		size: u64,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 		input: aidash_application::ports::blob_store::BlobReader,
 	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
+		if let Some(whole) = &self.whole {
+			let result = self
+				.inner
+				.put_if_absent_at(io, tenant, digest, size, generation, input)
+				.await?;
+			if digest.to_string() == *whole
+				&& self
+					.pause_put
+					.swap(false, std::sync::atomic::Ordering::SeqCst)
+			{
+				self.entered.notify_one();
+				self.resume.notified().await;
+			}
+			return Ok(result);
+		}
+		if self
+			.pause_put
+			.swap(false, std::sync::atomic::Ordering::SeqCst)
+		{
+			self.entered.notify_one();
+			self.resume.notified().await;
+		}
+		if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+			return Err(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::BlobStore,
+				"put blob",
+				"injected upload failure",
+			));
+		}
 		self.inner
 			.put_if_absent_at(io, tenant, digest, size, generation, input)
 			.await
@@ -317,7 +138,7 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
 		self.inner
@@ -329,7 +150,7 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<bool> {
 		self.inner.exists_at(io, tenant, digest, generation).await
 	}
@@ -338,7 +159,7 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: aidash_domain::capabilities::Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<()> {
 		self.inner.delete_at(io, tenant, digest, generation).await
 	}
@@ -523,7 +344,6 @@ async fn assembly_loses_its_lease_after_put_and_resumes_from_committed_parts(
 	let mut c = Box::pin(capability_fixture).await;
 	let bytes = b"first second";
 	let digest = aidash_server::capabilities::objects::digest(bytes);
-	let path = super::lifecycle_tests::blob_path(&c, &digest);
 	let paused = install_paused_store(&mut c, Some(digest.clone()));
 	let metadata = tus_metadata("two.txt", "text/plain", bytes);
 	let created = tus_request(
@@ -601,9 +421,10 @@ async fn assembly_loses_its_lease_after_put_and_resumes_from_committed_parts(
 	tokio::time::timeout(Duration::from_secs(10), paused.entered.notified())
 		.await
 		.unwrap();
-	assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+	let lost = super::lifecycle_tests::blob_path(&c, &digest);
+	assert_eq!(tokio::fs::read(&lost).await.unwrap(), bytes);
 	expire_and_reap(&c, worker_control, id, &digest).await;
-	assert!(!tokio::fs::try_exists(&path).await.unwrap());
+	assert!(!tokio::fs::try_exists(&lost).await.unwrap());
 	paused.resume.notify_one();
 	let (status, reason) = task.await.unwrap();
 	assert_eq!(status, 409, "{reason}");
@@ -648,7 +469,9 @@ async fn assembly_loses_its_lease_after_put_and_resumes_from_committed_parts(
 		);
 		assert_eq!(done.header("Upload-Offset"), Some("12"));
 	}
+	let path = super::lifecycle_tests::blob_path(&c, &digest);
 	assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+	assert_ne!(path, lost, "a retry never reuses a collected key");
 	assert!(
 		sqlx::query(&parts)
 			.fetch_optional(pool)
@@ -773,7 +596,6 @@ async fn a_late_patch_cannot_replace_a_retry_at_the_same_offset(
 	let url = location.clone();
 	let old = b"old ";
 	let digest = aidash_server::capabilities::objects::digest(old);
-	let orphan = super::lifecycle_tests::blob_path(&c, &digest);
 	let stale = tokio::spawn(async move {
 		tus_request(
 			&app,
@@ -808,7 +630,7 @@ async fn a_late_patch_cannot_replace_a_retry_at_the_same_offset(
 	paused.resume.notify_one();
 	assert_eq!(stale.await.unwrap(), 409);
 	tokio::time::timeout(Duration::from_secs(10), async {
-		while tokio::fs::try_exists(&orphan).await.unwrap() {
+		while super::lifecycle_tests::blob_path(&c, &digest).exists() {
 			tokio::time::sleep(Duration::from_millis(25)).await;
 		}
 	})

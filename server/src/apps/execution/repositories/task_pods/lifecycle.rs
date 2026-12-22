@@ -169,6 +169,11 @@ fn checkpoint_of(row: &LayerCheckpoint) -> Result<Checkpoint> {
 		requested: row.requested,
 		retry_at: row.retry_at,
 		materialization: materialization_of(row)?,
+		// The row's provenance moves only when a step sends a new request.
+		request_generation: row
+			.requested
+			.then(|| generation(row.task_generation))
+			.transpose()?,
 	})
 }
 
@@ -402,6 +407,7 @@ pub(crate) fn pod_template(
 		.reservation_cpu_millis(Some(start.start_cpu_millis as i32))
 		.reservation_memory_bytes(Some(start.start_memory_bytes as i64))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.lease_expires_at(None)
@@ -648,6 +654,7 @@ async fn store(
 					.input_inherited_version_id(None)
 					.input_patch_provenance(None)
 					.space_ancestor_id(None)
+					.space_ancestor_seq(None)
 					.capture_task_generation(None)
 					.derivation_format_version(None)
 					.archive_bytes(None)
@@ -768,7 +775,7 @@ pub(crate) async fn apply_rows(
 		}
 	}
 	for command in &step.commands {
-		rows = carry_out(tx, rows, command, now).await?;
+		rows = carry_out(tx, rows, event, command, now).await?;
 	}
 	Ok(Applied { step, rows })
 }
@@ -781,6 +788,7 @@ pub(crate) const FRESH_START_NOTICE: &str = "The earlier work of this Task Layer
 async fn carry_out(
 	tx: &mut dyn TransactionExecutor,
 	mut rows: Rows,
+	event: &Event,
 	command: &Command,
 	now: DateTime<Utc>,
 ) -> Result<Rows> {
@@ -879,7 +887,8 @@ async fn carry_out(
 				.iter()
 				.find(|row| row.id == *checkpoint_id)
 				.map_or(0, |row| row.materialization_attempts);
-			queue_materialize(tx, &rows.layer, *checkpoint_id, attempts, now).await?;
+			let restart = !matches!(event, Event::MaterializationRequeued { .. });
+			queue_materialize(tx, &rows.layer, *checkpoint_id, attempts, restart, now).await?;
 		}
 		Command::EnsurePod { .. }
 		| Command::StopPod { .. }
@@ -944,7 +953,7 @@ async fn queue(
 }
 
 /// The inputs a snapshot was asked against, fixed on its checkpoint when
-/// the snapshot is saved (ADR 0239 §2b). The Materializer derives the
+/// the snapshot is saved (ADR 0255 §2b). The Materializer derives the
 /// Checkpoint Tree from these, never from the live Layer, which a Stint
 /// Rebase or a patch install may change before it runs.
 #[derive(Clone, Debug, PartialEq)]
@@ -952,6 +961,9 @@ pub(crate) struct Capture {
 	pub base: Uuid,
 	pub inherited: Option<Uuid>,
 	pub space_ancestor: Option<Uuid>,
+	/// See [`TaskLayer::space_ancestor_seq`].
+	pub space_ancestor_seq: Option<i64>,
+	pub patch_version: Option<Uuid>,
 	/// The patch version and the boot patch as they were, never the patch
 	/// a consumer would apply at read time.
 	pub patch: serde_json::Value,
@@ -964,6 +976,8 @@ impl Capture {
 			base: layer.base_version_id,
 			inherited: layer.inherited_version_id,
 			space_ancestor: layer.space_ancestor_id,
+			space_ancestor_seq: layer.space_ancestor_seq,
+			patch_version: layer.patch_version_id,
 			patch: serde_json::json!({
 				"patch_version_id": layer.patch_version_id,
 				"boot_patch": layer.boot_patch.as_ref().map(|patch| patch.0.clone()),
@@ -994,6 +1008,7 @@ pub(crate) async fn record_capture(
 	row.input_base_version_id = Some(capture.base);
 	row.input_inherited_version_id = capture.inherited;
 	row.space_ancestor_id = capture.space_ancestor;
+	row.space_ancestor_seq = capture.space_ancestor_seq;
 	row.input_patch_provenance = Some(Json(capture.patch.clone()));
 	row.capture_task_generation = Some(int(capture.task_generation)?);
 	row.derivation_format_version = Some(
@@ -1012,17 +1027,19 @@ pub(crate) const LIFECYCLE_COMMANDS: &str = "lifecycle";
 /// The kind of the commands only the dedicated Materializer runs.
 pub(crate) const MATERIALIZE_COMMANDS: &str = "materialize_checkpoint";
 
-/// Record a checkpoint's materialize command for the Materializer (ADR 0239
+/// Record a checkpoint's materialize command for the Materializer (ADR 0255
 /// §3b). It belongs to the Layer but to no Pod, so a Pod stop or replacement
-/// never drops it. One command per checkpoint: a repeated request after a
-/// counted failure reschedules the existing row after its backoff and ends
-/// the claim of the worker that failed, which can then neither renew nor
-/// publish.
+/// never drops it. One command per checkpoint: with `restart`, a repeated
+/// request or a counted failure reschedules the existing row after its backoff
+/// and ends the claim it carries, whose worker can then neither renew nor
+/// publish. The recovery of a lost command leaves an existing row as it is: a
+/// second recovery must not end the claim of the worker the first one started.
 async fn queue_materialize(
 	tx: &mut dyn TransactionExecutor,
 	layer: &TaskLayer,
 	checkpoint: Uuid,
 	attempts: i32,
+	restart: bool,
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let due = match u32::try_from(attempts) {
@@ -1037,6 +1054,9 @@ async fn queue_materialize(
 		.map_err(DbError::from)?
 		.pop();
 	if let Some(mut row) = existing {
+		if !restart {
+			return Ok(());
+		}
 		row.next_attempt_at = due;
 		row.claim_token = None;
 		row.claim_expires_at = None;
@@ -1295,6 +1315,19 @@ pub(crate) async fn retire_warm(
 		return Ok(None);
 	};
 	let (pod, commands) = pod_of(&row)?.retire();
+	store_warm(tx, row, &pod, &commands, now).await
+}
+
+/// Persist a Warm Pod's base-update decision and schedule or start its drain.
+pub(crate) async fn apply_warm_base_update(
+	tx: &mut Transaction,
+	row: TaskPod,
+	stop_at: DateTime<Utc>,
+	now: DateTime<Utc>,
+) -> Result<Option<TaskPod>> {
+	let now = clock(now);
+	let before = pod_of(&row)?;
+	let (pod, commands) = before.schedule_warm_stop(stop_at, now);
 	store_warm(tx, row, &pod, &commands, now).await
 }
 

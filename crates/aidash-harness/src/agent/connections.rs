@@ -162,7 +162,11 @@ impl Executor<'_> {
 		}));
 		self.environment
 			.store()
-			.save_run(run, token, "execution.connection_waiting")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::ConnectionWaiting,
+			)
 			.await?;
 		Ok(None)
 	}
@@ -211,7 +215,11 @@ impl Executor<'_> {
 		}));
 		self.environment
 			.store()
-			.save_run(run, token, "execution.connection_waiting")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::ConnectionWaiting,
+			)
 			.await
 	}
 
@@ -309,7 +317,6 @@ impl Executor<'_> {
 			});
 		}
 		run.recovery.connection_wait = None;
-		run.error = None;
 		Ok(true)
 	}
 }

@@ -14,7 +14,7 @@ use crate::{
 		},
 		workspaces::repositories::scratch,
 	},
-	authorization::access::Access,
+	authorization::{access::Access, identity::SubjectIdentity},
 	config::ScratchOperatorPolicy,
 	store::Store,
 };
@@ -33,8 +33,8 @@ use aidash_application::{
 use aidash_domain::{RunMetadata, scratch::ScratchSpace};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _,
+	Alias, Condition, Expr, ExprTrait as _, IntoIden as _, JoinType, Order, PostgresQueryBuilder,
+	Query, QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use std::{ops::ControlFlow, sync::Arc};
@@ -87,6 +87,56 @@ pub(crate) async fn has_prepared_command(
 		.is_some())
 }
 
+/// Distinct from every other advisory lock namespace in the server.
+const RUN_REVOCATION_LOCK: i64 = 2_101_001;
+
+/// Take the lock `function` names on whether `run` is revoked, until the
+/// transaction ends. A Run without a revocation has no row to lock, so both
+/// sides take this lock: exclusively to revoke, shared by a transaction that
+/// commits work for the Run only while it is not revoked.
+async fn lock_revocation(
+	executor: impl crate::database::native::Executor,
+	function: &'static str,
+	run: Uuid,
+) -> NativeResult<()> {
+	let key = SimpleExpr::FunctionCall(
+		"hashtextextended".into_iden(),
+		vec![
+			Expr::value(run.to_string()).into(),
+			Expr::value(RUN_REVOCATION_LOCK).into(),
+		],
+	);
+	crate::database::native::query(
+		&Query::select()
+			.expr(SimpleExpr::FunctionCall(function.into_iden(), vec![key]))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(executor)
+	.await?;
+	Ok(())
+}
+
+/// Keep `run` from being revoked until the transaction ends. Read
+/// [`run_revoked`] after it: a revocation that committed first is seen then,
+/// and a later one waits.
+async fn hold_unrevoked(
+	executor: impl crate::database::native::Executor,
+	run: Uuid,
+) -> NativeResult<()> {
+	// lock-wait: a revocation holds it for one insert.
+	lock_revocation(executor, "pg_advisory_xact_lock_shared", run).await
+}
+
+/// Wait for every transaction that is committing work for `run`, before the
+/// revocation is recorded. Taken first in its transaction.
+pub(super) async fn lock_to_revoke(
+	executor: impl crate::database::native::Executor,
+	run: Uuid,
+) -> NativeResult<()> {
+	// lock-wait: every shared holder keeps it for one short transaction.
+	lock_revocation(executor, "pg_advisory_xact_lock", run).await
+}
+
 /// Whether the Read Recheck has marked this Run revoked (ADR 0136). A marked
 /// Run starts nothing new in the Pod, so a call after the stop cannot slip in.
 async fn run_revoked(
@@ -121,16 +171,246 @@ async fn abort_placement<T>(
 	})
 }
 
+/// Who a Run's Scratch Space work acts for. Phase 1 checks it under the
+/// caller's authority transaction. Work done with no transaction open is
+/// recorded only by a transaction that holds it again (ADR 0255 §4): between
+/// the two, the starter can lose the Scratch Space, the credential or the Run
+/// can be revoked, and the Space can be wiped.
+#[derive(Clone)]
+pub(crate) struct RunAuthority {
+	identity: SubjectIdentity,
+	/// The delegation chain the Run acts for.
+	subjects: Vec<String>,
+	/// The Deployment the authority was checked on.
+	deployment: String,
+	run: RunMetadata,
+	/// The worker the work is done for; `None` for the server's own work.
+	lease: Option<Lease>,
+}
+
+/// A worker's lease of a Run, and the Stint open under it.
+#[derive(Clone, Copy)]
+struct Lease {
+	token: Uuid,
+	stint: Option<Uuid>,
+}
+
+/// How often a Run row another transaction holds is tried again, and the pause
+/// between two tries.
+const LEASE_TRIES: usize = 40;
+const LEASE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+impl std::fmt::Debug for RunAuthority {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("RunAuthority")
+			.field("run", &self.run.id)
+			.finish_non_exhaustive()
+	}
+}
+
+impl RunAuthority {
+	pub(crate) fn of(access: &Access, run: &RunMetadata) -> Self {
+		Self {
+			identity: access.identity.clone(),
+			subjects: access.subjects.clone(),
+			deployment: access.node_id.clone(),
+			run: run.clone(),
+			lease: None,
+		}
+	}
+
+	/// The same authority for a worker that holds the Run under `token`, with
+	/// `stint` open: work of a worker that lost either is refused.
+	pub(crate) fn leased(self, token: Uuid, stint: Option<Uuid>) -> Self {
+		Self {
+			lease: Some(Lease { token, stint }),
+			..self
+		}
+	}
+
+	/// Phase 1 checked again in `tx`, which keeps it true until it ends. It
+	/// covers, in the order they are locked: the policy and the credential, the
+	/// Run's current grant with `thread.read` for its whole delegation chain,
+	/// the absence of a revocation, the worker's lease, the Run's binding and
+	/// the Scratch Space. Everything the Run records about work done outside a
+	/// transaction commits behind it: a placement, a mount and a Stint Rebase.
+	///
+	/// Returns the Space, whose identity and wipe generation the caller
+	/// compares with what its work was done for. Called before `tx` locks
+	/// anything else, because it waits behind a change of the policy.
+	pub(crate) async fn hold(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+	) -> NativeResult<ScratchSpace> {
+		let snapshot = self.identity.lock_saved(tx).await?;
+		let policy = tx.pool().dashboard_policy();
+		crate::apps::identity::models::DashboardExecutionOrigin::require_current(
+			&mut **tx,
+			self.run.id,
+			policy.as_ref(),
+			aidash_application::ports::accounts::Recheck::WithinT,
+		)
+		.await?;
+		let mut access = Access::borrow(tx, &self.deployment, None, &self.identity, snapshot);
+		access.subjects.clone_from(&self.subjects);
+		self.hold_grant(&mut access).await?;
+		hold_unrevoked(&mut **access.tx, self.run.id).await?;
+		if let Some(lease) = self.lease {
+			self.hold_lease(&mut access, lease).await?;
+		}
+		let space = usable_space(&mut access, &self.run, space_refused).await?;
+		access.finish_borrow().await?;
+		Ok(space)
+	}
+
+	/// The Run's grant, or its admission when another Home owns the Run, still
+	/// names this chain, and everyone on it may read the Thread.
+	async fn hold_grant(&self, access: &mut Access) -> NativeResult<()> {
+		if self.run.is_local(&self.deployment) {
+			crate::apps::execution::repositories::node_cancellations::require_run_open(
+				&mut **access.tx,
+				self.run.id,
+			)
+			.await?;
+			aidash_application::authorization::execution::hold_worker(
+				&mut crate::bootstrap::execution_grant_scope(access),
+				&self.deployment,
+				&self.run,
+			)
+			.await?;
+		} else {
+			crate::apps::identity::repositories::peer_admission::hold_admitted(access, &self.run)
+				.await?;
+		}
+		if access.subjects != self.subjects {
+			return Err(NativeError::Forbidden);
+		}
+		Ok(())
+	}
+
+	/// The worker still holds the Run: its lease runs, nobody stopped the Run
+	/// and its Stint is open. A takeover waits until the transaction ends. The
+	/// row is never waited for in the database, since its holder may want what
+	/// this transaction holds; a renewal of the lease is over in a moment.
+	async fn hold_lease(&self, access: &mut Access, lease: Lease) -> NativeResult<()> {
+		let mut held = Query::select();
+		held.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
+			.and_where(Expr::col("lease_owner").eq(Expr::value(lease.token)))
+			// The transaction can have waited since it began.
+			.and_where(crate::apps::execution::models::RunLease::live_now(
+				"task_executions",
+			))
+			.and_where(Expr::col("control").eq("ACTIVE"));
+		if let Some(stint) = lease.stint {
+			held.and_where(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from("stints")
+					.and_where(Expr::col("id").eq(Expr::value(stint)))
+					.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
+					.and_where(Expr::col("ended_at").is_null())
+					.to_owned(),
+			));
+		}
+		let locked = held
+			.clone()
+			.lock(reinhardt::query::LockType::NoKeyUpdate)
+			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
+			.to_string(PostgresQueryBuilder);
+		let held = held.to_string(PostgresQueryBuilder);
+		for _ in 0..LEASE_TRIES {
+			if crate::database::native::query_scalar::<Uuid>(&locked)
+				.scalar_optional(&mut **access.tx)
+				.await?
+				.is_some()
+			{
+				return Ok(());
+			}
+			if crate::database::native::query_scalar::<Uuid>(&held)
+				.scalar_optional(&mut **access.tx)
+				.await?
+				.is_none()
+			{
+				return Err(NativeError::Conflict("worker lease lost".into()));
+			}
+			tokio::time::sleep(LEASE_PAUSE).await;
+		}
+		Err(NativeError::TransactionPending)
+	}
+}
+
+/// The Run's open Stint.
+pub(crate) async fn open_stint(
+	executor: impl crate::database::native::Executor,
+	run: Uuid,
+) -> NativeResult<Option<Uuid>> {
+	crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("stints")
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("ended_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(executor)
+	.await
+}
+
+/// The refusal of a Scratch Space for callers that do not say why: only a
+/// file call explains it to the Agent.
+pub(crate) fn space_refused(_: Uuid, _: &'static str) -> Error {
+	Error::Forbidden
+}
+
+/// The Scratch Space `run` may work in now, held for use until the transaction
+/// of `access` ends: the Run is not revoked, and its starter may use the Space
+/// bound to it, on the Run's Node.
+async fn usable_space(
+	access: &mut Access,
+	run: &RunMetadata,
+	denied: fn(Uuid, &'static str) -> Error,
+) -> Result<ScratchSpace> {
+	let (space_id, starter) = scratch::run_binding(access, run).await?;
+	let tenant = access.identity.tenant.clone();
+	if run_revoked(&mut **access.tx, &tenant, run.id).await? {
+		return Err(denied(run.id, "the Run was revoked"));
+	}
+	let space = scratch::hold_for_use(&mut **access.tx, &tenant, space_id)
+		.await?
+		.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
+	if !space.may_use(&starter) {
+		return Err(denied(
+			run.id,
+			"the Run starter cannot use the Scratch Space",
+		));
+	}
+	if space.node != run.node {
+		return Err(denied(
+			run.id,
+			"the Scratch Space belongs to a different Node",
+		));
+	}
+	Ok(space)
+}
+
 /// Allocate `task`'s Pod in `space`, each attempt in a transaction of its
 /// own. An attempt that inherits a ready Checkpoint Tree rolls back and the
-/// tree is prepared before the next one, with no transaction open (ADR 0239
+/// tree is prepared before the next one, with no transaction open (ADR 0255
 /// §2c). A wait is recorded and returned as the error the caller reports.
-async fn place(
+/// `settings` are those of `space` as it was admitted; each attempt holds
+/// `authority` and reads the Space again, since the Run can lose it and its
+/// budget can change while a tree is prepared.
+#[allow(clippy::too_many_arguments)] // Each argument is one placement input.
+pub(in crate::apps::execution::repositories) async fn place(
 	store: &Store,
+	authority: &RunAuthority,
 	policy: &ScratchOperatorPolicy,
 	space: &ScratchSpace,
 	tenant: &str,
 	task: Uuid,
+	image: &str,
 	settings: &mut ExecutionPodSettings,
 ) -> NativeResult<TaskPlacement> {
 	let mut attempts = task_pods::inherit::Attempts::default();
@@ -142,6 +422,14 @@ async fn place(
 				.control_pool
 				.begin(&TenancyScope::tenant(tenant)?)
 				.await?;
+			let current = authority.hold(&mut placement_tx).await?;
+			if current.id != space.id || current.wipe_generation != space.wipe_generation {
+				return Err(NativeError::Conflict(
+					"SCRATCH_CONTEXT_CHANGED: the Run's Scratch Space or its wipe generation changed before the Task Pod was placed. Call the tool again."
+						.into(),
+				));
+			}
+			*settings = pod_settings(&current, tenant, policy, image)?;
 			// The Runner sizes the Pod's requests from this; an existing Pod gets
 			// the current policy even though only a new placement stores it.
 			let effective =
@@ -168,7 +456,7 @@ async fn place(
 					placement_tx.commit().await?;
 					return Ok(Attempt::Done(binding));
 				}
-				Ok(Err(PlacementWait::Inherit(preparation))) if may_prepare => {
+				Ok(Err(PlacementWait::Prepare(preparation))) if may_prepare => {
 					placement_tx.rollback().await?;
 					return Ok(Attempt::Prepare(preparation));
 				}
@@ -214,10 +502,11 @@ async fn place(
 	}
 }
 
-/// Place `task`'s Pod in `space`, or find its placement when `allocate` is
-/// false, and issue the Run's credential. Allocation can prepare an
-/// inherited tree between attempts, so a caller that allocates holds no
-/// transaction (ADR 0239 §4).
+/// Place `task`'s Pod in `space` for `allocate`, or find its placement without
+/// one, and issue the Run's credential. Allocation can prepare an inherited
+/// tree between attempts, so a caller that allocates holds no transaction
+/// (ADR 0255 §4).
+#[allow(clippy::too_many_arguments)] // Each argument is one placement input.
 async fn context(
 	store: &Store,
 	policy: &ScratchOperatorPolicy,
@@ -225,7 +514,7 @@ async fn context(
 	tenant: &str,
 	run: Uuid,
 	task: Uuid,
-	allocate: bool,
+	allocate: Option<&RunAuthority>,
 ) -> NativeResult<(PodContext, TaskPlacement)> {
 	let image = &store
 		.capabilities
@@ -235,8 +524,18 @@ async fn context(
 		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
 		.image;
 	let mut settings = pod_settings(space, tenant, policy, image)?;
-	let binding = if allocate {
-		place(store, policy, space, tenant, task, &mut settings).await?
+	let binding = if let Some(authority) = allocate {
+		place(
+			store,
+			authority,
+			policy,
+			space,
+			tenant,
+			task,
+			image,
+			&mut settings,
+		)
+		.await?
 	} else {
 		let mut tx = store
 			.control_pool
@@ -300,13 +599,14 @@ async fn context(
 	))
 }
 
-/// Phase 1 of reaching a Run's Task Pod (ADR 0239 §4), checked under the
+/// Phase 1 of reaching a Run's Task Pod (ADR 0255 §4), checked under the
 /// caller's authority transaction: the Run is not revoked, and its starter
 /// may use the Scratch Space bound to it, on this Node.
 #[derive(Clone)]
 pub(crate) struct Admitted {
 	policy: ScratchOperatorPolicy,
 	space: ScratchSpace,
+	authority: RunAuthority,
 	tenant: String,
 	run: Uuid,
 	task: Uuid,
@@ -323,6 +623,23 @@ impl std::fmt::Debug for Admitted {
 }
 
 impl Admitted {
+	/// Place for `authority` instead of the one phase 1 was checked under: the
+	/// same Run, held by a worker for the Stint it is starting.
+	pub(crate) fn held_by(self, authority: RunAuthority) -> Self {
+		Self { authority, ..self }
+	}
+
+	/// Place for the worker that runs `run`, under the lease and the Stint it
+	/// has now. A Run no worker leases has neither to check.
+	async fn for_worker(self, access: &mut Access, run: &RunMetadata) -> NativeResult<Self> {
+		let Some(token) = run.lease_owner else {
+			return Ok(self);
+		};
+		let stint = open_stint(&mut **access.tx, run.id).await?;
+		let authority = self.authority.clone().leased(token, stint);
+		Ok(self.held_by(authority))
+	}
+
 	/// Phase 2: place the Task's Pod and issue the Run's credential. The
 	/// calling task holds no transaction: inheriting a checkpoint's tree
 	/// reads and stages blobs between placement attempts.
@@ -335,7 +652,7 @@ impl Admitted {
 			&self.tenant,
 			self.run,
 			self.task,
-			true,
+			Some(&self.authority),
 		)
 		.await?;
 		Ok(Placed {
@@ -363,6 +680,11 @@ impl Placed {
 	/// The placed Pod, for work that runs before phase 3.
 	pub(crate) fn context(&self) -> &PodContext {
 		&self.context
+	}
+
+	/// What was placed.
+	pub(crate) fn placement(&self) -> &TaskPlacement {
+		&self.binding
 	}
 
 	/// Phase 3, under the caller's re-entered authority, where `admitted` is
@@ -399,7 +721,7 @@ impl Placed {
 	}
 }
 
-/// Work a Scratch Space call runs with no transaction open (ADR 0239 §4).
+/// Work a Scratch Space call runs with no transaction open (ADR 0255 §4).
 /// The owner of the authority transaction releases it, runs the work, and
 /// calls again with what the work returned.
 pub(crate) enum OutsideWork {
@@ -458,31 +780,12 @@ async fn admit(
 		return Ok(None);
 	}
 	let policy = policy(store)?;
-	let mut services = scratch::NativeScratchServices { policy: &policy };
-	let (space_id, starter) = services.run_binding_metadata(access, run).await?;
-	let tenant = access.identity.tenant.clone();
-	if run_revoked(&mut **access.tx, &tenant, run.id).await? {
-		return Err(denied(run.id, "the Run was revoked"));
-	}
-	let space = scratch::hold_for_use(&mut **access.tx, &tenant, space_id)
-		.await?
-		.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
-	if !space.may_use(&starter) {
-		return Err(denied(
-			run.id,
-			"the Run starter cannot use the Scratch Space",
-		));
-	}
-	if space.node != run.node {
-		return Err(denied(
-			run.id,
-			"the Scratch Space belongs to a different Node",
-		));
-	}
+	let space = usable_space(access, run, denied).await?;
 	Ok(Some(Admitted {
 		policy,
 		space,
-		tenant,
+		authority: RunAuthority::of(access, run),
+		tenant: access.identity.tenant.clone(),
 		run: run.id,
 		task: run.task_id,
 	}))
@@ -509,10 +812,19 @@ pub(crate) async fn browser_credential(
 		.unwrap_or_default()
 }
 
+/// Who has a Run's Task Pod placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placer {
+	/// The worker that leases the Run: each placement holds its lease.
+	Worker,
+	/// The server, for work that outlives the step that started it.
+	Server,
+}
+
 /// The Pod a Run's tools reach, from the Scratch Space bound to the Run as it
 /// is now, placed if it has none. None when this Deployment has no Runner.
 ///
-/// Placement runs with no transaction open (ADR 0239 §4): phase 1 is checked
+/// Placement runs with no transaction open (ADR 0255 §4): phase 1 is checked
 /// under `access`, which is suspended while the Pod is placed and rejoined
 /// to check it again. An `access` that cannot release its transaction (one
 /// inherited under a lease that stays open, or one lent a caller's) returns
@@ -523,9 +835,13 @@ pub(crate) async fn tool_context(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<PodContext>> {
-	tool_context_rejoining(store, access, run, async |access: &mut Access| {
-		access.rejoin(store).await.map_err(Into::into)
-	})
+	tool_context_rejoining(
+		store,
+		access,
+		run,
+		Placer::Server,
+		async |access: &mut Access| access.rejoin(store).await.map_err(Into::into),
+	)
 	.await
 }
 
@@ -535,11 +851,15 @@ pub(crate) async fn tool_context_rejoining(
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
+	placer: Placer,
 	rejoin: impl AsyncFnOnce(&mut Access) -> Result<()>,
 ) -> Result<Option<PodContext>> {
-	let Some(admitted) = admit(store, access, run, |_, _| Error::Forbidden).await? else {
+	let Some(mut admitted) = admit(store, access, run, space_refused).await? else {
 		return Ok(None);
 	};
+	if placer == Placer::Worker {
+		admitted = admitted.for_worker(access, run).await?;
+	}
 	if !access.owns_transaction() {
 		return Err(outside(OutsideWork::Place(Box::new(admitted))));
 	}
@@ -555,7 +875,7 @@ pub(crate) async fn admit_tool(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<Admitted>> {
-	admit(store, access, run, |_, _| Error::Forbidden).await
+	admit(store, access, run, space_refused).await
 }
 
 /// Phase 3 of [`tool_context`], for a caller that runs the phases itself:
@@ -566,7 +886,7 @@ pub(crate) async fn recheck_placed(
 	run: &RunMetadata,
 	placed: &Placed,
 ) -> Result<PodContext> {
-	let again = admit(store, access, run, |_, _| Error::Forbidden)
+	let again = admit(store, access, run, space_refused)
 		.await?
 		.ok_or_else(no_runner)?;
 	placed.recheck(access, &again).await
@@ -588,7 +908,9 @@ pub(crate) async fn context_under_lease(
 	};
 	match placed {
 		Some(OutsideDone::Placed(placed)) => placed.recheck(access, &admitted).await.map(Some),
-		Some(OutsideDone::Read(_)) | None => Err(outside(OutsideWork::Place(Box::new(admitted)))),
+		Some(OutsideDone::Read(_)) | None => Err(outside(OutsideWork::Place(Box::new(
+			admitted.for_worker(access, run).await?,
+		)))),
 	}
 }
 
@@ -603,14 +925,20 @@ pub(crate) async fn settle_file_context(
 	let Some(admitted) = admit(store, access, run, denied).await? else {
 		return Ok(None);
 	};
-	let (context, _) = context(
-		store,
-		&admitted.policy,
-		&admitted.space,
-		&admitted.tenant,
-		admitted.run,
-		admitted.task,
-		false,
+	// The lookup and the Pod's credentials use their own connections while this
+	// authority holds the Space. They must not wait on what it holds (ADR 0220,
+	// #1847).
+	let (context, _) = crate::database::native::beside(
+		"tool_pod_context",
+		context(
+			store,
+			&admitted.policy,
+			&admitted.space,
+			&admitted.tenant,
+			admitted.run,
+			admitted.task,
+			None,
+		),
 	)
 	.await?;
 	Ok(Some(context))
@@ -632,7 +960,7 @@ pub(crate) async fn recheck_attachment_space(
 ) -> Result<()> {
 	use crate::apps::execution::repositories::egress_credentials;
 
-	let current = settle_file_context(store, access, run, |_, _| Error::Forbidden)
+	let current = settle_file_context(store, access, run, space_refused)
 		.await?
 		.ok_or(aidash_application::Error::Forbidden)?;
 	if pod.scratch_space_id() != current.scratch_space_id() {
@@ -688,7 +1016,12 @@ pub(crate) async fn inspection_context(
 	if !space.may_use(&starter) || space.node != run.node {
 		return Err(NativeError::Forbidden.into());
 	}
-	let (context, _) = context(store, &policy, &space, &tenant, run.id, target, false).await?;
+	// The lookup must not wait on what this authority holds (ADR 0220, #1847).
+	let (context, _) = crate::database::native::beside(
+		"inspection_pod_context",
+		context(store, &policy, &space, &tenant, run.id, target, None),
+	)
+	.await?;
 	Ok(context)
 }
 
@@ -717,16 +1050,18 @@ pub(crate) async fn working_directory(
 	))
 }
 
-/// The Scratch Space whose Execution Pod a Run's tools use.
-pub(crate) async fn run_space(
+/// The Scratch Space a Run's tools read and its wipe generation, once the Run
+/// may use it as it may to have its Pod placed there. `None` when this
+/// Deployment has no Runner.
+pub(crate) async fn readable_space(
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
-) -> Result<Uuid> {
-	let policy = policy(store)?;
-	let mut services = scratch::NativeScratchServices { policy: &policy };
-	let (space_id, _) = services.run_binding_metadata(access, run).await?;
-	Ok(space_id)
+	denied: fn(Uuid, &'static str) -> Error,
+) -> Result<Option<(Uuid, i64)>> {
+	Ok(admit(store, access, run, denied)
+		.await?
+		.map(|admitted| (admitted.space.id, admitted.space.wipe_generation)))
 }
 
 /// Stop a Live preview, a Background process of its Run in the Execution Pod.
@@ -824,6 +1159,8 @@ async fn active_command_run(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	op: &PodOperation,
 ) -> NativeResult<bool> {
+	// Before the Run row, as `RunAuthority::hold` takes them.
+	hold_unrevoked(&mut *tx, op.run_id).await?;
 	let active = crate::database::native::query_scalar::<Uuid>(
 		&Query::select()
 			.column("id")
@@ -947,6 +1284,11 @@ impl PodOperationRepository for Repository<'_> {
 			// This background attempt has released its read transaction.
 			task_pods::cluster::largest_free_bytes(self.store).await;
 		}
+		let authority = if operation.state == "prepared" {
+			Some(self.saved_authority(operation).await?)
+		} else {
+			None
+		};
 		let (result, _) = context(
 			self.store,
 			&policy,
@@ -954,7 +1296,7 @@ impl PodOperationRepository for Repository<'_> {
 			&operation.tenant,
 			operation.run_id,
 			task,
-			operation.state == "prepared",
+			authority.as_ref(),
 		)
 		.await?;
 		Ok(result)
@@ -1011,6 +1353,31 @@ impl PodOperationRepository for Repository<'_> {
 }
 
 impl Repository<'_> {
+	/// The authority that admitted a prepared command. Its Pod can be placed
+	/// long after that, so the placement holds it again.
+	async fn saved_authority(&self, op: &PodOperation) -> NativeResult<RunAuthority> {
+		use aidash_application::ports::capabilities::reconciliation::OperationReconciliationRepository as _;
+		let snapshot = self.snapshot(op.id).await?;
+		let run = self
+			.store
+			.run(&TenancyScope::tenant(&snapshot.tenant)?, snapshot.run_id)
+			.await?
+			.metadata();
+		Ok(RunAuthority {
+			identity: SubjectIdentity {
+				http_session: None,
+				credential_id: snapshot.credential_id,
+				tenant: snapshot.tenant,
+				subject: snapshot.principal,
+			},
+			subjects: serde_json::from_value(snapshot.subjects)?,
+			deployment: self.store.deployment.as_str().to_owned(),
+			run,
+			// The command outlived the step that prepared it.
+			lease: None,
+		})
+	}
+
 	/// A parked command outlived its original permission check. Rebuild the
 	/// operation identity and check the Run, Binding, remote Tool list, and
 	/// the current Space membership. No transaction spans placement or ensure.
@@ -1031,7 +1398,7 @@ impl Repository<'_> {
 		{
 			return Err(NativeError::Conflict("stale prepared command".into()));
 		}
-		let identity = crate::authorization::identity::SubjectIdentity {
+		let identity = SubjectIdentity {
 			http_session: None,
 			credential_id: snapshot.credential_id,
 			tenant: snapshot.tenant,
@@ -1042,6 +1409,8 @@ impl Repository<'_> {
 			access.subjects = serde_json::from_value(snapshot.subjects)?;
 			let mut check = access.rechecking(op.run_id);
 			let run = check.run_for_action(op.run_id).await?;
+			// Before the Scratch Space, as `RunAuthority::hold` takes them.
+			hold_unrevoked(&mut **check.tx, op.run_id).await?;
 			if super::remote_tools::withdrawn(check.tx.as_mut(), run.id, &op.kind).await?
 				|| run_revoked(&mut **check.tx, &op.tenant, op.run_id).await?
 			{
@@ -1532,10 +1901,10 @@ pub(crate) async fn capacity_wait_with_live(
 		PlacementWait::Budget => (WaitKind::Budget, None, None),
 		PlacementWait::Cluster(reason) => (WaitKind::Cluster, Some(reason), None),
 		PlacementWait::Checkpoint(pinned) => (WaitKind::Checkpoint, None, pinned),
-		// A tree the caller could not prepare again: it waits on that
-		// checkpoint like any other.
-		PlacementWait::Inherit(preparation) => {
-			(WaitKind::Checkpoint, None, Some(preparation.checkpoint()))
+		// Files the caller could not prepare again: the Task waits like any
+		// other, on the checkpoint they come from when they have one.
+		PlacementWait::Prepare(preparation) => {
+			(WaitKind::Checkpoint, None, preparation.checkpoint())
 		}
 	};
 	let wait = if kind == WaitKind::Checkpoint {
@@ -1558,7 +1927,7 @@ pub(crate) async fn capacity_wait_with_live(
 		.unwrap_or_default();
 	let limit = policy.task_pods.capacity_wait();
 	// A pinned checkpoint that is still being captured or built is progress,
-	// not a shortage: its waiter is not bounced (ADR 0239 §3c). The wait's
+	// not a shortage: its waiter is not bounced (ADR 0255 §3c). The wait's
 	// clock restarted when it became a checkpoint wait, so the deadline
 	// applies afresh once that checkpoint stops.
 	let progressing = pinned.is_some() && waits::checkpoint_progressing(tx, task).await?;

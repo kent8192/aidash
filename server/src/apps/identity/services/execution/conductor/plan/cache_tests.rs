@@ -357,6 +357,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 			queue: "items".into(),
 			tasks: BTreeMap::from([("item-1".into(), item1_task)]),
 			budget_refused: false,
+			thread: None,
 		},
 	)
 	.await;
@@ -386,6 +387,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 			queue: "items".into(),
 			tasks: BTreeMap::from([("item-2".into(), item2_task)]),
 			budget_refused: false,
+			thread: None,
 		},
 	)
 	.await;
@@ -425,6 +427,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 						secrets: Default::default(),
 					},
 					role_prompt: None,
+					external_agent: None,
 				},
 			)]),
 			limits: Default::default(),
@@ -1553,8 +1556,16 @@ async fn binding_snapshot_cache_reuses_and_verifies_run_tenant_node_thread(
 	let bs_key = binding_snapshot_key(
 		&BindingIdentity {
 			deployment: fx.deployment.clone(),
-			cell: "default".into(),
-			placement_generation: 0,
+			placement: super::journal::fetch_targets(
+				&mut *tx_uncomm,
+				&fx.deployment,
+				&[fx.subnode_a],
+			)
+			.await
+			.unwrap()[&fx.subnode_a]
+				.identity
+				.placement
+				.clone(),
 			tenant: "acme".into(),
 			node: fx.node.clone(),
 			thread_id: fx.subnode_a,
@@ -1596,4 +1607,130 @@ async fn binding_snapshot_cache_reuses_and_verifies_run_tenant_node_thread(
 		"deleted Run must be rejected even with warm L1+L2"
 	);
 	tx_after.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case(false, false, "context_unreducible")]
+#[case(true, false, "context_unreducible")]
+#[case(false, true, "external_agent_allowance")]
+#[case(true, true, "external_agent_allowance")]
+#[tokio::test]
+async fn task_plan_reads_open_interventions_even_on_a_warm_journal(
+	#[future] database: DatabaseFixture,
+	#[case] queued: bool,
+	#[case] allowance: bool,
+	#[case] expected: &str,
+) {
+	let fx = setup_plan_fixture(database.await, Arc::new(JournalCache::in_memory_default())).await;
+	let (entry, thread, task) = if queued {
+		(
+			"task-a",
+			fx.subnode_a,
+			create_member_task(&fx.store, &fx.scope, fx.subnode_a, "Queue participant").await,
+		)
+	} else {
+		("task-b", fx.subnode_b, fx.member_task_b)
+	};
+	let id = Uuid::new_v4();
+	let owner = Uuid::new_v4();
+	let pool = fx.store.pool.fixture_driver();
+	let pending = json!({"state_version":1,"data":json!(aidash_domain::RunState::default())["data"],"recovery":aidash_domain::RecoveryState::default()});
+	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,context,pending,revision,lease_owner,ledger_worker_ready) VALUES ($1,'acme',$2,$3,$4,$5,'worker','1.0.0','READY',$6,$7,1,$8,true)")
+		.bind(id).bind(task).bind(thread).bind(&fx.node).bind(format!("{}/{}",fx.deployment,fx.node))
+		.bind(json!(crate::context::Context::default())).bind(pending).bind(owner).execute(pool).await.unwrap();
+	sqlx::query(
+		"INSERT INTO run_leases (tenant,run_id,owner,until) VALUES ('acme',$1,$2,now()+interval '5 min')",
+	)
+	.bind(id)
+	.bind(owner)
+	.execute(pool)
+	.await
+	.unwrap();
+	let stream = Stream {
+		tenant: "acme".into(),
+		node: fx.node.clone(),
+		card: thread,
+		subnode: thread,
+	};
+	let change = if queued {
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let team = super::journal::read(&mut *tx, thread)
+			.await
+			.unwrap()
+			.unwrap();
+		let attempt = team.state.queues["items"].state.items["item-2"].attempts;
+		tx.commit().await.unwrap();
+		Change::ItemParticipantBound {
+			queue: "items".into(),
+			item: "item-2".into(),
+			attempt,
+			participant: "worker".into(),
+			task,
+			run: Some(id),
+			external_agent: None,
+		}
+	} else {
+		Change::RunBound {
+			participant: "worker".into(),
+			run: id,
+		}
+	};
+	append_committed(&fx.store, &fx.scope, &stream, "bind-participant", change).await;
+	let before = read_plan_view(&fx.store, &fx.alice, fx.conductor_thread)
+		.await
+		.unwrap();
+	assert!(
+		before["plan"]["entries"][entry]["members"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|m| m["intervention"].is_null())
+	);
+	let mut run = fx.store.run(&fx.scope, id).await.unwrap();
+	if allowance {
+		run.state = aidash_domain::RunState::Waiting(Box::new(
+			aidash_domain::WaitingState::ExternalAgentAllowance {
+				resets_at: None,
+				resume: Default::default(),
+			},
+		));
+		fx.store
+			.save_run(
+				&fx.scope,
+				&run,
+				owner,
+				aidash_domain::run_state::RunEventKind::WaitingForExternalAgentAllowance,
+			)
+			.await
+			.unwrap();
+	} else {
+		fx.store
+			.pause_for_context_execution(
+				&run,
+				owner,
+				aidash_domain::context::recovery::Failure::ContextUnreducible,
+			)
+			.await
+			.unwrap();
+	}
+	let after = read_plan_view(&fx.store, &fx.alice, fx.conductor_thread)
+		.await
+		.unwrap();
+	if queued {
+		assert_eq!(
+			queue_progress_for(&after, entry),
+			(1, 1, 1),
+			"paused Attempts retain the slot"
+		);
+	}
+	let participant = after["plan"]["entries"][entry]["members"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|m| m["task_id"] == json!(task))
+		.expect("visible participant");
+	let intervention = &participant["intervention"];
+	assert_eq!(intervention["kind"], expected, "{after}");
+	assert_eq!(intervention.as_object().unwrap().len(), 5);
+	assert!(intervention.get("detail").is_none());
 }

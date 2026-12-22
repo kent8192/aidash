@@ -1,4 +1,4 @@
-//! Checkpoint Tree materialization through `lifecycle::next` (ADR 0239 §3).
+//! Checkpoint Tree materialization through `lifecycle::next` (ADR 0255 §3).
 use super::*;
 
 const C1: Uuid = Uuid::from_u128(11);

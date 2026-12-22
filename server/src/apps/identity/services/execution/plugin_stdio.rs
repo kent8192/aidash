@@ -83,15 +83,18 @@ impl StdioHost {
 		access.require(&resource, "tool.invoke").await
 	}
 
-	/// The Run's Scratch Space, whose Pod holds the live data.
+	/// The Run's Scratch Space, whose Pod holds the live data, while the Run
+	/// may still use it.
 	async fn space(&self, access: &mut Access) -> crate::Result<Uuid> {
-		crate::apps::execution::repositories::operations::pods::run_space(
+		crate::apps::execution::repositories::operations::pods::readable_space(
 			&self.store,
 			access,
 			&self.run.metadata(),
+			crate::apps::execution::repositories::operations::pods::space_refused,
 		)
-		.await
-		.map_err(Into::into)
+		.await?
+		.map(|(space, _)| space)
+		.ok_or(crate::Error::Forbidden)
 	}
 
 	async fn authorize_data(&self, pod: &StdioPod) -> Result<()> {
@@ -131,7 +134,7 @@ impl StdioPluginHost for StdioHost {
 						&mut access,
 						&self.run.metadata(),
 						outside.as_ref(),
-						|_, _| aidash_application::Error::Forbidden,
+						pods::space_refused,
 					)
 					.await?;
 					if let Some(context) = &context {

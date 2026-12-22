@@ -1,4 +1,4 @@
-//! The Materializer through its database seam (ADR 0239 §3b, §5): a saved
+//! The Materializer through its database seam (ADR 0255 §3b, §5): a saved
 //! checkpoint's archive derives into one tree, requests coalesce, a crash or
 //! a lost command converges on the same tree, a long derivation keeps its
 //! claim through the heartbeat without holding the Layer, a full Tenant
@@ -7,10 +7,11 @@
 use super::super::{
 	bases, fold, outbox, preservation, snapshot,
 	snapshot::tests::{finish, member},
-	tests::machines::{Rig, observed, started},
+	tests::machines::{Lost, Rig, observed, started},
 	waits,
 };
 use super::*;
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::apps::execution::{
 	models::task_pods::TaskLayerCommand,
 	test_database::{DatabaseFixture, database},
@@ -217,14 +218,17 @@ async fn forget_layer(rig: &Rig, layer: Uuid, placed: &TaskPlacement) {
 	tx.commit().await.unwrap();
 }
 
+/// Claim the command that is due first, as a worker does.
+async fn claim_due(rig: &Rig, timing: Timing) -> Option<Claimed> {
+	let (command, _) = claim::peek(&rig.store).await.unwrap()?;
+	claim::claim(&rig.store, command, timing).await.unwrap()
+}
+
 /// Claim the due command and build its tree, stopping before Phase C.
 async fn mid_flight(rig: &Rig, timing: Timing) -> (Claimed, construct::Built) {
 	let (_stop, stopping) = watch::channel(false);
 	let permit = snapshot::spool_permit(1 << 20).await.unwrap();
-	let claimed = claim::claim(&rig.store, permit.bytes(), timing)
-		.await
-		.unwrap()
-		.expect("the command is due");
+	let claimed = claim_due(rig, timing).await.expect("the command is due");
 	let built = construct::run(
 		&rig.store,
 		&claimed,
@@ -250,20 +254,7 @@ async fn drop_lifecycle_commands(rig: &Rig) {
 
 /// Store `bytes` as a durable archive blob.
 async fn store_archive(rig: &Rig, bytes: &[u8]) -> Digest {
-	let digest = sha(bytes);
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	bases::store_content(
-		&rig.store,
-		&mut tx,
-		"acme",
-		digest,
-		bytes.len() as u64,
-		Box::pin(std::io::Cursor::new(bytes.to_vec())),
-	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-	digest
+	fixtures::store_blobs(&rig.store, "acme", [bytes.to_vec()]).await[0]
 }
 
 /// Save a copy of `layer` whose archive is `bytes`, as the outbox's snapshot
@@ -379,12 +370,12 @@ async fn version_exists(rig: &Rig, id: Uuid) -> bool {
 	versions(rig).await.iter().any(|row| row.id == id)
 }
 
-/// Run due commands until none is left.
+/// Run due commands until none is left, then the Folds they unblocked.
 async fn drain(rig: &Rig) {
 	let (_stop, stopping) = watch::channel(false);
 	for _ in 0..16 {
 		if !once(&rig.store, FAST, &stopping).await.unwrap() {
-			return;
+			return super::super::events::folds(&rig.store).await.unwrap();
 		}
 	}
 	panic!("the Materializer kept finding work");
@@ -401,19 +392,7 @@ async fn loose_version(rig: &Rig, files: &[(&str, &[u8])]) -> SpaceBaseVersion {
 	for (path, bytes) in files {
 		manifest.insert((*path).to_owned(), store_archive(rig, bytes).await);
 	}
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	let version = bases::version(
-		&rig.store,
-		&mut tx,
-		"acme",
-		rig.space,
-		&aidash_domain::scratch::space_base::SpaceBaseManifest::new(manifest).unwrap(),
-		false,
-	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-	version
+	fixtures::store_version(&rig.store, "acme", rig.space, manifest, false).await
 }
 
 async fn set_retained_limit(rig: &Rig, limit: Option<i64>) {
@@ -494,7 +473,7 @@ async fn a_saved_checkpoint_derives_the_tree_a_live_hand_off_builds(
 		.await
 		.unwrap();
 	let members = spool.members().await.unwrap();
-	let restore = spool.restore_bytes().await.unwrap();
+	let restore = snapshot::restore_bytes(&members).unwrap();
 	let live = fold::derive_release(spool, members, work, layout)
 		.await
 		.unwrap();
@@ -830,10 +809,7 @@ async fn coalesced_requests_a_crash_and_a_lost_command_converge_on_one_tree(
 	};
 	let (_stop, stopping) = watch::channel(false);
 	let permit = snapshot::spool_permit(1 << 20).await.unwrap();
-	let claimed = claim::claim(&rig.store, permit.bytes(), short)
-		.await
-		.unwrap()
-		.expect("the command is due");
+	let claimed = claim_due(&rig, short).await.expect("the command is due");
 	let built = construct::run(
 		&rig.store,
 		&claimed,
@@ -950,6 +926,158 @@ async fn concurrent_workers_on_identical_archives_share_one_tree(
 	);
 }
 
+/// A worker claims only the command it prepared for. Two workers that saw the
+/// same archive beyond the spool budget do not fail the archive behind it,
+/// which one of them would otherwise claim without any reservation.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_worker_claims_only_the_archive_it_reserved_for(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (_, layer) = running_layer(&rig).await;
+	let oversized = save_copy(&rig, layer, &archive(b"oversized"), true).await;
+	let small = save_copy(&rig, layer, &archive(b"small"), true).await;
+	request(&rig, layer, oversized).await;
+	request(&rig, layer, small).await;
+	let pool = rig.store.pool.fixture_driver();
+	sqlx::query("UPDATE execution_layer_checkpoints SET archive_bytes = $1 WHERE id = $2")
+		.bind(i64::try_from(snapshot::spool_capacity()).unwrap() + 1)
+		.bind(oversized)
+		.execute(pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE execution_task_layer_commands SET next_attempt_at = now() - interval '1 minute' WHERE checkpoint_id = $1",
+	)
+	.bind(oversized)
+	.execute(pool)
+	.await
+	.unwrap();
+
+	let (first, _) = claim::peek(&rig.store).await.unwrap().unwrap();
+	let (second, _) = claim::peek(&rig.store).await.unwrap().unwrap();
+	assert_eq!(first, second, "both workers see the oversized archive");
+	let claimed = claim::claim(&rig.store, first, FAST)
+		.await
+		.unwrap()
+		.expect("the first worker claims it");
+	assert_eq!(claimed.checkpoint, oversized);
+	assert!(
+		claim::claim(&rig.store, second, FAST)
+			.await
+			.unwrap()
+			.is_none(),
+		"the second worker takes nothing else in its place"
+	);
+
+	// It looks again, and builds the archive behind.
+	drain(&rig).await;
+	ready(&rig, small).await;
+	assert_eq!(
+		checkpoint(&rig, layer, small)
+			.await
+			.materialization_attempts,
+		0
+	);
+}
+
+/// A claim that another worker of this process took over stays renewed when
+/// the first worker stops, or only now registers its lapsed claim, and a late
+/// recovery of the same lost command does not end it.
+#[rstest::rstest]
+#[case::the_first_worker_stops(false)]
+#[case::the_first_worker_starts_late(true)]
+#[tokio::test]
+async fn a_taken_over_claim_outlives_its_first_worker_and_a_late_recovery(
+	#[future] database: DatabaseFixture,
+	#[case] late: bool,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (_, layer) = running_layer(&rig).await;
+	let id = save_copy(&rig, layer, &archive(b"takeover"), true).await;
+	request(&rig, layer, id).await;
+	let expire_in = async |rig: &Rig, seconds: i32| {
+		sqlx::query(
+			"UPDATE execution_task_layer_commands SET claim_expires_at = clock_timestamp() + make_interval(secs => $1) WHERE checkpoint_id = $2",
+		)
+		.bind(f64::from(seconds))
+		.bind(id)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	};
+	let old = claim_due(&rig, FAST).await.expect("the command is due");
+	let old_heartbeat = (!late).then(|| claim::Heartbeat::start(&old));
+	expire_in(&rig, -1).await;
+	let new = claim_due(&rig, FAST)
+		.await
+		.expect("the lapsed claim is due");
+	let new_heartbeat = claim::Heartbeat::start(&new);
+	drop(old_heartbeat);
+	let late_heartbeat = late.then(|| claim::Heartbeat::start(&old));
+
+	// The second of two maintenance passes that both saw the command gone.
+	let now = lifecycle::clock(Utc::now());
+	rig.step(
+		layer,
+		Event::MaterializationRequeued { checkpoint: id },
+		now,
+	)
+	.await;
+	assert_eq!(claim_of(&rig, id).await.unwrap().0, Some(new.token));
+
+	expire_in(&rig, 5).await;
+	claim::renew(&rig.store, FAST).await.unwrap();
+	let (token, expires) = claim_of(&rig, id).await.unwrap();
+	assert_eq!(token, Some(new.token));
+	assert!(
+		expires.unwrap() > Utc::now() + chrono::Duration::seconds(15),
+		"the heartbeat still extends the live claim"
+	);
+	assert!(!new_heartbeat.lost().load(Ordering::Acquire));
+	if let Some(late) = late_heartbeat {
+		assert!(
+			late.lost().load(Ordering::Acquire),
+			"the lapsed claim is told that it is lost"
+		);
+	}
+}
+
+/// Neither a full disk nor a database that refuses a connection says anything
+/// about the archive, so neither spends its attempts.
+#[rstest::rstest]
+#[case::disk(crate::Error::Io(std::io::ErrorKind::StorageFull.into()), true)]
+#[case::pool(crate::Error::Database(sqlx::Error::PoolTimedOut), false)]
+fn a_shortage_is_never_an_archive_failure(#[case] error: crate::Error, #[case] blocked: bool) {
+	let failure = Failure::classify(error, MaterializationErrorKind::Archive);
+	assert_eq!(
+		matches!(failure, Failure::Blocked(_)),
+		blocked,
+		"{failure:?}"
+	);
+	assert_eq!(matches!(failure, Failure::Busy(_)), !blocked, "{failure:?}");
+}
+
+/// A stored archive that stops delivering spends an attempt, so a store that
+/// never delivers it ends the tree instead of keeping its consumers waiting. A
+/// Runner that takes its resources back spends none.
+#[rstest::rstest]
+#[case::stored_archive(crate::Error::Io(std::io::ErrorKind::TimedOut.into()), true)]
+#[case::runner_release(crate::Error::Unavailable("the Runner went away".into()), false)]
+fn a_stalled_stored_archive_spends_an_attempt(#[case] error: crate::Error, #[case] counted: bool) {
+	let failure = Failure::classify(error, MaterializationErrorKind::Archive);
+	assert_eq!(
+		matches!(
+			failure,
+			Failure::Failed(MaterializationErrorKind::Transient, _)
+		),
+		counted,
+		"{failure:?}"
+	);
+	assert_eq!(matches!(failure, Failure::Busy(_)), !counted, "{failure:?}");
+}
+
 /// Where a gated read waits.
 #[derive(Default)]
 struct Gate {
@@ -1008,7 +1136,7 @@ impl BlobStore for GatedArchive {
 		tenant: &str,
 		digest: Digest,
 		size: u64,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 		input: aidash_application::ports::blob_store::BlobReader,
 	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
 		self.inner
@@ -1020,7 +1148,7 @@ impl BlobStore for GatedArchive {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
 		if digest == self.gated {
@@ -1035,7 +1163,7 @@ impl BlobStore for GatedArchive {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<bool> {
 		self.inner.exists_at(io, tenant, digest, generation).await
 	}
@@ -1044,7 +1172,7 @@ impl BlobStore for GatedArchive {
 		io: aidash_application::ports::blob_store::OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<()> {
 		self.inner.delete_at(io, tenant, digest, generation).await
 	}
@@ -1142,10 +1270,7 @@ async fn a_long_materialization_keeps_its_claim_without_holding_the_layer(
 		"the heartbeat renewed the claim"
 	);
 	assert!(
-		claim::claim(&rig.store, u64::MAX, timing)
-			.await
-			.unwrap()
-			.is_none(),
+		claim_due(&rig, timing).await.is_none(),
 		"no other worker can take a renewed claim"
 	);
 	assert!(matches!(tree(&rig, held).await, read::TreeStatus::Pending));
@@ -1373,9 +1498,56 @@ async fn a_checkpoint_wait_progresses_only_while_its_tree_is_pending(
 
 	request(&rig, layer, id).await;
 	assert!(progressing(&rig).await, "the tree is pending");
+	// The waiter's Run backs off before it tries its placement again.
+	let run = rig.leased(waiter).await.run;
+	sqlx::query(
+		"WITH released AS (DELETE FROM run_leases WHERE run_id = $1)
+		 UPDATE task_executions SET lease_owner = NULL,
+		 pending = pending || jsonb_build_object('recovery', jsonb_build_object('retry',
+		 jsonb_build_object('count', 0, 'at', clock_timestamp() + interval '30 seconds')))
+		 WHERE id = $1",
+	)
+	.bind(run)
+	.execute(rig.store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	let due = async |rig: &Rig| {
+		sqlx::query_scalar::<_, bool>(
+			"SELECT (pending #>> '{recovery,retry,at}')::timestamptz <= clock_timestamp() FROM task_executions WHERE id = $1",
+		)
+		.bind(run)
+		.fetch_one(rig.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+
+	// An attempt that finishes after another worker took its claim over says
+	// nothing to the waiter: the successor's tree is still pending.
+	let (old, built) = mid_flight(&rig, FAST).await;
+	sqlx::query(
+		"UPDATE execution_task_layer_commands SET claim_expires_at = clock_timestamp() - interval '1 second' WHERE checkpoint_id = $1",
+	)
+	.bind(id)
+	.execute(rig.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let new = claim_due(&rig, FAST)
+		.await
+		.expect("the lapsed claim is due");
+	conclude(&rig.store, &old, Ok(built), FAST).await.unwrap();
+	assert!(progressing(&rig).await, "the successor still builds it");
+	assert!(!due(&rig).await, "the waiter keeps its backoff");
+	assert_eq!(claim_of(&rig, id).await.unwrap().0, Some(new.token));
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	claim::release(&mut *tx, &new, Duration::ZERO)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
 
 	drain(&rig).await;
 	assert!(!progressing(&rig).await, "the tree is ready");
+	assert!(due(&rig).await, "the ready tree ends the waiter's backoff");
 	assert_ne!(task, waiter);
 }
 
@@ -1402,6 +1574,7 @@ async fn a_snapshot_pins_the_ancestor_and_patch_its_provenance_names(
 	.await
 	.unwrap();
 	let seen = rig.rows(layer).await.layer;
+	let capture = lifecycle::Capture::of(&seen, placed.fence.task_generation);
 
 	preservation::pin_inputs(&rig.store, &seen, placed.fence)
 		.await
@@ -1439,6 +1612,32 @@ async fn a_snapshot_pins_the_ancestor_and_patch_its_provenance_names(
 		.await
 		.expect_err("a moved Layer is not pinned from a stale read");
 	assert!(matches!(refused, crate::Error::Conflict(_)), "{refused:?}");
+
+	// The finished copy is recorded against the versions it was taken from,
+	// not the ones the Layer moved to.
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let rows = lifecycle::load(&mut tx, layer).await.unwrap().unwrap();
+	preservation::captured(
+		&mut tx,
+		&rows,
+		CheckpointKey::Copy(Uuid::new_v4()),
+		&sha(b"copy").to_string(),
+		&capture,
+	)
+	.await
+	.unwrap();
+	let verified = crate::apps::execution::models::task_pods::LayerCapture::objects()
+		.filter(crate::apps::execution::models::task_pods::LayerCapture::field_layer_id().eq(layer))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|row| row.kind == "verified")
+		.expect("the copy is recorded");
+	tx.commit().await.unwrap();
+	assert_eq!(verified.space_ancestor_id, Some(ancestor.id));
+	assert_eq!(verified.patch_version_id, Some(patch.id));
 }
 
+mod consumers;
 mod inheritance;

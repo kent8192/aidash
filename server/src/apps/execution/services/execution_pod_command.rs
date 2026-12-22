@@ -186,7 +186,7 @@ async fn try_place(
 		reservation.commit().await?;
 	}
 	// A Task that inherits a ready Checkpoint Tree needing blob work is
-	// placed again once that work ran outside every transaction (ADR 0239 §4).
+	// placed again once that work ran outside every transaction (ADR 0255 §4).
 	let mut attempts = task_pods::inherit::Attempts::default();
 	let placed = loop {
 		let prepared = attempts.prepared();
@@ -215,7 +215,7 @@ async fn try_place(
 						tx.commit().await?;
 						return Ok(Attempt::Done(Ok((binding, settings))));
 					}
-					Err(PlacementWait::Inherit(preparation)) if may_prepare => {
+					Err(PlacementWait::Prepare(preparation)) if may_prepare => {
 						tx.rollback().await?;
 						return Ok(Attempt::Prepare(preparation));
 					}

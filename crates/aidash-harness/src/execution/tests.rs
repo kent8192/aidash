@@ -3,6 +3,7 @@ use aidash_application::{
 	Error,
 	ports::ExecutionRecoveryStore,
 	recovery::{AuthorityFailure, ExecutionFailure},
+	task_group::{DisposalHold, current_disposal_hold, current_drain_supervisor},
 };
 use aidash_domain::{
 	RecoveryState, Run, RunControl, RunMetadata, RunState, StateVersion, ThinkingState,
@@ -29,6 +30,10 @@ struct Leases {
 	blocked_renewal: Option<Arc<tokio::sync::Notify>>,
 	/// Told about every renewal from the renewal's own task.
 	renewed: Option<std::sync::mpsc::Sender<()>>,
+	/// Runs the blocked renewal on its own isolated task, as the server does,
+	/// and hands out that task's hold, which stands for its rollback.
+	rollback: Mutex<Option<tokio::sync::oneshot::Sender<DisposalHold>>>,
+	panics: bool,
 }
 fn base_leases() -> Leases {
 	Leases {
@@ -39,6 +44,8 @@ fn base_leases() -> Leases {
 		times: Mutex::new(vec![]),
 		blocked_renewal: None,
 		renewed: None,
+		rollback: Mutex::new(None),
+		panics: false,
 	}
 }
 #[fixture]
@@ -57,6 +64,27 @@ impl WorkerLeases for Leases {
 		self.times.lock().unwrap().push(Instant::now());
 		if let Some(renewed) = &self.renewed {
 			let _ = renewed.send(());
+		}
+		assert!(!self.panics, "renewal panicked");
+		let rollback = self.rollback.lock().unwrap().take();
+		if let (Some(rollback), Some(entered)) = (rollback, self.blocked_renewal.clone()) {
+			let owner = current_drain_supervisor().expect("the step's owner reaches a renewal");
+			return try_spawn_independent_root(
+				|_| {},
+				CleanupOwner::AbortUnder(owner),
+				None,
+				move |_| {
+					Box::pin(async move {
+						let _ = rollback.send(current_disposal_hold().unwrap());
+						entered.notify_one();
+						std::future::pending().await
+					})
+				},
+			)
+			.unwrap()
+			.join()
+			.await
+			.value;
 		}
 		if let Some(entered) = &self.blocked_renewal {
 			let _guard = PendingRenewal(self.trace.clone());
@@ -133,9 +161,8 @@ impl Scope {
 				ledger_worker_ready: true,
 				control_revision: 0,
 				control_source: Default::default(),
-				error: None,
+				causes: Default::default(),
 				lease_owner: Some(Uuid::nil()),
-				lease_until: None,
 				updated_at: chrono::Utc::now(),
 			},
 		}
@@ -153,13 +180,18 @@ impl ExecutionRecoveryStore for Scope {
 		self.trace.lock().unwrap().push("recover");
 		Ok(Some(self.run.clone()))
 	}
-	async fn save(&self, run: &Run, _: Uuid, event: &str) -> Result<()> {
+	async fn save(
+		&self,
+		run: &Run,
+		_: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert!(
 			self.outage || self.lease_lost,
 			"authority failures must pause"
 		);
 		assert_eq!(run.recovery.lease_recoveries, 0);
-		assert_eq!(event, "execution.retrying");
+		assert_eq!(event, aidash_domain::run_state::RunEventKind::Retrying);
 		self.trace.lock().unwrap().push("save");
 		Ok(())
 	}
@@ -168,7 +200,7 @@ impl ExecutionRecoveryStore for Scope {
 		run: &Run,
 		token: Uuid,
 		reason: &str,
-		event: &str,
+		event: aidash_application::recovery::Pause,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		assert_eq!(
@@ -181,7 +213,10 @@ impl ExecutionRecoveryStore for Scope {
 			reason.ends_with(": an authority check refused this step"),
 			"{reason}"
 		);
-		assert_eq!(event, "execution.authorization_blocked");
+		assert_eq!(
+			event.event(),
+			aidash_domain::run_state::RunEventKind::AuthorizationBlocked
+		);
 		self.trace.lock().unwrap().push("pause");
 		Ok(())
 	}
@@ -566,9 +601,8 @@ async fn terminal_delivery_drains_a_burst_without_per_run_sleep(leases: Arc<Leas
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		})
 		.collect();
@@ -831,7 +865,7 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: A
 	);
 }
 
-// ADR 0239 section 4: the lease heartbeat runs on its own isolated task.
+// ADR 0255 section 4: the lease heartbeat runs on its own isolated task.
 
 /// A permanent renewal failure cancels the step and reaches the caller.
 #[rstest]
@@ -847,7 +881,9 @@ async fn fatal_renewal_error_cancels_the_step_and_propagates(leases: Arc<Leases>
 		.renewals
 		.lock()
 		.unwrap()
-		.push_back(Err(Error::Forbidden));
+		.push_back(Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		)));
 	let supervisor = DrainSupervisor::new(1);
 	let outcome = keepalive_under(
 		&supervisor,
@@ -858,7 +894,7 @@ async fn fatal_renewal_error_cancels_the_step_and_propagates(leases: Arc<Leases>
 		3,
 	)
 	.await;
-	assert!(matches!(outcome, Err(Error::Forbidden)));
+	assert!(matches!(outcome, Err(Error::ForbiddenBecause(_))));
 	assert!(dropped.load(Ordering::Acquire), "the step was cancelled");
 	assert_eq!(supervisor.active_count(), 0);
 	assert_eq!(*leases.trace.lock().unwrap(), ["renew"]);
@@ -869,7 +905,7 @@ async fn fatal_renewal_error_cancels_the_step_and_propagates(leases: Arc<Leases>
 /// left registered with the cleanup owner.
 #[rstest]
 #[case::committed(Ok(7))]
-#[case::failed(Err(Error::Forbidden))]
+#[case::failed(Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed)))]
 #[tokio::test(start_paused = true)]
 async fn finished_step_cancels_and_joins_its_heartbeat_before_returning(
 	#[case] outcome: Result<i32>,
@@ -903,6 +939,94 @@ async fn finished_step_cancels_and_joins_its_heartbeat_before_returning(
 		["renew", "step-done", "renew-cancelled"]
 	);
 	assert_eq!(supervisor.active_count(), 0);
+}
+
+/// The step's end does not reach recovery while a renewal's own database task
+/// still rolls back: the heartbeat is gone, but the write it started is not.
+#[tokio::test(start_paused = true)]
+async fn finished_step_waits_for_the_rollback_of_a_cancelled_renewal() {
+	let entered = Arc::new(tokio::sync::Notify::new());
+	let (rollback, rolling_back) = tokio::sync::oneshot::channel();
+	let leases = Arc::new(Leases {
+		blocked_renewal: Some(entered.clone()),
+		rollback: Mutex::new(Some(rollback)),
+		..base_leases()
+	});
+	let work = async move {
+		entered.notified().await;
+		Err::<(), _>(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		))
+	};
+	let run = leases.run;
+	let mut parent = Box::pin(keepalive(work, leases, run, Uuid::nil(), 3));
+	assert!(
+		tokio::time::timeout(Duration::from_secs(5), &mut parent)
+			.await
+			.is_err(),
+		"recovery must wait for the renewal's rollback"
+	);
+	drop(rolling_back.await.unwrap());
+	let completion = parent.await.unwrap();
+	assert!(matches!(
+		completion,
+		Completion::Completed(Err(Error::ForbiddenBecause(_)))
+	));
+}
+
+/// An ended heartbeat decides the outcome even when the step finishes in the
+/// same poll that it was cancelled in.
+#[rstest]
+#[case::lost(Ok(false))]
+#[case::fatal(Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_finishing_beside_a_failed_renewal_is_not_completed(#[case] renewal: Result<bool>) {
+	let lost = renewal.is_ok();
+	let leases = Arc::new(base_leases());
+	leases.renewals.lock().unwrap().push_back(renewal);
+	let supervisor = DrainSupervisor::new(1);
+	let heartbeat = supervisor.clone();
+	let work = async move {
+		// Keep this one poll running until the heartbeat task has ended.
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		while heartbeat.active_count() > 0 {
+			assert!(std::time::Instant::now() < deadline, "the heartbeat ended");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		Ok(())
+	};
+	let run = leases.run;
+	let outcome = keepalive_under(&supervisor, work, leases, run, Uuid::nil(), 3).await;
+	if lost {
+		assert!(matches!(outcome, Ok(Completion::Lost)));
+	} else {
+		assert!(matches!(outcome, Err(Error::ForbiddenBecause(_))));
+	}
+}
+
+/// A panicking renewal cancels a step that would otherwise wait for ever, and
+/// the panic reaches the caller.
+#[tokio::test(start_paused = true)]
+async fn a_panicking_renewal_cancels_the_step() {
+	let dropped = Arc::new(AtomicBool::new(false));
+	let probe = Probe(dropped.clone());
+	let leases = Arc::new(Leases {
+		panics: true,
+		..base_leases()
+	});
+	let work = async move {
+		let _probe = probe;
+		std::future::pending::<Result<()>>().await
+	};
+	let run = leases.run;
+	let outcome = tokio::time::timeout(
+		Duration::from_secs(30),
+		AssertUnwindSafe(keepalive(work, leases, run, Uuid::nil(), 3)).catch_unwind(),
+	)
+	.await
+	.expect("the step must not outlive its heartbeat");
+	assert!(outcome.is_err());
+	assert!(dropped.load(Ordering::Acquire));
 }
 
 /// Cancelling the parent aborts the heartbeat child; the surviving cleanup
@@ -990,9 +1114,8 @@ fn claimed_run(id: Uuid) -> RunMetadata {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	}
 }

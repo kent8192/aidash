@@ -8,7 +8,7 @@ use crate::{
 		execution::repositories::{operations::pods, subnodes::require_writable, task_pods},
 		identity::repositories::subnodes::{Creation, Management},
 	},
-	authorization::{Authorization, access::Access, identity::SubjectIdentity},
+	authorization::{access::Access, identity::SubjectIdentity},
 	database::native::{self, Pool, Transaction},
 	federation::Federation,
 };
@@ -98,9 +98,11 @@ struct Queue {
 	rig: Rig,
 	federation: Federation,
 	observer: Pool,
-	/// Who the reader's Run acts for: a real credential, which placement
-	/// checks again when the Tool's transaction comes back (ADR 0239 §4).
+	/// Who the reader's Run acts for: a real credential and grant, which
+	/// placement checks again in its own transaction and when the Tool's comes
+	/// back (ADR 0255 §4).
 	identity: SubjectIdentity,
+	subjects: Vec<String>,
 	subnode: SubnodeId,
 	creator: Uuid,
 	reader: RunMetadata,
@@ -174,21 +176,10 @@ impl Queue {
 			.await;
 		let reader = rig.store.run(&rig.scope, run).await.unwrap().metadata();
 		let sibling = running(&rig.store, &rig.scope, thread, None).await.id;
-		let credential = Authorization {
-			pool: rig.store.pool.clone(),
-		}
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap()
-		.credential;
-		let identity = SubjectIdentity {
-			http_session: None,
-			credential_id: credential.id,
-			tenant: "acme".into(),
-			subject: "alice".into(),
-		};
+		let (identity, subjects) = super::super::machines::grant(&rig.store, &reader).await;
 		Self {
 			identity,
+			subjects,
 			rig,
 			federation,
 			observer: db.pool().await,
@@ -215,10 +206,18 @@ impl Queue {
 			.unwrap()
 	}
 
-	async fn tool(&self) -> Access {
+	/// The authority the reader's Run acts under: its grant's credential and
+	/// subjects, which a placement compares with the stored grant.
+	async fn caller(&self) -> Access {
 		let mut access = Access::begin(&self.rig.store, &self.identity)
 			.await
 			.unwrap();
+		access.subjects.clone_from(&self.subjects);
+		access
+	}
+
+	async fn tool(&self) -> Access {
+		let mut access = self.caller().await;
 		require_writable(access.tx.native_mut(), self.reader.thread_id)
 			.await
 			.unwrap();
@@ -317,13 +316,15 @@ async fn file_settlement_reads_the_same_fence_while_dispatch_waits_for_the_tool(
 			assert_eq!(queue.sibling_status().await, TaskStatus::Running);
 			// Settlement (allocate=false) must not request placement or
 			// depend on the Space writer that is waiting for our shared row.
-			let pod =
-				pods::settle_file_context(&queue.rig.store, &mut tool, &queue.reader, |_, _| {
-					aidash_application::Error::Forbidden
-				})
-				.await
-				.unwrap()
-				.unwrap();
+			let pod = pods::settle_file_context(
+				&queue.rig.store,
+				&mut tool,
+				&queue.reader,
+				pods::space_refused,
+			)
+			.await
+			.unwrap()
+			.unwrap();
 			assert_eq!(pod.runtime.execution_fence(), Some(placed.fence));
 			tool.finish(Ok(())).await.unwrap();
 			lock.await.unwrap();
@@ -456,8 +457,9 @@ async fn place_meanwhile(
 		store,
 		&mut tool,
 		&queue.reader,
+		pods::Placer::Worker,
 		async |access: &mut Access| {
-			// Placement ran with the tool's transaction committed (ADR 0239 §4).
+			// Placement ran with the tool's transaction committed (ADR 0255 §4).
 			assert!(
 				!access.tx.is_active(),
 				"placement ran under the tool's transaction"
@@ -470,6 +472,44 @@ async fn place_meanwhile(
 	.await
 	.map_err(Error::from);
 	tool.finish(result).await
+}
+
+/// An administrator lowers the Space's budget after the call was admitted and
+/// before its Pod is placed: placement judges the budget as it is then.
+#[rstest::rstest]
+#[tokio::test]
+async fn placement_judges_the_budget_the_space_has_when_it_places(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let queue = Queue::new(&db, StubState::default()).await;
+	timeout(WATCHDOG, async {
+		let store = &queue.rig.store;
+		let mut tool = queue.tool().await;
+		let admitted = pods::admit_tool(store, &mut tool, &queue.reader)
+			.await
+			.unwrap()
+			.expect("this Deployment runs Pods");
+		tool.suspend().await.unwrap();
+		sqlx::query(
+			"UPDATE scratch_space_settings SET settings = jsonb_set(settings, '{capacity_bytes}', $1) WHERE space_id = $2",
+		)
+		.bind(serde_json::json!(1_u64 << 30))
+		.bind(queue.rig.space)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+		let refused = admitted.place(store).await.map(drop);
+
+		assert!(
+			matches!(&refused, Err(Error::Invalid(reason)) if reason.contains("cannot fit one Task Pod")),
+			"{refused:?}"
+		);
+		assert_eq!(queue.fence(queue.reader.task_id).await, None);
+	})
+	.await
+	.expect("placement did not finish");
 }
 
 /// Placement releases the tool's transaction; the Run revoked while the Pod
@@ -493,7 +533,7 @@ async fn a_run_revoked_while_its_pod_is_placed_is_refused_on_return(
 		})
 		.await;
 		assert!(
-			matches!(result, Err(Error::Forbidden)),
+			matches!(&result, Err(error) if error.is_forbidden()),
 			"a revoked Run is refused: {:?}",
 			result.err()
 		);

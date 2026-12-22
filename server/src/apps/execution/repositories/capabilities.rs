@@ -30,7 +30,7 @@ pub(crate) struct Admission<'a> {
 	pub(crate) run: &'a Run,
 	pub(crate) area: &'a mut Area,
 	/// What the owner of `access`'s transaction ran outside it for this
-	/// admission (ADR 0239 §4).
+	/// admission (ADR 0255 §4).
 	pub(crate) outside: Option<super::operations::pods::OutsideDone>,
 }
 impl From<Shell> for ShellRequest {
@@ -287,6 +287,14 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			model: operation.result["model"].as_str().map(str::to_owned),
 			materials,
 		})
+	}
+	async fn external_agent_credential_generation(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64> {
+		super::external_agent_profiles::credential_generation_for(self.access, harness)
+			.await
+			.map_err(Into::into)
 	}
 	async fn verified_health(&mut self, python: bool) -> Result<()> {
 		operations::verified_health(self.store, python)

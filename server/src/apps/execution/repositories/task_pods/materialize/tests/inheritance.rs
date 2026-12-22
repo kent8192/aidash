@@ -1,4 +1,4 @@
-//! The Checkpoint Tree consumers through their database seam (ADR 0239 §2c,
+//! The Checkpoint Tree consumers through their database seam (ADR 0255 §2c,
 //! §3c, §4): a child or a retry adopts a ready tree by version id, with every
 //! blob read outside a transaction and no archive read; a waiter keeps the
 //! capture it pinned; a tree that will never be built fails the inheritance
@@ -6,7 +6,14 @@
 //! without being asked for again; a Stowed Layer's read waits for its tree;
 //! and the uninstalled patch and unrepresentable members behave as a live
 //! hand-off's do.
-use super::super::super::{PlacementWait, record_layer_source, tests::place_inheriting, view};
+use super::super::super::{
+	PlacementWait, record_layer_source,
+	tests::{
+		counting::{Counting, Op, counted as counted_store, unlocked_while_held},
+		place_inheriting,
+	},
+	view,
+};
 use super::*;
 use crate::{
 	apps::execution::{
@@ -16,178 +23,25 @@ use crate::{
 	authorization::access::Access,
 	config::ScratchOperatorPolicy,
 };
-use aidash_application::ports::{
-	blob_store::{BlobReader, OutsideIo, PutResult, StagedBlob, StorageGeneration},
-	capabilities::{execution_pod::ExecutionPodSettings, files::ScratchSource},
+use aidash_application::{
+	capabilities::files::ScratchQuery,
+	ports::capabilities::{
+		execution_pod::ExecutionPodSettings,
+		files::{Limits, ScratchSource},
+	},
 };
 use aidash_domain::scratch::lifecycle::CheckpointState;
 use reinhardt::query::{Expr, PostgresQueryBuilder, Query};
 use serde_json::json;
-use std::{
-	collections::HashSet,
-	sync::{
-		Mutex,
-		atomic::{AtomicUsize, Ordering},
-	},
-};
-
-/// A blob store that records every digest read, counts writes, and counts
-/// calls made while the calling task held a database transaction.
-struct Counting {
-	inner: Arc<dyn BlobStore>,
-	reads: Mutex<Vec<Digest>>,
-	writes: AtomicUsize,
-	under_transaction: AtomicUsize,
-}
-
-impl Counting {
-	fn note(&self) {
-		if crate::database::provider_io::open() != 0 {
-			self.under_transaction.fetch_add(1, Ordering::SeqCst);
-		}
-	}
-	fn read(&self, digest: Digest) {
-		self.note();
-		self.reads.lock().unwrap().push(digest);
-	}
-	fn write(&self) {
-		self.note();
-		self.writes.fetch_add(1, Ordering::SeqCst);
-	}
-	fn was_read(&self, digest: Digest) -> bool {
-		self.reads.lock().unwrap().contains(&digest)
-	}
-	fn writes(&self) -> usize {
-		self.writes.load(Ordering::SeqCst)
-	}
-	fn under_transaction(&self) -> usize {
-		self.under_transaction.load(Ordering::SeqCst)
-	}
-}
-
-#[async_trait::async_trait]
-impl BlobStore for Counting {
-	async fn put_if_absent(
-		&self,
-		tenant: &str,
-		digest: Digest,
-		size: u64,
-		input: BlobReader,
-	) -> aidash_application::Result<PutResult> {
-		self.write();
-		self.inner.put_if_absent(tenant, digest, size, input).await
-	}
-	async fn get(
-		&self,
-		tenant: &str,
-		digest: Digest,
-		range: Option<std::ops::Range<u64>>,
-	) -> aidash_application::Result<Option<BlobReader>> {
-		self.read(digest);
-		self.inner.get(tenant, digest, range).await
-	}
-	async fn exists(&self, tenant: &str, digest: Digest) -> aidash_application::Result<bool> {
-		self.note();
-		self.inner.exists(tenant, digest).await
-	}
-	async fn delete(&self, tenant: &str, digest: Digest) -> aidash_application::Result<()> {
-		self.write();
-		self.inner.delete(tenant, digest).await
-	}
-	async fn delete_tenant(&self, tenant: &str) -> aidash_application::Result<()> {
-		self.write();
-		self.inner.delete_tenant(tenant).await
-	}
-	async fn put_if_absent_at(
-		&self,
-		io: OutsideIo<'_>,
-		tenant: &str,
-		digest: Digest,
-		size: u64,
-		generation: Option<StorageGeneration>,
-		input: BlobReader,
-	) -> aidash_application::Result<PutResult> {
-		self.write();
-		self.inner
-			.put_if_absent_at(io, tenant, digest, size, generation, input)
-			.await
-	}
-	async fn get_at(
-		&self,
-		io: OutsideIo<'_>,
-		tenant: &str,
-		digest: Digest,
-		generation: Option<StorageGeneration>,
-		range: Option<std::ops::Range<u64>>,
-	) -> aidash_application::Result<Option<BlobReader>> {
-		self.read(digest);
-		self.inner
-			.get_at(io, tenant, digest, generation, range)
-			.await
-	}
-	async fn exists_at(
-		&self,
-		io: OutsideIo<'_>,
-		tenant: &str,
-		digest: Digest,
-		generation: Option<StorageGeneration>,
-	) -> aidash_application::Result<bool> {
-		self.note();
-		self.inner.exists_at(io, tenant, digest, generation).await
-	}
-	async fn delete_at(
-		&self,
-		io: OutsideIo<'_>,
-		tenant: &str,
-		digest: Digest,
-		generation: Option<StorageGeneration>,
-	) -> aidash_application::Result<()> {
-		self.write();
-		self.inner.delete_at(io, tenant, digest, generation).await
-	}
-	async fn stage_stream_at(
-		&self,
-		io: OutsideIo<'_>,
-		tenant: &str,
-		input: BlobReader,
-	) -> aidash_application::Result<StagedBlob> {
-		self.write();
-		self.inner.stage_stream_at(io, tenant, input).await
-	}
-	async fn publish_staged_at(
-		&self,
-		io: OutsideIo<'_>,
-		staged: StagedBlob,
-		generation: StorageGeneration,
-	) -> aidash_application::Result<PutResult> {
-		self.write();
-		self.inner.publish_staged_at(io, staged, generation).await
-	}
-	async fn abort_staged_at(
-		&self,
-		io: OutsideIo<'_>,
-		staged: StagedBlob,
-	) -> aidash_application::Result<()> {
-		self.write();
-		self.inner.abort_staged_at(io, staged).await
-	}
-}
+use std::collections::HashSet;
 
 /// The Rig's store over a [`Counting`] view of its blob store.
-async fn counted(rig: &Rig) -> (Store, Arc<Counting>) {
-	let blobs = Arc::new(Counting {
-		inner: rig.store.capabilities.blob_store().await.unwrap(),
-		reads: Mutex::default(),
-		writes: AtomicUsize::new(0),
-		under_transaction: AtomicUsize::new(0),
-	});
-	let mut store = rig.store.clone();
-	store.capabilities = store.capabilities.clone().with_blob_store(blobs.clone());
-	(store, blobs)
+pub(super) async fn counted(rig: &Rig) -> (Store, Arc<Counting>) {
+	counted_store(&rig.store).await
 }
 
 /// Settings with room for a parent's Pod and several children's.
-fn roomy(rig: &Rig) -> ExecutionPodSettings {
+pub(super) fn roomy(rig: &Rig) -> ExecutionPodSettings {
 	let mut settings = rig.settings.clone();
 	settings.cpu = 8;
 	settings.memory_bytes = 32 << 30;
@@ -195,7 +49,7 @@ fn roomy(rig: &Rig) -> ExecutionPodSettings {
 	settings
 }
 
-async fn place(
+pub(super) async fn place(
 	store: &Store,
 	rig: &Rig,
 	task: Uuid,
@@ -222,7 +76,7 @@ async fn record_wait(rig: &Rig, task: Uuid, checkpoint: Option<Uuid>) {
 	tx.commit().await.unwrap();
 }
 
-async fn layer_row(rig: &Rig, task: Uuid) -> Option<TaskLayer> {
+pub(super) async fn layer_row(rig: &Rig, task: Uuid) -> Option<TaskLayer> {
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let row = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(task))
@@ -280,7 +134,7 @@ async fn past_deadline(
 }
 
 /// An archive whose upper wrote nothing under `work/`.
-fn home_only() -> Vec<u8> {
+pub(super) fn home_only() -> Vec<u8> {
 	let mut out = Vec::new();
 	member(&mut out, "home/.profile", b'0', b"export X=1\n", "");
 	finish(out)
@@ -295,7 +149,7 @@ fn with_device() -> Vec<u8> {
 }
 
 /// A running parent whose newest copy of `bytes` has a ready tree.
-async fn ready_parent(rig: &Rig, bytes: &[u8]) -> (Uuid, Uuid, read::ReadyTree) {
+pub(super) async fn ready_parent(rig: &Rig, bytes: &[u8]) -> (Uuid, Uuid, read::ReadyTree) {
 	let (parent, layer, _) = placed_layer(rig).await;
 	let id = save_copy(rig, layer, bytes, true).await;
 	request(rig, layer, id).await;
@@ -348,6 +202,66 @@ async fn children_adopt_a_ready_tree_by_version_id(#[future] database: DatabaseF
 		"no blob is read under a transaction"
 	);
 	assert_eq!(crate::database::provider_io::open(), 0);
+}
+
+/// A second checkpoint whose members are mostly stored already, over a slow
+/// object store (#2101): while its archive is being read nobody holds the
+/// Space, its Layers or its versions, no stored member is uploaded again, and
+/// the tree it publishes reads back complete.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_slow_archive_of_stored_members_locks_nothing_and_uploads_only_what_is_new(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (_, layer, _) = ready_parent(&rig, &archive(b"stored")).await;
+	let mut bytes = Vec::new();
+	member(&mut bytes, "work/a.txt", b'0', b"stored", "");
+	member(&mut bytes, "work/new.txt", b'0', b"new", "");
+	member(&mut bytes, "home/.profile", b'0', b"export X=1\n", "");
+	let bytes = finish(bytes);
+	let id = save_copy(&rig, layer, &bytes, true).await;
+	request(&rig, layer, id).await;
+	drop_lifecycle_commands(&rig).await;
+	let (store, blobs) = counted(&rig).await;
+	let held = blobs.hold(Op::ReadOf(sha(&bytes)));
+
+	let ran = unlocked_while_held(
+		&rig.store,
+		rig.space,
+		held,
+		async move {
+			let (_stop, stopping) = watch::channel(false);
+			once(&store, FAST, &stopping).await.unwrap()
+		},
+		async {
+			assert!(matches!(tree(&rig, id).await, read::TreeStatus::Pending));
+		},
+	)
+	.await;
+
+	assert!(ran, "the worker ran the command");
+	for stored in [b"stored".as_slice(), b"export X=1\n"] {
+		assert!(!blobs.was_put(sha(stored)), "a stored member is reused");
+	}
+	assert!(blobs.was_put(sha(b"new")), "a new member is uploaded");
+	assert_eq!(blobs.under_transaction(), 0);
+	let published = ready(&rig, id).await;
+	let durable = rig.store.capabilities.blob_store().await.unwrap();
+	let files = read::effective_work(durable.as_ref(), "acme", &published)
+		.await
+		.unwrap();
+	for contents in [b"stored".as_slice(), b"new"] {
+		let digest = sha(contents);
+		assert!(files.values().any(|file| *file == digest));
+		assert_eq!(
+			fold::blob(&rig.store, "acme", digest, 1 << 10)
+				.await
+				.unwrap(),
+			contents
+		);
+	}
 }
 
 /// Participants of one Work Queue item share its input: the first one placed
@@ -450,6 +364,20 @@ async fn a_child_keeps_the_capture_it_pinned_through_newer_copies(
 		save_copy(&rig, layer, &archive(b"third"), true).await,
 	];
 
+	// A shortage of room in between does not lose the pin.
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	waits::record(
+		&mut tx,
+		"acme",
+		rig.space,
+		child,
+		&settings,
+		None,
+		waits::WaitKind::Budget,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	assert_eq!(
 		waits_on(place(&rig.store, &rig, child, &settings).await.unwrap()),
 		Some(pinned),
@@ -487,7 +415,7 @@ async fn a_child_keeps_the_capture_it_pinned_through_newer_copies(
 
 /// The Layer of a failed Node Task, still placed and running, and the Task's
 /// retry under the same parent.
-async fn retried(rig: &Rig) -> (Uuid, Uuid) {
+pub(super) async fn retried(rig: &Rig) -> (Uuid, Uuid) {
 	let root = rig.task().await;
 	let failed = rig.child(root).await;
 	let (layer, placed) = rig.place(failed).await;
@@ -671,7 +599,7 @@ async fn a_paused_tree_is_waited_on_without_asking_again(#[future] database: Dat
 /// Stow a running Layer as the outbox and the Runner would, its copy an
 /// archive of `bytes`; `provenance` false leaves the copy without capture
 /// inputs. Returns the Stow copy's checkpoint.
-async fn stow(
+pub(super) async fn stow(
 	rig: &Rig,
 	layer: Uuid,
 	placed: &TaskPlacement,
@@ -756,24 +684,63 @@ async fn stow(
 		.id
 }
 
+/// A call of the file tool `name` on a saved tree.
+pub(super) fn query(name: &str, input: serde_json::Value) -> ScratchQuery {
+	let limits = Limits {
+		read_bytes: 1 << 20,
+		search_bytes: 1 << 20,
+		search_seconds: 5,
+	};
+	ScratchQuery::of(name, &input, limits).unwrap()
+}
+
+/// The search that lists every path.
+pub(super) fn listing() -> ScratchQuery {
+	query(
+		"file_search",
+		json!({"query": "", "mode": "path", "scope": "scratch"}),
+	)
+}
+
 /// One pass of a Scratch Space read of `layer`'s saved tree under a short
 /// Access transaction, as a tool's authority makes it.
-async fn read_pass(
+pub(super) async fn read_pass(
 	store: &Store,
 	layer: &TaskLayer,
+	query: &ScratchQuery,
 	drawn: Option<&OutsideDone>,
 ) -> crate::Result<ScratchSource> {
+	let asked = view::Asked {
+		query,
+		wipe_generation: 0,
+		drawn,
+	};
 	let mut access = Access::begin_subject(store, "acme", "alice", false)
 		.await
 		.unwrap();
-	let result = view::saved_layer(store, &mut access, layer, drawn)
+	let result = view::saved_layer(&mut access, layer, asked)
 		.await
 		.map_err(crate::Error::from);
 	access.finish(result).await
 }
 
+/// Both passes of a read of a saved tree that is ready: the answer and where
+/// it says it came from.
+pub(super) async fn read_saved(
+	store: &Store,
+	layer: &TaskLayer,
+	query: &ScratchQuery,
+) -> (serde_json::Value, serde_json::Value) {
+	let work = handed_back(read_pass(store, layer, query, None).await);
+	let drawn = work.run(store).await.unwrap();
+	match read_pass(store, layer, query, Some(&drawn)).await.unwrap() {
+		ScratchSource::Elsewhere { value, read, .. } => (value, read),
+		ScratchSource::Own => panic!("a Stowed Layer is read elsewhere"),
+	}
+}
+
 /// The work a first pass handed to the transaction's owner.
-fn handed_back(result: crate::Result<ScratchSource>) -> Box<OutsideWork> {
+pub(super) fn handed_back(result: crate::Result<ScratchSource>) -> Box<OutsideWork> {
 	match result {
 		Err(crate::Error::OutsideTransaction(work)) => work.into_work(),
 		Err(other) => panic!("expected work for the transaction's owner, got {other:?}"),
@@ -799,9 +766,9 @@ async fn a_stowed_read_waits_for_its_tree_then_reads_it(#[future] database: Data
 	));
 
 	for _ in 0..2 {
-		let work = handed_back(read_pass(&store, &row, None).await);
+		let work = handed_back(read_pass(&store, &row, &listing(), None).await);
 		let drawn = work.run(&store).await.unwrap();
-		match read_pass(&store, &row, Some(&drawn)).await {
+		match read_pass(&store, &row, &listing(), Some(&drawn)).await {
 			Err(crate::Error::TaskPodCapacityPending(pending)) => {
 				assert!(
 					pending.reason.contains("CHECKPOINT_TREE_PENDING"),
@@ -827,19 +794,18 @@ async fn a_stowed_read_waits_for_its_tree_then_reads_it(#[future] database: Data
 
 	drain(&rig).await;
 	ready(&rig, id).await;
-	let work = handed_back(read_pass(&store, &row, None).await);
-	let drawn = work.run(&store).await.unwrap();
-	match read_pass(&store, &row, Some(&drawn)).await.unwrap() {
-		ScratchSource::Elsewhere { read, .. } => {
-			assert_eq!(read["source"], "task_layer");
-			assert_eq!(read["task"], json!(task));
-		}
-		_ => panic!("a Stowed Layer is read elsewhere"),
-	}
+	let (listed, read) = read_saved(&store, &row, &listing()).await;
+	assert_eq!(read["source"], "task_layer");
+	assert_eq!(read["task"], json!(task));
+	let path = listed["matches"][0]["path"].as_str().unwrap();
+	// The contents are read outside too, and answered by a read that stands
+	// alone: the first pass of a second read would draw them again.
+	let (file, _) = read_saved(&store, &row, &query("file_read", json!({"path": path}))).await;
+	assert_eq!(file["content"], "stowed");
 	assert_eq!(
 		blobs.under_transaction(),
 		0,
-		"no blob is read under a transaction"
+		"no manifest and no content is read under a transaction"
 	);
 	assert_eq!(blobs.writes(), 0);
 }
@@ -855,12 +821,12 @@ async fn a_stowed_read_of_an_unbuildable_tree_fails(#[future] database: Database
 	let (task, layer, placed) = placed_layer(&rig).await;
 	let id = stow(&rig, layer, &placed, &archive(b"legacy"), false).await;
 	let row = layer_row(&rig, task).await.unwrap();
-	let work = handed_back(read_pass(&rig.store, &row, None).await);
+	let work = handed_back(read_pass(&rig.store, &row, &listing(), None).await);
 	work.run(&rig.store).await.unwrap();
 	drain(&rig).await;
 	assert!(matches!(tree(&rig, id).await, read::TreeStatus::Failed(_)));
 
-	match read_pass(&rig.store, &row, None).await {
+	match read_pass(&rig.store, &row, &listing(), None).await {
 		Err(crate::Error::Conflict(message)) => {
 			assert!(message.contains("CHECKPOINT_TREE_FAILED"), "{message}");
 		}
@@ -875,20 +841,24 @@ async fn a_stowed_read_of_an_unbuildable_tree_fails(#[future] database: Database
 
 /// Give `layer` an uninstalled patch that writes `patched.txt`, returning
 /// the file's digest.
-async fn give_patch(rig: &Rig, layer: Uuid) -> Digest {
+pub(super) async fn give_patch(rig: &Rig, layer: Uuid) -> Digest {
 	let file = store_archive(rig, b"patched").await;
 	let paths = serde_json::to_vec(&json!({"patched.txt": file.to_string()})).unwrap();
 	let patch = loose_version(rig, &[("paths.json", paths.as_slice())]).await;
-	sqlx::query("UPDATE execution_task_layers SET boot_patch = $1 WHERE id = $2")
-		.bind(json!({
-			"id": patch.id,
-			"digest": patch.digest,
-			"manifest_bytes": patch.manifest_bytes,
-		}))
-		.bind(layer)
-		.execute(rig.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	sqlx::query(
+		"UPDATE execution_task_layers SET boot_patch = $1, patch_version_id = $2 WHERE id = $3",
+	)
+	.bind(json!({
+		"id": Uuid::new_v4(),
+		"digest": patch.digest,
+		"manifest_bytes": patch.manifest_bytes,
+		"restore_bytes": b"patched".len(),
+	}))
+	.bind(patch.id)
+	.bind(layer)
+	.execute(rig.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	file
 }
 

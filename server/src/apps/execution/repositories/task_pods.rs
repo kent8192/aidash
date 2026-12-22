@@ -83,36 +83,6 @@ pub(crate) async fn lock_generation(
 	Ok(())
 }
 
-#[cfg(test)]
-pub(super) async fn base(
-	store: &Store,
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	space: Uuid,
-) -> Result<SpaceBaseVersion> {
-	let blobs = store.capabilities.blob_store().await?;
-	base_with(blobs.as_ref(), tx, tenant, space).await
-}
-
-async fn base_with(
-	blobs: &dyn aidash_application::ports::blob_store::BlobStore,
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	space: Uuid,
-) -> Result<SpaceBaseVersion> {
-	if let Some(version) = SpaceBaseVersion::objects()
-		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-		.filter(SpaceBaseVersion::field_is_current().eq(true))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	{
-		return Ok(version);
-	}
-	bases::install_with(blobs, tx, tenant, space, &SpaceBaseManifest::default()).await
-}
-
 pub(super) fn to_binding(
 	pod: &TaskPod,
 	layer: &TaskLayer,
@@ -374,6 +344,12 @@ pub(crate) async fn hand_over(
 	Ok(true)
 }
 
+/// Give `space` its first base, which [`place`] refuses to do without.
+#[cfg(test)]
+pub(crate) async fn ensure_base(store: &Store, tenant: &str, space: Uuid) {
+	bases::ensure(store, tenant, space).await.unwrap();
+}
+
 /// A wipe can retry any deferred placement without reclaiming other Pods.
 /// The caller owns `tx`, so a placement that must first prepare an inherited
 /// Checkpoint Tree outside any transaction is refused; [`try_place`] lets
@@ -388,9 +364,8 @@ pub(crate) async fn place(
 ) -> Result<Option<TaskPlacement>> {
 	match try_place(store, tx, tenant, space, task, settings, None).await? {
 		Ok(placement) => Ok(Some(placement)),
-		Err(PlacementWait::Inherit(preparation)) => Err(Error::Conflict(format!(
-			"Task {task} inherits Checkpoint Tree {} that must be prepared outside this transaction",
-			preparation.checkpoint()
+		Err(PlacementWait::Prepare(_)) => Err(Error::Conflict(format!(
+			"Task {task} starts from files that must be prepared outside this transaction"
 		))),
 		Err(_) => Ok(None),
 	}
@@ -403,12 +378,12 @@ pub(crate) enum PlacementWait {
 	Budget,
 	Cluster(String),
 	/// The Task waits for a checkpoint: the copy it asked another Layer for,
-	/// when it knows which one (ADR 0239 §3c), or its own Layer's save.
+	/// when it knows which one (ADR 0255 §3c), or its own Layer's save.
 	Checkpoint(Option<Uuid>),
-	/// The Task inherits a ready Checkpoint Tree that needs blob work first.
-	/// The transaction's owner rolls back, runs [`inherit::prepare`] outside
-	/// any transaction and places again with the result.
-	Inherit(Box<inherit::Preparation>),
+	/// The files the Task starts from need blob work first. The transaction's
+	/// owner rolls back, runs [`inherit::prepare`] outside any transaction and
+	/// places again with the result.
+	Prepare(Box<inherit::Preparation>),
 }
 
 impl PlacementWait {
@@ -416,7 +391,7 @@ impl PlacementWait {
 	pub(crate) fn checkpoint(&self) -> Option<Option<Uuid>> {
 		match self {
 			Self::Checkpoint(pinned) => Some(*pinned),
-			Self::Inherit(preparation) => Some(Some(preparation.checkpoint())),
+			Self::Prepare(preparation) => Some(preparation.checkpoint()),
 			Self::Budget | Self::Cluster(_) => None,
 		}
 	}
@@ -469,14 +444,15 @@ pub(super) async fn place_for_tool(
 	.await;
 	// Nonblocking advisory refusals have the same allocation semantics as NOWAIT.
 	match result {
-		Err(Error::SweepBusy(resource)) => Err(Error::Framework(
+		Err(Error::SweepBusy(resource)) => Err(Error::Framework({
+			crate::database::contention::refused_by_aidash("task_pod_placement");
 			DatabaseError::new(
 				DatabaseErrorKind::Transaction,
 				format!("Task Pod placement blocked on {resource}"),
 			)
 			.with_code("55P03")
-			.into(),
-		)),
+			.into()
+		})),
 		result => result,
 	}
 }
@@ -517,10 +493,8 @@ async fn allocate(
 	mode: PlacementMode,
 	prepared: Option<&inherit::Prepared>,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
-	let blobs = store.capabilities.blob_store().await?;
 	let mut locked = Locked::borrow(tx, tenant, space)
 		.await?
-		.with_blobs(blobs)
 		.with_prepared(prepared.cloned())
 		.with_deployment(store.deployment.clone())
 		.with_storage(
@@ -544,7 +518,6 @@ async fn place_locked(
 	settings: &mut ExecutionPodSettings,
 	mode: PlacementMode,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
-	let blobs = locked.blob_arc()?;
 	let tx = locked.tx();
 	let now = lifecycle::clock(Utc::now());
 	let ledger = TaskPod::objects()
@@ -652,7 +625,7 @@ async fn place_locked(
 	let mut sizing = None;
 	let mut warm = size;
 	if !has_volume {
-		let target = storage::size(
+		let target = match storage::size(
 			locked,
 			tenant,
 			space,
@@ -660,7 +633,13 @@ async fn place_locked(
 			size.storage_bytes,
 			rows.as_ref().map(|r| &r.layer),
 		)
-		.await?;
+		.await?
+		{
+			storage::Sizing::Volume(target) => target,
+			storage::Sizing::Checkpoint(checkpoint) => {
+				return Ok(Err(PlacementWait::Checkpoint(Some(checkpoint))));
+			}
+		};
 		size.storage_bytes = target.bytes;
 		if let PlacementMode::Tool { .. } = mode {
 			settings.task_capacity = Some(size);
@@ -779,19 +758,49 @@ async fn place_locked(
 		}
 		None => {
 			let waiting = stint::pending_for(tx, space, task).await?;
-			let version = base_with(blobs.as_ref(), tx, tenant, space).await?;
-			let (space_ancestor_id, version, inherited, retry_notice) =
+			let children = stint::child_inputs(tx, &waiting).await?;
+			let Some(version) = bases::current_version(&mut **tx, space).await? else {
+				return Ok(Err(PlacementWait::Prepare(inherit::Preparation::new(
+					tenant,
+					space,
+					inherit::Lower::Empty,
+				))));
+			};
+			let (space_ancestor, version, inherited, retry_notice) =
 				match fold::child_base(locked, tenant, space, task, version).await? {
 					Ok(base) => base,
+					Err(PlacementWait::Prepare(preparation)) => {
+						return Ok(Err(PlacementWait::Prepare(
+							preparation.with_children(children),
+						)));
+					}
 					Err(wait) => return Ok(Err(wait)),
 				};
+			// Completed children lie over the first lower; merging them reads
+			// blobs, so it was prepared for exactly this lower and these results.
+			let first = if children.is_empty() {
+				None
+			} else {
+				let prepared = locked.prepared();
+				let Some(first) = prepared.and_then(|p| p.first(&version, &children)) else {
+					let lower = prepared
+						.and_then(|p| p.source_of(&version))
+						.unwrap_or(inherit::Lower::Stored(version));
+					return Ok(Err(PlacementWait::Prepare(
+						inherit::Preparation::new(tenant, space, lower).with_children(children),
+					)));
+				};
+				let first = first.clone();
+				locked.promote_prepared().await?;
+				Some(first)
+			};
 			let tx = locked.tx();
 			let mut l = new_layer(
 				pooled.map_or_else(Uuid::new_v4, |p| p.id),
 				tenant,
 				space,
 				task,
-				space_ancestor_id,
+				space_ancestor,
 				&version,
 				inherited.as_ref(),
 				size.storage_bytes as i64,
@@ -799,7 +808,9 @@ async fn place_locked(
 			let sizing = sizing.ok_or(Error::Forbidden)?;
 			l.storage_ceiling_bytes = Some(sizing.ceiling as i64);
 			l.history_key = sizing.history_key;
-			stint::first(blobs.as_ref(), tx, &mut l, &version, waiting).await?;
+			if let Some(first) = &first {
+				stint::apply_first(tx, &mut l, first, waiting).await?;
+			}
 			if let Some(notice) = retry_notice {
 				let mut notices: Vec<String> = l
 					.stint_notices
@@ -999,6 +1010,11 @@ impl PodCapacityReport {
 	}
 }
 
+/// Fail process start when Task Layer archives cannot be spooled here.
+pub(crate) async fn check_spool() -> Result<()> {
+	snapshot::check_spool().await
+}
+
 /// The lease reconciliation pass: Runner observations, then the server clock
 /// for every slot with something due (#1731).
 pub(crate) async fn maintain(store: &Store) -> Result<()> {
@@ -1191,12 +1207,13 @@ pub(crate) async fn existing(
 /// The placement of `task`'s Task Layer while the Layer still holds its
 /// volume, in any state: a read of the volume itself (a checkpoint stream)
 /// needs no live sandbox, so a Layer being saved or released can still be
-/// read. NotFound once the volume is gone.
+/// read. NotFound once the volume is gone. The second value is the volume the
+/// server observed, if it did.
 pub(crate) async fn volume_placement(
 	tx: &mut dyn TransactionExecutor,
 	space: Uuid,
 	task: Uuid,
-) -> Result<TaskPlacement> {
+) -> Result<(TaskPlacement, Option<String>)> {
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.filter(TaskPod::field_task_id().eq(Some(task)))
@@ -1205,7 +1222,7 @@ pub(crate) async fn volume_placement(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
-	let held = TaskLayer::objects()
+	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
 		.filter(TaskLayer::field_has_volume().eq(true))
 		.filter(TaskLayer::field_lost().eq(false))
@@ -1214,11 +1231,8 @@ pub(crate) async fn volume_placement(
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.is_some();
-	if !held {
-		return Err(Error::NotFound("Task Pod".into()));
-	}
-	pinned_placement(tx, &pod).await
+		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
+	Ok((pinned_placement(tx, &pod).await?, layer.claim_uid))
 }
 
 mod bases;
@@ -1232,7 +1246,9 @@ mod locks;
 pub(crate) mod materialize;
 pub(crate) use locks::lock_for_finalization;
 pub(crate) mod locked;
-pub(super) async fn try_lock_space(
+/// Hold `space` until the transaction ends, so that nobody publishes a Base in it
+/// meanwhile. `false` when somebody else holds it; the transaction stays usable.
+pub(crate) async fn try_lock_space(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	space: Uuid,
@@ -1244,8 +1260,11 @@ pub(crate) use locked::Locked;
 pub(crate) mod observations;
 pub(crate) mod outbox;
 mod preservation;
+mod publication;
 mod snapshot;
 pub(crate) mod stint;
+mod unchanged;
+pub(crate) use unchanged::{Unchanged, unchanged};
 pub(crate) mod unsaved;
 pub(crate) mod view;
 pub(crate) mod wait_release;
@@ -1483,13 +1502,44 @@ async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: boo
 	Ok(deadline.timestamp())
 }
 
+/// The Space Base that a Task Layer lies over. A layer that starts from the tree of
+/// another one lies over the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpaceAncestor {
+	id: Uuid,
+	/// See [`TaskLayer::space_ancestor_seq`].
+	seq: Option<i64>,
+}
+
+impl SpaceAncestor {
+	/// `base` is the current version, and the caller holds its Space: no Fold comes
+	/// between the version and the log.
+	async fn current(
+		tx: &mut crate::database::native::Transaction,
+		base: &SpaceBaseVersion,
+	) -> Result<Self> {
+		use crate::apps::workspaces::repositories::lineage::outputs::last_space_file_in;
+		Ok(Self {
+			id: base.id,
+			seq: last_space_file_in(&mut **tx, &base.tenant, base.scratch_space_id).await?,
+		})
+	}
+
+	fn of(layer: &TaskLayer) -> Self {
+		Self {
+			id: layer.space_ancestor_id.unwrap_or(layer.base_version_id),
+			seq: layer.space_ancestor_seq,
+		}
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 fn new_layer(
 	id: Uuid,
 	tenant: &str,
 	space: Uuid,
 	task: Uuid,
-	space_ancestor_id: Uuid,
+	space_ancestor: SpaceAncestor,
 	version: &SpaceBaseVersion,
 	inherited: Option<&SpaceBaseVersion>,
 	storage_bytes: i64,
@@ -1507,7 +1557,8 @@ fn new_layer(
 				serde_json::json!({"id":v.id,"digest":v.digest,"manifest_bytes":v.manifest_bytes}),
 			)
 		}))
-		.space_ancestor_id(Some(space_ancestor_id))
+		.space_ancestor_id(Some(space_ancestor.id))
+		.space_ancestor_seq(space_ancestor.seq)
 		.result_version_id(None)
 		.result_parked(None)
 		.completion_sequence(None)

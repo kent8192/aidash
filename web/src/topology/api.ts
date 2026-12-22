@@ -41,6 +41,8 @@ export type AcpItemMetadata = {
 export type QueueItemStatus =
   | "pending"
   | "running"
+  | "waiting_sign_in"
+  | "waiting_api_key"
   | "waiting_outage"
   | "needs_reconciliation"
   | "completed"
@@ -100,6 +102,22 @@ export type SharedOutageHold = {
   reset_at?: string | null;
   metered_fallback_forbidden: boolean;
 };
+export type AcpProfileKey = {
+  tenant: string;
+  requester_subject: string;
+  harness: "claude_code" | "codex" | "antigravity";
+};
+export type ProfileHoldKind = "sign_in" | "api_key" | "allowance_outage";
+export type ProfileHoldRecord = {
+  hold_id: string;
+  profile: AcpProfileKey;
+  kind: ProfileHoldKind;
+  hold_generation: number;
+  credential_generation: number;
+  reason: string;
+  resets_at?: string | null;
+  expired?: boolean;
+};
 export type WorkQueueSummary = {
   queue: string;
   current_wave?: string | null;
@@ -115,9 +133,20 @@ export type WorkQueueSummary = {
   max_concurrency?: number | null;
   capacity_waiting?: boolean;
   circuit_broken: boolean;
+  breaker_hold?: BreakerHold | null;
   sign_in_hold?: SignInHold | null;
   outage_hold?: SharedOutageHold | null;
+  profile_holds?: ProfileHoldRecord[];
   items: ManifestEntry[];
+};
+/// The first items of a Work Queue failed one after another, so the host
+/// holds the queue instead of cancelling it (#1849). The Conductor may resume
+/// it twice; after that `person_required` is set and a person decides.
+export type BreakerHold = {
+  reason: string;
+  failed_items: string[];
+  conductor_resumes_left: number;
+  person_required: boolean;
 };
 /// A person's protective concurrency ceiling for one Work Queue (ADR 0193).
 export type QueueLimit = {
@@ -183,6 +212,15 @@ export type TaskPlanSnapshot = {
     released: boolean;
   }[];
   results: { task: string; name: string; version: string; by: Confirmer }[];
+  /** Tasks that used a Deliverable known to be wrong (ADR 0253). */
+  tainted_tasks?: string[];
+  /** A reader who may not see who reported the taint gets no reason. */
+  confirmed_taints?: {
+    taint_id: string;
+    deliverable_id: string;
+    reason?: string;
+    source_hidden?: boolean;
+  }[];
   unconfirmed?: boolean;
   /** The Playbooks this Thread used and each change from them (#1497 §4). */
   playbooks: PlaybookPlanView | null;
@@ -301,6 +339,21 @@ export async function readReplay(
     ),
   };
 }
+const queuePath = (id: string, queue: string, action: string) =>
+  "/api/threads/" +
+  encodeURIComponent(id) +
+  "/queues/" +
+  encodeURIComponent(queue) +
+  "/" +
+  action;
+/// A person resumes a Breaker Hold or closes the queue, which makes its held
+/// failures final (#1849).
+export const queueBreaker = (
+  id: string,
+  queue: string,
+  action: "resume" | "close",
+) =>
+  apiFetch<WorkQueueSummary>(queuePath(id, queue, action), { method: "POST" });
 /// A person sets, replaces (`max_concurrency` set) or clears (absent) a Work
 /// Queue limit. `expected_revision` is the limit revision they read.
 export const setQueueLimit = (
@@ -313,7 +366,7 @@ export const setQueueLimit = (
   },
 ) =>
   apiFetch<{ revision: number; limit: QueueLimit | null }>(
-    base(id) + "/queues/" + encodeURIComponent(queue) + "/limit",
+    queuePath(id, queue, "limit"),
     {
       method: "PUT",
       headers: { "Content-Type": "application/json" },

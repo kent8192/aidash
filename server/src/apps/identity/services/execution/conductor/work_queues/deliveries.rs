@@ -15,10 +15,10 @@ pub(super) fn label(prog: &mut aidash_domain::topology::journal::ItemExecutionPr
 	});
 }
 
-fn bind(runtime: &mut teams::Runtime, who: &str, destination: Destination) {
+fn bind(runtime: &mut teams::Runtime, who: &str, only: Option<&[u64]>, destination: Destination) {
 	let mut ids: BTreeSet<_> = runtime
 		.work
-		.take_released_results(who)
+		.take_released_results(who, only)
 		.into_iter()
 		.collect();
 	if ids.is_empty() {
@@ -30,6 +30,7 @@ fn bind(runtime: &mut teams::Runtime, who: &str, destination: Destination) {
 				if ids.remove(id)
 					&& delivery.recipient == who
 					&& delivery.destination == Destination::Waiting
+					&& delivery.lost_message.is_none()
 				{
 					delivery.destination = destination.clone();
 				}
@@ -41,14 +42,29 @@ fn bind(runtime: &mut teams::Runtime, who: &str, destination: Destination) {
 	}
 }
 
-pub(crate) fn bind_member(runtime: &mut teams::Runtime, who: &str, task: Uuid, message: Uuid) {
-	bind(runtime, who, Destination::Member { task, message });
+/// `pieces` comes from the notice that `message` stores, and only the results it names
+/// are bound: the seat can hold a result whose own notice was held back, and an External
+/// Agent seat gets one message for each author.
+pub(crate) fn bind_member(
+	runtime: &mut teams::Runtime,
+	who: &str,
+	task: Uuid,
+	message: Uuid,
+	pieces: &[u64],
+) {
+	bind(
+		runtime,
+		who,
+		Some(pieces),
+		Destination::Member { task, message },
+	);
 }
 
 pub(super) fn bind_queue(runtime: &mut teams::Runtime, who: &str, queue: &str, item: &str) {
 	bind(
 		runtime,
 		who,
+		None,
 		Destination::Queue {
 			queue: queue.to_owned(),
 			item: item.to_owned(),
@@ -60,6 +76,7 @@ pub(crate) fn bind_node(runtime: &mut teams::Runtime, who: &str, key: &str, task
 	bind(
 		runtime,
 		who,
+		None,
 		Destination::Node {
 			key: key.to_owned(),
 			task,
@@ -298,9 +315,12 @@ async fn evidence(
 	let result = check_evidence(access, q, item, d).await;
 	access.context = previous;
 	match result {
-		Err(Error::Forbidden | Error::NotFound(_) | Error::NodeUnreachable { .. }) => {
-			Ok(Evidence::unavailable())
-		}
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::NotFound(_)
+			| Error::NodeUnreachable { .. },
+		) => Ok(Evidence::unavailable()),
 		other => other,
 	}
 }
@@ -333,7 +353,9 @@ async fn check_evidence(
 		};
 		let resource = match access.thread(*id).await {
 			Ok(resource) => resource,
-			Err(Error::Forbidden | Error::NotFound(_)) => return Ok(Evidence::unavailable()),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+				return Ok(Evidence::unavailable());
+			}
 			Err(e) => return Err(e),
 		};
 		if !access.decide(&resource, "thread.read").await? {
@@ -602,6 +624,16 @@ pub(crate) async fn apply_decision(
 			})
 		})
 		.ok_or(Error::Forbidden)?;
+	// A decision is a new version of the delivery, so a proof of the earlier one
+	// no longer clears the queue.
+	pilot::refresh_delivery_in(
+		&f.store,
+		&mut **access.tx,
+		state,
+		&queue,
+		chrono::Utc::now(),
+	)
+	.await?;
 	Ok(output)
 }
 
@@ -737,7 +769,7 @@ pub(crate) async fn conductor_wave(access: &mut Access, run: &Run, input: &Value
 	Err(Error::Forbidden)
 }
 
-fn current_run(runtime: &teams::Runtime, d: &Delivery) -> Option<Uuid> {
+pub(super) fn current_run(runtime: &teams::Runtime, d: &Delivery) -> Option<Uuid> {
 	match &d.destination {
 		Destination::Member { task, .. } => {
 			runtime
@@ -807,7 +839,8 @@ pub(super) async fn recheck(
 						.await
 					{
 						Ok(Some(a)) => a,
-						Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => continue,
+						Ok(None)
+						| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
 						Err(e) => return Err(e),
 					};
 					let check = evidence(&mut reader, q, item, d)

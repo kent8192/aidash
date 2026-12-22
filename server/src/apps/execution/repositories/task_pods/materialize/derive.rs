@@ -1,5 +1,5 @@
 //! One pass over a saved archive into the four Checkpoint Tree artifacts
-//! (ADR 0239 §2b): the Upper manifest, the effective work tree, the inherited
+//! (ADR 0255 §2b): the Upper manifest, the effective work tree, the inherited
 //! layout and the restore footprint. Only the physical capture inputs are
 //! used; no consumer's patch is applied here.
 use super::super::{
@@ -90,7 +90,7 @@ pub(super) async fn derive(
 	layout: BTreeMap<String, serde_json::Value>,
 ) -> std::result::Result<Derived, Failure> {
 	let archive = |error: crate::Error| Failure::classify(error, MaterializationErrorKind::Archive);
-	let members = spool.members().await.map_err(archive)?;
+	let (members, restore_bytes) = spool.members_with_restore_bytes().await.map_err(archive)?;
 	// A path no tree can hold is the archive's, not a parse error.
 	for path in members.keys() {
 		if let Err(error) = aidash_domain::registry::rules::validate_path(path) {
@@ -112,7 +112,6 @@ pub(super) async fn derive(
 			(path.clone(), size)
 		})
 		.collect();
-	let restore_bytes = spool.restore_bytes().await.map_err(archive)?;
 	let acquired = fold::derive_release(spool, members, work, layout)
 		.await
 		.map_err(archive)?;

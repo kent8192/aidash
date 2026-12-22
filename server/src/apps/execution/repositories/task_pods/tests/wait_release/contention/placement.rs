@@ -1,6 +1,6 @@
 //! #1746: a Tool that awaited placement behind its own Subnode guard closed a
 //! cycle PostgreSQL cannot see. Placement now runs with the Tool's transaction
-//! committed (ADR 0239 §4) and yields a busy Space instead of waiting for it.
+//! committed (ADR 0255 §4) and yields a busy Space instead of waiting for it.
 //! Watch for the wait all the same: the Tool future stays alive until it
 //! returns or the wait becomes visible.
 use super::*;

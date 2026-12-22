@@ -292,11 +292,9 @@ async fn admit(
 	// A copy can be the Task's first Pod use, so it places the Task Pod, with
 	// no transaction open: the first pass hands the placement to the lease's
 	// owner and the next checks what it placed.
-	let pod = pods::context_under_lease(store, access, &metadata, placed, |_, _| {
-		aidash_application::Error::Forbidden
-	})
-	.await?
-	.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
+	let pod = pods::context_under_lease(store, access, &metadata, placed, pods::space_refused)
+		.await?
+		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
 	let space_id = Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
 	let tenant = access.identity.tenant.clone();
 	let space = scratch::read(&mut **access.tx, &tenant, space_id)
@@ -324,7 +322,7 @@ async fn admit(
 		access.audit = audit;
 		match visible {
 			Ok(true) => {}
-			Ok(false) | Err(Error::NotFound(_) | Error::Forbidden) => {
+			Ok(false) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
 				return Ok(Admission::Answer(copy_would_disclose()));
 			}
 			Err(error) => return Err(error),

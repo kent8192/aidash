@@ -126,3 +126,4 @@ fn ambiguous_scalar_or_unmapped_tuple_is_rejected() {
 }
 
 mod outside_tx;
+pub(crate) use outside_tx::DelayProxy;
