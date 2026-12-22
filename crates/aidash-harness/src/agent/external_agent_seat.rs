@@ -514,7 +514,7 @@ impl Executor<'_> {
 						ExternalAgentSeatHoldState::Open => {
 							self.environment
 								.store()
-								.save_run(run, token, "execution.waiting_for_profile_hold")
+								.save_run(run, token, RunEventKind::WaitingForProfileHold)
 								.await
 						}
 						ExternalAgentSeatHoldState::Released => {
@@ -557,9 +557,9 @@ impl Executor<'_> {
 				WaitingState::Approval { .. } => Err(Error::Invalid(
 					"External Agent seat has no call to approve".into(),
 				)),
-				WaitingState::FailureDelivery { .. } => Err(Error::Invalid(
-					"failure delivery requires terminal handling".into(),
-				)),
+				WaitingState::FailureDelivery { .. } | WaitingState::Settle { .. } => Err(
+					Error::Invalid("ending run requires terminal or Card Writer handling".into()),
+				),
 			},
 			RunState::Thinking(_) => Err(no_model_turn()),
 			RunState::Completed(_) | RunState::Failed(_) | RunState::Cancelled(_) => {
@@ -582,7 +582,7 @@ impl Executor<'_> {
 		}
 		let Some(answer) = step.home.human_request_by_id(request_id).await?.response else {
 			return store
-				.save_run(run, step.token, "execution.waiting_for_reconciliation")
+				.save_run(run, step.token, RunEventKind::WaitingForReconciliation)
 				.await;
 		};
 		let choice = ReconciliationChoice::from_response(&answer)?;
@@ -602,7 +602,7 @@ impl Executor<'_> {
 				resume: ResumeState::ToolCall(turn.state(run)?),
 			}));
 			return store
-				.save_run(run, step.token, "execution.waiting_for_queue_slot")
+				.save_run(run, step.token, RunEventKind::WaitingForQueueSlot)
 				.await;
 		}
 		turn.reconciled = None;
@@ -647,7 +647,7 @@ impl Executor<'_> {
 			return self
 				.environment
 				.store()
-				.save_run(run, step.token, "execution.waiting")
+				.save_run(run, step.token, RunEventKind::Waiting)
 				.await;
 		}
 		step.home.claim(&task, step.entry).await?;
@@ -732,20 +732,23 @@ impl Executor<'_> {
 		resume: ResumeState,
 	) -> Result<()> {
 		let store = self.environment.store();
-		// Nothing in the Thread is work for a seat. Its work arrives as input.
-		let events = store.workspace_events(run, cursor).await?.events;
-		let cursor = events.last().map_or(cursor, |event| event.generation);
-		run.recovery.thread_event_cursor = Some(cursor);
 		run.recovery.team_wait = true;
 		run.recovery.team_tasks.clear();
-		run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
-			wake_at: Utc::now() + chrono::Duration::hours(1),
-			cursor,
-			resume,
-		}));
-		store
-			.save_run(run, step.token, "execution.waiting_for_team")
-			.await
+		// Nothing in the Thread is work for a seat. Its work arrives as input, so
+		// the events that woke it are only passed over.
+		let filter = WaitFilter::from_recovery(&run.recovery);
+		let cursor = store.wait_events(run, cursor, &filter).await?.next_cursor;
+		run.recovery.thread_event_cursor = Some(cursor);
+		let event = enter_task_wait(
+			run,
+			TaskWaitEntry {
+				wake_at: Utc::now() + BoundedWaitSeconds::TEAM_CEILING.duration(),
+				cursor,
+				resume,
+				cause: TaskWaitCause::TeamStillOut,
+			},
+		)?;
+		store.save_run(run, step.token, event).await
 	}
 
 	/// Fix and save the turn after `last`. The next step admits its job.
@@ -802,7 +805,7 @@ impl Executor<'_> {
 		run.state = RunState::ToolCall(turn.state(run)?);
 		self.environment
 			.store()
-			.save_run(run, step.token, "execution.external_agent_turn_prepared")
+			.save_run(run, step.token, RunEventKind::ExternalAgentTurnPrepared)
 			.await
 	}
 
@@ -853,7 +856,7 @@ impl Executor<'_> {
 				resume: turn.state(run)?,
 			}));
 			return store
-				.save_run(run, step.token, "execution.waiting_for_operation")
+				.save_run(run, step.token, RunEventKind::WaitingForOperation)
 				.await;
 		}
 		self.settle_seat_job(run, step, turn, status).await
@@ -1016,7 +1019,7 @@ impl Executor<'_> {
 		}));
 		self.environment
 			.store()
-			.save_run(run, step.token, "execution.waiting_to_send")
+			.save_run(run, step.token, RunEventKind::WaitingToSend)
 			.await
 	}
 
@@ -1077,7 +1080,7 @@ impl Executor<'_> {
 		timings::outcome("external_agent_seat_completed");
 		self.environment
 			.store()
-			.save_run(run, step.token, "execution.completed")
+			.save_run(run, step.token, RunEventKind::Completed)
 			.await
 	}
 
@@ -1105,7 +1108,7 @@ impl Executor<'_> {
 		run.state = RunState::Failed(TerminalState {});
 		self.environment
 			.store()
-			.save_run(run, step.token, "execution.failed")
+			.save_run(run, step.token, RunEventKind::Failed)
 			.await
 	}
 
@@ -1167,7 +1170,9 @@ impl Executor<'_> {
 					.transition_terminal_run_messages(run, TaskStatus::Cancelled)
 					.await?;
 				run.state = RunState::Cancelled(TerminalState {});
-				return store.save_run(run, step.token, "execution.cancelled").await;
+				return store
+					.save_run(run, step.token, RunEventKind::Cancelled)
+					.await;
 			}
 			// The prompt was never sent (`settle_only_proven_failures`), and the
 			// profile has newer credentials: no sign-in is needed (ADR 0252 §5).
@@ -1214,11 +1219,7 @@ impl Executor<'_> {
 				resume: ResumeState::ToolCall(turn.state(run)?),
 			}));
 			return store
-				.save_run(
-					run,
-					step.token,
-					"execution.waiting_for_external_agent_retry",
-				)
+				.save_run(run, step.token, RunEventKind::WaitingForExternalAgentRetry)
 				.await;
 		}
 		match self
@@ -1246,7 +1247,7 @@ impl Executor<'_> {
 					resume: turn.state(run)?,
 				}));
 				store
-					.save_run(run, step.token, "execution.waiting_for_profile_hold")
+					.save_run(run, step.token, RunEventKind::WaitingForProfileHold)
 					.await
 			}
 			ExternalAgentSeatHoldOutcome::NeedsReconciliation { request_id } => {
@@ -1256,7 +1257,7 @@ impl Executor<'_> {
 					resume: turn.state(run)?,
 				}));
 				store
-					.save_run(run, step.token, "execution.waiting_for_reconciliation")
+					.save_run(run, step.token, RunEventKind::WaitingForReconciliation)
 					.await
 			}
 			ExternalAgentSeatHoldOutcome::CompleteWithSignal => {

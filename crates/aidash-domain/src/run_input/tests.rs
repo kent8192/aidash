@@ -51,6 +51,35 @@ fn only_the_bound_delivery_can_replay_a_message_from_another_thread() {
 }
 
 #[test]
+fn wait_filter_classifies_reserved_keys_once() {
+	for (key, data, wake) in [
+		("background_exit:1", true, false),
+		("backgroundXexit:1", false, true),
+		("team-context:1", true, false),
+		("subnode-result:1", true, false),
+		("team-notice:confirmed-plan-input:1", true, true),
+		("node-handoff-question:1", true, true),
+		("channel-message:1", false, true),
+		("thread-continuation:1", false, true),
+		("ordinary", false, true),
+	] {
+		let kind = RunInputKind::classify(key);
+		assert_eq!(kind.is_data(), data, "{key}");
+		let input = RunInput {
+			seq: 1,
+			sender: String::new(),
+			content: String::new(),
+			idempotency_key: key.into(),
+			message_id: None,
+			reference_only: false,
+			is_data: data,
+		};
+		assert_eq!(input.wakes_team(), wake, "{key}");
+		assert!(kind.wakes(InputWakeFilter::Any));
+	}
+}
+
+#[test]
 fn an_ask_is_known_by_the_hosts_key_and_not_by_what_someone_wrote() {
 	let asker = Uuid::from_u128(7);
 	let id = crate::topology::team::ask_request_id(asker, "call-1");

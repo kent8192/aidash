@@ -151,7 +151,7 @@ pub struct ItemSourceLink {
 }
 
 /// A seat can be replaced without replacing the Item Task.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ItemSource {
 	pub task: Uuid,
 	pub run: Uuid,
@@ -186,6 +186,19 @@ pub struct RoutedReply {
 	pub text: String,
 }
 
+/// A text another Run wrote that a Migration carries to a seat's successor.
+/// It stays apart from the host's own notice, so the successor receives it as
+/// a message of its producer and access is rechecked along it (ADR 0221).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedText {
+	/// Names the text within the item, so no Run receives it twice.
+	pub id: String,
+	/// The Run that wrote it; `None` for a text of the host.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub producer: Option<Uuid>,
+	pub text: String,
+}
+
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemExecution {
@@ -210,6 +223,15 @@ pub struct ItemExecution {
 	/// Run cannot read them, so it receives them again under its own key.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub delivered_files: BTreeMap<String, Vec<Exchange>>,
+	/// Texts a Migration owes each seat. Every Run the seat gets during the
+	/// attempt receives them: one that ended may never have read them.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub carried_texts: BTreeMap<String, Vec<CarriedText>>,
+	/// What a Migration found out about external changes of earlier Runs whose
+	/// outcome was lost. Any Run of the item could repeat one, so each gets
+	/// them, in later attempts too (ADR 0213).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub outcome_warnings: Vec<CarriedText>,
 	pub phase: ItemPhase,
 	#[serde(default)]
 	pub work: Work,
@@ -219,6 +241,10 @@ pub struct ItemExecution {
 	pub initial_work: Option<Work>,
 	#[serde(default)]
 	pub participants: BTreeMap<String, ItemParticipant>,
+	/// Attempts a seat used before a Migration released it. The seat's next
+	/// Task counts on from here, so a Migration never adds retries.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub carried_attempts: BTreeMap<String, u32>,
 	#[serde(default)]
 	pub participant_outputs: BTreeMap<String, String>,
 	#[serde(default)]
@@ -293,6 +319,20 @@ impl ItemExecution {
 		})
 	}
 
+	/// Whether `name` still keeps the item from settling: unfinished work, an
+	/// open Ask, or a Run under way or due. A seat that handed its work on and
+	/// came back idle keeps nothing, as in [`Self::ready_phase`].
+	pub fn held_by(&self, name: &str) -> bool {
+		self.work.unfinished(name)
+			|| self.open_requests.iter().any(|ask| ask.asker == name)
+			|| self.participants.get(name).is_some_and(|seat| {
+				matches!(
+					seat.status,
+					ItemParticipantStatus::Working | ItemParticipantStatus::RetryPending
+				)
+			})
+	}
+
 	/// Whether the Conductor's transition pass selects this running item:
 	/// pending notices to deliver, Participants to retry or a ready phase.
 	pub fn transition_due(&self) -> bool {
@@ -358,6 +398,8 @@ impl ItemExecution {
 			links: BTreeMap::new(),
 			files: BTreeMap::new(),
 			delivered_files: BTreeMap::new(),
+			carried_texts: BTreeMap::new(),
+			outcome_warnings: Vec::new(),
 			entries,
 			phase: ItemPhase::Pending,
 			work: Default::default(),
@@ -371,6 +413,7 @@ impl ItemExecution {
 			participant_start: Default::default(),
 			correction_links: Default::default(),
 			readings: Default::default(),
+			carried_attempts: BTreeMap::new(),
 			evidence_history: Default::default(),
 			judge_generation: Default::default(),
 			judge_until: None,
@@ -432,9 +475,19 @@ impl ItemExecution {
 		}
 	}
 
+	/// Release every seat so a Migration can bind it on the successor
+	/// attempt's Tasks (ADR 0213). Outputs, open Asks and work stay, and
+	/// each seat keeps the attempts it already used.
+	pub fn release_seats_for_migration(&mut self) {
+		for (name, seat) in std::mem::take(&mut self.participants) {
+			self.carried_attempts.insert(name, seat.attempts);
+		}
+	}
+
 	/// Start a Breaker Hold retry of this failed item (#1849). The attempt
 	/// starts over, but the previous Participants stay recorded, so each
-	/// replacement Task continues from its predecessor's Task Layer.
+	/// replacement Task continues from its predecessor's Task Layer. So does
+	/// what a Migration learned about lost outcomes (ADR 0213).
 	pub fn retry(&mut self, revision: i64) {
 		let previous = std::mem::replace(
 			self,
@@ -445,6 +498,7 @@ impl ItemExecution {
 		self.source_link = previous.source_link;
 		self.history = previous.history;
 		self.next_seq = previous.next_seq;
+		self.outcome_warnings = previous.outcome_warnings;
 		self.push_event("retry", None, None, None, None, None, None);
 	}
 

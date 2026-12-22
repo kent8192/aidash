@@ -1026,8 +1026,8 @@ async fn goal_propose_invoke_rejects_empty_version_and_blank_goal_while_acceptin
 #[tokio::test]
 async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: Fixture) {
 	use aidash_domain::tool::conductor::{
-		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, PLAYBOOK_VERSION, REGISTRY_VERSION,
-		VERSION, WORK_QUEUE_ITEMS_VERSION,
+		ASK_VERIFICATION_VERSION, DECISIONS_VERSION, DISCOVERY_VERSION, ID, PLAYBOOK_VERSION,
+		REGISTRY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
 	};
 	fixture.run.agent_id = ID.into();
 	let tools = builtins();
@@ -1081,6 +1081,19 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 		(VERSION, "goal_propose", saved, false),
 		(VERSION, "goal_propose", implicit, true),
 		(VERSION, "playbook_read", json!({"id":"review"}), true),
+		// Only the current Conductor answers Conductor Requests (ADR 0240).
+		(
+			VERSION,
+			"request_reply",
+			json!({"request_id":"creq-0","message":"Yes."}),
+			true,
+		),
+		(
+			DECISIONS_VERSION,
+			"request_reply",
+			json!({"request_id":"creq-0","message":"Yes."}),
+			false,
+		),
 	] {
 		fixture.run.agent_version = version.into();
 		let context = ToolContext {
@@ -1102,7 +1115,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 			);
 		}
 	}
-	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 9]);
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 10]);
 }
 
 #[test]
@@ -2334,6 +2347,36 @@ fn an_incomplete_attachment_upload_says_what_it_had() {
 	));
 }
 
+/// `uncertain_call` belongs to human_request 1.2.0, which only the current
+/// Conductor binds (ADR 0240). Every other Agent keeps the 1.1.0 arguments.
+#[rstest]
+fn only_the_current_conductor_can_name_a_lost_call(mut fixture: Fixture) {
+	use aidash_domain::tool::conductor::{DECISIONS_VERSION, ID, VERSION};
+	let tools = builtins();
+	let tool = &tools["human_request"];
+	let plain = json!({"kind":"CONFIRMATION","prompt":"Did it happen?"});
+	let mut lost_call = plain.clone();
+	lost_call["uncertain_call"] = json!("run:1:0");
+	for (agent, version, allowed) in [
+		(ID, VERSION, true),
+		(ID, DECISIONS_VERSION, false),
+		("worker", VERSION, false),
+	] {
+		fixture.run.agent_id = agent.into();
+		fixture.run.agent_version = version.into();
+		let schema = super::conductor::invocation_schema(tool, &fixture.run);
+		assert!(
+			super::validate_arguments(schema, &plain).is_ok(),
+			"{agent}@{version}"
+		);
+		assert_eq!(
+			super::validate_arguments(schema, &lost_call).is_ok(),
+			allowed,
+			"{agent}@{version}"
+		);
+	}
+}
+
 #[test]
 fn a_blank_or_null_participant_asks_the_requester() {
 	use serde_json::json;
@@ -2354,6 +2397,17 @@ fn a_blank_or_null_participant_asks_the_requester() {
 		Some("reviewer")
 	);
 	assert!(super::named_participant(&json!({"participant": 7})).is_err());
+	// A question about a lost call names exactly one call.
+	assert_eq!(super::uncertain_call(&json!({})).unwrap(), None);
+	assert_eq!(
+		super::uncertain_call(&json!({"uncertain_call": " "})).unwrap(),
+		None
+	);
+	assert_eq!(
+		super::uncertain_call(&json!({"uncertain_call": "run:1:0"})).unwrap(),
+		Some("run:1:0")
+	);
+	assert!(super::uncertain_call(&json!({"uncertain_call": ["k1", "k2"]})).is_err());
 }
 
 #[rstest]

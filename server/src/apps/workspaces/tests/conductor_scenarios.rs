@@ -18,6 +18,8 @@ use uuid::Uuid;
 
 // #1439: E2E coverage of conducted work, one file per topic. Each is a child
 // module so it reuses this harness (`super::Scenario`, `super::call`, ...).
+#[path = "conductor_e2e/conductor_requests.rs"]
+mod conductor_requests;
 #[path = "conductor_e2e/duty_handoff.rs"]
 mod duty_handoff;
 #[path = "conductor_e2e/external_agent_seats.rs"]
@@ -6322,7 +6324,7 @@ async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
 			&TEST_FIXTURE,
 			&leased,
 			worker,
-			"execution.message_summarized",
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
 		)
 		.await
 		.unwrap();

@@ -516,10 +516,13 @@ impl ModelRun {
 					self.state = RunState::Thinking(ThinkingState::default());
 				}
 			},
+			// A Conductor Request resolver ends when the reply reaches the Run.
 			WaitResolver::HumanRequest { .. }
 			| WaitResolver::CapabilityApproval { .. }
 			| WaitResolver::Operation { .. }
 			| WaitResolver::ActivationWatch { .. }
+			| WaitResolver::AwaitingConductorDecision { .. }
+			| WaitResolver::PendingConductorDelivery { .. }
 			| WaitResolver::ProfileHold { .. } => {
 				self.state = RunState::Thinking(ThinkingState::default());
 			}
@@ -694,11 +697,30 @@ fn paused_raw() -> crate::run_state::RawRun {
 }
 
 #[test]
+fn a_settle_wait_names_its_own_request_even_under_a_pause() {
+	let request_id = Uuid::from_u128(0x5e);
+	let mut run = paused_raw().decode().unwrap();
+	run.state = RunState::Waiting(Box::new(WaitingState::Settle {
+		request_id,
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	assert_eq!(
+		run.activity(Some(PauseOwner::Intervention {
+			kind: intervention::Kind::ManualPause,
+		}))
+		.unwrap(),
+		RunActivity::Suspended(WaitResolver::CardSettle {
+			request_id: Some(request_id),
+		})
+	);
+}
+
+#[test]
 fn terminal_after_pause_needs_no_owner() {
 	let mut run = paused_raw().decode().unwrap();
 	run.state = RunState::Completed(TerminalState {});
 	assert_eq!(
-		run.activity(None, false).unwrap(),
+		run.activity(None).unwrap(),
 		RunActivity::Terminal {
 			phase: RunPhase::Completed
 		}
@@ -740,5 +762,91 @@ fn cancelled_failure_delivery_is_claimable_immediately() {
 			None
 		),
 		RunActivity::Runnable
+	);
+}
+
+#[test]
+fn only_a_registered_duty_observation_turns_a_task_wait_into_its_own_proof() {
+	let observation = Uuid::from_u128(0x0b5);
+	let watch = WaitResolver::ActivationWatch {
+		wake_at: now(),
+		watch: ActivationWatchKind::TaskWait {
+			cursor: 42,
+			team_wait: false,
+		},
+	};
+	assert_eq!(
+		watch.summary(),
+		WaitResolverSummary::ActivationWatch {
+			wake_at: now(),
+			team_wait: false
+		}
+	);
+	let observed = watch.observing_duty(observation);
+	assert_eq!(
+		observed,
+		WaitResolver::ActivationWatch {
+			wake_at: now(),
+			watch: ActivationWatchKind::DutyObservation {
+				observation,
+				cursor: 42
+			},
+		}
+	);
+	assert_eq!(
+		observed.summary(),
+		WaitResolverSummary::DutyObservation { wake_at: now() }
+	);
+	assert!(!observed.requires_decision());
+	// Plan dependencies and other resolvers are no Duty observation.
+	for other in [
+		WaitResolver::ActivationWatch {
+			wake_at: now(),
+			watch: ActivationWatchKind::Dependencies,
+		},
+		WaitResolver::CardSettle { request_id: None },
+	] {
+		assert_eq!(other.clone().observing_duty(observation), other);
+	}
+	// No persisted waiting state maps to a Duty observation on its own.
+	for wait in all_waiting_states(now()) {
+		for team_wait in [false, true] {
+			assert!(
+				!matches!(
+					WaitResolver::from_waiting(&wait, team_wait),
+					WaitResolver::ActivationWatch {
+						watch: ActivationWatchKind::DutyObservation { .. },
+						..
+					}
+				),
+				"{wait:?}"
+			);
+		}
+	}
+}
+
+#[test]
+fn conductor_request_resolvers_are_content_free_and_only_a_decision_needs_one() {
+	let request_id = crate::conductor_request::ConductorRequestId::mint(Uuid::from_u128(1), "q");
+	let awaiting = WaitResolver::AwaitingConductorDecision { request_id };
+	let pending = WaitResolver::PendingConductorDelivery { request_id };
+	assert!(awaiting.requires_decision());
+	assert!(!pending.requires_decision());
+	assert_eq!(
+		awaiting.summary(),
+		WaitResolverSummary::AwaitingConductorDecision
+	);
+	assert_eq!(
+		pending.summary(),
+		WaitResolverSummary::PendingConductorDelivery
+	);
+	let wire = serde_json::to_value(awaiting.summary()).unwrap();
+	assert!(
+		!wire.to_string().contains(&request_id.to_string()),
+		"{wire}"
+	);
+	assert_eq!(
+		serde_json::from_value::<WaitResolver>(serde_json::to_value(&pending).unwrap()).unwrap(),
+		pending
 	);
 }

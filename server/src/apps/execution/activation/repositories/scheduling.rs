@@ -120,9 +120,11 @@ fn leasable() -> SelectStatement {
 		.and_where(Expr::col("revision").lt(Expr::value(i64::MAX - 2)))
 		.and_where(RunLease::open("task_executions"))
 		// A Run in Settle Wait belongs to its Card Writer, even when cancelled
-		// (#1847, ADR 0222).
+		// (#1847, ADR 0222, ADR 0227 §1). Matches `SchedulingContract::CardWriter`.
+		// A wait whose data names no reason must stay selectable, so the state
+		// decoder can report it: `IS DISTINCT FROM` reads a missing one as such.
 		.and_where(Expr::cust(
-			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
+			"(task_executions.phase <> 'WAITING' OR task_executions.pending->'data'->>'reason' IS DISTINCT FROM 'settle')",
 		))
 		.to_owned()
 }
@@ -310,79 +312,6 @@ impl<E: Executor> Scope<E> {
 		RunLease::release(self.tx.executor(), owned.id, token).await?;
 		Ok(())
 	}
-}
-
-/// Matches `run_activations` rows whose `reason = 'duty_event:<uuid>'` can be
-/// returned by `duty_events::event` for the same Run and tenant. The regex
-/// guard inside `CASE` keeps `::uuid` from evaluating on malformed text.
-pub(crate) fn deliverable_duty_event_condition() -> SimpleExpr {
-	let reason = Expr::col((Alias::new("run_activations"), Alias::new("reason")));
-	let event_id = SimpleExpr::FunctionCall(
-		"substr".into_iden(),
-		vec![reason.clone().into(), Expr::value(12_i32).into()],
-	)
-	.cast_as("uuid");
-	let plan_wait = Query::select()
-		.expr(Expr::value(1_i32))
-		.from(Alias::new("duty_plan_waits"))
-		.and_where(
-			Expr::col((Alias::new("duty_plan_waits"), Alias::new("tenant")))
-				.equals((Alias::new("run_activations"), Alias::new("tenant"))),
-		)
-		.and_where(
-			Expr::col((Alias::new("duty_plan_waits"), Alias::new("run_id")))
-				.equals((Alias::new("run_activations"), Alias::new("run_id"))),
-		)
-		.and_where(
-			Expr::col((Alias::new("duty_plan_waits"), Alias::new("event_id")))
-				.equals((Alias::new("duty_events"), Alias::new("id"))),
-		)
-		.to_owned();
-	let event = Query::select()
-		.expr(Expr::value(1_i32))
-		.from(Alias::new("duty_events"))
-		.and_where(Expr::col((Alias::new("duty_events"), Alias::new("id"))).eq(event_id))
-		.and_where(
-			Expr::col((Alias::new("duty_events"), Alias::new("tenant")))
-				.equals((Alias::new("run_activations"), Alias::new("tenant"))),
-		)
-		.cond_where(
-			Condition::any()
-				.add(
-					Expr::col((Alias::new("duty_events"), Alias::new("run_id")))
-						.equals((Alias::new("run_activations"), Alias::new("run_id"))),
-				)
-				.add(Expr::exists(plan_wait)),
-		)
-		.to_owned();
-	Expr::case()
-		.when(
-			reason.binary(
-				BinOper::Matches,
-				Expr::value(
-					"^duty_event:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
-				),
-			),
-			Expr::exists(event),
-		)
-		.else_result(Expr::value(false))
-		.into()
-}
-
-pub(crate) fn terminal_task_reasons(task: Uuid) -> [String; 5] {
-	aidash_application::ports::execution::ThreadEvent::WAIT_ENDING_STATUSES
-		.map(|status| format!("thread_task:{task}:{status}"))
-}
-
-/// Both the scheduler and the worker use this filter for the watched Tasks.
-pub(crate) fn team_wait_event_condition(tasks: &[Uuid]) -> Condition {
-	let mut reasons = Condition::any().add(deliverable_duty_event_condition());
-	for &task in tasks {
-		reasons = reasons
-			.add(Expr::col("reason").is_in(terminal_task_reasons(task)))
-			.add(Expr::col("reason").eq(format!("context_retry_exhausted:{task}")));
-	}
-	reasons
 }
 
 #[async_trait]
@@ -589,13 +518,22 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		}
 		Ok(None)
 	}
-	async fn input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
-		let newer = Query::select()
+	async fn input_after(
+		&mut self,
+		run: Uuid,
+		seq: i64,
+		filter: aidash_domain::run_input::InputWakeFilter,
+	) -> aidash_application::Result<bool> {
+		let mut newer = Query::select()
 			.expr(Expr::value(1_i64))
 			.from(Alias::new("run_inputs"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("seq").gt(Expr::value(seq)))
 			.to_owned();
+		let condition = crate::apps::execution::repositories::wait_events::inputs(filter);
+		if !condition.is_empty() {
+			newer.cond_where(condition);
+		}
 		exists(self.tx.executor(), newer).await.map_err(Into::into)
 	}
 	async fn operation_finished(
@@ -614,85 +552,18 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.await
 			.map_err(aidash_application::Error::from)?)
 	}
-	async fn team_input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
-		use aidash_domain::run_input::{SUBNODE_RESULT_PREFIX, TEAM_CONTEXT_PREFIX};
-		// Mirrors `RunInput::wakes_team`: these keys are data that never wakes a team.
-		let mut wakes = Condition::all();
-		for prefix in [
-			SUBNODE_RESULT_PREFIX,
-			TEAM_CONTEXT_PREFIX,
-			crate::apps::execution::models::input_ledger::BACKGROUND_EXIT_PREFIX,
-		] {
-			wakes = wakes.add(Expr::col("idempotency_key").not_like(format!("{prefix}%")));
-		}
-		let newer = Query::select()
-			.expr(Expr::value(1_i64))
-			.from(Alias::new("run_inputs"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("seq").gt(Expr::value(seq)))
-			.cond_where(wakes)
-			.to_owned();
-		exists(self.tx.executor(), newer).await.map_err(Into::into)
-	}
-	async fn team_event_after(
+	async fn next_wait_event(
 		&mut self,
 		run: Uuid,
 		cursor: i64,
-		tasks: &[Uuid],
+		filter: &aidash_domain::WaitFilter,
 	) -> aidash_application::Result<Option<DateTime<Utc>>> {
-		let mut reasons = team_wait_event_condition(tasks);
-		// Retry Interventions are already routed to this task's creator or
-		// delegator. A Work Queue item need not be in the plan wait set.
-		reasons = reasons.add(Expr::col("reason").like("context_retry_exhausted:%"));
-		let (sql, values) = Query::select()
-			.column(Alias::new("created_at"))
-			.from(Alias::new("run_activations"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("generation").gt(Expr::value(cursor)))
-			.cond_where(reasons)
-			.order_by(Alias::new("generation"), Order::Asc)
-			.limit(1)
-			.build(PostgresQueryBuilder);
-		let row = self
-			.tx
-			.executor()
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(Error::from)?;
-		row.map(|row| {
-			let value = QueryRow::from_backend_row(row).data;
-			let at: DateTime<Utc> =
-				serde_json::from_value(value["created_at"].clone()).map_err(Error::from)?;
-			Ok::<DateTime<Utc>, Error>(at + chrono::Duration::seconds(2))
-		})
-		.transpose()
-		.map_err(Into::into)
-	}
-	async fn thread_event_after(
-		&mut self,
-		run: Uuid,
-		cursor: i64,
-	) -> aidash_application::Result<Option<DateTime<Utc>>> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("created_at"))
-			.from(Alias::new("run_activations"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("generation").gt(Expr::value(cursor)))
-			.cond_where(
-				Condition::any()
-					.add(
-						Expr::col((Alias::new("run_activations"), Alias::new("reason")))
-							.like("thread_task:%"),
-					)
-					.add(
-						Expr::col((Alias::new("run_activations"), Alias::new("reason")))
-							.like("context_retry_exhausted:%"),
-					)
-					.add(deliverable_duty_event_condition()),
-			)
-			.order_by(Alias::new("generation"), Order::Asc)
-			.limit(1)
-			.build(PostgresQueryBuilder);
+		let (sql, values) =
+			crate::apps::execution::repositories::wait_events::matching(run, cursor, filter)
+				.column(Alias::new("created_at"))
+				.order_by(Alias::new("generation"), Order::Asc)
+				.limit(1)
+				.build(PostgresQueryBuilder);
 		let row = self
 			.tx
 			.executor()

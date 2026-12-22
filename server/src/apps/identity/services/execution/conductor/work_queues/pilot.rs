@@ -689,9 +689,9 @@ async fn lost_in(
 	})
 }
 
-/// Whether a publication into the Space of the result leaves it open that a file
-/// read at `places` is gone or has other content. Anything else that changed since
-/// the read leaves the fact as it is.
+/// Whether it is open that a file read at `places` is gone or has other content:
+/// somebody published into the Space of the result, or the consumer may no longer
+/// look. Anything else that changed since the read leaves the fact as it is.
 async fn unsettled_in(
 	access: &mut Access,
 	sample: &Sample,
@@ -704,7 +704,11 @@ async fn unsettled_in(
 	let standing = reader
 		.standing_in(access.tx.native_mut(), sample, *run, places)
 		.await?;
-	Ok((standing == Standing::Busy).then_some(Lost::Busy))
+	Ok(match standing {
+		Standing::Busy => Some(Lost::Busy),
+		Standing::Denied => Some(Lost::Authority),
+		Standing::Unchanged | Standing::Changed => None,
+	})
 }
 
 /// The sample whose proof lets the waiting items of `queue` start.
@@ -975,9 +979,9 @@ async fn conclude_in(
 		return Ok(PilotVerificationStepResult::Stale);
 	}
 	// The read took time, and a clearance needs what still holds here. A file that
-	// is gone or differs stays a fact whoever may read it now, but not for another
-	// consumer, which has to read for itself, and not while a publication may
-	// bring the file.
+	// is gone or differs stays a fact, but not for another consumer, which has to
+	// read for itself, not for one that lost its access, and not while a publication
+	// may bring the file.
 	let places = found.places.as_ref();
 	let lost = match (&found.finding, &check.delivery) {
 		_ if consumer_of(state, check, sample.result.as_ref()) != sample.consumer => {

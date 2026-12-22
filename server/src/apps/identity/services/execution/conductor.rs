@@ -2,6 +2,8 @@
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
 #[path = "conductor/journal.rs"]
 pub(crate) mod journal;
+#[path = "conductor/lost_calls.rs"]
+mod lost_calls;
 #[path = "conductor/migration.rs"]
 pub(crate) mod migration;
 #[path = "conductor/nodes.rs"]
@@ -10,6 +12,8 @@ mod nodes;
 pub(crate) mod participants;
 #[path = "conductor/plan.rs"]
 pub(crate) mod plan;
+#[path = "conductor/requests.rs"]
+pub(crate) mod requests;
 
 #[path = "conductor/settlement.rs"]
 pub(crate) mod settlement;
@@ -1134,6 +1138,19 @@ impl WorkerAuthority {
 			} else {
 				invoke(&mut access, f, local, op, input.clone(), key).await
 			};
+			// A read binds nobody and holds no Card head.
+			let binds = !matches!(
+				op,
+				"queue_delivery_read" | "queue_wave_read" | "topology_check" | "task_plan_read"
+			);
+			let result = match result {
+				Ok(output) if binds => {
+					Box::pin(requests::settle_call(&f.store, &mut **access.tx, local))
+						.await
+						.map(|()| output)
+				}
+				result => result,
+			};
 			let result = batch::finish(&mut **access.tx, result).await;
 			if participant && matches!(op, "pass" | "work_return") {
 				// These operations run the full Card pass below, after releasing
@@ -1276,10 +1293,15 @@ impl WorkerAuthority {
 		}
 		if !failed_dispatches.is_empty() {
 			output["dispatch_failures"] = json!(failed_dispatches);
-			output["team_wait"] = json!(false);
-			if let Some(output) = output.as_object_mut() {
-				output.remove("wait_seconds");
+			// The caller stays awake to handle the failed dispatches.
+			if participant {
+				aidash_domain::ToolOutcome::TeamAction(
+					aidash_domain::TeamActionOutcome::DispatchFailed,
+				)
+			} else {
+				aidash_domain::ToolOutcome::Handoff(aidash_domain::HandoffOutcome::DispatchFailed)
 			}
+			.write_receipt(&mut output);
 		}
 		if participant && matches!(op, "pass" | "work_return") {
 			// The tool receipt is already committed. Release the authority
@@ -1572,7 +1594,10 @@ pub(super) async fn invoke(
 			)?);
 		}
 		"task_plan_confirm" => return plan::confirm(access, f, run, input).await,
-		"task_plan_reject" => return plan::reject(access, run, input).await,
+		"task_plan_reject" => return plan::reject(access, f, run, input).await,
+		"request_reply" => {
+			return requests::resolution::request_reply(access, f, run, input, key).await;
+		}
 		"task_plan_observe" => return plan::observe(access, run, input, key).await,
 		"team_stop" => {
 			let reason = input["reason"]
@@ -1587,9 +1612,11 @@ pub(super) async fn invoke(
 			return Ok(json!({"stopped":true,"unended_runs":unended,"discarded":discarded}));
 		}
 		aidash_domain::tool::conductor::BREAKER_RESUME => {
+			hold_card(access, run).await?;
 			return resume_queue(access, run, &input, key).await;
 		}
 		op if aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op) => {
+			hold_card(access, run).await?;
 			return decide(access, f, run, op, input, key).await;
 		}
 		_ => {}
@@ -1621,6 +1648,17 @@ pub(super) async fn invoke(
 		_ => TeamCall::Tool(op),
 	};
 	team_operation(access, f, run, &task, call, input, key).await
+}
+
+/// Take the head that [`requests::settle_call`] needs at the end of the call
+/// before the call locks a team's own head. Every other writer takes them in
+/// this order (ADR 0240 Section 6).
+async fn hold_card(access: &mut Access, run: &Run) -> Result<()> {
+	let card = requests::call_card(&mut **access.tx, run).await?;
+	if !crate::apps::execution::models::CardHead::lock(&mut **access.tx, card).await? {
+		return Err(Error::NotFound("The Card is gone.".into()));
+	}
+	Ok(())
 }
 
 /// What only the live Conductor of the Root decides (ADR 0253). A repeated call
@@ -1923,16 +1961,18 @@ async fn team_operation(
 		if let Some(state) = saved(access, run.thread_id).await?
 			&& state.is_team()
 		{
-			output["team_tasks"] = json!(
-				state
+			// Answering a Node's question from a team waits on the whole team.
+			aidash_domain::ToolOutcome::Handoff(aidash_domain::HandoffOutcome::Team {
+				tasks: state
 					.runtime
 					.members
 					.values()
 					.map(|m| m.task)
 					.chain(state.runtime.node_tasks.keys().copied())
-					.collect::<Vec<_>>()
-			);
-			output["team_wait"] = json!(true);
+					.collect(),
+				wait_tasks: None,
+			})
+			.write_receipt(&mut output);
 		}
 		return record_receipt(access, run, op, &input, key, output).await;
 	}
@@ -1975,6 +2015,13 @@ async fn team_operation(
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
+	// What the change resolves is checked whole before anything is applied,
+	// and committed after it (ADR 0240 §3).
+	let resolution = if op == "topology_apply" {
+		requests::resolution::Resolution::prepare(access, run, &input, true).await?
+	} else {
+		None
+	};
 	if op == "topology_apply"
 		&& let Some(old) = &saved
 	{
@@ -1990,11 +2037,17 @@ async fn team_operation(
 			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
 				return Err(Error::Refused(format!("Write a new why for {path}.")));
 			}
+			let resolved_request = resolution
+				.as_ref()
+				.is_some_and(requests::resolution::Resolution::justifies);
 			if input["request"].is_null() {
-				if input["migration"].is_null() {
+				if input["migration"].is_null() && !resolved_request {
 					return Err(Error::Refused("Name the Topology Request message behind this change or supply a migration with new evidence.".into()));
 				}
-			} else {
+			} else if !resolution
+				.as_ref()
+				.is_some_and(requests::resolution::Resolution::request_is_id)
+			{
 				let request = input["request"]
 					.as_str()
 					.and_then(|v| v.parse::<Uuid>().ok())
@@ -2072,7 +2125,14 @@ async fn team_operation(
 	{
 		write_playbooks(access, run.thread_id, &record).await?;
 	}
-	Ok(output)
+	match resolution {
+		Some(resolution) if output["revision"].is_number() => {
+			resolution
+				.finish_topology_apply(access, f, run, &input, key, output)
+				.await
+		}
+		_ => Ok(output),
+	}
 }
 
 async fn record_receipt(

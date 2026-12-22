@@ -198,6 +198,10 @@ pub struct Store {
 	pub(crate) silent_nodes:
 		std::sync::Arc<crate::apps::federation::remote::services::wire::SilentNodes>,
 	pub(crate) role_prompts: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	/// Phase-2 rollout gate for the Conductor Request contract (ADR 0240 §8):
+	/// admitting Conductor Requests, Conductor Questions and their Journal
+	/// shapes. Defaults to `false` (phase 1 reader-first rollout).
+	pub(crate) conductor_requests: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	pub(crate) journal_cache: std::sync::Arc<crate::cache::JournalCache>,
 }
 
@@ -259,11 +263,11 @@ pub(crate) enum Settling {
 }
 
 /// Who may save a Run: the worker holding its lease, or the Card Writer
-/// ending a Run in Settle Wait (#1847).
+/// ending a Run in Settle Wait (#1847, ADR 0227 §1).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RunFence {
 	Worker(Uuid),
-	Settle,
+	Settle(Uuid),
 }
 
 /// How a Run's message is attributed. `run` is the Run that published it on
@@ -727,6 +731,7 @@ impl Store {
 			role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
 				role_prompts_enabled(),
 			)),
+			conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			journal_cache,
 		}
 		.with_memory_recovery(memory_recovery))
@@ -815,6 +820,26 @@ impl Store {
 	pub fn set_role_prompts(&self, enabled: bool) {
 		self.role_prompts
 			.store(enabled, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// Configure the ADR 0240 phase-2 Conductor Request switch from `[deployment]`.
+	pub fn with_conductor_requests(mut self, enabled: bool) -> Self {
+		self.conductor_requests = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(enabled));
+		self
+	}
+
+	/// Toggle the ADR 0240 phase-2 Conductor Request switch across clones of this Store.
+	pub fn set_conductor_requests(&self, enabled: bool) {
+		self.conductor_requests
+			.store(enabled, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// Whether new Conductor Requests are admitted (ADR 0240 §8). Readers always
+	/// accept the new Journal shapes; a Card whose Conductor binding lacks
+	/// `request_reply` stays on the legacy contract either way.
+	pub fn conductor_requests_enabled(&self) -> bool {
+		self.conductor_requests
+			.load(std::sync::atomic::Ordering::Relaxed)
 	}
 
 	pub fn with_preview(mut self, domain: Option<String>, pod_port: Option<u16>) -> Self {
@@ -963,6 +988,7 @@ impl Store {
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
+			conductor_requests: self.conductor_requests.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -1049,6 +1075,7 @@ impl Store {
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
+			conductor_requests: self.conductor_requests.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -2840,6 +2867,7 @@ impl Store {
 			scope,
 			async |tx| {
 				nonempty(key, "idempotency key")?;
+				self.conductor_may_complete(tx, id, run, completion).await?;
 				if let Some(card) =
 					super::settle::defer(tx, id, run, owner, key, completion, publication, abandon)
 						.await?
@@ -2856,6 +2884,42 @@ impl Store {
 		match ending {
 			Ending::Ended(ended) => Ok(*ended),
 			Ending::Settling(card) => Err(Settling::Card(card)),
+		}
+	}
+	/// The Card Writer's check of a Conductor's normal completion, in the
+	/// transaction that commits it (ADR 0240 §6): an open Conductor Request,
+	/// or Card work nobody else can move, refuses it. The Card's head is
+	/// taken first and held to the commit, so a request opened meanwhile
+	/// either lands before this check or waits for the completion and then
+	/// finds the Conductor gone. A failed or `could_not` end is no normal
+	/// completion and is never held.
+	async fn conductor_may_complete(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		task: Uuid,
+		run: Uuid,
+		completion: &aidash_domain::deliverable::Completion,
+	) -> Result<()> {
+		if completion.failed()
+			|| completion.outcome == Some(aidash_domain::goal::TaskOutcome::CouldNot)
+		{
+			return Ok(());
+		}
+		let conductor = InputRecord::read_run(&mut **tx, run).await?;
+		if conductor.task_id != task {
+			return Ok(());
+		}
+		match crate::authorization::execution::conductor::requests::conductor_wait(
+			self,
+			&mut **tx,
+			&conductor,
+			None,
+			&[],
+		)
+		.await?
+		{
+			Some((denial, _)) => Err(Error::ConductorWaitDenied(Box::new(denial))),
+			None => Ok(()),
 		}
 	}
 	// Preserve the existing fenced store contract while sharing the caller authority transaction.
@@ -4292,9 +4356,11 @@ impl Store {
 		scope: &TenancyScope,
 		run: &Run,
 		worker: Uuid,
-		kind: &str,
+		kind: aidash_domain::run_state::RunEventKind,
 	) -> Result<Run> {
 		let mut tx = self.pool.begin(scope).await?;
+		crate::authorization::execution::conductor::requests::observe_replies(self, &mut *tx, run)
+			.await?;
 		let (saved, closed, wakes) = match self.save_run_in(&mut tx, run, worker, kind).await {
 			// The stale response's attempt closes as discarded once the save
 			// that would have accepted it is rolled back.
@@ -4318,6 +4384,98 @@ impl Store {
 		);
 		Ok(saved)
 	}
+	/// Save a wait the Card Writer verifies first, in the same transaction
+	/// (ADR 0240 §6, §2). The Card's head is taken before the Run row, so a
+	/// request opened after the check waits for this commit and then finds
+	/// the wait (and wakes it). A denied Conductor wait and a Participant that
+	/// need not wait save nothing.
+	pub async fn save_gated_wait(
+		&self,
+		scope: &TenancyScope,
+		run: &mut Run,
+		worker: Uuid,
+		kind: aidash_domain::run_state::RunEventKind,
+		gate: aidash_application::ports::execution::WaitGate,
+	) -> Result<aidash_application::ports::execution::GatedSave> {
+		use crate::authorization::execution::conductor::requests;
+		use aidash_application::ports::execution::{GatedSave, WaitGate};
+		let mut tx = self.pool.begin(scope).await?;
+		requests::observe_replies(self, &mut *tx, run).await?;
+		match gate {
+			WaitGate::ConductorAbandon { wait, tasks } => {
+				if let Some((denial, _)) =
+					requests::conductor_wait(self, &mut *tx, run, Some(wait), &tasks).await?
+				{
+					tx.commit().await?;
+					return Ok(GatedSave::Denied(Box::new(denial)));
+				}
+			}
+			WaitGate::Participant { request } => {
+				match requests::participant_wait(self, &mut *tx, run, request).await? {
+					Ok(pending) => {
+						if let Some(gate) = run.recovery.conductor_request.as_mut() {
+							gate.pending_delivery = pending;
+						}
+					}
+					Err(note) => {
+						tx.commit().await?;
+						return Ok(GatedSave::Resume { note });
+					}
+				}
+			}
+		}
+		let (saved, closed, wakes) = match self.save_run_in(&mut tx, run, worker, kind).await {
+			Err(Error::StaleInference) => {
+				tx.rollback().await?;
+				self.discard_stale_inference(scope, run.id, worker).await;
+				return Err(Error::StaleInference);
+			}
+			result => result?,
+		};
+		tx.commit().await?;
+		wakes.deliver(self);
+		if let Some(wait) = run.recovery.placement.as_ref()
+			&& saved.recovery.placement.is_none()
+		{
+			super::placement::recovered(wait);
+		}
+		crate::apps::execution::repositories::inference::record_interruptions(&closed);
+		crate::apps::knowledge::repositories::engine_jobs::closing::scheduled_after_terminal(
+			self, &saved,
+		);
+		Ok(GatedSave::Saved)
+	}
+	/// Whether a Participant parked on `request` may resume (ADR 0240 §2).
+	pub async fn conductor_reply(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+		request: aidash_domain::conductor_request::ConductorRequestId,
+	) -> Result<aidash_application::ports::execution::ConductorReplyGate> {
+		use crate::authorization::execution::conductor::requests::{self, Gate};
+		use aidash_application::ports::execution::ConductorReplyGate;
+		let mut tx = self.pool.begin(scope).await?;
+		let gate = requests::participant_gate(self, &mut *tx, run, request).await?;
+		tx.commit().await?;
+		Ok(match gate {
+			Gate::Resume => ConductorReplyGate::Resume,
+			Gate::Wait { pending_delivery } => ConductorReplyGate::Wait { pending_delivery },
+			Gate::Closed { note } => ConductorReplyGate::Closed { note },
+		})
+	}
+	/// Whether the Conductor `run` may complete its Card now; `None` when it
+	/// may. The completion's own commit checks again.
+	pub async fn conductor_completion_gate(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
+		use crate::authorization::execution::conductor::requests;
+		let mut tx = self.pool.begin(scope).await?;
+		let denial = requests::conductor_wait(self, &mut *tx, run, None, &[]).await?;
+		tx.commit().await?;
+		Ok(denial.map(|(denial, _)| Box::new(denial)))
+	}
 	/// Lease-fenced Context Projection save. New Context Journal entries are
 	/// appended in the caller's transaction, so the journal never trails it.
 	/// Returns the Inference Attempt outcomes it closed and any post-commit
@@ -4327,7 +4485,7 @@ impl Store {
 		tx: &mut crate::database::native::Transaction,
 		run: &Run,
 		worker: Uuid,
-		kind: &str,
+		kind: aidash_domain::run_state::RunEventKind,
 	) -> Result<(
 		Run,
 		Vec<aidash_domain::provider::progress::ProgressOutcome>,
@@ -4338,38 +4496,85 @@ impl Store {
 	}
 	/// [`Self::save_run_in`] under either fence. The Card Writer ends a Run
 	/// in Settle Wait, which no worker holds, through the same save so the
-	/// end has the same effects as a worker's (#1847, ADR 0222).
+	/// end has the same effects as a worker's (#1847, ADR 0222, ADR 0227 §1).
 	pub(crate) async fn save_run_fenced(
 		&self,
 		tx: &mut crate::database::native::Transaction,
 		run: &Run,
 		fence: RunFence,
-		kind: &str,
+		kind: aidash_domain::run_state::RunEventKind,
 	) -> Result<(
 		Run,
 		Vec<aidash_domain::provider::progress::ProgressOutcome>,
 		super::interventions::PostCommitWakes,
 	)> {
+		let transition = aidash_domain::run_state::machine::next(
+			aidash_domain::run_state::RunSlot::from_run(run),
+			aidash_domain::run_state::RunEvent::StepSaved { kind },
+			run.updated_at,
+		)?;
+		self.save_run_transition(tx, run, fence, transition).await
+	}
+	/// Execute a precomputed [`aidash_domain::run_state::RunTransition`] using
+	/// only its typed [`aidash_domain::run_state::RunEffects`].
+	pub(crate) async fn save_run_transition(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		run: &Run,
+		fence: RunFence,
+		transition: aidash_domain::run_state::RunTransition,
+	) -> Result<(
+		Run,
+		Vec<aidash_domain::provider::progress::ProgressOutcome>,
+		super::interventions::PostCommitWakes,
+	)> {
+		use aidash_domain::run_state::{
+			ControlEffect, EventPayload, InferenceCloseEffect, InterventionEffect, LeaseEffect,
+		};
 		let worker = match fence {
 			RunFence::Worker(worker) => Some(worker),
-			RunFence::Settle => None,
+			RunFence::Settle(_) => None,
 		};
+		let aidash_domain::run_state::RunTransition {
+			mut slot,
+			mut effects,
+		} = transition;
 		let mut wakes = super::interventions::PostCommitWakes::empty();
-		if kind == "execution.repeat_paused" {
-			let worker = worker
-				.ok_or_else(|| Error::Invalid("only a worker pauses a repeated Run".into()))?;
-			let (sql, values) = Query::update()
+		if let ControlEffect::Change {
+			to,
+			source,
+			require_active,
+		} = effects.control
+		{
+			let worker = worker.ok_or_else(|| {
+				Error::Invalid("only a worker applies control effects here".into())
+			})?;
+			let mut update = Query::update();
+			update
 				.table(Alias::new("task_executions"))
-				.value(Alias::new("control"), "PAUSED")
-				.value(Alias::new("control_source"), "system")
+				.value(Alias::new("control"), to.as_str())
+				.value(Alias::new("control_source"), source.as_str())
 				.value_expr(
 					Alias::new("control_revision"),
 					Expr::col("control_revision").add(Expr::value(1_i64)),
 				)
 				.and_where(Expr::col("id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
-				.and_where(Expr::col("control").eq("ACTIVE"))
-				.build(PostgresQueryBuilder);
+				.and_where(Expr::col("lease_owner").eq(Expr::value(worker)));
+			if require_active {
+				update.and_where(Expr::col("control").eq("ACTIVE"));
+			} else if to == RunControl::Paused && source != ControlSource::DeploymentAdministrator {
+				// A Safety Stop placed after the worker read the Run stays (ADR 0101).
+				update.and_where(
+					Expr::col("control")
+						.eq("PAUSED")
+						.and(
+							Expr::col("control_source")
+								.eq(ControlSource::DeploymentAdministrator.as_str()),
+						)
+						.not(),
+				);
+			}
+			let (sql, values) = update.build(PostgresQueryBuilder);
 			if tx
 				.execute(&sql, convert_values(values))
 				.await?
@@ -4381,24 +4586,11 @@ impl Store {
 				));
 			}
 			wakes.extend(
-				super::interventions::transition(
-					&mut **tx,
-					run.id,
-					aidash_domain::intervention::Recovery::NeedsDecision(
-						aidash_domain::intervention::Kind::RepeatPause,
-					),
-					"",
-				)
-				.await?,
+				super::interventions::apply_effect(&mut **tx, run.id, &effects.intervention)
+					.await?,
 			);
 		}
-		if kind == "model.completed" {
-			// A response is durable only when every accepted input was present in
-			// its provider request. `FOR NO KEY UPDATE`: this save changes no key
-			// column, and a `FOR KEY SHARE` reader such as a memory evidence check
-			// must not block it (#1157). Admission locks the inbox head instead of
-			// this row (#1847), so the head is taken before the check below: a
-			// sender that is admitting commits first and the check sees its input.
+		if effects.require_fresh_input {
 			let _: Uuid = {
 				let query_bind_1 = run.id;
 				crate::database::native::query_scalar(
@@ -4438,39 +4630,30 @@ impl Store {
 				return Err(Error::StaleInference);
 			}
 		}
-		// Source observation and Degraded context
-		// continue the same step. A revoked summary's restoration keeps the
-		// lease so the step's authority pause applies to the saved Run. An
-		// adopted compaction ends its step and releases the lease so the next
-		// poll can continue the Run immediately.
-		let retain_lease = aidash_domain::run_state::persistence::retains_lease(kind);
+		let retain_lease = effects.lease == LeaseEffect::Keep;
 		// A Task that ended first has settled this attempt, and its Run ends the
 		// same way whatever the worker expected.
-		let end = if run.phase().is_terminal() {
-			Some(terminal_port::run_end_in(tx.as_mut(), run.id, run.phase()).await?)
+		let end = if slot.state.phase().is_terminal() {
+			Some(terminal_port::run_end_in(tx.as_mut(), run.id, slot.state.phase()).await?)
 		} else {
 			None
 		};
-		let mut reconciled = None;
 		if let Some(end) = &end
-			&& end.phase() != run.phase()
+			&& end.phase() != slot.state.phase()
 		{
-			let mut run = run.clone();
-			run.state = terminal_port::ended_state(end.phase())?;
-			reconciled = Some(run);
+			slot.state = terminal_port::ended_state(end.phase())?;
+			effects.cancel_subnodes = end.phase() == RunPhase::Cancelled;
 		}
-		let run = reconciled.as_ref().unwrap_or(run);
-		let aidash_domain::run_state::persistence::WorkerSnapshot { pending, causes } =
-			run.worker_snapshot(kind)?;
+		let pending = aidash_domain::run_state::encode(&slot.state, &slot.recovery)?;
 		// Only the row knows what this Node froze for the Home. A Run that is
 		// still ending keeps it; one that goes on will end another way.
 		let safe_context = aidash_domain::context::Context {
 			final_settlement: None,
 			..run.context.clone()
 		};
-		let ending_under_way = run.phase().is_terminal()
-			|| run.state.failure_delivery()
-			|| run.state.tool().is_ok_and(|tool| tool.finalizing);
+		let ending_under_way = slot.state.phase().is_terminal()
+			|| slot.state.failure_delivery()
+			|| slot.state.tool().is_ok_and(|tool| tool.finalizing);
 		let context = serde_json::to_value(&safe_context)?;
 		let context: SimpleExpr = if ending_under_way {
 			SimpleExpr::CustomWithExpr(
@@ -4499,12 +4682,12 @@ impl Store {
 					],
 				),
 			)
-			.value_expr(Alias::new("step"), Expr::value(run.step))
+			.value_expr(Alias::new("step"), Expr::value(slot.step))
 			.value_expr(
 				Alias::new("causes"),
 				SimpleExpr::CustomWithExpr(
 					"((?::jsonb - 'unrecorded_calls') || jsonb_strip_nulls(jsonb_build_object('unrecorded_calls', causes->'unrecorded_calls')))".to_owned(),
-					vec![Expr::value(serde_json::to_value(&causes)?).into()],
+					vec![Expr::value(serde_json::to_value(&slot.causes)?).into()],
 				),
 			)
 			.value_expr(
@@ -4513,7 +4696,7 @@ impl Store {
 			)
 			.value_expr(
 				Alias::new("observed_input_seq"),
-				Expr::value(run.observed_input_seq),
+				Expr::value(slot.observed_input_seq),
 			)
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 			.value_expr(
@@ -4521,38 +4704,43 @@ impl Store {
 				Expr::cust(if retain_lease { "lease_owner" } else { "NULL" }),
 			)
 			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.and_where(match worker {
-				Some(worker) => Expr::col("lease_owner")
+			.and_where(match fence {
+				RunFence::Worker(worker) => Expr::col("lease_owner")
 					.eq(Expr::value(worker))
 					.and(crate::apps::execution::models::RunLease::live(
 						"task_executions",
 					))
 					.and(Expr::cust("pending->'tenant_deletion' IS NULL"))
 					.and(
-						Expr::value(kind != "model.completed")
+						Expr::value(effects.allow_cancelled)
 							.or(Expr::col("control").ne(Expr::value("CANCELLED"))),
 					),
-				// Settle Wait: only the Card Writer can end an unleased Run.
-				None => {
+				// Settle Wait: no worker holds the Run, and only the Card
+				// Writer ends it, fenced by WaitingState::Settle.request_id.
+				RunFence::Settle(request_id) => {
 					use reinhardt::query::IntoIden;
-					let wait = SimpleExpr::FunctionCall(
-						"jsonb_extract_path_text".into_iden(),
-						vec![
-							Expr::col("causes").into(),
-							Expr::value("current_wait").into(),
-							Expr::value("kind").into(),
-						],
-					);
+					let wait = |field: &str| {
+						SimpleExpr::FunctionCall(
+							"jsonb_extract_path_text".into_iden(),
+							vec![
+								Expr::col("pending").into(),
+								Expr::value("data").into(),
+								Expr::value(field).into(),
+							],
+						)
+					};
 					Expr::col("lease_owner")
 						.is_null()
-						.and(wait.eq(Expr::value("settle")))
+						.and(Expr::col("phase").eq(Expr::value(RunPhase::Waiting.as_str())))
+						.and(wait("reason").eq(Expr::value("settle")))
+						.and(wait("request_id").eq(Expr::value(request_id.to_string())))
 				}
 			});
 		let saved: Option<Run> = match end {
 			Some(end) => {
 				let ending = Ending {
 					evidence: aidash_domain::settlement::AttemptEvidence {
-						causes: Some(&causes),
+						causes: Some(&slot.causes),
 						completion: run.context.final_completion.as_deref(),
 						declared: run.context.task_outcome.as_ref(),
 						..Default::default()
@@ -4572,7 +4760,10 @@ impl Store {
 			None => {
 				aidash_server::database::query_as(
 					&update
-						.value_expr(Alias::new("phase"), Expr::value(run.phase().as_str()))
+						.value_expr(
+							Alias::new("phase"),
+							Expr::value(slot.state.phase().as_str()),
+						)
 						.returning_all()
 						.to_string(PostgresQueryBuilder),
 				)
@@ -4584,16 +4775,25 @@ impl Store {
 		if !retain_lease && let Some(worker) = worker {
 			crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		}
-		if saved.phase().is_terminal() || saved.control == RunControl::Active {
-			wakes.extend(
-				super::interventions::transition(
-					&mut **tx,
-					saved.id,
-					aidash_domain::intervention::Recovery::waiting(&saved.state),
-					"",
-				)
-				.await?,
-			);
+		if matches!(effects.control, ControlEffect::Unchanged)
+			&& (saved.phase().is_terminal() || saved.control == RunControl::Active)
+		{
+			if !matches!(effects.intervention, InterventionEffect::Keep) {
+				wakes.extend(
+					super::interventions::apply_effect(&mut **tx, saved.id, &effects.intervention)
+						.await?,
+				);
+			} else {
+				wakes.extend(
+					super::interventions::transition(
+						&mut **tx,
+						saved.id,
+						aidash_domain::intervention::Recovery::waiting(&saved.state),
+						"",
+					)
+					.await?,
+				);
+			}
 		}
 		super::interventions::verify_wait_resolver(
 			&mut **tx,
@@ -4602,7 +4802,8 @@ impl Store {
 			self.pool.dashboard_policy().is_some(),
 		)
 		.await?;
-		if kind == aidash_application::external_agent::ALLOWANCE_WAIT_EVENT
+		if effects.event_kind
+			== aidash_domain::run_state::RunEventKind::WaitingForExternalAgentAllowance
 			&& let RunState::Waiting(wait) = &saved.state
 			&& let WaitingState::ExternalAgentAllowance { resets_at, resume } = wait.as_ref()
 			&& let Some(operation) = aidash_application::external_agent::allowance_operation(resume)
@@ -4616,7 +4817,7 @@ impl Store {
 			)
 			.await?;
 		}
-		if kind == "execution.resumed"
+		if effects.event_kind == aidash_domain::run_state::RunEventKind::Resumed
 			&& let RunState::ToolCall(progress) = &saved.state
 			&& let Some(operation) =
 				aidash_application::external_agent::left_allowance_wait(progress)
@@ -4626,20 +4827,14 @@ impl Store {
 				.await?;
 		}
 		let mut saved = saved;
-		// A new input can discard a response while its tool waits for capacity.
-		// Thinking uses a fresh response epoch, so those calls cannot resume
-		// under the old keys, just as after connection recovery (#1195).
-		let moved_on = kind == "execution.failure_deferred_for_connection"
-			|| (kind == "execution.message_received"
-				&& matches!(&saved.state, RunState::Thinking(_)));
-		if moved_on && !saved.phase().is_terminal() {
+		// The terminal port has closed the calls of a Run that ended.
+		if effects.close_unrecorded_invocations && !saved.phase().is_terminal() {
 			saved
 				.causes
 				.unrecorded_calls
 				.extend(InvocationRecord::close_unrecorded(tx.as_mut(), saved.id, true).await?);
 		}
-		if saved.phase().is_terminal() {
-			// Closing an open attempt appends an event, so lock first; see `lock_end`.
+		if effects.close_terminal_resources {
 			super::subnodes::lock_for_end(tx, saved.id).await?;
 			InferenceUsage::abandon_at_end(tx.as_mut(), saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
@@ -4657,62 +4852,61 @@ impl Store {
 				saved.phase(),
 			)
 			.await?;
+		}
+		if effects.detach_outages {
 			super::outages::detach(tx.as_mut(), saved.id).await?;
 		}
-		if kind == "model.completed"
+		if effects.accept_sources
 			&& let Some(worker) = worker
 		{
 			super::source_delivery::accept(self, tx, &saved, worker).await?;
 		}
 		super::context_journal::append(tx, run.id, &safe_context).await?;
-		// The accepted response and its attempt's outcome commit together. A Run
-		// that ends here cannot be claimed again, so its orphaned attempt closes now.
-		let closed = if kind == "model.completed" {
-			crate::apps::execution::repositories::inference::close_pending(
-				tx.as_mut(),
-				self.deployment.as_str(),
-				run.id,
-				Some(aidash_domain::provider::progress::ProgressOutcome::Accepted),
-			)
-			.await?;
-			Vec::new()
-		} else if saved.phase().is_terminal() {
-			crate::apps::execution::repositories::inference::close_pending(
-				tx.as_mut(),
-				self.deployment.as_str(),
-				run.id,
-				None,
-			)
-			.await?
-		} else {
-			Vec::new()
+		let closed = match effects.inference_close {
+			InferenceCloseEffect::Accepted => {
+				crate::apps::execution::repositories::inference::close_pending(
+					tx.as_mut(),
+					self.deployment.as_str(),
+					run.id,
+					Some(aidash_domain::provider::progress::ProgressOutcome::Accepted),
+				)
+				.await?;
+				Vec::new()
+			}
+			InferenceCloseEffect::Orphaned => {
+				crate::apps::execution::repositories::inference::close_pending(
+					tx.as_mut(),
+					self.deployment.as_str(),
+					run.id,
+					None,
+				)
+				.await?
+			}
+			InferenceCloseEffect::Keep => Vec::new(),
 		};
 		let mut data = json!({"run_id":saved.id,"task_id":saved.task_id,"thread_id":saved.thread_id,"agent_id":saved.agent_id,"phase":saved.phase(),"step":saved.step,"causes":saved.causes.listed(),"context_usage":saved.context.usage});
 		if worker.is_none() {
-			// Readers can tell a Run its Card Writer ended (#1847).
 			data["settled_by"] = json!("card_writer");
 		}
-
-		if kind == "execution.semantic_degraded"
-			&& let Some(degraded) = run.recovery.degraded.recent.last()
-		{
-			// Only the typed cause: no endpoint, upstream body or query (ADR 0059).
-			data["cause"] = serde_json::to_value(degraded.cause)?;
+		match effects.event_payload {
+			EventPayload::SemanticDegraded => {
+				if let Some(degraded) = run.recovery.degraded.recent.last() {
+					data["cause"] = serde_json::to_value(degraded.cause)?;
+				}
+			}
+			EventPayload::PluginToolsPinned => {
+				data["skipped"] = serde_json::to_value(
+					run.context
+						.plugin_tools
+						.as_ref()
+						.map(aidash_domain::agent_plugin::PluginTools::skipped)
+						.unwrap_or_default(),
+				)?;
+			}
+			EventPayload::None => {}
 		}
-		if kind == "execution.plugin_tools_pinned" {
-			// Only names and reason codes: no URL, header, finding detail or server answer (ADR 0073).
-			data["skipped"] = serde_json::to_value(
-				run.context
-					.plugin_tools
-					.as_ref()
-					.map(aidash_domain::agent_plugin::PluginTools::skipped)
-					.unwrap_or_default(),
-			)?;
-		}
-		if saved.phase().is_terminal() {
-			// A Subnode outlives its creator's completion or failure; only a
-			// cancellation still reaches what the creator built (#1012).
-			if saved.phase() == RunPhase::Cancelled {
+		if effects.close_terminal_resources {
+			if effects.cancel_subnodes {
 				self.subnode_control_in(
 					tx,
 					saved.id,
@@ -4728,7 +4922,7 @@ impl Store {
 			tx,
 			run.id,
 			(run.is_local(self.deployment.as_str())).then_some(run.thread_id),
-			kind,
+			effects.event_kind.as_str(),
 			data,
 		)
 		.await?;
@@ -5315,6 +5509,28 @@ impl Store {
 				"manual recompaction requires a Tenant resume".into(),
 			));
 		}
+		// Every control write takes this lock first, so the Safety Stop it reads
+		// is the one its UPDATE below replaces (ADR 0101).
+		let current: Option<(String, String)> = crate::database::native::query_as(
+			&Query::select()
+				.columns(["control", "control_source"].map(Alias::new))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.lock(reinhardt::query::LockType::NoKeyUpdate)
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["control", "control_source"])
+		.fetch_optional(&mut *tx)
+		.await?;
+		if let Some((held, held_by)) = current {
+			aidash_domain::run_state::keep_safety_stop(
+				held.try_into()?,
+				held_by.try_into()?,
+				None,
+				action,
+				source,
+			)?;
+		}
 		let control = action.control();
 		let mut resumed_pending = None;
 		let mut semantic_retry = None;
@@ -5706,6 +5922,9 @@ impl Store {
 		else {
 			return Ok((old, Default::default()));
 		};
+		if actor != "system" && HumanRequestRecord::asks_lost_call(tx, id).await? {
+			human_interaction::validate_lost_call_answer(&response)?;
+		}
 		let answered = HumanRequestRecord::record_answer(
 			tx,
 			id,
@@ -7139,7 +7358,7 @@ impl Store {
 			&reason.to_string(),
 			(
 				aidash_domain::intervention::Kind::SemanticRecovery,
-				"execution.semantic_blocked",
+				aidash_domain::run_state::RunEventKind::SemanticBlocked,
 			),
 			Some(json!({"semantic_reason":reason})),
 			None,
@@ -7173,7 +7392,10 @@ impl Store {
 			run,
 			worker,
 			&reason.to_string(),
-			(reason.into(), "execution.context_blocked"),
+			(
+				reason.into(),
+				aidash_domain::run_state::RunEventKind::ContextBlocked,
+			),
 			Some(json!({
 				"context_reason":reason,
 				"summary_exhaustion":run.recovery.summary_exhaustion,
@@ -7250,7 +7472,10 @@ impl Store {
 		run: impl Into<RunMetadata>,
 		worker: Uuid,
 		reason: &str,
-		pause: (aidash_domain::intervention::Kind, &str),
+		pause: (
+			aidash_domain::intervention::Kind,
+			aidash_domain::run_state::RunEventKind,
+		),
 		recovery_reason: Option<Value>,
 		action: Option<PauseAction<'_>>,
 	) -> Result<()> {
@@ -7288,7 +7513,10 @@ impl Store {
 		run: RunMetadata,
 		worker: Uuid,
 		reason: &str,
-		pause: (aidash_domain::intervention::Kind, &str),
+		pause: (
+			aidash_domain::intervention::Kind,
+			aidash_domain::run_state::RunEventKind,
+		),
 		mut recovery_reason: Option<Value>,
 		action: Option<PauseAction<'_>>,
 	) -> Result<()> {
@@ -7421,7 +7649,7 @@ impl Store {
 			&mut tx,
 			run.id,
 			(run.is_local(self.deployment.as_str())).then_some(run.thread_id),
-			event_kind,
+			event_kind.as_str(),
 			// The tool and the check only; never what the call addressed.
 			match refusal {
 				Some(refusal) => {

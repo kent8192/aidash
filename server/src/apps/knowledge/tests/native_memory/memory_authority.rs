@@ -524,7 +524,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 			settled.control,
 			aidash_domain::RunControl::Paused,
 			"{:?}",
-			settled.error
+			settled.causes
 		);
 		if during_recall {
 			// Revoked during the embedding: the Run's authority check when the
@@ -533,7 +533,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 			assert!(
 				!format!("{:?}", settled.context).contains(fact_text),
 				"the revoked recall delivered its fact: {:?}",
-				settled.error
+				settled.causes
 			);
 			assert!(
 				!serde_json::to_string(&*state.member_requests.lock().unwrap())

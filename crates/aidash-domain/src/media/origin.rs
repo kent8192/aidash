@@ -171,6 +171,9 @@ impl<'de> Deserialize<'de> for PageImageSelection {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IndependentReadingReceipt {
 	MorePages,
-	WaitingForPeers { wait_seconds: u64 },
+	/// A zero-second peer wait cannot be written or read (ADR 0240 defect #8).
+	WaitingForPeers {
+		wait_seconds: crate::wait::BoundedWaitSeconds,
+	},
 	AllReleased,
 }

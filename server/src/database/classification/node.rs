@@ -120,7 +120,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"scratch_space_settings" | "scratch_space_members" | "scratch_space_heartbeats" => Link("space_id", ScratchSpace),
 		"agent_plugin_data" => Link("scratch_space_id", ScratchSpace),
 		"identity_thread_approval_modes" | "thread_queue_limits" => Link("thread_id", Thread),
-		"card_heads" | "card_effects" => Link("card_id", Thread),
+		"card_heads" | "card_effects" | "conductor_request_ledgers" => Link("card_id", Thread),
 		"approval_observations" | "approval_observation_population" => Approvals,
 		"approval_observation_attempts" => Link("observation", Observation),
 		"tasks"

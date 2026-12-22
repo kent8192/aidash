@@ -31,25 +31,20 @@ pub struct ThreadEvent {
 }
 
 impl ThreadEvent {
-	/// Task statuses that end a team or handoff wait (#2008).
-	pub const WAIT_ENDING_STATUSES: [&'static str; 5] =
-		["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"];
-
 	pub fn ends_wait_for(&self, task: Uuid) -> bool {
 		self.duty_event.is_none()
 			&& self.task_id == task
-			&& Self::WAIT_ENDING_STATUSES.contains(&self.status.as_str())
+			&& aidash_domain::WaitFilter::ENDING.contains(&self.status.as_str())
 	}
 }
 
 /// The Thread task changes a waiting Run is told about.
 #[derive(Debug, Clone, Default)]
-pub struct ThreadEvents {
-	/// The newest changes, oldest first. The store bounds how many it returns.
+pub struct WaitEvents {
 	pub events: Vec<ThreadEvent>,
-	/// How many older changes the bound left out. The Run's cursor moves past
-	/// them, so only this count tells the Agent that it was not told of them.
-	pub dropped: u64,
+	pub next_cursor: i64,
+	pub has_more: bool,
+	pub upper_bound_gen: i64,
 }
 
 /// Validated projection of the registered agent configuration used by execution.
@@ -280,6 +275,48 @@ impl PlanFailure {
 	}
 }
 
+/// What a gated wait asks the Card Writer to verify in the transaction that
+/// saves it (ADR 0240 §6, §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitGate {
+	/// A Conductor wait that leaves the Card's work to `tasks`, the Tasks it
+	/// waits on (none: whatever its Task still waits on). The Card Writer maps
+	/// them onto the Card-wide wait graph and evaluates the wait against the
+	/// Card's Conductor Request ledger.
+	ConductorAbandon {
+		wait: aidash_domain::conductor_wait::AbandoningWait,
+		tasks: Vec<Uuid>,
+	},
+	/// A Participant waits on the Conductor Request it opened.
+	Participant {
+		request: aidash_domain::conductor_request::ConductorRequestId,
+	},
+}
+
+/// The outcome of a gated wait save.
+#[derive(Debug)]
+pub enum GatedSave {
+	/// The wait was saved, with the gate the Card Writer chose.
+	Saved,
+	/// The Card Writer refused the wait. Nothing was saved.
+	Denied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
+	/// The Participant need not wait: its reply already reached this Run or
+	/// the request closed. Nothing was saved; `note` tells the model why.
+	Resume { note: String },
+}
+
+/// Whether a Participant parked on its Conductor Request may resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConductorReplyGate {
+	/// The reply was delivered to this Run and is in its readable inputs.
+	Resume,
+	/// Keep waiting: for the decision, or for its delivery when
+	/// `pending_delivery`.
+	Wait { pending_delivery: bool },
+	/// The request closed without a reply for this Run; `note` says how.
+	Closed { note: String },
+}
+
 #[async_trait]
 pub trait ExecutionStore: Send + Sync {
 	/// The revision of the Participant's currently delivered work.
@@ -293,13 +330,50 @@ pub trait ExecutionStore: Send + Sync {
 		Ok(None)
 	}
 	/// Thread task changes after the Run's durable cursor, in generation order.
-	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents>;
+	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents>;
 	/// Number of locally created or delegated Tasks that remain unfinished.
 	async fn unfinished_owned_tasks(&self, run: &Run) -> Result<u64>;
-	/// Saving `model.completed` also closes the Run's pending Inference Attempt as
-	/// accepted, in the same transaction. When the stale-input check rejects the
-	/// save, the pending attempt is closed as discarded instead.
-	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()>;
+	/// Save a wait the Card Writer verifies first, in the same transaction
+	/// (ADR 0240 §6). A store without Conductor Requests saves it unchecked.
+	/// The store may adjust the Participant gate it saves (`pending_delivery`).
+	async fn save_gated_wait(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+		gate: WaitGate,
+	) -> Result<GatedSave> {
+		let _ = gate;
+		self.save_run(run, token, event).await?;
+		Ok(GatedSave::Saved)
+	}
+	/// Whether a Participant parked on `request` may resume (ADR 0240 §2).
+	/// Answering `Resume` records that the reply reached the Run's inputs.
+	async fn conductor_reply(
+		&self,
+		_run: &Run,
+		_request: aidash_domain::conductor_request::ConductorRequestId,
+	) -> Result<ConductorReplyGate> {
+		Ok(ConductorReplyGate::Resume)
+	}
+	/// Whether the Conductor may complete its Card now; `None` when it may.
+	/// The Card Writer checks again when the completion commits.
+	async fn conductor_completion_gate(
+		&self,
+		_run: &Run,
+	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
+		Ok(None)
+	}
+	/// Saving `RunEventKind::ModelCompleted` also closes the Run's pending
+	/// Inference Attempt as accepted, in the same transaction. When the
+	/// stale-input check rejects the save, the pending attempt is closed as
+	/// discarded instead.
+	async fn save_run(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()>;
 	/// How the shared outage ended that the Run waits for since a delegation used up
 	/// its account's allowance, or `None` when something else woke the Run. Reading it
 	/// changes nothing. Saving `execution.resumed` with the reason in the receipt ends
@@ -354,41 +428,71 @@ pub trait ExecutionStore: Send + Sync {
 	/// Persist inference inputs without ending the worker's current lease. Return
 	/// the updated Run revision so the response uses the same durable boundary.
 	async fn observe_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.sources_observed")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
+		.await
 	}
 	/// Persist a step that ran with Degraded context without ending the
 	/// worker's lease, and emit `execution.semantic_degraded` (ADR 0059).
 	async fn degrade_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.semantic_degraded")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::SemanticDegraded,
+		)
+		.await
 	}
 	/// Journal platform notices and publish the Run event without ending the lease.
 	async fn checkpoint_memory_notices(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.memory_notice").await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::MemoryNotice,
+		)
+		.await
 	}
 	/// Persist a thread's recovery before a later memory failure reloads the
 	/// Run. Keep the current lease and adopt the saved Run revision.
 	async fn recover_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.semantic_recovered")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::SemanticRecovered,
+		)
+		.await
 	}
 	/// Persist `RecoveryState::public_skill_rendering` without ending the
 	/// worker's lease, before a provider sees a Skill envelope without its pins,
 	/// so a Worker that renders them pinned can no longer lease the Run.
 	async fn pin_skill_rendering(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.skill_rendering_pinned")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::SkillRenderingPinned,
+		)
+		.await
 	}
 	/// Persist the plugin tools the Run just pinned without ending the worker's
 	/// lease, so a recovered Run never lists its servers again (ADR 0073).
 	async fn pin_plugin_tools(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.plugin_tools_pinned")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::PluginToolsPinned,
+		)
+		.await
 	}
 	/// A known MCP wire outcome or input answer, retaining the current lease.
 	async fn checkpoint_mcp(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.mcp_checkpoint").await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::McpCheckpoint,
+		)
+		.await
 	}
 	/// Publish a sampling completion and finish its attempt atomically.
 	async fn finish_sampling(

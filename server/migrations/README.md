@@ -113,6 +113,14 @@ Reinhardt has no typed operation for PostgreSQL function bodies. The reverse
 migration checks every Tenant and refuses to remove the validator while
 any registered tool uses the operation.
 
+For #2098, `registry/0134_request_reply` extends the same validator after
+`registry/0128_merge_topology_and_external_agent_descriptor`. Conductor
+0.1.17 answers Conductor Requests with `request_reply` (ADR 0240), a
+Conductor provider operation with the task plan read's descriptor shape;
+without it every Tenant creation fails the `registry_tool_config` check. The
+reverse migration checks every Tenant and refuses while any registered tool
+declares `request_reply`.
+
 For #1289, `execution/0296_tenant_references` and
 `workspaces/0141_tenant_references` add direct foreign keys to `tenants(name)`
 for Task capacity waits, Task Layer sources, Duty plan waits, Task Plan node
@@ -1626,3 +1634,20 @@ looked at again and has a partial index, so the sweep reads only due accounts;
 `external_agent_aimd_signals.retry_after_until` says until when a throttled harness
 asked to wait. `execution/0325_external_agent_profile_holds_state`
 records the matching ORM state.
+
+`execution/0326_settle_wait_state` (after `0325_external_agent_profile_holds_state`)
+gives `settle_requests` a `request_id` and moves every Run whose request is in
+flight to the Settle Wait state that names it (ADR 0227 Section 1). It also
+replaces `aidash_stint_transition()`, so that entering Settle Wait does not end
+the Stint. Apply it before starting the new binary. Reversal puts each waiting
+Run back in the phase it resumes.
+
+`execution/0327_conductor_request_ledgers` (after `0326_settle_wait_state`)
+creates `conductor_request_ledgers`,
+one row per Card holding its Conductor Request ledger (ADR 0240). The Card
+Writer writes it only while it holds the Card's `card_heads` row. SQL assets
+add the tenant-scoped foreign key to `threads`, the forced Tenant row policy
+and the partial index the 30-second Card sweep reads, which Reinhardt has no
+typed operations for. Nothing is backfilled: a Card gets its row when its
+Conductor (0.1.17 or later) runs with `[deployment] conductor_requests_enabled`.
+Roll back the writers before reversing it; reversal drops every open request.

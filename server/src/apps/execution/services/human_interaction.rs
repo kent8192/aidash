@@ -155,6 +155,16 @@ pub(crate) fn validate_response(response: &Value) -> Result<()> {
 	Ok(())
 }
 
+/// A person says what became of one tool call in the format its question names,
+/// so that no text has to be read for it (ADR 0213).
+pub(crate) fn validate_lost_call_answer(response: &Value) -> Result<()> {
+	use aidash_domain::lost_call::{ANSWER_FORMAT, LostCallAnswer};
+	if LostCallAnswer::read(response).is_none() {
+		return Err(Error::Invalid(ANSWER_FORMAT.into()));
+	}
+	Ok(())
+}
+
 /// The only answer a person gives a Browser Handover: `{"done": bool}`.
 pub(crate) fn valid_handover_answer(response: &Value) -> bool {
 	response.as_object().is_some_and(|object| {

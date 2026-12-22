@@ -19,12 +19,6 @@ pub(super) enum IsolatedTool {
 	WorkReturn,
 }
 
-pub(super) enum WorkReturnOutcome {
-	NotApplicable,
-	Released,
-	TeamWait(i64),
-}
-
 /// Identify whether `contract` is `file_read` or `work_return` (never a provider or tenant tool).
 pub(super) fn identify_tool(run: &Run, contract: &ToolContract) -> Option<IsolatedTool> {
 	if contract.provider_owned || contract.behavior.tenant_tool_call() {
@@ -357,28 +351,18 @@ pub(super) fn permits_run_input(input: &aidash_domain::run_input::RunInput) -> b
 		|| (key.starts_with(TEAM_NOTICE_PREFIX) && key.ends_with(TEAM_FILE_EXCHANGE_SUFFIX)))
 }
 
-/// Only a trusted reading receipt can release isolation or park the reader.
-pub(super) fn work_return_outcome(
+/// Only a trusted reading receipt can release isolation or park the reader:
+/// the reader's own `work_return` while it still holds assigned pages.
+pub(super) fn trusted_receipt(
 	run: &Run,
 	tool: &dyn ExecutionTool,
 	output: &Value,
 	resumed_operation: bool,
-) -> WorkReturnOutcome {
-	if resumed_operation || run.context.independent_pages.is_empty() {
-		return WorkReturnOutcome::NotApplicable;
+) -> Option<IndependentReadingReceipt> {
+	if resumed_operation || run.context.independent_pages.is_empty() || !is_work_return(run, tool) {
+		return None;
 	}
-	if !is_work_return(run, tool) {
-		return WorkReturnOutcome::NotApplicable;
-	}
-	match serde_json::from_value::<IndependentReadingReceipt>(output.clone()) {
-		Ok(IndependentReadingReceipt::AllReleased) => WorkReturnOutcome::Released,
-		Ok(IndependentReadingReceipt::WaitingForPeers { wait_seconds }) => {
-			WorkReturnOutcome::TeamWait(
-				wait_seconds.clamp(1, aidash_domain::run_state::MAX_WAIT_SECONDS as u64) as i64,
-			)
-		}
-		Ok(IndependentReadingReceipt::MorePages) | Err(_) => WorkReturnOutcome::NotApplicable,
-	}
+	serde_json::from_value(output.clone()).ok()
 }
 
 impl Executor<'_> {
@@ -415,7 +399,11 @@ impl Executor<'_> {
 		run.step += 1;
 		run.state = RunState::Thinking(ThinkingState::default());
 		store
-			.save_run(run, token, "execution.independent_reading_required")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::IndependentReadingRequired,
+			)
 			.await
 	}
 }
@@ -624,19 +612,29 @@ mod tests {
 
 	#[async_trait]
 	impl ExecutionStore for TestBackend {
-		async fn workspace_events(&self, _: &Run, _: i64) -> Result<ThreadEvents> {
-			Ok(ThreadEvents::default())
+		async fn wait_events(
+			&self,
+			_: &Run,
+			_: i64,
+			_: &aidash_domain::WaitFilter,
+		) -> Result<WaitEvents> {
+			Ok(WaitEvents::default())
 		}
 		async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
 			Ok(0)
 		}
-		async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+		async fn save_run(
+			&self,
+			run: &Run,
+			token: Uuid,
+			event: aidash_domain::run_state::RunEventKind,
+		) -> Result<()> {
 			assert_eq!(token, self.0.token);
 			self.0
 				.writes
 				.lock()
 				.unwrap()
-				.push((event.to_owned(), run.clone()));
+				.push((event.as_str().to_owned(), run.clone()));
 			Ok(())
 		}
 		async fn start_inference(&self, _: &Run, _: Uuid, _: InferenceAttemptId) -> Result<()> {
@@ -1541,6 +1539,50 @@ mod tests {
 			.await
 			.unwrap();
 		assert!(run_rel.context.independent_pages.is_empty());
+	}
+
+	/// ADR 0240 defects #7 and #8: an incomplete reading (`more_pages`) and a
+	/// `work_return` that leaves held work go on at once. Neither the typed
+	/// receipts nor the legacy contradictory ones (`wait_seconds: 0`, or
+	/// `team_wait: false` with `wait_seconds: 3600`) park the reader.
+	#[tokio::test]
+	async fn incomplete_reading_and_more_held_work_continue_without_waiting() {
+		for output in [
+			aidash_domain::ToolOutcome::IndependentReading(IndependentReadingReceipt::MorePages)
+				.receipt(),
+			json!({"team_wait": false, "wait_seconds": 0}),
+			aidash_domain::ToolOutcome::WorkReturn(aidash_domain::WorkReturnOutcome::MoreHeldWork)
+				.receipt(),
+			json!({"team_wait": false, "wait_seconds": 3600, "status": "returned"}),
+		] {
+			let (tools, _, work_return, _) = default_tools();
+			work_return.push_output(output.clone());
+			let mut run = isolated_run(RunState::ToolCall(Box::new(ToolCallState {
+				response: ModelResponse {
+					tool_calls: vec![ToolCall {
+						id: "wr-more".into(),
+						name: "work_return".into(),
+						arguments: json!({
+							"content": "Page 2 text",
+							"independent_reading": {"source": {"kind":"drive","node":"able-oak-abcd1234","path":"docs/scan.pdf"}, "page": 2}
+						}),
+					}],
+					..Default::default()
+				},
+				response_epoch: 1,
+				request_window: 128_000,
+				..Default::default()
+			})));
+			let backend = TestBackend::new(&run, tools);
+			let token = run.lease_owner.unwrap();
+			Executor::new(&backend)
+				.advance(&mut run, token, &mut NoVisibility)
+				.await
+				.unwrap();
+			assert_ne!(run.phase(), RunPhase::Waiting, "{output} parked the reader");
+			assert!(!run.recovery.team_wait, "{output}");
+			assert_eq!(work_return.calls.lock().unwrap().len(), 1);
+		}
 	}
 
 	#[test]

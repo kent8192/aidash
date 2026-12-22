@@ -523,6 +523,7 @@ impl AgentBindings {
 				"skill_list" | "skill_load" => &["1.0.0"],
 				"skill_read" => &["1.0.0", "1.1.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
+				"human_request" => &[crate::tool::conductor::LOST_CALL_HUMAN_REQUEST],
 				_ => &[],
 			};
 			if let Some(binding) = self.bindings.iter().find(|b| {
@@ -606,6 +607,7 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::DECISIONS_VERSION
 						| conductor::BREAKER_HOLD_VERSION
 						| conductor::MEDIA_EVIDENCE_VERSION
 						| conductor::SETTLEMENT_VERSION
@@ -871,16 +873,20 @@ impl QualifiedRef {
 			// tools; the versions before both are kept as legacy entries. The
 			// versioned learning sources (#1205) added Evidence kinds to
 			// memory_mutate after the Topology's 1.2.0.
+			// Conductor Requests (ADR 0240) added `resolves` to topology_apply
+			// and task_plan_apply and a required reason to task_plan_reject.
 			version: match operation {
-				"subnode_task" | "topology_check" | "topology_apply" => "1.4.0",
+				"topology_apply" => "1.5.0",
+				"subnode_task" | "topology_check" | "task_plan_apply" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate"
 				| "file_read" | "duty_create" | "duty_update" | "agent_discover"
-				| "goal_propose" | "task_plan_apply" => "1.3.0",
+				| "goal_propose" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
 				| "skill_read" | "work_return" | "queue_enqueue" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read" => "1.1.0",
+				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read"
+				| "task_plan_reject" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),
@@ -1633,7 +1639,12 @@ impl BindingSnapshot {
 							&& matches!(
 								binding.identity.version.as_str(),
 								"1.0.0" | "1.0.1" | "1.1.0"
-							))) && binding.alias.as_deref() == Some(*name)
+							)) || (*name == "human_request"
+						&& binding.identity
+							== QualifiedRef {
+								version: crate::tool::conductor::LOST_CALL_HUMAN_REQUEST.into(),
+								..identity
+							})) && binding.alias.as_deref() == Some(*name)
 				}) && binding.origin == BindingOrigin::Required
 					&& binding.excluded_reason.is_none()
 			}) {

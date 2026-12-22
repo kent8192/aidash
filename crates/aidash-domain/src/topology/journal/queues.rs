@@ -39,6 +39,7 @@ impl State {
 			| TaintHoldsRecorded { queue, .. }
 			| BreakerResumed { queue, .. }
 			| Readmitted { queue, .. }
+			| ItemMigrated { queue, .. }
 			| JudgeLease { queue, .. }
 			| JudgeFailed { queue, .. }
 			| ItemParticipantBound { queue, .. }
@@ -571,7 +572,22 @@ impl State {
 						waiting_for_reply: false,
 					},
 				);
-				let abandoned = replaced.and_then(|seat| seat.reconciling);
+				let abandoned = replaced.as_ref().and_then(|seat| seat.reconciling);
+				// The seat goes on under another Task, so what it asked the
+				// Conductor goes with it instead of reading as origin-ended.
+				if let Some(previous) = replaced.filter(|seat| seat.task != *task) {
+					Self::reassign_item_conductor_requests(
+						&mut self.conductor_requests,
+						&ItemScope {
+							queue: name.clone(),
+							item: item.clone(),
+							attempt: *attempt,
+						},
+						participant,
+						previous.task,
+						*task,
+					);
+				}
 				let kind = if doc.participants.iter().any(|p| {
 					p.id() == participant
 						&& matches!(p, crate::topology::Participant::ExternalAgent { .. })
@@ -584,6 +600,7 @@ impl State {
 					.executions
 					.entry(item.clone())
 					.or_insert_with(|| initial_execution(row, self.revision as i64));
+				let carried = exec.carried_attempts.remove(participant).unwrap_or(0);
 				exec.participants
 					.entry(participant.clone())
 					.and_modify(|p| {
@@ -602,7 +619,7 @@ impl State {
 						task: *task,
 						run: *run,
 						status: execution::ItemParticipantStatus::Working,
-						attempts: 1,
+						attempts: carried.saturating_add(1),
 						wait_reason: None,
 						role_prompt: None,
 						external_agent: external_agent.clone(),
@@ -754,6 +771,17 @@ impl State {
 				..
 			} => {
 				let effects = self.settle_queue_item(name, item, *task, outcome, now)?;
+				return Ok((vec![], effects));
+			}
+			ItemMigrated {
+				item,
+				attempt,
+				task,
+				migration,
+				..
+			} => {
+				let effects =
+					self.migrate_queue_item(name, item, *attempt, *task, migration, now)?;
 				return Ok((vec![], effects));
 			}
 			LimitChanged { limit, .. } => q.state.scaler.set_max_concurrency(*limit),
@@ -1000,6 +1028,116 @@ impl State {
 		Ok((vec![], vec![]))
 	}
 
+	/// Move a running item to its successor attempt (ADR 0213, ADR 0240 §3).
+	/// Unlike a retry, nothing the item produced is reset: the execution keeps
+	/// its files, open Asks, outputs and work, and only the seats are rebound
+	/// on the successor's Tasks.
+	fn migrate_queue_item(
+		&mut self,
+		queue_name: &str,
+		item: &str,
+		attempt: u32,
+		task: Uuid,
+		migration: &str,
+		now: DateTime<Utc>,
+	) -> Result<Vec<Effect>, Refusal> {
+		if migration.trim().is_empty() {
+			return Err(Refusal::Invalid("Name the Migration".into()));
+		}
+		let q = self.queues.get(queue_name).ok_or(Refusal::UnknownQueue)?;
+		let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+		if row.status.is_terminal() {
+			return Err(Refusal::Ended);
+		}
+		if row.status != QueueItemStatus::Running
+			|| row.judgment_hold
+			|| row.attempts != attempt
+			|| row.child_task_id.is_none()
+		{
+			return Err(Refusal::StaleHolder);
+		}
+		let record = q
+			.attempts
+			.get(item)
+			.and_then(|attempts| attempts.get(&attempt))
+			.ok_or(Refusal::StaleHolder)?;
+		// A protected Run waits for a person's stop decision; a Migration
+		// never overrides that approval requirement.
+		if record
+			.runs
+			.keys()
+			.any(|run| self.deferred_stops.contains(run))
+		{
+			return Err(Refusal::Invalid(
+				"A protected Run of this item waits for a person's stop decision".into(),
+			));
+		}
+		if !self.used_tasks.insert(task) {
+			return Err(Refusal::DuplicateTask);
+		}
+		let mut effects = Vec::new();
+		let mut runs_to_cancel = Vec::new();
+		let q = self
+			.queues
+			.get_mut(queue_name)
+			.ok_or(Refusal::UnknownQueue)?;
+		if let Some(record) = q
+			.attempts
+			.get_mut(item)
+			.and_then(|attempts| attempts.get_mut(&attempt))
+		{
+			if !record.item_task_ended {
+				effects.push(Effect::CancelItemTask {
+					task: record.item_task,
+				});
+			}
+			record.item_task_ended = true;
+			record.judge_retry_at = None;
+			for part in record.participants.values_mut() {
+				if !part.ended && !part.status.is_terminal() {
+					effects.push(Effect::CancelParticipantTask { task: part.task });
+				}
+				if !part.status.is_terminal() {
+					part.status = execution::ItemParticipantStatus::Cancelled;
+					part.wait_reason = None;
+				}
+				part.ended = true;
+				part.waiting_for_reply = false;
+			}
+			for (run, run_rec) in &record.runs {
+				if run_rec.is_live() {
+					runs_to_cancel.push((*run, run_rec.task));
+				}
+			}
+		}
+		if let Some(row) = q.state.items.get_mut(item) {
+			row.attempts = row.attempts.saturating_add(1);
+		}
+		// The successor works in the same Item Output Folder.
+		q.state.bind_child_task(item, task, None);
+		start_attempt(q, item, task);
+		if let Some(exec) = q.executions.get_mut(item) {
+			// Seats bind again on the successor's Tasks; what they produced stays.
+			exec.release_seats_for_migration();
+			exec.judge_until = None;
+			exec.judge_not_yet_attempts = 0;
+			exec.last_error = None;
+		}
+		for (run, run_task) in runs_to_cancel {
+			self.record_unconfirmed_end(UnconfirmedEnd {
+				kind: EndKind::Run,
+				id: run,
+				task: run_task,
+				requested_at: now,
+				warned: false,
+			});
+			effects.push(Effect::CancelRun { run });
+		}
+		self.last_change_at = Some(now);
+		dedup_effects(&mut effects);
+		Ok(effects)
+	}
+
 	fn settle_queue_item(
 		&mut self,
 		queue_name: &str,
@@ -1008,6 +1146,14 @@ impl State {
 		outcome: &Outcome,
 		now: DateTime<Utc>,
 	) -> Result<Vec<Effect>, Refusal> {
+		// Completing the item would strand a Participant still waiting on the
+		// Conductor (ADR 0240). Any other outcome ends the attempt, which
+		// closes its requests as origin-ended.
+		if matches!(outcome, Outcome::Completed { .. })
+			&& self.item_awaits_conductor(queue_name, item)
+		{
+			return Err(Refusal::ConductorRequestsOpen);
+		}
 		let q = self
 			.queues
 			.get_mut(queue_name)

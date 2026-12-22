@@ -16,6 +16,7 @@ impl Change {
 			| ItemDispatched { .. }
 			| RunEnded { .. }
 			| Readmitted { .. }
+			| ItemMigrated { .. }
 			| JudgeLease { .. }
 			| JudgeFailed { .. }
 			| ItemParticipantBound { .. }
@@ -57,6 +58,15 @@ impl State {
 }
 
 impl Queue {
+	/// Whether `task` is still the live Item Task of this attempt. A legacy
+	/// snapshot without an attempt record knows no end.
+	pub(super) fn item_task_live(&self, item: &str, attempt: u32, task: Uuid) -> bool {
+		self.attempts
+			.get(item)
+			.and_then(|attempts| attempts.get(&attempt))
+			.is_none_or(|record| record.item_task == task && !record.item_task_ended)
+	}
+
 	/// Taken, single dispatch and full legacy snapshots may each establish
 	/// a child. Metadata for that child must keep its attempt intact.
 	pub(super) fn bind_attempt(

@@ -41,6 +41,8 @@ pub enum PersistedCapability {
 	ConnectionWait,
 	/// A Run can suspend on a durable operation or thread event.
 	EventWait,
+	/// An ascending wait page is still being drained.
+	WaitContinuation,
 	/// A saved completion names the Unassigned Tasks it abandons (#772).
 	UnassignedAbandonment,
 	/// Early abandonments must survive waits and worker recovery (#818).
@@ -51,6 +53,11 @@ pub enum PersistedCapability {
 	OutageRetryState,
 	/// An external delegation waits for a subscription reset or new input.
 	ExternalAgentAllowanceWait,
+	/// A Run waits for the Card Writer to settle held Card work (ADR 0227 §1).
+	SettleWait,
+	/// A Participant waits on a Conductor Request, or the Conductor counts
+	/// refused turn ends over open ones (ADR 0240).
+	ConductorRequests,
 	/// A Run can wait for a hold the Profile Coordinator owns (ADR 0252 §6).
 	ProfileHoldWait,
 	/// A provider saw this Run's Skill source envelopes without their integrity
@@ -66,11 +73,14 @@ impl PersistedCapability {
 		Self::McpSentRound,
 		Self::ConnectionWait,
 		Self::EventWait,
+		Self::WaitContinuation,
 		Self::UnassignedAbandonment,
 		Self::EarlyUnassignedAbandonment,
 		Self::OutageWait,
 		Self::OutageRetryState,
 		Self::ExternalAgentAllowanceWait,
+		Self::SettleWait,
+		Self::ConductorRequests,
 		Self::ProfileHoldWait,
 		Self::PublicSkillRendering,
 	];
@@ -87,12 +97,15 @@ impl PersistedCapability {
 			Self::McpCallState => "mcp_call_state",
 			Self::McpSentRound => "mcp_sent_round",
 			Self::ConnectionWait => "connection_wait",
+			Self::WaitContinuation => "wait_continuation",
 			Self::EventWait => "event_wait",
 			Self::UnassignedAbandonment => "unassigned_abandonment",
 			Self::EarlyUnassignedAbandonment => "early_unassigned_abandonment",
 			Self::OutageWait => "outage_wait",
 			Self::OutageRetryState => "outage_retry_state",
 			Self::ExternalAgentAllowanceWait => "external_agent_allowance_wait",
+			Self::SettleWait => "settle_wait",
+			Self::ConductorRequests => "conductor_requests",
 			Self::ProfileHoldWait => "profile_hold_wait",
 			Self::PublicSkillRendering => "public_skill_rendering",
 		}
@@ -149,6 +162,11 @@ impl RecoveryState {
 					.map(|_| PersistedCapability::OutageRetryState),
 			)
 			.chain(
+				self.wait_continuation
+					.as_ref()
+					.map(|_| PersistedCapability::WaitContinuation),
+			)
+			.chain(
 				self.placement
 					.as_ref()
 					.map(|_| PersistedCapability::PlacementWait),
@@ -172,6 +190,10 @@ impl RecoveryState {
 					|| self.connection_wait.is_some()
 					|| !self.connection_refusals.is_empty())
 				.then_some(PersistedCapability::ConnectionWait),
+			)
+			.chain(
+				(self.conductor_request.is_some() || self.conductor_refusals.is_some())
+					.then_some(PersistedCapability::ConductorRequests),
 			)
 			.chain(
 				self.public_skill_rendering
@@ -205,6 +227,10 @@ impl RunState {
 				| WaitingState::Human {
 					resume: ResumeState::ToolCall(s),
 					..
+				}
+				| WaitingState::Settle {
+					resume: ResumeState::ToolCall(s),
+					..
 				} => Some(s),
 				_ => None,
 			},
@@ -228,6 +254,7 @@ impl StateRequirements {
 			.chain(recovery.required_capabilities())
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { .. })).then_some(PersistedCapability::OutageWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::ExternalAgentAllowance { .. })).then_some(PersistedCapability::ExternalAgentAllowanceWait))
+			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Settle { .. })).then_some(PersistedCapability::SettleWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::ProfileHold { .. })).then_some(PersistedCapability::ProfileHoldWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Operation { .. } | WaitingState::TaskWait { .. })).then_some(PersistedCapability::EventWait))
 			.collect();

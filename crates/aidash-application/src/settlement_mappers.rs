@@ -610,7 +610,9 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 		| Error::ProjectionRetired(_) => {
 			BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest)
 		}
-		Error::Conflict(_) | Error::ApprovalDecided { .. } => {
+		// The harness turns a denied wait into Goal Feedback. One that escapes it
+		// conflicts with what the Conductor waits for.
+		Error::Conflict(_) | Error::ApprovalDecided { .. } | Error::ConductorWaitDenied(_) => {
 			BoundaryFailure::Application(ApplicationFailureCode::Conflict)
 		}
 		Error::NotFound(_) => BoundaryFailure::Application(ApplicationFailureCode::NotFound),
