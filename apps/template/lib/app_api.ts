@@ -1,0 +1,189 @@
+/**
+ * Typed Aidash App API (GraphQL) client for Deno Tenant Apps.
+ *
+ * Handles `x-aidash-viewer-token` forwarding, token redaction in error
+ * messages, GraphQL error-code to HTTP status mapping, and paginated queries.
+ */
+
+export const DEFAULT_API_URL = "http://api.aidash.internal/";
+export const VIEWER_TOKEN_HEADER = "x-aidash-viewer-token";
+
+interface GraphQLErrorItem {
+  message?: string;
+  extensions?: { code?: string };
+}
+
+interface GraphQLPayload<T> {
+  data?: T;
+  errors?: GraphQLErrorItem[];
+}
+
+export class AppApiError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(message: string, code = "UPSTREAM", status = 502) {
+    super(message);
+    this.name = "AppApiError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export function resolveDefaultApiUrl(): string {
+  try {
+    const fromEnv = Deno.env.get("AIDASH_API_URL")?.trim();
+    if (fromEnv) return normalizeBaseUrl(fromEnv);
+  } catch {
+    // `--allow-env` may be omitted inside hardened App Pods.
+  }
+  return DEFAULT_API_URL;
+}
+
+export function normalizeBaseUrl(rawUrl: string): string {
+  return rawUrl.endsWith("/") ? rawUrl : `${rawUrl}/`;
+}
+
+export function extractViewerToken(request: Request): string | null {
+  const token = request.headers.get(VIEWER_TOKEN_HEADER)?.trim() ?? "";
+  return token.length > 0 ? token : null;
+}
+
+export function sanitizeMessage(message: string, viewerToken: string): string {
+  if (!viewerToken) return message;
+  return message.split(viewerToken).join("[redacted]");
+}
+
+export function statusForErrorCode(code: string): number {
+  switch (code) {
+    case "UNAUTHENTICATED":
+    case "UNAUTHORIZED":
+      return 401;
+    case "FORBIDDEN":
+    case "SCOPE_VIOLATION":
+    case "EFFECT_DENIED":
+      return 403;
+    case "NOT_FOUND":
+      return 404;
+    case "VERSION_CONFLICT":
+    case "CONFLICT":
+      return 409;
+    case "INVALID_INPUT":
+    case "VALIDATION_ERROR":
+    case "RULE_VIOLATION":
+      return 422;
+    default:
+      return 502;
+  }
+}
+
+export interface AppApiClientOptions {
+  apiUrl?: string;
+  fetch?: typeof globalThis.fetch;
+}
+
+export interface PageResult<T> {
+  items: readonly T[];
+  total: number;
+}
+
+export class AppApiClient {
+  readonly #apiUrl: string;
+  readonly #fetch: typeof globalThis.fetch;
+
+  constructor(options: AppApiClientOptions = {}) {
+    this.#apiUrl = normalizeBaseUrl(options.apiUrl ?? resolveDefaultApiUrl());
+    this.#fetch = options.fetch ?? globalThis.fetch;
+  }
+
+  async graphql<T>(
+    viewerToken: string,
+    query: string,
+    variables: Record<string, unknown> = {},
+  ): Promise<T> {
+    let response: Response;
+    try {
+      response = await this.#fetch(`${this.#apiUrl}api/app`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${viewerToken}`,
+        },
+        body: JSON.stringify({ query, variables }),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new AppApiError(
+        `App API unreachable: ${sanitizeMessage(msg, viewerToken)}`,
+        "UPSTREAM",
+        502,
+      );
+    }
+
+    if (!response.ok) {
+      const code =
+        response.status === 401
+          ? "UNAUTHORIZED"
+          : response.status === 403
+            ? "FORBIDDEN"
+            : "UPSTREAM";
+      const status =
+        response.status === 401 || response.status === 403
+          ? response.status
+          : 502;
+      throw new AppApiError(
+        `App API returned HTTP ${response.status}.`,
+        code,
+        status,
+      );
+    }
+
+    let payload: GraphQLPayload<T>;
+    try {
+      payload = (await response.json()) as GraphQLPayload<T>;
+    } catch {
+      throw new AppApiError("Invalid JSON from App API.", "UPSTREAM", 502);
+    }
+
+    if (payload.errors && payload.errors.length > 0) {
+      const first = payload.errors[0];
+      const code = first.extensions?.code ?? "UPSTREAM";
+      const msg = sanitizeMessage(
+        first.message ?? "App API request failed.",
+        viewerToken,
+      );
+      throw new AppApiError(msg, code, statusForErrorCode(code));
+    }
+
+    if (payload.data === undefined) {
+      throw new AppApiError("Empty response from App API.", "UPSTREAM", 502);
+    }
+
+    return payload.data;
+  }
+
+  /**
+   * Collect all pages from a limit/offset GraphQL query with an explicit
+   * safety cap so unbounded datasets cannot exhaust App Pod memory.
+   */
+  async paginate<T>(
+    fetchPage: (offset: number, limit: number) => Promise<PageResult<T>>,
+    pageSize = 200,
+    maxPages = 25,
+  ): Promise<T[]> {
+    const out: T[] = [];
+    for (let page = 0; page < maxPages; page++) {
+      const offset = page * pageSize;
+      const { items, total } = await fetchPage(offset, pageSize);
+      out.push(...items);
+      if (
+        items.length === 0 ||
+        out.length >= total ||
+        items.length < pageSize
+      ) {
+        break;
+      }
+    }
+    return out;
+  }
+}
