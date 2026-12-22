@@ -1012,6 +1012,15 @@ def render():
             add(endpoint, "Typed Send Hold IDs reject non-integers", 400,
                 path=path.replace("{id}", "{{thread_id}}").replace("{hold}", "invalid"), headers=SUBJECT)
             continue
+        if route["name"] == "thread-correct":
+            uri = path.replace("{id}", MISSING)
+            body = json.dumps({"reason": "The total in row 12 is wrong", "deliverable_ids": [MISSING]})
+            add(endpoint, "Anonymous correction is rejected", 401, path=uri, body=body)
+            add(endpoint, "An unavailable Thread takes no correction", 404,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "A correction names what it corrects", 400,
+                path=uri, headers=SUBJECT, body='{"reason": "The total in row 12 is wrong"}')
+            continue
         if route["name"] == "task-call-acknowledge":
             uri = path.replace("{id}", MISSING).replace("{call}", MISSING)
             body = json.dumps({"settlement_id": MISSING, "note": "Checked by hand"})

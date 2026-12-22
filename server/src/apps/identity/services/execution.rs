@@ -1747,19 +1747,21 @@ impl WorkerAuthority {
 		&self,
 		federation: &crate::federation::Federation,
 		run: &Run,
-		request: &aidash_domain::deliverable::CorrectionRequest,
+		request: &aidash_domain::deliverable::Correction,
 	) -> Result<Value> {
 		use crate::apps::{
-			drives::repository::correction_files, execution::repositories::external_agent_history,
+			drives::repository::correction_files_for_versions,
+			execution::repositories::external_agent_history,
 			identity::repositories::execution::details,
-			workspaces::repositories::corrections::source,
+			workspaces::repositories::corrections::corrected,
 		};
 		let outer = self.access.read().await;
 		let mut access = Access::under_lease(&outer).await?;
 		let result = async {
-			let message = source(&mut access, run.thread_id, request).await?;
-			let completion = message.completion.expect("validated Completion Message");
-			let files = correction_files(&mut access, request, Some(run)).await?;
+			let corrected = corrected(&mut access, run.thread_id, request).await?;
+			let files =
+				correction_files_for_versions(&mut access, request.drive_versions(), Some(run))
+					.await?;
 			let tenant = access.identity.tenant.clone();
 			let mut producers = std::collections::BTreeMap::<Uuid, Vec<&str>>::new();
 			for file in &files {
@@ -1782,7 +1784,7 @@ impl WorkerAuthority {
 						) => continue,
 						Err(error) => return Err(error.into()),
 					};
-				if original.thread_id != run.thread_id || original.task_id != completion.task_id {
+				if original.thread_id != corrected.thread || original.task_id != corrected.task {
 					continue;
 				}
 				let matching = external_agent_history::correction_findings(
@@ -1804,7 +1806,7 @@ impl WorkerAuthority {
 				}
 			}
 			Ok(
-				json!({"corrects_task_id":completion.task_id,"completion_message_id":message.id,
+				json!({"corrects_task_id":corrected.task,"completion_message_id":corrected.message,
 				"files":files,"findings":findings}),
 			)
 		}
@@ -1815,21 +1817,24 @@ impl WorkerAuthority {
 	pub(crate) async fn recheck_deliverable_correction(
 		&self,
 		run: &Run,
-		request: &aidash_domain::deliverable::CorrectionRequest,
+		request: &aidash_domain::deliverable::Correction,
 		observed: &Value,
 	) -> Result<()> {
 		let outer = self.access.read().await;
 		let mut access = Access::under_lease(&outer).await?;
 		let result = async {
-			crate::apps::workspaces::repositories::corrections::source(
+			crate::apps::workspaces::repositories::corrections::corrected(
 				&mut access,
 				run.thread_id,
 				request,
 			)
 			.await?;
-			let files =
-				crate::apps::drives::repository::correction_files(&mut access, request, None)
-					.await?;
+			let files = crate::apps::drives::repository::correction_files_for_versions(
+				&mut access,
+				request.drive_versions(),
+				None,
+			)
+			.await?;
 			if serde_json::to_value(files)? != observed["files"]
 				|| !access.run_reads_visible(run.id).await?
 			{

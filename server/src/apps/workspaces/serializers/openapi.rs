@@ -331,6 +331,20 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.request::<_, ThreadInput>(document, views::management::thread_create)?;
+	contracts.path(document, views::management::thread_correct, &["Uuid"])?;
+	contracts.request::<_, super::management::CorrectionInput>(
+		document,
+		views::management::thread_correct,
+	)?;
+	contracts.response::<_, aidash_domain::threads::ThreadOpened>(
+		document,
+		views::management::thread_correct,
+		200,
+		"application/json",
+	)?;
+	for status in [400, 403, 404, 409] {
+		contracts.empty(document, views::management::thread_correct, status)?;
+	}
 	contracts.path(document, views::management::save_topology, &["Uuid"])?;
 	contracts.path(document, views::management::save_playbook_draft, &["Uuid"])?;
 	contracts.request::<_, super::management::SaveTopology>(

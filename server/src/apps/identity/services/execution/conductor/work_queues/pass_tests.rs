@@ -671,6 +671,7 @@ async fn exercise_queue(database: DatabaseFixture) {
 			}),
 			playbooks: interaction::StartPlaybooks::Design,
 			scratch_space_id: None,
+			correction: None,
 		},
 	))
 	.await

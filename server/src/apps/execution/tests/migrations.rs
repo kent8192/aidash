@@ -14379,3 +14379,96 @@ async fn ask_delivery_column_roundtrips(#[future] fresh_database: MigrationFixtu
 		}
 	}
 }
+
+#[rstest]
+#[tokio::test]
+async fn lineage_reversal_refuses_while_corrections_of_closed_threads_or_taints_exist(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange: a Task that corrects a closed Thread, and a confirmed taint.
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let task = Uuid::new_v4();
+	let mut tx = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL session_replication_role = replica")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO tasks (id, tenant, thread_id, title, description, created_by, requirements)
+		 VALUES ($1, 'acme', $2, 'Correct', 'Fix row 12', 'alice', $3)",
+	)
+	.bind(task)
+	.bind(Uuid::new_v4())
+	.bind(json!({"corrects_closed_root_deliverable": {
+		"root_thread_id": Uuid::new_v4(),
+		"deliverable_ids": [Uuid::new_v4()],
+		"reason": "Row 12 is wrong",
+	}}))
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	sqlx::query(
+		"INSERT INTO workspace_deliverable_lineage_events
+		 (id, tenant, root_task_id, event_kind, source_event_id, deliverable_id, payload)
+		 VALUES ($1, 'acme', $2, 'taint', $3, $4, '{}'::jsonb)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.execute(&pool)
+	.await
+	.unwrap();
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let migration = source
+		.get_migration("workspaces", "0155_deliverable_lineage_taint")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(source.all_migrations().await.unwrap());
+	let upgraded = constraint_definition(&pool, "tasks_content").await;
+
+	// Act / Assert: each kind of record refuses by name and nothing changes.
+	for (reason, remove) in [
+		("Tasks correct a closed Thread", "DELETE FROM tasks"),
+		(
+			"confirmed Deliverable Taints exist",
+			"DELETE FROM workspace_deliverable_lineage_events",
+		),
+	] {
+		let error = executor
+			.rollback_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains(reason), "{error}");
+		assert_eq!(
+			constraint_definition(&pool, "tasks_content").await,
+			upgraded
+		);
+		sqlx::query(remove).execute(&pool).await.unwrap();
+	}
+
+	// Act / Assert: without them the reversal and the upgrade both run.
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(
+		!constraint_definition(&pool, "tasks_content")
+			.await
+			.contains("corrects_closed_root_deliverable")
+	);
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert_eq!(
+		constraint_definition(&pool, "tasks_content").await,
+		upgraded
+	);
+}

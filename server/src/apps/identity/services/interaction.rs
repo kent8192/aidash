@@ -175,6 +175,8 @@ pub(crate) struct ConductedStart<'a> {
 	pub task_model: Option<aidash_domain::TaskModel>,
 	pub playbooks: StartPlaybooks<'a>,
 	pub scratch_space_id: Option<Uuid>,
+	/// The result of a closed Thread this one corrects.
+	pub correction: Option<&'a aidash_domain::deliverable::ClosedRootCorrectionRequest>,
 }
 
 /// Start the Conductor and persist the requester, snapshots and Task Model in
@@ -191,7 +193,12 @@ pub(crate) async fn conducted(
 		task_model: explicit,
 		playbooks,
 		scratch_space_id,
+		correction,
 	} = start;
+	let requirements = match correction {
+		Some(request) => json!({ aidash_domain::deliverable::CLOSED_ROOT_CORRECTION: request }),
+		None => json!({}),
+	};
 	use aidash_application::registry::system::conductor;
 	use aidash_domain::threads::playbooks::{PlaybookUse, ThreadPlaybooks};
 	// The choice's shape is checked before anything is written: a Thread runs
@@ -250,6 +257,7 @@ pub(crate) async fn conducted(
 			title,
 			request,
 			node,
+			requirements,
 		)
 		.await?;
 		access.set_node(thread.node.clone());

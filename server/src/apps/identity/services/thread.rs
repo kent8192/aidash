@@ -655,7 +655,11 @@ impl Threads {
 		let mut scope = crate::bootstrap::thread_mutations(&mut access, &self.store);
 		scope.scratch_policy = Some(policy);
 		let result = aidash_application::threads::mutations::open_conducted(
-			&mut scope, title, request, node,
+			&mut scope,
+			title,
+			request,
+			node,
+			serde_json::json!({}),
 		)
 		.await
 		.map_err(Into::into);

@@ -1398,8 +1398,7 @@ impl Store {
 		key: Option<&str>,
 		duty: Option<DutyTaskStart>,
 	) -> Result<Task> {
-		if aidash_domain::deliverable::CorrectionRequest::from_requirements(&input.requirements)?
-			.is_some()
+		if aidash_domain::deliverable::Correction::from_requirements(&input.requirements)?.is_some()
 			|| aidash_domain::deliverable::ExternalAgentFindingsRequest::from_requirements(
 				&input.requirements,
 			)?

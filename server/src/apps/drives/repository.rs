@@ -805,14 +805,6 @@ pub(crate) async fn published_versions(
 	Ok(publications)
 }
 
-pub(crate) async fn correction_files(
-	access: &mut Access,
-	request: &aidash_domain::deliverable::CorrectionRequest,
-	run: Option<&aidash_domain::Run>,
-) -> Result<Vec<aidash_domain::deliverable::CorrectionFile>> {
-	correction_files_for_versions(access, &request.drive_versions, run).await
-}
-
 pub(crate) async fn correction_files_for_versions(
 	access: &mut Access,
 	drive_versions: &[aidash_domain::deliverable::DriveVersionRef],

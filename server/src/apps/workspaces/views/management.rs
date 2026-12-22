@@ -45,6 +45,22 @@ pub async fn thread_create(
 	crate::http::json(service.thread_create(actor, input).await)
 }
 
+/// A person corrects a result of a closed Thread. A new Thread does the work and
+/// the closed one is not reopened (ADR 0253).
+#[post(
+	"/api/threads/{id}/corrections",
+	name = "thread-correct",
+	auth = "protected"
+)]
+pub async fn thread_correct(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	Json(input): Json<super::super::serializers::management::CorrectionInput>,
+) -> ViewResult<Response> {
+	crate::http::json(service.thread_correct(actor, id, input).await)
+}
+
 #[get("/api/threads/{id}", name = "thread-get", auth = "protected")]
 pub async fn thread_get(
 	#[inject] service: Depends<CollaborationManagement>,

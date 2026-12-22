@@ -1915,7 +1915,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			return Err(aidash_application::Error::Forbidden);
 		}
 		let Some(request) =
-			aidash_domain::deliverable::CorrectionRequest::from_requirements(&task.requirements)?
+			aidash_domain::deliverable::Correction::from_requirements(&task.requirements)?
 		else {
 			return Ok(None);
 		};
@@ -2140,7 +2140,7 @@ impl ExecutionEnvironment for Environment<'_> {
 				.recheck_source_observation(&self.federation.store, content)
 				.await?;
 			if let Some(observed) = content.get("deliverable_correction") {
-				let request = aidash_domain::deliverable::CorrectionRequest::from_requirements(
+				let request = aidash_domain::deliverable::Correction::from_requirements(
 					&content["task"]["requirements"],
 				)?
 				.ok_or(aidash_application::Error::Forbidden)?;

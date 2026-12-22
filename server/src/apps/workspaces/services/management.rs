@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use crate::apps::workspaces::serializers::management::AbandonInput;
 use crate::apps::workspaces::serializers::management::TitleInput;
-use crate::apps::workspaces::serializers::management::{SendHoldLifted, ThreadInput};
+use crate::apps::workspaces::serializers::management::{
+	CorrectionInput, SendHoldLifted, ThreadInput,
+};
 
 use crate::apps::identity::services::http_auth::scoped;
 
@@ -86,6 +88,7 @@ impl CollaborationManagement {
 					task_model: input.task_model,
 					playbooks,
 					scratch_space_id: input.scratch_space_id,
+					correction: None,
 				},
 			)
 			.await;
@@ -227,6 +230,53 @@ impl CollaborationManagement {
 			.ok_or_else(|| Error::NotFound("Thread".into()))?
 			.topology(id)
 			.await
+	}
+	/// Correct a result of the closed Thread `id` in a new conducted Thread.
+	pub(crate) async fn thread_correct(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		input: CorrectionInput,
+	) -> Result<aidash_domain::threads::ThreadOpened> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
+		};
+		let request = aidash_domain::deliverable::ClosedRootCorrectionRequest {
+			root_thread_id: id,
+			completion_message_id: input.completion_message_id,
+			deliverable_ids: input.deliverable_ids,
+			drive_versions: input.drive_versions,
+			reason: input.reason,
+		};
+		request.validate()?;
+		let title: String = match input.title.as_deref().map(str::trim) {
+			Some(title) if !title.is_empty() => title.to_owned(),
+			_ => request
+				.reason
+				.trim()
+				.lines()
+				.next()
+				.unwrap_or_default()
+				.chars()
+				.take(100)
+				.collect(),
+		};
+		interaction::conducted(
+			&self.runtime,
+			&identity,
+			interaction::ConductedStart {
+				title: &title,
+				request: &request.reason,
+				node: input.node.as_ref(),
+				task_model: input.task_model,
+				playbooks: interaction::StartPlaybooks::Design,
+				scratch_space_id: None,
+				correction: Some(&request),
+			},
+		)
+		.await
 	}
 	pub(crate) async fn thread_get(
 		&self,

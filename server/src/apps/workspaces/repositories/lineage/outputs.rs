@@ -414,6 +414,31 @@ pub(crate) async fn handed_over_in(
 		.collect())
 }
 
+/// The Deliverables a Message stands for: the set fixed by its confirmation, or
+/// what the attempt that wrote it produced.
+pub(crate) async fn handed_over_by_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	message: &Message,
+) -> Result<BTreeSet<DeliverableId>> {
+	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, message.thread_id).await?
+	else {
+		return Ok(BTreeSet::new());
+	};
+	let graph = load_graph_in(&mut *tx, tenant, root).await?;
+	if let Some(confirmed) = graph.confirmed_result(message.id) {
+		return Ok(confirmed.deliverables.clone());
+	}
+	Ok(match producer_in(tx, message).await? {
+		Some((_, attempt)) => graph
+			.produced_by(attempt)
+			.into_iter()
+			.map(ProducedDeliverable::id)
+			.collect(),
+		None => BTreeSet::new(),
+	})
+}
+
 /// Fix which Deliverables a confirmed Message hands over. The first confirmation
 /// decides; a later one of the same Message changes nothing.
 pub(crate) async fn confirm_in(

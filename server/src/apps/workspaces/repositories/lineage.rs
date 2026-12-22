@@ -772,7 +772,7 @@ pub(crate) async fn consumer_keys_in(
 	Ok(keys)
 }
 
-async fn thread_of_task_in(
+pub(crate) async fn thread_of_task_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	task: Uuid,

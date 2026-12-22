@@ -88961,5 +88961,305 @@
     },
     "source": "server/src/apps/workspaces/views/management.rs",
     "uuid_parameters": ["call", "id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "thread-correct",
+    "path": "/api/threads/{id}/corrections",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Conversation": {
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "created_by": {
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scratch_space_id": {
+                "description": "Fixed when the conversation starts.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "target_kind": {
+                "$ref": "#/components/schemas/ThreadTargetKind"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scratch_space_id",
+              "created_by",
+              "id",
+              "thread_id",
+              "target",
+              "target_kind",
+              "created_at"
+            ],
+            "type": "object"
+          },
+          "Delegation": {
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "agent_version": {
+                "type": "string"
+              },
+              "node_id": {
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": ["task_id", "node_id", "agent_id", "agent_version"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "NodeName": {
+            "description": "The identifier Aidash assigns to a Node, in the same form as a Tenant name:\n`<adjective>-<noun>-<8 random characters>`. Unique within its Deployment,\nnever changed and never reused.",
+            "type": "string"
+          },
+          "Task": {
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "created_by": {
+                "type": "string"
+              },
+              "dependencies": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "type": "string"
+              },
+              "goal": {
+                "description": "Write commands that must run as inline code spans in backticks.",
+                "type": ["string", "null"]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
+              },
+              "owner": {
+                "type": ["string", "null"]
+              },
+              "parent_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "requirements": {},
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "started_by_duty": {
+                "description": "The Duty that started this Task automatically, if any.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "status": {
+                "$ref": "#/components/schemas/TaskStatus"
+              },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "thread_id",
+              "title",
+              "description",
+              "status",
+              "requirements",
+              "owner",
+              "created_by",
+              "dependencies",
+              "parent_id",
+              "revision",
+              "created_at"
+            ],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
+            "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
+          },
+          "TaskStatus": {
+            "enum": [
+              "OPEN",
+              "CLAIMED",
+              "RUNNING",
+              "COMPLETED",
+              "FAILED",
+              "BLOCKED",
+              "CANCELLED",
+              "ABANDONED"
+            ],
+            "type": "string"
+          },
+          "ThreadOpened": {
+            "description": "What opening a Thread returns (#1008, ADR 0140): the Thread's own fields\nand, when a person asked an Agent or Node for something, the\nconversation record, the Root Task whose description is the request, and\nits delegation when an Agent was selected.",
+            "properties": {
+              "conversation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Conversation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "created_by": {
+                "description": "The person (or the Duty's requester) who opened it.",
+                "type": "string"
+              },
+              "delegation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Delegation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "node": {
+                "$ref": "#/components/schemas/NodeName",
+                "description": "The Node of its Tenant that the Thread, its Tasks and its Runs belong to."
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scratch_space_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Task"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "scratch_space_id",
+              "node",
+              "title",
+              "created_by",
+              "revision",
+              "created_at",
+              "conversation",
+              "task",
+              "delegation"
+            ],
+            "type": "object"
+          },
+          "ThreadTargetKind": {
+            "enum": ["node"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ThreadOpened"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": ["id"]
   }
 ]

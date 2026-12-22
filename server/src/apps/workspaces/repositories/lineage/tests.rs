@@ -6,12 +6,10 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::apps::identity::services::{access::Access, execution::conductor::plan};
-use crate::apps::workspaces::repositories::{
-	corrections, kanban, topology::test_fixtures::FixtureEnv,
-};
+use crate::apps::workspaces::repositories::{kanban, topology::test_fixtures::FixtureEnv};
 use aidash_domain::{
 	NewTask,
-	deliverable::{ClosedRootCorrectionRequest, DriveVersionRef},
+	deliverable::{CLOSED_ROOT_CORRECTION, ClosedRootCorrectionRequest, DriveVersionRef},
 	settlement::{
 		AttemptId, ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding,
 		DeliverableId, DeliverableKind, NonEmptyReason, ProducedDeliverable, Sha256Digest,
@@ -591,6 +589,28 @@ async fn running_task_continues_while_parent_completion_blocked_and_snapshot_sho
 	access.finish(Ok::<_, Error>(())).await.unwrap();
 }
 
+/// Start the Thread that corrects a closed one, as its HTTP command does.
+async fn correct_closed(
+	env: &FixtureEnv,
+	request: &ClosedRootCorrectionRequest,
+) -> Result<(aidash_domain::Thread, aidash_domain::Task)> {
+	let policy = crate::config::ScratchOperatorPolicy::default();
+	let mut access = Access::begin(&env.store, &env.alice).await?;
+	let result = {
+		let mut scope = crate::bootstrap::thread_mutations(&mut access, &env.store);
+		scope.scratch_policy = Some(&policy);
+		aidash_application::threads::mutations::open_conducted(
+			&mut scope,
+			"Correct closed root output",
+			&request.reason,
+			None,
+			json!({ CLOSED_ROOT_CORRECTION: request }),
+		)
+		.await
+	};
+	access.finish(result.map_err(Error::from)).await
+}
+
 #[rstest]
 #[tokio::test]
 async fn closed_root_correction_marks_card_without_reopening_closed_thread(
@@ -601,7 +621,7 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 	let mut tx = env.begin().await;
 	let (card, root_run) = env.seed_conducted_card(&mut tx, "Closed Root").await;
 	let root_task = root_run.task_id;
-	let (d1, p1) = produced("producer", AttemptId::new(), 'e');
+	let (d1, p1) = produced(&root_task.to_string(), AttemptId::new(), 'e');
 	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p1)
 		.await
 		.unwrap();
@@ -664,7 +684,6 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 	.unwrap();
 	before_tx.commit().await.unwrap();
 
-	let scratch_policy = crate::config::ScratchOperatorPolicy::default();
 	let request = ClosedRootCorrectionRequest {
 		root_thread_id: card,
 		completion_message_id: None,
@@ -672,31 +691,41 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 		drive_versions: vec![],
 		reason: "Error found after Goal was met".into(),
 	};
-	let input = NewTask {
-		task_model: None,
-		title: "Correct closed root output".into(),
-		description: "Fix error discovered post-closure".into(),
-		goal: None,
-		requirements: json!({}),
-		dependencies: vec![],
-		parent_id: None,
-	};
+	// A Deliverable of nobody the caller can read is refused, and so is a
+	// correction written into the closed Thread as an ordinary Task.
+	let mut unknown = request.clone();
+	unknown.deliverable_ids = vec![DeliverableId::new()];
+	assert!(matches!(
+		correct_closed(&env, &unknown).await,
+		Err(Error::Invalid(_))
+	));
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
-	let (new_thread_id, corr_task, taints) = corrections::create_closed_root_correction(
-		&mut access,
-		&env.store,
-		&scratch_policy,
-		&request,
-		input,
-		Some("closed-corr-1"),
+	let ordinary = aidash_application::threads::mutations::create_task(
+		&mut crate::bootstrap::thread_mutations(&mut access, &env.store),
+		card,
+		&NewTask {
+			task_model: None,
+			title: "Correct in place".into(),
+			description: "Fix it here".into(),
+			goal: None,
+			requirements: json!({ CLOSED_ROOT_CORRECTION: request }),
+			dependencies: vec![],
+			parent_id: Some(root_task),
+		},
+		None,
 	)
-	.await
-	.unwrap();
-	assert_ne!(new_thread_id, card);
-	assert_eq!(corr_task.thread_id, new_thread_id);
-	assert_eq!(taints.len(), 1);
-	assert_eq!(taints[0].0, root_task);
-	assert_eq!(taints[0].1.deliverable_id, d1);
+	.await;
+	assert!(ordinary.is_err());
+	access.finish(Ok::<_, Error>(())).await.unwrap();
+
+	let (new_thread, corr_task) = correct_closed(&env, &request).await.unwrap();
+	assert_ne!(new_thread.id, card);
+	assert_eq!(corr_task.thread_id, new_thread.id);
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let graph = load_graph_in(&mut **access.tx, &env.tenant, root_task)
+		.await
+		.unwrap();
+	assert_eq!(graph.tainted_deliverables(), BTreeSet::from([d1]));
 
 	// Closed Thread itself must remain completely untouched (ADR 0173).
 	let after_closed: Option<chrono::DateTime<Utc>> = native::query_scalar(

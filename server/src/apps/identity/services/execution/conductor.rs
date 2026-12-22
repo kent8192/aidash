@@ -15,6 +15,8 @@ pub(crate) mod plan;
 pub(crate) mod settlement;
 #[path = "conductor/stops.rs"]
 pub(crate) mod stops;
+#[path = "conductor/taint.rs"]
+pub(crate) mod taint;
 #[path = "conductor/teams.rs"]
 pub(crate) mod teams;
 #[path = "conductor/work_queues.rs"]

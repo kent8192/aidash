@@ -96,4 +96,12 @@ pub(super) fn migration() -> Migration {
 					false)"#.into(),
 			},
 		})
+		// Reversal starts here, before any constraint is rebuilt. PostgreSQL
+		// procedural blocks are outside Reinhardt's typed operations.
+		.add_operation(Operation::RunSQL {
+			sql: "SELECT 1".into(),
+			reverse_sql: Some(
+				include_str!("sql/backward/0155_deliverable_lineage_taint_preflight.sql").into(),
+			),
+		})
 }
