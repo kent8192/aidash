@@ -341,6 +341,37 @@ impl Rig {
 			.unwrap();
 	}
 
+	/// `task` runs once and Folds `content` to `shared/notes.txt`.
+	async fn fold(&mut self, task: Uuid, content: &[u8]) {
+		self.task = task;
+		let placed = self.place().await;
+		self.run(&placed).await;
+		self.stow(&[("work/shared/notes.txt", content)]).await;
+		self.complete().await;
+	}
+
+	/// More root Tasks of the Thread. A completed one may close it, so they start
+	/// before.
+	async fn more<const N: usize>(&self) -> [Uuid; N] {
+		let task = self.store.task(&self.scope, self.task).await.unwrap();
+		let mut more = [Uuid::nil(); N];
+		for id in &mut more {
+			*id = running(&self.store, &self.scope, task.thread_id, None)
+				.await
+				.id;
+		}
+		more
+	}
+
+	async fn published(&self) -> Option<i64> {
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		crate::apps::workspaces::repositories::lineage::outputs::last_space_file_in(
+			&mut *tx, "acme", self.space,
+		)
+		.await
+		.unwrap()
+	}
+
 	async fn current_files(&self) -> fold::Files {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let row = base(&self.store, &mut tx, "acme", self.space)
@@ -644,6 +675,54 @@ async fn a_layer_knows_the_fold_behind_the_file_it_left_alone(#[future] database
 			"{path} {content}"
 		);
 	}
+}
+
+/// One Layer stays while others Fold Y and then X again. The Space Base has the same
+/// version as before, but the file the Layer left alone is the one of the last Fold.
+/// The Pod keeps running, because its files are right.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_kept_layer_follows_a_space_base_that_returned(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	let first = rig.task;
+	let [kept, second, third] = rig.more().await;
+	rig.fold(first, b"x").await;
+	rig.task = kept;
+	let placed = rig.place().await;
+	rig.run(&placed).await;
+	assert!(rig.start(Uuid::new_v4()).await.is_empty());
+	let before = rig.layer().await;
+	assert_eq!(before.space_ancestor_seq, rig.published().await);
+
+	rig.fold(second, b"y").await;
+	rig.fold(third, b"x").await;
+	rig.task = kept;
+	let notices = rig.start(Uuid::new_v4()).await;
+
+	assert!(notices.is_empty(), "{notices:?}");
+	let layer = rig.layer().await;
+	assert_eq!(layer.id, before.id);
+	assert_eq!(layer.space_ancestor_id, before.space_ancestor_id);
+	assert_eq!(layer.base_version_id, before.base_version_id);
+	assert!(layer.space_ancestor_seq > before.space_ancestor_seq);
+	assert_eq!(layer.space_ancestor_seq, rig.published().await);
+	assert_eq!(rig.pod().await.state, "running");
+	assert!(calls.lock().unwrap().is_empty());
+	let x = Digest::from_bytes(sha2::Sha256::digest(b"x").into()).to_string();
+	let found = unchanged(
+		&rig.store,
+		"acme",
+		kept,
+		BTreeMap::from([("shared/notes.txt", x.as_str())]),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		found.base_of("shared/notes.txt").map(|base| base.seq),
+		layer.space_ancestor_seq
+	);
 }
 
 /// A Layer whose Pod never started is Stowed without a copy: no Stint wrote

@@ -526,7 +526,13 @@ async fn start_locked(
 		return Ok(Vec::new());
 	}
 	let current = base_with(blobs, tx, tenant, space).await?;
-	let previous = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
+	let ancestor = SpaceAncestor::current(tx, &current).await?;
+	let previous = SpaceAncestor::of(&layer).id;
+	if current.id == previous {
+		// Folds may have brought the same files back since. The lowers stay as they
+		// are, but what the Task left alone now is what the last of them published.
+		layer.space_ancestor_seq = ancestor.seq;
+	}
 	let waiting = pending(tx, space, layer.task_id).await?;
 	let mut notices = if layer.last_stint_id.is_none() {
 		notices(&layer)?
@@ -588,7 +594,6 @@ async fn start_locked(
 				next = observed.clone();
 				next_lower = lower.clone();
 			} else {
-				let ancestor = SpaceAncestor::current(tx, &current).await?;
 				layer.space_ancestor_id = Some(ancestor.id);
 				layer.space_ancestor_seq = ancestor.seq;
 				layer.base_version_id = bases::version_with(

@@ -481,7 +481,9 @@ pub(crate) async fn record_in(
 }
 
 /// The last file that a Fold published into `space_id`, as a position in the log.
-/// Whoever holds the Space learns from it which Folds its Base rests on.
+/// Whoever holds the Space learns from it which Folds its Base rests on. Files that
+/// return to a Space Base are published again, so the same version at the same
+/// position means that nothing was published in between.
 pub(crate) async fn last_space_file_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
