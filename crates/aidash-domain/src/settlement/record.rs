@@ -342,13 +342,6 @@ pub enum CancelReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PreStartTarget {
-	Task { task_id: Uuid },
-	QueueItem { queue: String, item_id: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 pub enum RunDisposition {
 	Completed {
@@ -455,12 +448,68 @@ pub enum PreStartDisposition {
 	Abandoned { reason: NonEmptyReason },
 }
 
-impl PreStartDisposition {
-	pub fn retry_class(&self) -> RetryClass {
+/// How a Queue Item nobody dispatched ends. Only a Task is ever abandoned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "disposition", rename_all = "snake_case")]
+pub enum UnstartedItemDisposition {
+	Failed { failure: BoundaryFailure },
+	Cancelled { reason: CancelReason },
+}
+
+/// What ended before anybody started it, with only the ends it can have:
+///
+/// ```compile_fail
+/// use aidash_domain::settlement::{NonEmptyReason, PreStartDisposition, PreStartTermination};
+///
+/// let _ = PreStartTermination::QueueItem {
+///     queue: "ocr".into(),
+///     item_id: "item-2".into(),
+///     disposition: PreStartDisposition::Abandoned {
+///         reason: NonEmptyReason::parse("given up").unwrap(),
+///     },
+/// };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PreStartTermination {
+	Task {
+		task_id: Uuid,
+		disposition: PreStartDisposition,
+	},
+	QueueItem {
+		queue: String,
+		item_id: String,
+		disposition: UnstartedItemDisposition,
+	},
+}
+
+impl PreStartTermination {
+	/// The technical failure that ended it. A logical end has none.
+	pub fn failure(&self) -> Option<&BoundaryFailure> {
 		match self {
-			Self::Cancelled { .. } | Self::Abandoned { .. } => RetryClass::Never,
-			Self::Failed { failure } => failure.retry_class(),
+			Self::Task {
+				disposition: PreStartDisposition::Failed { failure },
+				..
+			}
+			| Self::QueueItem {
+				disposition: UnstartedItemDisposition::Failed { failure },
+				..
+			} => Some(failure),
+			Self::Task {
+				disposition:
+					PreStartDisposition::Cancelled { .. } | PreStartDisposition::Abandoned { .. },
+				..
+			}
+			| Self::QueueItem {
+				disposition: UnstartedItemDisposition::Cancelled { .. },
+				..
+			} => None,
 		}
+	}
+
+	pub fn retry_class(&self) -> RetryClass {
+		self.failure()
+			.map_or(RetryClass::Never, BoundaryFailure::retry_class)
 	}
 }
 
@@ -470,13 +519,11 @@ impl PreStartDisposition {
 /// `BudgetStop` fails to compile:
 ///
 /// ```compile_fail
-/// use aidash_domain::settlement::{
-///     PreStartDisposition, PreStartTarget, RunDisposition, SettlementOutcome,
-/// };
+/// use aidash_domain::settlement::{PreStartTermination, RunDisposition};
 /// use uuid::Uuid;
 ///
-/// let _ = SettlementOutcome::PreStartTermination {
-///     target: PreStartTarget::Task { task_id: Uuid::nil() },
+/// let _ = PreStartTermination::Task {
+///     task_id: Uuid::nil(),
 ///     disposition: RunDisposition::BudgetStop,
 /// };
 /// ```
@@ -504,8 +551,7 @@ pub enum SettlementOutcome {
 		disposition: RunDisposition,
 	},
 	PreStartTermination {
-		target: PreStartTarget,
-		disposition: PreStartDisposition,
+		end: PreStartTermination,
 	},
 }
 
@@ -515,7 +561,7 @@ impl SettlementOutcome {
 			Self::RunAttempt { disposition, .. } => disposition.retry_class(),
 			Self::QueueItemAttempt { disposition, .. } => disposition.retry_class(),
 			Self::TaskAttempt { disposition, .. } => disposition.retry_class(),
-			Self::PreStartTermination { disposition, .. } => disposition.retry_class(),
+			Self::PreStartTermination { end } => end.retry_class(),
 		}
 	}
 
@@ -885,8 +931,7 @@ impl TerminalTransition {
 				TerminalTargetState::QueueItem { status }
 			}
 			SettlementOutcome::PreStartTermination {
-				target: PreStartTarget::Task { .. },
-				disposition,
+				end: PreStartTermination::Task { disposition, .. },
 			} => {
 				let task_status = match disposition {
 					PreStartDisposition::Failed { .. } => TaskStatus::Failed,
@@ -896,21 +941,14 @@ impl TerminalTransition {
 				TerminalTargetState::TaskOnly { task_status }
 			}
 			SettlementOutcome::PreStartTermination {
-				target: PreStartTarget::QueueItem { .. },
-				disposition,
+				end: PreStartTermination::QueueItem { disposition, .. },
 			} => {
 				let status = match disposition {
-					PreStartDisposition::Failed {
+					UnstartedItemDisposition::Failed {
 						failure: BoundaryFailure::Fold(super::failure::FoldFailureCode::Conflict),
 					} => QueueItemStatus::FoldConflict,
-					PreStartDisposition::Failed { .. } => QueueItemStatus::Failed,
-					PreStartDisposition::Cancelled { .. } => QueueItemStatus::Cancelled,
-					PreStartDisposition::Abandoned { .. } => {
-						return Err(Error::Invalid(
-							"QueueItem pre-start termination does not map to an Abandoned QueueItemStatus"
-								.into(),
-						));
-					}
+					UnstartedItemDisposition::Failed { .. } => QueueItemStatus::Failed,
+					UnstartedItemDisposition::Cancelled { .. } => QueueItemStatus::Cancelled,
 				};
 				TerminalTargetState::QueueItem { status }
 			}

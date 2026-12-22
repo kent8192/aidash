@@ -19,7 +19,8 @@ use crate::apps::workspaces::repositories::{
 use crate::database::native::{self, Transaction};
 use crate::domain::{NewTask, RecoveryState, RunState, Task, TaskStatus, TerminalState};
 use aidash_application::{
-	ports::settlement::SettlementRepository as _, settlement_mappers::map_application_error,
+	ports::settlement::{SettlementRepository as _, TerminalFence},
+	settlement_mappers::map_application_error,
 	tenancy::TenancyScope,
 };
 use aidash_domain::{
@@ -478,6 +479,82 @@ fn boundary_failure_disclosure_and_forbidden_http_body_preserve_adr_0120() {
 	assert_eq!(resp.status, reinhardt::StatusCode::FORBIDDEN);
 	let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
 	assert_eq!(body, json!({"error": "forbidden"}));
+}
+
+/// The port believes the caller only about how the attempt ended.
+#[rstest]
+#[tokio::test]
+async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	let (task, run) = (w.task().await, w.run().await);
+	let end = |attempt: AttemptId, disposition: RunDisposition| {
+		TerminalTransition::from_settlement(
+			SettlementRecord::new(
+				SettlementId::for_attempt(attempt),
+				SettlementOutcome::RunAttempt {
+					task_id: w.task,
+					run_id: w.run,
+					attempt_id: attempt,
+					disposition,
+				},
+				vec![],
+				vec![],
+				vec![],
+				None,
+				Utc::now(),
+			)
+			.unwrap(),
+		)
+		.unwrap()
+	};
+	let failed = || RunDisposition::Failed {
+		failure: SUMMARY_REJECTED,
+	};
+	let fence = |run_revision| TerminalFence {
+		task_id: w.task,
+		task_revision: task.revision,
+		run_revision,
+	};
+	let current = AttemptId::for_run(w.run, 0);
+	let revision = Some(run.revision);
+	let repository = w.repository();
+	for (transition, fence) in [
+		// Nobody judged this Goal.
+		(
+			end(current, RunDisposition::Completed { verdict_ref: None }),
+			fence(revision),
+		),
+		(end(AttemptId::for_run(w.run, 1), failed()), fence(revision)),
+		// The Run is here, so it cannot be left out.
+		(end(current, failed()), fence(None)),
+		(end(current, failed()), fence(Some(run.revision + 1))),
+	] {
+		assert!(matches!(
+			repository.settle(&w.acme, &transition, &fence).await,
+			Err(aidash_application::Error::Conflict(_))
+		));
+	}
+	assert_eq!(w.task().await.status, TaskStatus::Running);
+
+	let ended = end(current, failed());
+	let settled = repository
+		.settle(&w.acme, &ended, &fence(revision))
+		.await
+		.unwrap();
+	let [call] = settled.unrecorded_calls() else {
+		panic!("the open call is named: {settled:?}");
+	};
+	assert_eq!(call.tool, "workspace_write");
+	assert_eq!(w.task().await.status, TaskStatus::Failed);
+	assert_eq!(w.run().await.phase(), aidash_domain::RunPhase::Failed);
+	let replayed = repository
+		.settle(&w.acme, &ended, &fence(revision))
+		.await
+		.unwrap();
+	assert_eq!(replayed, settled);
 }
 
 /// A call that an earlier save closed is no longer open when the Run ends, and

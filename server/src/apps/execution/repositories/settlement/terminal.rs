@@ -9,11 +9,11 @@
 //! One attempt can end in two writes: its Task first and its Run later. The
 //! settlement is written by the first, and the second adopts it.
 
-use super::{abandoned_children_in, by_attempt_in, latest_for_task_in, record_in};
+use super::{abandoned_children_in, by_attempt_in, by_id_in, latest_for_task_in, record_in};
 use crate::{
 	Error, Result,
 	apps::execution::models::{Invocation, invocation_records::invocation_id_for_key},
-	apps::workspaces::repositories::lineage::outputs,
+	apps::workspaces::repositories::{goals, lineage::outputs},
 	database::{contention, native, query_as},
 };
 use aidash_domain::{
@@ -24,7 +24,7 @@ use aidash_domain::{
 	run_state::{RawRun, RunCauses, TerminalCause, TerminalKind},
 	settlement::{
 		AbandonedChildRecord, AdoptedVerdictRef, AttemptEvidence, AttemptId, CancelReason,
-		NonEmptyReason, PreStartDisposition, PreStartTarget, RunDisposition, SettlementId,
+		NonEmptyReason, PreStartDisposition, PreStartTermination, RunDisposition, SettlementId,
 		SettlementOutcome, SettlementRecord, TerminalTargetState, TerminalTransition,
 		UnrecordedCallRecord,
 	},
@@ -154,6 +154,41 @@ impl Attempt {
 			.filter(|frozen| frozen.record.outcome().attempt_id() == self.id)
 	}
 
+	/// Whether `outcome` is about this very attempt of this very subject.
+	fn answers_for(&self, outcome: &SettlementOutcome) -> Result<()> {
+		let same = match (&self.subject, outcome) {
+			(
+				Subject::Run { run, .. },
+				SettlementOutcome::RunAttempt {
+					task_id, run_id, ..
+				},
+			) => run_id == run && *task_id == self.task,
+			(
+				Subject::Item { queue, item },
+				SettlementOutcome::QueueItemAttempt {
+					queue: named,
+					item_id,
+					..
+				},
+			) => named == queue && item_id == item,
+			(Subject::Task, SettlementOutcome::TaskAttempt { task_id, .. })
+			| (
+				Subject::Unstarted,
+				SettlementOutcome::PreStartTermination {
+					end: PreStartTermination::Task { task_id, .. },
+				},
+			) => *task_id == self.task,
+			_ => false,
+		};
+		if same && outcome.attempt_id() == self.id {
+			Ok(())
+		} else {
+			Err(Error::Conflict(
+				"The settlement belongs to another attempt".into(),
+			))
+		}
+	}
+
 	fn local_run(&self) -> Option<Uuid> {
 		match self.subject {
 			Subject::Run { run, local: true } => Some(run),
@@ -215,21 +250,25 @@ impl Attempt {
 				disposition: evidence.run(phase)?,
 			},
 			Subject::Unstarted => SettlementOutcome::PreStartTermination {
-				target: PreStartTarget::Task { task_id: self.task },
-				disposition: match evidence.run(phase)? {
-					RunDisposition::Cancelled { reason } => {
-						PreStartDisposition::Cancelled { reason }
-					}
-					RunDisposition::Failed { failure } => PreStartDisposition::Failed { failure },
-					RunDisposition::Completed { .. }
-					| RunDisposition::CouldNot { .. }
-					| RunDisposition::GoalImpossible { .. }
-					| RunDisposition::BudgetStop
-					| RunDisposition::OrphanedWork { .. } => {
-						return Err(Error::Conflict(
-							"A Task nobody started has no such outcome".into(),
-						));
-					}
+				end: PreStartTermination::Task {
+					task_id: self.task,
+					disposition: match evidence.run(phase)? {
+						RunDisposition::Cancelled { reason } => {
+							PreStartDisposition::Cancelled { reason }
+						}
+						RunDisposition::Failed { failure } => {
+							PreStartDisposition::Failed { failure }
+						}
+						RunDisposition::Completed { .. }
+						| RunDisposition::CouldNot { .. }
+						| RunDisposition::GoalImpossible { .. }
+						| RunDisposition::BudgetStop
+						| RunDisposition::OrphanedWork { .. } => {
+							return Err(Error::Conflict(
+								"A Task nobody started has no such outcome".into(),
+							));
+						}
+					},
 				},
 			},
 		})
@@ -861,8 +900,10 @@ pub(crate) async fn abandon_in(
 			Some(TerminalTransition::from_settlement(SettlementRecord::new(
 				SettlementId::for_pre_start(task.id, task.revision + 1),
 				SettlementOutcome::PreStartTermination {
-					target: PreStartTarget::Task { task_id: task.id },
-					disposition: PreStartDisposition::Abandoned { reason },
+					end: PreStartTermination::Task {
+						task_id: task.id,
+						disposition: PreStartDisposition::Abandoned { reason },
+					},
 				},
 				Vec::new(),
 				Vec::new(),
@@ -1073,46 +1114,83 @@ pub(crate) async fn freeze_in(
 	Ok(frozen)
 }
 
-/// Commit `transition` as given: the state it leads to and its settlement.
-/// This is the entry for a state machine that yields the transition itself. A
-/// replay returns the stored record; other content for the attempt conflicts.
+/// Commit the end that `transition` names, for a state machine that yields the
+/// transition itself. The caller says how the attempt ended. Whose attempt it
+/// is, what it produced, which children it gave up and which of its calls
+/// nobody recorded come from the locked rows, as for every other end. A replay
+/// returns the stored record; another end of the attempt conflicts.
 pub(crate) async fn apply_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	transition: &TerminalTransition,
 	fence: &aidash_application::ports::settlement::TerminalFence,
 ) -> Result<SettlementRecord> {
-	let record = transition.settlement();
-	if let Some(attempt) = record.outcome().attempt_id()
-		&& let Some(stored) = by_attempt_in(&mut *tx, tenant, attempt).await?
-	{
-		return super::same_or_conflict(stored, record);
-	}
-	let named = match record.outcome() {
-		SettlementOutcome::RunAttempt { task_id, .. }
-		| SettlementOutcome::TaskAttempt { task_id, .. }
-		| SettlementOutcome::PreStartTermination {
-			target: PreStartTarget::Task { task_id },
-			..
-		} => *task_id == fence.task_id,
-		SettlementOutcome::QueueItemAttempt { attempt_id, .. } => {
-			*attempt_id == AttemptId::for_queue_item(fence.task_id)
-		}
-		// An item nobody dispatched has no Task to end; its Card's journal
-		// holds the state.
-		SettlementOutcome::PreStartTermination {
-			target: PreStartTarget::QueueItem { .. },
-			..
-		} => false,
+	let given = transition.settlement();
+	let task = goals::locked_task(&mut *tx, fence.task_id).await?;
+	let replayed = match given.outcome().attempt_id() {
+		Some(attempt) => by_attempt_in(&mut *tx, tenant, attempt).await?,
+		None => by_id_in(&mut *tx, tenant, given.id()).await?,
 	};
-	if !named {
-		return Err(Error::Invalid(
-			"The settlement belongs to another Task".into(),
+	if let Some(stored) = replayed {
+		return if stored.outcome() == given.outcome()
+			&& stored.completion_message_id() == given.completion_message_id()
+		{
+			Ok(stored)
+		} else {
+			Err(Error::Conflict(
+				"The attempt is already settled differently".into(),
+			))
+		};
+	}
+	if task.revision != fence.task_revision || task.status.is_terminal() {
+		return Err(Error::Conflict("Task changed".into()));
+	}
+	let named = match given.outcome() {
+		SettlementOutcome::RunAttempt { run_id, .. } => Some(*run_id),
+		_ => None,
+	};
+	let attempt = attempt_in(&mut *tx, &task, named).await?;
+	attempt.answers_for(given.outcome())?;
+	if attempt.tenant != tenant || attempt.local_run().is_some() != fence.run_revision.is_some() {
+		return Err(Error::Conflict(
+			"A Run of this Node ends together with its Task".into(),
 		));
 	}
+	require_proof_in(&mut *tx, &task, &attempt, given.outcome()).await?;
+	let calls = match (attempt.local_run(), attempt.id) {
+		(Some(run), Some(id)) => recover_calls(&mut *tx, run, id).await?,
+		_ => Vec::new(),
+	};
+	let (id, children, produced) = match attempt.id {
+		Some(id) => (
+			SettlementId::for_attempt(id),
+			abandoned_children_in(&mut *tx, task.id, id).await?,
+			outputs::manifest_in(&mut *tx, tenant, task.id, id).await?,
+		),
+		None => (
+			SettlementId::for_pre_start(task.id, task.revision + 1),
+			Vec::new(),
+			Vec::new(),
+		),
+	};
+	let transition = TerminalTransition::from_settlement(SettlementRecord::new(
+		id,
+		given.outcome().clone(),
+		produced,
+		children
+			.into_iter()
+			.map(|(task_id, title)| AbandonedChildRecord {
+				task_id,
+				title,
+				early_abandonment: true,
+			})
+			.collect(),
+		calls,
+		given.completion_message_id(),
+		Utc::now(),
+	)?)?;
 	let state = transition.next_state();
-	if let (SettlementOutcome::RunAttempt { run_id, .. }, Some(revision)) =
-		(record.outcome(), fence.run_revision)
+	if let (Some(run), Some(revision)) = (attempt.local_run(), fence.run_revision)
 		&& let TerminalTargetState::RunAndTask { run_phase, .. } = state
 	{
 		let ended: Option<RawRun> = query_as(
@@ -1132,7 +1210,7 @@ pub(crate) async fn apply_in(
 				)
 				.value_expr(Alias::new("lease_owner"), Expr::value(None::<Uuid>))
 				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-				.and_where(Expr::col("id").eq(Expr::value(*run_id)))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
 				.and_where(Expr::col("task_id").eq(Expr::value(fence.task_id)))
 				.and_where(Expr::col("revision").eq(Expr::value(revision)))
 				.returning_all()
@@ -1165,7 +1243,55 @@ pub(crate) async fn apply_in(
 	if ended.is_none() {
 		return Err(Error::Conflict("Task changed".into()));
 	}
-	record_in(tx, tenant, fence.task_id, transition).await
+	record_in(tx, tenant, fence.task_id, &transition).await
+}
+
+/// Refuse an end that rests on something this Home did not decide. A verdict
+/// counts only as the Home adopted it, and an item is complete only once its
+/// Fold is, which happens with its Completion Message.
+async fn require_proof_in(
+	tx: &mut dyn TransactionExecutor,
+	task: &Task,
+	attempt: &Attempt,
+	outcome: &SettlementOutcome,
+) -> Result<()> {
+	if outcome.is_completed() && matches!(attempt.subject, Subject::Item { .. }) {
+		return Err(Error::Conflict(
+			"A Queue Item completes with its Fold and its Completion Message".into(),
+		));
+	}
+	let wanted = if outcome.is_completed() {
+		Verdict::Met
+	} else {
+		Verdict::Impossible
+	};
+	match outcome.verdict_ref() {
+		None if outcome.is_completed() && task.goal.is_some() => Err(Error::Conflict(
+			"Completion requires a current terminal Goal verdict".into(),
+		)),
+		None => Ok(()),
+		Some(given) => {
+			let detail = goals::detail(tx, task).await?;
+			let adopted = detail
+				.verdicts
+				.last()
+				.filter(|record| {
+					Some(record.run_id) == attempt.run()
+						&& Some(&record.goal) == task.goal.as_ref()
+						&& record.judgment.verdict == wanted
+				})
+				.zip(attempt.id)
+				.map(|(record, id)| record.adopt(id, detail.revision()))
+				.transpose()?;
+			if adopted.as_ref() == Some(given) {
+				Ok(())
+			} else {
+				Err(Error::Conflict(
+					"The settlement cites a verdict that was not adopted".into(),
+				))
+			}
+		}
+	}
 }
 
 /// The Run state that belongs to a terminal phase.

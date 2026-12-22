@@ -634,11 +634,49 @@ impl LineageGraph {
 		}
 	}
 
+	/// Whether the graph itself shows what `event` says made the Deliverable
+	/// invalid. Only an explicit or objective cause confirms a taint.
+	fn supports(&self, event: &TaintEvent) -> bool {
+		let Some(produced) = self.produced.get(&event.deliverable_id) else {
+			return false;
+		};
+		match &event.trigger {
+			TaintTrigger::ConfirmedDigestMismatch { expected, observed } => {
+				produced.digest() == Some(expected) && expected != observed
+			}
+			TaintTrigger::ConductorConfirmedDispute { dispute_id, .. } => self
+				.disputes
+				.get(dispute_id)
+				.is_some_and(|dispute| dispute.deliverable_id == event.deliverable_id),
+			TaintTrigger::HumanCorrectionRequest {
+				drive_id,
+				version,
+				normalized_path,
+				..
+			} => self
+				.bindings_for(event.deliverable_id)
+				.iter()
+				.any(|binding| {
+					matches!(
+						binding,
+						DeliverableBinding::DriveVersion {
+							drive_id: drive,
+							version: bound,
+							normalized_path: path,
+							..
+						} if drive == drive_id && bound == version && path == normalized_path
+					)
+				}),
+			TaintTrigger::HumanCorrectionDeliverable { .. }
+			| TaintTrigger::ConductorReplaceInvalidation { .. } => true,
+		}
+	}
+
 	/// Record a confirmed taint idempotently by `(source_event_id, deliverable_id)`.
 	pub fn record_taint(&mut self, event: TaintEvent) -> Result<TaintRecord> {
-		if !self.produced.contains_key(&event.deliverable_id) {
+		if !self.supports(&event) {
 			return Err(Error::Invalid(
-				"Taint event references an unknown DeliverableId".into(),
+				"Nothing recorded about this Deliverable supports the taint".into(),
 			));
 		}
 		let taint_id = TaintId::from_source_event(event.source_event_id, event.deliverable_id);

@@ -262,9 +262,11 @@ fn pre_start_termination_rejects_produced_deliverables_and_supports_abandoned() 
 	let err = SettlementRecord::new(
 		SettlementId::new(),
 		SettlementOutcome::PreStartTermination {
-			target: PreStartTarget::Task { task_id },
-			disposition: PreStartDisposition::Abandoned {
-				reason: reason("Unassigned child abandoned"),
+			end: PreStartTermination::Task {
+				task_id,
+				disposition: PreStartDisposition::Abandoned {
+					reason: reason("Unassigned child abandoned"),
+				},
 			},
 		},
 		vec![bad_deliverable],
@@ -278,9 +280,11 @@ fn pre_start_termination_rejects_produced_deliverables_and_supports_abandoned() 
 	let ok = SettlementRecord::new(
 		SettlementId::new(),
 		SettlementOutcome::PreStartTermination {
-			target: PreStartTarget::Task { task_id },
-			disposition: PreStartDisposition::Abandoned {
-				reason: reason("Unassigned child abandoned"),
+			end: PreStartTermination::Task {
+				task_id,
+				disposition: PreStartDisposition::Abandoned {
+					reason: reason("Unassigned child abandoned"),
+				},
 			},
 		},
 		vec![],
@@ -756,10 +760,13 @@ fn stored_payloads_cannot_bypass_the_constructors() {
 	assert_wire_refuses(&record, |payload| {
 		payload["outcome"] = json!({
 			"subject": "pre_start_termination",
-			"target": { "kind": "task", "task_id": Uuid::new_v4() },
-			"disposition": {
-				"disposition": "cancelled",
-				"reason": { "kind": "requester_cancelled" },
+			"end": {
+				"kind": "task",
+				"task_id": Uuid::new_v4(),
+				"disposition": {
+					"disposition": "cancelled",
+					"reason": { "kind": "requester_cancelled" },
+				},
 			},
 		});
 	});
@@ -1221,11 +1228,11 @@ fn terminal_transition_derives_matching_states_and_rejects_queue_abandonment() {
 	let prestart_task_abandoned = SettlementRecord::new(
 		SettlementId::new(),
 		SettlementOutcome::PreStartTermination {
-			target: PreStartTarget::Task {
+			end: PreStartTermination::Task {
 				task_id: Uuid::new_v4(),
-			},
-			disposition: PreStartDisposition::Abandoned {
-				reason: reason("Unassigned child abandoned"),
+				disposition: PreStartDisposition::Abandoned {
+					reason: reason("Unassigned child abandoned"),
+				},
 			},
 		},
 		vec![],
@@ -1244,17 +1251,23 @@ fn terminal_transition_derives_matching_states_and_rejects_queue_abandonment() {
 		}
 	);
 
-	let prestart_queue_abandoned = SettlementRecord::new(
+	// A Task is abandoned, a Queue Item never is, not even in a stored record.
+	let unstarted_item = |disposition: serde_json::Value| {
+		serde_json::from_value::<SettlementOutcome>(json!({
+			"subject": "pre_start_termination",
+			"end": {
+				"kind": "queue_item",
+				"queue": "ocr",
+				"item_id": "item-2",
+				"disposition": disposition,
+			},
+		}))
+	};
+	assert!(unstarted_item(json!({"disposition": "abandoned", "reason": "given up"})).is_err());
+	let cancelled = SettlementRecord::new(
 		SettlementId::new(),
-		SettlementOutcome::PreStartTermination {
-			target: PreStartTarget::QueueItem {
-				queue: "ocr".into(),
-				item_id: "item-2".into(),
-			},
-			disposition: PreStartDisposition::Abandoned {
-				reason: reason("Not valid for QueueItemStatus"),
-			},
-		},
+		unstarted_item(json!({"disposition": "cancelled", "reason": {"kind": "parent_ended"}}))
+			.unwrap(),
 		vec![],
 		vec![],
 		vec![],
@@ -1262,7 +1275,14 @@ fn terminal_transition_derives_matching_states_and_rejects_queue_abandonment() {
 		now,
 	)
 	.unwrap();
-	assert!(TerminalTransition::from_settlement(prestart_queue_abandoned).is_err());
+	assert_eq!(
+		TerminalTransition::from_settlement(cancelled)
+			.unwrap()
+			.next_state(),
+		TerminalTargetState::QueueItem {
+			status: QueueItemStatus::Cancelled,
+		}
+	);
 }
 
 #[test]
@@ -1284,6 +1304,34 @@ fn batch_waivers_are_atomic_and_goal_rewrite_rejects_whitespace_only_change() {
 		)
 		.unwrap();
 	let source_event_id = Uuid::new_v4();
+	// A digest that did not change and a dispute nobody reported confirm nothing.
+	for trigger in [
+		TaintTrigger::ConfirmedDigestMismatch {
+			expected: sample_digest('e'),
+			observed: sample_digest('e'),
+		},
+		TaintTrigger::ConfirmedDigestMismatch {
+			expected: sample_digest('a'),
+			observed: sample_digest('b'),
+		},
+		TaintTrigger::ConductorConfirmedDispute {
+			dispute_id: Uuid::new_v4(),
+			confirmed_by: "conductor".into(),
+		},
+	] {
+		assert!(
+			graph
+				.record_taint(TaintEvent {
+					source_event_id,
+					deliverable_id: del,
+					trigger,
+					reason: reason("Unsupported"),
+					recorded_at: now,
+				})
+				.is_err()
+		);
+	}
+	assert!(graph.taints().is_empty());
 	graph
 		.record_taint(TaintEvent {
 			source_event_id,

@@ -4,8 +4,9 @@
 use super::{
 	failure::{BoundaryFailure, RetryClass},
 	record::{
-		ExternalEffectAcknowledgement, PreStartDisposition, QueueItemDisposition, RunDisposition,
-		SettlementId, SettlementOutcome, SettlementRecord,
+		ExternalEffectAcknowledgement, PreStartDisposition, PreStartTermination,
+		QueueItemDisposition, RunDisposition, SettlementId, SettlementOutcome, SettlementRecord,
+		UnstartedItemDisposition,
 	},
 };
 use crate::{
@@ -144,10 +145,27 @@ pub fn current_state_from_task_and_settlement(
 				| QueueItemDisposition::GoalImpossible { .. }
 				| QueueItemDisposition::Failed { .. } => CurrentWorkState::Failed,
 			},
-			Some(SettlementOutcome::PreStartTermination { disposition, .. }) => match disposition {
-				PreStartDisposition::Failed { .. } => CurrentWorkState::Failed,
-				PreStartDisposition::Cancelled { .. } => CurrentWorkState::Cancelled,
-				PreStartDisposition::Abandoned { .. } => CurrentWorkState::Abandoned,
+			Some(SettlementOutcome::PreStartTermination { end }) => match end {
+				PreStartTermination::Task {
+					disposition: PreStartDisposition::Failed { .. },
+					..
+				}
+				| PreStartTermination::QueueItem {
+					disposition: UnstartedItemDisposition::Failed { .. },
+					..
+				} => CurrentWorkState::Failed,
+				PreStartTermination::Task {
+					disposition: PreStartDisposition::Cancelled { .. },
+					..
+				}
+				| PreStartTermination::QueueItem {
+					disposition: UnstartedItemDisposition::Cancelled { .. },
+					..
+				} => CurrentWorkState::Cancelled,
+				PreStartTermination::Task {
+					disposition: PreStartDisposition::Abandoned { .. },
+					..
+				} => CurrentWorkState::Abandoned,
 			},
 		},
 	}
@@ -200,9 +218,7 @@ pub fn is_failed_settlement(outcome: &SettlementOutcome) -> bool {
 				| QueueItemDisposition::GoalImpossible { .. }
 				| QueueItemDisposition::Failed { .. }
 		),
-		SettlementOutcome::PreStartTermination { disposition, .. } => {
-			matches!(disposition, PreStartDisposition::Failed { .. })
-		}
+		SettlementOutcome::PreStartTermination { end } => end.failure().is_some(),
 	}
 }
 
@@ -226,11 +242,8 @@ pub fn settlement_failure(outcome: &SettlementOutcome) -> Option<&BoundaryFailur
 		| SettlementOutcome::QueueItemAttempt {
 			disposition: QueueItemDisposition::Failed { failure },
 			..
-		}
-		| SettlementOutcome::PreStartTermination {
-			disposition: PreStartDisposition::Failed { failure },
-			..
 		} => Some(failure),
+		SettlementOutcome::PreStartTermination { end } => end.failure(),
 		SettlementOutcome::RunAttempt {
 			disposition:
 				RunDisposition::Completed { .. }
@@ -257,11 +270,6 @@ pub fn settlement_failure(outcome: &SettlementOutcome) -> Option<&BoundaryFailur
 				| QueueItemDisposition::CouldNot { .. }
 				| QueueItemDisposition::GoalImpossible { .. }
 				| QueueItemDisposition::Cancelled { .. },
-			..
-		}
-		| SettlementOutcome::PreStartTermination {
-			disposition:
-				PreStartDisposition::Cancelled { .. } | PreStartDisposition::Abandoned { .. },
 			..
 		} => None,
 	}
@@ -380,10 +388,27 @@ impl SettledDisposition {
 				QueueItemDisposition::Cancelled { .. } => Self::Cancelled,
 				QueueItemDisposition::Failed { .. } => Self::Failed,
 			},
-			SettlementOutcome::PreStartTermination { disposition, .. } => match disposition {
-				PreStartDisposition::Failed { .. } => Self::Failed,
-				PreStartDisposition::Cancelled { .. } => Self::Cancelled,
-				PreStartDisposition::Abandoned { .. } => Self::Abandoned,
+			SettlementOutcome::PreStartTermination { end } => match end {
+				PreStartTermination::Task {
+					disposition: PreStartDisposition::Failed { .. },
+					..
+				}
+				| PreStartTermination::QueueItem {
+					disposition: UnstartedItemDisposition::Failed { .. },
+					..
+				} => Self::Failed,
+				PreStartTermination::Task {
+					disposition: PreStartDisposition::Cancelled { .. },
+					..
+				}
+				| PreStartTermination::QueueItem {
+					disposition: UnstartedItemDisposition::Cancelled { .. },
+					..
+				} => Self::Cancelled,
+				PreStartTermination::Task {
+					disposition: PreStartDisposition::Abandoned { .. },
+					..
+				} => Self::Abandoned,
 			},
 		}
 	}

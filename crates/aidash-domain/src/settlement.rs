@@ -37,9 +37,10 @@ pub use pilot::{
 pub use record::{
 	AbandonedChildRecord, AdoptedVerdictRef, AttemptId, AuthorizedResume, CancelReason,
 	EvidenceFingerprint, ExternalEffectAcknowledgement, GoalChange, LiveResumeCheck,
-	NonEmptyReason, PreStartDisposition, PreStartTarget, QueueItemDisposition, ResumeDenied,
+	NonEmptyReason, PreStartDisposition, PreStartTermination, QueueItemDisposition, ResumeDenied,
 	RunDisposition, SettlementId, SettlementOutcome, SettlementRecord, Sha256Digest,
-	TerminalTargetState, TerminalTransition, UnrecordedCallRecord, acknowledged_calls,
+	TerminalTargetState, TerminalTransition, UnrecordedCallRecord, UnstartedItemDisposition,
+	acknowledged_calls,
 };
 pub use reporting::{
 	CurrentWorkState, DeliverableCounts, EndedCardHistory, FailedWorkSummary, JudgmentRef,

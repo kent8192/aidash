@@ -12,9 +12,9 @@ use aidash_application::{
 	tenancy::TenancyScope,
 };
 use aidash_domain::settlement::{
-	AttemptId, ExternalEffectAcknowledgement, NonEmptyReason, PreStartDisposition, PreStartTarget,
-	QueueItemDisposition, RetryClass, RunDisposition, SettlementId, SettlementOutcome,
-	SettlementRecord, TerminalTransition,
+	AttemptId, ExternalEffectAcknowledgement, NonEmptyReason, PreStartDisposition,
+	PreStartTermination, QueueItemDisposition, RetryClass, RunDisposition, SettlementId,
+	SettlementOutcome, SettlementRecord, TerminalTransition, UnstartedItemDisposition,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -131,21 +131,32 @@ fn outcome_columns(outcome: &SettlementOutcome) -> OutcomeColumns<'_> {
 				failure_public_code,
 			}
 		}
-		SettlementOutcome::PreStartTermination {
-			target,
-			disposition,
-		} => {
-			let (task_id, queue_name, queue_item_id) = match target {
-				PreStartTarget::Task { task_id } => (Some(*task_id), None, None),
-				PreStartTarget::QueueItem { queue, item_id } => {
-					(None, Some(queue.as_str()), Some(item_id.as_str()))
+		SettlementOutcome::PreStartTermination { end } => {
+			let (task_id, queue_name, queue_item_id, disposition_kind) = match end {
+				PreStartTermination::Task {
+					task_id,
+					disposition,
+				} => {
+					let kind = match disposition {
+						PreStartDisposition::Failed { .. } => "failed",
+						PreStartDisposition::Cancelled { .. } => "cancelled",
+						PreStartDisposition::Abandoned { .. } => "abandoned",
+					};
+					(Some(*task_id), None, None, kind)
+				}
+				PreStartTermination::QueueItem {
+					queue,
+					item_id,
+					disposition,
+				} => {
+					let kind = match disposition {
+						UnstartedItemDisposition::Failed { .. } => "failed",
+						UnstartedItemDisposition::Cancelled { .. } => "cancelled",
+					};
+					(None, Some(queue.as_str()), Some(item_id.as_str()), kind)
 				}
 			};
-			let (disposition_kind, failure_public_code) = match disposition {
-				PreStartDisposition::Failed { failure } => ("failed", Some(failure.public_code())),
-				PreStartDisposition::Cancelled { .. } => ("cancelled", None),
-				PreStartDisposition::Abandoned { .. } => ("abandoned", None),
-			};
+			let failure_public_code = end.failure().map(|failure| failure.public_code());
 			OutcomeColumns {
 				subject_kind: "pre_start_termination",
 				task_id,

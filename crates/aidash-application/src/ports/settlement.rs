@@ -22,8 +22,10 @@ pub struct TerminalFence {
 #[async_trait]
 pub trait SettlementRepository: Send + Sync {
 	/// Commit the terminal state of `transition` and its settlement in one
-	/// transaction. A replay of the same attempt returns the stored record, and
-	/// other content for a settled attempt is a conflict.
+	/// transaction. The transition says how the attempt ended. The stored record
+	/// names the calls, children and Deliverables found in the locked rows, and
+	/// an end whose verdict or Fold this Home did not decide is refused. A replay
+	/// of the same end returns the stored record; another end is a conflict.
 	async fn settle(
 		&self,
 		scope: &TenancyScope,
