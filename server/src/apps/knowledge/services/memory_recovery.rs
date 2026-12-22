@@ -301,86 +301,139 @@ async fn backup_to(
 ) -> Result<PathBuf> {
 	let recovery = active_external(store, directory).await?;
 	recovery.require_serving()?;
-	let (settings, policy, ledger, contents) = Lease::scoped_deployment(
-		outside,
-		store,
-		DeploymentScopeReason::MemoryRecovery,
-		async |lease| {
-			repository::lock_thread(lease, bank.thread, false).await?;
-			let (settings, policy) = configuration(lease, &bank).await?;
-			let ledger = recovery.load()?;
-			let contents = selected(lease, &bank, policy.retention.max_unit_records).await?;
-			for unit in &contents {
-				let fence = ledger.units.get(&unit.id).ok_or(Error::Forbidden)?;
-				if fence.bank != unit.bank
-					|| fence.revision != unit.revision
-					|| fence.digest != aidash_domain::memory::recovery::digest(unit)?
+	let mut validated = std::collections::BTreeMap::<Uuid, String>::new();
+	let mut attempts = 0;
+	loop {
+		let snapshot = Lease::scoped_deployment(
+			outside,
+			store,
+			DeploymentScopeReason::MemoryRecovery,
+			async |lease| Snapshot::read(lease, &recovery, &bank).await,
+		)
+		.await?;
+		for unit in &snapshot.units {
+			if unit.visible() {
+				validate_writer(outside, store, unit, &snapshot.policy).await?;
+				validated.insert(unit.id, aidash_domain::memory::recovery::digest(unit)?);
+			}
+		}
+		let written = Lease::scoped_deployment(
+			outside,
+			store,
+			DeploymentScopeReason::MemoryRecovery,
+			async |lease| {
+				// The Thread was free while the writers were checked. Archive what it
+				// holds now: a record deleted meanwhile keeps its own retention end.
+				let current = Snapshot::read(lease, &recovery, &bank).await?;
+				if current.settings.revision != snapshot.settings.revision
+					|| current.settings.provider != snapshot.settings.provider
 				{
 					return Err(Error::Conflict(
-						"memory recovery ledger and database differ".into(),
+						"live memory policy changed during backup".into(),
 					));
 				}
-			}
-			Ok((settings, policy, ledger, contents))
-		},
-	)
-	.await?;
-	for unit in &contents {
-		if unit.visible() {
-			validate_writer(outside, store, unit, &policy).await?;
+				for unit in current.units.iter().filter(|unit| unit.visible()) {
+					if validated.get(&unit.id)
+						!= Some(&aidash_domain::memory::recovery::digest(unit)?)
+					{
+						return Ok(None);
+					}
+				}
+				write_archive(lease, store, directory, &bank, current, spool)
+					.await
+					.map(Some)
+			},
+		)
+		.await?;
+		if let Some(path) = written {
+			return Ok(path);
+		}
+		attempts += 1;
+		if attempts == BACKUP_ATTEMPTS {
+			return Err(Error::Conflict("memory changed during backup".into()));
 		}
 	}
-	Lease::scoped_deployment(
-		outside,
-		store,
-		DeploymentScopeReason::MemoryRecovery,
-		async |lease| {
-			repository::lock_thread(lease, bank.thread, false).await?;
-			let (live_settings, _) = configuration(lease, &bank).await?;
-			if live_settings.revision != settings.revision
-				|| live_settings.provider != settings.provider
+}
+
+/// How often a backup starts again because its bank gained or changed a record.
+const BACKUP_ATTEMPTS: usize = 3;
+
+/// A bank as the database and the recovery ledger agree on it.
+struct Snapshot {
+	settings: bank_settings::Settings,
+	policy: Policy,
+	epoch: Uuid,
+	units: Vec<Unit>,
+}
+
+impl Snapshot {
+	/// Locks the bank's Thread for the rest of the lease.
+	async fn read(lease: &mut Lease<'_>, recovery: &FileRecovery, bank: &Bank) -> Result<Self> {
+		repository::lock_thread(lease, bank.thread, false).await?;
+		let (settings, policy) = configuration(lease, bank).await?;
+		let ledger = recovery.load()?;
+		let units = selected(lease, bank, policy.retention.max_unit_records).await?;
+		for unit in &units {
+			let fence = ledger.units.get(&unit.id).ok_or(Error::Forbidden)?;
+			if fence.bank != unit.bank
+				|| fence.revision != unit.revision
+				|| fence.digest != aidash_domain::memory::recovery::digest(unit)?
 			{
 				return Err(Error::Conflict(
-					"live memory policy changed during backup".into(),
+					"memory recovery ledger and database differ".into(),
 				));
 			}
-			let now = Utc::now();
-			let archive = Archive {
-				format: 1,
-				home: store.deployment.to_string(),
-				epoch: ledger.epoch,
-				bank,
-				provider: settings.provider,
-				settings_revision: settings.revision,
-				created_at: now,
-				expires_at: now + Duration::days(i64::from(policy.retention.backup_days)),
-				units: contents,
-			};
-			let archives = directory.join(if spool.is_some() { "spool" } else { "archives" });
-			std::fs::create_dir_all(&archives)?;
-			if spool.is_none()
-				&& prune(
-					lease,
-					&archives,
-					store.deployment.as_str(),
-					ledger.epoch,
-					now,
-				)
-				.await? >= MAX_ARCHIVES
-			{
-				return Err(Error::Conflict(
-					"managed memory backup capacity reached".into(),
-				));
-			}
-			if let Some(limits) = spool {
-				limits.require_capacity(&archives, &archive)?;
-			}
-			let path = archives.join(format!("{}.cbor", Uuid::new_v4()));
-			recovery::atomic_write(&path, &archive)?;
-			Ok(path)
-		},
-	)
-	.await
+		}
+		Ok(Self {
+			settings,
+			policy,
+			epoch: ledger.epoch,
+			units,
+		})
+	}
+}
+
+async fn write_archive(
+	lease: &mut Lease<'_>,
+	store: &Store,
+	directory: &Path,
+	bank: &Bank,
+	snapshot: Snapshot,
+	spool: Option<protection::SpoolLimits>,
+) -> Result<PathBuf> {
+	let Snapshot {
+		settings,
+		policy,
+		epoch,
+		units,
+	} = snapshot;
+	let now = Utc::now();
+	let archive = Archive {
+		format: 1,
+		home: store.deployment.to_string(),
+		epoch,
+		bank: bank.clone(),
+		provider: settings.provider,
+		settings_revision: settings.revision,
+		created_at: now,
+		expires_at: now + Duration::days(i64::from(policy.retention.backup_days)),
+		units,
+	};
+	let archives = directory.join(if spool.is_some() { "spool" } else { "archives" });
+	std::fs::create_dir_all(&archives)?;
+	if spool.is_none()
+		&& prune(lease, &archives, store.deployment.as_str(), epoch, now).await? >= MAX_ARCHIVES
+	{
+		return Err(Error::Conflict(
+			"managed memory backup capacity reached".into(),
+		));
+	}
+	if let Some(limits) = spool {
+		limits.require_capacity(&archives, &archive)?;
+	}
+	let path = archives.join(format!("{}.cbor", Uuid::new_v4()));
+	recovery::atomic_write(&path, &archive)?;
+	Ok(path)
 }
 
 async fn prune(

@@ -916,6 +916,7 @@ mod tests {
 			migration_mode(&mut alice_access, card_id).await.unwrap(),
 			Mode::Automatic
 		);
+		alice_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		let mode_edit: EditRequest = serde_json::from_value(json!({
 			"expected_revision": 0,
@@ -969,6 +970,7 @@ mod tests {
 		child_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		// Owner alice authorizes and persists mode; selector approval and mixed task_plan fail.
+		let mut alice_access = Access::begin(&env.store, &env.alice).await.unwrap();
 		authorize_migration_controls(&mut alice_access, card_id, &mode_edit)
 			.await
 			.unwrap();
