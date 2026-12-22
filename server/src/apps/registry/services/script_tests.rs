@@ -1,65 +1,31 @@
 //! Registration example-test gate for Script tools (#1657 d1, d24).
 //!
-//! Executes every declared example test through the `runner/script_exec.py`
-//! stdin/stdout JSON protocol with `AIDASH_SDK_MOCK_MODELS` so mocked model
-//! calls are deterministic and incur zero inference cost. Registration is
-//! refused unless every example test passes and outputs satisfy `output_schema`.
+//! Every example runs on the isolated Runner, without a network and with its
+//! mocked model answers, so a test costs no inference and no Tenant code runs
+//! in this process. Registration is refused unless every example passes.
 
 use super::super::repositories::script_tools::{ScriptToolTestReceipt, record_test_receipt};
 use crate::{Error, Result};
+use aidash_application::ports::capabilities::runner::RunnerTransport;
+use aidash_application::script_tools::{
+	self,
+	protocol::{ScriptArtifact, ScriptReceipt, ScriptTest, ScriptTestProfile},
+};
 use aidash_domain::tool::script::{ScriptExampleTest, ScriptToolConfig};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use reinhardt::db::backends::TransactionExecutor;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use std::num::NonZeroU32;
+use uuid::Uuid;
 
-/// Maximum stdout or stderr captured from one example test run (8 MiB, #1657).
-const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// The Deployment's limit for one Script tool command (ADR 0249).
+pub(crate) const COMMAND_SECONDS: NonZeroU32 = NonZeroU32::new(600).expect("nonzero limit");
 
-/// Default per-example timeout matching the Deployment script command default (600 s).
-pub const DEFAULT_EXAMPLE_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// Configurable runner invoking `runner/script_exec.py`.
+/// Every example's receipt of one Script tool version.
 #[derive(Debug, Clone)]
-pub struct ScriptTestRunner {
-	pub python_bin: PathBuf,
-	pub runner_script: PathBuf,
-	pub timeout: Duration,
-}
-
-impl Default for ScriptTestRunner {
-	fn default() -> Self {
-		Self {
-			python_bin: PathBuf::from("python3"),
-			runner_script: PathBuf::from("runner/script_exec.py"),
-			timeout: DEFAULT_EXAMPLE_TIMEOUT,
-		}
-	}
-}
-
-/// Complete report returned by running every example test of a Script tool version.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExampleTestReport {
-	pub all_passed: bool,
+pub(crate) struct ExampleTestReport {
 	pub receipts: Vec<ScriptToolTestReceipt>,
-	pub image_digest: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ScriptExecResponse {
-	ok: bool,
-	#[serde(default)]
-	output: Option<Value>,
-	#[serde(default)]
-	error: Option<String>,
-	#[serde(default)]
-	image_digest: Option<String>,
 }
 
 fn canonicalize_json(value: &Value) -> Value {
@@ -91,431 +57,158 @@ fn digest_json(value: &Value) -> Result<String> {
 	Ok(hex)
 }
 
-async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
-	mut reader: R,
-	limit: usize,
-) -> std::io::Result<Vec<u8>> {
-	let mut buf = Vec::new();
-	let mut chunk = [0_u8; 8192];
-	loop {
-		let read = reader.read(&mut chunk).await?;
-		if read == 0 {
-			break;
-		}
-		if buf.len().saturating_add(read) > limit {
-			return Err(std::io::Error::new(
-				std::io::ErrorKind::InvalidData,
-				format!("script example output exceeded {limit} bytes"),
-			));
-		}
-		buf.extend_from_slice(&chunk[..read]);
-	}
-	Ok(buf)
+/// The version under test.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Subject<'a> {
+	pub tenant: &'a str,
+	pub tool_id: &'a str,
+	pub tool_version: &'a str,
 }
 
-impl ScriptTestRunner {
-	/// Runs all declared example tests for a Script tool version with zero-cost
-	/// deterministic model mocks passed via `AIDASH_SDK_MOCK_MODELS`.
-	pub async fn run_all(
-		&self,
-		config: &ScriptToolConfig,
-		tenant: &str,
-		tool_id: &str,
-		tool_version: &str,
-	) -> Result<ExampleTestReport> {
-		config.validate()?;
-		if !self.runner_script.exists() {
-			return Err(Error::Unavailable(format!(
-				"script test runner '{}' is not available",
-				self.runner_script.display()
+/// Runs every example of a version on the Runner. An example the Runner could
+/// not run has no receipt, so the whole registration fails with that error.
+pub(crate) async fn run_example_tests(
+	runner: &dyn RunnerTransport,
+	config: &ScriptToolConfig,
+	artifacts: &[ScriptArtifact],
+	subject: Subject<'_>,
+) -> Result<ExampleTestReport> {
+	config.validate()?;
+	let schema = |name: &str, schema: &Value| {
+		jsonschema::validator_for(schema)
+			.map_err(|error| Error::Invalid(format!("invalid {name}: {error}")))
+	};
+	let input_schema = schema("input_schema", &config.input_schema)?;
+	let output_schema = schema("output_schema", &config.output_schema)?;
+	// An example that promises an output must be a call the version accepts.
+	for example in &config.examples {
+		if example.expected_output.is_some() && !input_schema.is_valid(&example.input) {
+			return Err(Error::Unprocessable(format!(
+				"script example test '{}': the input does not match input_schema",
+				example.name
 			)));
 		}
-		let input_validator = jsonschema::validator_for(&config.input_schema)
-			.map_err(|error| Error::Invalid(format!("invalid input_schema: {error}")))?;
-		let output_validator = jsonschema::validator_for(&config.output_schema)
-			.map_err(|error| Error::Invalid(format!("invalid output_schema: {error}")))?;
-
-		let mut receipts = Vec::with_capacity(config.examples.len());
-		let mut all_passed = true;
-		let mut image_digest: Option<String> = None;
-
-		for example in &config.examples {
-			let ran_at = Utc::now();
-			let outcome = self
-				.run_one(
-					config,
-					example,
-					&input_validator,
-					&output_validator,
-					tenant,
-					tool_id,
-					tool_version,
-					ran_at,
-				)
-				.await;
-			match outcome {
-				Ok((receipt, digest)) => {
-					if !receipt.passed {
-						all_passed = false;
-					}
-					if image_digest.is_none() {
-						image_digest = digest;
-					}
-					receipts.push(receipt);
-				}
-				Err(error) => {
-					all_passed = false;
-					receipts.push(ScriptToolTestReceipt {
-						tenant: tenant.to_owned(),
-						tool_id: tool_id.to_owned(),
-						tool_version: tool_version.to_owned(),
-						name: example.name.clone(),
-						passed: false,
-						output_digest: None,
-						error: Some(error.to_string()),
-						ran_at,
-					});
-				}
-			}
-		}
-
-		Ok(ExampleTestReport {
-			all_passed,
-			receipts,
-			image_digest,
-		})
 	}
-
-	#[allow(clippy::too_many_arguments)]
-	async fn run_one(
-		&self,
-		config: &ScriptToolConfig,
-		example: &ScriptExampleTest,
-		input_validator: &jsonschema::Validator,
-		output_validator: &jsonschema::Validator,
-		tenant: &str,
-		tool_id: &str,
-		tool_version: &str,
-		ran_at: DateTime<Utc>,
-	) -> Result<(ScriptToolTestReceipt, Option<String>)> {
-		if example.expected_output.is_some() && !input_validator.is_valid(&example.input) {
-			return Ok((
-				ScriptToolTestReceipt {
-					tenant: tenant.to_owned(),
-					tool_id: tool_id.to_owned(),
-					tool_version: tool_version.to_owned(),
-					name: example.name.clone(),
-					passed: false,
-					output_digest: None,
-					error: Some("example input does not conform to input_schema".into()),
-					ran_at,
-				},
-				None,
-			));
-		}
-
-		let mock_models_json = serde_json::to_string(&example.mock_models)?;
-		let request_payload = serde_json::to_vec(&json!({
-			"language": config.language.as_str(),
-			"source": config.source,
-			"input": example.input,
-			"declared_effects": config.declared_effects,
-			"dependencies": config.dependencies,
-			"mock_models": example.mock_models,
-			"image": config.image,
-		}))?;
-
-		let mut cmd = Command::new(&self.python_bin);
-		cmd.arg(&self.runner_script)
-			.stdin(Stdio::piped())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::piped())
-			.kill_on_drop(true)
-			.env_clear();
-		for var in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"] {
-			if let Ok(value) = std::env::var(var) {
-				cmd.env(var, value);
-			}
-		}
-		cmd.env("AIDASH_SDK_MOCK_MODELS", mock_models_json);
-
-		let mut child = cmd.spawn().map_err(|error| {
-			Error::Unavailable(format!("failed to start script test runner: {error}"))
-		})?;
-		let mut stdin = child
-			.stdin
-			.take()
-			.ok_or_else(|| Error::Internal("script test runner stdin unavailable".into()))?;
-		let stdout = child
-			.stdout
-			.take()
-			.ok_or_else(|| Error::Internal("script test runner stdout unavailable".into()))?;
-		let stderr = child
-			.stderr
-			.take()
-			.ok_or_else(|| Error::Internal("script test runner stderr unavailable".into()))?;
-
-		let io_task = async {
-			stdin.write_all(&request_payload).await?;
-			stdin.shutdown().await?;
-			drop(stdin);
-			let (stdout_res, stderr_res, status_res) = tokio::join!(
-				read_bounded(stdout, MAX_OUTPUT_BYTES),
-				read_bounded(stderr, MAX_OUTPUT_BYTES),
-				child.wait(),
-			);
-			Ok::<_, std::io::Error>((stdout_res?, stderr_res?, status_res?))
-		};
-
-		let (stdout_bytes, stderr_bytes, status) =
-			match tokio::time::timeout(self.timeout, io_task).await {
-				Ok(Ok(output)) => output,
-				Ok(Err(error)) => {
-					return Ok((
-						ScriptToolTestReceipt {
-							tenant: tenant.to_owned(),
-							tool_id: tool_id.to_owned(),
-							tool_version: tool_version.to_owned(),
-							name: example.name.clone(),
-							passed: false,
-							output_digest: None,
-							error: Some(format!("script test I/O failed: {error}")),
-							ran_at,
-						},
-						None,
-					));
-				}
-				Err(_) => {
-					let _ = child.kill().await;
-					return Ok((
-						ScriptToolTestReceipt {
-							tenant: tenant.to_owned(),
-							tool_id: tool_id.to_owned(),
-							tool_version: tool_version.to_owned(),
-							name: example.name.clone(),
-							passed: false,
-							output_digest: None,
-							error: Some(format!(
-								"script example test exceeded {}s timeout",
-								self.timeout.as_secs()
-							)),
-							ran_at,
-						},
-						None,
-					));
-				}
-			};
-
-		let exec: ScriptExecResponse = match serde_json::from_slice(&stdout_bytes) {
-			Ok(parsed) => parsed,
-			Err(error) => {
-				let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-				let stderr_excerpt: String = stderr_text.chars().take(1024).collect();
-				return Ok((
-					ScriptToolTestReceipt {
-						tenant: tenant.to_owned(),
-						tool_id: tool_id.to_owned(),
-						tool_version: tool_version.to_owned(),
-						name: example.name.clone(),
-						passed: false,
-						output_digest: None,
-						error: Some(format!(
-							"script runner exited {status} with invalid JSON response ({error}): {stderr_excerpt}"
-						)),
-						ran_at,
-					},
-					None,
-				));
-			}
-		};
-
-		let image_digest = exec.image_digest.clone();
-		let receipt = evaluate_example_outcome(
-			tenant,
-			tool_id,
-			tool_version,
-			example,
-			output_validator,
-			status.success(),
-			exec,
+	let program = script_tools::program(config, artifacts.to_vec());
+	let mut receipts = Vec::with_capacity(config.examples.len());
+	for example in &config.examples {
+		let ran_at = Utc::now();
+		let receipt = script_tools::run_test(
+			runner,
+			&ScriptTest {
+				profile: ScriptTestProfile::ScriptExample,
+				operation_id: Uuid::new_v4(),
+				usage_tenant: subject.tenant.to_owned(),
+				program: program.clone(),
+				input: example.input.clone(),
+				mock_models: example.mock_models.clone(),
+				seconds: COMMAND_SECONDS,
+			},
+		)
+		.await?;
+		let (output_digest, error) = evaluate(example, &output_schema, &receipt)?;
+		receipts.push(ScriptToolTestReceipt {
+			tenant: subject.tenant.to_owned(),
+			tool_id: subject.tool_id.to_owned(),
+			tool_version: subject.tool_version.to_owned(),
+			name: example.name.clone(),
+			passed: error.is_none(),
+			output_digest,
+			error,
+			// `run_test` returns only receipts that name their image.
+			image_digest: receipt
+				.image_digest
+				.ok_or_else(|| Error::Internal("script receipt names no image".into()))?,
 			ran_at,
-		)?;
-		Ok((receipt, image_digest))
+		});
 	}
+	Ok(ExampleTestReport { receipts })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_example_outcome(
-	tenant: &str,
-	tool_id: &str,
-	tool_version: &str,
+/// The output's digest, and why the example failed if it did.
+fn evaluate(
 	example: &ScriptExampleTest,
-	output_validator: &jsonschema::Validator,
-	exit_ok: bool,
-	exec: ScriptExecResponse,
-	ran_at: DateTime<Utc>,
-) -> Result<ScriptToolTestReceipt> {
-	match (&example.expected_output, &example.expected_error) {
-		(Some(expected), None) => {
-			if !exit_ok || !exec.ok {
-				return Ok(ScriptToolTestReceipt {
-					tenant: tenant.to_owned(),
-					tool_id: tool_id.to_owned(),
-					tool_version: tool_version.to_owned(),
-					name: example.name.clone(),
-					passed: false,
-					output_digest: None,
-					error: Some(
-						exec.error
-							.unwrap_or_else(|| "script exited with failure".into()),
-					),
-					ran_at,
-				});
+	output_schema: &jsonschema::Validator,
+	receipt: &ScriptReceipt,
+) -> Result<(Option<String>, Option<String>)> {
+	let digest = receipt.output.as_ref().map(digest_json).transpose()?;
+	let failure = match (
+		&example.expected_output,
+		&example.expected_error,
+		&receipt.output,
+	) {
+		(Some(expected), None, Some(actual)) => {
+			if let Some(error) = output_schema.iter_errors(actual).next() {
+				Some(format!("output does not match output_schema: {error}"))
+			} else if actual != expected {
+				Some(format!(
+					"output mismatch: expected {expected}, got {actual}"
+				))
+			} else {
+				None
 			}
-			let Some(actual) = exec.output else {
-				return Ok(ScriptToolTestReceipt {
-					tenant: tenant.to_owned(),
-					tool_id: tool_id.to_owned(),
-					tool_version: tool_version.to_owned(),
-					name: example.name.clone(),
-					passed: false,
-					output_digest: None,
-					error: Some("script runner returned ok=true without output".into()),
-					ran_at,
-				});
-			};
-			let digest = digest_json(&actual)?;
-			if !output_validator.is_valid(&actual) {
-				let detail = output_validator
-					.iter_errors(&actual)
-					.next()
-					.map(|err| err.to_string())
-					.unwrap_or_else(|| "schema validation failed".into());
-				return Ok(ScriptToolTestReceipt {
-					tenant: tenant.to_owned(),
-					tool_id: tool_id.to_owned(),
-					tool_version: tool_version.to_owned(),
-					name: example.name.clone(),
-					passed: false,
-					output_digest: Some(digest),
-					error: Some(format!("output does not match output_schema: {detail}")),
-					ran_at,
-				});
-			}
-			if actual != *expected {
-				return Ok(ScriptToolTestReceipt {
-					tenant: tenant.to_owned(),
-					tool_id: tool_id.to_owned(),
-					tool_version: tool_version.to_owned(),
-					name: example.name.clone(),
-					passed: false,
-					output_digest: Some(digest),
-					error: Some(format!(
-						"output mismatch: expected {expected}, got {actual}"
-					)),
-					ran_at,
-				});
-			}
-			Ok(ScriptToolTestReceipt {
-				tenant: tenant.to_owned(),
-				tool_id: tool_id.to_owned(),
-				tool_version: tool_version.to_owned(),
-				name: example.name.clone(),
-				passed: true,
-				output_digest: Some(digest),
-				error: None,
-				ran_at,
-			})
 		}
-		(None, Some(expected_error)) => {
-			if exec.ok && exit_ok {
-				let digest = exec.output.as_ref().map(digest_json).transpose()?;
-				return Ok(ScriptToolTestReceipt {
-					tenant: tenant.to_owned(),
-					tool_id: tool_id.to_owned(),
-					tool_version: tool_version.to_owned(),
-					name: example.name.clone(),
-					passed: false,
-					output_digest: digest,
-					error: Some(format!(
-						"expected error containing '{expected_error}', but script succeeded"
-					)),
-					ran_at,
-				});
-			}
-			let actual_error = exec.error.unwrap_or_default();
-			if !actual_error.contains(expected_error) {
-				return Ok(ScriptToolTestReceipt {
-					tenant: tenant.to_owned(),
-					tool_id: tool_id.to_owned(),
-					tool_version: tool_version.to_owned(),
-					name: example.name.clone(),
-					passed: false,
-					output_digest: None,
-					error: Some(format!(
-						"expected error containing '{expected_error}', got '{actual_error}'"
-					)),
-					ran_at,
-				});
-			}
-			Ok(ScriptToolTestReceipt {
-				tenant: tenant.to_owned(),
-				tool_id: tool_id.to_owned(),
-				tool_version: tool_version.to_owned(),
-				name: example.name.clone(),
-				passed: true,
-				output_digest: None,
-				error: None,
-				ran_at,
-			})
+		(Some(_), None, None) => Some(
+			receipt
+				.error
+				.clone()
+				.unwrap_or_else(|| "script exited with failure".into()),
+		),
+		(None, Some(expected), Some(_)) => Some(format!(
+			"expected error containing '{expected}', but script succeeded"
+		)),
+		(None, Some(expected), None) => {
+			let actual = receipt.error.as_deref().unwrap_or_default();
+			(!actual.contains(expected.as_str()))
+				.then(|| format!("expected error containing '{expected}', got '{actual}'"))
 		}
-		_ => Err(Error::Invalid(format!(
-			"script example test '{}' must declare exactly one of expected_output or expected_error",
-			example.name
-		))),
-	}
+		_ => {
+			return Err(Error::Invalid(format!(
+				"script example test '{}' must declare exactly one of expected_output or expected_error",
+				example.name
+			)));
+		}
+	};
+	Ok((digest, failure))
 }
 
-/// Persists all example test receipts and refuses registration if any failed
-/// or if no receipts were produced.
+/// Stores the receipts of a version whose every example passed, and refuses any
+/// other version.
 pub(crate) async fn enforce_registration_gate(
 	tx: &mut dyn TransactionExecutor,
 	report: &ExampleTestReport,
 ) -> Result<()> {
+	refuse_failed(report)?;
+	for receipt in &report.receipts {
+		record_test_receipt(tx, receipt).await?;
+	}
+	Ok(())
+}
+
+fn refuse_failed(report: &ExampleTestReport) -> Result<()> {
 	if report.receipts.is_empty() {
 		return Err(Error::Unprocessable(
 			"script tool registration refused: no example test receipts recorded".into(),
 		));
 	}
-	for receipt in &report.receipts {
-		record_test_receipt(tx, receipt).await?;
-	}
-	if !report.all_passed || report.receipts.iter().any(|receipt| !receipt.passed) {
-		let failed: Vec<String> = report
-			.receipts
-			.iter()
-			.filter(|receipt| !receipt.passed)
-			.map(|receipt| {
-				let reason = receipt.error.as_deref().unwrap_or("failed");
-				format!("{}: {reason}", receipt.name)
-			})
-			.collect();
-		return Err(Error::Unprocessable(format!(
+	let failed: Vec<String> = report
+		.receipts
+		.iter()
+		.filter(|receipt| !receipt.passed)
+		.map(|receipt| {
+			let reason = receipt.error.as_deref().unwrap_or("failed");
+			format!("{}: {reason}", receipt.name)
+		})
+		.collect();
+	if failed.is_empty() {
+		Ok(())
+	} else {
+		Err(Error::Unprocessable(format!(
 			"script tool registration refused; failing example tests: {}",
 			failed.join("; ")
-		)));
+		)))
 	}
-	Ok(())
 }
 
-/// Convenience entry point using the default [`ScriptTestRunner`] configuration.
-pub async fn run_example_tests(
-	config: &ScriptToolConfig,
-	tenant: &str,
-	tool_id: &str,
-	tool_version: &str,
-) -> Result<ExampleTestReport> {
-	ScriptTestRunner::default()
-		.run_all(config, tenant, tool_id, tool_version)
-		.await
-}
+#[cfg(test)]
+mod tests;

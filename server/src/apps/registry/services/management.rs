@@ -9,15 +9,90 @@ use crate::apps::registry::serializers::contracts::{
 use crate::apps::registry::services::agent_plugin_import;
 use crate::{
 	Error, Result,
-	apps::registry::repositories::requests::TenantRegistration,
-	authorization::{access::Access, catalog, identity::Actor},
+	apps::execution::repositories::capability_objects::SealedObject,
+	apps::registry::repositories::{
+		requests::TenantRegistration,
+		script_tools::{ScriptToolDependency, record_dependency},
+	},
+	authorization::{
+		access::Access,
+		catalog,
+		identity::{Actor, SubjectIdentity},
+	},
 	federation::Federation,
 	registry::{EntityRef, Entry, Search},
+	store::Store,
 };
 use aidash_application::tenant_secrets::readiness::{Fact, Kind, Target};
 use http::HeaderMap;
 use reinhardt::injectable;
 use uuid::Uuid;
+
+/// Whether this person may register `entry`, decided before any slow or outside
+/// work for it. Registration decides again in its own transaction.
+async fn authorize_create(store: &Store, identity: &SubjectIdentity, entry: &Entry) -> Result<()> {
+	let mut access = Access::begin(store, identity).await?;
+	let id = if entry.id.is_empty() {
+		aidash_domain::identity::tenant_administration::COLLECTION
+	} else {
+		&entry.id
+	};
+	let resource = access.resource(
+		"registry",
+		format!("{}/{id}", entry.kind),
+		serde_json::json!({"kind": entry.kind, "id": entry.id, "version": entry.version}),
+	);
+	let authorized = access.require(&resource, "registry.create").await;
+	access.finish(authorized).await
+}
+
+/// Stores the dependency bundles and test receipts of a version registered in
+/// this transaction.
+async fn record_script_version(
+	store: &Store,
+	access: &mut Access,
+	version: &EntityRef,
+	bundles: &[super::script_deps::Bundle],
+	mut report: super::script_tests::ExampleTestReport,
+) -> Result<Vec<SealedObject>> {
+	let tenant = access.identity.tenant.clone();
+	// Registration may have given the entry its ID after the examples ran.
+	for receipt in &mut report.receipts {
+		receipt.tool_id.clone_from(&version.id);
+		receipt.tool_version.clone_from(&version.version);
+	}
+	super::script_tests::enforce_registration_gate(&mut **access.tx, &report).await?;
+	let mut uploads = Vec::with_capacity(bundles.len());
+	for bundle in bundles {
+		let mut upload = store
+			.capabilities
+			.begin_object_for(
+				access.tx.native_mut(),
+				&tenant,
+				None,
+				"script_dependencies",
+				bundle.bytes.len() as u64,
+				false,
+			)
+			.await?;
+		upload.write_block(&bundle.bytes).await?;
+		uploads.push(upload.seal(Some(&bundle.digest)).await?);
+		record_dependency(
+			&mut **access.tx,
+			&ScriptToolDependency {
+				tenant: tenant.clone(),
+				tool_id: version.id.clone(),
+				tool_version: version.version.clone(),
+				ecosystem: bundle.ecosystem.clone(),
+				lock_digest: bundle.lock_digest.clone(),
+				digest: bundle.digest.clone(),
+				created_at: chrono::Utc::now(),
+			},
+		)
+		.await?;
+	}
+	Ok(uploads)
+}
 
 #[derive(Clone)]
 pub struct RegistryManagement {
@@ -116,22 +191,7 @@ impl RegistryManagement {
 			&& model.uses_plan_connection()
 		{
 			f.registry.validation().validate_in(&entry, true)?;
-			let mut access = Access::begin(&f.store, &identity).await?;
-			let target = if entry.id.is_empty() {
-				format!(
-					"model/{}",
-					aidash_domain::identity::tenant_administration::COLLECTION
-				)
-			} else {
-				format!("model/{}", entry.id)
-			};
-			let resource = access.resource(
-				"registry",
-				target,
-				serde_json::json!({"kind": "model", "id": entry.id, "version": entry.version}),
-			);
-			let authorized = access.require(&resource, "registry.create").await;
-			access.finish(authorized).await?;
+			authorize_create(&f.store, &identity, &entry).await?;
 			let owner = aidash_application::plan_connections::Owner {
 				tenant: identity.tenant.clone(),
 				subject: identity.subject.clone(),
@@ -158,44 +218,35 @@ impl RegistryManagement {
 				}
 			}
 		}
+		// Fetching and testing take minutes and reach other services, so only a
+		// person who may register the version starts them.
 		let script_gate = if entry.kind == "tool"
-			&& let Ok(descriptor) = serde_json::from_value::<
-				aidash_domain::tool::providers::ToolDescriptor,
-			>(entry.config.clone())
-			&& let Some(aidash_domain::tool::ToolConfig::Script {
-				language,
-				source,
-				dependencies,
-				declared_effects,
-				replay,
-				input_schema,
-				output_schema,
-				examples,
-				bundled_app,
-				image,
-			}) = descriptor.transport
+			&& let Ok(Some(config)) =
+				aidash_domain::tool::script::ScriptToolConfig::from_tool(&entry.config)
 		{
-			let locks = super::script_deps::validate_dependencies(language, &dependencies, &[])?;
-			let script_cfg = aidash_domain::tool::script::ScriptToolConfig {
-				language,
-				source,
-				dependencies,
-				declared_effects,
-				replay,
-				input_schema,
-				output_schema,
-				examples,
-				bundled_app,
-				image,
-			};
+			f.registry.validation().validate_in(&entry, true)?;
+			authorize_create(&f.store, &identity, &entry).await?;
+			let locks =
+				super::script_deps::validate_dependencies(config.language, &config.dependencies)?;
+			let bundles =
+				super::script_deps::fetch_bundles(&*crate::bootstrap::script_packages(), locks)
+					.await?;
+			let artifacts: Vec<_> = bundles
+				.iter()
+				.flat_map(|bundle| bundle.artifacts.iter().cloned())
+				.collect();
 			let report = super::script_tests::run_example_tests(
-				&script_cfg,
-				&identity.tenant,
-				&entry.id,
-				&entry.version,
+				&crate::bootstrap::runner_transport(&f.store),
+				&config,
+				&artifacts,
+				super::script_tests::Subject {
+					tenant: &identity.tenant,
+					tool_id: &entry.id,
+					tool_version: &entry.version,
+				},
 			)
 			.await?;
-			Some((locks, report))
+			Some((bundles, report))
 		} else {
 			None
 		};
@@ -232,36 +283,22 @@ impl RegistryManagement {
 			)
 		})
 		.map_err(Into::into);
-		if let (Ok(created), Some((locks, report))) = (&result, script_gate) {
-			let gate_res: Result<()> = async {
-				super::script_tests::enforce_registration_gate(&mut **access.tx, &report).await?;
-				let now = chrono::Utc::now();
-				for lock in locks {
-					super::super::repositories::script_tools::record_dependency(
-						&mut **access.tx,
-						&super::super::repositories::script_tools::ScriptToolDependency {
-							tenant: identity.tenant.clone(),
-							tool_id: created.entry.id.clone(),
-							tool_version: created.entry.version.clone(),
-							ecosystem: lock.ecosystem,
-							lock_digest: lock.lock_digest,
-							bundle_blob_ref: format!(
-								"inline://{}@{}",
-								created.entry.id, created.entry.version
-							),
-							created_at: now,
-						},
-					)
-					.await?;
-				}
-				Ok(())
-			}
-			.await;
-			if let Err(err) = gate_res {
-				result = Err(err);
+		// The uploads keep the bundles from collection until the version that
+		// names them is committed.
+		let mut uploads = Vec::new();
+		if let (Ok(created), Some((bundles, report))) = (&result, script_gate) {
+			let version = EntityRef {
+				id: created.entry.id.clone(),
+				version: created.entry.version.clone(),
+			};
+			match record_script_version(&f.store, &mut access, &version, &bundles, report).await {
+				Ok(sealed) => uploads = sealed,
+				Err(error) => result = Err(error),
 			}
 		}
-		access.finish(result).await
+		let result = access.finish(result).await;
+		drop(uploads);
+		result
 	}
 
 	pub(crate) async fn import_playbook(

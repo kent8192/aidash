@@ -1600,6 +1600,11 @@ pub fn skill_import() -> aidash_application::registry::skill_import::SkillImport
 	))
 }
 
+/// Package registries are external; the registration use case only names the port.
+pub(crate) fn script_packages() -> Arc<dyn aidash_application::ports::registry::ScriptPackages> {
+	Arc::new(aidash_integrations::script_packages::PublicScriptPackages)
+}
+
 /// Agent Plugin transport is external; HTTP handlers depend only on the use case.
 pub fn agent_plugin_import(
 	config: &crate::config::Config,
