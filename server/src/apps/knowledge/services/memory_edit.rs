@@ -280,9 +280,7 @@ async fn apply(
 		repo::save(&mut **tx, &doc).await?;
 		return Ok(json!({"human_request_id":request.id,"status":"pending_verification"}));
 	}
-	doc.body = body;
-	doc.revision = revision + 1;
-	repo::persist(tx, &mut doc, &reader, inputs, edit, None).await?;
+	repo::persist(tx, &mut doc, body, &reader, inputs, edit, None).await?;
 	if reindex {
 		phase2::rebuild_index(tx, tenant, &scope).await?;
 	}
@@ -385,8 +383,7 @@ pub(crate) async fn confirmed(
 	if edit.wording(&doc.body)? != preview.before || edit.wording(&body)? != preview.exact_wording {
 		return Err(Error::Forbidden);
 	}
-	doc.body = body;
-	doc.revision += 1;
-	repo::persist(tx, &mut doc, &reader, inputs, edit, Some((&actor, active))).await?;
+	let confirmation = Some((actor.as_str(), active));
+	repo::persist(tx, &mut doc, body, &reader, inputs, edit, confirmation).await?;
 	phase2::rebuild_index(tx, reader.tenant, scope).await
 }

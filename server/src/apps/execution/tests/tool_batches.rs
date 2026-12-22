@@ -2664,10 +2664,14 @@ async fn sweep_again(b: &Batching) {
 
 /// An extraction request names existing topics. When the source behind one is
 /// withdrawn before publication, nothing of the answer may be published, and
-/// the recorded answer may not be replayed either.
+/// the recorded answer may not be replayed either. When it is withdrawn before
+/// the call is reserved, the request may not leave at all.
 #[rstest::rstest]
+#[case::before_the_call(true)]
+#[case::during_the_call(false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
+	#[case] before_the_call: bool,
 	#[future(awt)]
 	#[from(common::runtime)]
 	runtime: RuntimeFixture,
@@ -2709,7 +2713,9 @@ async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
 	};
 	let mut first = answer(Some("Project Osprey"));
 	first["hold"] = json!(true);
-	b.responses.lock().unwrap().push_back(first);
+	if !before_the_call {
+		b.responses.lock().unwrap().push_back(first);
+	}
 	let requests = || -> Vec<String> {
 		b.requests
 			.lock()
@@ -2729,15 +2735,50 @@ async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
 			.filter(|metadata: &Value| metadata["action"] == "run")
 			.collect()
 	};
+	// The job has its hints when it reserves the call, and stops there.
+	let mut reservation = pool.begin().await.unwrap();
+	let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+		.fetch_one(&mut *reservation)
+		.await
+		.unwrap();
+	if before_the_call {
+		sqlx::query("LOCK TABLE memory_model_operations IN SHARE MODE")
+			.execute(&mut *reservation)
+			.await
+			.unwrap();
+	}
 	let store = b.f.store.clone();
 	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
-	tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
+	tokio::time::timeout(Duration::from_secs(60), async {
+		if !before_the_call {
+			b.gate.entered.notified().await;
+			return;
+		}
+		while !sqlx::query_scalar::<_, bool>(
+			"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+		)
+		.bind(pid)
+		.fetch_one(&pool)
 		.await
-		.expect("Closing Extraction must call its model");
-	assert!(requests()[0].contains("project-osprey"));
+		.unwrap()
+		{
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("Closing Extraction must reserve and call its model");
+	let sent = usize::from(!before_the_call);
+	assert_eq!(requests().len(), sent);
+	assert!(
+		requests()
+			.iter()
+			.all(|request| request.contains("project-osprey"))
+	);
 	delete_source(&pool, hinted).await;
+	reservation.rollback().await.unwrap();
 	b.gate.release.notify_one();
 	sweep.await.unwrap().unwrap();
+	assert_eq!(requests().len(), sent, "a withdrawn hint is never sent");
 	let settled: (String, Option<String>) =
 		sqlx::query_as("SELECT state, last_error FROM memory_engine_jobs WHERE id = $1")
 			.bind(job)
@@ -2762,8 +2803,12 @@ async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
 	sweep_again(&b).await;
 	assert_eq!(job_claim(&pool, job).await.0, "complete");
 	let requests = requests();
-	assert_eq!(requests.len(), 2, "the recorded answer is not replayed");
-	assert!(!requests[1].contains("project-osprey"));
+	assert_eq!(
+		requests.len(),
+		sent + 1,
+		"the recorded answer is not replayed"
+	);
+	assert!(!requests[sent].contains("project-osprey"));
 	let episodes = episodes().await;
 	assert_eq!(episodes.len(), 1);
 	assert!(
@@ -2836,6 +2881,15 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 		"Kestrel is calibrated in May.",
 		"Kestrel is inspected in June.",
 	);
+	let reworded = "Kestrel gets its calibration in May.";
+	let units = async || -> Vec<String> {
+		sqlx::query_scalar(
+			"SELECT text FROM memory_units WHERE NOT deleted AND text LIKE 'Kestrel%' ORDER BY text",
+		)
+		.fetch_all(&pool)
+		.await
+		.unwrap()
+	};
 	let text = format!("{one}{}{two}", ".".repeat(17_000));
 	let mut second = answer(&[two], None, two);
 	second["hold"] = json!(true);
@@ -2867,6 +2921,7 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 		jobs.into_iter().map(|(state, _)| state).collect()
 	};
 	assert_eq!(states(jobs(source).await), ["complete", "pending"]);
+	assert!(units().await.is_empty(), "no answer is authorized yet");
 
 	// The second part would finish the source, but the first one is stale.
 	b.responses
@@ -2878,9 +2933,10 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 	b.responses
 		.lock()
 		.unwrap()
-		.push_back(answer(&[one], None, one));
+		.push_back(answer(&[reworded], None, one));
 	sweep_again(&b).await;
 	assert_eq!(states(jobs(source).await), ["complete", "complete"]);
+	assert_eq!(units().await, [reworded, two]);
 	let published: Vec<(String, Value)> = sqlx::query_as(
 		"SELECT d.body, d.metadata FROM memory_documents d \
 		 JOIN memory_document_sources s ON s.document_id = d.id \
@@ -2893,7 +2949,8 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 	.unwrap();
 	assert_eq!(published.len(), 1);
 	let (body, metadata) = &published[0];
-	assert!(body.contains(one) && body.contains(two), "{body}");
+	assert!(body.contains(reworded) && body.contains(two), "{body}");
+	assert!(!body.contains(one), "{body}");
 	assert!(!metadata.to_string().to_lowercase().contains("osprey"));
 	b.close().await;
 }

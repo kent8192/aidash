@@ -1,7 +1,8 @@
 //! What the Run behind an input had read limits where a Memory Edit may go.
 use super::*;
+use crate::apps::drives::repository as drives;
 use crate::apps::knowledge::repositories::{
-	memory_documents::phase2::fences::withdraw,
+	memory_documents::phase2::fences::{hold_exclusively, withdraw},
 	memory_edit::{Reader, inputs},
 	memory_lookup as journal,
 };
@@ -147,6 +148,45 @@ async fn a_file_carries_what_the_run_that_wrote_it_had_read(#[future] database: 
 	f.read_app_data(producer).await;
 	assert!(f.edit(&node()).await.is_err());
 	f.edit(&own()).await.unwrap();
+}
+
+/// The Read Recheck before an edit already holds sources. So the edit gives up
+/// instead of waiting while a deletion or withdrawal is under way.
+#[rstest]
+#[tokio::test]
+async fn an_edit_never_waits_for_a_deletion_that_is_under_way(#[future] database: DatabaseFixture) {
+	let f = fixture(database.await, 0).await;
+	let file = drive_history(&f, 1).await[0];
+	let source = f
+		.source(
+			"run",
+			"tenant",
+			json!({"origin":{"scope":MemoryScope::Tenant}}),
+		)
+		.await;
+	f.delivered(1, f.run, &MemoryScope::Tenant, source).await;
+	f.edit(&own()).await.unwrap();
+	let drive: Uuid = sqlx::query_scalar("SELECT drive_id FROM drive_entries WHERE id=$1")
+		.bind(file)
+		.fetch_one(f.driver())
+		.await
+		.unwrap();
+	for of_the_file in [true, false] {
+		let mut other = f.begin().await;
+		if of_the_file {
+			drives::close_to_edits(&mut *other, drive).await.unwrap();
+		} else {
+			hold_exclusively(&mut other, "acme", "memory_sources", source.source_id)
+				.await
+				.unwrap();
+		}
+		let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), f.edit(&own()))
+			.await
+			.expect("the edit must not wait");
+		assert!(matches!(outcome, Err(Error::Conflict(_))), "{outcome:?}");
+		other.rollback().await.unwrap();
+		f.edit(&own()).await.unwrap();
+	}
 }
 
 #[rstest]

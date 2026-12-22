@@ -32,6 +32,7 @@ use aidash_domain::{
 		documents::{DocumentKind, MemoryScope, PersonalOwner, ProvenanceRef},
 		dreaming::{excerpt_from_body, sanitize_summary},
 		edit::{Amend, Proposal, Publication, mark_confirmed},
+		synthesis::Sources,
 	},
 	nodes::NodeName,
 };
@@ -44,8 +45,8 @@ use reinhardt::{
 		orm::{Model, execution::convert_values},
 	},
 	query::{
-		Alias, Condition, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query,
-		QueryStatementBuilder,
+		Alias, Condition, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder,
+		Query, QueryStatementBuilder,
 	},
 };
 use serde_json::json;
@@ -53,6 +54,15 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use uuid::Uuid;
 
 type Tx = dyn TransactionExecutor;
+
+/// Somebody is deleting or withdrawing an input of the edit right now. The Read
+/// Recheck before an edit already holds sources, so waiting for the other side
+/// here could be waiting in a circle.
+fn busy() -> Error {
+	Error::Conflict(
+		"Something this Run read is being deleted or withdrawn. Re-read and try again.".into(),
+	)
+}
 
 /// Lock the document at `address` against every other writer. `known` is the
 /// state that `inputs` was collected for, and those inputs are already held, so
@@ -575,37 +585,32 @@ impl Inputs {
 	/// Hold the Threads and files behind this edit until it commits. A deletion
 	/// that comes later finds the source of the edit and withdraws it. After an
 	/// earlier one, the edit has to stop, even if no source was ever recorded.
+	/// This never waits, see [`busy`].
 	async fn hold(&self, tx: &mut native::Transaction, tenant: &str, home: Uuid) -> Result<()> {
 		let threads: BTreeSet<Uuid> = self.threads.iter().copied().chain([home]).collect();
-		let rows = native::query(
-			&Query::select()
-				.columns(["id", "deleted_at"].map(Alias::new))
-				.from(Alias::new(Thread::table_name()))
-				.and_where(Expr::col("tenant").eq(tenant))
-				.and_where(Expr::col("id").is_in(threads.iter().map(|id| Expr::value(*id))))
-				.order_by(Alias::new("id"), Order::Asc)
-				// A deletion takes the full row lock. Ordinary updates of a
-				// Thread go on.
-				.lock(LockType::KeyShare)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut **tx)
-		.await?;
-		if rows.len() != threads.len() {
-			return Err(Error::Forbidden);
-		}
-		for row in rows {
-			if row
-				.try_get::<Option<chrono::DateTime<Utc>>>("deleted_at")?
-				.is_some()
-			{
-				return Err(Error::Forbidden);
+		let mut live = Query::select();
+		live.column(Alias::new("id"))
+			.from(Alias::new(Thread::table_name()))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").is_in(threads.iter().map(|id| Expr::value(*id))))
+			.and_where(Expr::col("deleted_at").is_null())
+			.order_by(Alias::new("id"), Order::Asc);
+		let mut held = live.clone();
+		// A deletion takes the full row lock. Ordinary updates of a Thread go on.
+		held.lock(LockType::KeyShare)
+			.lock_behavior(LockBehavior::SkipLocked);
+		for (query, missing) in [(live, Error::Forbidden), (held, busy())] {
+			let found: Vec<Uuid> = native::query_scalar(&query.to_string(PostgresQueryBuilder))
+				.scalar_all(&mut **tx)
+				.await?;
+			if found.len() != threads.len() {
+				return Err(missing);
 			}
 		}
-		if drives::hold_files(tx, tenant, &self.drive_entries).await? {
-			Ok(())
-		} else {
-			Err(Error::Forbidden)
+		match drives::hold_files(tx, tenant, &self.drive_entries).await? {
+			drives::Hold::Held => Ok(()),
+			drives::Hold::Deleted => Err(Error::Forbidden),
+			drives::Hold::Busy => Err(busy()),
 		}
 	}
 
@@ -661,7 +666,8 @@ impl Inputs {
 
 	/// Check every collected source at once, and hold them against a withdrawal
 	/// until the edit commits. A shared lock is enough, and lets edits of other
-	/// documents that read the same sources proceed.
+	/// documents that read the same sources proceed. This never waits, see
+	/// [`busy`].
 	async fn sources(
 		&mut self,
 		tx: &mut native::Transaction,
@@ -672,9 +678,16 @@ impl Inputs {
 		if refs.is_empty() {
 			return Ok(());
 		}
-		let authority = Authority::load(tx, tenant, &refs, !self.origin).await?;
-		if !authority.permits(&[subject.to_owned()], None, &refs) {
+		let reader = [subject.to_owned()];
+		let mut authority = Authority::load(tx, tenant, &refs, false).await?;
+		if !authority.permits(&reader, None, &refs) {
 			return Err(Error::Forbidden);
+		}
+		if !self.origin {
+			authority = Authority::try_hold(tx, tenant, &refs).await?;
+			if !authority.permits(&reader, None, &refs) {
+				return Err(busy());
+			}
 		}
 		let ids: BTreeSet<Uuid> = refs.iter().map(|r| r.source_id).collect();
 		let stored: BTreeMap<Uuid, Source> = Source::objects()
@@ -772,15 +785,20 @@ pub(crate) async fn inputs(
 	Ok(inputs)
 }
 
+/// Write `body` as the next revision of the locked document.
 pub(crate) async fn persist(
 	tx: &mut native::Transaction,
 	doc: &mut Document,
+	body: String,
 	reader: &Reader<'_>,
 	mut inputs: Inputs,
 	edit: &Amend,
 	confirmation: Option<(&str, Vec<Confirmed>)>,
 ) -> Result<()> {
 	let now = Utc::now();
+	let prior = phase2::edits(tx, doc).await?;
+	doc.body = body;
+	doc.revision = edit.expected_revision + 1;
 	let publishable = inputs
 		.boundaries
 		.iter()
@@ -888,6 +906,10 @@ pub(crate) async fn persist(
 		"agent"
 	};
 	doc.updated_at = now;
+	if doc.doc_kind == "topic" {
+		let refs: Sources = inputs.refs.iter().copied().collect();
+		phase2::keep_edits(doc, prior, &refs);
+	}
 	let verified_summary = confirmed.as_deref().and_then(sanitize_summary);
 	// The index labels a verified document's summary `[Verified]`, so an edit
 	// nobody confirmed must not replace it.
@@ -899,13 +921,17 @@ pub(crate) async fn persist(
 				.and_then(sanitize_summary)
 		})
 		.or_else(|| {
+			// It can be the wording that this change takes the confirmation from.
 			doc.metadata.0["summary"]
 				.as_str()
+				.filter(|_| !is_confirmation)
 				.and_then(sanitize_summary)
 		})
 		.or_else(|| excerpt_from_body(&doc.body));
 	if let Some(summary) = summary {
 		doc.metadata.0["summary"] = json!(summary);
+	} else if let Some(meta) = doc.metadata.0.as_object_mut() {
+		meta.remove("summary");
 	}
 	let key = aidash_domain::registry::rules::digest(&json!(edit.idempotency_key));
 	doc.metadata.0["receipts"][&key] = json!({"revision":doc.revision,"digest":aidash_domain::registry::rules::digest(&json!(edit))});
@@ -954,7 +980,7 @@ pub(crate) async fn persist(
 			.map_err(FrameworkError::from)?;
 	}
 	if is_confirmation {
-		phase2::refresh_canonical(tx, doc).await?;
+		phase2::refresh_canonical(tx, doc, edit.summary.as_deref()).await?;
 	}
 	Ok(())
 }

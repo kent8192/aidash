@@ -210,6 +210,7 @@ pub(super) async fn learn(
 	};
 	let mut merged = Episode::default();
 	let mut published = BTreeSet::new();
+	let mut mutations = Vec::new();
 	let calls = bounds.max_model_calls.min(Answer::MAX_CALLS);
 	for (batch, group) in parts.chunks(PARALLELISM).enumerate() {
 		let mut pending = Vec::new();
@@ -310,18 +311,12 @@ pub(super) async fn learn(
 						});
 					}
 					if !changes.is_empty() {
-						repository::mutate_versioned(
-							scope.lease,
-							&Mutation {
-								operation_id: operation,
-								provider: scope.models.provider.clone(),
-								bank: bank.clone(),
-								changes,
-							},
-							bounds,
-							duty,
-						)
-						.await?;
+						mutations.push(Mutation {
+							operation_id: operation,
+							provider: scope.models.provider.clone(),
+							bank: bank.clone(),
+							changes,
+						});
 					}
 				}
 				if result.more {
@@ -332,6 +327,18 @@ pub(super) async fn learn(
 					}
 				}
 			}
+			// An answer that saw topic hints can still be set aside, until the last
+			// round has authorized them all. Units stored before would outlive it,
+			// and the next answer could not use their operation ID again.
+			let revocable = scope
+				.models
+				.hints_seen()
+				.is_some_and(|(_, seen)| !seen.is_empty());
+			if !revocable {
+				for mutation in mutations.drain(..) {
+					repository::mutate_versioned(scope.lease, &mutation, bounds, duty).await?;
+				}
+			}
 			if pending.is_empty() {
 				break;
 			}
@@ -339,6 +346,9 @@ pub(super) async fn learn(
 		for episode in episodes {
 			merged.merge_episode(episode);
 		}
+	}
+	for mutation in &mutations {
+		repository::mutate_versioned(scope.lease, mutation, bounds, duty).await?;
 	}
 	Ok(merged)
 }

@@ -1,6 +1,9 @@
 //! Lock source identities in UUID order before the final revision checks.
 //! Withdrawals take an exclusive lock, so publication either precedes the
-//! affected-revision scan or observes the new fence.
+//! affected-revision scan or observes the new fence. That lock is NO KEY UPDATE:
+//! a transaction that has the lock of an index and writes a row for a withdrawn
+//! source must not wait in the foreign key check for a withdrawal that waits for
+//! the same index. The withdrawal looks for such rows once it has the index.
 use super::*;
 use reinhardt::query::Condition;
 
@@ -255,15 +258,77 @@ pub(crate) async fn read_revision(
 	Ok((body, refs))
 }
 
+/// Lock a source or grant against readers and other withdrawals, but not against
+/// the foreign key check of a new row that names it.
+pub(crate) async fn hold_exclusively(
+	tx: &mut Tx,
+	tenant: &str,
+	table: &'static str,
+	id: Uuid,
+) -> Result<()> {
+	native::query(
+		&Query::select()
+			.column("id")
+			.from(table)
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.lock(LockType::NoKeyUpdate)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?;
+	Ok(())
+}
+
+/// Serialize with index publication in every scope that a withdrawal of these
+/// sources reaches. Topic writers hold the sources in SHARE mode. An independent
+/// writer may still be copying links to a fresh index revision. The scopes are
+/// locked in one order, so two withdrawals cannot wait for each other.
+async fn lock_indexes(tx: &mut Tx, tenant: &str, ids: &[Uuid], action: &Kind) -> Result<()> {
+	if ids.is_empty() {
+		return Ok(());
+	}
+	let reader = match action {
+		Kind::AccessLoss { subject } => Some(subject.as_str()),
+		_ => None,
+	};
+	let documents_of = Link::objects()
+		.filter(Link::field_tenant().eq(tenant))
+		.filter(Link::field_source_id().is_in(ids.to_vec()))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.into_iter()
+		.filter(|l| denies(action, &reference(l), reader))
+		.map(|l| l.document_id)
+		.collect::<BTreeSet<_>>();
+	let mut scopes = BTreeMap::new();
+	for d in documents(tx, tenant, documents_of.into_iter().collect()).await? {
+		let owner = scope(&d)?;
+		if reader.is_none() || subject(&owner) == reader {
+			scopes.insert(serde_json::to_string(&owner)?, owner);
+		}
+	}
+	for scope in scopes.into_values() {
+		let job = Job {
+			tenant: tenant.into(),
+			scope,
+			path: String::new(),
+		};
+		publish::lock(tx, &job, "").await?;
+	}
+	Ok(())
+}
+
 pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) -> Result<()> {
 	let recovery = tx
 		.pool()
 		.memory_recovery()
 		.ok_or(Error::SemanticUnavailable)?;
+	hold_exclusively(tx, tenant, "memory_sources", id).await?;
 	let mut source = Source::objects()
 		.filter(Source::field_tenant().eq(tenant))
 		.filter(Source::field_id().eq(id))
-		.select_for_update()
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(FrameworkError::from)?
@@ -290,11 +355,11 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 	let erase = matches!(action, Kind::Erasure);
 	match &action {
 		Kind::Unshare { grant_id } => {
+			hold_exclusively(tx, tenant, "memory_sharing_grants", *grant_id).await?;
 			let mut grant = Grant::objects()
 				.filter(Grant::field_tenant().eq(tenant))
 				.filter(Grant::field_id().eq(*grant_id))
 				.filter(Grant::field_source_id().eq(id))
-				.select_for_update()
 				.all_with_executor(&mut **tx)
 				.await
 				.map_err(FrameworkError::from)?
@@ -335,38 +400,8 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		.insert_with_executor(&mut **tx, &fence)
 		.await
 		.map_err(FrameworkError::from)?;
-	// Serialize with index publication before taking the final link snapshot.
-	// Topic writers hold this source in SHARE mode. An independent writer may
-	// still be copying links to a fresh index revision.
-	let mut scopes = BTreeMap::new();
-	let ids = Link::objects()
-		.filter(Link::field_tenant().eq(tenant))
-		.filter(Link::field_source_id().eq(id))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(FrameworkError::from)?
-		.into_iter()
-		.filter(|l| denies(&action, &reference(l), fence.subject.as_deref()))
-		.map(|l| l.document_id)
-		.collect::<BTreeSet<_>>();
-	for d in documents(tx, tenant, ids.into_iter().collect()).await? {
-		let owner = scope(&d)?;
-		if fence.subject.is_none() || subject(&owner) == fence.subject.as_deref() {
-			scopes.insert(serde_json::to_string(&owner)?, owner);
-		}
-	}
-	for owner in scopes.into_values() {
-		publish::lock(
-			tx,
-			&Job {
-				tenant: tenant.into(),
-				scope: owner,
-				path: String::new(),
-			},
-			"",
-		)
-		.await?;
-	}
+	// The final link snapshot comes after these locks.
+	lock_indexes(tx, tenant, &[id], &action).await?;
 	let mut affected = BTreeMap::<Uuid, BTreeSet<i64>>::new();
 	for l in Link::objects()
 		.filter(Link::field_tenant().eq(tenant))
@@ -437,9 +472,10 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 			let refs = sources(tx, &doc).await?;
 			edits = stored_edits(&doc, &refs)?;
 			edits.retain(|(_, _, from)| {
-				!from
-					.iter()
-					.any(|r| r.source_id == id && denies(&action, r, fence.subject.as_deref()))
+				!from.is_empty()
+					&& !from
+						.iter()
+						.any(|r| r.source_id == id && denies(&action, r, fence.subject.as_deref()))
 			});
 			confirmed = confirmed_sections(&doc);
 		}
@@ -486,10 +522,10 @@ pub(crate) fn drive_entry() -> Expr {
 	Expr::cust("metadata #>> '{source,file,entry_id}'")
 }
 
-/// The caller holds the Threads or Drive entries for update already. An edit that
-/// read one of them holds it as well, so either its source is found here or the
-/// edit sees the deletion. A Drive source names an immutable entry; replacements
-/// alone do not withdraw earlier versions.
+/// The caller keeps edits that rest on the Threads or Drive entries out already.
+/// An edit that read one of them does the same with a deletion, so either its
+/// source is found here or the edit sees the deletion. A Drive source names an
+/// immutable entry; replacements alone do not withdraw earlier versions.
 pub(crate) async fn delete_inputs(
 	tx: &mut Tx,
 	tenant: &str,
@@ -529,13 +565,15 @@ pub(crate) async fn delete_inputs(
 		.and_where(Expr::col("do_not_relearn").eq(false))
 		.cond_where(affected)
 		.order_by("id", Order::Asc)
-		// Each withdrawal also locks an index. Hold every source before the
-		// first one, because an edit takes them in that order.
-		.lock(LockType::Update);
-	for id in native::query_scalar::<Uuid>(&q.to_string(PostgresQueryBuilder))
+		// Each withdrawal also locks indexes. Hold every source before the first
+		// index, and every index before the first withdrawal, because that is the
+		// order of an edit and of another deletion.
+		.lock(LockType::NoKeyUpdate);
+	let withdrawn = native::query_scalar::<Uuid>(&q.to_string(PostgresQueryBuilder))
 		.scalar_all(&mut **tx)
-		.await?
-	{
+		.await?;
+	lock_indexes(tx, tenant, &withdrawn, &Kind::Deletion).await?;
+	for id in withdrawn {
 		withdraw(tx, tenant, id, Kind::Deletion).await?;
 	}
 	Ok(())

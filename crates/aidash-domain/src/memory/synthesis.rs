@@ -61,7 +61,11 @@ pub struct Direction {
 	pub confirmed_on: String,
 	pub wording: String,
 	pub applicability: String,
+	/// What the confirmation rests on.
 	pub sources: Sources,
+	/// What the confirmed text itself rests on. A person can confirm text that
+	/// was there before, and it stays when only the confirmation is withdrawn.
+	pub text_sources: Sources,
 }
 
 #[derive(Default)]
@@ -229,6 +233,26 @@ pub fn amended(prior: Vec<Edit>, date: &str, body: &str, sources: &Sources) -> V
 	edits
 }
 
+/// Give every section and line of these edits an entry of its own, so that
+/// [`amended`] can replace one and leave the rest.
+pub fn separate(edits: Vec<Edit>) -> Vec<Edit> {
+	edits
+		.into_iter()
+		.flat_map(|(date, text, sources)| {
+			pieces(&text)
+				.into_iter()
+				.filter_map(|piece| match piece {
+					Piece::Section { id, content } => Some(block(id, content)),
+					Piece::Line(line) => {
+						(!line.trim().is_empty() && !is_condition(line)).then(|| line.to_owned())
+					}
+				})
+				.map(|text| (date.clone(), text, sources.clone()))
+				.collect::<Vec<_>>()
+		})
+		.collect()
+}
+
 /// Remove a section from the edits of the document that holds it.
 pub fn take_section(edits: &mut Vec<Edit>, id: &str) -> Option<Edit> {
 	for i in 0..edits.len() {
@@ -265,7 +289,7 @@ impl Signal {
 		                  confirmed: Option<(Uuid, &str)>,
 		                  contradiction: bool,
 		                  evidence: usize,
-		                  edit: Option<(&str, &str)>| {
+		                  edit: Option<(&str, &str, &Sources)>| {
 			while !text.is_empty() {
 				if pages
 					.last()
@@ -277,8 +301,8 @@ impl Signal {
 				let n = text.floor_char_boundary((page_budget - page.body.len()).min(text.len()));
 				page.body.push_str(&text[..n]);
 				page.sources.extend(sources);
-				if let Some((date, line)) = edit {
-					page.edits.push((date.into(), line.into(), sources.clone()));
+				if let Some((date, line, from)) = edit {
+					page.edits.push((date.into(), line.into(), from.clone()));
 				}
 				if let Some((id, section)) = confirmed {
 					page.confirmed.insert(id, section.to_owned());
@@ -294,23 +318,24 @@ impl Signal {
 		let mut written = Written::default();
 		for d in &self.confirmed {
 			let mut host = conditions(&d.applicability);
+			let sources = &d.sources | &d.text_sources;
 			for (i, (id, block)) in written
 				.blocks(&d.section, &d.wording)
 				.into_iter()
 				.enumerate()
 			{
 				if host.len() + block.len() + 1 > page_budget {
-					append(&host, &d.sources, None, false, 0, None);
+					append(&host, &sources, None, false, 0, None);
 					host.clear();
 				}
 				append(
 					&format!("{host}{block}\n"),
-					&d.sources,
+					&sources,
 					// An overlong wording is addressed by its first section.
 					(i == 0).then_some((d.id, id.as_str())),
 					false,
 					0,
-					Some((&d.confirmed_on, &block)),
+					Some((&d.confirmed_on, &block, &d.text_sources)),
 				);
 				host.clear();
 			}
@@ -356,7 +381,7 @@ impl Signal {
 								None,
 								false,
 								0,
-								Some((&date, &block)),
+								Some((&date, &block, &refs)),
 							);
 						}
 						continue;
@@ -379,7 +404,7 @@ impl Signal {
 					None,
 					false,
 					0,
-					Some((&date, &line)),
+					Some((&date, &line, &refs)),
 				);
 			}
 		}
@@ -553,6 +578,7 @@ mod tests {
 			wording: wording.into(),
 			applicability: condition.into(),
 			sources: source(),
+			text_sources: source(),
 		});
 		s.episodes.push(Fact {
 			text: "release".into(),
@@ -620,8 +646,9 @@ mod tests {
 			);
 		}
 		let direction = Uuid::from_u128(1);
+		let confirmation = source();
 		let synthesize = |mut edits: Vec<Edit>| {
-			let (confirmed_on, wording, sources) = take_section(&mut edits, "rule").unwrap();
+			let (confirmed_on, wording, text_sources) = take_section(&mut edits, "rule").unwrap();
 			Signal {
 				edits,
 				confirmed: vec![Direction {
@@ -630,7 +657,8 @@ mod tests {
 					confirmed_on,
 					wording,
 					applicability: "always".into(),
-					sources,
+					sources: confirmation.clone(),
+					text_sources,
 				}],
 				..Default::default()
 			}
@@ -646,6 +674,10 @@ mod tests {
 			create.wording(&pages[0].body).unwrap(),
 			"# Rule\n\nSign off"
 		);
+		// The page rests on the confirmation. The text would outlive it.
+		assert!(pages[0].sources.is_superset(&confirmation));
+		let (_, _, from) = take_section(&mut pages[0].edits.clone(), "rule").unwrap();
+		assert_eq!(from, refs);
 		let holder = pages
 			.iter()
 			.find(|p| append.wording(&p.body).is_ok())
@@ -702,6 +734,7 @@ mod tests {
 				wording: "Sign off".into(),
 				applicability: "production".into(),
 				sources: refs.clone(),
+				text_sources: refs.clone(),
 			}],
 			edits: vec![("2026-12-19".into(), block("b", "Sign off"), refs.clone())],
 			..Default::default()

@@ -3,8 +3,8 @@ use super::native_memory::definition;
 use crate::apps::execution::repositories::model_calls;
 use crate::apps::identity::repositories::budgets;
 use crate::apps::knowledge::repositories::{
-	access::Lease, memory_documents::phase2::Audience, memory_lookup::Authority,
-	native_memory::bank_id,
+	access::Lease, engine_jobs::CHANGED_DURING_CALL, memory_documents::phase2::Audience,
+	memory_lookup::Authority, native_memory::bank_id,
 };
 use crate::{Error, Result, database::native, registry::Entry, store::Store};
 use aidash_application::{
@@ -1109,6 +1109,15 @@ impl Models {
 			return Err(Error::RemoteSemantic(
 				crate::semantic::remote::Failure::RetriesExhausted,
 			));
+		}
+		// The hints were read in an earlier transaction. A source withdrawn since
+		// must not reach the provider, so the job fetches its hints again.
+		if let Some(audience) = &audience {
+			let shown: Vec<_> = shown.iter().copied().collect();
+			let authority = Authority::load(&mut tx, &self.bank.tenant, &shown, false).await?;
+			if !audience.may_read(&authority, &shown) {
+				return Err(Error::Conflict(CHANGED_DURING_CALL.into()));
+			}
 		}
 		let calls = op
 			.try_get::<i64>("calls")?

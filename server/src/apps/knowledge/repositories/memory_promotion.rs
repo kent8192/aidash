@@ -1289,15 +1289,15 @@ pub(crate) async fn load_grant_for_update(
 						.to_owned(),
 				),
 			)
-			.lock(LockType::Update)
+			.lock(LockType::NoKeyUpdate)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **tx)
 	.await?;
+	fences::hold_exclusively(tx, tenant, "memory_sharing_grants", grant_id).await?;
 	MemorySharingGrant::objects()
 		.filter(MemorySharingGrant::field_tenant().eq(tenant))
 		.filter(MemorySharingGrant::field_id().eq(grant_id))
-		.select_for_update()
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(FrameworkError::from)?

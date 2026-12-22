@@ -221,44 +221,32 @@ pub fn excerpt_from_body(body: &str) -> Option<String> {
 	None
 }
 
-/// Extract up to `max` `(slug, title)` hints from a scope's current `INDEX.md`.
-pub fn parse_index_hints(body: &str, max: usize) -> Vec<TopicHint> {
-	let mut hints = Vec::new();
+/// The hint that one row of an `INDEX.md` gives, if it names a topic.
+fn index_hint(line: &str) -> Option<TopicHint> {
+	let line = line.trim();
+	let rest = line
+		.strip_prefix("- [")
+		.or_else(|| line.strip_prefix("* ["))?;
+	let (title, rest) = rest.split_once("](")?;
+	let (path, _) = rest.split_once(')')?;
+	let slug = normalize_slug(path.trim().strip_prefix("topics/")?.strip_suffix(".md")?)?;
+	let title = sanitize_title(title).unwrap_or_else(|| slug.clone());
+	Some(TopicHint { slug, title })
+}
+
+/// Take up to `max` hints from the rows of an `INDEX.md`, one for each topic, and
+/// return each with what its row carries. A row that gives no hint is left out,
+/// so nothing depends on it.
+pub fn index_hints<'a, T>(
+	rows: impl IntoIterator<Item = (&'a str, T)>,
+	max: usize,
+) -> Vec<(TopicHint, T)> {
 	let mut seen = BTreeSet::new();
-	for line in body.lines() {
-		if hints.len() >= max {
-			break;
-		}
-		let trimmed = line.trim();
-		let Some(rest) = trimmed
-			.strip_prefix("- [")
-			.or_else(|| trimmed.strip_prefix("* ["))
-		else {
-			continue;
-		};
-		let Some((title, after_mid)) = rest.split_once("](") else {
-			continue;
-		};
-		let Some((path, _)) = after_mid.split_once(')') else {
-			continue;
-		};
-		let Some(stem) = path
-			.trim()
-			.strip_prefix("topics/")
-			.and_then(|p| p.strip_suffix(".md"))
-		else {
-			continue;
-		};
-		let Some(slug) = normalize_slug(stem) else {
-			continue;
-		};
-		if !seen.insert(slug.clone()) {
-			continue;
-		}
-		let title = sanitize_title(title).unwrap_or_else(|| slug.clone());
-		hints.push(TopicHint { slug, title });
-	}
-	hints
+	rows.into_iter()
+		.filter_map(|(line, carried)| Some((index_hint(line)?, carried)))
+		.filter(|(hint, _)| seen.insert(hint.slug.clone()))
+		.take(max)
+		.collect()
 }
 
 #[derive(Default)]
@@ -464,19 +452,24 @@ mod tests {
 - [Duplicate](topics/deploy-rules.md) — ignored duplicate
 - [Ignored Non-Topic](notes/other.md) — skip
 ";
-		let hints = parse_index_hints(index_body, MAX_TOPIC_HINTS);
-		assert_eq!(
-			hints,
-			vec![
+		let rows = || index_body.lines().zip(0..);
+		let hints = vec![
+			(
 				TopicHint {
 					slug: "deploy-rules".into(),
 					title: "Deploy Rules".into(),
 				},
+				0,
+			),
+			(
 				TopicHint {
 					slug: "api-retry".into(),
 					title: "API Retry".into(),
 				},
-			]
-		);
+				1,
+			),
+		];
+		assert_eq!(index_hints(rows(), 1), hints[..1]);
+		assert_eq!(index_hints(rows(), MAX_TOPIC_HINTS), hints);
 	}
 }

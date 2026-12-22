@@ -12,8 +12,8 @@ use reinhardt::db::{
 	orm::{QueryRow, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoValue, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SelectStatement, SimpleExpr, Value,
+	Alias, Condition, Expr, ExprTrait, IntoIden, IntoValue, LockType, Order, PostgresQueryBuilder,
+	Query, QueryStatementBuilder, SelectStatement, SimpleExpr, Value,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -457,12 +457,11 @@ pub(super) async fn publish_checked(
 		})
 		.collect::<Vec<_>>();
 	if !trash.is_empty() {
-		// A Memory Edit holds the entries that its Run read until it commits.
-		// Wait for it here, so that its source is among those withdrawn below.
+		// A Memory Edit keeps the files that its Run read until it commits. Wait
+		// for it here, so that its source is among those withdrawn below.
+		close_to_edits(&mut **tx, drive.id).await?;
 		let query = entries_query(drive, tenant)
 			.and_where(col("path").is_in(trash))
-			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::NoKeyUpdate)
 			.to_owned();
 		let ids = rows::<Entry>(&mut **tx, &query)
 			.await?
@@ -1053,54 +1052,92 @@ impl DriveSource {
 	}
 }
 
-/// Hold recorded files until the transaction ends, and report whether all of
-/// them still exist. A replaced file counts as existing while its path does.
+/// Keeps a deletion in a Drive and the Memory Edits that rest on its files apart.
+/// An edit shares it, a deletion takes it alone. It is no row lock because an edit
+/// must be able to give up instead of waiting, also where it may not lock Drive
+/// rows at all.
+fn deletion_gate(function: &'static str, drive: Uuid) -> String {
+	Query::select()
+		.expr(SimpleExpr::FunctionCall(
+			function.into_iden(),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![
+					Expr::value(format!("drive-deletion:{drive}")).into(),
+					Expr::value(0_i64).into(),
+				],
+			)],
+		))
+		.to_string(PostgresQueryBuilder)
+}
+
+/// Wait for the edits that rest on files of a Drive, and keep new ones out until
+/// the transaction ends.
+pub(crate) async fn close_to_edits(tx: &mut dyn TransactionExecutor, drive: Uuid) -> Result<()> {
+	crate::database::native::query(&deletion_gate("pg_advisory_xact_lock", drive))
+		.execute(tx)
+		.await?;
+	Ok(())
+}
+
+/// The outcome of [`hold_files`].
+pub(crate) enum Hold {
+	Held,
+	Deleted,
+	/// A deletion is under way in one of the Drives.
+	Busy,
+}
+
+/// Keep recorded files from being deleted until the transaction ends. This never
+/// waits. A replaced file counts as existing while its path does.
 pub(crate) async fn hold_files(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	files: &BTreeSet<Uuid>,
-) -> Result<bool> {
+) -> Result<Hold> {
 	#[derive(Deserialize)]
 	struct Held {
 		drive_id: Uuid,
 		path: String,
-		digest: String,
 		added_in_version: i64,
 		removed_in_version: Option<i64>,
 	}
-	for id in files {
-		let entry = select("drive_entries", tenant)
-			.and_where(col("id").eq(Expr::value(*id)))
-			.to_owned();
-		let Some(found) = rows::<Held>(&mut **tx, &entry).await?.pop() else {
-			return Ok(false);
-		};
-		let held = crate::database::gateway_locks::select(
-			tx,
-			entry,
-			LockType::Share,
-			"public.aidash_lock_drive_entry(?, ?, ?, ?)",
-			vec![
-				Expr::value(found.drive_id).into(),
-				Expr::value(found.added_in_version).into(),
-				Expr::value(*id).into(),
-				Expr::value(found.digest.as_str()).into(),
-			],
-		)
-		.await?;
-		let Some(held) = rows::<Held>(&mut **tx, &held).await?.pop() else {
-			return Ok(false);
-		};
+	if files.is_empty() {
+		return Ok(Hold::Held);
+	}
+	let query = select("drive_entries", tenant)
+		.and_where(col("id").is_in(files.iter().copied().map(Expr::value)))
+		.to_owned();
+	let drives: BTreeSet<Uuid> = rows::<Held>(&mut **tx, &query)
+		.await?
+		.into_iter()
+		.map(|entry| entry.drive_id)
+		.collect();
+	for drive in drives {
+		let gate = deletion_gate("pg_try_advisory_xact_lock_shared", drive);
+		if !crate::database::native::query_scalar::<bool>(&gate)
+			.scalar_one(&mut **tx)
+			.await?
+		{
+			return Ok(Hold::Busy);
+		}
+	}
+	// Read again. A deletion can have finished before the gate was taken.
+	let entries = rows::<Held>(&mut **tx, &query).await?;
+	if entries.len() != files.len() {
+		return Ok(Hold::Deleted);
+	}
+	for entry in entries {
 		// A deletion closes the path without a replacement in the same version.
-		let mut removed = held.removed_in_version;
+		let mut removed = entry.removed_in_version;
 		if removed.is_none() {
 			continue;
 		}
 		let revisions: BTreeMap<i64, Option<i64>> = rows::<Held>(
 			&mut **tx,
 			&select("drive_entries", tenant)
-				.and_where(col("drive_id").eq(Expr::value(held.drive_id)))
-				.and_where(col("path").eq(Expr::value(held.path.as_str())))
+				.and_where(col("drive_id").eq(Expr::value(entry.drive_id)))
+				.and_where(col("path").eq(Expr::value(entry.path.as_str())))
 				.to_owned(),
 		)
 		.await?
@@ -1109,12 +1146,12 @@ pub(crate) async fn hold_files(
 		.collect();
 		while let Some(version) = removed {
 			let Some(next) = revisions.get(&version) else {
-				return Ok(false);
+				return Ok(Hold::Deleted);
 			};
 			removed = *next;
 		}
 	}
-	Ok(true)
+	Ok(Hold::Held)
 }
 
 pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bool> {

@@ -378,7 +378,8 @@ impl Source {
 	}
 
 	/// Store the answer for one of `total` parts, and the document once every part
-	/// has one.
+	/// has one. Returns the facts of each part as soon as all answers are
+	/// authorized. Nothing may be derived from them before.
 	pub async fn publish(
 		&self,
 		lease: &mut Lease<'_>,
@@ -386,7 +387,7 @@ impl Source {
 		mut episode: Episode,
 		(part, total): (usize, usize),
 		rationale: &Rationale,
-	) -> Result<()> {
+	) -> Result<BTreeMap<usize, Vec<Content>>> {
 		fn stored<T: Default + serde::de::DeserializeOwned>(value: &Value) -> Result<T> {
 			if value.is_null() {
 				return Ok(T::default());
@@ -396,12 +397,14 @@ impl Source {
 		let bank = &models.bank;
 		let mut meta = self.open(lease).await?.ok_or(Error::Forbidden)?;
 		let mut refs = Sources::new();
+		let mut authorized = BTreeMap::new();
 		if total == 1 {
 			if episode.status() == "complete" {
 				refs = self.inherited(lease, bank).await?;
 			}
 			self.check_hints(lease, models, &refs, &BTreeMap::new())
 				.await?;
+			authorized.insert(part, episode.facts.clone());
 		} else {
 			let mut prior: BTreeMap<usize, (Vec<Content>, bool)> = stored(&meta["parts"])?;
 			let mut prior_meta: BTreeMap<usize, (Option<String>, Option<String>, Option<String>)> =
@@ -445,6 +448,7 @@ impl Source {
 					meta.as_object_mut().unwrap().remove(key);
 				}
 				for (idx, (facts, partial)) in prior {
+					authorized.insert(idx, facts.clone());
 					episode.merge(facts, partial);
 					if let Some((slug, title, summary)) = prior_meta.remove(&idx) {
 						episode.merge_meta(slug, title, summary);
@@ -548,6 +552,6 @@ impl Source {
 				return Err(Error::Conflict("Closing Journal unavailable".into()));
 			}
 		}
-		Ok(())
+		Ok(authorized)
 	}
 }

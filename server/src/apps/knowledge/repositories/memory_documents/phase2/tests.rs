@@ -1075,7 +1075,7 @@ async fn hints_of_a_shared_index_follow_what_each_subject_may_read(
 	let (pool, tenant) = setup(&db).await;
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let mut refs = vec![];
-	for path in ["topics/open.md", "topics/closed.md"] {
+	for path in ["topics/open.md", "topics/closed.md", "parts/manual.md"] {
 		let reference = typed_source(&mut tx, "tenant", false).await.unwrap();
 		episode(
 			&mut tx,
@@ -1091,6 +1091,11 @@ async fn hints_of_a_shared_index_follow_what_each_subject_may_read(
 	sweep(&pool).await.unwrap();
 
 	let mut tx = pool.begin(&tenant).await.unwrap();
+	let listed = active(&mut tx, &job(MemoryScope::Tenant, INDEX_PATH))
+		.await
+		.unwrap()
+		.body;
+	assert!(listed.contains("(parts/manual.md)"), "{listed}");
 	withdraw(
 		&mut tx,
 		TENANT,
@@ -1101,22 +1106,22 @@ async fn hints_of_a_shared_index_follow_what_each_subject_may_read(
 	)
 	.await
 	.unwrap();
-	for (subjects, wanted) in [
-		(vec!["carol"], vec!["closed", "open"]),
-		(vec!["bob"], vec!["open"]),
+	for (subjects, wanted, from) in [
+		(vec!["carol"], vec!["closed", "open"], &refs[..2]),
+		(vec!["bob"], vec!["open"], &refs[..1]),
 		// Every subject in the chain has to be allowed to read a row.
-		(vec!["carol", "bob"], vec!["open"]),
+		(vec!["carol", "bob"], vec!["open"], &refs[..1]),
 	] {
 		let subjects: Vec<String> = subjects.into_iter().map(str::to_owned).collect();
-		let mut slugs: Vec<_> = scope_topic_hints(&mut tx, TENANT, &MemoryScope::Tenant, &subjects)
+		let hints = scope_topic_hints(&mut tx, TENANT, &MemoryScope::Tenant, &subjects)
 			.await
-			.unwrap()
-			.topics
-			.into_iter()
-			.map(|hint| hint.slug)
-			.collect();
+			.unwrap();
+		let mut slugs: Vec<_> = hints.topics.into_iter().map(|hint| hint.slug).collect();
 		slugs.sort();
 		assert_eq!(slugs, wanted, "{subjects:?}");
+		// An answer depends only on the rows that the model got.
+		let from: Sources = from.iter().copied().collect();
+		assert_eq!(hints.sources, from, "{subjects:?}");
 	}
 }
 
@@ -1222,27 +1227,21 @@ async fn a_confirmation_on_a_later_part_shows_on_the_first_one_at_once(
 			.unwrap();
 		parts.push(doc);
 	}
-	let mut amendment = Amendment {
-		id: Uuid::new_v4(),
-		tenant: TENANT.into(),
-		document: ForeignKeyField::new(),
-		document_id: parts[1].id,
-		stable_section_id: "checks".into(),
-		exact_wording: "Sign off".into(),
-		applicability: "production".into(),
-		author_subject: "alice".into(),
-		confirmed_by: "alice".into(),
-		confirmed_at: Utc::now(),
-		superseded_by: None,
-		inherited_provenance: vec![kept].into(),
-		erased_at: None,
-		cleared_at: None,
-		cleared_by: None,
-	};
-	Amendment::objects()
-		.insert_with_executor(&mut *tx, &amendment)
+	let learned = source(&mut tx).await.unwrap();
+	let mut newest = episode(
+		&mut tx,
+		&job(scope.clone(), "topics/release.md"),
+		[learned].into(),
+		"Tag after the build",
+	)
+	.await
+	.unwrap();
+	newest.metadata.0["summary"] = json!("newest episode");
+	Document::objects()
+		.save_with_executor(&mut *tx, &newest)
 		.await
 		.unwrap();
+	let mut amendment = confirmation(&mut tx, &parts[1], "Sign off", kept).await;
 	let listed = job(scope.clone(), INDEX_PATH);
 	for confirmed in [true, false] {
 		if !confirmed {
@@ -1261,10 +1260,13 @@ async fn a_confirmation_on_a_later_part_shows_on_the_first_one_at_once(
 			.save_with_executor(&mut *tx, &parts[1])
 			.await
 			.unwrap();
-		refresh_canonical(&mut tx, &parts[1]).await.unwrap();
+		refresh_canonical(&mut tx, &parts[1], None).await.unwrap();
 		rebuild_index(&mut tx, TENANT, &scope).await.unwrap();
 		let row = active(&mut tx, &listed).await.unwrap().body;
 		assert_eq!(row.contains("[Verified] Sign off"), confirmed, "{row}");
+		// The cleared wording is gone from the summary as well.
+		assert_eq!(row.contains("Sign off"), confirmed, "{row}");
+		assert_eq!(row.contains("newest episode"), !confirmed, "{row}");
 		assert!(!row.contains("part2"), "{row}");
 	}
 	let first = documents(&mut tx, TENANT, vec![parts[0].id])
@@ -1273,8 +1275,207 @@ async fn a_confirmation_on_a_later_part_shows_on_the_first_one_at_once(
 		.pop()
 		.unwrap();
 	assert_eq!(first.verification, "unverified");
-	// Its index row repeated the wording, so erasing the source reaches it.
-	assert!(sources(&mut tx, &first).await.unwrap().contains(&kept));
+	// Its index row repeated both, so erasing one of the sources reaches it.
+	assert_eq!(
+		sources(&mut tx, &first).await.unwrap(),
+		[kept, learned].into()
+	);
+}
+
+/// A confirmation in force on the section `checks` of `doc`.
+async fn confirmation(
+	tx: &mut Tx,
+	doc: &Document,
+	wording: &str,
+	from: ProvenanceRef,
+) -> Amendment {
+	let amendment = Amendment {
+		id: Uuid::new_v4(),
+		tenant: TENANT.into(),
+		document: ForeignKeyField::new(),
+		document_id: doc.id,
+		stable_section_id: "checks".into(),
+		exact_wording: wording.into(),
+		applicability: "production".into(),
+		author_subject: "alice".into(),
+		confirmed_by: "alice".into(),
+		confirmed_at: Utc::now(),
+		superseded_by: None,
+		inherited_provenance: vec![from].into(),
+		erased_at: None,
+		cleared_at: None,
+		cleared_by: None,
+	};
+	Amendment::objects()
+		.insert_with_executor(&mut **tx, &amendment)
+		.await
+		.unwrap();
+	amendment
+}
+
+/// A person confirms a section without changing it. The section existed before,
+/// so it stays as an ordinary edit once only the confirmation is withdrawn.
+#[rstest]
+#[tokio::test]
+async fn a_section_outlives_the_source_of_its_confirmation(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let target = job(scope.clone(), "topics/release.md");
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let edited = source(&mut tx).await.unwrap();
+	let created = Address {
+		tenant: TENANT,
+		scope: &scope,
+		path: &DocumentPath::parse(&target.path).unwrap(),
+	}
+	.create(
+		&mut *tx,
+		DocumentKind::Topic,
+		"Release",
+		&block("checks", "Run checks"),
+		Audit {
+			editor_kind: "agent",
+			reason: "policy",
+			idempotency_key: "create",
+		},
+	)
+	.await
+	.unwrap();
+	record(&mut tx, &created, None, &[edited].into())
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+
+	// The next synthesis reads the confirmation together with a new episode.
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let mut shown = active(&mut tx, &target).await.unwrap();
+	let person = source(&mut tx).await.unwrap();
+	let amendment = confirmation(&mut tx, &shown, "Run checks", person).await;
+	shown.metadata.0["confirmed"] = json!({amendment.id.to_string():amendment.stable_section_id});
+	Document::objects()
+		.save_with_executor(&mut *tx, &shown)
+		.await
+		.unwrap();
+	let learned = source(&mut tx).await.unwrap();
+	episode(&mut tx, &target, [learned].into(), "Tag after the build")
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let shown = active(&mut tx, &target).await.unwrap();
+	assert_eq!(shown.verification, "verified");
+	assert_eq!(
+		sources(&mut tx, &shown).await.unwrap(),
+		[edited, person, learned].into()
+	);
+
+	withdraw(&mut tx, TENANT, person.source_id, Kind::Deletion)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let rebuilt = active(&mut tx, &target).await.unwrap();
+	assert!(
+		rebuilt.body.contains(&block("checks", "Run checks")),
+		"{}",
+		rebuilt.body
+	);
+	assert_eq!(rebuilt.verification, "unverified");
+	assert_eq!(
+		sources(&mut tx, &rebuilt).await.unwrap(),
+		[edited, learned].into()
+	);
+}
+
+/// The body of a revoked document can hold withdrawn text.
+#[test]
+fn a_revoked_document_gives_back_only_listed_edits_with_sources() {
+	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let mut doc = Address {
+		tenant: TENANT,
+		scope: &scope,
+		path: &DocumentPath::parse("topics/release.md").unwrap(),
+	}
+	.row(
+		DocumentKind::Topic,
+		"Release",
+		&block("checks", "withdrawn text"),
+	);
+	doc.revoked = true;
+	let from: Sources = [ProvenanceRef {
+		source_id: Uuid::new_v4(),
+		source_revision: 1,
+		grant_id: None,
+	}]
+	.into();
+	let kept: Edit = ("2026-12-23".into(), "- kept".into(), from.clone());
+	let unproven: Edit = ("2026-12-23".into(), "- unproven".into(), Sources::new());
+	let edits = json!([kept, unproven]);
+	for (metadata, wanted) in [
+		(json!({"processed":doc.revision}), vec![]),
+		(json!({"processed":doc.revision, "edits":null}), vec![]),
+		(json!({"processed":doc.revision - 1, "edits":edits}), vec![]),
+		(json!({"edited":doc.revision, "edits":edits}), vec![]),
+		(json!({"processed":doc.revision, "edits":edits}), vec![kept]),
+	] {
+		doc.metadata = metadata.clone().into();
+		assert_eq!(stored_edits(&doc, &from).unwrap(), wanted, "{metadata}");
+	}
+}
+
+/// An edit of one topic writes the index again while a source of another topic is
+/// being withdrawn. Neither side may wait for the other one.
+#[rstest]
+#[tokio::test]
+async fn an_index_is_written_while_a_source_of_another_topic_is_withdrawn(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let index = job(scope.clone(), INDEX_PATH);
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let mut refs = vec![];
+	for path in ["topics/edited.md", "topics/leaving.md"] {
+		let from = source(&mut tx).await.unwrap();
+		episode(&mut tx, &job(scope.clone(), path), [from].into(), "note")
+			.await
+			.unwrap();
+		refs.push(from);
+	}
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+
+	let mut edit = pool.begin(&tenant).await.unwrap();
+	let mut withdrawal = pool.begin(&tenant).await.unwrap();
+	let doc = active(&mut edit, &job(scope.clone(), "topics/edited.md"))
+		.await
+		.unwrap();
+	lock_topic(&mut edit, &doc, true).await.unwrap();
+	fences::hold_exclusively(&mut withdrawal, TENANT, "memory_sources", refs[1].source_id)
+		.await
+		.unwrap();
+	// The new index rows name the source that the withdrawal holds.
+	tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		rebuild_index(&mut edit, TENANT, &scope),
+	)
+	.await
+	.expect("the edit must not wait for the withdrawal")
+	.unwrap();
+	edit.commit().await.unwrap();
+	withdraw(&mut withdrawal, TENANT, refs[1].source_id, Kind::Deletion)
+		.await
+		.unwrap();
+	withdrawal.commit().await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let listed = active(&mut tx, &index).await.unwrap().body;
+	assert!(listed.contains("topics/edited.md"), "{listed}");
+	assert!(!listed.contains("topics/leaving.md"), "{listed}");
 }
 
 #[rstest]

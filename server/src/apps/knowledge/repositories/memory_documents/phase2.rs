@@ -21,7 +21,7 @@ use aidash_domain::{
 			ProvenanceRef, SourceRevocationKind as Kind,
 		},
 		dreaming::{
-			MAX_TOPIC_HINTS, TopicHint, excerpt_from_body, normalize_slug, parse_index_hints,
+			MAX_TOPIC_HINTS, TopicHint, excerpt_from_body, index_hints, normalize_slug,
 			sanitize_summary, sanitize_title,
 		},
 		edit::{block, statements},
@@ -157,19 +157,26 @@ pub(crate) async fn scope_topic_hints(
 	let refs: Vec<ProvenanceRef> = rows.iter().map(|(_, r)| *r).collect();
 	let authority = Authority::load(tx, tenant, &refs, false).await?;
 	let audience = Audience::new(scope, subjects);
-	let mut readable = String::new();
-	let mut sources = Sources::new();
-	for entry in parse_index_entries(&body) {
-		let refs = entry_provenance(&entry, &rows);
-		if audience.may_read(&authority, &refs) {
-			readable.push_str(&entry.text);
-			readable.push('\n');
-			sources.extend(refs);
-		}
-	}
+	let entries: Vec<_> = parse_index_entries(&body)
+		.into_iter()
+		.map(|entry| {
+			let refs = entry_provenance(&entry, &rows);
+			(entry, refs)
+		})
+		.filter(|(_, refs)| audience.may_read(&authority, refs))
+		.collect();
+	// Only the rows that become hints reach the model.
+	let (topics, sources): (Vec<_>, Vec<_>) = index_hints(
+		entries
+			.iter()
+			.map(|(entry, refs)| (entry.text.as_str(), refs)),
+		MAX_TOPIC_HINTS,
+	)
+	.into_iter()
+	.unzip();
 	Ok(Hints {
-		topics: parse_index_hints(&readable, MAX_TOPIC_HINTS),
-		sources,
+		topics,
+		sources: sources.into_iter().flatten().copied().collect(),
 	})
 }
 
@@ -185,17 +192,47 @@ pub(crate) fn confirmed_sections(doc: &Document) -> BTreeMap<Uuid, String> {
 fn stored_edits(doc: &Document, refs: &Sources) -> Result<Vec<Edit>> {
 	let meta = &doc.metadata.0;
 	let processed = meta["processed"] == doc.revision;
-	let date = doc.updated_at.date_naive().to_string();
-	Ok(match (meta["edits"].is_array(), processed) {
-		(true, true) => serde_json::from_value(meta["edits"].clone())?,
-		// The rest of this body was rendered from other inputs.
-		(true, false) => {
-			let prior = serde_json::from_value(meta["edits"].clone())?;
-			synthesis::amended(prior, &date, &doc.body, refs)
+	let listed = meta["edits"].is_array();
+	if doc.revoked {
+		// The body can hold withdrawn text. Only what the withdrawal left in the
+		// list, with sources of its own, may be used again.
+		if !listed || !processed {
+			return Ok(vec![]);
 		}
-		(false, true) => vec![],
-		(false, false) => vec![(date, doc.body.clone(), refs.clone())],
-	})
+		let mut edits: Vec<Edit> = serde_json::from_value(meta["edits"].clone())?;
+		edits.retain(|(_, _, from)| !from.is_empty());
+		return Ok(edits);
+	}
+	let date = doc.updated_at.date_naive().to_string();
+	Ok(
+		match (listed, processed || meta["edited"] == doc.revision) {
+			(true, true) => serde_json::from_value(meta["edits"].clone())?,
+			// The rest of this body was rendered from other inputs.
+			(true, false) => {
+				let prior = serde_json::from_value(meta["edits"].clone())?;
+				synthesis::amended(prior, &date, &doc.body, refs)
+			}
+			(false, true) => vec![],
+			(false, false) => vec![(date, doc.body.clone(), refs.clone())],
+		},
+	)
+}
+
+/// The edits of a topic document before `memory_amend` changes it, each section
+/// and line on its own.
+pub(crate) async fn edits(tx: &mut Tx, doc: &Document) -> Result<Vec<Edit>> {
+	let refs = sources(tx, doc).await?;
+	Ok(synthesis::separate(stored_edits(doc, &refs)?))
+}
+
+/// Store the edits with the new body. What this change left alone keeps its own
+/// sources, so a later withdrawal takes away only what rests on it. `refs` are
+/// the sources of the change.
+pub(crate) fn keep_edits(doc: &mut Document, prior: Vec<Edit>, refs: &Sources) {
+	let date = Utc::now().date_naive().to_string();
+	let edits = synthesis::amended(prior, &date, &doc.body, refs);
+	doc.metadata.0["edits"] = json!(edits);
+	doc.metadata.0["edited"] = json!(doc.revision);
 }
 
 /// Whether a withdrawal revoked this topic document and left the edits on it
@@ -250,8 +287,14 @@ pub(crate) async fn topic_parts(tx: &mut Tx, doc: &Document) -> Result<Vec<Docum
 /// Bring the first part of a topic in line with every direction in force, on any
 /// of its parts. The index shows only that part, so without this a confirmation
 /// on a later part would stay invisible, and a cleared one would stay listed,
-/// until the next sweep. The caller holds the locks of [`lock_topic`].
-pub(crate) async fn refresh_canonical(tx: &mut Tx, doc: &Document) -> Result<()> {
+/// until the next sweep. Without any direction the summary comes from the newest
+/// episode again, then from `proposed`, then from the text. The caller holds the
+/// locks of [`lock_topic`] with the index.
+pub(crate) async fn refresh_canonical(
+	tx: &mut Tx,
+	doc: &Document,
+	proposed: Option<&str>,
+) -> Result<()> {
 	let parts = topic_parts(tx, doc).await?;
 	let confirmed: Vec<Uuid> = parts
 		.iter()
@@ -274,21 +317,39 @@ pub(crate) async fn refresh_canonical(tx: &mut Tx, doc: &Document) -> Result<()>
 		return Ok(());
 	};
 	let known = sources(tx, &first).await?;
-	if let Some(newest) = newest {
+	let (summary, from) = if let Some(newest) = newest {
 		first.verification = "verified".into();
-		if let Some(summary) = sanitize_summary(&newest.exact_wording) {
-			first.metadata.0["summary"] = json!(summary);
-			// The row now repeats this wording, so it follows its sources too.
-			let missing = newest
-				.inherited_provenance
-				.0
-				.into_iter()
-				.filter(|r| !known.contains(r))
-				.collect();
-			record(tx, &first, None, &missing).await?;
+		let from = newest.inherited_provenance.0.into_iter().collect();
+		(sanitize_summary(&newest.exact_wording), from)
+	} else {
+		if first.verification == "verified" {
+			first.verification = "unverified".into();
 		}
-	} else if first.verification == "verified" {
-		first.verification = "unverified".into();
+		// The stored summary is the wording that nobody confirms any more.
+		if let Some(meta) = first.metadata.0.as_object_mut() {
+			meta.remove("summary");
+		}
+		let job = Job {
+			tenant: first.tenant.clone(),
+			scope: scope(&first)?,
+			path: root(&first),
+		};
+		match gather(tx, &job).await?.summary {
+			Some((summary, from)) => (Some(summary), from),
+			None => (
+				proposed
+					.and_then(sanitize_summary)
+					.or_else(|| excerpt_from_body(&first.body)),
+				Sources::new(),
+			),
+		}
+	};
+	if let Some(summary) = summary {
+		first.metadata.0["summary"] = json!(summary);
+		// The row now repeats this text, so it follows its sources too. A
+		// withdrawal of one of them that is under way still finds it, because
+		// it looks for documents again once it has the lock of the index.
+		record(tx, &first, None, &(&from - &known)).await?;
 	}
 	first.metadata.0["verification"] = json!(first.verification);
 	first.updated_at = Utc::now();
@@ -522,7 +583,9 @@ struct Input {
 	// one carries the sources of the document it came from.
 	title: String,
 	title_sources: Sources,
+	// The summary of the newest episode, and the one that the topic had before.
 	summary: Option<(String, Sources)>,
+	topic_summary: Option<(String, Sources)>,
 	verified_summary: Option<(DateTime<Utc>, String, Sources)>,
 	contributing_nodes: BTreeSet<String>,
 	procedure_like: bool,
@@ -575,6 +638,16 @@ impl Input {
 	fn summarize(&mut self, meta: &Value, sources: &Sources) {
 		if let Some(summary) = meta["summary"].as_str().and_then(sanitize_summary) {
 			self.summary = Some((summary, sources.clone()));
+		}
+	}
+	/// Every part repeats the summary, but only the first one is kept current.
+	fn summarize_topic(&mut self, doc: &Document, sources: &Sources) {
+		if (self.topic_summary.is_none() || is_canonical(doc))
+			&& let Some(summary) = doc.metadata.0["summary"]
+				.as_str()
+				.and_then(sanitize_summary)
+		{
+			self.topic_summary = Some((summary, sources.clone()));
 		}
 	}
 	/// The latest confirmed wording across every document of the topic.
@@ -660,15 +733,17 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 			}
 		}
 		if awaits_rebuild(&doc) {
-			let mut kept = stored_edits(&doc, &Sources::new())?;
-			if tenant_dreaming {
-				let mut shareable = vec![];
-				for edit in kept {
-					if candidates::sources_shareable(tx, &job.tenant, &edit.2).await? {
-						shareable.push(edit);
-					}
+			// Another source of these edits can be withdrawn by now.
+			let mut kept = vec![];
+			for edit in stored_edits(&doc, &Sources::new())? {
+				let usable = if tenant_dreaming {
+					candidates::sources_shareable(tx, &job.tenant, &edit.2).await?
+				} else {
+					admit(tx, &job.tenant, &edit.2, subject(&job.scope), false).await?
+				};
+				if usable {
+					kept.push(edit);
 				}
-				kept = shareable;
 			}
 			input.read.extend(kept.iter().flat_map(|(_, _, refs)| refs));
 			edits.push((doc.id, kept));
@@ -721,9 +796,7 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 				if input.title.is_empty() {
 					input.retitle(doc.title.clone(), &refs);
 				}
-				if input.summary.is_none() {
-					input.summarize(meta, &refs);
-				}
+				input.summarize_topic(&doc, &refs);
 				edits.push((doc.id, stored_edits(&doc, &refs)?));
 			}
 		}
@@ -765,7 +838,7 @@ async fn confirm(
 		if !in_force(&a) {
 			continue;
 		}
-		let mut refs: Sources = a.inherited_provenance.0.iter().copied().collect();
+		let refs: Sources = a.inherited_provenance.0.iter().copied().collect();
 		if !admit(tx, &job.tenant, &refs, subject(&job.scope), false).await? {
 			continue;
 		}
@@ -776,12 +849,13 @@ async fn confirm(
 			.remove(&a.id)
 			.unwrap_or((Some(a.document_id), a.stable_section_id));
 		let mut confirmed_on = a.confirmed_at.date_naive().to_string();
+		let mut text_sources = refs.clone();
 		if let Some((_, edits)) = edits.iter_mut().find(|(id, _)| Some(*id) == holder)
 			&& let Some((date, content, from)) = synthesis::take_section(edits, &section)
 		{
 			if content == a.exact_wording {
 				confirmed_on = date;
-				refs.extend(from);
+				text_sources = from;
 			} else {
 				// Not what the person confirmed, so it stays an ordinary edit.
 				edits.push((date, block(&section, &content), from));
@@ -794,6 +868,7 @@ async fn confirm(
 			wording: a.exact_wording,
 			applicability: a.applicability,
 			sources: refs,
+			text_sources,
 		});
 	}
 	Ok(())
@@ -896,19 +971,20 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 		}
 		let meta = &doc.metadata.0;
 		if waiting || covered_nodes.contains(&node_name) {
-			if let Some(edits) = meta["edits"].as_array()
-				&& !edits.is_empty()
-			{
+			let mut edits = vec![];
+			if meta["edits"].is_array() {
+				for edit in stored_edits(&doc, &refs)? {
+					if candidates::sources_shareable(tx, &job.tenant, &edit.2).await? {
+						edits.push(edit);
+					}
+				}
+			}
+			if !edits.is_empty() {
 				input.contributing_nodes.insert(node_name);
 				if !waiting {
 					input.read.extend(&refs);
 				}
-				for edit in edits {
-					let (_, text, edit_refs): (String, String, Sources) =
-						serde_json::from_value(edit.clone())?;
-					if !candidates::sources_shareable(tx, &job.tenant, &edit_refs).await? {
-						continue;
-					}
+				for (_, text, edit_refs) in edits {
 					input.read.extend(&edit_refs);
 					for text in statements(&text) {
 						note_text_signals(input, None, text);
@@ -928,8 +1004,8 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 		if input.title.is_empty() {
 			input.retitle(doc.title.clone(), &refs);
 		}
-		if input.summary.is_none() {
-			input.summarize(meta, &refs);
+		if input.topic_summary.is_none() {
+			input.summarize_topic(&doc, &refs);
 		}
 		let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
 		let run = serde_json::from_value(meta["origin_run_id"].clone())?;

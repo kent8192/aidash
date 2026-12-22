@@ -838,7 +838,7 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 /// A conflict found after the job left its first transaction: rows it read
 /// there changed while it was away from the database (ADR 0224). The next
 /// attempt reads them again and replays any recorded model answer.
-const CHANGED_DURING_CALL: &str = "memory_sources_changed_during_call";
+pub(crate) const CHANGED_DURING_CALL: &str = "memory_sources_changed_during_call";
 
 /// A claimed job's way into the database around its provider calls
 /// (ADR 0224). The read transaction takes the Thread's shared lock first
@@ -1400,7 +1400,9 @@ async fn execute(
 						_ => return Err(Error::Conflict("versioned memory source changed".into())),
 					}
 					scope.writing().await?;
-					if let Some(episode) = input.checked_episode(scope.lease, bank).await? {
+					let authorized = if let Some(episode) =
+						input.checked_episode(scope.lease, bank).await?
+					{
 						units::current(
 							scope.lease,
 							bank.thread,
@@ -1419,7 +1421,12 @@ async fn execute(
 								),
 								&rationale,
 							)
-							.await?;
+							.await?
+					} else {
+						std::collections::BTreeMap::from([(*part, result.facts)])
+					};
+					for (part, facts) in authorized {
+						scope.store_source_facts(source, part, &facts).await?;
 					}
 				}
 				Input::Observation { source, .. } | Input::ManagedObservation { source, .. } => {

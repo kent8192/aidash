@@ -218,12 +218,17 @@ pub(super) async fn commit(
 			// This part repeats the topic's title and summary, so it also
 			// inherits their sources. Withdrawing one of them must reach it.
 			page.sources.extend(&input.title_sources);
-			let summary = match (&input.verified_summary, &input.summary) {
-				(Some((_, summary, sources)), _) | (None, Some((summary, sources))) => {
+			let confirmed = input
+				.verified_summary
+				.as_ref()
+				.map(|(_, text, from)| (text, from));
+			let plain = input.summary.as_ref().or(input.topic_summary.as_ref());
+			let summary = match confirmed.or(plain.map(|(text, from)| (text, from))) {
+				Some((summary, sources)) => {
 					page.sources.extend(sources);
 					Some(summary.clone())
 				}
-				(None, None) => excerpt_from_body(&page.body),
+				None => excerpt_from_body(&page.body),
 			};
 			let mut doc = next(
 				job,
