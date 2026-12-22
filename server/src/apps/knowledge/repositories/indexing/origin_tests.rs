@@ -753,6 +753,103 @@ async fn a_prepared_embedding_is_refused_when_its_generated_agent_stops_before_t
 	.await;
 }
 
+/// The Agent stops after the approval and before the transaction that charges.
+#[rstest]
+#[tokio::test]
+async fn a_reservation_decides_again_in_the_transaction_that_charges(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	use crate::apps::execution::generation::repositories::embedding::Approval;
+	use aidash_application::ports::generation::embedding::GenerationEmbeddingRepository as _;
+
+	// Arrange
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let origin = Origin::new(store, thread).await;
+	let spec = json!({
+		"enabled": true,
+		"template": {
+			"id": "generated", "version": "1.0.0", "kind": "agent",
+			"name": {"en": "Generated"}, "description": {"en": "Fixture"}, "config": {}
+		},
+		"permissions": {},
+		"limits": {},
+		"approval_required": false,
+		"embedding": {"provider": reference("e"), "calls_per_agent": 1, "call_budget": 1},
+	});
+	let request = origin.generated_agent("ACTIVE", spec).await;
+	run_owner(run_root(async |outside: &mut OutsideTx| {
+		let scope = TenancyScope::tenant(TENANT).unwrap();
+		let run: aidash_domain::Run = crate::database::query_as(
+			&Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(origin.run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(origin.store.pool.in_scope_with(outside, &scope))
+		.await
+		.unwrap();
+		let (authority, config) = crate::authorization::execution::with_run_access(
+			outside,
+			&origin.store,
+			&run.metadata(),
+			true,
+			async |access| {
+				let role = definition(
+					&mut Lease::Inherited(access),
+					TENANT,
+					&reference("e"),
+					"embedding",
+				)
+				.await?;
+				let config: EmbeddingConfig = serde_json::from_value(role.config)?;
+				Ok((access.pinned(&origin.store.pool)?, config))
+			},
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		let repository = crate::bootstrap::generation_embedding_repository(
+			&origin.store,
+			scope.clone(),
+			Approval {
+				authorities: vec![authority],
+				config,
+				optional: false,
+			},
+		);
+		let attempt = aidash_domain::generation::embedding::Attempt {
+			id: Uuid::now_v7(),
+			thread,
+			origin: crate::generation::embedding::Origin::Query(Some(origin.run)),
+			provider: reference("e"),
+			request_bytes: 5,
+		};
+		// The approval holds: only the missing budget of this fixture refuses.
+		let current = repository.reserve_all(outside, &[request], &attempt).await;
+		assert!(matches!(
+			current,
+			Err(aidash_application::Error::Invalid(_))
+		));
+
+		// Act
+		let sql = Query::update()
+			.table(Alias::new("generation_requests"))
+			.value_expr(Alias::new("status"), Expr::value("STOPPED"))
+			.and_where(Expr::col("id").eq(Expr::value(request)))
+			.to_string(PostgresQueryBuilder);
+		execute(&origin.store, &sql).await;
+		let stopped = repository.reserve_all(outside, &[request], &attempt).await;
+
+		// Assert
+		assert!(matches!(stopped, Err(aidash_application::Error::Forbidden)));
+		assert_eq!(open(), 0);
+	}))
+	.await;
+}
+
 /// The generation policy refuses the embedding only after the memory call was
 /// admitted. Nothing was sent, so the operation keeps its call allowance.
 #[rstest]

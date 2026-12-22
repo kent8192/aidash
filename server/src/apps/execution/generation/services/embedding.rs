@@ -1,6 +1,7 @@
 //! HTTP and worker embedding callers share the application authority and accounting flow.
 use crate::{
-	Result, authorization::access::PinnedAuthority, semantic::EmbeddingConfig, store::Store,
+	Result, apps::execution::generation::repositories::embedding::Approval,
+	authorization::access::PinnedAuthority, semantic::EmbeddingConfig, store::Store,
 };
 use aidash_application::{OutsideTx, generation::embedding as application};
 use aidash_domain::semantic::EmbeddingInput;
@@ -12,8 +13,8 @@ pub(crate) use application::{Origin, Reservation};
 
 /// `tenancy` is the scope of the reservation: the Tenant whose bank or Run
 /// asks for the embedding, which holds even when no origin lease applies.
-/// Each authority is checked in its own short transaction before the
-/// reservation opens one.
+/// Each authority is checked in its own short transaction, which keeps a denial
+/// on record. The reservation decides again in the transaction that charges.
 #[allow(clippy::too_many_arguments)] // The optional arm keeps the same origin and scope.
 pub(crate) fn reserve_many<'a>(
 	outside: &'a mut OutsideTx,
@@ -35,7 +36,13 @@ pub(crate) fn reserve_many<'a>(
 			outside,
 			approved,
 			Arc::new(crate::bootstrap::generation_embedding_repository(
-				store, tenancy,
+				store,
+				tenancy,
+				Approval {
+					authorities: authorities.iter().map(|&pinned| pinned.clone()).collect(),
+					config: config.clone(),
+					optional,
+				},
 			)),
 			thread,
 			input,

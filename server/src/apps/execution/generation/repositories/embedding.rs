@@ -7,10 +7,13 @@ use crate::{
 		},
 		identity::repositories::catalog::NativeCatalog,
 	},
+	authorization::access::PinnedAuthority,
+	database::native::Transaction,
 };
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
 	Result,
+	generation::embedding::{authorize_for_search, charged},
 	ports::{
 		catalog::CatalogScope,
 		generation::{
@@ -26,6 +29,7 @@ use aidash_domain::{
 		requests::Request,
 	},
 	registry::EntityRef,
+	semantic::EmbeddingConfig,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -119,7 +123,52 @@ impl GenerationLive for NativeEmbeddingAuthority<'_> {
 	}
 }
 
+/// Who a reservation was approved for, to decide it again where it charges.
+pub(crate) struct Approval {
+	pub authorities: Vec<PinnedAuthority>,
+	pub config: EmbeddingConfig,
+	pub optional: bool,
+}
+impl Approval {
+	/// Refuse in `tx` unless every authority still approves exactly `requests`
+	/// and `provider`.
+	async fn require(
+		&self,
+		tx: &mut Transaction,
+		deployment: &str,
+		requests: &[Uuid],
+		provider: &EntityRef,
+	) -> crate::Result<()> {
+		let mut approved = vec![];
+		for authority in &self.authorities {
+			let decided = authority
+				.within(tx, |access| {
+					let deployment = deployment.to_owned();
+					let config = self.config.clone();
+					let optional = self.optional;
+					Box::pin(async move {
+						authorize_for_search(
+							&mut crate::bootstrap::generation_embedding_authority_scope(access),
+							&deployment,
+							&config,
+							optional,
+						)
+						.await
+						.map_err(Into::into)
+					})
+				})
+				.await?;
+			approved.extend(decided);
+		}
+		match charged(approved, deployment)? {
+			Some((current, ancestors)) if current == *provider && ancestors == requests => Ok(()),
+			_ => Err(Error::Forbidden),
+		}
+	}
+}
+
 pub(crate) struct NativeEmbeddingRepository {
+	pub approval: Approval,
 	pub pool: crate::database::native::Pool,
 	/// The Tenant scope of the requests this repository reserves.
 	pub scope: TenancyScope,
@@ -152,12 +201,19 @@ impl GenerationEmbeddingRepository for NativeEmbeddingRepository {
 			request_bytes: attempt.request_bytes,
 		};
 		self.pool
-			.scoped_with(outside, &self.scope, async |tx| {
-				for request in requests {
-					GenerationBudget::charge_embedding(tx.as_mut(), *request).await?;
-					GenerationEmbeddingUsage::reserve(tx.as_mut(), *request, &usage).await?;
-				}
-				Ok(())
+			.scoped_boxed(outside, &self.scope, move |tx, _within| {
+				Box::pin(async move {
+					// The approval ended with its lease, and the caller sends to
+					// the provider as soon as this commits.
+					self.approval
+						.require(tx, &self.node_id, requests, &attempt.provider)
+						.await?;
+					for request in requests {
+						GenerationBudget::charge_embedding(tx.as_mut(), *request).await?;
+						GenerationEmbeddingUsage::reserve(tx.as_mut(), *request, &usage).await?;
+					}
+					Ok(())
+				})
 			})
 			.await
 			.map_err(Into::into)

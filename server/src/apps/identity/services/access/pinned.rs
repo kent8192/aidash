@@ -15,6 +15,7 @@ use uuid::Uuid;
 /// It holds no transaction, policy snapshot or earlier decision, so having one
 /// permits nothing (ADR 0234). Every [`Self::scoped`] call checks the credential
 /// binding, locks the current policy and credential, and decides again.
+#[derive(Clone)]
 pub(crate) struct PinnedAuthority {
 	pool: Pool,
 	wire: Option<Wire>,
@@ -60,6 +61,52 @@ impl PinnedAuthority {
 		self.identity.tenancy()
 	}
 
+	/// Work as the caller this authority was pinned from.
+	fn resume(&self, access: &mut Access) {
+		access.node = self.node.clone();
+		access.node_address = self.node_address.clone();
+		access.subjects = self.subjects.clone();
+		access.context = self.context.clone();
+		access.environment = self.environment.clone();
+		access.read_run = self.read_run;
+		access.read_grant = self.read_grant;
+		access.approved_catalog = self.approved_catalog.clone();
+		// Confines the catalog to `approved_catalog`. The lease it was admitted
+		// under has ended, so every admission takes its own locks.
+		access.inherited_lease = true;
+		access.lease_ended = true;
+	}
+
+	/// Run `work` under this authority in the caller's transaction, which must
+	/// be in the Tenant of its subject. The policy, credential and sign-in are
+	/// checked now and stay locked until `tx` ends. After an error `tx` can
+	/// only be rolled back, which also discards the denial.
+	pub(crate) async fn within<T>(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		work: impl for<'a> FnOnce(&'a mut Access) -> BoxFuture<'a, Result<T>>,
+	) -> Result<T> {
+		if tx
+			.scope()
+			.and_then(|scope| scope.tenant_name())
+			.is_none_or(|tenant| tenant.as_str() != self.identity.tenant)
+		{
+			return Err(crate::Error::Forbidden);
+		}
+		let snapshot = self.identity.lock_with_mode(tx, false).await?;
+		let mut access = Access::borrow(
+			tx,
+			&self.node_id,
+			self.wire.clone(),
+			&self.identity,
+			snapshot,
+		);
+		self.resume(&mut access);
+		let value = work(&mut access).await?;
+		access.finish_borrow().await?;
+		Ok(value)
+	}
+
 	/// Run `work` under this authority in one transaction of its own. It
 	/// commits, or rolls back and keeps the denials, before this returns.
 	pub(crate) fn scoped<'o, T: Send + 'o>(
@@ -78,18 +125,7 @@ impl PinnedAuthority {
 				super::Proof::Now { exclusive: false },
 			)
 			.await?;
-			access.node = self.node.clone();
-			access.node_address = self.node_address.clone();
-			access.subjects = self.subjects.clone();
-			access.context = self.context.clone();
-			access.environment = self.environment.clone();
-			access.read_run = self.read_run;
-			access.read_grant = self.read_grant;
-			access.approved_catalog = self.approved_catalog.clone();
-			// Confines the catalog to `approved_catalog`. The lease it was admitted
-			// under has ended, so every admission takes its own locks.
-			access.inherited_lease = true;
-			access.lease_ended = true;
+			self.resume(&mut access);
 			Ok(Some(access))
 		});
 		let scoped = Access::scoped_boxed(outside, setup, work);

@@ -1997,8 +1997,10 @@ pub(crate) fn generation_embedding_authority_scope(
 pub(crate) fn generation_embedding_repository(
 	store: &Store,
 	scope: aidash_application::tenancy::TenancyScope,
+	approval: crate::apps::execution::generation::repositories::embedding::Approval,
 ) -> crate::apps::execution::generation::repositories::embedding::NativeEmbeddingRepository {
 	crate::apps::execution::generation::repositories::embedding::NativeEmbeddingRepository {
+		approval,
 		pool: store.pool.clone(),
 		scope,
 		node_id: store.deployment.to_string(),

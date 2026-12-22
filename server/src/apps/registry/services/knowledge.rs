@@ -29,7 +29,7 @@ pub(crate) async fn embed_before_registration(
 	let mut pinned: Option<Entry> = None;
 	let mut vectors = Vec::with_capacity(images.len());
 	for image in images {
-		let (entry, config, thread, tenancy, approved) =
+		let (entry, config, thread, tenancy, authority) =
 			crate::authorization::access::Access::scoped(
 				outside,
 				store,
@@ -66,15 +66,8 @@ pub(crate) async fn embed_before_registration(
 						return Err(Error::Forbidden);
 					}
 					let tenancy = access.tenancy()?;
-					let approved = aidash_application::generation::embedding::authorize(
-						&mut crate::bootstrap::generation_embedding_authority_scope(access),
-						store.deployment.as_str(),
-						&config,
-					)
-					.await?
-					.into_iter()
-					.collect::<Vec<_>>();
-					Ok((entry, config, thread, tenancy, approved))
+					let authority = access.pinned(&store.pool)?;
+					Ok((entry, config, thread, tenancy, authority))
 				},
 			)
 			.await?;
@@ -82,15 +75,16 @@ pub(crate) async fn embed_before_registration(
 			media_type: &image.media_type,
 			bytes: &image.bytes,
 		};
-		let reservation = aidash_application::generation::embedding::reserve_approved(
+		let reservation = crate::generation::embedding::reserve_many(
 			outside,
-			approved,
-			std::sync::Arc::new(crate::bootstrap::generation_embedding_repository(
-				store, tenancy,
-			)),
+			&[&authority],
+			store,
+			tenancy,
 			thread,
+			&config,
 			input,
 			crate::generation::embedding::Origin::Reference,
+			false,
 		)
 		.await?;
 		if pinned.as_ref().is_some_and(|previous| previous != &entry) {
