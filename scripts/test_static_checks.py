@@ -1741,6 +1741,54 @@ class TaskIsolationTests(unittest.TestCase):
         ):
             self.assertIn(expected, joined)
 
+    def test_rejects_imported_aliased_borrowed_and_generic_forms(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-runtime/src/imported.rs",
+            "use tokio::{select as race, spawn, task};\n"
+            "use futures_util::{future::join_all as all, stream::FuturesUnordered as Unordered};\n"
+            "use aidash_application::task_group::try_spawn_independent_root as fresh;\n"
+            "pub use aidash_application::task_group::try_spawn_independent_root;\n"
+            "async fn run(jobs: &mut JoinSet<()>, handle: &tokio::runtime::Handle) {\n"
+            "  race! { _ = a() => {} }\n"
+            "  all(vec![]).await;\n"
+            "  spawn(async {});\n"
+            "  task::spawn(async {});\n"
+            "  jobs.spawn(async {});\n"
+            "  handle.spawn(async {});\n"
+            "  try_spawn_independent_root::<()>(|_| {}, CleanupOwner::None, None, |_| Box::pin(async {}));\n"
+            "  let _ = task::spawn_blocking(|| ()).await;\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/pools.rs",
+            "async fn run(store: &Store, source: &Pool) {\n"
+            "  store.control_pool.begin(&scope).await;\n"
+            "  store.recovery_pool.begin_serializable(&scope).await;\n"
+            "  let home = store.control_pool.clone();\n"
+            "  home.begin(&scope).await;\n"
+            "  source.begin(&scope).await;\n"
+            "}\n",
+        )
+        joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
+        for line, kind in (
+            (2, "mux"),
+            (3, "independent-root"),
+            (4, "independent-root"),
+            (6, "mux"),
+            (7, "mux"),
+            (8, "raw-spawn"),
+            (9, "raw-spawn"),
+            (10, "raw-spawn"),
+            (11, "raw-spawn"),
+            (12, "independent-root"),
+        ):
+            self.assertIn(f"imported.rs:{line}: forbidden {kind}", joined)
+        self.assertNotIn("imported.rs:13:", joined)
+        for line in (2, 3, 5, 6):
+            self.assertIn(f"pools.rs:{line}: forbidden tx-owner", joined)
+
     def test_ignores_tests_comments_and_strings(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
@@ -1996,9 +2044,19 @@ class BlockingIoTests(unittest.TestCase):
             "  Ok(())\n"
             "}\n",
         )
+        # The caller evaluates every argument of a wrapper but the deferred one.
+        tree.write(
+            "enterprise/auth/src/eager.rs",
+            "async fn run(path: PathBuf) {\n"
+            "  tokio::task::spawn_blocking(consume(std::fs::read(&path))).await;\n"
+            "  tokio::task::spawn_blocking(move || std::fs::read(path)).await;\n"
+            "}\n",
+        )
         errors = self.check(tree, allowlist={})
         for line in (5, 6, 7, 8, 9, 10, 11, 12, 13):
             self.assertIn(f"server/src/bad.rs:{line}: synchronous file I/O", errors)
+        self.assertIn("enterprise/auth/src/eager.rs:2: synchronous file I/O", errors)
+        self.assertNotIn("enterprise/auth/src/eager.rs:3:", errors)
         self.assertIn("inside async code at run", errors)
 
     def test_allows_spawn_blocking_sync_fns_async_fs_and_types(self):

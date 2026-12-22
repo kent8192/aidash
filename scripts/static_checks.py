@@ -2132,6 +2132,7 @@ TASK_RAW_SPAWN_RE = re.compile(
     r"|\b(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*(?:(?:try_)?current\s*\(\s*\)\s*\.\s*)?spawn\s*\("
     r"|\bJoinSet\s*::\s*spawn\s*\("
 )
+_TASK_BORROW_RE = r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?"
 _TASK_LOCK_WRAPPER_RE = (
     r"(?:(?:[\w:]+::)?(?:Arc|Mutex|RwLock|RefCell|Box|Option)\s*<\s*)*"
 )
@@ -2152,7 +2153,9 @@ TASK_JOINSET_BIND_RE = re.compile(
     + _TASK_LOCK_NEW_RE
     + r"(?:tokio\s*::\s*task\s*::\s*)?JoinSet\s*::"
     r"|\b([a-zA-Z_]\w*)\s*:\s*"
+    + _TASK_BORROW_RE
     + _TASK_LOCK_WRAPPER_RE
+    + _TASK_BORROW_RE
     + r"(?:tokio\s*::\s*task\s*::\s*)?JoinSet\b"
 )
 TASK_HANDLE_BIND_RE = re.compile(
@@ -2161,16 +2164,34 @@ TASK_HANDLE_BIND_RE = re.compile(
     + r"(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*(?:try_)?current\s*\("
     r"|\blet\s+Ok\s*\(\s*([a-zA-Z_]\w*)\s*\)\s*=\s*(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*try_current\s*\("
     r"|\b([a-zA-Z_]\w*)\s*:\s*"
+    + _TASK_BORROW_RE
     + _TASK_LOCK_WRAPPER_RE
+    + _TASK_BORROW_RE
     + r"(?:tokio\s*::\s*runtime\s*::\s*)?Handle\b"
 )
 TASK_OUTSIDE_TX_ROOT_RE = re.compile(r"\bOutsideTx\s*::\s*with_root\b")
-TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\btry_spawn_independent_root\s*\(")
+# Every mention but its definition: a call may carry type arguments, or the
+# function may be passed on as a value.
+TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\btry_spawn_independent_root\b")
+_TASK_BEGIN_RE = r"\s*\.\s*begin(?:_serializable|_with_isolation)?\s*\("
 TASK_TX_OWNER_RE = re.compile(
-    r"\b(?:[\w.]*\bpool)\s*\.\s*begin(?:_serializable)?\s*\("
+    r"\b(?:[a-zA-Z_]\w*_pool|pool|connection|conn)\s*\.\s*begin(?:_serializable|_with_isolation)?\s*\("
+    r"|\bself\s*\.\s*begin(?:_serializable|_with_isolation)?\s*\((?:[^,()]|\([^()]*\))*\)"
     r"|\.\s*connection\s*\(\s*\)\s*\.\s*begin(?:_with_isolation)?\s*\("
     r"|\b(?:NativeAccess|Access|Lease)\s*::\s*begin\w*\s*\("
 )
+# A pool under another name: a local bound to a pool, or a `Pool` parameter or field.
+TASK_POOL_BIND_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*&?\s*(?:mut\s+)?[\w.]*\b(?:\w+_)?pool"
+    r"(?:\s*\.\s*clone\s*\(\s*\))?\s*;"
+    r"|\b([a-zA-Z_]\w*)\s*:\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?(?:\w+\s*::\s*)*Pool\b"
+)
+TASK_USE_RE = re.compile(r"\b(pub(?:\s*\([^)]*\))?\s+)?use\s+(?:::\s*)?([^;]+);")
+TASK_MUX_MACROS = frozenset({"select", "join", "try_join"})
+TASK_MUX_FUNCTIONS = frozenset(
+    {"join_all", "try_join_all", "select_all", "join", "try_join", "select"}
+)
+TASK_MUX_TYPES = frozenset({"FuturesUnordered", "FuturesOrdered"})
 TASK_ALLOW_MARKER_RE = re.compile(r"//\s*allow-same-task-mux\b(.*)$")
 
 
@@ -2403,9 +2424,49 @@ def _line_comments_outside_tests(raw, wo_unstripped):
     return comments
 
 
+def _task_isolation_import_hits(wo):
+    """Return (extra hits, `use` spans): names that an import renames or shortens.
+
+    `use tokio::spawn;` and `use tokio::select as race;` leave no path at the
+    call for the plain patterns to match. An alias or a re-export of the
+    independent root is refused where it is declared, because later uses would
+    not name it.
+    """
+    hits, use_spans = [], []
+    macros, functions, spawns, spawn_modules = set(), set(), set(), set()
+    for statement in TASK_USE_RE.finditer(wo):
+        use_spans.append(statement.span())
+        for path, local in _expand_use_tree(statement.group(2)):
+            item = path[-1]
+            if item == "try_spawn_independent_root" and (statement.group(1) or local != item):
+                hits.append(("independent-root", statement.start(), f"use {item} as {local}"))
+            if path in (("tokio", "spawn"), ("tokio", "task", "spawn")):
+                spawns.add(local)
+            elif path == ("tokio", "task") or (path == ("tokio",) and local != "tokio"):
+                spawn_modules.add(local)
+            elif path[0] in ("tokio", "futures", "futures_util") and local != item:
+                if item in TASK_MUX_TYPES:
+                    hits.append(("mux", statement.start(), f"use {item} as {local}"))
+                elif item in TASK_MUX_MACROS and len(path) == 2:
+                    macros.add(local)
+                elif item in TASK_MUX_FUNCTIONS:
+                    functions.add(local)
+    for kind, names, pattern in (
+        ("mux", macros, r"(?<![:\w])(?:{})\s*!"),
+        ("mux", functions, r"(?<![:\w.])(?:{})\s*(?:::\s*<[^()]*>\s*)?\("),
+        ("raw-spawn", spawns, r"(?<![:\w.])(?<!fn\s)(?:{})\s*(?:::\s*<[^()]*>\s*)?\("),
+        ("raw-spawn", spawn_modules, r"(?<![:\w.])(?:{})\s*::\s*spawn\s*\("),
+    ):
+        if names:
+            call = re.compile(pattern.format("|".join(sorted(map(re.escape, names)))))
+            for match in call.finditer(wo):
+                hits.append((kind, match.start(), re.sub(r"\s+", " ", match.group(0))))
+    return hits, use_spans
+
+
 def _scan_task_isolation_hits(wo):
     """Return {(site, kind): [(line, snippet), ...]} for one test-stripped Rust file."""
-    raw_hits = []
+    raw_hits, use_spans = _task_isolation_import_hits(wo)
     for match in TASK_MUX_RE.finditer(wo):
         raw_hits.append(("mux", match.start(), re.sub(r"\s+", " ", match.group(0))))
     spawn_ends = set()
@@ -2438,9 +2499,20 @@ def _scan_task_isolation_hits(wo):
     for match in TASK_OUTSIDE_TX_ROOT_RE.finditer(wo):
         raw_hits.append(("outside-tx-root", match.start(), match.group(0)))
     for match in TASK_INDEPENDENT_ROOT_RE.finditer(wo):
-        raw_hits.append(("independent-root", match.start(), re.sub(r"\s+", " ", match.group(0))))
+        if not any(start <= match.start() < end for start, end in use_spans):
+            raw_hits.append(("independent-root", match.start(), match.group(0)))
+    begin_ends = set()
     for match in TASK_TX_OWNER_RE.finditer(wo):
+        begin_ends.add(match.end())
         raw_hits.append(("tx-owner", match.start(), re.sub(r"\s+", " ", match.group(0))))
+    pools = {m.group(1) or m.group(2) for m in TASK_POOL_BIND_RE.finditer(wo)}
+    if pools:
+        begin_re = re.compile(
+            r"\b(?:self\s*\.\s*)?(?:" + "|".join(sorted(map(re.escape, pools))) + r")" + _TASK_BEGIN_RE
+        )
+        for match in begin_re.finditer(wo):
+            if match.end() not in begin_ends:
+                raw_hits.append(("tx-owner", match.start(), re.sub(r"\s+", " ", match.group(0))))
 
     if not raw_hits:
         return {}
@@ -2555,13 +2627,6 @@ def check_task_isolation(root, allowlist=None):
 
 
 BLOCKING_IO_ALLOWLIST_FILE = "scripts/blocking_io_allowlist.json"
-BLOCKING_IO_SCAN_ROOTS = (
-    "server/src",
-    "crates/aidash-application/src",
-    "crates/aidash-harness/src",
-    "crates/aidash-runtime/src",
-    "crates/aidash-integrations/src",
-)
 BLOCKING_IO_PREFILTER = re.compile(r"\bfs\b|\btempfile\b")
 BLOCKING_IO_CATEGORIES = frozenset({"startup", "legacy-followup"})
 # Paths that must isolate all blocking file I/O structurally; the allowlist
@@ -2708,12 +2773,40 @@ def _balanced_end(text, open_index, opener, closer):
     return len(text)
 
 
+# A closure, or the plain path of a function.
+BLOCKING_DEFERRED_ARGUMENT = re.compile(r"\s*(?:(?:move\s*)?\||(?:\w+\s*::\s*)*\w+\s*\Z)")
+
+
+def _call_arguments(text, open_paren):
+    """Yield the (start, end) of every argument of the call that opens at `open_paren`."""
+    close = _balanced_end(text, open_paren, "(", ")") - 1
+    depth, start, index = 0, open_paren + 1, open_paren + 1
+    while index < close:
+        ch = text[index]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "|" and depth == 0 and not text[start:index].replace("move", "").strip():
+            # Commas between closure parameters do not end the argument.
+            index = text.find("|", index + 1, close)
+            if index == -1:
+                break
+        elif ch == "," and depth == 0:
+            yield start, index
+            start = index + 1
+        index += 1
+    if text[start:close].strip():
+        yield start, close
+
+
 def _execution_context_spans(wo, wrapper_calls=BLOCKING_WRAPPER_CALL):
     """Return [(kind, start, end)] where kind is async, sync or blocking.
 
     `async fn` bodies, `async` blocks and async closures run on a runtime
-    worker; plain `fn` bodies do not; arguments of `spawn_blocking(` (and
-    approved offload helpers) run on the blocking pool.
+    worker; plain `fn` bodies do not. Of the arguments of `spawn_blocking(` (and
+    approved offload helpers) only a closure, or a function passed by name, runs
+    on the blocking pool: every other argument is evaluated by the caller.
     """
     spans = []
     segment_start = 0
@@ -2733,7 +2826,9 @@ def _execution_context_spans(wo, wrapper_calls=BLOCKING_WRAPPER_CALL):
             segment_start = index + 1
     for match in wrapper_calls.finditer(wo):
         open_paren = match.end() - 1
-        spans.append(("blocking", open_paren, _balanced_end(wo, open_paren, "(", ")")))
+        for start, end in _call_arguments(wo, open_paren):
+            if BLOCKING_DEFERRED_ARGUMENT.match(wo, start, end):
+                spans.append(("blocking", start, end))
     return spans
 
 
@@ -2918,7 +3013,7 @@ def check_blocking_io(root, allowlist=None):
         allowlist, load_errors = _load_blocking_io_allowlist(root)
         errors.extend(load_errors)
     matched = set()
-    for rel, path in rust_files_under(root, *BLOCKING_IO_SCAN_ROOTS):
+    for rel, path in rust_files_under(root, *_task_isolation_scan_roots(root)):
         if is_test_rs(rel):
             continue
         raw = path.read_text()

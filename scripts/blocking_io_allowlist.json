@@ -85,6 +85,20 @@
       "count": 2,
       "category": "startup",
       "reason": "In-process Runner mTLS test fixture writes its throwaway certificate folder once at construction; never used by a serving Deployment."
+    },
+    {
+      "path": "enterprise/auth/src/apps/authentication/server/grpc.rs",
+      "site": "serve_on",
+      "count": 3,
+      "category": "startup",
+      "reason": "Reads the gRPC server's certificate, key and client CA once before it accepts connections."
+    },
+    {
+      "path": "enterprise/auth/src/bin/manage.rs",
+      "site": "mod native::run",
+      "count": 1,
+      "category": "startup",
+      "reason": "The import-legacy management command reads its input file once; the process serves nothing."
     }
   ]
 }
