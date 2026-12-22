@@ -89835,5 +89835,110 @@
     "query_parameters": [],
     "source": "server/src/apps/tenant_apps/views.rs",
     "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "time-zone-mine",
+    "path": "/api/tenants/{tenant}/time-zone/mine",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TimeZones": {
+            "description": "The signed-in person's time zones in one Tenant.",
+            "properties": {
+              "effective": {
+                "description": "The person's own zone, else the Tenant's default.",
+                "type": "string"
+              },
+              "own": {
+                "description": "The person's own IANA zone; absent until one is recorded.",
+                "type": ["string", "null"]
+              },
+              "tenant_default": {
+                "description": "The Tenant's default zone; UTC when nobody has set it.",
+                "type": "string"
+              }
+            },
+            "required": ["own", "tenant_default", "effective"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TimeZones"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/time_zones.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "time-zone-set-mine",
+    "path": "/api/tenants/{tenant}/time-zone/mine",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TimeZones": {
+            "description": "The signed-in person's time zones in one Tenant.",
+            "properties": {
+              "effective": {
+                "description": "The person's own zone, else the Tenant's default.",
+                "type": "string"
+              },
+              "own": {
+                "description": "The person's own IANA zone; absent until one is recorded.",
+                "type": ["string", "null"]
+              },
+              "tenant_default": {
+                "description": "The Tenant's default zone; UTC when nobody has set it.",
+                "type": "string"
+              }
+            },
+            "required": ["own", "tenant_default", "effective"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TimeZones"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/time_zones.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "tenants-time-zone",
+    "path": "/api/tenants/{tenant}/time-zone",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TenantTimeZone": {
+            "description": "The Tenant's default zone after a change.",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "time_zone": {
+                "type": "string"
+              }
+            },
+            "required": ["name", "time_zone"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TenantTimeZone"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/time_zones.rs",
+    "uuid_parameters": []
   }
 ]
