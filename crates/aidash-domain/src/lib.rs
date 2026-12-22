@@ -1,6 +1,7 @@
 //! Business models, authorization rules, and state invariants.
 pub mod accounts;
 pub mod agent_plugin;
+pub mod agent_result;
 pub mod app_api;
 pub mod approval_rules;
 pub mod browser;

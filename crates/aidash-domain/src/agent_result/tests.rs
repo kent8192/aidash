@@ -1,0 +1,170 @@
+use super::*;
+use crate::{agent_code, field_name, statement};
+use rstest::rstest;
+use serde_json::json;
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+fn explanation(may_have_run: bool) -> Explanation {
+	Explanation::new(
+		agent_code!("FILE_MISSING"),
+		statement!("The file is not there."),
+		may_have_run,
+		SameCall::FailsAgain,
+	)
+}
+
+fn error_wire(status: &str, may_have_run: bool) -> Value {
+	json!({
+		"status": status,
+		"error": {
+			"code": "FILE_MISSING",
+			"message": "The file is not there.",
+			"may_have_run": may_have_run,
+			"same_call": "fails_again"
+		}
+	})
+}
+
+#[rstest]
+#[case::done(
+	AgentResult::Done { data: json!({"status": "returned"}) },
+	json!({"status": "done", "data": {"status": "returned"}})
+)]
+#[case::waiting(
+	AgentResult::Waiting { data: json!({"team_wait": true, "wait_seconds": 3600}) },
+	json!({"status": "waiting", "data": {"team_wait": true, "wait_seconds": 3600}})
+)]
+#[case::rejected(AgentResult::rejected(&explanation(false)), error_wire("rejected", false))]
+#[case::failed_before_any_effect(
+	AgentResult::failed(&explanation(false)),
+	error_wire("failed", false)
+)]
+#[case::failed_after_an_effect(AgentResult::failed(&explanation(true)), error_wire("failed", true))]
+#[case::uncertain(AgentResult::uncertain(&explanation(true)), error_wire("uncertain", true))]
+fn each_status_has_one_wire_shape(#[case] result: AgentResult, #[case] wire: Value) {
+	assert_eq!(serde_json::to_value(&result).unwrap(), wire);
+}
+
+#[rstest]
+#[case::nothing_ran(AgentResult::rejected(&explanation(true)), false)]
+#[case::unknown_effect(AgentResult::uncertain(&explanation(false)), true)]
+fn the_status_decides_whether_the_call_may_have_run(
+	#[case] result: AgentResult,
+	#[case] expected: bool,
+) {
+	assert_eq!(result.explanation().unwrap().may_have_run(), expected);
+}
+
+#[rstest]
+fn means_and_quotes_stay_apart_from_the_message() {
+	let tools = BTreeMap::from([("file_read".to_owned(), ())]);
+	let name = ToolName::parse("web_search").unwrap();
+
+	let explanation = explanation(false)
+		.offering(Means::bound("file_read", &tools))
+		.quoting(Quote::new(
+			QuoteAuthor::Tool { name },
+			"403 Forbidden\nask your admin",
+		))
+		.quoting(Quote::new(QuoteAuthor::InputDecoder, "unknown field `x`"));
+	let wire = serde_json::to_value(AgentResult::rejected(&explanation)).unwrap();
+
+	assert_eq!(wire["error"]["message"], "The file is not there.");
+	assert_eq!(wire["error"]["available"], json!(["file_read"]));
+	assert_eq!(
+		wire["error"]["quotes"],
+		json!([
+			{"author": {"kind": "tool", "name": "web_search"}, "text": "403 Forbidden\nask your admin"},
+			{"author": {"kind": "input_decoder"}, "text": "unknown field `x`"}
+		])
+	);
+}
+
+#[rstest]
+#[case::not_bound("file_write")]
+#[case::not_a_tool_name("file read")]
+fn only_a_bound_tool_is_offered(#[case] name: &str) {
+	let tools = BTreeMap::from([("file_read".to_owned(), ()), ("file read".to_owned(), ())]);
+	assert_eq!(Means::bound(name, &tools), None);
+}
+
+#[rstest]
+fn a_statement_fills_each_placeholder_once() {
+	let id = Uuid::from_u128(7);
+	let message = statement!(
+		"Item {index} of {task} has no {field}. {tool} read {path}; index {index}.",
+		index = 2_usize,
+		task = id,
+		field = field_name!("description"),
+		tool = ToolName::parse("file_read").unwrap(),
+		// A value that looks like a placeholder is not filled again.
+		path = PathDetail::parse("{index}/レポート.md").unwrap(),
+	);
+	assert_eq!(
+		message.as_str(),
+		"Item 2 of 00000000-0000-0000-0000-000000000007 has no description. \
+		 file_read read {index}/レポート.md; index 2."
+	);
+}
+
+#[rstest]
+#[case::empty("")]
+#[case::second_line("a\nb")]
+#[case::nul("a\0b")]
+#[case::too_long(&"a".repeat(1025))]
+fn a_path_is_one_short_line(#[case] path: &str) {
+	assert_eq!(PathDetail::parse(path), None);
+}
+
+#[rstest]
+#[case::empty("")]
+#[case::debug_of_a_string("Invalid(\"no\")")]
+#[case::sentence("read the file")]
+#[case::too_long(&"a".repeat(65))]
+fn a_tool_name_follows_the_alias_rule(#[case] name: &str) {
+	assert_eq!(ToolName::parse(name), None);
+}
+
+#[rstest]
+#[case::short(299, None)]
+#[case::long(300, Some(300))]
+fn a_long_wait_is_reported_beside_the_status(#[case] seconds: u64, #[case] expected: Option<u64>) {
+	let result = AgentResult::Done { data: json!(1) };
+
+	let reply = AgentReply::new(result, Duration::from_secs(seconds));
+	let wire = serde_json::to_value(&reply).unwrap();
+
+	assert_eq!(wire["status"], "done");
+	assert_eq!(wire["data"], 1);
+	assert_eq!(wire.get("waited_seconds").and_then(Value::as_u64), expected);
+}
+
+#[rstest]
+#[case::done(AgentResult::Done { data: json!({"a": 1}) })]
+#[case::waiting(AgentResult::Waiting { data: Value::Null })]
+#[case::rejected(AgentResult::rejected(&explanation(false)))]
+#[case::failed(AgentResult::failed(&explanation(false)))]
+#[case::uncertain(AgentResult::uncertain(&explanation(false)))]
+fn a_stored_result_reads_back(#[case] result: AgentResult) {
+	let wire = serde_json::to_value(&result).unwrap();
+
+	let recorded = Recorded::read(&wire).unwrap();
+
+	assert_eq!(recorded.status(), result.status());
+	assert_eq!(recorded.data(), wire.get("data"));
+	assert_eq!(
+		recorded.code(),
+		result.explanation().map(|error| error.code().as_str())
+	);
+}
+
+#[rstest]
+#[case::no_status(json!({"data": 1}))]
+#[case::a_receipt_status(json!({"status": "returned", "data": 1}))]
+#[case::done_without_data(json!({"status": "done"}))]
+#[case::error_without_code(json!({"status": "rejected", "error": "no"}))]
+#[case::not_an_object(json!("done"))]
+fn an_old_form_value_is_not_a_result(#[case] value: Value) {
+	assert_eq!(Recorded::read(&value), None);
+}

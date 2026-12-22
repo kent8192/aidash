@@ -1,0 +1,167 @@
+//! What an Agent reads about a tool call (#2199).
+//!
+//! Every result has one of five statuses. Aidash's own words are [`Statement`]s, which only
+//! compile-time text and typed details can build. Words from outside are [`Quote`]s.
+//!
+//! This is what the model reads. What the Run does next is
+//! [`ToolContinuation`](crate::ToolContinuation)'s alone.
+// A new variant must be given its own text or meaning, never fall into another's.
+#![deny(clippy::wildcard_enum_match_arm)]
+
+mod explanation;
+mod recorded;
+mod statement;
+
+pub use explanation::{AgentCode, Explain, Explanation, Means, Quote, QuoteAuthor, SameCall};
+pub use recorded::Recorded;
+pub use statement::{
+	Detail, FieldName, PathDetail, Statement, StaticText, ToolName, check_template,
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::Duration;
+
+/// A call that waited this long or longer says how long it waited.
+pub const REPORTED_WAIT: Duration = Duration::from_secs(300);
+
+/// The outcome of a tool call.
+///
+/// The three error variants are built by [`rejected`](Self::rejected),
+/// [`failed`](Self::failed) and [`uncertain`](Self::uncertain), which take only an error that
+/// explains itself:
+///
+/// ```
+/// use aidash_domain::{agent_code, statement};
+/// use aidash_domain::agent_result::{AgentResult, Explain, Explanation, SameCall};
+/// struct Lost;
+/// impl Explain for Lost {
+///     fn explain(&self) -> Explanation {
+///         let message = statement!("The file is not there.");
+///         Explanation::new(agent_code!("LOST"), message, false, SameCall::FailsAgain)
+///     }
+/// }
+/// let _ = AgentResult::rejected(&Lost);
+/// ```
+///
+/// ```compile_fail
+/// use aidash_domain::agent_result::AgentResult;
+/// struct Lost;
+/// let _ = AgentResult::rejected(&Lost);
+/// ```
+///
+/// Nor can a variant be written out, which would pass `may_have_run` by:
+///
+/// ```compile_fail
+/// use aidash_domain::{agent_code, statement};
+/// use aidash_domain::agent_result::{AgentResult, Explanation, SameCall};
+/// let message = statement!("The file is not there.");
+/// let error = Explanation::new(agent_code!("LOST"), message, true, SameCall::FailsAgain);
+/// let _ = AgentResult::Rejected { error };
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AgentResult {
+	Done {
+		data: Value,
+	},
+	/// `data` keeps the receipt fields the Run's continuation is decoded from.
+	Waiting {
+		data: Value,
+	},
+	/// Nothing ran. A refusal after which part of the call may have happened is
+	/// [`Failed`](Self::Failed) or [`Uncertain`](Self::Uncertain), never this.
+	#[non_exhaustive]
+	Rejected {
+		error: Explanation,
+	},
+	/// The call ran or was attempted, and is known not to have succeeded.
+	#[non_exhaustive]
+	Failed {
+		error: Explanation,
+	},
+	/// Whether the call took effect is unknown.
+	#[non_exhaustive]
+	Uncertain {
+		error: Explanation,
+	},
+}
+
+impl AgentResult {
+	pub fn rejected(error: &(impl Explain + ?Sized)) -> Self {
+		Self::Rejected {
+			error: error.explain().having_run(false),
+		}
+	}
+
+	pub fn failed(error: &(impl Explain + ?Sized)) -> Self {
+		Self::Failed {
+			error: error.explain(),
+		}
+	}
+
+	pub fn uncertain(error: &(impl Explain + ?Sized)) -> Self {
+		Self::Uncertain {
+			error: error.explain().having_run(true),
+		}
+	}
+
+	pub fn status(&self) -> AgentStatus {
+		match self {
+			Self::Done { .. } => AgentStatus::Done,
+			Self::Waiting { .. } => AgentStatus::Waiting,
+			Self::Rejected { .. } => AgentStatus::Rejected,
+			Self::Failed { .. } => AgentStatus::Failed,
+			Self::Uncertain { .. } => AgentStatus::Uncertain,
+		}
+	}
+
+	pub fn explanation(&self) -> Option<&Explanation> {
+		match self {
+			Self::Done { .. } | Self::Waiting { .. } => None,
+			Self::Rejected { error } | Self::Failed { error } | Self::Uncertain { error } => {
+				Some(error)
+			}
+		}
+	}
+}
+
+/// The `status` of an [`AgentResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+	Done,
+	Waiting,
+	Rejected,
+	Failed,
+	Uncertain,
+}
+
+/// A result as it is handed to the model, with the time the call waited when that is long.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AgentReply {
+	#[serde(flatten)]
+	result: AgentResult,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	waited_seconds: Option<u64>,
+}
+
+impl AgentReply {
+	pub fn new(result: AgentResult, waited: Duration) -> Self {
+		Self {
+			result,
+			waited_seconds: (waited >= REPORTED_WAIT).then_some(waited.as_secs()),
+		}
+	}
+
+	pub fn result(&self) -> &AgentResult {
+		&self.result
+	}
+
+	pub fn waited_seconds(&self) -> Option<u64> {
+		self.waited_seconds
+	}
+}
+
+#[cfg(test)]
+mod tests;
