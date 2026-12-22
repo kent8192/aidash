@@ -388,6 +388,62 @@ impl Controller {
 		}
 		renew(&dir, generation, deadline)
 	}
+	/// Refuse a request whose Pod generation is no longer the recorded one, or
+	/// was retired. The caller holds `task_lock`. A grown volume does not change
+	/// the owner, and its size is recorded apart from the placement.
+	pub(crate) fn still_placed(&self, b: &V) -> Reply<()> {
+		if b["placement"].is_null() {
+			return Ok(());
+		}
+		let mut wanted = b["placement"].clone();
+		let dir = self
+			.global_root
+			.join("task-pods")
+			.join(id(&wanted["pod_id"])?);
+		let generation = positive(&wanted["pod_generation"])?;
+		let mut current = load(&dir.join("placement.json"))?;
+		for p in [&mut wanted, &mut current] {
+			if let Some(capacity) = p.get_mut("capacity").and_then(V::as_object_mut) {
+				capacity.remove("storage_bytes");
+			}
+		}
+		if current != wanted
+			|| load(&dir.join("retired.json"))?
+				.as_u64()
+				.is_some_and(|last| last >= generation)
+			|| !load(&dir.join(allocation(&wanted)).join("retire.json"))?.is_null()
+		{
+			return Err(stale());
+		}
+		Ok(())
+	}
+	/// The deadline of the placement's lease; an ended lease is refused.
+	pub(crate) fn open_lease(&self, b: &V) -> Reply<u64> {
+		let p = &b["placement"];
+		let file = self
+			.global_root
+			.join("task-pods")
+			.join(id(&p["pod_id"])?)
+			.join(format!("lease-{}.json", positive(&p["pod_generation"])?));
+		load(&file)?
+			.as_u64()
+			.filter(|&end| end > now())
+			.ok_or_else(stale)
+	}
+	/// Recheck the owner right before a receipt says that it holds the Pod: the
+	/// server may have retired the generation while the Pod was examined.
+	pub(crate) async fn confirm_allocation(&self, b: &V) -> Reply<()> {
+		if b["placement"].is_null() {
+			return Ok(());
+		}
+		let _lock = self.task_lock.lock().await;
+		self.still_placed(b)?;
+		// A Warm Pod has no Task and no lease.
+		if !b["placement"]["task_id"].is_null() {
+			self.open_lease(b)?;
+		}
+		Ok(())
+	}
 	fn placements(&self) -> Reply<Vec<(PathBuf, V)>> {
 		let dir = self.root.join("task-pods");
 		if !dir.exists() {
@@ -585,6 +641,8 @@ impl Controller {
 	}
 	async fn pool(&self, r: &V) -> Reply<V> {
 		let _lock = self.execution_lock.lock().await;
+		// A Task that takes this Warm Pod writes the same marker.
+		let marking = self.task_lock.lock().await;
 		let dir = self.task_folder(r)?;
 		let generation = positive(&r["generation"])?;
 		let space = id(&r["scratch_space_id"])?;
@@ -600,6 +658,7 @@ impl Controller {
 			return Err(stale());
 		}
 		if r["action"] == "retire" {
+			drop(marking);
 			if last >= generation {
 				return Ok(json!({"retired":true}));
 			}
@@ -627,6 +686,7 @@ impl Controller {
 		body["scratch_space_id"] = space.into();
 		body["placement"] = json!({"pod_id":r["pod_id"],"layer_id":r["pod_id"],"scratch_space_id":space,"pod_generation":generation,"task_id":null,"task_generation":null,"manifest_bytes":2,"base_manifest":hex::encode(Sha256::digest(b"{}"))});
 		store(&marker, &body["placement"])?;
+		drop(marking);
 		self.execution_scope(&body)?.ensure_pod(&body).await?;
 		Ok(json!({"accepted":true}))
 	}
@@ -1067,7 +1127,11 @@ impl Controller {
 							base_transfer::chunk(&dir, &r)?.into()
 						}
 					}
-					"layer/checkpoint" if r.get("checkpoint").is_some() => {
+					// `inspect_only` and `snapshot` ask about an archive kept on the
+					// Runner. Everything else streams the volume (ADR 0217).
+					"layer/checkpoint"
+						if r["inspect_only"] != true && r.get("snapshot").is_none() =>
+					{
 						return self.stream_layer_checkpoint(&r).await;
 					}
 					_ if route.starts_with("layer/") => self.layer(&r, route).await?,

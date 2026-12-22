@@ -1,7 +1,7 @@
 use super::*;
 use kube_transport::KubeTransport;
 use serde_json::Value;
-use std::{path::PathBuf, sync::OnceLock};
+use std::{collections::HashSet, path::PathBuf, sync::OnceLock};
 use tokio::sync::Mutex;
 
 type Lock = Arc<Mutex<()>>;
@@ -22,6 +22,8 @@ pub struct Controller {
 	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
 	pub(crate) storage_samples: Arc<std::sync::Mutex<HashMap<(String, u64), Value>>>,
 	pub(crate) observations: Arc<std::sync::Mutex<task_pods::ObservationState>>,
+	/// Names of the reader Pods that a request in this process still uses.
+	pub(crate) layer_readers: Arc<std::sync::Mutex<HashSet<String>>>,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 	verified: Arc<tokio::sync::OnceCell<bool>>,
 }
@@ -51,6 +53,7 @@ impl Controller {
 			resolved_image_source,
 			storage_samples: Default::default(),
 			observations: Arc::new(std::sync::Mutex::new(task_pods::ObservationState::new())),
+			layer_readers: Default::default(),
 			sessions: Default::default(),
 			verified: Default::default(),
 		}
