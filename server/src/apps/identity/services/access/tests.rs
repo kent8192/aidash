@@ -289,6 +289,32 @@ async fn publisher_checks_use_local_worker_facts_and_restore_the_reader_environm
 	);
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_reopened_authority_decides_in_the_posture_it_was_saved_in(mut access: Access) {
+	let grant = Uuid::new_v4();
+	access.read_grant = Some(grant);
+	access.durable_audit = true;
+	let posture = access.posture();
+	// A saved authority reopens as a worker's.
+	access.environment = json!({"node_id":"aidash://home","transport":"worker"});
+	access.read_grant = None;
+	access.durable_audit = false;
+	let resource = access.resource("memory", "bank", json!({}));
+	let allowed = |access: &Access, action| {
+		let evaluation = access.evaluation("alice", &resource, action);
+		access.snapshot.bundle.evaluate(&evaluation).allowed
+	};
+	assert!(allowed(&access, "memory.write") && !allowed(&access, "memory.read"));
+
+	access.resume_posture(&posture).await.unwrap();
+
+	assert!(!allowed(&access, "memory.write"), "no worker authority");
+	assert!(allowed(&access, "memory.read"));
+	assert_eq!(access.read_grant, Some(grant), "reads stay recorded");
+	assert!(access.durable_audit);
+}
+
 /// A refusal that follows a Node that did not answer is that Node's silence;
 /// a refusal of this authority's own `require` stays a refusal (#751).
 #[rstest::rstest]
