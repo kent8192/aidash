@@ -32,7 +32,7 @@ pub use pilot::{
 	PilotEndpoints, PilotExit, PilotGate, PilotGateConfig, PilotGateEvent, PilotGateInput,
 	PilotGateStatus, PilotGateView, PilotInterventionReason, PilotRoute, PilotVerificationOutcome,
 	ProofSource, QueueAdmissionDecision, QueueConditions, QueueId, ReadPlaces, SampleProgress,
-	UnverifiableReason, UnverifiableWindow, VerificationAuthority,
+	SpaceBaseRead, UnverifiableReason, UnverifiableWindow, VerificationAuthority,
 };
 pub use record::{
 	AbandonedChildRecord, AdoptedVerdictRef, AttemptId, AuthorizedResume, CancelReason,

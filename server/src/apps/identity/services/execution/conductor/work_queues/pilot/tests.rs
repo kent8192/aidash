@@ -31,7 +31,7 @@ use aidash_domain::{
 	provenance::Audience,
 	settlement::{
 		AttemptId, BoundaryFailure, ContextFailureCode, DeliverableBinding, DeliverableId,
-		QueueAdmissionDecision, ReadPlaces, TaintTrigger,
+		QueueAdmissionDecision, ReadPlaces, SpaceBaseRead, TaintTrigger,
 	},
 	topology::{
 		ALL_PARTICIPANTS, QueueItemSpec,
@@ -1642,7 +1642,8 @@ fn a_file_of_another_task_belongs_to_the_result_that_hands_it_over(
 	});
 }
 
-/// A Space Base changes in place, so a proof covers only the version it read.
+/// A Space Base changes in place, so a proof covers only the one it read, also when
+/// the same version returns after others.
 #[rstest]
 fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) {
 	on_deep_stack(database, |database| async move {
@@ -1670,8 +1671,20 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 			panic!("a Run of the collector reads the result");
 		};
 		let places = &sample.result.as_ref().unwrap().files[0].places;
-		let from = |place: &DeliverableBinding, base: Option<&str>| {
+		let from = |place: &DeliverableBinding, base: Option<&SpaceBaseRead>| {
 			reader::read_places([Some(place)], base).unwrap()
+		};
+		let mut tx = card.env.begin().await;
+		let read = base_read(&card, &mut tx, space_id, &read).await;
+		assert!(read.position.is_some());
+		tx.commit().await.unwrap();
+		let other = SpaceBaseRead {
+			version: Sha256Digest::parse(&"b".repeat(64)).unwrap(),
+			..read.clone()
+		};
+		let earlier = SpaceBaseRead {
+			position: None,
+			..read.clone()
 		};
 		let copy = DeliverableBinding::ThreadAttachment {
 			deliverable_id: places[0].deliverable_id(),
@@ -1683,7 +1696,8 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 		for (proof, standing) in [
 			(from(&places[0], Some(&read)), Standing::Unchanged),
 			// Its content may have come or gone with the publication.
-			(from(&places[0], Some(&"b".repeat(64))), Standing::Busy),
+			(from(&places[0], Some(&other)), Standing::Busy),
+			(from(&places[0], Some(&earlier)), Standing::Busy),
 			(from(&places[0], None), Standing::Changed),
 			// The consumer read a copy it can no longer reach. The same version of
 			// the Base says nothing about the file that lies there.
@@ -1723,7 +1737,54 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 		);
 		tx.commit().await.unwrap();
 		publication.rollback().await.unwrap();
+
+		// Others publish Y and then X. The version is the one that was read again.
+		let mut tx = card.env.begin().await;
+		for content in [&b"page b"[..], b"page a"] {
+			let worked = task(&card.env, &mut tx, card.thread, None, "Another Fold").await;
+			let folded = Output {
+				place: Place::SpaceBase {
+					space_id,
+					path: "out/a.txt".into(),
+					unchanged_in: None,
+				},
+				..output(space_id, 1, "out/a.txt", content)
+			};
+			lineage::outputs::record_in(tx.as_mut(), &card.env.tenant, worked, None, &[folded])
+				.await
+				.unwrap();
+		}
+		let now = base_read(&card, &mut tx, space_id, read.version.as_str()).await;
+		assert!(now.position > read.position);
+		tx.commit().await.unwrap();
+		let mut tx = card.env.begin().await;
+		for (base, standing) in [(&read, Standing::Busy), (&now, Standing::Unchanged)] {
+			let proof = from(&places[0], Some(base));
+			assert_eq!(
+				reader
+					.standing_in(&mut tx, &sample, run, Some(&proof))
+					.await
+					.unwrap(),
+				standing
+			);
+		}
+		tx.commit().await.unwrap();
 	});
+}
+
+/// What a consumer reads now that finds `version` in the Space.
+async fn base_read(
+	card: &PilotCard,
+	tx: &mut native::Transaction,
+	space_id: Uuid,
+	version: &str,
+) -> SpaceBaseRead {
+	SpaceBaseRead {
+		version: Sha256Digest::parse(version).unwrap(),
+		position: lineage::outputs::last_space_file_in(tx.as_mut(), &card.env.tenant, space_id)
+			.await
+			.unwrap(),
+	}
 }
 
 /// Make `digest` the current version of the Base that the card's Thread mounts.
@@ -1828,13 +1889,14 @@ fn a_space_base_that_moves_between_two_files_is_read_as_one_version(
 			);
 		}
 		access.finish(Ok(())).await.unwrap();
-		let read = space.unwrap();
-		assert_eq!(read.digest(), Some(before.as_str()));
+		let read = space.unwrap().seen().unwrap().unwrap();
+		assert_eq!(read.version.as_str(), before.as_str());
 
 		let mut tx = card.env.begin().await;
-		for (digest, standing) in [(before, Standing::Busy), (after, Standing::Unchanged)] {
+		let after = base_read(&card, &mut tx, space_id, &after).await;
+		for (base, standing) in [(read, Standing::Busy), (after, Standing::Unchanged)] {
 			let proof =
-				reader::read_places(files.iter().map(|file| file.places.first()), Some(&digest))
+				reader::read_places(files.iter().map(|file| file.places.first()), Some(&base))
 					.unwrap();
 			assert_eq!(
 				reader
