@@ -1,11 +1,34 @@
 //! Who may report, confirm and waive a Deliverable Taint, and which Conductor
 //! hears about it (ADR 0253 Sections 3 and 5.5, #1510).
 
-use crate::{Result, database::native, store::Store};
+use super::{Access, plan};
+use crate::{
+	Error, Result,
+	apps::{
+		execution::repositories::settlement::terminal::attempt_in,
+		workspaces::repositories::{goals, lineage},
+	},
+	database::native,
+	store::Store,
+};
+use aidash_domain::{
+	ForbiddenReason, Run,
+	settlement::{
+		DeliverableBinding, DeliverableId, LineageGraph, NonEmptyReason, TaintDispute, TaintId,
+		TaintTarget, TaintWaiver, WaiverOperation,
+	},
+};
+use chrono::Utc;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use uuid::Uuid;
+
+/// Names the event that confirmed a dispute. One dispute is confirmed once.
+const CONFIRMATION_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0253_0000_7000_8000_0000_0000_0001);
 
 /// The Conductor Run that works on `root_task` now. A closed Root has none, so
 /// news about its Deliverables never writes to its Thread.
@@ -40,5 +63,374 @@ pub(crate) async fn wake_root(
 	let Some(conductor) = conductor_of_root(&mut **tx, root_task).await? else {
 		return Ok(());
 	};
+	let key = format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX);
 	super::work_queues::notify_run_caused(store, tx, conductor, text, key, None).await
+}
+
+/// The Root whose Deliverables `run` works with.
+async fn owning_root(access: &mut Access, run: &Run) -> Result<Uuid> {
+	let tenant = access.identity.tenant.clone();
+	lineage::owning_root_task_id_of_thread_in(&mut **access.tx, &tenant, run.thread_id)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			ForbiddenReason::ThreadVisibilityDenied,
+		))
+}
+
+/// The Root that `run` conducts now. Only its live Conductor decides about its
+/// Deliverables; the role is read in the transaction that records the decision.
+pub(super) async fn conducted_root(access: &mut Access, run: &Run) -> Result<Uuid> {
+	let root = owning_root(access, run).await?;
+	if run.agent_id != aidash_domain::tool::conductor::ID
+		|| conductor_of_root(&mut **access.tx, root).await? != Some(run.id)
+	{
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+	}
+	Ok(root)
+}
+
+fn conductor_name(run: &Run) -> String {
+	format!("conductor:{}", run.id)
+}
+
+fn reason(input: &Value) -> Result<NonEmptyReason> {
+	NonEmptyReason::parse(input["reason"].as_str().unwrap_or_default())
+		.map_err(|_| Error::Invalid("Give a reason.".into()))
+}
+
+/// The names under which a consumer knows one of its inputs.
+fn names_of(graph: &LineageGraph, id: DeliverableId) -> Vec<String> {
+	let mut names = vec![id.as_uuid().to_string()];
+	for binding in graph.bindings_for(id) {
+		names.extend(match binding {
+			DeliverableBinding::DriveVersion {
+				normalized_path, ..
+			} => Some(normalized_path.clone()),
+			DeliverableBinding::Folded { path, .. } => Some(path.clone()),
+			DeliverableBinding::ThreadAttachment { attachment_id, .. } => {
+				Some(attachment_id.to_string())
+			}
+			DeliverableBinding::WorkQueueDelivery { .. }
+			| DeliverableBinding::ConsumerVerified { .. }
+			| DeliverableBinding::OutsideVersion { .. } => None,
+		});
+	}
+	names.dedup();
+	names
+}
+
+/// The input of `inputs` that `wanted` names. A refusal lists what the caller
+/// was given, which it knows already.
+fn named_input(
+	graph: &LineageGraph,
+	inputs: &BTreeSet<DeliverableId>,
+	wanted: &str,
+) -> Result<DeliverableId> {
+	let wanted = wanted.trim().trim_end_matches('/');
+	let matches: Vec<DeliverableId> = inputs
+		.iter()
+		.copied()
+		.filter(|id| {
+			names_of(graph, *id)
+				.iter()
+				.any(|name| name.trim_start_matches('/') == wanted.trim_start_matches('/'))
+		})
+		.collect();
+	match matches.as_slice() {
+		[one] => Ok(*one),
+		[] if inputs.is_empty() => Err(Error::Invalid(
+			"No recorded input was handed to this Task. Tell the Conductor with topology_request."
+				.into(),
+		)),
+		_ => {
+			let known: Vec<String> = inputs
+				.iter()
+				.map(|id| names_of(graph, *id).join(" = "))
+				.collect();
+			Err(Error::Invalid(format!(
+				"Name exactly one of this Task's inputs: {}",
+				known.join("; ")
+			)))
+		}
+	}
+}
+
+/// `report_invalid_input`: a Participant disputes one input of its own current
+/// attempt. The report holds nobody and reaches the Conductor once.
+pub(crate) async fn report_invalid_input(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	input: &Value,
+	key: &str,
+) -> Result<Value> {
+	let root = owning_root(access, run).await?;
+	let tenant = access.identity.tenant.clone();
+	let task = goals::task(&mut **access.tx, run.task_id, false).await?;
+	let consumers = lineage::consumer_keys_in(&mut **access.tx, &tenant, root, &task).await?;
+	let graph = lineage::load_graph_in(&mut **access.tx, &tenant, root).await?;
+	let inputs: BTreeSet<DeliverableId> = consumers
+		.iter()
+		.flat_map(|consumer| graph.current_inputs(consumer))
+		.collect();
+	let deliverable_id = named_input(&graph, &inputs, input["input"].as_str().unwrap_or_default())?;
+	let attempt = attempt_in(&mut **access.tx, &task, Some(run.id))
+		.await?
+		.id()
+		.ok_or_else(|| Error::Conflict("This Task has no running attempt.".into()))?;
+	let dispute = TaintDispute {
+		dispute_id: Uuid::new_v5(&run.id, format!("invalid-input:{key}").as_bytes()),
+		deliverable_id,
+		reported_by_task: task.id.to_string(),
+		reported_by_attempt: attempt,
+		reason: reason(input)?,
+		reported_at: Utc::now(),
+	};
+	if lineage::record_dispute_in(&mut **access.tx, &tenant, root, &dispute).await? {
+		store
+			.event(
+				access.tx.native_mut(),
+				Some(run.thread_id),
+				"deliverable.input_disputed",
+				json!({
+					"dispute_id": dispute.dispute_id,
+					"deliverable_id": deliverable_id,
+					"task_id": task.id,
+					"run_id": run.id,
+				}),
+			)
+			.await?;
+		wake_root(
+			access.tx.native_mut(),
+			store,
+			root,
+			&format!(
+				"Task {:?} reports that its input {} is invalid: {}\nDispute {}. Nothing is held \
+				 until you confirm it with taint_confirm.",
+				task.title,
+				names_of(&graph, deliverable_id).join(" = "),
+				dispute.reason.as_str(),
+				dispute.dispute_id,
+			),
+			format!("taint-dispute:{}", dispute.dispute_id),
+		)
+		.await?;
+	}
+	Ok(json!({"dispute_id": dispute.dispute_id, "deliverable_id": deliverable_id}))
+}
+
+/// `taint_confirm`: the Conductor turns a report into a Deliverable Taint. The
+/// next pass over each Work Queue holds its unstarted consumers.
+pub(crate) async fn confirm(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	input: &Value,
+) -> Result<Value> {
+	let root = conducted_root(access, run).await?;
+	let dispute_id: Uuid = serde_json::from_value(input["dispute_id"].clone())
+		.map_err(|_| Error::Invalid("Name the dispute_id of the report.".into()))?;
+	let tenant = access.identity.tenant.clone();
+	let record = lineage::confirm_dispute_in(
+		&mut **access.tx,
+		&tenant,
+		root,
+		Uuid::new_v5(&CONFIRMATION_NAMESPACE, dispute_id.as_bytes()),
+		dispute_id,
+		&conductor_name(run),
+		&reason(input)?,
+		Utc::now(),
+	)
+	.await?;
+	store
+		.event(
+			access.tx.native_mut(),
+			Some(run.thread_id),
+			"deliverable.taint_confirmed",
+			json!({
+				"taint_id": record.taint_id,
+				"dispute_id": dispute_id,
+				"deliverable_id": record.deliverable_id,
+				"confirmed_by": conductor_name(run),
+			}),
+		)
+		.await?;
+	let graph = lineage::load_graph_in(&mut **access.tx, &tenant, root).await?;
+	Ok(json!({
+		"taint_id": record.taint_id,
+		"deliverable_id": record.deliverable_id,
+		"affected_consumers": graph.affected_consumers(),
+	}))
+}
+
+/// One use of a tainted input that `taint_waive` accepts.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaivedUse {
+	taint_id: TaintId,
+	operation: WaiverOperation,
+	#[serde(default)]
+	task: Option<String>,
+	#[serde(default)]
+	queue: Option<String>,
+	#[serde(default)]
+	item: Option<String>,
+	#[serde(default)]
+	pinned_input: Option<DeliverableId>,
+}
+
+impl WaivedUse {
+	fn target(&self, consumer: String) -> TaintTarget {
+		match self.operation {
+			WaiverOperation::Dispatch => TaintTarget::Task { task_id: consumer },
+			WaiverOperation::ReuseDeliverable => TaintTarget::DeliverableReuse {
+				consumer_task_id: consumer,
+			},
+			WaiverOperation::CompleteParent => TaintTarget::ParentCompletion {
+				parent_task_id: consumer,
+			},
+		}
+	}
+}
+
+/// The lineage name of the consumer `used` means, and what that consumer takes in
+/// now.
+async fn consumer_of(
+	access: &mut Access,
+	run: &Run,
+	root: Uuid,
+	graph: &LineageGraph,
+	used: &WaivedUse,
+) -> Result<(String, BTreeSet<DeliverableId>)> {
+	let incomplete = || {
+		Error::Invalid(
+			"Name the consumer: task, or queue with item. complete_parent takes neither.".into(),
+		)
+	};
+	if used.operation == WaiverOperation::CompleteParent {
+		if used.task.is_some() || used.queue.is_some() || used.item.is_some() {
+			return Err(incomplete());
+		}
+		let tenant = access.identity.tenant.clone();
+		let current =
+			plan::current_deliverables(&mut **access.tx, &tenant, root, run.thread_id).await?;
+		return Ok((root.to_string(), current));
+	}
+	let (plan, subnodes) = plan::stored_plan_and_subnodes(&mut **access.tx, run.thread_id).await?;
+	let consumer = match (&used.task, &used.queue, &used.item) {
+		(Some(task), None, None) => {
+			let mut inputs = graph.current_inputs(task);
+			if let Some(entry) = plan.entries.get(task) {
+				inputs.extend(
+					entry
+						.task
+						.dependencies
+						.iter()
+						.flat_map(|dep| dep.consumed_deliverables.iter().copied()),
+				);
+			}
+			return Ok((task.clone(), inputs));
+		}
+		(task, Some(queue), Some(item)) => {
+			let threads: Vec<Uuid> = match task {
+				Some(task) => subnodes.get(task).copied().into_iter().collect(),
+				None => subnodes.into_values().chain([run.thread_id]).collect(),
+			};
+			let mut found = Vec::new();
+			for thread in threads {
+				let Some(state) = super::saved(access, thread).await? else {
+					continue;
+				};
+				if state
+					.state
+					.queues
+					.get(queue)
+					.is_some_and(|known| known.state.items.contains_key(item))
+				{
+					found.push(
+						state
+							.stream
+							.as_ref()
+							.map_or(thread, |stream| stream.subnode),
+					);
+				}
+			}
+			match found.as_slice() {
+				[thread] => lineage::work_queue_consumer_key(*thread, queue, item),
+				[] => return Err(Error::NotFound("Work Queue Item not found".into())),
+				_ => {
+					return Err(Error::Invalid(
+						"Several teams have this Work Queue Item. Name its task too.".into(),
+					));
+				}
+			}
+		}
+		_ => return Err(incomplete()),
+	};
+	let inputs = graph.current_inputs(&consumer);
+	Ok((consumer, inputs))
+}
+
+/// `taint_waive`: accept taints for exactly the uses named. Every use becomes
+/// its own bound waiver; one bad entry refuses the whole call. The periodic pass
+/// over the Work Queues then ends the holds that are waived.
+pub(crate) async fn waive(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	input: &Value,
+) -> Result<Value> {
+	let root = conducted_root(access, run).await?;
+	let reason = reason(input)?;
+	let uses: Vec<WaivedUse> = serde_json::from_value(input["uses"].clone())
+		.map_err(|error| Error::Invalid(format!("uses: {error}")))?;
+	if uses.is_empty() {
+		return Err(Error::Invalid("Name at least one use.".into()));
+	}
+	let tenant = access.identity.tenant.clone();
+	let graph = lineage::load_graph_in(&mut **access.tx, &tenant, root).await?;
+	let waived_at = Utc::now();
+	let mut waivers = Vec::new();
+	for used in &uses {
+		let (consumer, inputs) = consumer_of(access, run, root, &graph, used).await?;
+		let pinned: Vec<DeliverableId> = match used.pinned_input {
+			// Work that was refused before it started has recorded no input yet,
+			// so the lineage check of the waiver is the one that counts here.
+			Some(pinned) if inputs.is_empty() || inputs.contains(&pinned) => vec![pinned],
+			Some(_) => {
+				return Err(Error::Invalid(format!(
+					"{consumer} does not take in this pinned_input now."
+				)));
+			}
+			None => inputs
+				.into_iter()
+				.filter(|id| graph.reaches(used.taint_id, *id))
+				.collect(),
+		};
+		if pinned.is_empty() {
+			return Err(Error::Invalid(format!(
+				"Taint {} reaches no current input of {consumer}. Name pinned_input for work that has not started.",
+				used.taint_id.as_uuid()
+			)));
+		}
+		waivers.extend(pinned.into_iter().map(|pinned_input| TaintWaiver {
+			taint_id: used.taint_id,
+			target: used.target(consumer.clone()),
+			operation: used.operation,
+			pinned_input,
+			reason: reason.clone(),
+			waived_by: conductor_name(run),
+			waived_at,
+		}));
+	}
+	lineage::record_waivers_in(&mut **access.tx, &tenant, root, &waivers).await?;
+	store
+		.event(
+			access.tx.native_mut(),
+			Some(run.thread_id),
+			"deliverable.taint_waived",
+			json!({"waivers": waivers}),
+		)
+		.await?;
+	Ok(json!({"waived": waivers}))
 }

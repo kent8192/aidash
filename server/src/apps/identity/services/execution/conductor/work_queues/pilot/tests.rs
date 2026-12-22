@@ -562,24 +562,24 @@ async fn a_waiver_needs_the_gate_state_the_person_saw(#[future] database: Databa
 					let card = seed_pilot_card(&env, b"data", 15).await;
 					let epoch = verification(&env, &card).await.1;
 
-					let stale = waive_pilot_gate(
+					let stale = decide_as_person(
 						&card.federation,
-						&env.alice,
+						Actor::Subject(env.alice.clone()),
 						card.card_thread,
 						"bulk-ocr",
 						epoch + 1,
-						NonEmptyReason::parse("Waiver for another state").unwrap(),
+						&Decision::parse("waive", "Waiver for another state").unwrap(),
 					)
 					.await;
 					assert!(matches!(stale, Err(Error::Conflict(_))), "{stale:?}");
 
-					waive_pilot_gate(
+					decide_as_person(
 						&card.federation,
-						&env.alice,
+						Actor::Subject(env.alice.clone()),
 						card.card_thread,
 						"bulk-ocr",
 						epoch,
-						NonEmptyReason::parse("Explicit operator waiver").unwrap(),
+						&Decision::parse("waive", "Explicit operator waiver").unwrap(),
 					)
 					.await
 					.unwrap();

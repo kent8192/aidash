@@ -34,6 +34,7 @@ ADDITIONS = {
     ("POST", "/api/marketplace/packages/{key}/recall"): ("marketplace-playbook-recall", "marketplace/management"),
     ("PUT", "/api/threads/{id}/queues/{queue}/limit"): ("thread-queue-limit", "workspaces/management"),
     ("POST", "/api/threads/{id}/queues/{queue}/resume"): ("thread-queue-resume", "workspaces/management"),
+    ("POST", "/api/threads/{id}/queues/{queue}/pilot"): ("thread-queue-pilot", "workspaces/management"),
     ("POST", "/api/threads/{id}/queues/{queue}/close"): ("thread-queue-close", "workspaces/management"),
     ("POST", "/api/threads/{id}/corrections"): ("thread-correct", "workspaces/management"),
     ("POST", "/api/tasks/{id}/unrecorded-calls/{call}/acknowledge"): ("task-call-acknowledge", "workspaces/management"),

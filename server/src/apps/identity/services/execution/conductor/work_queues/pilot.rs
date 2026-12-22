@@ -2,7 +2,7 @@
 //! wakes of the Pilot Gate (ADR 0253 Section 4, #1846, #1849).
 
 use super::{
-	Access, Error, Federation, JournalChange, Result, Saved, notify_run_caused,
+	Access, Error, Federation, JournalChange, Result, Saved, WorkQueueSummary, notify_run_caused,
 	persist_state_in_tx, sync_queue, teams,
 };
 use crate::{
@@ -17,8 +17,8 @@ use aidash_domain::{
 	settlement::{
 		CheckFinding, ConsumerReceipt, DeliverableBinding, DeliverableId, GateOperator,
 		GateOperatorKind, GateRefusal, NonEmptyReason, PilotCheck, PilotExit, PilotGate,
-		PilotGateEvent, PilotGateInput, PilotInterventionReason, PilotVerificationOutcome, QueueId,
-		Sha256Digest, UnverifiableReason, VerificationAuthority,
+		PilotGateEvent, PilotGateInput, PilotGateStatus, PilotInterventionReason,
+		PilotVerificationOutcome, QueueId, Sha256Digest, UnverifiableReason, VerificationAuthority,
 	},
 };
 use chrono::{DateTime, Utc};
@@ -735,20 +735,148 @@ fn step_result(
 	})
 }
 
-/// A person waives the Pilot Gate for its current configuration. The person's
-/// access to the Card is read again in the transaction that records the waiver.
-pub async fn waive_pilot_gate(
+/// The exit somebody takes and why.
+pub(crate) struct Decision {
+	pub exit: PilotExit,
+	pub reason: NonEmptyReason,
+}
+
+impl Decision {
+	/// The exits that do not end the queue. Closing it is the queue's own
+	/// operation, and only a person has it (ADR 0244).
+	pub(crate) fn parse(decision: &str, reason: &str) -> Result<Self> {
+		let reason =
+			NonEmptyReason::parse(reason).map_err(|_| Error::Invalid("Give a reason.".into()))?;
+		let exit = match decision {
+			"retry" => PilotExit::Retry,
+			"waive" => PilotExit::Waive {
+				reason: reason.clone(),
+			},
+			_ => return Err(Error::Invalid("Choose retry or waive.".into())),
+		};
+		Ok(Self { exit, reason })
+	}
+}
+
+/// Record one exit of the gate. `operator` comes from the caller's own access,
+/// read in this transaction. `expected_epoch` is the state it decided about.
+#[allow(clippy::too_many_arguments)]
+async fn operate_in(
+	store: &Store,
+	access: &mut Access,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	operator: GateOperator,
+	expected_epoch: u64,
+	decision: &Decision,
+) -> Result<WorkQueueSummary> {
+	let input = PilotGateInput::Operator {
+		epoch: expected_epoch,
+		operator: operator.clone(),
+		exit: decision.exit.clone(),
+	};
+	let events = decide(state, queue_name, &input, Utc::now())?.map_err(refused)?;
+	record_in(
+		store,
+		&mut **access.tx,
+		state,
+		queue_name,
+		events,
+		format!("pilot-exit:{queue_name}:e{expected_epoch}"),
+	)
+	.await?;
+	let event = match decision.exit {
+		PilotExit::Retry => "work_queue.pilot_retried",
+		PilotExit::Waive { .. } => "work_queue.pilot_waived",
+		PilotExit::Close => "work_queue.pilot_closed",
+	};
+	store
+		.event(
+			access.tx.native_mut(),
+			Some(root_thread_id),
+			event,
+			json!({
+				"queue": queue_name,
+				"epoch": expected_epoch,
+				"decided_by": operator.subject,
+				"reason": decision.reason.as_str(),
+			}),
+		)
+		.await?;
+	persist_state_in_tx(&mut **access.tx, root_thread_id, state).await?;
+	let queue = &state.runtime.queues[queue_name];
+	super::emit_queue_gauges(&queue.state);
+	Ok(queue.summary())
+}
+
+/// `pilot_decide`: the live Conductor retries or waives a Pilot Gate of its own
+/// team or of a team its Task Plan started. It decides about the gate as it is
+/// in this transaction.
+pub(crate) async fn decide_as_conductor(
+	access: &mut Access,
 	f: &Federation,
-	identity: &SubjectIdentity,
+	run: &aidash_domain::Run,
+	input: &serde_json::Value,
+) -> Result<serde_json::Value> {
+	let queue = input["queue"]
+		.as_str()
+		.ok_or_else(|| Error::Invalid("Name the Work Queue.".into()))?;
+	let decision = Decision::parse(
+		input["decision"].as_str().unwrap_or_default(),
+		input["reason"].as_str().unwrap_or_default(),
+	)?;
+	super::super::taint::conducted_root(access, run).await?;
+	let (thread, mut state) = super::super::queue_team(access, run, queue, |state| {
+		match state.state.queues[queue]
+			.state
+			.pilot_gate
+			.as_ref()
+			.and_then(PilotGate::view)
+			.map(|view| view.status)
+		{
+			Some(PilotGateStatus::Intervention) => 3,
+			Some(PilotGateStatus::Sampling | PilotGateStatus::Unverifiable) => 2,
+			Some(_) => 1,
+			None => 0,
+		}
+	})
+	.await?;
+	let epoch = gate(&state, queue)?
+		.and_then(PilotGate::epoch)
+		.ok_or_else(|| refused(GateRefusal::NotActivated))?;
+	let operator = GateOperator {
+		kind: GateOperatorKind::Conductor,
+		subject: format!("conductor:{}", run.id),
+		authority_current: true,
+	};
+	match operate_in(
+		&f.store, access, &mut state, thread, queue, operator, epoch, &decision,
+	)
+	.await
+	{
+		Ok(summary) => Ok(json!({"status":"recorded","queue":summary})),
+		// The Conductor reads why, as for a Breaker Hold it may not resume.
+		Err(Error::Conflict(reason)) => Ok(json!({"status":"refused","reason":reason})),
+		Err(error) => Err(error),
+	}
+}
+
+/// A person takes an exit of the Pilot Gate they saw at `expected_epoch`. Their
+/// access to the Card is read again in the transaction that records it, and the
+/// Conductor hears of it.
+pub(crate) async fn decide_as_person(
+	f: &Federation,
+	actor: Actor,
 	root_thread_id: Uuid,
 	queue_name: &str,
 	expected_epoch: u64,
-	reason: NonEmptyReason,
-) -> Result<()> {
+	decision: &Decision,
+) -> Result<WorkQueueSummary> {
 	batch::retry!(async {
 		let mut lease = crate::apps::workspaces::access::Lease::begin(
 			&f.store,
-			Actor::Subject(identity.clone()),
+			actor.clone(),
 			root_thread_id,
 			"message.create",
 		)
@@ -757,67 +885,50 @@ pub async fn waive_pilot_gate(
 		let result = native::borrowed(async {
 			let access = lease.access_mut();
 			crate::apps::identity::services::person::require_person(access).await?;
-			if !teams::lock_open_root(access, root_thread_id).await? {
-				return Err(Error::Conflict("Conducted Card is not open.".into()));
-			}
-			let Some(mut state) = super::super::saved(access, root_thread_id).await? else {
-				return Err(Error::NotFound("Conducted Card not found".into()));
-			};
-			let waived_by = access.identity.subject.clone();
-			let input = PilotGateInput::Operator {
-				epoch: expected_epoch,
-				operator: GateOperator {
+			teams::require_open_root(access, root_thread_id).await?;
+			let mut state = super::super::saved(access, root_thread_id)
+				.await?
+				.filter(|state| state.runtime.queues.contains_key(queue_name))
+				.ok_or_else(|| Error::NotFound("queue unavailable".into()))?;
+			let subject = access.identity.subject.clone();
+			let summary = operate_in(
+				&f.store,
+				access,
+				&mut state,
+				root_thread_id,
+				queue_name,
+				GateOperator {
 					kind: GateOperatorKind::Person,
-					subject: waived_by.clone(),
+					subject: subject.clone(),
 					authority_current: true,
 				},
-				exit: PilotExit::Waive {
-					reason: reason.clone(),
-				},
-			};
-			let events = decide(&state, queue_name, &input, Utc::now())?.map_err(refused)?;
-			record_in(
-				&f.store,
-				&mut **access.tx,
-				&mut state,
-				queue_name,
-				events,
-				format!("pilot-waive:{queue_name}:e{expected_epoch}"),
+				expected_epoch,
+				decision,
 			)
 			.await?;
-			f.store
-				.event(
-					access.tx.native_mut(),
-					Some(root_thread_id),
-					"work_queue.pilot_waived",
-					json!({
-						"queue": queue_name,
-						"epoch": expected_epoch,
-						"waived_by": waived_by,
-						"reason": reason.as_str(),
-					}),
-				)
-				.await?;
 			if let Some(conductor) = state.runtime.conductor {
-				let msg = format!(
-					"Work Queue {queue_name:?} Pilot Gate waived by {waived_by}: {}",
-					reason.as_str()
-				);
+				let taken = match decision.exit {
+					PilotExit::Retry => "started a new round of",
+					PilotExit::Waive { .. } => "waived",
+					PilotExit::Close => "closed",
+				};
 				notify_run_caused(
 					&f.store,
 					access.tx.native_mut(),
 					conductor,
-					&msg,
+					&format!(
+						"{subject} {taken} the Pilot Gate of Work Queue {queue_name:?}: {}",
+						decision.reason.as_str()
+					),
 					format!(
-						"{}wq-pilot-waive:{root_thread_id}:{queue_name}:e{expected_epoch}",
+						"{}wq-pilot-exit:{root_thread_id}:{queue_name}:e{expected_epoch}",
 						aidash_domain::run_input::TEAM_NOTICE_PREFIX
 					),
 					state.cause(),
 				)
 				.await?;
 			}
-			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
-			Ok(())
+			Ok(summary)
 		})
 		.await;
 		let result = batch::finish(&mut **lease.access_mut().tx, result).await;

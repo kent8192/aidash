@@ -1069,6 +1069,15 @@ def render():
             add(endpoint, "A queue ceiling must be positive", 400, path=uri, headers=SUBJECT,
                 body='{"expected_revision":0,"max_concurrency":0,"why_limit":"Protect capacity"}')
             continue
+        if route["name"] == "thread-queue-pilot":
+            uri = path.replace("{id}", "{{thread_id}}").replace("{queue}", "missing")
+            body = '{"epoch":1,"decision":"retry","reason":"The input was corrected."}'
+            add(endpoint, "Anonymous Pilot Gate decisions are rejected", 401, path=uri, body=body)
+            add(endpoint, "A direct Thread does not have a Pilot Gate", 404,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "Closing a queue is not a Pilot Gate decision", 400, path=uri,
+                headers=SUBJECT, body='{"epoch":1,"decision":"close","reason":"Stop here."}')
+            continue
         if route["name"] in {"thread-queue-resume", "thread-queue-close"}:
             uri = path.replace("{id}", "{{thread_id}}").replace("{queue}", "missing")
             add(endpoint, "Anonymous queue resume or close is rejected", 401, path=uri)

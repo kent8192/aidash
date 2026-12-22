@@ -274,6 +274,23 @@ pub async fn queue_resume(
 	crate::http::json(service.queue_resume(actor, id, queue).await)
 }
 
+/// A person takes an exit of a Work Queue's Pilot Gate (ADR 0253): a new round
+/// with a fresh sample, or a waiver for the present configuration. `epoch` is
+/// the state the person decided about. Closing the queue is its own operation.
+#[reinhardt::post(
+	"/api/threads/{id}/queues/{queue}/pilot",
+	name = "thread-queue-pilot",
+	auth = "protected"
+)]
+pub async fn queue_pilot(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path((id, queue)): Path<(Uuid, String)>,
+	Json(input): Json<super::super::serializers::management::PilotDecisionInput>,
+) -> ViewResult<Response> {
+	crate::http::json(service.queue_pilot(actor, id, queue, input).await)
+}
+
 /// A person closes a Work Queue (#1849): pending items are cancelled and a
 /// Breaker Hold's failures become final.
 #[reinhardt::post(

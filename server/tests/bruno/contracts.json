@@ -79959,6 +79959,84 @@
             "enum": ["not_started", "left_out"],
             "type": "string"
           },
+          "PilotGateStatus": {
+            "description": "Where a Pilot Gate stands, for the Card and whoever may take an exit.",
+            "enum": [
+              "sampling",
+              "unverifiable",
+              "intervention",
+              "verified",
+              "waived"
+            ],
+            "type": "string"
+          },
+          "PilotGateView": {
+            "description": "The Pilot Gate of a queue that needs one, as the Card shows it.",
+            "properties": {
+              "deadline_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "epoch": {
+                "description": "The state a decision about this gate refers to.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PilotInterventionReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "max_repair_attempts": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repair_attempts_used": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sample_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/components/schemas/PilotGateStatus"
+              }
+            },
+            "required": [
+              "status",
+              "epoch",
+              "repair_attempts_used",
+              "max_repair_attempts"
+            ],
+            "type": "object"
+          },
+          "PilotInterventionReason": {
+            "enum": [
+              "repair_budget_exhausted",
+              "unverifiable_deadline_exceeded"
+            ],
+            "type": "string"
+          },
           "PlaybookItem": {
             "properties": {
               "id": {
@@ -81113,6 +81191,17 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "pilot": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PilotGateView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present once the queue is large enough to need a verified pilot."
               },
               "queue": {
                 "type": "string"
@@ -81934,6 +82023,84 @@
             "enum": ["not_started", "left_out"],
             "type": "string"
           },
+          "PilotGateStatus": {
+            "description": "Where a Pilot Gate stands, for the Card and whoever may take an exit.",
+            "enum": [
+              "sampling",
+              "unverifiable",
+              "intervention",
+              "verified",
+              "waived"
+            ],
+            "type": "string"
+          },
+          "PilotGateView": {
+            "description": "The Pilot Gate of a queue that needs one, as the Card shows it.",
+            "properties": {
+              "deadline_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "epoch": {
+                "description": "The state a decision about this gate refers to.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PilotInterventionReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "max_repair_attempts": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repair_attempts_used": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sample_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/components/schemas/PilotGateStatus"
+              }
+            },
+            "required": [
+              "status",
+              "epoch",
+              "repair_attempts_used",
+              "max_repair_attempts"
+            ],
+            "type": "object"
+          },
+          "PilotInterventionReason": {
+            "enum": [
+              "repair_budget_exhausted",
+              "unverifiable_deadline_exceeded"
+            ],
+            "type": "string"
+          },
           "PlaybookItem": {
             "properties": {
               "id": {
@@ -83088,6 +83255,17 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "pilot": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PilotGateView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present once the queue is large enough to need a verified pilot."
               },
               "queue": {
                 "type": "string"
@@ -87627,6 +87805,84 @@
             "required": ["attempts", "item_id", "wave", "status", "output_dir"],
             "type": "object"
           },
+          "PilotGateStatus": {
+            "description": "Where a Pilot Gate stands, for the Card and whoever may take an exit.",
+            "enum": [
+              "sampling",
+              "unverifiable",
+              "intervention",
+              "verified",
+              "waived"
+            ],
+            "type": "string"
+          },
+          "PilotGateView": {
+            "description": "The Pilot Gate of a queue that needs one, as the Card shows it.",
+            "properties": {
+              "deadline_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "epoch": {
+                "description": "The state a decision about this gate refers to.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PilotInterventionReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "max_repair_attempts": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repair_attempts_used": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sample_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/components/schemas/PilotGateStatus"
+              }
+            },
+            "required": [
+              "status",
+              "epoch",
+              "repair_attempts_used",
+              "max_repair_attempts"
+            ],
+            "type": "object"
+          },
+          "PilotInterventionReason": {
+            "enum": [
+              "repair_budget_exhausted",
+              "unverifiable_deadline_exceeded"
+            ],
+            "type": "string"
+          },
           "QueueEvent": {
             "properties": {
               "from": {
@@ -87805,6 +88061,17 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "pilot": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PilotGateView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present once the queue is large enough to need a verified pilot."
               },
               "queue": {
                 "type": "string"
@@ -88075,6 +88342,84 @@
             "required": ["attempts", "item_id", "wave", "status", "output_dir"],
             "type": "object"
           },
+          "PilotGateStatus": {
+            "description": "Where a Pilot Gate stands, for the Card and whoever may take an exit.",
+            "enum": [
+              "sampling",
+              "unverifiable",
+              "intervention",
+              "verified",
+              "waived"
+            ],
+            "type": "string"
+          },
+          "PilotGateView": {
+            "description": "The Pilot Gate of a queue that needs one, as the Card shows it.",
+            "properties": {
+              "deadline_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "epoch": {
+                "description": "The state a decision about this gate refers to.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PilotInterventionReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "max_repair_attempts": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repair_attempts_used": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sample_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/components/schemas/PilotGateStatus"
+              }
+            },
+            "required": [
+              "status",
+              "epoch",
+              "repair_attempts_used",
+              "max_repair_attempts"
+            ],
+            "type": "object"
+          },
+          "PilotInterventionReason": {
+            "enum": [
+              "repair_budget_exhausted",
+              "unverifiable_deadline_exceeded"
+            ],
+            "type": "string"
+          },
           "QueueEvent": {
             "properties": {
               "from": {
@@ -88253,6 +88598,17 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "pilot": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PilotGateView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present once the queue is large enough to need a verified pilot."
               },
               "queue": {
                 "type": "string"
@@ -89256,6 +89612,543 @@
         },
         "schema": {
           "$ref": "#/components/schemas/ThreadOpened"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "thread-queue-pilot",
+    "path": "/api/threads/{id}/queues/{queue}/pilot",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AcpItemMetadata": {
+            "description": "ACP-specific provenance retained in the aggregated Work Queue manifest (#1321's ACP delegation ADR + ADR 0193).",
+            "properties": {
+              "exchange_id": {
+                "type": "string"
+              },
+              "findings_ref": {
+                "type": ["string", "null"]
+              },
+              "harness": {
+                "type": "string"
+              },
+              "saved_files": {
+                "items": {
+                  "$ref": "#/components/schemas/FileDigest"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["exchange_id", "harness"],
+            "type": "object"
+          },
+          "AcpProfileKey": {
+            "description": "ACP External Agent profile concurrency contract (#1321's ACP delegation ADR + ADR 0193).",
+            "properties": {
+              "harness": {
+                "type": "string"
+              },
+              "requester": {
+                "type": "string"
+              }
+            },
+            "required": ["requester", "harness"],
+            "type": "object"
+          },
+          "BreakerHoldView": {
+            "description": "The Breaker Hold as the Card and the Conductor see it.",
+            "properties": {
+              "conductor_resumes_left": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failed_items": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "person_required": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "failed_items",
+              "conductor_resumes_left",
+              "person_required"
+            ],
+            "type": "object"
+          },
+          "DecisionState": {
+            "enum": ["undecided", "on_hold", "accepted", "rejected"],
+            "type": "string"
+          },
+          "DeliveryReason": {
+            "enum": [
+              "unconfirmed_reply",
+              "access",
+              "missing_output",
+              "mismatch",
+              "human_review",
+              "other"
+            ],
+            "type": "string"
+          },
+          "DeliveryView": {
+            "description": "Safe to use for Graph View after checking the viewer's current access.\nThe reference, operation keys, raw request addresses and free text stay private.",
+            "properties": {
+              "evidence": {
+                "$ref": "#/components/schemas/EvidenceStatus"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DeliveryReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "recipient": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/components/schemas/DecisionState"
+              },
+              "version": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["recipient", "state", "version", "evidence"],
+            "type": "object"
+          },
+          "EvidenceStatus": {
+            "enum": ["verified", "absent", "unverifiable"],
+            "type": "string"
+          },
+          "FileDigest": {
+            "properties": {
+              "bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string"
+              }
+            },
+            "required": ["path", "sha256", "bytes"],
+            "type": "object"
+          },
+          "ManifestEntry": {
+            "properties": {
+              "acp": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AcpItemMetadata"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "attempts": {
+                "default": 0,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "child_task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "deliveries": {
+                "items": {
+                  "$ref": "#/components/schemas/DeliveryView"
+                },
+                "type": "array"
+              },
+              "error": {
+                "type": ["string", "null"]
+              },
+              "history": {
+                "items": {
+                  "$ref": "#/components/schemas/QueueEvent"
+                },
+                "type": "array"
+              },
+              "item_id": {
+                "type": "string"
+              },
+              "output_dir": {
+                "type": "string"
+              },
+              "participants": {
+                "items": {
+                  "$ref": "#/components/schemas/QueueParticipant"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "status": {
+                "$ref": "#/components/schemas/QueueItemStatus"
+              },
+              "summary": {
+                "type": ["string", "null"]
+              },
+              "topology": {},
+              "wait_reason": {
+                "type": ["string", "null"]
+              },
+              "wave": {
+                "type": "string"
+              },
+              "wave_name": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["attempts", "item_id", "wave", "status", "output_dir"],
+            "type": "object"
+          },
+          "PilotGateStatus": {
+            "description": "Where a Pilot Gate stands, for the Card and whoever may take an exit.",
+            "enum": [
+              "sampling",
+              "unverifiable",
+              "intervention",
+              "verified",
+              "waived"
+            ],
+            "type": "string"
+          },
+          "PilotGateView": {
+            "description": "The Pilot Gate of a queue that needs one, as the Card shows it.",
+            "properties": {
+              "deadline_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "epoch": {
+                "description": "The state a decision about this gate refers to.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PilotInterventionReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "max_repair_attempts": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repair_attempts_used": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sample_item": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/components/schemas/PilotGateStatus"
+              }
+            },
+            "required": [
+              "status",
+              "epoch",
+              "repair_attempts_used",
+              "max_repair_attempts"
+            ],
+            "type": "object"
+          },
+          "PilotInterventionReason": {
+            "enum": [
+              "repair_budget_exhausted",
+              "unverifiable_deadline_exceeded"
+            ],
+            "type": "string"
+          },
+          "QueueEvent": {
+            "properties": {
+              "from": {
+                "type": ["string", "null"]
+              },
+              "operation": {
+                "type": "string"
+              },
+              "reason": {
+                "type": ["string", "null"]
+              },
+              "request_id": {
+                "type": ["string", "null"]
+              },
+              "round": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "thread": {
+                "type": ["string", "null"]
+              },
+              "to": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["seq", "operation"],
+            "type": "object"
+          },
+          "QueueItemStatus": {
+            "enum": [
+              "pending",
+              "running",
+              "waiting_outage",
+              "needs_reconciliation",
+              "completed",
+              "failed",
+              "fold_conflict",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          "QueueParticipant": {
+            "description": "A Participant in the selected item, with no message contents.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "wait_reason": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["id", "status"],
+            "type": "object"
+          },
+          "SharedOutageHold": {
+            "description": "ADR 0184 Shared Outage hold (e.g. ACP subscription allowance exhaustion or provider outage).",
+            "properties": {
+              "dependency_scope": {
+                "type": "string"
+              },
+              "metered_fallback_forbidden": {
+                "description": "Exhausting a subscription allowance never authorizes metered billing or silent vendor switch.",
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "reset_at": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "dependency_scope",
+              "reason",
+              "metered_fallback_forbidden"
+            ],
+            "type": "object"
+          },
+          "SignInHold": {
+            "description": "Coalesced sign-in gate per `(requester, harness)`.",
+            "properties": {
+              "profile": {
+                "$ref": "#/components/schemas/AcpProfileKey"
+              },
+              "request_id": {
+                "type": "string"
+              }
+            },
+            "required": ["profile", "request_id"],
+            "type": "object"
+          },
+          "WorkQueueSummary": {
+            "description": "Live summary exposed to Graph View / Card Topology API.",
+            "properties": {
+              "breaker_hold": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BreakerHoldView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "cancelled": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "capacity_waiting": {
+                "default": false,
+                "type": "boolean"
+              },
+              "circuit_broken": {
+                "description": "Whether the queue is in a Breaker Hold.",
+                "type": "boolean"
+              },
+              "completed": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "current_concurrency": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "current_wave": {
+                "type": ["string", "null"]
+              },
+              "failed": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "fold_conflicts": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/ManifestEntry"
+                },
+                "type": "array"
+              },
+              "max_concurrency": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "outage_hold": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SharedOutageHold"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "pending": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pilot": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PilotGateView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present once the queue is large enough to need a verified pilot."
+              },
+              "queue": {
+                "type": "string"
+              },
+              "running": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sign_in_hold": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SignInHold"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "total": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_outage": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "capacity_waiting",
+              "queue",
+              "current_wave",
+              "total",
+              "pending",
+              "running",
+              "waiting_outage",
+              "completed",
+              "failed",
+              "fold_conflicts",
+              "cancelled",
+              "current_concurrency",
+              "circuit_broken",
+              "items"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/WorkQueueSummary"
         }
       }
     },

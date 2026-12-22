@@ -12,8 +12,8 @@ pub use resolver::{
 
 use super::{QueueItemInput, QueueItemSpec};
 use crate::settlement::{
-	DispatchRole, GateRefusal, PilotGate, PilotGateEvent, PilotGateInput, QueueAdmissionDecision,
-	QueueConditions, QueueId,
+	DispatchRole, GateRefusal, PilotExit, PilotGate, PilotGateEvent, PilotGateInput, PilotGateView,
+	QueueAdmissionDecision, QueueConditions, QueueId,
 };
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -667,6 +667,9 @@ pub struct WorkQueueSummary {
 	pub circuit_broken: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub breaker_hold: Option<BreakerHoldView>,
+	/// Present once the queue is large enough to need a verified pilot.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pilot: Option<PilotGateView>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub sign_in_hold: Option<SignInHold>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -878,7 +881,21 @@ impl WorkQueueState {
 		ready: impl Fn(&str) -> bool,
 		now: DateTime<Utc>,
 	) -> Result<Vec<PilotGateEvent>, GateRefusal> {
-		let waiting: Vec<String> = self
+		// The next sample may be one of the failures a retry reopens.
+		let retried;
+		let after = match input {
+			PilotGateInput::Operator {
+				exit: PilotExit::Retry,
+				..
+			} => {
+				let mut queue = self.clone();
+				queue.reopen_unsettled();
+				retried = queue;
+				&retried
+			}
+			_ => self,
+		};
+		let waiting: Vec<String> = after
 			.waiting_in_order(ready)
 			.into_iter()
 			.map(|item| item.item_id.clone())
@@ -912,6 +929,9 @@ impl WorkQueueState {
 		};
 		for event in events {
 			gate.apply(event)?;
+		}
+		if events.contains(&PilotGateEvent::RetryGranted) {
+			self.reopen_unsettled();
 		}
 		self.pilot_gate = Some(gate);
 		Ok(())
@@ -1211,8 +1231,22 @@ impl WorkQueueState {
 		let Some(hold) = self.circuit_breaker.hold.take() else {
 			return;
 		};
+		self.reopen(hold.failed_items);
+	}
+
+	/// Requeue the failures that are not final yet, for a new pilot round
+	/// (ADR 0253 Section 4). A Breaker Hold keeps its own until it is resumed.
+	fn reopen_unsettled(&mut self) {
+		if self.circuit_breaker.hold.is_some() || self.held_items().is_empty() {
+			return;
+		}
+		let failed = std::mem::take(&mut self.circuit_breaker.unsettled);
+		self.reopen(failed);
+	}
+
+	fn reopen(&mut self, failed: BTreeSet<String>) {
 		self.circuit_breaker.consecutive_logical_failures = 0;
-		for id in hold.failed_items {
+		for id in failed {
 			if let Some(item) = self.items.get_mut(&id)
 				&& item.status == QueueItemStatus::Failed
 			{
@@ -1509,6 +1543,11 @@ impl WorkQueueState {
 			max_concurrency: self.scaler.max_concurrency,
 			circuit_broken: self.breaker_hold().is_some(),
 			breaker_hold: self.breaker_hold(),
+			pilot: self
+				.pilot_gate
+				.as_ref()
+				.filter(|_| !self.stopped)
+				.and_then(PilotGate::view),
 			sign_in_hold: self.sign_in_hold.clone(),
 			outage_hold: self.outage_hold.clone(),
 			items,
@@ -1549,8 +1588,8 @@ mod tests {
 	use super::*;
 	use crate::settlement::{
 		AttemptEnd, AttemptId, CheckFinding, DeliverableBinding, DeliverableId, GateOperator,
-		GateOperatorKind, NonEmptyReason, PilotDelivery, PilotEndpoints, PilotExit,
-		PilotGateConfig, PilotInterventionReason, PilotVerificationOutcome, Sha256Digest,
+		GateOperatorKind, NonEmptyReason, PilotDelivery, PilotEndpoints, PilotGateConfig,
+		PilotGateStatus, PilotInterventionReason, PilotVerificationOutcome, Sha256Digest,
 		UnverifiableReason, VerificationAuthority,
 	};
 
@@ -2647,6 +2686,53 @@ mod tests {
 			Some(QueueAdmissionDecision::HeldByBreaker)
 		);
 		assert_eq!(q.next_dispatch_item(admit(t(62))), None);
+	}
+
+	/// While nothing has succeeded, no failure is final yet (ADR 0244), so a new
+	/// round tries the failed samples again before any fresh item.
+	#[test]
+	fn a_pilot_retry_reopens_the_failures_that_are_not_final() {
+		let mut q = WorkQueueState::new("q", Some(4));
+		activate(
+			&mut q,
+			PilotGateConfig {
+				bulk_threshold: 1,
+				max_repair_attempts: 2,
+				..PilotGateConfig::default()
+			},
+		);
+		accept_wave(&mut q, &["a", "b", "c"].map(String::from), t(0));
+		let view = |q: &WorkQueueState| q.pilot_gate.as_ref().and_then(PilotGate::view).unwrap();
+		assert_eq!(view(&q).status, PilotGateStatus::Sampling);
+		for sample in ["a", "b"] {
+			assert_eq!(q.next_dispatch_batch(admit(t(0))), vec![sample]);
+			let attempt_id = start_attempt(&mut q, sample, t(0));
+			let reason = NonEmptyReason::parse("no result").unwrap();
+			end_attempt(
+				&mut q,
+				sample,
+				attempt_id,
+				AttemptEnd::Failed { reason },
+				t(0),
+			);
+		}
+		let open = view(&q);
+		assert_eq!(open.status, PilotGateStatus::Intervention);
+		assert_eq!(
+			open.intervention,
+			Some(PilotInterventionReason::RepairBudgetExhausted)
+		);
+		assert_eq!(open.reason.as_deref(), Some("no result"));
+
+		operator(&mut q, PilotExit::Retry, t(1));
+		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["b"].status, QueueItemStatus::Pending);
+		let retried = view(&q);
+		assert_eq!(retried.status, PilotGateStatus::Sampling);
+		assert_eq!(retried.repair_attempts_used, 0);
+		assert!(retried.epoch > open.epoch);
+		assert!(q.is_pilot_item("a"));
+		assert_eq!(q.next_dispatch_batch(admit(t(1))), vec!["a"]);
 	}
 
 	/// A tainted item steps aside for the rest, whichever path asks.

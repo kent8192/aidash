@@ -2969,6 +2969,19 @@ async fn participate_inner(
 	{
 		return Ok(result);
 	}
+	if op == "report_invalid_input" {
+		let result = taint::report_invalid_input(access, &f.store, run, &input, &key).await?;
+		SubnodeOperationReceipt::save(
+			&mut **access.tx,
+			&access.identity.tenant,
+			run.id,
+			&key,
+			&signature,
+			result.clone(),
+		)
+		.await?;
+		return Ok(result);
+	}
 	if op == "queue_delivery_decide" {
 		let result =
 			work_queues::deliveries::decide(access, f, &mut state, run, &who, &input).await?;

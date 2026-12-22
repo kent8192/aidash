@@ -124,6 +124,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::queue_resume)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(management::queue_pilot)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::queue_close)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::lift_send_hold)

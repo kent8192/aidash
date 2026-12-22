@@ -1255,6 +1255,7 @@ impl Builtin {
 				.contains(&op)
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
 				|| op == aidash_domain::tool::conductor::BREAKER_RESUME
+				|| aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op)
 				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
 			{
 				ctx.operations.conduct(op, input, key).await

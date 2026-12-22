@@ -79,6 +79,7 @@ fn queue_members_determine_entries_exits_and_upstream() {
 	}
 	for id in ["lead", "a", "b"] {
 		assert!(team::tools(&doc, id).contains(&"task_outcome"));
+		assert!(team::tools(&doc, id).contains(&"report_invalid_input"));
 	}
 }
 

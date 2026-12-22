@@ -51,6 +51,12 @@ existing task plan read contract. Reinhardt has no typed operation for
 PostgreSQL function bodies. The reverse migration checks every Tenant and
 refuses to remove the validator while any registered tool uses the operation.
 
+For #2075 (ADR 0253), `registry/0132_conductor_decision_tools` extends the same
+validator after `registry/0131_merge_registry_tools_and_keyless_output` to admit
+the Conductor's `taint_confirm`, `taint_waive` and `pilot_decide`. Reinhardt has
+no typed operation for PostgreSQL function bodies. The reverse migration checks
+every Tenant and refuses while any registered tool uses one of them.
+
 `execution/0310_merge_placement_and_journals` joins the placement and cache
 history with Context Journals. `knowledge/0082_merge_drive_and_tenant_dreaming`
 joins Drive index staging with Tenant Dreaming. Both preserve the migration

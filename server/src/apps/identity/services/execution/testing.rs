@@ -220,6 +220,10 @@ impl super::StepAuthority {
 				| "work_handoff"
 				| "queue_enqueue"
 				| "queue_resume"
+				| "taint_confirm"
+				| "taint_waive"
+				| "pilot_decide"
+				| "report_invalid_input"
 		) {
 			return Err(Error::Forbidden);
 		}

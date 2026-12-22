@@ -997,6 +997,15 @@ fn a_repeated_dispute_is_one_report_and_its_id_cannot_name_another() {
 }
 
 #[test]
+fn a_taint_reaches_what_was_made_from_its_deliverable_and_nothing_else() {
+	let (mut graph, [source, unrelated, derived]) = small_lineage();
+	let taint_id = taint(&mut graph, source);
+	assert!(graph.reaches(taint_id, source));
+	assert!(graph.reaches(taint_id, derived));
+	assert!(!graph.reaches(taint_id, unrelated));
+}
+
+#[test]
 fn a_waiver_needs_the_operation_that_holds_its_target() {
 	let (mut graph, [source, _, _]) = small_lineage();
 	let taint_id = taint(&mut graph, source);

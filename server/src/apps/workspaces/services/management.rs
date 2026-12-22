@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::apps::workspaces::serializers::management::AbandonInput;
 use crate::apps::workspaces::serializers::management::TitleInput;
 use crate::apps::workspaces::serializers::management::{
-	CorrectionInput, SendHoldLifted, ThreadInput,
+	CorrectionInput, PilotDecisionInput, SendHoldLifted, ThreadInput,
 };
 
 use crate::apps::identity::services::http_auth::scoped;
@@ -591,6 +591,24 @@ impl CollaborationManagement {
 	) -> Result<aidash_domain::topology::work_queue::WorkQueueSummary> {
 		self.queue_breaker(actor, id, queue, BreakerAction::Resume)
 			.await
+	}
+
+	/// A person takes an exit of a Work Queue's Pilot Gate (ADR 0253).
+	pub(crate) async fn queue_pilot(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		queue: String,
+		input: PilotDecisionInput,
+	) -> Result<aidash_domain::topology::work_queue::WorkQueueSummary> {
+		use crate::authorization::execution::conductor::work_queues::pilot;
+
+		let decision = pilot::Decision::parse(&input.decision, &input.reason)?;
+		let summary =
+			pilot::decide_as_person(&self.runtime, actor, id, &queue, input.epoch, &decision)
+				.await?;
+		self.runtime.notify.notify_waiters();
+		Ok(summary)
 	}
 
 	/// A person closes a Work Queue, typically one in a Breaker Hold: its

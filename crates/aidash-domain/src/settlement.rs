@@ -29,9 +29,10 @@ pub use pilot::{
 	ActiveGateInput, AttemptEnd, CheckFinding, ConsumerReceipt, DispatchRole, GateOperator,
 	GateOperatorKind, GateRefusal, PilotBinding, PilotCheck, PilotClearance, PilotClearanceBasis,
 	PilotDelivery, PilotEndpoints, PilotExit, PilotGate, PilotGateConfig, PilotGateEvent,
-	PilotGateInput, PilotInterventionReason, PilotRoute, PilotVerificationOutcome,
-	QueueAdmissionDecision, QueueAdmissionInput, QueueConditions, QueueId, UnverifiableReason,
-	UnverifiableWindow, VerificationAuthority, evaluate_queue_admission,
+	PilotGateInput, PilotGateStatus, PilotGateView, PilotInterventionReason, PilotRoute,
+	PilotVerificationOutcome, QueueAdmissionDecision, QueueAdmissionInput, QueueConditions,
+	QueueId, UnverifiableReason, UnverifiableWindow, VerificationAuthority,
+	evaluate_queue_admission,
 };
 pub use record::{
 	AbandonedChildRecord, AdoptedVerdictRef, AttemptId, AuthorizedResume, CancelReason,

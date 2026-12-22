@@ -462,6 +462,24 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	}
 	contracts.path(
 		document,
+		views::management::queue_pilot,
+		&["Uuid", "String"],
+	)?;
+	contracts.request::<_, super::management::PilotDecisionInput>(
+		document,
+		views::management::queue_pilot,
+	)?;
+	contracts.response::<_, aidash_domain::topology::work_queue::WorkQueueSummary>(
+		document,
+		views::management::queue_pilot,
+		200,
+		"application/json",
+	)?;
+	for status in [400, 403, 404, 409, 422] {
+		contracts.empty(document, views::management::queue_pilot, status)?;
+	}
+	contracts.path(
+		document,
 		views::management::queue_close,
 		&["Uuid", "String"],
 	)?;

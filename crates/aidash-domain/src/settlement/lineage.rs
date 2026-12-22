@@ -885,6 +885,14 @@ impl LineageGraph {
 		}
 	}
 
+	/// Whether the confirmed taint is on `pinned` or on something it was made from.
+	pub fn reaches(&self, taint: TaintId, pinned: DeliverableId) -> bool {
+		self.taints.get(&taint).is_some_and(|record| {
+			self.upstream_closure(pinned)
+				.contains(&record.deliverable_id)
+		})
+	}
+
 	/// What the latest attempt of `consumer_task` pinned. An earlier attempt keeps
 	/// its record, but its inputs say nothing about work that took new ones.
 	pub fn current_inputs(&self, consumer_task: &str) -> BTreeSet<DeliverableId> {

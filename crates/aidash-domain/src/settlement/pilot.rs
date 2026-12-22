@@ -124,6 +124,35 @@ pub enum PilotInterventionReason {
 	UnverifiableDeadlineExceeded,
 }
 
+/// Where a Pilot Gate stands, for the Card and whoever may take an exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PilotGateStatus {
+	Sampling,
+	Unverifiable,
+	Intervention,
+	Verified,
+	Waived,
+}
+
+/// The Pilot Gate of a queue that needs one, as the Card shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PilotGateView {
+	pub status: PilotGateStatus,
+	/// The state a decision about this gate refers to.
+	pub epoch: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sample_item: Option<String>,
+	pub repair_attempts_used: u32,
+	pub max_repair_attempts: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub deadline_at: Option<DateTime<Utc>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intervention: Option<PilotInterventionReason>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<String>,
+}
+
 /// What an operator may do about the gate. All three end an Intervention.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "exit", rename_all = "snake_case")]
@@ -567,6 +596,42 @@ impl PilotGate {
 
 	pub fn verification(&self) -> Option<PilotVerificationOutcome> {
 		self.active.as_ref().map(ActiveGate::verification)
+	}
+
+	/// `None` while the queue is small enough to need no pilot.
+	pub fn view(&self) -> Option<PilotGateView> {
+		let active = self.active.as_ref()?;
+		if self.cumulative_submitted_items() <= active.config.bulk_threshold {
+			return None;
+		}
+		let (status, intervention, reason) = match active.verification() {
+			PilotVerificationOutcome::PendingPilot => (PilotGateStatus::Sampling, None, None),
+			PilotVerificationOutcome::RepairableFailure { reason, .. } => {
+				(PilotGateStatus::Sampling, None, Some(reason))
+			}
+			PilotVerificationOutcome::Unverifiable { .. } => {
+				(PilotGateStatus::Unverifiable, None, None)
+			}
+			PilotVerificationOutcome::InterventionRequired { reason } => (
+				PilotGateStatus::Intervention,
+				Some(reason),
+				active.last_failure.clone(),
+			),
+			PilotVerificationOutcome::Verified { .. } => (PilotGateStatus::Verified, None, None),
+			PilotVerificationOutcome::ExplicitWaiver { reason, .. } => {
+				(PilotGateStatus::Waived, None, Some(reason))
+			}
+		};
+		Some(PilotGateView {
+			status,
+			epoch: active.epoch,
+			sample_item: self.sample_item().map(str::to_owned),
+			repair_attempts_used: active.repair_attempts_used,
+			max_repair_attempts: active.config.max_repair_attempts,
+			deadline_at: active.window.map(|window| window.deadline_at),
+			intervention,
+			reason: reason.map(|reason| reason.as_str().to_owned()),
+		})
 	}
 
 	pub fn unverifiable_window(&self) -> Option<UnverifiableWindow> {

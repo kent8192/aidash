@@ -547,6 +547,17 @@ async fn current_work(
 	Ok(current)
 }
 
+/// What the completion of `root_task`, conducted in `thread`, rests on now.
+pub(super) async fn current_deliverables(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root_task: Uuid,
+	thread: Uuid,
+) -> Result<BTreeSet<aidash_domain::settlement::DeliverableId>> {
+	let state = stored(&mut *tx, thread).await?;
+	current_work(tx, tenant, root_task, &state).await
+}
+
 pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
 	let (state, teams) = read_with_teams(tx, thread).await?;
 	if let Some((id, _)) = state.plan.entries.iter().find(|(_, entry)| {
@@ -2502,8 +2513,23 @@ async fn apply_next_group(
 						"deliverable_tainted",
 						format!("/tasks/{id}"),
 						format!(
-							"Task {id} depends on {} unresolved tainted Deliverable(s); running tasks are never auto-cancelled.",
-							unresolved_taints.len()
+							"Task {id} depends on tainted Deliverables. Give it a sound input, or accept each with taint_waive: {}.",
+							unresolved_taints
+								.iter()
+								.flat_map(|taint| {
+									pinned_inputs
+										.iter()
+										.filter(|pinned| graph.reaches(taint.taint_id, **pinned))
+										.map(|pinned| {
+											format!(
+												"taint_id {} with pinned_input {}",
+												taint.taint_id.as_uuid(),
+												pinned.as_uuid()
+											)
+										})
+								})
+								.collect::<Vec<_>>()
+								.join(", ")
 						),
 					));
 					continue;
@@ -3413,127 +3439,6 @@ pub(crate) async fn release_waits(tx: &mut dyn TransactionExecutor, root: Uuid) 
 	.execute(tx)
 	.await?;
 	Ok(())
-}
-
-/// Record a non-blocking downstream `TaintDispute` (`report_invalid_input`) and
-/// wake the live Conductor Run (if any) without blocking sibling tasks.
-pub(crate) async fn record_taint_dispute(
-	access: &mut Access,
-	store: &crate::store::Store,
-	root_thread_id: Uuid,
-	conductor_run_id: Option<Uuid>,
-	dispute: aidash_domain::settlement::TaintDispute,
-) -> Result<bool> {
-	let tenant = access.identity.tenant.clone();
-	let root_task_id = crate::apps::workspaces::repositories::lineage::root_task_id_of_thread_in(
-		&mut **access.tx,
-		&tenant,
-		root_thread_id,
-	)
-	.await?
-	.ok_or_else(|| Error::NotFound("Root Task".into()))?;
-	let inserted = crate::apps::workspaces::repositories::lineage::record_dispute_in(
-		&mut **access.tx,
-		&tenant,
-		root_task_id,
-		&dispute,
-	)
-	.await?;
-	if inserted && let Some(conductor) = conductor_run_id {
-		super::work_queues::notify_run_caused(
-			store,
-			access.tx.native_mut(),
-			conductor,
-			&format!(
-				"Non-blocking Taint Dispute {} reported by Task {} for Deliverable {}. Siblings are not blocked pending confirmation.",
-				dispute.dispute_id,
-				dispute.reported_by_task,
-				dispute.deliverable_id.as_uuid()
-			),
-			format!("taint-dispute:{root_thread_id}:{}", dispute.dispute_id),
-			None,
-		)
-		.await?;
-	}
-	Ok(inserted)
-}
-
-/// Promote an open `TaintDispute` to a confirmed `Deliverable Taint` and wake
-/// the live Conductor Run (if any).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn confirm_taint_dispute(
-	access: &mut Access,
-	store: &crate::store::Store,
-	root_thread_id: Uuid,
-	conductor_run_id: Option<Uuid>,
-	source_event_id: Uuid,
-	dispute_id: Uuid,
-	confirmed_by: &str,
-	reason: aidash_domain::settlement::NonEmptyReason,
-) -> Result<aidash_domain::settlement::TaintRecord> {
-	let tenant = access.identity.tenant.clone();
-	let root_task_id = crate::apps::workspaces::repositories::lineage::root_task_id_of_thread_in(
-		&mut **access.tx,
-		&tenant,
-		root_thread_id,
-	)
-	.await?
-	.ok_or_else(|| Error::NotFound("Root Task".into()))?;
-	let record = crate::apps::workspaces::repositories::lineage::confirm_dispute_in(
-		&mut **access.tx,
-		&tenant,
-		root_task_id,
-		source_event_id,
-		dispute_id,
-		confirmed_by,
-		&reason,
-		chrono::Utc::now(),
-	)
-	.await?;
-	if let Some(conductor) = conductor_run_id {
-		super::work_queues::notify_run_caused(
-			store,
-			access.tx.native_mut(),
-			conductor,
-			&format!(
-				"Taint Dispute {} confirmed as Deliverable Taint {} on Deliverable {}. Unstarted consumers and parent completion are blocked; running tasks continue.",
-				dispute_id,
-				record.taint_id.as_uuid(),
-				record.deliverable_id.as_uuid()
-			),
-			format!(
-				"taint-confirmed:{root_thread_id}:{}",
-				record.taint_id.as_uuid()
-			),
-			None,
-		)
-		.await?;
-	}
-	Ok(record)
-}
-
-/// Persist one or more per-target bound `TaintWaiver`s in one atomic Conductor
-/// action.
-pub(crate) async fn record_taint_waivers(
-	access: &mut Access,
-	root_thread_id: Uuid,
-	waivers: &[aidash_domain::settlement::TaintWaiver],
-) -> Result<()> {
-	let tenant = access.identity.tenant.clone();
-	let root_task_id = crate::apps::workspaces::repositories::lineage::root_task_id_of_thread_in(
-		&mut **access.tx,
-		&tenant,
-		root_thread_id,
-	)
-	.await?
-	.ok_or_else(|| Error::NotFound("Root Task".into()))?;
-	crate::apps::workspaces::repositories::lineage::record_waivers_in(
-		&mut **access.tx,
-		&tenant,
-		root_task_id,
-		waivers,
-	)
-	.await
 }
 
 #[cfg(test)]

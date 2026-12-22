@@ -1517,6 +1517,9 @@ pub(super) async fn invoke(
 		aidash_domain::tool::conductor::BREAKER_RESUME => {
 			return resume_queue(access, run, &input, key).await;
 		}
+		op if aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op) => {
+			return decide(access, f, run, op, input, key).await;
+		}
 		_ => {}
 	}
 	// An answer to a Node's question is not new work for the Thread's team.
@@ -1548,6 +1551,65 @@ pub(super) async fn invoke(
 	team_operation(access, f, run, &task, call, input, key).await
 }
 
+/// What only the live Conductor of the Root decides (ADR 0253). A repeated call
+/// answers with what the first one recorded.
+async fn decide(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	op: &str,
+	input: Value,
+	key: &str,
+) -> Result<Value> {
+	use aidash_domain::tool::conductor::{PILOT_DECIDE, TAINT_CONFIRM, TAINT_WAIVE};
+	if let Some(result) = crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+		&mut **access.tx,
+		&access.identity.tenant,
+		run.id,
+		key,
+		&crate::registry::digest(&json!([run.id, op, input])),
+	)
+	.await?
+	{
+		return Ok(result);
+	}
+	let result = match op {
+		TAINT_CONFIRM => taint::confirm(access, &f.store, run, &input).await?,
+		TAINT_WAIVE => taint::waive(access, &f.store, run, &input).await?,
+		PILOT_DECIDE => work_queues::pilot::decide_as_conductor(access, f, run, &input).await?,
+		_ => return Err(Error::Invalid("unknown tool".into())),
+	};
+	record_receipt(access, run, op, &input, key, result).await
+}
+
+/// The team of `run`'s Card that has a queue of this name, preferring the one
+/// `rank` puts highest. Its own team and those its Task Plan started count.
+async fn queue_team(
+	access: &mut Access,
+	run: &Run,
+	queue: &str,
+	rank: impl Fn(&Saved) -> u8,
+) -> Result<(Uuid, Saved)> {
+	let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
+	roots.push(run.thread_id);
+	let mut found: Option<(u8, Uuid, Saved)> = None;
+	for root in roots {
+		let Some(state) = saved(access, root).await? else {
+			continue;
+		};
+		if !state.state.queues.contains_key(queue) {
+			continue;
+		}
+		let rank = rank(&state);
+		if found.as_ref().is_none_or(|(best, _, _)| rank > *best) {
+			found = Some((rank, root, state));
+		}
+	}
+	found
+		.map(|(_, root, state)| (root, state))
+		.ok_or_else(|| Error::NotFound("queue unavailable".into()))
+}
+
 /// The Conductor resumes a Breaker Hold on one of its Work Queues (#1849). It
 /// looks in its own team and in the teams its Task Plan started, preferring a
 /// queue that is held. A refusal, such as a third hold that waits for a
@@ -1557,35 +1619,16 @@ async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) 
 		.as_str()
 		.ok_or_else(|| Error::Invalid("Name the Work Queue to resume.".into()))?;
 	let key = format!("breaker-resume:{key}");
-	let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
-	roots.push(run.thread_id);
 	// A replayed call answers from the team it resumed, even once that hold
 	// is gone; otherwise the team whose queue is held.
-	let mut found: Option<(u8, Saved)> = None;
-	for root in roots {
-		let Some(state) = saved(access, root).await? else {
-			continue;
-		};
-		let Some(held) = state
-			.state
-			.queues
-			.get(queue)
-			.map(|q| q.state.breaker_hold().is_some())
-		else {
-			continue;
-		};
-		let rank = if state.state.seen.contains_key(&key) {
+	let (_, mut state) = queue_team(access, run, queue, |state| {
+		if state.state.seen.contains_key(&key) {
 			2
 		} else {
-			u8::from(held)
-		};
-		if found.as_ref().is_none_or(|(best, _)| rank > *best) {
-			found = Some((rank, state));
+			u8::from(state.state.queues[queue].state.breaker_hold().is_some())
 		}
-	}
-	let Some((_, mut state)) = found else {
-		return Err(Error::NotFound("queue unavailable".into()));
-	};
+	})
+	.await?;
 	match work_queues::resume_breaker(
 		&mut **access.tx,
 		&mut state,

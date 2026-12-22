@@ -89,6 +89,19 @@ pub(crate) struct QueueLimitInput {
 	pub why_limit: Option<String>,
 }
 
+/// The exit a person takes from a Work Queue's Pilot Gate (ADR 0253).
+/// `epoch` is the gate state they decided about. Closing the queue is its own
+/// operation.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PilotDecisionInput {
+	pub(crate) epoch: u64,
+	/// `retry` starts a new round with a fresh sample. `waive` lets the queue
+	/// go on under its present configuration.
+	pub(crate) decision: String,
+	pub(crate) reason: String,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SaveTopology {

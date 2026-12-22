@@ -5,7 +5,10 @@
 
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
-use crate::apps::identity::services::{access::Access, execution::conductor::plan};
+use crate::apps::identity::services::{
+	access::Access,
+	execution::conductor::{plan, taint},
+};
 use crate::apps::workspaces::repositories::{kanban, topology::test_fixtures::FixtureEnv};
 use aidash_domain::{
 	NewTask,
@@ -13,7 +16,7 @@ use aidash_domain::{
 	settlement::{
 		AttemptId, ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding,
 		DeliverableId, DeliverableKind, NonEmptyReason, ProducedDeliverable, Sha256Digest,
-		TaintDispute, TaintEvaluation, TaintTarget, TaintWaiver, WaiverOperation,
+		TaintEvaluation,
 	},
 	threads::kanban::{Column, Cursors},
 	topology::task_plan::{
@@ -303,27 +306,89 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p1)
 		.await
 		.unwrap();
-	tx.commit().await.unwrap();
-
-	let dispute_id = Uuid::new_v4();
-	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
-	let inserted = plan::record_taint_dispute(
-		&mut access,
-		&env.store,
-		card,
-		Some(root_run.id),
-		TaintDispute {
-			dispute_id,
+	record_binding_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&DeliverableBinding::DriveVersion {
 			deliverable_id: d1,
-			reported_by_task: "reader".into(),
-			reported_by_attempt: AttemptId::new(),
-			reason: NonEmptyReason::parse("data appears outdated").unwrap(),
-			reported_at: Utc::now(),
+			drive_id: Uuid::new_v4(),
+			version: 1,
+			normalized_path: "facts/input.csv".into(),
+			digest: digest('c'),
 		},
 	)
 	.await
 	.unwrap();
-	assert!(inserted);
+	let reader = env
+		.store
+		.create_task_in(
+			&mut tx,
+			card,
+			&NewTask {
+				task_model: None,
+				title: "Reader".into(),
+				description: "Read the input".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(root_task),
+			},
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let reader_run = env
+		.seed_agent_run(&mut tx, card, reader.id, "research")
+		.await;
+	record_consumed_input_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&ConsumedInput {
+			consumer_attempt: AttemptId::for_run(reader_run.id, 0),
+			consumer_task: reader.id.to_string(),
+			source: ConsumptionSource::TaskPlanDependency,
+			deliverables: BTreeSet::from([d1]),
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let conductor = env.store.run(&env.tenancy, root_run.id).await.unwrap();
+	let participant = env.store.run(&env.tenancy, reader_run.id).await.unwrap();
+
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	// Only an input this Task was handed can be reported.
+	let unknown = taint::report_invalid_input(
+		&mut access,
+		&env.store,
+		&participant,
+		&json!({"input": "facts/other.csv", "reason": "data appears outdated"}),
+		"call-0",
+	)
+	.await
+	.unwrap_err();
+	assert!(unknown.to_string().contains("facts/input.csv"), "{unknown}");
+	let mut reported = Vec::new();
+	// The same call twice is one report.
+	for _ in 0..2 {
+		reported.push(
+			taint::report_invalid_input(
+				&mut access,
+				&env.store,
+				&participant,
+				&json!({"input": "facts/input.csv", "reason": "data appears outdated"}),
+				"call-1",
+			)
+			.await
+			.unwrap(),
+		);
+	}
+	assert_eq!(reported[0], reported[1]);
+	assert_eq!(reported[0]["deliverable_id"], json!(d1));
+	let dispute_id = reported[0]["dispute_id"].clone();
 	// Dispute alone must NOT block sibling dispatch.
 	let eval = verify_unblocked_dispatch_in(
 		&mut **access.tx,
@@ -339,9 +404,11 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 		&Query::select()
 			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
 			.from(Alias::new("messages"))
-			.and_where(
-				Expr::col("idempotency_key").eq(format!("taint-dispute:{card}:{dispute_id}")),
-			)
+			.and_where(Expr::col("idempotency_key").eq(format!(
+				"{}taint-dispute:{}",
+				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+				dispute_id.as_str().unwrap()
+			)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut **access.tx)
@@ -349,21 +416,18 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 	.unwrap();
 	assert_eq!(wake_count, 1);
 
-	// Conductor confirms the dispute -> now d1 is blocked.
-	let source_1 = Uuid::new_v4();
-	let confirmed = plan::confirm_taint_dispute(
-		&mut access,
-		&env.store,
-		card,
-		Some(root_run.id),
-		source_1,
-		dispute_id,
-		"alice",
-		NonEmptyReason::parse("confirmed stale input").unwrap(),
-	)
-	.await
-	.unwrap();
-	assert_eq!(confirmed.deliverable_id, d1);
+	// Whoever is not the live Conductor of the Root decides nothing.
+	let confirmation = json!({"dispute_id": dispute_id, "reason": "confirmed stale input"});
+	assert!(
+		taint::confirm(&mut access, &env.store, &participant, &confirmation)
+			.await
+			.unwrap_err()
+			.is_forbidden()
+	);
+	let confirmed = taint::confirm(&mut access, &env.store, &conductor, &confirmation)
+		.await
+		.unwrap();
+	assert_eq!(confirmed["deliverable_id"], json!(d1));
 	assert!(matches!(
 		verify_unblocked_dispatch_in(
 			&mut **access.tx,
@@ -377,24 +441,25 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 		TaintEvaluation::Blocked { .. }
 	));
 
-	// Scoped waiver unblocks only (source_1, Task "sibling", Dispatch, d1).
-	plan::record_taint_waivers(
-		&mut access,
-		card,
-		&[TaintWaiver {
-			taint_id: confirmed.taint_id,
-			target: TaintTarget::Task {
-				task_id: "sibling".into(),
-			},
-			operation: WaiverOperation::Dispatch,
-			pinned_input: d1,
-			reason: NonEmptyReason::parse("accept snapshot for sibling").unwrap(),
-			waived_by: "alice".into(),
-			waived_at: Utc::now(),
+	// The waiver covers only (this taint, Task "sibling", Dispatch, d1).
+	let waiver = json!({
+		"reason": "accept snapshot for sibling",
+		"uses": [{
+			"taint_id": confirmed["taint_id"],
+			"operation": "dispatch",
+			"task": "sibling",
+			"pinned_input": d1,
 		}],
-	)
-	.await
-	.unwrap();
+	});
+	assert!(
+		taint::waive(&mut access, &env.store, &participant, &waiver)
+			.await
+			.unwrap_err()
+			.is_forbidden()
+	);
+	taint::waive(&mut access, &env.store, &conductor, &waiver)
+		.await
+		.unwrap();
 	assert_eq!(
 		verify_unblocked_dispatch_in(
 			&mut **access.tx,

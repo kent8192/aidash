@@ -1731,6 +1731,7 @@ pub const TOOLS: &[&str] = &[
 	"queue_delivery_read",
 	"queue_delivery_decide",
 	"queue_wave_read",
+	"report_invalid_input",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1886,6 +1887,8 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 	// Routing replaces the Subnode coordination list. Every participant
 	// still declares the outcome of its own Task, including a queue item.
 	names.push("task_outcome");
+	// Any participant can hold an input that proves wrong (ADR 0253).
+	names.push("report_invalid_input");
 	let may_enqueue = !in_queue
 		&& slots
 			.iter()

@@ -1178,10 +1178,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(
-		head("registry"),
-		["0131_merge_registry_tools_and_keyless_output"]
-	);
+	assert_eq!(head("registry"), ["0132_conductor_decision_tools"]);
 	assert_eq!(head("identity"), ["0186_remote_execution_resume"]);
 	assert_eq!(head("execution"), ["0323_task_settlements"]);
 	assert_eq!(head("knowledge"), ["0082_merge_drive_and_tenant_dreaming"]);
@@ -12439,6 +12436,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0129_queue_resume_tool"),
 			("registry", "0130_collection_tools"),
 			("registry", "0131_merge_registry_tools_and_keyless_output"),
+			("registry", "0132_conductor_decision_tools"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -12688,6 +12686,9 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 		("collection_rule_set", "0130_collection_tools"),
 		("record_query", "0130_collection_tools"),
 		("record_write", "0130_collection_tools"),
+		("taint_confirm", "0132_conductor_decision_tools"),
+		("taint_waive", "0132_conductor_decision_tools"),
+		("pilot_decide", "0132_conductor_decision_tools"),
 	] {
 		let entry = entries
 			.iter()

@@ -4,14 +4,16 @@ use aidash_domain::registry::{
 	bindings::{QualifiedRef, builtin_agents},
 };
 pub use aidash_domain::tool::conductor::{
-	ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, INTAKE_VERSION, MEDIA_EVIDENCE_VERSION,
-	MIGRATION_VERSION, PLAYBOOK_VERSION, QUEUE_SIZING_VERSION, REGISTRY_VERSION,
-	SETTLEMENT_VERSION, THREADS_VERSION, TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
+	ASK_VERIFICATION_VERSION, BREAKER_HOLD_VERSION, DISCOVERY_VERSION, ID, INTAKE_VERSION,
+	MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION, PLAYBOOK_VERSION, QUEUE_SIZING_VERSION,
+	REGISTRY_VERSION, SETTLEMENT_VERSION, THREADS_VERSION, TOPOLOGY_VERSION, VERSION,
+	WORK_QUEUE_ITEMS_VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
 	tool::conductor::{
-		BREAKER_RESUME, HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, tools_for,
+		BREAKER_RESUME, DECISION_TOOLS, HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS,
+		tools_for,
 	},
 };
 use serde_json::json;
@@ -19,8 +21,9 @@ pub const GUIDE: &str = "aidash.conducting-guide";
 
 /// Every pinned Conductor this release declares, newest first. Registry
 /// reads, startup seeding and Run-only subjects all use this list.
-pub(super) const INSTALLED: [&str; 13] = [
+pub(super) const INSTALLED: [&str; 14] = [
 	VERSION,
+	BREAKER_HOLD_VERSION,
 	MEDIA_EVIDENCE_VERSION,
 	SETTLEMENT_VERSION,
 	MIGRATION_VERSION,
@@ -68,6 +71,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let mut instructions = if matches!(
 		version,
 		VERSION
+			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
 			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
@@ -77,7 +81,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		let guide = include_str!("conducting-guide-0.1.10.txt");
 		if matches!(
 			version,
-			VERSION | MEDIA_EVIDENCE_VERSION | SETTLEMENT_VERSION
+			VERSION | BREAKER_HOLD_VERSION | MEDIA_EVIDENCE_VERSION | SETTLEMENT_VERSION
 		) {
 			// Held-work settlement follows the paragraph on returned work (ADR 0216).
 			let (before, after) = guide
@@ -87,7 +91,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 				"{before}{SETTLEMENT_ANCHOR}\n{}{after}",
 				include_str!("conducting-settlement.md")
 			);
-			if version == VERSION {
+			if matches!(version, VERSION | BREAKER_HOLD_VERSION) {
 				for (old, new) in ITEM_OUTPUT_REPLACEMENTS {
 					guide = guide.replacen(old, new, 1);
 				}
@@ -169,6 +173,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	if matches!(
 		version,
 		VERSION
+			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
 			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
@@ -178,7 +183,11 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	}
 	if matches!(
 		version,
-		VERSION | MEDIA_EVIDENCE_VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION
+		VERSION
+			| BREAKER_HOLD_VERSION
+			| MEDIA_EVIDENCE_VERSION
+			| SETTLEMENT_VERSION
+			| MIGRATION_VERSION
 	) {
 		instructions.push_str(r#"
 ## Plan work migration across Topologies
@@ -187,12 +196,19 @@ Use topology_check to inspect work_pieces. Supply migration with a unique id, re
 Honor Graph View mappings and migration_mode. In automatic mode obtain approval for new rights, disclosures or irreversible loss. In approval_required mode obtain it for each change. Keep a fixed team until the requester permits a change. Only the requester can set approve_migration. Keep private material out of handoffs.
 "#);
 	}
-	if matches!(version, VERSION | MEDIA_EVIDENCE_VERSION) {
+	if matches!(
+		version,
+		VERSION | BREAKER_HOLD_VERSION | MEDIA_EVIDENCE_VERSION
+	) {
 		instructions.push_str("\nUse one structured media input per item for $input. Independent reading needs a drive source with node and path. Readers submit the same structured source and page privately.\n");
+	}
+	if matches!(version, VERSION | BREAKER_HOLD_VERSION) {
+		instructions.push('\n');
+		instructions.push_str(include_str!("conducting-breaker-hold.md"));
 	}
 	if version == VERSION {
 		instructions.push('\n');
-		instructions.push_str(include_str!("conducting-breaker-hold.md"));
+		instructions.push_str(include_str!("conducting-invalid-inputs.md"));
 	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
 		"name":{"en":"Conducting guide"},"description":{"en":"Settle a request, choose its team and judge the result."},
@@ -207,9 +223,11 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
 			// Keep the schema-bearing tools eager and leave room for a
 			// discoverable tool beside the Conductor's initial tool set.
-			schema_bytes: if matches!(
+			schema_bytes: if version == VERSION {
+				60_000
+			} else if matches!(
 				version,
-				VERSION
+				BREAKER_HOLD_VERSION
 					| MEDIA_EVIDENCE_VERSION
 					| SETTLEMENT_VERSION
 					| MIGRATION_VERSION
@@ -228,9 +246,11 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 			} else {
 				aidash_domain::exposure::DeferredBudgets::default().schema_bytes
 			},
-			skill_bytes: if matches!(
+			skill_bytes: if version == VERSION {
+				60_000
+			} else if matches!(
 				version,
-				VERSION
+				BREAKER_HOLD_VERSION
 					| MEDIA_EVIDENCE_VERSION
 					| SETTLEMENT_VERSION
 					| MIGRATION_VERSION
@@ -258,6 +278,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	let wave_read: &[&str] = if matches!(
 		version,
 		VERSION
+			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
 			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
@@ -267,8 +288,13 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	} else {
 		&[]
 	};
-	let breaker: &[&str] = if version == VERSION {
+	let breaker: &[&str] = if matches!(version, VERSION | BREAKER_HOLD_VERSION) {
 		&[BREAKER_RESUME]
+	} else {
+		&[]
+	};
+	let decisions: &[&str] = if version == VERSION {
+		DECISION_TOOLS
 	} else {
 		&[]
 	};
@@ -277,6 +303,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		.chain(plan_tools)
 		.chain(wave_read)
 		.chain(breaker)
+		.chain(decisions)
 	{
 		let mut target = QualifiedRef::builtin(node, name);
 		if name == "task_plan_apply"
@@ -310,7 +337,10 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 				}
 				_ => {}
 			}
-		} else if !matches!(version, VERSION | MEDIA_EVIDENCE_VERSION) {
+		} else if !matches!(
+			version,
+			VERSION | BREAKER_HOLD_VERSION | MEDIA_EVIDENCE_VERSION
+		) {
 			match name {
 				"goal_propose" => target.version = "1.1.0".into(),
 				"topology_check" | "topology_apply" | "task_plan_apply" => {
@@ -400,6 +430,7 @@ mod tests {
 			(ASK_VERIFICATION_VERSION, "1.3.0", "1.3.0"),
 			(MIGRATION_VERSION, "1.3.0", "1.3.0"),
 			(SETTLEMENT_VERSION, "1.3.0", "1.3.0"),
+			(BREAKER_HOLD_VERSION, "1.3.0", "1.3.0"),
 			(VERSION, "1.3.0", "1.3.0"),
 		] {
 			let [_, mut agent] = definitions_for_version(node, version).unwrap();
@@ -422,7 +453,8 @@ mod tests {
 
 	#[test]
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
-		let [guide, agent] = definitions_for_version("aidash://test", SETTLEMENT_VERSION).unwrap();
+		let [guide, agent] =
+			definitions_for_version("aidash://test", BREAKER_HOLD_VERSION).unwrap();
 		let text = guide.config["instructions"].as_str().unwrap();
 		let [old, _] = definitions_for_version("aidash://test", WORK_QUEUE_ITEMS_VERSION).unwrap();
 		assert_eq!(
@@ -453,13 +485,21 @@ mod tests {
 				1
 			)
 		);
-		// The current release names the Item Output Folder and explains the
-		// Breaker Hold. Each replaced sentence occurs once in the pinned text.
+		// 0.1.15 names the Item Output Folder and explains the Breaker Hold,
+		// after the media input of 0.1.14. Each replaced sentence occurs once in the pinned text.
 		let mut expected = settlement_text.to_owned();
 		for (old, new) in ITEM_OUTPUT_REPLACEMENTS {
 			assert_eq!(expected.matches(old).count(), 1, "{old}");
 			expected = expected.replacen(old, new, 1);
 		}
+		let [media, _] = definitions_for_version("aidash://test", MEDIA_EVIDENCE_VERSION).unwrap();
+		let media_input = media.config["instructions"]
+			.as_str()
+			.unwrap()
+			.strip_prefix(settlement_text)
+			.unwrap();
+		assert!(media_input.contains("structured media input"));
+		expected.push_str(media_input);
 		expected.push('\n');
 		expected.push_str(include_str!("conducting-breaker-hold.md"));
 		assert_eq!(text, expected);
@@ -656,15 +696,40 @@ mod tests {
 			definitions_for_version(node, MEDIA_EVIDENCE_VERSION).unwrap();
 		assert_eq!(media_evidence.version, "0.1.14");
 		let [current, current_agent] = definitions(node).unwrap();
-		assert_eq!(current.version, "0.1.15");
-		// The current release adds the Breaker Hold resume on top of 0.1.14.
+		assert_eq!(current.version, "0.1.16");
+		let [breaker_hold, breaker_hold_agent] =
+			definitions_for_version(node, BREAKER_HOLD_VERSION).unwrap();
+		assert_eq!(breaker_hold.version, "0.1.15");
+		// 0.1.15 adds the Breaker Hold resume on top of 0.1.14.
 		let mut expected = media_evidence_agent.config.clone();
-		expected["bindings"][0]["target"]["version"] = json!(VERSION);
+		expected["bindings"][0]["target"]["version"] = json!(BREAKER_HOLD_VERSION);
 		expected["bindings"].as_array_mut().unwrap().push(json!({
 			"kind":"tool","target":QualifiedRef::builtin(node, BREAKER_RESUME),
 			"alias":BREAKER_RESUME,"exposure":"eager"
 		}));
+		assert_eq!(breaker_hold_agent.config, expected);
+		// The current release adds the decisions about taints and Pilot Gates.
+		let mut expected = breaker_hold_agent.config.clone();
+		expected["bindings"][0]["target"]["version"] = json!(VERSION);
+		for budget in ["schema_bytes", "skill_bytes"] {
+			assert_eq!(expected["exposure"][budget], 56_000, "{budget}");
+			expected["exposure"][budget] = json!(60_000);
+		}
+		for name in DECISION_TOOLS {
+			expected["bindings"].as_array_mut().unwrap().push(json!({
+				"kind":"tool","target":QualifiedRef::builtin(node, name),
+				"alias":name,"exposure":"eager"
+			}));
+		}
 		assert_eq!(current_agent.config, expected);
+		assert_eq!(
+			current.config["instructions"].as_str().unwrap(),
+			format!(
+				"{}\n{}",
+				breaker_hold.config["instructions"].as_str().unwrap(),
+				include_str!("conducting-invalid-inputs.md")
+			)
+		);
 		assert_eq!(
 			previous.config["instructions"],
 			include_str!("conducting-guide.md")
@@ -745,6 +810,7 @@ mod tests {
 			(ask_verification, ask_verification_agent),
 			(migration, migration_agent),
 			(settlement, settlement_agent),
+			(breaker_hold, breaker_hold_agent),
 			(current, current_agent),
 		] {
 			assert_eq!(
