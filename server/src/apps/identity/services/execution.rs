@@ -2023,6 +2023,40 @@ impl WorkerAuthority {
 			return self.poll_external_agent_seat_job(run, operation).await;
 		}
 		let mut access = Access::under_lease(&*self.access.read().await).await?;
+		let planned: Result<_> = async {
+			conductor::teams::require_current_seat(&mut access, run).await?;
+			let plan =
+				external_agent_materials::plan(store, &mut access, run, &request.input_messages)
+					.await?;
+			let pod = if plan.roots.is_empty() {
+				None
+			} else {
+				Some(external_agent_materials::pod(store, &mut access, run).await?)
+			};
+			Ok((plan.roots, pod))
+		}
+		.await;
+		let (roots, pod) = access.finish(planned).await?;
+		let listed = match pod {
+			Some(pod) => {
+				// The Runner may answer slowly. No transaction is open meanwhile, and the
+				// admission below checks the authority and the database's part again.
+				let mut outer = self.access.write().await;
+				let (listed, _visibility) = self
+					.without_pod_file_authority(
+						&mut outer,
+						store,
+						run,
+						|| Error::Forbidden,
+						external_agent_materials::scratch_files(&pod, &roots),
+					)
+					.await?;
+				Self::remember_file_catalog(&mut outer, run, None).await?;
+				listed
+			}
+			None => Vec::new(),
+		};
+		let mut access = Access::under_lease(&*self.access.read().await).await?;
 		let result: Result<_> = async {
 			conductor::teams::require_current_seat(&mut access, run).await?;
 			let metadata = run.metadata();
@@ -2052,9 +2086,16 @@ impl WorkerAuthority {
 				));
 			}
 			let mut area = crate::capabilities::sessions::for_run(&mut access, run).await?;
-			let materials =
-				external_agent_materials::resolve(store, &mut access, run, &request.input_messages)
+			let plan =
+				external_agent_materials::plan(store, &mut access, run, &request.input_messages)
 					.await?;
+			if plan.roots != roots {
+				return Err(Error::Conflict(
+					"The inputs of this item changed while its files were listed".into(),
+				));
+			}
+			let mut materials = plan.materials;
+			materials.extend(listed);
 			let profile_digest = aidash_domain::registry::rules::digest(&json!([
 				"external-agent-profile",
 				store.deployment.as_str(),

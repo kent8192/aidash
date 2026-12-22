@@ -2,10 +2,13 @@
 use aidash_application::{
 	Error, Result,
 	capabilities::pod::files as scratch,
-	external_agent::TransferFile,
+	external_agent::{ResolvedMaterial, TransferFile},
 	ports::capabilities::{pod_operations::PodContext, runner::RunnerTransport},
 };
-use aidash_domain::{external_agent::JOBS_PATH, registry::rules::validate_path};
+use aidash_domain::{
+	external_agent::{JOBS_PATH, Material},
+	registry::rules::validate_path,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -20,6 +23,7 @@ pub(super) async fn retain(
 	job: Uuid,
 	max_bytes: u64,
 	files: &[TransferFile],
+	materials: &[ResolvedMaterial],
 	output_prefix: Option<&str>,
 ) -> Result<Value> {
 	let mut paths = BTreeSet::new();
@@ -34,7 +38,7 @@ pub(super) async fn retain(
 			"External Agent artifacts exceed the workspace limits".into(),
 		));
 	}
-	let destinations = destinations(files, job, output_prefix)?;
+	let destinations = destinations(files, materials, job, output_prefix)?;
 	// Everything is fetched and checked before the first write. A write that fails
 	// part way leaves no receipt, and the next pass writes the same bytes to the
 	// same paths again.
@@ -54,30 +58,42 @@ pub(super) async fn retain(
 
 /// Where each file goes, in order. Two files that would land on one path, or a
 /// file that would land where another needs a directory, fail the whole set.
+///
+/// A material that came from the Item Output Folder goes back to the path it was
+/// admitted from, so an edit replaces the earlier Participant's version. An edited
+/// copy of any other input stays a new file: a seat never writes to its inputs.
 fn destinations(
 	files: &[TransferFile],
+	materials: &[ResolvedMaterial],
 	job: Uuid,
 	output_prefix: Option<&str>,
 ) -> Result<Vec<String>> {
 	let prefix = output_prefix
 		.map(|p| p.trim_start_matches("/work/").trim_matches('/'))
 		.filter(|p| !p.is_empty());
+	let below = |path: &str| {
+		prefix
+			.and_then(|prefix| path.strip_prefix(prefix))
+			.is_some_and(|rest| rest.starts_with('/'))
+	};
 	let mut taken = BTreeSet::new();
 	let paths = files
 		.iter()
 		.map(|file| {
 			validate_path(&file.path)?;
-			let path = match prefix {
-				Some(prefix)
-					if file
-						.path
-						.strip_prefix(prefix)
-						.is_some_and(|rest| rest.starts_with('/')) =>
-				{
-					file.path.clone()
-				}
-				Some(prefix) => format!("{prefix}/{}", file.path),
-				None => format!("external-agent/{job}/{}", file.path),
+			let original = materials
+				.iter()
+				.find(|material| material.file.path == file.path)
+				.and_then(|material| match &material.source {
+					Material::Scratch { path, .. } => Some(path),
+					_ => None,
+				})
+				.filter(|path| below(path));
+			let path = match (original, prefix) {
+				(Some(original), _) => original.clone(),
+				(None, Some(_)) if below(&file.path) => file.path.clone(),
+				(None, Some(prefix)) => format!("{prefix}/{}", file.path),
+				(None, None) => format!("external-agent/{job}/{}", file.path),
 			};
 			validate_path(&path)?;
 			if !taken.insert(path.clone()) {
@@ -163,7 +179,7 @@ mod tests {
 	#[case::distinct(&["answer.txt", "answer.txt.bak", "queues/q/i/notes/answer.txt"], true)]
 	fn one_destination_belongs_to_one_file(#[case] paths: &[&str], #[case] accepted: bool) {
 		let files: Vec<_> = paths.iter().map(|path| file(path)).collect();
-		let placed = destinations(&files, Uuid::nil(), Some("/work/queues/q/i/"));
+		let placed = destinations(&files, &[], Uuid::nil(), Some("/work/queues/q/i/"));
 		assert_eq!(placed.is_ok(), accepted, "{placed:?}");
 		if let Ok(placed) = placed {
 			assert!(placed.iter().all(|path| path.starts_with("queues/q/i/")));
@@ -171,8 +187,38 @@ mod tests {
 	}
 
 	#[test]
+	fn an_edited_output_goes_back_and_an_edited_input_stays_a_new_file() {
+		let material = |id: &str, path: &str| -> ResolvedMaterial {
+			serde_json::from_value(json!({
+				"source": {"kind": "scratch", "path": path, "expected_digest": "0".repeat(64)},
+				"file": file(&format!("materials/{id}/{}", path.rsplit('/').next().unwrap())),
+			}))
+			.unwrap()
+		};
+		let materials = [
+			material("1", "queues/q/i/notes/report.md"),
+			material("2", "inputs/report.md"),
+			material("3", "queues/q/i2/report.md"),
+		];
+		let edited: Vec<_> = materials.iter().map(|m| file(&m.file.path)).collect();
+		let place = |files: &[TransferFile]| {
+			destinations(files, &materials, Uuid::nil(), Some("/work/queues/q/i/"))
+		};
+		assert_eq!(
+			place(&edited).unwrap(),
+			[
+				"queues/q/i/notes/report.md",
+				"queues/q/i/materials/2/report.md",
+				"queues/q/i/materials/3/report.md",
+			]
+		);
+		// The edited copy and a file under the original name cannot both be kept.
+		assert!(place(&[edited[0].clone(), file("queues/q/i/notes/report.md")]).is_err());
+	}
+
+	#[test]
 	fn a_job_without_a_prefix_gets_its_own_directory() {
-		let placed = destinations(&[file("answer.txt")], Uuid::nil(), None).unwrap();
+		let placed = destinations(&[file("answer.txt")], &[], Uuid::nil(), None).unwrap();
 		assert_eq!(
 			placed,
 			[format!("external-agent/{}/answer.txt", Uuid::nil())]

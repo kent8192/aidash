@@ -171,10 +171,25 @@ pub(super) fn wire_observation_from_result(
 /// What the asker reads. A turn may end without a word, for example after it only
 /// wrote files, and an empty answer would leave the asker waiting.
 fn response_text(result: &Value) -> String {
-	match result["response"].as_str().map(str::trim) {
+	let mut text = match result["response"].as_str().map(str::trim) {
 		Some(text) if !text.is_empty() => text.to_owned(),
 		_ => "The External Agent finished without a written answer.".into(),
+	};
+	// A person accepted the answer although its files are lost.
+	if let Some(error) = unsaved_files(result) {
+		text.push_str("\n\nThe files of this answer are not available. ");
+		text.push_str(&error);
 	}
+	text
+}
+
+/// Why the files of a finished turn are not in the Task Layer. The answer may rest
+/// on them, and running the prompt again could repeat what it already did.
+fn unsaved_files(result: &Value) -> Option<String> {
+	let error = result["artifacts_error"].as_str()?;
+	Some(format!(
+		"The External Agent's files were not saved: {error}"
+	))
 }
 
 /// The files of this one turn.
@@ -1103,7 +1118,9 @@ impl Executor<'_> {
 	) -> Result<()> {
 		let store = self.environment.store();
 		let now = Utc::now();
-		if status.state == "completed" && status.result["status"] == "completed" {
+		let completed = status.state == "completed" && status.result["status"] == "completed";
+		let unsaved = unsaved_files(&status.result).filter(|_| completed);
+		if completed && unsaved.is_none() {
 			turn.end = Some(TurnEnd::Response);
 			return self.finish_turn(run, step, turn).await;
 		}
@@ -1126,12 +1143,24 @@ impl Executor<'_> {
 		}
 		let obs =
 			wire_observation_from_result(status.operation_id, &status.state, &status.result, now);
-		let translation = to_external_agent_signal(
-			&obs,
-			status.profile.clone(),
-			status.credential_generation,
-			status.secret_scope,
-		);
+		let translation = match unsaved {
+			// The prompt is done, so a person decides about the lost files.
+			Some(detail) => SignalTranslation::Classified {
+				signal: ExternalAgentSignal::UnknownDisconnect {
+					profile: status.profile.clone(),
+					exchange_id: obs.exchange_id,
+					session_id: obs.session_id.clone(),
+					detail,
+					dispatch: DispatchProof::Queued,
+				},
+			},
+			None => to_external_agent_signal(
+				&obs,
+				status.profile.clone(),
+				status.credential_generation,
+				status.secret_scope,
+			),
+		};
 		let signal = match settle_only_proven_failures(translation, &obs, status.profile) {
 			SignalTranslation::CancelledBeforePrompt => {
 				self.environment
@@ -1516,6 +1545,11 @@ mod tests {
 		assert_eq!(answer_files(&result), vec!["a.md", "b/c.md"]);
 		assert_eq!(response_text(&json!({"response":"done"})), "done");
 		assert!(answer_files(&json!({"response":"done"})).is_empty());
+		// A turn whose files were lost says so, and it does not end by itself.
+		let lost = json!({"response":"done","artifacts_error":"two files for a.md"});
+		assert!(unsaved_files(&lost).is_some());
+		assert!(response_text(&lost).contains("two files for a.md"));
+		assert_eq!(unsaved_files(&result), None);
 	}
 
 	fn sample_task() -> Task {

@@ -253,6 +253,9 @@ impl OperationReconciliationRepository for Repository<'_> {
 			.ok_or_else(|| {
 				aidash_application::Error::Conflict("Scratch Space is unavailable".into())
 			})?;
+		// Fixed when the job was admitted, so an edit goes back where the file came from.
+		let materials: Option<Vec<aidash_application::external_agent::ResolvedMaterial>> =
+			serde_json::from_value(snapshot.input["materials"].clone())?;
 		super::external_agent_artifacts::retain(
 			runner,
 			&pod,
@@ -260,6 +263,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 			job,
 			self.store.capabilities.0.working_bytes,
 			files,
+			&materials.unwrap_or_default(),
 			snapshot.input["output_prefix"].as_str(),
 		)
 		.await

@@ -20,12 +20,30 @@ use std::collections::BTreeMap;
 /// As many files as one job may carry.
 const FILE_LIMIT: usize = 1024;
 
-pub(super) async fn resolve(
+/// A file or folder of the Scratch Space whose files the seat gets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Root {
+	path: String,
+	/// The item declares this path as an input, so the seat never starts without it.
+	/// The Item Output Folder may still be absent, and plain words name no file.
+	required: bool,
+}
+
+/// What the database knows about the seat's files. The Scratch Space files below
+/// `roots` are missing here: only the Runner can list them, and nobody waits for the
+/// Runner while a transaction is open (ADR 0219).
+pub(super) struct Plan {
+	pub(super) materials: Vec<ResolvedMaterial>,
+	pub(super) roots: Vec<Root>,
+}
+
+/// Resolve the files of the seat's messages and its item under the current authority.
+pub(super) async fn plan(
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
 	messages: &[Uuid],
-) -> Result<Vec<ResolvedMaterial>> {
+) -> Result<Plan> {
 	let metadata = run.metadata();
 	let mut materials = Vec::new();
 	let mut attached = BTreeMap::new();
@@ -44,17 +62,21 @@ pub(super) async fn resolve(
 		}
 	}
 	let Some((inputs, output_dir)) = teams::seat_item(access, run).await? else {
-		return Ok(materials);
+		return Ok(Plan {
+			materials,
+			roots: Vec::new(),
+		});
 	};
-	let mut roots = vec![
-		work_path(&output_dir)
+	let mut roots = vec![Root {
+		path: work_path(&output_dir)
 			.ok_or_else(|| Error::Invalid("invalid Item Output Folder".into()))?,
-	];
+		required: false,
+	}];
 	for input in &inputs {
 		match input {
 			// An input may be a path or plain words. Words name no file and stay in
 			// the instruction, which the seat gets in full.
-			QueueItemInputValue::Text(text) => roots.extend(work_path(text)),
+			QueueItemInputValue::Text(text) => roots.extend(input_root(text)),
 			QueueItemInputValue::Media(MediaSourceRef::Drive { node, path }) => {
 				let (_, entry) =
 					crate::apps::drives::tools::seat_file(store, access, run, node, path).await?;
@@ -81,18 +103,44 @@ pub(super) async fn resolve(
 	let mut files = crate::bootstrap::file_scope(Some(store), access, Some(run));
 	let area = files.for_run(&metadata).await?;
 	files.authorize(&area, "file.read").await?;
-	let pod = files
-		.pod(&metadata)
+	Ok(Plan { materials, roots })
+}
+
+/// The Pod that lists the files of a plan with roots.
+pub(super) async fn pod(store: &Store, access: &mut Access, run: &Run) -> Result<PodContext> {
+	crate::bootstrap::file_scope(Some(store), access, Some(run))
+		.pod(&run.metadata())
 		.await?
-		.ok_or_else(|| Error::Conflict("Scratch Space is unavailable".into()))?;
+		.ok_or_else(|| Error::Conflict("Scratch Space is unavailable".into()))
+}
+
+/// The current version of every Scratch Space file below `roots`. The caller holds
+/// no transaction. Staging refuses a file that changes after this.
+pub(super) async fn scratch_files(
+	pod: &PodContext,
+	roots: &[Root],
+) -> aidash_application::Result<Vec<ResolvedMaterial>> {
 	let mut found = BTreeMap::new();
 	for root in roots {
-		list(&pod, root, &mut found).await?;
+		list(pod, &root.path, &mut found).await?;
+		require(root, &found)?;
 	}
-	for (_, file) in found {
-		materials.push(scratch_material(file)?);
+	found.into_values().map(scratch_material).collect()
+}
+
+/// Refuse a declared input that names no file.
+fn require(root: &Root, found: &BTreeMap<String, ManifestFile>) -> aidash_application::Result<()> {
+	let present = found.keys().any(|path| {
+		path.strip_prefix(&root.path)
+			.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+	});
+	if root.required && !present {
+		return Err(aidash_application::Error::Invalid(format!(
+			"The declared input /work/{} of this item is missing",
+			root.path
+		)));
 	}
-	Ok(materials)
+	Ok(())
 }
 
 async fn attachments(
@@ -135,15 +183,37 @@ fn work_path(text: &str) -> Option<String> {
 	(!path.is_empty() && validate_path(path).is_ok()).then(|| path.to_owned())
 }
 
+/// A declared input as a place to look for files, unless it can only be plain words.
+/// Text is surely a path when it names `/work`, ends like a folder, or is a file with
+/// an extension inside a folder. A single word may be either, so its absence is no error.
+fn input_root(text: &str) -> Option<Root> {
+	let path = work_path(text)?;
+	let text = text.trim();
+	let file_in_folder = path
+		.rsplit_once('/')
+		.and_then(|(_, name)| name.rsplit_once('.'))
+		.is_some_and(|(stem, extension)| {
+			!stem.is_empty()
+				&& extension.chars().all(|c| c.is_ascii_alphanumeric())
+				&& extension.chars().any(|c| c.is_ascii_alphabetic())
+		});
+	let required = !text.contains(char::is_whitespace)
+		&& (text.starts_with("/work/")
+			|| text.starts_with("work/")
+			|| text.ends_with('/')
+			|| file_in_folder);
+	Some(Root { path, required })
+}
+
 /// Every file at or below `root` in its current version. Nothing, if it is absent.
 async fn list(
 	pod: &PodContext,
-	root: String,
+	root: &str,
 	found: &mut BTreeMap<String, ManifestFile>,
-) -> Result<()> {
+) -> aidash_application::Result<()> {
 	let mut request = FileManifestRequest {
 		scratch_space_id: pod.scratch_space_id().to_owned(),
-		root,
+		root: root.to_owned(),
 		ignore_files: Vec::new(),
 		include: Vec::new(),
 		exclude: Vec::new(),
@@ -156,7 +226,7 @@ async fn list(
 		let next = page.files.last().map(|file| file.path.clone());
 		found.extend(page.files.into_iter().map(|file| (file.path.clone(), file)));
 		if found.len() > FILE_LIMIT {
-			return Err(Error::Invalid(format!(
+			return Err(aidash_application::Error::Invalid(format!(
 				"The inputs of this item have more than {FILE_LIMIT} files"
 			)));
 		}
@@ -164,7 +234,7 @@ async fn list(
 			return Ok(());
 		}
 		if next.is_none() || next == request.after {
-			return Err(Error::Conflict(
+			return Err(aidash_application::Error::Conflict(
 				"Execution Pod manifest cursor did not advance".into(),
 			));
 		}
@@ -174,8 +244,47 @@ async fn list(
 
 #[cfg(test)]
 mod tests {
-	use super::work_path;
+	use super::{ManifestFile, Root, input_root, require, work_path};
 	use rstest::rstest;
+	use std::collections::BTreeMap;
+
+	#[rstest]
+	#[case::named("/work/input.pdf", true)]
+	#[case::relative("inputs/page-1.png", true)]
+	#[case::folder("inputs/", true)]
+	#[case::with_a_space("/work/my input.pdf and more", false)]
+	#[case::word("Summarize", false)]
+	#[case::words("Compare a.md and b/c.md", false)]
+	#[case::choice("and/or", false)]
+	#[case::date("2026/12/23", false)]
+	fn a_missing_file_is_an_error_only_when_the_input_is_surely_a_path(
+		#[case] text: &str,
+		#[case] required: bool,
+	) {
+		let root = input_root(text).unwrap();
+		assert_eq!(root.required, required);
+		let mut found = BTreeMap::new();
+		// A neighbour with the same prefix is not the declared input.
+		let near = format!("{}.old", root.path);
+		found.insert(near.clone(), file(&near));
+		assert_eq!(require(&root, &found).is_err(), required);
+		found.insert(root.path.clone(), file(&root.path));
+		assert!(require(&root, &found).is_ok());
+		// The Item Output Folder is absent until somebody writes there.
+		let output = Root {
+			path: "queues/q/i".into(),
+			required: false,
+		};
+		assert!(require(&output, &found).is_ok());
+	}
+
+	fn file(path: &str) -> ManifestFile {
+		ManifestFile {
+			path: path.into(),
+			size: 1,
+			sha256: "0".repeat(64),
+		}
+	}
 
 	#[rstest]
 	#[case("inputs/a.md", Some("inputs/a.md"))]
