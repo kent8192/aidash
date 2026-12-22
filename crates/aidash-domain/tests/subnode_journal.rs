@@ -321,6 +321,33 @@ fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
 	assert_eq!(value(&fold(&rows).unwrap()), value(&state));
 }
 
+/// The Journal and the scheduler agree which item a taint holds, also after a
+/// cold replay (ADR 0253 Section 3).
+#[test]
+fn a_taint_hold_lets_the_next_item_start_and_replays() {
+	let (mut state, mut events) = setup(2);
+	let holds = |items: &[&str]| Change::TaintHoldsRecorded {
+		queue: "q".into(),
+		items: items.iter().map(ToString::to_string).collect(),
+	};
+	events.push(accept(&mut state, holds(&["0"])));
+	let (refused, reason) = step(&mut state, dispatch(0));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	events.push(refused);
+	events.push(accept(&mut state, dispatch(1)));
+	let rows: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	let mut cold = fold(&rows).unwrap();
+	assert_eq!(value(&cold), value(&state));
+	let (_, reason) = step(&mut cold, dispatch(0));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	accept(&mut state, holds(&[]));
+	accept(&mut state, dispatch(0));
+	assert_eq!(
+		step(&mut state, holds(&["9"])).1,
+		Some(Refusal::UnknownItem)
+	);
+}
+
 #[test]
 fn single_dispatch_cannot_skip_the_first_item_or_weaken_a_legacy_batch() {
 	let (mut state, mut events) = setup(3);

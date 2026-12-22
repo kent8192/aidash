@@ -275,8 +275,26 @@ pub(crate) fn decide(
 		.queues
 		.get(queue_name)
 		.ok_or_else(|| Error::NotFound("Work Queue not found".into()))?
-		.state
 		.decide_pilot(&queue, input, now))
+}
+
+/// Journal what a fact that already happened means to the gate. A queue without
+/// a live gate takes no notice. Any other refusal fails the transaction: the
+/// fact and the gate would disagree about the queue.
+pub(crate) async fn observe_in(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+	queue_name: &str,
+	input: &PilotGateInput,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	if gate(state, queue_name)?.is_none_or(|gate| !gate.is_active() || gate.is_closed()) {
+		return Ok(());
+	}
+	let events = decide(state, queue_name, input, now)?.map_err(refused)?;
+	let key = format!("pilot:{queue_name}:{}", state.state.sequence);
+	record_in(store, tx, state, queue_name, events, key).await
 }
 
 /// Journal decided gate events and refresh the queue the dispatcher reads.

@@ -52,11 +52,14 @@ pub(super) async fn can_start(
 	creator: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
-	if !queue.state.can_start(super::DispatchAdmission {
-		budget_refused: false,
-		capacity_waiting: queue.capacity_waiting,
-		now,
-	}) || super::work_queue_signals::capacity_waiting(
+	if !queue.state.can_start_with_corrections(
+		super::DispatchAdmission {
+			budget_refused: false,
+			capacity_waiting: queue.capacity_waiting,
+			now,
+		},
+		|id| correction_ready(queue, id),
+	) || super::work_queue_signals::capacity_waiting(
 		access.tx.native_mut(),
 		&access.identity.tenant,
 		&super::active_trees(queue),
@@ -73,16 +76,17 @@ pub(super) async fn can_start(
 	))
 }
 
+/// The Back Pass reply a correction waits for has arrived.
+fn correction_ready(queue: &WorkQueueRuntime, item: &str) -> bool {
+	queue.executions.get(item).is_some_and(|exec| {
+		exec.phase == super::ItemPhase::WaitingForCorrection && !exec.pending_notices.is_empty()
+	})
+}
+
 fn runnable_at(queue: &WorkQueueRuntime, now: DateTime<Utc>) -> usize {
-	queue.state.runnable_count_with_corrections_at(
-		|id| {
-			queue.executions.get(id).is_some_and(|exec| {
-				exec.phase == super::ItemPhase::WaitingForCorrection
-					&& !exec.pending_notices.is_empty()
-			})
-		},
-		now,
-	)
+	queue
+		.state
+		.runnable_count_with_corrections_at(|id| correction_ready(queue, id), now)
 }
 
 pub(super) fn has_work_at(queue: &WorkQueueRuntime, now: DateTime<Utc>) -> bool {

@@ -994,6 +994,12 @@ impl PilotGate {
 		])
 	}
 
+	/// The queue itself closed. That is journaled as a change of the queue, so
+	/// the gate follows it without an event of its own.
+	pub(crate) fn close(&mut self) {
+		self.closed = true;
+	}
+
 	/// Whether bulk items wait for a sample's proof.
 	fn awaits_proof(&self) -> bool {
 		!self.closed

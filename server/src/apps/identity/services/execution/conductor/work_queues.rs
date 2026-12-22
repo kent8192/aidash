@@ -21,6 +21,8 @@ pub(crate) mod pilot;
 mod readings;
 #[path = "work_queues/recipient.rs"]
 mod recipient;
+#[path = "work_queues/taint.rs"]
+mod taint;
 
 use super::{Access, Error, Federation, Result, Saved, nodes, plan, teams};
 use crate::{
@@ -1834,6 +1836,7 @@ async fn dispatch_queue_batch_at(
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	};
 	state.persist_in(&mut **access.tx, stream_subnode).await?;
+	taint::refresh_holds(access, f, state, queue_name).await?;
 	// Ask the Budgets only when an item could start: the gate reads every
 	// covering Budget.
 	let wants_items = state
@@ -1874,54 +1877,6 @@ async fn dispatch_queue_batch_at(
 	cancel_items_failing_evidence(access, f, state, queue_name, &balancing, now).await?;
 	let queue_rt = &state.runtime.queues[queue_name];
 	let mut proposed = queue_rt.runnable_snapshot();
-	if let Some(root_task_id) =
-		crate::apps::workspaces::repositories::lineage::owning_root_task_id_of_thread_in(
-			&mut **access.tx,
-			&access.identity.tenant,
-			stream_subnode,
-		)
-		.await?
-	{
-		let candidate_ids: Vec<String> = proposed
-			.items
-			.iter()
-			.filter(|(_, rec)| !rec.status.is_terminal() && rec.status != QueueItemStatus::Running)
-			.map(|(id, _)| id.clone())
-			.collect();
-		let blocked = crate::apps::workspaces::repositories::lineage::tainted_work_queue_items_in(
-			&mut **access.tx,
-			&access.identity.tenant,
-			root_task_id,
-			queue_name,
-			&candidate_ids,
-		)
-		.await?;
-		for (blocked_id, taints) in blocked {
-			proposed.items.remove(&blocked_id);
-			if let (Some(conductor), Some(first)) = (state.runtime.conductor, taints.first()) {
-				notify_run_caused(
-					&f.store,
-					access.tx.native_mut(),
-					conductor,
-					&format!(
-						"Work Queue {:?} item {:?} held by confirmed Deliverable Taint {} (unstarted item blocked; running items continue).",
-						queue_name,
-						blocked_id,
-						first.taint_id.as_uuid()
-					),
-					format!(
-						"wq-taint-hold:{}:{}:{}:{}",
-						stream_subnode,
-						queue_name,
-						blocked_id,
-						first.taint_id.as_uuid()
-					),
-					state.cause(),
-				)
-				.await?;
-			}
-		}
-	}
 	let Some(item_id) = proposed.next_dispatch_item(DispatchAdmission {
 		budget_refused: false,
 		capacity_waiting: queue_rt.capacity_waiting,
@@ -7760,6 +7715,13 @@ async fn subnode_pass_once(
 			maybe_finish_card_in_tx(&f.store, access.tx.native_mut(), root_thread_id, &mut state)
 				.await?;
 			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+		}
+		if evaluate_at.is_some() {
+			// A waiver or a new taint changes what may start although no item did.
+			let queues: Vec<String> = state.runtime.queues.keys().cloned().collect();
+			for queue in queues {
+				taint::refresh_holds(&mut access, f, &mut state, &queue).await?;
+			}
 		}
 		pending = state.runtime.queues.values().any(admission::has_work);
 		prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state).await

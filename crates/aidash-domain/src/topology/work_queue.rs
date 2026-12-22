@@ -691,6 +691,10 @@ pub struct WorkQueueState {
 	/// from before the gate replays under the rules it was written with.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub pilot_gate: Option<PilotGate>,
+	/// Unstarted items that an unresolved Deliverable Taint on an input holds, as
+	/// the host journaled them last. Empty in every older journal.
+	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+	pub taint_held: BTreeSet<String>,
 	pub stopped: bool,
 }
 
@@ -708,6 +712,7 @@ impl WorkQueueState {
 			sign_in_hold: None,
 			outage_hold: None,
 			pilot_gate: None,
+			taint_held: BTreeSet::new(),
 			stopped: false,
 		}
 	}
@@ -825,23 +830,31 @@ impl WorkQueueState {
 		self.dispatch_role(item_id) == DispatchRole::PilotSample
 	}
 
-	/// The items that wait for nothing of their own, in dispatch order: what the
-	/// Pilot Gate may choose its next sample from.
-	fn pilot_waiting(&self) -> Vec<String> {
-		let (retries, fresh): (Vec<_>, Vec<_>) = self
+	/// The items that wait for nothing of their own, in the one order every
+	/// admission path uses: what a Breaker Hold reopened first (#1849), then by
+	/// item ID. `ready` tells whether a correction's Back Pass reply is here.
+	fn waiting_in_order(&self, ready: impl Fn(&str) -> bool) -> Vec<&QueueItemRecord> {
+		let (mut retries, fresh): (Vec<_>, Vec<_>) = self
 			.items
 			.values()
 			.filter(|item| {
 				item.status == QueueItemStatus::Pending
-					&& !item.awaiting_correction
 					&& !item.judgment_hold
+					&& !self.taint_held.contains(&item.item_id)
+					&& (!item.awaiting_correction || ready(&item.item_id))
 			})
 			.partition(|item| item.retry_of.is_some());
+		retries.extend(fresh);
 		retries
+	}
+
+	/// The one item that may start next, whatever starts it: a dispatch or the
+	/// readmission of a correction. Slots are a separate question.
+	pub fn next_runnable(&self, ready: impl Fn(&str) -> bool, now: DateTime<Utc>) -> Option<&str> {
+		self.waiting_in_order(ready)
 			.into_iter()
-			.chain(fresh)
-			.map(|item| item.item_id.clone())
-			.collect()
+			.map(|item| item.item_id.as_str())
+			.find(|id| self.item_admitted(id, now))
 	}
 
 	/// The events one input leads to. Change the queue first: the gate looks at
@@ -853,7 +866,23 @@ impl WorkQueueState {
 		input: &PilotGateInput,
 		now: DateTime<Utc>,
 	) -> Result<Vec<PilotGateEvent>, GateRefusal> {
-		let waiting = self.pilot_waiting();
+		self.decide_pilot_with_corrections(queue, input, |_| false, now)
+	}
+
+	/// As [`Self::decide_pilot`]; a correction whose reply has arrived may be
+	/// the next sample too.
+	pub fn decide_pilot_with_corrections(
+		&self,
+		queue: &QueueId,
+		input: &PilotGateInput,
+		ready: impl Fn(&str) -> bool,
+		now: DateTime<Utc>,
+	) -> Result<Vec<PilotGateEvent>, GateRefusal> {
+		let waiting: Vec<String> = self
+			.waiting_in_order(ready)
+			.into_iter()
+			.map(|item| item.item_id.clone())
+			.collect();
 		match &self.pilot_gate {
 			Some(gate) if gate.queue() != queue => Err(GateRefusal::Conflict),
 			Some(gate) => gate.decide(input, &waiting, now),
@@ -889,8 +918,9 @@ impl WorkQueueState {
 	}
 
 	/// The one admission decision of an item: the queue's own holds first, then
-	/// the Pilot Gate (ADR 0253 Section 4). `None` while no gate event is
-	/// journaled; then only the queue's own holds apply.
+	/// a Deliverable Taint on its inputs, then the Pilot Gate (ADR 0253
+	/// Section 4). `None` while no gate event is journaled; then only the first
+	/// two apply.
 	pub fn pilot_admission(
 		&self,
 		item_id: &str,
@@ -898,10 +928,8 @@ impl WorkQueueState {
 	) -> Option<QueueAdmissionDecision> {
 		let conditions = QueueConditions {
 			closed: self.stopped,
-			breaker_held: self.circuit_breaker.tripped,
-			// The journal of this queue records no taint on an item's inputs, so
-			// there is none it could hold an item for.
-			item_tainted: false,
+			breaker_held: self.circuit_breaker.hold.is_some(),
+			item_tainted: self.taint_held.contains(item_id),
 		};
 		self.pilot_gate
 			.as_ref()
@@ -911,7 +939,11 @@ impl WorkQueueState {
 	pub fn item_admitted(&self, item_id: &str, now: DateTime<Utc>) -> bool {
 		match self.pilot_admission(item_id, now) {
 			Some(decision) => matches!(decision, QueueAdmissionDecision::Admit(_)),
-			None => !self.stopped && !self.circuit_breaker.tripped,
+			None => {
+				!self.stopped
+					&& self.circuit_breaker.hold.is_none()
+					&& !self.taint_held.contains(item_id)
+			}
 		}
 	}
 
@@ -939,14 +971,9 @@ impl WorkQueueState {
 		{
 			return 0;
 		}
-		self.items
-			.values()
-			.filter(|item| {
-				item.status == QueueItemStatus::Pending
-					&& (!item.awaiting_correction || ready(&item.item_id))
-					&& !item.judgment_hold
-					&& self.item_admitted(&item.item_id, now)
-			})
+		self.waiting_in_order(ready)
+			.into_iter()
+			.filter(|item| self.item_admitted(&item.item_id, now))
 			.count()
 	}
 
@@ -982,21 +1009,26 @@ impl WorkQueueState {
 	/// Whether one item may occupy a slot, including a held judgment resuming
 	/// without selecting a new item or spending another attempt.
 	pub fn can_start(&self, admission: DispatchAdmission) -> bool {
+		self.can_start_with_corrections(admission, |_| false)
+	}
+
+	/// As [`Self::can_start`]; a correction whose reply has arrived counts.
+	pub fn can_start_with_corrections(
+		&self,
+		admission: DispatchAdmission,
+		ready: impl Fn(&str) -> bool,
+	) -> bool {
 		if self.available_slots(admission) == 0 {
 			return false;
 		}
-		if self
+		let mut waiting = self
 			.items
 			.values()
-			.any(|item| item.status == QueueItemStatus::Pending)
-		{
-			return self.items.values().any(|item| {
-				item.status == QueueItemStatus::Pending
-					&& !item.awaiting_correction
-					&& self.item_admitted(&item.item_id, admission.now)
-			});
-		}
-		true
+			.filter(|item| item.status == QueueItemStatus::Pending)
+			.peekable();
+		waiting.peek().is_none()
+			|| waiting.any(|item| item.judgment_hold)
+			|| self.next_runnable(ready, admission.now).is_some()
 	}
 
 	pub(super) fn available_slots(&self, admission: DispatchAdmission) -> usize {
@@ -1008,18 +1040,11 @@ impl WorkQueueState {
 		if slots == 0 {
 			return Vec::new();
 		}
-		let eligible = self.items.values().filter(|item| {
-			item.status == QueueItemStatus::Pending
-				&& !item.awaiting_correction
-				&& !item.judgment_hold
-				&& self.item_admitted(&item.item_id, admission.now)
-		});
-		// Breaker Hold retries go first (#1849). The batch is returned in item
-		// order, which is how the Journal compares it.
-		let (retries, fresh): (Vec<_>, Vec<_>) = eligible.partition(|item| item.retry_of.is_some());
-		let mut ids: Vec<String> = retries
+		// The batch is returned in item order, which is how the Journal compares it.
+		let mut ids: Vec<String> = self
+			.waiting_in_order(|_| false)
 			.into_iter()
-			.chain(fresh)
+			.filter(|item| self.item_admitted(&item.item_id, admission.now))
 			.take(slots.min(maximum))
 			.map(|item| item.item_id.clone())
 			.collect();
@@ -1350,6 +1375,9 @@ impl WorkQueueState {
 	/// A Breaker Hold's failed items stay failed: closing makes them final.
 	pub fn close(&mut self, reason: &str) -> Vec<uuid::Uuid> {
 		self.stopped = true;
+		if let Some(gate) = &mut self.pilot_gate {
+			gate.close();
+		}
 		let mut running_tasks = Vec::new();
 		for item in self.items.values_mut() {
 			if item.status == QueueItemStatus::Pending {
@@ -1416,7 +1444,29 @@ impl WorkQueueState {
 		}
 	}
 
+	/// What holds an unstarted item besides the queue as a whole, for its Card.
+	fn hold_reason(&self, item_id: &str, now: DateTime<Utc>) -> Option<&'static str> {
+		if self.taint_held.contains(item_id) {
+			return Some("Held by a Deliverable Taint on its input");
+		}
+		match self.pilot_admission(item_id, now)? {
+			QueueAdmissionDecision::HoldWaitingForPilot { .. }
+			| QueueAdmissionDecision::HoldForPilotRepair { .. }
+			| QueueAdmissionDecision::HoldUnverifiable { .. } => {
+				Some("Waiting for the pilot sample to be verified")
+			}
+			QueueAdmissionDecision::RequireIntervention { .. } => {
+				Some("The Pilot Gate waits for a decision")
+			}
+			QueueAdmissionDecision::Admit(_)
+			| QueueAdmissionDecision::QueueClosed
+			| QueueAdmissionDecision::HeldByBreaker
+			| QueueAdmissionDecision::HeldByTaint => None,
+		}
+	}
+
 	pub fn summary(&self) -> WorkQueueSummary {
+		let now = Utc::now();
 		let mut pending = 0;
 		let mut running = 0;
 		let mut waiting_outage = 0;
@@ -1437,7 +1487,11 @@ impl WorkQueueState {
 				QueueItemStatus::FoldConflict => fold_conflicts += 1,
 				QueueItemStatus::Cancelled => cancelled += 1,
 			}
-			items.push(item.to_manifest_entry());
+			let mut entry = item.to_manifest_entry();
+			if item.status == QueueItemStatus::Pending && entry.wait_reason.is_none() {
+				entry.wait_reason = self.hold_reason(&item.item_id, now).map(Into::into);
+			}
+			items.push(entry);
 		}
 		WorkQueueSummary {
 			capacity_waiting: false,
@@ -2231,6 +2285,13 @@ mod tests {
 		assert_eq!(q.runnable_count(), 0);
 	}
 
+	fn breaker_hold() -> BreakerHold {
+		BreakerHold {
+			reason: "five failures".into(),
+			failed_items: BTreeSet::new(),
+		}
+	}
+
 	fn pilot_queue(q: &WorkQueueState) -> QueueId {
 		QueueId::new("tenant", uuid::Uuid::from_u128(7), &q.queue).unwrap()
 	}
@@ -2360,7 +2421,7 @@ mod tests {
 			!serde_json::to_string(&q).unwrap().contains("pilot_gate"),
 			"older snapshots stay byte for byte what they were"
 		);
-		q.circuit_breaker.tripped = true;
+		q.circuit_breaker.hold = Some(breaker_hold());
 		assert!(!q.item_admitted("item-02", t(0)));
 	}
 
@@ -2580,12 +2641,63 @@ mod tests {
 		// A Breaker Hold comes before the gate, for the sample too.
 		operator(&mut q, PilotExit::Retry, t(62));
 		assert!(q.is_pilot_item("d"));
-		q.circuit_breaker.tripped = true;
+		q.circuit_breaker.hold = Some(breaker_hold());
 		assert_eq!(
 			q.pilot_admission("d", t(62)),
 			Some(QueueAdmissionDecision::HeldByBreaker)
 		);
 		assert_eq!(q.next_dispatch_item(admit(t(62))), None);
+	}
+
+	/// A tainted item steps aside for the rest, whichever path asks.
+	#[test]
+	fn a_taint_holds_only_its_own_unstarted_item() {
+		let mut q = WorkQueueState::new("q", Some(4));
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		q.taint_held = BTreeSet::from(["a".into()]);
+		assert!(!q.item_admitted("a", t(0)));
+		assert_eq!(q.next_runnable(|_| false, t(0)), Some("b"));
+		assert_eq!(q.runnable_count(), 1);
+		assert!(q.can_start(admit(t(0))));
+		assert_eq!(
+			q.summary().items[0].wait_reason.as_deref(),
+			Some("Held by a Deliverable Taint on its input")
+		);
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), vec!["b"]);
+		assert!(!q.can_start(admit(t(0))), "only the held item is left");
+		q.taint_held.clear();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), vec!["a"]);
+	}
+
+	/// The sample cannot be an item that may not start.
+	#[test]
+	fn a_taint_on_the_waiting_sample_moves_the_gate_to_the_next_item() {
+		let mut q = WorkQueueState::new("q", Some(4));
+		activate(
+			&mut q,
+			PilotGateConfig {
+				bulk_threshold: 1,
+				..PilotGateConfig::default()
+			},
+		);
+		accept_wave(&mut q, &["a", "b", "c"].map(String::from), t(0));
+		assert!(q.is_pilot_item("a"));
+		q.taint_held = BTreeSet::from(["a".into()]);
+		pilot(&mut q, PilotGateInput::QueueChanged, t(1));
+		assert!(q.is_pilot_item("b"));
+		assert_eq!(q.next_dispatch_batch(admit(t(1))), vec!["b"]);
+	}
+
+	/// A correction whose reply is here takes a slot although nothing else waits.
+	#[test]
+	fn a_ready_correction_can_start() {
+		let mut q = WorkQueueState::new("q", Some(4));
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
+		q.items.get_mut("a").unwrap().awaiting_correction = true;
+		assert!(!q.can_start(admit(t(0))));
+		assert!(q.can_start_with_corrections(admit(t(0)), |id| id == "a"));
+		assert_eq!(q.next_runnable(|id| id == "a", t(0)), Some("a"));
 	}
 
 	/// The state survives storage and a replay of the same events.

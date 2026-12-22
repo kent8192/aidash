@@ -355,6 +355,12 @@ pub enum Change {
 		gate: crate::settlement::QueueId,
 		events: Vec<crate::settlement::PilotGateEvent>,
 	},
+	/// The unstarted items an unresolved Deliverable Taint on an input holds from
+	/// here on, replacing the earlier set (ADR 0253 Section 3).
+	TaintHoldsRecorded {
+		queue: String,
+		items: BTreeSet<String>,
+	},
 	/// The Conductor or a person resumed a Breaker Hold (#1849).
 	BreakerResumed {
 		queue: String,
