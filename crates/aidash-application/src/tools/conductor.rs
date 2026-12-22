@@ -317,10 +317,11 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 			}),"reason,uses"),
 			"pilot_decide" => ("Take an exit of a Work Queue's Pilot Gate that needs a decision. retry starts a new round with a fresh sample and budget. waive admits the other items for the present configuration without proof. Only a person can close the queue.",json!({
 				"queue":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$","description":"Work Queue name."},
+				"team":{"type":"string","format":"uuid","description":"The team in the notice. Another team may have a queue of the same name."},
 				"epoch":{"type":"integer","minimum":0,"description":"The epoch in the notice you decide about. A gate that moved on since refuses the decision."},
 				"decision":{"type":"string","enum":["retry","waive"]},
 				"reason":{"type":"string","minLength":1,"maxLength":2000}
-			}),"queue,epoch,decision,reason"),
+			}),"team,queue,epoch,decision,reason"),
 			_ => unreachable!()
 		};
 		if matches!(name, "task_plan_apply" | "topology_apply") {

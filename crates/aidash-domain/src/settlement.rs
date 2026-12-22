@@ -31,8 +31,8 @@ pub use pilot::{
 	GateRefusal, PilotBinding, PilotCheck, PilotClearance, PilotClearanceBasis, PilotDelivery,
 	PilotEndpoints, PilotExit, PilotGate, PilotGateConfig, PilotGateEvent, PilotGateInput,
 	PilotGateStatus, PilotGateView, PilotInterventionReason, PilotRoute, PilotVerificationOutcome,
-	QueueAdmissionDecision, QueueConditions, QueueId, SampleProgress, UnverifiableReason,
-	UnverifiableWindow, VerificationAuthority,
+	ProofSource, QueueAdmissionDecision, QueueConditions, QueueId, SampleProgress,
+	UnverifiableReason, UnverifiableWindow, VerificationAuthority,
 };
 pub use record::{
 	AbandonedChildRecord, AdoptedVerdictRef, AttemptId, AuthorizedResume, CancelReason,

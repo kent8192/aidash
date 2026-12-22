@@ -11,8 +11,8 @@ use crate::settlement::{
 	AttemptEnd, AttemptId, CheckFinding, DeliverableId, GateOperator, GateOperatorKind,
 	NonEmptyReason, PilotBinding, PilotCheck, PilotClearance, PilotClearanceBasis, PilotDelivery,
 	PilotEndpoints, PilotExit, PilotGate, PilotGateConfig, PilotGateEvent, PilotGateInput,
-	PilotRoute, QueueAdmissionDecision, QueueConditions, QueueId, Sha256Digest, UnverifiableReason,
-	VerificationAuthority,
+	PilotRoute, ProofSource, QueueAdmissionDecision, QueueConditions, QueueId, Sha256Digest,
+	UnverifiableReason, VerificationAuthority,
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -326,16 +326,25 @@ impl Side {
 			Finding::Readable => CheckFinding::Read {
 				observed: expected,
 				authority: role(CONSUMER),
+				source: ProofSource::Accepted {
+					delivery: uuid::Uuid::nil(),
+				},
 				space_base: None,
 			},
 			Finding::WrongContent => CheckFinding::Read {
 				observed: digest(u128::MAX),
 				authority: role(CONSUMER),
+				source: ProofSource::Accepted {
+					delivery: uuid::Uuid::nil(),
+				},
 				space_base: None,
 			},
 			Finding::WrongReader => CheckFinding::Read {
 				observed: expected,
 				authority: role("reader"),
+				source: ProofSource::Accepted {
+					delivery: uuid::Uuid::nil(),
+				},
 				space_base: None,
 			},
 			Finding::Missing => CheckFinding::Missing {

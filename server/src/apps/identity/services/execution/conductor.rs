@@ -1637,6 +1637,21 @@ async fn queue_team(
 		.ok_or_else(|| Error::NotFound("queue unavailable".into()))
 }
 
+/// The state of `team`, which has to be a team of `run`'s Card with this queue.
+async fn named_team(access: &mut Access, run: &Run, team: Uuid, queue: &str) -> Result<Saved> {
+	let own = team == run.thread_id
+		|| plan::subnode_threads(&mut **access.tx, run.thread_id)
+			.await?
+			.contains(&team);
+	let state = match own {
+		true => saved(access, team).await?,
+		false => None,
+	};
+	state
+		.filter(|state| state.state.queues.contains_key(queue))
+		.ok_or_else(|| Error::NotFound("queue unavailable".into()))
+}
+
 /// The Conductor resumes a Breaker Hold on one of its Work Queues (#1849). It
 /// looks in its own team and in the teams its Task Plan started, preferring a
 /// queue that is held. A refusal, such as a third hold that waits for a

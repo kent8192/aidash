@@ -9,7 +9,10 @@ use super::{Access, Error, Federation, Result, Sample};
 use crate::{
 	apps::{
 		drives,
-		execution::models::{RunInput, task_pods::SpaceBaseVersion},
+		execution::{
+			models::{RunInput, task_pods::SpaceBaseVersion},
+			repositories::task_pods,
+		},
 		workspaces::{
 			models::ChannelAttachment,
 			repositories::{
@@ -76,8 +79,8 @@ pub(crate) enum Standing {
 #[async_trait::async_trait]
 pub(crate) trait ConsumerReader: Send + Sync {
 	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome;
-	/// How the result stands for the consumer at this moment of the host's own
-	/// transaction, after a read from `space_base`. Asks the database only: a
+	/// How the result stands for the consumer in the host's own transaction, after
+	/// a read from `space_base`. It stays so until that transaction ends. Asks the database only: a
 	/// Space Base that moved on counts as a change, and the next read opens its
 	/// manifest outside the transaction.
 	async fn standing_in(
@@ -134,6 +137,33 @@ impl ThreadSpace {
 		thread: Uuid,
 		files: &[ItemFile],
 	) -> Result<Option<Self>> {
+		match Self::id(access, tenant, thread, files).await? {
+			Some(id) => Self::at(access, id).await.map(Some),
+			None => Ok(None),
+		}
+	}
+
+	/// As [`Self::of`], and the Base stays that version until the transaction of
+	/// `access` ends: whoever publishes one holds the Space first.
+	async fn held(
+		access: &mut Access,
+		tenant: &str,
+		thread: Uuid,
+		files: &[ItemFile],
+	) -> Result<Option<Self>> {
+		let Some(id) = Self::id(access, tenant, thread, files).await? else {
+			return Ok(None);
+		};
+		task_pods::hold_space(&mut **access.tx, tenant, id).await?;
+		Self::at(access, id).await.map(Some)
+	}
+
+	async fn id(
+		access: &mut Access,
+		tenant: &str,
+		thread: Uuid,
+		files: &[ItemFile],
+	) -> Result<Option<Uuid>> {
 		if !files
 			.iter()
 			.flat_map(|file| &file.places)
@@ -141,7 +171,12 @@ impl ThreadSpace {
 		{
 			return Ok(None);
 		}
-		let id = scratch::thread_space_id(&mut **access.tx, tenant, thread).await?;
+		scratch::thread_space_id(&mut **access.tx, tenant, thread)
+			.await
+			.map(Some)
+	}
+
+	async fn at(access: &mut Access, id: Uuid) -> Result<Self> {
 		let base = SpaceBaseVersion::objects()
 			.filter(SpaceBaseVersion::field_scratch_space_id().eq(id))
 			.filter(SpaceBaseVersion::field_is_current().eq(true))
@@ -153,7 +188,7 @@ impl ThreadSpace {
 				digest: version.digest,
 				bytes: version.manifest_bytes as u64,
 			});
-		Ok(Some(Self { id, base }))
+		Ok(Self { id, base })
 	}
 
 	/// The digest of the version every file of the pass is looked up in.
@@ -438,7 +473,7 @@ async fn standing_of(
 	files: &[ItemFile],
 	space_base: Option<&Sha256Digest>,
 ) -> Result<Standing> {
-	let space = ThreadSpace::of(access, tenant, thread, files).await?;
+	let space = ThreadSpace::held(access, tenant, thread, files).await?;
 	let base = space.as_ref().and_then(ThreadSpace::digest);
 	let mut standing = Standing::Unchanged;
 	for file in files {

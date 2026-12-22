@@ -336,6 +336,9 @@ mod tests {
 				authority: VerificationAuthority::IntendedConsumerRole {
 					role: "collector".into(),
 				},
+				source: crate::settlement::ProofSource::Accepted {
+					delivery: uuid::Uuid::nil(),
+				},
 				space_base: None,
 			},
 		};

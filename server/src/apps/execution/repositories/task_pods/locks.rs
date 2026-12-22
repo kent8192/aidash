@@ -7,7 +7,9 @@ use reinhardt::query::{
 	QueryStatementBuilder as _,
 };
 
-pub(super) async fn space(tx: &mut dyn TransactionExecutor, tenant: &str, id: Uuid) -> Result<()> {
+/// Hold `id` until the transaction ends. No other Space Base can be published in
+/// it meanwhile. A busy Space makes the caller start its transaction again.
+pub(crate) async fn space(tx: &mut dyn TransactionExecutor, tenant: &str, id: Uuid) -> Result<()> {
 	if Locked::try_slot_in(tx, tenant, id).await? {
 		Ok(())
 	} else if crate::database::sweep::active() {

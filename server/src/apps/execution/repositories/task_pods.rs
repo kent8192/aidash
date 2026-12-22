@@ -1190,7 +1190,7 @@ pub(crate) mod fold;
 pub(crate) mod inspection;
 pub(crate) mod lifecycle;
 mod locks;
-pub(crate) use locks::lock_for_finalization;
+pub(crate) use locks::{lock_for_finalization, space as hold_space};
 pub(crate) mod locked;
 pub(super) async fn try_lock_space(
 	tx: &mut dyn TransactionExecutor,

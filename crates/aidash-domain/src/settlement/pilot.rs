@@ -43,6 +43,7 @@ use chrono::{DateTime, Duration, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -219,6 +220,17 @@ pub struct PilotCheck {
 	pub delivery: Option<PilotDelivery>,
 }
 
+/// Who vouches for a read, and through which delivery. A clearance ends when
+/// this is no longer how the result reaches its consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum ProofSource {
+	/// This Run of the consumer read the result.
+	Run { run: Uuid, delivery: Option<Uuid> },
+	/// The recipient accepted a result that no local Run can read for it.
+	Accepted { delivery: Uuid },
+}
+
 /// What the reader observed. The gate decides what it means.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "finding", rename_all = "snake_case")]
@@ -226,6 +238,7 @@ pub enum CheckFinding {
 	Read {
 		observed: Sha256Digest,
 		authority: VerificationAuthority,
+		source: ProofSource,
 		/// The version of the Space Base the consumer's files were read from. A
 		/// Space Base changes in place, so the proof is of this version only.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -281,7 +294,8 @@ pub enum PilotGateInput {
 	/// The queue reopened failed items after a Breaker Hold.
 	AttemptsReopened,
 	ConsumerAuthorityRevoked,
-	/// What the consumer read no longer lies where it was handed over.
+	/// What the consumer read no longer lies where it was handed over, or the
+	/// consumer that read it is no longer the one the result goes to.
 	DeliveryChanged,
 	/// Name the one queue item whose work reads the current sample.
 	DesignateVerifier {
@@ -617,13 +631,20 @@ impl PilotGate {
 		self.waves.contains_key(wave)
 	}
 
-	/// The Space Base version the live proof was read from, if it read one.
-	pub fn proved_space_base(&self) -> Option<&Sha256Digest> {
+	/// How the live proof came about, and the Space Base version it was read
+	/// from, if it read one.
+	pub fn proved_by(&self) -> Option<(ProofSource, Option<&Sha256Digest>)> {
 		let active = self.active.as_ref()?;
 		match (&active.standing, &active.last_conclusion) {
-			(Some(Standing::Verified(_)), Some((_, CheckFinding::Read { space_base, .. }))) => {
-				space_base.as_ref()
-			}
+			(
+				Some(Standing::Verified(_)),
+				Some((
+					_,
+					CheckFinding::Read {
+						source, space_base, ..
+					},
+				)),
+			) => Some((*source, space_base.as_ref())),
 			_ => None,
 		}
 	}
@@ -1083,6 +1104,7 @@ impl PilotGate {
 			CheckFinding::Read {
 				observed,
 				authority,
+				source: _,
 				space_base: _,
 			} => {
 				let delivery = check.delivery.as_ref().ok_or(GateRefusal::Invalid)?;

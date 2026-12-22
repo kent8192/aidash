@@ -440,6 +440,17 @@ impl PilotCard {
 		ids
 	}
 
+	/// Another Run stands for the collector from now on, or none.
+	async fn rebind_collector(&self, run: Option<Uuid>) {
+		let mut tx = self.env.begin().await;
+		let mut state = read(&mut tx, self.thread).await;
+		state.runtime.members.get_mut("collector").unwrap().run = run;
+		persist_state_in_tx(tx.as_mut(), self.thread, &mut state)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+
 	/// The collector decides about the delivery of item `n`, and the gate hears
 	/// of the new version in the same transaction.
 	async fn decide_delivery(&self, n: usize, decision: Action) {
@@ -729,6 +740,8 @@ async fn next_drive_version(env: &FixtureEnv, tx: &mut native::Transaction) -> (
 struct Scripted<'a> {
 	answer: Answer,
 	may_read: AtomicBool,
+	/// The result moves on during each read.
+	moves: AtomicBool,
 	reads: AtomicUsize,
 	meet: Option<Arc<tokio::sync::Barrier>>,
 	waives: Option<&'a PilotCard>,
@@ -745,6 +758,7 @@ fn scripted<'a>(answer: Answer) -> Scripted<'a> {
 	Scripted {
 		answer,
 		may_read: AtomicBool::new(true),
+		moves: AtomicBool::new(false),
 		reads: AtomicUsize::new(0),
 		meet: None,
 		waives: None,
@@ -800,10 +814,12 @@ impl ConsumerReader for Scripted<'_> {
 		_consumer: Uuid,
 		_space_base: Option<&Sha256Digest>,
 	) -> Result<Standing> {
-		Ok(if self.may_read.load(Ordering::SeqCst) {
-			Standing::Unchanged
-		} else {
+		Ok(if !self.may_read.load(Ordering::SeqCst) {
 			Standing::Denied
+		} else if self.moves.load(Ordering::SeqCst) {
+			Standing::Changed
+		} else {
+			Standing::Unchanged
 		})
 	}
 }
@@ -1201,6 +1217,79 @@ fn a_consumer_that_lost_its_access_ends_the_proof(#[from(database)] database: Da
 	});
 }
 
+/// A proof is of the Run that read the files. The next Run of the role reads
+/// for itself, and its acceptance alone does not stand for that.
+#[rstest]
+fn a_proof_ends_with_the_run_that_read_it(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-rebound", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		card.finish(1, &[file]).await;
+		let reader = scripted(Answer::Same);
+		card.step(Utc::now(), &reader).await;
+		card.recheck(&reader).await;
+		assert!(card.admitted(2).await);
+
+		card.rebind_collector(Some(Uuid::new_v4())).await;
+		card.recheck(&reader).await;
+		assert!(!card.admitted(2).await);
+		assert!(matches!(
+			card.step(Utc::now(), &reader).await,
+			PilotVerificationStepResult::Verified { .. }
+		));
+		assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
+
+		card.rebind_collector(None).await;
+		card.recheck(&reader).await;
+		assert!(!card.admitted(2).await);
+		card.decide_delivery(1, Action::Accept).await;
+		assert!(matches!(
+			card.step(Utc::now(), &reader).await,
+			PilotVerificationStepResult::Unverifiable {
+				reason: UnverifiableReason::PublicationPending,
+				..
+			}
+		));
+		assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
+		assert!(!card.admitted(2).await);
+	});
+}
+
+/// A result that changes during every read never proves anything, and somebody
+/// decides once the first deadline has passed.
+#[rstest]
+fn changes_during_every_read_keep_the_first_deadline(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-moving", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		card.finish(1, &[file]).await;
+		let reader = scripted(Answer::Same);
+		reader.moves.store(true, Ordering::SeqCst);
+		let start = Utc::now();
+		let mut deadlines = BTreeSet::new();
+		for seconds in [0, 5, 899] {
+			let result = card.step(start + Duration::seconds(seconds), &reader).await;
+			let PilotVerificationStepResult::Unverifiable {
+				reason: UnverifiableReason::PublicationPending,
+				deadline_at,
+				intervention: None,
+			} = result
+			else {
+				panic!("expected an unverifiable check, got {result:?}");
+			};
+			deadlines.insert(deadline_at.unwrap());
+		}
+		assert_eq!(deadlines.len(), 1);
+		card.step(start + Duration::seconds(901), &reader).await;
+		assert!(matches!(
+			card.gate().await.verification(),
+			Some(PilotVerificationOutcome::InterventionRequired {
+				reason: PilotInterventionReason::UnverifiableDeadlineExceeded,
+			})
+		));
+	});
+}
+
 /// A receipt clears the bulk only while it describes what is there. The next
 /// read then finds the file missing and names another sample.
 #[rstest]
@@ -1442,6 +1531,18 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 				standing
 			);
 		}
+		// What was found stays so until the host's transaction ends.
+		let mut publication = card.env.begin().await;
+		assert!(matches!(
+			crate::apps::execution::repositories::task_pods::hold_space(
+				publication.as_mut(),
+				&card.env.tenant,
+				space_id,
+			)
+			.await,
+			Err(Error::TransactionPending)
+		));
+		publication.rollback().await.unwrap();
 		tx.commit().await.unwrap();
 	});
 }
@@ -1669,6 +1770,32 @@ fn the_third_failed_sample_opens_an_intervention_that_a_retry_ends(
 		assert!(card.dispatch(4).await.is_err());
 		assert_eq!(card.conductor_notices("needs a decision").await, 1);
 		let epoch = card.gate().await.epoch().unwrap();
+		// The Conductor names the team, as another one may have such a queue.
+		let mut access = Access::begin(&card.env.store, &card.env.alice)
+			.await
+			.unwrap();
+		let conductor = RunInput::read_run(&mut **access.tx, card.conductor)
+			.await
+			.unwrap();
+		let mut call = json!({
+			"team": card.collector_task,
+			"queue": QUEUE,
+			"epoch": epoch,
+			"decision": "waive",
+			"reason": "The text is enough",
+		});
+		let other = decide_as_conductor(&mut access, &card.federation, &conductor, &call).await;
+		assert!(matches!(other, Err(Error::NotFound(_))));
+		call.as_object_mut().unwrap().remove("team");
+		let unnamed = decide_as_conductor(&mut access, &card.federation, &conductor, &call).await;
+		assert!(matches!(unnamed, Err(Error::Invalid(_))));
+		access.finish(Ok(())).await.unwrap();
+		assert_eq!(card.gate().await.epoch(), Some(epoch));
+		assert_eq!(
+			card.conductor_notices(&format!("with team {}", card.thread))
+				.await,
+			1
+		);
 		decide_as_person(
 			&card.federation,
 			Actor::Subject(card.env.alice.clone()),

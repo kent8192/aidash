@@ -30,8 +30,8 @@ use aidash_domain::{
 	settlement::{
 		CheckFinding, ConsumerReceipt, DeliverableBinding, DeliverableId, GateOperator,
 		GateOperatorKind, GateRefusal, NonEmptyReason, PilotCheck, PilotDelivery, PilotEndpoints,
-		PilotExit, PilotGate, PilotGateEvent, PilotGateInput, PilotGateStatus,
-		PilotInterventionReason, PilotVerificationOutcome, QueueId, SampleProgress, Sha256Digest,
+		PilotExit, PilotGate, PilotGateEvent, PilotGateInput, PilotInterventionReason,
+		PilotVerificationOutcome, ProofSource, QueueId, SampleProgress, Sha256Digest,
 		UnverifiableReason, VerificationAuthority,
 	},
 	topology::{
@@ -39,7 +39,7 @@ use aidash_domain::{
 		team::outside_recipients,
 		work_queue::{
 			PilotOccasion,
-			delivery::{DecisionState, Destination},
+			delivery::{DecisionState, Delivery, Destination},
 		},
 	},
 };
@@ -153,6 +153,22 @@ pub(crate) enum Consumer {
 	},
 }
 
+impl Consumer {
+	/// What a proof by this consumer rests on. `None` when it proves nothing.
+	fn source(&self) -> Option<ProofSource> {
+		match self {
+			Self::Reads { run, delivery, .. } => Some(ProofSource::Run {
+				run: *run,
+				delivery: *delivery,
+			}),
+			Self::Accepted { delivery, .. } => Some(ProofSource::Accepted {
+				delivery: *delivery,
+			}),
+			Self::Rejected { .. } | Self::NotYet { .. } => None,
+		}
+	}
+}
+
 /// One started check with everything the host resolved for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sample {
@@ -179,8 +195,8 @@ pub(crate) enum PilotVerificationStepResult {
 		deadline_at: Option<DateTime<Utc>>,
 		intervention: Option<PilotInterventionReason>,
 	},
-	/// The sample, its result, its consumer or the configuration changed during
-	/// the read. Nothing was recorded.
+	/// The check is no longer the gate's: its sample, result or configuration
+	/// changed during the read, or a taint reached it. No conclusion was recorded.
 	Stale,
 }
 
@@ -419,21 +435,30 @@ fn consumer_of(state: &Saved, check: &PilotCheck, result: Option<&ItemResult>) -
 			delivery: Some(*id),
 		};
 	}
-	if let Some((id, accepted)) = decided(DecisionState::Accepted) {
+	fn on_node(delivery: &Delivery) -> bool {
+		matches!(delivery.destination, Destination::Node { .. })
+	}
+	// Files that lie here are read. Accepting them proves nothing about the read.
+	if let Some((id, accepted)) = delivered.iter().find(|(_, delivery)| {
+		delivery.state() == DecisionState::Accepted && (!has_files || on_node(delivery))
+	}) {
 		return Consumer::Accepted {
 			role: accepted.recipient.clone(),
 			delivery: **id,
 		};
 	}
-	let remote = delivered
-		.iter()
-		.any(|(_, delivery)| matches!(delivery.destination, Destination::Node { .. }));
+	let remote = delivered.iter().any(|(_, delivery)| on_node(delivery));
 	let (reason, detail) = if delivered.is_empty() {
 		(UnverifiableReason::PublicationPending, NOT_DELIVERED)
 	} else if remote {
 		(
 			UnverifiableReason::SilentNode,
 			"The recipient on another Node has not decided about the pilot result yet.",
+		)
+	} else if has_files {
+		(
+			UnverifiableReason::PublicationPending,
+			"No Run of the recipient can read the pilot result now.",
 		)
 	} else {
 		(
@@ -562,7 +587,7 @@ async fn notify_intervention(
 		.map(|reason| format!("\nLast failure: {reason}"))
 		.unwrap_or_default();
 	let msg = format!(
-		"The Pilot Gate of Work Queue {queue_name:?} needs a decision: {why}. No further item starts.{last}\nCall pilot_decide with this queue and epoch {}: retry starts a new round, waive starts the waiting items without proof. Only a person can close the queue.",
+		"The Pilot Gate of Work Queue {queue_name:?} needs a decision: {why}. No further item starts.{last}\nCall pilot_decide with team {root_thread_id}, this queue and epoch {}: retry starts a new round, waive starts the waiting items without proof. Only a person can close the queue.",
 		view.epoch
 	);
 	let key = format!(
@@ -612,7 +637,8 @@ enum Lost {
 	Authority,
 	/// A confirmed Deliverable Taint reaches the result.
 	Tainted(DeliverableId),
-	/// The result is no longer where the consumer read it.
+	/// The result is no longer where the consumer read it, or goes to another
+	/// Run than the one that read it.
 	Changed,
 }
 
@@ -698,10 +724,16 @@ pub(super) async fn recheck_proof_in(
 	let Some(proved) = proved_in(access, state, queue).await? else {
 		return Ok(());
 	};
-	let space_base = gate(state, queue)?
-		.and_then(PilotGate::proved_space_base)
-		.cloned();
-	let input = match lost_in(access, at, &proved, space_base.as_ref(), reader).await? {
+	let proof = gate(state, queue)?
+		.and_then(PilotGate::proved_by)
+		.map(|(source, base)| (source, base.cloned()));
+	let lost = match proof {
+		Some((source, space_base)) if proved.consumer.source() == Some(source) => {
+			lost_in(access, at, &proved, space_base.as_ref(), reader).await?
+		}
+		_ => Some(Lost::Changed),
+	};
+	let input = match lost {
 		None => return Ok(()),
 		Some(Lost::Authority) => PilotGateInput::ConsumerAuthorityRevoked,
 		Some(Lost::Tainted(id)) => PilotGateInput::DeliverableTainted(id),
@@ -830,7 +862,8 @@ fn finding(sample: &Sample, outcome: PilotReadOutcome) -> Result<Finding> {
 			mismatched,
 			space_base,
 		} => {
-			let (Consumer::Reads { role, .. } | Consumer::Accepted { role, .. }) = &sample.consumer
+			let (Consumer::Reads { role, .. } | Consumer::Accepted { role, .. }, Some(source)) =
+				(&sample.consumer, sample.consumer.source())
 			else {
 				return Err(Error::Internal("a pilot result was read by nobody".into()));
 			};
@@ -839,6 +872,7 @@ fn finding(sample: &Sample, outcome: PilotReadOutcome) -> Result<Finding> {
 				CheckFinding::Read {
 					observed,
 					authority,
+					source,
 					space_base,
 				},
 				mismatched,
@@ -902,15 +936,13 @@ async fn conclude_in(
 	if !state.state.queues.contains_key(queue) {
 		return Ok(PilotVerificationStepResult::Stale);
 	}
-	// A decision or another Run of the consumer that came during the read asks
-	// for a new read under what holds now. The check stays open for it.
-	if consumer_of(state, check, sample.result.as_ref()) != sample.consumer {
-		return Ok(PilotVerificationStepResult::Stale);
-	}
 	// The read took time, and a clearance needs what still holds here. A digest
-	// that differs stays a fact whoever may read it now.
-	let denied;
+	// that differs stays a fact whoever may read it now, but not for another
+	// consumer: that one has to read for itself.
 	let lost = match (&found.finding, &check.delivery) {
+		_ if consumer_of(state, check, sample.result.as_ref()) != sample.consumer => {
+			Some(Lost::Changed)
+		}
 		(
 			CheckFinding::Read {
 				observed,
@@ -923,24 +955,38 @@ async fn conclude_in(
 		}
 		_ => None,
 	};
+	// Nothing is known about what is there now, which the next check finds out.
+	// Recording that keeps the first deadline, however often it happens.
+	let unknown = |reason, detail: &str| {
+		finding(
+			sample,
+			PilotReadOutcome::Unverifiable {
+				reason,
+				detail: detail.into(),
+			},
+		)
+	};
+	let replaced;
 	let found = match lost {
 		None => found,
-		// The check stays open, and the next read finds what is there now.
-		Some(Lost::Changed) => return Ok(PilotVerificationStepResult::Stale),
+		Some(Lost::Changed) => {
+			replaced = unknown(
+				UnverifiableReason::PublicationPending,
+				"The delivered result or its consumer changed during the read.",
+			)?;
+			&replaced
+		}
 		Some(Lost::Tainted(id)) => {
 			let input = PilotGateInput::DeliverableTainted(id);
 			observe_in(&f.store, &mut **access.tx, state, queue, &input, at.now).await?;
 			return Ok(PilotVerificationStepResult::Stale);
 		}
 		Some(Lost::Authority) => {
-			denied = finding(
-				sample,
-				PilotReadOutcome::Unverifiable {
-					reason: UnverifiableReason::PermissionPending,
-					detail: "The consumer may no longer read the delivered result.".into(),
-				},
+			replaced = unknown(
+				UnverifiableReason::PermissionPending,
+				"The consumer may no longer read the delivered result.",
 			)?;
-			&denied
+			&replaced
 		}
 	};
 	let input = PilotGateInput::ConcludeCheck {
@@ -1309,8 +1355,9 @@ async fn operate_in(
 }
 
 /// `pilot_decide`: the live Conductor retries or waives a Pilot Gate of its own
-/// team or of a team its Task Plan started. Its `epoch` names the state it saw, so
-/// a decision that comes late never ends a gate it is not about.
+/// team or of a team its Task Plan started. Queues of two teams may share a name,
+/// so `team` names the one it means, and `epoch` the state it saw: a decision
+/// that comes late never ends a gate it is not about.
 pub(crate) async fn decide_as_conductor(
 	access: &mut Access,
 	f: &Federation,
@@ -1320,6 +1367,10 @@ pub(crate) async fn decide_as_conductor(
 	let queue = input["queue"]
 		.as_str()
 		.ok_or_else(|| Error::Invalid("Name the Work Queue.".into()))?;
+	let team = input["team"]
+		.as_str()
+		.and_then(|team| Uuid::parse_str(team).ok())
+		.ok_or_else(|| Error::Invalid("Name the team that the notice gives.".into()))?;
 	let epoch = input["epoch"]
 		.as_u64()
 		.ok_or_else(|| Error::Invalid("Name the epoch of the gate you decide about.".into()))?;
@@ -1328,28 +1379,14 @@ pub(crate) async fn decide_as_conductor(
 		input["reason"].as_str().unwrap_or_default(),
 	)?;
 	super::super::taint::conducted_root(access, run).await?;
-	let (thread, mut state) = super::super::queue_team(access, run, queue, |state| {
-		match state.state.queues[queue]
-			.state
-			.pilot_gate
-			.as_ref()
-			.and_then(PilotGate::view)
-			.map(|view| view.status)
-		{
-			Some(PilotGateStatus::Intervention) => 3,
-			Some(PilotGateStatus::Sampling | PilotGateStatus::Unverifiable) => 2,
-			Some(_) => 1,
-			None => 0,
-		}
-	})
-	.await?;
+	let mut state = super::super::named_team(access, run, team, queue).await?;
 	let operator = GateOperator {
 		kind: GateOperatorKind::Conductor,
 		subject: format!("conductor:{}", run.id),
 		authority_current: true,
 	};
 	match operate_in(
-		&f.store, access, &mut state, thread, queue, operator, epoch, &decision,
+		&f.store, access, &mut state, team, queue, operator, epoch, &decision,
 	)
 	.await
 	{

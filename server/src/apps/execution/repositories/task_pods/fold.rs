@@ -535,16 +535,20 @@ async fn completion_message(tx: &mut Transaction, task: Uuid) -> Result<Option<U
 	use reinhardt::query::{
 		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
-	let key = Query::select()
-		.column("completion_key")
-		.from("tasks")
-		.and_where(Expr::col("id").eq(Expr::value(task)))
-		.to_owned();
+	// A key is unique only inside its Thread.
+	let of_task = |column: &'static str| {
+		Query::select()
+			.column(column)
+			.from("tasks")
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_owned()
+	};
 	crate::database::native::query_scalar(
 		&Query::select()
 			.column("id")
 			.from("messages")
-			.and_where(Expr::col("idempotency_key").in_subquery(key))
+			.and_where(Expr::col("thread_id").in_subquery(of_task("thread_id")))
+			.and_where(Expr::col("idempotency_key").in_subquery(of_task("completion_key")))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut **tx)

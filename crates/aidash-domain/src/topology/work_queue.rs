@@ -2524,6 +2524,9 @@ mod tests {
 				authority: VerificationAuthority::IntendedConsumerRole {
 					role: "collector".into(),
 				},
+				source: crate::settlement::ProofSource::Accepted {
+					delivery: uuid::Uuid::nil(),
+				},
 				space_base: Some(Sha256Digest::parse(&"5".repeat(64)).unwrap()),
 			},
 			t(3),
@@ -2536,7 +2539,8 @@ mod tests {
 		assert_eq!(
 			q.pilot_gate
 				.as_ref()
-				.and_then(PilotGate::proved_space_base)
+				.and_then(PilotGate::proved_by)
+				.and_then(|(_, space_base)| space_base)
 				.map(Sha256Digest::as_str),
 			Some("5".repeat(64).as_str())
 		);
