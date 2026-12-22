@@ -92,7 +92,7 @@ impl Quote {
 /// use aidash_domain::agent_result::{Explanation, SameCall};
 /// let code = agent_code!("FILE_MISSING");
 /// let message = statement!("The file is not there.");
-/// let _ = Explanation::new(code, message, false, SameCall::FailsAgain);
+/// let _ = Explanation::new(code, message, SameCall::FailsAgain);
 /// ```
 ///
 /// Every required field is given.
@@ -102,7 +102,7 @@ impl Quote {
 /// use aidash_domain::agent_result::Explanation;
 /// let code = agent_code!("FILE_MISSING");
 /// let message = statement!("The file is not there.");
-/// let _ = Explanation::new(code, message, false);
+/// let _ = Explanation::new(code, message);
 /// ```
 ///
 /// The constructor is the only way to build one.
@@ -118,7 +118,9 @@ impl Quote {
 pub struct Explanation {
 	code: AgentCode,
 	message: Statement,
-	may_have_run: bool,
+	/// Set by the status constructors. An explanation outside a result says nothing about it.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	may_have_run: Option<bool>,
 	same_call: SameCall,
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	available: Vec<Means>,
@@ -127,19 +129,13 @@ pub struct Explanation {
 }
 
 impl Explanation {
-	/// [`AgentResult::rejected`](super::AgentResult::rejected) and
-	/// [`AgentResult::uncertain`](super::AgentResult::uncertain) replace `may_have_run` with
-	/// what their status means.
-	pub fn new(
-		code: AgentCode,
-		message: Statement,
-		may_have_run: bool,
-		same_call: SameCall,
-	) -> Self {
+	/// Whether the call may have run is not said here: each constructor of
+	/// [`AgentResult`](super::AgentResult) states it.
+	pub fn new(code: AgentCode, message: Statement, same_call: SameCall) -> Self {
 		Self {
 			code,
 			message,
-			may_have_run,
+			may_have_run: None,
 			same_call,
 			available: Vec::new(),
 			quotes: Vec::new(),
@@ -158,7 +154,7 @@ impl Explanation {
 	}
 
 	pub(super) fn having_run(mut self, may_have_run: bool) -> Self {
-		self.may_have_run = may_have_run;
+		self.may_have_run = Some(may_have_run);
 		self
 	}
 
@@ -170,7 +166,8 @@ impl Explanation {
 		&self.message
 	}
 
-	pub fn may_have_run(&self) -> bool {
+	/// `None` until the explanation is in a result.
+	pub fn may_have_run(&self) -> Option<bool> {
 		self.may_have_run
 	}
 
@@ -202,7 +199,7 @@ impl Explanation {
 ///             Self::File => statement!("The file is not there."),
 ///             Self::Volume => statement!("The volume is not there."),
 ///         };
-///         Explanation::new(agent_code!("LOST"), message, false, SameCall::FailsAgain)
+///         Explanation::new(agent_code!("LOST"), message, SameCall::FailsAgain)
 ///     }
 /// }
 /// ```
@@ -216,7 +213,7 @@ impl Explanation {
 ///         let message = match self {
 ///             Self::File => statement!("The file is not there."),
 ///         };
-///         Explanation::new(agent_code!("LOST"), message, false, SameCall::FailsAgain)
+///         Explanation::new(agent_code!("LOST"), message, SameCall::FailsAgain)
 ///     }
 /// }
 /// ```

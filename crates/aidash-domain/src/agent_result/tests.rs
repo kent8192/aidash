@@ -5,11 +5,10 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-fn explanation(may_have_run: bool) -> Explanation {
+fn explanation() -> Explanation {
 	Explanation::new(
 		agent_code!("FILE_MISSING"),
 		statement!("The file is not there."),
-		may_have_run,
 		SameCall::FailsAgain,
 	)
 }
@@ -35,25 +34,39 @@ fn error_wire(status: &str, may_have_run: bool) -> Value {
 	AgentResult::Waiting { data: json!({"team_wait": true, "wait_seconds": 3600}) },
 	json!({"status": "waiting", "data": {"team_wait": true, "wait_seconds": 3600}})
 )]
-#[case::rejected(AgentResult::rejected(&explanation(false)), error_wire("rejected", false))]
+#[case::rejected(AgentResult::rejected(&explanation()), error_wire("rejected", false))]
 #[case::failed_before_any_effect(
-	AgentResult::failed(&explanation(false)),
+	AgentResult::failed(&explanation(), false),
 	error_wire("failed", false)
 )]
-#[case::failed_after_an_effect(AgentResult::failed(&explanation(true)), error_wire("failed", true))]
-#[case::uncertain(AgentResult::uncertain(&explanation(true)), error_wire("uncertain", true))]
+#[case::failed_after_an_effect(
+	AgentResult::failed(&explanation(), true),
+	error_wire("failed", true)
+)]
+#[case::uncertain(AgentResult::uncertain(&explanation()), error_wire("uncertain", true))]
 fn each_status_has_one_wire_shape(#[case] result: AgentResult, #[case] wire: Value) {
 	assert_eq!(serde_json::to_value(&result).unwrap(), wire);
 }
 
 #[rstest]
-#[case::nothing_ran(AgentResult::rejected(&explanation(true)), false)]
-#[case::unknown_effect(AgentResult::uncertain(&explanation(false)), true)]
+#[case::nothing_ran(AgentResult::rejected(&explanation()), false)]
+#[case::unknown_effect(AgentResult::uncertain(&explanation()), true)]
+// An explanation taken from one result says nothing into the next.
+#[case::retold(
+	AgentResult::rejected(AgentResult::uncertain(&explanation()).explanation().unwrap()),
+	false
+)]
 fn the_status_decides_whether_the_call_may_have_run(
 	#[case] result: AgentResult,
 	#[case] expected: bool,
 ) {
-	assert_eq!(result.explanation().unwrap().may_have_run(), expected);
+	assert_eq!(result.explanation().unwrap().may_have_run(), Some(expected));
+}
+
+#[rstest]
+fn an_explanation_outside_a_result_does_not_say_whether_the_call_ran() {
+	let wire = serde_json::to_value(explanation()).unwrap();
+	assert_eq!(wire.get("may_have_run"), None);
 }
 
 #[rstest]
@@ -61,7 +74,7 @@ fn means_and_quotes_stay_apart_from_the_message() {
 	let tools = BTreeMap::from([("file_read".to_owned(), ())]);
 	let name = ToolName::parse("web_search").unwrap();
 
-	let explanation = explanation(false)
+	let explanation = explanation()
 		.offering(Means::bound("file_read", &tools))
 		.quoting(Quote::new(
 			QuoteAuthor::Tool { name },
@@ -118,6 +131,27 @@ fn a_path_is_one_short_line(#[case] path: &str) {
 }
 
 #[rstest]
+#[case::policy_action("task.delegate", true)]
+#[case::nested_action("tenant.data_protection.update", true)]
+#[case::one_word("StaleHolder", false)]
+#[case::debug_of_a_string("Invalid(\"no.way\")", false)]
+#[case::sentence("read the file.", false)]
+#[case::empty_word("task.", false)]
+fn an_action_name_is_dotted_lowercase_words(#[case] action: &str, #[case] accepted: bool) {
+	assert_eq!(ActionName::parse(action).is_some(), accepted);
+}
+
+#[rstest]
+fn a_refusal_names_the_permission_it_needs() {
+	let action = ActionName::parse("task.delegate").unwrap();
+	let message = statement!("The call needs the {action} permission.", action = action);
+	assert_eq!(
+		message.as_str(),
+		"The call needs the task.delegate permission."
+	);
+}
+
+#[rstest]
 #[case::empty("")]
 #[case::debug_of_a_string("Invalid(\"no\")")]
 #[case::sentence("read the file")]
@@ -143,9 +177,9 @@ fn a_long_wait_is_reported_beside_the_status(#[case] seconds: u64, #[case] expec
 #[rstest]
 #[case::done(AgentResult::Done { data: json!({"a": 1}) })]
 #[case::waiting(AgentResult::Waiting { data: Value::Null })]
-#[case::rejected(AgentResult::rejected(&explanation(false)))]
-#[case::failed(AgentResult::failed(&explanation(false)))]
-#[case::uncertain(AgentResult::uncertain(&explanation(false)))]
+#[case::rejected(AgentResult::rejected(&explanation()))]
+#[case::failed(AgentResult::failed(&explanation(), false))]
+#[case::uncertain(AgentResult::uncertain(&explanation()))]
 fn a_stored_result_reads_back(#[case] result: AgentResult) {
 	let wire = serde_json::to_value(&result).unwrap();
 

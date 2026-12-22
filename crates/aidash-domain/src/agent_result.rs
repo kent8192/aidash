@@ -15,7 +15,7 @@ mod statement;
 pub use explanation::{AgentCode, Explain, Explanation, Means, Quote, QuoteAuthor, SameCall};
 pub use recorded::Recorded;
 pub use statement::{
-	Detail, FieldName, PathDetail, Statement, StaticText, ToolName, check_template,
+	ActionName, Detail, FieldName, PathDetail, Statement, StaticText, ToolName, check_template,
 };
 
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,7 @@ pub const REPORTED_WAIT: Duration = Duration::from_secs(300);
 /// impl Explain for Lost {
 ///     fn explain(&self) -> Explanation {
 ///         let message = statement!("The file is not there.");
-///         Explanation::new(agent_code!("LOST"), message, false, SameCall::FailsAgain)
+///         Explanation::new(agent_code!("LOST"), message, SameCall::FailsAgain)
 ///     }
 /// }
 /// let _ = AgentResult::rejected(&Lost);
@@ -50,13 +50,13 @@ pub const REPORTED_WAIT: Duration = Duration::from_secs(300);
 /// let _ = AgentResult::rejected(&Lost);
 /// ```
 ///
-/// Nor can a variant be written out, which would pass `may_have_run` by:
+/// Nor can a variant be written out, which would leave `may_have_run` unsaid:
 ///
 /// ```compile_fail
 /// use aidash_domain::{agent_code, statement};
 /// use aidash_domain::agent_result::{AgentResult, Explanation, SameCall};
 /// let message = statement!("The file is not there.");
-/// let error = Explanation::new(agent_code!("LOST"), message, true, SameCall::FailsAgain);
+/// let error = Explanation::new(agent_code!("LOST"), message, SameCall::FailsAgain);
 /// let _ = AgentResult::Rejected { error };
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -94,9 +94,10 @@ impl AgentResult {
 		}
 	}
 
-	pub fn failed(error: &(impl Explain + ?Sized)) -> Self {
+	/// Only the caller knows whether a failed call may have had an effect.
+	pub fn failed(error: &(impl Explain + ?Sized), may_have_run: bool) -> Self {
 		Self::Failed {
-			error: error.explain(),
+			error: error.explain().having_run(may_have_run),
 		}
 	}
 
