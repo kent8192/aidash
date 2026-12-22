@@ -75,6 +75,7 @@ async function setup(
     member?: boolean;
     updateOnly?: boolean;
     toolAsks?: boolean;
+    nodeAdmin?: boolean;
     administrator?: boolean;
     retained?: NodeRecord[];
     restoreConflict?: boolean;
@@ -190,6 +191,7 @@ async function setup(
                   "node_registration.read",
                   "node_registration.update",
                   ...(options.toolAsks ? ["node.federation_tools.manage"] : []),
+                  ...(options.nodeAdmin ? ["node.administer"] : []),
                 ],
           assignable_groups: [],
           policy_revision: 1,
@@ -362,6 +364,8 @@ async function setup(
           index_confirmations: [],
         },
       });
+    if (path === "/api/app" && method === "POST")
+      return route.fulfill({ json: { data: { collections: [] } } });
     return route.fulfill({ json: [] });
   });
   return { posts, errors, registrations, queries };
@@ -1297,6 +1301,659 @@ test("an empty receiver Tool Ask page continues to Home asks", async ({
     asks.getByRole("button", { name: "Next page", exact: true }),
   ).toBeDisabled();
   expect(cursors).toEqual([null, "home"]);
+});
+
+test("Node Data section manages Collections, Rules, Violations, Records, and History", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { nodeAdmin: true });
+  type GqlRule = {
+    id: string;
+    collectionId: string;
+    fieldPath: string;
+    kind: "UNIQUE" | "REQUIRED" | "TYPE" | "REFERENCE";
+    valueType: "TEXT" | "NUMBER" | "INTEGER" | "BOOLEAN" | "DATETIME" | null;
+    targetCollectionId: string | null;
+    targetCollectionName: string | null;
+    createdBy: string;
+    createdAt: string;
+  };
+  type GqlCollection = {
+    id: string;
+    node: string;
+    name: string;
+    retentionDays: number | null;
+    createdBy: string;
+    createdAt: string;
+    deletedAt: string | null;
+    deletedBy: string | null;
+    purgeAfter: string | null;
+    rules: GqlRule[];
+  };
+  type GqlRecord = {
+    id: string;
+    collectionId: string;
+    version: number;
+    data: Record<string, unknown>;
+    createdBy: string;
+    createdAt: string;
+    updatedBy: string;
+    updatedAt: string;
+    deletedAt: string | null;
+    deletedBy: string | null;
+    purgeAfter: string | null;
+  };
+
+  const collections: GqlCollection[] = [
+    {
+      id: "col-customers",
+      node: "first",
+      name: "customers",
+      retentionDays: 365,
+      createdBy: "oidc:alice",
+      createdAt: created,
+      deletedAt: null,
+      deletedBy: null,
+      purgeAfter: null,
+      rules: [],
+    },
+    {
+      id: "col-legacy",
+      node: "first",
+      name: "legacy",
+      retentionDays: null,
+      createdBy: "oidc:alice",
+      createdAt: created,
+      deletedAt: "2026-10-22T00:00:00Z",
+      deletedBy: "oidc:alice",
+      purgeAfter: "2026-11-21T00:00:00Z",
+      rules: [],
+    },
+  ];
+  const records: GqlRecord[] = Array.from({ length: 21 }, (_, index) => ({
+    id: `rec-${String(index + 1).padStart(2, "0")}`,
+    collectionId: "col-customers",
+    version: index === 0 ? 2 : 1,
+    data: { email: `user${index + 1}@example.test`, amount: index + 10 },
+    createdBy: "oidc:alice",
+    createdAt: created,
+    updatedBy: "oidc:alice",
+    updatedAt: "2026-10-25T12:00:00Z",
+    deletedAt: null,
+    deletedBy: null,
+    purgeAfter: null,
+  }));
+  const deletedRecord: GqlRecord = {
+    id: "rec-deleted",
+    collectionId: "col-customers",
+    version: 3,
+    data: { email: "gone@example.test", amount: 0 },
+    createdBy: "oidc:alice",
+    createdAt: created,
+    updatedBy: "oidc:alice",
+    updatedAt: "2026-10-26T00:00:00Z",
+    deletedAt: "2026-10-26T00:00:00Z",
+    deletedBy: "oidc:alice",
+    purgeAfter: "2027-01-24T00:00:00Z",
+  };
+  records.push(deletedRecord);
+
+  const gqlCalls: Array<{
+    query: string;
+    variables: Record<string, unknown>;
+  }> = [];
+  let nextRuleSeq = 1;
+
+  await page.route("**/api/app", async (route) => {
+    const body = route.request().postDataJSON() as {
+      query: string;
+      variables: Record<string, unknown>;
+    };
+    gqlCalls.push(body);
+    const { query, variables } = body;
+
+    if (query.includes("query NodeCollections")) {
+      const includeDeleted = variables.includeDeleted === true;
+      return route.fulfill({
+        json: {
+          data: {
+            collections: includeDeleted
+              ? collections
+              : collections.filter((item) => item.deletedAt === null),
+          },
+        },
+      });
+    }
+    if (query.includes("mutation CreateCollection")) {
+      const added: GqlCollection = {
+        id: `col-${String(variables.name)}`,
+        node: String(variables.node),
+        name: String(variables.name),
+        retentionDays: (variables.retentionDays as number | null) ?? null,
+        createdBy: "oidc:alice",
+        createdAt: created,
+        deletedAt: null,
+        deletedBy: null,
+        purgeAfter: null,
+        rules: [],
+      };
+      collections.push(added);
+      return route.fulfill({ json: { data: { createCollection: added } } });
+    }
+    if (query.includes("mutation DeleteCollection")) {
+      const target = collections.find((item) => item.id === variables.id)!;
+      target.deletedAt = "2026-10-27T00:00:00Z";
+      target.deletedBy = "oidc:alice";
+      target.purgeAfter = "2026-11-26T00:00:00Z";
+      return route.fulfill({
+        json: {
+          data: {
+            deleteCollection: {
+              id: target.id,
+              deletedAt: target.deletedAt,
+              purgeAfter: target.purgeAfter,
+            },
+          },
+        },
+      });
+    }
+    if (query.includes("mutation RestoreCollection")) {
+      const target = collections.find((item) => item.id === variables.id)!;
+      target.deletedAt = null;
+      target.deletedBy = null;
+      target.purgeAfter = null;
+      return route.fulfill({
+        json: {
+          data: {
+            restoreCollection: {
+              id: target.id,
+              name: target.name,
+              deletedAt: null,
+            },
+          },
+        },
+      });
+    }
+    if (query.includes("query CollectionRecords")) {
+      const includeDeleted = variables.includeDeleted === true;
+      const limit = Number(variables.limit ?? 20);
+      const offset = Number(variables.offset ?? 0);
+      const matching = records.filter(
+        (item) =>
+          item.collectionId === variables.collectionId &&
+          (includeDeleted || item.deletedAt === null),
+      );
+      return route.fulfill({
+        json: {
+          data: {
+            records: {
+              records: matching.slice(offset, offset + limit),
+              total: matching.length,
+              limit,
+              offset,
+              references: {},
+            },
+          },
+        },
+      });
+    }
+    if (query.includes("mutation RestoreRecord")) {
+      const target = records.find((item) => item.id === variables.id)!;
+      target.deletedAt = null;
+      target.deletedBy = null;
+      target.purgeAfter = null;
+      target.version += 1;
+      return route.fulfill({
+        json: {
+          data: {
+            restoreRecord: {
+              record: {
+                id: target.id,
+                collectionId: target.collectionId,
+                version: target.version,
+                deletedAt: null,
+                purgeAfter: null,
+              },
+              version: target.version,
+              changedFields: [],
+            },
+          },
+        },
+      });
+    }
+    if (query.includes("query RecordVersions")) {
+      return route.fulfill({
+        json: {
+          data: {
+            recordVersions: [
+              {
+                id: "ver-2",
+                recordId: String(variables.recordId),
+                collectionId: String(variables.collectionId),
+                version: 2,
+                changeKind: "UPDATED",
+                data: { email: "user1@example.test", amount: 10 },
+                changedFields: ["amount"],
+                provenance: {
+                  changedBy: "oidc:alice",
+                  changedAt: "2026-10-25T12:00:00Z",
+                  runId: "run-42",
+                  appVersionId: "appver-7",
+                  scriptToolVersion: "1.2.3",
+                  causeEventId: "evt-99",
+                },
+                evidence: { reason: "reconciled" },
+              },
+              {
+                id: "ver-1",
+                recordId: String(variables.recordId),
+                collectionId: String(variables.collectionId),
+                version: 1,
+                changeKind: "INSERTED",
+                data: { email: "user1@example.test", amount: 5 },
+                changedFields: ["email", "amount"],
+                provenance: {
+                  changedBy: "oidc:alice",
+                  changedAt: created,
+                  runId: null,
+                  appVersionId: null,
+                  scriptToolVersion: null,
+                  causeEventId: null,
+                },
+                evidence: {},
+              },
+            ],
+          },
+        },
+      });
+    }
+    if (query.includes("mutation SetCollectionRule")) {
+      const collection = collections.find(
+        (item) => item.id === variables.collectionId,
+      )!;
+      const target = collections.find(
+        (item) => item.id === variables.targetCollectionId,
+      );
+      const added: GqlRule = {
+        id: `rule-${nextRuleSeq++}`,
+        collectionId: collection.id,
+        fieldPath: String(variables.fieldPath),
+        kind: variables.ruleKind as GqlRule["kind"],
+        valueType: (variables.valueType as GqlRule["valueType"]) ?? null,
+        targetCollectionId: target?.id ?? null,
+        targetCollectionName: target?.name ?? null,
+        createdBy: "oidc:alice",
+        createdAt: created,
+      };
+      collection.rules.push(added);
+      return route.fulfill({ json: { data: { setCollectionRule: added } } });
+    }
+    if (query.includes("mutation RemoveCollectionRule")) {
+      const collection = collections.find(
+        (item) => item.id === variables.collectionId,
+      )!;
+      collection.rules = collection.rules.filter(
+        (item) => item.id !== variables.ruleId,
+      );
+      return route.fulfill({
+        json: { data: { removeCollectionRule: true } },
+      });
+    }
+    if (query.includes("query CollectionRuleViolations")) {
+      return route.fulfill({
+        json: {
+          data: {
+            collectionRuleViolations: [
+              {
+                recordId: "rec-01",
+                ruleId: "rule-1",
+                fieldPath: "email",
+                ruleKind: "REQUIRED",
+                message: "Missing required field email",
+              },
+            ],
+          },
+        },
+      });
+    }
+    return route.fulfill({ json: { data: {} } });
+  });
+
+  await page.goto("/settings?view=nodes");
+  const section = page.locator('[data-node-data="first"]');
+  await expect(section).toBeVisible();
+  await expect(section.locator('[data-collection="customers"]')).toContainText(
+    "365 Days",
+  );
+  // No manual JSON Record editor anywhere in the Data section (#1655 decision 26).
+  await expect(section.locator("textarea")).toHaveCount(0);
+
+  // Create collection
+  await section.getByLabel("Collection name", { exact: true }).fill("orders");
+  await section
+    .getByLabel("Retention days (optional)", { exact: true })
+    .fill("180");
+  await section
+    .getByRole("button", { name: "Create collection", exact: true })
+    .click();
+  await expect(section.locator('[data-collection="orders"]')).toContainText(
+    "180 Days",
+  );
+  await expect(
+    section.locator('[data-selected-collection="orders"]'),
+  ).toBeVisible();
+
+  // Delete newly created collection and restore the legacy deleted collection
+  await section
+    .locator('[data-collection="orders"]')
+    .getByRole("button", { name: "Delete", exact: true })
+    .click();
+  await expect(section.locator('[data-collection="orders"]')).toHaveCount(0);
+  await section.locator("[data-deleted-collections] > summary").click();
+  await expect(section).toContainText(
+    "Deleted collections can be restored for 30 days",
+  );
+  await expect(
+    section.locator('[data-deleted-collection="orders"]'),
+  ).toBeVisible();
+  await section
+    .locator('[data-deleted-collection="legacy"]')
+    .getByRole("button", { name: "Restore", exact: true })
+    .click();
+  await expect(section.locator('[data-collection="legacy"]')).toBeVisible();
+
+  // Select customers and inspect paginated Records + deleted toggle + restore
+  await section
+    .locator('[data-collection="customers"]')
+    .getByRole("button", { name: "Select", exact: true })
+    .click();
+  await expect(section.locator("[data-record]")).toHaveCount(20);
+  await expect(section).toContainText("Total: 21");
+  await expect(section.locator('[data-record="rec-01"]')).toContainText(
+    "user1@example.test",
+  );
+  await expect(section.locator('[data-record="rec-01"]')).toContainText(
+    "oidc:alice",
+  );
+
+  await section.getByRole("button", { name: "Next page", exact: true }).click();
+  await expect(section.locator("[data-record]")).toHaveCount(1);
+  await expect(section.locator('[data-record="rec-21"]')).toBeVisible();
+  await section
+    .getByRole("button", { name: "Previous page", exact: true })
+    .click();
+  await expect(section.locator("[data-record]")).toHaveCount(20);
+
+  await section.getByLabel("Show deleted records", { exact: true }).check();
+  await expect(section).toContainText(
+    "Deleted records can be restored for 90 days",
+  );
+  await section.getByRole("button", { name: "Next page", exact: true }).click();
+  const deletedRow = section.locator('[data-record="rec-deleted"]');
+  await expect(deletedRow).toContainText("Deleted");
+  await expect(deletedRow).toContainText("Purge after");
+  await deletedRow
+    .getByRole("button", { name: "Restore", exact: true })
+    .click();
+  await expect(deletedRow).not.toContainText("Deleted");
+
+  // Clicking a record switches to History with provenance & evidence
+  await section
+    .getByRole("button", { name: "Previous page", exact: true })
+    .click();
+  await section
+    .locator('[data-record="rec-01"]')
+    .getByRole("button", { name: "rec-01", exact: true })
+    .click();
+  const v2 = section.locator('[data-record-version="2"]');
+  await expect(v2).toContainText("Updated");
+  await expect(v2).toContainText("run-42");
+  await expect(v2).toContainText("appver-7");
+  await expect(v2).toContainText("1.2.3");
+  await expect(v2).toContainText("evt-99");
+  await expect(v2).toContainText("reconciled");
+  await expect(v2).toContainText("amount");
+
+  // Rules & violations tab: REQUIRED, TYPE, REFERENCE, remove, and violations
+  await section.getByRole("tab", { name: "Rules & violations" }).click();
+  await expect(section.locator("[data-rule-violations]")).toContainText(
+    "Missing required field email",
+  );
+  await expect(section.locator("[data-rule-violations]")).toContainText(
+    "rec-01",
+  );
+
+  await section.getByLabel("Field path", { exact: true }).fill("email");
+  await section
+    .getByLabel("Rule kind", { exact: true })
+    .selectOption("REQUIRED");
+  await section.getByRole("button", { name: "Add rule", exact: true }).click();
+  await expect(section.locator('[data-rule="rule-1"]')).toContainText("email");
+
+  await section.getByLabel("Field path", { exact: true }).fill("amount");
+  await section.getByLabel("Rule kind", { exact: true }).selectOption("TYPE");
+  await section
+    .getByLabel("Value type", { exact: true })
+    .selectOption("INTEGER");
+  await section.getByRole("button", { name: "Add rule", exact: true }).click();
+  await expect(section.locator('[data-rule="rule-2"]')).toContainText(
+    "Integer",
+  );
+
+  await section.getByLabel("Field path", { exact: true }).fill("legacy_id");
+  await section
+    .getByLabel("Rule kind", { exact: true })
+    .selectOption("REFERENCE");
+  await section
+    .getByLabel("Target collection", { exact: true })
+    .selectOption("col-legacy");
+  await section.getByRole("button", { name: "Add rule", exact: true }).click();
+  await expect(section.locator('[data-rule="rule-3"]')).toContainText(
+    "→ legacy",
+  );
+
+  await section
+    .locator('[data-rule="rule-2"]')
+    .getByRole("button", { name: "Remove", exact: true })
+    .click();
+  await expect(section.locator('[data-rule="rule-2"]')).toHaveCount(0);
+
+  expect(
+    gqlCalls.some(
+      (call) =>
+        call.query.includes("mutation CreateCollection") &&
+        call.variables.name === "orders" &&
+        call.variables.retentionDays === 180,
+    ),
+  ).toBe(true);
+  expect(
+    gqlCalls.some(
+      (call) =>
+        call.query.includes("mutation SetCollectionRule") &&
+        call.variables.ruleKind === "TYPE" &&
+        call.variables.valueType === "INTEGER",
+    ),
+  ).toBe(true);
+  expect(
+    gqlCalls.some(
+      (call) =>
+        call.query.includes("mutation SetCollectionRule") &&
+        call.variables.ruleKind === "REFERENCE" &&
+        call.variables.targetCollectionId === "col-legacy",
+    ),
+  ).toBe(true);
+  await expect(section.locator("textarea")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("Node Data section hides admin controls when node.administer is absent", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { member: true });
+  const gqlCalls: Array<{
+    query: string;
+    variables: Record<string, unknown>;
+  }> = [];
+
+  await page.route("**/api/app", async (route) => {
+    const body = route.request().postDataJSON() as {
+      query: string;
+      variables: Record<string, unknown>;
+    };
+    gqlCalls.push(body);
+    if (body.query.includes("query NodeCollections")) {
+      return route.fulfill({
+        json: {
+          data: {
+            collections: [
+              {
+                id: "col-notes",
+                node: "first",
+                name: "notes",
+                retentionDays: null,
+                createdBy: "oidc:alice",
+                createdAt: created,
+                deletedAt: null,
+                deletedBy: null,
+                purgeAfter: null,
+                rules: [
+                  {
+                    id: "rule-1",
+                    collectionId: "col-notes",
+                    fieldPath: "title",
+                    kind: "REQUIRED",
+                    valueType: null,
+                    targetCollectionId: null,
+                    targetCollectionName: null,
+                    createdBy: "oidc:alice",
+                    createdAt: created,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      });
+    }
+    if (body.query.includes("query CollectionRecords")) {
+      const includeDeleted = body.variables.includeDeleted === true;
+      return route.fulfill({
+        json: {
+          data: {
+            records: {
+              records: includeDeleted
+                ? [
+                    {
+                      id: "rec-del",
+                      collectionId: "col-notes",
+                      version: 2,
+                      data: { title: "Removed note" },
+                      createdBy: "oidc:alice",
+                      createdAt: created,
+                      updatedBy: "oidc:alice",
+                      updatedAt: created,
+                      deletedAt: created,
+                      deletedBy: "oidc:alice",
+                      purgeAfter: "2027-01-24T00:00:00Z",
+                    },
+                  ]
+                : [],
+              total: includeDeleted ? 1 : 0,
+              limit: 20,
+              offset: 0,
+              references: {},
+            },
+          },
+        },
+      });
+    }
+    return route.fulfill({ json: { data: {} } });
+  });
+
+  await page.goto("/settings?view=nodes");
+  const section = page.locator('[data-node-data="first"]');
+  await expect(section.locator('[data-collection="notes"]')).toBeVisible();
+  await expect(
+    section.getByRole("button", { name: "Create collection", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    section.getByRole("button", { name: "Delete", exact: true }),
+  ).toHaveCount(0);
+  await expect(section.locator("[data-deleted-collections]")).toHaveCount(0);
+
+  await section
+    .locator('[data-collection="notes"]')
+    .getByRole("button", { name: "Select", exact: true })
+    .click();
+  await section.getByLabel("Show deleted records", { exact: true }).check();
+  await expect(section.locator('[data-record="rec-del"]')).toContainText(
+    "Deleted",
+  );
+  await expect(
+    section.getByRole("button", { name: "Restore", exact: true }),
+  ).toHaveCount(0);
+
+  await section.getByRole("tab", { name: "Rules & violations" }).click();
+  await expect(section.locator('[data-rule="rule-1"]')).toContainText("title");
+  await expect(
+    section.getByRole("button", { name: "Add rule", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    section.getByRole("button", { name: "Remove", exact: true }),
+  ).toHaveCount(0);
+  await expect(section.locator("[data-rule-violations]")).toHaveCount(0);
+  await expect(section.locator("textarea")).toHaveCount(0);
+
+  expect(
+    gqlCalls.some(
+      (call) =>
+        call.query.includes("query NodeCollections") &&
+        call.variables.includeDeleted === true,
+    ),
+  ).toBe(false);
+  expect(
+    gqlCalls.some((call) =>
+      call.query.includes("query CollectionRuleViolations"),
+    ),
+  ).toBe(false);
+  expect(errors).toEqual([]);
+});
+
+test("Node Data section surfaces GraphQL extension code, message, and details", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { nodeAdmin: true });
+  await page.route("**/api/app", async (route) => {
+    const body = route.request().postDataJSON() as { query: string };
+    if (body.query.includes("mutation CreateCollection")) {
+      return route.fulfill({
+        json: {
+          errors: [
+            {
+              message: "Duplicate collection name",
+              extensions: {
+                code: "DUPLICATE_KEY",
+                details: [{ name: "orders" }],
+              },
+            },
+          ],
+        },
+      });
+    }
+    return route.fulfill({ json: { data: { collections: [] } } });
+  });
+
+  await page.goto("/settings?view=nodes");
+  const section = page.locator('[data-node-data="first"]');
+  await section.getByLabel("Collection name", { exact: true }).fill("orders");
+  await section
+    .getByRole("button", { name: "Create collection", exact: true })
+    .click();
+  const alert = section.getByRole("alert");
+  await expect(alert).toContainText("DUPLICATE_KEY");
+  await expect(alert).toContainText("Duplicate collection name");
+  await expect(alert).toContainText("orders");
+  expect(errors).toEqual([]);
 });
 
 async function restoreFromTrash(

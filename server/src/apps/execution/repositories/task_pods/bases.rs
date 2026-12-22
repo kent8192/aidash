@@ -1,283 +1,205 @@
-//! Immutable Space Base versions share the blob publication lock with garbage collection.
-use super::*;
-use crate::apps::execution::capabilities::services::core::Runtime;
-use crate::apps::execution::models::task_pods::SpaceBaseBlob;
-use crate::database::native::Transaction;
-use aidash_application::{
-	ports::blob_store::{BlobReader, BlobStore},
-	scratch::space_base::SpaceBaseRepository,
-	tenancy::TenancyScope,
+//! Immutable Space Base versions. Their blobs are staged outside any
+//! transaction by [`super::publication`]; the transactions here record them.
+use super::{
+	fold::Files,
+	publication::{Draft, NewVersion, sha},
+	*,
 };
+use crate::apps::execution::repositories::blob_fencing::staging::Purpose;
+use crate::database::native::Transaction;
+use aidash_application::{scratch::space_base::SpaceBaseRepository, tenancy::TenancyScope};
 use aidash_domain::capabilities::Digest;
+use aidash_domain::scratch::lifecycle::MaterializationState;
 use reinhardt::query::{
 	Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
 };
-use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 
-async fn lock_content(tx: &mut Transaction, tenant: &str, digest: Digest) -> Result<()> {
-	if crate::database::sweep::active() {
-		use reinhardt::query::IntoIden as _;
-		let key = SimpleExpr::FunctionCall(
-			"hashtextextended".into_iden(),
-			vec![
-				Expr::value(format!("core-blob:{tenant}:{digest}")).into(),
-				Expr::value(0_i64).into(),
-			],
-		);
-		let locked = crate::database::native::query_scalar::<bool>(
-			&Query::select()
-				.expr(SimpleExpr::FunctionCall(
-					"pg_try_advisory_xact_lock".into_iden(),
-					vec![key],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut **tx)
-		.await?;
-		return if locked {
-			Ok(())
-		} else {
-			Err(Error::SweepBusy("Blob publication"))
-		};
-	}
-	crate::database::native::query(
-		&Query::select()
-			.expr(SimpleExpr::CustomWithExpr(
-				// lock-wait: foreground publication excludes blob collection through commit.
-				"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("core-blob:{tenant}:{digest}")).into()],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **tx)
-	.await?;
-	Ok(())
-}
-
-#[cfg(test)]
-pub(super) async fn store_content(
-	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	digest: Digest,
-	bytes: u64,
-	reader: BlobReader,
-) -> Result<()> {
-	let blobs = store.capabilities.blob_store().await?;
-	store_content_with(blobs.as_ref(), tx, tenant, digest, bytes, reader).await
-}
-
-pub(super) async fn store_content_with(
-	blobs: &dyn BlobStore,
-	tx: &mut Transaction,
-	tenant: &str,
-	digest: Digest,
-	bytes: u64,
-	reader: BlobReader,
-) -> Result<()> {
-	lock_content(tx, tenant, digest).await?;
-	let size = i64::try_from(bytes).map_err(|_| Error::Invalid("blob size overflow".into()))?;
-	let hash = digest.to_string();
-	let prior = crate::database::native::query_scalar::<i64>(
-		&Query::select()
-			.column("size")
-			.from("core_blobs")
-			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("digest").eq(hash.clone()))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?;
-	if prior.is_some_and(|n| n != size) {
-		return Err(Error::Conflict("blob size changed".into()));
-	}
-	blobs.put_if_absent(tenant, digest, bytes, reader).await?;
-	if prior.is_none() {
-		Runtime::adjust_quota_with_deployment_tx(tx, tenant, size, "used_bytes", false, 0).await?;
-		crate::database::native::query(
-			&Query::insert()
-				.into_table("core_blobs")
-				.columns(["tenant", "digest", "size"])
-				.values(vec![tenant.to_owned().into(), hash.into(), size.into()])
-				.map_err(Error::Invalid)?
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-	}
-	Ok(())
-}
-
-/// Register a blob already published under `digest` (a streamed snapshot,
-/// #1731) as a Tenant blob, under the same content lock as collection. The
-/// caller records the row that names it in this transaction.
-pub(super) async fn register_content(
-	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	digest: Digest,
-	bytes: u64,
-) -> Result<()> {
-	let blobs = store.capabilities.blob_store().await?;
-	register_content_with(blobs.as_ref(), tx, tenant, digest, bytes).await
-}
-
-pub(super) async fn register_content_with(
-	blobs: &dyn BlobStore,
-	tx: &mut Transaction,
-	tenant: &str,
-	digest: Digest,
-	bytes: u64,
-) -> Result<()> {
-	lock_content(tx, tenant, digest).await?;
-	let size = i64::try_from(bytes).map_err(|_| Error::Invalid("blob size overflow".into()))?;
-	let hash = digest.to_string();
-	let prior = crate::database::native::query_scalar::<i64>(
-		&Query::select()
-			.column("size")
-			.from("core_blobs")
-			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("digest").eq(hash.clone()))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?;
-	if prior.is_some_and(|n| n != size) {
-		return Err(Error::Conflict("blob size changed".into()));
-	}
-	// Collection may have removed an unreferenced copy before the lock.
-	if !blobs.exists(tenant, digest).await? {
-		return Err(Error::Conflict("the stored snapshot disappeared".into()));
-	}
-	if prior.is_none() {
-		Runtime::adjust_quota_with_deployment_tx(tx, tenant, size, "used_bytes", false, 0).await?;
-		crate::database::native::query(
-			&Query::insert()
-				.into_table("core_blobs")
-				.columns(["tenant", "digest", "size"])
-				.values(vec![tenant.to_owned().into(), hash.into(), size.into()])
-				.map_err(Error::Invalid)?
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-	}
-	Ok(())
-}
-
-pub(super) async fn install_with(
-	blobs: &dyn BlobStore,
-	tx: &mut Transaction,
-	tenant: &str,
+/// The current version of `space`.
+pub(super) async fn current_version(
+	tx: &mut dyn TransactionExecutor,
 	space: Uuid,
-	manifest: &SpaceBaseManifest,
-) -> Result<SpaceBaseVersion> {
-	version_with(blobs, tx, tenant, space, manifest, true).await
-}
-
-#[cfg(test)]
-pub(super) async fn version(
-	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
-	manifest: &SpaceBaseManifest,
-	current: bool,
-) -> Result<SpaceBaseVersion> {
-	let blobs = store.capabilities.blob_store().await?;
-	version_with(blobs.as_ref(), tx, tenant, space, manifest, current).await
-}
-
-pub(super) async fn version_with(
-	blobs: &dyn BlobStore,
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
-	manifest: &SpaceBaseManifest,
-	current: bool,
-) -> Result<SpaceBaseVersion> {
-	let bytes = manifest.canonical_bytes();
-	let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
-	let length = bytes.len() as u64;
-	let members: BTreeSet<_> = manifest.files().map(|(_, d)| d.to_string()).collect();
-	let mut locks = members.clone();
-	locks.insert(digest.to_string());
-	for hash in locks {
-		let d = hash
-			.parse()
-			.map_err(|_| Error::Invalid("invalid digest".into()))?;
-		lock_content(tx, tenant, d).await?;
-		if members.contains(&hash) && !blobs.exists(tenant, d).await? {
-			return Err(Error::NotFound("Space Base file blob".into()));
-		}
-	}
-	store_content_with(
-		blobs,
-		tx,
-		tenant,
-		digest,
-		length,
-		Box::pin(std::io::Cursor::new(bytes)),
-	)
-	.await?;
-	record_version(tx, tenant, space, digest, length, members, current).await
-}
-
-async fn record_version(
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
-	digest: Digest,
-	length: u64,
-	members: BTreeSet<String>,
-	current: bool,
-) -> Result<SpaceBaseVersion> {
-	let mut version = SpaceBaseVersion::objects()
+) -> Result<Option<SpaceBaseVersion>> {
+	Ok(SpaceBaseVersion::objects()
 		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-		.filter(SpaceBaseVersion::field_digest().eq(digest.to_string()))
-		.all_with_executor(&mut **tx)
+		.filter(SpaceBaseVersion::field_is_current().eq(true))
+		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
-		.pop();
-	if let Some(row) = version.as_mut() {
-		if !current || row.is_current {
-			return Ok(row.clone());
-		}
-		row.is_current = true;
+		.pop())
+}
+
+/// Make `next` the current version instead of `prior`, in the transaction
+/// that holds the Space lock and promoted `next`'s manifest.
+pub(super) async fn swap(
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	prior: Option<SpaceBaseVersion>,
+	next: &NewVersion,
+) -> Result<SpaceBaseVersion> {
+	if let Some(mut row) = prior {
+		row.is_current = false;
 		SpaceBaseVersion::objects()
-			.save_with_executor(&mut **tx, row)
+			.save_with_executor(&mut **tx, &row)
 			.await
 			.map_err(DbError::from)?;
-		return Ok(row.clone());
 	}
-	let version = SpaceBaseVersion::build()
-		.id(Uuid::new_v4())
-		.tenant(tenant.to_owned())
-		.scratch_space(space)
-		.digest(digest.to_string())
-		.manifest_bytes(length as i64)
-		.is_current(current)
-		.created_at(Utc::now())
-		.finish();
+	let mut version = next.record(tx, tenant, space).await?;
+	version.is_current = true;
 	SpaceBaseVersion::objects()
-		.insert_with_executor(&mut **tx, &version)
+		.save_with_executor(&mut **tx, &version)
 		.await
 		.map_err(DbError::from)?;
-	for hash in members {
-		let blob = SpaceBaseBlob::build()
-			.id(Uuid::new_v4())
-			.tenant(tenant.to_owned())
-			.scratch_space_id(space)
-			.version(&version)
-			.digest(hash)
-			.finish();
-		SpaceBaseBlob::objects()
-			.insert_with_executor(&mut **tx, &blob)
+	collect_versions(&mut **tx, space).await?;
+	Ok(version)
+}
+
+/// The current version of `space`, created empty when the Space has none.
+/// Runs outside any transaction, so placement and Fold find a base to read
+/// from the database alone.
+pub(super) async fn ensure(store: &Store, tenant: &str, space: Uuid) -> Result<SpaceBaseVersion> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let found = current_version(&mut *tx, space).await?;
+	tx.commit().await?;
+	if let Some(version) = found {
+		return Ok(version);
+	}
+	let mut draft = Draft::new(store, tenant).await?;
+	let empty = draft.version(Files::new())?;
+	let staged = draft
+		.stage(Purpose::SpaceBase, BTreeSet::new(), MISSING_MEMBER)
+		.await?;
+	let recorded: Result<_> = async {
+		let mut tx = store.control_pool.begin(&scope).await?;
+		locks::space(&mut *tx, tenant, space).await?;
+		if let Some(version) = current_version(&mut *tx, space).await? {
+			return Ok(version);
+		}
+		staged.promote(&mut tx).await?;
+		let version = swap(&mut tx, tenant, space, None, &empty).await?;
+		tx.commit().await?;
+		Ok(version)
+	}
+	.await;
+	staged.release().await;
+	recorded
+}
+
+/// The digest of the empty Space Base manifest.
+pub(super) fn empty_digest() -> Digest {
+	sha(&SpaceBaseManifest::default().canonical_bytes())
+}
+
+/// Record a finished, non-current version of `space` whose manifest and
+/// member blobs the caller promoted or pinned in this transaction. A row with
+/// the same digest is reused. One a Checkpoint Tree is still constructing may
+/// lack members (ADR 0255 §2b); it is completed here, and its Materializer
+/// then adopts the finished row.
+pub(super) async fn record_prepared(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space: Uuid,
+	digest: Digest,
+	bytes: u64,
+	members: BTreeSet<String>,
+) -> Result<SpaceBaseVersion> {
+	let hash = digest.to_string();
+	let size = i64::try_from(bytes)
+		.map_err(|_| Error::Invalid("Space Base manifest size overflow".into()))?;
+	crate::database::native::query(
+		&Query::insert()
+			.into_table("execution_space_base_versions")
+			.columns([
+				"id",
+				"tenant",
+				"scratch_space_id",
+				"digest",
+				"manifest_bytes",
+				"is_current",
+				"created_at",
+			])
+			.values(vec![
+				Uuid::new_v4().into(),
+				tenant.to_owned().into(),
+				space.into(),
+				hash.clone().into(),
+				size.into(),
+				false.into(),
+				chrono::Utc::now().into(),
+			])
+			.map_err(Error::Invalid)?
+			.on_conflict(
+				reinhardt::query::OnConflict::columns(["tenant", "scratch_space_id", "digest"])
+					.do_nothing()
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	let mut row = SpaceBaseVersion::objects()
+		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
+		.filter(SpaceBaseVersion::field_digest().eq(hash))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		// Collected between the insert and the read: try again.
+		.ok_or(Error::TransactionPending)?;
+	insert_members(tx, tenant, space, &row, members).await?;
+	if row.constructing_for.is_some() {
+		row.constructing_for = None;
+		SpaceBaseVersion::objects()
+			.save_with_executor(&mut *tx, &row)
 			.await
 			.map_err(DbError::from)?;
 	}
-	Ok(version)
+	Ok(row)
+}
+
+/// Records each member once. A version under construction may already hold
+/// some of them, and `(version_id, digest)` is unique.
+pub(super) async fn insert_members(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space: Uuid,
+	version: &SpaceBaseVersion,
+	members: BTreeSet<String>,
+) -> Result<()> {
+	if members.is_empty() {
+		return Ok(());
+	}
+	let mut insert = Query::insert();
+	insert.into_table("execution_space_base_blobs").columns([
+		"id",
+		"tenant",
+		"scratch_space_id",
+		"version_id",
+		"digest",
+	]);
+	for hash in members {
+		insert
+			.values(vec![
+				Uuid::new_v4().into(),
+				tenant.to_owned().into(),
+				space.into(),
+				version.id.into(),
+				hash.into(),
+			])
+			.map_err(Error::Invalid)?;
+	}
+	insert.on_conflict(
+		reinhardt::query::OnConflict::columns(["version_id", "digest"])
+			.do_nothing()
+			.to_owned(),
+	);
+	crate::database::native::query(&insert.to_string(PostgresQueryBuilder))
+		.execute(tx)
+		.await?;
+	Ok(())
 }
 
 #[async_trait::async_trait]
@@ -289,65 +211,77 @@ impl SpaceBaseRepository for Store {
 		expected: Option<Digest>,
 		manifest: &SpaceBaseManifest,
 	) -> aidash_application::Result<Digest> {
-		let tx = self
-			.control_pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?;
-		let mut locked = Locked::space(tx, tenant, space).await?;
-		let prior = SpaceBaseVersion::objects()
-			.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-			.filter(SpaceBaseVersion::field_is_current().eq(true))
-			.select_for_update()
-			.all_with_executor(&mut **locked.tx())
-			.await
-			.map_err(DbError::from)
-			.map_err(Error::from)?
-			.pop();
-		if prior.as_ref().map(|row| row.digest.clone()) != expected.map(|digest| digest.to_string())
-		{
-			return Err(aidash_application::Error::Conflict(
-				"Space Base advanced".into(),
-			));
+		let scope = TenancyScope::tenant(tenant)?;
+		let expected = expected.map(|digest| digest.to_string());
+		let advanced = || aidash_application::Error::Conflict("Space Base advanced".into());
+		let mut tx = self.control_pool.begin(&scope).await?;
+		let prior = current_version(&mut *tx, space).await?;
+		if prior.as_ref().map(|row| &row.digest) != expected.as_ref() {
+			return Err(advanced());
 		}
-		let version = replace(self, locked.tx(), tenant, space, prior, manifest).await?;
-		locked.commit().await?;
-		version
-			.digest
-			.parse()
-			.map_err(|_| aidash_application::Error::Invalid("invalid Space Base digest".into()))
+		let owned = match &prior {
+			Some(prior) => members(&mut *tx, prior.id).await?,
+			None => BTreeSet::new(),
+		};
+		tx.commit().await?;
+
+		// The prior version, checked again below, owns what it already names.
+		let files: Files = manifest.files().map(|(p, d)| (p.to_owned(), d)).collect();
+		let pins = files
+			.values()
+			.filter(|digest| !owned.contains(&digest.to_string()))
+			.copied()
+			.collect();
+		let mut draft = Draft::new(self, tenant).await?;
+		let next = draft.version(files)?;
+		let staged = draft
+			.stage(Purpose::SpaceBase, pins, MISSING_MEMBER)
+			.await?;
+		let published: aidash_application::Result<_> = async {
+			let tx = self.control_pool.begin(&scope).await?;
+			let mut locked = Locked::space(tx, tenant, space).await?;
+			let current = SpaceBaseVersion::objects()
+				.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
+				.filter(SpaceBaseVersion::field_is_current().eq(true))
+				.select_for_update()
+				.all_with_executor(&mut **locked.tx())
+				.await
+				.map_err(DbError::from)
+				.map_err(Error::from)?
+				.pop();
+			if current.as_ref().map(|row| row.id) != prior.as_ref().map(|row| row.id) {
+				return Err(advanced());
+			}
+			staged.promote(locked.tx()).await?;
+			swap(locked.tx(), tenant, space, current, &next).await?;
+			locked.commit().await?;
+			Ok(next.digest)
+		}
+		.await;
+		staged.release().await;
+		published
 	}
 }
 
-pub(super) async fn replace(
-	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
-	prior: Option<SpaceBaseVersion>,
-	manifest: &SpaceBaseManifest,
-) -> Result<SpaceBaseVersion> {
-	let blobs = store.capabilities.blob_store().await?;
-	replace_with(blobs.as_ref(), tx, tenant, space, prior, manifest).await
-}
+/// The refusal when a version names a file that is not stored.
+const MISSING_MEMBER: &str = "Space Base file blob";
 
-pub(super) async fn replace_with(
-	blobs: &dyn BlobStore,
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
-	prior: Option<SpaceBaseVersion>,
-	manifest: &SpaceBaseManifest,
-) -> Result<SpaceBaseVersion> {
-	if let Some(mut row) = prior {
-		row.is_current = false;
-		SpaceBaseVersion::objects()
-			.save_with_executor(&mut **tx, &row)
-			.await
-			.map_err(DbError::from)?;
-	}
-	let version = install_with(blobs, tx, tenant, space, manifest).await?;
-	collect_versions(&mut **tx, space).await?;
-	Ok(version)
+/// The digests `version` names.
+pub(super) async fn members(
+	tx: &mut dyn TransactionExecutor,
+	version: Uuid,
+) -> Result<BTreeSet<String>> {
+	Ok(crate::database::native::query_scalar::<String>(
+		&Query::select()
+			.column("digest")
+			.from("execution_space_base_blobs")
+			.and_where(Expr::col("version_id").eq(Expr::value(version)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(tx)
+	.await?
+	.into_iter()
+	.collect())
 }
 
 fn unreferenced_version_filter(space: Uuid) -> reinhardt::query::DeleteStatement {
@@ -390,10 +324,75 @@ fn unreferenced_version_filter(space: Uuid) -> reinhardt::query::DeleteStatement
 						.or(
 							Expr::col(("execution_layer_captures", "inherited_version_id"))
 								.equals(("execution_space_base_versions", "id")),
-						),
+						)
+						// What a snapshot's capture provenance will name
+						// while it streams (ADR 0255 §2b).
+						.or(Expr::col(("execution_layer_captures", "space_ancestor_id"))
+							.equals(("execution_space_base_versions", "id")))
+						.or(Expr::col(("execution_layer_captures", "patch_version_id"))
+							.equals(("execution_space_base_versions", "id"))),
 				)
 				.to_owned(),
-		));
+		))
+		// Checkpoint Trees pin their capture inputs and published outputs
+		// (ADR 0255 §2b). The patch provenance is JSON, so it has no foreign
+		// key and must be named here.
+		.and_where(Expr::not_exists(
+			Query::select()
+				.expr(Expr::value(1))
+				.from("execution_layer_checkpoints")
+				.and_where(
+					Expr::col(("execution_layer_checkpoints", "tenant"))
+						.equals(("execution_space_base_versions", "tenant")),
+				)
+				.and_where(
+					Expr::col(("execution_layer_checkpoints", "scratch_space_id"))
+						.equals(("execution_space_base_versions", "scratch_space_id")),
+				)
+				.and_where(
+					[
+						"input_base_version_id",
+						"input_inherited_version_id",
+						"space_ancestor_id",
+						"output_upper_manifest_version_id",
+						"output_effective_work_version_id",
+						"output_inherited_layout_version_id",
+					]
+					.into_iter()
+					.map(|column| {
+						SimpleExpr::from(
+							Expr::col(("execution_layer_checkpoints", column))
+								.equals(("execution_space_base_versions", "id")),
+						)
+					})
+					.fold(
+						SimpleExpr::from(Expr::cust(
+							"(execution_layer_checkpoints.input_patch_provenance \
+							 ->> 'patch_version_id')::uuid = execution_space_base_versions.id",
+						)),
+						|any, pinned| any.or(pinned),
+					),
+				)
+				.to_owned(),
+		))
+		// A version under construction survives only while its tree is still
+		// pending; an abandoned one is collected with its members.
+		.and_where(
+			Expr::col("constructing_for").is_null().or(Expr::not_exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from("execution_layer_checkpoints")
+					.and_where(
+						Expr::col(("execution_layer_checkpoints", "id"))
+							.equals(("execution_space_base_versions", "constructing_for")),
+					)
+					.and_where(
+						Expr::col(("execution_layer_checkpoints", "materialization_state"))
+							.eq(MaterializationState::Pending.as_str()),
+					)
+					.to_owned(),
+			)),
+		);
 	stmt
 }
 
@@ -443,7 +442,7 @@ pub(super) async fn remove_thread(store: &Store, wipe: &ThreadWipe<'_>) -> Resul
 		tx.commit().await?;
 		return Ok(None);
 	};
-	let mut version = SpaceBaseVersion::objects()
+	let version = SpaceBaseVersion::objects()
 		.filter(SpaceBaseVersion::field_id().eq(*id))
 		.all_with_executor(&mut *tx)
 		.await
@@ -451,69 +450,41 @@ pub(super) async fn remove_thread(store: &Store, wipe: &ThreadWipe<'_>) -> Resul
 		.pop()
 		.ok_or(Error::TransactionPending)?;
 	tx.commit().await?;
-	let digest = version
-		.digest
-		.parse()
-		.map_err(|_| Error::Invalid("invalid Space Base digest".into()))?;
-	let blobs = store.capabilities.blob_store().await?;
-	let manifest = aidash_application::scratch::space_base::read_manifest(
-		blobs.as_ref(),
-		tenant,
-		digest,
-		version.manifest_bytes as u64,
-	)
-	.await?;
+	let mut draft = Draft::new(store, tenant).await?;
 	let directory = format!("threads/{}", wipe.thread);
 	let prefix = format!("{directory}/");
-	let files = manifest
-		.files()
-		.filter(|(p, _)| *p != directory && !p.starts_with(&prefix))
-		.map(|(p, d)| (p.to_owned(), d))
-		.collect();
-	let replacement = SpaceBaseManifest::new(files)?;
-	let bytes = replacement.canonical_bytes();
-	let next = Digest::from_bytes(Sha256::digest(&bytes).into());
-	if next == digest {
+	let mut files = draft.files(&version).await?;
+	files.retain(|p, _| *p != directory && !p.starts_with(&prefix));
+	let next = draft.version(files)?;
+	if next.digest.to_string() == version.digest {
 		return Ok(observed);
 	}
-	let members: BTreeSet<_> = replacement.files().map(|(_, d)| d.to_string()).collect();
-	for member in &members {
-		let d = member
-			.parse()
-			.map_err(|_| Error::Invalid("invalid digest".into()))?;
-		if !blobs.exists(tenant, d).await? {
-			return Err(Error::NotFound("Space Base file blob".into()));
-		}
+	let kept: BTreeSet<_> = next.files.values().copied().collect();
+	if draft.sizes(kept.iter().copied()).await?.len() != kept.len() {
+		return Err(Error::NotFound(MISSING_MEMBER.into()));
 	}
 
-	// Unpublished bytes can be collected by a concurrent upload cleanup.
-	// Keep only the manifest's digest lock during PUT. Re-enter the earlier
-	// resources without waiting and abandon publication on any change.
-	let length = bytes.len() as u64;
-	let mut tx = store.control_pool.begin(&scope).await?;
-	store_content_with(
-		blobs.as_ref(),
-		&mut tx,
-		tenant,
-		next,
-		length,
-		Box::pin(std::io::Cursor::new(bytes)),
-	)
-	.await?;
-	wipe.lock(&mut *tx, true).await?;
-	locks::space(&mut *tx, tenant, space).await?;
-	locks::versions(&mut *tx, space).await?;
-	if current(&mut *tx, space).await? != observed {
-		return Err(Error::TransactionPending);
+	// The observed version owns every file the next one keeps, so only the
+	// new manifest is staged. Re-enter the earlier resources without waiting
+	// and abandon publication on any change.
+	let staged = draft
+		.stage(Purpose::SpaceBase, BTreeSet::new(), MISSING_MEMBER)
+		.await?;
+	let published: Result<_> = async {
+		let mut tx = store.control_pool.begin(&scope).await?;
+		wipe.lock(&mut *tx, true).await?;
+		locks::space(&mut *tx, tenant, space).await?;
+		locks::versions(&mut *tx, space).await?;
+		if current(&mut *tx, space).await? != observed {
+			return Err(Error::TransactionPending);
+		}
+		staged.promote(&mut tx).await?;
+		swap(&mut tx, tenant, space, Some(version), &next).await?;
+		let published = current(&mut *tx, space).await?;
+		tx.commit().await?;
+		Ok(published)
 	}
-	version.is_current = false;
-	SpaceBaseVersion::objects()
-		.save_with_executor(&mut *tx, &version)
-		.await
-		.map_err(DbError::from)?;
-	record_version(&mut tx, tenant, space, next, length, members, true).await?;
-	collect_versions(&mut *tx, space).await?;
-	let published = current(&mut *tx, space).await?;
-	tx.commit().await?;
-	Ok(published)
+	.await;
+	staged.release().await;
+	published
 }

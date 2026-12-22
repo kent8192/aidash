@@ -55,3 +55,14 @@ fn approval_projection_requires_a_state_even_without_expiry() {
 		DatabaseErrorKind::ColumnNotFound
 	);
 }
+
+#[rstest]
+#[case::front(None)]
+#[case::resumed(Some((DateTime::from_timestamp(1_800_000_000, 0).unwrap(), Uuid::nil())))]
+fn fair_page_takes_no_row_locks(#[case] cursor: RecoveryCursor) {
+	let sql = fair_page(PersistedCapability::supported(), cursor).to_string(PostgresQueryBuilder);
+	assert!(
+		!sql.contains("FOR UPDATE") && !sql.contains("FOR NO KEY UPDATE"),
+		"fair_page must stay unlocked so un-due WAITING Runs never block writers: {sql}"
+	);
+}

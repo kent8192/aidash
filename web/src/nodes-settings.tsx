@@ -29,6 +29,7 @@ import {
 } from "./generated/aidash";
 import { useNodes } from "./nodes";
 import { NodeDrive } from "./drive";
+import { NodeData } from "./node-data";
 import { NodeLifecycleSettings } from "./node-lifecycle-settings";
 import {
   changedRegistration,
@@ -183,6 +184,13 @@ export function NodesPage({ data }: { data: State }) {
         <NodeDrive
           key={`drive-${tenant}-${selected.name}`}
           node={selected.name}
+        />
+      )}
+      {selected && (
+        <NodeData
+          key={`data-${tenant}-${selected.name}`}
+          node={selected.name}
+          canAdminister={can("node.administer")}
         />
       )}
       {selected && (

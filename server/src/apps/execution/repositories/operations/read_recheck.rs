@@ -281,10 +281,11 @@ async fn background_runs(store: &Store) -> NativeResult<Vec<Uuid>> {
 		.await
 }
 
-/// Persist the denial before contacting the Runner: traffic must remain refused
-/// even when the Runner is unavailable and stopping has to be retried.
-async fn stop_pod_run(store: &Store, tenant: &str, run_id: Uuid) -> Result<()> {
+/// Persist the denial. Work of the Run that is committing now commits first;
+/// none commits after it.
+pub(crate) async fn mark_revoked(store: &Store, tenant: &str, run_id: Uuid) -> Result<()> {
 	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+	super::pods::lock_to_revoke(&mut *tx, run_id).await?;
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("egress_run_revocations"))
 		.columns(["tenant", "run_id", "revoked_at", "reason"].map(Alias::new))
@@ -304,7 +305,13 @@ async fn stop_pod_run(store: &Store, tenant: &str, run_id: Uuid) -> Result<()> {
 		.await
 		.map_err(Error::from)?;
 	tx.commit().await?;
+	Ok(())
+}
 
+/// Persist the denial before contacting the Runner: traffic must remain refused
+/// even when the Runner is unavailable and stopping has to be retried.
+async fn stop_pod_run(store: &Store, tenant: &str, run_id: Uuid) -> Result<()> {
+	mark_revoked(store, tenant, run_id).await?;
 	let runner =
 		crate::bootstrap::operation_runner(store).map_err(aidash_application::Error::from)?;
 	stop_pending_run_with_runner(store, tenant, run_id, &runner).await
@@ -438,6 +445,7 @@ impl ReadRecheckRepository for Repository<'_> {
 			Ok(false) => Ok(Outcome::Unconfirmed),
 			Err(
 				Error::Forbidden
+				| Error::ForbiddenBecause(_)
 				| Error::Unauthorized
 				| Error::CredentialForbidden(_)
 				| Error::AccountSuspended { .. }

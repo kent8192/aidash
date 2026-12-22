@@ -52,11 +52,14 @@ pub(super) async fn can_start(
 	creator: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
-	if !queue.state.can_start(super::DispatchAdmission {
-		budget_refused: false,
-		capacity_waiting: queue.capacity_waiting,
-		now,
-	}) || super::work_queue_signals::capacity_waiting(
+	if !queue.state.can_start_with_corrections(
+		super::DispatchAdmission {
+			budget_refused: false,
+			capacity_waiting: queue.capacity_waiting,
+			now,
+		},
+		|id| correction_ready(queue, id),
+	) || super::work_queue_signals::capacity_waiting(
 		access.tx.native_mut(),
 		&access.identity.tenant,
 		&super::active_trees(queue),
@@ -73,16 +76,25 @@ pub(super) async fn can_start(
 	))
 }
 
-fn runnable(queue: &WorkQueueRuntime) -> usize {
-	queue.state.runnable_count_with_corrections(|id| {
-		queue.executions.get(id).is_some_and(|exec| {
-			exec.phase == super::ItemPhase::WaitingForCorrection && !exec.pending_notices.is_empty()
-		})
+/// The Back Pass reply a correction waits for has arrived.
+fn correction_ready(queue: &WorkQueueRuntime, item: &str) -> bool {
+	queue.executions.get(item).is_some_and(|exec| {
+		exec.phase == super::ItemPhase::WaitingForCorrection && !exec.pending_notices.is_empty()
 	})
 }
 
+fn runnable_at(queue: &WorkQueueRuntime, now: DateTime<Utc>) -> usize {
+	queue
+		.state
+		.runnable_count_with_corrections_at(|id| correction_ready(queue, id), now)
+}
+
+pub(super) fn has_work_at(queue: &WorkQueueRuntime, now: DateTime<Utc>) -> bool {
+	!queue.capacity_waiting && !queue.state.window_full() && runnable_at(queue, now) > 0
+}
+
 pub(super) fn has_work(queue: &WorkQueueRuntime) -> bool {
-	!queue.capacity_waiting && !queue.state.window_full() && runnable(queue) > 0
+	has_work_at(queue, Utc::now())
 }
 
 /// Collect the streams touched by one tool or Duty. A Task Plan can
@@ -218,6 +230,8 @@ impl Turn {
 		};
 		let work = native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
+			let mut requests =
+				super::super::requests::hold_for_bind(&mut **access.tx, self.root).await?;
 			if !super::teams::lock_open_root(&mut access, self.root).await? {
 				return Ok(None);
 			}
@@ -272,12 +286,19 @@ impl Turn {
 					.await?
 					.is_empty()
 				{
+					super::super::requests::settle_bind(
+						&f.store,
+						&mut **access.tx,
+						requests.as_mut(),
+						&mut state,
+					)
+					.await?;
 					let remaining = state
 						.runtime
 						.queues
 						.values()
 						.filter(|q| !q.capacity_waiting && !q.state.window_full())
-						.map(runnable)
+						.map(|q| runnable_at(q, now))
 						.sum();
 					return Ok(Some((queue, remaining)));
 				}

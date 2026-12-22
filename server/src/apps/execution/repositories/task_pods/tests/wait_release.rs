@@ -288,7 +288,6 @@ impl Rig {
 					Alias::new("control"),
 					Alias::new("pending"),
 					Alias::new("lease_owner"),
-					Alias::new("lease_until"),
 				])
 				.values_panic([
 					Expr::value(run_id),
@@ -303,13 +302,29 @@ impl Rig {
 					Expr::value("ACTIVE"),
 					Expr::value(pending_for_phase(phase)),
 					Expr::value(lease_owner),
-					Expr::value(lease_owner.map(|_| Utc::now() + chrono::Duration::minutes(5))),
 				])
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *tx)
 		.await
 		.unwrap();
+		if let Some(owner) = lease_owner {
+			crate::database::native::query(
+				&Query::insert()
+					.into_table(Alias::new("run_leases"))
+					.columns(["run_id", "tenant", "owner", "until"].map(Alias::new))
+					.values_panic([
+						Expr::value(run_id),
+						Expr::value("acme"),
+						Expr::value(owner),
+						Expr::value(Utc::now() + chrono::Duration::minutes(5)),
+					])
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		}
 		tx.commit().await.unwrap();
 		run_id
 	}
@@ -323,12 +338,10 @@ impl Rig {
 		task_id: Uuid,
 		settings: &ExecutionPodSettings,
 	) -> Option<TaskPlacement> {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let placed = place(&self.store, &mut tx, "acme", self.space, task_id, settings)
+		super::place_inheriting(&self.store, &self.scope, self.space, task_id, settings)
 			.await
-			.unwrap();
-		tx.commit().await.unwrap();
-		placed
+			.unwrap()
+			.ok()
 	}
 
 	/// The Runner reported the Pod started with its volume: it is Running.
@@ -930,6 +943,7 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 			Some(Uuid::new_v4()),
 		)
 		.await;
+	ensure_base(&rig.store, "acme", other_space).await;
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let other_settings = ExecutionPodSettings {

@@ -130,12 +130,11 @@ pub(crate) async fn retrieve(
 		}
 		declare_bank(&mut declared, bank, source.memory, source.max_tokens);
 	}
-	let query = aidash_application::execution::semantic_context::query_material(
-		run,
+	let query = aidash_domain::context::source::QueryMaterial::for_task(
 		task,
 		inputs,
 		aidash_domain::context::source::MAX_SOURCE_BYTES,
-	)?
+	)
 	.text;
 	let boundary = match key {
 		Some(key) => serde_json::to_value(key)?,
@@ -348,7 +347,7 @@ pub(crate) trait CorpusReads: Send {
 }
 impl CorpusReads for crate::database::native::InScope<'_> {
 	fn executor(&mut self) -> impl crate::database::native::Executor + '_ {
-		*self
+		self.reborrow()
 	}
 }
 impl<T: reinhardt::db::backends::TransactionExecutor + ?Sized> CorpusReads for &mut T {
