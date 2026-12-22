@@ -40,20 +40,54 @@ pub(crate) async fn tenant(
 		.default_time_zone)
 }
 
+/// What recording a person's zone changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZoneWrite {
+	/// The person had no zone until this write.
+	First,
+	/// The person's earlier zone was replaced.
+	Replaced,
+	/// The person already had a zone, and `if_unset` kept it.
+	Kept,
+}
+
 /// Records a person's zone. With `if_unset`, an existing zone stays and
-/// nothing changes. Returns whether the zone was written.
+/// nothing changes. The update itself decides whether it is the first zone:
+/// PostgreSQL checks `time_zone IS NULL` again once it holds the row, so of
+/// concurrent writers exactly one is told `First`.
 pub(crate) async fn set_person(
 	tx: &mut dyn TransactionExecutor,
 	identity: Uuid,
 	zone: &TimeZoneName,
 	if_unset: bool,
+) -> Result<ZoneWrite> {
+	if update_person(tx, identity, zone, true).await? {
+		return Ok(ZoneWrite::First);
+	}
+	if if_unset {
+		return Ok(ZoneWrite::Kept);
+	}
+	if update_person(tx, identity, zone, false).await? {
+		Ok(ZoneWrite::Replaced)
+	} else {
+		Err(Error::Forbidden)
+	}
+}
+
+/// Writes a person's zone, only over an absent one with `unset_only`. Returns
+/// whether a row was written.
+async fn update_person(
+	tx: &mut dyn TransactionExecutor,
+	identity: Uuid,
+	zone: &TimeZoneName,
+	unset_only: bool,
 ) -> Result<bool> {
 	let mut update = Query::update();
 	update
 		.table(Alias::new(DashboardIdentity::table_name()))
 		.value_expr(Alias::new("time_zone"), Expr::value(zone.as_str()))
 		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(identity)));
-	if if_unset {
+	if unset_only {
 		update.and_where(Expr::col(Alias::new("time_zone")).is_null());
 	}
 	let (sql, values) = update.build(PostgresQueryBuilder);

@@ -218,3 +218,83 @@ async fn a_personal_tenant_takes_its_owner_first_zone(
 	);
 	d.finish().await;
 }
+
+/// Two first zones sent at once from two Tenants the person made: only the one
+/// that recorded the first zone gives it to its Tenant.
+#[rstest::rstest]
+#[case::explicit(false, false)]
+#[case::explicit_and_automatic(false, true)]
+#[tokio::test]
+async fn concurrent_first_zones_seed_one_tenant(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] first_if_unset: bool,
+	#[case] second_if_unset: bool,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("zone-racer").await;
+	let mut tenants = Vec::new();
+	for label in ["First", "Second"] {
+		let (status, created) = d
+			.as_person(&alice, "POST", "/api/tenants", None, json!({"label":label}))
+			.await;
+		assert_eq!(status, 201, "{created}");
+		tenants.push(created["name"].as_str().unwrap().to_owned());
+	}
+	let first_context = d.context(&alice, &tenants[0]).await;
+	let second_context = d.context(&alice, &tenants[1]).await;
+
+	// A share lock lets both requests read the row and stops both at the write,
+	// so each has already passed any check made before it.
+	let mut blocker = d
+		.federation
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+		.fetch_one(&mut *blocker)
+		.await
+		.unwrap();
+	sqlx::query("SELECT 1 FROM dashboard_identities FOR SHARE")
+		.execute(&mut *blocker)
+		.await
+		.unwrap();
+	let (first_path, second_path) = (mine(&tenants[0]), mine(&tenants[1]));
+	let first = d.as_person(
+		&alice,
+		"POST",
+		&first_path,
+		Some(&first_context),
+		json!({"time_zone":"Asia/Tokyo","if_unset":first_if_unset}),
+	);
+	let second = d.as_person(
+		&alice,
+		"POST",
+		&second_path,
+		Some(&second_context),
+		json!({"time_zone":"Europe/Paris","if_unset":second_if_unset}),
+	);
+	let release = async {
+		common::wait_for_blocked(&d.federation.store.pool, pid, 2).await;
+		blocker.commit().await.unwrap();
+	};
+	let ((first_status, first), (second_status, second), ()) = tokio::join!(first, second, release);
+	assert_eq!(first_status, 200, "{first}");
+	assert_eq!(second_status, 200, "{second}");
+
+	let mut defaults = Vec::new();
+	for (tenant, context) in tenants.iter().zip([&first_context, &second_context]) {
+		let (status, zones) = d
+			.as_person(&alice, "GET", &mine(tenant), Some(context), Value::Null)
+			.await;
+		assert_eq!(status, 200, "{zones}");
+		defaults.push(zones["tenant_default"].as_str().unwrap().to_owned());
+	}
+	assert!(
+		defaults == ["Asia/Tokyo", "UTC"] || defaults == ["UTC", "Europe/Paris"],
+		"{defaults:?}"
+	);
+	d.finish().await;
+}
