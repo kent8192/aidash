@@ -767,13 +767,14 @@ fn remove_pending_notice(
 	prog.pending_notices.retain(|p| {
 		!(p.recipient.as_deref() == recipient && p.messages == messages && p.pieces == pieces)
 	});
-	// A notice that names its work never stands for another one.
+	// A notice that names its work never stands for another one, and no other notice
+	// stands for it.
 	if prog.pending_notices.len() == before
 		&& pieces.is_empty()
 		&& let Some(who) = recipient
 	{
 		prog.pending_notices
-			.retain(|p| p.recipient.as_deref() != Some(who));
+			.retain(|p| p.recipient.as_deref() != Some(who) || !p.pieces.is_empty());
 	}
 }
 
@@ -785,8 +786,7 @@ fn bind_item_deliveries(
 	task: Uuid,
 	message: Uuid,
 ) {
-	let _ = runtime.work.take_released_results(who, Some(&[]));
-	// Another notice still has to carry these to an External Agent seat.
+	// Another notice still has to carry these.
 	let unsent = runtime.work.unsent_results(who);
 	if let Some(queue_rt) = runtime.queues.get_mut(queue_name) {
 		queue_rt.update_progress(item_id, |prog| {
@@ -947,7 +947,24 @@ async fn deliver_member_notice_with_attachments(
 		.cloned()
 		.unwrap_or_default();
 
-	let bound_by_part = !notice.pieces.is_empty();
+	// Each part of a notice that names its work binds its own results to its own message.
+	// Nothing is left to bind when the seat ended that work while the notice was held
+	// back; the item then says which result it was, unless it holds another notice back.
+	let bound_by_part = !notice.pieces.is_empty()
+		&& (state.runtime.work.holds_any(&who, &notice.pieces)
+			|| target_scope.item_id.is_some_and(|item| {
+				state
+					.runtime
+					.queues
+					.get(target_scope.queue_name)
+					.and_then(|q| q.executions.get(item))
+					.is_some_and(|exec| {
+						exec.pending_notices.iter().any(|held| {
+							held.recipient.as_deref() == Some(who.as_str())
+								&& held.pieces != notice.pieces
+						})
+					})
+			}));
 	let prior_journal_state = state.state.clone();
 	tx.savepoint("wq_outbox_deliver").await?;
 	let attempt = async {
@@ -965,7 +982,6 @@ async fn deliver_member_notice_with_attachments(
 				if let Some(queue_rt) = state.runtime.queues.get_mut(target_scope.queue_name) {
 					queue_rt.update_progress(item, |prog| mark_files_sent(prog, &who));
 				}
-				// Each part of such a notice has bound its own results to its own message.
 				if !bound_by_part {
 					let msg_id = Message::keyed_id(member.thread_id, &key);
 					bind_item_deliveries(
@@ -1887,6 +1903,7 @@ async fn recover_legacy_item(
 			.await?;
 			continue;
 		};
+		state.runtime.work.forget_released_result(delivery_id);
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			queue_rt.update_progress(item_id, |prog| {
 				if let Some(d) = prog.deliveries.get_mut(&delivery_id) {
@@ -3124,6 +3141,108 @@ mod tests {
 				}
 			);
 		}
+	}
+
+	/// The seat holds the result of one item back while it gets the result of another
+	/// one. Only the message that carries a result proves it.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn a_delivered_item_does_not_prove_the_held_result_of_another_item(
+		#[future] database: DatabaseFixture,
+	) {
+		use aidash_domain::topology::team::Work;
+
+		let fx = OutboxFixture::new(database.await).await;
+		let (item, _) = fx
+			.seed_member_run(
+				fx.create_thread("Item").await,
+				"item",
+				SeedState::TerminalFailed,
+			)
+			.await;
+		let (task, ended) = fx
+			.seed_member_run(
+				fx.create_thread("Ended").await,
+				"ended",
+				SeedState::TerminalFailed,
+			)
+			.await;
+		let mut saved = empty_saved(collector_topology(), None);
+		saved
+			.runtime
+			.members
+			.insert("collector".into(), test_member(task, Some(ended)));
+		let doc = saved.document.clone();
+		let a = add_completed_item(&mut saved, "pages", "worker", "a", "w1", item, "collector");
+		let b = add_completed_item(&mut saved, "pages", "worker", "b", "w2", item, "collector");
+		let destination = |saved: &Saved, item: &str, id: Uuid| {
+			saved.runtime.queues["pages"].executions[item].deliveries[&id]
+				.destination
+				.clone()
+		};
+
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let mut run = ended;
+		for (item_id, id) in [("a", a), ("b", b)] {
+			let mut output = Work::default();
+			output.handoff_to(&doc, "collector", item_id);
+			output.label_results(|_, _| id);
+			let notices = saved.runtime.work.absorb(&doc, output);
+			assert_eq!(notices[0].pieces.len(), 1, "a result is named");
+			deliver_or_defer_item_notices(
+				&fx.store, &mut tx, &mut saved, fx.card_id, "pages", item_id, notices,
+			)
+			.await
+			.unwrap();
+			assert_eq!(destination(&saved, "a", a), Destination::Waiting);
+			if item_id == "a" {
+				// The seat is available again before the second item ends.
+				let live = fx
+					.seed_member_run(
+						fx.create_thread("Collector").await,
+						"collector",
+						SeedState::Live,
+					)
+					.await;
+				run = live.1;
+				saved
+					.runtime
+					.members
+					.insert("collector".into(), test_member(live.0, Some(run)));
+			}
+		}
+		let Destination::Member { message, .. } = destination(&saved, "b", b) else {
+			panic!("the second result was not delivered");
+		};
+		// A note to the seat proves nothing either.
+		let note = Notice {
+			recipient: Some("collector".into()),
+			messages: vec!["note".into()],
+			pieces: Vec::new(),
+		};
+		let key = format!("{TEAM_NOTICE_PREFIX}note:0");
+		teams::deliver_queue_notice(&fx.store, &mut tx, &mut saved, note, key, None)
+			.await
+			.unwrap();
+		assert_eq!(destination(&saved, "a", a), Destination::Waiting);
+		assert_eq!(
+			saved.runtime.queues["pages"].executions["a"]
+				.pending_notices
+				.len(),
+			1
+		);
+		tx.commit().await.unwrap();
+
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		let Destination::Member { message: own, .. } = destination(&saved, "a", a) else {
+			panic!("the held result was not delivered");
+		};
+		assert_ne!(own, message);
+		assert_eq!(run_input_count(&mut **access.tx, run).await, 3);
+		access.finish(Ok(())).await.unwrap();
 	}
 
 	#[rstest::rstest]

@@ -1354,7 +1354,21 @@ fn grouped_results_keep_separate_references_without_trusting_quoted_addresses() 
 	assert_eq!(notices.len(), 1);
 	assert_eq!(notices[0].messages.len(), 2);
 	assert_ne!(refs[0], refs[1]);
-	assert_eq!(parent.take_released_results("collector", None), refs);
+	// A message proves the results it names and no other one that the seat holds.
+	let pieces = &notices[0].pieces;
+	let parts = parent.split_by_request("collector", notices[0].messages.clone(), pieces);
+	assert_eq!(parts.len(), 1);
+	assert_eq!(&parts[0].pieces, pieces);
+	assert!(
+		parent
+			.take_released_results("collector", Some(&[]))
+			.is_empty()
+	);
+	assert_eq!(
+		parent.take_released_results("collector", Some(&pieces[1..])),
+		refs[1..]
+	);
+	assert_eq!(parent.take_released_results("collector", None), refs[..1]);
 }
 
 #[test]

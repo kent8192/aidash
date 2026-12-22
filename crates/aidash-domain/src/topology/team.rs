@@ -71,8 +71,9 @@ struct Piece {
 	/// a join or be sent again, and its reads must stay with that Run (ADR 0221).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	posted_by: Option<uuid::Uuid>,
-	/// Which release of this `Work` handed `given` to its External Agent seat. The
-	/// [`Notice`] names it, because an unrelated post can have the same text.
+	/// Which release of this `Work` handed the piece to its holder, for an External Agent
+	/// seat and for every result of a Work Queue item. The [`Notice`] names it, because
+	/// an unrelated post can have the same text, and another notice can still be held.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	release: Option<u64>,
 }
@@ -221,8 +222,9 @@ pub struct HeldRequest {
 pub struct Notice {
 	pub recipient: Option<String>,
 	pub messages: Vec<String>,
-	/// The work of an External Agent seat whose texts are in `messages`, by
-	/// [`Given::piece`]. Empty for a note, an answer and every other recipient.
+	/// The released work whose texts are in `messages`, by [`Given::piece`]: all of it
+	/// for an External Agent seat, and only the results of Work Queue items for every
+	/// other recipient. Empty for a note and an answer.
 	pub pieces: Vec<u64>,
 }
 
@@ -751,9 +753,9 @@ impl Work {
 		}
 	}
 
-	/// Only pieces drained by wake() have actually reached this handoff. An External
-	/// Agent seat can get them in several messages: `only` then names the pieces of
-	/// one message, and the references of the others stay.
+	/// Only pieces drained by wake() have actually reached this handoff. `only` names
+	/// the pieces of one message, and the references of all others stay: a recipient can
+	/// hold results whose own message was held back. No names means no results.
 	pub fn take_released_results(
 		&mut self,
 		recipient: &str,
@@ -762,15 +764,34 @@ impl Work {
 		self.pieces
 			.iter_mut()
 			.filter(|piece| piece.holder == recipient && piece.message.is_empty())
-			.filter(|piece| match (only, piece.release) {
-				(Some(only), Some(release)) => only.contains(&release),
-				_ => true,
+			.filter(|piece| {
+				only.is_none_or(|only| piece.release.is_some_and(|release| only.contains(&release)))
 			})
 			.filter_map(|piece| piece.delivery.take())
 			.collect()
 	}
 
-	/// The results in an External Agent seat's work that no message has carried yet.
+	/// Whether `seat` still holds one of the pieces a notice names. It can end its turn
+	/// while the notice is held back, and its work goes with that turn.
+	pub fn holds_any(&self, seat: &str, pieces: &[u64]) -> bool {
+		self.pieces.iter().any(|piece| {
+			piece.holder == seat
+				&& piece
+					.release
+					.is_some_and(|release| pieces.contains(&release))
+		})
+	}
+
+	/// The host sends `result` in words of its own, so no notice names it any more.
+	pub fn forget_released_result(&mut self, result: uuid::Uuid) {
+		for piece in &mut self.pieces {
+			if piece.message.is_empty() && piece.delivery == Some(result) {
+				piece.delivery = None;
+			}
+		}
+	}
+
+	/// The released results in a seat's work that no message has carried yet.
 	pub fn unsent_results(&self, seat: &str) -> BTreeSet<uuid::Uuid> {
 		self.pieces
 			.iter()
@@ -1208,6 +1229,15 @@ impl Work {
 		pieces: &[u64],
 	) -> Vec<NoticePart> {
 		let mut parts = Vec::<NoticePart>::new();
+		// Work without a kept text stays in the one part of any other recipient.
+		let whole = || {
+			self.pieces
+				.iter()
+				.filter(|piece| piece.holder == seat && piece.given.is_none())
+				.filter_map(|piece| piece.release)
+				.filter(|release| pieces.contains(release))
+				.collect()
+		};
 		for given in self
 			.given(seat)
 			.filter(|given| pieces.contains(&given.piece))
@@ -1250,7 +1280,7 @@ impl Work {
 				request: None,
 				author: None,
 				messages,
-				pieces: Vec::new(),
+				pieces: whole(),
 			});
 		}
 		// Other work goes before the Asks.
@@ -1714,7 +1744,7 @@ impl Work {
 			{
 				messages.push(piece.take_delivery(keep));
 				piece.release = None;
-				if keep {
+				if keep || piece.delivery.is_some() {
 					self.releases += 1;
 					piece.release = Some(self.releases);
 					pieces.push(self.releases);

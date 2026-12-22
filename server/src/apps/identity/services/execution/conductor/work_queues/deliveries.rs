@@ -42,8 +42,9 @@ fn bind(runtime: &mut teams::Runtime, who: &str, only: Option<&[u64]>, destinati
 	}
 }
 
-/// `pieces` comes from the notice that `message` stores. An External Agent seat gets
-/// one message for each author, and each result is proved by its own message only.
+/// `pieces` comes from the notice that `message` stores, and only the results it names
+/// are bound: the seat can hold a result whose own notice was held back, and an External
+/// Agent seat gets one message for each author.
 pub(crate) fn bind_member(
 	runtime: &mut teams::Runtime,
 	who: &str,
