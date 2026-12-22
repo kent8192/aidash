@@ -98,6 +98,8 @@ pub fn system_text(
 	index: &str,
 ) -> String {
 	let mut text = contract.text().to_owned();
+	text.push_str("\n\n");
+	text.push_str(RESULT_STATUSES);
 	if !standing.tenant.trim().is_empty() {
 		text.push_str("\n\n# Tenant instructions\n\n");
 		text.push_str(&standing.tenant);
@@ -157,6 +159,15 @@ fn push_block(text: &mut String, block: &str) {
 	}
 	text.push_str(block);
 }
+
+/// The five statuses of a tool result, explained once because the shape of each tool's return
+/// is not sent to the model (ADR 0255). It follows the code that writes the envelope, so it is
+/// the same under every contract.
+pub const RESULT_STATUSES: &str = r#"# Tool results
+
+Each tool result has a status. done: the call succeeded, and data holds its content. waiting: the call is waiting. rejected: nothing ran. failed: the call ran or was attempted and did not succeed. uncertain: Aidash does not know whether the call took effect.
+
+A rejected, failed or uncertain result has an error: a code, a message written by Aidash, may_have_run, and same_call, which states whether the same call fails_again, may_succeed or is unknown. available, when present, lists means this Run can use. quotes holds words that are not Aidash's, each with its author. waited_seconds appears when the call waited 300 seconds or more."#;
 
 /// `structured@3`: found by a GEPA search (#532) seeded with the original contract, scored
 /// on replayed Native requests of the fixed-task corpus with two models and
