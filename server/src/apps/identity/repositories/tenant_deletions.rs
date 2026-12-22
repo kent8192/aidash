@@ -232,9 +232,10 @@ pub(crate) async fn record(
 		.and_where(Expr::col("expires_at").gt(Expr::value(now)))
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
-	stop_runs(tx, tenant).await?;
-	// A restore leaves them stopped, as it leaves stopped Runs (#557).
+	// Duties before Runs (ADR 0256). A restore leaves them stopped, as it
+	// leaves stopped Runs (#557).
 	crate::apps::workspaces::services::duties::stop_for_tenant(tx, tenant).await?;
+	stop_runs(tx, &row).await?;
 	Ok(row)
 }
 
@@ -280,7 +281,7 @@ pub(crate) async fn restore(
 	{
 		return Err(Error::Conflict("tenant_grace_period_ended".into()));
 	}
-	cancel_stopped_runs(tx, &deletion.tenant).await
+	cancel_stopped_runs(tx, deletion).await
 }
 
 /// The unfinished Runs of `tenant`, local or admitted from a peer.
@@ -305,7 +306,8 @@ async fn control_plane(tx: &mut dyn TransactionExecutor) -> Result<()> {
 /// Pauses every unfinished Run of `tenant` under [`RUN_REASON`], cancelled ones
 /// included. A paused Run is never claimed, so no worker keeps reclaiming a
 /// Run whose authority the deletion now refuses.
-async fn stop_runs(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
+async fn stop_runs(tx: &mut dyn TransactionExecutor, deletion: &TenantDeletion) -> Result<()> {
+	let tenant = deletion.tenant.as_str();
 	control_plane(tx).await?;
 	let ids: Vec<Uuid> = crate::database::lock_order::locked_ids(
 		tx,
@@ -340,6 +342,13 @@ async fn stop_runs(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()>
 				update
 					.value_expr(Alias::new("control"), Expr::value("PAUSED"))
 					.value_expr(
+						Alias::new("pending"),
+						SimpleExpr::CustomWithExpr(
+							"jsonb_set(pending, '{tenant_deletion}', to_jsonb(?::uuid))".into(),
+							vec![Expr::value(deletion.id).into()],
+						),
+					)
+					.value_expr(
 						Alias::new("causes"),
 						SimpleExpr::CustomWithExpr(
 							"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".into(),
@@ -362,7 +371,11 @@ async fn stop_runs(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()>
 	Ok(())
 }
 
-async fn cancel_stopped_runs(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
+async fn cancel_stopped_runs(
+	tx: &mut dyn TransactionExecutor,
+	deletion: &TenantDeletion,
+) -> Result<()> {
+	let tenant = deletion.tenant.as_str();
 	control_plane(tx).await?;
 	let runs: Vec<Uuid> = crate::database::lock_order::locked_ids(
 		tx,
@@ -374,14 +387,16 @@ async fn cancel_stopped_runs(tx: &mut dyn TransactionExecutor, tenant: &str) -> 
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(SimpleExpr::CustomWithExpr(
+				// Deletion stopped this entire set. A missing marker is possible
+				// for deletions recorded before the typed marker existed.
 				format!(
-					"({}) AND control = 'PAUSED' AND causes->'current_wait'->>'detail' = ?",
+					"({}) AND control = 'PAUSED' AND (pending->'tenant_deletion' IS NULL OR pending->'tenant_deletion' = to_jsonb(?::uuid))",
 					tenant_runs()
 				),
 				vec![
 					Expr::value(tenant).into(),
 					Expr::value(tenant).into(),
-					Expr::value(RUN_REASON).into(),
+					Expr::value(deletion.id).into(),
 				],
 			))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
@@ -409,6 +424,14 @@ async fn cancel_stopped_runs(tx: &mut dyn TransactionExecutor, tenant: &str) -> 
 		)
 		.await?;
 		for run in runs {
+			crate::apps::execution::repositories::interventions::transition(
+				tx,
+				run,
+				aidash_domain::intervention::Recovery::Automatic,
+				"",
+			)
+			.await?
+			.defer_to_sweep();
 			crate::apps::execution::models::HumanRequest::close_for_run(tx, run).await?;
 		}
 	}

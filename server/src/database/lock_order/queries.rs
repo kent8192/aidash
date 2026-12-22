@@ -1,5 +1,5 @@
 //! Typed query, gateway, advisory-lock and core-table DML entry points for
-//! `database::lock_order` (ADR 0231). Every call flows through
+//! `database::lock_order` (ADR 0256). Every call flows through
 //! `poison::Remembering` so rank/mode checks and savepoint marks survive
 //! `lend()/restore()` and erased `dyn TransactionExecutor` boundaries.
 use super::{
@@ -10,8 +10,9 @@ use crate::database::{Record, gateway_locks, native};
 use crate::{Error, Result};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, DeleteStatement, Expr, InsertStatement, LockBehavior, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SelectStatement, SimpleExpr, UpdateStatement,
+	Alias, DeleteStatement, Expr, ExprTrait, InsertStatement, LockBehavior, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement, SimpleExpr,
+	UpdateStatement,
 };
 use uuid::Uuid;
 
@@ -109,7 +110,28 @@ pub(crate) enum GatewayLock {
 	},
 }
 
+/// A gateway lock and whether its caller may have found the row late.
+pub(crate) struct GatewayRequest {
+	lock: GatewayLock,
+	late: bool,
+}
+
+impl From<GatewayLock> for GatewayRequest {
+	fn from(lock: GatewayLock) -> Self {
+		Self { lock, late: false }
+	}
+}
+
 impl GatewayLock {
+	/// See [`super::late`]: refuse instead of waiting when the row precedes a
+	/// lock this transaction holds.
+	pub(crate) fn late(self) -> GatewayRequest {
+		GatewayRequest {
+			lock: self,
+			late: true,
+		}
+	}
+
 	fn entries(&self) -> Vec<RequestEntry> {
 		use LockResource::*;
 		let entry = |resource, key, mode| RequestEntry {
@@ -542,6 +564,63 @@ pub(crate) async fn gateway_found(
 	tx: &mut dyn TransactionExecutor,
 	lock: GatewayLock,
 ) -> Result<bool> {
+	found(tx, lock, true).await
+}
+
+/// [`gateway_found`] for a row its caller may have found late.
+pub(crate) async fn gateway_found_late(
+	tx: &mut dyn TransactionExecutor,
+	lock: GatewayLock,
+) -> Result<bool> {
+	let entries = lock.entries().into_iter();
+	let behavior = super::late_entries(
+		tx,
+		entries.map(|entry| (entry.resource, entry.key)).collect(),
+	)
+	.await?;
+	found_as(tx, lock, behavior).await
+}
+
+fn late_behavior(tx: &mut native::Transaction, entries: &[RequestEntry]) -> Option<NonBlocking> {
+	tx.lock_tracker()
+		.history
+		.late(entries.iter().map(|entry| (entry.resource, &entry.key)))
+}
+
+/// The gateway functions take no `NOWAIT`. One millisecond is far below
+/// `deadlock_timeout`, so a refused call cannot take part in a wait cycle, and
+/// PostgreSQL reports it as `55P03` like `NOWAIT` does. A refusal rolls back,
+/// which also restores the setting.
+async fn found_as(
+	tx: &mut dyn TransactionExecutor,
+	lock: GatewayLock,
+	behavior: Option<NonBlocking>,
+) -> Result<bool> {
+	if behavior.is_none() {
+		return found(tx, lock, true).await;
+	}
+	let previous = refuse_waits(tx).await?;
+	let locked = found(tx, lock, false).await?;
+	restore_waits(tx, previous).await?;
+	Ok(locked)
+}
+
+async fn refuse_waits(tx: &mut dyn TransactionExecutor) -> Result<String> {
+	use crate::database::authority_change::{current_setting, set_local};
+	let previous = current_setting(tx, "lock_timeout").await?;
+	set_local(tx, "lock_timeout", "1ms".into()).await?;
+	Ok(previous)
+}
+
+async fn restore_waits(tx: &mut dyn TransactionExecutor, previous: String) -> Result<()> {
+	crate::database::authority_change::set_local(tx, "lock_timeout", previous).await
+}
+
+async fn found(
+	tx: &mut dyn TransactionExecutor,
+	lock: GatewayLock,
+	blocking: bool,
+) -> Result<bool> {
 	let (function, args) = lock.sql_call();
 	let sql = Query::select()
 		.expr_as(
@@ -549,7 +628,8 @@ pub(crate) async fn gateway_found(
 			Alias::new("locked_ok"),
 		)
 		.to_string(PostgresQueryBuilder);
-	let (request, reply) = make_request(lock.entries(), true, None, true, false);
+	let (request, reply) = make_request(lock.entries(), blocking, None, true, false);
+	super::require_tracker(tx).await?;
 	let result = super::REQUEST
 		.scope(
 			std::cell::RefCell::new(Some(request)),
@@ -572,20 +652,26 @@ pub(crate) async fn gateway_found(
 pub(crate) async fn gateway_select(
 	tx: &mut native::Transaction,
 	mut query: SelectStatement,
-	lock: GatewayLock,
+	lock: impl Into<GatewayRequest>,
 ) -> Result<Vec<native::Row>> {
+	let GatewayRequest { lock, late } = lock.into();
 	let entries = lock.entries();
+	let behavior = if late {
+		late_behavior(tx, &entries)
+	} else {
+		None
+	};
 	if gateway_locks::deployment(tx) {
 		let mode = entries.first().map_or(LockMode::Share, |entry| entry.mode);
-		apply_lock(&mut query, mode, None, None);
+		apply_lock(&mut query, mode, behavior, None);
 		let sql = query.to_string(PostgresQueryBuilder);
-		let (request, reply) = make_request(entries, true, None, false, false);
+		let (request, reply) = make_request(entries, behavior.is_none(), None, false, false);
 		let (rows, receipt) =
 			run_scoped_native(request, reply, native::query(&sql).fetch_all(&mut **tx)).await?;
 		receipt.ok_or(Error::LockOrderViolation)?;
 		return Ok(rows);
 	}
-	if !gateway_found(tx.as_mut(), lock).await? {
+	if !found_as(tx.as_mut(), lock, behavior).await? {
 		return Ok(Vec::new());
 	}
 	let sql = query.to_string(PostgresQueryBuilder);
@@ -595,7 +681,7 @@ pub(crate) async fn gateway_select(
 pub(crate) async fn gateway_select_optional(
 	tx: &mut native::Transaction,
 	query: SelectStatement,
-	lock: GatewayLock,
+	lock: impl Into<GatewayRequest>,
 ) -> Result<Option<native::Row>> {
 	Ok(gateway_select(tx, query, lock).await?.into_iter().next())
 }
@@ -605,23 +691,36 @@ pub(crate) async fn gateway_select_optional(
 pub(crate) async fn gateway_rows(
 	tx: &mut native::Transaction,
 	direct: SelectStatement,
-	lock: GatewayLock,
+	lock: impl Into<GatewayRequest>,
 	scalar_column: Option<&'static str>,
 ) -> Result<Vec<native::Row>> {
+	let GatewayRequest { lock, late } = lock.into();
 	let entries = lock.entries();
+	let behavior = if late {
+		late_behavior(tx, &entries)
+	} else {
+		None
+	};
+	let mut previous = None;
 	let sql = if gateway_locks::deployment(tx) {
 		let mut query = direct;
 		let mode = entries.first().map_or(LockMode::Share, |entry| entry.mode);
-		apply_lock(&mut query, mode, None, None);
+		apply_lock(&mut query, mode, behavior, None);
 		query.to_string(PostgresQueryBuilder)
 	} else {
+		if behavior.is_some() {
+			previous = Some(refuse_waits(tx.as_mut()).await?);
+		}
 		let (function, args) = lock.sql_call();
 		gateway_locks::locked_rows(function, args, scalar_column)
 	};
-	let (request, reply) = make_request(entries, true, None, false, false);
+	let (request, reply) = make_request(entries, behavior.is_none(), None, false, false);
 	let (rows, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_all(&mut **tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
+	if let Some(previous) = previous {
+		restore_waits(tx.as_mut(), previous).await?;
+	}
 	Ok(rows)
 }
 
@@ -665,6 +764,18 @@ async fn advisory_mode(
 	expr: SimpleExpr,
 	try_lock: bool,
 ) -> Result<bool> {
+	advisory_as(tx, resource, key, mode, expr, try_lock, !try_lock).await
+}
+
+async fn advisory_as(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	mode: LockMode,
+	expr: SimpleExpr,
+	try_lock: bool,
+	blocking: bool,
+) -> Result<bool> {
 	let sql = Query::select()
 		.expr_as(expr, Alias::new("locked_ok"))
 		.to_string(PostgresQueryBuilder);
@@ -674,11 +785,12 @@ async fn advisory_mode(
 			key,
 			mode,
 		}],
-		!try_lock,
+		blocking,
 		None,
 		try_lock,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (row, receipt) = run_scoped(request, reply, tx.fetch_one(&sql, vec![])).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	if try_lock {
@@ -726,6 +838,60 @@ pub async fn advisory_xact_shared(
 		false,
 	)
 	.await?;
+	Ok(())
+}
+
+/// [`advisory_xact`] for a key its caller may have found late: a request that
+/// precedes a held lock is refused with `55P03` instead of waiting.
+pub(crate) async fn advisory_xact_late(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	args: Vec<SimpleExpr>,
+) -> Result<()> {
+	advisory_late(tx, resource, key, LockMode::Update, args).await
+}
+
+/// [`advisory_xact_shared`] in the manner of [`advisory_xact_late`].
+pub(crate) async fn advisory_xact_shared_late(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	args: Vec<SimpleExpr>,
+) -> Result<()> {
+	advisory_late(tx, resource, key, LockMode::Share, args).await
+}
+
+async fn advisory_late(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	mode: LockMode,
+	args: Vec<SimpleExpr>,
+) -> Result<()> {
+	use reinhardt::query::IntoIden;
+	let function = match mode {
+		LockMode::Share => "pg_advisory_xact_lock_shared",
+		_ => "pg_advisory_xact_lock",
+	};
+	let behavior = super::late_in(tx, resource, std::slice::from_ref(&key)).await?;
+	let previous = match behavior {
+		Some(_) => Some(refuse_waits(tx).await?),
+		None => None,
+	};
+	advisory_as(
+		tx,
+		resource,
+		key,
+		mode,
+		SimpleExpr::FunctionCall(function.into_iden(), args),
+		false,
+		behavior.is_none(),
+	)
+	.await?;
+	if let Some(previous) = previous {
+		restore_waits(tx, previous).await?;
+	}
 	Ok(())
 }
 
@@ -788,6 +954,7 @@ pub async fn query_all(
 		false,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (rows, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_all(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -818,6 +985,7 @@ pub(crate) async fn query_all_multi(
 		})
 		.collect();
 	let (request, reply) = make_request(request_entries, blocking, None, false, false);
+	super::require_tracker(tx).await?;
 	let (rows, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_all(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -847,6 +1015,7 @@ pub(crate) async fn query_cte_all(
 		})
 		.collect();
 	let (request, reply) = make_request(request_entries, true, None, false, false);
+	super::require_tracker(tx).await?;
 	let (rows, receipt) = run_scoped(
 		request,
 		reply,
@@ -877,6 +1046,7 @@ pub async fn query_optional(
 		false,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (row, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_optional(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -902,6 +1072,7 @@ pub async fn query_one(
 		false,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (row, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_one(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -930,6 +1101,7 @@ where
 		false,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (value, receipt) = run_scoped_native(
 		request,
 		reply,
@@ -962,6 +1134,7 @@ where
 		false,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (value, receipt) =
 		run_scoped_native(request, reply, native::query_scalar(&sql).scalar_one(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -990,6 +1163,7 @@ where
 		false,
 		false,
 	);
+	super::require_tracker(tx).await?;
 	let (values, receipt) =
 		run_scoped_native(request, reply, native::query_scalar(&sql).scalar_all(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1062,6 +1236,7 @@ pub(crate) async fn lock_event_keys(
 		))
 		.to_string(PostgresQueryBuilder);
 	let (request, reply) = make_request(entries, false, None, false, false);
+	super::require_tracker(tx).await?;
 	let (_, receipt) = run_scoped(request, reply, tx.execute(&sql, vec![])).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(())
@@ -1265,13 +1440,26 @@ pub(crate) async fn execute_dml(
 	sql: &str,
 	record_if_affected: bool,
 ) -> Result<u64> {
+	execute_dml_as(tx, resource, keys, mode, sql, record_if_affected, true).await
+}
+
+async fn execute_dml_as(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	sql: &str,
+	record_if_affected: bool,
+	blocking: bool,
+) -> Result<u64> {
 	let (request, reply) = make_request(
 		entry_vec(resource, keys, mode),
-		true,
+		blocking,
 		None,
 		false,
 		record_if_affected,
 	);
+	super::require_tracker(tx).await?;
 	let (result, receipt) = run_scoped(request, reply, tx.execute(sql, vec![])).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(result.rows_affected)
@@ -1337,6 +1525,41 @@ fn table_name(resource: LockResource) -> Result<&'static str> {
 	Ok(name)
 }
 
+/// [`execute_insert_for_mode`] for a row its caller may have found late. An
+/// upsert takes no `NOWAIT`, so a request that precedes a held lock gets the
+/// 1 ms limit of the gateway calls and is refused with `55P03`.
+pub(crate) async fn execute_insert_late(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	mode: LockMode,
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<u64> {
+	let behavior = super::late_in(tx, resource, std::slice::from_ref(&key)).await?;
+	let previous = match behavior {
+		Some(_) => Some(refuse_waits(tx).await?),
+		None => None,
+	};
+	let mut insert = Query::insert();
+	insert.into_table(Alias::new(table_name(resource)?));
+	build(&mut insert);
+	let sql = insert.to_string(PostgresQueryBuilder);
+	let affected = execute_dml_as(
+		tx,
+		resource,
+		vec![key],
+		mode,
+		&sql,
+		true,
+		behavior.is_none(),
+	)
+	.await?;
+	if let Some(previous) = previous {
+		restore_waits(tx, previous).await?;
+	}
+	Ok(affected)
+}
+
 /// Build and execute a tracked `INSERT` with an explicit PostgreSQL lock mode
 /// whose target table is fixed to `resource`.
 pub async fn execute_insert_for_mode(
@@ -1394,6 +1617,7 @@ pub(crate) async fn execute_insert_returning_optional(
 		true,
 		fresh_insert,
 	);
+	super::require_tracker(tx).await?;
 	let (row, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_optional(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1449,6 +1673,7 @@ pub async fn execute_fresh_row(
 		true,
 		Some(fresh),
 	);
+	super::require_tracker(tx).await?;
 	let (result, receipt) = run_scoped(request, reply, tx.execute(&sql, vec![])).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(result.rows_affected)
@@ -1475,6 +1700,7 @@ pub(crate) async fn execute_checked_insert_for(
 		true,
 		Some(FreshInsert::Checked),
 	);
+	super::require_tracker(tx).await?;
 	let (result, receipt) = run_scoped(request, reply, tx.execute(&sql, vec![])).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(result.rows_affected)
@@ -1529,6 +1755,7 @@ pub(crate) async fn execute_update_returning_optional(
 	build(&mut update);
 	let sql = update.to_string(PostgresQueryBuilder);
 	let (request, reply) = make_request(entry_vec(resource, keys, mode), true, None, false, true);
+	super::require_tracker(tx).await?;
 	let (row, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_optional(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1548,14 +1775,153 @@ pub(crate) async fn execute_update_returning_all(
 	build(&mut update);
 	let sql = update.to_string(PostgresQueryBuilder);
 	let (request, reply) = make_request(entry_vec(resource, keys, mode), true, None, false, true);
+	super::require_tracker(tx).await?;
 	let (rows, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_all(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(rows)
 }
 
+/// Update one row its caller names by ID and decode what `RETURNING` gives.
+///
+/// The statement changes no key column, so it takes the lock of `FOR NO KEY
+/// UPDATE`. A row this transaction holds in a stronger mode keeps that mode. A
+/// row found late cannot ask an `UPDATE` for `NOWAIT`, so it gets the 1 ms limit
+/// of the gateway calls and is refused with `55P03`.
+pub(crate) async fn execute_row_update<T: Record>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	id: uuid::Uuid,
+	build: impl FnOnce(&mut UpdateStatement),
+) -> Result<Option<T>> {
+	let mut update = Query::update();
+	build(&mut update);
+	execute_built_row_update(tx, resource, id, &mut update).await
+}
+
+/// [`execute_row_update`] for a statement that its caller has built and that
+/// does not name the table: `resource` does.
+pub(crate) async fn execute_built_row_update<T: Record>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	id: uuid::Uuid,
+	update: &mut UpdateStatement,
+) -> Result<Option<T>> {
+	let sql = update
+		.table(Alias::new(table_name(resource)?))
+		.returning_all()
+		.to_string(PostgresQueryBuilder);
+	let keys = vec![LockKey::Uuid(id)];
+	let behavior = super::late_in(tx, resource, &keys).await?;
+	let previous = match behavior {
+		Some(_) => Some(refuse_waits(tx).await?),
+		None => None,
+	};
+	let (request, reply) = make_request(
+		entry_vec(resource, keys, LockMode::NoKeyUpdate),
+		behavior.is_none(),
+		None,
+		false,
+		true,
+	);
+	super::require_tracker(tx).await?;
+	let (row, receipt) =
+		run_scoped_native(request, reply, native::query(&sql).fetch_optional(&mut *tx)).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	if let Some(previous) = previous {
+		restore_waits(tx, previous).await?;
+	}
+	row.as_ref().map(T::decode).transpose()
+}
+
+/// Update every row that `matching` selects, in ascending order of its UUID.
+///
+/// An `UPDATE` locks the rows its plan happens to reach first, so this locks
+/// them with an ordered read and then changes exactly the rows it holds
+/// (ADR 0256 section 1.7).
+pub(crate) async fn execute_ordered_update(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	mode: LockMode,
+	matching: impl FnOnce(&mut SelectStatement),
+	build: impl FnOnce(&mut UpdateStatement),
+) -> Result<u64> {
+	let changed = execute_ordered_update_ids(tx, resource, mode, matching, build).await?;
+	Ok(changed.len() as u64)
+}
+
+/// [`execute_ordered_update`] that names the rows it changed.
+pub(crate) async fn execute_ordered_update_ids(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	mode: LockMode,
+	matching: impl FnOnce(&mut SelectStatement),
+	build: impl FnOnce(&mut UpdateStatement),
+) -> Result<Vec<Uuid>> {
+	let mut rows = Query::select();
+	rows.column(Alias::new("id"))
+		.from(Alias::new(table_name(resource)?));
+	matching(&mut rows);
+	rows.order_by(Alias::new("id"), Order::Asc);
+	let behavior = super::late_in(tx, resource, &[LockKey::All]).await?;
+	let ids = locked_ids(tx, resource, vec![LockKey::All], mode, behavior, rows, "id").await?;
+	if ids.is_empty() {
+		return Ok(ids);
+	}
+	execute_update_for_mode(
+		tx,
+		resource,
+		ids.iter().copied().map(LockKey::Uuid).collect(),
+		mode,
+		true,
+		|update| {
+			build(update);
+			update.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)));
+		},
+	)
+	.await?;
+	Ok(ids)
+}
+
+/// Unbounded DML on a table that its caller knows only by name, as the purges
+/// do. The name picks the resource, so the statement is tracked like any other;
+/// a table outside [`LockResource`] is refused. It takes every row it matches.
+pub(crate) async fn execute_table_dml(
+	tx: &mut dyn TransactionExecutor,
+	table: &str,
+	sql: &str,
+	values: reinhardt::query::Values,
+) -> Result<u64> {
+	let (resource, key) = LockResource::whole_table(table).ok_or_else(|| {
+		Error::Conflict(format!(
+			"table {table} is missing from database::lock_order::LockResource"
+		))
+	})?;
+	let behavior = super::late_in(tx, resource, std::slice::from_ref(&key)).await?;
+	let previous = match behavior {
+		Some(_) => Some(refuse_waits(tx).await?),
+		None => None,
+	};
+	let affected = execute_dml_unlimited(
+		tx,
+		resource,
+		vec![key],
+		LockMode::Update,
+		sql,
+		values,
+		true,
+		behavior.is_none(),
+	)
+	.await?;
+	if let Some(previous) = previous {
+		restore_waits(tx, previous).await?;
+	}
+	Ok(affected)
+}
+
 /// Execute an unbounded tracked DML statement (for batch purge paths until #744).
-pub(crate) async fn execute_dml_unlimited(
+#[allow(clippy::too_many_arguments)] // The request, the statement and how it waits.
+async fn execute_dml_unlimited(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	keys: Vec<LockKey>,
@@ -1563,14 +1929,16 @@ pub(crate) async fn execute_dml_unlimited(
 	sql: &str,
 	values: reinhardt::query::Values,
 	record_if_affected: bool,
+	blocking: bool,
 ) -> Result<u64> {
 	let (request, reply) = make_request(
 		entry_vec(resource, keys, mode),
-		true,
+		blocking,
 		None,
 		false,
 		record_if_affected,
 	);
+	super::require_tracker(tx).await?;
 	let (result, receipt) = run_scoped(
 		request,
 		reply,

@@ -158,19 +158,17 @@ pub(crate) async fn lock_tenant(
 		.from(Alias::new("tenants"))
 		.and_where(Expr::col("name").eq(tenant))
 		.to_owned();
-	crate::database::lock_order::query_optional(
-		tx,
-		crate::database::lock_order::LockResource::Tenants,
-		vec![crate::database::lock_order::LockKey::Text(
-			tenant.to_owned(),
-		)],
-		lock,
-		None,
-		query,
-		None,
-	)
-	.await?
-	.ok_or_else(|| Error::NotFound("tenant not found".into()))?;
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	let keys = vec![LockKey::Text(tenant.to_owned())];
+	// A reader's key share conflicts only with a settings change, so it may
+	// come late. A change takes the row before it needs anything later.
+	let behavior = match lock {
+		LockMode::KeyShare => lock_order::late_in(tx, LockResource::Tenants, &keys).await?,
+		_ => None,
+	};
+	lock_order::query_optional(tx, LockResource::Tenants, keys, lock, behavior, query, None)
+		.await?
+		.ok_or_else(|| Error::NotFound("tenant not found".into()))?;
 	Ok(())
 }
 

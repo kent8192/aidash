@@ -28,9 +28,15 @@ impl TenantAdministrations {
 				// The decision uses current authority without changing policy.
 				// The Tenant row serializes it with admission and activation.
 				// An exclusive policy lock would wait for in-flight source reads.
-				let (_, (evaluation, decision)) = administrator
-					.locked_authorized(tx, TENANT_UPDATE, false)
-					.await?;
+				let (_, (evaluation, decision)) = if update.is_some() {
+					administrator
+						.locked_settings(tx, TENANT_UPDATE, false)
+						.await?
+				} else {
+					administrator
+						.locked_authorized(tx, TENANT_UPDATE, false)
+						.await?
+				};
 				let estimate = if let Some(update) = update {
 					let confirmed = update.confirm || update.retry.is_some();
 					let estimate = if let Some(answer) = &update.retry {

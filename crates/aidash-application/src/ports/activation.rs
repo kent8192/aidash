@@ -11,8 +11,52 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub type RecoveryCursor = Option<(DateTime<Utc>, Uuid)>;
+/// Primary-key cursor for the independent 60-second safety-net `WAITING` audit scan (ADR 0257).
+pub type AuditCursor = Option<Uuid>;
 
-/// Minimal candidate identity returned by Phase 1 READ ONLY discovery (ADR 0232).
+/// Earliest future deadline sources observed after an empty recovery pass (ADR 0257).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WakeDeadlines {
+	pub next_wake_at: Option<DateTime<Utc>>,
+	pub activation_due_at: Option<DateTime<Utc>>,
+	pub lease_until: Option<DateTime<Utc>>,
+}
+
+impl WakeDeadlines {
+	pub fn earliest(self) -> Option<DateTime<Utc>> {
+		[self.next_wake_at, self.activation_due_at, self.lease_until]
+			.into_iter()
+			.flatten()
+			.min()
+	}
+
+	pub fn merge(&mut self, other: Self) {
+		for (slot, candidate) in [
+			(&mut self.next_wake_at, other.next_wake_at),
+			(&mut self.activation_due_at, other.activation_due_at),
+			(&mut self.lease_until, other.lease_until),
+		] {
+			if let Some(at) = candidate {
+				*slot = Some(slot.map_or(at, |existing| existing.min(at)));
+			}
+		}
+	}
+}
+
+/// Result of one recovery pass for bounded idle sleeping (ADR 0257).
+#[derive(Debug)]
+pub enum RecoveryOutcome {
+	Claimed(Box<Run>, Uuid),
+	Idle {
+		now: DateTime<Utc>,
+		deadlines: WakeDeadlines,
+		/// True when due candidates existed but could not be claimed right now
+		/// (contention, capability gap, repair-only progress, or busy discovery).
+		unclaimable_due: bool,
+	},
+}
+
+/// Minimal candidate identity returned by Phase 1 READ ONLY discovery (ADR 0257).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CandidateRef {
 	pub id: Uuid,
@@ -20,15 +64,49 @@ pub struct CandidateRef {
 	pub updated_at: DateTime<Utc>,
 }
 
-/// Output of one Phase 1 READ ONLY discovery pass (ADR 0232).
+/// Output of one Phase 1 READ ONLY discovery pass (ADR 0257).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveryBatch {
 	pub candidates: Vec<CandidateRef>,
+	/// Database timestamp at which this discovery snapshot was evaluated.
+	pub now: DateTime<Utc>,
 	/// Earliest future wake instant when no candidate is due immediately.
 	pub next_wake_at: Option<DateTime<Utc>>,
+	/// Individual future deadline sources for bounded idle sleeping.
+	pub deadlines: WakeDeadlines,
 	pub next_cursor: RecoveryCursor,
+	/// The last page read was full, so candidates may follow it.
+	pub more: bool,
 	/// Rows admitted by Phase 1 SQL pre-filter but skipped as not due by domain `due()`.
 	pub false_positives: u64,
+}
+
+/// Output of one bounded safety-net `WAITING` audit page (ADR 0257 §2.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitingAuditBatch {
+	pub candidates: Vec<CandidateRef>,
+	pub next_cursor: AuditCursor,
+	pub scanned: u64,
+	/// Candidates that the Phase 1 pre-filter would not have offered: a wake
+	/// producer omitted them.
+	pub missed: Vec<Uuid>,
+}
+
+/// What one page of the safety-net audit did.
+pub struct AuditPass {
+	pub claimed: Option<(Run, Uuid)>,
+	/// The walk passed the last `WAITING` Run. Until then the next page follows
+	/// without waiting for the next audit interval.
+	pub complete: bool,
+}
+
+/// What one page of the missing-obligation repair did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconcilePage {
+	pub inserted: u64,
+	/// Where the next page starts; `None` after the last one. Busy Runs are
+	/// skipped, so `inserted` does not say whether more Runs follow.
+	pub next: RecoveryCursor,
 }
 
 pub struct Approval {
@@ -36,7 +114,7 @@ pub struct Approval {
 	pub expires_at: Option<DateTime<Utc>>,
 }
 
-/// Read-only candidate evaluation scope for Phase 1 discovery (ADR 0232).
+/// Read-only candidate evaluation scope for Phase 1 discovery (ADR 0257).
 /// Intentionally exposes neither row locks, write operations, nor advisory locks.
 #[async_trait]
 pub trait DiscoveryScope: Send {
@@ -52,6 +130,27 @@ pub trait DiscoveryScope: Send {
 	async fn candidates(&mut self, cursor: RecoveryCursor) -> Result<Vec<RawRun>>;
 	/// Earliest future wake instant across non-terminal Runs and scheduled obligations.
 	async fn earliest_future_wake(&mut self, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>>;
+	/// Individual future deadline sources (`next_wake_at`, `run_activations.due_at`,
+	/// `run_leases.until`) for bounded idle sleeping (ADR 0257 §3).
+	async fn wake_deadlines(&mut self, now: DateTime<Utc>) -> Result<WakeDeadlines> {
+		Ok(WakeDeadlines {
+			next_wake_at: self.earliest_future_wake(now).await?,
+			activation_due_at: None,
+			lease_until: None,
+		})
+	}
+	/// Unlocked PK-ordered page of non-paused `WAITING` Runs bypassing the
+	/// candidate union pre-filter for the 60-second safety-net audit (ADR 0257 §2.4).
+	async fn waiting_audit_page(&mut self, _after: AuditCursor) -> Result<Vec<RawRun>> {
+		Ok(Vec::new())
+	}
+	/// Which of `runs` the Phase 1 pre-filter admits in this snapshot. The audit
+	/// uses it to tell a due Run that recovery will reach from an omitted one.
+	async fn offered(&mut self, _runs: &[Uuid]) -> Result<Vec<Uuid>> {
+		Err(crate::Error::Invalid(
+			"candidate pre-filter unavailable".into(),
+		))
+	}
 	/// Unlocked placement eligibility check (never acquires advisory or row locks).
 	async fn placement_eligible(
 		&mut self,
@@ -64,21 +163,34 @@ pub trait DiscoveryScope: Send {
 		))
 	}
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool>;
-	async fn input_after(&mut self, run: Uuid, seq: i64) -> Result<bool>;
+	/// See [`SchedulingScope::input_after`].
+	async fn input_after(
+		&mut self,
+		run: Uuid,
+		seq: i64,
+		filter: aidash_domain::run_input::InputWakeFilter,
+	) -> Result<bool>;
 	async fn operation_finished(&mut self, run: Uuid, operation: Uuid) -> Result<bool>;
-	async fn thread_event_after(&mut self, run: Uuid, cursor: i64)
-	-> Result<Option<DateTime<Utc>>>;
-	async fn team_input_after(&mut self, run: Uuid, seq: i64) -> Result<bool> {
-		self.input_after(run, seq).await
-	}
-	async fn team_event_after(
+	/// See [`SchedulingScope::profile_hold_resolved`].
+	async fn profile_hold_resolved(
+		&mut self,
+		run: Uuid,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> Result<bool>;
+	/// See [`SchedulingScope::external_agent_allowance_released`].
+	async fn external_agent_allowance_released(
+		&mut self,
+		run: Uuid,
+		operation: Uuid,
+	) -> Result<Option<bool>>;
+	/// See [`SchedulingScope::next_wait_event`].
+	async fn next_wait_event(
 		&mut self,
 		run: Uuid,
 		cursor: i64,
-		_tasks: &[Uuid],
-	) -> Result<Option<DateTime<Utc>>> {
-		self.thread_event_after(run, cursor).await
-	}
+		filter: &aidash_domain::WaitFilter,
+	) -> Result<Option<DateTime<Utc>>>;
 	async fn approval(&mut self, id: Uuid) -> Result<Option<Approval>>;
 	async fn dependencies_ready(&mut self, task: Uuid) -> Result<bool>;
 }
@@ -132,27 +244,37 @@ pub trait SchedulingScope: Send {
 	async fn lock_candidate(&mut self, candidate: &RawRun) -> Result<Option<RawRun>>;
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool>;
 	/// Whether the Run accepted an input after sequence `seq`.
-	async fn input_after(&mut self, run: Uuid, seq: i64) -> Result<bool>;
-	/// An operation has reached a terminal state or no longer exists for this Run.
-	async fn operation_finished(&mut self, run: Uuid, operation: Uuid) -> Result<bool>;
-	/// First undelivered thread event's coalesced wake time.
-	async fn thread_event_after(&mut self, run: Uuid, cursor: i64)
-	-> Result<Option<DateTime<Utc>>>;
-	/// Whether the Run accepted after sequence `seq` an input that wakes a team wait
-	/// (a person's message, a team notice, a Node question); data inputs do not.
-	async fn team_input_after(&mut self, run: Uuid, seq: i64) -> Result<bool> {
-		self.input_after(run, seq).await
-	}
-	/// First undelivered event that can end a team wait on `tasks`: a terminal status of
-	/// one of them or a Duty event. Same coalesced wake time as `thread_event_after`.
-	async fn team_event_after(
+	async fn input_after(
 		&mut self,
 		run: Uuid,
-		cursor: i64,
-		_tasks: &[Uuid],
-	) -> Result<Option<DateTime<Utc>>> {
-		self.thread_event_after(run, cursor).await
-	}
+		seq: i64,
+		filter: aidash_domain::run_input::InputWakeFilter,
+	) -> Result<bool>;
+	/// An operation has reached a terminal state or no longer exists for this Run.
+	async fn operation_finished(&mut self, run: Uuid, operation: Uuid) -> Result<bool>;
+	/// Whether the Run's subscription to this hold generation is resolved and its
+	/// resolution not yet consumed. A subscription that no longer exists counts as
+	/// resolved, so the worker can settle a Run whose hold is gone.
+	async fn profile_hold_resolved(
+		&mut self,
+		run: Uuid,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> Result<bool>;
+	/// Whether the shared outage that the Run joined after its delegated `operation`
+	/// used up the allowance is over. `None` when the Run waits for no such outage.
+	async fn external_agent_allowance_released(
+		&mut self,
+		run: Uuid,
+		operation: Uuid,
+	) -> Result<Option<bool>>;
+	/// First undelivered thread event's coalesced wake time.
+	async fn next_wait_event(
+		&mut self,
+		run: Uuid,
+		after: i64,
+		filter: &aidash_domain::WaitFilter,
+	) -> Result<Option<DateTime<Utc>>>;
 	async fn approval(&mut self, id: Uuid) -> Result<Option<Approval>>;
 	async fn dependencies_ready(&mut self, task: Uuid) -> Result<bool>;
 	/// Compare revision, install the lease, advance revision and persist recovery state.
@@ -235,8 +357,28 @@ pub trait ActivationRepository: Send + Sync {
 	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>>;
 	async fn claim_scope(&self) -> Result<Box<dyn ClaimScope>>;
 	async fn recover(&self) -> Result<Option<(Run, Uuid)>>;
-	/// Reconcile one batch under a Visibility Epoch.
-	async fn reconcile(&self) -> Result<u64>;
+	/// Runs one recovery pass and returns future wake deadlines when idle so the
+	/// worker loop sleeps without polling PostgreSQL (ADR 0257 §3).
+	async fn recover_outcome(&self) -> Result<RecoveryOutcome> {
+		match self.recover().await? {
+			Some((run, token)) => Ok(RecoveryOutcome::Claimed(Box::new(run), token)),
+			None => Ok(RecoveryOutcome::Idle {
+				now: Utc::now(),
+				deadlines: WakeDeadlines::default(),
+				unclaimable_due: false,
+			}),
+		}
+	}
+	/// Runs one bounded page of the independent-cursor 60-second safety-net
+	/// full `WAITING` audit scan (ADR 0257 §2.4).
+	async fn audit_waiting(&self) -> Result<AuditPass> {
+		Ok(AuditPass {
+			claimed: None,
+			complete: true,
+		})
+	}
+	/// Reconcile one page under a Visibility Epoch.
+	async fn reconcile(&self, after: RecoveryCursor) -> Result<ReconcilePage>;
 	/// Settles due rows that a claim would settle without work, then reserves due
 	/// rows that have no live message: never published in their current epoch, or,
 	/// when `position` is known, whose message the stream no longer holds (#1203).

@@ -428,6 +428,25 @@ impl TenantAdministrator {
 			.await
 	}
 
+	/// [`Self::lock`], with the Tenant row locked for a change of its settings.
+	pub(crate) async fn lock_settings(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		exclusive: bool,
+	) -> Result<Snapshot> {
+		let snapshot =
+			super::AuthorizationBundle::lock_snapshot(tx, self.tenant(), exclusive).await?;
+		crate::apps::identity::repositories::embedding_settings::lock_tenant(
+			tx,
+			self.tenant(),
+			crate::database::lock_order::LockMode::Update,
+		)
+		.await?;
+		self.identity
+			.lock_holder(tx, snapshot, Some(&self.policy))
+			.await
+	}
+
 	/// Whether some policy could allow this subject `action`, read before an
 	/// Authority Change raises its flag. One that cannot takes the ordinary lock:
 	/// its check then refuses it, and the Tenant's work never waits for it (ADR 0121).

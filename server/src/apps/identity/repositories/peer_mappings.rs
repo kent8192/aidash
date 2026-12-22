@@ -447,7 +447,7 @@ impl<A: std::ops::DerefMut<Target = Access> + Send> MappingAccess for AccessScop
 		source: &NodeAddress,
 		subject: &str,
 	) -> Result<Option<Mapping>> {
-		if !crate::database::lock_order::gateway_found(
+		if !crate::database::lock_order::gateway_found_late(
 			&mut **self.access.tx,
 			crate::database::lock_order::GatewayLock::PeerMapping {
 				node: node.as_str().to_owned(),

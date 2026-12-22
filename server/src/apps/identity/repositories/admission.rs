@@ -489,6 +489,15 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		.await
 		.map_err(Into::into)
 	}
+	async fn prepare_external_thread(
+		&mut self,
+		task: &Task,
+		_entry: &Entry,
+	) -> Result<Option<Uuid>> {
+		crate::capabilities::sessions::prepare_external_admission(&self.f.store, self.access, task)
+			.await
+			.map_err(Into::into)
+	}
 	async fn claim(
 		&mut self,
 		task: &Task,
@@ -522,6 +531,20 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		self.pending_claim = Some((claimed.clone(), finalization));
 		Ok(claimed)
 	}
+	async fn claim_external(
+		&mut self,
+		task: &Task,
+		revision: i64,
+		owner: &str,
+		entry: &Entry,
+		seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+	) -> Result<Task> {
+		self.f
+			.store
+			.claim_external_in(&mut self.access.tx, task, revision, owner, entry, seat)
+			.await
+			.map_err(aidash_application::Error::from)
+	}
 	async fn admit_thread(
 		&mut self,
 		task: &Task,
@@ -549,6 +572,24 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		}
 		Ok(())
 	}
+	async fn admit_external_thread(
+		&mut self,
+		task: &Task,
+		run: Uuid,
+		thread: Option<Uuid>,
+		entry: &Entry,
+	) -> Result<()> {
+		crate::capabilities::sessions::admit_external(
+			&self.f.store,
+			self.access,
+			task,
+			run,
+			thread,
+			&entry.id,
+		)
+		.await
+		.map_err(Into::into)
+	}
 	async fn delegation_event(&mut self, thread: Uuid, delegation: &Delegation) -> Result<()> {
 		self.f
 			.store
@@ -572,7 +613,7 @@ pub(crate) async fn persist_grant_in(
 ) -> NativeResult<()> {
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::db::orm::execution::convert_values;
-	// Acquire in strict ADR 0231 order: AuthorizationThreads (1570) -> Tasks (1690) -> TaskExecutions (1720).
+	// Acquire in strict ADR 0256 order: AuthorizationThreads (1570) -> Tasks (1690) -> TaskExecutions (1720).
 	for (resource, key, id) in [
 		(
 			LockResource::AuthorizationThreads,

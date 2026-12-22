@@ -138,12 +138,19 @@ pub(crate) async fn active(
 /// Local admission participates even when no Run exists yet. There is no
 /// task_id FK on task_executions (a peer's Home can live in another Cell).
 pub(crate) async fn run_inboxes(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
+	task_inboxes(tx, &[task]).await
+}
+
+/// [`run_inboxes`] for every one of `tasks`, whose Runs share one key order.
+pub(crate) async fn task_inboxes(tx: &mut dyn TransactionExecutor, tasks: &[Uuid]) -> Result<()> {
+	if tasks.is_empty() {
+		return Ok(());
+	}
 	let runs = native::query_scalar::<Uuid>(
 		&Query::select()
 			.column("id")
 			.from("task_executions")
-			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.order_by("tenant", Order::Asc)
+			.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
 			.order_by("id", Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -240,7 +247,8 @@ pub(crate) async fn after_runs(tx: &mut dyn TransactionExecutor, task: &Task) ->
 
 /// A new Task's conducted Thread must stay open until the insert commits.
 /// guard_conducted_task_write shares the row; take it first, without
-/// waiting. Since #1847 an INSERT takes no hierarchy key (execution 0315).
+/// waiting. The trigger takes the Thread hierarchy key only for an INSERT
+/// with both a parent and dependencies (execution 0315).
 pub(super) async fn insert_target(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
 	let conducted = native::query_scalar::<bool>(
 		&Query::select()

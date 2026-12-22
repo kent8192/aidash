@@ -162,6 +162,10 @@ pub(crate) async fn bind_mode(
 			source.max_tokens,
 		);
 	}
+	// The sources of every bank's Units rank before the banks.
+	for (declared_bank, _, _) in &declared {
+		repository::prelock_bank_sources(lease, declared_bank, &[], None).await?;
+	}
 	// Pre-lock all existing bank_settings (2650) and memory_banks (2660) in
 	// sorted ID order before locking memory_participants (2730).
 	let mut raw_bank_ids = Vec::new();
@@ -188,34 +192,49 @@ pub(crate) async fn bind_mode(
 				Expr::col("bank_id").is_in(existing_bank_ids.iter().copied().map(Expr::value)),
 			)
 			.order_by(Alias::new("bank_id"), Order::Asc);
+		let behavior =
+			lock_order::late(lease.tx(), LockResource::MemoryBankSettings, &settings_keys);
 		lock_order::query_all(
 			lease.tx().as_mut(),
 			LockResource::MemoryBankSettings,
 			settings_keys.clone(),
 			LockMode::Share,
-			None,
+			behavior,
 			settings_query,
 			None,
 			Some("bank_id"),
 		)
 		.await?;
-		let mut banks_query = Query::select();
-		banks_query
-			.column(Alias::new("id"))
-			.from(Alias::new("memory_banks"))
-			.and_where(Expr::col("id").is_in(existing_bank_ids.iter().copied().map(Expr::value)))
-			.order_by(Alias::new("id"), Order::Asc);
-		lock_order::query_all(
-			lease.tx().as_mut(),
-			LockResource::MemoryBanks,
-			settings_keys,
-			LockMode::Share,
-			None,
-			banks_query,
-			None,
-			Some("id"),
-		)
-		.await?;
+		// A held lock is never strengthened, so a write takes its own bank for
+		// update here. The banks it only reads stay shared.
+		let write_bank = if exclusive_thread {
+			repository::bank_id(lease, &bank, false).await?
+		} else {
+			None
+		};
+		for id in existing_bank_ids.iter().copied() {
+			let keys = vec![LockKey::Uuid(id)];
+			let behavior = lock_order::late(lease.tx(), LockResource::MemoryBanks, &keys);
+			let mut bank_query = Query::select();
+			bank_query
+				.column(Alias::new("id"))
+				.from(Alias::new("memory_banks"))
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+			lock_order::query_optional(
+				lease.tx().as_mut(),
+				LockResource::MemoryBanks,
+				keys,
+				if write_bank == Some(id) {
+					LockMode::Update
+				} else {
+					LockMode::Share
+				},
+				behavior,
+				bank_query,
+				None,
+			)
+			.await?;
+		}
 	}
 	// Lock `selection.participant` and any generated participant in ascending
 	// UUID order at rank 2730, then revalidate the unlocked preview fields.
@@ -363,7 +382,8 @@ pub(crate) async fn stamp(
 		&binding.selection,
 		binding.generation.as_ref(),
 	)
-	.await?;
+	.await?
+	.pinned_by(binding);
 	if &current != binding {
 		return Err(Error::RemoteSemantic(
 			aidash_domain::semantic::Failure::Configuration,
@@ -506,6 +526,7 @@ async fn retrieve_once(
 				provider: &declared.provider.entry,
 				permission: "memory.read",
 				writes: false,
+				sources: &[],
 				policy: &policy,
 			};
 			let mut scope = Scope {

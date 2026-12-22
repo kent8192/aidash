@@ -411,7 +411,12 @@ async fn a_run_with_a_retired_pin_fails_at_the_next_worker_step(
 	};
 	leased.context.push(previous.clone());
 	store
-		.save_run(&ACME, &leased, token, "execution.fixture")
+		.save_run(
+			&ACME,
+			&leased,
+			token,
+			aidash_domain::run_state::RunEventKind::Thinking,
+		)
 		.await
 		.unwrap();
 	let before = store.run(&ACME, run.id).await.unwrap();
@@ -1016,7 +1021,10 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 		|update| {
 			update
 				.value(Alias::new("control"), "PAUSED")
-				.value(Alias::new("error"), "identity status unavailable")
+				.value(
+					Alias::new("causes"),
+					json!({"current_wait":{"kind":"identity_status","detail":"identity status unavailable"}}),
+				)
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
 		},
 	)
@@ -1500,10 +1508,7 @@ async fn successful_tool_retry_resets_the_next_invocation_budget(
 						vec![Expr::value(query_bind_2.to_owned()).into()],
 					),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("error"),
-					reinhardt::query::Expr::cust("'prior transient error'"),
-				)
+				.value(Alias::new("causes"), json!({"current_wait":{"kind":"tool_endpoint","detail":"prior transient error"},"last_transient_error":"tool_endpoint"}))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(task_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -2786,7 +2791,6 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 	#[from(store)]
 	_store_fixture: StoreFixture,
 ) {
-	use aidash_server::database::native;
 	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 	use tokio::time::{Duration, timeout};
 

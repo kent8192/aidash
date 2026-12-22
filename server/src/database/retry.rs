@@ -21,6 +21,26 @@ fn transient_error(error: &Error) -> bool {
 	error.is_transient_database()
 }
 
+/// Whether `error` is a temporary database failure eligible for retry.
+pub(crate) fn is_transient(error: &Error) -> bool {
+	transient_error(error)
+}
+
+/// Stable label classifying a transient failure for telemetry.
+pub(crate) fn transient_reason(error: &Error) -> &'static str {
+	if error.has_database_code("55P03") {
+		"55P03"
+	} else if error.has_database_code("40P01") {
+		"40P01"
+	} else if error.has_database_code("40001") {
+		"40001"
+	} else if matches!(error, Error::SweepBusy(_)) {
+		"sweep_busy"
+	} else {
+		"other_transient"
+	}
+}
+
 /// Run `attempt` until it succeeds or fails with an error that waiting
 /// cannot fix. `what` names the work in the reports.
 pub(crate) fn transient<T, Attempt, Fut>(
@@ -73,7 +93,7 @@ where
 }
 
 /// Bounds for a short in-place retry of a temporary database failure.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Bounded {
 	pub max_attempts: usize,
 	pub first: Duration,
@@ -106,12 +126,13 @@ where
 		// Boxed for the same reason as `until`.
 		let error = match Box::pin(attempt(deadline)).await {
 			Ok(value) => return Ok(value),
-			// A local deadline reached during retry setup must not mask
+			// A local deadline reached during an attempt must not mask
 			// the SQLSTATE returned by the previous transaction.
-			Err(error @ Error::SweepBusy(_))
-				if deadline
-					.saturating_duration_since(tokio::time::Instant::now())
-					.as_millis() == 0 =>
+			Err(error)
+				if local_deadline(&error)
+					&& deadline
+						.saturating_duration_since(tokio::time::Instant::now())
+						.as_millis() == 0 =>
 			{
 				return Err(refusal.unwrap_or(error));
 			}
@@ -143,6 +164,19 @@ where
 			refusal = Some(error);
 		}
 		ceiling = ceiling.saturating_mul(2).min(policy.cap);
+	}
+}
+
+/// Whether this process, not PostgreSQL, ended the attempt: its deadline ran out
+/// before a statement was sent or answered.
+fn local_deadline(error: &Error) -> bool {
+	match error {
+		Error::SweepBusy(_) => true,
+		Error::Framework(error) => error.database_error().is_some_and(|error| {
+			error.kind() == reinhardt::core::exception::DatabaseErrorKind::Timeout
+				&& error.code().is_none()
+		}),
+		_ => false,
 	}
 }
 

@@ -812,6 +812,7 @@ test("source declarations preserve exact tools and prevent mandatory Home filter
   await expect(
     dialog.getByLabel("Pin policy").locator('option[value="on_demand"]'),
   ).toBeDisabled();
+  await expect(dialog.getByLabel("Query policy")).toHaveValue("");
   await dialog
     .getByLabel("Query policy")
     .selectOption("accepted-inputs-first@1");

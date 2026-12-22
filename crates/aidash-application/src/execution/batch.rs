@@ -33,6 +33,7 @@ pub fn plan_tool_batch(
 	budget: BatchBudget,
 ) -> usize {
 	let mut admitted: Vec<ConcurrentCall> = Vec::new();
+	let mut batch_kind = None;
 	let mut probe = context.clone();
 	let mut tokens = budget.request_tokens;
 	for (index, call) in calls.iter().enumerate().skip(cursor) {
@@ -50,16 +51,19 @@ pub fn plan_tool_batch(
 		let Some(tool) = tools.get(&call.name) else {
 			break;
 		};
-		if !batchable(&tool.contract().behavior) {
+		// Finish reads and commit their provenance before any edit can publish.
+		let behavior = tool.contract().behavior;
+		if !batchable(&behavior) || batch_kind.is_some_and(|kind| kind != behavior.concurrency) {
 			break;
 		}
+		batch_kind = Some(behavior.concurrency);
 		let Some(concurrent) = tool.concurrent_call(&call.arguments) else {
 			break;
 		};
 		if admitted.iter().any(|held| held.conflicts(&concurrent)) {
 			break;
 		}
-		// Measure the bounded result in the request estimator. Free text reserves
+		// Measure the encoded bytes of the bounded result. Free text reserves
 		// the worst encoding, every byte a control character escaped at each
 		// level. A structured result's bound is already the encoded page (a
 		// search page is JSON). Reserve up to two provider bytes per JSON

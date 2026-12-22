@@ -139,7 +139,10 @@ pub(super) async fn eligible(
 	Ok(candidates)
 }
 
-async fn eligible_read_only(tx: &mut ReadOnlyTx, space: Option<Uuid>) -> Result<Vec<Candidate>> {
+pub(super) async fn eligible_read_only(
+	tx: &mut ReadOnlyTx,
+	space: Option<Uuid>,
+) -> Result<Vec<Candidate>> {
 	let mut candidates = Vec::new();
 	for command in [false, true] {
 		let (sql, values) = eligible_query(command, space).build(PostgresQueryBuilder);
@@ -155,7 +158,7 @@ async fn eligible_read_only(tx: &mut ReadOnlyTx, space: Option<Uuid>) -> Result<
 	Ok(candidates)
 }
 
-/// Phase 1 unlocked placement eligibility check (ADR 0232): runs inside a
+/// Phase 1 unlocked placement eligibility check (ADR 0257): runs inside a
 /// `READ ONLY` transaction with zero row locks and zero advisory locks.
 /// Returns `true` whenever `id` itself is due so a contended older owner never
 /// hides `id` from Phase 2's admission boundary.
@@ -184,7 +187,7 @@ fn record_eligible_metrics(target: &Candidate, now: DateTime<Utc>) {
 		.record((now - target.wait.due()).num_milliseconds().max(0) as f64 / 1000.0);
 }
 
-/// Phase 2 shared Tenant + Scratch Space placement admission boundary (ADR 0232).
+/// Phase 2 shared Tenant + Scratch Space placement admission boundary (ADR 0257).
 /// Serializes Runs and prepared `core_operations` commands under
 /// `AdvisoryPlacementAdmission` (rank 2130), checks committed older eligible work,
 /// probes whether an older owner is contended inside an immediately rolled-back
@@ -332,3 +335,7 @@ pub(crate) async fn annotate(
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+#[path = "candidates/tests.rs"]
+mod tests;

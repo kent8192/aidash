@@ -186,8 +186,8 @@ async fn a_refused_deletion_touches_nothing_of_the_thread(
 	let side_effects = [
 		"lock_for_deletion",
 		"visible_thread",
-		"delete_attachments",
 		"stop_schedules",
+		"delete_attachments",
 		"mark_deleted",
 		"stop_work",
 		"create:thread_tombstone",
@@ -235,7 +235,9 @@ async fn a_permitted_deletion_marks_the_thread_before_its_tombstone(
 	assert!(position("stop_schedules") > position("lock_for_deletion"));
 	assert!(position("mark_deleted") > position("stop_schedules"));
 	// Everyone's work in the Thread stops with it, not only the deleter's.
-	assert!(position("stop_work") > position("mark_deleted"));
-	assert!(position("create:thread_tombstone") > position("stop_work"));
+	// A Conductor's stop writes the Journal of a Card that is still live.
+	assert!(position("stop_work") > position("lock_for_deletion"));
+	assert!(position("mark_deleted") > position("stop_work"));
+	assert!(position("create:thread_tombstone") > position("mark_deleted"));
 	assert!(position("event:thread.deleted") > position("create:thread_tombstone"));
 }

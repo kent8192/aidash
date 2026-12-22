@@ -1,7 +1,7 @@
 //! Cross-Node `queue_delivery_read` and `queue_delivery_decide` relay gate tests (ADR 0212).
 use super::*;
 
-use aidash_server::database::native::{query, query_scalar};
+use aidash_server::database::native::query_scalar;
 use reinhardt::query::{ExprTrait as _, Func, QueryStatementBuilder as _};
 
 async fn count_rows(p: &Pair, table: &str, column: &str) -> i64 {

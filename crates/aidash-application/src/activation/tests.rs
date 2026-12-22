@@ -96,15 +96,19 @@ async fn an_operation_wait_wakes_for_input_or_completion_unless_paused(
 }
 
 #[rstest]
-#[case::reset_known(false, Some(300), Some(300))]
-#[case::reset_unknown(false, None, None)]
-#[case::input_before_reset(true, Some(300), Some(0))]
-#[case::input_without_reset(true, None, Some(0))]
+#[case::reset_known(false, None, Some(300), Some(300))]
+#[case::reset_unknown(false, None, None, None)]
+#[case::input_before_reset(true, None, Some(300), Some(0))]
+#[case::input_without_reset(true, None, None, Some(0))]
+#[case::shared_outage_outlasts_the_reported_reset(false, Some(false), Some(-1), None)]
+#[case::shared_outage_ends_before_the_reported_reset(false, Some(true), Some(300), Some(0))]
+#[case::input_during_a_shared_outage(true, Some(false), None, Some(0))]
 #[tokio::test]
-async fn external_allowance_wait_uses_the_provider_reset_or_new_input(
+async fn external_allowance_wait_uses_the_shared_outage_the_provider_reset_or_new_input(
 	now: DateTime<Utc>,
 	repository: Repository,
 	#[case] input: bool,
+	#[case] released: Option<bool>,
 	#[case] reset_in: Option<i64>,
 	#[case] expected_in: Option<i64>,
 ) {
@@ -114,7 +118,9 @@ async fn external_allowance_wait_uses_the_provider_reset_or_new_input(
 		&RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
 			resets_at: reset_in.map(|seconds| now + chrono::Duration::seconds(seconds)),
 			resume: Box::new(aidash_domain::ToolCallState {
-				wait_result: Some(serde_json::json!({"status": "allowance_exhausted"})),
+				wait_result: Some(serde_json::json!({
+					"status": "allowance_exhausted", "operation_id": Uuid::from_u128(5)
+				})),
 				..Default::default()
 			}),
 		})),
@@ -130,7 +136,56 @@ async fn external_allowance_wait_uses_the_provider_reset_or_new_input(
 			))
 	);
 	repository.0.input.store(input, Ordering::Release);
+	*repository.0.allowance_released.lock().unwrap() = released;
 	repository.0.operation_done.store(true, Ordering::Release);
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	assert_eq!(
+		due(&mut scope, &row, now, repository.node_id())
+			.await
+			.unwrap(),
+		expected_in.map(|seconds| now + chrono::Duration::seconds(seconds))
+	);
+}
+
+/// Neither time nor a new input ends a profile hold: only this Run's own
+/// subscription does, so an open hold never sends the turn again (ADR 0252 §6).
+#[rstest]
+#[case::open(false, None)]
+#[case::resolved(true, Some(0))]
+#[tokio::test]
+async fn a_profile_hold_wakes_its_run_only_when_its_subscription_is_resolved(
+	now: DateTime<Utc>,
+	repository: Repository,
+	#[case] resolved: bool,
+	#[case] expected_in: Option<i64>,
+) {
+	let hold_id = Uuid::from_u128(77);
+	let mut row = raw(now);
+	row.metadata.phase = RunPhase::Waiting;
+	row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::ProfileHold {
+			hold_id,
+			hold_generation: 4,
+			hold: aidash_domain::external_agent::ProfileHoldKind::SignIn,
+			resume: Default::default(),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	assert!(
+		row.pending["requires"]
+			.as_array()
+			.unwrap()
+			.contains(&serde_json::json!(PersistedCapability::ProfileHoldWait))
+	);
+	repository.0.input.store(true, Ordering::Release);
+	repository
+		.0
+		.operation_done
+		.store(resolved, Ordering::Release);
 	let mut scope = Scope {
 		state: repository.0.clone(),
 		committed: false,
@@ -189,6 +244,7 @@ async fn thread_wait_selects_input_or_a_coalesced_task_event(
 #[case::team_event(Some(2), Some(5), 5)]
 #[tokio::test]
 async fn a_team_wait_is_due_only_for_events_that_can_end_it(
+	#[values(true, false)] team: bool,
 	now: DateTime<Utc>,
 	repository: Repository,
 	#[case] thread_event_in: Option<i64>,
@@ -198,7 +254,8 @@ async fn a_team_wait_is_due_only_for_events_that_can_end_it(
 	let mut row = raw(now);
 	row.metadata.phase = RunPhase::Waiting;
 	let recovery = aidash_domain::run_state::RecoveryState {
-		team_wait: true,
+		team_wait: team,
+		handoff_task: Some(Uuid::from_u128(10)),
 		team_tasks: vec![Uuid::from_u128(9)],
 		..Default::default()
 	};
@@ -338,7 +395,7 @@ async fn an_approval_awaiting_the_home_is_polled_not_rerun_at_once(
 	row.metadata.updated_at = now;
 	row.pending = aidash_domain::run_state::encode(
 		&RunState::Waiting(Box::new(WaitingState::Approval {
-			approval: ApprovalRef::Capability {
+			approval: aidash_domain::run_state::ApprovalRef::Capability {
 				approval_id: Uuid::from_u128(9),
 			},
 			resume: Box::default(),
@@ -418,6 +475,7 @@ struct State {
 	/// Whether the Run accepted input after the sequence asked about.
 	input: AtomicBool,
 	operation_done: AtomicBool,
+	allowance_released: Mutex<Option<bool>>,
 	thread_event: Mutex<Option<DateTime<Utc>>>,
 	team_event: Mutex<Option<DateTime<Utc>>>,
 	dependencies: AtomicBool,
@@ -469,6 +527,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		answered: AtomicBool::new(false),
 		input: AtomicBool::new(false),
 		operation_done: AtomicBool::new(false),
+		allowance_released: Mutex::new(None),
 		thread_event: Mutex::new(None),
 		team_event: Mutex::new(None),
 		dependencies: AtomicBool::new(false),
@@ -563,23 +622,47 @@ impl SchedulingScope for Scope {
 		self.state.record("answered");
 		Ok(self.state.answered.load(Ordering::Acquire))
 	}
-	async fn input_after(&mut self, _: Uuid, seq: i64) -> Result<bool> {
+	async fn input_after(
+		&mut self,
+		_: Uuid,
+		seq: i64,
+		_: aidash_domain::run_input::InputWakeFilter,
+	) -> Result<bool> {
 		self.state.record(format!("input_after:{seq}"));
 		Ok(self.state.input.load(Ordering::Acquire))
+	}
+	async fn profile_hold_resolved(
+		&mut self,
+		run: Uuid,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> Result<bool> {
+		self.state
+			.record(format!("profile_hold:{run}:{hold_id}:{hold_generation}"));
+		Ok(self.state.operation_done.load(Ordering::Acquire))
+	}
+	async fn external_agent_allowance_released(
+		&mut self,
+		_: Uuid,
+		operation: Uuid,
+	) -> Result<Option<bool>> {
+		assert_eq!(operation, Uuid::from_u128(5));
+		Ok(*self.state.allowance_released.lock().unwrap())
 	}
 	async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
 		Ok(self.state.operation_done.load(Ordering::Acquire))
 	}
-	async fn thread_event_after(&mut self, _: Uuid, _: i64) -> Result<Option<DateTime<Utc>>> {
-		Ok(*self.state.thread_event.lock().unwrap())
-	}
-	async fn team_event_after(
+	async fn next_wait_event(
 		&mut self,
 		_: Uuid,
 		_: i64,
-		_: &[Uuid],
+		filter: &aidash_domain::WaitFilter,
 	) -> Result<Option<DateTime<Utc>>> {
-		Ok(*self.state.team_event.lock().unwrap())
+		Ok(if filter.tasks().is_none() {
+			*self.state.thread_event.lock().unwrap()
+		} else {
+			*self.state.team_event.lock().unwrap()
+		})
 	}
 	async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
 		self.state.record("approval");
@@ -763,8 +846,11 @@ impl ActivationRepository for Repository {
 		self.0.record("recover");
 		Ok(None)
 	}
-	async fn reconcile(&self) -> Result<u64> {
-		Ok(0)
+	async fn reconcile(&self, _: RecoveryCursor) -> Result<ReconcilePage> {
+		Ok(ReconcilePage {
+			inserted: 0,
+			next: None,
+		})
 	}
 	async fn publish_batch(
 		&self,
@@ -1713,13 +1799,33 @@ async fn discover_reports_earliest_future_wake_and_bounds_lookahead(
 		async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 			Ok(false)
 		}
-		async fn input_after(&mut self, _: Uuid, _: i64) -> Result<bool> {
+		async fn input_after(
+			&mut self,
+			_: Uuid,
+			_: i64,
+			_: aidash_domain::run_input::InputWakeFilter,
+		) -> Result<bool> {
 			Ok(false)
 		}
 		async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
 			Ok(false)
 		}
-		async fn thread_event_after(&mut self, _: Uuid, _: i64) -> Result<Option<DateTime<Utc>>> {
+		async fn profile_hold_resolved(&mut self, _: Uuid, _: Uuid, _: u64) -> Result<bool> {
+			Ok(false)
+		}
+		async fn external_agent_allowance_released(
+			&mut self,
+			_: Uuid,
+			_: Uuid,
+		) -> Result<Option<bool>> {
+			Ok(None)
+		}
+		async fn next_wait_event(
+			&mut self,
+			_: Uuid,
+			_: i64,
+			_: &aidash_domain::WaitFilter,
+		) -> Result<Option<DateTime<Utc>>> {
 			Ok(None)
 		}
 		async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
@@ -1802,4 +1908,322 @@ async fn claim_discovered_locks_only_chosen_candidate_and_skips_contended(
 		panic!("expected claimed run");
 	};
 	assert_eq!(claimed.id, target.metadata.id);
+}
+
+#[rstest]
+#[case::empty_event_driven(None, None, None, 60_000, 60_000)]
+#[case::empty_fallback(None, None, None, 1_000, 1_000)]
+#[case::next_wake_earliest(Some(5_000), Some(12_000), Some(30_000), 60_000, 5_000)]
+#[case::activation_due_earliest(Some(20_000), Some(3_000), Some(30_000), 60_000, 3_000)]
+#[case::lease_until_earliest(Some(20_000), Some(12_000), Some(2_000), 60_000, 2_000)]
+#[case::event_driven_caps_far_future(Some(3_600_000), None, None, 60_000, 60_000)]
+#[case::fallback_caps_future_deadline(Some(10_000), None, None, 1_000, 1_000)]
+fn bounded_recovery_sleep_picks_earliest_source_and_respects_caps(
+	now: DateTime<Utc>,
+	#[case] next_wake_ms: Option<i64>,
+	#[case] activation_ms: Option<i64>,
+	#[case] lease_ms: Option<i64>,
+	#[case] cap_ms: u64,
+	#[case] expected_ms: u64,
+) {
+	let offset = |ms: Option<i64>| ms.map(|v| now + chrono::Duration::milliseconds(v));
+	let deadlines = WakeDeadlines {
+		next_wake_at: offset(next_wake_ms),
+		activation_due_at: offset(activation_ms),
+		lease_until: offset(lease_ms),
+	};
+	let sleep = bounded_recovery_sleep(now, deadlines, false, Duration::from_millis(cap_ms));
+	assert_eq!(sleep, Duration::from_millis(expected_ms));
+}
+
+#[rstest]
+#[case::past_due(Some(-5_000), false, 60_000, 250)]
+#[case::due_now(Some(0), false, 60_000, 250)]
+#[case::too_soon(Some(10), false, 60_000, 250)]
+#[case::unclaimable_with_future_deadline(Some(10_000), true, 60_000, 250)]
+#[case::short_test_cap_bounds_floor(Some(-1_000), true, 200, 200)]
+fn bounded_recovery_sleep_applies_anti_spin_floor(
+	now: DateTime<Utc>,
+	#[case] next_wake_ms: Option<i64>,
+	#[case] unclaimable_due: bool,
+	#[case] cap_ms: u64,
+	#[case] expected_ms: u64,
+) {
+	let deadlines = WakeDeadlines {
+		next_wake_at: next_wake_ms.map(|v| now + chrono::Duration::milliseconds(v)),
+		activation_due_at: None,
+		lease_until: None,
+	};
+	let sleep = bounded_recovery_sleep(
+		now,
+		deadlines,
+		unclaimable_due,
+		Duration::from_millis(cap_ms),
+	);
+	assert_eq!(sleep, Duration::from_millis(expected_ms));
+}
+
+#[rstest]
+#[tokio::test]
+async fn discover_merges_all_wake_deadline_sources(repository: Repository, now: DateTime<Utc>) {
+	struct DeadlineDiscovery {
+		now: DateTime<Utc>,
+		deadlines: WakeDeadlines,
+	}
+	#[async_trait]
+	impl DiscoveryScope for DeadlineDiscovery {
+		async fn now(&mut self) -> Result<DateTime<Utc>> {
+			Ok(self.now)
+		}
+		async fn lease_until(&mut self, _: Uuid) -> Result<Option<DateTime<Utc>>> {
+			Ok(None)
+		}
+		async fn candidates(&mut self, _: RecoveryCursor) -> Result<Vec<RawRun>> {
+			Ok(Vec::new())
+		}
+		async fn earliest_future_wake(
+			&mut self,
+			_: DateTime<Utc>,
+		) -> Result<Option<DateTime<Utc>>> {
+			Ok(self.deadlines.earliest())
+		}
+		async fn wake_deadlines(&mut self, _: DateTime<Utc>) -> Result<WakeDeadlines> {
+			Ok(self.deadlines)
+		}
+		async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
+			Ok(false)
+		}
+		async fn input_after(
+			&mut self,
+			_: Uuid,
+			_: i64,
+			_: aidash_domain::run_input::InputWakeFilter,
+		) -> Result<bool> {
+			Ok(false)
+		}
+		async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
+			Ok(false)
+		}
+		async fn profile_hold_resolved(&mut self, _: Uuid, _: Uuid, _: u64) -> Result<bool> {
+			Ok(false)
+		}
+		async fn external_agent_allowance_released(
+			&mut self,
+			_: Uuid,
+			_: Uuid,
+		) -> Result<Option<bool>> {
+			Ok(None)
+		}
+		async fn next_wait_event(
+			&mut self,
+			_: Uuid,
+			_: i64,
+			_: &aidash_domain::WaitFilter,
+		) -> Result<Option<DateTime<Utc>>> {
+			Ok(None)
+		}
+		async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
+			Ok(None)
+		}
+		async fn dependencies_ready(&mut self, _: Uuid) -> Result<bool> {
+			Ok(false)
+		}
+	}
+
+	let deadlines = WakeDeadlines {
+		next_wake_at: Some(now + chrono::Duration::seconds(30)),
+		activation_due_at: Some(now + chrono::Duration::seconds(12)),
+		lease_until: Some(now + chrono::Duration::seconds(7)),
+	};
+	let mut scope = DeadlineDiscovery { now, deadlines };
+
+	let batch = discover(&mut scope, repository.node_id(), None)
+		.await
+		.unwrap();
+
+	assert!(batch.candidates.is_empty());
+	assert_eq!(batch.now, now);
+	assert_eq!(batch.deadlines, deadlines);
+	assert_eq!(batch.next_wake_at, deadlines.lease_until);
+}
+
+#[rstest]
+#[tokio::test]
+async fn audit_waiting_walks_multiple_pages_with_independent_cursor(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	struct AuditDiscovery {
+		now: DateTime<Utc>,
+		rows: Vec<RawRun>,
+		answered_req: Uuid,
+		offered: Vec<Uuid>,
+	}
+	#[async_trait]
+	impl DiscoveryScope for AuditDiscovery {
+		async fn offered(&mut self, runs: &[Uuid]) -> Result<Vec<Uuid>> {
+			Ok(runs
+				.iter()
+				.copied()
+				.filter(|id| self.offered.contains(id))
+				.collect())
+		}
+		fn capabilities(&self) -> &[PersistedCapability] {
+			&[]
+		}
+		async fn now(&mut self) -> Result<DateTime<Utc>> {
+			Ok(self.now)
+		}
+		async fn lease_until(&mut self, _: Uuid) -> Result<Option<DateTime<Utc>>> {
+			Ok(None)
+		}
+		async fn candidates(&mut self, _: RecoveryCursor) -> Result<Vec<RawRun>> {
+			panic!("audit_waiting must not query the normal candidate union");
+		}
+		async fn earliest_future_wake(
+			&mut self,
+			_: DateTime<Utc>,
+		) -> Result<Option<DateTime<Utc>>> {
+			Ok(None)
+		}
+		async fn waiting_audit_page(&mut self, after: AuditCursor) -> Result<Vec<RawRun>> {
+			Ok(self
+				.rows
+				.iter()
+				.filter(|r| after.is_none_or(|cursor| r.metadata.id > cursor))
+				.take(RECONCILE_BATCH_SIZE as usize)
+				.cloned()
+				.collect())
+		}
+		async fn human_answered(&mut self, id: Uuid) -> Result<bool> {
+			Ok(id == self.answered_req)
+		}
+		async fn input_after(
+			&mut self,
+			_: Uuid,
+			_: i64,
+			_: aidash_domain::run_input::InputWakeFilter,
+		) -> Result<bool> {
+			Ok(false)
+		}
+		async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
+			Ok(false)
+		}
+		async fn profile_hold_resolved(&mut self, _: Uuid, _: Uuid, _: u64) -> Result<bool> {
+			Ok(false)
+		}
+		async fn external_agent_allowance_released(
+			&mut self,
+			_: Uuid,
+			_: Uuid,
+		) -> Result<Option<bool>> {
+			Ok(None)
+		}
+		async fn next_wait_event(
+			&mut self,
+			_: Uuid,
+			_: i64,
+			_: &aidash_domain::WaitFilter,
+		) -> Result<Option<DateTime<Utc>>> {
+			Ok(None)
+		}
+		async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
+			Ok(None)
+		}
+		async fn dependencies_ready(&mut self, _: Uuid) -> Result<bool> {
+			Ok(false)
+		}
+	}
+
+	let answered_req = Uuid::from_u128(999);
+	let mut rows: Vec<RawRun> = (1..=128)
+		.map(|index| {
+			let mut row = raw(now);
+			row.metadata.id = Uuid::from_u128(index);
+			row.metadata.phase = RunPhase::Waiting;
+			row.pending = aidash_domain::run_state::encode(
+				&RunState::Waiting(Box::new(WaitingState::Timer {
+					wake_at: now + chrono::Duration::hours(1),
+					resume: aidash_domain::ResumeState::Ready(ReadyState {}),
+				})),
+				&Default::default(),
+			)
+			.unwrap();
+			row
+		})
+		.collect();
+
+	// Page 2 holds one overlooked due WAITING row, one failure_delivery row, and one incapable row.
+	let mut missed = raw(now);
+	missed.metadata.id = Uuid::from_u128(129);
+	missed.metadata.phase = RunPhase::Waiting;
+	missed.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::Human {
+			request_id: answered_req,
+			answer_by: None,
+			resume: aidash_domain::ResumeState::Ready(ReadyState {}),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	let missed_id = missed.metadata.id;
+	rows.push(missed);
+
+	let mut failure_delivery = raw(now);
+	failure_delivery.metadata.id = Uuid::from_u128(130);
+	failure_delivery.metadata.phase = RunPhase::Waiting;
+	failure_delivery.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+			target: FailureTarget::Failed,
+			wake_at: now,
+			last_delivery_error: None,
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	rows.push(failure_delivery);
+
+	let mut incapable = raw(now);
+	incapable.metadata.id = Uuid::from_u128(131);
+	incapable.metadata.phase = RunPhase::Waiting;
+	incapable.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+			resets_at: Some(now),
+			resume: Box::default(),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	rows.push(incapable);
+
+	let mut scope = AuditDiscovery {
+		now,
+		rows,
+		answered_req,
+		offered: Vec::new(),
+	};
+
+	let first = audit_waiting(&mut scope, repository.node_id(), None)
+		.await
+		.unwrap();
+	assert_eq!(first.scanned, 128);
+	assert!(first.missed.is_empty());
+	assert_eq!(first.next_cursor, Some(Uuid::from_u128(128)));
+
+	let second = audit_waiting(&mut scope, repository.node_id(), first.next_cursor)
+		.await
+		.unwrap();
+	assert_eq!(second.scanned, 3);
+	assert_eq!(second.missed, [missed_id]);
+	assert_eq!(second.candidates.len(), 1);
+	assert_eq!(second.candidates[0].id, missed_id);
+	assert_eq!(second.next_cursor, None);
+
+	// A due Run that recovery offers anyway is claimed, but no producer missed it.
+	scope.offered.push(missed_id);
+	let ordinary = audit_waiting(&mut scope, repository.node_id(), first.next_cursor)
+		.await
+		.unwrap();
+	assert_eq!(ordinary.candidates.len(), 1);
+	assert!(ordinary.missed.is_empty());
 }

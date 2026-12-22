@@ -1,5 +1,5 @@
 //! Explicit wake classification and effective `next_wake_at` derived from the
-//! persisted Run envelope (ADR 0232). Domain `due()` remains authoritative; this
+//! persisted Run envelope (ADR 0257). Domain `due()` remains authoritative; this
 //! helper mirrors the intrinsic schedule so Phase 1 SQL indexes stay a sound
 //! superset without hiding repair or immediately runnable work.
 use super::{ApprovalRef, RecoveryState, RunMetadata, RunPhase, RunState, WaitingState, decode};
@@ -87,16 +87,15 @@ fn with_floor(base: Option<DateTime<Utc>>, floor: Option<DateTime<Utc>>) -> Wake
 ///
 /// External tables (`core_records` capability approvals, `human_requests`,
 /// `core_operations`, `task_dependencies`, and `run_activations` coalesced
-/// events) are folded in by the database trigger or producer obligations.
+/// events, and the `external_agent_profile_waits` of a hold or an outage) are
+/// folded in by the database trigger or producer obligations.
 pub fn wake_schedule(metadata: &RunMetadata, pending: &Value, context: &Value) -> WakeSchedule {
 	if metadata.phase.is_terminal()
 		|| metadata.control == RunControl::Paused
 		|| metadata.revision >= i64::MAX - 2
-		|| metadata
-			.causes
-			.current_wait
-			.as_ref()
-			.is_some_and(|w| w.kind == super::WaitKind::Settle)
+		// The Card Writer owns a Run in Settle Wait, even a cancelled one
+		// (`SchedulingContract::CardWriter`).
+		|| (metadata.phase == RunPhase::Waiting && pending["data"]["reason"] == "settle")
 	{
 		return WakeSchedule::EVENT_ONLY;
 	}
@@ -123,6 +122,10 @@ pub fn wake_schedule(metadata: &RunMetadata, pending: &Value, context: &Value) -
 			| WaitingState::FailureDelivery { wake_at, .. }
 			| WaitingState::Operation { wake_at, .. }
 			| WaitingState::Dependencies { wake_at, .. } => with_floor(Some(*wake_at), floor),
+			// A page of wait events is still unread, so the Run continues at once.
+			WaitingState::TaskWait { .. } if recovery.wait_continuation.is_some() => {
+				floor.map_or(WakeSchedule::IMMEDIATE, WakeSchedule::timed)
+			}
 			WaitingState::TaskWait { wake_at, .. } => {
 				let base = if remote {
 					(*wake_at).min(home_poll_at)
@@ -154,7 +157,9 @@ pub fn wake_schedule(metadata: &RunMetadata, pending: &Value, context: &Value) -
 			WaitingState::Approval {
 				approval: ApprovalRef::Capability { .. },
 				..
-			} => WakeSchedule::EVENT_ONLY,
+			}
+			| WaitingState::ProfileHold { .. }
+			| WaitingState::Settle { .. } => WakeSchedule::EVENT_ONLY,
 		},
 		_ => WakeSchedule::REPAIR,
 	}

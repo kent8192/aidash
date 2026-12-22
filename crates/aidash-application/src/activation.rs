@@ -3,9 +3,7 @@ use crate::{Result, ports::activation::*};
 use aidash_domain::{
 	FailureTarget, Run, RunControl, RunState, WaitingState,
 	activation::{Envelope, QuarantineReason},
-	run_state::{
-		ApprovalRef, LEASE_RECOVERY_LIMIT, PersistedCapability, RawRun, StateRequirements,
-	},
+	run_state::{LEASE_RECOVERY_LIMIT, PersistedCapability, RawRun, StateRequirements},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -16,8 +14,42 @@ use uuid::Uuid;
 pub const RECONCILE_BATCH_SIZE: u64 = 128;
 /// Extra full nonproductive pages a single Phase 1 discovery pass probes before yielding its cursor.
 pub const DISCOVERY_LOOKAHEAD_PAGES: usize = 1;
+/// Safety-net cap between idle recovery scans in `event_driven` mode (ADR 0257 §3).
+pub const EVENT_DRIVEN_RECOVERY_CAP: Duration = Duration::from_secs(60);
+/// Interval between independent-cursor safety-net full `WAITING` audit scans (ADR 0257 §2.4).
+pub const SAFETY_NET_AUDIT_INTERVAL: Duration = Duration::from_secs(60);
+/// Pause between two pages of one audit walk, so that a long walk leaves room for
+/// deliveries and recovery on the same slot.
+pub const AUDIT_PAGE_PAUSE: Duration = Duration::from_millis(50);
+/// Anti-spin floor applied when a due row is past due or currently unclaimable (ADR 0257 §3).
+pub const MIN_RETRY_FLOOR: Duration = Duration::from_millis(250);
 /// A worker that cannot load a Run's state leaves it for a capable one and looks again later.
 pub const CAPABILITY_RETRY_SECONDS: i64 = 5;
+
+/// Computes the bounded idle sleep duration from all wake deadline sources (ADR 0257 §3).
+/// Past-due or unclaimable rows never yield a zero-duration sleep; the floor is clamped
+/// to `cap` so short test cadences remain honored.
+pub fn bounded_recovery_sleep(
+	now: DateTime<Utc>,
+	deadlines: WakeDeadlines,
+	unclaimable_due: bool,
+	cap: Duration,
+) -> Duration {
+	let floor = MIN_RETRY_FLOOR.min(cap);
+	if unclaimable_due {
+		return floor;
+	}
+	let Some(earliest) = deadlines.earliest() else {
+		return cap;
+	};
+	let delta = earliest.signed_duration_since(now);
+	let wait = if delta <= chrono::Duration::zero() {
+		floor
+	} else {
+		delta.to_std().unwrap_or(cap)
+	};
+	wait.clamp(floor, cap)
+}
 
 struct ReadAdapter<'a>(&'a mut dyn SchedulingScope);
 
@@ -52,29 +84,43 @@ impl DiscoveryScope for ReadAdapter<'_> {
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool> {
 		self.0.human_answered(id).await
 	}
-	async fn input_after(&mut self, run: Uuid, seq: i64) -> Result<bool> {
-		self.0.input_after(run, seq).await
+	async fn input_after(
+		&mut self,
+		run: Uuid,
+		seq: i64,
+		filter: aidash_domain::run_input::InputWakeFilter,
+	) -> Result<bool> {
+		self.0.input_after(run, seq, filter).await
 	}
 	async fn operation_finished(&mut self, run: Uuid, operation: Uuid) -> Result<bool> {
 		self.0.operation_finished(run, operation).await
 	}
-	async fn thread_event_after(
+	async fn profile_hold_resolved(
+		&mut self,
+		run: Uuid,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> Result<bool> {
+		self.0
+			.profile_hold_resolved(run, hold_id, hold_generation)
+			.await
+	}
+	async fn external_agent_allowance_released(
+		&mut self,
+		run: Uuid,
+		operation: Uuid,
+	) -> Result<Option<bool>> {
+		self.0
+			.external_agent_allowance_released(run, operation)
+			.await
+	}
+	async fn next_wait_event(
 		&mut self,
 		run: Uuid,
 		cursor: i64,
+		filter: &aidash_domain::WaitFilter,
 	) -> Result<Option<DateTime<Utc>>> {
-		self.0.thread_event_after(run, cursor).await
-	}
-	async fn team_input_after(&mut self, run: Uuid, seq: i64) -> Result<bool> {
-		self.0.team_input_after(run, seq).await
-	}
-	async fn team_event_after(
-		&mut self,
-		run: Uuid,
-		cursor: i64,
-		tasks: &[Uuid],
-	) -> Result<Option<DateTime<Utc>>> {
-		self.0.team_event_after(run, cursor, tasks).await
+		self.0.next_wait_event(run, cursor, filter).await
 	}
 	async fn approval(&mut self, id: Uuid) -> Result<Option<Approval>> {
 		self.0.approval(id).await
@@ -112,6 +158,22 @@ fn skipped_for_capability(run: Uuid, unmet: &[String]) {
 	tracing::debug!(run_id=%run, missing=%unmet.join(","), "run waits for a worker with the capabilities its state needs");
 }
 
+/// Whether the Run's end already belongs to failure delivery or to its Card Writer
+/// (Settle Wait), so no worker claims it.
+fn ends_elsewhere(raw: &RawRun) -> bool {
+	aidash_domain::run_state::decode(raw.metadata.phase, raw.pending.clone()).is_ok_and(
+		|(state, _)| {
+			matches!(
+				aidash_domain::run_state::contracts::derive_lifecycle(&state, raw.metadata.control),
+				aidash_domain::run_state::ExecutionLifecycle::Ending(
+					aidash_domain::run_state::EndingState::FailureDelivery { .. }
+						| aidash_domain::run_state::EndingState::SettleWait { .. }
+				)
+			)
+		},
+	)
+}
+
 /// Database time and locked records govern readiness, including malformed state.
 pub async fn due(
 	scope: &mut dyn SchedulingScope,
@@ -141,112 +203,204 @@ pub async fn due_read_only(
 	if m.control == RunControl::Cancelled {
 		return Ok(Some(now));
 	}
-	let Ok((state, recovery)) = aidash_domain::run_state::decode(m.phase, raw.pending.clone())
+	let Ok((state, recovery, tenant_deletion)) =
+		aidash_domain::run_state::decode_with_deletion(m.phase, raw.pending.clone())
 	else {
 		return Ok(Some(now));
 	};
-	let retry_at = recovery.retry.map(|r| r.at).filter(|d| *d > now);
-	let due = match &state {
-		RunState::Waiting(wait) => {
-			if let WaitingState::TaskWait {
+	let slot = aidash_domain::run_state::RunSlot {
+		state,
+		recovery,
+		control: m.control,
+		control_revision: m.control_revision,
+		control_source: m.control_source,
+		causes: m.causes.clone(),
+		tenant_deletion,
+		active_intervention: None,
+		step: m.step,
+		observed_input_seq: m.observed_input_seq,
+		lease_owner: m.lease_owner,
+	};
+	let scheduling = slot.scheduling();
+	let due = match scheduling {
+		aidash_domain::run_state::SchedulingContract::CardWriter { .. }
+		| aidash_domain::run_state::SchedulingContract::None => return Ok(None),
+		aidash_domain::run_state::SchedulingContract::WorkerNow => Some(now),
+		aidash_domain::run_state::SchedulingContract::Deadline { wake_at } => Some(wake_at),
+		aidash_domain::run_state::SchedulingContract::Activation(trigger) => match trigger {
+			aidash_domain::run_state::ActivationTrigger::TaskWait {
 				wake_at,
 				cursor,
-				resume,
-				..
-			} = wait.as_ref()
-			{
-				let observed = match resume {
-					aidash_domain::ResumeState::ToolCall(state) => state.included_input_seq,
+				team_wait,
+			} => {
+				let observed = match &slot.state {
+					RunState::Waiting(wait) => match wait.as_ref() {
+						WaitingState::TaskWait { resume, .. } => {
+							resume.wait_input_cursor(m.observed_input_seq, team_wait)
+						}
+						_ => m.observed_input_seq,
+					},
 					_ => m.observed_input_seq,
 				};
 				// A team wait ends only for what can end it (#1418 decision 4): moving the
 				// read cursor past other events never schedules the Run again.
-				let input = if recovery.team_wait {
-					scope.team_input_after(m.id, observed).await?
-				} else {
-					scope.input_after(m.id, observed).await?
-				};
-				if input {
+				let filter = aidash_domain::WaitFilter::from_recovery(&slot.recovery);
+				if slot.recovery.wait_continuation.is_some()
+					|| scope.input_after(m.id, observed, filter.inputs()).await?
+				{
 					Some(now)
 				} else if !m.is_local(node) {
-					Some((*wake_at).min(m.updated_at + recovery.home_poll.delay()))
+					Some(wake_at.min(m.updated_at + slot.recovery.home_poll.delay()))
 				} else {
-					let event = if recovery.team_wait {
-						scope
-							.team_event_after(m.id, *cursor, &recovery.team_tasks)
-							.await?
-					} else {
-						scope.thread_event_after(m.id, *cursor).await?
-					};
-					Some(event.unwrap_or(*wake_at).min(*wake_at))
+					let event = scope.next_wait_event(m.id, cursor, &filter).await?;
+					Some(event.unwrap_or(wake_at).min(wake_at))
 				}
-			} else if let WaitingState::Operation {
+			}
+			aidash_domain::run_state::ActivationTrigger::Operation {
 				operation_id,
-				resume,
 				wake_at,
-			} = wait.as_ref()
-			{
-				if scope.input_after(m.id, resume.included_input_seq).await?
-					|| scope.operation_finished(m.id, *operation_id).await?
+			} => {
+				let included = match &slot.state {
+					RunState::Waiting(wait) => match wait.as_ref() {
+						WaitingState::Operation { resume, .. } => resume.included_input_seq,
+						_ => m.observed_input_seq,
+					},
+					_ => m.observed_input_seq,
+				};
+				if scope
+					.input_after(
+						m.id,
+						included,
+						aidash_domain::run_input::InputWakeFilter::Any,
+					)
+					.await? || scope.operation_finished(m.id, operation_id).await?
 				{
 					Some(now)
 				} else {
-					Some(*wake_at)
+					Some(wake_at)
 				}
-			} else if let WaitingState::ExternalAgentAllowance { resets_at, resume } = wait.as_ref()
-			{
-				if scope.input_after(m.id, resume.included_input_seq).await? {
-					Some(now)
-				} else {
-					*resets_at
-				}
-			} else if let Some(id) = wait.request_id() {
-				if raw.context["binding_snapshot"]["remote"] == true {
-					// Home journals the answer. Poll it through the authorized worker
-					// step after releasing this local scheduling transaction.
-					Some(m.updated_at + recovery.home_poll.delay())
-				} else if scope.human_answered(id).await? {
-					Some(now)
-				} else {
-					wait.deadline()
-				}
-			} else if let WaitingState::Approval {
-				approval: ApprovalRef::Capability { approval_id },
-				..
-			} = wait.as_ref()
-			{
-				match scope.approval(*approval_id).await? {
-					Some(Approval { state, expires_at }) if state == "pending" => expires_at,
-					// Only the Run asks the Home whether its person answered an outbound read of a
-					// Run executing for that Home, so it wakes to ask, as for a person's answer
-					// there, and never at once: nothing on this Node decides the record.
-					Some(Approval { state, .. })
-						if state == crate::capabilities::approvals::AWAITING_HOME =>
-					{
-						Some(m.updated_at + recovery.home_poll.delay())
-					}
-					_ => Some(now),
-				}
-			} else if m.is_local(node) && matches!(wait.as_ref(), WaitingState::Dependencies { .. })
-			{
-				if scope.dependencies_ready(m.task_id).await? {
-					Some(now)
-				} else {
-					wait.deadline()
-				}
-			} else {
-				wait.deadline()
 			}
-		}
-		_ => Some(now),
+			aidash_domain::run_state::ActivationTrigger::ExternalAgentAllowance { resets_at } => {
+				let (included, operation) = match &slot.state {
+					RunState::Waiting(wait) => match wait.as_ref() {
+						WaitingState::ExternalAgentAllowance { resume, .. } => (
+							resume.included_input_seq,
+							crate::external_agent::allowance_operation(resume),
+						),
+						_ => (m.observed_input_seq, None),
+					},
+					_ => (m.observed_input_seq, None),
+				};
+				if scope
+					.input_after(
+						m.id,
+						included,
+						aidash_domain::run_input::InputWakeFilter::Any,
+					)
+					.await?
+				{
+					Some(now)
+				} else {
+					let released = match operation {
+						Some(operation) => {
+							scope
+								.external_agent_allowance_released(m.id, operation)
+								.await?
+						}
+						None => None,
+					};
+					match released {
+						// The shared outage of the account decides, and it can know a
+						// later reset than this Run's own refusal did.
+						Some(released) => released.then_some(now),
+						None => resets_at,
+					}
+				}
+			}
+			aidash_domain::run_state::ActivationTrigger::ProfileHold {
+				hold_id,
+				hold_generation,
+			} => {
+				// The Run's own subscription decides, never a clock: polling would
+				// send the turn again while the hold is still open.
+				scope
+					.profile_hold_resolved(m.id, hold_id, hold_generation)
+					.await?
+					.then_some(now)
+			}
+			aidash_domain::run_state::ActivationTrigger::HumanRequest {
+				request_id,
+				answer_by,
+			} => {
+				if raw.context["binding_snapshot"]["remote"] == true {
+					Some(m.updated_at + slot.recovery.home_poll.delay())
+				} else if scope.human_answered(request_id).await? {
+					Some(now)
+				} else {
+					answer_by
+				}
+			}
+			aidash_domain::run_state::ActivationTrigger::Reconciliation { request_id } => {
+				if raw.context["binding_snapshot"]["remote"] == true {
+					Some(m.updated_at + slot.recovery.home_poll.delay())
+				} else if scope.human_answered(request_id).await? {
+					Some(now)
+				} else {
+					None
+				}
+			}
+			aidash_domain::run_state::ActivationTrigger::Approval {
+				request_id: Some(request_id),
+				expires_at,
+				..
+			} => {
+				if raw.context["binding_snapshot"]["remote"] == true {
+					Some(m.updated_at + slot.recovery.home_poll.delay())
+				} else if scope.human_answered(request_id).await? {
+					Some(now)
+				} else {
+					expires_at
+				}
+			}
+			aidash_domain::run_state::ActivationTrigger::Approval {
+				approval_id: Some(approval_id),
+				..
+			} => match scope.approval(approval_id).await? {
+				Some(Approval { state, expires_at }) if state == "pending" => expires_at,
+				Some(Approval { state, .. })
+					if state == crate::capabilities::approvals::AWAITING_HOME =>
+				{
+					Some(m.updated_at + slot.recovery.home_poll.delay())
+				}
+				_ => Some(now),
+			},
+			aidash_domain::run_state::ActivationTrigger::Approval { .. } => Some(now),
+			aidash_domain::run_state::ActivationTrigger::Dependencies { wake_at } => {
+				if m.is_local(node) {
+					if scope.dependencies_ready(m.task_id).await? {
+						Some(now)
+					} else {
+						Some(wake_at)
+					}
+				} else {
+					Some(wake_at)
+				}
+			}
+		},
 	};
-	let due = if raw.decode().is_err() && !state.failure_delivery() {
+	let due = if raw.decode().is_err() && !slot.state.failure_delivery() {
 		Some(now)
 	} else {
 		due
 	};
+	let retry_at = slot
+		.recovery
+		.retry
+		.as_ref()
+		.map(|r| r.at)
+		.filter(|d| *d > now);
 	let mut due = due.map(|d| retry_at.map_or(d, |r| d.max(r)));
-	if let (Some(at), Some(wait)) = (due, recovery.placement) {
+	if let (Some(at), Some(wait)) = (due, slot.recovery.placement) {
 		let at = at.max(wait.due());
 		due = Some(
 			if at <= now && !scope.placement_eligible(m.id, wait.space, now).await? {
@@ -266,9 +420,9 @@ fn earliest(current: &mut Option<DateTime<Utc>>, candidate: Option<DateTime<Utc>
 	}
 }
 
-/// Phase 1 READ ONLY discovery (ADR 0232): scans unlocked fair-ordered candidate
+/// Phase 1 READ ONLY discovery (ADR 0257): scans unlocked fair-ordered candidate
 /// pages with bounded lookahead on a full nonproductive page, returning either
-/// due `(id, revision)` refs or the earliest future wake instant.
+/// due `(id, revision)` refs or the earliest future wake deadlines.
 pub async fn discover(
 	scope: &mut dyn DiscoveryScope,
 	node: &str,
@@ -280,7 +434,7 @@ pub async fn discover(
 	let mut candidates = Vec::new();
 	let mut next_wake_at = None;
 	let mut false_positives = 0_u64;
-	discover_pass(
+	let mut more = discover_pass(
 		scope,
 		node,
 		now,
@@ -292,7 +446,7 @@ pub async fn discover(
 	)
 	.await?;
 	if candidates.is_empty() && resumed && cursor.is_none() {
-		discover_pass(
+		more = discover_pass(
 			scope,
 			node,
 			now,
@@ -304,17 +458,90 @@ pub async fn discover(
 		)
 		.await?;
 	}
+	let mut deadlines = WakeDeadlines {
+		next_wake_at,
+		activation_due_at: None,
+		lease_until: None,
+	};
 	if candidates.is_empty() {
-		earliest(&mut next_wake_at, scope.earliest_future_wake(now).await?);
+		deadlines.merge(scope.wake_deadlines(now).await?);
 	}
+	let earliest_wake = deadlines.earliest();
 	Ok(DiscoveryBatch {
 		candidates,
-		next_wake_at,
+		now,
+		next_wake_at: earliest_wake,
+		deadlines,
 		next_cursor: cursor,
+		more,
 		false_positives,
 	})
 }
 
+/// Independent-cursor safety-net audit over one bounded page of non-paused
+/// `WAITING` Runs in a `READ ONLY` snapshot (ADR 0257 §2.4). Bypasses the
+/// Phase 1 candidate union pre-filter so unforeseen producer wake omissions are
+/// still discovered and handed to Phase 2 single-candidate claim.
+pub async fn audit_waiting(
+	scope: &mut dyn DiscoveryScope,
+	node: &str,
+	mut after: AuditCursor,
+) -> Result<WaitingAuditBatch> {
+	let now = scope.now().await?;
+	let rows = scope.waiting_audit_page(after).await?;
+	if rows.is_empty() {
+		return Ok(WaitingAuditBatch {
+			candidates: Vec::new(),
+			next_cursor: None,
+			scanned: 0,
+			missed: Vec::new(),
+		});
+	}
+	let scanned = rows.len() as u64;
+	let more = rows.len() == RECONCILE_BATCH_SIZE as usize;
+	let mut candidates = Vec::new();
+	for raw in rows {
+		let m = &raw.metadata;
+		after = Some(m.id);
+		let cancelled = m.control == RunControl::Cancelled;
+		let unmet = unmet_capabilities(&raw, scope.capabilities());
+		if !unmet.is_empty() && !cancelled {
+			skipped_for_capability(m.id, &unmet);
+			continue;
+		}
+		let Some(eligible_at) = due_read_only(scope, &raw, now, node).await? else {
+			continue;
+		};
+		if eligible_at > now {
+			continue;
+		}
+		if ends_elsewhere(&raw) {
+			continue;
+		}
+		if m.lease_owner.is_some() && !cancelled && scope.holds_recoveries() {
+			continue;
+		}
+		candidates.push(CandidateRef {
+			id: m.id,
+			revision: m.revision,
+			updated_at: m.updated_at,
+		});
+	}
+	let next_cursor = more.then_some(after).flatten();
+	let mut missed: Vec<Uuid> = candidates.iter().map(|candidate| candidate.id).collect();
+	if !missed.is_empty() {
+		let offered = scope.offered(&missed).await?;
+		missed.retain(|id| !offered.contains(id));
+	}
+	Ok(WaitingAuditBatch {
+		missed,
+		candidates,
+		next_cursor,
+		scanned,
+	})
+}
+
+/// Returns whether the last page it read was full, so candidates may follow it.
 #[allow(clippy::too_many_arguments)]
 async fn discover_pass(
 	scope: &mut dyn DiscoveryScope,
@@ -325,13 +552,13 @@ async fn discover_pass(
 	candidates: &mut Vec<CandidateRef>,
 	next_wake_at: &mut Option<DateTime<Utc>>,
 	false_positives: &mut u64,
-) -> Result<()> {
+) -> Result<bool> {
 	let mut lookahead_pages = 0usize;
 	loop {
 		let rows = scope.candidates(*cursor).await?;
 		if rows.is_empty() {
 			*cursor = None;
-			return Ok(());
+			return Ok(false);
 		}
 		let more = rows.len() == RECONCILE_BATCH_SIZE as usize;
 		let mut fresh = false;
@@ -357,9 +584,7 @@ async fn discover_pass(
 				earliest(next_wake_at, Some(eligible_at));
 				continue;
 			}
-			if aidash_domain::run_state::decode(m.phase, raw.pending.clone())
-				.is_ok_and(|(s, _)| s.failure_delivery())
-			{
+			if ends_elsewhere(&raw) {
 				continue;
 			}
 			if m.lease_owner.is_some() && !cancelled && scope.holds_recoveries() {
@@ -372,14 +597,14 @@ async fn discover_pass(
 			});
 		}
 		if !candidates.is_empty() {
-			return Ok(());
+			return Ok(more);
 		}
 		if !fresh || !more {
 			*cursor = None;
-			return Ok(());
+			return Ok(false);
 		}
 		if lookahead_pages >= DISCOVERY_LOOKAHEAD_PAGES {
-			return Ok(());
+			return Ok(true);
 		}
 		lookahead_pages += 1;
 	}
@@ -394,7 +619,7 @@ pub enum ClaimAttempt {
 	Skipped,
 }
 
-/// Phase 2 single-candidate claim transaction (ADR 0232): locks only `candidate.id`
+/// Phase 2 single-candidate claim transaction (ADR 0257): locks only `candidate.id`
 /// at `candidate.revision`, re-verifies domain `due()` (including the Tenant + Space
 /// placement admission boundary), and claims or repairs it without locking any other row.
 pub async fn claim_discovered(
@@ -445,9 +670,7 @@ pub async fn claim_discovered(
 	if eligible_at > now {
 		return Ok(ClaimAttempt::Skipped);
 	}
-	if aidash_domain::run_state::decode(m.phase, raw.pending.clone())
-		.is_ok_and(|(s, _)| s.failure_delivery())
-	{
+	if ends_elsewhere(&raw) {
 		return Ok(ClaimAttempt::Skipped);
 	}
 	let decoded = if unmet.is_empty() {
@@ -624,9 +847,7 @@ async fn lease_pass(
 				future_wait = true;
 				continue;
 			}
-			if aidash_domain::run_state::decode(m.phase, raw.pending.clone())
-				.is_ok_and(|(s, _)| s.failure_delivery())
-			{
+			if ends_elsewhere(&raw) {
 				continue;
 			}
 			let decoded = if unmet.is_empty() {

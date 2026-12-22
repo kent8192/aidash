@@ -21,7 +21,7 @@ impl Authorization {
 			.pool
 			.begin(&aidash_application::tenancy::TenancyScope::tenant(tenant)?)
 			.await?;
-		// Follow ADR 0231 order: AuthorizationBundles (140) -> AdvisoryNodeCreation (150) -> Registry (1300).
+		// Follow ADR 0256 order: AuthorizationBundles (140) -> AdvisoryNodeCreation (150) -> Registry (1300).
 		// Check the immutable `kind` without taking a Registry lock before deciding whether to lock Nodes.
 		Authorization::load(&mut tx, tenant).await?;
 		let model =

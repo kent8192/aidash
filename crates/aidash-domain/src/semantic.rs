@@ -195,7 +195,8 @@ impl EmbeddingInput<'_> {
 }
 
 fn image_reservation(media_type: &str, bytes: &[u8], text: usize) -> crate::Result<i64> {
-	crate::provider::image_token_allowance(bytes.len())
+	4096usize
+		.checked_add(bytes.len().div_ceil(256))
 		.and_then(|v| v.checked_add(media_type.len()))
 		.and_then(|v| v.checked_add(text))
 		.and_then(|v| v.checked_add(1024))

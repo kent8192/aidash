@@ -292,7 +292,12 @@ async fn background_journal_evidence_allows_worker_journal_inference_and_save_wr
 	// An accepted response takes the Run row lock that message admission
 	// shares; it must not wait on the evidence check's KEY SHARE either.
 	store
-		.save_run(&TEST_FIXTURE, &run, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.expect("an accepted response save must coexist with the evidence check");
 	lease.finish(Ok::<(), crate::Error>(())).await.unwrap();

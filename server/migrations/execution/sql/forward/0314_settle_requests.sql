@@ -5,7 +5,6 @@
 --
 -- Raw SQL (DDL the framework cannot express): tenant-scoped foreign keys and
 -- row level security.
-SET LOCAL aidash.scope = 'deployment';
 
 -- An arrival time the model leaves to the database.
 ALTER TABLE public.settle_requests ALTER COLUMN created_at SET DEFAULT CURRENT_TIMESTAMP;

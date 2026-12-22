@@ -87,12 +87,16 @@ pub(super) async fn transfer(
 			.to_owned();
 		let resource = crate::database::lock_order::LockResource::from_table(table)
 			.unwrap_or(crate::database::lock_order::LockResource::Nodes);
+		// The tables come in descriptor order. This reads no row, so a late one
+		// is never refused for a row lock.
+		let keys = vec![crate::database::lock_order::LockKey::All];
+		let behavior = crate::database::lock_order::late_in(target, resource, &keys).await?;
 		crate::database::lock_order::query_all(
 			target,
 			resource,
-			vec![crate::database::lock_order::LockKey::All],
+			keys,
 			crate::database::lock_order::LockMode::Update,
-			None,
+			behavior,
 			lock,
 			None,
 			None,

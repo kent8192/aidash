@@ -47,7 +47,8 @@ impl NativeForeignReads<'_> {
 				run: run.id,
 				source: run.home_node.clone(),
 				task: run.task_id,
-			},
+			}
+			.late(),
 		)
 		.await
 	}
@@ -133,7 +134,8 @@ impl ForeignRunReadScope for NativeForeignReads<'_> {
 				node: node.to_owned(),
 				source: source.to_owned(),
 				subject: subject.to_owned(),
-			},
+			}
+			.late(),
 		)
 		.await?;
 		row.map(|row| row.try_get("credential_id"))
@@ -180,7 +182,8 @@ impl ForeignRunReadScope for NativeForeignReads<'_> {
 				intent: serde_json::json!(d.inspection.generation),
 				credential: credential_id,
 				statuses: terminal_statuses.iter().map(|s| (*s).to_owned()).collect(),
-			},
+			}
+			.late(),
 			Some("metadata"),
 		)
 		.await?;

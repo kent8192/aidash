@@ -821,7 +821,11 @@ impl Access {
 		.into_iter()
 		.map(|entry| (entry.id, entry.version))
 		.collect();
-		if wanted.is_empty() {
+		// One preload reads them once, whichever of its loads comes first.
+		if self
+			.current_state_rows()
+			.is_some_and(|rows| wanted.is_subset(&rows.definitions.asked))
+		{
 			return Ok(());
 		}
 		let ids: BTreeSet<_> = wanted.iter().map(|(id, _)| id.as_str()).collect();
@@ -835,12 +839,18 @@ impl Access {
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.order_by(Alias::new("version"), reinhardt::query::Order::Asc)
 			.to_owned();
+		let keys = vec![crate::database::lock_order::LockKey::All];
+		let behavior = crate::database::lock_order::late(
+			self.tx.native_mut(),
+			crate::database::lock_order::LockResource::Registry,
+			&keys,
+		);
 		let entries: Vec<StateDefinition> = crate::database::lock_order::query_all(
 			self.tx.native_mut(),
 			crate::database::lock_order::LockResource::Registry,
-			vec![crate::database::lock_order::LockKey::All],
+			keys,
 			crate::database::lock_order::LockMode::Share,
-			None,
+			behavior,
 			query,
 			None,
 			None,
@@ -943,12 +953,18 @@ impl Access {
 				);
 			let rows: Vec<StateDocument> = if lock {
 				query.order_by(Alias::new("key"), reinhardt::query::Order::Asc);
+				let keys = vec![crate::database::lock_order::LockKey::All];
+				let behavior = crate::database::lock_order::late(
+					self.tx.native_mut(),
+					crate::database::lock_order::LockResource::MarketplaceInstallations,
+					&keys,
+				);
 				crate::database::lock_order::query_all(
 					self.tx.native_mut(),
 					crate::database::lock_order::LockResource::MarketplaceInstallations,
-					vec![crate::database::lock_order::LockKey::All],
+					keys,
 					crate::database::lock_order::LockMode::Share,
-					None,
+					behavior,
 					query,
 					None,
 					None,
@@ -1144,6 +1160,7 @@ impl Access {
 	/// Load the state window's Thread rows while retaining the usual live-node and lock checks.
 	pub(crate) async fn prepare_state_threads(&mut self, ids: &[Uuid]) -> Result<()> {
 		self.tx.current_threads();
+		// Events name their Threads in event order and more than once.
 		let ids: Vec<_> = ids
 			.iter()
 			.copied()
@@ -1151,10 +1168,17 @@ impl Access {
 				!self.tx.thread_nodes.contains_key(id)
 					|| !self.tx.thread_owners.contains_key(&(*id, true))
 			})
+			.collect::<BTreeSet<_>>()
+			.into_iter()
 			.collect();
 		if ids.is_empty() {
 			return Ok(());
 		}
+		let keys: Vec<_> = ids
+			.iter()
+			.copied()
+			.map(crate::database::lock_order::LockKey::Uuid)
+			.collect();
 		let (sql, values) = Query::select()
 			.columns(["id", "node"].map(Alias::new))
 			.from(Alias::new("threads"))
@@ -1194,15 +1218,17 @@ impl Access {
 			.and_where(Expr::col("thread_id").is_in(ids.iter().copied().map(Expr::value)))
 			.order_by(Alias::new("thread_id"), reinhardt::query::Order::Asc)
 			.to_owned();
+		let behavior = crate::database::lock_order::late(
+			self.tx.native_mut(),
+			crate::database::lock_order::LockResource::AuthorizationThreads,
+			&keys,
+		);
 		let owners: Vec<StateOwner> = crate::database::lock_order::query_all(
 			self.tx.native_mut(),
 			crate::database::lock_order::LockResource::AuthorizationThreads,
-			ids.iter()
-				.copied()
-				.map(crate::database::lock_order::LockKey::Uuid)
-				.collect(),
+			keys,
 			crate::database::lock_order::LockMode::Share,
-			None,
+			behavior,
 			query,
 			None,
 			None,
@@ -1629,12 +1655,18 @@ impl Access {
 				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 				.order_by(Alias::new("version"), reinhardt::query::Order::Asc)
 				.to_owned();
+			let keys = vec![crate::database::lock_order::LockKey::All];
+			let behavior = crate::database::lock_order::late(
+				self.tx.native_mut(),
+				crate::database::lock_order::LockResource::Registry,
+				&keys,
+			);
 			let entries: Vec<StateDefinition> = crate::database::lock_order::query_all(
 				self.tx.native_mut(),
 				crate::database::lock_order::LockResource::Registry,
-				vec![crate::database::lock_order::LockKey::All],
+				keys,
 				crate::database::lock_order::LockMode::Share,
-				None,
+				behavior,
 				query,
 				None,
 				None,
