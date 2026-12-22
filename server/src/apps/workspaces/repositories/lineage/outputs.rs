@@ -505,6 +505,32 @@ pub(crate) async fn last_space_file_in(
 	.await
 }
 
+/// The paths of `space_id` that Folds published after `seq`, or ever. A file may have
+/// its old content again and still be another one.
+pub(crate) async fn space_files_since(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space_id: Uuid,
+	seq: Option<i64>,
+) -> Result<BTreeSet<String>> {
+	let mut query = Query::select();
+	query
+		.distinct()
+		.expr(Expr::cust("payload->>'path'"))
+		.from(Alias::new("workspace_deliverable_lineage_events"))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::col("event_kind").eq(Expr::value(KIND_BINDING)))
+		.and_where(Expr::cust("payload->>'stage'").eq(Expr::value("space_file")))
+		.and_where(Expr::cust("payload->>'space_id'").eq(Expr::value(space_id.to_string())));
+	if let Some(seq) = seq {
+		query.and_where(Expr::col("seq").gt(Expr::value(seq)));
+	}
+	let paths: Vec<String> = native::query_scalar(&query.to_string(PostgresQueryBuilder))
+		.scalar_all(tx)
+		.await?;
+	Ok(paths.into_iter().collect())
+}
+
 /// For each file that a Task left as its Space Base has it, the binding of the last
 /// Fold that wrote its path before the Task took that Base.
 async fn base_files_in(

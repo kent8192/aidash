@@ -725,6 +725,36 @@ async fn a_kept_layer_follows_a_space_base_that_returned(#[future] database: Dat
 	);
 }
 
+/// A Task writes the content back that its Space Base had. That is the file it
+/// started from, unless others published the path since, also with that content.
+#[rstest::rstest]
+#[case::untouched(false)]
+#[case::published_since(true)]
+#[tokio::test]
+async fn a_fold_of_old_content_is_a_new_file_after_others_published_the_path(
+	#[future] database: DatabaseFixture,
+	#[case] others: bool,
+) {
+	let db = database.await;
+	let (url, _calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	let first = rig.task;
+	let [writer, second, third] = rig.more().await;
+	rig.fold(first, b"x").await;
+	rig.task = writer;
+	let placed = rig.place().await;
+	rig.run(&placed).await;
+	if others {
+		rig.fold(second, b"y").await;
+		rig.fold(third, b"x").await;
+	}
+	let before = rig.published().await;
+	rig.task = writer;
+	rig.stow(&[("work/shared/notes.txt", b"x")]).await;
+	rig.complete().await;
+	assert_eq!(rig.published().await > before, others);
+}
+
 /// A Layer whose Pod never started is Stowed without a copy: no Stint wrote
 /// to it, so its next incarnation starts fresh. Its Rebase and its Fold read
 /// the lowers and the patch, as for a Layer without a Pod, and never ask the
