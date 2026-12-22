@@ -237,6 +237,38 @@ impl RunDetailsScope for Scope<'_> {
 		}
 		Ok(())
 	}
+	async fn intervention(
+		&mut self,
+		id: Uuid,
+		local: bool,
+	) -> Result<Option<(aidash_domain::intervention::Summary, Option<String>)>> {
+		let tx = &mut **self.access.get().tx;
+		let Some(summary) =
+			crate::apps::execution::repositories::interventions::summaries(tx, &[id])
+				.await?
+				.remove(&id)
+		else {
+			return Ok(None);
+		};
+		let detail = if local {
+			crate::database::native::query_scalar::<String>(
+				&Query::select()
+					.column("detail")
+					.from("run_interventions")
+					.and_where(
+						Expr::col("intervention_id").eq(Expr::value(summary.intervention_id)),
+					)
+					.and_where(Expr::col("state").eq("open"))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(tx)
+			.await?
+			.filter(|s| !s.is_empty())
+		} else {
+			None
+		};
+		Ok(Some((summary, detail)))
+	}
 	async fn run_visible(&mut self, run: &RunInspection) -> Result<bool> {
 		self.access.get().run_visible(run).await.map_err(Into::into)
 	}

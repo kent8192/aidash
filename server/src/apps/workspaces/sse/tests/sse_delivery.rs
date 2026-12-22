@@ -15,7 +15,7 @@ use common::*;
 use futures_util::FutureExt;
 use futures_util::{StreamExt, stream::BoxStream};
 use http::Request;
-use reinhardt::query::{Alias, Expr, IntoIden, PostgresQueryBuilder, Query, SimpleExpr};
+use reinhardt::query::{Alias, Expr, IntoIden};
 use rstest::fixture;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -575,8 +575,6 @@ async fn global_stream_filters_revoked_threads_without_rewinding_on_restore(
 	drop((all, selected));
 	fixture.finish().await;
 }
-
-use reinhardt::query::QueryStatementBuilder as _;
 
 type SseFuture =
 	futures_util::future::Shared<futures_util::future::BoxFuture<'static, Arc<Fixture>>>;

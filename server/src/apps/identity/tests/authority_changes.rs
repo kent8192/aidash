@@ -12,9 +12,7 @@ use aidash_server::authorization::Authorization;
 use aidash_server::database::authority_change;
 use aidash_server::database::native::{Pool, Transaction};
 use endpoint_fixtures::{EndpointFixture, endpoint};
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use reinhardt::test::{APIClient, api_client_from_url};
 use rstest::rstest;
 use serde_json::{Value, json};

@@ -410,7 +410,7 @@ async fn replacement_owner_fences_previous_dispatch_and_adopts_sealed_files_with
 		&embedding,
 		&prepared,
 		work,
-		&std::sync::atomic::AtomicBool::new(false),
+		&Arc::new(std::sync::atomic::AtomicBool::new(false)),
 	)
 	.await
 	.unwrap();
@@ -578,7 +578,7 @@ async fn publication_revalidates_the_requester_and_search_checks_current_private
 		&config,
 		&prepared,
 		IndexWork::Personal(&request),
-		&std::sync::atomic::AtomicBool::new(false),
+		&Arc::new(std::sync::atomic::AtomicBool::new(false)),
 	)
 	.await
 	.unwrap();
@@ -757,8 +757,9 @@ async fn publication_nowait_contention_retries_within_deadline_and_recovers() {
 
 	// Transient 55P03 (NOWAIT share-lock refusal) and 40P01 recover within the
 	// bounded settlement policy.
+	let authorized = || async { Ok(()) };
 	let attempts = AtomicU32::new(0);
-	publish_with_retry(fast_policy(), |_deadline| {
+	publish_with_retry(fast_policy(), authorized, |(), _deadline| {
 		let attempt = attempts.fetch_add(1, Ordering::SeqCst);
 		async move {
 			match attempt {
@@ -779,7 +780,7 @@ async fn publication_nowait_contention_retries_within_deadline_and_recovers() {
 	// Persistent 55P03 stops once the policy budget or attempt cap expires and
 	// preserves SQLSTATE 55P03.
 	let attempts = AtomicU32::new(0);
-	let err = publish_with_retry(fast_policy(), |_deadline| {
+	let err = publish_with_retry(fast_policy(), authorized, |(), _deadline| {
 		attempts.fetch_add(1, Ordering::SeqCst);
 		async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "nowait busy")) }
 	})
@@ -790,7 +791,7 @@ async fn publication_nowait_contention_retries_within_deadline_and_recovers() {
 
 	// Lost commit reply (08007) stops immediately without blind retry.
 	let attempts = AtomicU32::new(0);
-	let err = publish_with_retry(fast_policy(), |_deadline| {
+	let err = publish_with_retry(fast_policy(), authorized, |(), _deadline| {
 		attempts.fetch_add(1, Ordering::SeqCst);
 		async {
 			Err(db_error(
@@ -807,7 +808,7 @@ async fn publication_nowait_contention_retries_within_deadline_and_recovers() {
 
 	// Non-retryable conflicts fail immediately without retrying.
 	let attempts = AtomicU32::new(0);
-	let err = publish_with_retry(fast_policy(), |_deadline| {
+	let err = publish_with_retry(fast_policy(), authorized, |(), _deadline| {
 		attempts.fetch_add(1, Ordering::SeqCst);
 		async { Err(Error::Conflict("Drive moved before publication".into())) }
 	})
@@ -815,6 +816,27 @@ async fn publication_nowait_contention_retries_within_deadline_and_recovers() {
 	.unwrap_err();
 	assert!(matches!(err, Error::Conflict(_)));
 	assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+	// Authority may take longer than the whole budget; it is checked again for
+	// each attempt and only the database work after it is timed.
+	let checks = AtomicU32::new(0);
+	publish_with_retry(
+		fast_policy(),
+		|| {
+			checks.fetch_add(1, Ordering::SeqCst);
+			async {
+				tokio::time::sleep(fast_policy().retry.budget * 2).await;
+				Ok(())
+			}
+		},
+		|(), deadline| async move {
+			assert!(!deadline.is_expired());
+			Ok(())
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(checks.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -889,6 +911,7 @@ async fn release_failure_preserves_generation_fence_and_defers_for_next_sweep() 
 		ReconciliationOutcome::DeferredForNextSweep {
 			fence: fence.clone(),
 			revocation_key: rev_key.clone(),
+			revoked: true,
 		}
 	);
 
@@ -914,6 +937,7 @@ async fn release_failure_preserves_generation_fence_and_defers_for_next_sweep() 
 		ReconciliationOutcome::DeferredForNextSweep {
 			fence: fence.clone(),
 			revocation_key: rev_key.clone(),
+			revoked: false,
 		}
 	);
 
@@ -1011,6 +1035,11 @@ async fn paid_partial_embedding_ledger_retains_lease_and_never_unsafely_releases
 	// explicit user approval resume immediately via the existing release path.
 	assert_eq!(
 		classify_post_plan_release(&provider_err, true, true),
+		PostPlanRelease::ReleasePreservingPaidLedger
+	);
+	// So does a refused send after an earlier claim's paid work.
+	assert_eq!(
+		classify_post_plan_release(&provider_err, false, true),
 		PostPlanRelease::ReleasePreservingPaidLedger
 	);
 

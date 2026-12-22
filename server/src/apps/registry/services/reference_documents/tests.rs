@@ -123,6 +123,7 @@ fn sample_claimed(until: chrono::DateTime<chrono::Utc>) -> Claimed {
 		},
 		media_type: "text/plain".into(),
 		waits: 1,
+		claim_id: uuid::Uuid::now_v7(),
 		claimed_until: until,
 	}
 }
@@ -271,80 +272,82 @@ async fn renewal_retries_transient_contention_and_preserves_claim_token() {
 	use std::sync::atomic::{AtomicU32, Ordering};
 
 	let now = chrono::Utc::now();
-	let initial_until = now + chrono::Duration::seconds(300);
 	let renewed_until = now + chrono::Duration::seconds(900);
 
-	// Fence generation tracks the claim token timestamp.
-	let initial_claimed = sample_claimed(initial_until);
-	let renewed_claimed = sample_claimed(renewed_until);
-	let initial_fence = extraction_records::attempt_fence(&initial_claimed);
-	let renewed_fence = extraction_records::attempt_fence(&renewed_claimed);
-	assert_ne!(initial_fence, renewed_fence);
+	// A renewal keeps the fence of its claim; another claim has another one.
+	let first = sample_claimed(now);
+	let mut renewed = first.clone();
+	renewed.claimed_until = renewed_until;
+	let other = sample_claimed(now);
+	let fence = extraction_records::attempt_fence(&first);
+	assert_eq!(fence, extraction_records::attempt_fence(&renewed));
+	assert_ne!(fence, extraction_records::attempt_fence(&other));
 	assert_ne!(
-		extraction_records::revocation_key(&initial_claimed),
-		extraction_records::revocation_key(&renewed_claimed)
+		extraction_records::revocation_key(&first),
+		extraction_records::revocation_key(&other)
 	);
 
 	// Transient 55P03 during renewal retries and returns the committed token.
 	let attempts = AtomicU32::new(0);
-	let action = renew_claim_with(
-		"refdoc_extract_renew",
-		fast_policy(),
-		initial_until,
-		now,
-		|_deadline| {
-			let attempt = attempts.fetch_add(1, Ordering::SeqCst);
-			async move {
-				if attempt == 0 {
-					Err(db_error(
-						"55P03",
-						DatabaseErrorKind::Timeout,
-						"lock timeout",
-					))
-				} else {
-					Ok(Some(renewed_until))
-				}
+	let action = renew_claim_with("refdoc_extract_renew", fast_policy(), |_deadline| {
+		let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+		async move {
+			if attempt == 0 {
+				Err(db_error(
+					"55P03",
+					DatabaseErrorKind::Timeout,
+					"lock timeout",
+				))
+			} else {
+				Ok(Some(renewed_until))
 			}
-		},
-	)
+		}
+	})
 	.await;
 	assert!(matches!(action, RenewAction::Continue(Some(until)) if until == renewed_until));
 	assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
-	// Exhausted contention while the lease is still valid keeps running with
-	// the existing token rather than abandoning the in-flight extraction.
-	let action = renew_claim_with(
-		"refdoc_extract_renew",
-		fast_policy(),
-		initial_until,
-		now,
-		|_deadline| async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) },
-	)
-	.await;
-	assert!(matches!(action, RenewAction::Continue(None)));
-
-	// Exhausted contention after lease expiry stops instead of extending an
-	// expired claim token.
-	let action = renew_claim_with(
-		"refdoc_extract_renew",
-		fast_policy(),
-		initial_until,
-		initial_until,
-		|_deadline| async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) },
-	)
-	.await;
-	assert!(matches!(action, RenewAction::StopError(error) if error.has_database_code("55P03")));
+	// Neither exhausted contention nor a lost reply abandons the extraction that
+	// is running, also past the end of its lease.
+	for error in [
+		("55P03", DatabaseErrorKind::Timeout),
+		("08007", DatabaseErrorKind::Connection),
+	] {
+		let action = renew_claim_with(
+			"refdoc_extract_renew",
+			fast_policy(),
+			|_deadline| async move { Err(db_error(error.0, error.1, "not confirmed")) },
+		)
+		.await;
+		assert!(matches!(action, RenewAction::Continue(None)), "{action:?}");
+	}
 
 	// A missing/stolen claim token stops the worker immediately.
-	let action = renew_claim_with(
-		"refdoc_extract_renew",
-		fast_policy(),
-		initial_until,
-		now,
-		|_deadline| async { Ok(None) },
-	)
+	let action = renew_claim_with("refdoc_extract_renew", fast_policy(), |_deadline| async {
+		Ok(None)
+	})
 	.await;
 	assert!(matches!(action, RenewAction::StopClaimLost));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_claim_is_looked_up_until_the_database_answers() {
+	let until = chrono::Utc::now() + chrono::Duration::seconds(600);
+	for (last, taken) in [
+		(RenewAction::Continue(Some(until)), Some(until)),
+		(RenewAction::StopClaimLost, None),
+	] {
+		let mut answers = vec![
+			last,
+			RenewAction::Continue(None),
+			RenewAction::Continue(None),
+		];
+		let confirmed = confirm_claim(|| std::future::ready(answers.pop().unwrap()))
+			.await
+			.unwrap();
+		assert_eq!(confirmed, taken);
+		assert!(answers.is_empty());
+	}
 }
 
 #[tokio::test]
@@ -399,6 +402,7 @@ async fn pre_dispatch_releases_safely_while_dispatched_retains_lease() {
 		ReconciliationOutcome::DeferredForNextSweep {
 			fence: fence.clone(),
 			revocation_key: rev_key.clone(),
+			revoked: true,
 		}
 	);
 
@@ -424,6 +428,7 @@ async fn pre_dispatch_releases_safely_while_dispatched_retains_lease() {
 		ReconciliationOutcome::DeferredForNextSweep {
 			fence: fence.clone(),
 			revocation_key: rev_key.clone(),
+			revoked: false,
 		}
 	);
 

@@ -633,10 +633,10 @@ async fn settle_saved_run(
 		.await?;
 	let event = if message.failed() {
 		run.state = RunState::Failed(TerminalState {});
-		"execution.failed"
+		aidash_domain::run_state::RunEventKind::Failed
 	} else {
 		run.state = RunState::Completed(TerminalState {});
-		"execution.completed"
+		aidash_domain::run_state::RunEventKind::Completed
 	};
 	f.store.save_run(scope, &run, token, event).await?;
 	Ok(true)
@@ -720,6 +720,10 @@ async fn stop_task(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 				task.revision,
 				task.owner.as_deref().unwrap_or("node-lifecycle"),
 				TaskStatus::Cancelled,
+				// The deleted Node takes its Tasks' authority with it.
+				&super::settlement::terminal::Ending::cancelled(
+					aidash_domain::settlement::CancelReason::AuthorityRevoked,
+				),
 			)
 			.await?;
 	}

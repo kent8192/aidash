@@ -14,7 +14,7 @@ pub(crate) struct Disclosure<'a, 'scope> {
 impl SemanticDisclosureScope for Disclosure<'_, '_> {
 	async fn unit(&mut self, id: Uuid, thread: Uuid) -> Result<Option<String>> {
 		match super::units::text(self.lease, id, thread).await {
-			Err(Error::Forbidden | Error::Conflict(_)) => Ok(None),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => Ok(None),
 			result => result.map_err(Into::into),
 		}
 	}
@@ -74,7 +74,7 @@ impl SemanticDisclosureScope for Disclosure<'_, '_> {
 			let row = crate::database::lock_order::queries::gateway_select_optional(
 				self.lease.tx(),
 				query,
-				crate::database::lock_order::GatewayLock::Message { id, thread },
+				crate::database::lock_order::GatewayLock::Message { id, thread }.late(),
 			)
 			.await?
 			.map(|row| <Message as crate::database::Record>::decode(&row))

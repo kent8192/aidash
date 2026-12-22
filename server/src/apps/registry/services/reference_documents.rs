@@ -396,8 +396,6 @@ enum RenewAction {
 async fn renew_claim_with<F, Fut>(
 	stage: &'static str,
 	policy: SettlementPolicy,
-	current_until: chrono::DateTime<chrono::Utc>,
-	now: chrono::DateTime<chrono::Utc>,
 	attempt: F,
 ) -> RenewAction
 where
@@ -407,16 +405,13 @@ where
 	match leased_settlement::retry_settlement(stage, policy, attempt).await {
 		Ok(Some(until)) => RenewAction::Continue(Some(until)),
 		Ok(None) => RenewAction::StopClaimLost,
-		Err(SettlementError::RetryExhausted {
-			error, attempts, ..
-		}) if now < current_until => {
-			tracing::warn!(
-				stage,
-				attempts,
-				%current_until,
-				%error,
-				"Reference Document claim renewal hit transient contention while lease remains active"
-			);
+		// The extraction goes on without a confirmed renewal. Only another worker's
+		// claim ends it, and that is what the next answer tells.
+		Err(
+			SettlementError::RetryExhausted { error, .. }
+			| SettlementError::AmbiguousCommit { error, .. },
+		) => {
+			tracing::warn!(stage, %error, "Reference Document claim renewal is not confirmed");
 			RenewAction::Continue(None)
 		}
 		Err(error) => RenewAction::StopError(error.into_error()),
@@ -459,7 +454,7 @@ where
 			attempts,
 		}) => {
 			let reason = RetentionReason::from_state_without_revocation(dispatch_state);
-			tracing::warn!(
+			tracing::debug!(
 				stage = "refdoc_extract_store",
 				attempts,
 				commit_outcome = ?outcome,
@@ -479,7 +474,7 @@ where
 			attempts,
 		}) => {
 			let reason = RetentionReason::OutcomeUnknownAfterCrash;
-			tracing::warn!(
+			tracing::debug!(
 				stage = "refdoc_extract_store",
 				attempts,
 				commit_outcome = ?outcome,
@@ -510,6 +505,104 @@ where
 	}
 }
 
+/// How long a deferred result waits before it is saved again: at first, and at
+/// most. Even the longest is shorter than the wait before a lapsed extraction is
+/// taken up again, so a result that can be saved is saved first.
+const STORE_PAUSE: Duration = Duration::from_secs(1);
+const STORE_PAUSE_MAX: Duration = Duration::from_secs(10);
+
+/// Try to extend `claimed`'s claim by a whole lease.
+async fn try_renew(store: &Store, claimed: &Claimed) -> RenewAction {
+	let until = chrono::Utc::now() + chrono::Duration::seconds(LEASE_SECONDS);
+	renew_claim_with(
+		"refdoc_extract_renew",
+		SETTLE_POLICY,
+		|deadline| async move {
+			store
+				.pool
+				.atomic(&MAINTENANCE, async |tx| {
+					extraction_records::renew_with_deadline(tx, &deadline, claimed, until).await
+				})
+				.await
+		},
+	)
+	.await
+}
+
+/// Renew `claimed`'s claim. `false` once the row no longer waits for it.
+async fn renew_claim(store: &Store, claimed: &mut Claimed) -> Result<bool> {
+	match try_renew(store, claimed).await {
+		RenewAction::Continue(Some(until)) => {
+			claimed.claimed_until = until;
+			Ok(true)
+		}
+		RenewAction::Continue(None) => Ok(true),
+		RenewAction::StopClaimLost => Ok(false),
+		RenewAction::StopError(error) => Err(error),
+	}
+}
+
+/// Try once to save what the extraction settled to.
+async fn save_settlement(
+	store: &Store,
+	tenant: &TenancyScope,
+	claimed: &Claimed,
+	prepared: &PreparedSettlement,
+) -> Result<StorageOutcome> {
+	// External extraction returned a result; never release the claim as
+	// unexecuted if saving the result hits contention or an ambiguous commit.
+	store_settlement_with(
+		AttemptState::ResponseObtainedReceiptPending,
+		SETTLE_POLICY,
+		move |deadline| async move {
+			store
+				.pool
+				.atomic(tenant, async |tx| match prepared {
+					PreparedSettlement::Ready {
+						size,
+						sha256,
+						bytes,
+						details,
+					} => {
+						extraction_records::ready_with_deadline(
+							tx, &deadline, claimed, *size, sha256, bytes, details,
+						)
+						.await
+					}
+					PreparedSettlement::Failed(reason) => {
+						extraction_records::unfinished_with_deadline(
+							tx, &deadline, claimed, reason, false,
+						)
+						.await
+					}
+					PreparedSettlement::Retry(reason) => {
+						extraction_records::unfinished_with_deadline(
+							tx, &deadline, claimed, reason, true,
+						)
+						.await
+					}
+				})
+				.await
+		},
+		move |deadline| async move {
+			store
+				.pool
+				.atomic(tenant, async |tx| {
+					extraction_records::unfinished_with_deadline(
+						tx,
+						&deadline,
+						claimed,
+						"storage_unavailable",
+						true,
+					)
+					.await
+				})
+				.await
+		},
+	)
+	.await
+}
+
 async fn release_claim_with<RevokeFn, RevokeFut, ReleaseFn, ReleaseFut>(
 	fence: AttemptFence,
 	revocation_key: String,
@@ -524,79 +617,47 @@ where
 	ReleaseFn: FnMut(PreDispatchProof, SettlementDeadline) -> ReleaseFut,
 	ReleaseFut: Future<Output = Result<ReleaseApplyOutcome>>,
 {
-	let revoke_retry_exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let exhausted_flag = revoke_retry_exhausted.clone();
-	let result = leased_settlement::reconcile_unpaid_release(
+	leased_settlement::reconcile_unpaid_release(
 		"refdoc_extract_release",
-		fence.clone(),
-		revocation_key.clone(),
+		fence,
+		revocation_key,
 		dispatch_state,
 		OutcomeInquirySupport::Unsupported,
 		policy,
-		|_fence| async move {
-			match leased_settlement::retry_settlement(
-				"refdoc_extract_revoke",
-				policy,
-				atomic_revoke,
-			)
-			.await
-			{
-				Ok(decision) => Ok(decision),
-				Err(SettlementError::RetryExhausted { error, .. }) => {
-					exhausted_flag.store(true, std::sync::atomic::Ordering::Release);
-					Err(error)
-				}
-				Err(other) => Err(other.into_error()),
-			}
-		},
+		atomic_revoke,
 		apply_release,
 	)
-	.await;
-	match result {
-		Ok(outcome) => Ok(outcome),
-		Err(error) if revoke_retry_exhausted.load(std::sync::atomic::Ordering::Acquire) => {
-			tracing::debug!(
-				stage = "refdoc_extract_revoke",
-				subject = %fence.subject_id(),
-				generation = fence.generation(),
-				%revocation_key,
-				%error,
-				"deferring fenced Reference Document revocation to next sweep"
-			);
-			Ok(ReconciliationOutcome::DeferredForNextSweep {
-				fence,
-				revocation_key,
-			})
-		}
-		Err(error) => Err(error),
-	}
+	.await
 }
 
 async fn release_unexecuted_claim(store: &Store, claimed: &Claimed, dispatch_state: AttemptState) {
 	let fence = extraction_records::attempt_fence(claimed);
 	let revocation_key = extraction_records::revocation_key(claimed);
-	let outcome = release_claim_with(
-		fence,
-		revocation_key,
-		dispatch_state,
-		SETTLE_POLICY,
-		|deadline| async move {
-			store
-				.pool
-				.atomic(&MAINTENANCE, async |tx| {
-					extraction_records::revoke_never_dispatched(tx, &deadline, claimed).await
-				})
-				.await
-		},
-		|proof, deadline| async move {
-			store
-				.pool
-				.atomic(&MAINTENANCE, async |tx| {
-					extraction_records::release_fenced(tx, &deadline, claimed, &proof).await
-				})
-				.await
-		},
-	)
+	let lease = Duration::from_secs(LEASE_SECONDS.unsigned_abs());
+	let outcome = leased_settlement::reconcile_until_expiry(lease, || {
+		release_claim_with(
+			fence.clone(),
+			revocation_key.clone(),
+			dispatch_state,
+			SETTLE_POLICY,
+			move |deadline| async move {
+				store
+					.pool
+					.atomic(&MAINTENANCE, async |tx| {
+						extraction_records::revoke_never_dispatched(tx, &deadline, claimed).await
+					})
+					.await
+			},
+			move |proof, deadline| async move {
+				store
+					.pool
+					.atomic(&MAINTENANCE, async |tx| {
+						extraction_records::release_fenced(tx, &deadline, claimed, &proof).await
+					})
+					.await
+			},
+		)
+	})
 	.await;
 	match outcome {
 		Ok(
@@ -623,28 +684,90 @@ async fn release_unexecuted_claim(store: &Store, claimed: &Claimed, dispatch_sta
 	}
 }
 
+/// Claim one waiting extraction, or `None` when nothing waits.
+///
+/// The claim's ID and row are known before its COMMIT is sent. When the reply is
+/// lost, renewing that claim tells whether it took effect: the renewal waits for a
+/// COMMIT that is still running, and matches only the same ID. So a slow COMMIT
+/// never leaves a claim behind that would lapse as a failed extraction.
+async fn claim_next(store: &Store) -> Result<Option<Claimed>> {
+	let lease = chrono::Duration::seconds(LEASE_SECONDS);
+	loop {
+		let claim_id = uuid::Uuid::now_v7();
+		let asked = std::sync::Mutex::new(None::<Claimed>);
+		let asked_ref = &asked;
+		let next = leased_settlement::retry_settlement(
+			"refdoc_extract_claim",
+			SETTLE_POLICY,
+			|deadline| async move {
+				store
+					.pool
+					.atomic(&MAINTENANCE, async |tx| {
+						let next =
+							extraction_records::claim_with_deadline(tx, &deadline, claim_id, lease)
+								.await?;
+						*asked_ref
+							.lock()
+							.unwrap_or_else(std::sync::PoisonError::into_inner) = match &next {
+							extraction_records::Next::Claimed(claimed) => Some(claimed.clone()),
+							_ => None,
+						};
+						Ok(next)
+					})
+					.await
+			},
+		)
+		.await;
+		match next {
+			Ok(extraction_records::Next::Claimed(claimed)) => return Ok(Some(claimed)),
+			Ok(extraction_records::Next::Lapsed) => {}
+			Ok(extraction_records::Next::None) => return Ok(None),
+			Err(SettlementError::AmbiguousCommit { error, .. }) => {
+				let asked = asked
+					.into_inner()
+					.unwrap_or_else(std::sync::PoisonError::into_inner);
+				// The count of a lapsed claim is complete by itself.
+				let Some(mut claimed) = asked else {
+					return Err(error);
+				};
+				if let Some(until) = confirm_claim(|| try_renew(store, &claimed)).await? {
+					claimed.claimed_until = until;
+					return Ok(Some(claimed));
+				}
+			}
+			Err(error) => return Err(error.into_error()),
+		}
+	}
+}
+
+/// Ask with `renew` until the database says whether a claim took effect, and
+/// return its new end if it did.
+async fn confirm_claim<Renewed>(
+	mut renew: impl FnMut() -> Renewed,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>>
+where
+	Renewed: Future<Output = RenewAction>,
+{
+	let mut pause = STORE_PAUSE;
+	loop {
+		match renew().await {
+			RenewAction::Continue(Some(until)) => return Ok(Some(until)),
+			RenewAction::StopClaimLost => return Ok(None),
+			RenewAction::StopError(error) => return Err(error),
+			RenewAction::Continue(None) => {}
+		}
+		tokio::time::sleep(pause).await;
+		pause = pause.saturating_mul(2).min(STORE_PAUSE_MAX);
+	}
+}
+
 /// Claim one waiting extraction, run it holding the claim, and store what it
 /// settled to. `false` when nothing waits.
 pub async fn work_once(
 	store: &Store,
 	extract: impl AsyncFnOnce(&Claimed) -> Attempt,
 ) -> Result<bool> {
-	let lease = chrono::Duration::seconds(LEASE_SECONDS);
-	let Some(mut claimed) = leased_settlement::retry_settlement(
-		"refdoc_extract_claim",
-		SETTLE_POLICY,
-		|deadline| async move {
-			store
-				.pool
-				.atomic(&MAINTENANCE, async |tx| {
-					extraction_records::claim_with_deadline(tx, &deadline, lease).await
-				})
-				.await
-		},
-	)
-	.await
-	.map_err(SettlementError::into_error)?
-	else {
+	let Some(mut claimed) = claim_next(store).await? else {
 		return Ok(false);
 	};
 	let dispatch_state = AttemptState::ReservedNeverDispatched;
@@ -653,8 +776,11 @@ pub async fn work_once(
 	let tenant = match TenancyScope::tenant(&claimed.tenant) {
 		Ok(scope) => scope,
 		Err(error) => {
-			release_unexecuted_claim(store, &claimed, dispatch_state).await;
-			return Err(error);
+			let store = store.clone();
+			tokio::spawn(async move {
+				release_unexecuted_claim(&store, &claimed, dispatch_state).await;
+			});
+			return Err(error.into());
 		}
 	};
 	let held = claimed.clone();
@@ -666,45 +792,13 @@ pub async fn work_once(
 		tokio::select! {
 			attempt = &mut running => break attempt,
 			_ = renew.tick() => {
-				let snapshot = claimed.clone();
-				let action = renew_claim_with(
-					"refdoc_extract_renew",
-					SETTLE_POLICY,
-					claimed.claimed_until,
-					chrono::Utc::now(),
-					|deadline| {
-						let snapshot = snapshot.clone();
-						async move {
-							store
-								.pool
-								.atomic(&MAINTENANCE, async |tx| {
-									extraction_records::renew_with_deadline(
-										tx, &deadline, &snapshot, lease,
-									)
-									.await
-								})
-								.await
-						}
-					},
-				)
-				.await;
-				match action {
-					RenewAction::Continue(Some(until)) => {
-						claimed.claimed_until = until;
-					}
-					RenewAction::Continue(None) => {}
-					RenewAction::StopClaimLost => {
-						// Another worker took it over; its result counts.
-						return Ok(true);
-					}
-					RenewAction::StopError(error) => return Err(error),
+				if !renew_claim(store, &mut claimed).await? {
+					// Another worker claimed it, or it was cancelled.
+					return Ok(true);
 				}
 			}
 		}
 	};
-	// External extraction returned a result; never release the claim as
-	// unexecuted if saving the result hits contention or an ambiguous commit.
-	let dispatch_state = AttemptState::ResponseObtainedReceiptPending;
 	let settled = settle(attempt);
 	let prepared = match prepare_settlement(settled) {
 		Ok(prepared) => prepared,
@@ -736,88 +830,42 @@ pub async fn work_once(
 			return Ok(true);
 		}
 	};
-	let prepared_ref = &prepared;
-	let claimed_ref = &claimed;
-	let tenant_ref = &tenant;
-	let outcome = store_settlement_with(
-		dispatch_state,
-		SETTLE_POLICY,
-		|deadline| async move {
-			store
-				.pool
-				.atomic(tenant_ref, async |tx| match prepared_ref {
-					PreparedSettlement::Ready {
-						size,
-						sha256,
-						bytes,
-						details,
-					} => {
-						extraction_records::ready_with_deadline(
-							tx,
-							&deadline,
-							claimed_ref,
-							*size,
-							sha256,
-							bytes,
-							details,
-						)
-						.await
-					}
-					PreparedSettlement::Failed(reason) => {
-						extraction_records::unfinished_with_deadline(
-							tx,
-							&deadline,
-							claimed_ref,
-							reason,
-							false,
-						)
-						.await
-					}
-					PreparedSettlement::Retry(reason) => {
-						extraction_records::unfinished_with_deadline(
-							tx,
-							&deadline,
-							claimed_ref,
-							reason,
-							true,
-						)
-						.await
-					}
-				})
-				.await
-		},
-		|deadline| async move {
-			store
-				.pool
-				.atomic(tenant_ref, async |tx| {
-					extraction_records::unfinished_with_deadline(
-						tx,
-						&deadline,
-						claimed_ref,
-						"storage_unavailable",
-						true,
-					)
-					.await
-				})
-				.await
-		},
-	)
-	.await?;
-	match outcome {
-		StorageOutcome::Stored
-		| StorageOutcome::FenceLost
-		| StorageOutcome::RecordedStorageUnavailable => Ok(true),
-		StorageOutcome::DeferredRetainLease {
+	// The result is kept, and saving it is tried again, until the row no longer
+	// waits for it: only a worker that stopped leaves its claim to lapse as a
+	// failed extraction (#2016). The claim is renewed meanwhile, so nobody else
+	// repeats an extraction that is only waiting to be saved.
+	let deferred = std::time::Instant::now();
+	let mut reported = None::<std::time::Instant>;
+	let mut pause = STORE_PAUSE;
+	loop {
+		let StorageOutcome::DeferredRetainLease {
 			error,
 			outcome,
 			reason,
-		} => {
-			tracing::debug!(
+		} = save_settlement(store, &tenant, &claimed, &prepared).await?
+		else {
+			return Ok(true);
+		};
+		if reported.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
+			reported = Some(std::time::Instant::now());
+			tracing::warn!(
+				agent = %claimed.agent_id,
+				version = %claimed.agent_version,
+				document_index = claimed.document_index,
+				waited_seconds = deferred.elapsed().as_secs(),
 				commit_outcome = ?outcome,
 				retention_reason = reason.as_str(),
-				"leaving Reference Document claim retained for reconciliation"
+				%error,
+				"a Reference Document extraction waits to be saved"
 			);
-			Err(error)
+		}
+		tokio::time::sleep(pause).await;
+		pause = pause.saturating_mul(2).min(STORE_PAUSE_MAX);
+		let ends = claimed.claimed_until - chrono::Utc::now();
+		if ends < chrono::Duration::seconds(LEASE_SECONDS / 2)
+			&& !renew_claim(store, &mut claimed).await?
+		{
+			return Ok(true);
 		}
 	}
 }

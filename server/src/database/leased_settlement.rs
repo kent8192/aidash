@@ -16,8 +16,12 @@
 #![allow(dead_code)] // PRs 8–10 migrate leased workflow callers onto this module (#2016).
 
 use crate::{Error, Result};
+use aidash_application::repeats::{Repeats, Report};
 use reinhardt::db::backends::TransactionExecutor;
-use std::time::Duration;
+use std::{
+	sync::{LazyLock, Mutex},
+	time::Duration,
+};
 use uuid::Uuid;
 
 /// Default short settlement retry policy (matching `work_queues/judge.rs`).
@@ -642,6 +646,17 @@ impl SettlementDeadline {
 		self.deadline
 	}
 
+	/// The stricter of two limits, for a settlement inside another one.
+	fn within(self, outer: Option<Self>) -> Self {
+		match outer {
+			Some(outer) if outer.deadline < self.deadline => Self {
+				deadline: outer.deadline,
+				..self
+			},
+			_ => self,
+		}
+	}
+
 	pub(crate) fn remaining(&self) -> Duration {
 		self.remaining_at(tokio::time::Instant::now())
 	}
@@ -707,6 +722,27 @@ impl SettlementDeadline {
 	}
 }
 
+tokio::task_local! {
+	static ACTIVE: SettlementDeadline;
+}
+
+/// The deadline of the settlement attempt this task is running, if any. The
+/// database layer applies it to every connection wait and statement of the
+/// attempt and to the lock waits of each transaction it opens, so an attempt
+/// cannot outlive its budget in a step that was not given the deadline (#2016). A
+/// COMMIT is not sent once the time is over. The answer to a COMMIT or ROLLBACK
+/// that was sent has a limit of its own, and a COMMIT not answered within that has
+/// an unknown outcome (`08007`).
+pub(crate) fn active() -> Option<SettlementDeadline> {
+	ACTIVE.try_with(|deadline| *deadline).ok()
+}
+
+/// Give a transaction that outlives its settlement attempt the lock waits of an
+/// ordinary transaction again. Call it before returning the open transaction.
+pub(crate) async fn detach(tx: &mut dyn TransactionExecutor) -> Result<()> {
+	super::authority_change::set_local(tx, "lock_timeout", super::scope::lock_timeout()).await
+}
+
 /// Restores the enclosing transaction's `lock_timeout` after a successful lock
 /// acquisition while leaving failed transactions untouched so the original
 /// SQLSTATE (e.g. `55P03`) is never masked by `25P02`.
@@ -746,8 +782,8 @@ pub(crate) enum CommitOutcome {
 	/// Commit reply was lost (`08007`). Outcome is unknown; never retry blindly
 	/// or release/re-dispatch external work before reconciling durable receipts.
 	UnknownLostReply,
-	/// Rollback could not be confirmed (`event_rollback_unconfirmed`). Locks or
-	/// side effects may not be cleanly released.
+	/// Rollback could not be confirmed (`event_rollback_unconfirmed`,
+	/// `transaction_rollback_unconfirmed`). Locks may still be held.
 	RollbackUnconfirmed,
 	/// Non-transient failure unrelated to lost commit replies.
 	Failed,
@@ -756,7 +792,9 @@ pub(crate) enum CommitOutcome {
 pub(crate) fn classify_commit_outcome(error: &Error) -> CommitOutcome {
 	if error.has_database_code("08007") {
 		CommitOutcome::UnknownLostReply
-	} else if error.has_database_code("event_rollback_unconfirmed") {
+	} else if error.has_database_code("event_rollback_unconfirmed")
+		|| error.has_database_code(super::limits::UNCONFIRMED_ROLLBACK_CODE)
+	{
 		CommitOutcome::RollbackUnconfirmed
 	} else if super::retry::is_transient(error) {
 		CommitOutcome::ConfirmedRollback
@@ -846,8 +884,10 @@ impl From<SettlementError> for Error {
 /// delegating backoff, jitter, and SQLSTATE preservation to
 /// [`super::retry::transient_bounded`].
 ///
-/// Lost commit replies (`08007`) and unconfirmed rollbacks stop immediately as
-/// [`SettlementError::AmbiguousCommit`] without retrying.
+/// A lost commit reply (`08007`) and an unconfirmed rollback of the event
+/// publication stop immediately as [`SettlementError::AmbiguousCommit`]. A
+/// transaction that lost its connection before COMMIT was sent
+/// (`transaction_rollback_unconfirmed`) may be tried again within the budget.
 pub(crate) async fn retry_settlement<T, Attempt, Fut>(
 	stage: &'static str,
 	policy: SettlementPolicy,
@@ -860,21 +900,31 @@ where
 	let started = tokio::time::Instant::now();
 	let mut attempts = 0_u32;
 	let mut last_deadline: Option<tokio::time::Instant> = None;
+	let refused = std::sync::Mutex::new(None);
+	let refused = &refused;
 	let result = super::retry::transient_bounded(stage, policy.retry, |raw_deadline| {
 		attempts = attempts.saturating_add(1);
 		let deadline = SettlementDeadline::from_instant(
 			raw_deadline,
 			policy.lock_reserve,
 			policy.max_lock_timeout,
-		);
+		)
+		.within(active());
 		last_deadline = Some(deadline.deadline());
-		let future = attempt(deadline);
+		// Only an attempt that follows a refusal is a retry.
+		if let Some(reason) = take(refused) {
+			record_retry(stage, reason);
+		}
+		let future = ACTIVE.scope(deadline, attempt(deadline));
 		async move {
 			let outcome = future.await;
 			if let Err(error) = &outcome
 				&& super::retry::is_transient(error)
 			{
-				record_retry(stage, super::retry::transient_reason(error));
+				*refused
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner) =
+					Some(super::retry::transient_reason(error));
 			}
 			outcome
 		}
@@ -911,10 +961,12 @@ where
 								.saturating_duration_since(tokio::time::Instant::now())
 								.as_millis() == 0
 						});
-					if deadline_hit {
-						record_retry(stage, "deadline_exceeded");
-					}
-					record_outcome(stage, "retry_exhausted", elapsed);
+					let label = if deadline_hit {
+						"deadline_exceeded"
+					} else {
+						"retry_exhausted"
+					};
+					record_outcome(stage, label, elapsed);
 					Err(SettlementError::RetryExhausted {
 						error,
 						outcome,
@@ -928,6 +980,127 @@ where
 			}
 		}
 	}
+}
+
+/// [`retry_settlement`] for attempts that first need work the short budget
+/// cannot cover, such as an authority check that asks another Node. Each
+/// attempt prepares anew, and only the time after its preparation counts.
+pub(crate) async fn retry_prepared<T, Prepared, Prepare, PrepareFut, Attempt, Fut>(
+	stage: &'static str,
+	policy: SettlementPolicy,
+	mut prepare: Prepare,
+	mut attempt: Attempt,
+) -> std::result::Result<T, SettlementError>
+where
+	Prepare: FnMut() -> PrepareFut,
+	PrepareFut: Future<Output = Result<Prepared>>,
+	Attempt: FnMut(Prepared, SettlementDeadline) -> Fut,
+	Fut: Future<Output = Result<T>>,
+{
+	let mut once = policy;
+	once.retry.max_attempts = 1;
+	let mut pause = policy.retry.first;
+	let mut attempts = 0_u32;
+	loop {
+		attempts = attempts.saturating_add(1);
+		let (error, outcome) = match prepare().await {
+			Ok(prepared) => {
+				let mut prepared = Some(prepared);
+				let started = tokio::time::Instant::now();
+				let settled = retry_settlement(stage, once, |deadline| {
+					let prepared = prepared
+						.take()
+						.expect("a single attempt takes its preparation once");
+					attempt(prepared, deadline)
+				})
+				.await;
+				once.retry.budget = once.retry.budget.saturating_sub(started.elapsed());
+				match settled {
+					Err(SettlementError::RetryExhausted { error, outcome, .. }) => (error, outcome),
+					other => return other,
+				}
+			}
+			Err(error) if super::retry::is_transient(&error) => {
+				(error, CommitOutcome::ConfirmedRollback)
+			}
+			Err(error) => return Err(SettlementError::NonRetryable { error, attempts }),
+		};
+		if attempts as usize >= policy.retry.max_attempts || once.retry.budget <= pause {
+			return Err(SettlementError::RetryExhausted {
+				error,
+				outcome,
+				attempts,
+			});
+		}
+		tokio::time::sleep(pause).await;
+		once.retry.budget -= pause;
+		pause = pause.saturating_mul(2).min(policy.retry.cap);
+	}
+}
+
+/// How long an obtained result waits before it is saved again.
+const PERSIST_PAUSE: Duration = Duration::from_millis(250);
+
+/// Save the result of finished external work, trying again until `window` has
+/// passed. The work behind the result is paid for and must not run a second
+/// time (ADR 0233 §1), so contention, an outage and a lost commit reply all
+/// repeat the save. `attempt` must accept that an earlier try already stored it.
+pub(crate) async fn persist_result<T, Attempt, Fut>(
+	stage: &'static str,
+	policy: SettlementPolicy,
+	window: Duration,
+	mut attempt: Attempt,
+) -> Result<T>
+where
+	Attempt: FnMut(SettlementDeadline) -> Fut,
+	Fut: Future<Output = Result<T>>,
+{
+	let until = tokio::time::Instant::now() + window;
+	loop {
+		match retry_settlement(stage, policy, &mut attempt).await {
+			Ok(value) => return Ok(value),
+			Err(
+				SettlementError::RetryExhausted { .. } | SettlementError::AmbiguousCommit { .. },
+			) if tokio::time::Instant::now() + PERSIST_PAUSE < until => {
+				tokio::time::sleep(PERSIST_PAUSE).await;
+			}
+			Err(error) => return Err(error.into_error()),
+		}
+	}
+}
+
+/// How often a holder returns to a release that contention deferred.
+const RECONCILE_PAUSE: Duration = Duration::from_millis(500);
+
+/// Repeat a deferred release until it settles or its lease has expired. The
+/// holder of an unexecuted attempt is the only one who can tell it from a
+/// working one, so it sweeps its own release instead of leaving the lease to
+/// expire (ADR 0233 §2.3). After a crash the lease still expires by itself.
+pub(crate) async fn reconcile_until_expiry<Pass, Fut>(
+	lease: Duration,
+	mut pass: Pass,
+) -> Result<ReconciliationOutcome>
+where
+	Pass: FnMut() -> Fut,
+	Fut: Future<Output = Result<ReconciliationOutcome>>,
+{
+	let until = tokio::time::Instant::now() + lease;
+	loop {
+		let outcome = pass().await?;
+		if !matches!(outcome, ReconciliationOutcome::DeferredForNextSweep { .. })
+			|| tokio::time::Instant::now() + RECONCILE_PAUSE >= until
+		{
+			return Ok(outcome);
+		}
+		tokio::time::sleep(RECONCILE_PAUSE).await;
+	}
+}
+
+fn take(refused: &std::sync::Mutex<Option<&'static str>>) -> Option<&'static str> {
+	refused
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.take()
 }
 
 /// Outcome returned by the workflow's fenced release transaction.
@@ -951,11 +1124,13 @@ pub(crate) enum ReconciliationOutcome {
 		fence: AttemptFence,
 		reason: RetentionReason,
 	},
-	/// Transient contention prevented releasing inside the short retry budget;
-	/// the durable revocation stays persisted so the next sweep completes it.
+	/// Transient contention used up the short budget. With `revoked` the durable
+	/// revocation is persisted and only the release is left; without it dispatch
+	/// authority may still stand, so the next sweep starts from the revocation.
 	DeferredForNextSweep {
 		fence: AttemptFence,
 		revocation_key: String,
+		revoked: bool,
 	},
 	/// Automatic re-dispatch is forbidden for an outcome-unknown attempt whose
 	/// provider cannot answer inquiries; escalate to an explicit Intervention.
@@ -1016,6 +1191,7 @@ where
 			Ok(ReconciliationOutcome::DeferredForNextSweep {
 				fence: proof.fence().clone(),
 				revocation_key: proof.revocation_key().to_owned(),
+				revoked: true,
 			})
 		}
 		Err(SettlementError::AmbiguousCommit { error, .. })
@@ -1026,14 +1202,30 @@ where
 	}
 }
 
+/// A sweep meets the same escalated attempt on every pass (ADR 0195: a repeated
+/// warning is keyed). A new generation is a new attempt and logs in full.
+fn repeated_escalation(stage: &'static str, fence: &AttemptFence) -> Report {
+	static SEEN: LazyLock<Mutex<Repeats>> = LazyLock::new(Default::default);
+	SEEN.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.failed(
+			stage,
+			&format!("{}:{}", fence.subject_id(), fence.generation()),
+			std::time::Instant::now(),
+		)
+}
+
 /// Reconcile an unpaid leased attempt safely (ADR 0233 §1 & §2.3):
 /// 1. Escalate dispatched/outcome-unknown attempts without outcome inquiry to
 ///    explicit Intervention without ever calling `atomic_revoke` or `apply_release`.
 /// 2. Retain any non-`ReservedNeverDispatched` attempt without releasing.
 /// 3. For `ReservedNeverDispatched`, atomically verify and persist revocation
 ///    to mint a [`PreDispatchProof`], then run a bounded fenced release.
-/// 4. If immediate release hits transient contention (e.g. `55P03`), preserve
-///    the durable revocation and return `DeferredForNextSweep`.
+/// 4. If either step hits transient contention (e.g. `55P03`) past the budget,
+///    return `DeferredForNextSweep`, which says whether the revocation stands.
+///
+/// Revocation and release share the one budget of `policy`, so a slow revocation
+/// leaves less time for the release and never opens a second budget.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reconcile_unpaid_release<RevokeFn, RevokeFut, ReleaseFn, ReleaseFut>(
 	stage: &'static str,
@@ -1042,11 +1234,11 @@ pub(crate) async fn reconcile_unpaid_release<RevokeFn, RevokeFut, ReleaseFn, Rel
 	state: AttemptState,
 	inquiry: OutcomeInquirySupport,
 	policy: SettlementPolicy,
-	atomic_revoke: RevokeFn,
+	mut atomic_revoke: RevokeFn,
 	apply_release: ReleaseFn,
 ) -> Result<ReconciliationOutcome>
 where
-	RevokeFn: FnOnce(AttemptFence) -> RevokeFut,
+	RevokeFn: FnMut(SettlementDeadline) -> RevokeFut,
 	RevokeFut: Future<Output = Result<RevocationDecision>>,
 	ReleaseFn: FnMut(PreDispatchProof, SettlementDeadline) -> ReleaseFut,
 	ReleaseFut: Future<Output = Result<ReleaseApplyOutcome>>,
@@ -1054,19 +1246,74 @@ where
 	if let Escalation::Intervention(reason) = evaluate_crash_recovery(state, inquiry) {
 		record_release_decision(stage, "escalated_intervention", reason.as_str());
 		record_reconcile(stage, "retained");
-		tracing::warn!(
-			stage,
-			subject = %fence.subject_id(),
-			generation = fence.generation(),
-			state = state.as_str(),
-			reason = reason.as_str(),
-			"escalating outcome-unknown leased attempt to intervention without re-dispatch"
-		);
+		let subject = fence.subject_id();
+		let generation = fence.generation();
+		match repeated_escalation(stage, &fence) {
+			Report::First => tracing::warn!(
+				stage,
+				%subject,
+				generation,
+				state = state.as_str(),
+				reason = reason.as_str(),
+				"escalating outcome-unknown leased attempt to intervention without re-dispatch"
+			),
+			Report::Summary { repeats, since } => tracing::warn!(
+				stage,
+				%subject,
+				generation,
+				repeats,
+				seconds = since.as_secs(),
+				reason = reason.as_str(),
+				"outcome-unknown leased attempt still waits for intervention"
+			),
+			Report::Quiet => {}
+		}
 		return Ok(ReconciliationOutcome::EscalatedIntervention { fence, reason });
 	}
-	match verify_and_revoke(stage, fence.clone(), revocation_key, state, atomic_revoke).await? {
+	let started = tokio::time::Instant::now();
+	let mut unconfirmed = false;
+	let safety = {
+		let (unconfirmed, atomic_revoke) = (&mut unconfirmed, &mut atomic_revoke);
+		verify_and_revoke(
+			stage,
+			fence.clone(),
+			revocation_key.clone(),
+			state,
+			|_| async move {
+				retry_settlement(stage, policy, atomic_revoke)
+					.await
+					.map_err(|error| {
+						*unconfirmed = error.is_retry_exhausted();
+						error.into_error()
+					})
+			},
+		)
+		.await
+	};
+	let safety = match safety {
+		Err(error) if unconfirmed => {
+			record_reconcile(stage, "deferred_unrevoked");
+			tracing::debug!(
+				stage,
+				subject = %fence.subject_id(),
+				generation = fence.generation(),
+				%revocation_key,
+				%error,
+				"deferring fenced revocation of an unpaid lease to next sweep"
+			);
+			return Ok(ReconciliationOutcome::DeferredForNextSweep {
+				fence,
+				revocation_key,
+				revoked: false,
+			});
+		}
+		other => other?,
+	};
+	match safety {
 		ReleaseSafety::SafeToRelease(proof) => {
-			retry_release_with_proof(stage, &proof, policy, apply_release).await
+			let mut rest = policy;
+			rest.retry.budget = policy.retry.budget.saturating_sub(started.elapsed());
+			retry_release_with_proof(stage, &proof, rest, apply_release).await
 		}
 		ReleaseSafety::RetainLeaseForReconciliation(reason) => {
 			record_reconcile(stage, "retained");
@@ -1118,7 +1365,5 @@ fn record_reconcile(stage: &'static str, outcome: &'static str) {
 	.increment(1);
 }
 
-#[cfg(test)]
-pub(crate) mod harness;
 #[cfg(test)]
 mod tests;

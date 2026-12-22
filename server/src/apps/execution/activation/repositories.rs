@@ -102,20 +102,20 @@ impl ActivationRepository for Repository {
 			.await
 			.map_err(|e| self.noted(e))
 	}
-	async fn audit_waiting(&self) -> aidash_application::Result<Option<(Run, Uuid)>> {
+	async fn audit_waiting(&self) -> aidash_application::Result<AuditPass> {
 		durable::audit_waiting(&self.harness.federation.store, self.lease_seconds())
 			.await
 			.map_err(|e| self.noted(e))
 	}
-	async fn reconcile(&self) -> aidash_application::Result<u64> {
+	async fn reconcile(&self, after: RecoveryCursor) -> aidash_application::Result<ReconcilePage> {
 		let visibility = VisibilityEpoch::begin_for(&self.harness.federation.store, "activation")
 			.await
 			.map_err(|e| self.noted(e))?;
-		let count = durable::reconcile(&self.harness.federation.store)
+		let page = durable::reconcile(&self.harness.federation.store, after)
 			.await
 			.map_err(|e| self.noted(e))?;
 		drop(visibility);
-		Ok(count)
+		Ok(page)
 	}
 	async fn publish_batch(
 		&self,

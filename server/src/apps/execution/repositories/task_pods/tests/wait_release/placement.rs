@@ -157,7 +157,8 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 	Locked::slot_in(holder.as_mut(), "acme", rig.space)
 		.await
 		.unwrap();
-	let mut first = Observer::default();
+	let commits = std::sync::Arc::new(tokio::sync::Notify::new());
+	let mut first = Observer::new(commits.clone());
 	let mut duplicate = Observer::default();
 	first.scan(&rig.store).await.unwrap();
 	let warned = current(&rig, live).await;
@@ -191,7 +192,14 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 		.await
 		.unwrap();
 	holder.rollback().await.unwrap();
+	// No broker runs here: the release alone must wake this process.
+	let mut woken = std::pin::pin!(commits.notified());
+	assert!(!woken.as_mut().enable(), "nothing was released yet");
 	first.scan(&rig.store).await.unwrap();
+	assert!(
+		futures_util::FutureExt::now_or_never(woken).is_some(),
+		"a committed release wakes the local worker"
+	);
 	let released = current(&rig, live).await;
 	assert!(
 		released
@@ -640,4 +648,62 @@ async fn skip_a_locked_older_owner_without_losing_its_age(#[future] database: Da
 		.await
 		.unwrap();
 	assert_eq!(first.recovery.placement, Some(original));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_busy_space_at_stint_start_is_a_database_wait(#[future] database: DatabaseFixture) {
+	use crate::apps::execution::repositories::worker::classify_failure;
+	use aidash_application::recovery::ExecutionFailure;
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	rig.place_task(task.id).await.unwrap();
+	let mut token = Uuid::new_v4();
+	let run = rig
+		.insert_run(task.id, "reader", "TOOL_CALL", Some(token))
+		.await;
+	let recovery = crate::apps::execution::repositories::RecoveryRepository {
+		store: rig.store.clone(),
+	};
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	Locked::slot_in(holder.as_mut(), "acme", rig.space)
+		.await
+		.unwrap();
+	let stint_id = Uuid::new_v4();
+	let start = || stint::start_task(&rig.store, task.id, "acme", stint_id);
+	for waits in 1..=3 {
+		let busy = tokio::time::timeout(std::time::Duration::from_secs(5), start())
+			.await
+			.unwrap()
+			.unwrap_err();
+		let application = aidash_application::Error::from(busy);
+		assert!(!application.is_placement_contention());
+		let failure = classify_failure(&Error::from(application));
+		assert!(matches!(failure, ExecutionFailure::DatabaseUnavailable));
+		// Schedule in the past so each real claim can run without sleeping.
+		let now = Utc::now() - Duration::minutes(1);
+		assert!(
+			aidash_harness::recovery::recover(&recovery, token, failure, now)
+				.await
+				.unwrap()
+		);
+		let saved = current(&rig, run).await;
+		let retry = saved.recovery.retry.unwrap();
+		assert_eq!((retry.waits, retry.count), (waits, 0));
+		let maximum = Duration::seconds(1_i64 << (waits - 1));
+		assert!((maximum / 2..=maximum).contains(&(retry.at - now)));
+		token = claim(&rig, run, PersistedCapability::supported())
+			.await
+			.unwrap()
+			.lease_owner
+			.unwrap();
+	}
+	holder.rollback().await.unwrap();
+	start().await.unwrap();
+	assert_eq!(rig.layer(task.id).await.last_stint_id, Some(stint_id));
+	assert!(matches!(
+		classify_failure(&Error::StaleInference),
+		ExecutionFailure::Deferred
+	));
 }

@@ -42,9 +42,37 @@ fn terminal(value: &Activation) -> bool {
 			&& value.summary_exhaustion.is_none()
 			&& value.causes == Default::default())
 }
+// Before 0310 the only allowed non-null error was the redacted sentence.
+// Map it exactly as the Run backfill does, then validate the entire projection.
+fn decoded(mut value: Value) -> Result<Activation> {
+	use aidash_domain::run_state::{RunCauses, TerminalCause, TerminalKind};
+	if let Some(error) = value
+		.as_object_mut()
+		.and_then(|object| object.remove("error"))
+	{
+		if value.get("causes").is_some() || !(error.is_null() || error == REMOTE_WAIT_SENTENCE) {
+			return Err(blocked());
+		}
+		let mut causes = RunCauses::default();
+		if !error.is_null() {
+			match value["phase"].as_str() {
+				Some("FAILED") => causes.end(TerminalCause::new(TerminalKind::HarnessFailure)),
+				Some("CANCELLED") => causes.end(TerminalCause::new(TerminalKind::Cancelled)),
+				Some("COMPLETED") => {}
+				_ => return Err(blocked()),
+			}
+		}
+		value["causes"] = serde_json::to_value(causes)?;
+	}
+	let activation: Activation = serde_json::from_value(value.clone()).map_err(|_| blocked())?;
+	if serde_json::to_value(&activation)? != value {
+		return Err(blocked());
+	}
+	Ok(activation)
+}
+
 fn checked(receipt: &Receipt) -> Result<Activation> {
-	let activation: Activation =
-		serde_json::from_value(receipt.activation.clone()).map_err(|_| blocked())?;
+	let activation = decoded(receipt.activation.clone())?;
 	aidash_domain::tenancy::TenantName::new(&receipt.tenant).map_err(|_| blocked())?;
 	if NodeAddress::parse(&receipt.source_node)
 		.map_err(|_| blocked())?
@@ -59,7 +87,6 @@ fn checked(receipt: &Receipt) -> Result<Activation> {
 		|| activation.grant_id != receipt.grant_id
 		|| !terminal(&activation)
 		|| activation.causes != activation.causes.redact(REMOTE_WAIT_SENTENCE)
-		|| serde_json::to_value(&activation)? != receipt.activation
 	{
 		return Err(blocked());
 	}
@@ -73,12 +100,17 @@ async fn receipt(
 	id: Uuid,
 	tenant: &str,
 ) -> Result<Option<Receipt>> {
+	// Purge reads a receipt after it locked the Runs, and an absent receipt left
+	// no lock behind.
+	let keys = vec![crate::database::lock_order::LockKey::Uuid(id)];
+	let resource = crate::database::lock_order::LockResource::AuthorizationRemoteTerminalReceipts;
+	let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
 	crate::database::lock_order::queries::query_optional_as(
 		tx,
-		crate::database::lock_order::LockResource::AuthorizationRemoteTerminalReceipts,
-		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		resource,
+		keys,
 		crate::database::lock_order::LockMode::Share,
-		None,
+		behavior,
 		Query::select()
 			.column(Asterisk)
 			.from(Alias::new(TABLE))
@@ -134,13 +166,13 @@ pub(crate) async fn replay_in(
 /// Existing evidence must agree with the same locked authoritative projection
 /// both before physical unlink and when the response/Rows owner persists it.
 fn agrees(saved: &Receipt, record: &Record, activation: &Activation) -> Result<()> {
-	checked(saved)?;
+	let retained = checked(saved)?;
 	if saved.id != record.id
 		|| saved.tenant != record.tenant
 		|| saved.node != record.node
 		|| saved.source_node != record.source_node
 		|| saved.grant_id != record.grant_id
-		|| saved.activation != serde_json::to_value(activation)?
+		|| &retained != activation
 	{
 		return Err(blocked());
 	}
@@ -202,13 +234,16 @@ async fn project(
 	{
 		return Err(blocked());
 	}
+	let keys = vec![crate::database::lock_order::LockKey::Uuid(record.id)];
+	let resource = crate::database::lock_order::LockResource::TaskExecutions;
+	let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
 	let raw: Option<aidash_domain::run_state::RawRun> =
 		crate::database::lock_order::queries::query_optional_record(
-			tx,
-			crate::database::lock_order::LockResource::TaskExecutions,
-			vec![crate::database::lock_order::LockKey::Uuid(record.id)],
+			&mut *tx,
+			resource,
+			keys,
 			crate::database::lock_order::LockMode::Update,
-			None,
+			behavior,
 			Query::select()
 				.column(Asterisk)
 				.from(Alias::new("task_executions"))
@@ -225,6 +260,7 @@ async fn project(
 		summary_exhaustion,
 		causes,
 		declinable_call,
+		wait,
 	) = if let Some(raw) = raw {
 		let state: State = Record {
 			cancelled: record.cancelled,
@@ -243,6 +279,11 @@ async fn project(
 			return Err(blocked());
 		}
 		let run = raw.inspect();
+		// Only cancellation delivery and terminal Runs can be projected here.
+		if !run.phase().is_terminal() && run.control != aidash_domain::RunControl::Cancelled {
+			return Err(blocked());
+		}
+		let wait = project_wait(tx, &run, false).await?;
 		let summary_exhaustion = (run.control == aidash_domain::RunControl::Paused
 			&& !run.phase().is_terminal())
 		.then_some(run.recovery.as_ref())
@@ -260,6 +301,7 @@ async fn project(
 			summary_exhaustion,
 			run.causes.redact(REMOTE_WAIT_SENTENCE),
 			run.declinable_call.clone(),
+			wait,
 		)
 	} else if record.cancelled {
 		(
@@ -270,11 +312,14 @@ async fn project(
 			None,
 			Default::default(),
 			None,
+			PeerWait::default(),
 		)
 	} else {
 		return Err(blocked());
 	};
 	Ok(Activation {
+		wait_resolver: wait.wait_resolver,
+		intervention: wait.intervention,
 		grant_id: record.grant_id,
 		admission_id: record.id,
 		run_id: record.id,
@@ -391,14 +436,17 @@ pub(crate) async fn sources_in(
 	tenant: &str,
 	node: &str,
 ) -> Result<Vec<String>> {
+	let keys = vec![crate::database::lock_order::LockKey::Text(format!(
+		"{tenant}:{node}"
+	))];
+	let resource = crate::database::lock_order::LockResource::AuthorizationRemoteTerminalReceipts;
+	let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
 	let saved: Vec<Receipt> = crate::database::lock_order::queries::query_all_as(
 		&mut *tx,
-		crate::database::lock_order::LockResource::AuthorizationRemoteTerminalReceipts,
-		vec![crate::database::lock_order::LockKey::Text(format!(
-			"{tenant}:{node}"
-		))],
+		resource,
+		keys,
 		crate::database::lock_order::LockMode::Share,
-		None,
+		behavior,
 		Query::select()
 			.column(Asterisk)
 			.from(Alias::new(TABLE))
@@ -416,4 +464,23 @@ pub(crate) async fn sources_in(
 			Ok(r.source_node)
 		})
 		.collect()
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_receipts_accept_only_the_original_redacted_projection() {
+	use serde_json::json;
+	let mut saved = json!({"grant_id":Uuid::nil(),"admission_id":Uuid::nil(),"run_id":Uuid::nil(),
+		"phase":"FAILED","control":"ACTIVE","semantic_reason":null,"error":null});
+	assert_eq!(decoded(saved.clone()).unwrap().causes, Default::default());
+	saved["error"] = json!(REMOTE_WAIT_SENTENCE);
+	assert_eq!(
+		decoded(saved.clone()).unwrap().causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::HarnessFailure)
+	);
+	saved["error"] = json!("private");
+	assert!(decoded(saved.clone()).is_err());
+	saved["error"] = Value::Null;
+	saved["causes"] = json!({});
+	assert!(decoded(saved).is_err());
 }

@@ -193,7 +193,7 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 		&embedding,
 		&prepared,
 		IndexWork::Personal(&request),
-		&std::sync::atomic::AtomicBool::new(false),
+		&Arc::new(std::sync::atomic::AtomicBool::new(false)),
 	)
 	.await;
 	drop(prepared);

@@ -7,6 +7,17 @@
 //! idempotent. Provider Credentials go first, because their Key Material lives
 //! outside the database where nothing but the rows names it, and capability
 //! object files go before the `core_objects` rows that name them.
+//!
+//! # Intentional Exclusion from `LeasedSettlement` (ADR 0233 §4)
+//!
+//! Do NOT mechanically migrate Tenant Purge onto `database::leased_settlement`
+//! or move erasure outside its database transaction. Each step intentionally
+//! holds the `tenant_deletions` row lock (`tenant_purge::hold`) for the full
+//! irreversible erasure transaction so a concurrent Restore cannot land
+//! between the check and deletion and cause data loss. Changing this boundary
+//! requires a dedicated, independently verified durable Restore-exclusion
+//! protocol. Enforced statically by `scripts/static_checks.py`
+//! (`purge-settlement-exclusion`).
 use crate::Result;
 use crate::apps::identity::models::{TenantDeletion, database_time};
 use crate::apps::identity::repositories::tenant_purge;
@@ -86,6 +97,10 @@ pub async fn purge_tenant(store: &Store, deletion: TenantDeletion) -> Result<()>
 /// (see [`tenant_purge::hold`]), so a restore can neither land between the
 /// check and the step nor interleave with it, and a restored, purged or taken
 /// over Tenant makes the step refuse before it deletes anything.
+///
+/// Intentionally excluded from `LeasedSettlement` per ADR 0233 §4: do not move
+/// erasure outside the transaction holding `tenant_purge::hold` until a
+/// dedicated durable Restore-exclusion protocol is designed and verified.
 async fn run(store: &Store, deletion: &TenantDeletion, step: PurgeStep) -> Result<()> {
 	match step {
 		PurgeStep::ProviderCredentials | PurgeStep::CapabilityObjects => {

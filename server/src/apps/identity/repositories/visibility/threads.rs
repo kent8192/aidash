@@ -113,7 +113,8 @@ pub(crate) async fn locked_thread_owner(
 		crate::database::lock_order::GatewayLock::ThreadOwner {
 			thread: id,
 			subject: subject.to_owned(),
-		},
+		}
+		.late(),
 	)
 	.await?;
 	row.map(|row| {
@@ -157,7 +158,8 @@ impl ThreadResourceScope for Reads<'_> {
 					crate::database::lock_order::GatewayLock::ThreadOwner {
 						thread: id,
 						subject: self.access.identity.subject.clone(),
-					},
+					}
+					.late(),
 				)
 				.await?
 			} else {

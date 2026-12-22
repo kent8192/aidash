@@ -133,14 +133,17 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 			.await?
 			.ok_or(Error::Forbidden)?;
 			repository::lock_thread(&mut lease, thread, true).await?;
-			// Load bank settings (2650) before memory_units (2800) and
-			// memory_purge_jobs (2980).
+			// The bank settings (2650) and the bank (2660), then every Unit and
+			// gate this purge writes (2800 to 2865), then its job (2980).
+			repository::claim_bank_by_id(&mut lease, bank).await?;
 			let settings = super::bank_settings::get_by_id(&mut lease, bank)
 				.await?
 				.ok_or(Error::Forbidden)?;
-			let unit = units::load(&mut lease, id, false)
+			let unit = units::load(&mut lease, id, true)
 				.await?
 				.ok_or(Error::Forbidden)?;
+			// A person's deletion copied the quote into marks and notices.
+			let copies = super::deletion_marks::hold_copies(&mut lease, id).await?;
 			let mut job_query = Query::select();
 			job_query
 				.column(ColumnRef::Asterisk)
@@ -170,8 +173,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 			)
 			.await?;
 			max_retries = Some(policy.bounds.max_retries);
-			// A person's deletion copied the quote into marks and notices.
-			super::deletion_marks::redact(&mut lease, id).await?;
+			super::deletion_marks::redact(&mut lease, id, copies).await?;
 			native::query(
 				&Query::delete()
 					.from_table(Alias::new("memory_unit_retention"))
@@ -235,7 +237,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 				// A failing oldest deletion cannot stop later banks or indexing.
 				// Store only redacted categories and the finite retry outcome.
 				let code = match error {
-					Error::Forbidden => "purge_authority_unavailable",
+					Error::Forbidden | Error::ForbiddenBecause(_) => "purge_authority_unavailable",
 					Error::Conflict(_) => "purge_dependency_limit_or_fence",
 					_ => "purge_storage_unavailable",
 				};

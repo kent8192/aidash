@@ -9,6 +9,10 @@ pub struct RemoteExecutionActivation {
 	pub run_id: Uuid,
 	pub phase: RemoteExecutionPhase,
 	pub control: RemoteExecutionControlState,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_resolver: Option<aidash_domain::run_state::WaitResolverSummary>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intervention: Option<aidash_domain::intervention::Summary>,
 	/// The remote Run's causes as its Node redacted them (#1848).
 	#[serde(default)]
 	pub causes: aidash_domain::run_state::RunCauses,
@@ -117,6 +121,8 @@ impl From<aidash_domain::federation::execution::admission::Activation>
 			run_id: row.run_id,
 			phase: row.phase,
 			control: row.control,
+			wait_resolver: row.wait_resolver,
+			intervention: row.intervention,
 			causes: row.causes,
 			semantic_reason: row.semantic_reason,
 			context_reason: row.context_reason,

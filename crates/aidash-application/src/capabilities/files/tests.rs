@@ -13,11 +13,10 @@ fn stale_read_finishes_with_an_actionable_refusal() {
 			may_have_run: true,
 		}))
 	};
-	assert!(matches!(
-		stale_read(outage(ExecutionPodErrorCode::StaleGeneration)),
-		Error::Conflict(message) if message.contains("STALE_TASK_POD_READ")
-			&& message.contains("published attachment")
-	));
+	let err = stale_read(outage(ExecutionPodErrorCode::StaleGeneration));
+	assert!(matches!(err, Error::StaleTaskPodRead));
+	assert!(err.to_string().contains("STALE_TASK_POD_READ"));
+	assert!(err.to_string().contains("published attachment"));
 	assert!(matches!(
 		stale_read(outage(ExecutionPodErrorCode::PodUnavailable)),
 		Error::Port(_)
@@ -145,6 +144,16 @@ impl FileScopePort for Scope {
 		}
 		Ok(entry)
 	}
+	async fn render_page(
+		&mut self,
+		file: &FileEntry,
+		page: &aidash_domain::capabilities::extraction::PageTarget,
+	) -> Result<Option<PageView>> {
+		Ok(self
+			.render_reference_document_page(file, page)
+			.await?
+			.map(|(_, view)| view))
+	}
 	async fn render_reference_document_page(
 		&mut self,
 		file: &FileEntry,
@@ -209,12 +218,13 @@ impl FileScopePort for Scope {
 		&mut self,
 		_: &RunMetadata,
 		task: Option<&str>,
+		query: &ScratchQuery,
 	) -> Result<ScratchSource> {
 		let Some(target) = task else {
 			return Ok(ScratchSource::Own);
 		};
 		Ok(ScratchSource::Elsewhere {
-			context: Box::new(self.pod.clone().unwrap()),
+			value: query.run(self.pod.as_ref().unwrap()).await?,
 			read: json!({"source":"task_layer","task":target,"live":true}),
 			unfolded: Vec::new(),
 		})
@@ -877,7 +887,12 @@ async fn inspecting_another_task_cannot_restart_its_pod() {
 		*refusal.lock().unwrap() = 1;
 		let result = invoke(&mut scope, &run, "file_read", input.clone(), "read").await;
 		assert!(
-			matches!(&result, Err(Error::Conflict(message)) if message.contains("STALE_TASK_POD_READ")),
+			matches!(&result, Err(Error::StaleTaskPodRead))
+				&& result
+					.as_ref()
+					.unwrap_err()
+					.to_string()
+					.contains("STALE_TASK_POD_READ"),
 			"{result:?}"
 		);
 	}
@@ -1272,10 +1287,27 @@ async fn a_reference_document_page_names_its_agent_version_and_original() {
 	assert_eq!(selection["page"], 4);
 	assert_eq!(selection["source_digest"], "b".repeat(64));
 	assert_eq!(
-		selection["reference_document"],
+		selection["origin"]["source"],
 		json!({"agent_id": run.agent_id, "agent_version": run.agent_version})
 	);
 	assert_eq!(result.result["page_count"], 9);
+	use aidash_domain::{media::MediaSourceRef, tool::ToolBehavior};
+	let checked=ToolBehavior::checked_page_image(&json!({"scope":"reference_documents","file_id":document.file_id,"representation":"page_image","page":4}),&result.result).unwrap();
+	assert!(matches!(
+		checked.origin.source_ref(),
+		MediaSourceRef::ReferenceDocument { .. }
+	));
+	let file = reference_file("book.pdf", Uuid::new_v4());
+	scope.references = vec![file.clone()];
+	let args = json!({"file_id":file.file_id,"representation":"page_image","page":2});
+	let result = invoke(&mut scope, &run, "file_read", args.clone(), "reference")
+		.await
+		.unwrap();
+	let selection = ToolBehavior::checked_page_image(&args, &result.result).unwrap();
+	assert_eq!(
+		selection.origin.source_ref(),
+		MediaSourceRef::Reference { path: file.path }
+	);
 }
 
 #[tokio::test]
@@ -1753,4 +1785,29 @@ async fn delete_only_apply_patch_requires_write_authority_during_storage_hold() 
 	)
 	.await;
 	assert!(matches!(err, Err(Error::Conflict(ref msg)) if msg == "RUN_NOT_ACTIVE"));
+}
+
+/// A search meets the same moved Pod as a read (#1344): one call, its typed end
+/// and no second attempt under it. The harness turns the error into the answer
+/// that lets the Run go on.
+#[tokio::test]
+async fn a_search_of_a_moved_task_pod_ends_typed_after_one_call() {
+	use aidash_domain::settlement::{BoundaryFailure, PlacementFailureCode};
+
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("report.md", b"settled");
+	*runtime.stale.lock().unwrap() = 1;
+	let (mut scope, run, _) = invoke_fixture("file_search", json!({}));
+	scope.pod = Some(context(runtime.clone()));
+	let input = json!({"task":Uuid::new_v4(),"scope":"scratch","mode":"literal","query":"settled"});
+
+	let error = invoke(&mut scope, &run, "file_search", input, "final-check")
+		.await
+		.expect_err("a moved Task Pod must end the search");
+	assert!(matches!(error, Error::StaleTaskPodRead), "{error:?}");
+	assert_eq!(
+		crate::settlement_mappers::map_application_error(&error),
+		BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration)
+	);
+	assert_eq!(runtime.calls(), ["file_search"]);
 }

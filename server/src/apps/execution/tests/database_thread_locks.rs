@@ -1,6 +1,7 @@
 //! The Thread row locks of admission, deletion and writes (#1008).
 use crate::native_database::{DatabaseFixture, database};
 use aidash_server::{apps::workspaces::models::Thread, domain::NewTask, store::Store};
+use reinhardt::query::ExprTrait as _;
 use rstest::rstest;
 use serde_json::json;
 use std::time::Duration;

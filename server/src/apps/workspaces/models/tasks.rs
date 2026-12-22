@@ -73,6 +73,10 @@ pub struct Task {
 	pub creation_key: Option<String>,
 	#[field(field_type = "text", null = true)]
 	pub completion_key: Option<String>,
+	#[field(null = true)]
+	pub abandoned_by_run_id: Option<Uuid>,
+	#[field(null = true)]
+	pub abandoned_by_attempt_id: Option<Uuid>,
 	#[field(auto_now_add = true)]
 	pub created_at: DateTime<Utc>,
 }

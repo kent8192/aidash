@@ -185,6 +185,17 @@ impl PolicySession for Session {
 		tenant: &str,
 		reference: &EntityRef,
 	) -> aidash_application::Result<Option<Value>> {
+		if let Some(expected) =
+			crate::bootstrap::system_declaration(&self.node, &reference.id, &reference.version)?
+			&& crate::apps::identity::repositories::execution_settings::tool_disabled(
+				&mut **self.tx(),
+				tenant,
+				&expected,
+			)
+			.await?
+		{
+			return Ok(None);
+		}
 		if aidash_application::registry::system::builtin_reference(reference) {
 			let node = self.node.clone();
 			let entry = crate::apps::registry::repositories::bindings::system_definition(
@@ -218,15 +229,20 @@ impl PolicySession for Session {
 						Expr::value(reference.version.clone()).into(),
 					],
 				));
+			let resource = crate::database::lock_order::LockResource::AuthorizationCatalog;
+			let keys = vec![crate::database::lock_order::LockKey::Text(format!(
+				"{tenant}:{}:{}",
+				reference.id, reference.version
+			))];
+			// The template's bindings may have locked later tables already.
+			let behavior =
+				crate::database::lock_order::late_in(tx.as_mut(), resource, &keys).await?;
 			crate::database::lock_order::query_optional(
 				tx.as_mut(),
-				crate::database::lock_order::LockResource::AuthorizationCatalog,
-				vec![crate::database::lock_order::LockKey::Text(format!(
-					"{tenant}:{}:{}",
-					reference.id, reference.version
-				))],
+				resource,
+				keys,
 				crate::database::lock_order::LockMode::Share,
-				None,
+				behavior,
 				query,
 				Some(&["c"]),
 			)

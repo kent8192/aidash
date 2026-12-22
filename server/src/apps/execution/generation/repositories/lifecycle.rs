@@ -39,12 +39,16 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 			.expr(Expr::cust("embedding_call_limit - embedding_calls"))
 			.from(Alias::new("generation_budgets"))
 			.and_where(Expr::col("request_id").eq(Expr::value(job.id)));
+		// The request is locked already; its budget row precedes it.
+		let resource = crate::database::lock_order::LockResource::GenerationBudgets;
+		let keys = vec![crate::database::lock_order::LockKey::Uuid(job.id)];
+		let behavior = crate::database::lock_order::late(tx, resource, &keys);
 		let embedding_calls = crate::database::lock_order::scalar_one(
 			tx.as_mut(),
-			crate::database::lock_order::LockResource::GenerationBudgets,
-			vec![crate::database::lock_order::LockKey::Uuid(job.id)],
+			resource,
+			keys,
 			crate::database::lock_order::LockMode::Update,
-			None,
+			behavior,
 			budget_query,
 		)
 		.await?;
@@ -152,12 +156,16 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 				Expr::value(id),
 			));
 		}
+		// The locked request names these Runs, which precede it.
+		let resource = crate::database::lock_order::LockResource::TaskExecutions;
+		let keys = vec![crate::database::lock_order::LockKey::All];
+		let behavior = crate::database::lock_order::late(self.transaction, resource, &keys);
 		let ids: Vec<Uuid> = crate::database::lock_order::locked_ids(
 			self.transaction.as_mut(),
-			crate::database::lock_order::LockResource::TaskExecutions,
-			vec![crate::database::lock_order::LockKey::All],
+			resource,
+			keys,
 			crate::database::lock_order::LockMode::Update,
-			None,
+			behavior,
 			query,
 			"id",
 		)

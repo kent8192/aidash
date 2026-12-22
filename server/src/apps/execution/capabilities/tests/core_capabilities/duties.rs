@@ -3224,7 +3224,7 @@ async fn a_successor_gets_the_new_thread_in_the_nodes_default_scratch_space(
 async fn a_successor_discards_a_booking_already_in_flight(
 	#[future] capability_fixture: CoreFixture,
 ) {
-	use reinhardt::query::{Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query};
+	use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query};
 
 	let c = capability_fixture.await;
 	let mut body = definition("CI watcher", 3600);

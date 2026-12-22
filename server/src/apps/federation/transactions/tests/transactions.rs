@@ -26,7 +26,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 	#[case] denied: bool,
 ) {
 	use aidash_server::transactions::{Manifest, coordinator, participant};
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+	use reinhardt::query::{Alias, Expr};
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
@@ -615,10 +615,6 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 	);
 	cleanup(f, &url, &schema).await;
 }
-
-use reinhardt::query::QueryStatementBuilder as _;
-
-use reinhardt::query::SimpleExpr;
 
 /// A Deployment Administrator, as the shared bearer or as a browser context,
 /// holds no authority over a Tenant's transactions (#484): it submits, lists,

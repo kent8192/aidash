@@ -279,19 +279,14 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			Operation::Layers(id) => {
 				let space = app::read(&mut scope, id, now).await?;
 				let administrator = administers(&mut scope, &space).await;
-				let layers =
-					inspection::prepare_list(&f.store, scope.access, id, administrator).await?;
+				let layers = inspection::prepare_list(scope.access, id, administrator).await?;
 				return Ok(Response::Layers(id, layers));
 			}
 			Operation::SystemChanges(id, task) => {
 				app::read(&mut scope, id, now).await?;
-				let plan = inspection::prepare_system_changes(
-					&f.store,
-					scope.access.tx.native_mut(),
-					id,
-					task,
-				)
-				.await?;
+				let plan =
+					inspection::prepare_system_changes(scope.access.tx.native_mut(), id, task)
+						.await?;
 				return Ok(Response::SystemChanges(plan));
 			}
 			Operation::ClearLayer(id, task) => {

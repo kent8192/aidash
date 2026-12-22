@@ -153,7 +153,64 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 			tracing::warn!(%subnode, %error, "Subnode journal reconcile failed");
 		}
 	}
+	reconcile_cards(f, &scope).await?;
 	super::super::migration::nodes::reconcile(f, &scope).await
+}
+
+/// Cards one page of the sweep reads. A pass visits every page.
+const CARD_SWEEP_PAGE: u64 = 200;
+
+/// The Card-scoped half of the sweep (ADR 0240 §6): every Card whose
+/// Conductor Request ledger has an open request or owes a delivery, Root
+/// Task Plan proposals and Graph View requests included, which no Subnode
+/// sequence cursor reaches. Owed deliveries and wakes are retried; what stays
+/// stuck for a whole interval is logged as an error and counted in
+/// `aidash_wait_graph_stall_total`.
+async fn reconcile_cards(f: &Federation, deployment_scope: &TenancyScope) -> Result<()> {
+	use crate::apps::execution::models::ConductorRequestLedgerRow;
+	let mut after = None;
+	loop {
+		let cards = batch::transaction!(&f.store.pool, deployment_scope, async |tx| {
+			ConductorRequestLedgerRow::outstanding(&mut **tx, after, CARD_SWEEP_PAGE).await
+		})
+		.await?;
+		let Some((last, ..)) = cards.last() else {
+			return Ok(());
+		};
+		after = Some(*last);
+		sweep_cards(f, cards).await;
+	}
+}
+
+async fn sweep_cards(f: &Federation, cards: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)>) {
+	for (card, tenant, updated_at) in cards {
+		let report = chrono::Utc::now() - updated_at
+			>= chrono::Duration::from_std(RECONCILE_INTERVAL).unwrap_or_default();
+		let result = async {
+			let scope = TenancyScope::tenant(&tenant)?;
+			batch::transaction!(&f.store.pool, &scope, async |tx| {
+				super::super::requests::sweep(&f.store, &mut **tx, card, report).await
+			})
+			.await
+		}
+		.await;
+		match result {
+			Ok(stalls) => {
+				for stall in stalls {
+					metrics::counter!("aidash_wait_graph_stall_total", "kind" => stall.kind)
+						.increment(1);
+					tracing::error!(
+						%card,
+						%tenant,
+						kind = stall.kind,
+						detail = %stall.detail,
+						"Card wait graph stalled"
+					);
+				}
+			}
+			Err(error) => tracing::warn!(%card, %error, "Card Conductor Request sweep failed"),
+		}
+	}
 }
 
 pub(crate) async fn reconcile_subnode(
@@ -198,10 +255,41 @@ pub(crate) async fn reconcile_subnode(
 			crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, exclusive)
 				.await?;
 			crate::transactions::gate::read_in(&mut *tx).await?;
+			crate::apps::execution::models::CardHead::lock_ordered(&mut **tx, subnode).await?;
 			let Some(mut saved) = read(&mut **tx, subnode).await? else {
 				return Ok((true, 0_i64, Vec::new()));
 			};
 
+			if !saved.state.deferred_stops.is_empty() {
+				use aidash_domain::topology::journal::Stop;
+				let scope = if saved.state.parent_cancelled {
+					Stop::Parent
+				} else {
+					saved
+						.state
+						.orphaned_by
+						.map_or(Stop::Subnode, Stop::Orphaned)
+				};
+				let deferred = super::effects::deferred(&mut **tx, &saved.state, &scope).await?;
+				if deferred != saved.state.deferred_stops {
+					let reason = saved.state.stopped.clone().unwrap_or_default();
+					let key = format!("recheck-stop:{}", saved.state.sequence);
+					saved
+						.change_in(
+							&f.store,
+							&mut **tx,
+							Change::GuardedStop {
+								scope,
+								reason: reason.clone(),
+								deferred,
+							},
+							key,
+						)
+						.await?;
+					super::super::work_queues::sync_all_after_stop(&mut saved, &reason);
+					saved.persist_in(&mut **tx, subnode).await?;
+				}
+			}
 			// 1. Backfill missing RunEnded events for live Journal runs and unconfirmed
 			// Run stops, and re-request Run cancellations that are still running.
 			let mut tracked_runs: BTreeMap<Uuid, Uuid> = BTreeMap::new();
@@ -251,6 +339,12 @@ pub(crate) async fn reconcile_subnode(
 						let current = RunInput::queue_receiver(&mut **tx, run).await?;
 						if current.phase().is_terminal()
 							|| current.control == aidash_domain::RunControl::Cancelled
+							|| crate::apps::execution::repositories::interventions::protected(
+								&mut **tx,
+								&current,
+								saved.state.parent_cancelled,
+							)
+							.await?
 						{
 							continue;
 						}
@@ -375,7 +469,9 @@ pub(crate) async fn reconcile_subnode(
 			}
 
 			let post_seq = i64::try_from(saved.state.sequence).unwrap_or(0);
-			let settled = saved.state.ends_unconfirmed.is_empty() && !saved.state.has_live_runs();
+			let settled = saved.state.deferred_stops.is_empty()
+				&& saved.state.ends_unconfirmed.is_empty()
+				&& !saved.state.has_live_runs();
 			Ok((settled, post_seq, remote_stops))
 		})
 		.await?;
@@ -421,8 +517,9 @@ pub(crate) async fn reconcile_subnode(
 			};
 			confirm_node_stop(&mut **tx, &mut saved, stop.task, stop.conductor, &status).await?;
 			let seq = i64::try_from(saved.state.sequence).unwrap_or(0);
-			let is_settled =
-				saved.state.ends_unconfirmed.is_empty() && !saved.state.has_live_runs();
+			let is_settled = saved.state.deferred_stops.is_empty()
+				&& saved.state.ends_unconfirmed.is_empty()
+				&& !saved.state.has_live_runs();
 			Ok(Some((is_settled, seq)))
 		})
 		.await?;
@@ -471,7 +568,7 @@ async fn confirm_node_stop(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::apps::execution::{
 		models::subnode_journal::Stream,
@@ -545,7 +642,7 @@ mod tests {
 		.unwrap()
 	}
 
-	fn test_federation(store: crate::store::Store) -> Federation {
+	pub(crate) fn test_federation(store: crate::store::Store) -> Federation {
 		let deployment = DeploymentId::parse("aidash://journal").unwrap();
 		let registry = crate::registry::Registry::new(store.pool.clone(), &deployment).unwrap();
 		let config = crate::config::Config {
@@ -691,6 +788,7 @@ mod tests {
 			subnode: Some(aidash_domain::subnodes::SubnodeId(card.id)),
 			stream: Some(stream.clone()),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: super::super::teams::Runtime::default(),
 		};
 		let binding = ParticipantBinding {
@@ -701,6 +799,7 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let old_ts = chrono::Utc::now() - chrono::Duration::minutes(11);
@@ -869,6 +968,7 @@ mod tests {
 				&store,
 				&mut *tx,
 				Change::Routed(aidash_domain::topology::journal::Route::Asked {
+					request_id: None,
 					from: "lead".into(),
 					thread: "lead-peer".into(),
 					to: "peer".into(),
@@ -920,6 +1020,7 @@ mod tests {
 				&store,
 				&mut *tx,
 				Change::Routed(aidash_domain::topology::journal::Route::Asked {
+					request_id: None,
 					from: "worker".into(),
 					thread: "worker-peer".into(),
 					to: "peer".into(),

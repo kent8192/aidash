@@ -171,7 +171,7 @@ async fn space_and_settings_are_tenant_scoped_and_transactional(
 	let mut expected = vec![default, space.id];
 	expected.sort();
 	assert_eq!(ids, expected);
-	// `load` holds `NoKeyUpdate`; `delete` takes `Update` in its own transaction (ADR 0231).
+	// `load` holds `NoKeyUpdate`; `delete` takes `Update` in its own transaction (ADR 0256).
 	tx.commit().await.unwrap();
 	let mut tx = database.begin_in(&tenant_a).await;
 	delete(&mut *tx, "scratch-a", space.id).await.unwrap();
@@ -1008,6 +1008,7 @@ async fn wipe_pending_space_commits_discards_before_legacy_purge_without_holding
 	.unwrap();
 	seed_tx.commit().await.unwrap();
 
+	crate::apps::execution::repositories::task_pods::ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let settings = place_wipe_task(&store, &mut tx, space, task).await;
 	let warm_id = Uuid::new_v4();
@@ -1265,6 +1266,12 @@ async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
 	.unwrap();
 	seed_tx.commit().await.unwrap();
 	// stop_run only contacts the Runner for placements with a volume.
+	crate::apps::execution::repositories::task_pods::ensure_base(
+		&store,
+		"acme",
+		thread.scratch_space_id,
+	)
+	.await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	place_wipe_task(&store, &mut tx, thread.scratch_space_id, task).await;
 	tx.commit().await.unwrap();

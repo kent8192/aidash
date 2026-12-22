@@ -15,20 +15,23 @@ use crate::{
 };
 use aidash_application::{
 	embedding::{EmbeddingRef, tenant_embedding},
-	ports::EmbeddingProvider,
+	ports::{EmbeddingProvider, semantic::embedding::EmbeddingDispatch},
 	provider_access::MaintenancePurpose,
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
 use aidash_domain::semantic::{EmbeddingConfig, EmbeddingInput, EmbeddingInputKind};
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, OnConflict, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, IntoValue, OnConflict, Order, Query};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 pub(super) use staging::retain;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
@@ -488,6 +491,28 @@ async fn has_durable_paid_work_fail_closed(
 	}
 }
 
+fn report_unexecuted_release(claim: &staging::Claim, outcome: &Result<ReconciliationOutcome>) {
+	match outcome {
+		Ok(
+			ReconciliationOutcome::Released { .. } | ReconciliationOutcome::AlreadyReleased { .. },
+		) => {}
+		Ok(outcome) => {
+			tracing::warn!(
+				build = %claim.id,
+				?outcome,
+				"Drive index unexecuted lease release retained or deferred"
+			);
+		}
+		Err(error) => {
+			tracing::warn!(
+				build = %claim.id,
+				%error,
+				"Drive index unexecuted lease release failed"
+			);
+		}
+	}
+}
+
 async fn run_plan(
 	store: &Store,
 	tenant: &str,
@@ -496,7 +521,7 @@ async fn run_plan(
 	plan: staging::Plan,
 ) -> Result<()> {
 	let staging::Plan { claim, missing } = plan;
-	let dispatched = std::sync::atomic::AtomicBool::new(false);
+	let dispatched = Arc::new(AtomicBool::new(false));
 	let operation = async {
 		let prepared = prepare_all(store, tenant, &claim, missing, embedding).await?;
 		if let IndexWork::Personal(request) = work
@@ -533,10 +558,10 @@ async fn run_plan(
 		result = operation => result,
 		_ = renewal => Err(Error::Conflict("Drive index renewal stopped".into())),
 	};
-	let dispatched = dispatched.load(std::sync::atomic::Ordering::Acquire);
+	let dispatched = dispatched.load(Ordering::Acquire);
 	let has_durable_paid_work = match &result {
 		Ok(()) => false,
-		Err(error) if is_commit_failure(error) && !dispatched => {
+		Err(_) if !dispatched => {
 			has_durable_paid_work_fail_closed(store, tenant, &claim, work.build()).await
 		}
 		Err(_) => false,
@@ -547,33 +572,25 @@ async fn run_plan(
 			result.and(released)
 		}
 		PostPlanRelease::ReconcileNeverDispatched => {
-			match claim
-				.reconcile_release(
-					store,
-					tenant,
-					work.build(),
-					AttemptState::ReservedNeverDispatched,
-				)
-				.await
-			{
-				Ok(
-					ReconciliationOutcome::Released { .. }
-					| ReconciliationOutcome::AlreadyReleased { .. },
-				) => {}
-				Ok(outcome) => {
-					tracing::warn!(
-						build = %claim.id,
-						?outcome,
-						"Drive index unexecuted lease release retained or deferred"
-					);
-				}
-				Err(error) => {
-					tracing::warn!(
-						build = %claim.id,
-						%error,
-						"Drive index unexecuted lease release failed"
-					);
-				}
+			let build = work.build();
+			let state = AttemptState::ReservedNeverDispatched;
+			let outcome = claim.reconcile_release(store, tenant, build, state).await;
+			if matches!(
+				outcome,
+				Ok(ReconciliationOutcome::DeferredForNextSweep { .. })
+			) {
+				// A busy build row must not keep this worker from other builds.
+				let (store, tenant, claim) = (store.clone(), tenant.to_owned(), claim.clone());
+				tokio::spawn(async move {
+					let outcome =
+						leased_settlement::reconcile_until_expiry(staging::LEASE_TIME, || {
+							claim.reconcile_release(&store, &tenant, build, state)
+						})
+						.await;
+					report_unexecuted_release(&claim, &outcome);
+				});
+			} else {
+				report_unexecuted_release(&claim, &outcome);
 			}
 			result
 		}
@@ -713,48 +730,62 @@ async fn lock_drive_inner(
 	Ok(())
 }
 
-async fn publish_with_retry<F, Fut>(policy: SettlementPolicy, attempt: F) -> Result<()>
+async fn publish_with_retry<P, PrepareFut, F, Fut>(
+	policy: SettlementPolicy,
+	authorize: impl FnMut() -> PrepareFut,
+	attempt: F,
+) -> Result<()>
 where
-	F: FnMut(SettlementDeadline) -> Fut,
+	PrepareFut: Future<Output = Result<P>>,
+	F: FnMut(P, SettlementDeadline) -> Fut,
 	Fut: Future<Output = Result<()>>,
 {
-	leased_settlement::retry_settlement("drive_index_publish", policy, attempt)
+	leased_settlement::retry_prepared("drive_index_publish", policy, authorize, attempt)
 		.await
 		.map_err(SettlementError::into_error)
 }
 
 async fn publish(store: &Store, request: &Pending, claim: &staging::Claim) -> Result<()> {
-	publish_with_retry(staging::SETTLE_POLICY, |deadline| async move {
-		let Some((mut access, node)) = consent::requester(store, request).await? else {
-			return Ok(());
-		};
-		let tenant = &request.tenant;
-		let result = async {
-			let tx = access.tx.as_mut();
-			if !current_with_deadline(tx, &deadline, "drive_index_publish", request, claim).await? {
+	// Checking the requester can reach another Node. Its time does not count
+	// against the short budget of the database work that follows.
+	let authorize = || consent::requester(store, request);
+	publish_with_retry(
+		staging::SETTLE_POLICY,
+		authorize,
+		|requester, deadline| async move {
+			let Some((mut access, node)) = requester else {
 				return Ok(());
+			};
+			let tenant = &request.tenant;
+			let result = async {
+				let tx = access.tx.as_mut();
+				if !current_with_deadline(tx, &deadline, "drive_index_publish", request, claim)
+					.await?
+				{
+					return Ok(());
+				}
+				if claim.owner.node.as_ref() != Some(&node) {
+					return Err(Error::Conflict("Drive moved before publication".into()));
+				}
+				lock_drive_with_deadline(tx, &deadline, request, &node).await?;
+				staging::publish_with_deadline(tx, &deadline, request, claim).await?;
+				db::update(
+					tx,
+					"drive_index_requests",
+					tenant,
+					request.id,
+					[
+						("state", Expr::value("ready").into()),
+						("attempts", Expr::value(0_i64).into()),
+						("retry_at", Expr::null().into()),
+					],
+				)
+				.await
 			}
-			if claim.owner.node.as_ref() != Some(&node) {
-				return Err(Error::Conflict("Drive moved before publication".into()));
-			}
-			lock_drive_with_deadline(tx, &deadline, request, &node).await?;
-			staging::publish_with_deadline(tx, &deadline, request, claim).await?;
-			db::update(
-				tx,
-				"drive_index_requests",
-				tenant,
-				request.id,
-				[
-					("state", Expr::value("ready").into()),
-					("attempts", Expr::value(0_i64).into()),
-					("retry_at", Expr::null().into()),
-				],
-			)
-			.await
-		}
-		.await;
-		access.finish(result).await
-	})
+			.await;
+			access.finish(result).await
+		},
+	)
 	.await
 }
 
@@ -806,7 +837,7 @@ async fn populate(
 	embedding: &EmbeddingConfig,
 	prepared: &[Prepared],
 	work: IndexWork<'_>,
-	dispatched: &std::sync::atomic::AtomicBool,
+	dispatched: &Arc<AtomicBool>,
 ) -> Result<()> {
 	let transport = crate::bootstrap::admitted_semantic_transport(
 		store,
@@ -1036,7 +1067,27 @@ struct Embedding<'a> {
 	config: &'a EmbeddingConfig,
 	tenant: &'a str,
 	entry: &'a db::Entry,
-	dispatched: &'a std::sync::atomic::AtomicBool,
+	dispatched: &'a Arc<AtomicBool>,
+}
+
+/// Notes that a send was admitted. A refused admission sent nothing, so its
+/// build can be released at once.
+struct AdmittedSend {
+	dispatch: paid::Dispatch,
+	admitted: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl EmbeddingDispatch for AdmittedSend {
+	async fn begin(&self) -> aidash_application::Result<()> {
+		self.dispatch.begin().await?;
+		self.admitted.store(true, Ordering::Release);
+		Ok(())
+	}
+
+	async fn received(&self, vector: &[f32]) -> aidash_application::Result<()> {
+		self.dispatch.received(vector).await
+	}
 }
 
 impl Embedding<'_> {
@@ -1082,8 +1133,10 @@ impl Embedding<'_> {
 				} else {
 					None
 				};
-				transport.embedding.dispatch = Some(dispatch);
-				dispatched.store(true, std::sync::atomic::Ordering::Release);
+				transport.embedding.dispatch = Some(Arc::new(AdmittedSend {
+					dispatch,
+					admitted: dispatched.clone(),
+				}));
 				// The policy lease stays open for this one send on purpose, so
 				// a revocation never overlaps a send. #1908 decides whether it
 				// may commit first (ADR 0224, Known exceptions).
@@ -1103,7 +1156,7 @@ impl Embedding<'_> {
 			},
 		)
 		.await?;
-		dispatched.store(true, std::sync::atomic::Ordering::Release);
+		dispatched.store(true, Ordering::Release);
 		Ok(vector)
 	}
 }
@@ -1480,7 +1533,9 @@ async fn ranked_hits(
 		let node = aidash_domain::nodes::NodeName::parse(&drive.node)?;
 		let grant = match db::grant(access, &node).await {
 			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
-			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden) => continue,
+			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				continue;
+			}
 			Err(error) => return Err(error),
 		};
 		let mut query = db::snapshot(&drive, &tenant, drive.head)?;

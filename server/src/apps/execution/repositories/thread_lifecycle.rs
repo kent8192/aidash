@@ -141,8 +141,18 @@ impl ThreadScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn lock_for_deletion(&mut self, thread: Uuid) -> Result<()> {
-		// Serialization has already taken the Tenant sharing lock. Reserve
-		// the Card and then its trigger targets without waiting under it.
+		// Serialization has already taken the Tenant sharing lock. Cancelling
+		// the work below writes the Card's team, so the heads come first (ADR
+		// 0256). A caller that locked the Thread's authority is refused instead
+		// of waiting for a busy Card.
+		let cards: Vec<Uuid> = crate::database::native::query_scalar(
+			&card_threads(thread).to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **self.access.tx)
+		.await?;
+		crate::apps::execution::models::CardHead::lock_all_ordered(self.access.tx.as_mut(), cards)
+			.await?;
+		// Reserve the Card and then its trigger targets without waiting.
 		let mut root_query = Query::select();
 		root_query
 			.column("id")
@@ -167,13 +177,14 @@ impl ThreadScope for Scope<'_> {
 			.from("threads")
 			.and_where(Expr::col("card_thread_id").eq(Expr::value(thread)))
 			.order_by("id", Order::Asc);
-		lock_order::scalar_all::<Uuid>(
+		lock_order::locked_ids(
 			self.access.tx.as_mut(),
 			LockResource::Threads,
 			vec![LockKey::Uuid(thread)],
 			LockMode::Update,
 			Some(NonBlocking::Nowait),
 			nested_query,
+			"id",
 		)
 		.await?;
 		Ok(())
@@ -226,6 +237,19 @@ impl ThreadScope for Scope<'_> {
 		Ok(())
 	}
 	async fn delete_attachments(&mut self, thread: Uuid) -> Result<()> {
+		let ids = crate::database::native::query_scalar::<Uuid>(
+			&card_threads(thread).to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **self.access.tx)
+		.await?;
+		crate::apps::knowledge::repositories::memory_documents::phase2::delete_inputs(
+			self.access.tx.native_mut(),
+			&self.access.identity.tenant,
+			&ids,
+			false,
+		)
+		.await?;
+
 		let affected = card_threads(thread);
 		// Indexed images leave their own Thread index with their attachments.
 		let images = Query::select()
@@ -276,9 +300,12 @@ impl ThreadScope for Scope<'_> {
 				Expr::col("thread_id").eq(Expr::value(thread)),
 			)
 			.await?;
-			for task in &tasks {
-				finalization::run_inboxes(&mut **self.access.tx, task.id).await?;
-			}
+			// The Runs of every Task share one key order.
+			finalization::task_inboxes(
+				&mut **self.access.tx,
+				&tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+			)
+			.await?;
 			let terminal = ["COMPLETED", "FAILED", "CANCELLED"];
 			let mut runs_query = Query::select();
 			runs_query
@@ -325,7 +352,14 @@ impl ThreadScope for Scope<'_> {
 				)
 				.scalar_one(&mut **self.access.tx)
 				.await?;
-				if open {
+				if open
+					&& !super::subnodes::protected_child(
+						&mut **self.access.tx,
+						run,
+						aidash_domain::ControlSource::Tenant,
+					)
+					.await?
+				{
 					store
 						.control_in_as(
 							&mut **self.access.tx,
@@ -337,6 +371,11 @@ impl ThreadScope for Scope<'_> {
 				}
 			}
 			for task in tasks {
+				if super::interventions::task_protected(&mut **self.access.tx, task.id, true)
+					.await?
+				{
+					continue;
+				}
 				store
 					.transition_in(
 						&mut self.access.tx,
@@ -344,6 +383,10 @@ impl ThreadScope for Scope<'_> {
 						task.revision,
 						task.owner.as_deref().unwrap_or("thread-deletion"),
 						aidash_domain::TaskStatus::Cancelled,
+						// Whoever deletes a Thread ends its Tasks.
+						&super::settlement::terminal::Ending::cancelled(
+							aidash_domain::settlement::CancelReason::RequesterCancelled,
+						),
 					)
 					.await?;
 			}

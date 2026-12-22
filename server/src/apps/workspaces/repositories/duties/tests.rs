@@ -69,3 +69,27 @@ fn stop_candidate_query_discovers_unlocked_in_primary_key_order() {
 		stop_candidate_query("acme", Stop::Flow(&[Uuid::from_u128(1)])).unwrap();
 	assert!(!flow_skip_locked);
 }
+
+#[rstest::rstest]
+#[case::requester(Stop::Requester("alice"), r#""requester" = 'alice'"#)]
+#[case::thread(Stop::Thread(Uuid::from_u128(3)), r#""thread_id" = "#)]
+#[case::space(
+	Stop::ScratchSpace(Uuid::from_u128(4), "gone"),
+	r#""scratch_space_id" = "#
+)]
+#[case::flow(Stop::Flow(&[Uuid::from_u128(5)]), r#""id" IN "#)]
+fn the_lock_asks_again_for_what_discovery_asked(#[case] stop: Stop<'_>, #[case] filter: &str) {
+	// A Duty that moved to another space, Thread or Requester between discovery
+	// and the lock no longer matches, so it is not stopped for the old one.
+	let (discovery, ..) = stop_candidate_query("acme", stop).unwrap();
+	let mut lock = Query::select();
+	lock.column(Alias::new("id"));
+	reached(&mut lock, "acme", stop);
+	for sql in [
+		discovery.to_string(PostgresQueryBuilder),
+		lock.to_string(PostgresQueryBuilder),
+	] {
+		assert!(sql.contains(filter), "{sql}");
+		assert!(sql.contains(r#""tenant" = 'acme'"#), "{sql}");
+	}
+}

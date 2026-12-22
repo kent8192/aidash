@@ -32,7 +32,7 @@ impl TenantAdministrations {
 			.atomic(&administrator.scope()?, async |tx| {
 				let audit = if let Some(update) = update {
 					let (_, audit) = administrator
-						.locked_authorized(tx, TENANT_INSTRUCTIONS_UPDATE, true)
+						.locked_settings(tx, TENANT_INSTRUCTIONS_UPDATE, true)
 						.await?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					repository::set(

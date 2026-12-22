@@ -45,6 +45,22 @@ pub async fn thread_create(
 	crate::http::json(service.thread_create(actor, input).await)
 }
 
+/// A person corrects a result of a closed Thread. A new Thread does the work and
+/// the closed one is not reopened (ADR 0253).
+#[post(
+	"/api/threads/{id}/corrections",
+	name = "thread-correct",
+	auth = "protected"
+)]
+pub async fn thread_correct(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	Json(input): Json<super::super::serializers::management::CorrectionInput>,
+) -> ViewResult<Response> {
+	crate::http::json(service.thread_correct(actor, id, input).await)
+}
+
 #[get("/api/threads/{id}", name = "thread-get", auth = "protected")]
 pub async fn thread_get(
 	#[inject] service: Depends<CollaborationManagement>,
@@ -109,6 +125,20 @@ pub async fn task_goal_change(
 	crate::http::json(service.task_goal(actor, id, Some(change)).await)
 }
 
+#[post(
+	"/api/tasks/{id}/unrecorded-calls/{call}/acknowledge",
+	name = "task-call-acknowledge",
+	auth = "protected"
+)]
+pub async fn task_call_acknowledge(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path((id, call)): Path<(Uuid, Uuid)>,
+	Json(input): Json<crate::apps::workspaces::repositories::goals::Acknowledge>,
+) -> ViewResult<Response> {
+	crate::http::json(service.task_call_acknowledge(actor, id, call, input).await)
+}
+
 #[get("/api/nodes/{node}/kanban", name = "node-kanban", auth = "protected")]
 pub async fn kanban(
 	#[inject] service: Depends<CollaborationManagement>,
@@ -117,6 +147,15 @@ pub async fn kanban(
 	Query(cursors): Query<aidash_domain::threads::kanban::Cursors>,
 ) -> ViewResult<Response> {
 	crate::http::json(service.kanban(actor, node, cursors).await)
+}
+
+#[get("/api/nodes/{node}/reports", name = "node-reports", auth = "protected")]
+pub async fn reports(
+	#[inject] service: Depends<crate::apps::identity::services::reports::ReportsService>,
+	#[inject] actor: Actor,
+	Path(node): Path<String>,
+) -> ViewResult<Response> {
+	crate::http::json(service.node_report(actor, node).await)
 }
 
 #[reinhardt::put(
@@ -218,6 +257,53 @@ pub async fn queue_limit(
 	Json(input): Json<super::super::serializers::management::QueueLimitInput>,
 ) -> ViewResult<Response> {
 	crate::http::json(service.queue_limit(actor, id, queue, input).await)
+}
+
+/// A person resumes a Work Queue's Breaker Hold (#1849). The failed items are
+/// retried first, from their saved work.
+#[reinhardt::post(
+	"/api/threads/{id}/queues/{queue}/resume",
+	name = "thread-queue-resume",
+	auth = "protected"
+)]
+pub async fn queue_resume(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path((id, queue)): Path<(Uuid, String)>,
+) -> ViewResult<Response> {
+	crate::http::json(service.queue_resume(actor, id, queue).await)
+}
+
+/// A person takes an exit of a Work Queue's Pilot Gate (ADR 0253): a new round
+/// with a fresh sample, or a waiver for the present configuration. `epoch` is
+/// the state the person decided about. Closing the queue is its own operation.
+#[reinhardt::post(
+	"/api/threads/{id}/queues/{queue}/pilot",
+	name = "thread-queue-pilot",
+	auth = "protected"
+)]
+pub async fn queue_pilot(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path((id, queue)): Path<(Uuid, String)>,
+	Json(input): Json<super::super::serializers::management::PilotDecisionInput>,
+) -> ViewResult<Response> {
+	crate::http::json(service.queue_pilot(actor, id, queue, input).await)
+}
+
+/// A person closes a Work Queue (#1849): pending items are cancelled and a
+/// Breaker Hold's failures become final.
+#[reinhardt::post(
+	"/api/threads/{id}/queues/{queue}/close",
+	name = "thread-queue-close",
+	auth = "protected"
+)]
+pub async fn queue_close(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path((id, queue)): Path<(Uuid, String)>,
+) -> ViewResult<Response> {
+	crate::http::json(service.queue_close(actor, id, queue).await)
 }
 
 #[get(
