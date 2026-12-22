@@ -101,7 +101,7 @@ pub(crate) async fn handoff<T: Serialize>(
 	let denial = result.as_ref().err().and_then(|error| {
 		access.marketplace_audit.clone().map(|mut audit| {
 			audit["outcome"] = serde_json::json!(match error {
-				Error::Forbidden => "denied",
+				Error::Forbidden | Error::ForbiddenBecause(_) => "denied",
 				Error::Unauthorized => "unauthorized",
 				Error::Conflict(_) => "conflict",
 				_ => "failed",

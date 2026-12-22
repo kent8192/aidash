@@ -811,13 +811,14 @@ pub(crate) async fn usable_tool_bindings(
 					Ok(()) => usable.bindings.push(binding.clone()),
 					Err(
 						crate::Error::Forbidden
+						| crate::Error::ForbiddenBecause(_)
 						| crate::Error::NotFound(_)
 						| crate::Error::AuthorityRefused(_),
 					) => {}
 					Err(error) => return Err(error),
 				}
 			}
-			Err(crate::Error::Forbidden)
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
 			| Err(crate::Error::NotFound(_))
 			| Err(crate::Error::AuthorityRefused(_)) => {}
 			Err(error) => return Err(error),
@@ -1153,6 +1154,12 @@ impl Management<'_> {
 					"invalid journal range".into(),
 				));
 			}
+			crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+				&mut **self.access.tx.native_mut(),
+				run.id,
+				crate::database::lock_order::LockMode::Share,
+			)
+			.await?;
 			let count: i64 = crate::database::native::query_scalar(
 				&Query::select()
 					.expr(Expr::cust("COUNT(*)"))

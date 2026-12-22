@@ -1795,10 +1795,22 @@ pub(crate) async fn execute_row_update<T: Record>(
 	build: impl FnOnce(&mut UpdateStatement),
 ) -> Result<Option<T>> {
 	let mut update = Query::update();
-	update.table(Alias::new(table_name(resource)?));
 	build(&mut update);
-	update.returning_all();
-	let sql = update.to_string(PostgresQueryBuilder);
+	execute_built_row_update(tx, resource, id, &mut update).await
+}
+
+/// [`execute_row_update`] for a statement that its caller has built and that
+/// does not name the table: `resource` does.
+pub(crate) async fn execute_built_row_update<T: Record>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	id: uuid::Uuid,
+	update: &mut UpdateStatement,
+) -> Result<Option<T>> {
+	let sql = update
+		.table(Alias::new(table_name(resource)?))
+		.returning_all()
+		.to_string(PostgresQueryBuilder);
 	let keys = vec![LockKey::Uuid(id)];
 	let behavior = super::late_in(tx, resource, &keys).await?;
 	let previous = match behavior {
@@ -1834,6 +1846,18 @@ pub(crate) async fn execute_ordered_update(
 	matching: impl FnOnce(&mut SelectStatement),
 	build: impl FnOnce(&mut UpdateStatement),
 ) -> Result<u64> {
+	let changed = execute_ordered_update_ids(tx, resource, mode, matching, build).await?;
+	Ok(changed.len() as u64)
+}
+
+/// [`execute_ordered_update`] that names the rows it changed.
+pub(crate) async fn execute_ordered_update_ids(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	mode: LockMode,
+	matching: impl FnOnce(&mut SelectStatement),
+	build: impl FnOnce(&mut UpdateStatement),
+) -> Result<Vec<Uuid>> {
 	let mut rows = Query::select();
 	rows.column(Alias::new("id"))
 		.from(Alias::new(table_name(resource)?));
@@ -1842,7 +1866,7 @@ pub(crate) async fn execute_ordered_update(
 	let behavior = super::late_in(tx, resource, &[LockKey::All]).await?;
 	let ids = locked_ids(tx, resource, vec![LockKey::All], mode, behavior, rows, "id").await?;
 	if ids.is_empty() {
-		return Ok(0);
+		return Ok(ids);
 	}
 	execute_update_for_mode(
 		tx,
@@ -1855,7 +1879,8 @@ pub(crate) async fn execute_ordered_update(
 			update.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)));
 		},
 	)
-	.await
+	.await?;
+	Ok(ids)
 }
 
 /// Unbounded DML on a table that its caller knows only by name, as the purges

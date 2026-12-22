@@ -219,7 +219,9 @@ pub(crate) async fn can_read_published_node(
 	}
 	let resource = match access.node_resource(&target.node).await {
 		Ok(resource) => resource,
-		Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			return Ok(false);
+		}
 		Err(error) => return Err(error),
 	};
 	access

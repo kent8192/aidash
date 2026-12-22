@@ -712,7 +712,7 @@ impl ServiceSecrets {
 				Ok((token, route)) => (token, route, None),
 				// Only a missing, refused or lapsed connection asks the person to
 				// reconnect; a database or broker outage stays an error.
-				Err(Error::Forbidden | Error::NotFound(_)) => {
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 					return Ok(ExternalAdmission::Reconnect {
 						resource: resource.clone(),
 					});
@@ -917,7 +917,7 @@ impl ServiceMeter {
 		// A refusal is a decision about bytes already forwarded: they stay.
 		let decision = match self.still_usable(&mut tx).await {
 			Ok(()) => Ok(()),
-			Err(Error::Forbidden) => Err(Error::Forbidden),
+			Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_))) => Err(error),
 			Err(error) => return Err(error),
 		};
 		tx.commit().await?;

@@ -247,7 +247,8 @@ pub(crate) async fn after_runs(tx: &mut dyn TransactionExecutor, task: &Task) ->
 
 /// A new Task's conducted Thread must stay open until the insert commits.
 /// guard_conducted_task_write shares the row; take it first, without
-/// waiting. Since #1847 an INSERT takes no hierarchy key (execution 0315).
+/// waiting. The trigger takes the Thread hierarchy key only for an INSERT
+/// with both a parent and dependencies (execution 0315).
 pub(super) async fn insert_target(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
 	let conducted = native::query_scalar::<bool>(
 		&Query::select()

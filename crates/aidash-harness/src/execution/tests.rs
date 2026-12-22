@@ -158,7 +158,7 @@ impl ExecutionRecoveryStore for Scope {
 		run: &Run,
 		token: Uuid,
 		reason: &str,
-		event: &str,
+		event: aidash_application::recovery::Pause,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		assert_eq!(
@@ -171,7 +171,7 @@ impl ExecutionRecoveryStore for Scope {
 			reason.ends_with(": an authority check refused this step"),
 			"{reason}"
 		);
-		assert_eq!(event, "execution.authorization_blocked");
+		assert_eq!(event.event(), "execution.authorization_blocked");
 		self.trace.lock().unwrap().push("pause");
 		Ok(())
 	}

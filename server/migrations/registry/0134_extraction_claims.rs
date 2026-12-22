@@ -6,10 +6,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0134_extraction_claims", "registry")
-		.add_dependency(
-			"registry",
-			"0128_merge_topology_and_external_agent_descriptor",
-		)
+		.add_dependency("registry", "0133_conductor_decision_tools")
 		.add_operation(Operation::AddColumn {
 			table: "agent_knowledge_extractions".into(),
 			column: ColumnDefinition::new("claim_id", FieldType::Uuid).with_not_null(false),

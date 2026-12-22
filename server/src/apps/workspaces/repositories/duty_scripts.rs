@@ -233,7 +233,7 @@ pub(crate) async fn cancel_open(
 	tenant: &str,
 	duty: Uuid,
 ) -> Result<()> {
-	crate::database::lock_order::execute_ordered_update(
+	let cancelled = crate::database::lock_order::execute_ordered_update_ids(
 		&mut *tx,
 		crate::database::lock_order::LockResource::TaskExecutions,
 		crate::database::lock_order::LockMode::Update,
@@ -268,6 +268,16 @@ pub(crate) async fn cancel_open(
 		},
 	)
 	.await?;
+	for run in cancelled {
+		crate::apps::execution::repositories::interventions::transition(
+			tx,
+			run,
+			aidash_domain::intervention::Recovery::Automatic,
+			"",
+		)
+		.await?
+		.defer_to_sweep();
+	}
 	Ok(())
 }
 

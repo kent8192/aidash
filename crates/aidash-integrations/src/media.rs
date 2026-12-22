@@ -191,6 +191,183 @@ fn trim_opus(
 	))
 }
 
+/// Metadata of a WAV rendition written directly to disk-backed spool storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedWav {
+	pub size_bytes: u64,
+	pub sha256: String,
+	pub duration_ms: i64,
+}
+
+/// Transcode audio from a file on disk directly to a disk-backed WAV spool file
+/// (never holding the full uncompressed PCM WAV in worker RAM, ADR 0246).
+pub fn render_wav_to_spool(
+	media_type: &str,
+	input_path: &std::path::Path,
+	output_path: &std::path::Path,
+) -> Result<RenderedWav, Refusal> {
+	use sha2::{Digest as _, Sha256};
+	use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+	if !media_type.starts_with("audio/") {
+		return Err(Refusal::Undecodable);
+	}
+	let mut header = [0u8; aidash_domain::provider::MEDIA_HEADER_BYTES];
+	let input_file = std::fs::File::open(input_path).map_err(|_| Refusal::Undecodable)?;
+	let file_len = input_file
+		.metadata()
+		.map_err(|_| Refusal::Undecodable)?
+		.len();
+	let mut reader = input_file;
+	let head_len = reader.read(&mut header).map_err(|_| Refusal::Undecodable)?;
+	if aidash_domain::provider::validate_media_header(media_type, &header[..head_len]).is_err() {
+		return Err(Refusal::Undecodable);
+	}
+	if matches!(media_type, "audio/wav" | "audio/x-wav") {
+		let declared = header
+			.get(4..8)
+			.and_then(|value| <[u8; 4]>::try_from(value).ok())
+			.map(u32::from_le_bytes)
+			.ok_or(Refusal::Undecodable)?;
+		if u64::from(declared) + 8 > file_len {
+			return Err(Refusal::Undecodable);
+		}
+	}
+	reader
+		.seek(SeekFrom::Start(0))
+		.map_err(|_| Refusal::Undecodable)?;
+	let extension = audio_extension(media_type)?;
+	let source = MediaSourceStream::new(Box::new(reader), MediaSourceStreamOptions::default());
+	let mut hint = Hint::new();
+	hint.with_extension(extension);
+	let mut format = symphonia::default::get_probe()
+		.format(
+			&hint,
+			source,
+			&FormatOptions {
+				enable_gapless: true,
+				..Default::default()
+			},
+			&MetadataOptions::default(),
+		)
+		.map_err(|_| Refusal::Undecodable)?
+		.format;
+	let track = format.default_track().ok_or(Refusal::Undecodable)?;
+	let id = track.id;
+	let mut decoder = AudioDecoder::new(&track.codec_params)?;
+	let mut output = std::fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.create_new(true)
+		.open(output_path)
+		.map_err(|_| Refusal::Undecodable)?;
+	// Write placeholder 44-byte RIFF/WAVE header; patch exact sizes at EOF.
+	output
+		.write_all(&[0u8; 44])
+		.map_err(|_| Refusal::Undecodable)?;
+	let mut writer = std::io::BufWriter::with_capacity(64 * 1024, output);
+	let mut pcm_bytes = 0_u64;
+	let mut nanos = 0_u128;
+	let mut frames = 0_u64;
+	let mut phase = 0_u64;
+	let mut previous_rate = None;
+	loop {
+		let packet = match format.next_packet() {
+			Ok(packet) => packet,
+			Err(AudioError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+			Err(_) => return Err(Refusal::Undecodable),
+		};
+		if packet.track_id() != id {
+			continue;
+		}
+		let (samples, sample_rate, channels) = decoder.samples(&packet)?;
+		if sample_rate == 0 || channels == 0 || !samples.len().is_multiple_of(channels) {
+			return Err(Refusal::Undecodable);
+		}
+		let count = (samples.len() / channels) as u64;
+		frames = frames.checked_add(count).ok_or(Refusal::TooLarge)?;
+		nanos = nanos
+			.checked_add(u128::from(count) * 1_000_000_000 / u128::from(sample_rate))
+			.ok_or(Refusal::TooLarge)?;
+		if nanos > u128::from(MAX_AUDIO_MILLIS) * 1_000_000 {
+			return Err(Refusal::TooLarge);
+		}
+		if previous_rate.is_some_and(|rate| rate != sample_rate) {
+			return Err(Refusal::Undecodable);
+		}
+		previous_rate = Some(sample_rate);
+		for frame in samples.chunks_exact(channels) {
+			let mono = frame.iter().copied().sum::<f32>() / channels as f32;
+			if !mono.is_finite() {
+				return Err(Refusal::Undecodable);
+			}
+			phase += 16_000;
+			while phase >= u64::from(sample_rate) {
+				phase -= u64::from(sample_rate);
+				let sample = (mono.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+				writer
+					.write_all(&sample.to_le_bytes())
+					.map_err(|_| Refusal::Undecodable)?;
+				pcm_bytes = pcm_bytes.checked_add(2).ok_or(Refusal::TooLarge)?;
+			}
+		}
+	}
+	if frames == 0 {
+		return Err(Refusal::Undecodable);
+	}
+	let size = u32::try_from(pcm_bytes).map_err(|_| Refusal::TooLarge)?;
+	let mut file = writer.into_inner().map_err(|_| Refusal::Undecodable)?;
+	let mut riff_header = [0u8; 44];
+	riff_header[..4].copy_from_slice(b"RIFF");
+	riff_header[4..8].copy_from_slice(&(36 + size).to_le_bytes());
+	riff_header[8..12].copy_from_slice(b"WAVE");
+	riff_header[12..16].copy_from_slice(b"fmt ");
+	riff_header[16..20].copy_from_slice(&16_u32.to_le_bytes());
+	riff_header[20..22].copy_from_slice(&1_u16.to_le_bytes());
+	riff_header[22..24].copy_from_slice(&1_u16.to_le_bytes());
+	riff_header[24..28].copy_from_slice(&16_000_u32.to_le_bytes());
+	riff_header[28..32].copy_from_slice(&32_000_u32.to_le_bytes());
+	riff_header[32..34].copy_from_slice(&2_u16.to_le_bytes());
+	riff_header[34..36].copy_from_slice(&16_u16.to_le_bytes());
+	riff_header[36..40].copy_from_slice(b"data");
+	riff_header[40..44].copy_from_slice(&size.to_le_bytes());
+	file.seek(SeekFrom::Start(0))
+		.map_err(|_| Refusal::Undecodable)?;
+	file.write_all(&riff_header)
+		.map_err(|_| Refusal::Undecodable)?;
+	file.sync_all().map_err(|_| Refusal::Undecodable)?;
+	file.seek(SeekFrom::Start(0))
+		.map_err(|_| Refusal::Undecodable)?;
+	let mut hasher = Sha256::new();
+	let mut buf = [0u8; 64 * 1024];
+	let mut total = 0_u64;
+	loop {
+		let n = file.read(&mut buf).map_err(|_| Refusal::Undecodable)?;
+		if n == 0 {
+			break;
+		}
+		hasher.update(&buf[..n]);
+		total = total.checked_add(n as u64).ok_or(Refusal::TooLarge)?;
+	}
+	Ok(RenderedWav {
+		size_bytes: total,
+		sha256: format!("{:x}", hasher.finalize()),
+		duration_ms: nanos.div_ceil(1_000_000) as i64,
+	})
+}
+
+fn audio_extension(media_type: &str) -> Result<&'static str, Refusal> {
+	match media_type {
+		"audio/wav" | "audio/x-wav" => Ok("wav"),
+		"audio/mpeg" => Ok("mp3"),
+		"audio/mp4" | "audio/x-m4a" => Ok("m4a"),
+		"audio/aac" => Ok("aac"),
+		"audio/ogg" => Ok("ogg"),
+		"audio/webm" => Ok("webm"),
+		"audio/flac" | "audio/x-flac" => Ok("flac"),
+		_ => Err(Refusal::Undecodable),
+	}
+}
+
 /// Render a bounded input as little-endian 16-bit mono PCM at 16 kHz.
 pub fn render_wav(media_type: &str, bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
 	if !media_type.starts_with("audio/") {
@@ -502,5 +679,20 @@ mod tests {
 			validate("audio/mpeg", &pcm_wav(1)),
 			Err(Refusal::Undecodable)
 		);
+	}
+
+	#[test]
+	fn render_wav_to_spool_writes_valid_wav_and_matching_sha256() {
+		use sha2::{Digest as _, Sha256};
+		let dir = tempfile::tempdir().unwrap();
+		let input_path = dir.path().join("input.mp3");
+		let output_path = dir.path().join("output.wav");
+		std::fs::write(&input_path, include_bytes!("media/fixtures/short.mp3")).unwrap();
+		let rendered = render_wav_to_spool("audio/mpeg", &input_path, &output_path).unwrap();
+		let bytes = std::fs::read(&output_path).unwrap();
+		assert_eq!(bytes.len() as u64, rendered.size_bytes);
+		assert_eq!(format!("{:x}", Sha256::digest(&bytes)), rendered.sha256);
+		let measured = validate("audio/wav", &bytes).unwrap();
+		assert!((measured.duration_ms.unwrap() - rendered.duration_ms).abs() <= 1);
 	}
 }

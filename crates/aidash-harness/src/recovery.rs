@@ -1,6 +1,9 @@
 //! Durable worker recovery. Retrying an outbox never repeats a failed tool.
 use aidash_application::{
-	Result, authorization::refusal_note, ports::ExecutionRecoveryStore, recovery::ExecutionFailure,
+	Result,
+	authorization::refusal_note,
+	ports::ExecutionRecoveryStore,
+	recovery::{ExecutionFailure, StepFailure},
 };
 use aidash_domain::run_state::{
 	OutageCadence, OutageTracking, SEMANTIC_CONTEXT_OUTAGE, TerminalCause, TerminalKind,
@@ -169,9 +172,10 @@ fn stage(run: &Run) -> String {
 pub async fn recover(
 	store: &dyn ExecutionRecoveryStore,
 	token: Uuid,
-	failure: ExecutionFailure,
+	failure: impl Into<StepFailure>,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
+	let StepFailure { failure, boundary } = failure.into();
 	let Some(mut current) = store.leased_run(token).await? else {
 		return Ok(false);
 	};
@@ -362,7 +366,7 @@ pub async fn recover(
 					&current,
 					token,
 					&failure.message(),
-					"execution.node_unreachable",
+					aidash_application::recovery::Pause::Node,
 					None,
 				)
 				.await?;
@@ -389,7 +393,7 @@ pub async fn recover(
 				&current,
 				token,
 				&authority.reason(),
-				"execution.authorization_blocked",
+				authority.pause(),
 				authority.refusal(),
 			)
 			.await?;
@@ -404,14 +408,14 @@ pub async fn recover(
 				PLAN_ALLOWANCE,
 				OutageCadence::PlanAllowance,
 				aidash_domain::plan_connections::Failure::UsageLimit.to_string(),
-				"execution.plan_allowance_exhausted",
+				aidash_application::recovery::Pause::PlanAllowance,
 			)
 		} else {
 			(
 				wait.service.as_str(),
 				OutageCadence::Service,
 				wait.to_string(),
-				"execution.service_unavailable",
+				aidash_application::recovery::Pause::Service,
 			)
 		};
 		let deadline = wait.started_at + aidash_domain::run_state::OUTAGE_BOUND;
@@ -507,7 +511,7 @@ pub async fn recover(
 					&current,
 					token,
 					&failure.message(),
-					"execution.service_unavailable",
+					aidash_application::recovery::Pause::Service,
 					None,
 				)
 				.await?;
@@ -534,7 +538,13 @@ pub async fn recover(
 			.await?
 		{
 			store
-				.pause(&current, token, message, "execution.budget_exhausted", None)
+				.pause(
+					&current,
+					token,
+					message,
+					aidash_application::recovery::Pause::Budget,
+					None,
+				)
 				.await?;
 		}
 	} else if let ExecutionFailure::PlanAllowance(ref message) = failure {
@@ -563,7 +573,7 @@ pub async fn recover(
 					&current,
 					token,
 					message,
-					"execution.plan_allowance_exhausted",
+					aidash_application::recovery::Pause::PlanAllowance,
 					None,
 				)
 				.await?;
@@ -574,7 +584,7 @@ pub async fn recover(
 				&current,
 				token,
 				message,
-				"execution.media_route_blocked",
+				aidash_application::recovery::Pause::MediaRoute,
 				None,
 			)
 			.await?;
@@ -635,7 +645,7 @@ pub async fn recover(
 					&current,
 					token,
 					message,
-					"execution.service_unavailable",
+					aidash_application::recovery::Pause::Service,
 					None,
 				)
 				.await?;
@@ -673,7 +683,7 @@ pub async fn recover(
 					.unwrap_or_else(|_| chrono::Duration::seconds(1)),
 				0,
 			),
-			_ => {
+			ExecutionFailure::DatabaseUnavailable => {
 				let waits = current
 					.recovery
 					.retry
@@ -682,6 +692,7 @@ pub async fn recover(
 					.saturating_add(1);
 				(database_wait_delay(waits, Uuid::new_v4().as_u128()), waits)
 			}
+			_ => (chrono::Duration::seconds(1), 0),
 		};
 		current.recovery.retry = Some(RetryState {
 			// Waiting for a resource spends none of the attempts that bound a step failure.
@@ -777,7 +788,14 @@ pub async fn recover(
 			.save(&current, token, "execution.failure_deferred_for_connection")
 			.await?;
 	} else {
-		let target = if current.control == RunControl::Cancelled {
+		// A could_not the Agent declared before this failure stays the cause,
+		// even if the save that would have recorded it is what failed.
+		if let Some(declared) = TerminalCause::declared(current.context.task_outcome.as_ref()) {
+			current.causes.end(declared);
+		}
+		let target = if current.causes.ended_by() == Some(TerminalKind::CouldNot) {
+			FailureTarget::Failed
+		} else if current.control == RunControl::Cancelled {
 			FailureTarget::Cancelled
 		} else if matches!(failure, ExecutionFailure::QueueLimit) {
 			FailureTarget::QueueLimit
@@ -796,14 +814,9 @@ pub async fn recover(
 			wake_at: now,
 			last_delivery_error: None,
 		}));
-		// A could_not the Agent declared before this failure stays the cause,
-		// even if the save that would have recorded it is what failed.
-		if let Some(declared) = TerminalCause::declared(current.context.task_outcome.as_ref()) {
-			current.causes.end(declared);
-		}
 		current.causes.end(match ending {
 			TerminalKind::Cancelled => TerminalCause::new(ending),
-			_ => TerminalCause::failed(ending, failure.message()),
+			_ => TerminalCause::failed(ending, failure.message()).from_boundary(boundary),
 		});
 		current
 			.causes
@@ -819,8 +832,7 @@ pub async fn recover(
 /// database: 1, 2, 4, 8, 16 and then 30 seconds, each scaled by a factor
 /// between 0.5 and 1 drawn from `entropy`, so Runs that met the same busy
 /// rows do not all return together (#1847). No wait is longer than its
-/// step: a Run deferred once, for example because input arrived while it
-/// inferred, still returns within the second it always did.
+/// step.
 fn database_wait_delay(waits: u32, entropy: u128) -> chrono::Duration {
 	const SECONDS: [i64; 6] = [1, 2, 4, 8, 16, 30];
 	let step = (waits.max(1) - 1).min(SECONDS.len() as u32 - 1) as usize;

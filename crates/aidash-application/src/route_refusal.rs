@@ -12,10 +12,6 @@ pub enum RouteReason {
 		tags: Vec<String>,
 	},
 	EndpointMissing,
-	ContextTooLong {
-		estimated: u64,
-		limit: u64,
-	},
 	NotZeroDataRetention,
 	/// The endpoint keeps content to prevent abuse, which never meets
 	/// strict zero data retention (#961).
@@ -44,10 +40,6 @@ impl fmt::Display for RouteReason {
 				write!(f, "; pin a leaf tag, one no other endpoint tag sits under")
 			}
 			Self::EndpointMissing => write!(f, "endpoint missing from the catalog"),
-			Self::ContextTooLong { estimated, limit } => write!(
-				f,
-				"context too long: estimated {estimated} tokens > limit {limit}"
-			),
 			Self::NotZeroDataRetention => write!(f, "not on the zero data retention list"),
 			Self::SafetyRetentionOnly => write!(
 				f,

@@ -187,7 +187,7 @@ pub(super) async fn erase(
 			.await
 			{
 				Ok(()) => false,
-				Err(Error::Forbidden | Error::Conflict(_)) => true,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => true,
 				Err(error) => return Err(error),
 			};
 		if withdrawn {

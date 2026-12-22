@@ -106,7 +106,7 @@ pub(crate) async fn list(
 		.await;
 		match current {
 			Ok(()) => result.push(value),
-			Err(Error::Conflict(_) | Error::Forbidden) => {
+			Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
 				let mut hidden = value;
 				hidden.state = CandidateState::Invalidated;
 				hidden.content.text.clear();

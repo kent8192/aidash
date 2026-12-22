@@ -59,6 +59,12 @@ pub enum Error {
 	ProjectionRetired(String),
 	#[error("{0}")]
 	Conflict(String),
+	#[error(
+		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
+	)]
+	StaleTaskPodRead,
+	#[error("{0}")]
+	RecipientInputLimit(String),
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity")]
@@ -88,6 +94,10 @@ pub enum Error {
 	CredentialUnauthorized(CredentialReason),
 	#[error("forbidden")]
 	Forbidden,
+	/// See [`aidash_application::Error::ForbiddenBecause`]. The API answers it exactly like
+	/// [`Error::Forbidden`]: the reason is never in the response.
+	#[error("forbidden")]
+	ForbiddenBecause(aidash_domain::ForbiddenReason),
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	#[error("forbidden")]
@@ -168,6 +178,8 @@ pub enum Error {
 	ProviderUnbound { provider: String },
 	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
 	MemoryClosed,
+	#[error("journal_expired")]
+	JournalExpired,
 	#[error("{message}")]
 	BudgetExhausted { stop: bool, message: String },
 	#[error("{0}")]
@@ -180,6 +192,8 @@ pub enum Error {
 	DeciderOutage,
 	#[error("the provider reported that the request exceeded its context window")]
 	ContextOverflow,
+	#[error("The Enterprise Broker rejected the request body before sending it to the provider")]
+	BrokerRequestBodyTooLarge,
 	#[error("Kubernetes observations unavailable; check service account and API connectivity")]
 	OrchestrationUnavailable,
 	/// A call to an outside service failed (ADR 0196); see
@@ -220,6 +234,8 @@ pub enum Error {
 	},
 	#[error("OpenRouter returned {status}: {reason}")]
 	ProviderRejected { status: u16, reason: String },
+	#[error("{reason}")]
+	ProviderInputTooLarge { status: u16, reason: String },
 	/// A Plan Connection could not serve a call (ADR 0007); never retried.
 	#[error("{0}")]
 	Plan(#[from] aidash_domain::plan_connections::Failure),
@@ -276,11 +292,14 @@ impl Error {
 					s.as_str(),
 					"tenant_configurator_administrator_required"
 						| "tenant_configurator_remote_grant_forbidden"
+				) || s.starts_with(
+					aidash_domain::memory::promotion::EPISODE_PROMOTION_BLOCKED_PREFIX,
 				) =>
 			{
 				(StatusCode::FORBIDDEN, s.clone())
 			}
 			Self::Invalid(s) => (StatusCode::BAD_REQUEST, s.clone()),
+			Self::RecipientInputLimit(s) => (StatusCode::BAD_REQUEST, s.clone()),
 			Self::ToolRetry { message, .. }
 				if message == aidash_application::subnode_journal::SEQUENCE_CONFLICT =>
 			{
@@ -301,6 +320,7 @@ impl Error {
 				tracing::debug!(reason = s, "request conflicts with current state");
 				(StatusCode::CONFLICT, s.clone())
 			}
+			Self::StaleTaskPodRead => (StatusCode::CONFLICT, self.to_string()),
 			Self::TaskPodCapacityPending(pending) => (
 				StatusCode::SERVICE_UNAVAILABLE,
 				format!("TASK_POD_CAPACITY_PENDING: {}", pending.reason),
@@ -318,6 +338,7 @@ impl Error {
 			Self::Connection(cause) => (StatusCode::CONFLICT, cause.code().into()),
 			Self::ScratchAccessDenied(_) => (StatusCode::FORBIDDEN, self.to_string()),
 			Self::Forbidden
+			| Self::ForbiddenBecause(_)
 			| Self::CredentialForbidden(_)
 			| Self::AuthorityRefused(_)
 			| Self::RunHidden(_)
@@ -358,6 +379,7 @@ impl Error {
 			| Self::SemanticUnavailable
 			| Self::MemoryClosed
 			| Self::OrchestrationUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+			Self::JournalExpired => (StatusCode::GONE, self.to_string()),
 			Self::ProviderUnbound { .. } => (StatusCode::CONFLICT, self.to_string()),
 			Self::BudgetExhausted { .. } => (StatusCode::PAYMENT_REQUIRED, self.to_string()),
 			Self::RemoteSemantic(reason) => (
@@ -382,11 +404,12 @@ impl Error {
 			Self::DeciderOutage | Self::NodeUnreachable { .. } => {
 				(StatusCode::SERVICE_UNAVAILABLE, self.to_string())
 			}
+			Self::BrokerRequestBodyTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, self.to_string()),
 			Self::ContextOverflow => (
 				StatusCode::BAD_REQUEST,
 				"the request exceeded the model context window".into(),
 			),
-			Self::ProviderRejected { status, .. } => (
+			Self::ProviderRejected { status, .. } | Self::ProviderInputTooLarge { status, .. } => (
 				StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY),
 				self.to_string(),
 			),
@@ -507,6 +530,7 @@ impl Error {
 			Self::Plan(aidash_domain::plan_connections::Failure::Unavailable(reason)) => {
 				json!({"error": message, "code": reason})
 			}
+			Self::JournalExpired => json!({"error": message, "code": "journal_expired"}),
 			Self::MediaDecoderBusy => json!({"error": message, "code": "media_decoder_busy"}),
 			Self::MediaDecodeTimeout => json!({"error": message, "code": "media_decode_timeout"}),
 			Self::ReadTimeout(_) => json!({"error": message, "code": "read_timeout"}),
@@ -521,6 +545,25 @@ impl Error {
 			Self::ScratchSettings(refusal) => {
 				use crate::apps::workspaces::serializers::scratch::ScratchSettingsError;
 				json!(ScratchSettingsError::new(&message, refusal))
+			}
+			Self::Invalid(s)
+				if s.starts_with(
+					aidash_domain::memory::promotion::EPISODE_PROMOTION_BLOCKED_PREFIX,
+				) =>
+			{
+				let blocked_reasons: Vec<&str> = s
+					.strip_prefix(
+						aidash_domain::memory::promotion::EPISODE_PROMOTION_BLOCKED_PREFIX,
+					)
+					.unwrap_or("")
+					.split(',')
+					.filter(|part| !part.is_empty())
+					.collect();
+				json!({
+					"error": s,
+					"code": "episode_promotion_blocked",
+					"blocked_reasons": blocked_reasons,
+				})
 			}
 			Self::Invalid(s)
 				if matches!(
@@ -770,6 +813,7 @@ impl From<aidash_domain::Error> for Error {
 			aidash_domain::Error::ScratchSettings(refusal) => Self::ScratchSettings(refusal),
 			aidash_domain::Error::Conflict(message) => Self::Conflict(message),
 			error @ aidash_domain::Error::UnsupportedState(_) => Self::Conflict(error.to_string()),
+			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
 		}
 	}
 }
@@ -784,6 +828,8 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Invalid(message) => Self::Invalid(message),
 			ApplicationError::InvalidDocument(violations) => Self::InvalidDocument(violations),
 			ApplicationError::Conflict(message) => Self::Conflict(message),
+			ApplicationError::StaleTaskPodRead => Self::StaleTaskPodRead,
+			ApplicationError::RecipientInputLimit(message) => Self::RecipientInputLimit(message),
 			ApplicationError::TaskPodCapacityPending(pending) => {
 				Self::TaskPodCapacityPending(pending)
 			}
@@ -803,6 +849,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Refused(code) => Self::Refused(code),
 			ApplicationError::Unauthorized => Self::Unauthorized,
 			ApplicationError::Forbidden => Self::Forbidden,
+			ApplicationError::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
 			ApplicationError::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			ApplicationError::IdentityDisabled => {
 				Self::CredentialForbidden(CredentialReason::IdentityDisabled)
@@ -857,11 +904,16 @@ impl From<aidash_application::Error> for Error {
 				Self::Context(reason)
 			}
 			ApplicationError::SummaryExhausted(block) => Self::SummaryExhausted(block),
+			ApplicationError::BrokerRequestBodyTooLarge => Self::BrokerRequestBodyTooLarge,
 			ApplicationError::ContextOverflow => Self::ContextOverflow,
+			ApplicationError::ProviderInputTooLarge { status, reason } => {
+				Self::ProviderInputTooLarge { status, reason }
+			}
 			ApplicationError::DeciderOutage => Self::DeciderOutage,
 			ApplicationError::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
 			ApplicationError::SemanticUnavailable => Self::SemanticUnavailable,
 			ApplicationError::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
+			ApplicationError::JournalExpired => Self::JournalExpired,
 			ApplicationError::MemoryClosed => Self::MemoryClosed,
 			ApplicationError::BudgetExhausted { stop, message } => {
 				Self::BudgetExhausted { stop, message }
@@ -973,6 +1025,19 @@ impl From<aidash_application::ports::capabilities::execution_pod::ExecutionPodEr
 }
 
 impl Error {
+	/// [`Error::Forbidden`], with or without a reason. Refusals that callers see differently,
+	/// such as [`Error::CredentialForbidden`], are not included.
+	pub fn is_forbidden(&self) -> bool {
+		matches!(self, Self::Forbidden | Self::ForbiddenBecause(_))
+	}
+
+	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {
+		match self {
+			Self::ForbiddenBecause(reason) => Some(*reason),
+			_ => None,
+		}
+	}
+
 	/// An outside call failed, a Runner refused, or a local failure occurred
 	/// that callers retrying outside failures treat the same way (ADR 0196).
 	pub(crate) fn is_external(&self) -> bool {
@@ -1028,6 +1093,8 @@ impl From<Error> for aidash_application::Error {
 				aidash_domain::Error::ScratchSettings(refusal).into()
 			}
 			Error::Conflict(message) => Self::Conflict(message),
+			Error::StaleTaskPodRead => Self::StaleTaskPodRead,
+			Error::RecipientInputLimit(message) => Self::RecipientInputLimit(message),
 			Error::QueueLimit => Self::QueueLimit,
 			Error::Settling => Self::Settling,
 			Error::TaskPodCapacityPending(pending) => Self::TaskPodCapacityPending(pending),
@@ -1044,6 +1111,7 @@ impl From<Error> for aidash_application::Error {
 			Error::Unprocessable(message) => Self::Unprocessable(message),
 			Error::FederationDisabled => Self::FederationDisabled,
 			Error::Forbidden => Self::Forbidden,
+			Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
 			Error::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			// The reason is for the HTTP caller; work refused by a credential pauses
 			// like any other refused authority (ADR 0131).
@@ -1084,13 +1152,18 @@ impl From<Error> for aidash_application::Error {
 			Error::Context(reason) => Self::Context(reason),
 			Error::SummaryExhausted(block) => Self::SummaryExhausted(block),
 			Error::DeciderOutage => Self::DeciderOutage,
+			Error::BrokerRequestBodyTooLarge => Self::BrokerRequestBodyTooLarge,
 			Error::ContextOverflow => Self::ContextOverflow,
+			Error::ProviderInputTooLarge { status, reason } => {
+				Self::ProviderInputTooLarge { status, reason }
+			}
 			Error::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
 			Error::MediaRouteUnavailable { model, candidates } => {
 				Self::MediaRouteUnavailable { model, candidates }
 			}
 			Error::SemanticUnavailable => Self::SemanticUnavailable,
 			Error::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
+			Error::JournalExpired => Self::JournalExpired,
 			Error::MemoryClosed => Self::MemoryClosed,
 			Error::BudgetExhausted { stop, message } => Self::BudgetExhausted { stop, message },
 			Error::IdentityStatusUnavailable => Self::IdentityStatusUnavailable,

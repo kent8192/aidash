@@ -67,7 +67,7 @@ impl RecallSelection {
 }
 
 /// The grant's native binding, still current on the Home.
-async fn binding(
+pub(crate) async fn binding(
 	store: &Store,
 	lease: &mut Lease<'_>,
 	grant: Uuid,
@@ -100,7 +100,8 @@ async fn binding(
 		binding.generation.as_ref(),
 		exclusive_thread,
 	)
-	.await?;
+	.await?
+	.pinned_by(&binding);
 	if current != binding {
 		return Err(Error::RemoteSemantic(Failure::Invalidated));
 	}
@@ -175,7 +176,9 @@ pub(crate) async fn recall(
 		let outcome = match read {
 			Ok(outcome) => outcome,
 			// A published bank this chain may not read is left out; the Agent's own bank is not.
-			Err(Error::Forbidden | Error::Conflict(_)) if !own => continue,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) if !own => {
+				continue;
+			}
 			Err(error) => return Err(error),
 		};
 		let recall = match outcome {

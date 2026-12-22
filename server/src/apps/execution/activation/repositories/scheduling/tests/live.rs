@@ -783,8 +783,18 @@ async fn sound_superset_producer_contract_and_future_suppression(
 		.unwrap();
 	assert_sound_superset(&store, team_run, true).await;
 
-	// 3. thread_task / duty_event 2-second coalescing window.
+	// 3. 2-second coalescing window of Thread events. A Duty event the Run
+	// cannot read never moves its wake.
 	let (th3, tk3) = add_thread_task(&store, space, &node).await;
+	let ev_wait = encode(
+		&RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: future,
+			cursor: 0,
+			resume: ResumeState::Ready(ReadyState {}),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
 	let ev_run = insert_run(
 		&store,
 		th3,
@@ -792,30 +802,48 @@ async fn sound_superset_producer_contract_and_future_suppression(
 		&node,
 		"WAITING",
 		"ACTIVE",
-		encode(
-			&RunState::Waiting(Box::new(WaitingState::TaskWait {
-				wake_at: future,
-				cursor: 0,
-				resume: ResumeState::Ready(ReadyState {}),
-			})),
-			&Default::default(),
-		)
-		.unwrap(),
+		ev_wait.clone(),
 		valid_ctx(false),
 		now,
 	)
 	.await;
-	sqlx::query("SELECT public.aidash_request_activation($1, 'duty_event:evt-1')")
+	for reason in [
+		"duty_event:evt-1".to_owned(),
+		format!("duty_event:{}", Uuid::new_v4()),
+	] {
+		sqlx::query("SELECT public.aidash_request_activation($1, $2)")
+			.bind(ev_run)
+			.bind(reason)
+			.execute(store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+	sqlx::query(
+		"UPDATE run_activations SET created_at = CURRENT_TIMESTAMP - interval '3 seconds' WHERE run_id = $1",
+	)
+	.bind(ev_run)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	set_wait(&store, ev_run, ev_wait).await;
+	let (kind, next) = wake_row(&store, ev_run).await;
+	assert_eq!(kind, "timed");
+	assert!(next.unwrap() > now + chrono::Duration::seconds(5));
+	settle_obligations(&store, ev_run).await;
+	let changed = format!("thread_task:{tk3}:RUNNING");
+	sqlx::query("SELECT public.aidash_request_activation($1, $2)")
 		.bind(ev_run)
+		.bind(&changed)
 		.execute(store.pool.fixture_driver())
 		.await
 		.unwrap();
 	assert_sound_superset(&store, ev_run, false).await;
 	// Backdate event past the 2-second coalescing window.
 	sqlx::query(
-		"UPDATE run_activations SET created_at = CURRENT_TIMESTAMP - interval '3 seconds', due_at = CURRENT_TIMESTAMP - interval '1 second' WHERE run_id = $1 AND reason = 'duty_event:evt-1'",
+		"UPDATE run_activations SET created_at = CURRENT_TIMESTAMP - interval '3 seconds', due_at = CURRENT_TIMESTAMP - interval '1 second' WHERE run_id = $1 AND reason = $2",
 	)
 	.bind(ev_run)
+	.bind(&changed)
 	.execute(store.pool.fixture_driver())
 	.await
 	.unwrap();

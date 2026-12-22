@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Json, Model as ModelTrait, OrmExecutor, QueryRow};
 use reinhardt::macros::Model;
-use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
+use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Order, Query};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -155,16 +155,24 @@ impl Run {
 		if ids.is_empty() {
 			return Ok(());
 		}
-		let rows = Self::objects()
-			.filter(Self::field_id().is_in(ids))
-			.filter(Self::field_control().eq(RunControl::Paused))
-			.all_with_executor(tx)
-			.await
-			.map_err(|error| crate::Error::from(reinhardt::core::exception::Error::from(error)))?;
-		// Each update locks its row, so go through them in key order (ADR 0231).
-		let mut rows: Vec<_> = rows.into_iter().filter(Self::waits_for_identity).collect();
-		rows.sort_unstable_by_key(|row| row.id);
-		for row in rows {
+		let mut query = Query::select();
+		query
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("control").eq("PAUSED"))
+			.order_by(Alias::new("id"), Order::Asc);
+		let rows: Vec<Self> = lock_order::query_all_models(
+			tx,
+			LockResource::TaskExecutions,
+			ids.into_iter().map(LockKey::Uuid).collect(),
+			LockMode::NoKeyUpdate,
+			None,
+			query,
+			Some("id"),
+		)
+		.await?;
+		for row in rows.into_iter().filter(Self::waits_for_identity) {
 			// A disabled identity does not come back by itself: a person decides.
 			let mut causes = row.run_causes();
 			causes.wait(
@@ -186,8 +194,40 @@ impl Run {
 				},
 			)
 			.await?;
+			crate::apps::execution::repositories::interventions::transition(
+				tx,
+				row.id,
+				aidash_domain::intervention::Recovery::NeedsDecision(
+					aidash_domain::intervention::Kind::IdentityDisabled,
+				),
+				"external identity disabled",
+			)
+			.await?
+			.defer_to_sweep();
 		}
 		Ok(())
+	}
+
+	pub(crate) async fn resume_recovery(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		deployment: &str,
+	) -> Result<aidash_domain::intervention::Recovery> {
+		if self.phase != RunPhase::Waiting {
+			return Ok(aidash_domain::intervention::Recovery::Automatic);
+		}
+		let (state, _) = aidash_domain::run_state::decode(
+			aidash_domain::RunPhase::Waiting,
+			self.pending.0.clone(),
+		)?;
+		crate::apps::execution::repositories::interventions::verify_wait_backing(
+			tx,
+			self.id,
+			&state,
+			aidash_domain::nodes::is_home(&self.home_node, deployment, &self.node),
+		)
+		.await?;
+		Ok(aidash_domain::intervention::Recovery::waiting(&state))
 	}
 
 	/// The caller retains its credential and policy lease through this commit.
@@ -195,6 +235,7 @@ impl Run {
 		db: &crate::database::native::Pool,
 		scope: &aidash_application::tenancy::TenancyScope,
 		id: Uuid,
+		deployment: &str,
 	) -> Result<bool> {
 		db.atomic(scope, async |tx| {
 			let mut query = Query::select();
@@ -241,6 +282,10 @@ impl Run {
 				},
 			)
 			.await?;
+			let recovery = row.resume_recovery(tx, deployment).await?;
+			crate::apps::execution::repositories::interventions::transition(tx, id, recovery, "")
+				.await?
+				.defer_to_sweep();
 			Ok(true)
 		})
 		.await

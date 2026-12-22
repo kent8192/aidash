@@ -30,6 +30,18 @@ pub struct ThreadEvent {
 	pub duty_event: Option<serde_json::Value>,
 }
 
+impl ThreadEvent {
+	/// Task statuses that end a team or handoff wait (#2008).
+	pub const WAIT_ENDING_STATUSES: [&'static str; 5] =
+		["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"];
+
+	pub fn ends_wait_for(&self, task: Uuid) -> bool {
+		self.duty_event.is_none()
+			&& self.task_id == task
+			&& Self::WAIT_ENDING_STATUSES.contains(&self.status.as_str())
+	}
+}
+
 /// The Thread task changes a waiting Run is told about.
 #[derive(Debug, Clone, Default)]
 pub struct ThreadEvents {
@@ -132,12 +144,45 @@ pub enum InferenceInterruption {
 	Superseded,
 }
 
-/// Work Queue progress of one Task Plan Task.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Work Queue progress of one Task Plan Task. `done` counts every item that
+/// ended; `completed`, `failed` and `cancelled` say how (#1902).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueueProgress {
 	pub done: u32,
+	#[serde(default)]
+	pub completed: u32,
+	#[serde(default)]
+	pub failed: u32,
+	#[serde(default)]
+	pub cancelled: u32,
 	pub running: u32,
 	pub left: u32,
+}
+
+impl From<aidash_domain::settlement::QueueOutcomeCounts> for QueueProgress {
+	fn from(counts: aidash_domain::settlement::QueueOutcomeCounts) -> Self {
+		Self {
+			done: counts.done,
+			completed: counts.completed,
+			failed: counts.failed,
+			cancelled: counts.cancelled,
+			running: counts.running,
+			left: counts.left,
+		}
+	}
+}
+
+impl From<QueueProgress> for aidash_domain::settlement::QueueOutcomeCounts {
+	fn from(progress: QueueProgress) -> Self {
+		Self {
+			done: progress.done,
+			completed: progress.completed,
+			failed: progress.failed,
+			cancelled: progress.cancelled,
+			running: progress.running,
+			left: progress.left,
+		}
+	}
 }
 
 /// What one Task Plan Task is doing and for how long (#1418 decision 6).
@@ -154,7 +199,7 @@ pub struct PlanTaskActivity {
 }
 
 /// A Conductor's Task Plan as the wait logic and the wake results read it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PlanActivity {
 	pub now: chrono::DateTime<chrono::Utc>,
 	/// Tasks the Conductor waits on: member Tasks of Running or Stopping plan Tasks,
@@ -163,6 +208,76 @@ pub struct PlanActivity {
 	/// Plan Tasks that are Ready with all dependencies met.
 	pub not_started: Vec<String>,
 	pub tasks: Vec<PlanTaskActivity>,
+	/// Set by [`ExecutionHome::plan_wake`], which reads it with the activity.
+	#[serde(flatten, skip_serializing_if = "Option::is_none")]
+	pub settlement: Option<PlanSettlement>,
+}
+
+fn is_zero(count: &usize) -> bool {
+	*count == 0
+}
+
+/// What has settled in the Conductor's work, under the names `task_plan_read`
+/// gives it, with the same counts for the same Run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PlanSettlement {
+	#[serde(rename = "settlement_rollup")]
+	pub rollup: aidash_domain::settlement::WorkRollupSnapshot,
+	pub deliverables: aidash_domain::settlement::DeliverableCounts,
+	/// The newest technical failures, at most [`PlanFailure::LIST_LIMIT`].
+	#[serde(rename = "failed_tasks", skip_serializing_if = "Vec::is_empty")]
+	pub failures: Vec<PlanFailure>,
+	/// How many older ones that limit left out.
+	#[serde(rename = "failed_tasks_omitted", skip_serializing_if = "is_zero")]
+	pub failures_omitted: usize,
+}
+
+/// The technical failure that ended one Task of the Conductor's work.
+///
+/// The Conductor's Run may use the whole cause on its own Node (ADR 0253 Section
+/// 2). The serialized form goes to the model, so it has the public code alone.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PlanFailure {
+	pub task_id: Uuid,
+	pub thread_id: Uuid,
+	#[serde(flatten)]
+	public: aidash_domain::settlement::PublicFailure,
+	#[serde(skip)]
+	cause: aidash_domain::settlement::FailureDisclosure,
+	#[serde(skip)]
+	retry_class: aidash_domain::settlement::RetryClass,
+}
+
+impl PlanFailure {
+	pub const LIST_LIMIT: usize = 20;
+
+	/// `retry_class` is the one of the whole settlement: a call that nobody
+	/// recorded keeps a failure with a person that its cause alone would retry.
+	pub fn new(
+		task_id: Uuid,
+		thread_id: Uuid,
+		failure: &aidash_domain::settlement::BoundaryFailure,
+		retry_class: aidash_domain::settlement::RetryClass,
+	) -> Self {
+		Self {
+			task_id,
+			thread_id,
+			public: failure.disclose_external_or_model(),
+			cause: failure.disclose_same_node_authorized(Some(thread_id), None, false),
+			retry_class,
+		}
+	}
+
+	/// Origin and code, for this Node only.
+	pub fn cause(&self) -> &aidash_domain::settlement::FailureDisclosure {
+		&self.cause
+	}
+
+	/// Who may retry the Task, as Reports and a Goal resume judge it. For this
+	/// Node only.
+	pub fn retry_class(&self) -> aidash_domain::settlement::RetryClass {
+		self.retry_class
+	}
 }
 
 #[async_trait]
@@ -247,10 +362,12 @@ pub trait ExecutionStore: Send + Sync {
 		self.save_run(run, token, "execution.semantic_recovered")
 			.await
 	}
-	/// Persist a newly pinned Estimate Snapshot without ending the worker's
-	/// lease, before the step relies on it, so a resumed step reuses it.
-	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.estimate_pinned").await
+	/// Persist `RecoveryState::public_skill_rendering` without ending the
+	/// worker's lease, before a provider sees a Skill envelope without its pins,
+	/// so a Worker that renders them pinned can no longer lease the Run.
+	async fn pin_skill_rendering(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(run, token, "execution.skill_rendering_pinned")
+			.await
 	}
 	/// Persist the plugin tools the Run just pinned without ending the worker's
 	/// lease, so a recovered Run never lists its servers again (ADR 0073).
@@ -275,17 +392,6 @@ pub trait ExecutionStore: Send + Sync {
 		self.finish_inference(run, token, attempt, ProgressOutcome::Accepted)
 			.await?;
 		Ok(result)
-	}
-	/// The newest calibration samples of one key, newest first, at most
-	/// [`aidash_domain::provider::estimate::CALIBRATION_WINDOW`]. Samples are
-	/// Deployment-wide and carry no Run, Tenant or attempt identifiers. A
-	/// store without samples leaves every key on the byte estimate.
-	async fn calibration_samples(
-		&self,
-		_upstream_model: &str,
-		_projection: aidash_domain::projection::ProjectionVersion,
-	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		Ok(Vec::new())
 	}
 	async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event>;
 	/// The Duty script this Run executes instead of asking a model (#1011,
@@ -567,6 +673,13 @@ pub trait ExecutionHome: Send + Sync {
 		Ok(None)
 	}
 	async fn task(&self) -> Result<Task>;
+	/// The Conductor's Task Plan with what has settled in it, both from one state
+	/// of the plan and with the authority of its Run. Work it handed out without
+	/// a Task Plan comes with an empty plan. `None` when it handed out nothing,
+	/// or when the read took too long.
+	async fn plan_wake(&self) -> Result<Option<PlanActivity>> {
+		Ok(None)
+	}
 	/// Reasons still needed before the Conductor can finish an adapted Playbook.
 	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
 		Ok(Vec::new())
@@ -800,7 +913,7 @@ pub trait ExecutionAuthority: Send + Sync {
 	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>>;
 	async fn human_message_media(
 		&self,
-		messages: &[(i64, Uuid, usize)],
+		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch>;
 	async fn admit_inference(
@@ -843,8 +956,12 @@ pub use super::context_source::{
 };
 
 /// References and transient data from the Run's one initial memory search.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StartMemory {
+	#[serde(default)]
 	pub sources: Vec<aidash_domain::memory::Evidence>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub documents: Vec<aidash_domain::memory::l0::DeliveredDocument>,
 	pub content: Value,
 }
 
@@ -884,6 +1001,16 @@ pub trait ExecutionEnvironment: Send + Sync {
 	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}
+	/// Recheck and hydrate only the exact L0 index entries delivered at Run
+	/// start, returning disabled status immediately if Memory Lookup was turned
+	/// off before the next inference (ADR 0217/0218).
+	async fn hydrate_start_l0(
+		&self,
+		_run: &Run,
+		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
+	) -> Result<Value> {
+		Ok(serde_json::json!({"status": "empty"}))
+	}
 	/// Pending deletion notices under the Run's current Home authority.
 	async fn memory_deletion_notices(
 		&self,
@@ -894,6 +1021,11 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// The process's Tool Parallelism ceiling. `None` keeps every call sequential.
 	fn tool_slots(&self) -> Option<&ToolSlots> {
 		None
+	}
+	/// Process-wide disk-backed worker spool (ADR 0246). Defaults to disabled
+	/// so tests without a configured spool fall back cleanly to the Journal.
+	fn worker_spool(&self) -> Arc<crate::worker_budget::WorkerSpool> {
+		crate::worker_budget::WorkerSpool::disabled()
 	}
 	/// Run one call of a Tool Batch. One task polls every call of a batch; an
 	/// environment that tracks open transactions per flow of work gives each
@@ -931,6 +1063,11 @@ pub trait ExecutionEnvironment: Send + Sync {
 	}
 	async fn goal_judge_model(&self, _run: &Run) -> Result<Option<Entry>> {
 		Ok(None)
+	}
+	/// Current revision of the Run's pinned OpenRouter credential. Absence
+	/// withholds strict delivery evidence without blocking inference.
+	async fn delivery_credential(&self, _model: &ModelConfig) -> Option<(Uuid, i64)> {
+		None
 	}
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>>;
 	/// The approval Decider the Tenant chose for `run`, with the Agent Binding's
@@ -1044,7 +1181,6 @@ pub trait ExecutionEnvironment: Send + Sync {
 	) -> Result<Vec<aidash_domain::research::intent::UrlIntent>> {
 		Ok(vec![])
 	}
-	async fn run_request_headroom(&self, run: &Run) -> Result<usize>;
 	async fn deliver_run_messages(&self, run: &Run) -> Result<()>;
 	async fn reconcile_run_messages(&self, run: &Run) -> Result<()>;
 	async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()>;

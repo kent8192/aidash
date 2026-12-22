@@ -9,6 +9,13 @@ use reinhardt::query::{
 use serde_json::Value;
 use uuid::Uuid;
 
+const INVOCATION_ID_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0003_0000_7000_8000_0000_0000_0003);
+
+/// Derive the stable immutable `invocation_id` for an invocation's primary key.
+pub(crate) fn invocation_id_for_key(key: &str) -> Uuid {
+	Uuid::new_v5(&INVOCATION_ID_NAMESPACE, key.as_bytes())
+}
+
 impl Invocation {
 	pub(crate) async fn complete(
 		tx: &mut dyn TransactionExecutor,
@@ -73,7 +80,11 @@ impl Invocation {
 			.value(Alias::new("uncertain_reason"), Option::<String>::None)
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("status").eq(Expr::value("STARTED")))
-			.returning([Alias::new("tool"), Alias::new("replay_safe")])
+			.returning([
+				Alias::new("idempotency_key"),
+				Alias::new("tool"),
+				Alias::new("replay_safe"),
+			])
 			.build(PostgresQueryBuilder);
 		let rows = tx.fetch_all(&sql, convert_values(values)).await?;
 		let mut calls = Vec::new();

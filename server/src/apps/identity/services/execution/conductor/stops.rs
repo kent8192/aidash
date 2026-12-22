@@ -140,6 +140,7 @@ pub(crate) async fn unended_runs(
 		.map(|member| member.task)
 		.chain(work_queues::collect_unended_item_tasks(runtime))
 		.chain(draining)
+		.chain(team.state.deferred_stops.tasks())
 		.collect();
 	if tasks.is_empty() {
 		return Ok(Vec::new());
@@ -164,7 +165,7 @@ pub(crate) async fn team_running(access: &mut Access, thread: Uuid) -> Result<bo
 		return Ok(false);
 	};
 	if team.state.stopped.is_some() {
-		return Ok(!team.state.is_stop_settled());
+		return Ok(!team.is_stop_settled());
 	}
 	if !team.is_team() && team.runtime.node_tasks.is_empty() {
 		return Ok(false);
@@ -254,7 +255,7 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 	.await?;
 	for thread in threads.iter().copied() {
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
-			&& subnode.state.stopped.is_none()
+			&& (subnode.state.stopped.is_none() || !subnode.state.deferred_stops.is_empty())
 		{
 			// Card head and Thread row are already locked NO KEY UPDATE above.
 			let live: Option<String> = native::query_scalar(

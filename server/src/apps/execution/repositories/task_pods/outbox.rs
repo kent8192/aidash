@@ -566,16 +566,14 @@ async fn run_layer(
 			let Some(placement) = placement(&current, None)? else {
 				return Ok(Outcome::Obsolete);
 			};
-			let mut body =
-				serde_json::to_value(ensure_settings(store, &current, &placement).await?)?;
-			let fields = body
-				.as_object_mut()
-				.ok_or_else(|| Error::Invalid("invalid Task Pod settings".into()))?;
-			fields.insert("pod_generation".into(), json!(pod_generation));
-			fields.insert("task_generation".into(), json!(task_generation));
-			fields.insert("claim_uid".into(), json!(claim_uid));
-			fields.insert("restore".into(), json!(restore));
-			fields.insert("fresh".into(), json!(fresh));
+			let body = aidash_application::ports::capabilities::runner::ensure_pod(
+				serde_json::to_value(ensure_settings(store, &current, &placement).await?)?,
+				*pod_generation,
+				*task_generation,
+				claim_uid.as_deref(),
+				restore.as_deref(),
+				*fresh,
+			)?;
 			let runner = bound_runner(store, &current.layer.tenant, placement).await?;
 			match runner.ensure_at_placement(&body).await {
 				Ok(_) => Ok(Outcome::Answered(Some(Answer::Ensured(
@@ -622,10 +620,10 @@ async fn run_layer(
 			} else {
 				"/v2/pods/delete"
 			};
-			let body = json!({
-				"scratch_space_id": current.layer.scratch_space_id,
-				"pod_generation": pod_generation,
-			});
+			let body = aidash_application::ports::capabilities::runner::pod_lifecycle(
+				current.layer.scratch_space_id,
+				*pod_generation,
+			);
 			let runner = crate::bootstrap::operation_runner(store)?;
 			match runner.lifecycle_call(path, &body, &placement).await {
 				// No Pod of that generation exists: it is gone (contract).
@@ -716,20 +714,13 @@ async fn run_layer(
 				return Ok(Outcome::Obsolete);
 			};
 			preservation::pin_inputs(store, &current.layer, placement.fence).await?;
-			// The Runner names a non-final reader by UUID. Only the server
-			// distinguishes on-demand copies from real Stints.
-			let wire_checkpoint = match checkpoint {
-				CheckpointKey::Copy(id) => json!({ "of": "stint", "id": id }),
-				_ => json!(checkpoint),
-			};
-			let body = json!({
-				"checkpoint": wire_checkpoint,
-				"task_generation": task_generation,
-				"versions": {
-					"base": current.layer.base_version_id,
-					"inherited": current.layer.inherited_version_id,
-				},
-			});
+			let body = aidash_application::ports::capabilities::runner::layer_snapshot(
+				checkpoint,
+				slot.layer.claim_uid.as_deref(),
+				*task_generation,
+				current.layer.base_version_id,
+				current.layer.inherited_version_id,
+			);
 			let runner = crate::bootstrap::operation_runner(store)?;
 			let failed = |counted| {
 				Outcome::Answered(Some(Answer::Layer(
@@ -788,11 +779,11 @@ async fn run_layer(
 			let Some(placement) = placement(&current, None)? else {
 				return Ok(Outcome::Obsolete);
 			};
-			let body = json!({
-				"scratch_space_id": current.layer.scratch_space_id,
-				"claim_uid": claim_uid,
-				"task_generation": slot.layer.task_generation,
-			});
+			let body = aidash_application::ports::capabilities::runner::layer_release(
+				current.layer.scratch_space_id,
+				claim_uid.as_deref(),
+				slot.layer.task_generation,
+			);
 			let runner = crate::bootstrap::operation_runner(store)?;
 			match runner
 				.lifecycle_call("/v2/layer/release", &body, &placement)
@@ -831,14 +822,14 @@ async fn run_layer(
 				return Ok(Outcome::Repeat(chrono::Duration::seconds(30)));
 			};
 			let previous = current.layer.storage_bytes - current.layer.pending_bytes.unwrap_or(0);
-			let body = json!({
-				"pod_id": pod.id,
-				"generation": pod.generation,
-				"layer_id": layer_id,
-				"claim_uid": claim,
-				"pool_id": pool,
-				"target_bytes": target,
-			});
+			let body = aidash_application::ports::capabilities::runner::expand_volume(
+				pod.id,
+				pod.generation,
+				layer_id,
+				claim,
+				pool,
+				*target,
+			);
 			use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 			let answer = crate::bootstrap::operation_runner(store)?
 				.request("POST", "/v3/task-pods/expand", Some(&body))
@@ -989,13 +980,12 @@ async fn run_warm(store: &Store, row: &TaskLayerCommand, command: &Command) -> R
 			if let Some(reservation) = recorded_reservation(&found) {
 				settings.task_reservation = reservation;
 			}
-			let body = json!({
-				"action": "warm",
-				"pod_id": pod_id,
-				"generation": found.generation,
-				"scratch_space_id": found.scratch_space_id,
-				"settings": settings,
-			});
+			let body = aidash_application::ports::capabilities::runner::warm_pod(
+				pod_id,
+				found.generation,
+				found.scratch_space_id,
+				&settings,
+			);
 			match runner
 				.request("POST", "/v3/task-pool/reconcile", Some(&body))
 				.await
@@ -1016,12 +1006,11 @@ async fn run_warm(store: &Store, row: &TaskLayerCommand, command: &Command) -> R
 			if !(current || retiring) {
 				return Ok(Outcome::Obsolete);
 			}
-			let body = json!({
-				"action": "retire",
-				"pod_id": pod_id,
-				"generation": pod_generation,
-				"scratch_space_id": found.scratch_space_id,
-			});
+			let body = aidash_application::ports::capabilities::runner::retire_warm_pod(
+				pod_id,
+				pod_generation,
+				found.scratch_space_id,
+			);
 			match runner
 				.request("POST", "/v3/task-pool/reconcile", Some(&body))
 				.await

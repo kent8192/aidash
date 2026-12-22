@@ -12,6 +12,7 @@ use aidash_application::ports::activation::{
 use aidash_domain::{
 	Run, RunMetadata, RunState, TaskStatus,
 	run_state::{PersistedCapability, RawRun, TerminalCause, TerminalKind, WaitKind},
+	settlement::{ApplicationFailureCode, BoundaryFailure},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -227,7 +228,10 @@ fn candidate_union() -> SelectStatement {
 		"CASE \
 		   WHEN (task_executions.pending->'data'->>'reason') IN ('task_wait', 'workspace') \
 		        AND (task_executions.pending->'data'->'resume'->>'phase') = 'TOOL_CALL' \
-		     THEN COALESCE(public.aidash_try_bigint(task_executions.pending->'data'->'resume'->'data'->>'included_input_seq'), -1) \
+		     THEN GREATEST( \
+		       COALESCE(public.aidash_try_bigint(task_executions.pending->'data'->'resume'->'data'->>'included_input_seq'), -1), \
+		       CASE WHEN (task_executions.pending->'recovery'->'team_wait') = 'true'::jsonb \
+		         THEN task_executions.observed_input_seq END) \
 		   WHEN (task_executions.pending->'data'->>'reason') IN ('task_wait', 'workspace') \
 		     THEN task_executions.observed_input_seq \
 		   ELSE COALESCE(public.aidash_try_bigint(task_executions.pending->'data'->'resume'->>'included_input_seq'), -1) \
@@ -235,7 +239,7 @@ fn candidate_union() -> SelectStatement {
 	);
 	let team_filter = format!(
 		"(COALESCE(task_executions.pending->'data'->>'reason', '') NOT IN ('task_wait', 'workspace') \
-		  OR COALESCE((task_executions.pending->'recovery'->'team_wait') = 'true'::jsonb, false) = false \
+		  OR NOT public.aidash_watches_tasks(task_executions.pending->'recovery') \
 		  OR (ri.idempotency_key NOT LIKE '{}%' \
 		      AND ri.idempotency_key NOT LIKE '{}%' \
 		      AND ri.idempotency_key NOT LIKE '{}%'))",
@@ -547,12 +551,15 @@ impl<E: Executor> Scope<E> {
 		owned: &RunMetadata,
 		token: Uuid,
 		state: &RunState,
-		failure: Option<&str>,
+		failure: Option<(&str, BoundaryFailure)>,
 	) -> Result<()> {
 		let mut causes = owned.causes.clone();
 		match failure {
-			Some(failure) => {
-				causes.end(TerminalCause::failed(TerminalKind::HarnessFailure, failure));
+			Some((failure, boundary)) => {
+				causes.end(
+					TerminalCause::failed(TerminalKind::HarnessFailure, failure)
+						.from_boundary(boundary),
+				);
 				causes.wait(WaitKind::Delivery, failure, None);
 			}
 			None => causes.end(TerminalCause::new(TerminalKind::Cancelled)),
@@ -586,6 +593,79 @@ impl<E: Executor> Scope<E> {
 		RunLease::release(self.tx.executor(), owned.id, token).await?;
 		Ok(())
 	}
+}
+
+/// Matches `run_activations` rows whose `reason = 'duty_event:<uuid>'` can be
+/// returned by `duty_events::event` for the same Run and tenant. The regex
+/// guard inside `CASE` keeps `::uuid` from evaluating on malformed text.
+pub(crate) fn deliverable_duty_event_condition() -> SimpleExpr {
+	let reason = Expr::col((Alias::new("run_activations"), Alias::new("reason")));
+	let event_id = SimpleExpr::FunctionCall(
+		"substr".into_iden(),
+		vec![reason.clone().into(), Expr::value(12_i32).into()],
+	)
+	.cast_as("uuid");
+	let plan_wait = Query::select()
+		.expr(Expr::value(1_i32))
+		.from(Alias::new("duty_plan_waits"))
+		.and_where(
+			Expr::col((Alias::new("duty_plan_waits"), Alias::new("tenant")))
+				.equals((Alias::new("run_activations"), Alias::new("tenant"))),
+		)
+		.and_where(
+			Expr::col((Alias::new("duty_plan_waits"), Alias::new("run_id")))
+				.equals((Alias::new("run_activations"), Alias::new("run_id"))),
+		)
+		.and_where(
+			Expr::col((Alias::new("duty_plan_waits"), Alias::new("event_id")))
+				.equals((Alias::new("duty_events"), Alias::new("id"))),
+		)
+		.to_owned();
+	let event = Query::select()
+		.expr(Expr::value(1_i32))
+		.from(Alias::new("duty_events"))
+		.and_where(Expr::col((Alias::new("duty_events"), Alias::new("id"))).eq(event_id))
+		.and_where(
+			Expr::col((Alias::new("duty_events"), Alias::new("tenant")))
+				.equals((Alias::new("run_activations"), Alias::new("tenant"))),
+		)
+		.cond_where(
+			Condition::any()
+				.add(
+					Expr::col((Alias::new("duty_events"), Alias::new("run_id")))
+						.equals((Alias::new("run_activations"), Alias::new("run_id"))),
+				)
+				.add(Expr::exists(plan_wait)),
+		)
+		.to_owned();
+	Expr::case()
+		.when(
+			reason.binary(
+				BinOper::Matches,
+				Expr::value(
+					"^duty_event:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+				),
+			),
+			Expr::exists(event),
+		)
+		.else_result(Expr::value(false))
+		.into()
+}
+
+pub(crate) fn terminal_task_reasons(task: Uuid) -> [String; 5] {
+	aidash_application::ports::execution::ThreadEvent::WAIT_ENDING_STATUSES
+		.map(|status| format!("thread_task:{task}:{status}"))
+}
+
+/// Both the scheduler and the worker use this filter for the watched Tasks.
+pub(crate) fn team_wait_event_condition(tasks: &[Uuid]) -> Condition {
+	let mut reasons = Condition::any().add(deliverable_duty_event_condition());
+	for &task in tasks {
+		reasons = reasons
+			.add(Expr::col("reason").is_in(terminal_task_reasons(task)))
+			.add(Expr::col("reason").eq(format!("context_retry_exhausted:{task}")));
+	}
+	reasons
 }
 
 #[async_trait]
@@ -932,7 +1012,8 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		reason: &str,
 		node: &str,
 	) -> aidash_application::Result<()> {
-		self.deliver_failure(owned, token, state, Some(reason))
+		let boundary = BoundaryFailure::Application(ApplicationFailureCode::MalformedData);
+		self.deliver_failure(owned, token, state, Some((reason, boundary)))
 			.await?;
 		// Preserve the original trigger/event transaction; damaged Context is never read.
 		crate::apps::execution::models::event_records::activation(
@@ -956,7 +1037,9 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		node: &str,
 		lease_recoveries: u32,
 	) -> aidash_application::Result<()> {
-		self.deliver_failure(owned, token, state, Some(reason))
+		// Nothing says why the worker kept losing the step, so no cause is guessed.
+		let boundary = BoundaryFailure::Application(ApplicationFailureCode::Unclassified);
+		self.deliver_failure(owned, token, state, Some((reason, boundary)))
 			.await?;
 		// Record the Crash Loop Failure in the same transaction as failure delivery.
 		crate::apps::execution::models::event_records::activation(
@@ -1078,13 +1161,10 @@ async fn read_team_event_after(
 	cursor: i64,
 	tasks: &[Uuid],
 ) -> Result<Option<DateTime<Utc>>> {
-	const ENDING: [&str; 5] = ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"];
-	let mut reasons = Condition::any().add(Expr::col("reason").like("duty_event:%"));
-	for task in tasks {
-		for status in ENDING {
-			reasons = reasons.add(Expr::col("reason").eq(format!("thread_task:{task}:{status}")));
-		}
-	}
+	// Retry Interventions are already routed to this task's creator or
+	// delegator. A Work Queue item need not be in the plan wait set.
+	let reasons =
+		team_wait_event_condition(tasks).add(Expr::col("reason").like("context_retry_exhausted:%"));
 	let (sql, values) = Query::select()
 		.column(Alias::new("created_at"))
 		.from(Alias::new("run_activations"))
@@ -1116,8 +1196,15 @@ async fn read_thread_event_after(
 		.and_where(Expr::col("generation").gt(Expr::value(cursor)))
 		.cond_where(
 			Condition::any()
-				.add(Expr::col("reason").like("thread_task:%"))
-				.add(Expr::col("reason").like("duty_event:%")),
+				.add(
+					Expr::col((Alias::new("run_activations"), Alias::new("reason")))
+						.like("thread_task:%"),
+				)
+				.add(
+					Expr::col((Alias::new("run_activations"), Alias::new("reason")))
+						.like("context_retry_exhausted:%"),
+				)
+				.add(deliverable_duty_event_condition()),
 		)
 		.order_by(Alias::new("generation"), Order::Asc)
 		.limit(1)

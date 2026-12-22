@@ -1016,7 +1016,10 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 		|update| {
 			update
 				.value(Alias::new("control"), "PAUSED")
-				.value(Alias::new("error"), "identity status unavailable")
+				.value(
+					Alias::new("causes"),
+					json!({"current_wait":{"kind":"identity_status","detail":"identity status unavailable"}}),
+				)
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
 		},
 	)
@@ -1500,10 +1503,7 @@ async fn successful_tool_retry_resets_the_next_invocation_budget(
 						vec![Expr::value(query_bind_2.to_owned()).into()],
 					),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("error"),
-					reinhardt::query::Expr::cust("'prior transient error'"),
-				)
+				.value(Alias::new("causes"), json!({"current_wait":{"kind":"tool_endpoint","detail":"prior transient error"},"last_transient_error":"tool_endpoint"}))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(task_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],

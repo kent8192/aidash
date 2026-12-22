@@ -3,7 +3,7 @@ use crate::{
 	Error, Result,
 	ports::authorization::peer::{
 		PeerAdmissionRecords, PeerAdmissionRepository, PeerAdmissionScope, PeerInspectionScope,
-		PeerReceiverScope,
+		PeerReceiverScope, PeerWait,
 	},
 };
 use aidash_domain::{
@@ -20,7 +20,7 @@ use aidash_domain::{
 	nodes::NodeName,
 	policy::SubjectKind,
 	registry::{AgentConfig, EntityRef},
-	run_state::RecoveryState,
+	run_state::{RecoveryState, RunInspection},
 	semantic::{Failure, remote::VERSION},
 };
 use serde_json::json;
@@ -60,9 +60,10 @@ fn semantic_failure(error: &Error) -> Failure {
 		Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::NodeUnreachable,
 		) => Failure::Unavailable,
-		Error::Forbidden | Error::Unauthorized | Error::RemoteExecutionRefused(_) => {
-			Failure::Authority
-		}
+		Error::Forbidden
+		| Error::ForbiddenBecause(_)
+		| Error::Unauthorized
+		| Error::RemoteExecutionRefused(_) => Failure::Authority,
 		Error::Invalid(_) | Error::NotFound(_) => Failure::Configuration,
 		_ => Failure::Unavailable,
 	}
@@ -434,6 +435,22 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 		Err(error) => finish(scope, Err(error)).await,
 	}
 }
+fn run_activation(grant: Uuid, id: Uuid, run: RunInspection, wait: PeerWait) -> Activation {
+	Activation {
+		wait_resolver: wait.wait_resolver,
+		intervention: wait.intervention,
+		grant_id: grant,
+		admission_id: id,
+		run_id: id,
+		phase: run.phase().into(),
+		control: run.control.into(),
+		semantic_reason: run.recovery.as_ref().and_then(|r| r.semantic_reason),
+		context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
+		summary_exhaustion: summary_exhaustion(run.control, run.phase(), run.recovery.as_ref()),
+		declinable_call: run.declinable_call.clone(),
+		causes: run.causes.redact(REMOTE_WAIT_SENTENCE),
+	}
+}
 pub async fn activate<R: PeerAdmissionRepository>(
 	repository: &R,
 	receiver: &NodeName,
@@ -477,18 +494,9 @@ pub async fn activate<R: PeerAdmissionRepository>(
 		{
 			return Err(Error::Forbidden);
 		};
-		Ok(Activation {
-			grant_id: grant,
-			admission_id: id,
-			run_id: id,
-			phase: run.phase().into(),
-			control: run.control.into(),
-			semantic_reason: run.recovery.semantic_reason,
-			context_reason: run.recovery.context_reason,
-			summary_exhaustion: summary_exhaustion(run.control, run.phase(), Some(&run.recovery)),
-			causes: run.causes.redact(REMOTE_WAIT_SENTENCE),
-			declinable_call: None,
-		})
+		let run = RunInspection::from(run);
+		let wait = scope.activation_wait(&run).await?;
+		Ok(run_activation(grant, id, run, wait))
 	}
 	.await;
 	let result = finish(scope, result).await?;
@@ -503,37 +511,26 @@ pub async fn status<R: PeerAdmissionRepository>(
 	let Some(record) = repository.status_record(source, grant).await? else {
 		return Ok(None);
 	};
-	let run = repository.status_run(record.id, source).await?;
+	if let Some((run, wait)) = repository.status_run(record.id, source).await? {
+		return Ok(Some(run_activation(grant, record.id, run, wait)));
+	}
 	Ok(Some(Activation {
 		grant_id: grant,
 		admission_id: record.id,
 		run_id: record.id,
-		phase: run
-			.as_ref()
-			.map_or(RemoteExecutionPhase::Admitted, |r| r.phase().into()),
-		control: run.as_ref().map_or(
-			if record.cancelled {
-				RemoteExecutionControlState::Cancelled
-			} else {
-				RemoteExecutionControlState::Inactive
-			},
-			|r| r.control.into(),
-		),
-		semantic_reason: run
-			.as_ref()
-			.and_then(|r| r.recovery.as_ref())
-			.and_then(|r| r.semantic_reason),
-		context_reason: run
-			.as_ref()
-			.and_then(|r| r.recovery.as_ref())
-			.and_then(|r| r.context_reason),
-		summary_exhaustion: run
-			.as_ref()
-			.and_then(|r| summary_exhaustion(r.control, r.phase(), r.recovery.as_ref())),
-		declinable_call: run.as_ref().and_then(|r| r.declinable_call.clone()),
-		causes: run
-			.map(|r| r.causes.redact(REMOTE_WAIT_SENTENCE))
-			.unwrap_or_default(),
+		phase: RemoteExecutionPhase::Admitted,
+		control: if record.cancelled {
+			RemoteExecutionControlState::Cancelled
+		} else {
+			RemoteExecutionControlState::Inactive
+		},
+		wait_resolver: None,
+		intervention: None,
+		semantic_reason: None,
+		context_reason: None,
+		summary_exhaustion: None,
+		declinable_call: None,
+		causes: Default::default(),
 	}))
 }
 pub async fn control<R: PeerAdmissionRepository>(
@@ -565,21 +562,28 @@ pub async fn control<R: PeerAdmissionRepository>(
 		|| record.source_node != source
 		|| record.grant_id != grant
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	}
 	let run = repository.inspect_run(id).await?;
 	if run.home_node != source || run_grant(repository, &run.metadata).await? != Some(grant) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	};
 	if matches!(
 		action,
 		RemoteExecutionControl::Resume
-			| RemoteExecutionControl::ResumeGoal { .. }
+			| RemoteExecutionControl::ResumeSettlement { .. }
 			| RemoteExecutionControl::Recompact { .. }
 	) {
-		let (scope, _) = worker_lease(repository, &run.metadata)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let (scope, _) =
+			worker_lease(repository, &run.metadata)
+				.await?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+				))?;
 		if matches!(action, RemoteExecutionControl::Recompact { .. })
 			&& scope
 				.bundle()
@@ -587,30 +591,19 @@ pub async fn control<R: PeerAdmissionRepository>(
 				.get(&scope.identity().subject)
 				.is_none_or(|s| s.kind != SubjectKind::User)
 		{
-			return finish(scope, Err(Error::Forbidden)).await;
+			return finish(
+				scope,
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				)),
+			)
+			.await;
 		}
 		finish(scope, Ok(())).await?
 	};
-	let run = if matches!(action, RemoteExecutionControl::Cancel)
-		&& (run.control == RunControl::Cancelled || run.phase().is_terminal())
-	{
-		run
-	} else {
-		repository.control(id, &action, tool_ask).await?
-	};
+	let (run, wait) = repository.control(id, &action, tool_ask).await?;
 	repository.notify();
-	Ok(Activation {
-		grant_id: grant,
-		admission_id: id,
-		run_id: id,
-		phase: run.phase().into(),
-		control: run.control.into(),
-		semantic_reason: run.recovery.as_ref().and_then(|r| r.semantic_reason),
-		context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
-		summary_exhaustion: summary_exhaustion(run.control, run.phase(), run.recovery.as_ref()),
-		declinable_call: run.declinable_call.clone(),
-		causes: run.causes.redact(REMOTE_WAIT_SENTENCE),
-	})
+	Ok(run_activation(grant, id, run, wait))
 }
 /// The Home declines the call a Run is paused on. The receiver checks the record, the grant and
 /// the lease as for resuming; whether the call can be declined is the store's to say (#763).
@@ -646,23 +639,13 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 		.await?
 		.ok_or(Error::Forbidden)?;
 	finish(scope, Ok(())).await?;
-	let (run, declined) = repository
+	let (mut run, wait, declined) = repository
 		.decline_call(id, call, rest_of_run, tool_ask_key)
 		.await?;
+	run.declinable_call = None;
 	repository.notify();
 	Ok(aidash_domain::federation::execution::admission::Declined {
-		activation: Activation {
-			grant_id: grant,
-			admission_id: id,
-			run_id: id,
-			phase: run.phase().into(),
-			control: run.control.into(),
-			semantic_reason: run.recovery.as_ref().and_then(|r| r.semantic_reason),
-			context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
-			summary_exhaustion: summary_exhaustion(run.control, run.phase(), run.recovery.as_ref()),
-			declinable_call: None,
-			causes: run.causes.redact(REMOTE_WAIT_SENTENCE),
-		},
+		activation: run_activation(grant, id, run, wait),
 		tool: declined.tool,
 		kind: declined.kind,
 	})

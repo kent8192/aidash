@@ -340,6 +340,69 @@ async fn invalidate_receipts_in(
 	Ok(())
 }
 
+/// Create the row that serializes the reads of a grant, and lock it.
+pub(super) async fn open_gate(
+	tx: &mut dyn TransactionExecutor,
+	grant: Uuid,
+	deadline: Option<&SettlementDeadline>,
+) -> Result<()> {
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("memory_remote_read_gates"))
+			.columns([Alias::new("grant_id"), Alias::new("tenant")])
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(grant))
+					.expr(crate::database::scope::tenant_of(
+						"authorization_remote_grants",
+						"id",
+						grant,
+					))
+					.to_owned(),
+			)
+			.on_conflict(
+				OnConflict::column(Alias::new("grant_id"))
+					.do_nothing()
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	let mut gate_query = Query::select();
+	gate_query
+		.column(Alias::new("grant_id"))
+		.from(Alias::new("memory_remote_read_gates"))
+		.and_where(Expr::col("grant_id").eq(Expr::value(grant)));
+	let guard = match deadline {
+		Some(deadline) => Some(
+			deadline
+				.begin_lock("remote_memory_reads_record", &mut *tx)
+				.await?,
+		),
+		None => None,
+	};
+	let held = lock_order::query_one(
+		&mut *tx,
+		LockResource::MemoryRemoteReadGates,
+		vec![LockKey::Uuid(grant)],
+		LockMode::Update,
+		None,
+		gate_query,
+	)
+	.await;
+	match guard {
+		Some(guard) => {
+			guard.settle(tx, held).await?;
+		}
+		None => {
+			held?;
+		}
+	}
+	Ok(())
+}
+
 pub(crate) async fn record(
 	tx: &mut native::Transaction,
 	grant: Uuid,
@@ -424,59 +487,7 @@ pub(crate) async fn record_with_deadline(
 			return Err(Error::RemoteSemantic(Failure::Invalidated));
 		}
 	}
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("memory_remote_read_gates"))
-			.columns([Alias::new("grant_id"), Alias::new("tenant")])
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(grant))
-					.expr(crate::database::scope::tenant_of(
-						"authorization_remote_grants",
-						"id",
-						grant,
-					))
-					.to_owned(),
-			)
-			.on_conflict(
-				OnConflict::column(Alias::new("grant_id"))
-					.do_nothing()
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **tx)
-	.await?;
-	let mut gate_query = Query::select();
-	gate_query
-		.column(Alias::new("grant_id"))
-		.from(Alias::new("memory_remote_read_gates"))
-		.and_where(Expr::col("grant_id").eq(Expr::value(grant)));
-	let guard = match deadline {
-		Some(deadline) => Some(
-			deadline
-				.begin_lock("remote_memory_reads_record", tx.as_mut())
-				.await?,
-		),
-		None => None,
-	};
-	let held = lock_order::query_one(
-		tx.as_mut(),
-		LockResource::MemoryRemoteReadGates,
-		vec![LockKey::Uuid(grant)],
-		LockMode::Update,
-		None,
-		gate_query,
-	)
-	.await;
-	match guard {
-		Some(guard) => {
-			guard.settle(tx.as_mut(), held).await?;
-		}
-		None => {
-			held?;
-		}
-	}
+	open_gate(tx.as_mut(), grant, deadline).await?;
 	for item in &context.banks {
 		if let Recall::Ready { units } = &item.recall {
 			for unit in units {
@@ -559,6 +570,15 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 		.map(|row| row.try_get("semantic"))
 		.transpose()?;
 	let semantic: Binding = serde_json::from_value(semantic.ok_or(Error::Forbidden)?)?;
+	if !crate::apps::knowledge::services::memory_lookup::visible(
+		access,
+		super::memory_lookup::Reader::Grant(grant),
+		semantic.native().map(|b| b.write_bank()),
+	)
+	.await?
+	{
+		return Err(Error::RemoteSemantic(Failure::Authority));
+	}
 	let home = access.node_id.clone();
 	let mut lease = Lease::Inherited(access);
 	let Some(binding) = semantic.native() else {
@@ -587,7 +607,9 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 		&binding.selection,
 		binding.generation.as_ref(),
 	)
-	.await? != *binding
+	.await?
+	.pinned_by(binding)
+		!= *binding
 	{
 		return Err(Error::RemoteSemantic(Failure::Invalidated));
 	}

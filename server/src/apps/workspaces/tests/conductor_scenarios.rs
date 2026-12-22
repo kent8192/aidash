@@ -125,6 +125,52 @@ fn run_message_catch_up(request: &Value) -> bool {
 			.contains("Run-message catch-up:")
 }
 
+/// Answers a catch-up turn: first each message the harness requires to be
+/// read, then `summary`.
+fn catch_up_reply(request: &Value, summary: &str) -> Option<Value> {
+	if !run_message_catch_up(request) {
+		return None;
+	}
+	Some(required_read(request).unwrap_or_else(|| say(summary)))
+}
+
+/// Reads the next message the harness requires before it accepts any other
+/// reply, in any turn. Large notices arrive as references; a reply that skips
+/// them is refused and the Run thinks again forever.
+fn required_read(request: &Value) -> Option<Value> {
+	let offers_read = request["tools"].as_array().is_some_and(|tools| {
+		tools
+			.iter()
+			.any(|tool| tool["function"]["name"] == "thread_read")
+	});
+	if !offers_read {
+		return None;
+	}
+	let context = common::captured_context(request);
+	let snapshot = &context["snapshot"];
+	let required = snapshot["run_messages"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter(|entry| entry["requires_thread_read"] == true)
+		.map(|entry| &entry["record"]["id"])
+		.chain(
+			snapshot["deferred_run_message_reads"]
+				.as_array()
+				.into_iter()
+				.flatten(),
+		);
+	let history = context["history"].as_array().unwrap();
+	required
+		.filter(|id| {
+			!history.iter().any(|event| {
+				event["call"]["name"] == "thread_read" && &event["call"]["arguments"]["id"] == *id
+			})
+		})
+		.map(|id| call("thread_read", json!({"kind":"message","id":id})))
+		.next()
+}
+
 fn execution_summary_reply(body: &Value, prose: &str) -> Option<Value> {
 	// A continuation can surround the JSON with other user content.
 	let retained = body["messages"]
@@ -633,6 +679,10 @@ impl Scenario {
 	}
 	/// A migrated Run keeps the declaration and tool closure of its own release.
 	async fn pin_conductor(&self, version: &str) {
+		self.pin_conductor_tools(version, None).await;
+	}
+
+	async fn pin_conductor_tools(&self, version: &str, goal_version: Option<&str>) {
 		use aidash_application::{
 			ports::registry::DefinitionLookup,
 			registry::bindings::{catalog::LookupCatalog, resolve_with_model},
@@ -673,7 +723,17 @@ impl Scenario {
 		assert_eq!(agent.id, aidash_domain::tool::conductor::ID);
 		agent.version = version.into();
 		let mut lookup = Lookup(&self.runtime.registry);
-		let entry = lookup.definition(&agent.id, version).await.unwrap();
+		let mut entry = lookup.definition(&agent.id, version).await.unwrap();
+		if let Some(pin) = goal_version {
+			let goal = entry.config["bindings"]
+				.as_array_mut()
+				.unwrap()
+				.iter_mut()
+				.find(|binding| binding["target"]["id"] == "aidash.goal_propose")
+				.unwrap();
+			goal["target"]["version"] = json!(pin);
+			entry.normalize_agent(store.deployment.as_str()).unwrap();
+		}
 		let snapshot = resolve_with_model(
 			&mut LookupCatalog {
 				definitions: &mut lookup,
@@ -703,6 +763,24 @@ impl Scenario {
 				.rows_affected(),
 			1
 		);
+		if goal_version.is_some() {
+			// Use Recheck compares the historical pin with the Catalog definition.
+			let historical = Query::update()
+				.table(Alias::new("registry"))
+				.value(Alias::new("metadata"), json!(entry))
+				.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+				.and_where(Expr::col(Alias::new("id")).eq(entry.id.clone()))
+				.and_where(Expr::col(Alias::new("version")).eq(version.to_owned()))
+				.to_string(PostgresQueryBuilder);
+			assert_eq!(
+				aidash_server::database::native::query(&historical)
+					.execute(&mut *tx)
+					.await
+					.unwrap()
+					.rows_affected(),
+				1
+			);
+		}
 		let changed = aidash_server::database::lock_order::execute_update_for_mode(
 			&mut *tx,
 			aidash_server::database::lock_order::LockResource::Tasks,
@@ -3989,9 +4067,11 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			.find(|entry| entry["item_id"] == expected_id)
 			.unwrap_or_else(|| panic!("missing item {expected_id} in {queue}"));
 		assert_eq!(item["status"], "completed", "{item}");
-		assert_eq!(
-			item["output_dir"],
-			format!("/work/queues/chapters/{expected_id}/"),
+		// The Item Output Folder lies in the Item Task's Thread (#1846).
+		let dir = item["output_dir"].as_str().unwrap();
+		assert!(
+			dir.starts_with("/work/threads/")
+				&& dir.ends_with(&format!("/queues/chapters/{expected_id}/")),
 			"{item}"
 		);
 		assert!(item["child_task_id"].is_string(), "{item}");

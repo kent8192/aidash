@@ -117,7 +117,7 @@ impl DashboardExecutionOrigin {
 			kind: aidash_domain::run_state::WaitKind::Person,
 			detail: "external identity disabled".to_owned(),
 		})?;
-		crate::database::lock_order::execute_ordered_update(
+		let paused = crate::database::lock_order::execute_ordered_update_ids(
 			db,
 			crate::database::lock_order::LockResource::TaskExecutions,
 			crate::database::lock_order::LockMode::Update,
@@ -128,11 +128,12 @@ impl DashboardExecutionOrigin {
 						.add(Expr::col("id").in_subquery(legacy)),
 				)
 				.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-				.and_where(Expr::col("control").ne(Expr::value("CANCELLED")));
+				.and_where(Expr::col("control").eq("ACTIVE"));
 			},
 			|update| {
 				update
 					.value(Alias::new("control"), "PAUSED")
+					.value(Alias::new("control_source"), "system")
 					// A disabled identity does not come back by itself: a person decides (#1848).
 					.value_expr(
 						Alias::new("causes"),
@@ -145,10 +146,32 @@ impl DashboardExecutionOrigin {
 						Alias::new("revision"),
 						Expr::col("revision").add(Expr::value(1_i64)),
 					)
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::col("control_revision").add(Expr::value(1_i64)),
+					)
 					.value_expr(Alias::new("updated_at"), Expr::current_timestamp());
 			},
 		)
 		.await?;
+		let mut wakes =
+			crate::apps::execution::repositories::interventions::PostCommitWakes::empty();
+		for id in paused {
+			wakes.extend(
+				crate::apps::execution::repositories::interventions::transition(
+					db,
+					id,
+					aidash_domain::intervention::Recovery::NeedsDecision(
+						aidash_domain::intervention::Kind::IdentityDisabled,
+					),
+					"external identity disabled",
+				)
+				.await?,
+			);
+		}
+		// Admin retirement commits inside a transaction executor without a Store
+		// handle; Card Writer's 5-second sweep delivers these durable requests.
+		wakes.defer_to_sweep();
 		Ok(())
 	}
 

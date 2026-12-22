@@ -478,10 +478,12 @@ pub(crate) async fn check_task_model(
 				result => result,
 			}
 		}
-		Err(Error::Forbidden | Error::AuthorityRefused(_)) => Err(TaskModelUnusable {
-			reasons: vec!["The current authority cannot use this model".into()],
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::AuthorityRefused(_)) => {
+			Err(TaskModelUnusable {
+				reasons: vec!["The current authority cannot use this model".into()],
+			}
+			.into())
 		}
-		.into()),
 		Err(error) => Err(error),
 	}
 }
@@ -589,7 +591,9 @@ async fn authorized_mode(
 		};
 		let reference = definition.identity.local();
 		let serial = access.decision_serial;
-		let current = if optional_tool(&snapshot.agent, &definition.identity) {
+		let current = if optional_tool(&snapshot.agent, &definition.identity)
+			|| aidash_application::registry::system::switchable(&definition.definition)
+		{
 			// Pin readable metadata before the first Catalog Approval. Dispatch
 			// still requires the ordinary approval on each use.
 			crate::authorization::catalog::readable(access, &reference).await

@@ -720,6 +720,10 @@ async fn stop_task(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 				task.revision,
 				task.owner.as_deref().unwrap_or("node-lifecycle"),
 				TaskStatus::Cancelled,
+				// The deleted Node takes its Tasks' authority with it.
+				&super::settlement::terminal::Ending::cancelled(
+					aidash_domain::settlement::CancelReason::AuthorityRevoked,
+				),
 			)
 			.await?;
 	}

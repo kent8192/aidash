@@ -185,6 +185,17 @@ impl PolicySession for Session {
 		tenant: &str,
 		reference: &EntityRef,
 	) -> aidash_application::Result<Option<Value>> {
+		if let Some(expected) =
+			crate::bootstrap::system_declaration(&self.node, &reference.id, &reference.version)?
+			&& crate::apps::identity::repositories::execution_settings::tool_disabled(
+				&mut **self.tx(),
+				tenant,
+				&expected,
+			)
+			.await?
+		{
+			return Ok(None);
+		}
 		if aidash_application::registry::system::builtin_reference(reference) {
 			let node = self.node.clone();
 			let entry = crate::apps::registry::repositories::bindings::system_definition(

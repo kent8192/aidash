@@ -9,10 +9,22 @@ from pathlib import Path
 
 import pytest
 
-from mcp_session import call
+from mcp_session import call, ping
 
 # Each test server records its pid here, so a test can tell the server process ended.
 PID_LINE = 'import os,pathlib\npathlib.Path("server.pid").write_text(str(os.getpid()))\n'
+
+
+def wait_ready(path):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            if ping(str(path)):
+                return
+        except (FileNotFoundError, ConnectionRefusedError):
+            pass
+        time.sleep(.01)
+    pytest.fail('MCP bridge did not become ready')
 
 
 def gone(pid, seconds=5):
@@ -52,9 +64,7 @@ def test_stdio_mcp_session_exchanges_newline_json_and_stops(tmp_path):
     process = subprocess.Popen([sys.executable, str(script), 'serve', str(socket), json.dumps(config)],
                                cwd=tmp_path, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
-        deadline = time.monotonic() + 5
-        while not socket.exists() and time.monotonic() < deadline:
-            time.sleep(.01)
+        wait_ready(socket)
         assert call(str(socket), {'jsonrpc': '2.0', 'method': 'notifications/initialized'}, 3) == {}
         response = call(str(socket), {'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call',
                                       'params': {'name': 'hello'}}, 3)
@@ -97,9 +107,7 @@ def test_server_requests_are_answered_and_never_taken_for_the_reply(tmp_path):
                                 'serve', str(socket), json.dumps(config)], cwd=tmp_path,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
-        deadline = time.monotonic() + 5
-        while not socket.exists() and time.monotonic() < deadline:
-            time.sleep(.01)
+        wait_ready(socket)
         response = call(str(socket), {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
                                       'params': {'name': 'slow'}}, 5)
         assert response == {'jsonrpc': '2.0', 'id': 3, 'result': {
@@ -132,9 +140,7 @@ def test_uncertain_mcp_call_closes_session_instead_of_reusing_stream(tmp_path):
                                 'serve', str(socket), json.dumps(config)], cwd=tmp_path,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
-        deadline = time.monotonic() + 5
-        while not socket.exists() and time.monotonic() < deadline:
-            time.sleep(.01)
+        wait_ready(socket)
         with pytest.raises(RuntimeError, match='timed out'):
             call(str(socket), {'jsonrpc': '2.0', 'id': 1, 'method': 'slow'}, 1)
         process.wait(timeout=10)

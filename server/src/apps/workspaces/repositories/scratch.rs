@@ -981,7 +981,7 @@ async fn legacy_purge_space(store: &Store, space: Uuid) -> Result<()> {
 		.request(
 			"POST",
 			"/v3/legacy-spaces/purge",
-			Some(&serde_json::json!({"scratch_space_id": space})),
+			Some(&aidash_application::ports::capabilities::runner::legacy_purge(space)),
 		)
 		.await?;
 	if reply["deleted"] != true {

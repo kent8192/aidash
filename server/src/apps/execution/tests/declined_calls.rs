@@ -155,7 +155,7 @@ impl World {
 				&run,
 				self.worker,
 				"task_delegate: task.delegate was denied",
-				"execution.authorization_blocked",
+				aidash_application::recovery::Pause::Authority,
 				Some(refusal),
 			)
 			.await

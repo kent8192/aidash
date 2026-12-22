@@ -1006,7 +1006,7 @@ async fn mutate_from(
 				.await
 				{
 					Ok(()) | Err(Error::Conflict(_)) => {}
-					Err(Error::Forbidden) => continue,
+					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 					Err(error) => return Err(error),
 				}
 				changes.push(Change::Delete {
@@ -2279,7 +2279,7 @@ async fn load_snapshot(
 		}
 		.await;
 		match current {
-			Err(Error::Conflict(_) | Error::Forbidden) => {
+			Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
 				// A unit whose support a Node did not confirm is left out and
 				// counted; one that was refused or has changed is not (#770).
 				if let Some(node) = lease.take_row_silence() {

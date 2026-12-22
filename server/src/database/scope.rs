@@ -214,8 +214,6 @@ pub(crate) async fn enter(
 			"application_name",
 			format!("deployment:{}", reason.label()),
 		));
-	} else if let Some(name) = super::labels::transaction_name(application_name) {
-		select.expr(name);
 	} else if let Some(name) = application_name {
 		// The connection's own name (a worker's `worker`, a test's schema)
 		// stays in front, so whatever tells backends apart by it still can.
@@ -231,6 +229,8 @@ pub(crate) async fn enter(
 				Expr::value(true).into(),
 			],
 		));
+	} else if let Some(name) = super::labels::transaction_name() {
+		select.expr(name);
 	}
 	if super::sweep::active() {
 		select.expr(set_config("lock_timeout", lock_timeout()));

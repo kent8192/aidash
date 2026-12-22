@@ -330,6 +330,7 @@ impl Model for JournalModel {
 			Action::Ask(to) => {
 				w.holder = Some(to);
 				Change::Routed(Route::Asked {
+					request_id: None,
 					from: "a".into(),
 					to: to.into(),
 					thread: format!("a-{to}"),

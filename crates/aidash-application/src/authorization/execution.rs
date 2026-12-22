@@ -18,7 +18,9 @@ pub async fn grant(
 	if let Some(grant) = &grant
 		&& !grant.matches_worker(repository.node_id(), run)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	}
 	Ok(grant)
 }
@@ -50,7 +52,9 @@ pub async fn inherit_run(scope: &mut dyn ExecutionGrantSession, run: &RunMetadat
 	let grant = scope
 		.optional_grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		))?;
 	if !grant.matches_inherited(&scope.identity(), run) {
 		return Err(Error::NotFound("run unavailable".into()));
 	}
@@ -67,7 +71,9 @@ pub async fn refresh_worker(
 	let current = scope
 		.optional_grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		))?;
 	if !current.matches_refreshed(node, &scope.identity(), run) {
 		return Err(Error::Internal(
 			"execution authority changed; retry boundary".into(),
@@ -107,7 +113,9 @@ pub async fn inherit(scope: &mut dyn ExecutionGrantSession, task: Uuid) -> Resul
 	};
 	if let Some(origin) = origin {
 		if !origin.compatible(&scope.identity(), scope.subjects()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
+			));
 		}
 		scope.set_subjects(origin.subject_chain);
 		Ok(inherited)
@@ -122,7 +130,9 @@ pub fn require_agent(bundle: &PolicyBundle, id: &str) -> Result<()> {
 		.get(id)
 		.is_none_or(|subject| subject.kind != SubjectKind::Agent)
 	{
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CapabilityUnapproved,
+		))
 	} else {
 		Ok(())
 	}

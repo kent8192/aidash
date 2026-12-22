@@ -448,6 +448,15 @@ impl ChannelScope for NativeChannels<'_> {
 			.bind(position)
 			.execute(&mut **self.lease.tx())
 			.await?;
+		let tenant = self.lease.access_mut().identity.tenant.clone();
+		super::lineage::outputs::hand_over_attachments_in(
+			self.lease.tx().as_mut(),
+			&tenant,
+			thread,
+			message,
+			&[id],
+		)
+		.await?;
 		Ok(())
 	}
 	async fn insert_attachment(

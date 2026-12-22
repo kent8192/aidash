@@ -195,12 +195,20 @@ impl Fixture {
 
 /// A Run that read `reads` Messages and one of each other kind of record.
 async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
+	// Memory with sources is readable only next to the withdrawal ledger.
+	let ledger = crate::apps::knowledge::repositories::recovery::FileRecovery::new(
+		database.recovery_directory.path().join("read-recheck"),
+		DEPLOYMENT.into(),
+	)
+	.unwrap();
+	ledger.initialize(&[]).await.unwrap();
 	let store = Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse(DEPLOYMENT).unwrap(),
 	)
 	.await
-	.unwrap();
+	.unwrap()
+	.with_memory_recovery(Some(std::sync::Arc::new(ledger)));
 	let driver = store.pool.fixture_driver().clone();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	sqlx::query("INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ('acme',false,clock_timestamp(),'deployment_administrator')").execute(&driver).await.unwrap();
@@ -4770,6 +4778,9 @@ async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
 	);
 }
 
+#[path = "read_recheck_tests/memory_lookup.rs"]
+mod memory_lookup;
+
 /// Publish a manifest on the Node's actual Drive and record the Run's file reads.
 async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 	use crate::database::native::{query, query_scalar};
@@ -5892,3 +5903,9 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 
 	access.finish(Ok(())).await.unwrap();
 }
+
+#[path = "read_recheck_tests/memory_l0.rs"]
+mod memory_l0;
+
+#[path = "read_recheck_tests/memory_edit.rs"]
+mod memory_edit;

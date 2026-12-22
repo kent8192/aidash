@@ -802,11 +802,22 @@ pub(crate) async fn ticks(
 	duty: Uuid,
 	limit: u32,
 ) -> Result<Vec<Tick>> {
+	ticks_page(tx, tenant, duty, 0, limit as usize).await
+}
+
+pub(crate) async fn ticks_page(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+	offset: usize,
+	limit: usize,
+) -> Result<Vec<Tick>> {
 	DutyTickRecord::objects()
 		.filter(DutyTickRecord::field_tenant().eq(tenant.to_owned()))
 		.filter(DutyTickRecord::field_duty_id().eq(duty))
-		.order_by(&["-scheduled_at", "-recorded_at"])
-		.limit(limit as usize)
+		.order_by(&["-scheduled_at", "-recorded_at", "-id"])
+		.offset(offset)
+		.limit(limit)
 		.all_with_executor(tx)
 		.await
 		.map_err(framework)?

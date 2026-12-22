@@ -2,15 +2,17 @@
 //! scope cannot reset the physical executor's high-water mark.
 #![allow(dead_code)] // Remaining repository callers migrate in #2016 PRs 3–4.
 
+pub(crate) mod late;
 pub(crate) mod queries;
 mod resources;
 use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
 pub(crate) use queries::{
-	GatewayLock, execute_checked_insert_for, execute_fresh_row_returning_optional,
-	execute_insert_for, execute_insert_returning_optional, execute_ordered_update,
-	execute_row_update, execute_table_dml, execute_update_returning_optional, gateway_found,
-	gateway_found_late, gateway_rows, lock_event_keys, locked_ids,
+	GatewayLock, execute_built_row_update, execute_checked_insert_for,
+	execute_fresh_row_returning_optional, execute_insert_for, execute_insert_returning_optional,
+	execute_ordered_update, execute_ordered_update_ids, execute_row_update, execute_table_dml,
+	execute_update_returning_optional, gateway_found, gateway_found_late, gateway_rows,
+	lock_event_keys, locked_ids,
 };
 pub use queries::{
 	advisory_xact, advisory_xact_shared, execute_delete_for, execute_fresh_row,

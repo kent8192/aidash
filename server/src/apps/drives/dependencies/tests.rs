@@ -137,7 +137,7 @@ impl Fixture {
 			.await
 			.unwrap();
 		let result = db::publish_checked(
-			access.tx.as_mut(),
+			access.tx.native_mut(),
 			&drive,
 			&grant,
 			&PublishBase::Paths(BTreeMap::from([(path.into(), base)])),
@@ -148,6 +148,7 @@ impl Fixture {
 				task_id: Some(run.task_id),
 				run_id: Some(run.id),
 				operation_id: Some(operation),
+				sources: None,
 			},
 			evidence,
 		)

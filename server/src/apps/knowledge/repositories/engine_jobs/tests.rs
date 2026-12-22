@@ -236,6 +236,7 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 			run: None,
 			duty: None,
 			sources: vec![],
+			episode: None,
 		};
 		let mut lease = claimed.read().await?;
 		let listed = repository::list(&mut lease, &reader_bank, 32, 32).await?;
@@ -367,6 +368,7 @@ async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database:
 		run: None,
 		duty: None,
 		sources: vec![],
+		episode: None,
 	};
 	let added = fixture::with_provenance(
 		&store,

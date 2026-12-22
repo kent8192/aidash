@@ -1351,30 +1351,6 @@ impl Runtime {
 		)
 		.await
 	}
-	/// Exact retained-operation receipt owner only; this does not admit execution.
-	pub(crate) async fn begin_object_in(
-		&self,
-		tx: &mut crate::database::native::Transaction,
-		tenant: &str,
-		id: Uuid,
-		area: Option<Uuid>,
-		kind: &str,
-		size: u64,
-	) -> Result<PendingObject> {
-		self.begin_object_with_quota(
-			tx,
-			tenant,
-			ObjectReservation {
-				id,
-				area,
-				kind,
-				size,
-				grandfather_existing: false,
-				conversion_credit: 0,
-			},
-		)
-		.await
-	}
 	async fn prepare_storage(&self) -> Result<()> {
 		tokio::fs::create_dir_all(&self.0.storage).await?;
 		if tokio::fs::symlink_metadata(&self.0.storage)

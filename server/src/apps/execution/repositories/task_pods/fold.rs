@@ -3,6 +3,7 @@ use super::{
 	snapshot::{Entry, SavedSnapshot, Snapshot},
 	*,
 };
+use crate::apps::workspaces::repositories::lineage::outputs::{self, Output, Place};
 use crate::database::native::Transaction;
 mod final_children;
 use aidash_domain::scratch::fold::FoldIgnores;
@@ -197,7 +198,8 @@ fn changes(
 			}
 		}
 	}
-	changes.retain(|p, _| !rules.ignored(p));
+	// An Item Output Folder Folds whole (#1846): no ignore rule drops its files.
+	changes.retain(|p, _| scope.item_output(p) || !rules.ignored(p));
 	changes
 }
 
@@ -215,6 +217,7 @@ async fn publish_with(
 	snapshot: Option<&SavedSnapshot>,
 	ancestor: &Files,
 	children: &FinalChildren,
+	message: Option<Uuid>,
 	report: &mut String,
 ) -> Result<BTreeSet<String>> {
 	let tenant = &layer.tenant;
@@ -282,7 +285,7 @@ async fn publish_with(
 		.collect();
 	let sizes = final_children::sizes(tx, tenant, children.edits.values().flatten()).await?;
 	for (p, edit) in &children.edits {
-		if scope.includes(p) && !rules.ignored(p) {
+		if scope.includes(p) && (scope.item_output(p) || !rules.ignored(p)) {
 			let change = match edit {
 				Some(d) => Change::Stored(*d, sizes[&d.to_string()] as u64),
 				None => Change::Upper(Entry::Deleted),
@@ -457,6 +460,24 @@ async fn publish_with(
 			_ => {}
 		}
 	}
+	let changed = accepted
+		.iter()
+		.filter_map(|path| {
+			let digest = current.get(path)?.to_string();
+			Some(Output {
+				place: match task.parent_id {
+					Some(_) => Place::TaskLayer { path: path.clone() },
+					None => Place::SpaceBase {
+						space_id: layer.scratch_space_id,
+						path: path.clone(),
+					},
+				},
+				digest: Some(digest),
+				bytes: None,
+			})
+		})
+		.collect::<Vec<_>>();
+	outputs::record_published_in(&mut **tx, tenant, task, message, &changed).await?;
 	let manifest = SpaceBaseManifest::new(current)?;
 	if task.parent_id.is_some() {
 		let version =
@@ -489,10 +510,13 @@ async fn publish_with(
 	Ok(accepted)
 }
 
+/// `message` is the Completion Message, which hands over what this Fold
+/// publishes.
 pub(crate) async fn complete(
 	store: &Store,
 	tx: &mut Transaction,
 	task: &Task,
+	message: Uuid,
 	report: &mut String,
 ) -> Result<()> {
 	if remote_with(&store.deployment, tx, task.id).await? {
@@ -503,7 +527,32 @@ pub(crate) async fn complete(
 	// clears, placement, and other publications before reading any pending result.
 	let (locked, tenant, space) = Locked::thread_space_in(tx, task.thread_id).await?;
 	let mut locked = locked.with_blobs(blobs);
-	complete_locked(&mut locked, &tenant, space, task, report).await
+	complete_locked(&mut locked, &tenant, space, task, Some(message), report).await
+}
+
+/// The Completion Message that `task` ended with.
+async fn completion_message(tx: &mut Transaction, task: Uuid) -> Result<Option<Uuid>> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	// A key is unique only inside its Thread.
+	let of_task = |column: &'static str| {
+		Query::select()
+			.column(column)
+			.from("tasks")
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_owned()
+	};
+	crate::database::native::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("messages")
+			.and_where(Expr::col("thread_id").in_subquery(of_task("thread_id")))
+			.and_where(Expr::col("idempotency_key").in_subquery(of_task("completion_key")))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await
 }
 
 async fn complete_locked(
@@ -511,6 +560,7 @@ async fn complete_locked(
 	tenant: &str,
 	space: Uuid,
 	task: &Task,
+	message: Option<Uuid>,
 	report: &mut String,
 ) -> Result<()> {
 	let blobs = locked.blob_arc()?;
@@ -585,7 +635,7 @@ async fn complete_locked(
 		None
 	};
 	finish_complete(
-		locked, tenant, space, task, had_pod, layer, waiting, snapshot, report,
+		locked, tenant, space, task, message, had_pod, layer, waiting, snapshot, report,
 	)
 	.await
 }
@@ -654,7 +704,8 @@ pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()
 		return Ok(());
 	}
 	let mut report = String::new();
-	complete_locked(&mut locked, &tenant, space, &task, &mut report).await?;
+	let message = completion_message(locked.tx(), task.id).await?;
+	complete_locked(&mut locked, &tenant, space, &task, message, &mut report).await?;
 	if !report.is_empty() {
 		crate::apps::workspaces::models::Message::extend_completion(
 			&mut **locked.tx(),
@@ -673,6 +724,7 @@ async fn finish_complete(
 	tenant: &str,
 	space: Uuid,
 	task: &Task,
+	message: Option<Uuid>,
 	had_pod: bool,
 	mut layer: Option<TaskLayer>,
 	waiting: Vec<TaskLayer>,
@@ -775,6 +827,7 @@ async fn finish_complete(
 		snapshot.as_ref(),
 		&ancestor,
 		&final_children,
+		message,
 		report,
 	)
 	.await?;
@@ -2110,6 +2163,9 @@ mod tests {
 			(format!("{dir}/ignored.log"), file),
 			(format!("{dir}/sub/accepted.log"), file),
 			(format!("{dir}/sub/ignored.log"), file),
+			// An Item Output Folder Folds whole, ignored names included (#1846).
+			(format!("{dir}/queues/pages/p-01/page.log"), file),
+			(format!("{dir}/queues/pages/p-01/node_modules/cache"), file),
 			("shared/prior".into(), Entry::Deleted),
 			("shared/target/item".into(), file),
 			("etc/service".into(), file),
@@ -2124,6 +2180,10 @@ mod tests {
 		));
 		assert!(matches!(selected.get("shared/prior"), Some(Entry::Deleted)));
 		assert!(selected.contains_key(&format!("{dir}/sub/accepted.log")));
+		for item_output in ["page.log", "node_modules/cache"] {
+			let path = format!("{dir}/queues/pages/p-01/{item_output}");
+			assert!(selected.contains_key(&path), "{path}");
+		}
 		for excluded in [
 			format!("{dir}/link/prior"),
 			format!("{dir}/ignored.log"),

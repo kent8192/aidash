@@ -894,3 +894,66 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 	assert_eq!(untouched.lease_owner, None);
 	assert_eq!(untouched.revision, 0);
 }
+
+#[rstest]
+#[tokio::test]
+async fn atomic_completion_cannot_overtake_a_renewal(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let database = database.await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://atomic-renewal").unwrap(),
+	)
+	.await
+	.unwrap();
+	database.tenant("acme").await;
+	let mut db = database.lease.handle();
+	let owner = Uuid::new_v4();
+	let target = Record {
+		lease_owner: Some(owner),
+		..run
+	};
+	Record::objects()
+		.create_with_conn(&mut db, &target)
+		.await
+		.unwrap();
+	RunLease::objects()
+		.create_with_conn(
+			&mut db,
+			&RunLease {
+				run_id: target.id,
+				tenant: target.tenant.clone(),
+				owner,
+				until: Utc::now() - Duration::minutes(1),
+			},
+		)
+		.await
+		.unwrap();
+	let mut renewal = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	assert!(
+		RunLease::renew(&mut *renewal, target.id, owner, 60)
+			.await
+			.unwrap()
+	);
+	let mut finish = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let (_, leased) = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		Record::lock_with_lease(&mut *finish, target.id),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert!(leased);
+	finish.rollback().await.unwrap();
+	renewal.commit().await.unwrap();
+	let mut retry = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	assert!(
+		Record::lock_with_lease(&mut *retry, target.id)
+			.await
+			.unwrap()
+			.1
+	);
+	retry.rollback().await.unwrap();
+}

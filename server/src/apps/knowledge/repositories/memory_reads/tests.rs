@@ -776,6 +776,8 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 
 #[rstest]
 #[case::at_limit(&[InvocationStatus::Completed, InvocationStatus::Completed], 3, None)]
+#[case::before_run_causes(&[], 3, None)]
+#[case::before_lease_split(&[InvocationStatus::Completed], 3, None)]
 #[case::over_limit(&[InvocationStatus::Completed, InvocationStatus::Completed], 2, Some((Failure::Authority, MemoryCause::Bound)))]
 #[case::incomplete(&[InvocationStatus::Started], 2, Some((Failure::Invalidated, MemoryCause::Unavailable)))]
 #[tokio::test]
@@ -819,12 +821,48 @@ async fn run_effects_distinguish_exhausted_visits_from_incomplete_work(
 			.unwrap();
 	}
 	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
+	let mut encoded = serde_json::to_string(&run).unwrap();
+	if effects.is_empty() || effects == [InvocationStatus::Completed] {
+		encoded = encoded.replace(
+			r#""lease_owner":null,"updated_at":"#,
+			r#""lease_owner":null,"lease_until":null,"updated_at":"#,
+		);
+		assert!(encoded.contains(r#""lease_until":null"#));
+	}
+	if effects.is_empty() {
+		encoded = encoded.replace(
+			r#""causes":{"current_wait":null,"last_transient_error":null,"terminal_cause":null}"#,
+			r#""error":null"#,
+		);
+		assert!(encoded.contains(r#""error":null,"lease_owner":null"#));
+	}
+	if effects.is_empty() {
+		let written = units::run_proof_digest(&run).unwrap();
+		// The rollback reader compares its own serialized Run byte for byte.
+		assert_eq!(
+			written,
+			aidash_domain::semantic::indexing::content_digest(&encoded)
+		);
+		let mut changed = run.clone();
+		changed.step += 1;
+		assert!(!units::run_digest_matches(&changed, &written).unwrap());
+		let mut retried = run.clone();
+		retried.causes.last_transient_error =
+			Some(aidash_domain::run_state::TransientError::Database);
+		let previous = serde_json::to_string(&retried).unwrap().replace(
+			r#""lease_owner":null,"updated_at":"#,
+			r#""lease_owner":null,"lease_until":null,"updated_at":"#,
+		);
+		assert_eq!(
+			units::run_proof_digest(&retried).unwrap(),
+			aidash_domain::semantic::indexing::content_digest(&previous)
+		);
+		assert!(!units::run_digest_matches(&retried, &written).unwrap());
+	}
 	let evidence = Evidence::Run {
 		id: producer,
 		revision: run.revision,
-		digest: aidash_domain::semantic::indexing::content_digest(
-			&serde_json::to_string(&run).unwrap(),
-		),
+		digest: aidash_domain::semantic::indexing::content_digest(&encoded),
 	};
 	let fact = restore_fact(&mut lease, &bank, vec![evidence]).await;
 	lease.finish(Ok(())).await.unwrap();
@@ -897,6 +935,21 @@ async fn recorded_file_and_unsourced_support_still_require_the_bank_thread(
 		walk_cause(&store, &actor, thread, file_run).await,
 		(None, None)
 	);
+}
+
+#[test]
+fn unknown_tool_effects_disqualify_otherwise_clean_memory_evidence() {
+	use aidash_domain::run_state::{RunCauses, TransientError, UnrecordedCall};
+	let mut causes = RunCauses {
+		last_transient_error: Some(TransientError::Delivery),
+		..Default::default()
+	};
+	assert!(units::clean_evidence(&causes));
+	causes.unrecorded_calls.push(UnrecordedCall {
+		tool: "workspace_write".into(),
+		moved_on: false,
+	});
+	assert!(!units::clean_evidence(&causes));
 }
 
 /// The recheck reads the recorded Units page by page. A page must keep the rows
