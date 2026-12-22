@@ -24,7 +24,7 @@ use crate::{
 			repositories::{budgets as budget_repo, catalog_requests, nodes as node_repo},
 			services::policies::PendingReviews,
 		},
-		workspaces::repositories::{duties as duty_repo, kanban},
+		workspaces::repositories::{duties as duty_repo, kanban, reports},
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	database::native,
@@ -51,6 +51,7 @@ use aidash_domain::{
 	},
 	nodes::NodeName,
 	registry::Entry as RegistryEntry,
+	settlement::{ForbiddenReason, ReportSnapshot},
 	threads::kanban::Column,
 };
 use chrono::{DateTime, Utc};
@@ -565,6 +566,27 @@ where
 			Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
 		> + Send,
 {
+	run_aidash_gate_of(f, identity, scope, &[kind], requested_node, action).await
+}
+
+/// [`run_aidash_gate`] for a read that spans several kinds of data. The app must
+/// have declared every one of them, and each is audited on its own.
+async fn run_aidash_gate_of<T, Fut>(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
+	kinds: &[AidashDataKind],
+	requested_node: Option<&str>,
+	action: Fut,
+) -> Result<T>
+where
+	Fut: for<'a> FnOnce(
+			&'a mut Access,
+			&'a [LocalNodeInfo],
+		) -> std::pin::Pin<
+			Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
+		> + Send,
+{
 	let requested_parsed = match requested_node {
 		Some(raw) => Some(NodeName::parse(raw)?),
 		None => None,
@@ -578,7 +600,10 @@ where
 		.map_or("*", |n| n.as_str())
 		.to_owned();
 
-	if scope.require_aidash(kind).is_err() {
+	if let Some(kind) = kinds
+		.iter()
+		.find(|kind| scope.require_aidash(**kind).is_err())
+	{
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 		audit_denial(
 			&f.store,
@@ -597,17 +622,19 @@ where
 		&& scope.require_node(node).is_err()
 	{
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
-		audit_denial(
-			&f.store,
-			&tenant,
-			policy_revision,
-			&subject,
-			scope.app_version_id,
-			kind.as_str(),
-			node.as_str(),
-			"placement_scope",
-		)
-		.await;
+		for kind in kinds {
+			audit_denial(
+				&f.store,
+				&tenant,
+				policy_revision,
+				&subject,
+				scope.app_version_id,
+				kind.as_str(),
+				node.as_str(),
+				"placement_scope",
+			)
+			.await;
+		}
 		return Err(Error::Forbidden);
 	}
 
@@ -634,18 +661,20 @@ where
 			}
 		};
 		if access.decide(&resource, NODE_READ).await? {
-			record_app_read(
-				access.tx.as_mut(),
-				&tenant,
-				policy_revision,
-				&subject,
-				scope.app_version_id,
-				kind.as_str(),
-				node.name.as_str(),
-				true,
-				None,
-			)
-			.await?;
+			for kind in kinds {
+				record_app_read(
+					access.tx.as_mut(),
+					&tenant,
+					policy_revision,
+					&subject,
+					scope.app_version_id,
+					kind.as_str(),
+					node.name.as_str(),
+					true,
+					None,
+				)
+				.await?;
+			}
 			readable.push(node);
 		} else if requested_parsed.as_ref() == Some(&node.name) {
 			denied_requested = true;
@@ -654,45 +683,51 @@ where
 
 	if denied_requested {
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
-		audit_denial(
-			&f.store,
-			&tenant,
-			policy_revision,
-			&subject,
-			scope.app_version_id,
-			kind.as_str(),
-			&audit_node,
-			"node_read_denied",
-		)
-		.await;
+		for kind in kinds {
+			audit_denial(
+				&f.store,
+				&tenant,
+				policy_revision,
+				&subject,
+				scope.app_version_id,
+				kind.as_str(),
+				&audit_node,
+				"node_read_denied",
+			)
+			.await;
+		}
 		return Err(Error::Forbidden);
 	}
 	if requested_parsed.is_some() && readable.is_empty() {
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
-		audit_denial(
-			&f.store,
-			&tenant,
-			policy_revision,
-			&subject,
-			scope.app_version_id,
-			kind.as_str(),
-			&audit_node,
-			"node_not_accessible",
-		)
-		.await;
+		for kind in kinds {
+			audit_denial(
+				&f.store,
+				&tenant,
+				policy_revision,
+				&subject,
+				scope.app_version_id,
+				kind.as_str(),
+				&audit_node,
+				"node_not_accessible",
+			)
+			.await;
+		}
 		return Err(Error::Forbidden);
 	}
 
 	if let Some(run_id) = scope.run_id {
 		for node in &readable {
-			record_run_aidash_read(
-				access.tx.as_mut(),
-				&tenant,
-				run_id,
-				Some(node.name.as_str()),
-				kind.as_str(),
-			)
-			.await?;
+			for kind in kinds {
+				record_run_aidash_read(
+					access.tx.as_mut(),
+					&tenant,
+					run_id,
+					Some(node.name.as_str()),
+					kind.as_str(),
+				)
+				.await?;
+			}
 		}
 	}
 
@@ -1097,6 +1132,69 @@ pub async fn list_runs(
 					}
 				}
 				Ok(page)
+			})
+		},
+	)
+	.await
+}
+
+/// The report of one Node (ADR 0253 Section 5.6). It says how Tasks and their
+/// Runs stand, so the app must have declared `aidash:tasks` and `aidash:runs`.
+/// The viewer's own rights decide every row, as in the Node's own report.
+pub async fn work_report(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
+	node: &str,
+) -> Result<ReportSnapshot> {
+	let caller_run_id = scope.run_id;
+	run_aidash_gate_of(
+		f,
+		identity,
+		scope,
+		&[AidashDataKind::Tasks, AidashDataKind::Runs],
+		Some(node),
+		|access, readable| {
+			Box::pin(async move {
+				let node = readable
+					.first()
+					.ok_or(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))?;
+				access.lists = true;
+				let (report, sources) = reports::report(access, node.name.clone()).await?;
+				let Some(run_id) = caller_run_id else {
+					return Ok(report);
+				};
+				let tenant = access.identity.tenant.clone();
+				let mut threads = BTreeMap::<Uuid, Vec<(String, Uuid)>>::new();
+				let mut kinds = BTreeSet::new();
+				for (thread, kind, id) in sources {
+					threads
+						.entry(thread)
+						.or_default()
+						.push((kind.to_owned(), id));
+					kinds.insert((thread, if kind == "run" { "runs" } else { "tasks" }));
+				}
+				for (thread, kind) in kinds {
+					record_source(
+						access.tx.as_mut(),
+						&tenant,
+						run_id,
+						Some(node.name.as_str()),
+						kind,
+						AppSource::Thread(thread),
+					)
+					.await?;
+				}
+				for (thread, records) in threads {
+					AuthorizationRunRead::record_sources(
+						access.tx.as_mut(),
+						run_id,
+						thread,
+						&records,
+					)
+					.await?;
+				}
+				Ok(report)
 			})
 		},
 	)

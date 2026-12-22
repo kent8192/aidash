@@ -1586,6 +1586,104 @@ async fn filtered_tasks_journal_only_the_returned_task(#[from(database)] databas
 	}
 }
 
+/// The report an app reads has every limit of the App API on it: both declared
+/// effects, the Placement, the viewer's own rights and the Run's read record.
+#[rstest]
+#[tokio::test]
+async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (_, auth) = env
+		.seed_tenant_with_policy(tenant, two_node_policy(tenant, None))
+		.await;
+	let alpha = env.create_node(tenant, "alpha").await;
+	let beta = env.create_node(tenant, "beta").await;
+	env.replace_policy(&auth, tenant, two_node_policy(tenant, None))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let bob = env.browser_person(&auth, tenant, "bob").await;
+	let (thread, seen) = env.seed_run(tenant, &alpha, &alice).await;
+	sqlx::query("UPDATE tasks SET status = 'RUNNING', owner = 'alice' WHERE id = $1")
+		.bind(seen.task_id)
+		.execute(env.driver())
+		.await
+		.unwrap();
+	let (_, consumer) = env.seed_run(tenant, &beta, &alice).await;
+
+	let query = "query($node: String!) { workReport(node: $node) }";
+	let token = |effects: DeclaredEffects| {
+		scope_token::mint(
+			&env.federation,
+			&AppTokenClaims {
+				tenant: tenant.into(),
+				subject: bob.identity.subject.clone(),
+				caller_kind: AppCallerKind::ViewerToken,
+				app_version_id: Some(Uuid::now_v7()),
+				placement: Some(PlacementScope::Node {
+					placement_id: Some(Uuid::now_v7()),
+					node: NodeName::parse(&alpha).unwrap(),
+				}),
+				placement_settings: json!({}),
+				declared_effects: effects,
+				run_id: None,
+				run_task_id: None,
+				duty_id: None,
+				script_tool_version: None,
+				exp: future_exp(),
+			},
+		)
+		.unwrap()
+	};
+	let both = token(all_aidash_effects());
+	let (_, report) = graphql_token(&env, &both, query, json!({"node":alpha})).await;
+	let report = &report["data"]["workReport"];
+	assert_eq!(report["scope"]["viewer_id"], "bob", "{report}");
+	assert_eq!(report["scope"]["placement_scope"], format!("node:{alpha}"));
+	assert_eq!(report["rollup"]["total"], 1);
+
+	let tasks_only = token(DeclaredEffects::new([DeclaredEffect::Aidash(
+		AidashDataKind::Tasks,
+	)]));
+	for (token, node, kind, reason) in [
+		(&tasks_only, &alpha, "runs", "undeclared_effect"),
+		(&both, &beta, "tasks", "placement_scope"),
+	] {
+		let (_, refused) = graphql_token(&env, token, query, json!({"node":node})).await;
+		assert!(refused["errors"].is_array(), "{refused}");
+		assert!(refused["data"]["workReport"].is_null(), "{refused}");
+		let denials: i64 = sqlx::query_scalar(
+			"SELECT count(*) FROM app_read_audit WHERE allowed = false AND kind = $1 AND reason = $2",
+		)
+		.bind(kind)
+		.bind(reason)
+		.fetch_one(env.driver())
+		.await
+		.unwrap();
+		assert_eq!(denials, 1, "{kind} {reason}");
+	}
+
+	// A Script's Run keeps what it read, so losing a Task later closes the Run.
+	let script = script_run_token(&env, &alice, &consumer);
+	let (_, report) = graphql_token(&env, &script, query, json!({"node":alpha})).await;
+	assert!(report["errors"].is_null(), "{report}");
+	let sources: Vec<(Uuid, Uuid)> = sqlx::query_as(
+		"SELECT thread_id, resource_id FROM authorization_run_reads WHERE run_id = $1 AND resource_kind = 'task'",
+	)
+	.bind(consumer.id)
+	.fetch_all(env.driver())
+	.await
+	.unwrap();
+	assert_eq!(sources, [(thread, seen.task_id)]);
+
+	// Rights are read live: a viewer who loses the Node loses the report.
+	env.replace_policy(&auth, tenant, two_node_policy(tenant, Some(&beta)))
+		.await;
+	let (_, refused) = graphql_token(&env, &both, query, json!({"node":alpha})).await;
+	assert!(refused["errors"].is_array(), "{refused}");
+}
+
 #[rstest]
 #[tokio::test]
 async fn omitted_metadata_pages_do_not_become_resource_dependencies(
