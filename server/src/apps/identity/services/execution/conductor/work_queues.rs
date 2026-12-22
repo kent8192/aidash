@@ -2370,7 +2370,7 @@ async fn deliver_pending_item_work_inner(
 					run_id,
 					&creator_meta.executor_subject(f.config.deployment.as_str()),
 					&messages.join("\n\n"),
-					&item_notice_key(queue_name, item_id, &recipient, request.as_deref()),
+					&seat_input_key(queue_name, item_id, &recipient, request.as_deref()),
 					Some(creator_run.id),
 					state.cause(),
 				)
@@ -2644,7 +2644,7 @@ async fn deliver_pending_item_work_inner(
 					run_id,
 					&creator_meta.executor_subject(f.config.deployment.as_str()),
 					&text,
-					&item_notice_key(queue_name, item_id, &recipient, Some(&request)),
+					&seat_input_key(queue_name, item_id, &recipient, Some(&request)),
 					Some(creator_run.id),
 					state.cause(),
 				)
@@ -2668,7 +2668,8 @@ async fn deliver_pending_item_work_inner(
 	Ok(delivered_any)
 }
 
-fn item_notice_key(queue: &str, item: &str, recipient: &str, request: Option<&str>) -> String {
+/// The key of an input for a running seat. It names the Ask the input belongs to.
+fn seat_input_key(queue: &str, item: &str, recipient: &str, request: Option<&str>) -> String {
 	aidash_domain::run_input::ask_notice_key(
 		&format!(
 			"{}wq:{queue}:{item}:{recipient}:{}",
@@ -9091,7 +9092,7 @@ mod tests {
 			(retry, asks)
 		);
 		assert!(
-			item_notice_key("pages", "p1", "worker", Some("req-1"))
+			seat_input_key("pages", "p1", "worker", Some("req-1"))
 				.starts_with("team-notice:seat-ask:req-1:wq:pages:p1:worker:")
 		);
 
