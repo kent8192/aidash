@@ -406,6 +406,13 @@ impl WaitSubscriptionTarget {
 		}
 	}
 
+	pub(crate) fn delegation(run: Uuid, operation: Uuid) -> Self {
+		Self {
+			delegated: true,
+			..Self::seat(run, operation)
+		}
+	}
+
 	/// The same target of the same hold is one subscription, however often it is
 	/// registered.
 	fn wait_id(&self, profile: &AcpProfileKey, hold: &ProfileHoldEntry) -> Uuid {
@@ -597,7 +604,9 @@ impl Locked {
 		}
 	}
 
-	/// Let the oldest waiter try the account. The others keep waiting for it.
+	/// Let the oldest waiter try the account. The others keep waiting for it. A
+	/// delegation whose own exchange was refused sends nothing when it goes on, so it
+	/// is let through only when nobody else waits.
 	async fn elect(
 		&self,
 		tx: &mut dyn TransactionExecutor,
@@ -605,7 +614,11 @@ impl Locked {
 		now: DateTime<Utc>,
 	) -> Result<CardWakes> {
 		let mut waits = waiting(&mut *tx, &self.profile, hold, true).await?;
-		let Some(first) = waits.first() else {
+		let Some(first) = waits
+			.iter()
+			.find(|wait| !self.finished_delegation(hold, wait))
+			.or(waits.first())
+		else {
 			return Ok(CardWakes::default());
 		};
 		let (id, card) = (first.id, first.card_thread_id);
@@ -621,6 +634,23 @@ impl Locked {
 			credential_generation: credential_generation(&self.row),
 		};
 		wake(tx, waits, &trial, now).await
+	}
+
+	/// Whether `wait` is that of a delegation with a finished exchange. Only the
+	/// subscription's ID tells it from the wait of a seat's Run.
+	fn finished_delegation(
+		&self,
+		hold: &ProfileHoldEntry,
+		wait: &ExternalAgentProfileWait,
+	) -> bool {
+		hold.kind == ProfileHoldKind::AllowanceOutage
+			&& wait
+				.run_id
+				.zip(wait.operation_id)
+				.is_some_and(|(run, operation)| {
+					WaitSubscriptionTarget::delegation(run, operation).wait_id(&self.profile, hold)
+						== wait.id
+				})
 	}
 }
 
@@ -1011,16 +1041,73 @@ pub(crate) async fn await_sign_in(
 		SignInStart::Own => Ok(SignInWait::Own),
 		SignInStart::Renewed => Ok(SignInWait::Renewed),
 		SignInStart::Busy => {
-			let target = WaitSubscriptionTarget {
-				delegated: true,
-				..WaitSubscriptionTarget::seat(run, operation)
-			};
+			let target = WaitSubscriptionTarget::delegation(run, operation);
 			match open_or_join_sign_in(tx, profile, observed_generation, target).await? {
 				SignInHoldJoin::StaleGeneration { .. } => Ok(SignInWait::Renewed),
 				SignInHoldJoin::Opened(_) => Ok(SignInWait::Waiting),
 			}
 		}
 	}
+}
+
+/// Let `run`, which waits after a delegated Operation used up the allowance, share
+/// the outage of that account. The Operation is over and is never sent again.
+pub(crate) async fn await_allowance(
+	tx: &mut dyn TransactionExecutor,
+	run: Uuid,
+	operation: Uuid,
+	resets_at: Option<DateTime<Utc>>,
+) -> Result<()> {
+	use crate::apps::execution::capabilities::models::CoreOperations;
+	let Some(row) = CoreOperations::objects()
+		.filter(CoreOperations::field_id().eq(operation))
+		.filter(CoreOperations::field_run_id().eq(run))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(db_err)?
+		.pop()
+	else {
+		return Ok(());
+	};
+	let harness = parse_harness(row.input.0["job"]["harness"].as_str().unwrap_or_default())?;
+	let profile = AcpProfileKey::new(row.tenant, row.principal, harness)?;
+	open_or_join_allowance_outage(
+		tx,
+		&profile,
+		resets_at,
+		"The External Agent's allowance is used up.",
+		Some(run),
+		WaitSubscriptionTarget::delegation(run, operation),
+	)
+	.await?;
+	Ok(())
+}
+
+/// End the wait that [`await_allowance`] made, because `run` goes on, and tell how
+/// the outage ended. `None` means that something else woke the Run. A worker that
+/// stops before it saves the Run gets the same answer again.
+pub(crate) async fn leave_allowance(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run: Uuid,
+	operation: Uuid,
+) -> Result<Option<ExternalAgentSeatHoldState>> {
+	end_operation_wait(&mut *tx, tenant, operation).await?;
+	let resolution = operation_wait(tx, tenant, run, operation)
+		.await?
+		.filter(|wait| wait.hold_kind == HOLD_KIND_ALLOWANCE_OUTAGE)
+		.and_then(|wait| wait.resolution)
+		.map(|resolution| serde_json::from_value::<ProfileHoldResolution>(resolution.0))
+		.transpose()?;
+	Ok(match resolution {
+		Some(ProfileHoldResolution::Declined { reason }) => {
+			Some(ExternalAgentSeatHoldState::Declined { reason })
+		}
+		Some(ProfileHoldResolution::Released { .. } | ProfileHoldResolution::Trial { .. }) => {
+			Some(ExternalAgentSeatHoldState::Released)
+		}
+		Some(ProfileHoldResolution::Expired { .. }) | None => None,
+	})
 }
 
 /// End the subscriptions that `rows` selects. Nobody is woken: the waiter itself
@@ -1045,7 +1132,7 @@ async fn end_waits(
 	Ok(())
 }
 
-/// A delegated Operation was cancelled while it waited for a sign-in.
+/// A delegated Operation no longer waits: it was cancelled, or its Run went on.
 pub(crate) async fn end_operation_wait(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

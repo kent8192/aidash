@@ -96,15 +96,19 @@ async fn an_operation_wait_wakes_for_input_or_completion_unless_paused(
 }
 
 #[rstest]
-#[case::reset_known(false, Some(300), Some(300))]
-#[case::reset_unknown(false, None, None)]
-#[case::input_before_reset(true, Some(300), Some(0))]
-#[case::input_without_reset(true, None, Some(0))]
+#[case::reset_known(false, None, Some(300), Some(300))]
+#[case::reset_unknown(false, None, None, None)]
+#[case::input_before_reset(true, None, Some(300), Some(0))]
+#[case::input_without_reset(true, None, None, Some(0))]
+#[case::shared_outage_outlasts_the_reported_reset(false, Some(false), Some(-1), None)]
+#[case::shared_outage_ends_before_the_reported_reset(false, Some(true), Some(300), Some(0))]
+#[case::input_during_a_shared_outage(true, Some(false), None, Some(0))]
 #[tokio::test]
-async fn external_allowance_wait_uses_the_provider_reset_or_new_input(
+async fn external_allowance_wait_uses_the_shared_outage_the_provider_reset_or_new_input(
 	now: DateTime<Utc>,
 	repository: Repository,
 	#[case] input: bool,
+	#[case] released: Option<bool>,
 	#[case] reset_in: Option<i64>,
 	#[case] expected_in: Option<i64>,
 ) {
@@ -114,7 +118,9 @@ async fn external_allowance_wait_uses_the_provider_reset_or_new_input(
 		&RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
 			resets_at: reset_in.map(|seconds| now + chrono::Duration::seconds(seconds)),
 			resume: Box::new(aidash_domain::ToolCallState {
-				wait_result: Some(serde_json::json!({"status": "allowance_exhausted"})),
+				wait_result: Some(serde_json::json!({
+					"status": "allowance_exhausted", "operation_id": Uuid::from_u128(5)
+				})),
 				..Default::default()
 			}),
 		})),
@@ -130,6 +136,7 @@ async fn external_allowance_wait_uses_the_provider_reset_or_new_input(
 			))
 	);
 	repository.0.input.store(input, Ordering::Release);
+	*repository.0.allowance_released.lock().unwrap() = released;
 	repository.0.operation_done.store(true, Ordering::Release);
 	let mut scope = Scope {
 		state: repository.0.clone(),
@@ -466,6 +473,7 @@ struct State {
 	/// Whether the Run accepted input after the sequence asked about.
 	input: AtomicBool,
 	operation_done: AtomicBool,
+	allowance_released: Mutex<Option<bool>>,
 	thread_event: Mutex<Option<DateTime<Utc>>>,
 	team_event: Mutex<Option<DateTime<Utc>>>,
 	dependencies: AtomicBool,
@@ -517,6 +525,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		answered: AtomicBool::new(false),
 		input: AtomicBool::new(false),
 		operation_done: AtomicBool::new(false),
+		allowance_released: Mutex::new(None),
 		thread_event: Mutex::new(None),
 		team_event: Mutex::new(None),
 		dependencies: AtomicBool::new(false),
@@ -614,6 +623,14 @@ impl SchedulingScope for Scope {
 		self.state
 			.record(format!("profile_hold:{run}:{hold_id}:{hold_generation}"));
 		Ok(self.state.operation_done.load(Ordering::Acquire))
+	}
+	async fn external_agent_allowance_released(
+		&mut self,
+		_: Uuid,
+		operation: Uuid,
+	) -> Result<Option<bool>> {
+		assert_eq!(operation, Uuid::from_u128(5));
+		Ok(*self.state.allowance_released.lock().unwrap())
 	}
 	async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
 		Ok(self.state.operation_done.load(Ordering::Acquire))

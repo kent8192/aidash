@@ -488,6 +488,25 @@ impl ExecutionStore for RunStore {
 		.map(|_| ())
 		.map_err(Into::into)
 	}
+	async fn leave_external_agent_allowance(
+		&self,
+		run: &Run,
+		operation: Uuid,
+	) -> Result<Option<ExternalAgentSeatHoldState>> {
+		let Some(tenant) = self.scope.tenant_name() else {
+			return Ok(None);
+		};
+		let mut tx = self.store.pool.begin(&self.scope).await?;
+		let ended = crate::apps::execution::repositories::external_agent_profiles::leave_allowance(
+			tx.as_mut(),
+			tenant.as_str(),
+			run.id,
+			operation,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(ended)
+	}
 	async fn closing_prefix_enabled(&self, run: &Run) -> Result<bool> {
 		Ok(crate::apps::knowledge::repositories::closing_prefixes::enabled(self, run.id).await?)
 	}

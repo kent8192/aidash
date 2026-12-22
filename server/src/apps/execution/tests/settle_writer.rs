@@ -647,6 +647,129 @@ async fn allowance_without_reset_is_visible_at_entry(#[future(awt)] database: Da
 	assert_eq!(rig.notices().await.len(), 1);
 }
 
+/// The save that starts the wait subscribes the Run to the outage of the account, so
+/// the Run waits for the shared release and not only for its own reported reset.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use crate::apps::execution::repositories::external_agent_profiles as profiles;
+	use aidash_application::external_agent::ALLOWANCE_WAIT_EVENT;
+	use aidash_application::ports::{
+		activation::SchedulingScope as _,
+		execution::{ExecutionStore as _, ExternalAgentSeatHoldState},
+	};
+	use aidash_domain::{RunState, ToolCallState, WaitingState};
+	use reinhardt::query::Alias;
+
+	let rig = Readers::new(database, 1).await;
+	let (run, owner) = &rig.readers[0];
+	let operation = Uuid::new_v4();
+	let now = chrono::Utc::now();
+	let insert = Query::insert()
+		.into_table(Alias::new("core_operations"))
+		.columns(
+			[
+				"id",
+				"area_id",
+				"run_id",
+				"credential_id",
+				"tenant",
+				"principal",
+				"request_key",
+				"digest",
+				"kind",
+				"state",
+				"epoch",
+				"generation",
+				"revision",
+				"policy_revision",
+				"subjects",
+				"input",
+				"result",
+				"created_at",
+			]
+			.map(Alias::new),
+		)
+		.values_expr(vec![
+			Expr::value(operation).into(),
+			Expr::value(Uuid::new_v4()).into(),
+			Expr::value(run.id).into(),
+			Expr::value(Uuid::new_v4()).into(),
+			Expr::value("acme").into(),
+			Expr::value("alice").into(),
+			Expr::value(operation.to_string()).into(),
+			Expr::value("fixture").into(),
+			Expr::value(aidash_domain::external_agent::TOOL).into(),
+			Expr::value("completed").into(),
+			Expr::value(1_i64).into(),
+			Expr::value(1_i64).into(),
+			Expr::value(1_i64).into(),
+			Expr::value(1_i64).into(),
+			Expr::value(json!([])).into(),
+			Expr::value(json!({"job": {"harness": "claude_code"}})).into(),
+			Expr::value(json!({"status": "allowance_exhausted"})).into(),
+			Expr::value(now).into(),
+		])
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&insert)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	let mut waiting = run.clone();
+	waiting.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+		resets_at: Some(now + chrono::Duration::minutes(10)),
+		resume: Box::new(ToolCallState {
+			wait_result: Some(json!({"status": "allowance_exhausted", "operation_id": operation})),
+			..Default::default()
+		}),
+	}));
+	rig.store
+		.save_run(&rig.scope, &waiting, *owner, ALLOWANCE_WAIT_EVENT)
+		.await
+		.unwrap();
+
+	let released = async || {
+		let mut tx = rig.store.pool.begin(&rig.scope).await.unwrap();
+		let released = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false)
+			.external_agent_allowance_released(run.id, operation)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		released
+	};
+	assert_eq!(released().await, Some(false));
+
+	// The reset of the shared outage releases every waiter at once.
+	let later = now + chrono::Duration::minutes(11);
+	let mut tx = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let due = profiles::due_profiles(tx.as_mut(), later, None, 8)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(due.len(), 1);
+	profiles::tick(&rig.store, "acme", due[0].1, later)
+		.await
+		.unwrap();
+	assert_eq!(released().await, Some(true));
+
+	// A worker that stops before it saves the Run reads the same answer again.
+	let store = rig.store.for_run(rig.scope.clone());
+	for _ in 0..2 {
+		assert_eq!(
+			store
+				.leave_external_agent_allowance(run, operation)
+				.await
+				.unwrap(),
+			Some(ExternalAgentSeatHoldState::Released)
+		);
+	}
+	assert_eq!(released().await, None);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn fifty_pauses_commit_under_card_lock_and_restart_batches_one_notice(

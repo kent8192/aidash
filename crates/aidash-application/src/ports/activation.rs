@@ -77,6 +77,13 @@ pub trait SchedulingScope: Send {
 		hold_id: Uuid,
 		hold_generation: u64,
 	) -> Result<bool>;
+	/// Whether the shared outage that the Run joined after its delegated `operation`
+	/// used up the allowance is over. `None` when the Run waits for no such outage.
+	async fn external_agent_allowance_released(
+		&mut self,
+		run: Uuid,
+		operation: Uuid,
+	) -> Result<Option<bool>>;
 	/// First undelivered thread event's coalesced wake time.
 	async fn thread_event_after(&mut self, run: Uuid, cursor: i64)
 	-> Result<Option<DateTime<Utc>>>;

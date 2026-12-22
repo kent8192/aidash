@@ -51,6 +51,16 @@ pub use jobs::{
 };
 pub(crate) use jobs::{reconcile, runner_acknowledgement};
 
+/// The save that starts a Run's wait after a delegation used up the allowance. The
+/// same transaction makes the Run share the outage of the account (ADR 0252).
+pub const ALLOWANCE_WAIT_EVENT: &str = "execution.waiting_for_external_agent_allowance";
+
+/// The refused Operation whose receipt the Run in `resume` waits with.
+pub fn allowance_operation(resume: &aidash_domain::ToolCallState) -> Option<uuid::Uuid> {
+	let receipt = resume.wait_result.as_ref()?;
+	serde_json::from_value(receipt["operation_id"].clone()).ok()
+}
+
 /// An External Agent product label for deployment metrics.
 pub fn metric_product(product: Option<&str>) -> &'static str {
 	match product {

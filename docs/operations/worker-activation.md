@@ -137,7 +137,9 @@ delivery, and the retained thread event cursor and remote Task snapshot.
 
 `external_agent_allowance_wait` covers an External Agent delegation whose
 provider reported an exhausted subscription allowance. The Run can wake on
-new input or the reported reset. It resumes with the existing receipt.
+new input or when the shared outage of its External Agent account ends (ADR 0252).
+Without such an outage it wakes on the reported reset. It resumes with the existing
+receipt and never sends the exchange again.
 
 `profile_hold_wait` covers an External Agent seat whose Run waits for a sign-in, an
 API key or a subscription allowance of its account (ADR 0252). The account's hold

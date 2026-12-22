@@ -204,6 +204,16 @@ pub trait ExecutionStore: Send + Sync {
 	/// accepted, in the same transaction. When the stale-input check rejects the
 	/// save, the pending attempt is closed as discarded instead.
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()>;
+	/// The Run goes on after a delegation used up its account's allowance. Returns
+	/// how the account's shared outage ended, or `None` when something else woke the
+	/// Run. The answer stays the same until the Run is saved.
+	async fn leave_external_agent_allowance(
+		&self,
+		_run: &Run,
+		_operation: Uuid,
+	) -> Result<Option<ExternalAgentSeatHoldState>> {
+		Ok(None)
+	}
 	/// Closing Extraction keeps a prefix only for Runs whose Requester opted in.
 	async fn closing_prefix_enabled(&self, _run: &Run) -> Result<bool> {
 		Ok(false)

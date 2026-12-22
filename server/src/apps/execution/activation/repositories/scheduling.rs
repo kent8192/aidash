@@ -562,6 +562,29 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.await
 			.map_err(aidash_application::Error::from)?)
 	}
+	async fn external_agent_allowance_released(
+		&mut self,
+		run: Uuid,
+		operation: Uuid,
+	) -> aidash_application::Result<Option<bool>> {
+		for (status, released) in [("waiting", false), ("ready", true)] {
+			let found = Query::select()
+				.expr(Expr::value(1_i64))
+				.from(Alias::new("external_agent_profile_waits"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("operation_id").eq(Expr::value(operation)))
+				.and_where(Expr::col("hold_kind").eq(Expr::value("allowance_outage")))
+				.and_where(Expr::col("status").eq(Expr::value(status)))
+				.to_owned();
+			if exists(self.tx.executor(), found)
+				.await
+				.map_err(aidash_application::Error::from)?
+			{
+				return Ok(Some(released));
+			}
+		}
+		Ok(None)
+	}
 	async fn input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
 		let newer = Query::select()
 			.expr(Expr::value(1_i64))

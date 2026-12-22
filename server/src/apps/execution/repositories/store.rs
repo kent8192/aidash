@@ -4364,6 +4364,20 @@ impl Store {
 			self.pool.dashboard_policy().is_some(),
 		)
 		.await?;
+		if kind == aidash_application::external_agent::ALLOWANCE_WAIT_EVENT
+			&& let RunState::Waiting(wait) = &saved.state
+			&& let WaitingState::ExternalAgentAllowance { resets_at, resume } = wait.as_ref()
+			&& let Some(operation) = aidash_application::external_agent::allowance_operation(resume)
+		{
+			// One release then reaches this Run and every other user of the account.
+			super::external_agent_profiles::await_allowance(
+				tx.as_mut(),
+				saved.id,
+				operation,
+				*resets_at,
+			)
+			.await?;
+		}
 		let mut saved = saved;
 		// A new input can discard a response while its tool waits for capacity.
 		// Thinking uses a fresh response epoch, so those calls cannot resume

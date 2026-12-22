@@ -484,6 +484,33 @@ impl ExternalAccount<'_> {
 		Ok(join.hold)
 	}
 
+	/// Subscribe `run` to the outage of a used-up allowance without a reset time: a
+	/// seat, or a Run whose delegated `operation` is over.
+	pub async fn wait_for_allowance(
+		&self,
+		run: Uuid,
+		operation: Uuid,
+		delegated: bool,
+	) -> Result<aidash_domain::topology::work_queue::ProfileHoldRecord> {
+		let mut tx = self.begin().await?;
+		let target = if delegated {
+			profiles::WaitSubscriptionTarget::delegation(run, operation)
+		} else {
+			profiles::WaitSubscriptionTarget::seat(run, operation)
+		};
+		let join = profiles::open_or_join_allowance_outage(
+			tx.as_mut(),
+			&self.profile,
+			None,
+			"used up",
+			Some(run),
+			target,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(join.hold)
+	}
+
 	/// What the Run finds out about `hold` when it wakes.
 	pub async fn hold_state(
 		&self,

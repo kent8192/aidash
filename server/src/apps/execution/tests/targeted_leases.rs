@@ -603,6 +603,15 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 				.profile_hold_resolved(run, hold_id, hold_generation)
 				.await
 		}
+		async fn external_agent_allowance_released(
+			&mut self,
+			run: Uuid,
+			operation: Uuid,
+		) -> aidash_application::Result<Option<bool>> {
+			self.inner
+				.external_agent_allowance_released(run, operation)
+				.await
+		}
 		async fn input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
 			self.inner.input_after(run, seq).await
 		}

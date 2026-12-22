@@ -115,7 +115,20 @@ pub async fn due(
 				if scope.input_after(m.id, resume.included_input_seq).await? {
 					Some(now)
 				} else {
-					*resets_at
+					let released = match crate::external_agent::allowance_operation(resume) {
+						Some(operation) => {
+							scope
+								.external_agent_allowance_released(m.id, operation)
+								.await?
+						}
+						None => None,
+					};
+					match released {
+						// The shared outage of the account decides, and it can know a
+						// later reset than this Run's own refusal did.
+						Some(released) => released.then_some(now),
+						None => *resets_at,
+					}
 				}
 			} else if let WaitingState::ProfileHold {
 				hold_id,

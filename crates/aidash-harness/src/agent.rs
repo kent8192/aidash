@@ -4871,7 +4871,7 @@ impl<'a> Executor<'a> {
 					output["allowance_wait_started_at_unix_ms"] = json!(chrono::Utc::now().timestamp_millis());
 					resume.wait_result = Some(output);
 					run.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance { resets_at, resume }));
-					store.save_run(run, token, "execution.waiting_for_external_agent_allowance").await?;
+					store.save_run(run, token, aidash_application::external_agent::ALLOWANCE_WAIT_EVENT).await?;
 					return Ok(());
 				}
 				let window = run.state.tool()?.request_window;
@@ -5215,11 +5215,17 @@ impl<'a> Executor<'a> {
 						resume.into_state()
 					}
 					WaitingState::ExternalAgentAllowance { resets_at, mut resume } => {
+						use aidash_application::ports::execution::ExternalAgentSeatHoldState as Outage;
+						let ended = match aidash_application::external_agent::allowance_operation(&resume) {
+							Some(operation) => store.leave_external_agent_allowance(run, operation).await?,
+							None => None,
+						};
 						let now = chrono::Utc::now();
-						let reason = if resets_at.is_some_and(|at| at <= now) {
-							"reported_reset"
-						} else {
-							"new_input"
+						let reason = match ended {
+							Some(Outage::Declined { .. }) => "declined",
+							_ if resets_at.is_some_and(|at| at <= now) => "reported_reset",
+							Some(Outage::Released) => "shared_release",
+							Some(Outage::Open) | None => "new_input",
 						};
 						let receipt = resume.wait_result.as_mut().ok_or_else(|| Error::Invalid("external allowance wait has no receipt".into()))?;
 						receipt["allowance_resume_reason"] = json!(reason);
