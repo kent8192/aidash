@@ -1,6 +1,6 @@
 //! The blocking archive engine: one spool per archive, positioned range reads,
 //! hardlink dedup and budget ownership across cancellation (ADR 0239 section 4).
-use super::budget::{ArchiveBudget as _, SemaphoreBudget};
+use super::budget::{ArchiveBudget, BudgetLease, GrowthTurn, SemaphoreBudget};
 use super::offload::{offload, probe};
 use super::{Entry, SpoolPermit, VerifiedSpool, restore_bytes};
 use crate::Error;
@@ -113,6 +113,8 @@ async fn hardlinked_ranges_hash_once_and_restore_once() {
 	assert_eq!(digests[&(offset, size)], sha(b"bravo!"));
 	// The hardlink's bytes are written once by a restore.
 	assert_eq!(restore_bytes(&members).unwrap(), 5 + 6);
+	let (sized, restored) = spool.members_with_restore_bytes().await.unwrap();
+	assert_eq!((sized.len(), restored), (members.len(), 5 + 6));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -280,6 +282,126 @@ async fn an_open_spool_counts_until_its_last_owner_drops_it() {
 	})
 	.await
 	.expect("the files close with their owners");
+}
+
+/// A Runner that answers and then stops sending gives the only growth turn
+/// back, so the next archive of unknown length is spooled. One that sends a
+/// byte now and then is no better.
+#[rstest::rstest]
+#[case::silent(false)]
+#[case::trickling(true)]
+#[tokio::test]
+async fn a_stalled_stream_gives_the_growth_turn_back(#[case] trickling: bool) {
+	// Arrange
+	let budget = Arc::new(
+		SemaphoreBudget::new(8 << 20, 2, Duration::from_secs(20))
+			.stalling_after(Duration::from_millis(200)),
+	);
+	let (mut writer, stalled) = tokio::io::duplex(64);
+	let sender = tokio::spawn(async move {
+		use tokio::io::AsyncWriteExt as _;
+		while trickling && writer.write_all(b"x").await.is_ok() {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		// Keep the connection open: the reader sees no end.
+		tokio::time::sleep(Duration::from_secs(60)).await;
+		drop(writer);
+	});
+	let first = tokio::spawn(VerifiedSpool::fill(budget.clone(), stalled, None));
+	while budget.open_files() == 0 {
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	// Act: another archive waits for its turn behind the stalled one.
+	let archive = linked_archive();
+	let second = tokio::time::timeout(Duration::from_secs(10), spooled(&budget, &archive))
+		.await
+		.expect("the stalled stream must not keep the turn");
+	// Assert
+	assert_eq!(second.unwrap().len(), archive.len() as u64);
+	let error = first.await.unwrap().err().unwrap();
+	assert!(
+		matches!(&error, Error::Unavailable(message) if message.contains("stalled")),
+		"{error}"
+	);
+	assert_eq!((budget.open_files(), budget.reserved_bytes()), (0, 0));
+	sender.abort();
+}
+
+/// Holds the blocking closure that creates a spool file, where it asks for the
+/// directory.
+struct GatedDir {
+	inner: Arc<SemaphoreBudget>,
+	entered: std::sync::mpsc::Sender<()>,
+	proceed: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[async_trait::async_trait]
+impl ArchiveBudget for GatedDir {
+	fn spool_dir(&self) -> Option<&std::path::Path> {
+		self.entered.send(()).unwrap();
+		self.proceed.lock().unwrap().recv().unwrap();
+		None
+	}
+	fn spool_capacity(&self) -> u64 {
+		self.inner.spool_capacity()
+	}
+	async fn spool_file(&self) -> crate::Result<BudgetLease> {
+		self.inner.spool_file().await
+	}
+	async fn reserve_spool(&self, bytes: u64) -> crate::Result<BudgetLease> {
+		self.inner.reserve_spool(bytes).await
+	}
+	async fn growth_turn(&self) -> crate::Result<GrowthTurn> {
+		self.inner.growth_turn().await
+	}
+	async fn grow_spool(&self, turn: &GrowthTurn, bytes: u64) -> crate::Result<BudgetLease> {
+		self.inner.grow_spool(turn, bytes).await
+	}
+	fn stream_stall(&self) -> Duration {
+		self.inner.stream_stall()
+	}
+	async fn blocking_slot(&self) -> crate::Result<BudgetLease> {
+		self.inner.blocking_slot().await
+	}
+}
+
+/// A caller that goes away while its spool file is being created leaves the
+/// file's count and its bytes with the blocking work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_being_created_counts_after_its_caller_is_gone() {
+	// Arrange: one file at a time, and a creation that has started.
+	let inner = Arc::new(SemaphoreBudget::new(1 << 20, 2, Duration::from_millis(50)).with_files(1));
+	let (entered, creating) = std::sync::mpsc::channel();
+	let (proceed, gate) = std::sync::mpsc::channel();
+	let gated = Arc::new(GatedDir {
+		inner: inner.clone(),
+		entered,
+		proceed: std::sync::Mutex::new(gate),
+	});
+	let permit = SpoolPermit::reserve(gated, 1024).await.unwrap();
+	let caller = tokio::spawn(VerifiedSpool::fill_reserved(
+		permit,
+		tokio::io::empty(),
+		None,
+	));
+	tokio::task::spawn_blocking(move || creating.recv().unwrap())
+		.await
+		.unwrap();
+	// Act
+	caller.abort();
+	assert!(caller.await.err().unwrap().is_cancelled());
+	// Assert: neither the count nor the bytes are free while it runs.
+	assert_eq!((inner.open_files(), inner.reserved_bytes()), (1, 1024));
+	let error = SpoolPermit::reserve(inner.clone(), 1).await.err().unwrap();
+	assert!(matches!(error, Error::Unavailable(_)), "{error}");
+	proceed.send(()).unwrap();
+	tokio::time::timeout(Duration::from_secs(5), async {
+		while inner.open_files() != 0 || inner.reserved_bytes() != 0 {
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+	})
+	.await
+	.expect("the budget returns once the file was created and dropped");
 }
 
 #[tokio::test]

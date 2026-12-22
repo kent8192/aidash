@@ -33,6 +33,10 @@ const DEFAULT_BLOCKING_OPS: usize = 4;
 /// How long a spool waits for bytes another spool holds unless
 /// `AIDASH_ARCHIVE_SPOOL_WAIT_SECONDS` says otherwise.
 const DEFAULT_SPOOL_WAIT: Duration = Duration::from_secs(120);
+/// How long a stream may take to deliver its next 1 MiB, or to end. Shorter than
+/// [`DEFAULT_SPOOL_WAIT`], so an archive that waits for a growth turn outlasts
+/// one stalled stream that holds it.
+const STREAM_STALL: Duration = Duration::from_secs(60);
 
 /// Budget held until dropped. Whoever owns the lease owns the budget: a
 /// blocking closure that captures it keeps it until the closure exits.
@@ -72,6 +76,9 @@ pub(crate) trait ArchiveBudget: Send + Sync {
 	async fn growth_turn(&self) -> Result<GrowthTurn>;
 	/// Reserve `bytes` more for the spool that owns `turn`.
 	async fn grow_spool(&self, turn: &GrowthTurn, bytes: u64) -> Result<BudgetLease>;
+	/// How long a spooled stream may take to deliver one more chunk before it
+	/// counts as stalled and gives its budget back.
+	fn stream_stall(&self) -> Duration;
 	/// One slot for a blocking archive operation.
 	async fn blocking_slot(&self) -> Result<BudgetLease>;
 }
@@ -91,6 +98,7 @@ pub(crate) struct SemaphoreBudget {
 	#[cfg(test)]
 	slot_count: usize,
 	wait: Duration,
+	stall: Duration,
 }
 
 impl SemaphoreBudget {
@@ -108,7 +116,15 @@ impl SemaphoreBudget {
 			#[cfg(test)]
 			slot_count: blocking_ops,
 			wait,
+			stall: STREAM_STALL,
 		}
+	}
+
+	/// Give up on a stream that delivers no chunk for `stall`.
+	#[cfg(test)]
+	pub(crate) fn stalling_after(mut self, stall: Duration) -> Self {
+		self.stall = stall;
+		self
 	}
 
 	/// Keep at most `files` spool files open.
@@ -295,6 +311,10 @@ impl ArchiveBudget for SemaphoreBudget {
 
 	async fn grow_spool(&self, _turn: &GrowthTurn, bytes: u64) -> Result<BudgetLease> {
 		self.acquire(bytes).await
+	}
+
+	fn stream_stall(&self) -> Duration {
+		self.stall
 	}
 
 	async fn blocking_slot(&self) -> Result<BudgetLease> {

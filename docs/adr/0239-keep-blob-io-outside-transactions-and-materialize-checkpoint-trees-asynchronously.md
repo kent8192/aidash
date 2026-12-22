@@ -434,10 +434,12 @@ Enforce structural invariants with PostgreSQL constraints:
   `spawn_blocking` task actually exits on cancellation. No spool may hold bytes
   while it waits for another unfinished one: an archive of recorded length
   reserves all its bytes before it is claimed, and one process fills at most
-  one archive of unknown length (live inspection) at a time. Open spool files
-  are limited for as long as they live. The spools have a volume of their own
-  whose size is also the process budget; a process that cannot use it fails to
-  start. Define a standalone
+  one archive of unknown length (live inspection) at a time. It takes that turn
+  once the Runner answered, which can take half an hour, and gives it back when
+  the stream delivers less than 1 MiB in 60 seconds. Open spool files are
+  limited for as long as they live, from before their creation starts. The
+  spools have a volume of their own whose size is also the process budget; a
+  process that cannot use it fails to start. Define a standalone
   spool/memory budget interface in this stack (reconciling with #1957 / ADR 0228
   once that stack merges, since it is not yet present on this base).
 - **Isolate the full `keepalive` heartbeat loop**: Move the heartbeat timer loop

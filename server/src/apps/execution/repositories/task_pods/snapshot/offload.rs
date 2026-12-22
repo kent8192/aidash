@@ -158,6 +158,10 @@ impl VerifiedSpool {
 	/// Spool `reader`, whose length is not known, to its end, checking its
 	/// SHA-256 against `expected` when given. One process fills one such
 	/// spool at a time.
+	///
+	/// The turn is taken once the reader exists. A Runner may need half an hour
+	/// before it answers with its archive, and no other archive could be spooled
+	/// meanwhile if the turn came first.
 	pub(in super::super) async fn fill(
 		budget: Arc<dyn ArchiveBudget>,
 		reader: impl AsyncRead + Unpin,
@@ -202,17 +206,28 @@ impl VerifiedSpool {
 		expected: Option<Digest>,
 	) -> Result<Self> {
 		let settings = budget.clone();
-		let file = offload(budget.clone(), move || spool::create(settings.spool_dir())).await?;
-		let shared = Arc::new(SpoolFile {
-			file,
-			_open: open,
-			reservation: Mutex::new(reservation),
-		});
+		// The closure owns the file's count and bytes while it creates the file:
+		// a caller that goes away meanwhile must not give them back early.
+		let shared = offload(budget.clone(), move || {
+			Ok(Arc::new(SpoolFile {
+				file: spool::create(settings.spool_dir())?,
+				_open: open,
+				reservation: Mutex::new(reservation),
+			}))
+		})
+		.await?;
 		let mut sha = Sha256::new();
 		let mut buf = vec![0u8; CHUNK];
 		let mut len = 0u64;
 		loop {
-			let read = fill_chunk(&mut reader, &mut buf).await?;
+			let stall = budget.stream_stall();
+			let read = tokio::time::timeout(stall, fill_chunk(&mut reader, &mut buf))
+				.await
+				.map_err(|_| {
+					Error::Unavailable(format!(
+						"Task Layer archive stream stalled: it delivered less than {CHUNK} bytes in {stall:?}"
+					))
+				})??;
 			if read == 0 {
 				break;
 			}
@@ -270,6 +285,21 @@ impl VerifiedSpool {
 		let len = self.len;
 		offload(self.budget.clone(), move || {
 			archive::read_members(&file.file, len)
+		})
+		.await
+	}
+
+	/// The archive's members and the bytes a restore writes for them, both
+	/// computed on the blocking pool: an archive may have very many members.
+	pub(in super::super) async fn members_with_restore_bytes(
+		&self,
+	) -> Result<(BTreeMap<String, Member>, u64)> {
+		let file = self.file.clone();
+		let len = self.len;
+		offload(self.budget.clone(), move || {
+			let members = archive::read_members(&file.file, len)?;
+			let restore_bytes = super::restore_bytes(&members)?;
+			Ok((members, restore_bytes))
 		})
 		.await
 	}

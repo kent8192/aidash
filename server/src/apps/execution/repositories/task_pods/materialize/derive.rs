@@ -4,7 +4,7 @@
 //! used; no consumer's patch is applied here.
 use super::super::{
 	fold::{self, Files},
-	snapshot::{self, Entry, VerifiedSpool},
+	snapshot::{Entry, VerifiedSpool},
 };
 use super::Failure;
 use crate::Result;
@@ -90,7 +90,7 @@ pub(super) async fn derive(
 	layout: BTreeMap<String, serde_json::Value>,
 ) -> std::result::Result<Derived, Failure> {
 	let archive = |error: crate::Error| Failure::classify(error, MaterializationErrorKind::Archive);
-	let members = spool.members().await.map_err(archive)?;
+	let (members, restore_bytes) = spool.members_with_restore_bytes().await.map_err(archive)?;
 	// A path no tree can hold is the archive's, not a parse error.
 	for path in members.keys() {
 		if let Err(error) = aidash_domain::registry::rules::validate_path(path) {
@@ -112,7 +112,6 @@ pub(super) async fn derive(
 			(path.clone(), size)
 		})
 		.collect();
-	let restore_bytes = snapshot::restore_bytes(&members).map_err(archive)?;
 	let acquired = fold::derive_release(spool, members, work, layout)
 		.await
 		.map_err(archive)?;
