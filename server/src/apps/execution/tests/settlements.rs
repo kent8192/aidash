@@ -36,7 +36,9 @@ use aidash_domain::{
 };
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
-use reinhardt::query::{Alias, Expr, ExprTrait, Query, UpdateStatement};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, UpdateStatement,
+};
 use rstest::rstest;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -192,6 +194,25 @@ impl World {
 		world
 	}
 
+	/// The worker claims the Run after a save that let it go.
+	async fn lease_again(&self) {
+		let mut tx = self.begin().await;
+		assert!(
+			RunLease::take(tx.as_mut(), self.run, self.worker, 300)
+				.await
+				.unwrap()
+		);
+		let mut claim = Query::update();
+		claim
+			.table(Alias::new("task_executions"))
+			.value_expr(Alias::new("lease_owner"), Expr::value(self.worker))
+			.and_where(Expr::col("id").eq(Expr::value(self.run)));
+		native::query(&claim.to_string(PostgresQueryBuilder))
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
 	fn call_key(&self) -> String {
 		format!("{}:write", self.run)
 	}
@@ -456,6 +477,36 @@ fn boundary_failure_disclosure_and_forbidden_http_body_preserve_adr_0120() {
 	assert_eq!(resp.status, reinhardt::StatusCode::FORBIDDEN);
 	let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
 	assert_eq!(body, json!({"error": "forbidden"}));
+}
+
+/// A call that an earlier save closed is no longer open when the Run ends, and
+/// the end still names it, so a person answers for it before a resume (#1195).
+#[rstest]
+#[tokio::test]
+async fn an_end_names_a_call_the_run_moved_on_from(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	// A new input makes the Run think again, so it never returns to its call.
+	let mut thinking = w.run().await;
+	thinking.state = RunState::Thinking(Default::default());
+	w.store
+		.save_run(&w.acme, &thinking, w.worker, "execution.message_received")
+		.await
+		.unwrap();
+	w.lease_again().await;
+
+	let settled = w.fail().await;
+	let [call] = settled.unrecorded_calls() else {
+		panic!("{:?}", settled.unrecorded_calls());
+	};
+	assert_eq!(call.tool, "workspace_write");
+	assert!(call.moved_on);
+	assert_eq!(
+		settled.effective_retry_class(&[]),
+		RetryClass::RequiresHuman
+	);
 }
 
 #[rstest]
