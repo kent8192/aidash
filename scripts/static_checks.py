@@ -2111,8 +2111,8 @@ def check_wait_resolvers(root):
 
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
-# a change that removes constructions lowers it by as many.
-FORBIDDEN_BASELINE = 2881
+# a change that removes constructions lowers it by as many, and the check holds it to that.
+FORBIDDEN_BASELINE = 2844
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
@@ -2415,6 +2415,11 @@ def check_forbidden_reasons(root):
         errors.append(
             f"Error::Forbidden is constructed {constructions} times, up from {FORBIDDEN_BASELINE}; "
             "return Error::ForbiddenBecause(ForbiddenReason::...) instead (#2075)"
+        )
+    elif constructions < FORBIDDEN_BASELINE:
+        errors.append(
+            f"Error::Forbidden is constructed {constructions} times, down from {FORBIDDEN_BASELINE}; "
+            f"set FORBIDDEN_BASELINE to {constructions}, or as many new ones could come back unseen (#2075)"
         )
     return errors
 

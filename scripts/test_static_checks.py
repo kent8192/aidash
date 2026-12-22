@@ -1659,10 +1659,13 @@ class WaitResolverTests(unittest.TestCase):
 
 
 class ForbiddenReasonTests(unittest.TestCase):
-    def errors(self, source, path="server/src/apps/new.rs", baseline=1000):
+    def errors(self, source, path="server/src/apps/new.rs", baseline=None):
         tree = Tree()
         self.addCleanup(tree.cleanup)
         tree.write(path, textwrap.dedent(source)).commit()
+        if baseline is None:
+            uses = static_checks.forbidden_uses(path, textwrap.dedent(source))
+            baseline = sum(constructed for _, constructed, _ in uses)
         with mock.patch.object(static_checks, "FORBIDDEN_BASELINE", baseline):
             return static_checks.check_forbidden_reasons(tree.root)
 
@@ -1767,7 +1770,7 @@ class ForbiddenReasonTests(unittest.TestCase):
             """
         self.assertEqual(self.lines(source, path="enterprise/auth/src/views.rs"), [3])
 
-    def test_constructions_may_only_decrease(self):
+    def test_constructions_match_the_baseline_exactly(self):
         # Five constructions, two of them next to a pattern; text, comments and patterns do not count.
         source = """\
             /// Error::Forbidden /* nested /* Error::Forbidden */ */
@@ -1784,6 +1787,8 @@ class ForbiddenReasonTests(unittest.TestCase):
         self.assertEqual(self.errors(source, baseline=5), [])
         [error] = self.errors(source, baseline=4)
         self.assertIn("constructed 5 times, up from 4", error)
+        [error] = self.errors(source, baseline=6)
+        self.assertIn("set FORBIDDEN_BASELINE to 5", error)
         test_file = "fn f() { call(Err(Error::Forbidden)) }\n"
         self.assertEqual(len(self.errors(test_file, path="server/src/tests/a.rs", baseline=0)), 1)
 
