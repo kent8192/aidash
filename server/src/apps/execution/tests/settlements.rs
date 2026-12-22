@@ -1,0 +1,1945 @@
+//! PostgreSQL tests for Task Settlement persistence, RLS isolation,
+//! prose-free resumes (#1621) against live facts, #1736 disclosure, and #1952
+//! abandonment reconciliation across crash windows.
+use super::Store;
+use super::targeted_leases::run_fixtures::{self, run};
+use crate::apps::execution::models::{
+	Run as Record, RunLease,
+	states::{RunControl, RunPhase},
+};
+use crate::apps::execution::repositories::settlement::{
+	self as settlements, SettlementRepository,
+	terminal::{self, Ending},
+};
+use crate::apps::execution::tests::native_database::{DatabaseFixture, DatabaseFuture, database};
+use crate::apps::identity::services::interaction;
+use crate::apps::workspaces::repositories::{
+	conducted, goals, lineage, topology::test_fixtures::FixtureEnv,
+};
+use crate::database::native::{self, Transaction};
+use crate::domain::{NewTask, RecoveryState, RunState, Task, TaskStatus, TerminalState};
+use aidash_application::{
+	ports::settlement::{SettlementRepository as _, TerminalFence},
+	settlement_mappers::map_application_error,
+	tenancy::TenancyScope,
+};
+use aidash_domain::{
+	federation::execution::settlement::SettlementVersion,
+	goal::OutcomeDeclaration,
+	nodes::NodeName,
+	run_state::{RunCauses, TerminalCause, TerminalKind},
+	settlement::{
+		AttemptEvidence, AttemptId, BoundaryFailure, CancelReason, ConsumedInput,
+		ConsumptionSource, DeliverableId, DeliverableKind, ExternalEffectAcknowledgement,
+		FoldFailureCode, ForbiddenReason, NonEmptyReason, PreStartDisposition, PreStartTermination,
+		ProducedDeliverable, ProviderFailureCode, QueueItemDisposition, ResumeDenied, RetryClass,
+		RunDisposition, SettlementId, SettlementOutcome, SettlementRecord, Sha256Digest,
+		TerminalTransition, UnrecordedCallRecord,
+	},
+};
+use chrono::{Duration, Utc};
+use reinhardt::db::orm::Model;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, UpdateStatement,
+};
+use rstest::rstest;
+use serde_json::json;
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+const SUMMARY_REJECTED: BoundaryFailure =
+	BoundaryFailure::Provider(ProviderFailureCode::SummaryStageRejected);
+
+async fn setup_store(database: &DatabaseFixture) -> (Store, TenancyScope, tempfile::TempDir) {
+	let acme = database.tenant("acme").await;
+	let mut store = Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://settlements-test").unwrap(),
+	)
+	.await
+	.unwrap();
+	let blobs = tempfile::tempdir().unwrap();
+	let mut profile = (*store.capabilities.0).clone();
+	profile.storage = blobs.path().join("storage");
+	store.capabilities = crate::capabilities::Runtime::new(profile)
+		.unwrap()
+		.with_blob_store(std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+		));
+	sqlx::query(
+		"INSERT INTO authorization_bundles (tenant, revision, document) VALUES ('acme', 1, '{}'::jsonb) ON CONFLICT DO NOTHING",
+	)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	(store, acme, blobs)
+}
+
+fn new_task(title: &str, goal: Option<&str>, parent_id: Option<Uuid>) -> NewTask {
+	serde_json::from_value(json!({
+		"title": title,
+		"description": "test task",
+		"goal": goal,
+		"parent_id": parent_id,
+		"requirements": {},
+		"dependencies": [],
+	}))
+	.unwrap()
+}
+
+async fn insert_running_run(
+	database: &DatabaseFixture,
+	store: &Store,
+	run_template: Record,
+	task: &Task,
+	worker: Uuid,
+) -> (Uuid, String) {
+	let state = RunState::ToolCall(Box::default());
+	let owner = format!("{}#agent/1", store.deployment.as_str());
+	let record = Record {
+		task_id: task.id,
+		thread_id: task.thread_id,
+		home_node: store.deployment.node(NodeName::derived("acme")).to_string(),
+		phase: serde_json::from_value::<RunPhase>(json!(state.phase())).unwrap(),
+		control: RunControl::Active,
+		pending: run_fixtures::pending(state, RecoveryState::default()).into(),
+		lease_owner: Some(worker),
+		..run_template
+	};
+	let mut db = database.lease.handle();
+	Record::objects()
+		.create_with_conn(&mut db, &record)
+		.await
+		.unwrap();
+	RunLease::objects()
+		.create_with_conn(
+			&mut db,
+			&RunLease {
+				run_id: record.id,
+				tenant: record.tenant.clone(),
+				owner: worker,
+				until: Utc::now() + Duration::minutes(5),
+			},
+		)
+		.await
+		.unwrap();
+	start(store, task.id, &owner).await;
+	(record.id, owner)
+}
+
+/// `task` as its Agent works on it.
+async fn start(store: &Store, task: Uuid, owner: &str) {
+	sqlx::query(
+		"UPDATE tasks SET status = 'RUNNING', owner = $1, revision = revision + 1 WHERE id = $2",
+	)
+	.bind(owner)
+	.bind(task)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+}
+
+/// A Task whose Run is under way with one call of a tool that is not
+/// replay-safe still open.
+struct World {
+	_database: DatabaseFixture,
+	store: Store,
+	acme: TenancyScope,
+	_blobs: tempfile::TempDir,
+	task: Uuid,
+	run: Uuid,
+	owner: String,
+	worker: Uuid,
+}
+
+impl World {
+	async fn new(database: DatabaseFixture, run: Record) -> Self {
+		let (store, acme, _blobs) = setup_store(&database).await;
+		let thread = store
+			.create_thread(&acme, "alice", "Settlements")
+			.await
+			.unwrap();
+		let task = store
+			.create_task(
+				&acme,
+				thread.id,
+				&new_task("Report", Some("Produce quarterly report"), None),
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+		let worker = Uuid::new_v4();
+		let (run, owner) = insert_running_run(&database, &store, run, &task, worker).await;
+		let world = Self {
+			_database: database,
+			store,
+			acme,
+			_blobs,
+			task: task.id,
+			run,
+			owner,
+			worker,
+		};
+		world
+			.store
+			.invocation_start(
+				&world.acme,
+				&world.run().await,
+				worker,
+				&world.call_key(),
+				"workspace_write",
+				&json!({}),
+				false,
+			)
+			.await
+			.unwrap();
+		world
+	}
+
+	/// The worker claims the Run after a save that let it go.
+	async fn lease_again(&self) {
+		let mut tx = self.begin().await;
+		assert!(
+			RunLease::take(tx.as_mut(), self.run, self.worker, 300)
+				.await
+				.unwrap()
+		);
+		let mut claim = Query::update();
+		claim
+			.table(Alias::new("task_executions"))
+			.value_expr(Alias::new("lease_owner"), Expr::value(self.worker))
+			.and_where(Expr::col("id").eq(Expr::value(self.run)));
+		native::query(&claim.to_string(PostgresQueryBuilder))
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	fn call_key(&self) -> String {
+		format!("{}:write", self.run)
+	}
+	async fn run(&self) -> crate::domain::Run {
+		self.store.run(&self.acme, self.run).await.unwrap()
+	}
+	async fn task(&self) -> Task {
+		self.store.task(&self.acme, self.task).await.unwrap()
+	}
+	async fn begin(&self) -> Transaction {
+		self.store.pool.begin(&self.acme).await.unwrap()
+	}
+	fn repository(&self) -> SettlementRepository {
+		SettlementRepository {
+			store: self.store.clone(),
+		}
+	}
+	async fn settled(&self) -> SettlementRecord {
+		self.repository()
+			.latest_for_task(&self.acme, self.task)
+			.await
+			.unwrap()
+			.unwrap()
+	}
+	/// The Run ends without any Completion Message, and its Task with it.
+	async fn fail(&self) -> SettlementRecord {
+		let mut run = self.run().await;
+		run.state = RunState::Failed(TerminalState {});
+		run.causes = summary_rejected();
+		self.store
+			.save_run(
+				&self.acme,
+				&run,
+				self.worker,
+				aidash_domain::run_state::RunEventKind::Failed,
+			)
+			.await
+			.unwrap();
+		let task = self.task().await;
+		self.store
+			.transition(
+				&self.acme,
+				task.id,
+				task.revision,
+				&self.owner,
+				TaskStatus::Failed,
+			)
+			.await
+			.unwrap();
+		self.settled().await
+	}
+	async fn acknowledge(&self, settled: &SettlementRecord) {
+		for call in settled.unrecorded_calls() {
+			self.repository()
+				.acknowledge_external_effect(
+					&self.acme,
+					settled.id(),
+					&acknowledgement(call.invocation_id, "confirmed safe to retry"),
+				)
+				.await
+				.unwrap();
+		}
+	}
+	/// What the authorization layer says when nothing changed.
+	fn authority(&self) -> goals::RunAuthority {
+		goals::RunAuthority {
+			run: self.run,
+			current: true,
+		}
+	}
+}
+
+/// Seed the Budget of the Tenant as spent.
+async fn spend_budget(tx: &mut Transaction) {
+	native::query("INSERT INTO budgets (id, tenant, scope_kind, scope_key, period, hard_limit_nanocredits, on_hard_limit, recipients, revision, created_at, created_by, updated_at) VALUES ($1, 'acme', 'tenant', '', 'monthly', 1, 'stop', '{}', 1, now(), 'alice', now())")
+		.bind(Uuid::now_v7())
+		.execute(&mut **tx)
+		.await
+		.unwrap();
+	native::query("INSERT INTO budget_spend (tenant, day, node, root_subject, duty_id, spent_nanocredits, unpriced_calls) VALUES ('acme', date_trunc('day', now(), 'UTC'), 'elsewhere', '', '00000000-0000-0000-0000-000000000000', 1, 0)")
+		.execute(&mut **tx)
+		.await
+		.unwrap();
+}
+
+fn summary_rejected() -> RunCauses {
+	let mut causes = RunCauses::default();
+	causes.end(
+		TerminalCause::failed(TerminalKind::HarnessFailure, "summary stage rejected")
+			.from_boundary(SUMMARY_REJECTED),
+	);
+	causes
+}
+
+fn acknowledgement(call: Uuid, note: &str) -> ExternalEffectAcknowledgement {
+	ExternalEffectAcknowledgement {
+		invocation_id: call,
+		acknowledged_by: "alice".into(),
+		acknowledged_at: Utc::now(),
+		note: NonEmptyReason::parse(note).unwrap(),
+	}
+}
+
+/// A request to continue `task` with the Goal it has.
+fn same_goal(task: &Task, operation: u128) -> goals::Change {
+	goals::Change {
+		goal: task.goal.clone(),
+		expected_revision: task.revision,
+		resume: true,
+		operation_id: Some(Uuid::from_u128(operation)),
+	}
+}
+
+async fn resume(
+	tx: &mut Transaction,
+	task: &Task,
+	change: goals::Change,
+	authority: Option<goals::RunAuthority>,
+) -> crate::Result<Option<goals::Resend>> {
+	goals::change_under(tx.as_mut(), task, "alice", change, authority)
+		.await
+		.map(|(_, resend)| resend)
+}
+
+fn denied<T>(result: crate::Result<T>, expected: ResumeDenied) {
+	match result {
+		Err(crate::Error::Conflict(message)) => assert_eq!(message, expected.to_string()),
+		Err(error) => panic!("expected {expected}, got {error:?}"),
+		Ok(_) => panic!("expected {expected}, but the attempt resumed"),
+	}
+}
+
+fn conflicts<T>(result: crate::Result<T>) -> bool {
+	matches!(result, Err(crate::Error::Conflict(_)))
+}
+
+#[rstest]
+#[tokio::test]
+async fn settlement_record_persists_with_rls_and_idempotent_replay_and_ack(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let other = database.tenant("other").await;
+	let repo = SettlementRepository {
+		store: store.clone(),
+	};
+
+	let call = UnrecordedCallRecord {
+		invocation_id: Uuid::now_v7(),
+		tool: "workspace_write".into(),
+		moved_on: false,
+	};
+	let task = Uuid::now_v7();
+	let run = Uuid::now_v7();
+	let attempt = AttemptId::for_run(run, 0);
+	let settle = |calls: Vec<UnrecordedCallRecord>| {
+		TerminalTransition::from_settlement(
+			SettlementRecord::new(
+				SettlementId::for_attempt(attempt),
+				SettlementOutcome::RunAttempt {
+					task_id: task,
+					run_id: run,
+					attempt_id: attempt,
+					disposition: RunDisposition::Failed {
+						failure: SUMMARY_REJECTED,
+					},
+				},
+				vec![],
+				vec![],
+				calls,
+				None,
+				Utc::now(),
+			)
+			.unwrap(),
+		)
+		.unwrap()
+	};
+
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	let saved = settlements::seed_in(tx.as_mut(), "acme", task, &settle(vec![call.clone()]))
+		.await
+		.unwrap();
+	// The same end told again is answered with the stored record.
+	let replayed = settlements::seed_in(tx.as_mut(), "acme", task, &settle(vec![call.clone()]))
+		.await
+		.unwrap();
+	assert_eq!(replayed, saved);
+	// Another end of the same attempt contradicts it.
+	let contradicted = settlements::seed_in(tx.as_mut(), "acme", task, &settle(vec![])).await;
+	assert!(conflicts(contradicted));
+	tx.commit().await.unwrap();
+
+	// RLS hides the record from another Tenant. That Tenant can hold the other
+	// side of the same Run, which names the same attempt, and settles it itself.
+	assert!(repo.by_id(&other, saved.id()).await.unwrap().is_none());
+	let mut tx = store.pool.begin(&other).await.unwrap();
+	let theirs = settlements::seed_in(tx.as_mut(), "other", task, &settle(vec![]))
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(theirs.id(), saved.id());
+	assert!(theirs.unrecorded_calls().is_empty());
+	let stored = repo.by_id(&acme, saved.id()).await.unwrap().unwrap();
+	assert_eq!(stored.unrecorded_calls(), std::slice::from_ref(&call));
+
+	// Unknown invocation_id is rejected.
+	assert!(
+		repo.acknowledge_external_effect(
+			&acme,
+			saved.id(),
+			&acknowledgement(Uuid::now_v7(), "checked external system"),
+		)
+		.await
+		.is_err()
+	);
+
+	// Valid acknowledgement appends separately without mutating unrecorded_calls.
+	let ack = acknowledgement(call.invocation_id, "Verified no duplicate write landed");
+	repo.acknowledge_external_effect(&acme, saved.id(), &ack)
+		.await
+		.unwrap();
+	let stored = repo.by_id(&acme, saved.id()).await.unwrap().unwrap();
+	assert_eq!(stored.unrecorded_calls(), std::slice::from_ref(&call));
+	assert_eq!(
+		stored.effective_retry_class(&repo.acknowledgements_for(&acme, saved.id()).await.unwrap()),
+		RetryClass::SameGoalEligible
+	);
+
+	// Conflicting re-acknowledgement is rejected.
+	assert!(matches!(
+		repo.acknowledge_external_effect(
+			&acme,
+			saved.id(),
+			&acknowledgement(call.invocation_id, "different note"),
+		)
+		.await,
+		Err(aidash_application::Error::Conflict(_))
+	));
+}
+
+#[test]
+fn boundary_failure_disclosure_and_forbidden_http_body_preserve_adr_0120() {
+	let app_err = aidash_application::Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed);
+	assert_eq!(app_err.to_string(), "forbidden");
+	let mapped = map_application_error(&app_err);
+	assert_eq!(
+		mapped,
+		BoundaryFailure::Authority(ForbiddenReason::ReadRecheckFailed)
+	);
+	assert_eq!(mapped.public_code(), "authority.denied");
+
+	// The external and model tier is the public code alone.
+	assert_eq!(
+		json!(mapped.disclose_external_or_model()),
+		json!({"public_code": "authority.denied"})
+	);
+
+	// Same-node without reveal_authority_reason still hides ForbiddenReason.
+	let redacted =
+		mapped.disclose_same_node_authorized(Some(Uuid::nil()), Some("hidden".into()), false);
+	assert!(redacted.same_node_failure().is_none());
+	assert!(redacted.scoped_detail().is_none());
+
+	// Outward HTTP body stays identical ("forbidden") per ADR 0120.
+	let server_err: crate::Error = app_err.into();
+	let resp = server_err.http_response();
+	assert_eq!(resp.status, reinhardt::StatusCode::FORBIDDEN);
+	let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+	assert_eq!(body, json!({"error": "forbidden"}));
+}
+
+/// The port believes the caller only about how the attempt ended.
+#[rstest]
+#[tokio::test]
+async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	let (task, run) = (w.task().await, w.run().await);
+	let end = |attempt: AttemptId, disposition: RunDisposition| {
+		TerminalTransition::from_settlement(
+			SettlementRecord::new(
+				SettlementId::for_attempt(attempt),
+				SettlementOutcome::RunAttempt {
+					task_id: w.task,
+					run_id: w.run,
+					attempt_id: attempt,
+					disposition,
+				},
+				vec![],
+				vec![],
+				vec![],
+				None,
+				Utc::now(),
+			)
+			.unwrap(),
+		)
+		.unwrap()
+	};
+	let failed = || RunDisposition::Failed {
+		failure: SUMMARY_REJECTED,
+	};
+	let fence = |run_revision| TerminalFence {
+		task_id: w.task,
+		task_revision: task.revision,
+		run_revision,
+	};
+	let current = AttemptId::for_run(w.run, 0);
+	let revision = Some(run.revision);
+	let repository = w.repository();
+	for (transition, fence) in [
+		// Nobody judged this Goal.
+		(
+			end(current, RunDisposition::Completed { verdict_ref: None }),
+			fence(revision),
+		),
+		(end(AttemptId::for_run(w.run, 1), failed()), fence(revision)),
+		// No Fold happened here.
+		(
+			end(
+				current,
+				RunDisposition::Failed {
+					failure: BoundaryFailure::Fold(FoldFailureCode::Conflict),
+				},
+			),
+			fence(revision),
+		),
+		// The Run is here, so it cannot be left out.
+		(end(current, failed()), fence(None)),
+		(end(current, failed()), fence(Some(run.revision + 1))),
+	] {
+		assert!(matches!(
+			repository.settle(&w.acme, &transition, &fence).await,
+			Err(aidash_application::Error::Conflict(_))
+		));
+	}
+	assert_eq!(w.task().await.status, TaskStatus::Running);
+
+	let ended = end(current, failed());
+	let settled = repository
+		.settle(&w.acme, &ended, &fence(revision))
+		.await
+		.unwrap();
+	let [call] = settled.unrecorded_calls() else {
+		panic!("the open call is named: {settled:?}");
+	};
+	assert_eq!(call.tool, "workspace_write");
+	assert_eq!(w.task().await.status, TaskStatus::Failed);
+	assert_eq!(w.run().await.phase(), aidash_domain::RunPhase::Failed);
+	let replayed = repository
+		.settle(&w.acme, &ended, &fence(revision))
+		.await
+		.unwrap();
+	assert_eq!(replayed, settled);
+}
+
+/// The port refuses what only another caller can prove: a Run of another Node,
+/// started or not, and a Queue Item, whose Fold is not in the caller's hands.
+#[rstest]
+#[tokio::test]
+async fn the_port_refuses_a_remote_run_and_a_queue_item(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	let repository = w.repository();
+	let refused = async |outcome: SettlementOutcome, attempt: AttemptId, task: &Task| {
+		let transition = TerminalTransition::from_settlement(
+			SettlementRecord::new(
+				SettlementId::for_attempt(attempt),
+				outcome,
+				vec![],
+				vec![],
+				vec![],
+				None,
+				Utc::now(),
+			)
+			.unwrap(),
+		)
+		.unwrap();
+		let fence = TerminalFence {
+			task_id: task.id,
+			task_revision: task.revision,
+			run_revision: None,
+		};
+		assert!(matches!(
+			repository.settle(&w.acme, &transition, &fence).await,
+			Err(aidash_application::Error::Conflict(_))
+		));
+		assert_eq!(
+			w.store.task(&w.acme, task.id).await.unwrap().status,
+			task.status
+		);
+	};
+
+	// The grant of a Run that never started, and then of one that did. It is
+	// newer than the Run this Node has.
+	let task = w.task().await;
+	let remote = Uuid::new_v4();
+	let grant = Uuid::new_v4();
+	let db = w.store.pool.fixture_driver();
+	sqlx::query("INSERT INTO authorization_remote_grants (id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'alice',ARRAY['alice',$6],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')")
+		.bind(grant)
+		.bind(task.id)
+		.bind(task.thread_id)
+		.bind(NodeName::derived("acme").as_str())
+		.bind(Uuid::new_v4())
+		.bind("aidash://peer/main/agents/fixture@1.0.0")
+		.execute(db)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_remote_execution (grant_id, tenant, admission_id, task_id, task_revision, initial_task, human_requests) VALUES ($1, 'acme', $2, $3, $4, '{}'::jsonb, '[]'::jsonb)")
+		.bind(grant)
+		.bind(remote)
+		.bind(task.id)
+		.bind(task.revision)
+		.execute(db)
+		.await
+		.unwrap();
+	let attempt = AttemptId::for_run(remote, 0);
+	let failed = || SettlementOutcome::RunAttempt {
+		task_id: task.id,
+		run_id: remote,
+		attempt_id: attempt,
+		disposition: RunDisposition::Failed {
+			failure: SUMMARY_REJECTED,
+		},
+	};
+	refused(failed(), attempt, &task).await;
+	sqlx::query("UPDATE authorization_remote_execution SET activated_at = CURRENT_TIMESTAMP, created_at = CURRENT_TIMESTAMP + interval '1 hour' WHERE grant_id = $1")
+		.bind(grant)
+		.execute(db)
+		.await
+		.unwrap();
+	refused(failed(), attempt, &task).await;
+
+	// An item that ended with a Fold Conflict nobody saw.
+	let attempt = AttemptId::for_queue_item(task.id);
+	refused(
+		SettlementOutcome::QueueItemAttempt {
+			queue: "pages".into(),
+			item_id: "page-1".into(),
+			attempt_id: attempt,
+			disposition: QueueItemDisposition::Failed {
+				failure: BoundaryFailure::Fold(FoldFailureCode::Conflict),
+			},
+		},
+		attempt,
+		&task,
+	)
+	.await;
+}
+
+/// A Task that nobody started has no Run whose phase could name its end. The
+/// port abandons it all the same, and once.
+#[rstest]
+#[tokio::test]
+async fn the_port_abandons_a_task_that_nobody_started(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store.create_thread(&acme, "alice", "Open").await.unwrap();
+	let task = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Later", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	assert_eq!(task.status, TaskStatus::Open);
+	let transition = TerminalTransition::from_settlement(
+		SettlementRecord::new(
+			SettlementId::for_pre_start(task.id, task.revision + 1),
+			SettlementOutcome::PreStartTermination {
+				end: PreStartTermination::Task {
+					task_id: task.id,
+					disposition: PreStartDisposition::Abandoned {
+						reason: NonEmptyReason::parse("Nobody needs it any more.").unwrap(),
+					},
+				},
+			},
+			vec![],
+			vec![],
+			vec![],
+			None,
+			Utc::now(),
+		)
+		.unwrap(),
+	)
+	.unwrap();
+	let fence = TerminalFence {
+		task_id: task.id,
+		task_revision: task.revision,
+		run_revision: None,
+	};
+	let repository = SettlementRepository {
+		store: store.clone(),
+	};
+	let settled = repository.settle(&acme, &transition, &fence).await.unwrap();
+	assert_eq!(settled.outcome(), transition.settlement().outcome());
+	let ended = store.task(&acme, task.id).await.unwrap();
+	assert_eq!(
+		(ended.status, ended.revision),
+		(TaskStatus::Abandoned, task.revision + 1)
+	);
+	// The same end sent again finds its record and writes nothing.
+	let replayed = repository.settle(&acme, &transition, &fence).await.unwrap();
+	assert_eq!(replayed, settled);
+	assert_eq!(
+		store.task(&acme, task.id).await.unwrap().revision,
+		ended.revision
+	);
+}
+
+/// A call that an earlier save closed is no longer open when the Run ends, and
+/// the end still names it, so a person answers for it before a resume (#1195).
+#[rstest]
+#[tokio::test]
+async fn an_end_names_a_call_the_run_moved_on_from(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	// A new input makes the Run think again, so it never returns to its call.
+	let mut thinking = w.run().await;
+	thinking.state = RunState::Thinking(Default::default());
+	w.store
+		.save_run(
+			&w.acme,
+			&thinking,
+			w.worker,
+			aidash_domain::run_state::RunEventKind::MessageReceived,
+		)
+		.await
+		.unwrap();
+	w.lease_again().await;
+
+	let settled = w.fail().await;
+	let [call] = settled.unrecorded_calls() else {
+		panic!("{:?}", settled.unrecorded_calls());
+	};
+	assert_eq!(call.tool, "workspace_write");
+	assert!(call.moved_on);
+	assert_eq!(
+		settled.effective_retry_class(&[]),
+		RetryClass::RequiresHuman
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn prose_free_technical_retry_under_same_goal_and_guardrails(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	// The Run failed with zero Completion Messages (#1621).
+	let settled = w.fail().await;
+	assert_eq!(settled.completion_message_id(), None);
+	assert_eq!(settled.unrecorded_calls().len(), 1);
+	assert!(!settled.unrecorded_calls()[0].moved_on);
+	assert_eq!(
+		settled.outcome().retry_class(),
+		RetryClass::SameGoalEligible
+	);
+	assert_eq!(
+		settled.effective_retry_class(&[]),
+		RetryClass::RequiresHuman
+	);
+	let failed = w.task().await;
+	assert_eq!(failed.status, TaskStatus::Failed);
+
+	// 1. Rejected while a call nobody recorded is unacknowledged.
+	let mut tx = w.begin().await;
+	denied(
+		resume(
+			&mut tx,
+			&failed,
+			same_goal(&failed, 100),
+			Some(w.authority()),
+		)
+		.await,
+		ResumeDenied::UnacknowledgedExternalCalls,
+	);
+	tx.rollback().await.unwrap();
+
+	// 2. Rejected for anybody but the person who gave the Task.
+	let mut tx = w.begin().await;
+	let unauthorized = goals::change_under(
+		tx.as_mut(),
+		&failed,
+		"mallory",
+		same_goal(&failed, 101),
+		Some(w.authority()),
+	)
+	.await;
+	assert!(matches!(
+		unauthorized,
+		Err(crate::Error::ForbiddenBecause(
+			ForbiddenReason::PolicyDenied
+		))
+	));
+	tx.rollback().await.unwrap();
+
+	// 3. Rejected for a stale revision.
+	let mut tx = w.begin().await;
+	let stale = goals::Change {
+		expected_revision: failed.revision - 1,
+		..same_goal(&failed, 102)
+	};
+	assert!(conflicts(
+		resume(&mut tx, &failed, stale, Some(w.authority())).await
+	));
+	tx.rollback().await.unwrap();
+
+	// 4. Acknowledge the call and resume under the SAME Goal, without a message.
+	w.acknowledge(&settled).await;
+	let mut tx = w.begin().await;
+	let resend = resume(
+		&mut tx,
+		&failed,
+		same_goal(&failed, 103),
+		Some(w.authority()),
+	)
+	.await
+	.unwrap();
+	assert!(resend.is_none(), "the Run executes here");
+	tx.commit().await.unwrap();
+	let resumed = w.task().await;
+	assert_eq!(resumed.status, TaskStatus::Running);
+	assert_eq!(resumed.revision, failed.revision + 1);
+	let restarted = w.run().await;
+	assert_eq!(restarted.phase(), aidash_domain::RunPhase::Thinking);
+	assert_eq!(
+		restarted.context.goal_resume_settlement,
+		Some(settled.id().as_uuid())
+	);
+	assert_eq!(
+		restarted.context.goal_resume_operation,
+		Some(Uuid::from_u128(103))
+	);
+	assert_eq!(restarted.context.completion_attempt, 1);
+
+	// 5. The same request again changes nothing. Another operation may not take
+	// the attempt that already went on.
+	for (operation, accepted) in [(103, true), (104, false)] {
+		let mut tx = w.begin().await;
+		let again = goals::Change {
+			expected_revision: failed.revision,
+			..same_goal(&resumed, operation)
+		};
+		let answered = resume(&mut tx, &resumed, again, Some(w.authority())).await;
+		if accepted {
+			assert!(answered.unwrap().is_none());
+		} else {
+			assert!(conflicts(answered));
+		}
+		tx.commit().await.unwrap();
+		assert_eq!(w.run().await.context.completion_attempt, 1);
+		assert_eq!(w.task().await.revision, resumed.revision);
+	}
+
+	// 6. A cancelled attempt never goes on, and names only its own calls.
+	let mut tx = w.begin().await;
+	w.store
+		.transition_in(
+			&mut tx,
+			resumed.id,
+			resumed.revision,
+			&w.owner,
+			TaskStatus::Cancelled,
+			&Ending::cancelled(CancelReason::AuthorityRevoked),
+		)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let cancelled = w.settled().await;
+	assert_eq!(
+		cancelled.outcome().attempt_id(),
+		Some(AttemptId::for_run(w.run, 1))
+	);
+	assert!(cancelled.unrecorded_calls().is_empty());
+	assert_eq!(cancelled.outcome().retry_class(), RetryClass::Never);
+	let ended = w.task().await;
+	let mut tx = w.begin().await;
+	assert!(conflicts(
+		resume(&mut tx, &ended, same_goal(&ended, 105), Some(w.authority())).await
+	));
+	tx.rollback().await.unwrap();
+}
+
+/// Each fact alone keeps the attempt from going on, whatever the record says.
+#[rstest]
+#[tokio::test]
+async fn a_resume_reads_every_live_fact_in_its_own_transaction(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	let settled = w.fail().await;
+	w.acknowledge(&settled).await;
+	let failed = w.task().await;
+
+	// Nobody proved the authority, it lapsed, or it is over another Run.
+	for authority in [
+		None,
+		Some(goals::RunAuthority {
+			current: false,
+			..w.authority()
+		}),
+		Some(goals::RunAuthority {
+			run: Uuid::new_v4(),
+			current: true,
+		}),
+	] {
+		let mut tx = w.begin().await;
+		let refused = resume(&mut tx, &failed, same_goal(&failed, 200), authority).await;
+		assert!(
+			matches!(
+				refused,
+				Err(crate::Error::ForbiddenBecause(
+					ForbiddenReason::ReadRecheckFailed
+				))
+			),
+			"{authority:?}"
+		);
+		tx.rollback().await.unwrap();
+	}
+	let mut tx = w.begin().await;
+	assert!(matches!(
+		goals::change(tx.as_mut(), &failed, "alice", same_goal(&failed, 201)).await,
+		Err(crate::Error::ForbiddenBecause(
+			ForbiddenReason::ReadRecheckFailed
+		))
+	));
+	tx.rollback().await.unwrap();
+
+	let mut tx = w.begin().await;
+	spend_budget(&mut tx).await;
+	denied(
+		resume(
+			&mut tx,
+			&failed,
+			same_goal(&failed, 202),
+			Some(w.authority()),
+		)
+		.await,
+		ResumeDenied::BudgetUnavailable,
+	);
+	tx.rollback().await.unwrap();
+
+	for (sql, id, expected) in [
+		(
+			"UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator' WHERE id = $1",
+			w.run,
+			ResumeDenied::ResourcesUnavailable,
+		),
+		(
+			"UPDATE threads SET archived_at = now() WHERE id = $1",
+			failed.thread_id,
+			ResumeDenied::ResourcesUnavailable,
+		),
+		// The call is open again, so it could still land.
+		(
+			"UPDATE invocations SET status = 'STARTED' WHERE run_id = $1",
+			w.run,
+			ResumeDenied::UnsafeExternalDispatchState,
+		),
+	] {
+		let mut tx = w.begin().await;
+		native::query(sql).bind(id).execute(&mut *tx).await.unwrap();
+		denied(
+			resume(
+				&mut tx,
+				&failed,
+				same_goal(&failed, 203),
+				Some(w.authority()),
+			)
+			.await,
+			expected,
+		);
+		tx.rollback().await.unwrap();
+	}
+
+	// The Task took in a Deliverable that was withdrawn since.
+	let mut tx = w.begin().await;
+	taint(&mut tx, failed.id).await;
+	denied(
+		resume(
+			&mut tx,
+			&failed,
+			same_goal(&failed, 204),
+			Some(w.authority()),
+		)
+		.await,
+		ResumeDenied::RequiresGoalChange,
+	);
+	tx.rollback().await.unwrap();
+
+	// With none of these it goes on.
+	let mut tx = w.begin().await;
+	resume(
+		&mut tx,
+		&failed,
+		same_goal(&failed, 205),
+		Some(w.authority()),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(w.task().await.status, TaskStatus::Running);
+}
+
+/// Withdraw a Deliverable that the Root Task `task` consumed.
+async fn taint(tx: &mut Transaction, task: Uuid) {
+	let withdrawn = DeliverableId::new();
+	let produced = ProducedDeliverable::new(
+		withdrawn,
+		AttemptId::new(),
+		"producer",
+		DeliverableKind::DriveFile,
+		Some(Sha256Digest::parse(&"a".repeat(64)).unwrap()),
+		Some(64),
+	)
+	.unwrap();
+	lineage::record_produced_in(tx.as_mut(), "acme", task, &produced)
+		.await
+		.unwrap();
+	lineage::record_consumed_input_in(
+		tx.as_mut(),
+		"acme",
+		task,
+		&ConsumedInput {
+			consumer_attempt: AttemptId::new(),
+			consumer_task: task.to_string(),
+			source: ConsumptionSource::TaskPlanDependency,
+			deliverables: BTreeSet::from([withdrawn]),
+		},
+	)
+	.await
+	.unwrap();
+	lineage::apply_replace_in(
+		tx.as_mut(),
+		"acme",
+		task,
+		"producer",
+		&[withdrawn],
+		Uuid::new_v4(),
+		&NonEmptyReason::parse("upstream retracted").unwrap(),
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+}
+
+/// What the parent gave up is recorded however the parent itself ends (#1952).
+#[rstest]
+#[case::failed(TaskStatus::Failed)]
+#[case::cancelled(TaskStatus::Cancelled)]
+#[tokio::test]
+async fn a_parent_that_does_not_complete_still_names_the_children_it_abandoned(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] status: TaskStatus,
+) {
+	let w = World::new(database.await, run).await;
+	let parent = w.task().await;
+	let child = w
+		.store
+		.create_task(
+			&w.acme,
+			parent.thread_id,
+			&new_task("Early", None, Some(parent.id)),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	made_by(&w.store, child.id, w.run).await;
+	assert_eq!(
+		w.store
+			.abandon_unassigned_for_run(&w.acme, parent.id, &w.owner, w.run, &[child.id])
+			.await
+			.unwrap(),
+		vec![child.id]
+	);
+
+	let causes = summary_rejected();
+	let ending = Ending {
+		evidence: AttemptEvidence {
+			causes: Some(&causes),
+			cancelled: Some(CancelReason::AuthorityRevoked),
+			..AttemptEvidence::default()
+		},
+		..Ending::default()
+	};
+	let parent = w.task().await;
+	let mut tx = w.begin().await;
+	w.store
+		.transition_in(
+			&mut tx,
+			parent.id,
+			parent.revision,
+			&w.owner,
+			status,
+			&ending,
+		)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let settled = w.settled().await;
+	let SettlementOutcome::RunAttempt {
+		run_id,
+		disposition,
+		..
+	} = settled.outcome()
+	else {
+		panic!("the parent's Run ends with it: {settled:?}");
+	};
+	assert_eq!(*run_id, w.run);
+	assert_eq!(
+		*disposition,
+		if status == TaskStatus::Failed {
+			RunDisposition::Failed {
+				failure: SUMMARY_REJECTED,
+			}
+		} else {
+			RunDisposition::Cancelled {
+				reason: CancelReason::AuthorityRevoked,
+			}
+		}
+	);
+	let [abandoned] = settled.abandoned_children() else {
+		panic!("{:?}", settled.abandoned_children());
+	};
+	assert_eq!(abandoned.task_id, child.id);
+	assert_eq!(abandoned.title, "Early");
+	assert!(abandoned.early_abandonment);
+	// The call the Run left open is recovered by the same end.
+	assert_eq!(settled.unrecorded_calls().len(), 1);
+
+	// The Run ends later and adopts what its Task settled.
+	let mut run = w.run().await;
+	run.state = RunState::Failed(TerminalState {});
+	run.causes = summary_rejected();
+	let saved = w
+		.store
+		.save_run(
+			&w.acme,
+			&run,
+			w.worker,
+			aidash_domain::run_state::RunEventKind::Failed,
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		saved.phase(),
+		if status == TaskStatus::Failed {
+			aidash_domain::RunPhase::Failed
+		} else {
+			aidash_domain::RunPhase::Cancelled
+		}
+	);
+	assert_eq!(w.settled().await, settled);
+}
+
+/// The settlement a Home hears is fixed before the first send, with the version
+/// it was sent in (ADR 0253 Section 1).
+#[rstest]
+#[tokio::test]
+async fn a_frozen_settlement_keeps_its_content_and_version(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	let causes = summary_rejected();
+	let ending = Ending {
+		evidence: AttemptEvidence {
+			causes: Some(&causes),
+			..AttemptEvidence::default()
+		},
+		..Ending::default()
+	};
+	let failed = aidash_domain::RunPhase::Failed;
+	let mut tx = w.begin().await;
+	assert!(
+		terminal::frozen_in(tx.as_mut(), w.run, failed)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	let first = terminal::freeze_in(
+		tx.as_mut(),
+		w.run,
+		failed,
+		&ending,
+		SettlementVersion::HomeOnly,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(first.record.unrecorded_calls().len(), 1);
+
+	// The Home learned the next version since. A resend is still the first one.
+	let mut tx = w.begin().await;
+	let again = terminal::freeze_in(
+		tx.as_mut(),
+		w.run,
+		failed,
+		&Ending::default(),
+		SettlementVersion::Frozen,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(again.version, SettlementVersion::HomeOnly);
+	assert_eq!(again.record, first.record);
+
+	// The Run's own end stores exactly what was frozen, although its call is
+	// closed by now and its last save names no cause.
+	let mut run = w.run().await;
+	run.state = RunState::Failed(TerminalState {});
+	run.causes = RunCauses::default();
+	w.store
+		.save_run(
+			&w.acme,
+			&run,
+			w.worker,
+			aidash_domain::run_state::RunEventKind::Failed,
+		)
+		.await
+		.unwrap();
+	assert_eq!(w.settled().await, first.record);
+}
+
+/// The Home's side of a resume for a Run on another Node: it is kept, sent
+/// again as it was, and undone only while no send can have started it.
+#[rstest]
+#[tokio::test]
+async fn a_remote_resume_is_resent_and_only_an_unheard_one_is_withdrawn(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store.create_thread(&acme, "alice", "Remote").await.unwrap();
+	let task = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Report", Some("Produce quarterly report"), None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let owner = "aidash://peer/main/agents/fixture@1.0.0".to_owned();
+	start(&store, task.id, &owner).await;
+	let run = Uuid::new_v4();
+	let grant = Uuid::new_v4();
+	sqlx::query("INSERT INTO authorization_remote_grants (id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'alice',ARRAY['alice',$6],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')")
+		.bind(grant)
+		.bind(task.id)
+		.bind(thread.id)
+		.bind(NodeName::derived("acme").as_str())
+		.bind(Uuid::new_v4())
+		.bind(&owner)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_remote_execution (grant_id, tenant, admission_id, task_id, task_revision, initial_task, human_requests, activated_at) VALUES ($1, 'acme', $2, $3, $4, '{}'::jsonb, '[]'::jsonb, CURRENT_TIMESTAMP)")
+		.bind(grant)
+		.bind(run)
+		.bind(task.id)
+		.bind(task.revision + 1)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	// The executing Node's own record settles the Task here.
+	let attempt = AttemptId::for_run(run, 0);
+	let frozen = SettlementRecord::new(
+		SettlementId::for_attempt(attempt),
+		SettlementOutcome::RunAttempt {
+			task_id: task.id,
+			run_id: run,
+			attempt_id: attempt,
+			disposition: RunDisposition::Failed {
+				failure: SUMMARY_REJECTED,
+			},
+		},
+		vec![],
+		vec![],
+		vec![],
+		None,
+		Utc::now(),
+	)
+	.unwrap();
+	// A record that names a technical failure does not settle a Task whose
+	// Agent said it could not reach the goal: only the first may start again.
+	let could_not = OutcomeDeclaration {
+		outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+		reason: None,
+	};
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	assert!(conflicts(
+		store
+			.transition_in(
+				&mut tx,
+				task.id,
+				task.revision + 1,
+				&owner,
+				TaskStatus::Failed,
+				&Ending {
+					evidence: AttemptEvidence {
+						declared: Some(&could_not),
+						..AttemptEvidence::default()
+					},
+					received: Some(&frozen),
+					..Ending::default()
+				},
+			)
+			.await
+	));
+	tx.rollback().await.unwrap();
+
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	let failed = store
+		.transition_in(
+			&mut tx,
+			task.id,
+			task.revision + 1,
+			&owner,
+			TaskStatus::Failed,
+			&Ending {
+				received: Some(&frozen),
+				..Ending::default()
+			},
+		)
+		.await
+		.unwrap();
+	let settled = settlements::latest_for_task_in(tx.as_mut(), task.id)
+		.await
+		.unwrap()
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(settled.id(), frozen.id());
+	assert_eq!(settled.outcome(), frozen.outcome());
+	let authority = Some(goals::RunAuthority { run, current: true });
+
+	// The Node refuses the only send, so the Task ends again as it was.
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	let sent = resume(&mut tx, &failed, same_goal(&failed, 300), authority)
+		.await
+		.unwrap()
+		.expect("the Run executes on another Node");
+	assert_eq!(sent.grant_id, grant);
+	assert_eq!(sent.resume.settlement_id, settled.id().as_uuid());
+	assert_eq!(
+		store_status(&mut tx, task.id).await,
+		(TaskStatus::Running, failed.revision + 1)
+	);
+	goals::resume::withdraw_in(tx.as_mut(), "acme", task.id, &sent.resume)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let refused = store.task(&acme, task.id).await.unwrap();
+	assert_eq!(
+		(refused.status, refused.revision),
+		(TaskStatus::Failed, failed.revision + 2)
+	);
+
+	// A person asks again. The answer is lost, so the same request goes out as
+	// it was, and no other operation takes its place.
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	let sent = resume(&mut tx, &refused, same_goal(&refused, 301), authority)
+		.await
+		.unwrap()
+		.unwrap();
+	tx.commit().await.unwrap();
+	let running = store.task(&acme, task.id).await.unwrap();
+	let again = |operation| goals::Change {
+		expected_revision: refused.revision,
+		..same_goal(&running, operation)
+	};
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	assert!(conflicts(
+		resume(&mut tx, &running, again(302), authority).await
+	));
+	tx.rollback().await.unwrap();
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	let resent = resume(&mut tx, &running, again(301), authority)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(resent.resume, sent.resume);
+	// The first send may have started the attempt unheard, so a refusal of the
+	// second one leaves the Task with the Run.
+	goals::resume::withdraw_in(tx.as_mut(), "acme", task.id, &resent.resume)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let kept = store.task(&acme, task.id).await.unwrap();
+	assert_eq!(
+		(kept.status, kept.revision),
+		(TaskStatus::Running, running.revision)
+	);
+}
+
+async fn store_status(tx: &mut Transaction, task: Uuid) -> (TaskStatus, i64) {
+	let task = goals::task(tx.as_mut(), task, false).await.unwrap();
+	(task.status, task.revision)
+}
+
+/// The executing Node's side: it checks the record against its own Run and
+/// facts, and answers a repeated request before any of them.
+#[rstest]
+#[tokio::test]
+async fn the_executing_node_checks_a_resume_again_before_it_restarts(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	const STOP: &str = "UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator' WHERE id = $1";
+	let w = World::new(database.await, run).await;
+	let settled = w.fail().await;
+	let request = |operation: u128, acknowledged: BTreeSet<Uuid>| goals::RemoteResume {
+		settlement_id: settled.id().as_uuid(),
+		operation_id: Uuid::from_u128(operation),
+		acknowledged,
+		goal_rewritten: false,
+	};
+	let checked: BTreeSet<Uuid> = settled
+		.unrecorded_calls()
+		.iter()
+		.map(|call| call.invocation_id)
+		.collect();
+	assert_eq!(checked.len(), 1);
+
+	let mut tx = w.begin().await;
+	denied(
+		goals::resume::resume_received_in(
+			tx.as_mut(),
+			w.run().await,
+			&settled,
+			&request(400, BTreeSet::new()),
+		)
+		.await,
+		ResumeDenied::UnacknowledgedExternalCalls,
+	);
+	tx.rollback().await.unwrap();
+
+	// The record of a later attempt, or of another Run, is not this one's.
+	for (run, attempt) in [(w.run, 1), (Uuid::new_v4(), 0)] {
+		let attempt = AttemptId::for_run(run, attempt);
+		let other = SettlementRecord::new(
+			SettlementId::for_attempt(attempt),
+			SettlementOutcome::RunAttempt {
+				task_id: w.task,
+				run_id: run,
+				attempt_id: attempt,
+				disposition: RunDisposition::Failed {
+					failure: SUMMARY_REJECTED,
+				},
+			},
+			vec![],
+			vec![],
+			vec![],
+			None,
+			Utc::now(),
+		)
+		.unwrap();
+		let mut tx = w.begin().await;
+		denied(
+			goals::resume::resume_received_in(
+				tx.as_mut(),
+				w.run().await,
+				&other,
+				&goals::RemoteResume {
+					settlement_id: other.id().as_uuid(),
+					..request(401, checked.clone())
+				},
+			)
+			.await,
+			ResumeDenied::TargetMismatch,
+		);
+		tx.rollback().await.unwrap();
+	}
+
+	let mut tx = w.begin().await;
+	native::query(STOP)
+		.bind(w.run)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	denied(
+		goals::resume::resume_received_in(
+			tx.as_mut(),
+			w.run().await,
+			&settled,
+			&request(402, checked.clone()),
+		)
+		.await,
+		ResumeDenied::ResourcesUnavailable,
+	);
+	tx.rollback().await.unwrap();
+
+	let mut tx = w.begin().await;
+	goals::resume::resume_received_in(
+		tx.as_mut(),
+		w.run().await,
+		&settled,
+		&request(403, checked.clone()),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let restarted = w.run().await;
+	assert_eq!(restarted.phase(), aidash_domain::RunPhase::Thinking);
+	assert_eq!(restarted.context.completion_attempt, 1);
+
+	// Its answer was lost and a Safety Stop came since. The attempt did start.
+	let mut tx = w.begin().await;
+	native::query(STOP)
+		.bind(w.run)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let replayed = goals::resume::resume_received_in(
+		tx.as_mut(),
+		w.run().await,
+		&settled,
+		&request(403, checked.clone()),
+	)
+	.await
+	.unwrap();
+	assert_eq!(replayed.revision, restarted.revision);
+	assert!(conflicts(
+		goals::resume::resume_received_in(
+			tx.as_mut(),
+			w.run().await,
+			&settled,
+			&request(404, checked),
+		)
+		.await
+	));
+	tx.rollback().await.unwrap();
+}
+
+/// The Run of a receiving Card works on the Home's Task. The Card's private
+/// Root Task ends with it, on an attempt of its own.
+#[rstest]
+#[case::failed(aidash_domain::RunPhase::Failed, TaskStatus::Failed)]
+#[case::cancelled(aidash_domain::RunPhase::Cancelled, TaskStatus::Cancelled)]
+#[tokio::test]
+async fn a_receiving_cards_root_task_settles_apart_from_the_homes_attempt(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] phase: aidash_domain::RunPhase,
+	#[case] status: TaskStatus,
+) {
+	let database = database.await;
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let card = store.create_thread(&acme, "alice", "Card").await.unwrap();
+	let root = store
+		.create_task(&acme, card.id, &new_task("Root", None, None), "alice", None)
+		.await
+		.unwrap();
+	let record = Record {
+		agent_id: aidash_domain::tool::conductor::ID.into(),
+		..run
+	};
+	let mut db = database.lease.handle();
+	Record::objects()
+		.create_with_conn(&mut db, &record)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE threads SET incoming_admission = $1 WHERE id = $2")
+		.bind(record.id)
+		.bind(card.id)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	let mut metadata = goals::locked_execution(tx.as_mut(), record.id)
+		.await
+		.unwrap()
+		.unwrap()
+		.metadata;
+	tx.rollback().await.unwrap();
+	assert!(!metadata.is_local(store.deployment.as_str()));
+	metadata.causes = summary_rejected();
+	start(
+		&store,
+		root.id,
+		&metadata.executor_subject(store.deployment.as_str()),
+	)
+	.await;
+
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	conducted::stop_received(tx.as_mut(), &store, &metadata, phase)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	assert_eq!(store.task(&acme, root.id).await.unwrap().status, status);
+	let repo = SettlementRepository {
+		store: store.clone(),
+	};
+	let settled = repo.latest_for_task(&acme, root.id).await.unwrap().unwrap();
+	assert_eq!(
+		*settled.outcome(),
+		SettlementOutcome::TaskAttempt {
+			task_id: root.id,
+			attempt_id: AttemptId::for_task(root.id, 0),
+			disposition: if status == TaskStatus::Failed {
+				RunDisposition::Failed {
+					failure: SUMMARY_REJECTED,
+				}
+			} else {
+				RunDisposition::Cancelled {
+					reason: CancelReason::RequesterCancelled,
+				}
+			},
+		}
+	);
+	assert!(
+		repo.latest_for_run(&acme, record.id)
+			.await
+			.unwrap()
+			.is_none(),
+		"the Run's own end settles the Home's attempt"
+	);
+}
+
+/// The calls of a stopped attempt are the Run's, so only a person who may
+/// control the Run reads them, and only that person answers for them.
+#[rstest]
+#[tokio::test]
+async fn a_stopped_attempt_names_its_calls_only_to_who_may_control_the_run(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "stopped-attempt").await;
+	let bundle = serde_json::from_value(json!({
+		"tenant": env.tenant,
+		"subjects": {"alice": {"kind": "user"}, "bob": {"kind": "user"}},
+		"policies": [
+			{
+				"id": "all", "effect": "allow", "subjects": {"any": true},
+				"actions": ["*"], "resources": {"kinds": ["*"]}
+			},
+			{
+				"id": "no-control", "effect": "deny", "subjects": {"ids": ["bob"]},
+				"actions": ["run.control"], "resources": {"kinds": ["*"]}
+			}
+		]
+	}))
+	.unwrap();
+	env.authorization
+		.replace(&env.tenant, 1, bundle, "fixture")
+		.await
+		.unwrap();
+	let mut tx = env.begin().await;
+	let (_, run) = env.seed_conducted_card(&mut tx, "Stopped").await;
+	native::query("INSERT INTO invocations (idempotency_key, run_id, tool, input, status, replay_safe, tenant) VALUES ($1, $2, 'workspace_write', '{}', 'STARTED', false, $3)")
+		.bind(format!("{}:write", run.id))
+		.bind(run.id)
+		.bind(env.tenant.as_str())
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let root = goals::locked_task(tx.as_mut(), run.task_id).await.unwrap();
+	let causes = summary_rejected();
+	let attempt = terminal::attempt_in(tx.as_mut(), &root, Some(run.id))
+		.await
+		.unwrap();
+	terminal::end_task_in(
+		tx.as_mut(),
+		&root,
+		attempt,
+		TaskStatus::Failed,
+		&Ending {
+			evidence: AttemptEvidence {
+				causes: Some(&causes),
+				..AttemptEvidence::default()
+			},
+			..Ending::default()
+		},
+		&mut next_revision(root.id),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let f = database.federation(env.store.clone());
+	let hidden = interaction::task_goal(&f, &env.bob, root.id, None)
+		.await
+		.unwrap();
+	assert_eq!(hidden.goal, root.goal);
+	assert!(hidden.stopped.is_none());
+	let stopped = interaction::task_goal(&f, &env.alice, root.id, None)
+		.await
+		.unwrap()
+		.stopped
+		.unwrap();
+	assert_eq!(stopped.retry_class, RetryClass::RequiresHuman);
+	let [call] = &stopped.unrecorded_calls[..] else {
+		panic!("{:?}", stopped.unrecorded_calls);
+	};
+	assert_eq!(call.tool, "workspace_write");
+	assert!(call.acknowledgement.is_none());
+
+	let checked = |settlement_id| goals::Acknowledge {
+		settlement_id,
+		note: "The file was not written.".into(),
+	};
+	let refused = interaction::acknowledge_call(
+		&f,
+		&env.bob,
+		root.id,
+		call.invocation_id,
+		checked(stopped.settlement_id),
+	)
+	.await;
+	assert!(refused.unwrap_err().is_forbidden());
+	// Another end than the one the Task stands on.
+	assert!(conflicts(
+		interaction::acknowledge_call(
+			&f,
+			&env.alice,
+			root.id,
+			call.invocation_id,
+			checked(Uuid::new_v4()),
+		)
+		.await
+	));
+	let answered = interaction::acknowledge_call(
+		&f,
+		&env.alice,
+		root.id,
+		call.invocation_id,
+		checked(stopped.settlement_id),
+	)
+	.await
+	.unwrap()
+	.stopped
+	.unwrap();
+	assert_eq!(answered.retry_class, RetryClass::SameGoalEligible);
+	let given = answered.unrecorded_calls[0]
+		.acknowledgement
+		.as_ref()
+		.unwrap();
+	assert_eq!(given.acknowledged_by, "alice");
+	assert_eq!(given.note, "The file was not written.");
+}
+
+/// The part of a Task's end that its caller brings.
+fn next_revision(task: Uuid) -> UpdateStatement {
+	let mut update = Query::update();
+	update
+		.table(Alias::new("tasks"))
+		.value_expr(
+			Alias::new("revision"),
+			Expr::col("revision").add(Expr::value(1_i64)),
+		)
+		.and_where(Expr::col("id").eq(Expr::value(task)));
+	update
+}
+
+/// `child` as a Task that a Run created.
+async fn made_by(store: &Store, child: Uuid, run: Uuid) {
+	sqlx::query("INSERT INTO authorization_task_origins (task_id, tenant, source_run_id, root_subject, subject_chain) VALUES ($1, 'acme', $2, 'alice', ARRAY['alice','fixture-agent'])")
+		.bind(child)
+		.bind(run)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+}
+
+/// The nested completion futures exceed the default stack in debug builds. The
+/// database is opened on the same runtime that uses it: its pool belongs to
+/// the runtime that created it.
+#[rstest]
+fn early_abandonment_survives_crash_window_into_settlement_and_completion_message(
+	database: DatabaseFuture,
+	run: Record,
+) {
+	const STACK: usize = 16 * 1024 * 1024;
+	std::thread::Builder::new()
+		.stack_size(STACK)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(2)
+				.thread_stack_size(STACK)
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move { abandon_across_a_crash(database.await, run).await });
+		})
+		.unwrap()
+		.join()
+		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "CrashWindow")
+		.await
+		.unwrap();
+	let parent = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Parent", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let worker = Uuid::new_v4();
+	let (run_id, owner) = insert_running_run(&database, &store, run, &parent, worker).await;
+
+	let early = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Early", None, Some(parent.id)),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let late = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Late", None, Some(parent.id)),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	for child_id in [early.id, late.id] {
+		made_by(&store, child_id, run_id).await;
+	}
+
+	// Commit early abandonment in Home DB (simulating AbandonAndWait before a worker crash).
+	let abandoned_early = store
+		.abandon_unassigned_for_run(&acme, parent.id, &owner, run_id, &[early.id])
+		.await
+		.unwrap();
+	assert_eq!(abandoned_early, vec![early.id]);
+
+	// Worker crashes and loses early_abandoned_tasks; completion arrives with plain "Done."
+	// and only `late.id` in the completion-time abandon list.
+	let completion = aidash_domain::deliverable::Completion::new(
+		parent.id,
+		"parent:complete",
+		"Done.".into(),
+		None,
+	);
+	store
+		.complete_from_run(
+			&acme,
+			parent.id,
+			&owner,
+			"parent:complete",
+			&completion,
+			crate::store::Publication::by(run_id, false),
+			None,
+			&[late.id],
+		)
+		.await
+		.unwrap();
+
+	// Both early and late children record abandoned_by_run_id = run_id in Home DB.
+	for child_id in [early.id, late.id] {
+		let recorded: Option<Uuid> =
+			sqlx::query_scalar("SELECT abandoned_by_run_id FROM tasks WHERE id = $1")
+				.bind(child_id)
+				.fetch_one(store.pool.fixture_driver())
+				.await
+				.unwrap();
+		assert_eq!(recorded, Some(run_id));
+	}
+
+	// Completion Message includes both Early and Late exactly once.
+	let body: String = sqlx::query_scalar(
+		"SELECT content FROM messages WHERE idempotency_key = 'parent:complete'",
+	)
+	.fetch_one(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(body.contains("\"Early\""), "{body}");
+	assert!(body.contains("\"Late\""), "{body}");
+	assert_eq!(body.matches("\"Early\"").count(), 1, "{body}");
+	assert_eq!(body.matches("\"Late\"").count(), 1, "{body}");
+
+	// SettlementRecord records both children with accurate early_abandonment flags.
+	let repo = SettlementRepository {
+		store: store.clone(),
+	};
+	let settled = repo
+		.latest_for_task(&acme, parent.id)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(settled.abandoned_children().len(), 2);
+	let early_rec = settled
+		.abandoned_children()
+		.iter()
+		.find(|c| c.task_id == early.id)
+		.unwrap();
+	let late_rec = settled
+		.abandoned_children()
+		.iter()
+		.find(|c| c.task_id == late.id)
+		.unwrap();
+	assert!(early_rec.early_abandonment);
+	assert!(!late_rec.early_abandonment);
+}

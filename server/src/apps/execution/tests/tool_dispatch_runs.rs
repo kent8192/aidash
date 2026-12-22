@@ -58,7 +58,7 @@ async fn run_to_end(fixture: &ApplicationFixture, endpoint: &str, limit: Duratio
 			RunPhase::Completed | RunPhase::Failed | RunPhase::Cancelled
 		) || started.elapsed() > limit
 		{
-			return json!({"phase":run.phase().as_str(),"error":run.error,"context":run.context,"id":run.id});
+			return json!({"phase":run.phase().as_str(),"error":run.causes,"context":run.context,"id":run.id});
 		}
 		if !matches!(harness.worker_once().await, Ok(true)) {
 			tokio::time::sleep(Duration::from_millis(200)).await;

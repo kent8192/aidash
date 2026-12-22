@@ -5,6 +5,12 @@
 //! confirmation and cost boundaries are always established from local host
 //! state, never from caller JSON.
 
+pub mod resolver;
+
+pub use resolver::{
+	CoordinatorActivity, CoordinatorWaitResolver, ParticipantActivity, ParticipantWaitResolver,
+};
+
 use crate::nodes::NodeAddress;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -779,7 +785,7 @@ impl ParticipantRecord {
 mod tests {
 	use super::*;
 
-	fn node(name: &str) -> NodeAddress {
+	pub(super) fn node(name: &str) -> NodeAddress {
 		NodeAddress::derived("aidash://test", name)
 	}
 
@@ -796,7 +802,7 @@ mod tests {
 		}
 	}
 
-	fn allowed() -> LocalGovernance {
+	pub(super) fn allowed() -> LocalGovernance {
 		LocalGovernance {
 			authorized: true,
 			confirmed: true,
@@ -807,7 +813,7 @@ mod tests {
 		}
 	}
 
-	fn three_node_start() -> CoordinationStart {
+	pub(super) fn three_node_start() -> CoordinationStart {
 		CoordinationStart {
 			migration_id: "mig-1".into(),
 			coordinator: node("coord"),

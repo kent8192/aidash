@@ -31,6 +31,7 @@ async fn write(tx: &mut Transaction, label: &str) -> Result<()> {
 #[tokio::test]
 async fn locks_end_before_provider_dispatch(#[future] database: DatabaseFixture) {
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	db.tenant("boundary").await;
 	let pool = db.pool().await;
 	let observer = db.pool().await;
@@ -77,14 +78,14 @@ async fn locks_end_before_provider_dispatch(#[future] database: DatabaseFixture)
 	);
 }
 
-struct DelayProxy {
-	url: String,
+pub(crate) struct DelayProxy {
+	pub(crate) url: String,
 	gate: Arc<tokio::sync::Mutex<()>>,
 	tasks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 impl DelayProxy {
-	async fn start(upstream_url: &str) -> Self {
+	pub(crate) async fn start(upstream_url: &str) -> Self {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 		let mut parsed = reqwest::Url::parse(upstream_url).unwrap();
@@ -146,7 +147,7 @@ impl DelayProxy {
 		}
 	}
 
-	async fn pause(&self) -> tokio::sync::OwnedMutexGuard<()> {
+	pub(crate) async fn pause(&self) -> tokio::sync::OwnedMutexGuard<()> {
 		self.gate.clone().lock_owned().await
 	}
 }
@@ -175,6 +176,23 @@ fn assert_poisoned(
 	);
 }
 
+/// A fallible entry point answers a root whose disposal is unconfirmed with a
+/// retryable error, not a panic, and opens nothing.
+fn assert_refused<T: std::fmt::Debug>(result: Result<T>, expected_operation: &str) {
+	let error = result.expect_err("expected the poisoned OutsideTx to be refused");
+	assert!(
+		error.has_database_code(crate::database::limits::UNCONFIRMED_ROLLBACK_CODE)
+			&& error.is_transient_database(),
+		"unexpected refusal: {error:?}"
+	);
+	assert!(
+		error
+			.to_string()
+			.contains(&format!("unconfirmed disposal of {expected_operation}")),
+		"unexpected refusal: {error}"
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_completes(
@@ -185,6 +203,7 @@ async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_comple
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	db.tenant("boundary").await;
 	let direct_pool = db.pool().await;
 	let observer = db.pool().await;
@@ -277,40 +296,28 @@ async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_comple
 				})),
 				"Pool::scoped_with",
 			);
-			assert_poisoned(
-				AssertUnwindSafe(async {
-					let _ = proxied_pool
-						.scoped_with(outside, &TEST_FIXTURE, async |_| Ok(()))
-						.await;
-				})
-				.catch_unwind()
-				.await,
+			assert_refused(
+				proxied_pool
+					.scoped_with(outside, &TEST_FIXTURE, async |_| Ok(()))
+					.await,
 				"Pool::scoped_with",
 			);
-			assert_poisoned(
-				AssertUnwindSafe(async {
-					let _ = proxied_pool
-						.atomic_with(outside, &TEST_FIXTURE, async |_| Ok(()))
-						.await;
-				})
-				.catch_unwind()
-				.await,
+			assert_refused(
+				proxied_pool
+					.atomic_with(outside, &TEST_FIXTURE, async |_| Ok(()))
+					.await,
 				"Pool::scoped_with",
 			);
-			assert_poisoned(
-				AssertUnwindSafe(async {
-					let _ = proxied_pool
-						.atomic_write_with(outside, &TEST_FIXTURE, async |_| Ok(()))
-						.await;
-				})
-				.catch_unwind()
-				.await,
+			assert_refused(
+				proxied_pool
+					.atomic_write_with(outside, &TEST_FIXTURE, async |_| Ok(()))
+					.await,
 				"Pool::scoped_with",
 			);
-			assert_poisoned(
-				std::panic::catch_unwind(AssertUnwindSafe(|| {
-					let _ = proxied_pool.in_scope_with(outside, &TEST_FIXTURE);
-				})),
+			assert_refused(
+				query("SELECT 1")
+					.execute(proxied_pool.in_scope_with(outside, &TEST_FIXTURE))
+					.await,
 				"Pool::scoped_with",
 			);
 
@@ -398,6 +405,7 @@ async fn client_deadline_keeps_root_poisoned(
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	db.tenant("boundary").await;
 	let pool = db
 		.pool()
@@ -439,6 +447,13 @@ async fn client_deadline_keeps_root_poisoned(
 			.await;
 			assert_poisoned(attempt, expected_op);
 			assert!(!started.load(Ordering::SeqCst));
+			// Cleanup that reuses the token, as a failed promote's abandon
+			// does, gets an error it can log.
+			assert_refused(
+				pool.scoped_with(outside, &TEST_FIXTURE, async |_| Ok(()))
+					.await,
+				expected_op,
+			);
 		})
 		.await;
 
@@ -486,6 +501,7 @@ async fn cancelled_atomic_and_in_scope_operations_poison_the_root(
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	db.tenant("boundary").await;
 	let pool = db.pool().await;
 
@@ -584,6 +600,7 @@ async fn failing_in_scope_with_rolls_back_and_keeps_root_usable(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	let pool = db.pool().await;
 	run_owner(run_root(async |outside| {
 		let error = query("SELEC 1")
@@ -673,6 +690,7 @@ async fn orm_and_direct_owners_share_the_same_guard(#[future] database: Database
 	use futures_util::FutureExt;
 	use std::panic::AssertUnwindSafe;
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	let pool = db.pool().await;
 	run_owner(async {
 		run_root(async |outside| {
@@ -720,6 +738,7 @@ async fn a_live_root_rejects_duplicates_and_cross_task_checkout(
 	use futures_util::FutureExt;
 	use std::panic::AssertUnwindSafe;
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	let pool = db.pool().await;
 	let (started, committed) = tokio::sync::oneshot::channel();
 	let (resume, suspended) = tokio::sync::oneshot::channel();
@@ -753,6 +772,7 @@ async fn a_live_root_rejects_duplicates_and_cross_task_checkout(
 
 #[tokio::test]
 async fn owner_teardown_reclaims_orphaned_disposal_fence() {
+	let _serial = crate::database::disposal::test_lock().await;
 	let baseline = crate::database::disposal::in_flight_count();
 	run_owner(run_root(async |outside| {
 		let fence = outside.disposal_fence("orphaned op");

@@ -85,3 +85,7 @@ required replacement indexes again before activating them together.
 Keep searches on the current model until then. An unfinished personal
 publication is outside the set of ready Drive publications. Reference
 Documents keep the model pinned to the Agent version.
+
+## Amendment on 2026-12-20 (#2075)
+
+[ADR 0253](0253-task-settlement-typed-failures-and-deliverable-lineage.md): Deliverables receive an immutable `DeliverableId` at generation time recorded in `Task Settlement` rather than owned by the Completion Message, while Drive versions, Fold targets, Thread Attachments, deliveries, and consumer verification attach as subsequent pinned bindings to that same identity. Correction Requests raise confirmed Deliverable Taint in affected Task Plans at Drive path granularity and support a dedicated entry point when targeting a Deliverable of an already-closed Root.

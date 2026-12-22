@@ -37,6 +37,8 @@ purpose of the work:
 
 Use `question` for information requests. On implementation items, add it while
 clarification is needed and remove it once the missing information is supplied.
+Use `research` for literature reviews, paper analyses, spikes, or architecture
+explorations before committing to an implementation design.
 Classify each PR from its actual changes rather than copying all labels from its
 linked Issue. Supporting documentation or tests do not change a fix's primary type.
 
