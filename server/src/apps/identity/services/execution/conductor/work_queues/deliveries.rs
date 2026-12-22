@@ -15,23 +15,48 @@ pub(super) fn label(prog: &mut aidash_domain::topology::journal::ItemExecutionPr
 	});
 }
 
-fn bind(runtime: &mut teams::Runtime, who: &str, destination: Destination) {
-	let mut ids: BTreeSet<_> = runtime
+fn bind(runtime: &mut teams::Runtime, who: &str, only: Option<&[u64]>, destination: Destination) {
+	// A message with work that the seat does not hold any more can have more results.
+	let complete = only.is_none_or(|pieces| {
+		let held = runtime.work.contents_of(who, pieces);
+		pieces.iter().all(|piece| held.contains_key(piece))
+	});
+	let results = runtime
 		.work
-		.take_released_results(who)
+		.take_released_results(who, only)
 		.into_iter()
 		.collect();
+	bind_results(runtime, who, results, complete, destination);
+}
+
+/// Binds the `results` that one message or handoff carried to `who`. `complete` says
+/// whether the message is known to carry no other result.
+pub(super) fn bind_results(
+	runtime: &mut teams::Runtime,
+	who: &str,
+	results: BTreeSet<Uuid>,
+	complete: bool,
+	destination: Destination,
+) {
+	let mut ids = results.clone();
 	if ids.is_empty() {
 		return;
 	}
 	for q in runtime.queues.values_mut() {
 		q.map_progress(|_, prog| {
 			for (id, delivery) in &mut prog.deliveries {
-				if ids.remove(id)
-					&& delivery.recipient == who
-					&& delivery.destination == Destination::Waiting
-				{
+				// The same message can be named again with a fuller record of it.
+				let open = delivery.destination == destination
+					|| (delivery.destination == Destination::Waiting
+						&& delivery.lost_message.is_none());
+				if ids.remove(id) && delivery.recipient == who && open {
 					delivery.destination = destination.clone();
+					if matches!(destination, Destination::Member { .. }) {
+						delivery.sent_with =
+							complete.then(|| results.iter().copied().filter(|r| r != id).collect());
+						// It waited only for this message.
+						delivery.waiting_for_evidence = false;
+					}
 				}
 			}
 		});
@@ -41,14 +66,29 @@ fn bind(runtime: &mut teams::Runtime, who: &str, destination: Destination) {
 	}
 }
 
-pub(crate) fn bind_member(runtime: &mut teams::Runtime, who: &str, task: Uuid, message: Uuid) {
-	bind(runtime, who, Destination::Member { task, message });
+/// `pieces` comes from the notice that `message` stores, and only the results it names
+/// are bound: the seat can hold a result whose own notice was held back, and an External
+/// Agent seat gets one message for each author.
+pub(crate) fn bind_member(
+	runtime: &mut teams::Runtime,
+	who: &str,
+	task: Uuid,
+	message: Uuid,
+	pieces: &[u64],
+) {
+	bind(
+		runtime,
+		who,
+		Some(pieces),
+		Destination::Member { task, message },
+	);
 }
 
 pub(super) fn bind_queue(runtime: &mut teams::Runtime, who: &str, queue: &str, item: &str) {
 	bind(
 		runtime,
 		who,
+		None,
 		Destination::Queue {
 			queue: queue.to_owned(),
 			item: item.to_owned(),
@@ -60,6 +100,7 @@ pub(crate) fn bind_node(runtime: &mut teams::Runtime, who: &str, key: &str, task
 	bind(
 		runtime,
 		who,
+		None,
 		Destination::Node {
 			key: key.to_owned(),
 			task,
@@ -170,7 +211,7 @@ fn recipient(runtime: &teams::Runtime, run: &Run, who: &str, d: &Delivery) -> bo
 	}
 }
 
-fn locate(runtime: &teams::Runtime, id: Uuid) -> Option<(&str, &str, &Delivery)> {
+pub(super) fn locate(runtime: &teams::Runtime, id: Uuid) -> Option<(&str, &str, &Delivery)> {
 	runtime.queues.iter().find_map(|(name, q)| {
 		q.executions
 			.iter()
@@ -268,14 +309,16 @@ pub(super) async fn lock_authorization_threads(
 		.and_where(Expr::col("thread_id").is_in(ids.iter().copied().map(Expr::value)))
 		.order_by(Alias::new("thread_id"), reinhardt::query::Order::Asc)
 		.to_owned();
-	let _ = crate::database::lock_order::query_all(
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	let keys: Vec<_> = ids.into_iter().map(LockKey::Uuid).collect();
+	// One pass can check several recipients after it told an earlier one.
+	let behavior = lock_order::late_in(tx, LockResource::AuthorizationThreads, &keys).await?;
+	let _ = lock_order::query_all(
 		tx,
-		crate::database::lock_order::LockResource::AuthorizationThreads,
-		ids.into_iter()
-			.map(crate::database::lock_order::LockKey::Uuid)
-			.collect(),
-		crate::database::lock_order::LockMode::Share,
-		None,
+		LockResource::AuthorizationThreads,
+		keys,
+		LockMode::Share,
+		behavior,
 		query,
 		None,
 		None,
@@ -368,9 +411,12 @@ async fn evidence(
 	let result = check_evidence(access, q, item, d).await;
 	access.context = previous;
 	match result {
-		Err(Error::Forbidden | Error::NotFound(_) | Error::NodeUnreachable { .. }) => {
-			Ok(Evidence::unavailable())
-		}
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::NotFound(_)
+			| Error::NodeUnreachable { .. },
+		) => Ok(Evidence::unavailable()),
 		other => other,
 	}
 }
@@ -403,7 +449,9 @@ async fn check_evidence(
 		};
 		let resource = match access.thread(*id).await {
 			Ok(resource) => resource,
-			Err(Error::Forbidden | Error::NotFound(_)) => return Ok(Evidence::unavailable()),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+				return Ok(Evidence::unavailable());
+			}
 			Err(e) => return Err(e),
 		};
 		if !access.decide(&resource, "thread.read").await? {
@@ -672,6 +720,16 @@ pub(crate) async fn apply_decision(
 			})
 		})
 		.ok_or(Error::Forbidden)?;
+	// A decision is a new version of the delivery, so a proof of the earlier one
+	// no longer clears the queue.
+	pilot::refresh_delivery_in(
+		&f.store,
+		&mut **access.tx,
+		state,
+		&queue,
+		chrono::Utc::now(),
+	)
+	.await?;
 	Ok(output)
 }
 
@@ -807,7 +865,7 @@ pub(crate) async fn conductor_wave(access: &mut Access, run: &Run, input: &Value
 	Err(Error::Forbidden)
 }
 
-fn current_run(runtime: &teams::Runtime, d: &Delivery) -> Option<Uuid> {
+pub(super) fn current_run(runtime: &teams::Runtime, d: &Delivery) -> Option<Uuid> {
 	match &d.destination {
 		Destination::Member { task, .. } => {
 			runtime
@@ -878,7 +936,8 @@ pub(super) async fn recheck(
 						.await
 					{
 						Ok(Some(a)) => a,
-						Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => continue,
+						Ok(None)
+						| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
 						Err(e) => return Err(e),
 					};
 					let check = evidence(&mut reader, q, item, d)

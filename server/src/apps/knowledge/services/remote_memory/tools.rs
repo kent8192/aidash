@@ -67,7 +67,7 @@ impl RecallSelection {
 }
 
 /// The grant's native binding, still current on the Home.
-async fn binding(
+pub(crate) async fn binding(
 	store: &Store,
 	lease: &mut Lease<'_>,
 	grant: Uuid,
@@ -100,7 +100,8 @@ async fn binding(
 		binding.generation.as_ref(),
 		exclusive_thread,
 	)
-	.await?;
+	.await?
+	.pinned_by(&binding);
 	if current != binding {
 		return Err(Error::RemoteSemantic(Failure::Invalidated));
 	}
@@ -175,7 +176,9 @@ pub(crate) async fn recall(
 		let outcome = match read {
 			Ok(outcome) => outcome,
 			// A published bank this chain may not read is left out; the Agent's own bank is not.
-			Err(Error::Forbidden | Error::Conflict(_)) if !own => continue,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) if !own => {
+				continue;
+			}
 			Err(error) => return Err(error),
 		};
 		let recall = match outcome {
@@ -234,9 +237,11 @@ pub(crate) async fn mutate(
 		changes: changes.to_vec(),
 	};
 	repository::lock_thread(lease, mutation.bank.thread, true).await?;
+	let held = memory::hold_mutation(lease, &mutation, None).await?;
 	memory::scope(store, lease, &mutation.bank, "memory.write").await?;
 	memory::bank_provider(lease, &mutation.bank, &mutation.provider).await?;
 	let policy = memory::policy(lease, &mutation.bank.tenant, &mutation.provider).await?;
+	let projection = held.preload_projection(lease, &mutation, &policy).await?;
 	let builtin = mutation.provider.id
 		== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
 		&& mutation.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION;
@@ -269,7 +274,7 @@ pub(crate) async fn mutate(
 		}
 	}
 	memory::validate_direct_mutation(lease, &mutation, &policy).await?;
-	repository::mutate_by_agent(lease, &mutation, &policy.bounds).await
+	repository::mutate_by_agent(lease, &mutation, &policy.bounds, projection).await
 }
 
 #[cfg(test)]

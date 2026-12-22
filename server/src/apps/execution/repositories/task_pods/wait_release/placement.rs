@@ -121,7 +121,7 @@ impl Request<'_> {
 			return Ok(None);
 		}
 		if !layer.as_ref().is_some_and(|l| l.has_volume) {
-			target.storage_bytes = storage::size(
+			let sized = storage::size(
 				&mut locked,
 				self.tenant,
 				self.space,
@@ -129,8 +129,12 @@ impl Request<'_> {
 				target.storage_bytes,
 				layer.as_ref(),
 			)
-			.await?
-			.bytes;
+			.await?;
+			// What it needs is not known yet, so nothing is released for it.
+			let storage::Sizing::Volume(sized) = sized else {
+				return Ok(None);
+			};
+			target.storage_bytes = sized.bytes;
 		} else if self.kind == waits::WaitKind::Cluster {
 			// A placed Pod needs no new volume. Pending scheduler admission
 			// has its own path based on the submitted operation.

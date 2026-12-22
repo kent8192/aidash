@@ -178,6 +178,6 @@ fn anthropic_breakpoints_close_the_head_and_the_latest_message() {
 
 #[test]
 fn the_exposure_marker_never_inflates_an_estimate() {
-	let with_entry = request(true).estimate_body(&[]).unwrap();
+	let with_entry = request(true).projection_frame(&[]).unwrap();
 	assert!(!with_entry.to_string().contains("_exposure"));
 }

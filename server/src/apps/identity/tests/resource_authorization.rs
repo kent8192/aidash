@@ -744,7 +744,7 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 	use aidash_server::apps::identity::models::{
 		AuthorizationRunRead, states::AuthorizationRunReadResourceKind,
 	};
-	use reinhardt::db::orm::{Json, Model};
+	use reinhardt::db::orm::Model;
 
 	let mut journal = aidash_server::context::Context::default();
 	for _ in 0..512 {

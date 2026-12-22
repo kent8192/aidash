@@ -1,6 +1,7 @@
 //! Candidate extraction reads complete canonical records, never caller prose or UI previews.
 use super::{access::Lease, units};
 use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
+use crate::database::native;
 use crate::{Error, Result};
 use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
 use aidash_domain::{
@@ -50,12 +51,14 @@ pub(crate) async fn offloaded_range(
 		.and_where(Expr::col("seq").gte(Expr::value(from)))
 		.and_where(Expr::col("seq").lte(Expr::value(through)))
 		.order_by(Alias::new("seq"), Order::Asc);
+	let keys = vec![LockKey::Range(*run_id, from, through)];
+	let behavior = lock_order::late(lease.tx(), LockResource::RunContextEvents, &keys);
 	let events = lock_order::query_all(
 		lease.tx().as_mut(),
 		LockResource::RunContextEvents,
-		vec![LockKey::Range(*run_id, from, through)],
+		keys,
 		LockMode::Share,
-		None,
+		behavior,
 		events_query,
 		None,
 		None,
@@ -125,13 +128,16 @@ pub(crate) async fn input(
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(*id)));
-	// Lock AuthorizationRunOutputs (1100) before TaskExecutions (1720) when any exist.
+	// AuthorizationRunOutputs (1100) ranks before the Thread its bank belongs
+	// to, which every caller holds, so its rows are never waited for.
+	let keys = vec![LockKey::All];
+	let behavior = lock_order::late(lease.tx(), LockResource::AuthorizationRunOutputs, &keys);
 	let output_rows = lock_order::query_all(
 		lease.tx().as_mut(),
 		LockResource::AuthorizationRunOutputs,
-		vec![LockKey::All],
+		keys,
 		LockMode::Share,
-		None,
+		behavior,
 		Query::select()
 			.columns(["resource_kind", "resource_id"].map(Alias::new))
 			.from(Alias::new("authorization_run_outputs"))
@@ -143,12 +149,14 @@ pub(crate) async fn input(
 		None,
 	)
 	.await?;
+	let keys = vec![LockKey::Uuid(*id)];
+	let behavior = lock_order::late(lease.tx(), LockResource::TaskExecutions, &keys);
 	let run: Run = lock_order::queries::query_one_record(
 		lease.tx().as_mut(),
 		LockResource::TaskExecutions,
-		vec![LockKey::Uuid(*id)],
+		keys,
 		LockMode::Share,
-		None,
+		behavior,
 		run_query,
 	)
 	.await?;
@@ -174,9 +182,7 @@ pub(crate) async fn input(
 	}
 	remaining -= tasks.len();
 	journal.insert("observed_tasks".into(), serde_json::to_value(tasks)?);
-	// Counts are shared across collections. Lock strictly in DAG rank order:
-	// authorization_run_outputs (1100, locked above) -> run_inputs (1870) ->
-	// human_requests (2010) -> invocations (3250).
+	// Counts are shared across collections.
 	let table_specs = [
 		(
 			"run_inputs",
@@ -224,12 +230,14 @@ pub(crate) async fn input(
 		if table == "run_inputs" {
 			query.and_where(Expr::col("seq").lte(run.observed_input_seq));
 		}
+		let keys = vec![LockKey::All];
+		let behavior = lock_order::late(lease.tx(), resource, &keys);
 		let rows = lock_order::query_all(
 			lease.tx().as_mut(),
 			resource,
-			vec![LockKey::All],
+			keys,
 			LockMode::Share,
-			None,
+			behavior,
 			query,
 			None,
 			None,
@@ -368,12 +376,14 @@ pub(super) async fn require_deliverable_source(
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(run)))
 		.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)));
+	let keys = vec![LockKey::Uuid(run)];
+	let behavior = lock_order::late(lease.tx(), LockResource::TaskExecutions, &keys);
 	let record: Run = lock_order::queries::query_optional_record(
 		lease.tx().as_mut(),
 		LockResource::TaskExecutions,
-		vec![LockKey::Uuid(run)],
+		keys,
 		LockMode::KeyShare,
-		None,
+		behavior,
 		run_query,
 	)
 	.await?
@@ -392,6 +402,72 @@ pub(super) async fn require_deliverable_source(
 	Ok(())
 }
 
+/// A decision is not a standing grant. Context comes only from observed
+/// inputs and non-OAuth action receipts of the same visible Run.
+async fn approval_context(
+	lease: &mut Lease<'_>,
+	run: &Run,
+	response: &Value,
+	tool: Option<&str>,
+) -> Result<aidash_domain::memory::dreaming::Rationale> {
+	let ids: Vec<uuid::Uuid> = native::query_scalar(
+		&Query::select()
+			.column("message_id")
+			.from("run_inputs")
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("message_id").is_not_null())
+			.and_where(Expr::col("seq").lte(run.observed_input_seq))
+			.order_by("seq", Order::Desc)
+			.limit(8)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **lease.tx())
+	.await?;
+	let mut corrections = vec![];
+	for id in ids {
+		if !super::memory_reads::is_correction(lease, run.thread_id, id, 32).await? {
+			continue;
+		}
+		let mut disclosure = super::disclosure::Disclosure { lease };
+		if let Some(message) = disclosure.message(id, run.thread_id).await?
+			&& disclosure.message_visible(&message).await?
+		{
+			corrections.push(
+				json!({"message":id,"correction":message.content.chars().take(512).collect::<String>()}),
+			);
+		}
+	}
+	let mut actions = vec![];
+	for row in native::query(
+		&Query::select()
+			.columns(["tool", "status"])
+			.from("invocations")
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("connection_id").is_null())
+			.order_by("created_at", Order::Desc)
+			.order_by("idempotency_key", Order::Asc)
+			.limit(8)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **lease.tx())
+	.await?
+	{
+		actions.push(
+			json!({"action":row.try_get::<String>("tool")?,"outcome":row.try_get::<String>("status")?}),
+		);
+	}
+	let context = (!actions.is_empty() || !corrections.is_empty()).then(|| {
+		format!(
+			"Possible context for {}: {}. This does not establish the approver's intent.",
+			tool.unwrap_or("the decision"),
+			json!({"corrections":corrections,"actions":actions,"outcome":run.phase()})
+		)
+	});
+	Ok(aidash_domain::memory::dreaming::Rationale::approval(
+		response, context,
+	))
+}
+
 pub(super) async fn human_response(
 	lease: &mut Lease<'_>,
 	thread: uuid::Uuid,
@@ -407,7 +483,7 @@ pub(super) async fn human_response(
 	let record: aidash_domain::HumanRequest = lock_order::queries::gateway_select_optional(
 		lease.tx(),
 		hr_query,
-		GatewayLock::HumanResponse { id, thread },
+		GatewayLock::HumanResponse { id, thread }.late(),
 	)
 	.await?
 	.map(|row| <aidash_domain::HumanRequest as crate::database::Record>::decode(&row))
@@ -424,7 +500,7 @@ pub(super) async fn human_response(
 	)
 	.fetch_one(&mut **lease.tx())
 	.await?;
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	if !crate::apps::identity::repositories::approval_preferences::is_person(
 		&access.snapshot.bundle,
 		person,
@@ -442,13 +518,15 @@ pub(super) async fn human_response(
 				.ok_or(Error::Forbidden)?;
 			let prompt: Value = serde_json::from_str(&record.prompt).unwrap_or_default();
 			let tool = prompt.get("tool").and_then(Value::as_str);
+			let rationale = approval_context(lease, &run, response, tool).await?;
 			json!({
-				"kind": "historical_approval_decision",
-				"tool": tool,
-				"approved": approved,
-				"created_at": record.created_at,
-				"instruction": "Record this as a past decision. Current authorization is evaluated separately."
-			})
+						   "kind": "historical_approval_decision",
+			"rationale":rationale,
+						   "tool": tool,
+						   "approved": approved,
+						   "created_at": record.created_at,
+						   "instruction": "Record this as a past decision. Current authorization is evaluated separately."
+					   })
 		}
 		"QUESTION" | "CONFIRMATION" | "INFORMATION_REQUEST" => {
 			let answer = response
@@ -476,7 +554,7 @@ pub(super) async fn drive_text(
 	proof: &aidash_domain::drive::FileEvidence,
 	max_bytes: usize,
 ) -> Result<DriveText> {
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let tenant = access.identity.tenant.clone();
 	let node = access.thread_node(thread).await?;
 	let (_, file) = crate::apps::drives::repository::memory_file(access, &node, proof).await?;
@@ -516,7 +594,7 @@ pub(super) async fn versioned_text(
 			{
 				return Err(Error::Conflict("memory message source changed".into()));
 			}
-			let access = disclosure.lease.access().ok_or(Error::Forbidden)?;
+			let access = disclosure.lease.require_access()?;
 			if message.run_id.is_some()
 				|| message.idempotency_key.as_deref()
 					== Some(format!("duty-mission:{}", message.thread_id).as_str())
@@ -602,7 +680,7 @@ pub(super) async fn versioned_text(
 		}
 
 		Evidence::DriveFile { file } => {
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.require_access()?;
 			let node = access.thread_node(bank.thread).await?;
 			crate::apps::drives::repository::memory_file(access, &node, file).await?;
 			let prepared = prepared

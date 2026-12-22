@@ -1,11 +1,8 @@
 -- #1847 reverse: the lease clock returns to the Run row with its check.
 SET LOCAL aidash.scope = 'deployment';
 
-UPDATE public.task_executions AS run SET lease_until = lease.until
-FROM public.run_leases AS lease
-WHERE lease.run_id = run.id AND lease.owner = run.lease_owner;
-UPDATE public.task_executions SET lease_owner = NULL
-WHERE lease_owner IS NOT NULL AND lease_until IS NULL;
+UPDATE "public"."task_executions" SET "lease_until" = (SELECT "until" FROM "public"."run_leases" WHERE "run_leases"."run_id" = "task_executions"."id" AND "run_leases"."owner" = "task_executions"."lease_owner") WHERE "lease_owner" IS NOT NULL;
+UPDATE "public"."task_executions" SET "lease_owner" = NULL WHERE "lease_owner" IS NOT NULL AND "lease_until" IS NULL;
 ALTER TABLE public.task_executions ADD CONSTRAINT task_executions_lease CHECK
     (COALESCE((((lease_owner IS NULL) = (lease_until IS NULL)) AND ((lease_until IS NULL) OR isfinite(lease_until))), false));
 

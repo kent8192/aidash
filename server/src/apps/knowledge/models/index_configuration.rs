@@ -23,6 +23,27 @@ impl SemanticIndexe {
 		thread: Uuid,
 		exclusive: bool,
 	) -> Result<Option<Index>> {
+		Self::locked_as(tx, thread, exclusive, None).await
+	}
+
+	/// [`Self::locked`] where an earlier read named the Thread, so the caller
+	/// may hold later locks already. See [`lock_order::late`].
+	pub(crate) async fn locked_late(
+		tx: &mut crate::database::native::Transaction,
+		thread: Uuid,
+		exclusive: bool,
+	) -> Result<Option<Index>> {
+		let behavior =
+			lock_order::late(tx, LockResource::SemanticIndexes, &[LockKey::Uuid(thread)]);
+		Self::locked_as(tx.as_mut(), thread, exclusive, behavior).await
+	}
+
+	async fn locked_as(
+		tx: &mut dyn TransactionExecutor,
+		thread: Uuid,
+		exclusive: bool,
+		behavior: Option<lock_order::NonBlocking>,
+	) -> Result<Option<Index>> {
 		let mut query = Query::select();
 		query
 			.column(ColumnRef::Asterisk)
@@ -38,7 +59,7 @@ impl SemanticIndexe {
 			LockResource::SemanticIndexes,
 			vec![LockKey::Uuid(thread)],
 			mode,
-			None,
+			behavior,
 			query,
 			None,
 		)

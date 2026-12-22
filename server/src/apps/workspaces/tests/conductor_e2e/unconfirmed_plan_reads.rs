@@ -587,6 +587,12 @@ async fn task_plan_read_distinguishes_refusal_silent_node_and_recovery(
 		!partial.to_string().contains("silent-plan-peer"),
 		"{partial}"
 	);
+	// The counts do not tell which Node is silent, or how much is missing there.
+	let rollup = &partial["task_plan"]["settlement_rollup"];
+	assert!(
+		rollup.is_object() && rollup.get("silent_nodes").is_none(),
+		"{partial}"
+	);
 
 	scenario.responses.lock().unwrap().clear();
 	scenario

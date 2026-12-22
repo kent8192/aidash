@@ -168,7 +168,7 @@ async fn has_associated_run(
 			"memory Run associations exceed their bound".into(),
 		));
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	for metadata in runs {
 		if Box::pin(access.run_visible(metadata)).await? {
 			return Ok(true);
@@ -268,7 +268,7 @@ pub(super) async fn matches_filter(
 		return Ok(true);
 	}
 	if let Some(user) = &filter.user {
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		if !crate::apps::identity::repositories::approval_preferences::is_person(
 			&access.snapshot.bundle,
 			user,
@@ -343,7 +343,7 @@ pub(super) async fn matches_filter(
 					)
 					.fetch_optional(&mut **lease.tx())
 					.await?;
-					let access = lease.access().ok_or(Error::Forbidden)?;
+					let access = lease.require_access()?;
 					if let Some(metadata) = metadata
 						&& Box::pin(access.run_visible(metadata)).await?
 					{
@@ -507,7 +507,9 @@ async fn prelock_reads_context(
 	std::collections::BTreeMap<String, (aidash_domain::memory::SharingScope, i64)>,
 )> {
 	use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
-	const MAX_PRELOCK_UNITS: usize = 4096;
+	// A page of the discovery, never a limit on it: a Unit left out here would
+	// be taken for a withdrawn source. Tests page after two Units.
+	const UNITS_PER_QUERY: usize = if cfg!(test) { 2 } else { 1024 };
 	let run = metadata.id;
 	let mut unit_banks = std::collections::BTreeMap::<Uuid, Uuid>::new();
 	let mut bank_ids = std::collections::BTreeSet::<Uuid>::new();
@@ -560,18 +562,15 @@ async fn prelock_reads_context(
 				.extend(references.evidence);
 		}
 	}
-	while !frontier.is_empty() && discovered.len() < MAX_PRELOCK_UNITS {
-		let remaining = MAX_PRELOCK_UNITS.saturating_sub(discovered.len());
+	loop {
 		let mut batch = Vec::new();
-		for id in frontier {
-			if batch.len() >= remaining {
-				break;
-			}
+		while batch.len() < UNITS_PER_QUERY
+			&& let Some(id) = frontier.pop_first()
+		{
 			if discovered.insert(id) {
 				batch.push(id);
 			}
 		}
-		frontier = std::collections::BTreeSet::new();
 		if batch.is_empty() {
 			break;
 		}
@@ -640,20 +639,24 @@ async fn prelock_reads_context(
 			.from(Alias::new("tenants"))
 			.and_where(Expr::col("name").eq(tenant.as_str()));
 		if direct_tenant {
+			let keys = vec![LockKey::Text(tenant.clone())];
+			let behavior = lock_order::late(lease.tx(), LockResource::Tenants, &keys);
 			let _ = lock_order::query_optional(
 				lease.tx().as_mut(),
 				LockResource::Tenants,
-				vec![LockKey::Text(tenant.clone())],
+				keys,
 				LockMode::KeyShare,
-				None,
+				behavior,
 				query,
 				None,
 			)
 			.await?;
 		} else {
-			let _ =
-				lock_order::gateway_found(lease.tx().as_mut(), GatewayLock::Tenant(tenant.clone()))
-					.await?;
+			let _ = lock_order::gateway_found_late(
+				lease.tx().as_mut(),
+				GatewayLock::Tenant(tenant.clone()),
+			)
+			.await?;
 		}
 	}
 	for tid in &threads {
@@ -674,7 +677,7 @@ async fn prelock_reads_context(
 		let _ = lock_order::queries::gateway_select_optional(
 			lease.tx(),
 			query,
-			GatewayLock::SourceThread(*tid),
+			GatewayLock::SourceThread(*tid).late(),
 		)
 		.await?;
 	}
@@ -689,23 +692,25 @@ async fn prelock_reads_context(
 			.column(Alias::new("owner_subject"))
 			.from(Alias::new("authorization_threads"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(metadata.thread_id)));
+		let keys = vec![LockKey::Uuid(metadata.thread_id)];
+		let behavior = lock_order::late(lease.tx(), LockResource::AuthorizationThreads, &keys);
 		let _ = lock_order::query_optional(
 			lease.tx().as_mut(),
 			LockResource::AuthorizationThreads,
-			vec![LockKey::Uuid(metadata.thread_id)],
+			keys,
 			LockMode::Share,
-			None,
+			behavior,
 			auth_only,
 			None,
 		)
 		.await?;
 	}
 	let mut binding_runs =
-		units::prelock_evidence_sources_batch(lease, &evidence_by_thread, Some(run)).await?;
+		units::prelock_evidence_sources_batch(lease, &evidence_by_thread, Some(run), None).await?;
 	binding_runs.insert(run);
 	let mut tenant_scopes = std::collections::BTreeMap::new();
 	for tenant in &tenants {
-		let pair = super::sharing::lock_scope(lease.tx().as_mut(), tenant, direct_tenant).await?;
+		let pair = super::sharing::lock_scope(lease.tx(), tenant, direct_tenant).await?;
 		tenant_scopes.insert(tenant.clone(), pair);
 	}
 	let mut settings_by_bank =
@@ -724,7 +729,7 @@ async fn prelock_reads_context(
 		if let Some(row) = lock_order::queries::gateway_select_optional(
 			lease.tx(),
 			bank_query,
-			GatewayLock::Bank(bank_id),
+			GatewayLock::Bank(bank_id).late(),
 		)
 		.await?
 		{
@@ -1205,7 +1210,7 @@ async fn read_allowed(
 	.await
 	{
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -1246,7 +1251,24 @@ pub(crate) async fn has_reads(
 ///
 /// This judges the Run's own recall by the recall rule; [`walk_invalidity`] is the read walk's.
 pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Failure>> {
+	if let Some(reason) = check_documents(lease, run_id).await? {
+		return Ok(Some(reason));
+	}
 	own_invalidity(lease, run_id).await
+}
+
+async fn check_documents(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Failure>> {
+	if let Some(access) = lease.access()
+		&& !crate::apps::knowledge::services::memory_lookup::visible(
+			access,
+			super::memory_lookup::Reader::Run(run_id),
+			None,
+		)
+		.await?
+	{
+		return Ok(Some(Failure::Authority));
+	}
+	Ok(None)
 }
 
 /// The reader comes from the authenticated execution lease. A producer can be
@@ -1259,6 +1281,11 @@ pub(crate) async fn walk_invalidity(
 		access.memory_cause = None;
 		access.read_run != Some(run_id)
 	});
+	// A consumer without legacy Unit reads returns early below. Document
+	// dependencies apply even to that common case.
+	if let Some(reason) = check_documents(lease, run_id).await? {
+		return Ok(Some(reason));
+	}
 	if consumer && let Some(failure) = consumer_invalidity(lease, run_id).await? {
 		return Ok(failure);
 	}
@@ -1274,14 +1301,14 @@ async fn own_invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Fa
 	// source, `Forbidden` lost authority.
 	let source = |error: Error| match error {
 		Error::Conflict(_) => Ok(Some(Failure::Invalidated)),
-		Error::Forbidden => Ok(Some(Failure::Authority)),
+		Error::Forbidden | Error::ForbiddenBecause(_) => Ok(Some(Failure::Authority)),
 		error => Err(error),
 	};
 	let binding_change = |error: Error| match error {
 		Error::Conflict(_) | Error::NotFound(_) | Error::Invalid(_) => {
 			Ok(Some(Failure::Configuration))
 		}
-		Error::Forbidden => Ok(Some(Failure::Authority)),
+		Error::Forbidden | Error::ForbiddenBecause(_) => Ok(Some(Failure::Authority)),
 		error => Err(error),
 	};
 	let cached_run = lease
@@ -1631,7 +1658,7 @@ fn consumer_invalidity<'a>(
 ) -> futures_util::future::BoxFuture<'a, Result<Option<Option<Failure>>>> {
 	// Journal, message and file evidence can enter the read walk again.
 	Box::pin(async move {
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		if access.state_memory_reads(run) == Some(false) {
 			return Ok(Some(None));
 		}
@@ -1655,7 +1682,7 @@ fn consumer_invalidity<'a>(
 			},
 		)
 		.await?;
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		let owns_budget = access.memory_source_budget.is_none();
 		if owns_budget {
 			access.memory_source_budget = Some(policy.bounds.max_graph_visits);
@@ -1700,7 +1727,7 @@ fn consumer_invalidity<'a>(
 			}))
 		}
 		.await;
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		access.read_block = outer_block;
 		if owns_budget {
 			access.memory_source_budget = None;
@@ -1812,7 +1839,7 @@ async fn prelock_run_evidence(
 			by_thread.entry(thread).or_default().extend(evidence);
 		}
 	}
-	let binding_runs = units::prelock_evidence_sources_batch(lease, &by_thread, None).await?;
+	let binding_runs = units::prelock_evidence_sources_batch(lease, &by_thread, None, None).await?;
 	for &bank_id in &bank_ids {
 		let _ = super::bank_settings::get_by_id(lease, bank_id).await?;
 	}
@@ -1825,7 +1852,7 @@ async fn prelock_run_evidence(
 		let _ = crate::database::lock_order::queries::gateway_select_optional(
 			lease.tx(),
 			bank_query,
-			crate::database::lock_order::GatewayLock::Bank(bank_id),
+			crate::database::lock_order::GatewayLock::Bank(bank_id).late(),
 		)
 		.await?;
 	}
@@ -1871,7 +1898,7 @@ async fn source_read(
 					}
 					_ => match historical_sources(lease, tenant, id, revision).await {
 						Ok(sources) if sources.bank == references.bank => Some(sources.evidence),
-						Ok(_) | Err(Error::Forbidden) => None,
+						Ok(_) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => None,
 						Err(error) => return Err(error),
 					},
 				};
@@ -1892,7 +1919,7 @@ async fn source_read(
 		},
 		(None, _) => match historical_sources(lease, tenant, id, revision).await {
 			Ok(sources) => sources,
-			Err(Error::Forbidden) => return withdrawn(),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return withdrawn(),
 			Err(error) => return Err(error),
 		},
 	};
@@ -1921,7 +1948,9 @@ async fn source_read(
 					Some(unit) if unit.revision == revision => unit.content.evidence,
 					_ => match historical_sources(lease, tenant, id, revision).await {
 						Ok(sources) if sources.bank == bank => sources.evidence,
-						Ok(_) | Err(Error::Forbidden) => return withdrawn(),
+						Ok(_) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+							return withdrawn();
+						}
 						Err(error) => return Err(error),
 					},
 				};
@@ -1934,7 +1963,7 @@ async fn source_read(
 				continue;
 			}
 			Evidence::DriveFile { file } => {
-				let access = lease.access().ok_or(Error::Forbidden)?;
+				let access = lease.require_access()?;
 				let result = Box::pin(crate::apps::drives::repository::memory_file_by_id(
 					access, &file,
 				))
@@ -1945,7 +1974,7 @@ async fn source_read(
 				if let Some(failure) = bank_source(lease, thread).await? {
 					return Ok(Some(failure));
 				}
-				let access = lease.access().ok_or(Error::Forbidden)?;
+				let access = lease.require_access()?;
 				access.open_recheck_thread(thread);
 				let result = check_thread_source(lease, thread, evidence).await;
 				lease
@@ -1958,11 +1987,11 @@ async fn source_read(
 		};
 		// A nested Run walk may report a message or another resource. The
 		// owning dependency at this level is the recalled fact.
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.require_access()?;
 		let nested = access.read_block.take();
 		match result {
 			Ok(()) => continue,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden | Error::ForbiddenBecause(_))
 				if matches!(
 					nested,
 					Some(ReadBlock::Memory {
@@ -1973,7 +2002,7 @@ async fn source_read(
 			{
 				return refuse(MemoryCause::Bound);
 			}
-			Err(Error::Forbidden) => {}
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
 			Err(Error::Conflict(_)) => return withdrawn(),
 			Err(Error::Invalid(message)) if message == units::TRAVERSAL_BOUND => {
 				return refuse(MemoryCause::Bound);
@@ -2001,7 +2030,7 @@ async fn check_thread_source(
 	if let Evidence::JournalRange { run_id, .. } = evidence {
 		return Box::pin(units::run_source(lease, thread, run_id)).await;
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let remaining = access.memory_source_budget.unwrap_or_default();
 	let mut visits = 0;
 	let result = units::sources_in_reader(
@@ -2014,7 +2043,7 @@ async fn check_thread_source(
 		units::UnitChanges::SourcesOnly,
 	)
 	.await;
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let budget = access.memory_source_budget.unwrap_or_default();
 	let extra = visits.saturating_sub(1);
 	access.memory_source_budget = Some(budget.saturating_sub(extra));
@@ -2031,13 +2060,13 @@ async fn bank_source(
 	if thread.is_nil() {
 		return Ok(Some((Failure::Authority, MemoryCause::Unsourced)));
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	access.open_recheck_thread(thread);
 	let resource = access.thread(thread).await;
 	access.recheck_threads.pop();
 	let readable = match resource {
 		Ok(resource) => access.decide(&resource, "thread.read").await?,
-		Err(Error::Forbidden | Error::NotFound(_)) => false,
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => false,
 		Err(error) => return Err(error),
 	};
 	if readable {

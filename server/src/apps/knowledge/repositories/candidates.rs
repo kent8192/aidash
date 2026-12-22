@@ -106,7 +106,7 @@ pub(crate) async fn list(
 		.await;
 		match current {
 			Ok(()) => result.push(value),
-			Err(Error::Conflict(_) | Error::Forbidden) => {
+			Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
 				let mut hidden = value;
 				hidden.state = CandidateState::Invalidated;
 				hidden.content.text.clear();
@@ -140,12 +140,14 @@ pub(crate) async fn propose(
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("memory_run_bindings"))
 		.and_where(Expr::col("run_id").eq(Expr::value(*run_id)));
+	let keys = vec![LockKey::Uuid(*run_id)];
+	let behavior = lock_order::late(lease.tx(), LockResource::MemoryRunBindings, &keys);
 	let binding = lock_order::query_optional(
 		lease.tx().as_mut(),
 		LockResource::MemoryRunBindings,
-		vec![LockKey::Uuid(*run_id)],
+		keys,
 		LockMode::Share,
-		None,
+		behavior,
 		binding_query,
 		None,
 	)
@@ -353,17 +355,12 @@ pub(crate) async fn review(
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("memory_candidates"))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
-	let row = lock_order::query_optional(
-		lease.tx().as_mut(),
-		LockResource::MemoryCandidates,
-		vec![LockKey::Uuid(id)],
-		LockMode::Update,
-		None,
-		candidate_query,
-		None,
-	)
-	.await?
-	.ok_or(Error::Forbidden)?;
+	// The row itself (2920) is taken after the Unit it becomes (2800), and
+	// compared with this read again before its disposition is written.
+	let row = native::query(&candidate_query.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **lease.tx())
+		.await?
+		.ok_or(Error::Forbidden)?;
 	if row.try_get::<Uuid>("bank_id")? != bank_id {
 		return Err(Error::Forbidden);
 	}
@@ -437,6 +434,26 @@ pub(crate) async fn review(
 			.await?
 			.into_iter()
 			.next();
+	}
+	let keys = vec![LockKey::Uuid(id)];
+	let behavior = lock_order::late(lease.tx(), LockResource::MemoryCandidates, &keys);
+	let locked = lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::MemoryCandidates,
+		keys,
+		LockMode::Update,
+		behavior,
+		candidate_query,
+		None,
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	if locked.try_get::<i64>("revision")? != item.revision
+		|| locked.try_get::<String>("state")? != row.try_get::<String>("state")?
+	{
+		return Err(Error::Conflict(
+			"candidate revision or disposition changed".into(),
+		));
 	}
 	native::query(
 		&Query::update()

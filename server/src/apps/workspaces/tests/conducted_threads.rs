@@ -4,6 +4,7 @@ use crate::{
 	endpoint::{EndpointFixture, endpoint, replace_policy, subject_credential, tenant_token},
 };
 use aidash_server::authorization::{Authorization, identity::Actor, thread::Threads};
+use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 
 // A conducted request can be opened on a Node with no Agent definitions.

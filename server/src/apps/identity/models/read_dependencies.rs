@@ -72,12 +72,16 @@ impl AuthorizationThread {
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)));
 		let row = if lock {
-			crate::database::lock_order::query_optional(
+			use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+			let keys = vec![LockKey::Uuid(thread)];
+			let behavior =
+				lock_order::late_in(tx, LockResource::AuthorizationThreads, &keys).await?;
+			lock_order::query_optional(
 				tx,
-				crate::database::lock_order::LockResource::AuthorizationThreads,
-				vec![crate::database::lock_order::LockKey::Uuid(thread)],
-				crate::database::lock_order::LockMode::Share,
-				None,
+				LockResource::AuthorizationThreads,
+				keys,
+				LockMode::Share,
+				behavior,
 				query,
 				None,
 			)
@@ -156,12 +160,15 @@ impl AuthorizationRunRead {
 	) -> Result<String> {
 		let tenant =
 			crate::database::scope::parent_tenant(tx, "task_executions", "id", run).await?;
-		let found = crate::database::lock_order::query_optional(
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		let keys = vec![LockKey::Uuid(thread)];
+		let behavior = lock_order::late_in(tx, LockResource::AuthorizationThreads, &keys).await?;
+		let found = lock_order::query_optional(
 			tx,
-			crate::database::lock_order::LockResource::AuthorizationThreads,
-			vec![crate::database::lock_order::LockKey::Uuid(thread)],
-			crate::database::lock_order::LockMode::KeyShare,
-			None,
+			LockResource::AuthorizationThreads,
+			keys,
+			LockMode::KeyShare,
+			behavior,
 			Query::select()
 				.column(Alias::new("thread_id"))
 				.from(Alias::new("authorization_threads"))

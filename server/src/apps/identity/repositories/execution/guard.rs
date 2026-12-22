@@ -67,6 +67,14 @@ impl UseRecheckScope for UseGuard<'_> {
 			aidash_application::Error::Invalid("Run has no admitted Binding snapshot".into())
 		})
 	}
+	async fn external_agent_seat(
+		&mut self,
+		run: &RunMetadata,
+	) -> Result<Option<aidash_domain::external_agent::ExternalAgentSnapshot>> {
+		crate::apps::execution::models::Run::external_agent_seat_in(&mut **self.access.tx, run.id)
+			.await
+			.map_err(Into::into)
+	}
 }
 
 /// The Binding snapshot a Run executing here was admitted with, if it has one. A damaged
@@ -114,7 +122,14 @@ pub(crate) async fn use_block(
 	if local_only && !run.is_local(&access.node_id) {
 		return Ok(None);
 	}
-	let binding = stored_snapshot(access, run).await?.is_some();
+	let is_external =
+		crate::apps::execution::models::Run::is_external_agent_seat_in(&mut **access.tx, run.id)
+			.await?;
+	let binding = if is_external {
+		false
+	} else {
+		stored_snapshot(access, run).await?.is_some()
+	};
 	Ok(recheck(&mut UseGuard { access }, run, binding)
 		.await?
 		.blocked())
@@ -240,5 +255,13 @@ impl UseRecheckScope for RunGuard<'_> {
 			.ok_or_else(|| {
 				aidash_application::Error::Invalid("Run has no admitted Binding snapshot".into())
 			})
+	}
+	async fn external_agent_seat(
+		&mut self,
+		run: &RunMetadata,
+	) -> Result<Option<aidash_domain::external_agent::ExternalAgentSnapshot>> {
+		crate::apps::execution::models::Run::external_agent_seat_in(&mut **self.access.tx, run.id)
+			.await
+			.map_err(Into::into)
 	}
 }

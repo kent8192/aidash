@@ -9,7 +9,7 @@ use aidash_server::config::OidcConfig;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

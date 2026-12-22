@@ -7,6 +7,7 @@ use aidash_domain::{
 	tool::RefusalKind,
 };
 use aidash_server::{federation::Federation, harness::Harness};
+use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
 #[path = "../../execution/tests/support/fixtures.rs"]
