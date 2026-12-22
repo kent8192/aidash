@@ -4534,7 +4534,10 @@ impl WorkerAuthority {
 		message: Uuid,
 		paths: &[String],
 	) -> Result<Vec<Uuid>> {
-		use crate::apps::execution::repositories::{deliverables, operations::pods};
+		use crate::apps::{
+			execution::repositories::{deliverables, operations::pods},
+			workspaces::repositories::lineage,
+		};
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
@@ -4628,6 +4631,20 @@ impl WorkerAuthority {
 							digest: &digest, size: attachment.size, object,
 						}
 					).await?;
+					lineage::outputs::record_attached_in(
+						&mut **access.tx,
+						&tenant,
+						&lineage::outputs::AttachedFile {
+							task: run.task_id,
+							run: Some(run.id),
+							path: &attachment.path,
+							digest: &digest,
+							bytes: attachment.size,
+							thread: run.thread_id,
+							attachment: attachment.id,
+						},
+					)
+					.await?;
 				}
 				ids.push(attachment.id);
 			}

@@ -999,6 +999,23 @@ fn a_confirmed_message_never_changes_what_it_handed_over() {
 			.is_err()
 	);
 	assert_eq!(graph.confirmed_result(original.message_id), Some(&original));
+
+	// The Fold of a completion can land after its confirmation. Its files belong
+	// to that Message and to no other.
+	graph.record_handover(original.message_id, second).unwrap();
+	assert_eq!(
+		graph.confirmed_deliverables(original.message_id),
+		Some(BTreeSet::from([first, second]))
+	);
+	let unconfirmed = Uuid::from_u128(2);
+	graph.record_handover(unconfirmed, first).unwrap();
+	assert_eq!(graph.handed_over(unconfirmed), BTreeSet::from([first]));
+	assert_eq!(graph.confirmed_deliverables(unconfirmed), None);
+	assert!(
+		graph
+			.record_handover(unconfirmed, DeliverableId::new())
+			.is_err()
+	);
 }
 
 #[test]

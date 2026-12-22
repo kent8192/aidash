@@ -4819,6 +4819,7 @@ mod tests {
 			message_key: None,
 			planned_completion: None,
 			description: None,
+			deliverable_id: None,
 		};
 		let mut content = String::from("Reply text");
 		append_exchange_summary(&mut content, &[file], key);

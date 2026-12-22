@@ -9,6 +9,7 @@ use crate::apps::identity::services::{
 	access::Access,
 	execution::conductor::{plan, taint},
 };
+use crate::apps::workspaces::models::Message;
 use crate::apps::workspaces::repositories::{
 	card_work::Silence, kanban, topology::test_fixtures::FixtureEnv,
 };
@@ -1439,6 +1440,52 @@ async fn rls_isolates_tenants_and_taint_redelivery_and_wq_lineage_are_idempotent
 	assert!(tainted_b.is_empty());
 }
 
+/// A stored Thread Attachment whose bytes have the digest `content`.
+async fn attachment_row(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+	content: char,
+) -> Uuid {
+	let id = Uuid::new_v4();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("channel_attachments"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"thread_id",
+					"uploaded_by",
+					"idempotency_key",
+					"filename",
+					"media_type",
+					"sha256",
+					"size_bytes",
+					"content",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				Expr::value(id),
+				Expr::value(tenant),
+				Expr::value(thread),
+				Expr::value("research"),
+				Expr::value(Uuid::new_v4()),
+				Expr::value("e.txt"),
+				Expr::value("text/plain"),
+				Expr::value(content.to_string().repeat(64)),
+				Expr::value(1_i64),
+				Expr::value("a"),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await
+	.unwrap();
+	id
+}
+
 /// Work that rests on one file of an attempt is held for that file only, wherever
 /// the file was used.
 #[rstest]
@@ -1465,54 +1512,44 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 		access.finish(Ok::<_, Error>(())).await.unwrap();
 	};
 	publish("out/a.csv", 'a').await;
-	let mut tx = env.begin().await;
-	let (a, written_at): (Uuid, chrono::DateTime<Utc>) = {
-		let row = native::query(
-			&Query::select()
-				.columns(["deliverable_id", "created_at"].map(Alias::new))
-				.from(Alias::new("workspace_deliverable_lineage_events"))
-				.and_where(Expr::col("root_task_id").eq(Expr::value(root_task)))
-				.and_where(Expr::col("event_kind").eq("produced"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(&mut *tx)
-		.await
-		.unwrap();
-		(
-			row.try_get("deliverable_id").unwrap(),
-			row.try_get("created_at").unwrap(),
-		)
-	};
-	tx.commit().await.unwrap();
-	let a = DeliverableId::from_uuid(a);
 	publish("out/b.csv", 'b').await;
 
-	// The note was written while only `a.csv` existed, and is confirmed later.
+	// A note hands over the file it names, although the Run had made both.
 	let mut tx = env.begin().await;
-	let note = aidash_domain::Message {
-		causing_event: None,
-		dedup_key: None,
-		trace_id: None,
-		completion: None,
-		id: Uuid::new_v4(),
-		thread_id: card,
-		sender: "research".into(),
-		content: "The first file is ready.".into(),
-		idempotency_key: None,
-		created_at: written_at,
-		run_id: Some(run.id),
-	};
+	let note = Message::insert_fixture(
+		tx.as_mut(),
+		card,
+		"research",
+		"out/a.csv is ready. more-out/b.csv is not from me.",
+		"first-file",
+		Some(run.id),
+	)
+	.await
+	.unwrap();
 	outputs::confirm_in(tx.as_mut(), &env.tenant, &note, "conductor")
 		.await
 		.unwrap();
-	let confirmed = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
 		.await
-		.unwrap()
-		.confirmed_result(note.id)
-		.unwrap()
-		.deliverables
-		.clone();
-	assert_eq!(confirmed, BTreeSet::from([a]));
+		.unwrap();
+	let a = graph
+		.produced()
+		.keys()
+		.copied()
+		.find(|id| {
+			graph.bindings_for(*id).iter().any(|binding| {
+				matches!(
+					binding,
+					DeliverableBinding::DriveVersion { normalized_path, .. }
+						if normalized_path == "out/a.csv"
+				)
+			})
+		})
+		.unwrap();
+	assert_eq!(
+		graph.confirmed_result(note.id).unwrap().deliverables,
+		BTreeSet::from([a])
+	);
 
 	// The layer file that was published is the same Deliverable. Other content is
 	// not, and equal files of two folders stay two.
@@ -1547,60 +1584,114 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 	assert_eq!(BTreeSet::from_iter(ids[..4].iter()).len(), 4);
 	assert_eq!(ids[4], ids[3]);
 
-	// A Pass that carries one file pins that file, not all the attempt made.
-	let carried = Uuid::new_v4();
+	// Two attachments with the same bytes, each taken from one of the two folders.
+	// An attachment is a copy of the file at its path, not of every equal file.
+	let mut attachments = Vec::new();
+	for path in ["x/e.txt", "y/e.txt"] {
+		let id = attachment_row(tx.as_mut(), &env.tenant, card, 'e').await;
+		outputs::record_attached_in(
+			tx.as_mut(),
+			&env.tenant,
+			&outputs::AttachedFile {
+				task: producer.id,
+				run: Some(run.id),
+				path,
+				digest: &"e".repeat(64),
+				bytes: 1,
+				thread: card,
+				attachment: id,
+			},
+		)
+		.await
+		.unwrap();
+		attachments.push(id);
+	}
+	// The Message carries the first of them and names no other file.
+	let carrying = Message::insert_fixture(
+		tx.as_mut(),
+		card,
+		"research",
+		"Here it is.",
+		"carrying",
+		Some(run.id),
+	)
+	.await
+	.unwrap();
 	native::query(
-		&Query::insert()
-			.into_table(Alias::new("channel_attachments"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"thread_id",
-					"uploaded_by",
-					"idempotency_key",
-					"filename",
-					"media_type",
-					"sha256",
-					"size_bytes",
-					"content",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				Expr::value(carried),
-				Expr::value(env.tenant.as_str()),
-				Expr::value(card),
-				Expr::value("research"),
-				Expr::value(Uuid::new_v4()),
-				Expr::value("a.csv"),
-				Expr::value("text/csv"),
-				Expr::value("a".repeat(64)),
-				Expr::value(1_i64),
-				Expr::value("a"),
-			])
+		&Query::update()
+			.table(Alias::new("channel_attachments"))
+			.value(Alias::new("message_id"), carrying.id)
+			.and_where(Expr::col("id").eq(Expr::value(attachments[0])))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut *tx)
 	.await
 	.unwrap();
-	let (team, queue) = (Uuid::new_v4(), "review");
-	record_work_queue_pass_in(
+	outputs::hand_over_attachments_in(
 		tx.as_mut(),
 		&env.tenant,
-		root_task,
-		&QueuePass {
-			thread: team,
-			queue,
-			item: "one",
-			source_task: producer.id,
-			attachments: &[carried],
-			messages: &[],
-			is_back: false,
-		},
+		card,
+		carrying.id,
+		&attachments[..1],
 	)
 	.await
 	.unwrap();
+	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+		.await
+		.unwrap();
+	assert_eq!(graph.handed_over(carrying.id), BTreeSet::from([ids[2]]));
+
+	// A Pass pins what its Message hands over, and what its own attachments are.
+	// A Message that names nothing adds nothing: the rest of the attempt is not
+	// passed on in its place.
+	let silent = Message::insert_fixture(
+		tx.as_mut(),
+		card,
+		"research",
+		"Please look.",
+		"silent",
+		Some(run.id),
+	)
+	.await
+	.unwrap();
+	let (team, queue) = (Uuid::new_v4(), "review");
+	let uploaded = attachment_row(tx.as_mut(), &env.tenant, card, 'f').await;
+	for (item, message, files) in [
+		("one", note.id, &[][..]),
+		("silent", silent.id, &[][..]),
+		("three", carrying.id, &[uploaded][..]),
+	] {
+		record_work_queue_pass_in(
+			tx.as_mut(),
+			&env.tenant,
+			root_task,
+			&QueuePass {
+				thread: team,
+				queue,
+				item,
+				source_task: producer.id,
+				attachments: files,
+				messages: &[message],
+				is_back: false,
+			},
+		)
+		.await
+		.unwrap();
+	}
+	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+		.await
+		.unwrap();
+	let pinned = |item: &str| graph.current_inputs(&work_queue_consumer_key(team, queue, item));
+	assert_eq!(pinned("one"), BTreeSet::from([a]));
+	assert!(pinned("silent").is_empty());
+	let three = pinned("three");
+	assert_eq!(
+		three.len(),
+		2,
+		"the upload became an output of who passed it"
+	);
+	assert!(three.contains(&ids[2]) && !three.contains(&ids[3]));
+
 	// The team works for a plan entry that took in `b.csv` with other content.
 	record_consumed_input_in(
 		tx.as_mut(),
@@ -1635,8 +1726,8 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 	.unwrap();
 
 	let mut held = Vec::new();
-	// A file nobody handed over, the published original of the attachment, and
-	// what the plan entry took in.
+	// A file neither item took, the file the note named, and what the plan entry
+	// took in.
 	for wrong in [ids[2], a, ids[1]] {
 		apply_replace_in(
 			tx.as_mut(),

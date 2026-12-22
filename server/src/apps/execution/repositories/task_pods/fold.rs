@@ -217,6 +217,7 @@ async fn publish_with(
 	snapshot: Option<&SavedSnapshot>,
 	ancestor: &Files,
 	children: &FinalChildren,
+	message: Option<Uuid>,
 	report: &mut String,
 ) -> Result<BTreeSet<String>> {
 	let tenant = &layer.tenant;
@@ -476,7 +477,7 @@ async fn publish_with(
 			})
 		})
 		.collect::<Vec<_>>();
-	outputs::record_in(&mut **tx, tenant, task.id, None, &changed).await?;
+	outputs::record_published_in(&mut **tx, tenant, task, message, &changed).await?;
 	let manifest = SpaceBaseManifest::new(current)?;
 	if task.parent_id.is_some() {
 		let version =
@@ -509,10 +510,13 @@ async fn publish_with(
 	Ok(accepted)
 }
 
+/// `message` is the Completion Message, which hands over what this Fold
+/// publishes.
 pub(crate) async fn complete(
 	store: &Store,
 	tx: &mut Transaction,
 	task: &Task,
+	message: Uuid,
 	report: &mut String,
 ) -> Result<()> {
 	if remote_with(&store.deployment, tx, task.id).await? {
@@ -523,7 +527,28 @@ pub(crate) async fn complete(
 	// clears, placement, and other publications before reading any pending result.
 	let (locked, tenant, space) = Locked::thread_space_in(tx, task.thread_id).await?;
 	let mut locked = locked.with_blobs(blobs);
-	complete_locked(&mut locked, &tenant, space, task, report).await
+	complete_locked(&mut locked, &tenant, space, task, Some(message), report).await
+}
+
+/// The Completion Message that `task` ended with.
+async fn completion_message(tx: &mut Transaction, task: Uuid) -> Result<Option<Uuid>> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let key = Query::select()
+		.column("completion_key")
+		.from("tasks")
+		.and_where(Expr::col("id").eq(Expr::value(task)))
+		.to_owned();
+	crate::database::native::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("messages")
+			.and_where(Expr::col("idempotency_key").in_subquery(key))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await
 }
 
 async fn complete_locked(
@@ -531,6 +556,7 @@ async fn complete_locked(
 	tenant: &str,
 	space: Uuid,
 	task: &Task,
+	message: Option<Uuid>,
 	report: &mut String,
 ) -> Result<()> {
 	let blobs = locked.blob_arc()?;
@@ -598,7 +624,7 @@ async fn complete_locked(
 		None
 	};
 	finish_complete(
-		locked, tenant, space, task, had_pod, layer, waiting, snapshot, report,
+		locked, tenant, space, task, message, had_pod, layer, waiting, snapshot, report,
 	)
 	.await
 }
@@ -667,7 +693,8 @@ pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()
 		return Ok(());
 	}
 	let mut report = String::new();
-	complete_locked(&mut locked, &tenant, space, &task, &mut report).await?;
+	let message = completion_message(locked.tx(), task.id).await?;
+	complete_locked(&mut locked, &tenant, space, &task, message, &mut report).await?;
 	if !report.is_empty() {
 		crate::apps::workspaces::models::Message::extend_completion(
 			&mut **locked.tx(),
@@ -686,6 +713,7 @@ async fn finish_complete(
 	tenant: &str,
 	space: Uuid,
 	task: &Task,
+	message: Option<Uuid>,
 	had_pod: bool,
 	mut layer: Option<TaskLayer>,
 	waiting: Vec<TaskLayer>,
@@ -788,6 +816,7 @@ async fn finish_complete(
 		snapshot.as_ref(),
 		&ancestor,
 		&final_children,
+		message,
 		report,
 	)
 	.await?;

@@ -572,9 +572,9 @@ async fn current_work(
 			.entries
 			.get(task)
 			.is_some_and(|entry| entry.retired.is_none())
-			&& let Some(result) = graph.confirmed_result(message)
+			&& let Some(confirmed) = graph.confirmed_deliverables(message)
 		{
-			current.extend(result.deliverables.iter().copied());
+			current.extend(confirmed);
 		}
 	}
 	Ok(current)
@@ -2657,14 +2657,13 @@ async fn apply_next_group(
 			for (index, dep) in task.dependencies.iter().enumerate() {
 				let handed_over = dep
 					.version
-					.and_then(|message| graph.confirmed_result(message))
-					.map(|result| &result.deliverables);
+					.and_then(|message| graph.confirmed_deliverables(message));
 				if dep.consumed_deliverables.is_empty() {
-					pinned_inputs.extend(handed_over.into_iter().flatten().copied());
+					pinned_inputs.extend(handed_over.into_iter().flatten());
 				} else if !dep
 					.consumed_deliverables
 					.iter()
-					.all(|id| handed_over.is_some_and(|known| known.contains(id)))
+					.all(|id| handed_over.as_ref().is_some_and(|known| known.contains(id)))
 				{
 					violations.push(Violation::new(
 						Rule::Form,

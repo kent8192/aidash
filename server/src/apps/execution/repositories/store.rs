@@ -2872,7 +2872,14 @@ impl Store {
 			};
 		}
 		if !impossible && remote_run_fence.is_none() {
-			super::task_pods::fold::complete(self, tx, &t, &mut completion.text).await?;
+			super::task_pods::fold::complete(
+				self,
+				tx,
+				&t,
+				completion.message_id,
+				&mut completion.text,
+			)
+			.await?;
 		} else if impossible {
 			super::task_pods::stint::park_pending(&mut **tx, &t).await?;
 		}

@@ -9,6 +9,7 @@ ALTER TABLE public.workspace_deliverable_lineage_events
     CHECK (event_kind IN (
         'produced',
         'binding',
+        'handed_over',
         'confirmed_result',
         'consumed_input',
         'derivation',

@@ -499,6 +499,8 @@ pub struct LineageGraph {
 	production_order: BTreeMap<DeliverableId, u64>,
 	next_order: u64,
 	bindings: BTreeMap<DeliverableId, Vec<DeliverableBinding>>,
+	/// What each Message handed over, by the ID of the Message.
+	handed_over: BTreeMap<Uuid, BTreeSet<DeliverableId>>,
 	confirmed_results: BTreeMap<Uuid, ConfirmedResult>,
 	consumptions: Vec<ConsumedInput>,
 	/// Maps a derived deliverable to the already-produced deliverables it was derived from.
@@ -544,6 +546,34 @@ impl LineageGraph {
 		}
 		self.bindings.entry(id).or_default().push(binding);
 		Ok(())
+	}
+
+	/// Record that `message_id` hands over `deliverable_id`. Whoever writes the
+	/// Message says so when it is written; nobody works it out later.
+	pub fn record_handover(
+		&mut self,
+		message_id: Uuid,
+		deliverable_id: DeliverableId,
+	) -> Result<()> {
+		if !self.produced.contains_key(&deliverable_id) {
+			return Err(Error::Invalid(
+				"A Message hands over an unknown DeliverableId".into(),
+			));
+		}
+		self.handed_over
+			.entry(message_id)
+			.or_default()
+			.insert(deliverable_id);
+		Ok(())
+	}
+
+	/// What `message_id` handed over. A completion gains the files of its Fold
+	/// when that Fold lands after it.
+	pub fn handed_over(&self, message_id: Uuid) -> BTreeSet<DeliverableId> {
+		self.handed_over
+			.get(&message_id)
+			.cloned()
+			.unwrap_or_default()
 	}
 
 	pub fn record_confirmed_result(&mut self, result: ConfirmedResult) -> Result<()> {
@@ -1103,6 +1133,15 @@ impl LineageGraph {
 
 	pub fn confirmed_result(&self, message_id: Uuid) -> Option<&ConfirmedResult> {
 		self.confirmed_results.get(&message_id)
+	}
+
+	/// The Deliverables of a confirmed Message, with the files of a Fold that
+	/// landed after the confirmation. `None` when nobody confirmed it.
+	pub fn confirmed_deliverables(&self, message_id: Uuid) -> Option<BTreeSet<DeliverableId>> {
+		let confirmed = self.confirmed_results.get(&message_id)?;
+		let mut deliverables = self.handed_over(message_id);
+		deliverables.extend(&confirmed.deliverables);
+		Some(deliverables)
 	}
 
 	/// Resolve immutable settled Deliverable references directly from the lineage

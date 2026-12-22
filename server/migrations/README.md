@@ -1580,8 +1580,10 @@ by Tenant first, because one database can hold the Home and the executing side
 of a Run in different Tenants. Checks tie each subject to its identifiers and
 its dispositions. `workspaces/0154_task_abandoned_by_run` records which Run and
 which attempt gave a child Task up. `workspaces/0155_deliverable_lineage_taint`
-(after both) creates `workspace_deliverable_lineage_events` and lets a Task name
-the deliverable of a closed Root that it corrects. The raw SQL of 0323 and 0155
+(after both) creates `workspace_deliverable_lineage_events`, adds the nullable
+`deliverable_id` to `channel_attachments`, which names the Deliverable an
+attachment is a copy of, and lets a Task name the deliverable of a closed Root
+that it corrects. The raw SQL of 0323 and 0155
 covers only what Reinhardt has no typed operation for: forced row-level
 security, Tenant policies, identity and expression indexes, partial and
 descending indexes, and `CURRENT_TIMESTAMP` defaults. There is no backfill: a

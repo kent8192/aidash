@@ -32,6 +32,7 @@ const LINEAGE_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0003_0000_7000_8000_0000_
 
 const KIND_PRODUCED: &str = "produced";
 const KIND_BINDING: &str = "binding";
+const KIND_HANDED_OVER: &str = "handed_over";
 const KIND_CONFIRMED_RESULT: &str = "confirmed_result";
 const KIND_CONSUMED_INPUT: &str = "consumed_input";
 const KIND_DERIVATION: &str = "derivation";
@@ -43,6 +44,12 @@ const KIND_WAIVER: &str = "waiver";
 struct DerivationPayload {
 	derived: DeliverableId,
 	inputs: BTreeSet<DeliverableId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HandoverPayload {
+	message_id: Uuid,
+	deliverable_id: DeliverableId,
 }
 
 fn deterministic_event_id(label: &str, value: &impl Serialize) -> Result<Uuid> {
@@ -385,6 +392,10 @@ pub(crate) async fn load_graph_in(
 			KIND_BINDING => {
 				let binding: DeliverableBinding = serde_json::from_value(payload)?;
 				graph.record_binding(binding)?;
+			}
+			KIND_HANDED_OVER => {
+				let handover: HandoverPayload = serde_json::from_value(payload)?;
+				graph.record_handover(handover.message_id, handover.deliverable_id)?;
 			}
 			KIND_CONFIRMED_RESULT => {
 				let result: ConfirmedResult = serde_json::from_value(payload)?;
@@ -949,13 +960,14 @@ pub(crate) struct QueuePass<'a> {
 	pub source_task: Uuid,
 	/// Thread Attachments the Pass names.
 	pub attachments: &'a [Uuid],
-	/// Messages whose files travel with the Pass.
+	/// Messages that travel with the Pass.
 	pub messages: &'a [Uuid],
 	pub is_back: bool,
 }
 
-/// Pin what a Pass handed to an item: the files it carries, or the output so far
-/// of the attempt that passed it when it names none. Each Pass starts a new set
+/// Pin what a Pass handed to an item: what the Messages and files it names hand
+/// over, or the output so far of the attempt that passed it when it names none.
+/// Each Pass starts a new set
 /// of pins, so a corrected reply replaces the input it corrects while the earlier
 /// pins stay in the history.
 pub(crate) async fn record_work_queue_pass_in(
@@ -964,25 +976,18 @@ pub(crate) async fn record_work_queue_pass_in(
 	root_task_id: Uuid,
 	pass: &QueuePass<'_>,
 ) -> Result<()> {
-	let mut carried = outputs::attachments_in(&mut *tx, pass.attachments).await?;
-	for message in pass.messages {
-		carried.extend(outputs::message_attachments_in(&mut *tx, *message).await?);
-	}
-	// A file that already is somebody's Deliverable keeps its identity.
 	let graph = load_graph_in(&mut *tx, tenant, root_task_id).await?;
-	let mut deliverables = BTreeSet::new();
-	carried.retain(|file| match file.known_in(&graph) {
-		Some(id) => {
-			deliverables.insert(id);
-			false
+	let deliverables = if pass.messages.is_empty() && pass.attachments.is_empty() {
+		outputs::handed_over_in(&mut *tx, &graph, pass.source_task).await?
+	} else {
+		let mut named =
+			outputs::carried_in(&mut *tx, tenant, &graph, pass.source_task, pass.attachments)
+				.await?;
+		for message in pass.messages {
+			named.extend(graph.handed_over(*message));
 		}
-		None => true,
-	});
-	deliverables
-		.extend(outputs::record_in(&mut *tx, tenant, pass.source_task, None, &carried).await?);
-	if deliverables.is_empty() {
-		deliverables = outputs::handed_over_in(&mut *tx, &graph, pass.source_task).await?;
-	}
+		named
+	};
 	if deliverables.is_empty() {
 		return Ok(());
 	}

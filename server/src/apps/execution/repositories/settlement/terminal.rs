@@ -893,6 +893,10 @@ pub(crate) async fn end_task_in(
 			)
 			.await?;
 		}
+		if let (Some(id), Some(completion)) = (attempt.id, ending.evidence.completion) {
+			outputs::hand_over_completion_in(&mut *tx, &attempt.tenant, task, id, completion)
+				.await?;
+		}
 		record_in(tx, &attempt.tenant, task.id, &transition).await?;
 	}
 	Ok(ended)

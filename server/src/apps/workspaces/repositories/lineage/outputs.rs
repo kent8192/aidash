@@ -5,12 +5,16 @@
 //! commit finds its own rows and a Node and its Home name the same Deliverable.
 
 use super::{
-	KIND_BINDING, KIND_CONFIRMED_RESULT, KIND_DERIVATION, KIND_PRODUCED, LineageEvent,
-	append_events_in, consumer_keys_in, load_graph_in, owning_root_task_id_of_thread_in,
+	KIND_BINDING, KIND_CONFIRMED_RESULT, KIND_DERIVATION, KIND_HANDED_OVER, KIND_PRODUCED,
+	LineageEvent, append_events_in, consumer_keys_in, load_graph_in,
+	owning_root_task_id_of_thread_in,
 };
 use crate::{
 	Result,
-	apps::execution::repositories::settlement::terminal::attempt_in,
+	apps::{
+		execution::repositories::settlement::terminal::attempt_in,
+		workspaces::{models::ChannelAttachment, repositories::scratch},
+	},
 	database::{native, query_as},
 };
 use aidash_domain::{
@@ -25,7 +29,6 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -46,6 +49,15 @@ pub(crate) enum Place {
 		space_id: Uuid,
 		path: String,
 	},
+	/// A file of the Task's sandbox that it attached to a Thread: the file its
+	/// layer or its Space Base has at `path`, at one more place.
+	Sandbox {
+		space_id: Option<Uuid>,
+		path: String,
+		thread_id: Uuid,
+		attachment_id: Uuid,
+	},
+	/// A Thread Attachment that no Task took from its sandbox.
 	Attachment {
 		thread_id: Uuid,
 		attachment_id: Uuid,
@@ -62,6 +74,14 @@ pub(crate) struct Output {
 }
 
 impl Output {
+	fn outside(version: &OutsideVersion) -> Self {
+		Self {
+			place: Place::Outside(version.clone()),
+			digest: None,
+			bytes: None,
+		}
+	}
+
 	fn id(&self, attempt: AttemptId) -> Result<DeliverableId> {
 		let digest = self.digest.as_deref().unwrap_or_default();
 		let locator = match &self.place {
@@ -70,9 +90,9 @@ impl Output {
 				version,
 				path,
 			} => format!("drive:{drive_id}:{version}:{path}"),
-			Place::TaskLayer { path } | Place::SpaceBase { path, .. } => {
-				layer_locator(digest, path)
-			}
+			Place::TaskLayer { path }
+			| Place::SpaceBase { path, .. }
+			| Place::Sandbox { path, .. } => layer_locator(digest, path),
 			Place::Attachment { attachment_id, .. } => format!("attachment:{attachment_id}"),
 			Place::Outside(version) => format!("outside:{}", serde_json::to_string(version)?),
 		};
@@ -86,7 +106,7 @@ impl Output {
 			task.to_string(),
 			match &self.place {
 				Place::Drive { .. } => DeliverableKind::DriveFile,
-				Place::TaskLayer { .. } | Place::SpaceBase { .. } => {
+				Place::TaskLayer { .. } | Place::SpaceBase { .. } | Place::Sandbox { .. } => {
 					DeliverableKind::TaskLayerOutput
 				}
 				Place::Attachment { .. } => DeliverableKind::ThreadAttachment,
@@ -98,22 +118,6 @@ impl Output {
 				.transpose()?,
 			self.bytes,
 		)?)
-	}
-
-	/// The Deliverable a Thread Attachment already is in `graph`.
-	pub(crate) fn known_in(&self, graph: &LineageGraph) -> Option<DeliverableId> {
-		let Place::Attachment { attachment_id, .. } = &self.place else {
-			return None;
-		};
-		graph.produced().keys().copied().find(|id| {
-			graph.bindings_for(*id).iter().any(|binding| {
-				matches!(
-					binding,
-					DeliverableBinding::ThreadAttachment { attachment_id: bound, .. }
-						if bound == attachment_id
-				)
-			})
-		})
 	}
 
 	/// The Deliverables of `attempt` that hold the same content of the same file
@@ -133,7 +137,9 @@ impl Output {
 		};
 		// A Task Layer file has no binding of its own; its ID names its path.
 		let (path, commit) = match &self.place {
-			Place::TaskLayer { path } | Place::SpaceBase { path, .. } => {
+			Place::TaskLayer { path }
+			| Place::SpaceBase { path, .. }
+			| Place::Sandbox { path, .. } => {
 				if let Some(id) = layer_file(path) {
 					return BTreeSet::from([id]);
 				}
@@ -181,7 +187,32 @@ impl Output {
 				fitting.entry(added).or_default().insert(made.id());
 			}
 		}
-		fitting.into_values().next().unwrap_or_default()
+		if let Some(own) = fitting.into_values().next() {
+			return own;
+		}
+		// A file the Task did not change is the one its Space Base holds.
+		let Place::Sandbox {
+			space_id: Some(space),
+			path,
+			..
+		} = &self.place
+		else {
+			return BTreeSet::new();
+		};
+		graph
+			.produced()
+			.keys()
+			.copied()
+			.filter(|id| {
+				graph.bindings_for(*id).iter().any(|binding| {
+					matches!(
+						binding,
+						DeliverableBinding::SpaceFile { space_id, path: at, digest: held, .. }
+							if space_id == space && at == path && held.as_str() == digest
+					)
+				})
+			})
+			.collect()
 	}
 
 	/// The location, when the commit that made the output already fixed one.
@@ -209,6 +240,11 @@ impl Output {
 			Place::Attachment {
 				thread_id,
 				attachment_id,
+			}
+			| Place::Sandbox {
+				thread_id,
+				attachment_id,
+				..
 			} => Some(DeliverableBinding::ThreadAttachment {
 				deliverable_id,
 				thread_id: *thread_id,
@@ -427,7 +463,9 @@ pub(crate) async fn record_in(
 		let produced = output.produced(attempt, task.id)?;
 		let id = produced.id();
 		let from_children: BTreeSet<DeliverableId> = match &output.place {
-			Place::TaskLayer { path } | Place::SpaceBase { path, .. } => folded
+			Place::TaskLayer { path }
+			| Place::SpaceBase { path, .. }
+			| Place::Sandbox { path, .. } => folded
 				.get(path.as_str())
 				.into_iter()
 				.flatten()
@@ -435,20 +473,30 @@ pub(crate) async fn record_in(
 				.collect(),
 			_ => BTreeSet::new(),
 		};
-		if graph.produced().contains_key(&id) {
-			ids.push(id);
-			continue;
-		}
 		// The same file at another place is the same Deliverable: a correction of
 		// the published version then reaches whoever used it elsewhere.
 		let same = output.same_file(&graph, attempt);
-		if same.len() == 1
-			&& let Some(known) = same.first().copied()
-			&& (from_children.is_empty()
+		let known = if graph.produced().contains_key(&id) {
+			Some(id)
+		} else {
+			same.first().copied().filter(|_| same.len() == 1)
+		};
+		let from_children: BTreeSet<DeliverableId> = match known {
+			Some(known) => {
+				let made_from: BTreeSet<_> = graph.derived_from(known).collect();
+				from_children.difference(&made_from).copied().collect()
+			}
+			None => from_children,
+		};
+		let linked = known.is_none_or(|known| {
+			from_children.is_empty()
 				|| graph
 					.record_derivation(known, from_children.clone())
-					.is_ok())
-		{
+					.is_ok()
+		});
+		// What was made before the child's file cannot come from it. Its own ID
+		// stands; another place of it becomes an output of its own.
+		if let Some(known) = known.filter(|known| linked || *known == id) {
 			ids.push(known);
 			let made = graph.produced()[&known].clone();
 			if let Some(binding) = output.binding(&made)
@@ -461,7 +509,7 @@ pub(crate) async fn record_in(
 				)?);
 				graph.record_binding(binding)?;
 			}
-			if !from_children.is_empty() {
+			if linked && !from_children.is_empty() {
 				let derivation = super::DerivationPayload {
 					derived: known,
 					inputs: from_children,
@@ -490,17 +538,6 @@ pub(crate) async fn record_in(
 		from.extend(from_children);
 		// A copy of several published files is wrong when one of them is.
 		from.extend(same);
-		if matches!(output.place, Place::Attachment { .. }) {
-			// An attachment is a snapshot of a file the attempt may have
-			// committed before.
-			from.extend(
-				graph
-					.produced_by(attempt)
-					.into_iter()
-					.filter(|made| made.id() != id && made.digest() == produced.digest())
-					.map(ProducedDeliverable::id),
-			);
-		}
 		if !from.is_empty() {
 			graph.record_derivation(id, from.clone())?;
 			let derivation = super::DerivationPayload {
@@ -608,53 +645,53 @@ pub(crate) async fn record_completion_in(
 	run: Option<Uuid>,
 	completion: &Completion,
 ) -> Result<()> {
-	let mut outputs = attachments_in(&mut *tx, &completion.attachments).await?;
+	// An attachment that names its Deliverable was recorded when it was made.
+	let mut outputs: Vec<Output> = attached_in(&mut *tx, &completion.attachments)
+		.await?
+		.into_iter()
+		.filter(|file| file.deliverable.is_none())
+		.map(|file| file.output)
+		.collect();
+	let unnamed = outputs.len();
 	outputs.extend(
 		completion
 			.deliverable
 			.outside_versions
 			.iter()
-			.map(|version| Output {
-				place: Place::Outside(version.clone()),
-				digest: None,
-				bytes: None,
-			}),
+			.map(Output::outside),
 	);
-	record_in(tx, tenant, task, run, &outputs).await?;
+	let ids = record_in(&mut *tx, tenant, task, run, &outputs).await?;
+	for (output, id) in outputs[..unnamed].iter().zip(ids) {
+		if let Place::Attachment { attachment_id, .. } = &output.place {
+			ChannelAttachment::set_deliverable_in(&mut *tx, *attachment_id, id).await?;
+		}
+	}
 	Ok(())
 }
 
-pub(crate) async fn attachments_in(
-	tx: &mut dyn TransactionExecutor,
-	ids: &[Uuid],
-) -> Result<Vec<Output>> {
+/// A Thread Attachment and the Deliverable its row names.
+struct Attached {
+	output: Output,
+	deliverable: Option<DeliverableId>,
+}
+
+impl Attached {
+	/// The Deliverable this file is in `graph`.
+	fn known_in(&self, graph: &LineageGraph) -> Option<DeliverableId> {
+		self.deliverable
+			.filter(|id| graph.produced().contains_key(id))
+	}
+}
+
+async fn attached_in(tx: &mut dyn TransactionExecutor, ids: &[Uuid]) -> Result<Vec<Attached>> {
 	if ids.is_empty() {
 		return Ok(Vec::new());
 	}
-	attachments_where(
-		tx,
-		Expr::col("id").is_in(ids.iter().copied().map(Expr::value)),
-	)
-	.await
-}
-
-/// The files of one Message.
-pub(crate) async fn message_attachments_in(
-	tx: &mut dyn TransactionExecutor,
-	message: Uuid,
-) -> Result<Vec<Output>> {
-	attachments_where(tx, Expr::col("message_id").eq(Expr::value(message))).await
-}
-
-async fn attachments_where(
-	tx: &mut dyn TransactionExecutor,
-	which: reinhardt::query::SimpleExpr,
-) -> Result<Vec<Output>> {
 	native::query(
 		&Query::select()
-			.columns(["id", "thread_id", "sha256", "size_bytes"].map(Alias::new))
+			.columns(["id", "thread_id", "sha256", "size_bytes", "deliverable_id"].map(Alias::new))
 			.from(Alias::new("channel_attachments"))
-			.and_where(which)
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -662,16 +699,92 @@ async fn attachments_where(
 	.await?
 	.into_iter()
 	.map(|row| {
-		Ok(Output {
-			place: Place::Attachment {
-				thread_id: row.try_get("thread_id")?,
-				attachment_id: row.try_get("id")?,
+		Ok(Attached {
+			output: Output {
+				place: Place::Attachment {
+					thread_id: row.try_get("thread_id")?,
+					attachment_id: row.try_get("id")?,
+				},
+				digest: Some(row.try_get("sha256")?),
+				bytes: u64::try_from(row.try_get::<i64>("size_bytes")?).ok(),
 			},
-			digest: Some(row.try_get("sha256")?),
-			bytes: u64::try_from(row.try_get::<i64>("size_bytes")?).ok(),
+			deliverable: row
+				.try_get::<Option<Uuid>>("deliverable_id")?
+				.map(DeliverableId::from_uuid),
 		})
 	})
 	.collect()
+}
+
+/// A file a Task took from its sandbox to attach it to a Thread.
+pub(crate) struct AttachedFile<'a> {
+	pub task: Uuid,
+	/// The Run that attached it, when it runs on this Node.
+	pub run: Option<Uuid>,
+	/// The path in the sandbox, which names the file apart from equal ones.
+	pub path: &'a str,
+	pub digest: &'a str,
+	pub bytes: u64,
+	pub thread: Uuid,
+	pub attachment: Uuid,
+}
+
+/// Give a new Thread Attachment the Deliverable it is a copy of, while the path
+/// it was taken from is known. The row keeps it, and so does every copy.
+pub(crate) async fn record_attached_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	file: &AttachedFile<'_>,
+) -> Result<()> {
+	let Some(task) = local_task(&mut *tx, file.task).await? else {
+		return Ok(());
+	};
+	let space_id = match scratch::thread_space_id(&mut *tx, tenant, task.thread_id).await {
+		Ok(id) => Some(id),
+		Err(crate::Error::NotFound(_)) => None,
+		Err(error) => return Err(error),
+	};
+	let output = Output {
+		place: Place::Sandbox {
+			space_id,
+			path: file.path.to_owned(),
+			thread_id: file.thread,
+			attachment_id: file.attachment,
+		},
+		digest: Some(file.digest.to_owned()),
+		bytes: Some(file.bytes),
+	};
+	let ids = record_in(&mut *tx, tenant, task.id, file.run, &[output]).await?;
+	match ids.first() {
+		Some(id) => ChannelAttachment::set_deliverable_in(tx, file.attachment, *id).await,
+		None => Ok(()),
+	}
+}
+
+/// The Deliverables of the attachments that `task` passes on. One that no Task
+/// made becomes the output of `task`, which vouches for it from now on.
+pub(crate) async fn carried_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	graph: &LineageGraph,
+	task: Uuid,
+	attachments: &[Uuid],
+) -> Result<BTreeSet<DeliverableId>> {
+	let mut carried = BTreeSet::new();
+	for file in attached_in(&mut *tx, attachments).await? {
+		if let Some(known) = file.known_in(graph) {
+			carried.insert(known);
+			continue;
+		}
+		let Place::Attachment { attachment_id, .. } = file.output.place else {
+			continue;
+		};
+		for id in record_in(&mut *tx, tenant, task, None, &[file.output]).await? {
+			ChannelAttachment::set_deliverable_in(&mut *tx, attachment_id, id).await?;
+			carried.insert(id);
+		}
+	}
+	Ok(carried)
 }
 
 /// The Tasks in which the Participants of an Item Task work.
@@ -716,47 +829,219 @@ pub(crate) async fn handed_over_in(
 		.collect())
 }
 
-/// What `message` hands over of the work of `attempt`. A completion hands over
-/// all of it. An earlier Message that carries files hands over those files, which
-/// the caller resolves; one without files can only be about what existed when it
-/// was written.
-async fn written_about_in(
+/// The Drive files of `attempt` that `text` writes out by their whole path, each
+/// in the newest version the attempt committed.
+fn named_in(graph: &LineageGraph, attempt: AttemptId, text: &str) -> Vec<DeliverableId> {
+	let mut newest: BTreeMap<(Uuid, &str), (i64, DeliverableId)> = BTreeMap::new();
+	for made in graph.produced_by(attempt) {
+		for binding in graph.bindings_for(made.id()) {
+			if let DeliverableBinding::DriveVersion {
+				drive_id,
+				version,
+				normalized_path,
+				..
+			} = binding && names(text, normalized_path)
+			{
+				let known = newest
+					.entry((*drive_id, normalized_path.as_str()))
+					.or_insert((*version, made.id()));
+				if *version > known.0 {
+					*known = (*version, made.id());
+				}
+			}
+		}
+	}
+	newest.into_values().map(|(_, id)| id).collect()
+}
+
+/// Whether `text` writes `path` out. A longer path or name around it is another
+/// file. Text in a script without spaces may touch the path.
+fn names(text: &str, path: &str) -> bool {
+	let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/');
+	text.match_indices(path).any(|(at, _)| {
+		let before = text[..at].chars().next_back();
+		let mut after = text[at + path.len()..].chars();
+		let next = after.next();
+		!before.is_some_and(|c| part(c) || c == '.')
+			&& !next.is_some_and(|c| {
+				part(c) || (c == '.' && after.next().is_some_and(|c| c.is_ascii_alphanumeric()))
+			})
+	})
+}
+
+/// Write down that `message` hands `deliverables` over, in the transaction that
+/// creates the Message or lands its Fold. Every later reader uses this set.
+async fn hand_over_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root: Uuid,
-	graph: &LineageGraph,
-	message: &Message,
-	attempt: AttemptId,
-) -> Result<BTreeSet<DeliverableId>> {
-	let made: BTreeSet<DeliverableId> = graph
-		.produced_by(attempt)
+	message: Uuid,
+	deliverables: impl IntoIterator<Item = DeliverableId>,
+) -> Result<()> {
+	let events = deliverables
 		.into_iter()
-		.map(ProducedDeliverable::id)
-		.collect();
-	if message.completion.is_some() || made.is_empty() {
-		return Ok(made);
-	}
-	let existed: Vec<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("deliverable_id"))
-			.from(Alias::new("workspace_deliverable_lineage_events"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("root_task_id").eq(Expr::value(root)))
-			.and_where(Expr::col("event_kind").eq(Expr::value(KIND_PRODUCED)))
-			.and_where(Expr::col("created_at").lte(Expr::value(message.created_at)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(tx)
-	.await?;
-	let existed: BTreeSet<Uuid> = existed.into_iter().collect();
-	Ok(made
-		.into_iter()
-		.filter(|id| existed.contains(&id.as_uuid()))
-		.collect())
+		.map(|deliverable_id| {
+			LineageEvent::new(
+				KIND_HANDED_OVER,
+				message,
+				Some(deliverable_id),
+				&super::HandoverPayload {
+					message_id: message,
+					deliverable_id,
+				},
+			)
+		})
+		.collect::<Result<Vec<_>>>()?;
+	append_events_in(tx, tenant, root, events).await
 }
 
-/// The Deliverables a Message stands for: the set fixed by its confirmation, or
-/// what the attempt that wrote it handed over with it.
+/// Hand over the Drive files that a new Message of `run` names. Its attachments
+/// follow with [`hand_over_attachments_in`]. A Message that names nothing hands
+/// nothing over: what else the Run made is not its subject.
+pub(crate) async fn hand_over_named_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	message: &Message,
+	run: Uuid,
+) -> Result<()> {
+	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, message.thread_id).await?
+	else {
+		return Ok(());
+	};
+	let graph = load_graph_in(&mut *tx, tenant, root).await?;
+	if graph.produced().is_empty() {
+		return Ok(());
+	}
+	let task: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("task_id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	let Some(task) = task else {
+		return Ok(());
+	};
+	let Some(task) = local_task(&mut *tx, task).await? else {
+		return Ok(());
+	};
+	let Some(attempt) = attempt_in(&mut *tx, &task, Some(run)).await?.id() else {
+		return Ok(());
+	};
+	let named = named_in(&graph, attempt, &message.content);
+	hand_over_in(tx, tenant, root, message.id, named).await
+}
+
+/// Hand over `attachments`, which were just linked to `message` of `thread`. A
+/// copy is one more place of the Deliverable its row names. A file no Task made,
+/// such as an upload of a person, is no Deliverable.
+pub(crate) async fn hand_over_attachments_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+	message: Uuid,
+	attachments: &[Uuid],
+) -> Result<()> {
+	let mut files = attached_in(&mut *tx, attachments).await?;
+	files.retain(|file| file.deliverable.is_some());
+	if files.is_empty() {
+		return Ok(());
+	}
+	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, thread).await? else {
+		return Ok(());
+	};
+	let graph = load_graph_in(&mut *tx, tenant, root).await?;
+	let mut handed = Vec::with_capacity(files.len());
+	let mut events = Vec::new();
+	for file in files {
+		let Some(made) = file.deliverable.and_then(|id| graph.produced().get(&id)) else {
+			continue;
+		};
+		if let Some(binding) = file.output.binding(made)
+			&& !graph.bindings_for(made.id()).contains(&binding)
+		{
+			events.push(LineageEvent::of_content(
+				KIND_BINDING,
+				Some(made.id()),
+				&binding,
+			)?);
+		}
+		handed.push(made.id());
+	}
+	append_events_in(&mut *tx, tenant, root, events).await?;
+	hand_over_in(tx, tenant, root, message, handed).await
+}
+
+/// Hand over what a Completion Message publishes: its attachments, its Drive and
+/// Outside Versions and, for an Item Task, the result of the item. The Fold adds
+/// the files of the Task Layer itself.
+pub(crate) async fn hand_over_completion_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: &Task,
+	attempt: AttemptId,
+	completion: &Completion,
+) -> Result<()> {
+	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, task.thread_id).await?
+	else {
+		return Ok(());
+	};
+	let graph = load_graph_in(&mut *tx, tenant, root).await?;
+	let mut handed: BTreeSet<DeliverableId> = attached_in(&mut *tx, &completion.attachments)
+		.await?
+		.iter()
+		.filter_map(|file| file.known_in(&graph))
+		.collect();
+	for version in &completion.deliverable.outside_versions {
+		handed.insert(Output::outside(version).id(attempt)?);
+	}
+	handed.insert(DeliverableId::of_output(attempt, ITEM_RESULT));
+	handed.retain(|id| graph.produced().contains_key(id));
+	let published = |binding: &DeliverableBinding| {
+		matches!(
+			binding,
+			DeliverableBinding::DriveVersion { drive_id, version, normalized_path, .. }
+				if completion.deliverable.drive_versions.iter().any(|published| {
+					published.drive_id == *drive_id
+						&& published.version == *version
+						&& published.paths.contains(normalized_path)
+				})
+		)
+	};
+	if !completion.deliverable.drive_versions.is_empty() {
+		handed.extend(
+			graph
+				.produced()
+				.keys()
+				.filter(|id| graph.bindings_for(**id).iter().any(published)),
+		);
+	}
+	hand_over_in(tx, tenant, root, completion.message_id, handed).await
+}
+
+/// Record the files that the Fold of `task` published and hand them over with
+/// its completion, which may have been written before.
+pub(crate) async fn record_published_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: &Task,
+	message: Option<Uuid>,
+	files: &[Output],
+) -> Result<()> {
+	let ids = record_in(&mut *tx, tenant, task.id, None, files).await?;
+	let Some(message) = message else {
+		return Ok(());
+	};
+	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, task.thread_id).await?
+	else {
+		return Ok(());
+	};
+	hand_over_in(tx, tenant, root, message, ids).await
+}
+
+/// The Deliverables `message` stands for, as it was written.
 pub(crate) async fn handed_over_by_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -766,38 +1051,12 @@ pub(crate) async fn handed_over_by_in(
 	else {
 		return Ok(BTreeSet::new());
 	};
-	let graph = load_graph_in(&mut *tx, tenant, root).await?;
-	if let Some(confirmed) = graph.confirmed_result(message.id) {
-		return Ok(confirmed.deliverables.clone());
-	}
-	let Some((_, attempt)) = producer_in(&mut *tx, message).await? else {
-		return Ok(BTreeSet::new());
-	};
-	if message.completion.is_none() {
-		let attached = message_attachments_in(&mut *tx, message.id).await?;
-		if !attached.is_empty() {
-			// A file nobody recorded yet stands for the output it is a copy of.
-			let made = graph.produced_by(attempt);
-			return Ok(attached
-				.iter()
-				.flat_map(|file| match file.known_in(&graph) {
-					Some(id) => vec![id],
-					None => made
-						.iter()
-						.filter(|made| {
-							made.digest().map(Sha256Digest::as_str) == file.digest.as_deref()
-						})
-						.map(|made| made.id())
-						.collect(),
-				})
-				.collect());
-		}
-	}
-	written_about_in(tx, tenant, root, &graph, message, attempt).await
+	let graph = load_graph_in(tx, tenant, root).await?;
+	Ok(graph.handed_over(message.id))
 }
 
-/// Fix which Deliverables a confirmed Message hands over. The first confirmation
-/// decides; a later one of the same Message changes nothing.
+/// Record who confirmed a Message, with what it handed over until then. The
+/// first confirmation counts; a later one of the same Message changes nothing.
 pub(crate) async fn confirm_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -812,91 +1071,13 @@ pub(crate) async fn confirm_in(
 	if graph.confirmed_result(message.id).is_some() {
 		return Ok(());
 	}
-	let deliverables = match producer_in(&mut *tx, message).await? {
-		Some((task, attempt)) => {
-			// A Message that is no completion can carry files of its own.
-			let attached = match &message.completion {
-				Some(_) => Vec::new(),
-				None => message_attachments_in(&mut *tx, message.id).await?,
-			};
-			if attached.is_empty() {
-				written_about_in(&mut *tx, tenant, root, &graph, message, attempt).await?
-			} else {
-				let (known, new): (Vec<_>, Vec<_>) = attached
-					.into_iter()
-					.partition(|file| file.known_in(&graph).is_some());
-				let mut ids: BTreeSet<DeliverableId> = known
-					.iter()
-					.filter_map(|file| file.known_in(&graph))
-					.collect();
-				ids.extend(record_in(&mut *tx, tenant, task, message.run_id, &new).await?);
-				ids
-			}
-		}
-		None => BTreeSet::new(),
-	};
 	let result = ConfirmedResult {
 		message_id: message.id,
 		confirmed_by: confirmed_by.to_owned(),
-		deliverables,
+		deliverables: graph.handed_over(message.id),
 	};
 	let event = LineageEvent::new(KIND_CONFIRMED_RESULT, message.id, None, &result)?;
 	append_events_in(tx, tenant, root, vec![event]).await
-}
-
-/// The Task behind a Message and the attempt that wrote it. A completion names
-/// its attempt through its ID, so a later resume does not change the answer.
-async fn producer_in(
-	tx: &mut dyn TransactionExecutor,
-	message: &Message,
-) -> Result<Option<(Uuid, AttemptId)>> {
-	let task = match (&message.completion, message.run_id) {
-		(Some(completion), _) => Some(completion.task_id),
-		(None, Some(run)) => {
-			native::query_scalar(
-				&Query::select()
-					.column(Alias::new("task_id"))
-					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("id").eq(Expr::value(run)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut *tx)
-			.await?
-		}
-		(None, None) => None,
-	};
-	let Some(task) = task else {
-		return Ok(None);
-	};
-	if message.completion.is_some()
-		&& let Some(run) = message.run_id
-	{
-		let context: Option<Value> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("context"))
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		let last = context
-			.and_then(|context| context["completion_attempt"].as_u64())
-			.and_then(|attempt| u32::try_from(attempt).ok())
-			.unwrap_or_default();
-		if let Some(attempt) = (0..=last).rev().find(|attempt| {
-			Completion::message_id(task, &Completion::run_key(run, *attempt)) == message.id
-		}) {
-			return Ok(Some((task, AttemptId::for_run(run, attempt))));
-		}
-	}
-	let Some(row) = local_task(&mut *tx, task).await? else {
-		return Ok(None);
-	};
-	Ok(attempt_in(tx, &row, message.run_id)
-		.await?
-		.id()
-		.map(|attempt| (task, attempt)))
 }
 
 /// What the settlement of `attempt` lists as its output.

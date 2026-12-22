@@ -43,6 +43,12 @@ pub(super) fn migration() -> Migration {
 				include_str!("sql/backward/0155_deliverable_lineage_taint.sql").into(),
 			),
 		})
+		// The Deliverable a Thread Attachment is a copy of (ADR 0253 Section 3).
+		.add_operation(Operation::AddColumn {
+			table: "channel_attachments".into(),
+			column: ColumnDefinition::new("deliverable_id", FieldType::Uuid),
+			mysql_options: None,
+		})
 		// Admit the closed-Root correction directive object alongside
 		// `corrects_deliverable` (ADR 0173, ADR 0253, #1510).
 		.add_operation(Operation::DropConstraintDefinition {
