@@ -2270,13 +2270,9 @@ TASK_MUX_RE = re.compile(
     r"|\.\s*(?:buffered|buffer_unordered|for_each_concurrent|try_for_each_concurrent)\s*\("
 )
 # What follows a function's path when it is called: its arguments, or the start
-# of its type arguments. Those may hold any type, `[u8; 32]` too, so nothing
-# after `<` is read.
+# of its type arguments when it is passed on. Those of a call are blanked before
+# any pattern runs: see `_blank_type_args`.
 _TASK_CALL_RE = r"\s*(?:\(|::\s*<)"
-# The type arguments between a type and its function, brackets included.
-_TASK_TYPE_ARGS_RE = (
-    r"(?:::\s*<(?:[^;{}\[\]]|\[(?:[^\[\]]|\[[^\[\]]*\])*\]|\{[^{}]*\})*?>\s*)?"
-)
 _TASK_SPAWN_NAME_RE = r"spawn(?:_local)?(?:_on)?"
 _TASK_SPAWN_RE = _TASK_SPAWN_NAME_RE + _TASK_CALL_RE
 # `JoinSet` and `Handle` stand for every local name of the two types: see
@@ -2285,7 +2281,7 @@ TASK_RAW_SPAWN_RE = (
     r"\btokio\s*::\s*(?:task\s*::\s*)?" + _TASK_SPAWN_RE
     + r"|\b(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*(?:(?:try_)?current\s*\(\s*\)\s*\.\s*)?"
     + _TASK_SPAWN_RE
-    + r"|\bJoinSet\s*" + _TASK_TYPE_ARGS_RE + r"::\s*" + _TASK_SPAWN_RE
+    + r"|\bJoinSet\s*::\s*" + _TASK_SPAWN_RE
 )
 _TASK_BORROW_RE = r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?"
 _TASK_LOCK_WRAPPER_RE = (
@@ -2369,12 +2365,10 @@ TASK_POOL_FN_RE = re.compile(
     r"|\blet\s+(\w+)\s*=\s*(?:async\s+)?(?:move\s+)?\|[^|]*\|)"
     r"\s*->\s*(?:" + _TASK_PATH_RE + r"(?:Result|Option)\s*<\s*)?" + _TASK_PATH_RE + r"Pool\b"
 )
-_TASK_ARGS_RE = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
-# From a call that returns a pool to the `begin` at the end of the same chain.
-_TASK_BEGIN_CHAIN_RE = (
-    r"\s*" + _TASK_ARGS_RE
-    + r"(?:\s*\?|\s*\.\s*await\b|\s*\.\s*\w+\s*" + _TASK_ARGS_RE + r")*?" + _TASK_BEGIN_RE
-)
+# One step of a method chain up to its arguments, if it has any.
+_TASK_CHAIN_STEP_RE = re.compile(r"\s*(?:\?|\.\s*await\b|\.\s*(\w+)\s*(?=\())")
+_TASK_TURBOFISH_RE = re.compile(r"::\s*(?=<)")
+_TASK_CLOSING = {"(": ")", "[": "]", "{": "}", "<": ">"}
 TASK_USE_RE = re.compile(r"\b(pub(?:\s*\([^)]*\))?\s+)?use\s+(?:::\s*)?([^;]+);")
 TASK_MUX_MACROS = frozenset({"select", "join", "try_join"})
 TASK_MUX_FUNCTIONS = frozenset(
@@ -2613,6 +2607,75 @@ def _line_comments_outside_tests(raw, wo_unstripped):
     return comments
 
 
+def _bracket_end(text, start):
+    """Return the offset after the bracket that closes the one at `start`, or None.
+
+    `<` and `>` are brackets only in types. In a block or the length of an array
+    they compare or shift, and `->` belongs to a function type.
+    """
+    # Each open bracket with whether what it holds is a type.
+    stack = [(_TASK_CLOSING[text[start]], text[start] == "<")]
+    i = start + 1
+    while i < len(text):
+        ch = text[i]
+        in_type = stack[-1][1]
+        if ch == "-" and text[i + 1 : i + 2] == ">":
+            i += 2
+            continue
+        if ch in "([{" or (ch == "<" and in_type):
+            stack.append((_TASK_CLOSING[ch], in_type and ch != "{"))
+        elif ch in ")]}" or (ch == ">" and in_type):
+            if stack.pop()[0] != ch:
+                return None
+            if not stack:
+                return i + 1
+        elif ch == ";" and in_type and stack[-1][0] == "]":
+            stack[-1] = ("]", False)
+        i += 1
+    return None
+
+
+def _blank_type_args(text):
+    """Replace the `::<...>` before a call or a further path segment with spaces.
+
+    `JoinSet::<[u8; 4]>::spawn(` and `open::<Postgres>(` then read like the plain
+    forms, however deep the types nest. Offsets and lines stay.
+    """
+    out, at = [], 0
+    for match in _TASK_TURBOFISH_RE.finditer(text):
+        if match.start() < at:
+            continue
+        end = _bracket_end(text, match.end())
+        if end is None or not re.match(r"\s*(?:\(|::)", text[end:end + 200]):
+            continue
+        out.append(text[at : match.start()])
+        out.append(re.sub(r"[^\n]", " ", text[match.start() : end]))
+        at = end
+    return "".join(out) + text[at:]
+
+
+def _task_begin_chain_end(text, at):
+    """Follow a call's arguments at `at` and its method chain to a `.begin(`.
+
+    Return the offset after that `(`, or None when the chain has no `begin`.
+    """
+    while text[at : at + 1].isspace():
+        at += 1
+    if text[at : at + 1] != "(":
+        return None
+    at = _bracket_end(text, at)
+    while at is not None:
+        step = _TASK_CHAIN_STEP_RE.match(text, at)
+        if not step:
+            return None
+        at = step.end()
+        if step.group(1) == "begin":
+            return at + 1
+        if step.group(1):
+            at = _bracket_end(text, at)
+    return None
+
+
 def _task_isolation_import_hits(wo):
     """Return (extra hits, `use` spans): names that an import renames or shortens.
 
@@ -2676,6 +2739,7 @@ def _task_type_re(pattern, wo):
 
 def _scan_task_isolation_hits(wo):
     """Return {(site, kind): [(line, snippet), ...]} for one test-stripped Rust file."""
+    wo = _blank_type_args(wo)
     raw_hits, use_spans = _task_isolation_import_hits(wo)
     for match in TASK_MUX_RE.finditer(wo):
         raw_hits.append(("mux", match.start(), re.sub(r"\s+", " ", match.group(0))))
@@ -2727,10 +2791,11 @@ def _scan_task_isolation_hits(wo):
         pools |= {m.group(1) for m in from_fn.finditer(wo)}
     # A pool that the chain which opens it never names.
     heads = [re.escape(name) for name in sorted(pool_fns)] + [r"Pool\s*::\s*\w+"]
-    for match in re.finditer(r"\b(?:" + "|".join(heads) + r")" + _TASK_BEGIN_CHAIN_RE, wo):
-        if match.end() not in begin_ends:
-            begin_ends.add(match.end())
-            raw_hits.append(("tx-owner", match.start(), re.sub(r"\s+", " ", match.group(0))))
+    for match in re.finditer(r"\b(?:" + "|".join(heads) + r")\b", wo):
+        end = _task_begin_chain_end(wo, match.end())
+        if end is not None and end not in begin_ends:
+            begin_ends.add(end)
+            raw_hits.append(("tx-owner", match.start(), re.sub(r"\s+", " ", wo[match.start() : end])))
     if pools:
         begin_re = re.compile(
             r"\b(?:self\s*\.\s*)?(?:" + "|".join(sorted(map(re.escape, pools))) + r")" + _TASK_BEGIN_RE

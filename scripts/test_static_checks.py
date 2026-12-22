@@ -2147,7 +2147,13 @@ class TaskIsolationTests(unittest.TestCase):
             "  open(&source).await?.begin(&scope).await?;\n"
             "  self.control(&owner).await.map_err(Error::from)?.begin(&scope).await?;\n"
             "  Pool::begin(&source, &scope).await?;\n"
+            "  connected::<Postgres>().await?.begin(&scope).await?;\n"
+            "  let typed = connected::<Wire<[[u8; 2]; 2]>>().await?;\n"
+            "  typed.begin(&scope).await?;\n"
+            "  open(&url(&host(&name(&id())))).await?.begin(&scope).await?;\n"
+            "  let label = connected::<Postgres>().await?.label();\n"
             "}\n"
+            "async fn connected<T>() -> Result<Pool> { todo!() }\n"
             "impl Routes {\n"
             "  pub async fn control(&self, owner: &Placement) -> Result<Pool> { todo!() }\n"
             "}\n",
@@ -2160,9 +2166,9 @@ class TaskIsolationTests(unittest.TestCase):
             "}\n",
         )
         joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
-        for line in (5, 6, 7, 9, 11, 13, 14, 15, 17, 19, 20, 21, 22):
+        for line in (5, 6, 7, 9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 23, 25, 26):
             self.assertIn(f"copy.rs:{line}: forbidden tx-owner", joined)
-        self.assertEqual(joined.count("forbidden tx-owner"), 13)
+        self.assertEqual(joined.count("forbidden tx-owner"), 16)
         self.assertNotIn("ports.rs", joined)
 
     def test_rejects_spawns_through_type_aliases_and_type_arguments(self):
@@ -2190,12 +2196,20 @@ class TaskIsolationTests(unittest.TestCase):
             "  tokio::task::spawn_blocking::<_, ()>(|| ()).await;\n"
             "  tokio::spawn::<std::future::Ready<[u8; 32]>>(std::future::ready([0u8; 32]));\n"
             "  tokio::task::JoinSet::<[[u8; 4]; 2]>::spawn(&mut own, async {});\n"
+            "  Jobs::<[[[u8; 2]; 2]; 2]>::spawn(&mut own, async {});\n"
+            "  Jobs::<Box<[Box<[Box<[u8]>]>]>>::spawn(&mut own, async {});\n"
+            "  Jobs::<fn([u8; 1 << 2]) -> Vec<[u8; { 2 >> 1 }]>>::spawn(&mut own, async {});\n"
+            "  Jobs::<\n"
+            "    Result<Vec<[(); N]>, Error>,\n"
+            "  >::spawn(&mut own, async {});\n"
+            "  Jobs::<[[[u8; 2]; 2]; 2]>::len(&own);\n"
+            "  futures.for_each(tokio::spawn::<Boxed<()>>);\n"
             "}\n",
         )
         joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
-        for line in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20):
+        for line in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23, 24, 28):
             self.assertIn(f"aliased.rs:{line}: forbidden raw-spawn", joined)
-        self.assertEqual(joined.count("forbidden raw-spawn"), 13)
+        self.assertEqual(joined.count("forbidden raw-spawn"), 18)
 
     def test_rejects_locked_and_borrowed_joinset_field_spawns(self):
         tree = Tree()
