@@ -1,10 +1,10 @@
 # Reports Built Without a Model as a Tenant App
 
-Decided across grilling sessions from 2026-11-18 to 2026-12-12 and revised on 2026-12-16 (umbrella Issue #1654; #1868 decisions 1 to 22). Teams running many Agents need one glance showing what waits on them, what stopped, what each Duty finished, spend, and whether work moves their KGIs and KPIs. Rather than adding a core Report feature, dedicated subscription tables, or a mail renderer, Aidash ships **Reports** as a built-in Tenant App ([ADR 0229](0229-tenant-apps-and-app-placements.md)) built without a model from records the viewer may read.
+Decided across grilling sessions from 2026-11-18 to 2026-12-12 and revised on 2026-12-16 (umbrella Issue #1654; #1868 decisions 1 to 22). Teams running many Agents need one glance showing what waits on them, what stopped, what each Duty finished, spend, and whether work moves their KGIs and KPIs. Rather than adding a core Report feature, dedicated subscription tables, or a mail renderer, Aidash ships **Reports** as a built-in Tenant App ([ADR 0250](0250-tenant-apps-and-app-placements.md)) built without a model from records the viewer may read.
 
 ## Decisions
 
-- **A Report is built without a model, on open, from the viewer's own view.** Reports is a built-in Tenant App placed in every Tenant. It reads Aidash data (#1866) and Collections ([ADR 0226](0226-versioned-collections-and-the-app-api.md)) through the App API using the viewer's Viewer Token, so each viewer sees only what they may read and nothing leaves the Tenant. It never lists raw tool calls. Sections appear in order:
+- **A Report is built without a model, on open, from the viewer's own view.** Reports is a built-in Tenant App placed in every Tenant. It reads Aidash data (#1866) and Collections ([ADR 0247](0247-versioned-collections-and-the-app-api.md)) through the App API using the viewer's Viewer Token, so each viewer sees only what they may read and nothing leaves the Tenant. It never lists raw tool calls. Sections appear in order:
   1. pending decisions (the Kanban's "your turn" items plus KGI takeovers and Catalog Approval Requests the reader may decide, linking to their Cards);
   2. KGIs (progress and change since the previous Report);
   3. certified KPIs;
@@ -39,6 +39,6 @@ Decided across grilling sessions from 2026-11-18 to 2026-12-12 and revised on 20
 
 ## Consequences
 
-- Reports validates the entire #1654 stack end to end—Tenant Apps (#1658), Aidash data and `notify` (#1866), bundled Script tools (#1657), versioned Collections with provenance ([ADR 0226](0226-versioned-collections-and-the-app-api.md)), and time zones (#1867)—with no new core Report tables, subscription API, or permission policy.
+- Reports validates the entire #1654 stack end to end—Tenant Apps (#1658), Aidash data and `notify` (#1866), bundled Script tools (#1657), versioned Collections with provenance ([ADR 0247](0247-versioned-collections-and-the-app-api.md)), and time zones (#1867)—with no new core Report tables, subscription API, or permission policy.
 - KGI integrity relies on server-recorded Record Version provenance rather than UI restrictions, so writes through `record_write` by unauthorized actors or models cannot inflate KGI numbers.
 - Placing Report Duties in the Tenant's default Node lets any ordinary member subscribe via existing `duty.create` permissions, keeping notifications strictly scoped to the follower's bell.
