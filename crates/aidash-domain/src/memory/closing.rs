@@ -60,7 +60,13 @@ impl WireRequest {
 				if item[id_field].as_str() != Some(*id) {
 					return false;
 				}
-				let Some(text) = item[output_field].as_str() else {
+				// A Responses request with cache breakpoints sends each result
+				// as one text part.
+				let text = match item[output_field].as_array().map(Vec::as_slice) {
+					Some([part]) if part["type"] == "input_text" => &part["text"],
+					_ => &item[output_field],
+				};
+				let Some(text) = text.as_str() else {
 					return false;
 				};
 				!text.is_empty()
@@ -488,6 +494,26 @@ mod tests {
 		original["transforms"] = json!([]);
 		original["plugins"] = json!([{"id":"context-compression","enabled":false}]);
 		assert_eq!(appended, original);
+	}
+
+	/// A Responses request with cache breakpoints sends each result as one
+	/// text part; it still counts as the result the Journal cites.
+	#[test]
+	fn marked_responses_results_stay_replayable() {
+		let stored = |output: serde_json::Value| WireRequest {
+			provider: "openrouter".into(),
+			wire: crate::model::WireApi::Responses,
+			body: json!({"model":"example","input":[
+				{"type":"function_call_output","call_id":"read","output":output}
+			]})
+			.to_string(),
+			session: None,
+		};
+		let part = json!({"type":"input_text","text":"data","prompt_cache_breakpoint":{"mode":"explicit"}});
+		assert!(stored(json!([part])).has_tool_results(&["read"]));
+		assert!(!stored(json!([part, part])).has_tool_results(&["read"]));
+		assert!(!stored(json!([])).has_tool_results(&["read"]));
+		assert!(!stored(json!([{"type":"input_text","text":""}])).has_tool_results(&["read"]));
 	}
 
 	#[test]

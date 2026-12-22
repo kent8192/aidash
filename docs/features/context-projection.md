@@ -144,13 +144,13 @@ Prompt caching is on by default for new definitions ([ADR 0115](../adr/0115-prom
 
 A model version declares its route's behaviour with `cache_mode`:
 
-| `cache_mode`      | Meaning                                                                                           |
-| ----------------- | ------------------------------------------------------------------------------------------------- |
-| `none` or omitted | No prompt caching is assumed.                                                                     |
-| `automatic`       | The route caches matching prefixes without request markers.                                       |
-| `explicit`        | The route caches up to `cache_control` breakpoints. Accepted only for the IDs in the table below. |
+| `cache_mode`      | Meaning                                                                                          |
+| ----------------- | ------------------------------------------------------------------------------------------------ |
+| `none` or omitted | No prompt caching is assumed.                                                                    |
+| `automatic`       | The route caches matching prefixes without request markers.                                      |
+| `explicit`        | The route caches up to breakpoints in the request. Accepted only for the IDs in the table below. |
 
-Registration writes `explicit` on a new model whose ID is in the table, on OpenRouter's Chat API at `https://openrouter.ai/`. An Agent version uses it through `prompt_cache` (`off` or `explicit`). Registration writes `explicit` on a new Agent when its model accepts breakpoints. Both opt-outs are explicit: `prompt_cache: off`, or `cache_mode: none` on the model.
+Registration writes `explicit` on a new model whose ID is in the table, on OpenRouter at `https://openrouter.ai/`, over the Chat API or the Responses API. An Agent version uses it through `prompt_cache` (`off` or `explicit`). Registration writes `explicit` on a new Agent when its model accepts breakpoints. Both opt-outs are explicit: `prompt_cache: off`, or `cache_mode: none` on the model.
 
 | Model IDs                                  | What a request sends                                                                          |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------- |
@@ -158,9 +158,9 @@ Registration writes `explicit` on a new model whose ID is in the table, on OpenR
 | `openai/gpt-5.6`, `openai/gpt-6`           | Those, one on the previous step's position, and `prompt_cache_options: {"mode": "explicit"}`. |
 | Anything else, such as Gemini and DeepSeek | No markers. These routes cache on their own, Gemini unevenly.                                 |
 
-A breakpoint is `{"type":"ephemeral"}`. `system` becomes a single text block that starts with the Tenant Cache Salt. The volatile part and media parts are never marked. Run-message catch-up and media-deferral steps narrow or clear the tools, which precede the cached prefix, so they carry no breakpoints. The fallback byte count includes breakpoint framing regardless of cache settings. Provider-reported input normally anchors the next compaction check (ADR 0245).
+On the Chat API a breakpoint is `cache_control: {"type":"ephemeral"}`. On the Responses API it is `prompt_cache_breakpoint: {"mode":"explicit"}` on an `input_text` part, because OpenRouter does not read `cache_control` inside `input`. The positions are the same. `system`, or the first `developer` item on Responses, becomes a single text block that starts with the Tenant Cache Salt. On Responses, every tool result in a request with breakpoints is one `input_text` part instead of a string, so moving a breakpoint never changes an earlier result. The volatile part and media parts are never marked. Run-message catch-up and media-deferral steps narrow or clear the tools, which precede the cached prefix, so they carry no breakpoints. The fallback byte count includes breakpoint framing regardless of cache settings. Provider-reported input normally anchors the next compaction check (ADR 0245).
 
-`prompt_cache: explicit` requires a model that declares `cache_mode: explicit` for a listed ID. Registration, publication, installation and each inference check this pairing. An opt-in is never dropped silently, and no other route ever receives `cache_control`.
+`prompt_cache: explicit` requires a model that declares `cache_mode: explicit` for a listed ID. Registration, publication, installation and each inference check this pairing. An opt-in is never dropped silently, and no other route, including a Plan Connection, ever receives a breakpoint.
 
 Without markers, GPT-5.6 and later write through the last message of every request at 1.25× the input price and read only the start of the prefix. `cache_mode: none` sends explicit mode there too, which really turns caching off. A model that omits `cache_mode` keeps its implicit writes, so its stored bytes do not change.
 

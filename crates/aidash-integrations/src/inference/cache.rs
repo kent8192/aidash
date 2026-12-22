@@ -417,29 +417,47 @@ std::thread_local! {
 	static SERIALIZED_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Serialize a Chat message once. Borrow its model-visible ranges directly
-/// from the HTTP payload, even if a text breakpoint moved past large images.
-/// The API represents marked strings as one text block. A marker itself
-/// is transport metadata and does not belong to the model-visible prefix.
+/// Whether a member of a text part is a cache breakpoint, in the Chat or the
+/// Responses spelling.
+fn is_breakpoint(key: &str) -> bool {
+	matches!(
+		key,
+		"cache_control" | aidash_domain::provider::responses::CACHE_BREAKPOINT_KEY
+	)
+}
+
+/// Serialize a message or tool result once. Borrow its model-visible ranges
+/// directly from the HTTP payload, even if a text breakpoint moved past large
+/// images. A marked string becomes one text block: message content on Chat,
+/// a tool result on Responses, whose messages are arrays either way. A marker
+/// itself is transport metadata and does not belong to the model-visible prefix.
 fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<[&'a [u8]; 3]> {
 	#[cfg(test)]
 	SERIALIZED_ITEMS.set(SERIALIZED_ITEMS.get() + 1);
 	let start = out.len();
-	let parts = item.get("content").and_then(Value::as_array);
+	let (body, text_type) = if item["type"] == "function_call_output" {
+		("output", "input_text")
+	} else {
+		("content", "text")
+	};
+	let parts = item.get(body).and_then(Value::as_array);
 	let Some(parts) = parts.filter(|_| breakpoints) else {
 		serde_json::to_writer(&mut *out, item)?;
 		return Ok([&out[start..], &[], &[]]);
 	};
 	let single = parts.len() == 1
-		&& parts[0]["type"] == "text"
+		&& parts[0]["type"] == text_type
 		&& parts[0]["text"].is_string()
 		&& parts[0].as_object().is_some_and(|part| {
 			part.keys()
-				.all(|name| matches!(name.as_str(), "type" | "text" | "cache_control"))
+				.all(|name| matches!(name.as_str(), "type" | "text") || is_breakpoint(name))
 		});
-	let marked = parts
-		.iter()
-		.rposition(|p| p["type"] == "text" && p.get("cache_control").is_some());
+	let marked = parts.iter().rposition(|part| {
+		matches!(part["type"].as_str(), Some("text" | "input_text"))
+			&& part
+				.as_object()
+				.is_some_and(|part| part.keys().any(|key| is_breakpoint(key)))
+	});
 	if !single && marked.is_none() {
 		serde_json::to_writer(&mut *out, item)?;
 		return Ok([&out[start..], &[], &[]]);
@@ -452,7 +470,7 @@ fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<
 	out.push(b'{');
 	for (i, (name, value)) in item
 		.as_object()
-		.expect("content belongs to a message")
+		.expect("an input item with parts")
 		.iter()
 		.enumerate()
 	{
@@ -460,7 +478,7 @@ fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<
 			out.push(b',');
 		}
 		field(out, name)?;
-		if name != "content" {
+		if name != body {
 			serde_json::to_writer(&mut *out, value)?;
 			continue;
 		}
@@ -487,7 +505,7 @@ fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<
 				serde_json::to_writer(&mut *out, member)?;
 				if single && key == "text" {
 					kept = value_start..out.len();
-				} else if !single && key == "cache_control" {
+				} else if !single && is_breakpoint(key) {
 					before = member_start;
 					// Remove the adjacent comma, whichever side it is on.
 					after = out.len() + usize::from(position == 0);
@@ -1347,6 +1365,60 @@ mod tests {
 			.push(json!({"role":"assistant","content":"new"}));
 		let next = observe(&probe("tenant-a", 1, Some(first.snapshot)), &request, &body);
 		assert_eq!(next.evidence.cause, Cause::NewInput);
+	}
+
+	/// The Responses marker moves from one tool result to the next, and an
+	/// unmarked request sends the same results as strings.
+	#[rstest]
+	fn responses_markers_move_without_fabricating_a_history_rewrite() {
+		let request = ModelRequest {
+			input_format: InputFormat::Responses,
+			context: ModelContext::native_data(&json!({})),
+			cache_breakpoints: true,
+			..Default::default()
+		};
+		let text = |text: &str, marked: bool| {
+			aidash_domain::provider::responses::input_text(json!(text), marked)
+		};
+		let result = |id: &str, output: Value| json!({"type":"function_call_output","call_id":id,"output":output});
+		let mut body = json!({"input":[
+			{"role":"developer","content":[text("system", true)]},
+			{"role":"user","content":[text("task", false)]},
+			result("a", json!([text("private-history", true)])),
+		]});
+		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		body["input"][2] = result("a", json!([text("private-history", false)]));
+		body["input"]
+			.as_array_mut()
+			.unwrap()
+			.push(result("b", json!([text("new", true)])));
+		let next = observe(
+			&probe("tenant-a", 1, Some(first.snapshot.clone())),
+			&request,
+			&body,
+		);
+		assert_eq!(next.evidence.cause, Cause::NewInput);
+		// Turning markers off changes only their framing.
+		body["input"][0]["content"] = json!([text("system", false)]);
+		body["input"][2] = result("a", json!("private-history"));
+		let unmarked = ModelRequest {
+			cache_breakpoints: false,
+			..request.clone()
+		};
+		let plain = observe(
+			&probe("tenant-a", 1, Some(first.snapshot.clone())),
+			&unmarked,
+			&body,
+		);
+		assert_eq!(plain.evidence.cause, Cause::NewInput);
+		// A changed result is still a rewrite.
+		body["input"][2] = result("a", json!("rewritten"));
+		let changed = observe(
+			&probe("tenant-a", 1, Some(first.snapshot)),
+			&unmarked,
+			&body,
+		);
+		assert_eq!(changed.evidence.cause, Cause::UnexpectedHistory);
 	}
 
 	#[rstest]

@@ -45,6 +45,8 @@ struct ProviderState {
 	calls: AtomicUsize,
 	bearer: Mutex<Vec<String>>,
 	paths: Mutex<Vec<String>>,
+	/// What the Provider received on the Responses path.
+	responses: Mutex<Vec<Value>>,
 	finish: tokio::sync::Notify,
 	completed: AtomicBool,
 }
@@ -64,6 +66,9 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 		.await
 		.unwrap();
 	let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+	if path == "/api/v1/responses" {
+		state.responses.lock().unwrap().push(value.clone());
+	}
 	match value.get("test").and_then(Value::as_str) {
 		Some("context") => {
 			return (
@@ -190,6 +195,7 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 	}
 	Json(match path.as_str() {
 		"/api/v1/models/author/model/endpoints" => json!({"data":{"architecture":{"input_modalities":["text","image"]},"endpoints":[{"tag":"vendor/route","context_length":131072}]}}),
+		"/api/v1/models/openai/gpt-6.1-terra/endpoints" => json!({"data":{"architecture":{"input_modalities":["text","image","audio"]},"endpoints":[{"tag":"vendor/route","context_length":131072}]}}),
 		"/api/v1/models/user" => json!({"data":[
 			{"id":"author/model","supported_parameters":["structured_outputs"]},
 			{"id":"other/private-model","supported_parameters":[]}
@@ -198,12 +204,14 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 			{"model_id":"author/model","tag":"vendor/route","safety_retention":false},
 			{"model_id":"author/model","tag":"other/kept","safety_retention":true},
 			{"model_id":"author/model","tag":"host","safety_retention":false},
-			{"model_id":"author/model","tag":"host/eu","safety_retention":true}
+			{"model_id":"author/model","tag":"host/eu","safety_retention":true},
+			{"model_id":"openai/gpt-6.1-terra","tag":"vendor/route","safety_retention":false}
 		]}),
 		"/api/v1/embeddings" => json!({"model":"author/model","data":[{"index":0,"embedding":[1.0,0.0]}],"usage":{"prompt_tokens":4,"total_tokens":4}}),
 		// One answer per question: a large question map yields a provider-sized answer map.
 		"/api/v1/systemone" if value.pointer("/state/large_answer") == Some(&Value::Bool(true)) => json!({"model":"typesafe/jev-1.13-20260917","answers":{"keep":{"type":"noul","noul":0.9}},"padding":"x".repeat(REQUEST_LIMIT),"usage":{"input_tokens":12,"output_tokens":3,"cost":0.000002}}),
 		"/api/v1/systemone" => json!({"model":"typesafe/jev-1.13-20260917","answers":{"keep":{"type":"noul","noul":0.9}},"usage":{"input_tokens":12,"output_tokens":3,"cost":0.000002,"untrusted":CANARY}}),
+		"/api/v1/responses" => json!({"id":"resp-1","object":"response","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6,"untrusted":CANARY}}),
 		"/api/alpha/decisions" => json!({"model":"cloudflare/clef","provider":"DeepInfra","answers":{"keep":{"type":"noul","noul":0.8}},"usage":{"input_tokens":12,"output_tokens":0,"cost":0.000001}}),
 		_ => json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6,"untrusted":CANARY}})
 	}).into_response()
@@ -2420,6 +2428,341 @@ async fn responses_admits_only_signed_text_part_breakpoints() {
 		.await;
 	assert_eq!(response.status(), 403);
 	json_body(response).await;
+}
+
+/// The API reads a cache breakpoint on `input` blocks from this marker.
+fn marked_input(text: &str) -> Value {
+	json!({"type":"input_text","text":text,"prompt_cache_breakpoint":{"mode":"explicit"}})
+}
+fn responses_with(input: Value) -> Value {
+	let mut body = responses();
+	body["input"] = input;
+	body
+}
+fn user_parts(parts: Value) -> Value {
+	responses_with(json!([{"role":"user","content":parts}]))
+}
+fn tool_result(output: Value) -> Value {
+	responses_with(json!([
+		{"type":"function_call","call_id":"call-1","name":"search","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call-1","output":output}
+	]))
+}
+impl Fixture {
+	/// Refused with a claim violation, before any key read or upstream call.
+	async fn refuses(&self, claims: &Claims, path: &str, name: &str, body: Value) {
+		let reads = self.source.reads.load(Ordering::SeqCst);
+		let calls = self.provider.calls.load(Ordering::SeqCst);
+		let response = self.request(claims, "POST", path, body).await;
+		assert_eq!(response.status(), 403, "{name}");
+		assert_eq!(
+			json_body(response).await["error"]["code"],
+			"capability_claim_violation",
+			"{name}"
+		);
+		assert_eq!(self.source.reads.load(Ordering::SeqCst), reads, "{name}");
+		assert_eq!(self.provider.calls.load(Ordering::SeqCst), calls, "{name}");
+	}
+	async fn admits(&self, claims: &Claims, path: &str, name: &str, body: Value) {
+		let response = self.request(claims, "POST", path, body).await;
+		assert_eq!(response.status(), 200, "{name}");
+		json_body(response).await;
+	}
+}
+
+#[tokio::test]
+async fn responses_admits_signed_prompt_cache_breakpoints_on_input_text_only() {
+	const PATH: &str = "/api/v1/responses";
+	let f = Fixture::new().await;
+	let mut granted = f.claims();
+	granted.cache_breakpoints = true;
+	let ephemeral = json!({"type":"ephemeral"});
+	let marker = json!({"mode":"explicit"});
+	let png = "data:image/png;base64,iVBORw0KGgo=";
+	let with = |key: &str, value: Value| {
+		let mut part = json!({"type":"input_text","text":"x"});
+		part[key] = value;
+		user_parts(json!([part]))
+	};
+	for (name, body) in [
+		("one", user_parts(json!([marked_input("x")]))),
+		(
+			"four across the head, a message and a tool result",
+			responses_with(json!([
+				{"role":"developer","content":[marked_input("head")]},
+				{"role":"user","content":[marked_input("a"), marked_input("b"), {"type":"input_text","text":"volatile"}]},
+				{"type":"function_call","call_id":"call-1","name":"search","arguments":"{}"},
+				{"type":"function_call_output","call_id":"call-1","output":[marked_input("result")]}
+			])),
+		),
+		("a tool result", tool_result(json!([marked_input("x")]))),
+		(
+			"an earlier, unmarked tool result",
+			tool_result(json!([{"type":"input_text","text":"x"}])),
+		),
+		(
+			"both spellings within the cap",
+			user_parts(json!([
+				marked_input("x"),
+				{"type":"input_text","text":"y","cache_control":ephemeral}
+			])),
+		),
+	] {
+		f.admits(&granted, PATH, name, body.clone()).await;
+		f.refuses(&f.claims(), PATH, &format!("unsigned: {name}"), body)
+			.await;
+	}
+	for (name, body) in [
+		("five", user_parts(json!(vec![marked_input("x"); 5]))),
+		(
+			"five with a tool result",
+			responses_with(json!([
+				{"role":"user","content":vec![marked_input("x"); 4]},
+				{"type":"function_call_output","call_id":"call-1","output":[marked_input("x")]}
+			])),
+		),
+		(
+			"five across both spellings",
+			user_parts(json!([
+				marked_input("a"), marked_input("b"), marked_input("c"),
+				{"type":"input_text","text":"d","cache_control":ephemeral},
+				{"type":"input_text","text":"e","cache_control":ephemeral}
+			])),
+		),
+		(
+			"a lifetime",
+			with(
+				"prompt_cache_breakpoint",
+				json!({"mode":"explicit","ttl":"1h"}),
+			),
+		),
+		(
+			"another mode",
+			with("prompt_cache_breakpoint", json!({"mode":"implicit"})),
+		),
+		("null", with("prompt_cache_breakpoint", Value::Null)),
+		("true", with("prompt_cache_breakpoint", json!(true))),
+		(
+			"the Chat value",
+			with("prompt_cache_breakpoint", ephemeral.clone()),
+		),
+		(
+			"the Responses value under the Chat key",
+			with("cache_control", marker.clone()),
+		),
+		(
+			"a Chat lifetime",
+			with("cache_control", json!({"type":"ephemeral","ttl":"1h"})),
+		),
+		(
+			"output text",
+			responses_with(json!([{"role":"assistant","content":[
+				{"type":"output_text","text":"x","prompt_cache_breakpoint":marker}
+			]}])),
+		),
+		(
+			"an image",
+			user_parts(
+				json!([{"type":"input_image","image_url":png,"prompt_cache_breakpoint":marker}]),
+			),
+		),
+		(
+			"message level",
+			responses_with(json!([{"role":"user","content":"x","prompt_cache_breakpoint":marker}])),
+		),
+		(
+			"nested in a text part",
+			user_parts(
+				json!([{"type":"input_text","text":"x","extra":{"prompt_cache_breakpoint":marker}}]),
+			),
+		),
+		(
+			"a tool call",
+			responses_with(json!([
+				{"type":"function_call","call_id":"call-1","name":"search","arguments":"{}","prompt_cache_breakpoint":marker}
+			])),
+		),
+		(
+			"beside a tool result",
+			responses_with(json!([
+				{"type":"function_call_output","call_id":"call-1","output":"x","prompt_cache_breakpoint":marker}
+			])),
+		),
+		("top level", {
+			let mut body = responses();
+			body["prompt_cache_breakpoint"] = marker.clone();
+			body
+		}),
+		("a tool", {
+			let mut body = responses();
+			body["tools"][0]["prompt_cache_breakpoint"] = marker.clone();
+			body
+		}),
+		// The one array shape a signed tool result takes stays closed.
+		("an empty tool result", tool_result(json!([]))),
+		(
+			"two parts in a tool result",
+			tool_result(
+				json!([{"type":"input_text","text":"x"}, {"type":"input_text","text":"y"}]),
+			),
+		),
+		(
+			"an image in a tool result",
+			tool_result(json!([{"type":"input_image","image_url":png}])),
+		),
+		(
+			"an unknown key in a tool result",
+			tool_result(json!([{"type":"input_text","text":"x","extra":1}])),
+		),
+		(
+			"the Chat key in a tool result",
+			tool_result(json!([{"type":"input_text","text":"x","cache_control":ephemeral}])),
+		),
+		(
+			"a tool result without text",
+			tool_result(json!([{"type":"input_text"}])),
+		),
+		("an object tool result", tool_result(json!({"text":"x"}))),
+	] {
+		f.refuses(&granted, PATH, name, body).await;
+	}
+	// Chat reads this key too, and its policy admits only `cache_control`.
+	f.refuses(
+		&granted,
+		"/api/v1/chat/completions",
+		"the Responses key on Chat",
+		chat_with_messages(json!([{"role":"user","content":[
+			{"type":"text","text":"x","prompt_cache_breakpoint":marker}
+		]}])),
+	)
+	.await;
+}
+
+#[tokio::test]
+async fn responses_admits_only_validated_nested_audio() {
+	const PATH: &str = "/api/v1/responses";
+	let f = Fixture::new().await;
+	let mut granted = f.claims();
+	granted.cache_breakpoints = true;
+	let encode =
+		|bytes: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+	let audio = |format: &str, bytes: &[u8]| json!({"type":"input_audio","input_audio":{"data":encode(bytes),"format":format}});
+	let wav: &[u8] = b"RIFF0000WAVE";
+	for (format, bytes) in [
+		("wav", wav),
+		("mp3", b"ID3\x04"),
+		("m4a", b"0000ftypM4A "),
+		("aac", b"\xff\xf1"),
+		("ogg", b"OggS"),
+		("webm", b"\x1a\x45\xdf\xa3"),
+		("flac", b"fLaC"),
+	] {
+		let body = user_parts(json!([
+			{"type":"input_text","text":"listen"},
+			audio(format, bytes)
+		]));
+		f.admits(&f.claims(), PATH, format, body).await;
+	}
+	let with = |change: &dyn Fn(&mut Value)| {
+		let mut part = audio("wav", wav);
+		change(&mut part);
+		user_parts(json!([part]))
+	};
+	for (name, body) in [
+		(
+			"another format's bytes",
+			user_parts(json!([audio("mp3", wav)])),
+		),
+		("no audio", user_parts(json!([audio("wav", b"")]))),
+		(
+			"an unknown format",
+			with(&|part| part["input_audio"]["format"] = json!("pcm")),
+		),
+		(
+			"a MIME type",
+			with(&|part| part["input_audio"]["format"] = json!("audio/wav")),
+		),
+		(
+			"data that is not base64",
+			with(&|part| part["input_audio"]["data"] = json!("%%%")),
+		),
+		(
+			"a data URL",
+			with(&|part| {
+				part["input_audio"]["data"] =
+					json!(format!("data:audio/wav;base64,{}", encode(wav)))
+			}),
+		),
+		(
+			"a remote URL as data",
+			with(&|part| part["input_audio"]["data"] = json!("https://example.invalid/x.wav")),
+		),
+		(
+			"missing data",
+			with(&|part| {
+				part["input_audio"].as_object_mut().unwrap().remove("data");
+			}),
+		),
+		(
+			"missing format",
+			with(&|part| {
+				part["input_audio"]
+					.as_object_mut()
+					.unwrap()
+					.remove("format");
+			}),
+		),
+		(
+			"a string",
+			with(&|part| part["input_audio"] = json!(encode(wav))),
+		),
+		("null", with(&|part| part["input_audio"] = Value::Null)),
+		(
+			"a sample rate",
+			with(&|part| part["input_audio"]["sample_rate"] = json!(16000)),
+		),
+		(
+			"a remote URL beside the data",
+			with(&|part| part["audio_url"] = json!("https://example.invalid/x.wav")),
+		),
+		(
+			"a sibling format",
+			with(&|part| part["format"] = json!("wav")),
+		),
+		("a sibling text", with(&|part| part["text"] = json!("x"))),
+		(
+			"only a remote URL",
+			user_parts(json!([{"type":"input_audio","audio_url":"https://example.invalid/x.wav"}])),
+		),
+		(
+			"a Chat breakpoint",
+			with(&|part| part["cache_control"] = json!({"type":"ephemeral"})),
+		),
+		(
+			"a Responses breakpoint",
+			with(&|part| part["prompt_cache_breakpoint"] = json!({"mode":"explicit"})),
+		),
+		(
+			"a breakpoint inside the audio",
+			with(&|part| {
+				part["input_audio"]["prompt_cache_breakpoint"] = json!({"mode":"explicit"})
+			}),
+		),
+		(
+			"audio as a tool result",
+			tool_result(json!([audio("wav", wav)])),
+		),
+		(
+			"a file",
+			user_parts(json!([{"type":"input_file","file_data":encode(wav)}])),
+		),
+		(
+			"a video",
+			user_parts(json!([{"type":"input_video","video_url":"https://example.invalid/x.mp4"}])),
+		),
+	] {
+		f.refuses(&granted, PATH, name, body).await;
+	}
 }
 
 #[test]

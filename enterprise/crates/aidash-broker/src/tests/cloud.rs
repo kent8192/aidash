@@ -685,6 +685,266 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 	);
 }
 
+impl Cloud {
+	/// The real adapter for a GPT route over Responses with explicit caching.
+	fn responses_provider(
+		&self,
+		modality: &str,
+		format: &str,
+	) -> Arc<dyn aidash_application::ports::ModelProvider> {
+		use aidash_domain::model::{CacheMode, MediaRouteEvidence, WireApi};
+		let mut config = self.config();
+		config.model_id = "openai/gpt-6.1-terra".into();
+		config.wire_api = Some(WireApi::Responses);
+		config.cache_mode = Some(CacheMode::Explicit);
+		config.modalities = vec!["text".into(), modality.into()];
+		config.media_routes = vec![MediaRouteEvidence {
+			compression_opt_out: None,
+			tag: "vendor/route".into(),
+			formats: vec![format.into()],
+			source: "fixture".into(),
+			verified_at: chrono::Utc::now() - chrono::Duration::seconds(10),
+			expires_at: chrono::Utc::now() + chrono::Duration::minutes(10),
+		}];
+		aidash_integrations::inference::provider(
+			clients(reqwest::Client::new()),
+			config,
+			self.access.clone(),
+			self.context.clone(),
+		)
+		.unwrap()
+	}
+}
+
+/// The Broker admits a Responses breakpoint on `input_text` only, so wherever
+/// the Stable Prefix ends the adapter must mark such a part.
+#[rstest::rstest]
+#[case::human_answer("human", "user")]
+#[case::data("data", "user")]
+#[case::assistant_text("assistant", "assistant")]
+#[case::provider_activity("activity", "function_call_output")]
+#[case::tool_image("image", "user")]
+#[tokio::test]
+async fn cloud_responses_admit_the_breakpoint_wherever_the_history_ends(
+	#[case] end: &str,
+	#[case] marked: &str,
+) {
+	use aidash_domain::{
+		context::{Context as RunContext, ContextEvent},
+		media::{MediaReference, ModelFileSelection, ModelMedia},
+		projection::native::{Envelope, NativeMessage, Source, Trust, native_context},
+		provider::{ContentPart, InputFormat, ModelContext, ToolCall},
+	};
+
+	// Arrange
+	let c = Cloud::new(false).await;
+	let provider = c.responses_provider("image", "image/png");
+	let mut run = RunContext::default();
+	run.push(ContextEvent::Assistant {
+		epoch: 1,
+		calls: vec!["call-1".into()],
+		text: String::new(),
+		provider_activity: vec![],
+		reasoning: None,
+	});
+	run.push(ContextEvent::Tool {
+		call: ToolCall {
+			id: "call-1".into(),
+			name: "file_read".into(),
+			arguments: json!({}),
+		},
+		result: json!({"status":"completed"}),
+		media: (end == "image").then(|| {
+			Box::new(MediaReference {
+				selection: ModelMedia::File(ModelFileSelection {
+					file_id: Uuid::new_v4(),
+					expected_digest: "digest".into(),
+					thread_id: None,
+					area_id: None,
+				}),
+				name: "sample.png".into(),
+				audio: false,
+				unavailable: false,
+				format: None,
+			})
+		}),
+	});
+	let mut request = Cloud::request();
+	request.input_format = InputFormat::Responses;
+	request.cache_breakpoints = true;
+	if end == "image" {
+		let key = run.history[1].media().next().unwrap().key;
+		request.content_parts = vec![
+			ContentPart::Text("sample.png".into()),
+			ContentPart::from_media("image/png", b"\x89PNG\r\n\x1a\nfixture".to_vec()).unwrap(),
+		];
+		request.media_anchors = [(key, 0..2)].into();
+	}
+	let mut native = native_context(&run, &Value::Null);
+	let envelope = || Envelope {
+		source: Source::Tool,
+		provenance: json!({}),
+		revision: None,
+		trust: Trust::Data,
+		content: json!("content"),
+	};
+	match end {
+		"human" => native.history.push(NativeMessage::Human {
+			request: envelope(),
+			response: json!("yes"),
+		}),
+		"data" => native.history.push(NativeMessage::Data {
+			envelope: envelope(),
+			media: vec![],
+		}),
+		"assistant" => native.history.push(NativeMessage::Assistant {
+			text: Some("Continuing.".into()),
+			tool_calls: vec![],
+			reasoning: None,
+		}),
+		"activity" => native.history.push(NativeMessage::ProviderActivity {
+			items: vec![
+				json!({"type":"openrouter:advisor","id":"a1","instance_name":"advisor_0","status":"ok","advice":"observable advice"}),
+			],
+		}),
+		_ => {}
+	}
+	request.context = ModelContext::Native(native);
+
+	// Act
+	let answer = provider.infer(request, &NoProgress).await.unwrap();
+
+	// Assert
+	assert_eq!(answer.text, "ok");
+	let received = c.fixture.provider.responses.lock().unwrap();
+	let items = received[0]["input"].as_array().unwrap();
+	let (kind, part) = items
+		.iter()
+		.rev()
+		.find_map(|item| {
+			let (kind, parts) = match item["type"].as_str() {
+				Some("function_call_output") => ("function_call_output", &item["output"]),
+				_ => (item["role"].as_str()?, &item["content"]),
+			};
+			let part = parts
+				.as_array()?
+				.iter()
+				.find(|part| part.get("prompt_cache_breakpoint").is_some())?;
+			Some((kind, part))
+		})
+		.unwrap();
+	assert_eq!(kind, marked, "{items:?}");
+	assert_eq!(part["type"], "input_text");
+}
+
+/// ADR 0251: one step of a Run over the Responses API, with a marked Stable
+/// Prefix and an audio attachment, passes the adapter, the issuer and the
+/// Broker, and the Provider receives exactly what the adapter encoded.
+#[tokio::test]
+async fn cloud_responses_deliver_signed_breakpoints_and_audio() {
+	use aidash_domain::{
+		context::{Context as RunContext, ContextEvent},
+		projection::native::native_context,
+		provider::{ContentPart, InputFormat, ModelContext, ToolCall},
+	};
+
+	// Arrange
+	let c = Cloud::new(false).await;
+	let provider = c.responses_provider("audio", "wav");
+	let mut run = RunContext::default();
+	for (epoch, id) in [(1, "call-1"), (2, "call-2")] {
+		run.push(ContextEvent::Assistant {
+			epoch,
+			calls: vec![id.into()],
+			text: String::new(),
+			provider_activity: vec![],
+			reasoning: None,
+		});
+		run.push(ContextEvent::Tool {
+			call: ToolCall {
+				id: id.into(),
+				name: "file_read".into(),
+				arguments: json!({}),
+			},
+			result: json!({"status":"completed"}),
+			media: None,
+		});
+	}
+	let step = |cache_breakpoints| aidash_domain::provider::ModelRequest {
+		context: ModelContext::Native(native_context(&run, &Value::Null)),
+		content_parts: vec![ContentPart::Audio {
+			format: "wav".into(),
+			bytes: b"RIFF0000WAVE".to_vec(),
+		}],
+		input_format: InputFormat::Responses,
+		cache_breakpoints,
+		..Cloud::request()
+	};
+
+	// Act
+	for cache_breakpoints in [true, false] {
+		assert_eq!(
+			provider
+				.infer(step(cache_breakpoints), &NoProgress)
+				.await
+				.unwrap()
+				.text,
+			"ok"
+		);
+	}
+
+	// Assert: the token signs breakpoints for the marked call only.
+	let signed: Vec<bool> = c
+		.signer
+		.claims
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|claims| claims.ops == [Operation::Chat])
+		.map(|claims| claims.cache_breakpoints)
+		.collect();
+	assert_eq!(signed, [true, false]);
+	let received = c.fixture.provider.responses.lock().unwrap();
+	let [marked, plain] = received.as_slice() else {
+		panic!("one Provider call per step: {received:?}");
+	};
+	let outputs = |body: &Value| -> Vec<Value> {
+		body["input"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|item| item["type"] == "function_call_output")
+			.map(|item| item["output"].clone())
+			.collect()
+	};
+	let marker = json!({"mode":"explicit"});
+	assert_eq!(
+		marked["input"][0]["content"][0]["prompt_cache_breakpoint"],
+		marker
+	);
+	let results = outputs(marked);
+	assert_eq!(results.len(), 2);
+	// Both the previous step's end and this one's are marked on a GPT route.
+	for result in &results {
+		assert_eq!(result[0]["prompt_cache_breakpoint"], marker);
+	}
+	assert_eq!(
+		marked
+			.to_string()
+			.matches("prompt_cache_breakpoint")
+			.count(),
+		3
+	);
+	assert!(!plain.to_string().contains("prompt_cache_breakpoint"));
+	assert!(outputs(plain).iter().all(Value::is_string));
+	for body in [marked, plain] {
+		assert_eq!(body["prompt_cache_options"], marker);
+		assert!(body.to_string().contains(
+			r#"{"input_audio":{"data":"UklGRjAwMDBXQVZF","format":"wav"},"type":"input_audio"}"#
+		));
+	}
+}
+
 #[tokio::test]
 async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_binding() {
 	let c = Cloud::new(false).await;
