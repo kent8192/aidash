@@ -32,7 +32,8 @@
         "start_memory_bytes": 536870912
       }
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure",
+    "scenario": "pod_ensure"
   },
   {
     "body": {
@@ -59,7 +60,8 @@
       "scratch_space_id": "00000000-0000-0000-0000-000000000001",
       "timeout_seconds": 5
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/commands/submit"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/commands/submit",
+    "scenario": "command_submit"
   },
   {
     "body": {
@@ -81,7 +83,8 @@
         "task_id": "00000000-0000-0000-0000-000000000004"
       }
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/commands/result"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/commands/result",
+    "scenario": "command_result"
   },
   {
     "body": {
@@ -109,7 +112,8 @@
       "scratch_space_id": "00000000-0000-0000-0000-000000000001",
       "timeout_seconds": 5
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/commands/submit"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/commands/submit",
+    "scenario": "command_submit_rotated_credential"
   },
   {
     "body": {
@@ -137,7 +141,8 @@
       "run_id": "00000000-0000-0000-0000-000000000002",
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/files/write"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/files/write",
+    "scenario": "file_write"
   },
   {
     "body": {
@@ -162,7 +167,8 @@
       },
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/files/read"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/files/read",
+    "scenario": "file_read"
   },
   {
     "body": {
@@ -188,7 +194,8 @@
       "run_id": "00000000-0000-0000-0000-000000000002",
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/files/patch"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/files/patch",
+    "scenario": "file_patch"
   },
   {
     "body": {
@@ -215,7 +222,8 @@
       "root": ".",
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/files/manifest"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/files/manifest",
+    "scenario": "file_manifest"
   },
   {
     "body": {
@@ -243,7 +251,8 @@
       "scratch_space_id": "00000000-0000-0000-0000-000000000001",
       "seconds": 5
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/files/search"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/files/search",
+    "scenario": "file_search"
   },
   {
     "body": {
@@ -270,7 +279,8 @@
       "run_id": "00000000-0000-0000-0000-000000000002",
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/previews/start"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/previews/start",
+    "scenario": "preview_start"
   },
   {
     "body": {
@@ -292,7 +302,8 @@
         "task_id": "00000000-0000-0000-0000-000000000004"
       }
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/previews/stop"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/previews/stop",
+    "scenario": "preview_stop"
   },
   {
     "body": {
@@ -316,7 +327,8 @@
       "run_id": "00000000-0000-0000-0000-000000000002",
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/python/start"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/python/start",
+    "scenario": "python_start"
   },
   {
     "body": {
@@ -344,7 +356,8 @@
       "scratch_space_id": "00000000-0000-0000-0000-000000000001",
       "timeout_seconds": 5
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/python/cell"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/python/cell",
+    "scenario": "python_cell"
   },
   {
     "body": {
@@ -367,7 +380,8 @@
       "run_id": "00000000-0000-0000-0000-000000000002",
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/python/stop"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/python/stop",
+    "scenario": "python_stop"
   },
   {
     "body": {
@@ -398,7 +412,8 @@
       "run_id": "00000000-0000-0000-0000-000000000002",
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/mcp/start"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/mcp/start",
+    "scenario": "mcp_start"
   },
   {
     "body": {
@@ -426,7 +441,8 @@
       },
       "timeout_seconds": 3
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/mcp/call"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/mcp/call",
+    "scenario": "mcp_call"
   },
   {
     "body": {
@@ -448,7 +464,8 @@
         "task_id": "00000000-0000-0000-0000-000000000004"
       }
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/mcp/stop"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/mcp/stop",
+    "scenario": "mcp_stop"
   },
   {
     "body": {
@@ -474,7 +491,8 @@
       "scratch_space_id": "00000000-0000-0000-0000-000000000001",
       "storage_state": null
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/browser/start"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/browser/start",
+    "scenario": "browser_start"
   },
   {
     "body": {
@@ -498,7 +516,8 @@
       "run_id": "00000000-0000-0000-0000-000000000002",
       "tool": "browser_snapshot"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/browser/call"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/browser/call",
+    "scenario": "browser_call"
   },
   {
     "body": {
@@ -520,7 +539,8 @@
       },
       "run_id": "00000000-0000-0000-0000-000000000002"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/browser/state"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/browser/state",
+    "scenario": "browser_state"
   },
   {
     "body": {
@@ -542,7 +562,8 @@
       },
       "run_id": "00000000-0000-0000-0000-000000000002"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/browser/stop"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/browser/stop",
+    "scenario": "browser_stop"
   },
   {
     "body": {
@@ -563,7 +584,8 @@
         "task_id": "00000000-0000-0000-0000-000000000004"
       }
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/quiesce"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/quiesce",
+    "scenario": "layer_quiesce"
   },
   {
     "body": {
@@ -593,7 +615,8 @@
         "inherited": null
       }
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/checkpoint"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/checkpoint",
+    "scenario": "layer_checkpoint_final"
   },
   {
     "body": {
@@ -615,7 +638,8 @@
       },
       "stint_id": "00000000-0000-0000-0000-00000000000c"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/checkpoint"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/checkpoint",
+    "scenario": "layer_checkpoint_stint"
   },
   {
     "body": {
@@ -640,7 +664,8 @@
         "task_id": "00000000-0000-0000-0000-000000000004"
       }
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/prune-chunk"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/prune-chunk",
+    "scenario": "layer_prune_chunk"
   },
   {
     "body": {
@@ -665,7 +690,8 @@
         "task_id": "00000000-0000-0000-0000-000000000004"
       }
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/prune-chunk"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/prune-chunk",
+    "scenario": "layer_prune_chunk_complete"
   },
   {
     "body": {
@@ -687,7 +713,8 @@
         "task_id": "00000000-0000-0000-0000-000000000004"
       }
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/prune"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/prune",
+    "scenario": "layer_prune"
   },
   {
     "body": {
@@ -710,7 +737,8 @@
       "pod_generation": 1,
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/stop"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/stop",
+    "scenario": "pod_stop"
   },
   {
     "body": {
@@ -733,7 +761,8 @@
       "pod_generation": 1,
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/delete"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/delete",
+    "scenario": "pod_delete"
   },
   {
     "body": {
@@ -757,7 +786,8 @@
       "scratch_space_id": "00000000-0000-0000-0000-000000000001",
       "task_generation": 1
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/release"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/release",
+    "scenario": "layer_release"
   },
   {
     "body": {
@@ -797,7 +827,8 @@
         "start_memory_bytes": 536870912
       }
     },
-    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure"
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure",
+    "scenario": "pod_ensure_next_generation"
   },
   {
     "body": {
@@ -808,7 +839,8 @@
       "pool_id": "::cluster:8cd4c2cb6c6237fb",
       "target_bytes": 21474836480
     },
-    "path": "/v3/task-pods/expand"
+    "path": "/v3/task-pods/expand",
+    "scenario": "volume_expand"
   },
   {
     "body": {
@@ -833,7 +865,8 @@
         }
       }
     },
-    "path": "/v3/task-pool/reconcile"
+    "path": "/v3/task-pool/reconcile",
+    "scenario": "warm_pod_ensure"
   },
   {
     "body": {
@@ -842,20 +875,23 @@
       "pod_id": "00000000-0000-0000-0000-000000000016",
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
-    "path": "/v3/task-pool/reconcile"
+    "path": "/v3/task-pool/reconcile",
+    "scenario": "warm_pod_retire"
   },
   {
     "body": {
       "digest": "780775d23b9b78286a4a26d1992616df7a113f64590a066af0d18b8bb3b30684",
       "instance": "00000000-0000-0000-0000-000000000010"
     },
-    "path": "/v1/allocations/00000000-0000-0000-0000-00000000000f/ack"
+    "path": "/v1/allocations/00000000-0000-0000-0000-00000000000f/ack",
+    "scenario": "allocation_ack"
   },
   {
     "body": {
       "scratch_space_id": "00000000-0000-0000-0000-000000000001"
     },
-    "path": "/v3/legacy-spaces/purge"
+    "path": "/v3/legacy-spaces/purge",
+    "scenario": "legacy_space_purge"
   },
   {
     "body": {
@@ -870,14 +906,16 @@
       "operation_id": "00000000-0000-0000-0000-00000000000e",
       "profile_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     },
-    "path": "/v3/external-agent-jobs"
+    "path": "/v3/external-agent-jobs",
+    "scenario": "external_agent_job"
   },
   {
     "body": {
       "profile": "journal_eval",
       "run_id": "00000000-0000-0000-0000-000000000002"
     },
-    "path": "/v2/journal-eval/sessions"
+    "path": "/v2/journal-eval/sessions",
+    "scenario": "journal_session"
   },
   {
     "body": {
@@ -899,7 +937,8 @@
       "seconds": 10,
       "usage_tenant": "fixture"
     },
-    "path": "/v2/journal-eval/sessions/00000000-0000-0000-0000-00000000001f/query"
+    "path": "/v2/journal-eval/sessions/00000000-0000-0000-0000-00000000001f/query",
+    "scenario": "journal_query"
   },
   {
     "body": {
@@ -923,6 +962,7 @@
       "seconds": 10,
       "usage_tenant": "fixture"
     },
-    "path": "/v2/document-jobs"
+    "path": "/v2/document-jobs",
+    "scenario": "document_job"
   }
 ]

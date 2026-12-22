@@ -6,7 +6,10 @@ use crate::{
 	unavailable,
 };
 use aidash_runner_proof::{request_identity, verify_receipt};
-use aidash_runner_protocol::{CommandRequest, version::HelperManifest};
+use aidash_runner_protocol::{
+	CommandRequest,
+	version::{HelperManifest, HelperProtocolVersion},
+};
 use axum::{
 	Json,
 	body::Bytes,
@@ -109,10 +112,9 @@ pub(crate) fn public(r: &Value) -> Value {
 	out
 }
 fn verified(r: &Value, result: &Value) -> bool {
-	result.get("protocol_version").is_none_or(|v| {
-		serde_json::from_value::<aidash_runner_protocol::version::SemVer>(v.clone())
-			.is_ok_and(|v| matches!(v.major, 1 | 2))
-	}) && r["operation_id"] == result["operation_id"]
+	serde_json::from_value::<HelperProtocolVersion>(result["protocol_version"].clone())
+		.is_ok_and(HelperProtocolVersion::is_supported)
+		&& r["operation_id"] == result["operation_id"]
 		&& r["run_id"] == result["run_id"]
 		&& matches!(
 			result["status"].as_str(),
@@ -438,7 +440,6 @@ impl Controller {
 					"cwd",
 					"result_proof_key",
 					"command_slots",
-					"helper_protocol",
 					"persistent_stop",
 				] {
 					adopted[key] = r[key].clone()
@@ -652,7 +653,7 @@ impl Controller {
 		}
 		let proof = token();
 		let docker = state["docker_enabled"] == true;
-		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":req.code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":now(),"running_at":now(),"time_limited":req.background&&kind=="shell","notify_on_exit":req.notify_on_exit,"persistent_stop":true,"helper_protocol":"2.1.0","command_slots":slots});
+		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":req.code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":now(),"running_at":now(),"time_limited":req.background&&kind=="shell","notify_on_exit":req.notify_on_exit,"persistent_stop":true,"command_slots":slots});
 		if let Some(d) = client_digest {
 			r["client_digest"] = json!(d)
 		}
@@ -1111,7 +1112,7 @@ impl Controller {
 		let helper: HelperManifest =
 			serde_json::from_value(self.helper(&name, &["manifest"]).await?)
 				.map_err(|_| fail("runner_protocol_mismatch"))?;
-		let compatible = matches!(helper.protocol_version.0.major, 1 | 2)
+		let compatible = helper.protocol_version.is_supported()
 			&& ["supervise", "stop"]
 				.iter()
 				.all(|&s| helper.capabilities.contains(s));
@@ -1796,9 +1797,20 @@ mod tests {
 	fn result_requires_authentication_and_matching_operation_and_run() {
 		let key = "secret";
 		let record = json!({"operation_id":"a","run_id":"b","result_proof_key":key});
-		let mut result =
-			json!({"operation_id":"a","run_id":"b","status":"completed","exit_code":0});
-		result["auth"] = json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
+		let receipt = |version: Value| {
+			let mut result =
+				json!({"operation_id":"a","run_id":"b","status":"completed","exit_code":0});
+			if !version.is_null() {
+				result["protocol_version"] = version;
+			}
+			result["auth"] = json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
+			result
+		};
+		// An authentic receipt still needs a version this Runner understands.
+		for version in [Value::Null, json!("1.0.0"), json!("3.0.0")] {
+			assert!(!verified(&record, &receipt(version)));
+		}
+		let mut result = receipt(json!("2.9.0"));
 		assert!(verified(&record, &result));
 		result["exit_code"] = json!(1);
 		assert!(!verified(&record, &result));

@@ -18,10 +18,10 @@ Clamp the guest and probe process limits to the inherited finite hard ceiling (#
 
 ## Mixed versions
 
-Negotiate SemVer and required capabilities independently at five boundaries. The server negotiates with the Runner. The Runner negotiates separately with the Pod helper, Node guard, Sandbox and ACP. For helpers retain the current and preceding major versions, accept additive minor changes and ignore unknown fields. Version durable journal and receipt formats independently of each other and of the wire protocols.
+Negotiate SemVer and required capabilities independently at five boundaries. The server negotiates with the Runner. The Runner negotiates separately with the Pod helper, Node guard, Sandbox and ACP. Every peer must share the Runner's major version for its boundary. A Pod helper also sends its version in every receipt. Accept additive minor changes and ignore unknown fields. Version durable journal and receipt formats independently of each other and of the wire protocols.
 
 Check advertised versions and capabilities before placement. After start, verify the actual peers' evidence against the placement requirements before admitting work. A mismatch blocks new work. Continue supervising accepted commands and honoring stops. Across upgrades and rollback, preserve the original supervisors, recover accepted results and retain stop obligations until confirmed and billing receipts until acknowledged.
 
-Ship the Python Runner that supports both streamed and bundled helpers (Stack A1) as the official rollback target before making the Rust base the default (A4).
+#2119 removed the Python rollback Runner (Stack A1), the streamed helpers and support for the preceding helper major, because no deployment depends on them. Roll back by restoring the Runner and base digests of one earlier Rust release together.
 
 The Runner reports the Pod UID, base digest, compatibility and live processes. The server owns transitions in `aidash-domain` (#1731). On the first pending base update it persists a deadline at most 24 hours away for that UID. Later publishes never extend it. Only time-limited Background processes can defer replacement, and only while within their limits. Incompatibility or immediate application by a Deployment Administrator bypasses deferral. Record `pod_updated` on replacement or incompatibility, including immediate application.

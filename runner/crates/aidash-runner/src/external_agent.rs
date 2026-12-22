@@ -45,8 +45,6 @@ struct Jobs {
 	state: Arc<State>,
 }
 const ACP: &str = "/usr/local/bin/aidash-acp";
-const SIGN_IN: &str = "/opt/aidash/account_sign_in.py";
-const FILES: &str = "/opt/aidash/external_agent_files.py";
 fn now() -> f64 {
 	SystemTime::now()
 		.duration_since(UNIX_EPOCH)
@@ -764,7 +762,7 @@ impl Jobs {
 		{
 			return Err(missing());
 		}
-		let mut args = sign_in(r["rust_helpers"] == true);
+		let mut args = sign_in();
 		let input = if method == "POST" {
 			if body.len() > 16384 {
 				return Err(status(StatusCode::PAYLOAD_TOO_LARGE));
@@ -910,7 +908,7 @@ impl Jobs {
 				.ok_or_else(unavailable)?
 		}
 		self.prepare(r).await?;
-		// Queued jobs retain their original image across upgrades and rollbacks.
+		// A queued job keeps the image it was accepted with, so check that image.
 		let probe = self
 			.kube
 			.exec(exec(
@@ -921,14 +919,14 @@ impl Jobs {
 				5,
 			)?)
 			.await;
-		let rust = rust_helpers(probe)?;
+		compatible_peer(probe)?;
 		for m in manifest(r, "files")? {
 			let path = self.root.join(format!("{id}.inputs/{}", m.id));
 			let file = tokio::fs::File::from_std(verified(&path, &m)?);
 			success(
 				self.kube
 					.exec_stream(
-						exec(r, file_command(rust, "stage", Some(&m)), vec![], 4096, 90)?,
+						exec(r, file_command("stage", Some(&m)), vec![], 4096, 90)?,
 						Box::new(file),
 					)
 					.await,
@@ -937,7 +935,7 @@ impl Jobs {
 		let timeout = job["timeout_seconds"].as_u64().ok_or_else(bad)? + 15;
 		let is_prompt = job["request"]["operation"] == "prompt";
 		let (command, payload) = if job["request"]["operation"] == "authenticate" {
-			(sign_in(rust), json!({"job":job}))
+			(sign_in(), json!({"job":job}))
 		} else {
 			(
 				vec![
@@ -960,7 +958,6 @@ impl Jobs {
 			if current["cancel"] == true {
 				return Ok(json!({"status":"cancelled"}));
 			}
-			current["rust_helpers"] = json!(rust);
 			current["status"] = json!("dispatching");
 			self.write(&current)?;
 		}
@@ -1028,7 +1025,7 @@ impl Jobs {
 		let reply = parse_final_reply(&raw).ok_or_else(unavailable)?;
 		let mut outcome = json!({"status":"completed","reply":reply});
 		if reply["status"] == "stopped" && reply["reason"] != "cancelled" {
-			match self.collect(r, id, rust).await {
+			match self.collect(r, id).await {
 				Ok(v) if !v.is_empty() => outcome["artifacts"] = json!(v),
 				Ok(_) => {}
 				Err(_) => {
@@ -1038,12 +1035,12 @@ impl Jobs {
 		}
 		Ok(outcome)
 	}
-	async fn collect(&self, r: &Value, id: &str, rust: bool) -> Reply<Vec<Material>> {
+	async fn collect(&self, r: &Value, id: &str) -> Reply<Vec<Material>> {
 		let bytes = success(
 			self.kube
 				.exec(exec(
 					r,
-					file_command(rust, "manifest", None),
+					file_command("manifest", None),
 					vec![],
 					2 << 20,
 					90,
@@ -1066,7 +1063,7 @@ impl Jobs {
 				self.kube
 					.exec(exec(
 						r,
-						file_command(rust, "fetch", Some(m)),
+						file_command("fetch", Some(m)),
 						vec![],
 						m.size as usize,
 						90,
@@ -1089,21 +1086,7 @@ impl Jobs {
 		Ok(artifacts)
 	}
 }
-fn rust_helpers(result: crate::kube_transport::Execution) -> Reply<bool> {
-	if let Outcome::Remote(s) = &result.outcome
-		&& s.status.as_deref() == Some("Failure")
-		&& !result.stdout.truncated
-		&& result.stdout.data.iter().all(u8::is_ascii_whitespace)
-		&& s.details
-			.as_ref()
-			.and_then(|d| d.causes.as_ref())
-			.is_some_and(|l| {
-				l.iter().any(|c| {
-					c.reason.as_deref() == Some("ExitCode") && c.message.as_deref() == Some("1")
-				})
-			}) {
-		return Ok(false);
-	}
+fn compatible_peer(result: crate::kube_transport::Execution) -> Reply<()> {
 	let peer: aidash_runner_protocol::version::AcpManifest =
 		serde_json::from_slice(&success(result)?).map_err(io)?;
 	if peer.protocol_version.0.major != 1
@@ -1113,21 +1096,13 @@ fn rust_helpers(result: crate::kube_transport::Execution) -> Reply<bool> {
 	{
 		return Err(unavailable());
 	}
-	Ok(true)
+	Ok(())
 }
-fn sign_in(rust: bool) -> Vec<String> {
-	if rust {
-		vec![ACP.into(), "account-sign-in".into()]
-	} else {
-		vec!["/usr/bin/python3".into(), SIGN_IN.into()]
-	}
+fn sign_in() -> Vec<String> {
+	vec![ACP.into(), "account-sign-in".into()]
 }
-fn file_command(rust: bool, action: &str, m: Option<&Material>) -> Vec<String> {
-	let mut args = if rust {
-		vec![ACP.into(), "files".into(), action.into()]
-	} else {
-		vec!["/usr/bin/python3".into(), FILES.into(), action.into()]
-	};
+fn file_command(action: &str, m: Option<&Material>) -> Vec<String> {
+	let mut args = vec![ACP.into(), "files".into(), action.into()];
 	if let Some(m) = m {
 		args.extend([m.path.clone(), m.size.to_string(), m.digest.clone()])
 	}

@@ -1,5 +1,6 @@
 """Verify that each static check fails on a seeded violation and passes on a clean tree (#1200)."""
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -230,19 +231,6 @@ class ObservationKindTests(unittest.TestCase):
         self.assertEqual(static_checks.check_observation_kinds(tree.root), [])
         tree.write("runner/watch.py", "_observation('pod_running', now, uid=uid)")
         self.assertIn("pod_running", static_checks.check_observation_kinds(tree.root)[0])
-
-
-class RunnerTaskPodStateTests(unittest.TestCase):
-    def test_task_pod_files_keep_no_state_of_their_own(self):
-        tree = Tree()
-        self.addCleanup(tree.cleanup)
-        tree.write("runner/task_pods.py", "journal = root / 'operations'")
-        self.assertEqual(static_checks.check_runner_task_pod_state(tree.root), [])
-        tree.write("runner/task_pods.py", "marker = root / pod / 'placement.json'")
-        tree.write("runner/layer_checkpoint.py", "receipt = root / 'claim.json'")
-        errors = static_checks.check_runner_task_pod_state(tree.root)
-        self.assertEqual(len(errors), 2)
-        self.assertIn("placement.json", errors[0])
 
 
 class LifecycleSeamTests(unittest.TestCase):
@@ -754,6 +742,155 @@ class RunnerDockerManifestTests(unittest.TestCase):
                         errors,
                         [f"{name}: stage {stage} builds runner/Cargo.toml and must copy crates/{crate}/" for stage in stages],
                     )
+
+
+class RunnerImageSourceTests(unittest.TestCase):
+    CONTROL = "runner/control.Dockerfile"
+
+    def setUp(self):
+        self.tree = Tree()
+        self.addCleanup(self.tree.cleanup)
+        for name in ("runner/Dockerfile", self.CONTROL):
+            text = (static_checks.ROOT / name).read_text()
+            self.tree.write(name, text)
+            for stage in static_checks._docker_stages(text):
+                for instruction, arguments in stage:
+                    for source in static_checks._context_sources(arguments) if instruction == "COPY" else ():
+                        if source != "runner":
+                            self.tree.write(source.replace("[ap]*robe", "probe") + ("" if "." in source else "/file"), "")
+
+    def errors_after(self, old, new, name=CONTROL):
+        text = (self.tree.root / name).read_text()
+        self.assertIn(old, text)
+        self.tree.write(name, text.replace(old, new, 1))
+        errors = static_checks.check_runner_image_sources(self.tree.root)
+        self.tree.write(name, text)
+        return errors
+
+    def test_the_current_images_pass(self):
+        self.assertEqual(static_checks.check_runner_image_sources(static_checks.ROOT), [])
+        self.assertEqual(static_checks.check_runner_image_sources(self.tree.root), [])
+
+    def test_a_source_must_exist_and_belong_to_the_runner(self):
+        copy = "COPY runner/browser/state.mjs /opt/aidash/browser/"
+        [error] = self.errors_after(copy, f"COPY runner/mcp_session.py /opt/aidash/\n{copy}", "runner/Dockerfile")
+        self.assertIn("runner/mcp_session.py does not exist", error)
+        self.tree.write("server/a.py", "")
+        [error] = self.errors_after(copy, f"COPY server/a.py /opt/aidash/\n{copy}", "runner/Dockerfile")
+        self.assertIn("do not copy server/a.py", error)
+
+    def test_the_probe_glob_takes_either_probe_and_nothing_else(self):
+        self.tree.write("runner/admission_probe.py", "")
+        self.assertEqual(static_checks.check_runner_image_sources(self.tree.root), [])
+        self.tree.write("runner/another_probe.py", "")
+        [error] = static_checks.check_runner_image_sources(self.tree.root)
+        self.assertIn("also matches ['another_probe.py']", error)
+
+    def test_the_trusted_images_take_only_their_own_files(self):
+        self.tree.write("runner/install.py", "")
+        enrol = "COPY runner/workload_enrol.py /opt/aidash/"
+        [error] = self.errors_after(enrol, f"{enrol}\nCOPY runner/install.py /opt/aidash/")
+        self.assertIn("control must copy exactly", error)
+        [error] = self.errors_after("FROM scratch AS pod-base", "FROM scratch AS pod-base\nCOPY runner/install.py /")
+        self.assertIn("pod-base must hold only", error)
+        [error] = self.errors_after('ENTRYPOINT ["/opt/aidash/aidash-runner"]', 'ENTRYPOINT ["python3"]')
+        self.assertIn("control needs `ENTRYPOINT", error)
+
+    def test_bases_are_pinned(self):
+        text = (self.tree.root / self.CONTROL).read_text()
+        base = text.split()[1]
+        [error] = self.errors_after(base, base.partition("@")[0])
+        self.assertIn("by digest", error)
+
+
+class RunnerPythonImportTests(unittest.TestCase):
+    def errors(self, name, text):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return static_checks.check_runner_python_imports(tree.write(name, text).commit().root)
+
+    def test_active_modules_and_unrelated_words_pass(self):
+        self.assertEqual(self.errors("runner/test_a.py", "import json, python_session\nfrom journal_client import read\n"
+                                                         "import importlib.machinery\nsession = control = None\n"), [])
+        self.assertEqual(self.errors(".github/workflows/ci.yml", "# control and session\nrun: python3 -c 'import json'\n"), [])
+
+    def test_a_removed_module_fails_wherever_it_is_imported(self):
+        for name, text in (
+            ("runner/crates/aidash-pod-helper/tests/interop.py", "import json\nimport ctl\n"),
+            ("runner/fixtures/a.py", "import json\ndef start():\n    from helper_transport import send\n"),
+            ("runner/test_b.py", "import json, mcp_session as bridge\n"),
+        ):
+            with self.subTest(name=name):
+                [error] = self.errors(name, text)
+                self.assertIn("was removed with the Python Runner", error)
+
+    def test_a_workflow_step_may_not_import_one(self):
+        errors = self.errors(".github/workflows/ci.yml",
+                             "run: python3 -c \"import sys; import control, task_pods, task_pod_watch\"\n"
+                             "run: |\n  python3 - <<'PY'\n  from session import Browser\n  PY\n")
+        self.assertEqual([error.split(" was")[0] for error in errors], [
+            ".github/workflows/ci.yml:1: control", ".github/workflows/ci.yml:1: task_pods",
+            ".github/workflows/ci.yml:1: task_pod_watch", ".github/workflows/ci.yml:4: session",
+        ])
+
+
+class RunnerFixtureTests(unittest.TestCase):
+    def errors(self, source="", requests=({"scenario": "a", "path": "/a"},)):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(static_checks.RUNNER_FIXTURES[0], json.dumps(requests))
+        tree.write(static_checks.RUNNER_FIXTURES[1], json.dumps([{"scenario": "a", "path": "/a"}]))
+        tree.write(f"{static_checks.RUNNER_TESTS}/control/a.rs", source)
+        return static_checks.check_runner_fixtures(tree.commit().root)
+
+    def test_the_current_fixtures_and_tests_pass(self):
+        self.assertEqual(static_checks.check_runner_fixtures(static_checks.ROOT), [])
+
+    def test_every_entry_needs_a_unique_scenario(self):
+        self.assertIn("needs a scenario ID", self.errors(requests=[{"path": "/a"}])[0])
+        self.assertIn("needs a scenario ID", self.errors(requests=[{"scenario": " ", "path": "/a"}])[0])
+        self.assertIn("a is not unique", self.errors(requests=[{"scenario": "a"}, {"scenario": "a"}])[0])
+
+    def test_lookup_by_scenario_passes(self):
+        self.assertEqual(self.errors("""fn a() {
+	let cases = requests();
+	for case in &cases {
+		case["body"].clone();
+	}
+}
+fn b(cases: &[u8]) {
+	cases[0];
+}
+"""), [])
+
+    def test_a_position_fails_directly_and_through_a_variable(self):
+        for line in ("requests()[29][\"body\"].clone();", "super::responses()[0];", "requests().get(3);",
+                     "let mut cases = requests();\n\tcases[1][\"body\"] = x;",
+                     "let expected: Vec<Value> = responses();\n\tfor case in &expected[1..=2] {}",
+                     "let expected = responses();\n\t&expected[if i == 0 { 5 } else { i + 6 }];"):
+            with self.subTest(line=line):
+                [error] = self.errors(f"fn a() {{\n\t{line}\n}}\n")
+                self.assertIn("look the fixture up by scenario ID", error)
+
+    def test_a_consumer_in_another_crate_may_not_match_the_path(self):
+        source = """fn a() {
+	let cases: Value = serde_json::from_str(include_str!("../../runner/fixtures/runner-responses.json")).unwrap();
+	cases.as_array().unwrap().iter().%s;
+}
+"""
+        rejected = ["server/src/a.rs:3: look the fixture up by scenario ID, not by path (#2119)"]
+        for lookup, expected in (
+            ('find(|v| v["scenario"] == "a")', []),
+            ('find(|v| v["path"] == PATH)', rejected),
+            ('filter(|v| v["path"] == "/a").nth(1)', rejected),
+        ):
+            with self.subTest(lookup=lookup):
+                tree = Tree()
+                self.addCleanup(tree.cleanup)
+                for fixture in static_checks.RUNNER_FIXTURES:
+                    tree.write(fixture, json.dumps([{"scenario": "a", "path": "/a"}]))
+                tree.write("server/src/a.rs", source % lookup)
+                self.assertEqual(static_checks.check_runner_fixtures(tree.commit().root), expected)
 
 
 class MigrationTests(unittest.TestCase):

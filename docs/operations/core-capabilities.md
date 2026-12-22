@@ -191,13 +191,11 @@ Python interpreters are per Run. Pass the last result's `session_id` as
 interpreter has ended or its Pod was replaced, the Runner refuses the cell with
 `SESSION_RESET`. Omit the expected ID on a new operation to rebuild state and
 use the returned ID for subsequent cells.
-New Pods use the static Rust helper in the pinned base. To roll back,
-set `AIDASH_HELPER_BASE_ABI=python` and restore the Python base digest.
-The Runner still streams code to legacy Pods and supervises accepted work
-with the original ABI. The server saves the first pending deadline per Pod
-UID and returns it with lease confirmations. The protocol
-accepts the current and previous major versions and any minor version within
-them. Replacing the base waits for time-limited Background processes for up
+Pods use the static Rust helper in the pinned base. The Runner accepts only
+helpers of its own Pod helper protocol major, with any minor version, and
+refuses receipts that carry no version. The server saves the first pending
+deadline per Pod UID and returns it with lease confirmations. Replacing the
+base waits for time-limited Background processes for up
 to 24 hours. Set `execution.pods.baseApplyImmediately: true` in Helm or
 `base_apply_immediately: true` in the Runner's Execution Pod configuration
 for an urgent base update.

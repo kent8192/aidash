@@ -881,16 +881,21 @@ mod tests {
 			"/../runner/fixtures/runner-responses.json"
 		)))
 		.unwrap();
-		let polls: Vec<Poll> = cases
-			.as_array()
-			.unwrap()
-			.iter()
-			.filter(|case| case["path"] == "/v3/task-pods/observations")
-			.map(|case| serde_json::from_str(case["wire"].as_str().unwrap()).unwrap())
-			.collect();
-		let [first, second, third] = polls.as_slice() else {
-			panic!("expected three observation polls, got {}", polls.len())
-		};
+		let polls = [
+			"observations_initial",
+			"observations_resized",
+			"observations_idle",
+		]
+		.map(|scenario| -> Poll {
+			let case = cases
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|case| case["scenario"] == scenario)
+				.unwrap();
+			serde_json::from_str(case["wire"].as_str().unwrap()).unwrap()
+		});
+		let [first, second, third] = &polls;
 		assert!(first.boot == second.boot && second.boot == third.boot);
 		assert!(first.next < second.next && second.next == third.next);
 		assert!(third.observations.is_empty());

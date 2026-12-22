@@ -1098,7 +1098,7 @@ fn runner_accepts_external_job() {
 		.as_array()
 		.unwrap()
 		.iter()
-		.find(|v| v["path"] == JOBS_PATH)
+		.find(|v| v["scenario"] == "external_agent_job")
 		.unwrap();
 	let observation: Observation = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
 	assert!(matches!(observation.state, State::Accepted));

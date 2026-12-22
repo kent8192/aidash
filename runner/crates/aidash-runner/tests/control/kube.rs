@@ -328,7 +328,7 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains(" mcp ") {
 			json!({"ready":true,"message":{"jsonrpc":"2.0","id":1,"result":{}}})
 		} else if r.command.get(1).is_some_and(|v| v == "manifest") {
-			json!({"protocol_version":"1.0.0","capabilities":["supervise","result","stop"]})
+			json!({"protocol_version":"2.1.0","capabilities":["supervise","result","stop"]})
 		} else if cmd.contains("prune-layer") {
 			json!(true)
 		} else if cmd.contains("foldscope") {
@@ -346,13 +346,12 @@ impl KubeTransport for Cluster {
 			let id = &r.command[2];
 			if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
 				if self.fail_stop_for.lock().unwrap().as_deref() == Some(id.as_str()) {
-					let mut result =
-						json!({"operation_id":id,"run_id":run,"status":"termination_unconfirmed"});
+					let mut result = json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"termination_unconfirmed"});
 					result["auth"] =
 						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 					result
 				} else {
-					let mut result = json!({"operation_id":id,"run_id":run,"status":"stopped","stdout":"","stderr":"","exit_code":143,"truncated":false});
+					let mut result = json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"stopped","stdout":"","stderr":"","exit_code":143,"truncated":false});
 					result["auth"] =
 						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 					result
@@ -411,7 +410,7 @@ fn output(data: Vec<u8>) -> Execution {
 		})),
 	}
 }
-// Same single empty regular file as test_contract_fixtures.py.
+// A tar archive of one empty regular file.
 pub fn archive() -> Vec<u8> {
 	let mut archive = tar::Builder::new(Vec::new());
 	let mut header = tar::Header::new_ustar();

@@ -1,6 +1,7 @@
 use super::{canonical::*, control::*, job::*, task::*, version::*, *};
 use serde::de::DeserializeOwned;
 use serde_json::json;
+use std::collections::BTreeMap;
 
 macro_rules! fixture {
 	($name:literal) => {
@@ -28,6 +29,16 @@ fn route(case: &Value) -> &str {
 	}
 }
 
+/// The cases of a fixture by their unique scenario ID.
+fn by_scenario(cases: &Value) -> BTreeMap<&str, &Value> {
+	let mut found = BTreeMap::new();
+	for case in cases.as_array().unwrap() {
+		let scenario = case["scenario"].as_str().unwrap();
+		assert!(found.insert(scenario, case).is_none(), "{scenario} twice");
+	}
+	found
+}
+
 fn round_trip<T: Serialize + DeserializeOwned>(value: &Value) -> Value {
 	let decoded: T = serde_json::from_value(value.clone()).unwrap();
 	serde_json::to_value(decoded).unwrap()
@@ -36,9 +47,13 @@ fn round_trip<T: Serialize + DeserializeOwned>(value: &Value) -> Value {
 #[test]
 fn server_requests() {
 	let cases = fixture!("server-requests");
-	let requests = cases.as_array().unwrap();
-	assert_eq!(requests.len(), 40);
-	for case in requests {
+	let requests = by_scenario(&cases);
+	let replies = fixture!("runner-responses");
+	let replies = by_scenario(&replies);
+	assert!(!requests.is_empty());
+	for (scenario, case) in requests {
+		// The reply of the same scenario answers this request.
+		assert_eq!(replies[scenario]["path"], case["path"], "{scenario}");
 		let body = &case["body"];
 		let encode: fn(&Value) -> Value = match route(case) {
 			"pods/ensure" => round_trip::<TaskRequest<EnsurePod>>,
@@ -82,10 +97,8 @@ fn server_requests() {
 #[test]
 fn runner_responses() {
 	let cases = fixture!("runner-responses");
-	let replies = cases.as_array().unwrap();
-	assert_eq!(replies.len(), 55);
 	let mut streams = 0;
-	for case in replies {
+	for (scenario, case) in by_scenario(&cases) {
 		if let Some(stream) = case.get("stream") {
 			// A snapshot is a tar archive, not JSON (#1731).
 			assert_eq!(
@@ -106,7 +119,7 @@ fn runner_responses() {
 			assert_eq!(serde_json::to_value(refusal).unwrap(), body);
 			continue;
 		}
-		assert_eq!(case["status"], 200);
+		assert_eq!(case["status"], 200, "{scenario}");
 		let encode: fn(&Value) -> Value = match route(case) {
 			"/v1/health" => round_trip::<RunnerHealth>,
 			"/v1/activity" => round_trip::<Activity>,
@@ -186,11 +199,12 @@ fn helper_versions_and_capabilities() {
 		assert_eq!(result.exit_code, Some(7));
 		assert_eq!(result.status, "completed");
 		assert_eq!(
-			serde_json::to_value(result.version()).unwrap(),
+			serde_json::to_value(result.protocol_version).unwrap(),
 			case["version"]
 		);
+		assert!(result.protocol_version.is_supported());
 		let mut peer = HelperManifest {
-			protocol_version: result.version(),
+			protocol_version: result.protocol_version,
 			capabilities: ["stop".to_owned(), "future".to_owned()].into(),
 		};
 		assert!(local.accepts(&peer, &["stop"]));
@@ -198,11 +212,14 @@ fn helper_versions_and_capabilities() {
 		peer.capabilities.clear();
 		assert!(!local.accepts(&peer, &["stop"]));
 	}
-	for v in ["0.9.0", "3.0.0"] {
+	for v in ["1.0.0", "3.0.0"] {
 		let mut peer = local.clone();
 		peer.protocol_version = serde_json::from_value(json!(v)).unwrap();
 		assert!(!local.accepts(&peer, &[]));
+		assert!(!peer.protocol_version.is_supported());
 	}
+	let unversioned = json!({"status":"completed","exit_code":7});
+	assert!(serde_json::from_value::<HelperReceipt>(unversioned).is_err());
 	for invalid in ["2", "2.0", "02.0.0", "2.0.0.1", "2.0.x"] {
 		assert!(serde_json::from_value::<SemVer>(json!(invalid)).is_err());
 	}
@@ -250,29 +267,16 @@ fn job_files_are_bounded_and_disjoint() {
 
 #[test]
 fn acknowledgement_binds_the_journal_and_digest() {
-	let find = |cases: &Value, path: &str| -> Vec<Value> {
-		cases
-			.as_array()
-			.unwrap()
-			.iter()
-			.filter(|case| route(case) == path)
-			.cloned()
-			.collect()
-	};
 	let replies = fixture!("runner-responses");
+	let replies = by_scenario(&replies);
 	let wire =
 		|case: &Value| -> Value { serde_json::from_str(case["wire"].as_str().unwrap()).unwrap() };
-	let pages = find(&replies, "/v1/allocations/receipts");
-	let [listed, after] = &pages[..] else {
-		panic!("expected the listing before and after the acknowledgement")
-	};
-	let page: ReceiptPage = serde_json::from_value(wire(listed)).unwrap();
+	let page: ReceiptPage = serde_json::from_value(wire(replies["allocation_receipts"])).unwrap();
 	let receipt = &page.receipts[0];
 	assert_eq!(receipt.runner_instance, page.instance);
 	// The server sends the identity the Runner listed, at the receipt's path.
-	let [request] = &find(&fixture!("server-requests"), "/v1/allocations/{id}/ack")[..] else {
-		panic!("expected one acknowledgement request")
-	};
+	let requests = fixture!("server-requests");
+	let request = by_scenario(&requests)["allocation_ack"];
 	assert_eq!(
 		request["path"],
 		format!("/v1/allocations/{}/ack", receipt.allocation_id)
@@ -283,10 +287,8 @@ fn acknowledgement_binds_the_journal_and_digest() {
 		(page.instance, &receipt.digest)
 	);
 	// The Runner echoes that identity, and the receipt leaves the listing.
-	let [reply] = &find(&replies, "/v1/allocations/{id}/ack")[..] else {
-		panic!("expected one acknowledgement reply")
-	};
-	let reply: AllocationAcknowledgement = serde_json::from_value(wire(reply)).unwrap();
+	let reply: AllocationAcknowledgement =
+		serde_json::from_value(wire(replies["allocation_ack"])).unwrap();
 	assert_eq!(
 		(
 			reply.allocation_id,
@@ -296,7 +298,8 @@ fn acknowledgement_binds_the_journal_and_digest() {
 		),
 		(receipt.allocation_id, page.instance, &receipt.digest, true)
 	);
-	let after: ReceiptPage = serde_json::from_value(wire(after)).unwrap();
+	let after: ReceiptPage =
+		serde_json::from_value(wire(replies["allocation_receipts_after_ack"])).unwrap();
 	assert!(after.receipts.is_empty());
 }
 

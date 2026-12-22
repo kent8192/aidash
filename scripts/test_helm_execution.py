@@ -1239,6 +1239,9 @@ class ChartsTest(unittest.TestCase):
             container = guard['containers'][0]
             path = next(volume['hostPath']['path'] for volume in guard['volumes'] if volume['name'] == 'state')
             self.assertEqual(path, '/var/lib/aidash-node-guard/' + release)
+            # The guard mounts no state directory that another release can also mount.
+            self.assertEqual([volume['hostPath']['path'] for volume in guard['volumes']
+                              if volume['hostPath']['path'].startswith('/var/lib/aidash-node-guard')], [path])
             self.assertIn({'name': 'AIDASH_GUARD_STATE', 'value': path}, container['env'])
             self.assertIn({'name': 'state', 'mountPath': path}, container['volumeMounts'])
             self.assertEqual(container['readinessProbe']['exec']['command'], ['/opt/aidash/aidash-node-guard', 'ready'])

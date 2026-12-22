@@ -93,7 +93,7 @@ fn runner_response_fixture() {
 		.as_array()
 		.unwrap()
 		.iter()
-		.find(|v| v["path"] == "/v1/allocations/receipts")
+		.find(|v| v["scenario"] == "allocation_receipts")
 		.unwrap();
 	let reply: Page = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
 	assert_eq!(reply.receipts[0].runner_instance, reply.instance);
@@ -105,7 +105,7 @@ fn runner_response_fixture() {
 		.as_array()
 		.unwrap()
 		.iter()
-		.find(|v| v["path"] == format!("/v1/allocations/{}/ack", receipt.allocation_id))
+		.find(|v| v["scenario"] == "allocation_ack")
 		.unwrap();
 	let ack: serde_json::Value = serde_json::from_str(ack["wire"].as_str().unwrap()).unwrap();
 	assert!(
@@ -121,8 +121,7 @@ fn runner_response_fixture() {
 			.as_array()
 			.unwrap()
 			.iter()
-			.filter(|v| v["path"] == "/v1/allocations/receipts")
-			.nth(1)
+			.find(|v| v["scenario"] == "allocation_receipts_after_ack")
 			.unwrap()["wire"]
 			.as_str()
 			.unwrap(),

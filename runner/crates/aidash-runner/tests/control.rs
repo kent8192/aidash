@@ -35,7 +35,7 @@ impl std::io::Write for Logs {
 fn requests() -> Vec<Value> {
 	let mut cases: Vec<Value> =
 		serde_json::from_str(include_str!("../../../fixtures/server-requests.json")).unwrap();
-	// The Python generator freezes time at 1800000000.
+	// The generator freezes time at 1800000000.
 	let lease = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.unwrap()
@@ -51,22 +51,55 @@ fn requests() -> Vec<Value> {
 fn responses() -> Vec<Value> {
 	serde_json::from_str(include_str!("../../../fixtures/runner-responses.json")).unwrap()
 }
+/// The case a scenario ID names. Fixtures grow, so a position is no identity.
+fn scenario(cases: Vec<Value>, name: &str) -> Value {
+	cases
+		.into_iter()
+		.find(|case| case["scenario"] == name)
+		.unwrap_or_else(|| panic!("no fixture for {name}"))
+}
+fn request(name: &str) -> Value {
+	scenario(requests(), name)
+}
+fn response(name: &str) -> Value {
+	scenario(responses(), name)
+}
 fn wire(case: &Value) -> Value {
 	serde_json::from_str(case["wire"].as_str().unwrap()).unwrap()
 }
 
-struct Server(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>);
+/// One Runner process. The controller, the listener and every task they spawn
+/// run on a runtime of their own, so a stop leaves none of them behind.
+struct Server {
+	addr: SocketAddr,
+	runtime: Option<tokio::runtime::Runtime>,
+}
 impl Drop for Server {
+	/// Does not wait, because a drop cannot block an async test. A test that
+	/// restarts over the same root calls `shutdown` instead.
 	fn drop(&mut self) {
-		self.1.abort();
+		if let Some(runtime) = self.runtime.take() {
+			runtime.shutdown_background();
+		}
 	}
 }
 impl Server {
+	/// Stop the process and wait until its tasks are gone, which releases the
+	/// journal's `owner.lock` for the next process.
+	async fn shutdown(mut self) {
+		let runtime = self.runtime.take().unwrap();
+		let limit = Duration::from_secs(10);
+		let started = std::time::Instant::now();
+		tokio::task::spawn_blocking(move || runtime.shutdown_timeout(limit))
+			.await
+			.unwrap();
+		assert!(started.elapsed() < limit, "Runner tasks kept running");
+	}
 	async fn start(cluster: &Cluster, root: &Path) -> Self {
 		Self::start_with(cluster, root, json!({})).await
 	}
 	async fn start_with(cluster: &Cluster, root: &Path, overrides: Value) -> Self {
-		let image = requests()[0]["body"]["image"].clone();
+		let image = request("pod_ensure")["body"]["image"].clone();
 		let mut cfg = json!({"runtime_class":"runsc","image":"runner","maximum_seconds":60,"node_guard":{"namespace":"guard","selector":"app=node-guard"},
         "cpu":2,"host_tasks":512,"processes":128,"memory_bytes":2147483648_u64,"working_bytes":4096,"temporary_bytes":4096,
         "namespace":"sandbox","preview_port":8080,"handover_port":8080,"proxy_endpoint":"http://192.0.2.20:3128","pod_image":image,"helper_image":image,
@@ -82,19 +115,34 @@ impl Server {
 				}
 			}
 		}
+		// A test that captures logs sets its subscriber on its own thread only.
+		let logs = tracing::dispatcher::get_default(Clone::clone);
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&logs)))
+			.build()
+			.unwrap();
 		let controller = Arc::new(Controller::new(Arc::new(cluster.clone()), root.into(), cfg));
-		controller.initialize().await.unwrap();
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let addr = listener.local_addr().unwrap();
-		Self(
-			addr,
-			tokio::spawn(serve(listener, Auth::Loopback, controller)),
-		)
+		// Owned from here on, so that a failed start cannot drop the runtime in async code.
+		let mut server = Self {
+			addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+			runtime: Some(runtime),
+		};
+		let starting = server.runtime.as_ref().unwrap().spawn(async move {
+			controller.initialize().await.unwrap();
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let addr = listener.local_addr().unwrap();
+			tokio::spawn(serve(listener, Auth::Loopback, controller));
+			addr
+		});
+		server.addr = starting.await.unwrap();
+		server
 	}
 	async fn exchange(&self, path: &str, body: Option<&Value>) -> (u16, Value) {
 		let method = if body.is_some() { "POST" } else { "GET" };
 		let data = body.map(Value::to_string).unwrap_or_default();
-		let mut conn = TcpStream::connect(self.0).await.unwrap();
+		let mut conn = TcpStream::connect(self.addr).await.unwrap();
 		let request = format!(
 			"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",
 			data.len()
@@ -145,20 +193,20 @@ async fn server_requests_through_tcp() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
-	let cases = requests();
-	let expected = responses();
-	assert_eq!(cases.len(), 30);
-	assert_eq!(expected.len(), 42);
-	let submit = cases[1]["path"].as_str().unwrap().to_owned();
+	let submit = request("command_submit")["path"]
+		.as_str()
+		.unwrap()
+		.to_owned();
 	let secret = "do-not-persist-this-rotated-credential";
 	let mut python_session = Value::Null;
-	for (i, case) in cases.iter().enumerate() {
+	for case in requests() {
+		let scenario = case["scenario"].as_str().unwrap();
 		let path = case["path"].as_str().unwrap();
-		let reference = &expected[if i == 0 { 5 } else { i + 6 }];
+		let reference = response(scenario);
 		assert_eq!(reference["path"], path);
-		let mut want = wire(reference);
+		let mut want = wire(&reference);
 		// Reproduce the independent checkpoint observations in the frozen response corpus.
-		let pod = wire(&expected[5]);
+		let pod = wire(&response("pod_ensure"));
 		let name = pod["pod"].as_str().unwrap();
 		if path.ends_with("/layer/checkpoint") {
 			cluster.pending(pod["claim"].as_str().unwrap());
@@ -209,7 +257,7 @@ async fn server_requests_through_tcp() {
 		} else {
 			assert_eq!(actual, want, "{path}");
 		}
-		if i == 3 {
+		if scenario == "command_submit_rotated_credential" {
 			let mut rotated = case["body"].clone();
 			rotated["proxy_credential"] = json!(secret);
 			actual = server.call(&submit, Some(&rotated)).await;
@@ -248,8 +296,7 @@ async fn server_requests_through_tcp() {
 #[tokio::test]
 async fn health_and_allocation_ack() {
 	let root = tempfile::tempdir().unwrap();
-	let expected = responses();
-	let page = wire(&expected[4]);
+	let page = wire(&response("allocation_receipts"));
 	let receipt = &page["receipts"][0];
 	let id = receipt["allocation_id"].as_str().unwrap();
 	fs::create_dir(root.path().join("allocations")).unwrap();
@@ -258,10 +305,13 @@ async fn health_and_allocation_ack() {
 	}
 	fs::write(root.path().join(format!("allocations/{id}.json")),json!({"allocation_id":id,"runner_instance":page["instance"],"receipt":receipt,"released":true}).to_string()).unwrap();
 	let server = Server::start(&Cluster::default(), root.path()).await;
-	assert_eq!(server.call("/v1/health", None).await, wire(&expected[0]));
-	for case in &expected[1..=2] {
+	assert_eq!(
+		server.call("/v1/health", None).await,
+		wire(&response("health_v1"))
+	);
+	for case in [response("health_v2"), response("health_v3")] {
 		let h = server.call(case["path"].as_str().unwrap(), None).await;
-		for (key, value) in wire(case).as_object().unwrap() {
+		for (key, value) in wire(&case).as_object().unwrap() {
 			assert_eq!(h[key], *value);
 		}
 		assert_eq!(h["verified"], true);
@@ -272,7 +322,7 @@ async fn health_and_allocation_ack() {
 		}
 	}
 	let activity = server.call("/v1/activity", None).await;
-	let mut idle = wire(&expected[3]);
+	let mut idle = wire(&response("activity"));
 	assert!(activity["last_work_completed"].is_number());
 	idle["last_work_completed"] = activity["last_work_completed"].clone();
 	assert_eq!(activity, idle);
@@ -290,20 +340,21 @@ async fn health_and_allocation_ack() {
 async fn admission_failure_keeps_accepted_commands_visible() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
-	let mut cases = requests();
+	let ensure = request("pod_ensure");
+	let mut submit = request("command_submit");
 	let credential = "sensitive-original-bearer";
-	cases[1]["body"]["proxy_credential"] = json!(credential);
+	submit["body"]["proxy_credential"] = json!(credential);
+	let server = Server::start(&cluster, root.path()).await;
 	{
-		let server = Server::start(&cluster, root.path()).await;
-		for case in &cases[..2] {
+		for case in [&ensure, &submit] {
 			server
 				.call(case["path"].as_str().unwrap(), Some(&case["body"]))
 				.await;
 		}
 		assert_eq!(server.call("/v1/activity", None).await["busy"], true);
 		assert_clean(root.path(), credential);
-		let pod = cases[1]["body"]["placement"]["pod_id"].as_str().unwrap();
-		let op = cases[1]["body"]["operation_id"].as_str().unwrap();
+		let pod = submit["body"]["placement"]["pod_id"].as_str().unwrap();
+		let op = submit["body"]["operation_id"].as_str().unwrap();
 		let record = root.path().join(format!(
 			"task-pods/{pod}/task-{pod}-1/execution-v2/{op}.json"
 		));
@@ -315,41 +366,27 @@ async fn admission_failure_keeps_accepted_commands_visible() {
 		assert!(commands.iter().flatten().any(|v| v == "proxy-stdin"));
 		assert!(!commands.iter().flatten().any(|v| v.contains(credential)));
 	}
-	// Recover from a snapshot as the old process may still have supervisor tasks.
-	let recovered = tempfile::tempdir().unwrap();
-	fn snapshot(src: &Path, dst: &Path) {
-		for entry in fs::read_dir(src).unwrap() {
-			let entry = entry.unwrap();
-			let dest = dst.join(entry.file_name());
-			if entry.file_type().unwrap().is_dir() {
-				fs::create_dir(&dest).unwrap();
-				snapshot(&entry.path(), &dest);
-			} else if entry.file_name() != "owner.lock" {
-				fs::copy(entry.path(), dest).unwrap();
-			}
-		}
-	}
-	snapshot(root.path(), recovered.path());
+	server.shutdown().await;
 	cluster.fail_probe.store(true, Ordering::SeqCst);
-	let server = Server::start(&cluster, recovered.path()).await;
+	let server = Server::start(&cluster, root.path()).await;
 	assert_eq!(server.call("/v3/health", None).await["verified"], false);
-	let mut new = cases[1]["body"].clone();
+	let mut new = submit["body"].clone();
 	new["operation_id"] = json!(Uuid::new_v4());
 	let (status, refusal) = server
-		.exchange(cases[1]["path"].as_str().unwrap(), Some(&new))
+		.exchange(submit["path"].as_str().unwrap(), Some(&new))
 		.await;
 	assert_eq!(status, 409);
 	assert_eq!(refusal["code"], "admission_unverified");
-	let result = &cases[2];
+	let result = request("command_result");
 	let path = result["path"].as_str().unwrap();
-	let result = server.call(path, Some(&result["body"])).await;
-	assert_eq!(result["operation_id"], cases[1]["body"]["operation_id"]);
-	assert_eq!(result["status"], "running");
+	let running = server.call(path, Some(&result["body"])).await;
+	assert_eq!(running["operation_id"], submit["body"]["operation_id"]);
+	assert_eq!(running["status"], "running");
 	server
-		.call(&path.replace("/result", "/stop"), Some(&cases[2]["body"]))
+		.call(&path.replace("/result", "/stop"), Some(&result["body"]))
 		.await;
 	assert_eq!(
-		server.call(path, Some(&cases[2]["body"])).await["status"],
+		server.call(path, Some(&result["body"])).await["status"],
 		"stopped"
 	);
 }
@@ -499,7 +536,7 @@ async fn isolated_profiles_and_external_jobs() {
 	assert_eq!(rendered_stdout["state"], "unsupported");
 	let jobs = "/v3/external-agent-jobs";
 	assert_eq!(server.call(jobs, None).await["verified"], true);
-	let submission = &requests()[29]["body"];
+	let submission = &request("external_agent_job")["body"];
 	let accepted = server.call(jobs, Some(submission)).await;
 	assert_eq!(accepted["status"], "accepted");
 	let id = accepted["operation_id"].as_str().unwrap();
@@ -536,7 +573,7 @@ async fn document_cancel_fences_in_flight_publication_and_survives_restart() {
 		"input": {"path": "original", "size": data.len(), "digest": digest},
 		"chunk": {"offset": 0, "data": STANDARD.encode(data)},
 	});
-	let addr = server.0;
+	let addr = server.addr;
 	let submit_task = tokio::spawn(async move {
 		let mut conn = TcpStream::connect(addr).await.unwrap();
 		let body = submission.to_string();
@@ -586,7 +623,7 @@ async fn document_cancel_fences_in_flight_publication_and_survives_restart() {
 	assert!(after.get("files").is_none());
 	assert!(after.get("result_digest").is_none());
 	// Repeat cancel idempotently after restart.
-	drop(server);
+	server.shutdown().await;
 	let restarted = Server::start_with(
 		&cluster,
 		root.path(),
@@ -632,7 +669,7 @@ async fn document_unconfirmed_retirement_stays_pending_until_retire_succeeds() {
 		"input": {"path": "original", "size": data.len(), "digest": digest},
 		"chunk": {"offset": 0, "data": STANDARD.encode(data)},
 	});
-	let addr = server.0;
+	let addr = server.addr;
 	let submit_task = tokio::spawn(async move {
 		let mut conn = TcpStream::connect(addr).await.unwrap();
 		let body = submission.to_string();
@@ -708,7 +745,7 @@ async fn document_unconfirmed_retirement_stays_pending_until_retire_succeeds() {
 
 #[tokio::test]
 async fn image_source_resolution_auto_and_node_cache() {
-	let ensure_case = requests()[0].clone();
+	let ensure_case = request("pod_ensure");
 	// 1. Explicit nodeCache without resolved_image_source: sends source:"nodeCache" to pin and runs image.
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
@@ -788,7 +825,7 @@ async fn storage_capacity_and_task_pod_expand_endpoints() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
-	let ensure_case = &requests()[0];
+	let ensure_case = request("pod_ensure");
 	let ensured = server
 		.call(
 			ensure_case["path"].as_str().unwrap(),
@@ -850,32 +887,23 @@ async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
-	let cases = requests();
-	// Ensure pod (0), python/start (find index), python/cell (find index)
+	let ensure = request("pod_ensure");
+	let result = request("command_result");
 	server
-		.call(cases[0]["path"].as_str().unwrap(), Some(&cases[0]["body"]))
+		.call(ensure["path"].as_str().unwrap(), Some(&ensure["body"]))
 		.await;
-	let py_start = cases
-		.iter()
-		.find(|c| c["path"].as_str().unwrap().ends_with("/python/start"))
-		.unwrap();
+	let py_start = request("python_start");
 	let session = server
 		.call(py_start["path"].as_str().unwrap(), Some(&py_start["body"]))
 		.await;
 	let session_id = session["operation_id"].as_str().unwrap().to_owned();
-	let py_cell = cases
-		.iter()
-		.find(|c| c["path"].as_str().unwrap().ends_with("/python/cell"))
-		.unwrap();
+	let py_cell = request("python_cell");
 	let cell = server
 		.call(py_cell["path"].as_str().unwrap(), Some(&py_cell["body"]))
 		.await;
 	let cell_id = cell["operation_id"].as_str().unwrap().to_owned();
-	let stop_path = cases[2]["path"]
-		.as_str()
-		.unwrap()
-		.replace("/result", "/stop");
-	let mut stop_body = cases[2]["body"].clone();
+	let stop_path = result["path"].as_str().unwrap().replace("/result", "/stop");
+	let mut stop_body = result["body"].clone();
 	stop_body["operation_id"] = json!(cell_id);
 	server.call(&stop_path, Some(&stop_body)).await;
 	// Stopping the python_cell must also have issued `stop` for the persistent session interpreter!
@@ -895,7 +923,7 @@ async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
 	let cluster2 = Cluster::default();
 	let server2 = Server::start(&cluster2, root2.path()).await;
 	let ensured2 = server2
-		.call(cases[0]["path"].as_str().unwrap(), Some(&cases[0]["body"]))
+		.call(ensure["path"].as_str().unwrap(), Some(&ensure["body"]))
 		.await;
 	let pod_name = ensured2["pod"].as_str().unwrap().to_owned();
 	let session2 = server2
@@ -907,7 +935,7 @@ async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
 		.await;
 	let cell2_id = cell2["operation_id"].as_str().unwrap().to_owned();
 	*cluster2.fail_stop_for.lock().unwrap() = Some(session2_id);
-	let mut stop_body2 = cases[2]["body"].clone();
+	let mut stop_body2 = result["body"].clone();
 	stop_body2["operation_id"] = json!(cell2_id);
 	let _ = server2.exchange(&stop_path, Some(&stop_body2)).await;
 	assert!(
@@ -1073,7 +1101,7 @@ async fn document_cancel_intent_before_submit_and_restart() {
 	);
 
 	// Restart the Runner controller over the same journal root.
-	drop(server);
+	server.shutdown().await;
 	let restarted = Server::start(&cluster, root.path()).await;
 	let mut delayed = committed_job.clone();
 	delayed.usage_tenant = "tenant-a".into();
@@ -1429,7 +1457,7 @@ async fn journal_stop_interrupts_inflight_query_without_blocking() {
 		"chunk": {"offset": 0, "data": STANDARD.encode(input)},
 	});
 
-	let addr = server.0;
+	let addr = server.addr;
 	let query_path = format!("/v2/journal-eval/sessions/{sid}/query");
 	let query_task = tokio::spawn(async move {
 		let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -1486,14 +1514,11 @@ async fn preview_stop_before_start_durably_refuses_delayed_start() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
-	let cases = requests();
+	let ensure = request("pod_ensure");
 	server
-		.call(cases[0]["path"].as_str().unwrap(), Some(&cases[0]["body"]))
+		.call(ensure["path"].as_str().unwrap(), Some(&ensure["body"]))
 		.await;
-	let preview_start = cases
-		.iter()
-		.find(|c| c["path"].as_str().unwrap().ends_with("/previews/start"))
-		.unwrap();
+	let preview_start = request("preview_start");
 	let op = Uuid::new_v4().to_string();
 	let stop_path = preview_start["path"]
 		.as_str()
@@ -1522,7 +1547,7 @@ async fn task_pod_observations_renews_leases_persists_base_deadline_and_reports_
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
-	let ensure_case = &requests()[0];
+	let ensure_case = request("pod_ensure");
 	let ensured = server
 		.call(
 			ensure_case["path"].as_str().unwrap(),
@@ -1557,7 +1582,7 @@ async fn task_pod_observations_renews_leases_persists_base_deadline_and_reports_
 	assert!(poll1["settled_at"].as_i64().is_some());
 
 	// Switching configured helper_image triggers base update_pending with a persisted UID-bound deadline.
-	drop(server);
+	server.shutdown().await;
 	let new_helper = format!("base@sha256:{}", "f".repeat(64));
 	let restarted1 = Server::start_with(
 		&cluster,
@@ -1578,7 +1603,7 @@ async fn task_pod_observations_renews_leases_persists_base_deadline_and_reports_
 	assert_eq!(deadline, first_detected + 86_400);
 
 	// Persisted deadline survives another Runner restart for the same Pod UID.
-	drop(restarted1);
+	restarted1.shutdown().await;
 	let restarted2 =
 		Server::start_with(&cluster, root.path(), json!({"helper_image": new_helper})).await;
 	let poll3 = restarted2
