@@ -1,5 +1,6 @@
 //! Context Journal persistence: the append-only original events behind the
 //! lossy `runs.context` projection, and lease-fenced Compaction Attempts.
+use crate::apps::execution::models::context_journal::RunContextJournal;
 use crate::{
 	Error, Result, apps::execution::models::Run as RunRecord, database::native, store::Store,
 };
@@ -19,6 +20,8 @@ use reinhardt::query::{
 	UpdateStatement,
 };
 use uuid::Uuid;
+
+mod retention;
 
 /// A Subnode Run's cross-Run access is limited to the range handed to its
 /// originating Task, including work delegated by its members.
@@ -148,9 +151,10 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 		}
 		let lines = match self.export(scope, reader_run, target_run, None).await {
 			Ok(lines) => lines,
-			Err(aidash_application::Error::Forbidden)
-				if reader_run != target_run && range.is_some() =>
-			{
+			Err(
+				aidash_application::Error::Forbidden
+				| aidash_application::Error::ForbiddenBecause(_),
+			) if reader_run != target_run && range.is_some() => {
 				self.export(scope, reader_run, target_run, range).await?
 			}
 			Err(error) => return Err(error),
@@ -288,15 +292,8 @@ fn outcome(outcome: Outcome) -> &'static str {
 
 /// Highest journaled sequence of `run`, or 0 before its first entry.
 async fn head(tx: &mut native::Transaction, run: Uuid) -> Result<u64> {
-	let head: i64 = native::query_scalar(
-		&Query::select()
-			.expr(Expr::cust("COALESCE(MAX(seq), 0)"))
-			.from(Alias::new(EVENTS))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **tx)
-	.await?;
+	// journal_advance updates this row once per INSERT, in this transaction.
+	let head = RunContextJournal::require_events(&mut **tx, run, LockType::NoKeyUpdate).await?;
 	u64::try_from(head).map_err(|_| Error::Invalid("context journal head is negative".into()))
 }
 
@@ -507,15 +504,19 @@ impl Store {
 		from: u64,
 		through: u64,
 	) -> Result<Vec<HistoryEntry>> {
-		Self::context_journal_in(self.pool.in_scope(scope), run, from, through).await
+		let mut tx = self.pool.begin(scope).await?;
+		let entries = Self::context_journal_in(&mut *tx, run, from, through).await?;
+		tx.commit().await?;
+		Ok(entries)
 	}
 
 	async fn context_journal_in(
-		executor: impl native::Executor,
+		executor: &mut dyn reinhardt::db::backends::TransactionExecutor,
 		run: Uuid,
 		from: u64,
 		through: u64,
 	) -> Result<Vec<HistoryEntry>> {
+		RunContextJournal::require_events(executor, run, LockType::Share).await?;
 		let rows = native::query(
 			&Query::select()
 				.columns(["seq", "event", "digest"].map(Alias::new))
@@ -690,7 +691,7 @@ impl Store {
 		.await?;
 		let through = through
 			.ok_or_else(|| Error::Conflict("compaction attempt is no longer open".into()))?;
-		let (_, closed) = self
+		let (_, closed, wakes) = self
 			.save_run_in(&mut tx, run, worker, "context.compacted")
 			.await?;
 		if signed(head(&mut tx, run.id).await?)? < through {
@@ -704,6 +705,7 @@ impl Store {
 			));
 		}
 		tx.commit().await?;
+		wakes.deliver(self);
 		super::inference::record_interruptions(&closed);
 		Ok(())
 	}

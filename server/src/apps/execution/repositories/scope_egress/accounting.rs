@@ -6,11 +6,12 @@ use aidash_domain::egress::{
 	price::{EgressPrices, cost_increase},
 };
 use aidash_domain::entities::{ControlSource, RunControlAction};
+use aidash_domain::run_state::{CurrentWait, WaitKind};
 use chrono::{DateTime, NaiveDate, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
 
@@ -51,7 +52,9 @@ async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.and_where(Expr::col("tenant").eq(Expr::value(scope.tenant.clone())))
 			.and_where(Expr::col("control").eq("PAUSED"))
-			.and_where(Expr::col("error").eq(BUDGET_PAUSE))
+			.and_where(Expr::cust(
+				"COALESCE((pending->'recovery'->>'egress_budget_paused')::boolean, false)",
+			))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(tx.as_mut())
@@ -60,7 +63,7 @@ async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool
 }
 
 /// What posting traffic decided for its connection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Posted {
 	/// The Run's Budgets refuse more traffic, so the connection ends.
 	pub stop: bool,
@@ -213,18 +216,38 @@ impl Traffic {
 			Gate::Sleep { .. } => false,
 		};
 		if paused {
-			let control = store
-				.control_one_in_as(
+			let (control, control_wakes) = store
+				.control_one_in_as_with_wakes(
 					tx.as_mut(),
 					run,
 					RunControlAction::Pause,
 					ControlSource::System,
 				)
 				.await?;
+			// Gateway has no Card Writer privileges. The durable request is swept.
+			control_wakes.defer_to_sweep();
 			native::query(
 				&Query::update()
 					.table(Alias::new("task_executions"))
-					.value(Alias::new("error"), BUDGET_PAUSE)
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"jsonb_set(pending, '{recovery,egress_budget_paused}', 'true'::jsonb, true)",
+						),
+					)
+					.value_expr(
+						Alias::new("causes"),
+						SimpleExpr::CustomWithExpr(
+							"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".into(),
+							vec![
+								Expr::value(serde_json::to_value(CurrentWait {
+									kind: WaitKind::Budget,
+									detail: BUDGET_PAUSE.into(),
+								})?)
+								.into(),
+							],
+						),
+					)
 					.and_where(Expr::col("id").eq(Expr::value(run)))
 					.to_string(PostgresQueryBuilder),
 			)

@@ -112,7 +112,6 @@ pub(crate) async fn defer(store: &Store, id: Uuid, token: Uuid, space: Uuid) -> 
 					.table("task_executions")
 					.value(Alias::new("pending"), run.stored_pending()?)
 					.value_expr(Alias::new("lease_owner"), Expr::null())
-					.value_expr(Alias::new("lease_until"), Expr::null())
 					.value_expr(
 						Alias::new("revision"),
 						Expr::col("revision").add(Expr::value(1_i64)),
@@ -121,13 +120,19 @@ pub(crate) async fn defer(store: &Store, id: Uuid, token: Uuid, space: Uuid) -> 
 					.and_where(Expr::col("id").eq(Expr::value(id)))
 					.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
 					.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
-					.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
+					.and_where(crate::apps::execution::models::RunLease::live(
+						"task_executions",
+					))
 					.and_where(Expr::col("control").eq("ACTIVE"))
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut **tx)
 			.await?;
-			Ok((changed.rows_affected() == 1).then_some(wait))
+			if changed.rows_affected() != 1 {
+				return Ok(None);
+			}
+			crate::apps::execution::models::RunLease::release(tx.as_mut(), id, token).await?;
+			Ok(Some(wait))
 		})
 		.await?;
 	if let Some(wait) = saved {

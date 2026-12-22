@@ -11,7 +11,7 @@ mod validation;
 pub mod work_queue;
 
 pub use document::*;
-pub use evidence::EvidenceRequirement;
+pub use evidence::{EvidenceRequirement, EvidenceSource, HandoffOperation, QueueItemInputValue};
 
 /// The JSON Schema a Topology document is checked against, derived from [`Topology`].
 pub fn schema() -> &'static serde_json::Value {

@@ -98,7 +98,7 @@ async fn approved_agent(
 	};
 	match scope.catalog(&reference, "agent.execute").await {
 		Ok(entry) => Ok(Ok(entry)),
-		Err(Error::Forbidden) => Ok(Err(reference)),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(Err(reference)),
 		Err(error) => Err(error),
 	}
 }
@@ -130,7 +130,9 @@ async fn check_binding(
 		{
 			return Ok(UseRecheck::EmbeddingUnavailable(saved.identity.local()));
 		}
-		let current = if optional_tool(&snapshot.agent, &saved.identity) {
+		let current = if optional_tool(&snapshot.agent, &saved.identity)
+			|| crate::registry::system::switchable(&saved.definition)
+		{
 			scope.optional_tool_metadata(&saved.identity.local()).await
 		} else if aidash_domain::registry::bindings::sources::is_selection_decider(
 			&saved.definition,
@@ -154,7 +156,9 @@ async fn check_binding(
 		};
 		let mut current = match current {
 			Ok(current) => current,
-			Err(Error::Forbidden) => return Ok(UseRecheck::Blocked(saved.identity.local())),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				return Ok(UseRecheck::Blocked(saved.identity.local()));
+			}
 			Err(error) => return Err(error),
 		};
 		// A Built-in agent is stored without binding normalization; admission
@@ -162,6 +166,10 @@ async fn check_binding(
 		if current.binding_normalization.is_none() && current.kind == "agent" {
 			current.binding_normalization = saved.definition.binding_normalization.clone();
 		}
+		let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
+			current,
+			&saved.definition,
+		);
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?) != saved.digest {
 			return Err(if is_reference_embedding {
 				embedding_unavailable()
@@ -213,7 +221,11 @@ pub async fn authorize(
 	scope.require_live(run.task_id, &reference).await?;
 	let (entry, agent) = match recheck(scope, run, read_context).await? {
 		UseRecheck::Usable { entry, agent } => (entry, agent),
-		UseRecheck::Blocked(_) => return Err(Error::Forbidden),
+		UseRecheck::Blocked(_) => {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
+		}
 		UseRecheck::EmbeddingUnavailable(_) => return Err(embedding_unavailable()),
 	};
 	super::require_agent(scope.bundle(), &run.executor_subject(scope.node_id()))?;
