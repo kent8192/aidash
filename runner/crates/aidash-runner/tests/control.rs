@@ -1209,6 +1209,74 @@ async fn refused_stop_of_an_ended_command_stops_the_process_it_left_running() {
 		assert_eq!(ended["stop_pending"], false);
 	}
 }
+
+#[tokio::test]
+async fn expired_command_is_stopped_only_when_it_has_no_saved_result() {
+	let ensure = request("/pods/ensure");
+	let submit = request("/commands/submit");
+	let id = submit["body"]["operation_id"].as_str().unwrap();
+	let left = format!("{id}.left");
+	for completed in [true, false] {
+		let before = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let server = Server::start(&cluster, before.path()).await;
+		server.call(path(&ensure), Some(&ensure["body"])).await;
+		server.call(path(&submit), Some(&submit["body"])).await;
+		drop(server);
+		// The next Runner starts long after the time limit of the command.
+		let after = tempfile::tempdir().unwrap();
+		copy_tree(before.path(), after.path());
+		let record = |operation: &str| command_record(after.path(), &submit["body"], operation);
+		let mut expired = record(id);
+		expired["accepted_at"] = json!(0);
+		fs::write(
+			task_journal(after.path(), &submit["body"])
+				.join("execution-v2")
+				.join(format!("{id}.json")),
+			expired.to_string(),
+		)
+		.unwrap();
+		let stops = || {
+			let commands = cluster.commands.lock().unwrap();
+			commands
+				.iter()
+				.filter(|c| c.get(1).is_some_and(|s| s == "stop"))
+				.count()
+		};
+		if completed {
+			cluster.leave_process(id);
+			*cluster.lose_result_of.lock().unwrap() = Some(id.to_owned());
+		}
+		let _server = Server::start(&cluster, after.path()).await;
+		if completed {
+			// Without an answer nobody knows whether the command still runs.
+			tokio::time::sleep(Duration::from_millis(500)).await;
+			assert_eq!(record(id)["status"], "running");
+			assert_eq!(stops(), 0);
+			*cluster.lose_result_of.lock().unwrap() = None;
+		}
+		timeout(Duration::from_secs(10), async {
+			while record(id)["status"] == "running" {
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.expect("the restarted Runner should settle the command");
+		let ended = record(id);
+		if completed {
+			assert_eq!(ended["status"], "completed", "{ended}");
+			assert_eq!(ended["exit_code"], 0);
+			assert_eq!(ended["left_running"], left);
+			assert_eq!(stops(), 0);
+			assert_eq!(record(&left)["status"], "running");
+			assert_ne!(record(&left)["stop_pending"], true);
+		} else {
+			assert_eq!(ended["status"], "stopped", "{ended}");
+			assert_eq!(ended["stop_reason"], "timed_out");
+			assert_eq!(stops(), 1);
+		}
+	}
+}
 /// The journal of a Runner that ended while it stopped the interpreter of an
 /// aborted cell. `cell` holds the changes to the cell's record. Returns the
 /// cluster, the journal, the Pod, the session and the cell.

@@ -42,6 +42,8 @@ pub struct Cluster {
 	/// This command completed and left a process running. The Runner learns it
 	/// only after its stop was refused.
 	pub leaves_running: Arc<Mutex<Option<String>>>,
+	/// The helper gives no answer about the result of this command.
+	pub lose_result_of: Arc<Mutex<Option<String>>>,
 	/// The helper cannot read the result of this command.
 	pub fail_result_for: Arc<Mutex<Option<String>>>,
 	pub fail_isolated_retire: Arc<AtomicBool>,
@@ -86,6 +88,14 @@ pub struct Cluster {
 	port_busy: Arc<AtomicBool>,
 }
 impl Cluster {
+	/// Complete a command that leaves a process running.
+	pub fn leave_process(&self, id: &str) {
+		*self.leaves_running.lock().unwrap() = Some(id.to_owned());
+		let mut proofs = self.proofs.lock().unwrap();
+		let (run, key, _) = proofs[id].clone();
+		proofs.insert(format!("{id}.left"), (run.clone(), key.clone(), false));
+		proofs.insert(id.to_owned(), (run, key, true));
+	}
 	/// End a command as its supervisor does: the result is saved, and nothing is
 	/// left to stop.
 	pub fn end_command(&self, id: &str) {
@@ -517,10 +527,7 @@ impl KubeTransport for Cluster {
 				return failed();
 			}
 			if self.leaves_running.lock().unwrap().as_deref() == Some(id.as_str()) {
-				let mut proofs = self.proofs.lock().unwrap();
-				let (run, key, _) = proofs[id].clone();
-				proofs.insert(format!("{id}.left"), (run.clone(), key.clone(), false));
-				proofs.insert(id.clone(), (run, key, true));
+				self.leave_process(id);
 				return failed();
 			}
 			// A command that cannot be stopped keeps its supervisor.
@@ -534,6 +541,12 @@ impl KubeTransport for Cluster {
 			json!({"status":"stopped"})
 		} else if r.command.get(1).is_some_and(|s| s == "result") {
 			let id = &r.command[2];
+			if self.lose_result_of.lock().unwrap().as_deref() == Some(id.as_str()) {
+				return Execution {
+					outcome: Outcome::Unknown("exec deadline elapsed".into()),
+					..failed()
+				};
+			}
 			if self.fail_result_for.lock().unwrap().as_deref() == Some(id.as_str()) {
 				return failed();
 			}
@@ -623,6 +636,7 @@ fn failed() -> Execution {
 		stderr: Output::default(),
 		outcome: Outcome::Remote(Box::new(Status {
 			status: Some("Failure".into()),
+			reason: Some("NonZeroExitCode".into()),
 			..Default::default()
 		})),
 	}
