@@ -1,5 +1,4 @@
 //! Runner control HTTP boundary. Controllers own admission, journals and operation lifetimes.
-pub mod canonical;
 pub mod kube_transport;
 mod listener;
 pub mod telemetry;
@@ -31,6 +30,7 @@ pub struct Handshake {
 	pub acp: AcpManifest,
 }
 
+#[derive(Debug)]
 pub struct Failure(pub StatusCode, pub Box<Refusal>);
 impl IntoResponse for Failure {
 	fn into_response(self) -> Response {

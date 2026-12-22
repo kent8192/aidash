@@ -113,7 +113,7 @@ impl ControlPlane for Controller {
 			return Err(Failure(
 				axum::http::StatusCode::CONFLICT,
 				Box::new(Refusal {
-					code: aidash_runner_protocol::error::ExecutionPodErrorCode::StaleGeneration,
+					code: aidash_runner_protocol::ExecutionPodErrorCode::StaleGeneration,
 					message: "placement retired".into(),
 					detail: None,
 				}),

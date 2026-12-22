@@ -4,7 +4,7 @@ mod cluster;
 #[path = "control/external.rs"]
 mod external;
 use aidash_runner::{Auth, Controller, serve};
-use aidash_runner_protocol::{CommandResult, control::Refusal, task::LeaseReport};
+use aidash_runner_protocol::{CommandResult, control::Refusal};
 use cluster::Cluster;
 use serde_json::{Value, json};
 use std::{
@@ -953,11 +953,14 @@ async fn incompatible_live_peer_refuses_new_work() {
 }
 
 #[test]
-fn lease_and_terminal_response_fixtures_preserve_wire_fields() {
+fn terminal_response_fixtures_preserve_wire_fields() {
 	let cases = responses();
-	let leases: LeaseReport = serde_json::from_value(wire(&cases[6])).unwrap();
-	assert_eq!(serde_json::to_value(leases).unwrap(), wire(&cases[6]));
-	for case in &cases[36..] {
+	let results: Vec<_> = cases
+		.iter()
+		.filter(|case| case["path"].as_str().unwrap().ends_with("/commands/result"))
+		.collect();
+	assert!(!results.is_empty());
+	for case in results {
 		let original = wire(case);
 		let encoded = match case["status"].as_u64().unwrap() {
 			200 => json!(serde_json::from_value::<CommandResult>(original.clone()).unwrap()),

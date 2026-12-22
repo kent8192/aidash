@@ -251,7 +251,6 @@ fn run(args: &[&str]) -> Result<()> {
 		] => operations::run(args),
 		["prepare", rest @ ..] => prepare(rest),
 		["checkpoint", rest @ ..] => checkpoint::run(rest),
-		["task-layer", "manifest", file, offset] => checkpoint::run(&["manifest", file, offset]),
 		["changes", offset, size] | ["system-changes", "read", offset, size] => {
 			changes::read_chunk(Path::new("/scratch-system"), offset.parse()?, size.parse()?)
 		}

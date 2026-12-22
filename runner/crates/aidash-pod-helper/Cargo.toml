@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aidash-runner-proof.workspace = true
 aidash-runner-protocol.workspace = true
 serde_json.workspace = true
 anyhow = "1"

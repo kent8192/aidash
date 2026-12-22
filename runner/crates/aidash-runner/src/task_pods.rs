@@ -120,7 +120,7 @@ fn pod_end_reason(v: &V, recorded_stop: Option<&str>) -> &'static str {
 	}
 }
 
-fn parse_pod_identity(v: &V) -> Option<(String, u64, Option<String>, Option<u64>, String)> {
+fn parse_pod_identity(v: &V) -> Option<(String, u64, Option<String>, Option<u64>)> {
 	let labels = v["metadata"]["labels"].as_object()?;
 	if labels.get("aidash.run/admission").and_then(V::as_str) == Some("true") {
 		return None;
@@ -160,14 +160,8 @@ fn parse_pod_identity(v: &V) -> Option<(String, u64, Option<String>, Option<u64>
 				.and_then(|p| p["task_generation"].as_u64())
 		})
 		.filter(|&n| n >= 1 && n <= i64::MAX as u64);
-	let task_layer_id = task_generation.map(|_| layer.clone());
-	Some((
-		pod_id,
-		pod_generation,
-		task_layer_id,
-		task_generation,
-		layer,
-	))
+	let task_layer_id = task_generation.map(|_| layer);
+	Some((pod_id, pod_generation, task_layer_id, task_generation))
 }
 fn now() -> u64 {
 	SystemTime::now()
@@ -696,7 +690,7 @@ impl Controller {
 
 		for pod in pods {
 			let v = json!(pod);
-			let Some((pod_id, pod_generation, task_layer_id, task_generation, _layer)) =
+			let Some((pod_id, pod_generation, task_layer_id, task_generation)) =
 				parse_pod_identity(&v)
 			else {
 				continue;
