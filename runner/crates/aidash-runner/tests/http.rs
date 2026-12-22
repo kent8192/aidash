@@ -1,7 +1,7 @@
 use aidash_runner::*;
-use aidash_runner_protocol::{control::*, task::*, version::*};
+use aidash_runner_protocol::{PodReceipt, control::*, task::*, version::*};
 use axum::{
-	body::Bytes,
+	body::{Body, Bytes},
 	http::request::Parts,
 	response::{IntoResponse, Response},
 };
@@ -85,6 +85,75 @@ impl TaskPodControl for Controller {
 			accepted: !retired,
 			retired,
 		})
+	}
+}
+/// The path and the placement name one Task; a stale one is refused.
+fn placed<T>(task: Uuid, request: &TaskRequest<T>) -> Reply<()> {
+	if task == request.placement.fence.task_id {
+		Ok(())
+	} else {
+		Err(stale())
+	}
+}
+#[async_trait::async_trait]
+impl TaskLayerControl for Controller {
+	async fn ensure(&self, task: Uuid, request: TaskRequest<EnsurePod>) -> Reply<PodReceipt> {
+		placed(task, &request)?;
+		Ok(PodReceipt {
+			protocol: "aidash-runner/3".into(),
+			pod: trace().to_string(),
+			claim: request.request.scratch_space_id,
+			reset: false,
+			image_changed: false,
+		})
+	}
+	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
+		placed(task, &request)?;
+		Ok(PodEnded {
+			gone: false,
+			stopped: true,
+			deleted: false,
+		})
+	}
+	async fn delete(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
+		placed(task, &request)?;
+		Ok(PodEnded {
+			gone: false,
+			stopped: false,
+			deleted: true,
+		})
+	}
+	async fn quiesce(&self, task: Uuid, request: TaskRequest<Quiesce>) -> Reply<Quiescent> {
+		placed(task, &request)?;
+		Ok(Quiescent { quiescent: true })
+	}
+	/// Sends its trace as the archive.
+	async fn checkpoint(&self, task: Uuid, request: TaskRequest<SnapshotRequest>) -> Reply<Body> {
+		placed(task, &request)?;
+		Ok(Body::from(trace().to_string()))
+	}
+	async fn release(&self, task: Uuid, request: TaskRequest<LayerRelease>) -> Reply<Released> {
+		placed(task, &request)?;
+		Ok(Released {
+			released: true,
+			gone: false,
+		})
+	}
+	async fn prune(&self, task: Uuid, request: TaskRequest<Prune>) -> Reply<bool> {
+		placed(task, &request).map(|()| true)
+	}
+	async fn prune_chunk(&self, task: Uuid, request: TaskRequest<PruneChunk>) -> Reply<bool> {
+		placed(task, &request).map(|()| true)
+	}
+	async fn purge_legacy_space(&self, _: Uuid) -> Reply<Deleted> {
+		Ok(Deleted { deleted: true })
+	}
+}
+#[async_trait::async_trait]
+impl BaseBlobControl for Controller {
+	async fn blob(&self, _: Uuid, digest: &str, _: Parts, body: Bytes) -> Reply<Response> {
+		assert_eq!(digest, "d");
+		Ok(format!("{} {}", body.len(), trace()).into_response())
 	}
 }
 #[async_trait::async_trait]
@@ -239,6 +308,8 @@ async fn send(mut stream: impl AsyncRead + AsyncWrite + Unpin, route: &str, body
 	response
 }
 
+const BLOB: &str = "PATCH /v3/spaces/00000000-0000-0000-0000-000000000001/base/blobs/d";
+
 #[tokio::test]
 async fn limits_and_trace() {
 	let (addr, _) = start(Auth::Loopback).await;
@@ -246,8 +317,7 @@ async fn limits_and_trace() {
 		("POST /v3/external-agent-jobs", (2 << 20) + 1024),
 		("POST /v2/mcp/call", 6 << 20),
 		("POST /v3/tasks/t/browser/call", 6 << 20),
-		("PATCH /v2/base/chunk", 16 << 20),
-		("PATCH /v3/spaces/s/base/blobs/d", 3 << 20),
+		(BLOB, 16 << 20),
 		("POST /v3/external-agent-jobs/j/inputs/f", 3 << 20),
 	] {
 		let r = send(
@@ -272,7 +342,7 @@ async fn limits_and_trace() {
 			6 << 20,
 		),
 		("POST /v2/mcp/call", 6 << 20),
-		("PATCH /v2/base/chunk", 16 << 20),
+		(BLOB, 16 << 20),
 	] {
 		let r = send(
 			TcpStream::connect(addr).await.unwrap(),
@@ -359,6 +429,76 @@ async fn typed_routes_keep_the_boundary_of_the_others() {
 		*plane.polls.lock().unwrap(),
 		[(Some(boot), 4), (Some(boot), 0), (None, 0)]
 	);
+}
+
+#[tokio::test]
+async fn task_layer_routes_take_their_own_requests_only() {
+	let (addr, _) = start(Auth::Loopback).await;
+	let call = async |route: &str, body: &str| {
+		let stream = TcpStream::connect(addr).await.unwrap();
+		let r = send(stream, route, body.as_bytes()).await;
+		assert!(r.contains("x-request-id: abc"), "{route}: {r}");
+		assert!(r.contains("cache-control: no-store"), "{route}: {r}");
+		let (head, body) = r.split_once("\r\n\r\n").unwrap();
+		let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+		(status, head.to_owned(), body.to_owned())
+	};
+	let requests: Vec<serde_json::Value> =
+		serde_json::from_str(include_str!("../../../fixtures/server-requests.json")).unwrap();
+	let trace = "0123456789abcdef0123456789abcdef";
+	for (scenario, want) in [
+		("pod_ensure", trace),
+		("pod_stop", r#"{"stopped":true}"#),
+		("pod_delete", r#"{"deleted":true}"#),
+		("layer_quiesce", r#"{"quiescent":true}"#),
+		("layer_checkpoint_final", trace),
+		("layer_checkpoint_stint", trace),
+		("layer_release", r#"{"released":true}"#),
+		("layer_prune_chunk", "true"),
+		("layer_prune", "true"),
+		("legacy_space_purge", r#"{"deleted":true}"#),
+	] {
+		let case = requests.iter().find(|c| c["scenario"] == scenario).unwrap();
+		let (path, body) = (case["path"].as_str().unwrap(), case["body"].to_string());
+		let (status, head, answer) = call(&format!("POST {path}"), &body).await;
+		assert_eq!(status, 200, "{scenario}: {answer}");
+		assert!(answer.contains(want), "{scenario}: {answer}");
+		let archive = scenario.starts_with("layer_checkpoint");
+		assert_eq!(head.contains("content-type: application/x-tar"), archive);
+		assert_eq!(call(&format!("GET {path}"), "").await.0, 405, "{scenario}");
+
+		let named = path.contains("/tasks/");
+		let mut wrong = vec![(format!("POST {path}"), "{}".to_owned())];
+		if named {
+			let (head, route) = path.split_at("/v3/tasks/".len());
+			let route = route.split_once('/').unwrap().1;
+			wrong.push((format!("POST {head}not-a-task/{route}"), body.clone()));
+			let other = format!("POST {head}00000000-0000-0000-0000-0000000000ff/{route}");
+			let (status, _, refusal) = call(&other, &body).await;
+			assert_eq!(status, 409, "{scenario}: {refusal}");
+			assert!(refusal.contains("stale_generation"), "{scenario}");
+		} else {
+			wrong.push((format!("POST {path}"), format!("{body:513}")));
+		}
+		for (route, body) in wrong {
+			let (status, _, refusal) = call(&route, &body).await;
+			assert_eq!(status, 400, "{route}: {refusal}");
+			assert!(refusal.contains("invalid_request"), "{route}: {refusal}");
+		}
+	}
+	for method in ["OPTIONS", "HEAD", "PATCH"] {
+		let route = BLOB.replace("PATCH", method);
+		assert_eq!(call(&route, "").await.0, 200, "{route}");
+	}
+	assert_eq!(call(&BLOB.replace("PATCH", "POST"), "").await.0, 405);
+	let over = |limit: usize| "0".repeat(limit + 1);
+	assert_eq!(call(BLOB, &over(16 << 20)).await.0, 413);
+	let ensure = "POST /v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure";
+	assert_eq!(call(ensure, &over(2 << 20)).await.0, 413);
+	let route = "PATCH /v3/spaces/not-a-space/base/blobs/d";
+	let (status, _, refusal) = call(route, "").await;
+	assert_eq!(status, 400);
+	assert!(refusal.contains("invalid_request"), "{refusal}");
 }
 
 fn encode_b64(bytes: &[u8]) -> String {
@@ -643,6 +783,8 @@ async fn workload_authorization_and_rotation() {
 			("activity", "blue", "/v3/task-pods/observations", 403),
 			("worker", "red", "/v2/storage-capacity", 403),
 			("activity", "blue", "/v2/allocations", 403),
+			("activity", "blue", "/v3/legacy-spaces/purge", 403),
+			("worker", "red", "/v3/legacy-spaces/purge", 403),
 		] {
 			let (cert, key) = leaf(issuer, role, cell);
 			let mut roots = RootCertStore::empty();

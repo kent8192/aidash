@@ -1,5 +1,6 @@
 use aidash_runner::kube_transport::*;
 use anyhow::Result;
+use axum::body::Bytes;
 use k8s_openapi::{
 	DeepMerge,
 	api::{
@@ -18,6 +19,7 @@ use std::{
 	},
 	time::Duration,
 };
+use tokio::sync::{Notify, mpsc};
 
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
@@ -33,6 +35,15 @@ pub struct Cluster {
 	pub fail_read: Arc<Mutex<Option<&'static str>>>,
 	/// The API status a claim patch answers instead of applying it.
 	pub refuse_claim_patch: Arc<Mutex<Option<u16>>>,
+	/// Deleted claims stay, as they do while a volume is still unmounted.
+	pub keep_deleted_claims: Arc<AtomicBool>,
+	pub retain_volumes: Arc<AtomicBool>,
+	/// What the helper reads from a Task Layer. A default is one empty file.
+	pub layer: Arc<Mutex<Option<Vec<u8>>>>,
+	/// The copy stops after its first chunk until this is notified.
+	pub hold_copy: Arc<Mutex<Option<Arc<Notify>>>>,
+	/// The connection to the helper breaks after this many bytes.
+	pub break_copy: Arc<Mutex<Option<usize>>>,
 	pub block_doc_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 	pub block_journal_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
@@ -44,18 +55,30 @@ pub struct Cluster {
 	task_pods: Arc<AtomicUsize>,
 }
 impl Cluster {
-	pub fn pending(&self, name: &str) {
+	pub fn put_claim(&self, claim: PersistentVolumeClaim) {
+		self.claims.lock().unwrap().insert(claim.name_any(), claim);
+	}
+	pub fn lose_claim(&self, name: &str) {
+		self.claims.lock().unwrap().remove(name).unwrap();
+	}
+	/// A Pod mounted the claim, so it has a volume now.
+	pub fn bind(&self, name: &str) {
 		let mut claims = self.claims.lock().unwrap();
 		let claim = claims.get_mut(name).unwrap();
-		claim.status.get_or_insert_default().phase = Some("Pending".into());
-		claim.spec.get_or_insert_default().volume_name = None;
+		claim.status.get_or_insert_default().phase = Some("Bound".into());
+		claim.spec.get_or_insert_default().volume_name = claim.metadata.uid.clone();
 	}
 	pub fn evict(&self, name: &str) {
-		for claim in self.claims.lock().unwrap().values_mut() {
-			claim.status.get_or_insert_default().phase = Some("Bound".into());
-			claim.spec.get_or_insert_default().volume_name = claim.metadata.uid.clone();
-		}
 		self.pods.lock().unwrap().remove(name).unwrap();
+	}
+	/// The process of an operation ended, and nobody has asked for it yet.
+	pub fn finish(&self, operation: &str) {
+		self.proofs.lock().unwrap().get_mut(operation).unwrap().2 = true;
+	}
+	/// The Pod's sandbox ended and Kubernetes still lists it.
+	pub fn crash(&self, name: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		pods.get_mut(name).unwrap().status.as_mut().unwrap().phase = Some("Failed".into());
 	}
 	/// The Pod's sandbox runs, but its helper has not answered yet.
 	pub fn starting(&self, name: &str) {
@@ -142,8 +165,9 @@ impl KubeTransport for Cluster {
 		let mut pods = self.pods.lock().unwrap();
 		anyhow::ensure!(!pods.contains_key(&p.name_any()));
 		// Kubernetes never gives a second Task Pod the UID of the first.
-		if p.labels().contains_key("aidash.run/task-layer")
-			&& self.task_pods.fetch_add(1, Ordering::SeqCst) > 0
+		if p.labels().contains_key("aidash.run/checkpoint")
+			|| p.labels().contains_key("aidash.run/task-layer")
+				&& self.task_pods.fetch_add(1, Ordering::SeqCst) > 0
 		{
 			p.metadata.uid = Some(uuid::Uuid::new_v4().to_string());
 		}
@@ -202,9 +226,17 @@ impl KubeTransport for Cluster {
 		else {
 			return Ok(None);
 		};
-		Ok(Some(serde_json::from_value(
-			json!({"metadata":{"name":name},"spec":{"storageClassName":"csi","csi":{"driver":"pd.csi.storage.gke.io","volumeHandle":name},"claimRef":{"name":pvc.metadata.name,"uid":pvc.metadata.uid,"namespace":"sandbox"}}}),
-		)?))
+		let policy = if self.retain_volumes.load(Ordering::SeqCst) {
+			"Retain"
+		} else {
+			"Delete"
+		};
+		let mut pv = json!({"metadata":{"name":name},"spec":{"persistentVolumeReclaimPolicy":policy,"claimRef":{"name":pvc.metadata.name,"uid":pvc.metadata.uid,"namespace":"sandbox"}}});
+		if let Some(class) = storage_class(pvc) {
+			pv["spec"]["storageClassName"] = json!(class);
+			pv["spec"]["csi"] = json!({"driver":"pd.csi.storage.gke.io","volumeHandle":name});
+		}
+		Ok(Some(serde_json::from_value(pv)?))
 	}
 	async fn get_claim(&self, name: &str) -> Result<Option<PersistentVolumeClaim>> {
 		Ok(self.claims.lock().unwrap().get(name).cloned())
@@ -263,12 +295,15 @@ impl KubeTransport for Cluster {
 				.requests
 				.get_or_insert_default()
 				.insert("storage".into(), qty.clone());
-			claim
-				.status
-				.get_or_insert_default()
-				.capacity
-				.get_or_insert_default()
-				.insert("storage".into(), qty);
+			// Only the driver of a storage class grows the volume itself.
+			if storage_class(claim).is_some() {
+				claim
+					.status
+					.get_or_insert_default()
+					.capacity
+					.get_or_insert_default()
+					.insert("storage".into(), qty);
+			}
 		}
 		Ok(claim.clone())
 	}
@@ -298,8 +333,13 @@ impl KubeTransport for Cluster {
 	}
 	async fn delete_claim(&self, name: &str, uid: &str) -> Result<()> {
 		let mut claims = self.claims.lock().unwrap();
-		if let Some(p) = claims.get(name) {
+		if let Some(p) = claims.get_mut(name) {
 			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
+			if self.keep_deleted_claims.load(Ordering::SeqCst) {
+				p.metadata.deletion_timestamp =
+					Some(serde_json::from_value(json!("2026-12-22T00:00:00Z"))?);
+				return Ok(());
+			}
 		}
 		claims.remove(name);
 		Ok(())
@@ -417,8 +457,6 @@ impl KubeTransport for Cluster {
 			json!(true)
 		} else if cmd.contains("foldscope") {
 			json!({"threads":[],"duties":[],"root":[]})
-		} else if cmd.contains(" checkpoint") {
-			return output(archive());
 		} else if cmd.contains("aidash-acp") {
 			json!({"status":"stopped","reason":"cancelled"})
 		} else if r.command.get(1).is_some_and(|s| s == "stop") {
@@ -454,6 +492,34 @@ impl KubeTransport for Cluster {
 		};
 		output(serde_json::to_vec(&result).unwrap())
 	}
+	async fn exec_output(&self, r: Exec, stdout: mpsc::Sender<Bytes>) -> Execution {
+		self.commands.lock().unwrap().push(r.command.clone());
+		let pod = self.pod(&r.pod).expect("exec in a Pod that is not there");
+		let containers = pod.spec.unwrap().containers;
+		assert!(containers.iter().any(|c| c.name == r.container));
+		assert_eq!(r.command[1], "checkpoint");
+		let mut layer = self.layer.lock().unwrap().clone().unwrap_or_else(archive);
+		let broken = *self.break_copy.lock().unwrap();
+		if let Some(at) = broken {
+			layer.truncate(at);
+		}
+		let hold = self.hold_copy.lock().unwrap().clone();
+		for (at, chunk) in layer.chunks(64 << 10).enumerate() {
+			if at == 1
+				&& let Some(gate) = &hold
+			{
+				gate.notified().await;
+			}
+			if stdout.send(Bytes::copy_from_slice(chunk)).await.is_err() {
+				break;
+			}
+		}
+		let mut done = output(vec![]);
+		if broken.is_some() || stdout.is_closed() {
+			done.outcome = Outcome::Unknown("connection lost".into());
+		}
+		done
+	}
 	async fn exec_interactive(
 		&self,
 		r: Exec,
@@ -481,6 +547,9 @@ impl KubeTransport for Cluster {
 		output(stdout)
 	}
 }
+fn storage_class(claim: &PersistentVolumeClaim) -> Option<&str> {
+	claim.spec.as_ref()?.storage_class_name.as_deref()
+}
 fn output(data: Vec<u8>) -> Execution {
 	Execution {
 		stdout: Output {
@@ -494,17 +563,18 @@ fn output(data: Vec<u8>) -> Execution {
 		})),
 	}
 }
-// A tar archive of one empty regular file.
-pub fn archive() -> Vec<u8> {
+fn archive() -> Vec<u8> {
+	archive_of(&[])
+}
+/// A tar archive of one regular file.
+pub fn archive_of(content: &[u8]) -> Vec<u8> {
 	let mut archive = tar::Builder::new(Vec::new());
 	let mut header = tar::Header::new_ustar();
-	header.set_size(0);
+	header.set_size(content.len() as u64);
 	header.set_mode(0o644);
 	header.set_uid(0);
 	header.set_gid(0);
 	header.set_mtime(0);
-	archive
-		.append_data(&mut header, "a", std::io::empty())
-		.unwrap();
+	archive.append_data(&mut header, "a", content).unwrap();
 	archive.into_inner().unwrap()
 }

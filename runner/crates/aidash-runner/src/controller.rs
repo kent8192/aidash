@@ -1,8 +1,13 @@
 use super::*;
-use aidash_runner_protocol::task::{
-	AllocationHealth, CapacityMetrics, ExpandRequest, ExpandResponse, ObservationPoll, PoolRequest,
-	PoolResponse, StorageCapacity,
+use aidash_runner_protocol::{
+	PodReceipt,
+	task::{
+		AllocationHealth, CapacityMetrics, Deleted, EnsurePod, ExpandRequest, ExpandResponse,
+		LayerRelease, ObservationPoll, PodEnded, PodLifecycle, PoolRequest, PoolResponse, Prune,
+		PruneChunk, Quiesce, Quiescent, Released, SnapshotRequest, StorageCapacity, TaskRequest,
+	},
 };
+use axum::body::Body;
 use kube_transport::KubeTransport;
 use serde_json::Value;
 use std::{path::PathBuf, sync::OnceLock};
@@ -248,6 +253,58 @@ impl TaskPodControl for Controller {
 	}
 }
 #[async_trait::async_trait]
+impl TaskLayerControl for Controller {
+	async fn ensure(&self, task: Uuid, request: TaskRequest<EnsurePod>) -> Reply<PodReceipt> {
+		self.start_task_pod(task, request).await
+	}
+	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
+		let stopped = self.end_task_pod(task, request, "stopped").await?;
+		Ok(PodEnded {
+			gone: !stopped,
+			stopped,
+			deleted: false,
+		})
+	}
+	async fn delete(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
+		let deleted = self.end_task_pod(task, request, "pod_lost").await?;
+		Ok(PodEnded {
+			gone: !deleted,
+			stopped: false,
+			deleted,
+		})
+	}
+	async fn quiesce(&self, task: Uuid, request: TaskRequest<Quiesce>) -> Reply<Quiescent> {
+		let quiescent = self.quiesce_layer(task, request).await?;
+		Ok(Quiescent { quiescent })
+	}
+	async fn checkpoint(&self, task: Uuid, request: TaskRequest<SnapshotRequest>) -> Reply<Body> {
+		self.copy_layer(task, request).await
+	}
+	async fn release(&self, task: Uuid, request: TaskRequest<LayerRelease>) -> Reply<Released> {
+		let released = self.release_layer(task, request).await?;
+		Ok(Released {
+			released,
+			gone: !released,
+		})
+	}
+	async fn prune(&self, task: Uuid, request: TaskRequest<Prune>) -> Reply<bool> {
+		self.prune_layer(task, request).await
+	}
+	async fn prune_chunk(&self, task: Uuid, request: TaskRequest<PruneChunk>) -> Reply<bool> {
+		self.stage_prune_chunk(task, request).await
+	}
+	async fn purge_legacy_space(&self, space: Uuid) -> Reply<Deleted> {
+		Controller::purge_legacy_space(self, &space.to_string()).await?;
+		Ok(Deleted { deleted: true })
+	}
+}
+#[async_trait::async_trait]
+impl BaseBlobControl for Controller {
+	async fn blob(&self, space: Uuid, digest: &str, parts: Parts, body: Bytes) -> Reply<Response> {
+		self.tus(&parts, body, space, digest).await
+	}
+}
+#[async_trait::async_trait]
 impl CapacityControl for Controller {
 	async fn storage_capacity(&self) -> Reply<StorageCapacity> {
 		self.storage().await
@@ -354,9 +411,6 @@ impl ControlPlane for Controller {
 		if family("/v2/journal-eval/sessions") || family("/v2/document-jobs") {
 			return self.isolated(&p, b).await;
 		}
-		if family("/v3/spaces") || path == "/v3/legacy-spaces/purge" {
-			return self.task(&p, b).await;
-		}
 		let (task, route) = if let Some(t) = path.strip_prefix("/v3/tasks/") {
 			let (id, r) = t.split_once('/').ok_or_else(bad)?;
 			if Uuid::parse_str(id).is_err() {
@@ -372,11 +426,13 @@ impl ControlPlane for Controller {
 			return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
 		}
 		match route.split('/').next().unwrap_or_default() {
-			"base" | "layer" => self.task(&p, b).await,
 			"files" | "mcp" | "python" | "browser" | "previews" => self
 				.guest(task, route, b)
 				.await
 				.map(|v| Json(v).into_response()),
+			"pods" if !matches!(route, "pods/health" | "pods/request-system-reset") => {
+				Ok(StatusCode::NOT_FOUND.into_response())
+			}
 			"pods" | "commands" | "runs" | "background" | "changes" | "viewers" => {
 				self.execution(&p, b).await
 			}

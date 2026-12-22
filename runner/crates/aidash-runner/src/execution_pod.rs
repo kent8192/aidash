@@ -7,7 +7,7 @@ use crate::{
 };
 use aidash_runner_proof::{request_identity, verify_receipt};
 use aidash_runner_protocol::{
-	CommandRequest,
+	CommandRequest, PodReceipt,
 	version::{HelperManifest, HelperProtocolVersion},
 };
 use axum::{
@@ -466,10 +466,7 @@ impl Controller {
 				.is_err()
 		{
 			let _ = self
-				.remove_pod(
-					&json!({"scratch_space_id": r["scratch_space_id"], "pod_uid": uid}),
-					false,
-				)
+				.stop_pod(&json!({"scratch_space_id": r["scratch_space_id"], "pod_uid": uid}))
 				.await;
 		}
 		if r["background"] == false
@@ -481,7 +478,7 @@ impl Controller {
 		}
 		self.finish(r)
 	}
-	/// Close a command whose Pod is confirmed gone. `remove_pod` ends its
+	/// Close a command whose Pod is confirmed gone. `stop_pod` ends its
 	/// commands here, so stopping a Pod never runs the settlement that may
 	/// itself stop the Pod.
 	fn settle_lost(&self, r: &mut Value) -> Reply<()> {
@@ -987,7 +984,13 @@ impl Controller {
 		input["host_evidence"] = report;
 		Ok((guard, input))
 	}
-	pub(crate) async fn ensure_pod(&self, b: &Value) -> Reply<Value> {
+	/// Start the Pod `b` describes on the claim `volume` allows, or prove the
+	/// one that already runs.
+	pub(crate) async fn ensure_pod(
+		&self,
+		b: &Value,
+		volume: &crate::task_pods::Volume,
+	) -> Reply<PodReceipt> {
 		if !self.admitted() {
 			return Err(fail("admission_unverified"));
 		}
@@ -1006,7 +1009,8 @@ impl Controller {
 			.get_claim(claim)
 			.await
 			.map_err(|_| unavailable())?;
-		let volume = if let Some(v) = existing {
+		volume.admit(existing.as_ref())?;
+		let mounted = if let Some(v) = existing {
 			v
 		} else {
 			self.kube
@@ -1016,7 +1020,7 @@ impl Controller {
 				.await
 				.map_err(|_| fail("volume_unprovisionable"))?
 		};
-		if serde_json::to_value(&volume.metadata.labels).map_err(|_| bad())?
+		if serde_json::to_value(&mounted.metadata.labels).map_err(|_| bad())?
 			!= settings["claim"]["metadata"]["labels"]
 		{
 			return Err(fail("unconfirmed_layer_volume"));
@@ -1065,7 +1069,7 @@ impl Controller {
 		state["pod_uid"] = json!(uid);
 		state["pod"] = json!(name);
 		state["claim"] = json!(claim);
-		state["claim_uid"] = json!(volume.metadata.uid);
+		state["claim_uid"] = json!(mounted.metadata.uid);
 		state["scratch_space_id"] = json!(allocation(b)?);
 		state["admitted"] = json!(false);
 		state
@@ -1216,7 +1220,7 @@ impl Controller {
 		self.kube.patch(&name,json!({"metadata":{"uid":uid,"annotations":{"aidash.run/command-admission":if compatible&&!warm{"1"}else{"0"},"aidash.run/command-slots":slots.to_string()}}})).await.map_err(|_|unavailable())?;
 		let digest = actual.rsplit_once('@').map(|p| p.1);
 		let observation = json!({"pod_uid":uid,"generation":placement["pod_generation"],"base_digest":digest,"compatible":compatible,"update_detected":update,"live_processes":self.records()?.iter().filter(|r|r["pod_uid"]==uid&&active(r)).map(public).collect::<Vec<_>>()});
-		let metadata = json!({"scratch_space_id":allocation(b)?,"pod":name,"claim":claim,"claim_uid":volume.metadata.uid,"last_command_at":now(),"docker_enabled":b["docker_enabled"],"command_slots":slots,"admitted":compatible&&!warm});
+		let metadata = json!({"scratch_space_id":allocation(b)?,"pod":name,"claim":claim,"claim_uid":mounted.metadata.uid,"last_command_at":now(),"docker_enabled":b["docker_enabled"],"command_slots":slots,"admitted":compatible&&!warm});
 		if compatible && !warm {
 			state["admitted_pod_uid"] = json!(uid)
 		}
@@ -1224,17 +1228,22 @@ impl Controller {
 		map.extend(metadata.as_object().unwrap().clone());
 		map.extend(observation.as_object().unwrap().clone());
 		save(&path, &state).map_err(|_| unavailable())?;
-		let mut receipt = json!({"protocol":if placement.is_null(){"aidash-runner/2"}else{"aidash-runner/3"},"pod":name,"claim":claim,"image_changed":changed});
-		receipt
-			.as_object_mut()
-			.unwrap()
-			.extend(observation.as_object().unwrap().clone());
-		Ok(receipt)
+		let protocol = if placement.is_null() {
+			"aidash-runner/2"
+		} else {
+			"aidash-runner/3"
+		};
+		Ok(PodReceipt {
+			protocol: protocol.into(),
+			pod: name,
+			claim: claim.into(),
+			reset: false,
+			image_changed: changed,
+		})
 	}
-	pub(crate) async fn delete_pod(&self, b: &Value) -> Reply<Value> {
-		self.remove_pod(b, true).await
-	}
-	async fn remove_pod(&self, b: &Value, purge: bool) -> Reply<Value> {
+	/// Stop the Pod of `b` with the node guard's proof, and settle its journal.
+	/// Its volume stays.
+	pub(crate) async fn stop_pod(&self, b: &Value) -> Reply<()> {
 		let name = pod_name(b)?;
 		let path = self.space_file(&name);
 		let mut state = if path.try_exists().map_err(|_| unavailable())? {
@@ -1242,21 +1251,26 @@ impl Controller {
 		} else {
 			json!({"scratch_space_id":allocation(b)?})
 		};
-		let pod = self.pod(&name).await?;
-		if let Some(p) = &pod {
-			let uid = p.metadata.uid.clone().ok_or_else(unavailable)?;
-			if state["pod_uid"] != uid || (!b["pod_uid"].is_null() && b["pod_uid"] != uid) {
+		let uid = match self.pod(&name).await? {
+			Some(pod) => Some(pod.metadata.uid.ok_or_else(unavailable)?),
+			None => None,
+		};
+		if let Some(uid) = &uid {
+			if !b["pod_uid"].is_null() && b["pod_uid"] != *uid {
 				return Err(fail("stale_generation"));
+			}
+			if state["pod_uid"] != *uid {
+				if b["placement"].is_null() {
+					return Err(fail("stale_generation"));
+				}
+				// Kubernetes, not this journal, says which Pod a placement
+				// names (ADR 0217). No guard record proves anything about it.
+				state =
+					json!({"scratch_space_id":allocation(b)?,"pod":name.as_str(),"pod_uid":uid});
 			}
 		}
 		if !state["guard"].is_null() && state["guard_terminated"] != true {
-			state["unconfirmed_stop"] = json!(true);
-			state["admitted"] = json!(false);
-			state
-				.as_object_mut()
-				.ok_or_else(unavailable)?
-				.remove("admitted_pod_uid");
-			save(&path, &state).map_err(|_| unavailable())?;
+			self.closing(&path, &mut state)?;
 			let mut proof = state["guard"].clone();
 			if proof["pod_uid"] != state["pod_uid"] {
 				return Err(fail("termination_unconfirmed"));
@@ -1269,23 +1283,38 @@ impl Controller {
 			state["guard_terminated"] = json!(true);
 			save(&path, &state).map_err(|_| unavailable())?;
 		}
-		if let Some(p) = pod {
-			let uid = p.metadata.uid.ok_or_else(unavailable)?;
-			if state["pod_uid"] != uid || (!b["pod_uid"].is_null() && b["pod_uid"] != uid) {
-				return Err(fail("stale_generation"));
-			}
-			state["unconfirmed_stop"] = json!(true);
-			state["admitted"] = json!(false);
-			state
-				.as_object_mut()
-				.ok_or_else(unavailable)?
-				.remove("admitted_pod_uid");
-			save(&path, &state).map_err(|_| unavailable())?;
+		if let Some(uid) = uid {
+			self.closing(&path, &mut state)?;
 			self.kube
 				.delete(&name, &uid, Duration::from_secs(60))
 				.await
 				.map_err(|_| fail("termination_unconfirmed"))?;
 		}
+		self.close_pod(&name, state, b)
+	}
+	/// Record that a stop began, so that it is finished after a restart.
+	fn closing(&self, path: &std::path::Path, state: &mut Value) -> Reply<()> {
+		state["unconfirmed_stop"] = json!(true);
+		state["admitted"] = json!(false);
+		state
+			.as_object_mut()
+			.ok_or_else(unavailable)?
+			.remove("admitted_pod_uid");
+		save(path, state).map_err(|_| unavailable())
+	}
+	/// Settle the journal of an incarnation whose Pod is gone. Its generation
+	/// never starts again.
+	pub(crate) fn close_gone_pod(&self, b: &Value) -> Reply<()> {
+		let name = pod_name(b)?;
+		let path = self.space_file(&name);
+		let state = if path.try_exists().map_err(|_| unavailable())? {
+			read(&path).map_err(|_| unavailable())?
+		} else {
+			json!({"scratch_space_id":allocation(b)?})
+		};
+		self.close_pod(&name, state, b)
+	}
+	fn close_pod(&self, name: &str, mut state: Value, b: &Value) -> Reply<()> {
 		for mut r in self.records()? {
 			if r["pod"] == name && active(&r) {
 				self.settle_lost(&mut r)?
@@ -1294,16 +1323,20 @@ impl Controller {
 		state["unconfirmed_stop"] = json!(false);
 		state["stopped_at"] = json!(now());
 		if !b["placement"].is_null() {
-			save(
-				&self.root.join("stopped.json"),
-				&json!({"reason":"stopped"}),
-			)
-			.map_err(|_| unavailable())?;
+			let reason = b["reason"].as_str().unwrap_or("stopped");
+			save(&self.root.join("stopped.json"), &json!({"reason":reason}))
+				.map_err(|_| unavailable())?;
 		}
-		save(&path, &state).map_err(|_| unavailable())?;
-		if !purge {
-			return Ok(json!({"stopped":true}));
-		}
+		save(&self.space_file(name), &state).map_err(|_| unavailable())
+	}
+	/// Stop the Pod of a Space from before Task Pods and delete its volume.
+	pub(crate) async fn purge_legacy_space(&self, space: &str) -> Reply<()> {
+		let b = json!({"scratch_space_id":canonical(space)?});
+		let _guard = self.execution_lock.lock().await;
+		self.stop_pod(&b).await?;
+		let name = pod_name(&b)?;
+		let path = self.space_file(&name);
+		let state = read(&path).map_err(|_| unavailable())?;
 		let claim = state["claim"].as_str().unwrap_or(&name);
 		if let Some(volume) = self
 			.kube
@@ -1329,11 +1362,7 @@ impl Controller {
 				return Err(fail("purge_unconfirmed"));
 			}
 		}
-		std::fs::remove_file(path).map_err(|_| unavailable())?;
-		Ok(json!({"deleted":true}))
-	}
-	pub(crate) async fn stop_pod(&self, b: &Value) -> Reply<Value> {
-		self.remove_pod(b, false).await
+		std::fs::remove_file(path).map_err(|_| unavailable())
 	}
 	pub(crate) fn has_activity(&self, b: &Value) -> Reply<bool> {
 		let name = pod_name(b)?;
@@ -1361,7 +1390,7 @@ impl Controller {
 						| "commands/stop" | "background/stop"
 						| "runs/cancel" | "runs/stop"
 						| "runs/stop_sessions"
-						| "pods/stop" | "background/ended"
+						| "background/ended"
 						| "background/log"
 				) {
 				self.bind_task(&mut b, task, route).await?
@@ -1380,9 +1409,6 @@ impl Controller {
 	async fn dispatch_execution(&self, b: Value, route: &str) -> Reply<Response> {
 		let _guard = self.execution_lock.lock().await;
 		let mut response = match route {
-			"pods/ensure" => self.ensure_pod(&b).await?,
-			"pods/delete" => self.delete_pod(&b).await?,
-			"pods/stop" => self.stop_pod(&b).await?,
 			"pods/request-system-reset" => return Err(fail("settings_mismatch")),
 			"pods/health" => {
 				let name = pod_name(&b)?;

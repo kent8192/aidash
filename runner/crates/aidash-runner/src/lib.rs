@@ -2,7 +2,7 @@
 pub mod kube_transport;
 mod listener;
 pub mod telemetry;
-pub use api::{CapacityControl, RunnerApi, TaskPodControl};
+pub use api::{BaseBlobControl, CapacityControl, RunnerApi, TaskLayerControl, TaskPodControl};
 pub use listener::{Auth, serve};
 
 use aidash_runner_protocol::{control::*, version::*};
@@ -109,6 +109,8 @@ fn routes(p: Arc<dyn RunnerApi>) -> Router {
 		.route("/v2/{*path}", any(dispatch))
 		.route("/v3/{*path}", any(dispatch))
 		.merge(api::task_pods(p.clone()))
+		.merge(api::task_layers(p.clone()))
+		.merge(api::base_blobs(p.clone()))
 		.merge(api::capacity(p))
 		.layer(DefaultBodyLimit::max(2 << 20))
 		.route(
@@ -126,9 +128,6 @@ fn routes(p: Arc<dyn RunnerApi>) -> Router {
 		app = app.route(path, any(dispatch).layer(DefaultBodyLimit::max(6 << 20)));
 	}
 	for path in [
-		"/v2/base/chunk",
-		"/v3/tasks/{task}/base/chunk",
-		"/v3/spaces/{space}/base/blobs/{digest}",
 		"/v3/external-agent-jobs/{job}/inputs/{file}",
 		"/v3/external-agent-jobs/{job}/artifacts/{file}",
 	] {

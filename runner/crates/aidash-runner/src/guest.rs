@@ -438,7 +438,9 @@ impl Controller {
 				return Ok(json!({"cleared":true}));
 			}
 			if b["placement"].is_null() {
-				self.ensure_pod(settings).await?;
+				// Clearing a Thread never brings back a volume.
+				self.ensure_pod(settings, &crate::task_pods::Volume::Existing)
+					.await?;
 			}
 			req = json!({"thread_id":id(b,"thread_id")?});
 		}

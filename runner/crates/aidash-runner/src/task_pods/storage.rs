@@ -561,7 +561,7 @@ impl Controller {
 		let pod_id = request.pod_id.to_string();
 		let claim_name = live::claim_name(&request.layer_id.to_string());
 		let incarnation = json!({"pod_id":pod_id,"pod_generation":generation});
-		self.refuse_retired(&pod_id, generation)?;
+		self.refuse_retired(&incarnation)?;
 		let _lock = self.task_lock.lock().await;
 		let lease = self
 			.task_folder(&incarnation)?

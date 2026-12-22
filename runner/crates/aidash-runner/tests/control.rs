@@ -3,6 +3,8 @@
 mod cluster;
 #[path = "control/external.rs"]
 mod external;
+#[path = "control/task_layers.rs"]
+mod task_layers;
 #[path = "control/task_pods.rs"]
 mod task_pods;
 use aidash_runner::{Auth, Controller, serve};
@@ -68,6 +70,67 @@ fn response(name: &str) -> Value {
 }
 fn wire(case: &Value) -> Value {
 	serde_json::from_str(case["wire"].as_str().unwrap()).unwrap()
+}
+/// Journal the receipt the corpus acknowledges, under the instance it names.
+fn journal_receipt(root: &Path) -> Value {
+	let page = wire(&response("allocation_receipts"));
+	let receipt = &page["receipts"][0];
+	let id = receipt["allocation_id"].as_str().unwrap();
+	fs::create_dir(root.join("allocations")).unwrap();
+	for file in ["instance", "allocation-journal", "allocations/instance"] {
+		fs::write(root.join(file), page["instance"].to_string()).unwrap();
+	}
+	let record = json!({"allocation_id":id,"runner_instance":page["instance"],"receipt":receipt,"released":true});
+	fs::write(
+		root.join(format!("allocations/{id}.json")),
+		record.to_string(),
+	)
+	.unwrap();
+	page
+}
+
+/// One HTTP response as it arrived.
+struct Answer {
+	status: u16,
+	head: String,
+	body: Vec<u8>,
+	/// The body ended the way its framing announced.
+	complete: bool,
+}
+impl Answer {
+	fn read(raw: &[u8]) -> Self {
+		let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+		let head = String::from_utf8(raw[..end].to_vec()).unwrap();
+		let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+		let mut rest = &raw[end + 4..];
+		let (mut body, mut complete) = (vec![], false);
+		if head.contains("transfer-encoding: chunked") {
+			while let Some(line) = rest.windows(2).position(|w| w == b"\r\n") {
+				let size = std::str::from_utf8(&rest[..line]).unwrap();
+				let size = usize::from_str_radix(size, 16).unwrap();
+				rest = &rest[line + 2..];
+				complete = size == 0;
+				if complete || rest.len() < size + 2 {
+					break;
+				}
+				body.extend_from_slice(&rest[..size]);
+				rest = &rest[size + 2..];
+			}
+		} else {
+			body = rest.to_vec();
+			complete = head.contains(&format!("content-length: {}", body.len()));
+		}
+		Self {
+			status,
+			head,
+			body,
+			complete,
+		}
+	}
+	fn json(&self) -> Value {
+		serde_json::from_slice(&self.body)
+			.unwrap_or_else(|_| json!(String::from_utf8_lossy(&self.body)))
+	}
 }
 
 /// One Runner process. The controller, the listener and every task they spawn
@@ -151,7 +214,8 @@ impl Server {
 			.unwrap()
 			.spawn(async move { controller.monitor().await });
 	}
-	async fn exchange(&self, path: &str, body: Option<&Value>) -> (u16, Value) {
+	/// Send a request and leave its response on the connection.
+	async fn send(&self, path: &str, body: Option<&Value>) -> TcpStream {
 		let method = if body.is_some() { "POST" } else { "GET" };
 		let data = body.map(Value::to_string).unwrap_or_default();
 		let mut conn = TcpStream::connect(self.addr).await.unwrap();
@@ -160,17 +224,21 @@ impl Server {
 			data.len()
 		);
 		conn.write_all(request.as_bytes()).await.unwrap();
-		let mut raw = String::new();
-		timeout(Duration::from_secs(10), conn.read_to_string(&mut raw))
+		conn
+	}
+	async fn fetch(&self, path: &str, body: Option<&Value>) -> Answer {
+		let mut conn = self.send(path, body).await;
+		let mut raw = vec![];
+		// A reset ends the response like a close; `complete` tells them apart.
+		let _ = timeout(Duration::from_secs(10), conn.read_to_end(&mut raw))
 			.await
-			.unwrap_or_else(|_| panic!("timeout on {path}"))
-			.unwrap();
-		let (head, body) = raw.split_once("\r\n\r\n").unwrap();
-		let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-		(
-			status,
-			serde_json::from_str(body).unwrap_or_else(|_| json!(body)),
-		)
+			.unwrap_or_else(|_| panic!("timeout on {path}"));
+		Answer::read(&raw)
+	}
+	async fn exchange(&self, path: &str, body: Option<&Value>) -> (u16, Value) {
+		let answer = self.fetch(path, body).await;
+		assert!(answer.complete, "{path}: {}", answer.head);
+		(answer.status, answer.json())
 	}
 	async fn call(&self, path: &str, body: Option<&Value>) -> Value {
 		let (status, value) = self.exchange(path, body).await;
@@ -203,43 +271,78 @@ async fn server_requests_through_tcp() {
 			.finish(),
 	);
 	let root = tempfile::tempdir().unwrap();
+	journal_receipt(root.path());
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
+	// The corpus names one claim that no Pod has mounted yet.
+	let claim = wire(&response("pod_ensure"))["claim"].clone();
+	let claim = claim.as_str().unwrap();
+	let release = &request("layer_release")["body"];
+	cluster.put_claim(
+		serde_json::from_value(json!({
+			"metadata": {"name": claim, "uid": release["claim_uid"], "resourceVersion": "1", "labels": {
+				"aidash.run/task-layer": release["placement"]["layer_id"],
+				"aidash.run/scratch-space": release["scratch_space_id"],
+			}},
+			"spec": {"resources": {"requests": {"storage": "10Gi"}}},
+			"status": {"phase": "Pending", "capacity": {"storage": "1Gi"}},
+		}))
+		.unwrap(),
+	);
+	let mut mounted = None;
 	let submit = request("command_submit")["path"]
 		.as_str()
 		.unwrap()
 		.to_owned();
 	let secret = "do-not-persist-this-rotated-credential";
 	let mut python_session = Value::Null;
+	let mut journal_session = String::new();
 	for case in requests() {
 		let scenario = case["scenario"].as_str().unwrap();
-		let path = case["path"].as_str().unwrap();
+		let mut path = case["path"].as_str().unwrap();
 		let reference = response(scenario);
 		assert_eq!(reference["path"], path);
+		// The Runner chooses the session that a query names.
+		let query = format!("/v2/journal-eval/sessions/{journal_session}/query");
+		if scenario == "journal_query" {
+			path = &query;
+		}
+		match scenario {
+			// The corpus quiesces a Pod whose command and cell have ended.
+			"layer_quiesce" => {
+				let result = request("command_result");
+				let path = result["path"].as_str().unwrap();
+				for operation in ["command_submit", "python_cell"] {
+					let id = &request(operation)["body"]["operation_id"];
+					cluster.finish(id.as_str().unwrap());
+					let mut poll = result["body"].clone();
+					poll["operation_id"] = id.clone();
+					let ended = server.call(path, Some(&poll)).await;
+					assert_eq!(ended["status"], "stopped", "{operation}");
+				}
+			}
+			"layer_prune" => cluster.bind(claim),
+			"layer_release" => mounted = cluster.claim(claim),
+			// The next generation names the claim the corpus released before.
+			"pod_ensure_next_generation" => {
+				assert!(cluster.claim(claim).is_none());
+				cluster.put_claim(mounted.take().unwrap());
+			}
+			_ => {}
+		}
+		if let Some(stream) = reference["stream"].as_str() {
+			use base64::{Engine, engine::general_purpose::STANDARD};
+			let answer = server.fetch(path, Some(&case["body"])).await;
+			assert_eq!(answer.status, 200, "{scenario}: {}", answer.json());
+			assert!(answer.complete, "{scenario}");
+			assert!(answer.head.contains("content-type: application/x-tar"));
+			assert!(
+				answer.body == STANDARD.decode(stream).unwrap(),
+				"{scenario}"
+			);
+			continue;
+		}
 		let mut want = wire(&reference);
-		// Reproduce the independent checkpoint observations in the frozen response corpus.
-		let pod = wire(&response("pod_ensure"));
-		let name = pod["pod"].as_str().unwrap();
-		if path.ends_with("/layer/checkpoint") {
-			cluster.pending(pod["claim"].as_str().unwrap());
-		}
-		if path.ends_with("/layer/manifest") {
-			let b = &case["body"];
-			let dir = root
-				.path()
-				.join("task-pods")
-				.join(b["placement"]["pod_id"].as_str().unwrap())
-				.join("checkpoints");
-			fs::create_dir_all(&dir).unwrap();
-			fs::write(
-				dir.join(format!("{}.tar", b["stint_id"].as_str().unwrap())),
-				cluster::archive(),
-			)
-			.unwrap();
-		}
-		if path.ends_with("/layer/prune") {
-			cluster.evict(name);
-		}
 		let mut actual = server.call(path, Some(&case["body"])).await;
 		if path.ends_with("/python/start") {
 			Uuid::parse_str(actual["operation_id"].as_str().unwrap()).unwrap();
@@ -260,6 +363,21 @@ async fn server_requests_through_tcp() {
 		if path.ends_with("/browser/start") {
 			assert!(actual["handover_token"].as_str().unwrap().len() >= 32);
 			want["handover_token"] = actual["handover_token"].clone();
+		}
+		if scenario == "journal_session" {
+			actual["session_id"]
+				.as_str()
+				.unwrap()
+				.clone_into(&mut journal_session);
+			Uuid::parse_str(&journal_session).unwrap();
+			want["session_id"] = json!(journal_session);
+		}
+		if matches!(scenario, "journal_query" | "document_job") {
+			// The corpus shows a job that still runs. This cluster ends it at once.
+			assert_eq!(want["status"], "accepted");
+			want["status"] = json!("completed");
+			want["writer_frozen"] = json!(true);
+			want["termination_confirmed"] = json!(true);
 		}
 		// Current responses can add observations absent from the Python fixtures.
 		if let Some(fields) = want.as_object() {
@@ -308,14 +426,9 @@ async fn server_requests_through_tcp() {
 #[tokio::test]
 async fn health_and_allocation_ack() {
 	let root = tempfile::tempdir().unwrap();
-	let page = wire(&response("allocation_receipts"));
+	let page = journal_receipt(root.path());
 	let receipt = &page["receipts"][0];
 	let id = receipt["allocation_id"].as_str().unwrap();
-	fs::create_dir(root.path().join("allocations")).unwrap();
-	for file in ["instance", "allocation-journal", "allocations/instance"] {
-		fs::write(root.path().join(file), page["instance"].to_string()).unwrap();
-	}
-	fs::write(root.path().join(format!("allocations/{id}.json")),json!({"allocation_id":id,"runner_instance":page["instance"],"receipt":receipt,"released":true}).to_string()).unwrap();
 	let server = Server::start(&Cluster::default(), root.path()).await;
 	assert_eq!(
 		server.call("/v1/health", None).await,

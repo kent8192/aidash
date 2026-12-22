@@ -1,0 +1,139 @@
+//! Starts and ends one Pod incarnation of a Task. The server decides when and
+//! repeats a command until it is answered, so every step here can run again.
+use super::*;
+use aidash_runner_protocol::{
+	PodReceipt,
+	task::{EnsurePod, PodLifecycle, Quiesce},
+};
+
+impl Controller {
+	/// Run the Pod of this incarnation on the volume the request allows.
+	pub(crate) async fn start_task_pod(
+		&self,
+		task: Uuid,
+		request: TaskRequest<EnsurePod>,
+	) -> Reply<PodReceipt> {
+		let p = accept(task, &request)?;
+		let TaskRequest {
+			placement,
+			lease_expires_at,
+			request: settings,
+			..
+		} = request;
+		let named = &settings.incarnation;
+		if named.as_ref().is_some_and(|named| {
+			named.pod_generation != placement.fence.pod_generation
+				|| named.task_generation != placement.fence.task_generation
+		}) || settings.scratch_space_id != placement.scratch_space_id.to_string()
+			|| settings.capacity_bytes != placement.capacity.storage_bytes
+		{
+			return Err(bad());
+		}
+		let volume = Volume::of(named.as_ref())?;
+		self.refuse_retired(&p)?;
+		let mut body = serde_json::to_value(&settings).map_err(|_| bad())?;
+
+		let _lock = self.execution_lock.lock().await;
+		body["placement"] = self.mountable(&p, &volume).await?;
+		self.renew_lease(&p, lease_expires_at.unsigned_abs())
+			.await?;
+		self.execution_scope(&body)?
+			.ensure_pod(&body, &volume)
+			.await
+	}
+
+	/// Check that this placement may run a Pod now, and put its generations on
+	/// the claim and on the Warm Pod it takes over. Returns the placement the
+	/// Pod runs with.
+	async fn mountable(&self, p: &V, volume: &Volume) -> Reply<V> {
+		let (pod, claim) = self.held(p).await?;
+		let warm = pod.as_ref().filter(|pod| live::claimable(pod, p));
+		let effective = match &pod {
+			Some(pod) if warm.is_none() => live::effective(pod, p)?,
+			_ => p.clone(),
+		};
+		if pod.is_some() && claim.is_none() {
+			return Err(live::layer_gone());
+		}
+		volume.admit(claim.as_ref())?;
+		if let Some(claim) = &claim {
+			live::check_claim(p, claim)?;
+			live::check_storage(p, claim)?;
+		}
+		self.refuse_other_writers(p).await?;
+		// A generation has one Pod. A late resend must not start a second one.
+		if pod.is_none() && (self.stop_recorded(p)? || !self.space_record(p)?["pod_uid"].is_null())
+		{
+			return Err(stale());
+		}
+		if let Some(claim) = &claim {
+			self.label_claim(p, claim).await?;
+		}
+		if let Some(pod) = warm {
+			self.claim_warm_pod(p, pod).await?;
+		}
+		Ok(effective)
+	}
+
+	/// End the Pod of one generation and leave its Task Layer volume alone.
+	/// Whether there was a Pod to end.
+	///
+	/// The server retires an older generation with the current Task generation,
+	/// so only the incarnation has to match.
+	pub(crate) async fn end_task_pod(
+		&self,
+		task: Uuid,
+		request: TaskRequest<PodLifecycle>,
+		reason: &str,
+	) -> Reply<bool> {
+		let p = accept(task, &request)?;
+		let (placement, named) = (&request.placement, &request.request);
+		if named.scratch_space_id != placement.scratch_space_id
+			|| named.pod_generation != placement.fence.pod_generation
+		{
+			return Err(bad());
+		}
+		let _lock = self.execution_lock.lock().await;
+		self.end_pod(&p, reason).await
+	}
+
+	/// Runs under `execution_lock`.
+	async fn end_pod(&self, p: &V, reason: &str) -> Reply<bool> {
+		let Some(pod) = self.kube.get(&name(p)).await.map_err(|_| unavailable())? else {
+			let body = json!({"placement":p,"reason":reason});
+			self.execution_scope(&body)?.close_gone_pod(&body)?;
+			return Ok(false);
+		};
+		let recorded = live::placement(&pod)
+			.filter(|held| live::same_incarnation(held, p))
+			.ok_or_else(stale)?;
+		let body = json!({"placement":recorded,"pod_uid":pod.metadata.uid,"reason":reason});
+		self.execution_scope(&body)?.stop_pod(&body).await?;
+		Ok(true)
+	}
+
+	/// Stop an idle Pod so that its Task Layer holds still. Whether no Pod
+	/// writes to the Layer any more.
+	pub(crate) async fn quiesce_layer(
+		&self,
+		task: Uuid,
+		request: TaskRequest<Quiesce>,
+	) -> Reply<bool> {
+		let p = accept(task, &request)?;
+		self.refuse_retired(&p)?;
+		let _lock = self.execution_lock.lock().await;
+		let (pod, claim) = self.held(&p).await?;
+		if let Some(claim) = &claim {
+			live::check_claim(&p, claim)?;
+		}
+		self.refuse_other_writers(&p).await?;
+		if let Some(pod) = &pod {
+			let body = json!({"placement":live::effective(pod, &p)?});
+			if self.execution_scope(&body)?.has_activity(&body)? {
+				return Ok(false);
+			}
+		}
+		self.end_pod(&p, "stopped").await?;
+		Ok(true)
+	}
+}

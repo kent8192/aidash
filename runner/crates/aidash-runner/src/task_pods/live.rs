@@ -1,6 +1,7 @@
 //! What Kubernetes says about Task Pods and Task Layer claims. Labels and the
 //! placement annotation are the Runner's only source for either (ADR 0217).
 use super::*;
+use aidash_runner_protocol::task::Incarnation;
 use k8s_openapi::{
 	api::core::v1::{PersistentVolumeClaim, Pod},
 	apimachinery::pkg::apis::meta::v1::ObjectMeta,
@@ -64,6 +65,76 @@ pub(super) fn requested_storage(claim: &PersistentVolumeClaim) -> Option<u64> {
 	memory_bytes(&requests.get("storage")?.0)
 }
 
+/// The Pod mounts this claim.
+pub(super) fn mounts(pod: &Pod, claim: &str) -> bool {
+	pod.spec
+		.iter()
+		.flat_map(|spec| spec.volumes.iter().flatten())
+		.filter_map(|volume| volume.persistent_volume_claim.as_ref())
+		.any(|source| source.claim_name == claim)
+}
+
+pub(super) fn layer_gone() -> Failure {
+	refusal(
+		StatusCode::CONFLICT,
+		Code::LayerGone,
+		"Task Layer volume no longer exists",
+	)
+}
+
+pub(super) fn unconfirmed_volume(message: &str) -> Failure {
+	refusal(StatusCode::CONFLICT, Code::UnconfirmedLayerVolume, message)
+}
+
+/// Which claim a Pod may mount as its Task Layer.
+pub(crate) enum Volume {
+	/// The claim with this UID. Another one under its name is not the Layer.
+	Named(String),
+	/// The Layer's claim, which must exist.
+	Existing,
+	/// The Layer's claim, created when there is none.
+	New,
+}
+
+impl Volume {
+	/// An ensure without an incarnation comes from a worker, which can be the
+	/// first to start the Pod. A Layer that resumes from a saved copy has no
+	/// claim either; its bytes arrive as the placement's patch.
+	pub(super) fn of(incarnation: Option<&Incarnation>) -> Reply<Self> {
+		let Some(named) = incarnation else {
+			return Ok(Self::New);
+		};
+		if named.fresh && named.restore.is_some() {
+			return Err(bad());
+		}
+		Ok(match &named.claim_uid {
+			Some(uid) => Self::Named(uid.clone()),
+			None if named.fresh || named.restore.is_some() => Self::New,
+			None => Self::Existing,
+		})
+	}
+
+	/// Refuse a claim that must not be mounted, and the absence of one that
+	/// must not be created. An empty volume never replaces a lost one.
+	pub(crate) fn admit(&self, claim: Option<&PersistentVolumeClaim>) -> Reply<()> {
+		let Some(claim) = claim else {
+			return match self {
+				Self::New => Ok(()),
+				Self::Named(_) | Self::Existing => Err(layer_gone()),
+			};
+		};
+		let deleting = claim.metadata.deletion_timestamp.is_some();
+		match self {
+			Self::Named(uid) if deleting || claim.metadata.uid.as_ref() != Some(uid) => {
+				Err(layer_gone())
+			}
+			// The Layer has no claim of its own until this one is gone.
+			_ if deleting => Err(unavailable()),
+			_ => Ok(()),
+		}
+	}
+}
+
 /// A Task Pod in Kubernetes, with the placement it carries.
 pub(crate) struct Placed {
 	pub(crate) uid: String,
@@ -71,6 +142,13 @@ pub(crate) struct Placed {
 }
 
 impl Controller {
+	/// The Pod of one incarnation and the claim of its Task Layer.
+	pub(super) async fn held(&self, p: &V) -> Reply<(Option<Pod>, Option<PersistentVolumeClaim>)> {
+		let (pod, claim) = (name(p), claim_name(id(&p["layer_id"])?));
+		tokio::try_join!(self.kube.get(&pod), self.kube.get_claim(&claim))
+			.map_err(|_| unavailable())
+	}
+
 	/// The Pods that may still run a sandbox for one Execution Pod row.
 	pub(super) async fn pods_of(&self, pod_id: &str) -> Reply<Vec<Pod>> {
 		let mut pods = self
@@ -117,8 +195,8 @@ impl Controller {
 
 	/// Refuse a Pod generation this Runner already retired from the Warm Pool.
 	/// In memory only: the server's generations are the fence across restarts.
-	pub(super) fn refuse_retired(&self, pod_id: &str, generation: u64) -> Reply<()> {
-		if self.retired_generation(pod_id)? >= generation {
+	pub(super) fn refuse_retired(&self, p: &V) -> Reply<()> {
+		if self.retired_generation(id(&p["pod_id"])?)? >= positive(&p["pod_generation"])? {
 			return Err(stale());
 		}
 		Ok(())
@@ -199,9 +277,7 @@ pub(super) fn check_claim(p: &V, claim: &PersistentVolumeClaim) -> Reply<()> {
 	if label(meta, LAYER) != p["layer_id"].as_str()
 		|| label(meta, SPACE) != p["scratch_space_id"].as_str()
 	{
-		return Err(refusal(
-			StatusCode::CONFLICT,
-			Code::UnconfirmedLayerVolume,
+		return Err(unconfirmed_volume(
 			"Task Layer claim labels do not match the placement",
 		));
 	}
@@ -210,19 +286,28 @@ pub(super) fn check_claim(p: &V, claim: &PersistentVolumeClaim) -> Reply<()> {
 			.zip(requested.as_u64())
 			.is_some_and(|(held, requested)| held > requested)
 	};
-	// A smaller reservation predates the growth the claim already has. A larger
-	// one waits for the server's expansion and runs on the volume as it is.
-	let shrinks = p["capacity"]["storage_bytes"]
-		.as_u64()
-		.zip(requested_storage(claim))
-		.is_some_and(|(wanted, held)| wanted < held);
 	if newer(TASK_GENERATION, &p["task_generation"])
 		|| label(meta, POD) == p["pod_id"].as_str() && newer(POD_GENERATION, &p["pod_generation"])
-		|| shrinks
 	{
 		return Err(stale());
 	}
 	Ok(())
+}
+
+/// A Pod runs on the storage its placement reserves. A smaller reservation
+/// predates the growth the claim already has. A larger one waits for the
+/// server's expansion and runs on the volume as it is.
+pub(super) fn check_storage(p: &V, claim: &PersistentVolumeClaim) -> Reply<()> {
+	let shrinks = p["capacity"]["storage_bytes"]
+		.as_u64()
+		.zip(requested_storage(claim))
+		.is_some_and(|(wanted, held)| wanted < held);
+	if shrinks { Err(stale()) } else { Ok(()) }
+}
+
+/// A Warm Pod that this placement may claim: the same incarnation, no Task yet.
+pub(super) fn claimable(pod: &Pod, p: &V) -> bool {
+	placement(pod).is_some_and(|held| same_incarnation(&held, p) && held["task_id"].is_null())
 }
 
 /// The placement a live Pod runs with, when the request names the same one.
@@ -230,18 +315,10 @@ pub(super) fn check_claim(p: &V, claim: &PersistentVolumeClaim) -> Reply<()> {
 /// `claim-task` wrote that placement into the Pod once and `fenced-exec`
 /// compares it exactly, so a request that differs only in its storage
 /// reservation runs with the recorded one.
-pub(super) fn effective(pod: &Pod, p: &V, route: &str) -> Reply<V> {
+pub(super) fn effective(pod: &Pod, p: &V) -> Reply<V> {
 	let recorded = placement(pod).ok_or_else(stale)?;
 	if recorded == *p {
 		return Ok(recorded);
-	}
-	if same_incarnation(&recorded, p) {
-		if route == "pods/ensure" && recorded["task_id"].is_null() {
-			return Ok(p.clone());
-		}
-		if matches!(route, "pods/stop" | "pods/delete") {
-			return Ok(recorded);
-		}
 	}
 	if recorded["capacity"].is_object() && p["capacity"].is_object() {
 		let mut resized = recorded.clone();

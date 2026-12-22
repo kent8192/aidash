@@ -314,3 +314,32 @@ fn command_credentials_are_redacted_and_excluded_only_at_top_level() {
 		r#"{"extra":{"proxy_credential":"nested"}}"#
 	);
 }
+
+/// A dropped field must not turn a command that names a claim into a request
+/// that may create one.
+#[test]
+fn an_incomplete_incarnation_is_no_request_without_one() {
+	let named = by_scenario(&fixture!("server-requests"))["pod_ensure_next_generation"]["body"]
+		.as_object()
+		.unwrap()
+		.clone();
+	let read = |body| serde_json::from_value::<TaskRequest<EnsurePod>>(Value::Object(body));
+	let keys = [
+		"pod_generation",
+		"task_generation",
+		"claim_uid",
+		"restore",
+		"fresh",
+	];
+	for key in keys {
+		let mut body = named.clone();
+		body.remove(key);
+		let nullable = matches!(key, "claim_uid" | "restore");
+		assert_eq!(read(body).is_ok(), nullable, "{key}");
+	}
+	let mut worker = named.clone();
+	worker.retain(|key, _| !keys.contains(&key.as_str()));
+	assert!(read(worker).unwrap().request.incarnation.is_none());
+	let named = read(named).unwrap().request.incarnation.unwrap();
+	assert!(named.fresh && named.claim_uid.is_some());
+}

@@ -4,6 +4,7 @@
 //! sends the placement and capacity on every call; Kubernetes labels, the
 //! object UIDs and the in-Pod placement file carry the rest.
 mod layer;
+mod lifecycle;
 mod live;
 mod observations;
 mod reservation;
@@ -14,14 +15,9 @@ use crate::{
 	kube_transport::{Exec, Outcome},
 	refusal, unavailable,
 };
-use aidash_runner_protocol::task::{PoolRequest, PoolResponse};
-use axum::{
-	Json,
-	body::Bytes,
-	http::{StatusCode, request::Parts},
-	response::{IntoResponse, Response},
-};
-pub(crate) use live::Placed;
+use aidash_runner_protocol::task::{PoolRequest, PoolResponse, TaskRequest};
+use axum::http::StatusCode;
+pub(crate) use live::{Placed, Volume};
 pub(crate) use observations::ObservationState;
 pub(crate) use reservation::{memory_bytes, reservation};
 use serde_json::{Value as V, json};
@@ -135,8 +131,15 @@ fn granted(expires: u64) -> Reply<()> {
 	}
 	Ok(())
 }
+/// Check the envelope of one typed Task call and return its placement.
+fn accept<T>(task: Uuid, request: &TaskRequest<T>) -> Reply<V> {
+	let p = serde_json::to_value(&request.placement).map_err(|_| bad())?;
+	validate(&p, &task.to_string())?;
+	granted(u64::try_from(request.lease_expires_at).map_err(|_| bad())?)?;
+	Ok(p)
+}
+/// Let `fenced-exec` start operations in this generation until `expires`.
 fn renew(folder: &Path, gen_id: u64, expires: u64) -> Reply<()> {
-	granted(expires)?;
 	let f = folder.join(format!("lease-{gen_id}.json"));
 	let old = load(&f)?.as_u64().unwrap_or(0);
 	if old < expires || old > now() + 31 {
@@ -153,72 +156,39 @@ impl Controller {
 	pub(crate) async fn bind_task(&self, r: &mut V, task: &str, route: &str) -> Reply<()> {
 		let p = r["placement"].clone();
 		validate(&p, task)?;
-		if r.get("inspect_only")
-			.is_some_and(|v| route != "layer/checkpoint" || !v.is_boolean())
-			|| r.get("snapshot")
-				.is_some_and(|v| route == "layer/checkpoint" && !v.is_boolean())
-			|| r.get("scratch_space_id")
-				.is_some_and(|v| v != &p["scratch_space_id"])
-			|| route == "pods/ensure"
-				&& p["capacity"].is_object()
-				&& r.get("capacity_bytes")
-					.is_some_and(|v| v != &p["capacity"]["storage_bytes"])
+		if r.get("scratch_space_id")
+			.is_some_and(|v| v != &p["scratch_space_id"])
 		{
 			return Err(bad());
 		}
-		let generation = positive(&p["pod_generation"])?;
 		let deadline = positive(&r["lease_expires_at"])?;
 		granted(deadline)?;
-		self.refuse_retired(id(&p["pod_id"])?, generation)?;
-		// These only store the chunks the server sends for a later call.
-		if !matches!(route, "base/has" | "base/chunk" | "layer/prune-chunk") {
-			let inspecting = r["inspect_only"] == true;
-			r["placement"] = self.live_placement(&p, route, inspecting).await?;
-		}
-		let _lock = self.task_lock.lock().await;
-		renew(&self.task_folder(&p)?, generation, deadline)
+		self.refuse_retired(&p)?;
+		r["placement"] = self.live_placement(&p, route).await?;
+		self.renew_lease(&p, deadline).await
 	}
-	async fn live_placement(&self, p: &V, route: &str, inspecting: bool) -> Reply<V> {
-		let own = name(p);
-		let claim_name = live::claim_name(id(&p["layer_id"])?);
-		let (pod, claim) = tokio::try_join!(self.kube.get(&own), self.kube.get_claim(&claim_name))
-			.map_err(|_| unavailable())?;
+	async fn renew_lease(&self, p: &V, deadline: u64) -> Reply<()> {
+		let _lock = self.task_lock.lock().await;
+		renew(
+			&self.task_folder(p)?,
+			positive(&p["pod_generation"])?,
+			deadline,
+		)
+	}
+	async fn live_placement(&self, p: &V, route: &str) -> Reply<V> {
+		let (pod, claim) = self.held(p).await?;
 		let effective = match &pod {
-			Some(pod) => live::effective(pod, p, route)?,
+			Some(pod) => live::effective(pod, p)?,
 			None => p.clone(),
 		};
-		if route == "pods/stop" {
-			return Ok(effective);
-		}
 		if let Some(claim) = &claim {
 			live::check_claim(p, claim)?;
+			live::check_storage(p, claim)?;
 		}
-		let ensure = route == "pods/ensure";
-		// These read or drop what the Runner copied, or check for users themselves.
-		let offline = inspecting
-			|| matches!(
-				route,
-				"files/clear-status"
-					| "files/usage" | "layer/read"
-					| "layer/manifest"
-					| "layer/release"
-					| "layer/prior" | "layer/prune"
-			);
-		if ensure || pod.is_none() && !offline {
+		// These two also answer for a Layer without a Pod.
+		let offline = matches!(route, "files/clear-status" | "files/usage");
+		if pod.is_none() && !offline {
 			self.refuse_other_writers(p).await?;
-		}
-		if ensure {
-			if pod.is_none() && self.stop_recorded(p)? {
-				return Err(stale());
-			}
-			if let Some(claim) = &claim {
-				self.label_claim(p, claim).await?;
-			}
-			if let Some(pod) = &pod
-				&& live::placement(pod).as_ref() != Some(&effective)
-			{
-				self.claim_warm_pod(p, pod).await?;
-			}
 		}
 		Ok(effective)
 	}
@@ -286,7 +256,7 @@ impl Controller {
 				retired: true,
 			});
 		};
-		self.refuse_retired(&pod_id, generation)?;
+		self.refuse_retired(&placement)?;
 		if !self.admitted() {
 			return Err(unavailable());
 		}
@@ -304,7 +274,9 @@ impl Controller {
 		let mut body = serde_json::to_value(settings).map_err(|_| bad())?;
 		body["scratch_space_id"] = space.into();
 		body["placement"] = placement;
-		self.execution_scope(&body)?.ensure_pod(&body).await?;
+		self.execution_scope(&body)?
+			.ensure_pod(&body, &Volume::New)
+			.await?;
 		Ok(PoolResponse {
 			accepted: true,
 			retired: false,
@@ -325,7 +297,7 @@ impl Controller {
 		}
 		for p in warm {
 			let request = json!({"placement":p});
-			self.execution_scope(&request)?.delete_pod(&request).await?;
+			self.execution_scope(&request)?.stop_pod(&request).await?;
 		}
 		let held = || async {
 			self.kube
@@ -344,57 +316,6 @@ impl Controller {
 			}
 		}
 		Ok(())
-	}
-
-	pub(crate) async fn task(&self, parts: &Parts, body: Bytes) -> Reply<Response> {
-		let path = parts.uri.path();
-		let segments = path.split('/').collect::<Vec<_>>();
-		if let ["", "v3", "spaces", space, "base", "blobs", digest] = segments.as_slice() {
-			return self.tus(parts, body, space, digest).await;
-		}
-		if parts.method != "POST" {
-			return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
-		}
-		let mut r: V = serde_json::from_slice(&body).map_err(|_| bad())?;
-		let out = match path {
-			"/v3/legacy-spaces/purge" if body.len() <= 512 => {
-				id(&r["scratch_space_id"])?;
-				self.delete_pod(&json!({"scratch_space_id":r["scratch_space_id"]}))
-					.await?
-			}
-			_ => {
-				let route = if let Some(t) = path.strip_prefix("/v3/tasks/") {
-					let (task, route) = t.split_once('/').ok_or_else(bad)?;
-					self.bind_task(&mut r, task, route).await?;
-					route
-				} else {
-					let route = path.strip_prefix("/v2/").ok_or_else(bad)?;
-					if route.starts_with("layer/") {
-						let task = id(&r["placement"]["task_id"])?.to_owned();
-						self.bind_task(&mut r, &task, route).await?;
-					}
-					route
-				};
-				match route {
-					"base/has" | "base/chunk" | "layer/prune-chunk" => {
-						let _lock = self.task_lock.lock().await;
-						let space = r["placement"]
-							.get("scratch_space_id")
-							.unwrap_or(&r["scratch_space_id"]);
-						let dir = base_transfer::staging(&self.root, id(space)?)?;
-						let hash = base_transfer::digest(r["digest"].as_str().ok_or_else(bad)?)?;
-						if route == "base/has" {
-							dir.join(hash).is_file().into()
-						} else {
-							base_transfer::chunk(&dir, &r)?.into()
-						}
-					}
-					_ if route.starts_with("layer/") => self.layer(&r, route).await?,
-					_ => return Ok(StatusCode::NOT_FOUND.into_response()),
-				}
-			}
-		};
-		Ok(Json(out).into_response())
 	}
 }
 

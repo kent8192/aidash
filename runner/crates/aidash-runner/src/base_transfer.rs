@@ -4,6 +4,7 @@ use crate::{
 	kube_transport::{Exec, Outcome},
 	unavailable,
 };
+use aidash_runner_protocol::task::PruneChunk;
 use axum::{
 	body::Bytes,
 	http::{Method, StatusCode, request::Parts},
@@ -54,17 +55,14 @@ fn publish(path: &Path) -> std::io::Result<bool> {
 	File::open(path.parent().unwrap())?.sync_all()?;
 	Ok(ok)
 }
-pub(crate) fn chunk(folder: &Path, r: &Value) -> Reply<bool> {
+pub(crate) fn chunk(folder: &Path, r: &PruneChunk) -> Reply<bool> {
 	let _active = active(folder).map_err(|_| unavailable())?;
-	let path = folder.join(digest(r["digest"].as_str().ok_or_else(bad)?)?);
+	let path = folder.join(digest(&r.digest)?);
 	if path.is_file() {
 		return Ok(true);
 	}
-	let bytes = STANDARD
-		.decode(r["data"].as_str().ok_or_else(bad)?)
-		.map_err(|_| bad())?;
-	let at = r["offset"].as_u64().ok_or_else(bad)?;
-	let last = r["complete"].as_bool().ok_or_else(bad)?;
+	let bytes = STANDARD.decode(&r.data).map_err(|_| bad())?;
+	let (at, last) = (r.offset, r.complete);
 	if bytes.len() > 1 << 20 {
 		return Err(bad());
 	}
@@ -188,10 +186,10 @@ impl Controller {
 		&self,
 		parts: &Parts,
 		body: Bytes,
-		space: &str,
+		space: Uuid,
 		id: &str,
 	) -> Reply<Response> {
-		let path = staging(&self.global_root, space)?.join(digest(id)?);
+		let path = staging(&self.global_root, &space.to_string())?.join(digest(id)?);
 		let _guard = self.task_lock.lock().await;
 		let _active = active(path.parent().unwrap()).map_err(|_| unavailable())?;
 		let mut r = transfer(parts, body, &path).into_response();
@@ -272,16 +270,21 @@ impl Controller {
 fn duplicate_chunks_and_conflicting_offsets() {
 	let tmp = tempfile::tempdir().unwrap();
 	let id = hex::encode(Sha256::digest(b"abc"));
-	let mut r = serde_json::json!({"digest":id,"data":"YWJj","complete":false,"offset":0});
+	let mut r = PruneChunk {
+		digest: id.clone(),
+		data: "YWJj".into(),
+		complete: false,
+		offset: 0,
+	};
 	for _ in 0..2 {
 		assert!(chunk(tmp.path(), &r).is_ok())
 	}
-	r["data"] = "YQ==".into();
-	r["offset"] = 1.into();
+	r.data = "YQ==".into();
+	r.offset = 1;
 	assert!(chunk(tmp.path(), &r).is_err());
-	r["data"] = "".into();
-	r["offset"] = 3.into();
-	r["complete"] = true.into();
+	r.data = String::new();
+	r.offset = 3;
+	r.complete = true;
 	assert!(chunk(tmp.path(), &r).is_ok());
 	assert_eq!(fs::read(tmp.path().join(id)).unwrap(), b"abc");
 }

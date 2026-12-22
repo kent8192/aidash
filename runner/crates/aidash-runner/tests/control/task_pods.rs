@@ -5,20 +5,30 @@ use aidash_runner::kube_transport::KubeTransport;
 
 const OBSERVATIONS: &str = "/v3/task-pods/observations";
 
-async fn send(server: &Server, case: &Value) -> (u16, Value) {
+pub async fn send(server: &Server, case: &Value) -> (u16, Value) {
 	server
 		.exchange(case["path"].as_str().unwrap(), Some(&case["body"]))
 		.await
 }
-async fn accepted(server: &Server, case: &Value) -> Value {
+pub async fn accepted(server: &Server, case: &Value) -> Value {
 	let (status, answer) = send(server, case).await;
 	assert_eq!(status, 200, "{}: {answer}", case["path"]);
 	answer
 }
-async fn refused_as_stale(server: &Server, case: &Value) {
+pub async fn refused(server: &Server, case: &Value, code: &str) {
 	let (status, refusal) = send(server, case).await;
 	assert_eq!(status, 409, "{}: {refusal}", case["path"]);
-	assert_eq!(refusal["code"], "stale_generation");
+	assert_eq!(refusal["code"], code, "{}", case["path"]);
+}
+async fn refused_as_stale(server: &Server, case: &Value) {
+	refused(server, case, "stale_generation").await;
+}
+/// The next Pod of the Task, on the claim the server knows by its UID.
+pub fn successor(cluster: &Cluster, claim: &str) -> Value {
+	let mut case = request("pod_ensure_next_generation");
+	case["body"]["claim_uid"] = json!(cluster.claim(claim).unwrap().metadata.uid);
+	case["body"]["fresh"] = json!(false);
+	case
 }
 fn label<'a>(labels: &'a Option<std::collections::BTreeMap<String, String>>, key: &str) -> &'a str {
 	&labels.as_ref().unwrap()[key]
@@ -29,9 +39,10 @@ async fn a_successor_waits_until_the_server_stops_the_incumbent() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
-	let (first, second) = (request("pod_ensure"), request("pod_ensure_next_generation"));
+	let first = request("pod_ensure");
 	let old = accepted(&server, &first).await;
 	let (old_name, claim) = (old["pod"].as_str().unwrap(), old["claim"].as_str().unwrap());
+	let second = successor(&cluster, claim);
 	let uid = cluster.pod(old_name).unwrap().metadata.uid;
 
 	refused_as_stale(&server, &second).await;
@@ -55,9 +66,9 @@ async fn a_runner_that_lost_its_journal_reads_the_fences_from_kubernetes() {
 	let cluster = Cluster::default();
 	let (lost, fresh) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
 	let server = Server::start(&cluster, lost.path()).await;
-	accepted(&server, &request("pod_ensure")).await;
+	let first = accepted(&server, &request("pod_ensure")).await;
 	accepted(&server, &request("pod_stop")).await;
-	let second = request("pod_ensure_next_generation");
+	let second = successor(&cluster, first["claim"].as_str().unwrap());
 	let pod = accepted(&server, &second).await["pod"]
 		.as_str()
 		.unwrap()
@@ -260,45 +271,4 @@ async fn capacity_routes_describe_live_pods_and_lease_routes_are_gone() {
 			assert_eq!(server.exchange(path, body).await.0, 404, "{path}");
 		}
 	}
-}
-
-/// The Layer calls run without a Pod, so only the claim's labels tell them
-/// whose volume it is.
-#[tokio::test]
-async fn a_layer_is_copied_pruned_and_deleted_after_its_pod_stopped() {
-	let root = tempfile::tempdir().unwrap();
-	let cluster = Cluster::default();
-	let server = Server::start(&cluster, root.path()).await;
-	let ensured = accepted(&server, &request("pod_ensure")).await;
-	let claim = ensured["claim"].as_str().unwrap();
-	accepted(&server, &request("pod_stop")).await;
-	assert!(cluster.claim(claim).is_some());
-
-	let mut checkpoint = request("layer_checkpoint_stint");
-	let copy = accepted(&server, &checkpoint).await;
-	assert_eq!(copy["bytes"], cluster::archive().len());
-	assert_eq!(accepted(&server, &checkpoint).await, copy);
-	checkpoint["body"]["inspect_only"] = json!(true);
-	let seen = accepted(&server, &checkpoint).await;
-	assert_eq!(seen["claim"], "original");
-	assert_eq!(seen["verified"], true);
-
-	// Another generation of the Pod did not mount the volume last.
-	for chunk in ["layer_prune_chunk", "layer_prune_chunk_complete"] {
-		assert_eq!(accepted(&server, &request(chunk)).await, true);
-	}
-	let prune = request("layer_prune");
-	let mut later = prune.clone();
-	later["body"]["placement"]["pod_generation"] = json!(2);
-	let (status, refusal) = send(&server, &later).await;
-	assert_eq!(status, 409, "{refusal}");
-	assert_eq!(refusal["code"], "unconfirmed_layer_volume");
-	assert_eq!(accepted(&server, &prune).await, true);
-
-	accepted(&server, &request("pod_delete")).await;
-	assert!(cluster.claim(claim).is_none());
-	let mut release = request("layer_release");
-	release["body"]["stint_id"] = checkpoint["body"]["stint_id"].clone();
-	assert_eq!(accepted(&server, &release).await, json!({"released":true}));
-	accepted(&server, &request("pod_ensure_next_generation")).await;
 }

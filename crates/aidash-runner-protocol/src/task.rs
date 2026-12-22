@@ -1,5 +1,5 @@
 //! Placement envelopes, operation payloads and observations. The server owns transitions.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use uuid::Uuid;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -82,8 +82,9 @@ pub struct EnsurePod {
 	pub fallback_images: Option<Vec<String>>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub task_reservation: Option<ReservationPolicy>,
-	/// Absent from Warm Pod settings; a Task Pod command names its incarnation.
-	#[serde(flatten)]
+	/// Absent from Warm Pod settings and from a worker's own request; the
+	/// server's Task Pod command names its incarnation.
+	#[serde(flatten, deserialize_with = "incarnation")]
 	pub incarnation: Option<Incarnation>,
 }
 
@@ -92,11 +93,48 @@ pub struct EnsurePod {
 pub struct Incarnation {
 	pub pod_generation: u64,
 	pub task_generation: u64,
-	/// The claim to mount; `None` mounts or creates the Layer's claim.
+	/// The claim to mount, never replaced by a new one. `None` mounts the
+	/// Layer's claim, and creates it only for a `fresh` or restored Layer.
 	pub claim_uid: Option<String>,
 	/// Where restored bytes came from; never set together with `fresh`.
 	pub restore: Option<String>,
 	pub fresh: bool,
+}
+
+/// A flattened `Option` reads an incomplete incarnation as none, which would
+/// drop the claim the command names. Only a request without any of it has none.
+fn incarnation<'de, D: Deserializer<'de>>(fields: D) -> Result<Option<Incarnation>, D::Error> {
+	#[derive(Deserialize)]
+	struct Named {
+		pod_generation: Option<u64>,
+		task_generation: Option<u64>,
+		claim_uid: Option<String>,
+		restore: Option<String>,
+		fresh: Option<bool>,
+	}
+	match Named::deserialize(fields)? {
+		Named {
+			pod_generation: Some(pod_generation),
+			task_generation: Some(task_generation),
+			claim_uid,
+			restore,
+			fresh: Some(fresh),
+		} => Ok(Some(Incarnation {
+			pod_generation,
+			task_generation,
+			claim_uid,
+			restore,
+			fresh,
+		})),
+		Named {
+			pod_generation: None,
+			task_generation: None,
+			claim_uid: None,
+			restore: None,
+			fresh: None,
+		} => Ok(None),
+		_ => Err(D::Error::custom("incomplete Task Pod incarnation")),
+	}
 }
 
 #[derive(Clone, Serialize, Deserialize)]
