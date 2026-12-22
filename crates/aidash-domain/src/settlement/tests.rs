@@ -1,4 +1,5 @@
 use super::*;
+use crate::{entities::TaskStatus, topology::work_queue::QueueItemStatus};
 use chrono::{Duration, Utc};
 use proptest::prelude::*;
 use rstest::rstest;
@@ -1560,99 +1561,188 @@ fn task_and_queue_classifiers_preserve_retried_success_and_logical_failures() {
 	);
 }
 
-#[test]
-fn report_snapshot_reuses_kanban_card_column_precedence() {
-	use crate::{entities::TaskStatus, threads::kanban::CardState};
-
-	let cards = [
-		CardState {
-			conducted: true,
-			closed: false,
-			root: TaskStatus::Open,
-			root_paused: false,
-			waiting_for_person: false,
-			has_team: false,
-		}, // Planning
-		CardState {
-			conducted: true,
-			closed: false,
-			root: TaskStatus::Failed,
-			root_paused: true,
-			waiting_for_person: true,
-			has_team: true,
-		}, // YourTurn beats Stuck
-		CardState {
-			conducted: false,
-			closed: false,
-			root: TaskStatus::Running,
-			root_paused: false,
-			waiting_for_person: false,
-			has_team: false,
-		}, // Doing
-		CardState {
-			conducted: true,
-			closed: false,
-			root: TaskStatus::Running,
-			root_paused: true,
-			waiting_for_person: false,
-			has_team: true,
-		}, // Stuck
-		CardState {
-			conducted: true,
-			closed: true,
-			root: TaskStatus::Failed,
-			root_paused: true,
-			waiting_for_person: true,
-			has_team: true,
-		}, // Ended beats YourTurn and Stuck
-	];
-	let scope = ViewerProjectionScope {
-		viewer_id: "alice".into(),
-		placement_scope: "node:default".into(),
-		policy_revision: 7,
-		silent_nodes: BTreeMap::from([("peer-b".into(), 1)]),
-	};
-	let projection = ScopedWorkProjection::new(
-		scope.clone(),
-		vec![WorkItemRollupInput {
-			current_state: CurrentWorkState::Completed,
-			tainted: false,
-			historical_failed_attempts: 1,
-		}],
+#[rstest]
+#[case::one_call_open(1, RetryClass::RequiresHuman)]
+#[case::every_call_answered(2, RetryClass::SameGoalEligible)]
+fn a_report_gives_the_retry_class_that_holds_now(
+	#[case] answered: usize,
+	#[case] expected: RetryClass,
+) {
+	let calls: Vec<_> = (0..2)
+		.map(|_| UnrecordedCallRecord {
+			invocation_id: Uuid::new_v4(),
+			tool: "send".into(),
+			moved_on: false,
+		})
+		.collect();
+	let record = SettlementRecord::new(
+		SettlementId::new(),
+		SettlementOutcome::RunAttempt {
+			task_id: Uuid::new_v4(),
+			run_id: Uuid::new_v4(),
+			attempt_id: AttemptId::new(),
+			disposition: RunDisposition::Failed {
+				failure: BoundaryFailure::Provider(ProviderFailureCode::ServiceUnavailable),
+			},
+		},
+		vec![],
+		vec![],
+		calls.clone(),
+		None,
+		Utc::now(),
 	)
 	.unwrap();
-	let stopped = vec![StoppedWorkSummary {
-		task_id: Uuid::new_v4(),
-		thread_id: Uuid::new_v4(),
-		failure_public_code: Some("authority.denied".into()),
-		retry_class: RetryClass::RequiresHuman,
-		tainted: true,
-	}];
-	let queue_counts = Some(QueueOutcomeCounts {
-		done: 6,
-		completed: 0,
-		failed: 5,
-		cancelled: 1,
-		running: 0,
-		left: 0,
+	let answers: Vec<_> = calls[..answered]
+		.iter()
+		.map(|call| ExternalEffectAcknowledgement {
+			invocation_id: call.invocation_id,
+			acknowledged_by: "alice".into(),
+			acknowledged_at: Utc::now(),
+			note: reason("Checked by hand"),
+		})
+		.collect();
+	let facts = SettlementFacts::new(&record, &answers);
+	assert_eq!(facts.retry_class, expected);
+	assert_eq!(facts.retry_class, record.effective_retry_class(&answers));
+	assert_eq!(facts.disposition, SettledDisposition::Failed);
+	// The report names the category and nothing of the call.
+	let text = serde_json::to_string(&facts).unwrap();
+	assert!(
+		!text.contains("send") && !text.contains("Checked"),
+		"{text}"
+	);
+}
+
+#[test]
+fn settled_outcomes_tell_a_judged_completion_from_an_unjudged_one() {
+	let mut counts = SettledOutcomeCounts::default();
+	let mut facts = SettlementFacts::new(&completed_record(), &[]);
+	facts.judgment = Some(JudgmentRef {
+		verdict_id: Uuid::new_v4(),
+		goal_revision: 2,
 	});
-	let snapshot = build_report_snapshot(&projection, &cards, stopped.clone(), queue_counts);
-	assert_eq!(snapshot.scope, scope);
-	assert_eq!(snapshot.rollup.completed, 1);
-	assert_eq!(snapshot.rollup.failed, 0);
-	assert_eq!(snapshot.rollup.historical_failed_attempts, 1);
+	counts.record(&facts);
+	facts.judgment = None;
+	counts.record(&facts);
+	facts.disposition = SettledDisposition::GoalImpossible;
+	counts.record(&facts);
 	assert_eq!(
-		snapshot.kanban_columns,
-		KanbanColumnCounts {
-			planning: 1,
-			your_turn: 1,
-			doing: 1,
-			stuck: 1,
-			ended: 1,
+		counts,
+		SettledOutcomeCounts {
+			judged_complete: 1,
+			completed_unjudged: 1,
+			goal_impossible: 1,
+			..Default::default()
 		}
 	);
-	assert_eq!(snapshot.stopped, stopped);
-	assert_eq!(snapshot.queue_counts, queue_counts);
+}
+
+#[rstest]
+#[case::a_paused_retry_has_not_failed(true, TaskStatus::Failed, StopReason::Paused)]
+#[case::failed(false, TaskStatus::Failed, StopReason::Failed)]
+#[case::blocked(false, TaskStatus::Blocked, StopReason::Blocked)]
+fn a_stuck_card_names_what_holds_it(
+	#[case] paused: bool,
+	#[case] root: TaskStatus,
+	#[case] expected: StopReason,
+) {
+	assert_eq!(StopReason::of_stuck(paused, root), expected);
+}
+
+#[rstest]
+#[case(
+	QueueItemStatus::Running,
+	true,
+	true,
+	CurrentWorkState::WaitingOnPerson
+)]
+#[case(
+	QueueItemStatus::Running,
+	false,
+	true,
+	CurrentWorkState::WaitingOnSystem
+)]
+#[case(QueueItemStatus::Running, false, false, CurrentWorkState::Running)]
+#[case::an_ended_item_waits_for_nobody(
+	QueueItemStatus::Cancelled,
+	true,
+	true,
+	CurrentWorkState::Cancelled
+)]
+fn a_running_item_shows_what_holds_its_attempt(
+	#[case] status: QueueItemStatus,
+	#[case] person: bool,
+	#[case] paused: bool,
+	#[case] expected: CurrentWorkState,
+) {
+	assert_eq!(
+		current_state_of_running_item(status, person, paused),
+		expected
+	);
+}
+
+#[test]
+fn a_report_marks_exactly_the_work_a_taint_reaches() {
+	let (attempt, other) = (AttemptId::new(), AttemptId::new());
+	let made = |task: &str, attempt, digest| {
+		ProducedDeliverable::new(
+			DeliverableId::new(),
+			attempt,
+			task,
+			DeliverableKind::DriveFile,
+			Some(sample_digest(digest)),
+			Some(1),
+		)
+		.unwrap()
+	};
+	let source = made("source", attempt, 'a');
+	let sibling = made("sibling", other, 'b');
+	let derived = made("derived", AttemptId::new(), 'c');
+	let ids = [source.id(), sibling.id(), derived.id()];
+	let mut graph = LineageGraph::new();
+	for output in [source, sibling, derived] {
+		graph.record_produced(output).unwrap();
+	}
+	graph
+		.record_derivation(ids[2], BTreeSet::from([ids[0]]))
+		.unwrap();
+	for (consumer, input) in [("reads-derived", ids[2]), ("reads-sibling", ids[1])] {
+		graph
+			.record_consumption(ConsumedInput {
+				consumer_attempt: AttemptId::new(),
+				consumer_task: consumer.into(),
+				source: ConsumptionSource::WorkQueueCrossPass,
+				deliverables: BTreeSet::from([input]),
+			})
+			.unwrap();
+	}
+	assert!(graph.tainted_work().is_empty());
+
+	let taint_id = taint(&mut graph, ids[0]);
+	let marked = |names: &[&str]| -> BTreeSet<String> {
+		names.iter().map(|name| (*name).to_owned()).collect()
+	};
+	assert_eq!(
+		graph.tainted_work(),
+		marked(&["source", "derived", "reads-derived"])
+	);
+	assert!(graph.is_tainted(ids[2]) && !graph.is_tainted(ids[1]));
+
+	// A waiver frees the reader it names and nobody else.
+	graph
+		.record_waiver(TaintWaiver {
+			taint_id,
+			target: TaintTarget::Task {
+				task_id: "reads-derived".into(),
+			},
+			operation: WaiverOperation::Dispatch,
+			pinned_input: ids[2],
+			waived_by: "alice".into(),
+			reason: reason("The total is still right"),
+			waived_at: Utc::now(),
+		})
+		.unwrap();
+	assert_eq!(graph.tainted_work(), marked(&["source", "derived"]));
 }
 
 proptest! {

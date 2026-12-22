@@ -1192,6 +1192,24 @@ impl State {
 		})
 	}
 
+	/// Every Item Task dispatched so far, with the queue and item it works for.
+	pub fn item_tasks(&self) -> BTreeMap<Uuid, (&str, &str)> {
+		let mut tasks = BTreeMap::new();
+		for (name, queue) in &self.queues {
+			for (item, row) in &queue.state.items {
+				for task in row.child_task_id.into_iter().chain(row.retry_of) {
+					tasks.insert(task, (name.as_str(), item.as_str()));
+				}
+			}
+			for (item, attempts) in &queue.attempts {
+				for attempt in attempts.values() {
+					tasks.insert(attempt.item_task, (name.as_str(), item.as_str()));
+				}
+			}
+		}
+		tasks
+	}
+
 	pub(super) fn record_unconfirmed_end(&mut self, entry: UnconfirmedEnd) {
 		if let Err(position) = self
 			.ends_unconfirmed

@@ -24,6 +24,9 @@ impl Ending {
 	}
 }
 
+/// How long the board keeps an ended Card.
+pub const RECENT_DAYS: i64 = 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "KanbanColumn")]

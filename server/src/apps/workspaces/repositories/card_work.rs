@@ -1,0 +1,301 @@
+//! The work of one Card as one viewer may see it: which Tasks they can read, and
+//! what among those waits for a person. The Kanban places a Card with it and a
+//! report counts it, so both answer the same question once (#1868).
+
+use crate::{
+	Result,
+	authorization::access::{Access, RowVisibility},
+	database::native,
+};
+use aidash_domain::{HumanRequest, RunMetadata, Task};
+use reinhardt::query::{
+	Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+/// Rows left out because a Node did not answer, per Node (ADR 0133).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Silence(pub(crate) BTreeMap<String, u64>);
+
+impl Silence {
+	pub(crate) fn note(&mut self, node: String) {
+		*self.0.entry(node).or_default() += 1;
+	}
+
+	pub(crate) fn merge(&mut self, other: &Self) {
+		for (node, rows) in &other.0 {
+			*self.0.entry(node.clone()).or_default() += rows;
+		}
+	}
+
+	fn shows(&mut self, verdict: RowVisibility) -> bool {
+		match verdict {
+			RowVisibility::Visible => true,
+			RowVisibility::Hidden => false,
+			RowVisibility::Unconfirmed(node) => {
+				self.note(node);
+				false
+			}
+		}
+	}
+
+	pub(crate) async fn thread(&mut self, access: &mut Access, thread: Uuid) -> Result<bool> {
+		access.begin_row();
+		let outcome = access.allowed(thread, "thread.read").await;
+		Ok(self.shows(access.classify_row(outcome).await?))
+	}
+
+	pub(crate) async fn task(&mut self, access: &mut Access, task: &Task) -> Result<bool> {
+		access.begin_row();
+		let outcome = access.task_visible(task).await;
+		Ok(self.shows(access.classify_row(outcome).await?))
+	}
+
+	pub(crate) async fn run(&mut self, access: &mut Access, run: &RunMetadata) -> Result<bool> {
+		access.begin_row();
+		let outcome = access.run_visible(run).await;
+		Ok(self.shows(access.classify_row(outcome).await?))
+	}
+
+	async fn human(&mut self, access: &mut Access, request: &HumanRequest) -> Result<bool> {
+		access.begin_row();
+		let outcome = access.human_visible(request).await;
+		Ok(self.shows(access.classify_row(outcome).await?))
+	}
+}
+
+/// The Tasks of a Card this viewer can read, its Root among them.
+pub(crate) struct CardWork {
+	pub(crate) tasks: BTreeMap<Uuid, Task>,
+	pub(crate) silence: Silence,
+}
+
+impl CardWork {
+	/// `root` is the Card's Root Task, which the caller has already checked.
+	/// `team` is the Subnode of a team the Card runs without a Task Plan.
+	pub(crate) async fn read(
+		access: &mut Access,
+		thread: Uuid,
+		root: &Task,
+		team: Option<Uuid>,
+	) -> Result<Self> {
+		let direct = Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("subnodes"))
+			.and_where(Expr::col("id").eq(Expr::value(team)))
+			.to_owned();
+		let rows: Vec<Task> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("tasks"))
+				.and_where(
+					Expr::col("thread_id")
+						.in_subquery(super::kanban::progress_threads(Expr::value(thread)))
+						.or(Expr::col("thread_id").in_subquery(direct)),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		// A Thread can hold several Roots. Only the tree of this one is the Card's
+		// current work; the nested Threads belong to it whole.
+		let mut children = BTreeMap::<Option<Uuid>, Vec<Task>>::new();
+		let mut queue = vec![root.clone()];
+		for task in rows {
+			if task.thread_id == thread {
+				children.entry(task.parent_id).or_default().push(task);
+			} else {
+				queue.push(task);
+			}
+		}
+		let mut work = Self {
+			tasks: BTreeMap::new(),
+			silence: Silence::default(),
+		};
+		let mut seen = BTreeSet::new();
+		while let Some(task) = queue.pop() {
+			if !seen.insert(task.id) {
+				continue;
+			}
+			queue.extend(children.remove(&Some(task.id)).unwrap_or_default());
+			if task.id == root.id || work.silence.task(access, &task).await? {
+				work.tasks.insert(task.id, task);
+			}
+		}
+		Ok(work)
+	}
+}
+
+struct PendingRequest {
+	pending_human_request_id: Uuid,
+	task_id: Uuid,
+}
+crate::native_record!(PendingRequest {
+	pending_human_request_id,
+	task_id
+});
+
+/// What waits for a person in the readable work of a Card.
+#[derive(Default)]
+pub(crate) struct Waits {
+	pub(crate) questions: u64,
+	pub(crate) approvals: u64,
+	/// Whether this viewer can answer one of them.
+	pub(crate) actionable: bool,
+	/// The Tasks that wait, whoever can answer.
+	pub(crate) tasks: BTreeSet<Uuid>,
+	pub(crate) silence: Silence,
+}
+
+impl Waits {
+	pub(crate) async fn read(access: &mut Access, root: &Task, work: &CardWork) -> Result<Self> {
+		let ids = || work.tasks.keys().copied().map(Expr::value);
+		let mut waits = Self::default();
+		let waiting: Vec<aidash_domain::RawRun> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("task_id").is_in(ids()))
+				.and_where(super::kanban::approval_wait())
+				.and_where(Expr::col("pending_human_request_id").is_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		for run in waiting {
+			if !waits.silence.run(access, &run.metadata).await? {
+				continue;
+			}
+			waits.approvals += 1;
+			waits.tasks.insert(run.metadata.task_id);
+			waits.actionable |= may_approve(access, run).await?;
+		}
+
+		let requests: Vec<HumanRequest> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("human_requests"))
+				.and_where(
+					Expr::col("id")
+						.in_subquery(
+							Query::select()
+								.column(Alias::new("pending_human_request_id"))
+								.from(Alias::new("task_executions"))
+								.and_where(Expr::col("task_id").is_in(ids()))
+								.to_owned(),
+						)
+						.or(Expr::col("thread_id").eq(Expr::value(root.thread_id)).and(
+							Expr::col("participant_recipient").eq(access.identity.subject.as_str()),
+						)),
+				)
+				.and_where(
+					Expr::col("participant_recipient")
+						.is_null()
+						.or(Expr::col("participant_recipient").eq(access.identity.subject.as_str())),
+				)
+				.and_where(Expr::col("response").is_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		if requests.is_empty() {
+			return Ok(waits);
+		}
+		let mut asking = BTreeMap::<Uuid, Vec<Uuid>>::new();
+		let links: Vec<PendingRequest> = native::query_as(
+			&Query::select()
+				.columns(["pending_human_request_id", "task_id"].map(Alias::new))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("task_id").is_in(ids()))
+				.and_where(
+					Expr::col("pending_human_request_id")
+						.is_in(requests.iter().map(|request| Expr::value(request.id))),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		for link in links {
+			asking
+				.entry(link.pending_human_request_id)
+				.or_default()
+				.push(link.task_id);
+		}
+		for request in requests {
+			if !waits.silence.human(access, &request).await? {
+				continue;
+			}
+			let resource = access.human_resource(&request).await?;
+			waits.actionable |= access.decide(&resource, "human.answer").await?;
+			if request.kind == "APPROVAL_REQUIRED" || request.kind == "CONFIRMATION" {
+				waits.approvals += 1;
+			} else {
+				waits.questions += 1;
+			}
+			// A question to a Participant that no Run waits for holds the Card itself.
+			waits
+				.tasks
+				.extend(asking.remove(&request.id).unwrap_or_else(|| vec![root.id]));
+		}
+		Ok(waits)
+	}
+}
+
+/// Whether the viewer can decide the capability approval `run` waits for.
+async fn may_approve(access: &mut Access, run: aidash_domain::RawRun) -> Result<bool> {
+	use aidash_domain::{RunState, WaitingState, run_state::ApprovalRef};
+	let Ok((RunState::Waiting(wait), _)) =
+		aidash_domain::run_state::decode(run.metadata.phase, run.pending)
+	else {
+		return Ok(false);
+	};
+	let WaitingState::Approval {
+		approval: ApprovalRef::Capability { approval_id },
+		..
+	} = *wait
+	else {
+		return Ok(false);
+	};
+	let record: Option<crate::apps::execution::capabilities::services::records::Record> =
+		native::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from("core_records")
+				.and_where(Expr::col("id").eq(Expr::value(approval_id)))
+				.and_where(Expr::col("state").eq("pending"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **access.tx)
+		.await?;
+	let Some(record) = record else {
+		return Ok(false);
+	};
+	let saved = access.context.clone();
+	let reader =
+		crate::apps::execution::capabilities::services::approvals::reader(access, &record).await;
+	access.context = saved;
+	Ok(reader?.approver)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A row a silent Node hides is left out and named, never read as absent
+	/// (ADR 0133).
+	#[test]
+	fn a_silent_row_is_counted_under_its_node_and_not_shown() {
+		let mut silence = Silence::default();
+		assert!(silence.shows(RowVisibility::Visible));
+		assert!(!silence.shows(RowVisibility::Hidden));
+		assert!(silence.0.is_empty(), "a refusal is not silence");
+		for _ in 0..2 {
+			assert!(!silence.shows(RowVisibility::Unconfirmed("peer".into())));
+		}
+		let mut all = Silence::default();
+		all.note("peer".into());
+		all.merge(&silence);
+		assert_eq!(all.0, BTreeMap::from([("peer".to_owned(), 3)]));
+	}
+}

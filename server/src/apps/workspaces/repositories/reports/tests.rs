@@ -10,15 +10,20 @@ use crate::apps::{
 		repositories::settlement as settlement_repo,
 		test_database::{DatabaseFixture, database},
 	},
-	identity::services::{access::Access, execution::conductor::plan},
+	identity::services::{
+		access::{Access, RowVisibility},
+		execution::conductor::plan,
+	},
 	workspaces::repositories::{kanban, lineage, topology::test_fixtures::FixtureEnv},
 };
+use crate::authorization::identity::SubjectIdentity;
 use aidash_domain::{
 	NewTask, RunControl, TaskStatus,
 	settlement::{
-		AttemptId, BoundaryFailure, DeliverableId, DeliverableKind, ForbiddenReason,
-		NonEmptyReason, ProducedDeliverable, ProviderFailureCode, QueueOutcomeCounts, RetryClass,
-		RunDisposition, Sha256Digest,
+		AttemptId, BoundaryFailure, DeliverableId, DeliverableKind, ExternalEffectAcknowledgement,
+		ForbiddenReason, NonEmptyReason, ProducedDeliverable, ProviderFailureCode,
+		QueueOutcomeCounts, RetryClass, RunDisposition, SettlementOutcome, SettlementRecord,
+		Sha256Digest, TerminalTransition, UnrecordedCallRecord,
 	},
 	threads::kanban::Cursors,
 	topology::{
@@ -33,6 +38,9 @@ use rstest::rstest;
 use serde_json::json;
 use std::collections::BTreeMap;
 use uuid::Uuid;
+
+#[path = "../../../execution/tests/support/statements.rs"]
+mod statements;
 
 fn queue_topology_doc(item_count: usize) -> serde_json::Value {
 	let items: Vec<_> = (1..=item_count)
@@ -88,7 +96,7 @@ async fn seed_child_task(
 	env: &FixtureEnv,
 	tx: &mut crate::database::native::Transaction,
 	thread_id: Uuid,
-	parent_id: Uuid,
+	parent_id: impl Into<Option<Uuid>>,
 	title: &str,
 	status: TaskStatus,
 ) -> Uuid {
@@ -104,7 +112,7 @@ async fn seed_child_task(
 				goal: Some("Complete".into()),
 				requirements: json!({}),
 				dependencies: vec![],
-				parent_id: Some(parent_id),
+				parent_id: parent_id.into(),
 			},
 			"alice",
 			None,
@@ -217,13 +225,55 @@ async fn seed_run(
 	run_id
 }
 
-#[rstest]
-#[tokio::test]
-async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
-	#[future] database: DatabaseFixture,
+async fn append_event(
+	stream: &Stream,
+	tx: &mut crate::database::native::Transaction,
+	seq: &mut u64,
+	card_thread: Uuid,
+	now: chrono::DateTime<Utc>,
+	key: &str,
+	change: Change,
 ) {
-	let database = database.await;
-	let env = FixtureEnv::new(&database, "reports-q1902").await;
+	let expected = *seq;
+	*seq += 1;
+	let res = stream
+		.append(
+			&mut **tx,
+			Command {
+				sender_task: None,
+				expected_sequence: expected,
+				cause: None,
+				dedup_key: key.into(),
+				trace_id: card_thread,
+				at: now,
+				change,
+			},
+			None,
+		)
+		.await
+		.unwrap();
+	match res {
+		Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_)) => {}
+		Append::Written(ref ev, _, _) => {
+			panic!(
+				"unexpected refused journal event for {key}: {:?}",
+				ev.change
+			);
+		}
+		Append::Replay(_) => panic!("unexpected journal replay for {key}"),
+	}
+}
+
+/// A Card whose plan runs one team with a six-item queue: four items failed,
+/// one ended in a Fold conflict and one was cancelled before it started.
+struct QueueCard {
+	card: Uuid,
+	team: Uuid,
+	stream: Stream,
+	sequence: u64,
+}
+
+async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 	let mut tx = env.begin().await;
 	let (card_thread, root_run) = env.seed_conducted_card(&mut tx, "Queue 1902").await;
 	let doc = queue_topology_doc(6);
@@ -271,45 +321,6 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 	};
 	let now = Utc::now();
 	let mut seq = 0_u64;
-	async fn append_event(
-		stream: &Stream,
-		tx: &mut crate::database::native::Transaction,
-		seq: &mut u64,
-		card_thread: Uuid,
-		now: chrono::DateTime<Utc>,
-		key: &str,
-		change: Change,
-	) {
-		let expected = *seq;
-		*seq += 1;
-		let res = stream
-			.append(
-				&mut **tx,
-				Command {
-					sender_task: None,
-					expected_sequence: expected,
-					cause: None,
-					dedup_key: key.into(),
-					trace_id: card_thread,
-					at: now,
-					change,
-				},
-				None,
-			)
-			.await
-			.unwrap();
-		match res {
-			Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_)) => {}
-			Append::Written(ref ev, _, _) => {
-				panic!(
-					"unexpected refused journal event for {key}: {:?}",
-					ev.change
-				);
-			}
-			Append::Replay(_) => panic!("unexpected journal replay for {key}"),
-		}
-	}
-
 	append_event(
 		&stream,
 		&mut tx,
@@ -358,7 +369,7 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 	for i in 1..=4 {
 		let item_id = format!("item-{i}");
 		let tid = seed_child_task(
-			&env,
+			env,
 			&mut tx,
 			card_thread,
 			root_run.task_id,
@@ -400,7 +411,7 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 		set_task_status(&mut tx, tid, TaskStatus::Failed).await;
 	}
 	let fold_tid = seed_child_task(
-		&env,
+		env,
 		&mut tx,
 		card_thread,
 		root_run.task_id,
@@ -495,6 +506,69 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
+	QueueCard {
+		card: card_thread,
+		team: subnode_thread.id,
+		stream,
+		sequence: seq,
+	}
+}
+
+/// The report of the fixture's Node as `viewer` reads it.
+async fn report_for(env: &FixtureEnv, viewer: &SubjectIdentity) -> ReportSnapshot {
+	let mut access = Access::begin(&env.store, viewer).await.unwrap();
+	access.lists = true;
+	let report = node_report(&mut access, env.node.clone()).await;
+	access.finish(report).await.unwrap()
+}
+
+/// Read the board and the report as `viewer` and check that they agree.
+async fn report_matching_board(env: &FixtureEnv, viewer: &SubjectIdentity) -> ReportSnapshot {
+	let mut access = Access::begin(&env.store, viewer).await.unwrap();
+	access.lists = true;
+	let board = kanban::board(&mut access, env.node.clone(), &Cursors::default()).await;
+	let board = access.finish(board).await.unwrap();
+	let report = report_for(env, viewer).await;
+	for (counted, page) in [
+		(report.kanban_columns.planning, &board.planning),
+		(report.kanban_columns.your_turn, &board.your_turn),
+		(report.kanban_columns.doing, &board.doing),
+		(report.kanban_columns.stuck, &board.stuck),
+		(report.kanban_columns.ended, &board.ended),
+	] {
+		assert_eq!(counted, page.cards.len() as u64);
+	}
+	report
+}
+
+/// Record how `run` ended for a Task that already has its final status.
+async fn settle(
+	env: &FixtureEnv,
+	tx: &mut crate::database::native::Transaction,
+	task: Uuid,
+	run: Uuid,
+	disposition: RunDisposition,
+) {
+	settlement_repo::seed_run_attempt_in(tx.as_mut(), &env.tenant, task, run, 0, disposition)
+		.await
+		.unwrap();
+}
+
+fn unavailable() -> RunDisposition {
+	RunDisposition::Failed {
+		failure: BoundaryFailure::Provider(ProviderFailureCode::ServiceUnavailable),
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-q1902").await;
+	let queue = seed_queue_card(&env).await;
+	let card_thread = queue.card;
 
 	let cache = crate::cache::JournalCache::in_memory_default();
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
@@ -515,7 +589,31 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 	assert_eq!(q.running, 0);
 	assert_eq!(q.left, 0);
 
-	let report = node_report(&mut access, env.node.clone()).await.unwrap();
+	let read = plan::view(&mut access, card_thread).await.unwrap();
+	let woken = plan::settlement_for_conductor(&mut access, card_thread)
+		.await
+		.unwrap()
+		.expect("a Card with a plan has a settlement summary");
+	access.finish(Ok::<(), crate::Error>(())).await.unwrap();
+
+	// Each item counts once by the queue's own state, its Item Task never beside
+	// it. The item nothing ever ran is among them.
+	let report = report_matching_board(&env, &env.alice).await;
+	assert_eq!(report.rollup.total, 7);
+	assert_eq!(report.rollup.failed, 5);
+	assert_eq!(report.rollup.cancelled, 1);
+	assert_eq!(report.failed.len(), 5);
+	assert!(
+		report
+			.failed
+			.iter()
+			.all(|row| row.queue.as_deref() == Some("ocr") && row.item_id.is_some())
+	);
+	// The Conductor reads the same counts when it wakes and in its plan.
+	assert_eq!(read.settlement_rollup.as_ref(), Some(&report.rollup));
+	assert_eq!(read.deliverables, Some(report.deliverables));
+	assert_eq!(woken.rollup, report.rollup);
+	assert_eq!(woken.deliverables, report.deliverables);
 	assert_eq!(
 		report.queue_counts,
 		Some(QueueOutcomeCounts {
@@ -527,7 +625,6 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 			left: 0,
 		})
 	);
-	access.finish(Ok::<(), crate::Error>(())).await.unwrap();
 }
 
 #[rstest]
@@ -661,23 +758,35 @@ async fn retried_task_and_conductor_reports_parity_match_without_double_counting
 		.await
 		.unwrap();
 
-	assert_eq!(plan_snapshot.settlement_rollup, report.rollup);
+	assert_eq!(
+		plan_snapshot.settlement_rollup.as_ref(),
+		Some(&report.rollup)
+	);
+	assert_eq!(plan_snapshot.deliverables, Some(report.deliverables));
+	assert_eq!(report.deliverables.tainted, 1);
 	assert_eq!(report.rollup.total, 3); // root (running) + retried (completed) + failed (failed)
 	assert_eq!(report.rollup.running, 1);
 	assert_eq!(report.rollup.completed, 1);
 	assert_eq!(report.rollup.failed, 1);
 	assert_eq!(report.rollup.historical_failed_attempts, 2);
 	assert_eq!(report.rollup.tainted, 2); // failed_task + root_task
-	assert_eq!(report.stopped.len(), 1);
-	assert_eq!(report.stopped[0].task_id, failed_task);
-	assert_eq!(report.stopped[0].thread_id, card_thread);
+	// The Card itself goes on, so it is not stopped; only its Task failed.
+	assert!(report.stopped.is_empty());
+	let [failed] = report.failed.as_slice() else {
+		panic!("one failed Task: {:?}", report.failed);
+	};
+	assert_eq!(failed.task_id, Some(failed_task));
+	assert_eq!(failed.thread_id, card_thread);
+	assert!(failed.tainted);
+	let facts = failed.settlement.as_ref().unwrap();
 	// ADR 0120/0253: authority reason collapses to public code only.
 	assert_eq!(
-		report.stopped[0].failure_public_code.as_deref(),
+		facts.failure_public_code.as_deref(),
 		Some("authority.denied")
 	);
-	assert_eq!(report.stopped[0].retry_class, RetryClass::RequiresHuman);
-	assert!(report.stopped[0].tainted);
+	assert_eq!(facts.retry_class, RetryClass::RequiresHuman);
+	assert_eq!(report.outcomes.completed_unjudged, 1);
+	assert_eq!(report.outcomes.failed, 1);
 }
 
 #[rstest]
@@ -762,7 +871,12 @@ async fn hidden_threads_are_excluded_and_silent_nodes_are_surfaced(
 	assert_eq!(alice_report.rollup.total, 2);
 	assert_eq!(alice_report.rollup.failed, 1);
 	assert_eq!(alice_report.stopped.len(), 1);
-	assert_eq!(alice_report.stopped[0].task_id, secret_root_run.task_id);
+	assert_eq!(
+		alice_report.stopped[0].root_task_id,
+		secret_root_run.task_id
+	);
+	assert_eq!(alice_report.stopped[0].reason, StopReason::Failed);
+	assert!(alice_report.stopped[0].settlement.is_some());
 
 	let mut bob_access = Access::begin(&env.store, &env.bob).await.unwrap();
 	let bob_report = node_report(&mut bob_access, env.node.clone())
@@ -772,7 +886,7 @@ async fn hidden_threads_are_excluded_and_silent_nodes_are_surfaced(
 	assert_eq!(bob_report.scope.policy_revision, 2);
 	assert_eq!(bob_report.rollup.total, 1);
 	assert_eq!(bob_report.rollup.failed, 0);
-	assert!(bob_report.stopped.is_empty());
+	assert!(bob_report.stopped.is_empty() && bob_report.failed.is_empty());
 	assert_eq!(bob_report.kanban_columns.planning, 1);
 	assert_eq!(bob_report.kanban_columns.stuck, 0);
 	assert_ne!(visible_card, secret_card);
@@ -805,10 +919,11 @@ async fn kanban_column_precedence_matches_report_snapshot(#[future] database: Da
 	// 1. Planning: conducted, open, no team
 	let (_planning, _planning_run) = env.seed_conducted_card(&mut tx, "Planning").await;
 
-	// 2. YourTurn beats Stuck: failed root with waiting approval run
-	let (_your_turn, your_turn_run) = env.seed_conducted_card(&mut tx, "YourTurn").await;
+	// 2. YourTurn beats Stuck: failed root whose Run asks a question
+	let (your_turn, your_turn_run) = env.seed_conducted_card(&mut tx, "YourTurn").await;
 	set_task_status(&mut tx, your_turn_run.task_id, TaskStatus::Failed).await;
-	update_run_state(&mut tx, your_turn_run.id, RunControl::Paused, true).await;
+	update_run_state(&mut tx, your_turn_run.id, RunControl::Paused, false).await;
+	ask(&env, &mut tx, your_turn, your_turn_run.id).await;
 
 	// 3. Doing: direct thread (not conducted), running
 	let (doing, doing_run) = env.seed_conducted_card(&mut tx, "Doing").await;
@@ -843,30 +958,450 @@ async fn kanban_column_precedence_matches_report_snapshot(#[future] database: Da
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let mut k_access = Access::begin(&env.store, &env.alice).await.unwrap();
-	let board = kanban::board(&mut k_access, env.node.clone(), &Cursors::default())
-		.await
-		.unwrap();
-	k_access.finish(Ok::<(), crate::Error>(())).await.unwrap();
-
-	let mut r_access = Access::begin(&env.store, &env.alice).await.unwrap();
-	let report = node_report(&mut r_access, env.node.clone()).await.unwrap();
-	r_access.finish(Ok::<(), crate::Error>(())).await.unwrap();
-
-	assert_eq!(
-		report.kanban_columns.planning,
-		board.planning.cards.len() as u64
-	);
-	assert_eq!(
-		report.kanban_columns.your_turn,
-		board.your_turn.cards.len() as u64
-	);
-	assert_eq!(report.kanban_columns.doing, board.doing.cards.len() as u64);
-	assert_eq!(report.kanban_columns.stuck, board.stuck.cards.len() as u64);
-	assert_eq!(report.kanban_columns.ended, board.ended.cards.len() as u64);
+	let report = report_matching_board(&env, &env.alice).await;
 	assert_eq!(report.kanban_columns.planning, 1);
 	assert_eq!(report.kanban_columns.your_turn, 1);
 	assert_eq!(report.kanban_columns.doing, 1);
 	assert_eq!(report.kanban_columns.stuck, 1);
 	assert_eq!(report.kanban_columns.ended, 1);
+	let [stopped] = report.stopped.as_slice() else {
+		panic!("one stopped Card: {:?}", report.stopped);
+	};
+	assert_eq!(stopped.root_task_id, stuck_run.task_id);
+	assert_eq!(stopped.reason, StopReason::Paused);
+}
+
+/// A question the Run waits on, which any reader of the Thread may answer.
+async fn ask(
+	env: &FixtureEnv,
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+	run: Uuid,
+) {
+	let id = Uuid::new_v4();
+	for sql in [
+		Query::insert()
+			.into_table(Alias::new("human_requests"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"thread_id",
+					"run_id",
+					"kind",
+					"prompt",
+					"request_key",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				id.into_value(),
+				env.tenant.clone().into_value(),
+				thread.into_value(),
+				run.into_value(),
+				"QUESTION".into_value(),
+				"Which edition?".into_value(),
+				id.to_string().into_value(),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::update()
+			.table(Alias::new("task_executions"))
+			.value(Alias::new("pending_human_request_id"), id)
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder),
+	] {
+		native::query(&sql).execute(&mut **tx).await.unwrap();
+	}
+}
+
+/// A team's queue opens only with a member's Task and the Run it works in, as in
+/// the Conductor's plan. One without the other shows no item.
+#[rstest]
+#[tokio::test]
+async fn a_queue_stays_hidden_from_a_viewer_who_cannot_read_a_members_run(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-queue-sight").await;
+	let mut queue = seed_queue_card(&env).await;
+	let mut tx = env.begin().await;
+	let task = seed_child_task(
+		&env,
+		&mut tx,
+		queue.team,
+		None,
+		"Collector",
+		TaskStatus::Running,
+	)
+	.await;
+	let run = seed_run(&env, &mut tx, queue.team, task, RunControl::Active, false).await;
+	for (key, change) in [
+		(
+			"sight:join",
+			Change::ParticipantJoined {
+				participant: "collector".into(),
+				task,
+			},
+		),
+		(
+			"sight:bind",
+			Change::RunBound {
+				participant: "collector".into(),
+				run,
+			},
+		),
+	] {
+		append_event(
+			&queue.stream,
+			&mut tx,
+			&mut queue.sequence,
+			queue.card,
+			Utc::now(),
+			key,
+			change,
+		)
+		.await;
+	}
+	tx.commit().await.unwrap();
+
+	let open = report_for(&env, &env.bob).await;
+	assert_eq!(open.queue_counts.map(|counts| counts.done), Some(6));
+
+	env.hide_run_from(1, "bob", run).await;
+	let hidden = report_for(&env, &env.bob).await;
+	// The Card's own team has a queue too, and no item in it.
+	assert_eq!(hidden.queue_counts, Some(QueueOutcomeCounts::default()));
+	assert!(hidden.failed.iter().all(|row| row.queue.is_none()));
+	// The person who asked for the Card keeps the whole of it.
+	let owner = report_for(&env, &env.alice).await;
+	assert_eq!(owner.queue_counts, open.queue_counts);
+}
+
+/// A readable Task keeps its own status, but what its hidden Run says about the
+/// end stays hidden (P1 of the !2095 review).
+#[rstest]
+#[tokio::test]
+async fn a_hidden_run_gives_no_failure_facts(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-hidden-run").await;
+	let mut tx = env.begin().await;
+	let (card, root) = env.seed_conducted_card(&mut tx, "Hidden Run").await;
+	let task = seed_child_task(
+		&env,
+		&mut tx,
+		card,
+		root.task_id,
+		"Worker",
+		TaskStatus::Failed,
+	)
+	.await;
+	let run = seed_run(&env, &mut tx, card, task, RunControl::Active, false).await;
+	settle(&env, &mut tx, task, run, unavailable()).await;
+	tx.commit().await.unwrap();
+	env.hide_run_from(1, "bob", run).await;
+
+	let seen = report_for(&env, &env.alice).await;
+	assert_eq!(seen.outcomes.failed, 1);
+	assert_eq!(seen.rollup.historical_failed_attempts, 1);
+	assert_eq!(
+		seen.failed[0].settlement.as_ref().unwrap().retry_class,
+		RetryClass::SameGoalEligible
+	);
+
+	let hidden = report_for(&env, &env.bob).await;
+	assert_eq!(hidden.rollup.failed, 1);
+	assert_eq!(hidden.failed[0].task_id, Some(task));
+	assert_eq!(hidden.failed[0].settlement, None);
+	assert_eq!(hidden.outcomes, SettledOutcomeCounts::default());
+	assert_eq!(hidden.rollup.historical_failed_attempts, 0);
+}
+
+/// An unanswered external call keeps a failure with a person until somebody
+/// answers it, as in the Goal view.
+#[rstest]
+#[tokio::test]
+async fn the_retry_class_follows_the_acknowledgements(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-retry-class").await;
+	let mut tx = env.begin().await;
+	let (_, root) = env.seed_conducted_card(&mut tx, "Unrecorded call").await;
+	set_task_status(&mut tx, root.task_id, TaskStatus::Failed).await;
+	let attempt = AttemptId::for_run(root.id, 0);
+	let invocation_id = Uuid::new_v4();
+	let id = SettlementId::for_attempt(attempt);
+	let transition = TerminalTransition::from_settlement(
+		SettlementRecord::new(
+			id,
+			SettlementOutcome::RunAttempt {
+				task_id: root.task_id,
+				run_id: root.id,
+				attempt_id: attempt,
+				disposition: unavailable(),
+			},
+			Vec::new(),
+			Vec::new(),
+			vec![UnrecordedCallRecord {
+				invocation_id,
+				tool: "send_mail".into(),
+				moved_on: false,
+			}],
+			None,
+			Utc::now(),
+		)
+		.unwrap(),
+	)
+	.unwrap();
+	settlement_repo::seed_in(tx.as_mut(), &env.tenant, root.task_id, &transition)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let class = |report: ReportSnapshot| {
+		let [card] = report.stopped.as_slice() else {
+			panic!("one stopped Card: {:?}", report.stopped);
+		};
+		card.settlement.as_ref().unwrap().retry_class
+	};
+	assert_eq!(
+		class(report_for(&env, &env.alice).await),
+		RetryClass::RequiresHuman
+	);
+	let mut tx = env.begin().await;
+	settlement_repo::acknowledge_in(
+		tx.as_mut(),
+		&env.tenant,
+		id,
+		&ExternalEffectAcknowledgement {
+			invocation_id,
+			acknowledged_by: "alice".into(),
+			acknowledged_at: Utc::now(),
+			note: NonEmptyReason::parse("The mail was not sent").unwrap(),
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		class(report_for(&env, &env.alice).await),
+		RetryClass::SameGoalEligible
+	);
+}
+
+/// The stopped list holds the Cards of the Stuck column and no others.
+#[rstest]
+#[tokio::test]
+async fn a_blocked_card_is_stopped_and_a_failed_task_elsewhere_is_not(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-stopped").await;
+	let mut tx = env.begin().await;
+	let (blocked, blocked_root) = env.seed_conducted_card(&mut tx, "Blocked").await;
+	set_task_status(&mut tx, blocked_root.task_id, TaskStatus::Blocked).await;
+	let (going, going_root) = env.seed_conducted_card(&mut tx, "Going").await;
+	let failed = seed_child_task(
+		&env,
+		&mut tx,
+		going,
+		going_root.task_id,
+		"Worker",
+		TaskStatus::Failed,
+	)
+	.await;
+	// An approval this viewer cannot give does not make it their turn, on the
+	// board or here.
+	let (_, waiting_root) = env.seed_conducted_card(&mut tx, "Waiting").await;
+	update_run_state(&mut tx, waiting_root.id, RunControl::Active, true).await;
+	tx.commit().await.unwrap();
+
+	let report = report_matching_board(&env, &env.alice).await;
+	assert_eq!(report.kanban_columns.your_turn, 0);
+	assert_eq!(report.rollup.waiting_on_person, 1);
+	let [stopped] = report.stopped.as_slice() else {
+		panic!("one stopped Card: {:?}", report.stopped);
+	};
+	assert_eq!(stopped.thread_id, blocked);
+	assert_eq!(stopped.reason, StopReason::Blocked);
+	assert_eq!(stopped.settlement, None);
+	let [row] = report.failed.as_slice() else {
+		panic!("one failed Task: {:?}", report.failed);
+	};
+	assert_eq!((row.thread_id, row.task_id), (going, Some(failed)));
+}
+
+/// The lineage stays with the Thread's first Root. Work under a later Root adds
+/// to it, and its taint shows on the board and in the report.
+#[rstest]
+#[tokio::test]
+async fn a_taint_under_a_second_root_shows_in_both_views(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-second-root").await;
+	let mut tx = env.begin().await;
+	let (card, first) = env.seed_conducted_card(&mut tx, "Two Roots").await;
+	set_task_status(&mut tx, first.task_id, TaskStatus::Completed).await;
+	// Only a Thread without a Conductor takes a second Root.
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("conducted"), false)
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let second = seed_child_task(
+		&env,
+		&mut tx,
+		card,
+		None,
+		"Second request",
+		TaskStatus::Running,
+	)
+	.await;
+	let (tainted, sibling) = (
+		seed_child_task(&env, &mut tx, card, second, "Wrong", TaskStatus::Completed).await,
+		seed_child_task(&env, &mut tx, card, second, "Right", TaskStatus::Completed).await,
+	);
+	let mut made = Vec::new();
+	for task in [tainted, sibling] {
+		let id = DeliverableId::new();
+		lineage::record_produced_in(
+			tx.as_mut(),
+			&env.tenant,
+			first.task_id,
+			&ProducedDeliverable::new(
+				id,
+				AttemptId::new(),
+				task.to_string(),
+				DeliverableKind::DriveFile,
+				Some(Sha256Digest::parse(&"b".repeat(64)).unwrap()),
+				Some(64),
+			)
+			.unwrap(),
+		)
+		.await
+		.unwrap();
+		made.push(id);
+	}
+	lineage::apply_replace_in(
+		tx.as_mut(),
+		&env.tenant,
+		first.task_id,
+		&tainted.to_string(),
+		&made[..1],
+		Uuid::new_v4(),
+		&NonEmptyReason::parse("Wrong edition").unwrap(),
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let board = kanban::board(&mut access, env.node.clone(), &Cursors::default()).await;
+	let board = access.finish(board).await.unwrap();
+	let report = report_for(&env, &env.alice).await;
+	assert!(
+		board
+			.doing
+			.cards
+			.iter()
+			.any(|shown| shown.thread_id == card && shown.has_tainted_deliverables)
+	);
+	assert_eq!(report.deliverables.produced, 2);
+	assert_eq!(report.deliverables.tainted, 1);
+	// The Task that made it and the Card's Root; not the sibling.
+	assert_eq!(report.rollup.tainted, 2);
+}
+
+/// A Card that ended before the board's window is history, not a column.
+#[rstest]
+#[tokio::test]
+async fn a_card_that_ended_long_ago_is_counted_as_history(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-history").await;
+	let mut tx = env.begin().await;
+	for (title, days) in [("Old", 40), ("Recent", 2)] {
+		let (card, root) = env.seed_conducted_card(&mut tx, title).await;
+		set_task_status(&mut tx, root.task_id, TaskStatus::Completed).await;
+		native::query(
+			&Query::update()
+				.table(Alias::new("threads"))
+				.value(
+					Alias::new("closed_at"),
+					Utc::now() - chrono::Duration::days(days),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(card)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	let report = report_matching_board(&env, &env.alice).await;
+	assert_eq!(report.kanban_columns.ended, 1);
+	assert_eq!(report.rollup.total, 1);
+	assert_eq!(
+		report.history,
+		EndedCardHistory {
+			completed: 1,
+			..Default::default()
+		}
+	);
+}
+
+/// Settlements are read for the whole Node at once and only their latest rows
+/// are loaded, so neither Cards nor earlier attempts add statements.
+#[rstest]
+#[tokio::test]
+async fn settlement_statements_do_not_grow_with_cards_or_attempts(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-cost").await;
+	let mut counts = Vec::new();
+	for (cards, attempts) in [(1, 1), (4, 6)] {
+		let mut tx = env.begin().await;
+		for card in 0..cards {
+			let (thread, root) = env
+				.seed_conducted_card(&mut tx, &format!("Card {card}"))
+				.await;
+			let task = seed_child_task(
+				&env,
+				&mut tx,
+				thread,
+				root.task_id,
+				"Worker",
+				TaskStatus::Failed,
+			)
+			.await;
+			let run = seed_run(&env, &mut tx, thread, task, RunControl::Active, false).await;
+			for attempt in 0..attempts {
+				settlement_repo::seed_run_attempt_in(
+					tx.as_mut(),
+					&env.tenant,
+					task,
+					run,
+					attempt,
+					unavailable(),
+				)
+				.await
+				.unwrap();
+			}
+		}
+		tx.commit().await.unwrap();
+		let (report, statements) = statements::recorded(report_for(&env, &env.alice)).await;
+		assert!(report.rollup.historical_failed_attempts >= u64::from(attempts));
+		counts.push(
+			statements
+				.iter()
+				.filter(|sql| sql.contains("execution_task_settlements"))
+				.count(),
+		);
+	}
+	assert!(counts[0] > 0, "the recorder must observe the read");
+	assert_eq!(counts[0], counts[1]);
 }

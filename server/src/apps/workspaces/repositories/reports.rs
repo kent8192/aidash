@@ -1,700 +1,861 @@
-//! Viewer-authorized deterministic reporting projections over live Task,
-//! Settlement, Deliverable taint, Work Queue, and Kanban Card state.
+//! What one viewer may know of the work on a Node or a Card (ADR 0253 Section
+//! 5.6). Nothing is stored: every read decides each Thread, Task and Run under
+//! the caller's own `Access` and counts the rows a silent Node hid (ADR 0133).
 //!
-//! No shared materialized `report_snapshots` table is used (ADR 0253 §5.6):
-//! every read runs under the caller's live `Access` authority, enforces
-//! `thread.read`, `task.read`, `run_visible`, and `human_visible` checks, and
-//! tracks ADR 0133 silent Nodes per row.
+//! The Kanban decides which Cards there are and where they stand; this module
+//! only counts what they hold. A Conductor's plan and wake use [`collect`] for
+//! their own Card, so all of them agree for the same viewer.
 
+use super::{
+	card_work::{CardWork, Silence, Waits},
+	kanban, lineage,
+};
 use crate::{
 	Result,
-	authorization::access::{Access, RowVisibility},
+	apps::execution::repositories::settlement::{self, TaskSettlement},
+	authorization::{
+		access::Access,
+		execution::conductor::{
+			Saved,
+			plan::{self, TeamSight},
+		},
+	},
 	database::native,
 };
 use aidash_domain::{
-	HumanRequest, RunControl, RunMetadata, Task,
+	RunControl, RunMetadata, Task, TaskStatus,
 	nodes::NodeName,
 	settlement::{
-		CurrentWorkState, DeliverableId, ReportSnapshot, RetryClass, ScopedWorkProjection,
-		SettlementRecord, StoppedWorkSummary, ViewerProjectionScope, WorkItemRollupInput,
-		build_report_snapshot, current_state_from_task_and_settlement, is_failed_settlement,
-		settlement_failure_public_code, summarize_queue_items,
+		CurrentWorkState, DeliverableCounts, EndedCardHistory, FailedWorkSummary, LineageGraph,
+		ReportSnapshot, ScopedWorkProjection, SettledDisposition, SettledOutcomeCounts,
+		SettlementFacts, SettlementId, StopReason, StoppedCardSummary, ViewerProjectionScope,
+		WorkItemRollupInput, build_rollup, current_state_from_task_and_settlement,
+		current_state_of_running_item, summarize_queue_items,
 	},
-	threads::kanban::CardState,
-	topology::{task_plan::ActivePlan, work_queue::QueueItemStatus},
+	threads::kanban::{Column, Ending},
+	topology::{
+		task_plan::ActivePlan,
+		work_queue::{QueueItemRecord, QueueItemStatus},
+	},
 };
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-struct CardCandidate {
-	id: Uuid,
-	created_by: String,
-	closed_at: Option<chrono::DateTime<chrono::Utc>>,
-	conducted: bool,
-	has_team: bool,
+/// One Card as the caller already read it.
+pub(crate) struct CardScope<'a> {
+	pub(crate) thread: Uuid,
+	pub(crate) owner: bool,
+	pub(crate) root: &'a Task,
+	pub(crate) work: &'a CardWork,
+	pub(crate) waits: &'a Waits,
+	pub(crate) plan: &'a ActivePlan,
+	/// The Subnode Thread of each plan entry.
+	pub(crate) subnodes: &'a BTreeMap<String, Uuid>,
+	/// The teams of the plan by Subnode Thread, and a team the Card runs without
+	/// a plan by the Card's own Thread.
+	pub(crate) teams: BTreeMap<Uuid, &'a Saved>,
 }
-crate::native_record!(CardCandidate {
-	id,
-	created_by,
-	closed_at,
-	conducted,
-	has_team
-});
 
-struct PendingReqLink {
-	pending_human_request_id: Uuid,
-	task_id: Uuid,
+/// How much a caller needs to know of each piece of work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Detail {
+	/// States and counts. An end that its Task's status already tells is not
+	/// looked into, which keeps the interactive plan read short.
+	Counts,
+	/// Also how each piece ended, for `outcomes`, `failed` and `stopped`.
+	Facts,
 }
-crate::native_record!(PendingReqLink {
-	pending_human_request_id,
-	task_id
-});
 
-pub(crate) struct CardProjectionData {
-	pub(crate) card_state: CardState,
+#[derive(Default)]
+pub(crate) struct CardProjection {
 	pub(crate) items: Vec<WorkItemRollupInput>,
-	pub(crate) stopped: Vec<StoppedWorkSummary>,
-	pub(crate) queue_statuses: Vec<QueueItemStatus>,
-	pub(crate) has_queues: bool,
-	pub(crate) silent_nodes: BTreeMap<String, u64>,
+	pub(crate) silence: Silence,
+	pub(crate) deliverables: DeliverableCounts,
+	pub(crate) outcomes: SettledOutcomeCounts,
+	pub(crate) failed: Vec<FailedWorkSummary>,
+	/// How the Root's current attempt ended.
+	root: Option<SettlementFacts>,
+	root_tainted: bool,
+	/// Present when the viewer may see a team that has Work Queues.
+	queues: Option<Vec<QueueItemStatus>>,
+	/// The records this projection read, for an App Run that keeps them as its
+	/// read dependencies.
+	pub(crate) sources: BTreeSet<Source>,
 }
 
-fn record_silence(silent_nodes: &mut BTreeMap<String, u64>, node: String) {
-	*silent_nodes.entry(node).or_default() += 1;
+/// A Thread, the kind of record read in it and the record.
+pub(crate) type Source = (Uuid, &'static str, Uuid);
+
+/// The Runs a projection needs, each decided once.
+#[derive(Default)]
+struct RunSight {
+	runs: BTreeMap<Uuid, RunMetadata>,
+	latest: BTreeMap<Uuid, Uuid>,
+	readable: BTreeMap<Uuid, bool>,
 }
 
-/// Build the viewer-authorized [`ReportSnapshot`] for `node` across all
-/// readable, non-archived, non-deleted top-level Card Threads.
-pub(crate) async fn node_report(access: &mut Access, node: NodeName) -> Result<ReportSnapshot> {
-	access.use_node(node.clone()).await?;
-	let candidates: Vec<CardCandidate> = native::query_as(
-		&Query::select()
-			.columns(["id", "created_by", "closed_at", "conducted"].map(Alias::new))
-			.expr_as(
-				Expr::exists(
-					Query::select()
-						.expr(Expr::value(1))
-						.from(Alias::new("subnode_journal_events"))
-						.and_where(
-							Expr::col("subnode")
-								.eq(Expr::col((Alias::new("threads"), Alias::new("id")))),
-						)
-						.to_owned(),
-				),
-				Alias::new("has_team"),
-			)
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
-			.and_where(Expr::col("node").eq(node.as_str()))
-			.and_where(Expr::col("card_thread_id").is_null())
-			.and_where(Expr::col("deleted_at").is_null())
-			.and_where(Expr::col("archived_at").is_null())
-			.and_where(
-				Expr::col("id").not_in_subquery(
-					Query::select()
-						.column(Alias::new("thread_id"))
-						.from(Alias::new("subnodes"))
-						.to_owned(),
-				),
-			)
-			.order_by(Alias::new("card_number"), Order::Desc)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut **access.tx)
-	.await?;
-
-	let mut silent_nodes = BTreeMap::new();
-	let mut cards = Vec::new();
-	let mut items = Vec::new();
-	let mut stopped = Vec::new();
-	let mut queue_statuses = Vec::new();
-	let mut has_queues = false;
-
-	for row in candidates {
-		access.begin_row();
-		let thread_outcome = access.allowed(row.id, "thread.read").await;
-		match access.classify_row(thread_outcome).await? {
-			RowVisibility::Visible => {}
-			RowVisibility::Hidden => continue,
-			RowVisibility::Unconfirmed(silent) => {
-				record_silence(&mut silent_nodes, silent);
-				continue;
-			}
-		}
-		let Some(root) = super::conducted::latest_root(access, row.id).await? else {
-			continue;
-		};
-		access.begin_row();
-		let root_outcome = access.task_visible(&root).await;
-		match access.classify_row(root_outcome).await? {
-			RowVisibility::Visible => {}
-			RowVisibility::Hidden => continue,
-			RowVisibility::Unconfirmed(silent) => {
-				record_silence(&mut silent_nodes, silent);
-				continue;
-			}
-		}
-		let owner = row.created_by == access.identity.subject;
-		let data = collect_card_projection(
-			access,
-			row.id,
-			root,
-			owner,
-			row.conducted,
-			row.closed_at.is_some(),
-			row.has_team,
-			None,
-			None,
-		)
-		.await?;
-		cards.push(data.card_state);
-		items.extend(data.items);
-		stopped.extend(data.stopped);
-		queue_statuses.extend(data.queue_statuses);
-		has_queues |= data.has_queues;
-		for (silent, count) in data.silent_nodes {
-			*silent_nodes.entry(silent).or_default() += count;
-		}
-	}
-
-	let scope = ViewerProjectionScope {
-		viewer_id: access.identity.subject.clone(),
-		placement_scope: format!("node:{node}"),
-		policy_revision: access.snapshot.revision,
-		silent_nodes,
-	};
-	let projection = ScopedWorkProjection::new(scope, items)?;
-	let queue_counts = has_queues.then(|| summarize_queue_items(queue_statuses));
-	Ok(build_report_snapshot(
-		&projection,
-		&cards,
-		stopped,
-		queue_counts,
-	))
+fn run_columns() -> impl Iterator<Item = Alias> {
+	crate::database::RUN_METADATA_COLUMNS
+		.iter()
+		.copied()
+		.map(Alias::new)
 }
 
-/// Shared per-Card authorized task, settlement, wait, taint, queue, and
-/// `CardState` collector used by both `node_report` and Conductor
-/// `TaskPlanSnapshot.settlement_rollup` so both projections return identical
-/// counts for the same viewer and work set.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn collect_card_projection(
-	access: &mut Access,
-	card_thread_id: Uuid,
-	root: Task,
-	owner: bool,
-	conducted: bool,
-	closed: bool,
-	has_team: bool,
-	known_plan: Option<(&ActivePlan, &BTreeMap<String, Uuid>)>,
-	known_teams: Option<
-		&BTreeMap<Uuid, crate::apps::identity::services::execution::conductor::Saved>,
-	>,
-) -> Result<CardProjectionData> {
-	let mut silent_nodes = BTreeMap::new();
-	let mut visible_tasks = BTreeMap::<Uuid, Task>::new();
-	visible_tasks.insert(root.id, root.clone());
-
-	let loaded_plan;
-	let (active_plan, plan_subnodes) = match known_plan {
-		Some(pair) => pair,
-		None => {
-			loaded_plan =
-				crate::apps::identity::services::execution::conductor::plan::stored_plan_and_subnodes(
-					&mut **access.tx,
-					card_thread_id,
-				)
-				.await?;
-			(&loaded_plan.0, &loaded_plan.1)
+impl RunSight {
+	/// The latest Run of each of `tasks`.
+	async fn latest_of(access: &mut Access, tasks: &[Uuid]) -> Result<Self> {
+		let mut sight = Self::default();
+		if tasks.is_empty() {
+			return Ok(sight);
 		}
-	};
-
-	let card_tasks: Vec<Task> = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(card_thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut **access.tx)
-	.await?;
-	let mut children = BTreeMap::<Option<Uuid>, Vec<Task>>::new();
-	for task in card_tasks {
-		children.entry(task.parent_id).or_default().push(task);
-	}
-	let mut stack = vec![root.clone()];
-	while let Some(task) = stack.pop() {
-		if let Some(kids) = children.remove(&Some(task.id)) {
-			stack.extend(kids);
-		}
-		if task.id == root.id {
-			continue;
-		}
-		access.begin_row();
-		let outcome = access.task_visible(&task).await;
-		match access.classify_row(outcome).await? {
-			RowVisibility::Visible => {
-				visible_tasks.insert(task.id, task);
-			}
-			RowVisibility::Hidden => {}
-			RowVisibility::Unconfirmed(silent) => record_silence(&mut silent_nodes, silent),
-		}
-	}
-
-	let mut queue_statuses = Vec::new();
-	let mut has_queues = false;
-	let mut processed_threads = BTreeSet::new();
-	let mut processed_queue_threads = BTreeSet::new();
-	let mut visible_subnode_threads = BTreeSet::new();
-	let mut task_to_subnode_thread = BTreeMap::<Uuid, Uuid>::new();
-
-	// Gather the Card's direct team subnode (if any).
-	if has_team
-		&& let Some(team) =
-			crate::authorization::execution::conductor::saved(access, card_thread_id).await?
-	{
-		if !team.runtime.queues.is_empty() && processed_queue_threads.insert(card_thread_id) {
-			has_queues = true;
-			queue_statuses.extend(
-				team.runtime
-					.queues
-					.values()
-					.flat_map(|q| q.state.items.values())
-					.map(|item| item.status),
-			);
-		}
-		if let Some(subnode_id) = team.subnode {
-			let sub_tid: Option<Uuid> = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("thread_id"))
-					.from(Alias::new("subnodes"))
-					.and_where(Expr::col("id").eq(Expr::value(subnode_id.0)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **access.tx)
-			.await?;
-			if let Some(sub_tid) = sub_tid
-				&& processed_threads.insert(sub_tid)
-			{
-				let (sub_visible, sub_tasks, _) =
-					check_subnode_thread(access, sub_tid, None, &mut silent_nodes).await?;
-				if sub_visible {
-					visible_subnode_threads.insert(sub_tid);
-					for task in sub_tasks {
-						task_to_subnode_thread.insert(task.id, sub_tid);
-						visible_tasks.entry(task.id).or_insert(task);
-					}
-				}
-			}
-		}
-	}
-
-	// Gather Task Plan subnode threads (matching `visible_cards_checked`).
-	for &sub_tid in plan_subnodes.values() {
-		if !processed_threads.insert(sub_tid) {
-			continue;
-		}
-		let team_owned;
-		let team_ref = match known_teams.and_then(|map| map.get(&sub_tid)) {
-			Some(cached) => Some(cached),
-			None => {
-				team_owned = crate::apps::identity::services::execution::conductor::journal::read(
-					&mut **access.tx,
-					sub_tid,
-				)
-				.await?;
-				team_owned.as_ref()
-			}
-		};
-		let (sub_visible, sub_tasks, queues_visible) =
-			check_subnode_thread(access, sub_tid, team_ref, &mut silent_nodes).await?;
-		if sub_visible {
-			visible_subnode_threads.insert(sub_tid);
-			for task in sub_tasks {
-				task_to_subnode_thread.insert(task.id, sub_tid);
-				visible_tasks.entry(task.id).or_insert(task);
-			}
-			if queues_visible
-				&& let Some(team) = team_ref
-				&& !team.runtime.queues.is_empty()
-				&& processed_queue_threads.insert(sub_tid)
-			{
-				has_queues = true;
-				queue_statuses.extend(
-					team.runtime
-						.queues
-						.values()
-						.flat_map(|q| q.state.items.values())
-						.map(|item| item.status),
-				);
-			}
-		}
-	}
-
-	let visible_task_ids: Vec<Uuid> = visible_tasks.keys().copied().collect();
-	let runs: Vec<RunMetadata> = if visible_task_ids.is_empty() {
-		Vec::new()
-	} else {
-		crate::database::query_as(
+		let runs: Vec<RunMetadata> = crate::database::query_as(
 			&Query::select()
-				.column(ColumnRef::Asterisk)
+				.distinct_on([Alias::new("task_id")])
+				.columns(run_columns())
 				.from(Alias::new("task_executions"))
-				.and_where(
-					Expr::col("task_id").is_in(visible_task_ids.iter().copied().map(Expr::value)),
-				)
+				.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+				.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
+				.order_by(Alias::new("task_id"), Order::Asc)
 				.order_by(Alias::new("created_at"), Order::Desc)
 				.order_by(Alias::new("id"), Order::Desc)
 				.to_string(PostgresQueryBuilder),
 		)
 		.fetch_all(&mut **access.tx)
-		.await?
-	};
-
-	let mut latest_run_by_task = BTreeMap::<Uuid, &RunMetadata>::new();
-	let mut waiting_on_person_tasks = BTreeSet::new();
-	let mut paused_tasks = BTreeSet::new();
-	let mut approvals: u64 = 0;
-	let mut questions: u64 = 0;
-
-	for run in &runs {
-		latest_run_by_task.entry(run.task_id).or_insert(run);
-	}
-	for run in latest_run_by_task.values() {
-		if run.control != RunControl::Paused {
-			continue;
-		}
-		access.begin_row();
-		let outcome = access.run_visible(*run).await;
-		match access.classify_row(outcome).await? {
-			RowVisibility::Visible => {
-				paused_tasks.insert(run.task_id);
-			}
-			RowVisibility::Hidden => {}
-			RowVisibility::Unconfirmed(silent) => record_silence(&mut silent_nodes, silent),
-		}
-	}
-
-	if !visible_task_ids.is_empty() {
-		let waiting: Vec<RunMetadata> = crate::database::query_as(
-			&Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("task_executions"))
-				.and_where(
-					Expr::col("task_id").is_in(visible_task_ids.iter().copied().map(Expr::value)),
-				)
-				.and_where(super::kanban::approval_wait())
-				.and_where(Expr::col("pending_human_request_id").is_null())
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut **access.tx)
 		.await?;
-		for run in waiting {
-			access.begin_row();
-			let outcome = access.run_visible(&run).await;
-			match access.classify_row(outcome).await? {
-				RowVisibility::Visible => {
-					approvals += 1;
-					waiting_on_person_tasks.insert(run.task_id);
-				}
-				RowVisibility::Hidden => {}
-				RowVisibility::Unconfirmed(silent) => record_silence(&mut silent_nodes, silent),
-			}
+		for run in runs {
+			sight.latest.insert(run.task_id, run.id);
+			sight.runs.insert(run.id, run);
 		}
+		Ok(sight)
 	}
 
-	// Match Kanban's root_paused definition (`topology::root_execution`).
-	let latest_root_run: Option<RunMetadata> = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("task_executions"))
-			.and_where(super::topology::root_execution(root.id))
-			.order_by(Alias::new("created_at"), Order::Desc)
-			.order_by(Alias::new("id"), Order::Desc)
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **access.tx)
-	.await?;
-	let root_paused = if let Some(run) = latest_root_run {
-		if run.control == RunControl::Paused {
-			access.begin_row();
-			let outcome = access.run_visible(&run).await;
-			match access.classify_row(outcome).await? {
-				RowVisibility::Visible => true,
-				RowVisibility::Hidden => false,
-				RowVisibility::Unconfirmed(silent) => {
-					record_silence(&mut silent_nodes, silent);
-					false
-				}
-			}
-		} else {
-			false
-		}
-	} else {
-		false
-	};
-
-	if !visible_task_ids.is_empty() {
-		let pending_req_ids = Query::select()
-			.column(Alias::new("pending_human_request_id"))
-			.from(Alias::new("task_executions"))
-			.and_where(
-				Expr::col("task_id").is_in(visible_task_ids.iter().copied().map(Expr::value)),
-			)
-			.to_owned();
-		let requests: Vec<HumanRequest> =
-			crate::database::query_as(
-				&Query::select()
-					.column(ColumnRef::Asterisk)
-					.from(Alias::new("human_requests"))
-					.and_where(Expr::col("id").in_subquery(pending_req_ids).or(
-						Expr::col("thread_id").eq(Expr::value(root.thread_id)).and(
-							Expr::col("participant_recipient").eq(access.identity.subject.as_str()),
-						),
-					))
-					.and_where(Expr::col("participant_recipient").is_null().or(
-						Expr::col("participant_recipient").eq(access.identity.subject.as_str()),
-					))
-					.and_where(Expr::col("response").is_null())
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_all(&mut **access.tx)
-			.await?;
-		let pending_links: Vec<PendingReqLink> = native::query_as(
-			&Query::select()
-				.columns([
-					Alias::new("pending_human_request_id"),
-					Alias::new("task_id"),
-				])
-				.from(Alias::new("task_executions"))
-				.and_where(
-					Expr::col("task_id").is_in(visible_task_ids.iter().copied().map(Expr::value)),
-				)
-				.and_where(Expr::col("pending_human_request_id").is_not_null())
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut **access.tx)
-		.await?;
-		let task_by_req: BTreeMap<Uuid, Vec<Uuid>> =
-			pending_links
-				.into_iter()
-				.fold(BTreeMap::new(), |mut acc, link| {
-					acc.entry(link.pending_human_request_id)
-						.or_default()
-						.push(link.task_id);
-					acc
-				});
-		for req in requests {
-			access.begin_row();
-			let outcome = access.human_visible(&req).await;
-			match access.classify_row(outcome).await? {
-				RowVisibility::Visible => {
-					if req.kind == "APPROVAL_REQUIRED" || req.kind == "CONFIRMATION" {
-						approvals += 1;
-					} else {
-						questions += 1;
-					}
-					if let Some(tids) = task_by_req.get(&req.id) {
-						for &tid in tids {
-							waiting_on_person_tasks.insert(tid);
-						}
-					} else {
-						waiting_on_person_tasks.insert(root.id);
-					}
-				}
-				RowVisibility::Hidden => {}
-				RowVisibility::Unconfirmed(silent) => record_silence(&mut silent_nodes, silent),
-			}
-		}
-	}
-
-	let graph =
-		super::lineage::load_graph_in(&mut **access.tx, &access.identity.tenant, root.id).await?;
-	let mut tainted_task_ids = BTreeSet::new();
-	if !graph.taints().is_empty() {
-		let tainted_delivs: BTreeSet<DeliverableId> = graph.tainted_deliverables();
-		for &tid in &visible_task_ids {
-			let key = tid.to_string();
-			let produced_tainted = graph
-				.produced()
-				.iter()
-				.any(|(id, p)| p.producer_task() == key && tainted_delivs.contains(id));
-			let consumed_tainted = !graph.current_inputs(&key).is_disjoint(&tainted_delivs);
-			if produced_tainted || consumed_tainted {
-				tainted_task_ids.insert(tid);
-			}
-		}
-		let plan_tainted_keys = active_plan.taint_affected_tasks(&graph);
-		let tainted_subnode_threads: BTreeSet<Uuid> = plan_tainted_keys
-			.iter()
-			.filter_map(|key| plan_subnodes.get(key).copied())
-			.filter(|tid| visible_subnode_threads.contains(tid))
+	async fn load(&mut self, access: &mut Access, ids: BTreeSet<Uuid>) -> Result<()> {
+		let missing: Vec<Uuid> = ids
+			.into_iter()
+			.filter(|id| !self.runs.contains_key(id))
 			.collect();
-		if !tainted_subnode_threads.is_empty() {
-			for (&task_id, &sub_tid) in &task_to_subnode_thread {
-				if tainted_subnode_threads.contains(&sub_tid) {
-					tainted_task_ids.insert(task_id);
+		if missing.is_empty() {
+			return Ok(());
+		}
+		let runs: Vec<RunMetadata> = crate::database::query_as(
+			&Query::select()
+				.columns(run_columns())
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+				.and_where(Expr::col("id").is_in(missing.into_iter().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		self.runs.extend(runs.into_iter().map(|run| (run.id, run)));
+		Ok(())
+	}
+
+	fn latest(&self, task: Uuid) -> Option<&RunMetadata> {
+		self.latest.get(&task).and_then(|run| self.runs.get(run))
+	}
+
+	/// Whether the viewer may use what `run` says. A Run that is gone says
+	/// nothing. One that is readable becomes a source of the projection.
+	async fn shows(
+		&mut self,
+		access: &mut Access,
+		out: &mut CardProjection,
+		run: Uuid,
+	) -> Result<bool> {
+		if let Some(readable) = self.readable.get(&run) {
+			return Ok(*readable);
+		}
+		let readable = match self.runs.get(&run) {
+			Some(row) => {
+				let readable = out.silence.run(access, row).await?;
+				if readable {
+					out.sources.insert((row.thread_id, "run", run));
 				}
+				readable
 			}
-		}
-		if owner || !tainted_task_ids.is_empty() {
-			tainted_task_ids.insert(root.id);
-		}
+			None => false,
+		};
+		self.readable.insert(run, readable);
+		Ok(readable)
 	}
-
-	let settlements =
-		load_settlements_for_tasks(&mut **access.tx, &access.identity.tenant, &visible_task_ids)
-			.await?;
-
-	let mut items = Vec::with_capacity(visible_tasks.len());
-	let mut stopped = Vec::new();
-	for task in visible_tasks.values() {
-		let task_settlements = settlements.get(&task.id);
-		let latest = task_settlements.and_then(|rows| rows.first());
-		let historical_failed_attempts = task_settlements
-			.map(|rows| {
-				rows.iter()
-					.filter(|record| is_failed_settlement(record.outcome()))
-					.count() as u64
-			})
-			.unwrap_or(0);
-		let paused = paused_tasks.contains(&task.id);
-		let waiting = waiting_on_person_tasks.contains(&task.id);
-		let current_state = current_state_from_task_and_settlement(
-			task.status,
-			waiting,
-			paused,
-			latest.map(SettlementRecord::outcome),
-		);
-		let tainted = tainted_task_ids.contains(&task.id);
-		items.push(WorkItemRollupInput {
-			current_state,
-			tainted,
-			historical_failed_attempts,
-		});
-		if current_state == CurrentWorkState::Failed || paused {
-			stopped.push(StoppedWorkSummary {
-				task_id: task.id,
-				thread_id: task.thread_id,
-				failure_public_code: latest
-					.and_then(|r| settlement_failure_public_code(r.outcome()).map(str::to_owned)),
-				retry_class: latest
-					.map(|r| r.outcome().retry_class())
-					.unwrap_or(RetryClass::RequiresHuman),
-				tainted,
-			});
-		}
-	}
-
-	let card_state = CardState {
-		conducted,
-		closed,
-		root: root.status,
-		root_paused,
-		waiting_for_person: questions + approvals > 0,
-		has_team,
-	};
-
-	Ok(CardProjectionData {
-		card_state,
-		items,
-		stopped,
-		queue_statuses,
-		has_queues,
-		silent_nodes,
-	})
 }
 
-async fn check_subnode_thread(
+/// A Work Queue item: the team's key in [`CardScope::teams`], the queue and the
+/// item ID.
+type ItemKey<'a> = (Uuid, &'a str, &'a str);
+
+/// The rows of one Card the viewer may use, before anything is counted.
+struct Readable<'a> {
+	tasks: BTreeMap<Uuid, &'a Task>,
+	/// Teams whose queues the viewer may see, with the Thread their work is in.
+	queues: BTreeMap<Uuid, Uuid>,
+	items: BTreeMap<Uuid, ItemKey<'a>>,
+	paused: BTreeSet<Uuid>,
+	failures: BTreeMap<Uuid, u64>,
+	/// The Tasks whose latest settlement the viewer may use.
+	ended: BTreeSet<Uuid>,
+}
+
+/// The Threads of the Subnodes that Cards run without a plan.
+async fn direct_threads(
 	access: &mut Access,
-	sub_tid: Uuid,
-	team: Option<&crate::apps::identity::services::execution::conductor::Saved>,
-	silent_nodes: &mut BTreeMap<String, u64>,
-) -> Result<(bool, Vec<Task>, bool)> {
-	access.begin_row();
-	let thread_outcome = access.allowed(sub_tid, "thread.read").await;
-	match access.classify_row(thread_outcome).await? {
-		RowVisibility::Visible => {}
-		RowVisibility::Hidden => return Ok((false, Vec::new(), false)),
-		RowVisibility::Unconfirmed(silent) => {
-			record_silence(silent_nodes, silent);
-			return Ok((false, Vec::new(), false));
-		}
+	cards: &[CardScope<'_>],
+) -> Result<BTreeMap<Uuid, Uuid>> {
+	let ids: Vec<Uuid> = cards
+		.iter()
+		.filter_map(|card| card.teams.get(&card.thread))
+		.filter(|team| !team.runtime.queues.is_empty())
+		.filter_map(|team| team.subnode)
+		.map(|subnode| subnode.0)
+		.collect();
+	if ids.is_empty() {
+		return Ok(BTreeMap::new());
 	}
-	let member_task_ids: Vec<Uuid> = team
-		.map(|t| {
-			t.runtime
-				.members
-				.values()
-				.map(|m| m.task)
-				.chain(t.runtime.node_tasks.keys().copied())
-				.collect()
-		})
-		.unwrap_or_default();
-	let task_filter = if member_task_ids.is_empty() {
-		Expr::col("thread_id").eq(Expr::value(sub_tid))
-	} else {
-		Expr::col("thread_id")
-			.eq(Expr::value(sub_tid))
-			.or(Expr::col("id").is_in(member_task_ids.into_iter().map(Expr::value)))
-	};
-	let tasks: Vec<Task> = crate::database::query_as(
+	native::query(
 		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("tasks"))
-			.and_where(task_filter)
+			.columns(["id", "thread_id"].map(Alias::new))
+			.from(Alias::new("subnodes"))
+			.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_all(&mut **access.tx)
-	.await?;
-	let mut visible = Vec::new();
-	for task in tasks {
-		access.begin_row();
-		let outcome = access.task_visible(&task).await;
-		match access.classify_row(outcome).await? {
-			RowVisibility::Visible => visible.push(task),
-			RowVisibility::Hidden => {}
-			RowVisibility::Unconfirmed(silent) => record_silence(silent_nodes, silent),
-		}
-	}
-	// A subnode thread exposes queue items when the viewer can read at least one
-	// task inside it or the thread has no tasks at all (matching `visible_cards_checked`).
-	let queues_visible = !visible.is_empty()
-		|| team.is_some_and(|t| t.runtime.members.is_empty() && t.runtime.node_tasks.is_empty());
-	Ok((true, visible, queues_visible))
+	.await?
+	.into_iter()
+	.map(|row| -> Result<(Uuid, Uuid)> { Ok((row.try_get("id")?, row.try_get("thread_id")?)) })
+	.collect()
 }
 
-async fn load_settlements_for_tasks(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	tenant: &str,
-	task_ids: &[Uuid],
-) -> Result<BTreeMap<Uuid, Vec<SettlementRecord>>> {
-	if task_ids.is_empty() {
+/// The Tasks and queues of `card` the viewer may see. A queue shows whole or not
+/// at all, by the rule the Conductor's plan uses for a team.
+async fn readable<'a>(
+	access: &mut Access,
+	card: &'a CardScope<'a>,
+	direct: &BTreeMap<Uuid, Uuid>,
+	out: &mut CardProjection,
+) -> Result<Readable<'a>> {
+	out.silence.merge(&card.work.silence);
+	out.silence.merge(&card.waits.silence);
+	let mut threads = BTreeMap::from([(card.thread, true)]);
+	let mut tasks = BTreeMap::new();
+	for task in card.work.tasks.values() {
+		let shown = match threads.get(&task.thread_id) {
+			Some(shown) => *shown,
+			None => {
+				let shown = out.silence.thread(access, task.thread_id).await?;
+				threads.insert(task.thread_id, shown);
+				shown
+			}
+		};
+		if shown {
+			out.sources.insert((task.thread_id, "task", task.id));
+			tasks.insert(task.id, task);
+		}
+	}
+	let mut queues = BTreeMap::new();
+	let mut items = BTreeMap::new();
+	for (&key, &team) in &card.teams {
+		if team.runtime.queues.is_empty() {
+			continue;
+		}
+		let thread = team
+			.subnode
+			.filter(|_| key == card.thread)
+			.and_then(|subnode| direct.get(&subnode.0).copied())
+			.unwrap_or(key);
+		let shown = match threads.get(&thread) {
+			Some(shown) => *shown,
+			None => {
+				let shown = out.silence.thread(access, thread).await?;
+				threads.insert(thread, shown);
+				shown
+			}
+		};
+		if !shown {
+			continue;
+		}
+		if !card.owner {
+			let sight = Box::pin(TeamSight::of(access, thread, team)).await?;
+			for node in sight.silent {
+				// The member rows it hides may be counted above already.
+				if !out.silence.0.contains_key(&node) {
+					out.silence.note(node);
+				}
+			}
+			if !sight.visible {
+				continue;
+			}
+		}
+		queues.insert(key, thread);
+		items.extend(
+			team.item_tasks()
+				.into_iter()
+				.map(|(task, (queue, item))| (task, (key, queue, item))),
+		);
+	}
+	Ok(Readable {
+		tasks,
+		queues,
+		items,
+		paused: BTreeSet::new(),
+		failures: BTreeMap::new(),
+		ended: BTreeSet::new(),
+	})
+}
+
+/// Every Task that works for one of `items`, readable or not, with its Item Task.
+async fn workers(access: &mut Access, items: &[Uuid]) -> Result<BTreeMap<Uuid, Uuid>> {
+	if items.is_empty() {
 		return Ok(BTreeMap::new());
 	}
-	let rows = native::query(
+	native::query(
 		&Query::select()
-			.columns([Alias::new("task_id"), Alias::new("payload")])
-			.from(Alias::new("execution_task_settlements"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("task_id").is_in(task_ids.iter().copied().map(Expr::value)))
-			.order_by(Alias::new("settled_at"), Order::Desc)
-			.order_by(Alias::new("created_at"), Order::Desc)
+			.columns(["id", "work_queue_item_task_id"].map(Alias::new))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+			.and_where(
+				Expr::col("work_queue_item_task_id").is_in(items.iter().copied().map(Expr::value)),
+			)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(tx)
-	.await?;
-	let mut grouped = BTreeMap::<Uuid, Vec<SettlementRecord>>::new();
-	for row in rows {
-		let task_id: Uuid = row.try_get("task_id")?;
-		let payload: serde_json::Value = row.try_get("payload")?;
-		let record: SettlementRecord = serde_json::from_value(payload)?;
-		grouped.entry(task_id).or_default().push(record);
+	.fetch_all(&mut **access.tx)
+	.await?
+	.into_iter()
+	.map(|row| -> Result<(Uuid, Uuid)> {
+		Ok((row.try_get("id")?, row.try_get("work_queue_item_task_id")?))
+	})
+	.collect()
+}
+
+/// What the lineage of a Card says about its work.
+struct Marks<'a> {
+	graph: Option<&'a LineageGraph>,
+	/// Tainted work by its name in the lineage: a Task ID, a queue item or a
+	/// plan entry.
+	work: BTreeSet<String>,
+	/// Whoever has inputs of its own on record. Its own inputs and waivers decide,
+	/// not those of the plan entry it works in.
+	consumers: BTreeSet<&'a str>,
+	/// Tainted plan entries by Subnode Thread.
+	teams: BTreeSet<Uuid>,
+}
+
+impl<'a> Marks<'a> {
+	fn of(card: &CardScope<'_>, graph: Option<&'a LineageGraph>) -> Self {
+		let Some(graph) = graph else {
+			return Self {
+				graph: None,
+				work: BTreeSet::new(),
+				consumers: BTreeSet::new(),
+				teams: BTreeSet::new(),
+			};
+		};
+		let mut work = graph.tainted_work();
+		work.extend(card.plan.taint_affected_tasks(graph));
+		let teams = card
+			.subnodes
+			.iter()
+			.filter(|(entry, _)| work.contains(entry.as_str()))
+			.map(|(_, thread)| *thread)
+			.collect();
+		Self {
+			graph: Some(graph),
+			work,
+			consumers: graph
+				.consumptions()
+				.iter()
+				.map(|input| input.consumer_task.as_str())
+				.collect(),
+			teams,
+		}
 	}
-	Ok(grouped)
+
+	fn task(&self, card: &CardScope<'_>, task: &Task) -> bool {
+		let id = task.id.to_string();
+		if self.work.contains(&id) {
+			return true;
+		}
+		!self.consumers.contains(id.as_str())
+			&& self
+				.teams
+				.iter()
+				.any(|thread| works_in(card, *thread, task))
+	}
+
+	/// `workers` are the Tasks of the item's current attempt. What an earlier
+	/// attempt made is not the item's result.
+	fn item(&self, team: Uuid, name: &str, workers: &BTreeSet<Uuid>) -> bool {
+		let workers: Vec<String> = workers.iter().map(Uuid::to_string).collect();
+		if self.work.contains(name) || workers.iter().any(|id| self.work.contains(id)) {
+			return true;
+		}
+		self.teams.contains(&team)
+			&& !self.consumers.contains(name)
+			&& !workers
+				.iter()
+				.any(|id| self.consumers.contains(id.as_str()))
+	}
+
+	/// The readable Deliverables. `made` counts them where no taint made it
+	/// necessary to load the lineage itself.
+	fn deliverables(
+		&self,
+		made: Option<&BTreeMap<String, u64>>,
+		shown: impl Fn(&str) -> bool,
+	) -> DeliverableCounts {
+		let mut counts = DeliverableCounts::default();
+		if let Some(graph) = self.graph {
+			for (id, output) in graph.produced() {
+				if shown(output.producer_task()) {
+					counts.produced += 1;
+					counts.tainted += u64::from(graph.is_tainted(*id));
+				}
+			}
+			return counts;
+		}
+		counts.produced = made
+			.into_iter()
+			.flatten()
+			.filter(|(producer, _)| shown(producer.as_str()))
+			.map(|(_, made)| made)
+			.sum();
+		counts
+	}
+}
+
+/// Whether `task` is the work of a member of the team on `thread`.
+fn works_in(card: &CardScope<'_>, thread: Uuid, task: &Task) -> bool {
+	task.thread_id == thread
+		|| card.teams.get(&thread).is_some_and(|team| {
+			team.runtime.node_tasks.contains_key(&task.id)
+				|| team
+					.runtime
+					.members
+					.values()
+					.chain(team.runtime.draining_members.values())
+					.any(|member| member.task == task.id)
+		})
+}
+
+/// Whether the state shown for a piece of work agrees with `facts`. A Fold
+/// conflict fails an item whose Task completed; that Task's end does not
+/// explain it.
+fn explains(state: CurrentWorkState, facts: &SettlementFacts) -> bool {
+	(state == CurrentWorkState::Completed) == (facts.disposition == SettledDisposition::Completed)
+}
+
+/// Count the work of `cards` for the viewer of `access`. The statements do not
+/// grow with the number of Cards, Tasks or earlier attempts; the policy
+/// decisions grow with the rows they are about.
+pub(crate) async fn collect(
+	access: &mut Access,
+	cards: &[CardScope<'_>],
+	detail: Detail,
+) -> Result<Vec<CardProjection>> {
+	let mut projections = Vec::with_capacity(cards.len());
+	let mut shown = Vec::with_capacity(cards.len());
+	let direct = direct_threads(access, cards).await?;
+	for card in cards {
+		let mut out = CardProjection::default();
+		shown.push(readable(access, card, &direct, &mut out).await?);
+		projections.push(out);
+	}
+
+	let tenant = access.identity.tenant.clone();
+	let item_tasks: Vec<Uuid> = shown
+		.iter()
+		.flat_map(|rows| rows.items.keys().copied())
+		.collect();
+	let item_of = workers(access, &item_tasks).await?;
+	let mut workers_of = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
+	for (&task, &item) in &item_of {
+		workers_of.entry(item).or_default().insert(task);
+	}
+	let tasks: Vec<Uuid> = shown
+		.iter()
+		.flat_map(|rows| rows.tasks.keys().copied())
+		.collect();
+	let mut runs = RunSight::latest_of(access, &tasks).await?;
+	let settled = settlement::latest_of_tasks_in(&mut **access.tx, &tenant, &tasks).await?;
+	let mut failed = BTreeMap::<Uuid, Vec<(Option<Uuid>, u64)>>::new();
+	for row in settlement::failed_attempts_of_tasks_in(&mut **access.tx, &tenant, &tasks).await? {
+		failed
+			.entry(row.task)
+			.or_default()
+			.push((row.run, row.attempts));
+	}
+	let earlier = failed
+		.values()
+		.flatten()
+		.filter_map(|(run, _)| *run)
+		.collect();
+	runs.load(access, earlier).await?;
+
+	let mut answered = Vec::<SettlementId>::new();
+	for (rows, out) in shown.iter_mut().zip(&mut projections) {
+		for (&id, task) in &rows.tasks {
+			if !task.status.is_terminal()
+				&& let Some(run) = runs.latest(id)
+				&& run.control == RunControl::Paused
+			{
+				let run = run.id;
+				if runs.shows(access, out, run).await? {
+					rows.paused.insert(id);
+				}
+			}
+			if detail == Detail::Facts
+				&& item_of.contains_key(&id)
+				&& let Some(run) = runs.latest(id).map(|run| run.id)
+			{
+				runs.shows(access, out, run).await?;
+			}
+			for (run, attempts) in failed.get(&id).into_iter().flatten() {
+				let readable = match run {
+					Some(run) => runs.shows(access, out, *run).await?,
+					None => true,
+				};
+				if readable {
+					*rows.failures.entry(id).or_default() += attempts;
+				}
+			}
+			let Some(end) = settled.get(&id).filter(|_| task.status.is_terminal()) else {
+				continue;
+			};
+			if detail == Detail::Counts
+				&& (task.status != TaskStatus::Completed || end.record.outcome().is_completed())
+			{
+				continue;
+			}
+			let readable = match end.run {
+				// An end of an earlier attempt says nothing about this one.
+				Some(run) => {
+					runs.latest(id).is_some_and(|latest| latest.id == run)
+						&& runs.shows(access, out, run).await?
+				}
+				None => true,
+			};
+			if readable {
+				rows.ended.insert(id);
+				answered.push(end.record.id());
+			}
+		}
+	}
+	let answers = if detail == Detail::Facts {
+		settlement::acknowledgements_of_in(&mut **access.tx, &answered).await?
+	} else {
+		BTreeMap::new()
+	};
+
+	let threads: Vec<Uuid> = cards.iter().map(|card| card.thread).collect();
+	let origins = lineage::lineage_roots_in(&mut **access.tx, &tenant, &threads).await?;
+	let roots: Vec<Uuid> = origins.values().copied().collect();
+	let mut graphs = BTreeMap::new();
+	for root in lineage::roots_with_confirmed_taints_in(&mut **access.tx, &tenant, &roots).await? {
+		let graph = lineage::load_graph_in(&mut **access.tx, &tenant, root).await?;
+		graphs.insert(root, graph);
+	}
+	let clean: Vec<Uuid> = roots
+		.into_iter()
+		.filter(|root| !graphs.contains_key(root))
+		.collect();
+	let made = lineage::produced_counts_in(&mut **access.tx, &tenant, &clean).await?;
+
+	for ((card, rows), out) in cards.iter().zip(&shown).zip(&mut projections) {
+		let origin = origins.get(&card.thread);
+		let marks = Marks::of(card, origin.and_then(|root| graphs.get(root)));
+		let facts = |task: Uuid| -> Option<SettlementFacts> {
+			let end: &TaskSettlement = settled.get(&task).filter(|_| rows.ended.contains(&task))?;
+			let answers = answers.get(&end.record.id()).map_or(&[][..], Vec::as_slice);
+			Some(SettlementFacts::new(&end.record, answers))
+		};
+
+		let mut any_tainted = false;
+		let mut root_at = None;
+		for (&id, &task) in &rows.tasks {
+			let item = item_of.get(&id).unwrap_or(&id);
+			if rows.items.contains_key(item) {
+				continue;
+			}
+			let end = settled.get(&id).filter(|_| rows.ended.contains(&id));
+			let state = current_state_from_task_and_settlement(
+				task.status,
+				card.waits.tasks.contains(&id),
+				rows.paused.contains(&id),
+				end.map(|end| end.record.outcome()),
+			);
+			let tainted = marks.task(card, task);
+			any_tainted |= tainted;
+			let facts = (detail == Detail::Facts)
+				.then(|| facts(id).filter(|facts| explains(state, facts)))
+				.flatten();
+			if let Some(facts) = &facts {
+				out.outcomes.record(facts);
+			}
+			if state == CurrentWorkState::Failed {
+				out.failed.push(FailedWorkSummary {
+					thread_id: task.thread_id,
+					task_id: Some(id),
+					queue: None,
+					item_id: None,
+					settlement: facts.clone(),
+					tainted,
+				});
+			}
+			if id == card.root.id {
+				root_at = Some(out.items.len());
+				out.root = facts;
+			}
+			out.items.push(WorkItemRollupInput {
+				current_state: state,
+				tainted,
+				historical_failed_attempts: rows.failures.get(&id).copied().unwrap_or_default(),
+			});
+		}
+
+		let mut failures = BTreeMap::<ItemKey<'_>, u64>::new();
+		for (task, key) in &rows.items {
+			*failures.entry(*key).or_default() +=
+				rows.failures.get(task).copied().unwrap_or_default();
+		}
+		for (&key, &thread) in &rows.queues {
+			let team = card.teams[&key];
+			let statuses = out.queues.get_or_insert_default();
+			for (queue, runtime) in &team.runtime.queues {
+				for (id, item) in &runtime.state.items {
+					statuses.push(item.status);
+					let current = current_workers(item, &workers_of);
+					let state = current_state_of_running_item(
+						item.status,
+						!current.is_disjoint(&card.waits.tasks),
+						!current.is_disjoint(&rows.paused),
+					);
+					let name = (key, queue.as_str(), id.as_str());
+					let tainted = marks.item(
+						thread,
+						&lineage::work_queue_consumer_key(thread, queue, id),
+						&current,
+					);
+					any_tainted |= tainted;
+					// An end rests on every Participant's work, so one that is
+					// hidden keeps the reason back.
+					let known = detail == Detail::Facts
+						&& item.status.is_terminal()
+						&& current.iter().all(|task| {
+							rows.tasks.contains_key(task)
+								&& runs
+									.latest
+									.get(task)
+									.is_none_or(|run| runs.readable.get(run) == Some(&true))
+						});
+					let facts = item
+						.child_task_id
+						.filter(|_| known)
+						.and_then(&facts)
+						.filter(|facts| explains(state, facts));
+					if let Some(facts) = &facts {
+						out.outcomes.record(facts);
+					}
+					if state == CurrentWorkState::Failed {
+						out.failed.push(FailedWorkSummary {
+							thread_id: thread,
+							task_id: item
+								.child_task_id
+								.filter(|task| rows.tasks.contains_key(task)),
+							queue: Some(queue.clone()),
+							item_id: Some(id.clone()),
+							settlement: facts,
+							tainted,
+						});
+					}
+					out.items.push(WorkItemRollupInput {
+						current_state: state,
+						tainted,
+						historical_failed_attempts: failures
+							.get(&name)
+							.copied()
+							.unwrap_or_default(),
+					});
+				}
+			}
+		}
+
+		// The Root answers for the Card. A plan entry that has not started shows
+		// its taint only to the owner, who can read the whole plan.
+		out.root_tainted = any_tainted
+			|| (card.owner
+				&& card
+					.plan
+					.entries
+					.keys()
+					.any(|entry| marks.work.contains(entry)));
+		if let Some(root) = root_at {
+			out.items[root].tainted = out.root_tainted;
+		}
+		out.deliverables = marks.deliverables(origin.and_then(|root| made.get(root)), |producer| {
+			match Uuid::parse_str(producer) {
+				Ok(task) => rows.tasks.contains_key(&task),
+				Err(_) => card.subnodes.get(producer).is_some_and(|thread| {
+					rows.tasks
+						.values()
+						.any(|task| works_in(card, *thread, task))
+				}),
+			}
+		});
+	}
+	Ok(projections)
+}
+
+/// The Tasks of an item's current attempt, its Item Task among them.
+fn current_workers(
+	item: &QueueItemRecord,
+	workers_of: &BTreeMap<Uuid, BTreeSet<Uuid>>,
+) -> BTreeSet<Uuid> {
+	let Some(task) = item.child_task_id else {
+		return BTreeSet::new();
+	};
+	let mut tasks = workers_of.get(&task).cloned().unwrap_or_default();
+	tasks.insert(task);
+	tasks
+}
+
+/// The report of `node` for a person who may use it.
+pub(crate) async fn node_report(access: &mut Access, node: NodeName) -> Result<ReportSnapshot> {
+	access.use_node(node.clone()).await?;
+	Ok(report(access, node).await?.0)
+}
+
+struct ReportedCard {
+	thread: Uuid,
+	duty: Option<Uuid>,
+	owner: bool,
+	placed: kanban::Placed,
+	plan: plan::StoredPlan,
+}
+
+/// The report of a Node the caller has already admitted, and what it read.
+pub(crate) async fn report(
+	access: &mut Access,
+	node: NodeName,
+) -> Result<(ReportSnapshot, BTreeSet<Source>)> {
+	access.set_node(node.clone());
+	let candidates = kanban::report_candidates(access, &node).await?;
+	let cutoff = kanban::recent_cutoff();
+	let mut silence = Silence::default();
+	let mut history = EndedCardHistory::default();
+	let mut sources = BTreeSet::new();
+	let mut readable = Vec::new();
+	for row in candidates {
+		if silence.thread(access, row.id).await? {
+			readable.push(row);
+		}
+	}
+	let ids: Vec<Uuid> = readable.iter().map(|row| row.id).collect();
+	let mut roots = super::conducted::latest_roots(access, &ids).await?;
+	let mut cards = Vec::new();
+	for row in readable {
+		let Some(root) = roots.remove(&row.id) else {
+			continue;
+		};
+		if !silence.task(access, &root).await? {
+			continue;
+		}
+		// A Card that is only counted as history was read as well.
+		sources.insert((row.id, "task", root.id));
+		let ending = Ending::from_root(root.status);
+		let (thread, duty) = (row.id, row.duty_id);
+		let owner = row.created_by == access.identity.subject;
+		match Box::pin(kanban::place(access, row, root, Some(cutoff))).await? {
+			Some(placed) => cards.push(ReportedCard {
+				thread,
+				duty,
+				owner,
+				placed,
+				plan: plan::stored_with_teams(access, thread).await?,
+			}),
+			None => {
+				if let Some(ending) = ending {
+					history.record(ending);
+				}
+			}
+		}
+	}
+	let scopes: Vec<CardScope<'_>> = cards
+		.iter()
+		.map(|card| CardScope {
+			thread: card.thread,
+			owner: card.owner,
+			root: &card.placed.root,
+			work: &card.placed.work,
+			waits: &card.placed.waits,
+			plan: &card.plan.plan,
+			subnodes: &card.plan.subnodes,
+			teams: card
+				.plan
+				.teams
+				.iter()
+				.map(|(thread, team)| (*thread, team))
+				.chain(card.placed.team.as_ref().map(|team| (card.thread, team)))
+				.collect(),
+		})
+		.collect();
+	let collected = collect(access, &scopes, Detail::Facts).await?;
+
+	let mut items = Vec::new();
+	let mut outcomes = SettledOutcomeCounts::default();
+	let mut deliverables = DeliverableCounts::default();
+	let mut stopped = Vec::new();
+	let mut failed = Vec::new();
+	let mut queues = None::<Vec<QueueItemStatus>>;
+	for (card, projection) in cards.iter().zip(collected) {
+		silence.merge(&projection.silence);
+		outcomes += projection.outcomes;
+		deliverables += projection.deliverables;
+		items.extend(projection.items);
+		failed.extend(projection.failed);
+		sources.extend(projection.sources);
+		if let Some(statuses) = projection.queues {
+			queues.get_or_insert_default().extend(statuses);
+		}
+		if card.placed.card.column == Column::Stuck {
+			let reason = StopReason::of_stuck(card.placed.root_paused, card.placed.root.status);
+			stopped.push(StoppedCardSummary {
+				thread_id: card.thread,
+				root_task_id: card.placed.root.id,
+				duty_id: card.duty,
+				reason,
+				settlement: projection.root.filter(|_| reason == StopReason::Failed),
+				closes_at: card.placed.card.closes_at,
+				tainted: projection.root_tainted,
+			});
+		}
+	}
+	let scope = ViewerProjectionScope {
+		viewer_id: access.identity.subject.clone(),
+		placement_scope: format!("node:{node}"),
+		policy_revision: access.snapshot.revision,
+		silent_nodes: silence.0,
+	};
+	let projection = ScopedWorkProjection::new(scope, items)?;
+	let snapshot = ReportSnapshot {
+		scope: projection.scope().clone(),
+		rollup: build_rollup(&projection),
+		outcomes,
+		deliverables,
+		// The board stacks Duty Cards apart from its columns.
+		kanban_columns: cards
+			.iter()
+			.filter(|card| card.duty.is_none())
+			.map(|card| card.placed.card.column)
+			.collect(),
+		stopped,
+		failed,
+		queue_counts: queues.map(summarize_queue_items),
+		history,
+	};
+	Ok((snapshot, sources))
 }
 
 #[cfg(test)]

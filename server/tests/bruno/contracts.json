@@ -78828,9 +78828,110 @@
     "responses": {
       "200": {
         "definitions": {
+          "DeliverableCounts": {
+            "additionalProperties": false,
+            "description": "Deliverables of the work the viewer may read.",
+            "properties": {
+              "produced": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tainted": {
+                "description": "Those with a confirmed taint on them or on something they were made from.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["produced", "tainted"],
+            "type": "object"
+          },
+          "EndedCardHistory": {
+            "additionalProperties": false,
+            "description": "Cards the Kanban no longer shows because they ended more than\n[`crate::threads::kanban::RECENT_DAYS`] days ago.",
+            "properties": {
+              "abandoned": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cancelled": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "completed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["completed", "cancelled", "abandoned"],
+            "type": "object"
+          },
+          "FailedWorkSummary": {
+            "additionalProperties": false,
+            "description": "One Task or Work Queue item whose current state is failed, on any Card.",
+            "properties": {
+              "item_id": {
+                "default": null,
+                "type": ["string", "null"]
+              },
+              "queue": {
+                "default": null,
+                "type": ["string", "null"]
+              },
+              "settlement": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SettlementFacts"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Absent when the viewer cannot read a Run this end rests on."
+              },
+              "tainted": {
+                "default": false,
+                "type": "boolean"
+              },
+              "task_id": {
+                "default": null,
+                "description": "Absent for a queue item whose Task the viewer cannot read, or that\nfailed before it got one.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": ["thread_id"],
+            "type": "object"
+          },
+          "JudgmentRef": {
+            "additionalProperties": false,
+            "description": "The Goal Judgment that decided a settlement. The verdict's evidence and\nreasons stay with the Task.",
+            "properties": {
+              "goal_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verdict_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": ["verdict_id", "goal_revision"],
+            "type": "object"
+          },
           "KanbanColumnCounts": {
             "additionalProperties": false,
-            "description": "Kanban column counts computed directly via [`CardState::column`] so Reports\nand Kanban never duplicate column precedence (#1868, ADR 0253 Section 5.6).",
+            "description": "Cards per Kanban column. The columns come from the Kanban's own decision\nfor the same viewer, so a report and the board never disagree.",
             "properties": {
               "doing": {
                 "format": "uint64",
@@ -78904,10 +79005,25 @@
           },
           "ReportSnapshot": {
             "additionalProperties": false,
-            "description": "Deterministic, model-free viewer-scoped snapshot of work, settlements,\nwaits, taint markers, stopped work, Work Queue counts, and Kanban columns\nconsumed by Conductor and Reports (#1868, #1902, ADR 0253 Section 5.6).",
+            "description": "What one viewer may know of the work on a Node, for the App API and the\nReports app (#1868, #1902, ADR 0253 Section 5.6). It is computed per read\nand per viewer, and never stored.",
             "properties": {
+              "deliverables": {
+                "$ref": "#/components/schemas/DeliverableCounts"
+              },
+              "failed": {
+                "items": {
+                  "$ref": "#/components/schemas/FailedWorkSummary"
+                },
+                "type": "array"
+              },
+              "history": {
+                "$ref": "#/components/schemas/EndedCardHistory"
+              },
               "kanban_columns": {
                 "$ref": "#/components/schemas/KanbanColumnCounts"
+              },
+              "outcomes": {
+                "$ref": "#/components/schemas/SettledOutcomeCounts"
               },
               "queue_counts": {
                 "anyOf": [
@@ -78921,19 +79037,29 @@
                 "default": null
               },
               "rollup": {
-                "$ref": "#/components/schemas/WorkRollupSnapshot"
+                "$ref": "#/components/schemas/WorkRollupSnapshot",
+                "description": "Current work on the Cards the Kanban shows, Duty Cards included."
               },
               "scope": {
                 "$ref": "#/components/schemas/ViewerProjectionScope"
               },
               "stopped": {
                 "items": {
-                  "$ref": "#/components/schemas/StoppedWorkSummary"
+                  "$ref": "#/components/schemas/StoppedCardSummary"
                 },
                 "type": "array"
               }
             },
-            "required": ["scope", "rollup", "kanban_columns", "stopped"],
+            "required": [
+              "scope",
+              "rollup",
+              "outcomes",
+              "deliverables",
+              "kanban_columns",
+              "stopped",
+              "failed",
+              "history"
+            ],
             "type": "object"
           },
           "RetryClass": {
@@ -78961,31 +79087,178 @@
               }
             ]
           },
-          "StoppedWorkSummary": {
+          "SettledDisposition": {
+            "description": "How the latest attempt of a piece of work ended, without its private text.",
+            "enum": [
+              "completed",
+              "could_not",
+              "goal_impossible",
+              "budget_stop",
+              "cancelled",
+              "orphaned_work",
+              "failed",
+              "abandoned"
+            ],
+            "type": "string"
+          },
+          "SettledOutcomeCounts": {
             "additionalProperties": false,
-            "description": "Viewer-authorized summary of a stopped or failed Task surfaced by Reports\nusing only tier-3 safe public codes (#1736, #1868, ADR 0253).",
+            "description": "How the latest readable attempts ended, one count per piece of work. Work\nthat is running again is not counted by its earlier end.",
             "properties": {
+              "abandoned": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "budget_stop": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cancelled": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "completed_unjudged": {
+                "description": "Completed without a Goal Judgment.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "could_not": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "goal_impossible": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "judged_complete": {
+                "description": "Completed because a Goal Judgment accepted it.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "orphaned_work": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "judged_complete",
+              "completed_unjudged",
+              "could_not",
+              "goal_impossible",
+              "budget_stop",
+              "orphaned_work",
+              "failed",
+              "cancelled",
+              "abandoned"
+            ],
+            "type": "object"
+          },
+          "SettlementFacts": {
+            "additionalProperties": false,
+            "description": "What a report may say about one stored settlement (disclosure tier 3 of\nADR 0253). A caller builds it only after the viewer may read the Run that\nsettled.",
+            "properties": {
+              "disposition": {
+                "$ref": "#/components/schemas/SettledDisposition"
+              },
               "failure_public_code": {
                 "default": null,
                 "type": ["string", "null"]
               },
+              "judgment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/JudgmentRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
               "retry_class": {
-                "$ref": "#/components/schemas/RetryClass"
+                "$ref": "#/components/schemas/RetryClass",
+                "description": "The class that holds now: work with an unanswered external call waits\nfor a person, as in the Goal view."
+              },
+              "settled_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "settlement_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "settlement_id",
+              "disposition",
+              "retry_class",
+              "settled_at"
+            ],
+            "type": "object"
+          },
+          "StopReason": {
+            "description": "Why a Card stands in the Stuck column.",
+            "enum": ["paused", "failed", "blocked"],
+            "type": "string"
+          },
+          "StoppedCardSummary": {
+            "additionalProperties": false,
+            "description": "One Card in the Stuck column.",
+            "properties": {
+              "closes_at": {
+                "default": null,
+                "description": "When the failed Thread closes by itself if nobody writes in it.",
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "duty_id": {
+                "default": null,
+                "description": "Set on a Duty Card. The Kanban stacks those apart from its columns, so\nthey are not part of `kanban_columns.stuck`.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "reason": {
+                "$ref": "#/components/schemas/StopReason"
+              },
+              "root_task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "settlement": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SettlementFacts"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "How the Root's current attempt ended. Absent unless `reason` is `failed`."
               },
               "tainted": {
                 "default": false,
                 "type": "boolean"
-              },
-              "task_id": {
-                "format": "uuid",
-                "type": "string"
               },
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
               }
             },
-            "required": ["task_id", "thread_id", "retry_class"],
+            "required": ["thread_id", "root_task_id", "reason"],
             "type": "object"
           },
           "ViewerProjectionScope": {
@@ -79431,6 +79704,25 @@
           "DecisionState": {
             "enum": ["undecided", "on_hold", "accepted", "rejected"],
             "type": "string"
+          },
+          "DeliverableCounts": {
+            "additionalProperties": false,
+            "description": "Deliverables of the work the viewer may read.",
+            "properties": {
+              "produced": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tainted": {
+                "description": "Those with a confirmed taint on them or on something they were made from.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["produced", "tainted"],
+            "type": "object"
           },
           "DeliveryReason": {
             "enum": [
@@ -79975,10 +80267,7 @@
             "properties": {
               "deadline_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "epoch": {
                 "description": "The state a decision about this gate refers to.",
@@ -80002,10 +80291,7 @@
                 "type": "integer"
               },
               "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "repair_attempts_used": {
                 "format": "uint32",
@@ -80013,10 +80299,7 @@
                 "type": "integer"
               },
               "sample_item": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "status": {
                 "$ref": "#/components/schemas/PilotGateStatus"
@@ -80418,6 +80701,17 @@
           "TaskPlanSnapshot": {
             "additionalProperties": true,
             "properties": {
+              "deliverables": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DeliverableCounts"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Absent on an earlier revision, like `settlement_rollup`."
+              },
               "playbooks": {
                 "anyOf": [
                   {
@@ -80427,6 +80721,17 @@
                     "type": "null"
                   }
                 ]
+              },
+              "settlement_rollup": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkRollupSnapshot"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Absent on an earlier revision: what had settled then is not kept, and\ntoday's counts would misstate it."
               },
               "unconfirmed": {
                 "type": "boolean"
@@ -81249,6 +81554,84 @@
               "items"
             ],
             "type": "object"
+          },
+          "WorkRollupSnapshot": {
+            "additionalProperties": false,
+            "description": "Authoritative deterministic status rollup shared across Conductor, Kanban,\nand the built-in Reports App API (#1868, #1902).",
+            "properties": {
+              "abandoned": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cancelled": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "completed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "historical_failed_attempts": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "running": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "silent_nodes": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "tainted": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_on_person": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_on_system": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total",
+              "running",
+              "waiting_on_person",
+              "waiting_on_system",
+              "completed",
+              "failed",
+              "cancelled",
+              "abandoned",
+              "tainted",
+              "historical_failed_attempts"
+            ],
+            "type": "object"
           }
         },
         "schema": {
@@ -81431,6 +81814,25 @@
           "DecisionState": {
             "enum": ["undecided", "on_hold", "accepted", "rejected"],
             "type": "string"
+          },
+          "DeliverableCounts": {
+            "additionalProperties": false,
+            "description": "Deliverables of the work the viewer may read.",
+            "properties": {
+              "produced": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tainted": {
+                "description": "Those with a confirmed taint on them or on something they were made from.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["produced", "tainted"],
+            "type": "object"
           },
           "DeliveryReason": {
             "enum": [
@@ -82039,10 +82441,7 @@
             "properties": {
               "deadline_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "epoch": {
                 "description": "The state a decision about this gate refers to.",
@@ -82066,10 +82465,7 @@
                 "type": "integer"
               },
               "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "repair_attempts_used": {
                 "format": "uint32",
@@ -82077,10 +82473,7 @@
                 "type": "integer"
               },
               "sample_item": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "status": {
                 "$ref": "#/components/schemas/PilotGateStatus"
@@ -82482,6 +82875,17 @@
           "TaskPlanSnapshot": {
             "additionalProperties": true,
             "properties": {
+              "deliverables": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DeliverableCounts"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Absent on an earlier revision, like `settlement_rollup`."
+              },
               "playbooks": {
                 "anyOf": [
                   {
@@ -82491,6 +82895,17 @@
                     "type": "null"
                   }
                 ]
+              },
+              "settlement_rollup": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkRollupSnapshot"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Absent on an earlier revision: what had settled then is not kept, and\ntoday's counts would misstate it."
               },
               "unconfirmed": {
                 "type": "boolean"
@@ -83311,6 +83726,84 @@
               "current_concurrency",
               "circuit_broken",
               "items"
+            ],
+            "type": "object"
+          },
+          "WorkRollupSnapshot": {
+            "additionalProperties": false,
+            "description": "Authoritative deterministic status rollup shared across Conductor, Kanban,\nand the built-in Reports App API (#1868, #1902).",
+            "properties": {
+              "abandoned": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cancelled": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "completed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "historical_failed_attempts": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "running": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "silent_nodes": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "tainted": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_on_person": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_on_system": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total",
+              "running",
+              "waiting_on_person",
+              "waiting_on_system",
+              "completed",
+              "failed",
+              "cancelled",
+              "abandoned",
+              "tainted",
+              "historical_failed_attempts"
             ],
             "type": "object"
           }

@@ -279,6 +279,13 @@ fn takeover_reason(input: &Value) -> Result<&str> {
 		})
 }
 
+impl Saved {
+	/// Every Item Task of this team, with the queue and item it works for.
+	pub(crate) fn item_tasks(&self) -> BTreeMap<Uuid, (&str, &str)> {
+		self.state.item_tasks()
+	}
+}
+
 pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
 	journal::read_cached(
 		&mut **access.tx,
@@ -859,6 +866,26 @@ pub(crate) async fn pin(
 }
 
 impl WorkerAuthority {
+	/// What has settled in the Task Plan on `thread`, with the same nested
+	/// authority a `task_plan_read` of this Run gets. The wake must reach the
+	/// Conductor, so a read that takes too long leaves the counts out; the
+	/// Conductor then gets them from `task_plan_read`.
+	pub(crate) async fn plan_settlement(
+		&self,
+		thread: Uuid,
+	) -> Result<Option<aidash_application::ports::execution::PlanSettlement>> {
+		let lease = self.access.write().await;
+		let mut access = Access::under_lease(&lease).await?;
+		let result = plan::settlement_for_conductor(&mut access, thread).await;
+		match access.finish(result).await {
+			Err(Error::ReadTimeout(message)) => {
+				tracing::warn!(%thread, %message, "the wake goes without its settled counts");
+				Ok(None)
+			}
+			result => result,
+		}
+	}
+
 	pub(crate) async fn pending_playbook_omissions(&self, thread: Uuid) -> Result<Vec<String>> {
 		let mut access = self.access.write().await;
 		Ok(plan::playbooks(&mut access, thread, true)

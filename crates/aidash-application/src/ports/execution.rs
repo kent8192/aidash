@@ -208,6 +208,18 @@ pub struct PlanActivity {
 	/// Plan Tasks that are Ready with all dependencies met.
 	pub not_started: Vec<String>,
 	pub tasks: Vec<PlanTaskActivity>,
+	/// Set for a wake result, from [`ExecutionHome::plan_settlement`].
+	#[serde(default, flatten, skip_serializing_if = "Option::is_none")]
+	pub settlement: Option<PlanSettlement>,
+}
+
+/// What has settled in the Conductor's work, under the names `task_plan_read`
+/// gives it, with the same counts for the same Run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlanSettlement {
+	#[serde(rename = "settlement_rollup")]
+	pub rollup: aidash_domain::settlement::WorkRollupSnapshot,
+	pub deliverables: aidash_domain::settlement::DeliverableCounts,
 }
 
 #[async_trait]
@@ -603,6 +615,11 @@ pub trait ExecutionHome: Send + Sync {
 		Ok(None)
 	}
 	async fn task(&self) -> Result<Task>;
+	/// What has settled in the Conductor's Task Plan, read with the authority
+	/// of its Run. `None` without a Task Plan, or when the read took too long.
+	async fn plan_settlement(&self) -> Result<Option<PlanSettlement>> {
+		Ok(None)
+	}
 	/// Reasons still needed before the Conductor can finish an adapted Playbook.
 	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
 		Ok(Vec::new())

@@ -3,14 +3,18 @@
 
 use super::{
 	failure::RetryClass,
-	record::{PreStartDisposition, QueueItemDisposition, RunDisposition, SettlementOutcome},
+	record::{
+		ExternalEffectAcknowledgement, PreStartDisposition, QueueItemDisposition, RunDisposition,
+		SettlementId, SettlementOutcome, SettlementRecord,
+	},
 };
 use crate::{
 	Error, Result,
 	entities::TaskStatus,
-	threads::kanban::{CardState, Column as KanbanColumn},
+	threads::kanban::{Column as KanbanColumn, Ending},
 	topology::work_queue::QueueItemStatus,
 };
+use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -159,6 +163,21 @@ pub fn current_state_from_queue_item(status: QueueItemStatus) -> CurrentWorkStat
 		QueueItemStatus::Completed => CurrentWorkState::Completed,
 		QueueItemStatus::Failed | QueueItemStatus::FoldConflict => CurrentWorkState::Failed,
 		QueueItemStatus::Cancelled => CurrentWorkState::Cancelled,
+	}
+}
+
+/// A Work Queue item is one piece of work however many Tasks its attempts and
+/// Participants take, so its state is the queue's. While it runs, a person or
+/// a pause that holds the current attempt shows as it does for a Task.
+pub fn current_state_of_running_item(
+	status: QueueItemStatus,
+	waiting_on_person: bool,
+	paused: bool,
+) -> CurrentWorkState {
+	match current_state_from_queue_item(status) {
+		CurrentWorkState::Running if waiting_on_person => CurrentWorkState::WaitingOnPerson,
+		CurrentWorkState::Running if paused => CurrentWorkState::WaitingOnSystem,
+		state => state,
 	}
 }
 
@@ -322,22 +341,244 @@ pub fn build_rollup(projection: &ScopedWorkProjection) -> WorkRollupSnapshot {
 	snapshot
 }
 
-/// Viewer-authorized summary of a stopped or failed Task surfaced by Reports
-/// using only tier-3 safe public codes (#1736, #1868, ADR 0253).
+/// How the latest attempt of a piece of work ended, without its private text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SettledDisposition {
+	Completed,
+	CouldNot,
+	GoalImpossible,
+	BudgetStop,
+	Cancelled,
+	OrphanedWork,
+	Failed,
+	Abandoned,
+}
+
+impl SettledDisposition {
+	pub fn of(outcome: &SettlementOutcome) -> Self {
+		match outcome {
+			SettlementOutcome::RunAttempt { disposition, .. }
+			| SettlementOutcome::TaskAttempt { disposition, .. } => match disposition {
+				RunDisposition::Completed { .. } => Self::Completed,
+				RunDisposition::CouldNot { .. } => Self::CouldNot,
+				RunDisposition::GoalImpossible { .. } => Self::GoalImpossible,
+				RunDisposition::BudgetStop => Self::BudgetStop,
+				RunDisposition::Cancelled { .. } => Self::Cancelled,
+				RunDisposition::OrphanedWork { .. } => Self::OrphanedWork,
+				RunDisposition::Failed { .. } => Self::Failed,
+			},
+			SettlementOutcome::QueueItemAttempt { disposition, .. } => match disposition {
+				QueueItemDisposition::Completed { .. } => Self::Completed,
+				QueueItemDisposition::CouldNot { .. } => Self::CouldNot,
+				QueueItemDisposition::GoalImpossible { .. } => Self::GoalImpossible,
+				QueueItemDisposition::Cancelled { .. } => Self::Cancelled,
+				QueueItemDisposition::Failed { .. } => Self::Failed,
+			},
+			SettlementOutcome::PreStartTermination { disposition, .. } => match disposition {
+				PreStartDisposition::Failed { .. } => Self::Failed,
+				PreStartDisposition::Cancelled { .. } => Self::Cancelled,
+				PreStartDisposition::Abandoned { .. } => Self::Abandoned,
+			},
+		}
+	}
+}
+
+/// The Goal Judgment that decided a settlement. The verdict's evidence and
+/// reasons stay with the Task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JudgmentRef {
+	pub verdict_id: Uuid,
+	pub goal_revision: u64,
+}
+
+/// What a report may say about one stored settlement (disclosure tier 3 of
+/// ADR 0253). A caller builds it only after the viewer may read the Run that
+/// settled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct StoppedWorkSummary {
-	pub task_id: Uuid,
-	pub thread_id: Uuid,
+pub struct SettlementFacts {
+	pub settlement_id: SettlementId,
+	pub disposition: SettledDisposition,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub failure_public_code: Option<String>,
+	/// The class that holds now: work with an unanswered external call waits
+	/// for a person, as in the Goal view.
 	pub retry_class: RetryClass,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judgment: Option<JudgmentRef>,
+	pub settled_at: DateTime<Utc>,
+}
+
+impl SettlementFacts {
+	pub fn new(record: &SettlementRecord, answered: &[ExternalEffectAcknowledgement]) -> Self {
+		Self {
+			settlement_id: record.id(),
+			disposition: SettledDisposition::of(record.outcome()),
+			failure_public_code: settlement_failure_public_code(record.outcome())
+				.map(str::to_owned),
+			retry_class: record.effective_retry_class(answered),
+			judgment: record.outcome().verdict_ref().map(|verdict| JudgmentRef {
+				verdict_id: verdict.verdict_id(),
+				goal_revision: verdict.goal_revision(),
+			}),
+			settled_at: record.settled_at(),
+		}
+	}
+}
+
+/// How the latest readable attempts ended, one count per piece of work. Work
+/// that is running again is not counted by its earlier end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SettledOutcomeCounts {
+	/// Completed because a Goal Judgment accepted it.
+	pub judged_complete: u64,
+	/// Completed without a Goal Judgment.
+	pub completed_unjudged: u64,
+	pub could_not: u64,
+	pub goal_impossible: u64,
+	pub budget_stop: u64,
+	pub orphaned_work: u64,
+	pub failed: u64,
+	pub cancelled: u64,
+	pub abandoned: u64,
+}
+
+impl SettledOutcomeCounts {
+	pub fn record(&mut self, facts: &SettlementFacts) {
+		let count = match facts.disposition {
+			SettledDisposition::Completed if facts.judgment.is_some() => &mut self.judged_complete,
+			SettledDisposition::Completed => &mut self.completed_unjudged,
+			SettledDisposition::CouldNot => &mut self.could_not,
+			SettledDisposition::GoalImpossible => &mut self.goal_impossible,
+			SettledDisposition::BudgetStop => &mut self.budget_stop,
+			SettledDisposition::OrphanedWork => &mut self.orphaned_work,
+			SettledDisposition::Failed => &mut self.failed,
+			SettledDisposition::Cancelled => &mut self.cancelled,
+			SettledDisposition::Abandoned => &mut self.abandoned,
+		};
+		*count += 1;
+	}
+}
+
+impl std::ops::AddAssign for SettledOutcomeCounts {
+	fn add_assign(&mut self, other: Self) {
+		self.judged_complete += other.judged_complete;
+		self.completed_unjudged += other.completed_unjudged;
+		self.could_not += other.could_not;
+		self.goal_impossible += other.goal_impossible;
+		self.budget_stop += other.budget_stop;
+		self.orphaned_work += other.orphaned_work;
+		self.failed += other.failed;
+		self.cancelled += other.cancelled;
+		self.abandoned += other.abandoned;
+	}
+}
+
+/// Deliverables of the work the viewer may read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliverableCounts {
+	pub produced: u64,
+	/// Those with a confirmed taint on them or on something they were made from.
+	pub tainted: u64,
+}
+
+impl std::ops::AddAssign for DeliverableCounts {
+	fn add_assign(&mut self, other: Self) {
+		self.produced += other.produced;
+		self.tainted += other.tainted;
+	}
+}
+
+/// Why a Card stands in the Stuck column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+	Paused,
+	Failed,
+	Blocked,
+}
+
+impl StopReason {
+	/// The reason of a Card the Kanban put in Stuck. A pause comes first: the
+	/// attempt that is paused has not failed, whatever an earlier one did.
+	pub fn of_stuck(paused: bool, root: TaskStatus) -> Self {
+		if paused {
+			Self::Paused
+		} else if root == TaskStatus::Failed {
+			Self::Failed
+		} else {
+			Self::Blocked
+		}
+	}
+}
+
+/// One Card in the Stuck column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StoppedCardSummary {
+	pub thread_id: Uuid,
+	pub root_task_id: Uuid,
+	/// Set on a Duty Card. The Kanban stacks those apart from its columns, so
+	/// they are not part of `kanban_columns.stuck`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub duty_id: Option<Uuid>,
+	pub reason: StopReason,
+	/// How the Root's current attempt ended. Absent unless `reason` is `failed`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub settlement: Option<SettlementFacts>,
+	/// When the failed Thread closes by itself if nobody writes in it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub closes_at: Option<DateTime<Utc>>,
 	#[serde(default)]
 	pub tainted: bool,
 }
 
-/// Kanban column counts computed directly via [`CardState::column`] so Reports
-/// and Kanban never duplicate column precedence (#1868, ADR 0253 Section 5.6).
+/// One Task or Work Queue item whose current state is failed, on any Card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FailedWorkSummary {
+	pub thread_id: Uuid,
+	/// Absent for a queue item whose Task the viewer cannot read, or that
+	/// failed before it got one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task_id: Option<Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub queue: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub item_id: Option<String>,
+	/// Absent when the viewer cannot read a Run this end rests on.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub settlement: Option<SettlementFacts>,
+	#[serde(default)]
+	pub tainted: bool,
+}
+
+/// Cards the Kanban no longer shows because they ended more than
+/// [`crate::threads::kanban::RECENT_DAYS`] days ago.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EndedCardHistory {
+	pub completed: u64,
+	pub cancelled: u64,
+	pub abandoned: u64,
+}
+
+impl EndedCardHistory {
+	pub fn record(&mut self, ending: Ending) {
+		match ending {
+			Ending::Completed => self.completed += 1,
+			Ending::Cancelled => self.cancelled += 1,
+			Ending::Abandoned => self.abandoned += 1,
+		}
+	}
+}
+
+/// Cards per Kanban column. The columns come from the Kanban's own decision
+/// for the same viewer, so a report and the board never disagree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KanbanColumnCounts {
@@ -348,11 +589,11 @@ pub struct KanbanColumnCounts {
 	pub ended: u64,
 }
 
-impl KanbanColumnCounts {
-	pub fn from_cards(cards: &[CardState]) -> Self {
+impl FromIterator<KanbanColumn> for KanbanColumnCounts {
+	fn from_iter<I: IntoIterator<Item = KanbanColumn>>(columns: I) -> Self {
 		let mut counts = Self::default();
-		for card in cards {
-			match card.column() {
+		for column in columns {
+			match column {
 				KanbanColumn::Planning => counts.planning += 1,
 				KanbanColumn::YourTurn => counts.your_turn += 1,
 				KanbanColumn::Doing => counts.doing += 1,
@@ -364,32 +605,21 @@ impl KanbanColumnCounts {
 	}
 }
 
-/// Deterministic, model-free viewer-scoped snapshot of work, settlements,
-/// waits, taint markers, stopped work, Work Queue counts, and Kanban columns
-/// consumed by Conductor and Reports (#1868, #1902, ADR 0253 Section 5.6).
+/// What one viewer may know of the work on a Node, for the App API and the
+/// Reports app (#1868, #1902, ADR 0253 Section 5.6). It is computed per read
+/// and per viewer, and never stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReportSnapshot {
 	pub scope: ViewerProjectionScope,
+	/// Current work on the Cards the Kanban shows, Duty Cards included.
 	pub rollup: WorkRollupSnapshot,
+	pub outcomes: SettledOutcomeCounts,
+	pub deliverables: DeliverableCounts,
 	pub kanban_columns: KanbanColumnCounts,
-	pub stopped: Vec<StoppedWorkSummary>,
+	pub stopped: Vec<StoppedCardSummary>,
+	pub failed: Vec<FailedWorkSummary>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub queue_counts: Option<QueueOutcomeCounts>,
-}
-
-/// Pure constructor for [`ReportSnapshot`] from already-authorized inputs.
-pub fn build_report_snapshot(
-	projection: &ScopedWorkProjection,
-	cards: &[CardState],
-	stopped: Vec<StoppedWorkSummary>,
-	queue_counts: Option<QueueOutcomeCounts>,
-) -> ReportSnapshot {
-	ReportSnapshot {
-		scope: projection.scope().clone(),
-		rollup: build_rollup(projection),
-		kanban_columns: KanbanColumnCounts::from_cards(cards),
-		stopped,
-		queue_counts,
-	}
+	pub history: EndedCardHistory,
 }

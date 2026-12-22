@@ -1,6 +1,11 @@
 //! Project the caller's readable top-level Threads into independently paged columns.
-use crate::{Result, authorization::access::Access, database::native};
-use aidash_domain::{HumanRequest, Task, nodes::NodeName, threads::kanban::*};
+use super::card_work::{CardWork, Waits};
+use crate::{
+	Result,
+	authorization::{access::Access, execution::conductor::Saved},
+	database::native,
+};
+use aidash_domain::{Task, nodes::NodeName, threads::kanban::*};
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -8,11 +13,11 @@ use reinhardt::query::{
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
-struct Candidate {
-	duty_id: Option<Uuid>,
-	id: Uuid,
+pub(super) struct Candidate {
+	pub(super) duty_id: Option<Uuid>,
+	pub(super) id: Uuid,
 	title: String,
-	created_by: String,
+	pub(super) created_by: String,
 	card_number: i64,
 	created_at: DateTime<Utc>,
 	closed_at: Option<DateTime<Utc>>,
@@ -36,7 +41,7 @@ crate::native_record!(Candidate {
 pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors) -> Result<Board> {
 	access.use_node(node.clone()).await?;
 	let mut board = Board::default();
-	let cutoff = Utc::now() - Duration::days(30);
+	let cutoff = recent_cutoff();
 	for column in Column::ALL {
 		let page = board.page_mut(column);
 		let mut before = column.cursor(cursors);
@@ -130,6 +135,25 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 		}
 	}
 	Ok(board)
+}
+
+/// An ended Card older than this is history: the board leaves it out.
+pub(super) fn recent_cutoff() -> DateTime<Utc> {
+	Utc::now() - Duration::days(RECENT_DAYS)
+}
+
+/// Every Card the board of `node` would consider for this viewer, Duty Cards
+/// included. The caller decides `thread.read` and the Root, as the board does.
+pub(super) async fn report_candidates(
+	access: &mut Access,
+	node: &NodeName,
+) -> Result<Vec<Candidate>> {
+	let mut q = candidates(access, node);
+	q.and_where(Expr::col("archived_at").is_null())
+		.order_by(Alias::new("card_number"), Order::Desc);
+	native::query_as(&q.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **access.tx)
+		.await
 }
 
 /// Maps each readable top-level Card Thread in `node` (both regular and Duty
@@ -425,7 +449,7 @@ pub(super) fn approval_wait() -> reinhardt::query::SimpleExpr {
 }
 
 // Card, Task Plan Subnode and internal Participant Threads.
-fn progress_threads(
+pub(super) fn progress_threads(
 	card: impl Into<reinhardt::query::SimpleExpr>,
 ) -> reinhardt::query::SelectStatement {
 	let card = card.into();
@@ -640,13 +664,30 @@ async fn card(
 	if !access.task_visible(&root).await? {
 		return Ok(None);
 	}
+	Ok(place(access, row, root, cutoff)
+		.await?
+		.map(|placed| placed.card))
+}
+
+/// A Card in its column, with the work the viewer can read in it.
+pub(super) struct Placed {
+	pub(super) card: Card,
+	pub(super) root: Task,
+	pub(super) root_paused: bool,
+	pub(super) team: Option<Saved>,
+	pub(super) work: CardWork,
+	pub(super) waits: Waits,
+}
+
+/// Place a Card whose Thread and Root the caller has checked. `None` means the
+/// Card ended before `cutoff`, or that nothing says when it did.
+pub(super) async fn place(
+	access: &mut Access,
+	row: Candidate,
+	root: Task,
+	cutoff: Option<DateTime<Utc>>,
+) -> Result<Option<Placed>> {
 	let ending = Ending::from_root(root.status);
-	let playbooks = crate::apps::identity::services::execution::conductor::plan::playbooks(
-		access,
-		row.id,
-		ending.is_none(),
-	)
-	.await?;
 	let at = if !row.conducted && ending.is_some() {
 		let sql = Query::select()
 			.column(Alias::new("created_at"))
@@ -687,147 +728,29 @@ async fn card(
 	{
 		return Ok(None);
 	}
-	let sql = Query::select()
-		.column(ColumnRef::Asterisk)
-		.from(Alias::new("tasks"))
-		.and_where(Expr::col("thread_id").eq(Expr::value(row.id)))
-		.to_string(PostgresQueryBuilder);
-	let tasks: Vec<Task> = crate::database::query_as(&sql)
-		.fetch_all(&mut **access.tx)
-		.await?;
-	let mut children = BTreeMap::<_, Vec<_>>::new();
-	for task in tasks {
-		children.entry(task.parent_id).or_default().push(task);
-	}
-	let mut work = vec![root.clone()];
+	let playbooks = crate::apps::identity::services::execution::conductor::plan::playbooks(
+		access,
+		row.id,
+		ending.is_none(),
+	)
+	.await?;
 	let team = if row.has_team {
 		crate::authorization::execution::conductor::saved(access, row.id).await?
 	} else {
 		None
 	};
-	if let Some(team) = &team {
-		let sql = Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("tasks"))
-			.and_where(
-				Expr::col("thread_id").in_subquery(
-					Query::select()
-						.column(Alias::new("thread_id"))
-						.from(Alias::new("subnodes"))
-						.and_where(Expr::col("id").eq(Expr::value(team.subnode.map(|s| s.0))))
-						.to_owned(),
-				),
-			)
-			.to_string(PostgresQueryBuilder);
-		let tasks: Vec<Task> = crate::database::query_as(&sql)
-			.fetch_all(&mut **access.tx)
-			.await?;
-		work.extend(tasks);
-	}
-	let nested: Vec<Task> = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from("tasks")
-			.and_where(Expr::col("thread_id").in_subquery(progress_threads(Expr::value(row.id))))
-			.and_where(Expr::col("thread_id").ne(Expr::value(row.id)))
-			.to_string(PostgresQueryBuilder),
+	let work = CardWork::read(
+		access,
+		row.id,
+		&root,
+		team.as_ref().and_then(|team| team.subnode).map(|id| id.0),
 	)
-	.fetch_all(&mut **access.tx)
 	.await?;
-	work.extend(nested);
-	let mut ids = HashSet::new();
+	let waits = Waits::read(access, &root, &work).await?;
+	let ids: HashSet<Uuid> = work.tasks.keys().copied().collect();
 	let mut counts = BTreeMap::new();
-	while let Some(task) = work.pop() {
-		if let Some(children) = children.remove(&Some(task.id)) {
-			work.extend(children);
-		}
-		if task.id == root.id || access.task_visible(&task).await? {
-			if !ids.insert(task.id) {
-				continue;
-			}
-			*counts.entry(task.status.as_str().to_owned()).or_default() += 1;
-		}
-	}
-	let runs = Query::select()
-		.column(Alias::new("pending_human_request_id"))
-		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("task_id").is_in(ids.iter().copied().map(Expr::value)))
-		.to_owned();
-	let sql = Query::select()
-		.column(ColumnRef::Asterisk)
-		.from(Alias::new("human_requests"))
-		.and_where(
-			Expr::col("id").in_subquery(runs).or(Expr::col("thread_id")
-				.eq(Expr::value(root.thread_id))
-				.and(Expr::col("participant_recipient").eq(access.identity.subject.as_str()))),
-		)
-		.and_where(
-			Expr::col("participant_recipient")
-				.is_null()
-				.or(Expr::col("participant_recipient").eq(access.identity.subject.as_str())),
-		)
-		.and_where(Expr::col("response").is_null())
-		.to_string(PostgresQueryBuilder);
-	let requests: Vec<HumanRequest> = crate::database::query_as(&sql)
-		.fetch_all(&mut **access.tx)
-		.await?;
-	let (mut questions, mut approvals) = (0, 0);
-	let mut actionable = false;
-	let sql = Query::select()
-		.column(ColumnRef::Asterisk)
-		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("task_id").is_in(ids.iter().copied().map(Expr::value)))
-		.and_where(approval_wait())
-		.and_where(Expr::col("pending_human_request_id").is_null())
-		.to_string(PostgresQueryBuilder);
-	let waiting: Vec<aidash_domain::RawRun> = crate::database::query_as(&sql)
-		.fetch_all(&mut **access.tx)
-		.await?;
-	for run in waiting {
-		if access.run_visible(&run.metadata).await? {
-			approvals += 1;
-			use aidash_domain::{RunState, WaitingState, run_state::ApprovalRef};
-			if let Ok((RunState::Waiting(wait), _)) =
-				aidash_domain::run_state::decode(run.metadata.phase, run.pending)
-				&& let WaitingState::Approval {
-					approval: ApprovalRef::Capability { approval_id },
-					..
-				} = *wait
-			{
-				let record: Option<
-					crate::apps::execution::capabilities::services::records::Record,
-				> = native::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from("core_records")
-						.and_where(Expr::col("id").eq(Expr::value(approval_id)))
-						.and_where(Expr::col("state").eq("pending"))
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **access.tx)
-				.await?;
-				if let Some(record) = record {
-					let saved = access.context.clone();
-					let reader = crate::apps::execution::capabilities::services::approvals::reader(
-						access, &record,
-					)
-					.await;
-					access.context = saved;
-					actionable |= reader?.approver;
-				}
-			}
-		}
-	}
-	for req in requests {
-		if access.human_visible(&req).await? {
-			let resource = access.human_resource(&req).await?;
-			actionable |= access.decide(&resource, "human.answer").await?;
-			if req.kind == "APPROVAL_REQUIRED" || req.kind == "CONFIRMATION" {
-				approvals += 1;
-			} else {
-				questions += 1;
-			}
-		}
+	for task in work.tasks.values() {
+		*counts.entry(task.status.as_str().to_owned()).or_default() += 1;
 	}
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
@@ -856,7 +779,7 @@ async fn card(
 		closed: row.closed_at.is_some(),
 		root: root.status,
 		root_paused,
-		waiting_for_person: actionable || can_act,
+		waiting_for_person: waits.actionable || can_act,
 		has_team: row.has_team || !interventions.is_empty(),
 	}
 	.column();
@@ -890,14 +813,24 @@ async fn card(
 	} else {
 		None
 	};
-	let has_tainted_deliverables = !super::lineage::roots_with_confirmed_taints_in(
+	// Lineage belongs to the Thread's first Root; later Roots add to the same log.
+	let has_tainted_deliverables = match super::lineage::root_task_id_of_thread_in(
 		&mut **access.tx,
 		&access.identity.tenant,
-		&[root.id],
+		row.id,
 	)
 	.await?
-	.is_empty();
-	Ok(Some(Card {
+	{
+		Some(origin) => !super::lineage::roots_with_confirmed_taints_in(
+			&mut **access.tx,
+			&access.identity.tenant,
+			&[origin],
+		)
+		.await?
+		.is_empty(),
+		None => false,
+	};
+	let card = Card {
 		thread_id: row.id,
 		number: row.card_number,
 		title: row.title,
@@ -910,8 +843,8 @@ async fn card(
 		requester: row.created_by,
 		column,
 		ending,
-		open_questions: questions,
-		open_approvals: approvals,
+		open_questions: waits.questions,
+		open_approvals: waits.approvals,
 		interventions,
 		tasks_by_status: counts,
 		last_changed_at: last,
@@ -920,6 +853,14 @@ async fn card(
 		capacity_wait,
 		playbooks,
 		has_tainted_deliverables,
+	};
+	Ok(Some(Placed {
+		card,
+		root,
+		root_paused,
+		team,
+		work,
+		waits,
 	}))
 }
 

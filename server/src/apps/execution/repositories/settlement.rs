@@ -23,6 +23,7 @@ use reinhardt::query::{
 	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// The indexed columns of a stored settlement. `task_id` is the Task the
@@ -50,6 +51,15 @@ fn run_kind(disposition: &RunDisposition) -> (&'static str, Option<&'static str>
 		RunDisposition::Failed { failure } => ("failed", Some(failure.public_code())),
 	}
 }
+
+/// The `disposition_kind`s that `is_failed_settlement` calls a failed attempt.
+const FAILED_KINDS: [&str; 5] = [
+	"could_not",
+	"goal_impossible",
+	"budget_stop",
+	"orphaned_work",
+	"failed",
+];
 
 fn outcome_columns(outcome: &SettlementOutcome) -> OutcomeColumns<'_> {
 	let retry_class = match outcome.retry_class() {
@@ -356,35 +366,139 @@ pub(crate) async fn acknowledgements_for_in(
 	tx: &mut dyn TransactionExecutor,
 	settlement_id: SettlementId,
 ) -> Result<Vec<ExternalEffectAcknowledgement>> {
+	Ok(acknowledgements_of_in(tx, &[settlement_id])
+		.await?
+		.remove(&settlement_id)
+		.unwrap_or_default())
+}
+
+/// The recorded answers to the unrecorded calls of each of `settlements`.
+pub(crate) async fn acknowledgements_of_in(
+	tx: &mut dyn TransactionExecutor,
+	settlements: &[SettlementId],
+) -> Result<BTreeMap<SettlementId, Vec<ExternalEffectAcknowledgement>>> {
+	let mut answers = BTreeMap::<_, Vec<_>>::new();
+	if settlements.is_empty() {
+		return Ok(answers);
+	}
+	let known: BTreeMap<Uuid, SettlementId> =
+		settlements.iter().map(|id| (id.as_uuid(), *id)).collect();
 	let rows = native::query(
 		&Query::select()
 			.columns([
+				Alias::new("settlement_id"),
 				Alias::new("invocation_id"),
 				Alias::new("acknowledged_by"),
 				Alias::new("note"),
 				Alias::new("acknowledged_at"),
 			])
 			.from(Alias::new("execution_external_effect_acknowledgements"))
-			.and_where(Expr::col("settlement_id").eq(Expr::value(settlement_id.as_uuid())))
+			.and_where(Expr::col("settlement_id").is_in(known.keys().copied().map(Expr::value)))
 			.order_by(Alias::new("acknowledged_at"), Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_all(tx)
 	.await?;
-	let mut acks = Vec::with_capacity(rows.len());
 	for row in rows {
-		let invocation_id: Uuid = row.try_get("invocation_id")?;
-		let acknowledged_by: String = row.try_get("acknowledged_by")?;
+		let settlement: Uuid = row.try_get("settlement_id")?;
 		let note: String = row.try_get("note")?;
-		let acknowledged_at: DateTime<Utc> = row.try_get("acknowledged_at")?;
-		acks.push(ExternalEffectAcknowledgement {
-			invocation_id,
-			acknowledged_by,
-			acknowledged_at,
+		let answer = ExternalEffectAcknowledgement {
+			invocation_id: row.try_get("invocation_id")?,
+			acknowledged_by: row.try_get("acknowledged_by")?,
+			acknowledged_at: row.try_get("acknowledged_at")?,
 			note: NonEmptyReason::parse(note)?,
-		});
+		};
+		if let Some(id) = known.get(&settlement) {
+			answers.entry(*id).or_default().push(answer);
+		}
 	}
-	Ok(acks)
+	Ok(answers)
+}
+
+/// A stored settlement with the Run that settled, when a Run did.
+pub(crate) struct TaskSettlement {
+	pub(crate) run: Option<Uuid>,
+	pub(crate) record: SettlementRecord,
+}
+
+/// The latest settlement of each of `tasks`. Earlier ones stay in the database.
+pub(crate) async fn latest_of_tasks_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	tasks: &[Uuid],
+) -> Result<BTreeMap<Uuid, TaskSettlement>> {
+	if tasks.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	native::query(
+		&Query::select()
+			.distinct_on([Alias::new("task_id")])
+			.columns(["task_id", "run_id", "payload"].map(Alias::new))
+			.from(Alias::new("execution_task_settlements"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("task_id"), Order::Asc)
+			.order_by(Alias::new("settled_at"), Order::Desc)
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(tx)
+	.await?
+	.into_iter()
+	.map(|row| -> Result<(Uuid, TaskSettlement)> {
+		let payload: Value = row.try_get("payload")?;
+		Ok((
+			row.try_get("task_id")?,
+			TaskSettlement {
+				run: row.try_get("run_id")?,
+				record: serde_json::from_value(payload)?,
+			},
+		))
+	})
+	.collect()
+}
+
+/// How many attempts of a Task failed, counted per Run that settled them.
+pub(crate) struct FailedAttempts {
+	pub(crate) task: Uuid,
+	pub(crate) run: Option<Uuid>,
+	pub(crate) attempts: u64,
+}
+
+pub(crate) async fn failed_attempts_of_tasks_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	tasks: &[Uuid],
+) -> Result<Vec<FailedAttempts>> {
+	if tasks.is_empty() {
+		return Ok(Vec::new());
+	}
+	native::query(
+		&Query::select()
+			.columns(["task_id", "run_id"].map(Alias::new))
+			.expr_as(
+				reinhardt::query::Func::count(Expr::col("id").into()),
+				Alias::new("attempts"),
+			)
+			.from(Alias::new("execution_task_settlements"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("disposition_kind").is_in(FAILED_KINDS))
+			.group_by_columns(["task_id", "run_id"].map(Alias::new))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(tx)
+	.await?
+	.into_iter()
+	.map(|row| -> Result<FailedAttempts> {
+		let attempts: i64 = row.try_get("attempts")?;
+		Ok(FailedAttempts {
+			task: row.try_get("task_id")?,
+			run: row.try_get("run_id")?,
+			attempts: u64::try_from(attempts).unwrap_or_default(),
+		})
+	})
+	.collect()
 }
 
 pub(crate) async fn acknowledge_in(

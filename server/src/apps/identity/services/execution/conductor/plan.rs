@@ -11,7 +11,9 @@ mod migration;
 use super::*;
 use crate::apps::workspaces::models::Publisher;
 use crate::authorization::access::{RowVisibility, read_lookups::PlanSources};
-use aidash_application::ports::execution::{PlanActivity, PlanTaskActivity, QueueProgress};
+use aidash_application::ports::execution::{
+	PlanActivity, PlanSettlement, PlanTaskActivity, QueueProgress,
+};
 use aidash_domain::threads::playbooks::{
 	FilledSeat, PendingTask, PendingTaskStatus, PlaybookItem, PlaybookUse, PlaybookView,
 	SeatAssignment,
@@ -334,6 +336,31 @@ pub(crate) async fn stored_plan_and_subnodes(
 	Ok((state.plan, state.subnodes))
 }
 
+/// The Task Plan of a Card with every team it started.
+pub(crate) struct StoredPlan {
+	pub(crate) plan: ActivePlan,
+	/// The Subnode Thread of each plan entry.
+	pub(crate) subnodes: BTreeMap<String, Uuid>,
+	pub(crate) teams: BTreeMap<Uuid, Saved>,
+}
+
+/// Read the Task Plan on `thread` and its teams through the read's own journal
+/// cache. A Card without a plan has an empty one.
+pub(crate) async fn stored_with_teams(access: &mut Access, thread: Uuid) -> Result<StoredPlan> {
+	let (state, teams) = read_cached_teams(
+		&mut **access.tx,
+		thread,
+		&access.node_id,
+		&access.journal_cache,
+	)
+	.await?;
+	Ok(StoredPlan {
+		plan: state.plan,
+		subnodes: state.subnodes,
+		teams,
+	})
+}
+
 /// The Subnode Threads of the Task Plan on `thread`.
 pub(crate) async fn subnode_threads(
 	tx: &mut dyn TransactionExecutor,
@@ -485,6 +512,7 @@ pub(crate) async fn activity_cached(
 		wait_tasks: active_team_tasks(&state, &teams).into_iter().collect(),
 		not_started: not_started(&state),
 		tasks: task_activities(&teams, &state, now)?,
+		settlement: None,
 	}))
 }
 
@@ -838,7 +866,13 @@ async fn member_details(
 pub(crate) struct TaskPlanSnapshot {
 	playbooks: Option<PlaybookView>,
 	pub(crate) unconfirmed: bool,
-	pub(crate) settlement_rollup: aidash_domain::settlement::WorkRollupSnapshot,
+	/// Absent on an earlier revision: what had settled then is not kept, and
+	/// today's counts would misstate it.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub(crate) settlement_rollup: Option<aidash_domain::settlement::WorkRollupSnapshot>,
+	/// Absent on an earlier revision, like `settlement_rollup`.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub(crate) deliverables: Option<aidash_domain::settlement::DeliverableCounts>,
 	#[serde(flatten)]
 	fields: BTreeMap<String, Value>,
 }
@@ -898,6 +932,37 @@ impl Drop for PlanRead<'_> {
 	}
 }
 
+/// Let a read under the Conductor's lease reach the Threads of the plan's teams.
+async fn admit_subnode_threads(access: &mut Access, state: &State) -> Result<()> {
+	if !access.inherited_lease {
+		return Ok(());
+	}
+	let mut threads: Vec<Uuid> = state.subnodes.values().copied().collect();
+	for subnode in state.subnodes.values() {
+		threads.extend(super::teams::delivery_proof_threads(access, *subnode).await?);
+	}
+	if !state.subnodes.is_empty() {
+		let card_threads: Vec<Uuid> = state.subnodes.values().copied().collect();
+		let children: Vec<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
+				.and_where(
+					Expr::col("card_thread_id").is_in(card_threads.into_iter().map(Expr::value)),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **access.tx)
+		.await?;
+		threads.extend(children);
+	}
+	threads.sort_unstable();
+	threads.dedup();
+	access.context["subnode_read_threads"] = json!(threads);
+	Ok(())
+}
+
 pub(crate) async fn view_for_conductor_with_timeout(
 	access: &mut Access,
 	thread: Uuid,
@@ -918,34 +983,7 @@ pub(crate) async fn view_for_conductor_with_timeout(
 				&access.journal_cache,
 			)
 			.await?;
-			if access.inherited_lease {
-				let mut threads: Vec<Uuid> = state.subnodes.values().copied().collect();
-				for subnode in state.subnodes.values() {
-					threads.extend(super::teams::delivery_proof_threads(access, *subnode).await?);
-				}
-				if !state.subnodes.is_empty() {
-					let card_threads: Vec<Uuid> = state.subnodes.values().copied().collect();
-					let children: Vec<Uuid> = crate::database::native::query_scalar(
-						&Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("threads"))
-							.and_where(
-								Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())),
-							)
-							.and_where(
-								Expr::col("card_thread_id")
-									.is_in(card_threads.into_iter().map(Expr::value)),
-							)
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_all(&mut **access.tx)
-					.await?;
-					threads.extend(children);
-				}
-				threads.sort_unstable();
-				threads.dedup();
-				access.context["subnode_read_threads"] = json!(threads);
-			}
+			admit_subnode_threads(access, &state).await?;
 			Box::pin(view_state(access, thread, state, teams)).await
 		})
 		.await?;
@@ -1168,55 +1206,112 @@ async fn view_state(
 		projection.fields.insert("open_disputes".into(), json!([]));
 	}
 	projection.set_activity(activity);
-	let node_label = access
+	let settlement = Box::pin(settlement(access, thread, &state, &teams, owner)).await?;
+	if let Some(node) = settlement.rollup.silent_nodes.keys().next() {
+		// The Conductor's read names this Node instead of returning a partial plan.
+		silent_node.get_or_insert_with(|| node.clone());
+	}
+	projection.unconfirmed |= silent_node.is_some();
+	projection.settlement_rollup = Some(settlement.rollup);
+	projection.deliverables = Some(settlement.deliverables);
+	Ok((projection, silent_node))
+}
+
+/// The settled state of the Card's work for the viewer of `access`. The plan
+/// read and the wake both use it, so a Conductor reads the same counts in both
+/// (ADR 0253 Section 5.6).
+async fn settlement(
+	access: &mut Access,
+	thread: Uuid,
+	state: &State,
+	teams: &Teams,
+	owner: bool,
+) -> Result<PlanSettlement> {
+	use crate::apps::workspaces::repositories::{
+		card_work::{CardWork, Silence, Waits},
+		conducted, reports,
+	};
+	let mut silence = Silence::default();
+	let mut collected = None;
+	if let Some(root) = conducted::latest_root(access, thread).await?
+		&& silence.task(access, &root).await?
+	{
+		let direct = super::saved(access, thread).await?;
+		let team = direct.as_ref().and_then(|team| team.subnode).map(|id| id.0);
+		let work = CardWork::read(access, thread, &root, team).await?;
+		let waits = Waits::read(access, &root, &work).await?;
+		let card = reports::CardScope {
+			thread,
+			owner,
+			root: &root,
+			work: &work,
+			waits: &waits,
+			plan: &state.plan,
+			subnodes: &state.subnodes,
+			teams: teams
+				.iter()
+				.map(|(id, team)| (*id, team))
+				.chain(direct.as_ref().map(|team| (thread, team)))
+				.collect(),
+		};
+		collected = reports::collect(access, std::slice::from_ref(&card), reports::Detail::Counts)
+			.await?
+			.pop();
+	}
+	let collected = collected.unwrap_or_default();
+	silence.merge(&collected.silence);
+	let node = access
 		.node
 		.as_ref()
 		.map(ToString::to_string)
 		.unwrap_or_else(|| access.node_id.clone());
-	let mut rollup_items = Vec::new();
-	let mut silent_nodes = BTreeMap::new();
-	if let Some(root) =
-		crate::apps::workspaces::repositories::conducted::latest_root(access, thread).await?
-	{
-		access.begin_row();
-		let root_outcome = access.task_visible(&root).await;
-		match access.classify_row(root_outcome).await? {
-			RowVisibility::Visible => {
-				let data = crate::apps::workspaces::repositories::reports::collect_card_projection(
-					access,
-					thread,
-					root,
-					owner,
-					true,
-					false,
-					true,
-					Some((&state.plan, &state.subnodes)),
-					Some(&teams),
-				)
-				.await?;
-				rollup_items = data.items;
-				silent_nodes = data.silent_nodes;
-			}
-			RowVisibility::Hidden => {}
-			RowVisibility::Unconfirmed(node) => {
-				silent_node.get_or_insert(node.clone());
-				*silent_nodes.entry(node).or_default() += 1;
-			}
-		}
-	}
-	if let Some(node) = &silent_node {
-		silent_nodes.entry(node.clone()).or_insert(1);
-		projection.unconfirmed = true;
-	}
-	let scope = aidash_domain::settlement::ViewerProjectionScope {
-		viewer_id: access.identity.subject.clone(),
-		placement_scope: format!("node:{node_label}"),
-		policy_revision: access.snapshot.revision,
-		silent_nodes,
+	let scoped = aidash_domain::settlement::ScopedWorkProjection::new(
+		aidash_domain::settlement::ViewerProjectionScope {
+			viewer_id: access.identity.subject.clone(),
+			placement_scope: format!("node:{node}"),
+			policy_revision: access.snapshot.revision,
+			silent_nodes: silence.0,
+		},
+		collected.items,
+	)?;
+	Ok(PlanSettlement {
+		rollup: aidash_domain::settlement::build_rollup(&scoped),
+		deliverables: collected.deliverables,
+	})
+}
+
+/// [`settlement`] for the Conductor's own Run when it wakes.
+pub(crate) async fn settlement_for_conductor(
+	access: &mut Access,
+	thread: Uuid,
+) -> Result<Option<PlanSettlement>> {
+	let read = PlanRead {
+		original: access.context.clone(),
+		access,
 	};
-	let scoped = aidash_domain::settlement::ScopedWorkProjection::new(scope, rollup_items)?;
-	projection.settlement_rollup = aidash_domain::settlement::build_rollup(&scoped);
-	Ok((projection, silent_node))
+	let access = &mut *read.access;
+	run_with_read_timeout(
+		WHOLE_READ_TIMEOUT,
+		"Task Plan settlement read timed out",
+		async {
+			let (state, teams) = read_cached_teams(
+				&mut **access.tx,
+				thread,
+				&access.node_id,
+				&access.journal_cache,
+			)
+			.await?;
+			if state.plan.entries.is_empty() {
+				return Ok(None);
+			}
+			admit_subnode_threads(access, &state).await?;
+			let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
+			Box::pin(settlement(access, thread, &state, &teams, owner))
+				.await
+				.map(Some)
+		},
+	)
+	.await
 }
 
 async fn project_with_status(
@@ -1314,7 +1409,8 @@ async fn project_with_status(
 		TaskPlanSnapshot {
 			playbooks,
 			unconfirmed: silent_node.is_some(),
-			settlement_rollup: aidash_domain::settlement::WorkRollupSnapshot::default(),
+			settlement_rollup: None,
+			deliverables: None,
 			fields: serde_json::from_value(projection)?,
 		},
 		silent_node,
@@ -1358,6 +1454,33 @@ async fn visible_cards_checked(
 			owned_team = read_team(&mut **access.tx, *card).await?;
 			&owned_team
 		};
+		let sight = Box::pin(TeamSight::of(access, *card, team)).await?;
+		if let Some(node) = sight.silent.into_iter().next() {
+			silent_node.get_or_insert(node);
+		}
+		if sight.visible {
+			visible.insert(id.clone());
+		}
+	}
+	Ok(CheckedCards {
+		visible,
+		silent_node,
+	})
+}
+
+/// What a viewer who does not own the Card can tell about one team. Its Thread
+/// is checked by the caller.
+pub(crate) struct TeamSight {
+	/// Whether the viewer may see the team's work as a whole, its Work Queues
+	/// included: they can read a member's Task and the Run it works in, or a
+	/// Task given to another Node, or the team has no work yet.
+	pub(crate) visible: bool,
+	/// The Nodes that did not answer, once per member they hide.
+	pub(crate) silent: Vec<String>,
+}
+
+impl TeamSight {
+	pub(crate) async fn of(access: &mut Access, card: Uuid, team: &Saved) -> Result<Self> {
 		let member_task_ids: BTreeSet<Uuid> = team
 			.runtime
 			.members
@@ -1371,17 +1494,21 @@ async fn visible_cards_checked(
 			.values()
 			.filter_map(|member| member.run)
 			.collect();
-		let all_task_ids: Vec<Uuid> = member_task_ids
+		let all_task_ids: BTreeSet<Uuid> = member_task_ids
 			.iter()
 			.chain(node_task_ids.iter())
 			.copied()
 			.collect();
-		let task_filter = if all_task_ids.is_empty() {
-			Expr::col("thread_id").eq(Expr::value(*card))
+		// Only a team without work is judged by what else its Thread holds, so a
+		// long history of settled work costs nothing here.
+		let idle = all_task_ids.is_empty();
+		let among = |column: &'static str, ids: &BTreeSet<Uuid>| {
+			Expr::col(column).is_in(ids.iter().copied().map(Expr::value))
+		};
+		let task_filter = if idle {
+			Expr::col("thread_id").eq(Expr::value(card))
 		} else {
-			Expr::col("thread_id")
-				.eq(Expr::value(*card))
-				.or(Expr::col("id").is_in(all_task_ids.iter().copied().map(Expr::value)))
+			among("id", &all_task_ids)
 		};
 		let tasks: Vec<aidash_domain::Task> = crate::database::query_as(
 			&Query::select()
@@ -1392,22 +1519,29 @@ async fn visible_cards_checked(
 		)
 		.fetch_all(&mut **access.tx)
 		.await?;
-		let run_filter = if member_run_ids.is_empty() {
-			Expr::col("thread_id").eq(Expr::value(*card))
+		let run_filter = if idle {
+			Expr::col("thread_id").eq(Expr::value(card))
 		} else {
-			Expr::col("thread_id")
-				.eq(Expr::value(*card))
-				.or(Expr::col("id").is_in(member_run_ids.iter().copied().map(Expr::value)))
+			among("id", &member_run_ids)
 		};
-		let runs: Vec<aidash_domain::RunMetadata> = crate::database::query_as(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("task_executions"))
-				.and_where(run_filter)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut **access.tx)
-		.await?;
+		let runs: Vec<aidash_domain::RunMetadata> = if !idle && member_run_ids.is_empty() {
+			Vec::new()
+		} else {
+			crate::database::query_as(
+				&Query::select()
+					.columns(
+						crate::database::RUN_METADATA_COLUMNS
+							.iter()
+							.copied()
+							.map(Alias::new),
+					)
+					.from(Alias::new("task_executions"))
+					.and_where(run_filter)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_all(&mut **access.tx)
+			.await?
+		};
 		let checked_outcome: Result<(_, _)> = async {
 			let mut task_status = std::collections::HashMap::with_capacity(tasks.len());
 			for task in &tasks {
@@ -1426,11 +1560,10 @@ async fn visible_cards_checked(
 		.await;
 		let (task_status, run_status) = checked_outcome?;
 		let mut card_visible = false;
+		let mut silent = Vec::new();
 		let mut record = |status: &RowVisibility| match status {
 			RowVisibility::Visible => card_visible = true,
-			RowVisibility::Unconfirmed(node) => {
-				silent_node.get_or_insert_with(|| node.clone());
-			}
+			RowVisibility::Unconfirmed(node) => silent.push(node.clone()),
 			RowVisibility::Hidden => {}
 		};
 		for member in team.runtime.members.values() {
@@ -1452,14 +1585,11 @@ async fn visible_cards_checked(
 			}
 			card_visible |= tasks.is_empty() && runs.is_empty();
 		}
-		if card_visible {
-			visible.insert(id.clone());
-		}
+		Ok(Self {
+			visible: card_visible,
+			silent,
+		})
 	}
-	Ok(CheckedCards {
-		visible,
-		silent_node,
-	})
 }
 
 fn filter_plan(plan: &mut ActivePlan, visible: &BTreeSet<String>) {
@@ -3556,7 +3686,8 @@ mod tests {
 		let mut snapshot = TaskPlanSnapshot {
 			playbooks: None,
 			unconfirmed: false,
-			settlement_rollup: aidash_domain::settlement::WorkRollupSnapshot::default(),
+			settlement_rollup: None,
+			deliverables: None,
 			fields: BTreeMap::from([("plan".into(), json!(plan))]),
 		};
 		snapshot.set_activity(activity);
@@ -3566,6 +3697,9 @@ mod tests {
 		assert_eq!(activity.len(), 1);
 		assert_eq!(activity[0]["task"], "shared");
 		assert_eq!(activity[0]["last_change_seconds_ago"], 12);
+		// An earlier revision gives no counts rather than zeros.
+		assert!(response.get("settlement_rollup").is_none());
+		assert!(response.get("deliverables").is_none());
 	}
 
 	#[test]

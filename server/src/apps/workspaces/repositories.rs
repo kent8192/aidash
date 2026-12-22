@@ -2,6 +2,7 @@
 pub(crate) mod attachment_backfill;
 pub(crate) mod conversations;
 
+pub(crate) mod card_work;
 pub(crate) mod channels;
 pub(crate) mod citations;
 pub mod corrections;

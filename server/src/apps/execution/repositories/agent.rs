@@ -952,6 +952,22 @@ impl ExecutionHome for NativeHome {
 		}))
 	}
 
+	async fn plan_settlement(
+		&self,
+	) -> Result<Option<aidash_application::ports::execution::PlanSettlement>> {
+		if self.0.run.agent_id != aidash_domain::tool::conductor::ID {
+			return Ok(None);
+		}
+		let authority =
+			self.0
+				.authority
+				.as_ref()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))?;
+		Ok(authority.plan_settlement(self.0.run.thread_id).await?)
+	}
+
 	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
 		let authority = self
 			.0

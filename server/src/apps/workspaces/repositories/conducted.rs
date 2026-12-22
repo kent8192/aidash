@@ -14,6 +14,7 @@ use aidash_domain::{
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(crate) async fn latest_root(access: &mut Access, id: Uuid) -> Result<Option<Task>> {
@@ -29,6 +30,33 @@ pub(crate) async fn latest_root(access: &mut Access, id: Uuid) -> Result<Option<
 	crate::database::query_as(&sql)
 		.fetch_optional(&mut **access.tx)
 		.await
+}
+
+/// [`latest_root`] of each of `threads`.
+pub(super) async fn latest_roots(
+	access: &mut Access,
+	threads: &[Uuid],
+) -> Result<BTreeMap<Uuid, Task>> {
+	if threads.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	let sql = Query::select()
+		.distinct_on([Alias::new("thread_id")])
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)))
+		.and_where(Expr::col("parent_id").is_null())
+		.order_by(Alias::new("thread_id"), Order::Asc)
+		.order_by(Alias::new("created_at"), Order::Desc)
+		.order_by(Alias::new("id"), Order::Desc)
+		.to_string(PostgresQueryBuilder);
+	let roots: Vec<Task> = crate::database::query_as(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	Ok(roots
+		.into_iter()
+		.map(|root| (root.thread_id, root))
+		.collect())
 }
 
 async fn reference(access: &mut Access, thread: &Thread, number: i64) -> Result<Reference> {

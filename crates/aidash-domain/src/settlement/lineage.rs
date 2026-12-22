@@ -945,6 +945,42 @@ impl LineageGraph {
 			.collect()
 	}
 
+	/// The work a report marks as tainted: whoever took a tainted input without
+	/// a waiver, and whoever made an output that is wrong itself. A producer that
+	/// recorded no inputs is also marked when its output was made from a tainted
+	/// one; with inputs on record, its own waivers decide.
+	pub fn tainted_work(&self) -> BTreeSet<String> {
+		let mut work = self.affected_consumers();
+		if self.taints.is_empty() {
+			return work;
+		}
+		let direct = self.tainted_deliverables();
+		let consumers: BTreeSet<&str> = self
+			.consumptions
+			.iter()
+			.map(|input| input.consumer_task.as_str())
+			.collect();
+		for (id, output) in &self.produced {
+			let producer = output.producer_task();
+			if direct.contains(id)
+				|| (!consumers.contains(producer)
+					&& !self.upstream_closure(*id).is_disjoint(&direct))
+			{
+				work.insert(producer.to_owned());
+			}
+		}
+		work
+	}
+
+	/// Whether a confirmed taint is on `id` or on something it was made from.
+	pub fn is_tainted(&self, id: DeliverableId) -> bool {
+		!self.taints.is_empty()
+			&& self
+				.taints
+				.values()
+				.any(|record| self.reaches(record.taint_id, id))
+	}
+
 	/// What `attempt` produced, in generation order.
 	pub fn produced_by(&self, attempt: AttemptId) -> Vec<&ProducedDeliverable> {
 		let mut made: Vec<_> = self

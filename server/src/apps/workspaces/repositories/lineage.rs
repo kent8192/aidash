@@ -87,6 +87,82 @@ pub(crate) async fn root_task_id_of_thread_in(
 	.await
 }
 
+/// The Root Task whose log holds the lineage of each of `threads`: a Thread's
+/// first Root, however many it has had since.
+pub(crate) async fn lineage_roots_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	threads: &[Uuid],
+) -> Result<BTreeMap<Uuid, Uuid>> {
+	if threads.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	let rows = native::query(
+		&Query::select()
+			.distinct_on([Alias::new("thread_id")])
+			.columns(["thread_id", "id"].map(Alias::new))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("parent_id").is_null())
+			.order_by(Alias::new("thread_id"), Order::Asc)
+			.order_by(Alias::new("created_at"), Order::Asc)
+			.order_by(Alias::new("id"), Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(tx)
+	.await?;
+	let mut roots = BTreeMap::new();
+	for row in rows {
+		roots.insert(row.try_get("thread_id")?, row.try_get("id")?);
+	}
+	Ok(roots)
+}
+
+/// How many Deliverables each worker made under each of `roots`, without
+/// replaying their logs.
+pub(crate) async fn produced_counts_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	roots: &[Uuid],
+) -> Result<BTreeMap<Uuid, BTreeMap<String, u64>>> {
+	if roots.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	let rows = native::query(
+		&Query::select()
+			.column(Alias::new("root_task_id"))
+			.expr_as(
+				Expr::cust("payload->>'producer_task'"),
+				Alias::new("producer"),
+			)
+			.expr_as(
+				reinhardt::query::Func::count(Expr::col("id").into()),
+				Alias::new("made"),
+			)
+			.from(Alias::new("workspace_deliverable_lineage_events"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("event_kind").eq(Expr::value(KIND_PRODUCED)))
+			.and_where(Expr::col("root_task_id").is_in(roots.iter().copied().map(Expr::value)))
+			.group_by_columns(["root_task_id", "producer"].map(Alias::new))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(tx)
+	.await?;
+	let mut counts = BTreeMap::<Uuid, BTreeMap<String, u64>>::new();
+	for row in rows {
+		let made: i64 = row.try_get("made")?;
+		counts
+			.entry(row.try_get("root_task_id")?)
+			.or_default()
+			.insert(
+				row.try_get("producer")?,
+				u64::try_from(made).unwrap_or_default(),
+			);
+	}
+	Ok(counts)
+}
+
 /// Follow `card_thread_id` links up to the owning Root Card Thread, then return
 /// its Root Task ID. Works for both Root Card Threads and Subnode Threads.
 pub(crate) async fn owning_root_task_id_of_thread_in(

@@ -125,6 +125,8 @@ struct State {
 	/// The Task Plan activity the store reports for a Conductor Run.
 	held_work_revision: Mutex<Option<u64>>,
 	plan_activity: Mutex<Option<aidash_application::ports::execution::PlanActivity>>,
+	/// What the Home says has settled in the Conductor's Task Plan.
+	plan_settlement: Mutex<Option<aidash_application::ports::execution::PlanSettlement>>,
 	/// How many older events the store left out of `workspace_events`.
 	events_dropped: AtomicU64,
 	owned_tasks_pending: AtomicBool,
@@ -968,6 +970,11 @@ impl ExecutionHome for Backend {
 	}
 	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
 		Ok(self.0.node_handoff_origin.clone())
+	}
+	async fn plan_settlement(
+		&self,
+	) -> Result<Option<aidash_application::ports::execution::PlanSettlement>> {
+		Ok(self.0.plan_settlement.lock().unwrap().clone())
 	}
 	async fn task(&self) -> Result<Task> {
 		self.record("home.task");
@@ -1938,6 +1945,7 @@ fn fixture() -> Fixture {
 		workspace_events: Mutex::new(vec![]),
 		held_work_revision: Mutex::new(None),
 		plan_activity: Mutex::new(None),
+		plan_settlement: Mutex::new(None),
 		events_dropped: AtomicU64::new(0),
 		owned_tasks_pending: AtomicBool::new(false),
 		token,
@@ -6846,6 +6854,70 @@ async fn a_completion_refused_for_children_sleeps_only_as_long_as_something_can_
 	assert!(*wake_at <= chrono::Utc::now() + chrono::Duration::seconds(seconds));
 }
 
+/// A wake says what has settled under the names `task_plan_read` gives it (ADR
+/// 0253 Section 5.6).
+#[rstest]
+#[tokio::test]
+async fn a_wake_carries_what_has_settled_in_the_plan(mut fixture: Fixture) {
+	use aidash_domain::settlement::{DeliverableCounts, WorkRollupSnapshot};
+
+	let wait = Scripted::new(
+		ToolSpec {
+			name: "workspace_wait".into(),
+			description: "Wait".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"workspace_wait",
+	);
+	*wait.outputs.lock().unwrap() = [json!({"wait_seconds":300})].into();
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.custom.insert("workspace_wait".into(), wait);
+	state.workspace_events.lock().unwrap().push(ThreadEvent {
+		thread_id: None,
+		completion_message_id: None,
+		generation: 42,
+		task_id: Uuid::new_v4(),
+		status: "FAILED".into(),
+		outcome: None,
+		outcome_reason: None,
+		duty_event: None,
+	});
+	*state.plan_activity.lock().unwrap() = Some(plan_activity(vec![], vec![]));
+	*state.plan_settlement.lock().unwrap() =
+		Some(aidash_application::ports::execution::PlanSettlement {
+			rollup: WorkRollupSnapshot {
+				total: 3,
+				failed: 1,
+				..Default::default()
+			},
+			deliverables: DeliverableCounts {
+				produced: 2,
+				tainted: 1,
+			},
+		});
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "workspace_wait", json!({}))],
+	);
+	for _ in 0..3 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	let plan = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { result, .. } if result["reason"] == "thread_event" => {
+				Some(result["task_plan"].clone())
+			}
+			_ => None,
+		})
+		.expect("the wake result");
+	assert_eq!(plan["settlement_rollup"]["total"], 3);
+	assert_eq!(plan["settlement_rollup"]["failed"], 1);
+	assert_eq!(plan["deliverables"], json!({"produced":2,"tainted":1}));
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
@@ -10010,6 +10082,7 @@ fn plan_activity(
 		wait_tasks,
 		not_started: not_started.into_iter().map(str::to_owned).collect(),
 		tasks: vec![],
+		settlement: None,
 	}
 }
 

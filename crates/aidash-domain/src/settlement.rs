@@ -42,9 +42,11 @@ pub use record::{
 	TerminalTargetState, TerminalTransition, UnrecordedCallRecord, acknowledged_calls,
 };
 pub use reporting::{
-	CurrentWorkState, KanbanColumnCounts, QueueOutcomeCounts, ReportSnapshot, ScopedWorkProjection,
-	StoppedWorkSummary, ViewerProjectionScope, WorkItemRollupInput, WorkRollupSnapshot,
-	build_report_snapshot, build_rollup, current_state_from_queue_item,
-	current_state_from_task_and_settlement, is_failed_settlement, settlement_failure_public_code,
+	CurrentWorkState, DeliverableCounts, EndedCardHistory, FailedWorkSummary, JudgmentRef,
+	KanbanColumnCounts, QueueOutcomeCounts, ReportSnapshot, ScopedWorkProjection,
+	SettledDisposition, SettledOutcomeCounts, SettlementFacts, StopReason, StoppedCardSummary,
+	ViewerProjectionScope, WorkItemRollupInput, WorkRollupSnapshot, build_rollup,
+	current_state_from_queue_item, current_state_from_task_and_settlement,
+	current_state_of_running_item, is_failed_settlement, settlement_failure_public_code,
 	summarize_queue_items,
 };
