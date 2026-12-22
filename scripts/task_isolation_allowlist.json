@@ -27,6 +27,86 @@
       "reason": "Shared TaskGroup JoinSet and spawn_isolated implementation (ADR 0234)."
     },
     {
+      "path": "enterprise/infra/gcp/observer/src/main.rs",
+      "site": "begin",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/access.rs",
+      "site": "impl Access::commit_read_membership",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/access.rs",
+      "site": "impl Access::complete",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/access.rs",
+      "site": "impl Access::under_lease_on",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/access/auxiliary.rs",
+      "site": "commit_batch",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/credential_cells.rs",
+      "site": "impl Routes::lock_maximum_placement",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated with Cross-Cell coordinator in Stack PR 7."
+    },
+    {
+      "path": "server/src/apps/identity/services/credential_cells.rs",
+      "site": "impl Routes::prepare_maximum",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated with Cross-Cell coordinator in Stack PR 7."
+    },
+    {
+      "path": "server/src/apps/identity/services/identity.rs",
+      "site": "impl SubjectIdentity::lock_on_copy",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/node_purge/copy.rs",
+      "site": "check",
+      "kind": "tx-owner",
+      "count": 5,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/database/limits.rs",
+      "site": "impl Bounded::start",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "The database adapter's own BEGIN, behind every transaction owner (ADR 0234)."
+    },
+    {
       "path": "server/src/database/provider_io.rs",
       "site": "run_root",
       "kind": "outside-tx-root",
@@ -1318,7 +1398,7 @@
       "path": "server/src/apps/execution/repositories/egress/attachment.rs",
       "site": "authorize",
       "kind": "tx-owner",
-      "count": 2,
+      "count": 3,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
@@ -3342,7 +3422,7 @@
       "path": "server/src/apps/identity/services/credential_cells.rs",
       "site": "impl Routes::issuer",
       "kind": "tx-owner",
-      "count": 2,
+      "count": 3,
       "stage": "PR 7",
       "reason": "Provisional baseline; migrated with Cross-Cell coordinator in Stack PR 7."
     },
@@ -3614,7 +3694,7 @@
       "path": "server/src/apps/identity/services/node_purge/copy/shared.rs",
       "site": "refresh",
       "kind": "tx-owner",
-      "count": 1,
+      "count": 2,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },

@@ -2116,7 +2116,7 @@ TASK_ISOLATION_KINDS = frozenset(
 )
 TASK_ISOLATION_PREFILTER = re.compile(
     r"select|join|FuturesUnordered|FuturesOrdered|buffered|buffer_unordered"
-    r"|for_each_concurrent|spawn|JoinSet|Handle|with_root|begin|allow-same-task-mux"
+    r"|for_each_concurrent|spawn|JoinSet|Handle|with_root|begin|serializable_in_cell|allow-same-task-mux"
 )
 TASK_MUX_RE = re.compile(
     r"\btokio\s*::\s*(?:select|join|try_join)\s*!"
@@ -2127,10 +2127,17 @@ TASK_MUX_RE = re.compile(
     r"|\b(?:FuturesUnordered|FuturesOrdered)\b"
     r"|\.\s*(?:buffered|buffer_unordered|for_each_concurrent|try_for_each_concurrent)\s*\("
 )
-TASK_RAW_SPAWN_RE = re.compile(
-    r"\btokio\s*::\s*(?:task\s*::\s*)?spawn\s*\("
-    r"|\b(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*(?:(?:try_)?current\s*\(\s*\)\s*\.\s*)?spawn\s*\("
-    r"|\bJoinSet\s*::\s*spawn\s*\("
+# The open parenthesis of a call, after optional type arguments.
+_TASK_CALL_RE = r"\s*(?:::\s*<[^;{}]*?>\s*)?\("
+_TASK_SPAWN_NAME_RE = r"spawn(?:_local)?(?:_on)?"
+_TASK_SPAWN_RE = _TASK_SPAWN_NAME_RE + _TASK_CALL_RE
+# `JoinSet` and `Handle` stand for every local name of the two types: see
+# `_task_type_re`.
+TASK_RAW_SPAWN_RE = (
+    r"\btokio\s*::\s*(?:task\s*::\s*)?" + _TASK_SPAWN_RE
+    + r"|\b(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*(?:(?:try_)?current\s*\(\s*\)\s*\.\s*)?"
+    + _TASK_SPAWN_RE
+    + r"|\bJoinSet\s*(?:::\s*<[^;{}]*?>\s*)?::\s*" + _TASK_SPAWN_RE
 )
 _TASK_BORROW_RE = r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?"
 _TASK_LOCK_WRAPPER_RE = (
@@ -2148,17 +2155,20 @@ _TASK_GUARD_STEP_RE = (
     r"|\?"
     r")"
 )
-TASK_JOINSET_BIND_RE = re.compile(
+_TASK_PATH_RE = r"(?:\w+\s*::\s*)*"
+TASK_JOINSET_BIND_RE = (
     r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*"
     + _TASK_LOCK_NEW_RE
-    + r"(?:tokio\s*::\s*task\s*::\s*)?JoinSet\s*::"
+    + _TASK_PATH_RE
+    + r"JoinSet\s*::"
     r"|\b([a-zA-Z_]\w*)\s*:\s*"
     + _TASK_BORROW_RE
     + _TASK_LOCK_WRAPPER_RE
     + _TASK_BORROW_RE
-    + r"(?:tokio\s*::\s*task\s*::\s*)?JoinSet\b"
+    + _TASK_PATH_RE
+    + r"JoinSet\b"
 )
-TASK_HANDLE_BIND_RE = re.compile(
+TASK_HANDLE_BIND_RE = (
     r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*"
     + _TASK_LOCK_NEW_RE
     + r"(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*(?:try_)?current\s*\("
@@ -2169,22 +2179,47 @@ TASK_HANDLE_BIND_RE = re.compile(
     + _TASK_BORROW_RE
     + r"(?:tokio\s*::\s*runtime\s*::\s*)?Handle\b"
 )
+TASK_TYPE_ALIAS_RE = re.compile(
+    r"\btype\s+(\w+)\s*(?:<[^=;]*>)?\s*=\s*" + _TASK_PATH_RE + r"(JoinSet|Handle)\b"
+)
 TASK_OUTSIDE_TX_ROOT_RE = re.compile(r"\bOutsideTx\s*::\s*with_root\b")
 # Every mention but its definition: a call may carry type arguments, or the
 # function may be passed on as a value.
 TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\btry_spawn_independent_root\b")
-_TASK_BEGIN_RE = r"\s*\.\s*begin(?:_serializable|_with_isolation)?\s*\("
+# Names that only a pool or a connection has: they open a transaction whatever
+# the receiver is called. The bare `begin` is also the name of ports, progress
+# reports and uploads, so it needs a receiver known to be a pool.
+#
+# Text matching knows a receiver by its name, or by how this file binds it. It
+# cannot see a pool that comes from another file under another name (a function,
+# a struct field, a closure parameter without a type), nor one that a macro
+# builds. `Pool::scoped`, `atomic` and `atomic_in_cell` close what they open and
+# are not owners.
+_TASK_BEGIN_NAMES_RE = (
+    r"(?:begin_serializable|begin_with_isolation|begin_audit|begin_under_lease"
+    r"|begin_in_cell|serializable_in_cell)"
+)
+_TASK_BEGIN_RE = r"\s*\.\s*begin\s*\("
 TASK_TX_OWNER_RE = re.compile(
-    r"\b(?:[a-zA-Z_]\w*_pool|pool|connection|conn)\s*\.\s*begin(?:_serializable|_with_isolation)?\s*\("
-    r"|\bself\s*\.\s*begin(?:_serializable|_with_isolation)?\s*\((?:[^,()]|\([^()]*\))*\)"
-    r"|\.\s*connection\s*\(\s*\)\s*\.\s*begin(?:_with_isolation)?\s*\("
+    r"\b(?:[a-zA-Z_]\w*_pool|pool|connection|conn)\s*\.\s*begin\s*\("
+    r"|(?:\b\w+\s*)?\.\s*" + _TASK_BEGIN_NAMES_RE + r"\s*\("
+    r"|\bself\s*\.\s*begin\s*\((?:[^,()]|\([^()]*\))*\)"
+    r"|\.\s*connection\s*\(\s*\)\s*\.\s*begin\s*\("
     r"|\b(?:NativeAccess|Access|Lease)\s*::\s*begin\w*\s*\("
 )
-# A pool under another name: a local bound to a pool, or a `Pool` parameter or field.
+# A pool under another name: a local bound to a pool or to `Pool::...(...)`, or a
+# `Pool` parameter or field.
 TASK_POOL_BIND_RE = re.compile(
     r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*&?\s*(?:mut\s+)?[\w.]*\b(?:\w+_)?pool"
-    r"(?:\s*\.\s*clone\s*\(\s*\))?\s*;"
-    r"|\b([a-zA-Z_]\w*)\s*:\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?(?:\w+\s*::\s*)*Pool\b"
+    r"(?:\s*\(\s*\))?(?:\s*\.\s*(?:await|clone\s*\(\s*\))|\s*\?)*\s*;"
+    r"|\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*" + _TASK_PATH_RE + r"Pool\s*::\s*\w+\s*\("
+    r"|\b([a-zA-Z_]\w*)\s*:\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?" + _TASK_PATH_RE + r"Pool\b"
+)
+# A function or closure of this file that returns a pool: its name.
+TASK_POOL_FN_RE = re.compile(
+    r"(?:\bfn\s+(\w+)\s*(?:<[^(){}]*>)?\s*\([^{};]*\)"
+    r"|\blet\s+(\w+)\s*=\s*(?:async\s+)?(?:move\s+)?\|[^|]*\|)"
+    r"\s*->\s*(?:" + _TASK_PATH_RE + r"(?:Result|Option)\s*<\s*)?" + _TASK_PATH_RE + r"Pool\b"
 )
 TASK_USE_RE = re.compile(r"\b(pub(?:\s*\([^)]*\))?\s+)?use\s+(?:::\s*)?([^;]+);")
 TASK_MUX_MACROS = frozenset({"select", "join", "try_join"})
@@ -2430,7 +2465,7 @@ def _task_isolation_import_hits(wo):
     `use tokio::spawn;` and `use tokio::select as race;` leave no path at the
     call for the plain patterns to match. An alias or a re-export of the
     independent root is refused where it is declared, because later uses would
-    not name it.
+    not name it. An alias that another file re-exports is not followed.
     """
     hits, use_spans = [], []
     macros, functions, spawns, spawn_modules = set(), set(), set(), set()
@@ -2440,7 +2475,7 @@ def _task_isolation_import_hits(wo):
             item = path[-1]
             if item == "try_spawn_independent_root" and (statement.group(1) or local != item):
                 hits.append(("independent-root", statement.start(), f"use {item} as {local}"))
-            if path in (("tokio", "spawn"), ("tokio", "task", "spawn")):
+            if path[0] == "tokio" and re.fullmatch(_TASK_SPAWN_NAME_RE, item):
                 spawns.add(local)
             elif path == ("tokio", "task") or (path == ("tokio",) and local != "tokio"):
                 spawn_modules.add(local)
@@ -2453,15 +2488,36 @@ def _task_isolation_import_hits(wo):
                     functions.add(local)
     for kind, names, pattern in (
         ("mux", macros, r"(?<![:\w])(?:{})\s*!"),
-        ("mux", functions, r"(?<![:\w.])(?:{})\s*(?:::\s*<[^()]*>\s*)?\("),
-        ("raw-spawn", spawns, r"(?<![:\w.])(?<!fn\s)(?:{})\s*(?:::\s*<[^()]*>\s*)?\("),
-        ("raw-spawn", spawn_modules, r"(?<![:\w.])(?:{})\s*::\s*spawn\s*\("),
+        ("mux", functions, r"(?<![:\w.])(?:{})" + _TASK_CALL_RE),
+        ("raw-spawn", spawns, r"(?<![:\w.])(?<!fn\s)(?:{})" + _TASK_CALL_RE),
+        ("raw-spawn", spawn_modules, r"(?<![:\w.])(?:{})\s*::\s*" + _TASK_SPAWN_RE),
     ):
         if names:
-            call = re.compile(pattern.format("|".join(sorted(map(re.escape, names)))))
+            call = re.compile(pattern.replace("{}", "|".join(sorted(map(re.escape, names))), 1))
             for match in call.finditer(wo):
                 hits.append((kind, match.start(), re.sub(r"\s+", " ", match.group(0))))
     return hits, use_spans
+
+
+def _task_type_re(pattern, wo):
+    """Compile `pattern` with `JoinSet` and `Handle` matching their local names too.
+
+    A name comes from an import alias or a `type` alias of this file.
+    """
+    names = {"JoinSet": {"JoinSet"}, "Handle": {"Handle"}}
+    for statement in TASK_USE_RE.finditer(wo):
+        for path, local in _expand_use_tree(statement.group(2)):
+            if path[0] == "tokio" and path[-1] in names and local != "_":
+                names[path[-1]].add(local)
+    for alias in TASK_TYPE_ALIAS_RE.finditer(wo):
+        names[alias.group(2)].add(alias.group(1))
+    return re.compile(
+        re.sub(
+            "JoinSet|Handle",
+            lambda name: "(?:" + "|".join(sorted(map(re.escape, names[name.group(0)]))) + ")",
+            pattern,
+        )
+    )
 
 
 def _scan_task_isolation_hits(wo):
@@ -2470,17 +2526,17 @@ def _scan_task_isolation_hits(wo):
     for match in TASK_MUX_RE.finditer(wo):
         raw_hits.append(("mux", match.start(), re.sub(r"\s+", " ", match.group(0))))
     spawn_ends = set()
-    for match in TASK_RAW_SPAWN_RE.finditer(wo):
+    for match in _task_type_re(TASK_RAW_SPAWN_RE, wo).finditer(wo):
         spawn_ends.add(match.end())
         raw_hits.append(("raw-spawn", match.start(), re.sub(r"\s+", " ", match.group(0))))
     bound_vars = {
         m.group(1) or m.group(2)
-        for m in TASK_JOINSET_BIND_RE.finditer(wo)
+        for m in _task_type_re(TASK_JOINSET_BIND_RE, wo).finditer(wo)
         if (m.group(1) or m.group(2))
     }
     bound_vars |= {
         next(g for g in m.groups() if g)
-        for m in TASK_HANDLE_BIND_RE.finditer(wo)
+        for m in _task_type_re(TASK_HANDLE_BIND_RE, wo).finditer(wo)
     }
     if bound_vars:
         # Handle `var.spawn(...)`, `self.field.spawn(...)`, and locked/borrowed
@@ -2490,7 +2546,8 @@ def _scan_task_isolation_hits(wo):
             + "|".join(sorted(map(re.escape, bound_vars)))
             + r")(?:"
             + _TASK_GUARD_STEP_RE
-            + r")*\s*\.\s*spawn\s*\("
+            + r")*\s*\.\s*"
+            + _TASK_SPAWN_RE
         )
         for match in var_re.finditer(wo):
             if match.end() not in spawn_ends:
@@ -2505,7 +2562,15 @@ def _scan_task_isolation_hits(wo):
     for match in TASK_TX_OWNER_RE.finditer(wo):
         begin_ends.add(match.end())
         raw_hits.append(("tx-owner", match.start(), re.sub(r"\s+", " ", match.group(0))))
-    pools = {m.group(1) or m.group(2) for m in TASK_POOL_BIND_RE.finditer(wo)}
+    pools = {next(g for g in m.groups() if g) for m in TASK_POOL_BIND_RE.finditer(wo)}
+    pool_fns = {m.group(1) or m.group(2) for m in TASK_POOL_FN_RE.finditer(wo)}
+    if pool_fns:
+        from_fn = re.compile(
+            r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*[\w.:\s]*\b(?:"
+            + "|".join(sorted(map(re.escape, pool_fns)))
+            + r")\s*\("
+        )
+        pools |= {m.group(1) for m in from_fn.finditer(wo)}
     if pools:
         begin_re = re.compile(
             r"\b(?:self\s*\.\s*)?(?:" + "|".join(sorted(map(re.escape, pools))) + r")" + _TASK_BEGIN_RE

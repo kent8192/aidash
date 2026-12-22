@@ -1920,6 +1920,79 @@ class TaskIsolationTests(unittest.TestCase):
         self.assertIn("forbidden mux (tokio::select!) at impl S::other_fn outside approved sites", joined)
         self.assertIn("allow-same-task-mux comment alone cannot approve unallowlisted mux site at impl S::other_fn", joined)
 
+    def test_rejects_every_pool_opening_name_and_pools_from_functions(self):
+        # The shape of node_purge/copy.rs, plus each name of `Pool` that opens.
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/copy.rs",
+            "async fn check() -> Result<()> {\n"
+            "  let open = async |url: &str| -> Result<Pool> { connect(url).await };\n"
+            "  let source = open(&source).await?;\n"
+            "  let target = open(&target).await?;\n"
+            "  let mut left = source.begin_serializable(&scope).await?;\n"
+            "  let mut right = target.serializable_in_cell(&scope).await?;\n"
+            "  let mut activate = target.begin(&scope).await?;\n"
+            "  let cell = self.control(&owner).await?;\n"
+            "  let mut third = cell.begin(&scope).await?;\n"
+            "  let made = native::Pool::from(driver);\n"
+            "  let mut fourth = made.begin(&scope).await?;\n"
+            "  let lent = store.work_pool();\n"
+            "  let mut fifth = lent.begin(&scope).await?;\n"
+            "  anything().begin_audit(&scope).await?;\n"
+            "  anything.begin_under_lease(&scope).await?;\n"
+            "  self.stores\n"
+            "    .home\n"
+            "    .begin_in_cell(&scope).await?;\n"
+            "  database.begin_with_isolation(level).await?;\n"
+            "}\n"
+            "impl Routes {\n"
+            "  pub async fn control(&self, owner: &Placement) -> Result<Pool> { todo!() }\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/ports.rs",
+            "pub async fn begin_in_cell(repository: &dyn Repository) {\n"
+            "  let mut unit = repository.begin().await;\n"
+            "  progress.begin(3);\n"
+            "}\n",
+        )
+        joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
+        for line in (5, 6, 7, 9, 11, 13, 14, 15, 17, 19):
+            self.assertIn(f"copy.rs:{line}: forbidden tx-owner", joined)
+        self.assertEqual(joined.count("forbidden tx-owner"), 10)
+        self.assertNotIn("ports.rs", joined)
+
+    def test_rejects_spawns_through_type_aliases_and_type_arguments(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-runtime/src/aliased.rs",
+            "use tokio::task::JoinSet as Jobs;\n"
+            "use tokio::runtime::Handle as Runtime;\n"
+            "use tokio::task::{self, spawn_local as here};\n"
+            "type Children = tokio::task::JoinSet<()>;\n"
+            "async fn run(jobs: &mut Jobs<()>, runtime: &Runtime, children: &mut Children) {\n"
+            "  jobs.spawn(async {});\n"
+            "  runtime.spawn(async {});\n"
+            "  children.spawn(async {});\n"
+            "  tokio::spawn::<_>(async {});\n"
+            "  tokio::task::spawn::<Boxed<()>>(async {});\n"
+            "  jobs.spawn::<Boxed<()>>(async {});\n"
+            "  Runtime::current().spawn::<_>(async {});\n"
+            "  task::spawn_local(async {});\n"
+            "  here(async {});\n"
+            "  jobs.spawn_on(async {}, runtime);\n"
+            "  let mut own = task::JoinSet::<()>::new();\n"
+            "  own.spawn(async {});\n"
+            "  tokio::task::spawn_blocking::<_, ()>(|| ()).await;\n"
+            "}\n",
+        )
+        joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
+        for line in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17):
+            self.assertIn(f"aliased.rs:{line}: forbidden raw-spawn", joined)
+        self.assertEqual(joined.count("forbidden raw-spawn"), 11)
+
     def test_rejects_locked_and_borrowed_joinset_field_spawns(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
