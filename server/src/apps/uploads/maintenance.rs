@@ -3,6 +3,10 @@
 //! an abandoned upload stops counting against Tenant storage. It also resumes
 //! the assembly of every fully received upload no assembly finished, such as
 //! one whose replica stopped while it copied.
+//!
+//! Expired blob reservations are released by a loop of their own ([`release`]),
+//! because that one deletes objects and the sweeps here must not wait for the
+//! object store.
 use super::repository::{UPLOADS, col, idle};
 use crate::{Result, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -19,19 +23,50 @@ const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 /// Uploads removed per statement, so one sweep never holds a long lock.
 const BATCH: u64 = 256;
-/// Expired uploads are swept at this interval once their transfers end.
+/// Both loops run at this interval. Expired uploads are swept once their
+/// transfers end.
 const SWEEP: Duration = Duration::from_secs(60);
+/// How long after its start one page of expired reservations may still start to
+/// delete an object. The next page is released after that.
+const DELETES: Duration = Duration::from_secs(60);
 
-pub(crate) async fn run(
+/// Releases expired blob reservations, every page of them in one pass: a
+/// writer that gives up expires a whole chunk at once, far more than one page.
+pub(crate) async fn release(
 	store: Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<()> {
 	let mut after = None;
 	while !*stopping.borrow() {
-		match store.capabilities.reap_transfers(&store.pool, after).await {
-			Ok(next) => after = next,
-			Err(error) => tracing::warn!(%error, "expired blob transfer sweep failed"),
+		loop {
+			match store
+				.capabilities
+				.reap_transfers(&store.pool, after, DELETES)
+				.await
+			{
+				Ok(next) => after = next,
+				Err(error) => {
+					tracing::warn!(%error, "expired blob transfer sweep failed");
+					break;
+				}
+			}
+			if after.is_none() || *stopping.borrow() {
+				break;
+			}
 		}
+		tokio::select! {
+			_ = stopping.changed() => {},
+			_ = tokio::time::sleep(SWEEP) => {},
+		}
+	}
+	Ok(())
+}
+
+pub(crate) async fn run(
+	store: Store,
+	mut stopping: tokio::sync::watch::Receiver<bool>,
+) -> crate::Result<()> {
+	while !*stopping.borrow() {
 		if let Err(error) = sweep(&store).await {
 			tracing::warn!(%error, "expired upload sweep failed");
 		}

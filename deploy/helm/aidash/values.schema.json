@@ -710,7 +710,7 @@
     },
     "role": {
       "type": "object",
-      "required": ["replicas", "resources"],
+      "required": ["replicas", "resources", "archiveSpool"],
       "properties": {
         "serviceAccount": {
           "type": "object",
@@ -725,6 +725,17 @@
         },
         "existingSecret": { "type": "string" },
         "replicas": { "type": "integer", "minimum": 0 },
+        "archiveSpool": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sizeLimit"],
+          "properties": {
+            "sizeLimit": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"
+            }
+          }
+        },
         "resources": { "type": "object", "required": ["requests", "limits"] }
       }
     }

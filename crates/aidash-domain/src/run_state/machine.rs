@@ -1450,7 +1450,7 @@ fn apply_enter_settle(
 			"the Run was cancelled before it ended".into(),
 		));
 	}
-	let resume = slot.state.clone().resume()?;
+	let resume = slot.state.clone().before_settle()?;
 	slot.state = RunState::Waiting(Box::new(WaitingState::Settle { request_id, resume }));
 	slot.causes.wait(
 		WaitKind::Settle,

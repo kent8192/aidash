@@ -522,11 +522,12 @@ impl PilotCard {
 		for (table, columns, values) in [
 			(
 				"core_blobs",
-				&["tenant", "digest", "size"][..],
+				&["tenant", "digest", "size", "storage_generation"][..],
 				vec![
 					reinhardt::query::Value::from(tenant.clone()),
 					stored.digest.to_string().into(),
 					(stored.size as i64).into(),
+					1_i64.into(),
 				],
 			),
 			(

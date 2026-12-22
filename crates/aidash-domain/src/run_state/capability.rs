@@ -203,7 +203,7 @@ impl RecoveryState {
 }
 impl RunState {
 	/// Every `ToolCallState` a suspended or running state continues from.
-	fn tool_states(&self) -> Option<&ToolCallState> {
+	pub(super) fn tool_states(&self) -> Option<&ToolCallState> {
 		match self {
 			Self::ToolCall(s) => Some(s),
 			Self::Waiting(wait) => match wait.as_ref() {

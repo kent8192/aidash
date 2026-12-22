@@ -1176,6 +1176,8 @@ mod tests {
 				drive_versions: vec![],
 				outside_versions: vec![],
 			},
+			fold: None,
+			external_agent_signal: None,
 		};
 		crate::database::native::query(
 			&Query::insert()

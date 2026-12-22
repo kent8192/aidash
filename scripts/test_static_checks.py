@@ -286,6 +286,17 @@ class LifecycleSeamTests(unittest.TestCase):
         self.assertIn("store.rs:3: do not update `execution_task_layers.has_volume`", text)
         self.assertIn("`execution_task_pods.ready` in SQL", text)
 
+    def test_a_checkpoint_tree_write_outside_the_seam_fails(self):
+        update = """Query::update().table("execution_layer_checkpoints")
+            .value("output_effective_work_version_id", id).to_string(PostgresQueryBuilder);"""
+        errors = static_checks.check_lifecycle_seam(
+            self.tree("row.materialization_state = \"ready\".into();", update).root
+        )
+        self.assertEqual(len(errors), 2, errors)
+        text = "\n".join(errors)
+        self.assertIn("do not set `materialization_state`", text)
+        self.assertIn("execution_layer_checkpoints.output_effective_work_version_id", text)
+
     def test_writes_after_test_modules_and_alias_columns_are_checked(self):
         repository = """
             #[cfg(test)] mod tests;
@@ -1898,6 +1909,783 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         errors = static_checks.check_work_queue_audiences(tree.root)
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("teams.rs:1:", errors[0])
+
+
+class OutsideTxRootsTests(unittest.TestCase):
+    def base_tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            static_checks.OUTSIDE_TX_ROOT_DEF,
+            "pub struct OutsideTx;\n"
+            "impl OutsideTx {\n"
+            "    pub async fn with_root<T>(check: fn(&'static str), f: T) {}\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    async fn unit() { OutsideTx::with_root(|_| {}, async |_| {}).await; }\n"
+            "}\n",
+        )
+        tree.write("crates/aidash-application/src/lib.rs", "pub mod outside_tx;\npub use outside_tx::OutsideTx;\n")
+        tree.write(
+            "crates/aidash-application/src/task_group.rs",
+            "use crate::OutsideTx;\n"
+            "async fn run_child_body<T>(check: fn(&'static str), work: T) {\n"
+            "    OutsideTx::with_root(check, work).await\n"
+            "}\n",
+        )
+        tree.write(
+            static_checks.OUTSIDE_TX_RUN_ROOT_DEF,
+            "use aidash_application::OutsideTx;\n"
+            "pub async fn run_root<T>(work: T) {\n"
+            "    OutsideTx::with_root(require_closed, work).await\n"
+            "}\n",
+        )
+        tree.write("server/src/database.rs", "pub use provider_io::{dispatch as dispatch_provider, run_root};\n")
+        return tree
+
+    def test_approved_roots_and_type_imports_pass(self):
+        tree = self.base_tree()
+        tree.write(
+            "server/src/apps/worker.rs",
+            "use aidash_application::OutsideTx;\n"
+            "async fn step(outside: &mut OutsideTx) {\n"
+            "    outside.exclusive(async || {}).await;\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/database/native/tests/outside_tx.rs",
+            "use crate::database::run_root;\n"
+            "async fn check() { run_root(async |_| {}).await; }\n",
+        )
+        self.assertEqual(static_checks.check_outside_tx_roots(tree.root), [])
+
+    def test_second_loan_inside_transaction_closure_is_rejected(self):
+        tree = self.base_tree()
+        tree.write(
+            "server/src/apps/tx_nested.rs",
+            "use aidash_application::OutsideTx;\n"
+            "async fn handle(pool: &Pool, outside: &mut OutsideTx) {\n"
+            "    pool.scoped_with(outside, &scope, async |tx| {\n"
+            "        // allow-same-task-mux: cannot authorize a root\n"
+            "        OutsideTx::with_root(|_| {}, async |_second| {}).await;\n"
+            "        Ok(())\n"
+            "    }).await\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/apps/tx_run_root.rs",
+            "use crate::database::run_root as open_root;\n"
+            "async fn handle(pool: &Pool, outside: &mut OutsideTx) {\n"
+            "    pool.scoped_with(outside, &scope, async |_tx| {\n"
+            "        open_root(async |_second| {}).await;\n"
+            "        Ok(())\n"
+            "    }).await\n"
+            "}\n",
+        )
+        errors = static_checks.check_outside_tx_roots(tree.root)
+        self.assertTrue(any("tx_nested.rs:5:" in e for e in errors), errors)
+        self.assertTrue(any("tx_run_root.rs:1:" in e for e in errors), errors)
+
+    def test_aliases_ufcs_methods_function_items_and_reexports_are_rejected(self):
+        tree = self.base_tree()
+        fixtures = {
+            "server/src/apps/alias.rs": (
+                "use aidash_application::OutsideTx as Loan;\n"
+                "async fn f() { Loan::with_root(|_| {}, async |_| {}).await; }\n"
+            ),
+            "server/src/apps/ufcs.rs": (
+                "async fn f() { <aidash_application::OutsideTx>::with_root(|_| {}, async |_| {}).await; }\n"
+            ),
+            "server/src/apps/method.rs": (
+                "async fn f(x: &Wrapper) { x.with_root(|_| {}, async |_| {}).await; }\n"
+            ),
+            "server/src/apps/fn_item.rs": (
+                "use aidash_application::OutsideTx;\n"
+                "fn f() { let _ = OutsideTx::with_root::<()>; }\n"
+            ),
+            "server/src/apps/reexport_type.rs": (
+                "pub use aidash_application::outside_tx::OutsideTx as Token;\n"
+            ),
+            "server/src/apps/reexport_mod.rs": (
+                "pub(crate) use aidash_application::outside_tx;\n"
+            ),
+            "server/src/apps/reexport_glob.rs": (
+                "pub use aidash_application::*;\n"
+            ),
+            "server/src/apps/reexport_run_root.rs": (
+                "pub use crate::database::provider_io::run_root;\n"
+            ),
+            "enterprise/billing/src/leak.rs": (
+                "use aidash_application::OutsideTx;\n"
+                "async fn f() { OutsideTx::with_root(|_| {}, async |_| {}).await; }\n"
+            ),
+        }
+        for path, source in fixtures.items():
+            tree.write(path, source)
+        errors = static_checks.check_outside_tx_roots(tree.root)
+        for path in fixtures:
+            self.assertTrue(any(e.startswith(f"{path}:") for e in errors), (path, errors))
+
+    def test_stale_allowlist_entry_fails(self):
+        tree = self.base_tree()
+        errors = static_checks.check_outside_tx_roots(
+            tree.root,
+            run_root_sites={
+                ("server/src/apps/gone.rs", "run"): 1,
+            },
+            check_stale=True,
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("stale OUTSIDE_TX_RUN_ROOT_SITES", errors[0])
+
+    def test_duplicate_call_inside_approved_root_and_comment_bypass_fail(self):
+        tree = self.base_tree()
+        tree.write(
+            static_checks.OUTSIDE_TX_RUN_ROOT_DEF,
+            "use aidash_application::OutsideTx;\n"
+            "pub async fn run_root<T>(work: T) {\n"
+            "    OutsideTx::with_root(require_closed, work).await;\n"
+            "    // allow-same-task-mux: extra root\n"
+            "    OutsideTx::with_root(require_closed, work).await;\n"
+            "}\n",
+        )
+        errors = static_checks.check_outside_tx_roots(tree.root)
+        self.assertTrue(any("stale OUTSIDE_TX_WITH_ROOT_SITES" in e for e in errors), errors)
+
+
+class TaskIsolationTests(unittest.TestCase):
+    def test_rejects_mux_spawn_root_and_tx_owner_violations(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/bad_mux.rs",
+            "async fn run() {\n"
+            "  tokio::select! { _ = a() => {} }\n"
+            "  tokio::join!(a(), b());\n"
+            "  tokio::try_join!(a(), b());\n"
+            "  select! { _ = a() => {} }\n"
+            "  futures_util::future::join_all(vec![]);\n"
+            "  futures_util::future::try_join_all(vec![]);\n"
+            "  futures_util::future::select_all(vec![]);\n"
+            "  future::join(a(), b());\n"
+            "  future::try_join(a(), b());\n"
+            "  future::select(a(), b());\n"
+            "  let _u = FuturesUnordered::new();\n"
+            "  let _o = FuturesOrdered::new();\n"
+            "  s.buffered(2).for_each_concurrent(2, f);\n"
+            "  s.buffer_unordered(2).try_for_each_concurrent(2, f);\n"
+            "}\n",
+        )
+        tree.write(
+            "crates/aidash-runtime/src/bad_spawn.rs",
+            "fn run() {\n"
+            "  tokio::spawn(async {});\n"
+            "  tokio::task::spawn(async {});\n"
+            "  tokio::runtime::Handle::current().spawn(async {});\n"
+            "  if let Ok(h) = tokio::runtime::Handle::try_current() { h.spawn(async {}); }\n"
+            "  let mut jobs = tokio::task::JoinSet::new();\n"
+            "  jobs.spawn(async {});\n"
+            "}\n",
+        )
+        tree.write(
+            "enterprise/server/src/bad_root_and_tx.rs",
+            "fn try_spawn_independent_root() {}\n"
+            "async fn run(pool: Pool) {\n"
+            "  OutsideTx::with_root(|_| {}, async |_| {}).await;\n"
+            "  try_spawn_independent_root(|_| {}, CleanupOwner::None, None, async {});\n"
+            "  let _ = pool.begin(&scope).await;\n"
+            "  let _ = pool.begin_serializable(&scope).await;\n"
+            "  let _ = pool.connection().begin().await;\n"
+            "  let _ = Access::begin().await;\n"
+            "}\n",
+        )
+        errors = static_checks.check_task_isolation(tree.root, allowlist={})
+        joined = "\n".join(errors)
+        for expected in (
+            "forbidden mux (tokio::select!)",
+            "forbidden mux (tokio::join!)",
+            "forbidden mux (tokio::try_join!)",
+            "forbidden mux (select!)",
+            "forbidden mux (futures_util::future::join_all)",
+            "forbidden mux (futures_util::future::try_join_all)",
+            "forbidden mux (futures_util::future::select_all)",
+            "forbidden mux (future::join)",
+            "forbidden mux (future::try_join)",
+            "forbidden mux (future::select)",
+            "forbidden mux (FuturesUnordered)",
+            "forbidden mux (FuturesOrdered)",
+            "forbidden mux (.buffered()",
+            "forbidden mux (.for_each_concurrent()",
+            "forbidden mux (.buffer_unordered()",
+            "forbidden mux (.try_for_each_concurrent()",
+            "forbidden raw-spawn (tokio::spawn()",
+            "forbidden raw-spawn (tokio::task::spawn()",
+            "forbidden raw-spawn (h.spawn()",
+            "forbidden raw-spawn (jobs.spawn()",
+            "enterprise/server/src/bad_root_and_tx.rs:3: forbidden outside-tx-root",
+            "enterprise/server/src/bad_root_and_tx.rs:4: forbidden independent-root",
+            "forbidden tx-owner (pool.begin()",
+            "forbidden tx-owner (pool.begin_serializable()",
+            "forbidden tx-owner (.connection().begin()",
+            "forbidden tx-owner (Access::begin()",
+        ):
+            self.assertIn(expected, joined)
+
+    def test_rejects_imported_aliased_borrowed_and_generic_forms(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-runtime/src/imported.rs",
+            "use tokio::{select as race, spawn, task};\n"
+            "use futures_util::{future::join_all as all, stream::FuturesUnordered as Unordered};\n"
+            "use aidash_application::task_group::try_spawn_independent_root as fresh;\n"
+            "pub use aidash_application::task_group::try_spawn_independent_root;\n"
+            "async fn run(jobs: &mut JoinSet<()>, handle: &tokio::runtime::Handle) {\n"
+            "  race! { _ = a() => {} }\n"
+            "  all(vec![]).await;\n"
+            "  spawn(async {});\n"
+            "  task::spawn(async {});\n"
+            "  jobs.spawn(async {});\n"
+            "  handle.spawn(async {});\n"
+            "  try_spawn_independent_root::<()>(|_| {}, CleanupOwner::None, None, |_| Box::pin(async {}));\n"
+            "  let _ = task::spawn_blocking(|| ()).await;\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/pools.rs",
+            "async fn run(store: &Store, source: &Pool) {\n"
+            "  store.control_pool.begin(&scope).await;\n"
+            "  store.recovery_pool.begin_serializable(&scope).await;\n"
+            "  let home = store.control_pool.clone();\n"
+            "  home.begin(&scope).await;\n"
+            "  source.begin(&scope).await;\n"
+            "}\n",
+        )
+        joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
+        for line, kind in (
+            (2, "mux"),
+            (3, "independent-root"),
+            (4, "independent-root"),
+            (6, "mux"),
+            (7, "mux"),
+            (8, "raw-spawn"),
+            (9, "raw-spawn"),
+            (10, "raw-spawn"),
+            (11, "raw-spawn"),
+            (12, "independent-root"),
+        ):
+            self.assertIn(f"imported.rs:{line}: forbidden {kind}", joined)
+        self.assertNotIn("imported.rs:13:", joined)
+        for line in (2, 3, 5, 6):
+            self.assertIn(f"pools.rs:{line}: forbidden tx-owner", joined)
+
+    def test_ignores_tests_comments_and_strings(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/clean.rs",
+            '// tokio::select! {} OutsideTx::with_root pool.begin()\n'
+            'const NOTE: &str = "tokio::spawn(async {})";\n'
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "  // allow-same-task-mux:\n"
+            "  async fn ok() { tokio::select! { _ = a() => {} } tokio::spawn(async {}); }\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/tests/fixture.rs",
+            "async fn ok() { tokio::spawn(async {}); OutsideTx::with_root(); }\n",
+        )
+        self.assertEqual(static_checks.check_task_isolation(tree.root, allowlist={}), [])
+
+    def test_rejects_empty_stale_mismatched_and_unallowlisted_markers(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/markers.rs",
+            "async fn f(pool: Pool) {\n"
+            "  // allow-same-task-mux:\n"
+            "  tokio::select! { _ = a() => {} }\n"
+            "  // allow-same-task-mux\n"
+            "  tokio::select! { _ = b() => {} }\n"
+            "  // allow-same-task-mux: stale comment\n"
+            "  let x = 1;\n"
+            "  // allow-same-task-mux: wrong kind\n"
+            "  OutsideTx::with_root(|_| {}, async |_| {}).await;\n"
+            "  // allow-same-task-mux: comment alone cannot approve unallowlisted mux\n"
+            "  tokio::join!(a(), b());\n"
+            "  // allow-same-task-mux: wrong kind for tx\n"
+            "  let _ = pool.begin(&scope).await;\n"
+            "}\n",
+        )
+        errors = static_checks.check_task_isolation(tree.root, allowlist={})
+        joined = "\n".join(errors)
+        self.assertIn("markers.rs:2: allow-same-task-mux requires a non-empty justification", joined)
+        self.assertIn("markers.rs:4: allow-same-task-mux requires a non-empty justification", joined)
+        self.assertIn("markers.rs:6: stale allow-same-task-mux marker", joined)
+        self.assertIn("markers.rs:8: allow-same-task-mux kind mismatch; marker cannot approve outside-tx-root", joined)
+        self.assertIn("markers.rs:10: allow-same-task-mux comment alone cannot approve unallowlisted mux site", joined)
+        self.assertIn("markers.rs:12: allow-same-task-mux kind mismatch; marker cannot approve tx-owner", joined)
+
+    def test_valid_marker_passes_only_when_allowlisted_and_count_matches(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/allowed.rs",
+            "async fn f() {\n"
+            "  // allow-same-task-mux: shutdown signal wait with no DB transaction\n"
+            "  tokio::select! { _ = stop.changed() => {} }\n"
+            "}\n",
+        )
+        allowlist = {
+            ("server/src/allowed.rs", "f", "mux"): {
+                "path": "server/src/allowed.rs",
+                "site": "f",
+                "kind": "mux",
+                "count": 1,
+                "stage": "permanent",
+                "reason": "Shutdown wait.",
+            }
+        }
+        self.assertEqual(static_checks.check_task_isolation(tree.root, allowlist=allowlist), [])
+
+        # Adding a second mux in the same function fails.
+        tree.write(
+            "server/src/allowed.rs",
+            "async fn f() {\n"
+            "  // allow-same-task-mux: shutdown signal wait\n"
+            "  tokio::select! { _ = stop.changed() => {} }\n"
+            "  tokio::join!(a(), b());\n"
+            "}\n",
+        )
+        errors = static_checks.check_task_isolation(tree.root, allowlist=allowlist)
+        self.assertTrue(any("new mux violation at f (allowed 1, found 2)" in e for e in errors), errors)
+
+        # Reducing hits below allowed count fails as stale.
+        allowlist[("server/src/allowed.rs", "f", "mux")]["count"] = 3
+        errors = static_checks.check_task_isolation(tree.root, allowlist=allowlist)
+        self.assertTrue(any("stale allowlist entry for mux at f (allowed 3, found 2)" in e for e in errors), errors)
+
+        # Missing file or zero hits fails as stale.
+        allowlist[("server/src/ghost.rs", "retired", "raw-spawn")] = {
+            "path": "server/src/ghost.rs",
+            "site": "retired",
+            "kind": "raw-spawn",
+            "count": 1,
+            "stage": "PR 7",
+            "reason": "Retired file.",
+        }
+        errors = static_checks.check_task_isolation(tree.root, allowlist=allowlist)
+        self.assertTrue(any("server/src/ghost.rs: stale allowlist entry for raw-spawn at retired" in e for e in errors), errors)
+
+    def test_same_file_equal_count_site_replacement_is_rejected(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/moved.rs",
+            "struct S;\n"
+            "impl S {\n"
+            "  async fn approved_fn(&self) {\n"
+            "    let _ = 1;\n"
+            "  }\n"
+            "  async fn other_fn(&self) {\n"
+            "    // allow-same-task-mux: tries to reuse approved_fn budget\n"
+            "    tokio::select! { _ = a() => {} }\n"
+            "  }\n"
+            "}\n",
+        )
+        allowlist = {
+            ("server/src/moved.rs", "impl S::approved_fn", "mux"): {
+                "path": "server/src/moved.rs",
+                "site": "impl S::approved_fn",
+                "kind": "mux",
+                "count": 1,
+                "stage": "PR 7",
+                "reason": "Approved only in approved_fn.",
+            }
+        }
+        errors = static_checks.check_task_isolation(tree.root, allowlist=allowlist)
+        joined = "\n".join(errors)
+        self.assertIn("stale allowlist entry for mux at impl S::approved_fn (allowed 1, found 0)", joined)
+        self.assertIn("forbidden mux (tokio::select!) at impl S::other_fn outside approved sites", joined)
+        self.assertIn("allow-same-task-mux comment alone cannot approve unallowlisted mux site at impl S::other_fn", joined)
+
+    def test_rejects_every_pool_opening_name_and_pools_from_functions(self):
+        # The shape of node_purge/copy.rs, plus each name of `Pool` that opens.
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/copy.rs",
+            "async fn check() -> Result<()> {\n"
+            "  let open = async |url: &str| -> Result<Pool> { connect(url).await };\n"
+            "  let source = open(&source).await?;\n"
+            "  let target = open(&target).await?;\n"
+            "  let mut left = source.begin_serializable(&scope).await?;\n"
+            "  let mut right = target.serializable_in_cell(&scope).await?;\n"
+            "  let mut activate = target.begin(&scope).await?;\n"
+            "  let cell = self.control(&owner).await?;\n"
+            "  let mut third = cell.begin(&scope).await?;\n"
+            "  let made = native::Pool::from(driver);\n"
+            "  let mut fourth = made.begin(&scope).await?;\n"
+            "  let lent = store.work_pool();\n"
+            "  let mut fifth = lent.begin(&scope).await?;\n"
+            "  anything().begin_audit(&scope).await?;\n"
+            "  anything.begin_under_lease(&scope).await?;\n"
+            "  self.stores\n"
+            "    .home\n"
+            "    .begin_in_cell(&scope).await?;\n"
+            "  database.begin_with_isolation(level).await?;\n"
+            "  open(&source).await?.begin(&scope).await?;\n"
+            "  self.control(&owner).await.map_err(Error::from)?.begin(&scope).await?;\n"
+            "  Pool::begin(&source, &scope).await?;\n"
+            "  connected::<Postgres>().await?.begin(&scope).await?;\n"
+            "  let typed = connected::<Wire<[[u8; 2]; 2]>>().await?;\n"
+            "  typed.begin(&scope).await?;\n"
+            "  open(&url(&host(&name(&id())))).await?.begin(&scope).await?;\n"
+            "  let label = connected::<Postgres>().await?.label();\n"
+            "}\n"
+            "async fn connected<T>() -> Result<Pool> { todo!() }\n"
+            "impl Routes {\n"
+            "  pub async fn control(&self, owner: &Placement) -> Result<Pool> { todo!() }\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/ports.rs",
+            "pub async fn begin_in_cell(repository: &dyn Repository) {\n"
+            "  let mut unit = repository.begin().await;\n"
+            "  progress.begin(3);\n"
+            "}\n",
+        )
+        joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
+        for line in (5, 6, 7, 9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 23, 25, 26):
+            self.assertIn(f"copy.rs:{line}: forbidden tx-owner", joined)
+        self.assertEqual(joined.count("forbidden tx-owner"), 16)
+        self.assertNotIn("ports.rs", joined)
+
+    def test_rejects_spawns_through_type_aliases_and_type_arguments(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-runtime/src/aliased.rs",
+            "use tokio::task::JoinSet as Jobs;\n"
+            "use tokio::runtime::Handle as Runtime;\n"
+            "use tokio::task::{self, spawn_local as here};\n"
+            "type Children = tokio::task::JoinSet<()>;\n"
+            "async fn run(jobs: &mut Jobs<()>, runtime: &Runtime, children: &mut Children) {\n"
+            "  jobs.spawn(async {});\n"
+            "  runtime.spawn(async {});\n"
+            "  children.spawn(async {});\n"
+            "  tokio::spawn::<_>(async {});\n"
+            "  tokio::task::spawn::<Boxed<()>>(async {});\n"
+            "  jobs.spawn::<Boxed<()>>(async {});\n"
+            "  Runtime::current().spawn::<_>(async {});\n"
+            "  task::spawn_local(async {});\n"
+            "  here(async {});\n"
+            "  jobs.spawn_on(async {}, runtime);\n"
+            "  let mut own = task::JoinSet::<()>::new();\n"
+            "  own.spawn(async {});\n"
+            "  tokio::task::spawn_blocking::<_, ()>(|| ()).await;\n"
+            "  tokio::spawn::<std::future::Ready<[u8; 32]>>(std::future::ready([0u8; 32]));\n"
+            "  tokio::task::JoinSet::<[[u8; 4]; 2]>::spawn(&mut own, async {});\n"
+            "  Jobs::<[[[u8; 2]; 2]; 2]>::spawn(&mut own, async {});\n"
+            "  Jobs::<Box<[Box<[Box<[u8]>]>]>>::spawn(&mut own, async {});\n"
+            "  Jobs::<fn([u8; 1 << 2]) -> Vec<[u8; { 2 >> 1 }]>>::spawn(&mut own, async {});\n"
+            "  Jobs::<\n"
+            "    Result<Vec<[(); N]>, Error>,\n"
+            "  >::spawn(&mut own, async {});\n"
+            "  Jobs::<[[[u8; 2]; 2]; 2]>::len(&own);\n"
+            "  futures.for_each(tokio::spawn::<Boxed<()>>);\n"
+            "}\n",
+        )
+        joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
+        for line in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23, 24, 28):
+            self.assertIn(f"aliased.rs:{line}: forbidden raw-spawn", joined)
+        self.assertEqual(joined.count("forbidden raw-spawn"), 18)
+
+    def test_rejects_locked_and_borrowed_joinset_field_spawns(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-runtime/src/locked_joinset.rs",
+            "struct Runner {\n"
+            "  tasks: Mutex<JoinSet<()>>,\n"
+            "  rw: RwLock<tokio::task::JoinSet<()>>,\n"
+            "  cell: RefCell<JoinSet<()>>,\n"
+            "}\n"
+            "impl Runner {\n"
+            "  async fn start(&self) -> Result<(), Box<dyn std::error::Error>> {\n"
+            "    self.tasks.lock().unwrap().spawn(async {});\n"
+            "    self.tasks.lock().await.spawn(async {});\n"
+            "    self.tasks.lock().expect(\"poisoned\").spawn(async {});\n"
+            "    self.rw.write().unwrap().spawn(async {});\n"
+            "    self.cell.borrow_mut().spawn(async {});\n"
+            "    let local = Mutex::new(JoinSet::new());\n"
+            "    local.lock().unwrap().spawn(async {});\n"
+            "    Ok(())\n"
+            "  }\n"
+            "}\n",
+        )
+        errors = static_checks.check_task_isolation(tree.root, allowlist={})
+        joined = "\n".join(errors)
+        for line in (8, 9, 10, 11, 12, 14):
+            self.assertIn(f"locked_joinset.rs:{line}: forbidden raw-spawn", joined)
+
+    def test_invalid_allowlist_entries_are_rejected(self):
+        import json
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            static_checks.TASK_ISOLATION_ALLOWLIST_FILE,
+            json.dumps({
+                "schema_version": 2,
+                "entries": [
+                    {"path": "server/src/a.rs", "site": "f", "kind": "unknown-kind", "count": 1, "stage": "PR 7", "reason": "bad"},
+                    {"path": "server/src/b.rs", "site": "f", "kind": "mux", "count": 0, "stage": "PR 7", "reason": "zero"},
+                    {"path": "server/src/c.rs", "site": "f", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "  "},
+                    {"path": "server/src/d.rs", "site": "f", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "one"},
+                    {"path": "server/src/d.rs", "site": "f", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "dup"},
+                    {"path": "server/src/e.rs", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "missing site"},
+                ],
+            }),
+        )
+        errors = static_checks.check_task_isolation(tree.root)
+        joined = "\n".join(errors)
+        self.assertIn("invalid kind 'unknown-kind'", joined)
+        self.assertIn("count must be >= 1", joined)
+        self.assertIn("missing reason", joined)
+        self.assertIn("duplicate entry for server/src/d.rs (f, mux)", joined)
+        self.assertIn("server/src/e.rs: missing site", joined)
+
+
+
+SNAPSHOT_DIR = "server/src/apps/execution/repositories/task_pods/snapshot"
+SNAPSHOT_PARENT = "server/src/apps/execution/repositories/task_pods/snapshot.rs"
+
+
+def blocking_engine(tree, offload_body=None, parent=None, archive=None):
+    """Seed a minimal private blocking archive engine that passes the check."""
+    tree.write(
+        SNAPSHOT_PARENT,
+        parent
+        or (
+            "mod archive;\nmod offload;\nmod spool;\n"
+            "pub(super) async fn members(s: &offload::Spool) -> Result<()> { s.members().await }\n"
+        ),
+    )
+    tree.write(
+        f"{SNAPSHOT_DIR}/archive.rs",
+        archive or "pub(super) fn read_members(file: &std::fs::File) -> Result<()> { Ok(()) }\n",
+    )
+    tree.write(
+        f"{SNAPSHOT_DIR}/spool.rs",
+        "pub(super) fn create() -> Result<std::fs::File> { Ok(tempfile::tempfile()?) }\n",
+    )
+    tree.write(
+        f"{SNAPSHOT_DIR}/offload.rs",
+        "use super::{archive, spool};\n"
+        "pub(super) async fn offload<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {\n"
+        "  tokio::task::spawn_blocking(work).await.unwrap()\n"
+        "}\n"
+        + (
+            offload_body
+            or (
+                "impl Spool {\n"
+                "  pub(super) async fn members(&self) -> Result<()> {\n"
+                "    let file = offload(spool::create).await?;\n"
+                "    offload(move || archive::read_members(&file)).await\n"
+                "  }\n"
+                "}\n"
+            )
+        ),
+    )
+    return tree
+
+
+class BlockingIoTests(unittest.TestCase):
+    def check(self, tree, allowlist=None):
+        return "\n".join(static_checks.check_blocking_io(tree.root, allowlist=allowlist))
+
+    def test_rejects_synchronous_file_io_in_async_code(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/bad.rs",
+            "use std::fs;\n"
+            "use std::fs::{File, OpenOptions as Options};\n"
+            "use tempfile::{NamedTempFile, tempdir};\n"
+            "async fn run(path: &Path) -> Result<()> {\n"
+            "  std::fs::read(path)?;\n"
+            "  fs::create_dir_all(path)?;\n"
+            "  File::open(path)?;\n"
+            "  Options::new().open(path)?;\n"
+            "  tempfile::tempfile()?;\n"
+            "  NamedTempFile::new_in(path)?;\n"
+            "  tempdir()?;\n"
+            "  let later = async move { std::fs::remove_file(path) };\n"
+            "  let closure = async |p: &Path| { std::fs::File::create(p) };\n"
+            "  Ok(())\n"
+            "}\n",
+        )
+        # The caller evaluates every argument of a wrapper but the deferred one.
+        tree.write(
+            "enterprise/auth/src/eager.rs",
+            "async fn run(path: PathBuf) {\n"
+            "  tokio::task::spawn_blocking(consume(std::fs::read(&path))).await;\n"
+            "  tokio::task::spawn_blocking(move || std::fs::read(path)).await;\n"
+            "}\n",
+        )
+        errors = self.check(tree, allowlist={})
+        for line in (5, 6, 7, 8, 9, 10, 11, 12, 13):
+            self.assertIn(f"server/src/bad.rs:{line}: synchronous file I/O", errors)
+        self.assertIn("enterprise/auth/src/eager.rs:2: synchronous file I/O", errors)
+        self.assertNotIn("enterprise/auth/src/eager.rs:3:", errors)
+        self.assertIn("inside async code at run", errors)
+
+    def test_allows_spawn_blocking_sync_fns_async_fs_and_types(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-harness/src/good.rs",
+            "fn sync_helper(path: &Path) -> std::io::Result<Vec<u8>> { std::fs::read(path) }\n"
+            "async fn run(path: PathBuf, file: std::fs::File) -> Result<()> {\n"
+            "  let owned = path.clone();\n"
+            "  tokio::task::spawn_blocking(move || std::fs::read(owned)).await??;\n"
+            "  tokio::task::spawn_blocking(move || {\n"
+            "    let f = tempfile::tempfile()?;\n"
+            "    std::fs::remove_file(&path)\n"
+            "  }).await??;\n"
+            "  tokio::fs::read(\"x\").await?;\n"
+            "  let _held: Option<std::fs::File> = Some(file);\n"
+            "  // std::fs::read(path) in a comment\n"
+            "  let _text = \"std::fs::read(path)\";\n"
+            "  Ok(())\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "  #[tokio::test]\n"
+            "  async fn t() { std::fs::write(\"x\", b\"\").unwrap(); }\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/apps/x/tests.rs",
+            "async fn t() { std::fs::read(\"x\").unwrap(); }\n",
+        )
+        self.assertEqual(self.check(tree, allowlist={}), "")
+
+    def test_allowlist_needs_category_and_exact_counts_and_rejects_stale(self):
+        import json
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/boot.rs",
+            "async fn start() { std::fs::canonicalize(\"a\").unwrap(); std::fs::read(\"b\").unwrap(); }\n",
+        )
+        tree.write(
+            static_checks.BLOCKING_IO_ALLOWLIST_FILE,
+            json.dumps({
+                "schema_version": 1,
+                "entries": [
+                    {"path": "server/src/boot.rs", "site": "start", "count": 1, "category": "startup", "reason": "boot"},
+                    {"path": "server/src/gone.rs", "site": "f", "count": 1, "category": "legacy-followup", "reason": "moved"},
+                    {"path": "server/src/x.rs", "site": "f", "count": 1, "category": "whenever", "reason": "bad"},
+                    {"path": "server/src/y.rs", "site": "f", "count": 0, "category": "startup", "reason": "zero"},
+                    {"path": "server/src/z.rs", "site": "f", "count": 1, "category": "startup", "reason": " "},
+                    {"path": "server/src/apps/execution/repositories/task_pods/fold.rs", "site": "f", "count": 1, "category": "legacy-followup", "reason": "never"},
+                    {"path": "crates/aidash-harness/src/execution.rs", "site": "keepalive", "count": 1, "category": "startup", "reason": "never"},
+                ],
+            }),
+        )
+        errors = self.check(tree)
+        self.assertIn("new blocking-io allowlist count at start (allowed 1, found 2)", errors)
+        self.assertIn("server/src/gone.rs: stale blocking-io allowlist entry at f", errors)
+        self.assertIn("category must be one of legacy-followup, startup", errors)
+        self.assertIn("count must be >= 1", errors)
+        self.assertIn("missing reason", errors)
+        self.assertIn("task_pods/fold.rs cannot be allowlisted", errors)
+        self.assertIn("aidash-harness/src/execution.rs cannot be allowlisted", errors)
+
+        tree.write(
+            "server/src/boot.rs",
+            "async fn start() { std::fs::canonicalize(\"a\").unwrap(); }\n",
+        )
+        tree.write(
+            static_checks.BLOCKING_IO_ALLOWLIST_FILE,
+            json.dumps({"entries": [
+                {"path": "server/src/boot.rs", "site": "start", "count": 1, "category": "startup", "reason": "boot"},
+            ]}),
+        )
+        self.assertEqual(self.check(tree), "")
+        tree.write(
+            "server/src/boot.rs",
+            "async fn started() { std::fs::canonicalize(\"a\").unwrap(); }\n",
+        )
+        moved = self.check(tree)
+        self.assertIn("stale blocking-io allowlist entry at start", moved)
+        self.assertIn("server/src/boot.rs:1: synchronous file I/O", moved)
+
+    def test_private_engine_reachable_only_through_spawn_blocking(self):
+        tree = blocking_engine(Tree())
+        self.addCleanup(tree.cleanup)
+        self.assertEqual(self.check(tree, allowlist={}), "")
+
+    def test_rejects_engine_calls_outside_spawn_blocking(self):
+        tree = blocking_engine(
+            Tree(),
+            offload_body=(
+                "impl Spool {\n"
+                "  pub(super) async fn members(&self) -> Result<()> {\n"
+                "    let file = spool::create()?;\n"
+                "    archive::read_members(&file)\n"
+                "  }\n"
+                "}\n"
+            ),
+        )
+        self.addCleanup(tree.cleanup)
+        errors = self.check(tree, allowlist={})
+        self.assertIn("offload.rs:7: spool::create runs outside spawn_blocking", errors)
+        self.assertIn("offload.rs:8: archive::read_members runs outside spawn_blocking", errors)
+
+    def test_rejects_public_modules_imports_async_and_outside_callers(self):
+        tree = blocking_engine(
+            Tree(),
+            parent=(
+                "pub(crate) mod archive;\nmod offload;\nmod spool;\n"
+                "use archive::read_members;\n"
+                "fn direct(file: &std::fs::File) { archive::read_members(file); }\n"
+            ),
+            archive=(
+                "pub(crate) fn read_members(file: &std::fs::File) -> Result<()> { Ok(()) }\n"
+                "pub(super) async fn sneaky() {}\n"
+                "struct Parser;\n"
+                "impl Parser { pub(super) fn parse(&self) {} }\n"
+            ),
+        )
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/execution/repositories/task_pods/fold.rs",
+            "fn f() { super::snapshot::archive::read_members(file); }\n",
+        )
+        errors = self.check(tree, allowlist={})
+        self.assertIn("snapshot.rs:1: blocking module archive must stay private", errors)
+        self.assertIn("snapshot.rs:4: import from a blocking archive module", errors)
+        self.assertIn("snapshot.rs:5: archive::read_members is reachable only from", errors)
+        self.assertIn("archive.rs:1: blocking archive item must be private or pub(super)", errors)
+        self.assertIn("archive.rs:2: blocking archive module must stay synchronous", errors)
+        self.assertIn("archive.rs:4: blocking archive operations must be free functions", errors)
+        self.assertIn("fold.rs:1: snapshot::archive is the private blocking archive engine", errors)
+
+    def test_offload_helper_must_use_spawn_blocking(self):
+        tree = blocking_engine(Tree())
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            f"{SNAPSHOT_DIR}/offload.rs",
+            "use super::{archive, spool};\n"
+            "pub(super) async fn offload<T>(work: impl FnOnce() -> Result<T>) -> Result<T> { work() }\n"
+            "async fn members() -> Result<()> { offload(move || archive::read_members(&f)).await }\n",
+        )
+        errors = self.check(tree, allowlist={})
+        self.assertIn("approved offload helper offload must run its work in spawn_blocking", errors)
 
 
 class ExternalAgentTokenTests(unittest.TestCase):

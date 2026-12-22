@@ -117,6 +117,8 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/execution/sql/forward/0317_run_interventions.sql",
 			"migrations/execution/sql/forward/0326_settle_wait_state.sql",
 			"migrations/execution/sql/forward/0327_conductor_request_ledgers.sql",
+			"migrations/execution/sql/forward/0328_blob_deletion_fencing.sql",
+			"migrations/execution/sql/forward/0329_checkpoint_trees.sql",
 			"migrations/federation/sql/forward/0033_retire_artifact_reads.sql",
 			"migrations/federation/sql/forward/0034_completion_settlement_v2.sql",
 			"migrations/identity/sql/backward/0083_data_protection_switches.sql",

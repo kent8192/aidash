@@ -221,9 +221,13 @@ impl OperationReconciliationRepository for Repository<'_> {
 		};
 		let mut access = Access::begin(self.store, &identity).await?;
 		access.subjects = serde_json::from_value(snapshot.subjects.clone())?;
-		let pod_result = async {
-			let mut check = access.rechecking(snapshot.run_id);
-			let run = check.run_for_continued_use(snapshot.run_id).await?;
+		let store = self.store;
+		let run_id = snapshot.run_id;
+		// The Run, its Subnode and the file write are checked before the Pod
+		// is placed and again once the transaction placement released is back.
+		let admit = async |access: &mut Access| -> crate::Result<Run> {
+			let mut check = access.rechecking(run_id);
+			let run = check.run_for_continued_use(run_id).await?;
 			crate::apps::execution::repositories::subnodes::require_writable(
 				check.tx.native_mut(),
 				run.thread_id,
@@ -231,20 +235,38 @@ impl OperationReconciliationRepository for Repository<'_> {
 			.await?;
 			let area = sessions::for_run(&mut check, &run).await?;
 			drop(check);
-			sessions::authorize(&mut access, &area, "file.write").await?;
+			sessions::authorize(access, &area, "file.write").await?;
 			let tenant = access.identity.tenant.clone();
 			crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
-				self.store,
+				store,
 				&tenant,
 				run.task_id,
 			)
 			.await?;
-			crate::apps::execution::repositories::operations::pods::tool_context(
-				self.store,
+			Ok(run)
+		};
+		let pod_result = async {
+			let run = admit(&mut access).await?;
+			crate::apps::execution::repositories::operations::pods::tool_context_rejoining(
+				store,
 				&mut access,
 				&run.metadata(),
+				crate::apps::execution::repositories::operations::pods::Placer::Server,
+				async |access: &mut Access| {
+					access.rejoin(store).await?;
+					let again = admit(access).await?;
+					if (again.task_id, again.thread_id, &again.node)
+						!= (run.task_id, run.thread_id, &run.node)
+					{
+						return Err(aidash_application::Error::Conflict(
+							"SCRATCH_CONTEXT_CHANGED: the Run changed while the Task Pod was placed. Retain the artifacts again.".into(),
+						));
+					}
+					Ok(())
+				},
 			)
 			.await
+			.map_err(crate::Error::from)
 		}
 		.await;
 		let pod = access
