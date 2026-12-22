@@ -1,8 +1,14 @@
-//! Typed Task Pod, Task Layer, Space Base and capacity routes. Each family has
-//! its own trait, so `ControlPlane` keeps only what the remaining routes share.
+//! Typed Task Pod, Task Layer, Space Base, isolated profile and capacity routes.
+//! Each family has its own trait, so `ControlPlane` keeps only what the remaining
+//! routes share.
 use crate::{ControlPlane, Plane, Reply, bad, telemetry};
 use aidash_runner_protocol::{
 	PodReceipt,
+	isolated::{
+		CancelDocumentJob, CreateJournalSession, DocumentAck, DocumentChunk, DocumentJob,
+		DocumentLimits, IsolatedAcknowledged, IsolatedReceipt, JournalAck, JournalQuery,
+		JournalSession, JournalSessionState, JournalStopped, OutputName, StopJournalSession,
+	},
 	task::{
 		AllocationHealth, CapacityMetrics, Deleted, EnsurePod, ExpandRequest, ExpandResponse,
 		LayerRelease, ObservationPoll, PodEnded, PodLifecycle, PoolRequest, PoolResponse, Prune,
@@ -27,6 +33,8 @@ const BODY_LIMIT: usize = 8192;
 const PURGE_BODY_LIMIT: usize = 512;
 /// One request of a resumable upload.
 const BLOB_LIMIT: usize = 16 << 20;
+/// One 4 MiB input chunk in Base64 (5.34 MiB) and its manifest.
+const CHUNK_BODY_LIMIT: usize = 6 << 20;
 
 #[async_trait::async_trait]
 pub trait TaskPodControl: Send + Sync {
@@ -60,6 +68,47 @@ pub trait BaseBlobControl: Send + Sync {
 	async fn blob(&self, space: Uuid, digest: &str, parts: Parts, body: Bytes) -> Reply<Response>;
 }
 
+/// Journal evaluation and Document processing in sandboxes that hold no Task
+/// authority (ADR 0237). The caller repeats a request until it is answered.
+#[async_trait::async_trait]
+pub trait IsolatedControl: Send + Sync {
+	async fn create_session(&self, request: CreateJournalSession) -> Reply<JournalSession>;
+	async fn session(&self, session: Uuid) -> Reply<JournalSessionState>;
+	/// Stage one input chunk, or read the receipt when the request has none.
+	async fn query(&self, session: Uuid, request: JournalQuery) -> Reply<IsolatedReceipt>;
+	async fn acknowledge_query(
+		&self,
+		session: Uuid,
+		ack: JournalAck,
+	) -> Reply<IsolatedAcknowledged>;
+	async fn stop_session(
+		&self,
+		session: Uuid,
+		request: StopJournalSession,
+	) -> Reply<JournalStopped>;
+	async fn document_limits(&self) -> Reply<DocumentLimits>;
+	async fn submit_document(&self, job: DocumentJob) -> Reply<IsolatedReceipt>;
+	async fn document(&self, operation: Uuid) -> Reply<IsolatedReceipt>;
+	/// Cancel a job. The committed intent also settles a job that never
+	/// arrived; without it, only a job the Runner holds can be cancelled.
+	async fn cancel_document(
+		&self,
+		operation: Uuid,
+		intent: Option<CancelDocumentJob>,
+	) -> Reply<IsolatedReceipt>;
+	async fn acknowledge_document(
+		&self,
+		operation: Uuid,
+		ack: DocumentAck,
+	) -> Reply<IsolatedAcknowledged>;
+	async fn document_output(
+		&self,
+		operation: Uuid,
+		file: OutputName,
+		offset: u64,
+	) -> Reply<DocumentChunk>;
+}
+
 #[async_trait::async_trait]
 pub trait CapacityControl: Send + Sync {
 	async fn storage_capacity(&self) -> Reply<StorageCapacity>;
@@ -69,17 +118,28 @@ pub trait CapacityControl: Send + Sync {
 
 /// Everything the listener serves.
 pub trait RunnerApi:
-	ControlPlane + TaskPodControl + TaskLayerControl + BaseBlobControl + CapacityControl
+	ControlPlane
+	+ TaskPodControl
+	+ TaskLayerControl
+	+ BaseBlobControl
+	+ IsolatedControl
+	+ CapacityControl
 {
 }
 impl<T> RunnerApi for T where
-	T: ControlPlane + TaskPodControl + TaskLayerControl + BaseBlobControl + CapacityControl
+	T: ControlPlane
+		+ TaskPodControl
+		+ TaskLayerControl
+		+ BaseBlobControl
+		+ IsolatedControl
+		+ CapacityControl
 {
 }
 
 type TaskPods = Arc<dyn TaskPodControl>;
 type TaskLayers = Arc<dyn TaskLayerControl>;
 type BaseBlobs = Arc<dyn BaseBlobControl>;
+type Isolated = Arc<dyn IsolatedControl>;
 type Capacity = Arc<dyn CapacityControl>;
 
 fn parse<T: DeserializeOwned>(body: &Bytes) -> Reply<T> {
@@ -210,6 +270,107 @@ pub(crate) fn base_blobs(plane: BaseBlobs) -> Router<Plane> {
 		.route(
 			"/v3/spaces/{space}/base/blobs/{digest}",
 			on(methods, blob).layer(DefaultBodyLimit::max(BLOB_LIMIT)),
+		)
+		.with_state(plane)
+}
+
+/// A handler for one isolated profile call with a JSON body.
+macro_rules! isolated_call {
+	($call:ident) => {
+		post(
+			|State(p): State<Isolated>, Path(id): Path<String>, body: Bytes| async move {
+				let result = async { p.$call(uuid(&id)?, parse(&body)?).await };
+				result.await.map(Json)
+			},
+		)
+	};
+}
+
+async fn cancel_document(
+	State(p): State<Isolated>,
+	Path(operation): Path<String>,
+	body: Bytes,
+) -> Reply<Json<IsolatedReceipt>> {
+	let intent = match body.trim_ascii() {
+		b"" | b"{}" => None,
+		_ => Some(parse(&body)?),
+	};
+	p.cancel_document(uuid(&operation)?, intent).await.map(Json)
+}
+
+async fn document_output(
+	State(p): State<Isolated>,
+	Path((operation, file)): Path<(String, String)>,
+	Query(q): Query<HashMap<String, String>>,
+) -> Reply<Json<DocumentChunk>> {
+	let file = OutputName::try_from(file).map_err(|_| bad())?;
+	let offset = match q.get("offset") {
+		Some(offset) => offset.parse().map_err(|_| bad())?,
+		None => 0,
+	};
+	let operation = uuid(&operation)?;
+	p.document_output(operation, file, offset).await.map(Json)
+}
+
+pub(crate) fn isolated(plane: Isolated) -> Router<Plane> {
+	let chunk = || DefaultBodyLimit::max(CHUNK_BODY_LIMIT);
+	Router::new()
+		.route(
+			"/v2/journal-eval/sessions",
+			post(|State(p): State<Isolated>, body: Bytes| async move {
+				p.create_session(parse(&body)?).await.map(Json)
+			}),
+		)
+		.route(
+			"/v2/journal-eval/sessions/{session}",
+			get(
+				|State(p): State<Isolated>, Path(session): Path<String>| async move {
+					p.session(uuid(&session)?).await.map(Json)
+				},
+			),
+		)
+		.route(
+			"/v2/journal-eval/sessions/{session}/query",
+			isolated_call!(query).layer(chunk()),
+		)
+		.route(
+			"/v2/journal-eval/sessions/{session}/ack",
+			isolated_call!(acknowledge_query),
+		)
+		.route(
+			"/v2/journal-eval/sessions/{session}/stop",
+			isolated_call!(stop_session),
+		)
+		.route(
+			"/v2/document-jobs/limits",
+			get(|State(p): State<Isolated>| async move { p.document_limits().await.map(Json) }),
+		)
+		.route(
+			"/v2/document-jobs",
+			post(|State(p): State<Isolated>, body: Bytes| async move {
+				p.submit_document(parse(&body)?).await.map(Json)
+			})
+			.layer(chunk()),
+		)
+		.route(
+			"/v2/document-jobs/{operation}",
+			get(
+				|State(p): State<Isolated>, Path(operation): Path<String>| async move {
+					p.document(uuid(&operation)?).await.map(Json)
+				},
+			),
+		)
+		.route(
+			"/v2/document-jobs/{operation}/cancel",
+			post(cancel_document),
+		)
+		.route(
+			"/v2/document-jobs/{operation}/ack",
+			isolated_call!(acknowledge_document),
+		)
+		.route(
+			"/v2/document-jobs/{operation}/files/{file}",
+			get(document_output),
 		)
 		.with_state(plane)
 }

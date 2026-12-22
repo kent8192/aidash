@@ -1,5 +1,5 @@
 use aidash_runner::*;
-use aidash_runner_protocol::{PodReceipt, control::*, task::*, version::*};
+use aidash_runner_protocol::{PodReceipt, control::*, isolated::*, task::*, version::*};
 use axum::{
 	body::{Body, Bytes},
 	http::request::Parts,
@@ -28,7 +28,7 @@ struct Controller {
 	accepted: Notify,
 	release: Notify,
 	done: Notify,
-	chunks: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+	chunks: std::sync::Mutex<std::collections::HashMap<Uuid, Vec<u8>>>,
 	polls: std::sync::Mutex<Vec<(Option<Uuid>, u64)>>,
 }
 fn stale() -> Failure {
@@ -156,6 +156,98 @@ impl BaseBlobControl for Controller {
 		Ok(format!("{} {}", body.len(), trace()).into_response())
 	}
 }
+impl Controller {
+	fn stage(&self, operation: Uuid, chunk: Option<InputChunk>) -> Reply<()> {
+		let data = decode_b64(&chunk.ok_or_else(stale)?.data);
+		let mut chunks = self.chunks.lock().unwrap();
+		chunks.entry(operation).or_default().extend(data);
+		Ok(())
+	}
+}
+/// Answers the trace of the request as its status.
+fn receipt(profile: IsolatedProfile, operation: Uuid) -> IsolatedReceipt {
+	IsolatedReceipt {
+		profile,
+		operation_id: operation,
+		status: trace().to_string(),
+		termination_confirmed: false,
+		writer_frozen: false,
+		acknowledged: false,
+		result_digest: None,
+		stdout: None,
+		truncated: None,
+		files: None,
+		error: None,
+	}
+}
+#[async_trait::async_trait]
+impl IsolatedControl for Controller {
+	async fn create_session(&self, request: CreateJournalSession) -> Reply<JournalSession> {
+		Ok(JournalSession {
+			session_id: Uuid::nil(),
+			run_id: request.run_id,
+			instance: Uuid::nil(),
+		})
+	}
+	async fn session(&self, session: Uuid) -> Reply<JournalSessionState> {
+		Ok(JournalSessionState {
+			session_id: session,
+			live: true,
+		})
+	}
+	async fn query(&self, _: Uuid, request: JournalQuery) -> Reply<IsolatedReceipt> {
+		self.stage(request.operation_id, request.chunk)?;
+		Ok(receipt(IsolatedProfile::JournalEval, request.operation_id))
+	}
+	async fn acknowledge_query(&self, _: Uuid, _: JournalAck) -> Reply<IsolatedAcknowledged> {
+		Ok(IsolatedAcknowledged { acknowledged: true })
+	}
+	async fn stop_session(&self, _: Uuid, _: StopJournalSession) -> Reply<JournalStopped> {
+		Ok(JournalStopped {
+			termination_confirmed: true,
+		})
+	}
+	async fn document_limits(&self) -> Reply<DocumentLimits> {
+		Ok(DocumentLimits {
+			output_bytes: 1,
+			disk_bytes: 2,
+		})
+	}
+	async fn submit_document(&self, job: DocumentJob) -> Reply<IsolatedReceipt> {
+		self.stage(job.operation_id, job.chunk)?;
+		Ok(receipt(IsolatedProfile::Document, job.operation_id))
+	}
+	async fn document(&self, operation: Uuid) -> Reply<IsolatedReceipt> {
+		Ok(receipt(IsolatedProfile::Document, operation))
+	}
+	/// Answers `cancelled` only to a cancellation that carries the intent.
+	async fn cancel_document(
+		&self,
+		operation: Uuid,
+		intent: Option<CancelDocumentJob>,
+	) -> Reply<IsolatedReceipt> {
+		Ok(IsolatedReceipt {
+			status: intent.map_or("cancelling", |_| "cancelled").into(),
+			..receipt(IsolatedProfile::Document, operation)
+		})
+	}
+	async fn acknowledge_document(&self, _: Uuid, _: DocumentAck) -> Reply<IsolatedAcknowledged> {
+		Err(stale())
+	}
+	async fn document_output(
+		&self,
+		_: Uuid,
+		file: OutputName,
+		offset: u64,
+	) -> Reply<DocumentChunk> {
+		Ok(DocumentChunk {
+			data: file.as_ref().into(),
+			offset,
+			size: 9,
+			digest: String::new(),
+		})
+	}
+}
 #[async_trait::async_trait]
 impl CapacityControl for Controller {
 	async fn storage_capacity(&self) -> Reply<StorageCapacity> {
@@ -263,23 +355,6 @@ impl ControlPlane for Controller {
 		}
 		if parts.uri.path() == "/v2/refuse" {
 			return Err(stale());
-		}
-		if (parts.uri.path() == "/v2/document-jobs"
-			|| (parts.uri.path().starts_with("/v2/journal-eval/sessions/")
-				&& parts.uri.path().ends_with("/query")))
-			&& let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body)
-			&& let Some(op) = v["operation_id"].as_str()
-			&& let Some(data) = v["chunk"]["data"].as_str()
-		{
-			let decoded = decode_b64(data);
-			let mut map = self.chunks.lock().unwrap();
-			map.entry(op.to_owned())
-				.or_default()
-				.extend_from_slice(&decoded);
-			let total = map[op].len();
-			return Ok(serde_json::json!({"received": total})
-				.to_string()
-				.into_response());
 		}
 		Ok(format!("{} {}", body.len(), trace()).into_response())
 	}
@@ -501,6 +576,120 @@ async fn task_layer_routes_take_their_own_requests_only() {
 	assert!(refusal.contains("invalid_request"), "{refusal}");
 }
 
+#[tokio::test]
+async fn isolated_routes_take_their_own_requests_only() {
+	let (addr, _) = start(Auth::Loopback).await;
+	let call = async |route: &str, body: &str| {
+		let stream = TcpStream::connect(addr).await.unwrap();
+		let r = send(stream, route, body.as_bytes()).await;
+		assert!(r.contains("x-request-id: abc"), "{route}: {r}");
+		assert!(r.contains("cache-control: no-store"), "{route}: {r}");
+		let (head, body) = r.split_once("\r\n\r\n").unwrap();
+		let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+		(status, body.to_owned())
+	};
+	let requests: Vec<serde_json::Value> =
+		serde_json::from_str(include_str!("../../../fixtures/server-requests.json")).unwrap();
+	let sent = |scenario: &str| {
+		let case = requests.iter().find(|c| c["scenario"] == scenario).unwrap();
+		case["body"].clone()
+	};
+	let trace = "0123456789abcdef0123456789abcdef";
+	let id = "00000000-0000-0000-0000-00000000001f";
+	let (session, job) = (
+		format!("/v2/journal-eval/sessions/{id}"),
+		format!("/v2/document-jobs/{id}"),
+	);
+	let digest = "a".repeat(64);
+	let mut intent = serde_json::json!({"instance": id, "job": sent("document_job")});
+	intent["job"].as_object_mut().unwrap().remove("chunk");
+	for (path, body, status, want) in [
+		(
+			"/v2/journal-eval/sessions".to_owned(),
+			sent("journal_session"),
+			200,
+			"run_id",
+		),
+		(
+			format!("{session}/query"),
+			sent("journal_query"),
+			200,
+			trace,
+		),
+		(
+			format!("{session}/ack"),
+			serde_json::json!({"operation_id": id, "result_digest": digest}),
+			200,
+			r#"{"acknowledged":true}"#,
+		),
+		(
+			format!("{session}/stop"),
+			serde_json::json!({"run_id": id, "instance": id}),
+			200,
+			r#"{"termination_confirmed":true}"#,
+		),
+		("/v2/document-jobs".into(), sent("document_job"), 200, trace),
+		(format!("{job}/cancel"), intent, 200, r#""cancelled""#),
+		(
+			format!("{job}/ack"),
+			serde_json::json!({"result_digest": digest}),
+			409,
+			"stale_generation",
+		),
+	] {
+		let post = format!("POST {path}");
+		let answer = call(&post, &body.to_string()).await;
+		assert_eq!(answer.0, status, "{path}: {}", answer.1);
+		assert!(answer.1.contains(want), "{path}: {}", answer.1);
+		let mut unknown = body.clone();
+		unknown["command"] = "sh".into();
+		let mut wrong = vec![(post.clone(), unknown.to_string()), (post, "[]".into())];
+		if path.contains(id) {
+			let other = format!("POST {}", path.replace(id, "not-an-id"));
+			wrong.push((other, body.to_string()));
+		}
+		for (route, body) in wrong {
+			let (status, refusal) = call(&route, &body).await;
+			assert_eq!(status, 400, "{route}: {refusal}");
+			assert!(refusal.contains("invalid_request"), "{route}: {refusal}");
+		}
+		assert_eq!(call(&format!("DELETE {path}"), "").await.0, 405, "{path}");
+	}
+	for body in ["", "{}"] {
+		let (status, answer) = call(&format!("POST {job}/cancel"), body).await;
+		assert_eq!(status, 200, "{answer}");
+		assert!(answer.contains(r#""cancelling""#), "{answer}");
+	}
+	for (path, status, want) in [
+		(session.clone(), 200, r#""live":true"#),
+		(job.clone(), 200, trace),
+		(
+			"/v2/document-jobs/limits".into(),
+			200,
+			r#"{"output_bytes":1,"disk_bytes":2}"#,
+		),
+		(format!("{job}/files/a.txt"), 200, r#""offset":0"#),
+		(format!("{job}/files/a.txt?offset=7"), 200, r#""offset":7"#),
+		(
+			format!("{job}/files/a.txt?offset=-1"),
+			400,
+			"invalid_request",
+		),
+		(format!("{job}/files/..%2Fa"), 400, "invalid_request"),
+		("/v2/document-jobs/not-an-id".into(), 400, "invalid_request"),
+	] {
+		let answer = call(&format!("GET {path}"), "").await;
+		assert_eq!(answer.0, status, "{path}: {}", answer.1);
+		assert!(answer.1.contains(want), "{path}: {}", answer.1);
+		assert_eq!(call(&format!("PUT {path}"), "").await.0, 405, "{path}");
+	}
+	// Only the two routes that carry input chunks take more than 2 MiB.
+	let over = "0".repeat((2 << 20) + 1);
+	for path in [format!("{session}/ack"), format!("{job}/cancel")] {
+		assert_eq!(call(&format!("POST {path}"), &over).await.0, 413, "{path}");
+	}
+}
+
 fn encode_b64(bytes: &[u8]) -> String {
 	const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -558,22 +747,43 @@ async fn isolated_profile_6mib_chunk_contract() {
 	let second_chunk: Vec<u8> = (0..65536).map(|i| ((i * 7) % 251) as u8).collect();
 	let expected = [first_chunk.as_slice(), second_chunk.as_slice()].concat();
 
-	for (label, route) in [
-		("document", "POST /v2/document-jobs"),
+	for (label, route, input, manifest) in [
+		(
+			"document",
+			"POST /v2/document-jobs",
+			"original",
+			serde_json::json!({
+				"profile": "document",
+				"operation": {"kind": "extract", "mode": "all"},
+				"output_bytes": 1,
+				"disk_bytes": 1,
+			}),
+		),
 		(
 			"journal",
 			"POST /v2/journal-eval/sessions/11111111-1111-1111-1111-111111111111/query",
+			"journal.jsonl",
+			serde_json::json!({
+				"profile": "journal_eval",
+				"run_id": Uuid::nil(),
+				"instance": Uuid::nil(),
+				"epoch": 1,
+				"code": "journal()",
+			}),
 		),
 	] {
-		let op = Uuid::new_v4().to_string();
+		let op = Uuid::new_v4();
 		for (offset, chunk) in [(0usize, &first_chunk), (first_chunk.len(), &second_chunk)] {
-			let payload = serde_json::json!({
-				"profile": if label == "document" { "document" } else { "journal_eval" },
+			let mut payload = serde_json::json!({
 				"operation_id": op,
-				"input": {"path": if label == "document" { "original" } else { "journal.jsonl" }, "size": expected.len(), "digest": "a".repeat(64)},
+				"usage_tenant": "tenant",
+				"seconds": 1,
+				"input": {"path": input, "size": expected.len(), "digest": "a".repeat(64)},
 				"chunk": {"offset": offset, "data": encode_b64(chunk)},
-			})
-			.to_string();
+			});
+			let rest = manifest.as_object().unwrap().clone();
+			payload.as_object_mut().unwrap().extend(rest);
+			let payload = payload.to_string();
 			assert!(payload.len() > (2 << 20) || offset > 0);
 			assert!(payload.len() <= (6 << 20));
 			let r = send(
@@ -782,6 +992,9 @@ async fn workload_authorization_and_rotation() {
 			("server", "red", "/v3/task-pods/observations", 403),
 			("activity", "blue", "/v3/task-pods/observations", 403),
 			("worker", "red", "/v2/storage-capacity", 403),
+			("server", "", "/v2/document-jobs/limits", 200),
+			("server", "red", "/v2/document-jobs/limits", 403),
+			("activity", "blue", "/v2/document-jobs/limits", 403),
 			("activity", "blue", "/v2/allocations", 403),
 			("activity", "blue", "/v3/legacy-spaces/purge", 403),
 			("worker", "red", "/v3/legacy-spaces/purge", 403),

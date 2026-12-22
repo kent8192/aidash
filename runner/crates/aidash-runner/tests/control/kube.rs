@@ -21,6 +21,29 @@ use std::{
 };
 use tokio::sync::{Notify, mpsc};
 
+/// Holds one exec until the test releases it.
+#[derive(Default)]
+pub struct Hold {
+	entered: Notify,
+	released: Notify,
+}
+impl Hold {
+	async fn pass(&self) {
+		self.entered.notify_one();
+		self.released.notified().await;
+	}
+	/// Wait until the exec is held. Kubernetes lists its Pod before that.
+	pub async fn entered(&self) {
+		tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+			.await
+			.expect("the exec never started");
+	}
+	/// Release the exec, also one that is not held yet.
+	pub fn release(&self) {
+		self.released.notify_one();
+	}
+}
+
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
 pub struct Cluster {
@@ -31,6 +54,8 @@ pub struct Cluster {
 	pub fail_image_probe: Arc<AtomicBool>,
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
 	pub fail_isolated_retire: Arc<AtomicBool>,
+	/// The node guard is not listed and does not answer.
+	pub lose_guard: Arc<AtomicBool>,
 	/// The Kubernetes read that fails: `pods`, `claims`, `nodes`, `capacities` or `class`.
 	pub fail_read: Arc<Mutex<Option<&'static str>>>,
 	/// The API status a claim patch answers instead of applying it.
@@ -44,8 +69,8 @@ pub struct Cluster {
 	pub hold_copy: Arc<Mutex<Option<Arc<Notify>>>>,
 	/// The connection to the helper breaks after this many bytes.
 	pub break_copy: Arc<Mutex<Option<usize>>>,
-	pub block_doc_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
-	pub block_journal_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+	pub hold_document: Arc<Mutex<Option<Arc<Hold>>>>,
+	pub hold_journal: Arc<Mutex<Option<Arc<Hold>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
@@ -179,6 +204,9 @@ impl KubeTransport for Cluster {
 	}
 	async fn list(&self, labels: &str) -> Result<Vec<Pod>> {
 		if labels.contains("guard") {
+			if self.lose_guard.load(Ordering::SeqCst) {
+				return Ok(vec![]);
+			}
 			return Ok(vec![ready(serde_json::from_value(
 				json!({"metadata":{"name":"guard"}}),
 			)?)]);
@@ -375,6 +403,11 @@ impl KubeTransport for Cluster {
 		} else if cmd == "/opt/aidash/aidash-sandbox-tools --capabilities" {
 			json!({"protocol_version":"1.0.0","capabilities":["browser","render","overlay"]})
 		} else if cmd.contains("node-guard") {
+			if self.lose_guard.load(Ordering::SeqCst) {
+				let mut lost = output(vec![]);
+				lost.outcome = Outcome::Unknown("node guard lost".into());
+				return lost;
+			}
 			self.guard_requests.lock().unwrap().push(payload.clone());
 			match payload["action"].as_str() {
 				Some("v2_limits") => json!({"host_tasks":448,"guest_processes":128,"swap_bytes":0}),
@@ -417,9 +450,9 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains("/opt/aidash/aidash-sandbox-tools render 1 ") {
 			json!({"state":"unsupported"})
 		} else if cmd.contains("extract.py") {
-			let gate = self.block_doc_exec.lock().unwrap().clone();
-			if let Some(notify) = gate {
-				notify.notified().await;
+			let hold = self.hold_document.lock().unwrap().clone();
+			if let Some(hold) = hold {
+				hold.pass().await;
 			}
 			json!({"state":"ready","units":1,"output":"extracted.txt"})
 		} else if cmd.contains("image-status") {
@@ -482,9 +515,9 @@ impl KubeTransport for Cluster {
 				json!({"status":"running"})
 			}
 		} else if cmd.contains("lines=[json.loads") {
-			let gate = self.block_journal_exec.lock().unwrap().clone();
-			if let Some(notify) = gate {
-				notify.notified().await;
+			let hold = self.hold_journal.lock().unwrap().clone();
+			if let Some(hold) = hold {
+				hold.pass().await;
 			}
 			return output(b"1\n".to_vec());
 		} else {

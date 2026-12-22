@@ -2,7 +2,9 @@
 pub mod kube_transport;
 mod listener;
 pub mod telemetry;
-pub use api::{BaseBlobControl, CapacityControl, RunnerApi, TaskLayerControl, TaskPodControl};
+pub use api::{
+	BaseBlobControl, CapacityControl, IsolatedControl, RunnerApi, TaskLayerControl, TaskPodControl,
+};
 pub use listener::{Auth, serve};
 
 use aidash_runner_protocol::{control::*, version::*};
@@ -111,6 +113,7 @@ fn routes(p: Arc<dyn RunnerApi>) -> Router {
 		.merge(api::task_pods(p.clone()))
 		.merge(api::task_layers(p.clone()))
 		.merge(api::base_blobs(p.clone()))
+		.merge(api::isolated(p.clone()))
 		.merge(api::capacity(p))
 		.layer(DefaultBodyLimit::max(2 << 20))
 		.route(
@@ -118,8 +121,6 @@ fn routes(p: Arc<dyn RunnerApi>) -> Router {
 			any(dispatch).layer(DefaultBodyLimit::max((2 << 20) + 1024)),
 		);
 	for path in [
-		"/v2/document-jobs",
-		"/v2/journal-eval/sessions/{id}/query",
 		"/v2/mcp/call",
 		"/v2/browser/call",
 		"/v3/tasks/{task}/mcp/call",
@@ -133,13 +134,9 @@ fn routes(p: Arc<dyn RunnerApi>) -> Router {
 	] {
 		app = app.route(path, any(dispatch).layer(DefaultBodyLimit::max(16 << 20)));
 	}
-	app.route(
-		"/v2/document-jobs",
-		post(dispatch).layer(DefaultBodyLimit::max(23 << 20)),
-	)
-	.fallback(|| async { StatusCode::NOT_FOUND })
-	.layer(axum::middleware::from_fn(boundary))
-	.with_state(plane)
+	app.fallback(|| async { StatusCode::NOT_FOUND })
+		.layer(axum::middleware::from_fn(boundary))
+		.with_state(plane)
 }
 
 async fn boundary(req: Request, next: axum::middleware::Next) -> Response {

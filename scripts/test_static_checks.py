@@ -316,6 +316,100 @@ class RunnerTaskPodStateTests(unittest.TestCase):
                 self.assertIn("execution-v2-spaces", error)
 
 
+class RunnerRouteTests(unittest.TestCase):
+    LIB = "runner/crates/aidash-runner/src/lib.rs"
+    API = "runner/crates/aidash-runner/src/api.rs"
+
+    def errors(self, lib, api=""):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return static_checks.check_runner_routes(tree.write(self.LIB, lib).write(self.API, api).root)
+
+    def test_the_runner_registers_each_route_once(self):
+        self.assertEqual(static_checks.check_runner_routes(static_checks.ROOT), [])
+
+    def test_distinct_methods_and_paths_pass(self):
+        api = """
+            macro_rules! task_call { ($call:ident) => { post(|State(p): State<Layers>, body: Bytes| async move { p.$call(body) }) }; }
+            fn blobs() -> Router {
+                let methods = MethodFilter::HEAD.or(MethodFilter::PATCH);
+                Router::new()
+                    .route("/v3/spaces/{space}/base/blobs/{digest}", on(methods, blob).layer(limit()))
+                    .route("/v3/tasks/{task}/pods/stop", task_call!(stop))
+            }
+        """
+        lib = """
+            fn routes() -> Router {
+                let health = || get(|State(p): State<Plane>| async move { p.handshake().await.map(Json) });
+                // .route("/v2/document-jobs", any(dispatch))
+                let mut app = Router::new()
+                    .route("/v2/health", health())
+                    .route("/v2/{*path}", any(dispatch))
+                    .route("/v2/document-jobs", post(submit).layer(DefaultBodyLimit::max(6 << 20)))
+                    .route("/v2/document-jobs/{operation}", get(document).delete(forget));
+                for path in ["/v2/mcp/call", "/v3/tasks/{task}/mcp/call"] {
+                    app = app.route(path, any(dispatch).layer(limit()));
+                }
+                app
+            }
+            #[cfg(test)]
+            mod tests { fn fake() { Router::new().route("/v2/document-jobs", any(dispatch)); } }
+        """
+        self.assertEqual(self.errors(lib, api), [])
+
+    def test_the_second_document_jobs_registration_fails(self):
+        [error] = self.errors("""fn routes() {
+            for path in ["/v2/browser/call", "/v2/mcp/call"] {
+                app = app.route(path, any(dispatch).layer(DefaultBodyLimit::max(6 << 20)));
+            }
+            app.route(
+                "/v2/mcp/call",
+                post(dispatch).layer(DefaultBodyLimit::max(23 << 20)),
+            )
+        }""")
+        self.assertIn(f"{self.LIB}:5: post /v2/mcp/call is already registered at {self.LIB}:3", error)
+
+    def test_duplicates_fail_in_any_order_file_and_spelling(self):
+        any_first = 'fn a() { r.route("/v2/x/{id}", any(a)); }'
+        for first, second in (
+            ('any(a)', 'get(b)'), ('get(a)', 'any(b)'), ('any(a)', 'any(b)'), ('get(a)', 'post(a).get(b)'),
+            ('post(a)', 'call!(b)'), ('on(MethodFilter::PATCH, a)', 'patch(b)'),
+        ):
+            with self.subTest(first=first, second=second):
+                [error] = self.errors(
+                    f'fn a() {{ r.route("/v2/x/{{id}}", {first}); }}',
+                    f'macro_rules! call {{ ($c:ident) => {{ post($c) }}; }}\nfn b() {{ r.route("/v2/x/{{operation}}", {second}); }}',
+                )
+                self.assertIn("is already registered at", error)
+        self.assertEqual(self.errors(any_first, 'fn b() { r.route("/v2/x/{id}/y", any(b)); }'), [])
+
+    def test_a_typed_family_does_not_return_to_dispatch(self):
+        for prefix in static_checks.RUNNER_TYPED_ROUTES:
+            for path in (prefix.rstrip("/"), f"{prefix.rstrip('/')}/new", f"{prefix.rstrip('/')}/{{*rest}}"):
+                with self.subTest(path=path):
+                    [error] = self.errors(f'fn a() {{ r.route("{path.replace("{task}", "{id}")}", post(dispatch)); }}')
+                    self.assertIn("do not route it through dispatch", error)
+        self.assertEqual(self.errors("""fn a() {
+            r.route("/v2/document-jobs-archive", post(dispatch)).route("/v3/tasks/{task}/files/{op}", any(dispatch));
+        }"""), [])
+        [error] = self.errors("""fn a() {
+            let legacy = || any(dispatch);
+            r.route("/v2/allocations", legacy());
+        }""")
+        self.assertIn("do not route it through dispatch", error)
+
+    def test_a_route_the_check_cannot_read_fails(self):
+        for source in ('r.route(JOBS, post(a))', 'r.route("/v2/a", router())', 'r.nest("/v2", inner())',
+                       'r.route("/v2/a", on(chosen(), a))'):
+            with self.subTest(source=source):
+                errors = self.errors(f"fn a() {{ {source}; }}")
+                self.assertIn("so this check can read it", errors[0])
+
+    def test_no_route_means_the_check_lost_its_source(self):
+        [error] = self.errors("fn a() {}")
+        self.assertIn("no route found", error)
+
+
 class LifecycleSeamTests(unittest.TestCase):
     SEAM = "server/src/apps/execution/repositories/task_pods/lifecycle.rs"
     REPOSITORY = "server/src/apps/execution/repositories/task_pods/unsaved.rs"

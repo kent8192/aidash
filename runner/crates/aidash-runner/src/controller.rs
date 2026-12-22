@@ -403,13 +403,11 @@ impl ControlPlane for Controller {
 	}
 	async fn dispatch(&self, p: Parts, b: Bytes) -> Reply<Response> {
 		let path = p.uri.path();
-		let family =
-			|s: &str| path == s || path.strip_prefix(s).is_some_and(|t| t.starts_with('/'));
-		if family("/v3/external-agent-jobs") {
+		if path
+			.strip_prefix("/v3/external-agent-jobs")
+			.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+		{
 			return self.external(&p, b).await;
-		}
-		if family("/v2/journal-eval/sessions") || family("/v2/document-jobs") {
-			return self.isolated(&p, b).await;
 		}
 		let (task, route) = if let Some(t) = path.strip_prefix("/v3/tasks/") {
 			let (id, r) = t.split_once('/').ok_or_else(bad)?;

@@ -263,9 +263,16 @@ impl Controller {
 			self.run_profile(id, &live, &name, profile).await
 		}
 		.await;
-		self.kube
-			.delete(&name, &uid, Duration::from_secs(70))
-			.await?;
+		if result.is_ok() {
+			// `run_profile` succeeds only with the guard's stop proof.
+			self.kube
+				.delete(&name, &uid, Duration::from_secs(70))
+				.await?;
+		} else {
+			self.retire_isolated(id)
+				.await
+				.map_err(|_| anyhow::anyhow!("sandbox stop unconfirmed"))?;
+		}
 		result
 	}
 	async fn run_profile(&self, id: Uuid, pod: &Pod, name: &str, profile: Profile) -> Result<V> {

@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|runner-image-sources|runner-python-imports|runner-fixtures|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|runner-image-sources|runner-python-imports|runner-fixtures|observation-kinds|runner-task-pod-state|runner-routes|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -510,6 +510,110 @@ def check_runner_task_pod_state(root):
                     f"{name}:{text.count(chr(10), 0, match.start()) + 1}: do not keep {found!r} in the Runner journal; "
                     "report a Runner observation or read the server's values and the Kubernetes labels (ADR 0217)"
                 )
+    return errors
+
+
+# Route families with typed handlers (#2119). A family never goes back to the
+# untyped `ControlPlane::dispatch`; add each one here when its routes move.
+RUNNER_TYPED_ROUTES = (
+    "/v3/task-pods/", "/v3/task-pool/", "/v2/storage-capacity", "/v2/capacity-metrics", "/v2/allocations",
+    "/v2/document-jobs", "/v2/journal-eval/", "/v3/spaces/", "/v3/legacy-spaces/",
+    "/v3/tasks/{task}/pods/", "/v3/tasks/{task}/layer/",
+)
+AXUM_ROUTE = re.compile(r"\.\s*(route|nest|nest_service|route_service)\s*\(")
+AXUM_METHOD = re.compile(r"\b(any|get|post|put|patch|delete|head|options|trace|connect)\s*\(")
+METHOD_FILTER = re.compile(r"\bMethodFilter::(\w+)")
+
+
+def _bracketed(code, start):
+    """The end of the bracket that opens at `start`, and the offsets of its top-level commas."""
+    depth, commas = 0, []
+    for at in range(start, len(code)):
+        if code[at] in "([{":
+            depth += 1
+        elif code[at] in ")]}":
+            depth -= 1
+            if not depth:
+                return at, commas
+        elif code[at] == "," and depth == 1:
+            commas.append(at)
+    return len(code), commas
+
+
+def _definition(code, name):
+    """The `let`, `fn` or macro called `name`, or an empty string."""
+    found = re.search(rf"\blet\s+{name}\s*=[^;]*|\b(?:fn\s+|macro_rules!\s*){name}\b[^{{]*", code)
+    if not found:
+        return ""
+    if found[0].startswith("let"):
+        return found[0]
+    return code[found.start():_bracketed(code, found.end())[0]]
+
+
+def _route_paths(text, code, start, end):
+    """The paths of a route: a literal, or the literals the enclosing loop runs over."""
+    literal = RUST_STRING.fullmatch(text[start:end].strip())
+    if literal:
+        return [literal[1]]
+    name = re.escape(code[start:end].strip())
+    loops = list(re.finditer(rf"\bfor\s+{name}\s+in\s+\[", code[:start])) if name else []
+    if not loops:
+        return []
+    first = loops[-1].end() - 1
+    return [found[1] for found in RUST_STRING.finditer(text[first:_bracketed(code, first)[0]])]
+
+
+def _route_methods(code, handler):
+    """The methods a method router serves, and the source that names its handler."""
+    if re.match(r"on\s*\(", handler):
+        filters = METHOD_FILTER.findall(handler)
+        if not filters:
+            argument = re.match(r"on\s*\(\s*(\w+)", handler)
+            filters = METHOD_FILTER.findall(_definition(code, argument[1])) if argument else []
+        return {name.lower() for name in filters}, handler
+    methods, at = set(), 0
+    while found := AXUM_METHOD.search(handler, at):
+        methods.add(found[1])
+        at = _bracketed(handler, found.end() - 1)[0]
+    helper = re.match(r"(\w+)\s*!?\s*\(", handler)
+    if helper and not AXUM_METHOD.match(handler):
+        # A helper such as `task_call!(stop)` names the method in its definition.
+        definition = _definition(code, helper[1])
+        found = AXUM_METHOD.search(definition)
+        return ({found[1]} if found else set()), handler + definition
+    return methods, handler
+
+
+def check_runner_routes(root):
+    """The Runner registers each method and path once, and typed families stay typed (#2119).
+
+    axum merges `any` with a specific method on one path without a word, so a
+    second registration replaced the 6 MiB body limit of /v2/document-jobs."""
+    errors, served = [], {}
+    typed = [re.sub(r"\{\w+\}", "{}", prefix).rstrip("/") for prefix in RUNNER_TYPED_ROUTES]
+    for name, text, code in _runner_production_sources(root):
+        for match in AXUM_ROUTE.finditer(code):
+            where = f"{name}:{code.count(chr(10), 0, match.start()) + 1}"
+            end, commas = _bracketed(code, match.end() - 1)
+            paths = _route_paths(text, code, match.end(), commas[0]) if commas else []
+            methods, handler = _route_methods(code, code[commas[0] + 1:end].strip()) if commas else (set(), "")
+            if match[1] != "route" or not paths or not methods:
+                errors.append(f"{where}: register with .route(\"/path\", method(handler)), so this check can read it")
+                continue
+            for path in paths:
+                shape = re.sub(r"\{\w+\}", "{}", path)
+                if re.search(r"\bdispatch\b", handler) and any(
+                    shape == prefix or shape.startswith(f"{prefix}/") for prefix in typed
+                ):
+                    errors.append(f"{where}: {path} has a typed handler; do not route it through dispatch (#2119)")
+                known = served.setdefault(shape, {})
+                for method in sorted(methods):
+                    first = known.get(method) or known.get("any") or (method == "any" and next(iter(known.values()), None))
+                    if first:
+                        errors.append(f"{where}: {method} {path} is already registered at {first}")
+                    known.setdefault(method, where)
+    if not served:
+        errors.append(f"{RUNNER_SOURCES}: no route found; update this check to where the Runner registers them")
     return errors
 
 
@@ -2351,6 +2455,7 @@ CHECKS = {
     "runner-codes": check_runner_codes,
     "observation-kinds": check_observation_kinds,
     "runner-task-pod-state": check_runner_task_pod_state,
+    "runner-routes": check_runner_routes,
     "lifecycle-seam": check_lifecycle_seam,
     "runner-outside-locks": check_runner_outside_locks,
     "runner-identity": check_runner_identity,
