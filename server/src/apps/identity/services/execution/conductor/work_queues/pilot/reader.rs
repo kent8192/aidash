@@ -105,27 +105,68 @@ pub(crate) struct ConsumerRunReader<'a> {
 
 /// Where the consumer's access found one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Found {
+pub(super) enum Found {
 	Blob(String),
 	/// A legacy attachment keeps its bytes in its row; this is their digest.
 	Inline(String),
 	Absent,
 }
 
-/// The Space Base version that is current while a file is looked up.
+/// One version of a Space Base.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Space {
+struct Base {
 	digest: String,
 	bytes: u64,
 }
 
-enum Lookup {
+/// The Space the consumer's sandbox mounts. One pass over the files reads it
+/// once, so no two files can come from different versions of its Base.
+pub(super) struct ThreadSpace {
+	id: Uuid,
+	base: Option<Base>,
+}
+
+impl ThreadSpace {
+	/// `None` when no file lies in a Space.
+	pub(super) async fn of(
+		access: &mut Access,
+		tenant: &str,
+		thread: Uuid,
+		files: &[ItemFile],
+	) -> Result<Option<Self>> {
+		if !files
+			.iter()
+			.any(|file| matches!(file.place, DeliverableBinding::SpaceFile { .. }))
+		{
+			return Ok(None);
+		}
+		let id = scratch::thread_space_id(&mut **access.tx, tenant, thread).await?;
+		let base = SpaceBaseVersion::objects()
+			.filter(SpaceBaseVersion::field_scratch_space_id().eq(id))
+			.filter(SpaceBaseVersion::field_is_current().eq(true))
+			.all_with_executor(&mut **access.tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+			.map(|version| Base {
+				digest: version.digest,
+				bytes: version.manifest_bytes as u64,
+			});
+		Ok(Some(Self { id, base }))
+	}
+
+	/// The digest of the version every file of the pass is looked up in.
+	pub(super) fn digest(&self) -> Option<&str> {
+		self.base.as_ref().map(|base| base.digest.as_str())
+	}
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Lookup {
 	Found(Found),
-	/// The path is looked up in the Space's manifest, outside the transaction.
-	InSpace {
-		space: Option<Space>,
-		path: String,
-	},
+	/// The path is looked up in the manifest of the pass's Space Base, outside
+	/// the transaction.
+	InSpace(String),
 }
 
 impl<'a> ConsumerRunReader<'a> {
@@ -166,7 +207,7 @@ impl<'a> ConsumerRunReader<'a> {
 	}
 
 	/// Find every file through the consumer's current access, with the digest of
-	/// the Space Base that was looked at.
+	/// the one Space Base version all of them were looked up in.
 	async fn locate(
 		&self,
 		tenant: &str,
@@ -174,43 +215,35 @@ impl<'a> ConsumerRunReader<'a> {
 		files: &[ItemFile],
 	) -> Result<(Vec<Found>, Option<String>)> {
 		let (mut access, thread) = self.access(tenant, consumer).await?;
-		let lookups: Result<Vec<Lookup>> = async {
+		let looked: Result<(Option<ThreadSpace>, Vec<Lookup>)> = async {
+			let space = ThreadSpace::of(&mut access, tenant, thread, files).await?;
 			let mut lookups = Vec::with_capacity(files.len());
 			for file in files {
-				lookups.push(look_up(&mut access, tenant, thread, file).await?);
+				lookups.push(look_up(&mut access, tenant, space.as_ref(), file).await?);
 			}
-			Ok(lookups)
+			Ok((space, lookups))
 		}
 		.await;
-		let lookups = access.finish(lookups).await?;
+		let (space, lookups) = access.finish(looked).await?;
 
-		let mut manifests: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-		let mut found = Vec::with_capacity(lookups.len());
-		let mut space_base = None;
-		for lookup in lookups {
-			found.push(match lookup {
+		let base = space.and_then(|space| space.base);
+		let manifest = match &base {
+			Some(base) => self.manifest(tenant, base).await?,
+			None => BTreeMap::new(),
+		};
+		let found = lookups
+			.into_iter()
+			.map(|lookup| match lookup {
 				Lookup::Found(found) => found,
-				Lookup::InSpace { space: None, .. } => Found::Absent,
-				Lookup::InSpace {
-					space: Some(space),
-					path,
-				} => {
-					if !manifests.contains_key(&space.digest) {
-						let files = self.manifest(tenant, &space).await?;
-						manifests.insert(space.digest.clone(), files);
-					}
-					space_base = Some(space.digest.clone());
-					match manifests[&space.digest].get(&path) {
-						Some(digest) => Found::Blob(digest.clone()),
-						None => Found::Absent,
-					}
-				}
-			});
-		}
-		Ok((found, space_base))
+				Lookup::InSpace(path) => manifest
+					.get(&path)
+					.map_or(Found::Absent, |digest| Found::Blob(digest.clone())),
+			})
+			.collect();
+		Ok((found, base.map(|base| base.digest)))
 	}
 
-	async fn manifest(&self, tenant: &str, space: &Space) -> Result<BTreeMap<String, String>> {
+	async fn manifest(&self, tenant: &str, space: &Base) -> Result<BTreeMap<String, String>> {
 		let blobs = self.f.store.capabilities.blob_store().await?;
 		let digest = space
 			.digest
@@ -241,26 +274,23 @@ impl<'a> ConsumerRunReader<'a> {
 		let blobs = self.f.store.capabilities.blob_store().await?;
 		let mut observed: Vec<(DeliverableId, Sha256Digest)> = Vec::with_capacity(found.len());
 		let mut mismatched = Vec::new();
+		// Look at every file before concluding: what is wrong with one must not
+		// depend on which file came first.
+		let mut missing = None;
+		let mut pending = None;
 		for (file, found) in result.files.iter().zip(&found) {
 			let digest = match found {
 				Found::Absent => {
-					return Ok(PilotReadOutcome::MissingExpectedOutput(format!(
-						"The consumer found no {}.",
-						place_name(&file.place)
-					)));
+					missing.get_or_insert_with(|| place_name(&file.place));
+					continue;
 				}
 				// Other content lies at the place; its bytes prove nothing more.
 				Found::Blob(digest) if digest != file.digest.as_str() => digest.clone(),
 				Found::Blob(digest) => match hash(blobs.as_ref(), tenant, digest).await? {
 					Some(read) => read,
 					None => {
-						return Ok(PilotReadOutcome::Unverifiable {
-							reason: UnverifiableReason::PublicationPending,
-							detail: format!(
-								"The content of {} is not in storage yet.",
-								place_name(&file.place)
-							),
-						});
+						pending.get_or_insert_with(|| place_name(&file.place));
+						continue;
 					}
 				},
 				Found::Inline(digest) => digest.clone(),
@@ -282,6 +312,22 @@ impl<'a> ConsumerRunReader<'a> {
 				reason: UnverifiableReason::PublicationPending,
 				detail: "The delivered result changed while the consumer read it.".into(),
 			});
+		}
+		// Changed content is a fact about a file and taints it. It outweighs a
+		// file that is gone, which a repair can still bring, and both outweigh
+		// one that is only late.
+		if mismatched.is_empty() {
+			if let Some(place) = missing {
+				return Ok(PilotReadOutcome::MissingExpectedOutput(format!(
+					"The consumer found no {place}."
+				)));
+			}
+			if let Some(place) = pending {
+				return Ok(PilotReadOutcome::Unverifiable {
+					reason: UnverifiableReason::PublicationPending,
+					detail: format!("The content of {place} is not in storage yet."),
+				});
+			}
 		}
 		Ok(PilotReadOutcome::Read {
 			observed: if mismatched.is_empty() {
@@ -387,17 +433,19 @@ async fn standing_of(
 	files: &[ItemFile],
 	space_base: Option<&Sha256Digest>,
 ) -> Result<Standing> {
+	let space = ThreadSpace::of(access, tenant, thread, files).await?;
+	let base = space.as_ref().and_then(ThreadSpace::digest);
 	let mut standing = Standing::Unchanged;
 	for file in files {
-		let there = match look_up(access, tenant, thread, file).await {
+		let there = match look_up(access, tenant, space.as_ref(), file).await {
 			Ok(Lookup::Found(Found::Blob(digest) | Found::Inline(digest))) => {
 				digest == file.digest.as_str()
 			}
-			Ok(Lookup::Found(Found::Absent) | Lookup::InSpace { space: None, .. })
-			| Err(Error::NotFound(_)) => false,
-			Ok(Lookup::InSpace {
-				space: Some(space), ..
-			}) => space_base.is_some_and(|read| read.as_str() == space.digest),
+			Ok(Lookup::Found(Found::Absent)) | Err(Error::NotFound(_)) => false,
+			Ok(Lookup::InSpace(_)) => match (space_base, base) {
+				(Some(read), Some(base)) => read.as_str() == base,
+				_ => false,
+			},
 			Err(error) if error.is_forbidden() => return Ok(Standing::Denied),
 			Err(error) => return Err(error),
 		};
@@ -408,11 +456,11 @@ async fn standing_of(
 	Ok(standing)
 }
 
-/// Find one file under the access of the Run that works in `thread`.
-async fn look_up(
+/// Find one file under the consumer's access. `space` is what its Thread mounts.
+pub(super) async fn look_up(
 	access: &mut Access,
 	tenant: &str,
-	thread: Uuid,
+	space: Option<&ThreadSpace>,
 	file: &ItemFile,
 ) -> Result<Lookup> {
 	Ok(match &file.place {
@@ -447,26 +495,12 @@ async fn look_up(
 		}
 		DeliverableBinding::SpaceFile { space_id, path, .. } => {
 			// The consumer's sandbox mounts the Space of its own Thread.
-			if scratch::thread_space_id(&mut **access.tx, tenant, thread).await? != *space_id {
+			if space.is_none_or(|space| space.id != *space_id) {
 				return Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
 				));
 			}
-			let space = SpaceBaseVersion::objects()
-				.filter(SpaceBaseVersion::field_scratch_space_id().eq(*space_id))
-				.filter(SpaceBaseVersion::field_is_current().eq(true))
-				.all_with_executor(&mut **access.tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.pop()
-				.map(|version| Space {
-					digest: version.digest,
-					bytes: version.manifest_bytes as u64,
-				});
-			Lookup::InSpace {
-				space,
-				path: path.clone(),
-			}
+			Lookup::InSpace(path.clone())
 		}
 		DeliverableBinding::ThreadAttachment {
 			thread_id,
@@ -481,6 +515,7 @@ async fn look_up(
 			}
 			let attachment = ChannelAttachment::objects()
 				.filter(ChannelAttachment::field_tenant().eq(tenant.to_owned()))
+				.filter(ChannelAttachment::field_thread_id().eq(*thread_id))
 				.filter(ChannelAttachment::field_id().eq(*attachment_id))
 				.all_with_executor(&mut **access.tx)
 				.await
@@ -498,7 +533,13 @@ async fn look_up(
 		DeliverableBinding::Folded { .. }
 		| DeliverableBinding::WorkQueueDelivery { .. }
 		| DeliverableBinding::ConsumerVerified { .. }
-		| DeliverableBinding::OutsideVersion { .. } => Lookup::Found(Found::Absent),
+		| DeliverableBinding::OutsideVersion { .. } => {
+			// `ItemFile` is only built for the places above. An unknown place is
+			// not a confirmed absence.
+			return Err(Error::Internal(
+				"a delivered file has no place a consumer can read".into(),
+			));
+		}
 	})
 }
 

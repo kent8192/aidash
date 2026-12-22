@@ -1293,43 +1293,9 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 	on_deep_stack(database, |database| async move {
 		let card = PilotCard::new(&database, "pilot-space", 15).await;
 		let read = "a".repeat(64);
-		let space_id = {
-			let mut tx = card.env.begin().await;
-			let space_id = crate::apps::workspaces::repositories::scratch::thread_space_id(
-				tx.as_mut(),
-				&card.env.tenant,
-				card.thread,
-			)
-			.await
-			.unwrap();
-			let (sql, values) = Query::insert()
-				.into_table(Alias::new("execution_space_base_versions"))
-				.columns(
-					[
-						"id",
-						"tenant",
-						"scratch_space_id",
-						"digest",
-						"manifest_bytes",
-						"is_current",
-						"created_at",
-					]
-					.map(Alias::new),
-				)
-				.values_panic([
-					reinhardt::query::Value::from(Uuid::new_v4()),
-					card.env.tenant.clone().into(),
-					space_id.into(),
-					read.clone().into(),
-					1_i64.into(),
-					true.into(),
-					Utc::now().into(),
-				])
-				.build(PostgresQueryBuilder);
-			tx.execute(&sql, convert_values(values)).await.unwrap();
-			tx.commit().await.unwrap();
-			space_id
-		};
+		let mut tx = card.env.begin().await;
+		let space_id = space_base(&card, &mut tx, &read).await;
+		tx.commit().await.unwrap();
 		let file = Output {
 			place: Place::SpaceBase {
 				space_id,
@@ -1363,6 +1329,164 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 			);
 		}
 		tx.commit().await.unwrap();
+	});
+}
+
+/// Make `digest` the current version of the Base that the card's Thread mounts.
+async fn space_base(card: &PilotCard, tx: &mut native::Transaction, digest: &str) -> Uuid {
+	let space_id = crate::apps::workspaces::repositories::scratch::thread_space_id(
+		tx.as_mut(),
+		&card.env.tenant,
+		card.thread,
+	)
+	.await
+	.unwrap();
+	let (sql, values) = Query::update()
+		.table(Alias::new("execution_space_base_versions"))
+		.value_expr(Alias::new("is_current"), Expr::value(false))
+		.and_where(Expr::col("scratch_space_id").eq(Expr::value(space_id)))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await.unwrap();
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new("execution_space_base_versions"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"scratch_space_id",
+				"digest",
+				"manifest_bytes",
+				"is_current",
+				"created_at",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			reinhardt::query::Value::from(Uuid::new_v4()),
+			card.env.tenant.clone().into(),
+			space_id.into(),
+			digest.to_owned().into(),
+			1_i64.into(),
+			true.into(),
+			Utc::now().into(),
+		])
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await.unwrap();
+	space_id
+}
+
+/// The Base moves between the lookups of two files. Both still come from the
+/// version the pass began with, so its proof names the version it really read
+/// and the move voids it.
+#[rstest]
+fn a_space_base_that_moves_between_two_files_is_read_as_one_version(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-space-moves", 15).await;
+		let (before, after) = ("a".repeat(64), "b".repeat(64));
+		let mut tx = card.env.begin().await;
+		let space_id = space_base(&card, &mut tx, &before).await;
+		tx.commit().await.unwrap();
+		let files = ["out/a.txt", "out/b.txt"].map(|path| Output {
+			place: Place::SpaceBase {
+				space_id,
+				path: path.into(),
+			},
+			..output(space_id, 1, path, path.as_bytes())
+		});
+		card.finish(1, &files).await;
+		let reader = card.reader();
+		let host = Host::Subject(&card.env.alice);
+		let sample = advance(&card.federation, host, &card.at(Utc::now()), &reader)
+			.await
+			.unwrap()
+			.expect("the finished sample starts a check");
+		let Consumer::Reads { run, .. } = sample.consumer else {
+			panic!("a Run of the collector reads the result");
+		};
+		let files = &sample.result.as_ref().unwrap().files;
+		assert_eq!(files.len(), 2);
+
+		let tenant = card.env.tenant.as_str();
+		let mut access = Access::begin(&card.federation.store, &card.env.alice)
+			.await
+			.unwrap();
+		let space = reader::ThreadSpace::of(&mut access, tenant, card.thread, files)
+			.await
+			.unwrap();
+		for file in files {
+			let DeliverableBinding::SpaceFile { path, .. } = &file.place else {
+				panic!("both files lie in the Space Base");
+			};
+			assert_eq!(
+				reader::look_up(&mut access, tenant, space.as_ref(), file)
+					.await
+					.unwrap(),
+				reader::Lookup::InSpace(path.clone())
+			);
+			// The other Run's Fold commits here, between the two files.
+			let mut tx = card.env.begin().await;
+			space_base(&card, &mut tx, &after).await;
+			tx.commit().await.unwrap();
+		}
+		access.finish(Ok(())).await.unwrap();
+		let read = space.unwrap();
+		assert_eq!(read.digest(), Some(before.as_str()));
+
+		let mut tx = card.env.begin().await;
+		for (digest, standing) in [(before, Standing::Changed), (after, Standing::Unchanged)] {
+			let base = Sha256Digest::parse(&digest).unwrap();
+			assert_eq!(
+				reader
+					.standing_in(&mut tx, &sample, run, Some(&base))
+					.await
+					.unwrap(),
+				standing
+			);
+		}
+		tx.commit().await.unwrap();
+	});
+}
+
+/// A file with other content is tainted even when another one is gone, in
+/// whichever order the consumer meets them.
+#[rstest]
+fn a_missing_file_does_not_hide_a_changed_one(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-both", 15).await;
+		let changed = card.drive_file("out/a.txt", b"page b", b"page a").await;
+		let Place::Drive {
+			drive_id, version, ..
+		} = changed.place
+		else {
+			unreachable!()
+		};
+		let absent = output(drive_id, version, "out/absent.txt", b"page");
+		card.finish(1, &[changed, absent]).await;
+		let reader = card.reader();
+		let host = Host::Subject(&card.env.alice);
+		let mut sample = advance(&card.federation, host, &card.at(Utc::now()), &reader)
+			.await
+			.unwrap()
+			.expect("the finished sample starts a check");
+		let Consumer::Reads { run, .. } = sample.consumer else {
+			panic!("a Run of the collector reads the result");
+		};
+		for _ in 0..2 {
+			let PilotReadOutcome::Read {
+				observed,
+				mismatched,
+				..
+			} = reader.read(&sample, run).await
+			else {
+				panic!("the changed file is a finding of its own");
+			};
+			let result = sample.result.as_mut().unwrap();
+			assert_ne!(observed, result.digest);
+			assert_eq!(mismatched.len(), 1);
+			result.files.reverse();
+		}
 	});
 }
 

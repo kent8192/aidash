@@ -617,8 +617,8 @@ enum Lost {
 }
 
 /// Whether what a read of `sample` from `space_base` showed still holds in this
-/// transaction. Its consumer's
-/// access and the taints change without any row of the queue.
+/// transaction. Its consumer's access and the taints change without any row of
+/// the queue.
 async fn lost_in(
 	access: &mut Access,
 	at: &GateAt,
