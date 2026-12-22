@@ -216,8 +216,10 @@ pub(super) async fn release(
 	Ok(())
 }
 
-/// The claims this process holds, for the heartbeat.
-static HELD: LazyLock<Mutex<HashMap<Uuid, (Uuid, Arc<AtomicBool>)>>> =
+/// The claims this process holds, for the heartbeat, by command and token. Two
+/// workers of one process may hold a lapsed claim and its successor on one
+/// command, in either order of registration, and neither may touch the other's.
+static HELD: LazyLock<Mutex<HashMap<(Uuid, Uuid), Arc<AtomicBool>>>> =
 	LazyLock::new(Default::default);
 
 /// Registers a claim with the heartbeat until dropped.
@@ -232,7 +234,7 @@ impl Heartbeat {
 		let lost = Arc::new(AtomicBool::new(false));
 		HELD.lock()
 			.unwrap_or_else(PoisonError::into_inner)
-			.insert(claimed.command, (claimed.token, lost.clone()));
+			.insert((claimed.command, claimed.token), lost.clone());
 		Self {
 			command: claimed.command,
 			token: claimed.token,
@@ -248,15 +250,9 @@ impl Heartbeat {
 
 impl Drop for Heartbeat {
 	fn drop(&mut self) {
-		let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-		// Another worker of this process may have claimed the command after
-		// this claim lapsed; its registration must stay.
-		if held
-			.get(&self.command)
-			.is_some_and(|(token, _)| *token == self.token)
-		{
-			held.remove(&self.command);
-		}
+		HELD.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.remove(&(self.command, self.token));
 	}
 }
 
@@ -267,7 +263,7 @@ pub(super) async fn renew(store: &Store, timing: Timing) -> Result<()> {
 		.lock()
 		.unwrap_or_else(PoisonError::into_inner)
 		.iter()
-		.map(|(command, (token, lost))| (*command, *token, lost.clone()))
+		.map(|((command, token), lost)| (*command, *token, lost.clone()))
 		.collect();
 	for (command, token, lost) in held {
 		if lost.load(Ordering::Acquire) {

@@ -481,7 +481,8 @@ impl BlobSource for TreeSource {
 	}
 }
 
-/// Phase C: publish the built tree in one transaction fenced by the claim.
+/// Phase C: publish the built tree in one transaction fenced by the claim. `Ok`
+/// means that this attempt committed it.
 pub(super) async fn finalize(
 	store: &Store,
 	claimed: &Claimed,
@@ -499,7 +500,7 @@ pub(super) async fn finalize(
 		.ok_or(Failure::Stale)?;
 	if !claim::hold(&mut *tx, claimed).await.map_err(transient)? {
 		// The claim lapsed: whoever holds it now publishes.
-		return Ok(());
+		return Err(Failure::Stale);
 	}
 	if !rows
 		.checkpoints

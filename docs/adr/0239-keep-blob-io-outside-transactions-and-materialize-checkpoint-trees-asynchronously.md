@@ -339,8 +339,8 @@ Enforce structural invariants with PostgreSQL constraints:
 - **An attempt owns its claim**: Every claim carries a new token. Renewal, the
   final publication, the recorded outcome and recovery all check that token
   and the lease in their own transaction, so an attempt that was taken over
-  changes nothing, and a late recovery of the old attempt does not end the new
-  one. A worker claims exactly the command it reserved spool bytes for. The
+  changes nothing and wakes nobody, and a late recovery of the old attempt does
+  not end the new one. A worker claims exactly the command it reserved spool bytes for. The
   reservations of its uploads are renewed for as long as an upload runs.
 - **What does not count as an attempt**: A refused or serialized database
   transaction, a digest that is being deleted and a missing spool reservation

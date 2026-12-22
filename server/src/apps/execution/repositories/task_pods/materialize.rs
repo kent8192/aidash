@@ -90,7 +90,7 @@ pub(crate) fn wake() {
 #[derive(Debug)]
 pub(super) enum Failure {
 	/// The checkpoint is no longer publishable, or the claim was lost: the
-	/// work is dropped without an event.
+	/// work is dropped without an event, and nobody who waits is told.
 	Stale,
 	/// Contention, a temporary database failure, a deleting blob, a lost
 	/// reservation or the spool budget: the command runs again without
@@ -296,15 +296,29 @@ pub(super) async fn once(
 		stopping,
 	)
 	.await;
+	let concluded = conclude(store, &claimed, outcome, timing).await;
+	drop(heartbeat);
+	concluded?;
+	Ok(true)
+}
+
+/// Publish what an attempt built, or record why it did not, and let the waiters
+/// go on once this attempt committed the tree's end. An attempt that lost its
+/// claim changes nothing: its successor's tree may still be pending.
+async fn conclude(
+	store: &Store,
+	claimed: &Claimed,
+	outcome: std::result::Result<construct::Built, Failure>,
+	timing: Timing,
+) -> Result<()> {
 	let outcome = match outcome {
-		Ok(built) => construct::finalize(store, &claimed, built).await,
+		Ok(built) => construct::finalize(store, claimed, built).await,
 		Err(failure) => Err(failure),
 	};
 	let terminal = match outcome {
 		Ok(()) => true,
-		Err(failure) => settle(store, &claimed, failure, timing).await?,
+		Err(failure) => settle(store, claimed, failure, timing).await?,
 	};
-	drop(heartbeat);
 	if terminal {
 		// A Fold uploads for as long as the storage takes; it must not hold
 		// this worker from the next tree.
@@ -314,7 +328,7 @@ pub(super) async fn once(
 			tracing::debug!(%error, checkpoint = %claimed.checkpoint, "Checkpoint Tree waiters keep their backoff");
 		}
 	}
-	Ok(true)
+	Ok(())
 }
 
 /// Record a materialization that did not publish, in one transaction

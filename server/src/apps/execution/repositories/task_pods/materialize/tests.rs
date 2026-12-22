@@ -982,12 +982,15 @@ async fn a_worker_claims_only_the_archive_it_reserved_for(#[future] database: Da
 }
 
 /// A claim that another worker of this process took over stays renewed when
-/// the first worker stops, and a late recovery of the same lost command does
-/// not end it.
+/// the first worker stops, or only now registers its lapsed claim, and a late
+/// recovery of the same lost command does not end it.
 #[rstest::rstest]
+#[case::the_first_worker_stops(false)]
+#[case::the_first_worker_starts_late(true)]
 #[tokio::test]
 async fn a_taken_over_claim_outlives_its_first_worker_and_a_late_recovery(
 	#[future] database: DatabaseFixture,
+	#[case] late: bool,
 ) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
@@ -1005,13 +1008,14 @@ async fn a_taken_over_claim_outlives_its_first_worker_and_a_late_recovery(
 		.unwrap();
 	};
 	let old = claim_due(&rig, FAST).await.expect("the command is due");
-	let old_heartbeat = claim::Heartbeat::start(&old);
+	let old_heartbeat = (!late).then(|| claim::Heartbeat::start(&old));
 	expire_in(&rig, -1).await;
 	let new = claim_due(&rig, FAST)
 		.await
 		.expect("the lapsed claim is due");
-	let _new_heartbeat = claim::Heartbeat::start(&new);
+	let new_heartbeat = claim::Heartbeat::start(&new);
 	drop(old_heartbeat);
+	let late_heartbeat = late.then(|| claim::Heartbeat::start(&old));
 
 	// The second of two maintenance passes that both saw the command gone.
 	let now = lifecycle::clock(Utc::now());
@@ -1031,6 +1035,13 @@ async fn a_taken_over_claim_outlives_its_first_worker_and_a_late_recovery(
 		expires.unwrap() > Utc::now() + chrono::Duration::seconds(15),
 		"the heartbeat still extends the live claim"
 	);
+	assert!(!new_heartbeat.lost().load(Ordering::Acquire));
+	if let Some(late) = late_heartbeat {
+		assert!(
+			late.lost().load(Ordering::Acquire),
+			"the lapsed claim is told that it is lost"
+		);
+	}
 }
 
 /// Neither a full disk nor a database that refuses a connection says anything
@@ -1481,16 +1492,42 @@ async fn a_checkpoint_wait_progresses_only_while_its_tree_is_pending(
 	.await
 	.unwrap();
 
-	drain(&rig).await;
-	assert!(!progressing(&rig).await, "the tree is ready");
-	let due: bool = sqlx::query_scalar(
-		"SELECT (pending #>> '{recovery,retry,at}')::timestamptz <= clock_timestamp() FROM task_executions WHERE id = $1",
+	let due = async |rig: &Rig| {
+		sqlx::query_scalar::<_, bool>(
+			"SELECT (pending #>> '{recovery,retry,at}')::timestamptz <= clock_timestamp() FROM task_executions WHERE id = $1",
+		)
+		.bind(run)
+		.fetch_one(rig.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+
+	// An attempt that finishes after another worker took its claim over says
+	// nothing to the waiter: the successor's tree is still pending.
+	let (old, built) = mid_flight(&rig, FAST).await;
+	sqlx::query(
+		"UPDATE execution_task_layer_commands SET claim_expires_at = clock_timestamp() - interval '1 second' WHERE checkpoint_id = $1",
 	)
-	.bind(run)
-	.fetch_one(rig.store.pool.fixture_driver())
+	.bind(id)
+	.execute(rig.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert!(due, "the ready tree ends the waiter's backoff");
+	let new = claim_due(&rig, FAST)
+		.await
+		.expect("the lapsed claim is due");
+	conclude(&rig.store, &old, Ok(built), FAST).await.unwrap();
+	assert!(progressing(&rig).await, "the successor still builds it");
+	assert!(!due(&rig).await, "the waiter keeps its backoff");
+	assert_eq!(claim_of(&rig, id).await.unwrap().0, Some(new.token));
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	claim::release(&mut *tx, &new, Duration::ZERO)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	drain(&rig).await;
+	assert!(!progressing(&rig).await, "the tree is ready");
+	assert!(due(&rig).await, "the ready tree ends the waiter's backoff");
 	assert_ne!(task, waiter);
 }
 
