@@ -424,6 +424,17 @@ impl Controller {
 		owner: Owner,
 		start: impl Future<Output = Reply<T>>,
 	) -> Reply<T> {
+		self.while_owner_or(b, owner, unavailable, start).await
+	}
+	/// `while_owner` with its own answer for a start that took too long. A caller
+	/// whose start may have taken effect without an answer says so.
+	pub(crate) async fn while_owner_or<T>(
+		&self,
+		b: &V,
+		owner: Owner,
+		late: fn() -> Failure,
+		start: impl Future<Output = Reply<T>>,
+	) -> Reply<T> {
 		let _lock = if b["placement"].is_null() {
 			None
 		} else {
@@ -434,12 +445,13 @@ impl Controller {
 			start.await
 		})
 		.await
-		.unwrap_or_else(|_| Err(unavailable()))
+		.unwrap_or_else(|_| Err(late()))
 	}
 	/// Refuse a request whose owner, generation or lease ended. The caller holds
-	/// `task_lock`. A grown volume does not change the owner, and its size is
-	/// recorded apart from the placement.
-	fn check_owner(&self, b: &V, owner: Owner) -> Reply<()> {
+	/// `task_lock`, which keeps the owner but not the lease: a step that follows a
+	/// slow read under the lock checks again. A grown volume does not change the
+	/// owner, and its size is recorded apart from the placement.
+	pub(crate) fn check_owner(&self, b: &V, owner: Owner) -> Reply<()> {
 		if b["placement"].is_null() {
 			return Ok(());
 		}
