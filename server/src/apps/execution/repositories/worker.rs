@@ -109,44 +109,6 @@ impl WorkerLeases for Leases {
 	}
 }
 
-/// The task locals of the database that a child doing part of its caller's work
-/// keeps: the caller's fair share, step audit and work label.
-pub(crate) struct CapturedTaskScope {
-	operation: crate::database::fair_share::OperationScope,
-	audit: crate::authorization::access::StepHandle,
-	label: Option<&'static str>,
-}
-impl CapturedTaskScope {
-	pub(crate) fn capture() -> Self {
-		Self {
-			operation: crate::database::fair_share::capture_operation(),
-			audit: crate::authorization::access::StepHandle::capture(),
-			label: crate::database::labels::capture(),
-		}
-	}
-
-	pub(crate) async fn scope<T>(self, work: impl Future<Output = T>) -> T {
-		let work = self.operation.scope(self.audit.scope(work));
-		match self.label {
-			Some(label) => crate::database::labels::work(label, work).await,
-			None => work.await,
-		}
-	}
-}
-impl aidash_application::ports::execution::worker::TaskScope for CapturedTaskScope {
-	fn run<'a>(
-		&self,
-		work: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
-	) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-		let scope = Self {
-			operation: self.operation.clone(),
-			audit: self.audit.clone(),
-			label: self.label,
-		};
-		Box::pin(scope.scope(work))
-	}
-}
-
 pub(crate) struct Step {
 	// Authority rolls back before ordinary visibility and the active-step guard drop.
 	pub(crate) guard: Option<Guard>,
@@ -517,7 +479,7 @@ impl WorkerStep for Step {
 	fn capture_task_scope(
 		&self,
 	) -> Box<dyn aidash_application::ports::execution::worker::TaskScope> {
-		Box::new(CapturedTaskScope::capture())
+		Box::new(crate::database::task_scope::CapturedTaskScope::capture())
 	}
 	fn rebind_visibility(&mut self) {
 		self.visibility.rebind_current_task();
@@ -662,7 +624,7 @@ impl FailureScope for Failure {
 	fn capture_task_scope(
 		&self,
 	) -> Box<dyn aidash_application::ports::execution::worker::TaskScope> {
-		Box::new(CapturedTaskScope::capture())
+		Box::new(crate::database::task_scope::CapturedTaskScope::capture())
 	}
 	fn rebind_visibility(&mut self) {
 		self._visibility.rebind_current_task();

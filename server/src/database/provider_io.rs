@@ -12,6 +12,7 @@
 //!
 //! A task is a Tokio task, or the thread when the code runs outside one, such
 //! as a test body under `block_on`.
+use super::task_scope::CapturedTaskScope;
 use aidash_application::{
 	OutsideTx,
 	task_group::{
@@ -180,11 +181,12 @@ pub(crate) async fn isolated_root_under<T>(
 where
 	T: Send + 'static,
 {
+	let scope = CapturedTaskScope::capture();
 	let handle = try_spawn_independent_root(
 		require_closed,
 		CleanupOwner::AbortUnder(supervisor.clone()),
 		super::visibility::inherited(),
-		move |child| Box::pin(super::disposal::run_owner(work(child))),
+		move |child| Box::pin(super::disposal::run_owner(scope.scope(work(child)))),
 	)?;
 	join_isolated_child(supervisor, handle).await
 }
@@ -232,7 +234,7 @@ where
 	let handle = aidash_application::task_group::try_spawn_independent(
 		CleanupOwner::AbortUnder(supervisor.clone()),
 		super::visibility::inherited(),
-		super::disposal::run_owner(work),
+		super::disposal::run_owner(CapturedTaskScope::capture().scope(work)),
 	)?;
 	join_isolated_child(supervisor, handle).await
 }
@@ -277,6 +279,7 @@ where
 				let mut group = aidash_application::TaskGroup::new();
 				for task in tasks {
 					let context = child_context(&child_supervisor);
+					let task = CapturedTaskScope::capture().scope(task);
 					if let Err(error) = group.try_spawn_with_context(child, context, task) {
 						group.abort_and_join().await;
 						return Err(error);
@@ -340,6 +343,7 @@ where
 				for task in tasks {
 					let semaphore = std::sync::Arc::clone(&semaphore);
 					let context = child_context(&child_supervisor);
+					let task = CapturedTaskScope::capture().scope(task);
 					if let Err(error) = group.try_spawn_with_context(child, context, async move {
 						let _permit = semaphore
 							.acquire_owned()
@@ -464,6 +468,7 @@ where
 				for job in jobs {
 					let semaphore = std::sync::Arc::clone(&semaphore);
 					let context = child_context(&child_supervisor);
+					let scope = CapturedTaskScope::capture();
 					if let Err(error) =
 						group.try_spawn_root_with_context(child, context, move |item_outside| {
 							Box::pin(async move {
@@ -471,7 +476,7 @@ where
 									.acquire_owned()
 									.await
 									.expect("concurrency semaphore remains open");
-								job(item_outside).await
+								scope.scope(job(item_outside)).await
 							})
 						}) {
 						group.abort_and_join().await;

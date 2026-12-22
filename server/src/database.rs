@@ -18,6 +18,7 @@ pub mod runtime;
 pub mod scope;
 pub mod setup_roles;
 pub(crate) mod sweep;
+pub(crate) mod task_scope;
 pub mod visibility;
 pub(crate) mod workload;
 pub(crate) use records::TASK_COLUMNS;

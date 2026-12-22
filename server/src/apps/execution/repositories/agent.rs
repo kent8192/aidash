@@ -2523,7 +2523,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	fn capture_task_scope(
 		&self,
 	) -> Arc<dyn aidash_application::ports::execution::worker::TaskScope> {
-		Arc::new(super::worker::CapturedTaskScope::capture())
+		Arc::new(crate::database::task_scope::CapturedTaskScope::capture())
 	}
 	async fn wait_for_inference_interruption(
 		&self,

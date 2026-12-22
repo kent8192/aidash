@@ -37,6 +37,7 @@
 //! }
 //! ```
 pub mod drain;
+mod restriction;
 pub mod visibility;
 
 pub use drain::{
@@ -44,6 +45,7 @@ pub use drain::{
 	DrainSupervisor, DrainedGeneration, RunDrains, RunSlot, current_disposal_hold,
 	current_drain_supervisor, has_disposal_hold,
 };
+pub use restriction::{restricted, restriction};
 pub use visibility::{
 	ExpectedVisibilityEpoch, StaleAdoption, StaleVisibilityEpoch, adopt_fresh, adopt_fresh_ordered,
 	check_expected_epoch, current_epoch_is_stale, current_expected_epoch, mark_current_epoch_stale,
@@ -340,12 +342,32 @@ fn lend_root<T: Send + 'static>(
 	}
 }
 
-async fn run_child_body<T>(
+/// What a child doing part of its parent's work is held to. Read on the
+/// parent's task when the child is spawned.
+#[derive(Default)]
+struct Inherited {
 	expected: Option<ExpectedVisibilityEpoch>,
+	restriction: Option<restriction::Restriction>,
+}
+
+impl Inherited {
+	fn by_child(expected: Option<ExpectedVisibilityEpoch>) -> Self {
+		Self {
+			expected,
+			restriction: restriction::inherited(),
+		}
+	}
+}
+
+async fn run_child_body<T>(
+	inherited: Inherited,
 	work: impl FnOnce() -> ChildFuture<T> + Send + 'static,
 ) -> IsolatedOutput<T> {
-	let run = OutsideTx::with_owner(async move { refusal_note::scoped(work()).await });
-	let ((value, refusal_note), visibility_stale) = match expected {
+	let run = restriction::under(
+		inherited.restriction,
+		OutsideTx::with_owner(async move { refusal_note::scoped(work()).await }),
+	);
+	let ((value, refusal_note), visibility_stale) = match inherited.expected {
 		Some(epoch) => visibility::scope_expected_epoch(epoch, run).await,
 		None => (run.await, false),
 	};
@@ -367,11 +389,16 @@ where
 {
 	let registered = register_child(supervisor, policy)?;
 	let holds = child_holds(registered.lease.as_ref(), supervisor);
-	Ok(spawn_registered(expected, registered, holds, work))
+	Ok(spawn_registered(
+		Inherited::by_child(expected),
+		registered,
+		holds,
+		work,
+	))
 }
 
 fn spawn_registered<T>(
-	expected: Option<ExpectedVisibilityEpoch>,
+	inherited: Inherited,
 	registered: RegisteredChild,
 	(hold, parent_hold): (Option<DisposalHold>, Option<DisposalHold>),
 	work: impl FnOnce(CancelSignal) -> ChildFuture<T> + Send + 'static,
@@ -388,7 +415,7 @@ where
 			drain::with_active_context(
 				active_supervisor,
 				hold,
-				run_child_body(expected, move || work(cancel_signal)),
+				run_child_body(inherited, move || work(cancel_signal)),
 			)
 			.instrument(span),
 		),
@@ -554,8 +581,8 @@ where
 /// Spawn background work that outlives its caller. It is registered with
 /// `supervisor` before this returns, so a drain that starts later waits for
 /// it, and a sealed supervisor refuses it. It inherits neither the caller's
-/// Visibility Epoch nor its disposal hold: the caller's own drain does not wait
-/// for it. `scripts/static_checks.py` restricts calls to the server's adapter.
+/// Visibility Epoch and [`restriction`] nor its disposal hold: it is not part of
+/// the caller's work, and the caller's own drain does not wait for it. `scripts/static_checks.py` restricts calls to the server's adapter.
 pub fn try_spawn_detached_root<T>(
 	check: fn(&'static str),
 	supervisor: &DrainSupervisor,
@@ -569,7 +596,7 @@ where
 	let registered = register_child(Some(supervisor), CancelPolicy::AbortTask)?;
 	let hold = registered.lease.as_ref().map(drain::ChildLease::hold);
 	Ok(spawn_registered(
-		None,
+		Inherited::default(),
 		registered,
 		(hold, None),
 		lend_root(check, move |child, _cancel| work(child)),
@@ -589,7 +616,7 @@ where
 	let registered = register_child(Some(supervisor), CancelPolicy::AbortTask)?;
 	let hold = registered.lease.as_ref().map(drain::ChildLease::hold);
 	Ok(spawn_registered(
-		None,
+		Inherited::default(),
 		registered,
 		(hold, None),
 		move |_cancel| Box::pin(work),
@@ -647,6 +674,7 @@ impl<T: 'static> TaskGroup<T> {
 		T: Send + 'static,
 	{
 		let index = self.children.len();
+		let inherited = Inherited::by_child(expected);
 		let span = tracing::Span::current();
 		let registered = register_child(supervisor, policy)?;
 		let cancel_signal = registered.cancel_signal;
@@ -657,7 +685,7 @@ impl<T: 'static> TaskGroup<T> {
 		let future = LeaseGuardFuture {
 			future: Box::pin(
 				drain::with_active_context(active_supervisor, hold, async move {
-					let output = run_child_body(expected, move || work(cancel_signal)).await;
+					let output = run_child_body(inherited, move || work(cancel_signal)).await;
 					(index, output)
 				})
 				.instrument(span),

@@ -66,6 +66,42 @@ async fn spawn_isolated_uses_a_distinct_root_and_blocks_exception_inheritance() 
 }
 
 #[tokio::test]
+async fn every_child_keeps_the_callers_restriction_except_detached_work() {
+	#[derive(Debug, PartialEq)]
+	struct Limit(&'static str);
+	let current = || async { restriction::<Limit>().map(|limit| limit.0) };
+	let check: fn(&'static str) = |_| {};
+	let supervisor = DrainSupervisor::new(1);
+
+	let seen = restricted(
+		Limit("one tenant"),
+		OutsideTx::with_owner(OutsideTx::with_root(check, async |outside| {
+			let plain = spawn_isolated(outside, current()).join().await.value;
+			let root = spawn_isolated_root(outside, move |_| Box::pin(current()));
+			let root = root.join().await.value;
+			let mut group = TaskGroup::new();
+			// A child of a child is held to it too.
+			group.spawn_root(outside, move |child| {
+				Box::pin(async move { spawn_isolated(child, current()).join().await.value })
+			});
+			let nested = group.join_all_ordered().await.remove(0).value;
+			let own = CleanupOwner::AbortUnder(supervisor.clone());
+			let independent = try_spawn_independent(own, None, current()).unwrap();
+			let independent = independent.join().await.value;
+			let detached = try_spawn_detached(&supervisor, current()).unwrap();
+			(
+				[plain, root, nested, independent],
+				detached.join().await.value,
+			)
+		})),
+	)
+	.await;
+
+	assert_eq!(seen, ([Some("one tenant"); 4], None));
+	assert_eq!(restriction::<Limit>(), None);
+}
+
+#[tokio::test]
 async fn collect_all_orders_results_and_merges_refusal_notes_in_call_order() {
 	let first_release = Arc::new(Notify::new());
 	let first_wait = Arc::clone(&first_release);

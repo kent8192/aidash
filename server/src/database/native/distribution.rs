@@ -60,21 +60,16 @@ pub(crate) fn caller_holds() -> bool {
 /// that is itself served for a holder stays covered when it asks another Node.
 pub(crate) async fn serving<F: Future>(hold: &Hold, work: F) -> F::Output {
 	if hold.held() && !caller_holds() {
-		CALLER_HOLDS.scope((), work).await
+		covered(work).await
 	} else {
 		work.await
 	}
 }
 
-/// [`serving`] for a peer that runs on a task of its own: a task local does not
-/// follow the work there. `held` is what [`caller_holds`] said on the task that
-/// waits for the peer.
-pub(crate) async fn serving_on_own_task<F: Future>(held: bool, work: F) -> F::Output {
-	if held {
-		CALLER_HOLDS.scope((), work).await
-	} else {
-		work.await
-	}
+/// Run `work` as serving a caller that holds the lock. For a child task of such
+/// work: a task local does not follow it there.
+pub(crate) async fn covered<F: Future>(work: F) -> F::Output {
+	CALLER_HOLDS.scope((), work).await
 }
 
 #[cfg(test)]

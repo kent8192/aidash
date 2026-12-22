@@ -35,8 +35,8 @@ pub fn noop_task_scope() -> Box<dyn TaskScope> {
 }
 
 /// Run `work` inside a captured [`TaskScope`] so isolated child tasks inherit
-/// fair-share, logging labels, and audit batching while leaving distribution,
-/// ownership relaxations, and exceptions unset (ADR 0234).
+/// the caller's task scope (fair share, logging label, audit batching) while
+/// leaving ownership relaxations and exceptions unset (ADR 0234).
 pub async fn run_in_task_scope<T: Send>(
 	scope: Arc<dyn TaskScope>,
 	work: impl Future<Output = T> + Send,
