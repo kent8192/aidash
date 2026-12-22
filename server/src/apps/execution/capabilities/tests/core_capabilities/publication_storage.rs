@@ -239,35 +239,6 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		size: u64,
 		input: aidash_application::ports::blob_store::BlobReader,
 	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
-		if let Some(whole) = &self.whole {
-			let result = self
-				.inner
-				.put_if_absent(tenant, digest, size, input)
-				.await?;
-			if digest.to_string() == *whole
-				&& self
-					.pause_put
-					.swap(false, std::sync::atomic::Ordering::SeqCst)
-			{
-				self.entered.notify_one();
-				self.resume.notified().await;
-			}
-			return Ok(result);
-		}
-		if self
-			.pause_put
-			.swap(false, std::sync::atomic::Ordering::SeqCst)
-		{
-			self.entered.notify_one();
-			self.resume.notified().await;
-		}
-		if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
-			return Err(aidash_application::Error::upstream(
-				aidash_application::upstream::Service::BlobStore,
-				"put blob",
-				"injected upload failure",
-			));
-		}
 		self.inner.put_if_absent(tenant, digest, size, input).await
 	}
 	async fn get(
@@ -308,6 +279,35 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
 		input: aidash_application::ports::blob_store::BlobReader,
 	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
+		if let Some(whole) = &self.whole {
+			let result = self
+				.inner
+				.put_if_absent_at(io, tenant, digest, size, generation, input)
+				.await?;
+			if digest.to_string() == *whole
+				&& self
+					.pause_put
+					.swap(false, std::sync::atomic::Ordering::SeqCst)
+			{
+				self.entered.notify_one();
+				self.resume.notified().await;
+			}
+			return Ok(result);
+		}
+		if self
+			.pause_put
+			.swap(false, std::sync::atomic::Ordering::SeqCst)
+		{
+			self.entered.notify_one();
+			self.resume.notified().await;
+		}
+		if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+			return Err(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::BlobStore,
+				"put blob",
+				"injected upload failure",
+			));
+		}
 		self.inner
 			.put_if_absent_at(io, tenant, digest, size, generation, input)
 			.await
@@ -523,7 +523,6 @@ async fn assembly_loses_its_lease_after_put_and_resumes_from_committed_parts(
 	let mut c = Box::pin(capability_fixture).await;
 	let bytes = b"first second";
 	let digest = aidash_server::capabilities::objects::digest(bytes);
-	let path = super::lifecycle_tests::blob_path(&c, &digest);
 	let paused = install_paused_store(&mut c, Some(digest.clone()));
 	let metadata = tus_metadata("two.txt", "text/plain", bytes);
 	let created = tus_request(
@@ -601,9 +600,10 @@ async fn assembly_loses_its_lease_after_put_and_resumes_from_committed_parts(
 	tokio::time::timeout(Duration::from_secs(10), paused.entered.notified())
 		.await
 		.unwrap();
-	assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+	let lost = super::lifecycle_tests::blob_path(&c, &digest);
+	assert_eq!(tokio::fs::read(&lost).await.unwrap(), bytes);
 	expire_and_reap(&c, worker_control, id, &digest).await;
-	assert!(!tokio::fs::try_exists(&path).await.unwrap());
+	assert!(!tokio::fs::try_exists(&lost).await.unwrap());
 	paused.resume.notify_one();
 	let (status, reason) = task.await.unwrap();
 	assert_eq!(status, 409, "{reason}");
@@ -648,7 +648,9 @@ async fn assembly_loses_its_lease_after_put_and_resumes_from_committed_parts(
 		);
 		assert_eq!(done.header("Upload-Offset"), Some("12"));
 	}
+	let path = super::lifecycle_tests::blob_path(&c, &digest);
 	assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+	assert_ne!(path, lost, "a retry never reuses a collected key");
 	assert!(
 		sqlx::query(&parts)
 			.fetch_optional(pool)
@@ -773,7 +775,6 @@ async fn a_late_patch_cannot_replace_a_retry_at_the_same_offset(
 	let url = location.clone();
 	let old = b"old ";
 	let digest = aidash_server::capabilities::objects::digest(old);
-	let orphan = super::lifecycle_tests::blob_path(&c, &digest);
 	let stale = tokio::spawn(async move {
 		tus_request(
 			&app,
@@ -808,7 +809,7 @@ async fn a_late_patch_cannot_replace_a_retry_at_the_same_offset(
 	paused.resume.notify_one();
 	assert_eq!(stale.await.unwrap(), 409);
 	tokio::time::timeout(Duration::from_secs(10), async {
-		while tokio::fs::try_exists(&orphan).await.unwrap() {
+		while super::lifecycle_tests::blob_path(&c, &digest).exists() {
 			tokio::time::sleep(Duration::from_millis(25)).await;
 		}
 	})

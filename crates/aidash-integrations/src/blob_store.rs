@@ -107,7 +107,7 @@ impl ObjectBlobStore {
 		format!("temporary/{}/", tenant_hash(tenant))
 	}
 
-	/// Every stored generation of a digest with its size, newest first.
+	/// Every stored generation of a digest with its size, highest first.
 	async fn generations(
 		&self,
 		tenant: &str,
@@ -132,7 +132,7 @@ impl ObjectBlobStore {
 	}
 
 	/// Any stored copy of a digest with its size: the legacy key first, then
-	/// the newest generation.
+	/// the highest generation.
 	async fn any_copy(&self, tenant: &str, digest: Digest) -> Result<Option<(ObjectPath, u64)>> {
 		let legacy = Self::path(tenant, digest);
 		match self.store.head(&legacy).await {
@@ -762,7 +762,7 @@ mod tests {
 						.unwrap()
 				);
 				if !legacy_first {
-					// Legacy readers fall back to the newest generation.
+					// Legacy readers fall back to a generation.
 					assert!(store.exists("one", digest).await.unwrap());
 					let bytes =
 						read_all(store.get("one", digest, Some(1..3)).await.unwrap().unwrap())

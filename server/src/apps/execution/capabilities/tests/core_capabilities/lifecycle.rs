@@ -32,15 +32,21 @@ async fn assert_question_closed(c: &CoreFixture, id: Uuid) {
 	);
 }
 
+/// The file that holds `digest`'s bytes now: the generation its writer stored
+/// it at, or else the legacy key, which fixtures write (ADR 0239 §1a).
 pub(super) fn blob_path(c: &CoreFixture, digest: &str) -> std::path::PathBuf {
 	let tenant = aidash_server::capabilities::objects::digest(b"acme");
-	c.root
-		.join("tenants")
-		.join(tenant)
-		.join("sha256")
-		.join(&digest[..2])
+	let store = c.root.join("tenants").join(tenant);
+	let key = std::path::Path::new(&digest[..2])
 		.join(&digest[2..4])
-		.join(digest)
+		.join(digest);
+	std::fs::read_dir(store.join("sha256-g").join(&key))
+		.into_iter()
+		.flatten()
+		.flatten()
+		.map(|entry| entry.path())
+		.next()
+		.unwrap_or_else(|| store.join("sha256").join(key))
 }
 
 /// Holds the Thread row lock that Thread deletion, a Thread run and Task

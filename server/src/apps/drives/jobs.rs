@@ -1114,10 +1114,12 @@ async fn upload(
 }
 
 fn permanent_failure(error: &Error) -> bool {
-	matches!(
-		error,
-		Error::Forbidden | Error::Conflict(_) | Error::Invalid(_) | Error::NotFound(_)
-	)
+	// A digest under collection can be published once its marker clears.
+	!crate::apps::execution::repositories::blob_fencing::is_deleting(error)
+		&& matches!(
+			error,
+			Error::Forbidden | Error::Conflict(_) | Error::Invalid(_) | Error::NotFound(_)
+		)
 }
 
 fn failed_publication(id: Uuid, error: &Error) -> Value {

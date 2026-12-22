@@ -108,12 +108,14 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::AddConstraintDefinition {
 			table: "core_blob_uploads".into(),
 			// Staging reservations are leased, owned, digest-bound and pinned to
-			// one storage generation from the start; legacy object and tus
-			// reservations keep legacy keys.
+			// one storage generation from the start. Object and tus reservations
+			// get theirs with their digest; it stays NULL for a digest whose
+			// catalogue row names the legacy key.
 			constraint: Constraint::Check {
 				name: "core_blob_uploads_staging".into(),
 				expression: "CASE WHEN purpose IN ('object', 'tus') \
-					THEN owner_id IS NULL AND storage_generation IS NULL \
+					THEN owner_id IS NULL AND (storage_generation IS NULL \
+						OR storage_generation > 0 AND digest IS NOT NULL) \
 					ELSE owner_id IS NOT NULL AND digest IS NOT NULL \
 						AND lease_until IS NOT NULL AND storage_generation IS NOT NULL AND storage_generation > 0 \
 						AND tus_id IS NULL AND assembling IS NULL END"
@@ -150,15 +152,5 @@ pub(super) fn migration() -> Migration {
 			expressions: None,
 			mysql_options: None,
 			operator_class: None,
-		})
-		// One Deployment-wide allocator: a generation is never reused, so a
-		// delayed delete of generation g can never remove a newer publication.
-		.add_operation(Operation::Sequence {
-			operation: SequenceOperation::Create {
-				definition: SequenceDefinition::new(
-					SequenceKey::new("execution", "blob_storage_generations"),
-					QualifiedName::new("core_blob_storage_generations"),
-				),
-			},
 		})
 }

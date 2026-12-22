@@ -11,7 +11,9 @@
 //! New publication reserves digests in leased `core_blob_uploads` rows bound
 //! to one storage generation, uploads outside transactions and promotes the
 //! reservations in a short transaction that takes no `BlobStore`
-//! ([`staging`]).
+//! ([`staging`]). Object and tus uploads bind their reservations to a
+//! generation in the same way ([`publication_generation`]), so no writer
+//! reuses a legacy key that a delayed delete may still name.
 pub(crate) mod deletion;
 pub(crate) mod staging;
 #[cfg(test)]
@@ -35,6 +37,12 @@ pub(crate) fn deleting_conflict(digest: &str) -> Error {
 	Error::Conflict(format!(
 		"{DELETING}: the blob {digest} is being collected; retry shortly"
 	))
+}
+
+/// Whether `error` is a [`deleting_conflict`]. It clears by itself, so a
+/// caller that treats other conflicts as permanent must retry this one.
+pub(crate) fn is_deleting(error: &Error) -> bool {
+	matches!(error, Error::Conflict(message) if message.starts_with(DELETING))
 }
 
 fn digest_lock(tenant: &str, digest: &str) -> SimpleExpr {
@@ -109,21 +117,88 @@ pub(crate) async fn refuse_deleting(
 	Ok(())
 }
 
-/// A fresh value of the Deployment-wide generation allocator. Generations
-/// are never reused, which is what makes a delayed delete harmless.
-pub(crate) async fn next_generation(tx: &mut Transaction) -> Result<StorageGeneration> {
-	let value: i64 = native::query_scalar(
+/// A generation nothing used before, which is what makes a delayed delete
+/// harmless. It is random rather than a database sequence: Cells with their own
+/// databases share one object storage (ADR 0198), and their sequences would
+/// hand out the same key for the same Tenant and digest.
+pub(crate) fn fresh_generation() -> StorageGeneration {
+	loop {
+		// 62 random bits; the UUID variant fixes the other two.
+		let value = uuid::Uuid::new_v4().as_u128() as i64 & i64::MAX;
+		if let Some(generation) = StorageGeneration::new(value) {
+			return generation;
+		}
+	}
+}
+
+/// The size and storage key `core_blobs` records for the digest.
+pub(crate) type Catalogued = (i64, Option<StorageGeneration>);
+
+/// The digest's catalogue row. The caller holds its lock.
+pub(crate) async fn catalogued(
+	tx: &mut Transaction,
+	tenant: &str,
+	digest: &str,
+) -> Result<Option<Catalogued>> {
+	let row: Option<(i64, Option<i64>)> = native::query_as(
 		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"nextval".into_iden(),
-				vec![Expr::value("core_blob_storage_generations").into()],
-			))
+			.columns([Alias::new("size"), Alias::new("storage_generation")])
+			.from(Alias::new("core_blobs"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(&mut **tx)
+	.columns(&["size", "storage_generation"])
+	.fetch_optional(&mut **tx)
 	.await?;
-	StorageGeneration::new(value)
-		.ok_or_else(|| Error::Internal("the storage generation allocator returned zero".into()))
+	match row {
+		Some((size, generation)) => Ok(Some((size, StorageGeneration::from_column(generation)?))),
+		None => Ok(None),
+	}
+}
+
+/// The generation a writer of an uncatalogued digest stores its bytes at: the
+/// one a live reservation already uploads to, so that concurrent writers share
+/// one physical object, or a fresh one. The caller holds the digest lock.
+pub(crate) async fn publication_generation(
+	tx: &mut Transaction,
+	tenant: &str,
+	digest: &str,
+) -> Result<StorageGeneration> {
+	let live: Option<i64> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("storage_generation"))
+			.from(Alias::new("core_blob_uploads"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
+			.and_where(Expr::col(Alias::new("storage_generation")).is_not_null())
+			// An object reservation has no lease: it lives until its release.
+			.and_where(
+				Expr::col(Alias::new("lease_until"))
+					.is_null()
+					.or(Expr::col(Alias::new("lease_until")).gt(SimpleExpr::FunctionCall(
+						"clock_timestamp".into_iden(),
+						vec![],
+					))),
+			)
+			.order_by(
+				Alias::new("storage_generation"),
+				reinhardt::query::Order::Desc,
+			)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	Ok(StorageGeneration::from_column(live)?.unwrap_or_else(fresh_generation))
+}
+
+/// `generation` as a column value (`NULL` is the legacy key).
+pub(crate) fn generation_value(generation: Option<StorageGeneration>) -> SimpleExpr {
+	match generation {
+		Some(generation) => Expr::value(generation.get()).into(),
+		None => SimpleExpr::Custom("NULL".into()),
+	}
 }
 
 /// `column` holds exactly `generation` (`None` is the legacy key).

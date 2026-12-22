@@ -34,15 +34,7 @@ impl BlobStore for DelayedReceipt {
 		size: u64,
 		input: BlobReader,
 	) -> aidash_application::Result<PutResult> {
-		let result = self
-			.inner
-			.put_if_absent(tenant, digest, size, input)
-			.await?;
-		if result == PutResult::Inserted {
-			self.written.notify_one();
-			self.resume.notified().await;
-		}
-		Ok(result)
+		self.inner.put_if_absent(tenant, digest, size, input).await
 	}
 
 	async fn get(
@@ -74,9 +66,15 @@ impl BlobStore for DelayedReceipt {
 		generation: Option<aidash_application::ports::blob_store::StorageGeneration>,
 		input: aidash_application::ports::blob_store::BlobReader,
 	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
-		self.inner
+		let result = self
+			.inner
 			.put_if_absent_at(io, tenant, digest, size, generation, input)
-			.await
+			.await?;
+		if result == PutResult::Inserted {
+			self.written.notify_one();
+			self.resume.notified().await;
+		}
+		Ok(result)
 	}
 	async fn get_at(
 		&self,

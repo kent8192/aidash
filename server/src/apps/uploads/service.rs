@@ -929,7 +929,7 @@ pub(crate) async fn receive_attachment(
 		&file.digest,
 	)
 	.await?;
-	if prior.is_some_and(|stored| stored != size) {
+	if prior.is_some_and(|(stored, _)| stored != size) {
 		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 	}
 	if prior.is_none() {

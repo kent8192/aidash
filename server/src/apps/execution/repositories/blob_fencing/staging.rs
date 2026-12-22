@@ -20,7 +20,10 @@
 //! lock in digest order, then the Tenant's upload-quota lock, then its quota
 //! row. The tus path tries its blob lock while holding the quota, so it never
 //! waits on this order.
-use super::{deleting_conflict, lock_digest, next_generation, refuse_deleting};
+use super::{
+	catalogued, deleting_conflict, fresh_generation, lock_digest, publication_generation,
+	refuse_deleting,
+};
 use crate::{
 	Error, Result,
 	apps::execution::capabilities::services::core::Runtime,
@@ -209,8 +212,11 @@ pub(crate) struct Reserved {
 	/// Not catalogued at reservation: its bytes must reach `generation`'s
 	/// key before promote.
 	pub(crate) upload: bool,
-	/// The upload proved the bytes at `generation`'s key.
+	/// The bytes were proven at `generation`'s key by this batch.
 	pub(crate) uploaded: bool,
+	/// The catalogue row names the legacy key, so a pin's `generation` is not
+	/// where the bytes are.
+	pub(crate) legacy: bool,
 	pub(crate) owner: Option<SurvivingOwner>,
 }
 
@@ -274,6 +280,22 @@ impl Reservations {
 		Ok(())
 	}
 
+	/// Record that a pinned digest, whose catalogued bytes were gone, was
+	/// stored again at the pin's generation. Promote points a legacy row there.
+	pub(crate) fn record_repair(
+		&mut self,
+		digest: Digest,
+	) -> std::result::Result<(), StagingError> {
+		let item = self
+			.items
+			.iter_mut()
+			.find(|item| item.digest == digest)
+			.filter(|item| !item.upload && item.id.is_some())
+			.ok_or(StagingError::ReservationChanged)?;
+		item.uploaded = true;
+		Ok(())
+	}
+
 	fn record_all(&mut self, outcomes: &[UploadOutcome]) -> std::result::Result<(), StagingError> {
 		for outcome in outcomes {
 			self.record(outcome.digest, outcome.generation)?;
@@ -291,28 +313,6 @@ fn lease_until(lease: Duration) -> SimpleExpr {
 
 fn now() -> SimpleExpr {
 	SimpleExpr::FunctionCall("clock_timestamp".into_iden(), vec![])
-}
-
-async fn catalogued(
-	tx: &mut Transaction,
-	tenant: &str,
-	digest: &str,
-) -> Result<Option<(i64, Option<StorageGeneration>)>> {
-	let row: Option<(i64, Option<i64>)> = native::query_as(
-		&Query::select()
-			.columns([Alias::new("size"), Alias::new("storage_generation")])
-			.from(Alias::new("core_blobs"))
-			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["size", "storage_generation"])
-	.fetch_optional(&mut **tx)
-	.await?;
-	match row {
-		Some((size, generation)) => Ok(Some((size, StorageGeneration::from_column(generation)?))),
-		None => Ok(None),
-	}
 }
 
 /// Whether `owner` still names `digest`; `lock` holds the row until commit.
@@ -340,33 +340,6 @@ async fn owner_names(
 	Ok(found.is_some())
 }
 
-/// The generation a live staging reservation of the same digest already
-/// uploads to, so concurrent writers share one physical object.
-async fn live_generation(
-	tx: &mut Transaction,
-	tenant: &str,
-	digest: &str,
-) -> Result<Option<StorageGeneration>> {
-	let generation: Option<i64> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("storage_generation"))
-			.from(Alias::new("core_blob_uploads"))
-			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
-			.and_where(Expr::col(Alias::new("storage_generation")).is_not_null())
-			.and_where(Expr::col(Alias::new("lease_until")).gt(now()))
-			.order_by(
-				Alias::new("storage_generation"),
-				reinhardt::query::Order::Desc,
-			)
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?;
-	Ok(StorageGeneration::from_column(generation)?)
-}
-
 fn sorted(planned: &[Planned]) -> std::result::Result<Vec<Planned>, StagingError> {
 	let mut unique: HashMap<Digest, u64> = HashMap::new();
 	for item in planned {
@@ -388,6 +361,55 @@ fn size_column(size: u64) -> std::result::Result<i64, StagingError> {
 	i64::try_from(size).map_err(|_| StagingError::Other(Error::Invalid("OBJECT_LIMIT".into())))
 }
 
+struct NewReservation<'a> {
+	id: Uuid,
+	digest: &'a str,
+	size: i64,
+	generation: StorageGeneration,
+	lease: Duration,
+}
+
+async fn insert_reservation(
+	tx: &mut Transaction,
+	tenant: &str,
+	purpose: Purpose,
+	owner: Uuid,
+	new: &NewReservation<'_>,
+) -> Result<()> {
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("core_blob_uploads"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"size",
+					"digest",
+					"purpose",
+					"owner_id",
+					"storage_generation",
+					"lease_until",
+				]
+				.map(Alias::new),
+			)
+			.values_expr(vec![
+				Expr::value(new.id).into(),
+				Expr::value(tenant).into(),
+				Expr::value(new.size).into(),
+				Expr::value(new.digest).into(),
+				Expr::value(purpose.as_str()).into(),
+				Expr::value(owner).into(),
+				Expr::value(new.generation.get()).into(),
+				lease_until(new.lease),
+			])
+			.map_err(Error::Invalid)?
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
 /// One chunk's reservations, in the caller's transaction.
 async fn reserve_in(
 	tx: &mut Transaction,
@@ -407,7 +429,7 @@ async fn reserve_in(
 	for item in chunk {
 		let hash = item.digest.to_string();
 		let size = size_column(item.size)?;
-		let (upload, generation, owner_row) = match catalogued(tx, tenant, &hash).await? {
+		let (upload, generation, legacy) = match catalogued(tx, tenant, &hash).await? {
 			Some((stored, _)) if stored != size => return Err(StagingError::Integrity),
 			Some((_, generation)) => {
 				let named = match surviving.get(&item.digest) {
@@ -424,57 +446,39 @@ async fn reserve_in(
 						generation,
 						upload: false,
 						uploaded: false,
+						legacy: generation.is_none(),
 						owner: named,
 					});
 					continue;
 				}
 				// A temporary pin: the catalogued generation, or a fresh one
-				// for a legacy row (a pin never writes bytes).
-				let generation = match generation {
-					Some(generation) => generation,
-					None => next_generation(tx).await?,
-				};
-				(false, generation, None)
+				// for a legacy row (a pin writes bytes only to repair a lost copy).
+				(
+					false,
+					generation.unwrap_or_else(fresh_generation),
+					generation.is_none(),
+				)
 			}
-			None => {
-				let generation = match live_generation(tx, tenant, &hash).await? {
-					Some(generation) => generation,
-					None => next_generation(tx).await?,
-				};
-				(true, generation, None)
-			}
+			None => (
+				true,
+				publication_generation(tx, tenant, &hash).await?,
+				false,
+			),
 		};
 		let id = Uuid::new_v4();
-		native::query(
-			&Query::insert()
-				.into_table(Alias::new("core_blob_uploads"))
-				.columns(
-					[
-						"id",
-						"tenant",
-						"size",
-						"digest",
-						"purpose",
-						"owner_id",
-						"storage_generation",
-						"lease_until",
-					]
-					.map(Alias::new),
-				)
-				.values_expr(vec![
-					Expr::value(id).into(),
-					Expr::value(tenant).into(),
-					Expr::value(size).into(),
-					Expr::value(hash.clone()).into(),
-					Expr::value(purpose.as_str()).into(),
-					Expr::value(owner).into(),
-					Expr::value(generation.get()).into(),
-					lease_until(purpose.lease()),
-				])
-				.map_err(|error| StagingError::Other(Error::Invalid(error)))?
-				.to_string(PostgresQueryBuilder),
+		insert_reservation(
+			tx,
+			tenant,
+			purpose,
+			owner,
+			&NewReservation {
+				id,
+				digest: &hash,
+				size,
+				generation,
+				lease: purpose.lease(),
+			},
 		)
-		.execute(&mut **tx)
 		.await?;
 		reserved.push(Reserved {
 			id: Some(id),
@@ -483,8 +487,14 @@ async fn reserve_in(
 			generation: Some(generation),
 			upload,
 			uploaded: false,
-			owner: owner_row,
+			legacy,
+			owner: None,
 		});
+	}
+	// A chunk of pins adds no bytes, so a Tenant over its limit keeps saving
+	// what it already stores.
+	if !reserved.iter().any(|item| item.upload) {
+		return Ok(reserved);
 	}
 	// Admit the new rows against retained capacity. The check counts every
 	// live reservation of an uncatalogued digest once, ours included.
@@ -793,6 +803,18 @@ pub(crate) async fn promote(
 					// the collector's generation-precise release.
 					superseded.extend(item.id);
 					promoted.superseded.push(item.digest);
+				} else if !item.upload && !item.legacy && generation != item.generation {
+					// The pinned key is no longer the catalogued one.
+					return Err(StagingError::ReservationChanged);
+				} else if item.legacy && item.uploaded {
+					if generation.is_none() {
+						rebind(tx, tenant, &hash, item.generation).await?;
+						consumed.extend(item.id);
+					} else {
+						// Another repair won; ours is redundant.
+						superseded.extend(item.id);
+						promoted.superseded.push(item.digest);
+					}
 				} else {
 					consumed.extend(item.id);
 				}
@@ -852,6 +874,28 @@ pub(crate) async fn promote(
 	Ok(promoted)
 }
 
+/// Point a legacy catalogue row at the generation its lost bytes were stored
+/// again at. The caller holds the digest lock and read the row under it.
+async fn rebind(
+	tx: &mut Transaction,
+	tenant: &str,
+	digest: &str,
+	generation: Option<StorageGeneration>,
+) -> std::result::Result<(), StagingError> {
+	let generation = generation.ok_or(StagingError::ReservationChanged)?;
+	native::query(
+		&Query::update()
+			.table(Alias::new("core_blobs"))
+			.value(Alias::new("storage_generation"), generation.get())
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
 async fn expire(tx: &mut Transaction, tenant: &str, ids: Vec<Uuid>) -> Result<()> {
 	native::query(
 		&Query::update()
@@ -871,18 +915,79 @@ async fn expire(tx: &mut Transaction, tenant: &str, ids: Vec<Uuid>) -> Result<()
 /// collector's generation-precise path, deleting an object nothing else
 /// needs. Releasing here instead would run blob I/O on the caller's task,
 /// which in the outbox carries sibling commands' transactions.
+///
+/// A writer that was suspended past its lease may finish an upload after the
+/// reaper released its reservation and deleted the generation. Such a late
+/// object has neither a reservation nor a catalogue row, so its reservation is
+/// recorded again, already expired, for the reaper to find.
 pub(crate) async fn abandon(
 	pool: &Pool,
 	outside: &mut OutsideTx,
 	reservations: &Reservations,
 ) -> Result<()> {
-	let ids = reservations.ids();
-	if ids.is_empty() {
+	let scope = TenancyScope::tenant(&reservations.tenant)?;
+	let reserved: Vec<&Reserved> = reservations
+		.items
+		.iter()
+		.filter(|item| item.id.is_some())
+		.collect();
+	for chunk in reserved.chunks(CHUNK) {
+		pool.scoped_with(outside, &scope, async |tx| {
+			let ids: Vec<Uuid> = chunk.iter().filter_map(|item| item.id).collect();
+			expire(tx, &reservations.tenant, ids.clone()).await?;
+			let kept: Vec<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("core_blob_uploads"))
+					.and_where(
+						Expr::col(Alias::new("tenant")).eq(Expr::value(&reservations.tenant)),
+					)
+					.and_where(Expr::col(Alias::new("id")).is_in(ids.into_iter().map(Expr::value)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut **tx)
+			.await?;
+			for item in chunk {
+				let released = item.id.is_some_and(|id| !kept.contains(&id));
+				if released && (item.upload || item.uploaded) {
+					record_late(tx, reservations, item).await?;
+				}
+			}
+			Ok(())
+		})
+		.await?;
+	}
+	Ok(())
+}
+
+/// Record the released reservation of `item` again unless its generation is
+/// catalogued, by this batch's own promote or by a writer that shared it.
+async fn record_late(
+	tx: &mut Transaction,
+	reservations: &Reservations,
+	item: &Reserved,
+) -> Result<()> {
+	let hash = item.digest.to_string();
+	if let Some((_, generation)) = catalogued(tx, &reservations.tenant, &hash).await?
+		&& generation == item.generation
+	{
 		return Ok(());
 	}
-	let scope = TenancyScope::tenant(&reservations.tenant)?;
-	pool.scoped_with(outside, &scope, async |tx| {
-		expire(tx, &reservations.tenant, ids).await
-	})
+	let (Some(id), Some(generation)) = (item.id, item.generation) else {
+		return Ok(());
+	};
+	insert_reservation(
+		tx,
+		&reservations.tenant,
+		reservations.purpose,
+		reservations.owner,
+		&NewReservation {
+			id,
+			digest: &hash,
+			size: size_column(item.size)?,
+			generation,
+			lease: Duration::ZERO,
+		},
+	)
 	.await
 }

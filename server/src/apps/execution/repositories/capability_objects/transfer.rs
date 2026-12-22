@@ -1,9 +1,10 @@
 //! A transfer can outlive its admitting transaction. Its random reservation
 //! ID is a fencing token. Only the owner of a live token can exchange it for
 //! a reference, in the same transaction as the charge and the reference.
-use super::{MAINTENANCE, Release, Runtime, insert_blob};
+use super::{Late, MAINTENANCE, Release, Runtime, Target, insert_blob};
 use crate::{
 	Error, Result,
+	apps::execution::repositories::blob_fencing,
 	database::native::{self, Pool, Transaction},
 };
 use aidash_application::tenancy::TenancyScope;
@@ -55,7 +56,11 @@ fn changed() -> Error {
 
 /// Don't wait behind an earlier collector or another publisher while
 /// holding the upload row. The client can resume from the committed offset.
-async fn try_blob(tx: &mut Transaction, tenant: &str, hash: &str) -> Result<Option<i64>> {
+async fn try_blob(
+	tx: &mut Transaction,
+	tenant: &str,
+	hash: &str,
+) -> Result<Option<blob_fencing::Catalogued>> {
 	let acquired: bool = native::query_scalar(
 		&Query::select()
 			.expr(SimpleExpr::FunctionCall(
@@ -77,30 +82,22 @@ async fn try_blob(tx: &mut Transaction, tenant: &str, hash: &str) -> Result<Opti
 	}
 	// A digest being collected cannot be republished until its marker
 	// clears (ADR 0239 §1a). The client resumes once it has.
-	if crate::apps::execution::repositories::blob_fencing::deleting(tx, tenant, hash).await? {
+	if blob_fencing::deleting(tx, tenant, hash).await? {
 		return Err(busy());
 	}
-	native::query_scalar(
-		&Query::select()
-			.column("size")
-			.from("core_blobs")
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("digest").eq(hash))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await
+	blob_fencing::catalogued(tx, tenant, hash).await
 }
 
 /// The store acknowledged a conditional write or a verified reuse.
 pub(crate) struct Stored {
 	id: Uuid,
 	hash: String,
+	target: Target,
 }
 
 struct Bound {
 	hash: String,
-	prior: Option<i64>,
+	target: Target,
 }
 
 pub(crate) struct Reservation {
@@ -124,7 +121,10 @@ impl Drop for Reservation {
 				self.pool.clone(),
 				self.tenant.clone(),
 				self.id,
-				self.bound.take().map(|bound| bound.hash),
+				self.bound.take().map(|bound| Late {
+					digest: bound.hash,
+					generation: bound.target.generation,
+				}),
 			);
 		}
 	}
@@ -201,6 +201,9 @@ impl Runtime {
 		Ok(tokio::fs::File::from_std(file))
 	}
 
+	/// Release one page of expired transfers and staging reservations. Returns
+	/// where the next page starts while there is one.
+	///
 	/// Advance even on a busy lock or failed delete. Otherwise the same
 	/// inaccessible first page could prevent recovery for every other Tenant.
 	pub(crate) async fn reap_transfers(
@@ -316,10 +319,15 @@ impl Reservation {
 	/// upload metadata. The caller commits this change before any put.
 	pub(crate) async fn bind(&mut self, tx: &mut Transaction, hash: &str) -> Result<()> {
 		let prior = try_blob(tx, &self.tenant, hash).await?;
+		let target = Target::choose(tx, &self.tenant, hash, self.size, prior).await?;
 		let changed_rows = native::query(
 			&Query::update()
 				.table(TABLE)
 				.value("digest", hash.to_owned())
+				.value_expr(
+					"storage_generation",
+					blob_fencing::generation_value(target.generation),
+				)
 				.value_expr("lease_until", deadline())
 				.and_where(self.owns())
 				.and_where(Expr::col("digest").is_null())
@@ -338,7 +346,7 @@ impl Reservation {
 		}
 		self.bound = Some(Bound {
 			hash: hash.to_owned(),
-			prior,
+			target,
 		});
 		Ok(())
 	}
@@ -353,11 +361,12 @@ impl Reservation {
 			.parse()
 			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 		self.runtime
-			.store_verified(&self.tenant, digest, self.size as u64, bound.prior, input)
+			.store_verified(&self.tenant, digest, self.size as u64, bound.target, input)
 			.await?;
 		Ok(Stored {
 			id: self.id,
 			hash: bound.hash.clone(),
+			target: bound.target,
 		})
 	}
 
@@ -391,6 +400,26 @@ impl Reservation {
 		Ok(())
 	}
 
+	/// Give the live reservation up to the expiry sweep, which removes exactly
+	/// its generation's object.
+	async fn supersede(&self, tx: &mut Transaction, hash: &str) -> Result<()> {
+		let expired = native::query(
+			&Query::update()
+				.table(TABLE)
+				.value_expr("lease_until", now())
+				.and_where(self.owns())
+				.and_where(Expr::col("digest").eq(hash))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?
+		.rows_affected();
+		if expired != 1 {
+			return Err(changed());
+		}
+		Ok(())
+	}
+
 	/// Caller must record the new owner in this same transaction. A whole
 	/// replaces its parts and is admitted against its net cost under quota.
 	pub(crate) async fn publish(
@@ -404,13 +433,20 @@ impl Reservation {
 		}
 		let hash = stored.hash.as_str();
 		let prior = try_blob(tx, &self.tenant, hash).await?;
-		self.consume(tx, Some(hash)).await?;
-		if let Some(size) = prior {
+		if let Some((size, generation)) = prior {
 			if size != self.size {
 				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 			}
+			if generation == stored.target.generation {
+				self.consume(tx, Some(hash)).await?;
+			} else {
+				// Another writer catalogued the digest at its own generation
+				// first, so this transfer's object is redundant.
+				self.supersede(tx, hash).await?;
+			}
 			return Ok(stored.hash);
 		}
+		self.consume(tx, Some(hash)).await?;
 		if self.assembling {
 			self.runtime
 				.check_assembly_quota(tx, &self.tenant, (self.size - freed).max(0))
@@ -426,7 +462,7 @@ impl Reservation {
 				0,
 			)
 			.await?;
-		insert_blob(tx, &self.tenant, hash, self.size).await?;
+		insert_blob(tx, &self.tenant, hash, self.size, stored.target.generation).await?;
 		Ok(stored.hash)
 	}
 }

@@ -273,6 +273,18 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 			.unwrap()
 			.is_none()
 	);
+	// A digest being collected clears by itself, unlike other conflicts.
+	expire(&database, id).await;
+	let (retried, deadline) = ownership::claim(&restarted, TENANT, id)
+		.await
+		.unwrap()
+		.unwrap();
+	let collecting = crate::apps::execution::repositories::blob_fencing::deleting_conflict("d1");
+	let waiting = Claim::new(&retried, deadline)
+		.settle_error(&restarted, collecting)
+		.await;
+	assert!(matches!(waiting, Err(Error::Conflict(_))), "{waiting:?}");
+	assert_eq!(saved(&database, id).await.state, "pending");
 	expire(&database, id).await;
 	let failure = process(&restarted, TENANT, id).await.unwrap().unwrap();
 	assert_eq!(failure["error_code"], "not_found");

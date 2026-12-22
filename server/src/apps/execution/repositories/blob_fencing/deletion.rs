@@ -16,12 +16,13 @@
 //!    repeated step never releases it twice.
 //!
 //! [`reconcile`] repeats steps 2 and 3 for markers whose collector stopped.
-//! A generation key is never reused, so a delayed delete can never remove a
-//! newer publication of the digest. A legacy key (`None`) is reused by legacy
-//! writers once the marker is gone; reconciliation therefore waits
-//! [`RECONCILE_AFTER`], far longer than the bounded step 2 of a live
-//! collector ([`PHASE_TWO_TIMEOUT`]).
-use super::{deleting, next_generation, try_lock_digest};
+//! No key is reused once its marker is gone, so a delayed delete can never
+//! remove a newer publication of the digest, however long its collector was
+//! suspended: a generation is unique, and every writer stores a digest without
+//! a catalogue row at a generation, never at the legacy key (`None`). Waiting
+//! [`RECONCILE_AFTER`], longer than the bounded step 2 of a live collector
+//! ([`PHASE_TWO_TIMEOUT`]), only spares repeated work.
+use super::{deleting, fresh_generation, generation_value, try_lock_digest};
 use crate::{
 	Error, Result,
 	database::native::{self, Pool, Transaction},
@@ -81,7 +82,7 @@ pub(crate) async fn mark(
 	size: i64,
 	catalogued: bool,
 ) -> Result<Marked> {
-	let deletion = next_generation(tx).await?.get();
+	let deletion = fresh_generation().get();
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("core_blob_deletions"))
@@ -100,11 +101,7 @@ pub(crate) async fn mark(
 				Expr::value(tenant).into(),
 				Expr::value(digest.to_string()).into(),
 				Expr::value(deletion).into(),
-				match generation {
-					Some(generation) => Expr::value(generation.get()).into(),
-					// The legacy key has no generation.
-					None => SimpleExpr::Custom("NULL".into()),
-				},
+				generation_value(generation),
 				Expr::value(size).into(),
 				Expr::value(catalogued).into(),
 			])

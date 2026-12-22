@@ -1020,6 +1020,50 @@ async fn sweep_snapshot_verifies_an_already_present_generation_before_promoting(
 	assert_eq!(files_under(&rig.blob_root().join("temporary")), 0);
 }
 
+/// A catalogue row whose object was lost does not prove a saved copy: the
+/// snapshot stores its bytes again before the last volume may go (ADR 0180).
+#[rstest::rstest]
+#[case::generation(false)]
+#[case::legacy(true)]
+#[tokio::test]
+async fn sweep_snapshot_stores_a_catalogued_digest_again_when_its_object_is_lost(
+	#[future] database: DatabaseFixture,
+	#[case] legacy: bool,
+) {
+	let db = database.await;
+	let payload = tar(&[("notes.txt", b"catalogued, then lost")]);
+	let digest = crate::apps::execution::repositories::capability_objects::digest(&payload);
+	let (rig, _control, _server) = barrier_runner(&db, payload.clone(), false).await;
+	let layer = pending_snapshots(&rig, 1, "claim-a").await;
+	let generation = (!legacy).then_some(41_i64);
+	sqlx::query(
+		"INSERT INTO core_blobs (tenant, digest, size, storage_generation) \
+		 VALUES ('acme', $1, $2, $3)",
+	)
+	.bind(&digest)
+	.bind(payload.len() as i64)
+	.bind(generation)
+	.execute(rig.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(!stored(&rig, &digest).await);
+	let before = used_bytes(&rig).await;
+
+	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+
+	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
+	assert!(stored(&rig, &digest).await);
+	// The row names the key that holds the bytes, and nothing is charged twice.
+	let named = catalogued(&rig, &digest).await.flatten();
+	assert!(named.is_some());
+	if !legacy {
+		assert_eq!(named, generation);
+	}
+	assert_eq!(used_bytes(&rig).await, before);
+	assert!(snapshot_reservations(&rig).await.is_empty());
+	assert_eq!(files_under(&rig.blob_root().join("temporary")), 0);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn sweep_snapshot_refuses_a_corrupt_already_present_generation(

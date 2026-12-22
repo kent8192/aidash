@@ -4416,14 +4416,25 @@ async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
 			.contains("core_blob_uploads_staging"),
 		"{missing_owner}"
 	);
-	let legacy_generation = insert_upload(Some("object"), Some(4), false)
+	let owned_object = insert_upload(Some("object"), Some(4), true)
 		.await
 		.unwrap_err();
 	assert!(
-		legacy_generation
+		owned_object
 			.to_string()
 			.contains("core_blob_uploads_staging"),
-		"{legacy_generation}"
+		"{owned_object}"
+	);
+	let unbound = sqlx::query(
+		"INSERT INTO core_blob_uploads (id, tenant, size, purpose, storage_generation) \
+		 VALUES (gen_random_uuid(), 'acme', 3, 'object', 4)",
+	)
+	.execute(&pool)
+	.await
+	.unwrap_err();
+	assert!(
+		unbound.to_string().contains("core_blob_uploads_staging"),
+		"a generation comes with its digest: {unbound}"
 	);
 	let tus_without_transfer = insert_upload(Some("tus"), None, false).await.unwrap_err();
 	assert!(
@@ -4441,15 +4452,17 @@ async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
 	);
 	let unnamed = insert_upload(None, None, false).await.unwrap_err();
 	assert!(unnamed.to_string().contains("purpose"), "{unnamed}");
-	let generation: i64 = sqlx::query_scalar("SELECT nextval('core_blob_storage_generations')")
-		.fetch_one(&pool)
-		.await
-		.unwrap();
-	assert!(generation > 0);
 
-	// A live staging reservation, a deleting marker and a generation-keyed
-	// catalogue row each refuse the downgrade without changing anything.
+	// A live reservation bound to a generation, a deleting marker and a
+	// generation-keyed catalogue row each refuse the downgrade without
+	// changing anything.
 	let undrained = [
+		(
+			"INSERT INTO core_blob_uploads (id, tenant, size, digest, purpose, storage_generation) \
+			 VALUES (gen_random_uuid(), 'acme', 3, $1, 'object', 7)",
+			"DELETE FROM core_blob_uploads WHERE tenant = 'acme' AND digest = $1",
+			"blob_staging_requires_drain",
+		),
 		(
 			"INSERT INTO core_blob_uploads \
 			 (id, tenant, size, digest, purpose, owner_id, storage_generation, lease_until) \
@@ -4491,7 +4504,7 @@ async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
 			.unwrap();
 	}
 
-	// Drained, the migration reverses: the columns, table and allocator go.
+	// Drained, the migration reverses: the columns and the table go.
 	executor
 		.rollback_migrations(std::slice::from_ref(&migration))
 		.await
@@ -4519,12 +4532,6 @@ async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
 	] {
 		assert!(!present(table, column).await, "{table}.{column}");
 	}
-	let allocator: Option<String> =
-		sqlx::query_scalar("SELECT to_regclass('public.core_blob_storage_generations')::text")
-			.fetch_one(&pool)
-			.await
-			.unwrap();
-	assert_eq!(allocator, None);
 	// Reservations an older binary writes meanwhile get their purpose back.
 	let (object, tus) = (Uuid::new_v4(), Uuid::new_v4());
 	sqlx::query("INSERT INTO core_blob_uploads (id, tenant, size) VALUES ($1, 'acme', 3)")
@@ -4559,11 +4566,6 @@ async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
 	] {
 		assert!(present(table, column).await, "{table}.{column}");
 	}
-	let after: i64 = sqlx::query_scalar("SELECT nextval('core_blob_storage_generations')")
-		.fetch_one(&pool)
-		.await
-		.unwrap();
-	assert!(after > 0);
 }
 
 /// ADR 0239: 0311 adds capture provenance, Checkpoint Tree outputs,

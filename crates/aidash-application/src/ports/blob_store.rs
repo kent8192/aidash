@@ -39,17 +39,18 @@ pub struct StreamedBlob {
 
 /// The physical generation of a blob object (ADR 0239 §1a).
 ///
-/// Each fenced publication of a digest that has no catalogue row allocates a
-/// new generation from one Deployment-wide sequence, so a generation is never
-/// reused once its deleting marker clears. A delayed `DELETE` of generation
-/// `g` therefore can never remove a later `PUT` stored under generation
-/// `g + 1`. `Option::<StorageGeneration>::None` names the legacy ungenerated
-/// key of a catalogue row whose `storage_generation` is `NULL`.
+/// Each publication of a digest that has no catalogue row draws a new random
+/// generation, so a generation is never reused once its deleting marker
+/// clears, not even by another Cell with its own database that shares the
+/// object storage. A delayed `DELETE` of one generation therefore can never
+/// remove a later `PUT`. Generations have no order.
+/// `Option::<StorageGeneration>::None` names the legacy ungenerated key of a
+/// catalogue row whose `storage_generation` is `NULL`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StorageGeneration(i64);
 
 impl StorageGeneration {
-	/// Generations are positive sequence values.
+	/// Generations are positive.
 	pub fn new(value: i64) -> Option<Self> {
 		(value > 0).then_some(Self(value))
 	}
@@ -199,7 +200,7 @@ pub trait BlobStore: Send + Sync {
 			.await?;
 		Ok(StreamedBlob { digest, size, put })
 	}
-	/// Read the legacy key, or else the newest stored generation. The
+	/// Read the legacy key, or else any stored generation. The
 	/// fallback serves catalogued digests whose row names a generation; a
 	/// caller must not take it as proof for cataloguing the legacy key.
 	async fn get(
@@ -211,10 +212,11 @@ pub trait BlobStore: Send + Sync {
 	/// Whether the legacy key or any generation of the digest exists, with
 	/// the same caveat as [`BlobStore::get`].
 	async fn exists(&self, tenant: &str, digest: Digest) -> Result<bool>;
-	/// Remove the legacy key and every generation of the digest. Only callers
-	/// that hold the digest's publication lock through the delete (Tenant
-	/// and Node purge, #2016) may use it; collection uses
-	/// [`FencedBlobs::delete_generation`] behind a durable deleting marker.
+	/// Remove the legacy key and every generation of the digest, including
+	/// those of other Cells that share the object storage and of writers that
+	/// have not published yet. Collection and Node purge therefore use
+	/// [`FencedBlobs::delete_generation`], and Tenant purge uses
+	/// [`BlobStore::delete_tenant`].
 	async fn delete(&self, tenant: &str, digest: Digest) -> Result<()>;
 	/// Remove all committed and temporary objects belonging to a Tenant.
 	async fn delete_tenant(&self, tenant: &str) -> Result<()>;

@@ -45,7 +45,7 @@ impl MemoryBlobStore {
 	}
 
 	/// Any stored copy of the digest, preferring the legacy key, then the
-	/// newest generation.
+	/// highest generation.
 	fn any_copy(&self, tenant: &str, digest: Digest) -> Result<Option<Vec<u8>>> {
 		let objects = self.objects()?;
 		if let Some(bytes) = objects.get(&(tenant.to_owned(), digest, None)) {

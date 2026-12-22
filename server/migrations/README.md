@@ -1495,20 +1495,27 @@ prepares blob I/O outside transactions (ADR 0239, #2101, #1903). Every
 backfilled to `object`, or `tus` when they carry a transfer ID. Staging
 reservations (`snapshot`, `checkpoint_tree`, `fold`, `stint_rebase`,
 `space_base`) must also name an `owner_id`, a digest, a lease and a positive
-`storage_generation`; legacy object and tus reservations keep legacy keys and
-no generation. `core_blobs.storage_generation` records the generation-scoped
+`storage_generation`; object and tus reservations get theirs together with
+their digest, or none when the digest's catalogue row names the legacy key.
+`core_blobs.storage_generation` records the generation-scoped
 key a catalogued blob lives under (NULL is the legacy key).
 `core_blob_deletions` holds one deleting marker per Tenant digest while a
 collector deletes one generation's object outside any transaction; it has the
-same forced Tenant row policy as the other blob tables. The Deployment-wide
-`core_blob_storage_generations` sequence allocates both storage and deletion
-generations and never reuses one. Typed operations create the columns,
-checks, indexes, table and sequence. Raw SQL is used only for the row policy
+same forced Tenant row policy as the other blob tables. The server draws
+storage and deletion generations at random, so that Cells with their own
+databases never pick the same key on shared object storage; the database holds
+no allocator. Typed operations create the columns, checks, indexes and table.
+`purpose` has no default and an older binary neither writes it nor honours
+markers and generation keys, so this migration needs the standard upgrade
+order: scale the server and every worker to zero, let them drain, migrate, then
+start the new version. Raw SQL is used only for the row policy
 and the purpose backfill, which Reinhardt cannot express, and for the
-reverse-only preconditions. Before reversing, stop staging writers and let
-collection finish: the downgrade refuses while any staging reservation,
-generation-keyed catalogue row or deleting marker remains, because an older
-binary reads only legacy keys and knows no markers.
+reverse-only preconditions. Before reversing, stop every writer and let
+collection finish: the downgrade refuses while any reservation bound to a
+generation, generation-keyed catalogue row or deleting marker remains, because
+an older binary reads only legacy keys and knows no markers. Every new blob is
+generation-keyed, so once the new version has stored one, go back by restoring
+the backup taken before the upgrade.
 
 `execution/0311_checkpoint_trees` (after `execution/0310_blob_deletion_fencing`)
 and its state-only companion `execution/0312_checkpoint_trees_state` add

@@ -21,6 +21,10 @@ const MAINTENANCE: TenancyScope =
 const BATCH: u64 = 256;
 /// Expired uploads are swept at this interval once their transfers end.
 const SWEEP: Duration = Duration::from_secs(60);
+/// The longest one pass keeps releasing expired reservations before the other
+/// sweeps get their turn. A writer that gives up expires a whole chunk of
+/// them at once, far more than one page.
+const REAP: Duration = Duration::from_secs(60);
 
 pub(crate) async fn run(
 	store: Store,
@@ -28,9 +32,18 @@ pub(crate) async fn run(
 ) -> crate::Result<()> {
 	let mut after = None;
 	while !*stopping.borrow() {
-		match store.capabilities.reap_transfers(&store.pool, after).await {
-			Ok(next) => after = next,
-			Err(error) => tracing::warn!(%error, "expired blob transfer sweep failed"),
+		let started = tokio::time::Instant::now();
+		loop {
+			match store.capabilities.reap_transfers(&store.pool, after).await {
+				Ok(next) => after = next,
+				Err(error) => {
+					tracing::warn!(%error, "expired blob transfer sweep failed");
+					break;
+				}
+			}
+			if after.is_none() || started.elapsed() >= REAP || *stopping.borrow() {
+				break;
+			}
 		}
 		if let Err(error) = sweep(&store).await {
 			tracing::warn!(%error, "expired upload sweep failed");

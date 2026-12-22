@@ -288,7 +288,10 @@ pub(crate) enum BlobReclamation {
 /// Reclaim an already unreferenced committed blob under the publication lock,
 /// deleting its bytes inside the caller's transaction. Only Node purge uses
 /// this in-transaction form, until its Restore exclusion lands (ADR 0239);
-/// a digest behind a deleting marker belongs to that marker's collector.
+/// a digest behind a deleting marker belongs to that marker's collector. It
+/// deletes only the object the locked row names: another generation of the
+/// digest belongs to a writer that has not published yet, or to another Cell
+/// that shares the object storage (ADR 0198).
 pub(crate) async fn reclaim_blob(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -312,9 +315,9 @@ pub(crate) async fn reclaim_blob(
 	// A new logical reference takes a foreign-key key-share lock on this row.
 	// Lock it before checking references and deleting bytes so that publication
 	// cannot commit a reference between the check and physical deletion.
-	let size: Option<i64> = crate::database::native::query_scalar(
+	let row: Option<(i64, Option<i64>)> = crate::database::native::query_as(
 		&Query::select()
-			.column(Alias::new("size"))
+			.columns(["size", "storage_generation"].map(Alias::new))
 			.from(Alias::new("core_blobs"))
 			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
 			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
@@ -322,9 +325,10 @@ pub(crate) async fn reclaim_blob(
 			.lock_behavior(LockBehavior::SkipLocked)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **tx)
+	.columns(&["size", "storage_generation"])
+	.fetch_optional(&mut **tx)
 	.await?;
-	let Some(size) = size else {
+	let Some((size, generation)) = row else {
 		// SKIP LOCKED also returns no row when another transaction owns it.
 		let exists: Option<i64> = crate::database::native::query_scalar(
 			&Query::select()
@@ -355,15 +359,22 @@ pub(crate) async fn reclaim_blob(
 	.scalar_optional(&mut **tx)
 	.await?;
 	if unowned.is_some() {
-		let parsed = digest
+		let parsed: aidash_domain::capabilities::Digest = digest
 			.parse()
 			.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		store
-			.capabilities
-			.blob_store()
-			.await?
-			.delete(tenant, parsed)
-			.await?;
+		let generation =
+			aidash_application::ports::blob_store::StorageGeneration::from_column(generation)?;
+		let blobs = store.capabilities.blob_store().await?;
+		let owner = tenant.to_owned();
+		crate::database::provider_io::blob_io_beside_siblings(move |outside| {
+			Box::pin(async move {
+				use aidash_application::ports::blob_store::FencedBlobs as _;
+				blobs
+					.delete_generation(outside, &owner, parsed, generation)
+					.await
+			})
+		})
+		.await?;
 		crate::database::native::query(
 			&Query::delete()
 				.from_table(Alias::new("core_blobs"))

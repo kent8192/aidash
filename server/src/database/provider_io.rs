@@ -176,12 +176,14 @@ where
 	spawn_blob_io(work).await
 }
 
-/// [`blob_io`] for the Task Layer outbox, which runs up to eight commands
-/// concurrently on one task (`buffer_unordered`). A sibling command's short
-/// transaction is counted on that task while this command holds none, so the
-/// caller-side count cannot tell them apart. The command's own steps keep
-/// every transaction closed before calling (outbox §1716a/b); the child root
-/// still checks its own task.
+/// [`blob_io`] without the caller-side check. Object and tus writers and Node
+/// purge still call it with their transaction open until #2015 moves them out;
+/// they waited for the same I/O inline before. The Task Layer outbox runs up
+/// to eight commands concurrently on one task (`buffer_unordered`). A sibling
+/// command's short transaction is counted on that task while this command
+/// holds none, so the caller-side count cannot tell them apart. The command's
+/// own steps keep every transaction closed before calling (outbox §1716a/b);
+/// the child root still checks its own task.
 pub(crate) async fn blob_io_beside_siblings<T>(
 	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
 	+ Send
