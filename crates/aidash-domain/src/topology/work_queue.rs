@@ -11,6 +11,10 @@ pub use resolver::{
 };
 
 use super::{QueueItemInput, QueueItemSpec};
+use crate::settlement::{
+	DispatchRole, GateRefusal, PilotGate, PilotGateEvent, PilotGateInput, QueueAdmissionDecision,
+	QueueConditions, QueueId,
+};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -670,59 +674,6 @@ pub struct WorkQueueSummary {
 	pub items: Vec<ManifestEntry>,
 }
 
-/// Backward-compatible durable Pilot Gate state held on [`WorkQueueState`]
-/// (ADR 0238 Section 4, #1846, #1849).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct PilotGateState {
-	#[serde(default)]
-	pub config: crate::settlement::PilotGateConfig,
-	#[serde(default = "default_config_generation")]
-	pub config_generation: u64,
-	/// Cumulative count of items submitted across all waves (never resets on
-	/// new small waves so splitting cannot bypass `bulk_threshold`).
-	#[serde(default)]
-	pub cumulative_submitted_items: u32,
-	#[serde(default)]
-	pub pilot_items: BTreeSet<String>,
-	#[serde(default)]
-	pub pilot_verifier_items: BTreeSet<String>,
-	#[serde(default)]
-	pub producer: String,
-	#[serde(default)]
-	pub consumer: String,
-	#[serde(default)]
-	pub tools_fingerprint: String,
-	#[serde(default)]
-	pub destination: String,
-	#[serde(default = "default_pilot_verification")]
-	pub verification: crate::settlement::PilotVerificationOutcome,
-}
-
-fn default_config_generation() -> u64 {
-	1
-}
-
-fn default_pilot_verification() -> crate::settlement::PilotVerificationOutcome {
-	crate::settlement::PilotVerificationOutcome::PendingPilot
-}
-
-impl Default for PilotGateState {
-	fn default() -> Self {
-		Self {
-			config: crate::settlement::PilotGateConfig::default(),
-			config_generation: default_config_generation(),
-			cumulative_submitted_items: 0,
-			pilot_items: BTreeSet::new(),
-			pilot_verifier_items: BTreeSet::new(),
-			producer: String::new(),
-			consumer: String::new(),
-			tools_fingerprint: String::new(),
-			destination: String::new(),
-			verification: default_pilot_verification(),
-		}
-	}
-}
-
 /// Complete durable state of one Work Queue inside a Conducted Thread's team runtime.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkQueueState {
@@ -736,8 +687,10 @@ pub struct WorkQueueState {
 	pub sign_in_hold: Option<SignInHold>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub outage_hold: Option<SharedOutageHold>,
-	#[serde(default)]
-	pub pilot_gate: PilotGateState,
+	/// `None` until the first gate event of this queue is journaled, so a queue
+	/// from before the gate replays under the rules it was written with.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pilot_gate: Option<PilotGate>,
 	pub stopped: bool,
 }
 
@@ -754,7 +707,7 @@ impl WorkQueueState {
 			circuit_breaker: CircuitBreaker::default(),
 			sign_in_hold: None,
 			outage_hold: None,
-			pilot_gate: PilotGateState::default(),
+			pilot_gate: None,
 			stopped: false,
 		}
 	}
@@ -856,135 +809,110 @@ impl WorkQueueState {
 			self.circuit_breaker.unsettled.clear();
 		}
 		self.wave_counter = self.wave_counter.saturating_add(1);
-		let added_count = u32::try_from(added.len()).unwrap_or(u32::MAX);
-		self.pilot_gate.cumulative_submitted_items = self
-			.pilot_gate
-			.cumulative_submitted_items
-			.saturating_add(added_count);
-		if self.pilot_gate.pilot_items.is_empty()
-			&& self.pilot_gate.cumulative_submitted_items > self.pilot_gate.config.bulk_threshold
-			&& let Some(first_item) = added.first()
-		{
-			self.pilot_gate.pilot_items.insert(first_item.clone());
-		}
 		self.items.extend(batch);
 		self.current_wave = Some(wave.clone());
 		Ok((wave, added))
 	}
 
-	/// Return the dispatch role of `item_id` for unified admission evaluation.
-	pub fn dispatch_role(&self, item_id: &str) -> crate::settlement::DispatchRole {
-		if self.pilot_gate.pilot_verifier_items.contains(item_id) {
-			crate::settlement::DispatchRole::PilotVerifierConsumer
-		} else if self.pilot_gate.pilot_items.contains(item_id) {
-			crate::settlement::DispatchRole::PilotSample
-		} else {
-			crate::settlement::DispatchRole::BulkItem
-		}
+	pub fn dispatch_role(&self, item_id: &str) -> DispatchRole {
+		self.pilot_gate
+			.as_ref()
+			.map_or(DispatchRole::BulkItem, |gate| gate.role(item_id))
 	}
 
+	/// Whether `item_id` is the current pilot sample.
 	pub fn is_pilot_item(&self, item_id: &str) -> bool {
-		self.pilot_gate.pilot_items.contains(item_id)
+		self.dispatch_role(item_id) == DispatchRole::PilotSample
 	}
 
-	pub fn designate_pilot_item(&mut self, item_id: impl Into<String>) {
-		self.pilot_gate.pilot_items.insert(item_id.into());
+	/// The items that wait for nothing of their own, in dispatch order: what the
+	/// Pilot Gate may choose its next sample from.
+	fn pilot_waiting(&self) -> Vec<String> {
+		let (retries, fresh): (Vec<_>, Vec<_>) = self
+			.items
+			.values()
+			.filter(|item| {
+				item.status == QueueItemStatus::Pending
+					&& !item.awaiting_correction
+					&& !item.judgment_hold
+			})
+			.partition(|item| item.retry_of.is_some());
+		retries
+			.into_iter()
+			.chain(fresh)
+			.map(|item| item.item_id.clone())
+			.collect()
 	}
 
-	pub fn designate_pilot_verifier_item(&mut self, item_id: impl Into<String>) {
-		self.pilot_gate.pilot_verifier_items.insert(item_id.into());
-	}
-
-	/// Update the bound `(producer, consumer, tools_fingerprint, destination)`.
-	/// Any change bumps `config_generation` and resets verification to `PendingPilot`.
-	pub fn update_pilot_binding(
-		&mut self,
-		producer: impl Into<String>,
-		consumer: impl Into<String>,
-		tools_fingerprint: impl Into<String>,
-		destination: impl Into<String>,
-	) -> bool {
-		let producer = producer.into();
-		let consumer = consumer.into();
-		let tools_fingerprint = tools_fingerprint.into();
-		let destination = destination.into();
-		if self.pilot_gate.producer == producer
-			&& self.pilot_gate.consumer == consumer
-			&& self.pilot_gate.tools_fingerprint == tools_fingerprint
-			&& self.pilot_gate.destination == destination
-		{
-			return false;
+	/// The events one input leads to. Change the queue first: the gate looks at
+	/// the items as they are after the input. Nothing changes here; journal the
+	/// events and let [`Self::record_pilot`] apply them.
+	pub fn decide_pilot(
+		&self,
+		queue: &QueueId,
+		input: &PilotGateInput,
+		now: DateTime<Utc>,
+	) -> Result<Vec<PilotGateEvent>, GateRefusal> {
+		let waiting = self.pilot_waiting();
+		match &self.pilot_gate {
+			Some(gate) if gate.queue() != queue => Err(GateRefusal::Conflict),
+			Some(gate) => gate.decide(input, &waiting, now),
+			None => PilotGate::new(queue.clone()).decide(input, &waiting, now),
 		}
-		self.pilot_gate.producer = producer;
-		self.pilot_gate.consumer = consumer;
-		self.pilot_gate.tools_fingerprint = tools_fingerprint;
-		self.pilot_gate.destination = destination;
-		self.pilot_gate.config_generation = self.pilot_gate.config_generation.saturating_add(1);
-		self.pilot_gate.verification = crate::settlement::PilotVerificationOutcome::PendingPilot;
-		true
 	}
 
-	/// Update Pilot Gate thresholds. Any change bumps `config_generation` and
-	/// resets verification so existing waivers/receipts cannot bypass new rules.
-	pub fn update_pilot_config(&mut self, config: crate::settlement::PilotGateConfig) -> bool {
-		if self.pilot_gate.config == config {
-			return false;
+	/// Apply journaled gate events, all of them or none.
+	pub fn record_pilot(
+		&mut self,
+		queue: &QueueId,
+		events: &[PilotGateEvent],
+	) -> crate::Result<()> {
+		if queue.queue() != self.queue {
+			return Err(crate::Error::Invalid(
+				"Pilot Gate events belong to another Work Queue".into(),
+			));
 		}
-		self.pilot_gate.config = config;
-		self.pilot_gate.config_generation = self.pilot_gate.config_generation.saturating_add(1);
-		self.pilot_gate.verification = crate::settlement::PilotVerificationOutcome::PendingPilot;
-		true
+		let mut gate = match &self.pilot_gate {
+			Some(gate) if gate.queue() == queue => gate.clone(),
+			Some(_) => {
+				return Err(crate::Error::Invalid(
+					"Pilot Gate events belong to another Root Thread".into(),
+				));
+			}
+			None => PilotGate::new(queue.clone()),
+		};
+		for event in events {
+			gate.apply(event)?;
+		}
+		self.pilot_gate = Some(gate);
+		Ok(())
 	}
 
-	pub fn record_pilot_verification(
-		&mut self,
-		outcome: crate::settlement::PilotVerificationOutcome,
-	) {
-		self.pilot_gate.verification = outcome;
-	}
-
-	pub fn waive_pilot_gate(
-		&mut self,
-		waived_by: impl Into<String>,
-		reason: crate::settlement::NonEmptyReason,
-	) {
-		self.pilot_gate.verification =
-			crate::settlement::PilotVerificationOutcome::ExplicitWaiver {
-				config_generation: self.pilot_gate.config_generation,
-				waived_by: waived_by.into(),
-				reason,
-			};
-	}
-
-	/// Single pure admission decision unifying Circuit Breaker / Breaker Hold,
-	/// Pilot Gate, and Intervention escalation (ADR 0238 Section 4).
-	pub fn evaluate_admission(
+	/// The one admission decision of an item: the queue's own holds first, then
+	/// the Pilot Gate (ADR 0253 Section 4). `None` while no gate event is
+	/// journaled; then only the queue's own holds apply.
+	pub fn pilot_admission(
 		&self,
 		item_id: &str,
-		role: crate::settlement::DispatchRole,
 		now: DateTime<Utc>,
-	) -> crate::settlement::QueueAdmissionDecision {
-		let _ = item_id;
-		let input = crate::settlement::QueueAdmissionInput {
+	) -> Option<QueueAdmissionDecision> {
+		let conditions = QueueConditions {
+			closed: self.stopped,
 			breaker_held: self.circuit_breaker.tripped,
-			config: self.pilot_gate.config,
-			cumulative_submitted_items: self.pilot_gate.cumulative_submitted_items,
-			producer: self.pilot_gate.producer.clone(),
-			consumer: self.pilot_gate.consumer.clone(),
-			tools_fingerprint: self.pilot_gate.tools_fingerprint.clone(),
-			destination: self.pilot_gate.destination.clone(),
-			config_generation: self.pilot_gate.config_generation,
-			verification: self.pilot_gate.verification.clone(),
-			role,
+			// The journal of this queue records no taint on an item's inputs, so
+			// there is none it could hold an item for.
+			item_tainted: false,
 		};
-		crate::settlement::evaluate_queue_admission(&input, now)
+		self.pilot_gate
+			.as_ref()
+			.map(|gate| gate.admission(item_id, conditions, now))
 	}
 
 	pub fn item_admitted(&self, item_id: &str, now: DateTime<Utc>) -> bool {
-		matches!(
-			self.evaluate_admission(item_id, self.dispatch_role(item_id), now),
-			crate::settlement::QueueAdmissionDecision::Admit(_)
-		)
+		match self.pilot_admission(item_id, now) {
+			Some(decision) => matches!(decision, QueueAdmissionDecision::Admit(_)),
+			None => !self.stopped && !self.circuit_breaker.tripped,
+		}
 	}
 
 	/// Number of items currently runnable (used for K8s HPA metric `aidash_work_queue_runnable_items`).
@@ -1565,6 +1493,12 @@ impl QueueItemRecord {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::settlement::{
+		AttemptEnd, AttemptId, CheckFinding, DeliverableBinding, DeliverableId, GateOperator,
+		GateOperatorKind, NonEmptyReason, PilotDelivery, PilotEndpoints, PilotExit,
+		PilotGateConfig, PilotInterventionReason, PilotVerificationOutcome, Sha256Digest,
+		UnverifiableReason, VerificationAuthority,
+	};
 
 	fn spec(id: &str) -> QueueItemSpec {
 		QueueItemSpec {
@@ -2297,77 +2231,214 @@ mod tests {
 		assert_eq!(q.runnable_count(), 0);
 	}
 
-	fn verified_receipt(
-		deliverable_id: crate::settlement::DeliverableId,
-		config_gen: u64,
-		ch: char,
-		at: DateTime<Utc>,
-	) -> crate::settlement::ConsumerReceipt {
-		let digest = crate::settlement::Sha256Digest::parse(&ch.to_string().repeat(64)).unwrap();
-		crate::settlement::ConsumerReceipt::new(
-			deliverable_id,
-			"worker",
-			"collector",
-			"tools-v1",
-			"drive://out",
-			config_gen,
-			digest,
-			crate::settlement::VerificationAuthority::IntendedConsumerRole {
-				role: "collector".into(),
+	fn pilot_queue(q: &WorkQueueState) -> QueueId {
+		QueueId::new("tenant", uuid::Uuid::from_u128(7), &q.queue).unwrap()
+	}
+
+	fn endpoints(tools: &str) -> PilotEndpoints {
+		PilotEndpoints::new("worker", "collector", tools, "drive://out").unwrap()
+	}
+
+	/// Decide one input and apply its events, as the Journal does.
+	fn pilot(q: &mut WorkQueueState, input: PilotGateInput, now: DateTime<Utc>) {
+		let id = pilot_queue(q);
+		let events = q.decide_pilot(&id, &input, now).unwrap();
+		q.record_pilot(&id, &events).unwrap();
+	}
+
+	fn activate(q: &mut WorkQueueState, config: PilotGateConfig) {
+		pilot(
+			q,
+			PilotGateInput::Activate {
+				config,
+				endpoints: endpoints("tools-v1"),
 			},
-			at,
-		)
-		.unwrap()
+			t(0),
+		);
+	}
+
+	fn accept_wave(q: &mut WorkQueueState, ids: &[String], now: DateTime<Utc>) {
+		let specs = ids.iter().map(|id| spec(id)).collect();
+		let (wave, added) = q.enqueue_wave("worker", None, specs).unwrap();
+		pilot(
+			q,
+			PilotGateInput::WaveAccepted {
+				wave,
+				items: added.len() as u32,
+			},
+			now,
+		);
+	}
+
+	fn start_attempt(q: &mut WorkQueueState, id: &str, now: DateTime<Utc>) -> AttemptId {
+		let attempt_id = AttemptId::new();
+		pilot(
+			q,
+			PilotGateInput::AttemptStarted {
+				item_id: id.into(),
+				attempt_id,
+			},
+			now,
+		);
+		attempt_id
+	}
+
+	fn end_attempt(
+		q: &mut WorkQueueState,
+		id: &str,
+		attempt_id: AttemptId,
+		end: AttemptEnd,
+		now: DateTime<Utc>,
+	) {
+		match &end {
+			AttemptEnd::Succeeded => q.record_success(id, None, None),
+			AttemptEnd::Failed { reason } => {
+				q.record_logical_failure(id, reason.as_str().into());
+			}
+			AttemptEnd::Returned => q.record_transient_failure(id, "returned".into()),
+		}
+		pilot(
+			q,
+			PilotGateInput::AttemptEnded {
+				item_id: id.into(),
+				attempt_id,
+				end,
+			},
+			now,
+		);
+	}
+
+	fn conclude(q: &mut WorkQueueState, finding: CheckFinding, now: DateTime<Utc>) {
+		pilot(q, PilotGateInput::StartCheck, now);
+		let check = q
+			.pilot_gate
+			.as_ref()
+			.and_then(PilotGate::pending_check)
+			.cloned()
+			.unwrap();
+		pilot(
+			q,
+			PilotGateInput::ConcludeCheck {
+				check: Box::new(check),
+				finding,
+			},
+			now,
+		);
+	}
+
+	fn operator(q: &mut WorkQueueState, exit: PilotExit, now: DateTime<Utc>) {
+		let epoch = q.pilot_gate.as_ref().and_then(PilotGate::epoch).unwrap();
+		pilot(
+			q,
+			PilotGateInput::Operator {
+				epoch,
+				operator: GateOperator {
+					kind: GateOperatorKind::Conductor,
+					subject: "conductor".into(),
+					authority_current: true,
+				},
+				exit,
+			},
+			now,
+		);
+	}
+
+	const WAITS_FOR_PILOT: Option<QueueAdmissionDecision> =
+		Some(QueueAdmissionDecision::HoldWaitingForPilot {
+			wake_conductor_on_pilot_end: true,
+		});
+
+	#[test]
+	fn a_queue_without_gate_events_admits_what_the_queue_itself_admits() {
+		let mut q = WorkQueueState::new("bulk-ocr", Some(4));
+		let ids: Vec<_> = (1..=20).map(|i| format!("item-{i:02}")).collect();
+		q.enqueue_wave("worker", None, ids.iter().map(|id| spec(id)).collect())
+			.unwrap();
+		assert_eq!(q.pilot_admission("item-02", t(0)), None);
+		assert!(q.item_admitted("item-02", t(0)));
+		assert!(
+			!serde_json::to_string(&q).unwrap().contains("pilot_gate"),
+			"older snapshots stay byte for byte what they were"
+		);
+		q.circuit_breaker.tripped = true;
+		assert!(!q.item_admitted("item-02", t(0)));
 	}
 
 	#[test]
 	fn pilot_gate_948_items_admits_pilot_and_verifier_without_wave_manifest_deadlock() {
 		let mut q = WorkQueueState::new("bulk-ocr", Some(4));
-		q.update_pilot_binding("worker", "collector", "tools-v1", "drive://out");
-		let specs: Vec<_> = (1..=948).map(|i| spec(&format!("item-{i:04}"))).collect();
-		q.enqueue_wave("worker", None, specs).unwrap();
-		assert_eq!(q.pilot_gate.cumulative_submitted_items, 948);
+		activate(&mut q, PilotGateConfig::default());
+		let ids: Vec<_> = (1..=948).map(|i| format!("item-{i:04}")).collect();
+		accept_wave(&mut q, &ids, t(0));
 		assert!(q.is_pilot_item("item-0001"));
 		assert!(!q.is_pilot_item("item-0002"));
 
 		// Only the pilot sample may dispatch while verification is pending.
 		assert!(q.can_start(admit(t(0))));
-		let first = q.next_dispatch_item(admit(t(0)));
-		assert_eq!(first.as_deref(), Some("item-0001"));
+		assert_eq!(
+			q.next_dispatch_item(admit(t(0))).as_deref(),
+			Some("item-0001")
+		);
+		let attempt_id = start_attempt(&mut q, "item-0001", t(0));
 		assert_eq!(q.next_dispatch_item(admit(t(0))), None);
 		assert!(!q.can_start(admit(t(0))));
-		assert_eq!(
-			q.evaluate_admission("item-0002", crate::settlement::DispatchRole::BulkItem, t(0)),
-			crate::settlement::QueueAdmissionDecision::HoldWaitingForPilot {
-				wake_conductor_on_pilot_end: true,
-			}
-		);
+		assert_eq!(q.pilot_admission("item-0002", t(0)), WAITS_FOR_PILOT);
 
 		// A verifier consumer item passes the gate without occupying a blocked bulk slot.
-		q.enqueue_wave("collector", None, vec![spec("verify-pilot-1")])
-			.unwrap();
-		q.designate_pilot_verifier_item("verify-pilot-1");
+		accept_wave(&mut q, &["verify-pilot-1".into()], t(0));
+		pilot(
+			&mut q,
+			PilotGateInput::DesignateVerifier {
+				item_id: "verify-pilot-1".into(),
+			},
+			t(0),
+		);
 		assert_eq!(
-			q.next_dispatch_item(admit(t(1))),
-			Some("verify-pilot-1".into())
+			q.next_dispatch_item(admit(t(1))).as_deref(),
+			Some("verify-pilot-1")
 		);
 		assert_eq!(q.next_dispatch_item(admit(t(1))), None);
 
-		// Binding a ConsumerReceipt directly to one Delivery releases bulk items
-		// once recorded, without waiting for the 948-item wave manifest.
+		// The consumer's proof of one Delivery releases the bulk items without
+		// waiting for the 948-item wave manifest.
+		end_attempt(&mut q, "item-0001", attempt_id, AttemptEnd::Succeeded, t(2));
+		assert_eq!(q.next_dispatch_item(admit(t(2))), None);
+		let digest = Sha256Digest::parse(&"a".repeat(64)).unwrap();
+		pilot(
+			&mut q,
+			PilotGateInput::DeliveryRecorded(PilotDelivery {
+				item_id: "item-0001".into(),
+				attempt_id,
+				deliverable_id: DeliverableId::new(),
+				delivery_version: 0,
+				digest: digest.clone(),
+			}),
+			t(2),
+		);
+		conclude(
+			&mut q,
+			CheckFinding::Read {
+				observed: digest,
+				authority: VerificationAuthority::IntendedConsumerRole {
+					role: "collector".into(),
+				},
+			},
+			t(3),
+		);
+		let Some(PilotVerificationOutcome::Verified { receipt }) =
+			q.pilot_gate.as_ref().and_then(PilotGate::verification)
+		else {
+			panic!("matching bytes verify the sample");
+		};
+		assert_eq!(
+			q.next_dispatch_item(admit(t(3))).as_deref(),
+			Some("item-0002")
+		);
+
 		let mut delivery = delivery::Delivery::new("collector".into(), None);
 		assert!(
 			delivery
-				.bind_consumer_receipt(
-					"bulk-ocr",
-					"item-0001",
-					verified_receipt(
-						crate::settlement::DeliverableId::new(),
-						q.pilot_gate.config_generation,
-						'a',
-						t(2),
-					),
-				)
+				.bind_consumer_receipt("bulk-ocr", "item-0001", (*receipt).clone())
 				.is_err(),
 			"undelivered record must not accept a receipt"
 		);
@@ -2375,140 +2446,170 @@ mod tests {
 			queue: "verify".into(),
 			item: "verify-pilot-1".into(),
 		};
-		let receipt = verified_receipt(
-			crate::settlement::DeliverableId::new(),
-			q.pilot_gate.config_generation,
-			'a',
-			t(2),
+		assert!(
+			delivery
+				.bind_consumer_receipt("bulk-ocr", "item-0002", (*receipt).clone())
+				.is_err(),
+			"a receipt proves only the item it was given for"
 		);
-		let wq_binding = delivery
-			.bind_consumer_receipt("bulk-ocr", "item-0001", receipt.clone())
-			.unwrap();
 		assert!(matches!(
-			wq_binding,
-			crate::settlement::DeliverableBinding::WorkQueueDelivery { .. }
+			delivery
+				.bind_consumer_receipt("bulk-ocr", "item-0001", *receipt)
+				.unwrap(),
+			DeliverableBinding::WorkQueueDelivery { .. }
 		));
 		assert!(matches!(
 			delivery.consumer_verified_binding(),
-			Some(crate::settlement::DeliverableBinding::ConsumerVerified { .. })
+			Some(DeliverableBinding::ConsumerVerified { .. })
 		));
-
-		q.record_pilot_verification(crate::settlement::PilotVerificationOutcome::Verified {
-			receipt,
-		});
-		assert_eq!(
-			q.next_dispatch_item(admit(t(3))).as_deref(),
-			Some("item-0002")
-		);
 	}
 
 	#[test]
 	fn small_waves_accumulate_past_threshold_and_config_changes_invalidate_clearance() {
 		let mut q = WorkQueueState::new("small-waves", Some(10));
-		q.update_pilot_binding("worker", "collector", "tools-v1", "drive://out");
-		let wave1: Vec<_> = (1..=5).map(|i| spec(&format!("w1-{i}"))).collect();
-		let wave2: Vec<_> = (1..=5).map(|i| spec(&format!("w2-{i}"))).collect();
-		q.enqueue_wave("worker", None, wave1).unwrap();
-		// AIMD starts at concurrency 4 even when the cap is 10; drain wave 1 completely
-		// to prove all 5 items dispatch before the cumulative threshold (10) is crossed.
-		let w1_first = q.next_dispatch_batch(admit(t(0)));
-		assert_eq!(w1_first.len(), 4);
-		for id in &w1_first {
-			q.record_success(id, None, None);
-		}
-		let w1_rest = q.next_dispatch_batch(admit(t(0)));
-		assert_eq!(w1_rest.len(), 1);
-		for id in &w1_rest {
-			q.record_success(id, None, None);
-		}
-		q.enqueue_wave("worker", None, wave2).unwrap();
-		assert_eq!(q.pilot_gate.cumulative_submitted_items, 10);
-		let w2_first = q.next_dispatch_batch(admit(t(1)));
-		assert_eq!(w2_first.len(), 4);
-		for id in &w2_first {
-			q.record_success(id, None, None);
-		}
-		let w2_rest = q.next_dispatch_batch(admit(t(1)));
-		assert_eq!(w2_rest.len(), 1);
-		for id in &w2_rest {
-			q.record_success(id, None, None);
+		activate(&mut q, PilotGateConfig::default());
+		for (wave, now) in [("w1", t(0)), ("w2", t(1))] {
+			let ids: Vec<_> = (1..=5).map(|i| format!("{wave}-{i}")).collect();
+			accept_wave(&mut q, &ids, now);
+			// The dynamic window starts at four, so one wave takes two batches.
+			let mut done = 0;
+			while done < ids.len() {
+				let batch = q.next_dispatch_batch(admit(now));
+				assert!(!batch.is_empty(), "a small wave starts without a pilot");
+				for id in &batch {
+					q.record_success(id, None, None);
+				}
+				done += batch.len();
+			}
 		}
 
-		// Third small wave (5 items) crosses cumulative threshold 10 -> 15.
-		let wave3: Vec<_> = (1..=5).map(|i| spec(&format!("w3-{i}"))).collect();
-		q.enqueue_wave("worker", None, wave3).unwrap();
-		assert_eq!(q.pilot_gate.cumulative_submitted_items, 15);
+		// The third small wave crosses the cumulative threshold: 10 -> 15.
+		let wave3: Vec<_> = (1..=5).map(|i| format!("w3-{i}")).collect();
+		accept_wave(&mut q, &wave3, t(2));
 		assert!(q.is_pilot_item("w3-1"));
 		assert_eq!(q.next_dispatch_batch(admit(t(2))), vec!["w3-1"]);
 
-		// Explicit waiver is bound to current config_generation; changing tools invalidates it.
-		let gen_before = q.pilot_gate.config_generation;
-		q.waive_pilot_gate(
-			"conductor",
-			crate::settlement::NonEmptyReason::parse("Operator approved pilot").unwrap(),
+		// A waiver holds for the current configuration only.
+		operator(
+			&mut q,
+			PilotExit::Waive {
+				reason: NonEmptyReason::parse("Operator approved pilot").unwrap(),
+			},
+			t(3),
 		);
 		assert_eq!(q.next_dispatch_item(admit(t(3))).as_deref(), Some("w3-2"));
-		assert!(q.update_pilot_binding("worker", "collector", "tools-v2", "drive://out"));
-		assert!(q.pilot_gate.config_generation > gen_before);
-		assert_eq!(
-			q.evaluate_admission("w3-3", crate::settlement::DispatchRole::BulkItem, t(4)),
-			crate::settlement::QueueAdmissionDecision::HoldWaitingForPilot {
-				wake_conductor_on_pilot_end: true,
-			}
+		let expected_generation = q
+			.pilot_gate
+			.as_ref()
+			.and_then(PilotGate::config_generation)
+			.unwrap();
+		pilot(
+			&mut q,
+			PilotGateInput::Reconfigure {
+				expected_generation,
+				config: PilotGateConfig::default(),
+				endpoints: endpoints("tools-v2"),
+			},
+			t(4),
 		);
-		assert_eq!(q.next_dispatch_item(admit(t(4))), None);
+		assert!(q.is_pilot_item("w3-3"), "a new configuration samples again");
+		assert_eq!(q.pilot_admission("w3-4", t(4)), WAITS_FOR_PILOT);
+		assert_eq!(q.next_dispatch_batch(admit(t(4))), vec!["w3-3"]);
 	}
 
 	#[test]
 	fn unverifiable_and_repair_exhaustion_and_breaker_precedence_unify() {
 		let mut q = WorkQueueState::new("intervene", Some(4));
-		let cfg = crate::settlement::PilotGateConfig {
-			bulk_threshold: 1,
-			max_repair_attempts: 2,
-			unverifiable_deadline_secs: 60,
-		};
-		q.update_pilot_config(cfg);
-		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
-			.unwrap();
-		q.record_pilot_verification(crate::settlement::PilotVerificationOutcome::Unverifiable {
-			attempts: 1,
-			first_observed_at: t(0),
-			reason: crate::settlement::UnverifiableReason::PermissionPending,
-		});
-		assert_eq!(
-			q.evaluate_admission("b", crate::settlement::DispatchRole::BulkItem, t(59)),
-			crate::settlement::QueueAdmissionDecision::HoldUnverifiable {
-				reason: crate::settlement::UnverifiableReason::PermissionPending,
-				deadline_at: t(60),
-			}
-		);
-		assert_eq!(
-			q.evaluate_admission("b", crate::settlement::DispatchRole::BulkItem, t(60)),
-			crate::settlement::QueueAdmissionDecision::RequireIntervention {
-				reason: crate::settlement::PilotInterventionReason::UnverifiableDeadlineExceeded,
-			}
-		);
-
-		q.record_pilot_verification(
-			crate::settlement::PilotVerificationOutcome::RepairableFailure {
-				attempts: 2,
-				reason: crate::settlement::NonEmptyReason::parse("digest mismatch").unwrap(),
+		activate(
+			&mut q,
+			PilotGateConfig {
+				bulk_threshold: 1,
+				max_repair_attempts: 2,
+				unverifiable_deadline_secs: 60,
 			},
 		);
+		accept_wave(&mut q, &["a", "b", "c", "d"].map(String::from), t(0));
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), vec!["a"]);
+		let attempt_id = start_attempt(&mut q, "a", t(0));
+		end_attempt(&mut q, "a", attempt_id, AttemptEnd::Succeeded, t(0));
+		conclude(
+			&mut q,
+			CheckFinding::Unverifiable {
+				reason: UnverifiableReason::PermissionPending,
+			},
+			t(0),
+		);
 		assert_eq!(
-			q.evaluate_admission("b", crate::settlement::DispatchRole::BulkItem, t(61)),
-			crate::settlement::QueueAdmissionDecision::RequireIntervention {
-				reason: crate::settlement::PilotInterventionReason::RepairBudgetExhausted,
-			}
+			q.pilot_admission("b", t(59)),
+			Some(QueueAdmissionDecision::HoldUnverifiable {
+				reason: UnverifiableReason::PermissionPending,
+				deadline_at: t(60),
+			})
+		);
+		let deadline = Some(QueueAdmissionDecision::RequireIntervention {
+			reason: PilotInterventionReason::UnverifiableDeadlineExceeded,
+		});
+		assert_eq!(q.pilot_admission("b", t(60)), deadline);
+		pilot(&mut q, PilotGateInput::QueueChanged, t(60));
+		assert_eq!(q.pilot_admission("b", t(61)), deadline);
+
+		// A retry starts over; two failed samples use up its repair budget, and a
+		// failed sample never holds the gate although its item is still held.
+		operator(&mut q, PilotExit::Retry, t(61));
+		for sample in ["b", "c"] {
+			assert!(q.is_pilot_item(sample));
+			assert_eq!(q.next_dispatch_batch(admit(t(61))), vec![sample]);
+			let attempt_id = start_attempt(&mut q, sample, t(61));
+			end_attempt(
+				&mut q,
+				sample,
+				attempt_id,
+				AttemptEnd::Failed {
+					reason: NonEmptyReason::parse("digest mismatch").unwrap(),
+				},
+				t(61),
+			);
+		}
+		assert_eq!(
+			q.pilot_admission("d", t(61)),
+			Some(QueueAdmissionDecision::RequireIntervention {
+				reason: PilotInterventionReason::RepairBudgetExhausted,
+			})
 		);
 
-		// Breaker hold overrides even PilotSample / PilotVerifierConsumer.
+		// A Breaker Hold comes before the gate, for the sample too.
+		operator(&mut q, PilotExit::Retry, t(62));
+		assert!(q.is_pilot_item("d"));
 		q.circuit_breaker.tripped = true;
 		assert_eq!(
-			q.evaluate_admission("a", crate::settlement::DispatchRole::PilotSample, t(62)),
-			crate::settlement::QueueAdmissionDecision::HeldByBreaker
+			q.pilot_admission("d", t(62)),
+			Some(QueueAdmissionDecision::HeldByBreaker)
 		);
 		assert_eq!(q.next_dispatch_item(admit(t(62))), None);
+	}
+
+	/// The state survives storage and a replay of the same events.
+	#[test]
+	fn a_recorded_gate_belongs_to_one_queue_and_replays_all_or_nothing() {
+		let mut q = WorkQueueState::new("bulk-ocr", Some(4));
+		activate(&mut q, PilotGateConfig::default());
+		let stored: WorkQueueState =
+			serde_json::from_value(serde_json::to_value(&q).unwrap()).unwrap();
+		assert_eq!(stored.pilot_gate, q.pilot_gate);
+
+		let other = QueueId::new("tenant", uuid::Uuid::from_u128(8), "bulk-ocr").unwrap();
+		let wave = PilotGateEvent::WaveAccepted {
+			wave: "w".into(),
+			items: 3,
+		};
+		assert!(q.record_pilot(&other, std::slice::from_ref(&wave)).is_err());
+		// The second event has no sample to act on, so the first is undone too.
+		let id = pilot_queue(&q);
+		assert!(
+			q.record_pilot(&id, &[wave, PilotGateEvent::SampleReturned])
+				.is_err()
+		);
+		assert_eq!(q.pilot_gate, stored.pilot_gate);
 	}
 
 	/// A settlement that reaches the queue again, because its transaction was

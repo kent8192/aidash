@@ -31,7 +31,7 @@ impl State {
 			| Evaluated { queue, .. }
 			| LimitChanged { queue, .. }
 			| HoldReleased { queue, .. }
-			| PilotGateUpdated { queue, .. }
+			| PilotGateRecorded { queue, .. }
 			| BreakerResumed { queue, .. }
 			| Readmitted { queue, .. }
 			| JudgeLease { queue, .. }
@@ -740,40 +740,10 @@ impl State {
 					q.state.resume_after_outage();
 				}
 			}
-			PilotGateUpdated {
-				expected_config_generation,
-				config,
-				binding,
-				pilot_items,
-				pilot_verifier_items,
-				verification,
-				..
-			} => {
-				if q.state.pilot_gate.config_generation != *expected_config_generation {
-					return Err(Refusal::StaleHolder);
-				}
-				let mut config_changed = false;
-				if let Some(cfg) = config {
-					config_changed |= q.state.update_pilot_config(*cfg);
-				}
-				if let Some(b) = binding {
-					config_changed |= q.state.update_pilot_binding(
-						b.producer.clone(),
-						b.consumer.clone(),
-						b.tools_fingerprint.clone(),
-						b.destination.clone(),
-					);
-				}
-				for id in pilot_items {
-					q.state.designate_pilot_item(id.clone());
-				}
-				for id in pilot_verifier_items {
-					q.state.designate_pilot_verifier_item(id.clone());
-				}
-				if !config_changed && let Some(outcome) = verification {
-					q.state.record_pilot_verification(outcome.clone());
-				}
-			}
+			PilotGateRecorded { gate, events, .. } => q
+				.state
+				.record_pilot(gate, events)
+				.map_err(|error| Refusal::Invalid(error.to_string()))?,
 			BreakerResumed { by, .. } => {
 				let by = match by {
 					LiftBy::Person { subject } if !subject.is_empty() => BreakerResumer::Person,
