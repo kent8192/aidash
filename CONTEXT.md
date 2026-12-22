@@ -749,7 +749,7 @@ The set of requests that may share a provider's cached prefix. It is never wider
 _Avoid_: cache key, cache namespace
 
 **Tenant Cache Salt**:
-The first line of `system` in every request of a Run: a truncated HMAC of the Tenant ID under a Cache Salt Key, labeled with that key's version. Only the transport adapter computes it; it never appears in request metadata, logs, diagnostics or Usage Records.
+The first line of the leading instruction block in every request of a Run (`system` on Chat routes, or the leading `developer` message on Responses routes): a truncated HMAC of the Tenant ID under a Cache Salt Key, labeled with that key's version. Only the transport adapter computes it; it never appears in request metadata, logs, diagnostics or Usage Records.
 _Avoid_: cache key, tenant hash, prompt salt
 
 **Sticky-routing id**:
@@ -763,6 +763,10 @@ _Avoid_: cache key, salt secret, Master Key
 **Retrieval Key**:
 The inputs that determine one Run's semantic retrieval: query inputs, the Run-fixed retrieval budget, binding digest, authorization scope and the authority and index revisions. While it is unchanged and current authority still permits the result, later steps reuse the same Source observation.
 _Avoid_: cache key, retrieval cache key, boundary
+
+**Query Policy**:
+The versioned rule that orders authorized accepted inputs and the Task seed into bounded semantic retrieval query text (`accepted-inputs-first@1` is the sole active policy; `task-inputs@1` is retired, ADR 0249).
+_Avoid_: retrieval order, search prompt
 
 **Outage**:
 A shared dependency failure. The affected Runs elect one representative to retry the dependency and wait for its result.
@@ -799,7 +803,7 @@ The span of one semantic operation between authorized manual retries of its Run.
 _Avoid_: resume count, retry round, cycle (unqualified)
 
 **Cache Mode**:
-A model definition's declared prompt-caching behavior: none, automatic or explicit. Only an Agent definition that opts in, on a model declaring explicit, sends cache breakpoints.
+A model definition's declared prompt-caching behavior: none, automatic or explicit. Aidash sends cache breakpoints whenever the Run's effective model declares an explicit route, unless the Agent definition explicitly turns them off.
 _Avoid_: cache profile, caching support
 
 **Usage Record**:
@@ -831,7 +835,7 @@ _Avoid_: stream status, delta state
 ### Capability exposure
 
 **Exposure policy**:
-The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. An Agent definition that names none uses the legacy policy, which exposes every bound capability.
+The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. `deferred@1` is the sole active policy; new Agent definitions pin it explicitly, and the legacy immediate-exposure policy is retired (ADR 0250).
 _Avoid_: Tool selection, prompt policy
 
 **Discoverable capability**:
