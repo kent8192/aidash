@@ -443,7 +443,7 @@ async fn apply_model_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entr
 		stored.as_ref(),
 		fields::MODEL_REGISTRATION,
 	);
-	if caches && !stored.is_some_and(|stored| stored.get("cache_mode").is_none()) {
+	if caches && stored.is_none_or(|stored| stored.get("cache_mode").is_some()) {
 		entry.config["cache_mode"] = json!(CacheMode::Explicit);
 	}
 }
