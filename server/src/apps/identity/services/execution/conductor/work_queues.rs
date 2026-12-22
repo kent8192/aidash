@@ -3008,6 +3008,17 @@ fn reset_progress_for_capacity_return(prog: &mut ItemExecutionProgress) {
 	);
 }
 
+#[cfg(test)]
+fn reset_execution_for_capacity_return(exec: &mut ItemExecution) {
+	let mut prog = ItemExecutionProgress::from_execution(exec);
+	reset_progress_for_capacity_return(&mut prog);
+	prog.apply_to(exec);
+	exec.phase = ItemPhase::Pending;
+	exec.last_error = Some("capacity".into());
+	exec.participants.clear();
+	exec.judge_not_yet_attempts = 0;
+}
+
 fn closes_choice_loop(doc: &Topology, who: &str) -> bool {
 	doc.threads.iter().flat_map(|t| &t.back).any(|back| {
 		back.pair[0] == who && back.control() == aidash_domain::topology::LoopControl::BreakContinue

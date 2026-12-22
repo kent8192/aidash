@@ -432,6 +432,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: Default::default(),
 		}
 	}

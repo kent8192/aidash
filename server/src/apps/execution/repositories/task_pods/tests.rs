@@ -8,14 +8,6 @@ use reinhardt::query::{
 };
 use sha2::Digest as _;
 
-async fn renew(
-	tx: &mut crate::database::native::Transaction,
-	report: &Renewal,
-	now: DateTime<Utc>,
-) -> Result<bool> {
-	Ok(renew_confirmation(tx, report, now).await?.is_some())
-}
-
 #[rstest::rstest]
 #[tokio::test]
 async fn placement_serializes_capacity_and_fences_a_lost_writer(
