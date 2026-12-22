@@ -14144,6 +14144,8 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		context_reason: None,
 		summary_exhaustion: None,
 		declinable_call: None,
+		wait_resolver: None,
+		intervention: None,
 	};
 	let mut seed = pool.begin().await.unwrap();
 	sqlx::query("SET LOCAL session_replication_role = replica")

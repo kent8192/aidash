@@ -995,7 +995,8 @@ async fn minimal_definitions_are_registered_with_the_latest_policies(
 				"provider": "openrouter", "provider_credential": "openrouter",
 				"model_id": "anthropic/claude-haiku-5.5",
 				"endpoint": "https://openrouter.ai/api/v1",
-				"context_window": 200_000, "modalities": ["text"], "cost": {}
+				"context_window": 200_000, "provider_max_output_tokens": 4096,
+				"modalities": ["text"], "cost": {}
 			}),
 		),
 		definition(
