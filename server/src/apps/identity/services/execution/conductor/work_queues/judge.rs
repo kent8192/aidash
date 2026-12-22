@@ -1852,6 +1852,7 @@ async fn process_cross_queue_handoff(
 			member: cross.source_member,
 			is_back: true,
 		}),
+		&[],
 	)
 	.await?;
 	if targets.is_empty() {
