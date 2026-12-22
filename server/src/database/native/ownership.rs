@@ -69,12 +69,4 @@ impl Pool {
 	pub(crate) async fn serializable_in_cell(&self, scope: &TenancyScope) -> Result<Transaction> {
 		in_other_cell(self.begin_serializable(scope)).await
 	}
-
-	pub(crate) async fn atomic_in_cell<T>(
-		&self,
-		scope: &TenancyScope,
-		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
-	) -> Result<T> {
-		in_other_cell(self.atomic(scope, work)).await
-	}
 }

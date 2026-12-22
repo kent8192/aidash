@@ -3,6 +3,7 @@ use crate::apps::identity::models::{
 	AuthorizationBundle, AuthorizationCredential, DashboardSession,
 };
 use crate::apps::identity::services::{credential_cells, subject_credential_command::Host};
+use crate::database::cells::{CellRole, CrossCellPlan, CrossCellPrepared};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::identity::credentials;
@@ -117,9 +118,14 @@ impl Authorization {
 		// The token names its Tenant, so presenting it never reads across
 		// Tenants (ADR 0047).
 		let token = credentials::subject_token(&name);
+		let scope = TenancyScope::Tenant(name);
+		let mut cells = match host {
+			Some(host) => self.open_owner(host, &scope, tenant, subject).await?,
+			None => CrossCellPrepared::empty(),
+		};
 		let credential = self
 			.pool
-			.atomic(&TenancyScope::Tenant(name), async |tx| {
+			.atomic(&scope, async |tx| {
 				let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
 				if !enabled(&snapshot, subject) {
 					return Err(Error::Invalid(
@@ -152,16 +158,30 @@ impl Authorization {
 					credentials::validate_tenant_lifetime(lifetime, maximum)?;
 				}
 				issuance
-					.on_owner(
-						&host.layout,
-						tx,
-						&snapshot,
-						credential_cells::Connection::Host(host),
-					)
+					.on_owner(&host.layout, tx, &snapshot, &mut cells)
 					.await
 			})
 			.await?;
 		Ok(IssuedCredential { credential, token })
+	}
+
+	/// Open the Cell that owns `subject` before the home policy is locked.
+	async fn open_owner(
+		&self,
+		host: &Host<'_>,
+		scope: &TenancyScope,
+		tenant: &str,
+		subject: &str,
+	) -> Result<CrossCellPrepared> {
+		if host.layout.nodes.is_empty() {
+			return Ok(CrossCellPrepared::empty());
+		}
+		let policy = self.snapshot(tenant).await?;
+		let mut plan = CrossCellPlan::at_home(&host.layout.home, &self.pool);
+		if let Some(cell) = credential_cells::owner_away(&host.layout, &policy, subject) {
+			plan = plan.with(cell, CellRole::NodeOwner, &host.connect(cell).await?);
+		}
+		plan.open(scope).await
 	}
 
 	pub async fn credentials(&self, tenant: &str) -> Result<Vec<Credential>> {

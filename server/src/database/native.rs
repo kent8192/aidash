@@ -42,6 +42,9 @@ pub struct Pool {
 	backend: Arc<super::limits::Bounded>,
 	driver: sqlx::PgPool,
 	fair: Option<Arc<super::fair_share::FairShare>>,
+	// One permit per connection, shared by every clone. Only a Cross-Cell plan
+	// takes them, so that it never waits for a connection it did not reserve.
+	cross_cell: Arc<tokio::sync::Semaphore>,
 	memory_recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
 	memory_recovery_bypass: bool,
 	dashboard_policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
@@ -56,12 +59,10 @@ impl From<sqlx::PgPool> for Pool {
 }
 impl Pool {
 	pub(super) fn new(driver: sqlx::PgPool, name: Option<&'static str>, fair: bool) -> Self {
-		let fair = fair.then(|| {
-			Arc::new(super::fair_share::FairShare::new(
-				driver.options().get_max_connections() as usize,
-			))
-		});
+		let size = driver.options().get_max_connections() as usize;
+		let fair = fair.then(|| Arc::new(super::fair_share::FairShare::new(size)));
 		Self {
+			cross_cell: Arc::new(tokio::sync::Semaphore::new(size)),
 			backend: super::limits::pool_backend(
 				driver.clone(),
 				name,
@@ -163,8 +164,10 @@ impl Pool {
 			max: self.driver.options().get_max_connections(),
 		}
 	}
-	pub(in crate::database) fn same_backend(&self, other: &Self) -> bool {
-		Arc::ptr_eq(&self.backend, &other.backend)
+	/// What a Cross-Cell plan reserves this pool's connections with. Two clones
+	/// of one pool return the same semaphore.
+	pub(in crate::database) fn cross_cell_permits(&self) -> &Arc<tokio::sync::Semaphore> {
+		&self.cross_cell
 	}
 	/// A second SQLx pool on the same database for test fixtures that seed or
 	/// inspect rows of every Tenant directly. See

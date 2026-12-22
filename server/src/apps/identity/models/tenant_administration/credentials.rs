@@ -72,6 +72,7 @@ impl TenantAdministrator {
 		let action = aidash_domain::identity::tenancy::TENANT_UPDATE;
 		let db = &routes.home.store.pool;
 		let may_change = self.may_change(db, action).await?;
+		let mut cells = routes.open_maximum(self.tenant()).await?;
 		db.atomic(&self.scope()?, async |tx| {
 			let waiting = if may_change {
 				Some(crate::database::authority_change::raise(tx, self.tenant()).await?)
@@ -86,7 +87,9 @@ impl TenantAdministrator {
 			};
 			let (evaluation, decision) =
 				self.authorize(&snapshot, action, self.tenant(), json!({}))?;
-			let _directory = routes.lock_maximum_placement(tx, self.tenant()).await?;
+			routes
+				.lock_maximum_placement(&mut cells, tx, self.tenant())
+				.await?;
 			// Locks the Tenant row against issuance under the maximum being replaced.
 			super::super::Tenant::credential_maximum(tx, self.tenant(), deployment, true).await?;
 			let assignments: Vec<FieldAssignment> = vec![
@@ -103,10 +106,12 @@ impl TenantAdministrator {
 			// Keep the home policy and maximum locked through all owner commits.
 			// On interruption an already shortened expiry stays shorter. Retrying
 			// the same PUT can finish the remaining Cells without extending it.
-			let pending = routes.prepare_maximum(tx, &snapshot, seconds).await?;
+			routes
+				.prepare_maximum(&mut cells, tx, &snapshot, seconds)
+				.await?;
 			super::super::AuthorizationDecision::append(tx, self.tenant(), &evaluation, &decision)
 				.await?;
-			pending.commit_all().await.map_err(|failure| {
+			cells.commit_all().await.map_err(|failure| {
 				tracing::warn!(
 					committed = ?failure.committed,
 					failed_cell = %failure.failed_cell,
@@ -185,6 +190,7 @@ impl TenantAdministrator {
 		aidash_domain::policy::identifier(subject)?;
 		let token = credentials::subject_token(&TenantName::new(self.tenant())?);
 		let own = subject == self.identity.subject;
+		let mut cells = routes.open_issue(self.tenant(), subject).await?;
 		let credential = routes
 			.home
 			.store
@@ -214,6 +220,7 @@ impl TenantAdministrator {
 				}
 				routes
 					.issue(
+						&mut cells,
 						tx,
 						&snapshot,
 						Issuance {
@@ -240,6 +247,7 @@ impl TenantAdministrator {
 		mine: bool,
 		active: bool,
 	) -> Result<Vec<Credential>> {
+		let mut cells = routes.open_page(self.tenant(), mine).await?;
 		routes
 			.home
 			.store
@@ -258,6 +266,7 @@ impl TenantAdministrator {
 				}
 				routes
 					.page(
+						&mut cells,
 						tx,
 						&snapshot,
 						mine.then_some(self.mapping_id),
@@ -278,6 +287,9 @@ impl TenantAdministrator {
 	) -> Result<Credential> {
 		let db = &routes.home.store.control_pool;
 		let may_revoke = self.may_change(db, rules::CREDENTIAL_REVOKE).await?;
+		let (mut cells, located) = routes
+			.open_revocation(self.tenant(), id, may_revoke)
+			.await?;
 		db.atomic(&self.scope()?, async |tx| {
 			// Revoking waits for the work holding the credential, so it is an
 			// Authority Change, except for someone this is about to refuse.
@@ -299,7 +311,9 @@ impl TenantAdministrator {
 			let waiting = crate::database::authority_change::raise(tx, self.tenant()).await?;
 			let held = async {
 				let snapshot = self.lock(tx, false).await?;
-				let remote = routes.remote_credential(tx, &snapshot, id).await?;
+				let remote = routes
+					.remote_credential(tx, &snapshot, id, located.as_ref())
+					.await?;
 				let found = if remote.is_none() {
 					AuthorizationCredential::exportable(tx, self.tenant(), id).await?
 				} else {
@@ -319,34 +333,33 @@ impl TenantAdministrator {
 					&id.to_string(),
 					json!({}),
 				)?;
-				let db = routes.control(owner).await?;
-				return db
-					.atomic_in_cell(&self.scope()?, async |local| {
-						let waiting =
-							crate::database::authority_change::raise(local, self.tenant()).await?;
-						let held = async {
-							owner.lock_serving(local, self.tenant(), node).await?;
-							AuthorizationCredential::exportable(local, self.tenant(), id)
-								.await?
-								.ok_or_else(|| Error::NotFound("credential".into()))
-						}
-						.await;
-						let row = waiting.settle(local, held).await?;
-						if row.mapping_id.is_some()
-							|| !routes.on_node(&snapshot, &row.subject, node)?
-						{
-							return Err(Error::Forbidden);
-						}
-						super::super::AuthorizationDecision::append(
-							tx,
-							self.tenant(),
-							&input,
-							&decision,
-						)
-						.await?;
-						AuthorizationCredential::revoke_in(local, self.tenant(), id).await
-					})
+				let local = cells.tx(&owner.cell)?;
+				let revoked = async {
+					let waiting =
+						crate::database::authority_change::raise(&mut *local, self.tenant())
+							.await?;
+					let held = async {
+						owner.lock_serving(&mut *local, self.tenant(), node).await?;
+						AuthorizationCredential::exportable(&mut *local, self.tenant(), id)
+							.await?
+							.ok_or_else(|| Error::NotFound("credential".into()))
+					}
 					.await;
+					let row = waiting.settle(&mut *local, held).await?;
+					if row.mapping_id.is_some() || !routes.on_node(&snapshot, &row.subject, node)? {
+						return Err(Error::Forbidden);
+					}
+					super::super::AuthorizationDecision::append(
+						tx,
+						self.tenant(),
+						&input,
+						&decision,
+					)
+					.await?;
+					AuthorizationCredential::revoke_in(&mut *local, self.tenant(), id).await
+				}
+				.await;
+				return cells.finish(&owner.cell, revoked).await;
 			}
 			if found
 				.as_ref()

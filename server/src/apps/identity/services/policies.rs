@@ -2203,13 +2203,15 @@ impl PolicyAdministration {
 			if identity.subject != input.subject || identity.http_session.is_some() {
 				return Err(Error::Forbidden);
 			}
-			let (mut access, mut lease) = routes.issuer(&identity).await?;
+			let mut issuer = routes
+				.issuer(&identity, super::credential_cells::Beside::Nothing)
+				.await?;
 			let result = async {
 				let name = aidash_domain::tenancy::TenantName::new(&tenant)?;
 				let token = aidash_domain::identity::credentials::subject_token(&name);
 				let credential =
 					crate::apps::identity::models::AuthorizationCredential::issue_child(
-						&mut **lease.as_mut().unwrap_or(&mut access.tx),
+						issuer.credential()?,
 						identity.credential_id,
 						&tenant,
 						&identity.subject,
@@ -2220,40 +2222,41 @@ impl PolicyAdministration {
 				Ok(IssuedCredential { credential, token })
 			}
 			.await;
-			if result.is_ok()
-				&& let Some(tx) = lease
-			{
-				tx.commit().await?;
-			}
-			return access.finish(result).await;
+			return issuer.finish(result).await;
 		}
 		if origin.is_none() {
 			let identity = tenant_subject(actor, &tenant)?;
 			if identity.http_session.is_some() {
 				return Err(Error::Forbidden);
 			}
-			let (mut access, mut lease) = routes.issuer(&identity).await?;
+			let mut issuer = routes
+				.issuer(
+					&identity,
+					super::credential_cells::Beside::Subject(&input.subject),
+				)
+				.await?;
 			let result = async {
 				use crate::apps::identity::models::{
 					AuthorizationCredential, DashboardMapping, Tenant,
 				};
 				use aidash_domain::policy::SubjectKind;
-				let issuer = AuthorizationCredential::objects()
+				let held = AuthorizationCredential::objects()
 					.filter(AuthorizationCredential::field_id().eq(identity.credential_id))
-					.all_with_executor(&mut **lease.as_mut().unwrap_or(&mut access.tx))
+					.all_with_executor(issuer.credential()?)
 					.await
 					.map_err(FrameworkError::from)?
 					.pop()
 					.ok_or(Error::Unauthorized)?;
+				let access = &mut issuer.access;
 				let issuer_kind = access
 					.snapshot
 					.bundle
 					.subjects
 					.get(&identity.subject)
 					.map(|s| s.kind.clone());
-				if issuer.mapping_id.is_some()
-					|| issuer.parent_id.is_some()
-					|| issuer.issued_by == "dashboard-oidc"
+				if held.mapping_id.is_some()
+					|| held.parent_id.is_some()
+					|| held.issued_by == "dashboard-oidc"
 					|| !matches!(issuer_kind, Some(SubjectKind::Service | SubjectKind::Agent))
 				{
 					return Err(Error::Forbidden);
@@ -2316,10 +2319,9 @@ impl PolicyAdministration {
 				)?;
 				let name = aidash_domain::tenancy::TenantName::new(&tenant)?;
 				let token = aidash_domain::identity::credentials::subject_token(&name);
-				let credential = routes
+				let credential = issuer
 					.issue(
-						&mut **access.tx,
-						&access.snapshot,
+						&routes,
 						super::credential_cells::Issuance {
 							tenant: &tenant,
 							subject: &input.subject,
@@ -2333,7 +2335,7 @@ impl PolicyAdministration {
 				Ok(IssuedCredential { credential, token })
 			}
 			.await;
-			return access.finish(result).await;
+			return issuer.finish(result).await;
 		}
 		TenantAdministrations { runtime: f.clone() }
 			.run(actor, origin, &tenant, async |administrator| {

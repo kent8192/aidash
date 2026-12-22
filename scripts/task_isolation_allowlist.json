@@ -660,11 +660,19 @@
     },
     {
       "path": "server/src/database/cells.rs",
-      "site": "impl CrossCellCoordinator::begin_home_and_owner",
+      "site": "impl CrossCellPlan::open",
       "kind": "tx-owner",
       "count": 1,
       "stage": "permanent",
-      "reason": "Named Cross-Cell protocol owner acquires anchor transaction under CrossCellBudget and DisposalHold (ADR 0234)."
+      "reason": "Named Cross-Cell protocol owner opens every Cell but home under one reservation and DisposalHold (ADR 0234)."
+    },
+    {
+      "path": "server/src/database/cells.rs",
+      "site": "impl CrossCellPlan::open_with_home",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Named Cross-Cell protocol owner opens home on the connection its plan reserved (ADR 0234)."
     },
     {
       "path": "server/src/database/disposal.rs",

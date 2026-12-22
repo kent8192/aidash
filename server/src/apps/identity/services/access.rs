@@ -1669,7 +1669,17 @@ impl Access {
 	}
 	pub(crate) async fn under_lease_on(lease: &Self, pool: &Pool) -> Result<Self> {
 		lease.tx.ensure_usable()?;
-		let mut tx = pool.begin_under_lease(&lease.identity.tenancy()?).await?;
+		let tx = pool.begin_under_lease(&lease.identity.tenancy()?).await?;
+		Self::under_lease_with(lease, pool, tx)
+	}
+	/// [`Self::under_lease_on`] with a transaction of `pool` that the caller's
+	/// Cross-Cell plan opened before the lease was taken.
+	pub(crate) fn under_lease_with(
+		lease: &Self,
+		pool: &Pool,
+		mut tx: crate::database::native::Transaction,
+	) -> Result<Self> {
+		lease.tx.ensure_usable()?;
 		// The lease retains its distribution lock until this authority is done with it.
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		Ok(Self::fork(lease, pool, AccessTransaction::new(tx), true))

@@ -9,16 +9,16 @@ use crate::apps::identity::serializers::identity::Credential;
 use crate::authorization::Snapshot;
 use crate::database::{
 	cells::{
-		CellRole, CrossCellBudget, CrossCellCoordinator, CrossCellPlan, CrossCellPrepared,
-		Placement, TenantPlacements,
+		CellRole, CrossCellCoordinator, CrossCellPlan, CrossCellPrepared, Placement,
+		TenantPlacements, placement_changed,
 	},
-	native::{Pool, Transaction},
+	native::Pool,
 };
 use crate::{Error, Result, federation::Federation, store::Store};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::policy::SubjectKind;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::{AtomicTransaction, execution::convert_values};
+use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
@@ -46,6 +46,18 @@ fn placement<'a>(
 	Ok(node_of(snapshot, subject)?
 		.and_then(|node| layout.nodes.get_key_value(node))
 		.map(|(name, owner)| (name.as_str(), owner)))
+}
+
+/// The Cell other than home that owns `subject`. It only says which Cell a plan
+/// opens: the policy read here is not locked, and the operation decides again
+/// under the lock.
+pub(super) fn owner_away<'a>(
+	layout: &'a TenantPlacements,
+	policy: &Snapshot,
+	subject: &str,
+) -> Option<&'a str> {
+	let (_, owner) = placement(layout, policy, subject).ok()??;
+	owner.home.is_some().then_some(owner.cell.as_str())
 }
 
 fn candidates(layout: &TenantPlacements) -> BTreeSet<&str> {
@@ -189,11 +201,6 @@ pub(crate) struct Issuance<'a> {
 	pub mapping: Option<Uuid>,
 }
 
-pub(super) enum Connection<'a, 'b> {
-	Host(&'a super::subject_credential_command::Host<'b>),
-	Directory(&'a Federation),
-}
-
 impl Issuance<'_> {
 	pub(super) async fn issue(self, tx: &mut dyn TransactionExecutor) -> Result<Credential> {
 		AuthorizationCredential::issue(
@@ -208,12 +215,14 @@ impl Issuance<'_> {
 		.await
 	}
 
+	/// `cells` holds the owner this subject had when the operation was planned.
+	/// Its transaction ends here, while the caller still holds the home policy.
 	pub(super) async fn on_owner(
 		self,
 		layout: &TenantPlacements,
 		home: &mut dyn TransactionExecutor,
 		snapshot: &Snapshot,
-		connect: Connection<'_, '_>,
+		cells: &mut CrossCellPrepared,
 	) -> Result<Credential> {
 		let Some((node, owner)) = placement(layout, snapshot, self.subject)? else {
 			return self.issue(home).await;
@@ -223,28 +232,77 @@ impl Issuance<'_> {
 			owner.lock_serving(home, tenant, node).await?;
 			return self.issue(home).await;
 		}
-		let pool = match connect {
-			Connection::Host(host) => host.connect(&owner.cell).await?,
-			Connection::Directory(directory) => {
-				directory.in_cell(&owner.cell).await?.store.pool.clone()
+		let tx = cells.tx(&owner.cell)?;
+		let issued = async {
+			owner.lock_serving(&mut *tx, tenant, node).await?;
+			let local = AuthorizationBundle::lock_snapshot(&mut *tx, tenant, false).await?;
+			if local.revision != snapshot.revision {
+				return Err(Error::Unavailable("Node policy is catching up".into()));
 			}
-		};
-		CrossCellCoordinator::atomic_on_cell(
-			&owner.cell,
-			&pool,
-			&TenancyScope::tenant(tenant)?,
-			async |tx| {
-				owner.lock_serving(tx, tenant, node).await?;
-				let local = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
-				if local.revision != snapshot.revision {
-					return Err(Error::Unavailable("Node policy is catching up".into()));
-				}
-				super::identity::require_live_subject(tx, &local, self.subject).await?;
-				self.issue(tx).await
-			},
-		)
-		.await
+			super::identity::require_live_subject(&mut *tx, &local, self.subject).await?;
+			self.issue(&mut *tx).await
+		}
+		.await;
+		cells.finish(&owner.cell, issued).await
 	}
+}
+
+/// What an operation of a credential's holder needs besides home and the Cell
+/// of that credential.
+pub(crate) enum Beside<'a> {
+	Nothing,
+	/// The owner of this subject, to issue a credential for it.
+	Subject(&'a str),
+	/// The original database, which keeps the uploads.
+	Directory,
+}
+
+/// The authority of a credential's holder: policy at home, the credential on
+/// the Node that owns it.
+pub(crate) struct Issuer {
+	pub access: Access,
+	pub cells: CrossCellPrepared,
+	credential_cell: Option<String>,
+}
+
+impl Issuer {
+	/// The transaction that holds the caller's credential.
+	pub(crate) fn credential(&mut self) -> Result<&mut dyn TransactionExecutor> {
+		match &self.credential_cell {
+			Some(cell) => self.cells.tx(cell),
+			None => Ok(&mut **self.access.tx),
+		}
+	}
+
+	pub(crate) async fn issue(
+		&mut self,
+		routes: &Routes<'_>,
+		issuance: Issuance<'_>,
+	) -> Result<Credential> {
+		routes
+			.issue(
+				&mut self.cells,
+				&mut **self.access.tx,
+				&self.access.snapshot,
+				issuance,
+			)
+			.await
+	}
+
+	/// End the credential's Cell first and home last.
+	pub(crate) async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+		let result = match &self.credential_cell {
+			Some(cell) => self.cells.finish(cell, result).await,
+			None => result,
+		};
+		self.access.finish(result).await
+	}
+}
+
+/// A credential found on a Node away from home, before anything is locked.
+pub(crate) struct Located {
+	subject: String,
+	cell: String,
 }
 
 pub(crate) struct Routes<'a> {
@@ -275,33 +333,73 @@ impl<'a> Routes<'a> {
 		self.layout.home == "default"
 	}
 
+	/// The one plan of an operation at home that also works in `cells`.
+	async fn open<'c>(
+		&self,
+		home: &Pool,
+		tenant: &str,
+		cells: impl IntoIterator<Item = &'c str>,
+		pool: fn(&Store) -> &Pool,
+	) -> Result<CrossCellPrepared> {
+		self.plan(home, cells, pool)
+			.await?
+			.open(&TenancyScope::tenant(tenant)?)
+			.await
+	}
+
+	async fn plan<'c>(
+		&self,
+		home: &Pool,
+		cells: impl IntoIterator<Item = &'c str>,
+		pool: fn(&Store) -> &Pool,
+	) -> Result<CrossCellPlan> {
+		let mut plan = CrossCellPlan::at_home(&self.layout.home, home);
+		for cell in cells {
+			if cell != self.layout.home {
+				let owner = self.directory.in_cell(cell).await?;
+				plan = plan.with(cell, CellRole::NodeOwner, pool(&owner.store));
+			}
+		}
+		Ok(plan)
+	}
+
+	/// Open the Directory and every owner a new maximum reaches. A Directory
+	/// that owns Nodes itself uses one transaction for both.
+	pub async fn open_maximum(&self, tenant: &str) -> Result<CrossCellPrepared> {
+		let owners = if self.layout.nodes.is_empty() {
+			BTreeSet::new()
+		} else {
+			candidates(&self.layout)
+		};
+		let mut plan = self
+			.plan(&self.home.store.pool, owners, |store| &store.control_pool)
+			.await?;
+		if !self.home_is_default() {
+			plan = plan.with(
+				"default",
+				CellRole::Directory,
+				&self.directory.store.control_pool,
+			);
+		}
+		plan.open(&TenancyScope::tenant(tenant)?).await
+	}
+
 	/// A move takes the Directory claim before the source policy. We already
 	/// hold the home policy, so refuse a concurrent move instead of waiting
 	/// for its claim. Include original placements with no local receipt.
+	/// The Directory's transaction in `cells` keeps the placement locked.
 	pub async fn lock_maximum_placement(
 		&self,
+		cells: &mut CrossCellPrepared,
 		home: &mut dyn TransactionExecutor,
 		tenant: &str,
-	) -> Result<CrossCellPrepared> {
+	) -> Result<()> {
 		use crate::database::native;
 		use reinhardt::query::{LockBehavior, LockType};
-		let mut prepared = if self.home_is_default() {
-			CrossCellPrepared::empty()
+		let directory: &mut dyn TransactionExecutor = if self.home_is_default() {
+			home
 		} else {
-			let plan = CrossCellPlan::new()
-				.with_held_anchor(self.layout.home.clone(), CellRole::Home)
-				.require("default", CellRole::Directory, 1);
-			CrossCellCoordinator::begin_planned(
-				&plan,
-				&[("default", &self.directory.store.control_pool)],
-				&[(self.layout.home.as_str(), &self.home.store.pool, 1)],
-				&TenancyScope::tenant(tenant)?,
-			)
-			.await?
-		};
-		let directory: &mut dyn TransactionExecutor = match prepared.guards_mut().first_mut() {
-			Some(tx) => &mut ***tx,
-			None => home,
+			cells.tx("default")?
 		};
 		let owners = Query::select()
 			.columns(["name", "cell", "cell_generation"].map(Alias::new))
@@ -310,10 +408,9 @@ impl<'a> Routes<'a> {
 			.lock(LockType::Share)
 			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder);
-		let changed = || Error::Conflict("Credential placement changed".into());
 		let busy = |error: Error| {
 			if error.has_database_code("55P03") {
-				changed()
+				placement_changed()
 			} else {
 				error
 			}
@@ -328,7 +425,7 @@ impl<'a> Routes<'a> {
 			if owner.map_or(&self.layout.home, |p| &p.cell) != &row.try_get::<String>("cell")?
 				|| owner.is_some_and(|p| p.moved) != (row.try_get::<i64>("cell_generation")? != 0)
 			{
-				return Err(changed());
+				return Err(placement_changed());
 			}
 		}
 		let placement = Query::select()
@@ -343,9 +440,9 @@ impl<'a> Routes<'a> {
 			.await
 			.map_err(busy)?;
 		if row.try_get::<String>("home_cell")? != self.layout.home {
-			return Err(changed());
+			return Err(placement_changed());
 		}
-		Ok(prepared)
+		Ok(())
 	}
 
 	/// Prepare all reductions before committing any Cell. Each subject belongs
@@ -353,14 +450,15 @@ impl<'a> Routes<'a> {
 	/// credentials. Check receipts even when a Cell has no live credentials.
 	pub async fn prepare_maximum(
 		&self,
+		cells: &mut CrossCellPrepared,
 		home: &mut dyn TransactionExecutor,
 		snapshot: &Snapshot,
 		seconds: i64,
-	) -> Result<CrossCellPrepared> {
+	) -> Result<()> {
 		let tenant = snapshot.bundle.tenant.as_str();
 		if self.layout.nodes.is_empty() {
-			AuthorizationCredential::shorten_lifetime(home, tenant, seconds, |_| Ok(true)).await?;
-			return Ok(CrossCellPrepared::empty());
+			return AuthorizationCredential::shorten_lifetime(home, tenant, seconds, |_| Ok(true))
+				.await;
 		}
 		let prepare_cell = async |tx: &mut dyn TransactionExecutor, cell: &str| -> Result<()> {
 			for (node, owner) in &self.layout.nodes {
@@ -383,55 +481,46 @@ impl<'a> Routes<'a> {
 			.await
 		};
 		prepare_cell(home, &self.layout.home).await?;
-		let mut plan =
-			CrossCellPlan::new().with_held_anchor(self.layout.home.clone(), CellRole::Home);
-		for cell in candidates(&self.layout) {
-			if cell != self.layout.home {
-				plan = plan.require(cell, CellRole::NodeOwner, 1);
-			}
-		}
-		let mut runtimes = Vec::new();
-		for (cell, _, _) in plan.lock_order() {
-			runtimes.push((cell.to_owned(), self.directory.in_cell(cell).await?));
-		}
-		let pool_refs: Vec<(&str, &Pool)> = runtimes
-			.iter()
-			.map(|(cell, runtime)| (cell.as_str(), &runtime.store.control_pool))
-			.collect();
-		let mut prepared = CrossCellCoordinator::begin_planned(
-			&plan,
-			&pool_refs,
-			&[(self.layout.home.as_str(), &self.home.store.pool, 1)],
-			&TenancyScope::tenant(tenant)?,
-		)
-		.await?;
-		for guard in prepared.guards_mut() {
+		let owners = candidates(&self.layout);
+		for guard in cells.guards_mut() {
 			let cell = guard.cell().to_owned();
+			// The Directory is open for its placement lock alone when it owns
+			// none of these Nodes.
+			if !owners.contains(cell.as_str()) {
+				continue;
+			}
 			let waiting = crate::database::authority_change::raise(&mut ***guard, tenant).await?;
 			let held = prepare_cell(&mut ***guard, &cell).await;
 			waiting.settle(&mut ***guard, held).await?;
 		}
-		Ok(prepared)
+		Ok(())
 	}
 
 	/// Retain the caller's credential lease on its Node for the operation.
-	/// Policy, Mapping and maximum checks run at home.
-	pub async fn issuer(
-		&self,
-		identity: &SubjectIdentity,
-	) -> Result<(Access, Option<Transaction>)> {
+	/// Policy, Mapping and maximum checks run at home. Every Cell is open before
+	/// the home policy is locked, so read the policy once to name them and
+	/// refuse when the locked policy names another.
+	pub async fn issuer(&self, identity: &SubjectIdentity, beside: Beside<'_>) -> Result<Issuer> {
 		let store = &self.home.store;
-		let scope = identity.tenancy()?;
+		let tenant = identity.tenant.as_str();
+		let mut wanted = BTreeSet::new();
+		if matches!(beside, Beside::Directory) {
+			wanted.insert("default");
+		}
 		if self.layout.nodes.is_empty() {
+			// This can ask the identity provider, so nothing is open yet.
 			identity.check_binding(&store.pool).await?;
-			let (tx, _none, snapshot) =
-				CrossCellCoordinator::begin_home_and_owner(&store.pool, &scope, async |home_tx| {
-					let snapshot = identity.lock_with_mode(home_tx, false).await?;
-					Ok((snapshot, None))
-				})
+			let (mut tx, cells) = self
+				.plan(&store.pool, wanted, |store| &store.pool)
+				.await?
+				.open_with_home(&identity.tenancy()?)
 				.await?;
-			return Ok((
-				Access::from_transaction(
+			let snapshot = match identity.lock_with_mode(&mut tx, false).await {
+				Ok(snapshot) => snapshot,
+				Err(error) => return Err(tx.abandon(error).await),
+			};
+			return Ok(Issuer {
+				access: Access::from_transaction(
 					tx,
 					&store.pool,
 					store.deployment.as_str(),
@@ -439,46 +528,50 @@ impl<'a> Routes<'a> {
 					identity,
 					snapshot,
 				),
-				None,
-			));
+				cells,
+				credential_cell: None,
+			});
 		}
-		let (mut tx, mut lease, (snapshot, owner)) =
-			CrossCellCoordinator::begin_home_and_owner(&store.pool, &scope, async |home_tx| {
-				let snapshot =
-					AuthorizationBundle::lock_snapshot(&mut **home_tx, &identity.tenant, false)
-						.await?;
-				let owner = placement(&self.layout, &snapshot, &identity.subject)?
-					.map(|(node, owner)| (node.to_owned(), owner.clone()));
-				let remote_pool = if let Some((_, ref owner)) = owner
-					&& owner.home.is_some()
-				{
-					let runtime = self.directory.in_cell(&owner.cell).await?;
-					Some((owner.cell.clone(), runtime.store.pool.clone()))
-				} else {
-					None
-				};
-				Ok(((snapshot, owner), remote_pool))
-			})
+		let policy = super::Authorization {
+			pool: store.pool.clone(),
+		}
+		.snapshot(tenant)
+		.await?;
+		wanted.extend(owner_away(&self.layout, &policy, &identity.subject));
+		if let Beside::Subject(subject) = beside {
+			wanted.extend(owner_away(&self.layout, &policy, subject));
+		}
+		let (mut tx, mut cells) = self
+			.plan(&store.pool, wanted, |store| &store.pool)
+			.await?
+			.open_with_home(&identity.tenancy()?)
 			.await?;
-		let policy = store.pool.dashboard_policy();
-		if let Some((ref node, ref owner)) = owner {
-			owner
-				.lock_serving(
-					&mut **lease.as_mut().unwrap_or(&mut tx),
-					&identity.tenant,
-					node,
-				)
+		let accounts = store.pool.dashboard_policy();
+		let locked = async {
+			let snapshot = AuthorizationBundle::lock_snapshot(&mut *tx, tenant, false).await?;
+			let owner = placement(&self.layout, &snapshot, &identity.subject)?;
+			let away = owner
+				.filter(|(_, owner)| owner.home.is_some())
+				.map(|(_, owner)| owner.cell.clone());
+			let holder: &mut dyn TransactionExecutor = match &away {
+				Some(cell) => cells.tx(cell)?,
+				None => &mut *tx,
+			};
+			if let Some((node, owner)) = owner {
+				owner.lock_serving(&mut *holder, tenant, node).await?;
+			}
+			let snapshot = identity
+				.lock_holder(holder, snapshot, accounts.as_ref())
 				.await?;
+			Ok::<_, Error>((snapshot, away))
 		}
-		let snapshot = identity
-			.lock_holder(
-				&mut **lease.as_mut().unwrap_or(&mut tx),
-				snapshot,
-				policy.as_ref(),
-			)
-			.await?;
-		Ok((
-			Access::from_transaction(
+		.await;
+		let (snapshot, credential_cell) = match locked {
+			Ok(locked) => locked,
+			Err(error) => return Err(tx.abandon(error).await),
+		};
+		Ok(Issuer {
+			access: Access::from_transaction(
 				tx,
 				&store.pool,
 				store.deployment.as_str(),
@@ -486,31 +579,83 @@ impl<'a> Routes<'a> {
 				identity,
 				snapshot,
 			),
-			lease,
-		))
+			cells,
+			credential_cell,
+		})
+	}
+
+	/// Open the owner of `subject` before the caller locks the home policy.
+	pub async fn open_issue(&self, tenant: &str, subject: &str) -> Result<CrossCellPrepared> {
+		if self.layout.nodes.is_empty() {
+			return Ok(CrossCellPrepared::empty());
+		}
+		let home = &self.home.store.pool;
+		let policy = super::Authorization { pool: home.clone() }
+			.snapshot(tenant)
+			.await?;
+		let owner = owner_away(&self.layout, &policy, subject);
+		self.open(home, tenant, owner, |store| &store.pool).await
 	}
 
 	pub async fn issue(
 		&self,
+		cells: &mut CrossCellPrepared,
 		home: &mut dyn TransactionExecutor,
 		snapshot: &Snapshot,
 		issuance: Issuance<'_>,
 	) -> Result<Credential> {
-		issuance
-			.on_owner(
-				&self.layout,
-				home,
-				snapshot,
-				Connection::Directory(self.directory),
-			)
-			.await
+		issuance.on_owner(&self.layout, home, snapshot, cells).await
 	}
 
+	/// Find where credential `id` is served and open that Cell, before the
+	/// caller locks anything. A credential created on a Node after its move has
+	/// no row at home; only a revoker of any credential makes the search for it.
+	pub async fn open_revocation(
+		&self,
+		tenant: &str,
+		id: Uuid,
+		search: bool,
+	) -> Result<(CrossCellPrepared, Option<Located>)> {
+		if self.layout.nodes.is_empty() {
+			return Ok((CrossCellPrepared::empty(), None));
+		}
+		let home = &self.home.store.control_pool;
+		let policy = super::Authorization { pool: home.clone() }
+			.snapshot(tenant)
+			.await?;
+		let at_home = home
+			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+				subject(tx, tenant, Expr::col("id").eq(Expr::value(id))).await
+			})
+			.await?;
+		let name = match at_home {
+			Some(name) => Some(name),
+			None if search => self.search_owners(&policy, id).await?,
+			None => None,
+		};
+		let located = name.and_then(|subject| {
+			let cell = owner_away(&self.layout, &policy, &subject)?.to_owned();
+			Some(Located { subject, cell })
+		});
+		let cells = self
+			.open(
+				home,
+				tenant,
+				located.as_ref().map(|located| located.cell.as_str()),
+				|store| &store.control_pool,
+			)
+			.await?;
+		Ok((cells, located))
+	}
+
+	/// Where credential `id` is served, under the home policy lock. `located` is
+	/// the Cell its operation has open.
 	pub async fn remote_credential<'b>(
 		&'b self,
 		home: &mut dyn TransactionExecutor,
 		snapshot: &Snapshot,
 		id: Uuid,
+		located: Option<&Located>,
 	) -> Result<Option<(&'b str, &'b Placement)>> {
 		if self.layout.nodes.is_empty() {
 			return Ok(None);
@@ -526,6 +671,18 @@ impl<'a> Routes<'a> {
 			}
 			return Ok(Some((node, owner)));
 		}
+		let Some(located) = located else {
+			return Ok(None);
+		};
+		match placement(&self.layout, snapshot, &located.subject)? {
+			Some((node, owner)) if owner.cell == located.cell => Ok(Some((node, owner))),
+			_ => Err(placement_changed()),
+		}
+	}
+
+	/// The subject of credential `id`, from the Cell that owns it.
+	async fn search_owners(&self, snapshot: &Snapshot, id: Uuid) -> Result<Option<String>> {
+		let tenant = snapshot.bundle.tenant.as_str();
 		// Credentials created after cutover have no row at home. A failure
 		// elsewhere in the Tenant must not delay revocation on a live owner.
 		let mut owners = std::collections::BTreeMap::<String, String>::new();
@@ -543,13 +700,13 @@ impl<'a> Routes<'a> {
 				let tenant = tenant.to_owned();
 				async move {
 					let runtime = directory.in_cell(&cell).await?;
-					let name = CrossCellCoordinator::atomic_on_cell(
-						&cell,
-						&runtime.store.control_pool,
-						&TenancyScope::tenant(&tenant)?,
-						async |tx| subject(tx, &tenant, Expr::col("id").eq(Expr::value(id))).await,
-					)
-					.await?;
+					let name = runtime
+						.store
+						.control_pool
+						.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
+							subject(tx, &tenant, Expr::col("id").eq(Expr::value(id))).await
+						})
+						.await?;
 					Ok::<_, Error>((cell, name))
 				}
 			})
@@ -577,7 +734,7 @@ impl<'a> Routes<'a> {
 		)
 		.await?;
 		match outcome {
-			Ok(name) => Ok(placement(&self.layout, snapshot, &name)?),
+			Ok(name) => Ok(Some(name)),
 			Err((true, _)) => Err(Error::Unavailable(
 				"Credential placement could not be confirmed".into(),
 			)),
@@ -589,38 +746,41 @@ impl<'a> Routes<'a> {
 		Ok(placement(&self.layout, snapshot, subject)?.is_some_and(|(name, _)| name == node))
 	}
 
-	pub async fn control(&self, owner: &Placement) -> Result<Pool> {
-		Ok(self
-			.directory
-			.in_cell(&owner.cell)
-			.await?
-			.store
-			.control_pool)
+	/// Open every owner a page reads. One Mapping's credentials are all at home.
+	pub async fn open_page(&self, tenant: &str, mine: bool) -> Result<CrossCellPrepared> {
+		if mine || self.layout.nodes.is_empty() {
+			return Ok(CrossCellPrepared::empty());
+		}
+		let owners = candidates(&self.layout);
+		self.open(&self.home.store.pool, tenant, owners, |store| &store.pool)
+			.await
 	}
 
 	/// A single page must be ordered across all active owners. Filter retired
 	/// rows before applying the global offset, even when a page is all stale.
 	pub async fn page(
 		&self,
-		home: &mut AtomicTransaction,
+		cells: &mut CrossCellPrepared,
+		home: &mut dyn TransactionExecutor,
 		snapshot: &Snapshot,
 		mapping: Option<Uuid>,
 		offset: u64,
 		active: bool,
 	) -> Result<Vec<Credential>> {
 		let tenant = snapshot.bundle.tenant.as_str();
-		let cells = candidates(&self.layout);
 		if mapping.is_some() || self.layout.nodes.is_empty() {
 			return AuthorizationCredential::visible_page(home, tenant, mapping, offset, active)
 				.await;
 		}
-		let read = async |tx: &mut AtomicTransaction, cell: &str| -> Result<Vec<Credential>> {
+		let read = async |tx: &mut dyn TransactionExecutor,
+		                  cell: &str|
+		       -> Result<Vec<Credential>> {
 			let mut checked = BTreeSet::new();
 			let mut records = Vec::new();
 			let mut start = 0;
 			loop {
 				let page =
-					AuthorizationCredential::visible_page(tx, tenant, mapping, start, active)
+					AuthorizationCredential::visible_page(&mut *tx, tenant, mapping, start, active)
 						.await?;
 				let last = page.len() < 200;
 				for row in page {
@@ -629,7 +789,7 @@ impl<'a> Routes<'a> {
 							continue;
 						}
 						if checked.insert(node) {
-							owner.lock_serving(tx, tenant, node).await?;
+							owner.lock_serving(&mut *tx, tenant, node).await?;
 						}
 					} else if cell != self.layout.home {
 						continue;
@@ -644,22 +804,10 @@ impl<'a> Routes<'a> {
 			Ok(records)
 		};
 		let mut rows = read(home, &self.layout.home).await?;
-		for cell in cells {
+		for cell in candidates(&self.layout) {
 			if cell != self.layout.home {
-				let runtime = self.directory.in_cell(cell).await?;
-				CrossCellBudget::check(&[
-					(self.layout.home.as_str(), &self.home.store.pool, 1),
-					(cell, &runtime.store.pool, 1),
-				])?;
-				rows.extend(
-					CrossCellCoordinator::atomic_on_cell(
-						cell,
-						&runtime.store.pool,
-						&TenancyScope::tenant(tenant)?,
-						async |tx| read(tx, cell).await,
-					)
-					.await?,
-				);
+				let page = read(cells.tx(cell)?, cell).await;
+				rows.extend(cells.finish(cell, page).await?);
 			}
 		}
 		rows.sort_by_key(|row| (std::cmp::Reverse(row.created_at), row.id));

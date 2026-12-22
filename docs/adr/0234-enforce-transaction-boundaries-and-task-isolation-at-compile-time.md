@@ -135,6 +135,18 @@ parent can release.
   Specify the participating Cells and lock order before acquisition,
   budget all connections together and release them on success, failure
   and cancellation. Preserve coordinated commit and recovery across Nodes.
+  One plan names home, the Directory and every owner of an operation. It
+  reserves one connection per Cell from each process pool, takes the pools in
+  one order, and opens every transaction before the operation takes its first
+  lock. So an operation never waits for a connection while it holds a lock, and
+  two operations never each hold a part of what the other needs. A Cell takes
+  part once: a Directory that owns Nodes, or an owner that also keeps the
+  credential in use, shares one transaction. The owners commit by name, then
+  the Directory, then home. The operation reads the policy once without a lock
+  to name the Cells, and refuses when the locked policy names another. Work
+  outside this coordinator that needs a second Cell while it holds a
+  transaction never waits for that connection: it gets one at once or fails
+  with a retry.
 
 Two companion protocols must land before sealing the database APIs.
 
