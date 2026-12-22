@@ -35,6 +35,8 @@ The result has a `status`. Content that is specific to a tool goes in `data`.
 
 `available` is optional and lists only means that this Run can use.
 
+A refusal that arrives after part of the call may have happened is never `rejected`. It is `failed` when Aidash knows that the call did not succeed, and `uncertain` otherwise. A Declined Call is `rejected`, because a person declined it before it ran, and the same call fails again.
+
 A result that waited 5 minutes or more also carries `waited_seconds`.
 
 The five statuses are explained to the model once, in the shared instructions. The shape of each tool's return is not sent to the model.
@@ -65,7 +67,7 @@ A patch with no receipt is handled by what Aidash knows about the Scratch Space 
 
 ### Wait, return or ask a person
 
-For the Runner's answers:
+These classes are for the Runner's answers. Waits for other services keep ADR 0129, and a refusal that a person on the Run's Node can lift stays an Authority Pause (ADR 0120).
 
 | Answer                                                                 | What happens                                                                                |
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
@@ -86,7 +88,7 @@ Every refusal carries a reason. Once every refusal does, the form without one is
 
 ### Repeat guard
 
-Every `rejected` result counts, by its `code`, for a call with the same tool and arguments. The second states that a third identical refusal pauses the Run, and the third pauses it. Failures of outside services and waits do not count.
+Every `rejected` result counts, by its `code`, for a call with the same tool and arguments. The second states that a third identical refusal pauses the Run, and the third pauses it. Failures of outside services and waits do not count. A Declined Call counts like any other `rejected` result.
 
 ### No reader for old results
 
