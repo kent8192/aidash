@@ -1708,6 +1708,7 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 	publish("out/b.csv", 'b').await;
 	publish("報告.csv", '1').await;
 	publish("最終報告.csv", '2').await;
+	publish("最終 報告.csv", '3').await;
 
 	// A note hands over the file it names, although the Run had made both.
 	let mut tx = env.begin().await;
@@ -1749,23 +1750,44 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 		BTreeSet::from([a])
 	);
 
-	// The name of one file ends with the whole name of another one. Only the
-	// longer one is written here.
-	let longer = published("最終報告.csv");
-	let named = Message::insert_fixture(
-		tx.as_mut(),
-		card,
-		"research",
-		"「最終報告.csv」を確認してください。",
-		"longer-file",
-		Some(run.id),
-	)
-	.await
-	.unwrap();
-	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+	// The name of one file ends with the whole name of another one. The longer one
+	// is meant wherever it is written, even if the text goes on there, and a name
+	// with a space is clear in quotes only.
+	for (n, (text, files)) in [
+		(
+			"「最終報告.csv」を確認してください。",
+			&["最終報告.csv"][..],
+		),
+		("成果物は最終 報告.csv。", &[][..]),
+		("最終 報告.csv.bak は古いものです。", &[][..]),
+		("「最終 報告.csv」です。", &["最終 報告.csv"][..]),
+		(
+			"`最終 報告.csv` と 報告.csv",
+			&["最終 報告.csv", "報告.csv"][..],
+		),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let named = Message::insert_fixture(
+			tx.as_mut(),
+			card,
+			"research",
+			text,
+			&format!("longer-file-{n}"),
+			Some(run.id),
+		)
 		.await
 		.unwrap();
-	assert_eq!(graph.handed_over(named.id), BTreeSet::from([longer]));
+		let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+			.await
+			.unwrap();
+		assert_eq!(
+			graph.handed_over(named.id),
+			files.iter().copied().map(published).collect(),
+			"{text}"
+		);
+	}
 
 	// The layer file that was published is the same Deliverable, because the
 	// publisher names it. Equal content or a similar path is no reason.

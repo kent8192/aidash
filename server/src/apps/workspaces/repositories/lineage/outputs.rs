@@ -960,7 +960,8 @@ fn of_attempt(graph: &LineageGraph, attempt: AttemptId) -> BTreeSet<DeliverableI
 }
 
 /// The Drive files of `attempt` that `text` writes out by their whole path, each
-/// in the newest version the attempt committed.
+/// in the newest version the attempt committed. A path that lies in several
+/// Drives names none of them.
 fn named_in(graph: &LineageGraph, attempt: AttemptId, text: &str) -> Vec<DeliverableId> {
 	fn drive_files(
 		graph: &LineageGraph,
@@ -990,48 +991,81 @@ fn named_in(graph: &LineageGraph, attempt: AttemptId, text: &str) -> Vec<Deliver
 			.map(|(_, _, path)| path)
 			.collect(),
 	);
-	let mut newest: BTreeMap<(Uuid, &str), (i64, DeliverableId)> = BTreeMap::new();
+	let mut newest: BTreeMap<&str, BTreeMap<Uuid, (i64, DeliverableId)>> = BTreeMap::new();
 	for id in of_attempt(graph, attempt) {
 		for (drive, version, path) in drive_files(graph, id) {
 			if !written.contains(path) {
 				continue;
 			}
-			let known = newest.entry((drive, path)).or_insert((version, id));
+			let known = newest
+				.entry(path)
+				.or_default()
+				.entry(drive)
+				.or_insert((version, id));
 			if version > known.0 {
 				*known = (version, id);
 			}
 		}
 	}
-	newest.into_values().map(|(_, id)| id).collect()
+	newest
+		.into_values()
+		.filter(|drives| drives.len() == 1)
+		.flat_map(BTreeMap::into_values)
+		.map(|(_, id)| id)
+		.collect()
 }
 
-/// Which of `paths` `text` writes out as a whole. Where one path contains
-/// another, the longest one is meant; the shorter one counts only where it also
-/// stands alone.
+/// Which of `paths` `text` writes out as a whole. An occurrence counts when every
+/// other known path that touches it lies inside it: a longer one there leaves the
+/// shorter one unnamed, whether or not the longer one counts itself. A path with
+/// spaces counts in quotes or code marks only, as nobody can tell otherwise where
+/// it begins.
 fn written_paths<'a>(text: &str, paths: BTreeSet<&'a str>) -> BTreeSet<&'a str> {
-	let mut paths: Vec<&str> = paths.into_iter().filter(|path| !path.is_empty()).collect();
-	paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
-	let mut taken: Vec<std::ops::Range<usize>> = Vec::new();
-	let mut written = BTreeSet::new();
-	for path in paths {
+	let mut found: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
+	for path in paths.into_iter().filter(|path| !path.is_empty()) {
 		let first = path.chars().next().map_or(1, char::len_utf8);
 		let mut from = 0;
-		while let Some(found) = text[from..].find(path) {
-			let start = from + found;
-			let end = start + path.len();
-			let alone = !text[..start].chars().next_back().is_some_and(in_path)
-				&& ends_path(&text[end..])
-				&& !taken
-					.iter()
-					.any(|span| start < span.end && span.start < end);
-			if alone {
-				taken.push(start..end);
-				written.insert(path);
-			}
+		while let Some(at) = text[from..].find(path) {
+			let start = from + at;
+			found.push((start..start + path.len(), path));
 			from = start + first;
 		}
 	}
-	written
+	let stands_alone = |span: &std::ops::Range<usize>, path: &str| {
+		let before = text[..span.start].chars().next_back();
+		let rest = &text[span.end..];
+		is_marked(before, rest.chars().next())
+			|| !path.contains(char::is_whitespace)
+				&& !before.is_some_and(in_path)
+				&& ends_path(rest)
+	};
+	found
+		.iter()
+		.filter(|(span, path)| {
+			stands_alone(span, path)
+				&& found.iter().all(|(other, _)| {
+					let apart = other.end <= span.start || span.end <= other.start;
+					apart || span.start <= other.start && other.end <= span.end
+				})
+		})
+		.map(|(_, path)| *path)
+		.collect()
+}
+
+/// Whether what lies between the two characters is in quotes or code marks.
+fn is_marked(before: Option<char>, after: Option<char>) -> bool {
+	matches!(
+		(before, after),
+		(Some('"'), Some('"'))
+			| (Some('\''), Some('\''))
+			| (Some('`'), Some('`'))
+			| (Some('\u{201c}'), Some('\u{201d}'))
+			| (Some('\u{2018}'), Some('\u{2019}'))
+			| (Some('\u{ab}'), Some('\u{bb}'))
+			| (Some('\u{2039}'), Some('\u{203a}'))
+			| (Some('\u{300c}'), Some('\u{300d}'))
+			| (Some('\u{300e}'), Some('\u{300f}'))
+	)
 }
 
 /// Whether a path may continue with `c`. File names use every script, so only
