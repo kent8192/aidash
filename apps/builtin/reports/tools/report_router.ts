@@ -404,6 +404,8 @@ export interface MeasurementAggregation {
   currentValue: number | null;
   sampleCount: number;
   excludedModelCount: number;
+  /** Values of Script tools this indicator never named. */
+  excludedToolCount: number;
   selfReportedCount: number;
   lastGoodValue: number | null;
   lastGoodAt: string | null;
@@ -453,6 +455,7 @@ export interface EvaluatedKgi extends EvaluatedIndicator {
   measurementStopped: boolean;
   pace: PaceEvaluation;
   excludedModelCount: number;
+  excludedToolCount: number;
 }
 
 export interface EvaluatedKpi extends EvaluatedIndicator {
@@ -918,6 +921,33 @@ export function measurementWriter(
   return fieldAuthor(record.versions, "value").kind;
 }
 
+/**
+ * Whether a value counts: a person's, or one from a Script tool the indicator
+ * had named by the time it was written (d10, d13). Any other tool could be a
+ * model passing its own number through a script. A KGI's tools are named through Reports, which
+ * checks authority; a KPI is anyone's proposal until it is certified.
+ */
+export function countsFor(
+  indicator: { versions: readonly RecordVersionRow[] },
+  kind: "kgi" | "kpi",
+  measurement: RecordEntry<MeasurementData>,
+  peopleById: ReadonlyMap<string, PersonInfo>,
+): boolean {
+  const writer = measurementWriter(measurement, peopleById);
+  if (writer !== "script_tool") return writer === "person";
+  const { scriptToolVersion: tool, changedAt } = fieldAuthor(
+    measurement.versions,
+    "value",
+  );
+  return indicator.versions.some(
+    (row) =>
+      Date.parse(row.changedAt) <= Date.parse(changedAt) &&
+      (kind === "kpi" || authorOfVersion(row).viaReports) &&
+      (row.data.scriptToolVersion === tool ||
+        row.data.marketplaceVersion === tool),
+  );
+}
+
 export function canAdministerKgi(
   kgi: { node: string; scope: "tenant" | "node" },
   viewer: ViewerContext,
@@ -1315,6 +1345,7 @@ interface IndicatorRef {
   node: string;
   createdAt: string;
   data: IndicatorData;
+  versions: readonly RecordVersionRow[];
 }
 
 function indicatorTimeZone(data: IndicatorData, fallback: string): string {
@@ -1385,6 +1416,7 @@ export function aggregateMeasurements(params: {
     currentValue: null,
     sampleCount: 0,
     excludedModelCount: 0,
+    excludedToolCount: 0,
     selfReportedCount: 0,
     lastGoodValue: null,
     lastGoodAt: null,
@@ -1405,8 +1437,7 @@ export function aggregateMeasurements(params: {
 
   const values: number[] = [];
   for (const entry of matching) {
-    const writer = measurementWriter(entry, peopleById);
-    const trusted = writer === "person" || writer === "script_tool";
+    const trusted = countsFor(indicator, kind, entry, peopleById);
     if (entry.data.status === "failed") {
       if (kind === "kgi" && !trusted) continue;
       result.latestFailedAt = entry.data.measuredAt;
@@ -1416,7 +1447,11 @@ export function aggregateMeasurements(params: {
     if (typeof entry.data.value !== "number") continue;
     if (!trusted) {
       if (kind === "kgi") {
-        result.excludedModelCount += 1;
+        if (measurementWriter(entry, peopleById) === "script_tool") {
+          result.excludedToolCount += 1;
+        } else {
+          result.excludedModelCount += 1;
+        }
         continue;
       }
       result.selfReportedCount += 1;
@@ -1924,6 +1959,7 @@ export function buildReport(input: ReportInputs): FullReport {
         },
         certification: uncertified("uncertified"),
         excludedModelCount: 0,
+        excludedToolCount: 0,
         lastGoodValue: null,
         lastGoodAt: null,
         latestFailedAt: null,
@@ -1981,6 +2017,7 @@ export function buildReport(input: ReportInputs): FullReport {
         peopleById,
       }),
       excludedModelCount: current.excludedModelCount,
+      excludedToolCount: current.excludedToolCount,
       lastGoodValue: current.lastGoodValue,
       lastGoodAt: current.lastGoodAt,
       latestFailedAt: current.latestFailedAt,
@@ -2290,7 +2327,8 @@ export interface FollowData {
 export interface RouterState {
   /**
    * `<item>:<state>` hashes. The default Node's readers can read this Record,
-   * so it holds neither names nor values.
+   * so it holds neither names nor values, and each hash is keyed with an ID that
+   * only the item's own Node shows: a value cannot be guessed from its hash.
    */
   seen: string[];
   comparedAt: string;
@@ -2395,6 +2433,8 @@ export function ownFollow(
 }
 
 export interface FollowedItem {
+  /** Known only to the readers of the item's Node; see `RouterState.seen`. */
+  salt: string;
   key: string;
   state: string;
   label: string;
@@ -2405,6 +2445,12 @@ export interface FollowSource {
   report: FullReport;
   duties: readonly DutyItem[];
   tasks: readonly TaskItem[];
+  collections: ReadonlyArray<{
+    node: string;
+    kind: string;
+    state: string;
+    id: string | null;
+  }>;
 }
 
 interface Scope {
@@ -2479,7 +2525,7 @@ export function followedItems(
 ): FollowedItem[] {
   const { report } = source;
   const scope = scopeOf(follow, source);
-  const items: FollowedItem[] = [];
+  const items: Array<Omit<FollowedItem, "salt"> & { node: string | null }> = [];
   const kgiById = new Map(report.kgis.map((k) => [k.id, k]));
   const followsKgi = (id: string | undefined) => {
     const kgi = id === undefined ? undefined : kgiById.get(id);
@@ -2503,6 +2549,7 @@ export function followedItems(
       scope.duty(decision.cardId ? dutyOfCard.get(decision.cardId) : null);
     if (!followed) continue;
     items.push({
+      node: decision.node,
       key: `decision:${decision.cardId ?? decision.id}`,
       state: "pending",
       label: `Waiting for you: ${decision.title ?? decision.kind}`,
@@ -2510,6 +2557,7 @@ export function followedItems(
   }
   for (const kgi of report.kgis.filter(scope.kgi)) {
     items.push({
+      node: kgi.node,
       key: `kgi:${kgi.id}`,
       state: JSON.stringify([
         kgi.currentValue,
@@ -2530,6 +2578,7 @@ export function followedItems(
       continue;
     }
     items.push({
+      node: kpi.node,
       key: `kpi:${kpi.id}`,
       state: JSON.stringify([
         kpi.currentValue,
@@ -2552,6 +2601,7 @@ export function followedItems(
       continue;
     }
     items.push({
+      node: stop.node,
       key: `stopped:${stop.id}`,
       state: stop.kind === "hard_limit" ? "stopped" : stop.reason,
       label: stop.title,
@@ -2561,6 +2611,7 @@ export function followedItems(
   for (const row of report.dutyFinishedTasks) {
     if (!heard.has(row.dutyId)) continue;
     items.push({
+      node: row.node,
       key: `duty:${row.dutyId}`,
       state: String(row.finishedCount),
       label: `${row.dutyName}: ${row.finishedCount} finished Tasks`,
@@ -2569,6 +2620,7 @@ export function followedItems(
   for (const goal of report.goalJudgments) {
     if (!scope.node(goal.node) && !scope.duty(goal.dutyId)) continue;
     items.push({
+      node: goal.node,
       key: `goal:${goal.taskId}`,
       state: goal.judgment,
       label: `${goal.title}: ${goal.judgment.replaceAll("_", " ")}`,
@@ -2581,12 +2633,21 @@ export function followedItems(
       (budget.scope === "duty" && scope.duty(budget.ref.split("/")[0]));
     if (!followed) continue;
     items.push({
+      node: budget.node,
       key: `budget:${budget.ref}`,
       state: budget.status,
       label: `Budget ${budget.label}: ${budget.status.replaceAll("_", " ")}`,
     });
   }
-  return items;
+  return items.flatMap(({ node, ...item }): FollowedItem[] => {
+    // A Tenant-wide item's key already ends in an ID others cannot know.
+    if (node === null) return [{ ...item, salt: "" }];
+    const own = source.collections.find(
+      (c) => c.node === node && c.kind === "kgi" && c.state === "managed",
+    );
+    // Without that ID nothing is remembered, so nothing can be compared.
+    return own?.id ? [{ ...item, salt: own.id }] : [];
+  });
 }
 
 async function shortHash(text: string): Promise<string> {
@@ -2621,8 +2682,8 @@ export async function compareItems(
   const seen: string[] = [];
   const changed: string[] = [];
   for (const item of items) {
-    const key = await shortHash(item.key);
-    const state = await shortHash(`${item.key}\n${item.state}`);
+    const key = await shortHash(`${item.salt}\n${item.key}`);
+    const state = await shortHash(`${item.salt}\n${item.key}\n${item.state}`);
     seen.push(`${key}:${state}`);
     if (previous && before.get(key) !== state) changed.push(item.label);
     before.delete(key);
@@ -3785,12 +3846,11 @@ async function readMeasurements(
     const newestFirst = (byIndicator.get(indicator.id) ?? []).sort(
       (a, b) => Date.parse(b.data.measuredAt) - Date.parse(a.data.measuredAt),
     );
-    const kgi = "scope" in indicator.data;
+    const kind = "scope" in indicator.data ? "kgi" : "kpi";
     const isGood = (id: string) => {
       const entry = loaded.get(id);
       if (!entry || entry.data.status === "failed") return false;
-      const writer = measurementWriter(entry, peopleById);
-      return !kgi || writer === "person" || writer === "script_tool";
+      return kind === "kpi" || countsFor(indicator, kind, entry, peopleById);
     };
     for (let start = 0; start < newestFirst.length; start += BATCH_SIZE) {
       const step = newestFirst.slice(start, start + BATCH_SIZE);

@@ -7,6 +7,7 @@
 
 import {
   type Author,
+  authorOfVersion,
   fieldAuthor,
   fieldAuthors,
   historyAt,
@@ -289,6 +290,8 @@ export interface MeasurementAggregation {
   currentValue: number | null;
   sampleCount: number;
   excludedModelCount: number;
+  /** Values of Script tools this indicator never named. */
+  excludedToolCount: number;
   selfReportedCount: number;
   lastGoodValue: number | null;
   lastGoodAt: string | null;
@@ -338,6 +341,7 @@ export interface EvaluatedKgi extends EvaluatedIndicator {
   measurementStopped: boolean;
   pace: PaceEvaluation;
   excludedModelCount: number;
+  excludedToolCount: number;
 }
 
 export interface EvaluatedKpi extends EvaluatedIndicator {
@@ -803,6 +807,33 @@ export function measurementWriter(
   return fieldAuthor(record.versions, "value").kind;
 }
 
+/**
+ * Whether a value counts: a person's, or one from a Script tool the indicator
+ * had named by the time it was written (d10, d13). Any other tool could be a
+ * model passing its own number through a script. A KGI's tools are named through Reports, which
+ * checks authority; a KPI is anyone's proposal until it is certified.
+ */
+export function countsFor(
+  indicator: { versions: readonly RecordVersionRow[] },
+  kind: "kgi" | "kpi",
+  measurement: RecordEntry<MeasurementData>,
+  peopleById: ReadonlyMap<string, PersonInfo>,
+): boolean {
+  const writer = measurementWriter(measurement, peopleById);
+  if (writer !== "script_tool") return writer === "person";
+  const { scriptToolVersion: tool, changedAt } = fieldAuthor(
+    measurement.versions,
+    "value",
+  );
+  return indicator.versions.some(
+    (row) =>
+      Date.parse(row.changedAt) <= Date.parse(changedAt) &&
+      (kind === "kpi" || authorOfVersion(row).viaReports) &&
+      (row.data.scriptToolVersion === tool ||
+        row.data.marketplaceVersion === tool),
+  );
+}
+
 export function canAdministerKgi(
   kgi: { node: string; scope: "tenant" | "node" },
   viewer: ViewerContext,
@@ -1200,6 +1231,7 @@ interface IndicatorRef {
   node: string;
   createdAt: string;
   data: IndicatorData;
+  versions: readonly RecordVersionRow[];
 }
 
 function indicatorTimeZone(data: IndicatorData, fallback: string): string {
@@ -1270,6 +1302,7 @@ export function aggregateMeasurements(params: {
     currentValue: null,
     sampleCount: 0,
     excludedModelCount: 0,
+    excludedToolCount: 0,
     selfReportedCount: 0,
     lastGoodValue: null,
     lastGoodAt: null,
@@ -1290,8 +1323,7 @@ export function aggregateMeasurements(params: {
 
   const values: number[] = [];
   for (const entry of matching) {
-    const writer = measurementWriter(entry, peopleById);
-    const trusted = writer === "person" || writer === "script_tool";
+    const trusted = countsFor(indicator, kind, entry, peopleById);
     if (entry.data.status === "failed") {
       if (kind === "kgi" && !trusted) continue;
       result.latestFailedAt = entry.data.measuredAt;
@@ -1301,7 +1333,11 @@ export function aggregateMeasurements(params: {
     if (typeof entry.data.value !== "number") continue;
     if (!trusted) {
       if (kind === "kgi") {
-        result.excludedModelCount += 1;
+        if (measurementWriter(entry, peopleById) === "script_tool") {
+          result.excludedToolCount += 1;
+        } else {
+          result.excludedModelCount += 1;
+        }
         continue;
       }
       result.selfReportedCount += 1;
@@ -1809,6 +1845,7 @@ export function buildReport(input: ReportInputs): FullReport {
         },
         certification: uncertified("uncertified"),
         excludedModelCount: 0,
+        excludedToolCount: 0,
         lastGoodValue: null,
         lastGoodAt: null,
         latestFailedAt: null,
@@ -1866,6 +1903,7 @@ export function buildReport(input: ReportInputs): FullReport {
         peopleById,
       }),
       excludedModelCount: current.excludedModelCount,
+      excludedToolCount: current.excludedToolCount,
       lastGoodValue: current.lastGoodValue,
       lastGoodAt: current.lastGoodAt,
       latestFailedAt: current.latestFailedAt,

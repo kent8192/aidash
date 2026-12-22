@@ -5,7 +5,7 @@
  * Registration stores a bundled tool's entry file alone, so its relative
  * imports would not resolve when it runs. The App Server and the Router must
  * still agree on every rule, so the entry is the shared modules joined in
- * order, and `server_test.ts` fails when it is stale.
+ * order, and `router_test.ts` fails when it is stale.
  *
  *     deno run --allow-read --allow-write tools/build_report_router.ts
  */
@@ -65,7 +65,8 @@ export async function buildReportRouter(): Promise<string> {
     parts.push(`\n// --- ${name} ---\n${body}`);
   }
   parts.push(ENTRY);
-  return parts.join("");
+  // The formatter that runs on every commit keeps one blank line at most.
+  return parts.join("").replace(/\n{3,}/g, "\n\n");
 }
 
 if (import.meta.main) {

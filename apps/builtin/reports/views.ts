@@ -252,6 +252,11 @@ function renderKgiCard(
       `<span class="rp-badge">${escapeHtml(`${kgi.excludedModelCount} model value${kgi.excludedModelCount === 1 ? "" : "s"} excluded`)}</span>`,
     );
   }
+  if (kgi.excludedToolCount > 0) {
+    badges.push(
+      `<span class="rp-badge">${escapeHtml(`${kgi.excludedToolCount} value${kgi.excludedToolCount === 1 ? "" : "s"} from other Script tools excluded`)}</span>`,
+    );
+  }
 
   const certReason = kgi.certification.reason
     ? `<p class="rp-note">${escapeHtml(kgi.certification.reason)}</p>`
@@ -646,7 +651,7 @@ export function renderReportHtml(
         <button type="button" class="rp-btn rp-btn-sm" hx-get="/forms/kgi" hx-target="#drawer-slot">New KGI</button>
         <button type="button" class="rp-btn rp-btn-sm" hx-get="/forms/kpi" hx-target="#drawer-slot">New KPI</button>
         <button type="button" class="rp-btn rp-btn-sm" hx-get="/forms/measurement" hx-target="#drawer-slot">Record measurement</button>
-<button type="button" class="rp-btn rp-btn-sm rp-btn-primary" hx-get="/forms/follow" hx-target="#drawer-slot">Follow</button>
+        <button type="button" class="rp-btn rp-btn-sm rp-btn-primary" hx-get="/forms/follow" hx-target="#drawer-slot">Follow</button>
       </div>
     </header>
     ${bannerHtml}
@@ -1251,7 +1256,7 @@ export function renderCollectionsBanner(
       escapeHtml(list.map((c) => c.kind).join(", "));
     if (missing.length > 0) {
       banners.push(
-        `<div class="rp-alert rp-alert-warning" role="alert"><span>Reports is not set up in ${escapeHtml(node)} (${names(missing)}).${administers(node) ? "" : " Ask an administrator of the Node to set it up."}</span>${
+        `<div class="rp-alert rp-alert-warning" role="alert"><span>Reports is not set up in ${escapeHtml(node)} (${names(missing)}).${missing.some((c) => c.kind === "kgi") ? " Notices leave out its Duties until it is." : ""}${administers(node) ? "" : " Ask an administrator of the Node to set it up."}</span>${
           administers(node)
             ? ` <button type="button" class="rp-btn rp-btn-sm rp-btn-primary" hx-post="/collections/setup" hx-vals="${escapeHtml(JSON.stringify({ node }))}" hx-target="#app-content" hx-swap="innerHTML">Set up</button>`
             : ""

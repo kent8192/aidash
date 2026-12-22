@@ -161,6 +161,48 @@ Deno.test(
   },
 );
 
+Deno.test(
+  "what a follow remembers cannot be guessed by those who may not read it",
+  async () => {
+    const { api, kgi, follow } = await reportDuty();
+    const { router } = api.latest(api.record(follow)).data as unknown as {
+      router: { seen: string[] };
+    };
+    const hash = async (text: string) =>
+      [
+        ...new Uint8Array(
+          await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
+        ).slice(0, 8),
+      ]
+        .map((byte) => byte.toString(16).padStart(2, "0"))
+        .join("");
+    const keys = router.seen.map((entry) => entry.split(":")[0]);
+    // Knowing the KGI's ID is not enough: the hash needs an ID only `eng` shows.
+    const secret = api.collection("eng", "kgi").id;
+    assert(keys.includes(await hash(`${secret}\nkgi:${kgi}`)));
+    assert(!keys.includes(await hash(`\nkgi:${kgi}`)));
+    assert(!JSON.stringify(api.record(follow)).includes(secret));
+  },
+);
+
+Deno.test(
+  "a Node that Reports is not set up in is left out of notices, and the page says so",
+  async () => {
+    const { api } = await reportDuty({ every_time: "true" }, (api) => {
+      api.collections = api.collections.filter(
+        (c) => c.node !== "eng" || c.name !== "kgi",
+      );
+    });
+    addTask(api, "1", "eng", {
+      startedByDuty: "d-work",
+      endedAt: "2026-12-16T11:00:00Z",
+    });
+    assertEquals(await fire(api), { action: "drop" });
+    const { html } = await visit(api, "bob").get("/view");
+    assertIncludes(html, "Notices leave out its Duties until it is.");
+  },
+);
+
 Deno.test("two firings at once tell a change once", async () => {
   const { api, kgi } = await reportDuty();
   addMeasurement(api, "eng", kgi, 5, script("bob"));

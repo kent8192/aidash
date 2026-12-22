@@ -26,7 +26,7 @@ import {
   type KpiData,
   type MeasurementData,
   measurementsInPeriods,
-  measurementWriter,
+  countsFor,
   monthStart,
   type PersonInfo,
   recordProblem,
@@ -1176,12 +1176,11 @@ async function readMeasurements(
     const newestFirst = (byIndicator.get(indicator.id) ?? []).sort(
       (a, b) => Date.parse(b.data.measuredAt) - Date.parse(a.data.measuredAt),
     );
-    const kgi = "scope" in indicator.data;
+    const kind = "scope" in indicator.data ? "kgi" : "kpi";
     const isGood = (id: string) => {
       const entry = loaded.get(id);
       if (!entry || entry.data.status === "failed") return false;
-      const writer = measurementWriter(entry, peopleById);
-      return !kgi || writer === "person" || writer === "script_tool";
+      return kind === "kpi" || countsFor(indicator, kind, entry, peopleById);
     };
     for (let start = 0; start < newestFirst.length; start += BATCH_SIZE) {
       const step = newestFirst.slice(start, start + BATCH_SIZE);

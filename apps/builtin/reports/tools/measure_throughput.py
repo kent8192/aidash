@@ -31,6 +31,7 @@ TOOL_VERSION = "aidash.reports.measure-throughput@1.0.0"
 REPORTS_RELEASES = ("aidash.reports@1.0.0",)
 MARKER_RECORD_KIND = "aidash.reports.collection"
 MIN_INTERVAL = timedelta(minutes=15)
+CLOCK_SKEW = timedelta(minutes=1)
 TICK = timedelta(microseconds=1)
 PAGE = 1000
 VERSION_PAGE = 100
@@ -343,16 +344,38 @@ def is_measurement(record: dict[str, Any]) -> bool:
     )
 
 
-def scripted(collection: Collection, existing: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
-    """The measurements a Script tool really wrote, newest first."""
+def tools_of(data: dict[str, Any]) -> set[str]:
+    return {data[key] for key in ("scriptToolVersion", "marketplaceVersion") if data.get(key)}
+
+
+def named_tools(kind: str, history: Iterable[dict[str, Any]]) -> dict[str, datetime]:
+    """Since when each Script tool's values count (`countsFor` in `logic.ts`)."""
+    named: dict[str, datetime] = {}
+    for row in history:
+        provenance = row.get("provenance") or {}
+        if kind == "kpi" or written_by_reports(provenance):
+            at = parse_time(provenance["changedAt"])
+            for tool in tools_of(row["data"] or {}):
+                named[tool] = min(at, named.get(tool, at))
+    return named
+
+
+def scripted(
+    collection: Collection, existing: list[dict[str, Any]], tools: dict[str, datetime]
+) -> Iterator[dict[str, Any]]:
+    """The measurements that a tool of the indicator really wrote, newest first."""
     # Values written together share their creation time.
     def written(record: dict[str, Any]) -> tuple[datetime, datetime]:
         return parse_time(record["createdAt"]), parse_time(record["data"]["measuredAt"])
 
     for record in sorted(existing, key=written, reverse=True):
-        if record["data"].get("sourceKind") != "script_tool":
+        created_at, measured_at = written(record)
+        # A time ahead of its own write would hide what finishes until then.
+        if record["data"].get("sourceKind") != "script_tool" or measured_at > created_at + CLOCK_SKEW:
             continue
-        if field_provenance(collection.history(record["id"]), "measuredAt").get("scriptToolVersion"):
+        writer = field_provenance(collection.history(record["id"]), "measuredAt")
+        since = tools.get(writer.get("scriptToolVersion") or "")
+        if since and since <= parse_time(writer["changedAt"]):
             yield record
 
 
@@ -393,14 +416,17 @@ def measure(payload: Any, *, client: AppClient, now: datetime) -> dict[str, Any]
     if indicator is None or indicator["data"].get("recordKind") == MARKER_RECORD_KIND:
         raise Refused(f"No {kind.upper()} {indicator_id} in {node}.")
     require_requester(client, indicator, kind, indicators)
+    if TOOL_VERSION not in tools_of(indicator["data"]):
+        raise Refused(f"The {kind.upper()} is not measured by {TOOL_VERSION}.")
 
     everything = [record for record in measurements.query() if is_measurement(record)]
     history = [r for r in everything if r["data"]["indicatorId"] == indicator_id]
-    last = next(scripted(measurements, history), None)
+    tools = named_tools(kind, indicators.history(indicator_id))
+    last = next(scripted(measurements, history, tools), None)
     if last and now - parse_time(last["createdAt"]) < MIN_INTERVAL:
         return {"status": "skipped", "reason": "measured within the last 15 minutes"}
     good = [r for r in history if r["data"].get("status", "ok") == "ok"]
-    last_good_record = next(scripted(measurements, good), None)
+    last_good_record = next(scripted(measurements, good, tools), None)
     last_good = parse_time(last_good_record["data"]["measuredAt"]) if last_good_record else None
 
     common = {

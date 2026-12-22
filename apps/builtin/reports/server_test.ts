@@ -321,6 +321,48 @@ Deno.test(
 );
 
 Deno.test(
+  "a Script tool the indicator never named does not count",
+  async () => {
+    const api = createFakeTenant();
+    const kgi = addKgi(api, "eng");
+    const other = (subject: string): FakeCaller => ({
+      subject,
+      scriptToolVersion: "acme.sales@2.0.0",
+    });
+    addMeasurement(api, "eng", kgi, 10, script("bob"));
+    addMeasurement(api, "eng", kgi, 999, other("dave"));
+    // What the measurement says about its own tool is not believed.
+    addMeasurement(api, "eng", kgi, 999, other("dave"), undefined, {
+      scriptToolVersion: MEASURE_TOOL,
+    });
+    const read = async () =>
+      card((await visit(api, "bob").get("/view")).html, "kgi", kgi);
+    assertIncludes(await read(), "10 <small>tasks</small>");
+    assertIncludes(await read(), "2 values from other Script tools excluded");
+
+    // Once an administrator chooses the tool, what it writes from then on counts.
+    const chosen = await visit(api, "bob").post(`/kgis/${kgi}/edit`, {
+      expected_version: 1,
+      target: 100,
+      measurement_method: "certified_script",
+      script_tool_version: "acme.sales@2.0.0",
+    });
+    assertEquals(chosen.status, 200);
+    assertIncludes(await read(), "10 <small>tasks</small>");
+    addMeasurement(
+      api,
+      "eng",
+      kgi,
+      7,
+      other("dave"),
+      new Date(api.now.getTime() + 1).toISOString(),
+    );
+    api.now = new Date(api.now.getTime() + 60_000);
+    assertIncludes(await read(), "17 <small>tasks</small>");
+  },
+);
+
+Deno.test(
   "a person's edit of something else does not make a model's number theirs",
   async () => {
     const api = createFakeTenant();

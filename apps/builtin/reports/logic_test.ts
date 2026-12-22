@@ -1,7 +1,5 @@
 import { evaluatePace, resolvePeriodBounds } from "./logic.ts";
-import { assert, assertEquals } from "./testing/harness.ts";
-
-const NOW = new Date("2026-12-16T12:00:00Z");
+import { assertEquals } from "./testing/harness.ts";
 
 Deno.test(
   "pace evaluation handles normal, lower-is-better, cumulative no-deadline, and latest-value rules",

@@ -159,6 +159,28 @@ Deno.test(
 );
 
 Deno.test(
+  "another tool's value, or a time still to come, does not move the start",
+  async () => {
+    const api = tenant();
+    const kgi = kgiOf(api, "bob");
+    const extra = { sourceKind: "script_tool" };
+    const other = { subject: "dave", scriptToolVersion: "acme.sales@2.0.0" };
+    addMeasurement(api, "eng", kgi, 1, other, ago(api, 5), extra);
+    addMeasurement(api, "eng", kgi, 1, script("bob"), ago(api, 60), {
+      ...extra,
+      measuredAt: ago(api, -60),
+    });
+    addTask(api, "1", "eng", { endedAt: ago(api, 30) });
+    const { result } = await run(api, "bob", {
+      node: "eng",
+      indicator_id: kgi,
+      indicator_kind: "kgi",
+    });
+    assertEquals([result.status, result.value], ["ok", 1]);
+  },
+);
+
+Deno.test(
   "a KPI counts its Duty's Tasks, for that Duty's requester",
   async () => {
     const api = tenant();
@@ -191,12 +213,16 @@ Deno.test(
     const api = tenant();
     const kgi = kgiOf(api, "bob");
     const ended = kgiOf(api, "bob");
+    const elsewhere = kgiOf(api, "bob", {
+      scriptToolVersion: "acme.sales@2.0.0",
+    });
     api.update(ended, { status: "ended" }, viaReports("bob"));
     // Written back outside Reports; the end still stands.
     api.update(ended, { status: "active" }, { subject: "bob" });
     const attempts = [
       ["alice", "eng", kgi, "Only the KGI's setter"],
       ["bob", "eng", ended, "has ended"],
+      ["bob", "eng", elsewhere, "is not measured by"],
       ["bob", "default", kgi, ""],
     ] as const;
     await Promise.all(

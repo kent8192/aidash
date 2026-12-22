@@ -51,7 +51,8 @@ export interface FollowData {
 export interface RouterState {
   /**
    * `<item>:<state>` hashes. The default Node's readers can read this Record,
-   * so it holds neither names nor values.
+   * so it holds neither names nor values, and each hash is keyed with an ID that
+   * only the item's own Node shows: a value cannot be guessed from its hash.
    */
   seen: string[];
   comparedAt: string;
@@ -156,6 +157,8 @@ export function ownFollow(
 }
 
 export interface FollowedItem {
+  /** Known only to the readers of the item's Node; see `RouterState.seen`. */
+  salt: string;
   key: string;
   state: string;
   label: string;
@@ -166,6 +169,12 @@ export interface FollowSource {
   report: FullReport;
   duties: readonly DutyItem[];
   tasks: readonly TaskItem[];
+  collections: ReadonlyArray<{
+    node: string;
+    kind: string;
+    state: string;
+    id: string | null;
+  }>;
 }
 
 interface Scope {
@@ -240,7 +249,7 @@ export function followedItems(
 ): FollowedItem[] {
   const { report } = source;
   const scope = scopeOf(follow, source);
-  const items: FollowedItem[] = [];
+  const items: Array<Omit<FollowedItem, "salt"> & { node: string | null }> = [];
   const kgiById = new Map(report.kgis.map((k) => [k.id, k]));
   const followsKgi = (id: string | undefined) => {
     const kgi = id === undefined ? undefined : kgiById.get(id);
@@ -264,6 +273,7 @@ export function followedItems(
       scope.duty(decision.cardId ? dutyOfCard.get(decision.cardId) : null);
     if (!followed) continue;
     items.push({
+      node: decision.node,
       key: `decision:${decision.cardId ?? decision.id}`,
       state: "pending",
       label: `Waiting for you: ${decision.title ?? decision.kind}`,
@@ -271,6 +281,7 @@ export function followedItems(
   }
   for (const kgi of report.kgis.filter(scope.kgi)) {
     items.push({
+      node: kgi.node,
       key: `kgi:${kgi.id}`,
       state: JSON.stringify([
         kgi.currentValue,
@@ -291,6 +302,7 @@ export function followedItems(
       continue;
     }
     items.push({
+      node: kpi.node,
       key: `kpi:${kpi.id}`,
       state: JSON.stringify([
         kpi.currentValue,
@@ -313,6 +325,7 @@ export function followedItems(
       continue;
     }
     items.push({
+      node: stop.node,
       key: `stopped:${stop.id}`,
       state: stop.kind === "hard_limit" ? "stopped" : stop.reason,
       label: stop.title,
@@ -322,6 +335,7 @@ export function followedItems(
   for (const row of report.dutyFinishedTasks) {
     if (!heard.has(row.dutyId)) continue;
     items.push({
+      node: row.node,
       key: `duty:${row.dutyId}`,
       state: String(row.finishedCount),
       label: `${row.dutyName}: ${row.finishedCount} finished Tasks`,
@@ -330,6 +344,7 @@ export function followedItems(
   for (const goal of report.goalJudgments) {
     if (!scope.node(goal.node) && !scope.duty(goal.dutyId)) continue;
     items.push({
+      node: goal.node,
       key: `goal:${goal.taskId}`,
       state: goal.judgment,
       label: `${goal.title}: ${goal.judgment.replaceAll("_", " ")}`,
@@ -342,12 +357,21 @@ export function followedItems(
       (budget.scope === "duty" && scope.duty(budget.ref.split("/")[0]));
     if (!followed) continue;
     items.push({
+      node: budget.node,
       key: `budget:${budget.ref}`,
       state: budget.status,
       label: `Budget ${budget.label}: ${budget.status.replaceAll("_", " ")}`,
     });
   }
-  return items;
+  return items.flatMap(({ node, ...item }): FollowedItem[] => {
+    // A Tenant-wide item's key already ends in an ID others cannot know.
+    if (node === null) return [{ ...item, salt: "" }];
+    const own = source.collections.find(
+      (c) => c.node === node && c.kind === "kgi" && c.state === "managed",
+    );
+    // Without that ID nothing is remembered, so nothing can be compared.
+    return own?.id ? [{ ...item, salt: own.id }] : [];
+  });
 }
 
 async function shortHash(text: string): Promise<string> {
@@ -382,8 +406,8 @@ export async function compareItems(
   const seen: string[] = [];
   const changed: string[] = [];
   for (const item of items) {
-    const key = await shortHash(item.key);
-    const state = await shortHash(`${item.key}\n${item.state}`);
+    const key = await shortHash(`${item.salt}\n${item.key}`);
+    const state = await shortHash(`${item.salt}\n${item.key}\n${item.state}`);
     seen.push(`${key}:${state}`);
     if (previous && before.get(key) !== state) changed.push(item.label);
     before.delete(key);
