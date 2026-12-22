@@ -1273,6 +1273,40 @@ fn protection_rank(source: ControlSource, kind: Option<intervention::Kind>) -> u
 	}
 }
 
+/// ADR 0101: an administrator only pauses or cancels, and only fresh Tenant
+/// authority lifts a Safety Stop. The state machine and the persisted control
+/// write share this rule; the write calls it with the Run's row locked.
+pub fn keep_safety_stop(
+	control: RunControl,
+	control_source: ControlSource,
+	active_intervention: Option<intervention::Kind>,
+	action: RunControlAction,
+	source: ControlSource,
+) -> Result<()> {
+	if action == RunControlAction::Resume && source == ControlSource::DeploymentAdministrator {
+		return Err(Error::Conflict(
+			"a Deployment Administrator cannot resume a Run".into(),
+		));
+	}
+	if control != RunControl::Paused
+		|| protection_rank(control_source, active_intervention) != SAFETY_STOP_RANK
+	{
+		return Ok(());
+	}
+	match (action, source) {
+		(RunControlAction::Resume, ControlSource::Tenant)
+		| (RunControlAction::Pause, ControlSource::DeploymentAdministrator)
+		| (RunControlAction::Cancel, _) => Ok(()),
+		(RunControlAction::Resume, _) => Err(Error::Conflict(
+			"system recovery cannot resume a Safety Stop".into(),
+		)),
+		// A weaker Pause would hide the Safety Stop from the next Resume.
+		(RunControlAction::Pause, _) => Err(Error::Conflict(
+			"a weaker pause cannot replace a Safety Stop".into(),
+		)),
+	}
+}
+
 fn apply_control(
 	mut slot: RunSlot,
 	action: RunControlAction,
@@ -1285,28 +1319,13 @@ fn apply_control(
 			"run is terminal or cancellation is already requested".into(),
 		));
 	}
-	// ADR 0101: an administrator only pauses or cancels, and only fresh Tenant
-	// authority lifts a Safety Stop.
-	if action == RunControlAction::Resume && source == ControlSource::DeploymentAdministrator {
-		return Err(Error::Conflict(
-			"a Deployment Administrator cannot resume a Run".into(),
-		));
-	}
-	if slot.control == RunControl::Paused
-		&& protection_rank(slot.control_source, slot.active_intervention) == SAFETY_STOP_RANK
-	{
-		if action == RunControlAction::Resume && source != ControlSource::Tenant {
-			return Err(Error::Conflict(
-				"system recovery cannot resume a Safety Stop".into(),
-			));
-		}
-		// A weaker Pause would hide the Safety Stop from the next Resume.
-		if action == RunControlAction::Pause && source != ControlSource::DeploymentAdministrator {
-			return Err(Error::Conflict(
-				"a weaker pause cannot replace a Safety Stop".into(),
-			));
-		}
-	}
+	keep_safety_stop(
+		slot.control,
+		slot.control_source,
+		slot.active_intervention,
+		action,
+		source,
+	)?;
 	let to = action.control();
 	slot.control = to;
 	slot.control_source = source;

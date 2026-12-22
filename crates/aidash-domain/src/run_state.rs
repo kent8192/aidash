@@ -25,7 +25,7 @@ pub mod machine;
 pub use machine::{
 	CardHandoffRequest, ControlEffect, EventPayload, InferenceCloseEffect, InterventionEffect,
 	LeaseEffect, OutageWaitRequest, RetryKind, RunEffects, RunEvent, RunEventKind, RunSlot,
-	RunTransition, StepObservation, TaskWaitCause, TaskWaitEntry, next,
+	RunTransition, StepObservation, TaskWaitCause, TaskWaitEntry, keep_safety_stop, next,
 };
 mod placement;
 pub use placement::PlacementWait;

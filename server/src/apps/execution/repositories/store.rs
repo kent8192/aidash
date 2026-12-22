@@ -4215,6 +4215,17 @@ impl Store {
 				.and_where(Expr::col("lease_owner").eq(Expr::value(worker)));
 			if require_active {
 				update.and_where(Expr::col("control").eq("ACTIVE"));
+			} else if to == RunControl::Paused && source != ControlSource::DeploymentAdministrator {
+				// A Safety Stop placed after the worker read the Run stays (ADR 0101).
+				update.and_where(
+					Expr::col("control")
+						.eq("PAUSED")
+						.and(
+							Expr::col("control_source")
+								.eq(ControlSource::DeploymentAdministrator.as_str()),
+						)
+						.not(),
+				);
 			}
 			let (sql, values) = update.build(PostgresQueryBuilder);
 			if tx
@@ -4994,6 +5005,28 @@ impl Store {
 			return Err(Error::Invalid(
 				"manual recompaction requires a Tenant resume".into(),
 			));
+		}
+		// Every control write takes this lock first, so the Safety Stop it reads
+		// is the one its UPDATE below replaces (ADR 0101).
+		let current: Option<(String, String)> = crate::database::native::query_as(
+			&Query::select()
+				.columns(["control", "control_source"].map(Alias::new))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.lock(reinhardt::query::LockType::NoKeyUpdate)
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["control", "control_source"])
+		.fetch_optional(&mut *tx)
+		.await?;
+		if let Some((held, held_by)) = current {
+			aidash_domain::run_state::keep_safety_stop(
+				held.try_into()?,
+				held_by.try_into()?,
+				None,
+				action,
+				source,
+			)?;
 		}
 		let control = action.control();
 		let mut resumed_pending = None;

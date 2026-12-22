@@ -5303,6 +5303,20 @@ async fn home_control_keeps_the_receivers_safety_stop(#[future(awt)] scoped_pair
 		stopped.control_source,
 		aidash_domain::ControlSource::DeploymentAdministrator
 	);
+	// The receiving Tenant's own Pause is weaker. If it replaced the control
+	// source, the Home's Resume below would start the Run again.
+	let weaker =
+		p.b.store
+			.control(
+				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+				p.admission,
+				aidash_domain::RunControlAction::Pause,
+			)
+			.await;
+	assert!(
+		matches!(weaker, Err(aidash_server::Error::Conflict(_))),
+		"{weaker:?}"
+	);
 	let receiver = common::default_node(&p.b.store, "acme").await;
 	let prefix = format!(
 		"/federation/v0.1/scoped/execution/admissions/{}",
