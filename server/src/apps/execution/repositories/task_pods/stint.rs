@@ -241,14 +241,31 @@ async fn reconcile(
 	Ok(conflicts)
 }
 
-/// The version that carries `changes` to a mounted upper; `None` when there
-/// are none.
-fn patch(
+/// The version that carries changes to a mounted upper.
+#[derive(Clone, Debug)]
+pub(super) struct NewPatch {
+	version: NewVersion,
+	/// What installing it writes: each path gets a file of its own, although
+	/// the version holds equal contents once.
+	restore_bytes: i64,
+}
+
+/// The patch that carries `changes` to a mounted upper; `None` when there are
+/// none.
+async fn patch(
 	draft: &mut Draft,
 	changes: BTreeMap<String, Option<Digest>>,
-) -> Result<Option<NewVersion>> {
+) -> Result<Option<NewPatch>> {
 	if changes.is_empty() {
 		return Ok(None);
+	}
+	let sizes = fold::blob_sizes(draft, changes.values().flatten().copied().collect()).await?;
+	let mut restore_bytes = 0u64;
+	for digest in changes.values().flatten() {
+		let size = sizes
+			.get(digest)
+			.ok_or_else(|| Error::NotFound(format!("missing patch object {digest} size")))?;
+		restore_bytes = restore_bytes.saturating_add(*size);
 	}
 	let paths: BTreeMap<_, _> = changes
 		.iter()
@@ -261,18 +278,26 @@ fn patch(
 		.map(|d| (format!("files/{d}"), d))
 		.collect();
 	manifest.insert("paths.json".into(), digest);
-	draft.version(manifest).map(Some)
+	Ok(Some(NewPatch {
+		version: draft.version(manifest)?,
+		restore_bytes: i64::try_from(restore_bytes)
+			.map_err(|_| Error::Invalid("patch size overflow".into()))?,
+	}))
 }
 
 /// Give `layer` a promoted patch to install before its next command.
-async fn set_patch(tx: &mut Transaction, layer: &mut TaskLayer, patch: &NewVersion) -> Result<()> {
+async fn set_patch(tx: &mut Transaction, layer: &mut TaskLayer, patch: &NewPatch) -> Result<()> {
 	let row = patch
+		.version
 		.record(tx, &layer.tenant, layer.scratch_space_id)
 		.await?;
 	layer.patch_version_id = Some(row.id);
-	layer.boot_patch = Some(reinhardt::db::orm::Json(
-		serde_json::json!({"id":Uuid::new_v4(),"digest":row.digest,"manifest_bytes":row.manifest_bytes}),
-	));
+	layer.boot_patch = Some(reinhardt::db::orm::Json(serde_json::json!({
+		"id": Uuid::new_v4(),
+		"digest": row.digest,
+		"manifest_bytes": row.manifest_bytes,
+		"restore_bytes": patch.restore_bytes,
+	})));
 	Ok(())
 }
 
@@ -463,7 +488,7 @@ pub(super) struct First {
 	lower: String,
 	children: Vec<ChildInput>,
 	folds: Vec<ChildFold>,
-	patch: Option<NewVersion>,
+	patch: Option<NewPatch>,
 }
 
 impl First {
@@ -486,7 +511,7 @@ pub(super) async fn prepare_first(
 		lower,
 		children,
 		folds,
-		patch: patch(draft, diff(&files, &view))?,
+		patch: patch(draft, diff(&files, &view)).await?,
 	})
 }
 
@@ -718,7 +743,7 @@ impl Inputs {
 enum PatchChange {
 	Keep,
 	Clear,
-	Set(NewVersion),
+	Set(NewPatch),
 }
 
 /// A computed rebase, valid for the inputs it was computed from.
@@ -1004,7 +1029,7 @@ async fn rebase(store: &Store, tenant: &str, inputs: Inputs) -> Result<Rebased> 
 				projected.remove(&p);
 			}
 		}
-		match patch(&mut draft, diff(&projected, &next))? {
+		match patch(&mut draft, diff(&projected, &next)).await? {
 			Some(patch) => PatchChange::Set(patch),
 			// The new lower already shows what the old patch changed;
 			// installing that patch later would undo a newer base.
@@ -1025,7 +1050,9 @@ async fn rebase(store: &Store, tenant: &str, inputs: Inputs) -> Result<Rebased> 
 				.await?,
 			);
 		}
-		patch(&mut draft, changes)?.map_or(PatchChange::Clear, PatchChange::Set)
+		patch(&mut draft, changes)
+			.await?
+			.map_or(PatchChange::Clear, PatchChange::Set)
 	};
 	let staged = if draft.is_empty() {
 		None

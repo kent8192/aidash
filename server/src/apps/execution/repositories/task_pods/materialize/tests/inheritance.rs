@@ -852,6 +852,7 @@ pub(super) async fn give_patch(rig: &Rig, layer: Uuid) -> Digest {
 		"id": Uuid::new_v4(),
 		"digest": patch.digest,
 		"manifest_bytes": patch.manifest_bytes,
+		"restore_bytes": b"patched".len(),
 	}))
 	.bind(patch.id)
 	.bind(layer)

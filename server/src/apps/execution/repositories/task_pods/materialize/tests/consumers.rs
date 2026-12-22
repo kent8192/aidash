@@ -535,21 +535,20 @@ async fn a_stowed_layer_is_placed_for_what_its_tree_and_patch_restore(
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
 	let (task, layer, saved) = stowed(&rig, &home_only(), true).await;
-	let patched = give_patch(&rig, layer).await;
-	// An archive too large for the 20 GiB ceiling, of a tree that is not.
+	give_patch(&rig, layer).await;
+	// An archive too large for the 20 GiB ceiling, of a tree that is not, and a
+	// patch that writes 2 GiB.
 	let pool = rig.store.pool.fixture_driver();
-	sqlx::query("UPDATE execution_task_layers SET restore_bytes = $1 WHERE id = $2")
-		.bind(100_i64 << 30)
-		.bind(layer)
-		.execute(pool)
-		.await
-		.unwrap();
-	sqlx::query("UPDATE core_blobs SET size = $1 WHERE tenant = 'acme' AND digest = $2")
-		.bind(2_i64 << 30)
-		.bind(patched.to_string())
-		.execute(pool)
-		.await
-		.unwrap();
+	sqlx::query(
+		"UPDATE execution_task_layers SET restore_bytes = $1,
+		 boot_patch = boot_patch || jsonb_build_object('restore_bytes', $2::bigint) WHERE id = $3",
+	)
+	.bind(100_i64 << 30)
+	.bind(2_i64 << 30)
+	.bind(layer)
+	.execute(pool)
+	.await
+	.unwrap();
 	let mut store = rig.store.clone();
 	Arc::make_mut(&mut store.capabilities.0).runner = Some(
 		serde_json::from_value(json!({
@@ -781,6 +780,7 @@ async fn a_rebase_holds_no_lock_while_it_uploads(
 	// The rebased lower is the new Space Base, stored already. A child's
 	// result makes the rebase upload a patch.
 	let child = finished_child(&rig, task, "shared/child.txt", b"child").await;
+	finished_child(&rig, task, "shared/again.txt", b"child").await;
 	let mut next = seeded(&rig);
 	next.insert("shared/new.txt".into(), sha(b"other"));
 	advance(&rig, next.clone(), &[b"other"]).await;
@@ -830,6 +830,8 @@ async fn a_rebase_holds_no_lock_while_it_uploads(
 	assert_eq!(files_of(&rig, rebased.base_version_id).await, next);
 	let patch = files_of(&rig, rebased.patch_version_id.unwrap()).await;
 	assert!(patch.values().any(|digest| *digest == sha(b"child")));
+	// The patch holds the content once, and installing it writes two files.
+	assert_eq!(rebased.boot_patch.unwrap().0["restore_bytes"], 10);
 	assert_clean(&rig, &blobs, &bytes).await;
 }
 

@@ -284,7 +284,8 @@ archive across all seven consumers:
 7. **Restore size computation (`fold.rs::compute_restore_bytes_with`)**: Reads
    the Checkpoint Tree's verified restore footprint instead of calling
    `download_verified_blob` + `tar_uncompressed_bytes`. Placement uses that
-   measurement, plus the uninstalled patch, for the volume check
+   measurement, plus what installing an uninstalled patch writes (one file for
+   each path it changes, added up when the patch is made), for the volume check
    ([ADR 0210](0210-task-layer-storage-grows-with-use.md)). The
    archive's own length includes tar headers and padding and could refuse a
    Layer that fits. Until the tree is ready it may only ask for a larger

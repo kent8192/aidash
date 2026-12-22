@@ -2145,6 +2145,17 @@ pub(super) fn uninstalled_patch(layer: &TaskLayer) -> Result<Option<LayerPatch>>
 		.map_err(Into::into)
 }
 
+/// What installing `layer`'s uninstalled patch writes, one file for each path
+/// it changes; 0 without such a patch.
+pub(super) fn uninstalled_patch_bytes(layer: &TaskLayer) -> Result<i64> {
+	match &layer.boot_patch {
+		Some(patch) if patch.0["installed"] != true => patch.0["restore_bytes"]
+			.as_i64()
+			.ok_or_else(|| Error::Internal("a Task Layer patch has no recorded size".into())),
+		_ => Ok(0),
+	}
+}
+
 /// Lay one archive's members over the work files and layout it was captured
 /// on: the derivation behind a Checkpoint Tree (ADR 0239 §2b). Each distinct
 /// file range is hashed once.
@@ -2426,7 +2437,10 @@ pub(super) async fn restore_bytes(
 
 /// The size of each of `digests`: from the draft or the catalogue, else
 /// measured by streaming the object. One that cannot be read is left out.
-async fn blob_sizes(draft: &Draft, digests: BTreeSet<Digest>) -> Result<HashMap<Digest, u64>> {
+pub(super) async fn blob_sizes(
+	draft: &Draft,
+	digests: BTreeSet<Digest>,
+) -> Result<HashMap<Digest, u64>> {
 	let mut sizes = draft.sizes(digests.iter().copied()).await?;
 	for digest in digests {
 		if !sizes.contains_key(&digest)
