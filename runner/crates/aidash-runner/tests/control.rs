@@ -1163,6 +1163,52 @@ async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
 	.expect("the restarted Runner should save how the interpreter ended");
 	assert!(cluster5.get(&pod_name).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn refused_stop_of_an_ended_command_stops_the_process_it_left_running() {
+	let ensure = request("/pods/ensure");
+	let submit = request("/commands/submit");
+	let stop = path(&submit).replace("/commands/submit", "/runs/stop");
+	let id = submit["body"]["operation_id"].as_str().unwrap();
+	let left = format!("{id}.left");
+	for refused in [false, true] {
+		let root = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let server = Server::start(&cluster, root.path()).await;
+		server.call(path(&ensure), Some(&ensure["body"])).await;
+		server.call(path(&submit), Some(&submit["body"])).await;
+		*cluster.leaves_running.lock().unwrap() = Some(id.to_owned());
+		if refused {
+			*cluster.refuse_stop_of.lock().unwrap() = Some(left.clone());
+		}
+		let record = |operation: &str| command_record(root.path(), &submit["body"], operation);
+		let (status, reply) = server.exchange(&stop, Some(&submit["body"])).await;
+		assert_eq!(record(id)["status"], "completed");
+		assert_eq!(record(id)["left_running"], left);
+		if refused {
+			// The stop stays pending on the process, and its follower repeats it.
+			assert_eq!(status, 409, "{reply}");
+			assert_eq!(reply["code"], "stop_failed");
+			assert_eq!(record(&left)["status"], "running");
+			assert_eq!(record(&left)["stop_pending"], true);
+			*cluster.refuse_stop_of.lock().unwrap() = None;
+			timeout(Duration::from_secs(10), async {
+				while record(&left)["status"] != "stopped" {
+					tokio::time::sleep(Duration::from_millis(20)).await;
+				}
+			})
+			.await
+			.expect("the follower should stop the process");
+		} else {
+			assert_eq!(status, 200, "{reply}");
+			assert_eq!(reply["stopped"], json!([id]));
+		}
+		let ended = record(&left);
+		assert_eq!(ended["status"], "stopped", "{ended}");
+		assert_eq!(ended["stop_reason"], "stopped");
+		assert_eq!(ended["stop_pending"], false);
+	}
+}
 /// The journal of a Runner that ended while it stopped the interpreter of an
 /// aborted cell. `cell` holds the changes to the cell's record. Returns the
 /// cluster, the journal, the Pod, the session and the cell.

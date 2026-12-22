@@ -393,7 +393,29 @@ impl Controller {
 	async fn pod(&self, name: &str) -> Reply<Option<Pod>> {
 		self.kube.get(name).await.map_err(|_| unavailable())
 	}
+	/// Record how a command ended. With a `reason` it is stopped first, and so is
+	/// the process that it left running.
 	async fn settle(&self, r: &mut Value, reason: Option<&str>) -> Reply<()> {
+		self.settle_command(r, reason).await?;
+		if reason.is_some()
+			&& let Some(mut left) = self.left_to_stop(r)?
+		{
+			self.settle_command(&mut left, reason).await?;
+		}
+		Ok(())
+	}
+	/// The process that `r` left running, while its stop is pending.
+	fn left_to_stop(&self, r: &Value) -> Reply<Option<Value>> {
+		let Some(left) = r["left_running"].as_str() else {
+			return Ok(None);
+		};
+		match read(&self.command_file(left)?) {
+			Ok(v) => Ok(Some(v).filter(|v| v["stop_pending"] == true)),
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+			Err(_) => Err(unavailable()),
+		}
+	}
+	async fn settle_command(&self, r: &mut Value, reason: Option<&str>) -> Reply<()> {
 		if !active(r) {
 			return Ok(());
 		}
@@ -517,7 +539,10 @@ impl Controller {
 				return Err(fail("runner_protocol_mismatch"));
 			}
 			let path = self.command_file(left)?;
-			if !path.try_exists().map_err(|_| unavailable())? {
+			let known = path.try_exists().map_err(|_| unavailable())?;
+			let mut adopted = if known {
+				read(&path).map_err(|_| unavailable())?
+			} else {
 				let mut adopted = json!({"operation_id":left,"status":"running","kind":"left","background":true,"accepted_at":now(),"running_at":now()});
 				for key in [
 					"scratch_space_id",
@@ -533,7 +558,21 @@ impl Controller {
 				] {
 					adopted[key] = r[key].clone()
 				}
+				adopted
+			};
+			// A pending stop moves to the process that still runs, before the command
+			// itself ends. The time limit of the command does not apply to it.
+			let carried = r["stop_pending"] == true
+				&& r["requested_stop_reason"] != "timed_out"
+				&& active(&adopted);
+			if carried {
+				adopted["stop_pending"] = json!(true);
+				adopted["requested_stop_reason"] = r["requested_stop_reason"].clone();
+			}
+			if carried || !known {
 				self.persist(&adopted)?;
+			}
+			if !known {
 				self.track_command(left.to_owned());
 			}
 		}
@@ -1008,10 +1047,16 @@ impl Controller {
 			if !matches {
 				continue;
 			}
-			if self.settle(&mut r, Some(reason)).await.is_err() || active(&r) {
+			let id = field(&r, "operation_id")?.to_owned();
+			// An earlier turn may have ended this record together with its own.
+			r = read(&self.command_file(&id)?).map_err(|_| unavailable())?;
+			if self.settle(&mut r, Some(reason)).await.is_err()
+				|| active(&r)
+				|| self.left_to_stop(&r)?.is_some()
+			{
 				failed = true
 			} else {
-				stopped.push(field(&r, "operation_id")?.to_owned())
+				stopped.push(id)
 			}
 		}
 		if failed {
