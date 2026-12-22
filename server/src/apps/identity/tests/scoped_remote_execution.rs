@@ -3908,6 +3908,114 @@ async fn a_foreign_run_acts_through_its_admission_and_a_withdrawal_stops_it(
 	p.close().await;
 }
 
+/// What the receiver changes while the Task Pod of another Home's Run is worked on.
+#[derive(Clone, Copy)]
+enum Withdrawal {
+	Nothing,
+	/// A policy denies `thread.read` to work that this Home's Node sends.
+	SourceDenied,
+	/// The same policy names a Node that sent nothing here.
+	OtherSourceDenied,
+	/// A policy denies `thread.read` to work that arrived over Federation.
+	TransportDenied,
+	/// The Peer Mapping is disabled; its credential stays valid.
+	MappingDisabled,
+}
+
+/// Task Pod work for another Home's Run is recorded by a transaction that decides for it as
+/// the Run's own lease does: by the Peer Mapping as it is then, and by a policy that knows
+/// which Node and subject the work came from (ADR 0255 Section 4).
+#[rstest::rstest]
+#[case::unchanged(Withdrawal::Nothing, true)]
+#[case::source_denied(Withdrawal::SourceDenied, false)]
+#[case::other_source_denied(Withdrawal::OtherSourceDenied, true)]
+#[case::transport_denied(Withdrawal::TransportDenied, false)]
+#[case::mapping_disabled(Withdrawal::MappingDisabled, false)]
+#[tokio::test]
+async fn pod_work_of_a_foreign_run_is_recorded_only_while_the_receiver_allows_its_source(
+	#[case] withdrawal: Withdrawal,
+	#[case] recorded: bool,
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let run = p.run().await.metadata();
+	let result = aidash_server::authorization::services::execution::pod_work_may_commit(
+		&p.b.store,
+		&run,
+		async || match withdrawal {
+			Withdrawal::Nothing => {}
+			Withdrawal::SourceDenied
+			| Withdrawal::OtherSourceDenied
+			| Withdrawal::TransportDenied => {
+				let (attribute, value) = match withdrawal {
+					Withdrawal::SourceDenied => (
+						json!({"source":"resource","path":"/source_node"}),
+						node_of(&p.a),
+					),
+					Withdrawal::OtherSourceDenied => (
+						json!({"source":"resource","path":"/source_node"}),
+						node_of(&p.b),
+					),
+					_ => (
+						json!({"source":"environment","path":"/transport"}),
+						"federation".to_owned(),
+					),
+				};
+				let mut policy = p.receiver_policy.clone();
+				policy["policies"].as_array_mut().unwrap().push(json!({
+					"id":"deny-source-threads","effect":"deny","subjects":{"any":true},
+					"actions":["thread.read"],"resources":{"kinds":["thread"]},
+					"condition":{
+						"op":"eq",
+						"left":attribute,
+						"right":{"source":"literal","value":value}
+					}
+				}));
+				common::replace_policy(&p.b.store, "acme", policy).await;
+			}
+			Withdrawal::MappingDisabled => {
+				let credential: Uuid = sqlx::query_scalar(
+					"SELECT credential_id FROM authorization_remote_admissions WHERE id = $1",
+				)
+				.bind(p.admission)
+				.fetch_one(p.b.store.pool.fixture_driver())
+				.await
+				.unwrap();
+				let disabled = common::set_peer_mapping(
+					&p.b,
+					"acme",
+					"alice",
+					json!({
+						"node":aidash_domain::nodes::NodeName::derived("acme"),
+						"source_node":node_of(&p.a),"source_subject":"alice",
+						"credential_id":credential,"enabled":false,"expected_revision":1
+					}),
+				)
+				.await;
+				assert_eq!(disabled.0, 200, "{}", disabled.1);
+				let revoked: bool = sqlx::query_scalar(
+					"SELECT revoked_at IS NOT NULL FROM authorization_credentials WHERE id = $1",
+				)
+				.bind(credential)
+				.fetch_one(p.b.store.pool.fixture_driver())
+				.await
+				.unwrap();
+				assert!(!revoked, "only the mapping is withdrawn");
+			}
+		},
+	)
+	.await;
+	if recorded {
+		result.expect("the receiver still allows the work");
+	} else {
+		assert!(
+			matches!(&result, Err(error) if error.is_forbidden()),
+			"{result:?}"
+		);
+	}
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn review_receiver_only_executor_activates_required_home(

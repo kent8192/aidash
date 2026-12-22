@@ -445,10 +445,15 @@ Enforce structural invariants with PostgreSQL constraints:
   the side that revokes takes the same per-Run lock exclusively: it waits for a
   commit in progress, and nothing commits after it. A re-check after the commit
   is not enough, because it cannot take back a Pod or a Layer already recorded.
-  A Run whose Home is another Node has an admission instead of a grant. The
-  transaction holds that admission and decides `thread.read` on the Home's
-  Thread with the local policy; the Home itself is asked when the lease comes
-  back, because no transaction may span that call. A prepared command placed by
+  A Run whose Home is another Node has an admission instead of a grant. After
+  the policy and the credential, the transaction locks the Peer Mapping and the
+  registration of the source, which must still name that credential, or for a
+  Node of the same Tenant decides `node.use` again. It then holds the admission
+  and decides `thread.read` on the Home's Thread with the local policy. That
+  decision sees the source attributes and the transport that the Run's own
+  lease gives it, so a deny limited to one source counts here too. The Home
+  itself is asked when the lease comes back, because no transaction may span
+  that call. A prepared command placed by
   the sweep rebuilds the same authority from what the operation saved. It and
   the other placements the server makes for itself have no worker lease to check.
 - **Single-spool range extraction & bounded resources**: Replace `fold.rs`'s

@@ -3644,6 +3644,14 @@
     },
     {
       "path": "server/src/apps/identity/services/execution.rs",
+      "site": "pod_work_may_commit",
+      "kind": "tx-owner",
+      "count": 2,
+      "stage": "PR 4",
+      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution.rs",
       "site": "retained_after_read",
       "kind": "tx-owner",
       "count": 1,

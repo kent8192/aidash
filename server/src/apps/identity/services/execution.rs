@@ -299,6 +299,40 @@ pub async fn operation_may_act(
 	access.finish(result).await
 }
 
+/// Whether Task Pod work done for `run`, which another Home owns, may be recorded, for tests: its
+/// authority is taken as its admission binds it, `meanwhile` stands for the external I/O, and the
+/// transaction that would record the work holds the authority again (ADR 0255 Section 4).
+#[doc(hidden)]
+pub async fn pod_work_may_commit(
+	store: &Store,
+	run: &crate::domain::RunMetadata,
+	meanwhile: impl AsyncFnOnce(),
+) -> Result<()> {
+	use crate::apps::{
+		execution::repositories::operations::pods::RunAuthority,
+		identity::repositories::peer_admission::record_in,
+	};
+	let scope = store.run_tenancy(run.id).await?;
+	let record = record_in(store.pool.in_scope(&scope), run.id)
+		.await?
+		.ok_or_else(|| Error::NotFound("admission".into()))?;
+	let identity = SubjectIdentity {
+		http_session: None,
+		credential_id: record.credential_id,
+		tenant: record.tenant,
+		subject: record.subject_chain.first().cloned().unwrap_or_default(),
+	};
+	let mut access = Access::begin(store, &identity).await?;
+	access.subjects = record.subject_chain;
+	let authority = RunAuthority::of(&access, run);
+	access.finish(Ok(())).await?;
+	meanwhile().await;
+	let mut recording = store.pool.begin(&scope).await?;
+	authority.hold(&mut recording).await?;
+	recording.commit().await?;
+	Ok(())
+}
+
 /// The Use Recheck alone, for tests: the first definition of `run`'s Binding (or its Agent) that
 /// these subjects may no longer use. `local_only` is the resume's rule, which leaves out a Run of
 /// another Home executing here.

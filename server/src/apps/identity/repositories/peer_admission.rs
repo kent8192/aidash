@@ -11,7 +11,7 @@ use aidash_application::{
 	},
 };
 use aidash_domain::{
-	Run,
+	ForbiddenReason, Run,
 	federation::{
 		execution::{
 			Description,
@@ -128,17 +128,43 @@ async fn locked_record(access: &mut Access, id: Uuid) -> NativeResult<State> {
 }
 
 /// Check the admission of `run`, which another Home owns, in a transaction
-/// that already holds the mapped policy and credential: it still binds the
-/// authority of `access`, whose whole chain may read the Home's Thread. Both
-/// hold until that transaction ends. The Home is not asked: its own grant is
+/// that already holds the mapped policy and credential: the Home's subject is
+/// still mapped to the authority of `access`, or belongs to a Node of its
+/// Tenant that may still use this one, the admission still binds that
+/// authority, and its whole chain may read the Home's Thread. The policy
+/// decides with what the Run's own lease tells it about the source. All of it
+/// holds until that transaction ends. The Home is not asked: its own grant is
 /// checked whenever the Run's lease comes back.
 pub(crate) async fn hold_admitted(
 	access: &mut Access,
 	run: &aidash_domain::RunMetadata,
 ) -> NativeResult<()> {
 	use aidash_application::authorization::peer::admission::{describe_task, home_thread};
+	let refused = || crate::Error::ForbiddenBecause(ForbiddenReason::CrossNodeGrantRevoked);
+	// Read without a lock: the mapping and the registration are locked before
+	// the admission, in the order of the Run's own lease.
+	let stored = record_in(&mut **access.tx, run.id)
+		.await?
+		.ok_or_else(refused)?;
+	let description: Description = serde_json::from_value(stored.description)?;
+	let deployment = aidash_domain::nodes::DeploymentId::parse(&access.node_id)?;
+	let source = crate::authorization::peer::Source::resolve(
+		access.tx.try_native_mut()?,
+		&deployment,
+		&access.identity.tenant,
+		&run.node,
+		&run.home_node,
+		&description.source_subject,
+	)
+	.await?;
+	let mapped = source.identity();
+	if mapped.credential_id != access.identity.credential_id
+		|| mapped.subject != access.identity.subject
+	{
+		return Err(refused());
+	}
+	source.hold(access).await?;
 	let record = locked_record(access, run.id).await?;
-	let description: Description = serde_json::from_value(record.description.clone())?;
 	let identity = ExecutionPrincipal {
 		tenant: access.identity.tenant.clone(),
 		subject: access.identity.subject.clone(),
@@ -148,17 +174,18 @@ pub(crate) async fn hold_admitted(
 		|| !record.matches_run(run, &description)
 		|| !record.matches(&identity, &access.subjects, &description)?
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(refused());
 	}
 	describe_task(&mut access.context, &description);
-	access.worker();
 	let thread = access.resource(
 		"thread",
 		home_thread(&run.home_node, &description),
 		serde_json::json!({}),
 	);
 	access.require(&thread, "thread.read").await?;
-	crate::generation::foreign::require_active(access, &description, run.id).await
+	crate::generation::foreign::require_active(access, &description, run.id).await?;
+	access.worker();
+	Ok(())
 }
 
 /// Save the Home's Federation Tool Request of `description`, as it has just been described, on
