@@ -70,12 +70,13 @@ fn domain(row: RequestRow) -> Result<Request> {
 	})
 }
 
-/// Serializes create for one Tenant so the unique open request cannot race.
+/// Serializes create for one Tenant so the unique open request cannot race. Its caller
+/// drafts from documents it has locked already, so a busy key refuses it (ADR 0256 §1.8).
 pub(crate) async fn lock(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 ) -> Result<()> {
-	lock_order::advisory_xact(
+	lock_order::queries::advisory_xact_late(
 		&mut **tx,
 		LockResource::AdvisoryCatalogRequest,
 		LockKey::Text(tenant.to_owned()),

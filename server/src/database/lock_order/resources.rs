@@ -58,7 +58,6 @@ resources! {
 	AdvisorySiteSignin = 330 => "@site_signin hash(key,1183001)",
 	AdvisoryInvitation = 340 => "@invitation hash(tenant,23800239)",
 	AdvisoryApprovalPreference = 350 => "@approval_preference hash(owner,408001)",
-	AdvisoryCatalogRequest = 370 => "@catalog_request catalog-approval-requests:{tenant}",
 	AdvisoryProviderAuthorization = 380 => "@provider_authorization 71003258",
 	AdvisoryProviderCredential = 390 => "@provider_credential hash(tenant,71003236)",
 	AdvisoryPlanPending = 400 => "@plan_pending 159002",
@@ -158,6 +157,8 @@ resources! {
 	RegistryAgentModelRefs = 1320 => "registry_agent_model_refs",
 	RegistryAgentResourceRefs = 1330 => "registry_agent_resource_refs",
 	RegistryMemoryRoleRefs = 1335 => "registry_memory_role_refs",
+	// A request is written after the review that read its Registry closure.
+	AdvisoryCatalogRequest = 1338 => "@catalog_request catalog-approval-requests:{tenant}",
 	CatalogApprovalRequests = 1340 => "catalog_approval_requests",
 	AgentDrafts = 1350 => "agent_drafts",
 	AgentDraftRegistrations = 1360 => "agent_draft_registrations",
