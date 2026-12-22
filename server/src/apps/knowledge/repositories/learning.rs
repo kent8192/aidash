@@ -50,12 +50,14 @@ pub(crate) async fn offloaded_range(
 		.and_where(Expr::col("seq").gte(Expr::value(from)))
 		.and_where(Expr::col("seq").lte(Expr::value(through)))
 		.order_by(Alias::new("seq"), Order::Asc);
+	let keys = vec![LockKey::Range(*run_id, from, through)];
+	let behavior = lock_order::late(lease.tx(), LockResource::RunContextEvents, &keys);
 	let events = lock_order::query_all(
 		lease.tx().as_mut(),
 		LockResource::RunContextEvents,
-		vec![LockKey::Range(*run_id, from, through)],
+		keys,
 		LockMode::Share,
-		None,
+		behavior,
 		events_query,
 		None,
 		None,
@@ -125,13 +127,16 @@ pub(crate) async fn input(
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(*id)));
-	// Lock AuthorizationRunOutputs (1100) before TaskExecutions (1720) when any exist.
+	// AuthorizationRunOutputs (1100) ranks before the Thread its bank belongs
+	// to, which every caller holds, so its rows are never waited for.
+	let keys = vec![LockKey::All];
+	let behavior = lock_order::late(lease.tx(), LockResource::AuthorizationRunOutputs, &keys);
 	let output_rows = lock_order::query_all(
 		lease.tx().as_mut(),
 		LockResource::AuthorizationRunOutputs,
-		vec![LockKey::All],
+		keys,
 		LockMode::Share,
-		None,
+		behavior,
 		Query::select()
 			.columns(["resource_kind", "resource_id"].map(Alias::new))
 			.from(Alias::new("authorization_run_outputs"))
@@ -143,12 +148,14 @@ pub(crate) async fn input(
 		None,
 	)
 	.await?;
+	let keys = vec![LockKey::Uuid(*id)];
+	let behavior = lock_order::late(lease.tx(), LockResource::TaskExecutions, &keys);
 	let run: Run = lock_order::queries::query_one_record(
 		lease.tx().as_mut(),
 		LockResource::TaskExecutions,
-		vec![LockKey::Uuid(*id)],
+		keys,
 		LockMode::Share,
-		None,
+		behavior,
 		run_query,
 	)
 	.await?;
@@ -174,9 +181,7 @@ pub(crate) async fn input(
 	}
 	remaining -= tasks.len();
 	journal.insert("observed_tasks".into(), serde_json::to_value(tasks)?);
-	// Counts are shared across collections. Lock strictly in DAG rank order:
-	// authorization_run_outputs (1100, locked above) -> run_inputs (1870) ->
-	// human_requests (2010) -> invocations (3250).
+	// Counts are shared across collections.
 	let table_specs = [
 		(
 			"run_inputs",
@@ -224,12 +229,14 @@ pub(crate) async fn input(
 		if table == "run_inputs" {
 			query.and_where(Expr::col("seq").lte(run.observed_input_seq));
 		}
+		let keys = vec![LockKey::All];
+		let behavior = lock_order::late(lease.tx(), resource, &keys);
 		let rows = lock_order::query_all(
 			lease.tx().as_mut(),
 			resource,
-			vec![LockKey::All],
+			keys,
 			LockMode::Share,
-			None,
+			behavior,
 			query,
 			None,
 			None,
@@ -368,12 +375,14 @@ pub(super) async fn require_deliverable_source(
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(run)))
 		.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)));
+	let keys = vec![LockKey::Uuid(run)];
+	let behavior = lock_order::late(lease.tx(), LockResource::TaskExecutions, &keys);
 	let record: Run = lock_order::queries::query_optional_record(
 		lease.tx().as_mut(),
 		LockResource::TaskExecutions,
-		vec![LockKey::Uuid(run)],
+		keys,
 		LockMode::KeyShare,
-		None,
+		behavior,
 		run_query,
 	)
 	.await?
@@ -407,7 +416,7 @@ pub(super) async fn human_response(
 	let record: aidash_domain::HumanRequest = lock_order::queries::gateway_select_optional(
 		lease.tx(),
 		hr_query,
-		GatewayLock::HumanResponse { id, thread },
+		GatewayLock::HumanResponse { id, thread }.late(),
 	)
 	.await?
 	.map(|row| <aidash_domain::HumanRequest as crate::database::Record>::decode(&row))

@@ -234,9 +234,11 @@ pub(crate) async fn mutate(
 		changes: changes.to_vec(),
 	};
 	repository::lock_thread(lease, mutation.bank.thread, true).await?;
+	let held = memory::hold_mutation(lease, &mutation, None).await?;
 	memory::scope(store, lease, &mutation.bank, "memory.write").await?;
 	memory::bank_provider(lease, &mutation.bank, &mutation.provider).await?;
 	let policy = memory::policy(lease, &mutation.bank.tenant, &mutation.provider).await?;
+	let projection = held.preload_projection(lease, &mutation, &policy).await?;
 	let builtin = mutation.provider.id
 		== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
 		&& mutation.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION;
@@ -269,7 +271,7 @@ pub(crate) async fn mutate(
 		}
 	}
 	memory::validate_direct_mutation(lease, &mutation, &policy).await?;
-	repository::mutate_by_agent(lease, &mutation, &policy.bounds).await
+	repository::mutate_by_agent(lease, &mutation, &policy.bounds, projection).await
 }
 
 #[cfg(test)]

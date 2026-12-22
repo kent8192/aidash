@@ -74,7 +74,7 @@ impl SemanticDisclosureScope for Disclosure<'_, '_> {
 			let row = crate::database::lock_order::queries::gateway_select_optional(
 				self.lease.tx(),
 				query,
-				crate::database::lock_order::GatewayLock::Message { id, thread },
+				crate::database::lock_order::GatewayLock::Message { id, thread }.late(),
 			)
 			.await?
 			.map(|row| <Message as crate::database::Record>::decode(&row))

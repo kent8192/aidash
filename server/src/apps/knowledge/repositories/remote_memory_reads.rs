@@ -292,12 +292,17 @@ async fn invalidate_receipts_in(
 		.from(Alias::new("semantic_remote_operations"))
 		.and_where(scope.clone())
 		.order_by(Alias::new("id"), Order::Asc);
+	// A Node purge calls this once for every source, so the later calls come
+	// after rows of this and of higher tables.
+	let resource = crate::database::lock_order::LockResource::SemanticRemoteOperations;
+	let keys = vec![crate::database::lock_order::LockKey::All];
+	let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
 	crate::database::lock_order::query_all(
 		&mut *tx,
-		crate::database::lock_order::LockResource::SemanticRemoteOperations,
-		vec![crate::database::lock_order::LockKey::All],
+		resource,
+		keys,
 		crate::database::lock_order::LockMode::Update,
-		None,
+		behavior,
 		lock_query,
 		None,
 		Some("id"),
@@ -559,7 +564,7 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 		crate::database::lock_order::queries::gateway_select_optional(
 			&mut access.tx,
 			grant_query,
-			crate::database::lock_order::GatewayLock::RemoteGrant(grant),
+			crate::database::lock_order::GatewayLock::RemoteGrant(grant).late(),
 		)
 		.await?
 		.map(|row| row.try_get("semantic"))

@@ -38,7 +38,6 @@ pub(crate) async fn issue(
 	.fetch_optional(&mut **lease.tx())
 	.await?;
 	if existing.is_none() {
-		units::authorize(lease, template, "memory.participant.create").await?;
 		let principal = lease.saved()?["subject"]
 			.as_str()
 			.ok_or(Error::Forbidden)?
@@ -80,6 +79,10 @@ pub(crate) async fn issue(
 			},
 		)
 		.await?;
+		// The new identity is taken before the template's, whichever is smaller:
+		// `lock_selection` holds a smaller template already. A refusal here rolls
+		// the insertion back.
+		units::authorize(lease, template, "memory.participant.create").await?;
 		if inserted == 1 {
 			native_memory::bank_id(lease, &bank, true).await?;
 			bank_settings::ensure(lease, &bank, provider).await?;

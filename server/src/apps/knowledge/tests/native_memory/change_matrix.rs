@@ -124,6 +124,89 @@ async fn every_unit_change_takes_a_new_revision_regardless_of_its_shape(
 	}
 }
 
+/// A batch names its Units in any order, and a fact may depend on a Unit with a
+/// larger ID. The write takes the rows in lock order whatever the caller chose.
+#[rstest]
+#[tokio::test]
+async fn a_batch_deletes_units_in_any_order_with_their_dependents(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let actor = administrator(&store).await;
+	let agent = reference("a");
+	let bank =
+		memory::create_participant(&store, &actor, thread, memory::CreateParticipant { agent })
+			.await
+			.unwrap()
+			.bank;
+	let mut ids = [(); 3].map(|()| Uuid::now_v7());
+	ids.sort_unstable();
+	let [dependent, low, high] = ids;
+	let derived = Content {
+		evidence: vec![Evidence::Unit {
+			bank: bank.clone(),
+			id: high,
+			revision: 1,
+		}],
+		..content("Deployments leave from a reviewed branch.")
+	};
+	for (id, content) in [
+		(high, content("Deploy from the release branch only.")),
+		(low, content("Tag every release.")),
+		(dependent, derived),
+	] {
+		memory::mutate(&store, &actor, mutation(&bank, Change::Add { id, content }))
+			.await
+			.unwrap();
+	}
+
+	let written = memory::mutate(
+		&store,
+		&actor,
+		Mutation {
+			changes: [high, low]
+				.map(|id| Change::Delete {
+					id,
+					expected_revision: 1,
+				})
+				.into(),
+			..mutation(
+				&bank,
+				Change::Delete {
+					id: high,
+					expected_revision: 1,
+				},
+			)
+		},
+	)
+	.await
+	.unwrap();
+
+	let mut deleted: Vec<_> = written
+		.iter()
+		.filter(|unit| unit.deleted)
+		.map(|unit| unit.id)
+		.collect();
+	deleted.sort_unstable();
+	assert_eq!(deleted, [low, high]);
+	let visible = memory::list(
+		&store,
+		&actor,
+		memory::ReadBank {
+			provider: builtin_memory(),
+			bank,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(
+		visible.iter().all(|unit| unit.id == dependent),
+		"{visible:?}"
+	);
+}
+
 /// A stale observed revision is rejected by compare-and-set: the caller cannot
 /// override another writer's change by restating the revision it last saw.
 /// Readers of revision 1 are forgiven by Built-in Memory, not fenced (#852

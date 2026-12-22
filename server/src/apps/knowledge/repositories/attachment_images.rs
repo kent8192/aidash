@@ -312,7 +312,7 @@ pub(crate) async fn enqueue(
 	// embedding call in progress, which holds the same shared lock. Admissions
 	// against the image limit serialize on their own short advisory lock.
 	let Some(index) =
-		crate::apps::knowledge::models::SemanticIndexe::locked(&mut **lease.tx(), thread, false)
+		crate::apps::knowledge::models::SemanticIndexe::locked_late(lease.tx(), thread, false)
 			.await?
 	else {
 		return Ok(0);
@@ -482,7 +482,7 @@ pub(crate) async fn backfill(lease: &mut Lease<'_>, thread: Uuid, max_images: us
 		return Ok(());
 	}
 	let enabled =
-		crate::apps::knowledge::models::SemanticIndexe::locked(&mut **lease.tx(), thread, false)
+		crate::apps::knowledge::models::SemanticIndexe::locked_late(lease.tx(), thread, false)
 			.await?
 			.map(|index| serde_json::from_value::<IndexingSpec>(index.spec))
 			.transpose()?
@@ -533,7 +533,7 @@ pub(crate) async fn backfill(lease: &mut Lease<'_>, thread: Uuid, max_images: us
 /// Retire the entry of a deleted image with its attachment (#622 decision 11).
 pub(crate) async fn retire(lease: &mut Lease<'_>, thread: Uuid, attachment: Uuid) -> Result<()> {
 	let Some(index) =
-		crate::apps::knowledge::models::SemanticIndexe::locked(&mut **lease.tx(), thread, false)
+		crate::apps::knowledge::models::SemanticIndexe::locked_late(lease.tx(), thread, false)
 			.await?
 	else {
 		return Ok(());

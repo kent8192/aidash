@@ -8,8 +8,9 @@ use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
 pub(crate) use queries::{
 	GatewayLock, execute_checked_insert_for, execute_fresh_row_returning_optional,
-	execute_insert_for, execute_update_returning_optional, gateway_found, gateway_rows,
-	lock_event_keys, locked_ids,
+	execute_insert_for, execute_insert_returning_optional, execute_ordered_update,
+	execute_row_update, execute_table_dml, execute_update_returning_optional, gateway_found,
+	gateway_found_late, gateway_rows, lock_event_keys, locked_ids,
 };
 pub use queries::{
 	advisory_xact, advisory_xact_shared, execute_delete_for, execute_fresh_row,
@@ -263,6 +264,23 @@ pub(crate) fn below_high_water(
 	}
 }
 
+/// ADR 0231 section 1.8 for a row that only its caller's earlier reads could
+/// name. `None` keeps the ordinary wait: every key is held already or follows
+/// what this transaction holds. `Some` asks for a refusal instead of a wait,
+/// because one key precedes a lock held now. The owner then gets `55P03`, rolls
+/// back and starts over, so no caller may turn that error into a result.
+///
+/// Take a known row at its rank instead. This is not a way around the order.
+pub(crate) fn late(
+	tx: &mut Transaction,
+	resource: LockResource,
+	keys: &[LockKey],
+) -> Option<NonBlocking> {
+	tx.lock_tracker()
+		.history
+		.late(keys.iter().map(|key| (resource, key)))
+}
+
 /// Nonwaiting checks performed by the event gateway and statement trigger
 /// in 0305_event_publication.sql. Neither takes the publication sequence.
 pub(crate) enum LateGuard {
@@ -292,6 +310,38 @@ pub(crate) struct LockedTx<'tx, R> {
 	tx: &'tx mut Transaction,
 	rank: PhantomData<R>,
 }
+/// [`late`] for a caller that has only the erased executor of its transaction.
+pub(crate) async fn late_in(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: &[LockKey],
+) -> Result<Option<NonBlocking>> {
+	late_entries(tx, keys.iter().map(|key| (resource, key.clone())).collect()).await
+}
+
+async fn late_entries(
+	tx: &mut dyn TransactionExecutor,
+	entries: Vec<(LockResource, LockKey)>,
+) -> Result<Option<NonBlocking>> {
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let answer = Arc::new(std::sync::OnceLock::new());
+	let question = Question {
+		entries,
+		answer: answer.clone(),
+	};
+	// The statement never reaches PostgreSQL: the tracker answers for it.
+	let unsent = Query::select()
+		.expr(Expr::value(1))
+		.to_string(PostgresQueryBuilder);
+	QUESTION
+		.scope(
+			RefCell::new(Some(question)),
+			tx.fetch_optional(&unsent, vec![]),
+		)
+		.await?;
+	answer.get().copied().ok_or(Error::LockOrderViolation)
+}
+
 impl Transaction {
 	pub(crate) fn lock_scope(&mut self) -> LockedTx<'_, Start> {
 		LockedTx {
@@ -358,6 +408,27 @@ impl<'tx, R: Level> LockedTx<'tx, R> {
 // transaction state, and is consumed before polling the driver.
 tokio::task_local! {
 	static REQUEST: RefCell<Option<Request>>;
+}
+tokio::task_local! {
+	static QUESTION: RefCell<Option<Question>>;
+}
+/// What [`late_in`] asks the tracker behind an erased executor. The executor
+/// answers it and sends no statement.
+pub(super) struct Question {
+	entries: Vec<(LockResource, LockKey)>,
+	answer: Arc<std::sync::OnceLock<Option<NonBlocking>>>,
+}
+impl Question {
+	pub(super) fn answer(self, history: &History) {
+		let behavior = history.late(self.entries.iter().map(|(resource, key)| (*resource, key)));
+		let _ = self.answer.set(behavior);
+	}
+}
+pub(super) fn question() -> Option<Question> {
+	QUESTION
+		.try_with(|slot| slot.borrow_mut().take())
+		.ok()
+		.flatten()
 }
 pub(super) fn pending() -> Option<Request> {
 	REQUEST
@@ -484,6 +555,34 @@ impl History {
 			.rev()
 			.find(|(key, _)| !self.created.contains(*key))
 			.map(|((res, key), _)| (res, key))
+	}
+
+	/// The same order `Tracker::check` enforces for a waiting request.
+	fn late<'a>(
+		&self,
+		entries: impl IntoIterator<Item = (LockResource, &'a LockKey)>,
+	) -> Option<NonBlocking> {
+		let mut high = self
+			.last_committed()
+			.map(|(resource, key)| (*resource, key.clone()));
+		for (resource, key) in entries {
+			let pair = (resource, key.clone());
+			if self.held.contains_key(&pair) || self.created.contains(&pair) {
+				continue;
+			}
+			let follows = high.as_ref().is_none_or(|last| {
+				if matches!(key, LockKey::All) {
+					last.0 < resource
+				} else {
+					*last < pair
+				}
+			});
+			if !follows {
+				return Some(NonBlocking::Nowait);
+			}
+			high = Some(pair);
+		}
+		None
 	}
 }
 

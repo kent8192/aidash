@@ -58,19 +58,76 @@ pub(crate) async fn get_by_id(lease: &mut Lease<'_>, id: uuid::Uuid) -> Result<O
 	lock_order::queries::gateway_select_optional(
 		lease.tx(),
 		settings,
-		GatewayLock::BankSettings(id),
+		GatewayLock::BankSettings(id).late(),
 	)
 	.await?
-	.map(|row| -> Result<Settings> {
-		Ok(Settings {
-			provider: EntityRef {
-				id: row.try_get("provider_id")?,
-				version: row.try_get("provider_version")?,
-			},
-			revision: row.try_get("revision")?,
-		})
-	})
+	.map(settings_of)
 	.transpose()
+}
+
+/// Take a bank's settings for update, waiting for a reader. Only a caller that
+/// changes the settings, or finds the bank without any, needs this.
+pub(crate) async fn lock_for_update(
+	lease: &mut Lease<'_>,
+	bank: uuid::Uuid,
+) -> Result<Option<Settings>> {
+	let mut query = Query::select();
+	query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_bank_settings"))
+		.and_where(Expr::col("bank_id").eq(Expr::value(bank)));
+	let keys = vec![LockKey::Uuid(bank)];
+	let behavior = lock_order::late(lease.tx(), LockResource::MemoryBankSettings, &keys);
+	lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::MemoryBankSettings,
+		keys,
+		LockMode::Update,
+		behavior,
+		query,
+		None,
+	)
+	.await?
+	.map(settings_of)
+	.transpose()
+}
+
+fn settings_of(row: native::Row) -> Result<Settings> {
+	Ok(Settings {
+		provider: EntityRef {
+			id: row.try_get("provider_id")?,
+			version: row.try_get("provider_version")?,
+		},
+		revision: row.try_get("revision")?,
+	})
+}
+
+/// Whether the bank's first settings are still to be written. A share lock on
+/// the missing row would have to be strengthened to write them.
+pub(crate) async fn is_unset(lease: &mut Lease<'_>, bank: uuid::Uuid) -> Result<bool> {
+	Ok(native::query(
+		&Query::select()
+			.column(Alias::new("bank_id"))
+			.from(Alias::new("memory_bank_settings"))
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.is_none())
+}
+
+/// Take what a policy change writes before anything authorizes it, because an
+/// authorization shares the settings and the bank.
+pub(crate) async fn claim_for_change(lease: &mut Lease<'_>, bank: &Bank) -> Result<()> {
+	let Some(id) = bank_id(lease, bank, false).await? else {
+		return Ok(());
+	};
+	lock_for_update(lease, id).await?;
+	lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(lease.tx(), id)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	super::memory_decay::lock_for_update(lease, id).await
 }
 
 /// Acquire `memory_bank_settings` for `Update` without waiting (`SKIP LOCKED`),
@@ -94,15 +151,7 @@ pub(crate) async fn try_lock_for_update_skip_locked(
 		None,
 	)
 	.await?
-	.map(|row| -> Result<Settings> {
-		Ok(Settings {
-			provider: EntityRef {
-				id: row.try_get("provider_id")?,
-				version: row.try_get("provider_version")?,
-			},
-			revision: row.try_get("revision")?,
-		})
-	})
+	.map(settings_of)
 	.transpose()
 }
 
@@ -165,6 +214,12 @@ pub(crate) async fn ensure(
 	bank: &Bank,
 	provider: &EntityRef,
 ) -> Result<Settings> {
+	if let Some(id) = bank_id(lease, bank, false).await?
+		&& !lock_order::is_created(lease.tx(), LockResource::MemoryBanks, &LockKey::Uuid(id))
+		&& is_unset(lease, id).await?
+	{
+		lock_for_update(lease, id).await?;
+	}
 	if let Some(settings) = get(lease, bank).await? {
 		if settings.provider != *provider {
 			return Err(Error::Conflict(
@@ -208,33 +263,7 @@ pub(crate) async fn prepare_set(
 		lock_order::is_created(lease.tx(), LockResource::MemoryBanks, &LockKey::Uuid(id))
 	});
 	let current = match existing_id {
-		Some(id) if !fresh_bank => {
-			let mut query = Query::select();
-			query
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("memory_bank_settings"))
-				.and_where(Expr::col("bank_id").eq(Expr::value(id)));
-			lock_order::query_optional(
-				lease.tx().as_mut(),
-				LockResource::MemoryBankSettings,
-				vec![LockKey::Uuid(id)],
-				LockMode::Update,
-				None,
-				query,
-				None,
-			)
-			.await?
-			.map(|row| -> Result<Settings> {
-				Ok(Settings {
-					provider: EntityRef {
-						id: row.try_get("provider_id")?,
-						version: row.try_get("provider_version")?,
-					},
-					revision: row.try_get("revision")?,
-				})
-			})
-			.transpose()?
-		}
+		Some(id) if !fresh_bank => lock_for_update(lease, id).await?,
 		_ => None,
 	};
 	if expected < 0 || current.as_ref().map_or(0, |c| c.revision) != expected {
@@ -340,7 +369,7 @@ pub(crate) async fn apply_set(lease: &mut Lease<'_>, prepared: PreparedSet) -> R
 	// Rejection rolls back both settings and any participant update in this lease.
 	if let Some(role) = &policy.embedding {
 		let index =
-			crate::semantic::models::SemanticIndexe::locked(&mut **lease.tx(), bank.thread, false)
+			crate::semantic::models::SemanticIndexe::locked_late(lease.tx(), bank.thread, false)
 				.await?
 				.ok_or_else(|| {
 					Error::Conflict("memory banks require an enabled Thread index".into())
@@ -480,12 +509,16 @@ pub(crate) async fn apply_set(lease: &mut Lease<'_>, prepared: PreparedSet) -> R
 					.and_where(Expr::col("key").is_in(keys))
 					.and_where(Expr::col("deleted").eq(false))
 					.order_by(Alias::new("id"), reinhardt::query::Order::Asc);
+				let entry_keys: Vec<LockKey> =
+					sorted_units.iter().copied().map(LockKey::Uuid).collect();
+				let behavior =
+					lock_order::late(lease.tx(), LockResource::SemanticEntries, &entry_keys);
 				let locked_entries = lock_order::query_all(
 					lease.tx().as_mut(),
 					LockResource::SemanticEntries,
-					sorted_units.iter().copied().map(LockKey::Uuid).collect(),
+					entry_keys,
 					LockMode::Update,
-					None,
+					behavior,
 					select_entries,
 					None,
 					Some("id"),

@@ -235,6 +235,7 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 			authority: &reader_authority,
 			run: None,
 			duty: None,
+			sources: vec![],
 		};
 		let mut lease = claimed.read().await?;
 		let listed = repository::list(&mut lease, &reader_bank, 32, 32).await?;
@@ -365,8 +366,21 @@ async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database:
 		authority: &authority,
 		run: None,
 		duty: None,
+		sources: vec![],
 	};
-	let mut lease = claimed.write().await.unwrap();
+	let added = fixture::with_provenance(
+		&store,
+		fixture::mutation(
+			&bank,
+			aidash_domain::memory::Change::Add {
+				id: Uuid::now_v7(),
+				content: fixture::content("a learned fact"),
+			},
+		),
+	)
+	.await;
+	let mut lease = claimed.write_for_work().await.unwrap();
+	lock_order::set_production(lease.tx(), true);
 	assert!(lock_order::is_held(
 		lease.tx(),
 		LockResource::Threads,
@@ -383,8 +397,27 @@ async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database:
 		lease.tx(),
 		LockResource::MemoryBanks,
 		&LockKey::Uuid(bank_id),
-		LockMode::Share,
+		LockMode::Update,
 	));
+	// The write phase really saves a Unit, then holds its claim to the commit.
+	let saved = repository::mutate(&mut lease, &added, &policy.bounds)
+		.await
+		.unwrap();
+	assert_eq!(saved.len(), 1);
+	let superseded = Claimed {
+		claim: Uuid::now_v7(),
+		sources: vec![],
+		..claimed
+	};
+	assert!(matches!(
+		superseded.confirm(&mut lease).await,
+		Err(Error::Conflict(_))
+	));
+	let claimed = Claimed {
+		claim,
+		..superseded
+	};
+	claimed.confirm(&mut lease).await.unwrap();
 	assert!(lock_order::is_held(
 		lease.tx(),
 		LockResource::MemoryEngineJobs,
@@ -393,7 +426,6 @@ async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database:
 	));
 	// A subsequent blocking lock on `memory_bank_settings` after
 	// `memory_engine_jobs` (rank 3070 > 2650) must be rejected and poison the tx.
-	lock_order::set_production(lease.tx(), true);
 	let mut late_settings = Query::select();
 	late_settings
 		.column(Alias::new("bank_id"))

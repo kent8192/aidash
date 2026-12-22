@@ -18,8 +18,8 @@ pub(crate) async fn reindex(
 ) -> Result<Vec<Unit>> {
 	candidates::human(lease)?;
 	units::authorize(lease, &input.bank, "memory.read").await?;
-	let index = crate::apps::knowledge::models::SemanticIndexe::locked(
-		&mut **lease.tx(),
+	let index = crate::apps::knowledge::models::SemanticIndexe::locked_late(
+		lease.tx(),
 		input.bank.thread,
 		true,
 	)

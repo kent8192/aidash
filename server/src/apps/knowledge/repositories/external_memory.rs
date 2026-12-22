@@ -139,7 +139,7 @@ async fn require_connection(
 	let row = lock_order::queries::gateway_select_optional(
 		&mut access.tx,
 		query,
-		GatewayLock::OauthConnection(id),
+		GatewayLock::OauthConnection(id).late(),
 	)
 	.await?
 	.ok_or(Error::Forbidden)?;
@@ -232,7 +232,7 @@ pub(super) async fn source(
 	let invocation = lock_order::queries::gateway_select_optional(
 		lease.tx(),
 		inv_query,
-		GatewayLock::ExternalInvocation(key.to_owned()),
+		GatewayLock::ExternalInvocation(key.to_owned()).late(),
 	)
 	.await?
 	.ok_or_else(|| Error::Conflict("memory external source removed".into()))?;

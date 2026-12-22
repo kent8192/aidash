@@ -602,6 +602,11 @@ impl TransactionExecutor for Remembering {
 		)
 	}
 	async fn fetch_optional(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<Option<Row>> {
+		if let Some(question) = lock_order::question() {
+			self.ensure_usable().map_err(framework)?;
+			question.answer(&self.order.history);
+			return Ok(None);
+		}
 		let request = lock_order::pending();
 		if let Some(request) = &request {
 			self.ensure_usable().map_err(framework)?;

@@ -122,6 +122,9 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 			if current.provider != provider {
 				return Ok(());
 			}
+			// This pass deletes Units it first reads, so it takes the bank and
+			// their projections for update before any of them.
+			repository::claim_bank_by_id(&mut lease, id).await?;
 			let policy =
 				crate::semantic::native_memory::policy(&mut lease, &bank.tenant, &provider).await?;
 			let now = Utc::now();
@@ -138,7 +141,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 			{
 				let expired = native::query(
 					&Query::select()
-						.column(Alias::new("id"))
+						.columns(["id", "revision"].map(Alias::new))
 						.from(Alias::new("memory_units"))
 						.and_where(Expr::col("bank_id").eq(Expr::value(id)))
 						.and_where(Expr::col("deleted").eq(false))
@@ -149,10 +152,27 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 				)
 				.fetch_all(&mut **lease.tx())
 				.await?;
+				let mut mutation = Mutation {
+					operation_id: uuid::Uuid::now_v7(),
+					provider: provider.clone(),
+					bank: bank.clone(),
+					changes: expired
+						.iter()
+						.map(|item| {
+							Ok(Change::Delete {
+								id: item.try_get("id")?,
+								expected_revision: item.try_get("revision")?,
+							})
+						})
+						.collect::<Result<_>>()?,
+				};
+				let projection =
+					repository::preload_projection(&mut lease, Some(id), &mutation, &policy, false)
+						.await?;
 				let jobs = repairs::pending(&mut lease, id, &provider, &policy).await?;
 				let mut changes = Vec::new();
-				for item in expired {
-					let unit = units::load(&mut lease, item.try_get("id")?, false)
+				for change in &mutation.changes {
+					let unit = units::load(&mut lease, change.id(), true)
 						.await?
 						.ok_or(Error::Forbidden)?;
 					let aged = retention
@@ -170,15 +190,14 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 					}
 				}
 				if !changes.is_empty() {
-					repository::mutate(
+					mutation.changes = changes;
+					repository::mutate_with_receipt(
 						&mut lease,
-						&Mutation {
-							operation_id: uuid::Uuid::now_v7(),
-							provider: provider.clone(),
-							bank: bank.clone(),
-							changes,
-						},
+						&mutation,
 						&policy.bounds,
+						None,
+						None,
+						projection,
 					)
 					.await?;
 				}

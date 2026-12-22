@@ -507,7 +507,9 @@ async fn prelock_reads_context(
 	std::collections::BTreeMap<String, (aidash_domain::memory::SharingScope, i64)>,
 )> {
 	use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
-	const MAX_PRELOCK_UNITS: usize = 4096;
+	// A page of the discovery, never a limit on it: a Unit left out here would
+	// be taken for a withdrawn source. Tests page after two Units.
+	const UNITS_PER_QUERY: usize = if cfg!(test) { 2 } else { 1024 };
 	let run = metadata.id;
 	let mut unit_banks = std::collections::BTreeMap::<Uuid, Uuid>::new();
 	let mut bank_ids = std::collections::BTreeSet::<Uuid>::new();
@@ -560,18 +562,15 @@ async fn prelock_reads_context(
 				.extend(references.evidence);
 		}
 	}
-	while !frontier.is_empty() && discovered.len() < MAX_PRELOCK_UNITS {
-		let remaining = MAX_PRELOCK_UNITS.saturating_sub(discovered.len());
+	loop {
 		let mut batch = Vec::new();
-		for id in frontier {
-			if batch.len() >= remaining {
-				break;
-			}
+		while batch.len() < UNITS_PER_QUERY
+			&& let Some(id) = frontier.pop_first()
+		{
 			if discovered.insert(id) {
 				batch.push(id);
 			}
 		}
-		frontier = std::collections::BTreeSet::new();
 		if batch.is_empty() {
 			break;
 		}
@@ -640,20 +639,24 @@ async fn prelock_reads_context(
 			.from(Alias::new("tenants"))
 			.and_where(Expr::col("name").eq(tenant.as_str()));
 		if direct_tenant {
+			let keys = vec![LockKey::Text(tenant.clone())];
+			let behavior = lock_order::late(lease.tx(), LockResource::Tenants, &keys);
 			let _ = lock_order::query_optional(
 				lease.tx().as_mut(),
 				LockResource::Tenants,
-				vec![LockKey::Text(tenant.clone())],
+				keys,
 				LockMode::KeyShare,
-				None,
+				behavior,
 				query,
 				None,
 			)
 			.await?;
 		} else {
-			let _ =
-				lock_order::gateway_found(lease.tx().as_mut(), GatewayLock::Tenant(tenant.clone()))
-					.await?;
+			let _ = lock_order::gateway_found_late(
+				lease.tx().as_mut(),
+				GatewayLock::Tenant(tenant.clone()),
+			)
+			.await?;
 		}
 	}
 	for tid in &threads {
@@ -674,7 +677,7 @@ async fn prelock_reads_context(
 		let _ = lock_order::queries::gateway_select_optional(
 			lease.tx(),
 			query,
-			GatewayLock::SourceThread(*tid),
+			GatewayLock::SourceThread(*tid).late(),
 		)
 		.await?;
 	}
@@ -689,23 +692,25 @@ async fn prelock_reads_context(
 			.column(Alias::new("owner_subject"))
 			.from(Alias::new("authorization_threads"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(metadata.thread_id)));
+		let keys = vec![LockKey::Uuid(metadata.thread_id)];
+		let behavior = lock_order::late(lease.tx(), LockResource::AuthorizationThreads, &keys);
 		let _ = lock_order::query_optional(
 			lease.tx().as_mut(),
 			LockResource::AuthorizationThreads,
-			vec![LockKey::Uuid(metadata.thread_id)],
+			keys,
 			LockMode::Share,
-			None,
+			behavior,
 			auth_only,
 			None,
 		)
 		.await?;
 	}
 	let mut binding_runs =
-		units::prelock_evidence_sources_batch(lease, &evidence_by_thread, Some(run)).await?;
+		units::prelock_evidence_sources_batch(lease, &evidence_by_thread, Some(run), None).await?;
 	binding_runs.insert(run);
 	let mut tenant_scopes = std::collections::BTreeMap::new();
 	for tenant in &tenants {
-		let pair = super::sharing::lock_scope(lease.tx().as_mut(), tenant, direct_tenant).await?;
+		let pair = super::sharing::lock_scope(lease.tx(), tenant, direct_tenant).await?;
 		tenant_scopes.insert(tenant.clone(), pair);
 	}
 	let mut settings_by_bank =
@@ -724,7 +729,7 @@ async fn prelock_reads_context(
 		if let Some(row) = lock_order::queries::gateway_select_optional(
 			lease.tx(),
 			bank_query,
-			GatewayLock::Bank(bank_id),
+			GatewayLock::Bank(bank_id).late(),
 		)
 		.await?
 		{
@@ -1812,7 +1817,7 @@ async fn prelock_run_evidence(
 			by_thread.entry(thread).or_default().extend(evidence);
 		}
 	}
-	let binding_runs = units::prelock_evidence_sources_batch(lease, &by_thread, None).await?;
+	let binding_runs = units::prelock_evidence_sources_batch(lease, &by_thread, None, None).await?;
 	for &bank_id in &bank_ids {
 		let _ = super::bank_settings::get_by_id(lease, bank_id).await?;
 	}
@@ -1825,7 +1830,7 @@ async fn prelock_run_evidence(
 		let _ = crate::database::lock_order::queries::gateway_select_optional(
 			lease.tx(),
 			bank_query,
-			crate::database::lock_order::GatewayLock::Bank(bank_id),
+			crate::database::lock_order::GatewayLock::Bank(bank_id).late(),
 		)
 		.await?;
 	}

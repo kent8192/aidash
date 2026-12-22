@@ -1,5 +1,6 @@
 //! Live authority and source revisions are held through all four recall arms and delivery.
 use super::{access::Lease, candidates, native_memory as repository, units};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::semantic::services::{memory_models::Models, native_memory as service};
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::ports::{VectorIndex, memory::*};
@@ -155,34 +156,20 @@ impl Scope<'_, '_> {
 		let bank_id = repository::bank_id(self.lease, bank, false)
 			.await?
 			.ok_or(Error::Forbidden)?;
-		// Lock authorization_bundles (140) before memory_banks (2660).
-		let mut authority_query = Query::select();
-		authority_query
-			.column(Alias::new("revision"))
-			.from(Alias::new("authorization_bundles"))
-			.and_where(Expr::col("tenant").eq(bank.tenant.as_str()));
-		let authority: Option<i64> = crate::database::lock_order::scalar_optional(
-			self.lease.tx().as_mut(),
-			crate::database::lock_order::LockResource::AuthorizationBundles,
-			vec![crate::database::lock_order::LockKey::Text(
-				bank.tenant.clone(),
-			)],
-			crate::database::lock_order::LockMode::Share,
-			None,
-			authority_query,
-		)
-		.await?;
+		let authority = self.authority_revision(bank).await?;
 		let mut revision_query = Query::select();
 		revision_query
 			.column(Alias::new("revision"))
 			.from(Alias::new("memory_banks"))
 			.and_where(Expr::col("id").eq(Expr::value(bank_id)));
-		let revision: i64 = crate::database::lock_order::scalar_one(
+		let keys = vec![LockKey::Uuid(bank_id)];
+		let behavior = lock_order::late(self.lease.tx(), LockResource::MemoryBanks, &keys);
+		let revision: i64 = lock_order::scalar_one(
 			self.lease.tx().as_mut(),
-			crate::database::lock_order::LockResource::MemoryBanks,
-			vec![crate::database::lock_order::LockKey::Uuid(bank_id)],
-			crate::database::lock_order::LockMode::Share,
-			None,
+			LockResource::MemoryBanks,
+			keys,
+			LockMode::Share,
+			behavior,
 			revision_query,
 		)
 		.await?;
@@ -192,30 +179,33 @@ impl Scope<'_, '_> {
 			self.lease.saved()?,
 		))?)
 	}
+	/// Keep the Tenant's policy revision (140) with what is read under it. The
+	/// bank is usually held already, so this row is never waited for then.
+	async fn authority_revision(&mut self, bank: &Bank) -> Result<Option<i64>> {
+		let mut query = Query::select();
+		query
+			.column(Alias::new("revision"))
+			.from(Alias::new("authorization_bundles"))
+			.and_where(Expr::col("tenant").eq(bank.tenant.as_str()));
+		let keys = vec![LockKey::Text(bank.tenant.clone())];
+		let behavior = lock_order::late(self.lease.tx(), LockResource::AuthorizationBundles, &keys);
+		lock_order::scalar_optional(
+			self.lease.tx().as_mut(),
+			LockResource::AuthorizationBundles,
+			keys,
+			LockMode::Share,
+			behavior,
+			query,
+		)
+		.await
+	}
 	async fn snapshot_mode(
 		&mut self,
 		bank: &Bank,
 		limit: usize,
 		mode: repository::ListMode,
 	) -> aidash_application::Result<Snapshot> {
-		// Pre-lock authorization_bundles (140) before list_mode locks
-		// threads (1560) / bank_settings (2650) / memory_units (2800).
-		let mut authority_query = Query::select();
-		authority_query
-			.column(Alias::new("revision"))
-			.from(Alias::new("authorization_bundles"))
-			.and_where(Expr::col("tenant").eq(bank.tenant.as_str()));
-		let _ = crate::database::lock_order::scalar_optional::<i64>(
-			self.lease.tx().as_mut(),
-			crate::database::lock_order::LockResource::AuthorizationBundles,
-			vec![crate::database::lock_order::LockKey::Text(
-				bank.tenant.clone(),
-			)],
-			crate::database::lock_order::LockMode::Share,
-			None,
-			authority_query,
-		)
-		.await?;
+		self.authority_revision(bank).await?;
 		let units = repository::list_mode(
 			self.lease,
 			bank,
@@ -343,8 +333,8 @@ impl Scope<'_, '_> {
 		if Some(model) != self.models.policy.embedding.as_ref() {
 			return Err(Error::Conflict("memory embedding role changed".into()));
 		}
-		let index = crate::semantic::models::SemanticIndexe::locked(
-			&mut **self.lease.tx(),
+		let index = crate::semantic::models::SemanticIndexe::locked_late(
+			self.lease.tx(),
 			bank.thread,
 			false,
 		)
@@ -359,8 +349,7 @@ impl Scope<'_, '_> {
 		}
 		let mut points = Vec::with_capacity(allowed.len());
 		let mut point_to_unit = std::collections::BTreeMap::new();
-		let sorted_allowed: crate::database::lock_order::SortedIds<Uuid> =
-			allowed.iter().copied().collect();
+		let sorted_allowed: lock_order::SortedIds<Uuid> = allowed.iter().copied().collect();
 		let entry_rows = self.lock_entry_rows(&sorted_allowed).await?;
 		for id in sorted_allowed.iter().copied() {
 			let point = self
@@ -406,8 +395,8 @@ impl Scope<'_, '_> {
 		if !self.models.policy.thread_index_embedding {
 			return Ok(None);
 		}
-		let Some(index) = crate::semantic::models::SemanticIndexe::locked(
-			&mut **self.lease.tx(),
+		let Some(index) = crate::semantic::models::SemanticIndexe::locked_late(
+			self.lease.tx(),
 			bank.thread,
 			false,
 		)
@@ -421,8 +410,7 @@ impl Scope<'_, '_> {
 		}
 		let mut points = Vec::with_capacity(allowed.len());
 		let mut point_to_unit = std::collections::BTreeMap::new();
-		let sorted_allowed: crate::database::lock_order::SortedIds<Uuid> =
-			allowed.iter().copied().collect();
+		let sorted_allowed: lock_order::SortedIds<Uuid> = allowed.iter().copied().collect();
 		let entry_rows = self.lock_entry_rows(&sorted_allowed).await?;
 		for id in sorted_allowed.iter().copied() {
 			if let Some(point) = self
@@ -469,8 +457,8 @@ impl Scope<'_, '_> {
 		if self.phases.is_none() {
 			return Ok(before);
 		}
-		let now = crate::semantic::models::SemanticIndexe::locked(
-			&mut **self.lease.tx(),
+		let now = crate::semantic::models::SemanticIndexe::locked_late(
+			self.lease.tx(),
 			bank.thread,
 			false,
 		)
@@ -483,9 +471,8 @@ impl Scope<'_, '_> {
 	}
 	async fn lock_entry_rows(
 		&mut self,
-		ids: &crate::database::lock_order::SortedIds<Uuid>,
+		ids: &lock_order::SortedIds<Uuid>,
 	) -> Result<std::collections::BTreeMap<Uuid, native::Row>> {
-		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 		let mut map = std::collections::BTreeMap::new();
 		if ids.is_empty() {
 			return Ok(map);
@@ -497,12 +484,14 @@ impl Scope<'_, '_> {
 			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
 			.and_where(Expr::col("deleted").eq(false))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc);
+		let keys: Vec<LockKey> = ids.iter().copied().map(LockKey::Uuid).collect();
+		let behavior = lock_order::late(self.lease.tx(), LockResource::SemanticEntries, &keys);
 		let rows = lock_order::query_all(
 			self.lease.tx().as_mut(),
 			LockResource::SemanticEntries,
-			ids.iter().copied().map(LockKey::Uuid).collect(),
+			keys,
 			LockMode::Share,
-			None,
+			behavior,
 			entry_query,
 			None,
 			Some("id"),

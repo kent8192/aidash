@@ -20,7 +20,7 @@ pub(crate) async fn retained_source(lease: &mut Lease<'_>, id: Uuid) -> Result<(
 	let row = crate::database::lock_order::queries::gateway_select_optional(
 		lease.tx(),
 		query,
-		GatewayLock::Publication(id),
+		GatewayLock::Publication(id).late(),
 	)
 	.await?
 	.ok_or(Error::Forbidden)?;
@@ -36,7 +36,7 @@ pub(crate) async fn source(lease: &mut Lease<'_>, id: Uuid, revision: i64) -> Re
 	let row = crate::database::lock_order::queries::gateway_select_optional(
 		lease.tx(),
 		query,
-		GatewayLock::Publication(id),
+		GatewayLock::Publication(id).late(),
 	)
 	.await?
 	.ok_or(Error::Forbidden)?;
@@ -62,7 +62,7 @@ pub(crate) async fn check(
 	let row = crate::database::lock_order::queries::gateway_select_optional(
 		lease.tx(),
 		query,
-		GatewayLock::Publication(id),
+		GatewayLock::Publication(id).late(),
 	)
 	.await?
 	.ok_or(Error::Forbidden)?;

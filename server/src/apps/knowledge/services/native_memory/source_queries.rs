@@ -60,6 +60,8 @@ async fn run_source_query_once(
 	if !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
+	// The binding below ranks after the Thread its bank belongs to.
+	repository::lock_thread(lease, run.thread_id, false).await?;
 	let binding = bindings::for_run(store, lease, run)
 		.await?
 		.ok_or(Error::Forbidden)?;
@@ -138,6 +140,7 @@ async fn run_source_query_once(
 					provider: &binding.provider,
 					permission: "memory.read",
 					writes: false,
+					sources: &[],
 					policy: &policy,
 				};
 				let candidates = engine
@@ -188,6 +191,7 @@ async fn run_source_query_once(
 				provider: &binding.provider,
 				permission: "memory.read",
 				writes: false,
+				sources: &[],
 				policy: &policy,
 			};
 			let selected = engine

@@ -898,3 +898,30 @@ async fn recorded_file_and_unsourced_support_still_require_the_bank_thread(
 		(None, None)
 	);
 }
+
+/// The recheck reads the recorded Units page by page. A page must keep the rows
+/// of the earlier ones in lock order, whatever order they were recorded in.
+#[rstest]
+#[tokio::test]
+async fn a_run_that_read_more_units_than_a_page_passes_the_recheck(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, thread) = setup_recall(&database, bounds).await;
+	let bank = participant(&store, thread).await;
+	let actor = subject(&store).await;
+	let run = bound_run(&store, &bank, &builtin_memory().id, None).await;
+	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
+	let mut facts = Vec::new();
+	for _ in 0..5 {
+		facts.push(restore_fact(&mut lease, &bank, vec![]).await);
+	}
+	lease.finish(Ok(())).await.unwrap();
+	facts.sort_by_key(|fact| std::cmp::Reverse(fact.id));
+
+	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
+	let recorded = record(&mut lease, run, &facts).await;
+	lease.finish(recorded).await.unwrap();
+	assert_eq!(walk_cause(&store, &actor, thread, run).await, (None, None));
+}

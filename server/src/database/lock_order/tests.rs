@@ -247,6 +247,55 @@ async fn physical_order_and_proof_lifetime(#[future] database: DatabaseFixture) 
 	}
 	assert!(VIOLATIONS.load(Ordering::Relaxed) >= before + 4);
 
+	// A row found late refuses a wait only when it precedes a held lock.
+	let mut holder = pool.begin(&TEST_FIXTURE).await.unwrap();
+	holder
+		.lock_scope()
+		.lock::<First, Update>(ids(&[1]))
+		.await
+		.unwrap();
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let key = |n| LockKey::Uuid(Uuid::from_u128(n));
+	let first = First::RESOURCE;
+	assert_eq!(late(&mut tx, first, &[key(1), key(2)]), None);
+	assert_eq!(
+		late(&mut tx, first, &[key(2), key(1)]),
+		Some(NonBlocking::Nowait)
+	);
+	tx.lock_scope()
+		.lock::<First, Share>(ids(&[2]))
+		.await
+		.unwrap();
+	assert_eq!(late(&mut tx, first, &[key(2), key(3)]), None);
+	assert_eq!(late(&mut tx, Last::RESOURCE, &[LockKey::All]), None);
+	for keys in [&[key(1)], &[LockKey::All]] {
+		assert_eq!(late(&mut tx, first, keys), Some(NonBlocking::Nowait));
+	}
+	// An erased executor of the same transaction gets the same answers.
+	for (resource, key) in [(first, key(1)), (first, key(3)), (Last::RESOURCE, key(1))] {
+		let expected = late(&mut tx, resource, std::slice::from_ref(&key));
+		let erased = late_in(tx.as_mut(), resource, &[key]).await.unwrap();
+		assert_eq!(erased, expected);
+	}
+	assert!(matches!(
+		execute_table_dml(
+			tx.as_mut(),
+			"lock_probe_unranked",
+			"SELECT 1",
+			reinhardt::query::Values(Vec::new()),
+		)
+		.await,
+		Err(Error::Conflict(_))
+	));
+	let behavior = late(&mut tx, first, &[key(1)]);
+	let refused = tx
+		.lock_scope()
+		.try_escalate_nowait::<First, Share>(ids(&[1]), behavior.unwrap())
+		.await;
+	assert!(refused.err().unwrap().has_database_code("55P03"));
+	tx.rollback().await.unwrap();
+	holder.rollback().await.unwrap();
+
 	// PostgreSQL grants a weaker mode on a row the transaction already holds.
 	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
 	tx.lock_scope()

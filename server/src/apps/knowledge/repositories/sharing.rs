@@ -14,79 +14,107 @@ pub(crate) async fn get(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 ) -> Result<(SharingScope, i64)> {
-	read_sharing(tx, tenant, false).await
+	if !lock_order::gateway_found(tx, GatewayLock::Tenant(tenant.to_owned())).await? {
+		return Err(Error::NotFound("tenant".into()));
+	}
+	let mut settings = scope_query(tenant);
+	if !lock_order::gateway_found(tx, GatewayLock::Sharing(tenant.to_owned())).await? {
+		settings.and_where(Expr::value(false));
+	}
+	scope_of(
+		native::query(&settings.to_string(PostgresQueryBuilder))
+			.fetch_optional(tx)
+			.await?,
+	)
 }
 
 pub(crate) async fn for_lease(
 	lease: &mut super::access::Lease<'_>,
 	tenant: &str,
 ) -> Result<(SharingScope, i64)> {
+	lock_tenant(lease.tx(), tenant).await?;
 	let direct = crate::database::gateway_locks::deployment(lease.tx());
-	read_sharing(&mut **lease.tx(), tenant, direct).await
+	lock_scope(lease.tx(), tenant, direct).await
 }
 
-async fn read_sharing(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	direct: bool,
-) -> Result<(SharingScope, i64)> {
-	let mut tenants = Query::select();
-	tenants
+/// Keep the Tenant (rank 160) while its scope is read. A bank's row names it,
+/// so later locks may be held already.
+async fn lock_tenant(tx: &mut native::Transaction, tenant: &str) -> Result<()> {
+	if !crate::database::gateway_locks::deployment(tx) {
+		return if lock_order::gateway_found_late(
+			tx.as_mut(),
+			GatewayLock::Tenant(tenant.to_owned()),
+		)
+		.await?
+		{
+			Ok(())
+		} else {
+			Err(Error::NotFound("tenant".into()))
+		};
+	}
+	let mut query = Query::select();
+	query
 		.column(Alias::new("name"))
 		.from(Alias::new("tenants"))
 		.and_where(Expr::col("name").eq(tenant));
-	if direct {
-		lock_order::query_one(
-			tx,
-			LockResource::Tenants,
-			vec![LockKey::Text(tenant.to_owned())],
-			LockMode::KeyShare,
-			None,
-			tenants,
-		)
-		.await?;
-	} else {
-		if !lock_order::gateway_found(tx, GatewayLock::Tenant(tenant.to_owned())).await? {
-			return Err(Error::NotFound("tenant".into()));
-		}
-		native::query(&tenants.to_string(PostgresQueryBuilder))
-			.fetch_one(&mut *tx)
-			.await?;
-	}
-	lock_scope(tx, tenant, direct).await
+	let keys = vec![LockKey::Text(tenant.to_owned())];
+	let behavior = lock_order::late(tx, LockResource::Tenants, &keys);
+	lock_order::query_one(
+		tx.as_mut(),
+		LockResource::Tenants,
+		keys,
+		LockMode::KeyShare,
+		behavior,
+		query,
+	)
+	.await?;
+	Ok(())
 }
 
 /// Lock and read `memory_tenant_scope` (rank 2640) assuming the caller has
 /// already locked `tenants` (rank 160).
 pub(crate) async fn lock_scope(
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut native::Transaction,
 	tenant: &str,
 	direct: bool,
 ) -> Result<(SharingScope, i64)> {
-	let mut settings = Query::select();
-	settings
-		.columns(["scope", "revision"].map(Alias::new))
-		.from(Alias::new("memory_tenant_scope"))
-		.and_where(Expr::col("tenant").eq(tenant));
+	let mut settings = scope_query(tenant);
 	let row = if direct {
+		let keys = vec![LockKey::Text(tenant.to_owned())];
+		let behavior = lock_order::late(tx, LockResource::MemoryTenantScope, &keys);
 		lock_order::query_optional(
-			tx,
+			tx.as_mut(),
 			LockResource::MemoryTenantScope,
-			vec![LockKey::Text(tenant.to_owned())],
+			keys,
 			LockMode::Share,
-			None,
+			behavior,
 			settings,
 			None,
 		)
 		.await?
 	} else {
-		if !lock_order::gateway_found(tx, GatewayLock::Sharing(tenant.to_owned())).await? {
+		if !lock_order::gateway_found_late(tx.as_mut(), GatewayLock::Sharing(tenant.to_owned()))
+			.await?
+		{
 			settings.and_where(Expr::value(false));
 		}
 		native::query(&settings.to_string(PostgresQueryBuilder))
-			.fetch_optional(tx)
+			.fetch_optional(&mut **tx)
 			.await?
 	};
+	scope_of(row)
+}
+
+fn scope_query(tenant: &str) -> reinhardt::query::SelectStatement {
+	let mut settings = Query::select();
+	settings
+		.columns(["scope", "revision"].map(Alias::new))
+		.from(Alias::new("memory_tenant_scope"))
+		.and_where(Expr::col("tenant").eq(tenant));
+	settings
+}
+
+fn scope_of(row: Option<native::Row>) -> Result<(SharingScope, i64)> {
 	match row {
 		Some(row) => Ok((
 			from_stored(&row.try_get::<String>("scope")?)?,
@@ -239,29 +267,7 @@ impl<'a> Reader<'a> {
 		// AuthorizationThreads (1570) so `for_lease` after `may_read` only
 		// acquires MemoryTenantScope (2640).
 		if !local {
-			if crate::database::gateway_locks::deployment(lease.tx()) {
-				let mut tenants = Query::select();
-				tenants
-					.column(Alias::new("name"))
-					.from(Alias::new("tenants"))
-					.and_where(Expr::col("name").eq(bank.tenant.as_str()));
-				lock_order::query_one(
-					lease.tx().as_mut(),
-					LockResource::Tenants,
-					vec![LockKey::Text(bank.tenant.clone())],
-					LockMode::KeyShare,
-					None,
-					tenants,
-				)
-				.await?;
-			} else if !lock_order::gateway_found(
-				lease.tx().as_mut(),
-				GatewayLock::Tenant(bank.tenant.clone()),
-			)
-			.await?
-			{
-				return Err(Error::NotFound("tenant".into()));
-			}
+			lock_tenant(lease.tx(), &bank.tenant).await?;
 		}
 		let thread_read = may_read(lease, run.thread_id, bank).await?;
 		// Only a shared bank of another Thread can hold a fact without a
