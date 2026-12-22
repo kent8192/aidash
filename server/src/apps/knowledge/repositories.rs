@@ -46,8 +46,6 @@ mod upstream;
 
 pub(crate) mod retrieval;
 
-pub(crate) mod embedding;
-
 pub(crate) mod memory;
 
 pub(crate) mod disclosure;

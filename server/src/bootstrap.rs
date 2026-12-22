@@ -2067,17 +2067,6 @@ pub(crate) fn semantic_retrieval_scope<'a, 'scope>(
 	}
 }
 
-/// HTTP, indexing, and worker embedding share the same current authority lease.
-pub(crate) fn semantic_embedding_scope<'a, 'scope>(
-	store: &Store,
-	lease: &'a mut crate::semantic::service::Lease<'scope>,
-) -> crate::apps::knowledge::repositories::embedding::Embedding<'a, 'scope> {
-	crate::apps::knowledge::repositories::embedding::Embedding {
-		lease,
-		store: store.clone(),
-	}
-}
-
 /// Memory and dependency checks borrow the exact same transaction and authority.
 pub(crate) fn semantic_memory_scope<'a, 'scope>(
 	lease: &'a mut crate::semantic::service::Lease<'scope>,

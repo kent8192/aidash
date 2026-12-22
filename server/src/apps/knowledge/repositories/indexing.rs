@@ -93,15 +93,15 @@ impl embedding::PendingEmbedding for UnitEmbedding {
 }
 
 /// A Unit embedded with its Thread's index embedding. The Tenant's budget
-/// admitted it before the call; the unpriced call is recorded after it,
-/// independently of vector publication.
+/// admits it before the call reserves anything; the unpriced call is recorded
+/// after it, independently of vector publication.
 struct ChargedEmbedding {
+	store: Store,
+	tenant: String,
+	thread: Uuid,
 	call: service::EmbeddingCall,
-	charge: Option<(
-		Store,
-		TenancyScope,
-		crate::apps::identity::repositories::budgets::Charge,
-	)>,
+	/// A switch files the unpriced call itself before dispatch.
+	switching: bool,
 }
 #[async_trait]
 impl embedding::PendingEmbedding for ChargedEmbedding {
@@ -109,13 +109,29 @@ impl embedding::PendingEmbedding for ChargedEmbedding {
 		self: Box<Self>,
 		outside: &mut aidash_application::OutsideTx,
 	) -> Result<Vec<f32>> {
-		let Self { call, charge } = *self;
+		use crate::apps::identity::repositories::budgets;
+		let Self {
+			store,
+			tenant,
+			thread,
+			call,
+			switching,
+		} = *self;
+		let scope = TenancyScope::tenant(&tenant)?;
+		let charge = store
+			.control_pool
+			.atomic_with(outside, &scope, async |tx| {
+				let charge = budgets::thread_charge(tx, &tenant, thread).await?;
+				let (gate, _) = budgets::gate_for(tx, &charge, chrono::Utc::now()).await?;
+				budgets::admit(gate)?;
+				Ok(charge)
+			})
+			.await?;
 		let vector = embedding::PendingEmbedding::embed(Box::new(call), outside).await?;
-		if let Some((store, scope, charge)) = charge {
-			use crate::apps::identity::repositories::budgets;
+		if !switching {
 			store
 				.control_pool
-				.atomic(&scope, async |tx| {
+				.atomic_with(outside, &scope, async |tx| {
 					budgets::record_charge(tx, &charge, None, chrono::Utc::now()).await
 				})
 				.await?;
@@ -710,19 +726,6 @@ impl SemanticIndexingSession for Session<'_> {
 				{
 					return Err(Error::Forbidden.into());
 				}
-				use crate::apps::identity::repositories::budgets;
-				let scope = TenancyScope::tenant(&bank.tenant)?;
-				let charge = self
-					.store
-					.control_pool
-					.atomic(&scope, async |tx| {
-						let charge = budgets::thread_charge(tx, &bank.tenant, thread).await?;
-						let (gate, _) = budgets::gate_for(tx, &charge, chrono::Utc::now()).await?;
-						budgets::admit(gate)?;
-						Ok(charge)
-					})
-					.await?;
-				// A switch already filed the unpriced call before dispatch.
 				let switching = self.replacement.is_some();
 				let call = service::prepare_embedding_input(
 					&self.store,
@@ -735,8 +738,11 @@ impl SemanticIndexingSession for Session<'_> {
 				)
 				.await?;
 				return Ok(Box::new(ChargedEmbedding {
+					store: self.store.clone(),
+					tenant: bank.tenant,
+					thread,
 					call,
-					charge: (!switching).then(|| (self.store.clone(), scope, charge)),
+					switching,
 				}));
 			}
 			let role = policy

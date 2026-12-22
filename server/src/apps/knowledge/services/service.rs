@@ -463,14 +463,13 @@ use aidash_application::{
 	},
 };
 
-enum Allowance {
-	Reserved(Option<Box<dyn EmbeddingAllowance>>),
-	Switch {
-		approved: Approved,
-		repository: std::sync::Arc<dyn GenerationEmbeddingRepository>,
-		thread: Uuid,
-		origin: Origin,
-	},
+/// The generated ancestors that pay for a call, approved under the caller's
+/// lease. Reserving opens a transaction, so it waits until that lease closes.
+struct Allowance {
+	approved: Approved,
+	repository: std::sync::Arc<dyn GenerationEmbeddingRepository>,
+	thread: Uuid,
+	origin: Origin,
 }
 
 impl Allowance {
@@ -478,19 +477,17 @@ impl Allowance {
 		self,
 		input: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> aidash_application::Result<Option<Box<dyn EmbeddingAllowance>>> {
-		match self {
-			Self::Reserved(receipt) => Ok(receipt),
-			Self::Switch {
-				approved,
-				repository,
-				thread,
-				origin,
-			} => Ok(
-				generation::reserve_approved(vec![approved], repository, thread, input, origin)
-					.await?
-					.map(|receipt| Box::new(receipt) as Box<dyn EmbeddingAllowance>),
-			),
-		}
+		let Self {
+			approved,
+			repository,
+			thread,
+			origin,
+		} = self;
+		Ok(
+			generation::reserve_approved(vec![approved], repository, thread, input, origin)
+				.await?
+				.map(|receipt| Box::new(receipt) as Box<dyn EmbeddingAllowance>),
+		)
 	}
 }
 
@@ -502,7 +499,7 @@ pub(crate) struct EmbeddingCall {
 	transport: crate::apps::knowledge::repositories::postgres_vector::Transport,
 	config: EmbeddingConfig,
 	input: OwnedInput,
-	allowance: Allowance,
+	allowance: Option<Allowance>,
 	replacement: Option<crate::apps::knowledge::repositories::paid::Replacement>,
 }
 
@@ -524,7 +521,12 @@ impl aidash_application::ports::semantic::embedding::PendingEmbedding for Embedd
 		crate::apps::knowledge::repositories::paid::run_reserved_index(
 			&store,
 			replacement,
-			allowance.reserve(input),
+			async {
+				match allowance {
+					Some(allowance) => allowance.reserve(input).await,
+					None => Ok(None),
+				}
+			},
 			|dispatch, reservation| async move {
 				transport.embedding.dispatch = dispatch;
 				aidash_application::semantic::embedding::call_input(
@@ -561,8 +563,9 @@ pub(crate) async fn prepare_embedding(
 	.await
 }
 
-/// Validate authority under the caller's lease. A switch reserves its call
-/// only after paid replay and blocking checks, before provider I/O.
+/// Validate the input and its authority under the caller's lease. The call
+/// reserves its allowance after the lease closes, before provider I/O; a switch
+/// does so only after its paid replay and blocking checks.
 pub(crate) async fn prepare_embedding_input(
 	store: &Store,
 	lease: &mut Lease<'_>,
@@ -610,41 +613,25 @@ pub(crate) async fn prepare_embedding_input(
 		};
 		crate::bootstrap::admitted_semantic_transport(store, run, tenant, maintenance)
 	};
-	let allowance = if replacement.is_some() {
-		input.validate(config)?;
-		if let Some(access) = lease.access() {
-			let tenancy = access.tenancy()?;
-			let approved = generation::authorize(
-				&mut crate::bootstrap::generation_embedding_authority_scope(access),
-				store.deployment.as_str(),
-				config,
-			)
-			.await?;
-			match approved {
-				Some(approved) => Allowance::Switch {
-					approved,
-					repository: std::sync::Arc::new(
-						crate::bootstrap::generation_embedding_repository(store, tenancy),
-					),
-					thread,
-					origin,
-				},
-				None => Allowance::Reserved(None),
-			}
-		} else {
-			Allowance::Reserved(None)
-		}
-	} else {
-		Allowance::Reserved(
-			aidash_application::semantic::embedding::reserve_input(
-				&mut crate::bootstrap::semantic_embedding_scope(store, lease),
-				thread,
-				config,
-				input,
-				origin,
-			)
-			.await?,
+	input.validate(config)?;
+	let allowance = if let Some(access) = lease.access() {
+		let tenancy = access.tenancy()?;
+		generation::authorize(
+			&mut crate::bootstrap::generation_embedding_authority_scope(access),
+			store.deployment.as_str(),
+			config,
 		)
+		.await?
+		.map(|approved| Allowance {
+			approved,
+			repository: std::sync::Arc::new(crate::bootstrap::generation_embedding_repository(
+				store, tenancy,
+			)),
+			thread,
+			origin,
+		})
+	} else {
+		None
 	};
 	Ok(EmbeddingCall {
 		store: store.clone(),
