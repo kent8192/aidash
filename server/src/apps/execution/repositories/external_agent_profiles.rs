@@ -668,7 +668,7 @@ async fn waiting(
 	hold: &ProfileHoldEntry,
 	lock: bool,
 ) -> Result<Vec<ExternalAgentProfileWait>> {
-	let mut query = ExternalAgentProfileWait::objects()
+	let query = ExternalAgentProfileWait::objects()
 		.filter(ExternalAgentProfileWait::field_tenant().eq(profile.tenant.clone()))
 		.filter(ExternalAgentProfileWait::field_scope_key().eq(profile.scope_key()))
 		.filter(ExternalAgentProfileWait::field_hold_id().eq(hold.hold_id))
@@ -679,9 +679,11 @@ async fn waiting(
 		.filter(ExternalAgentProfileWait::field_status().eq(WAIT_WAITING))
 		.order_by(&["created_at", "id"]);
 	if lock {
-		query = query.select_for_update();
+		query.select_for_update().all_with_executor(tx).await
+	} else {
+		query.all_with_executor(tx).await
 	}
-	query.all_with_executor(tx).await.map_err(db_err)
+	.map_err(db_err)
 }
 
 /// Record the outcome on each subscription and, for a Run of its own, ask for the

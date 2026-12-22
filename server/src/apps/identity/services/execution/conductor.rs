@@ -63,7 +63,7 @@ pub(crate) struct Saved {
 	pub revision: i64,
 	pub subnode: Option<SubnodeId>,
 	#[serde(skip)]
-	stream: Option<crate::apps::execution::models::subnode_journal::Stream>,
+	pub(super) stream: Option<crate::apps::execution::models::subnode_journal::Stream>,
 	#[serde(skip)]
 	pub(super) state: topology::journal::State,
 	/// True while `card_effects` still holds deferred stop effects for this Subnode.
