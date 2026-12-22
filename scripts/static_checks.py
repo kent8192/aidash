@@ -1938,6 +1938,56 @@ def check_boundary_mapper_wildcards(root):
     return errors
 
 
+# Error variants whose payload is a typed cause with a mapper of its own. An
+# arm that writes `Runner(_)` still names the variant, so the check above passes
+# it, but the code of the Runner is gone. Only the mapper file is checked:
+# elsewhere such an arm mostly decides what to do next and keeps the error.
+TYPED_CAUSES = {
+    "Boundary",
+    "Context",
+    "Domain",
+    "ForbiddenBecause",
+    "Plan",
+    "Port",
+    "RemoteSemantic",
+    "Runner",
+    "Semantic",
+    "TerminalResponse",
+    "Upstream",
+}
+
+
+def check_boundary_mapper_causes(root):
+    """An arm of a boundary mapper binds the typed cause it was given (#2075, ADR 0253)."""
+    rel = "crates/aidash-application/src/settlement_mappers.rs"
+    path = root / rel
+    if not path.is_file():
+        return []
+    source = path.read_text()
+    tokens = RustTokens(source)
+    errors = []
+    for opener, text in enumerate(tokens.text):
+        if text != "{":
+            continue
+        for start, end, _ in tokens.arms(opener):
+            for index in range(start, end):
+                if tokens.at(index) not in TYPED_CAUSES or tokens.at(index + 1) not in ("(", "{"):
+                    continue
+                payload = [tokens.at(child) for child in tokens.children(index + 1)]
+                # A tuple variant holds the cause first; a struct variant names it.
+                if tokens.at(index + 1) == "(":
+                    kept = payload[:1] not in ([], ["_"], [".."])
+                else:
+                    kept = "failure" in payload and payload[payload.index("failure") + 1 :][:2] != [":", "_"]
+                if not kept:
+                    line = source.count("\n", 0, tokens.offset[index]) + 1
+                    errors.append(
+                        f"{rel}:{line}: this arm drops the cause that `{tokens.at(index)}` holds; "
+                        "bind it and map it (ADR 0253)"
+                    )
+    return errors
+
+
 # Callers that classify a temporary database failure (skip to the next pass,
 # keep the error typed) instead of waiting in place. Counts are per file. A new
 # in-place wait uses crate::database::retry, which backs off with jitter and
@@ -2631,6 +2681,7 @@ def check_terminal_writes(root):
 CHECKS = {
     "no-completion-message-retry": check_no_completion_message_retry,
     "boundary-mapper-wildcards": check_boundary_mapper_wildcards,
+    "boundary-mapper-causes": check_boundary_mapper_causes,
     "interventions": check_interventions,
     "wait-resolvers": check_wait_resolvers,
     "auxiliary-audit": check_auxiliary_audit,

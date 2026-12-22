@@ -1887,6 +1887,30 @@ class SettlementSourceTests(unittest.TestCase):
                 )
                 self.assertEqual(len(static_checks.check_boundary_mapper_wildcards(tree.root)), expected)
 
+    def test_a_boundary_mapper_keeps_the_typed_cause(self):
+        for arm, expected in {
+            "Error::Runner(_) => c()": 1,
+            "Error::Forbidden | Error::ForbiddenBecause(_) => c()": 1,
+            "Error::TerminalResponse(_, text) => c(text)": 1,
+            "Error::Upstream(..) => c()": 1,
+            "Failure::Boundary { .. } => c()": 1,
+            "Failure::Boundary { failure: _, message } => c(message)": 1,
+            "Error::Runner(refusal) => c(&refusal.code)": 0,
+            "Error::TerminalResponse(failure, _) => c(failure)": 0,
+            "Failure::Boundary { failure, .. } => failure.clone()": 0,
+            "Failure::Inference { transport: false, .. } => c()": 0,
+            # Text and counts say nothing the variant does not.
+            "Error::Internal(_) => c()": 0,
+        }.items():
+            with self.subTest(arm):
+                tree = Tree()
+                self.addCleanup(tree.cleanup)
+                tree.write(
+                    "crates/aidash-application/src/settlement_mappers.rs",
+                    f"fn f() {{ match e {{ Error::Json(e) => {{ g(Runner(_)) }} {arm}, }} }} // Runner(_) => b()\n",
+                )
+                self.assertEqual(len(static_checks.check_boundary_mapper_causes(tree.root)), expected)
+
 
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
