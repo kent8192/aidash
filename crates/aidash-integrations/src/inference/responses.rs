@@ -687,7 +687,8 @@ impl ResponsesProvider {
 		) = match replayed {
 			Some((body, replay_session)) => {
 				// A captured prefix keeps the markers it was sent with, so
-				// this call needs the authority to send them again.
+				// this call needs the authority to send them again. It is only
+				// replayed when this model accepts them.
 				context
 					.inference
 					.as_mut()

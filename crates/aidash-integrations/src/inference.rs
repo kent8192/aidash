@@ -649,7 +649,8 @@ impl ModelProvider for OpenRouterProvider {
 			let (wire_body, session, parts_for_stream) = match replayed {
 				Some((body, replay_session)) => {
 					// A captured prefix keeps the markers it was sent with, so
-					// this call needs the authority to send them again.
+					// this call needs the authority to send them again. It is only
+					// replayed when this model accepts them.
 					context
 						.inference
 						.as_mut()
@@ -890,6 +891,28 @@ fn chat_controls_envelope(
 	body
 }
 
+/// Whether a stored request caches exactly as `config` declares. The Run's model
+/// and the extraction model may share a slug and still declare different Cache
+/// Modes, and only the extraction model's own mode may cause a cache write
+/// (ADR 0019, ADR 0115).
+fn caches_as_declared(
+	config: &ModelConfig,
+	wire: aidash_domain::model::WireApi,
+	stored: &Value,
+) -> bool {
+	let marked = match wire {
+		aidash_domain::model::WireApi::Chat => aidash_domain::provider::has_breakpoints(stored),
+		aidash_domain::model::WireApi::Responses => {
+			aidash_domain::provider::responses::has_breakpoints(stored)
+		}
+	};
+	let options = config
+		.explicit_cache_only()
+		.then(|| json!({"mode": "explicit"}));
+	(!marked || config.accepts_cache_breakpoints())
+		&& stored.get("prompt_cache_options") == options.as_ref()
+}
+
 /// Returns `Some((body, session))` only when Closing Extraction reuses a stored
 /// prefix or rebuilds from the Journal; returns `None` for ordinary streaming sends.
 fn closing_replay_opt(
@@ -928,7 +951,11 @@ fn closing_replay_opt(
 	let same_limit = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
 		.into_iter()
 		.all(|key| replay.body.get(key) == fallback.get(key));
-	if !same_requirements || !local_tools || !same_limit {
+	if !same_requirements
+		|| !local_tools
+		|| !same_limit
+		|| !caches_as_declared(config, wire, &replay.body)
+	{
 		return match progress.rebuilt_request(wire, &config.provider, &config.model_id)? {
 			Some(rebuilt) => Ok(Some((rebuilt_body(rebuilt.body, fallback), None))),
 			None => Ok(None),
