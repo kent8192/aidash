@@ -10,7 +10,6 @@ use crate::database::native::Transaction;
 use aidash_application::{scratch::space_base::LayerPatch, tenancy::TenancyScope};
 use aidash_domain::scratch::fold::children::{ChildConflict, diff};
 use aidash_domain::{
-	Run,
 	capabilities::Digest,
 	merge::{Resolution, merge_path},
 };
@@ -113,18 +112,54 @@ pub(super) async fn pending(
 			if layer.result_version_id.is_none() || layer.result_parked == Some(true) {
 				continue;
 			}
-			let sequence = crate::apps::execution::models::event_records::completion_order(
-				&mut **tx,
-				layer.id,
-				layer.task_id,
-				layer.completion_sequence,
-			)
-			.await?;
+			let sequence = completion_order(tx, &layer).await?;
 			result.push((sequence, layer));
 		}
 	}
 	result.sort_by_key(|(order, _)| *order);
 	Ok(result.into_iter().map(|(_, layer)| layer).collect())
+}
+
+/// The results of `parent`'s children a running parent may take in now, and
+/// the completed children whose own Fold has not settled. Results merge in
+/// completion order and the last writer of a shared file wins, so an
+/// unsettled child holds back every result that completed after it.
+async fn ready(
+	tx: &mut Transaction,
+	space: Uuid,
+	parent: Uuid,
+) -> Result<(Vec<TaskLayer>, Vec<TaskLayer>)> {
+	let mut waiting = pending(tx, space, parent).await?;
+	let unfolded = fold::unfolded_children(tx, space, parent).await?;
+	let mut first = None;
+	for child in &unfolded {
+		let order = completion_order(tx, child).await?;
+		first = Some(first.map_or(order, |first| order.min(first)));
+	}
+	if let Some(first) = first {
+		let mut taken = 0;
+		for child in &waiting {
+			if completion_order(tx, child).await? >= first {
+				break;
+			}
+			taken += 1;
+		}
+		waiting.truncate(taken);
+	}
+	Ok((waiting, unfolded))
+}
+
+async fn completion_order(
+	tx: &mut Transaction,
+	layer: &TaskLayer,
+) -> Result<crate::apps::execution::models::event_records::CompletionOrder> {
+	crate::apps::execution::models::event_records::completion_order(
+		&mut **tx,
+		layer.id,
+		layer.task_id,
+		layer.completion_sequence,
+	)
+	.await
 }
 
 async fn reconcile(
@@ -415,7 +450,7 @@ pub(super) async fn pending_for(
 	{
 		return Ok(Vec::new());
 	}
-	pending(tx, space, task).await
+	Ok(ready(tx, space, task).await?.0)
 }
 
 /// Completed children laid over the lower a new Layer starts from.
@@ -480,29 +515,85 @@ pub(crate) const RUNNER_PIN_NOTICE: &str = "The Task is pinned to its previous S
 /// the next Stint tries again.
 pub(crate) const TREE_PIN_NOTICE: &str = "The Task is pinned to its previous Space Base while its saved checkpoint is prepared for the Rebase.";
 
-pub(crate) async fn start(
-	store: &Store,
-	run: &Run,
-	tenant: &str,
-	stint: Uuid,
-) -> Result<Vec<String>> {
-	start_task(store, run.task_id, tenant, stint).await
+/// The Stint a worker opened and the lease it holds the Run under. Starting a
+/// Stint reads blobs, uploads and calls the Runner with that lease released
+/// (ADR 0239 §4), so whatever such work records checks it again.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Claim {
+	pub(crate) run: Uuid,
+	/// The lease token.
+	pub(crate) token: Uuid,
+	pub(crate) stint: Uuid,
 }
 
-/// Rebase `task_id`'s Layer at a Stint boundary. The first transaction plans
-/// from the database alone, the blobs are read, merged and staged with no
-/// transaction open, and the last one applies the result only while the
-/// Layer, its checkpoint, the Space Base and the waiting children are still
-/// the ones that were read.
+impl Claim {
+	/// Hold the Run for `tx` while this lease still runs, nobody stopped the
+	/// Run and its Stint is open. A takeover waits until `tx` ends. Taken
+	/// before any other lock, without waiting for one.
+	async fn hold(&self, tx: &mut Transaction) -> Result<()> {
+		let open = Query::select()
+			.expr(Expr::value(1))
+			.from("stints")
+			.and_where(Expr::col("id").eq(Expr::value(self.stint)))
+			.and_where(Expr::col("run_id").eq(Expr::value(self.run)))
+			.and_where(Expr::col("ended_at").is_null())
+			.to_owned();
+		crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("id")
+				.from("task_executions")
+				.and_where(Expr::col("id").eq(Expr::value(self.run)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(self.token)))
+				.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
+				.and_where(Expr::col("control").eq("ACTIVE"))
+				.and_where(Expr::exists(open))
+				.lock(reinhardt::query::LockType::NoKeyUpdate)
+				.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?
+		.map(drop)
+		.ok_or_else(|| Error::Conflict("worker lease lost".into()))
+	}
+}
+
+/// Start `claim`'s Stint on the Layer of `task_id`, its Run's Task.
+pub(crate) async fn start(
+	store: &Store,
+	task_id: Uuid,
+	tenant: &str,
+	claim: &Claim,
+) -> Result<Vec<String>> {
+	start_with(store, task_id, tenant, claim.stint, Some(claim)).await
+}
+
+/// [`start`] for a Task no worker runs.
+#[cfg(test)]
 pub(super) async fn start_task(
 	store: &Store,
 	task_id: Uuid,
 	tenant: &str,
 	stint: Uuid,
 ) -> Result<Vec<String>> {
+	start_with(store, task_id, tenant, stint, None).await
+}
+
+/// Rebase `task_id`'s Layer at a Stint boundary. The first transaction plans
+/// from the database alone, the blobs are read, merged and staged with no
+/// transaction open, and the last one applies the result only while the
+/// Layer, its checkpoint, the Space Base and the waiting children are still
+/// the ones that were read, and `claim` still holds the Run.
+async fn start_with(
+	store: &Store,
+	task_id: Uuid,
+	tenant: &str,
+	stint: Uuid,
+	claim: Option<&Claim>,
+) -> Result<Vec<String>> {
 	let mut rebased: Option<Rebased> = None;
 	for _ in 0..=REBASES {
-		let step = attempt(store, task_id, tenant, stint, rebased.as_ref()).await;
+		let step = attempt(store, task_id, tenant, stint, claim, rebased.as_ref()).await;
 		let computed = rebased.take();
 		let retry = computed.is_some();
 		if let Some(staged) = computed.and_then(|rebased| rebased.staged) {
@@ -617,10 +708,14 @@ async fn attempt(
 	task_id: Uuid,
 	tenant: &str,
 	stint: Uuid,
+	claim: Option<&Claim>,
 	rebased: Option<&Rebased>,
 ) -> Result<Step> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let mut tx = store.control_pool.begin(&scope).await?;
+	if let Some(claim) = claim {
+		claim.hold(&mut tx).await?;
+	}
 	let Some(layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(task_id))
 		.all_with_executor(&mut *tx)
@@ -686,13 +781,13 @@ async fn start_locked(
 		return Ok(Step::NoBase(space));
 	};
 	let previous = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
-	let waiting = pending(tx, space, layer.task_id).await?;
+	let (waiting, unfolded) = ready(tx, space, layer.task_id).await?;
 	let mut notices = if layer.last_stint_id.is_none() {
 		notices(&layer)?
 	} else {
 		Vec::new()
 	};
-	for child in fold::unfolded_children(tx, space, layer.task_id).await? {
+	for child in unfolded {
 		notices.push(format!(
 			"The files of the completed child Task {} are still being prepared; a later Stint takes them in.",
 			child.task_id
@@ -1011,11 +1106,24 @@ pub(crate) async fn needs_mount(
 	.await
 }
 
-pub(crate) async fn mounted(store: &Store, tenant: &str, fence: ExecutionFence) -> Result<()> {
+/// Record that the Runner staged `placement` for a Stint: its patch is
+/// installed. Staging ran with the Run's lease released, so this holds only
+/// for the placement and the patch that were staged, while `claim` still
+/// holds the Run (ADR 0239 §4).
+pub(crate) async fn mounted(
+	store: &Store,
+	tenant: &str,
+	placement: &TaskPlacement,
+	claim: Option<&Claim>,
+) -> Result<()> {
+	let fence = placement.fence;
 	let mut tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
+	if let Some(claim) = claim {
+		claim.hold(&mut tx).await?;
+	}
 	lock_generation(&mut *tx, tenant, fence).await?;
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(fence.pod_id))
@@ -1039,6 +1147,10 @@ pub(crate) async fn mounted(store: &Store, tenant: &str, fence: ExecutionFence) 
 		.pop()
 		.ok_or(Error::Forbidden)?;
 	if let Some(p) = &mut layer.boot_patch {
+		let current: LayerPatch = serde_json::from_value(p.0.clone())?;
+		if layer.id != placement.layer_id || placement.patch.as_ref() != Some(&current) {
+			return Err(Error::Conflict("stale Task Layer patch".into()));
+		}
 		p.0["installed"] = true.into();
 		TaskLayer::objects()
 			.save_with_executor(&mut *tx, &layer)

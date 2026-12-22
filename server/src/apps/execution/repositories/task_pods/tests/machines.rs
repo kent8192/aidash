@@ -236,6 +236,57 @@ impl Rig {
 		tx.commit().await.unwrap();
 	}
 
+	/// An open Stint of `task`'s Run, which a worker holds the lease of.
+	pub(in super::super) async fn leased(&self, task: Uuid) -> stint::Claim {
+		let pool = self.store.pool.fixture_driver();
+		let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+			.bind(self.thread)
+			.fetch_one(pool)
+			.await
+			.unwrap();
+		let claim = stint::Claim {
+			run: Uuid::new_v4(),
+			token: Uuid::new_v4(),
+			stint: Uuid::new_v4(),
+		};
+		sqlx::query(
+			"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending, lease_owner, lease_until)
+			 VALUES ($1, 'acme', $2, $3, $4, $5, 'agent', '1', 'READY', 'ACTIVE', $6, $7, now() + interval '1 hour')",
+		)
+		.bind(claim.run)
+		.bind(task)
+		.bind(self.thread)
+		.bind(&node)
+		.bind(format!("aidash://machines/{node}"))
+		.bind(json!({"data": {}, "state_version": 1}))
+		.bind(claim.token)
+		.execute(pool)
+		.await
+		.unwrap();
+		sqlx::query(
+			"INSERT INTO stints (id, tenant, run_id, agent_id, agent_version, node, started_at, lease_owner)
+			 VALUES ($1, 'acme', $2, 'agent', '1', $3, now(), $4)",
+		)
+		.bind(claim.stint)
+		.bind(claim.run)
+		.bind(&node)
+		.bind(claim.token)
+		.execute(pool)
+		.await
+		.unwrap();
+		claim
+	}
+
+	/// Another worker takes `claim`'s Run over.
+	pub(in super::super) async fn take_over(&self, claim: &stint::Claim) {
+		sqlx::query("UPDATE task_executions SET lease_owner = $1 WHERE id = $2")
+			.bind(Uuid::new_v4())
+			.bind(claim.run)
+			.execute(self.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
 	/// A finished Stint of `task`, so a Stint checkpoint can name it.
 	pub(in super::super) async fn stint(&self, task: Uuid) -> Uuid {
 		let pool = self.store.pool.fixture_driver();

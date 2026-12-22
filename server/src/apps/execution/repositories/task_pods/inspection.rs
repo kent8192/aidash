@@ -349,7 +349,18 @@ pub(crate) async fn clear(access: &mut Access, space: Uuid, task: Uuid) -> Resul
 		));
 	}
 	let tenant = access.identity.tenant.clone();
+	clear_ended(access.tx.native_mut(), &tenant, space, task, status).await
+}
 
+/// Clear the Layer of `task`, which ended with `status`. The caller holds
+/// that Task's row and has checked who asks.
+pub(super) async fn clear_ended(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	status: TaskStatus,
+) -> Result<()> {
 	use reinhardt::query::{
 		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
@@ -360,32 +371,39 @@ pub(crate) async fn clear(access: &mut Access, space: Uuid, task: Uuid) -> Resul
 			.and_where(Expr::col("id").eq(Expr::value(task)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **access.tx)
+	.scalar_optional(&mut **tx)
 	.await?
 	.flatten();
-	let preserve = if let Some(parent) = parent {
-		task_info(&mut **access.tx, parent, true)
+	let running = if let Some(parent) = parent {
+		task_info(&mut **tx, parent, true)
 			.await?
 			.is_some_and(|(_, status)| !status.is_terminal())
 	} else {
 		false
 	};
-	locks::space(&mut **access.tx, &tenant, space).await?;
+	locks::space(&mut **tx, tenant, space).await?;
+	// A completed parent still needs the result until its own Fold took it
+	// in. That Fold settles under the Space lock, so ask only while holding it.
+	let preserve = running
+		|| match parent {
+			Some(parent) => fold::folding(tx, space, parent).await?,
+			None => false,
+		};
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_task_id().eq(task))
-		.all_with_executor(&mut **access.tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
 	if let Some(layer) = &layer
-		&& folding(access.tx.native_mut(), layer, status).await?
+		&& folding(tx, layer, status).await?
 	{
 		return Err(Error::Conflict(
 			"The Task Layer's changes are still being folded. Clear it once they are.".into(),
 		));
 	}
-	purge(&mut access.tx, space, task, preserve).await
+	purge(tx, space, task, preserve).await
 }
 
 /// Whether a completed Task's Layer still holds changes that are about to be

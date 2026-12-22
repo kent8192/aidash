@@ -7,7 +7,7 @@
 //! tree that is still being built is waited for, and one that never will be
 //! is reported without losing what was saved.
 use super::super::super::{
-	events,
+	cluster, events,
 	fold::Files,
 	inspection, new_layer,
 	publication::Draft,
@@ -523,6 +523,70 @@ async fn inspection_a_stowed_read_and_restore_sizing_agree_on_every_kind_of_memb
 	assert_clean(&rig, &blobs, &bytes).await;
 }
 
+/// A Stowed Layer comes back on a volume sized for what its ready tree
+/// restores and the patch waiting to be installed, not for its archive.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stowed_layer_is_placed_for_what_its_tree_and_patch_restore(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (task, layer, tree) = stowed_ready(&rig, &home_only()).await;
+	let patched = give_patch(&rig, layer).await;
+	// An archive too large for the 20 GiB ceiling, of a tree that is not.
+	let pool = rig.store.pool.fixture_driver();
+	sqlx::query("UPDATE execution_task_layers SET restore_bytes = $1 WHERE id = $2")
+		.bind(100_i64 << 30)
+		.bind(layer)
+		.execute(pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE execution_layer_checkpoints SET restore_uncompressed_bytes = $1 WHERE id = $2",
+	)
+	.bind((4_i64 << 30) - (1 << 20))
+	.bind(tree.checkpoint)
+	.execute(pool)
+	.await
+	.unwrap();
+	sqlx::query("UPDATE core_blobs SET size = $1 WHERE tenant = 'acme' AND digest = $2")
+		.bind(2_i64 << 30)
+		.bind(patched.to_string())
+		.execute(pool)
+		.await
+		.unwrap();
+	let mut store = rig.store.clone();
+	Arc::make_mut(&mut store.capabilities.0).runner = Some(
+		serde_json::from_value(json!({
+			"image": rig.settings.image,
+			"endpoint": "https://restore-sizing.invalid",
+			"namespace": "sandbox",
+			"runtime_class": "gvisor",
+		}))
+		.unwrap(),
+	);
+	cluster::observe(
+		&store,
+		std::time::Instant::now(),
+		&json!({
+			"adaptive": true,
+			"unit_bytes": 1_u64 << 30,
+			"minimum_bytes": 1_u64 << 30,
+			"largest_free_bytes": 64_u64 << 30,
+			"layers": [],
+		}),
+	);
+
+	let placed = place(&store, &rig, task, &roomy(&rig))
+		.await
+		.unwrap()
+		.unwrap();
+
+	// Half as much again as the 6 GiB restored, in whole GiB.
+	assert_eq!(placed.capacity.storage_bytes, 9 << 30);
+}
+
 /// A patch no mount installed yet lies under an upper that wrote nothing
 /// under `work/`: a Stowed read shows it, a rebase carries it to the next
 /// mount, inspection has nothing to say about it, and a Fold, which publishes
@@ -629,32 +693,61 @@ async fn a_fold_holds_no_lock_while_it_uploads_and_merges_a_base_published_meanw
 	assert_clean(&rig, &blobs, &bytes).await;
 }
 
-/// A Stint Rebase locks nothing of the Space while it uploads.
+/// A Stint Rebase locks nothing of the Space while it uploads. A worker that
+/// lost its lease meanwhile records nothing: the next one starts from the same
+/// Layer and the same waiting results.
 #[rstest::rstest]
+#[case::alone(false)]
+#[case::taken_over(true)]
 #[tokio::test]
-async fn a_rebase_holds_no_lock_while_it_uploads(#[future] database: DatabaseFixture) {
+async fn a_rebase_holds_no_lock_while_it_uploads(
+	#[future] database: DatabaseFixture,
+	#[case] taken_over: bool,
+) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
 	let bytes = every_kind(&rig);
 	let (task, layer, _) = stowed_ready(&rig, &bytes).await;
 	// The rebased lower is the new Space Base, stored already. A child's
 	// result makes the rebase upload a patch.
-	finished_child(&rig, task, "shared/child.txt", b"child").await;
+	let child = finished_child(&rig, task, "shared/child.txt", b"child").await;
 	let mut next = seeded(&rig);
 	next.insert("shared/new.txt".into(), sha(b"other"));
 	advance(&rig, next.clone(), &[b"other"]).await;
 	let (store, blobs) = counted(&rig).await;
+	let claim = rig.leased(task).await;
+	let before = rig.rows(layer).await.layer;
 
-	let notices = unlocked_while_held(
+	let started = unlocked_while_held(
 		&rig.store,
 		rig.space,
 		blobs.hold(Op::Write),
-		async move { start_stint(&store, task).await },
-		async {},
+		async move { stint::start(&store, task, "acme", &claim).await },
+		async {
+			if taken_over {
+				rig.take_over(&claim).await;
+			}
+		},
 	)
 	.await;
 
-	assert_eq!(notices, Vec::<String>::new());
+	if taken_over {
+		assert!(
+			matches!(&started, Err(crate::Error::Conflict(reason)) if reason == "worker lease lost"),
+			"{started:?}"
+		);
+		assert_eq!(rig.rows(layer).await.layer, before);
+		assert_eq!(
+			layer_row(&rig, child.task_id)
+				.await
+				.unwrap()
+				.result_version_id,
+			child.result_version_id
+		);
+		assert_clean(&rig, &blobs, &bytes).await;
+		return;
+	}
+	assert_eq!(started.unwrap(), Vec::<String>::new());
 	let rebased = rig.rows(layer).await.layer;
 	assert_eq!(files_of(&rig, rebased.base_version_id).await, next);
 	let patch = files_of(&rig, rebased.patch_version_id.unwrap()).await;

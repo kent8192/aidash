@@ -3947,6 +3947,7 @@ impl Guard {
 		store: &Store,
 		tenant: &str,
 		first: bool,
+		claim: &crate::apps::execution::repositories::task_pods::stint::Claim,
 	) -> Result<()> {
 		use crate::apps::execution::repositories::{operations::pods, task_pods::stint};
 		let authority = self.authority();
@@ -3991,11 +3992,10 @@ impl Guard {
 		let mounted = async {
 			let placed = admitted.place(store).await?;
 			let pod = placed.context();
-			let fence = pod.runtime.execution_fence().ok_or(Error::Forbidden)?;
 			aidash_application::capabilities::pod::try_ensure_staged(&*pod.runtime, &pod.settings)
 				.await
 				.map_err(Error::from)?;
-			stint::mounted(store, tenant, fence).await?;
+			stint::mounted(store, tenant, placed.placement(), Some(claim)).await?;
 			Ok::<_, Error>(placed)
 		}
 		.await;
@@ -4014,6 +4014,26 @@ impl Guard {
 			outer.suspend().await?;
 		}
 		rechecked
+	}
+	/// The Run's open Stint, read through the lease while it is held.
+	pub(crate) async fn open_stint(&self) -> Result<Option<Uuid>> {
+		use reinhardt::query::{
+			Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		let mut access = self.access.write().await;
+		if !access.tx.is_active() {
+			return Ok(None);
+		}
+		crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("id")
+				.from("stints")
+				.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
+				.and_where(Expr::col("ended_at").is_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **access.tx)
+		.await
 	}
 	/// Release the Run's lease for work that holds no transaction of it;
 	/// whether it was held, for [`Self::rejoin`].

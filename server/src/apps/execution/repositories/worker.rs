@@ -95,13 +95,9 @@ pub(crate) struct Step {
 }
 impl Step {
 	/// A lease is only a scheduling claim. Open the Stint after entry
-	/// authorizes a runnable phase and confirms its turn in the Working Area.
-	async fn open_stint(&mut self, token: Uuid) -> Result<()> {
-		use reinhardt::query::{
-			Alias, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
-			QueryStatementBuilder as _,
-		};
-
+	/// authorizes a runnable phase and confirms its turn in the Working Area,
+	/// and start the Task Layer with it.
+	pub(super) async fn open_stint(&mut self, token: Uuid) -> Result<()> {
 		if !matches!(
 			self.run.phase(),
 			aidash_domain::RunPhase::Ready
@@ -110,84 +106,35 @@ impl Step {
 		) {
 			return Ok(());
 		}
-		let open = Query::select()
-			.expr(Expr::val(1))
-			.from(Alias::new("stints"))
-			.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
-			.and_where(Expr::col("ended_at").is_null())
-			.to_owned();
-		let execution = Query::select()
-			.expr(Expr::value(Uuid::new_v4()))
-			.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
-			.expr(Expr::current_timestamp())
-			.column(Alias::new("lease_owner"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
-			.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
-			.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
-			.and_where(Expr::col("control").eq("ACTIVE"))
-			.and_where(Expr::exists(open).not())
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.to_owned();
-		let insert = Query::insert()
-			.into_table(Alias::new("stints"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"run_id",
-					"agent_id",
-					"agent_version",
-					"node",
-					"started_at",
-					"lease_owner",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(execution)
-			.on_conflict(OnConflict::new().do_nothing().to_owned())
-			.to_string(PostgresQueryBuilder);
-		let stint = self
-			.federation
-			.store
-			.pool
-			.atomic(&claimed(), async |tx| {
-				crate::database::native::query(&insert)
-					.execute(&mut *tx)
-					.await?;
-				crate::database::native::query_scalar::<Uuid>(
-					&Query::select()
-						.column("id")
-						.from("stints")
-						.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
-						.and_where(Expr::col("ended_at").is_null())
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut *tx)
-				.await
-			})
-			.await?;
-		if let (Some(stint), Some(tenant), Some(guard)) =
-			(stint, self.tenant.as_deref(), self.guard.as_ref())
-			&& self.run.recovery.task_layer_stint != Some(stint)
+		// Most steps go on in a Stint that already started.
+		if let (Some(started), Some(guard)) =
+			(self.run.recovery.task_layer_stint, self.guard.as_ref())
+			&& guard.open_stint().await? == Some(started)
 		{
-			// The Stint's mounts and start place the Task Pod, call the Runner
-			// and read saved trees: none of it holds the Run's lease (ADR 0239
-			// §4), which comes back checked once they are done.
-			let store = &self.federation.store;
-			let held = guard.release().await?;
-			let started = async {
-				mount_with_capacity_release(guard, store, self.run.task_id, tenant, true).await?;
-				let instructions =
-					super::task_pods::stint::start(store, &self.run, tenant, stint).await?;
-				mount_with_capacity_release(guard, store, self.run.task_id, tenant, false).await?;
-				Ok::<_, Error>(instructions)
-			}
-			.await;
-			if held {
-				guard.rejoin(store).await?;
-			}
-			for instruction in started? {
+			return Ok(());
+		}
+		// The Stint is recorded in a transaction of its own, and its mounts
+		// and start place the Task Pod, call the Runner and read saved trees:
+		// none of it holds the Run's lease (ADR 0239 §4), which comes back
+		// checked once they are done.
+		let store = &self.federation.store;
+		let held = match &self.guard {
+			Some(guard) => guard.release().await?,
+			None => false,
+		};
+		let started = start_stint(
+			store,
+			self.guard.as_ref(),
+			&self.run,
+			self.tenant.as_deref(),
+			token,
+		)
+		.await;
+		if held && let Some(guard) = &self.guard {
+			guard.rejoin(store).await?;
+		}
+		if let Some((stint, instructions)) = started? {
+			for instruction in instructions {
 				use aidash_domain::context::ContextEvent;
 				self.run
 					.context
@@ -199,15 +146,104 @@ impl Step {
 	}
 }
 
+/// Record the Run's Stint unless one is open, then mount and rebase its Task
+/// Layer unless that Stint did. Returns the Stint it started the Layer for
+/// and what the Agent must be told. The caller holds no lease.
+async fn start_stint(
+	store: &Store,
+	guard: Option<&Guard>,
+	run: &Run,
+	tenant: Option<&str>,
+	token: Uuid,
+) -> Result<Option<(Uuid, Vec<String>)>> {
+	use super::task_pods::stint;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
+		QueryStatementBuilder as _,
+	};
+
+	let open = Query::select()
+		.expr(Expr::val(1))
+		.from(Alias::new("stints"))
+		.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("ended_at").is_null())
+		.to_owned();
+	let execution = Query::select()
+		.expr(Expr::value(Uuid::new_v4()))
+		.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+		.expr(Expr::current_timestamp())
+		.column(Alias::new("lease_owner"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
+		.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
+		.and_where(Expr::col("control").eq("ACTIVE"))
+		.and_where(Expr::exists(open).not())
+		.lock(reinhardt::query::LockType::NoKeyUpdate)
+		.to_owned();
+	let insert = Query::insert()
+		.into_table(Alias::new("stints"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"run_id",
+				"agent_id",
+				"agent_version",
+				"node",
+				"started_at",
+				"lease_owner",
+			]
+			.map(Alias::new),
+		)
+		.from_subquery(execution)
+		.on_conflict(OnConflict::new().do_nothing().to_owned())
+		.to_string(PostgresQueryBuilder);
+	let opened = store
+		.pool
+		.atomic(&claimed(), async |tx| {
+			crate::database::native::query(&insert)
+				.execute(&mut *tx)
+				.await?;
+			crate::database::native::query_scalar::<Uuid>(
+				&Query::select()
+					.column("id")
+					.from("stints")
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("ended_at").is_null())
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await
+		})
+		.await?;
+	let (Some(opened), Some(tenant), Some(guard)) = (opened, tenant, guard) else {
+		return Ok(None);
+	};
+	if run.recovery.task_layer_stint == Some(opened) {
+		return Ok(None);
+	}
+	let claim = stint::Claim {
+		run: run.id,
+		token,
+		stint: opened,
+	};
+	mount_with_capacity_release(guard, store, run.task_id, tenant, true, &claim).await?;
+	let instructions = stint::start(store, run.task_id, tenant, &claim).await?;
+	mount_with_capacity_release(guard, store, run.task_id, tenant, false, &claim).await?;
+	Ok(Some((opened, instructions)))
+}
+
 async fn mount_with_capacity_release(
 	guard: &Guard,
 	store: &Store,
 	task_id: Uuid,
 	tenant: &str,
 	first: bool,
+	claim: &super::task_pods::stint::Claim,
 ) -> Result<()> {
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode;
-	match guard.mount_task_layer(store, tenant, first).await {
+	match guard.mount_task_layer(store, tenant, first, claim).await {
 		Ok(()) => Ok(()),
 		Err(error)
 			if matches!(
@@ -225,7 +261,7 @@ async fn mount_with_capacity_release(
 			.await? =>
 		{
 			guard
-				.mount_task_layer(store, tenant, first)
+				.mount_task_layer(store, tenant, first, claim)
 				.await
 				.map_err(Into::into)
 		}

@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 pub(crate) mod publication;
 mod reads;
-pub(crate) use reads::{completion_order, readable};
+pub(crate) use reads::{CompletionOrder, completion_order, readable};
 
 #[cfg(test)]
 use publication::try_sequence;

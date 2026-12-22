@@ -472,6 +472,44 @@ async fn place_meanwhile(
 	tool.finish(result).await
 }
 
+/// An administrator lowers the Space's budget after the call was admitted and
+/// before its Pod is placed: placement judges the budget as it is then.
+#[rstest::rstest]
+#[tokio::test]
+async fn placement_judges_the_budget_the_space_has_when_it_places(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let queue = Queue::new(&db, StubState::default()).await;
+	timeout(WATCHDOG, async {
+		let store = &queue.rig.store;
+		let mut tool = queue.tool().await;
+		let admitted = pods::admit_tool(store, &mut tool, &queue.reader)
+			.await
+			.unwrap()
+			.expect("this Deployment runs Pods");
+		tool.suspend().await.unwrap();
+		sqlx::query(
+			"UPDATE scratch_space_settings SET settings = jsonb_set(settings, '{capacity_bytes}', $1) WHERE space_id = $2",
+		)
+		.bind(serde_json::json!(1_u64 << 30))
+		.bind(queue.rig.space)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+		let refused = admitted.place(store).await.map(drop);
+
+		assert!(
+			matches!(&refused, Err(Error::Invalid(reason)) if reason.contains("cannot fit one Task Pod")),
+			"{refused:?}"
+		);
+		assert_eq!(queue.fence(queue.reader.task_id).await, None);
+	})
+	.await
+	.expect("placement did not finish");
+}
+
 /// Placement releases the tool's transaction; the Run revoked while the Pod
 /// was placed is caught when the transaction comes back.
 #[rstest::rstest]

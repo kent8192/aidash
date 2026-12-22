@@ -125,12 +125,15 @@ async fn abort_placement<T>(
 /// own. An attempt that inherits a ready Checkpoint Tree rolls back and the
 /// tree is prepared before the next one, with no transaction open (ADR 0239
 /// §2c). A wait is recorded and returned as the error the caller reports.
+/// `settings` are those of `space` as it was admitted; each attempt reads the
+/// Space again, since its budget can change while a tree is prepared.
 async fn place(
 	store: &Store,
 	policy: &ScratchOperatorPolicy,
 	space: &ScratchSpace,
 	tenant: &str,
 	task: Uuid,
+	image: &str,
 	settings: &mut ExecutionPodSettings,
 ) -> NativeResult<TaskPlacement> {
 	let mut attempts = task_pods::inherit::Attempts::default();
@@ -142,6 +145,16 @@ async fn place(
 				.control_pool
 				.begin(&TenancyScope::tenant(tenant)?)
 				.await?;
+			let current = scratch::hold_for_use(&mut *placement_tx, tenant, space.id)
+				.await?
+				.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
+			if current.wipe_generation != space.wipe_generation {
+				return Err(NativeError::Conflict(
+					"SCRATCH_CONTEXT_CHANGED: the Scratch Space's wipe generation changed before the Task Pod was placed. Call the tool again."
+						.into(),
+				));
+			}
+			*settings = pod_settings(&current, tenant, policy, image)?;
 			// The Runner sizes the Pod's requests from this; an existing Pod gets
 			// the current policy even though only a new placement stores it.
 			let effective =
@@ -236,7 +249,7 @@ async fn context(
 		.image;
 	let mut settings = pod_settings(space, tenant, policy, image)?;
 	let binding = if allocate {
-		place(store, policy, space, tenant, task, &mut settings).await?
+		place(store, policy, space, tenant, task, image, &mut settings).await?
 	} else {
 		let mut tx = store
 			.control_pool
@@ -363,6 +376,11 @@ impl Placed {
 	/// The placed Pod, for work that runs before phase 3.
 	pub(crate) fn context(&self) -> &PodContext {
 		&self.context
+	}
+
+	/// What was placed.
+	pub(crate) fn placement(&self) -> &TaskPlacement {
+		&self.binding
 	}
 
 	/// Phase 3, under the caller's re-entered authority, where `admitted` is

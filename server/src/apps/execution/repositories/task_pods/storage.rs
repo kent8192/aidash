@@ -296,6 +296,45 @@ pub(super) struct Size {
 	pub warm: u64,
 }
 
+/// What restoring the copy `layer` selected writes to a new volume: the size
+/// its Checkpoint Tree verified and the files of a patch no Pod installed yet
+/// (ADR 0239 §2c). `None` until that tree is ready; the stored archive's size
+/// then stands in for it.
+async fn verified_restore_bytes(tx: &mut Transaction, layer: &TaskLayer) -> Result<Option<i64>> {
+	if layer.has_volume || layer.restore.is_none() {
+		return Ok(None);
+	}
+	let Some(tree) = inherit::choose(tx, None, layer)
+		.await?
+		.filter(|row| {
+			row.materialization_state
+				== aidash_domain::scratch::lifecycle::MaterializationState::Ready.as_str()
+		})
+		.and_then(|row| row.restore_uncompressed_bytes)
+	else {
+		return Ok(None);
+	};
+	let patch = match layer.patch_version_id {
+		Some(patch) if fold::uninstalled_patch(layer)?.is_some() => {
+			let digests = bases::members(&mut **tx, patch).await?;
+			crate::database::native::query_scalar::<i64>(
+				&Query::select()
+					.column("size")
+					.from("core_blobs")
+					.and_where(Expr::col("tenant").eq(layer.tenant.clone()))
+					.and_where(Expr::col("digest").is_in(digests))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut **tx)
+			.await?
+			.into_iter()
+			.fold(0i64, i64::saturating_add)
+		}
+		_ => 0,
+	};
+	Ok(Some(tree.saturating_add(patch)))
+}
+
 pub(super) async fn size(
 	locked: &mut Locked<'_>,
 	tenant: &str,
@@ -328,7 +367,8 @@ pub(super) async fn size(
 		history_key(tx, task).await?
 	};
 	let bytes = if let Some(row) = layer {
-		let Some(saved) = row.restore_bytes else {
+		let verified = verified_restore_bytes(tx, row).await?;
+		let Some(saved) = verified.or(row.restore_bytes) else {
 			// A pre-migration archive without a measured footprint needs its
 			// last known allocation. Do not guess from the compressed size.
 			return Ok(Size {

@@ -1139,7 +1139,7 @@ async fn record(
 }
 
 /// Whether `task` completed and its own Fold has not settled.
-async fn folding(tx: &mut Transaction, space: Uuid, task: Uuid) -> Result<bool> {
+pub(super) async fn folding(tx: &mut Transaction, space: Uuid, task: Uuid) -> Result<bool> {
 	Ok(!TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_task_id().eq(task))

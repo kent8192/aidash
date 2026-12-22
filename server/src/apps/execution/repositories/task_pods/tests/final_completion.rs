@@ -359,6 +359,123 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	tx.commit().await.unwrap();
 }
 
+/// A person clears a child's saved copy after the parent completed but before
+/// the parent's own Fold ran: the copy goes, and what the child changed still
+/// reaches the parent.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_child_cleared_while_its_parents_fold_is_pending_still_folds(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = Family::new(&db).await;
+	let (child, digest) = f.child(b"kept", &["shared/kept"], 100).await;
+	// The ended child's Layer, which no sandbox used, is released empty.
+	events::deliver(&f.store).await.unwrap();
+	let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
+	f.complete_in(&mut tx, f.parent.id).await;
+	tx.commit().await.unwrap();
+	assert!(f.layer(f.parent.id).await.unwrap().fold_pending);
+
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	inspection::clear_ended(
+		&mut tx,
+		"acme",
+		f.thread.scratch_space_id,
+		child,
+		TaskStatus::Completed,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert!(f.layer(child).await.unwrap().result_version_id.is_some());
+
+	events::deliver(&f.store).await.unwrap();
+	assert_eq!(f.current_files().await["shared/kept"], digest);
+	assert!(f.layer(child).await.is_none());
+}
+
+/// A child that completed first but whose own Fold still waits holds back the
+/// results that completed after it, at the first placement and at a Stint, so
+/// the last writer of a shared file is the one that completed last.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unfolded_child_holds_back_the_results_that_completed_after_it(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = Family::new(&db).await;
+	let space = f.thread.scratch_space_id;
+	let (first, _) = f.child(b"first", &["shared/order"], 100).await;
+	let (slow, _) = f.child(b"slow", &["shared/order"], 200).await;
+	let (last, digest) = f.child(b"last", &["shared/order"], 300).await;
+	let slow_result = f.layer(slow).await.unwrap().result_version_id;
+	let hold = async |pending: bool, result: Option<Uuid>| {
+		sqlx::query(
+			"UPDATE execution_task_layers SET fold_pending = $1, result_version_id = $2 WHERE task_id = $3",
+		)
+		.bind(pending)
+		.bind(result)
+		.bind(slow)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	};
+	let ready = async || {
+		let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+		let ready = stint::pending_for(&mut tx, space, f.parent.id)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		ready
+			.into_iter()
+			.map(|layer| layer.task_id)
+			.collect::<Vec<_>>()
+	};
+	hold(true, None).await;
+	assert_eq!(ready().await, [first]);
+
+	// A Layer of the parent, so that a Stint start takes the results in.
+	let lower = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	lifecycle::insert_without_volume(
+		&mut tx,
+		new_layer(
+			Uuid::new_v4(),
+			"acme",
+			space,
+			f.parent.id,
+			lower.id,
+			&lower,
+			None,
+			0,
+		),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let notices = stint::start_task(&f.store, f.parent.id, "acme", Uuid::new_v4())
+		.await
+		.unwrap();
+	assert!(
+		notices
+			.iter()
+			.any(|notice| notice.contains(&slow.to_string())),
+		"{notices:?}"
+	);
+	assert!(f.layer(first).await.is_none(), "taken in");
+	assert!(f.layer(last).await.is_some(), "held back");
+
+	hold(false, slow_result).await;
+	assert_eq!(ready().await, [slow, last]);
+	stint::start_task(&f.store, f.parent.id, "acme", Uuid::new_v4())
+		.await
+		.unwrap();
+	assert!(f.layer(last).await.is_none());
+	f.complete(f.parent.id).await;
+	assert_eq!(f.current_files().await["shared/order"], digest);
+}
+
 #[rstest::rstest]
 #[case(TaskStatus::Failed)]
 #[case(TaskStatus::Cancelled)]

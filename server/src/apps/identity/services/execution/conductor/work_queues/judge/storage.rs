@@ -405,11 +405,28 @@ pub(super) async fn plan_files(
 		.collect())
 }
 
+/// The paths to read from each saved tree. Participants of one item can share
+/// a tree and each ask for other files of it.
+fn by_tree<T>(
+	targets: impl IntoIterator<Item = (SavedTreeKey, T, BTreeSet<String>)>,
+) -> BTreeMap<SavedTreeKey, (T, BTreeSet<String>)> {
+	let mut trees = BTreeMap::new();
+	for (key, tree, paths) in targets {
+		trees
+			.entry(key)
+			.or_insert_with(|| (tree, BTreeSet::new()))
+			.1
+			.extend(paths);
+	}
+	trees
+}
+
 /// Read the planned files from the Runner and the object store. The caller
 /// holds no transaction.
 pub(super) async fn fetch_files(f: &Federation, targets: Vec<FileTarget>) -> Result<FetchedFiles> {
 	crate::database::provider_io::require_no_transaction("judge file evidence");
 	let mut fetched = FetchedFiles::default();
+	let mut saved = Vec::new();
 	for target in targets {
 		match target {
 			FileTarget::Pod(target) => {
@@ -418,22 +435,23 @@ pub(super) async fn fetch_files(f: &Federation, targets: Vec<FileTarget>) -> Res
 					entry.insert(inspect_live_pod(f, *target).await?);
 				}
 			}
-			FileTarget::Saved { tree, paths } => {
-				let found = tree.digests(&f.store, &paths).await?;
-				fetched.saved.insert(
-					tree.key(),
-					found.map(|found| {
-						paths
-							.into_iter()
-							.map(|path| {
-								let digest = found.get(&path).copied();
-								(path, digest)
-							})
-							.collect()
-					}),
-				);
-			}
+			FileTarget::Saved { tree, paths } => saved.push((tree.key(), tree, paths)),
 		}
+	}
+	for (key, (tree, paths)) in by_tree(saved) {
+		let found = tree.digests(&f.store, &paths).await?;
+		fetched.saved.insert(
+			key,
+			found.map(|found| {
+				paths
+					.into_iter()
+					.map(|path| {
+						let digest = found.get(&path).copied();
+						(path, digest)
+					})
+					.collect()
+			}),
+		);
 	}
 	Ok(fetched)
 }
@@ -994,6 +1012,21 @@ mod tests {
 			size,
 			source: "task_pod",
 		}
+	}
+
+	#[test]
+	fn participants_that_share_a_saved_tree_each_get_their_files() {
+		let shared = (Uuid::new_v4(), None, None);
+		let other = (shared.0, Some(Uuid::new_v4()), None);
+		let paths = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
+		let trees = by_tree([
+			(shared, "shared", paths(&["a.txt"])),
+			(other, "patched", paths(&["a.txt"])),
+			(shared, "shared again", paths(&["a.txt", "b.txt"])),
+		]);
+		assert_eq!(trees.len(), 2, "each tree is read once");
+		assert_eq!(trees[&shared], ("shared", paths(&["a.txt", "b.txt"])));
+		assert_eq!(trees[&other], ("patched", paths(&["a.txt"])));
 	}
 
 	#[test]
