@@ -68,7 +68,7 @@ pub(super) async fn unsent(
 		.await
 }
 
-async fn clock(tx: &mut dyn TransactionExecutor) -> Result<DateTime<Utc>> {
+pub(crate) async fn clock(tx: &mut dyn TransactionExecutor) -> Result<DateTime<Utc>> {
 	query_scalar(
 		&Query::select()
 			.expr(Expr::current_timestamp())

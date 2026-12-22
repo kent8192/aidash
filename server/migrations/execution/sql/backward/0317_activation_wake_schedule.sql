@@ -1,6 +1,5 @@
 -- #2016 PR 5 reverse: remove wake_schedule indexes, triggers, and helpers,
 -- and restore the previous activation trigger definitions.
-SET LOCAL aidash.scope = 'deployment';
 
 DROP INDEX public.run_activations_immediate_pending_idx;
 DROP INDEX public.run_activations_due_eligible_idx;

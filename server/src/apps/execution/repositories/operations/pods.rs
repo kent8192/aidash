@@ -797,6 +797,15 @@ impl Repository<'_> {
 			if !active_command_run(check.tx.as_mut(), op).await? {
 				return Ok(false);
 			}
+			// The first admission ended before the context and Runner calls. An
+			// older Run may have become eligible since, so take the shared
+			// boundary again in the transaction that records the send intent.
+			if let Some(wait) = placement::command_wait(&op.result)? {
+				let now = placement::clock(check.tx.as_mut()).await?;
+				if !placement::admit(check.tx.as_mut(), op.id, true, wait.space, now).await? {
+					return Ok(false);
+				}
+			}
 			crate::database::native::query(
 				&Query::select()
 					.expr(crate::database::scope::set_config(

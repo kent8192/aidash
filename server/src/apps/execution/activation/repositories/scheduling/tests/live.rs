@@ -45,12 +45,30 @@ async fn setup_store(db: &DatabaseFixture) -> (Store, Uuid, Uuid, Uuid, String) 
 	tx.execute(
 		&Query::insert()
 			.into_table(Alias::new("scratch_spaces"))
-			.columns(["id", "tenant", "node", "name"].map(Alias::new))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"node",
+					"name",
+					"creator",
+					"state",
+					"is_default",
+					"created_at",
+					"last_used_at",
+				]
+				.map(Alias::new),
+			)
 			.values_panic([
 				Expr::value(space),
 				Expr::value("acme"),
 				Expr::value(node.as_str()),
 				Expr::value("space"),
+				Expr::value("alice"),
+				Expr::value("active"),
+				Expr::value(false),
+				Expr::value(Utc::now()),
+				Expr::value(Utc::now()),
 			])
 			.to_string(PostgresQueryBuilder),
 		vec![],
@@ -297,6 +315,27 @@ async fn settle_obligations(store: &Store, run: Uuid) {
 		.execute(store.pool.fixture_driver())
 		.await
 		.unwrap();
+}
+
+/// Move a Run into `pending`'s wait, firing the schedule trigger.
+async fn set_wait(store: &Store, run: Uuid, pending: Value) {
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value(Alias::new("phase"), "WAITING")
+				.value(Alias::new("pending"), pending)
+				.and_where(Expr::col("id").eq(Expr::value(run)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 }
 
 async fn wake_row(store: &Store, run: Uuid) -> (String, Option<DateTime<Utc>>) {
@@ -713,8 +752,9 @@ async fn sound_superset_producer_contract_and_future_suppression(
 	)
 	.await;
 	assert_sound_superset(&store, team_run, false).await;
-	sqlx::query("INSERT INTO run_inputs (run_id, tenant, sender, content, idempotency_key) VALUES ($1, 'acme', 'sub', 'data', 'subnode_result:1')")
+	sqlx::query("INSERT INTO run_inputs (run_id, tenant, sender, content, idempotency_key) VALUES ($1, 'acme', 'sub', 'data', $2)")
 		.bind(team_run)
+		.bind(format!("{}1", aidash_domain::run_input::SUBNODE_RESULT_PREFIX))
 		.execute(store.pool.fixture_driver())
 		.await
 		.unwrap();
@@ -764,7 +804,7 @@ async fn sound_superset_producer_contract_and_future_suppression(
 	.unwrap();
 	assert_sound_superset(&store, ev_run, true).await;
 
-	// 4. human_requests answer.
+	// 4. human_requests answer. The Run's foreign key needs the request first.
 	let (th4, tk4) = add_thread_task(&store, space, &node).await;
 	let req_id = Uuid::new_v4();
 	let human_run = insert_run(
@@ -772,23 +812,15 @@ async fn sound_superset_producer_contract_and_future_suppression(
 		th4,
 		tk4,
 		&node,
-		"WAITING",
+		"READY",
 		"ACTIVE",
-		encode(
-			&RunState::Waiting(Box::new(WaitingState::Human {
-				request_id: req_id,
-				answer_by: None,
-				resume: ResumeState::Ready(ReadyState {}),
-			})),
-			&Default::default(),
-		)
-		.unwrap(),
+		encode(&RunState::Ready(ReadyState {}), &Default::default()).unwrap(),
 		valid_ctx(false),
 		now,
 	)
 	.await;
 	sqlx::query(
-		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt) VALUES ($1, 'acme', $2, $3, 'QUESTION', 'hi')",
+		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key) VALUES ($1, 'acme', $2, $3, 'QUESTION', 'hi', 'human-wait')",
 	)
 	.bind(req_id)
 	.bind(th4)
@@ -796,6 +828,25 @@ async fn sound_superset_producer_contract_and_future_suppression(
 	.execute(store.pool.fixture_driver())
 	.await
 	.unwrap();
+	let human_wait = encode(
+		&RunState::Waiting(Box::new(WaitingState::Human {
+			request_id: req_id,
+			answer_by: None,
+			resume: ResumeState::Ready(ReadyState {}),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	set_wait(&store, human_run, human_wait.clone()).await;
+	settle_obligations(&store, human_run).await;
+	assert_eq!(wake_row(&store, human_run).await.0, "event_only");
+	// A wait the domain cannot decode is due at once, whatever its schedule.
+	let mut broken = human_wait.clone();
+	broken["data"].as_object_mut().unwrap().remove("resume");
+	set_wait(&store, human_run, broken).await;
+	assert_eq!(wake_row(&store, human_run).await.0, "repair");
+	set_wait(&store, human_run, human_wait).await;
+	settle_obligations(&store, human_run).await;
 	assert_sound_superset(&store, human_run, false).await;
 	sqlx::query(
 		"UPDATE human_requests SET response = '\"yes\"'::jsonb, answered_by = 'alice' WHERE id = $1",
@@ -1285,7 +1336,13 @@ async fn phase2_placement_admission_shares_lock_between_runs_and_commands_withou
 	contender.rollback().await.unwrap();
 	adm_holder.rollback().await.unwrap();
 
-	// Also prove claim_discovered succeeds in Phase 2 when uncontended.
+	// The older prepared command still comes first. Once it ends, the younger
+	// Run is claimed in Phase 2.
+	sqlx::query("UPDATE core_operations SET state = 'cancelled' WHERE id = $1")
+		.bind(op_id)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let rev: i64 = sqlx::query_scalar("SELECT revision FROM task_executions WHERE id = $1")
 		.bind(run2)
@@ -1479,11 +1536,11 @@ async fn wake_deadlines_and_independent_waiting_audit_recover_omitted_page_two_r
 	ids.sort();
 	let missed_id = ids[129];
 	let req_id = Uuid::new_v4();
-	// Simulate an unforeseen producer omission: answered Human wait stuck in `event_only`
-	// with all `run_activations` settled, so normal `discover()` skips it.
+	// Simulate an unforeseen producer omission: a Human wait stored as `event_only`
+	// whose answer arrives while its obligation is lost, so `discover()` skips it.
 	sqlx::query(
-		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, response, answered_by) \
-		 VALUES ($1, 'acme', $2, $3, 'QUESTION', 'missed', '\"yes\"'::jsonb, 'alice')",
+		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key) \
+		 VALUES ($1, 'acme', $2, $3, 'QUESTION', 'missed', 'missed-wait')",
 	)
 	.bind(req_id)
 	.bind(thread)
@@ -1500,25 +1557,16 @@ async fn wake_deadlines_and_independent_waiting_audit_recover_omitted_page_two_r
 		&Default::default(),
 	)
 	.unwrap();
-	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	lock_order::execute_update_for_mode(
-		tx.as_mut(),
-		LockResource::TaskExecutions,
-		vec![LockKey::Uuid(missed_id)],
-		LockMode::NoKeyUpdate,
-		false,
-		|update| {
-			update
-				.value(Alias::new("pending"), missed_pending)
-				.value(Alias::new("wake_kind"), "event_only")
-				.value(Alias::new("next_wake_at"), None::<DateTime<Utc>>)
-				.and_where(Expr::col("id").eq(Expr::value(missed_id)));
-		},
+	set_wait(&store, missed_id, missed_pending).await;
+	sqlx::query(
+		"UPDATE human_requests SET response = '\"yes\"'::jsonb, answered_by = 'alice' WHERE id = $1",
 	)
+	.bind(req_id)
+	.execute(store.pool.fixture_driver())
 	.await
 	.unwrap();
-	tx.commit().await.unwrap();
 	settle_obligations(&store, missed_id).await;
+	assert_eq!(wake_row(&store, missed_id).await.0, "event_only");
 
 	// Add a future deferred run_activation and a live run_lease on page 1 rows.
 	sqlx::query(

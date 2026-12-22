@@ -212,6 +212,24 @@ BEGIN
     END IF;
 
     v_reason := v_data->>'reason';
+    -- A payload the domain cannot decode is due at once, so its repair must not
+    -- wait for a timer or an event. Check the fields the schedule never reads.
+    IF CASE v_reason
+           WHEN 'failure_delivery' THEN jsonb_typeof(v_data->'target') IS DISTINCT FROM 'string'
+           WHEN 'outage' THEN jsonb_typeof(v_data->'service') IS DISTINCT FROM 'string'
+                OR public.aidash_try_timestamptz(v_data->>'started_at') IS NULL
+                OR jsonb_typeof(v_data->'cadence') IS DISTINCT FROM 'string'
+           WHEN 'reconciliation' THEN jsonb_typeof(v_data->'key') IS DISTINCT FROM 'string'
+           ELSE false
+       END
+       OR (v_reason <> 'failure_delivery'
+           AND jsonb_typeof(v_data->'resume') IS DISTINCT FROM 'object')
+       OR (v_reason IN ('outage', 'timer', 'task_wait', 'workspace', 'human')
+           AND (v_data->'resume'->>'phase') IS NULL) THEN
+        RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+        RETURN;
+    END IF;
+
     IF v_reason IN ('outage', 'timer', 'failure_delivery') THEN
         v_wake_at := public.aidash_try_timestamptz(v_data->>'wake_at');
         IF v_wake_at IS NULL THEN
@@ -242,7 +260,12 @@ BEGIN
                        ra.reason LIKE 'thread_task:%'
                        AND (
                            NOT v_team_wait
-                           OR ra.reason ~ ':(COMPLETED|FAILED|CANCELLED|ABANDONED|BLOCKED)$'
+                           OR (
+                               COALESCE(v_recovery->'team_tasks', '[]'::jsonb)
+                                   ? split_part(ra.reason, ':', 2)
+                               AND split_part(ra.reason, ':', 3) IN
+                                   ('COMPLETED', 'FAILED', 'CANCELLED', 'ABANDONED', 'BLOCKED')
+                           )
                        )
                    )
                );
@@ -354,7 +377,9 @@ BEGIN
         IF v_app->>'source' = 'home' THEN
             v_req_id := public.aidash_try_uuid(v_app->>'request_id');
             v_wake_at := public.aidash_try_timestamptz(v_app->>'expires_at');
-            IF v_req_id IS NULL OR v_wake_at IS NULL THEN
+            IF v_req_id IS NULL OR v_wake_at IS NULL
+               OR jsonb_typeof(v_app->'key') IS DISTINCT FROM 'string'
+               OR jsonb_typeof(v_app->'call') IS DISTINCT FROM 'object' THEN
                 RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
                 RETURN;
             END IF;
@@ -416,19 +441,25 @@ $$;
 UPDATE public.task_executions te
    SET wake_kind = w.wake_kind,
        next_wake_at = w.next_wake_at
-  FROM LATERAL public.aidash_compute_task_execution_wake(
-      te.id,
-      te.task_id,
-      te.phase,
-      te.control,
-      te.revision,
-      te.causes,
-      te.pending,
-      te.context,
-      te.updated_at
+  FROM (
+      -- UPDATE cannot pass its target's columns to a LATERAL function.
+      SELECT source.id, computed.wake_kind, computed.next_wake_at
+        FROM public.task_executions source
+       CROSS JOIN LATERAL public.aidash_compute_task_execution_wake(
+           source.id,
+           source.task_id,
+           source.phase,
+           source.control,
+           source.revision,
+           source.causes,
+           source.pending,
+           source.context,
+           source.updated_at
+       ) AS computed
   ) AS w
- WHERE te.wake_kind IS DISTINCT FROM w.wake_kind
-    OR te.next_wake_at IS DISTINCT FROM w.next_wake_at;
+ WHERE te.id = w.id
+   AND (te.wake_kind IS DISTINCT FROM w.wake_kind
+        OR te.next_wake_at IS DISTINCT FROM w.next_wake_at);
 
 CREATE FUNCTION public.aidash_task_execution_wake_trigger() RETURNS trigger
     LANGUAGE plpgsql
@@ -529,9 +560,10 @@ BEGIN
                AND r.phase NOT IN ('COMPLETED', 'FAILED', 'CANCELLED');
         END IF;
     ELSIF TG_TABLE_NAME = 'run_inputs' THEN
-        IF NEW.idempotency_key LIKE 'subnode_result:%'
-           OR NEW.idempotency_key LIKE 'team_context:%'
-           OR NEW.idempotency_key LIKE 'background_exit:%' THEN
+        -- The reserved prefixes of aidash_domain::run_input and input_ledger.
+        IF starts_with(NEW.idempotency_key, 'subnode-result:')
+           OR starts_with(NEW.idempotency_key, 'team-context:')
+           OR starts_with(NEW.idempotency_key, 'background_exit:') THEN
             IF EXISTS (
                 SELECT 1 FROM public.task_executions r
                  WHERE r.id = NEW.run_id
@@ -580,9 +612,15 @@ BEGIN
                 SELECT id, tenant, revision, 'approval', v_state, v_due
                   FROM task_executions
                  WHERE id = target_run
-                   AND pending->'data'->>'reason' = 'approval'
-                   AND pending->'data'->'approval'->>'source' = 'capability'
-                   AND pending->'data'->'approval'->>'approval_id' = rec.id::text;
+                   AND phase NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                   -- The Run may be entering this wait in a transaction that
+                   -- read the undecided record and has not committed. Its row
+                   -- still shows the earlier phase here, so a decision always
+                   -- records its obligation; due() ignores one that is early.
+                   AND (v_state = 'pending' OR TG_OP = 'UPDATE' OR (
+                       pending->'data'->>'reason' = 'approval'
+                       AND pending->'data'->'approval'->>'source' = 'capability'
+                       AND pending->'data'->'approval'->>'approval_id' = rec.id::text));
             END IF;
         END IF;
     ELSIF TG_TABLE_NAME = 'core_runs' THEN
