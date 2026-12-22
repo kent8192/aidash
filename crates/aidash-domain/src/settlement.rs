@@ -2,6 +2,7 @@
 //! generation-time Deliverable lineage, deadlock-free Pilot Gate admission,
 //! and viewer-scoped status rollups (ADR 0253, #2075).
 
+pub mod disposition;
 pub mod failure;
 pub mod lineage;
 pub mod pilot;
@@ -11,11 +12,12 @@ pub mod reporting;
 #[cfg(test)]
 mod tests;
 
+pub use disposition::AttemptEvidence;
 pub use failure::{
-	BoundaryFailure, BudgetFailureCode, ContextFailureCode, DatabaseFailureCode, DriveFailureCode,
-	FailureDisclosure, FoldFailureCode, ForbiddenReason, GoalJudgeFailureCode,
-	PlacementFailureCode, ProtocolBoundary, ProviderFailureCode, RedactedCode, RetryClass,
-	RunnerFailureCode, ToolFailureCode,
+	ApplicationFailureCode, BoundaryFailure, BudgetFailureCode, ContextFailureCode,
+	DatabaseFailureCode, DriveFailureCode, FailureDisclosure, FoldFailureCode, ForbiddenReason,
+	GoalJudgeFailureCode, IdentityServiceFailureCode, PlacementFailureCode, ProtocolBoundary,
+	ProviderFailureCode, RedactedCode, RetryClass, RunnerFailureCode, ToolFailureCode,
 };
 pub use lineage::{
 	ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding, DeliverableId,

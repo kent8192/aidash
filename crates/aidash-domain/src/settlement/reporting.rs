@@ -121,7 +121,10 @@ pub fn current_state_from_task_and_settlement(
 		TaskStatus::Abandoned => CurrentWorkState::Abandoned,
 		TaskStatus::Completed => match latest_settlement {
 			None => CurrentWorkState::Completed,
-			Some(SettlementOutcome::RunAttempt { disposition, .. }) => match disposition {
+			Some(
+				SettlementOutcome::RunAttempt { disposition, .. }
+				| SettlementOutcome::TaskAttempt { disposition, .. },
+			) => match disposition {
 				RunDisposition::Completed { .. } => CurrentWorkState::Completed,
 				RunDisposition::Cancelled { .. } => CurrentWorkState::Cancelled,
 				RunDisposition::CouldNot { .. }
@@ -163,7 +166,8 @@ pub fn current_state_from_queue_item(status: QueueItemStatus) -> CurrentWorkStat
 /// `historical_failed_attempts` accounting (distinct from `Cancelled`/`Abandoned`).
 pub fn is_failed_settlement(outcome: &SettlementOutcome) -> bool {
 	match outcome {
-		SettlementOutcome::RunAttempt { disposition, .. } => matches!(
+		SettlementOutcome::RunAttempt { disposition, .. }
+		| SettlementOutcome::TaskAttempt { disposition, .. } => matches!(
 			disposition,
 			RunDisposition::CouldNot { .. }
 				| RunDisposition::GoalImpossible { .. }
@@ -191,6 +195,10 @@ pub fn settlement_failure_public_code(outcome: &SettlementOutcome) -> Option<&'s
 			disposition: RunDisposition::Failed { failure },
 			..
 		}
+		| SettlementOutcome::TaskAttempt {
+			disposition: RunDisposition::Failed { failure },
+			..
+		}
 		| SettlementOutcome::QueueItemAttempt {
 			disposition: QueueItemDisposition::Failed { failure },
 			..
@@ -200,6 +208,16 @@ pub fn settlement_failure_public_code(outcome: &SettlementOutcome) -> Option<&'s
 			..
 		} => Some(failure.public_code()),
 		SettlementOutcome::RunAttempt {
+			disposition:
+				RunDisposition::Completed { .. }
+				| RunDisposition::CouldNot { .. }
+				| RunDisposition::GoalImpossible { .. }
+				| RunDisposition::BudgetStop
+				| RunDisposition::Cancelled { .. }
+				| RunDisposition::OrphanedWork { .. },
+			..
+		}
+		| SettlementOutcome::TaskAttempt {
 			disposition:
 				RunDisposition::Completed { .. }
 				| RunDisposition::CouldNot { .. }

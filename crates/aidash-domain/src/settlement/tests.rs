@@ -58,6 +58,16 @@ fn boundary_failure_codes_stay_distinct_and_collapse_authority_outwardly() {
 		BoundaryFailure::Database(DatabaseFailureCode::SerializationConflict),
 		BoundaryFailure::Database(DatabaseFailureCode::LockTimeout),
 		BoundaryFailure::Database(DatabaseFailureCode::InvariantViolation),
+		BoundaryFailure::IdentityService(IdentityServiceFailureCode::SignInUnavailable),
+		BoundaryFailure::IdentityService(IdentityServiceFailureCode::CredentialStoreUnavailable),
+		BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest),
+		BoundaryFailure::Application(ApplicationFailureCode::Conflict),
+		BoundaryFailure::Application(ApplicationFailureCode::NotFound),
+		BoundaryFailure::Application(ApplicationFailureCode::MalformedData),
+		BoundaryFailure::Application(ApplicationFailureCode::QueueLimit),
+		BoundaryFailure::Application(ApplicationFailureCode::SettlementFailed),
+		BoundaryFailure::Application(ApplicationFailureCode::Internal),
+		BoundaryFailure::Application(ApplicationFailureCode::Unclassified),
 		BoundaryFailure::UnknownProtocol {
 			boundary: ProtocolBoundary::Runner,
 			redacted_code: RedactedCode::sanitize("ERR_X").unwrap(),
@@ -1529,5 +1539,229 @@ proptest! {
 					.is_clear()
 			);
 		}
+	}
+}
+
+mod attempt_ends {
+	use super::*;
+	use crate::{
+		RunPhase, TaskStatus,
+		goal::{Judgment, Verdict, VerdictRecord, scope::GoalRevision},
+		run_state::{RunCauses, TerminalCause, TerminalKind},
+	};
+
+	fn verdict(run_id: Uuid, verdict: Verdict) -> VerdictRecord {
+		VerdictRecord {
+			run_id,
+			response_epoch: 1,
+			goal: "Ship the report".into(),
+			judgment: Judgment {
+				verdict,
+				reason: "checked".into(),
+			},
+			model: None,
+			cost_nanocredits: None,
+			judged_at: "2030-01-01T00:00:00Z".parse().unwrap(),
+			input_digest: Some(sample_digest('a')),
+			identity: None,
+		}
+	}
+
+	fn ended(cause: TerminalCause) -> RunCauses {
+		RunCauses {
+			terminal_cause: Some(cause),
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn attempt_ids_repeat_for_one_attempt_and_never_across_subjects() {
+		let id = Uuid::from_u128(7);
+		assert_eq!(AttemptId::for_run(id, 0), AttemptId::for_run(id, 0));
+		let ids = BTreeSet::from([
+			AttemptId::for_run(id, 0),
+			AttemptId::for_run(id, 1),
+			AttemptId::for_queue_item(id),
+			AttemptId::for_task(id, 0),
+			AttemptId::for_task(id, 1),
+		]);
+		assert_eq!(ids.len(), 5);
+		assert_eq!(
+			ids.iter()
+				.map(|attempt| SettlementId::for_attempt(*attempt))
+				.collect::<BTreeSet<_>>()
+				.len(),
+			5
+		);
+	}
+
+	#[rstest]
+	#[case::unknown(
+		TerminalCause::failed(TerminalKind::HarnessFailure, "stopped"),
+		RunDisposition::Failed {
+			failure: BoundaryFailure::Application(ApplicationFailureCode::Unclassified),
+		},
+		RetryClass::RequiresHuman
+	)]
+	#[case::typed(
+		TerminalCause::failed(TerminalKind::HarnessFailure, "the Pod was lost")
+			.from_boundary(BoundaryFailure::Runner(RunnerFailureCode::PodOutage)),
+		RunDisposition::Failed {
+			failure: BoundaryFailure::Runner(RunnerFailureCode::PodOutage),
+		},
+		RetryClass::SameGoalEligible
+	)]
+	#[case::could_not(
+		TerminalCause::failed(TerminalKind::CouldNot, "the page is private"),
+		RunDisposition::CouldNot { reason: reason("the page is private") },
+		RetryClass::RequiresGoalOrPlanChange
+	)]
+	#[case::budget_stop(
+		TerminalCause::new(TerminalKind::BudgetStop),
+		RunDisposition::BudgetStop,
+		RetryClass::RequiresHuman
+	)]
+	#[case::hard_limit(
+		TerminalCause::new(TerminalKind::HarnessFailure)
+			.from_boundary(BoundaryFailure::Budget(BudgetFailureCode::HardLimitReached)),
+		RunDisposition::BudgetStop,
+		RetryClass::RequiresHuman
+	)]
+	#[case::settle_failed(
+		TerminalCause::new(TerminalKind::SettleFailed),
+		RunDisposition::Failed {
+			failure: BoundaryFailure::Application(ApplicationFailureCode::SettlementFailed),
+		},
+		RetryClass::RequiresHuman
+	)]
+	fn a_failed_attempt_keeps_its_recorded_cause(
+		#[case] cause: TerminalCause,
+		#[case] expected: RunDisposition,
+		#[case] retry: RetryClass,
+	) {
+		let causes = ended(cause);
+		let disposition = AttemptEvidence {
+			causes: Some(&causes),
+			..Default::default()
+		}
+		.run(RunPhase::Failed)
+		.unwrap();
+		assert_eq!(disposition, expected);
+		assert_eq!(disposition.retry_class(), retry);
+	}
+
+	#[test]
+	fn a_cancel_reports_who_stopped_it_and_an_open_phase_settles_nothing() {
+		let evidence = AttemptEvidence {
+			cancelled: Some(CancelReason::ParentEnded),
+			..Default::default()
+		};
+		assert_eq!(
+			evidence.run(RunPhase::Cancelled).unwrap(),
+			RunDisposition::Cancelled {
+				reason: CancelReason::ParentEnded
+			}
+		);
+		assert!(evidence.run(RunPhase::Waiting).is_err());
+	}
+
+	#[test]
+	fn a_verdict_is_adopted_only_for_its_attempt_and_goal_revision() {
+		let run = Uuid::from_u128(3);
+		let attempt = AttemptId::for_run(run, 0);
+		let first = GoalRevision::INITIAL;
+		let stored = verdict(run, Verdict::Met)
+			.identified(Uuid::from_u128(9), attempt, first)
+			.unwrap();
+
+		let adopted = stored.adopt(attempt, first).unwrap();
+		assert_eq!(adopted.verdict_id(), Uuid::from_u128(9));
+		assert_eq!(adopted.attempt_id(), attempt);
+
+		assert!(stored.adopt(AttemptId::for_run(run, 1), first).is_err());
+		assert!(stored.adopt(attempt, GoalRevision(2)).is_err());
+		assert!(verdict(run, Verdict::Met).adopt(attempt, first).is_err());
+		let open = verdict(run, Verdict::NotYet)
+			.identified(Uuid::from_u128(9), attempt, first)
+			.unwrap();
+		assert!(open.adopt(attempt, first).is_err());
+	}
+
+	#[test]
+	fn the_fingerprint_changes_with_the_goal_revision_and_the_input() {
+		let run = Uuid::from_u128(3);
+		let attempt = AttemptId::for_run(run, 0);
+		let fingerprint = |record: &VerdictRecord, revision| {
+			record
+				.identified(Uuid::from_u128(9), attempt, revision)
+				.unwrap()
+				.identity
+				.unwrap()
+				.evidence_fingerprint
+		};
+		let first = verdict(run, Verdict::Met);
+		let mut other = first.clone();
+		other.input_digest = Some(sample_digest('b'));
+		assert_ne!(
+			fingerprint(&first, GoalRevision(1)),
+			fingerprint(&first, GoalRevision(2))
+		);
+		assert_ne!(
+			fingerprint(&first, GoalRevision(1)),
+			fingerprint(&other, GoalRevision(1))
+		);
+	}
+
+	#[test]
+	fn an_impossible_goal_does_not_settle_without_its_verdict() {
+		let causes = ended(TerminalCause::new(TerminalKind::GoalImpossible));
+		let evidence = AttemptEvidence {
+			causes: Some(&causes),
+			..Default::default()
+		};
+		assert!(evidence.run(RunPhase::Failed).is_err());
+	}
+
+	#[test]
+	fn a_task_without_its_own_run_ends_as_a_task_only() {
+		let task_id = Uuid::from_u128(5);
+		let attempt_id = AttemptId::for_task(task_id, 0);
+		let record = |settled_at: &str| {
+			SettlementRecord::new(
+				SettlementId::for_attempt(attempt_id),
+				SettlementOutcome::TaskAttempt {
+					task_id,
+					attempt_id,
+					disposition: RunDisposition::Completed { verdict_ref: None },
+				},
+				vec![],
+				vec![],
+				vec![],
+				None,
+				settled_at.parse().unwrap(),
+			)
+			.unwrap()
+		};
+		let first = record("2030-01-01T00:00:00Z");
+		assert!(first.same_settlement(&record("2030-01-02T00:00:00Z")));
+		assert_eq!(
+			TerminalTransition::from_settlement(first)
+				.unwrap()
+				.next_state(),
+			TerminalTargetState::TaskOnly {
+				task_status: TaskStatus::Completed
+			}
+		);
+	}
+
+	#[test]
+	fn a_run_reader_sees_every_refusal_alike() {
+		let cause = TerminalCause::new(TerminalKind::HarnessFailure).from_boundary(
+			BoundaryFailure::Authority(ForbiddenReason::CrossNodeGrantRevoked),
+		);
+		assert_eq!(
+			cause.failure,
+			Some(BoundaryFailure::Authority(ForbiddenReason::PolicyDenied))
+		);
 	}
 }

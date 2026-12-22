@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::settlement::RetryClass;
 use std::collections::BTreeSet;
 
 #[test]
@@ -121,7 +122,6 @@ fn non_authority_domain_mappers_preserve_distinct_public_codes() {
 #[test]
 fn all_authority_reasons_collapse_to_authority_denied_public_code() {
 	let reasons = [
-		ForbiddenReason::Unspecified,
 		ForbiddenReason::PolicyDenied,
 		ForbiddenReason::ReadRecheckFailed,
 		ForbiddenReason::CrossNodeGrantRevoked,
@@ -187,5 +187,117 @@ fn context_and_upstream_and_list_mappers_preserve_origins() {
 	assert_eq!(
 		Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed).to_string(),
 		"forbidden"
+	);
+}
+
+/// One source error per origin. Two origins that read alike would let a person
+/// retry the wrong thing.
+#[test]
+fn every_origin_keeps_its_own_code() {
+	let upstream = |service| Error::upstream(service, "call", "refused");
+	let cases = [
+		(
+			Error::Conflict("changed".into()),
+			"application.conflict",
+			RetryClass::SameGoalEligible,
+		),
+		(
+			Error::Invalid("bad".into()),
+			"application.invalid_request",
+			RetryClass::RequiresGoalOrPlanChange,
+		),
+		(
+			Error::NotFound("task".into()),
+			"application.not_found",
+			RetryClass::RequiresGoalOrPlanChange,
+		),
+		(
+			Error::from(serde_json::from_str::<u8>("x").unwrap_err()),
+			"application.malformed_data",
+			RetryClass::RequiresHuman,
+		),
+		(
+			Error::QueueLimit,
+			"application.queue_limit",
+			RetryClass::SameGoalEligible,
+		),
+		(
+			Error::Internal("poisoned".into()),
+			"application.internal",
+			RetryClass::RequiresHuman,
+		),
+		(
+			upstream(Service::Oidc),
+			"identity.sign_in_unavailable",
+			RetryClass::SameGoalEligible,
+		),
+		(
+			upstream(Service::SecretStore),
+			"identity.credential_store_unavailable",
+			RetryClass::SameGoalEligible,
+		),
+		(
+			upstream(Service::ModelProvider),
+			"provider.service_unavailable",
+			RetryClass::SameGoalEligible,
+		),
+		(
+			Error::RunLockContended,
+			"database.lock_timeout",
+			RetryClass::SameGoalEligible,
+		),
+		(
+			Error::StaleTaskPodRead,
+			"placement.stale_generation",
+			RetryClass::SameGoalEligible,
+		),
+		(
+			Error::Forbidden,
+			"authority.denied",
+			RetryClass::RequiresHuman,
+		),
+	];
+	let mut codes = BTreeSet::new();
+	for (error, code, retry) in cases {
+		let failure = map_application_error(&error);
+		assert_eq!(failure.public_code(), code, "source={error:?}");
+		assert_eq!(failure.retry_class(), retry, "source={error:?}");
+		assert!(codes.insert(code), "duplicate {code}");
+	}
+}
+
+#[test]
+fn an_outage_of_a_sign_in_service_is_not_a_refusal() {
+	for service in [
+		Service::OAuth,
+		Service::Oidc,
+		Service::IdentityPlatform,
+		Service::SecretStore,
+		Service::Broker,
+	] {
+		assert!(matches!(
+			map_upstream_service(service),
+			BoundaryFailure::IdentityService(_)
+		));
+	}
+}
+
+#[test]
+fn a_step_failure_without_its_error_stays_typed_or_unclassified() {
+	assert_eq!(
+		map_execution_failure(&ExecutionFailure::Other("odd".into())),
+		BoundaryFailure::Application(ApplicationFailureCode::Unclassified)
+	);
+	assert_eq!(
+		map_execution_failure(&ExecutionFailure::Throttle {
+			status: 429,
+			retry_after: None,
+			message: "slow down".into(),
+		}),
+		BoundaryFailure::Provider(ProviderFailureCode::RateLimited)
+	);
+	assert_eq!(
+		map_execution_failure(&ExecutionFailure::Database("corrupt".into())),
+		BoundaryFailure::Database(DatabaseFailureCode::InvariantViolation)
 	);
 }

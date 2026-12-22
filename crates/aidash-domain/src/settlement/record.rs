@@ -17,6 +17,8 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 const MAX_REASON_CHARS: usize = 2_000;
+const ATTEMPT_ID_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0001_0000_7000_8000_0000_0000_0001);
+const SETTLEMENT_ID_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0002_0000_7000_8000_0000_0000_0002);
 
 /// Independent immutable attempt identifier (never a resettable counter).
 #[derive(
@@ -28,6 +30,29 @@ pub struct AttemptId(Uuid);
 impl AttemptId {
 	pub fn new() -> Self {
 		Self(Uuid::now_v7())
+	}
+
+	/// The attempt a Run is on. A resume raises `completion_attempt`, so each
+	/// attempt has its own ID while a replay of one converges on it. Both Nodes
+	/// of a remote execution derive the same ID.
+	pub fn for_run(run_id: Uuid, completion_attempt: u32) -> Self {
+		Self::derived(format!("run:{run_id}:attempt:{completion_attempt}"))
+	}
+
+	/// The attempt of a Work Queue item. Each dispatch and each retry creates a
+	/// new Item Task, so the Task names the attempt from dispatch to settlement.
+	pub fn for_queue_item(item_task_id: Uuid) -> Self {
+		Self::derived(format!("queue_item:{item_task_id}"))
+	}
+
+	/// The attempt of a Task that ends without a Run of its own. `settled` is
+	/// the number of attempts of the Task that were settled before this one.
+	pub fn for_task(task_id: Uuid, settled: u32) -> Self {
+		Self::derived(format!("task:{task_id}:attempt:{settled}"))
+	}
+
+	fn derived(name: String) -> Self {
+		Self(Uuid::new_v5(&ATTEMPT_ID_NAMESPACE, name.as_bytes()))
 	}
 
 	pub fn from_uuid(id: Uuid) -> Self {
@@ -55,6 +80,22 @@ pub struct SettlementId(Uuid);
 impl SettlementId {
 	pub fn new() -> Self {
 		Self(Uuid::now_v7())
+	}
+
+	/// One attempt has one settlement.
+	pub fn for_attempt(attempt_id: AttemptId) -> Self {
+		Self(Uuid::new_v5(
+			&SETTLEMENT_ID_NAMESPACE,
+			format!("attempt:{}", attempt_id.as_uuid()).as_bytes(),
+		))
+	}
+
+	/// The settlement of a Task nobody started, at the revision that ended it.
+	pub fn for_pre_start(task_id: Uuid, revision: i64) -> Self {
+		Self(Uuid::new_v5(
+			&SETTLEMENT_ID_NAMESPACE,
+			format!("prestart:{task_id}:{revision}").as_bytes(),
+		))
 	}
 
 	pub fn from_uuid(id: Uuid) -> Self {
@@ -97,6 +138,18 @@ impl Sha256Digest {
 			));
 		}
 		Ok(Self(trimmed.to_owned()))
+	}
+
+	/// Digest of `parts` in order. Each is length-prefixed, so moving a byte
+	/// from one part to the next changes the digest.
+	pub fn of(parts: &[&[u8]]) -> Self {
+		use crate::goal::evidence::{feed_bytes, finalize_hex};
+		use sha2::{Digest as _, Sha256};
+		let mut hasher = Sha256::new();
+		for part in parts {
+			feed_bytes(&mut hasher, part);
+		}
+		Self(finalize_hex(hasher))
 	}
 
 	pub fn as_str(&self) -> &str {
@@ -303,6 +356,18 @@ pub enum RunDisposition {
 }
 
 impl RunDisposition {
+	fn terminal_state(&self) -> (RunPhase, TaskStatus) {
+		match self {
+			Self::Completed { .. } => (RunPhase::Completed, TaskStatus::Completed),
+			Self::Cancelled { .. } => (RunPhase::Cancelled, TaskStatus::Cancelled),
+			Self::CouldNot { .. }
+			| Self::GoalImpossible { .. }
+			| Self::BudgetStop
+			| Self::OrphanedWork { .. }
+			| Self::Failed { .. } => (RunPhase::Failed, TaskStatus::Failed),
+		}
+	}
+
 	/// The adopted verdict this disposition rests on, when a judge decided it.
 	pub fn verdict_ref(&self) -> Option<&AdoptedVerdictRef> {
 		match self {
@@ -413,6 +478,14 @@ pub enum SettlementOutcome {
 		attempt_id: AttemptId,
 		disposition: QueueItemDisposition,
 	},
+	/// A Task that started and ended without a Run of its own: the private
+	/// Card of a received Run, or a member whose work another Run closed. The
+	/// Run that wrote the end is never named as the Task's own attempt.
+	TaskAttempt {
+		task_id: Uuid,
+		attempt_id: AttemptId,
+		disposition: RunDisposition,
+	},
 	PreStartTermination {
 		target: PreStartTarget,
 		disposition: PreStartDisposition,
@@ -424,6 +497,7 @@ impl SettlementOutcome {
 		match self {
 			Self::RunAttempt { disposition, .. } => disposition.retry_class(),
 			Self::QueueItemAttempt { disposition, .. } => disposition.retry_class(),
+			Self::TaskAttempt { disposition, .. } => disposition.retry_class(),
 			Self::PreStartTermination { disposition, .. } => disposition.retry_class(),
 		}
 	}
@@ -432,6 +506,9 @@ impl SettlementOutcome {
 		matches!(
 			self,
 			Self::RunAttempt {
+				disposition: RunDisposition::Completed { .. },
+				..
+			} | Self::TaskAttempt {
 				disposition: RunDisposition::Completed { .. },
 				..
 			} | Self::QueueItemAttempt {
@@ -443,7 +520,9 @@ impl SettlementOutcome {
 
 	pub fn verdict_ref(&self) -> Option<&AdoptedVerdictRef> {
 		match self {
-			Self::RunAttempt { disposition, .. } => disposition.verdict_ref(),
+			Self::RunAttempt { disposition, .. } | Self::TaskAttempt { disposition, .. } => {
+				disposition.verdict_ref()
+			}
 			Self::QueueItemAttempt { disposition, .. } => disposition.verdict_ref(),
 			Self::PreStartTermination { .. } => None,
 		}
@@ -451,9 +530,9 @@ impl SettlementOutcome {
 
 	pub fn attempt_id(&self) -> Option<AttemptId> {
 		match self {
-			Self::RunAttempt { attempt_id, .. } | Self::QueueItemAttempt { attempt_id, .. } => {
-				Some(*attempt_id)
-			}
+			Self::RunAttempt { attempt_id, .. }
+			| Self::QueueItemAttempt { attempt_id, .. }
+			| Self::TaskAttempt { attempt_id, .. } => Some(*attempt_id),
 			Self::PreStartTermination { .. } => None,
 		}
 	}
@@ -644,6 +723,15 @@ impl SettlementRecord {
 		self.settled_at
 	}
 
+	/// Whether both records say the same about the same attempt. Only the
+	/// moment of writing may differ between a settlement and its replay.
+	pub fn same_settlement(&self, other: &Self) -> bool {
+		Self {
+			settled_at: other.settled_at,
+			..self.clone()
+		} == *other
+	}
+
 	/// Effective failure-time retry class after checking whether every
 	/// [`UnrecordedCallRecord`] has an explicit [`ExternalEffectAcknowledgement`].
 	pub fn effective_retry_class(
@@ -724,24 +812,15 @@ impl TerminalTransition {
 	pub fn from_settlement(settlement: SettlementRecord) -> Result<Self> {
 		let next_state = match settlement.outcome() {
 			SettlementOutcome::RunAttempt { disposition, .. } => {
-				let (run_phase, task_status) = match disposition {
-					RunDisposition::Completed { .. } => {
-						(RunPhase::Completed, TaskStatus::Completed)
-					}
-					RunDisposition::Cancelled { .. } => {
-						(RunPhase::Cancelled, TaskStatus::Cancelled)
-					}
-					RunDisposition::CouldNot { .. }
-					| RunDisposition::GoalImpossible { .. }
-					| RunDisposition::BudgetStop
-					| RunDisposition::OrphanedWork { .. }
-					| RunDisposition::Failed { .. } => (RunPhase::Failed, TaskStatus::Failed),
-				};
+				let (run_phase, task_status) = disposition.terminal_state();
 				TerminalTargetState::RunAndTask {
 					run_phase,
 					task_status,
 				}
 			}
+			SettlementOutcome::TaskAttempt { disposition, .. } => TerminalTargetState::TaskOnly {
+				task_status: disposition.terminal_state().1,
+			},
 			SettlementOutcome::QueueItemAttempt { disposition, .. } => {
 				let status = match disposition {
 					QueueItemDisposition::Completed { .. } => QueueItemStatus::Completed,

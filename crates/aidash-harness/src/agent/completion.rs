@@ -7,6 +7,7 @@ use aidash_domain::{
 	goal::{
 		Judgment, OutcomeDeclaration, Verdict, VerdictRecord,
 		evidence::{Evidence, PublishAttempt, PublishFailure},
+		judge_input_digest,
 	},
 	model_call::Purpose,
 	provider::{InputFormat, ModelContext, ModelRequest, ToolCall},
@@ -72,6 +73,8 @@ impl Executor<'_> {
 						model: None,
 						cost_nanocredits: None,
 						judged_at: chrono::Utc::now(),
+						input_digest: Some(judge_input_digest(evidence, answer)?),
+						identity: None,
 					});
 				}
 				Err(
@@ -99,6 +102,8 @@ impl Executor<'_> {
 							model: Some(model),
 							cost_nanocredits,
 							judged_at: chrono::Utc::now(),
+							input_digest: Some(judge_input_digest(evidence, answer)?),
+							identity: None,
 						});
 						break;
 					}

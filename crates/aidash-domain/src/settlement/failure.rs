@@ -1,6 +1,7 @@
 //! Origin-indexed nested technical failures, retry classification, and
 //! three-tier disclosure boundaries (ADR 0196, ADR 0253, #1736).
 
+pub use crate::forbidden::ForbiddenReason;
 use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -134,22 +135,6 @@ pub enum ToolFailureCode {
 	ExecutionFailed,
 }
 
-/// Internal reason carried by `Error::Forbidden(ForbiddenReason)` without
-/// altering outward HTTP or model text (ADR 0120, #1736).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ForbiddenReason {
-	Unspecified,
-	PolicyDenied,
-	ReadRecheckFailed,
-	CrossNodeGrantRevoked,
-	CapabilityUnapproved,
-	ThreadVisibilityDenied,
-	DriveAccessDenied,
-	AccountSuspended,
-	HandoffProvenanceDenied,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FoldFailureCode {
@@ -201,6 +186,31 @@ pub enum DatabaseFailureCode {
 	InvariantViolation,
 }
 
+/// A service that signs a person or a Run in, or holds what it signs in with.
+/// Its outage is not a refusal, so it is never an `Authority` failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityServiceFailureCode {
+	SignInUnavailable,
+	CredentialStoreUnavailable,
+}
+
+/// A failure Aidash itself met, with no outside service involved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicationFailureCode {
+	InvalidRequest,
+	Conflict,
+	NotFound,
+	MalformedData,
+	QueueLimit,
+	/// Settling the work the Run held kept failing.
+	SettlementFailed,
+	Internal,
+	/// The end recorded no cause. Nobody may guess a retryable one for it.
+	Unclassified,
+}
+
 /// Origin-indexed nested technical failure.
 ///
 /// Pairing an origin with another origin's code fails to compile:
@@ -230,6 +240,8 @@ pub enum BoundaryFailure {
 	Budget(BudgetFailureCode),
 	Context(ContextFailureCode),
 	Database(DatabaseFailureCode),
+	IdentityService(IdentityServiceFailureCode),
+	Application(ApplicationFailureCode),
 	UnknownProtocol {
 		boundary: ProtocolBoundary,
 		redacted_code: RedactedCode,
@@ -301,6 +313,22 @@ impl BoundaryFailure {
 				| DatabaseFailureCode::SerializationConflict
 				| DatabaseFailureCode::LockTimeout => RetryClass::SameGoalEligible,
 				DatabaseFailureCode::InvariantViolation => RetryClass::RequiresHuman,
+			},
+			Self::IdentityService(code) => match code {
+				IdentityServiceFailureCode::SignInUnavailable
+				| IdentityServiceFailureCode::CredentialStoreUnavailable => RetryClass::SameGoalEligible,
+			},
+			Self::Application(code) => match code {
+				ApplicationFailureCode::Conflict | ApplicationFailureCode::QueueLimit => {
+					RetryClass::SameGoalEligible
+				}
+				ApplicationFailureCode::InvalidRequest | ApplicationFailureCode::NotFound => {
+					RetryClass::RequiresGoalOrPlanChange
+				}
+				ApplicationFailureCode::MalformedData
+				| ApplicationFailureCode::SettlementFailed
+				| ApplicationFailureCode::Internal
+				| ApplicationFailureCode::Unclassified => RetryClass::RequiresHuman,
 			},
 			Self::UnknownProtocol { .. } => RetryClass::RequiresHuman,
 		}
@@ -384,6 +412,26 @@ impl BoundaryFailure {
 			Self::Database(DatabaseFailureCode::InvariantViolation) => {
 				"database.invariant_violation"
 			}
+			Self::IdentityService(IdentityServiceFailureCode::SignInUnavailable) => {
+				"identity.sign_in_unavailable"
+			}
+			Self::IdentityService(IdentityServiceFailureCode::CredentialStoreUnavailable) => {
+				"identity.credential_store_unavailable"
+			}
+			Self::Application(ApplicationFailureCode::InvalidRequest) => {
+				"application.invalid_request"
+			}
+			Self::Application(ApplicationFailureCode::Conflict) => "application.conflict",
+			Self::Application(ApplicationFailureCode::NotFound) => "application.not_found",
+			Self::Application(ApplicationFailureCode::MalformedData) => {
+				"application.malformed_data"
+			}
+			Self::Application(ApplicationFailureCode::QueueLimit) => "application.queue_limit",
+			Self::Application(ApplicationFailureCode::SettlementFailed) => {
+				"application.settlement_failed"
+			}
+			Self::Application(ApplicationFailureCode::Internal) => "application.internal",
+			Self::Application(ApplicationFailureCode::Unclassified) => "application.unclassified",
 			Self::UnknownProtocol {
 				boundary: ProtocolBoundary::Runner,
 				..

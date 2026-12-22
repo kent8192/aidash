@@ -3,6 +3,7 @@ use crate::authorization::refusal_note::Note;
 use aidash_domain::{
 	context::recovery::Failure as ContextFailure,
 	semantic::Failure as SemanticFailure,
+	settlement::BoundaryFailure,
 	tool::{AuthorityRefusal, RefusalCheck},
 };
 
@@ -205,6 +206,25 @@ pub enum ExecutionFailure {
 	Database(String),
 	Other(String),
 }
+
+/// A step failure with the boundary it came from. The classification decides
+/// what the Run does next; the boundary is what its settlement records if the
+/// failure ends it (ADR 0253).
+#[derive(Debug)]
+pub struct StepFailure {
+	pub failure: ExecutionFailure,
+	pub boundary: BoundaryFailure,
+}
+
+impl From<ExecutionFailure> for StepFailure {
+	fn from(failure: ExecutionFailure) -> Self {
+		Self {
+			boundary: crate::settlement_mappers::map_execution_failure(&failure),
+			failure,
+		}
+	}
+}
+
 impl ExecutionFailure {
 	/// The fixed code a retry after this failure records as the Run's Last
 	/// Transient Error (#1848). None for a failure the Run does not retry.

@@ -9,6 +9,7 @@ use aidash_application::ports::activation::{Approval, RecoveryCursor, Scheduling
 use aidash_domain::{
 	Run, RunMetadata, RunState, TaskStatus,
 	run_state::{PersistedCapability, RawRun, TerminalCause, TerminalKind, WaitKind},
+	settlement::{ApplicationFailureCode, BoundaryFailure},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -270,12 +271,15 @@ impl<E: Executor> Scope<E> {
 		owned: &RunMetadata,
 		token: Uuid,
 		state: &RunState,
-		failure: Option<&str>,
+		failure: Option<(&str, BoundaryFailure)>,
 	) -> Result<()> {
 		let mut causes = owned.causes.clone();
 		match failure {
-			Some(failure) => {
-				causes.end(TerminalCause::failed(TerminalKind::HarnessFailure, failure));
+			Some((failure, boundary)) => {
+				causes.end(
+					TerminalCause::failed(TerminalKind::HarnessFailure, failure)
+						.from_boundary(boundary),
+				);
 				causes.wait(WaitKind::Delivery, failure, None);
 			}
 			None => causes.end(TerminalCause::new(TerminalKind::Cancelled)),
@@ -852,7 +856,8 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		reason: &str,
 		node: &str,
 	) -> aidash_application::Result<()> {
-		self.deliver_failure(owned, token, state, Some(reason))
+		let boundary = BoundaryFailure::Application(ApplicationFailureCode::MalformedData);
+		self.deliver_failure(owned, token, state, Some((reason, boundary)))
 			.await?;
 		// Preserve the original trigger/event transaction; damaged Context is never read.
 		crate::apps::execution::models::event_records::activation(
@@ -876,7 +881,9 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		node: &str,
 		lease_recoveries: u32,
 	) -> aidash_application::Result<()> {
-		self.deliver_failure(owned, token, state, Some(reason))
+		// Nothing says why the worker kept losing the step, so no cause is guessed.
+		let boundary = BoundaryFailure::Application(ApplicationFailureCode::Unclassified);
+		self.deliver_failure(owned, token, state, Some((reason, boundary)))
 			.await?;
 		// Record the Crash Loop Failure in the same transaction as failure delivery.
 		crate::apps::execution::models::event_records::activation(
