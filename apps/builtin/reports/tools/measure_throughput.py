@@ -364,7 +364,11 @@ def scripted(
     existing: list[dict[str, Any]],
     named: Callable[[str, datetime], bool],
 ) -> Iterator[dict[str, Any]]:
-    """The measurements wholly written by tools the indicator named, newest first."""
+    """The measurements that count and cover a tool's period, newest first.
+
+    A person may have corrected the number since: the Report counts it still
+    (`countsFor`), so its period must not be counted again.
+    """
     # Values written together share their creation time.
     def written(record: dict[str, Any]) -> tuple[datetime, datetime]:
         return parse_time(record["createdAt"]), parse_time(record["data"]["measuredAt"])
@@ -375,8 +379,15 @@ def scripted(
         if record["data"].get("sourceKind") != "script_tool" or measured_at > created_at + CLOCK_SKEW:
             continue
         history = list(collection.history(record["id"]))
-        writers = [field_provenance(history, field) for field in MEASUREMENT_FIELDS]
-        if all(w.get("scriptToolVersion") and named(w["scriptToolVersion"], parse_time(w["changedAt"])) for w in writers):
+
+        def accepted(field: str) -> bool:
+            writer = field_provenance(history, field)
+            if tool := writer.get("scriptToolVersion"):
+                return named(tool, parse_time(writer["changedAt"]))
+            corrected = field in ("value", "status") and writer.get("changedBy") and not writer.get("runId")
+            return bool(corrected)
+
+        if all(accepted(field) for field in MEASUREMENT_FIELDS):
             yield record
 
 

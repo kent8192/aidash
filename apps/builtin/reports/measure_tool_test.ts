@@ -158,6 +158,33 @@ Deno.test(
   },
 );
 
+Deno.test("a number a person corrected still covers its period", async () => {
+  const api = tenant();
+  const kgi = kgiOf(api, "bob");
+  const extra = { sourceKind: "script_tool" };
+  const value = addMeasurement(
+    api,
+    "eng",
+    kgi,
+    7,
+    script("bob"),
+    ago(api, 60),
+    extra,
+  );
+  api.update(value, { value: 6 }, viaReports("bob"), ago(api, 50));
+  addTask(api, "old", "eng", { endedAt: ago(api, 90) });
+  addTask(api, "new", "eng", { endedAt: ago(api, 45) });
+  const { result } = await run(api, "bob", {
+    node: "eng",
+    indicator_id: kgi,
+    indicator_kind: "kgi",
+  });
+  assertEquals([result.status, result.value], ["ok", 1]);
+  api.now = new Date();
+  const { html } = await visit(api, "bob").get("/view");
+  assertIncludes(card(html, "kgi", kgi), "7 <small>tasks</small>");
+});
+
 Deno.test(
   "another tool's value, or a time still to come, does not move the start",
   async () => {
