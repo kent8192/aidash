@@ -1,5 +1,5 @@
 use aidash_runner::*;
-use aidash_runner_protocol::{control::*, version::*};
+use aidash_runner_protocol::{control::*, task::*, version::*};
 use axum::{
 	body::Bytes,
 	http::request::Parts,
@@ -29,6 +29,89 @@ struct Controller {
 	release: Notify,
 	done: Notify,
 	chunks: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+	polls: std::sync::Mutex<Vec<(Option<Uuid>, u64)>>,
+}
+fn stale() -> Failure {
+	Failure(
+		axum::http::StatusCode::CONFLICT,
+		Box::new(Refusal {
+			code: aidash_runner_protocol::ExecutionPodErrorCode::StaleGeneration,
+			message: "placement retired".into(),
+			detail: None,
+		}),
+	)
+}
+fn trace() -> opentelemetry::TraceId {
+	tracing::Span::current()
+		.context()
+		.span()
+		.span_context()
+		.trace_id()
+}
+#[async_trait::async_trait]
+impl TaskPodControl for Controller {
+	/// Answers the trace of the request as its boot.
+	async fn observations(&self, boot: Option<Uuid>, after: u64) -> Reply<ObservationPoll> {
+		self.polls.lock().unwrap().push((boot, after));
+		Ok(ObservationPoll {
+			boot: Uuid::from_bytes(trace().to_bytes()),
+			next: after,
+			observed_at: 0,
+			settled_at: 0,
+			complete: true,
+			snapshot: Snapshot {
+				pods: vec![],
+				volumes: vec![],
+				nodes: vec![],
+			},
+			observations: vec![],
+			warm_pool_size: 2,
+		})
+	}
+	async fn expand(&self, request: ExpandRequest) -> Reply<ExpandResponse> {
+		if request.target_bytes == 1 {
+			return Err(stale());
+		}
+		Ok(ExpandResponse {
+			requested_bytes: request.target_bytes,
+			provisioned_bytes: request.target_bytes,
+			request,
+			rejected: false,
+		})
+	}
+	async fn reconcile_pool(&self, request: PoolRequest) -> Reply<PoolResponse> {
+		let retired = matches!(request, PoolRequest::Retire { .. });
+		Ok(PoolResponse {
+			accepted: !retired,
+			retired,
+		})
+	}
+}
+#[async_trait::async_trait]
+impl CapacityControl for Controller {
+	async fn storage_capacity(&self) -> Reply<StorageCapacity> {
+		Ok(StorageCapacity {
+			adaptive: true,
+			minimum_bytes: 1,
+			unit_bytes: 1,
+			largest_free_bytes: None,
+			layers: vec![],
+		})
+	}
+	async fn capacity_metrics(&self) -> Reply<CapacityMetrics> {
+		Ok(CapacityMetrics {
+			unavailable: Default::default(),
+			oldest_seconds: Default::default(),
+			crashes_last_hour: Default::default(),
+			max_crashes_last_hour: 0,
+			sampled: 3,
+			over_memory: 0,
+			orphans_deleted: 0,
+		})
+	}
+	async fn allocations(&self) -> Reply<Vec<AllocationHealth>> {
+		Ok(vec![])
+	}
 }
 #[async_trait::async_trait]
 impl ControlPlane for Controller {
@@ -110,14 +193,7 @@ impl ControlPlane for Controller {
 			return Ok(vec![0u8; 8 << 20].into_response());
 		}
 		if parts.uri.path() == "/v2/refuse" {
-			return Err(Failure(
-				axum::http::StatusCode::CONFLICT,
-				Box::new(Refusal {
-					code: aidash_runner_protocol::ExecutionPodErrorCode::StaleGeneration,
-					message: "placement retired".into(),
-					detail: None,
-				}),
-			));
+			return Err(stale());
 		}
 		if (parts.uri.path() == "/v2/document-jobs"
 			|| (parts.uri.path().starts_with("/v2/journal-eval/sessions/")
@@ -136,12 +212,7 @@ impl ControlPlane for Controller {
 				.to_string()
 				.into_response());
 		}
-		let trace = tracing::Span::current()
-			.context()
-			.span()
-			.span_context()
-			.trace_id();
-		Ok(format!("{} {trace}", body.len()).into_response())
+		Ok(format!("{} {}", body.len(), trace()).into_response())
 	}
 }
 
@@ -211,6 +282,83 @@ async fn limits_and_trace() {
 		.await;
 		assert!(r.starts_with("HTTP/1.1 413"), "{r}");
 	}
+}
+
+const EXPAND: &str = r#"{"pod_id":"00000000-0000-0000-0000-000000000005","generation":7,"layer_id":"00000000-0000-0000-0000-000000000006","claim_uid":"c","pool_id":"p","target_bytes":2}"#;
+
+#[tokio::test]
+async fn typed_routes_keep_the_boundary_of_the_others() {
+	let (addr, plane) = start(Auth::Loopback).await;
+	let call = async |route: &str, body: &[u8]| {
+		let r = send(TcpStream::connect(addr).await.unwrap(), route, body).await;
+		assert!(r.contains("x-request-id: abc"), "{route}: {r}");
+		assert!(r.contains("cache-control: no-store"), "{route}: {r}");
+		let (head, body) = r.split_once("\r\n\r\n").unwrap();
+		let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+		let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+		(status, body)
+	};
+	let retire = br#"{"action":"retire","pod_id":"00000000-0000-0000-0000-000000000005","generation":1,"scratch_space_id":"00000000-0000-0000-0000-000000000001"}"#;
+	for (route, body, key, want) in [
+		(
+			"GET /v3/task-pods/observations",
+			"".as_bytes(),
+			"/boot",
+			serde_json::json!("01234567-89ab-cdef-0123-456789abcdef"),
+		),
+		(
+			"POST /v3/task-pods/expand",
+			EXPAND.as_bytes(),
+			"/requested_bytes",
+			2.into(),
+		),
+		(
+			"POST /v3/task-pool/reconcile",
+			retire,
+			"/retired",
+			true.into(),
+		),
+		("GET /v2/storage-capacity", b"", "/adaptive", true.into()),
+		("GET /v2/capacity-metrics", b"", "/sampled", 3.into()),
+		("GET /v2/allocations", b"", "", serde_json::json!([])),
+	] {
+		let (status, answer) = call(route, body).await;
+		assert_eq!(status, 200, "{route}: {answer}");
+		assert_eq!(answer.pointer(key), Some(&want), "{route}");
+		// The path is known, so another method is not a missing route.
+		let (method, path) = route.split_once(' ').unwrap();
+		let other = if method == "GET" { "POST" } else { "GET" };
+		assert_eq!(call(&format!("{other} {path}"), b"").await.0, 405);
+	}
+	for route in ["POST /v3/task-pods/expand", "POST /v3/task-pool/reconcile"] {
+		let mut padded = EXPAND.as_bytes().to_vec();
+		padded.resize(8193, b' ');
+		for body in [&b"{}"[..], b"not json", &padded] {
+			let (status, refusal) = call(route, body).await;
+			assert_eq!(status, 400, "{route}: {refusal}");
+			assert_eq!(refusal["code"], "invalid_request", "{route}");
+		}
+		assert_eq!(call(route, &vec![b' '; (2 << 20) + 1]).await.0, 413);
+	}
+	let mut largest = EXPAND.as_bytes().to_vec();
+	largest.resize(8192, b' ');
+	assert_eq!(call("POST /v3/task-pods/expand", &largest).await.0, 200);
+
+	// A cursor the Runner cannot read starts over instead of failing the poll.
+	plane.polls.lock().unwrap().clear();
+	let boot = Uuid::from_u128(9);
+	for query in [
+		format!("?boot={boot}&after=4"),
+		format!("?after=x&boot={boot}"),
+		"?boot=old&after=-1".into(),
+	] {
+		let route = format!("GET /v3/task-pods/observations{query}");
+		assert_eq!(call(&route, b"").await.0, 200, "{query}");
+	}
+	assert_eq!(
+		*plane.polls.lock().unwrap(),
+		[(Some(boot), 4), (Some(boot), 0), (None, 0)]
+	);
 }
 
 fn encode_b64(bytes: &[u8]) -> String {
@@ -325,6 +473,14 @@ async fn default_stderr_logs_successful_get_and_refusal() {
 		)
 		.await;
 		assert!(ref_resp.starts_with("HTTP/1.1 409"), "{ref_resp}");
+		let expand = EXPAND.replace("\"target_bytes\":2", "\"target_bytes\":1");
+		let typed = send(
+			TcpStream::connect(addr).await.unwrap(),
+			"POST /v3/task-pods/expand",
+			expand.as_bytes(),
+		)
+		.await;
+		assert!(typed.starts_with("HTTP/1.1 409"), "{typed}");
 		return;
 	}
 	let exe = std::env::current_exe().unwrap();
@@ -364,6 +520,21 @@ async fn default_stderr_logs_successful_get_and_refusal() {
 	assert_eq!(ref_event["fields"]["code"], "stale_generation");
 	assert_eq!(
 		ref_event["fields"]["trace_id"],
+		"0123456789abcdef0123456789abcdef"
+	);
+
+	let typed = events
+		.iter()
+		.find(|v| v["fields"]["path"] == "/v3/task-pods/expand")
+		.unwrap_or_else(|| panic!("missing POST /v3/task-pods/expand stderr record in:\n{stderr}"));
+	assert_eq!(typed["fields"]["code"], "stale_generation");
+	assert_eq!(
+		typed["fields"]["pod"],
+		"00000000-0000-0000-0000-000000000005"
+	);
+	assert_eq!(typed["fields"]["generation"], 7);
+	assert_eq!(
+		typed["fields"]["trace_id"],
 		"0123456789abcdef0123456789abcdef"
 	);
 }
@@ -467,6 +638,11 @@ async fn workload_authorization_and_rotation() {
 			("server", "", "/v2/health", 200),
 			("server", "", "/v3/health", 200),
 			("server", "", "/v1/allocations/receipts", 200),
+			("server", "", "/v3/task-pods/observations", 200),
+			("server", "red", "/v3/task-pods/observations", 403),
+			("activity", "blue", "/v3/task-pods/observations", 403),
+			("worker", "red", "/v2/storage-capacity", 403),
+			("activity", "blue", "/v2/allocations", 403),
 		] {
 			let (cert, key) = leaf(issuer, role, cell);
 			let mut roots = RootCertStore::empty();

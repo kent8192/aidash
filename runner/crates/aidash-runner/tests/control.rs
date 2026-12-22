@@ -3,6 +3,8 @@
 mod cluster;
 #[path = "control/external.rs"]
 mod external;
+#[path = "control/task_pods.rs"]
+mod task_pods;
 use aidash_runner::{Auth, Controller, serve};
 use aidash_runner_protocol::{CommandResult, control::Refusal};
 use cluster::Cluster;
@@ -73,6 +75,7 @@ fn wire(case: &Value) -> Value {
 struct Server {
 	addr: SocketAddr,
 	runtime: Option<tokio::runtime::Runtime>,
+	controller: std::sync::Weak<Controller>,
 }
 impl Drop for Server {
 	/// Does not wait, because a drop cannot block an async test. A test that
@@ -128,6 +131,7 @@ impl Server {
 		let mut server = Self {
 			addr: SocketAddr::from(([127, 0, 0, 1], 0)),
 			runtime: Some(runtime),
+			controller: Arc::downgrade(&controller),
 		};
 		let starting = server.runtime.as_ref().unwrap().spawn(async move {
 			controller.initialize().await.unwrap();
@@ -138,6 +142,14 @@ impl Server {
 		});
 		server.addr = starting.await.unwrap();
 		server
+	}
+	/// Run the periodic monitor, as the process does beside its listener.
+	fn monitor(&self) {
+		let controller = self.controller.upgrade().unwrap();
+		self.runtime
+			.as_ref()
+			.unwrap()
+			.spawn(async move { controller.monitor().await });
 	}
 	async fn exchange(&self, path: &str, body: Option<&Value>) -> (u16, Value) {
 		let method = if body.is_some() { "POST" } else { "GET" };
@@ -837,12 +849,22 @@ async fn storage_capacity_and_task_pod_expand_endpoints() {
 	assert_eq!(cap["largest_free_bytes"], 10_u64 << 30);
 	assert!(cap["layers"].is_array());
 
+	for kind in ["class", "capacities"] {
+		*cluster.fail_read.lock().unwrap() = Some(kind);
+		let (status, refusal) = server.exchange("/v2/storage-capacity", None).await;
+		assert_eq!(status, 503, "{kind}: {refusal}");
+		assert_eq!(refusal["code"], "pod_unavailable", "{kind}");
+	}
+	*cluster.fail_read.lock().unwrap() = None;
+
 	let claim_name = ensured["claim"].as_str().unwrap();
-	let claim = aidash_runner::kube_transport::KubeTransport::get_claim(&cluster, claim_name)
-		.await
-		.unwrap()
-		.unwrap();
-	let claim_uid = claim.metadata.uid.clone().unwrap();
+	let claim = cluster.claim(claim_name).unwrap();
+	let requested = || {
+		let spec = cluster.claim(claim_name).unwrap().spec.unwrap();
+		spec.resources.unwrap().requests.unwrap()["storage"]
+			.0
+			.clone()
+	};
 	let placement = &ensure_case["body"]["placement"];
 	let descriptor = json!({
 		"attributes": {},
@@ -853,33 +875,58 @@ async fn storage_capacity_and_task_pod_expand_endpoints() {
 	let digest = &hex::encode(Sha256::digest(
 		aidash_runner_protocol::canonical::canonical_json(&descriptor, true),
 	))[..16];
-	let pool_id = format!("csi:pd.csi.storage.gke.io:cluster:{digest}");
-	let expand_body = json!({
-		"pod_id": placement["pod_id"],
-		"generation": placement["pod_generation"],
-		"layer_id": placement["layer_id"],
-		"claim_uid": claim_uid,
-		"pool_id": pool_id,
-		"target_bytes": 8_u64 << 30,
-	});
-	let expanded = server
-		.call("/v3/task-pods/expand", Some(&expand_body))
-		.await;
-	assert_eq!(expanded["requested_bytes"], 8_u64 << 30);
-	assert_eq!(expanded["provisioned_bytes"], 8_u64 << 30);
-	// Idempotent replay succeeds.
-	assert_eq!(
-		server
-			.call("/v3/task-pods/expand", Some(&expand_body))
-			.await["requested_bytes"],
-		8_u64 << 30
-	);
-	// Shrinking fails with stale_generation.
-	let mut shrink = expand_body.clone();
-	shrink["target_bytes"] = json!(2_u64 << 30);
-	let (status, refusal) = server.exchange("/v3/task-pods/expand", Some(&shrink)).await;
-	assert_eq!(status, 409);
-	assert_eq!(refusal["code"], "stale_generation");
+	let request = |target: u64| {
+		json!({
+			"pod_id": placement["pod_id"],
+			"generation": placement["pod_generation"],
+			"layer_id": placement["layer_id"],
+			"claim_uid": claim.metadata.uid,
+			"pool_id": format!("csi:pd.csi.storage.gke.io:cluster:{digest}"),
+			"target_bytes": target,
+		})
+	};
+	let path = "/v3/task-pods/expand";
+	let grown = 12_u64 << 30;
+	// The first call grows the 10 GiB volume, and a resend settles on it.
+	for _ in 0..2 {
+		let answer = server.call(path, Some(&request(grown))).await;
+		assert_eq!(answer["requested_bytes"], grown);
+		assert_eq!(answer["provisioned_bytes"], grown);
+		assert_eq!(answer["target_bytes"], grown);
+		assert!(answer.get("rejected").is_none());
+	}
+	assert_eq!(requested(), grown.to_string());
+
+	// The claim itself says how large it is, so a shrink and a request for
+	// another volume, pool or Pod incarnation are stale.
+	let mut stale = vec![request(8 << 30)];
+	for (key, value) in [
+		("claim_uid", json!(Uuid::new_v4())),
+		("pool_id", json!("csi:other:cluster:0")),
+		("generation", json!(2)),
+		("layer_id", json!(Uuid::new_v4())),
+	] {
+		let mut other = request(16 << 30);
+		other[key] = value;
+		stale.push(other);
+	}
+	for body in stale {
+		let (status, refusal) = server.exchange(path, Some(&body)).await;
+		assert_eq!(status, 409, "{body}: {refusal}");
+		assert_eq!(refusal["code"], "stale_generation", "{body}");
+	}
+
+	// Only an answer about the size is final. A conflict can be retried.
+	for (code, want) in [(403, 200), (422, 200), (409, 503), (500, 503)] {
+		*cluster.refuse_claim_patch.lock().unwrap() = Some(code);
+		let (status, answer) = server.exchange(path, Some(&request(16 << 30))).await;
+		assert_eq!(status, want, "{code}: {answer}");
+		if want == 200 {
+			assert_eq!(answer["rejected"], true);
+			assert_eq!(answer["requested_bytes"], grown);
+		}
+	}
+	assert_eq!(requested(), grown.to_string());
 }
 
 #[tokio::test]
@@ -1543,96 +1590,138 @@ async fn preview_stop_before_start_durably_refuses_delayed_start() {
 }
 
 #[tokio::test]
-async fn task_pod_observations_renews_leases_persists_base_deadline_and_reports_pod_gone() {
+async fn task_pod_observations_reports_snapshot_generations_and_pod_gone() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
-	let ensure_case = request("pod_ensure");
+	let ensure = request("pod_ensure");
 	let ensured = server
-		.call(
-			ensure_case["path"].as_str().unwrap(),
-			Some(&ensure_case["body"]),
-		)
+		.call(ensure["path"].as_str().unwrap(), Some(&ensure["body"]))
 		.await;
-	let pod_name = ensured["pod"].as_str().unwrap().to_owned();
-	let pod_id = ensure_case["body"]["placement"]["pod_id"]
-		.as_str()
-		.unwrap()
-		.to_owned();
-	let pod_gen = ensure_case["body"]["placement"]["pod_generation"]
-		.as_u64()
-		.unwrap();
+	let pod_name = ensured["pod"].as_str().unwrap();
+	let claim_uid = json!(
+		cluster
+			.claim(ensured["claim"].as_str().unwrap())
+			.unwrap()
+			.metadata
+			.uid
+	);
+	let uid = json!(cluster.pod(pod_name).unwrap().metadata.uid);
+	let placement = &ensure["body"]["placement"];
+	let since = |boot: &Value, next: &Value| {
+		format!(
+			"/v3/task-pods/observations?boot={}&after={next}",
+			boot.as_str().unwrap()
+		)
+	};
 
-	// Poll /v3/task-pods/observations on initial boot.
-	let poll1 = server
-		.call(
-			"/v3/task-pods/observations?boot=00000000-0000-0000-0000-000000000000&after=0",
-			None,
-		)
+	let first = server
+		.call(&since(&json!(Uuid::nil()), &json!(0)), None)
 		.await;
-	let boot = poll1["boot"].as_str().unwrap().to_owned();
-	assert_eq!(poll1["complete"], true);
-	let pods = poll1["snapshot"]["pods"].as_array().unwrap();
+	assert_eq!(first["complete"], true);
+	assert!(first["observed_at"].is_i64() && first["settled_at"].is_i64());
+	assert_eq!(first["observations"], json!([]));
+	assert_eq!(first["snapshot"]["nodes"][0]["name"], "test");
+	let volumes = first["snapshot"]["volumes"].as_array().unwrap();
+	assert_eq!(volumes.len(), 1);
+	assert_eq!(volumes[0]["task_layer_id"], placement["layer_id"]);
+	assert_eq!(volumes[0]["claim_uid"], claim_uid);
+	assert_eq!(volumes[0]["bytes"], placement["capacity"]["storage_bytes"]);
+	let pods = first["snapshot"]["pods"].as_array().unwrap();
 	assert_eq!(pods.len(), 1);
-	assert_eq!(pods[0]["pod_id"], pod_id);
-	assert_eq!(pods[0]["pod_generation"], pod_gen);
+	assert_eq!(pods[0]["pod_id"], placement["pod_id"]);
+	assert_eq!(pods[0]["task_layer_id"], placement["layer_id"]);
+	assert_eq!(pods[0]["pod_generation"], placement["pod_generation"]);
+	assert_eq!(pods[0]["task_generation"], placement["task_generation"]);
+	assert_eq!(pods[0]["uid"], uid);
+	assert_eq!(pods[0]["claim_uid"], claim_uid);
+	assert_eq!(pods[0]["node"], "test");
 	assert_eq!(pods[0]["ready"], true);
-	assert!(pods[0]["claim_uid"].as_str().is_some());
-	assert!(poll1["observed_at"].as_i64().is_some());
-	assert!(poll1["settled_at"].as_i64().is_some());
+	assert_eq!(pods[0]["base"]["pod_uid"], uid);
+	assert_eq!(pods[0]["base"]["compatible"], true);
+	assert_eq!(pods[0]["base"]["update_pending"], false);
 
-	// Switching configured helper_image triggers base update_pending with a persisted UID-bound deadline.
+	// A restart lists the same Pod again under a new boot. A newer base is a
+	// fact the Runner reports; the server starts and keeps its deadline (ADR 0235).
 	server.shutdown().await;
-	let new_helper = format!("base@sha256:{}", "f".repeat(64));
-	let restarted1 = Server::start_with(
-		&cluster,
-		root.path(),
-		json!({"helper_image": new_helper.clone()}),
-	)
-	.await;
-	let poll2 = restarted1
-		.call(
-			&format!("/v3/task-pods/observations?boot={boot}&after=0"),
-			None,
-		)
+	let helper = format!("base@sha256:{}", "f".repeat(64));
+	let restarted =
+		Server::start_with(&cluster, root.path(), json!({"helper_image": helper})).await;
+	let second = restarted
+		.call(&since(&first["boot"], &first["next"]), None)
 		.await;
-	let pod2 = &poll2["snapshot"]["pods"][0];
-	assert_eq!(pod2["base"]["update_pending"], true);
-	let first_detected = pod2["base"]["first_update_detected_at"].as_i64().unwrap();
-	let deadline = pod2["base"]["update_deadline"].as_i64().unwrap();
-	assert_eq!(deadline, first_detected + 86_400);
-
-	// Persisted deadline survives another Runner restart for the same Pod UID.
-	restarted1.shutdown().await;
-	let restarted2 =
-		Server::start_with(&cluster, root.path(), json!({"helper_image": new_helper})).await;
-	let poll3 = restarted2
-		.call(
-			"/v3/task-pods/observations?boot=00000000-0000-0000-0000-000000000000&after=0",
-			None,
-		)
-		.await;
-	let boot3 = poll3["boot"].as_str().unwrap().to_owned();
-	let next3 = poll3["next"].as_u64().unwrap();
+	assert_ne!(second["boot"], first["boot"]);
+	assert_eq!(second["complete"], true);
+	assert_eq!(second["observations"], json!([]));
+	let relisted = &second["snapshot"]["pods"][0];
+	for key in [
+		"pod_id",
+		"pod_generation",
+		"task_generation",
+		"uid",
+		"claim_uid",
+	] {
+		assert_eq!(relisted[key], pods[0][key], "{key}");
+	}
+	assert_eq!(relisted["base"]["update_pending"], true);
 	assert_eq!(
-		poll3["snapshot"]["pods"][0]["base"]["update_deadline"],
-		deadline
+		relisted["base"]["base_digest"],
+		pods[0]["base"]["base_digest"]
 	);
+	for key in ["first_update_detected_at", "update_deadline"] {
+		assert!(relisted["base"][key].is_null(), "{key}");
+	}
 
-	// Evicting the Pod causes the next observations poll to emit pod_gone.
-	cluster.evict(&pod_name);
-	let poll4 = restarted2
-		.call(
-			&format!("/v3/task-pods/observations?boot={boot3}&after={next3}"),
-			None,
-		)
+	// The end of the Pod is an event that names its UID and generations.
+	cluster.evict(pod_name);
+	let third = restarted
+		.call(&since(&second["boot"], &second["next"]), None)
 		.await;
-	assert!(poll4["snapshot"]["pods"].as_array().unwrap().is_empty());
-	let events = poll4["observations"].as_array().unwrap();
-	assert!(
-		events
-			.iter()
-			.any(|e| e["kind"] == "pod_gone" && e["pod_id"] == pod_id),
-		"expected pod_gone observation after eviction, got {events:?}"
-	);
+	assert_eq!(third["snapshot"]["pods"], json!([]));
+	assert_eq!(third["snapshot"]["volumes"][0]["claim_uid"], claim_uid);
+	let events = third["observations"].as_array().unwrap();
+	assert_eq!(events.len(), 1, "{events:?}");
+	assert_eq!(events[0]["kind"], "pod_gone");
+	assert_eq!(events[0]["pod_id"], placement["pod_id"]);
+	assert_eq!(events[0]["pod_generation"], placement["pod_generation"]);
+	assert_eq!(events[0]["task_generation"], placement["task_generation"]);
+	assert_eq!(events[0]["uid"], uid);
+	assert_eq!(events[0]["reason"], "lost");
+	// It is sent once per cursor, and again to a reader that starts over.
+	let after = restarted
+		.call(&since(&third["boot"], &third["next"]), None)
+		.await;
+	assert_eq!(after["observations"], json!([]));
+	let over = restarted
+		.call(&since(&json!(Uuid::nil()), &third["next"]), None)
+		.await;
+	assert_eq!(over["observations"], third["observations"]);
+}
+
+/// The server reads absence from a complete snapshot: a Node, a Pod or a claim
+/// it does not list is gone. A failed list must therefore answer no snapshot.
+#[tokio::test]
+async fn task_pod_observations_refuse_a_snapshot_kubernetes_did_not_complete() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let ensure = request("pod_ensure");
+	server
+		.call(ensure["path"].as_str().unwrap(), Some(&ensure["body"]))
+		.await;
+	let path = "/v3/task-pods/observations";
+	for kind in ["nodes", "pods", "claims"] {
+		*cluster.fail_read.lock().unwrap() = Some(kind);
+		let (status, refusal) = server.exchange(path, None).await;
+		assert_eq!(status, 503, "{kind}: {refusal}");
+		assert_eq!(refusal["code"], "pod_unavailable", "{kind}");
+		assert!(refusal.get("complete").is_none(), "{kind}: {refusal}");
+		assert!(!refusal.to_string().contains("node_gone"), "{kind}");
+	}
+	*cluster.fail_read.lock().unwrap() = None;
+	let poll = server.call(path, None).await;
+	assert_eq!(poll["complete"], true);
+	assert_eq!(poll["snapshot"]["nodes"][0]["name"], "test");
+	assert_eq!(poll["snapshot"]["pods"].as_array().unwrap().len(), 1);
+	assert_eq!(poll["observations"], json!([]));
 }

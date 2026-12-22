@@ -341,7 +341,7 @@ pub struct AllocationHealth {
 	pub pod_uid: Option<String>,
 	pub cause: Option<String>,
 	pub asked: Option<String>,
-	pub detail: Option<serde_json::Value>,
+	pub detail: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub memory_bytes: Option<u64>,
 	#[serde(skip_serializing_if = "Option::is_none")]

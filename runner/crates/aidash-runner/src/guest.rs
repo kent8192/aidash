@@ -259,7 +259,7 @@ impl Controller {
 			return Err(bad());
 		}
 		if let Some(t) = task {
-			self.bind_task(&b, t, route).await?;
+			self.bind_task(&mut b, t, route).await?;
 		} else {
 			if !b["placement"].is_null() {
 				return Err(bad());

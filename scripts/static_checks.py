@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|runner-image-sources|runner-python-imports|runner-fixtures|observation-kinds|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|runner-image-sources|runner-python-imports|runner-fixtures|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -445,22 +445,70 @@ def check_runner_codes(root):
 OBSERVATIONS = "crates/aidash-domain/src/scratch/lifecycle/observation.rs"
 
 
+RUNNER_SOURCES = "runner/crates/aidash-runner/src"
+OBSERVATION_EVENT = re.compile(r"(?<!->)(?<!->\s)(?<!for\s)(?<!impl\s)(?<!struct\s)\bObservationEvent\s*\{")
+OBSERVATION_EVENT_KIND = re.compile(r'\bkind\s*:\s*(?:String::from\(\s*)?"([^"]*)"')
+# The alternative consumes a quote in a character literal, so it opens no string.
+RUST_STRING = re.compile(r"""'"'|"((?:[^"\\]|\\.)*)\"""", re.S)
+
+
+def _runner_production_sources(root):
+    """(path, source, source without strings) of the Runner, without comments and test items."""
+    for name, path in rust_files_under(root, RUNNER_SOURCES):
+        if not is_test_rs(name):
+            yield (name, *_strip_test_items(*_scan_rust_lex(path.read_text())))
+
+
 def check_observation_kinds(root):
     """Every Runner observation kind has a row in the server's transition table (ADR 0217)."""
     source = (root / OBSERVATIONS).read_text()
     listed = re.search(r"OBSERVATION_KINDS: &\[&str\] = &\[(.*?)\];", source, re.S)
     known = set(re.findall(r'"([a-z_]+)"', listed.group(1))) if listed else set()
-    errors = []
-    for path in sorted((root / "runner").glob("*.py")):
-        if path.name.startswith("test"):
-            continue
-        for node in ast.walk(ast.parse(path.read_text())):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id == "_observation" and node.args
-                    and isinstance(node.args[0], ast.Constant) and node.args[0].value not in known):
+    errors, events = [], 0
+    for name, text, code in _runner_production_sources(root):
+        for match in OBSERVATION_EVENT.finditer(code):
+            events += 1
+            depth, end = 1, match.end()
+            while end < len(code) and depth:
+                depth += {"{": 1, "}": -1}.get(code[end], 0)
+                end += 1
+            where = f"{name}:{code.count(chr(10), 0, match.start()) + 1}"
+            kind = OBSERVATION_EVENT_KIND.search(text, match.end(), end)
+            if kind is None:
+                errors.append(f"{where}: write the observation kind as a string literal, so this check can read it")
+            elif kind[1] not in known:
                 errors.append(
-                    f"{path.relative_to(root)}:{node.lineno}: add the observation kind "
-                    f"{node.args[0].value!r} to OBSERVATION_KINDS and the transition table in {OBSERVATIONS}"
+                    f"{where}: add the observation kind {kind[1]!r} to OBSERVATION_KINDS "
+                    f"and the transition table in {OBSERVATIONS}"
+                )
+    if not events:
+        errors.append(f"{RUNNER_SOURCES}: no ObservationEvent found; update this check to where the Runner emits them")
+    return errors
+
+
+# The Runner is stateless for Task Pods and Task Layers (ADR 0217): its journal
+# keeps no placement, claim, incarnation, storage binding, purge record or base
+# update deadline. The server sends the placement; Kubernetes holds the rest.
+TASK_POD_STATE = {
+    "placement.json", "storage.json", "claim.json", "retired.json", "incarnation",
+    "waiting-release", "base_deadline", "base_update_uid", "base_update_since",
+}
+# The execution controller keeps the stop proof of a sandbox here. The Task Pod
+# modules must not read it as the state of a Task Pod or a Task Layer.
+EXECUTION_STATE = "execution-v2-spaces"
+TASK_POD_MODULES = re.compile(rf"{RUNNER_SOURCES}/task_pods(?:\.rs|/.*)")
+
+
+def check_runner_task_pod_state(root):
+    """The Runner journal holds operations only; no Task Pod or Task Layer state (ADR 0217)."""
+    errors = []
+    for name, text, _ in _runner_production_sources(root):
+        forbidden = TASK_POD_STATE | ({EXECUTION_STATE} if TASK_POD_MODULES.fullmatch(name) else set())
+        for match in RUST_STRING.finditer(text):
+            for found in sorted(forbidden.intersection((match[1] or "").split("/"))):
+                errors.append(
+                    f"{name}:{text.count(chr(10), 0, match.start()) + 1}: do not keep {found!r} in the Runner journal; "
+                    "report a Runner observation or read the server's values and the Kubernetes labels (ADR 0217)"
                 )
     return errors
 
@@ -2302,6 +2350,7 @@ CHECKS = {
     "work-queue-audiences": check_work_queue_audiences,
     "runner-codes": check_runner_codes,
     "observation-kinds": check_observation_kinds,
+    "runner-task-pod-state": check_runner_task_pod_state,
     "lifecycle-seam": check_lifecycle_seam,
     "runner-outside-locks": check_runner_outside_locks,
     "runner-identity": check_runner_identity,

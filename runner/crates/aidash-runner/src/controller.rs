@@ -1,4 +1,8 @@
 use super::*;
+use aidash_runner_protocol::task::{
+	AllocationHealth, CapacityMetrics, ExpandRequest, ExpandResponse, ObservationPoll, PoolRequest,
+	PoolResponse, StorageCapacity,
+};
 use kube_transport::KubeTransport;
 use serde_json::Value;
 use std::{path::PathBuf, sync::OnceLock};
@@ -20,8 +24,13 @@ pub struct Controller {
 	pub(crate) allocation_lock: Lock,
 	pub(crate) isolated_lock: Lock,
 	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
-	pub(crate) storage_samples: Arc<std::sync::Mutex<HashMap<(String, u64), Value>>>,
-	pub(crate) observations: Arc<std::sync::Mutex<task_pods::ObservationState>>,
+	pub(crate) storage_samples:
+		Arc<std::sync::Mutex<HashMap<(Uuid, u64), task_pods::StorageSample>>>,
+	pub(crate) observations: Arc<Mutex<task_pods::ObservationState>>,
+	/// The newest generation of each Warm Pod row this Runner retired.
+	pub(crate) pool_retired: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+	/// The Task Pod this controller acts for, once `execution_scope` chose one.
+	pub(crate) placement: Option<Value>,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 	verified: Arc<tokio::sync::OnceCell<bool>>,
 }
@@ -50,7 +59,9 @@ impl Controller {
 			isolated_lock: Default::default(),
 			resolved_image_source,
 			storage_samples: Default::default(),
-			observations: Arc::new(std::sync::Mutex::new(task_pods::ObservationState::new())),
+			observations: Arc::new(Mutex::new(task_pods::ObservationState::new())),
+			pool_retired: Default::default(),
+			placement: None,
 			sessions: Default::default(),
 			verified: Default::default(),
 		}
@@ -225,6 +236,30 @@ pub fn runner_manifest() -> RunnerManifest {
 	}
 }
 #[async_trait::async_trait]
+impl TaskPodControl for Controller {
+	async fn observations(&self, boot: Option<Uuid>, after: u64) -> Reply<ObservationPoll> {
+		self.observe(boot, after).await
+	}
+	async fn expand(&self, request: ExpandRequest) -> Reply<ExpandResponse> {
+		self.expand_volume(request).await
+	}
+	async fn reconcile_pool(&self, request: PoolRequest) -> Reply<PoolResponse> {
+		self.pool(request).await
+	}
+}
+#[async_trait::async_trait]
+impl CapacityControl for Controller {
+	async fn storage_capacity(&self) -> Reply<StorageCapacity> {
+		self.storage().await
+	}
+	async fn capacity_metrics(&self) -> Reply<CapacityMetrics> {
+		self.capacity().await
+	}
+	async fn allocations(&self) -> Reply<Vec<AllocationHealth>> {
+		self.allocation_health().await
+	}
+}
+#[async_trait::async_trait]
 impl ControlPlane for Controller {
 	async fn health(&self) -> Reply<RunnerHealth> {
 		Ok(RunnerHealth {
@@ -319,18 +354,7 @@ impl ControlPlane for Controller {
 		if family("/v2/journal-eval/sessions") || family("/v2/document-jobs") {
 			return self.isolated(&p, b).await;
 		}
-		if path == "/v2/allocations" && p.method == "GET" {
-			return self.allocations().await;
-		}
-		if path == "/v2/storage-capacity" && p.method == "GET" {
-			return self.storage_capacity().await;
-		}
-		if family("/v3/task-pods")
-			|| family("/v3/spaces")
-			|| matches!(
-				path,
-				"/v3/task-pool/reconcile" | "/v3/legacy-spaces/purge" | "/v2/capacity-metrics"
-			) {
+		if family("/v3/spaces") || path == "/v3/legacy-spaces/purge" {
 			return self.task(&p, b).await;
 		}
 		let (task, route) = if let Some(t) = path.strip_prefix("/v3/tasks/") {

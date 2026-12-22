@@ -199,6 +199,8 @@ fn proxy(config: &Value, c: &str) -> Reply<String> {
 	Ok(format!("http://aidash:{c}@{host}"))
 }
 impl Controller {
+	/// The controller of one Pod incarnation: its journal and the placement
+	/// every exec in it is fenced with.
 	pub(crate) fn execution_scope(&self, body: &Value) -> Reply<Self> {
 		let mut scope = self.clone();
 		let p = &body["placement"];
@@ -209,22 +211,28 @@ impl Controller {
 				.join("task-pods")
 				.join(id)
 				.join(allocation(body)?);
+			scope.placement = Some(p.clone());
 		}
 		Ok(scope)
+	}
+	/// What `pods/ensure` proved and `pods/stop` confirmed about the Pod of a
+	/// placement; null when this Runner started none.
+	pub(crate) fn space_record(&self, placement: &Value) -> Reply<Value> {
+		let body = json!({"placement":placement});
+		let path = self.execution_scope(&body)?.space_file(&pod_name(&body)?);
+		match read(&path) {
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+			record => record.map_err(|_| unavailable()),
+		}
 	}
 	/// Recheck the placement and lease in the guest immediately before a new
 	/// operation starts. Existing supervisors still allow result and stop calls.
 	pub(crate) fn fence_exec(&self, command: Vec<String>) -> Reply<Vec<String>> {
-		if self.root == self.global_root {
+		let Some(placement) = &self.placement else {
 			return Ok(command);
-		}
+		};
 		let stale = || fail("stale_generation");
 		let dir = self.root.parent().ok_or_else(stale)?;
-		let placement = read(&dir.join("placement.json")).map_err(|_| stale())?;
-		let allocation = allocation(&json!({"placement":placement}))?;
-		if self.root.file_name().and_then(|s| s.to_str()) != Some(allocation.as_str()) {
-			return Err(stale());
-		}
 		let generation = placement["pod_generation"].as_u64().ok_or_else(stale)?;
 		let deadline = read(&dir.join(format!("lease-{generation}.json")))
 			.map_err(|_| stale())?
@@ -273,7 +281,7 @@ impl Controller {
 			.join("execution-v2-spaces")
 			.join(format!("{pod}.json"))
 	}
-	fn records(&self) -> Reply<Vec<Value>> {
+	pub(crate) fn records(&self) -> Reply<Vec<Value>> {
 		let dir = self.root.join("execution-v2");
 		if !dir.try_exists().map_err(|_| unavailable())? {
 			return Ok(vec![]);
@@ -1208,7 +1216,7 @@ impl Controller {
 		self.kube.patch(&name,json!({"metadata":{"uid":uid,"annotations":{"aidash.run/command-admission":if compatible&&!warm{"1"}else{"0"},"aidash.run/command-slots":slots.to_string()}}})).await.map_err(|_|unavailable())?;
 		let digest = actual.rsplit_once('@').map(|p| p.1);
 		let observation = json!({"pod_uid":uid,"generation":placement["pod_generation"],"base_digest":digest,"compatible":compatible,"update_detected":update,"live_processes":self.records()?.iter().filter(|r|r["pod_uid"]==uid&&active(r)).map(public).collect::<Vec<_>>()});
-		let metadata = json!({"scratch_space_id":allocation(b)?,"pod":name,"claim":claim,"claim_uid":volume.metadata.uid,"last_command_at":now(),"docker_enabled":b["docker_enabled"],"command_slots":slots,"admitted":compatible&&!warm,"placement":placement});
+		let metadata = json!({"scratch_space_id":allocation(b)?,"pod":name,"claim":claim,"claim_uid":volume.metadata.uid,"last_command_at":now(),"docker_enabled":b["docker_enabled"],"command_slots":slots,"admitted":compatible&&!warm});
 		if compatible && !warm {
 			state["admitted_pod_uid"] = json!(uid)
 		}
@@ -1342,7 +1350,7 @@ impl Controller {
 		if p.method != Method::POST {
 			return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
 		}
-		let b: Value = serde_json::from_slice(&body).map_err(|_| bad())?;
+		let mut b: Value = serde_json::from_slice(&body).map_err(|_| bad())?;
 		let path = p.uri.path();
 		let route = if let Some(s) = path.strip_prefix("/v3/tasks/") {
 			let (task, route) = s.split_once('/').ok_or_else(bad)?;
@@ -1356,7 +1364,7 @@ impl Controller {
 						| "pods/stop" | "background/ended"
 						| "background/log"
 				) {
-				self.bind_task(&b, task, route).await?
+				self.bind_task(&mut b, task, route).await?
 			} else if b["placement"]["task_id"] != task {
 				return Err(bad());
 			}

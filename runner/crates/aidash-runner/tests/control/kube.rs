@@ -6,7 +6,7 @@ use k8s_openapi::{
 		core::v1::{PersistentVolume, PersistentVolumeClaim, Pod},
 		networking::v1::NetworkPolicy,
 	},
-	apimachinery::pkg::apis::meta::v1::Status,
+	apimachinery::pkg::apis::meta::v1::{ObjectMeta, Status},
 };
 use kube::ResourceExt;
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ use std::{
 	collections::HashMap,
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
@@ -29,6 +29,10 @@ pub struct Cluster {
 	pub fail_image_probe: Arc<AtomicBool>,
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
 	pub fail_isolated_retire: Arc<AtomicBool>,
+	/// The Kubernetes read that fails: `pods`, `claims`, `nodes`, `capacities` or `class`.
+	pub fail_read: Arc<Mutex<Option<&'static str>>>,
+	/// The API status a claim patch answers instead of applying it.
+	pub refuse_claim_patch: Arc<Mutex<Option<u16>>>,
 	pub block_doc_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 	pub block_journal_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
@@ -37,6 +41,7 @@ pub struct Cluster {
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
 	port_busy: Arc<AtomicBool>,
+	task_pods: Arc<AtomicUsize>,
 }
 impl Cluster {
 	pub fn pending(&self, name: &str) {
@@ -52,6 +57,59 @@ impl Cluster {
 		}
 		self.pods.lock().unwrap().remove(name).unwrap();
 	}
+	/// The Pod's sandbox runs, but its helper has not answered yet.
+	pub fn starting(&self, name: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		let status = pods.get_mut(name).unwrap().status.as_mut().unwrap();
+		status.conditions.as_mut().unwrap()[0].status = "False".into();
+	}
+	pub fn pod(&self, name: &str) -> Option<Pod> {
+		self.pods.lock().unwrap().get(name).cloned()
+	}
+	pub fn claim(&self, name: &str) -> Option<PersistentVolumeClaim> {
+		self.claims.lock().unwrap().get(name).cloned()
+	}
+	fn readable(&self, kind: &str) -> Result<()> {
+		anyhow::ensure!(
+			*self.fail_read.lock().unwrap() != Some(kind),
+			"simulated {kind} API failure"
+		);
+		Ok(())
+	}
+}
+/// Whether labels satisfy every term: `key` asks for the label, `key=value`
+/// for its value. An empty selector takes every object.
+fn selected(meta: &ObjectMeta, selector: &str) -> bool {
+	let label = |key: &str| meta.labels.as_ref().and_then(|labels| labels.get(key));
+	selector.is_empty()
+		|| selector.split(',').all(|term| match term.split_once('=') {
+			Some((key, value)) => label(key).is_some_and(|held| held == value),
+			None => label(term).is_some(),
+		})
+}
+/// A patch that names an object version applies to that version only.
+fn precondition(meta: &ObjectMeta, patch: &Value) -> Result<()> {
+	let named = &patch["metadata"];
+	for (key, held) in [
+		("uid", &meta.uid),
+		("resourceVersion", &meta.resource_version),
+	] {
+		if !named[key].is_null() && json!(held) != named[key] {
+			return Err(api_error(409));
+		}
+	}
+	Ok(())
+}
+fn revise(meta: &mut ObjectMeta) {
+	let version = meta.resource_version.as_deref().unwrap_or("0");
+	meta.resource_version = Some((version.parse::<u64>().unwrap() + 1).to_string());
+}
+fn api_error(code: u16) -> anyhow::Error {
+	kube::Error::Api(Box::new(kube::core::Status {
+		code,
+		..Default::default()
+	}))
+	.into()
 }
 fn ready(mut pod: Pod) -> Pod {
 	pod.metadata.uid = Some("00000000-0000-0000-0000-000000000012".into());
@@ -83,6 +141,12 @@ impl KubeTransport for Cluster {
 		}
 		let mut pods = self.pods.lock().unwrap();
 		anyhow::ensure!(!pods.contains_key(&p.name_any()));
+		// Kubernetes never gives a second Task Pod the UID of the first.
+		if p.labels().contains_key("aidash.run/task-layer")
+			&& self.task_pods.fetch_add(1, Ordering::SeqCst) > 0
+		{
+			p.metadata.uid = Some(uuid::Uuid::new_v4().to_string());
+		}
 		pods.insert(p.name_any(), p.clone());
 		Ok(p)
 	}
@@ -95,17 +159,13 @@ impl KubeTransport for Cluster {
 				json!({"metadata":{"name":"guard"}}),
 			)?)]);
 		}
+		self.readable("pods")?;
 		Ok(self
 			.pods
 			.lock()
 			.unwrap()
 			.values()
-			.filter(|p| {
-				labels.split(',').all(|term| {
-					term.split_once('=')
-						.is_none_or(|(k, v)| p.labels().get(k).is_some_and(|val| val == v))
-				})
-			})
+			.filter(|p| selected(&p.metadata, labels))
 			.cloned()
 			.collect())
 	}
@@ -123,7 +183,9 @@ impl KubeTransport for Cluster {
 	async fn patch(&self, name: &str, patch: Value) -> Result<Pod> {
 		let mut pods = self.pods.lock().unwrap();
 		let pod = pods.get_mut(name).unwrap();
+		precondition(&pod.metadata, &patch)?;
 		pod.merge_from(serde_json::from_value(patch)?);
+		revise(&mut pod.metadata);
 		Ok(pod.clone())
 	}
 	async fn resize(&self, name: &str, patch: Value) -> Result<Pod> {
@@ -147,8 +209,16 @@ impl KubeTransport for Cluster {
 	async fn get_claim(&self, name: &str) -> Result<Option<PersistentVolumeClaim>> {
 		Ok(self.claims.lock().unwrap().get(name).cloned())
 	}
-	async fn list_claims(&self, _: &str) -> Result<Vec<PersistentVolumeClaim>> {
-		Ok(self.claims.lock().unwrap().values().cloned().collect())
+	async fn list_claims(&self, labels: &str) -> Result<Vec<PersistentVolumeClaim>> {
+		self.readable("claims")?;
+		Ok(self
+			.claims
+			.lock()
+			.unwrap()
+			.values()
+			.filter(|p| selected(&p.metadata, labels))
+			.cloned()
+			.collect())
 	}
 	async fn create_claim(&self, p: &PersistentVolumeClaim) -> Result<PersistentVolumeClaim> {
 		let mut p = p.clone();
@@ -172,6 +242,17 @@ impl KubeTransport for Cluster {
 		let claim = claims
 			.get_mut(name)
 			.ok_or_else(|| anyhow::anyhow!("missing claim"))?;
+		if let Some(code) = *self.refuse_claim_patch.lock().unwrap() {
+			return Err(api_error(code));
+		}
+		precondition(&claim.metadata, &patch)?;
+		if let Some(labels) = patch["metadata"]["labels"].as_object() {
+			let held = claim.metadata.labels.get_or_insert_default();
+			for (key, value) in labels {
+				held.insert(key.clone(), value.as_str().unwrap().into());
+			}
+		}
+		revise(&mut claim.metadata);
 		if let Some(storage) = patch["spec"]["resources"]["requests"]["storage"].as_str() {
 			let qty = k8s_openapi::apimachinery::pkg::api::resource::Quantity(storage.into());
 			claim
@@ -192,6 +273,7 @@ impl KubeTransport for Cluster {
 		Ok(claim.clone())
 	}
 	async fn get_storage_class(&self, name: &str) -> Result<Option<Value>> {
+		self.readable("class")?;
 		if name == "csi" {
 			return Ok(Some(json!({
 				"metadata": {"name": "csi"},
@@ -202,12 +284,14 @@ impl KubeTransport for Cluster {
 		Ok(None)
 	}
 	async fn list_csi_storage_capacities(&self) -> Result<Vec<Value>> {
+		self.readable("capacities")?;
 		Ok(vec![json!({
 			"storageClassName": "csi",
 			"capacity": "10Gi",
 		})])
 	}
 	async fn list_nodes(&self) -> Result<Vec<Value>> {
+		self.readable("nodes")?;
 		Ok(vec![
 			json!({"metadata": {"name": "test", "labels": {"kubernetes.io/hostname": "test"}}}),
 		])
@@ -239,10 +323,10 @@ impl KubeTransport for Cluster {
 		}
 		let cmd = r.command.join(" ");
 		let mut payload = serde_json::from_slice::<Value>(&r.input).unwrap_or(Value::Null);
-		let result = if self
-			.incompatible_peer
-			.is_some_and(|peer| cmd.ends_with("--capabilities") && cmd.contains(peer))
-		{
+		let result = if self.incompatible_peer.is_some_and(|peer| {
+			cmd.contains(peer)
+				&& (cmd.ends_with("--capabilities") || cmd.ends_with("-helper manifest"))
+		}) {
 			json!({"protocol_version":"99.0.0","capabilities":[]})
 		} else if cmd == "/usr/local/bin/aidash-acp --capabilities" {
 			json!({"protocol_version":"1.0.0","capabilities":["account_sign_in","job_files","acp_process"]})

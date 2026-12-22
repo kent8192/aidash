@@ -1,5 +1,8 @@
 use super::*;
-use aidash_runner_protocol::canonical::canonical_json;
+use aidash_runner_protocol::{
+	canonical::canonical_json,
+	task::{ExpandRequest, ExpandResponse, StorageCapacity, StorageReading},
+};
 use k8s_openapi::api::core::v1::{PersistentVolume, PersistentVolumeClaim, Pod};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -13,6 +16,19 @@ const POOL_ATTRIBUTE_KEYS: &[&str] = &[
 	"vgName",
 	"storagePool",
 ];
+
+/// One node guard reading of a mounted Task Layer volume.
+#[derive(Clone)]
+pub(crate) struct StorageSample {
+	layer_id: Uuid,
+	claim_uid: String,
+	pool_id: String,
+	observed_at: i64,
+	sampled_at: u64,
+	capacity_bytes: u64,
+	used_bytes: u64,
+	available_bytes: u64,
+}
 
 fn pv_driver(pv: &V) -> String {
 	let spec = &pv["spec"];
@@ -209,35 +225,20 @@ fn pool_free_bytes(
 	best
 }
 
+/// The bytes a claim requests, and the bytes its volume has.
 fn claim_storage_bytes(claim: &PersistentVolumeClaim) -> Option<(u64, u64)> {
-	let req = claim
-		.spec
-		.as_ref()?
-		.resources
-		.as_ref()?
-		.requests
-		.as_ref()?
-		.get("storage")
-		.and_then(|q| memory_bytes(&q.0))?;
-	let prov = claim
+	let requested = live::requested_storage(claim)?;
+	let provisioned = claim
 		.status
 		.as_ref()
 		.and_then(|s| s.capacity.as_ref())
 		.and_then(|c| c.get("storage"))
 		.and_then(|q| memory_bytes(&q.0))
-		.unwrap_or(req);
-	Some((req, prov))
+		.unwrap_or(requested);
+	Some((requested, provisioned))
 }
 
-fn pod_placement_annotation(pod: &Pod) -> Option<V> {
-	pod.metadata
-		.annotations
-		.as_ref()?
-		.get("aidash.run/task-placement")
-		.and_then(|s| serde_json::from_str(s).ok())
-}
-
-fn pod_claim_name(pod: &Pod) -> Option<&str> {
+pub(super) fn pod_claim_name(pod: &Pod) -> Option<&str> {
 	pod.spec
 		.as_ref()?
 		.volumes
@@ -248,18 +249,12 @@ fn pod_claim_name(pod: &Pod) -> Option<&str> {
 		.map(|p| p.claim_name.as_str())
 }
 
-fn same_pod_identity(a: &V, b: &V) -> bool {
-	["pod_id", "pod_generation", "layer_id", "scratch_space_id"]
-		.iter()
-		.all(|k| !a[k].is_null() && a[k] == b[k])
-}
-
 impl Controller {
 	pub(crate) async fn sample_storage(&self) {
 		if !self.config["node_guard"].is_object() {
 			return;
 		}
-		let Ok(pods) = self.kube.list("aidash.run/task-layer").await else {
+		let Ok(pods) = self.kube.list(live::LAYER).await else {
 			return;
 		};
 		if pods.is_empty() {
@@ -268,11 +263,10 @@ impl Controller {
 			}
 			return;
 		}
-		let claims_by_name: HashMap<String, PersistentVolumeClaim> = self
-			.kube
-			.list_claims("aidash.run/task-layer")
-			.await
-			.unwrap_or_default()
+		let Ok(claims) = self.kube.list_claims(live::LAYER).await else {
+			return;
+		};
+		let claims_by_name: HashMap<String, PersistentVolumeClaim> = claims
 			.into_iter()
 			.filter_map(|c| c.metadata.name.clone().map(|n| (n, c)))
 			.collect();
@@ -284,19 +278,20 @@ impl Controller {
 			{
 				continue;
 			}
-			let Some(binding) = pod_placement_annotation(&pod) else {
+			let Some(binding) = live::placement(&pod) else {
 				continue;
 			};
+			let uuid = |k: &str| binding[k].as_str().and_then(|s| Uuid::parse_str(s).ok());
 			let (Some(pod_id), Some(gen_id), Some(layer_id)) = (
-				binding["pod_id"].as_str(),
+				uuid("pod_id"),
 				binding["pod_generation"].as_u64(),
-				binding["layer_id"].as_str(),
+				uuid("layer_id"),
 			) else {
 				continue;
 			};
-			let key = (pod_id.to_owned(), gen_id);
-			seen.insert(key.clone());
-			let claim_name = format!("task-layer-{layer_id}");
+			let key = (pod_id, gen_id);
+			seen.insert(key);
+			let claim_name = live::claim_name(&layer_id.to_string());
 			let Some(claim) = claims_by_name.get(&claim_name) else {
 				continue;
 			};
@@ -381,18 +376,16 @@ impl Controller {
 				continue;
 			};
 			let pool_id = pv_pool_id(&pv_val, &claim_val, &pod_val);
-			let sample = json!({
-				"pod_id": pod_id,
-				"generation": gen_id,
-				"layer_id": layer_id,
-				"claim_uid": claim_uid,
-				"pool_id": pool_id,
-				"observed_at": usage["observed_at"].as_u64().unwrap_or(now_secs),
-				"sampled_at": now_secs,
-				"capacity_bytes": cap,
-				"used_bytes": used,
-				"available_bytes": avail,
-			});
+			let sample = StorageSample {
+				layer_id,
+				claim_uid: claim_uid.to_owned(),
+				pool_id,
+				observed_at: usage["observed_at"].as_i64().unwrap_or(now_secs as i64),
+				sampled_at: now_secs,
+				capacity_bytes: cap,
+				used_bytes: used,
+				available_bytes: avail,
+			};
 			if let Ok(mut map) = self.storage_samples.lock() {
 				map.insert(key, sample);
 			}
@@ -402,63 +395,45 @@ impl Controller {
 		}
 	}
 
-	pub(crate) async fn storage_capacity(&self) -> Reply<Response> {
-		let default_unit: u64 = 1 << 30;
-		let unit_bytes = self
-			.config
-			.get("storage_unit_bytes")
-			.and_then(V::as_u64)
-			.unwrap_or(default_unit);
-		let mut min_bytes = self
-			.config
-			.get("storage_minimum_bytes")
-			.and_then(V::as_u64)
-			.unwrap_or(default_unit);
-		if unit_bytes == 0 || min_bytes == 0 {
-			return Err(bad());
-		}
+	pub(crate) async fn storage(&self) -> Reply<StorageCapacity> {
+		let configured = |key: &str| {
+			self.config
+				.get(key)
+				.and_then(V::as_u64)
+				.map_or(Ok(1 << 30), |n| if n == 0 { Err(bad()) } else { Ok(n) })
+		};
+		let unit_bytes = configured("storage_unit_bytes")?;
+		let minimum_bytes = configured("storage_minimum_bytes")?;
 		let Some(storage_class) = self
 			.config
 			.get("storage_class")
 			.and_then(V::as_str)
 			.filter(|s| !s.is_empty())
 		else {
-			let layers = self.storage_layers(&[], "").await;
-			return Ok(Json(json!({
-				"largest_free_bytes": V::Null,
-				"adaptive": false,
-				"minimum_bytes": min_bytes,
-				"unit_bytes": unit_bytes,
-				"layers": layers,
-			}))
-			.into_response());
+			return Ok(StorageCapacity {
+				adaptive: false,
+				minimum_bytes,
+				unit_bytes,
+				largest_free_bytes: None,
+				layers: self.storage_layers(&[], "").await?,
+			});
 		};
-		let sc = self
-			.kube
-			.get_storage_class(storage_class)
-			.await
-			.ok()
-			.flatten();
-		let provisioner = sc
+		let (class, csi_items) = tokio::try_join!(
+			self.kube.get_storage_class(storage_class),
+			self.kube.list_csi_storage_capacities()
+		)
+		.map_err(|_| unavailable())?;
+		let provisioner = class
 			.as_ref()
 			.and_then(|v| v["provisioner"].as_str())
 			.unwrap_or("");
-		let online_expansion = sc.as_ref().is_some_and(|v| {
+		let online_expansion = class.as_ref().is_some_and(|v| {
 			v["allowVolumeExpansion"] == true && provisioner != "kubernetes.io/no-provisioner"
 		});
-		let csi_items = self
-			.kube
-			.list_csi_storage_capacities()
-			.await
-			.unwrap_or_default();
 		let matching: Vec<&V> = csi_items
 			.iter()
 			.filter(|i| i["storageClassName"].as_str() == Some(storage_class))
 			.collect();
-		let largest = largest_free_bytes(&matching);
-		if let Some(csi_min) = minimum_storage_bytes(&matching) {
-			min_bytes = min_bytes.max(csi_min);
-		}
 		let csi_trustworthy = !matching.is_empty()
 			&& (!LOCAL_STORAGE_DRIVERS.contains(&provisioner)
 				|| matching.iter().all(|i| {
@@ -469,58 +444,47 @@ impl Controller {
 							.as_array()
 							.is_some_and(|a| !a.is_empty())
 				}));
-		let adaptive = self.config["node_guard"].is_object() && online_expansion && csi_trustworthy;
-		let layers = self.storage_layers(&csi_items, storage_class).await;
-		Ok(Json(json!({
-			"largest_free_bytes": largest,
-			"adaptive": adaptive,
-			"minimum_bytes": min_bytes,
-			"unit_bytes": unit_bytes,
-			"layers": layers,
-		}))
-		.into_response())
+		Ok(StorageCapacity {
+			adaptive: self.config["node_guard"].is_object() && online_expansion && csi_trustworthy,
+			minimum_bytes: minimum_bytes.max(minimum_storage_bytes(&matching).unwrap_or(0)),
+			unit_bytes,
+			largest_free_bytes: largest_free_bytes(&matching),
+			layers: self.storage_layers(&csi_items, storage_class).await?,
+		})
 	}
 
-	async fn storage_layers(&self, csi_items: &[V], storage_class: &str) -> Vec<V> {
+	async fn storage_layers(
+		&self,
+		csi_items: &[V],
+		storage_class: &str,
+	) -> Reply<Vec<StorageReading>> {
 		let now_secs = now();
-		let snapshot: Vec<V> = self
+		let samples: Vec<((Uuid, u64), StorageSample)> = self
 			.storage_samples
 			.lock()
-			.map(|m| {
-				m.values()
-					.filter(|s| {
-						s["sampled_at"].as_u64().is_some_and(|t| {
-							now_secs.saturating_sub(t) <= STORAGE_SAMPLE_TTL_SECONDS
-						})
-					})
-					.cloned()
-					.collect()
-			})
-			.unwrap_or_default();
-		if snapshot.is_empty() {
-			return vec![];
+			.map_err(|_| unavailable())?
+			.iter()
+			.filter(|(_, s)| now_secs.saturating_sub(s.sampled_at) <= STORAGE_SAMPLE_TTL_SECONDS)
+			.map(|(key, s)| (*key, s.clone()))
+			.collect();
+		if samples.is_empty() {
+			return Ok(vec![]);
 		}
-		let pods: HashMap<String, Pod> = self
-			.kube
-			.list("aidash.run/task-layer")
-			.await
-			.unwrap_or_default()
+		let (pods, claims, nodes) = tokio::try_join!(
+			self.kube.list(live::LAYER),
+			self.kube.list_claims(live::LAYER),
+			self.kube.list_nodes()
+		)
+		.map_err(|_| unavailable())?;
+		let pods: HashMap<String, Pod> = pods
 			.into_iter()
 			.filter_map(|p| p.metadata.name.clone().map(|n| (n, p)))
 			.collect();
-		let claims: HashMap<String, PersistentVolumeClaim> = self
-			.kube
-			.list_claims("aidash.run/task-layer")
-			.await
-			.unwrap_or_default()
+		let claims: HashMap<String, PersistentVolumeClaim> = claims
 			.into_iter()
 			.filter_map(|c| c.metadata.name.clone().map(|n| (n, c)))
 			.collect();
-		let nodes_by_name: HashMap<String, HashMap<String, String>> = self
-			.kube
-			.list_nodes()
-			.await
-			.unwrap_or_default()
+		let nodes_by_name: HashMap<String, HashMap<String, String>> = nodes
 			.into_iter()
 			.filter_map(|n| {
 				let name = n["metadata"]["name"].as_str()?.to_owned();
@@ -536,167 +500,100 @@ impl Controller {
 			})
 			.collect();
 		let mut layers = Vec::new();
-		for sample in snapshot {
-			let (Some(pod_id), Some(gen_id), Some(layer_id)) = (
-				sample["pod_id"].as_str(),
-				sample["generation"].as_u64(),
-				sample["layer_id"].as_str(),
-			) else {
-				continue;
-			};
-			let p_name = name(&json!({"pod_id": pod_id, "pod_generation": gen_id}));
-			let Some(pod) = pods.get(&p_name) else {
-				continue;
-			};
-			let claim_name = format!("task-layer-{layer_id}");
-			let Some(claim) = claims.get(&claim_name) else {
+		for ((pod_id, generation), sample) in samples {
+			let pod_name = name(&json!({"pod_id": pod_id, "pod_generation": generation}));
+			let claim_name = live::claim_name(&sample.layer_id.to_string());
+			let (Some(pod), Some(claim)) = (pods.get(&pod_name), claims.get(&claim_name)) else {
 				continue;
 			};
 			let Some((requested_bytes, provisioned_bytes)) = claim_storage_bytes(claim) else {
 				continue;
 			};
-			let Some(vol_name) = claim.spec.as_ref().and_then(|s| s.volume_name.as_deref()) else {
+			let Some(volume) = claim.spec.as_ref().and_then(|s| s.volume_name.as_deref()) else {
 				continue;
 			};
-			let Ok(Some(pv)) = self.kube.volume(vol_name).await else {
-				continue;
-			};
-			let (Ok(pv_val), Ok(claim_val), Ok(pod_val)) = (
-				serde_json::to_value(&pv),
-				serde_json::to_value(claim),
-				serde_json::to_value(pod),
-			) else {
+			let Some(pv) = self.kube.volume(volume).await.map_err(|_| unavailable())? else {
 				continue;
 			};
 			let free_bytes = pool_free_bytes(
-				&pv_val,
-				&claim_val,
-				&pod_val,
+				&json!(pv),
+				&json!(claim),
+				&json!(pod),
 				csi_items,
 				storage_class,
 				&nodes_by_name,
 			);
-			layers.push(json!({
-				"pod_id": pod_id,
-				"generation": gen_id,
-				"layer_id": layer_id,
-				"claim_uid": sample["claim_uid"],
-				"pool_id": sample["pool_id"],
-				"free_bytes": free_bytes,
-				"observed_at": sample["observed_at"],
-				"capacity_bytes": sample["capacity_bytes"],
-				"used_bytes": sample["used_bytes"],
-				"available_bytes": sample["available_bytes"],
-				"requested_bytes": requested_bytes,
-				"provisioned_bytes": provisioned_bytes,
-			}));
+			layers.push(StorageReading {
+				pod_id,
+				generation: generation as i64,
+				layer_id: sample.layer_id,
+				claim_uid: sample.claim_uid,
+				pool_id: sample.pool_id,
+				free_bytes,
+				observed_at: sample.observed_at,
+				capacity_bytes: sample.capacity_bytes,
+				used_bytes: sample.used_bytes,
+				available_bytes: sample.available_bytes,
+				requested_bytes,
+				provisioned_bytes,
+			});
 		}
-		layers
+		Ok(layers)
 	}
 
-	pub(crate) async fn expand_task_pod(&self, body: &V) -> Reply<V> {
-		let obj = body.as_object().ok_or_else(bad)?;
-		if obj.len() != 6
-			|| ![
-				"pod_id",
-				"generation",
-				"layer_id",
-				"claim_uid",
-				"pool_id",
-				"target_bytes",
-			]
-			.iter()
-			.all(|k| obj.contains_key(*k))
-		{
-			return Err(bad());
-		}
-		let pod_id = id(&body["pod_id"])?;
-		let layer_id = id(&body["layer_id"])?;
-		let generation = positive(&body["generation"])?;
-		let claim_uid = body["claim_uid"]
-			.as_str()
-			.filter(|s| !s.is_empty())
-			.ok_or_else(bad)?;
-		let pool_id = body["pool_id"]
-			.as_str()
-			.filter(|s| !s.is_empty())
-			.ok_or_else(bad)?;
-		let target_bytes = positive(&body["target_bytes"])?;
-		if let Some(max) = self
-			.config
-			.get("max_capacity_bytes")
-			.and_then(V::as_u64)
+	/// Grow the volume of a running Task Pod. The claim's own spec says how
+	/// large it already is, so a resend settles and a shrink is stale.
+	pub(crate) async fn expand_volume(&self, request: ExpandRequest) -> Reply<ExpandResponse> {
+		let generation = u64::try_from(request.generation)
+			.ok()
 			.filter(|&n| n > 0)
-			&& target_bytes > max
+			.ok_or_else(bad)?;
+		let max = self.config["max_capacity_bytes"].as_u64().unwrap_or(0);
+		let target = request.target_bytes;
+		if request.claim_uid.is_empty()
+			|| request.pool_id.is_empty()
+			|| target == 0
+			|| target > i64::MAX as u64
+			|| max > 0 && target > max
 		{
 			return Err(bad());
 		}
+		let pod_id = request.pod_id.to_string();
+		let claim_name = live::claim_name(&request.layer_id.to_string());
+		let incarnation = json!({"pod_id":pod_id,"pod_generation":generation});
+		self.refuse_retired(&pod_id, generation)?;
 		let _lock = self.task_lock.lock().await;
-		let dir = self.root.join("task-pods").join(pod_id);
-		if load(&dir.join("retired.json"))?
-			.as_u64()
-			.is_some_and(|r| r >= generation)
-		{
+		let lease = self
+			.task_folder(&incarnation)?
+			.join(format!("lease-{generation}.json"));
+		if self.stop_recorded(&incarnation)? || load(&lease)?.as_u64().is_none_or(|t| t <= now()) {
 			return Err(stale());
 		}
-		let previous = load(&dir.join("placement.json"))?;
-		if previous.is_null()
-			|| previous["pod_generation"].as_u64() != Some(generation)
-			|| previous["layer_id"].as_str() != Some(layer_id)
-		{
+		let pod_name = name(&incarnation);
+		let (pod, claim) =
+			tokio::try_join!(self.kube.get(&pod_name), self.kube.get_claim(&claim_name))
+				.map_err(|_| unavailable())?;
+		let (Some(pod), Some(claim)) = (pod, claim) else {
 			return Err(stale());
-		}
-		let journal = dir.join(allocation(&previous));
-		for ended in ["stopped.json", "evicted.json", "retire.json"] {
-			if journal
-				.join(ended)
-				.try_exists()
-				.map_err(|_| unavailable())?
-			{
-				return Err(stale());
-			}
-		}
-		let lease = load(&dir.join(format!("lease-{generation}.json")))?
-			.as_u64()
-			.unwrap_or(0);
-		if lease <= now() {
-			return Err(stale());
-		}
-		let pod_name = name(&previous);
-		let pod = self
-			.kube
-			.get(&pod_name)
-			.await
-			.map_err(|_| unavailable())?
-			.ok_or_else(stale)?;
+		};
+		let placement = live::placement(&pod).ok_or_else(stale)?;
 		if pod.metadata.deletion_timestamp.is_some()
 			|| pod.status.as_ref().and_then(|s| s.phase.as_deref()) != Some("Running")
+			|| placement["pod_id"] != incarnation["pod_id"]
+			|| placement["pod_generation"] != incarnation["pod_generation"]
+			|| placement["layer_id"] != json!(request.layer_id)
+			|| pod_claim_name(&pod) != Some(&claim_name)
+			|| claim.metadata.deletion_timestamp.is_some()
+			|| claim.metadata.uid.as_ref() != Some(&request.claim_uid)
 		{
 			return Err(stale());
 		}
-		let expected_claim = format!("task-layer-{layer_id}");
-		let live_identity = pod_placement_annotation(&pod).ok_or_else(stale)?;
-		if !same_pod_identity(&live_identity, &previous)
-			|| pod_claim_name(&pod) != Some(expected_claim.as_str())
-		{
-			return Err(stale());
-		}
-		let claim = self
-			.kube
-			.get_claim(&expected_claim)
-			.await
-			.map_err(|_| unavailable())?
-			.ok_or_else(stale)?;
-		if claim.metadata.deletion_timestamp.is_some()
-			|| claim.metadata.uid.as_deref() != Some(claim_uid)
-		{
-			return Err(stale());
-		}
+		let phase = claim.status.as_ref().and_then(|s| s.phase.as_deref());
 		let volume_name = claim
 			.spec
 			.as_ref()
 			.and_then(|s| s.volume_name.as_deref())
-			.filter(|s| !s.is_empty())
+			.filter(|s| !s.is_empty() && phase.is_none_or(|p| p == "Bound"))
 			.ok_or_else(|| {
 				refusal(
 					StatusCode::CONFLICT,
@@ -704,123 +601,77 @@ impl Controller {
 					"Task Layer claim is not bound",
 				)
 			})?;
-		if claim
-			.status
-			.as_ref()
-			.and_then(|s| s.phase.as_deref())
-			.is_some_and(|p| p != "Bound")
-		{
-			return Err(refusal(
-				StatusCode::CONFLICT,
-				Code::PodUnavailable,
-				"Task Layer claim is not bound",
-			));
-		}
 		let pv: PersistentVolume = self
 			.kube
 			.volume(volume_name)
 			.await
 			.map_err(|_| unavailable())?
 			.ok_or_else(stale)?;
-		if pv
+		let bound = pv
 			.spec
 			.as_ref()
 			.and_then(|s| s.claim_ref.as_ref())
-			.and_then(|r| r.uid.as_deref())
-			!= Some(claim_uid)
+			.and_then(|r| r.uid.as_ref());
+		if bound != Some(&request.claim_uid)
+			|| pv_pool_id(&json!(pv), &json!(claim), &json!(pod)) != request.pool_id
 		{
 			return Err(stale());
 		}
-		let (pv_val, claim_val, pod_val) = (
-			serde_json::to_value(&pv).map_err(|_| unavailable())?,
-			serde_json::to_value(&claim).map_err(|_| unavailable())?,
-			serde_json::to_value(&pod).map_err(|_| unavailable())?,
-		);
-		if pv_pool_id(&pv_val, &claim_val, &pod_val) != pool_id {
+
+		let held = claim_storage_bytes(&claim).ok_or_else(unavailable)?;
+		let answer = |(requested_bytes, provisioned_bytes): (u64, u64), rejected: bool| {
+			Ok(ExpandResponse {
+				request: request.clone(),
+				requested_bytes,
+				provisioned_bytes,
+				rejected,
+			})
+		};
+		if target < held.0 {
 			return Err(stale());
 		}
-		let (spec_bytes, status_bytes) = claim_storage_bytes(&claim).ok_or_else(unavailable)?;
-		let storage_path = journal.join("storage.json");
-		let prior_recorded = load(&storage_path)?.as_u64();
-		let effective_recorded =
-			prior_recorded.or_else(|| previous["capacity"]["storage_bytes"].as_u64());
-		if effective_recorded.is_some_and(|r| target_bytes < r) || target_bytes < spec_bytes {
-			return Err(stale());
-		}
-		if spec_bytes >= target_bytes {
-			if prior_recorded != Some(target_bytes) {
-				store(&storage_path, &target_bytes.into())?;
-			}
-			return Ok(json!({
-				"pod_id": pod_id,
-				"generation": generation,
-				"layer_id": layer_id,
-				"claim_uid": claim_uid,
-				"pool_id": pool_id,
-				"target_bytes": target_bytes,
-				"requested_bytes": spec_bytes,
-				"provisioned_bytes": status_bytes,
-			}));
-		}
-		let unresolved = prior_recorded == Some(target_bytes);
-		store(&storage_path, &target_bytes.into())?;
-		let mut meta = json!({"uid": claim_uid});
-		if let Some(rv) = claim.metadata.resource_version.as_deref() {
-			meta["resourceVersion"] = json!(rv);
+		if target == held.0 {
+			return answer(held, false);
 		}
 		let patch = json!({
-			"metadata": meta,
-			"spec": {"resources": {"requests": {"storage": target_bytes.to_string()}}},
+			"metadata": {
+				"uid": request.claim_uid,
+				"resourceVersion": claim.metadata.resource_version,
+			},
+			"spec": {"resources": {"requests": {"storage": target.to_string()}}},
 		});
-		match self.kube.patch_claim(&expected_claim, patch).await {
-			Ok(patched) => {
-				let (req_bytes, prov_bytes) =
-					claim_storage_bytes(&patched).unwrap_or((target_bytes, status_bytes));
-				Ok(json!({
-					"pod_id": pod_id,
-					"generation": generation,
-					"layer_id": layer_id,
-					"claim_uid": claim_uid,
-					"pool_id": pool_id,
-					"target_bytes": target_bytes,
-					"requested_bytes": req_bytes,
-					"provisioned_bytes": prov_bytes,
-				}))
-			}
-			Err(err) => {
-				let msg = err.to_string().to_ascii_lowercase();
-				let rejected = msg.contains("forbidden")
-					|| msg.contains("invalid")
-					|| msg.contains("quota")
-					|| msg.contains("insufficient")
-					|| msg.contains("exceeded");
-				if !unresolved && rejected {
-					if let Some(prev) = prior_recorded {
-						let _ = store(&storage_path, &prev.into());
-					} else {
-						let _ = fs::remove_file(&storage_path);
-					}
-					if let Ok(Some(confirmed)) = self.kube.get_claim(&expected_claim).await
-						&& confirmed.metadata.uid.as_deref() == Some(claim_uid)
-						&& claim_storage_bytes(&confirmed) == Some((spec_bytes, status_bytes))
-					{
-						return Ok(json!({
-							"pod_id": pod_id,
-							"generation": generation,
-							"layer_id": layer_id,
-							"claim_uid": claim_uid,
-							"pool_id": pool_id,
-							"target_bytes": target_bytes,
-							"rejected": true,
-							"requested_bytes": spec_bytes,
-							"provisioned_bytes": status_bytes,
-						}));
-					}
+		match self.kube.patch_claim(&claim_name, patch).await {
+			Ok(patched) => answer(
+				claim_storage_bytes(&patched).unwrap_or((target, held.1)),
+				false,
+			),
+			Err(error) if refused(&error) => {
+				// The API refused it for good only if the claim is as it was.
+				let now = self
+					.kube
+					.get_claim(&claim_name)
+					.await
+					.map_err(|_| unavailable())?
+					.ok_or_else(unavailable)?;
+				if now.metadata.uid.as_ref() != Some(&request.claim_uid)
+					|| claim_storage_bytes(&now) != Some(held)
+				{
+					return Err(unavailable());
 				}
-				Err(unavailable())
+				answer(held, true)
 			}
+			Err(_) => Err(unavailable()),
 		}
 	}
+}
+
+/// Admission, quota and validation answers; a conflict or a lost connection
+/// says nothing about the size itself.
+fn refused(error: &anyhow::Error) -> bool {
+	matches!(
+		error.downcast_ref::<kube::Error>(),
+		Some(kube::Error::Api(status)) if matches!(status.code, 403 | 422)
+	)
 }
 
 fn largest_free_bytes(matching: &[&V]) -> Option<u64> {

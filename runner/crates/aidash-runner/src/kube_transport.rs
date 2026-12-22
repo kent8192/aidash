@@ -73,16 +73,16 @@ pub trait KubeTransport: Send + Sync {
 		anyhow::bail!("claim patch unavailable")
 	}
 	async fn list_claims(&self, _labels: &str) -> Result<Vec<PersistentVolumeClaim>> {
-		Ok(vec![])
+		anyhow::bail!("claim list unavailable")
 	}
 	async fn get_storage_class(&self, _name: &str) -> Result<Option<Value>> {
-		Ok(None)
+		anyhow::bail!("storage class reads unavailable")
 	}
 	async fn list_csi_storage_capacities(&self) -> Result<Vec<Value>> {
-		Ok(vec![])
+		anyhow::bail!("storage capacity list unavailable")
 	}
 	async fn list_nodes(&self) -> Result<Vec<Value>> {
-		Ok(vec![])
+		anyhow::bail!("node list unavailable")
 	}
 	async fn apply_policy(&self, _policy: &NetworkPolicy) -> Result<()> {
 		anyhow::bail!("network policy unavailable")

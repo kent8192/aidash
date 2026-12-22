@@ -2,6 +2,7 @@
 pub mod kube_transport;
 mod listener;
 pub mod telemetry;
+pub use api::{CapacityControl, RunnerApi, TaskPodControl};
 pub use listener::{Auth, serve};
 
 use aidash_runner_protocol::{control::*, version::*};
@@ -89,7 +90,8 @@ async fn dispatch(State(p): State<Plane>, parts: Parts, body: Bytes) -> Response
 	response
 }
 
-fn routes(p: Plane) -> Router {
+fn routes(p: Arc<dyn RunnerApi>) -> Router {
+	let plane: Plane = p.clone();
 	let health = || get(|State(p): State<Plane>| async move { p.handshake().await.map(Json) });
 	let mut app = Router::new()
 		.route(
@@ -106,6 +108,8 @@ fn routes(p: Plane) -> Router {
 		.route("/v3/health", health())
 		.route("/v2/{*path}", any(dispatch))
 		.route("/v3/{*path}", any(dispatch))
+		.merge(api::task_pods(p.clone()))
+		.merge(api::capacity(p))
 		.layer(DefaultBodyLimit::max(2 << 20))
 		.route(
 			"/v3/external-agent-jobs",
@@ -136,7 +140,7 @@ fn routes(p: Plane) -> Router {
 	)
 	.fallback(|| async { StatusCode::NOT_FOUND })
 	.layer(axum::middleware::from_fn(boundary))
-	.with_state(p)
+	.with_state(plane)
 }
 
 async fn boundary(req: Request, next: axum::middleware::Next) -> Response {
@@ -172,6 +176,7 @@ async fn boundary(req: Request, next: axum::middleware::Next) -> Response {
 
 mod admission;
 mod allocation;
+mod api;
 mod base_transfer;
 mod controller;
 mod execution_pod;

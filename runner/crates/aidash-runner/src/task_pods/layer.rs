@@ -115,6 +115,11 @@ fn archive_reply(m: &V) -> V {
 	}
 	out
 }
+/// The claim's labels name this Pod incarnation as the last one to mount it.
+fn mounted_last(p: &V, claim: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta) -> bool {
+	live::label(claim, live::POD) == p["pod_id"].as_str()
+		&& live::generation(claim, live::POD_GENERATION) == p["pod_generation"].as_u64()
+}
 impl Controller {
 	async fn layer_exec(&self, r: &V, writable: bool) -> Reply<Vec<u8>> {
 		let p = &r["placement"];
@@ -190,20 +195,11 @@ impl Controller {
 					"Task Layer volume exists",
 				));
 			}
-			let labels = json!(volume.metadata.labels);
-			let state = load(
-				&self
-					.execution_scope(r)?
-					.root
-					.join("execution-v2-spaces")
-					.join(format!("{pod}.json")),
-			)?;
-			if labels["aidash.run/task-layer"] != layer
-				|| labels["aidash.run/scratch-space"] != p["scratch_space_id"]
+			if live::label(&volume.metadata, live::LAYER) != Some(layer)
+				|| live::label(&volume.metadata, live::SPACE) != p["scratch_space_id"].as_str()
 				|| volume.metadata.deletion_timestamp.is_some()
 				|| volume.metadata.uid.is_none()
-				|| (!state.is_null() && state["claim_uid"] != json!(volume.metadata.uid))
-				|| writable && state.is_null()
+				|| writable && !mounted_last(p, &volume.metadata)
 			{
 				return Err(refusal(
 					StatusCode::CONFLICT,
@@ -380,12 +376,13 @@ impl Controller {
 				Ok(meta) if meta.is_dir() => {}
 				_ => return Err(bad()),
 			}
-			let previous = load(&folder.join("placement.json"))?;
-			if !previous.is_null()
-				&& (previous["layer_id"] != p["layer_id"]
-					|| previous["scratch_space_id"] != p["scratch_space_id"]
-					|| positive(&previous["pod_generation"])? < generation)
-			{
+			// What still runs for that row must be a later owner of this Layer.
+			if self.pods_of(id(&r["pod_id"])?).await?.iter().any(|pod| {
+				let meta = &pod.metadata;
+				live::label(meta, live::LAYER) != p["layer_id"].as_str()
+					|| live::label(meta, live::SPACE) != p["scratch_space_id"].as_str()
+					|| live::generation(meta, live::POD_GENERATION).is_none_or(|n| n < generation)
+			}) {
 				return Err(stale());
 			}
 			dir = folder.join("checkpoints");
@@ -454,14 +451,8 @@ impl Controller {
 						.get_claim(&claim)
 						.await
 						.map_err(|_| unavailable())?;
-					let state = load(
-						&self
-							.execution_scope(r)?
-							.root
-							.join("execution-v2-spaces")
-							.join(format!("{}.json", name(p))),
-					)?;
 					let status = if let Some(v) = volume {
+						let meta = v.metadata.clone();
 						let v = json!(v);
 						if v["metadata"]["labels"]["aidash.run/task-layer"] != p["layer_id"]
 							|| v["metadata"]["labels"]["aidash.run/scratch-space"]
@@ -476,9 +467,9 @@ impl Controller {
 						} else if v["status"]["phase"] != "Bound" || v["metadata"]["uid"].is_null()
 						{
 							"unidentified"
-						} else if state.is_null() {
+						} else if live::label(&meta, live::POD_GENERATION).is_none() {
 							"legacy"
-						} else if state["claim_uid"] == v["metadata"]["uid"] {
+						} else if mounted_last(p, &meta) {
 							"original"
 						} else {
 							"unidentified"

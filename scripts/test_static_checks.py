@@ -222,15 +222,98 @@ class RunnerCodeTests(unittest.TestCase):
 
 
 class ObservationKindTests(unittest.TestCase):
-    def test_a_new_kind_needs_a_row_in_the_table(self):
+    WATCH = "runner/crates/aidash-runner/src/task_pods/observations.rs"
+
+    def errors(self, *sources):
         tree = Tree()
         self.addCleanup(tree.cleanup)
         tree.write(static_checks.OBSERVATIONS,
                    'pub const OBSERVATION_KINDS: &[&str] = &[\n\t"pod_started",\n\t"pod_gone",\n];')
-        tree.write("runner/watch.py", "_observation('pod_gone', now, uid=uid)")
-        self.assertEqual(static_checks.check_observation_kinds(tree.root), [])
-        tree.write("runner/watch.py", "_observation('pod_running', now, uid=uid)")
-        self.assertIn("pod_running", static_checks.check_observation_kinds(tree.root)[0])
+        for name, source in sources:
+            tree.write(name, source)
+        return static_checks.check_observation_kinds(tree.root)
+
+    def test_the_runner_emits_listed_kinds_only(self):
+        self.assertEqual(static_checks.check_observation_kinds(static_checks.ROOT), [])
+
+    def test_a_new_kind_needs_a_row_in_the_table(self):
+        event = 'fn gone() -> ObservationEvent {\n\tObservationEvent {\n\t\tsequence,\n\t\tkind: "%s".into(),\n\t}\n}\n'
+        self.assertEqual(self.errors((self.WATCH, event % "pod_gone")), [])
+        [error] = self.errors((self.WATCH, event % "pod_running"))
+        self.assertIn(f"{self.WATCH}:2: add the observation kind 'pod_running'", error)
+
+    def test_every_event_is_read_wherever_it_is_built(self):
+        good = 'fn a() { push(ObservationEvent { kind: "pod_gone".into(), detail: Some(Detail { code }) }) }\n'
+        other = "runner/crates/aidash-runner/src/isolated.rs"
+        [error] = self.errors((self.WATCH, good), (other, 'fn b() { ObservationEvent { sequence, kind: String::from("oom") }; }'))
+        self.assertIn(f"{other}:1: add the observation kind 'oom'", error)
+
+    def test_a_kind_the_check_cannot_read_fails(self):
+        for source in ("fn a(kind: String) { ObservationEvent { kind }; }",
+                       "fn a() { ObservationEvent { kind: name(), sequence }; }\nfn b() { Other { kind: \"pod_gone\" }; }"):
+            with self.subTest(source=source):
+                [error] = self.errors((self.WATCH, source))
+                self.assertIn("as a string literal", error)
+
+    def test_tests_and_comments_emit_nothing(self):
+        source = """
+            // ObservationEvent { kind: "commented" }
+            struct ObservationEvent { kind: String }
+            impl Clone for ObservationEvent { }
+            fn a() { ObservationEvent { kind: "pod_started".into() }; }
+            #[cfg(test)]
+            mod tests { fn b() { ObservationEvent { kind: "only_a_test".into() }; } }
+        """
+        self.assertEqual(self.errors((self.WATCH, source)), [])
+        self.assertEqual(self.errors((self.WATCH, source), (
+            "runner/crates/aidash-runner/tests/control.rs", 'fn c() { ObservationEvent { kind: "fake".into() }; }')), [])
+
+    def test_a_runner_that_emits_nothing_means_the_check_lost_its_source(self):
+        for sources in ((), [("runner/watch.py", "_observation('pod_gone', now, uid=uid)")]):
+            with self.subTest(sources=sources):
+                [error] = self.errors(*sources)
+                self.assertIn("no ObservationEvent found", error)
+
+
+class RunnerTaskPodStateTests(unittest.TestCase):
+    SOURCES = "runner/crates/aidash-runner/src"
+
+    def errors(self, name, source):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return static_checks.check_runner_task_pod_state(tree.write(f"{self.SOURCES}/{name}", source).root)
+
+    def test_the_runner_keeps_no_state(self):
+        self.assertEqual(static_checks.check_runner_task_pod_state(static_checks.ROOT), [])
+
+    def test_operations_proofs_and_test_fixtures_pass(self):
+        source = """
+            // The old Runner wrote placement.json here.
+            fn write() { journal.write(&dir.join("operations").join("stopped.json"), &receipt); }
+            fn storage() { r.route("/v2/storage-capacity"); let key = "storage"; let quote = '"'; }
+            #[cfg(test)]
+            mod tests { fn fixture() { write("placement.json"); } }
+        """
+        self.assertEqual(self.errors("task_pods.rs", source), [])
+
+    def test_each_state_file_fails_anywhere_in_the_runner(self):
+        for state in sorted(static_checks.TASK_POD_STATE):
+            for literal in (state, f"spaces/{state}"):
+                with self.subTest(literal=literal):
+                    [error] = self.errors("guest.rs", f'fn a() {{\n\tdir.join("{literal}");\n}}')
+                    self.assertIn(f"{self.SOURCES}/guest.rs:2: do not keep {state!r}", error)
+
+    def test_a_field_name_in_a_json_macro_fails(self):
+        [error] = self.errors("task_pods/live.rs", 'fn a() { json!({"base_deadline": now + DAY}); }')
+        self.assertIn("base_deadline", error)
+
+    def test_only_the_execution_controller_keeps_execution_stop_proofs(self):
+        source = 'fn a() { root.join("execution-v2-spaces"); }'
+        self.assertEqual(self.errors("execution_pod.rs", source), [])
+        for name in ("task_pods.rs", "task_pods/layer.rs"):
+            with self.subTest(name=name):
+                [error] = self.errors(name, source)
+                self.assertIn("execution-v2-spaces", error)
 
 
 class LifecycleSeamTests(unittest.TestCase):
