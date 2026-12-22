@@ -173,6 +173,18 @@ impl Binding {
 			Self::Disabled { .. } => None,
 		}
 	}
+	/// [`NativeBinding::pinned_by`] for the whole binding of a saved grant.
+	pub fn pinned_by(mut self, saved: &Self) -> Self {
+		if let Self::RequiredHome {
+			native: Some(current),
+			..
+		} = &mut self
+			&& let Some(saved) = saved.native()
+		{
+			**current = (**current).clone().pinned_by(saved);
+		}
+		self
+	}
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -472,6 +484,16 @@ mod native_tool_tests {
 		let saved = with(&earlier);
 		assert_ne!(current, saved);
 		assert_eq!(current.clone().pinned_by(&saved), saved);
+		let whole = |native: &NativeBinding| Binding::RequiredHome {
+			home_lineage: vec![],
+			execution_lineage: vec![],
+			version: 1,
+			index_revision: 0,
+			index_digest: "index".into(),
+			embedding: Box::new(native.agent.clone()),
+			native: Some(Box::new(native.clone())),
+		};
+		assert_eq!(whole(&current).pinned_by(&whole(&saved)), whole(&saved));
 
 		let mut other_node = saved.clone();
 		other_node.banks[0].provider.node_id = "aidash://other".into();
@@ -479,6 +501,7 @@ mod native_tool_tests {
 
 		earlier.config["policy"]["bounds"]["max_units"] = serde_json::json!(63);
 		let altered = with(&earlier);
+		assert_ne!(whole(&current).pinned_by(&whole(&altered)), whole(&altered));
 		assert_ne!(current.pinned_by(&altered), altered);
 	}
 
