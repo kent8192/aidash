@@ -1,22 +1,11 @@
 //! Remote dependency journals use canonical Unit revisions, never disposable index generations.
 use super::{access::Lease, units};
 use crate::database::leased_settlement::{
-	self, AttemptFence, CommitOutcome, RetentionReason, SettlementDeadline, SettlementError,
-	SettlementPolicy,
+	self, CommitOutcome, RetentionReason, SettlementDeadline, SettlementError, SettlementPolicy,
 };
 use crate::{Error, Result, authorization::access::Access, database::native, store::Store};
 
 pub(crate) const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_POLICY;
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn erase_fence(tenant: &str, run_id: Uuid, attempts: i32) -> AttemptFence {
-	AttemptFence::new(
-		tenant,
-		run_id,
-		format!("receiver-cache-erase:{run_id}:a{attempts}"),
-		u64::try_from(attempts.max(0)).unwrap_or(0),
-	)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EraseFailureAction {

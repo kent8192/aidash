@@ -2,8 +2,7 @@
 //! Inputs contain exact evidence identities, never a second copy of memory bodies.
 use super::{access::Lease, native_memory as repository, units};
 use crate::database::leased_settlement::{
-	self, AttemptFence, AttemptState, OutcomeInquirySupport, ReconciliationOutcome,
-	ReleaseApplyOutcome, RevocationDecision, SettlementDeadline, SettlementError, SettlementPolicy,
+	self, SettlementDeadline, SettlementError, SettlementPolicy,
 };
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{
@@ -37,20 +36,6 @@ const MAX_VERSIONED_SOURCE_BYTES: usize = 1024 * 1024;
 const DUTY_AUTHORITY_UNAVAILABLE: &str = "memory_duty_authority_unavailable";
 pub(super) const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_POLICY;
 use offloads::OffloadVersion;
-
-pub(super) fn attempt_fence(
-	tenant: &str,
-	job_id: Uuid,
-	claim: Uuid,
-	attempt_no: u64,
-) -> AttemptFence {
-	AttemptFence::new(
-		tenant,
-		job_id,
-		format!("engine-job:{job_id}:claim:{claim}"),
-		attempt_no,
-	)
-}
 
 pub(super) async fn lock_thread_with_deadline(
 	lease: &mut Lease<'_>,
@@ -106,38 +91,6 @@ pub(super) async fn lock_job_with_deadline(
 		Some(guard) => guard.settle(&mut *tx, held).await,
 		None => held,
 	}
-}
-
-/// Reconcile release of a claimed engine job under ADR 0233 §1.
-/// Only `ReservedNeverDispatched` jobs with an atomic pre-dispatch revocation
-/// proof may be released; once model execution is authorized or dispatched,
-/// callers must retain the claim and settle via the fenced attempt ledger.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) async fn reconcile_job_release<RevokeFn, RevokeFut, ReleaseFn, ReleaseFut>(
-	fence: AttemptFence,
-	revocation_key: String,
-	state: AttemptState,
-	policy: SettlementPolicy,
-	atomic_revoke: RevokeFn,
-	apply_release: ReleaseFn,
-) -> Result<ReconciliationOutcome>
-where
-	RevokeFn: FnMut(SettlementDeadline) -> RevokeFut,
-	RevokeFut: std::future::Future<Output = Result<RevocationDecision>>,
-	ReleaseFn: FnMut(leased_settlement::PreDispatchProof, SettlementDeadline) -> ReleaseFut,
-	ReleaseFut: std::future::Future<Output = Result<ReleaseApplyOutcome>>,
-{
-	leased_settlement::reconcile_unpaid_release(
-		"engine_job_release",
-		fence,
-		revocation_key,
-		state,
-		OutcomeInquirySupport::Unsupported,
-		policy,
-		atomic_revoke,
-		apply_release,
-	)
-	.await
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

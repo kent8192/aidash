@@ -2,10 +2,7 @@
 //! ID is a fencing token. Only the owner of a live token can exchange it for
 //! a reference, in the same transaction as the charge and the reference.
 use super::{MAINTENANCE, Release, Runtime, insert_blob};
-use crate::database::leased_settlement::{
-	self, AttemptFence, AttemptState, CommitOutcome, OutcomeInquirySupport, ReconciliationOutcome,
-	ReleaseApplyOutcome, RevocationDecision, SettlementDeadline, SettlementError, SettlementPolicy,
-};
+use crate::database::leased_settlement::{self, CommitOutcome, SettlementError, SettlementPolicy};
 use crate::{
 	Error, Result,
 	database::native::{self, Pool, Transaction},
@@ -15,82 +12,29 @@ use reinhardt::query::{
 	Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr,
 };
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 pub(super) const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_POLICY;
 
 const TABLE: &str = "core_blob_uploads";
 
-/// Generation-fenced identity for one capability transfer reservation.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn transfer_fence(
-	tenant: &str,
-	id: Uuid,
-	upload: Uuid,
-	digest_bound: bool,
-) -> AttemptFence {
-	AttemptFence::new(
-		tenant,
-		id,
-		format!("capability-transfer:{upload}:{id}"),
-		if digest_bound { 2 } else { 1 },
-	)
-}
-
-/// Map durable transfer state into [`AttemptState`] (ADR 0233 §1).
-/// Once a digest is bound (`put_if_absent` may have run), the reservation can
-/// never be released as unexecuted; it must be reconciled under `AdvisoryBlob`
-/// and catalogue ownership checks.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn classify_transfer_state(digest_bound: bool, blob_committed: bool) -> AttemptState {
-	if blob_committed {
-		AttemptState::ReceiptCommitted
-	} else if digest_bound {
-		AttemptState::DispatchedOutcomeUnknown
-	} else {
-		AttemptState::ReservedNeverDispatched
-	}
-}
-
-/// Reconcile an unpaid capability transfer release under ADR 0233 §1.
-/// Bound (possibly dispatched) transfers escalate without invoking
-/// `atomic_revoke` or `apply_release`; unbound reservations require an atomic
-/// pre-dispatch revocation proof before release.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) async fn reconcile_transfer_release<RevokeFn, RevokeFut, ReleaseFn, ReleaseFut>(
-	fence: AttemptFence,
-	revocation_key: String,
-	state: AttemptState,
-	policy: SettlementPolicy,
-	atomic_revoke: RevokeFn,
-	apply_release: ReleaseFn,
-) -> Result<ReconciliationOutcome>
-where
-	RevokeFn: FnMut(SettlementDeadline) -> RevokeFut,
-	RevokeFut: std::future::Future<Output = Result<RevocationDecision>>,
-	ReleaseFn: FnMut(leased_settlement::PreDispatchProof, SettlementDeadline) -> ReleaseFut,
-	ReleaseFut: std::future::Future<Output = Result<ReleaseApplyOutcome>>,
-{
-	leased_settlement::reconcile_unpaid_release(
-		"capability_object_release",
-		fence,
-		revocation_key,
-		state,
-		OutcomeInquirySupport::Unsupported,
-		policy,
-		atomic_revoke,
-		apply_release,
-	)
-	.await
-}
+const LEASE_MINUTES: i32 = 2;
+const LEASE: Duration = Duration::from_secs(LEASE_MINUTES as u64 * 60);
+const BEAT: Duration = Duration::from_secs(30);
+/// How soon a beat that met contention is repeated.
+const BEAT_RETRY: Duration = Duration::from_secs(5);
+/// Stop this long before the last confirmed lease ends, so that the last renewal
+/// and the end of the transfer fit before another owner may collect its bytes.
+const LEASE_MARGIN: Duration = Duration::from_secs(10);
 
 fn now() -> SimpleExpr {
 	SimpleExpr::FunctionCall("clock_timestamp".into_iden(), vec![])
 }
 
 fn deadline_expr() -> SimpleExpr {
-	// Use the writer's clock on all replicas. The heartbeat runs every 30s.
+	// Use the writer's clock on all replicas. The heartbeat runs every [`BEAT`].
 	now().add(SimpleExpr::FunctionCall(
 		"make_interval".into_iden(),
 		vec![
@@ -99,7 +43,7 @@ fn deadline_expr() -> SimpleExpr {
 			Expr::value(0).into(),
 			Expr::value(0).into(),
 			Expr::value(0).into(),
-			Expr::value(2).into(),
+			Expr::value(LEASE_MINUTES).into(),
 		],
 	))
 }
@@ -172,6 +116,9 @@ pub(crate) struct Reservation {
 	upload: Uuid,
 	size: i64,
 	assembling: bool,
+	/// When the last lease known to be committed began, by this process's clock
+	/// and never later than by the writer's.
+	confirmed: Mutex<Instant>,
 }
 
 impl Drop for Reservation {
@@ -201,6 +148,7 @@ impl Runtime {
 		assembling: bool,
 	) -> Result<Reservation> {
 		let id = Uuid::new_v4();
+		let confirmed = Mutex::new(Instant::now());
 		if !assembling {
 			self.check_upload_quota(tx, tenant, size, false, 0).await?;
 		}
@@ -238,6 +186,7 @@ impl Runtime {
 			upload,
 			size,
 			assembling,
+			confirmed,
 		})
 	}
 
@@ -322,6 +271,46 @@ impl Runtime {
 	}
 }
 
+/// Run `operation` while `renew` extends its lease, and stop it before the last
+/// confirmed lease ends. `renew` tells whether it is known to have succeeded.
+pub(super) async fn keep_alive<T, Renewed>(
+	confirmed: &Mutex<Instant>,
+	mut renew: impl FnMut() -> Renewed,
+	operation: impl Future<Output = Result<T>>,
+) -> Result<T>
+where
+	Renewed: Future<Output = Result<bool>>,
+{
+	let last = || {
+		*confirmed
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	};
+	tokio::pin!(operation);
+	let mut beat = last() + BEAT;
+	loop {
+		tokio::select! {
+			biased;
+			result = &mut operation => return result,
+			_ = tokio::time::sleep_until(beat) => {},
+		}
+		let started = Instant::now();
+		if renew().await? {
+			*confirmed
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner) = started;
+			beat = started + BEAT;
+			continue;
+		}
+		let end = last() + (LEASE - LEASE_MARGIN);
+		if Instant::now() >= end {
+			tracing::warn!("transfer stopped: its lease could not be renewed");
+			return Err(changed());
+		}
+		beat = (Instant::now() + BEAT_RETRY).min(end);
+	}
+}
+
 impl Reservation {
 	/// Only the owner of the transaction can acknowledge a successful commit.
 	pub(crate) fn committed(mut self) {
@@ -354,18 +343,15 @@ impl Reservation {
 		live.map(|_| ()).ok_or_else(changed)
 	}
 
-	/// Keep the lease alive during long copies. No task outlives the copy.
+	/// Keep the lease alive during long copies. No task outlives the copy, and no
+	/// copy outlives the last lease that was confirmed: after that the sweep may
+	/// collect the bytes this owner is still writing.
 	pub(crate) async fn during<T>(&self, operation: impl Future<Output = Result<T>>) -> Result<T> {
-		tokio::pin!(operation);
-		loop {
-			tokio::select! {
-				result = &mut operation => return result,
-				_ = tokio::time::sleep(Duration::from_secs(30)) => self.renew().await?,
-			}
-		}
+		keep_alive(&self.confirmed, || self.renew(), operation).await
 	}
 
-	async fn renew(&self) -> Result<()> {
+	/// Whether the lease is known to have been extended.
+	async fn renew(&self) -> Result<bool> {
 		let renewed = leased_settlement::retry_settlement(
 			"capability_transfer_renew",
 			SETTLE_POLICY,
@@ -404,13 +390,17 @@ impl Reservation {
 		)
 		.await;
 		match renewed {
-			// A busy row costs one beat. The lease outlives several, and a renewal
-			// that comes too late finds the reservation gone.
-			Err(SettlementError::RetryExhausted { error, .. }) => {
+			Ok(()) => Ok(true),
+			// A busy row or a lost reply costs one beat. The lease outlives several,
+			// and repeating a renewal that did take effect only extends it.
+			Err(
+				SettlementError::RetryExhausted { error, .. }
+				| SettlementError::AmbiguousCommit { error, .. },
+			) => {
 				tracing::debug!(id = %self.id, %error, "transfer lease renewal deferred");
-				Ok(())
+				Ok(false)
 			}
-			renewed => renewed.map_err(SettlementError::into_error),
+			Err(error) => Err(error.into_error()),
 		}
 	}
 

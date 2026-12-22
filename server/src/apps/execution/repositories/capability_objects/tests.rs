@@ -279,162 +279,6 @@ fn fast_policy() -> crate::database::leased_settlement::SettlementPolicy {
 	}
 }
 
-/// A bound upload may already have reached the store, so it counts as sent.
-fn assert_bound_uploads_count_as_sent() {
-	use super::transfer::classify_transfer_state;
-	use crate::database::leased_settlement::AttemptState;
-
-	assert_eq!(
-		classify_transfer_state(false, false),
-		AttemptState::ReservedNeverDispatched
-	);
-	let bound_uncommitted = classify_transfer_state(true, false);
-	assert_eq!(bound_uncommitted, AttemptState::DispatchedOutcomeUnknown);
-	assert!(!bound_uncommitted.allows_release());
-	assert!(!bound_uncommitted.allows_expiry_reopen());
-	assert_eq!(
-		classify_transfer_state(true, true),
-		AttemptState::ReceiptCommitted
-	);
-	assert_eq!(
-		classify_transfer_state(false, true),
-		AttemptState::ReceiptCommitted
-	);
-}
-
-#[tokio::test]
-async fn transfer_release_reconciliation_retains_bound_transfers_and_defers_55p03() {
-	use super::transfer::{classify_transfer_state, reconcile_transfer_release, transfer_fence};
-	use crate::database::leased_settlement::{
-		ReconciliationOutcome, ReleaseApplyOutcome, RetentionReason, RevocationDecision,
-		SettlementDeadline,
-	};
-	use reinhardt::core::exception::DatabaseErrorKind;
-	use std::sync::atomic::{AtomicU32, Ordering};
-	use uuid::Uuid;
-
-	assert_bound_uploads_count_as_sent();
-	let id = Uuid::now_v7();
-	let upload = Uuid::now_v7();
-	let unbound_fence = transfer_fence("acme", id, upload, false);
-	let bound_fence = transfer_fence("acme", id, upload, true);
-	let rev_key = format!("capability-transfer:{upload}:{id}:revoke");
-	assert_ne!(unbound_fence, bound_fence);
-	assert_ne!(unbound_fence, transfer_fence("other", id, upload, false));
-	assert!(
-		SettlementDeadline::from_budget(Duration::ZERO)
-			.remaining_lock_timeout()
-			.is_none()
-	);
-
-	// Bound transfer (put_if_absent may have executed) never releases as unexecuted.
-	let revoke_calls = AtomicU32::new(0);
-	let release_calls = AtomicU32::new(0);
-	let outcome = reconcile_transfer_release(
-		bound_fence.clone(),
-		rev_key.clone(),
-		classify_transfer_state(true, false),
-		fast_policy(),
-		|_deadline| {
-			revoke_calls.fetch_add(1, Ordering::SeqCst);
-			async { Ok(RevocationDecision::RevokedNeverDispatched) }
-		},
-		|_proof, _deadline| {
-			release_calls.fetch_add(1, Ordering::SeqCst);
-			async { Ok(ReleaseApplyOutcome::Released) }
-		},
-	)
-	.await
-	.unwrap();
-	assert_eq!(revoke_calls.load(Ordering::SeqCst), 0);
-	assert_eq!(release_calls.load(Ordering::SeqCst), 0);
-	assert_eq!(
-		outcome,
-		ReconciliationOutcome::EscalatedIntervention {
-			fence: bound_fence.clone(),
-			reason: RetentionReason::OutcomeUnknownAfterCrash,
-		}
-	);
-
-	// Unbound reservation releases only with a matching PreDispatchProof.
-	let released = reconcile_transfer_release(
-		unbound_fence.clone(),
-		rev_key.clone(),
-		classify_transfer_state(false, false),
-		fast_policy(),
-		|_deadline| async { Ok(RevocationDecision::RevokedNeverDispatched) },
-		|proof, _deadline| {
-			let expected = unbound_fence.clone();
-			async move {
-				assert!(proof.matches(&expected));
-				Ok(ReleaseApplyOutcome::Released)
-			}
-		},
-	)
-	.await
-	.unwrap();
-	assert_eq!(
-		released,
-		ReconciliationOutcome::Released {
-			fence: unbound_fence.clone()
-		}
-	);
-
-	// Sustained 55P03 during revocation defers without calling apply_release.
-	let release_calls = AtomicU32::new(0);
-	let deferred = reconcile_transfer_release(
-		unbound_fence.clone(),
-		rev_key.clone(),
-		classify_transfer_state(false, false),
-		fast_policy(),
-		|_deadline| async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) },
-		|_proof, _deadline| {
-			release_calls.fetch_add(1, Ordering::SeqCst);
-			async { Ok(ReleaseApplyOutcome::Released) }
-		},
-	)
-	.await
-	.unwrap();
-	assert_eq!(release_calls.load(Ordering::SeqCst), 0);
-	assert_eq!(
-		deferred,
-		ReconciliationOutcome::DeferredForNextSweep {
-			fence: unbound_fence.clone(),
-			revocation_key: rev_key.clone(),
-			revoked: false,
-		}
-	);
-
-	// Committed catalogue blobs are retained untouched without revocation/release.
-	let revoke_calls = AtomicU32::new(0);
-	let release_calls = AtomicU32::new(0);
-	let retained = reconcile_transfer_release(
-		bound_fence.clone(),
-		rev_key,
-		classify_transfer_state(true, true),
-		fast_policy(),
-		|_deadline| {
-			revoke_calls.fetch_add(1, Ordering::SeqCst);
-			async { Ok(RevocationDecision::RevokedNeverDispatched) }
-		},
-		|_proof, _deadline| {
-			release_calls.fetch_add(1, Ordering::SeqCst);
-			async { Ok(ReleaseApplyOutcome::Released) }
-		},
-	)
-	.await
-	.unwrap();
-	assert_eq!(revoke_calls.load(Ordering::SeqCst), 0);
-	assert_eq!(release_calls.load(Ordering::SeqCst), 0);
-	assert_eq!(
-		retained,
-		ReconciliationOutcome::Retained {
-			fence: bound_fence,
-			reason: RetentionReason::ReceiptCommitted,
-		}
-	);
-}
-
 #[tokio::test]
 async fn transfer_settlement_retries_55p03_and_40p01_and_halts_on_08007() {
 	use crate::database::leased_settlement::{self, CommitOutcome, SettlementError};
@@ -513,4 +357,47 @@ async fn transfer_settlement_retries_55p03_and_40p01_and_halts_on_08007() {
 		err,
 		SettlementError::NonRetryable { attempts: 1, .. }
 	));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transfer_stops_before_its_last_confirmed_lease_ends() {
+	use super::transfer::keep_alive;
+	use std::sync::Mutex;
+	use tokio::time::Instant;
+	// Arrange: the first renewal is confirmed, every later one meets contention.
+	let started = Instant::now();
+	let confirmed = Mutex::new(started);
+	let mut beats = 0;
+	// Act
+	let stopped: crate::Result<()> = keep_alive(
+		&confirmed,
+		|| {
+			beats += 1;
+			let renewed = beats == 1;
+			async move { Ok(renewed) }
+		},
+		std::future::pending(),
+	)
+	.await;
+	// Assert: the two-minute lease confirmed at 30 s was never outlived.
+	assert!(
+		matches!(stopped, Err(crate::Error::Conflict(_))),
+		"{stopped:?}"
+	);
+	let confirmed = *confirmed.lock().unwrap();
+	assert_eq!(confirmed, started + Duration::from_secs(30));
+	assert!(started.elapsed() < Duration::from_secs(150));
+	assert!(beats > 4, "a refused beat is repeated: {beats}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renewed_transfer_outlives_several_leases() {
+	use super::transfer::keep_alive;
+	let confirmed = std::sync::Mutex::new(tokio::time::Instant::now());
+	let result = keep_alive(&confirmed, || async { Ok(true) }, async {
+		tokio::time::sleep(Duration::from_secs(600)).await;
+		Ok(7)
+	})
+	.await;
+	assert_eq!(result.unwrap(), 7);
 }

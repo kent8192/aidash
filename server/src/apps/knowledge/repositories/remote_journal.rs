@@ -1,7 +1,6 @@
 //! Native journal statements retain row locks, database clock, conditional dispatch and attempt fences.
 use crate::database::leased_settlement::{
-	self, AttemptFence, AttemptState, CommitOutcome, OutcomeInquirySupport, ReconciliationOutcome,
-	ReleaseApplyOutcome, RevocationDecision, SettlementDeadline, SettlementError, SettlementPolicy,
+	self, CommitOutcome, SettlementDeadline, SettlementError, SettlementPolicy,
 };
 use crate::{Error as NativeError, Result as NativeResult, store::Store};
 
@@ -10,43 +9,6 @@ pub(crate) const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_PO
 /// How long a search keeps saving a receipt whose embedding is already paid. It
 /// is short because the search still holds the grant that authorizes the answer.
 const SAVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Generation-fenced identity for one `semantic_remote_operations` row.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn attempt_fence(tenant: &str, record: &State) -> AttemptFence {
-	AttemptFence::new(
-		tenant,
-		record.id,
-		format!("remote-journal:{}:fence:{}", record.id, record.fence),
-		u64::try_from(record.fence.max(0)).unwrap_or(0),
-	)
-}
-
-/// Map durable operation + attempt states into [`AttemptState`] (ADR 0233 §1).
-/// Dispatched, uncertain, or unrecorded active attempts fail closed so they
-/// can never be released as unexecuted or re-dispatched.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn attempt_state(
-	operation_state: &str,
-	attempt_state: Option<&str>,
-	receipt_present: bool,
-) -> AttemptState {
-	if receipt_present || operation_state == "READY" {
-		return AttemptState::ReceiptCommitted;
-	}
-	if matches!(operation_state, "INVALIDATED" | "CANCELLED") {
-		return AttemptState::AppliedOrObsolete;
-	}
-	match attempt_state {
-		Some("DISPATCHED" | "UNCERTAIN") => AttemptState::DispatchedOutcomeUnknown,
-		Some("COMPLETED") => AttemptState::ReceiptCommitted,
-		Some("ABORTED") => AttemptState::AppliedOrObsolete,
-		Some("RESERVING") => AttemptState::ReservedNeverDispatched,
-		Some(_) => AttemptState::DispatchedOutcomeUnknown,
-		None if operation_state == "ACTIVE" => AttemptState::DispatchedOutcomeUnknown,
-		None => AttemptState::ReservedNeverDispatched,
-	}
-}
 
 pub(crate) async fn run_settlement<T, Attempt, Fut>(
 	stage: &'static str,
@@ -60,36 +22,6 @@ where
 	leased_settlement::retry_settlement(stage, policy, attempt).await
 }
 
-/// Reconcile release of a remote journal attempt under ADR 0233 §1.
-/// Any `DISPATCHED` or `UNCERTAIN` attempt escalates to Intervention without
-/// calling `atomic_revoke` or `apply_release`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) async fn reconcile_attempt_release<RevokeFn, RevokeFut, ReleaseFn, ReleaseFut>(
-	fence: AttemptFence,
-	revocation_key: String,
-	state: AttemptState,
-	policy: SettlementPolicy,
-	atomic_revoke: RevokeFn,
-	apply_release: ReleaseFn,
-) -> NativeResult<ReconciliationOutcome>
-where
-	RevokeFn: FnMut(SettlementDeadline) -> RevokeFut,
-	RevokeFut: std::future::Future<Output = NativeResult<RevocationDecision>>,
-	ReleaseFn: FnMut(leased_settlement::PreDispatchProof, SettlementDeadline) -> ReleaseFut,
-	ReleaseFut: std::future::Future<Output = NativeResult<ReleaseApplyOutcome>>,
-{
-	leased_settlement::reconcile_unpaid_release(
-		"remote_journal_release",
-		fence,
-		revocation_key,
-		state,
-		OutcomeInquirySupport::Unsupported,
-		policy,
-		atomic_revoke,
-		apply_release,
-	)
-	.await
-}
 use aidash_application::{
 	Error, Result,
 	ports::semantic::remote_journal::{JournalRepository, JournalScope},

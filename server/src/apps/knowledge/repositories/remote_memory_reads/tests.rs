@@ -590,23 +590,20 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 			panic!("new operation requires attempt")
 		};
 		// The durable rows, not a missing receipt, say whether the attempt was sent.
-		let durable = async || {
-			use crate::apps::knowledge::repositories::remote_journal::attempt_state;
-			let (operation_state, external): (String, String) = sqlx::query_as(
+		let durable = async || -> (String, String) {
+			sqlx::query_as(
 				"SELECT o.state,a.state FROM semantic_remote_operations o JOIN semantic_remote_attempts a ON a.id=o.attempt_id WHERE o.id=$1",
 			)
 			.bind(operation.id)
 			.fetch_one(pool)
 			.await
-			.unwrap();
-			attempt_state(&operation_state, Some(&external), false)
+			.unwrap()
 		};
-		use crate::database::leased_settlement::AttemptState;
-		assert_eq!(durable().await, AttemptState::ReservedNeverDispatched);
+		assert_eq!(durable().await.1, "RESERVING");
 		journal::dispatched(&repository, &attempt, &serde_json::json!([]))
 			.await
 			.unwrap();
-		assert_eq!(durable().await, AttemptState::DispatchedOutcomeUnknown);
+		assert_eq!(durable().await.1, "DISPATCHED");
 		// A lost commit reply makes the search save the same receipt again.
 		for _ in 0..2 {
 			repository
@@ -614,7 +611,7 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 				.await
 				.unwrap();
 		}
-		assert_eq!(durable().await, AttemptState::ReceiptCommitted);
+		assert_eq!(durable().await.0, "READY");
 	}
 	let completed = repository.bound(operation.id).await.unwrap();
 	if blocked_state != Some("PENDING") {
@@ -769,15 +766,6 @@ async fn erase_failure_classification_preserves_business_attempts_on_contention_
 	use std::sync::atomic::{AtomicU32, Ordering};
 	use std::time::Duration;
 
-	let run_id = Uuid::now_v7();
-	assert_ne!(
-		erase_fence("acme", run_id, 0),
-		erase_fence("acme", run_id, 1)
-	);
-	assert_ne!(
-		erase_fence("acme", run_id, 0),
-		erase_fence("other", run_id, 0)
-	);
 	assert!(
 		SettlementDeadline::from_budget(Duration::ZERO)
 			.remaining_lock_timeout()
