@@ -24,6 +24,9 @@ use reinhardt::query::{
 use serde_json::Value;
 use uuid::Uuid;
 
+#[cfg(test)]
+mod origin_tests;
+
 /// Finding the entries that are due for indexing reads every Tenant's entries.
 const INDEXING: TenancyScope = TenancyScope::Deployment(DeploymentScopeReason::SemanticIndexing);
 /// Revoking entries and cleaning up retired points writes every Tenant's rows.
