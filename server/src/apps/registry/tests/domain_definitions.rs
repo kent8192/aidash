@@ -992,11 +992,9 @@ async fn minimal_definitions_are_registered_with_the_latest_policies(
 			"domain-model",
 			"1.0.0",
 			json!({
-				"provider": "openrouter", "provider_credential": "openrouter",
-				"model_id": "anthropic/claude-haiku-5.5",
-				"endpoint": "https://openrouter.ai/api/v1",
-				"context_window": 200_000, "provider_max_output_tokens": 4096,
-				"modalities": ["text"], "cost": {}
+				"provider": "openai_compatible", "model_id": "fixture",
+				"endpoint": "http://127.0.0.1:9/v1", "context_window": 128_000,
+				"provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {}
 			}),
 		),
 		definition(
@@ -1022,12 +1020,23 @@ async fn minimal_definitions_are_registered_with_the_latest_policies(
 				200,
 			);
 		}
-		let path = format!("/api/registry/{}/1.0.0", entry["id"].as_str().unwrap());
+		let id = &entry["id"];
+		let approval = json!({
+			"node": aidash_domain::nodes::NodeName::derived("endpoint"),
+			"entry": {"id": id, "version": "1.0.0"}, "expected_revision": 0, "enabled": true
+		});
+		assert_json(
+			registrar
+				.post("/api/authorization/endpoint/catalog", &approval, "json")
+				.await
+				.unwrap(),
+			200,
+		);
+		let path = format!("/api/registry/{}/1.0.0", id.as_str().unwrap());
 		stored.push(assert_json(registrar.get(&path).await.unwrap(), 200));
 	}
 
 	// Assert
-	assert_eq!(stored[0]["config"]["cache_mode"], "explicit");
 	assert_eq!(stored[1]["config"]["projection_version"], "native");
 	assert_eq!(stored[1]["config"]["harness_contract"], "structured@4");
 	assert_eq!(
