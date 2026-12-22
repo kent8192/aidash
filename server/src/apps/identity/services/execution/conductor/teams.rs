@@ -1492,6 +1492,10 @@ async fn deliver(
 ) -> Result<Vec<Value>> {
 	let route_sequence = state.state.sequence;
 	let mut dispatch = vec![];
+	let files: Vec<Uuid> = exchange
+		.into_iter()
+		.flat_map(|exchange| exchange.files.iter().map(|file| file.id))
+		.collect();
 	let touched_queues = work_queues::enqueue_pass_notices(
 		&f.store,
 		access.tx.native_mut(),
@@ -1500,6 +1504,7 @@ async fn deliver(
 		sender.task_id,
 		None,
 		None,
+		&files,
 	)
 	.await?;
 	if !touched_queues.is_empty() {

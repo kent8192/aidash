@@ -1255,6 +1255,7 @@ pub(super) async fn enqueue_pass_notices(
 	source: Uuid,
 	initial_work: Option<&aidash_domain::topology::team::Work>,
 	source_link: Option<ItemSourceLink>,
+	files: &[Uuid],
 ) -> Result<Vec<String>> {
 	let by_queue = group_pass_notices_by_queue(state, notices);
 	if by_queue.is_empty() {
@@ -1287,6 +1288,20 @@ pub(super) async fn enqueue_pass_notices(
 			}) {
 			carried_files = extracted;
 		}
+		let carried: Vec<Uuid> = carried_files
+			.values()
+			.flatten()
+			.map(
+				|exchange: &aidash_domain::topology::work_queue::execution::Exchange| {
+					exchange.source
+				},
+			)
+			.collect();
+		let handed = Handed {
+			task: source,
+			files,
+			messages: &carried,
+		};
 		// A reply to a corrective Back Pass resumes its original Goal. It
 		// must not create a second successful result or restart the round limit.
 		if let Some(link) = &source_link
@@ -1357,6 +1372,7 @@ pub(super) async fn enqueue_pass_notices(
 					None,
 				);
 			});
+			record_pass_lineage(tx, state, &queue_name, &original_id, &handed, false).await?;
 			touched_queues.push(queue_name);
 			continue;
 		}
@@ -1433,32 +1449,56 @@ pub(super) async fn enqueue_pass_notices(
 				Err(refusal) => return Err(Error::Conflict(refusal.to_string())),
 			}
 		}
-		if let Some(link) = &source_link
-			&& let Some(stream) = &state.stream
-			&& let Some(root_task_id) =
-				crate::apps::workspaces::repositories::lineage::owning_root_task_id_of_thread_in(
-					&mut **tx,
-					&stream.tenant,
-					stream.subnode,
-				)
-				.await?
-		{
-			crate::apps::workspaces::repositories::lineage::record_work_queue_pass_in(
-				&mut **tx,
-				&stream.tenant,
-				root_task_id,
-				&queue_name,
-				&item_id,
-				source,
-				link.from_queue.as_deref(),
-				link.from_item_id.as_deref(),
-				link.is_back,
-			)
-			.await?;
-		}
+		let is_back = source_link.as_ref().is_some_and(|link| link.is_back);
+		record_pass_lineage(tx, state, &queue_name, &item_id, &handed, is_back).await?;
 		touched_queues.push(queue_name);
 	}
 	Ok(touched_queues)
+}
+
+/// What one Pass carries.
+struct Handed<'a> {
+	task: Uuid,
+	/// Thread Attachments the Pass names.
+	files: &'a [Uuid],
+	/// Messages whose files travel with the Pass.
+	messages: &'a [Uuid],
+}
+
+/// Pin what a Pass handed to `item`, whichever way it was made.
+async fn record_pass_lineage(
+	tx: &mut crate::database::native::Transaction,
+	state: &Saved,
+	queue: &str,
+	item: &str,
+	handed: &Handed<'_>,
+	is_back: bool,
+) -> Result<()> {
+	use crate::apps::workspaces::repositories::lineage;
+	let Some(stream) = &state.stream else {
+		return Ok(());
+	};
+	let Some(root) =
+		lineage::owning_root_task_id_of_thread_in(&mut **tx, &stream.tenant, stream.subnode)
+			.await?
+	else {
+		return Ok(());
+	};
+	lineage::record_work_queue_pass_in(
+		&mut **tx,
+		&stream.tenant,
+		root,
+		&lineage::QueuePass {
+			thread: stream.subnode,
+			queue,
+			item,
+			source_task: handed.task,
+			attachments: handed.files,
+			messages: handed.messages,
+			is_back,
+		},
+	)
+	.await
 }
 
 /// Enqueue a wave into `queue` from an authorized upstream Participant (`queue_enqueue` tool).
@@ -6600,9 +6640,17 @@ async fn settle_in_tx_inner(
 						.await?;
 					}
 				}
-				let _ =
-					enqueue_pass_notices(store, tx, &mut state, &pass.notices, task.id, None, None)
-						.await?;
+				let _ = enqueue_pass_notices(
+					store,
+					tx,
+					&mut state,
+					&pass.notices,
+					task.id,
+					None,
+					None,
+					&[],
+				)
+				.await?;
 				outbox::deliver_or_defer_pass_notices(
 					store,
 					tx,
@@ -6982,6 +7030,7 @@ async fn settle_in_tx_inner(
 				member: cross.source_member,
 				is_back: cross.is_back,
 			}),
+			&[],
 		)
 		.await?;
 	} else if !held_outside.is_empty() {
@@ -7002,6 +7051,7 @@ async fn settle_in_tx_inner(
 				member: None,
 				is_back: false,
 			}),
+			&[],
 		)
 		.await?;
 		outbox::deliver_or_defer_item_notices(
@@ -7115,8 +7165,17 @@ async fn settle_in_tx_inner(
 					.await?;
 				}
 			}
-			let _ = enqueue_pass_notices(store, tx, &mut state, &pass.notices, task.id, None, None)
-				.await?;
+			let _ = enqueue_pass_notices(
+				store,
+				tx,
+				&mut state,
+				&pass.notices,
+				task.id,
+				None,
+				None,
+				&[],
+			)
+			.await?;
 			outbox::deliver_or_defer_pass_notices(
 				store,
 				tx,

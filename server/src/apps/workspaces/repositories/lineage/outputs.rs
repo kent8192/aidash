@@ -1,0 +1,573 @@
+//! What an attempt makes, recorded in the transaction that commits it (ADR 0253
+//! Section 3).
+//!
+//! Every ID follows from the producing attempt and the place, so a replayed
+//! commit finds its own rows and a Node and its Home name the same Deliverable.
+
+use super::{
+	KIND_BINDING, KIND_CONFIRMED_RESULT, KIND_DERIVATION, KIND_PRODUCED, LineageEvent,
+	append_events_in, consumer_keys_in, load_graph_in, owning_root_task_id_of_thread_in,
+};
+use crate::{
+	Result,
+	apps::execution::repositories::settlement::terminal::attempt_in,
+	database::{native, query_as},
+};
+use aidash_domain::{
+	Message, Task,
+	deliverable::{Completion, OutsideVersion},
+	settlement::{
+		AttemptId, ConfirmedResult, DeliverableBinding, DeliverableId, DeliverableKind,
+		LineageGraph, ProducedDeliverable, Sha256Digest,
+	},
+};
+use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::query::{
+	Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+/// Where one output was committed.
+#[derive(Debug, Clone)]
+pub(crate) enum Place {
+	Drive {
+		drive_id: Uuid,
+		version: i64,
+		path: String,
+	},
+	/// A file the Task changed in its Task Layer. Its parent folds it later.
+	TaskLayer {
+		path: String,
+	},
+	Attachment {
+		thread_id: Uuid,
+		attachment_id: Uuid,
+	},
+	Outside(OutsideVersion),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Output {
+	pub place: Place,
+	/// Absent only for what Aidash does not hold itself.
+	pub digest: Option<String>,
+	pub bytes: Option<u64>,
+}
+
+impl Output {
+	fn id(&self, attempt: AttemptId) -> Result<DeliverableId> {
+		let digest = self.digest.as_deref().unwrap_or_default();
+		let locator = match &self.place {
+			Place::Drive {
+				drive_id,
+				version,
+				path,
+			} => format!("drive:{drive_id}:{version}:{path}"),
+			Place::TaskLayer { path } => layer_locator(digest, path),
+			Place::Attachment { attachment_id, .. } => format!("attachment:{attachment_id}"),
+			Place::Outside(version) => format!("outside:{}", serde_json::to_string(version)?),
+		};
+		Ok(DeliverableId::of_output(attempt, &locator))
+	}
+
+	fn produced(&self, attempt: AttemptId, task: Uuid) -> Result<ProducedDeliverable> {
+		Ok(ProducedDeliverable::new(
+			self.id(attempt)?,
+			attempt,
+			task.to_string(),
+			match &self.place {
+				Place::Drive { .. } => DeliverableKind::DriveFile,
+				Place::TaskLayer { .. } => DeliverableKind::TaskLayerOutput,
+				Place::Attachment { .. } => DeliverableKind::ThreadAttachment,
+				Place::Outside(_) => DeliverableKind::OutsideReference,
+			},
+			self.digest
+				.as_deref()
+				.map(Sha256Digest::parse)
+				.transpose()?,
+			self.bytes,
+		)?)
+	}
+
+	/// The Deliverable a Thread Attachment already is in `graph`.
+	pub(crate) fn known_in(&self, graph: &LineageGraph) -> Option<DeliverableId> {
+		let Place::Attachment { attachment_id, .. } = &self.place else {
+			return None;
+		};
+		graph.produced().keys().copied().find(|id| {
+			graph.bindings_for(*id).iter().any(|binding| {
+				matches!(
+					binding,
+					DeliverableBinding::ThreadAttachment { attachment_id: bound, .. }
+						if bound == attachment_id
+				)
+			})
+		})
+	}
+
+	/// The location, when the commit that made the output already fixed one.
+	fn binding(&self, produced: &ProducedDeliverable) -> Option<DeliverableBinding> {
+		let deliverable_id = produced.id();
+		match &self.place {
+			Place::Drive {
+				drive_id,
+				version,
+				path,
+			} => Some(DeliverableBinding::DriveVersion {
+				deliverable_id,
+				drive_id: *drive_id,
+				version: *version,
+				normalized_path: path.clone(),
+				digest: produced.digest()?.clone(),
+			}),
+			Place::TaskLayer { .. } => None,
+			Place::Attachment {
+				thread_id,
+				attachment_id,
+			} => Some(DeliverableBinding::ThreadAttachment {
+				deliverable_id,
+				thread_id: *thread_id,
+				attachment_id: *attachment_id,
+				digest: produced.digest()?.clone(),
+			}),
+			Place::Outside(version) => Some(DeliverableBinding::OutsideVersion {
+				deliverable_id,
+				version: version.clone(),
+			}),
+		}
+	}
+}
+
+fn layer_locator(digest: &str, path: &str) -> String {
+	format!("layer:{digest}:{path}")
+}
+
+/// The Task when it lives in this database. A Drive also takes files from Runs
+/// whose Task another Node holds; that Node records them.
+async fn local_task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<Option<Task>> {
+	query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(tx)
+	.await
+}
+
+/// Record what `task` produced on its current attempt, where each output is, and
+/// what it was made from. `run` is the Run that committed it, when one did.
+pub(crate) async fn record_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: Uuid,
+	run: Option<Uuid>,
+	outputs: &[Output],
+) -> Result<Vec<DeliverableId>> {
+	if outputs.is_empty() {
+		return Ok(Vec::new());
+	}
+	let Some(task) = local_task(&mut *tx, task).await? else {
+		return Ok(Vec::new());
+	};
+	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, task.thread_id).await?
+	else {
+		return Ok(Vec::new());
+	};
+	let Some(attempt) = attempt_in(&mut *tx, &task, run).await?.id() else {
+		return Ok(Vec::new());
+	};
+	let mut graph = load_graph_in(&mut *tx, tenant, root).await?;
+	let inputs = inputs_in(&mut *tx, tenant, root, &task, &graph).await?;
+	let folded = folded_by_path(&graph, task.id);
+	let mut ids = Vec::with_capacity(outputs.len());
+	let mut events = Vec::new();
+	for output in outputs {
+		let produced = output.produced(attempt, task.id)?;
+		let id = produced.id();
+		ids.push(id);
+		if graph.produced().contains_key(&id) {
+			continue;
+		}
+		events.push(LineageEvent::new(
+			KIND_PRODUCED,
+			id.as_uuid(),
+			Some(id),
+			&produced,
+		)?);
+		graph.record_produced(produced.clone())?;
+		if let Some(binding) = output.binding(&produced) {
+			events.push(LineageEvent::of_content(KIND_BINDING, Some(id), &binding)?);
+			graph.record_binding(binding)?;
+		}
+		let mut from = inputs.clone();
+		if let Place::TaskLayer { path } = &output.place {
+			from.extend(folded.get(path.as_str()).into_iter().flatten());
+		}
+		if !from.is_empty() {
+			graph.record_derivation(id, from.clone())?;
+			let derivation = super::DerivationPayload {
+				derived: id,
+				inputs: from,
+			};
+			events.push(LineageEvent::of_content(
+				KIND_DERIVATION,
+				Some(id),
+				&derivation,
+			)?);
+		}
+	}
+	append_events_in(tx, tenant, root, events).await?;
+	Ok(ids)
+}
+
+/// What the Task's work took in: its own pins, those of the Work Queue item it
+/// works for, and those of the Task Plan entry whose team it belongs to.
+async fn inputs_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root: Uuid,
+	task: &Task,
+	graph: &LineageGraph,
+) -> Result<BTreeSet<DeliverableId>> {
+	if graph.consumptions().is_empty() {
+		return Ok(BTreeSet::new());
+	}
+	Ok(consumer_keys_in(tx, tenant, root, task)
+		.await?
+		.iter()
+		.flat_map(|key| graph.current_inputs(key))
+		.collect())
+}
+
+/// Child results by the path they were folded to in the layer of `parent`.
+fn folded_by_path(graph: &LineageGraph, parent: Uuid) -> BTreeMap<String, Vec<DeliverableId>> {
+	let mut folded: BTreeMap<String, Vec<DeliverableId>> = BTreeMap::new();
+	for id in graph.produced().keys() {
+		for binding in graph.bindings_for(*id) {
+			if let DeliverableBinding::Folded {
+				parent_task_id,
+				path,
+				..
+			} = binding && *parent_task_id == parent
+			{
+				folded.entry(path.clone()).or_default().push(*id);
+			}
+		}
+	}
+	folded
+}
+
+/// Bind the files of `child` that its parent just folded into its own layer.
+/// `digests` names the content the child had at each path.
+pub(crate) async fn record_folded_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	child: Uuid,
+	digests: &BTreeMap<String, String>,
+) -> Result<()> {
+	let Some(child) = local_task(&mut *tx, child).await? else {
+		return Ok(());
+	};
+	let Some(parent) = child.parent_id else {
+		return Ok(());
+	};
+	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, child.thread_id).await?
+	else {
+		return Ok(());
+	};
+	let Some(attempt) = attempt_in(&mut *tx, &child, None).await?.id() else {
+		return Ok(());
+	};
+	let graph = load_graph_in(&mut *tx, tenant, root).await?;
+	let mut events = Vec::new();
+	for (path, digest) in digests {
+		let id = DeliverableId::of_output(attempt, &layer_locator(digest, path));
+		// A file the child did not change was no output of the child.
+		if !graph.produced().contains_key(&id) {
+			continue;
+		}
+		let binding = DeliverableBinding::Folded {
+			deliverable_id: id,
+			parent_task_id: parent,
+			thread_id: child.thread_id,
+			path: path.clone(),
+			digest: Sha256Digest::parse(digest)?,
+		};
+		events.push(LineageEvent::of_content(KIND_BINDING, Some(id), &binding)?);
+	}
+	append_events_in(tx, tenant, root, events).await
+}
+
+/// Thread Attachments and Outside Versions of a completion. Its Drive files and
+/// its Task Layer files were recorded when they were committed.
+pub(crate) async fn record_completion_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: Uuid,
+	run: Option<Uuid>,
+	completion: &Completion,
+) -> Result<()> {
+	let mut outputs = attachments_in(&mut *tx, &completion.attachments).await?;
+	outputs.extend(
+		completion
+			.deliverable
+			.outside_versions
+			.iter()
+			.map(|version| Output {
+				place: Place::Outside(version.clone()),
+				digest: None,
+				bytes: None,
+			}),
+	);
+	record_in(tx, tenant, task, run, &outputs).await?;
+	Ok(())
+}
+
+pub(crate) async fn attachments_in(
+	tx: &mut dyn TransactionExecutor,
+	ids: &[Uuid],
+) -> Result<Vec<Output>> {
+	if ids.is_empty() {
+		return Ok(Vec::new());
+	}
+	attachments_where(
+		tx,
+		Expr::col("id").is_in(ids.iter().copied().map(Expr::value)),
+	)
+	.await
+}
+
+/// The files of one Message.
+pub(crate) async fn message_attachments_in(
+	tx: &mut dyn TransactionExecutor,
+	message: Uuid,
+) -> Result<Vec<Output>> {
+	attachments_where(tx, Expr::col("message_id").eq(Expr::value(message))).await
+}
+
+async fn attachments_where(
+	tx: &mut dyn TransactionExecutor,
+	which: reinhardt::query::SimpleExpr,
+) -> Result<Vec<Output>> {
+	native::query(
+		&Query::select()
+			.columns(["id", "thread_id", "sha256", "size_bytes"].map(Alias::new))
+			.from(Alias::new("channel_attachments"))
+			.and_where(which)
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(tx)
+	.await?
+	.into_iter()
+	.map(|row| {
+		Ok(Output {
+			place: Place::Attachment {
+				thread_id: row.try_get("thread_id")?,
+				attachment_id: row.try_get("id")?,
+			},
+			digest: Some(row.try_get("sha256")?),
+			bytes: u64::try_from(row.try_get::<i64>("size_bytes")?).ok(),
+		})
+	})
+	.collect()
+}
+
+/// Everything `task` handed over so far on its current attempt. The work of an
+/// Item Task is done by its Participants, so theirs belongs to it.
+pub(crate) async fn handed_over_in(
+	tx: &mut dyn TransactionExecutor,
+	graph: &LineageGraph,
+	task: Uuid,
+) -> Result<BTreeSet<DeliverableId>> {
+	let Some(source) = local_task(&mut *tx, task).await? else {
+		return Ok(BTreeSet::new());
+	};
+	let participants: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("work_queue_item_task_id").eq(Expr::value(task)))
+			.and_where(Expr::col("id").ne(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await?;
+	let mut attempts: Vec<AttemptId> = attempt_in(&mut *tx, &source, None)
+		.await?
+		.id()
+		.into_iter()
+		.collect();
+	for participant in participants {
+		if let Some(participant) = local_task(&mut *tx, participant).await? {
+			attempts.extend(attempt_in(&mut *tx, &participant, None).await?.id());
+		}
+	}
+	Ok(attempts
+		.into_iter()
+		.flat_map(|attempt| graph.produced_by(attempt))
+		.map(ProducedDeliverable::id)
+		.collect())
+}
+
+/// Fix which Deliverables a confirmed Message hands over. The first confirmation
+/// decides; a later one of the same Message changes nothing.
+pub(crate) async fn confirm_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	message: &Message,
+	confirmed_by: &str,
+) -> Result<()> {
+	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, message.thread_id).await?
+	else {
+		return Ok(());
+	};
+	let graph = load_graph_in(&mut *tx, tenant, root).await?;
+	if graph.confirmed_result(message.id).is_some() {
+		return Ok(());
+	}
+	let deliverables = match producer_in(&mut *tx, message).await? {
+		Some((task, attempt)) => {
+			// A Message that is no completion can carry files of its own.
+			let attached = message_attachments_in(&mut *tx, message.id).await?;
+			let mut ids: BTreeSet<DeliverableId> = graph
+				.produced_by(attempt)
+				.into_iter()
+				.map(ProducedDeliverable::id)
+				.collect();
+			if message.completion.is_none() {
+				ids.extend(record_in(&mut *tx, tenant, task, message.run_id, &attached).await?);
+			}
+			ids
+		}
+		None => BTreeSet::new(),
+	};
+	let result = ConfirmedResult {
+		message_id: message.id,
+		confirmed_by: confirmed_by.to_owned(),
+		deliverables,
+	};
+	let event = LineageEvent::new(KIND_CONFIRMED_RESULT, message.id, None, &result)?;
+	append_events_in(tx, tenant, root, vec![event]).await
+}
+
+/// The Task behind a Message and the attempt that wrote it. A completion names
+/// its attempt through its ID, so a later resume does not change the answer.
+async fn producer_in(
+	tx: &mut dyn TransactionExecutor,
+	message: &Message,
+) -> Result<Option<(Uuid, AttemptId)>> {
+	let task = match (&message.completion, message.run_id) {
+		(Some(completion), _) => Some(completion.task_id),
+		(None, Some(run)) => {
+			native::query_scalar(
+				&Query::select()
+					.column(Alias::new("task_id"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(run)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?
+		}
+		(None, None) => None,
+	};
+	let Some(task) = task else {
+		return Ok(None);
+	};
+	if message.completion.is_some()
+		&& let Some(run) = message.run_id
+	{
+		let context: Option<Value> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("context"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		let last = context
+			.and_then(|context| context["completion_attempt"].as_u64())
+			.and_then(|attempt| u32::try_from(attempt).ok())
+			.unwrap_or_default();
+		if let Some(attempt) = (0..=last).rev().find(|attempt| {
+			Completion::message_id(task, &Completion::run_key(run, *attempt)) == message.id
+		}) {
+			return Ok(Some((task, AttemptId::for_run(run, attempt))));
+		}
+	}
+	let Some(row) = local_task(&mut *tx, task).await? else {
+		return Ok(None);
+	};
+	Ok(attempt_in(tx, &row, message.run_id)
+		.await?
+		.id()
+		.map(|attempt| (task, attempt)))
+}
+
+/// What the settlement of `attempt` lists as its output.
+pub(crate) async fn manifest_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: Uuid,
+	attempt: AttemptId,
+) -> Result<Vec<ProducedDeliverable>> {
+	let Some(task) = local_task(&mut *tx, task).await? else {
+		return Ok(Vec::new());
+	};
+	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, task.thread_id).await?
+	else {
+		return Ok(Vec::new());
+	};
+	let graph = load_graph_in(tx, tenant, root).await?;
+	Ok(graph.produced_by(attempt).into_iter().cloned().collect())
+}
+
+/// Take over the manifest another Node froze, so the Home's lineage knows the
+/// Deliverables its own Tasks consume.
+pub(crate) async fn adopt_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: &Task,
+	manifest: &[ProducedDeliverable],
+) -> Result<()> {
+	if manifest.is_empty() {
+		return Ok(());
+	}
+	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, task.thread_id).await?
+	else {
+		return Ok(());
+	};
+	let graph = load_graph_in(&mut *tx, tenant, root).await?;
+	let inputs = inputs_in(&mut *tx, tenant, root, task, &graph).await?;
+	let mut events = Vec::new();
+	for produced in manifest {
+		let id = produced.id();
+		if graph.produced().contains_key(&id) {
+			continue;
+		}
+		events.push(LineageEvent::new(
+			KIND_PRODUCED,
+			id.as_uuid(),
+			Some(id),
+			produced,
+		)?);
+		if !inputs.is_empty() {
+			let derivation = super::DerivationPayload {
+				derived: id,
+				inputs: inputs.clone(),
+			};
+			events.push(LineageEvent::of_content(
+				KIND_DERIVATION,
+				Some(id),
+				&derivation,
+			)?);
+		}
+	}
+	append_events_in(tx, tenant, root, events).await
+}

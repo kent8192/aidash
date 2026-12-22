@@ -1,5 +1,7 @@
 //! Tenant-scoped Drive manifests. Mutations hold the Drive row through commit.
-use crate::{Error, Result, authorization::access::Access};
+use crate::{
+	Error, Result, apps::workspaces::repositories::lineage, authorization::access::Access,
+};
 use aidash_application::drive::{Change, PathState};
 use aidash_domain::{
 	drive::{self, Authority, File, PublishBase, Version, VersionRef},
@@ -535,6 +537,7 @@ async fn write_manifest(
 	let mut removed = Vec::new();
 	let mut changed = Vec::new();
 	let mut puts = Vec::new();
+	let mut outputs = Vec::new();
 	let mut trash = Vec::new();
 	let mut needs_index = false;
 	let now = Utc::now();
@@ -564,6 +567,15 @@ async fn write_manifest(
 				if prior.is_some() {
 					removed.push(path.clone());
 				}
+				outputs.push(lineage::outputs::Output {
+					place: lineage::outputs::Place::Drive {
+						drive_id: drive.id,
+						version,
+						path: path.clone(),
+					},
+					digest: Some(digest.clone()),
+					bytes: u64::try_from(size).ok(),
+				});
 				puts.push([
 					id.into(),
 					tenant.to_owned().into(),
@@ -703,13 +715,16 @@ async fn write_manifest(
 		.await?;
 	}
 	update(
-		tx,
+		&mut *tx,
 		"drives",
 		tenant,
 		drive.id,
 		[("head", Expr::value(version).into())],
 	)
 	.await?;
+	if let Some(task) = provenance.task_id {
+		lineage::outputs::record_in(tx, tenant, task, provenance.run_id, &outputs).await?;
+	}
 	Ok(VersionRef {
 		drive_id: drive.id,
 		version,

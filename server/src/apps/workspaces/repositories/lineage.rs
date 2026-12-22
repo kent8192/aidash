@@ -2,6 +2,8 @@
 //! Taint Disputes, confirmed Deliverable Taints, and scoped Taint Waivers
 //! (ADR 0253 Sections 3 & 5.5, #1510).
 
+pub(crate) mod outputs;
+
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::{
 	ports::lineage::LineageRepository as LineageRepositoryPort, tenancy::TenancyScope,
@@ -19,7 +21,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -57,8 +59,10 @@ fn non_empty_reason(raw: &str, fallback: &str) -> NonEmptyReason {
 		.unwrap_or_else(|_| NonEmptyReason::parse(fallback).expect("non-empty fallback"))
 }
 
-pub(crate) fn work_queue_consumer_key(queue_name: &str, item_id: &str) -> String {
-	format!("queue:{queue_name}:item:{item_id}")
+/// Names a Work Queue item as a consumer. Two teams of one Root can both have a
+/// queue and an item of the same name, so their Thread is part of the key.
+pub(crate) fn work_queue_consumer_key(thread: Uuid, queue_name: &str, item_id: &str) -> String {
+	format!("thread:{thread}:queue:{queue_name}:item:{item_id}")
 }
 
 /// Resolve the Root Task ID of `thread_id` (without modifying the Thread).
@@ -111,45 +115,167 @@ pub(crate) async fn owning_root_task_id_of_thread_in(
 	root_task_id_of_thread_in(tx, tenant, thread_id).await
 }
 
-/// Append one lineage event idempotently using the DB unique expression index.
-/// Returns `true` when newly inserted and `false` on idempotent redelivery.
+/// One row of the append-only lineage log. `source` and `deliverable` name the
+/// event, so writing it again adds nothing.
+pub(crate) struct LineageEvent {
+	kind: &'static str,
+	source: Uuid,
+	deliverable: Option<DeliverableId>,
+	payload: Value,
+}
+
+impl LineageEvent {
+	fn new(
+		kind: &'static str,
+		source: Uuid,
+		deliverable: Option<DeliverableId>,
+		payload: &impl Serialize,
+	) -> Result<Self> {
+		Ok(Self {
+			kind,
+			source,
+			deliverable,
+			payload: serde_json::to_value(payload)?,
+		})
+	}
+
+	/// An event without an identity of its own is named by its content.
+	fn of_content(
+		kind: &'static str,
+		deliverable: Option<DeliverableId>,
+		payload: &impl Serialize,
+	) -> Result<Self> {
+		Self::new(
+			kind,
+			deterministic_event_id(kind, payload)?,
+			deliverable,
+			payload,
+		)
+	}
+}
+
+/// Append one event. Returns `true` when newly inserted and `false` on
+/// idempotent redelivery.
 pub(crate) async fn append_event_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
-	event_kind: &str,
-	source_event_id: Uuid,
-	deliverable_id: Option<DeliverableId>,
-	payload: Value,
+	event: LineageEvent,
 ) -> Result<bool> {
-	let row_id = Uuid::now_v7();
-	let sql = format!(
-		"{} ON CONFLICT (tenant, root_task_id, event_kind, source_event_id, \
-		 COALESCE(deliverable_id, '00000000-0000-0000-0000-000000000000'::uuid)) DO NOTHING",
-		Query::insert()
-			.into_table(Alias::new("workspace_deliverable_lineage_events"))
-			.columns([
-				Alias::new("id"),
-				Alias::new("tenant"),
-				Alias::new("root_task_id"),
-				Alias::new("event_kind"),
-				Alias::new("source_event_id"),
-				Alias::new("deliverable_id"),
-				Alias::new("payload"),
-			])
-			.values_panic([
-				Expr::value(row_id),
-				Expr::value(tenant),
-				Expr::value(root_task_id),
-				Expr::value(event_kind),
-				Expr::value(source_event_id),
-				Expr::value(deliverable_id.map(DeliverableId::as_uuid)),
-				Expr::value(payload),
-			])
-			.to_string(PostgresQueryBuilder)
-	);
-	let result = native::query(&sql).execute(tx).await?;
-	Ok(result.rows_affected() == 1)
+	Ok(insert_events_in(tx, tenant, root_task_id, vec![event]).await? == 1)
+}
+
+/// Append `events` in order.
+pub(crate) async fn append_events_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root_task_id: Uuid,
+	events: Vec<LineageEvent>,
+) -> Result<()> {
+	let mut events = events.into_iter().peekable();
+	while events.peek().is_some() {
+		// Seven parameters a row stay far below the protocol's limit.
+		let batch = events.by_ref().take(1_000).collect();
+		insert_events_in(&mut *tx, tenant, root_task_id, batch).await?;
+	}
+	Ok(())
+}
+
+/// Returns how many rows are new. An event whose identity is already stored with
+/// other content is refused: it would rewrite what a consumer relied on.
+async fn insert_events_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root_task_id: Uuid,
+	events: Vec<LineageEvent>,
+) -> Result<u64> {
+	let mut insert = Query::insert();
+	insert
+		.into_table(Alias::new("workspace_deliverable_lineage_events"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"root_task_id",
+				"event_kind",
+				"source_event_id",
+				"deliverable_id",
+				"payload",
+			]
+			.map(Alias::new),
+		)
+		.on_conflict(
+			OnConflict::columns(
+				[
+					"tenant",
+					"root_task_id",
+					"event_kind",
+					"source_event_id",
+					"deliverable_id",
+				]
+				.map(Alias::new),
+			)
+			.do_nothing()
+			.to_owned(),
+		);
+	for event in &events {
+		insert.values_panic([
+			Expr::value(Uuid::now_v7()),
+			Expr::value(tenant),
+			Expr::value(root_task_id),
+			Expr::value(event.kind),
+			Expr::value(event.source),
+			Expr::value(event.deliverable.map(DeliverableId::as_uuid)),
+			Expr::value(event.payload.clone()),
+		]);
+	}
+	let inserted = native::query(&insert.to_string(PostgresQueryBuilder))
+		.execute(&mut *tx)
+		.await?
+		.rows_affected();
+	if inserted == events.len() as u64 {
+		return Ok(inserted);
+	}
+	let stored: BTreeMap<(String, Uuid, Option<Uuid>), Value> = native::query(
+		&Query::select()
+			.columns(["event_kind", "source_event_id", "deliverable_id", "payload"].map(Alias::new))
+			.from(Alias::new("workspace_deliverable_lineage_events"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("root_task_id").eq(Expr::value(root_task_id)))
+			.and_where(
+				Expr::col("source_event_id")
+					.is_in(events.iter().map(|event| Expr::value(event.source))),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(tx)
+	.await?
+	.into_iter()
+	.map(|row| {
+		Ok((
+			(
+				row.try_get("event_kind")?,
+				row.try_get("source_event_id")?,
+				row.try_get("deliverable_id")?,
+			),
+			row.try_get("payload")?,
+		))
+	})
+	.collect::<Result<_>>()?;
+	for event in &events {
+		let key = (
+			event.kind.to_owned(),
+			event.source,
+			event.deliverable.map(DeliverableId::as_uuid),
+		);
+		if stored.get(&key) != Some(&event.payload) {
+			return Err(Error::Conflict(format!(
+				"A recorded {} event has other content",
+				event.kind
+			)));
+		}
+	}
+	Ok(inserted)
 }
 
 /// Deterministically replay all committed events for `(tenant, root_task_id)`
@@ -230,17 +356,9 @@ pub async fn record_produced_in(
 	root_task_id: Uuid,
 	deliverable: &ProducedDeliverable,
 ) -> Result<()> {
-	let payload = serde_json::to_value(deliverable)?;
-	append_event_in(
-		tx,
-		tenant,
-		root_task_id,
-		KIND_PRODUCED,
-		deliverable.id().as_uuid(),
-		Some(deliverable.id()),
-		payload,
-	)
-	.await?;
+	let id = deliverable.id();
+	let event = LineageEvent::new(KIND_PRODUCED, id.as_uuid(), Some(id), deliverable)?;
+	append_event_in(tx, tenant, root_task_id, event).await?;
 	Ok(())
 }
 
@@ -252,21 +370,13 @@ pub async fn record_binding_in(
 ) -> Result<()> {
 	let mut graph = load_graph_in(tx, tenant, root_task_id).await?;
 	graph.record_binding(binding.clone())?;
-	let source_event_id = deterministic_event_id(KIND_BINDING, binding)?;
-	let payload = serde_json::to_value(binding)?;
-	append_event_in(
-		tx,
-		tenant,
-		root_task_id,
-		KIND_BINDING,
-		source_event_id,
-		Some(binding.deliverable_id()),
-		payload,
-	)
-	.await?;
+	let event = LineageEvent::of_content(KIND_BINDING, Some(binding.deliverable_id()), binding)?;
+	append_event_in(tx, tenant, root_task_id, event).await?;
 	Ok(())
 }
 
+/// The Message names the confirmation, so a second one with other Deliverables
+/// is refused.
 pub async fn record_confirmed_result_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -275,18 +385,8 @@ pub async fn record_confirmed_result_in(
 ) -> Result<()> {
 	let mut graph = load_graph_in(tx, tenant, root_task_id).await?;
 	graph.record_confirmed_result(result.clone())?;
-	let source_event_id = deterministic_event_id(KIND_CONFIRMED_RESULT, result)?;
-	let payload = serde_json::to_value(result)?;
-	append_event_in(
-		tx,
-		tenant,
-		root_task_id,
-		KIND_CONFIRMED_RESULT,
-		source_event_id,
-		None,
-		payload,
-	)
-	.await?;
+	let event = LineageEvent::new(KIND_CONFIRMED_RESULT, result.message_id, None, result)?;
+	append_event_in(tx, tenant, root_task_id, event).await?;
 	Ok(())
 }
 
@@ -301,18 +401,8 @@ pub(crate) async fn record_consumed_input_in(
 	}
 	let mut graph = load_graph_in(tx, tenant, root_task_id).await?;
 	graph.record_consumption(input.clone())?;
-	let source_event_id = deterministic_event_id(KIND_CONSUMED_INPUT, input)?;
-	let payload = serde_json::to_value(input)?;
-	append_event_in(
-		tx,
-		tenant,
-		root_task_id,
-		KIND_CONSUMED_INPUT,
-		source_event_id,
-		None,
-		payload,
-	)
-	.await?;
+	let event = LineageEvent::of_content(KIND_CONSUMED_INPUT, None, input)?;
+	append_event_in(tx, tenant, root_task_id, event).await?;
 	Ok(())
 }
 
@@ -332,21 +422,12 @@ pub async fn record_derivation_in(
 		derived,
 		inputs: inputs.clone(),
 	};
-	let source_event_id = deterministic_event_id(KIND_DERIVATION, &derivation)?;
-	let payload = serde_json::to_value(&derivation)?;
-	append_event_in(
-		tx,
-		tenant,
-		root_task_id,
-		KIND_DERIVATION,
-		source_event_id,
-		Some(derived),
-		payload,
-	)
-	.await?;
+	let event = LineageEvent::of_content(KIND_DERIVATION, Some(derived), &derivation)?;
+	append_event_in(tx, tenant, root_task_id, event).await?;
 	Ok(())
 }
 
+/// Returns `false` when the same report is already recorded.
 pub async fn record_dispute_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -354,18 +435,34 @@ pub async fn record_dispute_in(
 	dispute: &TaintDispute,
 ) -> Result<bool> {
 	let mut graph = load_graph_in(tx, tenant, root_task_id).await?;
+	let known = graph.disputes().contains_key(&dispute.dispute_id);
 	graph.record_dispute(dispute.clone())?;
-	let payload = serde_json::to_value(dispute)?;
-	append_event_in(
-		tx,
-		tenant,
-		root_task_id,
+	if known {
+		return Ok(false);
+	}
+	let event = LineageEvent::new(
 		KIND_DISPUTE,
 		dispute.dispute_id,
 		Some(dispute.deliverable_id),
-		payload,
-	)
-	.await
+		dispute,
+	)?;
+	append_event_in(tx, tenant, root_task_id, event).await
+}
+
+async fn append_taint_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root_task_id: Uuid,
+	record: &TaintRecord,
+) -> Result<()> {
+	let event = LineageEvent::new(
+		KIND_TAINT,
+		record.source_event_id,
+		Some(record.deliverable_id),
+		record,
+	)?;
+	append_event_in(tx, tenant, root_task_id, event).await?;
+	Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,17 +484,7 @@ pub async fn confirm_dispute_in(
 		reason.clone(),
 		recorded_at,
 	)?;
-	let payload = serde_json::to_value(&record)?;
-	append_event_in(
-		tx,
-		tenant,
-		root_task_id,
-		KIND_TAINT,
-		record.source_event_id,
-		Some(record.deliverable_id),
-		payload,
-	)
-	.await?;
+	append_taint_in(&mut *tx, tenant, root_task_id, &record).await?;
 	Ok(record)
 }
 
@@ -426,17 +513,7 @@ pub(crate) async fn apply_replace_in(
 		recorded_at,
 	)?;
 	for record in &created {
-		let payload = serde_json::to_value(record)?;
-		append_event_in(
-			tx,
-			tenant,
-			root_task_id,
-			KIND_TAINT,
-			record.source_event_id,
-			Some(record.deliverable_id),
-			payload,
-		)
-		.await?;
+		append_taint_in(&mut *tx, tenant, root_task_id, record).await?;
 	}
 	Ok(created)
 }
@@ -463,17 +540,7 @@ pub async fn record_digest_mismatch_taint_in(
 		reason: reason.clone(),
 		recorded_at,
 	})?;
-	let payload = serde_json::to_value(&record)?;
-	append_event_in(
-		tx,
-		tenant,
-		root_task_id,
-		KIND_TAINT,
-		record.source_event_id,
-		Some(record.deliverable_id),
-		payload,
-	)
-	.await?;
+	append_taint_in(&mut *tx, tenant, root_task_id, &record).await?;
 	Ok(record)
 }
 
@@ -484,12 +551,13 @@ pub async fn resolve_settled_deliverable_refs_in(
 	tenant: &str,
 	root_task_id: Uuid,
 	deliverable_ids: &[DeliverableId],
+	consumer: Option<&str>,
 ) -> Result<Vec<SettledDeliverableRef>> {
 	if deliverable_ids.is_empty() {
 		return Ok(Vec::new());
 	}
 	let graph = load_graph_in(tx, tenant, root_task_id).await?;
-	Ok(graph.resolve_settled_deliverable_references(deliverable_ids))
+	Ok(graph.resolve_settled_deliverable_references(deliverable_ids, consumer))
 }
 
 /// Find every `root_task_id` in `tenant` that carries a matching Drive version
@@ -603,23 +671,15 @@ pub(crate) async fn apply_correction_request_in(
 			if !seen_taints.insert(record.taint_id) {
 				continue;
 			}
-			let payload = serde_json::to_value(&record)?;
-			append_event_in(
-				tx,
-				tenant,
-				root_task_id,
-				KIND_TAINT,
-				record.source_event_id,
-				Some(record.deliverable_id),
-				payload,
-			)
-			.await?;
+			append_taint_in(&mut *tx, tenant, root_task_id, &record).await?;
 			created.push((root_task_id, record));
 		}
 	}
 	Ok(created)
 }
 
+/// Record waivers for taints that are live now. Naming a waiver that already
+/// stands adds nothing.
 pub async fn record_waivers_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -630,22 +690,13 @@ pub async fn record_waivers_in(
 		return Ok(());
 	}
 	let mut graph = load_graph_in(tx, tenant, root_task_id).await?;
+	let standing = graph.waivers().len();
 	graph.record_batch_waivers(waivers.to_vec())?;
-	for waiver in waivers {
-		let source_event_id = deterministic_event_id(KIND_WAIVER, waiver)?;
-		let payload = serde_json::to_value(waiver)?;
-		append_event_in(
-			tx,
-			tenant,
-			root_task_id,
-			KIND_WAIVER,
-			source_event_id,
-			Some(waiver.pinned_input),
-			payload,
-		)
-		.await?;
-	}
-	Ok(())
+	let events = graph.waivers()[standing..]
+		.iter()
+		.map(|waiver| LineageEvent::of_content(KIND_WAIVER, Some(waiver.pinned_input), waiver))
+		.collect::<Result<Vec<_>>>()?;
+	append_events_in(tx, tenant, root_task_id, events).await
 }
 
 pub async fn verify_unblocked_dispatch_in(
@@ -668,9 +719,78 @@ pub async fn verify_unblocked_dispatch_in(
 	))
 }
 
-/// Whether `task` took in a Deliverable that is tainted now and that nobody
-/// waived for it. A consumption names the Task itself, its Queue Item, or the
-/// Task Plan entry whose Subnode it works in.
+/// The names under which `task` is a consumer: the Task itself, the Work Queue
+/// item it works for, and the Task Plan entry whose Subnode it works in.
+pub(crate) async fn consumer_keys_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root: Uuid,
+	task: &aidash_domain::Task,
+) -> Result<BTreeSet<String>> {
+	use crate::authorization::execution::conductor::{plan, work_queues};
+	let mut keys = BTreeSet::from([task.id.to_string()]);
+	let row = native::query(
+		&Query::select()
+			.column(Alias::new("work_queue_item_task_id"))
+			.expr_as(
+				reinhardt::query::SimpleExpr::SubQuery(
+					None,
+					Box::new(
+						Query::select()
+							.column(Alias::new("thread_id"))
+							.from(Alias::new("tasks"))
+							.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+							.and_where(Expr::col("id").eq(Expr::value(root)))
+							.to_owned(),
+					),
+				),
+				Alias::new("card"),
+			)
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("id").eq(Expr::value(task.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut *tx)
+	.await?;
+	let mut team = task.thread_id;
+	if let Some(item_task) = row.try_get::<Option<Uuid>>("work_queue_item_task_id")? {
+		if let Some(thread) = thread_of_task_in(&mut *tx, tenant, item_task).await? {
+			team = thread;
+		}
+		if let Some((queue, item)) = work_queues::item_of_task_in(&mut *tx, item_task).await? {
+			keys.insert(work_queue_consumer_key(team, &queue, &item));
+		}
+	}
+	let (_, subnodes) = plan::stored_plan_and_subnodes(tx, row.try_get::<Uuid>("card")?).await?;
+	keys.extend(
+		subnodes
+			.into_iter()
+			.filter(|(_, thread)| *thread == task.thread_id || *thread == team)
+			.map(|(entry, _)| entry),
+	);
+	Ok(keys)
+}
+
+async fn thread_of_task_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: Uuid,
+) -> Result<Option<Uuid>> {
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await
+}
+
+/// Whether `task` would reuse an input that is tainted now and that nobody
+/// waived for its reuse. Only the inputs of its latest attempt count.
 pub(crate) async fn task_has_unresolved_taint_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -684,44 +804,21 @@ pub(crate) async fn task_has_unresolved_taint_in(
 	if graph.taints().is_empty() {
 		return Ok(false);
 	}
-	let affected = graph.affected_consumers();
-	if affected.contains(&task.id.to_string()) {
-		return Ok(true);
-	}
-	use crate::authorization::execution::conductor::{plan, work_queues};
-	let row = native::query(
-		&Query::select()
-			.column(Alias::new("work_queue_item_task_id"))
-			.expr_as(
-				reinhardt::query::SimpleExpr::SubQuery(
-					None,
-					Box::new(
-						Query::select()
-							.column(Alias::new("thread_id"))
-							.from(Alias::new("tasks"))
-							.and_where(Expr::col("id").eq(Expr::value(root)))
-							.to_owned(),
-					),
-				),
-				Alias::new("card"),
-			)
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut *tx)
-	.await?;
-	if let Some(item_task) = row.try_get::<Option<Uuid>>("work_queue_item_task_id")?
-		&& let Some((queue, item)) = work_queues::item_of_task_in(&mut *tx, item_task).await?
-		&& affected.contains(&work_queue_consumer_key(&queue, &item))
-	{
-		return Ok(true);
-	}
-	let (plan, subnodes) = plan::stored_plan_and_subnodes(tx, row.try_get::<Uuid>("card")?).await?;
-	Ok(plan
-		.taint_affected_tasks(&graph)
-		.iter()
-		.any(|entry| subnodes.get(entry) == Some(&task.thread_id)))
+	Ok(consumer_keys_in(tx, tenant, root, task)
+		.await?
+		.into_iter()
+		.any(|key| {
+			let inputs = graph.current_inputs(&key);
+			!graph
+				.evaluate_taint(
+					&TaintTarget::DeliverableReuse {
+						consumer_task_id: key,
+					},
+					WaiverOperation::ReuseDeliverable,
+					&inputs,
+				)
+				.is_clear()
+		}))
 }
 
 pub async fn verify_deliverable_reuse_in(
@@ -744,87 +841,85 @@ pub async fn verify_deliverable_reuse_in(
 	))
 }
 
+/// Whether the parent may complete on `current`: its answer and the work that is
+/// still part of it. What those were derived from counts too; replaced work and
+/// earlier attempts do not.
 pub(crate) async fn verify_clean_parent_completion_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
 	parent_task_id: &str,
-	pinned_inputs: &BTreeSet<DeliverableId>,
+	current: &BTreeSet<DeliverableId>,
 ) -> Result<TaintEvaluation> {
-	let graph = load_graph_in(tx, tenant, root_task_id).await?;
-	let frontier = graph.parent_completion_frontier(pinned_inputs);
-	if frontier.is_empty() {
+	if current.is_empty() {
 		return Ok(TaintEvaluation::Clear);
 	}
+	let graph = load_graph_in(tx, tenant, root_task_id).await?;
 	Ok(graph.evaluate_taint(
 		&TaintTarget::ParentCompletion {
 			parent_task_id: parent_task_id.to_owned(),
 		},
 		WaiverOperation::CompleteParent,
-		&frontier,
+		current,
 	))
 }
 
-/// Record Work Queue cross-queue Pass / Back Pass consumption lineage from any
-/// produced deliverables linked to `source_task` or `(from_queue, from_item_id)`.
-#[allow(clippy::too_many_arguments)]
+/// A Pass that hands work to a Work Queue item.
+pub(crate) struct QueuePass<'a> {
+	/// The Thread of the team that owns the receiving queue.
+	pub thread: Uuid,
+	pub queue: &'a str,
+	pub item: &'a str,
+	/// The Task whose current attempt hands its output over.
+	pub source_task: Uuid,
+	/// Thread Attachments the Pass names.
+	pub attachments: &'a [Uuid],
+	/// Messages whose files travel with the Pass.
+	pub messages: &'a [Uuid],
+	pub is_back: bool,
+}
+
+/// Pin what a Pass handed to an item: the exact output of the attempt that
+/// passed it. Each Pass starts a new set of pins, so a corrected reply replaces
+/// the input it corrects while the earlier pins stay in the history.
 pub(crate) async fn record_work_queue_pass_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
-	queue_name: &str,
-	item_id: &str,
-	source_task: Uuid,
-	from_queue: Option<&str>,
-	from_item_id: Option<&str>,
-	is_back: bool,
+	pass: &QueuePass<'_>,
 ) -> Result<()> {
-	let source_task_key = source_task.to_string();
-	let from_consumer_key = match (from_queue, from_item_id) {
-		(Some(q), Some(id)) => Some(work_queue_consumer_key(q, id)),
-		_ => None,
-	};
-	let rows = native::query(
-		&Query::select()
-			.columns([Alias::new("deliverable_id"), Alias::new("payload")])
-			.from(Alias::new("workspace_deliverable_lineage_events"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("root_task_id").eq(Expr::value(root_task_id)))
-			.and_where(Expr::col("event_kind").eq(Expr::value(KIND_PRODUCED)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut *tx)
-	.await?;
-	let mut deliverables = BTreeSet::new();
-	for row in rows {
-		let deliv: Option<Uuid> = row.try_get("deliverable_id")?;
-		let payload: Value = row.try_get("payload")?;
-		let producer = payload["producer_task"].as_str();
-		if let (Some(deliv), Some(producer)) = (deliv, producer)
-			&& (producer == source_task_key || from_consumer_key.as_deref() == Some(producer))
-		{
-			deliverables.insert(DeliverableId::from_uuid(deliv));
-		}
+	let mut carried = outputs::attachments_in(&mut *tx, pass.attachments).await?;
+	for message in pass.messages {
+		carried.extend(outputs::message_attachments_in(&mut *tx, *message).await?);
 	}
+	// A file that already is somebody's Deliverable keeps its identity.
+	let graph = load_graph_in(&mut *tx, tenant, root_task_id).await?;
+	let mut deliverables = BTreeSet::new();
+	carried.retain(|file| match file.known_in(&graph) {
+		Some(id) => {
+			deliverables.insert(id);
+			false
+		}
+		None => true,
+	});
+	deliverables
+		.extend(outputs::record_in(&mut *tx, tenant, pass.source_task, None, &carried).await?);
+	deliverables.extend(outputs::handed_over_in(&mut *tx, &graph, pass.source_task).await?);
 	if deliverables.is_empty() {
 		return Ok(());
 	}
-	let source = if is_back {
+	let source = if pass.is_back {
 		ConsumptionSource::WorkQueueBackPass
 	} else {
 		ConsumptionSource::WorkQueueCrossPass
 	};
-	let consumer_task = work_queue_consumer_key(queue_name, item_id);
-	let attempt_id = AttemptId::from_uuid(deterministic_event_id(
-		"wq_pass_attempt",
-		&(root_task_id, &consumer_task, source, &deliverables),
-	)?);
+	let consumer_task = work_queue_consumer_key(pass.thread, pass.queue, pass.item);
 	record_consumed_input_in(
 		tx,
 		tenant,
 		root_task_id,
 		&ConsumedInput {
-			consumer_attempt: attempt_id,
+			consumer_attempt: AttemptId::for_item_inputs(&consumer_task, &deliverables),
 			consumer_task,
 			source,
 			deliverables,
@@ -839,6 +934,7 @@ pub(crate) async fn tainted_work_queue_items_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
+	thread: Uuid,
 	queue_name: &str,
 	candidate_item_ids: &[String],
 ) -> Result<BTreeMap<String, Vec<TaintRecord>>> {
@@ -851,16 +947,8 @@ pub(crate) async fn tainted_work_queue_items_in(
 	}
 	let mut blocked = BTreeMap::new();
 	for item_id in candidate_item_ids {
-		let key = work_queue_consumer_key(queue_name, item_id);
-		let pinned: BTreeSet<DeliverableId> = graph
-			.consumptions()
-			.iter()
-			.filter(|c| c.consumer_task == key)
-			.flat_map(|c| c.deliverables.iter().copied())
-			.collect();
-		if pinned.is_empty() {
-			continue;
-		}
+		let key = work_queue_consumer_key(thread, queue_name, item_id);
+		let pinned = graph.current_inputs(&key);
 		if let TaintEvaluation::Blocked { unresolved_taints } = graph.evaluate_taint(
 			&TaintTarget::Task { task_id: key },
 			WaiverOperation::Dispatch,

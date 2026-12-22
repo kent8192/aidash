@@ -522,9 +522,7 @@ pub(crate) async fn collect_card_projection(
 				.produced()
 				.iter()
 				.any(|(id, p)| p.producer_task() == key && tainted_delivs.contains(id));
-			let consumed_tainted = graph.consumptions().iter().any(|c| {
-				c.consumer_task == key && c.deliverables.iter().any(|d| tainted_delivs.contains(d))
-			});
+			let consumed_tainted = !graph.current_inputs(&key).is_disjoint(&tainted_delivs);
 			if produced_tainted || consumed_tainted {
 				tainted_task_ids.insert(tid);
 			}

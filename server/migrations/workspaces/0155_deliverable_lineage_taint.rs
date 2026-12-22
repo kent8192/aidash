@@ -34,8 +34,8 @@ pub(super) fn migration() -> Migration {
 			interleave_in_parent: None,
 			partition: None,
 		})
-		// Forced RLS, Tenant policies, identity seq, check constraint, COALESCE
-		// unique index, partial index, and CURRENT_TIMESTAMP default require
+		// Forced RLS, Tenant policies, identity seq, check constraint, a unique
+		// index with NULLS NOT DISTINCT, partial index, and CURRENT_TIMESTAMP default require
 		// PostgreSQL-specific DDL.
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0155_deliverable_lineage_taint.sql").into(),

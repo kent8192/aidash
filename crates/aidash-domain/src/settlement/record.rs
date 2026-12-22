@@ -51,6 +51,23 @@ impl AttemptId {
 		Self::derived(format!("task:{task_id}:attempt:{settled}"))
 	}
 
+	/// The attempt that a Pass starts for a Work Queue item before the item has a
+	/// Task. The item and exactly what it was handed name it.
+	pub fn for_item_inputs(consumer: &str, inputs: &BTreeSet<super::DeliverableId>) -> Self {
+		use std::fmt::Write as _;
+		let mut name = format!("item_inputs:{consumer}");
+		for input in inputs {
+			let _ = write!(name, ":{}", input.as_uuid());
+		}
+		Self::derived(name)
+	}
+
+	/// The attempt of a Task Plan entry: the team created for it works on it from
+	/// admission to its end.
+	pub fn for_plan_entry(subnode_thread: Uuid) -> Self {
+		Self::derived(format!("plan_entry:{subnode_thread}"))
+	}
+
 	fn derived(name: String) -> Self {
 		Self(Uuid::new_v5(&ATTEMPT_ID_NAMESPACE, name.as_bytes()))
 	}

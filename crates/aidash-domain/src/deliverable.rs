@@ -252,6 +252,14 @@ impl Completion {
 				.is_some_and(|judgment| judgment.verdict == Verdict::Impossible)
 	}
 
+	/// The key under which a Run completes on one of its attempts.
+	pub fn run_key(run: Uuid, attempt: u32) -> String {
+		match attempt {
+			0 => format!("{run}:complete"),
+			attempt => format!("{run}:complete:{attempt}"),
+		}
+	}
+
 	pub fn message_id(task: Uuid, attempt: &str) -> Uuid {
 		Uuid::new_v5(&task, attempt.as_bytes())
 	}
@@ -311,10 +319,7 @@ impl Answer {
 
 impl crate::Run {
 	pub fn completion_key(&self) -> String {
-		match self.context.completion_attempt {
-			0 => format!("{}:complete", self.id),
-			attempt => format!("{}:complete:{attempt}", self.id),
-		}
+		Completion::run_key(self.id, self.context.completion_attempt)
 	}
 }
 

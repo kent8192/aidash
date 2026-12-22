@@ -384,7 +384,7 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 		&mut access,
 		card,
 		&[TaintWaiver {
-			taint_source_event_id: source_1,
+			taint_id: confirmed.taint_id,
 			target: TaintTarget::Task {
 				task_id: "sibling".into(),
 			},
@@ -840,16 +840,18 @@ async fn rls_isolates_tenants_and_taint_redelivery_and_wq_lineage_are_idempotent
 	record_produced_in(tx_a.as_mut(), &env_a.tenant, root_a, &p_wq)
 		.await
 		.unwrap();
-	record_work_queue_pass_in(
+	let queue_thread = Uuid::new_v4();
+	let consumer_task = work_queue_consumer_key(queue_thread, "review", "pass-1");
+	record_consumed_input_in(
 		tx_a.as_mut(),
 		&env_a.tenant,
 		root_a,
-		"review",
-		"pass-1",
-		source_task_uuid,
-		None,
-		None,
-		false,
+		&ConsumedInput {
+			consumer_attempt: AttemptId::for_item_inputs(&consumer_task, &BTreeSet::from([d_wq])),
+			consumer_task,
+			source: ConsumptionSource::WorkQueueCrossPass,
+			deliverables: BTreeSet::from([d_wq]),
+		},
 	)
 	.await
 	.unwrap();
@@ -869,11 +871,26 @@ async fn rls_isolates_tenants_and_taint_redelivery_and_wq_lineage_are_idempotent
 		tx_a.as_mut(),
 		&env_a.tenant,
 		root_a,
+		queue_thread,
 		"review",
 		&["pass-1".into(), "clean-item".into()],
 	)
 	.await
 	.unwrap();
+	// Two teams may both own a queue of this name and an item of this ID.
+	assert!(
+		tainted_work_queue_items_in(
+			tx_a.as_mut(),
+			&env_a.tenant,
+			root_a,
+			Uuid::new_v4(),
+			"review",
+			&["pass-1".into()],
+		)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 	assert!(blocked.contains_key("pass-1"));
 	assert!(!blocked.contains_key("clean-item"));
 	tx_a.commit().await.unwrap();

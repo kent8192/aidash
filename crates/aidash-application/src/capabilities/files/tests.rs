@@ -1837,7 +1837,7 @@ async fn stale_generation_settles_typed_and_conductor_resolves_immutable_deliver
 		})
 		.unwrap();
 
-	let resolved = graph.resolve_settled_deliverable_references(&[deliverable_id]);
+	let resolved = graph.resolve_settled_deliverable_references(&[deliverable_id], None);
 	assert_eq!(resolved.len(), 1);
 	assert_eq!(resolved[0].deliverable_id, deliverable_id);
 	assert_eq!(resolved[0].digest.as_ref(), Some(&digest));

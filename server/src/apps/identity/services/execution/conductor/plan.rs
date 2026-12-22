@@ -504,6 +504,49 @@ async fn has_pending_observation(tx: &mut dyn TransactionExecutor, run: Uuid) ->
 	Ok(pending.is_some())
 }
 
+/// What the Root's completion rests on now: the output of its own attempt, and
+/// for each Task still in the plan what it took in and what was confirmed of it
+/// last. A replaced Task and an earlier confirmation are history.
+async fn current_work(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root_task: Uuid,
+	state: &State,
+) -> Result<BTreeSet<aidash_domain::settlement::DeliverableId>> {
+	use crate::apps::workspaces::repositories::lineage;
+	let graph = lineage::load_graph_in(&mut *tx, tenant, root_task).await?;
+	let mut current = lineage::outputs::handed_over_in(tx, &graph, root_task).await?;
+	let mut latest: BTreeMap<(&str, &str), Uuid> = BTreeMap::new();
+	for result in &state.results {
+		latest.insert((&result.task, &result.name), result.version);
+	}
+	for (id, entry) in &state.plan.entries {
+		if entry.retired.is_some() {
+			continue;
+		}
+		current.extend(graph.current_inputs(id));
+		current.extend(
+			entry
+				.task
+				.dependencies
+				.iter()
+				.flat_map(|dep| dep.consumed_deliverables.iter().copied()),
+		);
+	}
+	for ((task, _), message) in latest {
+		if state
+			.plan
+			.entries
+			.get(task)
+			.is_some_and(|entry| entry.retired.is_none())
+			&& let Some(result) = graph.confirmed_result(message)
+		{
+			current.extend(result.deliverables.iter().copied());
+		}
+	}
+	Ok(current)
+}
+
 pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
 	let (state, teams) = read_with_teams(tx, thread).await?;
 	if let Some((id, _)) = state.plan.entries.iter().find(|(_, entry)| {
@@ -540,21 +583,14 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 			)
 			.await?
 	{
-		let pinned: BTreeSet<aidash_domain::settlement::DeliverableId> = state
-			.plan
-			.entries
-			.values()
-			.filter(|entry| entry.retired.is_none())
-			.flat_map(|entry| entry.task.dependencies.iter())
-			.flat_map(|dep| dep.consumed_deliverables.iter().copied())
-			.collect();
+		let current = current_work(&mut *tx, &tenant, root_task_id, &state).await?;
 		let eval =
 			crate::apps::workspaces::repositories::lineage::verify_clean_parent_completion_in(
 				&mut *tx,
 				&tenant,
 				root_task_id,
 				&root_task_id.to_string(),
-				&pinned,
+				&current,
 			)
 			.await?;
 		if let aidash_domain::settlement::TaintEvaluation::Blocked { unresolved_taints } = eval {
@@ -1676,6 +1712,7 @@ pub(super) async fn confirm(
 		});
 		write(access, run.thread_id, &state).await?;
 	}
+	confirm_deliverables(access, &message, "conductor").await?;
 	// The host commits the next as-written Tasks in the same transaction.
 	let committed = commit_playbook_tasks(access, f, run, "confirm").await?;
 	let mut output = json!({"version":input.message});
@@ -1691,6 +1728,18 @@ pub(super) async fn confirm(
 		}
 	}
 	Ok(output)
+}
+
+/// Fix which Deliverables the confirmed Message stands for.
+async fn confirm_deliverables(access: &mut Access, message: &Message, by: &str) -> Result<()> {
+	let tenant = access.identity.tenant.clone();
+	crate::apps::workspaces::repositories::lineage::outputs::confirm_in(
+		&mut **access.tx,
+		&tenant,
+		message,
+		by,
+	)
+	.await
 }
 
 pub(super) async fn confirm_exit(
@@ -1725,6 +1774,7 @@ pub(super) async fn confirm_exit(
 		by: Confirmation::ExitPoint(seat.into()),
 	});
 	write(access, root, &state).await?;
+	confirm_deliverables(access, message, seat).await?;
 	let super::PlaybookChoice::Chosen(record) = super::choice(access, root).await? else {
 		return Ok(Vec::new());
 	};
@@ -2416,12 +2466,24 @@ async fn apply_next_group(
 			.flat_map(|dep| dep.consumed_deliverables.iter().copied())
 			.collect();
 		if let Some(graph) = &lineage_graph {
-			for dep in &task.dependencies {
-				if dep.consumed_deliverables.is_empty()
-					&& let Some(msg_id) = dep.version
-					&& let Some(confirmed_result) = graph.confirmed_result(msg_id)
+			for (index, dep) in task.dependencies.iter().enumerate() {
+				let handed_over = dep
+					.version
+					.and_then(|message| graph.confirmed_result(message))
+					.map(|result| &result.deliverables);
+				if dep.consumed_deliverables.is_empty() {
+					pinned_inputs.extend(handed_over.into_iter().flatten().copied());
+				} else if !dep
+					.consumed_deliverables
+					.iter()
+					.all(|id| handed_over.is_some_and(|known| known.contains(id)))
 				{
-					pinned_inputs.extend(confirmed_result.deliverables.iter().copied());
+					violations.push(Violation::new(
+						Rule::Form,
+						"deliverable_not_confirmed",
+						format!("/tasks/{id}/dependencies/{index}/consumed_deliverables"),
+						"Name only Deliverables that the confirmed result of this dependency handed over.".to_owned(),
+					));
 				}
 			}
 			if transition.admit.contains(id) && !pinned_inputs.is_empty() {
@@ -2514,24 +2576,6 @@ async fn apply_next_group(
 				source_event_id,
 				&reason,
 				changed_at,
-			)
-			.await?;
-		}
-		for (task_id, deliverables) in &admitted_inputs {
-			let attempt_id = aidash_domain::settlement::AttemptId::from_uuid(Uuid::new_v5(
-				&run.id,
-				format!("task_plan_admit:{}:{task_id}", transition.plan.revision).as_bytes(),
-			));
-			crate::apps::workspaces::repositories::lineage::record_consumed_input_in(
-				&mut **access.tx,
-				&tenant,
-				root_id,
-				&aidash_domain::settlement::ConsumedInput {
-					consumer_attempt: attempt_id,
-					consumer_task: task_id.clone(),
-					source: aidash_domain::settlement::ConsumptionSource::TaskPlanDependency,
-					deliverables: deliverables.clone(),
-				},
 			)
 			.await?;
 		}
@@ -2634,6 +2678,24 @@ async fn apply_next_group(
 		)
 		.await?;
 		inherit_approval_mode(access, run.thread_id, &subnode).await?;
+		if let Some(root_id) = root_task_id
+			&& let Some(deliverables) = admitted_inputs.remove(id.as_str())
+		{
+			crate::apps::workspaces::repositories::lineage::record_consumed_input_in(
+				&mut **access.tx,
+				&tenant,
+				root_id,
+				&aidash_domain::settlement::ConsumedInput {
+					consumer_attempt: aidash_domain::settlement::AttemptId::for_plan_entry(
+						subnode.thread_id,
+					),
+					consumer_task: id.clone(),
+					source: aidash_domain::settlement::ConsumptionSource::TaskPlanDependency,
+					deliverables,
+				},
+			)
+			.await?;
+		}
 		if previous.is_some() {
 			let current = read_team(&mut **access.tx, subnode.thread_id).await?;
 			teams::require_entry_inputs(access, f, &current, &messages).await?;
@@ -2647,6 +2709,9 @@ async fn apply_next_group(
 				"\n\nConfirmed input from Thread {} Message {}",
 				message.thread_id, message.id
 			);
+		}
+		if let Some(graph) = &lineage_graph {
+			describe_selection(&mut text, graph, &entry.task);
 		}
 		let team_document = read_team(&mut **access.tx, subnode.thread_id).await?;
 		let (errors, workers) = check(access, &f.store, &mut document, Some((f, run))).await?;
@@ -2744,6 +2809,32 @@ async fn apply_next_group(
 	)
 	.await?;
 	Ok(result)
+}
+
+/// Tell the consumer which Deliverables of a confirmed result it is to use when
+/// the plan selected only some of them.
+fn describe_selection(
+	text: &mut String,
+	graph: &aidash_domain::settlement::LineageGraph,
+	task: &PlannedTask,
+) {
+	use std::fmt::Write as _;
+	for dependency in &task.dependencies {
+		if dependency.consumed_deliverables.is_empty() {
+			continue;
+		}
+		let _ = write!(
+			text,
+			"\n\nUse only these Deliverables of result {:?} from Task {}. The rest of that result is not an input of this Task.",
+			dependency.result, dependency.producer
+		);
+		for reference in graph.resolve_settled_deliverable_references(
+			&dependency.consumed_deliverables,
+			Some(&task.id),
+		) {
+			let _ = write!(text, "\n- {}", json!(reference));
+		}
+	}
 }
 
 /// Commit the Tasks of the Thread's as-written Playbook whose dependencies

@@ -418,6 +418,7 @@ async fn outside_tx_consumer_verification_clears_pilot_mismatch_taints_and_unver
 							&env.tenant,
 							card.root_task,
 							&[card.deliverable_id],
+							None,
 						)
 						.await
 						.unwrap();

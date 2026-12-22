@@ -26,6 +26,12 @@ impl DeliverableId {
 		Self(Uuid::now_v7())
 	}
 
+	/// The Deliverable that `attempt` committed at `locator`. Committing it again
+	/// gives the same ID, and another attempt never shares one.
+	pub fn of_output(attempt: AttemptId, locator: &str) -> Self {
+		Self(Uuid::new_v5(&attempt.as_uuid(), locator.as_bytes()))
+	}
+
 	pub fn from_uuid(id: Uuid) -> Self {
 		Self(id)
 	}
@@ -280,6 +286,16 @@ pub struct TaintDispute {
 	pub reported_at: DateTime<Utc>,
 }
 
+impl TaintDispute {
+	/// Whether `other` repeats this report. A retried call carries a new time.
+	fn same_report(&self, other: &Self) -> bool {
+		self.deliverable_id == other.deliverable_id
+			&& self.reported_by_task == other.reported_by_task
+			&& self.reported_by_attempt == other.reported_by_attempt
+			&& self.reason == other.reason
+	}
+}
+
 /// Exclusive authoritative or objective triggers that can create confirmed
 /// Deliverable Taint. Transient unverifiability is intentionally unrepresentable:
 ///
@@ -404,6 +420,33 @@ pub struct TaintWaiver {
 	pub waived_at: DateTime<Utc>,
 }
 
+impl TaintTarget {
+	/// Each kind of target is held at one operation only.
+	fn takes(&self, operation: WaiverOperation) -> bool {
+		matches!(
+			(self, operation),
+			(Self::Task { .. }, WaiverOperation::Dispatch)
+				| (
+					Self::ParentCompletion { .. },
+					WaiverOperation::CompleteParent
+				) | (
+				Self::DeliverableReuse { .. },
+				WaiverOperation::ReuseDeliverable
+			)
+		)
+	}
+}
+
+impl TaintWaiver {
+	/// Whether `other` accepts the same taint for the same use.
+	fn covers_same(&self, other: &Self) -> bool {
+		self.taint_id == other.taint_id
+			&& self.target == other.target
+			&& self.operation == other.operation
+			&& self.pinned_input == other.pinned_input
+	}
+}
+
 /// Immutable settled deliverable projection for Conductor final verification,
 /// usable without volatile Execution Pod scratch reads (#1344).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -499,8 +542,18 @@ impl LineageGraph {
 				));
 			}
 		}
-		self.confirmed_results.insert(result.message_id, result);
-		Ok(())
+		// A confirmation fixes what its Message handed over. A later answer is
+		// another Message, so a change here would rewrite what consumers pinned.
+		match self.confirmed_results.get(&result.message_id) {
+			Some(known) if *known == result => Ok(()),
+			Some(_) => Err(Error::Conflict(
+				"This Message already confirmed other Deliverables".into(),
+			)),
+			None => {
+				self.confirmed_results.insert(result.message_id, result);
+				Ok(())
+			}
+		}
 	}
 
 	pub fn record_consumption(&mut self, input: ConsumedInput) -> Result<()> {
@@ -511,7 +564,10 @@ impl LineageGraph {
 				));
 			}
 		}
-		self.consumptions.push(input);
+		// One attempt pins its inputs once per source; a redelivery adds nothing.
+		if !self.consumptions.contains(&input) {
+			self.consumptions.push(input);
+		}
 		Ok(())
 	}
 
@@ -554,8 +610,16 @@ impl LineageGraph {
 				"Taint dispute references an unknown DeliverableId".into(),
 			));
 		}
-		self.disputes.insert(dispute.dispute_id, dispute);
-		Ok(())
+		match self.disputes.get(&dispute.dispute_id) {
+			Some(known) if known.same_report(&dispute) => Ok(()),
+			Some(_) => Err(Error::Conflict(
+				"This dispute ID already names another report".into(),
+			)),
+			None => {
+				self.disputes.insert(dispute.dispute_id, dispute);
+				Ok(())
+			}
+		}
 	}
 
 	/// Record a confirmed taint idempotently by `(source_event_id, deliverable_id)`.
@@ -737,9 +801,7 @@ impl LineageGraph {
 	}
 
 	pub fn record_waiver(&mut self, waiver: TaintWaiver) -> Result<()> {
-		self.validate_waiver(&waiver)?;
-		self.waivers.push(waiver);
-		Ok(())
+		self.record_batch_waivers(vec![waiver])
 	}
 
 	/// Record bound waivers for multiple affected targets atomically in one
@@ -748,7 +810,11 @@ impl LineageGraph {
 		for waiver in &waivers {
 			self.validate_waiver(waiver)?;
 		}
-		self.waivers.extend(waivers);
+		for waiver in waivers {
+			if !self.waivers.iter().any(|known| known.covers_same(&waiver)) {
+				self.waivers.push(waiver);
+			}
+		}
 		Ok(())
 	}
 
@@ -769,6 +835,11 @@ impl LineageGraph {
 		{
 			return Err(Error::Invalid(
 				"TaintWaiver names a taint that does not reach its pinned input".into(),
+			));
+		}
+		if !waiver.target.takes(waiver.operation) {
+			return Err(Error::Invalid(
+				"TaintWaiver operation does not belong to its target".into(),
 			));
 		}
 		if waiver.waived_by.trim().is_empty() {
@@ -814,23 +885,55 @@ impl LineageGraph {
 		}
 	}
 
-	/// Return all consumer tasks whose recorded [`ConsumedInput`] intersects
-	/// at least one confirmed upstream taint (and has not been waived for dispatch).
+	/// What the latest attempt of `consumer_task` pinned. An earlier attempt keeps
+	/// its record, but its inputs say nothing about work that took new ones.
+	pub fn current_inputs(&self, consumer_task: &str) -> BTreeSet<DeliverableId> {
+		let of_task = || {
+			self.consumptions
+				.iter()
+				.filter(|input| input.consumer_task == consumer_task)
+		};
+		let Some(latest) = of_task().next_back().map(|input| input.consumer_attempt) else {
+			return BTreeSet::new();
+		};
+		of_task()
+			.filter(|input| input.consumer_attempt == latest)
+			.flat_map(|input| input.deliverables.iter().copied())
+			.collect()
+	}
+
+	/// Return all consumer tasks whose current inputs reach at least one
+	/// confirmed upstream taint (and have not been waived for dispatch).
 	pub fn affected_consumers(&self) -> BTreeSet<String> {
-		let mut affected = BTreeSet::new();
-		for consumption in &self.consumptions {
-			let eval = self.evaluate_taint(
-				&TaintTarget::Task {
-					task_id: consumption.consumer_task.clone(),
-				},
-				WaiverOperation::Dispatch,
-				&consumption.deliverables,
-			);
-			if !eval.is_clear() {
-				affected.insert(consumption.consumer_task.clone());
-			}
-		}
-		affected
+		self.consumptions
+			.iter()
+			.map(|input| input.consumer_task.as_str())
+			.collect::<BTreeSet<_>>()
+			.into_iter()
+			.filter(|task| {
+				!self
+					.evaluate_taint(
+						&TaintTarget::Task {
+							task_id: (*task).to_owned(),
+						},
+						WaiverOperation::Dispatch,
+						&self.current_inputs(task),
+					)
+					.is_clear()
+			})
+			.map(str::to_owned)
+			.collect()
+	}
+
+	/// What `attempt` produced, in generation order.
+	pub fn produced_by(&self, attempt: AttemptId) -> Vec<&ProducedDeliverable> {
+		let mut made: Vec<_> = self
+			.produced
+			.values()
+			.filter(|deliverable| deliverable.producer_attempt() == attempt)
+			.collect();
+		made.sort_by_key(|deliverable| self.production_order.get(&deliverable.id()));
+		made
 	}
 
 	pub fn disputes(&self) -> &BTreeMap<Uuid, TaintDispute> {
@@ -880,29 +983,6 @@ impl LineageGraph {
 		&self.confirmed_results
 	}
 
-	/// Compute the frontier set of deliverables for parent completion evaluation:
-	/// every consumed input plus any confirmed tainted deliverable that is not
-	/// already covered as an upstream ancestor of another frontier deliverable.
-	pub fn parent_completion_frontier(
-		&self,
-		extra_consumed: &BTreeSet<DeliverableId>,
-	) -> BTreeSet<DeliverableId> {
-		let mut frontier: BTreeSet<DeliverableId> = extra_consumed.clone();
-		for consumption in &self.consumptions {
-			frontier.extend(consumption.deliverables.iter().copied());
-		}
-		let mut covered = BTreeSet::new();
-		for &id in &frontier {
-			covered.extend(self.upstream_closure(id));
-		}
-		for record in self.taints.values() {
-			if !covered.contains(&record.deliverable_id) {
-				frontier.insert(record.deliverable_id);
-			}
-		}
-		frontier
-	}
-
 	pub fn bindings_for(&self, id: DeliverableId) -> &[DeliverableBinding] {
 		self.bindings.get(&id).map_or(&[], Vec::as_slice)
 	}
@@ -914,10 +994,17 @@ impl LineageGraph {
 	/// Resolve immutable settled Deliverable references directly from the lineage
 	/// graph so Conductor final verification can inspect durable bindings without
 	/// issuing volatile Execution Pod scratch reads (#1344, ADR 0253 Section 6).
+	///
+	/// `tainted` covers everything the Deliverable was derived from, less what
+	/// `consumer` may reuse under a waiver.
 	pub fn resolve_settled_deliverable_references(
 		&self,
 		deliverable_ids: &[DeliverableId],
+		consumer: Option<&str>,
 	) -> Vec<SettledDeliverableRef> {
+		let target = TaintTarget::DeliverableReuse {
+			consumer_task_id: consumer.unwrap_or_default().to_owned(),
+		};
 		deliverable_ids
 			.iter()
 			.filter_map(|id| {
@@ -929,7 +1016,13 @@ impl LineageGraph {
 					digest: produced.digest().cloned(),
 					bytes: produced.bytes(),
 					bindings,
-					tainted: self.taints.values().any(|t| t.deliverable_id == *id),
+					tainted: !self
+						.evaluate_taint(
+							&target,
+							WaiverOperation::ReuseDeliverable,
+							&BTreeSet::from([*id]),
+						)
+						.is_clear(),
 				})
 			})
 			.collect()

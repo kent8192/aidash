@@ -3,6 +3,7 @@ use super::{
 	snapshot::{Entry, SavedSnapshot, Snapshot},
 	*,
 };
+use crate::apps::workspaces::repositories::lineage::outputs::{self, Output, Place};
 use crate::database::native::Transaction;
 mod final_children;
 use aidash_domain::scratch::fold::FoldIgnores;
@@ -458,6 +459,18 @@ async fn publish_with(
 			_ => {}
 		}
 	}
+	let changed = accepted
+		.iter()
+		.filter_map(|path| {
+			let digest = current.get(path)?.to_string();
+			Some(Output {
+				place: Place::TaskLayer { path: path.clone() },
+				digest: Some(digest),
+				bytes: None,
+			})
+		})
+		.collect::<Vec<_>>();
+	outputs::record_in(&mut **tx, tenant, task.id, None, &changed).await?;
 	let manifest = SpaceBaseManifest::new(current)?;
 	if task.parent_id.is_some() {
 		let version =

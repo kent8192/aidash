@@ -86,10 +86,13 @@ pub fn has_saved_continuation(raw: &RawRun) -> bool {
 pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) -> bool {
 	let decoded = crate::run_state::decode(raw.metadata.phase, raw.pending.clone()).ok();
 	let completion = raw.context.get("final_completion");
-	let completion_key = match raw.context["completion_attempt"].as_u64().unwrap_or(0) {
-		0 => format!("{}:complete", raw.metadata.id),
-		attempt => format!("{}:complete:{attempt}", raw.metadata.id),
-	};
+	let completion_key = crate::deliverable::Completion::run_key(
+		raw.metadata.id,
+		raw.context["completion_attempt"]
+			.as_u64()
+			.and_then(|attempt| u32::try_from(attempt).ok())
+			.unwrap_or_default(),
+	);
 	let finalizing = decoded
 		.as_ref()
 		.and_then(|(state, recovery)| state.tool().ok().map(|tool| (tool, recovery)))

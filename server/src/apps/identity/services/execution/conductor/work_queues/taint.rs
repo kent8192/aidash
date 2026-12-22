@@ -56,6 +56,7 @@ pub(super) async fn refresh_holds(
 		&mut **access.tx,
 		&tenant,
 		root_task,
+		subnode,
 		queue_name,
 		&pending,
 	)

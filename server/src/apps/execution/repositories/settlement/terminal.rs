@@ -13,6 +13,7 @@ use super::{abandoned_children_in, by_attempt_in, latest_for_task_in, record_in}
 use crate::{
 	Error, Result,
 	apps::execution::models::{Invocation, invocation_records::invocation_id_for_key},
+	apps::workspaces::repositories::lineage::outputs,
 	database::{contention, native, query_as},
 };
 use aidash_domain::{
@@ -709,13 +710,31 @@ async fn settle_attempt(
 		None => SettlementId::for_pre_start(attempt.task, pre_start_revision),
 	};
 	let children = match attempt.id {
-		Some(id) => abandoned_children_in(tx, attempt.task, id).await?,
+		Some(id) => abandoned_children_in(&mut *tx, attempt.task, id).await?,
 		None => Vec::new(),
+	};
+	// The executing Node froze what its Run made; the Home has no rows of its own.
+	let produced = match (frozen, attempt.id) {
+		(Some(record), _) => record.produced_deliverables().to_vec(),
+		(None, Some(id)) => {
+			if let Some(completion) = attempt.evidence(&ending.evidence, phase).completion {
+				outputs::record_completion_in(
+					&mut *tx,
+					&attempt.tenant,
+					attempt.task,
+					attempt.run(),
+					completion,
+				)
+				.await?;
+			}
+			outputs::manifest_in(tx, &attempt.tenant, attempt.task, id).await?
+		}
+		(None, None) => Vec::new(),
 	};
 	TerminalTransition::from_settlement(SettlementRecord::new(
 		id,
 		outcome,
-		Vec::new(),
+		produced,
 		children
 			.into_iter()
 			.map(|(task_id, title)| AbandonedChildRecord {
@@ -780,6 +799,15 @@ pub(crate) async fn end_task_in(
 		.fetch_optional(&mut *tx)
 		.await?;
 	if ended.is_some() && fresh {
+		if ending.received.is_some() {
+			outputs::adopt_in(
+				&mut *tx,
+				&attempt.tenant,
+				task,
+				transition.settlement().produced_deliverables(),
+			)
+			.await?;
+		}
 		record_in(tx, &attempt.tenant, task.id, &transition).await?;
 	}
 	Ok(ended)

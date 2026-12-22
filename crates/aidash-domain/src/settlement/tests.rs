@@ -901,6 +901,152 @@ fn a_waiver_covers_one_of_two_taints_from_one_event() {
 	});
 }
 
+/// A graph with two unrelated outputs, and a third made from the first.
+fn small_lineage() -> (LineageGraph, [DeliverableId; 3]) {
+	let attempt = AttemptId::new();
+	let outputs = [
+		produced(attempt, 'a'),
+		produced(attempt, 'b'),
+		produced(attempt, 'c'),
+	];
+	let ids = [outputs[0].id(), outputs[1].id(), outputs[2].id()];
+	let mut graph = LineageGraph::new();
+	for output in outputs {
+		graph.record_produced(output).unwrap();
+	}
+	graph
+		.record_derivation(ids[2], BTreeSet::from([ids[0]]))
+		.unwrap();
+	(graph, ids)
+}
+
+fn taint(graph: &mut LineageGraph, id: DeliverableId) -> TaintId {
+	graph
+		.apply_replace(
+			"task-a",
+			&[id],
+			Uuid::new_v4(),
+			reason("Wrong source"),
+			Utc::now(),
+		)
+		.unwrap()[0]
+		.taint_id
+}
+
+#[test]
+fn an_attempt_that_took_new_inputs_leaves_the_old_taint_behind() {
+	let (mut graph, [old, new, _]) = small_lineage();
+	let pin = |id| ConsumedInput {
+		consumer_attempt: AttemptId::for_item_inputs("task-b", &BTreeSet::from([id])),
+		consumer_task: "task-b".into(),
+		source: ConsumptionSource::WorkQueueCrossPass,
+		deliverables: BTreeSet::from([id]),
+	};
+	graph.record_consumption(pin(old)).unwrap();
+	taint(&mut graph, old);
+	assert_eq!(
+		graph.affected_consumers(),
+		BTreeSet::from(["task-b".to_owned()])
+	);
+
+	graph.record_consumption(pin(new)).unwrap();
+	assert_eq!(graph.current_inputs("task-b"), BTreeSet::from([new]));
+	assert!(graph.affected_consumers().is_empty());
+	assert_eq!(graph.consumptions().len(), 2);
+}
+
+#[test]
+fn a_confirmed_message_never_changes_what_it_handed_over() {
+	let (mut graph, [first, second, _]) = small_lineage();
+	let confirmed = |deliverables| ConfirmedResult {
+		message_id: Uuid::from_u128(1),
+		confirmed_by: "conductor".into(),
+		deliverables,
+	};
+	let original = confirmed(BTreeSet::from([first]));
+	graph.record_confirmed_result(original.clone()).unwrap();
+	graph.record_confirmed_result(original.clone()).unwrap();
+	assert!(
+		graph
+			.record_confirmed_result(confirmed(BTreeSet::from([second])))
+			.is_err()
+	);
+	assert_eq!(graph.confirmed_result(original.message_id), Some(&original));
+}
+
+#[test]
+fn a_repeated_dispute_is_one_report_and_its_id_cannot_name_another() {
+	let (mut graph, [first, second, _]) = small_lineage();
+	let report = TaintDispute {
+		dispute_id: Uuid::new_v4(),
+		deliverable_id: first,
+		reported_by_task: "task-b".into(),
+		reported_by_attempt: AttemptId::new(),
+		reason: reason("The total looks stale"),
+		reported_at: Utc::now(),
+	};
+	graph.record_dispute(report.clone()).unwrap();
+	let mut again = report.clone();
+	again.reported_at += Duration::seconds(5);
+	graph.record_dispute(again).unwrap();
+	assert_eq!(graph.disputes().values().collect::<Vec<_>>(), vec![&report]);
+
+	let mut other = report;
+	other.deliverable_id = second;
+	assert!(graph.record_dispute(other).is_err());
+}
+
+#[test]
+fn a_waiver_needs_the_operation_that_holds_its_target() {
+	let (mut graph, [source, _, _]) = small_lineage();
+	let taint_id = taint(&mut graph, source);
+	assert!(
+		graph
+			.record_waiver(TaintWaiver {
+				taint_id,
+				target: TaintTarget::Task {
+					task_id: "task-b".into(),
+				},
+				operation: WaiverOperation::CompleteParent,
+				pinned_input: source,
+				reason: reason("The difference does not matter here"),
+				waived_by: "conductor".into(),
+				waived_at: Utc::now(),
+			})
+			.is_err()
+	);
+}
+
+#[test]
+fn a_settled_reference_shows_the_taint_of_its_source_until_its_reader_may_reuse_it() {
+	let (mut graph, [source, unrelated, derived]) = small_lineage();
+	let taint_id = taint(&mut graph, source);
+	let tainted = |graph: &LineageGraph, reader| {
+		graph
+			.resolve_settled_deliverable_references(&[derived, unrelated], reader)
+			.into_iter()
+			.map(|reference| reference.tainted)
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(tainted(&graph, None), [true, false]);
+
+	graph
+		.record_waiver(TaintWaiver {
+			taint_id,
+			target: TaintTarget::DeliverableReuse {
+				consumer_task_id: "task-b".into(),
+			},
+			operation: WaiverOperation::ReuseDeliverable,
+			pinned_input: derived,
+			reason: reason("The difference does not matter here"),
+			waived_by: "conductor".into(),
+			waived_at: Utc::now(),
+		})
+		.unwrap();
+	assert_eq!(tainted(&graph, Some("task-b")), [false, false]);
+	assert_eq!(tainted(&graph, Some("task-c")), [true, false]);
+}
+
 #[test]
 fn a_replace_with_an_unknown_target_taints_nothing() {
 	let known = produced(AttemptId::new(), 'a');

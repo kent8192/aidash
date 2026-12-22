@@ -23,8 +23,8 @@ CREATE UNIQUE INDEX workspace_deliverable_lineage_events_idem_uidx
         root_task_id,
         event_kind,
         source_event_id,
-        COALESCE(deliverable_id, '00000000-0000-0000-0000-000000000000'::uuid)
-    );
+        deliverable_id
+    ) NULLS NOT DISTINCT;
 
 CREATE INDEX workspace_deliverable_lineage_events_replay_idx
     ON public.workspace_deliverable_lineage_events (tenant, root_task_id, created_at, seq, id);
