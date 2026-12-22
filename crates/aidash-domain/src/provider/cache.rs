@@ -767,6 +767,10 @@ mod tests {
 					compaction_tokens: std::num::NonZeroU32::new(u32::MAX),
 					..Default::default()
 				}),
+				prompt_cache: Some(CacheDecision {
+					resolution: CacheResolution::ProviderAutomatic,
+					breakpoints: false,
+				}),
 				previous: Some(Uuid::nil()),
 				previous_input_tokens: maximum,
 				elapsed_ms: maximum,
