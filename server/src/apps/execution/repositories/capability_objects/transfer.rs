@@ -12,7 +12,7 @@ use reinhardt::query::{
 	Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr,
 };
-use std::{sync::Mutex, time::Duration};
+use std::{sync::Mutex, task::Poll, time::Duration};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -273,6 +273,10 @@ impl Runtime {
 
 /// Run `operation` while `renew` extends its lease, and stop it before the last
 /// confirmed lease ends. `renew` tells whether it is known to have succeeded.
+///
+/// The end is checked against the clock before each poll of `operation`, not only
+/// by a timer: a task that was not scheduled for a while must not write once more
+/// before it notices that its lease is over.
 pub(super) async fn keep_alive<T, Renewed>(
 	confirmed: &Mutex<Instant>,
 	mut renew: impl FnMut() -> Renewed,
@@ -286,28 +290,40 @@ where
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 	};
+	let end = || last() + (LEASE - LEASE_MARGIN);
+	let over = || {
+		tracing::warn!("transfer stopped: its lease could not be renewed");
+		changed()
+	};
 	tokio::pin!(operation);
 	let mut beat = last() + BEAT;
 	loop {
+		let step = std::future::poll_fn(|context| {
+			if Instant::now() >= end() {
+				return Poll::Ready(Err(over()));
+			}
+			operation.as_mut().poll(context)
+		});
 		tokio::select! {
 			biased;
-			result = &mut operation => return result,
-			_ = tokio::time::sleep_until(beat) => {},
+			result = step => return result,
+			_ = tokio::time::sleep_until(beat.min(end())) => {},
 		}
 		let started = Instant::now();
-		if renew().await? {
+		if started >= end() {
+			return Err(over());
+		}
+		let Ok(renewed) = tokio::time::timeout_at(end(), renew()).await else {
+			return Err(over());
+		};
+		beat = if renewed? {
 			*confirmed
 				.lock()
 				.unwrap_or_else(std::sync::PoisonError::into_inner) = started;
-			beat = started + BEAT;
-			continue;
-		}
-		let end = last() + (LEASE - LEASE_MARGIN);
-		if Instant::now() >= end {
-			tracing::warn!("transfer stopped: its lease could not be renewed");
-			return Err(changed());
-		}
-		beat = (Instant::now() + BEAT_RETRY).min(end);
+			started + BEAT
+		} else {
+			Instant::now() + BEAT_RETRY
+		};
 	}
 }
 

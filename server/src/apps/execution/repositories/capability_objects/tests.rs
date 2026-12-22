@@ -401,3 +401,39 @@ async fn a_renewed_transfer_outlives_several_leases() {
 	.await;
 	assert_eq!(result.unwrap(), 7);
 }
+
+/// A task that was not scheduled past the end of its lease must not touch the
+/// store again, although its transfer and its timers are all ready by then.
+#[tokio::test(start_paused = true)]
+async fn a_transfer_that_resumes_after_its_lease_is_not_polled_again() {
+	use super::transfer::keep_alive;
+	use std::{
+		cell::{Cell, RefCell},
+		task::{Poll, Waker},
+	};
+	let confirmed = std::sync::Mutex::new(tokio::time::Instant::now());
+	let polls = Cell::new(0);
+	let waker = RefCell::new(None::<Waker>);
+	let transfer = keep_alive(
+		&confirmed,
+		|| async { Ok(true) },
+		std::future::poll_fn(|context| {
+			polls.set(polls.get() + 1);
+			if polls.get() > 1 {
+				return Poll::Ready(Ok(()));
+			}
+			*waker.borrow_mut() = Some(context.waker().clone());
+			Poll::Pending
+		}),
+	);
+	let late = async {
+		tokio::time::advance(Duration::from_secs(121)).await;
+		waker.borrow_mut().take().unwrap().wake();
+	};
+	let (stopped, ()) = tokio::join!(transfer, late);
+	assert!(
+		matches!(stopped, Err(crate::Error::Conflict(_))),
+		"{stopped:?}"
+	);
+	assert_eq!(polls.get(), 1);
+}
