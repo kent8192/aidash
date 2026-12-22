@@ -417,7 +417,7 @@ impl KubeTransport for Pods {
 				Ok::<_, anyhow::Error>(())
 			};
 			let ((), out_res, err_res) =
-				tokio::join!(send, read_out, read(err, request.cap, &mut stderr));
+				tokio::join!(send, read_out, drain(err, request.cap, &mut stderr));
 			out_res?;
 			err_res?;
 			status.await.context("missing remote status")

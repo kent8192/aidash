@@ -140,7 +140,40 @@ impl Server {
 					.then(|| v.trim().to_owned())
 			})
 			.unwrap_or_default();
-		(status, content_type, raw[split + 4..].to_vec())
+		let chunked = head.lines().any(|l| {
+			l.split_once(':').is_some_and(|(k, v)| {
+				k.eq_ignore_ascii_case("transfer-encoding")
+					&& v.to_ascii_lowercase().contains("chunked")
+			})
+		});
+		let body = if chunked {
+			let mut out = Vec::new();
+			let mut rest = &raw[split + 4..];
+			loop {
+				let line_end = rest
+					.windows(2)
+					.position(|w| w == b"\r\n")
+					.expect("chunk size terminator");
+				let size_str = std::str::from_utf8(&rest[..line_end])
+					.unwrap()
+					.split(';')
+					.next()
+					.unwrap()
+					.trim();
+				let size = usize::from_str_radix(size_str, 16).unwrap();
+				rest = &rest[line_end + 2..];
+				if size == 0 {
+					break;
+				}
+				out.extend_from_slice(&rest[..size]);
+				assert_eq!(&rest[size..size + 2], b"\r\n");
+				rest = &rest[size + 2..];
+			}
+			out
+		} else {
+			raw[split + 4..].to_vec()
+		};
+		(status, content_type, body)
 	}
 	async fn call(&self, path: &str, body: Option<&Value>) -> Value {
 		let (status, value) = self.exchange(path, body).await;

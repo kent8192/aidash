@@ -125,7 +125,13 @@ fn checkpoint_ident(p: &V, checkpoint: &V) -> Reply<String> {
 		Some("final") => {
 			let number = map["id"].as_i64().filter(|&n| n >= 1).ok_or_else(bad)?;
 			let layer = Uuid::parse_str(id(&p["layer_id"])?).map_err(|_| bad())?;
-			Ok(Uuid::new_v5(&layer, format!("final:{number}").as_bytes()).to_string())
+			let mut hasher = Sha256::new();
+			hasher.update(layer.as_bytes());
+			hasher.update(format!("final:{number}").as_bytes());
+			let digest = hasher.finalize();
+			let mut bytes = [0u8; 16];
+			bytes.copy_from_slice(&digest[..16]);
+			Ok(Uuid::from_bytes(bytes).to_string())
 		}
 		_ => Err(bad()),
 	}
@@ -155,59 +161,65 @@ impl Controller {
 		}
 		let layer = id(&p["layer_id"])?;
 		let claim = format!("task-layer-{layer}");
-		let lock = self.execution_lock.clone().lock_owned().await;
-		let Some(volume) = self
-			.kube
-			.get_claim(&claim)
-			.await
-			.map_err(|_| unavailable())?
-		else {
-			return Err(refusal(
-				StatusCode::CONFLICT,
-				Code::LayerGone,
-				"Task Layer volume no longer exists",
-			));
-		};
-		if volume.metadata.deletion_timestamp.is_some() {
-			return Err(refusal(
-				StatusCode::CONFLICT,
-				Code::LayerGone,
-				"Task Layer volume no longer exists",
-			));
-		}
-		let v = json!(&volume);
-		if v["spec"]["volumeName"].is_null() {
-			let never_bound = v["status"]["phase"] == "Pending"
-				&& v["metadata"]["annotations"]
-					.get("pv.kubernetes.io/bind-completed")
-					.is_none() && v["metadata"]["labels"]["aidash.run/task-layer"]
-				== p["layer_id"]
-				&& v["metadata"]["labels"]["aidash.run/scratch-space"] == p["scratch_space_id"];
-			if never_bound {
-				return Ok(axum::response::Response::builder()
-					.status(StatusCode::OK)
-					.header(axum::http::header::CONTENT_TYPE, "application/x-tar")
-					.body(axum::body::Body::from(vec![0u8; 10240]))
-					.unwrap());
+		let layer_lock = self
+			.session_lock(format!("layer:{layer}"))?
+			.lock_owned()
+			.await;
+		let prepared = {
+			let _exec_lock = self.execution_lock.lock().await;
+			let Some(volume) = self
+				.kube
+				.get_claim(&claim)
+				.await
+				.map_err(|_| unavailable())?
+			else {
+				return Err(refusal(
+					StatusCode::CONFLICT,
+					Code::LayerGone,
+					"Task Layer volume no longer exists",
+				));
+			};
+			if volume.metadata.deletion_timestamp.is_some() {
+				return Err(refusal(
+					StatusCode::CONFLICT,
+					Code::LayerGone,
+					"Task Layer volume no longer exists",
+				));
 			}
-			return Err(unavailable());
-		}
-		if v["metadata"]["labels"]["aidash.run/task-layer"] != p["layer_id"]
-			|| v["metadata"]["labels"]["aidash.run/scratch-space"] != p["scratch_space_id"]
-		{
-			return Err(refusal(
-				StatusCode::CONFLICT,
-				Code::UnconfirmedLayerVolume,
-				"Task Layer claim labels do not match placement",
-			));
-		}
-		let mut req = r.clone();
-		req["stint_id"] = json!(ident);
-		let prepared = self.prepare_layer_exec(&req, false).await?;
+			let v = json!(&volume);
+			if v["spec"]["volumeName"].is_null() {
+				let never_bound = v["status"]["phase"] == "Pending"
+					&& v["metadata"]["annotations"]
+						.get("pv.kubernetes.io/bind-completed")
+						.is_none() && v["metadata"]["labels"]["aidash.run/task-layer"]
+					== p["layer_id"]
+					&& v["metadata"]["labels"]["aidash.run/scratch-space"] == p["scratch_space_id"];
+				if never_bound {
+					return Ok(axum::response::Response::builder()
+						.status(StatusCode::OK)
+						.header(axum::http::header::CONTENT_TYPE, "application/x-tar")
+						.body(axum::body::Body::from(vec![0u8; 10240]))
+						.unwrap());
+				}
+				return Err(unavailable());
+			}
+			if v["metadata"]["labels"]["aidash.run/task-layer"] != p["layer_id"]
+				|| v["metadata"]["labels"]["aidash.run/scratch-space"] != p["scratch_space_id"]
+			{
+				return Err(refusal(
+					StatusCode::CONFLICT,
+					Code::UnconfirmedLayerVolume,
+					"Task Layer claim labels do not match placement",
+				));
+			}
+			let mut req = r.clone();
+			req["stint_id"] = json!(ident);
+			self.prepare_layer_exec(&req, false).await?
+		};
 		let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(8);
 		let kube = self.kube.clone();
 		tokio::spawn(async move {
-			let _lock = lock;
+			let _layer_lock = layer_lock;
 			let outcome = kube
 				.exec_stdout_stream(
 					Exec {
