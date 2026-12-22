@@ -111,6 +111,8 @@ impl SlowClock {
 struct SchedulerState {
 	next_start_kind: usize,
 	slow_clocks: HashMap<(Uuid, QueueKind), SlowClock>,
+	/// Requests a turn set aside before it reached the end of their queue.
+	set_aside: HashMap<(Uuid, QueueKind), BTreeSet<Uuid>>,
 	card_cursor: Option<(String, Uuid)>,
 }
 
@@ -130,6 +132,59 @@ impl SchedulerState {
 
 	fn clear_waiting(&mut self, card: Uuid, kind: QueueKind) {
 		self.slow_clocks.remove(&(card, kind));
+	}
+}
+
+/// Requests of one kind that cannot proceed yet, so that those behind them do.
+/// A turn tries a bounded number of requests, so one that ends before it reached
+/// the end of the queue leaves these for the next turn, which goes on behind
+/// them. Otherwise a full turn of waiting requests would hide the rest for good.
+struct SetAside {
+	card: Uuid,
+	kind: QueueKind,
+	ids: BTreeSet<Uuid>,
+	/// Whether an earlier turn set some of them aside.
+	carried: bool,
+}
+
+impl SetAside {
+	fn resume(card: Uuid, kind: QueueKind) -> Self {
+		let ids = SCHEDULER
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.set_aside
+			.remove(&(card, kind))
+			.unwrap_or_default();
+		Self {
+			card,
+			kind,
+			carried: !ids.is_empty(),
+			ids,
+		}
+	}
+
+	/// Starts again at the front of the queue.
+	fn restart(&mut self) {
+		self.ids.clear();
+		self.carried = false;
+	}
+
+	/// Nothing is left behind these requests. Returns whether this turn has to
+	/// look at the front too, which it skipped for requests of an earlier turn.
+	fn reached_end(&mut self) -> bool {
+		let skipped = self.carried;
+		self.restart();
+		skipped
+	}
+
+	fn keep(self) {
+		if !self.ids.is_empty() {
+			SCHEDULER
+				.lock()
+				.unwrap_or_else(|poisoned| poisoned.into_inner())
+				.set_aside
+				.insert((self.card, self.kind), self.ids);
+		}
 	}
 }
 
@@ -597,9 +652,8 @@ async fn run_turn(
 	let started = Instant::now();
 	let mut scheduler = TurnScheduler::new(take_start_kind(), started, federation.is_some());
 	let mut threads = Vec::new();
-	// Requests set aside for this turn, so that those behind them proceed.
-	let mut awaiting_slot = BTreeSet::new();
-	let mut undeliverable = BTreeSet::new();
+	let mut awaiting_slot = SetAside::resume(card, QueueKind::Judge);
+	let mut undeliverable = SetAside::resume(card, QueueKind::Intervention);
 	loop {
 		let now = Instant::now();
 		let kind = match scheduler.pick_next(now) {
@@ -705,12 +759,15 @@ async fn run_turn(
 					InterventionRoute, route_paid_judge_failure_to_intervention,
 				};
 				let request =
-					match next_judge_intervention(store, scope, card, &undeliverable).await {
+					match next_judge_intervention(store, scope, card, &undeliverable.ids).await {
 						Ok(Some(request)) => request,
 						Ok(None) => {
-							scheduler.record_idle(kind);
-							if undeliverable.is_empty() {
-								clear_slow_waiting(card, kind);
+							let waiting = !undeliverable.ids.is_empty();
+							if !undeliverable.reached_end() {
+								scheduler.record_idle(kind);
+								if !waiting {
+									clear_slow_waiting(card, kind);
+								}
 							}
 							continue;
 						}
@@ -732,7 +789,7 @@ async fn run_turn(
 					Err(error) => Some(error),
 				};
 				// One undeliverable notice must not hold back the others.
-				undeliverable.insert(request);
+				undeliverable.ids.insert(request);
 				scheduler.record_deferral(kind);
 				if let Some(error) = &error {
 					tracing::warn!(%card, %request, %error, "delivering an Intervention failed");
@@ -755,11 +812,14 @@ async fn run_turn(
 				use crate::authorization::execution::conductor::work_queues::judge::{
 					JudgeStepOutcome, apply_next_card_judge_request,
 				};
-				match apply_next_card_judge_request(fed, scope, card, &awaiting_slot).await {
+				match apply_next_card_judge_request(fed, scope, card, &awaiting_slot.ids).await {
 					Ok(JudgeStepOutcome::Idle) => {
-						scheduler.record_idle(kind);
-						if awaiting_slot.is_empty() {
-							clear_slow_waiting(card, kind);
+						let waiting = !awaiting_slot.ids.is_empty();
+						if !awaiting_slot.reached_end() {
+							scheduler.record_idle(kind);
+							if !waiting {
+								clear_slow_waiting(card, kind);
+							}
 						}
 					}
 					Ok(JudgeStepOutcome::Applied { thread }) => {
@@ -767,14 +827,14 @@ async fn run_turn(
 							threads.push(thread);
 						}
 						scheduler.record_success(kind);
-						if awaiting_slot.is_empty() {
+						if awaiting_slot.ids.is_empty() {
 							clear_slow_waiting(card, kind);
 						}
 						// The applied judgment may have freed a queue slot.
-						awaiting_slot.clear();
+						awaiting_slot.restart();
 					}
 					Ok(JudgeStepOutcome::Deferred { request_id }) => {
-						awaiting_slot.insert(request_id);
+						awaiting_slot.ids.insert(request_id);
 						scheduler.record_deferral(kind);
 						if let Some(elapsed) = record_slow_waiting(card, kind, Instant::now()) {
 							tracing::warn!(
@@ -837,6 +897,8 @@ async fn run_turn(
 			}
 		}
 	}
+	awaiting_slot.keep();
+	undeliverable.keep();
 	threads
 }
 
@@ -1766,6 +1828,28 @@ mod tests {
 			scheduler.pick_next(start),
 			NextAction::Run(QueueKind::Intervention)
 		);
+	}
+
+	#[test]
+	fn a_capped_turn_leaves_its_waiting_requests_to_the_next_one() {
+		let card = Uuid::new_v4();
+		let first = Uuid::new_v4();
+		let mut turn = SetAside::resume(card, QueueKind::Judge);
+		assert!(!turn.reached_end(), "nothing was skipped");
+		turn.ids.insert(first);
+		turn.keep();
+
+		let mut other = SetAside::resume(card, QueueKind::Intervention);
+		assert!(other.ids.is_empty(), "each kind has its own requests");
+		assert!(!other.reached_end());
+
+		let mut next = SetAside::resume(card, QueueKind::Judge);
+		assert_eq!(next.ids, BTreeSet::from([first]));
+		assert!(next.reached_end(), "the front was skipped and comes next");
+		next.ids.insert(first);
+		assert!(!next.reached_end(), "one turn passes the queue once");
+		next.keep();
+		assert!(SetAside::resume(card, QueueKind::Judge).ids.is_empty());
 	}
 
 	#[test]

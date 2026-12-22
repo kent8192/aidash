@@ -413,6 +413,18 @@ pub(crate) async fn finish_auxiliary(
 	Ok(true)
 }
 
+/// End an attempt whose request is known never to have been sent, so that the
+/// expiry of unfinished calls does not report it as lost.
+pub(crate) async fn finish_unsent(
+	tx: &mut dyn TransactionExecutor,
+	attempt: &Attempt,
+) -> Result<()> {
+	if InferenceUsage::write_completion(tx, attempt.id, &UsageOutcome::not_dispatched()).await? {
+		settle(tx, attempt.call, Some(Outcome::Refused), None).await?;
+	}
+	Ok(())
+}
+
 /// Accumulate each persisted attempt's reported use. A late result supplies
 /// provider facts without changing the logical call's current outcome.
 pub(crate) async fn settle(

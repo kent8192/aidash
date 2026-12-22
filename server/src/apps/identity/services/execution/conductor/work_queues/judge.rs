@@ -299,6 +299,7 @@ impl JudgeRequestPayload {
 /// Outcome returned to the Card Writer for one `card_judge_requests` turn.
 pub(crate) enum JudgeStepOutcome {
 	Idle,
+	/// The request is settled: applied, or discarded because its Card closed.
 	Applied {
 		thread: Option<Uuid>,
 	},
@@ -450,6 +451,108 @@ async fn lock_and_verify_judge_request(
 	Ok(Some(confirmed))
 }
 
+const CARD_CLOSED: &str = "Discarded: the Card closed before this judgment was applied.";
+
+/// Whether the Card takes no more judgments.
+async fn card_closed(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	card: Uuid,
+	lock: bool,
+) -> Result<bool> {
+	let query = Query::select()
+		.columns(["closed_at", "archived_at", "deleted_at"].map(Alias::new))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(card)))
+		.to_owned();
+	let row = if lock {
+		lock_order::query_optional(
+			tx,
+			LockResource::Threads,
+			vec![LockKey::Uuid(card)],
+			LockMode::NoKeyUpdate,
+			None,
+			query,
+			None,
+		)
+		.await?
+	} else {
+		native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_optional(tx)
+			.await?
+	};
+	let Some(row) = row else {
+		return Ok(true);
+	};
+	for column in ["closed_at", "archived_at", "deleted_at"] {
+		if row
+			.try_get::<Option<chrono::DateTime<Utc>>>(column)?
+			.is_some()
+		{
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+/// Discard a judgment whose Card closed (ADR 0233 §3): nothing is left to apply
+/// it to. The row stays and says so. A paid one still forbids another dispatch of
+/// its generation, and nobody has to intervene. Returns `false` when the Card was
+/// reopened meanwhile.
+async fn discard_judge_request(
+	f: &Federation,
+	scope: &TenancyScope,
+	card: Uuid,
+	request: &PendingJudgeRequest,
+) -> Result<bool> {
+	let discarded = batch::transaction!(&f.store.pool, scope, async |tx| {
+		crate::apps::execution::models::CardHead::lock_ordered(&mut **tx, card).await?;
+		if !card_closed(&mut **tx, card, true).await? {
+			return Ok(false);
+		}
+		if lock_and_verify_judge_request(&mut **tx, card, request)
+			.await?
+			.is_none()
+		{
+			return Err(Error::RunLockContended);
+		}
+		lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			LockResource::CardJudgeRequests,
+			vec![LockKey::Uuid(request.id)],
+			LockMode::Update,
+			false,
+			|update| {
+				update
+					.value_expr(Alias::new("failed_at"), Expr::current_timestamp())
+					.value_expr(
+						Alias::new("intervention_routed_at"),
+						Expr::current_timestamp(),
+					)
+					.value(Alias::new("last_error"), CARD_CLOSED)
+					.and_where(Expr::col("id").eq(Expr::value(request.id)));
+			},
+		)
+		.await?;
+		Ok(true)
+	})
+	.await?;
+	if discarded {
+		metrics::counter!(
+			"aidash_card_judge_requests_discarded_total",
+			"reason" => "card_closed",
+		)
+		.increment(1);
+		tracing::info!(
+			%card,
+			request_id = %request.id,
+			item_task_id = %request.item_task_id,
+			is_paid = request.is_paid,
+			"discarded a judgment because its Card closed"
+		);
+	}
+	Ok(discarded)
+}
+
 async fn complete_judge_request_in_tx(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	request: &PendingJudgeRequest,
@@ -495,8 +598,9 @@ struct HandoffRow {
 /// Append a judgment handoff row without acquiring `card_heads` (ADR 0233 §3).
 ///
 /// A generation carries one judgment. Handing the same judgment over again, or
-/// losing the race to one that still waits, returns the existing row. A
-/// different judgment for a settled generation is an error: no row would be
+/// losing the race to one that still waits, returns the existing row. A local
+/// row that the Card Writer gave up on gets the new judgment and a fresh start.
+/// A different judgment for a settled generation is an error: no row would be
 /// left for the Card Writer to apply.
 async fn enqueue_judge_request_in_tx(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
@@ -521,59 +625,41 @@ async fn enqueue_judge_request_in_tx(
 	};
 	let candidate_json = serde_json::to_value(candidate)?;
 	let payload_json = serde_json::to_value(payload)?;
+	// What the Card Writer applies. A row it gave up on takes these again.
+	let judgment: [(&str, Expr); 11] = [
+		("logical_judgment_id", Expr::value(logical_id.clone())),
+		("is_paid", Expr::value(is_paid)),
+		("receipt_key", Expr::value(receipt_key)),
+		("receipt_identity", Expr::value(receipt_identity)),
+		("retry_intent", Expr::value(retry_intent_str)),
+		("snapshot_revision", Expr::value(candidate.exec.revision)),
+		("snapshot_phase", Expr::value(candidate.exec.phase.as_str())),
+		("judge_round", Expr::value(judge_round)),
+		("goal", Expr::value(candidate.goal.clone())),
+		("candidate_snapshot", Expr::value(candidate_json)),
+		("payload", Expr::value(payload_json)),
+	];
 	let inserted = lock_order::execute_checked_insert_for(
 		tx,
 		LockResource::CardJudgeRequests,
 		LockKey::Uuid(id),
 		|insert| {
+			let key: [(&str, Expr); 9] = [
+				("id", Expr::value(id)),
+				("tenant", Expr::value(candidate.tenant.clone())),
+				("card_id", Expr::value(candidate.root)),
+				("creator_run_id", Expr::value(candidate.creator_run_id)),
+				("queue_name", Expr::value(candidate.queue_name.clone())),
+				("item_id", Expr::value(candidate.item_id.clone())),
+				("item_task_id", Expr::value(candidate.item_task_id)),
+				("item_attempt_id", Expr::value(item_attempt_id)),
+				("judge_generation", Expr::value(judge_generation)),
+			];
+			let (columns, values): (Vec<_>, Vec<_>) =
+				key.into_iter().chain(judgment.clone()).unzip();
 			insert
-				.columns(
-					[
-						"id",
-						"tenant",
-						"card_id",
-						"creator_run_id",
-						"queue_name",
-						"item_id",
-						"item_task_id",
-						"item_attempt_id",
-						"judge_generation",
-						"logical_judgment_id",
-						"is_paid",
-						"receipt_key",
-						"receipt_identity",
-						"retry_intent",
-						"snapshot_revision",
-						"snapshot_phase",
-						"judge_round",
-						"goal",
-						"candidate_snapshot",
-						"payload",
-					]
-					.map(Alias::new),
-				)
-				.values_panic([
-					Expr::value(id),
-					Expr::value(candidate.tenant.clone()),
-					Expr::value(candidate.root),
-					Expr::value(candidate.creator_run_id),
-					Expr::value(candidate.queue_name.clone()),
-					Expr::value(candidate.item_id.clone()),
-					Expr::value(candidate.item_task_id),
-					Expr::value(item_attempt_id),
-					Expr::value(judge_generation),
-					Expr::value(logical_id),
-					Expr::value(is_paid),
-					Expr::value(receipt_key),
-					Expr::value(receipt_identity),
-					Expr::value(retry_intent_str),
-					Expr::value(candidate.exec.revision),
-					Expr::value(candidate.exec.phase.as_str()),
-					Expr::value(judge_round),
-					Expr::value(candidate.goal.clone()),
-					Expr::value(candidate_json),
-					Expr::value(payload_json),
-				])
+				.columns(columns.into_iter().map(Alias::new))
+				.values_panic(values)
 				.on_conflict(
 					OnConflict::columns(
 						[
@@ -602,6 +688,12 @@ async fn enqueue_judge_request_in_tx(
 					.and(Expr::col("failed_at").is_null()),
 				Alias::new("pending"),
 			)
+			.expr_as(
+				Expr::col("failed_at")
+					.is_not_null()
+					.and(Expr::col("is_paid").eq(Expr::value(false))),
+				Alias::new("given_up"),
+			)
 			.from(Alias::new("card_judge_requests"))
 			.and_where(Expr::col("tenant").eq(Expr::value(candidate.tenant.clone())))
 			.and_where(Expr::col("item_task_id").eq(Expr::value(candidate.item_task_id)))
@@ -612,6 +704,37 @@ async fn enqueue_judge_request_in_tx(
 	.fetch_optional(tx)
 	.await?;
 	if let Some(row) = existing {
+		if row.try_get::<bool>("given_up")? {
+			let id: Uuid = row.try_get("id")?;
+			let restarted = lock_order::execute_update_for_mode(
+				tx,
+				LockResource::CardJudgeRequests,
+				vec![LockKey::Uuid(id)],
+				LockMode::NoKeyUpdate,
+				false,
+				|update| {
+					for (column, value) in judgment {
+						update.value_expr(Alias::new(column), value);
+					}
+					for column in ["failed_at", "last_error", "intervention_routed_at"] {
+						update.value_expr(Alias::new(column), Expr::cust("NULL"));
+					}
+					update
+						.value(Alias::new("attempts"), 0_i32)
+						.value(Alias::new("failures"), 0_i32)
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.and_where(Expr::col("failed_at").is_not_null())
+						.and_where(Expr::col("is_paid").eq(Expr::value(false)));
+				},
+			)
+			.await?;
+			// Another writer restarted the row first: look at its judgment.
+			return if restarted == 1 {
+				Ok(HandoffRow { id, new: true })
+			} else {
+				Err(Error::RunLockContended)
+			};
+		}
 		let same = row.try_get::<String>("logical_judgment_id")? == logical_id;
 		if same || row.try_get::<bool>("pending")? {
 			return Ok(HandoffRow {
@@ -761,11 +884,13 @@ async fn record_outcome_in_tx(
 
 /// End a dispatched generation whose next request is known never to have been
 /// sent. Nothing is unknown here, so the item may be judged again later.
+/// `call` is the model call already recorded for that request.
 async fn record_unsent(
 	f: &Federation,
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
 	snapshot: &evidence::Snapshot,
+	call: Option<&model_calls::Attempt>,
 	reason: String,
 ) -> Result<()> {
 	let outcome = RecordedOutcome::ProviderFailure(reason);
@@ -773,10 +898,13 @@ async fn record_unsent(
 		f.store
 			.control_pool
 			.atomic(scope, async |tx| {
-				if candidate.card_judge_request_exists(tx).await? {
-					return Ok(());
+				if !candidate.card_judge_request_exists(tx).await? {
+					record_outcome_in_tx(tx, candidate, snapshot, &outcome).await?;
 				}
-				record_outcome_in_tx(tx, candidate, snapshot, &outcome).await
+				if let Some(call) = call {
+					model_calls::finish_unsent(tx, call).await?;
+				}
+				Ok(())
 			})
 			.await
 	})
@@ -823,6 +951,8 @@ impl JudgeCandidate {
 		}
 	}
 
+	/// True when this generation's judgment was handed over. A local row the Card
+	/// Writer gave up on does not count: its judgment has to be handed over again.
 	async fn card_judge_request_exists(
 		&self,
 		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
@@ -841,6 +971,11 @@ impl JudgeCandidate {
 				.and_where(Expr::col("item_task_id").eq(Expr::value(self.item_task_id)))
 				.and_where(Expr::col("item_attempt_id").eq(Expr::value(attempt_id)))
 				.and_where(Expr::col("judge_generation").eq(Expr::value(generation)))
+				.and_where(
+					Expr::col("failed_at")
+						.is_null()
+						.or(Expr::col("is_paid").eq(Expr::value(true))),
+				)
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_optional(tx)
@@ -2454,7 +2589,7 @@ async fn next_judge_candidate_at(
 	now: chrono::DateTime<Utc>,
 ) -> Result<Option<JudgeCandidate>> {
 	let journal_state = &state.state;
-	let candidate_keys: Vec<(String, String, Uuid, u32)> = state
+	let candidate_keys: Vec<(String, String, Uuid, u32, bool)> = state
 		.runtime
 		.queues
 		.iter()
@@ -2484,24 +2619,24 @@ async fn next_judge_candidate_at(
 							return None;
 						}
 					}
-					if held.contains(&item_task_id)
-						|| (exec.phase == ItemPhase::JudgmentHold
-							&& queue_rt.state.running_count()
-								>= queue_rt.state.scaler.effective_limit() as usize)
-					{
+					if held.contains(&item_task_id) {
 						return None;
 					}
+					let slot_full = exec.phase == ItemPhase::JudgmentHold
+						&& queue_rt.state.running_count()
+							>= queue_rt.state.scaler.effective_limit() as usize;
 					Some((
 						queue_name.clone(),
 						item_id.clone(),
 						item_task_id,
 						rec.attempts.max(1),
+						slot_full,
 					))
 				})
 		})
 		.collect();
 
-	for (queue_name, item_id, item_task_id, attempt) in candidate_keys {
+	for (queue_name, item_id, item_task_id, attempt, slot_full) in candidate_keys {
 		let item_task = goals::task(&mut **tx, item_task_id, false).await?;
 		if item_task.status.is_terminal() {
 			continue;
@@ -2599,6 +2734,11 @@ async fn next_judge_candidate_at(
 			.current_attempt(&candidate.queue_name, &candidate.item_id)
 			.is_some_and(|a| a.judge_dispatch_state.is_some())
 		{
+			continue;
+		}
+		// Only a new judgment and its application need the slot. A dispatched one
+		// whose outcome was lost is recovered above, however full the queue is.
+		if slot_full {
 			continue;
 		}
 		return Ok(Some(candidate));
@@ -2712,7 +2852,7 @@ async fn run_item_goal_judge(
 			// The first reply was malformed and its retry was never sent.
 			// The generation is spent, but its outcome is known.
 			Ok(None) | Err(_) if index > 0 => {
-				record_unsent(f, scope, candidate, snapshot, INVALID_JUDGMENT.into()).await?;
+				record_unsent(f, scope, candidate, snapshot, None, INVALID_JUDGMENT.into()).await?;
 				return Err(Error::Invalid(INVALID_JUDGMENT.into()));
 			}
 			Ok(None) => return Ok(Some(Decision::Changed)),
@@ -2721,7 +2861,15 @@ async fn run_item_goal_judge(
 		let provider = match provider(&prepared) {
 			Ok(provider) => provider,
 			Err(error) => {
-				record_unsent(f, scope, candidate, snapshot, error.to_string()).await?;
+				record_unsent(
+					f,
+					&prepared.scope,
+					candidate,
+					snapshot,
+					Some(&prepared.receipt),
+					error.to_string(),
+				)
+				.await?;
 				return Err(error);
 			}
 		};
@@ -3890,17 +4038,35 @@ pub(crate) async fn apply_next_card_judge_request(
 	card: Uuid,
 	deferred: &BTreeSet<Uuid>,
 ) -> Result<JudgeStepOutcome> {
-	let discovered = {
+	let (discovered, closed) = {
 		let mut tx = f.store.pool.begin(scope).await?;
 		let next = discover_oldest_judge_request(&mut *tx, card, deferred).await?;
+		let closed = next.is_some() && card_closed(&mut *tx, card, false).await?;
 		tx.commit().await?;
-		next
+		(next, closed)
 	};
 	let Some(discovered) = discovered else {
 		return Ok(JudgeStepOutcome::Idle);
 	};
 	let request_id = discovered.id;
 	let is_paid = discovered.is_paid;
+	if closed {
+		return Ok(
+			match discard_judge_request(f, scope, card, &discovered).await {
+				Ok(true) => JudgeStepOutcome::Applied { thread: None },
+				Ok(false) => JudgeStepOutcome::Failed {
+					request_id,
+					is_paid,
+					error: Error::RunLockContended,
+				},
+				Err(error) => JudgeStepOutcome::Failed {
+					request_id,
+					is_paid,
+					error,
+				},
+			},
+		);
+	}
 	let candidate: JudgeCandidate =
 		match serde_json::from_value(discovered.candidate_snapshot.clone()) {
 			Ok(candidate) => candidate,
@@ -3943,7 +4109,8 @@ pub(crate) async fn apply_next_card_judge_request(
 		let result: Result<JudgeStepOutcome> = crate::database::native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
 			let Some(mut state) = lock_and_load_state(&mut access, card, false).await? else {
-				return Ok(JudgeStepOutcome::Idle);
+				// The Card closed since it was discovered; the next step discards.
+				return Err(Error::RunLockContended);
 			};
 			let Some(current_oldest) =
 				discover_oldest_judge_request(&mut **access.tx, card, deferred).await?

@@ -1072,3 +1072,324 @@ async fn paid_failed_at_after_give_up_is_retained_and_routed_to_intervention(
 		entry.content.contains("Intervention required") && entry.content.contains(&receipt_key)
 	}));
 }
+
+/// The Card Writer gave up on a local judgment. Deciding it again restarts its
+/// row, which would otherwise count as handed over and never be applied.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_failed_local_judgment_is_handed_over_again(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Verify output.")).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	let hold = Decision::Hold(CONTEXT_OVERFLOW_HOLD);
+	let failed = enqueue_judge_request_in_tx(
+		&mut **access.tx,
+		&candidate,
+		&JudgeRequestPayload::for_decision(&hold, None),
+		false,
+		RetryIntent::CrashOrContentionRecovery,
+	)
+	.await
+	.unwrap();
+	lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		LockResource::CardJudgeRequests,
+		vec![LockKey::Uuid(failed.id)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value(Alias::new("failures"), 3_i32)
+				.value_expr(Alias::new("failed_at"), Expr::current_timestamp())
+				.and_where(Expr::col("id").eq(Expr::value(failed.id)));
+		},
+	)
+	.await
+	.unwrap();
+	access.finish(Ok(())).await.unwrap();
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+
+	assert!(
+		hand_off_undispatched(&fed, &scope, &candidate, &hold, None)
+			.await
+			.unwrap()
+	);
+	let waiting = only_request(&fed.store, &scope, candidate.item_task_id)
+		.await
+		.unwrap();
+	assert!(!waiting.failed && !waiting.applied);
+	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	let exec = first_execution(&fed.store, &scope, card).await;
+	assert_eq!(exec.phase, ItemPhase::JudgmentHold);
+	assert!(exec.judge_until.is_none());
+}
+
+/// A held item is judged again while the queue is full. If its outcome is lost,
+/// the Conductor still has to hear of it.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_full_queue_does_not_hide_a_lost_outcome(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		second_task,
+		mut access,
+		mut saved,
+	} = two_items_ready_for_judgment(&database).await;
+	saved
+		.change_in(
+			&fed.store,
+			&mut **access.tx,
+			JournalChange::JudgmentHold {
+				queue: "pages".into(),
+				item: "p1".into(),
+				task: first,
+				held: true,
+			},
+			"park-p1".into(),
+		)
+		.await
+		.unwrap();
+	sync_queue(&mut saved, "pages").unwrap();
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	assert_eq!(candidate.item_task_id, first);
+	candidate
+		.fence(&mut **access.tx, Dispatch::Started)
+		.await
+		.unwrap();
+	saved
+		.change(
+			&mut **access.tx,
+			JournalChange::LimitChanged {
+				queue: "pages".into(),
+				limit: Some(1),
+			},
+			"cap-one".into(),
+		)
+		.await
+		.unwrap();
+	access.finish(Ok(())).await.unwrap();
+
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	let mut state = super::super::super::super::journal::read(&mut *tx, card)
+		.await
+		.unwrap()
+		.unwrap();
+	let next = next_judge_candidate_at(
+		&mut tx,
+		&mut state,
+		creator,
+		card,
+		&BTreeSet::from([second_task]),
+		Utc::now() + chrono::Duration::minutes(6),
+	)
+	.await
+	.unwrap();
+	assert!(next.is_none(), "the queue has no slot for another judgment");
+	tx.commit().await.unwrap();
+	let lost = only_request(&fed.store, &scope, first).await.unwrap();
+	assert!(lost.is_paid && lost.failed && !lost.routed);
+}
+
+/// A provider that cannot be built was never called, and its recorded model
+/// call ends with the judgment instead of expiring as a lost one.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unsent_judgment_ends_its_model_call(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let goal = "Verify the page.";
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some(goal)).await;
+	seed_creator_stint(&mut access, creator).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	access.finish(Ok(())).await.unwrap();
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	let snapshot = evidence::collect(&fed, &scope, &candidate, false)
+		.await
+		.unwrap();
+	let refused = run_item_goal_judge(&fed, &scope, &candidate, goal, &snapshot, false, &|_| {
+		Err(Error::Invalid("no such provider".into()))
+	})
+	.await;
+	assert!(refused.is_err());
+
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	let outcomes: Vec<String> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("outcome"))
+			.from(Alias::new("inference_usage"))
+			.and_where(
+				Expr::col("attempt_id").eq(Expr::value(judge_attempt_identity(&candidate, 0).1)),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await
+	.unwrap();
+	tx.rollback().await.unwrap();
+	assert_eq!(outcomes, ["rejected"]);
+	let request = only_request(&fed.store, &scope, candidate.item_task_id)
+		.await
+		.unwrap();
+	assert!(request.is_paid && !request.failed && !request.applied);
+}
+
+/// More notices than one turn may try wait for an ending Conductor. The one
+/// behind them, whose item ended, is still reached.
+#[rstest::rstest]
+#[tokio::test]
+async fn waiting_interventions_do_not_hide_the_ones_behind_them(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		second_task,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Verify output.")).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	access.finish(Ok(())).await.unwrap();
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	cancel_task_for_test(&fed.store, &scope, second_task).await;
+	let mut ending = fed.store.pool.begin(&scope).await.unwrap();
+	native::query(
+		&Query::update()
+			.table(Alias::new("task_executions"))
+			.value_expr(
+				Alias::new("causes"),
+				Expr::cust(
+					r#"jsonb_set(causes, '{current_wait}', '{"kind":"settle","detail":"Ending"}'::jsonb)"#,
+				),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(creator)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *ending)
+	.await
+	.unwrap();
+	ending.commit().await.unwrap();
+	// One transaction each, so that they failed in this order.
+	for turn in 0..20 {
+		let mut lost = candidate.clone();
+		lost.exec.judge_generation += turn;
+		if turn == 19 {
+			lost.item_task_id = second_task;
+		}
+		let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+		retain_unknown_outcome(&mut *tx, &lost).await.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	let behind = only_request(&fed.store, &scope, second_task).await.unwrap();
+	assert!(
+		!behind.routed,
+		"one turn tries a bounded number of requests"
+	);
+	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	let behind = only_request(&fed.store, &scope, second_task).await.unwrap();
+	assert!(behind.routed);
+}
+
+/// A judgment for a Card that closed is discarded, and its row says so.
+#[rstest::rstest]
+#[case::paid(true)]
+#[case::local(false)]
+#[tokio::test]
+async fn a_closed_card_discards_its_waiting_judgment(
+	#[future] database: DatabaseFixture,
+	#[case] paid: bool,
+) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Verify output.")).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	enqueue_judge_request_in_tx(
+		&mut **access.tx,
+		&candidate,
+		&JudgeRequestPayload::for_decision(&Decision::Hold(READ_HOLD), None),
+		paid,
+		RetryIntent::CrashOrContentionRecovery,
+	)
+	.await
+	.unwrap();
+	access.finish(Ok(())).await.unwrap();
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	lock_order::execute_update_for_mode(
+		&mut *tx,
+		LockResource::Threads,
+		vec![LockKey::Uuid(card)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new("closed_at"), Expr::current_timestamp())
+				.and_where(Expr::col("id").eq(Expr::value(card)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	let request = only_request(&fed.store, &scope, candidate.item_task_id)
+		.await
+		.unwrap();
+	assert!(request.failed && request.routed && !request.applied);
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	let reason: Option<String> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("last_error"))
+			.from(Alias::new("card_judge_requests"))
+			.and_where(Expr::col("item_task_id").eq(Expr::value(candidate.item_task_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.rollback().await.unwrap();
+	assert_eq!(reason.as_deref(), Some(CARD_CLOSED));
+	assert_eq!(
+		first_execution(&fed.store, &scope, card).await.phase,
+		ItemPhase::ReadyToJudge
+	);
+	assert!(
+		!fed.store
+			.run_inputs(&scope, creator)
+			.await
+			.unwrap()
+			.iter()
+			.any(|entry| entry.content.contains("Intervention required"))
+	);
+}
