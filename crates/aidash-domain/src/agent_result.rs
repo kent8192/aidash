@@ -16,7 +16,7 @@ mod transport;
 mod untyped;
 
 pub use explanation::{AgentCode, Explain, Explanation, Means, Quote, QuoteAuthor, SameCall};
-pub use recorded::Recorded;
+pub use recorded::{Recorded, add_notice, restate};
 pub use statement::{
 	ActionName, Detail, FieldName, PathDetail, Statement, StaticText, ToolName, check_template,
 };

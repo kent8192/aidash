@@ -1,8 +1,9 @@
 //! Reading a stored result back.
 
-use super::AgentStatus;
+use super::{AgentStatus, REPORTED_WAIT, Statement, untyped::UNTYPED_CODE};
 use serde::Deserialize;
 use serde_json::Value;
+use std::time::Duration;
 
 /// What a reader may ask of a stored result. It cannot be turned back into an
 /// [`Explanation`](super::Explanation), so stored text never becomes a
@@ -40,5 +41,47 @@ impl<'a> Recorded<'a> {
 
 	pub fn code(self) -> Option<&'a str> {
 		self.code
+	}
+
+	/// The code the repeat guard compares, as [`AgentResult::repeat_code`] gives it before
+	/// the result is stored.
+	///
+	/// [`AgentResult::repeat_code`]: super::AgentResult::repeat_code
+	pub fn repeat_code(self) -> Option<&'a str> {
+		match self.status {
+			AgentStatus::Rejected => self.code.filter(|code| *code != UNTYPED_CODE.as_str()),
+			AgentStatus::Done
+			| AgentStatus::Waiting
+			| AgentStatus::Failed
+			| AgentStatus::Uncertain => None,
+		}
+	}
+}
+
+/// State again how a stored success stands: whether its call still waits, and for how long it
+/// did. An error stays what it is, and a value that is not an Agent result is left alone.
+pub fn restate(envelope: &mut Value, waiting: bool, waited: Duration) {
+	let Some(status) = Recorded::read(envelope).map(Recorded::status) else {
+		return;
+	};
+	let Some(fields) = envelope.as_object_mut() else {
+		return;
+	};
+	match status {
+		AgentStatus::Done | AgentStatus::Waiting => {
+			let status = if waiting { "waiting" } else { "done" };
+			fields.insert("status".into(), status.into());
+		}
+		AgentStatus::Rejected | AgentStatus::Failed | AgentStatus::Uncertain => {}
+	}
+	if waited >= REPORTED_WAIT {
+		fields.insert("waited_seconds".into(), waited.as_secs().into());
+	}
+}
+
+/// Put what Aidash says about the Run beside a stored result.
+pub fn add_notice(envelope: &mut Value, notice: Statement) {
+	if let Some(fields) = envelope.as_object_mut() {
+		fields.insert("notice".into(), notice.as_str().into());
 	}
 }

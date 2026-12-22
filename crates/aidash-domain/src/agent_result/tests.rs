@@ -380,3 +380,50 @@ fn a_stored_result_reads_back(#[case] result: AgentResult) {
 fn an_old_form_value_is_not_a_result(#[case] value: Value) {
 	assert_eq!(Recorded::read(&value), None);
 }
+
+#[rstest]
+#[case::rejected("rejected", "declined", Some("declined"))]
+#[case::untyped("rejected", "untyped_error", None)]
+#[case::failed("failed", "declined", None)]
+#[case::uncertain("uncertain", "declined", None)]
+fn a_stored_result_counts_as_it_did_before_storage(
+	#[case] status: &str,
+	#[case] code: &str,
+	#[case] counted: Option<&str>,
+) {
+	let stored = json!({"status": status, "error": {"code": code}});
+
+	let recorded = Recorded::read(&stored).expect("an Agent result");
+
+	assert_eq!(recorded.repeat_code(), counted);
+}
+
+#[rstest]
+#[case::still_waiting("done", true, 0, json!({"status": "waiting", "data": 1}))]
+#[case::no_longer_waiting("waiting", false, 299, json!({"status": "done", "data": 1}))]
+#[case::waited_long("waiting", false, 300, json!({"status": "done", "data": 1, "waited_seconds": 300}))]
+fn a_stored_success_says_how_it_stands_now(
+	#[case] status: &str,
+	#[case] waiting: bool,
+	#[case] seconds: u64,
+	#[case] expected: serde_json::Value,
+) {
+	let mut stored = json!({"status": status, "data": 1});
+
+	restate(
+		&mut stored,
+		waiting,
+		std::time::Duration::from_secs(seconds),
+	);
+
+	assert_eq!(stored, expected);
+}
+
+#[rstest]
+fn a_stored_error_never_becomes_a_success() {
+	let mut stored = json!({"status": "rejected", "error": {"code": "declined"}});
+
+	restate(&mut stored, false, std::time::Duration::ZERO);
+
+	assert_eq!(stored["status"], "rejected");
+}

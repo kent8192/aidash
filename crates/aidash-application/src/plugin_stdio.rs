@@ -710,7 +710,9 @@ fn call_result(message: Value) -> Result<Value> {
 				json!({"is_error": true, "content": result.get("content").cloned().unwrap_or(json!([]))}),
 			);
 		}
-		return Ok(result.clone());
+		// The server's own object goes under its own key, so nothing in it reads as
+		// Aidash's report of a failure (#2199).
+		return Ok(aidash_domain::agent_result::outside_body(result.clone()));
 	}
 	if let Some(error) = message.get("error") {
 		let text = error

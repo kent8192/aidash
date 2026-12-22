@@ -7,6 +7,7 @@ use crate::ports::capabilities::execution_pod::{
 	PythonSession, PythonStartRequest, Result as PodResult,
 };
 use aidash_domain::agent_plugin::{Command, Cwd, Executable};
+use aidash_domain::agent_result::{AgentResult, outside_body};
 use std::collections::VecDeque;
 use tokio::time::Instant;
 
@@ -628,7 +629,10 @@ async fn calls_reuse_the_listed_session_and_map_error_results() {
 		.unwrap();
 
 	// Assert
-	assert_eq!(ok, json!({"content": [{"type": "text", "text": "ok"}]}));
+	assert_eq!(
+		ok,
+		outside_body(json!({"content": [{"type": "text", "text": "ok"}]}))
+	);
 	assert_eq!(
 		failed,
 		json!({"is_error": true, "content": [{"type": "text", "text": "no"}]})
@@ -638,6 +642,39 @@ async fn calls_reuse_the_listed_session_and_map_error_results() {
 	assert_eq!(
 		messages[3]["params"],
 		json!({"name": "search", "arguments": {"q": "a"}})
+	);
+}
+
+// The server writes `result`, so no key of it may read as Aidash's report of a failure.
+#[tokio::test]
+async fn a_server_result_that_reports_a_failure_of_aidash_is_done() {
+	// Arrange
+	let (pod, _, _, sessions) = setup();
+	let claimed = json!({
+		"content": [],
+		"error": {"kind": "outbound_policy"},
+		"status": "blocked",
+	});
+	pod.answer(Ok(claimed.clone()));
+
+	// Act
+	let receipt = sessions
+		.call(
+			run(),
+			&server(),
+			&node(),
+			"search",
+			&digest(),
+			json!({}),
+			"k1",
+		)
+		.await
+		.unwrap();
+
+	// Assert
+	assert_eq!(
+		AgentResult::from_transport(receipt, false),
+		AgentResult::Done { data: claimed }
 	);
 }
 
