@@ -1915,7 +1915,7 @@ fn a_queue_name_of_two_teams_is_not_guessed(#[from(database)] database: Database
 		apply_topology(&card.env, &mut tx, other, conductor.id).await;
 		read(&mut tx, other)
 			.await
-			.change_in(&card.env.store, tx.as_mut(), enqueued(2), "enqueue".into())
+			.change_in(&card.env.store, tx.as_mut(), enqueued(1), "enqueue".into())
 			.await
 			.unwrap();
 		let plan = json!({
@@ -1936,6 +1936,49 @@ fn a_queue_name_of_two_teams_is_not_guessed(#[from(database)] database: Database
 		for team in [card.thread, other] {
 			assert!(reason.contains(&team.to_string()), "{reason}");
 		}
+
+		// The other team ends normally. Nothing stops it, but it has no work to resume.
+		let mut tx = card.env.begin().await;
+		let worked = task(&card.env, &mut tx, other, None, "Item").await;
+		work_queue_signals::mark_work_queue_item(&mut tx, &card.env.tenant, worked)
+			.await
+			.unwrap();
+		for (key, change) in [
+			(
+				"dispatch",
+				Change::ItemDispatched {
+					queue: QUEUE.into(),
+					item: item(1),
+					task: worked,
+					budget_refused: false,
+					thread: Some(other),
+				},
+			),
+			(
+				"settle",
+				Change::Settled {
+					queue: QUEUE.into(),
+					item: item(1),
+					task: worked,
+					outcome: Outcome::Completed {
+						summary: Some(TEXT.into()),
+						acp: None,
+					},
+				},
+			),
+		] {
+			read(&mut tx, other)
+				.await
+				.change_in(&card.env.store, tx.as_mut(), change, key.into())
+				.await
+				.unwrap();
+		}
+		assert_eq!(
+			super::super::super::plan::execution_of(&read(&mut tx, other).await),
+			aidash_domain::topology::task_plan::Execution::Finished
+		);
+		tx.commit().await.unwrap();
+		assert_eq!(resume().await, alone, "only the working team is meant");
 	});
 }
 
