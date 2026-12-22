@@ -171,6 +171,7 @@ mod card_wide {
 		ConductorRequestKind, ConductorSeat, ItemScope, JournalLink, LedgerCommand, OpenRequest,
 		Reply, RequestOrigin,
 	};
+	use crate::external_agent::ProfileHoldKind;
 	use crate::run_state::{HumanWaitKind, TimerWaitKind};
 	use crate::topology::work_queue::execution::ItemSource;
 	use chrono::{TimeZone, Utc};
@@ -545,6 +546,12 @@ mod card_wide {
 				intervention: intervention::Kind::ManualPause,
 			}),
 			ProgressOwner::Resolver(WaitResolverSummary::TenantDeletion),
+			ProgressOwner::Resolver(WaitResolverSummary::ProfileHold {
+				hold: ProfileHoldKind::SignIn,
+			}),
+			ProgressOwner::Resolver(WaitResolverSummary::ProfileHold {
+				hold: ProfileHoldKind::AllowanceOutage,
+			}),
 			ProgressOwner::Resolver(WaitResolverSummary::CardSettle),
 			ProgressOwner::HostDelivery,
 			ProgressOwner::Resolver(WaitResolverSummary::DutyObservation { wake_at: at() }),

@@ -136,7 +136,9 @@ fn resolver_standing(summary: &WaitResolverSummary) -> Standing {
 		| WaitResolverSummary::CardSettle
 		| WaitResolverSummary::Intervention { .. }
 		| WaitResolverSummary::IdentityAutoRecovery { .. }
-		| WaitResolverSummary::TenantDeletion => Standing::Proves,
+		| WaitResolverSummary::TenantDeletion
+		// A person ends a sign-in or a missing key, a reset ends an outage.
+		| WaitResolverSummary::ProfileHold { .. } => Standing::Proves,
 		// A task_wait (the 1-hour ceiling included) or Task Plan dependencies:
 		// woken only by what it waits on. A Run parked for a decided reply is
 		// the same: its own claim is no proof, the ledger's delivery is

@@ -5,8 +5,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0324_settle_wait_state", "execution")
-		.add_dependency("execution", "0323_task_settlements")
+	Migration::new("0326_settle_wait_state", "execution")
+		.add_dependency("execution", "0325_external_agent_profile_holds_state")
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
 			table: "settle_requests".into(),
@@ -16,7 +16,7 @@ pub(super) fn migration() -> Migration {
 			mysql_options: None,
 		})
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0324_settle_wait_state.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0324_settle_wait_state.sql").into()),
+			sql: include_str!("sql/forward/0326_settle_wait_state.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0326_settle_wait_state.sql").into()),
 		})
 }

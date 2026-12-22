@@ -138,6 +138,36 @@ pub(crate) async fn admit(
 	.await
 	.map_err(Into::into)
 }
+pub(crate) async fn prepare_external_admission(
+	store: &Store,
+	access: &mut Access,
+	task: &Task,
+) -> Result<Option<Uuid>> {
+	application::prepare_external_admission(
+		&mut crate::bootstrap::session_scope(Some(store), access),
+		task,
+	)
+	.await
+	.map_err(Into::into)
+}
+pub(crate) async fn admit_external(
+	store: &Store,
+	access: &mut Access,
+	task: &Task,
+	run_id: Uuid,
+	thread: Option<Uuid>,
+	agent_id: &str,
+) -> Result<()> {
+	application::admit_external(
+		&mut crate::bootstrap::session_scope(Some(store), access),
+		task,
+		run_id,
+		thread,
+		agent_id,
+	)
+	.await
+	.map_err(Into::into)
+}
 pub(crate) async fn initialize(
 	store: &Store,
 	access: &mut Access,

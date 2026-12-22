@@ -12,6 +12,7 @@ use crate::{
 		ConductorRequestId, ConductorRequestKind, ConductorRequestLedger, ConductorSeat,
 		JournalLink, LedgerCommand, OpenRequest, Reply, RequestOrigin,
 	},
+	external_agent::ProfileHoldKind,
 	intervention,
 	run_state::{
 		HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner, TimerWaitKind, WaitResolverSummary,
@@ -83,6 +84,7 @@ enum Owner {
 	Outage,
 	Retry,
 	Allowance,
+	ProfileHold,
 	Intervention,
 	AutoRecovery,
 	Deletion,
@@ -102,7 +104,7 @@ enum Owner {
 	Missing,
 }
 
-const OWNERS: [Owner; 25] = [
+const OWNERS: [Owner; 26] = [
 	Owner::Runnable,
 	Owner::Dispatch,
 	Owner::Human,
@@ -111,6 +113,7 @@ const OWNERS: [Owner; 25] = [
 	Owner::Outage,
 	Owner::Retry,
 	Owner::Allowance,
+	Owner::ProfileHold,
 	Owner::Intervention,
 	Owner::AutoRecovery,
 	Owner::Deletion,
@@ -189,6 +192,7 @@ fn class(owner: Owner) -> Class {
 		| Owner::Outage
 		| Owner::Retry
 		| Owner::Allowance
+		| Owner::ProfileHold
 		| Owner::Intervention
 		| Owner::AutoRecovery
 		| Owner::Deletion
@@ -485,6 +489,9 @@ fn progress_owner(owner: Owner) -> ProgressOwner {
 		Owner::Outage => timer(TimerWaitKind::Outage),
 		Owner::Retry => timer(TimerWaitKind::Retry),
 		Owner::Allowance => timer(TimerWaitKind::ExternalAgentAllowance),
+		Owner::ProfileHold => resolver(Summary::ProfileHold {
+			hold: ProfileHoldKind::SignIn,
+		}),
 		Owner::Intervention => resolver(Summary::Intervention {
 			intervention: intervention::Kind::ManualPause,
 		}),

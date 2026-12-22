@@ -16,7 +16,7 @@
 
 use super::super::{Access, Error, Federation, Result, Saved, journal, recipient_subjects, teams};
 use super::{
-	ItemParticipant, ItemParticipantStatus, OpenRequest, OpenRequestKind, notify_run_caused,
+	ItemParticipant, ItemParticipantStatus, OpenRequest, OpenRequestKind, files, notify_run_caused,
 };
 use crate::apps::execution::models::RunInput;
 use crate::apps::identity::models::AuthorizationRunRead;
@@ -27,7 +27,10 @@ use crate::database::Record as _;
 use crate::database::native;
 use crate::store::Store;
 use aidash_domain::Run;
-use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
+use aidash_domain::run_input::{
+	EXTERNAL_ASK_AGAIN_KEY as REDELIVER_KEY_PART, EXTERNAL_ASK_KEY,
+	EXTERNAL_ASK_REMINDER_KEY as REMINDER_KEY_PART, TEAM_NOTICE_PREFIX,
+};
 use aidash_domain::topology::work_queue::QueueEvent;
 use aidash_domain::topology::work_queue::delivery::EvidenceStatus;
 use reinhardt::db::backends::TransactionExecutor;
@@ -40,9 +43,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-const REMINDER_KEY_PART: &str = "wq-expert-missing-reply";
 const ENDED_KEY_PART: &str = "wq-expert-ended";
-const REDELIVER_KEY_PART: &str = "wq-expert-redeliver";
 const REFUSED_KEY_PART: &str = "wq-expert-refused";
 const OP_EXPERT_ENDED: &str = "expert_ended";
 const OP_EXPERT_REDELIVERED: &str = "expert_redelivered";
@@ -1007,7 +1008,7 @@ impl AskDelivery {
 	// The pending member journal retains the host key until Run binding.
 	pub(super) fn pending_key(&self) -> Result<String> {
 		Ok(format!(
-			"{TEAM_NOTICE_PREFIX}wq-ext-ask:v2:{}",
+			"{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_KEY}{}",
 			serde_json::to_string(self)?
 		))
 	}
@@ -1017,7 +1018,8 @@ impl AskDelivery {
 		key: &str,
 		task: Uuid,
 	) -> Result<()> {
-		if let Some(payload) = key.strip_prefix(&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:v2:")) {
+		if let Some(payload) = key.strip_prefix(&format!("{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_KEY}"))
+		{
 			let delivery: Self = serde_json::from_str(payload)?;
 			if delivery.task != task || delivery.delivery_kind != DeliveryKind::Initial {
 				return Err(Error::Forbidden);
@@ -1487,7 +1489,8 @@ async fn recheck_inner(
 			continue;
 		};
 
-		match verify_redelivery_reads(
+		// The asker wrote the files as well, so this check covers their reads too.
+		let mut check = verify_redelivery_reads(
 			access,
 			root_thread_id,
 			new_run_id,
@@ -1496,8 +1499,13 @@ async fn recheck_inner(
 			link,
 			&ask_msg,
 		)
-		.await?
+		.await?;
+		if let (RedeliveryReadCheck::Allowed, Some(exchange)) = (&check, &req.files)
+			&& !files::available(access.tx.native_mut(), exchange).await?
 		{
+			check = RedeliveryReadCheck::Refused("the files of the Ask no longer exist".into());
+		}
+		match check {
 			RedeliveryReadCheck::Allowed => {
 				let limit = MAX_NOTICE_LIMIT.max(ask_msg.content.len().saturating_add(4096));
 				RunInput::team_message(
@@ -1540,6 +1548,16 @@ async fn recheck_inner(
 					&[("message".into(), ask_msg.id)],
 				)
 				.await?;
+				if let Some(exchange) = &req.files {
+					files::deliver(
+						&f.store,
+						access.tx.native_mut(),
+						new_run_id,
+						exchange,
+						state.cause(),
+					)
+					.await?;
+				}
 				if let Some((changed, wait_update)) =
 					state.runtime.queues.get_mut(&queue_name).and_then(|q| {
 						q.update_progress(&item_id, |prog| {
@@ -1797,6 +1815,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: Some(format!("Waiting for answer from `{target}`.")),
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 		exec.open_requests.push(OpenRequest {
@@ -1807,6 +1826,7 @@ mod tests {
 			thread: "expert-link".to_owned(),
 			kind: OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		});
 		exec.push_event(
 			"ask",
@@ -1966,6 +1986,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 
@@ -2093,6 +2114,7 @@ mod tests {
 			thread: "expert-link-2".into(),
 			kind: OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		};
 		item3.participants.insert(
 			"reviewer".into(),
@@ -2105,6 +2127,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: Some("Waiting".into()),
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 		item3.open_requests.push(req_3b);

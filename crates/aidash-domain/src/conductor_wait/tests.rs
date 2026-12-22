@@ -5,6 +5,7 @@ use crate::{
 		ConductorRequestId, ConductorRequestKind, ConductorRequestLedger, ConductorSeat,
 		JournalLink, LedgerCommand, OpenRequest, RecipientSeat, Reply, RequestOrigin,
 	},
+	external_agent::ProfileHoldKind,
 	intervention,
 	run_state::{
 		HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner, TimerWaitKind, WaitResolver,
@@ -378,6 +379,9 @@ fn external_resolvers_permit_without_any_runnable_seat() {
 			recovery: IdentityAutoRecoveryKind::AccountRecovery,
 		}),
 		ProgressOwner::Resolver(WaitResolverSummary::TenantDeletion),
+		ProgressOwner::Resolver(WaitResolverSummary::ProfileHold {
+			hold: ProfileHoldKind::AllowanceOutage,
+		}),
 		ProgressOwner::Resolver(WaitResolverSummary::CardSettle),
 		ProgressOwner::Resolver(WaitResolverSummary::DutyObservation { wake_at: at() }),
 		ProgressOwner::HumanProtectedStop,

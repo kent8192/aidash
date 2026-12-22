@@ -5,7 +5,10 @@
 //! terminate it. A `Paused` Run without a [`PauseOwner`] is unrepresentable.
 use super::{ApprovalRef, FailureTarget, RecoveryState, RunState, WaitingState};
 use crate::{
-	Error, Result, Run, RunControl, RunPhase, conductor_request::ConductorRequestId, intervention,
+	Error, Result, Run, RunControl, RunPhase,
+	conductor_request::ConductorRequestId,
+	external_agent::{ProfileHoldKind, ProfileWaitSubscription},
+	intervention,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -200,6 +203,13 @@ pub enum WaitResolver {
 	PendingConductorDelivery {
 		request_id: ConductorRequestId,
 	},
+	/// A subscription to a Coordinator-owned profile hold (ADR 0252 §6). The
+	/// hold outlives this Run, so cancelling the Run strands no other waiter.
+	ProfileHold {
+		hold_id: Uuid,
+		hold_generation: u64,
+		hold: ProfileHoldKind,
+	},
 }
 
 /// Content-free resolver projection safe for lists, WaitGraph and cross-Node views.
@@ -239,6 +249,19 @@ pub enum WaitResolverSummary {
 	TenantDeletion,
 	AwaitingConductorDecision,
 	PendingConductorDelivery,
+	ProfileHold {
+		hold: ProfileHoldKind,
+	},
+}
+
+impl From<&ProfileWaitSubscription> for WaitResolver {
+	fn from(wait: &ProfileWaitSubscription) -> Self {
+		Self::ProfileHold {
+			hold_id: wait.hold_id,
+			hold_generation: wait.hold_generation,
+			hold: wait.kind,
+		}
+	}
 }
 
 impl WaitResolver {
@@ -270,6 +293,16 @@ impl WaitResolver {
 					},
 				}
 			}
+			WaitingState::ProfileHold {
+				hold_id,
+				hold_generation,
+				hold,
+				..
+			} => Self::ProfileHold {
+				hold_id: *hold_id,
+				hold_generation: *hold_generation,
+				hold: *hold,
+			},
 			WaitingState::Human {
 				request_id,
 				answer_by,
@@ -347,20 +380,29 @@ impl WaitResolver {
 	}
 
 	/// Whether progress depends on a human or Conductor decision rather than an
-	/// automatic timer, operation, scheduled recovery loop or host delivery.
+	/// automatic timer, operation, scheduled recovery loop or host delivery. An
+	/// allowance outage ends by itself; a sign-in or a missing API key does not.
 	pub fn requires_decision(&self) -> bool {
 		match self {
 			Self::Intervention { .. }
 			| Self::HumanRequest { .. }
 			| Self::CapabilityApproval { .. }
-			| Self::AwaitingConductorDecision { .. } => true,
+			| Self::AwaitingConductorDecision { .. }
+			| Self::ProfileHold {
+				hold: ProfileHoldKind::SignIn | ProfileHoldKind::ApiKey,
+				..
+			} => true,
 			Self::Timer { .. }
 			| Self::Operation { .. }
 			| Self::ActivationWatch { .. }
 			| Self::CardSettle { .. }
 			| Self::IdentityAutoRecovery { .. }
 			| Self::TenantDeletion { .. }
-			| Self::PendingConductorDelivery { .. } => false,
+			| Self::PendingConductorDelivery { .. }
+			| Self::ProfileHold {
+				hold: ProfileHoldKind::AllowanceOutage,
+				..
+			} => false,
 		}
 	}
 
@@ -425,6 +467,7 @@ impl WaitResolver {
 				WaitResolverSummary::AwaitingConductorDecision
 			}
 			Self::PendingConductorDelivery { .. } => WaitResolverSummary::PendingConductorDelivery,
+			Self::ProfileHold { hold, .. } => WaitResolverSummary::ProfileHold { hold: *hold },
 		}
 	}
 }
@@ -450,7 +493,9 @@ impl RunActivity {
 				WaitResolver::HumanRequest { .. } | WaitResolver::CapabilityApproval { .. } => {
 					false
 				}
-				WaitResolver::Timer { .. }
+				// Another job can end it as well: a sign-in, a new key or a reset allowance.
+				WaitResolver::ProfileHold { .. }
+				| WaitResolver::Timer { .. }
 				| WaitResolver::Operation { .. }
 				| WaitResolver::ActivationWatch { .. }
 				| WaitResolver::CardSettle { .. }

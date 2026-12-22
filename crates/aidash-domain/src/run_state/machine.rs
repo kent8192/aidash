@@ -82,7 +82,22 @@ pub enum RunEventKind {
 	WaitingForOperation,
 	WaitingForApproval,
 	WaitingForToolApproval,
+	/// A delegation used up the allowance of its account. The save that starts
+	/// this wait makes the Run share the account's outage (ADR 0252).
 	WaitingForExternalAgentAllowance,
+	/// A direct External Agent seat fixed its next turn before its job is
+	/// admitted (ADR 0252 §3).
+	ExternalAgentTurnPrepared,
+	/// The seat waits for a hold of its account (ADR 0252 §6).
+	WaitingForProfileHold,
+	/// A person has to say what became of the seat's last prompt.
+	WaitingForReconciliation,
+	/// The answer is known and the seat's item has no queue slot yet.
+	WaitingForQueueSlot,
+	/// The team holds the seat's answer back for now.
+	WaitingToSend,
+	/// The seat waits out a provider's back-off.
+	WaitingForExternalAgentRetry,
 	ConnectionWaiting,
 	ConnectionRefused,
 	McpWaiting,
@@ -171,6 +186,12 @@ impl RunEventKind {
 			Self::WaitingForExternalAgentAllowance => {
 				"execution.waiting_for_external_agent_allowance"
 			}
+			Self::ExternalAgentTurnPrepared => "execution.external_agent_turn_prepared",
+			Self::WaitingForProfileHold => "execution.waiting_for_profile_hold",
+			Self::WaitingForReconciliation => "execution.waiting_for_reconciliation",
+			Self::WaitingForQueueSlot => "execution.waiting_for_queue_slot",
+			Self::WaitingToSend => "execution.waiting_to_send",
+			Self::WaitingForExternalAgentRetry => "execution.waiting_for_external_agent_retry",
 			Self::ConnectionWaiting => "execution.connection_waiting",
 			Self::ConnectionRefused => "execution.connection_refused",
 			Self::McpWaiting => "execution.mcp_waiting",

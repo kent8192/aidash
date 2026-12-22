@@ -1868,6 +1868,7 @@ async fn process_cross_queue_handoff(
 		.map(|entry| super::Notice {
 			recipient: Some(entry.clone()),
 			messages: vec![cross.summary.clone()],
+			pieces: Vec::new(),
 		})
 		.collect::<Vec<_>>();
 	let targets = super::enqueue_pass_notices(
@@ -4121,6 +4122,7 @@ mod tests {
 			model: None,
 			allowance: aidash_domain::subnodes::Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 		let spec = |id: &str| aidash_domain::topology::QueueItemSpec {
 			item_id: id.into(),
@@ -4903,6 +4905,7 @@ mod tests {
 					participant: "reader".into(),
 					task: reader_task.id,
 					run: Some(reader_run.id),
+					external_agent: None,
 				},
 				"bind-reader-p1".into(),
 				None,

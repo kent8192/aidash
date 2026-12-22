@@ -9,12 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Only references cross the Journal. Attachment reads use current access.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exchange {
 	pub source: Uuid,
 	pub thread: Uuid,
 	pub publisher: Uuid,
 	pub sender: String,
+	/// The Ask these files belong to. Its receiver must not use them for another one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub request_id: Option<String>,
 }
 
 /// Lifecycle phase of one isolated Work Queue Item internal Topology execution (ADR 0209).
@@ -92,6 +95,9 @@ pub struct ItemParticipant {
 	pub wait_reason: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role_prompt: Option<RolePrompt>,
+	/// Pinned seat snapshot when this item participant is an External Agent (ADR 0252).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +119,10 @@ pub struct OpenRequest {
 	pub kind: OpenRequestKind,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub child_task_id: Option<Uuid>,
+	/// The files sent with an Ask to a seat outside the item. A replacement Run of
+	/// that seat gets them again with the Ask, for as long as it is open.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub files: Option<Exchange>,
 }
 
 /// Cross-queue pass or corrective Back Pass staged until the local Item Tasks complete cleanly.
@@ -283,6 +293,9 @@ pub struct PendingItemNotice {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub recipient: Option<String>,
 	pub messages: Vec<String>,
+	/// As in [`Notice::pieces`](crate::topology::team::Notice::pieces).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub pieces: Vec<u64>,
 }
 
 impl ItemExecution {
@@ -554,6 +567,7 @@ mod tests {
 			thread: Uuid::new_v4(),
 			publisher: Uuid::new_v4(),
 			sender: "agent:a".into(),
+			request_id: None,
 		}
 	}
 

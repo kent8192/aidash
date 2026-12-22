@@ -226,6 +226,7 @@ pub(crate) async fn migrate_item(
 		.map(|(seat, carried)| PendingItemNotice {
 			recipient: Some(seat.clone()),
 			messages: successor_notice(revision, migration, successor_attempt, carried),
+			pieces: Vec::new(),
 		})
 		.collect();
 	let carrying: Vec<String> = seats.keys().cloned().collect();
@@ -696,6 +697,7 @@ mod tests {
 					attempts: 1,
 					wait_reason: None,
 					role_prompt: None,
+					external_agent: None,
 				},
 			);
 		}
@@ -738,6 +740,8 @@ mod tests {
 					run: Some(run),
 					status: ItemParticipantStatus::Failed,
 					wait_reason: None,
+					held_by_hold_ids: BTreeSet::new(),
+					reconciling: None,
 					ended: true,
 					waiting_for_reply: false,
 				},

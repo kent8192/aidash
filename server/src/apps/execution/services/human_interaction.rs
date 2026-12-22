@@ -195,7 +195,13 @@ pub(crate) fn answer(
 		}
 		return Err(Error::Conflict("human request already answered".into()));
 	}
-	if matches!(&run.state, crate::domain::RunState::Waiting(s) if matches!(s.as_ref(), crate::domain::WaitingState::Reconciliation { .. }))
+	if aidash_domain::external_agent::asks_reconciliation(&request.prompt) {
+		aidash_domain::external_agent::ReconciliationChoice::from_response(&response)?;
+	} else if aidash_domain::external_agent::HoldPrompt::parse(&request.prompt).is_some() {
+		if actor != "system" {
+			aidash_domain::external_agent::HoldChoice::from_response(&response)?;
+		}
+	} else if matches!(&run.state, crate::domain::RunState::Waiting(s) if matches!(s.as_ref(), crate::domain::WaitingState::Reconciliation { .. }))
 		&& response.get("result").is_none()
 	{
 		return Err(Error::Invalid(

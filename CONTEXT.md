@@ -1164,11 +1164,16 @@ The way an outside agent harness, such as Claude Code, Codex or an ACP client, h
 _Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
 
 **External harness**:
-An agent program an Aidash Agent calls to do part of its Task, such as preparing slides from a brief. The Aidash Agent decides how to use the result and remains responsible for completing the Task.
+An agent program, such as Claude Code, Codex or Antigravity, that Aidash drives over the Agent Client Protocol either through tool delegation from an Aidash Agent or directly for an External Agent Participant.
 _Avoid_: Harness Bridge, model provider
 
-**External Agent**:
-The participant in a Task's work history that performs delegated work through an External harness. A record attributed to this participant may describe a request Aidash sent or an event it received from the harness.
+**External Agent** (ADRs 0187, 0193 and 0252):
+An approved Registry definition that binds one External harness with its optional model and guidance to run directly as a Topology Participant without a wrapper Aidash model, and the work-history actor that performs work through an External harness. Each run executes in an isolated ACP Pod using either an External Agent Profile or an API-key Gateway depending on the Deployment Offering.
+_Avoid_: CLI wrapper, host agent, BYOK agent, wrapper agent
+
+**External Agent Profile** (ADR 0252):
+The Tenant-scoped boundary of one requester and one External harness that owns sign-in credentials, credential generations, coalesced sign-in or API-key holds, and shared subscription allowance outages. Runs on one profile are serialized by default. A harness with a recorded refresh-token test may instead run concurrently on isolated snapshots that never write back to the master profile. How the profile authenticates is fixed by the Deployment Offering and the harness.
+_Avoid_: harness account, ACP session, shared profile
 
 **Page Image**:
 An image of one PDF page, drawn for the Run's model when it reads that page. It stays in the Run's history like the read's other results.
@@ -1543,10 +1548,6 @@ _Avoid_: Run count, Pod count
 **Deadlock** (ADRs 0177, 0209 and 0240):
 A cycle of waits in which each party needs another in the cycle to make progress and none can proceed. It is distinct from both a valid wait backed by an external resolver and a non-cyclic wait with a missing progress owner, and can span items, shared Participants, Task Dependencies, and Conductor waits.
 _Avoid_: slow response, Back Pass, capacity wait, external approval wait
-
-**External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):
-A Registry-approved ACP harness definition (such as Claude Code, Codex, or Antigravity) that can serve directly as a Topology Participant or inside a Work Queue. Each run executes in an isolated ACP Pod using a snapshot of the requester's signed-in profile and respects subscription allowance waits.
-_Avoid_: CLI wrapper, host agent, BYOK agent
 
 **Entry Point** (from stage 1):
 A Participant of a Subnode that receives work from the Conductor. All Entry Points of a Subnode receive their work at the same time.

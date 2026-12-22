@@ -74,6 +74,8 @@ pub fn summarize_queue_items(
 			}
 			QueueItemStatus::Running => counts.running += 1,
 			QueueItemStatus::Pending
+			| QueueItemStatus::WaitingSignIn
+			| QueueItemStatus::WaitingApiKey
 			| QueueItemStatus::WaitingOutage
 			| QueueItemStatus::NeedsReconciliation => counts.left += 1,
 		}
@@ -177,6 +179,10 @@ pub fn current_state_from_queue_item(status: QueueItemStatus) -> CurrentWorkStat
 		QueueItemStatus::Pending
 		| QueueItemStatus::WaitingOutage
 		| QueueItemStatus::NeedsReconciliation => CurrentWorkState::WaitingOnSystem,
+		// Only a person can sign in to an external account or give its key.
+		QueueItemStatus::WaitingSignIn | QueueItemStatus::WaitingApiKey => {
+			CurrentWorkState::WaitingOnPerson
+		}
 		QueueItemStatus::Running => CurrentWorkState::Running,
 		QueueItemStatus::Completed => CurrentWorkState::Completed,
 		QueueItemStatus::Failed | QueueItemStatus::FoldConflict => CurrentWorkState::Failed,

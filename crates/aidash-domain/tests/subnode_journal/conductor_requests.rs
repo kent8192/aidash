@@ -772,6 +772,7 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 		thread: "d-c".into(),
 		kind: OpenRequestKind::ExternalMember,
 		child_task_id: None,
+		files: None,
 	});
 	let revision = state.revision;
 	events.push(accept(
@@ -899,6 +900,7 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 			participant: "d".into(),
 			task: Uuid::from_u128(0x5ee),
 			run: None,
+			external_agent: None,
 		},
 	));
 	let exec = &state.queues["q"].executions["0"];
@@ -985,6 +987,7 @@ fn a_send_hold_inside_one_item_leaves_the_same_seat_of_another_item_free() {
 				participant: "d".into(),
 				task: seat(number),
 				run: Some(Uuid::from_u128(seat(number).as_u128() + 1)),
+				external_agent: None,
 			},
 		));
 	}

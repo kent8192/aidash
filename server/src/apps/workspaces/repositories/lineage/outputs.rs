@@ -13,7 +13,7 @@ use crate::{
 	Result,
 	apps::{
 		execution::repositories::settlement::terminal::attempt_in,
-		workspaces::{models::ChannelAttachment, repositories::scratch},
+		workspaces::models::ChannelAttachment,
 	},
 	database::{native, query_as},
 };
@@ -32,6 +32,16 @@ use reinhardt::query::{
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// A Space Base as a Task Layer took it: with the files that Folds had published up
+/// to a position in the lineage log.
+#[derive(
+	Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub(crate) struct SpaceBaseAt {
+	pub space_id: Uuid,
+	pub seq: i64,
+}
+
 /// The file a Drive file was published from. The publisher names it; nothing is
 /// worked out from similar paths or equal content.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +51,8 @@ pub(crate) enum Source {
 		path: String,
 		digest: String,
 		bytes: Option<u64>,
+		/// As in [`Place::Sandbox`].
+		unchanged_in: Option<SpaceBaseAt>,
 	},
 	/// A Thread Attachment. Its row names its Deliverable.
 	Attachment(Uuid),
@@ -64,12 +76,18 @@ pub(crate) enum Place {
 	SpaceBase {
 		space_id: Uuid,
 		path: String,
+		/// As in [`Self::Sandbox`], when the Task wrote the content that was there.
+		unchanged_in: Option<SpaceBaseAt>,
 	},
 	/// A file of the Task's sandbox: the one its layer or its Space Base has at
 	/// `path`. `attached` is the Thread and the Attachment it was copied to.
 	Sandbox {
 		path: String,
 		attached: Option<(Uuid, Uuid)>,
+		/// The Space Base the Task started from, when its own layer left the file as
+		/// it is there. The host compares the two; equal content of any other time
+		/// is another file.
+		unchanged_in: Option<SpaceBaseAt>,
 	},
 	/// A Thread Attachment that no Task took from its sandbox.
 	Attachment {
@@ -111,27 +129,37 @@ impl Output {
 		}
 	}
 
-	/// Whether the Task may have left this sandbox file as its Space Base has it.
-	/// A layer holds only what the Task changed.
-	fn may_be_unchanged(&self) -> bool {
-		matches!(&self.place, Place::Sandbox { .. } | Place::Drive { .. })
-			&& self.sandbox_path().is_some()
+	/// The Space Base this file still is the file of, and its path there.
+	fn unchanged_in(&self) -> Option<(SpaceBaseAt, &str)> {
+		let base = match &self.place {
+			Place::SpaceBase { unchanged_in, .. }
+			| Place::Sandbox { unchanged_in, .. }
+			| Place::Drive {
+				source: Some(Source::Sandbox { unchanged_in, .. }),
+				..
+			} => (*unchanged_in)?,
+			_ => return None,
+		};
+		Some((base, self.sandbox_path()?))
 	}
 
 	/// The sandbox file a merge changed before this Drive file was committed.
 	fn merged_from(&self) -> Option<Self> {
 		match &self.place {
 			Place::Drive {
-				source: Some(Source::Sandbox {
-					path,
-					digest,
-					bytes,
-				}),
+				source:
+					Some(Source::Sandbox {
+						path,
+						digest,
+						bytes,
+						unchanged_in,
+					}),
 				..
 			} if self.digest.as_ref() != Some(digest) => Some(Self {
 				place: Place::Sandbox {
 					path: path.clone(),
 					attached: None,
+					unchanged_in: *unchanged_in,
 				},
 				digest: Some(digest.clone()),
 				bytes: *bytes,
@@ -194,8 +222,12 @@ impl Output {
 		)?)
 	}
 
-	/// The location, when the commit that made the output already fixed one.
-	fn binding(&self, produced: &ProducedDeliverable) -> Option<DeliverableBinding> {
+	/// The location, when the commit of `attempt` already fixed one.
+	fn binding(
+		&self,
+		produced: &ProducedDeliverable,
+		attempt: AttemptId,
+	) -> Option<DeliverableBinding> {
 		let deliverable_id = produced.id();
 		match &self.place {
 			Place::Drive {
@@ -205,13 +237,14 @@ impl Output {
 				..
 			} => Some(DeliverableBinding::DriveVersion {
 				deliverable_id,
+				published_by: attempt,
 				drive_id: *drive_id,
 				version: *version,
 				normalized_path: path.clone(),
 				digest: produced.digest()?.clone(),
 			}),
 			Place::TaskLayer { .. } | Place::Sandbox { attached: None, .. } => None,
-			Place::SpaceBase { space_id, path } => Some(DeliverableBinding::SpaceFile {
+			Place::SpaceBase { space_id, path, .. } => Some(DeliverableBinding::SpaceFile {
 				deliverable_id,
 				space_id: *space_id,
 				path: path.clone(),
@@ -424,20 +457,11 @@ pub(crate) async fn record_in(
 		return Ok(Vec::new());
 	};
 	let graph = load_graph_in(&mut *tx, tenant, root).await?;
-	let space = if outputs.iter().any(Output::may_be_unchanged) {
-		match scratch::thread_space_id(&mut *tx, tenant, task.thread_id).await {
-			Ok(id) => Some(id),
-			Err(crate::Error::NotFound(_)) => None,
-			Err(error) => return Err(error),
-		}
-	} else {
-		None
-	};
 	let copied: Vec<Uuid> = outputs.iter().filter_map(Output::attachment).collect();
 	let mut recorder = Recorder {
 		attempt,
 		task: task.id,
-		space,
+		base_files: base_files_in(&mut *tx, tenant, outputs).await?,
 		inputs: inputs_in(&mut *tx, tenant, root, &task, &graph).await?,
 		folded: folded_by_path(&graph, task.id),
 		attachments: attached_in(&mut *tx, &copied)
@@ -456,12 +480,80 @@ pub(crate) async fn record_in(
 	Ok(ids)
 }
 
+/// The last file that a Fold published into `space_id`, as a position in the log.
+/// Whoever holds the Space learns from it which Folds its Base rests on.
+pub(crate) async fn last_space_file_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space_id: Uuid,
+) -> Result<Option<i64>> {
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("seq"))
+			.from(Alias::new("workspace_deliverable_lineage_events"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("event_kind").eq(Expr::value(KIND_BINDING)))
+			.and_where(Expr::cust("payload->>'stage'").eq(Expr::value("space_file")))
+			.and_where(Expr::cust("payload->>'space_id'").eq(Expr::value(space_id.to_string())))
+			.order_by(Alias::new("seq"), reinhardt::query::Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await
+}
+
+/// For each file that a Task left as its Space Base has it, the binding of the last
+/// Fold that wrote its path before the Task took that Base.
+async fn base_files_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	outputs: &[Output],
+) -> Result<BTreeMap<(SpaceBaseAt, String), DeliverableBinding>> {
+	let sources: Vec<Output> = outputs.iter().filter_map(Output::merged_from).collect();
+	let mut wanted: BTreeMap<SpaceBaseAt, BTreeSet<&str>> = BTreeMap::new();
+	for (base, path) in outputs
+		.iter()
+		.chain(&sources)
+		.filter_map(Output::unchanged_in)
+	{
+		wanted.entry(base).or_default().insert(path);
+	}
+	let mut files = BTreeMap::new();
+	for (base, paths) in wanted {
+		let written: Vec<serde_json::Value> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("payload"))
+				.from(Alias::new("workspace_deliverable_lineage_events"))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.and_where(Expr::col("event_kind").eq(Expr::value(KIND_BINDING)))
+				.and_where(Expr::cust("payload->>'stage'").eq(Expr::value("space_file")))
+				.and_where(
+					Expr::cust("payload->>'space_id'").eq(Expr::value(base.space_id.to_string())),
+				)
+				.and_where(Expr::cust("payload->>'path'").is_in(paths.into_iter().map(Expr::value)))
+				.and_where(Expr::col("seq").lte(Expr::value(base.seq)))
+				.order_by(Alias::new("seq"), reinhardt::query::Order::Asc)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut *tx)
+		.await?;
+		for binding in written {
+			let binding: DeliverableBinding = serde_json::from_value(binding)?;
+			if let DeliverableBinding::SpaceFile { path, .. } = &binding {
+				files.insert((base, path.clone()), binding);
+			}
+		}
+	}
+	Ok(files)
+}
+
 /// The outputs of one attempt on their way into the log.
 struct Recorder {
 	attempt: AttemptId,
 	task: Uuid,
-	/// The Space whose Base the Task's sandbox shows.
-	space: Option<Uuid>,
+	/// See [`base_files_in`].
+	base_files: BTreeMap<(SpaceBaseAt, String), DeliverableBinding>,
 	inputs: BTreeSet<DeliverableId>,
 	folded: BTreeMap<String, Vec<DeliverableId>>,
 	/// The Deliverables that the rows of the copied Attachments name.
@@ -487,16 +579,14 @@ impl Recorder {
 			.copied()
 			.collect();
 		let id = output.id(self.attempt)?;
-		let mut unchanged = BTreeSet::new();
 		let known = if self.graph.produced().contains_key(&id) {
 			Some(id)
 		} else if let Some(named) = self.named_by_attachment(output) {
 			Some(named)
+		} else if from_children.is_empty() {
+			self.base_file(output)
 		} else {
-			if from_children.is_empty() {
-				unchanged = self.base_files(output);
-			}
-			unchanged.first().copied().filter(|_| unchanged.len() == 1)
+			None
 		};
 		if let Some(known) = known {
 			let made = self.graph.produced()[&known].clone();
@@ -527,8 +617,6 @@ impl Recorder {
 		let mut from = self.inputs.clone();
 		from.extend(from_children);
 		from.extend(source);
-		// Several Tasks put this content there: it is wrong when one of theirs is.
-		from.extend(unchanged);
 		if !from.is_empty() {
 			self.graph.record_derivation(id, from.clone())?;
 			self.derived(id, from)?;
@@ -543,34 +631,21 @@ impl Recorder {
 		(made.digest().map(Sha256Digest::as_str) == output.digest.as_deref()).then_some(named)
 	}
 
-	/// The files that were folded to exactly this path of the Space Base with this
-	/// content. The Task left the file as it was, or it would have other content.
-	fn base_files(&self, output: &Output) -> BTreeSet<DeliverableId> {
-		let (Some(space), Some(path), true) =
-			(self.space, output.sandbox_path(), output.may_be_unchanged())
-		else {
-			return BTreeSet::new();
-		};
-		self.graph
+	/// The file of the Space Base that the Task left as it was. One that another
+	/// Card published is none of this log.
+	fn base_file(&self, output: &Output) -> Option<DeliverableId> {
+		let (base, path) = output.unchanged_in()?;
+		let binding = self.base_files.get(&(base, path.to_owned()))?;
+		let known = self
+			.graph
 			.produced()
-			.keys()
-			.copied()
-			.filter(|id| {
-				self.graph.bindings_for(*id).iter().any(|binding| {
-					matches!(
-						binding,
-						DeliverableBinding::SpaceFile { space_id, path: at, digest, .. }
-							if *space_id == space
-								&& at == path
-								&& Some(digest.as_str()) == output.digest.as_deref()
-					)
-				})
-			})
-			.collect()
+			.contains_key(&binding.deliverable_id());
+		let same = binding.digest().map(Sha256Digest::as_str) == output.digest.as_deref();
+		(known && same).then(|| binding.deliverable_id())
 	}
 
 	fn bind(&mut self, output: &Output, made: &ProducedDeliverable) -> Result<()> {
-		if let Some(binding) = output.binding(made)
+		if let Some(binding) = output.binding(made, self.attempt)
 			&& !self.graph.bindings_for(made.id()).contains(&binding)
 		{
 			self.events.push(LineageEvent::of_content(
@@ -779,6 +854,8 @@ pub(crate) struct AttachedFile<'a> {
 	pub path: &'a str,
 	pub digest: &'a str,
 	pub bytes: u64,
+	/// As in [`Place::Sandbox`]. A file of another Node has none: its layer is there.
+	pub unchanged_in: Option<SpaceBaseAt>,
 	pub thread: Uuid,
 	pub attachment: Uuid,
 }
@@ -794,6 +871,7 @@ pub(crate) async fn record_attached_in(
 		place: Place::Sandbox {
 			path: file.path.to_owned(),
 			attached: Some((file.thread, file.attachment)),
+			unchanged_in: file.unchanged_in,
 		},
 		digest: Some(file.digest.to_owned()),
 		bytes: Some(file.bytes),
@@ -959,23 +1037,26 @@ fn of_attempt(graph: &LineageGraph, attempt: AttemptId) -> BTreeSet<DeliverableI
 	all
 }
 
-/// The Drive files of `attempt` that `text` writes out by their whole path, each
-/// in the newest version the attempt committed.
+/// The Drive files that `attempt` published and `text` writes out by their whole
+/// path, each in the newest version of this attempt. Another one may have
+/// published a file of this attempt again, or other content at the path: that is
+/// not what the text is about. A path published to several Drives names none.
 fn named_in(graph: &LineageGraph, attempt: AttemptId, text: &str) -> Vec<DeliverableId> {
 	fn drive_files(
 		graph: &LineageGraph,
 		id: DeliverableId,
-	) -> impl Iterator<Item = (Uuid, i64, &str)> {
+	) -> impl Iterator<Item = (AttemptId, Uuid, i64, &str)> {
 		graph
 			.bindings_for(id)
 			.iter()
 			.filter_map(|binding| match binding {
 				DeliverableBinding::DriveVersion {
+					published_by,
 					drive_id,
 					version,
 					normalized_path,
 					..
-				} => Some((*drive_id, *version, normalized_path.as_str())),
+				} => Some((*published_by, *drive_id, *version, normalized_path.as_str())),
 				_ => None,
 			})
 	}
@@ -987,51 +1068,84 @@ fn named_in(graph: &LineageGraph, attempt: AttemptId, text: &str) -> Vec<Deliver
 			.produced()
 			.keys()
 			.flat_map(|id| drive_files(graph, *id))
-			.map(|(_, _, path)| path)
+			.map(|(_, _, _, path)| path)
 			.collect(),
 	);
-	let mut newest: BTreeMap<(Uuid, &str), (i64, DeliverableId)> = BTreeMap::new();
-	for id in of_attempt(graph, attempt) {
-		for (drive, version, path) in drive_files(graph, id) {
-			if !written.contains(path) {
+	let mut newest: BTreeMap<&str, BTreeMap<Uuid, (i64, DeliverableId)>> = BTreeMap::new();
+	for id in graph.produced().keys().copied() {
+		for (publisher, drive, version, path) in drive_files(graph, id) {
+			if publisher != attempt || !written.contains(path) {
 				continue;
 			}
-			let known = newest.entry((drive, path)).or_insert((version, id));
+			let known = newest
+				.entry(path)
+				.or_default()
+				.entry(drive)
+				.or_insert((version, id));
 			if version > known.0 {
 				*known = (version, id);
 			}
 		}
 	}
-	newest.into_values().map(|(_, id)| id).collect()
+	newest
+		.into_values()
+		.filter(|drives| drives.len() == 1)
+		.flat_map(BTreeMap::into_values)
+		.map(|(_, id)| id)
+		.collect()
 }
 
-/// Which of `paths` `text` writes out as a whole. Where one path contains
-/// another, the longest one is meant; the shorter one counts only where it also
-/// stands alone.
+/// Which of `paths` `text` writes out as a whole. An occurrence counts when every
+/// other known path that touches it lies inside it: a longer one there leaves the
+/// shorter one unnamed, whether or not the longer one counts itself. A path with
+/// spaces counts in quotes or code marks only, as nobody can tell otherwise where
+/// it begins.
 fn written_paths<'a>(text: &str, paths: BTreeSet<&'a str>) -> BTreeSet<&'a str> {
-	let mut paths: Vec<&str> = paths.into_iter().filter(|path| !path.is_empty()).collect();
-	paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
-	let mut taken: Vec<std::ops::Range<usize>> = Vec::new();
-	let mut written = BTreeSet::new();
-	for path in paths {
+	let mut found: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
+	for path in paths.into_iter().filter(|path| !path.is_empty()) {
 		let first = path.chars().next().map_or(1, char::len_utf8);
 		let mut from = 0;
-		while let Some(found) = text[from..].find(path) {
-			let start = from + found;
-			let end = start + path.len();
-			let alone = !text[..start].chars().next_back().is_some_and(in_path)
-				&& ends_path(&text[end..])
-				&& !taken
-					.iter()
-					.any(|span| start < span.end && span.start < end);
-			if alone {
-				taken.push(start..end);
-				written.insert(path);
-			}
+		while let Some(at) = text[from..].find(path) {
+			let start = from + at;
+			found.push((start..start + path.len(), path));
 			from = start + first;
 		}
 	}
-	written
+	let stands_alone = |span: &std::ops::Range<usize>, path: &str| {
+		let before = text[..span.start].chars().next_back();
+		let rest = &text[span.end..];
+		is_marked(before, rest.chars().next())
+			|| !path.contains(char::is_whitespace)
+				&& !before.is_some_and(in_path)
+				&& ends_path(rest)
+	};
+	found
+		.iter()
+		.filter(|(span, path)| {
+			stands_alone(span, path)
+				&& found.iter().all(|(other, _)| {
+					let apart = other.end <= span.start || span.end <= other.start;
+					apart || span.start <= other.start && other.end <= span.end
+				})
+		})
+		.map(|(_, path)| *path)
+		.collect()
+}
+
+/// Whether what lies between the two characters is in quotes or code marks.
+fn is_marked(before: Option<char>, after: Option<char>) -> bool {
+	matches!(
+		(before, after),
+		(Some('"'), Some('"'))
+			| (Some('\''), Some('\''))
+			| (Some('`'), Some('`'))
+			| (Some('\u{201c}'), Some('\u{201d}'))
+			| (Some('\u{2018}'), Some('\u{2019}'))
+			| (Some('\u{ab}'), Some('\u{bb}'))
+			| (Some('\u{2039}'), Some('\u{203a}'))
+			| (Some('\u{300c}'), Some('\u{300d}'))
+			| (Some('\u{300e}'), Some('\u{300f}'))
+	)
 }
 
 /// Whether a path may continue with `c`. File names use every script, so only
@@ -1164,7 +1278,8 @@ pub(crate) async fn hand_over_attachments_in(
 		let Some(made) = file.deliverable.and_then(|id| graph.produced().get(&id)) else {
 			continue;
 		};
-		if let Some(binding) = file.output.binding(made)
+		// The place of an attachment names no publisher.
+		if let Some(binding) = file.output.binding(made, made.producer_attempt())
 			&& !graph.bindings_for(made.id()).contains(&binding)
 		{
 			events.push(LineageEvent::of_content(

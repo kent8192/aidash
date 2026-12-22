@@ -1,6 +1,28 @@
 use super::*;
 use crate::topology::{Participant, team};
 
+/// Check a document that a new command applies. Replay skips this: it accepts
+/// what was valid when the document was recorded (ADR 0252).
+pub(super) fn admit(doc: &crate::topology::Topology) -> Result<(), Refusal> {
+	check(doc, crate::topology::ValidationMode::Admission)
+}
+
+fn check(
+	doc: &crate::topology::Topology,
+	mode: crate::topology::ValidationMode,
+) -> Result<(), Refusal> {
+	// The Tenant ceiling is checked at admission and pinned on each pass.
+	// A valid historical Topology may exceed today's default.
+	let support = crate::topology::Support {
+		max_rounds: crate::topology::MAX_ROUNDS_LIMIT,
+		..crate::topology::ALL_PARTICIPANTS
+	};
+	match crate::topology::validate_with_mode(doc, &support, mode).first() {
+		Some(v) => Err(Refusal::Invalid(v.message.clone())),
+		None => Ok(()),
+	}
+}
+
 impl State {
 	/// A replacement may reuse a Participant name. Only its current Task
 	/// (or a running item Task at this queue entry) may write under that name.
@@ -172,15 +194,7 @@ impl State {
 		now: DateTime<Utc>,
 	) -> Result<(), Refusal> {
 		let doc = &applied.document;
-		// The Tenant ceiling is checked at admission and pinned on each pass.
-		// A valid historical Topology may exceed today's default.
-		let support = crate::topology::Support {
-			max_rounds: crate::topology::MAX_ROUNDS_LIMIT,
-			..crate::topology::ALL_PARTICIPANTS
-		};
-		if let Some(v) = crate::topology::validate(doc, &support).first() {
-			return Err(Refusal::Invalid(v.message.clone()));
-		}
+		check(doc, crate::topology::ValidationMode::Replay)?;
 		for p in &doc.participants {
 			let reference = match p {
 				Participant::Agent { agent, .. } => Some(agent.as_str()),
@@ -307,6 +321,10 @@ impl State {
 		if from.is_some_and(|id| !active(id)) {
 			return Err(Refusal::Unlinked);
 		}
+		// `authorize_sender` checked that the member's Task sent this.
+		let author = from
+			.and_then(|id| self.members.get(id))
+			.and_then(|member| member.run);
 		if let Route::Asked { from, .. } | Route::Passed { from, .. } | Route::Answered { from, .. } =
 			route && !self.work.held_by(from)
 		{
@@ -343,6 +361,7 @@ impl State {
 					.map(|id| Notice {
 						recipient: Some(id.clone()),
 						messages: vec![text.clone()],
+						pieces: Vec::new(),
 					})
 					.collect())
 			}
@@ -356,6 +375,7 @@ impl State {
 				messages: vec![format!(
 					"Task Plan proposal {proposal} from {from}.\n\n{reason}"
 				)],
+				pieces: Vec::new(),
 			}]),
 			Route::TopologyRequested {
 				from,
@@ -372,6 +392,7 @@ impl State {
 						scope.queue, scope.item, scope.attempt
 					),
 				}],
+				pieces: Vec::new(),
 			}]),
 			Route::ConductorAsked {
 				from,
@@ -391,6 +412,7 @@ impl State {
 							scope.queue, scope.item, scope.attempt
 						),
 					}],
+					pieces: Vec::new(),
 				}])
 			}
 			Route::NoteRead { participant, .. } => {
@@ -423,10 +445,14 @@ impl State {
 				if !active(to) || !team::Work::declared_ask(doc, from, thread, to) {
 					return Err(Refusal::Unlinked);
 				}
-				match request_id {
+				let asked = match request_id {
 					Some(id) => self.work.ask_request(doc, from, thread, to, text, id),
 					None => self.work.ask(doc, from, thread, to, text),
+				};
+				if let (Ok(_), Some(run)) = (&asked, author) {
+					self.work.record_author(1, run);
 				}
+				asked
 			}
 			Route::Passed {
 				from,
@@ -438,6 +464,9 @@ impl State {
 					.work
 					.pass(doc, from, text, *choice, *max_rounds)
 					.map_err(invalid)?;
+				if let Some(run) = author {
+					self.work.record_author(pass.added, run);
+				}
 				if !pass.destinations.values().flatten().all(|id| active(id)) {
 					return Err(Refusal::Stopped);
 				}
@@ -540,6 +569,7 @@ impl State {
 					.map(|id| Notice {
 						recipient: Some(id),
 						messages: vec![text.clone()],
+						pieces: Vec::new(),
 					})
 					.collect())
 			}

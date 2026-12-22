@@ -13,6 +13,7 @@ pub use resolver::{
 };
 
 use super::{QueueItemInput, QueueItemSpec};
+pub use crate::external_agent::{AcpProfileMode, ProfileHoldKind, ProfileHoldResolution};
 use crate::settlement::{
 	DispatchRole, GateRefusal, PilotExit, PilotGate, PilotGateEvent, PilotGateInput, PilotGateView,
 	QueueAdmissionDecision, QueueConditions, QueueId,
@@ -436,20 +437,49 @@ pub struct BreakerHoldView {
 	pub person_required: bool,
 }
 
-/// ACP External Agent profile concurrency contract (#1321's ACP delegation ADR + ADR 0193).
+/// Legacy ACP External Agent profile key retained for historical Journal replay.
+/// New code must use [`crate::external_agent::AcpProfileKey`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AcpProfileKey {
 	pub requester: String,
 	pub harness: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AcpProfileMode {
-	/// Ephemeral read/copy snapshot of master `/profile` for concurrent ACP Pods.
-	EphemeralSnapshot,
-	/// Serialized write lock on master `/profile` reserved for sign-in or token refresh.
-	MasterSerialized,
+/// Generation-scoped hold record stored as a `Vec` on [`WorkQueueState`] so JSON
+/// serialization works across multiple profiles and simultaneous hold kinds (ADR 0252).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProfileHoldRecord {
+	pub hold_id: uuid::Uuid,
+	pub profile: crate::external_agent::AcpProfileKey,
+	pub kind: ProfileHoldKind,
+	pub hold_generation: u64,
+	pub credential_generation: u64,
+	pub reason: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub resets_at: Option<DateTime<Utc>>,
+	#[serde(default)]
+	pub expired: bool,
+}
+
+/// Highest hold generation already resolved for one `(profile, kind)` (ADR 0252 §6).
+///
+/// The hold record goes away when it is resolved. Without this, an open that
+/// arrives late would bring the same hold back with nobody left to resolve it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResolvedProfileHold {
+	pub profile: crate::external_agent::AcpProfileKey,
+	pub kind: ProfileHoldKind,
+	pub hold_generation: u64,
+}
+
+/// Outcome of applying [`WorkQueueState::resolve_profile_hold`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileHoldReleaseEffect {
+	pub applied: bool,
+	/// Items that wait for no other hold and may be readmitted.
+	pub released_items: Vec<String>,
+	pub failed_items: Vec<String>,
+	pub expired_items: Vec<String>,
 }
 
 /// Coalesced sign-in gate per `(requester, harness)`.
@@ -493,6 +523,8 @@ pub struct AcpItemMetadata {
 pub enum QueueItemStatus {
 	Pending,
 	Running,
+	WaitingSignIn,
+	WaitingApiKey,
 	WaitingOutage,
 	NeedsReconciliation,
 	Completed,
@@ -507,6 +539,14 @@ impl QueueItemStatus {
 			self,
 			Self::Completed | Self::Failed | Self::FoldConflict | Self::Cancelled
 		)
+	}
+
+	pub const fn from_hold_kind(kind: ProfileHoldKind) -> Self {
+		match kind {
+			ProfileHoldKind::SignIn => Self::WaitingSignIn,
+			ProfileHoldKind::ApiKey => Self::WaitingApiKey,
+			ProfileHoldKind::AllowanceOutage => Self::WaitingOutage,
+		}
 	}
 }
 
@@ -568,6 +608,18 @@ pub struct QueueItemRecord {
 	pub error: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub acp: Option<AcpItemMetadata>,
+	/// Profile holds this item waits for. It becomes runnable when none is left.
+	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+	pub held_by_hold_ids: BTreeSet<uuid::Uuid>,
+	/// Requests about external Operations with an unknown outcome. No hold may
+	/// make the item runnable while one is open.
+	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+	pub unreconciled: BTreeSet<uuid::Uuid>,
+	/// The item occupies a slot of the concurrency limit. A waiting item keeps the
+	/// slot it had while another of its Participants may still work. Once it gave
+	/// the slot back, only `Readmitted` takes one again.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub keeps_slot: bool,
 }
 
 /// A Participant in the selected item, with no message contents.
@@ -676,6 +728,9 @@ pub struct WorkQueueSummary {
 	pub sign_in_hold: Option<SignInHold>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub outage_hold: Option<SharedOutageHold>,
+	/// Active generation-scoped profile holds across profiles and hold kinds (ADR 0252).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub profile_holds: Vec<ProfileHoldRecord>,
 	pub items: Vec<ManifestEntry>,
 }
 
@@ -692,6 +747,13 @@ pub struct WorkQueueState {
 	pub sign_in_hold: Option<SignInHold>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub outage_hold: Option<SharedOutageHold>,
+	/// Generation-scoped multi-profile holds (stored as a `Vec` because JSON objects
+	/// cannot use struct keys; ADR 0252).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub profile_holds: Vec<ProfileHoldRecord>,
+	/// One entry per `(profile, kind)` that ever had a hold resolved.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub resolved_profile_holds: Vec<ResolvedProfileHold>,
 	/// `None` until the first gate event of this queue is journaled, so a queue
 	/// from before the gate replays under the rules it was written with.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -716,6 +778,8 @@ impl WorkQueueState {
 			circuit_breaker: CircuitBreaker::default(),
 			sign_in_hold: None,
 			outage_hold: None,
+			profile_holds: Vec::new(),
+			resolved_profile_holds: Vec::new(),
 			pilot_gate: None,
 			taint_held: BTreeSet::new(),
 			stopped: false,
@@ -805,6 +869,9 @@ impl WorkQueueState {
 					summary: None,
 					error: None,
 					acp: None,
+					held_by_hold_ids: BTreeSet::new(),
+					unreconciled: BTreeSet::new(),
+					keeps_slot: false,
 				},
 			);
 		}
@@ -999,10 +1066,15 @@ impl WorkQueueState {
 			.count()
 	}
 
+	/// Items that occupy a slot: the running ones, and those that wait while
+	/// one of their Participants still works.
 	pub fn running_count(&self) -> usize {
 		self.items
 			.values()
-			.filter(|item| item.status == QueueItemStatus::Running)
+			.filter(|item| {
+				item.status == QueueItemStatus::Running
+					|| (item.keeps_slot && !item.status.is_terminal())
+			})
 			.count()
 	}
 
@@ -1134,6 +1206,7 @@ impl WorkQueueState {
 		item.summary = summary;
 		item.error = None;
 		item.acp = acp;
+		item.clear_waits();
 		self.circuit_breaker.successes = self.circuit_breaker.successes.saturating_add(1);
 		self.circuit_breaker.consecutive_logical_failures = 0;
 		// The breaker can no longer trip, so earlier failures are final.
@@ -1152,6 +1225,7 @@ impl WorkQueueState {
 		{
 			item.status = QueueItemStatus::Pending;
 			item.error = Some(error);
+			item.clear_waits();
 		}
 	}
 
@@ -1172,6 +1246,7 @@ impl WorkQueueState {
 			item.pass = None;
 			item.attempts = item.attempts.saturating_sub(1);
 			item.capacity_returns = item.capacity_returns.saturating_add(1);
+			item.clear_waits();
 		}
 	}
 
@@ -1183,6 +1258,7 @@ impl WorkQueueState {
 			Some(item) if !item.status.is_terminal() => {
 				item.status = QueueItemStatus::Failed;
 				item.error = Some(error.clone());
+				item.clear_waits();
 			}
 			_ => return false,
 		}
@@ -1209,6 +1285,20 @@ impl WorkQueueState {
 			failed_items: std::mem::take(&mut breaker.unsettled),
 		});
 		true
+	}
+
+	/// Fail an item because a person refused what it needs. This says nothing about
+	/// the other items, so the Circuit Breaker does not count it (ADR 0252 §6).
+	pub fn record_refusal(&mut self, item_id: &str, reason: String) {
+		if let Some(item) = self
+			.items
+			.get_mut(item_id)
+			.filter(|item| !item.status.is_terminal())
+		{
+			item.status = QueueItemStatus::Failed;
+			item.error = Some(reason);
+			item.clear_waits();
+		}
 	}
 
 	/// Resume a Breaker Hold: its failed items go back to Pending, ahead of the
@@ -1329,6 +1419,7 @@ impl WorkQueueState {
 		if let Some(item) = self.items.get_mut(item_id) {
 			item.status = QueueItemStatus::FoldConflict;
 			item.error = Some(conflict);
+			item.clear_waits();
 		}
 	}
 
@@ -1386,19 +1477,296 @@ impl WorkQueueState {
 		}
 	}
 
-	pub fn resume_after_sign_in(&mut self) {
-		self.sign_in_hold = None;
-		for item in self.items.values_mut() {
-			if item.status == QueueItemStatus::WaitingOutage {
-				item.status = QueueItemStatus::Pending;
+	/// Whether `hold` belongs to a generation that was already resolved.
+	pub(super) fn profile_hold_is_late(&self, hold: &ProfileHoldRecord) -> bool {
+		self.resolved_profile_holds.iter().any(|resolved| {
+			resolved.profile == hold.profile
+				&& resolved.kind == hold.kind
+				&& hold.hold_generation <= resolved.hold_generation
+		})
+	}
+
+	fn record_resolved_hold(&mut self, hold: ProfileHoldRecord) {
+		match self
+			.resolved_profile_holds
+			.iter_mut()
+			.find(|resolved| resolved.profile == hold.profile && resolved.kind == hold.kind)
+		{
+			Some(resolved) => {
+				resolved.hold_generation = resolved.hold_generation.max(hold.hold_generation);
+			}
+			None => self.resolved_profile_holds.push(ResolvedProfileHold {
+				profile: hold.profile,
+				kind: hold.kind,
+				hold_generation: hold.hold_generation,
+			}),
+		}
+	}
+
+	/// Record a request about an external Operation with an unknown outcome.
+	/// The item stops being runnable until every such request is answered.
+	pub fn open_reconciliation(&mut self, item_id: &str, request: uuid::Uuid, reason: String) {
+		if let Some(item) = self
+			.items
+			.get_mut(item_id)
+			.filter(|item| !item.status.is_terminal())
+		{
+			item.unreconciled.insert(request);
+			item.status = QueueItemStatus::NeedsReconciliation;
+			item.error = Some(reason);
+		}
+	}
+
+	/// The request was answered, or its Run ended. Returns whether it was open.
+	pub fn close_reconciliation(&mut self, item_id: &str, request: uuid::Uuid) -> bool {
+		let Some(item) = self.items.get_mut(item_id) else {
+			return false;
+		};
+		if item.status.is_terminal() || !item.unreconciled.remove(&request) {
+			return false;
+		}
+		if item.unreconciled.is_empty() {
+			item.status = QueueItemStatus::Pending;
+			item.error = None;
+			self.leave_wait(item_id);
+		}
+		true
+	}
+
+	/// Continue the item when nothing it waits for is left. It returns to its
+	/// own slot if it kept one, and otherwise asks for one like any other item.
+	/// Returns whether it left the wait.
+	fn leave_wait(&mut self, item_id: &str) -> bool {
+		let Some(item) = self.items.get_mut(item_id) else {
+			return false;
+		};
+		if item.status == QueueItemStatus::NeedsReconciliation {
+			return false;
+		}
+		if !item.held_by_hold_ids.is_empty() {
+			self.show_profile_wait(item_id);
+			return false;
+		}
+		item.status = if std::mem::take(&mut item.keeps_slot) {
+			QueueItemStatus::Running
+		} else {
+			QueueItemStatus::Pending
+		};
+		true
+	}
+
+	/// Show a waiting item by the first of its open holds, in kind order. An
+	/// item that waits for no hold keeps its status, and so does one with an
+	/// unreconciled Operation: a hold says nothing about that outcome.
+	fn show_profile_wait(&mut self, item_id: &str) {
+		let Some(item) = self.items.get_mut(item_id) else {
+			return;
+		};
+		if item.status.is_terminal() || item.status == QueueItemStatus::NeedsReconciliation {
+			return;
+		}
+		if let Some(hold) = self
+			.profile_holds
+			.iter()
+			.filter(|hold| item.held_by_hold_ids.contains(&hold.hold_id))
+			.min_by_key(|hold| hold.kind)
+		{
+			item.status = QueueItemStatus::from_hold_kind(hold.kind);
+			item.error = Some(hold.reason.clone());
+		}
+	}
+
+	/// Open a generation-scoped hold for `(hold.profile, hold.kind)`, or join it.
+	///
+	/// Rejects generations that are stale or already resolved and conflicting
+	/// `hold_id` assignments, and adds the hold to `item_id`. Items that wait for
+	/// no hold keep running. A newer generation says that the older one was
+	/// resolved, but not how: its items keep waiting for that resolution, which is
+	/// on its way, so a refusal is never replaced by a later release. Returns
+	/// `true` only when a new hold was inserted.
+	pub fn open_profile_hold(&mut self, hold: ProfileHoldRecord, item_id: Option<&str>) -> bool {
+		if self.stopped || self.profile_hold_is_late(&hold) {
+			return false;
+		}
+		if self.profile_holds.iter().any(|h| {
+			h.hold_id == hold.hold_id && (h.profile != hold.profile || h.kind != hold.kind)
+		}) {
+			return false;
+		}
+		let hold_id = hold.hold_id;
+		let newest = self
+			.profile_holds
+			.iter()
+			.filter(|h| h.profile == hold.profile && h.kind == hold.kind)
+			.map(|h| (h.hold_generation, h.hold_id))
+			.max_by_key(|(generation, _)| *generation);
+		let is_new = match newest {
+			Some((generation, _)) if hold.hold_generation < generation => return false,
+			Some((generation, id)) if hold.hold_generation == generation => {
+				if id != hold_id {
+					return false;
+				}
+				false
+			}
+			_ => true,
+		};
+		if is_new {
+			for old in self.older_holds(&hold) {
+				self.drop_unused_hold(old);
+			}
+			self.profile_holds.push(hold);
+		}
+		if let Some(item) = item_id
+			.and_then(|id| self.items.get_mut(id))
+			.filter(|item| !item.status.is_terminal())
+		{
+			item.held_by_hold_ids.insert(hold_id);
+			let id = item.item_id.clone();
+			self.show_profile_wait(&id);
+		}
+		is_new
+	}
+
+	/// The open holds of the same profile and kind with a lower generation.
+	pub(super) fn older_holds(&self, hold: &ProfileHoldRecord) -> Vec<uuid::Uuid> {
+		self.profile_holds
+			.iter()
+			.filter(|old| {
+				old.profile == hold.profile
+					&& old.kind == hold.kind
+					&& old.hold_generation < hold.hold_generation
+			})
+			.map(|old| old.hold_id)
+			.collect()
+	}
+
+	/// `item_id` tried again and no longer waits for `hold_id`.
+	pub(super) fn leave_older_hold(&mut self, item_id: &str, hold_id: uuid::Uuid) {
+		if let Some(item) = self.items.get_mut(item_id) {
+			item.held_by_hold_ids.remove(&hold_id);
+		}
+		self.show_profile_wait(item_id);
+		self.drop_unused_hold(hold_id);
+	}
+
+	fn drop_unused_hold(&mut self, hold_id: uuid::Uuid) {
+		let used = |id: &uuid::Uuid| self.items.values().any(|i| i.held_by_hold_ids.contains(id));
+		self.profile_holds
+			.retain(|hold| hold.hold_id != hold_id || used(&hold.hold_id));
+	}
+
+	/// The last item that waited for a hold ended, so nothing tells this queue how
+	/// the hold is resolved. An item that tries the account joins the hold again.
+	pub(super) fn drop_idle_holds(&mut self) {
+		let used = |id: &uuid::Uuid| self.items.values().any(|i| i.held_by_hold_ids.contains(id));
+		self.profile_holds.retain(|hold| used(&hold.hold_id));
+	}
+
+	/// Let `item_id` try the account while the hold stays open for the others.
+	/// The item joins the same hold again if the account still refuses.
+	pub fn try_profile_hold(
+		&mut self,
+		hold_id: uuid::Uuid,
+		hold_generation: u64,
+		item_id: &str,
+	) -> bool {
+		if self.stopped
+			|| !self
+				.profile_holds
+				.iter()
+				.any(|h| h.hold_id == hold_id && h.hold_generation == hold_generation)
+		{
+			return false;
+		}
+		if !self.items.get_mut(item_id).is_some_and(|item| {
+			!item.status.is_terminal() && item.held_by_hold_ids.remove(&hold_id)
+		}) {
+			return false;
+		}
+		self.leave_wait(item_id);
+		true
+	}
+
+	/// Resolve a profile hold fenced strictly on both `hold_id` and `hold_generation`.
+	/// Stale or mismatched resolutions are no-ops (`applied == false`).
+	pub fn resolve_profile_hold(
+		&mut self,
+		hold_id: uuid::Uuid,
+		hold_generation: u64,
+		resolution: &ProfileHoldResolution,
+	) -> ProfileHoldReleaseEffect {
+		let Some(idx) = self
+			.profile_holds
+			.iter()
+			.position(|h| h.hold_id == hold_id && h.hold_generation == hold_generation)
+		else {
+			return ProfileHoldReleaseEffect::default();
+		};
+		// A trial names one item, so it goes through `try_profile_hold`.
+		if matches!(resolution, ProfileHoldResolution::Trial { .. }) {
+			return ProfileHoldReleaseEffect::default();
+		}
+		let mut effect = ProfileHoldReleaseEffect {
+			applied: true,
+			..ProfileHoldReleaseEffect::default()
+		};
+		let linked: Vec<String> = self
+			.items
+			.values()
+			.filter(|item| !item.status.is_terminal() && item.held_by_hold_ids.contains(&hold_id))
+			.map(|item| item.item_id.clone())
+			.collect();
+		if let ProfileHoldResolution::Expired { reason } = resolution {
+			self.profile_holds[idx].expired = true;
+			self.profile_holds[idx].reason.clone_from(reason);
+			for id in &linked {
+				self.show_profile_wait(id);
+			}
+			effect.expired_items = linked;
+			return effect;
+		}
+		let resolved = self.profile_holds.remove(idx);
+		self.record_resolved_hold(resolved);
+		for id in linked {
+			let Some(item) = self.items.get_mut(&id) else {
+				continue;
+			};
+			match resolution {
+				ProfileHoldResolution::Declined { reason } => {
+					item.clear_waits();
+					item.status = QueueItemStatus::Failed;
+					item.error = Some(reason.clone());
+					effect.failed_items.push(id);
+				}
+				_ => {
+					item.held_by_hold_ids.remove(&hold_id);
+					if self.leave_wait(&id) {
+						effect.released_items.push(id);
+					}
+				}
 			}
 		}
+		effect
+	}
+
+	pub fn resume_after_sign_in(&mut self) {
+		self.sign_in_hold = None;
+		self.release_legacy_waits();
 	}
 
 	pub fn resume_after_outage(&mut self) {
 		self.outage_hold = None;
+		self.release_legacy_waits();
+	}
+
+	/// The two legacy holds share one item status, so items wait until both are
+	/// gone. A profile hold elsewhere in the queue keeps only its own items.
+	fn release_legacy_waits(&mut self) {
+		if self.sign_in_hold.is_some() || self.outage_hold.is_some() {
+			return;
+		}
 		for item in self.items.values_mut() {
-			if item.status == QueueItemStatus::WaitingOutage {
+			if item.status == QueueItemStatus::WaitingOutage && item.held_by_hold_ids.is_empty() {
 				item.status = QueueItemStatus::Pending;
 			}
 		}
@@ -1422,6 +1790,8 @@ impl WorkQueueState {
 			} else if matches!(
 				item.status,
 				QueueItemStatus::Running
+					| QueueItemStatus::WaitingSignIn
+					| QueueItemStatus::WaitingApiKey
 					| QueueItemStatus::WaitingOutage
 					| QueueItemStatus::NeedsReconciliation
 			) {
@@ -1430,6 +1800,7 @@ impl WorkQueueState {
 				}
 				item.status = QueueItemStatus::Cancelled;
 				item.error = Some(reason.into());
+				item.clear_waits();
 			}
 		}
 		running_tasks
@@ -1515,9 +1886,10 @@ impl WorkQueueState {
 			match item.status {
 				QueueItemStatus::Pending => pending += 1,
 				QueueItemStatus::Running => running += 1,
-				QueueItemStatus::WaitingOutage | QueueItemStatus::NeedsReconciliation => {
-					waiting_outage += 1
-				}
+				QueueItemStatus::WaitingSignIn
+				| QueueItemStatus::WaitingApiKey
+				| QueueItemStatus::WaitingOutage
+				| QueueItemStatus::NeedsReconciliation => waiting_outage += 1,
 				QueueItemStatus::Completed => completed += 1,
 				QueueItemStatus::Failed => failed += 1,
 				QueueItemStatus::FoldConflict => fold_conflicts += 1,
@@ -1552,12 +1924,26 @@ impl WorkQueueState {
 				.and_then(PilotGate::view),
 			sign_in_hold: self.sign_in_hold.clone(),
 			outage_hold: self.outage_hold.clone(),
+			profile_holds: self.profile_holds.clone(),
 			items,
 		}
 	}
 }
 
 impl QueueItemRecord {
+	/// Forget everything the item waited for, because it left the wait.
+	pub(super) fn clear_waits(&mut self) {
+		self.held_by_hold_ids.clear();
+		self.unreconciled.clear();
+		self.keeps_slot = false;
+	}
+
+	/// Whether the item waits for a profile hold or for a reconciliation.
+	pub(super) fn parked(&self) -> bool {
+		!self.status.is_terminal()
+			&& (!self.held_by_hold_ids.is_empty() || !self.unreconciled.is_empty())
+	}
+
 	pub fn to_manifest_entry(&self) -> ManifestEntry {
 		ManifestEntry {
 			deliveries: Vec::new(),
@@ -1565,9 +1951,21 @@ impl QueueItemRecord {
 			attempts: self.attempts,
 			wait_reason: if self.judgment_hold && !self.status.is_terminal() {
 				Some("Judgment Hold".into())
+			} else if self.awaiting_correction && !self.status.is_terminal() {
+				Some("Waiting for a corrective Back Pass".into())
 			} else {
-				(self.awaiting_correction && !self.status.is_terminal())
-					.then(|| "Waiting for a corrective Back Pass".into())
+				match self.status {
+					QueueItemStatus::WaitingSignIn => {
+						Some("Waiting for external agent sign-in".into())
+					}
+					QueueItemStatus::WaitingApiKey => {
+						Some("Waiting for external agent API key".into())
+					}
+					QueueItemStatus::WaitingOutage if !self.held_by_hold_ids.is_empty() => {
+						Some("Waiting for external agent allowance outage".into())
+					}
+					_ => None,
+				}
 			},
 			revision: None,
 			participants: Vec::new(),
@@ -2324,6 +2722,452 @@ mod tests {
 		assert_eq!(q.manifest(q.current_wave.as_ref().unwrap()).cancelled, 2);
 		assert_eq!(q.circuit_breaker.successes, 0);
 		assert_eq!(q.runnable_count(), 0);
+	}
+
+	fn ext_profile(
+		subject: &str,
+		harness: crate::external_agent::Harness,
+	) -> crate::external_agent::AcpProfileKey {
+		crate::external_agent::AcpProfileKey::new("tenant-a", subject, harness).unwrap()
+	}
+
+	#[test]
+	fn profile_holds_round_trip_in_json_and_isolate_profiles_and_kinds() {
+		let mut q = WorkQueueState::new("q", Some(4));
+		q.enqueue_wave(
+			"worker",
+			None,
+			vec![spec("a"), spec("b"), spec("c"), spec("d")],
+		)
+		.unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+
+		let alice_claude = ext_profile("alice", crate::external_agent::Harness::ClaudeCode);
+		let bob_codex = ext_profile("bob", crate::external_agent::Harness::Codex);
+		let h_sign_in = uuid::Uuid::from_u128(1);
+		let h_outage = uuid::Uuid::from_u128(2);
+		let h_bob = uuid::Uuid::from_u128(3);
+
+		assert!(q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h_sign_in,
+				profile: alice_claude.clone(),
+				kind: ProfileHoldKind::SignIn,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "Sign in required".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("a"),
+		));
+		// Simultaneous AllowanceOutage hold on the SAME profile.
+		assert!(q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h_outage,
+				profile: alice_claude,
+				kind: ProfileHoldKind::AllowanceOutage,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "Quota exhausted".into(),
+				resets_at: Some(t(3600)),
+				expired: false,
+			},
+			Some("b"),
+		));
+		// Third hold on a distinct profile.
+		assert!(q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h_bob,
+				profile: bob_codex,
+				kind: ProfileHoldKind::ApiKey,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "API key missing".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("c"),
+		));
+		// Healthy sibling remains Running.
+		assert_eq!(q.items["d"].status, QueueItemStatus::Running);
+		assert_eq!(q.items["a"].status, QueueItemStatus::WaitingSignIn);
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+		assert_eq!(q.items["c"].status, QueueItemStatus::WaitingApiKey);
+
+		// Non-empty profile_holds serializes cleanly via serde_json::to_value.
+		let value = serde_json::to_value(&q).unwrap();
+		let mut restored: WorkQueueState = serde_json::from_value(value).unwrap();
+		assert_eq!(restored.profile_holds.len(), 3);
+
+		// Releasing SignIn releases ONLY item "a" and preserves both other holds.
+		let effect = restored.resolve_profile_hold(
+			h_sign_in,
+			1,
+			&ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+		);
+		assert!(effect.applied);
+		assert_eq!(effect.released_items, vec!["a"]);
+		assert_eq!(restored.items["a"].status, QueueItemStatus::Pending);
+		assert!(restored.items["a"].held_by_hold_ids.is_empty());
+		assert_eq!(restored.items["b"].status, QueueItemStatus::WaitingOutage);
+		assert_eq!(
+			restored.items["b"].held_by_hold_ids,
+			BTreeSet::from([h_outage])
+		);
+		assert_eq!(restored.items["c"].status, QueueItemStatus::WaitingApiKey);
+		assert_eq!(restored.items["d"].status, QueueItemStatus::Running);
+		// The two remaining holds block only their own items.
+		assert_eq!(restored.runnable_count(), 1);
+		assert_eq!(
+			restored.next_dispatch_item(admit(t(0))).as_deref(),
+			Some("a")
+		);
+	}
+
+	#[test]
+	fn an_item_waits_for_every_hold_and_unrelated_items_keep_dispatching() {
+		let mut q = WorkQueueState::new("q", Some(3));
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["a", "b"]);
+		let alice = ext_profile("alice", crate::external_agent::Harness::ClaudeCode);
+		let bob = ext_profile("bob", crate::external_agent::Harness::Codex);
+		let (h_alice, h_bob) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+		let hold = |hold_id, profile, kind| ProfileHoldRecord {
+			hold_id,
+			profile,
+			kind,
+			hold_generation: 1,
+			credential_generation: 0,
+			reason: format!("{kind:?}"),
+			resets_at: None,
+			expired: false,
+		};
+		// Two seats of item "a" are stopped by different profiles.
+		assert!(q.open_profile_hold(
+			hold(h_bob, bob, ProfileHoldKind::AllowanceOutage),
+			Some("a")
+		));
+		assert!(q.open_profile_hold(hold(h_alice, alice, ProfileHoldKind::SignIn), Some("a")));
+		assert_eq!(
+			q.items["a"].held_by_hold_ids,
+			BTreeSet::from([h_alice, h_bob])
+		);
+		assert_eq!(q.items["a"].status, QueueItemStatus::WaitingSignIn);
+
+		// A new item starts although two holds are open.
+		q.enqueue_wave("worker", None, vec![spec("c")]).unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(1))), ["c"]);
+
+		let released = ProfileHoldResolution::Released {
+			credential_generation: 1,
+		};
+		let first = q.resolve_profile_hold(h_alice, 1, &released);
+		assert!(first.applied && first.released_items.is_empty());
+		assert_eq!(q.items["a"].status, QueueItemStatus::WaitingOutage);
+		let second = q.resolve_profile_hold(h_bob, 1, &released);
+		assert_eq!(second.released_items, ["a"]);
+		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+	}
+
+	#[test]
+	fn a_resolved_generation_cannot_be_opened_again() {
+		let mut q = WorkQueueState::new("q", Some(2));
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+		let profile = ext_profile("alice", crate::external_agent::Harness::ClaudeCode);
+		let open = |generation, kind| ProfileHoldRecord {
+			hold_id: uuid::Uuid::from_u128(u128::from(generation)),
+			profile: profile.clone(),
+			kind,
+			hold_generation: generation,
+			credential_generation: 0,
+			reason: "sign in".into(),
+			resets_at: None,
+			expired: false,
+		};
+		assert!(q.open_profile_hold(open(2, ProfileHoldKind::SignIn), Some("a")));
+		q.resolve_profile_hold(
+			uuid::Uuid::from_u128(2),
+			2,
+			&ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+		);
+		// The fence must survive a restart from the stored queue.
+		let mut q: WorkQueueState =
+			serde_json::from_value(serde_json::to_value(&q).unwrap()).unwrap();
+		for late in [1, 2] {
+			assert!(!q.open_profile_hold(open(late, ProfileHoldKind::SignIn), Some("a")));
+			assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+		}
+		// Each kind has its own generations, and a newer one still opens.
+		assert!(q.open_profile_hold(open(1, ProfileHoldKind::AllowanceOutage), None));
+		assert!(q.open_profile_hold(open(3, ProfileHoldKind::SignIn), Some("a")));
+		assert_eq!(q.items["a"].status, QueueItemStatus::WaitingSignIn);
+	}
+
+	#[test]
+	fn profile_hold_fences_stale_generations_and_handles_decline_and_expiry() {
+		let mut q = WorkQueueState::new("q", Some(6));
+		let items = (1..=6).map(|i| spec(&format!("i{i}"))).collect();
+		q.enqueue_wave("worker", None, items).unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+
+		let profile = ext_profile("alice", crate::external_agent::Harness::Codex);
+		let h1 = uuid::Uuid::from_u128(11);
+		let h2 = uuid::Uuid::from_u128(12);
+		let h_conflicting = uuid::Uuid::from_u128(13);
+
+		assert!(q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h1,
+				profile: profile.clone(),
+				kind: ProfileHoldKind::SignIn,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "first".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("i1"),
+		));
+		// Coalesced item joining H1 returns false and shares ownership.
+		assert!(!q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h1,
+				profile: profile.clone(),
+				kind: ProfileHoldKind::SignIn,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "first".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("i2"),
+		));
+		// Conflicting hold_id at same generation is rejected.
+		assert!(!q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h_conflicting,
+				profile: profile.clone(),
+				kind: ProfileHoldKind::SignIn,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "conflict".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("i3"),
+		));
+		// A newer generation opens next to H1, whose resolution is still on its way.
+		assert!(q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h2,
+				profile: profile.clone(),
+				kind: ProfileHoldKind::SignIn,
+				hold_generation: 2,
+				credential_generation: 0,
+				reason: "second".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("i3"),
+		));
+		// Stale generation open is ignored.
+		assert!(!q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h1,
+				profile: profile.clone(),
+				kind: ProfileHoldKind::SignIn,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "stale".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("i4"),
+		));
+		assert_eq!(q.items["i4"].status, QueueItemStatus::Running);
+
+		// The late refusal of H1 ends the items that waited for H1, and only those.
+		let late = q.resolve_profile_hold(
+			h1,
+			1,
+			&ProfileHoldResolution::Declined {
+				reason: "Requester declined the first sign-in".into(),
+			},
+		);
+		assert!(late.applied);
+		assert_eq!(late.failed_items, vec!["i1", "i2"]);
+		assert_eq!(q.items["i3"].status, QueueItemStatus::WaitingSignIn);
+		assert_eq!(q.profile_holds.len(), 1);
+		assert_eq!(q.profile_holds[0].hold_id, h2);
+		// Delivered twice, it changes nothing.
+		let stale = q.resolve_profile_hold(
+			h1,
+			1,
+			&ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+		);
+		assert!(!stale.applied);
+
+		// Cross-profile hold_id reuse is rejected.
+		assert!(!q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h2,
+				profile,
+				kind: ProfileHoldKind::AllowanceOutage,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "reuse".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("i4"),
+		));
+
+		// Expiry preserves parked items in resumable state.
+		let expired = q.resolve_profile_hold(
+			h2,
+			2,
+			&ProfileHoldResolution::Expired {
+				reason: "Sign-in expired after 1800s".into(),
+			},
+		);
+		assert!(expired.applied);
+		assert!(q.profile_holds[0].expired);
+		assert_eq!(q.items["i3"].status, QueueItemStatus::WaitingSignIn);
+
+		// Decline fails only held items without tripping the circuit breaker.
+		q.circuit_breaker.threshold = 2;
+		let declined = q.resolve_profile_hold(
+			h2,
+			2,
+			&ProfileHoldResolution::Declined {
+				reason: "Requester declined sign-in".into(),
+			},
+		);
+		assert!(declined.applied);
+		assert_eq!(declined.failed_items, vec!["i3"]);
+		assert!(q.circuit_breaker.hold.is_none());
+		assert_eq!(q.circuit_breaker.consecutive_logical_failures, 0);
+		assert_eq!(q.items["i4"].status, QueueItemStatus::Running);
+	}
+
+	#[test]
+	fn a_trial_lets_one_item_through_and_keeps_the_hold_for_the_others() {
+		let mut q = WorkQueueState::new("q", Some(3));
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b"), spec("c")])
+			.unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+		let hold = |id: u128, kind| ProfileHoldRecord {
+			hold_id: uuid::Uuid::from_u128(id),
+			profile: ext_profile("alice", crate::external_agent::Harness::ClaudeCode),
+			kind,
+			hold_generation: 1,
+			credential_generation: 1,
+			reason: "held".into(),
+			resets_at: None,
+			expired: false,
+		};
+		let sign_in = hold(1, ProfileHoldKind::SignIn);
+		let outage = hold(2, ProfileHoldKind::AllowanceOutage);
+		q.open_profile_hold(sign_in.clone(), Some("a"));
+		q.open_profile_hold(sign_in.clone(), Some("b"));
+		q.open_profile_hold(outage.clone(), Some("b"));
+
+		// Neither another generation, another hold nor an item outside it passes.
+		assert!(!q.try_profile_hold(sign_in.hold_id, 2, "a"));
+		assert!(!q.try_profile_hold(outage.hold_id, 1, "a"));
+		assert!(!q.try_profile_hold(sign_in.hold_id, 1, "c"));
+		assert_eq!(q.items["a"].status, QueueItemStatus::WaitingSignIn);
+
+		// A trial for everyone would release the hold without an answer.
+		let trial = ProfileHoldResolution::Trial {
+			credential_generation: 1,
+		};
+		assert!(!q.resolve_profile_hold(sign_in.hold_id, 1, &trial).applied);
+
+		assert!(q.try_profile_hold(sign_in.hold_id, 1, "a"));
+		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingSignIn);
+		assert_eq!(q.profile_holds.len(), 2);
+		// The same wake again finds nothing to do.
+		assert!(!q.try_profile_hold(sign_in.hold_id, 1, "a"));
+
+		// An item that also waits for another hold keeps waiting for that one.
+		assert!(q.try_profile_hold(sign_in.hold_id, 1, "b"));
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+
+		// The account refused again: the item joins the hold it came from.
+		assert!(!q.open_profile_hold(sign_in.clone(), Some("a")));
+		assert_eq!(q.items["a"].status, QueueItemStatus::WaitingSignIn);
+		let released = q.resolve_profile_hold(
+			sign_in.hold_id,
+			1,
+			&ProfileHoldResolution::Released {
+				credential_generation: 2,
+			},
+		);
+		assert_eq!(released.released_items, ["a"]);
+	}
+
+	#[test]
+	fn one_legacy_resume_releases_every_item_no_other_hold_owns() {
+		let mut q = WorkQueueState::new("q", Some(3));
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b"), spec("c")])
+			.unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+		let legacy = AcpProfileKey {
+			requester: "alice".into(),
+			harness: "claude_code".into(),
+		};
+		q.record_acp_sign_in_required("a", legacy.clone(), "req-1".into());
+		q.record_acp_allowance_exhausted("b", &legacy, None, "outage".into());
+
+		q.resume_after_sign_in();
+		assert!(q.sign_in_hold.is_none());
+		assert_eq!(q.items["a"].status, QueueItemStatus::WaitingOutage);
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+
+		let h = uuid::Uuid::from_u128(99);
+		q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h,
+				profile: ext_profile("alice", crate::external_agent::Harness::ClaudeCode),
+				kind: ProfileHoldKind::ApiKey,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "missing key".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("c"),
+		);
+		// Legacy and typed holds are stored in the same queue.
+		let mut q: WorkQueueState =
+			serde_json::from_value(serde_json::to_value(&q).unwrap()).unwrap();
+		assert!(q.outage_hold.is_some() && q.profile_holds.len() == 1);
+		q.resume_after_outage();
+		assert!(q.outage_hold.is_none());
+		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["b"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["c"].status, QueueItemStatus::WaitingApiKey);
+		assert_eq!(q.runnable_count(), 2);
+
+		q.resolve_profile_hold(
+			h,
+			1,
+			&ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+		);
+		assert_eq!(q.items["c"].status, QueueItemStatus::Pending);
 	}
 
 	fn breaker_hold() -> BreakerHold {

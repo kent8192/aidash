@@ -11,7 +11,8 @@ use crate::apps::workspaces::serializers::entities::{
 use crate::domain::nonempty;
 use crate::{Error, Result};
 use aidash_domain::run_input::{
-	CONFIRMED_PLAN_INPUT_PREFIX, TEAM_FILE_EXCHANGE_SUFFIX, TEAM_NOTICE_PREFIX,
+	CONFIRMED_PLAN_INPUT_PREFIX, EXTERNAL_ASK_AGAIN_KEY, TEAM_FILE_EXCHANGE_SUFFIX,
+	TEAM_NOTICE_PREFIX,
 };
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
@@ -649,6 +650,11 @@ impl RunInput {
 					.add(
 						Expr::col(("run_inputs", "idempotency_key"))
 							.like(format!("{TEAM_NOTICE_PREFIX}%{TEAM_FILE_EXCHANGE_SUFFIX}")),
+					)
+					// An Ask sent again is the asker's own post, in the asker's Thread.
+					.add(
+						Expr::col(("run_inputs", "idempotency_key"))
+							.like(format!("{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_AGAIN_KEY}:%")),
 					),
 			)
 			.to_owned()

@@ -518,6 +518,32 @@ pub(crate) async fn verify_wait_backing(
 				)));
 			}
 		}
+		WaitResolver::ProfileHold {
+			hold_id,
+			hold_generation,
+			..
+		} => {
+			let exists = native::query_scalar::<Uuid>(
+				&Query::select()
+					.column("id")
+					.from("external_agent_profile_waits")
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.and_where(Expr::col("hold_id").eq(Expr::value(*hold_id)))
+					.and_where(Expr::col("hold_generation").eq(Expr::value(
+						i64::try_from(*hold_generation).unwrap_or(i64::MAX),
+					)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?
+			.is_some();
+			if !exists {
+				return Err(Error::Conflict(format!(
+					"Run {run} entered ProfileHold wait without external_agent_profile_waits row for {hold_id}"
+				)));
+			}
+		}
 		_ => {}
 	}
 	Ok(())

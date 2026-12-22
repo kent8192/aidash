@@ -6,8 +6,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0325_conductor_request_ledgers", "execution")
-		.add_dependency("execution", "0324_settle_wait_state")
+	Migration::new("0327_conductor_request_ledgers", "execution")
+		.add_dependency("execution", "0326_settle_wait_state")
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
 			name: "conductor_request_ledgers".into(),
@@ -28,9 +28,9 @@ pub(super) fn migration() -> Migration {
 			partition: None,
 		})
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0325_conductor_request_ledgers.sql").into(),
+			sql: include_str!("sql/forward/0327_conductor_request_ledgers.sql").into(),
 			reverse_sql: Some(
-				include_str!("sql/backward/0325_conductor_request_ledgers.sql").into(),
+				include_str!("sql/backward/0327_conductor_request_ledgers.sql").into(),
 			),
 		})
 }

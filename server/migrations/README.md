@@ -1586,7 +1586,9 @@ creates `execution_task_settlements` and
 `execution_external_effect_acknowledgements` (ADR 0253, #2075). Both are keyed
 by Tenant first, because one database can hold the Home and the executing side
 of a Run in different Tenants. Checks tie each subject to its identifiers and
-its dispositions. `workspaces/0154_task_abandoned_by_run` records which Run and
+its dispositions. It also adds the nullable `space_ancestor_seq` to
+`execution_task_layers`, which records the Folds that the Space Base of a layer
+rests on. `workspaces/0154_task_abandoned_by_run` records which Run and
 which attempt gave a child Task up. `workspaces/0155_deliverable_lineage_taint`
 (after both) creates `workspace_deliverable_lineage_events`, adds the nullable
 `deliverable_id` to `channel_attachments`, which names the Deliverable an
@@ -1623,14 +1625,24 @@ those Runs. No stored bytes are rewritten. A definition without a
 uses the query order of the running release.
 Reverse migration restores the 0045 body.
 
-`execution/0324_settle_wait_state` (after `execution/0323_task_settlements`)
+`execution/0324_external_agent_profile_holds` (database-only, after
+`0323_task_settlements`) creates `external_agent_profiles`,
+`external_agent_profile_waits`, and `external_agent_aimd_signals` with Tenant
+foreign keys, check constraints, lookup indexes, and forced Tenant RLS policies
+in SQL assets (ADR 0252). `external_agent_profiles.due_at` says when a hold must be
+looked at again and has a partial index, so the sweep reads only due accounts;
+`external_agent_aimd_signals.retry_after_until` says until when a throttled harness
+asked to wait. `execution/0325_external_agent_profile_holds_state`
+records the matching ORM state.
+
+`execution/0326_settle_wait_state` (after `0325_external_agent_profile_holds_state`)
 gives `settle_requests` a `request_id` and moves every Run whose request is in
 flight to the Settle Wait state that names it (ADR 0227 Section 1). It also
 replaces `aidash_stint_transition()`, so that entering Settle Wait does not end
 the Stint. Apply it before starting the new binary. Reversal puts each waiting
 Run back in the phase it resumes.
 
-`execution/0325_conductor_request_ledgers` (after `0324_settle_wait_state`)
+`execution/0327_conductor_request_ledgers` (after `0326_settle_wait_state`)
 creates `conductor_request_ledgers`,
 one row per Card holding its Conductor Request ledger (ADR 0240). The Card
 Writer writes it only while it holds the Card's `card_heads` row. SQL assets

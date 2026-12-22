@@ -197,6 +197,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "generation_usage"
 		| "human_requests"
 	| "external_agent_exchanges"
+	| "external_agent_aimd_signals"
 		| "inference_attempts"
 		| "invocations"
 		| "run_inputs"
@@ -276,7 +277,8 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "atomic_subjects"
 		| "atomic_votes"
 		| "deployment_key_rollovers"
-		| "runner_allocation_journals" | "dependency_outages" => Recovery,
+		| "runner_allocation_journals" | "dependency_outages"
+		| "external_agent_profiles" | "external_agent_profile_waits" => Recovery,
 		"activation_quarantine"
 		| "approval_observer_settings"
 		| "core_quotas"

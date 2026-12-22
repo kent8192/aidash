@@ -337,6 +337,7 @@ fn same_message_two_deliverables_taint_only_invalidated_output_and_ordinary_repl
 	graph
 		.record_binding(DeliverableBinding::DriveVersion {
 			deliverable_id: del_a,
+			published_by: attempt_a,
 			drive_id,
 			version: 3,
 			normalized_path: "reports/a.csv".into(),
@@ -346,6 +347,7 @@ fn same_message_two_deliverables_taint_only_invalidated_output_and_ordinary_repl
 	graph
 		.record_binding(DeliverableBinding::DriveVersion {
 			deliverable_id: del_b,
+			published_by: attempt_a,
 			drive_id,
 			version: 3,
 			normalized_path: "reports/b.csv".into(),
@@ -1544,6 +1546,8 @@ fn queue_outcome_counts_separate_failed_fold_conflict_and_cancelled() {
 		QueueItemStatus::Cancelled,
 		QueueItemStatus::Running,
 		QueueItemStatus::Pending,
+		QueueItemStatus::WaitingSignIn,
+		QueueItemStatus::WaitingApiKey,
 		QueueItemStatus::WaitingOutage,
 		QueueItemStatus::NeedsReconciliation,
 	]);
@@ -1555,7 +1559,7 @@ fn queue_outcome_counts_separate_failed_fold_conflict_and_cancelled() {
 			failed: 2,
 			cancelled: 1,
 			running: 1,
-			left: 3,
+			left: 5,
 		}
 	);
 
@@ -1699,6 +1703,15 @@ fn task_and_queue_classifiers_preserve_retried_success_and_logical_failures() {
 		current_state_from_queue_item(QueueItemStatus::WaitingOutage),
 		CurrentWorkState::WaitingOnSystem
 	);
+	for held in [
+		QueueItemStatus::WaitingSignIn,
+		QueueItemStatus::WaitingApiKey,
+	] {
+		assert_eq!(
+			current_state_from_queue_item(held),
+			CurrentWorkState::WaitingOnPerson
+		);
+	}
 	assert_eq!(
 		current_state_from_queue_item(QueueItemStatus::Pending),
 		CurrentWorkState::WaitingOnSystem

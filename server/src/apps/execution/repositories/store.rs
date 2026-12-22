@@ -63,6 +63,11 @@ pub(crate) enum DutyTaskStart {
 	Manual(Uuid),
 }
 
+/// `context -> 'role_prompt'`: the seat prompt a parked Run pinned, if any.
+fn pinned_role_prompt() -> SimpleExpr {
+	crate::apps::execution::models::context_journal::json_field(Expr::col("context"), "role_prompt")
+}
+
 /// Only standalone database operations with no external effects use this
 /// budget. A worker step or a Queue activation has its own retry owner.
 /// The attempt has already released its transaction before jitter starts.
@@ -1889,10 +1894,10 @@ impl Store {
 			// must keep that prompt instead of replacing it with the agent's
 			// standing position (#1357).
 			let sql = Query::select()
-				.expr(Expr::cust("context->'role_prompt'"))
+				.expr(pinned_role_prompt())
 				.from(Alias::new("task_executions"))
 				.and_where(Expr::col("task_id").eq(Expr::value(id)))
-				.and_where(Expr::cust("context ? 'role_prompt'"))
+				.and_where(pinned_role_prompt().is_not_null())
 				.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
 				.limit(1)
 				.to_string(PostgresQueryBuilder);
@@ -2100,6 +2105,253 @@ impl Store {
 				},
 			)
 			.await?;
+		}
+		self.event(tx, Some(claimed.thread_id), "task.claimed", json!(claimed))
+			.await?;
+		Ok(claimed)
+	}
+
+	/// Claim a Task directly for a `kind = "external_agent"` seat without an
+	/// internal `BindingSnapshot` or Aidash model (ADR 0252 §1).
+	pub(crate) async fn claim_external_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		task: &Task,
+		revision: i64,
+		owner: &str,
+		entry: &Entry,
+		seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+	) -> Result<Task> {
+		let id = task.id;
+		let locked = finalization::task(tx, id).await?;
+		if locked.thread_id != task.thread_id
+			|| locked.revision != revision
+			|| locked.status != TaskStatus::Open
+		{
+			return Err(Error::Conflict(
+				"task already claimed, revision changed, or dependencies are incomplete".into(),
+			));
+		}
+		super::node_cancellations::require_task_open(&mut **tx, id).await?;
+		finalization::run_inboxes(tx, id).await?;
+		let task = &locked;
+		let mut requirements: Search =
+			aidash_domain::deliverable::search_requirements(&task.requirements)?;
+		requirements.kind = Some("external_agent".into());
+		if !requirements.matches(entry) {
+			return Err(Error::Invalid(
+				"external_agent does not satisfy task requirements".into(),
+			));
+		}
+		// Another delegation, or a dependency that has not completed, refuses the claim.
+		let delegated_elsewhere = Query::select()
+			.expr(Expr::value(1_i64))
+			.from(Alias::new("delegations"))
+			.and_where(Expr::col("task_id").eq(Expr::value(id)))
+			.and_where(
+				Expr::col("agent_id")
+					.ne(Expr::value(entry.id.clone()))
+					.or(Expr::col("agent_version").ne(Expr::value(entry.version.clone()))),
+			)
+			.to_owned();
+		let incomplete_dependency = Query::select()
+			.expr(Expr::value(1_i64))
+			.from(Alias::new("task_dependencies"))
+			.inner_join(
+				Alias::new("tasks"),
+				Expr::col((Alias::new("tasks"), Alias::new("id")))
+					.equals((Alias::new("task_dependencies"), Alias::new("dependency_id"))),
+			)
+			.and_where(
+				Expr::col((Alias::new("task_dependencies"), Alias::new("task_id")))
+					.eq(Expr::value(id)),
+			)
+			.and_where(
+				Expr::col((Alias::new("tasks"), Alias::new("status")))
+					.ne(Expr::value(TaskStatus::Completed.as_str())),
+			)
+			.to_owned();
+		let claimed: Task = aidash_server::database::query_as(
+			&Query::update()
+				.table(Alias::new("tasks"))
+				.value(Alias::new("status"), TaskStatus::Claimed.as_str())
+				.value(Alias::new("owner"), owner)
+				.value_expr(
+					Alias::new("revision"),
+					Expr::col("revision").add(Expr::value(1_i64)),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("revision").eq(Expr::value(revision)))
+				.and_where(Expr::col("status").eq(Expr::value(TaskStatus::Open.as_str())))
+				.and_where(Expr::not_exists(delegated_elsewhere))
+				.and_where(Expr::not_exists(incomplete_dependency))
+				.returning_all()
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **tx)
+		.await?
+		.ok_or_else(|| {
+			Error::Conflict(
+				"task already claimed, revision changed, or dependencies are incomplete".into(),
+			)
+		})?;
+		let node = Self::thread_node_in(tx, claimed.thread_id).await?;
+		let node_name = node.as_str().to_owned();
+		let address = self.deployment.node(node);
+		let tenant: String = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(claimed.thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **tx)
+		.await?;
+		aidash_application::usage::require(
+			self.admission.as_ref(),
+			&tenant,
+			aidash_application::usage::Work::Run,
+		)
+		.await?;
+		let mut standing = crate::apps::identity::repositories::standing_instructions::standing(
+			&mut **tx, &tenant, &node_name,
+		)
+		.await?;
+		if let Some(duty) =
+			crate::apps::workspaces::repositories::duties::brief_of_task(&mut **tx, &tenant, id)
+				.await?
+		{
+			standing.duty = duty;
+		}
+		let sql = Query::select()
+			.expr(pinned_role_prompt())
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("task_id").eq(Expr::value(id)))
+			.and_where(pinned_role_prompt().is_not_null())
+			.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder);
+		let parked_role_prompt = crate::database::native::query_scalar::<serde_json::Value>(&sql)
+			.scalar_optional(&mut **tx)
+			.await?
+			.and_then(|value| {
+				serde_json::from_value::<aidash_domain::role_prompts::Pinned>(value).ok()
+			});
+		let mut context = crate::context::Context::admitted_external_agent(seat.clone(), standing);
+		context.role_prompt = parked_role_prompt;
+		let run_uuid = Uuid::new_v4();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("task_executions"))
+				.columns([
+					Alias::new("id"),
+					Alias::new("task_id"),
+					Alias::new("thread_id"),
+					Alias::new("home_node"),
+					Alias::new("node"),
+					Alias::new("agent_id"),
+					Alias::new("agent_version"),
+					Alias::new("context"),
+					Alias::new("tenant"),
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run_uuid))
+						.expr(Expr::value(id))
+						.expr(Expr::value(claimed.thread_id))
+						.expr(Expr::value(address.to_string()))
+						.expr(Expr::value(address.node.as_str().to_owned()))
+						.expr(Expr::value(entry.id.clone()))
+						.expr(Expr::value(entry.version.clone()))
+						.expr(Expr::value(serde_json::to_value(&context)?))
+						.expr(crate::database::scope::tenant_of(
+							"threads",
+							"id",
+							claimed.thread_id,
+						))
+						.to_owned(),
+				)
+				.on_conflict(
+					OnConflict::columns([Alias::new("home_node"), Alias::new("task_id")])
+						.do_nothing()
+						.to_owned(),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+		let run_id: Uuid = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("home_node").eq(Expr::value(address.to_string())))
+				.and_where(Expr::col("task_id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **tx)
+		.await?;
+		{
+			use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+			let producer: Option<Uuid> = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("source_run_id"))
+					.from(Alias::new("authorization_task_origins"))
+					.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **tx)
+			.await?;
+			let work_queue_item: Option<Uuid> =
+				crate::database::native::query_scalar::<Option<Uuid>>(
+					&Query::select()
+						.column(Alias::new("work_queue_item_task_id"))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?
+				.flatten();
+			let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
+				crate::database::native::query_scalar(
+					&Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("subnodes"))
+						.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
+						.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?
+			} else {
+				None
+			};
+			let (audience, subnode_handoff) = match subnode_handoff_id {
+				Some(subnode_id) => (
+					match work_queue_item {
+						Some(item) => Audience::Item(item),
+						None => Audience::Subnode(subnode_id),
+					},
+					true,
+				),
+				None => (Audience::Run(run_id), false),
+			};
+			crate::apps::identity::services::run_inputs::publish(
+				&mut **tx,
+				claimed.thread_id,
+				&Publication {
+					content: Content::new(ContentKind::Task, claimed.id),
+					producer,
+					audience,
+					subnode_handoff,
+				},
+			)
+			.await?;
+			let audiences =
+				crate::apps::identity::services::run_inputs::audiences_of(&mut **tx, run_id)
+					.await?;
+			crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
+				.await?;
 		}
 		self.event(tx, Some(claimed.thread_id), "task.claimed", json!(claimed))
 			.await?;
@@ -4550,6 +4802,30 @@ impl Store {
 			self.pool.dashboard_policy().is_some(),
 		)
 		.await?;
+		if effects.event_kind
+			== aidash_domain::run_state::RunEventKind::WaitingForExternalAgentAllowance
+			&& let RunState::Waiting(wait) = &saved.state
+			&& let WaitingState::ExternalAgentAllowance { resets_at, resume } = wait.as_ref()
+			&& let Some(operation) = aidash_application::external_agent::allowance_operation(resume)
+		{
+			// One release then reaches this Run and every other user of the account.
+			super::external_agent_profiles::await_allowance(
+				tx.as_mut(),
+				saved.id,
+				operation,
+				*resets_at,
+			)
+			.await?;
+		}
+		if effects.event_kind == aidash_domain::run_state::RunEventKind::Resumed
+			&& let RunState::ToolCall(progress) = &saved.state
+			&& let Some(operation) =
+				aidash_application::external_agent::left_allowance_wait(progress)
+		{
+			// Until this commit the outage's end still has to wake the Run.
+			super::external_agent_profiles::leave_allowance(tx.as_mut(), saved.id, operation)
+				.await?;
+		}
 		let mut saved = saved;
 		// The terminal port has closed the calls of a Run that ended.
 		if effects.close_unrecorded_invocations && !saved.phase().is_terminal() {
@@ -5581,8 +5857,9 @@ impl Store {
 		response: Value,
 	) -> Result<HumanRequest> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let request = self.answer_in(tx.as_mut(), id, response, "human").await?;
+		let (request, wakes) = self.answer_in(tx.as_mut(), id, response, "human").await?;
 		tx.commit().await?;
+		wakes.deliver();
 		Ok(request)
 	}
 
@@ -5594,24 +5871,36 @@ impl Store {
 		response: Value,
 	) -> Result<HumanRequest> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let request = self.answer_in(tx.as_mut(), id, response, "system").await?;
+		let (request, wakes) = self.answer_in(tx.as_mut(), id, response, "system").await?;
 		tx.commit().await?;
+		wakes.deliver();
 		Ok(request)
 	}
 
+	/// The caller owns the commit, and delivers the wakes after it.
 	pub(crate) async fn answer_in(
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
 		response: Value,
 		actor: &str,
-	) -> Result<HumanRequest> {
+	) -> Result<(HumanRequest, super::external_agent_profiles::CardWakes)> {
 		human_interaction::validate_response(&response)?;
 		let original = HumanRequestRecord::read_in(tx, id, false)
 			.await?
 			.ok_or_else(|| Error::NotFound("human request".into()))?;
 		if original.response.is_none() {
 			HumanRequestRecord::require_active_run(tx, original.run_id).await?;
+		}
+		// A person's answer to an account's hold settles the hold with it. The
+		// profile is locked before the request, as every hold change does.
+		let profile = if original.response.is_none() && actor != "system" {
+			super::external_agent_profiles::answered_profile(tx, &original).await?
+		} else {
+			None
+		};
+		if let Some(profile) = &profile {
+			super::external_agent_profiles::lock_profile(tx, profile).await?;
 		}
 		let old = HumanRequestRecord::read_in(tx, id, true)
 			.await?
@@ -5631,20 +5920,30 @@ impl Store {
 		let human_interaction::Answer::Write { response, actor } =
 			human_interaction::answer(&old, &run, response, actor)?
 		else {
-			return Ok(old);
+			return Ok((old, Default::default()));
 		};
 		if actor != "system" && HumanRequestRecord::asks_lost_call(tx, id).await? {
 			human_interaction::validate_lost_call_answer(&response)?;
 		}
-		HumanRequestRecord::record_answer(
+		let answered = HumanRequestRecord::record_answer(
 			tx,
 			id,
-			response,
+			response.clone(),
 			&actor,
 			run.is_local(self.deployment.as_str())
 				.then_some(run.thread_id),
 		)
-		.await
+		.await?;
+		let wakes = match &profile {
+			Some(profile) => {
+				super::external_agent_profiles::apply_answer(
+					self, tx, profile, &answered, &response,
+				)
+				.await?
+			}
+			None => Default::default(),
+		};
+		Ok((answered, wakes))
 	}
 
 	#[allow(clippy::too_many_arguments)] // The tenancy scope joins existing parameters.

@@ -17,6 +17,14 @@ pub const CONDUCTOR_REPLY_PREFIX: &str = "team-notice:conductor-reply:";
 /// A Conductor Request opened on the Card, waking its Conductor (ADR 0240 §1).
 pub const CONDUCTOR_REQUEST_PREFIX: &str = "team-notice:conductor-request:";
 pub const TEAM_CONTEXT_PREFIX: &str = "team-context:";
+/// The rest of a team notice's key when it carries an Ask to a seat outside the
+/// item, the same Ask again, or a reminder of it. The host writes these keys.
+pub const EXTERNAL_ASK_KEY: &str = "wq-ext-ask:v2:";
+pub const EXTERNAL_ASK_AGAIN_KEY: &str = "wq-expert-redeliver";
+pub const EXTERNAL_ASK_REMINDER_KEY: &str = "wq-expert-missing-reply";
+/// The rest of a team notice's key, before the request ID, when the notice carries
+/// one Ask to an External Agent seat. The host writes these keys.
+const SEAT_ASK_KEY: &str = "seat-ask:";
 /// The published message of a file exchange on a Topology Thread.
 pub const TEAM_FILE_EXCHANGE_SUFFIX: &str = ":exchange-files";
 /// An already published result explicitly delivered to a planned Task.
@@ -28,6 +36,15 @@ pub const CHANNEL_MESSAGE_PREFIX: &str = "channel-message:";
 /// The first composer input of a new Root Task carries the Thread's history
 /// as data through the normal authorized Thread observation.
 pub const THREAD_CONTINUATION_PREFIX: &str = "thread-continuation:";
+
+/// `key` of a notice, marked with the Ask the notice carries.
+pub fn ask_notice_key(key: &str, request: Option<&str>) -> String {
+	let Some(request) = request else {
+		return key.to_owned();
+	};
+	let rest = key.strip_prefix(TEAM_NOTICE_PREFIX).unwrap_or(key);
+	format!("{TEAM_NOTICE_PREFIX}{SEAT_ASK_KEY}{request}:{rest}")
+}
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct RunInput {
@@ -45,6 +62,27 @@ pub struct RunInput {
 impl RunInput {
 	pub fn wakes_team(&self) -> bool {
 		RunInputKind::classify(&self.idempotency_key).wakes(InputWakeFilter::TeamOrHandoff)
+	}
+
+	/// The Ask this input carries, read from the host's key and never from what a
+	/// Participant wrote.
+	pub fn ask_request(&self) -> Option<String> {
+		let rest = self.idempotency_key.strip_prefix(TEAM_NOTICE_PREFIX)?;
+		if let Some(delivery) = rest.strip_prefix(EXTERNAL_ASK_KEY) {
+			let delivery: serde_json::Value = serde_json::from_str(delivery).ok()?;
+			return delivery["request_id"].as_str().map(str::to_owned);
+		}
+		if let Some(delivery) = rest.strip_prefix(SEAT_ASK_KEY) {
+			return delivery.split(':').next().map(str::to_owned);
+		}
+		let mut parts = rest.split(':');
+		match parts.next()? {
+			// `<queue>:<item>:<request>:<run>`
+			EXTERNAL_ASK_AGAIN_KEY => parts.nth(2).map(str::to_owned),
+			// `<run>:<request>`
+			EXTERNAL_ASK_REMINDER_KEY => parts.nth(1).map(str::to_owned),
+			_ => None,
+		}
 	}
 
 	pub fn is_channel_message(&self) -> bool {

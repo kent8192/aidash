@@ -309,6 +309,8 @@ fn task_status(state: TerminalTargetState) -> Result<TaskStatus> {
 			QueueItemStatus::Cancelled => Ok(TaskStatus::Cancelled),
 			QueueItemStatus::Pending
 			| QueueItemStatus::Running
+			| QueueItemStatus::WaitingSignIn
+			| QueueItemStatus::WaitingApiKey
 			| QueueItemStatus::WaitingOutage
 			| QueueItemStatus::NeedsReconciliation => {
 				Err(Error::Internal("a settled Queue Item is still open".into()))

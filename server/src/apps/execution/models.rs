@@ -6,6 +6,7 @@ pub(crate) mod context_journal;
 pub(crate) mod decisions;
 pub(crate) mod dependency_outages;
 pub(crate) mod external_agent_history;
+pub(crate) mod external_agent_profiles;
 pub(crate) mod inference;
 mod inspection;
 pub(crate) mod invocation_records;

@@ -1,10 +1,11 @@
 //! Worker entry prefers a scoped receiver and otherwise authorizes the current
 //! local Run. A Run with neither belongs to no Tenant and never executes.
 use crate::{
-	Error, Result, authorization::refusal_note,
+	Error, Result,
+	authorization::{execution::guard::AuthorizedRunTarget, refusal_note},
 	ports::authorization::worker_entry::WorkerEntryRepository,
 };
-use aidash_domain::{Run, RunControl, RunMetadata, registry::AgentConfig};
+use aidash_domain::{Run, RunControl, RunMetadata};
 
 /// A Scratch Space authority denial is a named, fail-closed worker refusal.
 pub fn scratch_refusal(error: Error) -> Error {
@@ -68,7 +69,7 @@ fn named(check: &str, error: Error) -> Error {
 
 pub struct WorkerEntry<S> {
 	pub scope: S,
-	pub agent: AgentConfig,
+	pub agent: AuthorizedRunTarget,
 	pub remote: bool,
 	pub scratch_space_id: Option<uuid::Uuid>,
 }
@@ -80,7 +81,7 @@ async fn acquire<S: Send>(
 	if let Some((scope, agent)) = repository.receiver_lease(run).await? {
 		return Ok(WorkerEntry {
 			scope,
-			agent,
+			agent: AuthorizedRunTarget::Internal(Box::new(agent)),
 			remote: true,
 			scratch_space_id: None,
 		});
@@ -123,18 +124,30 @@ pub async fn execution<S: Send>(
 			.await
 			.map_err(scratch_refusal)?,
 	);
-	if entry.agent.core_capabilities.enabled() && run.control != RunControl::Cancelled {
-		// Pin the Skills for execution on this Node.
-		if entry.remote {
-			repository
-				.initialize_remote(&entry.scope, run, &entry.agent)
-				.await?
-		} else {
-			repository
-				.initialize(&entry.scope, run, &entry.agent)
-				.await
-				.map_err(|error| named("initialize", error))?
-		};
+	match &entry.agent {
+		AuthorizedRunTarget::Internal(agent) => {
+			if agent.core_capabilities.enabled() && run.control != RunControl::Cancelled {
+				// Pin the Skills for execution on this Node.
+				if entry.remote {
+					repository
+						.initialize_remote(&entry.scope, run, agent)
+						.await?
+				} else {
+					repository
+						.initialize(&entry.scope, run, agent)
+						.await
+						.map_err(|error| named("initialize", error))?
+				};
+			}
+		}
+		AuthorizedRunTarget::External(seat) => {
+			if run.control != RunControl::Cancelled {
+				repository
+					.initialize_external(&entry.scope, run, seat)
+					.await
+					.map_err(|error| named("initialize_external", error))?;
+			}
+		}
 	}
 	Ok(entry)
 }

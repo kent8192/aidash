@@ -139,14 +139,15 @@ pub async fn due(
 				}
 			}
 			aidash_domain::run_state::ActivationTrigger::ExternalAgentAllowance { resets_at } => {
-				let included = match &slot.state {
+				let (included, operation) = match &slot.state {
 					RunState::Waiting(wait) => match wait.as_ref() {
-						WaitingState::ExternalAgentAllowance { resume, .. } => {
-							resume.included_input_seq
-						}
-						_ => m.observed_input_seq,
+						WaitingState::ExternalAgentAllowance { resume, .. } => (
+							resume.included_input_seq,
+							crate::external_agent::allowance_operation(resume),
+						),
+						_ => (m.observed_input_seq, None),
 					},
-					_ => m.observed_input_seq,
+					_ => (m.observed_input_seq, None),
 				};
 				if scope
 					.input_after(
@@ -158,8 +159,32 @@ pub async fn due(
 				{
 					Some(now)
 				} else {
-					resets_at
+					let released = match operation {
+						Some(operation) => {
+							scope
+								.external_agent_allowance_released(m.id, operation)
+								.await?
+						}
+						None => None,
+					};
+					match released {
+						// The shared outage of the account decides, and it can know a
+						// later reset than this Run's own refusal did.
+						Some(released) => released.then_some(now),
+						None => resets_at,
+					}
 				}
+			}
+			aidash_domain::run_state::ActivationTrigger::ProfileHold {
+				hold_id,
+				hold_generation,
+			} => {
+				// The Run's own subscription decides, never a clock: polling would
+				// send the turn again while the hold is still open.
+				scope
+					.profile_hold_resolved(m.id, hold_id, hold_generation)
+					.await?
+					.then_some(now)
 			}
 			aidash_domain::run_state::ActivationTrigger::HumanRequest {
 				request_id,

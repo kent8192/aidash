@@ -1130,6 +1130,7 @@ async fn failed_item_notification_is_recoverable_without_readmitting_the_task(
 			vec![PendingItemNotice {
 				recipient: Some("collector".into()),
 				messages: vec!["Unreadable".into()],
+				pieces: Vec::new(),
 			}]
 		} else {
 			Vec::new()

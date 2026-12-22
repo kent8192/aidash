@@ -541,6 +541,39 @@ async fn require_peer_publication(
 	}
 }
 
+/// How `content` was published, or `None` when it never was.
+pub(crate) async fn published(
+	tx: &mut dyn TransactionExecutor,
+	content: Content,
+) -> Result<Option<Publication>> {
+	let (sql, values) = Query::select()
+		.columns(
+			[
+				"producer_run_id",
+				"audience_scope",
+				"audience_id",
+				"subnode_handoff",
+			]
+			.map(Alias::new),
+		)
+		.from(Alias::new(AuthorizationPublication::table_name()))
+		.and_where(Expr::col("resource_kind").eq(Expr::value(content.kind.as_str())))
+		.and_where(Expr::col("resource_id").eq(Expr::value(content.id)))
+		.build(PostgresQueryBuilder);
+	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		return Ok(None);
+	};
+	let scope: String = row.get("audience_scope").map_err(FrameworkError::from)?;
+	let audience: Uuid = row.get("audience_id").map_err(FrameworkError::from)?;
+	let subnode_handoff: bool = row.get("subnode_handoff").map_err(FrameworkError::from)?;
+	Ok(Some(Publication {
+		content,
+		producer: QueryRow::from_backend_row(row).get("producer_run_id"),
+		audience: parse_audience(&scope, audience)?,
+		subnode_handoff,
+	}))
+}
+
 async fn stored_producer(
 	tx: &mut dyn TransactionExecutor,
 	content: Content,

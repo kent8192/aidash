@@ -15,10 +15,10 @@ pub(super) fn label(prog: &mut aidash_domain::topology::journal::ItemExecutionPr
 	});
 }
 
-fn bind(runtime: &mut teams::Runtime, who: &str, destination: Destination) {
+fn bind(runtime: &mut teams::Runtime, who: &str, only: Option<&[u64]>, destination: Destination) {
 	let mut ids: BTreeSet<_> = runtime
 		.work
-		.take_released_results(who)
+		.take_released_results(who, only)
 		.into_iter()
 		.collect();
 	if ids.is_empty() {
@@ -30,6 +30,7 @@ fn bind(runtime: &mut teams::Runtime, who: &str, destination: Destination) {
 				if ids.remove(id)
 					&& delivery.recipient == who
 					&& delivery.destination == Destination::Waiting
+					&& delivery.lost_message.is_none()
 				{
 					delivery.destination = destination.clone();
 				}
@@ -41,14 +42,29 @@ fn bind(runtime: &mut teams::Runtime, who: &str, destination: Destination) {
 	}
 }
 
-pub(crate) fn bind_member(runtime: &mut teams::Runtime, who: &str, task: Uuid, message: Uuid) {
-	bind(runtime, who, Destination::Member { task, message });
+/// `pieces` comes from the notice that `message` stores, and only the results it names
+/// are bound: the seat can hold a result whose own notice was held back, and an External
+/// Agent seat gets one message for each author.
+pub(crate) fn bind_member(
+	runtime: &mut teams::Runtime,
+	who: &str,
+	task: Uuid,
+	message: Uuid,
+	pieces: &[u64],
+) {
+	bind(
+		runtime,
+		who,
+		Some(pieces),
+		Destination::Member { task, message },
+	);
 }
 
 pub(super) fn bind_queue(runtime: &mut teams::Runtime, who: &str, queue: &str, item: &str) {
 	bind(
 		runtime,
 		who,
+		None,
 		Destination::Queue {
 			queue: queue.to_owned(),
 			item: item.to_owned(),
@@ -60,6 +76,7 @@ pub(crate) fn bind_node(runtime: &mut teams::Runtime, who: &str, key: &str, task
 	bind(
 		runtime,
 		who,
+		None,
 		Destination::Node {
 			key: key.to_owned(),
 			task,

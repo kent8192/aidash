@@ -1813,6 +1813,12 @@ impl<'a> Executor<'a> {
 			.catalog()
 			.get_for_run(&*run, &run.agent_id, &run.agent_version)
 			.await?;
+		if let Some(seat) = run.context.external_agent_seat.clone() {
+			return Box::pin(
+				self.advance_external_agent_seat(run, token, guard, &*home, &entry, &seat),
+			)
+			.await;
+		}
 		let agent = self.environment.agent(&entry)?;
 		// Separate phase poll frames to keep typed execution within the default worker stack.
 		match run.state.clone() {
@@ -5040,7 +5046,7 @@ impl<'a> Executor<'a> {
 					}
 				}
 				if external_job && resumed_operation && output["status"] == "allowance_exhausted"
-					&& output.get("allowance_resume_reason").is_none()
+					&& output.get(aidash_application::external_agent::ALLOWANCE_RESUME_REASON).is_none()
 				{
 					let resets_at = serde_json::from_value::<Option<chrono::DateTime<chrono::Utc>>>(
 						output["allowance_resets_at"].clone(),
@@ -5527,14 +5533,20 @@ impl<'a> Executor<'a> {
 						resume.into_state()
 					}
 					WaitingState::ExternalAgentAllowance { resets_at, mut resume } => {
+						use aidash_application::ports::execution::ExternalAgentSeatHoldState as Outage;
+						let ended = match aidash_application::external_agent::allowance_operation(&resume) {
+							Some(operation) => store.external_agent_allowance_end(run, operation).await?,
+							None => None,
+						};
 						let now = chrono::Utc::now();
-						let reason = if resets_at.is_some_and(|at| at <= now) {
-							"reported_reset"
-						} else {
-							"new_input"
+						let reason = match ended {
+							Some(Outage::Declined { .. }) => "declined",
+							_ if resets_at.is_some_and(|at| at <= now) => "reported_reset",
+							Some(Outage::Released) => "shared_release",
+							Some(Outage::Open) | None => "new_input",
 						};
 						let receipt = resume.wait_result.as_mut().ok_or_else(|| Error::Invalid("external allowance wait has no receipt".into()))?;
-						receipt["allowance_resume_reason"] = json!(reason);
+						receipt[aidash_application::external_agent::ALLOWANCE_RESUME_REASON] = json!(reason);
 						if let Some(elapsed) = receipt["allowance_wait_started_at_unix_ms"].as_i64()
 							.and_then(|started_at| now.timestamp_millis().checked_sub(started_at))
 							.and_then(|elapsed| u64::try_from(elapsed).ok())
@@ -5601,6 +5613,12 @@ impl<'a> Executor<'a> {
 					}
 					WaitingState::Approval { resume, .. }
 					| WaitingState::Reconciliation { resume, .. } => RunState::ToolCall(resume),
+					// Only a direct External Agent seat waits for its account's hold.
+					WaitingState::ProfileHold { .. } => {
+						return Err(Error::Invalid(
+							"a profile hold belongs to an External Agent seat".into(),
+						));
+					}
 					WaitingState::FailureDelivery { .. } | WaitingState::Settle { .. } => {
 						return Err(Error::Invalid(
 							"ending run requires terminal or Card Writer handling".into(),
@@ -6744,6 +6762,7 @@ mod completion;
 mod conductor_gate;
 mod duty_script;
 mod external_agent;
+mod external_agent_seat;
 mod independent_reading;
 mod mcp;
 mod media_history;

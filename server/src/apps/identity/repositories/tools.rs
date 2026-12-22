@@ -762,6 +762,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		)]);
 		q_rt.executions.insert("p1".into(), exec);
@@ -867,6 +868,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		)]);
 		q2_rt.executions.insert("p1".into(), exec);
