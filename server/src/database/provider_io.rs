@@ -312,6 +312,25 @@ where
 	.await
 }
 
+/// Spawn a detached background task with its own `&mut OutsideTx` root
+/// registered with a named [`DrainSupervisor`] slot from
+/// `RunDrains::service_slot` so shutdown awaits physical database disposal
+/// before returning (ADR 0234).
+pub(crate) fn spawn_detached_root_under<F>(
+	slot: std::sync::Arc<tokio::sync::Mutex<DrainSupervisor>>,
+	work: F,
+) -> tokio::task::JoinHandle<()>
+where
+	F: for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>
+		+ Send
+		+ 'static,
+{
+	tokio::spawn(async move {
+		let supervisor = slot.lock().await.clone();
+		let _ = isolated_root_under(&supervisor, work).await;
+	})
+}
+
 /// Spawn a detached background task registered with a named [`DrainSupervisor`]
 /// slot from `RunDrains::service_slot` so shutdown awaits physical database
 /// disposal before returning (ADR 0234).
@@ -322,17 +341,15 @@ pub(crate) fn spawn_detached_under<F>(
 where
 	F: Future<Output = ()> + Send + 'static,
 {
-	tokio::spawn(async move {
-		let supervisor = slot.lock().await.clone();
-		let _ = isolated_task_under(&supervisor, work).await;
-	})
+	spawn_detached_root_under(slot, move |_child| Box::pin(work))
 }
 
-/// Run `items` with at most `limit` concurrent items, giving each item its
-/// own isolated Tokio task and `&mut OutsideTx` root via [`try_isolated_root`]
-/// so concurrent items never share a root or per-task transaction count
-/// (ADR 0234). Dropping this future aborts every in-flight child task while
-/// preserving its [`DrainSupervisor`] cleanup fence.
+/// Run `items` with at most `limit` concurrent active items inside one
+/// isolated root and [`TaskGroup`], giving each item its own isolated Tokio
+/// task and `&mut OutsideTx` root so concurrent items never share a root or
+/// per-task transaction count (ADR 0234). Results are returned in completion
+/// order. Dropping this future cancels remaining children while keeping the
+/// enclosing [`DrainSupervisor`] cleanup fence held.
 pub(crate) async fn map_isolated_roots<I, T, W>(
 	items: impl IntoIterator<Item = I>,
 	limit: usize,
@@ -344,16 +361,53 @@ where
 		+ 'static,
 	T: Send + 'static,
 {
-	use futures_util::StreamExt as _;
+	let jobs: Vec<W> = items.into_iter().map(&mut work).collect();
+	if jobs.is_empty() {
+		return Vec::new();
+	}
+	let count = jobs.len();
 	let limit = limit.max(1);
-	futures_util::stream::iter(items)
-		.map(|item| {
-			let job = work(item);
-			async move { try_isolated_root(job).await }
+	let outcome = with_drain_supervisor(async move |supervisor| {
+		let child_supervisor = supervisor.clone();
+		let output = isolated_root_under(&supervisor, move |child| {
+			Box::pin(async move {
+				let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(limit));
+				let mut group = aidash_application::TaskGroup::new();
+				for job in jobs {
+					let semaphore = std::sync::Arc::clone(&semaphore);
+					let context = aidash_application::task_group::ChildContext::new()
+						.abort_under(child_supervisor.clone());
+					if let Err(error) =
+						group.try_spawn_root_with_context(child, context, move |item_outside| {
+							Box::pin(async move {
+								let _permit = semaphore
+									.acquire_owned()
+									.await
+									.expect("concurrency semaphore remains open");
+								job(item_outside).await
+							})
+						}) {
+						group.abort_and_join().await;
+						return Err(error);
+					}
+				}
+				let mut results = Vec::with_capacity(group.len());
+				while let Some(item) = group.join_next().await {
+					item.apply_refusal_note();
+					results.push(Ok(item.value));
+				}
+				Ok(results)
+			})
 		})
-		.buffer_unordered(limit)
-		.collect()
-		.await
+		.await?;
+		output.apply_refusal_note();
+		output.value
+	})
+	.await;
+	match outcome {
+		Ok(results) => results,
+		Err(error) => (0..count).map(|_| Err(error)).collect(),
+	}
 }
 
 /// Refuse a provider call while this task holds a transaction (ADR 0224).

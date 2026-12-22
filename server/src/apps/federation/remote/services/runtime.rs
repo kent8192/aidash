@@ -1339,26 +1339,43 @@ impl Home {
 		let scope = self.tenancy().await?;
 		let task = self.task().await?;
 		if self.local() {
-			let store = &self.federation.store;
-			let mut tx = store.pool.begin(&scope).await?;
-			let card = crate::authorization::execution::conductor::settlement::lock_card(
-				&mut *tx, task.id,
-			)
-			.await?;
-			let mut ended = store
-				.transition_in(&mut tx, task.id, task.revision, &self.owner(), next)
-				.await?;
-			crate::authorization::execution::conductor::settlement::failed(
-				store,
-				&mut tx,
-				card,
-				&mut ended,
-				Some(self.run.id),
-				reason,
-			)
-			.await?;
-			tx.commit().await?;
-			return Ok(ended);
+			let store = self.federation.store.clone();
+			let owner = self.owner();
+			let reason = reason.map(str::to_owned);
+			let task_id = task.id;
+			let task_revision = task.revision;
+			let run_id = self.run.id;
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							let card =
+								crate::authorization::execution::conductor::settlement::lock_card(
+									&mut **tx, task_id,
+								)
+								.await?;
+							let mut ended = store
+								.transition_in(tx, task_id, task_revision, &owner, next)
+								.await?;
+							crate::authorization::execution::conductor::settlement::failed(
+								&store,
+								tx,
+								card,
+								&mut ended,
+								Some(run_id),
+								reason.as_deref(),
+							)
+							.await?;
+							Ok(ended)
+						})
+						.await
+				})
+			})
+			.await
+			.map_err(|error| Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			return output.value;
 		}
 		let mut data = json!({
 			"revision":task.revision,
@@ -1385,27 +1402,46 @@ impl Home {
 		verdict: &aidash_domain::goal::VerdictRecord,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		if let Some((_, root)) = self.receiving_card().await? {
-			let mut tx = self
-				.federation
-				.store
-				.pool
-				.begin(&self.tenancy().await?)
-				.await?;
-			crate::apps::workspaces::repositories::goals::record(&mut *tx, root.id, verdict)
-				.await?;
-			tx.commit().await?;
+			let pool = self.federation.store.pool.clone();
+			let scope = self.tenancy().await?;
+			let root_id = root.id;
+			let verdict = verdict.clone();
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					pool.scoped_with(outside, &scope, async |tx| {
+						crate::apps::workspaces::repositories::goals::record(
+							&mut **tx, root_id, &verdict,
+						)
+						.await
+					})
+					.await
+				})
+			})
+			.await
+			.map_err(|error| Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			output.value?;
 		}
 		if self.local() {
+			let pool = self.federation.store.pool.clone();
 			let scope = self.tenancy().await?;
-			let mut tx = self.federation.store.pool.begin(&scope).await?;
-			let recorded = crate::apps::workspaces::repositories::goals::record(
-				&mut *tx,
-				self.run.task_id,
-				verdict,
-			)
-			.await?;
-			tx.commit().await?;
-			Ok(recorded)
+			let task_id = self.run.task_id;
+			let verdict = verdict.clone();
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					pool.scoped_with(outside, &scope, async |tx| {
+						crate::apps::workspaces::repositories::goals::record(
+							&mut **tx, task_id, &verdict,
+						)
+						.await
+					})
+					.await
+				})
+			})
+			.await
+			.map_err(|error| Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			output.value
 		} else {
 			self.command("goal_verdict", json!({
 				"run_id": self.run.id,
@@ -1599,25 +1635,39 @@ impl Home {
 			return Ok(());
 		}
 		use crate::apps::workspaces::repositories::goals;
+		let pool = self.federation.store.pool.clone();
 		let scope = self.tenancy().await?;
-		let mut tx = self.federation.store.pool.begin(&scope).await?;
-		let task = goals::locked_task(&mut *tx, child).await?;
-		if task.parent_id != Some(self.run.task_id) || task.thread_id != self.run.thread_id {
-			return Err(Error::Forbidden);
-		}
-		goals::change(
-			&mut *tx,
-			&task,
-			&self.owner(),
-			goals::Change {
-				goal: Some(goal.to_owned()),
-				expected_revision: task.revision,
-				resume: false,
-			},
-		)
-		.await?;
-		tx.commit().await?;
-		Ok(())
+		let owner = self.owner();
+		let parent_task_id = self.run.task_id;
+		let thread_id = self.run.thread_id;
+		let goal = goal.to_owned();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					let task = goals::locked_task(&mut **tx, child).await?;
+					if task.parent_id != Some(parent_task_id) || task.thread_id != thread_id {
+						return Err(Error::Forbidden);
+					}
+					goals::change(
+						&mut **tx,
+						&task,
+						&owner,
+						goals::Change {
+							goal: Some(goal),
+							expected_revision: task.revision,
+							resume: false,
+						},
+					)
+					.await?;
+					Ok(())
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value
 	}
 	pub async fn delegate(
 		&self,

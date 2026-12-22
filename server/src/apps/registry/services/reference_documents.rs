@@ -140,6 +140,7 @@ fn claimed(claim: &Value) -> Option<DocumentOriginal> {
 /// are.
 pub(crate) async fn resolve(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	identity: &SubjectIdentity,
 	documents: &mut [ReferenceDocument],
 ) -> Result<Uploads> {
@@ -158,9 +159,10 @@ pub(crate) async fn resolve(
 				"a Reference Document sent as an upload carries only its name and upload_id".into(),
 			));
 		}
-		let mut access = Access::begin(store, identity).await?;
-		let found = uploads::uploaded(store, &mut access, upload).await;
-		let file = access.finish(found).await?;
+		let file = Access::scoped(outside, store, identity, async |access| {
+			uploads::uploaded(store, access, upload).await
+		})
+		.await?;
 		let original = match &file.claim {
 			None => DocumentOriginal {
 				digest: file.digest.clone(),

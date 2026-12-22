@@ -37,7 +37,7 @@ pub(crate) async fn registry_response(
 	entries: Vec<Entry>,
 	single: bool,
 ) -> crate::Result<Response> {
-	use crate::{Error, authorization::access::Access};
+	use crate::Error;
 	if entries.iter().all(|entry| entry.installation.is_none()) {
 		return if single {
 			Ok(Response::ok().with_json(&entries.into_iter().next().ok_or(Error::Forbidden)?)?)
@@ -45,33 +45,49 @@ pub(crate) async fn registry_response(
 			Ok(Response::ok().with_json(&entries)?)
 		};
 	}
-	let mut access = Access::begin(store, identity).await?;
-	storage::lock(&mut access.tx, false).await?;
-	let result = async {
-		let output = aidash_application::marketplace::events::registry_entries(
-			&mut crate::bootstrap::marketplace_distribution_scope(&mut access),
-			entries,
-			single,
-			store.deployment.as_str(),
-		)
-		.await?;
-		if single {
-			Ok(serde_json::to_value(
-				output.into_iter().next().ok_or(Error::Forbidden)?,
-			)?)
-		} else {
-			Ok(serde_json::to_value(output)?)
-		}
-	}
-	.await;
-	management::handoff(store, access, result).await
+	let store = store.clone();
+	let identity = identity.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			let deployment = store.deployment.clone();
+			management::with_locked_handoff_boxed(
+				outside,
+				&store,
+				&identity,
+				false,
+				move |access| {
+					Box::pin(async move {
+						let output = aidash_application::marketplace::events::registry_entries(
+							&mut crate::bootstrap::marketplace_distribution_scope(access),
+							entries,
+							single,
+							deployment.as_str(),
+						)
+						.await?;
+						if single {
+							Ok(serde_json::to_value(
+								output.into_iter().next().ok_or(Error::Forbidden)?,
+							)?)
+						} else {
+							Ok(serde_json::to_value(output)?)
+						}
+					})
+				},
+			)
+			.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 pub(crate) async fn state_response(
 	store: &crate::store::Store,
 	identity: &crate::authorization::identity::SubjectIdentity,
 	mut state: crate::apps::execution::serializers::state::StateResponse,
 ) -> crate::Result<Response> {
-	use crate::authorization::access::Access;
+	use crate::Error;
 	if state
 		.registry
 		.iter()
@@ -83,30 +99,47 @@ pub(crate) async fn state_response(
 	{
 		return Ok(Response::ok().with_json(&state)?);
 	}
-	let mut access = Access::begin(store, identity).await?;
-	storage::lock(&mut access.tx, false).await?;
-	let result = async {
-		access.begin_state_registry_preload();
-		access.prepare_state_builtin_definitions().await?;
-		let mut catalog = crate::bootstrap::catalog_scope(&mut access);
-		aidash_application::ports::catalog::CatalogScope::documents(&mut catalog).await?;
-		let mut scope = crate::bootstrap::marketplace_distribution_scope(&mut access);
-		state.registry = aidash_application::marketplace::events::state_registry(
-			&mut scope,
-			state.registry,
-			store.deployment.as_str(),
-		)
-		.await?;
-		state.events = aidash_application::marketplace::events::state_events(
-			&mut scope,
-			state.events,
-			store.deployment.as_str(),
-		)
-		.await?;
-		Ok(state)
-	}
-	.await;
-	management::handoff(store, access, result).await
+	let store = store.clone();
+	let identity = identity.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			let deployment = store.deployment.clone();
+			management::with_locked_handoff_boxed(
+				outside,
+				&store,
+				&identity,
+				false,
+				move |access| {
+					Box::pin(async move {
+						access.begin_state_registry_preload();
+						access.prepare_state_builtin_definitions().await?;
+						let mut catalog = crate::bootstrap::catalog_scope(access);
+						aidash_application::ports::catalog::CatalogScope::documents(&mut catalog)
+							.await?;
+						let mut scope = crate::bootstrap::marketplace_distribution_scope(access);
+						state.registry = aidash_application::marketplace::events::state_registry(
+							&mut scope,
+							state.registry,
+							deployment.as_str(),
+						)
+						.await?;
+						state.events = aidash_application::marketplace::events::state_events(
+							&mut scope,
+							state.events,
+							deployment.as_str(),
+						)
+						.await?;
+						Ok(state)
+					})
+				},
+			)
+			.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 
 pub use super::serializers::contracts::{

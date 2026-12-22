@@ -767,6 +767,77 @@ impl Access {
 		.map(|value| value.expect("ordinary Access::scoped always opens"))
 	}
 
+	/// Open an exclusive `Access` transaction under `outside` (ADR 0234).
+	pub(crate) async fn scoped_exclusive<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async || Ok(Some(Self::begin_with_lock(store, identity, true).await?)),
+			work,
+		)
+		.await
+		.map(|value| value.expect("exclusive Access::scoped always opens"))
+	}
+
+	/// Open an Authority Change `Access` transaction under `outside` (ADR 0121, ADR 0234).
+	pub(crate) async fn scoped_change<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		actions: &[&str],
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async || Ok(Some(Self::begin_change(store, identity, actions).await?)),
+			work,
+		)
+		.await
+		.map(|value| value.expect("change Access::scoped always opens"))
+	}
+
+	/// Open a credential-less Tenant subject `Access` transaction under `outside` (ADR 0064, ADR 0234).
+	pub(crate) async fn scoped_subject<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		tenant: &str,
+		subject: &str,
+		exclusive: bool,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async || {
+				Ok(Some(
+					Self::begin_subject(store, tenant, subject, exclusive).await?,
+				))
+			},
+			work,
+		)
+		.await
+		.map(|value| value.expect("subject Access::scoped always opens"))
+	}
+
+	/// Open a read-only recovery-proof `Access` transaction under `outside` (ADR 0234).
+	pub(crate) async fn scoped_proof<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async || Ok(Some(Self::begin_proof(store, identity).await?)),
+			work,
+		)
+		.await
+		.map(|value| value.expect("proof Access::scoped always opens"))
+	}
+
 	/// Variant of [`Self::scoped`] allowing a caller-supplied setup phase (for
 	/// example `access_for_run` binding a worker grant or proof mode) while
 	/// guaranteeing disposal and post-commit hook ordering on `outside`.
@@ -827,6 +898,27 @@ impl Access {
 			}
 			Ok(value)
 		})
+	}
+
+	/// Open an ordinary `Access` transaction under `outside`, run `prepare`
+	/// before `work`, and complete with `Send` futures (ADR 0234).
+	pub(crate) async fn scoped_boxed_with<T: Send + 'static>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		prepare: impl for<'a> FnOnce(&'a mut Self) -> BoxFuture<'a, Result<()>> + Send + 'static,
+		work: impl for<'a> FnOnce(&'a mut Self) -> BoxFuture<'a, Result<T>> + Send + 'static,
+	) -> Result<T> {
+		let setup_store = store.clone();
+		let setup_identity = identity.clone();
+		let setup = Box::pin(async move {
+			let mut access = Self::begin_with_lock(&setup_store, &setup_identity, false).await?;
+			prepare(&mut access).await?;
+			Ok(Some(access))
+		});
+		Self::scoped_boxed(outside, setup, move |access, _within| work(access))
+			.await
+			.map(|value| value.expect("ordinary Access::scoped_boxed_with always opens"))
 	}
 
 	/// End a scoped transaction by its outcome. The queue starts it leaves run

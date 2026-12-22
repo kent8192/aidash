@@ -294,20 +294,27 @@ impl Fixture {
 	}
 
 	async fn claim(&self, request: &Pending) -> staging::Plan {
-		let mut tx = lock_request(&self.store, request).await.unwrap().unwrap();
-		let settings = embedding_settings::read(tx.as_mut(), TENANT).await.unwrap();
-		let plan = staging::claim(
-			tx.as_mut(),
-			TENANT,
-			IndexWork::Personal(request),
-			TARGET.into(),
-			settings.revision,
-		)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_request_lock(outside, &self.store, request, async |tx| {
+					let settings = embedding_settings::read(tx, TENANT).await?;
+					let plan = staging::claim(
+						tx,
+						TENANT,
+						IndexWork::Personal(request),
+						TARGET.into(),
+						settings.revision,
+					)
+					.await?
+					.expect("plan claimed");
+					Ok(plan)
+				})
+				.await
+				.unwrap()
+				.unwrap()
+			},
+		))
 		.await
-		.unwrap()
-		.unwrap();
-		tx.commit().await.unwrap();
-		plan
 	}
 
 	async fn entry(&self, request: &Pending) -> db::Entry {
@@ -931,10 +938,22 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 	assert!(second.revision > first.revision);
 	assert_eq!(second.pending.as_ref(), Some(&target));
 	assert!(
-		lock_pending(&f.store, TENANT, &target, first.revision)
-			.await
-			.unwrap()
-			.is_none()
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_pending_lock(
+					outside,
+					&f.store,
+					TENANT,
+					&target,
+					first.revision,
+					async |_| Ok(()),
+				)
+				.await
+			}
+		))
+		.await
+		.unwrap()
+		.is_none()
 	);
 	tick(&f.store).await.unwrap();
 	let records = f.records("embedding_attempts").await;

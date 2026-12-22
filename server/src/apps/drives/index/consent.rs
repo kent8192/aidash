@@ -189,35 +189,58 @@ async fn end(tx: &mut dyn TransactionExecutor, request: &Pending) -> Result<()> 
 	Ok(())
 }
 
-/// Hold the current policy through provider I/O. A denied subject cannot open
-/// an Access, so record that definitive refusal with a separate short write.
-pub(super) async fn requester(
+/// Hold the current policy through `work` (including the single #1908
+/// provider send). A denied subject cannot open an `Access`, so record that
+/// definitive refusal with a separate short write on `outside`.
+pub(super) async fn with_requester<T>(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	request: &Pending,
-) -> Result<Option<(Access, String)>> {
-	let mut access =
-		match Access::begin_subject(store, &request.tenant, &request.requester, false).await {
-			Ok(access) => access,
-			Err(Error::Forbidden) => {
-				store
-					.pool
-					.atomic(&TenancyScope::tenant(&request.tenant)?, async |tx| {
-						end(tx, request).await
-					})
-					.await?;
-				return Ok(None);
-			}
-			Err(error) => return Err(error),
-		};
-	access.worker();
-	access.durable_audit = true;
-	match check(&mut access, request).await {
-		Ok(Some(node)) => Ok(Some((access, node))),
-		Ok(None) | Err(Error::Forbidden) => {
-			let result = end(access.tx.as_mut(), request).await;
-			access.finish(result).await?;
-			Ok(None)
-		}
-		Err(error) => access.finish(Err(error)).await,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access, String) -> Result<T>,
+) -> Result<Option<T>> {
+	enum Outcome<T> {
+		Checked(T),
+		Lost,
 	}
+	let entered = std::sync::atomic::AtomicBool::new(false);
+	let outcome = match Access::scoped_subject(
+		outside,
+		store,
+		&request.tenant,
+		&request.requester,
+		false,
+		async |access| {
+			entered.store(true, std::sync::atomic::Ordering::Relaxed);
+			access.worker();
+			access.durable_audit = true;
+			match check(access, request).await {
+				Ok(Some(node)) => work(access, node).await.map(Outcome::Checked),
+				Ok(None) | Err(Error::Forbidden) => {
+					end(access.tx.as_mut(), request).await?;
+					Ok(Outcome::Lost)
+				}
+				Err(error) => Err(error),
+			}
+		},
+	)
+	.await
+	{
+		Ok(outcome) => outcome,
+		Err(Error::Forbidden) if !entered.load(std::sync::atomic::Ordering::Relaxed) => {
+			store
+				.pool
+				.atomic_with(
+					outside,
+					&TenancyScope::tenant(&request.tenant)?,
+					async |tx| end(tx, request).await,
+				)
+				.await?;
+			return Ok(None);
+		}
+		Err(error) => return Err(error),
+	};
+	Ok(match outcome {
+		Outcome::Checked(value) => Some(value),
+		Outcome::Lost => None,
+	})
 }

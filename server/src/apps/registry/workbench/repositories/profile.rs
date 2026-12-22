@@ -94,24 +94,42 @@ impl ProfileRepository for Repository<'_> {
 		result.map_err(Into::into)
 	}
 	async fn authorize_update(&self, tenant: &str, id: &str) -> Result<()> {
-		let pool = &self.runtime.store.pool;
+		let pool = self.runtime.store.pool.clone();
 		let actions = self.tenant_actions();
-		actions.check_binding(pool).await?;
-		let mut check = pool.begin(&TenancyScope::tenant(tenant)?).await?;
-		let result = actions
-			.require(
-				&mut check,
-				pool.dashboard_policy().as_ref(),
-				tenant,
-				aidash_domain::identity::tenant_administration::TEST_PROFILE_UPDATE,
-				id,
-			)
-			.await;
-		// Nothing is kept: `save` decides again with the write and keeps that
-		// decision; a denial is audited after the rollback.
-		check.rollback().await?;
-		actions.record_denial(pool).await?;
-		result.map_err(Into::into)
+		actions.check_binding(&pool).await?;
+		let scope = TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		let id = id.to_owned();
+		let pool_for_task = pool.clone();
+		let actions_for_task = actions.clone();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool_for_task
+					.scoped_with(outside, &scope, async |tx| {
+						tx.savepoint("profile_check").await?;
+						let result = actions_for_task
+							.require(
+								&mut *tx,
+								pool_for_task.dashboard_policy().as_ref(),
+								&tenant,
+								aidash_domain::identity::tenant_administration::TEST_PROFILE_UPDATE,
+								&id,
+							)
+							.await;
+						// Nothing is kept: `save` decides again with the write and keeps that
+						// decision; a denial is audited after the rollback.
+						tx.rollback_to_savepoint("profile_check").await?;
+						tx.release_savepoint("profile_check").await?;
+						result
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		actions.record_denial(&pool).await?;
+		output.value.map_err(Into::into)
 	}
 	async fn tenant_secret_hosts(&self, tenant: &str, name: &str) -> Result<Option<Vec<String>>> {
 		let pool = &self.runtime.store.pool;

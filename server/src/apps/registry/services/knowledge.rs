@@ -29,51 +29,53 @@ pub(crate) async fn embed_before_registration(
 	let mut pinned: Option<Entry> = None;
 	let mut vectors = Vec::with_capacity(images.len());
 	for image in images {
-		let mut access = crate::authorization::access::Access::begin(store, identity).await?;
-		let prepared: Result<_> = async {
-			let entry =
-				crate::authorization::catalog::entry(&mut access, reference, "registry.read")
+		let (entry, config, reservation) = crate::authorization::access::Access::scoped(
+			outside,
+			store,
+			identity,
+			async |access| {
+				let entry =
+					crate::authorization::catalog::entry(access, reference, "registry.read")
+						.await?;
+				// Sending images to the provider is an invocation, independent of reading the entry.
+				crate::authorization::catalog::entry(access, reference, "embedding.invoke").await?;
+				aidash_application::generation::embedding::require_reference_policy(
+					&mut crate::bootstrap::generation_embedding_authority_scope(access),
+					store.deployment.as_str(),
+					reference,
+				)
+				.await?;
+				if entry.kind != "embedding" {
+					return Err(Error::Invalid(
+						"reference images require an embedding definition".into(),
+					));
+				}
+				let config: EmbeddingConfig = serde_json::from_value(entry.config.clone())?;
+				let input = EmbeddingInput::Image {
+					media_type: &image.media_type,
+					bytes: &image.bytes,
+				};
+				input.validate(&config)?;
+				let jobs = crate::bootstrap::generation_embedding_authority_scope(access)
+					.requests(store.deployment.as_str())
 					.await?;
-			// Sending images to the provider is an invocation, independent of reading the entry.
-			crate::authorization::catalog::entry(&mut access, reference, "embedding.invoke")
+				let thread = jobs.first().map(|job| job.thread_id).unwrap_or(Uuid::nil());
+				if jobs.iter().any(|job| job.thread_id != thread) {
+					return Err(Error::Forbidden);
+				}
+				let reservation = crate::generation::embedding::reserve_input(
+					access,
+					store,
+					thread,
+					&config,
+					input,
+					crate::generation::embedding::Origin::Reference,
+				)
 				.await?;
-			aidash_application::generation::embedding::require_reference_policy(
-				&mut crate::bootstrap::generation_embedding_authority_scope(&mut access),
-				store.deployment.as_str(),
-				reference,
-			)
-			.await?;
-			if entry.kind != "embedding" {
-				return Err(Error::Invalid(
-					"reference images require an embedding definition".into(),
-				));
-			}
-			let config: EmbeddingConfig = serde_json::from_value(entry.config.clone())?;
-			let input = EmbeddingInput::Image {
-				media_type: &image.media_type,
-				bytes: &image.bytes,
-			};
-			input.validate(&config)?;
-			let jobs = crate::bootstrap::generation_embedding_authority_scope(&mut access)
-				.requests(store.deployment.as_str())
-				.await?;
-			let thread = jobs.first().map(|job| job.thread_id).unwrap_or(Uuid::nil());
-			if jobs.iter().any(|job| job.thread_id != thread) {
-				return Err(Error::Forbidden);
-			}
-			let reservation = crate::generation::embedding::reserve_input(
-				&mut access,
-				store,
-				thread,
-				&config,
-				input,
-				crate::generation::embedding::Origin::Reference,
-			)
-			.await?;
-			Ok((entry, config, reservation))
-		}
-		.await;
-		let (entry, config, reservation) = access.finish(prepared).await?;
+				Ok((entry, config, reservation))
+			},
+		)
+		.await?;
 		if pinned.as_ref().is_some_and(|previous| previous != &entry) {
 			return Err(Error::Conflict(
 				"reference embedding definition changed".into(),
@@ -394,72 +396,82 @@ impl PersonalAgents {
 			.and_then(|value| Uuid::parse_str(value).ok())
 			.ok_or_else(|| Error::Invalid("Idempotency-Key must be a UUID".into()))?;
 		let f = &self.runtime;
-		// Uploaded originals are looked up, not extracted: the extraction
-		// worker reads them after registration, so a book never holds this
-		// request open (#1168). Only the server records where they are stored.
-		let mut documents = input.documents;
-		let uploads =
-			super::reference_documents::resolve(&f.store, &identity, &mut documents).await?;
-		let draft = aidash_application::registry::personal::validate_with_uploads(
-			input.entry,
-			documents,
-			uploads.originals().collect(),
-		)?;
-		let mut access = crate::authorization::access::Access::begin(&f.store, &identity).await?;
-		let preflight: Result<_> = async {
-			let mut scope = crate::apps::registry::repositories::requests::TenantRegistration {
-				access: &mut access,
-				store: &f.store,
-				carry_results: Vec::new(),
-			};
-			let registration = aidash_application::registry::personal::prepare(
-				&mut scope,
-				&f.registry.validation(),
-				draft,
-				f.config.deployment.as_str(),
-			)
-			.await?;
-			let replay = scope.replay(&registration.entry, key).await?;
-			Ok((registration, replay))
-		}
-		.await;
-		let (registration, replay) = access.finish(preflight).await?;
-		if let Some(entry) = replay {
-			return Ok(
-				crate::apps::registry::serializers::contracts::RegistryCreateResult::new(
-					entry,
-					Vec::new(),
-				),
-			);
-		}
-		let prepared = if let Some((reference, images)) =
-			aidash_application::registry::personal::reference_images(&registration)?
-		{
-			Some(
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async |outside| {
-						embed_before_registration(&f.store, outside, &identity, &reference, &images)
-							.await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				// Uploaded originals are looked up, not extracted: the extraction
+				// worker reads them after registration, so a book never holds this
+				// request open (#1168). Only the server records where they are stored.
+				let mut documents = input.documents;
+				let uploads = super::reference_documents::resolve(
+					&f.store,
+					outside,
+					&identity,
+					&mut documents,
+				)
+				.await?;
+				let draft = aidash_application::registry::personal::validate_with_uploads(
+					input.entry,
+					documents,
+					uploads.originals().collect(),
+				)?;
+				let (registration, replay) = crate::authorization::access::Access::scoped(
+					outside,
+					&f.store,
+					&identity,
+					async |access| {
+						let mut scope =
+							crate::apps::registry::repositories::requests::TenantRegistration {
+								access,
+								store: &f.store,
+								carry_results: Vec::new(),
+							};
+						let registration = aidash_application::registry::personal::prepare(
+							&mut scope,
+							&f.registry.validation(),
+							draft,
+							f.config.deployment.as_str(),
+						)
+						.await?;
+						let replay = scope.replay(&registration.entry, key).await?;
+						Ok((registration, replay))
 					},
-				))
-				.await?,
-			)
-		} else {
-			None
-		};
-		let mut access = crate::authorization::access::Access::begin_change(
-			&f.store,
-			&identity,
-			&["registry.create"],
-		)
-		.await?;
-		let result = async {
-			let mut registration = registration;
-			registration.objects = uploads.take(&f.store, &mut access).await?;
-			register(f, &mut access, registration, prepared, key).await
-		}
-		.await;
-		access.finish(result).await
+				)
+				.await?;
+				if let Some(entry) = replay {
+					return Ok(
+						crate::apps::registry::serializers::contracts::RegistryCreateResult::new(
+							entry,
+							Vec::new(),
+						),
+					);
+				}
+				let prepared = if let Some((reference, images)) =
+					aidash_application::registry::personal::reference_images(&registration)?
+				{
+					Some(
+						embed_before_registration(
+							&f.store, outside, &identity, &reference, &images,
+						)
+						.await?,
+					)
+				} else {
+					None
+				};
+				crate::authorization::access::Access::scoped_change(
+					outside,
+					&f.store,
+					&identity,
+					&["registry.create"],
+					async |access| {
+						let mut registration = registration;
+						registration.objects = uploads.take(&f.store, access).await?;
+						register(f, access, registration, prepared, key).await
+					},
+				)
+				.await
+			},
+		))
+		.await
 	}
 }
 
@@ -473,9 +485,19 @@ impl PersonalAgents {
 		id: &str,
 		version: &str,
 	) -> Result<crate::apps::registry::serializers::knowledge::PersonalDocuments> {
-		let (access, listed) = self.registered_documents(actor, id, version).await?;
-		let result = listed.map(|listed| listed.view());
-		access.finish(result).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				self.with_registered_documents(
+					outside,
+					actor,
+					id,
+					version,
+					async |_access, listed| Ok(listed.view()),
+				)
+				.await
+			},
+		))
+		.await
 	}
 
 	/// Stop a waiting extraction of the document at `document` in the
@@ -489,20 +511,28 @@ impl PersonalAgents {
 		document: usize,
 	) -> Result<crate::apps::registry::serializers::knowledge::PersonalDocuments> {
 		use crate::apps::registry::models::extraction_records;
-		let (mut access, listed) = self.registered_documents(actor, id, version).await?;
-		let result = async {
-			let mut listed = listed?;
-			let (source, index) = listed.extraction(document, cancellable)?;
-			if !extraction_records::cancel(&mut **access.tx, &source, index).await? {
-				return Err(Error::Conflict(
-					"DOCUMENT_STATE: only a document still being extracted can be cancelled".into(),
-				));
-			}
-			listed.reread(&mut **access.tx).await?;
-			Ok(listed.view())
-		}
-		.await;
-		access.finish(result).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				self.with_registered_documents(
+					outside,
+					actor,
+					id,
+					version,
+					async |access, mut listed| {
+						let (source, index) = listed.extraction(document, cancellable)?;
+						if !extraction_records::cancel(&mut **access.tx, &source, index).await? {
+							return Err(Error::Conflict(
+								"DOCUMENT_STATE: only a document still being extracted can be cancelled".into(),
+							));
+						}
+						listed.reread(&mut **access.tx).await?;
+						Ok(listed.view())
+					},
+				)
+				.await
+			},
+		))
+		.await
 	}
 
 	/// Have a waiting or cancelled extraction of the document at `document`
@@ -515,31 +545,44 @@ impl PersonalAgents {
 		document: usize,
 	) -> Result<crate::apps::registry::serializers::knowledge::PersonalDocuments> {
 		use crate::apps::registry::models::extraction_records;
-		let (mut access, listed) = self.registered_documents(actor, id, version).await?;
-		let result = async {
-			let mut listed = listed?;
-			let (source, index) = listed.extraction(document, retriable)?;
-			if !extraction_records::retry_now(&mut **access.tx, &source, index).await? {
-				return Err(Error::Conflict(
-					"DOCUMENT_STATE: only a waiting or cancelled extraction can be retried".into(),
-				));
-			}
-			listed.reread(&mut **access.tx).await?;
-			Ok(listed.view())
-		}
-		.await;
-		access.finish(result).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				self.with_registered_documents(
+					outside,
+					actor,
+					id,
+					version,
+					async |access, mut listed| {
+						let (source, index) = listed.extraction(document, retriable)?;
+						if !extraction_records::retry_now(&mut **access.tx, &source, index).await? {
+							return Err(Error::Conflict(
+								"DOCUMENT_STATE: only a waiting or cancelled extraction can be retried".into(),
+							));
+						}
+						listed.reread(&mut **access.tx).await?;
+						Ok(listed.view())
+					},
+				)
+				.await
+			},
+		))
+		.await
 	}
 
-	/// The documents of a version the actor registered, with the open access
-	/// the caller finishes. Only that person sees them, so anyone else is told
-	/// the agent is unavailable.
-	async fn registered_documents(
+	/// Run `work` on the documents of a version the actor registered, within
+	/// one scoped access transaction. Only that person sees them, so anyone
+	/// else is told the agent is unavailable.
+	async fn with_registered_documents<T>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: crate::authorization::identity::Actor,
 		id: &str,
 		version: &str,
-	) -> Result<(crate::authorization::access::Access, Result<Listed>)> {
+		work: impl for<'a> AsyncFnOnce(
+			&'a mut crate::authorization::access::Access,
+			Listed,
+		) -> Result<T>,
+	) -> Result<T> {
 		use crate::apps::registry::models::Definition;
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -548,25 +591,24 @@ impl PersonalAgents {
 			return Err(Error::Forbidden);
 		};
 		let f = &self.runtime;
-		let mut access = crate::authorization::access::Access::begin(&f.store, &identity).await?;
-		let listed = async {
+		crate::authorization::access::Access::scoped(outside, &f.store, &identity, async |access| {
 			let unavailable = || Error::NotFound("personal agent unavailable".into());
 			let registered: Option<i32> = crate::database::native::query_scalar(
 				&Query::select()
-					.expr(Expr::value(1_i32))
-					.from(Alias::new("registry_requests"))
-					.and_where(Expr::col("tenant").eq(Expr::value(&identity.tenant)))
-					.and_where(Expr::col("principal").eq(Expr::value(&identity.subject)))
-					.and_where(Expr::col("entity_id").eq(Expr::value(id)))
-					// The registration of this exact version, not another
-					// version of the same id.
-					.and_where(Expr::cust_with_values(
-						"request->>'version' = ?",
-						[Expr::value(version.to_owned())],
-					))
-					.limit(1)
-					.to_owned()
-					.to_string(PostgresQueryBuilder),
+						.expr(Expr::value(1_i32))
+						.from(Alias::new("registry_requests"))
+						.and_where(Expr::col("tenant").eq(Expr::value(&identity.tenant)))
+						.and_where(Expr::col("principal").eq(Expr::value(&identity.subject)))
+						.and_where(Expr::col("entity_id").eq(Expr::value(id)))
+						// The registration of this exact version, not another
+						// version of the same id.
+						.and_where(Expr::cust_with_values(
+							"request->>'version' = ?",
+							[Expr::value(version.to_owned())],
+						))
+						.limit(1)
+						.to_owned()
+						.to_string(PostgresQueryBuilder),
 			)
 			.scalar_optional(&mut **access.tx)
 			.await?;
@@ -576,10 +618,10 @@ impl PersonalAgents {
 			let entry = Definition::read_in(&mut **access.tx, id, version)
 				.await
 				.map_err(|_| unavailable())?;
-			Listed::read(&mut **access.tx, &entry).await
-		}
-		.await;
-		Ok((access, listed))
+			let listed = Listed::read(&mut **access.tx, &entry).await?;
+			work(access, listed).await
+		})
+		.await
 	}
 }
 

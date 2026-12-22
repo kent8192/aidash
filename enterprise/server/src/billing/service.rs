@@ -11,7 +11,7 @@ use super::rules;
 use super::settings::{Settings, Tier};
 use super::store::{self, UsageRow};
 use aidash_application::tenancy::TenancyScope;
-use aidash_server::database::native::Pool;
+use aidash_server::database::{dispatch_provider, native::Pool, run_owner};
 use aidash_server::{Error, Result};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::Serialize;
@@ -155,44 +155,61 @@ impl Billing {
 
 	/// Moves the account's Subscription to `tier`, which the account's Tenants
 	/// must fit: the Tenant limit and the Node limit both count.
+	///
+	/// Uses Read → Call → Write so neither `NodeCount::nodes` nor
+	/// `PaymentState` runs while a database transaction is open (ADR 0234).
 	pub async fn change_tier(&self, owner: Uuid, account: Uuid, tier: &str) -> Result<()> {
-		self.owned(owner, account).await?;
 		let target: &Tier = self
 			.settings
 			.paid(tier)
 			.ok_or_else(|| Error::Invalid("unknown Tier".into()))?;
-		if self.payments.subscription(account).await?.is_none() {
-			return Err(refused(rules::LimitRefusal::NoActiveSubscription));
-		}
-		let mut tx = self.pool.begin(&TenancyScope::NoTenant).await?;
-		let row = store::lock_account(&mut *tx, account)
-			.await?
-			.ok_or_else(|| Error::NotFound("billing account".into()))?;
-		if row.owner_identity != owner {
-			return Err(Error::NotFound("billing account".into()));
-		}
-		let mut tenants = store::covered_tenants(&mut *tx, account).await?;
-		tenants.sort();
-		for tenant in &tenants {
-			aidash_server::authorization::services::nodes::lock_capacity(&mut *tx, tenant).await?;
-		}
-		let mut most_nodes = 0;
-		for tenant in &tenants {
-			most_nodes = most_nodes.max(self.nodes.nodes(tenant).await?);
-		}
-		if let Some(refusal) = rules::tier_change_refusal(target, count(tenants.len()), most_nodes)
-		{
-			return Err(refused(refusal));
-		}
-		self.payments.change_tier(account, tier).await?;
-		tx.commit().await?;
-		Ok(())
+		run_owner(aidash_server::database::run_root(async |outside| {
+			// Phase 1 (Read): verify ownership and snapshot covered Tenants.
+			let mut tenants = self
+				.pool
+				.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+					let row = store::lock_account(&mut **tx, account)
+						.await?
+						.ok_or_else(|| Error::NotFound("billing account".into()))?;
+					if row.owner_identity != owner {
+						return Err(Error::NotFound("billing account".into()));
+					}
+					store::covered_tenants(&mut **tx, account).await
+				})
+				.await?;
+			tenants.sort();
+			// Phase 2 (Call): check subscription and live Node counts outside any transaction.
+			let subscription =
+				dispatch_provider(outside, async || self.payments.subscription(account).await)
+					.await?;
+			if subscription.is_none() {
+				return Err(refused(rules::LimitRefusal::NoActiveSubscription));
+			}
+			let mut most_nodes = 0;
+			for tenant in &tenants {
+				most_nodes = most_nodes.max(self.nodes.nodes(tenant).await?);
+			}
+			if let Some(refusal) =
+				rules::tier_change_refusal(target, count(tenants.len()), most_nodes)
+			{
+				return Err(refused(refusal));
+			}
+			// Phase 3 (Call): publish Tier change outside any database transaction.
+			dispatch_provider(outside, async || {
+				self.payments.change_tier(account, tier).await
+			})
+			.await
+		}))
+		.await
 	}
 
 	/// Records `party`'s consent, by `identity`, to attaching `tenant` to
 	/// `account`, and attaches it once the other party has consented too.
 	/// The caller has authenticated `identity` as `party`; for the account's
 	/// owner this checks that it owns the account.
+	///
+	/// Uses Read → Call → Write so neither `PaymentState::subscription` nor
+	/// `NodeCount::nodes` runs while a database transaction is open (ADR 0234).
 	pub async fn consent(
 		&self,
 		party: Party,
@@ -200,62 +217,138 @@ impl Billing {
 		tenant: &str,
 		account: Uuid,
 	) -> Result<Consented> {
-		self.pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
-				let row = store::lock_account(tx, account)
-					.await?
-					.ok_or_else(|| Error::NotFound("billing account".into()))?;
-				if party == Party::AccountOwner && row.owner_identity != identity {
-					return Err(Error::NotFound("billing account".into()));
+		enum Preflight {
+			Attached,
+			ReadyToAttach,
+			Waiting,
+		}
+		enum Attempt {
+			Done(Consented),
+			NeedPrefetch,
+		}
+		run_owner(aidash_server::database::run_root(async |outside| {
+			let mut prefetched: Option<(Option<super::payments::Subscription>, u32)> = None;
+			loop {
+				if prefetched.is_none() {
+					let preflight = self
+						.pool
+						.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+							let row = store::lock_account(&mut **tx, account)
+								.await?
+								.ok_or_else(|| Error::NotFound("billing account".into()))?;
+							if party == Party::AccountOwner && row.owner_identity != identity {
+								return Err(Error::NotFound("billing account".into()));
+							}
+							if store::tenant_deleted(&mut **tx, tenant).await? != Some(false) {
+								return Err(Error::NotFound("tenant".into()));
+							}
+							if store::attached_account(&mut **tx, tenant).await? == Some(account) {
+								return Ok(Preflight::Attached);
+							}
+							let now = store::database_now(&mut **tx).await?;
+							let consents = store::consents(&mut **tx, tenant, account, now).await?;
+							if consents.iter().any(|c| c.party == party.other()) {
+								Ok(Preflight::ReadyToAttach)
+							} else {
+								Ok(Preflight::Waiting)
+							}
+						})
+						.await?;
+					match preflight {
+						Preflight::Attached => return Ok(Consented::Attached),
+						Preflight::ReadyToAttach => {
+							let subscription = dispatch_provider(outside, async || {
+								self.payments.subscription(account).await
+							})
+							.await?;
+							let nodes = self.nodes.nodes(tenant).await?;
+							prefetched = Some((subscription, nodes));
+						}
+						Preflight::Waiting => {}
+					}
 				}
-				// Every consent and transition shares the same Tenant serialization,
-				// after the receiving account lock. A competing move must not reuse
-				// consents that another completed move has already consumed.
-				aidash_server::authorization::services::nodes::lock_capacity(tx, tenant).await?;
-				if store::tenant_deleted(tx, tenant).await? != Some(false) {
-					return Err(Error::NotFound("tenant".into()));
+				let snapshot = prefetched.as_ref();
+				let attempt = self
+					.pool
+					.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+						let row = store::lock_account(tx, account)
+							.await?
+							.ok_or_else(|| Error::NotFound("billing account".into()))?;
+						if party == Party::AccountOwner && row.owner_identity != identity {
+							return Err(Error::NotFound("billing account".into()));
+						}
+						// Every consent and transition shares the same Tenant serialization,
+						// after the receiving account lock. A competing move must not reuse
+						// consents that another completed move has already consumed.
+						aidash_server::authorization::services::nodes::lock_capacity(tx, tenant)
+							.await?;
+						if store::tenant_deleted(tx, tenant).await? != Some(false) {
+							return Err(Error::NotFound("tenant".into()));
+						}
+						if store::attached_account(tx, tenant).await? == Some(account) {
+							// The caller's authority and Tenant liveness have been checked.
+							// No new capacity or consent is needed for an unchanged attachment.
+							return Ok(Attempt::Done(Consented::Attached));
+						}
+						let now = store::database_now(tx).await?;
+						let current_consents = store::consents(tx, tenant, account, now).await?;
+						if current_consents.iter().any(|c| c.party == party.other())
+							&& snapshot.is_none()
+						{
+							// The other party consented between preflight and locking; fetch
+							// subscription and live Node count outside the transaction first.
+							return Ok(Attempt::NeedPrefetch);
+						}
+						store::consent(
+							tx,
+							tenant,
+							account,
+							party.as_str(),
+							identity,
+							now,
+							now + Duration::days(CONSENT_DAYS),
+						)
+						.await?;
+						let consents = store::consents(tx, tenant, account, now).await?;
+						let Some(other) = consents.iter().find(|c| c.party == party.other()) else {
+							return Ok(Attempt::Done(Consented::AwaitingOtherParty));
+						};
+						let Some((subscription, nodes)) = snapshot else {
+							return Ok(Attempt::NeedPrefetch);
+						};
+						let (administrator, owner) = match party {
+							Party::TenantAdministrator => (identity, other.identity_id),
+							Party::AccountOwner => (other.identity_id, identity),
+						};
+						let covered = store::covered_tenants(tx, account).await?;
+						let others = covered.iter().filter(|covered| *covered != tenant).count();
+						if let Some(refusal) = rules::attach_refusal(
+							&self.settings,
+							subscription.as_ref(),
+							count(others),
+							*nodes,
+							now,
+						) {
+							return Err(refused(refusal));
+						}
+						store::attach(tx, tenant, account, administrator, owner, now).await?;
+						Ok(Attempt::Done(Consented::Attached))
+					})
+					.await?;
+				match attempt {
+					Attempt::Done(outcome) => return Ok(outcome),
+					Attempt::NeedPrefetch => {
+						let subscription = dispatch_provider(outside, async || {
+							self.payments.subscription(account).await
+						})
+						.await?;
+						let nodes = self.nodes.nodes(tenant).await?;
+						prefetched = Some((subscription, nodes));
+					}
 				}
-				if store::attached_account(tx, tenant).await? == Some(account) {
-					// The caller's authority and Tenant liveness have been checked.
-					// No new capacity or consent is needed for an unchanged attachment.
-					return Ok(Consented::Attached);
-				}
-				let now = store::database_now(tx).await?;
-				store::consent(
-					tx,
-					tenant,
-					account,
-					party.as_str(),
-					identity,
-					now,
-					now + Duration::days(CONSENT_DAYS),
-				)
-				.await?;
-				let consents = store::consents(tx, tenant, account, now).await?;
-				let Some(other) = consents.iter().find(|c| c.party == party.other()) else {
-					return Ok(Consented::AwaitingOtherParty);
-				};
-				let (administrator, owner) = match party {
-					Party::TenantAdministrator => (identity, other.identity_id),
-					Party::AccountOwner => (other.identity_id, identity),
-				};
-				let subscription = self.payments.subscription(account).await?;
-				let nodes = self.nodes.nodes(tenant).await?;
-				let covered = store::covered_tenants(tx, account).await?;
-				let others = covered.iter().filter(|covered| *covered != tenant).count();
-				if let Some(refusal) = rules::attach_refusal(
-					&self.settings,
-					subscription.as_ref(),
-					count(others),
-					nodes,
-					now,
-				) {
-					return Err(refused(refusal));
-				}
-				store::attach(tx, tenant, account, administrator, owner, now).await?;
-				Ok(Consented::Attached)
-			})
-			.await
+			}
+		}))
+		.await
 	}
 
 	/// The usage of every Tenant over `from..=to`, for a Deployment

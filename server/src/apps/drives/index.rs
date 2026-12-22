@@ -258,19 +258,26 @@ async fn defer(store: &Store, request: &Pending) -> Result<()> {
 }
 
 /// Lock the request and the Tenant's active embedding generation for one
-/// step. `None` when another worker settled the request meanwhile.
-async fn lock_request(
+/// scoped step. Returns `None` when another worker settled the request
+/// meanwhile.
+async fn with_request_lock<T>(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	pending: &Pending,
-) -> Result<Option<crate::database::native::Transaction>> {
+	work: impl for<'t> AsyncFnOnce(&'t mut dyn TransactionExecutor) -> Result<T>,
+) -> Result<Option<T>> {
 	let tenant = &pending.tenant;
 	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = store.pool.begin(&scope).await?;
-	if lock_request_in(tx.as_mut(), pending).await? {
-		Ok(Some(tx))
-	} else {
-		Ok(None)
-	}
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			if lock_request_in(tx.as_mut(), pending).await? {
+				work(tx.as_mut()).await.map(Some)
+			} else {
+				Ok(None)
+			}
+		})
+		.await
 }
 
 async fn lock_request_in(tx: &mut dyn TransactionExecutor, pending: &Pending) -> Result<bool> {
@@ -304,50 +311,63 @@ async fn process(
 	outside: &mut aidash_application::OutsideTx,
 	pending: &Pending,
 ) -> Result<()> {
-	let Some((mut access, _)) = consent::requester(store, pending).await? else {
+	let Some(held) = consent::with_requester(outside, store, pending, async |access, _node| {
+		paid::blocked(
+			access.tx.as_mut(),
+			&pending.tenant,
+			paid::Build::Drive(pending.id),
+		)
+		.await
+	})
+	.await?
+	else {
 		return Ok(());
 	};
-	let held = paid::blocked(
-		access.tx.as_mut(),
-		&pending.tenant,
-		paid::Build::Drive(pending.id),
-	)
-	.await;
-	if access.finish(held).await? {
+	if held {
 		// Check authority periodically even while held, without taking a queue
 		// slot from independent requests or preparing any document.
-		let Some(mut tx) = lock_request(store, pending).await? else {
-			return Ok(());
-		};
-		if paid::blocked(tx.as_mut(), &pending.tenant, paid::Build::Drive(pending.id)).await? {
-			db::update(
-				tx.as_mut(),
-				"drive_index_requests",
-				&pending.tenant,
-				pending.id,
-				[(
-					"retry_at",
-					Expr::value(chrono::Utc::now() + chrono::Duration::seconds(30)).into(),
-				)],
-			)
-			.await?;
-		}
-		return tx.commit().await;
+		with_request_lock(outside, store, pending, async |tx| {
+			if paid::blocked(tx, &pending.tenant, paid::Build::Drive(pending.id)).await? {
+				db::update(
+					tx,
+					"drive_index_requests",
+					&pending.tenant,
+					pending.id,
+					[(
+						"retry_at",
+						Expr::value(chrono::Utc::now() + chrono::Duration::seconds(30)).into(),
+					)],
+				)
+				.await?;
+			}
+			Ok(())
+		})
+		.await?;
+		return Ok(());
 	}
 	let tenant = &pending.tenant;
-	let Some(mut tx) = lock_request(store, pending).await? else {
-		return Ok(());
-	};
-	let work = IndexWork::Personal(pending);
-	if paid::blocked(tx.as_mut(), tenant, work.build()).await? {
-		return Ok(());
-	}
-	let settings = embedding_settings::read(tx.as_mut(), tenant).await?;
-	let (key, embedding) = config_for_reference(tx.as_mut(), tenant, &settings.active).await?;
-	let plan = staging::claim(tx.as_mut(), tenant, work, key, settings.revision).await?;
-	tx.commit().await?;
-	if let Some(plan) = plan {
-		run_plan(store, outside, tenant, work, &embedding, plan).await?;
+	let claimed = with_request_lock(outside, store, pending, async |tx| {
+		let work = IndexWork::Personal(pending);
+		if paid::blocked(tx, tenant, work.build()).await? {
+			return Ok(None);
+		}
+		let settings = embedding_settings::read(tx, tenant).await?;
+		let (key, embedding) = config_for_reference(tx, tenant, &settings.active).await?;
+		let plan = staging::claim(tx, tenant, work, key, settings.revision).await?;
+		Ok(plan.map(|plan| (embedding, plan)))
+	})
+	.await?
+	.flatten();
+	if let Some((embedding, plan)) = claimed {
+		run_plan(
+			store,
+			outside,
+			tenant,
+			IndexWork::Personal(pending),
+			&embedding,
+			plan,
+		)
+		.await?;
 	}
 	Ok(())
 }
@@ -370,7 +390,7 @@ async fn run_plan(
 		}
 		populate(store, outside, tenant, &claim, embedding, &prepared, work).await?;
 		if let IndexWork::Personal(request) = work {
-			publish(store, request, &claim).await?;
+			publish(store, outside, request, &claim).await?;
 		}
 		Ok(())
 	};
@@ -467,12 +487,14 @@ async fn lock_drive(tx: &mut dyn TransactionExecutor, request: &Pending, node: &
 	Ok(())
 }
 
-async fn publish(store: &Store, request: &Pending, claim: &staging::Claim) -> Result<()> {
-	let Some((mut access, node)) = consent::requester(store, request).await? else {
-		return Ok(());
-	};
+async fn publish(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	request: &Pending,
+	claim: &staging::Claim,
+) -> Result<()> {
 	let tenant = &request.tenant;
-	let result = async {
+	let _ = consent::with_requester(outside, store, request, async |access, node| {
 		let tx = access.tx.as_mut();
 		if !current(tx, request, claim).await? {
 			return Ok(());
@@ -494,9 +516,9 @@ async fn publish(store: &Store, request: &Pending, claim: &staging::Claim) -> Re
 			],
 		)
 		.await
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await?;
+	Ok(())
 }
 
 async fn estimate_indexing(
@@ -639,14 +661,22 @@ async fn rebuild_pending(store: &Store) -> Result<()> {
 		tenant: String,
 		pending: EmbeddingRef,
 	}
-	let mut tx = store.pool.begin(&MAINTENANCE).await?;
 	let query = Query::select()
 		.columns(["tenant", "pending", "revision"].map(Alias::new))
 		.from(Alias::new("tenant_embedding_settings"))
 		.and_where(db::col("pending").is_not_null())
 		.to_owned();
-	let generations = db::rows::<Generation>(tx.as_mut(), &query).await?;
-	tx.commit().await?;
+	let generations = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async |outside| {
+			store
+				.pool
+				.scoped_with(outside, &MAINTENANCE, async |tx| {
+					db::rows::<Generation>(tx.as_mut(), &query).await
+				})
+				.await
+		}),
+	)
+	.await?;
 	let _ = crate::database::provider_io::map_isolated_roots(generations, 2, |generation| {
 		let store = store.clone();
 		move |outside| {
@@ -669,34 +699,41 @@ async fn rebuild_pending(store: &Store) -> Result<()> {
 	Ok(())
 }
 
-/// The Tenant's settings row, locked, while `reference` is still the pending
-/// generation; `None` once another generation replaced it.
-async fn lock_pending(
+/// Run `work` while the Tenant's settings row is locked and `reference` is
+/// still the pending generation; returns `None` once another generation
+/// replaced it.
+async fn with_pending_lock<T>(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	reference: &EmbeddingRef,
 	revision: i64,
-) -> Result<Option<crate::database::native::Transaction>> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
-	embedding_settings::lock_tenant(tx.as_mut(), tenant, LockType::KeyShare).await?;
-	let settings = db::select("tenant_embedding_settings", tenant)
-		.and_where(db::col("revision").eq(revision))
-		.lock(LockType::Update)
-		.to_owned();
-	#[derive(Deserialize)]
-	struct PendingSetting {
-		pending: Option<EmbeddingRef>,
-	}
-	let current = db::rows::<PendingSetting>(tx.as_mut(), &settings)
-		.await?
-		.pop()
-		.and_then(|row| row.pending);
-	if current.as_ref() != Some(reference)
-		|| paid::blocked(tx.as_mut(), tenant, paid::Build::Switch(revision)).await?
-	{
-		return Ok(None);
-	}
-	Ok(Some(tx))
+	work: impl for<'t> AsyncFnOnce(&'t mut dyn TransactionExecutor) -> Result<T>,
+) -> Result<Option<T>> {
+	store
+		.pool
+		.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			embedding_settings::lock_tenant(tx.as_mut(), tenant, LockType::KeyShare).await?;
+			let settings = db::select("tenant_embedding_settings", tenant)
+				.and_where(db::col("revision").eq(revision))
+				.lock(LockType::Update)
+				.to_owned();
+			#[derive(Deserialize)]
+			struct PendingSetting {
+				pending: Option<EmbeddingRef>,
+			}
+			let current = db::rows::<PendingSetting>(tx.as_mut(), &settings)
+				.await?
+				.pop()
+				.and_then(|row| row.pending);
+			if current.as_ref() != Some(reference)
+				|| paid::blocked(tx.as_mut(), tenant, paid::Build::Switch(revision)).await?
+			{
+				return Ok(None);
+			}
+			work(tx.as_mut()).await.map(Some)
+		})
+		.await
 }
 
 async fn rebuild_generation(
@@ -706,14 +743,15 @@ async fn rebuild_generation(
 	reference: &EmbeddingRef,
 	revision: i64,
 ) -> Result<()> {
-	let Some(mut tx) = lock_pending(store, tenant, reference, revision).await? else {
-		return Ok(());
-	};
-	let (key, embedding) = config_for_reference(tx.as_mut(), tenant, reference).await?;
 	let work = IndexWork::Switch(revision);
-	let plan = staging::claim(tx.as_mut(), tenant, work, key, revision).await?;
-	tx.commit().await?;
-	if let Some(mut plan) = plan {
+	let claimed = with_pending_lock(outside, store, tenant, reference, revision, async |tx| {
+		let (key, embedding) = config_for_reference(tx, tenant, reference).await?;
+		let plan = staging::claim(tx, tenant, work, key, revision).await?;
+		Ok(plan.map(|plan| (embedding, plan)))
+	})
+	.await?
+	.flatten();
+	if let Some((embedding, mut plan)) = claimed {
 		plan.missing.truncate(16);
 		run_plan(store, outside, tenant, work, &embedding, plan).await?;
 	}
@@ -807,15 +845,17 @@ impl Embedding<'_> {
 					// Check consent before preparing the request so a revoked
 					// requester never leaves an uncertain paid attempt or
 					// performs unnecessary provider metadata calls.
-					let Some((access, node)) = consent::requester(store, request).await? else {
+					let Some(()) =
+						consent::with_requester(outside, store, request, async |_access, node| {
+							if Some(node.as_str()) != expected_node {
+								return Err(Error::Conflict("Drive moved before dispatch".into()));
+							}
+							Ok(())
+						})
+						.await?
+					else {
 						return Err(aidash_application::Error::Forbidden);
 					};
-					let precheck = if Some(node.as_str()) != expected_node {
-						Err(Error::Conflict("Drive moved before dispatch".into()))
-					} else {
-						Ok(())
-					};
-					access.finish(precheck).await?;
 					let prepared = transport
 						.embedding
 						.prepare_embed(outside, config, input)
@@ -823,28 +863,26 @@ impl Embedding<'_> {
 					// Commit the paid dispatch row before opening the policy
 					// lease so this task never holds two transactions.
 					dispatch.begin().await?;
-					let Some((access, node)) = consent::requester(store, request).await? else {
+					let Some(vector) =
+						consent::with_requester(outside, store, request, async |access, node| {
+							if Some(node.as_str()) != expected_node {
+								return Err(Error::Conflict("Drive moved before dispatch".into()));
+							}
+							// The policy lease stays open for this single send via the
+							// narrow ADR 0224 exception token (#1908), which cannot
+							// issue `OutsideTx` or cover a second send.
+							crate::database::provider_io::with_drive_personal_index_send(
+								access,
+								async |token| prepared.send_once_for_drive_index(token, None).await,
+							)
+							.await
+							.map(|reply| reply.vector)
+							.map_err(Error::from)
+						})
+						.await?
+					else {
 						return Err(aidash_application::Error::Forbidden);
 					};
-					if Some(node.as_str()) != expected_node {
-						return access
-							.finish(Err(Error::Conflict("Drive moved before dispatch".into())))
-							.await
-							.map_err(Into::into);
-					}
-					// The policy lease stays open for this single send via the
-					// narrow ADR 0224 exception token (#1908), which cannot
-					// issue `OutsideTx` or cover a second send.
-					let result = crate::database::provider_io::with_drive_personal_index_send(
-						&access,
-						async |token| prepared.send_once_for_drive_index(token, None).await,
-					)
-					.await
-					.map(|reply| reply.vector);
-					let vector = access
-						.finish(result.map_err(Error::from))
-						.await
-						.map_err(aidash_application::Error::from)?;
 					dispatch.received(&vector).await?;
 					Ok(vector)
 				} else {
