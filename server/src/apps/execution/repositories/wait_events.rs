@@ -267,7 +267,12 @@ mod postgres {
 		}
 		tx.commit().await.unwrap();
 		let reader = store.for_run(scope.clone());
-		let team = WaitFilter::TeamTasks { tasks: vec![task] };
+		// A hand-over still out beside a team is read under the team's filter (#2008).
+		let mut mixed = run.recovery.clone();
+		mixed.team_wait = true;
+		mixed.team_tasks = vec![Uuid::new_v4()];
+		mixed.handoff_task = Some(task);
+		let team = WaitFilter::from_recovery(&mixed);
 		let mut cursor = 0;
 		let mut sizes = vec![];
 		loop {

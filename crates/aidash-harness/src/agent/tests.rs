@@ -289,6 +289,10 @@ struct State {
 	/// A person's answer that lands just before the system closes the Home
 	/// request, as when both race for it.
 	answered_just_before_close: Mutex<Option<Value>>,
+	/// Refusals the Card Writer gives the next Conductor waits, in order.
+	wait_denials: Mutex<VecDeque<aidash_domain::conductor_wait::ConductorWaitDenial>>,
+	/// Why the Card Writer refuses every completion of the Conductor.
+	completion_denial: Mutex<Option<aidash_domain::conductor_wait::ConductorWaitDenial>>,
 	/// Answers of `approval_judgement` in call order; once empty, nothing is the
 	/// approval Decider's to judge.
 	approval_judgements: Mutex<VecDeque<Option<JudgeRequest>>>,
@@ -444,6 +448,33 @@ fn unexpected(operation: &str) -> ! {
 
 #[async_trait]
 impl ExecutionStore for Backend {
+	async fn save_gated_wait(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+		_: aidash_application::ports::execution::WaitGate,
+	) -> Result<aidash_application::ports::execution::GatedSave> {
+		use aidash_application::ports::execution::GatedSave;
+		let denial = self.0.wait_denials.lock().unwrap().pop_front();
+		if let Some(denial) = denial {
+			return Ok(GatedSave::Denied(Box::new(denial)));
+		}
+		self.save_run(run, token, event).await?;
+		Ok(GatedSave::Saved)
+	}
+	async fn conductor_completion_gate(
+		&self,
+		_: &Run,
+	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
+		Ok(self
+			.0
+			.completion_denial
+			.lock()
+			.unwrap()
+			.clone()
+			.map(Box::new))
+	}
 	async fn held_work_revision(&self, _: &Run) -> Result<Option<u64>> {
 		Ok(*self.0.held_work_revision.lock().unwrap())
 	}
@@ -2109,6 +2140,8 @@ fn fixture() -> Fixture {
 		unconfirmed_child: None,
 		answer_deadline: None,
 		answered_just_before_close: Mutex::new(None),
+		wait_denials: Mutex::new(VecDeque::new()),
+		completion_denial: Mutex::new(None),
 		approval_judgements: Mutex::new(VecDeque::new()),
 		settlements: Mutex::new(vec![]),
 		settle_ignored: false,
@@ -6548,6 +6581,31 @@ async fn work_return_with_more_held_work_continues_without_waiting(
 	)));
 }
 
+/// A Binding may give `task_wait` the model-facing name of a team tool. The
+/// operation behind it still decides how the receipt is read.
+#[rstest]
+#[tokio::test]
+async fn a_task_wait_bound_under_a_team_tools_name_still_waits(mut fixture: Fixture) {
+	let mut tool = Scripted::core_descriptor("task_wait");
+	Arc::get_mut(&mut tool).unwrap().specification.name = "ask".into();
+	*tool.outputs.lock().unwrap() = [json!({"wait_seconds": 60})].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("ask".into(), tool.clone());
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "ask", json!({"seconds": 60}))],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(tool.invocations(), 1);
+	let RunState::Waiting(wait) = &fixture.run.state else {
+		panic!("the wait was read as a team receipt and skipped")
+	};
+	assert!(matches!(wait.as_ref(), WaitingState::TaskWait { .. }));
+	assert!(!fixture.run.recovery.team_wait);
+}
+
 #[rstest]
 #[case::return_deadline("work_return", "returned", false)]
 #[case::pass_before_deadline("pass", "passed", true)]
@@ -6946,22 +7004,21 @@ async fn wait_filter_keeps_pages_when_input_supersedes_a_tool_call(mut fixture: 
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
-	let mut changes = Vec::new();
-	for event in fixture.run.context.events() {
-		match event {
-			ContextEvent::Evidence { items } => {
-				for item in items.iter().filter(|item| item.key == "thread_events") {
-					assert_eq!(item.content["has_more"], true);
-					changes.extend(item.content["changes"].as_array().unwrap().iter());
-				}
-			}
-			ContextEvent::Tool { result, .. } if result["reason"] == "input" => {
-				assert_eq!(result["has_more"], false);
-				changes.extend(result["changes"].as_array().unwrap().iter());
-			}
-			_ => {}
-		}
-	}
+	// Both pages answer the call together: Evidence would be projected after
+	// the call's result, so the first page would reach the model last.
+	assert!(!fixture.run.context.events().any(|event| matches!(event,
+		ContextEvent::Evidence { items } if items.iter().any(|item| item.key == "thread_events"))));
+	let result = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { result, .. } if result["reason"] == "input" => Some(result),
+			_ => None,
+		})
+		.expect("the wait answers its call");
+	assert_eq!(result["has_more"], false);
+	let changes = result["changes"].as_array().unwrap();
 	assert_eq!(changes.len(), 33);
 	assert_eq!(changes[0]["task_id"], json!(task));
 	for (i, change) in changes.iter().enumerate().skip(1) {
@@ -9638,6 +9695,82 @@ async fn a_thinking_handoff_wait_answers_the_person_and_keeps_waiting(mut fixtur
 	assert_eq!(published[0], "Completed task");
 }
 
+/// The refusal of `wait` on a Card with `open` undecided requests and no work
+/// under way.
+fn card_denial(
+	open: usize,
+	intent: aidash_domain::conductor_wait::ConductorWaitIntent,
+) -> aidash_domain::conductor_wait::ConductorWaitDenial {
+	use aidash_domain::conductor_request::{
+		ConductorRequestKind, ConductorRequestLedger, ConductorSeat, LedgerCommand, OpenRequest,
+		RequestOrigin,
+	};
+	let mut ledger = ConductorRequestLedger::new(
+		Uuid::from_u128(0xca7d),
+		ConductorSeat::Accepting {
+			run: Uuid::from_u128(0xc1),
+		},
+	);
+	for key in 0..open {
+		ledger
+			.apply(LedgerCommand::Open(OpenRequest {
+				admission_key: key.to_string(),
+				kind: ConductorRequestKind::TopologyRequest,
+				origin: RequestOrigin::Person {
+					message: Uuid::from_u128(0x3e55),
+				},
+				proposal: None,
+				text: "Split the review".into(),
+				journal: None,
+			}))
+			.unwrap();
+	}
+	aidash_domain::conductor_wait::CardWaitSnapshot::new(&ledger, Default::default())
+		.evaluate(intent)
+		.map(|_| ())
+		.unwrap_err()
+}
+
+/// A person's message kept the team wait, and the last member ended before the
+/// Conductor answered. Nothing is left to sleep on, so the next turn end is a
+/// completion, not a second refusal that pauses the Run.
+#[rstest]
+#[tokio::test]
+async fn a_turn_end_after_the_last_member_ended_forgets_the_wait_and_completes(
+	mut fixture: Fixture,
+) {
+	use aidash_domain::conductor_wait::{AbandoningWait, ConductorWaitIntent};
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.backend.0.task.lock().unwrap().status = TaskStatus::Running;
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![Uuid::new_v4()];
+	fixture
+		.backend
+		.0
+		.wait_denials
+		.lock()
+		.unwrap()
+		.push_back(card_denial(
+			0,
+			ConductorWaitIntent::Abandon {
+				wait: AbandoningWait::TaskWait,
+				awaits: vec![],
+			},
+		));
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(last_write(&fixture).0, "execution.conductor_wait_refused");
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	assert_eq!(fixture.run.control, RunControl::Active);
+	assert!(!fixture.run.recovery.team_wait);
+	assert!(fixture.run.recovery.team_tasks.is_empty());
+	assert_eq!(fixture.run.recovery.conductor_refusals, None);
+
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+}
+
 #[rstest]
 fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fixture) {
 	let run = &mut fixture.run;
@@ -9830,6 +9963,117 @@ async fn a_team_wait_without_news_keeps_its_first_ceiling(mut fixture: Fixture) 
 	assert_eq!(event, "execution.waiting_for_team");
 }
 
+/// #2008: a team and a single hand-over share one event cursor, so each end
+/// is consumed when it arrives and leaves the other watched.
+#[rstest]
+#[case::member(false)]
+#[case::handoff(true)]
+#[tokio::test]
+async fn mixed_wait_keeps_the_unfinished_watch(
+	mut fixture: Fixture,
+	#[case] handoff_finished: bool,
+) {
+	let member = Uuid::new_v4();
+	let child = Uuid::new_v4();
+	let finished = if handoff_finished { child } else { member };
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![member];
+	fixture.run.recovery.handoff_task = Some(child);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+		cursor: 2,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(ThreadEvent {
+			thread_id: None,
+			completion_message_id: None,
+			generation: 3,
+			task_id: finished,
+			status: "FAILED".into(),
+			outcome: None,
+			outcome_reason: None,
+			duty_event: None,
+		});
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.resumed");
+	assert!(matches!(saved.state, RunState::Thinking(_)));
+	assert_eq!(saved.recovery.team_wait, handoff_finished);
+	assert_eq!(
+		saved.recovery.team_tasks,
+		if handoff_finished {
+			vec![member]
+		} else {
+			vec![]
+		}
+	);
+	assert_eq!(
+		saved.recovery.handoff_task,
+		(!handoff_finished).then_some(child)
+	);
+	assert_eq!(saved.recovery.thread_event_cursor, Some(3));
+	assert!(saved.context.events().any(|event| matches!(event,
+		ContextEvent::Evidence { items } if items.iter().any(|item|
+			item.content[0]["task_id"] == json!(finished) && item.content[0]["status"] == "FAILED")
+	)));
+}
+
+/// #2008: the hand-over ends in the first of two pages, before Duty events.
+#[rstest]
+#[tokio::test]
+async fn an_early_handoff_end_is_consumed_before_the_cursor_passes_it(mut fixture: Fixture) {
+	let member = Uuid::new_v4();
+	let child = Uuid::new_v4();
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![member];
+	fixture.run.recovery.handoff_task = Some(child);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+		cursor: 0,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.extend((1..=33).map(|generation| {
+			ThreadEvent {
+				thread_id: None,
+				completion_message_id: None,
+				generation,
+				task_id: if generation == 1 { child } else { Uuid::nil() },
+				status: if generation == 1 {
+					"COMPLETED"
+				} else {
+					"duty_event"
+				}
+				.into(),
+				outcome: None,
+				outcome_reason: None,
+				duty_event: (generation > 1)
+					.then(|| json!({"kind":"duty_event","number":generation})),
+			}
+		}));
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.recovery.handoff_task, None);
+	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(32));
+	assert!(fixture.run.recovery.wait_continuation.is_some());
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(33));
+	assert!(fixture.run.recovery.wait_continuation.is_none());
+}
+
 #[rstest]
 #[tokio::test]
 async fn wait_filter_drains_snapshot_across_restarts_with_input(mut fixture: Fixture) {
@@ -9889,7 +10133,7 @@ async fn wait_filter_drains_snapshot_across_restarts_with_input(mut fixture: Fix
 			assert_eq!(
 				page.filter,
 				WaitFilter::TeamTasks {
-					tasks: vec![member]
+					tasks: vec![member, child]
 				}
 			);
 			assert_eq!((page.next_cursor, page.upper_bound_gen), (cursor, 65));

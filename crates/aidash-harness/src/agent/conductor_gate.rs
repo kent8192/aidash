@@ -9,15 +9,16 @@
 use super::enter_task_wait;
 use aidash_application::{
 	Error, Result,
-	ports::execution::{ConductorReplyGate, ExecutionStore, GatedSave, WaitGate},
+	ports::execution::{ConductorReplyGate, ExecutionHome, ExecutionStore, GatedSave, WaitGate},
 };
 use aidash_domain::{
 	Run, RunState, TeamWaitCause, ThinkingState, ToolContinuation,
 	conductor_request::{ConductorRefusals, ConductorRequestId},
 	conductor_wait::{AbandoningWait, ConductorWaitDenial},
-	context::ContextEvent,
+	context::{ContextEvent, EvidenceItem},
 	run_state::{RunEvent, RunEventKind, RunSlot, StepObservation, TaskWaitEntry, machine},
 };
+use serde_json::json;
 use uuid::Uuid;
 
 /// Whether `run` is a Conductor Run, whose waits the Card Writer verifies.
@@ -61,7 +62,12 @@ pub(super) fn thread_wait_gate(run: &Run, continuation: &ToolContinuation) -> Op
 /// Enter a Conductor's turn-end wait through the Card Writer's gate. A
 /// refused wait leaves the Run thinking with the refusal as Goal feedback.
 /// The caller has recorded the Model Turn and counted its step.
+///
+/// A hand-over or a team the Run still remembers may have ended since it last
+/// looked. Then the Run forgets that wait and thinks once more with what came
+/// back, so its next turn end is judged as a completion.
 pub(super) async fn conductor_turn_end_wait(
+	home: &dyn ExecutionHome,
 	store: &dyn ExecutionStore,
 	run: &mut Run,
 	token: Uuid,
@@ -80,12 +86,50 @@ pub(super) async fn conductor_turn_end_wait(
 		GatedSave::Saved => Ok(()),
 		GatedSave::Denied(denial) => {
 			*run = before;
-			refuse_turn_end(store, run, token, &denial).await
+			let remembered = run.recovery.team_wait || run.recovery.handoff_task.is_some();
+			if remembered && denial.nothing_out() {
+				end_stale_wait(home, store, run, token).await
+			} else {
+				refuse_turn_end(store, run, token, &denial).await
+			}
 		}
 		GatedSave::Resume { .. } => Err(Error::Internal(
 			"a Conductor wait was answered as a Participant wait".into(),
 		)),
 	}
+}
+
+/// Forget a hand-over and a team that are no longer out.
+async fn end_stale_wait(
+	home: &dyn ExecutionHome,
+	store: &dyn ExecutionStore,
+	run: &mut Run,
+	token: Uuid,
+) -> Result<()> {
+	run.recovery.team_wait = false;
+	run.recovery.team_tasks.clear();
+	run.recovery.conductor_refusals = None;
+	// The end of the hand-over was never read as a wake, so its answer goes
+	// with this turn.
+	if let Some(child) = run.recovery.handoff_task.take()
+		&& let Some(answer) = home.handoff_answer(child).await?
+	{
+		run.context.push(ContextEvent::Evidence {
+			items: vec![EvidenceItem::new(
+				"thread_events",
+				None,
+				false,
+				json!([{"kind":"work_return","task_id":child,"answer":answer}]),
+			)],
+		});
+	}
+	run.context.push(ContextEvent::GoalFeedback {
+		instruction: "Nothing you were waiting for is still out. Read what came back, then start the work that is left or give your final answer.".into(),
+	});
+	run.state = RunState::Thinking(ThinkingState::default());
+	store
+		.save_run(run, token, RunEventKind::ConductorWaitRefused)
+		.await
 }
 
 /// Wait again after a wake that changed nothing. A Conductor's wait goes

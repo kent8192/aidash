@@ -12,6 +12,8 @@ pub use continuation::{
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum WaitFilter {
+	/// The team's Tasks and any single hand-over still out beside them: they
+	/// share one event cursor, so neither may be skipped (#2008).
 	TeamTasks {
 		tasks: Vec<Uuid>,
 	},
@@ -45,7 +47,7 @@ impl WaitFilter {
 			}
 		} else if state.team_wait {
 			Self::TeamTasks {
-				tasks: state.team_tasks.clone(),
+				tasks: state.watched_tasks().unwrap_or_default().into_owned(),
 			}
 		} else if let Some(task) = state.handoff_task {
 			Self::HandoffTask { task }
@@ -108,6 +110,15 @@ mod tests {
 		assert_eq!(
 			WaitFilter::from_recovery(&recovery),
 			WaitFilter::TeamTasks { tasks: vec![task] }
+		);
+		// A single hand-over still out beside the team is watched as well.
+		let child = Uuid::new_v4();
+		recovery.handoff_task = Some(child);
+		assert_eq!(
+			WaitFilter::from_recovery(&recovery),
+			WaitFilter::TeamTasks {
+				tasks: vec![task, child]
+			}
 		);
 		let wait_task = Uuid::new_v4();
 		let receipt_value = ToolOutcome::Handoff(HandoffOutcome::Team {

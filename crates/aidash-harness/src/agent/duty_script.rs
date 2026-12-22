@@ -245,7 +245,7 @@ impl Executor<'_> {
 				&contract,
 				&output,
 				&call.arguments,
-				wait_receipt(run, &call),
+				wait_receipt(run, &contract),
 			)?
 		};
 		match framework {

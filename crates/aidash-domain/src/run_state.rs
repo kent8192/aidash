@@ -832,6 +832,25 @@ pub struct RepeatedRefusal {
 }
 
 impl RecoveryState {
+	/// A team and a pending handoff share one event cursor. Both must be
+	/// visible before it advances. An empty team still watches Duty events.
+	pub fn watched_tasks(&self) -> Option<std::borrow::Cow<'_, [Uuid]>> {
+		use std::borrow::Cow;
+		if !self.team_wait {
+			return self
+				.handoff_task
+				.as_ref()
+				.map(|id| Cow::Borrowed(std::slice::from_ref(id)));
+		}
+		let mut tasks = Cow::Borrowed(self.team_tasks.as_slice());
+		if let Some(child) = self.handoff_task
+			&& !tasks.contains(&child)
+		{
+			tasks.to_mut().push(child);
+		}
+		Some(tasks)
+	}
+
 	/// Observe a refusal classified by the tool adapter, before projecting it into model output.
 	pub fn record_agent_refusal(
 		&mut self,

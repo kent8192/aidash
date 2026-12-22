@@ -353,6 +353,38 @@ async fn declared_could_not_publishes_failed_completion_without_judging() {
 	);
 }
 
+/// An undecided Conductor Request holds a normal completion, never a declared
+/// failure, which ends the request with the Card (ADR 0240 §6).
+#[rstest]
+#[case::could_not(true)]
+#[case::completed(false)]
+#[tokio::test]
+async fn only_a_normal_completion_waits_for_open_conductor_requests(#[case] could_not: bool) {
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	*fixture.backend.0.completion_denial.lock().unwrap() = Some(card_denial(
+		1,
+		aidash_domain::conductor_wait::ConductorWaitIntent::Complete,
+	));
+	if could_not {
+		fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+			outcome: TaskOutcome::CouldNot,
+			reason: Some("The requested file is missing.".into()),
+		});
+	}
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	if could_not {
+		assert_eq!(fixture.run.phase(), RunPhase::Failed);
+		assert_eq!(fixture.backend.task_value().status, TaskStatus::Failed);
+	} else {
+		assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+		assert_eq!(last_write(&fixture).0, "execution.conductor_wait_refused");
+		assert_eq!(fixture.backend.task_value().status, TaskStatus::Running);
+	}
+}
+
 fn failed_publish() -> aidash_domain::goal::evidence::PublishAttempt {
 	use aidash_domain::goal::evidence::{PublishAttempt, PublishFailure};
 	PublishAttempt {

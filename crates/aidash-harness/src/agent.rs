@@ -110,12 +110,33 @@ fn team_action_status(
 	}
 }
 
-/// The receipt contract of a call's `Continuation::Wait` result. Only the
-/// Conductor's own calls can attest to a handoff.
-fn wait_receipt(run: &Run, call: &aidash_domain::provider::ToolCall) -> WaitReceipt {
+/// The host operation a tool runs. A Binding may give the model any alias for
+/// it, `ask` for `task_wait` included, so the call's name never says which.
+fn core_operation<'a>(run: &'a Run, identity: &'a ToolIdentity) -> Option<&'a str> {
+	match identity {
+		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:"),
+		ToolIdentity::Descriptor(identity) => run
+			.context
+			.binding_snapshot
+			.as_ref()
+			.and_then(|snapshot| {
+				snapshot
+					.bindings
+					.iter()
+					.find(|binding| binding.identity == *identity)
+			})
+			.and_then(|binding| binding.definition.config["operation"].as_str())
+			.or_else(|| identity.id.strip_prefix("aidash.")),
+		ToolIdentity::Registry(_) | ToolIdentity::AgentPlugin(_) => None,
+	}
+}
+
+/// The receipt contract of a `Continuation::Wait` result of the tool behind
+/// `contract`. Only the Conductor's own calls can attest to a handoff.
+fn wait_receipt(run: &Run, contract: &aidash_domain::tool::ToolContract) -> WaitReceipt {
 	WaitReceipt::for_call(
 		run.agent_id == aidash_domain::tool::conductor::ID,
-		&call.name,
+		core_operation(run, &contract.identity).unwrap_or_default(),
 	)
 }
 
@@ -769,7 +790,12 @@ impl<'a> Executor<'a> {
 				.behavior
 				.model_media_selection(&call.arguments, &output)?
 				.is_some() || !matches!(
-				decode_continuation(&contract, &output, &call.arguments, wait_receipt(run, call))?,
+				decode_continuation(
+					&contract,
+					&output,
+					&call.arguments,
+					wait_receipt(run, &contract)
+				)?,
 				ToolContinuation::Continue
 			) {
 				return Err(Error::Conflict(
@@ -956,8 +982,15 @@ impl<'a> Executor<'a> {
 				// them: the Card Writer verifies the wait (ADR 0240 §6).
 				if conductor_gate::is_conductor(run) {
 					run.step += 1;
-					return conductor_gate::conductor_turn_end_wait(store, run, token, entry, &[])
-						.await;
+					return conductor_gate::conductor_turn_end_wait(
+						home,
+						store,
+						run,
+						token,
+						entry,
+						&[],
+					)
+					.await;
 				}
 				enter_task_wait(run, entry)?
 			}
@@ -3774,7 +3807,7 @@ connection: None,
 							// The Card Writer verifies the wait: an open Conductor Request
 							// or a wait nobody else can end is refused (ADR 0240 §6).
 							let tasks: Vec<Uuid> = run.recovery.handoff_task.into_iter().chain(run.recovery.team_tasks.iter().copied()).collect();
-							return conductor_gate::conductor_turn_end_wait(store, run, token, entry, &tasks).await;
+							return conductor_gate::conductor_turn_end_wait(home.as_ref(), store, run, token, entry, &tasks).await;
 						}
 						let children = home.child_summary(run.task_id).await?;
 						let decision = unassigned::decide_children(
@@ -3888,7 +3921,7 @@ connection: None,
 										wait_tasks: activity.wait_tasks,
 									},
 								};
-								return conductor_gate::conductor_turn_end_wait(store, run, token, entry, &tasks).await;
+								return conductor_gate::conductor_turn_end_wait(home.as_ref(), store, run, token, entry, &tasks).await;
 							}
 							if !activity.not_started.is_empty() && !run.recovery.plan_not_started_told {
 								record_model_turn(run, &result.text, &[])?;
@@ -3907,8 +3940,10 @@ connection: None,
 						}
 						// The Card Writer refuses a Conductor's completion while a
 						// Conductor Request is open or its work would be stranded
-						// (ADR 0240 §6). The completion's commit checks again.
-						if conductor_gate::is_conductor(run)
+						// (ADR 0240 §6). The completion's commit checks again. A
+						// declared failure ends the Card's requests with it.
+						if !could_not
+							&& conductor_gate::is_conductor(run)
 							&& let Some(denial) = store.conductor_completion_gate(run).await?
 						{
 							record_model_turn(run, &result.text, &[])?;
@@ -4587,7 +4622,7 @@ connection: None,
 					&& !resumed_operation
 					&& run.state.tool()?.approval.is_some_and(|approval| {
 						matches!(
-							decode_continuation(&contract, &output, &call.arguments, wait_receipt(run, call)),
+							decode_continuation(&contract, &output, &call.arguments, wait_receipt(run, &contract)),
 							Ok(ToolContinuation::AwaitApproval { approval_id }) if approval_id == approval
 						)
 					});
@@ -4633,7 +4668,7 @@ connection: None,
 				let mut framework = if resumed_operation || (contract.behavior.tenant_tool_call() && !goal_wait && !external_job) {
 					ToolContinuation::Continue
 				} else {
-					decode_continuation(&contract, &output, &call.arguments, wait_receipt(run, call))?
+					decode_continuation(&contract, &output, &call.arguments, wait_receipt(run, &contract))?
 				};
 				let mut output = output;
 				if !home.local()
@@ -5055,36 +5090,44 @@ connection: None,
 								}
 							}
 						}
-						match &filter {
-							WaitFilter::TeamTasks { .. } if !has_more => {
-								let keep_team_wait = !continuing
-									&& run.agent_id == aidash_domain::tool::conductor::ID
-									&& events.is_empty()
-									&& input
-									&& waking().all(|msg| {
-										!msg.is_data
-											|| msg.idempotency_key.starts_with(
-												aidash_domain::run_input::CONDUCTOR_REQUEST_PREFIX,
-											)
-									});
-								if !keep_team_wait {
-									run.recovery.team_wait = false;
-									run.recovery.team_tasks.clear();
-								}
+						// The hand-over's own end may arrive in any page, also while a
+						// team is out: the shared cursor passes it only once (#2008).
+						let ended_handoff = run.recovery.handoff_task.filter(|child| {
+							events.iter().any(|event| {
+								event.duty_event.is_none()
+									&& event.task_id == *child
+									&& WaitFilter::ENDING.contains(&event.status.as_str())
+							})
+						});
+						if let Some(child) = ended_handoff {
+							returned = home
+								.handoff_answer(child)
+								.await?
+								.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
+							run.recovery.handoff_task = None;
+						}
+						if team_was_out && !has_more {
+							// A hand-over alone leaves the team outstanding, just as a
+							// member result alone leaves the hand-over outstanding.
+							let handoff_only = ended_handoff.is_some()
+								&& events.iter().all(|event| {
+									event.duty_event.is_none() && Some(event.task_id) == ended_handoff
+								});
+							let person_or_request_only = run.agent_id
+								== aidash_domain::tool::conductor::ID
+								&& events.is_empty()
+								&& input && waking().all(|msg| {
+									!msg.is_data
+										|| msg.idempotency_key.starts_with(
+											aidash_domain::run_input::CONDUCTOR_REQUEST_PREFIX,
+										)
+								});
+							let keep_team_wait =
+								!continuing && (handoff_only || person_or_request_only);
+							if !keep_team_wait {
+								run.recovery.team_wait = false;
+								run.recovery.team_tasks.clear();
 							}
-							WaitFilter::HandoffTask { task }
-								if run.recovery.handoff_task == Some(*task)
-									&& events.iter().any(|event| {
-										event.task_id == *task && WaitFilter::ENDING.contains(&event.status.as_str())
-									}) =>
-							{
-								returned = home
-									.handoff_answer(*task)
-									.await?
-									.map(|answer| json!({"kind":"work_return","task_id":task,"answer":answer}));
-								run.recovery.handoff_task = None;
-							}
-							_ => {}
 						}
 						let remote = if !home.local() {
 							Some(home.child_summary(run.task_id).await?)
@@ -5166,11 +5209,13 @@ connection: None,
 						// quiet wake is not read as a stall (#1418 decision 6).
 						let task_plan = if home.local() { store.task_plan_activity(run).await? } else { None };
 						if let ResumeState::ToolCall(state) = &mut resume {
-                            // Keep prior pages in order. Only the final page answers the call.
-                            if continuing && let Some(previous) = state.wait_result.take() {
-                                run.context.push(ContextEvent::Evidence {
-                                    items: vec![context::EvidenceItem::new("thread_events", None, false, previous)],
-                                });
+                            // The call has one result, which every projection places ahead of
+                            // Evidence. Earlier pages stay in it, so all arrive in order.
+                            if continuing
+                                && let Some(Value::Array(mut earlier)) = state.wait_result.take().map(|mut page| page["changes"].take())
+                            {
+                                earlier.append(&mut changes);
+                                changes = earlier;
                             }
 							let mut result = json!({"reason":reason,"changes":changes,"has_more":has_more,"open_tasks":open_tasks});
 							if let Some(plan) = &task_plan { result["task_plan"] = json!(plan); }
