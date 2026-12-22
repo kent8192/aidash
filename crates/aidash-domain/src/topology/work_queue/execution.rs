@@ -2,7 +2,10 @@
 use super::QueueEvent;
 use crate::{
 	role_prompts::Pinned as RolePrompt,
-	topology::{Topology, team::Work},
+	topology::{
+		Topology,
+		team::{PieceContent, Work},
+	},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -289,11 +292,20 @@ pub struct ItemExecution {
 	pub last_error: Option<String>,
 	#[serde(default)]
 	pub pending_notices: Vec<PendingItemNotice>,
-	/// The result that each piece named in `pending_notices` is, for the pieces that are
-	/// results. The recipient can end its turn while a notice is held back, and its work,
-	/// which has this association until then, goes with that turn.
-	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-	pub held_results: BTreeMap<u64, Uuid>,
+	/// What the pieces named in `pending_notices` are. The recipient can end its turn while
+	/// a notice is held back, and its work, which has this record until then, goes with
+	/// that turn.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub held_pieces: Vec<HeldPiece>,
+}
+
+/// One piece of a held notice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldPiece {
+	/// The seat whose work numbered the piece.
+	pub seat: String,
+	pub piece: u64,
+	pub content: PieceContent,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -436,7 +448,7 @@ impl ItemExecution {
 			next_seq: 0,
 			last_error: None,
 			pending_notices: Vec::new(),
-			held_results: BTreeMap::new(),
+			held_pieces: Vec::new(),
 		}
 	}
 

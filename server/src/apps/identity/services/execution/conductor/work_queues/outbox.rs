@@ -29,11 +29,11 @@ use aidash_domain::{
 	run_input::{TEAM_FILE_EXCHANGE_SUFFIX, TEAM_NOTICE_PREFIX},
 	topology::{
 		Participant,
-		team::Notice,
+		team::{Notice, PieceContent},
 		work_queue::{
 			ManifestEntry,
 			delivery::{Delivery, Destination},
-			execution::Exchange,
+			execution::{Exchange, HeldPiece},
 		},
 	},
 };
@@ -106,7 +106,7 @@ pub(super) fn collect_pending_recipients(exec: &ItemExecution, referenced: &mut 
 /// Clears held outbox metadata on progress when a Card or queue stops cleanly.
 pub(super) fn clear_progress_on_stop(prog: &mut super::ItemExecutionProgress) {
 	prog.pending_notices.clear();
-	prog.held_results.clear();
+	prog.held_pieces.clear();
 	prog.files.clear();
 	prog.delivered_files.clear();
 	prog.carried_texts.clear();
@@ -545,28 +545,47 @@ struct Carried {
 	/// A join can release results of other items into the same notice.
 	results: BTreeSet<Uuid>,
 	files: Vec<Exchange>,
+	/// Whether the host knows what each piece is that the notice names.
+	complete: bool,
 }
 
 impl Carried {
 	fn of_notice(state: &Saved, queue: &str, item: &str, who: &str, pieces: &[u64]) -> Self {
 		let work = &state.runtime.work;
-		let mut results: BTreeSet<Uuid> = work.results_in(who, pieces).into_values().collect();
-		let Some(exec) = state
+		let exec = state
 			.runtime
 			.queues
 			.get(queue)
-			.and_then(|q| q.executions.get(item))
-		else {
+			.and_then(|q| q.executions.get(item));
+		// The seat can have ended the work since the notice was held back, and then only
+		// the record of the notice knows it.
+		let held = work.contents_of(who, pieces);
+		let recorded = |piece: u64| {
+			let known = &exec?.held_pieces;
+			let found = known.iter().find(|h| h.piece == piece && h.seat == who);
+			found.map(|h| h.content)
+		};
+		let mut results = BTreeSet::new();
+		let mut complete = true;
+		for &piece in pieces {
+			let known = [held.get(&piece).copied(), recorded(piece)];
+			complete &= known.iter().any(Option::is_some);
+			for content in known.into_iter().flatten() {
+				match content {
+					PieceContent::Result(result) => {
+						results.insert(result);
+					}
+					PieceContent::NoResult => {}
+				}
+			}
+		}
+		let Some(exec) = exec else {
 			return Self {
 				results,
 				files: Vec::new(),
+				complete,
 			};
 		};
-		results.extend(
-			pieces
-				.iter()
-				.filter_map(|piece| exec.held_results.get(piece)),
-		);
 		if pieces.is_empty() {
 			// The host's own words about the item stand for what nothing else will carry.
 			let unsent = work.unsent_results(who);
@@ -583,12 +602,17 @@ impl Carried {
 		} else {
 			Vec::new()
 		};
-		Self { results, files }
+		Self {
+			results,
+			files,
+			complete,
+		}
 	}
 
 	fn contents(&self, state: &Saved, queue: &str, item: &str) -> Contents<'static> {
 		let mut contents = Contents::of_item(queue, item, self.files.clone());
 		contents.add_results(&state.runtime, self.results.iter().copied());
+		contents.complete &= self.complete;
 		contents
 	}
 }
@@ -879,7 +903,17 @@ fn hold_pending_notice(
 	pieces: &[u64],
 	blocker: &'static str,
 ) -> bool {
-	let results = recipient.map(|who| state.runtime.work.results_in(who, pieces));
+	let held: Vec<HeldPiece> = recipient
+		.into_iter()
+		.flat_map(|who| {
+			let contents = state.runtime.work.contents_of(who, pieces);
+			contents.into_iter().map(|(piece, content)| HeldPiece {
+				seat: who.to_owned(),
+				piece,
+				content,
+			})
+		})
+		.collect();
 	let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
 		return false;
 	};
@@ -896,7 +930,17 @@ fn hold_pending_notice(
 				});
 				changed = true;
 			}
-			prog.held_results.extend(results.into_iter().flatten());
+			for piece in held {
+				// The first record stays: a message takes the result from the work.
+				if !prog
+					.held_pieces
+					.iter()
+					.any(|h| h.piece == piece.piece && h.seat == piece.seat)
+				{
+					prog.held_pieces.push(piece);
+					changed = true;
+				}
+			}
 			for d in prog.deliveries.values_mut() {
 				if recipient.is_some_and(|who| d.recipient == who)
 					&& !d.delivered()
@@ -920,7 +964,8 @@ fn remove_pending_notice(
 	messages: &[String],
 	pieces: &[u64],
 ) {
-	prog.held_results.retain(|piece, _| !pieces.contains(piece));
+	prog.held_pieces
+		.retain(|h| recipient != Some(h.seat.as_str()) || !pieces.contains(&h.piece));
 	let before = prog.pending_notices.len();
 	prog.pending_notices.retain(|p| {
 		!(p.recipient.as_deref() == recipient && p.messages == messages && p.pieces == pieces)
@@ -1066,14 +1111,24 @@ async fn deliver_member_notice_with_attachments(
 		.recipient
 		.clone()
 		.ok_or_else(|| Error::Invalid("missing member recipient".into()))?;
-	let Carried { results, files } = member.carried;
+	let Carried {
+		results,
+		files,
+		complete,
+	} = member.carried;
 
-	// Each part of a notice that names its work binds its own results to its own message.
-	// Nothing is left to bind when the seat ended that work while the notice was held
-	// back; the notice's record then says which results it had.
-	let bound_by_part =
-		!notice.pieces.is_empty() && state.runtime.work.holds_any(&who, &notice.pieces);
-	let prior_journal_state = state.state.clone();
+	// An External Agent seat gets a message for each author, and each one binds its own
+	// results. In every other case there is one message, and the record of the notice
+	// also has the results of work that the seat ended while the notice was held back.
+	let bound_by_part = files::is_external_seat(&state.document, &who)
+		&& state.runtime.work.holds_any(&who, &notice.pieces);
+	// A part of the notice can be bound before a later part fails. Its results must not
+	// stay taken from the work, or the held notice would name them as other work.
+	let prior = (
+		state.state.clone(),
+		state.runtime.work.clone(),
+		state.runtime.queues.clone(),
+	);
 	tx.savepoint("wq_outbox_deliver").await?;
 	let attempt = async {
 		for exchange in &files {
@@ -1095,6 +1150,7 @@ async fn deliver_member_notice_with_attachments(
 						&mut state.runtime,
 						&who,
 						results,
+						complete,
 						Destination::Member {
 							task: member.task_id,
 							message: Message::keyed_id(member.thread_id, &key),
@@ -1106,7 +1162,7 @@ async fn deliver_member_notice_with_attachments(
 		}
 		Err(err) => {
 			let _ = tx.rollback_to_savepoint("wq_outbox_deliver").await;
-			state.state = prior_journal_state;
+			(state.state, state.runtime.work, state.runtime.queues) = prior;
 			Err(err)
 		}
 	}
@@ -1315,10 +1371,12 @@ async fn process_one_item_notice(
 
 	let carried = Carried::of_notice(state, queue_name, item_id, &who, &notice.pieces);
 	// Never deliver a duplicate when the ledger already confirms all deliveries for `who`.
-	// The notice can also carry a result of another item, which that does not confirm.
-	if carried.results.iter().all(|&result| {
-		deliveries::locate(&state.runtime, result).is_some_and(|(_, _, d)| d.delivered())
-	}) && item_already_delivered_in_ledger(&mut **tx, state, queue_name, item_id, &who).await?
+	// The notice can also carry a result of another item, other work, or a piece that is
+	// not on record, and that confirms none of them.
+	if carried.results.len() == notice.pieces.len()
+		&& carried.results.iter().all(|&result| {
+			deliveries::locate(&state.runtime, result).is_some_and(|(_, _, d)| d.delivered())
+		}) && item_already_delivered_in_ledger(&mut **tx, state, queue_name, item_id, &who).await?
 	{
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			queue_rt.update_progress(item_id, |prog| {
@@ -1864,10 +1922,12 @@ async fn resend_message(
 		contents.files.extend_from_slice(&held);
 		held_files.push(held);
 		contents.items.insert((queue.clone(), item.clone()));
-		let others = results
-			.iter()
-			.flat_map(|id| exec.deliveries[id].sent_with.iter().copied());
-		contents.add_results(&state.runtime, others);
+		for id in results {
+			match &exec.deliveries[id].sent_with {
+				Some(others) => contents.add_results(&state.runtime, others.iter().copied()),
+				None => contents.complete = false,
+			}
+		}
 	}
 	// A stopped queue sends nothing any more and keeps its receipts as they are.
 	contents.complete &= contents
@@ -3480,6 +3540,92 @@ mod tests {
 		}
 	}
 
+	/// The second message of a notice is refused after the first one was bound. The held
+	/// notice still knows both results, and a later pass delivers and proves each of them.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn a_notice_that_fails_halfway_keeps_all_of_its_results(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let thread = fx.create_thread("Item").await;
+		let (item, first_author) = fx
+			.seed_member_run(thread, "first", SeedState::TerminalFailed)
+			.await;
+		let other = fx.create_thread("Second").await;
+		let (_, second_author) = fx
+			.seed_member_run(other, "second", SeedState::TerminalFailed)
+			.await;
+		let mut doc = collector_topology();
+		*doc.participants
+			.iter_mut()
+			.find(|seat| seat.id() == "collector")
+			.unwrap() = serde_json::from_value(json!({
+			"id": "collector", "external_agent": "claude-ext@1.0.0", "why": "Collects results"
+		}))
+		.unwrap();
+		let mut saved = empty_saved(doc.clone(), None);
+		let run = seat_collector(&fx, &mut saved, SeedState::Live).await;
+		let first =
+			add_completed_item(&mut saved, "pages", "worker", "p1", "w1", item, "collector");
+		let second = Uuid::new_v4();
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.update_progress("p1", |prog| {
+				prog.deliveries
+					.insert(second, Delivery::new("collector".into(), None));
+			})
+			.unwrap();
+		let held = staged(
+			&doc,
+			&[
+				(first, Some(first_author), "page 1 done"),
+				(second, Some(second_author), "page 2 done"),
+			],
+		);
+		let notices = saved.runtime.work.absorb(&doc, held);
+
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		Message::insert_fixture(
+			&mut *tx,
+			other,
+			"system",
+			"in the way",
+			&format!("{TEAM_NOTICE_PREFIX}queue:pages:p1:0:copy-1"),
+			None,
+		)
+		.await
+		.unwrap();
+		deliver_or_defer_item_notices(
+			&fx.store, &mut tx, &mut saved, fx.card_id, "pages", "p1", notices,
+		)
+		.await
+		.unwrap();
+		assert_eq!(run_input_count(&mut *tx, run).await, 0);
+		tx.commit().await.unwrap();
+		let exec = &saved.runtime.queues["pages"].executions["p1"];
+		assert!(blocked_by(exec, BLOCKER_LEDGER_REJECTED));
+		for id in [first, second] {
+			assert_eq!(exec.deliveries[&id].destination, Destination::Waiting);
+			assert!(
+				exec.held_pieces
+					.iter()
+					.any(|held| held.content == PieceContent::Result(id))
+			);
+		}
+
+		assert!(reconcile_once(&fx, &mut saved).await);
+		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		assert_eq!(inputs.len(), 2);
+		assert_ne!(
+			sent_message(&saved, "p1", first),
+			sent_message(&saved, "p1", second)
+		);
+	}
+
 	/// The seat holds the result of one item back while it gets the result of another
 	/// one. Only the message that carries a result proves it.
 	#[rstest::rstest]
@@ -4115,6 +4261,7 @@ mod tests {
 					task,
 					message: notice.id,
 				};
+				prog.deliveries.get_mut(&id).unwrap().sent_with = Some(BTreeSet::new());
 			})
 			.unwrap();
 
@@ -4195,12 +4342,13 @@ mod tests {
 	/// record what the message carries, so the quote blocks nothing. A result that the
 	/// message did carry and that is not on record any more does.
 	#[rstest::rstest]
-	#[case::quoted(false)]
-	#[case::not_on_record(true)]
+	#[case::quoted(None)]
+	#[case::not_on_record(Some("b"))]
+	#[case::list_not_recorded(Some("a"))]
 	#[tokio::test]
 	async fn only_recorded_results_decide_whether_a_message_goes_again(
 		#[future] database: DatabaseFixture,
-		#[case] forgotten: bool,
+		#[case] forgotten: Option<&str>,
 	) {
 		let fx = OutboxFixture::new(database.await).await;
 		let quote = format!("As they wrote:\ndelivery_ref: {}\nquoted", Uuid::new_v4());
@@ -4211,18 +4359,25 @@ mod tests {
 		let pages = merged.saved.runtime.queues.get_mut("pages").unwrap();
 		assert_eq!(
 			pages.executions["a"].deliveries[&a].sent_with,
-			BTreeSet::from([b])
+			Some(BTreeSet::from([b]))
 		);
-		if forgotten {
-			pages
+		match forgotten {
+			Some("b") => pages
 				.update_progress("b", |prog| prog.deliveries.clear())
-				.unwrap();
+				.unwrap(),
+			// The result of `b` still names the message, but not what `a` knew of it.
+			Some(item) => pages
+				.update_progress(item, |prog| {
+					prog.deliveries.get_mut(&a).unwrap().sent_with = None;
+				})
+				.unwrap(),
+			None => {}
 		}
 		let run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
 		assert!(reconcile_once(&fx, &mut merged.saved).await);
 		assert!(!reconcile_once(&fx, &mut merged.saved).await);
 		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
-		if forgotten {
+		if forgotten.is_some() {
 			assert!(inputs.is_empty());
 			let exec = &merged.saved.runtime.queues["pages"].executions["a"];
 			assert_eq!(exec.deliveries[&a].destination, Destination::Waiting);
@@ -4259,11 +4414,56 @@ mod tests {
 		assert!(reconcile_once(&fx, &mut merged.saved).await);
 		merged.message();
 		let exec = &merged.saved.runtime.queues["pages"].executions["a"];
-		assert!(exec.held_results.is_empty());
+		assert!(exec.held_pieces.is_empty());
 		assert!(!item_has_pending_delivery(exec));
 		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
 		assert_eq!(inputs.len(), 1);
 		assert!(!reconcile_once(&fx, &mut merged.saved).await);
+	}
+
+	/// Every piece that a held notice names must be known. A piece that is other work is
+	/// recorded as such, and that is not the same as no record.
+	#[rstest::rstest]
+	#[case::other_work(Some(PieceContent::NoResult), true)]
+	#[case::not_on_record(None, false)]
+	#[tokio::test]
+	async fn a_held_notice_goes_only_when_each_piece_in_it_is_known(
+		#[future] database: DatabaseFixture,
+		#[case] content: Option<PieceContent>,
+		#[case] goes: bool,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let mut merged = Merged::new(&fx).await;
+		seat_collector(&fx, &mut merged.saved, SeedState::TerminalFailed).await;
+		merged.deliver(&fx).await;
+		merged.assert_held(None, BLOCKER_ENDED);
+		let pages = merged.saved.runtime.queues.get_mut("pages").unwrap();
+		pages
+			.update_progress("a", |prog| {
+				assert_eq!(prog.held_pieces.len(), 2);
+				let piece = 99;
+				prog.pending_notices[0].pieces.push(piece);
+				prog.held_pieces.extend(content.map(|content| HeldPiece {
+					seat: "collector".into(),
+					piece,
+					content,
+				}));
+			})
+			.unwrap();
+
+		let run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
+		assert!(reconcile_once(&fx, &mut merged.saved).await);
+		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let exec = &merged.saved.runtime.queues["pages"].executions["a"];
+		assert_eq!(blocked_by(exec, BLOCKER_NOT_RESENDABLE), !goes);
+		assert_eq!(exec.pending_notices.is_empty(), goes);
+		assert_eq!(inputs.len(), usize::from(goes));
+		if goes {
+			assert!(exec.held_pieces.is_empty());
+			merged.message();
+		} else {
+			merged.assert_held(None, BLOCKER_NOT_RESENDABLE);
+		}
 	}
 
 	/// The files of `b` were still held when the Collector got a new Task. The new Run gets

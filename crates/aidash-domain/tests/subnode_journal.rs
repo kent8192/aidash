@@ -1748,7 +1748,10 @@ fn participant_binding_uses_the_running_items_pinned_queue() {
 
 #[test]
 fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
-	use topology::work_queue::execution::{ItemPhase, PendingItemNotice};
+	use topology::{
+		team::PieceContent,
+		work_queue::execution::{HeldPiece, ItemPhase, PendingItemNotice},
+	};
 	let (mut s, mut events) = setup(1);
 	events.push(accept(&mut s, dispatch(0)));
 	events.push(accept(
@@ -1781,7 +1784,12 @@ fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
 	exec.pending_notices.push(PendingItemNotice {
 		recipient: Some("d".into()),
 		messages: vec!["corrected".into()],
-		pieces: Vec::new(),
+		pieces: vec![3],
+	});
+	exec.held_pieces.push(HeldPiece {
+		seat: "d".into(),
+		piece: 3,
+		content: PieceContent::Result(Uuid::from_u128(3)),
 	});
 	let progress = ItemProgress {
 		revision: s.revision,
@@ -1795,6 +1803,9 @@ fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
 		work: None,
 		draining: None,
 	};
+	// The stored form has to give back what a held notice names.
+	let stored = serde_json::to_string(&progress).unwrap();
+	let progress = serde_json::from_str::<ItemProgress>(&stored).unwrap();
 	events.push(accept(&mut s, Change::ItemsAdvanced(Box::new(progress))));
 	events.push(accept(&mut s, fresh));
 	let replay = fold(&events).unwrap();
@@ -1804,6 +1815,7 @@ fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
 	assert!(q.executions["0"].participants.is_empty());
 	assert!(!q.state.items["0"].awaiting_correction);
 	assert_eq!(q.executions["0"].pending_notices[0].messages, ["corrected"]);
+	assert_eq!(q.executions["0"].held_pieces[0].piece, 3);
 }
 
 #[test]

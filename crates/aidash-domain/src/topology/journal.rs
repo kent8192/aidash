@@ -827,8 +827,8 @@ pub struct ItemExecutionProgress {
 	pub next_seq: u64,
 	#[serde(default)]
 	pub pending_notices: Vec<execution::PendingItemNotice>,
-	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-	pub held_results: BTreeMap<u64, Uuid>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub held_pieces: Vec<execution::HeldPiece>,
 }
 
 impl ItemExecutionProgress {
@@ -865,7 +865,7 @@ impl ItemExecutionProgress {
 			history: exec.history.clone(),
 			next_seq: exec.next_seq,
 			pending_notices: exec.pending_notices.clone(),
-			held_results: exec.held_results.clone(),
+			held_pieces: exec.held_pieces.clone(),
 		}
 	}
 
@@ -905,7 +905,7 @@ impl ItemExecutionProgress {
 		exec.history.clone_from(&self.history);
 		exec.next_seq = self.next_seq;
 		exec.pending_notices.clone_from(&self.pending_notices);
-		exec.held_results.clone_from(&self.held_results);
+		exec.held_pieces.clone_from(&self.held_pieces);
 	}
 }
 

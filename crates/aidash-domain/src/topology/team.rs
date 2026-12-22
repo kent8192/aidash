@@ -240,6 +240,17 @@ pub struct Given<'a> {
 	pub text: &'a str,
 }
 
+/// What the host knows about a piece that a [`Notice`] names. A piece without this record
+/// is unknown, which is never the same as [`PieceContent::NoResult`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PieceContent {
+	/// The Work Queue result with this delivery reference.
+	Result(uuid::Uuid),
+	/// Other work, such as an Ask or a pass.
+	NoResult,
+}
+
 /// What one Run wrote in a notice for one Ask, or for other work.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NoticePart {
@@ -791,13 +802,19 @@ impl Work {
 		}
 	}
 
-	/// The results among the released `pieces` of `seat`, each by its piece. This comes from
-	/// the host's own record and never from a reference in a text.
-	pub fn results_in(&self, seat: &str, pieces: &[u64]) -> BTreeMap<u64, uuid::Uuid> {
+	/// What each of the released `pieces` is that `seat` still holds. This comes from the
+	/// host's own record and never from a reference in a text. A piece that is not in the
+	/// answer is not held any more, and nothing is known about it here.
+	pub fn contents_of(&self, seat: &str, pieces: &[u64]) -> BTreeMap<u64, PieceContent> {
 		self.pieces
 			.iter()
 			.filter(|piece| piece.holder == seat)
-			.filter_map(|piece| Some((piece.release?, piece.delivery?)))
+			.filter_map(|piece| {
+				let content = piece
+					.delivery
+					.map_or(PieceContent::NoResult, PieceContent::Result);
+				Some((piece.release?, content))
+			})
 			.filter(|(release, _)| pieces.contains(release))
 			.collect()
 	}
@@ -1252,14 +1269,13 @@ impl Work {
 		pieces: &[u64],
 	) -> Vec<NoticePart> {
 		let mut parts = Vec::<NoticePart>::new();
-		// Work without a kept text stays in the one part of any other recipient.
-		let whole = || {
-			self.pieces
-				.iter()
-				.filter(|piece| piece.holder == seat && piece.given.is_none())
-				.filter_map(|piece| piece.release)
-				.filter(|release| pieces.contains(release))
-				.collect()
+		// Work without a kept text stays in the one part of any other recipient. So does
+		// work that the seat does not hold any more: its text is among the rest, and the
+		// part has to name it, or it would look complete without it.
+		let whole = || -> Vec<u64> {
+			let kept: BTreeSet<_> = self.given(seat).map(|given| given.piece).collect();
+			let rest = pieces.iter().filter(|&piece| !kept.contains(piece));
+			rest.copied().collect()
 		};
 		for given in self
 			.given(seat)
@@ -1290,6 +1306,7 @@ impl Work {
 			// The host added this to the Asks. Alone it would look like other work.
 			for part in &mut parts {
 				part.messages.extend(messages.iter().cloned());
+				part.pieces.extend(whole());
 			}
 			return parts;
 		}
@@ -1298,6 +1315,7 @@ impl Work {
 			.position(|part| part.request.is_none() && part.author.is_none());
 		if let Some(index) = host {
 			parts[index].messages.extend(messages);
+			parts[index].pieces.extend(whole());
 		} else if parts.is_empty() || !messages.is_empty() {
 			parts.push(NoticePart {
 				request: None,

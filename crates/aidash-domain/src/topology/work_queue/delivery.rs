@@ -39,8 +39,9 @@ pub struct Delivery {
 	pub lost_message: Option<Uuid>,
 	/// The other results in the message that carries this one, as the host put them there.
 	/// The message is one text, so it goes again only when all of them can be checked.
-	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-	pub sent_with: BTreeSet<Uuid>,
+	/// `None` when this is not recorded, which never means that there are no others.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sent_with: Option<BTreeSet<Uuid>>,
 	/// Whether the host verified the required evidence when accepting.
 	/// This records the check for the Goal, never a reusable read grant.
 	#[serde(default)]
@@ -143,7 +144,7 @@ impl Delivery {
 			decisions: Vec::new(),
 			waiting_for_evidence: false,
 			lost_message: None,
-			sent_with: BTreeSet::new(),
+			sent_with: None,
 			verified_at_acceptance: false,
 			reported_block: false,
 			consumer_receipt: None,
