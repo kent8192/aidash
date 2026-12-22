@@ -307,6 +307,8 @@ struct Inputs {
 	inherited: Option<SpaceBaseVersion>,
 	children: Vec<stint::ChildInput>,
 	agents: BTreeSet<String>,
+	/// Why what the Layer wrote is gone, when no copy of it was saved.
+	forfeited: Option<&'static str>,
 }
 
 /// What the Layer itself wrote.
@@ -355,6 +357,7 @@ impl Inputs {
 			&& id(&self.inherited) == id(&other.inherited)
 			&& stint::same_children(&self.children, &other.children)
 			&& self.agents == other.agents
+			&& self.forfeited == other.forfeited
 	}
 }
 
@@ -671,6 +674,16 @@ async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> 
 		}
 		Merged::Refused(reason) => (None, BTreeSet::new(), FoldResult::Refused(reason)),
 	};
+	// Its children's files are taken all the same.
+	let result = match inputs.forfeited {
+		Some(why) => {
+			let reason = forfeit(why);
+			report.push_str(&format!("\n\n{reason}"));
+			let rest = result.withheld().map(|rest| format!("{reason} {rest}"));
+			FoldResult::Refused(rest.unwrap_or(reason))
+		}
+		None => result,
+	};
 	let retained = final_children::retain(children, &mut draft, &accepted).await?;
 	let staged = if draft.is_empty() {
 		None
@@ -706,9 +719,27 @@ async fn selected(tx: &mut Transaction, layer: &TaskLayer) -> Result<Option<Laye
 	inherit::choose(tx, None, layer).await
 }
 
-/// Whether a volume without a saved copy can still give one.
+/// Whether a volume without a saved copy can still give one. A Layer that lost
+/// an earlier volume and started afresh has a new one to copy.
 fn awaits_copy(layer: &TaskLayer) -> bool {
-	layer.has_volume && layer.claim_uid.is_some() && !layer.discarded && !layer.lost
+	layer.has_volume && layer.claim_uid.is_some() && !layer.discarded
+}
+
+/// Why what `layer` wrote will never be folded, when it has no saved copy.
+/// `None` when nothing was lost: no sandbox used it, or only its completed
+/// children wrote anything.
+fn forfeited(layer: &TaskLayer) -> Option<&'static str> {
+	if layer.discarded {
+		Some("its Task Layer was discarded before it could be saved")
+	} else if layer.lost && !layer.has_volume {
+		Some("its Task Layer's volume vanished before it could be saved")
+	} else {
+		None
+	}
+}
+
+fn forfeit(why: &str) -> String {
+	format!("Task Layer lost: {NOT_FOLDED} because {why}.")
 }
 
 /// The Layers of `parent`'s completed children whose own Fold has not
@@ -871,7 +902,8 @@ pub(crate) async fn complete(
 		|| copying
 		|| !waiting.is_empty()
 		|| !unfolded.is_empty()
-		|| (!layer.has_volume && layer.patch_version_id.is_some());
+		|| (!layer.has_volume && layer.patch_version_id.is_some())
+		|| (saved.is_none() && forfeited(&layer).is_some());
 	if layer.fold_pending != pending {
 		layer.fold_pending = pending;
 		TaskLayer::objects()
@@ -915,8 +947,9 @@ async fn settle_item(store: &Store, tx: &mut Transaction, task: &Task) -> Result
 	work_queues::settle_in_tx(store, tx, task, Some(&completion)).await
 }
 
-/// The completion `task` ended with, as its Completion Message reads now.
-async fn recorded_completion(tx: &mut Transaction, task: Uuid) -> Result<Option<Completion>> {
+/// The Completion Message `task` ended with. A reopened Task that completed
+/// again keeps its earlier ones, which say what those completions came to.
+async fn completion_message(tx: &mut Transaction, task: Uuid) -> Result<Option<Uuid>> {
 	let key = crate::database::native::query_scalar::<Option<String>>(
 		&Query::select()
 			.column("completion_key")
@@ -927,11 +960,29 @@ async fn recorded_completion(tx: &mut Transaction, task: Uuid) -> Result<Option<
 	.scalar_optional(&mut **tx)
 	.await?
 	.flatten();
-	let Some(key) = key else {
+	Ok(key.map(|key| Completion::message_id(task, &key)))
+}
+
+/// Record what `task`'s Fold came to on the completion it ended with.
+async fn record_on_completion(
+	tx: &mut Transaction,
+	task: Uuid,
+	addition: &str,
+	result: &FoldResult,
+) -> Result<()> {
+	let message = completion_message(tx, task)
+		.await?
+		.ok_or_else(|| Error::Internal(format!("completed Task {task} names no completion")))?;
+	Message::record_fold(&mut **tx, message, addition, result).await
+}
+
+/// The completion `task` ended with, as its Completion Message reads now.
+async fn recorded_completion(tx: &mut Transaction, task: Uuid) -> Result<Option<Completion>> {
+	let Some(message) = completion_message(tx, task).await? else {
 		return Ok(None);
 	};
 	Message::objects()
-		.filter(Message::field_id().eq(Completion::message_id(task, &key)))
+		.filter(Message::field_id().eq(message))
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
@@ -957,9 +1008,8 @@ pub(crate) async fn lost(tx: &mut Transaction, task: &Task) -> Result<Option<Com
 		return Ok(None);
 	}
 	let reason = format!("Task Layer removed: {NOT_FOLDED} because it was cleared first.");
-	Message::record_fold(
-		&mut **tx,
-		task.thread_id,
+	record_on_completion(
+		tx,
 		task.id,
 		&format!("\n\n{reason}"),
 		&FoldResult::Refused(reason),
@@ -1208,7 +1258,9 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 	}
 	let waiting = stint::pending(tx, space, task.id).await?;
 	let layer = &rows.layer;
-	let source = match selected(tx, layer).await? {
+	let saved = selected(tx, layer).await?;
+	let forfeited = forfeited(layer).filter(|_| saved.is_none());
+	let source = match saved {
 		Some(saved) => match read::tree_of(&mut **tx, saved.id)
 			.await?
 			.ok_or(Error::TransactionPending)?
@@ -1225,7 +1277,12 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 			}
 			TreeStatus::Pending | TreeStatus::QuotaBlocked => return Ok(Step::Settled),
 			TreeStatus::Failed(error) => {
-				refuse(tx, &task, rows.layer, &waiting, &error).await?;
+				let reason = format!(
+					"Task Layer retained: {NOT_FOLDED} because its saved checkpoint cannot be read ({}: {}).",
+					error.kind.as_str(),
+					error.detail
+				);
+				refuse(tx, &task, rows.layer, &waiting, reason).await?;
 				settle_item(store, tx, &task).await?;
 				locked.commit().await?;
 				notify_parent(&task);
@@ -1243,8 +1300,12 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 		None => match layer.patch_version_id.filter(|_| !layer.has_volume) {
 			Some(id) => Source::Patch(stint::version(tx, id).await?),
 			None if waiting.is_empty() => {
-				settle_empty(tx, space, &task, rows).await?;
-				record_result(tx, &task, String::new(), FoldResult::Published).await?;
+				if let Some(why) = forfeited {
+					refuse(tx, &task, rows.layer, &waiting, forfeit(why)).await?;
+				} else {
+					settle_empty(tx, space, &task, rows).await?;
+					record_result(tx, &task, String::new(), FoldResult::Published).await?;
+				}
 				settle_item(store, tx, &task).await?;
 				locked.commit().await?;
 				notify_parent(&task);
@@ -1288,6 +1349,7 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 		children: stint::child_inputs(tx, &waiting).await?,
 		agents,
 		task,
+		forfeited,
 	};
 	let Some(folded) = folded.filter(|folded| folded.inputs.same(&inputs)) else {
 		return Ok(Step::Fold(Box::new(inputs)));
@@ -1321,7 +1383,7 @@ async fn record_result(
 		report.push_str(child);
 	}
 	let result = own.with_children(&failed);
-	Message::record_fold(&mut **tx, task.thread_id, task.id, &report, &result).await
+	record_on_completion(tx, task.id, &report, &result).await
 }
 
 /// End a pending Fold that has nothing left to fold. A Layer that only stood
@@ -1359,15 +1421,15 @@ async fn settle_empty(
 	Ok(())
 }
 
-/// End a Fold whose saved copy will never be readable (ADR 0239 §3c). The
+/// End a Fold that will never have a copy to read (ADR 0239 §3c). A saved
 /// checkpoint stays saved, the Layer and its children's results stay where
-/// they are, and the Completion Message says why nothing was folded.
+/// they are, and the Completion Message gives `reason`: nothing was folded.
 async fn refuse(
 	tx: &mut Transaction,
 	task: &Task,
 	mut layer: TaskLayer,
 	waiting: &[TaskLayer],
-	error: &aidash_domain::scratch::lifecycle::MaterializationError,
+	reason: String,
 ) -> Result<()> {
 	layer.fold_pending = false;
 	TaskLayer::objects()
@@ -1377,11 +1439,6 @@ async fn refuse(
 	if !waiting.is_empty() {
 		stint::park_pending(&mut **tx, task).await?;
 	}
-	let reason = format!(
-		"Task Layer retained: {NOT_FOLDED} because its saved checkpoint cannot be read ({}: {}).",
-		error.kind.as_str(),
-		error.detail
-	);
 	record_result(
 		tx,
 		task,
@@ -1437,8 +1494,13 @@ async fn record(
 		layer.retained_bytes = Some(*bytes);
 	}
 	stint::consume_children(tx, waiting, &folded.children, true).await?;
-	// A Layer row a Pod row still names stays; the machines release it.
-	if pod.is_none() && layer.retained_version_id.is_none() && layer.result_version_id.is_none() {
+	// A Layer row a Pod row still names stays; the machines release it. One
+	// whose work is gone stays too, so that a read of it can say so.
+	if pod.is_none()
+		&& layer.retained_version_id.is_none()
+		&& layer.result_version_id.is_none()
+		&& folded.inputs.forfeited.is_none()
+	{
 		TaskLayer::objects()
 			.delete_with_executor(&mut **tx, layer.id)
 			.await

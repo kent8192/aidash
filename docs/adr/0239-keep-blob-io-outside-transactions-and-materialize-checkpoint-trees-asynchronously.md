@@ -157,6 +157,10 @@ publication into two phases (requiring no Runner wire-format changes):
   object is stored again from the staged copy under a new generation before the
   checkpoint counts as saved
   ([ADR 0180](0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md)).
+  The other way round, a copy the store does not hold is `Missing` only for the
+  generation the store was asked for. The transaction that records it reads the
+  catalogue again under the digest lock; if the row names another generation
+  now, or a writer holds the lock, the copy is looked for again.
 - **Explicit reservation kinds and quota isolation on `core_blob_uploads`**:
   Keep `core_blob_uploads` as the single cross-subsystem GC-protection ledger
   (already in `BLOB_OWNERS`), but distinguish reservation kinds (`purpose`,
@@ -349,7 +353,9 @@ Enforce structural invariants with PostgreSQL constraints:
 - **What does not count as an attempt**: A refused or serialized database
   transaction, a digest that is being deleted and a missing spool reservation
   are retried without spending the archive's attempts. A full Tenant quota or a
-  full spool disk is `QuotaBlocked`.
+  full spool disk is `QuotaBlocked`. A stored archive that stops delivering
+  while it is read is a storage failure like any other: it is `Transient` and
+  counts, so a tree that can never be read ends as `Failed`.
 - **Bounded chunked construction (scoped O(1) guarantee)**: O(1) placement
   applies specifically to **adopting an already-`Ready` Checkpoint Tree by
   version ID** (not the whole placement path). Materialization itself must
@@ -393,9 +399,13 @@ Enforce structural invariants with PostgreSQL constraints:
     `fold_pending`, retain results and record the failure reason
     in the Completion Message.
     What a Fold came to is recorded with the Completion Message as a result:
-    published, conflict (named paths were left out), refused (nothing was
-    taken) or participant failed (a completed child could not hand over all its
-    files). A Work Queue item is released from that result, never from the words
+    published, conflict (named paths were left out), refused (none of the Task's
+    own changes were taken) or participant failed (a completed child could not
+    hand over all its files). A Layer without a saved copy that was discarded,
+    or whose volume vanished, is refused with that reason; only a Layer nothing
+    was lost from publishes nothing and counts as published. The result goes to
+    the one message the Task's current completion names, so a reopened Task's
+    earlier completions keep theirs. A Work Queue item is released from that result, never from the words
     of the message. A child's result is reported once: to the parent's next
     Stint, which can still make up for it, or else to the parent's own Fold.
   - **Stint Rebase**: Stay pinned to the current Space Base, surface the notice
@@ -422,13 +432,23 @@ Enforce structural invariants with PostgreSQL constraints:
   After re-entering short transactions, re-verify authorization, Run lease,
   Scratch Space membership, Pod/Task generation and target patch identity.
   Placement, Stint start and mount recording share one re-authorization at
-  their commit point: the transaction that records the work first holds the
-  policy, the credential, the Run's binding and the Scratch Space again
-  (`RunAuthority::hold`), then the Run lease, then compares the Space, its wipe
-  generation and the Layer and Pod generations with those the work was done for.
-  A re-check after the commit is not enough, because it cannot take back a Pod
-  or a Layer already recorded. A prepared command placed by the sweep rebuilds
-  the same authority from what the operation saved.
+  their commit point (`RunAuthority::hold`). The transaction that records the
+  work first takes these locks, in this order, and keeps them until it commits:
+  the policy and the credential; the Run's current grant, with `thread.read`
+  decided again for its whole delegation chain; the per-Run revocation lock,
+  under which the revocation marker is read; the worker's lease (owner, expiry,
+  control and open Stint); the Run's binding and the Scratch Space. It then
+  compares the Space, its wipe generation and the Layer and Pod generations with
+  those the work was done for. A revocation has no row before it is written, so
+  the side that revokes takes the same per-Run lock exclusively: it waits for a
+  commit in progress, and nothing commits after it. A re-check after the commit
+  is not enough, because it cannot take back a Pod or a Layer already recorded.
+  A Run whose Home is another Node has an admission instead of a grant. The
+  transaction holds that admission and decides `thread.read` on the Home's
+  Thread with the local policy; the Home itself is asked when the lease comes
+  back, because no transaction may span that call. A prepared command placed by
+  the sweep rebuilds the same authority from what the operation saved. It and
+  the other placements the server makes for itself have no worker lease to check.
 - **Single-spool range extraction & bounded resources**: Replace `fold.rs`'s
   per-digest `HashMap<Digest, std::fs::File>` (and per-file tempfiles in
   `snapshot.rs`) with a single verified archive spool plus bounded range reads

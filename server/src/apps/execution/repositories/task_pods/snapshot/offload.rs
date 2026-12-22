@@ -154,6 +154,24 @@ enum Length {
 	Growing(GrowthTurn),
 }
 
+impl Length {
+	/// The error of a stream that delivered no chunk for `stall`. A recorded
+	/// length is a stored archive's, so its storage failed and a retry counts
+	/// (ADR 0239 §3b). The other streams come from a Runner, which may just be
+	/// giving its resources back: that proves nothing about the archive.
+	fn stalled(&self, stall: std::time::Duration) -> Error {
+		let message = format!(
+			"Task Layer archive stream stalled: it delivered less than {CHUNK} bytes in {stall:?}"
+		);
+		match self {
+			Self::Recorded(_) => {
+				Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
+			}
+			Self::Growing(_) => Error::Unavailable(message),
+		}
+	}
+}
+
 impl VerifiedSpool {
 	/// Spool `reader`, whose length is not known, to its end, checking its
 	/// SHA-256 against `expected` when given. One process fills one such
@@ -223,11 +241,7 @@ impl VerifiedSpool {
 			let stall = budget.stream_stall();
 			let read = tokio::time::timeout(stall, fill_chunk(&mut reader, &mut buf))
 				.await
-				.map_err(|_| {
-					Error::Unavailable(format!(
-						"Task Layer archive stream stalled: it delivered less than {CHUNK} bytes in {stall:?}"
-					))
-				})??;
+				.map_err(|_| length.stalled(stall))??;
 			if read == 0 {
 				break;
 			}

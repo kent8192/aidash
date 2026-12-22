@@ -222,12 +222,11 @@ impl Message {
 		Ok(message)
 	}
 
-	/// Record what a deferred Fold came to on the Completion Message that is
-	/// already there, and append what it says to the message (#1735).
+	/// Record what a deferred Fold came to on the Completion Message `id` that
+	/// is already there, and append what it says to the message (#1735).
 	pub(crate) async fn record_fold(
 		tx: &mut dyn TransactionExecutor,
-		thread: Uuid,
-		task: Uuid,
+		id: Uuid,
 		addition: &str,
 		result: &FoldResult,
 	) -> Result<()> {
@@ -244,13 +243,15 @@ impl Message {
 					[json!({"fold": result, "fold_reported": false}).to_string()],
 				),
 			)
-			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
-			.and_where(Expr::cust_with_values(
-				"completion ->> 'task_id' = ?",
-				[task.to_string()],
-			))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+			.and_where(Expr::col(Alias::new("completion")).is_not_null())
 			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+		let updated = tx.execute(&sql, convert_values(values)).await?;
+		if updated.rows_affected != 1 {
+			return Err(Error::Internal(format!(
+				"Completion Message {id} is missing for its Fold's result"
+			)));
+		}
 		Ok(())
 	}
 

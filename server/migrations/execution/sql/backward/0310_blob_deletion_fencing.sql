@@ -6,6 +6,10 @@ ALTER TABLE public.core_blob_uploads ADD CONSTRAINT blob_staging_requires_drain
 	CHECK (purpose IN ('object', 'tus') AND owner_id IS NULL AND storage_generation IS NULL);
 ALTER TABLE public.core_blobs ADD CONSTRAINT blob_generations_require_drain
 	CHECK (false);
+-- It names no column, so no column drop takes it along: once it has proven the
+-- table empty it goes, or the older binary could store no blob. The table stays
+-- locked until the rollback commits.
+ALTER TABLE public.core_blobs DROP CONSTRAINT blob_generations_require_drain;
 ALTER TABLE public.core_blob_deletions ADD CONSTRAINT blob_deletions_require_drain
 	CHECK (false);
 DROP POLICY tenant_isolation ON public.core_blob_deletions;

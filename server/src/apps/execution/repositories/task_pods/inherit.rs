@@ -251,7 +251,7 @@ pub(super) async fn from_layer(
 	let Some(row) = choose(tx, Some(waiter), layer).await? else {
 		// A live volume is asked for a copy; the capture it coalesces into is
 		// pinned and its tree is asked for at once, so it starts on save.
-		if layer.has_volume && layer.claim_uid.is_some() && !layer.lost {
+		if layer.has_volume && layer.claim_uid.is_some() {
 			let pinned = request_copy(tx, layer).await?;
 			return Ok(Inherited::Wait(PlacementWait::Checkpoint(pinned)));
 		}

@@ -15,7 +15,7 @@ use crate::apps::execution::repositories::blob_fencing::{self, staging};
 use crate::database::sweep;
 use aidash_application::OutsideTx;
 use aidash_application::ports::blob_store::{
-	BlobReader, BlobStore, FencedBlobs as _, PutResult, StagedBlob,
+	BlobReader, BlobStore, FencedBlobs as _, PutResult, StagedBlob, StorageGeneration,
 };
 use aidash_application::ports::capabilities::execution_pod::{
 	ExecutionPodError, ExecutionPodErrorCode,
@@ -67,6 +67,38 @@ enum Outcome {
 	Repeat(chrono::Duration),
 	/// The slot moved on: nobody waits for an answer any more.
 	Obsolete,
+	/// The copy was not where the catalogue said. It answers the command only
+	/// if the catalogue still says so when the answer is recorded.
+	CopyLost(CopyLost),
+}
+
+/// A checkpoint's copy the store did not hold.
+struct CopyLost {
+	layer: Uuid,
+	tenant: String,
+	checkpoint: CheckpointKey,
+	digest: Digest,
+	/// The generation the store was asked for; `None` when the digest was not
+	/// catalogued.
+	inspected: Option<StorageGeneration>,
+}
+
+impl CopyLost {
+	/// Whether the catalogue still names what was inspected. True holds until
+	/// `tx` ends, because it keeps the digest lock; a writer that has stored the
+	/// bytes again, or holds the lock to, makes it false.
+	async fn confirmed(&self, tx: &mut crate::database::native::Transaction) -> Result<bool> {
+		// The slot before the digest, as a promotion takes them.
+		lifecycle::load(tx, self.layer).await?;
+		let digest = self.digest.to_string();
+		Ok(
+			blob_fencing::try_lock_digest(tx, &self.tenant, &digest).await?
+				&& blob_fencing::catalogued(tx, &self.tenant, &digest)
+					.await?
+					.map(|(_, generation)| generation)
+					== self.inspected,
+		)
+	}
 }
 
 /// An answer for the seam.
@@ -368,6 +400,12 @@ struct Settled {
 }
 
 impl Settled {
+	fn take(&mut self, answered: &Answered) {
+		self.released = answered.released;
+		self.promoted = answered.promoted;
+		self.materialize = answered.materialize;
+	}
+
 	async fn after(self, store: &Store) -> Result<()> {
 		if self.released {
 			cluster::invalidate(store);
@@ -404,24 +442,42 @@ async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Resu
 			if let Some(answer) = answer {
 				settled.saved = matches!(&answer, Answer::Snapshot { .. });
 				settled.poll = matches!(&answer, Answer::Ensured(..) | Answer::WarmEnsured(..));
-				let answered = answer_with(&mut tx, answer).await?;
-				settled.released = answered.released;
-				settled.promoted = answered.promoted;
-				settled.materialize = answered.materialize;
+				settled.take(&answer_with(&mut tx, answer).await?);
 			}
 			forget(&mut tx, row.id).await?;
 		}
-		Outcome::Obsolete => forget(&mut tx, row.id).await?,
-		Outcome::Repeat(after) => {
-			current.next_attempt_at = Utc::now() + after;
-			TaskLayerCommand::objects()
-				.save_with_executor(&mut *tx, &current)
-				.await
-				.map_err(DbError::from)?;
+		Outcome::CopyLost(lost) => {
+			if lost.confirmed(&mut tx).await? {
+				let event = Event::CopyChecked {
+					checkpoint: lost.checkpoint,
+					present: false,
+				};
+				settled.take(&answer_with(&mut tx, Answer::Layer(lost.layer, event)).await?);
+				forget(&mut tx, row.id).await?;
+			} else {
+				// Look again, at the generation the catalogue names now.
+				defer(&mut tx, &mut current, chrono::Duration::zero()).await?;
+			}
 		}
+		Outcome::Obsolete => forget(&mut tx, row.id).await?,
+		Outcome::Repeat(after) => defer(&mut tx, &mut current, after).await?,
 	}
 	tx.commit().await?;
 	Ok(settled)
+}
+
+/// Run the command again `after` a wait.
+async fn defer(
+	tx: &mut crate::database::native::Transaction,
+	command: &mut TaskLayerCommand,
+	after: chrono::Duration,
+) -> Result<()> {
+	command.next_attempt_at = Utc::now() + after;
+	TaskLayerCommand::objects()
+		.save_with_executor(&mut **tx, command)
+		.await
+		.map_err(DbError::from)?;
+	Ok(())
 }
 
 async fn forget(tx: &mut crate::database::native::Transaction, id: Uuid) -> Result<()> {
@@ -978,7 +1034,18 @@ async fn run_layer(
 			}
 			let present = match digest.parse::<Digest>() {
 				Ok(digest) => {
-					catalogued_copy_exists(store, current.layer.tenant.clone(), digest).await?
+					let tenant = current.layer.tenant.clone();
+					let (inspected, present) = inspect_copy(store, tenant.clone(), digest).await?;
+					if !present {
+						return Ok(Outcome::CopyLost(CopyLost {
+							layer: layer_id,
+							tenant,
+							checkpoint: *checkpoint,
+							digest,
+							inspected,
+						}));
+					}
+					true
 				}
 				Err(_) => false,
 			};
@@ -998,9 +1065,13 @@ async fn run_layer(
 	}
 }
 
-/// Whether the store still holds the generation the digest's catalogue row
-/// names. Another generation is no proof: nothing protects it.
-async fn catalogued_copy_exists(store: &Store, tenant: String, digest: Digest) -> Result<bool> {
+/// The generation the digest's catalogue row names, and whether the store
+/// still holds it. Another generation is no proof: nothing protects it.
+async fn inspect_copy(
+	store: &Store,
+	tenant: String,
+	digest: Digest,
+) -> Result<(Option<StorageGeneration>, bool)> {
 	let blobs = store.capabilities.blob_store().await?;
 	let pool = store.control_pool.clone();
 	crate::database::provider_io::blob_io_beside_siblings(move |outside| {
@@ -1013,11 +1084,12 @@ async fn catalogued_copy_exists(store: &Store, tenant: String, digest: Digest) -
 				})
 				.await?;
 			let Some((_, generation)) = row else {
-				return Ok(false);
+				return Ok((None, false));
 			};
-			Ok(blobs
+			let present = blobs
 				.exists_generation(outside, &tenant, digest, generation)
-				.await?)
+				.await?;
+			Ok((Some(generation), present))
 		})
 	})
 	.await

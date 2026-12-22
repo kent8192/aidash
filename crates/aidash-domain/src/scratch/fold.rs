@@ -18,7 +18,7 @@ pub enum FoldResult {
 	Published,
 	/// The named paths were left out; the others were taken.
 	Conflict(String),
-	/// Nothing was taken.
+	/// None of the Task's own changes were taken.
 	Refused(String),
 	/// The Task's own changes were taken, but not all those of its children.
 	ParticipantFailed(String),

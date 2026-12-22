@@ -1059,6 +1059,25 @@ fn a_shortage_is_never_an_archive_failure(#[case] error: crate::Error, #[case] b
 	assert_eq!(matches!(failure, Failure::Busy(_)), !blocked, "{failure:?}");
 }
 
+/// A stored archive that stops delivering spends an attempt, so a store that
+/// never delivers it ends the tree instead of keeping its consumers waiting. A
+/// Runner that takes its resources back spends none.
+#[rstest::rstest]
+#[case::stored_archive(crate::Error::Io(std::io::ErrorKind::TimedOut.into()), true)]
+#[case::runner_release(crate::Error::Unavailable("the Runner went away".into()), false)]
+fn a_stalled_stored_archive_spends_an_attempt(#[case] error: crate::Error, #[case] counted: bool) {
+	let failure = Failure::classify(error, MaterializationErrorKind::Archive);
+	assert_eq!(
+		matches!(
+			failure,
+			Failure::Failed(MaterializationErrorKind::Transient, _)
+		),
+		counted,
+		"{failure:?}"
+	);
+	assert_eq!(matches!(failure, Failure::Busy(_)), !counted, "{failure:?}");
+}
+
 /// Where a gated read waits.
 #[derive(Default)]
 struct Gate {

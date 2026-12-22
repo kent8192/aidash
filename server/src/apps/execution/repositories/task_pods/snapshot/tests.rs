@@ -327,6 +327,37 @@ async fn a_stalled_stream_gives_the_growth_turn_back(#[case] trickling: bool) {
 	sender.abort();
 }
 
+/// A stored archive that stops delivering is a storage failure, which spends an
+/// attempt of its materialization. A Runner's stream that does the same is not.
+#[rstest::rstest]
+#[case::stored(true)]
+#[case::from_a_runner(false)]
+#[tokio::test]
+async fn a_stalled_stored_archive_is_a_timed_out_read(#[case] stored: bool) {
+	let budget = Arc::new(
+		SemaphoreBudget::new(8 << 20, 2, Duration::from_secs(20))
+			.stalling_after(Duration::from_millis(50)),
+	);
+	// The connection stays open: the reader sees no end.
+	let (_writer, stalled) = tokio::io::duplex(64);
+	let filled = if stored {
+		let permit = SpoolPermit::reserve(budget.clone(), 1024).await.unwrap();
+		VerifiedSpool::fill_reserved(permit, stalled, None).await
+	} else {
+		VerifiedSpool::fill(budget.clone(), stalled, None).await
+	};
+	let error = filled.err().unwrap();
+	if stored {
+		assert!(
+			matches!(&error, Error::Io(error) if error.kind() == std::io::ErrorKind::TimedOut),
+			"{error}"
+		);
+	} else {
+		assert!(matches!(&error, Error::Unavailable(_)), "{error}");
+	}
+	assert_eq!((budget.open_files(), budget.reserved_bytes()), (0, 0));
+}
+
 /// Holds the blocking closure that creates a spool file, where it asks for the
 /// directory.
 struct GatedDir {
