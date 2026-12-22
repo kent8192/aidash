@@ -1449,7 +1449,11 @@ async fn verify_two_activation_slots_isolate_siblings_and_fence_shutdown(
 		async fn admit(&mut self) -> aidash_application::Result<()> {
 			Ok(())
 		}
-		async fn invoke(&mut self, _: Uuid) -> aidash_application::Result<()> {
+		async fn invoke(
+			&mut self,
+			_: &mut aidash_application::OutsideTx,
+			_: Uuid,
+		) -> aidash_application::Result<()> {
 			let store = self.store.clone();
 			let scope = self.scope.clone();
 			let card = self.card;
@@ -1901,7 +1905,11 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 		async fn admit(&mut self) -> aidash_application::Result<()> {
 			Ok(())
 		}
-		async fn invoke(&mut self, _: Uuid) -> aidash_application::Result<()> {
+		async fn invoke(
+			&mut self,
+			_: &mut aidash_application::OutsideTx,
+			_: Uuid,
+		) -> aidash_application::Result<()> {
 			if let Some(entered) = self.entered.take() {
 				let _ = entered.send(());
 			}

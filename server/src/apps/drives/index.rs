@@ -201,7 +201,6 @@ pub(super) async fn confirm(
 }
 
 pub(super) async fn tick(store: &Store) -> Result<()> {
-	use futures_util::StreamExt as _;
 	let queue = Query::select()
 		.expr(Expr::cust("*"))
 		.from(Alias::new("drive_index_requests"))
@@ -219,24 +218,22 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 			db::rows::<Pending>(tx, &queue).await
 		})
 		.await?;
-	// Let a second request make progress during a slow provider call.
-	// Bound fan-out independently of the number of Tenants in the queue.
-	futures_util::stream::iter(requests)
-		.for_each_concurrent(2, |request| async move {
-			let result =
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async |outside| process(store, outside, &request).await,
-				))
-				.await;
-			if let Err(error) = result {
-				tracing::warn!(request = %request.id, %error, "Drive indexing will retry");
-				let deferred = defer(store, &request).await;
-				if let Err(error) = deferred {
-					tracing::warn!(request = %request.id, %error, "Drive indexing retry not recorded");
+	// Let a second request make progress during a slow provider call on its
+	// own isolated task so concurrent items never share an OutsideTx root.
+	let _ = crate::database::provider_io::map_isolated_roots(requests, 2, |request| {
+		let store = store.clone();
+		move |outside| {
+			Box::pin(async move {
+				if let Err(error) = process(&store, outside, &request).await {
+					tracing::warn!(request = %request.id, %error, "Drive indexing will retry");
+					if let Err(error) = defer(&store, &request).await {
+						tracing::warn!(request = %request.id, %error, "Drive indexing retry not recorded");
+					}
 				}
-			}
-		})
-		.await;
+			})
+		}
+	})
+	.await;
 	rebuild_pending(store).await
 }
 
@@ -649,27 +646,25 @@ async fn rebuild_pending(store: &Store) -> Result<()> {
 		.to_owned();
 	let generations = db::rows::<Generation>(tx.as_mut(), &query).await?;
 	tx.commit().await?;
-	use futures_util::StreamExt as _;
-	futures_util::stream::iter(generations)
-		.for_each_concurrent(2, |generation| async move {
-			let result = crate::database::provider_io::run_owner(
-				crate::database::provider_io::run_root(async |outside| {
-					rebuild_generation(
-						store,
-						outside,
-						&generation.tenant,
-						&generation.pending,
-						generation.revision,
-					)
-					.await
-				}),
-			)
-			.await;
-			if let Err(error) = result {
-				tracing::warn!(tenant = %generation.tenant, %error, "Drive re-embedding will retry");
-			}
-		})
-		.await;
+	let _ = crate::database::provider_io::map_isolated_roots(generations, 2, |generation| {
+		let store = store.clone();
+		move |outside| {
+			Box::pin(async move {
+				if let Err(error) = rebuild_generation(
+					&store,
+					outside,
+					&generation.tenant,
+					&generation.pending,
+					generation.revision,
+				)
+				.await
+				{
+					tracing::warn!(tenant = %generation.tenant, %error, "Drive re-embedding will retry");
+				}
+			})
+		}
+	})
+	.await;
 	Ok(())
 }
 

@@ -46,11 +46,18 @@ impl ProviderAccess for PlanAccess {
 			keyless: None,
 		})
 	}
-	async fn check(&self, _: &Context, _: &str, _: &Source) -> aidash_application::Result<()> {
+	async fn check(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &Context,
+		_: &str,
+		_: &Source,
+	) -> aidash_application::Result<()> {
 		Ok(())
 	}
 	async fn plan_rejected(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		_: &Context,
 		disposition: Disposition,
 	) -> aidash_application::Result<bool> {

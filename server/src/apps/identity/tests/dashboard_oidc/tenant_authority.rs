@@ -1236,19 +1236,35 @@ async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_nex
 		tenant: team.tenant.clone(),
 		..Default::default()
 	};
-	access
-		.check(&context, "https://keyless.example/v1", &Source::Keyless)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		access
+			.check(
+				outside,
+				&context,
+				"https://keyless.example/v1",
+				&Source::Keyless,
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, updated) = send("PUT", &path, no_training).await;
 	assert_eq!(status, 200, "{updated}");
 	assert!(
-		access
-			.check(&context, "https://keyless.example/v1", &Source::Keyless)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("forbids Keyless endpoints")
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			access
+				.check(
+					outside,
+					&context,
+					"https://keyless.example/v1",
+					&Source::Keyless,
+				)
+				.await
+		}))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("forbids Keyless endpoints")
 	);
 	// The former model-call switch is gone; an unknown field is refused like any
 	// unknown JSON field.
@@ -1261,10 +1277,18 @@ async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_nex
 	assert_eq!(status, 422);
 	let (status, _) = send("PUT", &path, defaults["policy"].clone()).await;
 	assert_eq!(status, 200);
-	access
-		.check(&context, "https://keyless.example/v1", &Source::Keyless)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		access
+			.check(
+				outside,
+				&context,
+				"https://keyless.example/v1",
+				&Source::Keyless,
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, _) = send("GET", "/api/tenants/other/data-protection", Value::Null).await;
 	assert_eq!(status, 403);
 	assert_eq!(

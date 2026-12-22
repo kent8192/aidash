@@ -1747,12 +1747,17 @@ async fn runs_admitted_for_another_identity_never_use_a_reconnection(
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	assert!(matches!(
-		access
-			.plan_rejected(
-				&context(admitted),
-				aidash_domain::plan_connections::Disposition::RefreshThenReconnect,
-			)
-			.await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.plan_rejected(
+					outside,
+					&context(admitted),
+					aidash_domain::plan_connections::Disposition::RefreshThenReconnect,
+				)
+				.await,
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	// A Run admitted for B uses B's tokens.
@@ -2064,13 +2069,18 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 	}
 	// A rejected access token forces one refresh.
 	assert!(
-		access
-			.plan_rejected(
-				&context,
-				aidash_domain::plan_connections::Disposition::RefreshThenReconnect,
-			)
-			.await
-			.unwrap()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.plan_rejected(
+					outside,
+					&context,
+					aidash_domain::plan_connections::Disposition::RefreshThenReconnect,
+				)
+				.await,
+		))
+		.await
+		.unwrap()
 	);
 	let resolved =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(

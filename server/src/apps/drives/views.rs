@@ -258,22 +258,22 @@ async fn browse_inner(
 	if !spaces.is_empty()
 		&& let Ok(runner) = crate::bootstrap::operation_runner(&f.store)
 	{
-		use futures_util::{StreamExt, TryStreamExt, stream};
 		let runner = std::sync::Arc::new(runner);
-		// Limit the total measurement, including all batches of Spaces.
-		let usage = stream::iter(spaces.into_iter().map(|space| {
-			let runner = std::sync::Arc::clone(&runner);
-			async move {
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async |outside| runner.scratch_bytes(outside, space).await,
-				))
-				.await
-			}
-		}))
-		.buffer_unordered(4)
-		.try_fold(retained_bytes, |sum, bytes| {
-			std::future::ready(Ok(sum.saturating_add(bytes)))
-		});
+		// Limit the total measurement, including all batches of Spaces, with
+		// one isolated OutsideTx root per Space.
+		let usage = async move {
+			let outcomes = crate::database::provider_io::map_isolated_roots(spaces, 4, |space| {
+				let runner = std::sync::Arc::clone(&runner);
+				move |outside| Box::pin(async move { runner.scratch_bytes(outside, space).await })
+			})
+			.await;
+			outcomes
+				.into_iter()
+				.try_fold(retained_bytes, |sum, outcome| {
+					let bytes = outcome.map_err(|error| Error::Conflict(error.to_string()))??;
+					Ok::<u64, Error>(sum.saturating_add(bytes))
+				})
+		};
 		browse.scratch_bytes = tokio::time::timeout(std::time::Duration::from_secs(2), usage)
 			.await
 			.ok()

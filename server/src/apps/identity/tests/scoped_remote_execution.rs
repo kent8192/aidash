@@ -1,3 +1,4 @@
+#![recursion_limit = "256"] // Layout of nested remote execution test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use common::upstream_fixtures;
@@ -891,12 +892,17 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 		assert!(read.get("selection").is_none(), "{read}");
 	};
 	let before = p.peers.attachment_fetches.load(Ordering::Acquire);
-	let read = aidash_server::tool::builtins()["workspace_read"]
-		.invoke(
-			&ctx,
-			json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
-			"text-only",
-		)
+	let read =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::tool::builtins()["workspace_read"]
+				.invoke(
+					outside,
+					&ctx,
+					json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
+					"text-only",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	described(&read);
@@ -907,12 +913,17 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	);
 	let mut without_observation = ctx.clone();
 	without_observation.run.context.history.clear();
-	let read = aidash_server::tool::builtins()["workspace_read"]
-		.invoke(
-			&without_observation,
-			json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
-			"text-only-no-observation",
-		)
+	let read =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::tool::builtins()["workspace_read"]
+				.invoke(
+					outside,
+					&without_observation,
+					json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
+					"text-only-no-observation",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	described(&read);

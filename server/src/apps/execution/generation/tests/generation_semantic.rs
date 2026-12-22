@@ -1524,13 +1524,18 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 			let mut replacement = original.clone();
 			replacement.text = "Model replacement".into();
 			replacement.verification = Verification::Unverified;
-			let result = tool
-				.invoke(
-					&context,
-					json!({"changes":[Change::Correct { id, expected_revision: 1, content: replacement }]}),
-					&format!("correct-{id}"),
-				)
-				.await;
+			let result = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					tool.invoke(
+						outside,
+						&context,
+						json!({"changes":[Change::Correct { id, expected_revision: 1, content: replacement }]}),
+						&format!("correct-{id}"),
+					)
+					.await
+				},
+			))
+			.await;
 			if verification == Verification::Unverified {
 				result.unwrap();
 			} else {
@@ -1541,13 +1546,18 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 			} else {
 				1
 			};
-			let result = tool
-				.invoke(
-					&context,
-					json!({"changes":[Change::Delete { id, expected_revision }]}),
-					&format!("delete-{id}"),
-				)
-				.await;
+			let result = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					tool.invoke(
+						outside,
+						&context,
+						json!({"changes":[Change::Delete { id, expected_revision }]}),
+						&format!("delete-{id}"),
+					)
+					.await
+				},
+			))
+			.await;
 			if verification == Verification::Unverified {
 				result.unwrap();
 			} else {

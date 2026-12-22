@@ -810,33 +810,44 @@ async fn provider_container_pin_survives_recovery_and_terminal_state(
 		..Default::default()
 	};
 	let policy = json!({"type":"disabled"});
-	let first = AdmittedAccess {
-		store: f.store.clone(),
-	}
-	.provider_container(&context, &policy)
-	.await
-	.unwrap();
+	let first =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			AdmittedAccess {
+				store: f.store.clone(),
+			}
+			.provider_container(outside, &context, &policy)
+			.await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(first, format!("aidash_{}", run.id.simple()));
 	let recovered = AdmittedAccess {
 		store: f.store.clone(),
 	};
 	assert_eq!(
-		recovered
-			.provider_container(&context, &policy)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			recovered
+				.provider_container(outside, &context, &policy)
+				.await
+		}))
+		.await
+		.unwrap(),
 		first
 	);
 	assert!(
-		recovered
-			.provider_container(
-				&context,
-				&json!({"type":"allowlist","allowed_domains":["example.com"]})
-			)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("NETWORK_CHANGED")
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			recovered
+				.provider_container(
+					outside,
+					&context,
+					&json!({"type":"allowlist","allowed_domains":["example.com"]}),
+				)
+				.await
+		}))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("NETWORK_CHANGED")
 	);
 	let scope = TenancyScope::tenant("acme").unwrap();
 	for (phase, control) in [
@@ -859,12 +870,17 @@ async fn provider_container_pin_survives_recovery_and_terminal_state(
 			.await
 			.unwrap();
 		assert!(
-			recovered
-				.provider_container(&context, &policy)
-				.await
-				.unwrap_err()
-				.to_string()
-				.contains("RUN_ENDED")
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					recovered
+						.provider_container(outside, &context, &policy)
+						.await
+				}
+			))
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("RUN_ENDED")
 		);
 		let pin = f
 			.store
