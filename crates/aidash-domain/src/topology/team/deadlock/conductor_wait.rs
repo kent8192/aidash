@@ -110,6 +110,15 @@ fn owner_standing(owner: &ProgressOwner) -> Standing {
 	}
 }
 
+/// Whether a node with this owner goes on, or already ended, whatever it
+/// still waits on.
+pub(super) fn moves_by_itself(owner: &ProgressOwner) -> bool {
+	matches!(
+		owner_standing(owner),
+		Standing::Settles | Standing::Proves | Standing::Done
+	)
+}
+
 fn resolver_standing(summary: &WaitResolverSummary) -> Standing {
 	match summary {
 		WaitResolverSummary::Timer { timer, .. } => match timer {

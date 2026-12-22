@@ -1304,9 +1304,18 @@ mod requests {
 	/// The authorized Task and Run the ledger holds for the seat's request.
 	fn ledger_holder(w: &CrWorld, req: Req) -> Option<(Uuid, Option<Uuid>)> {
 		match w.ledger.request(req.id())?.recipient() {
-			RequestRecipient::Participant { task, run, .. } => Some((*task, *run)),
+			RequestRecipient::Participant { task, holder, .. } => Some((*task, holder.live())),
 			RequestRecipient::ParentThread { .. } => None,
 		}
+	}
+
+	/// The generation the ledger holds the seat in.
+	fn seat_generation(w: &CrWorld, req: Req) -> u64 {
+		w.ledger
+			.request(req.id())
+			.and_then(|request| request.recipient().holder())
+			.unwrap()
+			.generation
 	}
 
 	/// The Journal still counts `run` of the seat as live.
@@ -1705,6 +1714,7 @@ mod requests {
 						expect_refusal(
 							&mut w,
 							LedgerCommand::ResolveByChange {
+								operation: "apply".into(),
 								resolves,
 								change: "topology v2".into(),
 							},
@@ -1714,6 +1724,7 @@ mod requests {
 					expect_ledger(
 						&mut w,
 						LedgerCommand::ResolveByChange {
+							operation: "apply".into(),
 							resolves: ids,
 							change: "topology v2".into(),
 						},
@@ -1889,24 +1900,27 @@ mod requests {
 				}
 				CrAction::RunEndReported(req) => {
 					let (task, run) = ledger_holder(&w, req).unwrap();
+					let generation = seat_generation(&w, req);
 					expect_ledger(
 						&mut w,
 						LedgerCommand::RecipientRunEnded {
 							seat: req.seat(),
 							task,
 							run: run.unwrap(),
+							generation,
 						},
 					);
 				}
 				CrAction::SuccessionReported(req) => {
-					let (previous_task, previous_run) = ledger_holder(&w, req).unwrap();
+					let (previous_task, _) = ledger_holder(&w, req).unwrap();
+					let previous_generation = seat_generation(&w, req);
 					let (task, run) = live_run(&w.journal, req).unwrap();
 					expect_ledger(
 						&mut w,
 						LedgerCommand::RecipientSucceeded {
 							seat: req.seat(),
 							previous_task,
-							previous_run,
+							previous_generation,
 							task,
 							run,
 						},
@@ -1923,7 +1937,7 @@ mod requests {
 							LedgerCommand::RecipientSucceeded {
 								seat: req.seat(),
 								previous_task: task,
-								previous_run: None,
+								previous_generation: 0,
 								task: previous_task,
 								run: replaced,
 							},

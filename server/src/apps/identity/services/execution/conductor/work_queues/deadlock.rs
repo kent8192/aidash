@@ -274,7 +274,9 @@ fn item_owner(state: &Saved, queue: &str, item: &QueueItemRecord) -> ProgressOwn
 }
 
 /// A seat whose Run ended while an Ask or a Conductor Request of its own is
-/// open is restarted by the reply, so it progresses through what it waits on.
+/// open progresses only through what it waits on. The reply to an Ask restarts
+/// it; for a Conductor Request the Card ledger says who moves it next
+/// ([`WaitGraph::add_conductor_requests`]).
 fn ended_owner(owner: ProgressOwner, waiting_for_reply: bool) -> ProgressOwner {
 	match owner {
 		ProgressOwner::Terminal if waiting_for_reply => ProgressOwner::Unbound,

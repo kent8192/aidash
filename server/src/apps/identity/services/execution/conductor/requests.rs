@@ -16,15 +16,15 @@
 //! sequence last. A caller that already holds a Run lock never reaches here.
 use super::*;
 use crate::{
-	apps::execution::models::{CardHead, ConductorRequestLedgerRow, RunInput},
+	apps::execution::models::{CardHead, ConductorRequestLedgerRow, ProvedLedger, RunInput},
 	store::Store,
 };
 use aidash_domain::{
 	conductor_request::{
-		ClaimedInput, ConductorRequest, ConductorRequestEffect, ConductorRequestId,
-		ConductorRequestKind, ConductorRequestLedger, ConductorSeat, DeliveryState, LedgerCommand,
-		LedgerRefusal, ReaderRun, RecipientSeat, RequestOrigin, RequestRecipient,
-		RequestResolutionOutcome, RequestStage, ResumeEligibility, TerminalClosure, WaitCommit,
+		ConductorRequest, ConductorRequestEffect, ConductorRequestId, ConductorRequestKind,
+		ConductorRequestLedger, ConductorSeat, DeliveryState, LedgerCommand, LedgerRefusal,
+		ReaderRun, RecipientSeat, RequestOrigin, RequestRecipient, RequestResolutionOutcome,
+		RequestStage, ResumeEligibility, SeatHolder, TerminalClosure, WaitCommit,
 	},
 	conductor_wait::{AbandoningWait, CardWaitSnapshot, ConductorWaitDenial, ConductorWaitIntent},
 	run_input::{CONDUCTOR_REPLY_PREFIX, CONDUCTOR_REQUEST_PREFIX},
@@ -385,50 +385,14 @@ async fn finish(
 	}
 	ledger.revision += 1;
 	mirror(store, tx, before, &ledger.ledger, ledger.revision, held).await?;
-	prove_deliveries(tx, before, &ledger.ledger).await?;
-	if !ConductorRequestLedgerRow::save(tx, &ledger.ledger, ledger.revision).await? {
+	// A decision whose reply was never written would otherwise be stored as
+	// delivered, and its requester would wait forever (ADR 0240 §2).
+	let proved = ProvedLedger::prove(tx, &ledger.ledger).await?;
+	if !ConductorRequestLedgerRow::save(tx, proved, ledger.revision).await? {
 		return Err(Error::Conflict("The Card is gone.".into()));
 	}
 	ledger.stored = true;
 	events(store, tx, before, &ledger.ledger).await
-}
-
-/// Check that every input the ledger newly claims to have delivered is in its
-/// Run's inbox (ADR 0240 §2). A decision whose reply was never written would
-/// otherwise be stored as delivered, and its requester would wait forever.
-async fn prove_deliveries(
-	tx: &mut dyn TransactionExecutor,
-	before: &ConductorRequestLedger,
-	after: &ConductorRequestLedger,
-) -> Result<()> {
-	for claim in after.claimed_inputs_since(Some(before)) {
-		let (run, key) = match claim {
-			ClaimedInput::ConductorWake { run, input } => {
-				(run, format!("{CONDUCTOR_REQUEST_PREFIX}{input}"))
-			}
-			ClaimedInput::Reply { run, input } => (run, format!("{CONDUCTOR_REPLY_PREFIX}{input}")),
-		};
-		if input_seq(tx, run, &key).await?.is_none() {
-			return Err(Error::Internal(format!(
-				"the Conductor Request ledger claims input {key} of Run {run}, which its inbox does not hold"
-			)));
-		}
-	}
-	Ok(())
-}
-
-/// The sequence of the input `key` in the inbox of `run`.
-async fn input_seq(tx: &mut dyn TransactionExecutor, run: Uuid, key: &str) -> Result<Option<i64>> {
-	native::query_scalar::<i64>(
-		&Query::select()
-			.column(Alias::new("seq"))
-			.from(Alias::new("run_inputs"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await
 }
 
 /// Apply the Conductor's current seat and every Participant recipient's
@@ -487,19 +451,20 @@ async fn refresh(
 				.map_err(refusal)?;
 		}
 	}
-	let outstanding: Vec<(ConductorRequestId, RecipientSeat, Uuid, Option<Uuid>)> = ledger
+	let outstanding: Vec<ConductorRequestId> = ledger
 		.ledger
 		.requests()
 		.filter(|request| request.stage().is_outstanding())
-		.filter_map(|request| match request.recipient() {
-			RequestRecipient::Participant { seat, task, run } => {
-				Some((request.id(), seat.clone(), *task, *run))
-			}
-			RequestRecipient::ParentThread { .. } => None,
-		})
+		.map(ConductorRequest::id)
 		.collect();
-	for (id, seat, task, run) in outstanding {
-		let Some(command) = recipient_change(tx, &mut held, id, &seat, task, run).await? else {
+	for id in outstanding {
+		// Read now: the command for an earlier request moves its whole seat.
+		let Some(RequestRecipient::Participant { seat, task, holder }) =
+			entry(&ledger.ledger, id).map(|request| request.recipient().clone())
+		else {
+			continue;
+		};
+		let Some(command) = recipient_change(tx, &mut held, id, &seat, task, holder).await? else {
 			continue;
 		};
 		let changed = ledger.ledger.apply(command).map_err(refusal)?;
@@ -530,7 +495,7 @@ fn unread_deliveries(ledger: &ConductorRequestLedger) -> Vec<(ConductorRequestId
 /// never read it, and its successor still needs the reply (ADR 0240 §2).
 async fn input_was_read(tx: &mut dyn TransactionExecutor, run: Uuid, input: Uuid) -> Result<bool> {
 	let key = format!("{CONDUCTOR_REPLY_PREFIX}{input}");
-	let Some(seq) = input_seq(&mut *tx, run, &key).await? else {
+	let Some(seq) = RunInput::sequence(&mut *tx, run, &key).await? else {
 		return Ok(false);
 	};
 	Ok(saved_cursor(tx, run).await?.is_some_and(|read| read >= seq))
@@ -557,7 +522,7 @@ async fn recipient_change(
 	id: ConductorRequestId,
 	seat: &RecipientSeat,
 	task: Uuid,
-	run: Option<Uuid>,
+	holder: SeatHolder,
 ) -> Result<Option<LedgerCommand>> {
 	let reference = match held.as_deref().filter(|held| held.subnode == seat.subnode) {
 		Some(held) => held.team.state.conductor_requests.get(&id).cloned(),
@@ -589,20 +554,23 @@ async fn recipient_change(
 		Some(current) if accepts_inputs(tx, current).await? => Some(current.id),
 		_ => None,
 	};
-	Ok(match (live, run) {
-		(Some(live), _) if current_task != task || run != Some(live) => {
+	Ok(match (live, holder.live()) {
+		(Some(live), held) if current_task != task || held != Some(live) => {
 			Some(LedgerCommand::RecipientSucceeded {
 				seat: seat.clone(),
 				previous_task: task,
-				previous_run: run,
+				previous_generation: holder.generation,
 				task: current_task,
 				run: live,
 			})
 		}
-		(None, Some(run)) if current_task == task => Some(LedgerCommand::RecipientRunEnded {
+		// Also when a new Task took the seat but has no Run yet: the replaced
+		// Run takes no reply, so an unread one waits for the next Run.
+		(None, Some(run)) => Some(LedgerCommand::RecipientRunEnded {
 			seat: seat.clone(),
 			task,
 			run,
+			generation: holder.generation,
 		}),
 		_ => None,
 	})
@@ -1510,7 +1478,7 @@ pub(crate) async fn observe_replies(
 	for (request, reader, input) in unread_deliveries(&ledger.ledger) {
 		let key = format!("{CONDUCTOR_REPLY_PREFIX}{input}");
 		if reader == run.id
-			&& input_seq(&mut *tx, run.id, &key)
+			&& RunInput::sequence(&mut *tx, run.id, &key)
 				.await?
 				.is_some_and(|seq| seq <= run.observed_input_seq)
 		{
@@ -1584,7 +1552,7 @@ pub(crate) async fn participant_gate(
 		"{CONDUCTOR_REPLY_PREFIX}{}",
 		request.resolution_input(run.id)
 	);
-	let readable = input_seq(tx, run.id, &key).await?.is_some();
+	let readable = RunInput::sequence(tx, run.id, &key).await?.is_some();
 	Ok(match entry.resume_eligibility(&reader, |_| readable) {
 		ResumeEligibility::Resume => Gate::Resume,
 		ResumeEligibility::AwaitDecision => Gate::Wait {

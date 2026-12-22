@@ -11,7 +11,7 @@ use aidash_domain::{
 	run_state::{ReadyState, RunState, encode},
 };
 use reinhardt::db::orm::Model;
-use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+use reinhardt::query::{Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use serde_json::json;
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;

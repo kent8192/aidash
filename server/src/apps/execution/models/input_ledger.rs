@@ -33,6 +33,24 @@ enum Publication {
 }
 
 impl RunInput {
+	/// The sequence of the input `key` in the inbox of `run`.
+	pub(crate) async fn sequence(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		key: &str,
+	) -> Result<Option<i64>> {
+		crate::database::native::query_scalar::<i64>(
+			&Query::select()
+				.column(Alias::new("seq"))
+				.from(Alias::new("run_inputs"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(tx)
+		.await
+	}
+
 	pub(crate) async fn request_wake(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,

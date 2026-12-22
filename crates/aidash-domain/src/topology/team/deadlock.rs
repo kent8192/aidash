@@ -21,7 +21,9 @@
 //!    progress owner, for diagnostics, recovery, Interventions and the
 //!    Conductor's wait eligibility.
 use super::{Piece, Topology, Work, queued_slots, routes};
-use crate::conductor_request::{ConductorRequestId, ConductorRequestLedger, RecipientSeat};
+use crate::conductor_request::{
+	ConductorRequestId, ConductorRequestLedger, OwedReply, RecipientSeat,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
@@ -570,8 +572,12 @@ impl WaitGraph {
 	/// Record every undecided request on the Card's ledger: its recipient
 	/// seat waits on it, and it waits on the Conductor (ADR 0240 §6). A
 	/// decided request whose reply is on its way to the seat's current Run is
-	/// the host's to deliver, and the seat waits on that. Any other decided
-	/// request adds nothing: a Run still waiting on it proves no progress.
+	/// the host's to deliver, and the seat waits on that. A reply for a vacant
+	/// seat needs the seat's next Run first: unless the seat gets one by
+	/// itself (an item retry), only the Conductor starts it, so it proves no
+	/// progress while the Conductor sleeps. Any other decided request adds
+	/// nothing: a Run still waiting on it proves no progress. Register the
+	/// seats before calling this.
 	pub fn add_conductor_requests(&mut self, ledger: &ConductorRequestLedger) {
 		for request in ledger.requests() {
 			let waiter = match request.recipient() {
@@ -582,9 +588,19 @@ impl WaitGraph {
 			};
 			if request.is_open() {
 				self.add_conductor_request_wait(waiter, request.id());
-			} else if request.host_owes_reply()
-				&& let Some(waiter) = waiter
-			{
+			} else if let (Some(owed), Some(waiter)) = (request.owed_reply(), waiter) {
+				let owner = match owed {
+					OwedReply::LiveRun => ProgressOwner::HostDelivery,
+					OwedReply::NextRun
+						if self
+							.owner(&waiter)
+							.is_some_and(conductor_wait::moves_by_itself) =>
+					{
+						// The seat's own owner says how it goes on.
+						continue;
+					}
+					OwedReply::NextRun => ProgressOwner::ConductorDispatch,
+				};
 				let node = WaitNode::ConductorRequest {
 					request_id: request.id(),
 				};
@@ -595,7 +611,7 @@ impl WaitGraph {
 				{
 					continue;
 				}
-				self.register_node(node.clone(), ProgressOwner::HostDelivery);
+				self.register_node(node.clone(), owner);
 				let detail = format!(
 					"{} waiting for the reply to {}",
 					waiter.label(),

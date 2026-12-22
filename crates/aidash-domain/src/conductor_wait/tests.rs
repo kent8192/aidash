@@ -3,7 +3,7 @@ use crate::{
 	BoundedWaitSeconds, TeamWaitCause, ToolContinuation,
 	conductor_request::{
 		ConductorRequestId, ConductorRequestKind, ConductorRequestLedger, ConductorSeat,
-		JournalLink, LedgerCommand, OpenRequest, Reply, RequestOrigin,
+		JournalLink, LedgerCommand, OpenRequest, RecipientSeat, Reply, RequestOrigin,
 	},
 	intervention,
 	run_state::{
@@ -474,6 +474,63 @@ fn only_the_ledgers_own_delivery_backs_a_wait_for_a_reply() {
 		})
 		.unwrap();
 	assert_eq!(evaluate(&ledger), Err(ProgressGap::NoIndependentProof));
+}
+
+#[test]
+fn a_reply_without_a_run_to_take_it_proves_no_progress() {
+	let mut ledger = ledger();
+	open(&mut ledger, "q", FIRST, "writer");
+	ledger
+		.apply(LedgerCommand::Reply {
+			request: id("q"),
+			reply: Reply::Answer("The shared one".into()),
+		})
+		.unwrap();
+	// The only holder of the work ends before it reads the reply. The host
+	// owes the reply, but nothing starts the Run that could take it.
+	let seat_run = RecipientSeat {
+		subnode: FIRST,
+		participant: "writer".into(),
+		item: None,
+	};
+	ledger
+		.apply(LedgerCommand::RecipientRunEnded {
+			seat: seat_run,
+			task: Uuid::from_u128(0xa0),
+			run: Uuid::from_u128(0xa1),
+			generation: 0,
+		})
+		.unwrap();
+	let writer = seat(FIRST, "writer");
+	let evaluate = |owner: Option<ProgressOwner>| {
+		let mut graph = WaitGraph::default();
+		if let Some(owner) = owner {
+			graph.register_node(writer.clone(), owner);
+		}
+		CardWaitSnapshot::new(&ledger, graph)
+			.evaluate(abandon(
+				AbandoningWait::TeamWait,
+				std::slice::from_ref(&writer),
+			))
+			.map(|_| ())
+			.map_err(|denial| denial.missing_progress()[0].gap)
+	};
+	for owner in [
+		None,
+		Some(ProgressOwner::Unbound),
+		Some(ProgressOwner::ConductorDispatch),
+		Some(ProgressOwner::Resolver(
+			WaitResolverSummary::PendingConductorDelivery,
+		)),
+	] {
+		assert_eq!(
+			evaluate(owner.clone()),
+			Err(ProgressGap::ConductorOnly),
+			"{owner:?}"
+		);
+	}
+	// A seat whose next Run the host starts by itself needs no Conductor.
+	assert_eq!(evaluate(Some(ProgressOwner::Runnable)), Ok(()));
 }
 
 #[test]

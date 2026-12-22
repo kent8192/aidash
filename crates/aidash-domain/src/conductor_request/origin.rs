@@ -95,15 +95,19 @@ impl RequestOrigin {
 		}
 	}
 
-	/// The recipient right after admission: the sending Run itself, or the
-	/// parent Thread for a person.
-	pub(super) fn initial_recipient(&self) -> RequestRecipient {
+	/// The recipient right after admission: the sending Run itself in the
+	/// seat's `generation`, or the parent Thread for a person.
+	pub(super) fn initial_recipient(&self, generation: u64) -> RequestRecipient {
 		match self {
 			Self::TeamMember { task, run, .. } | Self::WorkQueueParticipant { task, run, .. } => {
 				RequestRecipient::Participant {
 					seat: self.seat().expect("Participant origins have a seat"),
 					task: *task,
-					run: Some(*run),
+					holder: SeatHolder {
+						run: *run,
+						generation,
+						vacant: false,
+					},
 				}
 			}
 			Self::Person { message } => RequestRecipient::ParentThread { message: *message },
@@ -139,18 +143,48 @@ pub struct RecipientSeat {
 	pub item: Option<ItemScope>,
 }
 
+/// The Run that holds a seat, or held it last. `generation` only grows: each
+/// new holder and each vacancy counts one. A command that names the generation
+/// it saw is therefore refused once the seat moved on, even when a later
+/// vacancy looks like an earlier one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SeatHolder {
+	pub run: Uuid,
+	pub generation: u64,
+	/// `run` takes no reply now: it ended, or accepts no input for the moment.
+	pub vacant: bool,
+}
+
+impl SeatHolder {
+	/// The Run that takes a reply now.
+	pub fn live(&self) -> Option<Uuid> {
+		(!self.vacant).then_some(self.run)
+	}
+
+	pub(super) fn vacate(&mut self) {
+		self.vacant = true;
+		self.generation += 1;
+	}
+
+	pub(super) fn succeed(&mut self, run: Uuid) {
+		self.run = run;
+		self.vacant = false;
+		self.generation += 1;
+	}
+}
+
 /// Who may currently receive a request's outcome (ADR 0240 §2). It follows
 /// the origin seat through successor Runs and authorized replacement without
 /// changing the [`RequestOrigin`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestRecipient {
-	/// The seat's authorized Task. `run` is `None` while the seat has no live
-	/// Run; a reply then waits as `PendingDelivery`.
+	/// The seat's authorized Task and the Run that holds it. While the holder
+	/// is vacant, a reply waits as `PendingDelivery`.
 	Participant {
 		seat: RecipientSeat,
 		task: Uuid,
-		run: Option<Uuid>,
+		holder: SeatHolder,
 	},
 	/// A person's request: the outcome is published to the parent Thread.
 	ParentThread { message: Uuid },
@@ -179,23 +213,30 @@ impl RequestRecipient {
 	/// foreign Participant, or a Participant of another item or attempt is not.
 	pub fn authorizes(&self, reader: &ReaderRun<'_>) -> bool {
 		self.holds_seat(reader)
-			&& matches!(self, Self::Participant { run: Some(run), .. } if *run == reader.run)
+			&& matches!(self, Self::Participant { holder, .. } if holder.live() == Some(reader.run))
 	}
 
-	/// Another live Run holds the reader's seat and Task now.
+	/// Another Run holds the reader's seat and Task, or held it last. A Run
+	/// that was replaced stays replaced when its successor ends. A new
+	/// successor counts as the holder once the Card Writer recorded it, which
+	/// it does before it answers any Participant.
 	pub fn supersedes(&self, reader: &ReaderRun<'_>) -> bool {
 		self.holds_seat(reader)
-			&& matches!(self, Self::Participant { run: Some(run), .. } if *run != reader.run)
+			&& matches!(self, Self::Participant { holder, .. } if holder.run != reader.run)
+	}
+
+	/// The holder of the seat, vacant or not.
+	pub fn holder(&self) -> Option<&SeatHolder> {
+		match self {
+			Self::Participant { holder, .. } => Some(holder),
+			Self::ParentThread { .. } => None,
+		}
 	}
 
 	pub(super) fn run(&self) -> Option<(Uuid, Uuid)> {
 		match self {
-			Self::Participant {
-				task,
-				run: Some(run),
-				..
-			} => Some((*task, *run)),
-			_ => None,
+			Self::Participant { task, holder, .. } => holder.live().map(|run| (*task, run)),
+			Self::ParentThread { .. } => None,
 		}
 	}
 }

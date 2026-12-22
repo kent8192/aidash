@@ -132,8 +132,11 @@ pub enum LedgerCommand {
 		reply: Reply,
 	},
 	/// `resolves: [...]` of `topology_apply` / `task_plan_apply`. Validated as
-	/// a whole and applied all-or-nothing.
+	/// a whole and applied all-or-nothing. `operation` identifies the command,
+	/// so only its exact repetition counts as a retry; `change` is what the
+	/// requesters read and may repeat.
 	ResolveByChange {
+		operation: String,
 		resolves: Vec<ConductorRequestId>,
 		change: String,
 	},
@@ -168,20 +171,22 @@ pub enum LedgerCommand {
 		input: Uuid,
 	},
 	/// The seat's Run ended. A reply it had not read is owed again.
+	/// `generation` is the one in which the seat was seen held by `run`.
 	RecipientRunEnded {
 		seat: RecipientSeat,
 		task: Uuid,
 		run: Uuid,
+		generation: u64,
 	},
 	/// The same seat continues in a new Run (`RunBound`), or its Task was
 	/// restarted for the same work (`MemberRestarted`). Only a successor of
-	/// the current authorized Task and Run qualifies: `previous_run` is the
-	/// Run the ledger held (`None` after it ended), so a delayed or replayed
+	/// the current authorized Task and holder qualifies: `previous_generation`
+	/// is the one the ledger held, vacant or not, so a delayed or replayed
 	/// succession never hands the seat back to a replaced Run.
 	RecipientSucceeded {
 		seat: RecipientSeat,
 		previous_task: Uuid,
-		previous_run: Option<Uuid>,
+		previous_generation: u64,
 		task: Uuid,
 		run: Uuid,
 	},
@@ -213,6 +218,8 @@ pub enum LedgerRefusal {
 	EmptyResolves,
 	#[error("admission {0} was retried with different content")]
 	Conflict(ConductorRequestId),
+	#[error("operation {0} already resolved another set of Conductor Requests")]
+	OperationConflict(String),
 	#[error("the reply of Conductor Request {0} was not delivered to that Run")]
 	NotDelivered(ConductorRequestId),
 	#[error("the seat of {participant} already moved on from that Run")]
@@ -232,6 +239,10 @@ pub struct ConductorRequestLedger {
 	/// Item attempts a Migration replaced.
 	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
 	migrated: BTreeSet<MigratedAttempt>,
+	/// The requests each applied change resolved, by its operation. A retry is
+	/// the same operation with exactly the same set.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	changes: BTreeMap<String, BTreeSet<ConductorRequestId>>,
 }
 
 /// An input a ledger change says it committed for a Run: the proof of a
@@ -253,6 +264,7 @@ impl ConductorRequestLedger {
 			conductor,
 			requests: BTreeMap::new(),
 			migrated: BTreeSet::new(),
+			changes: BTreeMap::new(),
 		}
 	}
 
@@ -389,9 +401,11 @@ impl ConductorRequestLedger {
 				};
 				next.resolve_or_replay(request, outcome, &mut effects)?;
 			}
-			LedgerCommand::ResolveByChange { resolves, change } => {
-				next.resolve_by_change(resolves, change, &mut effects)?
-			}
+			LedgerCommand::ResolveByChange {
+				operation,
+				resolves,
+				change,
+			} => next.resolve_by_change(operation, resolves, change, &mut effects)?,
 			LedgerCommand::Proposal {
 				proposal,
 				transition,
@@ -471,20 +485,29 @@ impl ConductorRequestLedger {
 					_ => return Err(LedgerRefusal::NotDelivered(request)),
 				}
 			}
-			LedgerCommand::RecipientRunEnded { seat, task, run } => {
+			LedgerCommand::RecipientRunEnded {
+				seat,
+				task,
+				run,
+				generation,
+			} => {
 				for entry in next.requests.values_mut() {
 					let RequestRecipient::Participant {
 						seat: current,
-						task: holder,
-						run: live,
+						task: authorized,
+						holder,
 					} = &mut entry.recipient
 					else {
 						continue;
 					};
-					if *current != seat || *holder != task || *live != Some(run) {
+					if *current != seat
+						|| *authorized != task
+						|| holder.live() != Some(run)
+						|| holder.generation != generation
+					{
 						continue;
 					}
-					*live = None;
+					holder.vacate();
 					if let RequestLifecycle::Resolved { delivery, .. } = &mut entry.lifecycle
 						&& matches!(delivery, DeliveryState::Delivered { run: sent, observed: false, .. } if *sent == run)
 					{
@@ -498,18 +521,18 @@ impl ConductorRequestLedger {
 			LedgerCommand::RecipientSucceeded {
 				seat,
 				previous_task,
-				previous_run,
+				previous_generation,
 				task,
 				run,
 			} => {
 				// Every request of the seat either already follows this Run or
-				// must still be held by the Run it replaces.
+				// must still be in the generation the Run succeeds.
 				let (mut follows, mut moved_on) = (false, false);
 				for entry in next.requests.values_mut() {
 					let RequestRecipient::Participant {
 						seat: current,
-						task: holder,
-						run: live,
+						task: authorized,
+						holder,
 					} = &mut entry.recipient
 					else {
 						continue;
@@ -517,20 +540,20 @@ impl ConductorRequestLedger {
 					if *current != seat {
 						continue;
 					}
-					if *holder == task && *live == Some(run) {
+					if *authorized == task && holder.live() == Some(run) {
 						follows = true;
 						continue;
 					}
-					if *holder != previous_task {
+					if *authorized != previous_task {
 						continue;
 					}
-					if *live != previous_run {
+					if holder.generation != previous_generation {
 						moved_on = true;
 						continue;
 					}
 					follows = true;
-					*holder = task;
-					*live = Some(run);
+					*authorized = task;
+					holder.succeed(run);
 					let redeliver = match &entry.lifecycle {
 						RequestLifecycle::Resolved { delivery, .. } => match delivery {
 							DeliveryState::PendingDelivery => true,
@@ -730,13 +753,14 @@ impl ConductorRequestLedger {
 				ConductorWake::Pending
 			}
 		};
+		let generation = self.seat_generation(&open.origin);
 		self.requests.insert(
 			id,
 			ConductorRequest {
 				id,
 				admission_key: open.admission_key,
 				kind: open.kind,
-				recipient: open.origin.initial_recipient(),
+				recipient: open.origin.initial_recipient(generation),
 				origin: open.origin,
 				proposal: open.proposal,
 				text,
@@ -747,6 +771,32 @@ impl ConductorRequestLedger {
 			},
 		);
 		Ok(())
+	}
+
+	/// The generation of the seat that `origin` holds now. All requests of one
+	/// seat share it, so one command moves them together.
+	fn seat_generation(&self, origin: &RequestOrigin) -> u64 {
+		let Some(seat) = origin.seat() else { return 0 };
+		let (RequestOrigin::TeamMember { task, run, .. }
+		| RequestOrigin::WorkQueueParticipant { task, run, .. }) = origin
+		else {
+			return 0;
+		};
+		self.requests
+			.values()
+			.filter_map(|request| match &request.recipient {
+				RequestRecipient::Participant {
+					seat: current,
+					task: authorized,
+					holder,
+				} if *current == seat => {
+					let same = *authorized == *task && holder.live() == Some(*run);
+					Some(holder.generation + u64::from(!same))
+				}
+				_ => None,
+			})
+			.max()
+			.unwrap_or(0)
 	}
 
 	/// Every undecided request keeps a wake in the current Conductor's inbox or
@@ -782,6 +832,7 @@ impl ConductorRequestLedger {
 
 	fn resolve_by_change(
 		&mut self,
+		operation: String,
 		resolves: Vec<ConductorRequestId>,
 		change: String,
 		effects: &mut Vec<ConductorRequestEffect>,
@@ -789,6 +840,7 @@ impl ConductorRequestLedger {
 		if resolves.is_empty() {
 			return Err(LedgerRefusal::EmptyResolves);
 		}
+		let operation = nonempty(operation, "Identify the operation that applies the change")?;
 		let change = nonempty(change, "Name the change that resolves the requests")?;
 		let mut named = BTreeSet::new();
 		for id in &resolves {
@@ -799,19 +851,17 @@ impl ConductorRequestLedger {
 				return Err(LedgerRefusal::ProposalLinked(*id));
 			}
 		}
-		let outcome = RequestResolutionOutcome::ResolvedByChange { change };
-		// A retry after a lost commit response names exactly the batch this
-		// change resolved and changes nothing. A different set, even a part of
-		// that batch, is another operation and its resolved IDs are refused.
-		let resolved: BTreeSet<ConductorRequestId> = self
-			.requests
-			.values()
-			.filter(|request| request.proposal.is_none() && request.outcome() == Some(&outcome))
-			.map(ConductorRequest::id)
-			.collect();
-		if resolved == named {
-			return Ok(());
+		// A retry after a lost commit response repeats the operation with
+		// exactly the batch it resolved, and changes nothing. Another batch
+		// under the same operation is not a retry of it.
+		if let Some(resolved) = self.changes.get(&operation) {
+			return if *resolved == named {
+				Ok(())
+			} else {
+				Err(LedgerRefusal::OperationConflict(operation))
+			};
 		}
+		let outcome = RequestResolutionOutcome::ResolvedByChange { change };
 		if let Some(id) = resolves.iter().find(|id| !self.requests[*id].is_open()) {
 			return Err(LedgerRefusal::AlreadyResolved(*id));
 		}
@@ -819,6 +869,7 @@ impl ConductorRequestLedger {
 			let entry = self.requests.get_mut(&id).expect("validated above");
 			settle(entry, outcome.clone(), effects);
 		}
+		self.changes.insert(operation, named);
 		Ok(())
 	}
 

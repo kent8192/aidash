@@ -366,6 +366,7 @@ impl Resolution {
 		if !self.by_change.is_empty() {
 			next = next
 				.decide(LedgerCommand::ResolveByChange {
+					operation: "dry run".into(),
 					resolves: self.by_change.clone(),
 					change: "dry run".into(),
 				})
@@ -448,6 +449,10 @@ impl Resolution {
 				&mut **access.tx,
 				&mut ledger,
 				LedgerCommand::ResolveByChange {
+					// The Run and its command key identify the call. Two
+					// changes may carry the same text: each Subnode counts its
+					// own Topology revisions.
+					operation: format!("{}:{key}", run.id),
 					resolves: self.by_change.clone(),
 					change: change.into(),
 				},

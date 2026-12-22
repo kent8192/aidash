@@ -199,7 +199,11 @@ fn opening_wakes_an_accepting_conductor() {
 		&RequestRecipient::Participant {
 			seat: seat_of(&origin),
 			task: TASK_A,
-			run: Some(RUN_A)
+			holder: SeatHolder {
+				run: RUN_A,
+				generation: 0,
+				vacant: false,
+			},
 		}
 	);
 	assert_eq!(
@@ -418,6 +422,7 @@ fn proposal_linked_requests_close_only_through_their_proposal() {
 	refused(
 		&mut ledger,
 		LedgerCommand::ResolveByChange {
+			operation: "apply-1".into(),
 			resolves: vec![id("t1"), id("plan")],
 			change: "topology v2".into(),
 		},
@@ -536,10 +541,12 @@ fn resolves_batches_are_validated_whole_and_applied_atomically() {
 			Some(PROPOSAL),
 		))
 		.unwrap();
-	let batch = |ids: &[&str], change: &str| LedgerCommand::ResolveByChange {
+	let batch_of = |operation: &str, ids: &[&str], change: &str| LedgerCommand::ResolveByChange {
+		operation: operation.into(),
 		resolves: ids.iter().map(|key| id(key)).collect(),
 		change: change.into(),
 	};
+	let batch = |ids: &[&str], change: &str| batch_of("apply-1", ids, change);
 	refused(&mut ledger, batch(&[], "v2"), LedgerRefusal::EmptyResolves);
 	refused(
 		&mut ledger,
@@ -584,16 +591,48 @@ fn resolves_batches_are_validated_whole_and_applied_atomically() {
 	let before = ledger.clone();
 	assert_eq!(ledger.apply(batch(&["q2", "t1"], "v2")), Ok(vec![]));
 	assert_eq!(ledger, before);
-	// A part of the batch is another operation, not a retry of this one.
+	// The same operation with a part of its batch is not a retry of it.
 	refused(
 		&mut ledger,
 		batch(&["t1"], "v2"),
-		LedgerRefusal::AlreadyResolved(id("t1")),
+		LedgerRefusal::OperationConflict("apply-1".into()),
 	);
+	// Another operation decides nothing again, whatever text it repeats.
+	for ids in [&["t1"][..], &["t1", "q2"]] {
+		refused(
+			&mut ledger,
+			batch_of("apply-2", ids, "v2"),
+			LedgerRefusal::AlreadyResolved(id("t1")),
+		);
+	}
+}
+
+#[test]
+fn two_changes_with_the_same_text_keep_their_own_batches() {
+	let mut ledger = ledger();
+	let apply = |operation: &str, keys: &[&str]| LedgerCommand::ResolveByChange {
+		operation: operation.into(),
+		resolves: keys.iter().map(|key| id(key)).collect(),
+		change: "topology_apply: Topology revision 3".into(),
+	};
+	ledger
+		.apply(question("a", member("a", TASK_A, RUN_A)))
+		.unwrap();
+	ledger
+		.apply(question("b", member("b", TASK_B, RUN_B)))
+		.unwrap();
+	ledger.apply(apply("first", &["a"])).unwrap();
+	ledger.apply(apply("second", &["b"])).unwrap();
+	// Each one's exact retry is recognised beside the other.
+	let before = ledger.clone();
+	assert_eq!(ledger.apply(apply("first", &["a"])), Ok(vec![]));
+	assert_eq!(ledger.apply(apply("second", &["b"])), Ok(vec![]));
+	assert_eq!(ledger, before);
+	// A joint batch that never ran is not mistaken for a retry.
 	refused(
 		&mut ledger,
-		batch(&["t1", "q2"], "v3"),
-		LedgerRefusal::AlreadyResolved(id("t1")),
+		apply("third", &["a", "b"]),
+		LedgerRefusal::AlreadyResolved(id("a")),
 	);
 }
 
@@ -609,6 +648,7 @@ fn a_reply_for_a_run_that_ended_stays_pending_until_a_successor_run() {
 				seat: seat.clone(),
 				task: TASK_A,
 				run: RUN_A,
+				generation: 0,
 			})
 			.unwrap(),
 		vec![]
@@ -619,24 +659,35 @@ fn a_reply_for_a_run_that_ended_stays_pending_until_a_successor_run() {
 	);
 	let entry = ledger.request(id("q1")).unwrap();
 	assert_eq!(entry.stage(), RequestStage::PendingDelivery);
-	let reader = ReaderRun {
+	assert_eq!(entry.owed_reply(), Some(OwedReply::NextRun));
+	// The last holder parks on the delivery: it may take inputs again.
+	let last = ReaderRun {
 		seat: &seat,
 		task: TASK_A,
-		run: RUN_A2,
+		run: RUN_A,
 	};
 	assert_eq!(
-		entry.resume_eligibility(&reader, |_| true),
+		entry.resume_eligibility(&last, |_| true),
 		ResumeEligibility::AwaitDelivery
 	);
 	assert_eq!(
-		entry.participant_wait_commit(&reader),
+		entry.participant_wait_commit(&last),
 		WaitCommit::ParkOnPendingDelivery
 	);
 	assert_eq!(
-		entry.participant_wait_resolver(&reader),
+		entry.participant_wait_resolver(&last),
 		Some(crate::run_state::WaitResolver::PendingConductorDelivery {
 			request_id: id("q1")
 		})
+	);
+	// Another Run holds the seat only once its succession is recorded.
+	let next = ReaderRun {
+		run: RUN_A2,
+		..last
+	};
+	assert_eq!(
+		entry.participant_wait_commit(&next),
+		WaitCommit::NotRecipient
 	);
 	// The sweep finds no live Run and keeps the delivery owed.
 	assert_eq!(
@@ -655,7 +706,7 @@ fn a_reply_for_a_run_that_ended_stays_pending_until_a_successor_run() {
 			.apply(LedgerCommand::RecipientSucceeded {
 				seat: seat.clone(),
 				previous_task: TASK_B,
-				previous_run: None,
+				previous_generation: 1,
 				task: TASK_A2,
 				run: RUN_A2,
 			})
@@ -667,7 +718,7 @@ fn a_reply_for_a_run_that_ended_stays_pending_until_a_successor_run() {
 			.apply(LedgerCommand::RecipientSucceeded {
 				seat: seat.clone(),
 				previous_task: TASK_A,
-				previous_run: None,
+				previous_generation: 1,
 				task: TASK_A,
 				run: RUN_A2,
 			})
@@ -683,7 +734,7 @@ fn a_reply_for_a_run_that_ended_stays_pending_until_a_successor_run() {
 			.apply(LedgerCommand::RecipientSucceeded {
 				seat,
 				previous_task: TASK_A,
-				previous_run: None,
+				previous_generation: 1,
 				task: TASK_A,
 				run: RUN_A2,
 			})
@@ -698,14 +749,14 @@ fn a_delayed_succession_never_hands_the_seat_back_to_a_replaced_run() {
 	let origin = member("a", TASK_A, RUN_A);
 	let seat = seat_of(&origin);
 	ledger.apply(question("q1", origin)).unwrap();
-	let succeed = |previous_run, run| LedgerCommand::RecipientSucceeded {
+	let succeed = |previous_generation, run| LedgerCommand::RecipientSucceeded {
 		seat: seat.clone(),
 		previous_task: TASK_A,
-		previous_run,
+		previous_generation,
 		task: TASK_A,
 		run,
 	};
-	ledger.apply(succeed(Some(RUN_A), RUN_A2)).unwrap();
+	ledger.apply(succeed(0, RUN_A2)).unwrap();
 	let old = ReaderRun {
 		seat: &seat,
 		task: TASK_A,
@@ -726,19 +777,17 @@ fn a_delayed_succession_never_hands_the_seat_back_to_a_replaced_run() {
 		vec![delivered("q1", TASK_A, RUN_A2)]
 	);
 	// An earlier succession to the old Run arrives late.
-	for previous in [None, Some(RUN_A)] {
-		refused(
-			&mut ledger,
-			succeed(previous, RUN_A),
-			LedgerRefusal::StaleSuccession {
-				participant: "a".into(),
-			},
-		);
-	}
+	refused(
+		&mut ledger,
+		succeed(0, RUN_A),
+		LedgerRefusal::StaleSuccession {
+			participant: "a".into(),
+		},
+	);
 	// The recorded one stays a no-op however often it is replayed.
-	assert_eq!(ledger.apply(succeed(Some(RUN_A), RUN_A2)), Ok(vec![]));
+	assert_eq!(ledger.apply(succeed(0, RUN_A2)), Ok(vec![]));
 	let entry = ledger.request(id("q1")).unwrap();
-	assert!(entry.host_owes_reply());
+	assert_eq!(entry.owed_reply(), Some(OwedReply::LiveRun));
 	assert_eq!(
 		entry.participant_wait_commit(&old),
 		WaitCommit::NotRecipient
@@ -749,6 +798,169 @@ fn a_delayed_succession_never_hands_the_seat_back_to_a_replaced_run() {
 	);
 	assert_eq!(
 		entry.participant_wait_commit(&new),
+		WaitCommit::AlreadyDelivered
+	);
+}
+
+#[test]
+fn a_seat_that_was_vacant_twice_accepts_no_command_of_its_first_vacancy() {
+	let mut ledger = ledger();
+	let origin = member("a", TASK_A, RUN_A);
+	let seat = seat_of(&origin);
+	ledger.apply(question("q1", origin)).unwrap();
+	ledger.apply(answer("q1")).unwrap();
+	let ended = |run, generation| LedgerCommand::RecipientRunEnded {
+		seat: seat.clone(),
+		task: TASK_A,
+		run,
+		generation,
+	};
+	let owed = vec![ConductorRequestEffect::RecordPendingDelivery { request: id("q1") }];
+	assert_eq!(ledger.apply(ended(RUN_A, 0)), Ok(owed.clone()));
+	let bound = LedgerCommand::RecipientSucceeded {
+		seat: seat.clone(),
+		previous_task: TASK_A,
+		previous_generation: 1,
+		task: TASK_A,
+		run: RUN_A2,
+	};
+	assert_eq!(
+		ledger.apply(bound.clone()),
+		Ok(vec![delivered("q1", TASK_A, RUN_A2)])
+	);
+	// The second Run also ends before it reads the reply.
+	assert_eq!(ledger.apply(ended(RUN_A2, 2)), Ok(owed));
+
+	// Both vacancies look alike, but the late command names the first one: it
+	// would make the ended Run the recipient again.
+	refused(
+		&mut ledger,
+		bound,
+		LedgerRefusal::StaleSuccession {
+			participant: "a".into(),
+		},
+	);
+	refused(
+		&mut ledger,
+		LedgerCommand::ReplyObserved {
+			request: id("q1"),
+			run: RUN_A2,
+			input: id("q1").resolution_input(RUN_A2),
+		},
+		LedgerRefusal::NotDelivered(id("q1")),
+	);
+	// A late end changes nothing either.
+	let before = ledger.clone();
+	assert_eq!(ledger.apply(ended(RUN_A2, 0)), Ok(vec![]));
+	assert_eq!(ledger, before);
+
+	// The first Run stays replaced although its successor is gone.
+	let entry = ledger.request(id("q1")).unwrap();
+	let replaced = ReaderRun {
+		seat: &seat,
+		task: TASK_A,
+		run: RUN_A,
+	};
+	assert_eq!(
+		entry.participant_wait_commit(&replaced),
+		WaitCommit::NotRecipient
+	);
+	assert_eq!(entry.participant_wait_resolver(&replaced), None);
+	assert_eq!(
+		entry.resume_eligibility(&replaced, |_| true),
+		ResumeEligibility::NotRecipient
+	);
+
+	// The third Run succeeds the current vacancy and gets the reply once.
+	let third = Uuid::from_u128(0xa4);
+	assert_eq!(
+		ledger.apply(LedgerCommand::RecipientSucceeded {
+			seat,
+			previous_task: TASK_A,
+			previous_generation: 3,
+			task: TASK_A,
+			run: third,
+		}),
+		Ok(vec![delivered("q1", TASK_A, third)])
+	);
+}
+
+#[test]
+fn every_request_of_one_seat_shares_its_generation() {
+	let mut ledger = ledger();
+	let first = member("a", TASK_A, RUN_A);
+	let seat = seat_of(&first);
+	ledger.apply(question("q1", first)).unwrap();
+	ledger
+		.apply(LedgerCommand::RecipientSucceeded {
+			seat: seat.clone(),
+			previous_task: TASK_A,
+			previous_generation: 0,
+			task: TASK_A,
+			run: RUN_A2,
+		})
+		.unwrap();
+	ledger
+		.apply(question("q2", member("a", TASK_A, RUN_A2)))
+		.unwrap();
+	let generation = |ledger: &ConductorRequestLedger, key: &str| {
+		ledger
+			.request(id(key))
+			.unwrap()
+			.recipient()
+			.holder()
+			.unwrap()
+			.generation
+	};
+	assert_eq!(generation(&ledger, "q1"), 1);
+	assert_eq!(generation(&ledger, "q2"), 1);
+	// One command therefore vacates the seat for both.
+	ledger
+		.apply(LedgerCommand::RecipientRunEnded {
+			seat,
+			task: TASK_A,
+			run: RUN_A2,
+			generation: 1,
+		})
+		.unwrap();
+	assert_eq!(generation(&ledger, "q1"), 2);
+	assert_eq!(generation(&ledger, "q2"), 2);
+}
+
+#[test]
+fn a_successor_never_waits_for_a_reply_its_predecessor_read() {
+	let mut ledger = ledger();
+	let origin = member("a", TASK_A, RUN_A);
+	let seat = seat_of(&origin);
+	ledger.apply(question("q1", origin)).unwrap();
+	ledger.apply(answer("q1")).unwrap();
+	ledger
+		.apply(LedgerCommand::ReplyObserved {
+			request: id("q1"),
+			run: RUN_A,
+			input: id("q1").resolution_input(RUN_A),
+		})
+		.unwrap();
+	assert_eq!(
+		ledger.apply(LedgerCommand::RecipientSucceeded {
+			seat: seat.clone(),
+			previous_task: TASK_A,
+			previous_generation: 0,
+			task: TASK_A,
+			run: RUN_A2,
+		}),
+		Ok(vec![]),
+		"a read reply is not sent again"
+	);
+	assert_eq!(
+		ledger
+			.request(id("q1"))
+			.unwrap()
+			.participant_wait_commit(&ReaderRun {
+				seat: &seat,
+				task: TASK_A,
+				run: RUN_A2,
+			}),
 		WaitCommit::AlreadyDelivered
 	);
 }
@@ -799,6 +1011,7 @@ fn an_unread_reply_is_owed_again_when_its_run_ends() {
 				seat: seat.clone(),
 				task: TASK_A,
 				run: RUN_A,
+				generation: 0,
 			})
 			.unwrap(),
 		vec![ConductorRequestEffect::RecordPendingDelivery { request: id("q1") }]
@@ -813,7 +1026,7 @@ fn an_unread_reply_is_owed_again_when_its_run_ends() {
 			.apply(LedgerCommand::RecipientSucceeded {
 				seat: seat.clone(),
 				previous_task: TASK_A,
-				previous_run: None,
+				previous_generation: 1,
 				task: TASK_A2,
 				run: RUN_A2,
 			})
@@ -846,6 +1059,7 @@ fn an_unread_reply_is_owed_again_when_its_run_ends() {
 				seat,
 				task: TASK_A2,
 				run: RUN_A2,
+				generation: 2,
 			})
 			.unwrap(),
 		vec![]
@@ -1142,6 +1356,7 @@ fn the_conductor_may_wait_only_without_undecided_requests() {
 			seat: seat_of(&member("a", TASK_A, RUN_A)),
 			task: TASK_A,
 			run: RUN_A,
+			generation: 0,
 		})
 		.unwrap();
 	ledger.apply(answer("q1")).unwrap();

@@ -139,6 +139,15 @@ impl RequestStage {
 	}
 }
 
+/// Who takes a decided reply that nobody has read yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwedReply {
+	/// The seat's current Run: the host delivers and redelivers by itself.
+	LiveRun,
+	/// The seat's next Run. The host cannot deliver before that Run exists.
+	NextRun,
+}
+
 /// Whether a waiting Participant Run may continue past its
 /// `AwaitingConductorDecision` gate (ADR 0240 §2).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,20 +275,23 @@ impl ConductorRequest {
 		}
 	}
 
-	/// Whether the host still answers for getting the decided reply to the
-	/// seat's current holder: a durable pending delivery, or an unread input
-	/// in the inbox of the seat's current Run. A reply that sits with a
-	/// replaced Run is not on its way to anyone.
-	pub fn host_owes_reply(&self) -> bool {
+	/// Whom the host still owes the decided reply. `None` when it is read,
+	/// closed, or sits with a replaced Run and so is on its way to nobody.
+	/// Owing it is not the same as being able to deliver it: with a vacant
+	/// seat the host waits for a Run that something else has to start.
+	pub fn owed_reply(&self) -> Option<OwedReply> {
 		match self.delivery() {
-			Some(DeliveryState::PendingDelivery) => true,
+			Some(DeliveryState::PendingDelivery) => Some(match self.recipient.run() {
+				Some(_) => OwedReply::LiveRun,
+				None => OwedReply::NextRun,
+			}),
 			Some(DeliveryState::Delivered {
 				task,
 				run,
 				observed: false,
 				..
-			}) => self.recipient.run() == Some((*task, *run)),
-			_ => false,
+			}) if self.recipient.run() == Some((*task, *run)) => Some(OwedReply::LiveRun),
+			_ => None,
 		}
 	}
 
@@ -369,6 +381,11 @@ impl ConductorRequest {
 		}
 		match &self.lifecycle {
 			RequestLifecycle::Open => WaitCommit::Wait,
+			// The Run before this one read the reply, so it is not sent again.
+			RequestLifecycle::Resolved {
+				delivery: DeliveryState::Delivered { observed: true, .. },
+				..
+			} => WaitCommit::AlreadyDelivered,
 			RequestLifecycle::Resolved { .. } => WaitCommit::ParkOnPendingDelivery,
 		}
 	}

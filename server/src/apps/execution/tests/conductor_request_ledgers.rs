@@ -1,5 +1,6 @@
-//! ADR 0240 §7: which Cards the 30-second sweep visits.
-use super::{ConductorRequestLedgerRow, owes_delivery};
+//! ADR 0240 §2 and §7: what a stored ledger proves, and which Cards the
+//! 30-second sweep visits.
+use super::{ConductorRequestLedgerRow, ProvedLedger, inbox_key, owes_delivery};
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::conductor_request::{
@@ -9,14 +10,24 @@ use aidash_domain::conductor_request::{
 use rstest::rstest;
 use uuid::Uuid;
 
-const RUN: Uuid = Uuid::from_u128(0x9a);
+/// The Conductor and the Participant of a Card.
+#[derive(Clone, Copy)]
+struct Runs {
+	conductor: Uuid,
+	asker: Uuid,
+}
+
+const RUNS: Runs = Runs {
+	conductor: Uuid::from_u128(0xc0),
+	asker: Uuid::from_u128(0x9a),
+};
 
 /// A Card whose Conductor was asked one question and saw it.
-fn asked(card: Uuid) -> (ConductorRequestLedger, ConductorRequestId) {
+fn asked(card: Uuid, runs: Runs) -> (ConductorRequestLedger, ConductorRequestId) {
 	let mut ledger = ConductorRequestLedger::new(
 		card,
 		ConductorSeat::Accepting {
-			run: Uuid::from_u128(0xc0),
+			run: runs.conductor,
 		},
 	);
 	ledger
@@ -27,7 +38,7 @@ fn asked(card: Uuid) -> (ConductorRequestLedger, ConductorRequestId) {
 				subnode: Uuid::from_u128(0x51),
 				participant: "a".into(),
 				task: Uuid::from_u128(0x7a),
-				run: RUN,
+				run: runs.asker,
 			},
 			proposal: None,
 			text: "Which page is first?".into(),
@@ -40,40 +51,40 @@ fn asked(card: Uuid) -> (ConductorRequestLedger, ConductorRequestId) {
 	(ledger, ConductorRequestId::mint(card, "ask"))
 }
 
-fn answered(card: Uuid) -> (ConductorRequestLedger, ConductorRequestId) {
-	let (mut ledger, request) = asked(card);
+fn answered(card: Uuid, runs: Runs) -> (ConductorRequestLedger, ConductorRequestId) {
+	let (mut ledger, request) = asked(card, runs);
+	answer(&mut ledger, request);
+	(ledger, request)
+}
+
+fn answer(ledger: &mut ConductorRequestLedger, request: ConductorRequestId) {
 	ledger
 		.apply(LedgerCommand::Reply {
 			request,
 			reply: Reply::Answer("Page 2.".into()),
 		})
 		.unwrap();
-	(ledger, request)
 }
 
-#[test]
-fn an_unread_reply_is_still_owed_until_its_reader_reads_it() {
-	let card = Uuid::from_u128(1);
-	let (mut ledger, request) = answered(card);
-	let delivered = ledger
-		.requests()
-		.any(|entry| matches!(entry.stage(), RequestStage::Delivered { .. }));
-	assert!(delivered, "{ledger:?}");
-	assert!(owes_delivery(&ledger));
-	ledger
-		.apply(LedgerCommand::ReplyObserved {
-			request,
-			run: RUN,
-			input: request.resolution_input(RUN),
-		})
+/// Put every input `ledger` claims beyond `before` into its Run's inbox.
+async fn deliver(
+	tx: &mut crate::database::native::Transaction,
+	before: Option<&ConductorRequestLedger>,
+	ledger: &ConductorRequestLedger,
+) {
+	for claim in ledger.claimed_inputs_since(before) {
+		let (run, key) = inbox_key(claim);
+		crate::database::native::query(&format!(
+			"INSERT INTO run_inputs (run_id, tenant, sender, content, idempotency_key) \
+			 VALUES ('{run}', 'acme', 'human', 'delivered', '{key}')"
+		))
+		.execute(&mut **tx)
+		.await
 		.unwrap();
-	assert!(!owes_delivery(&ledger), "{ledger:?}");
+	}
 }
 
-#[rstest]
-#[tokio::test]
-async fn a_pass_reaches_the_cards_behind_unchanged_ones(#[future] database: DatabaseFixture) {
-	let database = database.await;
+async fn ledger_store(database: &DatabaseFixture) -> (crate::store::Store, TenancyScope, Runs) {
 	database.tenant("acme").await;
 	let store = crate::store::Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
@@ -82,6 +93,90 @@ async fn a_pass_reaches_the_cards_behind_unchanged_ones(#[future] database: Data
 	.await
 	.unwrap();
 	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let runs = Runs {
+		conductor: crate::tenant_roots::egress_run(&store, "acme").await,
+		asker: crate::tenant_roots::egress_run(&store, "acme").await,
+	};
+	(store, scope, runs)
+}
+
+#[test]
+fn an_unread_reply_is_still_owed_until_its_reader_reads_it() {
+	let card = Uuid::from_u128(1);
+	let (mut ledger, request) = answered(card, RUNS);
+	let delivered = ledger
+		.requests()
+		.any(|entry| matches!(entry.stage(), RequestStage::Delivered { .. }));
+	assert!(delivered, "{ledger:?}");
+	assert!(owes_delivery(&ledger));
+	ledger
+		.apply(LedgerCommand::ReplyObserved {
+			request,
+			run: RUNS.asker,
+			input: request.resolution_input(RUNS.asker),
+		})
+		.unwrap();
+	assert!(!owes_delivery(&ledger), "{ledger:?}");
+}
+
+/// A decision is stored only with the reply it says it delivered. Otherwise a
+/// retry of the same reply finds it decided and never writes the input.
+#[rstest]
+#[tokio::test]
+async fn a_decision_without_its_reply_is_not_stored(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let (store, scope, runs) = ledger_store(&database).await;
+	let card = store
+		.create_thread(&scope, "alice", "Card")
+		.await
+		.unwrap()
+		.id;
+	let (mut ledger, request) = asked(card, runs);
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	assert!(
+		ProvedLedger::prove(&mut *tx, &ledger).await.is_err(),
+		"the Conductor's wake is missing"
+	);
+	deliver(&mut tx, None, &ledger).await;
+	let proved = ProvedLedger::prove(&mut *tx, &ledger).await.unwrap();
+	assert!(
+		ConductorRequestLedgerRow::save(&mut *tx, proved, 1)
+			.await
+			.unwrap()
+	);
+	tx.commit().await.unwrap();
+
+	let before = ledger.clone();
+	answer(&mut ledger, request);
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	assert!(matches!(
+		ProvedLedger::prove(&mut *tx, &ledger).await,
+		Err(crate::Error::Internal(_))
+	));
+	tx.rollback().await.unwrap();
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	let stored = ConductorRequestLedgerRow::load(&mut *tx, card)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!((&stored.ledger, stored.revision), (&before, 1));
+
+	// With its input the same decision is stored.
+	deliver(&mut tx, Some(&before), &ledger).await;
+	let proved = ProvedLedger::prove(&mut *tx, &ledger).await.unwrap();
+	assert!(
+		ConductorRequestLedgerRow::save(&mut *tx, proved, 2)
+			.await
+			.unwrap()
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pass_reaches_the_cards_behind_unchanged_ones(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let (store, scope, runs) = ledger_store(&database).await;
 	let mut expected = Vec::new();
 	for title in ["First", "Second", "Third"] {
 		let card = store
@@ -92,12 +187,14 @@ async fn a_pass_reaches_the_cards_behind_unchanged_ones(#[future] database: Data
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		// The last Card only waits for its reply to be read.
 		let (ledger, _) = if title == "Third" {
-			answered(card)
+			answered(card, runs)
 		} else {
-			asked(card)
+			asked(card, runs)
 		};
+		deliver(&mut tx, None, &ledger).await;
+		let proved = ProvedLedger::prove(&mut *tx, &ledger).await.unwrap();
 		assert!(
-			ConductorRequestLedgerRow::save(&mut *tx, &ledger, 1)
+			ConductorRequestLedgerRow::save(&mut *tx, proved, 1)
 				.await
 				.unwrap()
 		);
