@@ -19,6 +19,15 @@ use std::{
 	time::Duration,
 };
 
+/// The first signal reports that a call arrived; the second lets it continue.
+pub type Barrier = Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+async fn hold(barrier: &Barrier) {
+	let gate = barrier.lock().unwrap().take();
+	if let Some((arrived, release)) = gate {
+		arrived.notify_one();
+		release.notified().await;
+	}
+}
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
 pub struct Cluster {
@@ -31,8 +40,7 @@ pub struct Cluster {
 	pub fail_isolated_retire: Arc<AtomicBool>,
 	pub block_doc_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 	pub block_journal_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
-	pub image_status_barrier:
-		Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+	pub image_status_barrier: Barrier,
 	pub delayed_claim_deletes: Arc<Mutex<HashMap<String, usize>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
@@ -51,10 +59,16 @@ pub struct Cluster {
 	pub fail_reader_delete: Arc<AtomicBool>,
 	pub retain_volumes: Arc<AtomicBool>,
 	/// Hold the next archive stream open: the first signal reports its start.
-	pub stream_barrier: Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+	pub stream_barrier: Barrier,
 	/// The next archive stream is larger than any socket buffer and ends with
 	/// its deadline when the client does not read it.
 	pub endless_stream: Arc<AtomicBool>,
+	/// Hold the creation of the next Layer reader Pod.
+	pub reader_barrier: Barrier,
+	/// Hold the next Pod deletion.
+	pub pod_delete_barrier: Barrier,
+	/// The next Pod creation finds this volume replaced by another one.
+	pub replace_claim_on_create: Arc<Mutex<Option<String>>>,
 	port_busy: Arc<AtomicBool>,
 }
 impl Cluster {
@@ -129,6 +143,13 @@ impl KubeTransport for Cluster {
 	}
 	async fn create(&self, pod: &Pod) -> Result<Pod> {
 		let mut p = ready(pod.clone());
+		if p.name_any().starts_with("layer-read-") {
+			hold(&self.reader_barrier).await;
+		}
+		let replaced = self.replace_claim_on_create.lock().unwrap().take();
+		if let Some(claim) = replaced {
+			self.recreate_claim(&claim);
+		}
 		if p.name_any().starts_with("aidash-image-probe-") {
 			let phase = if self.fail_image_probe.load(Ordering::SeqCst) {
 				"Failed"
@@ -174,6 +195,7 @@ impl KubeTransport for Cluster {
 		if name.starts_with("layer-read-") && self.fail_reader_delete.load(Ordering::SeqCst) {
 			anyhow::bail!("simulated reader deletion failure");
 		}
+		hold(&self.pod_delete_barrier).await;
 		let mut pods = self.pods.lock().unwrap();
 		if let Some(p) = pods.get(name) {
 			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
@@ -405,11 +427,7 @@ impl KubeTransport for Cluster {
 			}
 			json!({"state":"ready","units":1,"output":"extracted.txt"})
 		} else if cmd.contains("image-status") {
-			let gate = self.image_status_barrier.lock().unwrap().take();
-			if let Some((arrived, release)) = gate {
-				arrived.notify_one();
-				release.notified().await;
-			}
+			hold(&self.image_status_barrier).await;
 			json!({"image_changed":false})
 		} else if !cmd.contains("aidash-acp") && r.command.get(1).is_some_and(|s| s == "files") {
 			let op = cmd
@@ -498,11 +516,7 @@ impl KubeTransport for Cluster {
 			}
 			panic!("the client read an archive that this test leaves unread");
 		}
-		let gate = self.stream_barrier.lock().unwrap().take();
-		if let Some((arrived, release)) = gate {
-			arrived.notify_one();
-			release.notified().await;
-		}
+		hold(&self.stream_barrier).await;
 		let result = self.exec(r).await;
 		let _ = tx.send(Ok(result.stdout.data.into())).await;
 		result.outcome

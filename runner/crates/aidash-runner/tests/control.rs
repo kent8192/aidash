@@ -1090,6 +1090,76 @@ async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
 	);
 	assert_eq!(session["status"], "interrupted", "{session}");
 	assert_eq!(session["outcome"], "unknown");
+
+	// Third case: the Runner ends right after it saved the cell's result. The next
+	// one still ends the Pod when the interpreter does not stop.
+	let before = tempfile::tempdir().unwrap();
+	let cluster3 = Cluster::default();
+	let server3 = Server::start(&cluster3, before.path()).await;
+	let ensured3 = server3.call(path(&cases[0]), Some(&cases[0]["body"])).await;
+	let pod_name = ensured3["pod"].as_str().unwrap();
+	let session3 = server3.call(path(py_start), Some(&py_start["body"])).await;
+	let session3_id = session3["operation_id"].as_str().unwrap();
+	let cell3 = server3.call(path(py_cell), Some(&py_cell["body"])).await;
+	let cell3_id = cell3["operation_id"].as_str().unwrap();
+	drop(server3);
+	// Followers of the stopped server still hold its journal, so the next one
+	// starts from a copy.
+	let after = tempfile::tempdir().unwrap();
+	copy_tree(before.path(), after.path());
+	for (operation, changes) in [
+		(
+			cell3_id,
+			json!({"status": "stopped", "exit_code": 143, "stop_pending": false}),
+		),
+		(
+			session3_id,
+			json!({
+				"interpreter_stopping": true,
+				"stop_pending": true,
+				"requested_stop_reason": "python_cell_aborted",
+			}),
+		),
+	] {
+		let mut record = command_record(after.path(), &cases[0]["body"], operation);
+		record
+			.as_object_mut()
+			.unwrap()
+			.extend(changes.as_object().unwrap().clone());
+		fs::write(
+			task_journal(after.path(), &cases[0]["body"])
+				.join("execution-v2")
+				.join(format!("{operation}.json")),
+			record.to_string(),
+		)
+		.unwrap();
+	}
+	*cluster3.fail_stop_for.lock().unwrap() = Some(session3_id.to_owned());
+	let _server = Server::start(&cluster3, after.path()).await;
+	timeout(Duration::from_secs(5), async {
+		while command_record(after.path(), &cases[0]["body"], session3_id)["status"]
+			!= "interrupted"
+		{
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the restarted Runner should end the Pod of the interpreter");
+	assert!(cluster3.get(pod_name).await.unwrap().is_none());
+	let cell = command_record(after.path(), &cases[0]["body"], cell3_id);
+	assert_eq!(cell["status"], "stopped", "{cell}");
+}
+fn copy_tree(from: &Path, to: &Path) {
+	fs::create_dir_all(to).unwrap();
+	for entry in fs::read_dir(from).unwrap() {
+		let entry = entry.unwrap();
+		let target = to.join(entry.file_name());
+		if entry.file_type().unwrap().is_dir() {
+			copy_tree(&entry.path(), &target);
+		} else {
+			fs::copy(entry.path(), target).unwrap();
+		}
+	}
 }
 
 #[tokio::test]
@@ -2017,6 +2087,13 @@ async fn v3_ensure_and_stop_serialize_and_preserve_persisted_stop_state() {
 	assert_eq!(persisted["guard_terminated"], true);
 	assert!(persisted["stopped_at"].is_number());
 
+	// A repeated ensure of the ended generation starts no second Pod, which this
+	// journal could neither record nor stop.
+	let (status, refusal) = server.exchange(&ensure_path, Some(&ensure_body)).await;
+	assert_eq!(status, 409, "{refusal}");
+	assert_eq!(refusal["code"], "stale_generation");
+	assert!(cluster.get(&pod_name).await.unwrap().is_none());
+
 	// If stop intent leaves unconfirmed_stop=true on disk, a subsequent ensure
 	// must refuse with termination_unconfirmed and preserve the stop state.
 	let mut unconfirmed = persisted.clone();
@@ -2137,6 +2214,14 @@ async fn only_layer_release_removes_the_volume_and_waits_for_its_finalizer() {
 	);
 	assert!(cluster.has_claim(claim));
 
+	// An incomplete request never reaches the volume.
+	for missing in ["scratch_space_id", "task_generation", "claim_uid"] {
+		let mut partial = body.clone();
+		partial.as_object_mut().unwrap().remove(missing);
+		let (status, refusal) = server.exchange(route, Some(&partial)).await;
+		assert_eq!(status, 400, "without {missing}: {refusal}");
+		assert!(cluster.has_claim(claim), "without {missing}");
+	}
 	// A request that names another incarnation leaves this one alone.
 	let mut other = body.clone();
 	other["claim_uid"] = json!(Uuid::new_v4());
@@ -2248,6 +2333,24 @@ async fn ensure_naming_a_lost_volume_never_starts_on_an_empty_one() {
 	);
 	body["claim_uid"] = json!(replacement);
 	assert_eq!(server.call(route, Some(&body)).await["generation"], 2);
+
+	// A volume that is replaced after its check, before the Pod mounts it, is not
+	// admitted either, and its Pod is stopped.
+	let mut end = stop["body"].clone();
+	next_generation(&mut end);
+	server.call(path(&stop), Some(&end)).await;
+	next_generation(&mut body);
+	*cluster.replace_claim_on_create.lock().unwrap() = Some(claim.to_owned());
+	let (status, refusal) = server.exchange(route, Some(&body)).await;
+	assert_eq!(status, 409, "{refusal}");
+	assert_eq!(refusal["code"], "layer_gone");
+	assert!(
+		cluster
+			.list("aidash.run/task-layer")
+			.await
+			.unwrap()
+			.is_empty()
+	);
 }
 
 /// Wait until the Runner recorded `generation` as the owner of the Pod in `body`.
@@ -2291,6 +2394,29 @@ async fn hold_ensure(
 		.expect("repeated ensure should reach the image check");
 	(release, task)
 }
+/// Arm `slot` and return its arrival and release signals.
+fn arm(slot: &cluster::Barrier) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+	let gate = (
+		Arc::new(tokio::sync::Notify::new()),
+		Arc::new(tokio::sync::Notify::new()),
+	);
+	*slot.lock().unwrap() = Some(gate.clone());
+	gate
+}
+async fn arrival(arrived: &tokio::sync::Notify, what: &str) {
+	timeout(Duration::from_secs(5), arrived.notified())
+		.await
+		.unwrap_or_else(|_| panic!("{what} should start"));
+}
+/// The first generation of a new Task, Pod and Layer with the settings of `body`.
+fn another_task(body: &Value) -> (String, Value) {
+	let task = Uuid::new_v4().to_string();
+	let mut body = body.clone();
+	body["placement"]["task_id"] = json!(task);
+	body["placement"]["pod_id"] = json!(Uuid::new_v4());
+	body["placement"]["layer_id"] = json!(Uuid::new_v4());
+	(format!("/v3/tasks/{task}"), body)
+}
 fn send(server: &Arc<Server>, path: &str, body: &Value) -> tokio::task::JoinHandle<(u16, Value)> {
 	let (server, path, body) = (server.clone(), path.to_owned(), body.clone());
 	tokio::spawn(async move { server.exchange(&path, Some(&body)).await })
@@ -2306,15 +2432,11 @@ async fn superseded_generation_that_waited_never_creates_its_pod() {
 	let (release, held) = hold_ensure(&cluster, &server, &busy).await;
 
 	// Another Task binds generation 1 and then generation 2 while both wait.
-	let task = Uuid::new_v4().to_string();
-	let pod = Uuid::new_v4().to_string();
-	let mut old = busy["body"].clone();
-	old["placement"]["task_id"] = json!(task);
-	old["placement"]["pod_id"] = json!(pod);
-	old["placement"]["layer_id"] = json!(Uuid::new_v4());
+	let (task, old) = another_task(&busy["body"]);
+	let pod = old["placement"]["pod_id"].as_str().unwrap().to_owned();
 	let mut new = old.clone();
 	next_generation(&mut new);
-	let route = format!("/v3/tasks/{task}/pods/ensure");
+	let route = format!("{task}/pods/ensure");
 	let first = send(&server, &route, &old);
 	await_bound(root.path(), &old, 1).await;
 	let second = send(&server, &route, &new);
@@ -2337,6 +2459,45 @@ async fn superseded_generation_that_waited_never_creates_its_pod() {
 		live[0].metadata.labels.as_ref().unwrap()["aidash.run/pod-generation"],
 		"2"
 	);
+}
+
+#[tokio::test]
+async fn release_that_waited_never_deletes_the_volume_of_the_next_generation() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Arc::new(Server::start(&cluster, root.path()).await);
+	let busy = request("/pods/ensure");
+	server.call(path(&busy), Some(&busy["body"])).await;
+	let (task, old) = another_task(&busy["body"]);
+	let route = |name: &str| format!("{task}{name}");
+	let first = server.call(&route("/pods/ensure"), Some(&old)).await;
+	let claim = first["claim"].as_str().unwrap();
+	let volume = cluster.claim_uid(claim);
+	let mut stop = request("/pods/stop")["body"].clone();
+	stop["placement"] = old["placement"].clone();
+	server.call(&route("/pods/stop"), Some(&stop)).await;
+
+	// The release of generation 1 waits while generation 2 takes the Layer.
+	let (proceed, held) = hold_ensure(&cluster, &server, &busy).await;
+	let mut release = request("/layer/release")["body"].clone();
+	release["placement"] = old["placement"].clone();
+	release["claim_uid"] = json!(volume);
+	let releasing = send(&server, &route("/layer/release"), &release);
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	let mut new = old.clone();
+	next_generation(&mut new);
+	new["claim_uid"] = json!(volume);
+	let next = send(&server, &route("/pods/ensure"), &new);
+	await_bound(root.path(), &new, 2).await;
+	proceed.notify_one();
+	assert_eq!(held.await.unwrap().0, 200);
+
+	let (status, refusal) = releasing.await.unwrap();
+	assert_eq!(status, 409, "{refusal}");
+	assert_eq!(refusal["code"], "stale_generation");
+	let (status, receipt) = next.await.unwrap();
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(cluster.claim_uid(claim), volume);
 }
 
 #[tokio::test]
@@ -2447,6 +2608,56 @@ async fn warm_pod_names_the_task_that_took_it() {
 }
 
 #[tokio::test]
+async fn retiring_warm_pod_is_not_taken_and_its_removal_can_continue() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Arc::new(Server::start(&cluster, root.path()).await);
+	let action = |name: &str| {
+		requests()
+			.into_iter()
+			.find(|case| case["body"]["action"] == name)
+			.unwrap()
+	};
+	let mut warm = action("warm");
+	let mut retire = action("retire");
+	let journal = root
+		.path()
+		.join("task-pods")
+		.join(warm["body"]["pod_id"].as_str().unwrap());
+	let marker = journal.join("placement.json");
+	server.call(path(&warm), Some(&warm["body"])).await;
+
+	let (arrived, release) = arm(&cluster.pod_delete_barrier);
+	let retiring = send(&server, path(&retire), &retire["body"]);
+	arrival(&arrived, "the Warm Pod deletion").await;
+	let mut ensure = request("/pods/ensure");
+	for key in ["pod_id", "layer_id"] {
+		ensure["body"]["placement"][key] = warm["body"]["pod_id"].clone();
+	}
+	let (status, refusal) = server.exchange(path(&ensure), Some(&ensure["body"])).await;
+	assert_eq!(status, 409, "{refusal}");
+	assert_eq!(refusal["code"], "stale_generation");
+	release.notify_one();
+	assert_eq!(retiring.await.unwrap(), (200, json!({"retired": true})));
+	assert!(!marker.exists());
+
+	// A Runner that ended during a retirement left the marker behind.
+	warm["body"]["generation"] = json!(2);
+	retire["body"]["generation"] = json!(2);
+	server.call(path(&warm), Some(&warm["body"])).await;
+	fs::write(journal.join("retired.json"), "2").unwrap();
+	server.call(path(&retire), Some(&retire["body"])).await;
+	assert!(
+		cluster
+			.list("aidash.run/task-layer")
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	assert!(!marker.exists());
+}
+
+#[tokio::test]
 async fn stopping_a_pod_ends_only_the_commands_of_its_incarnation() {
 	let cluster = Cluster::default();
 	let root = tempfile::tempdir().unwrap();
@@ -2522,9 +2733,8 @@ async fn v3_streamed_layer_checkpoint_returns_tar_empty_when_unbound_and_layer_g
 	assert_eq!(content_type, "application/x-tar");
 	assert_eq!(body, cluster::archive());
 	// The `stint_id` form reads the same volume.
-	let mut stint_form = checkpoint_body.clone();
-	stint_form.as_object_mut().unwrap().remove("checkpoint");
-	stint_form["stint_id"] = json!("00000000-0000-0000-0000-000000000009");
+	let mut stint_form = stint_request();
+	stint_form["claim_uid"] = checkpoint_body["claim_uid"].clone();
 	let (status, content_type, body) = server
 		.exchange_raw(checkpoint_path, Some(&stint_form))
 		.await;
@@ -2574,13 +2784,130 @@ async fn v3_streamed_layer_checkpoint_returns_tar_empty_when_unbound_and_layer_g
 	let stop = request("/pods/stop");
 	server.call(path(&stop), Some(&stop["body"])).await;
 	let mut release = request("/layer/release");
-	release["body"]["claim_uid"] = checkpoint_body["claim_uid"].clone();
-	server.call(path(&release), Some(&release["body"])).await;
+	// The server sends `null` when it never observed the volume.
+	release["body"]["claim_uid"] = Value::Null;
+	assert_eq!(
+		server.call(path(&release), Some(&release["body"])).await,
+		json!({"released": true})
+	);
 	let (status, payload) = server
 		.exchange(checkpoint_path, Some(&checkpoint_body))
 		.await;
 	assert_eq!(status, 409, "expected layer_gone: {payload}");
 	assert_eq!(payload["code"], "layer_gone");
+}
+
+/// The recorded checkpoint request that names a Stint.
+fn stint_request() -> Value {
+	requests()
+		.into_iter()
+		.find(|case| !case["body"]["stint_id"].is_null())
+		.unwrap()["body"]
+		.clone()
+}
+
+#[tokio::test]
+async fn stint_read_of_a_new_generation_never_reads_a_replaced_volume() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&cluster, root.path()).await;
+	let checkpoint = checkpoint_case(&cluster, &server).await;
+	let stop = request("/pods/stop");
+	server.call(path(&stop), Some(&stop["body"])).await;
+	let layer = checkpoint["body"]["placement"]["layer_id"]
+		.as_str()
+		.unwrap();
+	let claim = format!("task-layer-{layer}");
+	let replacement = cluster.recreate_claim(&claim);
+	cluster.pending(&claim);
+
+	// The journal of generation 2 names no volume, so only the request does.
+	let mut body = stint_request();
+	next_generation(&mut body);
+	body["claim_uid"] = checkpoint["body"]["claim_uid"].clone();
+	let (status, refusal) = server.exchange(path(&checkpoint), Some(&body)).await;
+	assert_eq!(status, 409, "{refusal}");
+	assert_eq!(refusal["code"], "layer_gone");
+	body["claim_uid"] = json!(replacement);
+	let (status, _, archive) = server.exchange_raw(path(&checkpoint), Some(&body)).await;
+	assert_eq!((status, archive), (200, vec![0u8; 10240]));
+}
+
+#[tokio::test]
+async fn offline_read_stops_when_the_layer_or_its_volume_changes() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Arc::new(Server::start(&cluster, root.path()).await);
+	let mut checkpoint = checkpoint_case(&cluster, &server).await;
+	let mut stop = request("/pods/stop");
+	let mut ensure = request("/pods/ensure");
+	ensure["body"]["claim_uid"] = checkpoint["body"]["claim_uid"].clone();
+	server.call(path(&stop), Some(&stop["body"])).await;
+
+	// Generation 2 takes the Layer while the reader of generation 1 starts.
+	let (arrived, release) = arm(&cluster.reader_barrier);
+	let reading = send_raw(&server, &checkpoint);
+	arrival(&arrived, "the reader").await;
+	next_generation(&mut ensure["body"]);
+	let next = send(&server, path(&ensure), &ensure["body"]);
+	await_bound(root.path(), &ensure["body"], 2).await;
+	release.notify_one();
+	let (status, _, refusal) = reading.await.unwrap();
+	let refusal: Value = serde_json::from_slice(&refusal).unwrap();
+	assert_eq!(status, 409, "{refusal}");
+	assert_eq!(refusal["code"], "stale_generation");
+	let (status, receipt) = next.await.unwrap();
+	assert_eq!(status, 200, "{receipt}");
+
+	// Generation 3 takes the Layer while the archive of generation 2 is read. It
+	// does not wait, and the archive never ends as a whole one.
+	next_generation(&mut stop["body"]);
+	server.call(path(&stop), Some(&stop["body"])).await;
+	next_generation(&mut checkpoint["body"]);
+	let (arrived, _release) = arm(&cluster.stream_barrier);
+	let reading = send_raw(&server, &checkpoint);
+	arrival(&arrived, "the archive").await;
+	next_generation(&mut ensure["body"]);
+	assert_eq!(
+		server.call(path(&ensure), Some(&ensure["body"])).await["generation"],
+		3
+	);
+	assert_eq!(reading.await.unwrap().0, 503);
+
+	// The volume is replaced after its check, before the reader mounts it.
+	next_generation(&mut stop["body"]);
+	server.call(path(&stop), Some(&stop["body"])).await;
+	next_generation(&mut checkpoint["body"]);
+	let layer = checkpoint["body"]["placement"]["layer_id"]
+		.as_str()
+		.unwrap();
+	*cluster.replace_claim_on_create.lock().unwrap() = Some(format!("task-layer-{layer}"));
+	let (status, refusal) = server
+		.exchange(path(&checkpoint), Some(&checkpoint["body"]))
+		.await;
+	assert_eq!(status, 409, "{refusal}");
+	assert_eq!(refusal["code"], "layer_gone");
+}
+
+#[tokio::test]
+async fn next_archive_does_not_wait_for_the_deletion_of_the_last_reader() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Arc::new(Server::start(&cluster, root.path()).await);
+	let checkpoint = checkpoint_case(&cluster, &server).await;
+	let stop = request("/pods/stop");
+	server.call(path(&stop), Some(&stop["body"])).await;
+	let (arrived, release) = arm(&cluster.pod_delete_barrier);
+	let first = send_raw(&server, &checkpoint);
+	arrival(&arrived, "the reader deletion").await;
+	let (status, _, archive) = server
+		.exchange_raw(path(&checkpoint), Some(&checkpoint["body"]))
+		.await;
+	assert_eq!((status, archive), (200, cluster::archive()));
+	assert!(!first.is_finished());
+	release.notify_one();
+	let (status, _, archive) = first.await.unwrap();
+	assert_eq!((status, archive), (200, cluster::archive()));
 }
 
 /// Start a Task Pod and name its volume in the recorded checkpoint request.
