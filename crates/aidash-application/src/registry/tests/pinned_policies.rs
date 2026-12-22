@@ -86,11 +86,11 @@ async fn an_unreadable_source_declaration_is_still_refused(validation: Definitio
 	assert!(scope.entries.is_empty());
 }
 
-/// A Source stored before this default omits the field, and replaying that
-/// registration must not conflict with it.
+/// A Source stored before these defaults omits both fields. Replaying that
+/// registration neither conflicts with it nor gives it a newer policy.
 #[rstest]
 #[tokio::test]
-async fn replaying_a_source_stored_without_its_refresh_policy_is_idempotent(
+async fn replaying_a_source_stored_without_its_policies_is_idempotent(
 	validation: DefinitionValidation,
 ) {
 	let mut scope = Scope::default();

@@ -8475,13 +8475,23 @@ async fn context_sources_migration_accepts_exact_native_policies_and_rejects_mis
 		invalid["context_source"][field] = value;
 		assert!(!accepts(invalid.clone()).await, "{invalid}");
 	}
+	let mut unnamed = configured.clone();
+	unnamed["context_source"]
+		.as_object_mut()
+		.unwrap()
+		.remove("query");
+	assert!(
+		!accepts(unnamed).await,
+		"a stored declaration names its policy"
+	);
 	let mut unknown = configured;
 	unknown["context_source"]["unknown"] = json!(true);
 	assert!(!accepts(unknown).await);
 }
 
 /// The retired Query Policy leaves the contract only once nothing stored still
-/// names it. Built-in Memory is exempt, since every earlier local Run pins it.
+/// uses it, by name or by the omission that meant it. Built-in Memory is exempt,
+/// since every earlier local Run pins it.
 #[rstest]
 #[tokio::test]
 async fn the_retired_query_policy_refuses_the_upgrade_while_still_stored(
@@ -8510,6 +8520,15 @@ async fn the_retired_query_policy_refuses_the_upgrade_while_still_stored(
 	let config = json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"},
 		"context_source":{"provider":"aidash.native-context/1","operation":"workspace_retrieval",
 			"tools":{"read":[],"write":[],"detail":null},"query":"task-inputs@1"}});
+	let with_query = |query: Option<&str>| {
+		let mut config = config.clone();
+		let declaration = config["context_source"].as_object_mut().unwrap();
+		match query {
+			Some(query) => declaration.insert("query".into(), json!(query)),
+			None => declaration.remove("query"),
+		};
+		config
+	};
 	let accepts = || {
 		contract_accepts(
 			&pool,
@@ -8518,29 +8537,37 @@ async fn the_retired_query_policy_refuses_the_upgrade_while_still_stored(
 		)
 	};
 	assert!(accepts().await, "rollback restores the earlier contract");
-	let pinned = |id: &str| {
+	let pinned = |id: &str, declaration: serde_json::Value| {
 		json!({"binding_snapshot":{"definitions":[{"definition":{"id":id,"kind":"memory","config":{
-			"context_source":{"query":"task-inputs@1"}}}}]}})
+			"context_source":declaration}}}]}})
 	};
 
 	// Act / Assert: a stored definition refuses the upgrade.
+	let undeclared = json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}});
 	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
 	let mut connection = lease.handle();
-	let stored = Definition::build()
-		.tenant("acme")
-		.id("recent")
-		.version("1.0.0")
-		.kind(DefinitionKind::Source)
-		.metadata(
-			json!({"id":"recent","version":"1.0.0","kind":"source","name":{"en":"Recent"},
-				"description":{"en":"Migration test"},"config":config})
-			.into(),
-		)
-		.finish();
-	Definition::objects()
-		.create_with_conn(&mut connection, &stored)
-		.await
-		.unwrap();
+	for (id, config) in [
+		("named", config.clone()),
+		("omitted", with_query(None)),
+		("current", with_query(Some("accepted-inputs-first@1"))),
+		("undeclared", undeclared),
+	] {
+		let stored = Definition::build()
+			.tenant("acme")
+			.id(id)
+			.version("1.0.0")
+			.kind(DefinitionKind::Source)
+			.metadata(
+				json!({"id":id,"version":"1.0.0","kind":"source","name":{"en":"Recent"},
+					"description":{"en":"Migration test"},"config":config})
+				.into(),
+			)
+			.finish();
+		Definition::objects()
+			.create_with_conn(&mut connection, &stored)
+			.await
+			.unwrap();
+	}
 	let mut refused = async |reason: &str| {
 		let error = executor
 			.apply_migrations(std::slice::from_ref(&migration))
@@ -8549,17 +8576,21 @@ async fn the_retired_query_policy_refuses_the_upgrade_while_still_stored(
 			.to_string();
 		assert!(error.contains(reason), "{error}");
 	};
-	refused("definitions declare task-inputs@1").await;
-	assert!(accepts().await, "a refused upgrade keeps the contract");
 	// The fixture writes directly, outside the workflows that own these tables.
 	sqlx::query("ALTER TABLE registry DISABLE TRIGGER USER")
 		.execute(&pool)
 		.await
 		.unwrap();
-	sqlx::query("DELETE FROM registry WHERE id = 'recent'")
-		.execute(&pool)
-		.await
-		.unwrap();
+	// Each of the two alone is enough.
+	for id in ["named", "omitted"] {
+		refused("definitions use task-inputs@1").await;
+		assert!(accepts().await, "a refused upgrade keeps the contract");
+		sqlx::query("DELETE FROM registry WHERE id = $1")
+			.bind(id)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
 	sqlx::query("ALTER TABLE registry ENABLE TRIGGER USER")
 		.execute(&pool)
 		.await
@@ -8589,25 +8620,42 @@ async fn the_retired_query_policy_refuses_the_upgrade_while_still_stored(
 		.execute(&pool)
 		.await
 		.unwrap();
-	for id in ["aidash.memory", "tenant.memory"] {
+	for (id, declaration) in [
+		("aidash.memory", json!({"query":"task-inputs@1"})),
+		("tenant.current", json!({"query":"accepted-inputs-first@1"})),
+		("tenant.undeclared", serde_json::Value::Null),
+		("tenant.named", json!({"query":"task-inputs@1"})),
+		("tenant.omitted", json!({})),
+	] {
 		sqlx::query("INSERT INTO public.task_executions (context) VALUES ($1)")
-			.bind(pinned(id))
+			.bind(pinned(id, declaration))
 			.execute(&pool)
 			.await
 			.unwrap();
 	}
-	refused("Runs pin definitions declaring task-inputs@1").await;
-	sqlx::query("DELETE FROM public.task_executions WHERE context::text LIKE '%tenant.memory%'")
-		.execute(&pool)
-		.await
-		.unwrap();
+	for id in ["tenant.named", "tenant.omitted"] {
+		refused("Runs pin definitions that use task-inputs@1").await;
+		sqlx::query("DELETE FROM public.task_executions WHERE strpos(context::text, $1) > 0")
+			.bind(id)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
 
-	// Only the built-in Memory of an earlier Run is left, so the upgrade applies.
+	// What is left names the current policy, declares none, or is the built-in
+	// Memory of an earlier Run, so the upgrade applies and keeps every row.
 	executor
 		.apply_migrations(std::slice::from_ref(&migration))
 		.await
 		.unwrap();
 	assert!(!accepts().await);
+	let kept: Vec<String> = sqlx::query_scalar(
+		"SELECT id FROM registry WHERE id IN ('named','omitted','current','undeclared') ORDER BY id",
+	)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(kept, ["current", "undeclared"]);
 }
 
 #[rstest]

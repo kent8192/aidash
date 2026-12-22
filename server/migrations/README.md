@@ -1569,10 +1569,13 @@ old keys. Roll the binaries back before dropping the function.
 
 `registry/0132_accepted_inputs_query_policy` replaces
 `public.aidash_source_declaration_is_valid(jsonb,text)` so a Context Source
-declaration accepts only the `accepted-inputs-first@1` Query Policy (ADR 0249,
-#2135). The upgrade refuses (SQLSTATE `55000`) while a stored definition, a
-published package or a Run Binding snapshot declares the retired
-`task-inputs@1`. Snapshots of the built-in Memory are exempt, because Rust still
-recognizes the bytes of the release that admitted those Runs. A definition that
-omits the policy is not rewritten and now means `accepted-inputs-first@1`.
+declaration must name the `accepted-inputs-first@1` Query Policy (ADR 0249,
+#2135). The upgrade refuses (SQLSTATE `55000`) while a stored definition or a Run
+Binding snapshot uses the retired `task-inputs@1`, either by name or because its
+declaration omits `query`, which meant the same. It also refuses while a
+published package names the retired policy. Snapshots of the built-in Memory are
+exempt, because Rust still recognizes the bytes of the release that admitted
+those Runs. No stored bytes are rewritten. A definition without a
+`context_source` declares no policy and does not block the upgrade; its adapter
+uses the query order of the running release.
 Reverse migration restores the 0045 body.

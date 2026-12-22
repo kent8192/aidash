@@ -362,7 +362,7 @@ pub async fn register_definition(
 /// [`register_definition`] applies them again before the insert.
 ///
 /// - [`fields`] says which policies are pinned for every Agent and for the
-///   `context_source` declaration of a Source.
+///   `context_source` declaration of a Source or a Memory provider.
 /// - A model on an allowlisted OpenRouter route declares `explicit` caching
 ///   (ADR 0115).
 /// - An OpenRouter Provider Credential model declares the wire API its family
@@ -375,7 +375,7 @@ pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: 
 	match entry.kind.as_str() {
 		"agent" => apply_agent_defaults(scope, entry).await,
 		"model" => apply_model_defaults(scope, entry).await,
-		"source" => apply_source_defaults(scope, entry).await,
+		"source" | "memory" => apply_source_defaults(scope, entry).await,
 		_ => {}
 	}
 }
