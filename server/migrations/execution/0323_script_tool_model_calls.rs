@@ -5,6 +5,13 @@ pub(super) fn migration() -> Migration {
 	Migration::new("0323_script_tool_model_calls", "execution")
 		.add_dependency("execution", "0322_merge_provider_usage")
 		.atomic(true)
+		// The Script tool call a command credential belongs to. Its owner stays
+		// the Run, so a revoked Run ends the command's traffic too.
+		.add_operation(Operation::AddColumn {
+			table: "workload_egress_credentials".into(),
+			column: ColumnDefinition::new("invocation_id", FieldType::Uuid),
+			mysql_options: None,
+		})
 		.add_operation(Operation::DropConstraintDefinition {
 			table: "model_calls".into(),
 			constraint: Constraint::Check {

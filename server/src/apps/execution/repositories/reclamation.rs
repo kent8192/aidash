@@ -192,7 +192,7 @@ let ids: Vec<Uuid> = {
 
 /// Every table whose rows keep a Tenant blob by its `digest`. A blob none of
 /// them names is collected.
-pub(crate) const BLOB_OWNERS: [&str; 11] = [
+pub(crate) const BLOB_OWNERS: [&str; 12] = [
 	"execution_layer_captures",
 	"execution_layer_checkpoints",
 	"execution_space_base_versions",
@@ -204,6 +204,7 @@ pub(crate) const BLOB_OWNERS: [&str; 11] = [
 	"drive_job_blobs",
 	"core_tus_uploads",
 	"core_tus_upload_parts",
+	"script_tool_dependencies",
 ];
 
 /// Blobs nothing names any more: no object, reference or upload.

@@ -24,8 +24,9 @@ pub struct ScriptToolDependencyRow {
 	pub ecosystem: String,
 	#[field(field_type = "text")]
 	pub lock_digest: String,
+	/// The stored bundle, a `core_blobs` digest.
 	#[field(field_type = "text")]
-	pub bundle_blob_ref: String,
+	pub digest: String,
 	#[field]
 	pub created_at: DateTime<Utc>,
 }
@@ -48,6 +49,8 @@ pub struct ScriptToolTestRow {
 	pub output_digest: Option<String>,
 	#[field(field_type = "text", null = true)]
 	pub error: Option<String>,
+	#[field(field_type = "text")]
+	pub image_digest: String,
 	#[field]
 	pub ran_at: DateTime<Utc>,
 }
@@ -75,7 +78,25 @@ pub struct ScriptToolInvocationRow {
 	#[field(field_type = "text")]
 	pub caller_kind: String,
 	#[field(field_type = "text")]
-	pub image_digest: String,
+	pub caller_subject: String,
+	/// Whose idempotency keys these are: a Duty, a Run or a person.
+	#[field(field_type = "text")]
+	pub caller_scope: String,
+	/// The Script tool call that made this one.
+	#[field(null = true)]
+	pub parent_invocation_id: Option<Uuid>,
+	#[field]
+	pub input: Json<Value>,
+	#[field(field_type = "text")]
+	pub request_digest: String,
+	#[field(null = true)]
+	pub output: Option<Json<Value>>,
+	/// When its command first went to the Runner.
+	#[field(null = true)]
+	pub dispatched_at: Option<DateTime<Utc>>,
+	/// The image the Runner reported; empty until the command ended.
+	#[field(field_type = "text", null = true)]
+	pub image_digest: Option<String>,
 	#[field(field_type = "text", null = true)]
 	pub idempotency_key: Option<String>,
 	#[field(field_type = "text")]
@@ -90,4 +111,43 @@ pub struct ScriptToolInvocationRow {
 	pub started_at: DateTime<Utc>,
 	#[field(null = true)]
 	pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// A child Agent Task that a Script tool or an app started.
+#[model(app_label = "registry", table_name = "script_tool_agent_calls")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScriptToolAgentCallRow {
+	#[field(primary_key = true)]
+	pub task_id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub node: String,
+	/// The Run the Task was given to; empty while no Agent has it.
+	#[field(null = true)]
+	pub run_id: Option<Uuid>,
+	#[field(null = true)]
+	pub parent_invocation_id: Option<Uuid>,
+	/// The Task whose work includes the call. A Generated Agent made for it
+	/// stays until this Task ends.
+	#[field(null = true)]
+	pub caller_task_id: Option<Uuid>,
+	#[field(field_type = "text")]
+	pub caller_subject: String,
+	/// The Generation Policy and draft the call asked for.
+	#[field(field_type = "text", null = true)]
+	pub draft_digest: Option<String>,
+	#[field(null = true)]
+	pub output_schema: Option<Json<Value>>,
+	/// The key `agent.completed` carries for a detached call.
+	#[field(field_type = "text", null = true)]
+	pub event_key: Option<String>,
+	/// The call goes on after the script that started it ended.
+	#[field]
+	pub detached: bool,
+	/// When its caller stopped waiting. No Agent starts on the Task after it.
+	#[field(null = true)]
+	pub stopped_at: Option<DateTime<Utc>>,
+	#[field]
+	pub created_at: DateTime<Utc>,
 }

@@ -147,11 +147,12 @@ async fn capability_objects(store: &Store, tenant: &str) -> Result<()> {
 		.purge_tenant_intents(&store.pool, tenant)
 		.await?;
 	// The Tenant is already inaccessible and its deletion row is locked. Drop
-	// revision and receipt references before erasing its logical objects.
-	{
+	// revision and receipt references before erasing its logical objects, and
+	// the Script tools' bundles, which name their blobs by foreign key.
+	for table in ["core_blob_references", "script_tool_dependencies"] {
 		let mut tx = store.pool.begin(&scope()).await?;
 		let (sql, values) = Query::delete()
-			.from_table(Alias::new("core_blob_references"))
+			.from_table(Alias::new(table))
 			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
 			.build(PostgresQueryBuilder);
 		// Unbounded until #744 splits it into batches.
