@@ -1,28 +1,53 @@
 //! External Agent jobs and job-local ACP transfers.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
+/// A job is journaled and compared by its digest, so no part of it may be
+/// dropped without notice: unknown fields are refused.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobRequest {
+	#[serde(deserialize_with = "canonical_id")]
 	pub operation_id: Uuid,
 	pub profile_id: String,
 	pub job: Job,
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		deserialize_with = "present",
+		skip_serializing_if = "Option::is_none"
+	)]
 	pub files: Option<Manifest>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Job {
 	pub harness: String,
 	pub timeout_seconds: u32,
 	pub request: Call,
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		deserialize_with = "present",
+		skip_serializing_if = "Option::is_none"
+	)]
 	pub permission_wait_seconds: Option<u32>,
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		deserialize_with = "present",
+		skip_serializing_if = "Option::is_none"
+	)]
 	pub gateway: Option<Gateway>,
 }
 
+/// An optional field that must have a value when it is there.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+	field: D,
+) -> Result<Option<T>, D::Error> {
+	T::deserialize(field).map(Some)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Gateway {
 	pub base_url: String,
 	pub headers: std::collections::BTreeMap<String, String>,
@@ -70,6 +95,13 @@ pub struct Acknowledged {
 	pub acknowledged: bool,
 }
 
+/// `POST {job}/inputs/{file}?offset=`: up to `CHUNK_BYTES` in Base64.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct InputData {
+	pub data: String,
+}
+
+/// `GET {job}/artifacts/{file}?offset=`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Chunk {
 	pub data: String,
@@ -79,12 +111,14 @@ pub struct Chunk {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case")]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Call {
-	InspectAuthentication,
-	Authenticate,
+	// Serde ignores the unknown fields of a tagged variant without braces.
+	InspectAuthentication {},
+	Authenticate {},
 	Prompt {
 		text: String,
+		/// The server sends null when the Agent chose no model.
 		#[serde(skip_serializing_if = "Option::is_none")]
 		model: Option<String>,
 		#[serde(skip_serializing_if = "Option::is_none")]
@@ -105,9 +139,9 @@ pub struct File {
 	pub digest: String,
 }
 
-// The file ID also identifies the staging path. Require canonical IDs
+// These IDs also name journal and staging paths. Require canonical IDs
 // without depending on storage or accepting alternative UUID spellings.
-fn canonical_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
+fn canonical_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
 	use serde::de::Error;
 	let raw = String::deserialize(deserializer)?;
 	let id = Uuid::parse_str(&raw).map_err(D::Error::custom)?;

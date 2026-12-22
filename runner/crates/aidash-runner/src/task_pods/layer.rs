@@ -1,7 +1,9 @@
 //! Reads, prunes and deletes Task Layer volumes. The server keeps every copy;
 //! the Runner passes the bytes on and stores none (ADR 0217).
 use super::*;
-use aidash_runner_protocol::task::{LayerRelease, Prune, PruneChunk, SnapshotRequest};
+use aidash_runner_protocol::task::{
+	LayerRelease, Prune, PruneChunk, SnapshotRequest, SpaceRequest, Usage,
+};
 use axum::body::{Body, Bytes};
 use futures::{StreamExt, stream};
 use k8s_openapi::api::core::v1::PersistentVolumeClaim;
@@ -179,6 +181,52 @@ impl Controller {
 		succeeded(done.outcome, &done.stderr.data)
 	}
 
+	/// The bytes a Task Layer holds, read in its Pod or, when none runs, in a
+	/// reader of its own.
+	pub(crate) async fn used_storage(
+		&self,
+		task: Uuid,
+		call: TaskRequest<SpaceRequest>,
+	) -> Reply<Usage> {
+		let p = accept(task, &call)?;
+		bound::same_space(&call)?;
+		self.refuse_retired(&p)?;
+		self.require_admission()?;
+		let (pod, claim) = self.held(&p).await?;
+		if pod.is_some_and(|pod| !live::ended(&pod)) {
+			let (at, request) = self.bind(task, call, Gate::Admission).await?;
+			return at.files("usage", &request).await;
+		}
+		let claim = claim.filter(|claim| claim.metadata.deletion_timestamp.is_none());
+		let Some(claim) = claim else {
+			return Ok(Usage { bytes: 0 });
+		};
+		live::check_claim(&p, &claim)?;
+		if never_bound(&claim) {
+			return Ok(Usage { bytes: 0 });
+		}
+		self.refuse_other_writers(&p).await?;
+		self.check_volume(&claim).await?;
+		let layer = id(&p["layer_id"])?;
+		let left = self
+			.kube
+			.get(&reader_name(layer))
+			.await
+			.map_err(|_| unavailable())?;
+		// A measurement never breaks off the copy another reader makes.
+		if left.as_ref().is_some_and(|reader| !live::ended(reader)) {
+			return Err(unavailable());
+		}
+		if left.is_some() {
+			self.remove_reader(layer).await?;
+		}
+		let reader = self.create_reader(&p, &claim, false).await?;
+		let done = self.kube.exec(reader.exec("usage-layer", vec![])).await;
+		self.end_reader(&reader).await;
+		succeeded(done.outcome, &done.stderr.data)?;
+		serde_json::from_slice(&done.stdout.data).map_err(|_| unavailable())
+	}
+
 	/// The claim is bound to a volume that names it back.
 	async fn check_volume(&self, claim: &PersistentVolumeClaim) -> Reply<()> {
 		let unconfirmed = || live::unconfirmed_volume("Persistent volume binding changed");
@@ -222,8 +270,17 @@ impl Controller {
 		if !self.admitted() {
 			return Err(unavailable());
 		}
+		self.remove_reader(id(&p["layer_id"])?).await?;
+		self.create_reader(p, claim, writable).await
+	}
+
+	async fn create_reader(
+		&self,
+		p: &V,
+		claim: &PersistentVolumeClaim,
+		writable: bool,
+	) -> Reply<Reader> {
 		let layer = id(&p["layer_id"])?;
-		self.remove_reader(layer).await?;
 		let name = reader_name(layer);
 		let placement = p.to_string();
 		let capabilities = if writable {

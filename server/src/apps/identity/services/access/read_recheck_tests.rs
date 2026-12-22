@@ -2963,14 +2963,13 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 	let run = fixture.run.to_string();
 	let scratch = space.to_string();
 	server.handle(
-		rest::post("/v2/runs/stop")
+		rest::post("/v3/tasks/00000000-0000-0000-0000-000000000004/runs/stop")
 			.expect(2)
 			.respond_with(move |request| {
 				let body: Value = request.body_json().unwrap();
-				assert_eq!(
-					body,
-					json!({"scratch_space_id":scratch,"run_id":run,"reason":"run_authority_revoked"})
-				);
+				assert_eq!(body["scratch_space_id"], scratch);
+				assert_eq!(body["run_id"], run);
+				assert_eq!(body["reason"], "run_authority_revoked");
 				if observed.fetch_add(1, Ordering::SeqCst) == 0 {
 					MockResponse::json(json!({"code":"runner_unavailable","message":"retry"}))
 						.with_status(503)
@@ -2983,7 +2982,7 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 	let secure = aidash_integrations::runner::fixture::Fixture::new(&server.url()).await;
 	let runner = RunnerHttp {
 		directory: None,
-		placement: None,
+		placement: Some(aidash_integrations::runner::fixture::task_pod(space)),
 		endpoint: secure.endpoint.clone(),
 		tls: secure.tls(),
 	};

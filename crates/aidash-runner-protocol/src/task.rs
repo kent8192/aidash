@@ -147,6 +147,14 @@ pub struct SpaceRequest {
 	pub scratch_space_id: String,
 }
 
+/// `POST /v2/pods/request-system-reset`. The Runner refuses it: only the server
+/// resets a Task Layer.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SystemReset {
+	pub scratch_space_id: Uuid,
+	pub pod_uid: Uuid,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RunRequest {
 	pub scratch_space_id: String,
@@ -175,12 +183,6 @@ pub struct StopRun {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Stopped {
 	pub stopped: Vec<String>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct OperationStatus {
-	pub operation_id: String,
-	pub status: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -261,18 +263,66 @@ pub struct ChangeRequest {
 	pub limit: u32,
 }
 
+/// `files/clear-thread`: delete a Thread's files from the Task Layer of a
+/// running Pod. With a ticket, only from the volume the server probed, and at
+/// most once.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ClearThread {
 	pub settings: EnsurePod,
-	pub thread_id: String,
+	pub thread_id: Uuid,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub wipe_ticket: Option<String>,
+	pub wipe_ticket: Option<ThreadWipe>,
+}
+
+/// The receipt to leave on the volume, and what the server saw there before.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ThreadWipe {
+	/// Decimal digits.
+	pub ticket: String,
+	#[serde(flatten)]
+	pub expected: ThreadWipePrecondition,
+}
+
+/// `files/clear-status`: whether a volume carries this ticket's receipt.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ClearStatus {
+	pub thread_id: Uuid,
+	pub wipe_ticket: String,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub include_precondition: bool,
+}
+
+/// The Runner's answer about a Thread wipe on one Task Layer volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadWipeStatus {
+	/// The volume exists and carries this ticket's wipe receipt.
+	pub wiped: bool,
+	pub volume: VolumePresence,
+}
+
+/// Whether the Task Layer's volume exists. An absent volume proves nothing
+/// about a wipe: a stored copy of the Layer may still hold the files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumePresence {
+	Present,
+	Absent,
+}
+
+/// A conditional clear is valid only for this exact volume and prior receipt.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ThreadWipeProbe {
+	#[serde(flatten)]
+	pub status: ThreadWipeStatus,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub precondition: Option<ThreadWipePrecondition>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct ClearStatus {
-	pub thread_id: String,
-	pub wipe_ticket: String,
+pub struct ThreadWipePrecondition {
+	pub claim_uid: String,
+	/// The receipt of the last wipe of this Thread on the volume.
+	pub receipt: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

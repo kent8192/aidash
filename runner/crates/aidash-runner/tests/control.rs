@@ -7,6 +7,8 @@ mod external;
 mod task_layers;
 #[path = "control/task_pods.rs"]
 mod task_pods;
+#[path = "control/thread_wipe.rs"]
+mod thread_wipe;
 use aidash_runner::{Auth, Controller, serve};
 use aidash_runner_protocol::{CommandResult, control::Refusal};
 use cluster::{Cluster, Hold};
@@ -434,17 +436,15 @@ async fn health_and_allocation_ack() {
 		server.call("/v1/health", None).await,
 		wire(&response("health_v1"))
 	);
-	for case in [response("health_v2"), response("health_v3")] {
-		let h = server.call(case["path"].as_str().unwrap(), None).await;
-		for (key, value) in wire(&case).as_object().unwrap() {
-			assert_eq!(h[key], *value);
-		}
-		assert_eq!(h["verified"], true);
-		assert_eq!(h["protocol"], "aidash-runner/3");
-		for key in ["runner", "helper", "sandbox", "acp", "node_guard"] {
-			assert!(h[key]["protocol_version"].is_string());
-			assert!(h[key]["capabilities"].is_array());
-		}
+	let h = server.call("/v3/health", None).await;
+	for (key, value) in wire(&response("health_v3")).as_object().unwrap() {
+		assert_eq!(h[key], *value);
+	}
+	assert_eq!(h["verified"], true);
+	assert_eq!(h["protocol"], "aidash-runner/3");
+	for key in ["runner", "helper", "sandbox", "acp", "node_guard"] {
+		assert!(h[key]["protocol_version"].is_string());
+		assert!(h[key]["capabilities"].is_array());
 	}
 	let activity = server.call("/v1/activity", None).await;
 	let mut idle = wire(&response("activity"));
@@ -1031,17 +1031,80 @@ async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
 		.call(py_cell["path"].as_str().unwrap(), Some(&py_cell["body"]))
 		.await;
 	let cell2_id = cell2["operation_id"].as_str().unwrap().to_owned();
-	*cluster2.fail_stop_for.lock().unwrap() = Some(session2_id);
+	let uid = json!(cluster2.pod(&pod_name).unwrap().metadata.uid);
+	*cluster2.fail_stop_for.lock().unwrap() = Some(session2_id.clone());
 	let mut stop_body2 = result["body"].clone();
 	stop_body2["operation_id"] = json!(cell2_id);
-	let _ = server2.exchange(&stop_path, Some(&stop_body2)).await;
+	// The signed `termination_unconfirmed` is an answer: nothing waits for a
+	// better one. A second stop finds the first and ends the same way.
+	let observed = "/v3/task-pods/observations";
+	let before = server2.call(observed, None).await;
+	let started = std::time::Instant::now();
+	let (first, second) = tokio::join!(
+		server2.call(&stop_path, Some(&stop_body2)),
+		server2.call(&stop_path, Some(&stop_body2)),
+	);
+	assert!(started.elapsed() < Duration::from_secs(5));
+	assert_eq!(first["status"], "stopped");
+	assert_eq!(second["status"], "stopped");
 	assert!(
-		aidash_runner::kube_transport::KubeTransport::get(&cluster2, &pod_name)
-			.await
-			.unwrap()
-			.is_none(),
+		cluster2.pod(&pod_name).is_none(),
 		"expected Pod {pod_name} to be stopped when interpreter termination is unconfirmed"
 	);
+	// The interpreter went with its Pod, and the server learns of both.
+	let mut session_body = result["body"].clone();
+	session_body["operation_id"] = json!(session2_id);
+	let lost = server2
+		.call(result["path"].as_str().unwrap(), Some(&session_body))
+		.await;
+	assert_eq!(lost["status"], "interrupted");
+	assert_eq!(lost["stop_reason"], "pod_lost");
+	let since = format!(
+		"{observed}?boot={}&after={}",
+		before["boot"].as_str().unwrap(),
+		before["next"]
+	);
+	let seen = server2.call(&since, None).await;
+	let gone: Vec<_> = seen["observations"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|event| event["kind"] == "pod_gone")
+		.collect();
+	assert_eq!(gone.len(), 1, "{seen}");
+	assert_eq!(
+		(&gone[0]["uid"], &gone[0]["reason"]),
+		(&uid, &json!("lost"))
+	);
+}
+
+/// What a command leaves running when it ends by itself is a new operation of
+/// its Run. It can appear while the Run is being stopped.
+#[tokio::test]
+async fn stopping_a_run_stops_what_its_ended_command_left_running() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let submit = request("command_submit");
+	for case in [&request("pod_ensure"), &submit] {
+		server
+			.call(case["path"].as_str().unwrap(), Some(&case["body"]))
+			.await;
+	}
+	let command = submit["body"]["operation_id"].as_str().unwrap();
+	let left = format!("{command}.left");
+	*cluster.leaves_processes.lock().unwrap() = Some(command.to_owned());
+	let mut result = request("command_result");
+	let result_path = result["path"].as_str().unwrap().to_owned();
+	let mut stop = submit["body"].clone();
+	stop["reason"] = json!("run_cancelled");
+	let stop_path = result_path.replace("/commands/result", "/runs/stop");
+	let answer = server.call(&stop_path, Some(&stop)).await;
+	assert_eq!(answer["stopped"], json!([command, left]));
+	result["body"]["operation_id"] = json!(left);
+	let ended = server.call(&result_path, Some(&result["body"])).await;
+	assert_eq!(ended["status"], "stopped");
+	assert_eq!(ended["stop_reason"], "run_cancelled");
 }
 
 #[tokio::test]
@@ -1051,7 +1114,7 @@ async fn incompatible_live_peer_refuses_new_work() {
 		let mut cluster = Cluster::default();
 		cluster.incompatible_peer = Some(peer);
 		let server = Server::start(&cluster, root.path()).await;
-		for version in ["v1", "v2", "v3"] {
+		for version in ["v1", "v3"] {
 			assert_eq!(
 				server.call(&format!("/{version}/health"), None).await["verified"],
 				false

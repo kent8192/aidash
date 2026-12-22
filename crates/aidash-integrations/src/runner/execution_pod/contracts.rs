@@ -588,7 +588,7 @@ fn runner_responses() {
 				}
 				.matches(&value, true)
 			),
-			"/v2/health" | "/v3/health" => {
+			"/v3/health" => {
 				assert_eq!(value["protocol"], "aidash-runner/3");
 				assert_eq!(value["verified"], true);
 			}

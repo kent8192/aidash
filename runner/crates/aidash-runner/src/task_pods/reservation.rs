@@ -207,18 +207,20 @@ impl Controller {
 		// also for an idle Pod or one without a journal (ADR 0217).
 		if terminal["uid"] == uid || startup_timeout || prior["unconfirmed_stop"] == true {
 			let _execution = self.execution_lock.lock().await;
-			let request =
-				json!({"placement":p,"scratch_space_id":p["scratch_space_id"],"pod_uid":uid});
 			let current = self.space_record(p)?;
 			if !startup_timeout && terminal["uid"] != uid && current["unconfirmed_stop"] != true {
 				return Ok(());
 			}
-			self.execution_scope(&request)?.stop_pod(&request).await?;
 			let reason = if startup_timeout {
 				"startup_failed"
 			} else {
-				terminal["reason"].as_str().unwrap_or("stopped")
+				terminal["reason"]
+					.as_str()
+					.or(current["stop_reason"].as_str())
+					.unwrap_or("stopped")
 			};
+			let request = json!({"placement":p,"pod_uid":uid,"reason":reason});
+			self.execution_scope(&request)?.stop_pod(&request).await?;
 			return store(
 				&journal.join("stopped.json"),
 				&json!({"reason":reason,"uid":uid}),

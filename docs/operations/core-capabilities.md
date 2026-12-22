@@ -908,11 +908,10 @@ queue-full refusal through the first journaled admission receipt. Commands
 admitted immediately contribute zero. Runner journal times `running_at` and
 `terminal_at` measure execution separately.
 
-The Scratch Space allocation shows the recovery owner and reason. A manager
-can request a system reset for a specifically identified broken allocation.
-The next admission replaces that system tree once and preserves files under
-`/scratch`. A repeated request for the same failed Pod preserves edits made
-after that reset. If the node is lost, the Runner waits five minutes and
-requires guard confirmation that the old writer stopped. It allows normal
-Pod replacement for non-host-pinned GCE PD, EBS and Azure Disk CSI volumes.
-Other drivers wait for node recovery or operator verification.
+The Scratch Space allocation shows the recovery owner and reason. The Runner
+does not reset a Pod on request. It answers `409 settings_mismatch`, and a
+manager resets the affected Task Layer from the Scratch Space instead. If the
+node is lost, the Runner waits five minutes and requires guard confirmation
+that the old writer stopped. It allows normal Pod replacement for
+non-host-pinned GCE PD, EBS and Azure Disk CSI volumes. Other drivers wait for
+node recovery or operator verification.

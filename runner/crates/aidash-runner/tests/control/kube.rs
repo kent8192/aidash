@@ -53,6 +53,8 @@ pub struct Cluster {
 	pub fail_probe: Arc<AtomicBool>,
 	pub fail_image_probe: Arc<AtomicBool>,
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
+	/// The command that ends by itself, leaving processes, just before its stop.
+	pub leaves_processes: Arc<Mutex<Option<String>>>,
 	pub fail_isolated_retire: Arc<AtomicBool>,
 	/// The node guard is not listed and does not answer.
 	pub lose_guard: Arc<AtomicBool>,
@@ -306,10 +308,14 @@ impl KubeTransport for Cluster {
 			return Err(api_error(code));
 		}
 		precondition(&claim.metadata, &patch)?;
-		if let Some(labels) = patch["metadata"]["labels"].as_object() {
-			let held = claim.metadata.labels.get_or_insert_default();
-			for (key, value) in labels {
-				held.insert(key.clone(), value.as_str().unwrap().into());
+		let meta = &mut claim.metadata;
+		for (named, held) in [
+			("labels", &mut meta.labels),
+			("annotations", &mut meta.annotations),
+		] {
+			for (key, value) in patch["metadata"][named].as_object().into_iter().flatten() {
+				let value = value.as_str().unwrap().to_owned();
+				held.get_or_insert_default().insert(key.clone(), value);
 			}
 		}
 		revise(&mut claim.metadata);
@@ -475,6 +481,8 @@ impl KubeTransport for Cluster {
 				"search" => {
 					json!({"matches":[{"path":"a","line":1,"text":"needle"}],"truncated":false})
 				}
+				"usage" => json!({"bytes":2048}),
+				"clear_thread" => json!({"cleared":true}),
 				_ => panic!("unexpected file operation {op}"),
 			};
 			json!({"result":result})
@@ -488,29 +496,35 @@ impl KubeTransport for Cluster {
 			json!({"protocol_version":"2.1.0","capabilities":["supervise","result","stop"]})
 		} else if cmd.contains("prune-layer") {
 			json!(true)
+		} else if cmd.contains("usage-layer") {
+			json!({"bytes":4096})
 		} else if cmd.contains("foldscope") {
 			json!({"threads":[],"duties":[],"root":[]})
 		} else if cmd.contains("aidash-acp") {
 			json!({"status":"stopped","reason":"cancelled"})
 		} else if r.command.get(1).is_some_and(|s| s == "stop") {
-			if let Some(proof) = self.proofs.lock().unwrap().get_mut(&r.command[2]) {
+			let id = &r.command[2];
+			let mut proofs = self.proofs.lock().unwrap();
+			if let Some(proof) = proofs.get_mut(id) {
 				proof.2 = true;
+			}
+			if self.leaves_processes.lock().unwrap().as_ref() == Some(id) {
+				let (run, key, _) = proofs[id].clone();
+				proofs.insert(format!("{id}.left"), (run, key, false));
 			}
 			json!({"status":"stopped"})
 		} else if r.command.get(1).is_some_and(|s| s == "result") {
 			let id = &r.command[2];
 			if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
-				if self.fail_stop_for.lock().unwrap().as_deref() == Some(id.as_str()) {
-					let mut result = json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"termination_unconfirmed"});
-					result["auth"] =
-						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
-					result
+				let mut result = if self.fail_stop_for.lock().unwrap().as_ref() == Some(id) {
+					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"termination_unconfirmed"})
+				} else if self.leaves_processes.lock().unwrap().as_ref() == Some(id) {
+					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"completed","stdout":"","stderr":"","exit_code":0,"truncated":false,"left_running":format!("{id}.left")})
 				} else {
-					let mut result = json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"stopped","stdout":"","stderr":"","exit_code":143,"truncated":false});
-					result["auth"] =
-						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
-					result
-				}
+					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"stopped","stdout":"","stderr":"","exit_code":143,"truncated":false})
+				};
+				result["auth"] = json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
+				result
 			} else {
 				json!({"status":"running"})
 			}

@@ -7,7 +7,7 @@ use super::{
 use aidash_runner::kube_transport::KubeTransport;
 use tokio::sync::Notify;
 
-const READER: &str = "aidash.run/checkpoint";
+pub const READER: &str = "aidash.run/checkpoint";
 
 /// `EnsurePod` for the first generation, as the server's outbox sends it.
 fn ensure(claim_uid: Option<&str>, restore: Option<&str>, fresh: bool) -> Value {
@@ -22,7 +22,7 @@ fn ensure(claim_uid: Option<&str>, restore: Option<&str>, fresh: bool) -> Value 
 }
 
 /// The same call for other generations of the Pod and the Task.
-fn at(mut case: Value, pod_generation: u64, task_generation: u64) -> Value {
+pub fn at(mut case: Value, pod_generation: u64, task_generation: u64) -> Value {
 	let body = &mut case["body"];
 	for (key, value) in [
 		("pod_generation", pod_generation),
@@ -36,7 +36,7 @@ fn at(mut case: Value, pod_generation: u64, task_generation: u64) -> Value {
 	case
 }
 
-async fn pods(cluster: &Cluster, labels: &str) -> Vec<Value> {
+pub async fn pods(cluster: &Cluster, labels: &str) -> Vec<Value> {
 	let pods = cluster.list(labels).await.unwrap();
 	pods.into_iter().map(|pod| json!(pod)).collect()
 }
@@ -56,13 +56,13 @@ fn stored(root: &Path) -> u64 {
 		.sum()
 }
 
-struct Rig {
-	root: tempfile::TempDir,
-	cluster: Cluster,
-	server: Server,
+pub struct Rig {
+	pub root: tempfile::TempDir,
+	pub cluster: Cluster,
+	pub server: Server,
 }
 impl Rig {
-	async fn new() -> Self {
+	pub async fn new() -> Self {
 		let (root, cluster) = (tempfile::tempdir().unwrap(), Cluster::default());
 		let server = Server::start(&cluster, root.path()).await;
 		Self {
@@ -72,12 +72,12 @@ impl Rig {
 		}
 	}
 	/// A running Pod on a volume of its own: the names of both.
-	async fn running(&self) -> (String, String) {
+	pub async fn running(&self) -> (String, String) {
 		let receipt = accepted(&self.server, &ensure(None, None, true)).await;
 		let name = |key: &str| receipt[key].as_str().unwrap().to_owned();
 		(name("pod"), name("claim"))
 	}
-	fn claim_uid(&self, claim: &str) -> String {
+	pub fn claim_uid(&self, claim: &str) -> String {
 		self.cluster.claim(claim).unwrap().metadata.uid.unwrap()
 	}
 	/// Start a copy and wait for its first bytes. The helper reads the rest
@@ -499,6 +499,24 @@ async fn the_routes_before_the_server_owned_the_layer_are_gone() {
 	for route in ["ensure", "stop", "delete"] {
 		gone.push(format!("/v2/pods/{route}"));
 	}
+	// Every call names a Task and its placement now.
+	for route in [
+		"health",
+		"commands/submit",
+		"commands/stop",
+		"runs/stop",
+		"background/list",
+		"files/write",
+		"files/clear-thread",
+		"python/cell",
+		"mcp/call",
+		"browser/stop",
+		"previews/stop",
+		"changes",
+		"viewers/heartbeat",
+	] {
+		gone.push(format!("/v2/{route}"));
+	}
 	for path in gone {
 		assert_eq!(
 			rig.server.exchange(&path, Some(body)).await.0,
@@ -509,13 +527,53 @@ async fn the_routes_before_the_server_owned_the_layer_are_gone() {
 	assert_eq!(rig.cluster.commands.lock().unwrap().len(), seen);
 	assert!(rig.cluster.pod(&pod).is_some() && rig.cluster.claim(&claim).is_some());
 
-	let space = json!({"scratch_space_id": body["scratch_space_id"]});
-	let health = rig.server.exchange("/v2/pods/health", Some(&space)).await;
-	assert_ne!(health.0, 404, "{}", health.1);
-	let reset = "/v2/pods/request-system-reset";
-	let (status, refusal) = rig.server.exchange(reset, Some(&space)).await;
+	// The server resets a Task Layer itself, so nothing here changes one.
+	let uid = json!(rig.cluster.pod(&pod).unwrap().metadata.uid);
+	let reset = json!({"scratch_space_id": body["scratch_space_id"], "pod_uid": uid});
+	let path = "/v2/pods/request-system-reset";
+	let (status, refusal) = rig.server.exchange(path, Some(&reset)).await;
 	assert_eq!(
-		(status, &refusal["code"]),
-		(409, &json!("settings_mismatch"))
+		(status, &refusal["code"], &refusal["message"]),
+		(
+			409,
+			&json!("settings_mismatch"),
+			&json!("Reset the affected Task Layer from the Scratch Space")
+		)
 	);
+	assert_eq!(rig.cluster.commands.lock().unwrap().len(), seen);
+	assert_eq!(json!(rig.cluster.pod(&pod).unwrap().metadata.uid), uid);
+}
+
+/// The server asks by Space, and only one Task Pod can answer for it.
+#[tokio::test]
+async fn the_health_of_a_space_is_that_of_its_only_pod() {
+	let rig = Rig::new().await;
+	let space = request("pod_stop")["body"]["scratch_space_id"].clone();
+	let health = async |space: &Value| {
+		let body = json!({"scratch_space_id": space});
+		rig.server.call("/v2/pods/health", Some(&body)).await
+	};
+	let none = |space: &Value| json!({"scratch_space_id":space,"pod_uid":null,"cause":null,"asked":null,"detail":null});
+	assert_eq!(health(&space).await, none(&space));
+
+	let (pod, _) = rig.running().await;
+	let row = health(&space).await;
+	assert_eq!(
+		row["pod_uid"],
+		json!(rig.cluster.pod(&pod).unwrap().metadata.uid)
+	);
+	let rows = rig.server.call("/v2/allocations", None).await;
+	assert_eq!(rows, json!([row]));
+	let other = json!(Uuid::new_v4());
+	assert_eq!(health(&other).await, none(&other));
+
+	// A second Task of the Space makes the question ambiguous.
+	let mut second = request("pod_ensure");
+	for part in ["task_id", "pod_id", "layer_id"] {
+		second["body"]["placement"][part] = json!(Uuid::new_v4());
+	}
+	let task = second["body"]["placement"]["task_id"].as_str().unwrap();
+	second["path"] = json!(format!("/v3/tasks/{task}/pods/ensure"));
+	accepted(&rig.server, &second).await;
+	assert_eq!(health(&space).await, none(&space));
 }

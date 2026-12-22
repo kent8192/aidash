@@ -343,11 +343,10 @@ class RunnerRouteTests(unittest.TestCase):
                 let health = || get(|State(p): State<Plane>| async move { p.handshake().await.map(Json) });
                 // .route("/v2/document-jobs", any(dispatch))
                 let mut app = Router::new()
-                    .route("/v2/health", health())
-                    .route("/v2/{*path}", any(dispatch))
+                    .route("/v3/health", health())
                     .route("/v2/document-jobs", post(submit).layer(DefaultBodyLimit::max(6 << 20)))
                     .route("/v2/document-jobs/{operation}", get(document).delete(forget));
-                for path in ["/v2/mcp/call", "/v3/tasks/{task}/mcp/call"] {
+                for path in ["/v2/{*path}", "/v3/{*path}"] {
                     app = app.route(path, any(dispatch).layer(limit()));
                 }
                 app
@@ -390,7 +389,7 @@ class RunnerRouteTests(unittest.TestCase):
                     [error] = self.errors(f'fn a() {{ r.route("{path.replace("{task}", "{id}")}", post(dispatch)); }}')
                     self.assertIn("do not route it through dispatch", error)
         self.assertEqual(self.errors("""fn a() {
-            r.route("/v2/document-jobs-archive", post(dispatch)).route("/v3/tasks/{task}/files/{op}", any(dispatch));
+            r.route("/v2/document-jobs-archive", post(dispatch)).route("/v3/{*path}", any(dispatch));
         }"""), [])
         [error] = self.errors("""fn a() {
             let legacy = || any(dispatch);
@@ -819,9 +818,9 @@ class RunnerIdentityTests(unittest.TestCase):
 
     def test_the_runner_and_the_helper_use_the_shared_proof(self):
         for name, old, new, function in (
-            (self.EXECUTION, "= request_identity(&b)", "= hash(&b)", "submit_internal"),
-            (self.EXECUTION, "&& verify_receipt(", "&& accept(", "verified"),
-            (self.GUEST, "= request_identity(&req)", "= hash(&req)", "python"),
+            (self.EXECUTION, "= request_identity(&json!(req))", "= hash(&req)", "accept_command"),
+            (self.EXECUTION, "&& verify_receipt(", "&& accept(", "proof"),
+            (self.GUEST, "= request_identity(&json!(request))", "= hash(&request)", "python_cell"),
             (self.SUPERVISE, "json!(sign_receipt(", "json!(hash(", "sign"),
             (self.SUPERVISE, "use aidash_runner_proof::", "use crate::receipt::", "sign"),
         ):

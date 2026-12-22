@@ -1,9 +1,14 @@
 //! Mutual TLS front end for in-process HTTP route fixtures.
-use super::RunnerTls;
+use super::{BoundTaskPod, RunnerTls};
+use aidash_application::{
+	ports::blob_store::memory::MemoryBlobStore, scratch::space_base::TaskPlacement,
+};
+use aidash_domain::scratch::execution_pod::{ExecutionFence, PodCapacity};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use std::{
 	fs,
 	net::Ipv4Addr,
+	num::NonZeroU64,
 	sync::{Arc, Mutex},
 };
 use tokio::net::{TcpListener, TcpStream};
@@ -11,6 +16,33 @@ use tokio_rustls::{
 	TlsAcceptor,
 	rustls::{self, RootCertStore, pki_types::PrivatePkcs8KeyDer},
 };
+use uuid::Uuid;
+
+/// A Task Pod of `space`, for a client that calls a fake Runner. Its Space
+/// Base is empty, so staging it sends nothing.
+pub fn task_pod(space: Uuid) -> BoundTaskPod {
+	BoundTaskPod {
+		placement: TaskPlacement {
+			fence: ExecutionFence {
+				pod_id: Uuid::from_u128(5),
+				pod_generation: NonZeroU64::MIN,
+				task_id: Uuid::from_u128(4),
+				task_generation: NonZeroU64::MIN,
+			},
+			scratch_space_id: space,
+			layer_id: Uuid::from_u128(6),
+			reservation: None,
+			base_manifest: "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+				.into(),
+			patch: None,
+			inherited: None,
+			manifest_bytes: 2,
+			capacity: PodCapacity::default(),
+		},
+		tenant: "fixture".into(),
+		blobs: Arc::new(MemoryBlobStore::default()),
+	}
+}
 
 pub struct Fixture {
 	folder: tempfile::TempDir,

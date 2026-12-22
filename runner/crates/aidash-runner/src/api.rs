@@ -1,26 +1,37 @@
-//! Typed Task Pod, Task Layer, Space Base, isolated profile and capacity routes.
-//! Each family has its own trait, so `ControlPlane` keeps only what the remaining
-//! routes share.
-use crate::{ControlPlane, Plane, Reply, bad, telemetry};
+//! The typed routes of the Runner. Each family has its own trait, so
+//! `ControlPlane` keeps only health, activity and receipts.
+use crate::{ControlPlane, Plane, Reply, bad, refusal, telemetry};
 use aidash_runner_protocol::{
-	PodReceipt,
+	BackgroundProcesses, BrowserCallRequest, BrowserCallResult, BrowserStartRequest,
+	BrowserStarted, BrowserState, BrowserStopped, CommandRefusal, CommandRequest, CommandResult,
+	ExecutionPodErrorCode, FileChunk, FileManifestRequest, FileManifestResult, FilePatchRequest,
+	FilePatchResult, FileReadRequest, FileSearchRequest, FileSearchResult, FileWriteRequest,
+	FileWriteResult, LogChunk, LogRequest, McpCallRequest, McpSession, McpStartRequest, PodReceipt,
+	PreviewStartRequest, PreviewTarget, PythonSession, PythonStartRequest,
 	isolated::{
 		CancelDocumentJob, CreateJournalSession, DocumentAck, DocumentChunk, DocumentJob,
 		DocumentLimits, IsolatedAcknowledged, IsolatedReceipt, JournalAck, JournalQuery,
 		JournalSession, JournalSessionState, JournalStopped, OutputName, StopJournalSession,
 	},
+	job::{
+		Acknowledged, AuthCallback, AuthChallenge, Chunk, Delivered, InputData, JobHealth,
+		JobRequest, JobResponse, PermissionAnswer, Received,
+	},
 	task::{
-		AllocationHealth, CapacityMetrics, Deleted, EnsurePod, ExpandRequest, ExpandResponse,
-		LayerRelease, ObservationPoll, PodEnded, PodLifecycle, PoolRequest, PoolResponse, Prune,
-		PruneChunk, Quiesce, Quiescent, Released, SnapshotRequest, SpaceRequest, StorageCapacity,
-		TaskRequest,
+		Active, Address, AllocationHealth, BackgroundEnded, BackgroundEndedRequest, BrowserRequest,
+		Cancelled, CapacityMetrics, ChangeLog, ChangeRequest, ClearStatus, ClearThread, Cleared,
+		Deleted, EnsurePod, ExpandRequest, ExpandResponse, LayerRelease, McpReply, ObservationPoll,
+		OperationRequest, PodEnded, PodLifecycle, PoolRequest, PoolResponse, Prune, PruneChunk,
+		Quiesce, Quiescent, RefuseCommand, Released, RunRequest, SnapshotRequest, SpaceRequest,
+		StopRun, Stopped, StorageCapacity, SystemReset, TaskRequest, ThreadWipeProbe, Usage,
+		ViewerHeartbeat,
 	},
 };
 use axum::{
 	Json, Router,
 	body::{Body, Bytes},
 	extract::{DefaultBodyLimit, Path, Query, State},
-	http::{header::CONTENT_TYPE, request::Parts},
+	http::{StatusCode, header::CONTENT_TYPE, request::Parts},
 	response::{IntoResponse, Response},
 	routing::{MethodFilter, get, on, post},
 };
@@ -33,8 +44,13 @@ const BODY_LIMIT: usize = 8192;
 const PURGE_BODY_LIMIT: usize = 512;
 /// One request of a resumable upload.
 const BLOB_LIMIT: usize = 16 << 20;
-/// One 4 MiB input chunk in Base64 (5.34 MiB) and its manifest.
+/// One 4 MiB input chunk in Base64 (5.34 MiB) and its manifest, or the message
+/// of one MCP or browser call.
 const CHUNK_BODY_LIMIT: usize = 6 << 20;
+/// A job of at most 1 MiB, and the manifest of its files.
+const JOB_BODY_LIMIT: usize = (2 << 20) + 1024;
+const CALLBACK_BODY_LIMIT: usize = 16384;
+const ANSWER_BODY_LIMIT: usize = 4096;
 
 #[async_trait::async_trait]
 pub trait TaskPodControl: Send + Sync {
@@ -60,6 +76,173 @@ pub trait TaskLayerControl: Send + Sync {
 	async fn prune_chunk(&self, task: Uuid, request: TaskRequest<PruneChunk>) -> Reply<bool>;
 	/// Delete the Pod and the volume of a Space from before Task Pods.
 	async fn purge_legacy_space(&self, space: Uuid) -> Reply<Deleted>;
+}
+
+/// The commands of a Task Pod. A repeated call answers what the first one
+/// recorded.
+#[async_trait::async_trait]
+pub trait ExecutionPodControl: Send + Sync {
+	async fn submit(&self, task: Uuid, call: TaskRequest<CommandRequest>) -> Reply<CommandResult>;
+	async fn result(&self, task: Uuid, call: TaskRequest<OperationRequest>)
+	-> Reply<CommandResult>;
+	/// Stop a foreground command. Answers only once its end is proven.
+	async fn stop_command(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<CommandResult>;
+	/// Refuse a command that may still be on its way.
+	async fn refuse_command(
+		&self,
+		task: Uuid,
+		call: TaskRequest<RefuseCommand>,
+	) -> Reply<CommandRefusal>;
+	/// Stop the foreground commands of a Run.
+	async fn cancel_run(&self, task: Uuid, call: TaskRequest<RunRequest>) -> Reply<Cancelled>;
+	/// Stop all commands of a Run and refuse later ones.
+	async fn stop_run(&self, task: Uuid, call: TaskRequest<StopRun>) -> Reply<Stopped>;
+	/// Stop the Python and MCP sessions of a Run and refuse later ones.
+	async fn stop_run_sessions(&self, task: Uuid, call: TaskRequest<RunRequest>) -> Reply<Stopped>;
+	async fn background(
+		&self,
+		task: Uuid,
+		call: TaskRequest<SpaceRequest>,
+	) -> Reply<BackgroundProcesses>;
+	async fn background_log(&self, task: Uuid, call: TaskRequest<LogRequest>) -> Reply<LogChunk>;
+	async fn stop_background(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<CommandResult>;
+	/// Whether a Background process is known to have ended.
+	async fn background_ended(
+		&self,
+		task: Uuid,
+		call: TaskRequest<BackgroundEndedRequest>,
+	) -> Reply<BackgroundEnded>;
+	/// The files a Task changed, from the log its Pod keeps.
+	async fn changes(&self, task: Uuid, call: TaskRequest<ChangeRequest>) -> Reply<ChangeLog>;
+	async fn viewer_heartbeat(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ViewerHeartbeat>,
+	) -> Reply<Active>;
+	/// The state of the only Task Pod of a Space, or a row without one.
+	async fn pod_health(&self, space: Uuid) -> Reply<AllocationHealth>;
+}
+
+/// Files, sessions, browsers and previews inside a Task Pod.
+#[async_trait::async_trait]
+pub trait GuestControl: Send + Sync {
+	async fn write_file(
+		&self,
+		task: Uuid,
+		call: TaskRequest<FileWriteRequest>,
+	) -> Reply<FileWriteResult>;
+	async fn read_file(&self, task: Uuid, call: TaskRequest<FileReadRequest>) -> Reply<FileChunk>;
+	async fn patch_files(
+		&self,
+		task: Uuid,
+		call: TaskRequest<FilePatchRequest>,
+	) -> Reply<FilePatchResult>;
+	async fn search_files(
+		&self,
+		task: Uuid,
+		call: TaskRequest<FileSearchRequest>,
+	) -> Reply<FileSearchResult>;
+	async fn list_files(
+		&self,
+		task: Uuid,
+		call: TaskRequest<FileManifestRequest>,
+	) -> Reply<FileManifestResult>;
+	/// The bytes the Task Layer holds, also while no Pod runs.
+	async fn layer_usage(&self, task: Uuid, call: TaskRequest<SpaceRequest>) -> Reply<Usage>;
+	/// Whether a ticket already cleared a Thread from the volume.
+	async fn thread_status(
+		&self,
+		task: Uuid,
+		call: TaskRequest<ClearStatus>,
+	) -> Reply<ThreadWipeProbe>;
+	async fn clear_thread(&self, task: Uuid, call: TaskRequest<ClearThread>) -> Reply<Cleared>;
+	async fn start_python(
+		&self,
+		task: Uuid,
+		call: TaskRequest<PythonStartRequest>,
+	) -> Reply<PythonSession>;
+	/// Run code in the Python session of a Run, started when it has none.
+	async fn run_cell(&self, task: Uuid, call: TaskRequest<CommandRequest>)
+	-> Reply<CommandResult>;
+	async fn stop_python(&self, task: Uuid, call: TaskRequest<RunRequest>) -> Reply<Stopped>;
+	async fn start_mcp(&self, task: Uuid, call: TaskRequest<McpStartRequest>) -> Reply<McpSession>;
+	async fn call_mcp(&self, task: Uuid, call: TaskRequest<McpCallRequest>) -> Reply<McpReply>;
+	async fn stop_mcp(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<CommandResult>;
+	async fn stop_run_mcp(&self, task: Uuid, call: TaskRequest<RunRequest>) -> Reply<Stopped>;
+	async fn start_browser(
+		&self,
+		task: Uuid,
+		call: TaskRequest<BrowserStartRequest>,
+	) -> Reply<BrowserStarted>;
+	async fn call_browser(
+		&self,
+		task: Uuid,
+		call: TaskRequest<BrowserCallRequest>,
+	) -> Reply<BrowserCallResult>;
+	async fn browser_state(
+		&self,
+		task: Uuid,
+		call: TaskRequest<BrowserRequest>,
+	) -> Reply<BrowserState>;
+	async fn browser_address(&self, task: Uuid, call: TaskRequest<RunRequest>) -> Reply<Address>;
+	async fn stop_browser(
+		&self,
+		task: Uuid,
+		call: TaskRequest<BrowserRequest>,
+	) -> Reply<BrowserStopped>;
+	async fn start_preview(
+		&self,
+		task: Uuid,
+		call: TaskRequest<PreviewStartRequest>,
+	) -> Reply<PreviewTarget>;
+	/// Stop a preview, or refuse one that may still be on its way.
+	async fn stop_preview(
+		&self,
+		task: Uuid,
+		call: TaskRequest<OperationRequest>,
+	) -> Reply<CommandResult>;
+}
+
+/// ACP jobs in sandboxes of their own. The Runner starts a job at most once.
+#[async_trait::async_trait]
+pub trait ExternalAgentControl: Send + Sync {
+	async fn job_health(&self) -> Reply<JobHealth>;
+	async fn submit_job(&self, request: JobRequest) -> Reply<JobResponse>;
+	async fn job(&self, job: Uuid) -> Reply<JobResponse>;
+	/// Cancel a job, also one that may still be on its way.
+	async fn cancel_job(&self, job: Uuid) -> Reply<JobResponse>;
+	/// Forget the reply and the files of a settled job.
+	async fn acknowledge_job(&self, job: Uuid) -> Reply<Acknowledged>;
+	/// Run a job whose input files are all staged.
+	async fn start_job(&self, job: Uuid) -> Reply<JobResponse>;
+	async fn auth_challenge(&self, job: Uuid) -> Reply<AuthChallenge>;
+	async fn deliver_callback(&self, job: Uuid, callback: AuthCallback) -> Reply<Delivered>;
+	async fn answer_permission(
+		&self,
+		job: Uuid,
+		permission: &str,
+		answer: PermissionAnswer,
+	) -> Reply<JobResponse>;
+	async fn stage_input(
+		&self,
+		job: Uuid,
+		file: Uuid,
+		offset: u64,
+		input: InputData,
+	) -> Reply<Received>;
+	async fn artifact(&self, job: Uuid, file: Uuid, offset: u64) -> Reply<Chunk>;
 }
 
 /// Resumable uploads (tus 1.0) of the immutable blobs of one Space Base.
@@ -121,6 +304,9 @@ pub trait RunnerApi:
 	ControlPlane
 	+ TaskPodControl
 	+ TaskLayerControl
+	+ ExecutionPodControl
+	+ GuestControl
+	+ ExternalAgentControl
 	+ BaseBlobControl
 	+ IsolatedControl
 	+ CapacityControl
@@ -130,6 +316,9 @@ impl<T> RunnerApi for T where
 	T: ControlPlane
 		+ TaskPodControl
 		+ TaskLayerControl
+		+ ExecutionPodControl
+		+ GuestControl
+		+ ExternalAgentControl
 		+ BaseBlobControl
 		+ IsolatedControl
 		+ CapacityControl
@@ -138,6 +327,9 @@ impl<T> RunnerApi for T where
 
 type TaskPods = Arc<dyn TaskPodControl>;
 type TaskLayers = Arc<dyn TaskLayerControl>;
+type ExecutionPods = Arc<dyn ExecutionPodControl>;
+type Guests = Arc<dyn GuestControl>;
+type ExternalAgents = Arc<dyn ExternalAgentControl>;
 type BaseBlobs = Arc<dyn BaseBlobControl>;
 type Isolated = Arc<dyn IsolatedControl>;
 type Capacity = Arc<dyn CapacityControl>;
@@ -156,6 +348,13 @@ fn parse_within<T: DeserializeOwned>(limit: usize, body: &Bytes) -> Reply<T> {
 
 fn uuid(value: &str) -> Reply<Uuid> {
 	Uuid::parse_str(value).map_err(|_| bad())
+}
+
+/// Where a transfer goes on. One without an `offset` starts at the beginning.
+fn offset(query: &HashMap<String, String>) -> Reply<u64> {
+	query
+		.get("offset")
+		.map_or(Ok(0), |offset| offset.parse().map_err(|_| bad()))
 }
 
 /// The answer to a call that names a Task Pod, with its ids for the access log.
@@ -205,9 +404,9 @@ pub(crate) fn task_pods(plane: TaskPods) -> Router<Plane> {
 
 /// A handler for one `TaskRequest` call that answers JSON.
 macro_rules! task_call {
-	($call:ident) => {
+	($plane:ty, $call:ident) => {
 		post(
-			|State(p): State<TaskLayers>, Path(task): Path<String>, body: Bytes| async move {
+			|State(p): State<$plane>, Path(task): Path<String>, body: Bytes| async move {
 				let result = async { p.$call(uuid(&task)?, parse(&body)?).await };
 				answer(&body, result.await)
 			},
@@ -238,18 +437,291 @@ async fn purge_legacy_space(State(p): State<TaskLayers>, body: Bytes) -> Respons
 
 pub(crate) fn task_layers(plane: TaskLayers) -> Router<Plane> {
 	Router::new()
-		.route("/v3/tasks/{task}/pods/ensure", task_call!(ensure))
-		.route("/v3/tasks/{task}/pods/stop", task_call!(stop))
-		.route("/v3/tasks/{task}/pods/delete", task_call!(delete))
-		.route("/v3/tasks/{task}/layer/quiesce", task_call!(quiesce))
+		.route(
+			"/v3/tasks/{task}/pods/ensure",
+			task_call!(TaskLayers, ensure),
+		)
+		.route("/v3/tasks/{task}/pods/stop", task_call!(TaskLayers, stop))
+		.route(
+			"/v3/tasks/{task}/pods/delete",
+			task_call!(TaskLayers, delete),
+		)
+		.route(
+			"/v3/tasks/{task}/layer/quiesce",
+			task_call!(TaskLayers, quiesce),
+		)
 		.route("/v3/tasks/{task}/layer/checkpoint", post(checkpoint))
-		.route("/v3/tasks/{task}/layer/release", task_call!(release))
-		.route("/v3/tasks/{task}/layer/prune", task_call!(prune))
+		.route(
+			"/v3/tasks/{task}/layer/release",
+			task_call!(TaskLayers, release),
+		)
+		.route(
+			"/v3/tasks/{task}/layer/prune",
+			task_call!(TaskLayers, prune),
+		)
 		.route(
 			"/v3/tasks/{task}/layer/prune-chunk",
-			task_call!(prune_chunk),
+			task_call!(TaskLayers, prune_chunk),
 		)
 		.route("/v3/legacy-spaces/purge", post(purge_legacy_space))
+		.with_state(plane)
+}
+
+async fn pod_health(State(p): State<ExecutionPods>, body: Bytes) -> Response {
+	let result = async {
+		let request: SpaceRequest = parse_within(PURGE_BODY_LIMIT, &body)?;
+		p.pod_health(uuid(&request.scratch_space_id)?).await
+	};
+	answer(&body, result.await)
+}
+
+/// The server owns the Task Layer and resets it by ensuring a new generation.
+async fn refuse_system_reset(body: Bytes) -> Response {
+	let result = parse_within::<SystemReset>(PURGE_BODY_LIMIT, &body).and_then(|_| {
+		Err::<(), _>(refusal(
+			StatusCode::CONFLICT,
+			ExecutionPodErrorCode::SettingsMismatch,
+			"Reset the affected Task Layer from the Scratch Space",
+		))
+	});
+	answer(&body, result)
+}
+
+pub(crate) fn execution_pods(plane: ExecutionPods) -> Router<Plane> {
+	Router::new()
+		.route(
+			"/v3/tasks/{task}/commands/submit",
+			task_call!(ExecutionPods, submit),
+		)
+		.route(
+			"/v3/tasks/{task}/commands/result",
+			task_call!(ExecutionPods, result),
+		)
+		.route(
+			"/v3/tasks/{task}/commands/stop",
+			task_call!(ExecutionPods, stop_command),
+		)
+		.route(
+			"/v3/tasks/{task}/commands/refuse",
+			task_call!(ExecutionPods, refuse_command),
+		)
+		.route(
+			"/v3/tasks/{task}/runs/cancel",
+			task_call!(ExecutionPods, cancel_run),
+		)
+		.route(
+			"/v3/tasks/{task}/runs/stop",
+			task_call!(ExecutionPods, stop_run),
+		)
+		.route(
+			"/v3/tasks/{task}/runs/stop_sessions",
+			task_call!(ExecutionPods, stop_run_sessions),
+		)
+		.route(
+			"/v3/tasks/{task}/background/list",
+			task_call!(ExecutionPods, background),
+		)
+		.route(
+			"/v3/tasks/{task}/background/log",
+			task_call!(ExecutionPods, background_log),
+		)
+		.route(
+			"/v3/tasks/{task}/background/stop",
+			task_call!(ExecutionPods, stop_background),
+		)
+		.route(
+			"/v3/tasks/{task}/background/ended",
+			task_call!(ExecutionPods, background_ended),
+		)
+		.route(
+			"/v3/tasks/{task}/changes",
+			task_call!(ExecutionPods, changes),
+		)
+		.route(
+			"/v3/tasks/{task}/viewers/heartbeat",
+			task_call!(ExecutionPods, viewer_heartbeat),
+		)
+		.route("/v2/pods/health", post(pod_health))
+		.route("/v2/pods/request-system-reset", post(refuse_system_reset))
+		.with_state(plane)
+}
+
+pub(crate) fn guests(plane: Guests) -> Router<Plane> {
+	let message = || DefaultBodyLimit::max(CHUNK_BODY_LIMIT);
+	Router::new()
+		.route(
+			"/v3/tasks/{task}/files/write",
+			task_call!(Guests, write_file),
+		)
+		.route("/v3/tasks/{task}/files/read", task_call!(Guests, read_file))
+		.route(
+			"/v3/tasks/{task}/files/patch",
+			task_call!(Guests, patch_files),
+		)
+		.route(
+			"/v3/tasks/{task}/files/search",
+			task_call!(Guests, search_files),
+		)
+		.route(
+			"/v3/tasks/{task}/files/manifest",
+			task_call!(Guests, list_files),
+		)
+		.route(
+			"/v3/tasks/{task}/files/usage",
+			task_call!(Guests, layer_usage),
+		)
+		.route(
+			"/v3/tasks/{task}/files/clear-status",
+			task_call!(Guests, thread_status),
+		)
+		.route(
+			"/v3/tasks/{task}/files/clear-thread",
+			task_call!(Guests, clear_thread),
+		)
+		.route(
+			"/v3/tasks/{task}/python/start",
+			task_call!(Guests, start_python),
+		)
+		.route("/v3/tasks/{task}/python/cell", task_call!(Guests, run_cell))
+		.route(
+			"/v3/tasks/{task}/python/stop",
+			task_call!(Guests, stop_python),
+		)
+		.route("/v3/tasks/{task}/mcp/start", task_call!(Guests, start_mcp))
+		.route(
+			"/v3/tasks/{task}/mcp/call",
+			task_call!(Guests, call_mcp).layer(message()),
+		)
+		.route("/v3/tasks/{task}/mcp/stop", task_call!(Guests, stop_mcp))
+		.route(
+			"/v3/tasks/{task}/mcp/stop_run",
+			task_call!(Guests, stop_run_mcp),
+		)
+		.route(
+			"/v3/tasks/{task}/browser/start",
+			task_call!(Guests, start_browser),
+		)
+		.route(
+			"/v3/tasks/{task}/browser/call",
+			task_call!(Guests, call_browser).layer(message()),
+		)
+		.route(
+			"/v3/tasks/{task}/browser/state",
+			task_call!(Guests, browser_state),
+		)
+		.route(
+			"/v3/tasks/{task}/browser/address",
+			task_call!(Guests, browser_address),
+		)
+		.route(
+			"/v3/tasks/{task}/browser/stop",
+			task_call!(Guests, stop_browser),
+		)
+		.route(
+			"/v3/tasks/{task}/previews/start",
+			task_call!(Guests, start_preview),
+		)
+		.route(
+			"/v3/tasks/{task}/previews/stop",
+			task_call!(Guests, stop_preview),
+		)
+		.with_state(plane)
+}
+
+/// A handler for one call on a job that carries no body.
+macro_rules! job_call {
+	($call:ident) => {
+		|State(p): State<ExternalAgents>, Path(job): Path<String>| async move {
+			p.$call(uuid(&job)?).await.map(Json)
+		}
+	};
+}
+
+async fn deliver_callback(
+	State(p): State<ExternalAgents>,
+	Path(job): Path<String>,
+	body: Bytes,
+) -> Reply<Json<Delivered>> {
+	let callback = parse_within(CALLBACK_BODY_LIMIT, &body)?;
+	p.deliver_callback(uuid(&job)?, callback).await.map(Json)
+}
+
+async fn answer_permission(
+	State(p): State<ExternalAgents>,
+	Path((job, permission)): Path<(String, String)>,
+	body: Bytes,
+) -> Reply<Json<JobResponse>> {
+	let answer = parse_within(ANSWER_BODY_LIMIT, &body)?;
+	p.answer_permission(uuid(&job)?, &permission, answer)
+		.await
+		.map(Json)
+}
+
+async fn stage_input(
+	State(p): State<ExternalAgents>,
+	Path((job, file)): Path<(String, String)>,
+	Query(q): Query<HashMap<String, String>>,
+	body: Bytes,
+) -> Reply<Json<Received>> {
+	let input = parse(&body)?;
+	p.stage_input(uuid(&job)?, uuid(&file)?, offset(&q)?, input)
+		.await
+		.map(Json)
+}
+
+async fn artifact(
+	State(p): State<ExternalAgents>,
+	Path((job, file)): Path<(String, String)>,
+	Query(q): Query<HashMap<String, String>>,
+) -> Reply<Json<Chunk>> {
+	p.artifact(uuid(&job)?, uuid(&file)?, offset(&q)?)
+		.await
+		.map(Json)
+}
+
+pub(crate) fn external_agents(plane: ExternalAgents) -> Router<Plane> {
+	Router::new()
+		.route(
+			"/v3/external-agent-jobs",
+			get(|State(p): State<ExternalAgents>| async move { p.job_health().await.map(Json) })
+				.post(|State(p): State<ExternalAgents>, body: Bytes| async move {
+					p.submit_job(parse(&body)?).await.map(Json)
+				})
+				.layer(DefaultBodyLimit::max(JOB_BODY_LIMIT)),
+		)
+		.route("/v3/external-agent-jobs/{job}", get(job_call!(job)))
+		.route(
+			"/v3/external-agent-jobs/{job}/cancel",
+			post(job_call!(cancel_job)),
+		)
+		.route(
+			"/v3/external-agent-jobs/{job}/ack",
+			post(job_call!(acknowledge_job)),
+		)
+		.route(
+			"/v3/external-agent-jobs/{job}/start",
+			post(job_call!(start_job)),
+		)
+		.route(
+			"/v3/external-agent-jobs/{job}/auth",
+			get(job_call!(auth_challenge)),
+		)
+		.route(
+			"/v3/external-agent-jobs/{job}/auth/callback",
+			post(deliver_callback),
+		)
+		.route(
+			"/v3/external-agent-jobs/{job}/permissions/{permission}",
+			post(answer_permission),
+		)
+		.route(
+			"/v3/external-agent-jobs/{job}/inputs/{file}",
+			post(stage_input).layer(DefaultBodyLimit::max(CHUNK_BODY_LIMIT)),
+		)
+		.route(
+			"/v3/external-agent-jobs/{job}/artifacts/{file}",
+			get(artifact),
+		)
 		.with_state(plane)
 }
 
@@ -304,12 +776,10 @@ async fn document_output(
 	Query(q): Query<HashMap<String, String>>,
 ) -> Reply<Json<DocumentChunk>> {
 	let file = OutputName::try_from(file).map_err(|_| bad())?;
-	let offset = match q.get("offset") {
-		Some(offset) => offset.parse().map_err(|_| bad())?,
-		None => 0,
-	};
 	let operation = uuid(&operation)?;
-	p.document_output(operation, file, offset).await.map(Json)
+	p.document_output(operation, file, offset(&q)?)
+		.await
+		.map(Json)
 }
 
 pub(crate) fn isolated(plane: Isolated) -> Router<Plane> {

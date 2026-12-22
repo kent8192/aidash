@@ -35,12 +35,13 @@ async fn authenticated_staging_replays_and_retirement() {
 			3
 		);
 	}
+	// The server ends the job on this code and message.
 	assert_eq!(
-		server
-			.exchange(&input, Some(&json!({"data":"YWJk"})))
-			.await
-			.0,
-		409
+		server.exchange(&input, Some(&json!({"data":"YWJk"}))).await,
+		(
+			409,
+			json!({"code":"request_rejected","message":"FILE_CHANGED"})
+		)
 	);
 	assert_eq!(
 		server
@@ -84,6 +85,80 @@ async fn authenticated_staging_replays_and_retirement() {
 		1
 	);
 	assert!(!format!("{commands:?}").contains("private-test-token"));
+}
+
+/// A chunk goes on where the staged bytes end, also after a write broke off.
+#[tokio::test]
+async fn staged_chunks_leave_no_gap() {
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&Cluster::default(), root.path()).await;
+	let mut req = request("external_agent_job")["body"].clone();
+	let (file, other) = (Uuid::new_v4(), Uuid::new_v4());
+	req["files"] = json!([{"id":file,"size":6,"path":"sample","digest":"a".repeat(64)}]);
+	server.call(JOBS, Some(&req)).await;
+	let path = format!("{JOBS}/{}/inputs", req["operation_id"].as_str().unwrap());
+	let stage = async |file: &Uuid, offset: u64, data: &str| {
+		let path = format!("{path}/{file}?offset={offset}");
+		server.exchange(&path, Some(&json!({"data":data}))).await
+	};
+	let (status, gap) = stage(&file, 3, "ZGVm").await;
+	assert_eq!((status, &gap["code"]), (409, &json!("request_rejected")));
+	assert_ne!(gap["message"], "FILE_CHANGED");
+	for (offset, data) in [(0, "YQ=="), (0, "YWJj"), (3, "ZGVm"), (0, "YWJj")] {
+		assert_eq!(stage(&file, offset, data).await.0, 200, "{offset} {data}");
+	}
+	let job = req["operation_id"].as_str().unwrap();
+	let staged = root
+		.path()
+		.join(format!("external-agent-jobs/{job}.inputs/{file}"));
+	assert_eq!(std::fs::read(staged).unwrap(), b"abcdef");
+	assert_eq!(stage(&file, 6, "eA==").await.0, 400);
+	assert_eq!(stage(&file, 7, "").await.0, 400);
+	assert_eq!(stage(&other, 0, "YQ==").await.0, 404);
+}
+
+/// The journal compares a job by its digest, so a part the Runner cannot read
+/// is refused and not dropped.
+#[tokio::test]
+async fn a_job_outside_the_contract_is_refused() {
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&Cluster::default(), root.path()).await;
+	let job = request("external_agent_job")["body"].clone();
+	let file = json!([{"id":Uuid::new_v4(),"size":1,"path":"a","digest":"a".repeat(64)}]);
+	let gateway = json!({"base_url":"https://gateway.example.test/api","headers":{"a":"b"}});
+	for (path, field, value) in [
+		("", "profile_id", json!("A".repeat(64))),
+		("/job", "harness", json!("other")),
+		("/job", "timeout_seconds", json!(0)),
+		("/job", "timeout_seconds", json!(3601)),
+		("/job", "permission_wait_seconds", json!(0)),
+		("/job", "gateway", gateway),
+		("/job", "future", json!(true)),
+	] {
+		let mut wrong = job.clone();
+		wrong.pointer_mut(path).unwrap()[field] = value;
+		let (status, refusal) = server.exchange(JOBS, Some(&wrong)).await;
+		assert_eq!(status, 400, "{path}/{field}: {refusal}");
+	}
+	let mut silent = job.clone();
+	silent["job"]["request"] = json!({"operation":"authenticate"});
+	for (field, value) in [("files", file), ("permission_wait_seconds", json!(5))] {
+		let mut wrong = silent.clone();
+		let part = if field == "files" { "" } else { "/job" };
+		wrong.pointer_mut(part).unwrap()[field] = value;
+		assert_eq!(server.exchange(JOBS, Some(&wrong)).await.0, 400, "{field}");
+	}
+	let mut large = job.clone();
+	large["job"]["request"]["text"] = json!("x".repeat(1 << 20));
+	assert_eq!(server.exchange(JOBS, Some(&large)).await.0, 413);
+
+	// The server names no model with a null.
+	let mut unnamed = job;
+	unnamed["job"]["request"]["model"] = json!(null);
+	assert_eq!(
+		server.call(JOBS, Some(&unnamed)).await["status"],
+		"accepted"
+	);
 }
 
 #[tokio::test]

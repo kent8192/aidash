@@ -104,7 +104,7 @@ impl RunnerTransport for RunnerHttp {
 	}
 }
 mod execution_pod;
-pub use execution_pod::{
+pub use aidash_runner_protocol::task::{
 	ThreadWipePrecondition, ThreadWipeProbe, ThreadWipeStatus, VolumePresence,
 };
 

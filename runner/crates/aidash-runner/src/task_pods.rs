@@ -3,12 +3,14 @@
 //! The Runner keeps no Task Pod or Task Layer state (ADR 0217). The server
 //! sends the placement and capacity on every call; Kubernetes labels, the
 //! object UIDs and the in-Pod placement file carry the rest.
+mod bound;
 mod layer;
 mod lifecycle;
 mod live;
 mod observations;
 mod reservation;
 mod storage;
+mod thread_wipe;
 use crate::{
 	Controller, ExecutionPodErrorCode as Code, Failure, Reply, bad, base_transfer,
 	journal::{read, save},
@@ -17,6 +19,7 @@ use crate::{
 };
 use aidash_runner_protocol::task::{PoolRequest, PoolResponse, TaskRequest};
 use axum::http::StatusCode;
+pub(crate) use bound::{Bound, Gate};
 pub(crate) use live::{Placed, Volume};
 pub(crate) use observations::ObservationState;
 pub(crate) use reservation::{memory_bytes, reservation};
@@ -151,22 +154,6 @@ impl Controller {
 	fn task_folder(&self, p: &V) -> Reply<PathBuf> {
 		Ok(self.root.join("task-pods").join(id(&p["pod_id"])?))
 	}
-	/// Fence one Task call by what Kubernetes holds, renew its exec lease, and
-	/// leave in the request the placement its Pod runs with.
-	pub(crate) async fn bind_task(&self, r: &mut V, task: &str, route: &str) -> Reply<()> {
-		let p = r["placement"].clone();
-		validate(&p, task)?;
-		if r.get("scratch_space_id")
-			.is_some_and(|v| v != &p["scratch_space_id"])
-		{
-			return Err(bad());
-		}
-		let deadline = positive(&r["lease_expires_at"])?;
-		granted(deadline)?;
-		self.refuse_retired(&p)?;
-		r["placement"] = self.live_placement(&p, route).await?;
-		self.renew_lease(&p, deadline).await
-	}
 	async fn renew_lease(&self, p: &V, deadline: u64) -> Reply<()> {
 		let _lock = self.task_lock.lock().await;
 		renew(
@@ -174,23 +161,6 @@ impl Controller {
 			positive(&p["pod_generation"])?,
 			deadline,
 		)
-	}
-	async fn live_placement(&self, p: &V, route: &str) -> Reply<V> {
-		let (pod, claim) = self.held(p).await?;
-		let effective = match &pod {
-			Some(pod) => live::effective(pod, p)?,
-			None => p.clone(),
-		};
-		if let Some(claim) = &claim {
-			live::check_claim(p, claim)?;
-			live::check_storage(p, claim)?;
-		}
-		// These two also answer for a Layer without a Pod.
-		let offline = matches!(route, "files/clear-status" | "files/usage");
-		if pod.is_none() && !offline {
-			self.refuse_other_writers(p).await?;
-		}
-		Ok(effective)
 	}
 	pub(crate) async fn pool(&self, request: PoolRequest) -> Reply<PoolResponse> {
 		let (pod_id, generation, space, settings) = match request {
@@ -331,6 +301,12 @@ impl Controller {
 		if matches!(own, "" | ".") {
 			return;
 		}
+		// Two commands of one Pod can end together and would both warn.
+		let key = hex::encode(Sha256::digest(r["pod_uid"].as_str().unwrap_or(pod)));
+		let Ok(lock) = self.session_lock(format!("fold:{key}")) else {
+			return;
+		};
+		let _warning = lock.lock().await;
 		let result = self
 			.kube
 			.exec(Exec {
@@ -384,7 +360,6 @@ impl Controller {
 		if paths.is_empty() {
 			return;
 		}
-		let key = hex::encode(Sha256::digest(r["pod_uid"].as_str().unwrap_or(pod)));
 		let file = self.root.join("fold-warnings").join(key);
 		let mut warned = load(&file)
 			.ok()

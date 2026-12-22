@@ -123,7 +123,7 @@ fn runner_responses() {
 		let encode: fn(&Value) -> Value = match route(case) {
 			"/v1/health" => round_trip::<RunnerHealth>,
 			"/v1/activity" => round_trip::<Activity>,
-			"/v2/health" | "/v3/health" => round_trip::<PodHealth>,
+			"/v3/health" => round_trip::<PodHealth>,
 			"/v1/allocations/receipts" => round_trip::<ReceiptPage>,
 			"/v1/allocations/{id}/ack" => round_trip::<AllocationAcknowledgement>,
 			"/v3/task-pods/observations" => round_trip::<ObservationPoll>,
@@ -138,7 +138,7 @@ fn runner_responses() {
 			"files/manifest" => round_trip::<FileManifestResult>,
 			"files/search" => round_trip::<FileSearchResult>,
 			"previews/start" => round_trip::<PreviewTarget>,
-			"previews/stop" | "mcp/stop" => round_trip::<OperationStatus>,
+			"previews/stop" | "mcp/stop" => round_trip::<CommandResult>,
 			"python/start" => round_trip::<PythonSession>,
 			"python/stop" => round_trip::<Stopped>,
 			"mcp/start" => round_trip::<McpSession>,
@@ -342,4 +342,61 @@ fn an_incomplete_incarnation_is_no_request_without_one() {
 	assert!(read(worker).unwrap().request.incarnation.is_none());
 	let named = read(named).unwrap().request.incarnation.unwrap();
 	assert!(named.fresh && named.claim_uid.is_some());
+}
+
+/// The Runner compares a job by its digest, so it must not lose a part of one.
+#[test]
+fn a_job_with_an_unread_part_is_refused() {
+	let job = by_scenario(&fixture!("server-requests"))["external_agent_job"]["body"].clone();
+	let read = |job: &Value| serde_json::from_value::<JobRequest>(job.clone()).is_ok();
+	assert!(read(&job));
+	// The server names no model this way.
+	let mut unnamed = job.clone();
+	unnamed["job"]["request"]["model"] = Value::Null;
+	assert!(read(&unnamed));
+	for (path, field, value) in [
+		("", "future", json!(1)),
+		("", "files", Value::Null),
+		("", "operation_id", json!("0".repeat(32))),
+		("/job", "future", json!(1)),
+		("/job", "permission_wait_seconds", Value::Null),
+		("/job", "gateway", Value::Null),
+		(
+			"/job",
+			"gateway",
+			json!({"base_url":"https://a/","headers":{},"future":1}),
+		),
+		("/job/request", "future", json!(1)),
+	] {
+		let mut changed = job.clone();
+		changed.pointer_mut(path).unwrap()[field] = value;
+		assert!(!read(&changed), "{path}/{field}");
+	}
+	for operation in ["inspect_authentication", "authenticate"] {
+		let mut other = job.clone();
+		other["job"]["request"] = json!({"operation":operation});
+		assert_eq!(round_trip::<JobRequest>(&other), other);
+		other["job"]["request"]["text"] = json!("ignored");
+		assert!(!read(&other), "{operation}");
+	}
+}
+
+#[test]
+fn a_thread_wipe_names_the_volume_it_was_probed_on() {
+	let settings = by_scenario(&fixture!("server-requests"))["pod_ensure"]["body"].clone();
+	let id = uuid::Uuid::nil();
+	let ticket = json!({"ticket":"12","claim_uid":"claim","receipt":null});
+	let clear = |ticket: Value| json!({"settings":settings,"thread_id":id,"wipe_ticket":ticket});
+	let read = |body: Value| serde_json::from_value::<ClearThread>(body);
+	let wipe = read(clear(ticket.clone())).unwrap().wipe_ticket.unwrap();
+	assert_eq!(serde_json::to_value(wipe).unwrap(), ticket);
+	// A bare ticket would clear whatever volume is there now.
+	assert!(read(clear(json!("12"))).is_err());
+	assert!(read(clear(json!({"ticket":"12"}))).is_err());
+	for probe in [
+		json!({"wiped":false,"volume":"absent"}),
+		json!({"wiped":true,"volume":"present","precondition":{"claim_uid":"claim","receipt":"12"}}),
+	] {
+		assert_eq!(round_trip::<ThreadWipeProbe>(&probe), probe);
+	}
 }

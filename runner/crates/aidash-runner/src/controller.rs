@@ -401,40 +401,8 @@ impl ControlPlane for Controller {
 	async fn acknowledge(&self, id: Uuid, a: AllocationAck) -> Reply<AllocationAcknowledgement> {
 		self.ack_receipt(id, a).await
 	}
-	async fn dispatch(&self, p: Parts, b: Bytes) -> Reply<Response> {
-		let path = p.uri.path();
-		if path
-			.strip_prefix("/v3/external-agent-jobs")
-			.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-		{
-			return self.external(&p, b).await;
-		}
-		let (task, route) = if let Some(t) = path.strip_prefix("/v3/tasks/") {
-			let (id, r) = t.split_once('/').ok_or_else(bad)?;
-			if Uuid::parse_str(id).is_err() {
-				return Err(bad());
-			}
-			(Some(id), r)
-		} else if let Some(r) = path.strip_prefix("/v2/") {
-			(None, r)
-		} else {
-			return Ok(StatusCode::NOT_FOUND.into_response());
-		};
-		if p.method != "POST" {
-			return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
-		}
-		match route.split('/').next().unwrap_or_default() {
-			"files" | "mcp" | "python" | "browser" | "previews" => self
-				.guest(task, route, b)
-				.await
-				.map(|v| Json(v).into_response()),
-			"pods" if !matches!(route, "pods/health" | "pods/request-system-reset") => {
-				Ok(StatusCode::NOT_FOUND.into_response())
-			}
-			"pods" | "commands" | "runs" | "background" | "changes" | "viewers" => {
-				self.execution(&p, b).await
-			}
-			_ => Ok(StatusCode::NOT_FOUND.into_response()),
-		}
+	/// Every route is typed; nothing answers here (#2119).
+	async fn dispatch(&self, _: Parts, _: Bytes) -> Reply<Response> {
+		Ok(StatusCode::NOT_FOUND.into_response())
 	}
 }

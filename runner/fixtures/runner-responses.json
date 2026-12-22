@@ -6,12 +6,6 @@
     "wire": "{\"protocol\":\"aidash-runner/1\",\"runtime_class\":\"runsc\",\"image\":\"runner\",\"maximum_seconds\":60,\"instance\":\"00000000-0000-0000-0000-000000000010\",\"verified\":true,\"probe\":{\"resources\":{\"cpu\":2.0,\"memory_bytes\":2147483648,\"host_tasks\":512,\"working_bytes\":4096,\"temporary_bytes\":4096,\"swap_bytes\":0,\"processes\":128}},\"python_verified\":true}"
   },
   {
-    "scenario": "health_v2",
-    "path": "/v2/health",
-    "status": 200,
-    "wire": "{\"protocol\":\"aidash-runner/3\",\"verified\":true,\"error\":null}"
-  },
-  {
     "scenario": "health_v3",
     "path": "/v3/health",
     "status": 200,

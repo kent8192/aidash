@@ -518,7 +518,7 @@ def check_runner_task_pod_state(root):
 RUNNER_TYPED_ROUTES = (
     "/v3/task-pods/", "/v3/task-pool/", "/v2/storage-capacity", "/v2/capacity-metrics", "/v2/allocations",
     "/v2/document-jobs", "/v2/journal-eval/", "/v3/spaces/", "/v3/legacy-spaces/",
-    "/v3/tasks/{task}/pods/", "/v3/tasks/{task}/layer/",
+    "/v3/tasks/", "/v3/external-agent-jobs", "/v2/pods/",
 )
 AXUM_ROUTE = re.compile(r"\.\s*(route|nest|nest_service|route_service)\s*\(")
 AXUM_METHOD = re.compile(r"\b(any|get|post|put|patch|delete|head|options|trace|connect)\s*\(")
@@ -716,9 +716,9 @@ def check_runner_identity(root):
             errors.append(f"{proof}: compute {function} over {called} (#1822, #2117)")
     runner, helper = "runner/crates/aidash-runner/src", "runner/crates/aidash-pod-helper/src"
     for name, function, shared, call in (
-        (f"{runner}/execution_pod.rs", "submit_internal", "request_identity", r"let\s+\w+\s*=\s*request_identity\("),
-        (f"{runner}/execution_pod.rs", "verified", "verify_receipt", r"\bverify_receipt\("),
-        (f"{runner}/guest.rs", "python", "request_identity", r"let\s+\w+\s*=\s*request_identity\("),
+        (f"{runner}/execution_pod.rs", "accept_command", "request_identity", r"let\s+\w+\s*=\s*request_identity\("),
+        (f"{runner}/execution_pod.rs", "proof", "verify_receipt", r"\bverify_receipt\("),
+        (f"{runner}/guest.rs", "python_cell", "request_identity", r"let\s+\w+\s*=\s*request_identity\("),
         (f"{helper}/supervise.rs", "sign", "sign_receipt", r"\bsign_receipt\("),
     ):
         text = (root / name).read_text()

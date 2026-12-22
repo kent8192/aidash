@@ -3,7 +3,8 @@ pub mod kube_transport;
 mod listener;
 pub mod telemetry;
 pub use api::{
-	BaseBlobControl, CapacityControl, IsolatedControl, RunnerApi, TaskLayerControl, TaskPodControl,
+	BaseBlobControl, CapacityControl, ExecutionPodControl, ExternalAgentControl, GuestControl,
+	IsolatedControl, RunnerApi, TaskLayerControl, TaskPodControl,
 };
 pub use listener::{Auth, serve};
 
@@ -83,19 +84,12 @@ async fn ack(State(p): State<Plane>, Path(id): Path<Uuid>, body: Bytes) -> Respo
 }
 
 async fn dispatch(State(p): State<Plane>, parts: Parts, body: Bytes) -> Response {
-	let mut fields = telemetry::Fields::default();
-	if body.len() <= 6 << 20 && body.first() == Some(&b'{') {
-		fields = telemetry::Fields::parse(&body);
-	}
-	let mut response = p.dispatch(parts, body).await.into_response();
-	response.extensions_mut().insert(fields);
-	response
+	p.dispatch(parts, body).await.into_response()
 }
 
 fn routes(p: Arc<dyn RunnerApi>) -> Router {
 	let plane: Plane = p.clone();
-	let health = || get(|State(p): State<Plane>| async move { p.handshake().await.map(Json) });
-	let mut app = Router::new()
+	Router::new()
 		.route(
 			"/v1/health",
 			get(|State(p): State<Plane>| async move { p.health().await.map(Json) }),
@@ -106,35 +100,22 @@ fn routes(p: Arc<dyn RunnerApi>) -> Router {
 		)
 		.route("/v1/allocations/receipts", get(receipts))
 		.route("/v1/allocations/{id}/ack", post(ack))
-		.route("/v2/health", health())
-		.route("/v3/health", health())
+		.route(
+			"/v3/health",
+			get(|State(p): State<Plane>| async move { p.handshake().await.map(Json) }),
+		)
 		.route("/v2/{*path}", any(dispatch))
 		.route("/v3/{*path}", any(dispatch))
 		.merge(api::task_pods(p.clone()))
 		.merge(api::task_layers(p.clone()))
+		.merge(api::execution_pods(p.clone()))
+		.merge(api::guests(p.clone()))
+		.merge(api::external_agents(p.clone()))
 		.merge(api::base_blobs(p.clone()))
 		.merge(api::isolated(p.clone()))
 		.merge(api::capacity(p))
 		.layer(DefaultBodyLimit::max(2 << 20))
-		.route(
-			"/v3/external-agent-jobs",
-			any(dispatch).layer(DefaultBodyLimit::max((2 << 20) + 1024)),
-		);
-	for path in [
-		"/v2/mcp/call",
-		"/v2/browser/call",
-		"/v3/tasks/{task}/mcp/call",
-		"/v3/tasks/{task}/browser/call",
-	] {
-		app = app.route(path, any(dispatch).layer(DefaultBodyLimit::max(6 << 20)));
-	}
-	for path in [
-		"/v3/external-agent-jobs/{job}/inputs/{file}",
-		"/v3/external-agent-jobs/{job}/artifacts/{file}",
-	] {
-		app = app.route(path, any(dispatch).layer(DefaultBodyLimit::max(16 << 20)));
-	}
-	app.fallback(|| async { StatusCode::NOT_FOUND })
+		.fallback(|| async { StatusCode::NOT_FOUND })
 		.layer(axum::middleware::from_fn(boundary))
 		.with_state(plane)
 }
