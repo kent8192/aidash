@@ -1064,6 +1064,124 @@ async fn sound_superset_producer_contract_and_future_suppression(
 		assert_sound_superset(&store, dep_run, true).await;
 	}
 
+	// 8. The Card Writer alone ends a Settle Wait, so no unread input wakes it.
+	let ready = encode(&RunState::Ready(ReadyState {}), &Default::default()).unwrap();
+	let mut parked = Vec::new();
+	for _ in 0..3 {
+		let (thread, task) = add_thread_task(&store, space, &node).await;
+		let run = insert_run(
+			&store,
+			thread,
+			task,
+			&node,
+			"READY",
+			"ACTIVE",
+			ready.clone(),
+			valid_ctx(false),
+			now,
+		)
+		.await;
+		parked.push(run);
+	}
+	let [settle_run, held_run, asking_run] = parked[..] else {
+		unreachable!("three Runs were inserted");
+	};
+	let settle = RunState::Waiting(Box::new(WaitingState::Settle {
+		request_id: Uuid::new_v4(),
+		resume: ResumeState::Ready(ReadyState {}),
+	}));
+	let input = async |run: Uuid, key: &str| {
+		sqlx::query("INSERT INTO run_inputs (run_id, tenant, sender, content, idempotency_key) VALUES ($1, 'acme', 'alice', 'input', $2)")
+			.bind(run)
+			.bind(key)
+			.execute(store.pool.fixture_driver())
+			.await
+			.unwrap();
+	};
+	set_wait(
+		&store,
+		settle_run,
+		encode(&settle, &Default::default()).unwrap(),
+	)
+	.await;
+	input(settle_run, "human:late:1").await;
+	settle_obligations(&store, settle_run).await;
+	assert_eq!(
+		wake_row(&store, settle_run).await,
+		("event_only".into(), None)
+	);
+	assert_sound_superset(&store, settle_run, false).await;
+
+	// 9. A profile hold lasts as long as the Run's own subscription to it waits.
+	let hold_id = Uuid::new_v4();
+	sqlx::query("INSERT INTO external_agent_profiles (id, tenant, scope_key, requester_subject, harness, state, updated_at) VALUES ($1, 'acme', 'scope', 'alice', 'codex', '{}'::jsonb, now())")
+		.bind(Uuid::new_v4())
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO external_agent_profile_waits (id, tenant, scope_key, hold_id, hold_generation, hold_kind, run_id, status, created_at) VALUES ($1, 'acme', 'scope', $2, 1, 'sign_in', $3, 'waiting', now())")
+		.bind(Uuid::new_v4())
+		.bind(hold_id)
+		.bind(held_run)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let hold = RunState::Waiting(Box::new(WaitingState::ProfileHold {
+		hold_id,
+		hold_generation: 1,
+		hold: aidash_domain::external_agent::ProfileHoldKind::SignIn,
+		resume: Box::new(ToolCallState::default()),
+	}));
+	set_wait(
+		&store,
+		held_run,
+		encode(&hold, &Default::default()).unwrap(),
+	)
+	.await;
+	settle_obligations(&store, held_run).await;
+	assert_eq!(
+		wake_row(&store, held_run).await,
+		("event_only".into(), None)
+	);
+	assert_sound_superset(&store, held_run, false).await;
+	sqlx::query("UPDATE external_agent_profile_waits SET status = 'ready' WHERE run_id = $1")
+		.bind(held_run)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	touch_run(&store, held_run).await;
+	assert_eq!(wake_row(&store, held_run).await.0, "immediate");
+	assert_sound_superset(&store, held_run, true).await;
+
+	// 10. A wait for the Conductor's reply ends with that reply and no other input.
+	let asking = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: future,
+		cursor: 1000,
+		resume: ResumeState::ToolCall(Box::new(ToolCallState {
+			included_input_seq: 0,
+			..Default::default()
+		})),
+	}));
+	let gate = RecoveryState {
+		conductor_request: Some(
+			aidash_domain::conductor_request::ConductorRequestGate::awaiting_decision(
+				aidash_domain::conductor_request::ConductorRequestId::mint(space, "asking"),
+			),
+		),
+		..Default::default()
+	};
+	set_wait(&store, asking_run, encode(&asking, &gate).unwrap()).await;
+	settle_obligations(&store, asking_run).await;
+	assert_sound_superset(&store, asking_run, false).await;
+	input(asking_run, "human:other:1").await;
+	assert_sound_superset(&store, asking_run, false).await;
+	input(
+		asking_run,
+		&format!("{}1", aidash_domain::run_input::CONDUCTOR_REPLY_PREFIX),
+	)
+	.await;
+	assert_sound_superset(&store, asking_run, true).await;
+
 	// Verify ReadOnlyTx itself enforces PostgreSQL READ ONLY (25006).
 	let mut ro = store.pool.begin_read_only(&scope).await.unwrap();
 	let err = ro
