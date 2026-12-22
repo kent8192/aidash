@@ -55,8 +55,12 @@ pub(crate) enum PilotReadOutcome {
 		/// Where the consumer read each file. `None` when it read none itself.
 		places: Option<ReadPlaces>,
 	},
-	/// A file the item handed over is confirmed absent (repairable, no taint).
-	MissingExpectedOutput(String),
+	/// A file the item handed over is absent (repairable, no taint).
+	MissingExpectedOutput {
+		detail: String,
+		/// Where the consumer looked for each file, as for a read.
+		places: Option<ReadPlaces>,
+	},
 	/// Nothing is known yet (never creates Deliverable Taint).
 	Unverifiable {
 		reason: UnverifiableReason,
@@ -74,8 +78,8 @@ pub(crate) enum Standing {
 	/// The consumer may read what is there, but a file is gone or replaced, or
 	/// lies at another place than the one that was read.
 	Changed,
-	/// Somebody is publishing into the Space of the result, so nothing about its
-	/// files is certain in this transaction.
+	/// Somebody is publishing into the Space of the result, or has since the read,
+	/// so nothing the read showed about its files is certain.
 	Busy,
 }
 
@@ -85,8 +89,8 @@ pub(crate) trait ConsumerReader: Send + Sync {
 	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome;
 	/// How the result stands for the consumer in the host's own transaction, after
 	/// a read at `places`. It stays so until that transaction ends. Asks the
-	/// database only: a Space Base that moved on counts as a change, and so does a
-	/// file that is now found elsewhere. The next read opens both outside the
+	/// database only: a Space Base that moved on counts as busy, and a file that is
+	/// now found elsewhere as a change. The next read opens both outside the
 	/// transaction.
 	async fn standing_in(
 		&self,
@@ -371,14 +375,19 @@ impl<'a> ConsumerRunReader<'a> {
 				detail: "The delivered result changed while the consumer read it.".into(),
 			});
 		}
+		let places = Some(read_places(
+			current.iter().map(|(_, place)| *place),
+			space_base.as_deref(),
+		)?);
 		// Changed content is a fact about a file and taints it. It outweighs a
 		// file that is gone, which a repair can still bring, and both outweigh
 		// one that is only late.
 		if mismatched.is_empty() {
 			if let Some(place) = missing {
-				return Ok(PilotReadOutcome::MissingExpectedOutput(format!(
-					"The consumer found no {place}."
-				)));
+				return Ok(PilotReadOutcome::MissingExpectedOutput {
+					detail: format!("The consumer found no {place}."),
+					places,
+				});
 			}
 			if let Some(place) = pending {
 				return Ok(PilotReadOutcome::Unverifiable {
@@ -397,10 +406,7 @@ impl<'a> ConsumerRunReader<'a> {
 				)?
 			},
 			mismatched,
-			places: Some(read_places(
-				current.iter().map(|(_, place)| *place),
-				space_base.as_deref(),
-			)?),
+			places,
 		})
 	}
 }
@@ -524,6 +530,12 @@ async fn standing_of(
 		Held::Free(space) => space,
 		Held::Busy => return Ok(Standing::Busy),
 	};
+	let base = space.as_ref().and_then(ThreadSpace::digest);
+	if let Some(read) = read.and_then(|read| read.space_base.as_ref())
+		&& base != Some(read.as_str())
+	{
+		return Ok(Standing::Busy);
+	}
 	let mut same = true;
 	let mut places = Vec::with_capacity(files.len());
 	for file in files {
@@ -540,7 +552,6 @@ async fn standing_of(
 		same &= there;
 		places.push(place);
 	}
-	let base = space.as_ref().and_then(ThreadSpace::digest);
 	let now = read_places(places, base)?;
 	Ok(if same && read == Some(&now) {
 		Standing::Unchanged

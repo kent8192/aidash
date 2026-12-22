@@ -640,7 +640,8 @@ enum Lost {
 	/// The result is no longer where the consumer read it, or goes to another
 	/// Run than the one that read it.
 	Changed,
-	/// Somebody is publishing into the Space of the result, so nobody can tell.
+	/// Somebody is publishing into the Space of the result, or has since the read,
+	/// so nobody can tell.
 	Busy,
 }
 
@@ -686,6 +687,24 @@ async fn lost_in(
 		Standing::Changed => Some(Lost::Changed),
 		Standing::Busy => Some(Lost::Busy),
 	})
+}
+
+/// Whether a publication into the Space of the result leaves it open that a file
+/// read at `places` is gone or has other content. Anything else that changed since
+/// the read leaves the fact as it is.
+async fn unsettled_in(
+	access: &mut Access,
+	sample: &Sample,
+	places: Option<&ReadPlaces>,
+	reader: &dyn ConsumerReader,
+) -> Result<Option<Lost>> {
+	let Consumer::Reads { run, .. } = &sample.consumer else {
+		return Ok(None);
+	};
+	let standing = reader
+		.standing_in(access.tx.native_mut(), sample, *run, places)
+		.await?;
+	Ok((standing == Standing::Busy).then_some(Lost::Busy))
 }
 
 /// The sample whose proof lets the waiting items of `queue` start.
@@ -851,9 +870,10 @@ async fn inspect(sample: &Sample, reader: &dyn ConsumerReader) -> PilotReadOutco
 				detail: "The pilot sample has no recorded result yet.".into(),
 			},
 		},
-		Consumer::Rejected { role } => PilotReadOutcome::MissingExpectedOutput(format!(
-			"The recipient {role:?} rejected the pilot result."
-		)),
+		Consumer::Rejected { role } => PilotReadOutcome::MissingExpectedOutput {
+			detail: format!("The recipient {role:?} rejected the pilot result."),
+			places: None,
+		},
 		Consumer::NotYet { reason, detail } => PilotReadOutcome::Unverifiable {
 			reason: *reason,
 			detail: (*detail).to_owned(),
@@ -864,11 +884,13 @@ async fn inspect(sample: &Sample, reader: &dyn ConsumerReader) -> PilotReadOutco
 struct Finding {
 	finding: CheckFinding,
 	mismatched: Vec<Mismatch>,
+	/// Where the consumer looked for each file. `None` when it looked itself for none.
+	places: Option<ReadPlaces>,
 	detail: String,
 }
 
 fn finding(sample: &Sample, outcome: PilotReadOutcome) -> Result<Finding> {
-	let (finding, mismatched, detail) = match outcome {
+	let (finding, mismatched, places, detail) = match outcome {
 		PilotReadOutcome::Read {
 			observed,
 			mismatched,
@@ -885,26 +907,30 @@ fn finding(sample: &Sample, outcome: PilotReadOutcome) -> Result<Finding> {
 					observed,
 					authority,
 					source,
-					places,
+					places: places.clone(),
 				},
 				mismatched,
+				places,
 				"The consumer read the pilot result.".to_owned(),
 			)
 		}
-		PilotReadOutcome::MissingExpectedOutput(detail) => (
+		PilotReadOutcome::MissingExpectedOutput { detail, places } => (
 			CheckFinding::Missing {
 				reason: NonEmptyReason::parse(detail.clone())?,
 			},
 			Vec::new(),
+			places,
 			detail,
 		),
 		PilotReadOutcome::Unverifiable { reason, detail } => {
-			(CheckFinding::Unverifiable { reason }, Vec::new(), detail)
+			let finding = CheckFinding::Unverifiable { reason };
+			(finding, Vec::new(), None, detail)
 		}
 	};
 	Ok(Finding {
 		finding,
 		mismatched,
+		places,
 		detail,
 	})
 }
@@ -948,19 +974,21 @@ async fn conclude_in(
 	if !state.state.queues.contains_key(queue) {
 		return Ok(PilotVerificationStepResult::Stale);
 	}
-	// The read took time, and a clearance needs what still holds here. A digest
-	// that differs stays a fact whoever may read it now, but not for another
-	// consumer: that one has to read for itself.
+	// The read took time, and a clearance needs what still holds here. A file that
+	// is gone or differs stays a fact whoever may read it now, but not for another
+	// consumer, which has to read for itself, and not while a publication may
+	// bring the file.
+	let places = found.places.as_ref();
 	let lost = match (&found.finding, &check.delivery) {
 		_ if consumer_of(state, check, sample.result.as_ref()) != sample.consumer => {
 			Some(Lost::Changed)
 		}
-		(
-			CheckFinding::Read {
-				observed, places, ..
-			},
-			Some(delivery),
-		) if *observed == delivery.digest => lost_in(access, at, sample, places.as_ref(), reader).await?,
+		(CheckFinding::Read { observed, .. }, Some(delivery)) if *observed == delivery.digest => {
+			lost_in(access, at, sample, places, reader).await?
+		}
+		(CheckFinding::Read { .. } | CheckFinding::Missing { .. }, _) => {
+			unsettled_in(access, sample, places, reader).await?
+		}
 		_ => None,
 	};
 	// Nothing is known about what is there now, which the next check finds out.
@@ -987,7 +1015,7 @@ async fn conclude_in(
 		Some(Lost::Busy) => {
 			replaced = unknown(
 				UnverifiableReason::PublicationPending,
-				"Another Run is publishing into the Space of the delivered result.",
+				"The Space of the delivered result was published into during the check.",
 			)?;
 			&replaced
 		}

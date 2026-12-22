@@ -766,6 +766,7 @@ struct Scripted<'a> {
 enum Answer {
 	Same,
 	Changed,
+	Missing,
 	NotPermittedYet,
 }
 
@@ -814,6 +815,10 @@ impl ConsumerReader for Scripted<'_> {
 			Answer::Changed => PilotReadOutcome::Read {
 				observed: Sha256Digest::parse(&"c".repeat(64)).unwrap(),
 				mismatched: Vec::new(),
+				places: None,
+			},
+			Answer::Missing => PilotReadOutcome::MissingExpectedOutput {
+				detail: "The consumer found no file.".into(),
 				places: None,
 			},
 			Answer::NotPermittedYet => PilotReadOutcome::Unverifiable {
@@ -1303,20 +1308,23 @@ fn a_proof_ends_with_the_run_that_read_it(#[from(database)] database: DatabaseFu
 }
 
 /// A result that changes during every read never proves anything, and neither does
-/// one whose Space is busy after every read. Somebody decides once the first
-/// deadline has passed.
+/// one whose Space is busy after every read. A file that is missing or different
+/// then is no failure yet. Somebody decides once the first deadline has passed.
 #[rstest]
-#[case::moved(true)]
-#[case::busy(false)]
+#[case::moved(true, Answer::Same)]
+#[case::busy(false, Answer::Same)]
+#[case::busy_and_missing(false, Answer::Missing)]
+#[case::busy_and_different(false, Answer::Changed)]
 fn changes_during_every_read_keep_the_first_deadline(
 	#[from(database)] database: DatabaseFuture,
 	#[case] moves: bool,
+	#[case] answer: Answer,
 ) {
 	on_deep_stack(database, move |database| async move {
 		let card = PilotCard::new(&database, "pilot-moving", 15).await;
 		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
 		card.finish(1, &[file]).await;
-		let reader = scripted(Answer::Same);
+		let reader = scripted(answer);
 		reader.moves.store(moves, Ordering::SeqCst);
 		reader.busy.store(!moves, Ordering::SeqCst);
 		let start = Utc::now();
@@ -1334,6 +1342,8 @@ fn changes_during_every_read_keep_the_first_deadline(
 			deadlines.insert(deadline_at.unwrap());
 		}
 		assert_eq!(deadlines.len(), 1);
+		assert!(card.tainted().await.is_empty());
+		assert_eq!(card.gate().await.repair_attempts_used(), Some(0));
 		card.step(start + Duration::seconds(901), &reader).await;
 		assert!(matches!(
 			card.gate().await.verification(),
@@ -1641,7 +1651,8 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 		let mut tx = card.env.begin().await;
 		for (proof, standing) in [
 			(from(&places[0], Some(&read)), Standing::Unchanged),
-			(from(&places[0], Some(&"b".repeat(64))), Standing::Changed),
+			// Its content may have come or gone with the publication.
+			(from(&places[0], Some(&"b".repeat(64))), Standing::Busy),
 			(from(&places[0], None), Standing::Changed),
 			// The consumer read a copy it can no longer reach. The same version of
 			// the Base says nothing about the file that lies there.
@@ -1789,7 +1800,7 @@ fn a_space_base_that_moves_between_two_files_is_read_as_one_version(
 		assert_eq!(read.digest(), Some(before.as_str()));
 
 		let mut tx = card.env.begin().await;
-		for (digest, standing) in [(before, Standing::Changed), (after, Standing::Unchanged)] {
+		for (digest, standing) in [(before, Standing::Busy), (after, Standing::Unchanged)] {
 			let proof =
 				reader::read_places(files.iter().map(|file| file.places.first()), Some(&digest))
 					.unwrap();
