@@ -1,6 +1,9 @@
 //! Home-owned bounded engine jobs. Claims, attempts and outcomes survive process cuts.
 //! Inputs contain exact evidence identities, never a second copy of memory bodies.
-use super::{access::Lease, native_memory as repository, units};
+use super::{
+	access::Lease, memory_documents::phase2, memory_lookup::Authority, native_memory as repository,
+	units,
+};
 use crate::{
 	Error, Result,
 	apps::knowledge::services::memory_learning::{self, DutyPin, LearningStage},
@@ -835,7 +838,7 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 /// A conflict found after the job left its first transaction: rows it read
 /// there changed while it was away from the database (ADR 0224). The next
 /// attempt reads them again and replays any recorded model answer.
-const CHANGED_DURING_CALL: &str = "memory_sources_changed_during_call";
+pub(crate) const CHANGED_DURING_CALL: &str = "memory_sources_changed_during_call";
 
 /// A claimed job's way into the database around its provider calls
 /// (ADR 0224). The read transaction takes the Thread's shared lock first
@@ -1027,6 +1030,39 @@ async fn observation_change(
 		},
 		_ => return Err(Error::Conflict("observation was deleted".into())),
 	}))
+}
+
+/// Topic hints that the subjects of this job may still read. The models remember
+/// what the hints rest on, for [`require_hints`] and for a later attempt.
+async fn topic_hints(
+	lease: &mut Lease<'_>,
+	models: &crate::semantic::services::memory_models::Models,
+	tenant: &str,
+	target: &aidash_domain::memory::documents::MemoryScope,
+) -> Result<Vec<aidash_domain::memory::dreaming::TopicHint>> {
+	let subjects = lease.access().ok_or(Error::Forbidden)?.subjects.clone();
+	let hints = phase2::scope_topic_hints(lease.tx(), tenant, target, &subjects).await?;
+	models.offer_hints(phase2::Audience::new(target, &subjects), hints.sources);
+	Ok(hints.topics)
+}
+
+/// Refuse to write anything from an answer that saw a topic hint whose source was
+/// withdrawn in the meantime. A withdrawal that comes later waits for the caller's
+/// transaction. The next attempt asks the model again, without that hint.
+async fn require_hints(
+	lease: &mut Lease<'_>,
+	models: &crate::semantic::services::memory_models::Models,
+) -> Result<()> {
+	let Some((audience, seen)) = models.hints_seen() else {
+		return Ok(());
+	};
+	let seen: Vec<_> = seen.into_iter().collect();
+	let authority = Authority::load(lease.tx(), &models.bank.tenant, &seen, true).await?;
+	if audience.may_read(&authority, &seen) {
+		Ok(())
+	} else {
+		Err(Error::Conflict(CHANGED_DURING_CALL.into()))
+	}
 }
 
 async fn execute(
@@ -1283,13 +1319,27 @@ async fn execute(
 					if !policy.learn_from_runs {
 						return Err(Error::Forbidden);
 					}
+					let hints = if let Some(source) = input.checked_episode(scope.lease, bank).await?
+					{
+						topic_hints(scope.lease, &models, &bank.tenant, &source.origin.scope)
+							.await?
+					} else {
+						Vec::new()
+					};
 					let result =
-						closing::learn(&mut scope, bank, duty, *run, *revision, ranges).await?;
+						closing::learn(&mut scope, bank, duty, *run, *revision, ranges, &hints)
+							.await?;
 					dropped = usize::from(result.incomplete);
 					scope.writing().await?;
 					if let Some(source) = input.checked_episode(scope.lease, bank).await? {
 						source
-							.publish(scope.lease, bank, result, 0, 1, &Default::default())
+							.publish(
+								scope.lease,
+								&models,
+								result,
+								(0, 1),
+								&Default::default(),
+							)
 							.await?;
 					}
 					super::closing_prefixes::discard(&mut **scope.lease.tx(), *run).await?;
@@ -1323,6 +1373,14 @@ async fn execute(
 					} else {
 						Default::default()
 					};
+					let hints = if let Some(episode) =
+						input.checked_episode(scope.lease, bank).await?
+					{
+						topic_hints(scope.lease, &models, &bank.tenant, &episode.origin.scope)
+							.await?
+					} else {
+						Vec::new()
+					};
 					match (text, partition) {
 						(Some(text), Some(partition)) => {
 							let parts = partition.parts(text)?;
@@ -1330,16 +1388,21 @@ async fn execute(
 								Error::Conflict("versioned memory source part changed".into())
 							})?;
 							let learned = engine
-								.learn_versioned_source(&mut scope, bank, source, text)
+								.learn_versioned_source_with_hints(
+									&mut scope, bank, source, text, &hints,
+								)
 								.await?;
 							dropped = learned.dropped;
 							result.merge(learned.facts, dropped > 0);
+							result.merge_meta(learned.topic_slug, learned.title, learned.summary);
 						}
 						(None, None) if *part == 0 => {}
 						_ => return Err(Error::Conflict("versioned memory source changed".into())),
 					}
 					scope.writing().await?;
-					if let Some(episode) = input.checked_episode(scope.lease, bank).await? {
+					let authorized = if let Some(episode) =
+						input.checked_episode(scope.lease, bank).await?
+					{
 						units::current(
 							scope.lease,
 							bank.thread,
@@ -1350,13 +1413,20 @@ async fn execute(
 						episode
 							.publish(
 								scope.lease,
-								bank,
+								&models,
 								result,
-								*part,
-								partition.as_ref().map_or(1, OffloadVersion::part_count),
+								(
+									*part,
+									partition.as_ref().map_or(1, OffloadVersion::part_count),
+								),
 								&rationale,
 							)
-							.await?;
+							.await?
+					} else {
+						std::collections::BTreeMap::from([(*part, result.facts)])
+					};
+					for (part, facts) in authorized {
+						scope.store_source_facts(source, part, &facts).await?;
 					}
 				}
 				Input::Observation { source, .. } | Input::ManagedObservation { source, .. } => {

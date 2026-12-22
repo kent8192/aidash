@@ -487,9 +487,39 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 
 	// Deterministic Unshare of Node A grant revokes Node A + secondary episode,
 	// while keeping Personal original and Node B completely intact!
-	let unshared = unshare(&f.store, f.alice.clone(), promoted_a.grant_id)
+	// A reader locks the source before the grant. While the Unshare waits for
+	// the source it must not hold the grant, or the two would block each other.
+	let mut reader = f.driver().begin().await.unwrap();
+	let pid: i32 =
+		sqlx::query_scalar("SELECT pg_backend_pid() FROM memory_sources WHERE id=$1 FOR SHARE")
+			.bind(promoted_a.source_id)
+			.fetch_one(&mut *reader)
+			.await
+			.unwrap();
+	let unsharing = {
+		let (store, alice, grant) = (f.store.clone(), f.alice.clone(), promoted_a.grant_id);
+		tokio::spawn(async move { unshare(&store, alice, grant).await })
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		while sqlx::query("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))")
+			.bind(pid)
+			.fetch_optional(f.driver())
+			.await
+			.unwrap()
+			.is_none()
+		{
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("the Unshare waits for the source");
+	sqlx::query("SELECT 1 FROM memory_sharing_grants WHERE id=$1 FOR SHARE NOWAIT")
+		.bind(promoted_a.grant_id)
+		.execute(&mut *reader)
 		.await
-		.unwrap();
+		.expect("the grant is free until the source is locked");
+	reader.rollback().await.unwrap();
+	let unshared = unsharing.await.unwrap().unwrap();
 	assert_eq!(unshared.grant_id, promoted_a.grant_id);
 	assert_eq!(unshared.rebuild_status, "completed");
 

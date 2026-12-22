@@ -3,6 +3,7 @@ use crate::Result;
 use aidash_domain::{memory::*, registry::EntityRef};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub mod objects;
@@ -19,7 +20,12 @@ pub trait MemoryRecovery: Send + Sync {
 		None
 	}
 	fn require_serving(&self) -> Result<()>;
-	fn withdrawals(&self, source: Uuid) -> Result<Vec<documents::SourceRevocationKind>>;
+	/// The withdrawals of each of these sources, in their order, from one read of
+	/// the ledger. A source without any has an empty list.
+	fn withdrawals(
+		&self,
+		sources: &BTreeSet<Uuid>,
+	) -> Result<BTreeMap<Uuid, Vec<documents::SourceRevocationKind>>>;
 	async fn withdraw(
 		&self,
 		source: Uuid,
@@ -260,6 +266,22 @@ pub trait MemoryModels: Send + Sync {
 		bounds: &Bounds,
 		allowance: Allowance,
 	) -> Result<Produced<extraction::Extraction>>;
+	/// Extract facts with bounded existing `(slug, title)` topic hints from the
+	/// target scope's current `INDEX.md` (ADR 0242). Hints are grouping keys only.
+	async fn extract_with_hints(
+		&self,
+		model: &EntityRef,
+		text: &str,
+		evidence: &[Evidence],
+		mode: extraction::Mode,
+		bounds: &Bounds,
+		hints: &[aidash_domain::memory::dreaming::TopicHint],
+		allowance: Allowance,
+	) -> Result<Produced<extraction::Extraction>> {
+		let _ = hints;
+		self.extract(model, text, evidence, mode, bounds, allowance)
+			.await
+	}
 	async fn derive(
 		&self,
 		model: &EntityRef,

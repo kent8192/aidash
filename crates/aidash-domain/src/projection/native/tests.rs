@@ -355,6 +355,7 @@ fn delivered_evidence_leaves_out_offloaded_items() {
 fn run_start_memory_is_projected_as_data() {
 	let context = context(vec![ContextEvent::MemoryRecall {
 		sources: vec![],
+		documents: vec![],
 		content: Some(json!({"facts":["prior fact"]})),
 		legacy_unavailable: Default::default(),
 	}]);

@@ -65,6 +65,17 @@ impl Home {
 		)
 		.await
 	}
+	pub(crate) async fn forward_memory_amend(
+		&self,
+		key: &str,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		self.command(
+			"memory_amend",
+			json!({"run_id":self.run.id,"key":key,"edit":edit}),
+		)
+		.await
+	}
 	/// `memory_mutate`: the Home writes only this Agent's participant bank.
 	pub(crate) async fn forward_memory_mutate(
 		&self,

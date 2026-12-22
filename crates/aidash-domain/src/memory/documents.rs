@@ -1,9 +1,12 @@
-//! Document identity and Run-start index budgets (ADR 0241 and 0218).
+//! Document identity and Run-start index byte/line budgets (ADR 0241, 0242, 0245).
 use crate::{Error, Result, nodes::NodeName};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Unified top-level `Memory Index` virtual path for every Memory Scope (ADR 0241).
+pub const INDEX_PATH: &str = "INDEX.md";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryScope {
 	Personal(PersonalOwner),
@@ -11,7 +14,7 @@ pub enum MemoryScope {
 	Tenant,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PersonalOwner {
 	Subject(String),
@@ -23,6 +26,17 @@ pub enum PersonalOwner {
 		home_node: String,
 		participant: String,
 	},
+}
+
+impl PersonalOwner {
+	/// Stable non-negative generation derived from a Duty's own Thread UUID.
+	/// Handover keeps the Thread UUID (ADR 0142); deleting and replacing it
+	/// assigns a new UUID and rotates the partition (ADR 0145).
+	pub fn duty_thread_generation(thread: Uuid) -> i64 {
+		use sha2::{Digest, Sha256};
+		let bytes = Sha256::digest(thread.as_bytes());
+		i64::from_be_bytes(bytes[..8].try_into().expect("digest prefix")) & i64::MAX
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,46 +107,100 @@ pub enum SourceRevocationKind {
 	Erasure,
 }
 
-/// Per-scope token ceilings in delivery order.
+/// Deterministic UTF-8 byte and line quota for one scope or aggregate ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScopeQuota {
+	pub bytes: usize,
+	pub lines: usize,
+}
+
+/// Per-scope baseline byte/line quotas in delivery order (Tenant -> Node -> Personal).
+/// Unused headroom is redistributed in priority order up to the L0 total ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexAllocation {
-	pub tenant: usize,
-	pub node: usize,
-	pub personal: usize,
+	pub tenant: ScopeQuota,
+	pub node: ScopeQuota,
+	pub personal: ScopeQuota,
 }
 
 impl Default for IndexAllocation {
 	fn default() -> Self {
 		Self {
-			tenant: 600,
-			node: 500,
-			personal: 400,
+			tenant: ScopeQuota {
+				bytes: 22 * 1024,
+				lines: 160,
+			},
+			node: ScopeQuota {
+				bytes: 20 * 1024,
+				lines: 150,
+			},
+			personal: ScopeQuota {
+				bytes: 18 * 1024,
+				lines: 140,
+			},
 		}
 	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexBudget {
-	/// Prefix lengths in Tenant, Node, Personal order. Zero demand skips a scope.
-	pub tokens: [usize; 3],
+	/// Granted byte/line budgets in Tenant, Node, Personal order.
+	pub scopes: [ScopeQuota; 3],
 	pub truncated: bool,
 }
 
-impl IndexAllocation {
-	pub const MAX_TOKENS: usize = 1500;
+fn allocate_axis(
+	requested: [usize; 3],
+	bases: [usize; 3],
+	max_scope: usize,
+	max_total: usize,
+) -> ([usize; 3], bool) {
+	let mut left = max_total;
+	let mut granted = [0usize; 3];
+	for i in 0..3 {
+		let take = requested[i].min(bases[i]).min(max_scope).min(left);
+		granted[i] = take;
+		left -= take;
+	}
+	for i in 0..3 {
+		let cap = requested[i].min(max_scope);
+		let extra = cap.saturating_sub(granted[i]).min(left);
+		granted[i] += extra;
+		left -= extra;
+	}
+	(granted, granted != requested)
+}
 
-	/// Allocate prefixes in priority order, equivalently cutting Personal first.
-	pub fn allocate(self, requested: [usize; 3]) -> IndexBudget {
-		let mut left = Self::MAX_TOKENS;
-		let caps = [self.tenant, self.node, self.personal];
-		let tokens = std::array::from_fn(|i| {
-			let take = requested[i].min(caps[i]).min(left);
-			left -= take;
-			take
-		});
+impl IndexAllocation {
+	/// Aggregate L0 ceiling across eligible scopes: 60 KiB and 450 lines (ADR 0241 / ADR 0245).
+	pub const MAX_BYTES: usize = 60 * 1024;
+	pub const MAX_LINES: usize = 450;
+	/// Per-scope ceiling matching Claude Code's `MEMORY.md` cap: 25 KiB and 200 lines.
+	pub const MAX_SCOPE_BYTES: usize = 25 * 1024;
+	pub const MAX_SCOPE_LINES: usize = 200;
+
+	/// Allocate byte and line ceilings in Tenant -> Node -> Personal priority order,
+	/// redistributing unused headroom from empty or smaller scopes up to each
+	/// scope's 25 KiB / 200-line cap and the 60 KiB / 450-line total ceiling.
+	pub fn allocate(self, requested: [ScopeQuota; 3]) -> IndexBudget {
+		let (bytes, bytes_truncated) = allocate_axis(
+			requested.map(|q| q.bytes),
+			[self.tenant.bytes, self.node.bytes, self.personal.bytes],
+			Self::MAX_SCOPE_BYTES,
+			Self::MAX_BYTES,
+		);
+		let (lines, lines_truncated) = allocate_axis(
+			requested.map(|q| q.lines),
+			[self.tenant.lines, self.node.lines, self.personal.lines],
+			Self::MAX_SCOPE_LINES,
+			Self::MAX_LINES,
+		);
 		IndexBudget {
-			tokens,
-			truncated: tokens != requested,
+			scopes: std::array::from_fn(|i| ScopeQuota {
+				bytes: bytes[i],
+				lines: lines[i],
+			}),
+			truncated: bytes_truncated || lines_truncated,
 		}
 	}
 }
@@ -186,24 +254,73 @@ mod tests {
 	}
 
 	#[test]
-	fn budgets_preserve_prefixes_and_never_overflow() {
-		let max = usize::MAX;
+	fn budgets_redistribute_unused_headroom_within_per_scope_and_total_ceilings() {
+		let max = ScopeQuota {
+			bytes: usize::MAX,
+			lines: usize::MAX,
+		};
+		let zero = ScopeQuota::default();
 		let defaults = IndexAllocation::default();
+
+		// All three scopes competing: baseline 22/20/18 KiB and 160/150/140 lines (total 60 KiB / 450 lines).
 		assert_eq!(
-			defaults.allocate([max; 3]),
+			defaults.allocate([max, max, max]),
 			IndexBudget {
-				tokens: [600, 500, 400],
-				truncated: true
+				scopes: [defaults.tenant, defaults.node, defaults.personal],
+				truncated: true,
 			}
 		);
-		assert!(!defaults.allocate([600, 500, 0]).truncated);
-		let wide = IndexAllocation {
-			tenant: max,
-			node: max,
-			personal: max,
+
+		// Personal-only Run receives up to the 25 KiB / 200-line per-scope ceiling via redistribution.
+		assert_eq!(
+			defaults.allocate([zero, zero, max]),
+			IndexBudget {
+				scopes: [
+					zero,
+					zero,
+					ScopeQuota {
+						bytes: IndexAllocation::MAX_SCOPE_BYTES,
+						lines: IndexAllocation::MAX_SCOPE_LINES,
+					}
+				],
+				truncated: true,
+			}
+		);
+
+		// Small Tenant + full-scope Personal fit without truncation.
+		let small_tenant = ScopeQuota {
+			bytes: 4_000,
+			lines: 30,
 		};
-		assert_eq!(wide.allocate([700, 600, 400]).tokens, [700, 600, 200]);
-		assert_eq!(wide.allocate([700, max, 400]).tokens, [700, 800, 0]);
-		assert_eq!(wide.allocate([max; 3]).tokens, [1500, 0, 0]);
+		let full_personal = ScopeQuota {
+			bytes: IndexAllocation::MAX_SCOPE_BYTES,
+			lines: IndexAllocation::MAX_SCOPE_LINES,
+		};
+		assert_eq!(
+			defaults.allocate([small_tenant, zero, full_personal]),
+			IndexBudget {
+				scopes: [small_tenant, zero, full_personal],
+				truncated: false,
+			}
+		);
+
+		// Tenant + Node both expand up to 25 KiB / 200 lines when Personal is absent (50 KiB / 400 lines total <= 60 KiB / 450 lines).
+		let budget = defaults.allocate([max, max, zero]);
+		assert!(budget.truncated);
+		assert_eq!(
+			budget.scopes[0],
+			ScopeQuota {
+				bytes: IndexAllocation::MAX_SCOPE_BYTES,
+				lines: IndexAllocation::MAX_SCOPE_LINES,
+			}
+		);
+		assert_eq!(
+			budget.scopes[1],
+			ScopeQuota {
+				bytes: IndexAllocation::MAX_SCOPE_BYTES,
+				lines: IndexAllocation::MAX_SCOPE_LINES,
+			}
+		);
+		assert_eq!(budget.scopes[2], zero);
 	}
 }

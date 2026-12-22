@@ -62,6 +62,7 @@ pub async fn start_conducted_handoff(
 				use_: aidash_domain::threads::playbooks::PlaybookUse::AsWritten,
 			},
 			scratch_space_id: None,
+			share_intended: false,
 		},
 	)
 	.await
