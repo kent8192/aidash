@@ -558,6 +558,13 @@ pub(crate) fn open() -> usize {
 	counted::open()
 }
 
+/// How many times this task opened a transaction beside one it held, outside
+/// the audit protocol of ADR 0220, for tests.
+#[cfg(test)]
+pub(crate) fn nested() -> usize {
+	counted::nested()
+}
+
 #[cfg(any(debug_assertions, test))]
 mod counted {
 	use std::collections::{HashMap, HashSet};
@@ -570,6 +577,8 @@ mod counted {
 	}
 
 	static OPEN: LazyLock<Mutex<HashMap<Key, usize>>> = LazyLock::new(Default::default);
+	#[cfg(test)]
+	static NESTED: LazyLock<Mutex<HashMap<Key, usize>>> = LazyLock::new(Default::default);
 	/// Backtraces already warned about. A disabled backtrace prints the same
 	/// text every time, so without `RUST_LIB_BACKTRACE=1` one warning stands
 	/// for all of them.
@@ -599,10 +608,29 @@ mod counted {
 			*count += 1;
 			*count
 		};
-		if held > 1 {
+		// An audit row must outlive a rollback of its caller, so ADR 0220 gives
+		// it a transaction of its own.
+		if held > 1 && !crate::database::native::ownership::auditing() {
+			#[cfg(test)]
+			{
+				let mut nested = NESTED
+					.lock()
+					.unwrap_or_else(|poisoned| poisoned.into_inner());
+				*nested.entry(key).or_default() += 1;
+			}
 			second(held);
 		}
 		Some(key)
+	}
+
+	#[cfg(test)]
+	pub(super) fn nested() -> usize {
+		NESTED
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.get(&current())
+			.copied()
+			.unwrap_or(0)
 	}
 
 	pub(super) fn leave(key: Key) {

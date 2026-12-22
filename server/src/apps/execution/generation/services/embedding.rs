@@ -3,6 +3,7 @@ use crate::{
 	Result, authorization::access::PinnedAuthority, semantic::EmbeddingConfig, store::Store,
 };
 use aidash_application::{OutsideTx, generation::embedding as application};
+use aidash_domain::semantic::EmbeddingInput;
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -21,7 +22,7 @@ pub(crate) fn reserve_many<'a>(
 	tenancy: aidash_application::tenancy::TenancyScope,
 	thread: Uuid,
 	config: &'a EmbeddingConfig,
-	text: &'a str,
+	input: EmbeddingInput<'a>,
 	origin: Origin,
 	optional: bool,
 ) -> BoxFuture<'a, Result<Option<Reservation>>> {
@@ -37,7 +38,7 @@ pub(crate) fn reserve_many<'a>(
 				store, tenancy,
 			)),
 			thread,
-			aidash_domain::semantic::EmbeddingInput::Text(text),
+			input,
 			origin,
 		)
 		.await

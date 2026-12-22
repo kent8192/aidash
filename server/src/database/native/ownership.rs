@@ -30,6 +30,13 @@ pub(in crate::database) fn independent() -> reinhardt::db::backends::error::Resu
 	}
 }
 
+/// Whether the transaction being opened is an independent audit.
+#[cfg(any(debug_assertions, test))]
+pub(in crate::database) fn auditing() -> bool {
+	USE.try_with(|mode| matches!(mode, Use::Audit))
+		.unwrap_or(false)
+}
+
 pub(crate) async fn borrowed<F: Future>(work: F) -> F::Output {
 	USE.scope(Use::Borrowed, work).await
 }

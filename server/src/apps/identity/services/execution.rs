@@ -100,12 +100,12 @@ pub(in crate::apps::identity) async fn reopen_slot(
 	run: Option<&Run>,
 ) -> Result<()> {
 	if !slot.is_active() {
-		let identity = slot.identity().clone();
-		let node = slot.snapshot_meta().node;
-		let mut fresh = Access::begin(store, &identity).await?;
-		if let Some(node) = node {
-			fresh.node = Some(node);
-		}
+		let mut fresh = match run {
+			// The refresh below takes every lock and rechecks the sign-in, once.
+			Some(_) => Access::begin_unproven(store, slot.identity()).await?,
+			None => Access::begin(store, slot.identity()).await?,
+		};
+		slot.snapshot_meta().restore_node(&mut fresh);
 		slot.install(fresh);
 	}
 	let Some(run) = run else {
@@ -485,6 +485,13 @@ impl AuthorityMeta {
 
 	pub(crate) fn tenancy(&self) -> Result<aidash_application::tenancy::TenancyScope> {
 		self.identity.tenancy()
+	}
+
+	/// Let `fresh` act on the same Node, by its name and its address.
+	pub(crate) fn restore_node(&self, fresh: &mut Access) {
+		if let Some(node) = &self.node {
+			fresh.set_node(node.clone());
+		}
 	}
 }
 

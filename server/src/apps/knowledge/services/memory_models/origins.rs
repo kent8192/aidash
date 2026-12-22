@@ -338,7 +338,7 @@ impl Models {
 				aidash_application::tenancy::TenancyScope::tenant(&self.bank.tenant)?,
 				self.bank.thread,
 				config,
-				text,
+				aidash_domain::semantic::EmbeddingInput::Text(text),
 				origin,
 				optional,
 			)

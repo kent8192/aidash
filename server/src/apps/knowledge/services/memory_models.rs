@@ -589,6 +589,19 @@ impl Models {
 		}
 	}
 
+	/// Return the outcome of a step between admission and dispatch, releasing
+	/// the reservation when that step refused the call. An unconfirmed rollback
+	/// still owns its transaction, so nothing else may be recorded on this path.
+	async fn before_dispatch<T>(&self, reservation: &Reservation, step: Result<T>) -> Result<T> {
+		if step
+			.as_ref()
+			.is_err_and(|error| !native::is_unconfirmed_disposal(error))
+		{
+			self.release_reserved(reservation).await?;
+		}
+		step
+	}
+
 	/// Release the reservation for a call rejected before provider dispatch.
 	async fn release_reserved(&self, reservation: &Reservation) -> Result<()> {
 		let mut tx = self
@@ -1227,7 +1240,8 @@ impl Models {
 				Ok((owner, charge))
 			})
 			.await?;
-		let attribution = self.model_attribution(outside, reservation.id).await?;
+		let attribution = self.model_attribution(outside, reservation.id).await;
+		let attribution = self.before_dispatch(&reservation, attribution).await?;
 		let remote = if let Some(origin) = &self.remote {
 			Some(
 				super::remote_memory_models::reserve(self, origin, reference, reservation.id)
@@ -1283,8 +1297,9 @@ impl Models {
 			Some(role),
 		)
 		.await;
-		let response = tokio::time::timeout(
+		let response = outside.deadline(
 			std::time::Duration::from_secs(u64::from(self.policy.bounds.max_call_seconds)),
+			).run(
 			observation.infer(
 				outside,
 				&self.store,
@@ -1483,16 +1498,10 @@ impl Models {
 		let local = if self.remote.is_none()
 			&& let Some(origin) = self.embedding_origin
 		{
-			match self
+			let reserved = self
 				.reserve_embedding(outside, config, text, origin, optional)
-				.await
-			{
-				Err(Error::SemanticUnavailable) if optional => {
-					self.release_reserved(&reservation).await?;
-					return Err(Error::SemanticUnavailable);
-				}
-				result => result?,
-			}
+				.await;
+			self.before_dispatch(&reservation, reserved).await?
 		} else {
 			None
 		};
@@ -1516,8 +1525,9 @@ impl Models {
 			}),
 		);
 		transport.embedding.dispatch = self.embedding_dispatch.clone();
-		let output = tokio::time::timeout(
+		let output = outside.deadline(
 			std::time::Duration::from_secs(u64::from(self.policy.bounds.max_call_seconds)),
+			).run(
 			transport.embed(
 				outside,
 				config,

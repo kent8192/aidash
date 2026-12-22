@@ -531,6 +531,9 @@ pub(crate) struct Access {
 	pub audit: bool,
 	pub context: Value,
 	pub inherited_lease: bool,
+	/// The lease this authority inherited has ended. The lease still confines the
+	/// catalog, but its locks are gone, so this authority takes its own.
+	lease_ended: bool,
 	pub approved_catalog: std::collections::BTreeSet<(String, String)>,
 	pub cached_runs: std::collections::BTreeMap<(Uuid, Uuid), bool>,
 	pub cached_humans: std::collections::BTreeMap<Uuid, bool>,
@@ -663,6 +666,14 @@ impl Drop for Rechecking<'_> {
 	fn drop(&mut self) {
 		self.access.recheck_owner = self.previous.take();
 	}
+}
+
+/// When a new authority transaction proves its identity.
+pub(crate) enum Proof {
+	/// Lock the policy, the credential and the session as it opens.
+	Now { exclusive: bool },
+	/// Leave every lock to [`Access::refresh_execution`], which follows at once.
+	AtRefresh,
 }
 
 impl Access {
@@ -1201,6 +1212,23 @@ impl Access {
 		Ok(access)
 	}
 
+	/// A new transaction for `identity` that proves nothing yet: it holds no
+	/// policy or credential lock, and its empty policy allows nothing.
+	/// [`Self::refresh_execution`] takes the locks and loads the policy.
+	pub(in crate::apps::identity) async fn begin_unproven(
+		store: &Store,
+		identity: &SubjectIdentity,
+	) -> Result<Self> {
+		Self::begin_on(
+			&store.pool,
+			store.deployment.as_str(),
+			Some(Self::wire_for(store, false)),
+			identity,
+			Proof::AtRefresh,
+		)
+		.await
+	}
+
 	pub async fn begin_exclusive(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
 		Self::begin_with_lock(store, identity, true).await
 	}
@@ -1256,7 +1284,7 @@ impl Access {
 			store.deployment.as_str(),
 			Some(Self::wire_for(store, exclusive)),
 			identity,
-			exclusive,
+			Proof::Now { exclusive },
 		)
 		.await
 	}
@@ -1319,13 +1347,28 @@ impl Access {
 		node: &str,
 		wire: Option<crate::apps::federation::remote::services::wire::Wire>,
 		identity: &SubjectIdentity,
-		exclusive: bool,
+		proof: Proof,
 	) -> Result<Self> {
-		identity.check_binding(pool).await?;
+		if matches!(proof, Proof::Now { .. }) {
+			identity.check_binding(pool).await?;
+		}
 		let mut tx = pool.begin(&identity.tenancy()?).await?;
-		let snapshot = match identity.lock_with_mode(&mut tx, exclusive).await {
-			Ok(snapshot) => snapshot,
-			Err(error) => return Err(tx.abandon(error).await),
+		let snapshot = match proof {
+			Proof::Now { exclusive } => match identity.lock_with_mode(&mut tx, exclusive).await {
+				Ok(snapshot) => snapshot,
+				Err(error) => return Err(tx.abandon(error).await),
+			},
+			Proof::AtRefresh => PolicySnapshot {
+				revision: 0,
+				bundle: PolicyBundle {
+					evaluation_chain: None,
+					tenant: identity.tenant.clone(),
+					subjects: Default::default(),
+					groups: Default::default(),
+					roles: Default::default(),
+					policies: vec![],
+				},
+			},
 		};
 		Ok(Self::from_transaction(
 			tx, pool, node, wire, identity, snapshot,
@@ -1381,6 +1424,7 @@ impl Access {
 			audit: true,
 			context: json!({}),
 			inherited_lease: false,
+			lease_ended: false,
 			approved_catalog: Default::default(),
 			cached_runs: Default::default(),
 			cached_humans: Default::default(),
@@ -1638,6 +1682,7 @@ impl Access {
 			audit: true,
 			context: lease.context.clone(),
 			inherited_lease,
+			lease_ended: lease.lease_ended,
 			approved_catalog: lease.approved_catalog.clone(),
 			cached_runs: Default::default(),
 			cached_humans: Default::default(),
@@ -1708,6 +1753,7 @@ impl Access {
 		self.audit = true;
 		self.context = json!({});
 		self.inherited_lease = false;
+		self.lease_ended = false;
 		self.approved_catalog.clear();
 		self.cached_runs.clear();
 		self.cached_humans.clear();
@@ -1735,6 +1781,12 @@ impl Access {
 			&id.to_string(),
 			attributes,
 		)
+	}
+
+	/// Whether a live outer lease holds the catalog and distribution locks that
+	/// this authority relies on.
+	pub(crate) fn lease_holds_locks(&self) -> bool {
+		self.inherited_lease && !self.lease_ended
 	}
 
 	pub(crate) fn posture(&self) -> Posture {

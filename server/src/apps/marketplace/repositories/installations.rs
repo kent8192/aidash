@@ -32,7 +32,7 @@ pub(crate) struct NativeStaging<'a> {
 impl<Events: Send> InstallationRead for NativeDefinitions<'_, Events> {
 	async fn installation_lease(&mut self) -> aidash_application::Result<()> {
 		// Inherited transactions already hold the outer distribution lease.
-		if !self.access.inherited_lease {
+		if !self.access.lease_holds_locks() {
 			crate::apps::marketplace::services::storage::lock(&mut self.access.tx, false).await?;
 		}
 		Ok(())

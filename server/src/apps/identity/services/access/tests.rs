@@ -227,6 +227,7 @@ fn access() -> Access {
 		audit: false,
 		context: json!({}),
 		inherited_lease: false,
+		lease_ended: false,
 		approved_catalog: Default::default(),
 		cached_runs: Default::default(),
 		cached_humans: Default::default(),
@@ -837,7 +838,7 @@ async fn finishing_a_compound_check_bounds_audit_round_trips(
 	// Act
 	access
 		.tx
-		.install(crate::database::native::probe::transaction(
+		.replace(crate::database::native::probe::transaction(
 			access.pool.clone(),
 			transport.clone(),
 		));
@@ -853,6 +854,31 @@ async fn finishing_a_compound_check_bounds_audit_round_trips(
 		round_trips <= budget,
 		"{decisions} decisions took {round_trips} database round trips (budget {budget})"
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_reopened_authority_names_its_node_by_the_full_address(access: Access) {
+	use crate::apps::identity::services::execution::AuthorityMeta;
+	// Arrange
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let mut before = access;
+	let mut reopened = Access::fork(
+		&before,
+		&before.pool,
+		AccessTransaction::new(crate::database::native::Transaction::detached(
+			before.pool.clone(),
+		)),
+		false,
+	);
+	before.set_node(node.clone());
+
+	// Act
+	AuthorityMeta::from_access(&before).restore_node(&mut reopened);
+
+	// Assert: a reference to this Node stays local after the reopening.
+	assert_eq!(reopened.node_reference(), format!("aidash://home/{node}"));
+	assert_eq!(reopened.node_reference(), before.node_reference());
 }
 
 #[tokio::test]

@@ -55,7 +55,7 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 		.and_where(Expr::col(("c", "node")).eq(Expr::cust("$4")))
 		.and_where(Expr::col(("c", "enabled")))
 		.to_owned();
-	if !access.inherited_lease {
+	if !access.lease_holds_locks() {
 		if gateway_locks::deployment(&access.tx) {
 			query.lock(LockType::Share).lock_tables([Alias::new("c")]);
 		} else if !gateway_locks::found(
@@ -90,7 +90,7 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 }
 async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 	let node = access.catalog_node().await?;
-	let query = if access.inherited_lease {
+	let query = if access.lease_holds_locks() {
 		Query::select()
 			.column((Alias::new("r"), Alias::new("metadata")))
 			.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
@@ -285,6 +285,9 @@ impl CatalogScope for NativeCatalog<'_> {
 	}
 	fn inherited_lease(&self) -> bool {
 		self.0.inherited_lease
+	}
+	fn lease_holds_locks(&self) -> bool {
+		self.0.lease_holds_locks()
 	}
 	fn approved(&self, reference: &EntityRef) -> bool {
 		self.0

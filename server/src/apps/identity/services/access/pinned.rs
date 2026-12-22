@@ -75,7 +75,7 @@ impl PinnedAuthority {
 				&self.node_id,
 				self.wire.clone(),
 				&self.identity,
-				false,
+				super::Proof::Now { exclusive: false },
 			)
 			.await?;
 			access.node = self.node.clone();
@@ -86,8 +86,10 @@ impl PinnedAuthority {
 			access.read_run = self.read_run;
 			access.read_grant = self.read_grant;
 			access.approved_catalog = self.approved_catalog.clone();
-			// Confines the catalog to `approved_catalog`.
+			// Confines the catalog to `approved_catalog`. The lease it was admitted
+			// under has ended, so every admission takes its own locks.
 			access.inherited_lease = true;
+			access.lease_ended = true;
 			Ok(Some(access))
 		});
 		let scoped = Access::scoped_boxed(outside, setup, work);
