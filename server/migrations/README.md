@@ -1530,12 +1530,13 @@ and the dedicated Materializer claims at most one per checkpoint. A
 snapshot's input pin in `execution_layer_captures` also records the Space
 ancestor and patch version, so a rebase while the snapshot streams cannot
 collect a version its capture provenance is about to name. Capacity
-waits gain a `category` and the checkpoint they wait for, so a capacity
-deadline never bounces a wait whose checkpoint is still being captured or
-materialized. Typed operations create every column, constraint and index.
-Raw SQL is used only to backfill existing checkpoint waits into the
-`checkpoint` category, which is a data change, and for the reverse-only
-drain checks. This release only answers requests for trees; consumers
+waits gain the checkpoint they pinned, so a capacity deadline never bounces a
+wait whose checkpoint is still being captured or materialized, and a shortage
+in between does not lose the pin. Commands and waits name a checkpoint of
+their own Tenant. Typed operations create every column and index and every
+other constraint. Raw SQL is used only for the wait's foreign key, whose
+`SET NULL (checkpoint_id)` keeps the Tenant and has no typed form, and for the
+reverse-only drain checks. This release only answers requests for trees; consumers
 start requesting them once every server runs it (ADR 0239 rollout). Before
 reversing, stop the
 Materializer and let it drain: the downgrade refuses while any materialize

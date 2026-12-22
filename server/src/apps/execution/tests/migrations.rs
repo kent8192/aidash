@@ -4654,6 +4654,58 @@ async fn checkpoint_trees_refuse_inconsistent_rows_and_an_undrained_downgrade(
 	)
 	.await;
 
+	// A wait names a checkpoint of its own Tenant only, and keeps its Tenant
+	// when that checkpoint goes (ADR 0040).
+	fixture.tenant_root("other").await;
+	let other_space = fixture.scratch_space("other").await;
+	let other_node = aidash_domain::nodes::NodeName::derived("other").to_string();
+	let (other_thread, other_task, dropped) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'other',$2,'Trees',1,$3,'alice')").bind(other_thread).bind(&other_node).bind(other_space).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'other',$2,'Trees','Fixture','COMPLETED',1,'alice')").bind(other_task).bind(other_thread).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO execution_layer_checkpoints (id,tenant,scratch_space_id,layer_id,task_generation,ended_at,state,kind,position,capture_task_generation) VALUES ($1,'acme',$2,$3,1,now(),'missing','copy',2,1)").bind(dropped).bind(space).bind(layer).execute(&mut *tx).await.unwrap();
+	let wait = "INSERT INTO execution_task_capacity_waits (task_id,tenant,since,reason,kind,checkpoint_id) VALUES ($1,$2,now(),'Fixture','checkpoint',$3)";
+	sqlx::query(wait)
+		.bind(task)
+		.bind("acme")
+		.bind(dropped)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query("DELETE FROM execution_layer_checkpoints WHERE id = $1")
+		.bind(dropped)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let kept: (String, Option<Uuid>) = sqlx::query_as(
+		"DELETE FROM execution_task_capacity_waits WHERE task_id = $1 RETURNING tenant, checkpoint_id",
+	)
+	.bind(task)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(kept, ("acme".to_owned(), None));
+	tx.commit().await.unwrap();
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let error = sqlx::query(wait)
+		.bind(other_task)
+		.bind("other")
+		.bind(checkpoint)
+		.execute(&mut *tx)
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("execution_task_capacity_waits_checkpoint_fk"),
+		"{error}"
+	);
+	drop(tx);
+
 	// A queued materialize command and a version under construction each
 	// refuse the downgrade without changing anything.
 	let command = format!(
@@ -4726,7 +4778,6 @@ async fn checkpoint_trees_refuse_inconsistent_rows_and_an_undrained_downgrade(
 		("execution_space_base_versions", "constructing_for"),
 		("execution_task_layer_commands", "command_kind"),
 		("execution_task_layer_commands", "claim_token"),
-		("execution_task_capacity_waits", "category"),
 		("execution_task_capacity_waits", "checkpoint_id"),
 		("execution_layer_captures", "space_ancestor_id"),
 		("execution_layer_captures", "patch_version_id"),

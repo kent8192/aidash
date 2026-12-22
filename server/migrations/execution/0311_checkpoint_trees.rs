@@ -6,8 +6,8 @@
 // publication. Materialize commands share the Layer command table but carry
 // their kind, checkpoint and heartbeat-renewed claim, so the Layer outbox
 // never runs them. A checkpoint wait pins the checkpoint it waits for. Raw
-// SQL backfills the wait category and adds the reverse-only drain checks;
-// everything else is typed.
+// SQL adds that pin's foreign key, whose delete action names one column, and
+// the reverse-only drain checks; everything else is typed.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
@@ -85,6 +85,14 @@ pub(super) fn migration() -> Migration {
 			table: "execution_layer_checkpoints".into(),
 			column: ColumnDefinition::new("materialization_updated_at", FieldType::TimestampTz),
 			mysql_options: None,
+		})
+		// Commands and waits name a checkpoint of their own Tenant (ADR 0040).
+		.add_operation(Operation::AddConstraintDefinition {
+			table: "execution_layer_checkpoints".into(),
+			constraint: Constraint::Unique {
+				name: "execution_layer_checkpoints_tenant_id_key".into(),
+				columns: vec!["tenant".into(), "id".into()],
+			},
 		})
 		// The published Checkpoint Tree (§2a).
 		.add_operation(Operation::AddColumn {
@@ -343,9 +351,9 @@ pub(super) fn migration() -> Migration {
 			table: "execution_task_layer_commands".into(),
 			constraint: Constraint::ForeignKey {
 				name: "execution_task_layer_commands_checkpoint_fk".into(),
-				columns: vec!["checkpoint_id".into()],
+				columns: vec!["tenant".into(), "checkpoint_id".into()],
 				referenced_table: "execution_layer_checkpoints".into(),
-				referenced_columns: vec!["id".into()],
+				referenced_columns: vec!["tenant".into(), "id".into()],
 				on_delete: ForeignKeyAction::Cascade,
 				on_update: ForeignKeyAction::NoAction,
 				deferrable: None,
@@ -389,15 +397,8 @@ pub(super) fn migration() -> Migration {
 			mysql_options: None,
 			operator_class: None,
 		})
-		// A checkpoint wait pins its checkpoint and is told apart from a
-		// capacity shortage (§3c).
-		.add_operation(Operation::AddColumn {
-			table: "execution_task_capacity_waits".into(),
-			column: ColumnDefinition::new("category", FieldType::Text)
-				.with_not_null(true)
-				.with_default(Some("'capacity'".to_owned())),
-			mysql_options: None,
-		})
+		// A checkpoint wait pins its checkpoint, and the pin outlives a later
+		// capacity shortage of the same Task (§2c, §3c).
 		.add_operation(Operation::AddColumn {
 			table: "execution_task_capacity_waits".into(),
 			column: ColumnDefinition::new("checkpoint_id", FieldType::Uuid),
@@ -419,28 +420,6 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0311_checkpoint_trees.sql").into(),
 			reverse_sql: Some(include_str!("sql/backward/0311_checkpoint_trees.sql").into()),
-		})
-		.add_operation(Operation::AddConstraintDefinition {
-			table: "execution_task_capacity_waits".into(),
-			constraint: Constraint::ForeignKey {
-				name: "execution_task_capacity_waits_checkpoint_fk".into(),
-				columns: vec!["checkpoint_id".into()],
-				referenced_table: "execution_layer_checkpoints".into(),
-				referenced_columns: vec!["id".into()],
-				on_delete: ForeignKeyAction::SetNull,
-				on_update: ForeignKeyAction::NoAction,
-				deferrable: None,
-			},
-		})
-		.add_operation(Operation::AddConstraintDefinition {
-			table: "execution_task_capacity_waits".into(),
-			constraint: Constraint::Check {
-				name: "execution_task_capacity_waits_category".into(),
-				expression: "category IN ('capacity', 'checkpoint') \
-					AND (category = 'checkpoint') = (kind = 'checkpoint') \
-					AND (checkpoint_id IS NULL OR category = 'checkpoint')"
-					.into(),
-			},
 		})
 		.add_operation(Operation::CreateNamedIndex {
 			table: "execution_task_capacity_waits".into(),

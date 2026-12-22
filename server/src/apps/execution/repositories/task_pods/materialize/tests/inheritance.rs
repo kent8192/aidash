@@ -304,6 +304,20 @@ async fn a_child_keeps_the_capture_it_pinned_through_newer_copies(
 		save_copy(&rig, layer, &archive(b"third"), true).await,
 	];
 
+	// A shortage of room in between does not lose the pin.
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	waits::record(
+		&mut tx,
+		"acme",
+		rig.space,
+		child,
+		&settings,
+		None,
+		waits::WaitKind::Budget,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	assert_eq!(
 		waits_on(place(&rig.store, &rig, child, &settings).await.unwrap()),
 		Some(pinned),

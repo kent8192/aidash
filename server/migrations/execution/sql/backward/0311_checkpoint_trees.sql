@@ -1,3 +1,5 @@
+ALTER TABLE public.execution_task_capacity_waits
+	DROP CONSTRAINT execution_task_capacity_waits_checkpoint_fk;
 -- Rollback-only preconditions, checked by constraints (which see every row
 -- regardless of row policies) before the columns drop: an older binary
 -- cannot parse a materialize command and would treat a version under

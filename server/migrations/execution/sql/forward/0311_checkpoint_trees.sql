@@ -1,7 +1,8 @@
--- A data backfill has no typed migration operation. Existing checkpoint
--- waits become the checkpoint category; they pin no checkpoint, so they keep
--- the capacity deadline until a placement attempt pins one.
-SET LOCAL aidash.scope = 'deployment';
-UPDATE public.execution_task_capacity_waits
-	SET category = 'checkpoint'
-	WHERE kind = 'checkpoint';
+-- Deleting a pinned checkpoint only forgets the pin. The key also names the
+-- Tenant (ADR 0040), which the wait must keep, and Reinhardt's typed foreign
+-- key cannot limit SET NULL to one column.
+ALTER TABLE public.execution_task_capacity_waits
+	ADD CONSTRAINT execution_task_capacity_waits_checkpoint_fk
+	FOREIGN KEY (tenant, checkpoint_id)
+	REFERENCES public.execution_layer_checkpoints (tenant, id)
+	ON DELETE SET NULL (checkpoint_id);
