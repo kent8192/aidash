@@ -86,6 +86,7 @@ impl ExecutionPodRuntime for Pod {
 			claim: "claim".into(),
 			reset: false,
 			image_changed: false,
+			claim_uid: Some("volume-1".into()),
 		})
 	}
 	async fn execute(&self, request: &CommandRequest) -> PodResult<CommandResult> {

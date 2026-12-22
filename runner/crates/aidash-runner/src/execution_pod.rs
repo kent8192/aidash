@@ -1362,6 +1362,7 @@ impl Controller {
 				"protocol": if placement.is_null() { "aidash-runner/2" } else { "aidash-runner/3" },
 				"pod": name,
 				"claim": claim,
+				"claim_uid": current_state["claim_uid"],
 				"image_changed": image_changed
 			});
 			receipt
@@ -1582,7 +1583,7 @@ impl Controller {
 		map.extend(metadata.as_object().unwrap().clone());
 		map.extend(observation.as_object().unwrap().clone());
 		save(&path, &state).map_err(|_| unavailable())?;
-		let mut receipt = json!({"protocol":if placement.is_null(){"aidash-runner/2"}else{"aidash-runner/3"},"pod":name,"claim":claim,"image_changed":changed});
+		let mut receipt = json!({"protocol":if placement.is_null(){"aidash-runner/2"}else{"aidash-runner/3"},"pod":name,"claim":claim,"claim_uid":metadata["claim_uid"],"image_changed":changed});
 		receipt
 			.as_object_mut()
 			.unwrap()

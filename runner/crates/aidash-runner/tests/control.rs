@@ -2400,6 +2400,26 @@ async fn unanswered_claim_deletion_ends_as_an_unconfirmed_purge() {
 	assert_eq!(refusal["code"], "purge_unconfirmed");
 }
 
+/// A patch names the volume it was claimed for. A restored or recreated volume
+/// holds no receipt of it, so applying it there could apply it twice (#2188).
+#[tokio::test]
+async fn a_patch_claimed_for_another_volume_never_reaches_the_guest() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&cluster, root.path()).await;
+	let ensure = request("/pods/ensure");
+	let receipt = server.call(path(&ensure), Some(&ensure["body"])).await;
+	let volume = cluster.claim_uid(receipt["claim"].as_str().unwrap());
+	assert_eq!(receipt["claim_uid"], json!(volume));
+
+	let patch = request("/files/patch");
+	let mut body = patch["body"].clone();
+	body["claim_uid"] = json!(Uuid::new_v4());
+	let (status, refusal) = server.exchange(path(&patch), Some(&body)).await;
+	assert_eq!(status, 409, "{refusal}");
+	assert_eq!(refusal["code"], "layer_gone");
+}
+
 #[tokio::test]
 async fn ensure_naming_a_lost_volume_never_starts_on_an_empty_one() {
 	let cluster = Cluster::default();

@@ -291,6 +291,50 @@ async fn a_patch_changes_the_scratch_space_through_the_runner(#[future] pod: Pod
 	p.close().await;
 }
 
+/// A patch whose reply was lost is never sent to a volume it was not claimed
+/// for, such as one restored from a checkpoint, which keeps files and no
+/// receipts (#2188). The helper that stopped midway is answered too. Both reach
+/// the caller instead of an Outage Wait.
+#[rstest::rstest]
+#[case::restored_volume(false, "SCRATCH_VOLUME_CHANGED")]
+#[case::helper_stopped_midway(true, "PATCH_OUTCOME_UNCERTAIN")]
+#[tokio::test]
+async fn a_patch_without_an_answer_is_returned_to_the_caller(
+	#[future] pod: Pod,
+	#[case] stops_midway: bool,
+	#[case] expected: &str,
+) {
+	let p = pod.await;
+	let run = p.admit().await;
+	let path = format!("/api/executions/{}/patch", run.id);
+	let input = json!({
+		"idempotency_key":Uuid::new_v4(),
+		"patch":"*** Begin Patch\n*** Add File: added.txt\n+patched line\n*** End Patch",
+	});
+	{
+		let mut runner = p.runner.lock();
+		runner.patch_reply_lost = !stops_midway;
+		runner.patch_stops_midway = stops_midway;
+	}
+	let (status, lost) = p.post(&path, input.clone()).await;
+	assert_eq!(status, 409, "{lost}");
+	assert_eq!(lost["error"]["code"], "FILE_HELPER_FAILED");
+	if !stops_midway {
+		let mut runner = p.runner.lock();
+		for claim in runner.claims.values_mut() {
+			*claim = "claim-restored".into();
+		}
+		runner.patch_receipts.clear();
+	}
+
+	let (status, answered) = p.post(&path, input).await;
+
+	assert_eq!(status, 409, "{answered}");
+	assert_eq!(answered["error"]["code"], expected, "{answered}");
+	assert_eq!(p.runner.lock().applied_patches, usize::from(!stops_midway));
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {

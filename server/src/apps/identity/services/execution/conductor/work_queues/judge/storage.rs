@@ -796,7 +796,11 @@ fn invalidates_read(op: &str, arguments: &Value, result: &Value, rel: &str) -> b
 	match op {
 		"apply_patch" => {
 			if !result["error"].is_null() {
-				return false;
+				// These refusals say the files may differ from what was read (#2188).
+				return matches!(
+					result["error"]["code"].as_str(),
+					Some("PATCH_OUTCOME_UNCERTAIN" | "SCRATCH_VOLUME_CHANGED")
+				);
 			}
 			let Some(changed) = result.get("changed").and_then(Value::as_array) else {
 				return true;
@@ -1407,6 +1411,23 @@ mod tests {
 				.is_none(),
 			"patch touching out.txt must invalidate prior read"
 		);
+
+		// A patch the server cannot account for may have changed any file, or
+		// the whole volume was replaced (#2188).
+		for code in ["PATCH_OUTCOME_UNCERTAIN", "SCRATCH_VOLUME_CHANGED"] {
+			let mut unknown = entries.clone();
+			unknown.push(tool_record(
+				3,
+				"apply_patch",
+				json!({"patch": "..."}),
+				json!({"status": "blocked", "error": {"code": code}}),
+			));
+			assert!(
+				verify_participant_read_back(task_id, None, "out.txt", &file, &unknown, &[])
+					.is_none(),
+				"{code} must invalidate prior read"
+			);
+		}
 
 		let mut shell_invalidated = entries;
 		shell_invalidated.push(tool_record(

@@ -2919,7 +2919,9 @@ impl WorkerAuthority {
 		input: Value,
 		key: &str,
 	) -> Result<Value> {
-		use crate::apps::execution::repositories::{operations::remote_tools, subnodes};
+		use crate::apps::execution::repositories::{
+			files::RequestPatchClaims, operations::remote_tools, subnodes,
+		};
 		use crate::capabilities::service::Invocation;
 		let mut outer = self.access.write().await;
 		// The harness can carry an active authority lease into preparation.
@@ -2975,13 +2977,23 @@ impl WorkerAuthority {
 			};
 			let metadata = run.metadata();
 			drop(visibility);
+			// The principal whose request rows hold this call's patch claim.
+			let (tenant, principal) = (
+				outer.identity.tenant.clone(),
+				outer.identity.subject.clone(),
+			);
+			let claims = RequestPatchClaims {
+				store,
+				tenant: &tenant,
+				principal: &principal,
+			};
 			let (completed, _visibility) = self
 				.without_pod_file_authority(
 					&mut outer,
 					store,
 					run,
 					|| scratch_policy_changed(run.id, name).into(),
-					request.execute(&metadata),
+					request.execute(&metadata, &claims),
 				)
 				.await?;
 			Self::remember_file_catalog(&mut outer, run, Some(name)).await?;

@@ -449,6 +449,11 @@ impl Controller {
 				.join("execution-v2-spaces")
 				.join(format!("{}.json", target.pod));
 			let mut state = read(&path).map_err(|_| unavailable())?;
+			// A patch names the volume its claim was first sent to. Another
+			// volume holds no receipt of it, so nothing is applied there.
+			if op == "patch" && state["claim_uid"] != b["claim_uid"] {
+				return Err(failure(Code::LayerGone));
+			}
 			state["last_command_at"] = json!(
 				std::time::SystemTime::now()
 					.duration_since(std::time::UNIX_EPOCH)

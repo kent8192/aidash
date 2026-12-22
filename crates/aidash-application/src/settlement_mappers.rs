@@ -88,6 +88,7 @@ pub fn map_runner_error_code(code: &ExecutionPodErrorCode) -> BoundaryFailure {
 		| ExecutionPodErrorCode::RunnerUnavailable
 		| ExecutionPodErrorCode::LogUnavailable
 		| ExecutionPodErrorCode::PatchReceiptUnavailable
+		| ExecutionPodErrorCode::PatchReceiptIncomplete
 		| ExecutionPodErrorCode::FileIoUnavailable
 		| ExecutionPodErrorCode::BrowserBusy
 		| ExecutionPodErrorCode::BrowserUnavailable

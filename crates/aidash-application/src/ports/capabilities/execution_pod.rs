@@ -95,6 +95,7 @@ impl ExecutionPodErrorRecovery for ExecutionPodErrorCode {
 			| RunnerProtocolMismatch
 			| FileProtocolMismatch
 			| PatchReceiptUnavailable
+			| PatchReceiptIncomplete
 			| PodUpdating
 			| BrowserBusy
 			| BrowserCallFailed

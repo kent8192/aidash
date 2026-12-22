@@ -6,7 +6,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::{
 		execution_pod::{self, ManifestFile},
-		files::{Action, FileScopePort, ScratchSource, VerifiedFile},
+		files::{Action, FileScopePort, PatchClaims, PendingPatch, ScratchSource, VerifiedFile},
 		pod_operations::{PodAdmission, PodContext},
 	},
 };
@@ -295,8 +295,10 @@ enum PodFile {
 		patch: String,
 		key: Uuid,
 		digest: String,
-		claim: Uuid,
-		apply: bool,
+		pending: PendingPatch,
+		/// Storage writes are held: only the receipt of an earlier dispatch is
+		/// looked up.
+		held: Option<crate::CapacityPending>,
 	},
 }
 
@@ -401,7 +403,7 @@ enum PodFileResult {
 		value: Value,
 		key: Uuid,
 		digest: String,
-		claim: Uuid,
+		pending: PendingPatch,
 	},
 }
 
@@ -437,29 +439,47 @@ async fn prepare_pod_file(
 			let digest =
 				aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, patch]));
 			require_scratch_write(scope, run, area).await?;
-			let (claim, apply) = match scope.cached(key, &digest).await? {
-				Some(value) if value.is_string() => (serde_json::from_value(value)?, false),
-				Some(value) => return Ok(Prepared::Replay(value)),
+			let pending = match scope.cached(key, &digest).await? {
+				Some(row) => match PendingPatch::from_row(&row)? {
+					Some(pending) => Some(pending),
+					None => return Ok(Prepared::Replay(row)),
+				},
 				None => {
 					aidash_domain::capabilities::patch::parse(&patch)?;
-					if aidash_domain::capabilities::patch::parse_delete_only(&patch).is_err()
-						&& let Some(pending) = scope.storage_write_hold(run).await?
-					{
-						return Err(Error::TaskPodCapacityPending(pending));
-					}
+					None
+				}
+			};
+			// A resumed claim can write too, so a storage hold covers it.
+			let held = if aidash_domain::capabilities::patch::parse_delete_only(&patch).is_err() {
+				scope.storage_write_hold(run).await?
+			} else {
+				None
+			};
+			// Nothing was sent for a claim without a volume: there is no receipt
+			// to look up, and it waits like a new patch.
+			if let Some(hold) = &held
+				&& pending.as_ref().is_none_or(|claim| claim.volume.is_none())
+			{
+				return Err(Error::TaskPodCapacityPending(hold.clone()));
+			}
+			let pending = match pending {
+				Some(pending) => pending,
+				None => {
 					// Under the request's advisory lock, reserve the principal's key.
-					// A string UUID is the pending claim; the completed result is an object.
-					let claim = Uuid::new_v4();
-					scope.cache(key, &digest, &json!(claim)).await?;
-					(claim, true)
+					let pending = PendingPatch {
+						claim: Uuid::new_v4(),
+						volume: None,
+					};
+					scope.cache(key, &digest, &pending.row()).await?;
+					pending
 				}
 			};
 			PodFile::Patch {
 				patch,
 				key,
 				digest,
-				claim,
-				apply,
+				pending,
+				held,
 			}
 		}
 		_ => unreachable!("Scratch Space file tool"),
@@ -494,7 +514,11 @@ async fn require_scratch_write(
 
 impl DeferredPodFile {
 	/// Run the Pod calls with the authority and Working Area transactions released.
-	pub async fn execute(self, run: &RunMetadata) -> Result<CompletedPodFile> {
+	pub async fn execute(
+		self,
+		run: &RunMetadata,
+		claims: &dyn PatchClaims,
+	) -> Result<CompletedPodFile> {
 		let Self {
 			operation,
 			access,
@@ -523,14 +547,41 @@ impl DeferredPodFile {
 				patch,
 				key,
 				digest,
-				claim,
-				apply,
-			} => PodFileResult::Patch {
-				value: pod_files::patch(pod, &run.id.to_string(), patch, claim, apply).await?,
-				key,
-				digest,
-				claim,
-			},
+				mut pending,
+				held,
+			} => {
+				// The volume is recorded before the first send, so a retry can
+				// tell a missing receipt from a volume that was replaced.
+				let sent_before = pending.volume.is_some();
+				let volume = match pending.volume.take() {
+					Some(volume) => volume,
+					None => {
+						let volume = pod_files::volume(pod).await?;
+						claims
+							.record_volume(key, &digest, pending.claim, volume)
+							.await?
+					}
+				};
+				pending.volume = Some(volume.clone());
+				let value = pod_files::patch(
+					pod,
+					&run.id.to_string(),
+					patch,
+					pod_files::PatchDispatch {
+						claim: pending.claim,
+						volume,
+						sent_before,
+						held,
+					},
+				)
+				.await?;
+				PodFileResult::Patch {
+					value,
+					key,
+					digest,
+					pending,
+				}
+			}
 		};
 		Ok(CompletedPodFile {
 			result,
@@ -636,15 +687,15 @@ impl CompletedPodFile {
 				value,
 				key,
 				digest,
-				claim,
+				pending,
 			} => {
 				require_scratch_write(scope, run, &area).await?;
 				match scope.cached(key, &digest).await? {
-					Some(previous) if previous == json!(claim) => {
-						scope.complete_patch(key, &digest, claim, &value).await?;
+					Some(previous) if previous == pending.row() => {
+						scope.complete_patch(key, &digest, &pending, &value).await?;
 						value
 					}
-					Some(previous) if previous.is_object() => previous,
+					Some(previous) if PendingPatch::from_row(&previous)?.is_none() => previous,
 					_ => return Err(Error::Conflict("PATCH_CLAIM_CHANGED".into())),
 				}
 			}

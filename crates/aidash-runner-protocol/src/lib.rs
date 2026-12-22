@@ -22,6 +22,10 @@ pub struct PodReceipt {
 	/// The persisted system tree was initialized from a different or unknown image.
 	#[serde(default)]
 	pub image_changed: bool,
+	/// The UID of the Scratch Space volume's claim. A volume that was
+	/// recreated or restored has another one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub claim_uid: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommandRequest {
@@ -170,8 +174,11 @@ pub struct FilePatchRequest {
 	pub scratch_space_id: String,
 	pub run_id: String,
 	pub claim_id: uuid::Uuid,
-	/// Only the original admission can apply the patch. Retries reconcile its receipt.
+	/// Apply the patch when the volume holds no receipt of this claim.
 	pub apply: bool,
+	/// The volume the patch was claimed for. The Runner answers `layer_gone`
+	/// for any other, so a receipt is never looked for on a new volume.
+	pub claim_uid: String,
 	/// Require the Runner to independently validate a cleanup-only patch.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub delete_only: bool,

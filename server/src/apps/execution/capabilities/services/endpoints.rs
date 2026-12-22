@@ -167,7 +167,7 @@ async fn dispatch(
 	input: Value,
 ) -> Result<Envelope> {
 	use super::service::Invocation;
-	use crate::apps::execution::repositories::subnodes;
+	use crate::apps::execution::repositories::{files::RequestPatchClaims, subnodes};
 
 	let (mut access, mut run) = run_access(&f, actor.clone(), id).await?;
 	let key = Uuid::new_v4().to_string();
@@ -176,6 +176,11 @@ async fn dispatch(
 		"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
 	);
 	let policy_revision = access.snapshot.revision;
+	// The principal whose request rows hold this call's patch claim.
+	let (tenant, principal) = (
+		access.identity.tenant.clone(),
+		access.identity.subject.clone(),
+	);
 	// Work the call runs outside its transaction (a page to draw, a Task Pod
 	// to place, a saved tree to read) is run here with the authority
 	// committed, then the call is made again under a fresh one.
@@ -212,7 +217,12 @@ async fn dispatch(
 			Invocation::Outside(_) => return Err(Error::Conflict("FILE_CHANGED".into())),
 		}
 	};
-	let ran = request.execute(&run.metadata()).await;
+	let claims = RequestPatchClaims {
+		store: &f.store,
+		tenant: &tenant,
+		principal: &principal,
+	};
+	let ran = request.execute(&run.metadata(), &claims).await;
 	let (mut access, run) = run_access(&f, actor, id).await?;
 	let result = async {
 		if access.snapshot.revision != policy_revision {
