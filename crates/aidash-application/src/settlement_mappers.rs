@@ -585,7 +585,7 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 			BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration)
 		}
 		Error::Plan(failure) => map_plan_failure(failure),
-		Error::Runner(_refusal) => BoundaryFailure::Runner(RunnerFailureCode::TransportError),
+		Error::Runner(refusal) => map_runner_error_code(&refusal.code),
 		Error::Connection(_) | Error::ToolNotDelivered { .. } | Error::ToolRetry { .. } => {
 			BoundaryFailure::Tool(ToolFailureCode::EndpointUnavailable)
 		}

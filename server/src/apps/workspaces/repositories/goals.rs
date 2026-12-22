@@ -414,6 +414,8 @@ pub(crate) async fn restart(
 
 async fn finish_restart(tx: &mut dyn TransactionExecutor, mut run: Run) -> Result<Run> {
 	run.recovery.handoff_task = None;
+	// What the ended attempt gave up is in its own settlement.
+	run.recovery.early_abandoned_tasks.clear();
 	run.context.final_completion = None;
 	run.context.final_settlement = None;
 	run.context.task_outcome = None;

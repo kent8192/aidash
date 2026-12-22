@@ -403,8 +403,7 @@ mod tests {
 			"step":3,"revision":7,"observed_input_seq":0,"ledger_worker_ready":true,"error":null,
 			"lease_owner":null,"updated_at":"2030-01-01T00:00:00Z",
 			"context":{"final_completion": crate::deliverable::Completion::new(
-				Uuid::from_u128(2), &format!("{run}:complete"),
-				crate::unassigned::completion_answer(text, &[], &state.tool().unwrap().abandoning), None,
+				Uuid::from_u128(2), &format!("{run}:complete"), text.to_owned(), None,
 			)},"pending":pending
 		}))
 		.unwrap()
@@ -431,25 +430,6 @@ mod tests {
 	}
 
 	#[test]
-	fn saved_completion_includes_early_abandonments() {
-		let mut raw = finalizing_run("Done.", vec![task(6)]);
-		let (state, mut recovery) =
-			crate::run_state::decode(raw.metadata.phase, raw.pending.clone()).unwrap();
-		recovery.early_abandoned_tasks = vec![task(5), task(6)];
-		raw.pending = crate::run_state::encode(&state, &recovery).unwrap();
-		let text = "Done.\n\nNobody was given these subtasks, so they were abandoned during this Run: \"Task 5\", \"Task 6\".";
-		let prepared = completion(text, Some(vec![Uuid::from_u128(6)]));
-		raw.context["final_completion"] = prepared["completion"].clone();
-		assert!(allows(&raw, &[], "run_message_complete", &prepared));
-		assert!(!allows(
-			&raw,
-			&[],
-			"run_message_complete",
-			&completion("Done.", Some(vec![Uuid::from_u128(6)]))
-		));
-	}
-
-	#[test]
 	fn a_saved_completion_without_abandonment_keeps_its_exact_shape() {
 		let raw = finalizing_run("Done.", vec![]);
 		let complete = |data: &Value| allows(&raw, &[], "run_message_complete", data);
@@ -463,32 +443,28 @@ mod tests {
 	}
 
 	#[test]
-	fn a_saved_completion_with_abandonment_accepts_exactly_its_list_and_sentence() {
+	fn a_saved_completion_with_abandonment_accepts_exactly_its_list_and_answer() {
 		let saved = vec![task(5), task(6)];
 		let raw = finalizing_run("Done.", saved.clone());
 		let complete = |data: &Value| allows(&raw, &[], "run_message_complete", data);
 		let ids = vec![Uuid::from_u128(5), Uuid::from_u128(6)];
-		let sentence = crate::unassigned::answer_with_abandoned("Done.", &saved);
-		assert!(sentence.contains("Task 5"));
-		assert!(complete(&completion(&sentence, Some(ids.clone()))));
-		// The plain answer is not what was saved.
-		assert!(!complete(&completion("Done.", Some(ids.clone()))));
+		assert!(complete(&completion("Done.", Some(ids.clone()))));
+		// The Home names the Tasks; the executing Node may not add that itself.
+		let named = crate::unassigned::answer_with_abandoned("Done.", &saved);
+		assert!(!complete(&completion(&named, Some(ids.clone()))));
 		// Neither is a missing list, a wrong list, an extra Task or another order.
-		assert!(!complete(&completion(&sentence, None)));
+		assert!(!complete(&completion("Done.", None)));
 		assert!(!complete(&completion(
-			&sentence,
+			"Done.",
 			Some(vec![Uuid::from_u128(5)])
 		)));
 		assert!(!complete(&completion(
-			&sentence,
+			"Done.",
 			Some(vec![Uuid::from_u128(5), Uuid::from_u128(7)])
 		)));
+		assert!(!complete(&completion("Done.", Some(vec![ids[1], ids[0]]))));
 		assert!(!complete(&completion(
-			&sentence,
-			Some(vec![ids[1], ids[0]])
-		)));
-		assert!(!complete(&completion(
-			&sentence,
+			"Done.",
 			Some(vec![ids[0], ids[1], Uuid::from_u128(8)])
 		)));
 		// Nor a wrong artifact for the right list.

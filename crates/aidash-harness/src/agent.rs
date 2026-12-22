@@ -4006,13 +4006,10 @@ impl<'a> Executor<'a> {
 							};
 							verdict
 						};
-						// What people and coordinating Agents read says what was
-						// abandoned. The Model Turn keeps the model's own words.
-						let published = unassigned::completion_answer(
-							&answer.text, &run.recovery.early_abandoned_tasks, &abandoning,
-						);
+						// The Home names the abandoned subtasks when it completes the
+						// Task: it alone knows which ones this attempt gave up (#1952).
 						let key = run.completion_key();
-						let mut completion = aidash_domain::deliverable::Completion::new(run.task_id, &key, published, verdict);
+						let mut completion = aidash_domain::deliverable::Completion::new(run.task_id, &key, answer.text.clone(), verdict);
 						if let Some(declaration) = declaration {
 							completion.outcome = Some(declaration.outcome);
 							completion.outcome_reason = declaration.reason;

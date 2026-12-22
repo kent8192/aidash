@@ -1,4 +1,5 @@
 use super::*;
+use crate::ports::capabilities::execution_pod::RunnerRefusal;
 use aidash_domain::settlement::RetryClass;
 use std::collections::BTreeSet;
 
@@ -195,7 +196,24 @@ fn context_and_upstream_and_list_mappers_preserve_origins() {
 #[test]
 fn every_origin_keeps_its_own_code() {
 	let upstream = |service| Error::upstream(service, "call", "refused");
+	let runner = |code| {
+		Error::Runner(Box::new(RunnerRefusal {
+			code,
+			message: "refused".into(),
+			call: None,
+		}))
+	};
 	let cases = [
+		(
+			runner(ExecutionPodErrorCode::ScratchDiskFull),
+			"runner.disk_full",
+			RetryClass::RequiresHuman,
+		),
+		(
+			runner(ExecutionPodErrorCode::Unknown("vendor/NEW_ERR".into())),
+			"runner.unknown_protocol",
+			RetryClass::RequiresHuman,
+		),
 		(
 			Error::Conflict("changed".into()),
 			"application.conflict",

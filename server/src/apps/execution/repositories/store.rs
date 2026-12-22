@@ -2807,10 +2807,9 @@ impl Store {
 		self.abandon_unassigned_in(tx, id, abandon, owner, &attempt)
 			.await?;
 		if let Some(attempt) = attempt.id() {
-			let given_up =
-				super::settlement::abandoned_children_in(tx.as_mut(), id, attempt).await?;
-			if !given_up.is_empty() {
-				let given_up: Vec<_> = given_up
+			let given_up: Vec<_> =
+				super::settlement::abandoned_children_in(tx.as_mut(), id, attempt)
+					.await?
 					.into_iter()
 					.map(|(id, title)| aidash_domain::unassigned::UnassignedTask {
 						id,
@@ -2819,11 +2818,8 @@ impl Store {
 						handed_over: false,
 					})
 					.collect();
-				completion.text = aidash_domain::unassigned::reconcile_completion_answer(
-					&completion.text,
-					&given_up,
-				);
-			}
+			completion.text =
+				aidash_domain::unassigned::answer_with_abandoned(&completion.text, &given_up);
 		}
 		let unresolved: bool = {
 			let query_bind_1 = id;
