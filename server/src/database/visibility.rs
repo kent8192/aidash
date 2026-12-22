@@ -98,6 +98,50 @@ pub(crate) fn current() -> Option<(tokio::task::Id, &'static str)> {
 		.map(|holder| (task, holder.label))
 }
 
+/// Whether a transaction this task opens now is checked: a unit of its own is
+/// looking, or its parent's expected epoch was installed on it (ADR 0234).
+pub(crate) fn required() -> bool {
+	current().is_some()
+		|| (EXEMPT.try_with(|_| ()).is_err()
+			&& aidash_application::task_group::current_expected_epoch().is_some())
+}
+
+/// The Visibility Epoch a child doing part of this task's work must still
+/// find. It is the oldest epoch this task is held to, because a child that
+/// passes that one passes them all. `None` when nothing is looking.
+pub(crate) fn inherited() -> Option<aidash_application::task_group::ExpectedVisibilityEpoch> {
+	if EXEMPT.try_with(|_| ()).is_ok() {
+		return None;
+	}
+	let held = tokio::task::try_id().and_then(|task| {
+		units()
+			.get(&task)?
+			.iter()
+			.filter(|holder| !holder.suspended)
+			.map(|holder| holder.epoch)
+			.min()
+	});
+	let expected = aidash_application::task_group::current_expected_epoch().map(|epoch| epoch.0);
+	held.into_iter()
+		.chain(expected)
+		.min()
+		.map(aidash_application::task_group::ExpectedVisibilityEpoch)
+}
+
+/// Record that a child holding [`inherited`]'s epoch was refused as Stale. As
+/// after a refusal of its own, this task's later transactions are refused until
+/// the unit resumes, even if the child or its caller swallowed the error.
+pub(crate) fn adopt_stale_child() {
+	aidash_application::task_group::mark_current_epoch_stale();
+	if let Some(task) = tokio::task::try_id()
+		&& let Some(holders) = units().get_mut(&task)
+	{
+		for holder in holders.iter_mut().filter(|holder| !holder.suspended) {
+			holder.stale = true;
+		}
+	}
+}
+
 /// Mark every looking holder of `task` whose epoch is not `epoch` as stale,
 /// and say whether any is (including ones already marked).
 fn mark_stale(task: tokio::task::Id, epoch: Option<i64>) -> bool {

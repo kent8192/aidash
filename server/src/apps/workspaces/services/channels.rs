@@ -95,11 +95,14 @@ impl Channels {
 				&store.pool,
 				&scope,
 				async |mut tx| {
-					location
+					if let Err(error) = location
 						.placement
 						.lock_serving(&mut *tx, &identity.tenant, &location.node)
-						.await?;
-					let (snapshot, guard) = identity
+						.await
+					{
+						return Err(tx.abandon(error).await);
+					}
+					let locked = identity
 						.lock_on_copy(
 							directory,
 							&mut *tx,
@@ -107,7 +110,11 @@ impl Channels {
 							home,
 							action == "thread.read",
 						)
-						.await?;
+						.await;
+					let (snapshot, guard) = match locked {
+						Ok(locked) => locked,
+						Err(error) => return Err(tx.abandon(error).await),
+					};
 					let access = Access::from_transaction(
 						tx,
 						&store.pool,
@@ -118,7 +125,7 @@ impl Channels {
 					);
 					Ok((access, guard))
 				},
-				async |access, authority| run_inner(access, authority.is_some()).await,
+				async |access, authority_held| run_inner(access, authority_held).await,
 			)
 			.await
 		} else {
@@ -290,7 +297,7 @@ impl Channels {
 			async |outside| {
 				enum FirstStep {
 					Attached(ChannelAttachment),
-					Decoding(attachments::PendingPng),
+					Decoding(Box<attachments::PngRead>),
 				}
 				let step = self
 					.with_open(

@@ -709,6 +709,14 @@
     {
       "path": "server/src/database/provider_io.rs",
       "site": "spawn_detached_root_under",
+      "kind": "independent-root",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Internal adapter that registers detached work with its service DrainSupervisor before the spawn returns; the work inherits neither the caller's Visibility Epoch nor its disposal hold (ADR 0234)."
+    },
+    {
+      "path": "server/src/database/provider_io.rs",
+      "site": "spawn_detached_root_under",
       "kind": "raw-spawn",
       "count": 1,
       "stage": "permanent",

@@ -212,13 +212,16 @@ async fn access_for_run_with_mode(
 		Access::begin(store, &identity).await?
 	};
 	let initial = grant.into();
-	aidash_application::authorization::execution::bind_worker(
+	let bound = aidash_application::authorization::execution::bind_worker(
 		&mut crate::bootstrap::execution_grant_scope(&mut access),
 		run,
 		&initial,
 		durable_audit,
 	)
-	.await?;
+	.await;
+	if let Err(error) = bound {
+		return Err(access.abandon(error.into()).await);
+	}
 	Ok(Some(access))
 }
 

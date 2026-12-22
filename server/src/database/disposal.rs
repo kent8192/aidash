@@ -1163,12 +1163,18 @@ fn take_slot_inner(
 ) -> Option<PendingDisposal> {
 	let fence = ACTIVE_SLOT
 		.try_with(|slot| {
-			slot.lock()
+			let fence = slot
+				.lock()
 				.unwrap_or_else(std::sync::PoisonError::into_inner)
-				.take()
+				.take()?;
+			Some((slot.clone(), fence))
 		})
 		.ok()
 		.flatten();
+	let (next, fence) = match fence {
+		Some((slot, fence)) => (Some((slot, fence.sibling())), Some(fence)),
+		None => (None, None),
+	};
 	let hold = aidash_application::task_group::current_disposal_hold();
 	if fence.is_none() && hold.is_none() {
 		return None;
@@ -1187,6 +1193,7 @@ fn take_slot_inner(
 		endpoint,
 		probe_options,
 		begin_pending: false,
+		next,
 		state: PendingState::Local { fence, hold },
 	})
 }
@@ -1356,6 +1363,9 @@ pub(in crate::database) struct PendingDisposal {
 	endpoint: Option<EndpointKey>,
 	probe_options: Option<Arc<sqlx::postgres::PgConnectOptions>>,
 	begin_pending: bool,
+	/// One loan can open several transactions in turn, such as a preflight before
+	/// the main one. Confirming this one leaves a fence for the next.
+	next: Option<(Slot, DisposalFence)>,
 	state: PendingState,
 }
 
@@ -1409,6 +1419,11 @@ impl PendingDisposal {
 			}
 			PendingState::Registered => confirm_storage_key(&self.storage_key),
 			PendingState::Confirmed => {}
+		}
+		if let Some((slot, fence)) = self.next.take() {
+			slot.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.get_or_insert(fence);
 		}
 	}
 }
@@ -1538,6 +1553,44 @@ mod tests {
 		a_confirmed_tx.send(()).unwrap();
 		b_task.await.unwrap();
 		assert!(!has_entry(backend));
+	}
+
+	#[tokio::test]
+	async fn a_later_transaction_of_the_same_loan_is_fenced_too() {
+		let _serial = test_lock().await;
+		let first = BackendKey {
+			system_id: 900_002,
+			backend_pid: 43,
+		};
+		let second = BackendKey {
+			system_id: 900_002,
+			backend_pid: 44,
+		};
+		run_owner(async {
+			run_root(async |outside| {
+				let slot = Arc::new(Mutex::new(Some(
+					outside.disposal_fence("preflight and main"),
+				)));
+				scope(slot, async || {
+					let mut preflight = take_slot(first).expect("the first takes the fence");
+					preflight.register_before_terminal();
+					preflight.confirm();
+					// Cancelled before its rollback is confirmed.
+					drop(take_slot(second).expect("the second has a fence of its own"));
+				})
+				.await;
+			})
+			.await;
+			assert!(!has_entry(first));
+			assert!(has_entry(second));
+			AssertUnwindSafe(run_root(async |_| {}))
+				.catch_unwind()
+				.await
+				.expect_err("no root is issued while the second is unconfirmed");
+			confirm(second);
+			run_root(async |_| {}).await;
+		})
+		.await;
 	}
 
 	#[test]

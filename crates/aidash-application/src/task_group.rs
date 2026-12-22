@@ -356,12 +356,30 @@ fn spawn_inner<T>(
 where
 	T: Send + 'static,
 {
-	let span = tracing::Span::current();
 	let registered = register_child(supervisor, policy)?;
+	let holds = child_holds(registered.lease.as_ref(), supervisor);
+	Ok(spawn_registered(check, expected, registered, holds, work))
+}
+
+fn spawn_registered<T>(
+	check: fn(&'static str),
+	expected: Option<ExpectedVisibilityEpoch>,
+	registered: RegisteredChild,
+	(hold, parent_hold): (Option<DisposalHold>, Option<DisposalHold>),
+	work: impl for<'a> FnOnce(
+		&'a mut OutsideTx,
+		CancelSignal,
+	) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> IsolatedHandle<T>
+where
+	T: Send + 'static,
+{
+	let span = tracing::Span::current();
 	let cancel_signal = registered.cancel_signal;
 	let supervisor = registered.supervisor.clone();
 	let active_supervisor = supervisor.as_ref().map(|(sup, _)| sup.clone());
-	let (hold, parent_hold) = child_holds(registered.lease.as_ref(), active_supervisor.as_ref());
 	let future = LeaseGuardFuture {
 		future: Box::pin(
 			drain::with_active_context(
@@ -379,14 +397,14 @@ where
 	if let Some((sup, id)) = &supervisor {
 		sup.attach_abort(*id, abort.clone());
 	}
-	Ok(IsolatedHandle {
+	IsolatedHandle {
 		handle,
 		abort,
 		cancel: registered.cancel_tx,
 		await_cleanup: registered.await_cleanup,
 		supervisor,
 		finished: false,
-	})
+	}
 }
 
 /// Spawn an isolated child task running under its own `OutsideTx` root while
@@ -517,6 +535,32 @@ where
 		CancelPolicy::AbortTask,
 		move |child, _cancel| work(child),
 	)
+}
+
+/// Spawn background work that outlives its caller. It is registered with
+/// `supervisor` before this returns, so a drain that starts later waits for
+/// it, and a sealed supervisor refuses it. It inherits neither the caller's
+/// Visibility Epoch nor its disposal hold: the caller's own drain does not wait
+/// for it. `scripts/static_checks.py` restricts calls to the server's adapter.
+pub fn try_spawn_detached_root<T>(
+	check: fn(&'static str),
+	supervisor: &DrainSupervisor,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> Result<IsolatedHandle<T>, DrainError>
+where
+	T: Send + 'static,
+{
+	let registered = register_child(Some(supervisor), CancelPolicy::AbortTask)?;
+	let hold = registered.lease.as_ref().map(drain::ChildLease::hold);
+	Ok(spawn_registered(
+		check,
+		None,
+		registered,
+		(hold, None),
+		move |child, _cancel| work(child),
+	))
 }
 
 struct ChildRecord {
@@ -876,6 +920,15 @@ impl<T: 'static> TaskGroup<T> {
 	where
 		T: Send + 'static,
 	{
+		self.join_next_indexed().await.map(|(_, output)| output)
+	}
+
+	/// Like [`Self::join_next`], with the child's position in submission order
+	/// so the caller can merge refusal notes in call order (ADR 0234).
+	pub async fn join_next_indexed(&mut self) -> Option<(usize, IsolatedOutput<T>)>
+	where
+		T: Send + 'static,
+	{
 		let joined = self.tasks.join_next().await?;
 		match joined {
 			Ok((index, output)) => {
@@ -885,7 +938,7 @@ impl<T: 'static> TaskGroup<T> {
 				if self.children.iter().all(|child| child.done) {
 					self.finished = true;
 				}
-				Some(output)
+				Some((index, output))
 			}
 			Err(error) if error.is_panic() => {
 				let panic = error.into_panic();

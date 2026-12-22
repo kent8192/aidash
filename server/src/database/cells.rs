@@ -374,9 +374,14 @@ impl CrossCellCoordinator {
 		T: Send + 'static,
 		R: Send + 'static,
 	{
-		super::provider_io::search_isolated_tasks(tasks, state, on_item)
+		let output = super::provider_io::search_isolated_tasks(tasks, state, on_item)
 			.await
-			.map_err(|_| Error::Unavailable("Cross-Cell search interrupted".into()))
+			.map_err(|_| Error::Unavailable("Cross-Cell search interrupted".into()))?;
+		// Neither a hit nor "found nowhere" stands once the epoch moved.
+		if output.visibility_stale {
+			return Err(Error::StaleInference);
+		}
+		Ok(output.value)
 	}
 }
 

@@ -1705,6 +1705,7 @@ class TaskIsolationTests(unittest.TestCase):
             "  let _ = pool.begin_serializable(&scope).await;\n"
             "  let _ = pool.connection().begin().await;\n"
             "  let _ = Access::begin().await;\n"
+            "  task_group::try_spawn_detached_root(check, &supervisor, work);\n"
             "}\n",
         )
         errors = static_checks.check_task_isolation(tree.root, allowlist={})
@@ -1732,6 +1733,7 @@ class TaskIsolationTests(unittest.TestCase):
             "forbidden raw-spawn (jobs.spawn()",
             "enterprise/server/src/bad_root_and_tx.rs:3: forbidden outside-tx-root",
             "enterprise/server/src/bad_root_and_tx.rs:4: forbidden independent-root",
+            "enterprise/server/src/bad_root_and_tx.rs:9: forbidden independent-root",
             "forbidden tx-owner (pool.begin()",
             "forbidden tx-owner (pool.begin_serializable()",
             "forbidden tx-owner (.connection().begin()",

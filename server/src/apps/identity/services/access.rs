@@ -1048,32 +1048,43 @@ impl Access {
 	}
 
 	/// Open a transaction on `pool` under `scope`, let `prepare` build an
-	/// [`Access`] (and optional guard held until `access.settle` completes),
-	/// and run `work` inside the disposal fence.
-	pub(crate) async fn scoped_with_opened_tx<G, T>(
+	/// [`Access`] (and an optional transaction whose locks are held until
+	/// `access.settle` completes), and run `work` inside the disposal fence.
+	/// `work` learns whether such a transaction is held.
+	pub(crate) async fn scoped_with_opened_tx<T>(
 		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		scope: &aidash_application::tenancy::TenancyScope,
-		prepare: impl AsyncFnOnce(crate::database::native::Transaction) -> Result<(Self, G)>,
-		work: impl for<'a, 'g> AsyncFnOnce(&'a mut Self, &'g G) -> Result<T>,
+		prepare: impl AsyncFnOnce(
+			crate::database::native::Transaction,
+		) -> Result<(Self, Option<crate::database::native::Transaction>)>,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self, bool) -> Result<T>,
 	) -> Result<T> {
 		let (value, starts) =
 			crate::database::native::with_disposal_fence(outside, "Access::scoped", async || {
 				let tx = match pool.begin(scope).await {
 					Ok(tx) => tx,
-					Err(error) => return (Err(error), true),
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
 				};
-				let (mut access, guard) = match prepare(tx).await {
+				let (mut access, held) = match prepare(tx).await {
 					Ok(pair) => pair,
 					Err(error) => {
 						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
 						return (Err(error), disposed);
 					}
 				};
-				let outcome = work(&mut access, &guard).await;
-				let settled = access.settle(outcome).await;
-				drop(guard);
-				settled
+				let outcome = work(&mut access, held.is_some()).await;
+				let (settled, mut disposed) = access.settle(outcome).await;
+				if let Some(held) = held
+					&& let Err(error) = held.rollback().await
+				{
+					tracing::warn!(%error, "releasing a held authority failed");
+					disposed = false;
+				}
+				(settled, disposed)
 			})
 			.await?;
 		if let Some(starts) = starts {
@@ -1129,7 +1140,9 @@ impl Access {
 		let setup_identity = identity.clone();
 		let setup = Box::pin(async move {
 			let mut access = Self::begin_with_lock(&setup_store, &setup_identity, false).await?;
-			prepare(&mut access).await?;
+			if let Err(error) = prepare(&mut access).await {
+				return Err(access.abandon(error).await);
+			}
 			Ok(Some(access))
 		});
 		Self::scoped_boxed(outside, setup, move |access, _within| work(access))
@@ -1158,7 +1171,10 @@ impl Access {
 	pub(crate) async fn begin_proof(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
 		identity.check_binding_read_only(&store.pool).await?;
 		let mut tx = store.pool.begin(&identity.tenancy()?).await?;
-		let snapshot = identity.lock_with_mode(&mut tx, false).await?;
+		let snapshot = match identity.lock_with_mode(&mut tx, false).await {
+			Ok(snapshot) => snapshot,
+			Err(error) => return Err(tx.abandon(error).await),
+		};
 		let mut access = Self::from_transaction(
 			tx,
 			&store.pool,
@@ -1209,7 +1225,9 @@ impl Access {
 		let exclusive = may_allow(read);
 		let access = Self::begin_with_lock(store, identity, exclusive).await?;
 		if !exclusive && may_allow(&access.snapshot.bundle) {
-			return Err(Error::Conflict("authorization revision changed".into()));
+			return Err(access
+				.abandon(Error::Conflict("authorization revision changed".into()))
+				.await);
 		}
 		Ok(access)
 	}
@@ -1262,8 +1280,15 @@ impl Access {
 			subject: subject.into(),
 		};
 		let mut tx = store.pool.begin(&identity.tenancy()?).await?;
-		let snapshot = Authorization::load_with_mode(&mut tx, tenant, exclusive).await?;
-		super::identity::require_live_subject(&mut *tx, &snapshot, subject).await?;
+		let snapshot = match Authorization::load_with_mode(&mut tx, tenant, exclusive).await {
+			Ok(snapshot) => snapshot,
+			Err(error) => return Err(tx.abandon(error).await),
+		};
+		if let Err(error) =
+			super::identity::require_live_subject(&mut *tx, &snapshot, subject).await
+		{
+			return Err(tx.abandon(error).await);
+		}
 		Ok(Self::from_transaction(
 			tx,
 			&store.pool,
@@ -1284,7 +1309,10 @@ impl Access {
 	) -> Result<Self> {
 		identity.check_binding(pool).await?;
 		let mut tx = pool.begin(&identity.tenancy()?).await?;
-		let snapshot = identity.lock_with_mode(&mut tx, exclusive).await?;
+		let snapshot = match identity.lock_with_mode(&mut tx, exclusive).await {
+			Ok(snapshot) => snapshot,
+			Err(error) => return Err(tx.abandon(error).await),
+		};
 		Ok(Self::from_transaction(
 			tx, pool, node, wire, identity, snapshot,
 		))
@@ -2391,6 +2419,12 @@ impl Access {
 			unavailable_peers: self.unavailable_peers,
 		};
 		(tx, starts, finisher)
+	}
+
+	/// Dispose of an authority whose setup failed before any work began.
+	pub(crate) async fn abandon(self, cause: Error) -> Error {
+		let (tx, _starts, _finisher) = self.into_disposal();
+		tx.abandon(cause).await
 	}
 
 	pub async fn finish<T>(self, result: Result<T>) -> Result<T> {

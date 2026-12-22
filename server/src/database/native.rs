@@ -578,6 +578,18 @@ impl Transaction {
 	pub async fn rollback(self) -> Result<()> {
 		Ok(self.into_owner()?.rollback().await?)
 	}
+	/// Roll back after `cause` and wait for it, so that a transaction whose
+	/// setup failed is disposed of before its caller goes on. The returned error
+	/// says when the rollback could not be confirmed.
+	pub(crate) async fn abandon(self, cause: Error) -> Error {
+		match self.rollback().await {
+			Ok(()) => cause,
+			Err(rollback_error) => {
+				tracing::warn!(%rollback_error, "rolling back a failed setup failed");
+				super::limits::unconfirmed_rollback_with(cause, rollback_error).into()
+			}
+		}
+	}
 	pub(crate) fn observe_memory(&mut self, unit: &aidash_domain::memory::Unit) -> Result<()> {
 		self.pool.require_memory_serving()?;
 		Arc::make_mut(&mut self.active_mut().memory).insert(unit.id, unit.clone());
@@ -806,7 +818,8 @@ pub(crate) async fn with_disposal_fence<T>(
 				remaining
 					.lock()
 					.unwrap_or_else(std::sync::PoisonError::into_inner)
-					.is_some()
+					.as_ref()
+					.is_some_and(|fence| !fence.is_sibling())
 			},
 			async || super::disposal::scope(slot, work).await,
 		)

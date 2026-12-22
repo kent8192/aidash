@@ -403,16 +403,20 @@ impl SubjectIdentity {
 		crate::database::native::in_other_cell(self.check_binding(&pool)).await?;
 		let mut authority = pool.begin_in_cell(&self.tenancy()?).await?;
 		let snapshot = if local_bearer {
-			let current =
-				AuthorizationBundle::lock_snapshot(&mut *authority, &self.tenant, false).await?;
-			if current.revision != local.revision {
-				return Err(Error::Unavailable("Node policy is catching up".into()));
+			match AuthorizationBundle::lock_snapshot(&mut *authority, &self.tenant, false).await {
+				Ok(current) if current.revision != local.revision => {
+					Err(Error::Unavailable("Node policy is catching up".into()))
+				}
+				Ok(current) => self.lock_holder(tx, current, policy.as_ref()).await,
+				Err(error) => Err(error),
 			}
-			self.lock_holder(tx, current, policy.as_ref()).await?
 		} else {
-			self.lock_with_mode(&mut authority, false).await?
+			self.lock_with_mode(&mut authority, false).await
 		};
-		Ok((snapshot, Some(authority)))
+		match snapshot {
+			Ok(snapshot) => Ok((snapshot, Some(authority))),
+			Err(error) => Err(authority.abandon(error).await),
+		}
 	}
 
 	/// Locks this subject's credential and session under an already-held policy.

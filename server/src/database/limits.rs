@@ -345,7 +345,7 @@ fn bounded_stream<'a>(deadline: Option<Duration>, stream: RowStream<'a>) -> RowS
 /// closure: `async_trait` futures cannot name the closure's lifetimes.
 macro_rules! checked {
 	($self:ident, $tx:ident => $call:expr) => {
-		if super::visibility::current().is_some() {
+		if super::visibility::required() {
 			let mut $tx = $self.start(None).await?;
 			return match $call.await {
 				Ok(value) => {
@@ -693,7 +693,7 @@ impl Bounded {
 
 	fn stream<'a>(&'a self, stream: RowStream<'a>) -> RowStream<'a> {
 		debug_assert!(
-			super::visibility::current().is_none(),
+			!super::visibility::required(),
 			"an autocommit row stream cannot be checked against a Visibility Epoch; open a transaction"
 		);
 		Box::pin(

@@ -92,9 +92,26 @@ pub struct DisposalFence {
 	owner: tracking::Owner,
 	operation: &'static str,
 	active: bool,
+	sibling: bool,
 }
 
 impl DisposalFence {
+	/// An inactive fence of the same loan for the next transaction it opens, so
+	/// that each one is fenced until its own disposal is confirmed.
+	pub fn sibling(&self) -> Self {
+		Self {
+			owner: self.owner,
+			operation: self.operation,
+			active: false,
+			sibling: true,
+		}
+	}
+
+	/// Whether an earlier transaction of the loan already took a fence.
+	pub fn is_sibling(&self) -> bool {
+		self.sibling
+	}
+
 	/// Activate this fence for its owner. Idempotent when already active.
 	pub fn activate(&mut self) {
 		if !self.active {
@@ -228,6 +245,7 @@ impl OutsideTx {
 			owner: self.owner,
 			operation,
 			active: false,
+			sibling: false,
 		}
 	}
 

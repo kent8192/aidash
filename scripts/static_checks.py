@@ -1981,7 +1981,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/registry/services/management.rs", "source_revocations"): 1,
     ("server/src/apps/execution/capabilities/services/operations.rs", "read_recheck_maintenance"): 1,
     ("server/src/apps/execution/services/management.rs", "run_media_message"): 1,
-    ("server/src/apps/knowledge/repositories/engine_jobs/closing.rs", "scheduled_after_terminal"): 1,
     ("server/src/apps/knowledge/services/memory_recovery.rs", "execute"): 1,
     ("server/src/apps/knowledge/views/entries.rs", "cleanup"): 1,
     ("server/src/apps/knowledge/views/entries.rs", "configure"): 1,
@@ -2536,7 +2535,7 @@ TASK_HANDLE_BIND_RE = re.compile(
     + r"(?:tokio\s*::\s*runtime\s*::\s*)?Handle\b"
 )
 TASK_OUTSIDE_TX_ROOT_RE = re.compile(r"\bOutsideTx\s*::\s*with_root\b")
-TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\btry_spawn_independent_root\s*\(")
+TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\btry_spawn_(?:independent|detached)_root\s*\(")
 TASK_TX_OWNER_RE = re.compile(
     r"\b(?:[\w.]*\bpool)\s*\.\s*begin(?:_serializable)?\s*\("
     r"|\.\s*connection\s*\(\s*\)\s*\.\s*begin(?:_with_isolation)?\s*\("

@@ -110,7 +110,10 @@ async fn expire(
 		&store.pool,
 		&scope,
 		async |mut tx| {
-			let snapshot = Authorization::load(&mut tx, tenant).await?;
+			let snapshot = match Authorization::load(&mut tx, tenant).await {
+				Ok(snapshot) => snapshot,
+				Err(error) => return Err(tx.abandon(error).await),
+			};
 			Ok((
 				Access::from_transaction(
 					tx,
@@ -120,10 +123,10 @@ async fn expire(
 					&identity,
 					snapshot,
 				),
-				(),
+				None,
 			))
 		},
-		async |access, ()| {
+		async |access, _held| {
 			let mut scope =
 				crate::apps::execution::repositories::thread_lifecycle::Scope { store, access };
 			scope.serialize().await?;
