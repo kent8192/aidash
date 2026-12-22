@@ -1,6 +1,10 @@
 //! Saved Site Sign-in metadata (ADR 0164). One person's scope serializes saves,
 //! deletions and loads of that person across processes.
-use super::super::models::site_signins::SiteSignin as Record;
+use super::super::{
+	models::site_signins::SiteSignin as Record,
+	services::secret_authority::{self, Authority},
+};
+use crate::database::native::Transaction;
 use aidash_application::{
 	Error, Result,
 	site_signins::{Repository, Scope},
@@ -25,9 +29,18 @@ pub struct NativeRepository {
 	pub pool: crate::database::native::Pool,
 }
 struct NativeScope {
-	tx: Box<dyn TransactionExecutor>,
+	tx: Transaction,
 	tenant: String,
 	subject: String,
+	/// Who changes the sign-ins in this scope, if a person asked for it.
+	authority: Option<Authority>,
+	changed: bool,
+}
+/// [`NativeRepository`] for one person's change: it happens only if that
+/// person may still make it (ADR 0234).
+pub(crate) struct AuthorizedRepository {
+	pub native: NativeRepository,
+	pub authority: Authority,
 }
 fn framework(e: impl Into<reinhardt::core::exception::Error>) -> Error {
 	crate::Error::from(e.into()).into()
@@ -59,25 +72,42 @@ async fn lock(tx: &mut dyn TransactionExecutor, key: String) -> Result<()> {
 		.map_err(crate::Error::from)?;
 	Ok(())
 }
-#[async_trait]
-impl Repository for NativeRepository {
-	async fn begin(&self, tenant: &str, subject: &str) -> Result<Box<dyn Scope>> {
-		let mut tx = self
-			.pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?
-			.into_executor()
-			.await?;
-		lock(
-			tx.as_mut(),
-			serde_json::json!([tenant, subject]).to_string(),
-		)
-		.await?;
+impl NativeRepository {
+	async fn open(
+		&self,
+		tenant: &str,
+		subject: &str,
+		authority: Option<Authority>,
+	) -> Result<Box<dyn Scope>> {
+		let mut tx = self.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+		let key = serde_json::json!([tenant, subject]).to_string();
+		if let Err(error) = lock(tx.as_mut(), key).await {
+			return Err(tx.abandon(error.into()).await.into());
+		}
 		Ok(Box::new(NativeScope {
 			tx,
 			tenant: tenant.into(),
 			subject: subject.into(),
+			authority,
+			changed: false,
 		}))
+	}
+}
+#[async_trait]
+impl Repository for AuthorizedRepository {
+	async fn begin(&self, tenant: &str, subject: &str) -> Result<Box<dyn Scope>> {
+		self.native
+			.open(tenant, subject, Some(self.authority.clone()))
+			.await
+	}
+	async fn subjects(&self, tenant: &str) -> Result<Vec<String>> {
+		self.native.subjects(tenant).await
+	}
+}
+#[async_trait]
+impl Repository for NativeRepository {
+	async fn begin(&self, tenant: &str, subject: &str) -> Result<Box<dyn Scope>> {
+		self.open(tenant, subject, None).await
 	}
 	async fn subjects(&self, tenant: &str) -> Result<Vec<String>> {
 		let pool = self.pool.clone();
@@ -125,6 +155,7 @@ impl Scope for NativeScope {
 		if row.tenant != self.tenant || row.subject != self.subject {
 			return Err(Error::Forbidden);
 		}
+		self.changed = true;
 		let exists = self.list().await?.iter().any(|r| r.id == row.id);
 		let record = Record::build()
 			.id(row.id)
@@ -159,7 +190,19 @@ impl Scope for NativeScope {
 			.map_err(framework)?;
 		Ok(())
 	}
+	async fn confirm(&mut self) -> Result<()> {
+		if let Some(authority) = &self.authority {
+			authority.require(&mut self.tx).await?;
+		}
+		Ok(())
+	}
 	async fn commit(self: Box<Self>) -> Result<()> {
-		Ok(self.tx.commit().await.map_err(crate::Error::from)?)
+		let Self {
+			tx,
+			authority,
+			changed,
+			..
+		} = *self;
+		Ok(secret_authority::commit(tx, authority.filter(|_| changed).as_ref()).await?)
 	}
 }

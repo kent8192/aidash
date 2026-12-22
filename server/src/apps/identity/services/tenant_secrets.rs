@@ -1,7 +1,13 @@
 //! Tenant Secret HTTP composition and live policy decisions (ADR 0051). Only a
 //! Subject of the Tenant manages its Tenant Secrets, under `secret.manage`; a
 //! Deployment Administrator does not.
-use super::super::serializers::tenant_secrets::{Revision, Write};
+use super::{
+	super::{
+		repositories::tenant_secrets::{AuthorizedRepository, NativeRepository},
+		serializers::tenant_secrets::{Revision, Write},
+	},
+	secret_authority::{Authority, still_allowed},
+};
 use crate::{
 	Error, Result,
 	authorization::{access::Access, identity::Actor},
@@ -21,7 +27,49 @@ pub struct Management {
 pub async fn provide(#[inject] runtime: Federation) -> Management {
 	Management { runtime }
 }
+/// The configured service for one person's change: each record it writes
+/// commits only if `authority` still allows it.
+pub(crate) fn authorized_service(
+	store: &crate::store::Store,
+	service: &Service,
+	authority: &Authority,
+) -> Service {
+	Service {
+		repository: Arc::new(AuthorizedRepository {
+			native: NativeRepository {
+				pool: store.control_pool.clone(),
+			},
+			authority: authority.clone(),
+		}),
+		store: service.store.clone(),
+		reader: service.reader.clone(),
+		calls: service.calls.clone(),
+		fingerprint_key: service.fingerprint_key.clone(),
+		max_per_tenant: service.max_per_tenant,
+	}
+}
+fn change_action(owner: Ownership) -> &'static str {
+	if owner == Ownership::Me {
+		SECRET_USE
+	} else {
+		SECRET_MANAGE
+	}
+}
 impl Management {
+	/// What the change of `name` must still be allowed to do when it commits.
+	fn authority(
+		&self,
+		actor: &Actor,
+		tenant: &str,
+		name: &str,
+		action: &str,
+	) -> Result<Authority> {
+		Ok(Authority::new(
+			&self.runtime.store,
+			self.subject(actor, tenant)?,
+			still_allowed("secret", name, json!({"name": name}), action),
+		))
+	}
 	fn service(&self) -> Result<Arc<Service>> {
 		self.runtime.store.tenant_secrets.clone().ok_or_else(|| {
 			Error::NotFound("Tenant Secrets are not available on this Deployment".into())
@@ -120,20 +168,12 @@ impl Management {
 		input: Write,
 	) -> Result<Metadata> {
 		let service = self.service()?;
-		self.authorize(
-			outside,
-			&actor,
-			&tenant,
-			&name,
-			if input.owner == Ownership::Me {
-				&[SECRET_USE]
-			} else {
-				&[SECRET_MANAGE]
-			},
-		)
-		.await?;
+		let action = change_action(input.owner);
+		self.authorize(outside, &actor, &tenant, &name, &[action])
+			.await?;
 		let subject = self.subject(&actor, &tenant)?.subject.clone();
-		service
+		let authority = self.authority(&actor, &tenant, &name, action)?;
+		let result = authorized_service(&self.runtime.store, &service, &authority)
 			.put_owned(
 				&tenant,
 				input.owner.subject(&subject),
@@ -146,7 +186,8 @@ impl Management {
 				&subject,
 			)
 			.await
-			.map_err(Into::into)
+			.map_err(Error::from);
+		authority.record_refusal(outside, result).await
 	}
 	pub async fn delete(
 		&self,
@@ -157,20 +198,12 @@ impl Management {
 		input: Revision,
 	) -> Result<Metadata> {
 		let service = self.service()?;
-		self.authorize(
-			outside,
-			&actor,
-			&tenant,
-			&name,
-			if input.owner == Ownership::Me {
-				&[SECRET_USE]
-			} else {
-				&[SECRET_MANAGE]
-			},
-		)
-		.await?;
+		let action = change_action(input.owner);
+		self.authorize(outside, &actor, &tenant, &name, &[action])
+			.await?;
 		let subject = self.subject(&actor, &tenant)?.subject.clone();
-		service
+		let authority = self.authority(&actor, &tenant, &name, action)?;
+		let result = authorized_service(&self.runtime.store, &service, &authority)
 			.delete_owned(
 				&tenant,
 				input.owner.subject(&subject),
@@ -179,6 +212,7 @@ impl Management {
 				&subject,
 			)
 			.await
-			.map_err(Into::into)
+			.map_err(Error::from);
+		authority.record_refusal(outside, result).await
 	}
 }

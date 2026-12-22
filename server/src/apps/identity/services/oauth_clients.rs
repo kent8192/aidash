@@ -1,7 +1,10 @@
 //! HTTP authorization and composition for registered clients and scope ceilings.
-use super::super::{
-	repositories::oauth_clients::{NativeRepository, ScopeWork, run_scope},
-	serializers::oauth_clients::{CeilingWrite, Write},
+use super::{
+	super::{
+		repositories::oauth_clients::{NativeRepository, ScopeWork, run_scope},
+		serializers::oauth_clients::{CeilingWrite, Write},
+	},
+	secret_authority::{Check, still_allowed},
 };
 use crate::{
 	Error, Result,
@@ -41,11 +44,6 @@ pub(crate) fn service(store: &crate::store::Store) -> Service {
 			.map(|credentials| credentials.store.clone()),
 	}
 }
-/// What the caller must still be allowed to do, checked in the transaction
-/// that acts on it.
-pub(crate) type Check =
-	Arc<dyn for<'a> Fn(&'a mut Access) -> BoxFuture<'a, Result<()>> + Send + Sync>;
-
 /// Runs every scope of the service under the caller's current authority. The
 /// Secret Store calls between them hold no transaction, so an Authority Change
 /// can commit there; then the next scope refuses.
@@ -99,12 +97,8 @@ pub(crate) fn authorized_service(
 		..service(store)
 	}
 }
-fn still_allowed(kind: &'static str, key: &str, action: &'static str) -> Check {
-	let key = key.to_owned();
-	Arc::new(move |access: &mut Access| -> BoxFuture<'_, Result<()>> {
-		let resource = access.resource(kind, &key, json!({"name":key}));
-		Box::pin(async move { access.recheck(&resource, action).await })
-	})
+fn named(kind: &'static str, key: &str, action: &'static str) -> Check {
+	still_allowed(kind, key, json!({"name":key}), action)
 }
 fn subject<'a>(
 	actor: &'a Actor,
@@ -286,7 +280,7 @@ impl Management {
 			}
 		})
 		.await?;
-		let check = still_allowed("secret", &stored_issuer, action);
+		let check = named("secret", &stored_issuer, action);
 		authorized_service(&self.runtime.store, identity, check)
 			.put(
 				outside,
@@ -322,7 +316,7 @@ impl Management {
 		};
 		self.authorize(outside, &actor, &tenant, "secret", &row.issuer, &[action])
 			.await?;
-		let check = still_allowed("secret", &row.issuer, action);
+		let check = named("secret", &row.issuer, action);
 		authorized_service(&self.runtime.store, identity, check)
 			.delete(outside, &tenant, row.owner.as_deref(), id)
 			.await
@@ -368,7 +362,7 @@ impl Management {
 			&[CONNECTION_SCOPES_UPDATE],
 		)
 		.await?;
-		let check = still_allowed("connection_scopes", &resource, CONNECTION_SCOPES_UPDATE);
+		let check = named("connection_scopes", &resource, CONNECTION_SCOPES_UPDATE);
 		authorized_service(&self.runtime.store, subject(&actor, &tenant)?, check)
 			.put_ceiling(
 				outside,
@@ -397,7 +391,7 @@ impl Management {
 			&[CONNECTION_SCOPES_UPDATE],
 		)
 		.await?;
-		let check = still_allowed("connection_scopes", &resource, CONNECTION_SCOPES_UPDATE);
+		let check = named("connection_scopes", &resource, CONNECTION_SCOPES_UPDATE);
 		authorized_service(&self.runtime.store, subject(&actor, &tenant)?, check)
 			.delete_ceiling(outside, &tenant, &resource)
 			.await

@@ -44,6 +44,12 @@ impl Store for Gated {
 	async fn create(&self, tenant: &str, id: Uuid) -> StoreResult<()> {
 		self.store.create(tenant, id).await
 	}
+	fn secret_resource(&self, id: Uuid) -> String {
+		self.store.secret_resource(id)
+	}
+	async fn create_secret(&self, tenant: &str, id: Uuid) -> StoreResult<()> {
+		self.store.create_secret(tenant, id).await
+	}
 	async fn create_oauth_client(&self, tenant: &str, id: Uuid) -> StoreResult<()> {
 		self.store.create_oauth_client(tenant, id).await
 	}
@@ -901,5 +907,137 @@ async fn a_client_secret_write_excludes_other_changes_and_needs_the_current_auth
 		store.versions("alpha", &resource).await.unwrap(),
 		vec![saved.pinned_version.unwrap()],
 		"the refused version is destroyed"
+	);
+}
+
+struct AnyKey;
+#[async_trait::async_trait]
+impl aidash_application::provider_credentials::KeyValidator for AnyKey {
+	async fn validate(
+		&self,
+		_: aidash_domain::provider_credentials::Provider,
+		_: &secrecy::SecretString,
+	) -> StoreResult<aidash_application::provider_credentials::Validation> {
+		Ok(aidash_application::provider_credentials::Validation { warnings: vec![] })
+	}
+}
+
+/// The new value reaches the Store before the record that makes it usable. An
+/// authority that ends in that time does not commit the record.
+#[rstest]
+#[case::tenant_secret("secret.manage")]
+#[case::provider_credential("provider_credential.rotate")]
+#[timeout(Duration::from_secs(600))]
+#[tokio::test]
+async fn a_replaced_secret_needs_the_authority_it_commits_under(
+	#[future] endpoint: EndpointFixture,
+	#[case] action: &str,
+) {
+	let mut f = endpoint.await;
+	endpoint_fixtures::tenant_scope(&f.runtime.store, "alpha").await;
+	let policy = |actions: &[&str]| {
+		json!({
+			"tenant":"alpha", "subjects":{"alice":{"kind":"user","roles":["member"]}},
+			"roles":{"member":{}}, "policies":[{"id":"use", "effect":"allow", "subjects":{"roles":["member"]}, "actions":actions, "resources":{"kinds":["*"]}}]
+		})
+	};
+	let create = "provider_credential.create";
+	endpoint_fixtures::replace_policy(&f.runtime.store, "alpha", policy(&[action, create])).await;
+	let store = personal_credentials::configure(&mut f.runtime).await;
+	let gate = Arc::new(tokio::sync::Mutex::new(()));
+	let writing = Arc::new(tokio::sync::Notify::new());
+	let gated = Arc::new(Gated {
+		store: store.clone(),
+		gate: gate.clone(),
+		writing: writing.clone(),
+	});
+	let credentials = f.runtime.store.provider_credentials.as_ref().unwrap();
+	f.runtime.store.provider_credentials = Some(Arc::new(
+		aidash_application::provider_credentials::Service {
+			repository: credentials.repository.clone(),
+			store: gated.clone(),
+			validator: Arc::new(AnyKey),
+			exchange: credentials.exchange.clone(),
+			fingerprint_key: credentials.fingerprint_key.clone(),
+			max_per_tenant: credentials.max_per_tenant,
+			supplied_keys: true,
+		},
+	));
+	let secrets = f.runtime.store.tenant_secrets.as_ref().unwrap();
+	f.runtime.store.tenant_secrets = Some(Arc::new(aidash_application::tenant_secrets::Service {
+		repository: secrets.repository.clone(),
+		store: gated,
+		reader: secrets.reader.clone(),
+		calls: secrets.calls.clone(),
+		fingerprint_key: secrets.fingerprint_key.clone(),
+		max_per_tenant: secrets.max_per_tenant,
+	}));
+	f.context.set_singleton(f.runtime.clone());
+	let token = aidash_server::authorization::Authorization {
+		pool: f.runtime.store.pool.clone(),
+	}
+	.issue_credential("alpha", "alice", 3600, "admin")
+	.await
+	.unwrap()
+	.token;
+	let client = reqwest::Client::new();
+	let tenant = format!("{}/api/tenants/alpha", f.server.url);
+	let named = action == "secret.manage";
+	let write = |id: Option<&str>, value: &str, revision: i64| {
+		let request = if named {
+			client
+				.put(format!("{tenant}/secrets/shared-key"))
+				.json(&json!({
+					"expected_revision":revision, "value":value, "hosts":["api.example.test"],
+				}))
+		} else {
+			let mut body = json!({"provider":"openrouter", "key":value});
+			if let Some(id) = id {
+				body["provider_credential_id"] = json!(id);
+				body["expected_revision"] = json!(revision);
+			}
+			client
+				.post(format!("{tenant}/provider-credentials"))
+				.json(&body)
+		};
+		request.bearer_auth(&token).send()
+	};
+	let created = write(None, "first-replaced-secret-canary", 0)
+		.await
+		.unwrap();
+	assert_eq!(created.status(), 200);
+	writing.notified().await;
+	let created: serde_json::Value = created.json().await.unwrap();
+	let (id, revision) = (
+		created["id"].as_str().unwrap().to_owned(),
+		created["revision"].as_i64().unwrap(),
+	);
+	let resource = if named {
+		store.secret_resource(id.parse().unwrap())
+	} else {
+		store.resource(id.parse().unwrap())
+	};
+	let versions = store.versions("alpha", &resource).await.unwrap();
+
+	let held = gate.clone().lock_owned().await;
+	let replacement = tokio::spawn(write(Some(&id), "second-replaced-secret-canary", revision));
+	writing.notified().await;
+	endpoint_fixtures::replace_policy(&f.runtime.store, "alpha", policy(&["secret.use"])).await;
+	drop(held);
+	assert_eq!(replacement.await.unwrap().unwrap().status(), 403);
+
+	assert_eq!(
+		store.versions("alpha", &resource).await.unwrap(),
+		versions,
+		"the refused version is not usable"
+	);
+	endpoint_fixtures::replace_policy(&f.runtime.store, "alpha", policy(&[action, create])).await;
+	let accepted = write(Some(&id), "third-replaced-secret-canary", revision)
+		.await
+		.unwrap();
+	assert_eq!(
+		accepted.status(),
+		200,
+		"the refused change kept the revision"
 	);
 }

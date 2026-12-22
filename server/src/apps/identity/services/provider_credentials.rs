@@ -1,6 +1,10 @@
 //! Provider Credential HTTP composition, live policy decisions, and immutable admission pins.
-use super::super::serializers::provider_credentials::{
-	BindingUpdate, Page, Revision, Supplied, Supply,
+use super::{
+	super::{
+		repositories::provider_credentials::{AuthorizedRepository, NativeRepository},
+		serializers::provider_credentials::{BindingUpdate, Page, Revision, Supplied, Supply},
+	},
+	secret_authority::{Authority, still_allowed},
 };
 use crate::{
 	Error, Result,
@@ -45,6 +49,50 @@ impl Management {
 			.provider_credentials
 			.clone()
 			.ok_or_else(|| Error::NotFound("Secret Store is not configured".into()))
+	}
+	/// The configured service for one person's change, and the authority each
+	/// record it writes must still have when it commits.
+	fn authorized_service(
+		&self,
+		actor: &Actor,
+		id: &str,
+		provider: Provider,
+		kind: &'static str,
+		verb: &str,
+	) -> Result<(Service, Authority)> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let store = &self.runtime.store;
+		let authority = Authority::new(
+			store,
+			identity,
+			still_allowed(
+				kind,
+				id,
+				json!({"provider":provider.id()}),
+				format!("{kind}.{verb}"),
+			),
+		);
+		let service = self.service()?;
+		Ok((
+			Service {
+				repository: Arc::new(AuthorizedRepository {
+					native: NativeRepository {
+						pool: store.control_pool.clone(),
+						node: store.deployment.to_string(),
+					},
+					authority: authority.clone(),
+				}),
+				store: service.store.clone(),
+				validator: service.validator.clone(),
+				exchange: service.exchange.clone(),
+				fingerprint_key: service.fingerprint_key.clone(),
+				max_per_tenant: service.max_per_tenant,
+				supplied_keys: service.supplied_keys,
+			},
+			authority,
+		))
 	}
 	fn tenant(&self, actor: &Actor, tenant: &str) -> Result<()> {
 		aidash_domain::policy::identifier(tenant)?;
@@ -186,7 +234,13 @@ impl Management {
 		code: &str,
 		verifier: &SecretString,
 	) -> std::result::Result<Validated, AuthorizationFailure<Error>> {
-		let service = self.service()?;
+		let (service, authority) = self.authorized_service(
+			&actor,
+			&target.id().to_string(),
+			provider,
+			"provider_credential",
+			Self::authorization_verb(target),
+		)?;
 		let audit_error = self
 			.authorize_operation(
 				outside,
@@ -212,6 +266,7 @@ impl Management {
 			Ok(validated) => (Ok(validated), None),
 			Err(failure) => (Err(failure.error.into()), failure.key_settings_url),
 		};
+		let result = authority.record_refusal(outside, result).await;
 		log_audit_failure(audit_error, result).map_err(|error| AuthorizationFailure {
 			error,
 			key_settings_url,
@@ -253,7 +308,14 @@ impl Management {
 				Self::authorization_verb(target),
 			)
 			.await?;
-		let result = service
+		let (authorized, authority) = self.authorized_service(
+			&actor,
+			&target.id().to_string(),
+			provider,
+			"provider_credential",
+			Self::authorization_verb(target),
+		)?;
+		let result = authorized
 			.supply(
 				&tenant,
 				provider,
@@ -264,6 +326,7 @@ impl Management {
 			)
 			.await
 			.map_err(Error::from);
+		let result = authority.record_refusal(outside, result).await;
 		let validated = log_audit_failure(audit_error, result)?;
 		let bound = match target {
 			Target::Connect { id } => {
@@ -453,16 +516,26 @@ impl Management {
 				if delete { "delete" } else { "revoke" },
 			)
 			.await?;
+		let (authorized, authority) = self.authorized_service(
+			&actor,
+			&id.to_string(),
+			row.provider,
+			"provider_credential",
+			if delete { "delete" } else { "revoke" },
+		)?;
 		let result = if delete {
-			service
+			authorized
 				.delete(&tenant, id, input.expected_revision, Self::actor(&actor))
 				.await
 		} else {
-			service
+			authorized
 				.revoke(&tenant, id, input.expected_revision, Self::actor(&actor))
 				.await
 		};
-		log_audit_failure(audit_error, result.map_err(Into::into))
+		let result = authority
+			.record_refusal(outside, result.map_err(Error::from))
+			.await;
+		log_audit_failure(audit_error, result)
 	}
 	pub async fn bindings(
 		&self,
@@ -517,8 +590,14 @@ impl Management {
 		provider: String,
 		input: BindingUpdate,
 	) -> Result<Binding> {
-		let service = self.service()?;
 		let provider = Provider::credential(&provider)?;
+		let (service, authority) = self.authorized_service(
+			&actor,
+			provider.id(),
+			provider,
+			"provider_credential_binding",
+			"update",
+		)?;
 		let audit_error = self
 			.authorize_operation(
 				outside,
@@ -539,7 +618,8 @@ impl Management {
 				Self::actor(&actor),
 			)
 			.await
-			.map_err(Into::into);
+			.map_err(Error::from);
+		let result = authority.record_refusal(outside, result).await;
 		log_audit_failure(audit_error, result)
 	}
 }

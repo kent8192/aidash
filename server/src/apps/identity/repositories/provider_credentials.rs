@@ -1,14 +1,19 @@
 //! Native Tenant locks, metadata persistence, and metadata-only lifecycle events.
-use super::super::models::provider_credentials::{
-	ProviderCredential as Record, ProviderCredentialBinding as BindingRecord,
-	RunProviderCredential as Pin,
+use super::super::{
+	models::provider_credentials::{
+		ProviderCredential as Record, ProviderCredentialBinding as BindingRecord,
+		RunProviderCredential as Pin,
+	},
+	services::secret_authority::{self, Authority},
 };
+use crate::database::native::Transaction;
 use aidash_application::{
 	Error, Result,
-	provider_credentials::{Repository, Scope},
+	provider_credentials::{Repository, Scope, ScopeWork},
 };
 use aidash_domain::provider_credentials::{Binding, ProviderCredential, State};
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use reinhardt::db::{
 	backends::TransactionExecutor,
 	orm::{Model, execution::convert_values},
@@ -24,9 +29,45 @@ pub struct NativeRepository {
 	pub pool: crate::database::native::Pool,
 	pub node: String,
 }
-struct NativeScope {
-	tx: Box<dyn TransactionExecutor>,
+/// A scope that opened its transaction commits it. One on a caller's
+/// transaction leaves that to the caller.
+enum Held<'a> {
+	Owned(Transaction),
+	Lent(&'a mut Transaction),
+}
+impl AsMut<dyn TransactionExecutor> for Held<'_> {
+	fn as_mut(&mut self) -> &mut (dyn TransactionExecutor + 'static) {
+		match self {
+			Self::Owned(tx) => tx.as_mut(),
+			Self::Lent(tx) => (**tx).as_mut(),
+		}
+	}
+}
+struct NativeScope<'a> {
+	tx: Held<'a>,
 	tenant: String,
+	/// Who changes the credentials in this scope, if a person asked for it.
+	authority: Option<Authority>,
+	changed: bool,
+}
+/// [`NativeRepository`] for one person's change: each record commits only if
+/// that person may still make the change (ADR 0234).
+pub(crate) struct AuthorizedRepository {
+	pub native: NativeRepository,
+	pub authority: Authority,
+}
+async fn lock(tx: &mut dyn TransactionExecutor, tenant: &str) -> crate::Result<()> {
+	let (sql, values) = Query::select()
+		.expr(SimpleExpr::FunctionCall(
+			"pg_advisory_xact_lock".into_iden(),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
+			)],
+		))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
 }
 fn contract(row: Record) -> Result<ProviderCredential> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
@@ -34,27 +75,65 @@ fn contract(row: Record) -> Result<ProviderCredential> {
 fn binding(row: BindingRecord) -> Result<Binding> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
 }
+impl NativeRepository {
+	async fn open(&self, tenant: &str, authority: Option<Authority>) -> Result<Box<dyn Scope>> {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let mut tx = self.pool.begin(&scope).await?;
+		if let Err(error) = lock(tx.as_mut(), tenant).await {
+			return Err(tx.abandon(error).await.into());
+		}
+		Ok(Box::new(NativeScope {
+			tx: Held::Owned(tx),
+			tenant: tenant.into(),
+			authority,
+			changed: false,
+		}))
+	}
+}
+#[async_trait]
+impl Repository for AuthorizedRepository {
+	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
+		self.native.open(tenant, Some(self.authority.clone())).await
+	}
+	async fn reconciliation_candidates(
+		&self,
+		after: Option<Uuid>,
+		limit: usize,
+	) -> Result<Vec<ProviderCredential>> {
+		self.native.reconciliation_candidates(after, limit).await
+	}
+}
 #[async_trait]
 impl Repository for NativeRepository {
 	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
-		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
-		let (sql, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
-				)],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?;
-		Ok(Box::new(NativeScope {
-			tx,
-			tenant: tenant.into(),
-		}))
+		self.open(tenant, None).await
+	}
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		tenant: &'o str,
+		work: ScopeWork<'o>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+			self.pool
+				.scoped_boxed(outside, &scope, move |tx, _within| {
+					Box::pin(async move {
+						lock(tx.as_mut(), tenant).await?;
+						let mut scope = NativeScope {
+							tx: Held::Lent(tx),
+							tenant: tenant.to_owned(),
+							authority: None,
+							changed: false,
+						};
+						work(&mut scope, std::marker::PhantomData)
+							.await
+							.map_err(crate::Error::from)
+					})
+				})
+				.await
+				.map_err(Into::into)
+		})
 	}
 	async fn reconciliation_candidates(
 		&self,
@@ -119,7 +198,7 @@ pub(crate) async fn list_in(
 }
 
 #[async_trait]
-impl Scope for NativeScope {
+impl Scope for NativeScope<'_> {
 	async fn get(&mut self, id: Uuid) -> Result<ProviderCredential> {
 		let rows = Record::objects()
 			.filter(Record::field_tenant().eq(&self.tenant))
@@ -147,6 +226,7 @@ impl Scope for NativeScope {
 			.map_err(crate::Error::from)? as usize)
 	}
 	async fn insert(&mut self, value: &ProviderCredential) -> Result<()> {
+		self.changed = true;
 		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
 		Record::objects()
 			.insert_with_executor(self.tx.as_mut(), &row)
@@ -159,6 +239,7 @@ impl Scope for NativeScope {
 		if value.tenant != self.tenant {
 			return Err(Error::Forbidden);
 		}
+		self.changed = true;
 		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
 		Record::objects()
 			.save_with_executor(self.tx.as_mut(), &row)
@@ -179,6 +260,7 @@ impl Scope for NativeScope {
 		rows.into_iter().map(binding).collect()
 	}
 	async fn bind(&mut self, value: &Binding, actor: &str) -> Result<()> {
+		self.changed = true;
 		let mut json = serde_json::to_value(value)?;
 		json["id"] = json!(format!("{}:{}", value.tenant, value.provider.id()));
 		let row: BindingRecord = serde_json::from_value(json)?;
@@ -205,7 +287,18 @@ impl Scope for NativeScope {
 		Ok(())
 	}
 	async fn commit(self: Box<Self>) -> Result<()> {
-		Ok(self.tx.commit().await.map_err(crate::Error::from)?)
+		let Self {
+			tx,
+			authority,
+			changed,
+			..
+		} = *self;
+		match tx {
+			Held::Owned(tx) => {
+				Ok(secret_authority::commit(tx, authority.filter(|_| changed).as_ref()).await?)
+			}
+			Held::Lent(_) => Ok(()),
+		}
 	}
 }
 
@@ -544,16 +637,7 @@ async fn admit_providers(
 		return Ok(());
 	}
 	for (provider, requirement) in providers {
-		let (lock, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
-				)],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&lock, convert_values(values)).await?;
+		lock(tx, tenant).await?;
 		let pin = pinned_credential_id(tx, tenant, run, &provider).await?;
 		let credential_id = match pin {
 			Some(id) => id,

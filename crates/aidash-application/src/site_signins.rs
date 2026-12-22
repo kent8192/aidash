@@ -44,6 +44,11 @@ pub trait Scope: Send {
 	/// the same domain.
 	async fn upsert(&mut self, row: &SiteSignin) -> Result<()>;
 	async fn remove(&mut self, id: Uuid) -> Result<()>;
+	/// Decides again whether the caller may delete, before the first value is
+	/// destroyed. What it read stays locked until the scope ends.
+	async fn confirm(&mut self) -> Result<()> {
+		Ok(())
+	}
 	async fn commit(self: Box<Self>) -> Result<()>;
 }
 #[async_trait]
@@ -134,6 +139,9 @@ impl Service {
 		let mut scope = self.repository.begin(tenant, person).await?;
 		let mut deleted = 0;
 		for row in scope.list().await?.into_iter().filter(|row| which(row)) {
+			if deleted == 0 {
+				scope.confirm().await?;
+			}
 			// The Store's contents go first, so no value outlives its row.
 			self.destroy_contents(&row).await?;
 			scope.remove(row.id).await?;

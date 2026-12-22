@@ -1,6 +1,10 @@
 //! Saved Site Sign-ins of the Agent Browser (ADR 0164): a person's own list and
 //! deletion, a Tenant Administrator's deletion without a view, and the removal
 //! of a person's sign-ins when they leave the Tenant.
+use super::{
+	super::repositories::site_signins::{AuthorizedRepository, NativeRepository},
+	secret_authority::{Authority, Check, still_a_person, still_allowed},
+};
 use crate::{
 	Error, Result,
 	authorization::{access::Access, identity::Actor},
@@ -26,6 +30,29 @@ impl SiteSignins {
 		self.runtime.store.site_signins.as_ref().ok_or_else(|| {
 			Error::NotFound("Saved Site Sign-ins are unavailable on this Deployment".into())
 		})
+	}
+	/// The configured service for one person's deletion, and the authority it
+	/// must still have when it destroys the first value.
+	fn authorized_service(&self, actor: &Actor, check: Check) -> Result<(Service, Authority)> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let store = &self.runtime.store;
+		let authority = Authority::new(store, identity, check);
+		let service = self.service()?;
+		Ok((
+			Service {
+				repository: Arc::new(AuthorizedRepository {
+					native: NativeRepository {
+						pool: store.control_pool.clone(),
+					},
+					authority: authority.clone(),
+				}),
+				store: service.store.clone(),
+				reader: service.reader.clone(),
+			},
+			authority,
+		))
 	}
 	/// The caller as a person of the Tenant, like a person's own connections.
 	async fn person(
@@ -104,10 +131,12 @@ impl SiteSignins {
 		domain: String,
 	) -> Result<Deletion> {
 		let subject = self.person(outside, &actor, &tenant).await?;
-		self.service()?
+		let (service, authority) = self.authorized_service(&actor, still_a_person())?;
+		let result = service
 			.delete_domain(&tenant, &subject, &domain)
 			.await
-			.map_err(Into::into)
+			.map_err(Error::from);
+		authority.record_refusal(outside, result).await
 	}
 	/// Deletes one person's sign-ins, or everyone's when `subject` is `None`.
 	pub(crate) async fn administer(
@@ -118,12 +147,21 @@ impl SiteSignins {
 		subject: Option<String>,
 	) -> Result<Deletion> {
 		self.administrator(outside, &actor, &tenant).await?;
-		let service = self.service()?;
-		match subject {
+		let (service, authority) = self.authorized_service(
+			&actor,
+			still_allowed(
+				"connection",
+				"site-signins",
+				serde_json::json!({}),
+				aidash_domain::identity::tenant_administration::CONNECTION_ADMINISTER,
+			),
+		)?;
+		let result = match subject {
 			Some(subject) => service.delete_person(&tenant, &subject).await,
 			None => service.delete_tenant(&tenant).await,
 		}
-		.map_err(Into::into)
+		.map_err(Error::from);
+		authority.record_refusal(outside, result).await
 	}
 }
 

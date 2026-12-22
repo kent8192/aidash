@@ -18,12 +18,15 @@ struct Repo {
 	clients: StdMutex<Vec<DynamicClient>>,
 	answers: StdMutex<Vec<(String, String)>>,
 	fail_commit: Arc<AtomicBool>,
+	/// The caller's authority ended before the commit.
+	refuse_commit: Arc<AtomicBool>,
 }
 struct Lease {
 	guard: OwnedMutexGuard<Data>,
 	data: Data,
 	owner: Owner,
 	fail: Arc<AtomicBool>,
+	refuse: Arc<AtomicBool>,
 }
 #[async_trait]
 impl Scope for Lease {
@@ -68,6 +71,9 @@ impl Scope for Lease {
 		if self.fail.swap(false, Ordering::SeqCst) {
 			return Err(unavailable());
 		}
+		if self.refuse.swap(false, Ordering::SeqCst) {
+			return Err(Error::Forbidden);
+		}
 		*self.guard = self.data.clone();
 		Ok(())
 	}
@@ -82,6 +88,7 @@ impl Repository for Repo {
 			data,
 			owner: owner.clone(),
 			fail: self.fail_commit.clone(),
+			refuse: self.refuse_commit.clone(),
 		}))
 	}
 	async fn prune_candidates(
@@ -563,6 +570,46 @@ async fn oauth_connections_owner_refresh_and_disconnect_lifecycle() {
 			.is_empty()
 	);
 	assert!(f.oauth.revoked.load(Ordering::SeqCst) > 0);
+}
+#[tokio::test]
+async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_commit() {
+	let f = Fixture::new();
+	f.repo.refuse_commit.store(true, Ordering::SeqCst);
+	let refused = f
+		.service
+		.begin(
+			&f.owner,
+			"https://mcp.example/mcp/",
+			&["read".into()],
+			None,
+			&mut Lookup,
+			&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
+			"/settings",
+		)
+		.await;
+	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(f.repo.rows.lock().await.rows.is_empty());
+	assert!(
+		f.secrets.0.lock().unwrap().is_empty(),
+		"the unused resource is deleted"
+	);
+
+	let begin = f.begin().await;
+	let id = begin.pending.connection;
+	f.repo.refuse_commit.store(true, Ordering::SeqCst);
+	let refused = f.service.complete(begin.pending, Some("code"), None).await;
+	assert!(matches!(refused, Err(Error::Forbidden)));
+	let row = f.repo.rows.lock().await.rows[&id].clone();
+	assert_eq!(row.state, ConnectionState::Pending);
+	assert!(
+		f.secrets
+			.versions(TENANT, &row.secret_resource)
+			.await
+			.unwrap()
+			.is_empty(),
+		"the token written for the refused change is destroyed"
+	);
+	assert_eq!(f.oauth.revoked.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
 async fn oauth_connections_recovers_receipt_after_failed_database_commit_without_refresh_replay() {

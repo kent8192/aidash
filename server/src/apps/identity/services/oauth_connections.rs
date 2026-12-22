@@ -1,9 +1,13 @@
 //! Browser OAuth orchestration, ownership and live policy checks (ADR 0100).
 use super::super::{
 	models::oauth_connections::OAuthAuthorization,
+	repositories::oauth_connections::{AuthorizedRepository, NativeRepository},
 	serializers::oauth_connections::{CallbackQuery, Probe, Start, Started},
 };
-use super::oidc::{self, BrowserOrigin};
+use super::{
+	oidc::{self, BrowserOrigin},
+	secret_authority::{Authority, Check, still_a_person, still_allowed},
+};
 use crate::{
 	Error, Result,
 	authorization::{access::Access, identity::Actor},
@@ -65,6 +69,34 @@ impl Connections {
 				Error::NotFound("OAuth Connections are unavailable on this Deployment".into())
 			})
 	}
+	/// The configured service for one person's change, and the authority each
+	/// record it writes must still have when it commits.
+	fn authorized_service(&self, actor: &Actor, check: Check) -> Result<(Service, Authority)> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let store = &self.runtime.store;
+		let authority = Authority::new(store, identity, check);
+		let service = self.service()?;
+		Ok((
+			Service {
+				repository: Arc::new(AuthorizedRepository {
+					native: NativeRepository {
+						pool: store.control_pool.clone(),
+						execution: store.pool.clone(),
+					},
+					authority: authority.clone(),
+				}),
+				store: service.store.clone(),
+				reader: service.reader.clone(),
+				calls: service.calls.clone(),
+				discovery: service.discovery.clone(),
+				tokens: service.tokens.clone(),
+				policy: service.policy.clone(),
+			},
+			authority,
+		))
+	}
 	async fn personal_owner(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -113,10 +145,9 @@ impl Connections {
 		id: Uuid,
 	) -> Result<Disconnection> {
 		let owner = self.personal_owner(outside, &actor, &tenant).await?;
-		self.service()?
-			.disconnect(&owner, id)
-			.await
-			.map_err(Into::into)
+		let (service, authority) = self.authorized_service(&actor, still_a_person())?;
+		let result = service.disconnect(&owner, id).await.map_err(Error::from);
+		authority.record_refusal(outside, result).await
 	}
 	async fn authorize(
 		&self,
@@ -186,10 +217,20 @@ impl Connections {
 			&["connection.administer"],
 		)
 		.await?;
-		self.service()?
+		let (service, authority) = self.authorized_service(
+			&actor,
+			still_allowed(
+				"connection",
+				&subject,
+				serde_json::json!({"subject":subject}),
+				"connection.administer",
+			),
+		)?;
+		let result = service
 			.force_disconnect(&Owner { tenant, subject }, id)
 			.await
-			.map_err(Into::into)
+			.map_err(Error::from);
+		authority.record_refusal(outside, result).await
 	}
 	pub(crate) async fn probe(
 		&self,
@@ -275,13 +316,14 @@ impl Connections {
 			pool: f.store.control_pool.clone(),
 			tenant: tenant.clone(),
 		};
+		let (service, authority) = self.authorized_service(&actor, still_a_person())?;
 		let request = if let Some(issuer) = input.issuer {
 			if input.tool.is_some() {
 				return Err(Error::Invalid(
 					"Choose an OAuth Client issuer or an MCP tool.".into(),
 				));
 			}
-			self.service()?
+			service
 				.begin_configured(
 					&owner,
 					&issuer,
@@ -291,14 +333,14 @@ impl Connections {
 					&redirect,
 					&return_to,
 				)
-				.await?
+				.await
 		} else {
 			if input.scratch_space.is_some() {
 				return Err(Error::Invalid(
 					"Choose the registered OAuth Client for this Scratch Space.".into(),
 				));
 			}
-			self.service()?
+			service
 				.begin(
 					&owner,
 					&input.resource,
@@ -308,8 +350,11 @@ impl Connections {
 					&redirect,
 					&return_to,
 				)
-				.await?
+				.await
 		};
+		let request = authority
+			.record_refusal(outside, request.map_err(Error::from))
+			.await?;
 		let p = request.pending;
 		OAuthAuthorization::build()
 			.state_hash(digest(request.state.expose_secret()))
@@ -387,15 +432,16 @@ impl Connections {
 			return Err(Error::Unauthorized);
 		}
 		let return_to = pending.return_to.clone();
-		let outcome = match self
-			.service()?
+		let (service, authority) = self.authorized_service(&actor, still_a_person())?;
+		let completed = service
 			.complete(
 				pending.pending(),
 				query.code.as_deref(),
 				query.error.as_deref(),
 			)
 			.await
-		{
+			.map_err(Error::from);
+		let outcome = match authority.record_refusal(outside, completed).await {
 			Ok(outcome) => outcome,
 			Err(_) => {
 				tracing::warn!("MCP OAuth authorization failed");

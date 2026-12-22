@@ -419,6 +419,7 @@ impl Service {
 			.await?
 			.into_iter()
 			.find(|r| r.resource == resource);
+		let new = existing.is_none();
 		let row = match existing {
 			Some(r) => r,
 			None => {
@@ -444,8 +445,17 @@ impl Service {
 				}
 			}
 		};
-		scope.save(&row).await?;
-		scope.commit().await?;
+		let saved = match scope.save(&row).await {
+			Ok(()) => scope.commit().await,
+			Err(error) => Err(error),
+		};
+		if let Err(error) = saved {
+			// A refused start leaves no resource that no row names.
+			if new && matches!(error, Error::Forbidden) {
+				let _ = self.store.delete(&owner.tenant, &row.secret_resource).await;
+			}
+			return Err(error);
+		}
 		let state = SecretString::from(random_secret());
 		let verifier = SecretString::from(random_secret());
 		let mut url = server.authorization_endpoint;
@@ -854,6 +864,7 @@ impl Service {
 			.await;
 			if let Err(e) = saved {
 				let _ = calls.revoke(&owner.tenant, row.id, &receipt.version).await;
+				self.discard_refused(&row, &e).await;
 				return Err(e);
 			}
 
@@ -900,6 +911,7 @@ impl Service {
 			}
 		};
 		stored.redirect_uri = pending.redirect_uri;
+		let replaced = row.pinned_version.clone();
 		let written = async {
 			let pin = self
 				.store
@@ -925,6 +937,9 @@ impl Service {
 					.unwrap_or(stored.access_token.clone()),
 			);
 			let _ = self.tokens.revoke(&server, &client, &token).await;
+			if row.pinned_version != replaced {
+				self.discard_refused(&row, &e).await;
+			}
 			return Err(e);
 		}
 
@@ -936,6 +951,13 @@ impl Service {
 		} else {
 			Outcome::Connected
 		})
+	}
+	/// Destroys the version just written for `row` when the commit was refused.
+	/// After another failure the row may name it, so it stays.
+	async fn discard_refused(&self, row: &OAuthConnection, error: &Error) {
+		if matches!(error, Error::Forbidden) {
+			let _ = self.store.destroy(&row.tenant, &row.pinned_version).await;
+		}
 	}
 	async fn read(&self, row: &OAuthConnection, pin: &str) -> Result<Journal> {
 		let secret = self

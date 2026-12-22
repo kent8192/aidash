@@ -7,6 +7,8 @@ struct Memory {
 	rows: Arc<Mutex<Vec<SiteSignin>>>,
 	// resource -> version number -> value
 	values: Arc<Mutex<BTreeMap<String, BTreeMap<u32, String>>>>,
+	/// The caller's authority ended before the deletion.
+	refused: Arc<std::sync::atomic::AtomicBool>,
 }
 struct Rows(Memory, String, String);
 #[async_trait]
@@ -30,6 +32,12 @@ impl Scope for Rows {
 	}
 	async fn remove(&mut self, id: Uuid) -> Result<()> {
 		self.0.rows.lock().unwrap().retain(|r| r.id != id);
+		Ok(())
+	}
+	async fn confirm(&mut self) -> Result<()> {
+		if self.0.refused.load(std::sync::atomic::Ordering::SeqCst) {
+			return Err(Error::Forbidden);
+		}
 		Ok(())
 	}
 	async fn commit(self: Box<Self>) -> Result<()> {
@@ -317,6 +325,17 @@ async fn deleting_a_domain_destroys_its_value_and_keeps_other_sites() {
 		)
 		.await
 		.unwrap();
+	// A deletion whose authority ended destroys nothing.
+	memory
+		.refused
+		.store(true, std::sync::atomic::Ordering::SeqCst);
+	let refused = service.delete_person("t", "alice").await;
+	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert_eq!(memory.values.lock().unwrap().len(), 2);
+	assert_eq!(service.list("t", "alice").await.unwrap().len(), 2);
+	memory
+		.refused
+		.store(false, std::sync::atomic::Ordering::SeqCst);
 	// Act
 	let deleted = service
 		.delete_domain("t", "alice", "Login.Example.com")

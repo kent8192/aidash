@@ -1,11 +1,14 @@
 //! Scoped conversation admission and human interaction at the local home node.
-use super::{access::Access, identity::SubjectIdentity, policy::Resource};
+use super::{
+	access::Access, identity::SubjectIdentity, policy::Resource, secret_authority::Authority,
+};
 use crate::apps::execution::models::HumanRequest as HumanRequestRecord;
 use crate::{
 	Error, Result, apps::workspaces::serializers::tasks::ConversationResponse, domain::*,
 	federation::Federation,
 };
 use aidash_application::OutsideTx;
+use aidash_domain::identity::tenant_administration::SECRET_MANAGE;
 use futures_util::future::BoxFuture;
 use reinhardt::query::{Alias, Condition, Expr, PostgresQueryBuilder, Query};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
@@ -661,7 +664,7 @@ async fn answer_request(
 			value,
 		} => {
 			use aidash_application::tenant_secrets::Ownership;
-			use aidash_domain::identity::tenant_administration::{SECRET_MANAGE, SECRET_USE};
+			use aidash_domain::identity::tenant_administration::SECRET_USE;
 			let service = crate::apps::identity::services::oauth_clients::service(&f.store);
 			let row = service
 				.get(outside, &identity.tenant, &identity.subject, client)
@@ -684,7 +687,7 @@ async fn answer_request(
 				(SECRET_MANAGE, Ownership::Tenant)
 			};
 			let secret = Access::scoped(outside, &f.store, identity, async |access| {
-				let request = client_secret_request(
+				let request = secret_setting_request(
 					access,
 					f.store.deployment.as_str(),
 					id,
@@ -704,11 +707,11 @@ async fn answer_request(
 			.await?;
 			let deployment = f.store.deployment.to_string();
 			let issuer = row.issuer.clone();
-			let check: crate::apps::identity::services::oauth_clients::Check =
+			let check: crate::apps::identity::services::secret_authority::Check =
 				std::sync::Arc::new(move |access: &mut Access| -> BoxFuture<'_, Result<()>> {
 					let (deployment, issuer) = (deployment.clone(), issuer.clone());
 					Box::pin(async move {
-						client_secret_request(access, &deployment, id, &issuer, action, true)
+						secret_setting_request(access, &deployment, id, &issuer, action, true)
 							.await
 							.map(drop)
 					})
@@ -738,16 +741,40 @@ async fn answer_request(
 			let service = f.store.tenant_secrets.as_ref().ok_or_else(|| {
 				Error::NotFound("Tenant Secrets are not available on this Deployment".into())
 			})?;
-			service
-				.put_setting(
-					id,
-					&identity.tenant,
-					&name,
-					hosts,
-					value.into(),
-					&identity.subject,
-				)
-				.await?;
+			let (deployment, target) = (f.store.deployment.to_string(), name.clone());
+			let authority = Authority::new(
+				&f.store,
+				identity,
+				std::sync::Arc::new(move |access: &mut Access| -> BoxFuture<'_, Result<()>> {
+					let (deployment, target) = (deployment.clone(), target.clone());
+					Box::pin(async move {
+						secret_setting_request(
+							access,
+							&deployment,
+							id,
+							&target,
+							SECRET_MANAGE,
+							true,
+						)
+						.await
+						.map(drop)
+					})
+				}),
+			);
+			let saved = crate::apps::identity::services::tenant_secrets::authorized_service(
+				&f.store, service, &authority,
+			)
+			.put_setting(
+				id,
+				&identity.tenant,
+				&name,
+				hosts,
+				value.into(),
+				&identity.subject,
+			)
+			.await
+			.map_err(crate::Error::from);
+			authority.record_refusal(outside, saved).await?;
 			// The Secret metadata, answer and wake event committed together.
 			answered_setting(outside, f, identity, id).await?
 		}
@@ -757,13 +784,13 @@ async fn answer_request(
 }
 
 /// The Setting Request `id`, if the caller may still answer it with the secret
-/// of the OAuth Client registered for `issuer`. `again` repeats a check that an
+/// `name`: a Tenant Secret, or the issuer of a registered OAuth Client. `again` repeats a check that an
 /// earlier transaction already recorded.
-async fn client_secret_request(
+async fn secret_setting_request(
 	access: &mut Access,
 	deployment: &str,
 	id: Uuid,
-	issuer: &str,
+	name: &str,
 	action: &str,
 	again: bool,
 ) -> Result<HumanRequest> {
@@ -794,7 +821,7 @@ async fn client_secret_request(
 		return Err(Error::Forbidden);
 	}
 	let human = access.human_resource(&request).await?;
-	let secret = access.resource("secret", issuer, json!({"name":issuer}));
+	let secret = access.resource("secret", name, json!({"name":name}));
 	for (resource, action) in [
 		(&human, "human.read"),
 		(&human, "human.answer"),
@@ -877,12 +904,7 @@ async fn answer_setting_plan(
 	}
 	if let (Form::Secret { name, hosts, .. }, Action::Accept) = (form, answer.action) {
 		let secret = access.resource("secret", &name, json!({"name":name}));
-		access
-			.require(
-				&secret,
-				aidash_domain::identity::tenant_administration::SECRET_MANAGE,
-			)
-			.await?;
+		access.require(&secret, SECRET_MANAGE).await?;
 		if f.store.tenant_secrets.is_none() {
 			return Err(Error::NotFound(
 				"Tenant Secrets are not available on this Deployment".into(),
