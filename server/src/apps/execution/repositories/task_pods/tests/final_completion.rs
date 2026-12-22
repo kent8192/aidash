@@ -47,6 +47,34 @@ impl Family {
 		}
 	}
 
+	/// A Card with one Work Queue item, whose own Task is the family's parent.
+	/// The dispatcher makes that Task in a Subnode, a Thread `nested` in the Card.
+	async fn item(db: &DatabaseFixture, nested: bool) -> (Self, Uuid, String) {
+		use crate::authorization::execution::conductor::work_queues::pass_tests;
+		let (mut store, scope, card) = pass_tests::queue_card(db, &["reader"]).await;
+		let blobs = tempfile::tempdir().unwrap();
+		store.capabilities = store
+			.capabilities
+			.clone()
+			.with_blob_store(std::sync::Arc::new(
+				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+			));
+		let mut thread = store.thread(&scope, card).await.unwrap();
+		if nested {
+			thread = subnode(&store, &scope, &thread).await;
+		}
+		let parent = running(&store, &scope, thread.id, None).await;
+		let item = pass_tests::dispatched_item(&store, &scope, card, parent.id).await;
+		let family = Self {
+			store,
+			scope,
+			thread,
+			parent,
+			_blobs: blobs,
+		};
+		(family, card, item)
+	}
+
 	// Seed the detached result a child would otherwise obtain by reading a Pod.
 	// The actual completion transaction assigns its ordering and persists its Message.
 	async fn child(&self, bytes: &'static [u8], paths: &[&str], activity: i64) -> (Uuid, Digest) {
@@ -231,6 +259,48 @@ impl Family {
 			.await
 			.unwrap()
 	}
+}
+
+/// A Subnode's Thread in `card`, which only a conducted Card can have.
+async fn subnode(store: &Store, scope: &TenancyScope, card: &Thread) -> Thread {
+	let mut tx = store.control_pool.begin(scope).await.unwrap();
+	crate::database::lock_order::execute_update_for(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(card.id)],
+		false,
+		|update| {
+			update
+				.value("conducted", true)
+				.and_where(Expr::col("id").eq(Expr::value(card.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	// Creating a Thread asks for its Node first, which comes before Threads (ADR 0231).
+	let mut tx = store.control_pool.begin(scope).await.unwrap();
+	let thread = store
+		.create_thread_in(
+			&mut tx,
+			crate::store::ThreadInsert {
+				card_thread_id: Some(card.id),
+				id: Uuid::new_v4(),
+				tenant: "acme",
+				node: &card.node,
+				title: "Queue Subnode",
+				scratch_space_id: card.scratch_space_id,
+				created_by: "alice",
+			},
+		)
+		.await
+		.unwrap();
+	store
+		.record_thread_tenant_in(&mut tx, thread.id, "acme", "alice")
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	thread
 }
 
 pub(super) async fn running(
@@ -478,23 +548,8 @@ fn an_item_waits_for_the_fold_of_its_own_task(
 	use crate::authorization::execution::conductor::work_queues::pass_tests;
 	use aidash_domain::topology::work_queue::QueueItemStatus;
 	pass_tests::run_settlement_test(database, move |db| async move {
-		let (mut store, scope, card) = pass_tests::queue_card(&db, &["reader"]).await;
-		let blobs = tempfile::tempdir().unwrap();
-		store.capabilities = store
-			.capabilities
-			.clone()
-			.with_blob_store(std::sync::Arc::new(
-				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
-			));
-		let f = Family {
-			thread: store.thread(&scope, card).await.unwrap(),
-			parent: running(&store, &scope, card, None).await,
-			store,
-			scope,
-			_blobs: blobs,
-		};
+		let (f, card, item) = Family::item(&db, false).await;
 		let task = f.parent.id;
-		let item = pass_tests::dispatched_item(&f.store, &f.scope, card, task).await;
 		let status = async || pass_tests::item_status(&f.store, &f.scope, card, &item).await;
 		let path = format!("threads/{card}/file");
 		f.child(b"first", &[&path], 100).await;
@@ -538,6 +593,81 @@ fn an_item_waits_for_the_fold_of_its_own_task(
 	});
 }
 
+/// The dispatcher makes an item's Task in a Subnode, whose Thread is not the
+/// Card. The Fold of that Task waits for whoever writes the Card before it takes
+/// the Space, so a Card Writer that needs the Space next is not held up by it.
+#[rstest::rstest]
+fn the_fold_of_an_items_task_waits_for_the_card_without_the_space(database: DatabaseFuture) {
+	use crate::apps::execution::models::CardHead;
+	use crate::authorization::execution::conductor::work_queues::pass_tests;
+	use aidash_domain::topology::work_queue::QueueItemStatus;
+	use reinhardt::query::{IntoIden as _, SimpleExpr};
+	use tokio::time::{Duration, sleep, timeout};
+	pass_tests::run_settlement_test(database, move |db| async move {
+		let (f, card, item) = Family::item(&db, true).await;
+		assert_ne!(f.thread.id, card);
+		let task = f.parent.id;
+		let status = async || pass_tests::item_status(&f.store, &f.scope, card, &item).await;
+		let path = format!("threads/{}/file", f.thread.id);
+		f.child(b"first", &[&path], 100).await;
+		f.child(b"second", &[&path], 200).await;
+		f.complete(task).await;
+		assert_eq!(status().await, QueueItemStatus::Running);
+		let layer = f.layer(task).await.unwrap();
+		assert!(layer.fold_pending);
+
+		// A Fold refuses to run while its own task holds a transaction, so the
+		// Card Writer begins on another one.
+		let (pool, scope) = (f.store.pool.clone(), f.scope.clone());
+		let mut writer = tokio::spawn(async move { pool.begin(&scope).await.unwrap() })
+			.await
+			.unwrap();
+		assert!(CardHead::lock_ordered(&mut *writer, card).await.unwrap());
+		let backend: i32 = crate::database::native::query_scalar(
+			&Query::select()
+				.expr(SimpleExpr::FunctionCall(
+					"pg_backend_pid".into_iden(),
+					vec![],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *writer)
+		.await
+		.unwrap();
+
+		let write = async {
+			timeout(Duration::from_secs(20), async {
+				while !sqlx::query_scalar::<_, bool>(
+					"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+				)
+				.bind(backend)
+				.fetch_one(f.store.pool.fixture_driver())
+				.await
+				.unwrap()
+				{
+					sleep(Duration::from_millis(10)).await;
+				}
+			})
+			.await
+			.expect("the Fold never waited for the Card");
+			assert!(
+				Locked::try_slot_in(&mut *writer, "acme", f.thread.scratch_space_id)
+					.await
+					.unwrap(),
+				"the Fold kept the Space while it waited for the Card"
+			);
+			assert_eq!(status().await, QueueItemStatus::Running);
+			writer.commit().await.unwrap();
+		};
+		let (folded, ()) = tokio::join!(fold::complete_pending(&f.store, layer.id), write);
+		folded.unwrap();
+
+		assert!(!f.layer(task).await.unwrap().fold_pending);
+		assert_eq!(status().await, QueueItemStatus::FoldConflict);
+		assert_fold_failure(f.item_settlement(task).await);
+	});
+}
+
 /// A participant's Fold that is refused, before the item's own Task completes or
 /// while that Task's Fold waits for it, keeps the item from being released as
 /// done, although the item's Task has nothing of its own to fold.
@@ -551,23 +681,8 @@ fn an_item_is_not_done_when_a_participants_fold_was_refused(
 	use crate::authorization::execution::conductor::work_queues::pass_tests;
 	use aidash_domain::topology::work_queue::QueueItemStatus;
 	pass_tests::run_settlement_test(database, move |db| async move {
-		let (mut store, scope, card) = pass_tests::queue_card(&db, &["reader"]).await;
-		let blobs = tempfile::tempdir().unwrap();
-		store.capabilities = store
-			.capabilities
-			.clone()
-			.with_blob_store(std::sync::Arc::new(
-				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
-			));
-		let f = Family {
-			thread: store.thread(&scope, card).await.unwrap(),
-			parent: running(&store, &scope, card, None).await,
-			store,
-			scope,
-			_blobs: blobs,
-		};
+		let (f, card, item) = Family::item(&db, false).await;
 		let task = f.parent.id;
-		let item = pass_tests::dispatched_item(&f.store, &f.scope, card, task).await;
 		let child = running(&f.store, &f.scope, card, Some(task)).await.id;
 		if waiting {
 			f.unfolded_layer(child).await;

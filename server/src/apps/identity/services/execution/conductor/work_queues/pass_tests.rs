@@ -94,7 +94,8 @@ pub(crate) async fn queue_card(
 }
 
 /// One queued item whose own Task is `task`, on the queue of `card`. The
-/// team's Conductor has ended, so nothing waits for its notices.
+/// team's Conductor has ended, so nothing waits for its notices; its Run is
+/// recorded on `task`.
 pub(crate) async fn dispatched_item(
 	store: &Store,
 	scope: &TenancyScope,
@@ -130,12 +131,12 @@ pub(crate) async fn dispatched_item(
 	.unwrap();
 	sqlx::query(
 		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, pending, revision)
-		 SELECT $1, 'acme', $2, id, node, 'aidash://journal', 'fixture', '1.0.0', 'COMPLETED', $3, 1 FROM threads WHERE id = $4",
+		 SELECT $1, 'acme', tasks.id, threads.id, threads.node, 'aidash://journal', 'fixture', '1.0.0', 'COMPLETED', $3, 1
+		 FROM tasks JOIN threads ON threads.id = tasks.thread_id WHERE tasks.id = $2",
 	)
 	.bind(state.runtime.conductor.unwrap())
 	.bind(task)
 	.bind(ended)
-	.bind(card)
 	.execute(store.pool.fixture_driver())
 	.await
 	.unwrap();
@@ -603,6 +604,7 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 			publisher: Uuid::new_v4(),
 			sender: "feeder".into(),
 			request_id: None,
+			files: 0,
 		}],
 	);
 	progress
@@ -650,6 +652,7 @@ fn a_migrated_seat_keeps_its_open_ask_and_gets_its_files_again() {
 			publisher: Uuid::new_v4(),
 			sender: "feeder".into(),
 			request_id: None,
+			files: 0,
 		}],
 	);
 	// Another seat finished before the move and starts no Run.

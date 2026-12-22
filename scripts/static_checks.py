@@ -2404,7 +2404,6 @@ TASK_MUX_RE = re.compile(
     r"|\bfutures_util\s*::\s*future\s*::\s*(?:join_all|try_join_all|select_all|join|try_join|select)\b"
     r"|\bfuture\s*::\s*(?:join_all|try_join_all|select_all|join|try_join|select)\b"
     r"|(?<![:\w.])(?:join_all|try_join_all|select_all)\s*\("
-    r"|\b(?:FuturesUnordered|FuturesOrdered)\b"
     r"|\.\s*(?:buffered|buffer_unordered|for_each_concurrent|try_for_each_concurrent)\s*\("
 )
 # What follows a function's path when it is called: its arguments, or the start
@@ -2506,6 +2505,9 @@ TASK_POOL_FN_RE = re.compile(
 # One step of a method chain up to its arguments, if it has any.
 _TASK_CHAIN_STEP_RE = re.compile(r"\s*(?:\?|\.\s*await\b|\.\s*(\w+)\s*(?=\())")
 _TASK_TURBOFISH_RE = re.compile(r"::\s*(?=<)")
+# What makes the type arguments before it those of a call or of a path segment. A
+# comment in between is blank by now, and can be of any length.
+_TASK_PATH_GOES_ON_RE = re.compile(r"\s*(?:\(|::)")
 _TASK_CLOSING = {"(": ")", "[": "]", "{": "}", "<": ">"}
 TASK_USE_RE = re.compile(r"\b(pub(?:\s*\([^)]*\))?\s+)?use\s+(?:::\s*)?([^;]+);")
 TASK_MUX_MACROS = frozenset({"select", "join", "try_join"})
@@ -2513,6 +2515,8 @@ TASK_MUX_FUNCTIONS = frozenset(
     {"join_all", "try_join_all", "select_all", "join", "try_join", "select"}
 )
 TASK_MUX_TYPES = frozenset({"FuturesUnordered", "FuturesOrdered"})
+# Also inside type arguments, as in `collect::<FuturesUnordered<_>>()`.
+TASK_MUX_TYPE_RE = re.compile(r"\b(?:" + "|".join(sorted(TASK_MUX_TYPES)) + r")\b")
 TASK_ALLOW_MARKER_RE = re.compile(r"//\s*allow-same-task-mux\b(.*)$")
 
 
@@ -2777,14 +2781,15 @@ def _blank_type_args(text):
     """Replace the `::<...>` before a call or a further path segment with spaces.
 
     `JoinSet::<[u8; 4]>::spawn(` and `open::<Postgres>(` then read like the plain
-    forms, however deep the types nest. Offsets and lines stay.
+    forms, however deep the types nest. Offsets and lines stay. A pattern for a
+    type has to run on `text` itself, because this hides the types.
     """
     out, at = [], 0
     for match in _TASK_TURBOFISH_RE.finditer(text):
         if match.start() < at:
             continue
         end = _bracket_end(text, match.end())
-        if end is None or not re.match(r"\s*(?:\(|::)", text[end:end + 200]):
+        if end is None or not _TASK_PATH_GOES_ON_RE.match(text, end):
             continue
         out.append(text[at : match.start()])
         out.append(re.sub(r"[^\n]", " ", text[match.start() : end]))
@@ -2877,9 +2882,10 @@ def _task_type_re(pattern, wo):
 
 def _scan_task_isolation_hits(wo):
     """Return {(site, kind): [(line, snippet), ...]} for one test-stripped Rust file."""
+    mux_types = list(TASK_MUX_TYPE_RE.finditer(wo))
     wo = _blank_type_args(wo)
     raw_hits, use_spans = _task_isolation_import_hits(wo)
-    for match in TASK_MUX_RE.finditer(wo):
+    for match in [*mux_types, *TASK_MUX_RE.finditer(wo)]:
         raw_hits.append(("mux", match.start(), re.sub(r"\s+", " ", match.group(0))))
     spawn_ends = set()
     for match in _task_type_re(TASK_RAW_SPAWN_RE, wo).finditer(wo):

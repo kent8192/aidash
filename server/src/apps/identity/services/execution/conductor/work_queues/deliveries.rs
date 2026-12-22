@@ -16,23 +16,47 @@ pub(super) fn label(prog: &mut aidash_domain::topology::journal::ItemExecutionPr
 }
 
 fn bind(runtime: &mut teams::Runtime, who: &str, only: Option<&[u64]>, destination: Destination) {
-	let mut ids: BTreeSet<_> = runtime
+	// A message with work that the seat does not hold any more can have more results.
+	let complete = only.is_none_or(|pieces| {
+		let held = runtime.work.contents_of(who, pieces);
+		pieces.iter().all(|piece| held.contains_key(piece))
+	});
+	let results = runtime
 		.work
 		.take_released_results(who, only)
 		.into_iter()
 		.collect();
+	bind_results(runtime, who, results, complete, destination);
+}
+
+/// Binds the `results` that one message or handoff carried to `who`. `complete` says
+/// whether the message is known to carry no other result.
+pub(super) fn bind_results(
+	runtime: &mut teams::Runtime,
+	who: &str,
+	results: BTreeSet<Uuid>,
+	complete: bool,
+	destination: Destination,
+) {
+	let mut ids = results.clone();
 	if ids.is_empty() {
 		return;
 	}
 	for q in runtime.queues.values_mut() {
 		q.map_progress(|_, prog| {
 			for (id, delivery) in &mut prog.deliveries {
-				if ids.remove(id)
-					&& delivery.recipient == who
-					&& delivery.destination == Destination::Waiting
-					&& delivery.lost_message.is_none()
-				{
+				// The same message can be named again with a fuller record of it.
+				let open = delivery.destination == destination
+					|| (delivery.destination == Destination::Waiting
+						&& delivery.lost_message.is_none());
+				if ids.remove(id) && delivery.recipient == who && open {
 					delivery.destination = destination.clone();
+					if matches!(destination, Destination::Member { .. }) {
+						delivery.sent_with =
+							complete.then(|| results.iter().copied().filter(|r| r != id).collect());
+						// It waited only for this message.
+						delivery.waiting_for_evidence = false;
+					}
 				}
 			}
 		});
@@ -187,7 +211,7 @@ fn recipient(runtime: &teams::Runtime, run: &Run, who: &str, d: &Delivery) -> bo
 	}
 }
 
-fn locate(runtime: &teams::Runtime, id: Uuid) -> Option<(&str, &str, &Delivery)> {
+pub(super) fn locate(runtime: &teams::Runtime, id: Uuid) -> Option<(&str, &str, &Delivery)> {
 	runtime.queues.iter().find_map(|(name, q)| {
 		q.executions
 			.iter()
