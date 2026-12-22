@@ -46,8 +46,6 @@ test("policies nobody chose are left to the server", () => {
   const value = contextSourceConfiguration(input);
   assert.equal("query" in value, false);
   assert.equal("refresh" in value, false);
-  input.set("source_query", "task-inputs@1");
-  assert.equal(contextSourceConfiguration(input).query, "task-inputs@1");
 });
 test("Required-Home keeps Always delivery and rejects OnDemand", () => {
   const input = form();

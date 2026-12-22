@@ -3900,13 +3900,7 @@ impl Guard {
 			} else {
 				crate::semantic::services::memory_context::thread_budget(budget)?
 			};
-			let query = aidash_application::execution::semantic_context::query_material(
-				&self.run,
-				task,
-				inputs,
-				aidash_domain::context::source::MAX_SOURCE_BYTES,
-			)?;
-			let semantic = aidash_application::execution::semantic_context::retrieve_with_query(
+			let semantic = aidash_application::execution::semantic_context::retrieve(
 				&crate::bootstrap::run_semantic_repository(
 					store,
 					self.remote.as_ref(),
@@ -3916,7 +3910,6 @@ impl Guard {
 				),
 				task,
 				inputs,
-				&query.text,
 				thread_budget,
 				// Required-Home semantic context never degrades (ADR 0059).
 				degrade_on_outage && self.remote.is_none() && agent.thread_degrades,

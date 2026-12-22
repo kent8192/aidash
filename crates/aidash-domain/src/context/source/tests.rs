@@ -1,44 +1,102 @@
 use super::*;
+fn accepted(texts: &[&str]) -> Vec<AcceptedQueryInput> {
+	(1..)
+		.zip(texts)
+		.map(|(sequence, text)| AcceptedQueryInput {
+			sequence,
+			text: (*text).into(),
+		})
+		.collect()
+}
+/// What `task-inputs@1` sent: the Task, then the inputs oldest first. Only this
+/// comparison still builds it.
+fn retired_order(seed: &str, inputs: &[AcceptedQueryInput], max_bytes: usize) -> String {
+	let full = std::iter::once(seed)
+		.chain(inputs.iter().map(|input| input.text.as_str()))
+		.collect::<Vec<_>>()
+		.join("\n");
+	utf8_prefix(&full, max_bytes).to_owned()
+}
+const SEED: &str = "Title\nDescription";
+
 #[test]
-fn accepted_correction_precedes_old_prefix_without_splitting_utf8_and_default_bytes_stay_same() {
-	let inputs = vec![
-		AcceptedQueryInput {
-			sequence: 1,
-			text: "old detail".into(),
-		},
-		AcceptedQueryInput {
-			sequence: 2,
-			text: "訂正:新しい条件".into(),
-		},
-	];
-	let old = query_material(
-		QueryPolicy::TaskInputsV1,
-		"Title\nDescription",
-		&inputs,
-		4096,
+fn the_newest_correction_survives_a_bound_that_the_retired_order_lost_it_to() {
+	let inputs = accepted(&["old detail", "訂正:新しい条件"]);
+	let whole = query_material(SEED, &inputs, 4096);
+	assert_eq!(
+		whole.text,
+		"訂正:新しい条件\nold detail\nTitle\nDescription"
 	);
-	assert_eq!(old.text, "Title\nDescription\nold detail\n訂正:新しい条件");
-	let recent = query_material(
-		QueryPolicy::AcceptedInputsFirstV1,
-		"Title\nDescription",
-		&inputs,
-		10,
+	assert!(!whole.truncated);
+
+	// Twelve bytes end inside a character, so the cut moves back to its start.
+	let cut = query_material(SEED, &inputs, 12);
+	assert_eq!(cut.text, "訂正:新");
+	assert!(cut.truncated);
+	assert_eq!(retired_order(SEED, &inputs, 12), "Title\nDescri");
+	assert_eq!(cut.input_digest, whole.input_digest);
+	assert_ne!(cut.query_digest, whole.query_digest);
+
+	// Under the retired order this change would not have reached the query.
+	let corrected = accepted(&["old detail", "訂正:別の条件"]);
+	assert_ne!(query_material(SEED, &corrected, 12).text, cut.text);
+	assert_eq!(
+		retired_order(SEED, &corrected, 12),
+		retired_order(SEED, &inputs, 12)
 	);
-	assert_eq!(recent.text, "訂正:新");
-	assert_ne!(recent.query_digest, old.query_digest);
-	assert_eq!(recent.input_digest, old.input_digest);
-	let mut corrected = inputs;
-	corrected[1].text = "訂正:別の条件".into();
-	assert_ne!(
-		query_material(
-			QueryPolicy::AcceptedInputsFirstV1,
-			"Title\nDescription",
-			&corrected,
-			10
-		)
-		.query_digest,
-		recent.query_digest
+}
+/// The cost of putting corrections first (ADR 0249): inputs that fill the bound
+/// push the Task out, where the retired order kept it.
+#[rstest::rstest]
+#[case::part_of_the_task_is_cut("recent input", 18, "recent input\nTitle")]
+#[case::the_whole_task_is_cut("recent input", 12, "recent input")]
+#[case::one_input_longer_than_the_bound("recent input that fills the bound", 12, "recent input")]
+fn long_recent_inputs_cut_off_the_task_seed(
+	#[case] recent: &str,
+	#[case] max_bytes: usize,
+	#[case] expected: &str,
+) {
+	let inputs = accepted(&[recent]);
+	let material = query_material(SEED, &inputs, max_bytes);
+	assert_eq!(material.text, expected);
+	assert!(material.truncated);
+	assert!(retired_order(SEED, &inputs, max_bytes).starts_with("Title\nDescr"));
+}
+#[test]
+fn query_order_follows_the_accepted_sequence_and_not_the_slice() {
+	let inputs = accepted(&["first", "second", "third"]);
+	let reversed = inputs.iter().rev().cloned().collect::<Vec<_>>();
+	let material = query_material(SEED, &inputs, 4096);
+	assert_eq!(material.text, "third\nsecond\nfirst\nTitle\nDescription");
+	assert_eq!(query_material(SEED, &reversed, 4096), material);
+	let alone = query_material(SEED, &[], 4096);
+	assert_eq!(alone.text, SEED);
+	assert!(!alone.truncated);
+}
+#[test]
+fn a_retired_query_policy_is_readable_but_not_valid() {
+	let declaration = |query: Option<&str>| {
+		let mut value = json!({"provider":"test","operation":"read","tools":{"read":[],"write":[],"detail":null}});
+		if let Some(query) = query {
+			value["query"] = json!(query);
+		}
+		serde_json::from_value::<SourceDeclaration>(value)
+	};
+	let omitted = declaration(None).unwrap();
+	assert_eq!(omitted.query, QueryPolicy::AcceptedInputsFirstV1.into());
+	omitted.validate().unwrap();
+	assert_eq!(
+		declaration(Some("accepted-inputs-first@1")).unwrap(),
+		omitted
 	);
+
+	let retired = declaration(Some("task-inputs@1")).unwrap();
+	assert_eq!(json!(retired)["query"], "task-inputs@1");
+	assert_eq!(
+		retired.validate().unwrap_err().to_string(),
+		"Query Policy task-inputs@1 has been retired. Use accepted-inputs-first@1."
+	);
+	assert!(declaration(Some("task-inputs@2")).is_err());
 }
 #[test]
 fn explicit_policy_rejects_duplicate_tools_and_required_home_enforcement() {
@@ -53,7 +111,7 @@ fn explicit_policy_rejects_duplicate_tools_and_required_home_enforcement() {
 		},
 		pin: PinPolicy::Always,
 		volatility: Volatility::Step,
-		query: QueryPolicy::from_omitted(),
+		query: QueryPolicy::from_omitted().into(),
 		refresh: RefreshPolicy::from_omitted(),
 		disclosure: SourceDisclosure {
 			previews: true,

@@ -11,6 +11,7 @@ use aidash_domain::registry::rules::skill_instructions;
 use aidash_domain::{
 	agent_plugin::McpServer,
 	configuration::validate_endpoint,
+	context::source::QueryPolicy,
 	keyless::Destination,
 	model::ModelConfig,
 	nodes::DeploymentId,
@@ -20,7 +21,7 @@ use aidash_domain::{
 	},
 	tool::ToolConfig,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// A tool never names a Deployment secret: the value would go to an endpoint
@@ -73,6 +74,17 @@ pub(crate) fn check_registration_pins(entry: &Entry) -> Result<()> {
 						allowed.join(", ")
 					)));
 				}
+			}
+			Ok(())
+		}
+		"memory" | "source" => {
+			if let Some(value) = entry.config.pointer("/context_source/query")
+				&& serde_json::from_value::<QueryPolicy>(value.clone()).is_err()
+			{
+				return Err(Error::Invalid(format!(
+					"query value {value} is invalid or retired. Allowed values: {}.",
+					json!(QueryPolicy::latest())
+				)));
 			}
 			Ok(())
 		}

@@ -4,15 +4,31 @@ use super::*;
 const NODE: &str = "aidash://test";
 
 fn source(refresh: Option<Value>) -> Entry {
+	declared("source", refresh, None)
+}
+
+fn declared(kind: &str, refresh: Option<Value>, query: Option<Value>) -> Entry {
 	let mut declaration = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null}});
 	if let Some(refresh) = refresh {
 		declaration["refresh"] = refresh;
 	}
-	definition(
-		"source",
-		"source",
-		json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"},"context_source":declaration}),
-	)
+	if let Some(query) = query {
+		declaration["query"] = query;
+	}
+	let config = match kind {
+		"source" => json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}}),
+		_ => {
+			aidash_domain::registry::bindings::memory_defaults::definitions()
+				.unwrap()
+				.into_iter()
+				.find(|entry| entry.kind == kind)
+				.unwrap()
+				.config
+		}
+	};
+	let mut entry = definition("source", kind, config);
+	entry.config["context_source"] = declaration;
+	entry
 }
 
 #[rstest]
@@ -31,9 +47,32 @@ async fn a_declared_source_pins_its_refresh_policy(
 		returned.config["context_source"]["refresh"],
 		json!("revision-bound@1")
 	);
-	// A Source that omits its Query Policy shares the one undeclared Sources use.
-	assert!(returned.config["context_source"].get("query").is_none());
+	assert_eq!(
+		returned.config["context_source"]["query"],
+		json!("accepted-inputs-first@1")
+	);
 	assert_eq!(returned, scope.entries["source@1.0.0"]);
+}
+
+/// A new definition cannot name a Query Policy that no longer exists.
+#[rstest]
+#[tokio::test]
+async fn a_retired_or_unknown_query_policy_is_refused_and_named(
+	validation: DefinitionValidation,
+	#[values("source", "memory")] kind: &str,
+	#[values("task-inputs@1", "task-inputs@2")] query: &str,
+) {
+	let mut scope = Scope::default();
+	let entry = declared(kind, None, Some(json!(query)));
+	let error = register_definition(&mut scope, &validation, &entry, NODE)
+		.await
+		.unwrap_err()
+		.to_string();
+	assert!(
+		error.contains(query) && error.contains("accepted-inputs-first@1"),
+		"{error}"
+	);
+	assert!(scope.entries.is_empty());
 }
 
 /// Pinning never repairs a declaration that validation refuses.

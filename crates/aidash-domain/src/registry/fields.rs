@@ -5,7 +5,7 @@
 //! compile until both boundaries say what they do with it.
 use super::bindings::AgentBindings;
 use crate::{
-	context::source::{RefreshPolicy, SourceDeclaration},
+	context::source::{QueryPolicy, RefreshPolicy, SourceDeclaration},
 	harness_contract::HarnessContract,
 	model::ModelConfig,
 	projection::ProjectionFamily,
@@ -90,9 +90,7 @@ pub const SOURCE_REGISTRATION: &[(&str, OnRegister)] = classify!(SourceDeclarati
 	tools: OnRegister::Authored,
 	pin: OnRegister::Authored,
 	volatility: OnRegister::Authored,
-	// All semantic Sources of an Agent share one Query Policy, and a Source
-	// that declares none already uses the omitted one (#2135).
-	query: OnRegister::Unpinned,
+	query: OnRegister::Pinned(|| json!(QueryPolicy::latest())),
 	refresh: OnRegister::Pinned(|| json!(RefreshPolicy::latest())),
 	disclosure: OnRegister::Authored,
 	required_home: OnRegister::Authored,

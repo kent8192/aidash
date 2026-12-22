@@ -36,7 +36,9 @@ The native resolver compiles only admitted automatic declarations into an ordere
 
 For an OnDemand Skill source, load the capability before reading its `SKILL.md` through the declared asset reader. The read requires the loaded Skill's exact identity and digest, the source's pinned reader and current read authority. Loading alone does not inject the body into the model request.
 
-`context_source` is optional on native source and memory declarations. Leaving it absent preserves the default query and rendering. The opt-in `accepted-inputs-first@1` query places authorized accepted inputs newest first, followed by the Task seed, within a UTF-8 byte bound. Native semantic retrieval shares one query: all participating declarations, including the primary memory provider and declarations using the implicit `task-inputs@1` default, must agree. Admission rejects a mixture; opting one source in does not silently change another source's policy.
+`context_source` is optional on native source and memory declarations. Leaving it absent preserves the default rendering. `accepted-inputs-first@1` is the only Query Policy: it places authorized accepted inputs newest first, followed by the Task seed, within a UTF-8 byte bound. Long recent inputs can therefore cut off the Task seed. Registration writes the policy into a new source declaration that omits it. The earlier `task-inputs@1` policy is retired: registration refuses it, and `registry/0132_accepted_inputs_query_policy` refuses to apply while stored data still declares it ([ADR 0249](../adr/0249-enforce-latest-registration-defaults-and-unify-query-policy.md)).
+
+For a Run on another Node, the Receiver and the Home build the query with the same Domain function from the texts each is authorized to read. The Home compares the Receiver's query with its own and refuses a difference.
 
 `Run` volatility places attributed data in the stable source prefix; `Step` is the conservative default. Scored selection requires both declared preview/query disclosure and current disclosure authority to the exact selector routes. A declaration alone cannot permit disclosure.
 
