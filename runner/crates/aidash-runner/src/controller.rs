@@ -24,6 +24,8 @@ pub struct Controller {
 	pub(crate) observations: Arc<std::sync::Mutex<task_pods::ObservationState>>,
 	/// Names of the reader Pods that a request in this process still uses.
 	pub(crate) layer_readers: Arc<std::sync::Mutex<HashSet<String>>>,
+	/// Layer reads in progress. A new owner ends the reads of the old one.
+	pub(crate) layer_reads: task_pods::LayerReads,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 	verified: Arc<tokio::sync::OnceCell<bool>>,
 }
@@ -54,6 +56,7 @@ impl Controller {
 			storage_samples: Default::default(),
 			observations: Arc::new(std::sync::Mutex::new(task_pods::ObservationState::new())),
 			layer_readers: Default::default(),
+			layer_reads: Default::default(),
 			sessions: Default::default(),
 			verified: Default::default(),
 		}
