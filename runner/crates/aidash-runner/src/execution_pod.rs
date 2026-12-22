@@ -196,6 +196,25 @@ fn proxy(config: &Value, c: &str) -> Reply<String> {
 		.ok_or_else(unavailable)?;
 	Ok(format!("http://aidash:{c}@{host}"))
 }
+fn is_already_admitted(
+	state: &Value,
+	uid: &str,
+	phase: Option<&str>,
+	deleting: bool,
+	placement: &Value,
+	warm: bool,
+) -> bool {
+	!warm
+		&& !deleting
+		&& state["admitted"] == true
+		&& state["admitted_pod_uid"] == uid
+		&& state["pod_uid"] == uid
+		&& state["guard_terminated"] != true
+		&& state["unconfirmed_stop"] != true
+		&& phase == Some("Running")
+		&& (placement.is_null() || state["placement"] == *placement)
+}
+
 impl Controller {
 	pub(crate) fn execution_scope(&self, body: &Value) -> Reply<Self> {
 		let mut scope = self.clone();
@@ -983,6 +1002,8 @@ impl Controller {
 			return Err(fail("admission_unverified"));
 		}
 		let name = pod_name(b)?;
+		let lock = self.session_lock(format!("pod:{name}"))?;
+		let pod_guard = lock.lock().await;
 		let resolved_source = self.image_source()?.to_owned();
 		let settings = manifest(&self.config, b, &resolved_source)?;
 		self.kube
@@ -1021,6 +1042,9 @@ impl Controller {
 				.map_err(|_| fail("startup_failed"))?,
 		};
 		let uid = pod.metadata.uid.clone().ok_or_else(unavailable)?;
+		if pod.metadata.deletion_timestamp.is_some() {
+			return Err(fail("termination_unconfirmed"));
+		}
 		let path = self.space_file(&name);
 		let mut state = if path.try_exists().map_err(|_| unavailable())? {
 			read(&path).map_err(|_| unavailable())?
@@ -1052,6 +1076,78 @@ impl Controller {
 		{
 			return Err(fail("settings_mismatch"));
 		}
+		let placement = &b["placement"];
+		let warm = !placement.is_null() && placement["task_id"].is_null();
+		let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+		let deleting = pod.metadata.deletion_timestamp.is_some();
+		if is_already_admitted(&state, &uid, phase, deleting, placement, warm) {
+			// Release the per-Pod lock while awaiting the guest helper, then
+			// re-verify persisted state and live Pod identity under the lock so
+			// a concurrent stop/delete cannot be masked by a stale receipt.
+			drop(pod_guard);
+			let image_changed =
+				self.helper(&name, &["image-status", image]).await?["image_changed"]
+					.as_bool()
+					.ok_or_else(|| fail("image_status_unavailable"))?;
+			let _pod_guard = lock.lock().await;
+			let current_state = if path.try_exists().map_err(|_| unavailable())? {
+				read(&path).map_err(|_| unavailable())?
+			} else {
+				return Err(fail("stale_generation"));
+			};
+			if current_state["unconfirmed_stop"] == true
+				|| current_state["guard_terminated"] == true
+			{
+				return Err(fail("termination_unconfirmed"));
+			}
+			let current_pod = self
+				.pod(&name)
+				.await?
+				.ok_or_else(|| fail("stale_generation"))?;
+			if current_pod.metadata.deletion_timestamp.is_some() {
+				return Err(fail("termination_unconfirmed"));
+			}
+			if current_pod.metadata.uid.as_deref() != Some(uid.as_str()) {
+				return Err(fail("stale_generation"));
+			}
+			let current_phase = current_pod.status.as_ref().and_then(|s| s.phase.as_deref());
+			if !is_already_admitted(
+				&current_state,
+				&uid,
+				current_phase,
+				current_pod.metadata.deletion_timestamp.is_some(),
+				placement,
+				warm,
+			) {
+				return Err(fail("stale_generation"));
+			}
+			let digest = actual.rsplit_once('@').map(|p| p.1);
+			let observation = json!({
+				"pod_uid": uid,
+				"generation": placement["pod_generation"],
+				"base_digest": digest,
+				"compatible": current_state["compatible"].as_bool().unwrap_or(true),
+				"update_detected": update,
+				"live_processes": self
+					.records()?
+					.iter()
+					.filter(|r| r["pod_uid"] == uid && active(r))
+					.map(public)
+					.collect::<Vec<_>>()
+			});
+			let mut receipt = json!({
+				"protocol": if placement.is_null() { "aidash-runner/2" } else { "aidash-runner/3" },
+				"pod": name,
+				"claim": claim,
+				"image_changed": image_changed
+			});
+			receipt
+				.as_object_mut()
+				.unwrap()
+				.extend(observation.as_object().unwrap().clone());
+			return Ok(receipt);
+		}
+		let _pod_guard = pod_guard;
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 		state["pod_uid"] = json!(uid);
 		state["pod"] = json!(name);
@@ -1068,6 +1164,9 @@ impl Controller {
 		loop {
 			if pod.metadata.uid.as_ref() != Some(&uid) {
 				return Err(fail("stale_generation"));
+			}
+			if pod.metadata.deletion_timestamp.is_some() {
+				return Err(fail("termination_unconfirmed"));
 			}
 			if let Some(s) = pod.status.as_ref() {
 				match s.phase.as_deref() {
@@ -1227,6 +1326,8 @@ impl Controller {
 	}
 	async fn remove_pod(&self, b: &Value, purge: bool) -> Reply<Value> {
 		let name = pod_name(b)?;
+		let lock = self.session_lock(format!("pod:{name}"))?;
+		let _pod_guard = lock.lock().await;
 		let path = self.space_file(&name);
 		let mut state = if path.try_exists().map_err(|_| unavailable())? {
 			read(&path).map_err(|_| unavailable())?
@@ -1806,5 +1907,77 @@ mod tests {
 		result["auth"] = json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 		assert!(!verified(&record, &result));
 		assert!(public(&record).get("result_proof_key").is_none());
+	}
+
+	#[test]
+	fn already_admitted_requires_running_matching_uid_and_placement() {
+		let placement = json!({"pod_id": "0d6ac82d-e8a0-48d0-bd1b-0ec45954e066", "pod_generation": 1, "task_id": "c5c14b9d-d4f0-4e9a-a990-2676428663cd"});
+		let state = json!({
+			"admitted": true,
+			"admitted_pod_uid": "uid-1",
+			"pod_uid": "uid-1",
+			"guard_terminated": false,
+			"unconfirmed_stop": false,
+			"placement": placement
+		});
+		assert!(is_already_admitted(
+			&state,
+			"uid-1",
+			Some("Running"),
+			false,
+			&placement,
+			false
+		));
+		assert!(!is_already_admitted(
+			&state,
+			"uid-1",
+			Some("Running"),
+			true,
+			&placement,
+			false
+		));
+		assert!(!is_already_admitted(
+			&state,
+			"uid-1",
+			Some("Running"),
+			false,
+			&placement,
+			true
+		));
+		assert!(!is_already_admitted(
+			&state,
+			"uid-2",
+			Some("Running"),
+			false,
+			&placement,
+			false
+		));
+		assert!(!is_already_admitted(
+			&state,
+			"uid-1",
+			Some("Pending"),
+			false,
+			&placement,
+			false
+		));
+		let mut terminated = state.clone();
+		terminated["guard_terminated"] = json!(true);
+		assert!(!is_already_admitted(
+			&terminated,
+			"uid-1",
+			Some("Running"),
+			false,
+			&placement,
+			false
+		));
+		let other_placement = json!({"pod_id": "0d6ac82d-e8a0-48d0-bd1b-0ec45954e066", "pod_generation": 2, "task_id": "c5c14b9d-d4f0-4e9a-a990-2676428663cd"});
+		assert!(!is_already_admitted(
+			&state,
+			"uid-1",
+			Some("Running"),
+			false,
+			&other_placement,
+			false
+		));
 	}
 }

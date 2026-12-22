@@ -31,6 +31,8 @@ pub struct Cluster {
 	pub fail_isolated_retire: Arc<AtomicBool>,
 	pub block_doc_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 	pub block_journal_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+	pub image_status_barrier:
+		Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
@@ -51,6 +53,12 @@ impl Cluster {
 			claim.spec.get_or_insert_default().volume_name = claim.metadata.uid.clone();
 		}
 		self.pods.lock().unwrap().remove(name).unwrap();
+	}
+	pub fn mark_deleting(&self, name: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		let pod = pods.get_mut(name).unwrap();
+		pod.metadata.deletion_timestamp =
+			Some(serde_json::from_value(json!("2026-01-01T00:00:00Z")).unwrap());
 	}
 }
 fn ready(mut pod: Pod) -> Pod {
@@ -299,6 +307,11 @@ impl KubeTransport for Cluster {
 			}
 			json!({"state":"ready","units":1,"output":"extracted.txt"})
 		} else if cmd.contains("image-status") {
+			let gate = self.image_status_barrier.lock().unwrap().take();
+			if let Some((arrived, release)) = gate {
+				arrived.notify_one();
+				release.notified().await;
+			}
 			json!({"image_changed":false})
 		} else if !cmd.contains("aidash-acp") && r.command.get(1).is_some_and(|s| s == "files") {
 			let op = cmd
