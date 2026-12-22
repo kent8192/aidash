@@ -1019,7 +1019,31 @@ def check_conductor_queue_writes(root):
     return errors
 
 
-HOST_RECEIPT_CONTINUATION_KEY = re.compile(r'"(?:team_wait|wait_seconds)"')
+_CONTINUATION_KEY = r'"(?:team_wait|wait_seconds)"'
+# A write of a continuation key: an object field, an indexed assignment, or a map edit.
+# Reading one (`receipt.get("team_wait")`, `receipt["team_wait"] == false`) is allowed.
+HOST_RECEIPT_CONTINUATION_KEY = re.compile(
+    rf"{_CONTINUATION_KEY}\s*:(?!:)"
+    rf"|\[\s*{_CONTINUATION_KEY}\s*\]\s*=(?![=>])"
+    rf"|\.\s*(?:insert|entry|remove)\s*\(\s*{_CONTINUATION_KEY}"
+)
+# `json!({..})` that builds the arguments of a tool call, not a receipt.
+TOOL_ARGUMENTS_LITERAL = re.compile(
+    r"\b(?:arguments|args|input)\s*(?::\s*Value\s*)?[=:]\s*(?:serde_json\s*::\s*)?$"
+)
+# Host receipt builders outside the conductor.
+HOST_RECEIPT_SOURCES = ("crates/aidash-application/src/tools.rs",)
+
+
+def _in_tool_arguments(source, offset):
+    """Whether `offset` lies in a `json!(..)` bound to tool-call arguments."""
+    start = source.rfind("json!", 0, offset)
+    if start < 0 or not TOOL_ARGUMENTS_LITERAL.search(source[:start]):
+        return False
+    depth = 0
+    for ch in source[start:offset]:
+        depth += (ch == "(") - (ch == ")")
+    return depth > 0
 
 
 def check_host_receipt_continuations(root):
@@ -1028,23 +1052,33 @@ def check_host_receipt_continuations(root):
     A raw `"team_wait"` / `"wait_seconds"` key in a conductor receipt builder let a
     handler contradict itself (`team_wait: false` with `wait_seconds: 3600`, or
     `wait_seconds: 0`) and park a Participant that still had work (defects #7, #8).
-    Receipts must come from `ToolOutcome::receipt` / `write_receipt`. Tool-call
-    arguments outside the conductor (such as the harness's operation polling with
-    `wait_seconds: 0`) are not receipts and stay out of scope.
+    Receipts must come from `ToolOutcome::receipt` / `write_receipt`. Reading a
+    receipt and building a tool call's arguments (such as an operation poll with
+    `wait_seconds: 0`) are not receipt writes and stay allowed.
     """
     sources = list(_conductor_production_sources(root))
     parent = root / f"{CONDUCTOR_DIR}.rs"
     if parent.exists():
         sources.append(("", _strip_cfg_test_items(_strip_comments(parent.read_text()))))
+    sources = [
+        (f"{CONDUCTOR_DIR}/{rel}" if rel else f"{CONDUCTOR_DIR}.rs", cleaned)
+        for rel, cleaned in sources
+    ]
+    for name in HOST_RECEIPT_SOURCES:
+        if (root / name).exists():
+            cleaned = _strip_cfg_test_items(_strip_comments((root / name).read_text()))
+            sources.append((name, cleaned))
     errors = []
-    for rel, cleaned in sources:
-        if rel.endswith("_tests.rs") or "/tests/" in f"/{rel}":
+    for name, cleaned in sources:
+        if name.endswith("_tests.rs") or "/tests/" in name:
             continue
-        name = f"{CONDUCTOR_DIR}/{rel}" if rel else f"{CONDUCTOR_DIR}.rs"
         for match in HOST_RECEIPT_CONTINUATION_KEY.finditer(cleaned):
+            if _in_tool_arguments(cleaned, match.start()):
+                continue
             line = cleaned.count("\n", 0, match.start()) + 1
+            key = re.search(_CONTINUATION_KEY, match.group()).group()
             errors.append(
-                f"{name}:{line}: do not write {match.group()} into a host tool receipt; derive it "
+                f"{name}:{line}: do not write {key} into a host tool receipt; derive it "
                 "from a typed aidash_domain::ToolOutcome (receipt / write_receipt) (ADR 0240 §4)"
             )
     return errors
@@ -2172,6 +2206,14 @@ def check_wait_resolvers(root):
 
 HARNESS_SRC = "crates/aidash-harness/src"
 TASK_WAIT_LITERAL = re.compile(r"\bWaitingState\s*::\s*TaskWait\s*\{")
+# Another name for the enum or its variant would hide a construction from the literal above.
+WAITING_STATE_RENAME = re.compile(
+    r"\bWaitingState\s+as\s+\w+|\btype\s+\w+\s*=\s*(?:\w+\s*::\s*)*WaitingState\s*;"
+)
+WAITING_STATE_VARIANT_IMPORT = re.compile(
+    r"\buse\s+[\w:{}\s,*]*?\bWaitingState\s*::\s*"
+    r"(?:\*|TaskWait\b|\{[\w:{}\s,*]*?(?:\*|\bTaskWait\b))"
+)
 
 
 def _closing_brace(source, open_index):
@@ -2225,6 +2267,14 @@ def check_task_wait_entry(root):
         if is_test_rs(rel):
             continue
         source = _strip_cfg_test_items(_strip_comments(path.read_text()))
+        for pattern in (WAITING_STATE_RENAME, WAITING_STATE_VARIANT_IMPORT):
+            for match in pattern.finditer(source):
+                line = source.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: name WaitingState::TaskWait in full in the harness; an alias "
+                    "or a variant import hides its construction from this check "
+                    "(ADR 0226 §3, #2098)"
+                )
         for start in _task_wait_constructions(source):
             line = source.count("\n", 0, start) + 1
             errors.append(

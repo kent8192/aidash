@@ -1132,6 +1132,17 @@ class HostReceiptContinuationTests(unittest.TestCase):
                 f"{self.BASE}.rs",
                 'fn r(out: &mut Value) { out["team_wait"] = json!(false); }\n',
             ),
+            # The plain Thread wait is built outside the conductor.
+            (
+                "crates/aidash-application/src/tools.rs",
+                'fn wait(seconds: u64) -> Value { json!({"wait_seconds": seconds}) }\n',
+            ),
+            # Closed arguments do not cover the receipt that follows them.
+            (
+                f"{self.BASE}/nodes.rs",
+                'fn r() -> Value { let arguments = json!({"wait_seconds": 0}); poll(arguments); '
+                'json!({"team_wait": true}) }\n',
+            ),
         ):
             with self.subTest(relative=relative):
                 tree = self.tree()
@@ -1151,6 +1162,13 @@ class HostReceiptContinuationTests(unittest.TestCase):
                     let mut out = ToolOutcome::WorkReturn(WorkReturnOutcome::returned(more)).receipt();
                     out["status"] = json!("returned");
                     out
+                }
+                fn read(out: &Value) -> bool {
+                    out.get("team_wait") == Some(&json!(true)) && out["wait_seconds"] == 0
+                }
+                async fn poll(id: Uuid) -> Result<Value> {
+                    let arguments = json!({"operation_id": id, "wait_seconds": 0});
+                    call(arguments).await
                 }
                 #[cfg(test)]
                 mod tests {
@@ -1798,6 +1816,30 @@ class TaskWaitEntryTests(unittest.TestCase):
                 self.assertEqual(len(errors), 1, errors)
                 self.assertIn(f"{self.AGENT}:2:", errors[0])
                 self.assertIn("RunEvent::EnterTaskWait", errors[0])
+
+    def test_rejects_names_that_hide_a_construction(self):
+        for snippet in (
+            "use aidash_domain::run_state::WaitingState::TaskWait;\n",
+            "use aidash_domain::{Run, WaitingState::{Human, TaskWait}};\n",
+            "use aidash_domain::WaitingState::*;\n",
+            "use aidash_domain::{Run, WaitingState as Parked};\n",
+            "type Parked = aidash_domain::WaitingState;\n",
+        ):
+            with self.subTest(snippet=snippet):
+                tree = self.tree()
+                tree.write(
+                    self.AGENT,
+                    snippet + "fn f() { Box::new(TaskWait { wake_at, cursor, resume }); }\n",
+                )
+                errors = static_checks.check_task_wait_entry(tree.root)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"{self.AGENT}:1:", errors[0])
+        tree = self.tree()
+        tree.write(
+            self.AGENT,
+            "use aidash_domain::{Run, WaitingState};\nuse aidash_domain::run_state::WaitingState::Human;\n",
+        )
+        self.assertEqual(static_checks.check_task_wait_entry(tree.root), [])
 
     def test_allows_patterns_comments_tests_and_the_state_machine(self):
         tree = self.tree()
