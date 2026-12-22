@@ -365,21 +365,3 @@ fn only_the_conductor_attests_to_a_handoff() {
 		WaitReceipt::TaskWait
 	);
 }
-
-#[test]
-fn forwarding_a_committed_handoff_copies_only_its_continuation() {
-	let a = Uuid::from_u128(1);
-	let mut output = json!({"version": 3});
-	ToolOutcome::forward_handoff(
-		&json!({"team_wait": true, "team_tasks": [a], "wait_seconds": 3600, "dispatch": []}),
-		&mut output,
-	)
-	.unwrap();
-	assert_eq!(
-		output,
-		json!({"version": 3, "team_wait": true, "team_tasks": [a], "wait_seconds": 3600})
-	);
-	let mut idle = json!({"version": 4});
-	ToolOutcome::forward_handoff(&json!({"team_tasks": []}), &mut idle).unwrap();
-	assert_eq!(idle, json!({"version": 4, "team_wait": false}));
-}

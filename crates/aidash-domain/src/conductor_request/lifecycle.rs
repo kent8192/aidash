@@ -103,14 +103,26 @@ pub struct JournalLink {
 pub enum RequestStage {
 	Open,
 	PendingDelivery,
-	Delivered { run: Uuid },
+	/// The reply is in this Run's inbox and the Run has not read it yet. If
+	/// the Run ends first, the reply is owed to its successor.
+	Delivered {
+		run: Uuid,
+	},
+	/// The Run read the reply.
+	Observed {
+		run: Uuid,
+	},
 	Closed,
 }
 
 impl RequestStage {
-	/// A decision or a delivery is still owed: the Subnode is not Finished.
+	/// A decision, a delivery or the reading of the reply is still owed: the
+	/// Subnode is not Finished, and a Run that ends now still waits.
 	pub fn is_outstanding(&self) -> bool {
-		matches!(self, Self::Open | Self::PendingDelivery)
+		matches!(
+			self,
+			Self::Open | Self::PendingDelivery | Self::Delivered { .. }
+		)
 	}
 
 	/// Whether the Journal may move a reference from `self` to `next`. A
@@ -119,10 +131,21 @@ impl RequestStage {
 	pub fn may_become(&self, next: &Self) -> bool {
 		match (self, next) {
 			(Self::Closed, next) => *next == Self::Closed,
+			// A reply that was read is never owed again.
+			(Self::Observed { .. }, next) => *next == *self || *next == Self::Closed,
 			(_, Self::Open) => *self == Self::Open,
 			_ => true,
 		}
 	}
+}
+
+/// Who takes a decided reply that nobody has read yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwedReply {
+	/// The seat's current Run: the host delivers and redelivers by itself.
+	LiveRun,
+	/// The seat's next Run. The host cannot deliver before that Run exists.
+	NextRun,
 }
 
 /// Whether a waiting Participant Run may continue past its
@@ -173,6 +196,11 @@ pub struct ConductorRequest {
 	pub(super) journal: Option<JournalLink>,
 	pub(super) conductor_wake: ConductorWake,
 	pub(super) lifecycle: RequestLifecycle,
+	/// The Run whose decision resolved the request, so the outcome keeps that
+	/// Run's provenance however late it is delivered (ADR 0221). `None` while
+	/// undecided, and for an outcome the host or a person decided.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(super) decided_by: Option<Uuid>,
 }
 
 impl ConductorRequest {
@@ -204,6 +232,10 @@ impl ConductorRequest {
 	pub fn lifecycle(&self) -> &RequestLifecycle {
 		&self.lifecycle
 	}
+	/// The Run that decided the outcome, if a Run did.
+	pub fn decided_by(&self) -> Option<Uuid> {
+		self.decided_by
+	}
 
 	pub fn is_open(&self) -> bool {
 		self.lifecycle == RequestLifecycle::Open
@@ -228,9 +260,38 @@ impl ConductorRequest {
 			RequestLifecycle::Open => RequestStage::Open,
 			RequestLifecycle::Resolved { delivery, .. } => match delivery {
 				DeliveryState::PendingDelivery => RequestStage::PendingDelivery,
-				DeliveryState::Delivered { run, .. } => RequestStage::Delivered { run: *run },
+				DeliveryState::Delivered {
+					run,
+					observed: false,
+					..
+				} => RequestStage::Delivered { run: *run },
+				DeliveryState::Delivered {
+					run,
+					observed: true,
+					..
+				} => RequestStage::Observed { run: *run },
 				DeliveryState::TerminalClosure(_) => RequestStage::Closed,
 			},
+		}
+	}
+
+	/// Whom the host still owes the decided reply. `None` when it is read,
+	/// closed, or sits with a replaced Run and so is on its way to nobody.
+	/// Owing it is not the same as being able to deliver it: with a vacant
+	/// seat the host waits for a Run that something else has to start.
+	pub fn owed_reply(&self) -> Option<OwedReply> {
+		match self.delivery() {
+			Some(DeliveryState::PendingDelivery) => Some(match self.recipient.run() {
+				Some(_) => OwedReply::LiveRun,
+				None => OwedReply::NextRun,
+			}),
+			Some(DeliveryState::Delivered {
+				task,
+				run,
+				observed: false,
+				..
+			}) if self.recipient.run() == Some((*task, *run)) => Some(OwedReply::LiveRun),
+			_ => None,
 		}
 	}
 
@@ -253,6 +314,13 @@ impl ConductorRequest {
 		if !self.recipient.holds_seat(reader) {
 			return ResumeEligibility::NotRecipient;
 		}
+		// A formal end reaches every Run of the seat. Otherwise a Run another
+		// one replaced takes no reply here, so it never waits for one.
+		if self.recipient.supersedes(reader)
+			&& !matches!(self.delivery(), Some(DeliveryState::TerminalClosure(_)))
+		{
+			return ResumeEligibility::NotRecipient;
+		}
 		match &self.lifecycle {
 			RequestLifecycle::Open => ResumeEligibility::AwaitDecision,
 			RequestLifecycle::Resolved { delivery, .. } => match delivery {
@@ -266,6 +334,7 @@ impl ConductorRequest {
 					observed,
 					..
 				} => {
+					// Delivered elsewhere while this seat has no live Run.
 					if *run != reader.run || !self.recipient.authorizes(reader) {
 						ResumeEligibility::AwaitDelivery
 					} else if *observed || observed_in_run(*input) {
@@ -295,15 +364,49 @@ impl ConductorRequest {
 			return WaitCommit::NotRecipient;
 		}
 		match &self.lifecycle {
+			RequestLifecycle::Resolved {
+				delivery: DeliveryState::TerminalClosure(closure),
+				..
+			} => return WaitCommit::Closed(closure.clone()),
+			RequestLifecycle::Resolved {
+				delivery: DeliveryState::Delivered { run, .. },
+				..
+			} if *run == reader.run => return WaitCommit::AlreadyDelivered,
+			_ => {}
+		}
+		// A replaced Run (a replayed receipt, a late wake) gets no reply, so
+		// nothing would ever end its wait.
+		if self.recipient.supersedes(reader) {
+			return WaitCommit::NotRecipient;
+		}
+		match &self.lifecycle {
 			RequestLifecycle::Open => WaitCommit::Wait,
-			RequestLifecycle::Resolved { delivery, .. } => match delivery {
-				DeliveryState::PendingDelivery => WaitCommit::ParkOnPendingDelivery,
-				DeliveryState::Delivered { run, .. } if *run == reader.run => {
-					WaitCommit::AlreadyDelivered
-				}
-				DeliveryState::Delivered { .. } => WaitCommit::ParkOnPendingDelivery,
-				DeliveryState::TerminalClosure(closure) => WaitCommit::Closed(closure.clone()),
-			},
+			// The Run before this one read the reply, so it is not sent again.
+			RequestLifecycle::Resolved {
+				delivery: DeliveryState::Delivered { observed: true, .. },
+				..
+			} => WaitCommit::AlreadyDelivered,
+			RequestLifecycle::Resolved { .. } => WaitCommit::ParkOnPendingDelivery,
+		}
+	}
+
+	/// The resolver of `reader`'s wait on this request, if it may wait at all:
+	/// the Conductor's decision while the request is open, or the host's
+	/// pending delivery once it is decided (ADR 0240 §2, §6). A reply that
+	/// already reached the Run, a formal closure or a foreign reader gives none.
+	pub fn participant_wait_resolver(
+		&self,
+		reader: &ReaderRun<'_>,
+	) -> Option<crate::run_state::WaitResolver> {
+		use crate::run_state::WaitResolver;
+		match self.participant_wait_commit(reader) {
+			WaitCommit::Wait => Some(WaitResolver::AwaitingConductorDecision {
+				request_id: self.id,
+			}),
+			WaitCommit::ParkOnPendingDelivery => Some(WaitResolver::PendingConductorDelivery {
+				request_id: self.id,
+			}),
+			WaitCommit::AlreadyDelivered | WaitCommit::Closed(_) | WaitCommit::NotRecipient => None,
 		}
 	}
 }

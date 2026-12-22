@@ -63,14 +63,24 @@ pub enum RemoteExecutionControl {
 	Pause,
 	Resume,
 	Cancel,
-	ResumeGoal { message_id: Uuid },
-	Recompact { pause_id: Uuid },
+	/// The Home authorized the Run's failed attempt to go on (#1621). The
+	/// executing Node judges its own record again with what the Home alone
+	/// knows: which calls a person answered for, and whether the Goal changed.
+	ResumeSettlement {
+		settlement_id: Uuid,
+		operation_id: Uuid,
+		acknowledged: std::collections::BTreeSet<Uuid>,
+		goal_rewritten: bool,
+	},
+	Recompact {
+		pause_id: Uuid,
+	},
 }
 impl RemoteExecutionControl {
 	pub fn action(&self) -> crate::RunControlAction {
 		match self {
 			Self::Pause => crate::RunControlAction::Pause,
-			Self::Resume | Self::ResumeGoal { .. } | Self::Recompact { .. } => {
+			Self::Resume | Self::ResumeSettlement { .. } | Self::Recompact { .. } => {
 				crate::RunControlAction::Resume
 			}
 			Self::Cancel => crate::RunControlAction::Cancel,

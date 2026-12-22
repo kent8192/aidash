@@ -235,6 +235,7 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 			authority: &reader_authority,
 			run: None,
 			duty: None,
+			episode: None,
 		};
 		let mut lease = claimed.read().await?;
 		let loaded = units::load(&mut lease, unit_id, false).await?;

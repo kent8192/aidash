@@ -99,17 +99,11 @@ pub fn run_message_page(
 				.saturating_add(comma_size)
 				.saturating_add(entry.to_string().len());
 		}
-		if next_size > limit || (!entries.is_empty() && next_content_size > limit) {
-			if entries.is_empty() {
-				if next_size > limit {
-					return Err(Error::Invalid(
-						"run message reference exceeds the model context limit".into(),
-					));
-				}
-			} else {
-				has_more = true;
-				break;
-			}
+		// The first reference is mandatory even if the optional page quota
+		// has been exhausted by fixed instructions. Keep later messages queued.
+		if !entries.is_empty() && (next_size > limit || next_content_size > limit) {
+			has_more = true;
+			break;
 		}
 		encoded_size = next_size;
 		content_size = next_content_size;
@@ -797,7 +791,6 @@ pub fn workspace_observation_event_fits(
 pub fn choose_inference_media(
 	selected_parts: Vec<aidash_domain::provider::ContentPart>,
 	human_parts: Vec<aidash_domain::provider::ContentPart>,
-	headroom: usize,
 	human_batch_present: bool,
 	model: &ModelConfig,
 ) -> (Vec<aidash_domain::provider::ContentPart>, bool) {
@@ -805,7 +798,7 @@ pub fn choose_inference_media(
 	let selected_count = combined.len();
 	combined.extend(human_parts);
 	let defer_selected = human_batch_present
-		&& (media_request_headroom(headroom, &combined, model).is_err()
+		&& (media::check_limits(model, &combined).is_err()
 			|| !model.has_current_media_route_for_parts(&combined));
 	(
 		if defer_selected {
@@ -817,52 +810,6 @@ pub fn choose_inference_media(
 	)
 }
 
-pub fn media_request_headroom(
-	headroom: usize,
-	parts: &[aidash_domain::provider::ContentPart],
-	model: &ModelConfig,
-) -> Result<()> {
-	media::check_limits(model, parts)?;
-	let request = media::run_media_budget_request(model, Vec::new());
-	request
-		.ensure_fits_with_parts(headroom, parts)
-		.map_err(Into::into)
-}
-
-pub fn encoded_run_message_reservation(messages: &[Value]) -> usize {
-	if messages.is_empty() {
-		return 0;
-	}
-	let estimate = |current: Value| {
-		aidash_domain::provider::ModelRequest {
-			provider_tools: vec![],
-			instructions: String::new(),
-			context: json!({
-				"current":current,
-				"summary":"",
-				"run_message_summary":"",
-				"history":[]
-			})
-			.into(),
-			tools: Vec::new(),
-			max_output_tokens: 0,
-			response_format: None,
-			media_anchors: Default::default(),
-			content_parts: Vec::new(),
-			cache_scope: None,
-			cache_breakpoints: false,
-			tool_choice_none: false,
-			in_history_exposure: false,
-			routing_run: None,
-			disable_provider_transforms: false,
-			input_format: Default::default(),
-			estimate: Default::default(),
-		}
-		.estimated_total_tokens()
-	};
-	estimate(json!({"run_messages":messages})).saturating_sub(estimate(json!({})))
-}
-
 pub fn read_only_after_model_media_selection(name: &str) -> bool {
 	builtin_contract(name)
 		.is_some_and(|contract| contract.behavior.permits(ToolUseMode::MediaPending))
@@ -872,8 +819,7 @@ pub fn pending_selected_media(pending: &ToolCallState) -> Vec<aidash_domain::med
 	pending.selected_media()
 }
 
-pub fn check_model_media_headroom(
-	headroom: usize,
+pub fn validate_selected_media(
 	parts: Vec<aidash_domain::provider::ContentPart>,
 	model: &ModelConfig,
 ) -> Result<()> {
@@ -886,7 +832,7 @@ pub fn check_model_media_headroom(
 			model.model_id
 		)));
 	}
-	request.ensure_fits(headroom).map_err(Into::into)
+	Ok(())
 }
 
 pub fn media_observation_budget(pending: &ToolCallState) -> usize {

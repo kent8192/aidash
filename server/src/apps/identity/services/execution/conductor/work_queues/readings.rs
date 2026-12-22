@@ -76,6 +76,7 @@ pub(super) fn stage(prog: &mut aidash_domain::topology::journal::ItemExecutionPr
 			prog.pending_notices.push(PendingItemNotice {
 				recipient: Some(id),
 				messages: vec![],
+				pieces: Vec::new(),
 			});
 		}
 	}
@@ -242,12 +243,14 @@ mod tests {
 					attempts: 1,
 					wait_reason: None,
 					role_prompt: None,
+					external_agent: None,
 				},
 			);
 		}
 		exec.deferred_notices.push(PendingItemNotice {
 			recipient: Some("a".into()),
 			messages: vec!["compare".into()],
+			pieces: Vec::new(),
 		});
 		for (who, page, expected) in [
 			("a", 2, MorePages),

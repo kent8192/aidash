@@ -932,7 +932,7 @@ mod tests {
 		}
 		async fn human_message_media(
 			&self,
-			_: &[(i64, Uuid, usize)],
+			_: &[(i64, Uuid)],
 			_: &ModelConfig,
 		) -> Result<HumanMediaBatch> {
 			Ok(HumanMediaBatch {
@@ -1017,7 +1017,7 @@ mod tests {
 				conversation_memory: true,
 				context_policy: None,
 				tool_parallelism: 2,
-				harness_contract: Default::default(),
+				harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 				prompt_cache: Default::default(),
 			})
 		}
@@ -1053,6 +1053,7 @@ mod tests {
 			self.0.start_memory_called.store(true, Ordering::SeqCst);
 			Ok(Some(StartMemory {
 				sources: vec![],
+				documents: vec![],
 				content: json!({"facts": ["peer transcription"]}),
 			}))
 		}
@@ -1113,9 +1114,6 @@ mod tests {
 			unreachable!("semantic retrieval must not run during independent reading")
 		}
 		async fn run_message_limit(&self, _: &Run) -> Result<usize> {
-			Ok(16_000)
-		}
-		async fn run_request_headroom(&self, _: &Run) -> Result<usize> {
 			Ok(16_000)
 		}
 		async fn deliver_run_messages(&self, _: &Run) -> Result<()> {

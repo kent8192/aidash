@@ -120,29 +120,23 @@ async fn prepare_media(
 	selections: &[ModelMedia],
 	backend: Backend,
 ) -> Result<(ModelRequest, media_history::Replay)> {
-	let mut batch = resolve_model_input_media(
-		&backend,
-		Some(&backend),
-		selections,
-		&[],
-		model.context_window,
-		model,
-	)
-	.await?;
+	let mut batch =
+		resolve_model_input_media(&backend, Some(&backend), selections, &[], model).await?;
 	let mut request = ModelRequest {
 		context: ModelContext::Native(native_context(context, &Value::Null)),
+		input_format: aidash_domain::provider::InputFormat::for_model(model),
 		..Default::default()
 	};
-	let pending = media_history::bind_new(context, selections, &mut batch, &mut request);
-	let replay = media_history::replay(
+	let pending = media_history::bind_new(
 		context,
-		Some(&backend),
-		model,
-		&pending,
-		model.context_window,
+		selections,
+		&mut batch,
 		&mut request,
-	)
-	.await?;
+		usize::MAX,
+		model,
+	);
+	let replay =
+		media_history::replay(context, Some(&backend), model, &pending, &mut request).await?;
 	Ok((request, replay))
 }
 
@@ -225,6 +219,55 @@ async fn the_shared_wav_route_survives_the_next_inference(
 		.await
 		.unwrap();
 	assert_eq!(replay, first);
+}
+
+/// Audio read by an earlier step stays in the history over either API, in the
+/// user message right after its result. OpenRouter Responses takes it since
+/// ADR 0251.
+#[rstest]
+#[case::chat(None, "messages", "tool_call_id")]
+#[case::responses(Some(aidash_domain::model::WireApi::Responses), "input", "call_id")]
+#[tokio::test]
+async fn retained_audio_is_replayed_over_either_api(
+	#[case] wire_api: Option<aidash_domain::model::WireApi>,
+	#[case] items: &str,
+	#[case] result_id: &str,
+) {
+	let mut model = model();
+	model.wire_api = wire_api;
+	let mut context = Context::default();
+	read(&mut context, attachment(1));
+	let backend = fixture_with(|state| state.media_resolver = Some(resolve)).backend;
+	let (request, _) = prepare_media(&mut context, &model, &[], backend)
+		.await
+		.unwrap();
+	// `model_input_body` encodes Responses for a Plan Connection, which puts
+	// media inside the result; an OpenRouter route does not.
+	let body = match wire_api {
+		Some(_) => {
+			aidash_domain::provider::responses::encoded_openrouter_input_body(&request).unwrap()
+		}
+		None => request.input_body(),
+	};
+	let sent = body[items].as_array().unwrap();
+	let result = sent
+		.iter()
+		.rposition(|item| item[result_id] == "read-1")
+		.unwrap();
+	assert_eq!(sent[result + 1]["role"], "user", "{body}");
+	let audio = |item: &Value| {
+		item["content"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter(|part| part["type"] == "input_audio")
+			.count()
+	};
+	assert_eq!(audio(&sent[result + 1]), 1, "{body}");
+	assert_eq!(
+		body.to_string().matches(r#""type":"input_audio""#).count(),
+		1
+	);
 }
 
 #[derive(Clone, Copy)]
@@ -359,6 +402,8 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 				selection: attachment(id),
 				name: "sample.png".into(),
 				audio: false,
+				unavailable: false,
+				format: None,
 			},
 		)
 	});
@@ -379,7 +424,14 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 		context: ModelContext::Native(native_context(&context, &Value::Null)),
 		..Default::default()
 	};
-	media_history::bind_new(&mut context, &[], &mut batch, &mut first);
+	media_history::bind_new(
+		&mut context,
+		&[],
+		&mut batch,
+		&mut first,
+		usize::MAX,
+		&model(),
+	);
 	let replay = inference(&mut context, &model(), &[], resolve)
 		.await
 		.unwrap();
@@ -688,7 +740,6 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 		Some(&backend),
 		&small,
 		&Default::default(),
-		small.context_window,
 		&mut request,
 	)
 	.await
@@ -755,7 +806,6 @@ async fn a_missing_image_source_changes_the_authorization_boundary() {
 		Some(&backend),
 		&route,
 		&Default::default(),
-		route.context_window,
 		&mut request,
 	)
 	.await

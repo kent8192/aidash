@@ -656,7 +656,7 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 	*openrouter.endpoint.lock().unwrap() = format!("{}/v1", server.url());
 	let model = json!({"id":"responses-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Responses model"},"description":{"en":"Responses route"},
-		"config":{"provider":"openrouter","model_id":"vendor/responses","endpoint":"https://openrouter.ai/api/v1",
+		"config":{"provider":"openrouter","model_id":"anthropic/unprobed-fixture","endpoint":"https://openrouter.ai/api/v1",
 			"provider_credential":"openrouter","wire_api":"responses","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 	start_agent(&f, &app, &token, model, "responses-agent").await;
 	let worker = Harness {
@@ -698,6 +698,14 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 		.collect();
 	assert_eq!(requests.len(), 2, "{requests:?}");
 	assert!(requests.iter().all(|body| body["stream"] == true));
+	// The slug caches explicitly over Chat. Nobody checked it over Responses, so
+	// its registration sent no breakpoints here (ADR 0251).
+	assert!(
+		requests
+			.iter()
+			.all(|body| !body.to_string().contains("prompt_cache_breakpoint")),
+		"{requests:?}"
+	);
 	// The provider reports five input and three output tokens on turn one.
 	// Turn two compares against the settled five, even after a tool result.
 	let sql = Query::select()
@@ -763,6 +771,94 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 			.all(|body| body["session_id"] != json!(session))
 	);
 	assert_eq!(*turns.lock().unwrap(), 2 + later.len());
+	common::cleanup(f, &url, &schema).await;
+}
+
+/// A Run calls the API its model's registration pinned (ADR 0251): a family at
+/// parity goes to `/responses`, with its cache breakpoints, and any other to
+/// `/chat/completions`. Naming the API of a probed family changes neither.
+#[rstest::rstest]
+#[case::promoted(
+	"anthropic/claude-haiku-5.5",
+	None,
+	"/v1/responses",
+	"prompt_cache_breakpoint"
+)]
+#[case::named(
+	"anthropic/claude-haiku-5.5",
+	Some("responses"),
+	"/v1/responses",
+	"prompt_cache_breakpoint"
+)]
+#[case::parity_not_established(
+	"anthropic/claude-sonnet-5.6",
+	None,
+	"/v1/chat/completions",
+	"cache_control"
+)]
+#[case::not_promoted("deepseek/deepseek-v4", None, "/v1/chat/completions", "messages")]
+#[tokio::test]
+async fn a_run_uses_the_wire_api_its_registration_pinned(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] model_id: &str,
+	#[case] wire_api: Option<&str>,
+	#[case] path: &str,
+	#[case] carries: &str,
+) {
+	// Arrange
+	let server = MockServiceWorker::new();
+	server.start().await;
+	server.handle(rest::post("/v1/chat/completions").respond(completion()));
+	server.handle(
+		rest::post("/v1/responses").respond(sse(&[json!({"type":"response.completed",
+			"response":{"status":"completed",
+				"output":[{"type":"message","content":[{"type":"output_text","text":"Done"}]}],
+				"usage":{"input_tokens":5,"output_tokens":3}}})])),
+	);
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+	f.store.cache_salt = Some(
+		aidash_integrations::inference::CacheSaltKeys::new(
+			&[aidash_integrations::inference::CacheSaltKey {
+				version: 1,
+				secret: "provider-runs-cache-salt".into(),
+			}],
+			1,
+		)
+		.unwrap(),
+	);
+	let openrouter = crate::tenant_openrouter::install(&mut f);
+	app.context.set_singleton(f.clone());
+	let (_, token, _) = common::bootstrap(&f, &app, &server.url()).await;
+	openrouter.connect("acme").await;
+	*openrouter.endpoint.lock().unwrap() = format!("{}/v1", server.url());
+	let mut model = json!({"id":"family-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Family model"},"description":{"en":"A family with or without parity"},
+		"config":{"provider":"openrouter","model_id":model_id,"endpoint":"https://openrouter.ai/api/v1",
+			"provider_credential":"openrouter","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+	if let Some(wire_api) = wire_api {
+		model["config"]["wire_api"] = json!(wire_api);
+	}
+	// Act
+	start_agent(&f, &app, &token, model, "family-agent").await;
+	let worker = Harness {
+		federation: f.for_workers().await.unwrap(),
+	};
+	let runs = finish(&f, &worker).await;
+	// Assert
+	assert_eq!(runs[0].phase(), RunPhase::Completed, "{:?}", runs[0]);
+	for candidate in ["/v1/responses", "/v1/chat/completions"] {
+		assert_eq!(
+			server.calls_to(candidate).count() > 0,
+			candidate == path,
+			"{candidate}"
+		);
+	}
+	let body: Value = server.calls_to(path).all()[0].body_json().unwrap();
+	assert_eq!(body["model"], model_id);
+	assert!(body.to_string().contains(carries), "{body}");
 	common::cleanup(f, &url, &schema).await;
 }
 

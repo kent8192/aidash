@@ -1,7 +1,8 @@
 //! #1847, ADR 0222: the Card Writer settles a Settle Request that a previous
 //! process left behind, and gives up on one that keeps failing.
 use super::Store;
-use super::targeted_leases::run_fixtures::run;
+#[path = "run_fixtures.rs"]
+mod run_fixtures;
 use crate::apps::execution::models::{Run as Record, SettleRequest};
 use crate::apps::execution::repositories::settle;
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
@@ -10,6 +11,7 @@ use aidash_domain::nodes::DeploymentId;
 use aidash_domain::{NewTask, Task, TaskStatus, Thread, deliverable::Completion};
 use reinhardt::db::orm::{Json, Model as _};
 use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
+use run_fixtures::run;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -190,6 +192,91 @@ async fn a_fresh_process_settles_a_request_left_behind(#[future(awt)] database: 
 			.await,
 		1
 	);
+}
+
+/// A deleted Card has no head to lock, and its broken stop effect still counts
+/// each failure: the writer gives up on it instead of retrying for ever.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_deleted_cards_broken_stop_effect_is_given_up(#[future(awt)] database: DatabaseFixture) {
+	database.tenant("acme").await;
+	let store = store(&database).await;
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let card = store
+		.create_thread(&scope, "alice", "Deleted Card")
+		.await
+		.unwrap()
+		.id;
+	let effect = Uuid::new_v4();
+	let driver = store.pool.fixture_driver();
+	sqlx::query(
+		"INSERT INTO card_effects (id, tenant, card_id, position, effect) \
+		 VALUES ($1, 'acme', $2, 0, '{\"no_such_effect\":{}}')",
+	)
+	.bind(effect)
+	.bind(card)
+	.execute(driver)
+	.await
+	.unwrap();
+	sqlx::query("UPDATE threads SET deleted_at = now() WHERE id = $1")
+		.bind(card)
+		.execute(driver)
+		.await
+		.unwrap();
+
+	settle::drain(&store, &scope, card).await;
+
+	let (failures, given_up): (i32, bool) =
+		sqlx::query_as("SELECT failures, failed_at IS NOT NULL FROM card_effects WHERE id = $1")
+			.bind(effect)
+			.fetch_one(driver)
+			.await
+			.unwrap();
+	assert_eq!((failures, given_up), (3, true));
+}
+
+/// Only the request a Run names owns its Settle Wait: neither another
+/// generation's row nor one the Card Writer gave up on backs the save.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_settle_wait_is_backed_only_by_its_own_live_request(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use aidash_domain::{ResumeState, RunState, WaitingState};
+	let waiting = Waiting::new(database).await;
+	let run = waiting
+		.store
+		.run(&waiting.scope, waiting.run)
+		.await
+		.unwrap();
+	let backed = async |run: &aidash_domain::Run| {
+		let mut tx = waiting.store.pool.begin(&waiting.scope).await.unwrap();
+		let verdict = crate::apps::execution::repositories::interventions::verify_wait_resolver(
+			&mut *tx,
+			run,
+			waiting.store.deployment.as_str(),
+			false,
+		)
+		.await;
+		tx.rollback().await.unwrap();
+		verdict
+	};
+	backed(&run).await.unwrap();
+
+	let mut other = run.clone();
+	other.state = RunState::Waiting(Box::new(WaitingState::Settle {
+		request_id: Uuid::new_v4(),
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	let refused = backed(&other).await.unwrap_err().to_string();
+	assert!(refused.contains("CardSettle"), "{refused}");
+
+	sqlx::query("UPDATE settle_requests SET failed_at = now() WHERE run_id = $1")
+		.bind(waiting.run)
+		.execute(waiting.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	backed(&run).await.unwrap_err();
 }
 
 /// An open child makes every completion fail with a conflict that retrying
@@ -669,6 +756,172 @@ async fn allowance_without_reset_is_visible_at_entry(#[future(awt)] database: Da
 	assert_eq!(rig.notices().await.len(), 1);
 }
 
+/// The save that starts the wait subscribes the Run to the outage of the account, so
+/// the Run waits for the shared release and not only for its own reported reset.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use crate::apps::execution::models::RunLease;
+	use crate::apps::execution::repositories::external_agent_profiles as profiles;
+	use aidash_application::external_agent::ALLOWANCE_RESUME_REASON;
+	use aidash_application::ports::{
+		activation::SchedulingScope as _,
+		execution::{ExecutionStore as _, ExternalAgentSeatHoldState},
+	};
+	use aidash_domain::{RunState, ToolCallState, WaitingState, run_state::RunEventKind};
+	use reinhardt::query::Alias;
+
+	let rig = Readers::new(database, 1).await;
+	let (run, owner) = &rig.readers[0];
+	let operation = Uuid::new_v4();
+	let now = chrono::Utc::now();
+	let insert = Query::insert()
+		.into_table(Alias::new("core_operations"))
+		.columns(
+			[
+				"id",
+				"area_id",
+				"run_id",
+				"credential_id",
+				"tenant",
+				"principal",
+				"request_key",
+				"digest",
+				"kind",
+				"state",
+				"epoch",
+				"generation",
+				"revision",
+				"policy_revision",
+				"subjects",
+				"input",
+				"result",
+				"created_at",
+			]
+			.map(Alias::new),
+		)
+		.values_expr(vec![
+			Expr::value(operation).into(),
+			Expr::value(Uuid::new_v4()).into(),
+			Expr::value(run.id).into(),
+			Expr::value(Uuid::new_v4()).into(),
+			Expr::value("acme").into(),
+			Expr::value("alice").into(),
+			Expr::value(operation.to_string()).into(),
+			Expr::value("fixture").into(),
+			Expr::value(aidash_domain::external_agent::TOOL).into(),
+			Expr::value("completed").into(),
+			Expr::value(1_i64).into(),
+			Expr::value(1_i64).into(),
+			Expr::value(1_i64).into(),
+			Expr::value(1_i64).into(),
+			Expr::value(json!([])).into(),
+			Expr::value(json!({"job": {"harness": "claude_code"}})).into(),
+			Expr::value(json!({"status": "allowance_exhausted"})).into(),
+			Expr::value(now).into(),
+		])
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&insert)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	let mut waiting = run.clone();
+	waiting.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+		resets_at: Some(now + chrono::Duration::minutes(10)),
+		resume: Box::new(ToolCallState {
+			wait_result: Some(json!({"status": "allowance_exhausted", "operation_id": operation})),
+			..Default::default()
+		}),
+	}));
+	rig.store
+		.save_run(
+			&rig.scope,
+			&waiting,
+			*owner,
+			RunEventKind::WaitingForExternalAgentAllowance,
+		)
+		.await
+		.unwrap();
+
+	let released = async || {
+		let mut tx = rig.store.pool.begin(&rig.scope).await.unwrap();
+		let released = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false)
+			.external_agent_allowance_released(run.id, operation)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		released
+	};
+	assert_eq!(released().await, Some(false));
+
+	// The reset of the shared outage releases every waiter at once.
+	let later = now + chrono::Duration::minutes(11);
+	let mut tx = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let due = profiles::due_profiles(tx.as_mut(), later, None, 8)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(due.len(), 1);
+	profiles::tick(&rig.store, "acme", due[0].1, later)
+		.await
+		.unwrap();
+	assert_eq!(released().await, Some(true));
+
+	// A worker can stop after it read the answer. The Run still waits, so the release
+	// has to wake it again, and the next worker reads the same answer.
+	let store = rig.store.for_run(rig.scope.clone());
+	for _ in 0..2 {
+		assert_eq!(
+			store
+				.external_agent_allowance_end(run, operation)
+				.await
+				.unwrap(),
+			Some(ExternalAgentSeatHoldState::Released)
+		);
+		assert_eq!(released().await, Some(true));
+	}
+
+	// The save that goes on ends the wait.
+	let owner = Uuid::new_v4();
+	let mut db = rig.database.lease.handle();
+	RunLease::objects()
+		.create_with_conn(
+			&mut db,
+			&RunLease {
+				run_id: run.id,
+				tenant: "acme".into(),
+				owner,
+				until: chrono::Utc::now() + chrono::Duration::minutes(5),
+			},
+		)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE task_executions SET lease_owner=$2 WHERE id=$1")
+		.bind(run.id)
+		.bind(owner)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let mut resumed = rig.store.run(&rig.scope, run.id).await.unwrap();
+	resumed.state = RunState::ToolCall(Box::new(ToolCallState {
+		wait_result: Some(json!({
+			"status": "allowance_exhausted",
+			"operation_id": operation,
+			ALLOWANCE_RESUME_REASON: "shared_release",
+		})),
+		..Default::default()
+	}));
+	rig.store
+		.save_run(&rig.scope, &resumed, owner, RunEventKind::Resumed)
+		.await
+		.unwrap();
+	assert_eq!(released().await, None);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn fifty_pauses_commit_under_card_lock_and_restart_batches_one_notice(
@@ -947,97 +1200,34 @@ async fn settle_wait_preserves_resume_state_stint_and_all_four_gates(
 	.await
 	.unwrap();
 	let completion = Completion::new(task.id, "done-key", "done".into(), None);
-	let deferred = settle::defer(
-		&mut tx,
-		task.id,
-		record.id,
-		"alice",
-		"done-key",
-		&completion,
-		crate::apps::execution::repositories::store::Publication::by(record.id, false),
-		&[],
+	// An Egress budget Pause commits while the worker leaves its request. The
+	// request must wait for it and keep the flag it set.
+	let mut gateway = pool.begin().await.unwrap();
+	sqlx::query(
+		"UPDATE task_executions SET pending = jsonb_set(pending, '{recovery,egress_budget_paused}', 'true'::jsonb, true) WHERE id = $1",
 	)
+	.bind(record.id)
+	.execute(&mut *gateway)
 	.await
 	.unwrap();
-	// A non-conducted single Task may stay synchronous unless held work exists;
-	// verify Settle transition directly via `machine::next` + SQL contract when
-	// not deferred by `settling_card`.
-	if deferred.is_none() {
-		let request_id = Uuid::new_v4();
-		let current = first.run(&scope, record.id).await.unwrap();
-		let transition = aidash_domain::run_state::machine::next(
-			aidash_domain::run_state::RunSlot::from_run(&current),
-			aidash_domain::run_state::RunEvent::EnterSettle {
-				request_id,
-				task_id: task.id,
-				card_id: card.id,
-			},
-			chrono::Utc::now(),
-		)
-		.unwrap();
-		let pending =
-			aidash_domain::run_state::encode(&transition.slot.state, &transition.slot.recovery)
-				.unwrap();
-		let causes = serde_json::to_value(&transition.slot.causes).unwrap();
-		crate::database::native::query(
-			&Query::insert()
-				.into_table(reinhardt::query::Alias::new("settle_requests"))
-				.columns(
-					[
-						"run_id",
-						"request_id",
-						"tenant",
-						"card_id",
-						"task_id",
-						"owner",
-						"completion_key",
-						"completion",
-						"abandon",
-						"tracked",
-						"control_revision",
-					]
-					.map(reinhardt::query::Alias::new),
-				)
-				.values_panic([
-					Expr::value(record.id),
-					Expr::value(request_id),
-					Expr::value("acme"),
-					Expr::value(card.id),
-					Expr::value(task.id),
-					Expr::value("alice"),
-					Expr::value("done-key"),
-					Expr::value(serde_json::to_value(&completion).unwrap()),
-					Expr::value(json!([])),
-					Expr::value(false),
-					Expr::value(0_i64),
-				])
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value(reinhardt::query::Alias::new("phase"), "WAITING")
-				.value(reinhardt::query::Alias::new("pending"), pending)
-				.value(reinhardt::query::Alias::new("causes"), causes)
-				.value_expr(
-					reinhardt::query::Alias::new("lease_owner"),
-					Expr::cust("NULL"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("revision"),
-					Expr::cust("revision + 1"),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(record.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		RunLease::clear(tx.as_mut(), record.id).await.unwrap();
-	}
+	let (entered, ()) = tokio::join!(
+		settle::enter(
+			&mut tx,
+			card.id,
+			task.id,
+			record.id,
+			"alice",
+			"done-key",
+			&completion,
+			crate::apps::execution::repositories::store::Publication::by(record.id, false),
+			&[],
+		),
+		async {
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			gateway.commit().await.unwrap();
+		}
+	);
+	entered.unwrap();
 	tx.commit().await.unwrap();
 
 	// Strip diagnostic causes completely; all 4 gates must still honor Settle Wait.
@@ -1058,6 +1248,18 @@ async fn settle_wait_preserves_resume_state_stint_and_all_four_gates(
 		Some((id, ResumeState::Thinking(ThinkingState { force_thread_read_compaction: true, .. })))
 			if id == request_id
 	));
+	assert!(
+		loaded.recovery.egress_budget_paused,
+		"entering Settle Wait must keep a concurrent Egress budget Pause"
+	);
+	sqlx::query(
+		"UPDATE task_executions SET pending = pending #- '{recovery,egress_budget_paused}' WHERE id = $1",
+	)
+	.bind(record.id)
+	.execute(&pool)
+	.await
+	.unwrap();
+	let loaded = first.run(&scope, record.id).await.unwrap();
 
 	// Prerequisite 3: entering Settle Wait keeps Stint open and writes no stint-end event.
 	let open_stints: i64 =
@@ -1089,6 +1291,7 @@ async fn settle_wait_preserves_resume_state_stint_and_all_four_gates(
 		tx: sched_tx,
 		capabilities: aidash_domain::run_state::PersistedCapability::supported(),
 		holds_recoveries: false,
+		candidate_savepoint: false,
 	};
 	let candidates = aidash_application::ports::activation::SchedulingScope::candidates(
 		&mut scope_impl,
@@ -1100,6 +1303,48 @@ async fn settle_wait_preserves_resume_state_stint_and_all_four_gates(
 	assert!(
 		!candidates.iter().any(|cand| cand.metadata.id == record.id),
 		"scheduling must exclude WaitingState::Settle without reading causes"
+	);
+	drop(scope_impl);
+
+	// A WAITING row an older release wrote has no reason. It is not a Settle
+	// Wait, so a cancellation of it must still find a worker.
+	let legacy_task = running(&first, &scope, card.id, None).await;
+	let legacy = Record {
+		task_id: legacy_task.id,
+		thread_id: card.id,
+		home_node: record.home_node.clone(),
+		phase: RunPhase::Waiting,
+		pending: json!({"state_version": 1, "data": {}, "recovery": {"retry": null}}).into(),
+		control: crate::apps::execution::models::states::RunControl::Cancelled,
+		..run()
+	};
+	Record::objects()
+		.create_with_conn(&mut db, &legacy)
+		.await
+		.unwrap();
+	let mut scope_impl = crate::apps::execution::activation::repositories::scheduling::Scope {
+		tx: first
+			.pool
+			.begin(&scope)
+			.await
+			.unwrap()
+			.into_executor()
+			.await
+			.unwrap(),
+		capabilities: aidash_domain::run_state::PersistedCapability::supported(),
+		holds_recoveries: false,
+		candidate_savepoint: false,
+	};
+	let candidates = aidash_application::ports::activation::SchedulingScope::candidates(
+		&mut scope_impl,
+		None,
+		None,
+	)
+	.await
+	.unwrap();
+	assert!(
+		candidates.iter().any(|cand| cand.metadata.id == legacy.id),
+		"a WAITING Run without a reason stays leasable"
 	);
 	drop(scope_impl);
 
@@ -1371,4 +1616,157 @@ async fn save_run_enforces_atomic_wait_resolver_backing_rows(
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
 	assert!(notices[0].contains("external_agent_allowance"));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database: DatabaseFixture) {
+	let waiting = Waiting::new(database).await;
+	let card = waiting.thread.id;
+	let first = &waiting.store;
+	let scope = &waiting.scope;
+	let pool = first.pool.fixture_driver();
+	let mut holder = pool.begin().await.unwrap();
+	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR NO KEY UPDATE")
+		.bind(waiting.run)
+		.fetch_one(&mut *holder)
+		.await
+		.unwrap();
+
+	let mut selected = None;
+	let result = crate::database::sweep::bounded(
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&first.pool,
+			scope,
+			async |tx| settle::step(first, tx, card, &mut selected).await,
+		),
+	)
+	.await;
+	let error = result
+		.err()
+		.expect("the recovery pass yields the locked Run");
+	assert!(settle::retryable(&error));
+	let attempt = selected.unwrap();
+	assert_eq!(attempt.run, waiting.run);
+	holder.rollback().await.unwrap();
+
+	let peer = store(&waiting._database).await;
+	assert_eq!(settle::drain(&peer, scope, card).await, [card]);
+	let task = running(first, scope, card, None).await;
+	let completion = Completion::new(task.id, "next", "next reader".into(), None);
+	let next = leave_request(
+		&waiting._database,
+		card,
+		&task,
+		&completion,
+		json!({"current_wait":{"kind":"settle","detail":"Settling"}}),
+	)
+	.await;
+	for transient in [true, false] {
+		assert!(
+			!settle::failed(first, scope, card, attempt, &error, transient)
+				.await
+				.unwrap()
+		);
+	}
+	let untouched: bool = sqlx::query_scalar("SELECT attempts = 0 AND failures = 0 AND failed_at IS NULL AND last_error IS NULL FROM settle_requests WHERE run_id = $1")
+		.bind(next).fetch_one(pool).await.unwrap();
+	assert!(untouched);
+	assert_eq!(settle::drain(first, scope, card).await, [card]);
+	assert!(settle::drain(&peer, scope, card).await.is_empty());
+	let count: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM events WHERE data->>'run_id' = $1::text AND kind = 'execution.completed'",
+	)
+	.bind(next)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert_eq!(count, 1);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pause_before_give_up_withdraws_authority(#[future(awt)] database: DatabaseFixture) {
+	let waiting = Waiting::new(database).await;
+	let card = waiting.thread.id;
+	let pool = waiting.store.pool.fixture_driver();
+	let created_at = sqlx::query_scalar(
+		"UPDATE settle_requests SET failures = 3 WHERE run_id = $1 RETURNING created_at",
+	)
+	.bind(waiting.run)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	sqlx::query("UPDATE task_executions SET control = 'PAUSED', control_revision = control_revision + 1 WHERE id = $1")
+		.bind(waiting.run).execute(pool).await.unwrap();
+	settle::give_up(
+		&waiting.store,
+		&waiting.scope,
+		card,
+		settle::Attempt {
+			run: waiting.run,
+			created_at,
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		waiting
+			.store
+			.task(&waiting.scope, waiting.task.id)
+			.await
+			.unwrap()
+			.status,
+		TaskStatus::Running
+	);
+	assert!(waiting.scalar::<bool>("SELECT control = 'PAUSED' AND causes->'current_wait' IS NULL AND phase NOT IN ('FAILED','CANCELLED','COMPLETED') FROM task_executions WHERE id = $1").await);
+	assert_eq!(
+		waiting
+			.scalar::<i64>("SELECT count(*) FROM settle_requests WHERE run_id = $1")
+			.await,
+		0
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_busy_card_yields_to_an_independent_card(#[future(awt)] database: DatabaseFixture) {
+	let waiting = Waiting::new(database).await;
+	let store = &waiting.store;
+	let scope = &waiting.scope;
+	let busy = waiting.thread.id;
+	let other = store
+		.create_thread(scope, "alice", "Independent Card")
+		.await
+		.unwrap();
+	let task = running(store, scope, other.id, None).await;
+	leave_request(
+		&waiting._database,
+		other.id,
+		&task,
+		&Completion::new(task.id, "other", "done".into(), None),
+		json!({"current_wait":{"kind":"settle","detail":"Settling"}}),
+	)
+	.await;
+	let mut holder = store.pool.begin(scope).await.unwrap();
+	assert!(settle::CardHead::lock(&mut *holder, busy).await.unwrap());
+	for _ in 0..2 {
+		let pass = crate::database::sweep::bounded(settle::drain(store, scope, busy));
+		assert!(
+			tokio::time::timeout(std::time::Duration::from_secs(5), pass)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+	}
+	assert!(waiting.scalar::<bool>("SELECT attempts = 0 AND failures = 0 AND last_error IS NULL FROM settle_requests WHERE run_id = $1").await);
+	assert_eq!(
+		crate::database::sweep::bounded(settle::drain(store, scope, other.id)).await,
+		[other.id]
+	);
+	holder.rollback().await.unwrap();
+	assert_eq!(
+		crate::database::sweep::bounded(settle::drain(store, scope, busy)).await,
+		[busy]
+	);
 }

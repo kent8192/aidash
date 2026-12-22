@@ -1187,10 +1187,9 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		.unwrap();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	leased.state.tool_mut().unwrap().abandoning = abandoning.clone();
-	let answer = aidash_domain::unassigned::answer_with_abandoned("Done.", &abandoning);
 	let key = leased.completion_key();
 	let mut completion =
-		aidash_domain::deliverable::Completion::new(run.task_id, &key, answer, None);
+		aidash_domain::deliverable::Completion::new(run.task_id, &key, "Done.".into(), None);
 	if task_already_failed {
 		let reason = "Report publication failed.";
 		completion.harness_failure = Some(reason.into());
@@ -1297,6 +1296,8 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		.snapshot(&TEST_FIXTURE, run.thread_id)
 		.await
 		.unwrap();
+	// The Home names the abandoned child once, after the saved answer.
+	let answer = aidash_domain::unassigned::answer_with_abandoned(&completion.text, &abandoning);
 	assert_eq!(
 		snapshot
 			.messages
@@ -1304,7 +1305,7 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.filter(|message| message.completion.is_some())
 			.collect::<Vec<_>>()
 			.iter()
-			.filter(|artifact| artifact.content == completion.text)
+			.filter(|artifact| artifact.content == answer)
 			.count(),
 		1
 	);

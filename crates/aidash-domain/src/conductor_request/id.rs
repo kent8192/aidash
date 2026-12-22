@@ -8,7 +8,19 @@ use uuid::Uuid;
 /// derived from the local Card and the host admission key. The host mints it
 /// once at admission, so retrying the same admission yields the same ID and
 /// never opens a second request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	PartialOrd,
+	Ord,
+	Hash,
+	Serialize,
+	Deserialize,
+	schemars::JsonSchema,
+)]
 #[serde(transparent)]
 pub struct ConductorRequestId(Uuid);
 
@@ -42,5 +54,16 @@ impl ConductorRequestId {
 impl std::fmt::Display for ConductorRequestId {
 	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		write!(formatter, "creq-{}", self.0.simple())
+	}
+}
+
+/// Parses the displayed `creq-…` form a tool result shows a model, and the
+/// bare UUID the serialized form carries.
+impl std::str::FromStr for ConductorRequestId {
+	type Err = uuid::Error;
+
+	fn from_str(text: &str) -> Result<Self, Self::Err> {
+		let text = text.trim();
+		Uuid::parse_str(text.strip_prefix("creq-").unwrap_or(text)).map(Self)
 	}
 }

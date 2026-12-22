@@ -23,18 +23,22 @@ mod id;
 mod ledger;
 mod lifecycle;
 mod origin;
+mod wait;
 
 pub use id::ConductorRequestId;
 pub use ledger::{
-	ConductorRequestEffect, ConductorRequestLedger, ConductorSeat, LedgerCommand, LedgerRefusal,
-	NotifyRun, OpenRequest, ProposalTransition, Reply,
+	ClaimedInput, ConductorRequestEffect, ConductorRequestLedger, ConductorSeat, LedgerCommand,
+	LedgerRefusal, NotifyRun, OpenRequest, ProposalTransition, Reply,
 };
 pub use lifecycle::{
-	ConductorRequest, ConductorRequestKind, ConductorWake, DeliveryState, JournalLink,
+	ConductorRequest, ConductorRequestKind, ConductorWake, DeliveryState, JournalLink, OwedReply,
 	RequestLifecycle, RequestResolutionOutcome, RequestStage, ResumeEligibility, TerminalClosure,
 	WaitCommit,
 };
-pub use origin::{ItemScope, ReaderRun, RecipientSeat, RequestOrigin, RequestRecipient};
+pub use origin::{
+	ItemScope, ReaderRun, RecipientSeat, RequestOrigin, RequestRecipient, SeatHolder,
+};
+pub use wait::{ConductorRefusals, ConductorRequestGate, REFUSALS_BEFORE_INTERVENTION};
 
 #[cfg(test)]
 mod tests;

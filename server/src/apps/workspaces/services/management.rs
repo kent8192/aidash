@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use crate::apps::workspaces::serializers::management::AbandonInput;
 use crate::apps::workspaces::serializers::management::TitleInput;
-use crate::apps::workspaces::serializers::management::{SendHoldLifted, ThreadInput};
+use crate::apps::workspaces::serializers::management::{
+	CorrectionInput, PilotDecisionInput, SendHoldLifted, ThreadInput,
+};
 
 use crate::apps::identity::services::http_auth::scoped;
 
@@ -86,6 +88,8 @@ impl CollaborationManagement {
 					task_model: input.task_model,
 					playbooks,
 					scratch_space_id: input.scratch_space_id,
+					correction: None,
+					share_intended: input.share_intended,
 				},
 			)
 			.await;
@@ -118,6 +122,7 @@ impl CollaborationManagement {
 						target_kind: target_kind.as_str(),
 						node: input.node.as_ref(),
 						scratch_space_id: input.scratch_space_id,
+						share_intended: input.share_intended,
 					},
 				)
 				.await?
@@ -228,6 +233,54 @@ impl CollaborationManagement {
 			.topology(id)
 			.await
 	}
+	/// Correct a result of the closed Thread `id` in a new conducted Thread.
+	pub(crate) async fn thread_correct(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		input: CorrectionInput,
+	) -> Result<aidash_domain::threads::ThreadOpened> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
+		};
+		let request = aidash_domain::deliverable::ClosedRootCorrectionRequest {
+			root_thread_id: id,
+			completion_message_id: input.completion_message_id,
+			deliverable_ids: input.deliverable_ids,
+			drive_versions: input.drive_versions,
+			reason: input.reason,
+		};
+		request.validate()?;
+		let title: String = match input.title.as_deref().map(str::trim) {
+			Some(title) if !title.is_empty() => title.to_owned(),
+			_ => request
+				.reason
+				.trim()
+				.lines()
+				.next()
+				.unwrap_or_default()
+				.chars()
+				.take(100)
+				.collect(),
+		};
+		interaction::conducted(
+			&self.runtime,
+			&identity,
+			interaction::ConductedStart {
+				title: &title,
+				request: &request.reason,
+				node: input.node.as_ref(),
+				task_model: input.task_model,
+				playbooks: interaction::StartPlaybooks::Design,
+				scratch_space_id: None,
+				correction: Some(&request),
+				share_intended: false,
+			},
+		)
+		.await
+	}
 	pub(crate) async fn thread_get(
 		&self,
 		actor: Actor,
@@ -309,6 +362,19 @@ impl CollaborationManagement {
 			return Err(Error::Forbidden);
 		};
 		interaction::task_goal(&self.runtime, &identity, id, change).await
+	}
+
+	pub(crate) async fn task_call_acknowledge(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		call: Uuid,
+		input: crate::apps::workspaces::repositories::goals::Acknowledge,
+	) -> Result<crate::apps::workspaces::repositories::goals::Detail> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		interaction::acknowledge_call(&self.runtime, &identity, id, call, input).await
 	}
 }
 
@@ -518,6 +584,116 @@ impl CollaborationManagement {
 		f.notify.notify_waiters();
 		Ok(applied)
 	}
+	/// A person resumes a Work Queue's Breaker Hold (#1849), including one the
+	/// Conductor may no longer resume. The failed items are retried first.
+	pub(crate) async fn queue_resume(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		queue: String,
+	) -> Result<aidash_domain::topology::work_queue::WorkQueueSummary> {
+		self.queue_breaker(actor, id, queue, BreakerAction::Resume)
+			.await
+	}
+
+	/// A person takes an exit of a Work Queue's Pilot Gate (ADR 0253).
+	pub(crate) async fn queue_pilot(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		queue: String,
+		input: PilotDecisionInput,
+	) -> Result<aidash_domain::topology::work_queue::WorkQueueSummary> {
+		use crate::authorization::execution::conductor::work_queues::pilot;
+
+		let decision = pilot::Decision::parse(&input.decision, &input.reason)?;
+		let summary =
+			pilot::decide_as_person(&self.runtime, actor, id, &queue, input.epoch, &decision)
+				.await?;
+		self.runtime.notify.notify_waiters();
+		Ok(summary)
+	}
+
+	/// A person closes a Work Queue, typically one in a Breaker Hold: its
+	/// failures become final and its waves report (#1849).
+	pub(crate) async fn queue_close(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		queue: String,
+	) -> Result<aidash_domain::topology::work_queue::WorkQueueSummary> {
+		self.queue_breaker(actor, id, queue, BreakerAction::Close)
+			.await
+	}
+
+	async fn queue_breaker(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		queue: String,
+		action: BreakerAction,
+	) -> Result<aidash_domain::topology::work_queue::WorkQueueSummary> {
+		use crate::apps::execution::models::subnode_journal::batch;
+		use crate::apps::identity::services::person;
+		use crate::authorization::execution::conductor::{self, teams, work_queues};
+
+		let f = self.runtime.clone();
+		let operation_key = format!("person-breaker:{}", Uuid::new_v4());
+		let summary = batch::retry!(async {
+			let mut lease = crate::apps::workspaces::access::Lease::begin(
+				&f.store,
+				actor.clone(),
+				id,
+				"message.create",
+			)
+			.await?;
+			batch::begin(&mut **lease.access_mut().tx).await?;
+			let result = async {
+				let access = lease.access_mut();
+				person::require_person(access).await?;
+				teams::require_open_root(access, id).await?;
+				let Some(mut saved) = conductor::saved(access, id)
+					.await?
+					.filter(|saved| saved.runtime.queues.contains_key(&queue))
+				else {
+					return Err(Error::NotFound("queue unavailable".into()));
+				};
+				match action {
+					BreakerAction::Resume => {
+						let by = aidash_domain::topology::journal::LiftBy::Person {
+							subject: access.identity.subject.clone(),
+						};
+						work_queues::resume_breaker(
+							&mut **access.tx,
+							&mut saved,
+							&queue,
+							by,
+							operation_key.clone(),
+						)
+						.await
+					}
+					BreakerAction::Close => {
+						work_queues::close_queue(
+							&f.store,
+							access.tx.native_mut(),
+							id,
+							&mut saved,
+							&queue,
+							"Closed by a person.",
+							operation_key.clone(),
+						)
+						.await
+					}
+				}
+			}
+			.await;
+			let result = batch::finish(&mut **lease.access_mut().tx, result).await;
+			lease.finish(result).await
+		})
+		.await?;
+		f.notify.notify_waiters();
+		Ok(summary)
+	}
 	pub(crate) async fn topology_history(
 		&self,
 		actor: Actor,
@@ -533,4 +709,10 @@ impl CollaborationManagement {
 			super::super::repositories::topology_history::history(&mut access, id, input).await;
 		access.finish(result).await
 	}
+}
+
+#[derive(Clone, Copy)]
+enum BreakerAction {
+	Resume,
+	Close,
 }

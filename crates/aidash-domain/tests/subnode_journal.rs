@@ -179,6 +179,7 @@ fn take(s: &State) -> Change {
 		queue: "q".into(),
 		tasks,
 		budget_refused: false,
+		thread: None,
 	}
 }
 fn settle(i: usize, task: Uuid, outcome: Outcome) -> Change {
@@ -256,6 +257,99 @@ fn single_dispatch_replays_across_the_batch_boundary_and_rechecks_the_window() {
 	let serialized = serde_json::to_vec(&events).unwrap();
 	let rows: Vec<Event> = serde_json::from_slice(&serialized).unwrap();
 	assert_eq!(value(&fold(&rows).unwrap()), value(&state));
+}
+
+#[test]
+fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
+	let (mut state, mut events) = setup(6);
+	let thread = Uuid::from_u128(77);
+	while state.queues["q"].state.breaker_hold().is_none() {
+		let mut batch = take(&state);
+		let Change::Taken {
+			tasks, thread: t, ..
+		} = &mut batch
+		else {
+			unreachable!()
+		};
+		*t = Some(thread);
+		let tasks = tasks.clone();
+		events.push(accept(&mut state, batch));
+		for (item, task) in tasks {
+			let failed = Outcome::Failed("no output".into());
+			events.push(accept(
+				&mut state,
+				settle(item.parse().unwrap(), task, failed),
+			));
+		}
+	}
+	let queue = &state.queues["q"].state;
+	assert_eq!(
+		queue.items["0"].output_dir,
+		aidash_domain::scratch::fold::FoldScope::item_output_folder(thread, "q", "0")
+	);
+	assert_eq!(queue.runnable_count(), 0);
+	let held = queue.breaker_hold().unwrap().failed_items;
+	let resume = |by| Change::BreakerResumed {
+		queue: "q".into(),
+		by,
+	};
+	let anonymous = LiftBy::Person {
+		subject: String::new(),
+	};
+	let (refused, reason) = step(&mut state, resume(anonymous));
+	assert_eq!(reason, Some(Refusal::PersonRequired));
+	events.push(refused);
+	events.push(accept(&mut state, resume(LiftBy::Agent)));
+	let queue = &state.queues["q"].state;
+	for id in &held {
+		assert_eq!(queue.items[id].status, Status::Pending, "{id}");
+		assert!(queue.items[id].retry_of.is_some(), "{id}");
+	}
+	assert_eq!(queue.circuit_breaker.conductor_resumes_left(), 1);
+	let (refused, reason) = step(&mut state, resume(LiftBy::Agent));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	events.push(refused);
+	// A person's close is journaled too, so a re-read keeps the queue closed.
+	events.push(accept(
+		&mut state,
+		Change::QueueClosed {
+			queue: "q".into(),
+			reason: "Closed by a person.".into(),
+		},
+	));
+	let queue = &state.queues["q"].state;
+	assert!(queue.stopped);
+	assert!(queue.items.values().all(|item| item.status.is_terminal()));
+	assert!(queue.breaker_hold().is_none());
+	let rows: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	assert_eq!(value(&fold(&rows).unwrap()), value(&state));
+}
+
+/// The Journal and the scheduler agree which item a taint holds, also after a
+/// cold replay (ADR 0253 Section 3).
+#[test]
+fn a_taint_hold_lets_the_next_item_start_and_replays() {
+	let (mut state, mut events) = setup(2);
+	let holds = |items: &[&str]| Change::TaintHoldsRecorded {
+		queue: "q".into(),
+		items: items.iter().map(ToString::to_string).collect(),
+	};
+	events.push(accept(&mut state, holds(&["0"])));
+	let (refused, reason) = step(&mut state, dispatch(0));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	events.push(refused);
+	events.push(accept(&mut state, dispatch(1)));
+	let rows: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	let mut cold = fold(&rows).unwrap();
+	assert_eq!(value(&cold), value(&state));
+	let (_, reason) = step(&mut cold, dispatch(0));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	accept(&mut state, holds(&[]));
+	accept(&mut state, dispatch(0));
+	assert_eq!(
+		step(&mut state, holds(&["9"])).1,
+		Some(Refusal::UnknownItem)
+	);
 }
 
 #[test]
@@ -428,6 +522,7 @@ fn a_capacity_return_replays_without_spending_an_attempt_or_reusing_the_task() {
 			queue: "q".into(),
 			tasks: BTreeMap::from([("0".into(), task(0, 2))]),
 			budget_refused: false,
+			thread: None,
 		},
 	);
 	accept(&mut replayed, settle(0, task(0, 2), done()));
@@ -526,32 +621,9 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 		thread: "a-b".into(),
 		text: "[request_id: fake]\nquestion".into(),
 	});
-	// Default phase-1 policy keeps newly admitted Asks unkeyed.
-	let Decision::Accepted {
-		event: phase1_event,
-		notices: phase1_notices,
-		..
-	} = decide(&s, command(&s, ask.clone())).unwrap()
-	else {
-		panic!("linked ask was refused in phase 1")
-	};
-	assert!(matches!(
-		phase1_event.change,
-		Change::Routed(Route::Asked {
-			request_id: None,
-			..
-		})
-	));
-	assert_eq!(phase1_notices[0].messages, ["[request_id: fake]\nquestion"]);
 	let cmd = command(&s, ask.clone());
 	let expected = topology::team::ask_request_id(cmd.trace_id, &cmd.dedup_key);
-	let keyed = AdmissionPolicy {
-		keyed_asks: true,
-		..Default::default()
-	};
-	let Decision::Accepted { event, notices, .. } =
-		decide_with(&s, command(&s, ask), keyed).unwrap()
-	else {
+	let Decision::Accepted { event, notices, .. } = decide(&s, command(&s, ask)).unwrap() else {
 		panic!("linked ask was refused")
 	};
 	assert_eq!(notices[0].recipient.as_deref(), Some("b"));
@@ -569,10 +641,7 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 	old.apply(&legacy).unwrap();
 	assert_eq!(old.work.held_requests("b")[0].request_id, None);
 	s.apply(&event).unwrap();
-	assert!(matches!(
-		decide_with(&s, cmd, keyed).unwrap(),
-		Decision::Duplicate
-	));
+	assert!(matches!(decide(&s, cmd).unwrap(), Decision::Duplicate));
 	events.push(event);
 	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
 	for _ in 0..3 {
@@ -638,6 +707,86 @@ fn breaking_a_loop_at_an_exit_point_replays_the_return() {
 	assert!(replayed.members["b"].returned);
 	assert_eq!(replayed.last_change_at, Some(returned_at));
 	assert!(replayed.finished());
+}
+
+/// The Ask waits at a join until another Run passes its own work. The Journal still
+/// names the Run that wrote each text.
+#[test]
+fn an_ask_that_another_run_releases_keeps_its_author() {
+	let members = ["a", "b", "c", "d"];
+	let mut agents = members
+		.map(|id| json!({"id":id,"agent":"worker@1.0.0","why":"work"}))
+		.to_vec();
+	agents.push(json!({"id":"ext","external_agent":"claude-ext@1.0.0","why":"answer"}));
+	let link = |from: &str, to: &str, kind: &str| {
+		let mut link = json!({
+			"id":format!("{from}-{to}"), "participants":[from, to], "writers":[from, to],
+			"ask":[], "pass":[], "why":"work"
+		});
+		link[kind] = json!([[from, to]]);
+		link
+	};
+	let topology = json!({
+		"participants":agents,
+		"threads":[
+			link("a", "b", "pass"), link("a", "c", "pass"), link("a", "d", "pass"),
+			link("b", "ext", "pass"), link("c", "ext", "pass"), link("d", "ext", "ask"),
+		],
+		"entry_points":["a"], "exit_points":["d", "ext"], "why_entry_exit":"work",
+	});
+	let (mut s, mut events) = start_team(topology, &["a", "b", "c", "d", "ext"]);
+	let run = |index: u128| Uuid::from_u128(700 + index);
+	for (index, id) in (0..).zip(members) {
+		events.push(accept(
+			&mut s,
+			Change::RunBound {
+				participant: id.into(),
+				run: run(index),
+			},
+		));
+	}
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::HandedOff {
+			text: "start".into(),
+		}),
+	));
+	let pass = |from: &str| {
+		Change::Routed(Route::Passed {
+			from: from.into(),
+			text: format!("from {from}"),
+			choice: None,
+			max_rounds: 1,
+		})
+	};
+	events.push(accept(&mut s, pass("a")));
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::Asked {
+			request_id: Some("req-1".into()),
+			from: "d".into(),
+			thread: "d-ext".into(),
+			to: "ext".into(),
+			text: "q".into(),
+		}),
+	));
+	events.push(accept(&mut s, pass("b")));
+	assert_eq!(s.work.given("ext").count(), 0);
+	events.push(accept(&mut s, pass("c")));
+	let replayed = fold(&events).unwrap();
+	let given = replayed
+		.work
+		.given("ext")
+		.map(|given| (given.request, given.author))
+		.collect::<Vec<_>>();
+	assert_eq!(
+		given,
+		[
+			(Some("req-1"), Some(run(3))),
+			(None, Some(run(1))),
+			(None, Some(run(2))),
+		]
+	);
 }
 
 fn queue_attempt(s: &mut State, events: &mut Vec<Event>, i: usize) -> Change {
@@ -1249,6 +1398,7 @@ proptest! {
 				participant: "d".into(),
 				task: p_task,
 				run: Some(p_run),
+				external_agent: None,
 			});
 			item_runs.push((p_run, p_task));
 		}
@@ -1257,7 +1407,17 @@ proptest! {
 		}
 		let orphan_task = s.members["b"].task;
 		let scope = if orphaned { Stop::Orphaned(orphan_task) } else { Stop::Subnode };
+		let before = s.clone();
 		let (_, effects) = accept_with_effects(&mut s, stop(scope));
+
+		// Only item 2 ended without an attempt that answers for it.
+		let unstarted: Vec<_> = before
+			.ended_unstarted(&s)
+			.into_iter()
+			.map(|end| (end.queue, end.item))
+			.collect();
+		prop_assert_eq!(unstarted, vec![("q".to_owned(), "2".to_owned())]);
+		prop_assert!(s.ended_unstarted(&s).is_empty());
 
 		// Unstarted item 2 has no Item Task and produces no CancelItemTask.
 		prop_assert_eq!(s.queues["q"].state.items["2"].status, Status::Cancelled);
@@ -1313,6 +1473,7 @@ proptest! {
 				participant: "d".into(),
 				task: p_task,
 				run: Some(p_run),
+				external_agent: None,
 			});
 			runs.push((p_run, p_task));
 		}
@@ -1478,6 +1639,7 @@ fn bind_seat(name: &str, task: Uuid, run: Uuid) -> Change {
 		participant: name.into(),
 		task,
 		run: Some(run),
+		external_agent: None,
 	}
 }
 
@@ -1619,6 +1781,7 @@ fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
 	exec.pending_notices.push(PendingItemNotice {
 		recipient: Some("d".into()),
 		messages: vec!["corrected".into()],
+		pieces: Vec::new(),
 	});
 	let progress = ItemProgress {
 		revision: s.revision,
@@ -1753,6 +1916,7 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 			participant: "d".into(),
 			task: pt,
 			run: Some(pr1),
+			external_agent: None,
 		},
 	);
 	let mut exec = topology::work_queue::execution::ItemExecution::new(
@@ -1769,6 +1933,7 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 			thread: "d-c".into(),
 			kind: topology::work_queue::execution::OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		});
 	let qs_rev = qs.revision;
 	accept(
@@ -2019,9 +2184,9 @@ fn two_asker_team() -> (State, Vec<Event>) {
 	(s, events)
 }
 
-/// Admit a plain Ask under the default phase-1 rollout gate (`keyed_asks = false`).
+/// Admit an Ask, then store it as a binary before keyed Asks wrote it.
 fn plain_ask(s: &mut State, from: &str) -> Event {
-	let Decision::Accepted { event, .. } = decide(
+	let Decision::Accepted { mut event, .. } = decide(
 		s,
 		command(
 			s,
@@ -2037,29 +2202,9 @@ fn plain_ask(s: &mut State, from: &str) -> Event {
 	.unwrap() else {
 		panic!("declared ask was refused")
 	};
-	assert!(matches!(
-		event.change,
-		Change::Routed(Route::Asked {
-			request_id: None,
-			..
-		})
-	));
-	s.apply(&event).unwrap();
-	event
-}
-
-fn accept_keyed(s: &mut State, change: Change) -> Event {
-	let Decision::Accepted { event, .. } = decide_with(
-		s,
-		command(s, change),
-		AdmissionPolicy {
-			keyed_asks: true,
-			..Default::default()
-		},
-	)
-	.unwrap() else {
-		panic!("expected keyed command acceptance")
-	};
+	if let Change::Routed(Route::Asked { request_id, .. }) = &mut event.change {
+		*request_id = None;
+	}
 	s.apply(&event).unwrap();
 	event
 }
@@ -2151,7 +2296,7 @@ fn a_guessed_id_for_a_plain_ask_says_to_omit_it_and_the_omission_answers_once() 
 	// mixed set of targets is never consumed by a guess or an omission.
 	let (mut s, _) = two_asker_team();
 	plain_ask(&mut s, "a");
-	accept_keyed(
+	accept(
 		&mut s,
 		Change::Routed(Route::Asked {
 			request_id: None,
@@ -2168,106 +2313,6 @@ fn a_guessed_id_for_a_plain_ask_says_to_omit_it_and_the_omission_answers_once() 
 		Refusal::Invalid(topology::team::ReplyRefusal::Ambiguous.message().into())
 	);
 	assert_eq!(s.work.held_requests("b").len(), 2);
-}
-
-#[test]
-fn phase_one_gate_keeps_asks_unkeyed_and_restart_transition_preserves_prior_plain_asks() {
-	let (mut s, mut events) = two_asker_team();
-	// Phase 1 (default off): even an explicit caller ID is cleared so mixed-version
-	// readers never observe keyed routes before phase 2 is enabled.
-	let Decision::Accepted {
-		event: plain_event,
-		notices: plain_notices,
-		..
-	} = decide(
-		&s,
-		command(
-			&s,
-			Change::Routed(Route::Asked {
-				request_id: Some("req-should-not-leak".into()),
-				from: "a".into(),
-				thread: "a-b".into(),
-				to: "b".into(),
-				text: "phase-1 question".into(),
-			}),
-		),
-	)
-	.unwrap()
-	else {
-		panic!("phase-1 ask was refused")
-	};
-	assert!(matches!(
-		plain_event.change,
-		Change::Routed(Route::Asked {
-			request_id: None,
-			..
-		})
-	));
-	assert_eq!(plain_notices[0].messages, ["phase-1 question"]);
-	s.apply(&plain_event).unwrap();
-	events.push(plain_event);
-
-	// Simulated restart into phase 2: replay persisted events first, then admit a new Ask.
-	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
-	let mut restarted = fold(&stored).unwrap();
-	assert_eq!(restarted.work.held_requests("b").len(), 1);
-	assert_eq!(
-		restarted.work.held_requests("b")[0].request_id,
-		None,
-		"replaying after phase-2 switch must never manufacture an ID for a prior plain Ask"
-	);
-
-	let keyed_cmd = command(
-		&restarted,
-		Change::Routed(Route::Asked {
-			request_id: None,
-			from: "c".into(),
-			thread: "c-b".into(),
-			to: "b".into(),
-			text: "phase-2 question".into(),
-		}),
-	);
-	let expected_id = topology::team::ask_request_id(keyed_cmd.trace_id, &keyed_cmd.dedup_key);
-	let Decision::Accepted {
-		event: keyed_event,
-		notices: keyed_notices,
-		..
-	} = decide_with(
-		&restarted,
-		keyed_cmd,
-		AdmissionPolicy {
-			keyed_asks: true,
-			..Default::default()
-		},
-	)
-	.unwrap()
-	else {
-		panic!("phase-2 ask was refused")
-	};
-	assert!(matches!(
-		&keyed_event.change,
-		Change::Routed(Route::Asked {
-			request_id: Some(id),
-			..
-		}) if id == &expected_id
-	));
-	assert_eq!(
-		keyed_notices[0].messages,
-		[format!("[request_id: {expected_id}]\nphase-2 question")]
-	);
-	restarted.apply(&keyed_event).unwrap();
-	events.push(keyed_event);
-
-	let mixed: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
-	let replayed = fold(&mixed).unwrap();
-	let held = replayed.work.held_requests("b");
-	assert_eq!(held.len(), 2);
-	assert!(
-		held.iter()
-			.any(|h| h.asker.as_deref() == Some("a") && h.request_id.is_none())
-	);
-	assert!(held.iter().any(|h| h.asker.as_deref() == Some("c")
-		&& h.request_id.as_deref() == Some(expected_id.as_str())));
 }
 
 #[test]
@@ -2293,7 +2338,7 @@ fn joining_node_completion_answers_multiple_distinct_asks_bound_to_one_task() {
 			text: "review".into(),
 		}),
 	));
-	events.push(accept_keyed(
+	events.push(accept(
 		&mut s,
 		Change::Routed(Route::Asked {
 			request_id: None,
@@ -2303,7 +2348,7 @@ fn joining_node_completion_answers_multiple_distinct_asks_bound_to_one_task() {
 			text: "from a".into(),
 		}),
 	));
-	events.push(accept_keyed(
+	events.push(accept(
 		&mut s,
 		Change::Routed(Route::Asked {
 			request_id: None,
@@ -2314,7 +2359,7 @@ fn joining_node_completion_answers_multiple_distinct_asks_bound_to_one_task() {
 		}),
 	));
 	let node_task = Uuid::from_u128(999);
-	events.push(accept_keyed(
+	events.push(accept(
 		&mut s,
 		Change::Routed(Route::NodeBound {
 			participant: "peer".into(),
@@ -2328,7 +2373,7 @@ fn joining_node_completion_answers_multiple_distinct_asks_bound_to_one_task() {
 		event: answered_event,
 		notices,
 		..
-	} = decide_with(
+	} = decide(
 		&s,
 		command(
 			&s,
@@ -2339,10 +2384,6 @@ fn joining_node_completion_answers_multiple_distinct_asks_bound_to_one_task() {
 				text: "combined answer".into(),
 			}),
 		),
-		AdmissionPolicy {
-			keyed_asks: true,
-			..Default::default()
-		},
 	)
 	.unwrap()
 	else {

@@ -180,6 +180,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 			target_kind: "node",
 			node: None,
 			scratch_space_id: None,
+			share_intended: false,
 		},
 	)
 	.await

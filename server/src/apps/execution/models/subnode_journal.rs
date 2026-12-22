@@ -292,24 +292,6 @@ impl Stream {
 			.await
 	}
 
-	#[cfg(test)]
-	pub(crate) async fn append_with_policy(
-		&self,
-		tx: &mut dyn TransactionExecutor,
-		command: Command,
-		management_subnode: Option<Uuid>,
-		admission: journal::AdmissionPolicy,
-	) -> Result<Append> {
-		self.append_checked_with_policy(
-			tx,
-			command,
-			management_subnode,
-			EffectPolicy::Return,
-			admission,
-		)
-		.await
-	}
-
 	pub(crate) async fn append_checked(
 		&self,
 		tx: &mut dyn TransactionExecutor,
@@ -327,6 +309,8 @@ impl Stream {
 		.await
 	}
 
+	/// [`Self::append_checked`] under an explicit admission policy, for the
+	/// changes only the Conductor Request contract admits (ADR 0240 §8).
 	pub(crate) async fn append_checked_with_policy(
 		&self,
 		tx: &mut dyn TransactionExecutor,

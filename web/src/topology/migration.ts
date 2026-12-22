@@ -79,6 +79,8 @@ const TERMINAL_STATUSES = new Set(["completed", "aborted", "rejected"]);
 const UNFINISHED_QUEUE_STATUSES = new Set([
   "pending",
   "running",
+  "waiting_sign_in",
+  "waiting_api_key",
   "waiting_outage",
   "needs_reconciliation",
   "fold_conflict",

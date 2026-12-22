@@ -70,6 +70,12 @@ pub enum ActivationTrigger {
 	ExternalAgentAllowance {
 		resets_at: Option<DateTime<Utc>>,
 	},
+	/// The Run's own subscription to a profile hold decides, never a clock
+	/// (ADR 0252 §6).
+	ProfileHold {
+		hold_id: Uuid,
+		hold_generation: u64,
+	},
 	Dependencies {
 		wake_at: DateTime<Utc>,
 	},
@@ -385,6 +391,14 @@ pub fn derive_scheduling(
 					resets_at: *resets_at,
 				})
 			}
+			WaitingState::ProfileHold {
+				hold_id,
+				hold_generation,
+				..
+			} => SchedulingContract::Activation(ActivationTrigger::ProfileHold {
+				hold_id: *hold_id,
+				hold_generation: *hold_generation,
+			}),
 			WaitingState::Dependencies { wake_at, .. } => {
 				SchedulingContract::Activation(ActivationTrigger::Dependencies {
 					wake_at: *wake_at,
@@ -490,6 +504,13 @@ pub fn infer_paused_kind(
 				.is_some_and(|refusal| refusal.count >= 3)
 			{
 				intervention::Kind::RepeatPause
+			} else if recovery
+				.conductor_refusals
+				.as_ref()
+				.is_some_and(|refusals| {
+					refusals.count >= crate::conductor_request::REFUSALS_BEFORE_INTERVENTION
+				}) {
+				intervention::Kind::ConductorRequestsUnresolved
 			} else {
 				intervention::Kind::BudgetStop
 			}
