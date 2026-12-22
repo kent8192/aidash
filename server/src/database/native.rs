@@ -221,7 +221,7 @@ impl Pool {
 	) -> impl Future<Output = Result<Transaction>> + use<'a> {
 		self.open(scope, true, Location::caller())
 	}
-	/// Open a PostgreSQL `READ ONLY` snapshot transaction (ADR 0232).
+	/// Open a PostgreSQL `READ ONLY` snapshot transaction (ADR 0257).
 	/// Returns [`ReadOnlyTx`], which exposes neither writes, row locks, savepoints,
 	/// nor advisory locks.
 	#[track_caller]
@@ -661,7 +661,7 @@ impl AsMut<dyn TransactionExecutor> for Transaction {
 	}
 }
 
-/// PostgreSQL `READ ONLY` snapshot transaction (ADR 0232).
+/// PostgreSQL `READ ONLY` snapshot transaction (ADR 0257).
 /// Intentionally exposes only read fetches and transaction termination:
 /// no writes, no row-locking helpers, no savepoints, and no advisory locks.
 pub struct ReadOnlyTx {

@@ -1014,7 +1014,7 @@ async fn save_state(
 }
 
 /// Lock the outage of one scope inside the caller's transaction, which may hold
-/// later locks already (ADR 0231 §1.8).
+/// later locks already (ADR 0256 §1.8).
 async fn locked_scope(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,

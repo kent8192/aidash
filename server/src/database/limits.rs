@@ -627,7 +627,7 @@ impl Bounded {
 		self.start(isolation).await
 	}
 
-	/// Open a PostgreSQL READ ONLY transaction without event staging (ADR 0232).
+	/// Open a PostgreSQL READ ONLY transaction without event staging (ADR 0257).
 	/// It reads one repeatable snapshot. A unit of work, or a child task that
 	/// inherited its parent's epoch, has that snapshot checked against the
 	/// Visibility Epoch (ADR 0153) like any other transaction, but without the

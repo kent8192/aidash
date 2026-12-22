@@ -121,7 +121,7 @@ pub(super) async fn validate(tx: &mut dyn TransactionExecutor, owners: &Owners<'
 
 pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>) -> Result<()> {
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
-	// Lock all doomed tables in strict ascending ADR 0231 rank order so tasks (1690),
+	// Lock all doomed tables in strict ascending ADR 0256 rank order so tasks (1690),
 	// semantic_entries (2760), memory_units (2800), and all other owned tables
 	// never invert. Perform dependency clearing (1690) and receipt invalidation
 	// (2760, 2800) before taking CTID snapshots of downstream journal tables.

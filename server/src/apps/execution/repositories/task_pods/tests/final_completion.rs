@@ -278,7 +278,7 @@ async fn subnode(store: &Store, scope: &TenancyScope, card: &Thread) -> Thread {
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	// Creating a Thread asks for its Node first, which comes before Threads (ADR 0231).
+	// Creating a Thread asks for its Node first, which comes before Threads (ADR 0256).
 	let mut tx = store.control_pool.begin(scope).await.unwrap();
 	let thread = store
 		.create_thread_in(

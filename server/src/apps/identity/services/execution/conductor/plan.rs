@@ -2237,7 +2237,7 @@ pub(crate) async fn fills_person_seat(
 }
 
 /// Every Task needs its own current approvals. The Tasks share one key order,
-/// so the approvals of the whole transition are locked in one read (ADR 0231).
+/// so the approvals of the whole transition are locked in one read (ADR 0256).
 async fn require_approvals(access: &mut Access, root: Uuid, tasks: &[&PlannedTask]) -> Result<()> {
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource, SortedIds};
 	let ids = SortedIds::new(tasks.iter().flat_map(|task| task.approvals.iter().copied()));

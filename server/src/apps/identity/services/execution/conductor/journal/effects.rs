@@ -112,7 +112,7 @@ async fn reserve_effects(
 	}
 	// Pre-lock CardHeads (1550) for cancelled root Conductor Runs and their
 	// planned Subnodes before Threads/Tasks/Runs/RunInboxHeads, matching
-	// stops::stop_thread_and_planned_subnodes (ADR 0222 / ADR 0231).
+	// stops::stop_thread_and_planned_subnodes (ADR 0222 / ADR 0256).
 	if !runs.is_empty() {
 		let mut card_threads = BTreeSet::new();
 		for run in &runs {
@@ -589,7 +589,7 @@ mod tests {
 		assert_eq!(cancelled_run.control, RunControl::Cancelled);
 
 		tx.commit().await.unwrap();
-		// Staged events flush at commit (ADR 0231).
+		// Staged events flush at commit (ADR 0256).
 		let mut check = store.pool.begin(&scope).await.unwrap();
 		let updated_events: i64 = crate::database::native::query_scalar(
 			&Query::select()

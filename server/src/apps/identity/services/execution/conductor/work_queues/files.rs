@@ -143,7 +143,7 @@ pub(super) async fn deliver(
 ) -> Result<()> {
 	let run = RunInput::read_run(&mut **tx, receiver).await?;
 	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
-	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0231).
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
 	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
 		&mut **tx,
 		receiver,

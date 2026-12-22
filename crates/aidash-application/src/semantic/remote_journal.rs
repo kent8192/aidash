@@ -121,7 +121,7 @@ pub async fn dispatched(
 /// later reuse step is admitted only while the corpus still has it.
 ///
 /// Native memory rows come before the operation row in the lock hierarchy
-/// (ADR 0231), so they are recorded first and roll back with a refused attempt.
+/// (ADR 0256), so they are recorded first and roll back with a refused attempt.
 pub async fn complete(
 	repository: &dyn JournalRepository,
 	attempt: &Attempt,

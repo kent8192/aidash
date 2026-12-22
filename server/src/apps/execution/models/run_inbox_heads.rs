@@ -31,7 +31,7 @@ impl RunInbox {
 	/// Locks the inbox head of `run` until the transaction ends, creating it
 	/// on first use. Waits for another sender, a response being accepted or
 	/// the Run's end. `false` when the Run does not exist. A transaction that
-	/// already holds a later lock is refused instead of waiting (ADR 0231 §1.8).
+	/// already holds a later lock is refused instead of waiting (ADR 0256 §1.8).
 	pub(crate) async fn lock_ordered(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
 		let source = Query::select()
 			.column(Alias::new("id"))

@@ -62,7 +62,7 @@ impl Observer {
 	}
 	pub(crate) async fn scan(&mut self, store: &Store) -> Result<()> {
 		// Discovery runs inside a PostgreSQL READ ONLY snapshot so monitoring
-		// can never acquire row or advisory locks on candidate rows (ADR 0232).
+		// can never acquire row or advisory locks on candidate rows (ADR 0257).
 		let mut ro = store.pool.begin_read_only(&MAINTENANCE).await?;
 		let result = async {
 			Ok::<_, crate::Error>((

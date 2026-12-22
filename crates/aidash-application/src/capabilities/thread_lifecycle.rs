@@ -61,7 +61,7 @@ pub async fn delete(
 
 /// Apply deletion after the caller has locked and authorized the live Thread or verified archive expiry.
 pub async fn erase(scope: &mut dyn ThreadScope, thread: Uuid) -> Result<()> {
-	// Duties come before the search index of the attachments (ADR 0231).
+	// Duties come before the search index of the attachments (ADR 0256).
 	scope.stop_schedules(thread).await?;
 	scope.delete_attachments(thread).await?;
 	// The Thread is going for everyone, so is its work: another person's Run

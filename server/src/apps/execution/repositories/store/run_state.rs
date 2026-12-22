@@ -13,7 +13,7 @@ pub(crate) type RecoveryCursor = Option<(DateTime<Utc>, Uuid)>;
 pub(crate) struct RecoveryCursors {
 	pub execution: tokio::sync::Mutex<RecoveryCursor>,
 	pub delivery: tokio::sync::Mutex<RecoveryCursor>,
-	/// Independent PK cursor for the 60-second safety-net full `WAITING` audit scan (ADR 0232 §2.4).
+	/// Independent PK cursor for the 60-second safety-net full `WAITING` audit scan (ADR 0257 §2.4).
 	pub waiting_audit: tokio::sync::Mutex<Option<Uuid>>,
 	pub outage: Outage,
 }

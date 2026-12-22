@@ -173,7 +173,7 @@ pub struct Runtime {
 impl Runtime {
 	/// Wakes idle recovery sleepers without waiting for the bounded sleep cap.
 	/// Records a monotonic epoch before notifying so notifications arriving
-	/// mid-scan or between state check and sleep are never lost (ADR 0232 §3).
+	/// mid-scan or between state check and sleep are never lost (ADR 0257 §3).
 	pub fn notify_recovery(&self) {
 		self.recovery_pace
 			.lock()
@@ -445,7 +445,7 @@ impl Runtime {
 	/// Each invocation is exactly one slot. There is no speculative prefetch:
 	/// the finite one-message batch expires before this slot can do recovery.
 	/// While idle, this slot holds no DB connection, transaction, or step
-	/// admission permit (ADR 0232 §3).
+	/// admission permit (ADR 0257 §3).
 	pub async fn worker(
 		self: Arc<Self>,
 		repository: Arc<dyn ActivationRepository>,
@@ -475,7 +475,7 @@ impl Runtime {
 			if recovery_due || audit_due {
 				// Step Admission (ADR 0153): wait, holding nothing, until a step
 				// this slot may claim or recover can get every connection it needs.
-				// The permit is dropped before any idle sleep (ADR 0232 §3).
+				// The permit is dropped before any idle sleep (ADR 0257 §3).
 				let admitted = tokio::select! {
 					admitted = repository.admit_step() => match admitted {
 						Ok(permit) => permit,
@@ -625,7 +625,7 @@ impl Runtime {
 			}
 			let Some(broker) = broker else {
 				// Register the waiter BEFORE re-checking state so no notification
-				// arriving between scan and sleep can be lost (ADR 0232 §3).
+				// arriving between scan and sleep can be lost (ADR 0257 §3).
 				let notified = self.recovery_notify.notified();
 				tokio::pin!(notified);
 				notified.as_mut().enable();
@@ -660,7 +660,7 @@ impl Runtime {
 			}
 			// Fetch uses no_wait without holding a DB connection or step admission
 			// permit, keeping NATS targeted claim delivery independent of the 60s
-			// recovery sleep (ADR 0232 §3).
+			// recovery sleep (ADR 0257 §3).
 			let (recovery_remaining, scan_in_flight) = self.recovery_window(cadence);
 			let (audit_remaining, audit_in_flight) = self.audit_window();
 			let next_scan = recovery_remaining.min(audit_remaining);

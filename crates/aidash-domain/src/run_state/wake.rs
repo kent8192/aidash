@@ -1,5 +1,5 @@
 //! Explicit wake classification and effective `next_wake_at` derived from the
-//! persisted Run envelope (ADR 0232). Domain `due()` remains authoritative; this
+//! persisted Run envelope (ADR 0257). Domain `due()` remains authoritative; this
 //! helper mirrors the intrinsic schedule so Phase 1 SQL indexes stay a sound
 //! superset without hiding repair or immediately runnable work.
 use super::{ApprovalRef, RecoveryState, RunMetadata, RunPhase, RunState, WaitingState, decode};

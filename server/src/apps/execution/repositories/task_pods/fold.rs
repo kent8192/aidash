@@ -1001,7 +1001,7 @@ pub(crate) async fn settles_item(tx: &mut Transaction, task: Uuid) -> Result<boo
 /// Take the right to write the Card that the Work Queue item of `task` belongs to,
 /// before the Space: a Participant that completes takes both in this order, and
 /// [`settle_item`] writes the Card at the end. It asks for the Card and its
-/// Thread again then, which is no wait because they are held (ADR 0231). No other
+/// Thread again then, which is no wait because they are held (ADR 0256). No other
 /// Fold writes a Card.
 async fn lock_item_card(tx: &mut Transaction, task: Uuid) -> Result<()> {
 	if !settles_item(tx, task).await? {

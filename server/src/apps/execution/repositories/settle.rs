@@ -1120,7 +1120,7 @@ async fn try_effect(
 /// The oldest queued effect of `card`, applied under the Card's head lock.
 /// Discovers the candidate unlocked, applies business effects in canonical
 /// order (threads -> tasks -> task_executions -> subnodes), then locks and
-/// re-verifies the request row (ADR 0227 I-3 / ADR 0231). `attempted` names the
+/// re-verifies the request row (ADR 0227 I-3 / ADR 0256). `attempted` names the
 /// effect before it is decoded or applied.
 async fn effect_step(
 	store: &Store,
@@ -1474,7 +1474,7 @@ enum Claim {
 
 /// Locks the business rows of `discovered` in canonical order (threads -> tasks
 /// -> task_executions -> subnodes), then the request itself, and checks that the
-/// authority of the completion still stands (ADR 0227 I-3, ADR 0231). When it
+/// authority of the completion still stands (ADR 0227 I-3, ADR 0256). When it
 /// does not, the request is dropped, and a Run still in its Settle Wait goes
 /// back to a worker. Handing a Run back needs no writable Subnode, so only a
 /// caller that `settles` asks for one.

@@ -240,7 +240,7 @@
       "kind": "mux",
       "count": 11,
       "stage": "PR 4",
-      "reason": "Timers, stop signals, transport changes and step admission only; no arm holds or opens a transaction beside another (ADR 0232)."
+      "reason": "Timers, stop signals, transport changes and step admission only; no arm holds or opens a transaction beside another (ADR 0257)."
     },
     {
       "path": "crates/aidash-harness/src/agent.rs",
@@ -6368,7 +6368,7 @@
       "kind": "mux",
       "count": 1,
       "stage": "PR 7",
-      "reason": "The activation driver beside its listener for committed events; the listener only forwards a notification (ADR 0232)."
+      "reason": "The activation driver beside its listener for committed events; the listener only forwards a notification (ADR 0257)."
     }
   ]
 }

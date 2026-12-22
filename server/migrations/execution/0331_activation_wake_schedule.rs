@@ -1,5 +1,5 @@
 // reinhardt-migration-source: 1
-// #2016 PR 5 (ADR 0232): persist explicit wake classification (`wake_kind`)
+// #2016 PR 5 (ADR 0257): persist explicit wake classification (`wake_kind`)
 // and effective `next_wake_at` on `task_executions`, backfill existing rows,
 // maintain them via trigger, complete producer wake-eligibility triggers across
 // every WaitingState condition, and add index-backed partial/composite indexes

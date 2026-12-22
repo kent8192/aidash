@@ -153,7 +153,7 @@ pub(crate) async fn prelock_root(
 }
 
 /// Take the head of a Card, then those of its open Subnodes, and then their
-/// Thread rows (ADR 0231). The plan stops and restarts Subnodes after it
+/// Thread rows (ADR 0256). The plan stops and restarts Subnodes after it
 /// locked the Conductor's Task, and Thread rows come before Tasks. A Subnode
 /// found later is refused rather than waited for when the plan reaches it.
 pub(super) async fn prelock_plan(access: &mut Access, card: Uuid) -> Result<()> {
@@ -4604,7 +4604,7 @@ async fn admit_notice(
 ) -> Result<()> {
 	let receiver = RunInput::read_run(&mut **access.tx, run).await?;
 	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
-	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0231).
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
 	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
 		&mut **access.tx,
 		run,

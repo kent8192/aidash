@@ -1,7 +1,7 @@
 //! The one place where a Task or a Run becomes terminal (ADR 0253 Section 5.1).
 //!
 //! A caller brings its own `UPDATE` with its fences and its other columns, but
-//! without a table: the lock order names it (ADR 0231). This
+//! without a table: the lock order names it (ADR 0256). This
 //! module works out which attempt ends, recovers the calls whose outcome was
 //! never recorded, adds the terminal `status` or `phase`, and stores the
 //! settlement, all in the caller's transaction. `scripts/static_checks.py`

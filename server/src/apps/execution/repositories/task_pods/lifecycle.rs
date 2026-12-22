@@ -544,7 +544,7 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 }
 
 /// Pre-lock every Pod, target Layer, pending command and checkpoint of a Space
-/// purge in strict ADR 0231 order (`2190 -> 2200 -> 2210 -> 2220`) before
+/// purge in strict ADR 0256 order (`2190 -> 2200 -> 2210 -> 2220`) before
 /// applying transitions across multiple Layers and Warm Pods.
 pub(super) async fn load_for_purge(
 	tx: &mut dyn TransactionExecutor,

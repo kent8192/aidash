@@ -14,19 +14,19 @@ use uuid::Uuid;
 pub const RECONCILE_BATCH_SIZE: u64 = 128;
 /// Extra full nonproductive pages a single Phase 1 discovery pass probes before yielding its cursor.
 pub const DISCOVERY_LOOKAHEAD_PAGES: usize = 1;
-/// Safety-net cap between idle recovery scans in `event_driven` mode (ADR 0232 §3).
+/// Safety-net cap between idle recovery scans in `event_driven` mode (ADR 0257 §3).
 pub const EVENT_DRIVEN_RECOVERY_CAP: Duration = Duration::from_secs(60);
-/// Interval between independent-cursor safety-net full `WAITING` audit scans (ADR 0232 §2.4).
+/// Interval between independent-cursor safety-net full `WAITING` audit scans (ADR 0257 §2.4).
 pub const SAFETY_NET_AUDIT_INTERVAL: Duration = Duration::from_secs(60);
 /// Pause between two pages of one audit walk, so that a long walk leaves room for
 /// deliveries and recovery on the same slot.
 pub const AUDIT_PAGE_PAUSE: Duration = Duration::from_millis(50);
-/// Anti-spin floor applied when a due row is past due or currently unclaimable (ADR 0232 §3).
+/// Anti-spin floor applied when a due row is past due or currently unclaimable (ADR 0257 §3).
 pub const MIN_RETRY_FLOOR: Duration = Duration::from_millis(250);
 /// A worker that cannot load a Run's state leaves it for a capable one and looks again later.
 pub const CAPABILITY_RETRY_SECONDS: i64 = 5;
 
-/// Computes the bounded idle sleep duration from all wake deadline sources (ADR 0232 §3).
+/// Computes the bounded idle sleep duration from all wake deadline sources (ADR 0257 §3).
 /// Past-due or unclaimable rows never yield a zero-duration sleep; the floor is clamped
 /// to `cap` so short test cadences remain honored.
 pub fn bounded_recovery_sleep(
@@ -420,7 +420,7 @@ fn earliest(current: &mut Option<DateTime<Utc>>, candidate: Option<DateTime<Utc>
 	}
 }
 
-/// Phase 1 READ ONLY discovery (ADR 0232): scans unlocked fair-ordered candidate
+/// Phase 1 READ ONLY discovery (ADR 0257): scans unlocked fair-ordered candidate
 /// pages with bounded lookahead on a full nonproductive page, returning either
 /// due `(id, revision)` refs or the earliest future wake deadlines.
 pub async fn discover(
@@ -479,7 +479,7 @@ pub async fn discover(
 }
 
 /// Independent-cursor safety-net audit over one bounded page of non-paused
-/// `WAITING` Runs in a `READ ONLY` snapshot (ADR 0232 §2.4). Bypasses the
+/// `WAITING` Runs in a `READ ONLY` snapshot (ADR 0257 §2.4). Bypasses the
 /// Phase 1 candidate union pre-filter so unforeseen producer wake omissions are
 /// still discovered and handed to Phase 2 single-candidate claim.
 pub async fn audit_waiting(
@@ -619,7 +619,7 @@ pub enum ClaimAttempt {
 	Skipped,
 }
 
-/// Phase 2 single-candidate claim transaction (ADR 0232): locks only `candidate.id`
+/// Phase 2 single-candidate claim transaction (ADR 0257): locks only `candidate.id`
 /// at `candidate.revision`, re-verifies domain `due()` (including the Tenant + Space
 /// placement admission boundary), and claims or repairs it without locking any other row.
 pub async fn claim_discovered(

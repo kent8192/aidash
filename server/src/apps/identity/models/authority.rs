@@ -470,7 +470,7 @@ impl AuthorizationCredential {
 	) -> Result<()> {
 		// Discover parent and mapped identity unlocked first so locks follow
 		// canonical order: DashboardIdentities (510) -> AuthorizationCredentials
-		// (520, ascending UUID) -> DashboardMappings (530) (ADR 0231).
+		// (520, ascending UUID) -> DashboardMappings (530) (ADR 0256).
 		let (sql, values) = Query::select()
 			.columns(["parent_id", "mapping_id"].map(Alias::new))
 			.from(Alias::new(Self::table_name()))

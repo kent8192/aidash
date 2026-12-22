@@ -100,10 +100,10 @@ END",
 	/// Outside Versions recorded by this Run for its Task's Completion Message.
 	#[field(null = true)]
 	pub outside_versions: Option<Json<Value>>,
-	/// Explicit wake classification maintained from the Run envelope (ADR 0232).
+	/// Explicit wake classification maintained from the Run envelope (ADR 0257).
 	#[field(field_type = "text", default = "immediate")]
 	pub wake_kind: String,
-	/// Earliest effective timer wake instant across `due()` deadlines (ADR 0232).
+	/// Earliest effective timer wake instant across `due()` deadlines (ADR 0257).
 	#[field(null = true)]
 	pub next_wake_at: Option<DateTime<Utc>>,
 }

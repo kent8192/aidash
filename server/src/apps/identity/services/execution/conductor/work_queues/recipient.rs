@@ -85,7 +85,7 @@ impl<'a> Recipient<'a> {
 			}
 			// Pre-lock proof source Threads in ascending UUID order after
 			// AuthorizationBundles (140) and AuthorizationCredentials (520) and
-			// before bind_worker locks AuthorizationThreads(run.thread_id) (ADR 0231).
+			// before bind_worker locks AuthorizationThreads(run.thread_id) (ADR 0256).
 			if !proof_threads.is_empty() {
 				super::deliveries::lock_authorization_threads(
 					&mut **access.tx,

@@ -1,4 +1,4 @@
--- #2016 PR 5 (ADR 0232): explicit wake_kind + next_wake_at on task_executions,
+-- #2016 PR 5 (ADR 0257): explicit wake_kind + next_wake_at on task_executions,
 -- safe backfill, trigger maintenance, producer wake-eligibility fixes, and
 -- index-backed partial/composite indexes for Phase 1 READ ONLY candidate scans.
 --

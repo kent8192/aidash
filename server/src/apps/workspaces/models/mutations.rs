@@ -32,7 +32,7 @@ impl Thread {
 	}
 
 	/// Locks `Threads` (`NoKeyUpdate`) before `AuthorizationThreads` is locked
-	/// by an authority check for a write action (ADR 0231). Missing rows are
+	/// by an authority check for a write action (ADR 0256). Missing rows are
 	/// ignored so unauthorized callers learn nothing.
 	pub(crate) async fn lock_for_authorization(
 		tx: &mut dyn TransactionExecutor,

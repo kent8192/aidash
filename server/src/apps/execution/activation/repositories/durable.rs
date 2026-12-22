@@ -234,7 +234,7 @@ async fn reconcile_run(store: &Store, id: Uuid, revision: i64, tenant: String) -
 /// skipped and stays with ordinary recovery.
 pub(super) async fn reconcile(store: &Store, after: RecoveryCursor) -> Result<ReconcilePage> {
 	// Phase 1: discover missing obligations in a READ ONLY snapshot so idle or
-	// future-waiting Runs never hold bulk `KEY SHARE` locks (ADR 0232).
+	// future-waiting Runs never hold bulk `KEY SHARE` locks (ADR 0257).
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
 	let mut ro = sweep::bounded(store.pool.begin_read_only(&scope)).await?;
 	let (sql, values) = reconcile_candidates_query(after).build(PostgresQueryBuilder);
@@ -609,7 +609,7 @@ async fn claim(store: &Store) -> Result<Box<dyn TransactionExecutor>> {
 		.await
 }
 
-/// Phase 1 `READ ONLY` discovery pass (ADR 0232): opens a read-only snapshot,
+/// Phase 1 `READ ONLY` discovery pass (ADR 0257): opens a read-only snapshot,
 /// discovers due `(run_id, revision)` refs (or earliest future wake instant), and
 /// closes the read-only transaction before returning.
 pub(super) async fn discover_batch(
@@ -748,7 +748,7 @@ pub(crate) enum RecoveryPass {
 	},
 }
 
-/// One recovery pass (ADR 0232): discovers a page without locks, then tries its
+/// One recovery pass (ADR 0257): discovers a page without locks, then tries its
 /// candidates one short transaction at a time. When every candidate of a page was
 /// busy or had changed, it looks ahead as far as discovery does on a page with
 /// nothing due. `record` also writes the claim's activation obligation.
@@ -845,7 +845,7 @@ pub(super) async fn recover_outcome(store: &Store, seconds: i32) -> Result<Recov
 	}
 }
 
-/// One page of the independent-cursor safety-net `WAITING` audit (ADR 0232 §2.4).
+/// One page of the independent-cursor safety-net `WAITING` audit (ADR 0257 §2.4).
 /// Phase 1 reads one unlocked PK-ordered page in a `READ ONLY` transaction; Phase 2
 /// claims any overlooked due Run through the normal single-candidate boundary. The
 /// walk is complete only when the cursor has passed the last `WAITING` Run.

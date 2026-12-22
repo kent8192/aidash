@@ -11,10 +11,10 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub type RecoveryCursor = Option<(DateTime<Utc>, Uuid)>;
-/// Primary-key cursor for the independent 60-second safety-net `WAITING` audit scan (ADR 0232).
+/// Primary-key cursor for the independent 60-second safety-net `WAITING` audit scan (ADR 0257).
 pub type AuditCursor = Option<Uuid>;
 
-/// Earliest future deadline sources observed after an empty recovery pass (ADR 0232).
+/// Earliest future deadline sources observed after an empty recovery pass (ADR 0257).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WakeDeadlines {
 	pub next_wake_at: Option<DateTime<Utc>>,
@@ -43,7 +43,7 @@ impl WakeDeadlines {
 	}
 }
 
-/// Result of one recovery pass for bounded idle sleeping (ADR 0232).
+/// Result of one recovery pass for bounded idle sleeping (ADR 0257).
 #[derive(Debug)]
 pub enum RecoveryOutcome {
 	Claimed(Box<Run>, Uuid),
@@ -56,7 +56,7 @@ pub enum RecoveryOutcome {
 	},
 }
 
-/// Minimal candidate identity returned by Phase 1 READ ONLY discovery (ADR 0232).
+/// Minimal candidate identity returned by Phase 1 READ ONLY discovery (ADR 0257).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CandidateRef {
 	pub id: Uuid,
@@ -64,7 +64,7 @@ pub struct CandidateRef {
 	pub updated_at: DateTime<Utc>,
 }
 
-/// Output of one Phase 1 READ ONLY discovery pass (ADR 0232).
+/// Output of one Phase 1 READ ONLY discovery pass (ADR 0257).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveryBatch {
 	pub candidates: Vec<CandidateRef>,
@@ -81,7 +81,7 @@ pub struct DiscoveryBatch {
 	pub false_positives: u64,
 }
 
-/// Output of one bounded safety-net `WAITING` audit page (ADR 0232 §2.4).
+/// Output of one bounded safety-net `WAITING` audit page (ADR 0257 §2.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaitingAuditBatch {
 	pub candidates: Vec<CandidateRef>,
@@ -114,7 +114,7 @@ pub struct Approval {
 	pub expires_at: Option<DateTime<Utc>>,
 }
 
-/// Read-only candidate evaluation scope for Phase 1 discovery (ADR 0232).
+/// Read-only candidate evaluation scope for Phase 1 discovery (ADR 0257).
 /// Intentionally exposes neither row locks, write operations, nor advisory locks.
 #[async_trait]
 pub trait DiscoveryScope: Send {
@@ -131,7 +131,7 @@ pub trait DiscoveryScope: Send {
 	/// Earliest future wake instant across non-terminal Runs and scheduled obligations.
 	async fn earliest_future_wake(&mut self, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>>;
 	/// Individual future deadline sources (`next_wake_at`, `run_activations.due_at`,
-	/// `run_leases.until`) for bounded idle sleeping (ADR 0232 §3).
+	/// `run_leases.until`) for bounded idle sleeping (ADR 0257 §3).
 	async fn wake_deadlines(&mut self, now: DateTime<Utc>) -> Result<WakeDeadlines> {
 		Ok(WakeDeadlines {
 			next_wake_at: self.earliest_future_wake(now).await?,
@@ -140,7 +140,7 @@ pub trait DiscoveryScope: Send {
 		})
 	}
 	/// Unlocked PK-ordered page of non-paused `WAITING` Runs bypassing the
-	/// candidate union pre-filter for the 60-second safety-net audit (ADR 0232 §2.4).
+	/// candidate union pre-filter for the 60-second safety-net audit (ADR 0257 §2.4).
 	async fn waiting_audit_page(&mut self, _after: AuditCursor) -> Result<Vec<RawRun>> {
 		Ok(Vec::new())
 	}
@@ -358,7 +358,7 @@ pub trait ActivationRepository: Send + Sync {
 	async fn claim_scope(&self) -> Result<Box<dyn ClaimScope>>;
 	async fn recover(&self) -> Result<Option<(Run, Uuid)>>;
 	/// Runs one recovery pass and returns future wake deadlines when idle so the
-	/// worker loop sleeps without polling PostgreSQL (ADR 0232 §3).
+	/// worker loop sleeps without polling PostgreSQL (ADR 0257 §3).
 	async fn recover_outcome(&self) -> Result<RecoveryOutcome> {
 		match self.recover().await? {
 			Some((run, token)) => Ok(RecoveryOutcome::Claimed(Box::new(run), token)),
@@ -370,7 +370,7 @@ pub trait ActivationRepository: Send + Sync {
 		}
 	}
 	/// Runs one bounded page of the independent-cursor 60-second safety-net
-	/// full `WAITING` audit scan (ADR 0232 §2.4).
+	/// full `WAITING` audit scan (ADR 0257 §2.4).
 	async fn audit_waiting(&self) -> Result<AuditPass> {
 		Ok(AuditPass {
 			claimed: None,

@@ -469,7 +469,7 @@ pub(crate) async fn delete(tx: &mut dyn TransactionExecutor, tenant: &str, id: U
 	let Some(row) = record(tx, tenant, id, true).await? else {
 		return Err(Error::NotFound("duty not found".into()));
 	};
-	// Lock order (ADR 0231): the Duty, its triggers, its Tasks, then their Runs.
+	// Lock order (ADR 0256): the Duty, its triggers, its Tasks, then their Runs.
 	super::duty_events::delete_duty_secrets(tx, tenant, id).await?;
 	preserve_flow_ancestry(tx, tenant, id).await?;
 	// Its open Router and Watcher Tasks stop before their script rows go

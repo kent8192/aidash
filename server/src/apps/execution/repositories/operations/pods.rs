@@ -114,7 +114,7 @@ fn revocation(run: Uuid) -> (LockResource, LockKey, Vec<SimpleExpr>) {
 /// Keep `run` from being revoked until the transaction ends. Read
 /// [`run_revoked`] after it: a revocation that committed first is seen then,
 /// and a later one waits. A caller that holds the Run already is refused
-/// instead of waiting for a revocation that is committing (ADR 0231).
+/// instead of waiting for a revocation that is committing (ADR 0256).
 async fn hold_unrevoked(tx: &mut dyn TransactionExecutor, run: Uuid) -> NativeResult<()> {
 	let (resource, key, args) = revocation(run);
 	// lock-wait: a revocation holds it for one insert.

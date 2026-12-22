@@ -3633,7 +3633,7 @@ def check_transient_retries(root):
     return errors
 
 
-# ADR 0231. Count occurrences, not files. A second identical acquisition in
+# ADR 0256. Count occurrences, not files. A second identical acquisition in
 # an existing repository is a new lock site. Delete entries as callers migrate.
 CORE_TABLES = (
     r"card_heads|subnodes|threads|tasks|task_executions|memory_banks|"
@@ -3661,7 +3661,7 @@ MODEL_WRITE = re.compile(rf"\b(?:{CORE_MODELS}){ORM_WRITE}")
 SELF_WRITE = re.compile(r"Self" + ORM_WRITE + r"|\.(?:table|into_table|from_table)\s*\(\s*(?:Alias::new\()?Self::table_name")
 
 
-# ADR 0231 strict mode allowlist: exact (path, function, token) -> count.
+# ADR 0256 strict mode allowlist: exact (path, function, token) -> count.
 # No baseline file remains; every other acquisition outside database::lock_order
 # is rejected. Add an entry only for pure SQL builders, non-Remembering
 # connections, deliberate test-only DDL/upgrade simulations, or string assertions.
@@ -3890,7 +3890,7 @@ def check_lock_order(root, allowlist=None):
 
 
 def check_runtime_tables(root):
-    """ADR 0231: no production DML may reach a core table through a name the lock-order check cannot read."""
+    """ADR 0256: no production DML may reach a core table through a name the lock-order check cannot read."""
     return runtime_table_errors(root)
 
 

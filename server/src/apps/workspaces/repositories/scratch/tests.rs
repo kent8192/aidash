@@ -171,7 +171,7 @@ async fn space_and_settings_are_tenant_scoped_and_transactional(
 	let mut expected = vec![default, space.id];
 	expected.sort();
 	assert_eq!(ids, expected);
-	// `load` holds `NoKeyUpdate`; `delete` takes `Update` in its own transaction (ADR 0231).
+	// `load` holds `NoKeyUpdate`; `delete` takes `Update` in its own transaction (ADR 0256).
 	tx.commit().await.unwrap();
 	let mut tx = database.begin_in(&tenant_a).await;
 	delete(&mut *tx, "scratch-a", space.id).await.unwrap();

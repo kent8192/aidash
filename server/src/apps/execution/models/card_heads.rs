@@ -99,7 +99,7 @@ impl CardHead {
 	/// Waits for and takes the right to write the team state of `card` until
 	/// the transaction ends, creating the head on first use. `false` when the
 	/// Card's Thread does not exist or was deleted. A transaction that already
-	/// holds a later lock is refused instead of waiting (ADR 0231 §1.8), so a
+	/// holds a later lock is refused instead of waiting (ADR 0256 §1.8), so a
 	/// writer names its Cards before anything else.
 	pub(crate) async fn lock_ordered(tx: &mut dyn TransactionExecutor, card: Uuid) -> Result<bool> {
 		let key = Self::key(&mut *tx, card).await?;

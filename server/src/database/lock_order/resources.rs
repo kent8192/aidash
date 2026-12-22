@@ -1,4 +1,4 @@
-//! ADR 0231. Explicit linear extension of the wait graph. Atomic gate trigger is
+//! ADR 0256. Explicit linear extension of the wait graph. Atomic gate trigger is
 //! NOWAIT-only. Event FK checks use Tenants, NodeNames and Threads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Rank(pub u16);

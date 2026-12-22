@@ -166,7 +166,7 @@ pub(crate) async fn snapshot_mode_with_embeddings(
 )> {
 	// Discover the binding closure without taking Registry locks, then lock
 	// every referenced Registry (1300) key (plus any Tenant embedding refs) in
-	// ascending "{id}@{version}" order and verify none changed (ADR 0231).
+	// ascending "{id}@{version}" order and verify none changed (ADR 0256).
 	let (snapshot, discovered) = {
 		let mut definitions = DiscoveringScope {
 			tx,
@@ -324,7 +324,7 @@ pub(crate) async fn installation_executor(
 		return Err(Error::Forbidden);
 	}
 	// A published revision never changes, so it names the approval before either
-	// row is locked. The approval ranks before the installation (ADR 0231), and
+	// row is locked. The approval ranks before the installation (ADR 0256), and
 	// a closure with several installed entries reaches later approvals late.
 	let row = InstalledRevision::objects()
 		.filter(

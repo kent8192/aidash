@@ -1009,7 +1009,7 @@ pub async fn seed(
 		aidash_domain::registry::rules::validate_metadata(entry, false)?;
 	}
 	// Pre-acquire Registry (1300) Share locks in deterministic ascending
-	// "{id}@{version}" order before dependency-ordered writes (ADR 0231).
+	// "{id}@{version}" order before dependency-ordered writes (ADR 0256).
 	let mut lock_keys: Vec<(String, String)> = scope.prepare_seed(&entries).await?;
 	lock_keys.extend(
 		entries

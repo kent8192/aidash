@@ -190,7 +190,7 @@ fn offered_query(runs: &[Uuid]) -> SelectStatement {
 /// How many Runs one candidate scan offers `activation::lease` / `discover`.
 const CANDIDATE_LIMIT: u64 = 128;
 
-/// Index-backed sound-superset union of candidate Run IDs (ADR 0232):
+/// Index-backed sound-superset union of candidate Run IDs (ADR 0257):
 /// 1. `immediate` / `repair` rows (`task_executions_wake_immediate_idx`)
 /// 2. due `timed` rows (`task_executions_wake_timed_idx`)
 /// 3a. due `run_activations` with explicit `due_at` (`run_activations_due_eligible_idx`)
@@ -293,7 +293,7 @@ fn candidate_union() -> SelectStatement {
 	unioned
 }
 
-/// The pre-filtered, deduplicated, eligible Runs with their per-Card claim rank (#1403, ADR 0232).
+/// The pre-filtered, deduplicated, eligible Runs with their per-Card claim rank (#1403, ADR 0257).
 /// Candidate pre-filtering and per-Run deduplication run BEFORE `row_number()` so future-waiting
 /// Runs in Card A never push Card A's single due Run behind Card B's queue.
 fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
@@ -332,7 +332,7 @@ fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
 		.to_owned()
 }
 
-/// Unlocked page of the fair claim order (#1403, ADR 0232):
+/// Unlocked page of the fair claim order (#1403, ADR 0257):
 /// `candidate_ids (UNION) -> task_executions filter -> per-Card row_number() -> keyset pagination`.
 fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> SelectStatement {
 	let candidates = candidate_union();
@@ -389,7 +389,7 @@ fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> Se
 }
 
 /// Earliest future wake deadlines across `task_executions.next_wake_at`,
-/// scheduled `run_activations.due_at`, and expiring `run_leases.until` (ADR 0232 §3).
+/// scheduled `run_activations.due_at`, and expiring `run_leases.until` (ADR 0257 §3).
 fn wake_deadlines_query(now: DateTime<Utc>) -> SelectStatement {
 	let runs_min = Query::select()
 		.expr(Func::min(Expr::col(Alias::new("next_wake_at")).into()))
@@ -476,7 +476,7 @@ fn wake_deadlines_query(now: DateTime<Utc>) -> SelectStatement {
 }
 
 /// Unlocked primary-key-ordered scan of non-paused `WAITING` Runs for the
-/// independent 60-second safety-net audit (ADR 0232 §2.4).
+/// independent 60-second safety-net audit (ADR 0257 §2.4).
 /// Bypasses `candidate_union()` so unforeseen producer omissions are still caught.
 /// It also returns failure deliveries: the audit decodes each one, leaves the
 /// valid ones to their own worker and offers the rest for repair.
@@ -1215,7 +1215,7 @@ async fn read_dependencies_ready(reader: &mut Reader<'_>, task: Uuid) -> Result<
 		.map_err(FrameworkError::from)?)
 }
 
-/// Phase 1 `READ ONLY` discovery scope (ADR 0232).
+/// Phase 1 `READ ONLY` discovery scope (ADR 0257).
 /// Wraps [`ReadOnlyTx`], so neither row locks nor advisory locks can be called here.
 pub(crate) struct Discovery<'a> {
 	pub tx: &'a mut ReadOnlyTx,

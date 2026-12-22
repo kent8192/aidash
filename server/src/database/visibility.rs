@@ -253,7 +253,7 @@ pub(crate) async fn check_in(
 	compare(Some(task), label, epoch)
 }
 
-/// The check a repeatable READ ONLY snapshot runs first (ADR 0232). It may take
+/// The check a repeatable READ ONLY snapshot runs first (ADR 0257). It may take
 /// no lock. Reading the gate first fixes the snapshot, so no commit can become
 /// visible in it later.
 pub(crate) async fn check_snapshot(tx: &mut dyn TransactionExecutor) -> DriverResult<()> {

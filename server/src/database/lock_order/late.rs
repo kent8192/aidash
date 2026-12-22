@@ -3,7 +3,7 @@
 //! The same work can start from a job, a Run or a request, so it cannot always
 //! know what its transaction holds already. A row that is due waits as usual. A
 //! row that is late is asked for with `NOWAIT` and refused with `55P03`, which
-//! the caller's retry handles (ADR 0231 section 1.8).
+//! the caller's retry handles (ADR 0256 section 1.8).
 use super::{LockKey, LockMode, LockResource, late_in, queries};
 use crate::Result;
 use crate::database::native::Row;

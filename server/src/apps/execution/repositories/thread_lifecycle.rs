@@ -143,7 +143,7 @@ impl ThreadScope for Scope<'_> {
 	async fn lock_for_deletion(&mut self, thread: Uuid) -> Result<()> {
 		// Serialization has already taken the Tenant sharing lock. Cancelling
 		// the work below writes the Card's team, so the heads come first (ADR
-		// 0231). A caller that locked the Thread's authority is refused instead
+		// 0256). A caller that locked the Thread's authority is refused instead
 		// of waiting for a busy Card.
 		let cards: Vec<Uuid> = crate::database::native::query_scalar(
 			&card_threads(thread).to_string(PostgresQueryBuilder),

@@ -995,7 +995,7 @@ impl Settlement {
 			&& let Some((tenant, owner, reason)) = &self.deferred_route
 		{
 			// The job row is held already, so a busy route is refused and the
-			// settlement runs again (ADR 0231 section 1.8).
+			// settlement runs again (ADR 0256 section 1.8).
 			lock_order::late::query_optional(
 				tx.as_mut(),
 				LockResource::MemoryDreamingRoutes,

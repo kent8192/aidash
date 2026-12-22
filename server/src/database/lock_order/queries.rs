@@ -1,5 +1,5 @@
 //! Typed query, gateway, advisory-lock and core-table DML entry points for
-//! `database::lock_order` (ADR 0231). Every call flows through
+//! `database::lock_order` (ADR 0256). Every call flows through
 //! `poison::Remembering` so rank/mode checks and savepoint marks survive
 //! `lend()/restore()` and erased `dyn TransactionExecutor` boundaries.
 use super::{
@@ -1838,7 +1838,7 @@ pub(crate) async fn execute_built_row_update<T: Record>(
 ///
 /// An `UPDATE` locks the rows its plan happens to reach first, so this locks
 /// them with an ordered read and then changes exactly the rows it holds
-/// (ADR 0231 section 1.7).
+/// (ADR 0256 section 1.7).
 pub(crate) async fn execute_ordered_update(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,

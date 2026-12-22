@@ -47,7 +47,7 @@ pub(crate) async fn registration_sources_with_planned_in(
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	let name = NodeName::parse(node).map_err(|_| blocked())?;
 	let owner = deployment.node(name);
-	// Discover sources unlocked first so blocking locks follow ADR 0231 order:
+	// Discover sources unlocked first so blocking locks follow ADR 0256 order:
 	// NodeNames (170) -> NodeRegistrations (190) -> AtomicCoordinators (840)
 	// -> AtomicParticipants (860) -> AuthorizationRemoteTerminalReceipts (1030).
 	let mut sources = discover_sources(tx, deployment, &owner, tenant, false).await?;

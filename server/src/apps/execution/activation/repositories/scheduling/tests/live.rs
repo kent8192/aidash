@@ -1,4 +1,4 @@
-//! Live PostgreSQL verification for PR 5 (ADR 0232):
+//! Live PostgreSQL verification for PR 5 (ADR 0257):
 //! - wake_kind / next_wake_at trigger agreement with domain wake_schedule()
 //! - sound-superset contract across every WaitingState variant and producer trigger
 //! - Phase 1 READ ONLY discovery (no row locks, no advisory locks, SQLSTATE 25006)

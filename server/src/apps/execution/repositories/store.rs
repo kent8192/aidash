@@ -372,7 +372,7 @@ impl Store {
 			key,
 		} = request;
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		// The Run, its Subnode, then its inbox (ADR 0231). An ended Subnode
+		// The Run, its Subnode, then its inbox (ADR 0256). An ended Subnode
 		// refuses as Forbidden ahead of a lost lease.
 		RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await?;
 		super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
@@ -1802,7 +1802,7 @@ impl Store {
 	) -> Result<(Task, Option<ClaimFinalization>)> {
 		let id = task.id;
 		// Resolve Registry bindings (1300) and Tenant embedding definitions
-		// before locking Tasks (1690) when no admitted snapshot is supplied (ADR 0231).
+		// before locking Tasks (1690) when no admitted snapshot is supplied (ADR 0256).
 		// Every pin of a local Run needs the Tenant (160) and the Provider
 		// Credential key (390) too, whichever way its snapshot was resolved.
 		use crate::apps::identity::repositories::provider_credentials;
@@ -2030,7 +2030,7 @@ impl Store {
 			// Persist the local execution with the claim; no crash can strand a
 			// claimed task between the control API and its worker queue.
 			// Lock existing runs before run_inboxes so tasks -> task_executions
-			// -> run_inbox_heads stays strictly increasing (ADR 0231).
+			// -> run_inbox_heads stays strictly increasing (ADR 0256).
 			let new_run_id = Uuid::new_v4();
 			let address_str = address.to_string();
 			let context_json = serde_json::to_value(&context)?;
@@ -2495,7 +2495,7 @@ impl Store {
 			crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
 				.await?;
 		}
-		// Inbox heads rank above every row this claim locked before (ADR 0231).
+		// Inbox heads rank above every row this claim locked before (ADR 0256).
 		finalization::run_inboxes(tx, claimed.id).await?;
 		self.event(tx, Some(claimed.thread_id), "task.claimed", json!(claimed))
 			.await?;
@@ -5952,7 +5952,7 @@ impl Store {
 		key: &str,
 	) -> Result<HumanRequest> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		// The Run comes before its Subnode (ADR 0231), but an ended Subnode
+		// The Run comes before its Subnode (ADR 0256), but an ended Subnode
 		// refuses as Forbidden ahead of the Run's own end.
 		let active = HumanRequestRecord::require_active_run(tx.as_mut(), run.id).await;
 		if matches!(&active, Ok(()) | Err(Error::Conflict(_))) {

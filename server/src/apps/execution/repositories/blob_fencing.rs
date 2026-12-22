@@ -81,7 +81,7 @@ pub(crate) async fn try_lock_digest(
 /// Take the digest's publication lock, waiting behind a short holder. Every
 /// holder keeps it for one short transaction. A transaction that already holds
 /// a lock of a later rank, such as a Space, must not wait here: it is refused
-/// with `55P03` while the digest is busy (ADR 0231 §1.8).
+/// with `55P03` while the digest is busy (ADR 0256 §1.8).
 pub(crate) async fn lock_digest(tx: &mut Transaction, tenant: &str, digest: &str) -> Result<()> {
 	lock_order::queries::advisory_xact_late(
 		tx.as_mut(),

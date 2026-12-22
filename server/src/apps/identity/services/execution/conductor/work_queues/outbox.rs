@@ -851,7 +851,7 @@ async fn inspect_recipient(
 	}
 	// Verify recipient authority (AuthorizationBundles 140 .. AuthorizationThreads 1570)
 	// before delivery publishes the notice (AdvisoryRunInput 2035) and locks
-	// RunInboxHeads (3500) inside `RunInput::team_message` (ADR 0231).
+	// RunInboxHeads (3500) inside `RunInput::team_message` (ADR 0256).
 	if let Some(denied_or_pending) =
 		verify_recipient_permissions(store, tx, state, contents, &run).await?
 	{

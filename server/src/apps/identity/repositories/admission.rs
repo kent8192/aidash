@@ -613,7 +613,7 @@ pub(crate) async fn persist_grant_in(
 ) -> NativeResult<()> {
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::db::orm::execution::convert_values;
-	// Acquire in strict ADR 0231 order: AuthorizationThreads (1570) -> Tasks (1690) -> TaskExecutions (1720).
+	// Acquire in strict ADR 0256 order: AuthorizationThreads (1570) -> Tasks (1690) -> TaskExecutions (1720).
 	for (resource, key, id) in [
 		(
 			LockResource::AuthorizationThreads,

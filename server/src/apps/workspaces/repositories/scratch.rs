@@ -607,7 +607,7 @@ pub(crate) async fn remote_person(
 		)
 		.to_owned();
 	// Discover credential_id unlocked first so AuthorizationCredentials (520)
-	// is locked before AuthorizationRemoteAdmissions (980) (ADR 0231).
+	// is locked before AuthorizationRemoteAdmissions (980) (ADR 0256).
 	let (sql, values) = admission_query.build(PostgresQueryBuilder);
 	let discovered: Uuid = access
 		.tx

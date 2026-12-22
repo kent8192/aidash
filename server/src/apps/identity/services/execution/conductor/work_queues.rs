@@ -3013,7 +3013,7 @@ pub(super) async fn deliver_item_notice_in(
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
 	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
-	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0231).
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
 	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
 		&mut **tx, run_id, thread_id,
 	)
@@ -8346,7 +8346,7 @@ async fn notify_run_if_open(
 	}
 	let thread = notice_thread(&mut **tx, store.deployment.as_str(), &receiver).await?;
 	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
-	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0231).
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
 	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(&mut **tx, run_id, thread)
 		.await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
@@ -8470,7 +8470,7 @@ pub(crate) async fn deliver_notice_in(
 	let receiver = RunInput::read_run(&mut *tx, run_id).await?;
 	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
 	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
-	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0231).
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
 	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(&mut *tx, run_id, thread)
 		.await?;
 	let message = Message::publish_message(

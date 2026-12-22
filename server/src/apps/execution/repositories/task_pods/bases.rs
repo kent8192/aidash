@@ -161,7 +161,7 @@ pub(super) async fn record_prepared(
 
 /// The version of `space` with `digest`, locked. Several versions are locked in
 /// the order of their digests, so the digest is the key. One that a caller asks
-/// for out of that order is refused instead of waited for (ADR 0231).
+/// for out of that order is refused instead of waited for (ADR 0256).
 pub(super) async fn lock_digest_version(
 	tx: &mut dyn TransactionExecutor,
 	space: Uuid,

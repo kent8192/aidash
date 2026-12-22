@@ -439,7 +439,7 @@ async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Resu
 	};
 	let mut tx = store.control_pool.begin(&scope()).await?;
 	if let Outcome::Answered(Some(Answer::Snapshot { reservations, .. })) = &outcome {
-		// Digests come before the command, the Space and the Layer (ADR 0231).
+		// Digests come before the command, the Space and the Layer (ADR 0256).
 		staging::lock(&mut tx, reservations).await?;
 	}
 	let Some(mut current) = owned(&mut *tx, row).await? else {

@@ -935,7 +935,7 @@ async fn mirror(
 	}
 	for (stream, stages) in by_stream {
 		// Held already unless this call took later locks before it decided: then
-		// a busy team refuses the call instead of making it wait (ADR 0231 §1.8).
+		// a busy team refuses the call instead of making it wait (ADR 0256 §1.8).
 		if !CardHead::lock_ordered(&mut *tx, stream).await? {
 			continue;
 		}

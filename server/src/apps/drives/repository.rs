@@ -964,7 +964,7 @@ pub(crate) async fn memory_file(
 		.and_where(col("id").eq(Expr::value(proof.entry_id)))
 		.and_where(col("digest").eq(Expr::value(proof.digest.as_str())));
 	// Discover the entry's originating version first so all DriveVersions
-	// are locked in ascending order before DriveEntries (ADR 0231).
+	// are locked in ascending order before DriveEntries (ADR 0256).
 	let discovered = rows::<Entry>(access.tx.as_mut(), &entry_query)
 		.await?
 		.pop()

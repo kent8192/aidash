@@ -4861,7 +4861,7 @@ async fn apply_judgment_in_tx(
 }
 
 /// Apply the oldest pending `card_judge_requests` row of `card` under the
-/// Card Writer's `CardHead::lock_ordered` (ADR 0233 §3 / ADR 0231).
+/// Card Writer's `CardHead::lock_ordered` (ADR 0233 §3 / ADR 0256).
 ///
 /// Discovers unlocked, prefetches live Pod manifests outside any database
 /// transaction (ADR 0219), validates every existing `matches_snapshot()` and

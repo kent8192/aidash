@@ -1,4 +1,4 @@
-//! ADR 0231. A scope checks local order at monomorphization. Reopening a
+//! ADR 0256. A scope checks local order at monomorphization. Reopening a
 //! scope cannot reset the physical executor's high-water mark.
 #![allow(dead_code)] // Remaining repository callers migrate in #2016 PRs 3–4.
 
@@ -266,7 +266,7 @@ pub(crate) fn below_high_water(
 	}
 }
 
-/// ADR 0231 section 1.8 for a row that only its caller's earlier reads could
+/// ADR 0256 section 1.8 for a row that only its caller's earlier reads could
 /// name. `None` keeps the ordinary wait: every key is held already or follows
 /// what this transaction holds. `Some` asks for a refusal instead of a wait,
 /// because one key precedes a lock held now. The owner then gets `55P03`, rolls

@@ -19,6 +19,7 @@ The canonical DAG must satisfy all verified architectural edges from the existin
 1. **Authority & Purge boundaries**: `authorization_bundles` (`policy`) and `tenants` / `nodes` precede `node_deletions` / `tenant_deletions` (matching `node_purge.rs`'s `AuthorizationBundle::lock_snapshot -> lock_tenant -> hold` order).
 2. **Card Writer & Team boundaries (aligning ADR 0222 and ADR 0227 I-3)**:
    - `card_heads` precedes `threads`, `tasks`, `task_executions` (Run), and `subnodes`.
+   - Several heads are locked in key order, and the key of a Card's own head comes before the keys of its teams' heads (`CardHead::order_keys`). A transaction that needs both locks them in one call.
    - Card Writer discovers pending work via **unlocked reads** under `card_heads`, acquires required business rows in canonical order (`threads -> tasks -> task_executions -> subnodes`), and only then locks and re-verifies the request row (`settle_requests`, `card_effects`, `card_intervention_requests`, `card_judge_requests`). This removes the existing `settle.rs` conflict (`settle_requests -> finalization::task`) and unifies Settle, Stop Effects, Interventions and Judge requests under ADR 0227 I-3.
 3. **Task, Run and Subnode order**:
    - `tasks` precedes `task_executions` (Run).
@@ -29,6 +30,8 @@ The canonical DAG must satisfy all verified architectural edges from the existin
    - `engine_jobs.rs` (`Claimed::write`) acquires `threads -> memory_bank_settings` before locking `memory_engine_jobs` (or re-acquires in canonical order on contention).
 5. **Duty & Authorization Thread order**:
    - `authorization_threads` and `duties` receive explicit relative ordering in PR 1 so `duties.rs` takeover never inverts `authorization_threads` updates against readers.
+   - Work that stages blobs (ADR 0255) locks the Card, then the digests in digest order, then the Scratch Space, the Task Layer and its command. A digest found later is asked for without waiting (item 8). The deletion fence comes before the upload reservations of the same digests.
+   - A row that a worker claims for itself has a rank of its own when it is locked at another point than the same table's other rows. The claim of the Materialization worker (`MaterializeClaims`) follows the Layer's checkpoints, while the outbox locks its commands before them.
 6. **Separated Event FK protection vs Event publication sequence leaf**:
    - `public.aidash_lock_event_keys` actually acquires `tenants`, `node_names`, and `threads` (`FOR KEY SHARE NOWAIT`), not the event sequence. Each key obeys its actual target table's rank (and `NOWAIT` discipline).
    - Statement trigger checks on `atomic_gate` (`FOR SHARE NOWAIT`) are modeled explicitly as a late non-blocking (`NOWAIT`) guard rather than a blocking tier.

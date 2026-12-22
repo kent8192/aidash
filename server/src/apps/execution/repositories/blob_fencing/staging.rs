@@ -18,7 +18,7 @@
 //!    the new `core_blobs` rows with their generation and charges the quota,
 //!    then consumes the reservations with the caller's durable references.
 //!
-//! Lock order follows the hierarchy of ADR 0231: every digest lock in digest
+//! Lock order follows the hierarchy of ADR 0256: every digest lock in digest
 //! order, then the Tenant's upload-quota lock, then the reservation rows, then
 //! the quota row. The tus path tries its blob lock while holding the quota, so
 //! it never waits on this order.
@@ -761,7 +761,7 @@ pub(crate) struct Promoted {
 
 /// Take the digest locks of [`promote`]. A transaction that locks a Space, a
 /// Layer or a Pod before it promotes calls this first, because digests come
-/// before all of them (ADR 0231). Otherwise a busy digest refuses it.
+/// before all of them (ADR 0256). Otherwise a busy digest refuses it.
 pub(crate) async fn lock(tx: &mut Transaction, reservations: &Reservations) -> Result<()> {
 	let mut digests: Vec<Digest> = reservations.items.iter().map(|item| item.digest).collect();
 	digests.sort_by_key(|digest| *digest.as_bytes());

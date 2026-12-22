@@ -5,7 +5,7 @@
 //! and uncertain-Operation reconciliation requests.
 //!
 //! Lock order: Card, Run, profile, then human request, outage and wait rows
-//! (`LockResource` keeps the ranks, ADR 0231). A caller that holds a later lock
+//! (`LockResource` keeps the ranks, ADR 0256). A caller that holds a later lock
 //! already is refused instead of waiting. Coordinator changes never take a Card
 //! lock. The Card-locked wake drainer only reads `external_agent_profile_waits`,
 //! applies `JournalChange::ProfileHoldResolved` under the Card lock, and then
