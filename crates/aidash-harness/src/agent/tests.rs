@@ -1,7 +1,9 @@
 //! Agent lifecycle and inference authority are tested without a database or HTTP.
 use super::*;
 use aidash_application::capabilities::approvals::JudgeRequest;
-use aidash_application::ports::{InferenceProgressSink, ModelProvider};
+use aidash_application::ports::{
+	InferenceProgressSink, ModelProvider, execution::ExternalAgentSeatHoldState,
+};
 use aidash_application::recovery::ExecutionFailure;
 use aidash_domain::capabilities::skills::SkillMetadata;
 use aidash_domain::context::recovery::{Attempt, Outcome, Settlement};
@@ -273,6 +275,8 @@ struct State {
 	closed_sessions: Mutex<Vec<Uuid>>,
 	/// The next save of this event kind fails once, as when the worker crashes before it commits.
 	failing_save: Mutex<Option<&'static str>>,
+	/// How the shared outage ended that the Run joined for this Operation.
+	allowance_ended: Mutex<Option<(Uuid, Option<ExternalAgentSeatHoldState>)>>,
 	/// The authority's tool checks pass instead of being unexpected.
 	permit_tools: bool,
 	/// The authority's tool checks refuse the call with this argument error.
@@ -494,6 +498,16 @@ impl ExecutionStore for Backend {
 				.collect(),
 			dropped: self.0.events_dropped.load(Ordering::Acquire),
 		})
+	}
+	async fn external_agent_allowance_end(
+		&self,
+		_: &Run,
+		operation: Uuid,
+	) -> Result<Option<ExternalAgentSeatHoldState>> {
+		let ended = self.0.allowance_ended.lock().unwrap().clone();
+		let (expected, state) = ended.expect("the test runs no allowance wait");
+		assert_eq!(operation, expected);
+		Ok(state)
 	}
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
 		assert_eq!(token, self.0.token);
@@ -2091,6 +2105,7 @@ fn fixture() -> Fixture {
 		plugin_listings: Default::default(),
 		closed_sessions: Mutex::new(vec![]),
 		failing_save: Mutex::new(None),
+		allowance_ended: Mutex::new(None),
 		permit_tools: false,
 		reject_tools: None,
 		tool_call_approvals: Mutex::new(VecDeque::new()),
@@ -6500,6 +6515,50 @@ async fn a_woken_document_operation_completes_through_document_poll(
 		|event| matches!(event, ContextEvent::Tool { result, .. } if result["output"] == "done")
 	));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+/// The delegated exchange is over. Whatever ends the wait, the Run goes on with its
+/// receipt and learns why, and nothing is sent again.
+#[rstest]
+#[case::shared_release(Some(ExternalAgentSeatHoldState::Released), None, "shared_release")]
+#[case::declined(
+	Some(ExternalAgentSeatHoldState::Declined { reason: "no".into() }),
+	Some(-1),
+	"declined"
+)]
+#[case::own_reset(None, Some(-1), "reported_reset")]
+#[case::new_input(None, Some(60), "new_input")]
+#[tokio::test]
+async fn an_allowance_wait_ends_with_its_receipt_and_the_reason(
+	mut fixture: Fixture,
+	#[case] ended: Option<ExternalAgentSeatHoldState>,
+	#[case] reset_in: Option<i64>,
+	#[case] reason: &str,
+) {
+	let operation = Uuid::new_v4();
+	*fixture.backend.0.allowance_ended.lock().unwrap() = Some((operation, ended));
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "external_agent", json!({}))],
+	);
+	let mut resume = Box::new(fixture.run.state.tool().unwrap().clone());
+	resume.wait_result = Some(json!({"status": "allowance_exhausted", "operation_id": operation}));
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+		resets_at: reset_in.map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds)),
+		resume,
+	}));
+	advance_sources(&mut fixture).await.unwrap();
+	let receipt = fixture
+		.run
+		.state
+		.tool()
+		.unwrap()
+		.wait_result
+		.clone()
+		.unwrap();
+	assert_eq!(receipt["allowance_resume_reason"], reason);
+	assert_eq!(receipt["status"], "allowance_exhausted");
+	assert_eq!(last_write(&fixture).0, "execution.resumed");
 }
 
 #[rstest]

@@ -360,6 +360,15 @@ pub enum WaitingState {
 		resets_at: Option<DateTime<Utc>>,
 		resume: Box<ToolCallState>,
 	},
+	/// The turn in `resume` was proven never sent and waits for a hold the
+	/// Profile Coordinator owns (ADR 0252 §6). No timer ends it: the Run wakes
+	/// when its own subscription to this hold generation is resolved.
+	ProfileHold {
+		hold_id: Uuid,
+		hold_generation: u64,
+		hold: crate::external_agent::ProfileHoldKind,
+		resume: Box<ToolCallState>,
+	},
 	Dependencies {
 		wake_at: DateTime<Utc>,
 		resume: ReadyState,
@@ -410,6 +419,7 @@ impl WaitingState {
 			Self::TaskWait { .. } => "task_wait",
 			Self::Operation { .. } => "operation",
 			Self::ExternalAgentAllowance { .. } => "external_agent_allowance",
+			Self::ProfileHold { .. } => "profile_hold",
 			Self::Dependencies { .. } => "dependencies",
 			Self::Timer { .. } => "timer",
 			Self::Human { .. } => "human",
@@ -559,6 +569,7 @@ impl RunState {
 			Self::Waiting(s) => match s.as_ref() {
 				WaitingState::Approval { resume, .. }
 				| WaitingState::ExternalAgentAllowance { resume, .. }
+				| WaitingState::ProfileHold { resume, .. }
 				| WaitingState::Reconciliation { resume, .. } => check(resume),
 				WaitingState::Timer {
 					resume: ResumeState::ToolCall(s),
@@ -1078,6 +1089,7 @@ impl Run {
 			RunState::Waiting(wait) => match wait.as_ref() {
 				WaitingState::Approval { resume, .. }
 				| WaitingState::ExternalAgentAllowance { resume, .. }
+				| WaitingState::ProfileHold { resume, .. }
 				| WaitingState::Reconciliation { resume, .. } => resume.included_input_seq,
 				WaitingState::Human {
 					resume: ResumeState::ToolCall(s),

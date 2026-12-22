@@ -379,6 +379,7 @@ impl Model for JournalModel {
 					participant: "d".into(),
 					task: part_task(k, item_rec.attempts, slot),
 					run: Some(part_run(k, item_rec.attempts, slot)),
+					external_agent: None,
 				}
 			}
 			Action::DeliverRunEnd(run, task, phase) => Change::RunEnded { run, task, phase },

@@ -1072,6 +1072,67 @@ impl Management<'_> {
 			Some(parent_item_task),
 			Some(parent_item_task),
 			predecessor_layer_task,
+			None,
+		)
+		.await
+	}
+
+	/// Create and delegate a child External Agent Participant Task inside a Work Queue item.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn task_for_in_item_external(
+		&mut self,
+		subnode: &Subnode,
+		seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+		run: &RunMetadata,
+		key: &str,
+		title: &str,
+		request: &str,
+		parent_item_task: Uuid,
+		predecessor_layer_task: Option<Uuid>,
+	) -> Result<(Uuid, EntityRef)> {
+		self.task_for_with_parent(
+			subnode,
+			&seat.entry,
+			run,
+			key,
+			title,
+			request,
+			None,
+			None,
+			None,
+			Some(parent_item_task),
+			Some(parent_item_task),
+			predecessor_layer_task,
+			Some(seat),
+		)
+		.await
+	}
+
+	/// Create and delegate a standalone External Agent seat Task (ADR 0252 §1).
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn task_for_external(
+		&mut self,
+		subnode: &Subnode,
+		seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+		run: &RunMetadata,
+		key: &str,
+		title: &str,
+		request: &str,
+	) -> Result<(Uuid, EntityRef)> {
+		self.task_for_with_parent(
+			subnode,
+			&seat.entry,
+			run,
+			key,
+			title,
+			request,
+			None,
+			None,
+			None,
+			None,
+			None,
+			None,
+			Some(seat),
 		)
 		.await
 	}
@@ -1102,6 +1163,7 @@ impl Management<'_> {
 			None,
 			None,
 			None,
+			None,
 		)
 		.await
 	}
@@ -1121,6 +1183,7 @@ impl Management<'_> {
 		parent_id: Option<Uuid>,
 		work_queue_item_task_id: Option<Uuid>,
 		predecessor_layer_task: Option<Uuid>,
+		external_seat: Option<&aidash_domain::external_agent::ExternalAgentSnapshot>,
 	) -> Result<(Uuid, EntityRef)> {
 		use aidash_application::ports::authorization::worker_tasks::WorkerTaskScope;
 		if let Some(range) = journal_range {
@@ -1191,10 +1254,11 @@ impl Management<'_> {
 			)
 			.await?;
 		if run.agent_id == aidash_domain::tool::conductor::ID {
-			crate::authorization::execution::conductor::require_handoff_reads(
+			crate::authorization::execution::conductor::require_handoff_reads_for(
 				self.access,
 				run,
 				agent,
+				external_seat.is_some(),
 				&subnode.node,
 				&task,
 			)
@@ -1272,16 +1336,26 @@ impl Management<'_> {
 		let assigned_agent = agent.clone();
 		if let Some(existing) = scope.execution_grant(task.id).await? {
 			let mut chain = scope.subjects().to_vec();
-			chain.push(aidash_domain::agent_subject(
-				&subnode.node,
-				&agent.id,
-				&agent.version,
-			));
+			if external_seat.is_none() {
+				chain.push(aidash_domain::agent_subject(
+					&subnode.node,
+					&agent.id,
+					&agent.version,
+				));
+			}
 			if existing.subject_chain != chain || existing.credential_id != identity.credential_id {
 				return Err(aidash_application::Error::Refused(
 					"the task was already delegated under a different authority".into(),
 				));
 			}
+		} else if let Some(seat) = external_seat {
+			crate::apps::identity::services::execution::delegate_external_in(
+				self.federation,
+				self.access,
+				task.id,
+				seat,
+			)
+			.await?;
 		} else {
 			scope.delegate(task.id, agent).await?;
 		}

@@ -49,3 +49,54 @@ fn only_the_bound_delivery_can_replay_a_message_from_another_thread() {
 	message.content.push_str(" Changed.");
 	assert!(!input.binds_message(thread, &message));
 }
+
+#[test]
+fn an_ask_is_known_by_the_hosts_key_and_not_by_what_someone_wrote() {
+	let asker = Uuid::from_u128(7);
+	let id = crate::topology::team::ask_request_id(asker, "call-1");
+	let input = |key: String, content: String| RunInput {
+		seq: 1,
+		sender: "agent".into(),
+		content,
+		idempotency_key: key,
+		message_id: None,
+		reference_only: false,
+		is_data: true,
+	};
+	let notice = format!("{TEAM_NOTICE_PREFIX}{asker}:call-1:0");
+	let text = format!("[request_id: {id}]\nCheck page 3.");
+	// An Ask and its files name their request in the key.
+	for key in [
+		notice.clone(),
+		format!("{notice}{TEAM_FILE_EXCHANGE_SUFFIX}"),
+		"team-person:1:seat".into(),
+	] {
+		let asked = input(
+			ask_notice_key(&key, Some(&id)),
+			"Thread Attachments:".into(),
+		);
+		assert_eq!(asked.ask_request().as_deref(), Some(id.as_str()), "{key}");
+		assert!(asked.wakes_team());
+	}
+	assert_eq!(ask_notice_key(&notice, None), notice);
+	// An ID in the text claims nothing, whoever wrote it.
+	assert_eq!(input(notice, text).ask_request(), None);
+	let person = input(
+		"channel-message:1".into(),
+		format!("[request_id: {id}]\nHello"),
+	);
+	assert_eq!(person.ask_request(), None);
+
+	let delivery = serde_json::json!({"queue":"pages","item":"p1","request_id":"req-1"});
+	for key in [
+		format!("{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_KEY}{delivery}"),
+		format!("{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_AGAIN_KEY}:pages:p1:req-1:{asker}"),
+		format!("{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_REMINDER_KEY}:{asker}:req-1"),
+	] {
+		assert_eq!(
+			input(key.clone(), "body".into()).ask_request().as_deref(),
+			Some("req-1"),
+			"{key}"
+		);
+	}
+}

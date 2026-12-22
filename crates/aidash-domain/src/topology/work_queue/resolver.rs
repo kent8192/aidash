@@ -1,7 +1,7 @@
 //! Read-only projections of Journal state and current dispatch/Run observations (ADR 0231).
 use super::{
-	DispatchAdmission, QueueItemRecord, QueueItemStatus, SharedOutageHold, SignInHold,
-	WorkQueueState,
+	DispatchAdmission, ProfileHoldRecord, QueueItemRecord, QueueItemStatus, SharedOutageHold,
+	SignInHold, WorkQueueState,
 	execution::{ItemExecution, ItemParticipant, ItemParticipantStatus, ItemPhase},
 };
 use crate::{
@@ -171,6 +171,8 @@ pub enum ItemWaitResolver {
 		profile: Option<String>,
 		resets_at: Option<DateTime<Utc>>,
 	},
+	/// Every profile hold this item still waits for. Other items keep running.
+	ProfileHolds(Vec<ProfileHoldRecord>),
 	ReconciliationRequired,
 	AwaitingCorrection,
 	AwaitingRecovery,
@@ -253,6 +255,16 @@ impl WorkQueueState {
 		match item.status {
 			Completed | Failed | FoldConflict | Cancelled => return Terminal,
 			NeedsReconciliation => return Suspended(Wait::ReconciliationRequired),
+			WaitingSignIn | WaitingApiKey | WaitingOutage if !item.held_by_hold_ids.is_empty() => {
+				return Suspended(Wait::ProfileHolds(
+					self.profile_holds
+						.iter()
+						.filter(|hold| item.held_by_hold_ids.contains(&hold.hold_id))
+						.cloned()
+						.collect(),
+				));
+			}
+			WaitingSignIn | WaitingApiKey => return Suspended(Wait::AwaitingRecovery),
 			WaitingOutage => {
 				if let Some(hold) = &self.sign_in_hold {
 					return Suspended(Wait::QueueAdmission(QueueAdmissionWait::SignInHold(
@@ -292,7 +304,10 @@ impl WorkQueueState {
 		};
 		match exec.phase {
 			ItemPhase::Pending => admission_activity(),
-			ItemPhase::Running if item.status == Pending => admission_activity(),
+			// A released item keeps its recovery phase until it takes a slot.
+			ItemPhase::Running | ItemPhase::WaitingForRecovery if item.status == Pending => {
+				admission_activity()
+			}
 			// The Conductor's transition pass owns this item next.
 			ItemPhase::Running if !self.stopped && exec.transition_due() => Runnable,
 			ItemPhase::Running => exec.running_activity(runs),

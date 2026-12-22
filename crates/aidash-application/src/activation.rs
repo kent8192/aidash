@@ -115,8 +115,33 @@ pub async fn due(
 				if scope.input_after(m.id, resume.included_input_seq).await? {
 					Some(now)
 				} else {
-					*resets_at
+					let released = match crate::external_agent::allowance_operation(resume) {
+						Some(operation) => {
+							scope
+								.external_agent_allowance_released(m.id, operation)
+								.await?
+						}
+						None => None,
+					};
+					match released {
+						// The shared outage of the account decides, and it can know a
+						// later reset than this Run's own refusal did.
+						Some(released) => released.then_some(now),
+						None => *resets_at,
+					}
 				}
+			} else if let WaitingState::ProfileHold {
+				hold_id,
+				hold_generation,
+				..
+			} = wait.as_ref()
+			{
+				// The Run's own subscription decides, never a clock: polling would
+				// send the turn again while the hold is still open.
+				scope
+					.profile_hold_resolved(m.id, *hold_id, *hold_generation)
+					.await?
+					.then_some(now)
 			} else if let Some(id) = wait.request_id() {
 				if raw.context["binding_snapshot"]["remote"] == true {
 					// Home journals the answer. Poll it through the authorized worker

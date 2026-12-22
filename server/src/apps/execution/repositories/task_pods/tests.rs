@@ -1906,3 +1906,73 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 	);
 	tx.rollback().await.unwrap();
 }
+
+/// A queue counts all responses of its External Agent seats, each Operation once
+/// however many states it passes, and the longest back-off outlasts newer ones.
+#[rstest::rstest]
+#[tokio::test]
+async fn acp_signals_count_each_operation_once_and_keep_the_longest_back_off(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::repositories::work_queue_signals::{
+		AcpSignalKind, mark_work_queue_item, queue_signals, record_acp_signal,
+	};
+	let db = database.await;
+	let rig = machines::Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let run = ported_wait_release::insert_waiting_run(&rig, task).await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	mark_work_queue_item(&mut tx, "acme", task).await.unwrap();
+	let since = Utc::now() - chrono::Duration::minutes(1);
+	for _ in 0..65 {
+		let operation = Uuid::new_v4();
+		for _ in 0..2 {
+			record_acp_signal(
+				&mut tx,
+				"acme",
+				run,
+				operation,
+				AcpSignalKind::Response,
+				None,
+			)
+			.await
+			.unwrap();
+		}
+	}
+	let limited = Uuid::new_v4();
+	for (operation, kind, retry_after) in [
+		(limited, AcpSignalKind::Throttle, Some(600)),
+		// History recovery reports the same Operation again.
+		(limited, AcpSignalKind::Disconnect, Some(3_600)),
+		(Uuid::new_v4(), AcpSignalKind::Throttle, Some(5)),
+		(Uuid::new_v4(), AcpSignalKind::Disconnect, None),
+	] {
+		record_acp_signal(
+			&mut tx,
+			"acme",
+			run,
+			operation,
+			kind,
+			retry_after.map(std::time::Duration::from_secs),
+		)
+		.await
+		.unwrap();
+	}
+
+	let now = Utc::now();
+	let read = queue_signals(&mut tx, "acme", &[task], since, now)
+		.await
+		.unwrap();
+	assert_eq!(read.responses, 65);
+	let throttle = read.throttle.unwrap();
+	assert_eq!(throttle.status, 429);
+	let until = throttle.retry_after_until.unwrap();
+	assert!(until > now + chrono::Duration::seconds(500), "{until}");
+	assert!(until <= now + chrono::Duration::seconds(600), "{until}");
+
+	let other = queue_signals(&mut tx, "acme", &[Uuid::new_v4()], since, now)
+		.await
+		.unwrap();
+	assert_eq!((other.responses, other.throttle), (0, None));
+	tx.rollback().await.unwrap();
+}

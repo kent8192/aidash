@@ -572,6 +572,8 @@ async fn answer_request(
 	input: AnswerInput,
 ) -> Result<HumanRequest> {
 	let mut access = NativeAccess::begin(&f.store, identity).await?;
+	let mut wakes =
+		crate::apps::execution::repositories::external_agent_profiles::CardWakes::default();
 	let result = async {
 		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
@@ -595,10 +597,12 @@ async fn answer_request(
 			let AnswerInput::Human(response) = input else {
 				return Err(Error::Forbidden);
 			};
-			return f
+			let (answered, woken) = f
 				.store
 				.answer_in(access.tx.as_mut(), id, response, &identity.subject)
-				.await;
+				.await?;
+			wakes = woken;
+			return Ok(answered);
 		}
 		let run = access.run_for_interaction(request.run_id).await?;
 		if request.thread_id != run.thread_id {
@@ -628,10 +632,11 @@ async fn answer_request(
 						return Err(Error::Forbidden);
 					}
 				}
-				let answered = f
+				let (answered, woken) = f
 					.store
 					.answer_in(access.tx.as_mut(), id, response, &identity.subject)
 					.await?;
+				wakes = woken;
 				if request.response.is_none() {
 					crate::apps::knowledge::services::memory_edit::confirmed(
 						&f.store,
@@ -650,6 +655,25 @@ async fn answer_request(
 	}
 	.await;
 	let response = access.finish(result).await?;
+	wakes.deliver();
+	if response.kind == aidash_domain::setting_requests::KIND
+		&& let Ok(aidash_domain::setting_requests::Form::Secret { name, .. }) =
+			serde_json::from_str::<aidash_domain::setting_requests::Form>(&response.prompt)
+		&& name == aidash_domain::external_agent::CLAUDE_API_KEY_SECRET
+		&& response
+			.response
+			.as_ref()
+			.is_some_and(|value| value.get("outcome").and_then(Value::as_str) == Some("saved"))
+		&& let Err(error) =
+			crate::apps::execution::repositories::external_agent_profiles::api_key_changed(
+				&f.store,
+				&identity.tenant,
+			)
+			.await
+	{
+		// The hold checks its secret again within a minute anyway.
+		tracing::warn!(tenant = %identity.tenant, %name, %error, "failed to announce a new External Agent API key");
+	}
 	f.notify.notify_waiters();
 	Ok(response)
 }

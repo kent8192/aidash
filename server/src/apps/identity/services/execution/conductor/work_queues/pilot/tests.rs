@@ -633,6 +633,7 @@ fn binding() -> ParticipantBinding {
 			secrets: Default::default(),
 		},
 		role_prompt: None,
+		external_agent: None,
 	}
 }
 

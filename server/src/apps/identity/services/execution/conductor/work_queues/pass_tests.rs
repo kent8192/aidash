@@ -484,6 +484,7 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 			thread: Uuid::new_v4(),
 			publisher: Uuid::new_v4(),
 			sender: "feeder".into(),
+			request_id: None,
 		}],
 	);
 	progress
@@ -492,6 +493,7 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 	progress.pending_notices.push(PendingItemNotice {
 		recipient: Some("reader".into()),
 		messages: vec!["corrected".into()],
+		pieces: Vec::new(),
 	});
 	reset_attempt_progress(&mut progress, true);
 	assert!(progress.participant_outputs.is_empty());

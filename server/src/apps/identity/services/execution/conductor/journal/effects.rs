@@ -936,6 +936,7 @@ mod tests {
 			allowance: aidash_domain::subnodes::Allowance::default(),
 			model: None,
 			role_prompt: None,
+			external_agent: None,
 		};
 		saved
 			.change(

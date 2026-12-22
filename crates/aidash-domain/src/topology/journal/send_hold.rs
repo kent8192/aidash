@@ -78,6 +78,7 @@ impl SendHold {
 				"Send Hold {} for {}: {}. You can replace the Participant or stop the Task.",
 				self.id, self.participant, self.reason
 			)],
+			pieces: Vec::new(),
 		}
 	}
 }

@@ -300,6 +300,17 @@ pub trait ExecutionStore: Send + Sync {
 	/// accepted, in the same transaction. When the stale-input check rejects the
 	/// save, the pending attempt is closed as discarded instead.
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()>;
+	/// How the shared outage ended that the Run waits for since a delegation used up
+	/// its account's allowance, or `None` when something else woke the Run. Reading it
+	/// changes nothing. Saving `execution.resumed` with the reason in the receipt ends
+	/// the wait, so a worker that stops before that save is woken again.
+	async fn external_agent_allowance_end(
+		&self,
+		_run: &Run,
+		_operation: Uuid,
+	) -> Result<Option<ExternalAgentSeatHoldState>> {
+		Ok(None)
+	}
 	/// Closing Extraction keeps a prefix only for Runs whose Requester opted in.
 	async fn closing_prefix_enabled(&self, _run: &Run) -> Result<bool> {
 		Ok(false)
@@ -970,6 +981,107 @@ pub struct ExternalAgentFindingsInput {
 	pub evidence: Vec<crate::external_agent::findings::Evidence>,
 }
 
+/// Execution metadata returned for a direct External Agent seat attempt (ADR 0252).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalAgentSeatAttemptContext {
+	/// True when this Task carries a post-delivery `CorrectionRequest`.
+	pub has_correction_request: bool,
+	/// True when this Task belongs to a Work Queue item.
+	pub is_work_queue_item: bool,
+	/// Work Queue item output prefix (e.g. `queues/<queue>/<item_id>`), when applicable.
+	pub output_prefix: Option<String>,
+	/// Isolation scope key (item or request id) guarding session continuation across items.
+	pub continuation_scope: Option<String>,
+	/// Whether cross-Pod session restore is verified for the active Runner mode.
+	pub session_continuation_supported: bool,
+}
+
+/// Request to submit a host-driven ACP turn for a direct External Agent seat (ADR 0252).
+#[derive(Debug, Clone)]
+pub struct ExternalAgentSeatJobRequest {
+	pub seat: aidash_domain::external_agent::ExternalAgentSnapshot,
+	pub idempotency_key: String,
+	pub prompt: String,
+	pub continue_from_exchange: Option<Uuid>,
+	pub input_messages: Vec<Uuid>,
+	/// Optional Task Layer output prefix (e.g. `queues/<queue>/<item_id>`).
+	pub output_prefix: Option<String>,
+}
+
+/// Observed state of a direct External Agent seat ACP Operation (ADR 0252).
+#[derive(Debug, Clone)]
+pub struct ExternalAgentSeatJobStatus {
+	pub operation_id: Uuid,
+	pub state: String,
+	pub result: Value,
+	pub profile: aidash_domain::external_agent::AcpProfileKey,
+	pub credential_generation: u64,
+	pub secret_scope: Option<aidash_domain::external_agent::SecretOwnerScope>,
+}
+
+/// What a seat holds in its team or Work Queue item. Nothing, outside a team.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalAgentSeatWork {
+	/// The Asks that wait for this seat, by request ID.
+	pub open_requests: std::collections::BTreeSet<String>,
+	/// A hand-off, or an Ask without an ID.
+	pub unkeyed: bool,
+}
+
+/// One answer of a direct External Agent seat, for one Ask or for the rest of its work.
+#[derive(Debug, Clone)]
+pub struct ExternalAgentSeatReturn {
+	pub request_id: Option<String>,
+	pub text: String,
+	/// Files of this answer in the Run's Scratch Space.
+	pub files: Vec<String>,
+	/// The same key never delivers twice.
+	pub idempotency_key: String,
+}
+
+/// What the team did with an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalAgentSeatReturned {
+	/// Delivered. The seat waits, because its team may ask it again.
+	Waiting,
+	/// Delivered, and the seat ends itself: it holds other work, or the team is done.
+	Delivered,
+	/// Nothing was waiting for this answer, or it has no route of this kind.
+	Refused,
+	/// The seat may not send for now.
+	Held,
+}
+
+/// Result of registering a standalone External Agent seat profile hold or reconciliation request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalAgentSeatHoldOutcome {
+	/// The failure was stale against a newer credential generation and may safely retry.
+	StaleGeneration,
+	/// Subscribed to a Coordinator-owned hold: a sign-in, a missing API key or a
+	/// shared allowance outage.
+	ProfileHold {
+		hold_id: Uuid,
+		hold_generation: u64,
+		hold: aidash_domain::external_agent::ProfileHoldKind,
+	},
+	/// Parked on an operation-scoped human reconciliation request.
+	NeedsReconciliation { request_id: Uuid },
+	/// Complete the Task carrying the typed signal (used for Work Queue items
+	/// so PR 3 opens a non-destructive `ProfileHoldOpened` or item hold).
+	CompleteWithSignal,
+}
+
+/// What became of the hold a seat's Run subscribed to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalAgentSeatHoldState {
+	/// Nobody resolved it yet, or its request expired and waits for a person.
+	Open,
+	Released,
+	Declined {
+		reason: String,
+	},
+}
+
 /// Composition supplies concrete adapters without exposing their framework types.
 /// A native authority owns its policy scope for the complete step, suspends only
 /// around inference, and rechecks before provider output is accepted.
@@ -1199,6 +1311,78 @@ pub trait ExecutionEnvironment: Send + Sync {
 		run: &Run,
 		dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool>;
+	/// Inspect attempt metadata governing direct External Agent seat session
+	/// continuation and Task Layer export paths (ADR 0252).
+	async fn external_agent_seat_attempt_context(
+		&self,
+		_run: &Run,
+		_task: &Task,
+	) -> Result<ExternalAgentSeatAttemptContext> {
+		Ok(ExternalAgentSeatAttemptContext::default())
+	}
+	/// Read which Asks and other work wait for this seat now.
+	async fn external_agent_seat_work(&self, _run: &Run) -> Result<ExternalAgentSeatWork> {
+		Ok(ExternalAgentSeatWork::default())
+	}
+	/// Deliver one answer of a direct External Agent seat the way `work_return` does.
+	async fn external_agent_seat_return(
+		&self,
+		_run: &Run,
+		_answer: ExternalAgentSeatReturn,
+	) -> Result<ExternalAgentSeatReturned> {
+		Ok(ExternalAgentSeatReturned::Refused)
+	}
+	/// Submit a direct External Agent seat ACP job using the Run's admitted
+	/// `RunTarget::ExternalAgent` authority and ADR 0221 `Run Input`s.
+	async fn submit_external_agent_seat_job(
+		&self,
+		_run: &Run,
+		_request: ExternalAgentSeatJobRequest,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		Err(crate::Error::Invalid(
+			"direct External Agent seat execution is unavailable".into(),
+		))
+	}
+	/// Poll an admitted direct External Agent seat ACP job.
+	async fn poll_external_agent_seat_job(
+		&self,
+		_run: &Run,
+		_operation_id: Uuid,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		Err(crate::Error::Invalid(
+			"direct External Agent seat polling is unavailable".into(),
+		))
+	}
+	/// Read how the Run's own subscription to a profile hold was resolved. The
+	/// answer stays the same until the Run saves its next state, so a worker that
+	/// stops in between consumes it once.
+	async fn external_agent_seat_hold(
+		&self,
+		_run: &Run,
+		_hold_id: Uuid,
+		_hold_generation: u64,
+	) -> Result<ExternalAgentSeatHoldState> {
+		Err(crate::Error::Invalid(
+			"direct External Agent seat holds are unavailable".into(),
+		))
+	}
+	/// Whether the seat may go on after a person answered its reconciliation request.
+	/// A Work Queue item gives its slot back while it waits, so the queue has to let
+	/// it in again first. Asking again changes nothing.
+	async fn external_agent_seat_reconciled(&self, _run: &Run, _request_id: Uuid) -> Result<bool> {
+		Ok(true)
+	}
+	/// Record or park a typed [`aidash_domain::external_agent::ExternalAgentSignal`]
+	/// raised by a direct External Agent seat turn (ADR 0252).
+	async fn handle_external_agent_seat_signal(
+		&self,
+		_run: &Run,
+		_operation_id: Uuid,
+		_signal: &aidash_domain::external_agent::ExternalAgentSignal,
+		_needs_reconciliation: bool,
+	) -> Result<ExternalAgentSeatHoldOutcome> {
+		Ok(ExternalAgentSeatHoldOutcome::CompleteWithSignal)
+	}
 }
 
 pub mod media;

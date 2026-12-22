@@ -51,6 +51,38 @@ pub(crate) async fn held_work_revision(
 		.and_then(|(seat, _)| team.runtime.work.held_revision(seat)))
 }
 
+/// Whether an External Agent seat still holds an Ask by ID. It answers each one by
+/// its ID before it ends, so one that is left arrived meanwhile. Its closing text
+/// belongs to other work and must not answer this Ask (ADR 0252 §3).
+fn holds_keyed_ask(team: &Saved, seat: &str) -> bool {
+	team.runtime
+		.members
+		.get(seat)
+		.is_some_and(|member| member.external_agent.is_some())
+		&& team
+			.runtime
+			.work
+			.held_requests(seat)
+			.iter()
+			.any(|request| request.request_id.is_some())
+}
+
+/// [`holds_keyed_ask`] for the seat `run` works in, under the Card's head lock.
+pub(crate) async fn seat_was_asked_again(
+	tx: &mut dyn TransactionExecutor,
+	card: Uuid,
+	run: Uuid,
+) -> Result<bool> {
+	let Some(team) = super::journal::read(tx, card).await? else {
+		return Ok(false);
+	};
+	Ok(team
+		.runtime
+		.members
+		.iter()
+		.any(|(seat, member)| member.run == Some(run) && holds_keyed_ask(&team, seat)))
+}
+
 #[derive(Debug)]
 pub(crate) enum End {
 	Completion,
@@ -234,6 +266,11 @@ pub(crate) async fn ended(
 	};
 
 	let wake_for_node = node_holder.is_some();
+	if completion.is_some_and(|c| !c.failed()) && holds_keyed_ask(&team, &holder) {
+		return Err(Error::Conflict(
+			"another Ask arrived while the External Agent seat ended".into(),
+		));
+	}
 	if let Some(completion) = completion.filter(|c| !c.failed() && !c.text.trim().is_empty()) {
 		// A Node cannot read an unpinned attachment, so the files on the
 		// Completion Message travel with it (#1521 decision 9). The Message
@@ -762,6 +799,7 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -1081,6 +1119,7 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();

@@ -735,6 +735,7 @@ pub(crate) mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let old_ts = chrono::Utc::now() - chrono::Duration::minutes(11);

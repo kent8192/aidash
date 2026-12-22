@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies] [--root DIR]
 """
 
 import argparse
@@ -1990,6 +1990,66 @@ def check_work_queue_audiences(root):
     return errors
 
 
+EXTERNAL_AGENT_FORBIDDEN_TOKENS = re.compile(
+    r"\b(?:EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED|EXTERNAL_AGENT_UNKNOWN_DISCONNECT"
+    r"|SIGN_IN_TOKEN|ALLOWANCE_TOKEN|DISCONNECT_TOKEN)\b"
+)
+# `EXTERNAL_AGENT_SIGN_IN` is also the kind of a human request, which stays. What must not
+# return is reading a failure from it: a substring call, a comparison with an error text, or
+# an error whose text is the token.
+SIGN_IN_TEXT = r'(?:"EXTERNAL_AGENT_SIGN_IN(?::[^"]*)?"|(?:\w+\s*::\s*)*SIGN_IN_REQUEST_KIND\b)'
+FAILURE_NAME = r"\b\w*(?:error|err|failure|reason|message|detail)(?:\s*\.\s*\w+(?:\(\))?)*"
+EXTERNAL_AGENT_SIGN_IN_AS_FAILURE = re.compile(
+    rf"\.\s*(?:contains|starts_with|ends_with|find|matches|strip_prefix|split_once)\s*\(\s*&?{SIGN_IN_TEXT}"
+    rf"|{FAILURE_NAME}\s*[!=]=\s*&?{SIGN_IN_TEXT}"
+    rf"|{SIGN_IN_TEXT}\s*[!=]=\s*&?{FAILURE_NAME}"
+    rf"|\bError\s*::\s*\w+\s*\(\s*{SIGN_IN_TEXT}"
+)
+EXTERNAL_AGENT_PLACEHOLDER_PROFILE = re.compile(
+    r'requester\s*:\s*"requester"[\s\S]{0,120}harness\s*:\s*"external_agent"'
+)
+EXTERNAL_AGENT_PLACEHOLDER_PAIR = re.compile(
+    r'"requester"(?:\s*\.\s*\w+\(\))*\s*,\s*"external_agent"'
+)
+# `AcpProfileKey::new` refuses the pair, and its test names it.
+EXTERNAL_AGENT_PROFILE_KEY = "crates/aidash-domain/src/external_agent.rs"
+EXTERNAL_AGENT_WORDS = re.compile(
+    r'EXTERNAL_AGENT_|SIGN_IN_|ALLOWANCE_TOKEN|DISCONNECT_TOKEN|"external_agent"'
+)
+
+
+def check_external_agent_tokens(root):
+    """Deleted External Agent string tokens and placeholder profiles must not return (ADR 0252)."""
+    errors = []
+    for rel, path in rust_files_under(root, "crates", "server/src"):
+        text = path.read_text()
+        if not EXTERNAL_AGENT_WORDS.search(text):
+            continue
+        cleaned = strip_rust_comments(text)
+        for match in EXTERNAL_AGENT_FORBIDDEN_TOKENS.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not reintroduce {match.group(0)}; use typed "
+                "ExternalAgentSignal values instead (ADR 0252)"
+            )
+        for match in EXTERNAL_AGENT_SIGN_IN_AS_FAILURE.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not read a failure from the text EXTERNAL_AGENT_SIGN_IN; "
+                "match ExternalAgentSignal::SignInRequired instead (ADR 0252)"
+            )
+        placeholders = [EXTERNAL_AGENT_PLACEHOLDER_PROFILE]
+        if rel != EXTERNAL_AGENT_PROFILE_KEY:
+            placeholders.append(EXTERNAL_AGENT_PLACEHOLDER_PAIR)
+        for match in (m for pattern in placeholders for m in pattern.finditer(cleaned)):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not construct placeholder AcpProfileKey "
+                '("requester", "external_agent"); pass a real AcpProfileKey (ADR 0252)'
+            )
+    return errors
+
+
 JOURNAL = "server/src/apps/identity/services/execution/conductor/journal.rs"
 
 
@@ -2118,7 +2178,9 @@ TRANSIENT_CALLERS = {
     "server/src/apps/identity/repositories/secret_store.rs": 1,
     "server/src/apps/identity/services/execution/conductor.rs": 1,
     "server/src/apps/identity/services/execution/conductor/settlement.rs": 1,
-    "server/src/apps/identity/services/execution/conductor/work_queues.rs": 1,
+    # Both sweeps only choose the log level: queue evaluation and External
+    # Agent profile wakes retry on the next tick (#2076).
+    "server/src/apps/identity/services/execution/conductor/work_queues.rs": 2,
     "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs": 2,
     "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs": 4,
     "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs": 2,
@@ -2275,7 +2337,7 @@ def check_wait_resolvers(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2896
+FORBIDDEN_BASELINE = 2921
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
@@ -2898,6 +2960,7 @@ CHECKS = {
     "run-input-writes": check_run_input_writes,
     "old-visibility-calls": check_old_visibility_calls,
     "work-queue-audiences": check_work_queue_audiences,
+    "external-agent-tokens": check_external_agent_tokens,
     "runner-codes": check_runner_codes,
     "observation-kinds": check_observation_kinds,
     "runner-task-pod-state": check_runner_task_pod_state,

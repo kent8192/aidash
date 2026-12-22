@@ -4,6 +4,7 @@
 //! retirement path without driving the Conductor through a model call. They
 //! are not production entry points: no route calls them.
 use super::{Access, Error, Federation, Result, conductor};
+use crate::apps::execution::repositories::external_agent_profiles as profiles;
 use crate::apps::identity::services::{identity::SubjectIdentity, interaction};
 use crate::apps::workspaces::repositories::goals;
 use aidash_domain::{
@@ -327,6 +328,217 @@ pub async fn work_queue_evaluation_pass(
 	conductor::work_queues::evaluation_pass_at(f, now).await
 }
 
+/// The coordinator of one external account (ADR 0252 §6), called as the sign-in
+/// job and a waiting seat call it. Not a production entry point: no route calls it.
+#[doc(hidden)]
+pub struct ExternalAccount<'a> {
+	pub f: &'a Federation,
+	pub profile: aidash_domain::external_agent::AcpProfileKey,
+}
+
+#[doc(hidden)]
+impl ExternalAccount<'_> {
+	async fn begin(&self) -> Result<crate::database::native::Transaction> {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(&self.profile.tenant)?;
+		self.f.store.pool.begin(&scope).await
+	}
+
+	pub async fn begin_sign_in(
+		&self,
+		job: Uuid,
+		observed_generation: u64,
+	) -> Result<aidash_application::ports::capabilities::reconciliation::SignInStart> {
+		let mut tx = self.begin().await?;
+		let start = profiles::begin_sign_in(
+			&self.f.store,
+			tx.as_mut(),
+			&self.profile,
+			job,
+			observed_generation,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(start)
+	}
+
+	pub async fn sign_in_ended(
+		&self,
+		job: Uuid,
+		end: aidash_application::ports::capabilities::reconciliation::SignInEnd,
+	) -> Result<bool> {
+		let mut tx = self.begin().await?;
+		let wakes =
+			profiles::sign_in_ended(&self.f.store, tx.as_mut(), &self.profile, job, None, end)
+				.await?;
+		tx.commit().await?;
+		// Whether the Card Writer has something to do.
+		Ok(wakes.any())
+	}
+
+	/// One look of a delegated Operation at the sign-in another job drives.
+	pub async fn await_sign_in(
+		&self,
+		run: Uuid,
+		operation: Uuid,
+		job: Uuid,
+		observed_generation: u64,
+	) -> Result<aidash_application::ports::capabilities::reconciliation::SignInWait> {
+		let mut tx = self.begin().await?;
+		let wait = profiles::await_sign_in(
+			&self.f.store,
+			tx.as_mut(),
+			&self.profile,
+			run,
+			operation,
+			job,
+			observed_generation,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(wait)
+	}
+
+	/// Subscribe a seat's Run in the commit that saves its Operation's refusal.
+	pub async fn seat_waits(&self, run: Uuid, operation: Uuid) -> Result<()> {
+		let mut tx = self.begin().await?;
+		let target = profiles::WaitSubscriptionTarget::seat(run, operation);
+		profiles::open_or_join_sign_in(tx.as_mut(), &self.profile, 1, target).await?;
+		tx.commit().await
+	}
+
+	/// Take the wait of a seat's Run over for its Work Queue item.
+	pub async fn take_seat_sign_in(
+		&self,
+		run: Uuid,
+	) -> Result<Option<aidash_domain::external_agent::ProfileHoldResolution>> {
+		let mut tx = self.begin().await?;
+		let answer = profiles::take_seat_sign_in(tx.as_mut(), &self.profile, run).await?;
+		tx.commit().await?;
+		Ok(answer)
+	}
+
+	/// Whether a committed change called the loop that tells the Card Writer.
+	pub async fn card_writer_was_called() -> bool {
+		tokio::time::timeout(std::time::Duration::ZERO, profiles::card_wake())
+			.await
+			.is_ok()
+	}
+
+	/// Subscribe a Work Queue item of `card` as the Card Writer does, or end that
+	/// subscription as the item's cancellation does.
+	pub async fn item_waits(&self, card: Uuid, item: &str, waits: bool) -> Result<()> {
+		let mut tx = self.begin().await?;
+		if waits {
+			let target = profiles::WaitSubscriptionTarget {
+				card_thread_id: Some(card),
+				queue_name: Some("pages".into()),
+				item_id: Some(item.to_owned()),
+				attempt: Some(1),
+				participant: Some("worker".into()),
+				..Default::default()
+			};
+			profiles::open_or_join_sign_in(tx.as_mut(), &self.profile, 1, target).await?;
+		} else {
+			profiles::end_item_waits(tx.as_mut(), &self.profile.tenant, card, "pages", item)
+				.await?;
+		}
+		tx.commit().await
+	}
+
+	/// The hold that a refused Operation of a seat's Run subscribed it to.
+	pub async fn seat_operation_hold(
+		&self,
+		run: Uuid,
+		operation: Uuid,
+	) -> Result<Option<(Uuid, u64)>> {
+		let mut tx = self.begin().await?;
+		let hold = profiles::seat_operation_hold(tx.as_mut(), &self.profile.tenant, run, operation)
+			.await?;
+		tx.commit().await?;
+		Ok(hold.map(|(id, generation, _)| (id, generation)))
+	}
+
+	/// Subscribe `run` to the account's sign-in hold.
+	pub async fn wait_for_sign_in(
+		&self,
+		run: Uuid,
+		observed_generation: u64,
+	) -> Result<Option<aidash_domain::topology::work_queue::ProfileHoldRecord>> {
+		let mut tx = self.begin().await?;
+		let target = profiles::WaitSubscriptionTarget::run(run);
+		let join =
+			profiles::open_or_join_sign_in(tx.as_mut(), &self.profile, observed_generation, target)
+				.await?;
+		tx.commit().await?;
+		Ok(match join {
+			profiles::SignInHoldJoin::Opened(join) => Some(join.hold),
+			profiles::SignInHoldJoin::StaleGeneration { .. } => None,
+		})
+	}
+
+	/// Subscribe `run` to the hold for a missing API key.
+	pub async fn wait_for_api_key(
+		&self,
+		run: Uuid,
+		operation: Uuid,
+	) -> Result<aidash_domain::topology::work_queue::ProfileHoldRecord> {
+		let mut tx = self.begin().await?;
+		let target = profiles::WaitSubscriptionTarget::seat(run, operation);
+		let join =
+			profiles::open_or_join_api_key_hold(tx.as_mut(), &self.profile, "missing", target)
+				.await?;
+		tx.commit().await?;
+		Ok(join.hold)
+	}
+
+	/// Subscribe `run` to the outage of a used-up allowance without a reset time: a
+	/// seat, or a Run whose delegated `operation` is over.
+	pub async fn wait_for_allowance(
+		&self,
+		run: Uuid,
+		operation: Uuid,
+		delegated: bool,
+	) -> Result<aidash_domain::topology::work_queue::ProfileHoldRecord> {
+		let mut tx = self.begin().await?;
+		let target = if delegated {
+			profiles::WaitSubscriptionTarget::delegation(run, operation)
+		} else {
+			profiles::WaitSubscriptionTarget::seat(run, operation)
+		};
+		let join = profiles::open_or_join_allowance_outage(
+			tx.as_mut(),
+			&self.profile,
+			None,
+			"used up",
+			Some(run),
+			target,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(join.hold)
+	}
+
+	/// What the Run finds out about `hold` when it wakes.
+	pub async fn hold_state(
+		&self,
+		run: Uuid,
+		hold: &aidash_domain::topology::work_queue::ProfileHoldRecord,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatHoldState> {
+		let mut tx = self.begin().await?;
+		let state = profiles::run_hold(
+			tx.as_mut(),
+			&self.profile.tenant,
+			run,
+			hold.hold_id,
+			hold.hold_generation,
+			chrono::Utc::now(),
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(state)
+	}
+}
+
 /// Put the threshold of an activated Pilot Gate out of reach, so scaling and
 /// Breaker E2E fixtures with more than ten items can exercise bulk concurrency.
 /// It is no waiver: that needs an Intervention.
@@ -473,6 +685,7 @@ pub async fn stage_queue_correction(
 				progress.pending_notices.push(PendingItemNotice {
 					recipient: Some(name.clone()),
 					messages: vec![format!("Correct {item} for {name}")],
+					pieces: Vec::new(),
 				});
 			}
 		})

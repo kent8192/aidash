@@ -1708,6 +1708,66 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         self.assertIn("teams.rs:1:", errors[0])
 
 
+class ExternalAgentTokenTests(unittest.TestCase):
+    def test_reintroduced_tokens_and_placeholder_profiles_fail(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/bad_tokens.rs",
+            'const SIGN_IN_TOKEN: &str = "x";\n'
+            'const ALLOWANCE_TOKEN: &str = "y";\n'
+            'const DISCONNECT_TOKEN: &str = "z";\n'
+            'let a = "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED";\n'
+            'let b = "EXTERNAL_AGENT_UNKNOWN_DISCONNECT";\n',
+        )
+        tree.write(
+            "crates/aidash-domain/src/bad_profile.rs",
+            'let p = AcpProfileKey {\n\trequester: "requester".into(),\n\tharness: "external_agent".into(),\n};\n',
+        )
+        tree.write(
+            "server/src/clean.rs",
+            "// SIGN_IN_TOKEN and EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED removed (ADR 0252)\n"
+            'let kind = "EXTERNAL_AGENT_SIGN_IN";\n'
+            'let signal = ExternalAgentSignal::SignInRequired { profile, credential_generation: 1 };\n',
+        )
+        errors = static_checks.check_external_agent_tokens(tree.root)
+        self.assertEqual(len(errors), 6, errors)
+        for error in errors:
+            self.assertIn("ADR 0252", error)
+
+    def test_sign_in_read_from_a_failure_text_and_tuple_placeholders_fail(self):
+        for line in (
+            'if text.contains("EXTERNAL_AGENT_SIGN_IN") {}',
+            "if failure.starts_with(external_agent::SIGN_IN_REQUEST_KIND) {}",
+            'if job.error.as_deref()\n\t== "EXTERNAL_AGENT_SIGN_IN" {}',
+            'if error.code() != "EXTERNAL_AGENT_SIGN_IN" {}',
+            'if "EXTERNAL_AGENT_SIGN_IN" == failure {}',
+            'return Err(Error::External("EXTERNAL_AGENT_SIGN_IN: sign in again".into()));',
+            'let (requester, harness) = ("requester", "external_agent");',
+            'AcpProfileKey::new(tenant, "requester".to_owned(), "external_agent".to_owned())',
+        ):
+            with self.subTest(line=line):
+                tree = Tree()
+                self.addCleanup(tree.cleanup)
+                tree.write("server/src/bad.rs", line + "\n")
+                errors = static_checks.check_external_agent_tokens(tree.root)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertTrue(errors[0].startswith("server/src/bad.rs:1:"), errors[0])
+
+    def test_the_sign_in_request_kind_passes(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-domain/src/external_agent.rs",
+            'pub const SIGN_IN_REQUEST_KIND: &str = "EXTERNAL_AGENT_SIGN_IN";\n'
+            "if request.kind == SIGN_IN_REQUEST_KIND {}\n"
+            'matches!(kind, "QUESTION" | "EXTERNAL_AGENT_SIGN_IN")\n'
+            'Error::Conflict("EXTERNAL_AGENT_SIGN_IN_EXPIRED".into())\n'
+            'Error::Invalid("EXTERNAL_AGENT_SIGN_IN prompt is invalid".into())\n',
+        )
+        self.assertEqual(static_checks.check_external_agent_tokens(tree.root), [])
+
+
 class InterventionTests(unittest.TestCase):
     def test_only_run_transitions_and_card_delivery_can_write_their_own_state(self):
         tree = Tree()

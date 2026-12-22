@@ -1,5 +1,6 @@
 use super::super::Saved;
-use super::{OpenRequestKind, queue_members_in_doc};
+use super::{ItemParticipantStatus, OpenRequestKind, queue_members_in_doc};
+use aidash_domain::run_state::WaitResolverSummary;
 use aidash_domain::topology::journal::EndKind;
 use aidash_domain::topology::team::deadlock::{
 	ProgressOwner, WaitEdge, WaitGraph, WaitKind, WaitNode, affected_items, format_cycle,
@@ -213,6 +214,40 @@ pub(super) fn detect_runtime_cycles(state: &Saved) -> Vec<(String, BTreeSet<(Str
 		.collect()
 }
 
+/// Who moves a participant on whose Run ended before its prompt was sent: its
+/// account's hold (ADR 0252 §6), or after that the item's next dispatch. The ended
+/// Run must count neither as its owner nor as a lost one.
+fn recovery_owner(
+	state: &Saved,
+	queue: &str,
+	item: &str,
+	participant: &str,
+	status: ItemParticipantStatus,
+) -> Option<ProgressOwner> {
+	let held = state.state.queues.get(queue).and_then(|journal| {
+		let attempt = journal.state.items.get(item)?.attempts;
+		let seat = journal
+			.attempts
+			.get(item)?
+			.get(&attempt)?
+			.participants
+			.get(participant)?;
+		journal
+			.state
+			.profile_holds
+			.iter()
+			.find(|hold| seat.held_by_hold_ids.contains(&hold.hold_id))
+	});
+	match held {
+		Some(hold) => Some(ProgressOwner::Resolver(WaitResolverSummary::ProfileHold {
+			hold: hold.kind,
+		})),
+		None => {
+			(status == ItemParticipantStatus::RetryPending).then_some(ProgressOwner::WorkQueueWait)
+		}
+	}
+}
+
 /// Overlay journal obligations on the Run activity snapshot. A protected
 /// stop retains its work and asks even when normal scheduling has stopped.
 #[allow(dead_code)] // Phase 3 Card Writer / 30s reconcile sweep entry point (ADR 0227 §5).
@@ -326,7 +361,13 @@ pub(super) fn build_liveness_wait_graph(
 				let progress = if participant.status.is_terminal() {
 					ProgressOwner::Terminal
 				} else {
-					owner(participant.run)
+					match owner(participant.run) {
+						stop @ (ProgressOwner::HumanProtectedStop
+						| ProgressOwner::DeferredBusyRetry
+						| ProgressOwner::AwaitingRunEndConfirmation) => stop,
+						own => recovery_owner(state, queue, id, name, participant.status)
+							.unwrap_or(own),
+					}
 				};
 				graph.register_node(
 					WaitNode::ItemParticipant {
@@ -501,6 +542,131 @@ mod tests {
 		);
 	}
 
+	/// A held participant's Run has ended, so nothing reports an owner for it. Its
+	/// hold keeps the item out of the deadlock report until it is dispatched again.
+	#[test]
+	fn a_participant_that_waits_for_its_account_is_not_an_ownerless_wait() {
+		use aidash_domain::{
+			external_agent::{AcpProfileKey, Harness, ProfileHoldKind},
+			topology::{
+				journal::{AttemptParticipant, AttemptRecord, Queue},
+				work_queue::ProfileHoldRecord,
+			},
+		};
+		let mut state = saved();
+		let slot = queued_slots(&state.document).pop().unwrap();
+		let mut queue = WorkQueueRuntime::new("pages", None, slot);
+		let spec = serde_json::from_value(json!({
+			"item_id": "p1", "inputs": ["p1"], "instruction": "Read"
+		}))
+		.unwrap();
+		queue
+			.state
+			.enqueue_wave("reader", None, vec![spec])
+			.unwrap();
+		let (task, run) = (Uuid::new_v4(), Uuid::new_v4());
+		let attempt = queue.state.items["p1"].attempts;
+		let mut exec = ItemExecution::new("p1", attempt, BTreeSet::from(["reader".into()]));
+		exec.participants.insert(
+			"reader".into(),
+			ItemParticipant {
+				name: "reader".into(),
+				kind: ItemParticipantKind::Agent,
+				task,
+				run: Some(run),
+				status: ItemParticipantStatus::Waiting,
+				attempts: 1,
+				wait_reason: None,
+				role_prompt: None,
+				external_agent: None,
+			},
+		);
+		let hold = |kind| ProfileHoldRecord {
+			hold_id: Uuid::from_u128(7),
+			profile: AcpProfileKey::new("acme", "alice", Harness::ClaudeCode).unwrap(),
+			kind,
+			hold_generation: 1,
+			credential_generation: 1,
+			reason: "waiting for the account".into(),
+			resets_at: None,
+			expired: false,
+		};
+		let mut record = AttemptRecord::new(attempt, Uuid::new_v4());
+		record.participants.insert(
+			"reader".into(),
+			AttemptParticipant {
+				task,
+				run: Some(run),
+				status: ItemParticipantStatus::Waiting,
+				wait_reason: None,
+				held_by_hold_ids: BTreeSet::from([Uuid::from_u128(7)]),
+				reconciling: None,
+				ended: false,
+				waiting_for_reply: false,
+			},
+		);
+		state.state.queues.insert(
+			"pages".into(),
+			Queue {
+				executions: BTreeMap::new(),
+				attempts: BTreeMap::from([("p1".into(), BTreeMap::from([(attempt, record)]))]),
+				wave_waiters: BTreeMap::new(),
+				state: queue.state.clone(),
+				waiter: None,
+				capacity_waiting: false,
+				last_evaluated_at: None,
+				settled_trees: vec![],
+			},
+		);
+		queue.executions.insert("p1".into(), exec);
+		state.runtime.queues.insert("pages".into(), queue);
+		let node = WaitNode::ItemParticipant {
+			queue: "pages".into(),
+			item_id: "p1".into(),
+			participant: "reader".into(),
+		};
+		let check = |state: &Saved, expected: ProgressOwner| {
+			let graph = build_liveness_wait_graph(state, &BTreeMap::new());
+			assert_eq!(graph.owner(&node), Some(&expected));
+			assert!(graph.find_unresolvable_waits().is_empty());
+		};
+		// The owner keeps the kind: only a person ends a sign-in or a missing key,
+		// and an outage ends by itself.
+		for kind in [
+			ProfileHoldKind::SignIn,
+			ProfileHoldKind::ApiKey,
+			ProfileHoldKind::AllowanceOutage,
+		] {
+			state
+				.state
+				.queues
+				.get_mut("pages")
+				.unwrap()
+				.state
+				.profile_holds = vec![hold(kind)];
+			check(
+				&state,
+				ProgressOwner::Resolver(WaitResolverSummary::ProfileHold { hold: kind }),
+			);
+		}
+		// Released, and not dispatched again yet.
+		let journal = state.state.queues.get_mut("pages").unwrap();
+		journal.state.profile_holds.clear();
+		state
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.executions
+			.get_mut("p1")
+			.unwrap()
+			.participants
+			.get_mut("reader")
+			.unwrap()
+			.status = ItemParticipantStatus::RetryPending;
+		check(&state, ProgressOwner::WorkQueueWait);
+	}
+
 	#[test]
 	fn isolated_item_participant_reports_its_queue_until_the_run_has_an_owner() {
 		let mut state = saved();
@@ -519,6 +685,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 		queue.executions.insert("p1".into(), exec);
