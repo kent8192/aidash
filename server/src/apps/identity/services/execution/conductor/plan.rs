@@ -275,29 +275,34 @@ async fn read_team(tx: &mut dyn TransactionExecutor, subnode: Uuid) -> Result<Sa
 		.ok_or_else(|| Error::NotFound("Subnode Journal".into()))
 }
 
-/// Read execution from the Subnode. Stopping also waits for physical acknowledgements.
+/// How far the work of `team` is. Stopping also waits for physical acknowledgements.
+pub(super) fn execution_of(team: &Saved) -> Execution {
+	if !team.state.deferred_stops.is_empty() {
+		Execution::Stopping
+	} else if team.state.orphaned_by.is_some() {
+		// Orphaned Work failed the team; its other work is being stopped (ADR 0216).
+		Execution::Failed
+	} else if team.state.stopped.is_some() {
+		if team.is_stop_settled() {
+			Execution::Stopped
+		} else {
+			Execution::Stopping
+		}
+	} else if team.state.finished() && teams::is_settled(team) {
+		Execution::Finished
+	} else {
+		Execution::Running
+	}
+}
+
+/// Read execution from the Subnode.
 fn refresh(state: &mut State, teams: &Teams) {
 	for (id, entry) in &mut state.plan.entries {
 		let Some(stream) = state.subnodes.get(id) else {
 			continue;
 		};
 		let team = &teams[stream];
-		entry.execution = if !team.state.deferred_stops.is_empty() {
-			Execution::Stopping
-		} else if team.state.orphaned_by.is_some() {
-			// Orphaned Work failed the team; its other work is being stopped (ADR 0216).
-			Execution::Failed
-		} else if team.state.stopped.is_some() {
-			if team.is_stop_settled() {
-				Execution::Stopped
-			} else {
-				Execution::Stopping
-			}
-		} else if team.state.finished() && teams::is_settled(team) {
-			Execution::Finished
-		} else {
-			Execution::Running
-		};
+		entry.execution = execution_of(team);
 		entry.last_change_at = team.state.last_change_at.or(entry.started_at);
 	}
 }

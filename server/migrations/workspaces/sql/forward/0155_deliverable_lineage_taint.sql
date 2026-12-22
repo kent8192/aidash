@@ -34,6 +34,10 @@ CREATE INDEX workspace_deliverable_lineage_events_deliverable_idx
     ON public.workspace_deliverable_lineage_events (tenant, deliverable_id)
     WHERE deliverable_id IS NOT NULL;
 
+CREATE INDEX workspace_deliverable_lineage_events_space_file_idx
+    ON public.workspace_deliverable_lineage_events (tenant, (payload->>'space_id'), seq)
+    WHERE event_kind = 'binding' AND payload->>'stage' = 'space_file';
+
 ALTER TABLE public.workspace_deliverable_lineage_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.workspace_deliverable_lineage_events FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON public.workspace_deliverable_lineage_events AS PERMISSIVE FOR ALL TO PUBLIC

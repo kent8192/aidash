@@ -337,6 +337,7 @@ fn same_message_two_deliverables_taint_only_invalidated_output_and_ordinary_repl
 	graph
 		.record_binding(DeliverableBinding::DriveVersion {
 			deliverable_id: del_a,
+			published_by: attempt_a,
 			drive_id,
 			version: 3,
 			normalized_path: "reports/a.csv".into(),
@@ -346,6 +347,7 @@ fn same_message_two_deliverables_taint_only_invalidated_output_and_ordinary_repl
 	graph
 		.record_binding(DeliverableBinding::DriveVersion {
 			deliverable_id: del_b,
+			published_by: attempt_a,
 			drive_id,
 			version: 3,
 			normalized_path: "reports/b.csv".into(),

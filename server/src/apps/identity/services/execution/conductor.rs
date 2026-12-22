@@ -1658,7 +1658,7 @@ async fn decide(
 /// Its own team and those its Task Plan started count. The name alone does not
 /// choose between two of them that still work: a repeated call goes to the team
 /// that answered it first, and any other call is refused with the teams that
-/// share the name.
+/// share the name. A team works until the Task Plan calls it ended.
 async fn queue_team(access: &mut Access, run: &Run, queue: &str, key: &str) -> Result<Saved> {
 	let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
 	if !roots.contains(&run.thread_id) {
@@ -1681,6 +1681,7 @@ async fn queue_team(access: &mut Access, run: &Run, queue: &str, key: &str) -> R
 		state.runtime.stopped.is_none()
 			&& state.state.stopped.is_none()
 			&& !state.state.queues[queue].state.stopped
+			&& plan::execution_of(state) != aidash_domain::topology::task_plan::Execution::Finished
 	};
 	if found.iter().any(|(_, state)| works(state)) {
 		found.retain(|(_, state)| works(state));

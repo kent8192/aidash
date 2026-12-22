@@ -588,7 +588,9 @@ async fn start_locked(
 				next = observed.clone();
 				next_lower = lower.clone();
 			} else {
-				layer.space_ancestor_id = Some(current.id);
+				let ancestor = SpaceAncestor::current(tx, &current).await?;
+				layer.space_ancestor_id = Some(ancestor.id);
+				layer.space_ancestor_seq = ancestor.seq;
 				layer.base_version_id = bases::version_with(
 					blobs,
 					tx,
