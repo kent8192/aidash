@@ -1244,8 +1244,8 @@ async fn backpressure_retains_unaccepted_rows_and_sends_at_most_eight(repository
 		created: stream_created(),
 		first_sequence: 7,
 	};
-	let repo_port: Arc<dyn ActivationRepository> = Arc::clone(&repository);
-	let transport_port: Arc<dyn ActivationTransport> = Arc::clone(&transport);
+	let repo_port: Arc<dyn ActivationRepository> = repository.clone();
+	let transport_port: Arc<dyn ActivationTransport> = transport.clone();
 	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
 		async move |outside| publish(outside, repo_port, transport_port, Some(position)).await,
@@ -1556,8 +1556,8 @@ async fn sweep_busy_publish_receipt_preserves_the_epoch_and_drains_sibling_sends
 		created: stream_created(),
 		first_sequence: 7,
 	};
-	let repo_port: Arc<dyn ActivationRepository> = Arc::clone(&repository);
-	let transport_port: Arc<dyn ActivationTransport> = Arc::clone(&transport);
+	let repo_port: Arc<dyn ActivationRepository> = repository.clone();
+	let transport_port: Arc<dyn ActivationTransport> = transport.clone();
 	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
 		async move |outside| publish(outside, repo_port, transport_port, Some(position)).await,
@@ -1572,8 +1572,8 @@ async fn sweep_busy_publish_receipt_preserves_the_epoch_and_drains_sibling_sends
 	}
 	*repository.0.busy_obligation.lock().unwrap() = None;
 	*repository.0.publications.lock().unwrap() = vec![first];
-	let repo_port: Arc<dyn ActivationRepository> = Arc::clone(&repository);
-	let transport_port: Arc<dyn ActivationTransport> = Arc::clone(&transport);
+	let repo_port: Arc<dyn ActivationRepository> = repository.clone();
+	let transport_port: Arc<dyn ActivationTransport> = transport.clone();
 	let retry = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
 		async move |outside| publish(outside, repo_port, transport_port, Some(position)).await,

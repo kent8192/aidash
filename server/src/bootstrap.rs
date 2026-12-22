@@ -1083,6 +1083,7 @@ impl RuntimeTasks {
 		let sandbox = federation.sandbox.clone();
 		let mut shutdown = coordinator.subscribe();
 		let run_drains = worker_runtime.store.run_drains.clone();
+		let upload_releases = worker_runtime.store.capabilities.upload_releases();
 		let supervisor = tokio::spawn(async move {
 			let outcome = tasks
 				.run_with_shutdown(
@@ -1104,6 +1105,9 @@ impl RuntimeTasks {
 				.await
 				.map_err(|error| Error::Unavailable(error.to_string()));
 			await_runtime_drains(drain_slots, run_drains).await;
+			// The work drained above releases the uploads it abandons.
+			let _ = aidash_application::task_group::RunDrains::drain_and_advance(&upload_releases)
+				.await;
 			outcome
 		});
 		Ok(Self {

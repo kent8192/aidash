@@ -921,3 +921,47 @@ async fn cross_supervisor_child_chains_parent_disposal_hold_without_affecting_si
 	stop_sibling_tx.send_replace(true);
 	assert!(sibling.await.unwrap().is_some());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_drain_of_the_parent_waits_for_children_without_a_supervisor_of_their_own() {
+	struct SlowDrop(Arc<AtomicBool>);
+	impl Drop for SlowDrop {
+		fn drop(&mut self) {
+			std::thread::sleep(Duration::from_millis(100));
+			self.0.store(true, Ordering::SeqCst);
+		}
+	}
+
+	let supervisor = DrainSupervisor::new(1);
+	let started = Arc::new(tokio::sync::Barrier::new(3));
+	let dropped = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+	let work = |index: usize| {
+		let (guard, started) = (SlowDrop(Arc::clone(&dropped[index])), Arc::clone(&started));
+		async move {
+			let _guard = guard;
+			started.wait().await;
+			std::future::pending::<()>().await;
+		}
+	};
+	let (single, grouped) = (work(0), work(1));
+	let parent = try_spawn_independent_root(
+		|_| {},
+		CleanupOwner::AbortUnder(supervisor.clone()),
+		None,
+		move |outside| {
+			Box::pin(async move {
+				let _single = spawn_isolated(outside, single);
+				let mut group = TaskGroup::new();
+				group.spawn(outside, grouped);
+				group.join_next().await;
+			})
+		},
+	)
+	.unwrap();
+	started.wait().await;
+
+	drop(parent);
+	supervisor.abort_and_drain().await;
+
+	assert!(dropped.iter().all(|flag| flag.load(Ordering::SeqCst)));
+}

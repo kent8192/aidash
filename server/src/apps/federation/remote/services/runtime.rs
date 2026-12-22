@@ -18,6 +18,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+fn route_draining(_: aidash_application::task_group::DrainError) -> Error {
+	Error::Unavailable("the peer route lookup is stopping".into())
+}
+
 /// One part of a remote attachment: its bytes and where the next one starts.
 struct AttachmentPart {
 	filename: String,
@@ -396,14 +400,24 @@ impl Federation {
 			.await
 	}
 	/// The sender's way to `node`, or `Unauthorized` when it has none.
+	///
+	/// Callers send to several Nodes at once from one task, so each lookup runs
+	/// its transaction on a task of its own (ADR 0220, ADR 0234).
 	pub async fn route(&self, sender: &Sender, node: &str) -> Result<Route> {
-		self.store
-			.pool
-			.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
-				routes::route_to(tx, &self.config.deployment, sender, node, false).await
-			})
-			.await?
-			.ok_or_else(routes::unregistered)
+		let (runtime, sender, node) = (self.clone(), sender.clone(), node.to_owned());
+		crate::database::provider_io::try_isolated_task(async move {
+			let own = &runtime.config.deployment;
+			runtime
+				.store
+				.pool
+				.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
+					routes::route_to(tx, own, &sender, &node, false).await
+				})
+				.await
+		})
+		.await
+		.map_err(route_draining)??
+		.ok_or_else(routes::unregistered)
 	}
 	/// Delivery of an immutable durable obligation may outlive its sending Node.
 	pub(crate) async fn route_delivery(
@@ -415,14 +429,28 @@ impl Federation {
 		let target =
 			aidash_domain::nodes::NodeAddress::parse(node).map_err(|_| routes::unregistered())?;
 		let pool = if super::inbound::is_transaction_protocol(request) {
-			&self.store.control_pool
+			self.store.control_pool.clone()
 		} else {
-			&self.store.pool
+			self.store.pool.clone()
 		};
-		pool.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
-			routes::route_delivery(tx, &self.config.deployment, sender, &target, request).await
+		let (own, sender) = (self.config.deployment.clone(), sender.clone());
+		let (method, path) = (request.method.to_owned(), request.path.to_owned());
+		let body = request.body.to_vec();
+		// On a task of its own, as in `route`: a submission sends to every
+		// participant at once while its own transaction is open.
+		crate::database::provider_io::try_isolated_task(async move {
+			let request = aidash_application::federation::inbound::RequestDigest {
+				method: &method,
+				path: &path,
+				body: &body,
+			};
+			pool.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
+				routes::route_delivery(tx, &own, &sender, &target, &request).await
+			})
+			.await
 		})
-		.await?
+		.await
+		.map_err(route_draining)??
 		.ok_or_else(routes::unregistered)
 	}
 	/// Every Node the sender addresses.

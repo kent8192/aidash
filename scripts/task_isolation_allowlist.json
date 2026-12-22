@@ -32,7 +32,7 @@
       "kind": "mux",
       "count": 1,
       "stage": "permanent",
-      "reason": "Remote-Deployment HTTP preflight fan-out under SubmissionScope; children perform no local DB tx, provider, or Runner work and abort must synchronously drop SubmissionScope (ADR 0234)."
+      "reason": "Remote-Deployment HTTP preflight fan-out under SubmissionScope; each route lookup runs its DB tx on its own task (Federation::route_delivery), and abort must synchronously drop SubmissionScope (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/activation.rs",
@@ -201,6 +201,14 @@
       "count": 3,
       "stage": "permanent",
       "reason": "Pure bidirectional egress TCP tunnel pump and supervisor racing timers, reclaim, shutdown, and authority monitor; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/kubernetes.rs",
+      "site": "impl Kubernetes::observe_with_token",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure Kubernetes API reads that share one observation limit; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/nats/connection.rs",
@@ -536,7 +544,7 @@
       "kind": "mux",
       "count": 1,
       "stage": "permanent",
-      "reason": "Pure remote peer HTTP fan-out bounded to 25 Nodes; sibling DB reads run sequentially before peer_responses (ADR 0234)."
+      "reason": "Remote peer HTTP fan-out bounded to 25 Nodes; each route lookup runs its DB tx on its own task (Federation::route) (ADR 0234)."
     },
     {
       "path": "server/src/apps/workspaces/sse/services/broker.rs",
@@ -550,17 +558,9 @@
       "path": "server/src/apps/workspaces/sse/services/connection.rs",
       "site": "stream",
       "kind": "mux",
-      "count": 3,
-      "stage": "permanent",
-      "reason": "Pure SSE reader shutdown, delivery channel, and frame watch selects; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/workspaces/sse/services/connection.rs",
-      "site": "stream",
-      "kind": "raw-spawn",
       "count": 2,
       "stage": "permanent",
-      "reason": "SSE stream owns isolated reader and monitor child tasks cancelled on drop; no direct DB tx ownership (ADR 0234)."
+      "reason": "Pure SSE channel waits racing the close watch; the page reads and frame checks run on their own registered tasks (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap.rs",

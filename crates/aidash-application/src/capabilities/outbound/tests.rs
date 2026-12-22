@@ -30,6 +30,8 @@ struct State {
 	scopes: usize,
 	failures: Vec<String>,
 	load_state: Option<&'static str>,
+	/// How long an authority check waits for the database during the fetch.
+	check_wait: StdDuration,
 }
 fn temporary() -> Error {
 	Error::TemporaryDatabase(Box::new(std::io::Error::other("pool timed out")))
@@ -82,6 +84,7 @@ fn repository() -> Repository {
 		scopes: 0,
 		failures: vec![],
 		load_state: None,
+		check_wait: StdDuration::ZERO,
 	})))
 }
 impl Repository {
@@ -131,6 +134,8 @@ impl OutboundRepository for Repository {
 		}
 	}
 	async fn check_withdrawn(&self, _outside: &mut OutsideTx, record: &Record) -> Result<()> {
+		let wait = self.0.lock().unwrap().check_wait;
+		tokio::time::sleep(wait).await;
 		let mut scope = self.begin_scope(record)?;
 		let checked = async {
 			let current = scope.load(record.id).await?;
@@ -505,6 +510,22 @@ async fn withdrawn_authority_cancels_the_pending_channel_and_does_not_publish(
 	assert!(state.fetched);
 	assert!(!state.calls.contains(&"put".into()));
 	assert_eq!(state.scopes, 0);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_check_that_outlasts_the_time_limit_keeps_a_fetch_that_already_finished(
+	repository: Repository,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.fetch = Fetch::Slow;
+		state.check_wait = StdDuration::from_secs(100);
+	}
+	execute(&repository).await.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.record.state, "completed");
+	assert!(state.failures.is_empty());
 }
 
 #[rstest]

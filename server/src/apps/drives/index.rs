@@ -381,7 +381,21 @@ async fn run_plan(
 	plan: staging::Plan,
 ) -> Result<()> {
 	let staging::Plan { claim, missing } = plan;
-	let operation = async {
+	// A book can spend minutes on a Runner. Renew independently without
+	// holding a transaction open or cancelling a provider already in flight.
+	let renewal_store = store.clone();
+	let renewal_tenant = tenant.to_owned();
+	let renewal_claim = claim.clone();
+	let mut renewal = aidash_application::TaskGroup::<()>::new();
+	renewal.spawn(outside, async move {
+		loop {
+			tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+			if let Err(error) = renewal_claim.renew(&renewal_store, &renewal_tenant).await {
+				tracing::warn!(%error, "Drive index lease renewal failed");
+			}
+		}
+	});
+	let result = async {
 		let prepared = prepare_all(store, outside, tenant, &claim, missing, embedding).await?;
 		if let IndexWork::Personal(request) = work
 			&& !confirmed(store, outside, request, &claim, &prepared).await?
@@ -393,22 +407,10 @@ async fn run_plan(
 			publish(store, outside, request, &claim).await?;
 		}
 		Ok(())
-	};
-	// A book can spend minutes on a Runner. Renew independently without
-	// holding a transaction open or cancelling a provider already in flight.
-	let renewal_store = store.clone();
-	let renewal_tenant = tenant.to_owned();
-	let renewal_claim = claim.clone();
-	let renewal = aidash_application::spawn_isolated(outside, async move {
-		loop {
-			tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-			if let Err(error) = renewal_claim.renew(&renewal_store, &renewal_tenant).await {
-				tracing::warn!(%error, "Drive index lease renewal failed");
-			}
-		}
-	});
-	let result = operation.await;
-	drop(renewal);
+	}
+	.await;
+	// The release writes the row a renewal may still hold.
+	renewal.abort_and_join().await;
 	let released = claim.release(store, tenant).await;
 	result.and(released)
 }

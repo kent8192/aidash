@@ -1095,17 +1095,17 @@ mod tests {
 			}
 		}
 
-		let slow = std::pin::Pin::from(Box::new(async move {
+		type Search =
+			std::pin::Pin<Box<dyn std::future::Future<Output = Option<&'static str>> + Send>>;
+		let slow: Search = Box::pin(async move {
 			let _guard = NotifyOnDrop(Some(dropped_tx));
 			let _ = started_tx.send(());
 			std::future::pending::<Option<&'static str>>().await
-		})
-			as std::pin::Pin<Box<dyn std::future::Future<Output = Option<&'static str>> + Send>>);
-		let fast = std::pin::Pin::from(Box::new(async move {
+		});
+		let fast: Search = Box::pin(async move {
 			let _ = started_rx.await;
 			Some("found")
-		})
-			as std::pin::Pin<Box<dyn std::future::Future<Output = Option<&'static str>> + Send>>);
+		});
 		let outcome =
 			CrossCellCoordinator::search_cells(vec![slow, fast], (), |_, item| match item {
 				Some(found) => std::ops::ControlFlow::Break(found),

@@ -469,14 +469,6 @@ enum Release<'a> {
 	Abandoned(Option<&'a str>),
 }
 
-static UPLOAD_RELEASE_DRAIN: std::sync::LazyLock<
-	std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>,
-> = std::sync::LazyLock::new(|| {
-	std::sync::Arc::new(tokio::sync::Mutex::new(
-		aidash_application::task_group::DrainSupervisor::new(1),
-	))
-});
-
 impl Runtime {
 	fn schedule_release(
 		&self,
@@ -488,7 +480,7 @@ impl Runtime {
 		let runtime = self.clone();
 		if tokio::runtime::Handle::try_current().is_ok() {
 			let _ = crate::database::provider_io::spawn_detached_under(
-				std::sync::Arc::clone(&UPLOAD_RELEASE_DRAIN),
+				self.upload_releases(),
 				async move {
 					for _ in 0..40 {
 						let result = {

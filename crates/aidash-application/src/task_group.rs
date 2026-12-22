@@ -282,7 +282,10 @@ fn child_holds(
 	child_sup: Option<&DrainSupervisor>,
 ) -> (Option<drain::DisposalHold>, Option<drain::DisposalHold>) {
 	let Some(lease) = lease else {
-		return (None, None);
+		// The child has no lease of its own, so it shares its parent's: whoever
+		// drains the parent also waits for this child and its rollbacks.
+		let parent = drain::current_disposal_hold();
+		return (parent.clone(), parent);
 	};
 	let Some(child_sup) = child_sup else {
 		return (Some(lease.hold()), None);
@@ -409,7 +412,10 @@ where
 	let span = tracing::Span::current();
 	let cancel_signal = registered.cancel_signal;
 	let supervisor = registered.supervisor.clone();
-	let active_supervisor = supervisor.as_ref().map(|(sup, _)| sup.clone());
+	let active_supervisor = supervisor
+		.as_ref()
+		.map(|(sup, _)| sup.clone())
+		.or_else(drain::current_drain_supervisor);
 	let future = LeaseGuardFuture {
 		future: Box::pin(
 			drain::with_active_context(
@@ -438,7 +444,8 @@ where
 }
 
 /// Spawn an isolated child task while inheriting `tracing::Span::current()` and
-/// isolating `refusal_note`. The child gets no token; work that needs one uses
+/// isolating `refusal_note`. A supervisor that drains the caller waits for the
+/// child too. The child gets no token; work that needs one uses
 /// [`spawn_isolated_root`] or opens the task's own root.
 pub fn spawn_isolated<F>(outside: &mut OutsideTx, work: F) -> IsolatedHandle<F::Output>
 where
@@ -679,9 +686,11 @@ impl<T: 'static> TaskGroup<T> {
 		let registered = register_child(supervisor, policy)?;
 		let cancel_signal = registered.cancel_signal;
 		let supervisor = registered.supervisor.clone();
-		let active_supervisor = supervisor.as_ref().map(|(sup, _)| sup.clone());
-		let (hold, parent_hold) =
-			child_holds(registered.lease.as_ref(), active_supervisor.as_ref());
+		let own_supervisor = supervisor.as_ref().map(|(sup, _)| sup);
+		let (hold, parent_hold) = child_holds(registered.lease.as_ref(), own_supervisor);
+		let active_supervisor = own_supervisor
+			.cloned()
+			.or_else(drain::current_drain_supervisor);
 		let future = LeaseGuardFuture {
 			future: Box::pin(
 				drain::with_active_context(active_supervisor, hold, async move {

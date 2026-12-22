@@ -29,7 +29,8 @@ pub enum CancelPolicy {
 /// that deliver [`CancelSignal`] to the child closure.
 #[derive(Debug, Clone, Default)]
 pub enum CleanupOwner {
-	/// Abort on parent drop with no external drain handle.
+	/// Abort on parent drop. The child shares the parent's disposal hold, so a
+	/// supervisor that drains the parent waits for the child as well.
 	#[default]
 	None,
 	/// Register with `supervisor` and hard-abort on cancellation; the barrier

@@ -85,7 +85,7 @@ pub(crate) async fn list(
 		})
 	})
 	.await
-	.map_err(|_| Error::Unavailable("remote status lookup draining".into()))?
+	.map_err(|_| crate::Error::Unavailable("remote status lookup draining".into()))?
 	.map(|r| r.into_iter().map(Into::into).collect())
 	.map_err(Into::into)
 }

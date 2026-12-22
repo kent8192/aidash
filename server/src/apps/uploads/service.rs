@@ -446,13 +446,16 @@ fn start(store: &Store, tenant: &str, id: Uuid) -> Result<Waiting> {
 	let (done, waiting) = tokio::sync::watch::channel(None);
 	running.insert(id, (tenant.to_owned(), waiting.clone()));
 	drop(running);
+	// Owned by the task's closure from here, so a task that is refused or
+	// aborted before it starts leaves no entry behind for later requests.
+	let registered = Registered(id);
 	let store = store.clone();
 	let tenant = tenant.to_owned();
 	let _ = crate::database::provider_io::spawn_detached_root_under(
 		store.run_drains.service_slot("upload_assembly"),
 		move |outside| {
 			Box::pin(async move {
-				let _registered = Registered(id);
+				let _registered = registered;
 				let outcome = assemble_until_done(outside, store, tenant, id)
 					.await
 					.map_err(|error| {

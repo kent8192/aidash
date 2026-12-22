@@ -134,6 +134,9 @@ impl Watch<Delivery> for RunContext {
 	fn service(&self) -> &Service {
 		&self.base.service
 	}
+	fn drains(&self) -> Drains {
+		Watch::<Event>::drains(&self.base)
+	}
 	async fn idle_authority(&self) -> Result<()> {
 		self.base.authority(false).await
 	}
