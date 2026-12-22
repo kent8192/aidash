@@ -884,6 +884,18 @@ pub trait ExecutionTool: Send + Sync {
 		Ok(())
 	}
 	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value>;
+	/// The result an Agent reads for one of this tool's receipts. Every tool states it: an
+	/// old-form tool with [`AgentResult::from_untyped`], a tool that leaves Aidash with
+	/// [`AgentResult::from_transport`]. There is no default, so a new tool cannot reach the
+	/// old form without saying so.
+	///
+	/// [`AgentResult::from_untyped`]: aidash_domain::agent_result::AgentResult::from_untyped
+	/// [`AgentResult::from_transport`]: aidash_domain::agent_result::AgentResult::from_transport
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult;
 	fn mcp_rounds(&self) -> bool {
 		false
 	}

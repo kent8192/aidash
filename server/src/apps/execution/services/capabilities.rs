@@ -19,6 +19,12 @@ pub trait Tool: Send + Sync {
 	fn contract(&self) -> aidash_domain::tool::ToolContract;
 	fn replay_safe(&self) -> bool;
 	async fn invoke(&self, context: &ToolContext, input: Value, key: &str) -> Result<Value>;
+	/// See `ExecutionTool::agent_result`.
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult;
 }
 pub fn validate_config(value: &Value) -> Result<()> {
 	crate::bootstrap::registry_validation()
@@ -43,6 +49,13 @@ impl PluginTool {
 }
 #[async_trait]
 impl Tool for PluginTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		self.application().agent_result(receipt, replay_safe)
+	}
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		self.application().contract()
 	}
@@ -67,6 +80,13 @@ impl Tool for PluginTool {
 struct Builtin(aidash_application::tools::Builtin);
 #[async_trait]
 impl Tool for Builtin {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+	}
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		self.0.contract()
 	}

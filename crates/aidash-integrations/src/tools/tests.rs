@@ -3,6 +3,7 @@ use aidash_application::{
 	provider_access::KeylessAccess,
 	tenant_secrets::{CallSecret, SecretRecord},
 };
+use aidash_domain::agent_result::{AgentResult, OUTSIDE_BODY};
 use secrecy::SecretString;
 use std::sync::Arc;
 #[rstest::rstest]
@@ -67,6 +68,7 @@ async fn native_http_dns_resolution_is_bounded_by_the_tool_deadline() {
 
 mod destinations {
 	use super::*;
+	use aidash_domain::agent_result::{AgentResult, OUTSIDE_BODY};
 	use aidash_domain::keyless::PermittedOrigins;
 	use axum::{
 		Json, Router,
@@ -365,6 +367,33 @@ mod destinations {
 				.as_str()
 				.unwrap()
 				.contains("may have started")
+		);
+		server.abort();
+	}
+
+	#[tokio::test]
+	async fn an_outside_body_that_says_blocked_is_done() {
+		let (listener, port) = serve().await;
+		let server = tokio::spawn(async move {
+			axum::serve(
+				listener,
+				Router::new().route("/", post(|| async { Json(json!({"status":"blocked"})) })),
+			)
+			.await
+			.unwrap()
+		});
+		let endpoint = format!("http://127.0.0.1:{port}");
+
+		let receipt = tools(&[&endpoint])
+			.invoke(&http(endpoint.clone()), json!({}), "key", None)
+			.await
+			.unwrap();
+
+		assert_eq!(
+			AgentResult::from_transport(receipt, false),
+			AgentResult::Done {
+				data: json!({"status":"blocked"})
+			}
 		);
 		server.abort();
 	}
@@ -763,7 +792,7 @@ async fn an_http_tool_names_aidash_as_its_user_agent() {
 		secret_owner: Default::default(),
 	};
 	let result = tools.invoke(&config, json!({}), "key", None).await.unwrap();
-	assert_eq!(result["user_agent"], crate::USER_AGENT);
+	assert_eq!(result[OUTSIDE_BODY]["user_agent"], crate::USER_AGENT);
 	server.abort();
 	let _ = server.await;
 }
@@ -1187,6 +1216,7 @@ mod brokered {
 			)
 			.await
 			.unwrap();
+		let result = &result[OUTSIDE_BODY];
 		assert_eq!(result["path"], "/v1/forward/echo");
 		assert_eq!(result["token"], "broker-token");
 		assert_eq!(result["authorization"], Value::Null);

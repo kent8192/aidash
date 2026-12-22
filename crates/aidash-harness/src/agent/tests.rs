@@ -3242,6 +3242,13 @@ impl Advertised {
 }
 #[async_trait]
 impl ExecutionTool for Advertised {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+	}
 	fn specification(&self) -> ToolSpec {
 		self.specification.clone()
 	}
@@ -3259,6 +3266,13 @@ impl ExecutionTool for Advertised {
 struct SkillList;
 #[async_trait]
 impl ExecutionTool for SkillList {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
 			name: "skill_list".into(),
@@ -3288,6 +3302,13 @@ impl ExecutionTool for SkillList {
 struct RecordReader;
 #[async_trait]
 impl ExecutionTool for RecordReader {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
 			name: "renamed_reader".into(),
@@ -3308,6 +3329,13 @@ impl ExecutionTool for RecordReader {
 struct Observer;
 #[async_trait]
 impl ExecutionTool for Observer {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
 			name: "renamed_observer".into(),
@@ -5973,6 +6001,13 @@ impl Scripted {
 }
 #[async_trait]
 impl ExecutionTool for Scripted {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+	}
 	fn mcp_rounds(&self) -> bool {
 		self.mcp
 	}
@@ -7911,6 +7946,13 @@ struct RefusedEarlyRead {
 
 #[async_trait]
 impl ExecutionTool for RefusedEarlyRead {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+	}
 	fn specification(&self) -> ToolSpec {
 		self.tool.specification()
 	}

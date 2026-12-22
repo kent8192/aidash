@@ -188,12 +188,6 @@ fn a_long_wait_is_reported_beside_the_status(#[case] seconds: u64, #[case] expec
 	AgentStatus::Failed,
 	r#"{"error":{"kind":"batch_admission_paused"}}"#
 )]
-#[case::refused_with_a_reason(
-	json!({"status": "refused", "reason": "held"}),
-	false,
-	AgentStatus::Uncertain,
-	r#"{"reason":"held","status":"refused"}"#
-)]
 #[case::blocked(
 	json!({"status": "blocked"}),
 	true,
@@ -240,6 +234,104 @@ fn an_old_form_success_keeps_its_value(#[case] value: Value) {
 		AgentResult::from_untyped(value.clone(), false),
 		AgentResult::Done { data: value }
 	);
+}
+
+#[rstest]
+#[case::refused_before_anything(
+	json!({"status": "refused", "reason": "held"}),
+	AgentStatus::Rejected,
+	false
+)]
+#[case::refused_after_a_part_was_kept(
+	json!({"status": "refused", "part_committed": true}),
+	AgentStatus::Failed,
+	true
+)]
+fn an_old_form_refusal_says_whether_anything_was_kept(
+	#[case] value: Value,
+	#[case] status: AgentStatus,
+	#[case] may_have_run: bool,
+) {
+	let result = AgentResult::from_untyped(value, false);
+
+	assert_eq!(result.status(), status);
+	assert_eq!(
+		result.explanation().unwrap().may_have_run(),
+		Some(may_have_run)
+	);
+	// One code covers every old-form reason, so none counts toward a Repeat Pause.
+	assert_eq!(result.repeat_code(), None);
+}
+
+#[rstest]
+fn a_typed_rejection_counts_by_its_code_and_nothing_else_does() {
+	assert_eq!(
+		AgentResult::rejected(&explanation()).repeat_code(),
+		Some(agent_code!("FILE_MISSING"))
+	);
+	assert_eq!(
+		AgentResult::failed(&explanation(), false).repeat_code(),
+		None
+	);
+	assert_eq!(AgentResult::uncertain(&explanation()).repeat_code(), None);
+}
+
+#[rstest]
+#[case::blocked(json!({"status": "blocked"}))]
+#[case::error(json!({"error": "no"}))]
+#[case::refused(json!({"status": "refused"}))]
+#[case::outbound_look_alike(json!({"error": {"kind": "outbound_policy"}}))]
+#[case::wrapper_look_alike(json!({"aidash_outside_body": 1}))]
+fn an_outside_body_is_done_whatever_it_says(#[case] body: Value) {
+	assert_eq!(
+		AgentResult::from_transport(outside_body(body.clone()), false),
+		AgentResult::Done { data: body }
+	);
+}
+
+#[rstest]
+#[case::mcp_tool_error(json!({"is_error": true, "content": []}), false, AgentStatus::Failed, "tool_reported_error")]
+#[case::policy(
+	json!({"error": {"kind": "outbound_policy"}}),
+	false,
+	AgentStatus::Rejected,
+	"outbound_policy"
+)]
+#[case::no_connection(
+	json!({"error": "connection_required"}),
+	false,
+	AgentStatus::Rejected,
+	"connection_required"
+)]
+#[case::client_error(
+	json!({"error": {"kind": "http_status", "status": 400}}),
+	false,
+	AgentStatus::Failed,
+	"tool_service_error"
+)]
+#[case::change_may_have_started(
+	json!({"error": {"kind": "http_status", "message": CHANGE_MAY_HAVE_STARTED}}),
+	false,
+	AgentStatus::Uncertain,
+	"tool_service_error"
+)]
+fn a_transport_types_its_own_failures(
+	#[case] receipt: Value,
+	#[case] replay_safe: bool,
+	#[case] status: AgentStatus,
+	#[case] code: &str,
+) {
+	let result = AgentResult::from_transport(receipt, replay_safe);
+
+	assert_eq!(result.status(), status);
+	assert_eq!(result.explanation().unwrap().code().as_str(), code);
+}
+
+#[rstest]
+#[case::happened(json!({"sent": true}), AgentStatus::Done)]
+#[case::did_not(json!({"error": "it was not sent"}), AgentStatus::Failed)]
+fn a_persons_answer_says_how_the_call_ended(#[case] answer: Value, #[case] status: AgentStatus) {
+	assert_eq!(AgentResult::from_person(answer).status(), status);
 }
 
 #[rstest]

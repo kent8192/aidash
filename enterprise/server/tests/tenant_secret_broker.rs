@@ -709,6 +709,7 @@ async fn an_http_tool_call_carries_the_value_only_between_the_broker_and_upstrea
 		)
 		.await
 		.unwrap();
+	let result = &result[aidash_domain::agent_result::OUTSIDE_BODY];
 	assert_eq!(result["path"], "/v1/tools/invoke");
 	assert!(!result.to_string().contains(VALUE));
 

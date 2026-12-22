@@ -240,6 +240,13 @@ struct ProviderTool {
 }
 #[async_trait]
 impl ExecutionTool for ProviderTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		self.tool.agent_result(receipt, replay_safe)
+	}
 	fn connection_scopes(&self) -> Vec<String> {
 		self.connection_scopes.clone()
 	}

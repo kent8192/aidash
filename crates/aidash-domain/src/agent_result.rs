@@ -9,8 +9,10 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 mod explanation;
+mod person;
 mod recorded;
 mod statement;
+mod transport;
 mod untyped;
 
 pub use explanation::{AgentCode, Explain, Explanation, Means, Quote, QuoteAuthor, SameCall};
@@ -18,6 +20,8 @@ pub use recorded::Recorded;
 pub use statement::{
 	ActionName, Detail, FieldName, PathDetail, Statement, StaticText, ToolName, check_template,
 };
+pub use transport::{CHANGE_MAY_HAVE_STARTED, OUTSIDE_BODY, outside_body};
+pub use untyped::PART_COMMITTED;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -126,6 +130,20 @@ impl AgentResult {
 			Self::Rejected { .. } => AgentStatus::Rejected,
 			Self::Failed { .. } => AgentStatus::Failed,
 			Self::Uncertain { .. } => AgentStatus::Uncertain,
+		}
+	}
+
+	/// The code the repeat guard compares, when this result counts toward a Repeat Pause:
+	/// a typed `rejected` one. Failures and waits do not count.
+	pub fn repeat_code(&self) -> Option<AgentCode> {
+		match self {
+			Self::Rejected { error } => {
+				Some(error.code()).filter(|code| *code != untyped::UNTYPED_CODE)
+			}
+			Self::Done { .. }
+			| Self::Waiting { .. }
+			| Self::Failed { .. }
+			| Self::Uncertain { .. } => None,
 		}
 	}
 

@@ -14,6 +14,13 @@ struct CoreTool {
 }
 #[async_trait::async_trait]
 impl Tool for CoreTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+	}
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		self.contract.clone()
 	}

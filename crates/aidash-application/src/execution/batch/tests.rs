@@ -20,6 +20,13 @@ struct Fake {
 }
 #[async_trait]
 impl ExecutionTool for Fake {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+	}
 	fn specification(&self) -> ToolSpec {
 		unreachable!("planning never reads specifications")
 	}

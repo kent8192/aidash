@@ -6,6 +6,7 @@ use aidash_application::{
 	Error, Result, ports::tools::ToolTransport, provider_access::KeylessAccess,
 	tenant_secrets::CallSecret, tools::required,
 };
+use aidash_domain::agent_result::{CHANGE_MAY_HAVE_STARTED, outside_body};
 use aidash_domain::{keyless::Destination, tool::ToolConfig};
 use async_trait::async_trait;
 use rmcp::{
@@ -376,7 +377,7 @@ impl ToolTransport for HttpTools {
 					}
 					let mut error = json!({"kind":"http_status","status":status.as_u16(),"body":bounded_tool_body(&body)});
 					if unsafe_failure {
-						error["message"] = json!("The change may have started.");
+						error["message"] = json!(CHANGE_MAY_HAVE_STARTED);
 					}
 					return Ok(json!({"error":error}));
 				}
@@ -387,11 +388,12 @@ impl ToolTransport for HttpTools {
 						format!("HTTP tool returned {}", response.status()),
 					));
 				}
-				Ok(crate::response::json(response, 256_000)
-					.await
-					.unwrap_or_else(
-						|_| json!({"message":"The call succeeded but its result could not be read."}),
-					))
+				// The service's body goes under its own key, so nothing in it reads as
+				// Aidash's report of a failure (#2199).
+				Ok(crate::response::json(response, 256_000).await.map_or_else(
+					|_| json!({"message":"The call succeeded but its result could not be read."}),
+					outside_body,
+				))
 			}
 			ToolConfig::Mcp {
 				endpoint,
@@ -591,7 +593,7 @@ pub(crate) fn tool_service_failure(error: Error, replay_safe: bool) -> Result<Va
 			} else {
 				let mut detail = json!({"kind":"http_status","status":status,"body":body});
 				if status >= 500 {
-					detail["message"] = json!("The change may have started.");
+					detail["message"] = json!(CHANGE_MAY_HAVE_STARTED);
 				}
 				Ok(json!({"error":detail}))
 			}

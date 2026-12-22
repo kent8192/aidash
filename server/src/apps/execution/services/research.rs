@@ -110,6 +110,13 @@ impl ResearchTool {
 
 #[async_trait]
 impl Tool for ResearchTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+	}
 	fn specification(&self) -> ToolSpec {
 		aidash_application::research::specification()
 	}

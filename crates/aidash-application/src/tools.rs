@@ -368,6 +368,26 @@ impl Plugin {
 		self.contract().replay_safe()
 	}
 
+	/// A tool that leaves Aidash is read by what its transport knows; `echo` and a
+	/// delegation answer in Aidash's own fixed shape.
+	pub fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		match &self.config {
+			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } => {
+				aidash_domain::agent_result::AgentResult::from_transport(receipt, replay_safe)
+			}
+			ToolConfig::Native { operation, .. } if operation == "http_get" => {
+				aidash_domain::agent_result::AgentResult::from_transport(receipt, replay_safe)
+			}
+			ToolConfig::Native { .. } | ToolConfig::Agent { .. } => {
+				aidash_domain::agent_result::AgentResult::Done { data: receipt }
+			}
+		}
+	}
+
 	pub async fn invoke(
 		&self,
 		ctx: &ToolContext<'_>,

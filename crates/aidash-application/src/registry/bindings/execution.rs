@@ -142,6 +142,13 @@ struct BoundTool {
 }
 #[async_trait]
 impl ExecutionTool for BoundTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		self.inner.agent_result(receipt, replay_safe)
+	}
 	fn connection_scopes(&self) -> Vec<String> {
 		self.inner.connection_scopes()
 	}
@@ -370,6 +377,14 @@ struct ProviderOwnedTool {
 }
 #[async_trait]
 impl ExecutionTool for ProviderOwnedTool {
+	// Never called: the model provider runs these inside inference.
+	fn agent_result(
+		&self,
+		receipt: Value,
+		_replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::Done { data: receipt }
+	}
 	fn replay_safe(&self) -> bool {
 		false
 	}

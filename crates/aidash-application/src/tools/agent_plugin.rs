@@ -203,6 +203,13 @@ impl McpPluginTool {
 
 #[async_trait]
 impl ExecutionTool for McpPluginTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::from_transport(receipt, replay_safe)
+	}
 	fn mcp_rounds(&self) -> bool {
 		true
 	}
@@ -317,6 +324,13 @@ impl StdioPluginTool {
 
 #[async_trait]
 impl ExecutionTool for StdioPluginTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::from_transport(receipt, replay_safe)
+	}
 	fn specification(&self) -> ToolSpec {
 		pinned_specification(&self.tool)
 	}
