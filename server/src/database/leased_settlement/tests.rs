@@ -1062,3 +1062,39 @@ async fn a_slow_revocation_leaves_the_release_only_the_rest_of_the_budget() {
 		ReconciliationOutcome::DeferredForNextSweep { revoked: false, .. }
 	));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_deferred_release_is_swept_again_until_the_lease_expires() {
+	let fence = sample_fence(Uuid::now_v7(), 1);
+	let deferred = ReconciliationOutcome::DeferredForNextSweep {
+		fence,
+		revocation_key: "rev".into(),
+		revoked: true,
+	};
+
+	let passes = AtomicU32::new(0);
+	let settled = reconcile_until_expiry(Duration::from_secs(30), || {
+		let first = passes.fetch_add(1, Ordering::Relaxed) == 0;
+		let outcome = if first {
+			deferred.clone()
+		} else {
+			ReconciliationOutcome::Released { fence }
+		};
+		async move { Ok(outcome) }
+	})
+	.await
+	.unwrap();
+	assert_eq!(settled, ReconciliationOutcome::Released { fence });
+	assert_eq!(passes.load(Ordering::Relaxed), 2);
+
+	// A row that stays busy is given up when the lease ends, not before and not later.
+	let started = tokio::time::Instant::now();
+	let busy = reconcile_until_expiry(Duration::from_secs(2), || {
+		let outcome = deferred.clone();
+		async move { Ok(outcome) }
+	})
+	.await
+	.unwrap();
+	assert_eq!(busy, deferred);
+	assert_eq!(started.elapsed(), Duration::from_millis(1_500));
+}

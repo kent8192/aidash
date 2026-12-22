@@ -240,6 +240,36 @@ async fn transient_db_contention_retries_settlement_without_consuming_waits() {
 	assert_eq!(store_attempts.load(Ordering::SeqCst), 1);
 	assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
 
+	// A deferred result is saved again under the same claim instead of leaving
+	// the claim to lapse, which would count as a failed extraction.
+	let deferred = || StorageOutcome::DeferredRetainLease {
+		error: db_error("55P03", DatabaseErrorKind::Timeout, "row busy"),
+		outcome: CommitOutcome::ConfirmedRollback,
+		reason: RetentionReason::ResponseObtainedReceiptPending,
+	};
+	let mut saves = 0;
+	let outcome = store_until_expiry(chrono::Utc::now() + chrono::Duration::minutes(5), || {
+		saves += 1;
+		let outcome = if saves == 1 {
+			deferred()
+		} else {
+			StorageOutcome::Stored
+		};
+		async move { Ok(outcome) }
+	})
+	.await
+	.unwrap();
+	assert!(matches!(outcome, StorageOutcome::Stored));
+	assert_eq!(saves, 2);
+	// A claim about to end is not held on to.
+	let outcome = store_until_expiry(chrono::Utc::now(), || async { Ok(deferred()) })
+		.await
+		.unwrap();
+	assert!(matches!(
+		outcome,
+		StorageOutcome::DeferredRetainLease { .. }
+	));
+
 	// Genuine non-transient storage failure still records `storage_unavailable`.
 	let store_attempts = AtomicU32::new(0);
 	let fallback_calls = AtomicU32::new(0);

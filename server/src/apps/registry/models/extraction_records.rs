@@ -306,8 +306,10 @@ fn decode_claimed_until(value: &Value) -> Result<Option<chrono::DateTime<chrono:
 		.map_err(|_| Error::Invalid("invalid Reference Document extraction".into()))
 }
 
-/// Claim the next extraction no worker holds, across Tenants, for `lease`,
-/// bounding the row-lock wait to `deadline`.
+/// Take the next extraction no worker holds, across Tenants, for `lease`,
+/// bounding the row-lock wait to `deadline`. After [`Next::Lapsed`] the caller
+/// commits and asks again: a backlog of lapsed claims never shares, or rolls
+/// back with, one transaction.
 /// The caller's transaction is in a Deployment scope.
 ///
 /// An extraction whose last claim lapsed was not settled by the worker that
@@ -316,27 +318,6 @@ fn decode_claimed_until(value: &Value) -> Result<Option<chrono::DateTime<chrono:
 /// once, so a document that makes its worker fail is not extracted again and
 /// again without pause.
 pub(crate) async fn claim_with_deadline(
-	tx: &mut dyn TransactionExecutor,
-	deadline: &SettlementDeadline,
-	lease: chrono::Duration,
-) -> Result<Option<Claimed>> {
-	loop {
-		match claim_next(tx, deadline, lease).await? {
-			Next::Claimed(claimed) => return Ok(Some(claimed)),
-			Next::Lapsed => continue,
-			Next::None => return Ok(None),
-		}
-	}
-}
-
-enum Next {
-	Claimed(Claimed),
-	/// A lapsed claim was counted as a wait; look again.
-	Lapsed,
-	None,
-}
-
-async fn claim_next(
 	tx: &mut dyn TransactionExecutor,
 	deadline: &SettlementDeadline,
 	lease: chrono::Duration,
@@ -429,6 +410,13 @@ async fn claim_next(
 	let (sql, values) = update.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
 	Ok(Next::Claimed(claimed))
+}
+
+pub(crate) enum Next {
+	Claimed(Claimed),
+	/// A lapsed claim was counted as a wait; look again.
+	Lapsed,
+	None,
 }
 
 /// Count a lapsed claim as a wait: release it and try again after the next

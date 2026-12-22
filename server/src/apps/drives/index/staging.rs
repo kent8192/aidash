@@ -38,6 +38,7 @@ struct Pin {
 	state: String,
 }
 
+#[derive(Clone)]
 pub(super) struct Claim {
 	pub id: Uuid,
 	pub owner: paid::DriveOwner,
@@ -301,6 +302,7 @@ async fn now(tx: &mut dyn TransactionExecutor) -> Result<DateTime<Utc>> {
 }
 
 const LEASE: chrono::Duration = chrono::Duration::seconds(90);
+pub(super) const LEASE_TIME: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Caller holds the request or pending setting. Each takeover installs a
 /// fresh owner, including a retry of the same model and the same revision.

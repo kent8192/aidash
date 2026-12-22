@@ -510,6 +510,30 @@ where
 	}
 }
 
+/// How long a deferred result waits before it is saved again.
+const STORE_PAUSE: Duration = Duration::from_secs(1);
+
+/// Repeat `store` while contention defers it and the claim still stands. The
+/// claim's own token fences every try, so one whose commit reply was lost
+/// finds the row settled and stops.
+async fn store_until_expiry<Fut>(
+	claimed_until: chrono::DateTime<chrono::Utc>,
+	mut store: impl FnMut() -> Fut,
+) -> Result<StorageOutcome>
+where
+	Fut: Future<Output = Result<StorageOutcome>>,
+{
+	loop {
+		let outcome = store().await?;
+		if !matches!(outcome, StorageOutcome::DeferredRetainLease { .. })
+			|| chrono::Utc::now() + STORE_PAUSE >= claimed_until
+		{
+			return Ok(outcome);
+		}
+		tokio::time::sleep(STORE_PAUSE).await;
+	}
+}
+
 async fn release_claim_with<RevokeFn, RevokeFut, ReleaseFn, ReleaseFut>(
 	fence: AttemptFence,
 	revocation_key: String,
@@ -540,28 +564,31 @@ where
 async fn release_unexecuted_claim(store: &Store, claimed: &Claimed, dispatch_state: AttemptState) {
 	let fence = extraction_records::attempt_fence(claimed);
 	let revocation_key = extraction_records::revocation_key(claimed);
-	let outcome = release_claim_with(
-		fence,
-		revocation_key,
-		dispatch_state,
-		SETTLE_POLICY,
-		|deadline| async move {
-			store
-				.pool
-				.atomic(&MAINTENANCE, async |tx| {
-					extraction_records::revoke_never_dispatched(tx, &deadline, claimed).await
-				})
-				.await
-		},
-		|proof, deadline| async move {
-			store
-				.pool
-				.atomic(&MAINTENANCE, async |tx| {
-					extraction_records::release_fenced(tx, &deadline, claimed, &proof).await
-				})
-				.await
-		},
-	)
+	let lease = Duration::from_secs(LEASE_SECONDS.unsigned_abs());
+	let outcome = leased_settlement::reconcile_until_expiry(lease, || {
+		release_claim_with(
+			fence.clone(),
+			revocation_key.clone(),
+			dispatch_state,
+			SETTLE_POLICY,
+			move |deadline| async move {
+				store
+					.pool
+					.atomic(&MAINTENANCE, async |tx| {
+						extraction_records::revoke_never_dispatched(tx, &deadline, claimed).await
+					})
+					.await
+			},
+			move |proof, deadline| async move {
+				store
+					.pool
+					.atomic(&MAINTENANCE, async |tx| {
+						extraction_records::release_fenced(tx, &deadline, claimed, &proof).await
+					})
+					.await
+			},
+		)
+	})
 	.await;
 	match outcome {
 		Ok(
@@ -595,22 +622,26 @@ pub async fn work_once(
 	extract: impl AsyncFnOnce(&Claimed) -> Attempt,
 ) -> Result<bool> {
 	let lease = chrono::Duration::seconds(LEASE_SECONDS);
-	let Some(mut claimed) = leased_settlement::retry_settlement(
-		"refdoc_extract_claim",
-		SETTLE_POLICY,
-		|deadline| async move {
-			store
-				.pool
-				.atomic(&MAINTENANCE, async |tx| {
-					extraction_records::claim_with_deadline(tx, &deadline, lease).await
-				})
-				.await
-		},
-	)
-	.await
-	.map_err(SettlementError::into_error)?
-	else {
-		return Ok(false);
+	let mut claimed = loop {
+		let next = leased_settlement::retry_settlement(
+			"refdoc_extract_claim",
+			SETTLE_POLICY,
+			|deadline| async move {
+				store
+					.pool
+					.atomic(&MAINTENANCE, async |tx| {
+						extraction_records::claim_with_deadline(tx, &deadline, lease).await
+					})
+					.await
+			},
+		)
+		.await
+		.map_err(SettlementError::into_error)?;
+		match next {
+			extraction_records::Next::Claimed(claimed) => break claimed,
+			extraction_records::Next::Lapsed => {}
+			extraction_records::Next::None => return Ok(false),
+		}
 	};
 	let dispatch_state = AttemptState::ReservedNeverDispatched;
 	// Validate the Tenant scope before dispatching external extraction work so
@@ -618,7 +649,10 @@ pub async fn work_once(
 	let tenant = match TenancyScope::tenant(&claimed.tenant) {
 		Ok(scope) => scope,
 		Err(error) => {
-			release_unexecuted_claim(store, &claimed, dispatch_state).await;
+			let store = store.clone();
+			tokio::spawn(async move {
+				release_unexecuted_claim(&store, &claimed, dispatch_state).await;
+			});
 			return Err(error.into());
 		}
 	};
@@ -704,69 +738,74 @@ pub async fn work_once(
 	let prepared_ref = &prepared;
 	let claimed_ref = &claimed;
 	let tenant_ref = &tenant;
-	let outcome = store_settlement_with(
-		dispatch_state,
-		SETTLE_POLICY,
-		|deadline| async move {
-			store
-				.pool
-				.atomic(tenant_ref, async |tx| match prepared_ref {
-					PreparedSettlement::Ready {
-						size,
-						sha256,
-						bytes,
-						details,
-					} => {
-						extraction_records::ready_with_deadline(
-							tx,
-							&deadline,
-							claimed_ref,
-							*size,
+	// The result is kept, and saving it is tried again, for as long as the claim
+	// lasts. Letting go sooner would leave the claim to lapse, and that counts as
+	// a failed extraction (#2016).
+	let outcome = store_until_expiry(claimed.claimed_until, || {
+		store_settlement_with(
+			dispatch_state,
+			SETTLE_POLICY,
+			move |deadline| async move {
+				store
+					.pool
+					.atomic(tenant_ref, async |tx| match prepared_ref {
+						PreparedSettlement::Ready {
+							size,
 							sha256,
 							bytes,
 							details,
-						)
-						.await
-					}
-					PreparedSettlement::Failed(reason) => {
+						} => {
+							extraction_records::ready_with_deadline(
+								tx,
+								&deadline,
+								claimed_ref,
+								*size,
+								sha256,
+								bytes,
+								details,
+							)
+							.await
+						}
+						PreparedSettlement::Failed(reason) => {
+							extraction_records::unfinished_with_deadline(
+								tx,
+								&deadline,
+								claimed_ref,
+								reason,
+								false,
+							)
+							.await
+						}
+						PreparedSettlement::Retry(reason) => {
+							extraction_records::unfinished_with_deadline(
+								tx,
+								&deadline,
+								claimed_ref,
+								reason,
+								true,
+							)
+							.await
+						}
+					})
+					.await
+			},
+			move |deadline| async move {
+				store
+					.pool
+					.atomic(tenant_ref, async |tx| {
 						extraction_records::unfinished_with_deadline(
 							tx,
 							&deadline,
 							claimed_ref,
-							reason,
-							false,
-						)
-						.await
-					}
-					PreparedSettlement::Retry(reason) => {
-						extraction_records::unfinished_with_deadline(
-							tx,
-							&deadline,
-							claimed_ref,
-							reason,
+							"storage_unavailable",
 							true,
 						)
 						.await
-					}
-				})
-				.await
-		},
-		|deadline| async move {
-			store
-				.pool
-				.atomic(tenant_ref, async |tx| {
-					extraction_records::unfinished_with_deadline(
-						tx,
-						&deadline,
-						claimed_ref,
-						"storage_unavailable",
-						true,
-					)
+					})
 					.await
-				})
-				.await
-		},
-	)
+			},
+		)
+	})
 	.await?;
 	match outcome {
 		StorageOutcome::Stored

@@ -972,6 +972,89 @@ where
 	}
 }
 
+/// [`retry_settlement`] for attempts that first need work the short budget
+/// cannot cover, such as an authority check that asks another Node. Each
+/// attempt prepares anew, and only the time after its preparation counts.
+pub(crate) async fn retry_prepared<T, Prepared, Prepare, PrepareFut, Attempt, Fut>(
+	stage: &'static str,
+	policy: SettlementPolicy,
+	mut prepare: Prepare,
+	mut attempt: Attempt,
+) -> std::result::Result<T, SettlementError>
+where
+	Prepare: FnMut() -> PrepareFut,
+	PrepareFut: Future<Output = Result<Prepared>>,
+	Attempt: FnMut(Prepared, SettlementDeadline) -> Fut,
+	Fut: Future<Output = Result<T>>,
+{
+	let mut once = policy;
+	once.retry.max_attempts = 1;
+	let mut pause = policy.retry.first;
+	let mut attempts = 0_u32;
+	loop {
+		attempts = attempts.saturating_add(1);
+		let (error, outcome) = match prepare().await {
+			Ok(prepared) => {
+				let mut prepared = Some(prepared);
+				let started = tokio::time::Instant::now();
+				let settled = retry_settlement(stage, once, |deadline| {
+					let prepared = prepared
+						.take()
+						.expect("a single attempt takes its preparation once");
+					attempt(prepared, deadline)
+				})
+				.await;
+				once.retry.budget = once.retry.budget.saturating_sub(started.elapsed());
+				match settled {
+					Err(SettlementError::RetryExhausted { error, outcome, .. }) => (error, outcome),
+					other => return other,
+				}
+			}
+			Err(error) if super::retry::is_transient(&error) => {
+				(error, CommitOutcome::ConfirmedRollback)
+			}
+			Err(error) => return Err(SettlementError::NonRetryable { error, attempts }),
+		};
+		if attempts as usize >= policy.retry.max_attempts || once.retry.budget <= pause {
+			return Err(SettlementError::RetryExhausted {
+				error,
+				outcome,
+				attempts,
+			});
+		}
+		tokio::time::sleep(pause).await;
+		once.retry.budget -= pause;
+		pause = pause.saturating_mul(2).min(policy.retry.cap);
+	}
+}
+
+/// How often a holder returns to a release that contention deferred.
+const RECONCILE_PAUSE: Duration = Duration::from_millis(500);
+
+/// Repeat a deferred release until it settles or its lease has expired. The
+/// holder of an unexecuted attempt is the only one who can tell it from a
+/// working one, so it sweeps its own release instead of leaving the lease to
+/// expire (ADR 0233 §2.3). After a crash the lease still expires by itself.
+pub(crate) async fn reconcile_until_expiry<Pass, Fut>(
+	lease: Duration,
+	mut pass: Pass,
+) -> Result<ReconciliationOutcome>
+where
+	Pass: FnMut() -> Fut,
+	Fut: Future<Output = Result<ReconciliationOutcome>>,
+{
+	let until = tokio::time::Instant::now() + lease;
+	loop {
+		let outcome = pass().await?;
+		if !matches!(outcome, ReconciliationOutcome::DeferredForNextSweep { .. })
+			|| tokio::time::Instant::now() + RECONCILE_PAUSE >= until
+		{
+			return Ok(outcome);
+		}
+		tokio::time::sleep(RECONCILE_PAUSE).await;
+	}
+}
+
 fn take(refused: &std::sync::Mutex<Option<&'static str>>) -> Option<&'static str> {
 	refused
 		.lock()
