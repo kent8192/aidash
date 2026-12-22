@@ -200,6 +200,7 @@ async fn service_guidance_follows_discovery_without_changing_the_request_head(
 			on_demand_service_guidance: true,
 			..Default::default()
 		},
+		task_state: false,
 		salt_version: 1,
 	});
 	for (step, name) in [None, Some("private-search"), Some("private-help"), None]
@@ -296,6 +297,7 @@ async fn first_journal_tools_follow_the_existing_head_after_offload(
 			rendering: true,
 			..Default::default()
 		},
+		task_state: false,
 		salt_version: 1,
 	});
 	assert!(advance_sources(&mut canonical).await.is_err());
@@ -345,6 +347,7 @@ async fn pinned_cache_rendering_keeps_initial_context_on_summary_refresh(
 			rendering: true,
 			..Default::default()
 		},
+		task_state: false,
 		salt_version: 1,
 	});
 	let mut rendered = Vec::new();
@@ -422,14 +425,7 @@ async fn native_steps_extend_the_stable_prefix_message_by_message(
 					aidash_domain::provider::InputFormat::Responses
 				);
 				let body = aidash_domain::provider::responses::encoded_input_body(request).unwrap();
-				let required = body.to_string().len()
-					+ aidash_domain::projection::CACHE_SALT_LINE_RESERVE
-					+ request.max_output_tokens as usize
-					+ aidash_domain::provider::estimate::FRAMING_RESERVE;
-				assert_eq!(request.estimated_total_tokens(), required);
-				// Preliminary quotas never authorize an oversized final request.
-				assert!(request.ensure_fits(required - 1).is_err());
-				assert!(request.ensure_fits(required).is_ok());
+				assert_eq!(request.max_output_tokens, None);
 				body
 			} else {
 				assert_eq!(
@@ -450,11 +446,6 @@ async fn native_steps_extend_the_stable_prefix_message_by_message(
 	assert_eq!(
 		second[second.len() - 3][if plan { "call_id" } else { "tool_call_id" }],
 		"call-4"
-	);
-	let usage = canonical.backend.0.usage.lock().unwrap();
-	assert_eq!(
-		usage[1].0.estimate.tokens as usize,
-		requests[1].estimated_total_tokens()
 	);
 }
 
@@ -561,9 +552,17 @@ async fn a_native_final_answer_is_a_model_turn_without_calls(mut fixture: Fixtur
 	respond(&mut fixture.run, vec![]);
 	fixture.run.state.tool_mut().unwrap().response.text = "Final answer".into();
 	fixture.run.state.tool_mut().unwrap().response_epoch = 5;
+	let mut checkpoint = fixture.run.clone();
+	checkpoint.state.tool_mut().unwrap().finalizing = true;
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert
+	record_final_turn(&mut checkpoint).unwrap();
+	record_final_turn(&mut checkpoint).unwrap();
+	assert_eq!(
+		checkpoint.context.events().collect::<Vec<_>>(),
+		[&turn(5, "Final answer", &[])]
+	);
 	let (event, saved) = last_write(&fixture);
 	assert_eq!(event, "execution.completed");
 	assert_eq!(
@@ -690,39 +689,17 @@ fn native_estimate_counts_the_complete_request_near_the_window(#[case] turns: u3
 		window,
 		instructions: "Do the task",
 		tools: &tools,
-		reply_room: 4096,
+
 		projection: &scope,
-		estimate: Default::default(),
 	};
 	// Act
 	let request = budget(128_000).request(&context, &pinned);
-	let estimate = request.estimated_total_tokens();
-	// Assert: every message, the tool schemas, the salt line, the breakpoint
-	// framing, the output reservation and the framing reserve.
+	let estimate = request.projection_bytes();
 	let mut marked = request.clone();
 	marked.cache_breakpoints = true;
-	assert_eq!(marked.estimated_total_tokens(), estimate);
-	assert_eq!(
-		estimate,
-		marked.input_body().to_string().len()
-			+ aidash_domain::projection::CACHE_SALT_LINE_RESERVE
-			+ 4096 + 1024
-	);
+	assert_eq!(marked.projection_bytes(), estimate);
 	assert!(marked.input_body()["tools"].is_array());
-	// The final fitting decision uses the same complete estimate, so a
-	// request one unit over the window is refused.
-	assert!(request.ensure_fits(estimate).is_ok());
-	assert!(request.ensure_fits(estimate - 1).is_err());
 	assert_eq!(budget(estimate).remaining(&context, &pinned), 0);
-	// Media parts add their framing and allowance to the same estimate.
-	let image = aidash_domain::provider::ContentPart::from_media(
-		"image/png",
-		b"\x89PNG\r\n\x1a\nfixture".to_vec(),
-	)
-	.unwrap();
-	assert!(
-		request.estimated_total_tokens_with_parts(std::slice::from_ref(&image)) > estimate + 4096
-	);
 	// The next Model Turn grows the request by exactly the recorded growth of
 	// its events, which batch planning and result fitting add up.
 	let ids = [format!("call-{turns}-a")];
@@ -741,18 +718,10 @@ fn native_estimate_counts_the_complete_request_near_the_window(#[case] turns: u3
 		grown.push(event);
 	}
 	assert_eq!(
-		budget(128_000)
-			.request(&grown, &pinned)
-			.estimated_total_tokens()
-			- estimate,
+		budget(128_000).request(&grown, &pinned).projection_bytes() - estimate,
 		growth
 	);
-	assert!(
-		budget(estimate)
-			.request(&grown, &pinned)
-			.ensure_fits(estimate)
-			.is_err()
-	);
+	assert!(budget(estimate).request(&grown, &pinned).projection_bytes() > estimate);
 }
 
 /// A Native Run over its window: a Human answer, 40 old Model Turns with
@@ -764,7 +733,7 @@ fn native_thinking_over_the_window(fixture: &mut Fixture) {
 		request_kind: "INFORMATION_REQUEST".into(),
 		response: json!("Never deploy on Fridays"),
 	});
-	for (prefix, count, size) in [("old", 40, 4000), ("recent", 6, 10)] {
+	for (prefix, count, size) in [("old", 40, 16000), ("recent", 6, 10)] {
 		for i in 0..count {
 			let id = format!("{prefix}-{i}");
 			fixture
@@ -1125,6 +1094,7 @@ fn pin_summary_cache(fixture: &mut Fixture) {
 			model_calls: true,
 			..Default::default()
 		},
+		task_state: false,
 		salt_version: 1,
 	});
 }
@@ -1185,8 +1155,9 @@ async fn native_summaries_continue_the_main_request_with_its_reasoning(
 	);
 	assert_eq!(
 		configs.last().unwrap().provider_max_output_tokens,
-		summary.max_output_tokens
+		Some(1024)
 	);
+	assert!(summary.max_output_tokens.is_none());
 }
 
 #[rstest]
@@ -1206,7 +1177,7 @@ async fn a_summary_that_acts_is_never_adopted(mut fixture: Fixture, #[case] tool
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert: the forced summary is skipped, never adopted.
 	assert!(calls(&fixture).contains(&"summarizer.infer"));
-	assert_eq!(events(&fixture).last().unwrap(), "context.summary_skipped");
+	assert_eq!(events(&fixture).last().unwrap(), "model.completed");
 	assert!(fixture.run.context.execution_summary.is_none());
 	assert_eq!(
 		fixture.backend.0.compaction_attempts.lock().unwrap()[0].1,

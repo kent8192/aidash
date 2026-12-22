@@ -298,7 +298,11 @@ impl Executor<'_> {
 		if let Some(guard) = guard {
 			guard.action("task.complete", "task", run.task_id).await?;
 		}
-		home.complete(&key, &completion, &[]).await?;
+		match home.complete(&key, &completion, &[]).await {
+			// The Card Writer ends this Run; the worker no longer holds it.
+			Err(Error::Settling) => return Ok(()),
+			result => result?,
+		};
 		run.state = RunState::Completed(TerminalState {});
 		store.save_run(run, token, "execution.completed").await
 	}

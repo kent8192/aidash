@@ -1,5 +1,5 @@
 use super::*;
-use crate::topology::evidence::EvidenceRequirement;
+use crate::topology::{EvidenceSource, HandoffOperation, evidence::EvidenceRequirement};
 use serde_json::json;
 
 fn ext(id: &str) -> Value {
@@ -218,14 +218,15 @@ fn admission_refuses_incompatible_evidence_requirements_for_external_agent_queue
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
 
+	let book = crate::media::MediaSourceRef::drive("able-oak-abcd1234", "books/book.pdf").unwrap();
 	for req in [
 		EvidenceRequirement::IndependentReading {
-			source: "books/book.pdf".into(),
+			source: EvidenceSource::Bound(book.clone()),
 			page: 1,
 			participants: vec!["reader_a".into(), "reader_b".into()],
 		},
 		EvidenceRequirement::PageImage {
-			source: "books/book.pdf".into(),
+			source: EvidenceSource::Bound(book.clone()),
 			page: 1,
 			participant: "reader_b".into(),
 		},
@@ -240,7 +241,7 @@ fn admission_refuses_incompatible_evidence_requirements_for_external_agent_queue
 		EvidenceRequirement::Handoff {
 			from: "reader_b".into(),
 			to: "collector".into(),
-			operation: "ask".into(),
+			operation: HandoffOperation::Ask,
 		},
 	] {
 		let mut bad = doc.clone();
@@ -259,6 +260,22 @@ fn admission_refuses_incompatible_evidence_requirements_for_external_agent_queue
 			),
 			"replay must stay permissive for {req:?}"
 		);
+		// An item stored before the rule existed keeps running; a new one is refused.
+		let item = crate::topology::QueueItemSpec {
+			item_id: "p1".into(),
+			instruction: "Read page 1".into(),
+			inputs: vec![],
+			completion_criteria: None,
+			evidence_requirements: vec![req.clone()],
+		};
+		let queue = &doc.load_balancing[0];
+		let refused = |mode| {
+			queue
+				.validate_item_evidence(&doc, &item, mode)
+				.is_err_and(|error| error.contains("over ACP"))
+		};
+		assert!(refused(ValidationMode::Admission), "{req:?}");
+		assert!(!refused(ValidationMode::Replay), "{req:?}");
 	}
 
 	// An all-external queue cannot satisfy unattributed Command/ReadBack requirements.
@@ -291,4 +308,45 @@ fn admission_refuses_incompatible_evidence_requirements_for_external_agent_queue
 		&validate_for_replay(&all_ext_doc, &ALL_PARTICIPANTS),
 		"external_agent_evidence_incompatible"
 	));
+	// The host performs a read-back that names nobody.
+	let read_back = EvidenceRequirement::ReadBack {
+		path: "report.md".into(),
+		participant: None,
+	};
+	all_ext_doc.load_balancing[0].evidence_requirements = vec![read_back];
+	assert!(!has_code(
+		&validate(&all_ext_doc, &ALL_PARTICIPANTS),
+		"external_agent_evidence_incompatible"
+	));
+
+	// A mixed queue: an Agent that only the other feeder reaches does not help.
+	let mut routes = base.clone();
+	routes["participants"]
+		.as_array_mut()
+		.unwrap()
+		.push(agent_v("other_feeder"));
+	routes["threads"][1] = thread(
+		"t2",
+		&["other_feeder", "reader_b"],
+		&["other_feeder"],
+		&[],
+		&[("other_feeder", "reader_b")],
+		json!([]),
+	);
+	routes["entry_points"] = json!(["feeder", "other_feeder"]);
+	let command = vec![EvidenceRequirement::Command {
+		command: "lint".into(),
+		participant: None,
+	}];
+	for (document, refused) in [(&base, false), (&routes, true)] {
+		let mut doc: Topology = decode(&document.to_string()).unwrap();
+		doc.load_balancing[0].evidence_requirements = command.clone();
+		assert_eq!(
+			has_code(
+				&validate(&doc, &ALL_PARTICIPANTS),
+				"external_agent_evidence_incompatible"
+			),
+			refused
+		);
+	}
 }

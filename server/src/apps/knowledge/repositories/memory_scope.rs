@@ -151,6 +151,42 @@ impl Scope<'_, '_> {
 	pub(crate) fn reopened(&self) -> bool {
 		self.phases.as_ref().is_some_and(|phases| phases.reopened)
 	}
+	/// Store the facts of one part of a versioned source as Units, for a Duty that
+	/// keeps them. The caller has authorized the answers of all parts. Units stored
+	/// earlier would outlive an answer that is set aside, and a second answer could
+	/// not use its operation ID again.
+	pub(crate) async fn store_source_facts(
+		&mut self,
+		source: &Evidence,
+		part: usize,
+		facts: &[Content],
+	) -> Result<()> {
+		if !self.models.shadow_units() {
+			return Ok(());
+		}
+		let operation_id = crate::semantic::native_memory::request_id(
+			self.models.operation,
+			&format!("part:{part}"),
+		)?;
+		let changes = automatic_changes(operation_id, source, facts)?;
+		if changes.is_empty() {
+			return Ok(());
+		}
+		self.writing().await?;
+		repository::mutate_versioned(
+			self.lease,
+			&Mutation {
+				operation_id,
+				provider: self.models.provider.clone(),
+				bank: self.models.bank.clone(),
+				changes,
+			},
+			&self.models.policy.bounds,
+			self.models.managed_pin().ok_or(Error::Forbidden)?,
+		)
+		.await?;
+		Ok(())
+	}
 	async fn stamp(&mut self, bank: &Bank) -> Result<String> {
 		let bank_id = repository::bank_id(self.lease, bank, false)
 			.await?
@@ -263,7 +299,7 @@ impl Scope<'_, '_> {
 				.ok_or(Error::Forbidden)?;
 			let audience = match super::sharing::Reader::for_bank(self.lease, bank, &reader).await {
 				Ok(audience) => audience,
-				Err(Error::Forbidden) => return Ok(Vec::new()),
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return Ok(Vec::new()),
 				Err(error) => return Err(error.into()),
 			};
 			// A query that selected another Node reads that Node's shared
@@ -296,7 +332,8 @@ impl Scope<'_, '_> {
 			.await
 			{
 				Ok(()) => visible.push(unit),
-				Err(Error::Forbidden | Error::Conflict(_)) if !delivery => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_))
+					if !delivery => {}
 				Err(error) => return Err(error.into()),
 			}
 		}
@@ -626,7 +663,7 @@ impl MemoryScope for Scope<'_, '_> {
 		.await;
 		let units = match selected {
 			Ok(unit) => vec![unit],
-			Err(Error::Forbidden | Error::Conflict(_)) => vec![],
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => vec![],
 			Err(error) => return Err(error.into()),
 		};
 		// The requester and audience checks of every other snapshot (#1274).
@@ -808,6 +845,11 @@ impl MemoryScope for Scope<'_, '_> {
 		if self.models.provider.id == memory_defaults::MEMORY_ID
 			&& self.models.provider.version == memory_defaults::VERSION
 		{
+			// The answers of every part of a versioned source have to be authorized
+			// first. See `store_source_facts`.
+			if run.is_versioned_learning_source() {
+				return Ok(Vec::new());
+			}
 			let changes = automatic_changes(self.models.operation, run, content)?;
 			if !changes.is_empty() {
 				let mutation = Mutation {
@@ -816,13 +858,7 @@ impl MemoryScope for Scope<'_, '_> {
 					bank: bank.clone(),
 					changes,
 				};
-				if run.is_versioned_learning_source() {
-					let pin = self.models.managed_pin().ok_or(Error::Forbidden)?;
-					repository::mutate_versioned(self.lease, &mutation, bounds, pin).await?;
-				} else {
-					repository::mutate_origin(self.lease, &mutation, bounds, self.models.run)
-						.await?;
-				}
+				repository::mutate_origin(self.lease, &mutation, bounds, self.models.run).await?;
 			}
 			return Ok(Vec::new());
 		}

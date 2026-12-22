@@ -63,6 +63,8 @@ fn stale_response_requeues_media_and_restores_its_inference_marker() {
 				selection: serde_json::from_value(selection.clone()).unwrap(),
 				name: selection["expected_digest"].as_str().unwrap().into(),
 				audio: false,
+				unavailable: false,
+				format: None,
 			})),
 		});
 	}
@@ -134,7 +136,6 @@ fn selected_and_human_media_go_together_without_a_count_cap() {
 	let (parts, deferred) = super::choose_inference_media(
 		(0..8).map(|_| image()).collect(),
 		vec![image()],
-		128_000,
 		true,
 		&media_model(),
 	);
@@ -144,28 +145,28 @@ fn selected_and_human_media_go_together_without_a_count_cap() {
 
 #[rstest::rstest]
 
-fn human_media_takes_the_first_inference_when_selected_audio_exceeds_headroom() {
+fn human_and_selected_audio_share_a_compatible_route() {
 	let audio = || aidash_domain::provider::ContentPart::Audio {
 		format: "wav".into(),
 		bytes: vec![0; 1024 * 1024],
 	};
 	let (parts, deferred) =
-		super::choose_inference_media(vec![audio()], vec![audio()], 128_000, true, &media_model());
-	assert!(deferred);
-	assert_eq!(parts.len(), 1);
+		super::choose_inference_media(vec![audio()], vec![audio()], true, &media_model());
+	assert!(!deferred);
+	assert_eq!(parts.len(), 2);
 }
 
 #[rstest::rstest]
 
-fn text_only_batch_defers_selected_media_when_its_headroom_is_used() {
+fn text_only_batch_does_not_defer_media_for_local_estimates() {
 	let selected = aidash_domain::provider::ContentPart::Audio {
 		format: "wav".into(),
 		bytes: vec![0; 64 * 1024],
 	};
 	let (parts, deferred) =
-		super::choose_inference_media(vec![selected], Vec::new(), 2_048, true, &media_model());
-	assert!(deferred);
-	assert!(parts.is_empty());
+		super::choose_inference_media(vec![selected], Vec::new(), true, &media_model());
+	assert!(!deferred);
+	assert_eq!(parts.len(), 1);
 }
 
 #[rstest::rstest]
@@ -180,7 +181,7 @@ fn selected_media_waits_when_human_media_needs_another_route() {
 		bytes: vec![2],
 	};
 	let (parts, deferred) =
-		super::choose_inference_media(vec![selected], vec![human], 128_000, true, &media_model());
+		super::choose_inference_media(vec![selected], vec![human], true, &media_model());
 	assert!(deferred);
 	assert!(
 		matches!(parts.as_slice(), [aidash_domain::provider::ContentPart::Image {media_type, ..}] if media_type == "image/png")
@@ -199,34 +200,12 @@ fn selected_files_must_share_one_current_route() {
 		bytes: b"\xff\xd8\xffsecond".to_vec(),
 	};
 	let model = media_model();
-	assert!(super::check_model_media_headroom(128_000, vec![png.clone()], &model,).is_ok());
-	assert!(super::check_model_media_headroom(128_000, vec![jpeg.clone()], &model,).is_ok());
+	assert!(super::validate_selected_media(vec![png.clone()], &model,).is_ok());
+	assert!(super::validate_selected_media(vec![jpeg.clone()], &model,).is_ok());
 	assert!(matches!(
-		super::check_model_media_headroom(128_000, vec![png, jpeg], &model,),
+		super::validate_selected_media(vec![png, jpeg], &model,),
 		Err(Error::Invalid(message)) if message.contains("no current media route")
 	));
-}
-
-#[rstest::rstest]
-
-fn encoded_message_text_consumes_media_headroom() {
-	let text = "quoted \"text\" and newline\n".repeat(100);
-	let reservation = super::encoded_run_message_reservation(&[json!({
-		"seq":1,"sender":"human","content":text
-	})]);
-	assert!(reservation > text.len());
-	let image = aidash_domain::provider::ContentPart::Image {
-		media_type: "image/png".into(),
-		bytes: vec![1],
-	};
-	let headroom = 4_096 + reservation / 2;
-	assert!(
-		super::media_request_headroom(headroom, std::slice::from_ref(&image), &media_model(),)
-			.is_ok()
-	);
-	assert!(
-		super::media_request_headroom(headroom - reservation, &[image], &media_model(),).is_err()
-	);
 }
 
 #[rstest::rstest]
@@ -263,14 +242,11 @@ fn deferred_tool_transitions_keep_selected_media() {
 
 #[rstest::rstest]
 
-fn selected_audio_must_fit_the_model_context_before_tool_completion() {
+fn selected_audio_does_not_require_local_token_headroom() {
 	let mut bytes = vec![0_u8; 8 * 1024 * 1024];
 	bytes[..12].copy_from_slice(b"RIFF\0\0\0\0WAVE");
 	let part = aidash_domain::provider::ContentPart::from_media("audio/wav", bytes).unwrap();
-	assert!(matches!(
-		super::check_model_media_headroom(128_000, vec![part], &media_model(),),
-		Err(Error::Domain(aidash_domain::Error::Invalid(message))) if message.contains("context window")
-	));
+	super::validate_selected_media(vec![part], &media_model()).unwrap();
 }
 
 #[rstest::rstest]
@@ -1012,4 +988,25 @@ fn renamed_record_tool_retains_message_coverage_and_required_read_behavior() {
 	);
 	super::record_message_read_for(&mut context.message_read_coverage, &contract, &event);
 	assert!(super::referenced_message_read(&context, id));
+}
+
+#[test]
+fn zero_optional_message_quota_still_delivers_one_required_reference_per_step() {
+	let inputs = (1..=2)
+		.map(|seq| aidash_domain::run_input::RunInput {
+			seq,
+			sender: "human".into(),
+			content: "Read the attachment".into(),
+			idempotency_key: format!("message-{seq}"),
+			message_id: Some(Uuid::new_v4()),
+			reference_only: false,
+			is_data: false,
+		})
+		.collect::<Vec<_>>();
+	let first = super::run_message_page(&inputs, 0, 0, false).unwrap();
+	assert_eq!(first.entries, [(0, true)]);
+	assert!(first.has_more);
+	let next = super::run_message_page(&inputs, 1, 0, true).unwrap();
+	assert_eq!(next.entries, [(1, true)]);
+	assert!(!next.has_more);
 }

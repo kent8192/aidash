@@ -175,6 +175,9 @@ pub(crate) struct ConductedStart<'a> {
 	pub task_model: Option<aidash_domain::TaskModel>,
 	pub playbooks: StartPlaybooks<'a>,
 	pub scratch_space_id: Option<Uuid>,
+	/// The result of a closed Thread this one corrects.
+	pub correction: Option<&'a aidash_domain::deliverable::ClosedRootCorrectionRequest>,
+	pub share_intended: bool,
 }
 
 /// Start the Conductor and persist the requester, snapshots and Task Model in
@@ -191,7 +194,16 @@ pub(crate) async fn conducted(
 		task_model: explicit,
 		playbooks,
 		scratch_space_id,
+		correction,
+		share_intended,
 	} = start;
+	let mut requirements = json!({});
+	if let Some(request) = correction {
+		requirements[aidash_domain::deliverable::CLOSED_ROOT_CORRECTION] = json!(request);
+	}
+	if share_intended {
+		requirements[aidash_domain::memory::l0::SHARE_INTENDED_REQUIREMENT] = json!(true);
+	}
 	use aidash_application::registry::system::conductor;
 	use aidash_domain::threads::playbooks::{PlaybookUse, ThreadPlaybooks};
 	// The choice's shape is checked before anything is written: a Thread runs
@@ -250,6 +262,7 @@ pub(crate) async fn conducted(
 			title,
 			request,
 			node,
+			requirements,
 		)
 		.await?;
 		access.set_node(thread.node.clone());
@@ -559,6 +572,8 @@ async fn answer_request(
 	input: AnswerInput,
 ) -> Result<HumanRequest> {
 	let mut access = NativeAccess::begin(&f.store, identity).await?;
+	let mut wakes =
+		crate::apps::execution::repositories::external_agent_profiles::CardWakes::default();
 	let result = async {
 		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
@@ -582,10 +597,12 @@ async fn answer_request(
 			let AnswerInput::Human(response) = input else {
 				return Err(Error::Forbidden);
 			};
-			return f
+			let (answered, woken) = f
 				.store
 				.answer_in(access.tx.as_mut(), id, response, &identity.subject)
-				.await;
+				.await?;
+			wakes = woken;
+			return Ok(answered);
 		}
 		let run = access.run_for_interaction(request.run_id).await?;
 		if request.thread_id != run.thread_id {
@@ -615,22 +632,21 @@ async fn answer_request(
 						return Err(Error::Forbidden);
 					}
 				}
-				if request.kind == "CONFIRMATION"
-					&& serde_json::from_str::<Value>(&request.prompt)
-						.ok()
-						.and_then(|value| {
-							value
-								.get("kind")
-								.and_then(Value::as_str)
-								.map(|kind| kind == "external_agent_reconciliation")
-						})
-						.unwrap_or(false)
-				{
-					let _ = crate::apps::execution::repositories::external_agent_profiles::parse_reconciliation_choice(&response)?;
-				}
-				f.store
+				let (answered, woken) = f
+					.store
 					.answer_in(access.tx.as_mut(), id, response, &identity.subject)
-					.await
+					.await?;
+				wakes = woken;
+				if request.response.is_none() {
+					crate::apps::knowledge::services::memory_edit::confirmed(
+						&f.store,
+						&mut access,
+						&answered,
+						None,
+					)
+					.await?;
+				}
+				Ok(answered)
 			}
 			AnswerInput::Setting(answer) => {
 				answer_setting_locked(f, identity, &mut access, &run, request, answer).await
@@ -639,6 +655,7 @@ async fn answer_request(
 	}
 	.await;
 	let response = access.finish(result).await?;
+	wakes.deliver();
 	if response.kind == aidash_domain::setting_requests::KIND
 		&& let Ok(aidash_domain::setting_requests::Form::Secret { name, .. }) =
 			serde_json::from_str::<aidash_domain::setting_requests::Form>(&response.prompt)
@@ -647,38 +664,15 @@ async fn answer_request(
 			.response
 			.as_ref()
 			.is_some_and(|value| value.get("outcome").and_then(Value::as_str) == Some("saved"))
-		&& let Err(error) = crate::apps::execution::repositories::external_agent_profiles::re_evaluate_api_key_holds_for_secret(
-			&f.store,
-			&identity.tenant,
-			&name,
-			None,
-		)
-		.await
+		&& let Err(error) =
+			crate::apps::execution::repositories::external_agent_profiles::api_key_changed(
+				&f.store,
+				&identity.tenant,
+			)
+			.await
 	{
-		tracing::warn!(tenant = %identity.tenant, %name, %error, "failed to re-evaluate External Agent API key holds after setting request");
-	}
-	if response.kind == aidash_domain::external_agent::SIGN_IN_REQUEST_KIND
-		&& response.response == Some(json!({"done": false}))
-		&& let Ok(scope) = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)
-		&& let Ok(mut tx) = f.store.pool.begin(&scope).await
-	{
-		match crate::apps::execution::repositories::external_agent_profiles::resolve_sign_in_for_request(
-			tx.as_mut(),
-			&identity.tenant,
-			response.id,
-			false,
-		)
-		.await
-		{
-			Ok(_) => {
-				if let Err(error) = tx.commit().await {
-					tracing::warn!(request = %response.id, %error, "failed to commit declined External Agent sign-in resolution");
-				}
-			}
-			Err(error) => {
-				tracing::warn!(request = %response.id, %error, "failed to resolve declined External Agent sign-in holds");
-			}
-		}
+		// The hold checks its secret again within a minute anyway.
+		tracing::warn!(tenant = %identity.tenant, %name, %error, "failed to announce a new External Agent API key");
 	}
 	f.notify.notify_waiters();
 	Ok(response)
@@ -862,6 +856,53 @@ use reinhardt::query::ColumnRef;
 
 use reinhardt::query::SimpleExpr;
 
+/// The Run whose failed attempt a resume of `task` continues, with the policy
+/// revision under which the Run's own delegation chain held. Judged before the
+/// Goal's transaction takes its locks, because the chain is read in a scope of
+/// its own. It says nothing to the caller: whoever may not control the Run is
+/// refused later whatever this found.
+async fn resumable_run(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	task: Uuid,
+) -> Result<Option<(Uuid, Option<i64>)>> {
+	use crate::apps::execution::repositories::settlement as settlements;
+	let mut tx = f.store.pool.begin(&identity.tenancy()?).await?;
+	let settled = settlements::latest_for_task_in(tx.as_mut(), task).await?;
+	let Some(aidash_domain::settlement::SettlementOutcome::RunAttempt { run_id, .. }) =
+		settled.as_ref().map(|settled| settled.outcome())
+	else {
+		return Ok(None);
+	};
+	let run_id = *run_id;
+	let local: Option<RunMetadata> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(tx.as_mut())
+	.await?;
+	tx.commit().await?;
+	let Some(run) = local else {
+		return Ok(Some((run_id, None)));
+	};
+	let proven = match super::execution::proof_for_run(&f.store, &run).await {
+		Ok(Some(proof)) => {
+			let revision = proof.snapshot.revision;
+			proof.finish(Ok(())).await?;
+			Some(revision)
+		}
+		Ok(None) => None,
+		Err(error) => {
+			tracing::info!(run = %run_id, %error, "the authority of a Run to resume does not hold");
+			None
+		}
+	};
+	Ok(Some((run_id, proven)))
+}
+
 pub(crate) async fn task_goal(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -869,6 +910,10 @@ pub(crate) async fn task_goal(
 	change: Option<crate::apps::workspaces::repositories::goals::Change>,
 ) -> Result<crate::apps::workspaces::repositories::goals::Detail> {
 	use crate::apps::workspaces::repositories::goals;
+	let resumable = match &change {
+		Some(change) if change.resume => resumable_run(f, identity, id).await?,
+		_ => None,
+	};
 	let mut access = Access::begin(&f.store, identity).await?;
 	let changed = change.is_some();
 	let result = async {
@@ -880,40 +925,155 @@ pub(crate) async fn task_goal(
 		access.require(&thread, "thread.read").await?;
 		let resource = access.task_resource(&task).await?;
 		access.require(&resource, "task.read").await?;
-		if let Some(update) = change {
-			if update.resume {
-				let (_, run_id) =
-					goals::last_completion_message(&mut **access.tx, task.id, task.thread_id)
-						.await?;
-				let run = access.resource("run", run_id, resource.attributes.clone());
-				access.require(&run, "run.control").await?;
+		let Some(update) = change else {
+			let mut detail = goals::detail(&mut **access.tx, &task).await?;
+			if task.status == aidash_domain::TaskStatus::Failed
+				&& let Some(run) = settled_run(&mut access, id).await?
+			{
+				let run = access.resource("run", run, resource.attributes);
+				if access.decide_hint(&run, "run.control").await? {
+					detail.stopped = goals::resume::stopped_in(&mut **access.tx, id).await?;
+				}
 			}
-			goals::change(&mut **access.tx, &task, &identity.subject, update).await
-		} else {
-			goals::detail(&mut **access.tx, &task)
-				.await
-				.map(|detail| (detail, None))
-		}
+			return Ok((detail, None));
+		};
+		let authority = match resumable {
+			Some((run, proven)) => {
+				let resource = access.resource("run", run, resource.attributes.clone());
+				access.require(&resource, "run.control").await?;
+				let local = goals::locked_execution(&mut **access.tx, run)
+					.await?
+					.is_some();
+				Some(goals::RunAuthority {
+					run,
+					// Another Node proves the chain of the Run it executes with this
+					// Home before it restarts that Run.
+					current: !local || proven == Some(access.snapshot.revision),
+				})
+			}
+			None => None,
+		};
+		goals::change_under(
+			&mut **access.tx,
+			&task,
+			&identity.subject,
+			update,
+			authority,
+		)
+		.await
 	}
 	.await;
-	let (detail, remote) = access.finish(result).await?;
-	if let Some(remote) = remote {
-		use aidash_domain::federation::execution::admission::RemoteExecutionControl;
-		aidash_application::authorization::home::control(
-			&crate::bootstrap::home_execution_repository(
-				f,
-				super::identity::Actor::Subject(identity.clone()),
-			),
-			id,
-			remote.grant_id,
-			RemoteExecutionControl::ResumeGoal {
-				message_id: remote.message_id,
-			},
-		)
-		.await?;
+	let (detail, resend) = access.finish(result).await?;
+	if let Some(resend) = resend {
+		send_resume(f, identity, id, resend).await?;
 	}
 	if changed {
 		f.notify.notify_waiters();
 	}
 	Ok(detail)
+}
+
+/// Record that the person checked an outside effect nobody recorded, so the
+/// failed Task may go on (#1195, #1621). It takes the same authority as the
+/// resume it makes possible.
+pub(crate) async fn acknowledge_call(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	id: Uuid,
+	call: Uuid,
+	input: crate::apps::workspaces::repositories::goals::Acknowledge,
+) -> Result<crate::apps::workspaces::repositories::goals::Detail> {
+	use crate::apps::workspaces::repositories::goals;
+	let mut access = Access::begin(&f.store, identity).await?;
+	let result = async {
+		let task = goals::task(&mut **access.tx, id, true).await?;
+		let thread = access.thread(task.thread_id).await?;
+		access.context = thread.attributes.clone();
+		access.require(&thread, "thread.read").await?;
+		let resource = access.task_resource(&task).await?;
+		access.require(&resource, "task.read").await?;
+		let run = settled_run(&mut access, id)
+			.await?
+			.ok_or_else(|| Error::Conflict("Task has no settled attempt".into()))?;
+		let run = access.resource("run", run, resource.attributes);
+		access.require(&run, "run.control").await?;
+		goals::resume::acknowledge_in(
+			&mut **access.tx,
+			&identity.tenant,
+			&task,
+			&identity.subject,
+			call,
+			&input,
+		)
+		.await?;
+		let mut detail = goals::detail(&mut **access.tx, &task).await?;
+		detail.stopped = goals::resume::stopped_in(&mut **access.tx, id).await?;
+		Ok(detail)
+	}
+	.await;
+	access.finish(result).await
+}
+
+/// The Run whose attempt `task` last ended on.
+async fn settled_run(access: &mut Access, task: Uuid) -> Result<Option<Uuid>> {
+	use aidash_domain::settlement::SettlementOutcome;
+	let settled = crate::apps::execution::repositories::settlement::latest_for_task_in(
+		&mut **access.tx,
+		task,
+	)
+	.await?;
+	Ok(settled.and_then(|settled| match settled.outcome() {
+		SettlementOutcome::RunAttempt { run_id, .. } => Some(*run_id),
+		_ => None,
+	}))
+}
+
+/// Tell the executing Node to go on. The Home keeps the resume until then: an
+/// answer that got lost is repeated by the next request, and a refusal ends the
+/// Task again as it was, because no attempt started.
+async fn send_resume(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	task: Uuid,
+	resend: crate::apps::workspaces::repositories::goals::Resend,
+) -> Result<()> {
+	use aidash_domain::federation::execution::admission::RemoteExecutionControl;
+	let resume = resend.resume;
+	let sent = aidash_application::authorization::home::control(
+		&crate::bootstrap::home_execution_repository(
+			f,
+			super::identity::Actor::Subject(identity.clone()),
+		),
+		task,
+		resend.grant_id,
+		RemoteExecutionControl::ResumeSettlement {
+			settlement_id: resume.settlement_id,
+			operation_id: resume.operation_id,
+			acknowledged: resume.acknowledged.clone(),
+			goal_rewritten: resume.goal_rewritten,
+		},
+	)
+	.await;
+	let Err(error) = sent else {
+		return Ok(());
+	};
+	if error.is_forbidden()
+		|| matches!(
+			error,
+			aidash_application::Error::Conflict(_)
+				| aidash_application::Error::Invalid(_)
+				| aidash_application::Error::NotFound(_)
+		) {
+		let mut tx = f.store.pool.begin(&identity.tenancy()?).await?;
+		crate::apps::workspaces::repositories::goals::resume::withdraw_in(
+			tx.as_mut(),
+			&identity.tenant,
+			task,
+			&resume,
+		)
+		.await?;
+		tx.commit().await?;
+		f.notify.notify_waiters();
+	}
+	Err(error.into())
 }

@@ -40,6 +40,7 @@ import { collaborationCopy } from "./copy";
 import { threadCopy } from "./thread-copy";
 import { senderLabel } from "./model";
 import { DeliverableCorrection } from "./deliverable-correction";
+import { PromoteEpisodeButton } from "../memory-promotion";
 import {
   mergeMessagePages,
   attachmentWarningKey,
@@ -628,6 +629,17 @@ function ConversationFeed({
                               (version) => version.paths.length > 0,
                             )}
                           />
+                          {data.access.kind === "subject" && (
+                            <div className="pt-1">
+                              <PromoteEpisodeButton
+                                thread={thread}
+                                source={{
+                                  kind: "deliverable",
+                                  message_id: message.id,
+                                }}
+                              />
+                            </div>
+                          )}
                         </div>
                       )}
                       {entry.citations && entry.citations.length > 0 && (

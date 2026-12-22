@@ -279,8 +279,11 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		current_concurrency: 1,
 		max_concurrency: Some(2),
 		circuit_broken: false,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: None,
+		profile_holds: Vec::new(),
 		items: vec![
 			ManifestEntry {
 				wave_name: Some("Pages".into()),
@@ -380,8 +383,11 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		current_concurrency: 2,
 		max_concurrency: Some(2),
 		circuit_broken: false,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: None,
+		profile_holds: Vec::new(),
 		items: vec![
 			ManifestEntry {
 				wave_name: Some("Pages".into()),
@@ -750,6 +756,8 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 		current_concurrency: 1,
 		max_concurrency: Some(1),
 		circuit_broken: true,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: Some(aidash_domain::topology::work_queue::SharedOutageHold {
 			dependency_scope: "acp:alice:claude_code".into(),
@@ -757,6 +765,7 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 			reset_at: None,
 			metered_fallback_forbidden: true,
 		}),
+		profile_holds: Vec::new(),
 		items: vec![ManifestEntry {
 			wave_name: None,
 			attempts: 2,
@@ -1024,8 +1033,11 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 		current_concurrency: 1,
 		max_concurrency: Some(2),
 		circuit_broken: false,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: None,
+		profile_holds: Vec::new(),
 		items: vec![ManifestEntry {
 			wave_name: Some("Wave 1".into()),
 			attempts: 1,
@@ -1088,8 +1100,11 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 		current_concurrency: 0,
 		max_concurrency: Some(2),
 		circuit_broken: false,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: None,
+		profile_holds: Vec::new(),
 		items: vec![ManifestEntry {
 			wave_name: Some("Wave 2".into()),
 			attempts: 0,
@@ -1395,8 +1410,11 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		current_concurrency: 0,
 		max_concurrency: Some(2),
 		circuit_broken: false,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: None,
+		profile_holds: Vec::new(),
 		items: vec![
 			ManifestEntry {
 				wave_name: Some("Pages".into()),
@@ -2058,8 +2076,11 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		current_concurrency: 0,
 		max_concurrency: Some(2),
 		circuit_broken: false,
+		breaker_hold: None,
+		pilot: None,
 		sign_in_hold: None,
 		outage_hold: None,
+		profile_holds: Vec::new(),
 		items: vec![ManifestEntry {
 			wave_name: Some("Pages".into()),
 			attempts: 1,

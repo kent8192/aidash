@@ -377,6 +377,48 @@ pub enum TurnError {
 	Protocol(ErrorCode),
 }
 
+/// Reasons that state a fact only this process or its host can observe. An
+/// adapter that sends one of them proves nothing, so it stays a protocol error.
+const HOST_REASONS: &[&str] = &[
+	"unsupported_protocol",
+	"restoration_unsupported",
+	"history_unsupported",
+	"model_unavailable",
+	"model_unconfirmed",
+	"authentication_unavailable",
+	"interactive_authentication_required",
+	"cancelled",
+	"cancelled_before_prompt",
+	"disconnected",
+	"timed_out",
+	"protocol_error",
+	"api_key_required",
+];
+
+impl TurnError {
+	/// The stable reason recorded in the job reply.
+	pub fn reason(&self) -> &str {
+		match self {
+			Self::UnsupportedVersion(_) => "unsupported_protocol",
+			Self::RestorationUnsupported => "restoration_unsupported",
+			Self::HistoryUnsupported => "history_unsupported",
+			Self::ModelUnavailable => "model_unavailable",
+			Self::ModelUnconfirmed => "model_unconfirmed",
+			Self::AuthenticationRequired => "authentication_required",
+			Self::AllowanceExhausted { .. } => "allowance_exhausted",
+			Self::RateLimited { .. } => "rate_limited",
+			Self::ApiKeyRejected => "api_key_rejected",
+			Self::AdapterReason { reason, .. } => reason,
+			Self::AuthenticationUnavailable => "authentication_unavailable",
+			Self::InteractiveAuthenticationRequired => "interactive_authentication_required",
+			Self::CancelledBeforePrompt => "cancelled_before_prompt",
+			Self::Disconnected => "disconnected",
+			Self::TimedOut => "timed_out",
+			Self::Protocol(_) => "protocol_error",
+		}
+	}
+}
+
 fn extract_resets_at_unix(data: &serde_json::Value) -> Option<i64> {
 	data["rateLimit"]["resetsAt"]
 		.as_i64()
@@ -395,6 +437,7 @@ fn extract_retry_after_secs(data: &serde_json::Value) -> Option<u64> {
 
 fn is_valid_adapter_reason(reason: &str) -> bool {
 	!reason.is_empty()
+		&& !HOST_REASONS.contains(&reason)
 		&& reason.len() <= 64
 		&& reason
 			.bytes()
@@ -431,8 +474,10 @@ fn classify_error_data(data: &serde_json::Value) -> Option<TurnError> {
 	}
 	if reason == Some("rate_limited")
 		|| error_kind == Some("rate_limited")
+		|| error_kind == Some("rate_limit")
 		|| http_status == Some(429)
-		|| (error_kind == Some("rate_limit") && retry_after_secs.is_some())
+		// A provider that says when to come back asks for back-off (ADR 0193).
+		|| http_status == Some(503) && retry_after_secs.is_some()
 	{
 		return Some(TurnError::RateLimited { retry_after_secs });
 	}
@@ -443,7 +488,11 @@ fn classify_error_data(data: &serde_json::Value) -> Option<TurnError> {
 			retry_after_secs,
 		});
 	}
-	None
+	(http_status == Some(503)).then(|| TurnError::AdapterReason {
+		reason: "service_unavailable".into(),
+		resets_at_unix,
+		retry_after_secs: None,
+	})
 }
 
 impl From<agent_client_protocol::Error> for TurnError {

@@ -1,5 +1,5 @@
 //! Reinhardt ORM models for Profile Coordinator state, durable wait
-//! subscriptions, and ACP AIMD signals (ADR 0238).
+//! subscriptions, and ACP AIMD signals (ADR 0252).
 
 use chrono::{DateTime, Utc};
 use reinhardt::{db::associations::ForeignKeyField, db::orm::Json, model};
@@ -24,6 +24,9 @@ pub struct ExternalAgentProfile {
 	pub credential_generation: i64,
 	#[field]
 	pub state: Json<Value>,
+	/// When a hold in `state` must be looked at again; null without a hold.
+	#[field(null = true)]
+	pub due_at: Option<DateTime<Utc>>,
 	#[field]
 	pub updated_at: DateTime<Utc>,
 }
@@ -55,6 +58,9 @@ pub struct ExternalAgentProfileWait {
 	pub attempt: Option<i32>,
 	#[field(field_type = "text", null = true)]
 	pub participant: Option<String>,
+	/// The refused Operation of a Run that waits on its own.
+	#[field(null = true)]
+	pub operation_id: Option<Uuid>,
 	#[field(field_type = "text")]
 	pub status: String,
 	#[field(null = true)]
@@ -85,8 +91,9 @@ pub struct ExternalAgentAimdSignal {
 	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
 	#[field(field_type = "text")]
 	pub kind: String,
+	/// Until when the harness asked to wait, when it said how long.
 	#[field(null = true)]
-	pub retry_after_ms: Option<i64>,
+	pub retry_after_until: Option<DateTime<Utc>>,
 	#[field]
 	pub observed_at: DateTime<Utc>,
 }

@@ -355,6 +355,7 @@ fn delivered_evidence_leaves_out_offloaded_items() {
 fn run_start_memory_is_projected_as_data() {
 	let context = context(vec![ContextEvent::MemoryRecall {
 		sources: vec![],
+		documents: vec![],
 		content: Some(json!({"facts":["prior fact"]})),
 		legacy_unavailable: Default::default(),
 	}]);
@@ -897,7 +898,7 @@ fn request(native: NativeContext, breakpoints: bool) -> crate::provider::ModelRe
 	crate::provider::ModelRequest {
 		instructions: "Do the task".into(),
 		context: crate::provider::ModelContext::Native(native),
-		max_output_tokens: 100,
+		max_output_tokens: Some(100),
 		cache_breakpoints: breakpoints,
 		..Default::default()
 	}
@@ -1213,14 +1214,14 @@ fn responses_reasoning_items_lead_their_turn_and_stay_off_chat() {
 	assert_eq!(input[2]["role"], "assistant");
 	assert_eq!(input[3]["type"], "function_call");
 	assert!(!request.input_body().to_string().contains("enc-1"));
-	// The request estimate counts the replayed items.
+	// The projection includes the replayed items.
 	let mut without = request.clone();
 	if let crate::provider::ModelContext::Native(native) = &mut without.context
 		&& let NativeMessage::Assistant { reasoning, .. } = &mut native.history[0]
 	{
 		*reasoning = None;
 	}
-	assert!(request.byte_estimate().basis > without.byte_estimate().basis + 60);
+	assert!(request.projection_bytes() > without.projection_bytes() + 60);
 }
 
 /// Contexts recorded before #942 have no reasoning field and still load;
@@ -1606,16 +1607,17 @@ fn page_images_replay_at_their_tool_result_in_all_transports() {
 	*media = Some(Box::new(MediaReference {
 		selection: ModelMedia::PageImage(PageImageSelection {
 			visual: None,
-			thread_attachment: None,
 			page_image: "a".repeat(64),
 			page: 12,
-			source_path: "books/x.pdf".into(),
+			origin: crate::media::PageImageOrigin::Reference {
+				path: "books/x.pdf".into(),
+			},
 			source_digest: "b".repeat(64),
-			drive_entry: None,
-			reference_document: None,
 		}),
 		name: "Page 12 of books/x.pdf".into(),
 		audio: false,
+		unavailable: false,
+		format: None,
 	}));
 	let key = run.history[1].media().next().unwrap().key;
 	let build = |run: &Context| ModelRequest {
@@ -1706,6 +1708,8 @@ fn run_message_attachment_stays_inside_its_evidence_message() {
 				}),
 				name: "capture.png".into(),
 				audio: false,
+				unavailable: false,
+				format: None,
 			},
 		)],
 	);
@@ -2088,6 +2092,7 @@ fn cache_policy_keeps_authorized_state_in_history_and_refreshes_only_the_tail() 
 				rendering: true,
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		}),
 		..Default::default()
@@ -2131,5 +2136,49 @@ fn cache_policy_keeps_authorized_state_in_history_and_refreshes_only_the_tail() 
 	assert_eq!(
 		state.content["deferred_thread_read"],
 		pinned["deferred_thread_read"]
+	);
+}
+
+#[test]
+fn accepting_a_goal_appends_task_state_without_rewriting_the_first_message() {
+	use crate::projection::{
+		ProjectionVersion,
+		rollout::{Features, Pin},
+	};
+	let mut run = Context {
+		native_revision: ProjectionVersion::NativeV5,
+		cache_pin: Some(Pin {
+			features: Features {
+				rendering: true,
+				..Default::default()
+			},
+			task_state: true,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	let mut pinned = json!({"task":{"id":"task-1","description":"Read the books","revision":1,"status":"RUNNING"}});
+	let first = request_messages(&mut run, &pinned);
+	run.push(assistant(1, "Propose a goal", &[]));
+	pinned["task"]["goal"] = json!("Produce a verified index");
+	pinned["task"]["revision"] = json!(2);
+	let before = request_messages_unrecorded(&run, &pinned);
+	let second = request_messages(&mut run, &pinned);
+	assert_eq!(before, second);
+	assert_eq!(first, second[..first.len()]);
+	let native = native_context(&run, &pinned);
+	let task = &native.attachments[0];
+	assert_eq!(task.content["description"], "Read the books");
+	assert!(task.content.get("goal").is_none());
+	let NativeMessage::StepState { state, .. } = native.history.last().unwrap() else {
+		panic!("missing goal update")
+	};
+	assert_eq!(state.content["task"]["goal"], "Produce a verified index");
+	assert_eq!(state.content["task"]["revision"], 2);
+	let mut legacy = run.clone();
+	legacy.cache_pin.as_mut().unwrap().task_state = false;
+	assert_eq!(
+		native_context(&legacy, &pinned).attachments[0].content,
+		pinned["task"]
 	);
 }

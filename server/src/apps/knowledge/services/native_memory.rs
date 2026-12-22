@@ -860,10 +860,13 @@ pub(crate) async fn run_recall(
 mod source_queries;
 pub(crate) use source_queries::run_source_query;
 
+#[allow(dead_code)] // Retained for PR 14 Hindsight retirement; active startup uses L0.
 const START_RECALL_MAX_TERMS: usize = 16;
+#[allow(dead_code)] // Retained for PR 14 Hindsight retirement; active startup uses L0.
 const START_RECALL_MIN_TERM_CHARS: usize = 2;
 const SHARED_RECALL_MAX_RESULTS: usize = 8;
 
+#[allow(dead_code)] // Retained for PR 14 Hindsight retirement; active startup uses L0.
 fn start_recall_keywords(text: &str) -> Vec<&str> {
 	let mut seen = HashSet::new();
 	let segmenter = WordSegmenter::new_dictionary(Default::default());
@@ -886,6 +889,7 @@ fn start_recall_keywords(text: &str) -> Vec<&str> {
 
 /// Search once at Run start. Published banks in this Node participate,
 /// plus the same Agent's authorized history if the Tenant opted into that scope.
+#[allow(dead_code)] // Retained for PR 14 Hindsight retirement; active startup uses L0.
 pub(crate) async fn run_start_recall(
 	store: &Store,
 	lease: &mut Lease<'_>,
@@ -1091,7 +1095,9 @@ async fn run_shared_recall_once(
 		.await
 		{
 			Ok(value) => value,
-			Err(Error::Forbidden | Error::Conflict(_)) if foreign => continue,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) if foreign => {
+				continue;
+			}
 			Err(error) => return Err(error),
 		};
 		if let Outcome::Recall(Recall::Ready { units }) = outcome {
@@ -1178,7 +1184,7 @@ pub(crate) async fn run_hydrate(
 	for source in sources {
 		match hydrate_unit(store, lease, run, &binding, &policy, source).await {
 			Ok(unit) => recalled.push(unit),
-			Err(Error::Forbidden | Error::Conflict(_)) => continue,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => continue,
 			Err(error) => return Err(error),
 		}
 	}
@@ -1940,7 +1946,7 @@ pub async fn participants(
 				participant: Some(id),
 			};
 			match scope(store, &mut lease, &bank, "memory.read").await {
-				Err(Error::Forbidden) => continue,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 				result => result?,
 			}
 			items.push(Participant {
