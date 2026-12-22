@@ -52,6 +52,14 @@ spec:
 1
 {{- end -}}
 
+{{- /* The byte count of an archive spool volume. The schema admits only whole
+Mi, Gi and Ti sizes. */ -}}
+{{- define "aidash.archiveSpoolBytes" -}}
+{{- $size := . -}}
+{{- $scale := get (dict "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776) (regexFind "[MGT]i$" $size) -}}
+{{- mul (regexFind "^[0-9]+" $size | int64) $scale -}}
+{{- end -}}
+
 {{- define "aidash.databaseMaxConnections" -}}
 {{- $memory := .Values.database.postgresMemoryLimit | toString -}}
 {{- if not (regexMatch "^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+|[KMGTPE]i|[numkMGTPE])?$" $memory) -}}

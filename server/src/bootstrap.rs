@@ -154,6 +154,7 @@ async fn initialize_as(
 	}
 	let mut store = match database {
 		DatabaseSource::Process => {
+			crate::apps::execution::repositories::task_pods::check_spool().await?;
 			let pools = ProcessPools::connect(&config.database_url).await?;
 			let store = Store::from_process_pools(pools, config.deployment.clone()).await?;
 			let scope = aidash_application::tenancy::TenancyScope::Deployment(

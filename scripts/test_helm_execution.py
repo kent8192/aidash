@@ -442,6 +442,26 @@ class ChartsTest(unittest.TestCase):
             self.assertIn({'name': 'tmp', 'mountPath': '/tmp'}, container['volumeMounts'])
             self.assertIn({'name': 'tmp', 'emptyDir': {'sizeLimit': '64Mi'}}, pod['volumes'])
 
+    def test_archive_spool_volume_and_process_budget_come_from_one_size(self):
+        # A Task Layer checkpoint of 1.81 GB does not fit the 64Mi /tmp (#2101).
+        path = '/var/lib/aidash/archive-spool'
+        for size, budget in ((None, 2 * 1024**3), ('768Mi', 768 * 1024**2), ('3Ti', 3 * 1024**4)):
+            values = {'archiveSpool': {'sizeLimit': size}} if size else {}
+            objects = render(self.aidash, dict(self.base, server=values, worker=values))
+            for role in ('server', 'worker'):
+                with self.subTest(role=role, size=size):
+                    pod = select(objects, 'Deployment', '-aidash-' + role)['spec']['template']['spec']
+                    container = pod['containers'][0]
+                    env = {item['name']: item.get('value') for item in container['env']}
+                    self.assertEqual(env['AIDASH_ARCHIVE_SPOOL_DIR'], path)
+                    self.assertEqual(env['AIDASH_ARCHIVE_SPOOL_BYTES'], str(budget))
+                    self.assertIn({'name': 'archive-spool', 'mountPath': path}, container['volumeMounts'])
+                    self.assertIn({'name': 'archive-spool', 'emptyDir': {'sizeLimit': size or '2Gi'}}, pod['volumes'])
+                    self.assertEqual(container['resources']['limits']['ephemeral-storage'], '3Gi')
+        for invalid in ('0Gi', '2G', '1.5Gi', '', None):
+            with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, worker={'archiveSpool': {'sizeLimit': invalid}}))
+
     def test_server_worker_google_identities_are_separate(self):
         objects = render(self.aidash, dict(self.base,
             server={'serviceAccount': {'annotations': {'iam.gke.io/gcp-service-account': 'server@example'}}},

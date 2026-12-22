@@ -1003,6 +1003,11 @@ impl PodCapacityReport {
 	}
 }
 
+/// Fail process start when Task Layer archives cannot be spooled here.
+pub(crate) async fn check_spool() -> Result<()> {
+	snapshot::check_spool().await
+}
+
 /// The lease reconciliation pass: Runner observations, then the server clock
 /// for every slot with something due (#1731).
 pub(crate) async fn maintain(store: &Store) -> Result<()> {

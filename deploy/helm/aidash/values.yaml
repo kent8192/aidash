@@ -104,9 +104,14 @@ server:
   # Optional role-scoped override of existingSecret.
   existingSecret: ""
   replicas: 1
+  # Disk for Task Layer archives spooled while a live volume is inspected
+  # (ADR 0239 section 4). An archive larger than this is refused.
+  archiveSpool:
+    sizeLimit: 2Gi
   resources:
-    requests: { cpu: 100m, memory: 128Mi }
-    limits: { cpu: "2", memory: 2Gi }
+    # 2Gi archive spool + 64Mi /tmp + 960Mi for logs and the writable layer.
+    requests: { cpu: 100m, memory: 128Mi, ephemeral-storage: 3Gi }
+    limits: { cpu: "2", memory: 2Gi, ephemeral-storage: 3Gi }
 sse:
   reconcileIntervalMs: 5000
   backpressureTimeoutSeconds: 30
@@ -144,9 +149,14 @@ worker:
     maxReplicas: 8
     targetRunnableItemsPerPod: 4
     metricsPipelineManagedExternally: false
+  # Disk for Task Layer archives spooled while their Checkpoint Trees are built
+  # (ADR 0239 section 4). A checkpoint larger than this has no tree.
+  archiveSpool:
+    sizeLimit: 2Gi
   resources:
-    requests: { cpu: 100m, memory: 128Mi }
-    limits: { cpu: "2", memory: 1Gi }
+    # 2Gi archive spool + 64Mi /tmp + 960Mi for logs and the writable layer.
+    requests: { cpu: 100m, memory: 128Mi, ephemeral-storage: 3Gi }
+    limits: { cpu: "2", memory: 1Gi, ephemeral-storage: 3Gi }
 frontend:
   # Disable when the application image serves the web bundle itself.
   enabled: true

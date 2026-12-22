@@ -110,6 +110,23 @@ the Collector. Series carry `k8s_namespace_name`, `k8s_pod_name`, `service_name`
 and `service_instance_id`; the alert guards join on
 `k8s_namespace_name, k8s_pod_name` instead of `instance, job`.
 
+## Archive spool
+
+Server and worker Pods read a Task Layer archive by spooling it whole
+([ADR 0239](../../../docs/adr/0239-keep-blob-io-outside-transactions-and-materialize-checkpoint-trees-asynchronously.md)
+section 4): the worker while it builds a Checkpoint Tree, the server while it
+inspects a live volume. Each Pod gets a private `emptyDir` at
+`/var/lib/aidash/archive-spool`, separate from the `64Mi` `/tmp`.
+
+`server.archiveSpool.sizeLimit` and `worker.archiveSpool.sizeLimit` (default
+`2Gi`, a whole number of `Mi`, `Gi` or `Ti`) size the volume and, through
+`AIDASH_ARCHIVE_SPOOL_BYTES`, the bytes one process may spool at once. An
+archive larger than the limit is refused, so set it above the largest
+checkpoint a Task may save. A larger value also lets archives spool side by
+side. Raise `resources.*.ephemeral-storage` with it: the limit has to cover the
+spool, `/tmp`, the logs and the writable layer. A process that cannot create a
+file there fails to start.
+
 ## Worker autoscaling
 
 Workers push the Work Queue gauges, including `aidash_work_queue_runnable_items`

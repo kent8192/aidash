@@ -9,7 +9,7 @@
 //! keeps every `archive::` and `spool::` call inside such a closure.
 use super::{
 	Member, archive,
-	budget::{ArchiveBudget, BudgetLease},
+	budget::{ArchiveBudget, BudgetLease, GrowthTurn},
 	spool,
 };
 use crate::{Error, Result};
@@ -55,6 +55,8 @@ pub(super) async fn offload<T: Send + 'static>(
 /// blocking operation on it, so both outlive a cancelled caller.
 struct SpoolFile {
 	file: std::fs::File,
+	/// The process's count of open spool files.
+	_open: BudgetLease,
 	reservation: Mutex<Reservation>,
 }
 
@@ -67,7 +69,7 @@ struct Reservation {
 impl SpoolFile {
 	/// Grow this spool's reservation by `bytes`, refusing at once when the
 	/// archive alone would exceed the whole budget.
-	async fn reserve(&self, budget: &dyn ArchiveBudget, bytes: u64) -> Result<()> {
+	async fn grow(&self, budget: &dyn ArchiveBudget, turn: &GrowthTurn, bytes: u64) -> Result<()> {
 		let held = self
 			.reservation
 			.lock()
@@ -82,7 +84,7 @@ impl SpoolFile {
 				budget.spool_capacity()
 			)));
 		}
-		let lease = budget.reserve_spool(bytes).await?;
+		let lease = budget.grow_spool(turn, bytes).await?;
 		let mut reservation = self
 			.reservation
 			.lock()
@@ -103,10 +105,22 @@ pub(in super::super) struct VerifiedSpool {
 	digests: Arc<Mutex<HashMap<(u64, u64), Digest>>>,
 }
 
-/// Spool bytes reserved before the work that spools them was claimed
-/// (ADR 0239 §3b): a worker never holds a claim while waiting for budget.
+/// Create one spool file and drop it, so a process whose spool directory is
+/// missing or read-only fails when it starts, not at its first checkpoint.
+pub(in super::super) async fn probe(budget: Arc<dyn ArchiveBudget>) -> Result<()> {
+	let settings = budget.clone();
+	offload(budget, move || {
+		spool::create(settings.spool_dir()).map(drop)
+	})
+	.await
+}
+
+/// One spool file and all its bytes, reserved before the work that spools
+/// them was claimed (ADR 0239 §3b): a worker never holds a claim while
+/// waiting for budget.
 pub(in super::super) struct SpoolPermit {
 	bytes: u64,
+	open: BudgetLease,
 	lease: BudgetLease,
 	budget: Arc<dyn ArchiveBudget>,
 }
@@ -117,9 +131,11 @@ impl SpoolPermit {
 		budget: Arc<dyn ArchiveBudget>,
 		bytes: u64,
 	) -> Result<Self> {
+		let open = budget.spool_file().await?;
 		let lease = budget.reserve_spool(bytes).await?;
 		Ok(Self {
 			bytes,
+			open,
 			lease,
 			budget,
 		})
@@ -130,15 +146,35 @@ impl SpoolPermit {
 	}
 }
 
+/// What a fill knows about the archive's length.
+enum Length {
+	/// The recorded length; its bytes are reserved.
+	Recorded(u64),
+	/// Unknown: bytes are reserved as they arrive.
+	Growing(GrowthTurn),
+}
+
 impl VerifiedSpool {
-	/// Spool `reader` to its end, checking its SHA-256 against `expected`
-	/// when given.
+	/// Spool `reader`, whose length is not known, to its end, checking its
+	/// SHA-256 against `expected` when given. One process fills one such
+	/// spool at a time.
 	pub(in super::super) async fn fill(
 		budget: Arc<dyn ArchiveBudget>,
 		reader: impl AsyncRead + Unpin,
 		expected: Option<Digest>,
 	) -> Result<Self> {
-		Self::fill_from(budget, Reservation::default(), None, reader, expected).await
+		let open = budget.spool_file().await?;
+		let turn = budget.growth_turn().await?;
+		let length = Length::Growing(turn);
+		Self::fill_from(
+			budget,
+			open,
+			Reservation::default(),
+			length,
+			reader,
+			expected,
+		)
+		.await
 	}
 
 	/// [`VerifiedSpool::fill`] into the bytes `permit` reserved. An archive
@@ -148,24 +184,28 @@ impl VerifiedSpool {
 		reader: impl AsyncRead + Unpin,
 		expected: Option<Digest>,
 	) -> Result<Self> {
-		let limit = permit.bytes;
+		let length = Length::Recorded(permit.bytes);
 		let reservation = Reservation {
 			bytes: permit.bytes,
 			leases: vec![permit.lease],
 		};
-		Self::fill_from(permit.budget, reservation, Some(limit), reader, expected).await
+		let (budget, open) = (permit.budget, permit.open);
+		Self::fill_from(budget, open, reservation, length, reader, expected).await
 	}
 
 	async fn fill_from(
 		budget: Arc<dyn ArchiveBudget>,
+		open: BudgetLease,
 		reservation: Reservation,
-		limit: Option<u64>,
+		length: Length,
 		mut reader: impl AsyncRead + Unpin,
 		expected: Option<Digest>,
 	) -> Result<Self> {
-		let file = offload(budget.clone(), spool::create).await?;
+		let settings = budget.clone();
+		let file = offload(budget.clone(), move || spool::create(settings.spool_dir())).await?;
 		let shared = Arc::new(SpoolFile {
 			file,
+			_open: open,
 			reservation: Mutex::new(reservation),
 		});
 		let mut sha = Sha256::new();
@@ -176,14 +216,16 @@ impl VerifiedSpool {
 			if read == 0 {
 				break;
 			}
-			match limit {
-				Some(limit) if len + read as u64 > limit => {
+			match &length {
+				Length::Recorded(bytes) if len + read as u64 > *bytes => {
 					return Err(Error::Conflict(format!(
-						"Task Layer archive is longer than its recorded {limit} bytes"
+						"Task Layer archive is longer than its recorded {bytes} bytes"
 					)));
 				}
-				Some(_) => {}
-				None => shared.reserve(budget.as_ref(), read as u64).await?,
+				Length::Recorded(_) => {}
+				Length::Growing(turn) => {
+					shared.grow(budget.as_ref(), turn, read as u64).await?;
+				}
 			}
 			let target = shared.clone();
 			let offset = len;

@@ -170,6 +170,12 @@ pub(super) async fn spool_permit(bytes: u64) -> Result<SpoolPermit> {
 	SpoolPermit::reserve(budget::shared(), bytes).await
 }
 
+/// Check at process start that archives can be spooled here.
+pub(super) async fn check_spool() -> Result<()> {
+	budget::check_settings()?;
+	offload::probe(budget::shared()).await
+}
+
 /// The largest archive one spool may hold.
 pub(super) fn spool_capacity() -> u64 {
 	budget::shared().spool_capacity()

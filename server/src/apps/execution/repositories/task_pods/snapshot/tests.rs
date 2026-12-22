@@ -1,8 +1,8 @@
 //! The blocking archive engine: one spool per archive, positioned range reads,
 //! hardlink dedup and budget ownership across cancellation (ADR 0239 section 4).
 use super::budget::{ArchiveBudget as _, SemaphoreBudget};
-use super::offload::offload;
-use super::{Entry, VerifiedSpool, restore_bytes};
+use super::offload::{offload, probe};
+use super::{Entry, SpoolPermit, VerifiedSpool, restore_bytes};
 use crate::Error;
 use aidash_domain::capabilities::Digest;
 use sha2::{Digest as _, Sha256};
@@ -10,11 +10,11 @@ use std::{sync::Arc, time::Duration};
 use tokio::io::AsyncReadExt as _;
 
 fn budget(spool_bytes: u64, blocking_ops: usize) -> Arc<SemaphoreBudget> {
-	Arc::new(SemaphoreBudget::new(
-		spool_bytes,
-		blocking_ops,
-		Duration::from_millis(50),
-	))
+	budget_waiting(spool_bytes, blocking_ops, Duration::from_millis(50))
+}
+
+fn budget_waiting(spool_bytes: u64, blocking_ops: usize, wait: Duration) -> Arc<SemaphoreBudget> {
+	Arc::new(SemaphoreBudget::new(spool_bytes, blocking_ops, wait))
 }
 
 fn sha(bytes: &[u8]) -> Digest {
@@ -202,6 +202,95 @@ async fn a_full_budget_is_retryable_once_another_spool_ends() {
 	drop(held);
 	assert_eq!(budget.reserved_bytes(), 0);
 	spooled(&budget, &archive).await.unwrap();
+}
+
+/// Two archives of unknown length that fit alone but not together: each
+/// yields while it writes, so without turns each would hold a part and wait
+/// for the other's until both time out.
+#[tokio::test]
+async fn archives_of_unknown_length_take_turns_instead_of_waiting_on_each_other() {
+	// Arrange
+	let budget = budget_waiting(4 << 20, 2, Duration::from_secs(5));
+	let archive = vec![7u8; 3 << 20];
+	let fill = || async {
+		let spool = VerifiedSpool::fill(budget.clone(), &archive[..], Some(sha(&archive)))
+			.await
+			.unwrap();
+		assert_eq!(budget.reserved_bytes(), archive.len() as u64);
+		spool.len()
+	};
+	// Act: a wait that reaches the budget's 5 s limit fails the fill.
+	let done = tokio::join!(fill(), fill());
+	// Assert
+	assert_eq!(done, (3 << 20, 3 << 20));
+	assert_eq!(budget.reserved_bytes(), 0);
+}
+
+/// A measured reservation that has to wait stands behind the growing spool
+/// and never keeps the bytes that spool still needs.
+#[tokio::test]
+async fn a_measured_reservation_never_starves_a_growing_spool() {
+	// Arrange: the growing spool holds its first byte range and its turn.
+	let budget = budget_waiting(4 << 20, 1, Duration::from_secs(5));
+	let turn = budget.growth_turn().await.unwrap();
+	let first = budget.grow_spool(&turn, 1 << 20).await.unwrap();
+	// Act: a whole-budget reservation waits while the spool grows.
+	let (whole, second) = tokio::join!(budget.reserve_spool(4 << 20), async {
+		tokio::task::yield_now().await;
+		let second = budget.grow_spool(&turn, 2 << 20).await.unwrap();
+		let held = budget.reserved_bytes();
+		drop((first, second, turn));
+		held
+	});
+	// Assert
+	assert_eq!(second, 3 << 20);
+	whole.unwrap();
+	assert_eq!(budget.reserved_bytes(), 0);
+}
+
+/// A stream that never sends a byte still holds a file, so open spools are
+/// bounded from before the file exists until its last owner drops it.
+#[tokio::test]
+async fn an_open_spool_counts_until_its_last_owner_drops_it() {
+	// Arrange: one finished spool and one stalled reader fill the limit.
+	let budget =
+		Arc::new(SemaphoreBudget::new(1 << 20, 2, Duration::from_millis(50)).with_files(2));
+	let held = spooled(&budget, &linked_archive()).await.unwrap();
+	let (writer, stalled) = tokio::io::duplex(64);
+	let waiting = tokio::spawn(VerifiedSpool::fill(budget.clone(), stalled, None));
+	while budget.open_files() < 2 {
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	// Act + Assert: a third one is refused by name and is retryable.
+	let error = SpoolPermit::reserve(budget.clone(), 1).await.err().unwrap();
+	assert!(
+		matches!(&error, Error::Unavailable(message) if message.contains("AIDASH_ARCHIVE_SPOOL_FILES")),
+		"{error}"
+	);
+	// Act + Assert: a file ends with its spool, or with its cancelled reader.
+	drop(held);
+	assert_eq!(budget.open_files(), 1);
+	waiting.abort();
+	assert!(waiting.await.err().unwrap().is_cancelled());
+	drop(writer);
+	tokio::time::timeout(Duration::from_secs(5), async {
+		while budget.open_files() != 0 {
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+	})
+	.await
+	.expect("the files close with their owners");
+}
+
+#[tokio::test]
+async fn a_missing_spool_directory_fails_the_start_probe() {
+	let root = tempfile::tempdir().unwrap();
+	let at = |dir: std::path::PathBuf| {
+		Arc::new(SemaphoreBudget::new(1 << 20, 1, Duration::from_millis(50)).in_dir(Some(dir)))
+	};
+	probe(at(root.path().into())).await.unwrap();
+	let error = probe(at(root.path().join("absent"))).await.unwrap_err();
+	assert!(matches!(error, Error::Io(_)), "{error}");
 }
 
 #[tokio::test]
