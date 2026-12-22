@@ -9,7 +9,7 @@ use aidash_domain::{
 	model::{CacheMode, ModelConfig, WireApi},
 	projection::{ProjectionFamily, ProjectionPin},
 	registry::{
-		bindings::{AgentBindings, memory_defaults, source_defaults},
+		bindings::AgentBindings,
 		fields::{AGENT_REGISTRATION, MODEL_REGISTRATION, OnRegister, SOURCE_REGISTRATION},
 	},
 };
@@ -27,10 +27,6 @@ const UNDECLARED_SOURCE: &str = "registered source without a declaration";
 const PHASED: &[(&str, &str, &[u32])] = &[
 	// Registration writes a cache choice that the Harness should make.
 	(AGENT, "prompt_cache", &[2133]),
-	(SOURCE, "query", &[2135]),
-	(UNDECLARED_SOURCE, "query", &[2135]),
-	(memory_defaults::MEMORY_ID, "query", &[2135]),
-	(source_defaults::WORKSPACE_OBSERVATION_ID, "query", &[2135]),
 	(AGENT, "exposure", &[2136, 2137]),
 	(configurator::ID, "exposure", &[2136, 2137]),
 	(MODEL, "wire_api", &[2139]),
@@ -120,7 +116,10 @@ fn source_lag(config: &Value) -> Vec<&'static str> {
 	let declaration: Option<SourceDeclaration> =
 		serde_json::from_value(config["context_source"].clone()).unwrap();
 	let (query, refresh) = declaration.map_or(
-		(QueryPolicy::from_omitted(), RefreshPolicy::from_omitted()),
+		(
+			QueryPolicy::from_omitted().into(),
+			RefreshPolicy::from_omitted(),
+		),
 		|SourceDeclaration {
 		     provider: _,
 		     operation: _,
@@ -134,7 +133,7 @@ fn source_lag(config: &Value) -> Vec<&'static str> {
 		 }| (query, refresh),
 	);
 	lagging([
-		("query", query == QueryPolicy::latest()),
+		("query", query == QueryPolicy::latest().into()),
 		("refresh", refresh == RefreshPolicy::latest()),
 	])
 }

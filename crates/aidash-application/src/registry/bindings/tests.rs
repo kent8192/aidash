@@ -2607,29 +2607,17 @@ async fn remote_home_receipt_obligation_rejects_on_demand_despite_false_declarat
 }
 
 #[rstest::rstest]
-#[case::implicit_defaults(None, None, true)]
-#[case::one_explicit_correction_first(
-	Some(aidash_domain::context::source::QueryPolicy::AcceptedInputsFirstV1),
-	None,
-	false
-)]
-#[case::second_source_correction_first(
-	None,
-	Some(aidash_domain::context::source::QueryPolicy::AcceptedInputsFirstV1),
-	false
-)]
-#[case::matching_explicit_corrections(
-	Some(aidash_domain::context::source::QueryPolicy::AcceptedInputsFirstV1),
-	Some(aidash_domain::context::source::QueryPolicy::AcceptedInputsFirstV1),
-	true
-)]
+#[case::both_omitted(None, None, true)]
+#[case::one_explicit(Some("accepted-inputs-first@1"), None, true)]
+#[case::both_explicit(Some("accepted-inputs-first@1"), Some("accepted-inputs-first@1"), true)]
+#[case::retired(Some("task-inputs@1"), None, false)]
+#[case::both_retired(Some("task-inputs@1"), Some("task-inputs@1"), false)]
 #[tokio::test]
-async fn semantic_query_policy_agrees_including_implicit_defaults(
-	#[case] first_query: Option<aidash_domain::context::source::QueryPolicy>,
-	#[case] second_query: Option<aidash_domain::context::source::QueryPolicy>,
+async fn a_run_binds_semantic_sources_only_under_the_current_query_policy(
+	#[case] first_query: Option<&str>,
+	#[case] second_query: Option<&str>,
 	#[case] accepted: bool,
 ) {
-	use aidash_domain::registry::bindings::sources::{NativeContext, NativeSource, OnUnavailable};
 	let mut catalog = Catalog::new();
 	let mut config = agent_config();
 	config
@@ -2639,32 +2627,19 @@ async fn semantic_query_policy_agrees_including_implicit_defaults(
 		("first-query-source", first_query),
 		("second-query-source", second_query),
 	] {
-		let mut native = NativeContext {
-			schema_version: 1,
-			source: NativeSource::WorkspaceRetrieval {
-				on_unavailable: OnUnavailable::Pause,
-			},
-			context_source: None,
-		};
+		let mut source = json!({"schema_version":1,"source":{"adapter":"workspace_retrieval","on_unavailable":"pause"}});
 		if let Some(query) = query {
-			let mut declaration = native.declaration(&reference(id));
-			declaration.query = query;
-			native.context_source = Some(declaration);
+			source["context_source"] = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null},"query":query});
 		}
-		catalog.insert(entry(id, "source", serde_json::to_value(native).unwrap()));
+		catalog.insert(entry(id, "source", source));
 		config
 			.bindings
 			.push(serde_json::from_value(json!({"kind":"source","target":reference(id)})).unwrap());
 	}
 	let result = snapshot(&mut catalog, &config, false).await;
 	assert_eq!(result.is_ok(), accepted, "{result:?}");
-	if let Ok(snapshot) = result {
-		assert_eq!(
-			aidash_domain::registry::bindings::sources::semantic_query_policy(&snapshot).unwrap(),
-			first_query.unwrap_or_else(aidash_domain::context::source::QueryPolicy::from_omitted)
-		);
-	} else if let Err(error) = result {
-		assert!(error.to_string().contains("query policy"), "{error}");
+	if let Err(error) = result {
+		assert!(error.to_string().contains("task-inputs@1"), "{error}");
 	}
 }
 

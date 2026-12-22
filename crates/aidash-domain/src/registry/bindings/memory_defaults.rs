@@ -27,8 +27,13 @@ pub fn is_builtin_memory(entry: &Entry) -> bool {
 	if entry == &canonical {
 		return true;
 	}
-	// Runs admitted before the retirement of the per-call caps pin these exact
-	// bytes. Only the complete historical definition gets the built-in closure.
+	// Runs pin the exact bytes they were admitted with: the retired Query Policy
+	// until #2135, and before that also the per-call caps. Only a complete
+	// historical definition gets the built-in closure.
+	canonical.config["context_source"]["query"] = serde_json::json!("task-inputs@1");
+	if entry == &canonical {
+		return true;
+	}
 	canonical.config["policy"]["bounds"]["max_model_tokens"] = serde_json::json!(65_536);
 	canonical.config["policy"]["bounds"]["max_cost_micros"] = serde_json::json!(1_000_000);
 	entry == &canonical
@@ -144,7 +149,7 @@ pub fn definitions() -> Result<Vec<Entry>> {
 			tools: SourceTools::default(),
 			pin: PinPolicy::OnDemand,
 			volatility: Volatility::Run,
-			query: QueryPolicy::TaskInputsV1,
+			query: QueryPolicy::latest().into(),
 			refresh: RefreshPolicy::RevisionBoundV1,
 			disclosure: SourceDisclosure::default(),
 			required_home: false,

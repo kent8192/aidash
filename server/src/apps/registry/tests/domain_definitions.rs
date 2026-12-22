@@ -1043,4 +1043,26 @@ async fn minimal_definitions_are_registered_with_the_latest_policies(
 		stored[2]["config"]["context_source"]["refresh"],
 		"revision-bound@1"
 	);
+	assert_eq!(
+		stored[2]["config"]["context_source"]["query"],
+		"accepted-inputs-first@1"
+	);
+
+	// A new version may name the current Query Policy, never the retired one.
+	for (version, query, status) in [
+		("1.0.1", "accepted-inputs-first@1", 200),
+		("1.0.2", "task-inputs@1", 400),
+	] {
+		let mut entry = entries[2].clone();
+		entry["version"] = json!(version);
+		entry["config"]["context_source"]["query"] = json!(query);
+		let response = registrar
+			.post("/api/registry", &entry, "json")
+			.await
+			.unwrap();
+		let body = assert_json(response, status);
+		if status != 200 {
+			assert!(body.to_string().contains("task-inputs@1"), "{body}");
+		}
+	}
 }
