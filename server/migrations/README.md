@@ -1543,8 +1543,10 @@ in between does not lose the pin. Commands and waits name a checkpoint of
 their own Tenant. Typed operations create every column and index and every
 other constraint. Raw SQL is used only for the wait's foreign key, whose
 `SET NULL (checkpoint_id)` keeps the Tenant and has no typed form, and for the
-reverse-only drain checks. This release only answers requests for trees; consumers
-start requesting them once every server runs it (ADR 0239 rollout). Before
+reverse-only drain checks. An older binary cannot read a materialize command and
+would collect the inputs of a pending tree, so the upgrade order of 0310 applies:
+drain the server and every worker, migrate, then start the new version (ADR 0239,
+Compatibility gate). Before
 reversing, stop the
 Materializer and let it drain: the downgrade refuses while any materialize
 command or version under construction remains, because an older binary

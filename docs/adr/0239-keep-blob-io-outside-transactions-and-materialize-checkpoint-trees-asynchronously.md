@@ -61,7 +61,8 @@ gates rather than coupling all of them into PR 1:
 
 1. **#2101 gate (Asynchronous Checkpoint Tree + blocking/lease isolation)**:
    Eliminate multi-minute archive unpacking and uploads from child/retry
-   placement and `open_stint`.
+   placement and `open_stint`. `open_stint` also installs a Stint Rebase, so
+   this gate closes only after the Stint Rebase consumer has moved (PR 3B).
 2. **#1903 gate (All `task_pods` writes free of held-lock `BlobStore` I/O)**:
    Migrate Fold, Stint Rebase, manifest publication and Stowed/restore-size
    readers onto Checkpoint Trees and fenced staging reservations, then delete
@@ -88,21 +89,32 @@ pointing at a deleted object).
 Prevent this at both the metadata layer and the physical object layer:
 
 - **Durable deleting state & generation**: Before starting physical `DELETE`,
-  GC commits a durable `deleting` state with a monotonic `deletion_generation`
+  GC commits a durable `deleting` state with a `deletion_generation` of its own
   for `(tenant, digest)` while holding the digest lock and confirming zero live
   owners (including live `core_blob_uploads` reservations). While `deleting` is
   active, new writers cannot adopt or promote that generation.
 - **Physical key generation isolation**: Store new objects under a
   generation-scoped physical key (`storage_generation` recorded on `core_blobs`
   and `core_blob_uploads`, with read/delete fallback to legacy ungenerated keys
-  for existing objects). A delayed `DELETE` targeting generation $g$ can never
-  delete a newer `PUT` at generation $g+1$, across all `BlobStore` backends
+  for existing objects). Every writer binds one, including Artifact and TUS
+  uploads: a new object is never stored under a legacy key again, because a
+  delayed `DELETE` may still name it. A generation is a random 62-bit number
+  and never reused. It is not a database sequence, because Cells with their own
+  PostgreSQL ([ADR 0198](0198-cells-of-plain-postgresql.md))
+  share one object storage and would draw the same number. A delayed `DELETE`
+  targeting generation $g$ can therefore never delete a newer `PUT` at another
+  generation, across all `BlobStore` backends
   (S3, GCS, `LocalBlobStore`, `MemoryBlobStore`) without relying on backend-only
   conditional delete extensions.
 - **Uncertain delete reconciliation**: If a worker crashes after issuing
   physical `DELETE` with an unknown outcome, the durable `deleting` row remains
   reconcilable by re-issuing idempotent `DELETE` for that exact
-  `storage_generation` before clearing the deleting state.
+  `storage_generation` before clearing the deleting state. Node purge also
+  deletes only the generation its catalogue row names.
+- **An upload that outlives its reservation**: A writer that finishes after its
+  reservation expired, or after another writer catalogued another generation,
+  records its own generation as an expired reservation. The same sweep then
+  deletes that object, so no uncatalogued copy stays behind.
 
 #### 1b. Two-phase stream publication for digest-unknown uploads (`TakeSnapshot`)
 
@@ -134,6 +146,11 @@ publication into two phases (requiring no Runner wire-format changes):
 - **Preserve uncatalogued `AlreadyPresent` verification**: Retain the
   `capability_objects::store_verified` guarantee that an `AlreadyPresent` blob
   not yet in `core_blobs` is verified before catalog adoption.
+- **Never release a volume on the word of the catalogue alone**: A snapshot
+  whose digest is already catalogued confirms that the object exists. A lost
+  object is stored again from the staged copy under a new generation before the
+  checkpoint counts as saved
+  ([ADR 0180](0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md)).
 - **Explicit reservation kinds and quota isolation on `core_blob_uploads`**:
   Keep `core_blob_uploads` as the single cross-subsystem GC-protection ledger
   (already in `BLOB_OWNERS`), but distinguish reservation kinds (`purpose`,
@@ -254,9 +271,18 @@ archive across all seven consumers:
    without altering API latency or semantics.
 6. **Stowed Layer Scratch reads (`view.rs` -> `fold.rs::recovered_version`)**:
    Reads the Checkpoint Tree for the checkpoint selected by `layer.restore`.
+   A Layer can be rebased while it is Stowed, which moves its Space Base but not
+   the saved tree. When the current base or inherited layout differs from the
+   capture's, the read composes the tree's physical upper and the uninstalled
+   patch over the current one, as the resumed Task will see it.
 7. **Restore size computation (`fold.rs::compute_restore_bytes_with`)**: Reads
    the Checkpoint Tree's verified restore footprint instead of calling
-   `download_verified_blob` + `tar_uncompressed_bytes`.
+   `download_verified_blob` + `tar_uncompressed_bytes`. Placement uses that
+   measurement, plus the uninstalled patch, for the volume check
+   ([ADR 0210](0210-task-layer-storage-grows-with-use.md)). The
+   archive's own length includes tar headers and padding and could refuse a
+   Layer that fits. Until the tree is ready it may only ask for a larger
+   volume; when it exceeds the ceiling, placement asks for the tree and waits.
 
 ### 3. Orthogonal state machine transitions, dedicated outbox execution, wake & failure contracts
 
@@ -281,7 +307,9 @@ Enforce structural invariants with PostgreSQL constraints:
   identity.
 - `materialization_attempts >= 0`.
 - For rolling upgrades, ship outbox enum deserialization support for
-  `Command::MaterializeCheckpoint` before enabling enqueueing.
+  `Command::MaterializeCheckpoint` before enabling enqueueing. The upgrade
+  that introduces this decision is not a rolling one; see
+  [Compatibility gate](#compatibility-gate).
 
 #### 3b. Dedicated outbox loop, bounded chunked construction & idempotent retry
 
@@ -301,6 +329,16 @@ Enforce structural invariants with PostgreSQL constraints:
   checkpoints lacking an active command. Because crash recovery retries work,
   the guarantee is **one adopted Checkpoint Tree per checkpoint with idempotent
   retry** (not literal once-only execution).
+- **An attempt owns its claim**: Every claim carries a new token. Renewal, the
+  final publication, the recorded outcome and recovery all check that token
+  and the lease in their own transaction, so an attempt that was taken over
+  changes nothing, and a late recovery of the old attempt does not end the new
+  one. A worker claims exactly the command it reserved spool bytes for. The
+  reservations of its uploads are renewed for as long as an upload runs.
+- **What does not count as an attempt**: A refused or serialized database
+  transaction, a digest that is being deleted and a missing spool reservation
+  are retried without spending the archive's attempts. A full Tenant quota or a
+  full spool disk is `QuotaBlocked`.
 - **Bounded chunked construction (scoped O(1) guarantee)**: O(1) placement
   applies specifically to **adopting an already-`Ready` Checkpoint Tree by
   version ID** (not the whole placement path). Materialization itself must
@@ -330,13 +368,18 @@ Enforce structural invariants with PostgreSQL constraints:
   checkpoint waits. Distinguish snapshot/materialization waits from capacity
   shortages (`Budget` / `Cluster`) so `operations/pods.rs` capacity deadlines do
   not prematurely bounce Work Queue items while a large Checkpoint Tree is
-  actively materializing. Trigger waiter re-evaluation after `Ready` / `Failed`
-  commit, with durable retry fallback if a notification is missed.
+  actively materializing. A capacity shortage met on the way keeps the pinned
+  checkpoint, so the retry adopts the same copy. Trigger waiter re-evaluation
+  after `Ready` / `Failed` commit by bringing the waiters' durable retry time
+  forward, with that retry as the fallback if a notification is missed.
 - **Consumer-specific `Failed` contract** (without falsely transitioning a
   saved checkpoint to ADR 0217 `Unsaved`):
   - **Child / Retry**: Explicit inheritance failure; never silently fall back to
     an empty Space Base.
-  - **Fold**: Clear `fold_pending`, retain results and record the failure reason
+  - **Fold**: Folds run on workers of their own, so a slow upload holds
+    neither the Materializer nor the Layer outbox. The Fold's transaction also
+    settles the Work Queue item that waited for it. On `Failed`, clear
+    `fold_pending`, retain results and record the failure reason
     in the Completion Message.
   - **Stint Rebase**: Stay pinned to the current Space Base, surface the notice
     and do not re-enqueue the same failed checkpoint unconditionally.
@@ -367,7 +410,13 @@ Enforce structural invariants with PostgreSQL constraints:
   and bounded upload concurrency—avoiding double disk usage, file-descriptor
   exhaustion, duplicate hardlink extraction and concurrent `seek` races on a
   shared file handle. Hold concurrency permits and spool ownership until the
-  `spawn_blocking` task actually exits on cancellation. Define a standalone
+  `spawn_blocking` task actually exits on cancellation. No spool may hold bytes
+  while it waits for another unfinished one: an archive of recorded length
+  reserves all its bytes before it is claimed, and one process fills at most
+  one archive of unknown length (live inspection) at a time. Open spool files
+  are limited for as long as they live. The spools have a volume of their own
+  whose size is also the process budget; a process that cannot use it fails to
+  start. Define a standalone
   spool/memory budget interface in this stack (reconciling with #1957 / ADR 0228
   once that stack merges, since it is not yet present on this base).
 - **Isolate the full `keepalive` heartbeat loop**: Move the heartbeat timer loop
@@ -445,12 +494,14 @@ and coordinated with `#2015` PR 4–8 and `#2016`:
   `run_layer_now` and serial `operations.rs`) with heartbeat-renewed claims,
   bounded chunked construction, wake/deadline separation and `collect_versions`
   GC protection (shipping enum reader compatibility ahead of enqueue).
-- **PR 3A (Placement & Stowed cutover — #2101 gate)**: Migrate child inheritance
+- **PR 3A (Placement & Stowed cutover)**: Migrate child inheritance
   (`snapshot_of`), retry inheritance (`RetrySource::Layer`) and Stowed Layer
   reads (`view.rs` / `recovered_version`) onto Checkpoint Trees; decouple
   `open_stint` / `Guard::mount_task_layer` and sibling `tool_context` callers
-  with `#2015` PR 4 (`WorkerAuthority`).
-- **PR 3B (Fold, Stint, Inspection & restore-size cutover — #1903 gate)**:
+  with `#2015` PR 4 (`WorkerAuthority`). This does not close #2101 yet:
+  `open_stint` still unpacks and uploads under its locks when it rebases.
+- **PR 3B (Fold, Stint, Inspection & restore-size cutover — #2101 and #1903
+  gates)**:
   Migrate Fold (including `events.rs` selection and `fold_pending` wake), Stint
   Rebase, saved-copy Inspection (keeping live volume inspection independent),
   and `compute_restore_bytes_with`; delete `bases::store_content_with`, remove
@@ -461,22 +512,56 @@ and coordinated with `#2015` PR 4–8 and `#2016`:
   (Knowledge, Media, Drive staging companion, `tenant_purge` / `node_purge` once
   Restore exclusion is designed) and seal legacy untyped `BlobStore` APIs.
 
+### Compatibility gate
+
+An older process does not know deleting markers, storage generations, Checkpoint
+Trees or the materialize command. It would republish a digest a collector is
+deleting, look for a generation-keyed object under its legacy key and fail to
+read the command. Old and new versions therefore never run together. This is
+the upgrade order of [docs/orchestration.md](../orchestration.md), and a
+production update already drains and backs up this way
+([ADR 0082](0082-production-updates-take-a-pre-update-backup-that-excludes-the-home-recovery-ledger.md)):
+
+1. Back up PostgreSQL and the object storage.
+2. Scale the server and every worker to zero and wait until their Pods are gone.
+   That stops all readers, writers, collectors, purges and Node purges of the
+   old version. The Runner never calls the BlobStore, so it is not part of the
+   gate.
+3. Migrate, then start the new version everywhere. The migration neither moves
+   nor renames existing objects; they stay readable under their legacy keys.
+4. A `DELETE` the old version had already sent may still arrive later. It names a
+   legacy key, and no new object is ever stored under one.
+
+Cells that share one object storage are upgraded together.
+
+Reversing the migration is possible only while no row carries a generation, no
+deleting marker is left and no materialize command or version under construction
+remains; the downgrade checks this and refuses otherwise. Every new blob is
+generation-keyed, so once the new version has stored one, go forward or restore
+the backup from step 1.
+
 ## Required Verification & Regressions
 
 Before closing #2101 and #1903, automated tests and live verification must cover:
 
 1. Concurrent GC, reservation expiry, duplicate `PUT`, delayed `DELETE` across
    generations and uncertain-delete recovery on the same `(tenant, digest)`.
+   This includes a delayed `DELETE` of a legacy key after the digest was stored
+   again, and two databases that share one object storage.
 2. Cross-tenant identical digest isolation and concurrent promotes near quota
    limits (`QuotaBlocked` recovery without permanent `Failed`).
 3. Saving a newer checkpoint `C2`, Space Base Rebase, hand-over and wipe while
    `C1` is `Pending` / materializing.
 4. Multiple concurrent child requests against an unsaved parent checkpoint with
-   worker crash and orphan-`Pending` recovery.
+   worker crash and orphan-`Pending` recovery, and an attempt whose claim was
+   taken over: its publication and its late recovery change nothing.
 5. Exact semantic parity across all consumers for whiteouts, opaque directories,
    hardlinks, symlinks, FIFOs and `uninstalled_patch`.
 6. Materialization exceeding 5 minutes without stalling `pod_start`, Layer
-   release or unrelated Scratch Spaces.
+   release or unrelated Scratch Spaces. This includes a checkpoint whose members
+   are already stored, read from a slow `BlobStore`: the Space and Layer locks
+   stay free meanwhile, no existing member is uploaded again, and the tree reads
+   back complete.
 7. Live `#1819` OCR rig verification on the 1.81 GB parent checkpoint: multiple
    children share one adopted Checkpoint Tree, pass `step 0` with zero
    `lease_lost` loops and zero `blob_upload` / `second_transaction` waits under
