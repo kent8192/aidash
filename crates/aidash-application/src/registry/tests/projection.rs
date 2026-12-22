@@ -363,18 +363,29 @@ async fn replaying_a_model_stored_without_a_cache_mode_is_idempotent() {
 	);
 }
 
-/// A new model on a checked OpenRouter route declares explicit caching (ADR 0115).
+/// A new model on a checked OpenRouter route declares explicit caching (ADR 0115),
+/// over Responses only for a probed family (ADR 0251).
 #[rstest]
-#[case::claude("anthropic/claude-haiku-5.5", None, Some("explicit"))]
-#[case::gpt("openai/gpt-6.1-terra", None, Some("explicit"))]
-#[case::gemini_caches_on_its_own("google/gemini-3.8-flash", None, None)]
-#[case::older_gpt("openai/gpt-5.5", None, None)]
-#[case::declared_off_is_kept("anthropic/claude-haiku-5.5", Some("none"), Some("none"))]
+#[case::claude("anthropic/claude-haiku-5.5", json!({}), Some("explicit"))]
+#[case::gpt("openai/gpt-6.1-terra", json!({}), Some("explicit"))]
+#[case::named_chat("anthropic/claude-haiku-5.5", json!({"wire_api":"chat"}), Some("explicit"))]
+#[case::probed_responses("anthropic/claude-haiku-5.5", json!({"wire_api":"responses"}), Some("explicit"))]
+#[case::unprobed_responses("anthropic/unprobed-fixture", json!({"wire_api":"responses"}), None)]
+#[case::chosen_on_responses(
+	"anthropic/unprobed-fixture",
+	json!({"wire_api":"responses","cache_mode":"explicit"}),
+	Some("explicit")
+)]
+#[case::gemini_caches_on_its_own("google/gemini-3.8-flash", json!({}), None)]
+#[case::older_gpt("openai/gpt-5.5", json!({}), None)]
+#[case::declared_off_is_kept("anthropic/claude-haiku-5.5", json!({"cache_mode":"none"}), Some("none"))]
+#[case::null_is_omitted("anthropic/claude-haiku-5.5", json!({"cache_mode":null}), Some("explicit"))]
+#[case::null_without_a_default_is_not_stored("google/gemini-3.8-flash", json!({"cache_mode":null}), None)]
 #[tokio::test]
 async fn new_models_on_checked_routes_declare_explicit_caching(
 	validation: DefinitionValidation,
 	#[case] model_id: &str,
-	#[case] declared: Option<&str>,
+	#[case] declared: Value,
 	#[case] stored: Option<&str>,
 ) {
 	// Arrange
@@ -382,8 +393,8 @@ async fn new_models_on_checked_routes_declare_explicit_caching(
 	scope.put_builtins(NODE);
 	let mut config = model_config();
 	config["model_id"] = json!(model_id);
-	if let Some(declared) = declared {
-		config["cache_mode"] = json!(declared);
+	for (field, value) in declared.as_object().unwrap() {
+		config[field] = value.clone();
 	}
 	// Act
 	register_definition(
@@ -401,20 +412,125 @@ async fn new_models_on_checked_routes_declare_explicit_caching(
 	);
 }
 
+/// A new OpenRouter model pins the API its family was found at parity on; an
+/// author's choice is kept (ADR 0251).
+#[rstest]
+#[case::claude("anthropic/claude-haiku-5.5", json!({}), "responses", Some("explicit"))]
+#[case::gpt("openai/gpt-6.1-terra", json!({}), "responses", Some("explicit"))]
+#[case::gemini("google/gemini-3.8-flash", json!({}), "responses", None)]
+#[case::gemini_with_audio(
+	"google/gemini-3.8-flash", json!({"modalities":["text","audio"]}), "chat", None
+)]
+#[case::gpt_with_audio(
+	"openai/gpt-6.3-astra", json!({"modalities":["text","audio"]}), "responses", Some("explicit")
+)]
+#[case::unprobed("deepseek/deepseek-v4", json!({}), "chat", None)]
+#[case::claude_without_a_checked_salt(
+	"anthropic/claude-sonnet-5.6", json!({}), "chat", Some("explicit")
+)]
+#[case::gemini_without_a_checked_salt("google/gemini-3.1-flash-lite", json!({}), "chat", None)]
+#[case::declared_chat_is_kept(
+	"anthropic/claude-haiku-5.5", json!({"wire_api":"chat"}), "chat", Some("explicit")
+)]
+#[case::declared_responses_is_kept(
+	"deepseek/deepseek-v4", json!({"wire_api":"responses"}), "responses", None
+)]
+#[case::a_declared_cache_mode_does_not_decide_it(
+	"openai/gpt-6.1-terra", json!({"cache_mode":"none"}), "responses", Some("none")
+)]
+#[case::null_is_omitted(
+	"anthropic/claude-haiku-5.5", json!({"wire_api":null,"cache_mode":null}), "responses", Some("explicit")
+)]
+#[case::null_on_an_unprobed_family(
+	"deepseek/deepseek-v4", json!({"wire_api":null,"cache_mode":null}), "chat", None
+)]
+#[tokio::test]
+async fn new_openrouter_models_pin_their_wire_api(
+	validation: DefinitionValidation,
+	#[case] model_id: &str,
+	#[case] declared: Value,
+	#[case] wire_api: &str,
+	#[case] cache_mode: Option<&str>,
+) {
+	// Arrange
+	let mut scope = Scope::default();
+	scope.put_builtins(NODE);
+	let mut config = model_config();
+	config["model_id"] = json!(model_id);
+	for (field, value) in declared.as_object().unwrap() {
+		config[field] = value.clone();
+	}
+	let entry = definition("model", "model", config);
+	// Act: the second registration replays the same request.
+	for inserted in [true, false] {
+		assert_eq!(
+			register_definition(&mut scope, &validation, &entry, NODE)
+				.await
+				.unwrap(),
+			inserted
+		);
+	}
+	// Assert
+	let stored = &scope.entries["model@1.0.0"].config;
+	assert_eq!(stored["wire_api"], json!(wire_api));
+	assert_eq!(
+		stored.get("cache_mode"),
+		cache_mode.map(|mode| json!(mode)).as_ref()
+	);
+}
+
+/// A definition stored before this default means `chat`; replaying its
+/// registration neither fails nor moves it, even where only one field is new.
+#[rstest]
+#[case::both_omitted(json!({}))]
+#[case::cache_mode_stored(json!({"cache_mode":"explicit"}))]
+#[case::wire_api_stored_as_null(json!({"wire_api":null}))]
+#[tokio::test]
+async fn replaying_a_model_stored_without_a_wire_api_is_idempotent(
+	validation: DefinitionValidation,
+	#[case] defaults: Value,
+	#[values(json!({}), json!({"wire_api":null}))] nulls: Value,
+) {
+	// Arrange
+	let mut request = model_config();
+	request["model_id"] = json!("anthropic/claude-haiku-5.5");
+	let mut stored = request.clone();
+	for (field, value) in defaults.as_object().unwrap() {
+		stored[field] = value.clone();
+	}
+	for (field, value) in nulls.as_object().unwrap() {
+		request[field] = value.clone();
+	}
+	let mut scope = scope_with(stored.clone());
+	// Act
+	let inserted = register_definition(
+		&mut scope,
+		&validation,
+		&definition("model", "model", request),
+		NODE,
+	)
+	.await
+	.unwrap();
+	// Assert
+	assert!(!inserted);
+	assert_eq!(scope.entries["model@1.0.0"].config, stored);
+}
+
 /// A new Native Agent caches when its model accepts breakpoints (ADR 0115).
 #[rstest]
 // model mode, projection, contract, declared => stored
 #[case::native_default(Some("explicit"), None, None, None, Some("explicit"))]
 #[case::model_without_breakpoints(Some("none"), None, None, None, None)]
 #[case::model_omits_the_mode(None, None, None, None, None)]
-#[case::declared_off_is_kept(Some("explicit"), None, None, Some("off"), Some("off"))]
+#[case::declared_off_is_kept(Some("explicit"), None, None, Some(json!("off")), Some("off"))]
+#[case::null_is_omitted(Some("explicit"), None, None, Some(Value::Null), Some("explicit"))]
 #[tokio::test]
 async fn new_native_agents_cache_when_their_model_accepts_breakpoints(
 	validation: DefinitionValidation,
 	#[case] model_mode: Option<&str>,
 	#[case] projection: Option<&str>,
 	#[case] contract: Option<&str>,
-	#[case] declared: Option<&str>,
+	#[case] declared: Option<Value>,
 	#[case] stored: Option<&str>,
 ) {
 	// Arrange
@@ -429,7 +545,7 @@ async fn new_native_agents_cache_when_their_model_accepts_breakpoints(
 		config["harness_contract"] = json!(contract);
 	}
 	if let Some(declared) = declared {
-		config["prompt_cache"] = json!(declared);
+		config["prompt_cache"] = declared;
 	}
 	// Act
 	register_definition(

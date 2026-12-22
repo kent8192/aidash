@@ -14,6 +14,7 @@ use crate::{
 };
 use aidash_domain::{
 	agent_plugin::PluginTools,
+	harness_contract::{HarnessContract, system_text},
 	model::ModelConfig,
 	provider::{InputFormat, ModelContext, ModelRequest},
 	registry::{
@@ -244,8 +245,8 @@ async fn prepare(
 				.map(|alias| (alias.clone(), b.identity.local()))
 		})
 		.collect();
-	let mut instructions = aidash_domain::harness_contract::system_text(
-		Default::default(),
+	let mut instructions = system_text(
+		HarnessContract::from_omitted(),
 		&Default::default(),
 		"",
 		&[],

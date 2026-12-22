@@ -10,18 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 #[derive(
-	Debug,
-	Clone,
-	Copy,
-	Default,
-	PartialEq,
-	Eq,
-	PartialOrd,
-	Ord,
-	Hash,
-	Serialize,
-	Deserialize,
-	JsonSchema,
+	Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum HarnessContract {
@@ -36,12 +25,20 @@ pub enum HarnessContract {
 	/// Version 5: `structured@3` with Instruction precedence stated, so the
 	/// model ranks Tenant Instructions, Node Instructions and a Duty's mission
 	/// and procedure (#1007, #1010). Native Projection Version only.
-	#[default]
 	#[serde(rename = "structured@4")]
 	Structured4,
 }
 
 impl HarnessContract {
+	/// What a definition that names no Harness Contract means.
+	pub const fn from_omitted() -> Self {
+		Self::Structured4
+	}
+
+	pub const fn latest() -> Self {
+		Self::Structured4
+	}
+
 	/// The version number recorded on Usage Records.
 	pub fn number(self) -> u8 {
 		match self {

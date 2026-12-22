@@ -45,6 +45,7 @@ impl ResponsesProvider {
 	fn call_context(
 		&self,
 		max_output_tokens: Option<u32>,
+		cache_breakpoints: bool,
 		provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
 	) -> Context {
 		let mut context = self.context.clone();
@@ -53,7 +54,7 @@ impl ResponsesProvider {
 			model: self.config.model_id.clone(),
 			operations: vec![Operation::Chat],
 			max_output_tokens,
-			cache_breakpoints: false,
+			cache_breakpoints,
 			call: None,
 			hosts: vec![],
 		});
@@ -272,8 +273,7 @@ pub(super) fn drop_unreplayable_reasoning(body: &mut Value) {
 /// sends conversation state or a previous response ID. A Run's opaque
 /// `session_id` keeps it on one provider, as on chat. Streaming
 /// is added by the caller only when the model streams.
-#[cfg(test)]
-fn openrouter_request_body(
+pub(super) fn openrouter_request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,
 	salt: Option<&str>,
@@ -302,6 +302,9 @@ fn openrouter_request_body(
 	}
 	if let Some(session) = session {
 		body["session_id"] = json!(session);
+	}
+	if config.explicit_cache_only() {
+		body["prompt_cache_options"] = json!({"mode": "explicit"});
 	}
 	Ok(body)
 }
@@ -333,7 +336,11 @@ impl ModelProvider for ResponsesProvider {
 		tokio::time::timeout(deadline, async {
 			request.validate()?;
 
-			if request.cache_breakpoints {
+			// A plan never takes breakpoints, and an OpenRouter route only
+			// when its definition declares them (ADR 0019, ADR 0251).
+			if request.cache_breakpoints
+				&& (self.is_plan() || !self.config.accepts_cache_breakpoints())
+			{
 				return Err(Error::Invalid(format!(
 					"model {} does not accept cache breakpoints",
 					self.config.model_id
@@ -424,7 +431,11 @@ impl ResponsesProvider {
 			.as_ref()
 			.map(|(_, s)| s.clone())
 			.unwrap_or_else(|| session.clone());
-		let context = self.call_context(request.max_output_tokens, request.provider_tools.clone());
+		let context = self.call_context(
+			request.max_output_tokens,
+			false,
+			request.provider_tools.clone(),
+		);
 		let source = self.source();
 		let in_history_exposure = request.in_history_exposure;
 		// OpenAI may reject an access token that has not expired; one
@@ -449,6 +460,7 @@ impl ResponsesProvider {
 							reasoning_effort: self.config.reasoning_effort,
 							provider_preferences: None,
 							session_id: effective_session.as_deref(),
+							explicit_cache_only: false,
 							streaming: true,
 						},
 					)?,
@@ -585,17 +597,9 @@ impl ResponsesProvider {
 		for part in &request.content_parts {
 			let modality = match part {
 				ContentPart::Handle(handle) if handle.is_image() => Some("image"),
-				ContentPart::Handle(handle) if handle.is_audio() => {
-					return Err(Error::Invalid(
-						"The OpenRouter Responses adapter does not accept audio input".into(),
-					));
-				}
+				ContentPart::Handle(handle) if handle.is_audio() => Some("audio"),
 				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => Some("image"),
-				ContentPart::Audio { .. } => {
-					return Err(Error::Invalid(
-						"The OpenRouter Responses adapter does not accept audio input".into(),
-					));
-				}
+				ContentPart::Audio { .. } => Some("audio"),
 				_ => None,
 			};
 			if let Some(modality) = modality
@@ -609,7 +613,11 @@ impl ResponsesProvider {
 		}
 		let mut context = crate::data_protection::context(
 			self.access.as_ref(),
-			&self.call_context(request.max_output_tokens, request.provider_tools.clone()),
+			&self.call_context(
+				request.max_output_tokens,
+				request.cache_breakpoints,
+				request.provider_tools.clone(),
+			),
 		)
 		.await?;
 		aidash_application::provider_tools::admit_request(
@@ -677,11 +685,21 @@ impl ResponsesProvider {
 			Option<String>,
 			&[ContentPart],
 		) = match replayed {
-			Some((body, replay_session)) => (
-				aidash_domain::provider::wire::WireBody::from_json_value(&body)?,
-				replay_session,
-				&[],
-			),
+			Some((body, replay_session)) => {
+				// A captured prefix keeps the markers it was sent with, so
+				// this call needs the authority to send them again. It is only
+				// replayed when this model accepts them.
+				context
+					.inference
+					.as_mut()
+					.expect("inference context")
+					.cache_breakpoints |= input::has_breakpoints(&body);
+				(
+					aidash_domain::provider::wire::WireBody::from_json_value(&body)?,
+					replay_session,
+					&[],
+				)
+			}
 			None => (
 				aidash_domain::provider::wire::build_responses_wire_body(
 					request,
@@ -694,6 +712,7 @@ impl ResponsesProvider {
 						reasoning_effort: self.config.reasoning_effort,
 						provider_preferences: Some(&preferences),
 						session_id: session.as_deref(),
+						explicit_cache_only: self.config.explicit_cache_only(),
 						streaming,
 					},
 				)?,
