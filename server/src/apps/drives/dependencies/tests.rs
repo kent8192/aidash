@@ -152,6 +152,7 @@ impl Fixture {
 				task_id: Some(run.task_id),
 				run_id: Some(run.id),
 				operation_id: Some(operation),
+				sources: None,
 			},
 			evidence,
 		)

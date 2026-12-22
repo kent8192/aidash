@@ -2517,6 +2517,10 @@ mod tests {
 			}),
 			t(2),
 		);
+		let places = crate::settlement::ReadPlaces {
+			files: Sha256Digest::parse(&"4".repeat(64)).unwrap(),
+			space_base: Some(Sha256Digest::parse(&"5".repeat(64)).unwrap()),
+		};
 		conclude(
 			&mut q,
 			CheckFinding::Read {
@@ -2527,7 +2531,7 @@ mod tests {
 				source: crate::settlement::ProofSource::Accepted {
 					delivery: uuid::Uuid::nil(),
 				},
-				space_base: Some(Sha256Digest::parse(&"5".repeat(64)).unwrap()),
+				places: Some(places.clone()),
 			},
 			t(3),
 		);
@@ -2540,9 +2544,8 @@ mod tests {
 			q.pilot_gate
 				.as_ref()
 				.and_then(PilotGate::proved_by)
-				.and_then(|(_, space_base)| space_base)
-				.map(Sha256Digest::as_str),
-			Some("5".repeat(64).as_str())
+				.and_then(|(_, places)| places),
+			Some(&places)
 		);
 		assert_eq!(
 			q.next_dispatch_item(admit(t(3))).as_deref(),

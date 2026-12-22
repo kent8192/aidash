@@ -553,7 +553,7 @@ async fn current_work(
 ) -> Result<BTreeSet<aidash_domain::settlement::DeliverableId>> {
 	use crate::apps::workspaces::repositories::lineage;
 	let graph = lineage::load_graph_in(&mut *tx, tenant, root_task).await?;
-	let mut current = lineage::outputs::handed_over_in(tx, &graph, root_task).await?;
+	let mut current = lineage::outputs::made_in(tx, &graph, root_task).await?;
 	let mut latest: BTreeMap<(&str, &str), Uuid> = BTreeMap::new();
 	for result in &state.results {
 		latest.insert((&result.task, &result.name), result.version);

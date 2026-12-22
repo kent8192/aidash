@@ -1190,9 +1190,11 @@ pub(crate) mod fold;
 pub(crate) mod inspection;
 pub(crate) mod lifecycle;
 mod locks;
-pub(crate) use locks::{lock_for_finalization, space as hold_space};
+pub(crate) use locks::lock_for_finalization;
 pub(crate) mod locked;
-pub(super) async fn try_lock_space(
+/// Hold `space` until the transaction ends, so that nobody publishes a Base in it
+/// meanwhile. `false` when somebody else holds it; the transaction stays usable.
+pub(crate) async fn try_lock_space(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	space: Uuid,

@@ -48,7 +48,8 @@ struct DerivationPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HandoverPayload {
-	message_id: Uuid,
+	/// What handed it over: a Message, an attempt or the result of an item.
+	carrier: Uuid,
 	deliverable_id: DeliverableId,
 }
 
@@ -415,7 +416,7 @@ pub(crate) async fn load_graph_in(
 			}
 			KIND_HANDED_OVER => {
 				let handover: HandoverPayload = serde_json::from_value(payload)?;
-				graph.record_handover(handover.message_id, handover.deliverable_id)?;
+				graph.record_handover(handover.carrier, handover.deliverable_id)?;
 			}
 			KIND_CONFIRMED_RESULT => {
 				let result: ConfirmedResult = serde_json::from_value(payload)?;

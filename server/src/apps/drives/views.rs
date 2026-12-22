@@ -517,6 +517,7 @@ async fn mutate(access: &mut Access, node: &NodeName, input: Mutation) -> Result
 		task_id: None,
 		run_id: producer,
 		operation_id: None,
+		sources: None,
 	};
 	let result = db::publish(
 		access.tx.native_mut(),

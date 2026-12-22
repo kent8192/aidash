@@ -1550,6 +1550,8 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 	};
 	publish("out/a.csv", 'a').await;
 	publish("out/b.csv", 'b').await;
+	publish("報告.csv", '1').await;
+	publish("最終報告.csv", '2').await;
 
 	// A note hands over the file it names, although the Run had made both.
 	let mut tx = env.begin().await;
@@ -1569,27 +1571,48 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
 		.await
 		.unwrap();
-	let a = graph
-		.produced()
-		.keys()
-		.copied()
-		.find(|id| {
-			graph.bindings_for(*id).iter().any(|binding| {
-				matches!(
-					binding,
-					DeliverableBinding::DriveVersion { normalized_path, .. }
-						if normalized_path == "out/a.csv"
-				)
+	let published = |path: &str| {
+		graph
+			.produced()
+			.keys()
+			.copied()
+			.find(|id| {
+				graph.bindings_for(*id).iter().any(|binding| {
+					matches!(
+						binding,
+						DeliverableBinding::DriveVersion { normalized_path, .. }
+							if normalized_path == path
+					)
+				})
 			})
-		})
-		.unwrap();
+			.unwrap()
+	};
+	let a = published("out/a.csv");
 	assert_eq!(
 		graph.confirmed_result(note.id).unwrap().deliverables,
 		BTreeSet::from([a])
 	);
 
-	// The layer file that was published is the same Deliverable. Other content is
-	// not, and equal files of two folders stay two.
+	// The name of one file ends with the whole name of another one. Only the
+	// longer one is written here.
+	let longer = published("最終報告.csv");
+	let named = Message::insert_fixture(
+		tx.as_mut(),
+		card,
+		"research",
+		"「最終報告.csv」を確認してください。",
+		"longer-file",
+		Some(run.id),
+	)
+	.await
+	.unwrap();
+	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+		.await
+		.unwrap();
+	assert_eq!(graph.handed_over(named.id), BTreeSet::from([longer]));
+
+	// The layer file that was published is the same Deliverable, because the
+	// publisher names it. Equal content or a similar path is no reason.
 	let at = |place: outputs::Place, content: &str| outputs::Output {
 		place,
 		digest: Some(content.repeat(64)),
@@ -1597,37 +1620,21 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 	};
 	let layer = |path: &str| outputs::Place::TaskLayer { path: path.into() };
 	let drive_id = Uuid::new_v4();
-	let drive = |path: &str| outputs::Place::Drive {
+	let drive = |path: &str, from: &str, content: &str| outputs::Place::Drive {
 		drive_id,
 		version: 1,
 		path: path.into(),
+		source: Some(outputs::Source::Sandbox {
+			path: from.into(),
+			digest: content.repeat(64),
+			bytes: Some(1),
+		}),
 	};
-	let ids = outputs::record_in(
-		tx.as_mut(),
-		&env.tenant,
-		producer.id,
-		Some(run.id),
-		&[
-			at(layer("a.csv"), "a"),
-			at(layer("b.csv"), "c"),
-			at(drive("x/e.txt"), "e"),
-			at(drive("y/e.txt"), "e"),
-			at(layer("y/e.txt"), "e"),
-		],
-	)
-	.await
-	.unwrap();
-	assert_eq!(ids[0], a);
-	assert_eq!(BTreeSet::from_iter(ids[..4].iter()).len(), 4);
-	assert_eq!(ids[4], ids[3]);
-
-	// Two attachments with the same bytes, each taken from one of the two folders.
-	// An attachment is a copy of the file at its path, not of every equal file.
-	let mut attachments = Vec::new();
-	for path in ["x/e.txt", "y/e.txt"] {
-		let id = attachment_row(tx.as_mut(), &env.tenant, card, 'e').await;
+	// A short path is attached first. The longer paths that end with it are other
+	// files, although their content is the same.
+	let attach = async |tx: &mut dyn TransactionExecutor, path: &str, attachment: Uuid| {
 		outputs::record_attached_in(
-			tx.as_mut(),
+			tx,
 			&env.tenant,
 			&outputs::AttachedFile {
 				task: producer.id,
@@ -1636,11 +1643,53 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 				digest: &"e".repeat(64),
 				bytes: 1,
 				thread: card,
-				attachment: id,
+				attachment,
 			},
 		)
 		.await
 		.unwrap();
+	};
+	let short = attachment_row(tx.as_mut(), &env.tenant, card, 'e').await;
+	attach(tx.as_mut(), "e.txt", short).await;
+	let ids = outputs::record_in(
+		tx.as_mut(),
+		&env.tenant,
+		producer.id,
+		Some(run.id),
+		&[
+			at(layer("a.csv"), "a"),
+			at(layer("b.csv"), "c"),
+			at(drive("pub/x/e.txt", "x/e.txt", "e"), "e"),
+			at(drive("pub/y/e.txt", "y/e.txt", "e"), "e"),
+			at(layer("y/e.txt"), "e"),
+			at(layer("e.txt"), "e"),
+			// A merge published other content than the file had.
+			at(drive("pub/b.csv", "b.csv", "c"), "d"),
+		],
+	)
+	.await
+	.unwrap();
+	assert_ne!(ids[0], a);
+	assert_eq!(ids[4], ids[3]);
+	assert_eq!(
+		BTreeSet::from([ids[0], ids[1], ids[2], ids[3], ids[5], ids[6]]).len(),
+		6
+	);
+	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+		.await
+		.unwrap();
+	assert!(graph.derived_from(ids[6]).any(|from| from == ids[1]));
+	assert!(graph.bindings_for(ids[5]).iter().any(|binding| matches!(
+		binding,
+		DeliverableBinding::ThreadAttachment { attachment_id, .. } if *attachment_id == short
+	)));
+
+	// Two attachments with the same bytes, each taken from one of the two folders.
+	// An attachment is a copy of the file at its path, not of every equal file.
+	let mut attachments = Vec::new();
+	for path in ["x/e.txt", "y/e.txt"] {
+		let id = attachment_row(tx.as_mut(), &env.tenant, card, 'e').await;
+		attach(tx.as_mut(), path, id).await;
 		attachments.push(id);
 	}
 	// The Message carries the first of them and names no other file.

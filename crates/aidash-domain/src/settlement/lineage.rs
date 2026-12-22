@@ -519,7 +519,7 @@ pub struct LineageGraph {
 	production_order: BTreeMap<DeliverableId, u64>,
 	next_order: u64,
 	bindings: BTreeMap<DeliverableId, Vec<DeliverableBinding>>,
-	/// What each Message handed over, by the ID of the Message.
+	/// What was handed over, by the ID of what carried it.
 	handed_over: BTreeMap<Uuid, BTreeSet<DeliverableId>>,
 	confirmed_results: BTreeMap<Uuid, ConfirmedResult>,
 	consumptions: Vec<ConsumedInput>,
@@ -568,32 +568,26 @@ impl LineageGraph {
 		Ok(())
 	}
 
-	/// Record that `message_id` hands over `deliverable_id`. Whoever writes the
-	/// Message says so when it is written; nobody works it out later.
-	pub fn record_handover(
-		&mut self,
-		message_id: Uuid,
-		deliverable_id: DeliverableId,
-	) -> Result<()> {
+	/// Record that `carrier` hands over `deliverable_id`. It is a Message, an
+	/// attempt that hands on what another one made, or the result of a Work Queue
+	/// item. Its author says so when it is written; nobody works it out later.
+	pub fn record_handover(&mut self, carrier: Uuid, deliverable_id: DeliverableId) -> Result<()> {
 		if !self.produced.contains_key(&deliverable_id) {
 			return Err(Error::Invalid(
-				"A Message hands over an unknown DeliverableId".into(),
+				"An unknown DeliverableId was handed over".into(),
 			));
 		}
 		self.handed_over
-			.entry(message_id)
+			.entry(carrier)
 			.or_default()
 			.insert(deliverable_id);
 		Ok(())
 	}
 
-	/// What `message_id` handed over. A completion gains the files of its Fold
-	/// when that Fold lands after it.
-	pub fn handed_over(&self, message_id: Uuid) -> BTreeSet<DeliverableId> {
-		self.handed_over
-			.get(&message_id)
-			.cloned()
-			.unwrap_or_default()
+	/// What `carrier` handed over. A completion gains the files of its Fold when
+	/// that Fold lands after it.
+	pub fn handed_over(&self, carrier: Uuid) -> BTreeSet<DeliverableId> {
+		self.handed_over.get(&carrier).cloned().unwrap_or_default()
 	}
 
 	pub fn record_confirmed_result(&mut self, result: ConfirmedResult) -> Result<()> {

@@ -329,7 +329,7 @@ impl Side {
 				source: ProofSource::Accepted {
 					delivery: uuid::Uuid::nil(),
 				},
-				space_base: None,
+				places: None,
 			},
 			Finding::WrongContent => CheckFinding::Read {
 				observed: digest(u128::MAX),
@@ -337,7 +337,7 @@ impl Side {
 				source: ProofSource::Accepted {
 					delivery: uuid::Uuid::nil(),
 				},
-				space_base: None,
+				places: None,
 			},
 			Finding::WrongReader => CheckFinding::Read {
 				observed: expected,
@@ -345,7 +345,7 @@ impl Side {
 				source: ProofSource::Accepted {
 					delivery: uuid::Uuid::nil(),
 				},
-				space_base: None,
+				places: None,
 			},
 			Finding::Missing => CheckFinding::Missing {
 				reason: reason("The result file does not exist."),

@@ -386,6 +386,9 @@ pub(super) struct Provenance<'a> {
 	pub task_id: Option<Uuid>,
 	pub run_id: Option<Uuid>,
 	pub operation_id: Option<Uuid>,
+	/// The file each published path was read from, where the publisher took it
+	/// from one that has its own Deliverable.
+	pub sources: Option<&'a BTreeMap<String, lineage::outputs::Source>>,
 }
 
 struct ManifestDelta {
@@ -572,6 +575,10 @@ async fn write_manifest(
 						drive_id: drive.id,
 						version,
 						path: path.clone(),
+						source: provenance
+							.sources
+							.and_then(|sources| sources.get(&path))
+							.cloned(),
 					},
 					digest: Some(digest.clone()),
 					bytes: u64::try_from(size).ok(),
@@ -1307,6 +1314,7 @@ pub(crate) async fn publish_test_files(
 			task_id: producer.map(|(task, _)| task),
 			run_id: producer.map(|(_, run)| run),
 			operation_id: None,
+			sources: None,
 		},
 	)
 	.await

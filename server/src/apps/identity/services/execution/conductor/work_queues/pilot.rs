@@ -18,7 +18,7 @@ use crate::{
 		execution::models::subnode_journal::batch,
 		workspaces::repositories::lineage::{
 			self,
-			outputs::{ItemResult, item_result_in},
+			outputs::{ItemResult, item_result},
 		},
 	},
 	authorization::identity::Actor,
@@ -31,7 +31,7 @@ use aidash_domain::{
 		CheckFinding, ConsumerReceipt, DeliverableBinding, DeliverableId, GateOperator,
 		GateOperatorKind, GateRefusal, NonEmptyReason, PilotCheck, PilotDelivery, PilotEndpoints,
 		PilotExit, PilotGate, PilotGateEvent, PilotGateInput, PilotInterventionReason,
-		PilotVerificationOutcome, ProofSource, QueueId, SampleProgress, Sha256Digest,
+		PilotVerificationOutcome, ProofSource, QueueId, ReadPlaces, SampleProgress, Sha256Digest,
 		UnverifiableReason, VerificationAuthority,
 	},
 	topology::{
@@ -378,7 +378,7 @@ async fn result_in(
 		return Ok(None);
 	};
 	let graph = lineage::load_graph_in(&mut *tx, &stream.tenant, root).await?;
-	item_result_in(tx, &graph, item_task).await
+	Ok(item_result(&graph, item_task))
 }
 
 /// Who reads the sample, from the journaled deliveries and the live team.
@@ -640,16 +640,18 @@ enum Lost {
 	/// The result is no longer where the consumer read it, or goes to another
 	/// Run than the one that read it.
 	Changed,
+	/// Somebody is publishing into the Space of the result, so nobody can tell.
+	Busy,
 }
 
-/// Whether what a read of `sample` from `space_base` showed still holds in this
+/// Whether what a read of `sample` at `places` showed still holds in this
 /// transaction. Its consumer's access and the taints change without any row of
 /// the queue.
 async fn lost_in(
 	access: &mut Access,
 	at: &GateAt,
 	sample: &Sample,
-	space_base: Option<&Sha256Digest>,
+	places: Option<&ReadPlaces>,
 	reader: &dyn ConsumerReader,
 ) -> Result<Option<Lost>> {
 	if let Some(delivery) = &sample.check.delivery {
@@ -676,12 +678,13 @@ async fn lost_in(
 		return Ok(None);
 	};
 	let standing = reader
-		.standing_in(access.tx.native_mut(), sample, *run, space_base)
+		.standing_in(access.tx.native_mut(), sample, *run, places)
 		.await?;
 	Ok(match standing {
 		Standing::Unchanged => None,
 		Standing::Denied => Some(Lost::Authority),
 		Standing::Changed => Some(Lost::Changed),
+		Standing::Busy => Some(Lost::Busy),
 	})
 }
 
@@ -733,10 +736,10 @@ pub(super) async fn recheck_proof_in(
 	};
 	let proof = gate(state, queue)?
 		.and_then(PilotGate::proved_by)
-		.map(|(source, base)| (source, base.cloned()));
+		.map(|(source, places)| (source, places.cloned()));
 	let lost = match proof {
-		Some((source, space_base)) if proved.consumer.source() == Some(source) => {
-			lost_in(access, at, &proved, space_base.as_ref(), reader).await?
+		Some((source, places)) if proved.consumer.source() == Some(source) => {
+			lost_in(access, at, &proved, places.as_ref(), reader).await?
 		}
 		_ => Some(Lost::Changed),
 	};
@@ -744,7 +747,9 @@ pub(super) async fn recheck_proof_in(
 		None => return Ok(()),
 		Some(Lost::Authority) => PilotGateInput::ConsumerAuthorityRevoked,
 		Some(Lost::Tainted(id)) => PilotGateInput::DeliverableTainted(id),
-		Some(Lost::Changed) => PilotGateInput::DeliveryChanged,
+		// Nothing may start on a proof nobody can confirm. Waiting for the Space
+		// here would have no end; the next check has a deadline.
+		Some(Lost::Changed | Lost::Busy) => PilotGateInput::DeliveryChanged,
 	};
 	observe_in(&f.store, &mut **access.tx, state, queue, &input, at.now).await
 }
@@ -839,7 +844,7 @@ async fn inspect(sample: &Sample, reader: &dyn ConsumerReader) -> PilotReadOutco
 			Some(result) => PilotReadOutcome::Read {
 				observed: result.digest.clone(),
 				mismatched: Vec::new(),
-				space_base: None,
+				places: None,
 			},
 			None => PilotReadOutcome::Unverifiable {
 				reason: UnverifiableReason::PublicationPending,
@@ -867,7 +872,7 @@ fn finding(sample: &Sample, outcome: PilotReadOutcome) -> Result<Finding> {
 		PilotReadOutcome::Read {
 			observed,
 			mismatched,
-			space_base,
+			places,
 		} => {
 			let (Consumer::Reads { role, .. } | Consumer::Accepted { role, .. }, Some(source)) =
 				(&sample.consumer, sample.consumer.source())
@@ -880,7 +885,7 @@ fn finding(sample: &Sample, outcome: PilotReadOutcome) -> Result<Finding> {
 					observed,
 					authority,
 					source,
-					space_base,
+					places,
 				},
 				mismatched,
 				"The consumer read the pilot result.".to_owned(),
@@ -952,14 +957,10 @@ async fn conclude_in(
 		}
 		(
 			CheckFinding::Read {
-				observed,
-				space_base,
-				..
+				observed, places, ..
 			},
 			Some(delivery),
-		) if *observed == delivery.digest => {
-			lost_in(access, at, sample, space_base.as_ref(), reader).await?
-		}
+		) if *observed == delivery.digest => lost_in(access, at, sample, places.as_ref(), reader).await?,
 		_ => None,
 	};
 	// Nothing is known about what is there now, which the next check finds out.
@@ -980,6 +981,13 @@ async fn conclude_in(
 			replaced = unknown(
 				UnverifiableReason::PublicationPending,
 				"The delivered result or its consumer changed during the read.",
+			)?;
+			&replaced
+		}
+		Some(Lost::Busy) => {
+			replaced = unknown(
+				UnverifiableReason::PublicationPending,
+				"Another Run is publishing into the Space of the delivered result.",
 			)?;
 			&replaced
 		}

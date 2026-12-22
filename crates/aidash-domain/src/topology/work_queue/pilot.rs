@@ -339,7 +339,7 @@ mod tests {
 				source: crate::settlement::ProofSource::Accepted {
 					delivery: uuid::Uuid::nil(),
 				},
-				space_base: None,
+				places: None,
 			},
 		};
 		tell(&mut queue, &conclude, t(3));

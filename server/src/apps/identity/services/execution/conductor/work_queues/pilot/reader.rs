@@ -26,7 +26,7 @@ use crate::{
 use aidash_application::ports::blob_store::BlobStore;
 use aidash_domain::{
 	nodes::NodeName,
-	settlement::{DeliverableBinding, DeliverableId, Sha256Digest, UnverifiableReason},
+	settlement::{DeliverableBinding, DeliverableId, ReadPlaces, Sha256Digest, UnverifiableReason},
 };
 use reinhardt::db::orm::Model as _;
 use reinhardt::query::{
@@ -52,8 +52,8 @@ pub(crate) enum PilotReadOutcome {
 	Read {
 		observed: Sha256Digest,
 		mismatched: Vec<Mismatch>,
-		/// The Space Base version that held the consumer's Space files.
-		space_base: Option<Sha256Digest>,
+		/// Where the consumer read each file. `None` when it read none itself.
+		places: Option<ReadPlaces>,
 	},
 	/// A file the item handed over is confirmed absent (repairable, no taint).
 	MissingExpectedOutput(String),
@@ -71,8 +71,12 @@ pub(crate) enum Standing {
 	Unchanged,
 	/// The consumer may not read at least one file.
 	Denied,
-	/// The consumer may read what is there, but a file is gone or replaced.
+	/// The consumer may read what is there, but a file is gone or replaced, or
+	/// lies at another place than the one that was read.
 	Changed,
+	/// Somebody is publishing into the Space of the result, so nothing about its
+	/// files is certain in this transaction.
+	Busy,
 }
 
 /// Reads one sample as the Run the host resolved from the journaled delivery.
@@ -80,15 +84,16 @@ pub(crate) enum Standing {
 pub(crate) trait ConsumerReader: Send + Sync {
 	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome;
 	/// How the result stands for the consumer in the host's own transaction, after
-	/// a read from `space_base`. It stays so until that transaction ends. Asks the
-	/// database only: a Space Base that moved on counts as a change, and the next
-	/// read opens its manifest outside the transaction.
+	/// a read at `places`. It stays so until that transaction ends. Asks the
+	/// database only: a Space Base that moved on counts as a change, and so does a
+	/// file that is now found elsewhere. The next read opens both outside the
+	/// transaction.
 	async fn standing_in(
 		&self,
 		tx: &mut native::Transaction,
 		sample: &Sample,
 		consumer: Uuid,
-		space_base: Option<&Sha256Digest>,
+		places: Option<&ReadPlaces>,
 	) -> Result<Standing>;
 }
 
@@ -150,12 +155,16 @@ impl ThreadSpace {
 		tenant: &str,
 		thread: Uuid,
 		files: &[ItemFile],
-	) -> Result<Option<Self>> {
+	) -> Result<Held> {
 		let Some(id) = Self::id(access, tenant, thread, files).await? else {
-			return Ok(None);
+			return Ok(Held::Free(None));
 		};
-		task_pods::hold_space(&mut **access.tx, tenant, id).await?;
-		Self::at(access, id).await.map(Some)
+		if !task_pods::try_lock_space(&mut **access.tx, tenant, id).await? {
+			return Ok(Held::Busy);
+		}
+		Self::at(access, id)
+			.await
+			.map(|space| Held::Free(Some(space)))
 	}
 
 	async fn id(
@@ -196,6 +205,16 @@ impl ThreadSpace {
 		self.base.as_ref().map(|base| base.digest.as_str())
 	}
 }
+
+enum Held {
+	/// No file lies in a Space, or its Base stays as it is.
+	Free(Option<ThreadSpace>),
+	/// Somebody else holds the Space, as a Fold does that publishes into it.
+	Busy,
+}
+
+/// What a lookup found, and at which place. A file that is nowhere has none.
+type Sighting<'f> = (Lookup, Option<&'f DeliverableBinding>);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Lookup {
@@ -242,16 +261,16 @@ impl<'a> ConsumerRunReader<'a> {
 		Ok((access, run.thread_id))
 	}
 
-	/// Find every file through the consumer's current access, with the digest of
-	/// the one Space Base version all of them were looked up in.
-	async fn locate(
+	/// Find every file and its place through the consumer's current access, with
+	/// the digest of the one Space Base version all of them were looked up in.
+	async fn locate<'f>(
 		&self,
 		tenant: &str,
 		consumer: Uuid,
-		files: &[ItemFile],
-	) -> Result<(Vec<Found>, Option<String>)> {
+		files: &'f [ItemFile],
+	) -> Result<(Vec<(Found, Option<&'f DeliverableBinding>)>, Option<String>)> {
 		let (mut access, thread) = self.access(tenant, consumer).await?;
-		let looked: Result<(Option<ThreadSpace>, Vec<Lookup>)> = async {
+		let looked: Result<(Option<ThreadSpace>, Vec<Sighting<'f>>)> = async {
 			let space = ThreadSpace::of(&mut access, tenant, thread, files).await?;
 			let mut lookups = Vec::with_capacity(files.len());
 			for file in files {
@@ -269,11 +288,14 @@ impl<'a> ConsumerRunReader<'a> {
 		};
 		let found = lookups
 			.into_iter()
-			.map(|lookup| match lookup {
-				Lookup::Found(found) => found,
-				Lookup::InSpace(path) => manifest
-					.get(&path)
-					.map_or(Found::Absent, |digest| Found::Blob(digest.clone())),
+			.map(|(lookup, place)| {
+				let found = match lookup {
+					Lookup::Found(found) => found,
+					Lookup::InSpace(path) => manifest
+						.get(&path)
+						.map_or(Found::Absent, |digest| Found::Blob(digest.clone())),
+				};
+				(found, place)
 			})
 			.collect();
 		Ok((found, base.map(|base| base.digest)))
@@ -314,7 +336,7 @@ impl<'a> ConsumerRunReader<'a> {
 		// depend on which file came first.
 		let mut missing = None;
 		let mut pending = None;
-		for (file, found) in result.files.iter().zip(&found) {
+		for (file, (found, _)) in result.files.iter().zip(&found) {
 			let digest = match found {
 				Found::Absent => {
 					missing.get_or_insert_with(|| place_name(file));
@@ -375,7 +397,10 @@ impl<'a> ConsumerRunReader<'a> {
 				)?
 			},
 			mismatched,
-			space_base: space_base.as_deref().map(Sha256Digest::parse).transpose()?,
+			places: Some(read_places(
+				current.iter().map(|(_, place)| *place),
+				space_base.as_deref(),
+			)?),
 		})
 	}
 }
@@ -395,7 +420,7 @@ impl ConsumerReader for ConsumerRunReader<'_> {
 		tx: &mut native::Transaction,
 		sample: &Sample,
 		consumer: Uuid,
-		space_base: Option<&Sha256Digest>,
+		places: Option<&ReadPlaces>,
 	) -> Result<Standing> {
 		let files = sample.result.as_ref().map_or(&[][..], |r| &r.files);
 		let tenant = sample.check.route.queue.tenant();
@@ -415,7 +440,7 @@ impl ConsumerReader for ConsumerRunReader<'_> {
 			Err(error) if error.is_forbidden() => return Ok(Standing::Denied),
 			Err(error) => return Err(error),
 		};
-		let standing = standing_of(&mut access, tenant, run.thread_id, files, space_base).await;
+		let standing = standing_of(&mut access, tenant, run.thread_id, files, places).await;
 		access.finish_borrow().await?;
 		standing
 	}
@@ -465,52 +490,80 @@ fn place_name(file: &ItemFile) -> String {
 	}
 }
 
-/// Look at every file: a missing one never hides that another is denied.
+/// The places of a read. `space_base` is the version its Space files came from.
+pub(super) fn read_places<'f>(
+	places: impl IntoIterator<Item = Option<&'f DeliverableBinding>>,
+	space_base: Option<&str>,
+) -> Result<ReadPlaces> {
+	let mut hasher = Sha256::new();
+	let mut in_space = false;
+	for place in places {
+		in_space |= matches!(place, Some(DeliverableBinding::SpaceFile { .. }));
+		hasher.update(serde_json::to_vec(&place)?);
+		hasher.update(b"\n");
+	}
+	Ok(ReadPlaces {
+		files: Sha256Digest::parse(&format!("{:x}", hasher.finalize()))?,
+		space_base: space_base
+			.filter(|_| in_space)
+			.map(Sha256Digest::parse)
+			.transpose()?,
+	})
+}
+
+/// Look at every file: a missing one never hides that another is denied, and a
+/// file at another place than the one that was read has to be read there.
 async fn standing_of(
 	access: &mut Access,
 	tenant: &str,
 	thread: Uuid,
 	files: &[ItemFile],
-	space_base: Option<&Sha256Digest>,
+	read: Option<&ReadPlaces>,
 ) -> Result<Standing> {
-	let space = ThreadSpace::held(access, tenant, thread, files).await?;
-	let base = space.as_ref().and_then(ThreadSpace::digest);
-	let mut standing = Standing::Unchanged;
+	let space = match ThreadSpace::held(access, tenant, thread, files).await? {
+		Held::Free(space) => space,
+		Held::Busy => return Ok(Standing::Busy),
+	};
+	let mut same = true;
+	let mut places = Vec::with_capacity(files.len());
 	for file in files {
-		let there = match look_up(access, tenant, space.as_ref(), file).await {
-			Ok(Lookup::Found(Found::Blob(digest) | Found::Inline(digest))) => {
-				digest == file.digest.as_str()
+		let (there, place) = match look_up(access, tenant, space.as_ref(), file).await {
+			Ok((Lookup::Found(Found::Blob(digest) | Found::Inline(digest)), place)) => {
+				(digest == file.digest.as_str(), place)
 			}
-			Ok(Lookup::Found(Found::Absent)) | Err(Error::NotFound(_)) => false,
-			Ok(Lookup::InSpace(_)) => match (space_base, base) {
-				(Some(read), Some(base)) => read.as_str() == base,
-				_ => false,
-			},
+			// The version of the Base below stands for what lies at the path.
+			Ok((Lookup::InSpace(_), place)) => (true, place),
+			Ok((Lookup::Found(Found::Absent), _)) | Err(Error::NotFound(_)) => (false, None),
 			Err(error) if error.is_forbidden() => return Ok(Standing::Denied),
 			Err(error) => return Err(error),
 		};
-		if !there {
-			standing = Standing::Changed;
-		}
+		same &= there;
+		places.push(place);
 	}
-	Ok(standing)
+	let base = space.as_ref().and_then(ThreadSpace::digest);
+	let now = read_places(places, base)?;
+	Ok(if same && read == Some(&now) {
+		Standing::Unchanged
+	} else {
+		Standing::Changed
+	})
 }
 
 /// Find one file under the consumer's access, at the first of its places the
 /// consumer may read. `space` is what its Thread mounts. A file that is gone
 /// from one place while another is denied counts as denied: it still exists.
-pub(super) async fn look_up(
+pub(super) async fn look_up<'f>(
 	access: &mut Access,
 	tenant: &str,
 	space: Option<&ThreadSpace>,
-	file: &ItemFile,
-) -> Result<Lookup> {
+	file: &'f ItemFile,
+) -> Result<Sighting<'f>> {
 	let mut denied = None;
 	let mut unknown = None;
 	for place in &file.places {
 		match look_up_at(access, tenant, space, place).await {
 			Ok(Lookup::Found(Found::Absent)) => {}
-			Ok(found) => return Ok(found),
+			Ok(found) => return Ok((found, Some(place))),
 			Err(error) if error.is_forbidden() => denied = denied.or(Some(error)),
 			Err(error @ Error::NotFound(_)) => unknown = unknown.or(Some(error)),
 			Err(error) => return Err(error),
@@ -518,7 +571,7 @@ pub(super) async fn look_up(
 	}
 	match denied.or(unknown) {
 		Some(error) => Err(error),
-		None => Ok(Lookup::Found(Found::Absent)),
+		None => Ok((Lookup::Found(Found::Absent), None)),
 	}
 }
 

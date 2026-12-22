@@ -231,6 +231,19 @@ pub enum ProofSource {
 	Accepted { delivery: Uuid },
 }
 
+/// Where a consumer found each file of a result. A proof is of these places: a
+/// copy that lies elsewhere was not read, whatever it holds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadPlaces {
+	/// The digest of the places, one for each file in the order of the result.
+	pub files: Sha256Digest,
+	/// The version of the Space Base that held those of them that lie in one. A
+	/// Space Base changes in place, so the proof is of this version only.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub space_base: Option<Sha256Digest>,
+}
+
 /// What the reader observed. The gate decides what it means.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "finding", rename_all = "snake_case")]
@@ -239,10 +252,9 @@ pub enum CheckFinding {
 		observed: Sha256Digest,
 		authority: VerificationAuthority,
 		source: ProofSource,
-		/// The version of the Space Base the consumer's files were read from. A
-		/// Space Base changes in place, so the proof is of this version only.
+		/// Absent when the recipient accepted the result and no Run read it.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
-		space_base: Option<Sha256Digest>,
+		places: Option<ReadPlaces>,
 	},
 	/// The expected result is confirmed absent.
 	Missing { reason: NonEmptyReason },
@@ -294,8 +306,9 @@ pub enum PilotGateInput {
 	/// The queue reopened failed items after a Breaker Hold.
 	AttemptsReopened,
 	ConsumerAuthorityRevoked,
-	/// What the consumer read no longer lies where it was handed over, or the
-	/// consumer that read it is no longer the one the result goes to.
+	/// What the consumer read no longer lies where it read it, or nobody can tell
+	/// just now, or the consumer that read it is no longer the one the result
+	/// goes to.
 	DeliveryChanged,
 	/// Name the one queue item whose work reads the current sample.
 	DesignateVerifier {
@@ -631,20 +644,13 @@ impl PilotGate {
 		self.waves.contains_key(wave)
 	}
 
-	/// How the live proof came about, and the Space Base version it was read
-	/// from, if it read one.
-	pub fn proved_by(&self) -> Option<(ProofSource, Option<&Sha256Digest>)> {
+	/// How the live proof came about, and where its Run read the files.
+	pub fn proved_by(&self) -> Option<(ProofSource, Option<&ReadPlaces>)> {
 		let active = self.active.as_ref()?;
 		match (&active.standing, &active.last_conclusion) {
-			(
-				Some(Standing::Verified(_)),
-				Some((
-					_,
-					CheckFinding::Read {
-						source, space_base, ..
-					},
-				)),
-			) => Some((*source, space_base.as_ref())),
+			(Some(Standing::Verified(_)), Some((_, CheckFinding::Read { source, places, .. }))) => {
+				Some((*source, places.as_ref()))
+			}
 			_ => None,
 		}
 	}
@@ -1105,7 +1111,7 @@ impl PilotGate {
 				observed,
 				authority,
 				source: _,
-				space_base: _,
+				places: _,
 			} => {
 				let delivery = check.delivery.as_ref().ok_or(GateRefusal::Invalid)?;
 				let receipt = ConsumerReceipt::new(
