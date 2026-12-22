@@ -618,6 +618,23 @@ impl OperationReconciliationScope for Scope<'_> {
 		self.external_agent_wakes.extend(wakes);
 		Ok(())
 	}
+	async fn external_agent_join_sign_in(
+		&mut self,
+		operation: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<()> {
+		let profile = self.external_agent_profile(harness)?;
+		let run = self.run.as_ref().expect("reconciliation scope loaded").id;
+		external_agent_profiles::open_or_join_sign_in(
+			self.access.tx.as_mut(),
+			&profile,
+			observed_generation,
+			external_agent_profiles::WaitSubscriptionTarget::seat(run, operation),
+		)
+		.await?;
+		Ok(())
+	}
 	async fn external_agent_await_sign_in(
 		&mut self,
 		operation: Uuid,

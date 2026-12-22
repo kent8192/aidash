@@ -5382,8 +5382,9 @@ impl Store {
 		response: Value,
 	) -> Result<HumanRequest> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let request = self.answer_in(tx.as_mut(), id, response, "human").await?;
+		let (request, wakes) = self.answer_in(tx.as_mut(), id, response, "human").await?;
 		tx.commit().await?;
+		wakes.deliver();
 		Ok(request)
 	}
 
@@ -5395,18 +5396,20 @@ impl Store {
 		response: Value,
 	) -> Result<HumanRequest> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let request = self.answer_in(tx.as_mut(), id, response, "system").await?;
+		let (request, wakes) = self.answer_in(tx.as_mut(), id, response, "system").await?;
 		tx.commit().await?;
+		wakes.deliver();
 		Ok(request)
 	}
 
+	/// The caller owns the commit, and delivers the wakes after it.
 	pub(crate) async fn answer_in(
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
 		response: Value,
 		actor: &str,
-	) -> Result<HumanRequest> {
+	) -> Result<(HumanRequest, super::external_agent_profiles::CardWakes)> {
 		human_interaction::validate_response(&response)?;
 		let original = HumanRequestRecord::read_in(tx, id, false)
 			.await?
@@ -5442,7 +5445,7 @@ impl Store {
 		let human_interaction::Answer::Write { response, actor } =
 			human_interaction::answer(&old, &run, response, actor)?
 		else {
-			return Ok(old);
+			return Ok((old, Default::default()));
 		};
 		let answered = HumanRequestRecord::record_answer(
 			tx,
@@ -5453,13 +5456,16 @@ impl Store {
 				.then_some(run.thread_id),
 		)
 		.await?;
-		if let Some(profile) = &profile {
-			super::external_agent_profiles::apply_answer(self, tx, profile, &answered, &response)
+		let wakes = match &profile {
+			Some(profile) => {
+				super::external_agent_profiles::apply_answer(
+					self, tx, profile, &answered, &response,
+				)
 				.await?
-				// The caller owns the commit.
-				.defer_to_sweep();
-		}
-		Ok(answered)
+			}
+			None => Default::default(),
+		};
+		Ok((answered, wakes))
 	}
 
 	#[allow(clippy::too_many_arguments)] // The tenancy scope joins existing parameters.

@@ -180,6 +180,8 @@ impl AcpSignalKind {
 	/// A refused sign-in or key says nothing about it.
 	pub(crate) fn of(state: &str, result: &serde_json::Value) -> Option<Self> {
 		match (state, result["status"].as_str()) {
+			// The turn ended, but a person has to settle what became of its files.
+			("completed", _) if result["artifacts_error"].is_string() => Some(Self::Disconnect),
 			("completed", _) => Some(Self::Response),
 			("failed" | "uncertain", Some("rate_limited" | "allowance_exhausted")) => {
 				Some(Self::Throttle)
@@ -550,6 +552,8 @@ mod tests {
 
 	#[rstest::rstest]
 	#[case::finished("completed", json!({"status":"completed"}), Some(Response))]
+	#[case::lost_files(
+		"completed", json!({"status":"completed","artifacts_error":"digest"}), Some(Disconnect))]
 	#[case::rate_limited("failed", json!({"status":"rate_limited"}), Some(Throttle))]
 	#[case::allowance_after_the_prompt(
 		"uncertain", json!({"status":"allowance_exhausted"}), Some(Throttle))]

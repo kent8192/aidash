@@ -352,6 +352,15 @@ impl OperationReconciliationScope for Scope {
 		self.repository.call("external_agent_begin_sign_in")?;
 		Ok(self.repository.0.lock().unwrap().sign_in_start)
 	}
+	async fn external_agent_join_sign_in(
+		&mut self,
+		operation: Uuid,
+		_harness: aidash_domain::external_agent::Harness,
+		_observed_generation: u64,
+	) -> Result<()> {
+		assert_eq!(operation, Uuid::from_u128(1));
+		self.repository.call("external_agent_join_sign_in")
+	}
 	async fn external_agent_await_sign_in(
 		&mut self,
 		operation: Uuid,
@@ -1053,6 +1062,8 @@ async fn claude_api_key_gateway_fails_fast_when_secret_unavailable_without_spawn
 		trace.operation.result = json!({"dispatch_pending":true});
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code",
 			"timeout_seconds":600,"request":{"operation":"prompt","text":"Draft deck"}}});
+		// No owner was saved, so the Runner says whether anything was sent.
+		trace.observed = json!({"operation_id":Uuid::from_u128(1),"status":"cancelled"});
 	}
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
@@ -1481,6 +1492,52 @@ async fn external_agent_replay_reads_the_session_from_the_master_profile(reposit
 	assert_eq!(trace.bodies[0]["credential_generation"], 9);
 }
 
+/// The key was removed after the turn broke off. The history is not replayed
+/// without it, and a person settles the turn.
+#[rstest]
+#[tokio::test]
+async fn external_agent_replay_is_withdrawn_when_its_key_is_gone(repository: Repository) {
+	use aidash_domain::external_agent::{ClaudeAuthMode, JOBS_PATH, TOOL};
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
+		trace.claude_gateway = Some(Err(Error::Invalid(
+			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
+		)));
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
+		trace.operation.result = json!({"gateway_key_owner":"personal"});
+		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+			"status":"failed","reason":"disconnected","prompt_queued":true,
+			"session":"sess-9","history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let job = {
+		let mut trace = repository.0.lock().unwrap();
+		trace.operation = trace.saved.pop().unwrap();
+		let job = crate::external_agent::replay_job(&trace.operation.result).unwrap();
+		trace.observed = json!({"operation_id": job, "status": "cancelled"});
+		job
+	};
+	for _ in 0..2 {
+		run(&repository).await.unwrap();
+		let mut trace = repository.0.lock().unwrap();
+		trace.operation = trace.saved.last().unwrap().clone();
+	}
+	let trace = repository.0.lock().unwrap();
+	assert!(trace.bodies.is_empty(), "nothing is sent without the key");
+	assert!(
+		trace
+			.calls
+			.contains(&format!("request:GET:{JOBS_PATH}/{job}"))
+	);
+	assert_eq!(trace.operation.state, "uncertain");
+	assert_eq!(trace.operation.result["history_recovery"], "unavailable");
+}
+
 #[rstest]
 #[tokio::test]
 async fn external_agent_preserves_rate_limited_and_api_key_rejected_replies(
@@ -1559,6 +1616,7 @@ async fn a_sign_in_failure_from_older_credentials_never_opens_a_login(
 
 #[rstest]
 #[case::another_task_asks(SignInStart::Busy, false, "sign_in_pending")]
+#[case::another_task_asks_after_the_prompt(SignInStart::Busy, true, "sign_in_pending")]
 #[case::renewed_meanwhile(SignInStart::Renewed, false, "retry_after_sign_in")]
 #[case::renewed_after_the_prompt(SignInStart::Renewed, true, "")]
 #[tokio::test]
@@ -1594,6 +1652,22 @@ async fn one_account_asks_for_one_sign_in(
 	assert!(crate::external_agent::login_job(&saved.result).is_none());
 	if !flag.is_empty() {
 		assert_eq!(saved.result[flag], true);
+	}
+	// The Run is subscribed in the commit that saves the refusal. Work that may
+	// have had effects waits for a person instead.
+	let calls = &trace.calls;
+	let joined = calls
+		.iter()
+		.position(|call| call == "external_agent_join_sign_in");
+	assert_eq!(
+		joined.is_some(),
+		start == SignInStart::Busy && !prompt_queued
+	);
+	if let Some(joined) = joined {
+		let next = calls[joined..]
+			.iter()
+			.find(|call| ["begin", "persist"].contains(&call.as_str()));
+		assert_eq!(next.map(String::as_str), Some("persist"));
 	}
 }
 

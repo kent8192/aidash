@@ -5753,13 +5753,21 @@ async fn lock_conductor_run(
 	}
 }
 
+/// What became of a refused item when the Card Writer turned to its account.
+enum ProfileHoldOpening {
+	/// The item waits on the Journal.
+	Held(Box<aidash_domain::topology::work_queue::ProfileHoldRecord>),
+	/// The refusal is out of date, so the item runs again.
+	Renewed,
+	/// A person already declined the sign-in the item asked for.
+	Declined { reason: String },
+}
+
 /// Register a Work Queue item/participant wait with the Profile Coordinator
 /// and append a non-destructive `JournalChange::ProfileHoldOpened` under the
 /// caller's Card lock without cancelling healthy sibling Participants (ADR 0252).
 ///
-/// Returns `Ok(Some(hold))` when a hold was opened/joined on the Journal, or
-/// `Ok(None)` when a `SignInRequired` signal was fenced by a newer credential
-/// generation.
+/// `seat_run` is the refused Run, which may have joined a sign-in already.
 #[allow(clippy::too_many_arguments)]
 async fn open_acp_profile_hold_in_tx(
 	store: &Store,
@@ -5769,9 +5777,9 @@ async fn open_acp_profile_hold_in_tx(
 	queue_name: &str,
 	item_id: &str,
 	participant: Option<&str>,
-	run_id: Option<Uuid>,
+	seat_run: Option<Uuid>,
 	outcome: &ItemOutcome,
-) -> Result<Option<aidash_domain::topology::work_queue::ProfileHoldRecord>> {
+) -> Result<ProfileHoldOpening> {
 	use external_agent_profiles::{
 		SignInHoldJoin, WaitSubscriptionTarget, open_or_join_allowance_outage,
 		open_or_join_api_key_hold, open_or_join_sign_in,
@@ -5780,7 +5788,21 @@ async fn open_acp_profile_hold_in_tx(
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	}
 	lock_conductor_run(&mut **tx, state).await?;
-	let run_id = run_id.or(state.runtime.conductor);
+	if let ItemOutcome::AcpSignInRequired { profile, .. } = outcome
+		&& let Some(run) = seat_run
+	{
+		use aidash_domain::external_agent::ProfileHoldResolution;
+		match external_agent_profiles::take_seat_sign_in(&mut **tx, profile, run).await? {
+			Some(ProfileHoldResolution::Declined { reason }) => {
+				return Ok(ProfileHoldOpening::Declined { reason });
+			}
+			Some(ProfileHoldResolution::Released { .. } | ProfileHoldResolution::Trial { .. }) => {
+				return Ok(ProfileHoldOpening::Renewed);
+			}
+			Some(ProfileHoldResolution::Expired { .. }) | None => {}
+		}
+	}
+	let run_id = seat_run.or(state.runtime.conductor);
 	let attempt = item_attempt(state, queue_name, item_id);
 	let target = WaitSubscriptionTarget {
 		run_id,
@@ -5800,7 +5822,7 @@ async fn open_acp_profile_hold_in_tx(
 			profile,
 			credential_generation,
 		} => match open_or_join_sign_in(&mut **tx, profile, *credential_generation, target).await? {
-			SignInHoldJoin::StaleGeneration { .. } => return Ok(None),
+			SignInHoldJoin::StaleGeneration { .. } => return Ok(ProfileHoldOpening::Renewed),
 			SignInHoldJoin::Opened(joined) => joined,
 		},
 		ItemOutcome::AcpApiKeyRequired {
@@ -5814,7 +5836,7 @@ async fn open_acp_profile_hold_in_tx(
 			open_or_join_allowance_outage(&mut **tx, profile, *resets_at, reason, run_id, target)
 				.await?
 		}
-		_ => return Ok(None),
+		_ => return Ok(ProfileHoldOpening::Renewed),
 	};
 	state
 		.change_in(
@@ -5856,7 +5878,7 @@ async fn open_acp_profile_hold_in_tx(
 			)
 			.await?;
 	}
-	Ok(Some(hold))
+	Ok(ProfileHoldOpening::Held(Box::new(hold)))
 }
 
 /// The place of a direct External Agent seat in its Work Queue item, under the
@@ -6452,42 +6474,60 @@ async fn settle_in_tx_inner(
 							&acp,
 						)
 						.await?;
-						if let Some(hold) = opened {
-							if let Some(conductor) = state.runtime.conductor {
-								notify_run_caused(
+						match opened {
+							ProfileHoldOpening::Held(hold) => {
+								if let Some(conductor) = state.runtime.conductor {
+									notify_run_caused(
+										store,
+										tx,
+										conductor,
+										&format!(
+											"Work Queue {queue_name}/{item_id} held on profile {}: {}",
+											hold.profile.scope_key(),
+											hold.reason
+										),
+										format!(
+											"{}profile-hold:{}:{}",
+											aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+											hold.hold_id,
+											hold.hold_generation
+										),
+										state.cause(),
+									)
+									.await?;
+								}
+							}
+							ProfileHoldOpening::Renewed => {
+								journal_item_participant_updated(
 									store,
-									tx,
-									conductor,
-									&format!(
-										"Work Queue {queue_name}/{item_id} held on profile {}: {}",
-										hold.profile.scope_key(),
-										hold.reason
+									&mut **tx,
+									&mut state,
+									&queue_name,
+									&item_id,
+									&participant_name,
+									ItemParticipantStatus::RetryPending,
+									Some(
+										"Credential generation already advanced; retrying item."
+											.into(),
 									),
-									format!(
-										"{}profile-hold:{}:{}",
-										aidash_domain::run_input::TEAM_NOTICE_PREFIX,
-										hold.hold_id,
-										hold.hold_generation
-									),
-									state.cause(),
+									"acp-stale-generation",
 								)
 								.await?;
 							}
-						} else {
-							journal_item_participant_updated(
-								store,
-								&mut **tx,
-								&mut state,
-								&queue_name,
-								&item_id,
-								&participant_name,
-								ItemParticipantStatus::RetryPending,
-								Some(
-									"Credential generation already advanced; retrying item.".into(),
-								),
-								"acp-stale-generation",
-							)
-							.await?;
+							ProfileHoldOpening::Declined { reason } => {
+								end_failed_item_in_tx(
+									store,
+									tx,
+									&mut state,
+									root_thread_id,
+									&queue_name,
+									&item_id,
+									JournalOutcome::Refused(reason.clone()),
+									&reason,
+									false,
+								)
+								.await?;
+							}
 						}
 					}
 					acp @ ItemOutcome::AcpNeedsReconciliation { .. } => {
@@ -7024,12 +7064,15 @@ async fn settle_in_tx_inner(
 				&outcome,
 			)
 			.await?;
-			if opened.is_some() {
-				persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
-				waits::clear(tx, task.id).await?;
-				return Ok(());
-			}
-			outcome = credentials_renewed();
+			outcome = match opened {
+				ProfileHoldOpening::Held(_) => {
+					persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+					waits::clear(tx, task.id).await?;
+					return Ok(());
+				}
+				ProfileHoldOpening::Renewed => credentials_renewed(),
+				ProfileHoldOpening::Declined { reason } => ItemOutcome::Refused { reason },
+			};
 		}
 		let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
 		let prior_trips = state.state.queues[&queue_name].state.circuit_breaker.trips;
@@ -7336,12 +7379,15 @@ async fn settle_in_tx_inner(
 				&outcome,
 			)
 			.await?;
-			if opened.is_some() {
-				persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
-				waits::clear(tx, task.id).await?;
-				return Ok(());
-			}
-			outcome = credentials_renewed();
+			outcome = match opened {
+				ProfileHoldOpening::Held(_) => {
+					persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+					waits::clear(tx, task.id).await?;
+					return Ok(());
+				}
+				ProfileHoldOpening::Renewed => credentials_renewed(),
+				ProfileHoldOpening::Declined { reason } => ItemOutcome::Refused { reason },
+			};
 		}
 		let decision = {
 			let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();

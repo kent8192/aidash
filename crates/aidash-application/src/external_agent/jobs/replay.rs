@@ -1,7 +1,7 @@
 //! Recover transcript evidence without repeating an ACP prompt.
 use super::{
-	ExternalAgentGateway, RunnerCapabilities, State, acknowledge, authorize_scope, persist,
-	state_matches, verify_observation,
+	ExternalAgentGateway, RunnerCapabilities, State, acknowledge, authorize_scope,
+	find_or_withdraw, persist, state_matches, verify_observation,
 };
 use crate::{
 	Result,
@@ -79,6 +79,7 @@ fn finish(operation: &mut Snapshot) {
 }
 
 impl Replay {
+	#[allow(clippy::too_many_arguments)] // The gateway and its absence are separate facts.
 	pub(super) async fn drive(
 		mut self,
 		repository: &dyn OperationReconciliationRepository,
@@ -87,6 +88,7 @@ impl Replay {
 		expected: &Snapshot,
 		cancelling: bool,
 		gateway: Option<ExternalAgentGateway>,
+		sent_without_key: bool,
 	) -> Result<()> {
 		if self.received {
 			acknowledge(runner, self.job_id).await?;
@@ -121,22 +123,28 @@ impl Replay {
 		} else {
 			// The original exchange was committed before retiring its receipt.
 			acknowledge(runner, expected.id).await?;
-			let mut body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
+			if sent_without_key {
+				// Without its key the replay must not start. A copy that an earlier
+				// pass sent may still have the history.
+				find_or_withdraw(runner, &path).await?
+			} else {
+				let mut body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
 				"job":{"harness":expected.input["job"]["harness"],"timeout_seconds":45,
 					"request":{"operation":"recover_history","session": self.session}}});
-			if let Some(capabilities) = &self.runner_capabilities {
-				// The recorded session exists only on the master profile.
-				body["profile_mode"] = json!(AcpProfileMode::MasterSerialized);
-				if capabilities.credential_generation
-					&& let Some(generation) = expected.input["credential_generation"].as_u64()
-				{
-					body["credential_generation"] = json!(generation);
+				if let Some(capabilities) = &self.runner_capabilities {
+					// The recorded session exists only on the master profile.
+					body["profile_mode"] = json!(AcpProfileMode::MasterSerialized);
+					if capabilities.credential_generation
+						&& let Some(generation) = expected.input["credential_generation"].as_u64()
+					{
+						body["credential_generation"] = json!(generation);
+					}
 				}
+				if let Some(gateway) = gateway {
+					body["job"]["gateway"] = serde_json::to_value(gateway)?;
+				}
+				runner.request("POST", JOBS_PATH, Some(&body)).await?
 			}
-			if let Some(gateway) = gateway {
-				body["job"]["gateway"] = serde_json::to_value(gateway)?;
-			}
-			runner.request("POST", JOBS_PATH, Some(&body)).await?
 		};
 		let observed = verify_observation(self.job_id, observed)?;
 		self.submitted = true;

@@ -1745,6 +1745,45 @@ async fn a_refused_operation_finds_its_hold_also_after_the_answer(
 	));
 }
 
+/// A seat of a Work Queue learns that another job signs in, and its Card Writer
+/// takes the wait over later. An answer in between must not be asked for again.
+#[rstest::rstest]
+#[case::declined(Some(SignInEnd::Declined))]
+#[case::signed_in(Some(SignInEnd::SignedIn))]
+#[case::still_open(None)]
+#[tokio::test]
+async fn an_answer_before_the_card_writer_takes_over_is_not_lost(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] end: Option<SignInEnd>,
+) {
+	use aidash_domain::external_agent::ProfileHoldResolution::{Declined, Released};
+	let s = Scenario::open(&fixture, false, vec![]).await;
+	let account = account(&s, "alice");
+	let owner = Uuid::new_v4();
+	account.begin_sign_in(owner, 1).await.unwrap();
+	assert_eq!(
+		account.begin_sign_in(Uuid::new_v4(), 1).await.unwrap(),
+		SignInStart::Busy
+	);
+	account.seat_waits(s.run, Uuid::new_v4()).await.unwrap();
+	if let Some(end) = end {
+		account.sign_in_ended(owner, end).await.unwrap();
+	}
+	let answer = account.take_seat_sign_in(s.run).await.unwrap();
+	assert!(
+		match end {
+			Some(SignInEnd::Declined) => matches!(answer, Some(Declined { .. })),
+			Some(_) => matches!(answer, Some(Released { .. })),
+			None => answer.is_none(),
+		},
+		"{answer:?}"
+	);
+	// The item has the wait now, and the Run's own is over.
+	assert_eq!(account.take_seat_sign_in(s.run).await.unwrap(), None);
+}
+
 /// Items wait on their Card, so ending the hold gives the Card Writer work. A hold
 /// whose last item was cancelled ends without asking anybody.
 #[rstest::rstest]
@@ -1756,6 +1795,20 @@ async fn an_item_that_waits_calls_the_card_writer_and_a_cancelled_one_frees_the_
 ) {
 	let s = Scenario::open(&fixture, false, vec![]).await;
 	let carol = account(&s, "carol");
+	let job = Uuid::new_v4();
+	carol.begin_sign_in(job, 1).await.unwrap();
+	carol.wait_for_sign_in(s.run, 1).await.unwrap().unwrap();
+	carol.sign_in_ended(job, SignInEnd::Expired).await.unwrap();
+	sweep(&s, Span::zero()).await;
+	let asked = open_confirmations(&s, HOLD_PROMPT_KIND).await;
+	assert_eq!(asked.len(), 1);
+	// A person's refusal reaches the item that waits as well, and calls the Card
+	// Writer as soon as it is saved.
+	carol.item_waits(s.thread, "p2", true).await.unwrap();
+	ExternalAccount::card_writer_was_called().await;
+	answer(&s, asked[0].0, json!("decline")).await;
+	assert!(ExternalAccount::card_writer_was_called().await);
+
 	let job = Uuid::new_v4();
 	carol.begin_sign_in(job, 1).await.unwrap();
 	carol.item_waits(s.thread, "p2", true).await.unwrap();

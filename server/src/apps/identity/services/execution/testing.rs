@@ -391,6 +391,32 @@ impl ExternalAccount<'_> {
 		Ok(wait)
 	}
 
+	/// Subscribe a seat's Run in the commit that saves its Operation's refusal.
+	pub async fn seat_waits(&self, run: Uuid, operation: Uuid) -> Result<()> {
+		let mut tx = self.begin().await?;
+		let target = profiles::WaitSubscriptionTarget::seat(run, operation);
+		profiles::open_or_join_sign_in(tx.as_mut(), &self.profile, 1, target).await?;
+		tx.commit().await
+	}
+
+	/// Take the wait of a seat's Run over for its Work Queue item.
+	pub async fn take_seat_sign_in(
+		&self,
+		run: Uuid,
+	) -> Result<Option<aidash_domain::external_agent::ProfileHoldResolution>> {
+		let mut tx = self.begin().await?;
+		let answer = profiles::take_seat_sign_in(tx.as_mut(), &self.profile, run).await?;
+		tx.commit().await?;
+		Ok(answer)
+	}
+
+	/// Whether a committed change called the loop that tells the Card Writer.
+	pub async fn card_writer_was_called() -> bool {
+		tokio::time::timeout(std::time::Duration::ZERO, profiles::card_wake())
+			.await
+			.is_ok()
+	}
+
 	/// Subscribe a Work Queue item of `card` as the Card Writer does, or end that
 	/// subscription as the item's cancellation does.
 	pub async fn item_waits(&self, card: Uuid, item: &str, waits: bool) -> Result<()> {

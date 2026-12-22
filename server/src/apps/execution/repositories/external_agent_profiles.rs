@@ -60,8 +60,9 @@ use uuid::Uuid;
 /// durable, so a wake lost with this process only costs the time to the next sweep.
 static CARD_WAKES: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// Whether a change left something for the Card Writer. Deliver it after the
-/// commit: the Card lock is never taken inside a Coordinator change (ADR 0252 §6).
+/// Whether a change left something for the loop that moves holds on and tells the
+/// Card Writer. Deliver it after the commit: the Card lock is never taken inside a
+/// Coordinator change (ADR 0252 §6).
 #[must_use = "deliver the Card Writer's wake after committing the transaction"]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CardWakes(bool);
@@ -586,7 +587,7 @@ impl Locked {
 			)
 			.await?;
 		}
-		let waits = waiting(&mut *tx, &self.profile, &hold, None, true).await?;
+		let waits = waiting(&mut *tx, &self.profile, &hold, true).await?;
 		wake(tx, waits, resolution, now).await
 	}
 
@@ -603,7 +604,7 @@ impl Locked {
 		hold: &ProfileHoldEntry,
 		now: DateTime<Utc>,
 	) -> Result<CardWakes> {
-		let mut waits = waiting(&mut *tx, &self.profile, hold, None, true).await?;
+		let mut waits = waiting(&mut *tx, &self.profile, hold, true).await?;
 		let Some(first) = waits.first() else {
 			return Ok(CardWakes::default());
 		};
@@ -629,7 +630,6 @@ async fn waiting(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
 	hold: &ProfileHoldEntry,
-	limit: Option<usize>,
 	lock: bool,
 ) -> Result<Vec<ExternalAgentProfileWait>> {
 	let mut query = ExternalAgentProfileWait::objects()
@@ -642,9 +642,6 @@ async fn waiting(
 		)
 		.filter(ExternalAgentProfileWait::field_status().eq(WAIT_WAITING))
 		.order_by(&["created_at", "id"]);
-	if let Some(limit) = limit {
-		query = query.limit(limit);
-	}
 	if lock {
 		query = query.select_for_update();
 	}
@@ -907,6 +904,7 @@ pub(crate) async fn sign_in_ended(
 			let hold = locked.state.sign_in.as_mut().expect("owner has a hold");
 			hold.login = None;
 			hold.hand_over(now);
+			wakes = CardWakes(true);
 		}
 		SignInEnd::Declined | SignInEnd::Expired | SignInEnd::Abandoned => {}
 	}
@@ -934,6 +932,46 @@ async fn operation_wait(
 		.await
 		.map_err(db_err)?
 		.pop())
+}
+
+/// Take over the sign-in wait that a refused seat `run` made before the Card Writer
+/// learned of the refusal, and tell how that sign-in was answered meanwhile. The
+/// caller subscribes the item instead when there is no answer yet. The profile
+/// stays locked, so none can come in between.
+pub(crate) async fn take_seat_sign_in(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	run: Uuid,
+) -> Result<Option<ProfileHoldResolution>> {
+	lock_profile(&mut *tx, profile).await?;
+	let waits = ExternalAgentProfileWait::objects()
+		.filter(ExternalAgentProfileWait::field_tenant().eq(profile.tenant.clone()))
+		.filter(ExternalAgentProfileWait::field_scope_key().eq(profile.scope_key()))
+		.filter(ExternalAgentProfileWait::field_run_id().eq(run))
+		.filter(ExternalAgentProfileWait::field_card_thread_id().is_null())
+		.filter(ExternalAgentProfileWait::field_hold_kind().eq(HOLD_KIND_SIGN_IN))
+		.filter(ExternalAgentProfileWait::field_status().ne(WAIT_DELIVERED))
+		.order_by(&["created_at", "id"])
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(db_err)?;
+	let Some(newest) = waits.last() else {
+		return Ok(None);
+	};
+	let answer = newest
+		.resolution
+		.as_ref()
+		.filter(|_| newest.status == WAIT_READY)
+		.map(|resolution| serde_json::from_value(resolution.0.clone()))
+		.transpose()?;
+	end_waits(
+		tx,
+		&profile.tenant,
+		[Expr::col("id").is_in(waits.iter().map(|wait| Expr::value(wait.id)))],
+	)
+	.await?;
+	Ok(answer)
 }
 
 /// How the sign-in that another job drives went on for a delegated Operation,
@@ -1273,7 +1311,7 @@ pub(crate) async fn effective_api_key(
 	)
 }
 
-/// Ask the next [`tick`] to look at the Tenant's API-key holds now. It checks the
+/// Look at the Tenant's API-key holds now. The [`tick`] that this wakes checks the
 /// effective secret in the transaction that releases them, so this is only a hint.
 pub(crate) async fn api_key_changed(store: &Store, tenant: &str) -> Result<()> {
 	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
@@ -1286,6 +1324,7 @@ pub(crate) async fn api_key_changed(store: &Store, tenant: &str) -> Result<()> {
 		.await
 		.map_err(db_err)?;
 	let now = Utc::now();
+	let mut wakes = CardWakes::default();
 	for row in profiles {
 		let mut locked = Locked {
 			state: serde_json::from_value(row.state.0.clone())?,
@@ -1295,9 +1334,12 @@ pub(crate) async fn api_key_changed(store: &Store, tenant: &str) -> Result<()> {
 		if let Some(hold) = locked.state.api_key.as_mut() {
 			hold.check_at = now;
 			locked.save(tx.as_mut(), now).await?;
+			wakes = CardWakes(true);
 		}
 	}
-	tx.commit().await
+	tx.commit().await?;
+	wakes.deliver();
+	Ok(())
 }
 
 /// How the hold a seat's Run subscribed to was resolved. The answer stays the
@@ -1437,6 +1479,7 @@ pub(crate) async fn apply_answer(
 				.as_mut()
 				.expect("hold is open")
 				.hand_over(now);
+			wakes = CardWakes(true);
 		}
 	}
 	locked.save(tx, now).await?;
@@ -1535,15 +1578,16 @@ pub(crate) async fn due_profiles(
 		.collect()
 }
 
-/// The Run in whose Thread a person sees the hold's request: a waiter itself, or
-/// the Conductor of the Card whose item waits. Its caller holds no profile lock
-/// yet, so this reads the subscriptions without locking them.
+/// The Run in whose Thread a person sees the hold's request, and the subscription
+/// it speaks for: a waiter itself, or the Conductor of the Card whose item waits.
+/// Its caller holds no profile lock yet, so this reads the subscriptions without
+/// locking them. The caller checks the subscription again under the lock.
 async fn asking_run(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
 	hold: &ProfileHoldEntry,
-) -> Result<Option<Run>> {
-	for wait in waiting(&mut *tx, profile, hold, None, false).await? {
+) -> Result<Option<(Run, Uuid)>> {
+	for wait in waiting(&mut *tx, profile, hold, false).await? {
 		let conductor = match wait.card_thread_id {
 			Some(card) => SubnodeRecord::creator_of_thread(&mut *tx, &profile.tenant, card).await?,
 			None => None,
@@ -1552,7 +1596,7 @@ async fn asking_run(
 			if let Some(run) = RunRecord::read_in(&mut *tx, id, None).await?
 				&& !run.phase().is_terminal()
 			{
-				return Ok(Some(run));
+				return Ok(Some((run, wait.id)));
 			}
 		}
 	}
@@ -1641,16 +1685,16 @@ pub(crate) async fn tick(store: &Store, tenant: &str, id: Uuid, now: DateTime<Ut
 			.is_some_and(|deadline| deadline <= now);
 		if (hold.needs_person() || expires)
 			&& !request_open(tx.as_mut(), hold.human_request_id).await?
-			&& let Some(run) = asking_run(tx.as_mut(), &profile, hold).await?
+			&& let Some(asker) = asking_run(tx.as_mut(), &profile, hold).await?
 		{
-			askers.push((hold.kind, run));
+			askers.push((hold.kind, asker));
 		}
 	}
-	askers.sort_by_key(|(_, run)| run.id);
+	askers.sort_by_key(|(_, (run, _))| run.id);
 	let mut locked_askers = Vec::with_capacity(askers.len());
-	for (kind, run) in askers {
-		match HumanRequestRecord::require_active_run(tx.as_mut(), run.id).await {
-			Ok(()) => locked_askers.push((kind, run)),
+	for (kind, asker) in askers {
+		match HumanRequestRecord::require_active_run(tx.as_mut(), asker.0.id).await {
+			Ok(()) => locked_askers.push((kind, asker)),
 			// It ended meanwhile. The next look chooses another waiter.
 			Err(Error::Conflict(_)) => {}
 			Err(error) => return Err(error),
@@ -1663,7 +1707,7 @@ pub(crate) async fn tick(store: &Store, tenant: &str, id: Uuid, now: DateTime<Ut
 		let asker = locked_askers
 			.iter()
 			.find(|(asked, _)| *asked == kind)
-			.map(|(_, run)| run);
+			.map(|(_, asker)| asker);
 		// The sweep that called this drains the Cards next.
 		locked
 			.tick_hold(store, tx.as_mut(), kind, asker, now)
@@ -1680,7 +1724,7 @@ impl Locked {
 		store: &Store,
 		tx: &mut dyn TransactionExecutor,
 		kind: ProfileHoldKind,
-		asker: Option<&Run>,
+		asker: Option<&(Run, Uuid)>,
 		now: DateTime<Utc>,
 	) -> Result<CardWakes> {
 		let mut wakes = CardWakes::default();
@@ -1724,46 +1768,54 @@ impl Locked {
 			ProfileHoldKind::AllowanceOutage => hold.resets_at.is_some_and(|at| at <= now),
 		};
 		// Without waiters the hold has nobody left to protect or to ask.
-		if over
-			|| waiting(&mut *tx, &self.profile, &hold, Some(1), true)
-				.await?
-				.is_empty()
-		{
+		let waits = waiting(&mut *tx, &self.profile, &hold, true).await?;
+		if over || waits.is_empty() {
 			wakes.extend(self.close_hold(store, tx, kind, &released, now).await?);
 			return Ok(wakes);
 		}
 		if hold.take_probe(now) {
 			wakes.extend(self.elect(&mut *tx, &hold, now).await?);
 		}
+		// The subscription that chose the asker may have ended since. Its Card has
+		// nothing to do with the hold any more, so the next look chooses again.
+		let mut choose_again = false;
 		if hold.needs_person()
 			&& hold.ask_after.is_none_or(|at| at <= now)
 			&& !request_open(&mut *tx, hold.human_request_id).await?
-			&& let Some(run) = asker
+			&& let Some((run, wait)) = asker
 		{
-			hold.asked = hold.asked.saturating_add(1);
-			let prompt = HoldPrompt::new(
-				hold.hold_id,
-				hold.hold_generation,
-				kind,
-				self.profile.clone(),
-				hold.reason.clone(),
-			);
-			let request = store
-				.human_request_in(
-					&mut *tx,
-					run,
-					"CONFIRMATION",
-					&serde_json::to_string(&prompt)?,
-					&format!(
-						"external-agent-hold:{}:{}:{}",
-						hold.hold_id, hold.hold_generation, hold.asked
-					),
-				)
-				.await?;
-			hold.human_request_id = Some(request.id);
-			hold.ask_after = None;
+			if waits.iter().any(|waiting| waiting.id == *wait) {
+				hold.asked = hold.asked.saturating_add(1);
+				let prompt = HoldPrompt::new(
+					hold.hold_id,
+					hold.hold_generation,
+					kind,
+					self.profile.clone(),
+					hold.reason.clone(),
+				);
+				let request = store
+					.human_request_in(
+						&mut *tx,
+						run,
+						"CONFIRMATION",
+						&serde_json::to_string(&prompt)?,
+						&format!(
+							"external-agent-hold:{}:{}:{}",
+							hold.hold_id, hold.hold_generation, hold.asked
+						),
+					)
+					.await?;
+				hold.human_request_id = Some(request.id);
+				hold.ask_after = None;
+			} else {
+				choose_again = true;
+			}
 		}
-		hold.check_at = hold.next_check(now);
+		hold.check_at = if choose_again {
+			now
+		} else {
+			hold.next_check(now)
+		};
 		*self.state.slot(kind) = Some(hold);
 		Ok(wakes)
 	}

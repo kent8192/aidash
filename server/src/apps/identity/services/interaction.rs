@@ -559,6 +559,8 @@ async fn answer_request(
 	input: AnswerInput,
 ) -> Result<HumanRequest> {
 	let mut access = NativeAccess::begin(&f.store, identity).await?;
+	let mut wakes =
+		crate::apps::execution::repositories::external_agent_profiles::CardWakes::default();
 	let result = async {
 		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
@@ -582,10 +584,12 @@ async fn answer_request(
 			let AnswerInput::Human(response) = input else {
 				return Err(Error::Forbidden);
 			};
-			return f
+			let (answered, woken) = f
 				.store
 				.answer_in(access.tx.as_mut(), id, response, &identity.subject)
-				.await;
+				.await?;
+			wakes = woken;
+			return Ok(answered);
 		}
 		let run = access.run_for_interaction(request.run_id).await?;
 		if request.thread_id != run.thread_id {
@@ -615,9 +619,12 @@ async fn answer_request(
 						return Err(Error::Forbidden);
 					}
 				}
-				f.store
+				let (answered, woken) = f
+					.store
 					.answer_in(access.tx.as_mut(), id, response, &identity.subject)
-					.await
+					.await?;
+				wakes = woken;
+				Ok(answered)
 			}
 			AnswerInput::Setting(answer) => {
 				answer_setting_locked(f, identity, &mut access, &run, request, answer).await
@@ -626,6 +633,7 @@ async fn answer_request(
 	}
 	.await;
 	let response = access.finish(result).await?;
+	wakes.deliver();
 	if response.kind == aidash_domain::setting_requests::KIND
 		&& let Ok(aidash_domain::setting_requests::Form::Secret { name, .. }) =
 			serde_json::from_str::<aidash_domain::setting_requests::Form>(&response.prompt)

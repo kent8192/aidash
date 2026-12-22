@@ -59,7 +59,7 @@ impl std::fmt::Debug for ExternalAgentGateway {
 }
 
 /// Whose API key a Gateway-mode job uses. It is saved with the Operation before the
-/// job is first sent, so it also says that the Runner may already have the job.
+/// job is first sent. A missing owner proves nothing: ask the Runner for the job.
 const GATEWAY_KEY_OWNER: &str = "gateway_key_owner";
 
 /// The owner of the API key that `result`'s job was sent with.
@@ -720,6 +720,18 @@ enum ExternalAgentPlan {
 	},
 }
 
+/// Ask for a job that may have been sent. When the Runner does not know it, a
+/// cancelled receipt keeps a request that is still on its way from starting it.
+async fn find_or_withdraw(runner: &dyn RunnerTransport, path: &str) -> Result<Value> {
+	let found = runner.request("GET", path, None).await?;
+	if found["status"] != "absent" {
+		return Ok(found);
+	}
+	runner
+		.request("POST", &format!("{path}/cancel"), None)
+		.await
+}
+
 pub(crate) async fn reconcile(
 	repository: &dyn OperationReconciliationRepository,
 	runner: &dyn RunnerTransport,
@@ -788,6 +800,7 @@ pub(crate) async fn reconcile(
 					Err(ref error) if is_secret_unavailable(error) => {}
 					Err(error) => return Err(error),
 				}
+				sent_without_key = gateway.is_none();
 			}
 		} else if login.is_none()
 			&& !cancelling
@@ -807,11 +820,8 @@ pub(crate) async fn reconcile(
 						persist(&mut *scope, &operation, &before).await?;
 					}
 				}
-				None if key_owner.is_some() => sent_without_key = true,
-				None => {
-					api_key_required(&mut operation);
-					return persist(&mut *scope, &operation, &before).await;
-				}
+				// A missing owner does not prove that nothing was sent.
+				None => sent_without_key = true,
 			}
 		}
 		plan = ExternalAgentPlan::Active {
@@ -916,7 +926,15 @@ pub(crate) async fn reconcile(
 			}
 			if let Some(recovery) = replay::load(&expected.result)? {
 				return recovery
-					.drive(repository, runner, snapshot, &expected, cancelling, gateway)
+					.drive(
+						repository,
+						runner,
+						snapshot,
+						&expected,
+						cancelling,
+						gateway,
+						sent_without_key,
+					)
 					.await;
 			}
 			let path = format!("{JOBS_PATH}/{id}");
@@ -925,16 +943,7 @@ pub(crate) async fn reconcile(
 					.request("POST", &format!("{path}/cancel"), None)
 					.await?
 			} else if sent_without_key {
-				let found = runner.request("GET", &path, None).await?;
-				if found["status"] == "absent" {
-					// A cancelled receipt keeps a request that is still on its way
-					// from starting the job after this answer.
-					runner
-						.request("POST", &format!("{path}/cancel"), None)
-						.await?
-				} else {
-					found
-				}
+				find_or_withdraw(runner, &path).await?
 			} else if expected.result["dispatch_pending"] == true {
 				let materials: Vec<ResolvedMaterial> = if expected.input["materials"].is_null() {
 					vec![]
@@ -1230,8 +1239,19 @@ pub(crate) async fn reconcile(
 										})?;
 										"running"
 									}
-									// A seat's Run subscribes to the hold itself.
+									// A seat's Run waits for the hold itself. It subscribes in
+									// the commit that learns of the other sign-in, so an answer
+									// to that sign-in cannot fall in between.
 									SignInStart::Busy => {
+										if !reply.prompt_queued {
+											scope
+												.external_agent_join_sign_in(
+													operation.id,
+													harness,
+													started_with,
+												)
+												.await?;
+										}
 										result["sign_in_pending"] = json!(true);
 										result["message"] = json!(
 											"Another task is already asking for this sign-in. Try again after it completes."

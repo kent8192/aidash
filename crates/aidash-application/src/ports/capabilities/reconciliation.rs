@@ -151,6 +151,14 @@ pub trait OperationReconciliationScope: Send {
 		harness: aidash_domain::external_agent::Harness,
 		observed_generation: u64,
 	) -> Result<SignInStart>;
+	/// Subscribe the Run of a direct seat to the sign-in that another job drives,
+	/// under the refused `operation`.
+	async fn external_agent_join_sign_in(
+		&mut self,
+		operation: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<()>;
 	/// Wait for the sign-in that another job drives. The first call subscribes
 	/// `operation`; later ones tell how that subscription was settled.
 	async fn external_agent_await_sign_in(
