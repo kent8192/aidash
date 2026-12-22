@@ -6,6 +6,7 @@
 use crate::{Error, Result};
 use aidash_application::apps::{ValidatedPackage, validate_package_bundle};
 use aidash_domain::apps::{AppManifest, AppSource, DEFAULT_CDN_ALLOWLIST, is_safe_relative_path};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,6 +15,9 @@ use uuid::Uuid;
 
 /// Default relative directory holding built-in Tenant App packages.
 pub const DEFAULT_BUILTIN_APPS_DIR: &str = "apps/builtin";
+
+/// Default relative directory holding the modular Tenant App starter template.
+pub const DEFAULT_APP_TEMPLATE_DIR: &str = "apps/template";
 
 /// Known first-wave built-in app directory names.
 pub const BUILTIN_APP_DIRS: &[&str] = &["collection-view"];
@@ -70,6 +74,30 @@ impl BuiltinAppPackage {
 				self.manifest.id
 			))
 		})
+	}
+
+	/// Reads every non-cache file in this package as UTF-8 text (or `base64:<bytes>`
+	/// for binary assets), suitable for scaffolding or customizing an existing app.
+	pub fn read_all_files(&self) -> Result<BTreeMap<String, String>> {
+		let mut out = BTreeMap::new();
+		for file in &self.files {
+			if file.starts_with("__pycache__/") || file.contains("/__pycache__/") {
+				continue;
+			}
+			let joined = safe_join(&self.root_dir, file)?;
+			let bytes = fs::read(&joined).map_err(|error| {
+				Error::Invalid(format!(
+					"failed to read package file '{file}' in '{}': {error}",
+					self.root_dir.display()
+				))
+			})?;
+			let encoded = match String::from_utf8(bytes) {
+				Ok(text) => text,
+				Err(err) => format!("base64:{}", STANDARD.encode(err.into_bytes())),
+			};
+			out.insert(file.clone(), encoded);
+		}
+		Ok(out)
 	}
 }
 
@@ -181,8 +209,12 @@ fn walk_dir(root: &Path, current: &Path, out: &mut Vec<String>) -> Result<()> {
 	Ok(())
 }
 
-/// Loads and validates one built-in app package directory.
-pub fn load_from_dir(dir: &Path, cdn_allowlist: &[String]) -> Result<BuiltinAppPackage> {
+/// Loads and validates one app package directory with the expected `AppSource`.
+pub fn load_package_from_dir(
+	dir: &Path,
+	cdn_allowlist: &[String],
+	expected_source: AppSource,
+) -> Result<BuiltinAppPackage> {
 	let manifest_path = dir.join("app.json");
 	let raw = fs::read_to_string(&manifest_path).map_err(|error| {
 		Error::Invalid(format!(
@@ -203,7 +235,7 @@ pub fn load_from_dir(dir: &Path, cdn_allowlist: &[String]) -> Result<BuiltinAppP
 		effective_effects,
 		manifest_digest,
 		..
-	} = validate_package_bundle(&manifest, &files, cdn_allowlist, AppSource::Builtin)?;
+	} = validate_package_bundle(&manifest, &files, cdn_allowlist, expected_source)?;
 
 	let static_prefix = format!("{}/", manifest.static_dir);
 	let mut static_files = BTreeMap::new();
@@ -230,6 +262,33 @@ pub fn load_from_dir(dir: &Path, cdn_allowlist: &[String]) -> Result<BuiltinAppP
 		root_dir: dir.to_path_buf(),
 		static_files,
 	})
+}
+
+/// Loads and validates one built-in app package directory.
+pub fn load_from_dir(dir: &Path, cdn_allowlist: &[String]) -> Result<BuiltinAppPackage> {
+	load_package_from_dir(dir, cdn_allowlist, AppSource::Builtin)
+}
+
+/// Loads the modular starter Tenant App template from `apps/template/`.
+pub fn load_template_package() -> Result<BuiltinAppPackage> {
+	let candidates: Vec<PathBuf> = std::env::var("AIDASH_APP_TEMPLATE_DIR")
+		.ok()
+		.filter(|val| !val.trim().is_empty())
+		.map(PathBuf::from)
+		.into_iter()
+		.chain([
+			PathBuf::from(DEFAULT_APP_TEMPLATE_DIR),
+			PathBuf::from("..").join(DEFAULT_APP_TEMPLATE_DIR),
+		])
+		.collect();
+	for dir in &candidates {
+		if dir.join("app.json").is_file() {
+			return load_package_from_dir(dir, &default_cdn_allowlist(), AppSource::Marketplace);
+		}
+	}
+	Err(Error::NotFound(format!(
+		"Tenant App template directory '{DEFAULT_APP_TEMPLATE_DIR}' was not found"
+	)))
 }
 
 /// Discovers and validates all built-in app packages under `base_dir`.

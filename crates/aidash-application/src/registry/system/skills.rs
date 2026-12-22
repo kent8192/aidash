@@ -89,10 +89,10 @@ pub fn definitions() -> Result<Vec<Entry>> {
 /// Pinned version and SHA-256 digest of the Track 2D `configuring-apps-and-scripts`
 /// files (`SKILL.md` plus sorted chapter files, each framed as `<name>\0<bytes>\0`).
 #[cfg(test)]
-pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.0.0";
+pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.1.0";
 #[cfg(test)]
 pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST: &str =
-	"9eb31750f1081614c729fad4531d8904ab095b2265d39597efd461031ffc6d61";
+	"b105b89bbd660b8d2841281f89df4873b70aeef45f7e246436134e1205fc699d";
 
 pub fn configuring_apps_and_scripts() -> Result<Entry> {
 	let mut files = Vec::new();
@@ -104,6 +104,8 @@ pub fn configuring_apps_and_scripts() -> Result<Entry> {
 			}));
 		};
 	}
+	file!("app-authoring.md");
+	file!("app-spec.md");
 	file!("apps.md");
 	file!("duties-and-events.md");
 	file!("examples.md");
@@ -116,7 +118,7 @@ pub fn configuring_apps_and_scripts() -> Result<Entry> {
 		"kind": "skill",
 		"version": builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION,
 		"name": {"en": "Configuring apps and scripts"},
-		"description": {"en": "Build, test, register, and pin Script tools, wire Duties and events, and find, request, and place apps."},
+		"description": {"en": "Build, test, register, and pin Script tools, wire Duties and events, and find, author, customize, validate, register, request, and place apps."},
 		"tags": ["system"],
 		"schema": {},
 		"config": {
@@ -202,6 +204,9 @@ mod tests {
 		"app_find",
 		"app_request",
 		"app_place",
+		"app_scaffold",
+		"app_validate",
+		"app_register",
 	];
 
 	#[test]

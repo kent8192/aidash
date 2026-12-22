@@ -281,7 +281,7 @@ fn app_configurator_tools_map_to_core_apps_provider() {
 			.declared_contract(QualifiedRef::builtin("aidash://node-a", operation))
 			.unwrap();
 		assert_eq!(contract.reach, ToolReach::Never, "{operation}");
-		if operation == "app_find" {
+		if matches!(operation, "app_find" | "app_scaffold" | "app_validate") {
 			assert_eq!(
 				contract.behavior.effect,
 				ToolEffect::ReadOnly,

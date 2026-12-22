@@ -90,6 +90,12 @@ pub struct StoredAppVersion {
 	/// Pending bundled Script tool source files registered only after Catalog Approval (#1658 d25, d36).
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub bundled_tool_sources: BTreeMap<String, String>,
+	/// Full package file map (relative path -> UTF-8 source or `base64:...`) preserved for customization and auditing.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub package_files: BTreeMap<String, String>,
+	/// Optional `<app_id>@<version>` lineage recorded when forked/customized from an existing app.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub customized_from: Option<String>,
 	pub created_at: DateTime<Utc>,
 }
 

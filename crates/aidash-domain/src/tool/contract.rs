@@ -1119,7 +1119,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
-		"app_find" => {
+		"app_find" | "app_scaffold" | "app_validate" => {
 			behavior.effect = ToolEffect::ReadOnly;
 			behavior.tool_call_approval = false;
 			behavior.authority_change = false;
