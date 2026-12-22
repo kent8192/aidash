@@ -509,7 +509,7 @@ pub(super) async fn recover(
 		.await;
 	let subject = cursor.as_ref().map(|(_, id)| *id).unwrap_or_default();
 	sweep::record("activation_recovery", subject, &result);
-	if result.as_ref().is_err_and(sweep::busy) {
+	if outside.is_usable() && result.as_ref().is_err_and(sweep::busy) {
 		return Ok(None);
 	}
 	let Some((run, id)) = result? else {

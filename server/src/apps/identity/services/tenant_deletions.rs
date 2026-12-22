@@ -245,17 +245,22 @@ impl TenantDeletions {
 				let output =
 					crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 						Box::pin(async move {
-							pool.scoped_with(outside, &scope, async |check| {
-								refuse_purged(check, &tenant).await?;
-								steward_check.authorize(check, &tenant, true, true).await?;
-								tenant_deletions::current_locked(check, &tenant)
-									.await?
-									.ok_or_else(|| {
-										Error::Conflict("the Tenant is not deleted".into())
-									})?;
-								Ok(())
-							})
-							.await
+							let mut restorable = false;
+							let ended: Result<()> = pool
+								.scoped_with(outside, &scope, async |check| {
+									refuse_purged(check, &tenant).await?;
+									steward_check.authorize(check, &tenant, true, true).await?;
+									tenant_deletions::current_locked(check, &tenant)
+										.await?
+										.ok_or_else(|| {
+											Error::Conflict("the Tenant is not deleted".into())
+										})?;
+									restorable = true;
+									// An error is what rolls the check back.
+									Err(Error::Conflict("the restore check ends here".into()))
+								})
+								.await;
+							if restorable { Ok(()) } else { ended }
 						})
 					})
 					.await

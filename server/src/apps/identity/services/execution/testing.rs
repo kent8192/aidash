@@ -459,15 +459,18 @@ pub async fn recheck_admitting_run(
 	.ok_or(Error::Forbidden)?;
 	let prepared = parent::describe(f, record).await;
 	after_describe().await;
-	let failure = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+	// The scope ends with an error, so a refusal rolls back as it does in `require`.
+	let mut failure = None;
+	let ended = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
 			Access::scoped(outside, &f.store, child, async |owner| {
 				let subjects = owner.subjects.clone();
 				let context = owner.context.clone();
-				if let Err(failure) =
+				if let Err(refused) =
 					parent::check_in(f, owner, parent_run.id, Some(prepared)).await
 				{
-					return Ok(Some(failure));
+					failure = Some(refused);
+					return Err(Error::Forbidden);
 				}
 				if owner.subjects != subjects
 					|| owner.context != context
@@ -475,12 +478,12 @@ pub async fn recheck_admitting_run(
 				{
 					return Err(Error::Internal("parent authority escaped its loan".into()));
 				}
-				Ok(None)
+				Ok(())
 			})
 			.await
 		},
 	))
-	.await?;
+	.await;
 	if let Some(failure) = failure {
 		if let Some(run) = &failure.erase_run
 			&& let Err(error) =
@@ -496,7 +499,7 @@ pub async fn recheck_admitting_run(
 		}
 		return Err(failure.error);
 	}
-	Ok(())
+	ended
 }
 
 #[doc(hidden)]
