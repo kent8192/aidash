@@ -14,7 +14,8 @@ pub mod providers;
 pub mod refusal;
 pub mod thread_tools;
 pub use refusal::{
-	AdmissionPause, AuthorityRefusal, RefusalCheck, RefusalKind, RefusedCall, RefusedToolCall,
+	AdmissionPause, AuthorityRefusal, ReceiptRefusal, RefusalCheck, RefusalKind, RefusedCall,
+	RefusedToolCall,
 };
 
 /// The native Agent cutover still consumes the original tagged transport shape.

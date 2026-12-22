@@ -208,7 +208,7 @@ pub(crate) async fn flush(tx: &mut dyn TransactionExecutor) -> Result<()> {
 		};
 		let history = stream.decode(stream.committed(tx).await?)?;
 		let before = journal::fold(&history)
-			.map_err(|why| Error::Internal(format!("Invalid Subnode Journal: {why:?}")))?;
+			.map_err(|why| Error::Internal(format!("Invalid Subnode Journal: {why}")))?;
 		if i64::try_from(before.sequence + 1).ok() != Some(first.sequence) {
 			return Err(conflict());
 		}
@@ -217,7 +217,7 @@ pub(crate) async fn flush(tx: &mut dyn TransactionExecutor) -> Result<()> {
 			let event: Event = serde_json::from_value(row.event.0.clone())?;
 			after = after
 				.appended(&event)
-				.map_err(|why| Error::Internal(format!("Invalid pending event: {why:?}")))?;
+				.map_err(|why| Error::Internal(format!("Invalid pending event: {why}")))?;
 			insert(tx, &row).await?;
 		}
 		stream.project(tx, &before, &after).await?;

@@ -4,9 +4,10 @@ use crate::apps::execution::capabilities::serializers::contracts::{
 	ReadRepresentation as Representation, SearchMode, ToolFileRead,
 };
 use crate::apps::execution::capabilities::services::extraction;
+use crate::capabilities::errors::CapabilityError;
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::{Run, nodes::NodeName};
+use aidash_domain::{Run, agent_result::Explain, nodes::NodeName, tool::ReceiptRefusal};
 use reinhardt::query::{Alias, Expr, ExprTrait, Order};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -24,6 +25,19 @@ pub(crate) fn handles(name: &str, input: &Value) -> bool {
 		"drive_publish" | "drive_publish_status" | "drive_search" | "drive_copy"
 	) || name == "file_read" && input.get("drive").is_some_and(|value| !value.is_null())
 		|| name == "file_search" && input["scope"] == "drive"
+}
+
+/// What a Drive call that this Node's authority refuses answers. A read changed nothing, so
+/// it names its refusal; a publication or a copy may already have had an effect.
+pub(crate) fn refused(key: &str, name: &str) -> Value {
+	let refusal = ReceiptRefusal::DriveAccess;
+	let message = refusal.explain().message().as_str().to_owned();
+	let mut receipt = json!({"operation_id":key,"status":"blocked",
+		"error":CapabilityError::message(403, &message)});
+	if !matches!(name, "drive_publish" | "drive_copy") {
+		receipt["refusal"] = json!(refusal);
+	}
+	receipt
 }
 
 pub(crate) use super::index::Search;

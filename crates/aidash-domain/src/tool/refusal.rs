@@ -1,7 +1,11 @@
 //! Why a Run's authority refused a tool call (an Authority Pause), without protected content.
-use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall};
+use crate::agent_result::{
+	AgentResult, Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor, SameCall,
+};
+use crate::topology::journal::Refusal;
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fmt;
 
 /// The check that refused. A closed set so the Deployment Administrator can tell policy denials,
@@ -124,6 +128,51 @@ impl Explain for AdmissionPause<'_> {
 				SameCall::MaySucceed,
 			),
 		}
+	}
+}
+
+/// A refusal that a tool's receipt names, under its `refusal` key, so the Agent reads the
+/// reason rather than a quoted value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptRefusal {
+	/// A team tool call the team's journal refused.
+	Team(Refusal),
+	/// A Drive read this Node's authority refused.
+	DriveAccess,
+}
+
+impl Explain for ReceiptRefusal {
+	fn explain(&self) -> Explanation {
+		match self {
+			Self::Team(refusal) => refusal.explain(),
+			// The same words for a missing file and a forbidden one, so neither is disclosed.
+			Self::DriveAccess => Explanation::new(
+				agent_code!("drive_access_refused"),
+				statement!(
+					"This Node refused this Drive call. Drive tools read only paths that a Drive \
+					 Read Grant of this Agent covers, on the Run's own Node."
+				),
+				SameCall::FailsAgain,
+			),
+		}
+	}
+}
+
+impl ReceiptRefusal {
+	/// The result of a `refused` or `blocked` receipt that names its refusal.
+	pub fn result(receipt: &Value) -> Option<AgentResult> {
+		let status = receipt.get("status").and_then(Value::as_str);
+		if !matches!(status, Some("refused" | "blocked")) {
+			return None;
+		}
+		let refusal = Self::deserialize(receipt.get("refusal")?).ok()?;
+		let part_committed = receipt.get(PART_COMMITTED) == Some(&Value::Bool(true));
+		Some(if part_committed {
+			AgentResult::failed(&refusal, true)
+		} else {
+			AgentResult::rejected(&refusal)
+		})
 	}
 }
 

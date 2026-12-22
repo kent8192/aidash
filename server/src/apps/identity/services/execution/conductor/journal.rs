@@ -287,7 +287,7 @@ async fn full_reconstruct_committed(
 		}
 	}
 	let state = journal::fold(decoded.iter().map(|(event, _)| event))
-		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why:?}")))?;
+		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why}")))?;
 	if state.sequence != target_seq {
 		return Err(Error::Internal(
 			"Corrupt Subnode Journal: sequence mismatch".into(),
@@ -327,7 +327,7 @@ fn apply_uncommitted_overlay(
 	for (event, mgmt) in decoded {
 		state = state
 			.appended(&event)
-			.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why:?}")))?;
+			.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why}")))?;
 		if matches!(event.change, Change::TopologyApplied(_)) {
 			management_subnode = mgmt;
 		}
@@ -555,7 +555,7 @@ fn reconstruct(stream: Stream, rows: Vec<JournalEvent>) -> Result<Option<Saved>>
 		.and_then(|row| row.management_subnode);
 	let events = stream.decode(rows)?;
 	let state = journal::fold(&events)
-		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why:?}")))?;
+		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why}")))?;
 	saved_from_state(stream, state, physical)
 }
 
@@ -952,7 +952,7 @@ impl Saved {
 			.await?;
 		if let Change::Refused(reason) = event.change {
 			return Err(Error::Conflict(format!(
-				"Pilot Gate transition refused: {reason:?}"
+				"Pilot Gate transition refused: {reason}"
 			)));
 		}
 		// The dispatcher reads the runtime copy.
@@ -996,7 +996,7 @@ impl Saved {
 				let previous_work = self.state.work.clone();
 				let next =
 					self.state.clone().appended(&event).map_err(|why| {
-						Error::Internal(format!("Invalid committed change: {why:?}"))
+						Error::Internal(format!("Invalid committed change: {why}"))
 					})?;
 				// An item with a Task is settled where that Task ends.
 				let ended = self.state.ended_unstarted(&next);
@@ -1224,7 +1224,7 @@ impl Saved {
 		if let Change::Refused(reason) = event.change {
 			tracing::warn!(change = attempted, ?reason, "Subnode transition refused");
 			return Err(Error::Conflict(format!(
-				"Subnode transition refused: {reason:?}"
+				"Subnode transition refused: {reason}"
 			)));
 		}
 		Ok(notices)
@@ -1244,7 +1244,7 @@ impl Saved {
 		if let Change::Refused(reason) = event.change {
 			tracing::warn!(change = attempted, ?reason, "Subnode transition refused");
 			return Err(Error::Conflict(format!(
-				"Subnode transition refused: {reason:?}"
+				"Subnode transition refused: {reason}"
 			)));
 		}
 		Ok(notices)

@@ -304,7 +304,7 @@ pub(crate) async fn migrate_item(
 		)
 		.await?;
 	if let JournalChange::Refused(reason) = event.change {
-		return Err(Error::Conflict(format!("Migration refused: {reason:?}")));
+		return Err(Error::Conflict(format!("Migration refused: {reason}")));
 	}
 	emit_queue_gauges(&sync_queue(&mut state, queue_name)?.state);
 

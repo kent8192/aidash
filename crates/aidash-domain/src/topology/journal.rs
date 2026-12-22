@@ -1,7 +1,9 @@
 //! The event stream of one Subnode (ADR 0197). The storage key scopes every
 //! sequence to that Subnode. A Card supplies the trace across all its streams.
 use super::{QueueItemSpec, Topology, team::Work, work_queue::*};
+use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall};
 use crate::conductor_request::{ConductorRequestId, ConductorRequestKind, ItemScope, RequestStage};
+use crate::{agent_code, statement};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -744,6 +746,122 @@ pub enum Refusal {
 	/// A blocking Conductor Request or its delivery is still owed (ADR 0240).
 	ConductorRequestsOpen,
 	Invalid(String),
+}
+
+impl Explain for Refusal {
+	fn explain(&self) -> Explanation {
+		let (code, message, same_call) = match self {
+			Self::Stopped => (
+				agent_code!("team_stopped"),
+				statement!("This team has been stopped."),
+				SameCall::FailsAgain,
+			),
+			// Also a sequence or plan revision that moved on.
+			Self::StaleHolder => (
+				agent_code!("stale_holder"),
+				statement!(
+					"This action rests on a team state that has changed: the work it uses was \
+					 handed on, returned or replaced, or the plan has a newer revision. The current \
+					 team state shows who holds what."
+				),
+				SameCall::Unknown,
+			),
+			Self::SendHeld => (
+				agent_code!("send_held"),
+				statement!("A Send Hold keeps this message until a person lifts it."),
+				SameCall::MaySucceed,
+			),
+			Self::PersonRequired => (
+				agent_code!("person_required"),
+				statement!("Only a person can do this."),
+				SameCall::FailsAgain,
+			),
+			Self::UnknownSendHold => (
+				agent_code!("unknown_send_hold"),
+				statement!("No Send Hold has this ID."),
+				SameCall::FailsAgain,
+			),
+			Self::Unlinked => (
+				agent_code!("unlinked"),
+				statement!("The team topology has no active link for this action."),
+				SameCall::FailsAgain,
+			),
+			Self::UnknownParticipant => (
+				agent_code!("unknown_participant"),
+				statement!("The team has no participant with this ID."),
+				SameCall::FailsAgain,
+			),
+			Self::UnknownQueue => (
+				agent_code!("unknown_queue"),
+				statement!("The team has no queue with this name."),
+				SameCall::FailsAgain,
+			),
+			Self::UnknownItem => (
+				agent_code!("unknown_item"),
+				statement!("The queue has no item, attempt or Run that matches this action."),
+				SameCall::Unknown,
+			),
+			Self::DuplicateTask => (
+				agent_code!("duplicate_task"),
+				statement!("This Task already belongs to a participant of the team."),
+				SameCall::FailsAgain,
+			),
+			Self::Ended => (
+				agent_code!("team_ended"),
+				statement!("The team, or the part of it this action addresses, has ended."),
+				SameCall::FailsAgain,
+			),
+			Self::UnresolvedVersion => (
+				agent_code!("unresolved_version"),
+				statement!("An Agent or model reference has no resolved version."),
+				SameCall::FailsAgain,
+			),
+			Self::UnknownConductorRequest => (
+				agent_code!("unknown_conductor_request"),
+				statement!("No Conductor Request with this ID went through this team."),
+				SameCall::FailsAgain,
+			),
+			Self::ConductorRequestsOpen => (
+				agent_code!("conductor_requests_open"),
+				statement!(
+					"A blocking Conductor Request, or the delivery of its answer, is still open."
+				),
+				SameCall::MaySucceed,
+			),
+			Self::Invalid(detail) => {
+				return Explanation::new(
+					agent_code!("team_refused"),
+					statement!("The team refused this action for the quoted reason."),
+					SameCall::Unknown,
+				)
+				.quoting(Quote::new(QuoteAuthor::Node, detail.clone()));
+			}
+		};
+		Explanation::new(code, message, same_call)
+	}
+}
+
+/// The sentence a person or an Agent reads. Never the variant's Rust name.
+impl std::fmt::Display for Refusal {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Invalid(detail) => f.write_str(detail),
+			Self::Stopped
+			| Self::StaleHolder
+			| Self::SendHeld
+			| Self::PersonRequired
+			| Self::UnknownSendHold
+			| Self::Unlinked
+			| Self::UnknownParticipant
+			| Self::UnknownQueue
+			| Self::UnknownItem
+			| Self::DuplicateTask
+			| Self::Ended
+			| Self::UnresolvedVersion
+			| Self::UnknownConductorRequest
+			| Self::ConductorRequestsOpen => f.write_str(self.explain().message().as_str()),
+		}
+	}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

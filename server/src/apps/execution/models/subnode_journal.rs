@@ -321,7 +321,7 @@ impl Stream {
 	) -> Result<Append> {
 		let events = self.decode(self.rows(tx).await?)?;
 		let before = journal::fold(&events)
-			.map_err(|reason| Error::Internal(format!("Invalid Subnode Journal: {reason:?}")))?;
+			.map_err(|reason| Error::Internal(format!("Invalid Subnode Journal: {reason}")))?;
 		if command.trace_id != self.card {
 			return Err(Error::Invalid("Expected the Card trace".into()));
 		}
@@ -341,7 +341,7 @@ impl Stream {
 		}
 		let (event, notices, effects, after) =
 			match journal::decide_with(&before, command, admission)
-				.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
+				.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason}")))?
 			{
 				Decision::Accepted {
 					state,
@@ -352,7 +352,7 @@ impl Stream {
 				Decision::Refused { event, .. } => {
 					let mut after = before.clone();
 					after.apply(&event).map_err(|reason| {
-						Error::Internal(format!("Invalid decided event: {reason:?}"))
+						Error::Internal(format!("Invalid decided event: {reason}"))
 					})?;
 					(event, vec![], vec![], after)
 				}

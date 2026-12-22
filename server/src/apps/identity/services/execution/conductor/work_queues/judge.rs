@@ -4233,7 +4233,7 @@ async fn record_judge_failure_in_tx(
 			)
 			.await?;
 		if let super::JournalChange::Refused(reason) = event.change {
-			return Err(Error::Conflict(format!("JudgeFailed refused: {reason:?}")));
+			return Err(Error::Conflict(format!("JudgeFailed refused: {reason}")));
 		}
 		emit_queue_gauges(&sync_queue(state, &candidate.queue_name)?.state);
 		if let Some(conductor) = state.runtime.conductor {

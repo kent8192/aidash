@@ -53,7 +53,7 @@ async fn load_journal_state(
 	let rows = stream.rows(tx).await?;
 	let events = stream.decode(rows)?;
 	let state = domain_journal::fold(&events)
-		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why:?}")))?;
+		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why}")))?;
 	Ok((stream, state))
 }
 
@@ -89,7 +89,7 @@ async fn append_event(
 	}
 	if let Append::Written(written, _, _) = receipt {
 		state.apply(&written).map_err(|why| {
-			Error::Internal(format!("Invalid committed Node migration event: {why:?}"))
+			Error::Internal(format!("Invalid committed Node migration event: {why}"))
 		})?;
 	}
 	Ok(state)

@@ -2713,7 +2713,12 @@ impl WorkerAuthority {
 			} else if !was_active && outer.tx.is_active() {
 				outer.suspend().await?;
 			}
-			result.or_else(|error| blocked(key, error))
+			result.or_else(|error| match error {
+				Error::Forbidden | Error::ForbiddenBecause(_) => {
+					Ok(crate::apps::drives::tools::refused(key, name))
+				}
+				error => blocked(key, error),
+			})
 		})
 	}
 

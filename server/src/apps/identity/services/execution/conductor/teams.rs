@@ -9,8 +9,10 @@ use aidash_domain::topology::journal::{
 };
 use aidash_domain::{
 	HandoffOutcome, Task, TeamActionOutcome, ToolContinuation, ToolOutcome, WorkReturnOutcome,
+	agent_result::PART_COMMITTED,
 	federation::execution::node_handoff::ConfirmedInput,
 	role_prompts::{Participant as RoleSeat, Pinned as RolePrompt, Position},
+	tool::ReceiptRefusal,
 	topology::team::{Notice, NoticePart, Work},
 };
 use std::collections::BTreeSet;
@@ -3287,11 +3289,14 @@ pub(super) async fn notify_send_hold(
 	Ok(())
 }
 
+/// The receipt of a call the team's journal refused.
 pub(super) fn send_refusal(reason: &topology::journal::Refusal) -> Value {
+	let refusal = ReceiptRefusal::Team(reason.clone());
 	if *reason == topology::journal::Refusal::SendHeld {
-		json!({"status":"refused","code":"send_held","reason":"send_held"})
+		// Readers of the receipt match this code.
+		json!({"status":"refused","code":"send_held","reason":"send_held","refusal":refusal})
 	} else {
-		json!({"status":"refused","code":"refused","reason":format!("{reason:?}")})
+		json!({"status":"refused","code":"refused","reason":reason.to_string(),"refusal":refusal})
 	}
 }
 
@@ -4867,7 +4872,7 @@ pub(crate) async fn returned(
 		}
 		JournalChange::Refused(reason) => {
 			return Err(Error::Conflict(format!(
-				"Subnode transition refused: {reason:?}"
+				"Subnode transition refused: {reason}"
 			)));
 		}
 		_ => json!({"returned":true}),

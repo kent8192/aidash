@@ -69,6 +69,7 @@ use aidash_domain::{
 	subnodes::Allowance,
 	topology::{
 		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology, ValidationMode,
+		queue_items,
 		team::{
 			LoopChoice, Notice, QueuedSlot, can_enqueue, check_queue_replacement, enqueue_entries,
 			note_recipients, queued_slots, source_entries,
@@ -1655,10 +1656,7 @@ pub(crate) async fn enqueue(
 		)
 		.await?;
 	if let JournalChange::Refused(reason) = event.change {
-		if reason == JournalRefusal::SendHeld {
-			return Ok(teams::send_refusal(&reason));
-		}
-		return Ok(json!({"status":"refused","reason":format!("{reason:?}")}));
+		return Ok(teams::send_refusal(&reason));
 	}
 	let revision = state.revision;
 	let queue_rt = sync_queue(state, queue_name)?;
@@ -2074,7 +2072,7 @@ async fn dispatch_queue_batch_at(
 			)
 			.await?;
 		if let JournalChange::Refused(reason) = ev.change {
-			return Err(Error::Conflict(format!("Readmission refused: {reason:?}")));
+			return Err(Error::Conflict(format!("Readmission refused: {reason}")));
 		}
 		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 		if !was_recovery && needs_runtime_init {
@@ -2272,7 +2270,7 @@ async fn dispatch_queue_batch_at(
 			)
 			.await?;
 		if let JournalChange::Refused(reason) = dispatched_event.change {
-			return Err(Error::Conflict(format!("Dispatch refused: {reason:?}")));
+			return Err(Error::Conflict(format!("Dispatch refused: {reason}")));
 		}
 		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 
@@ -5715,7 +5713,7 @@ async fn parse_enqueue_specs(
 	input: &Value,
 ) -> Result<Vec<QueueItemSpec>> {
 	if let Some(items_val) = input.get("items").filter(|v| !v.is_null()) {
-		let items: Vec<QueueItemInput> = serde_json::from_value(items_val.clone())?;
+		let items = queue_items(items_val.clone())?;
 		if items.is_empty() {
 			return Err(Error::Invalid(
 				"Provide at least one item to enqueue.".into(),
@@ -5926,10 +5924,10 @@ async fn resolve_manifest_path(
 		));
 	}
 	let raw: Value = serde_json::from_slice(&bytes)?;
-	let inputs: Vec<QueueItemInput> = if raw.is_array() {
-		serde_json::from_value(raw)?
+	let inputs = if raw.is_array() {
+		queue_items(raw)?
 	} else if let Some(items) = raw.get("items") {
-		serde_json::from_value(items.clone())?
+		queue_items(items.clone())?
 	} else {
 		return Err(Error::Invalid(
 			"Work Queue manifest must be a JSON array or {\"items\": [...]}.".into(),

@@ -19,7 +19,9 @@ impl Tool for CoreTool {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		aidash_domain::tool::ReceiptRefusal::result(&receipt).unwrap_or_else(|| {
+			aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		})
 	}
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		self.contract.clone()
