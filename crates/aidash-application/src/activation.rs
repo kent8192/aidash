@@ -7,14 +7,82 @@ use aidash_domain::{
 		ApprovalRef, LEASE_RECOVERY_LIMIT, PersistedCapability, RawRun, StateRequirements,
 	},
 };
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use std::time::Duration;
 use uuid::Uuid;
 
 pub const RECONCILE_BATCH_SIZE: u64 = 128;
+/// Extra full nonproductive pages a single Phase 1 discovery pass probes before yielding its cursor.
+pub const DISCOVERY_LOOKAHEAD_PAGES: usize = 1;
 /// A worker that cannot load a Run's state leaves it for a capable one and looks again later.
 pub const CAPABILITY_RETRY_SECONDS: i64 = 5;
+
+struct ReadAdapter<'a>(&'a mut dyn SchedulingScope);
+
+#[async_trait]
+impl DiscoveryScope for ReadAdapter<'_> {
+	fn capabilities(&self) -> &[PersistedCapability] {
+		self.0.capabilities()
+	}
+	fn holds_recoveries(&self) -> bool {
+		self.0.holds_recoveries()
+	}
+	async fn now(&mut self) -> Result<DateTime<Utc>> {
+		self.0.now().await
+	}
+	async fn lease_until(&mut self, run: Uuid) -> Result<Option<DateTime<Utc>>> {
+		self.0.lease_until(run).await
+	}
+	async fn candidates(&mut self, cursor: RecoveryCursor) -> Result<Vec<RawRun>> {
+		self.0.candidates(None, cursor).await
+	}
+	async fn earliest_future_wake(&mut self, _now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+		Ok(None)
+	}
+	async fn placement_eligible(
+		&mut self,
+		run: Uuid,
+		space: Uuid,
+		now: DateTime<Utc>,
+	) -> Result<bool> {
+		self.0.placement_turn(run, space, now).await
+	}
+	async fn human_answered(&mut self, id: Uuid) -> Result<bool> {
+		self.0.human_answered(id).await
+	}
+	async fn input_after(&mut self, run: Uuid, seq: i64) -> Result<bool> {
+		self.0.input_after(run, seq).await
+	}
+	async fn operation_finished(&mut self, run: Uuid, operation: Uuid) -> Result<bool> {
+		self.0.operation_finished(run, operation).await
+	}
+	async fn thread_event_after(
+		&mut self,
+		run: Uuid,
+		cursor: i64,
+	) -> Result<Option<DateTime<Utc>>> {
+		self.0.thread_event_after(run, cursor).await
+	}
+	async fn team_input_after(&mut self, run: Uuid, seq: i64) -> Result<bool> {
+		self.0.team_input_after(run, seq).await
+	}
+	async fn team_event_after(
+		&mut self,
+		run: Uuid,
+		cursor: i64,
+		tasks: &[Uuid],
+	) -> Result<Option<DateTime<Utc>>> {
+		self.0.team_event_after(run, cursor, tasks).await
+	}
+	async fn approval(&mut self, id: Uuid) -> Result<Option<Approval>> {
+		self.0.approval(id).await
+	}
+	async fn dependencies_ready(&mut self, task: Uuid) -> Result<bool> {
+		self.0.dependencies_ready(task).await
+	}
+}
 
 /// Capabilities the Run's stored requirement needs beyond what the worker advertises.
 /// Only the envelope's requirement is read, so a state the worker cannot decode is still judged.
@@ -47,6 +115,16 @@ fn skipped_for_capability(run: Uuid, unmet: &[String]) {
 /// Database time and locked records govern readiness, including malformed state.
 pub async fn due(
 	scope: &mut dyn SchedulingScope,
+	raw: &RawRun,
+	now: DateTime<Utc>,
+	node: &str,
+) -> Result<Option<DateTime<Utc>>> {
+	due_read_only(&mut ReadAdapter(scope), raw, now, node).await
+}
+
+/// Read-only readiness predicate shared by Phase 1 discovery and Phase 2 claim verification.
+pub async fn due_read_only(
+	scope: &mut dyn DiscoveryScope,
 	raw: &RawRun,
 	now: DateTime<Utc>,
 	node: &str,
@@ -171,7 +249,7 @@ pub async fn due(
 	if let (Some(at), Some(wait)) = (due, recovery.placement) {
 		let at = at.max(wait.due());
 		due = Some(
-			if at <= now && !scope.placement_turn(m.id, wait.space, now).await? {
+			if at <= now && !scope.placement_eligible(m.id, wait.space, now).await? {
 				// Revisit a skipped candidate without resetting its original age.
 				now + chrono::Duration::seconds(1)
 			} else {
@@ -180,6 +258,292 @@ pub async fn due(
 		);
 	}
 	Ok(due)
+}
+
+fn earliest(current: &mut Option<DateTime<Utc>>, candidate: Option<DateTime<Utc>>) {
+	if let Some(at) = candidate {
+		*current = Some(current.map_or(at, |existing| existing.min(at)));
+	}
+}
+
+/// Phase 1 READ ONLY discovery (ADR 0232): scans unlocked fair-ordered candidate
+/// pages with bounded lookahead on a full nonproductive page, returning either
+/// due `(id, revision)` refs or the earliest future wake instant.
+pub async fn discover(
+	scope: &mut dyn DiscoveryScope,
+	node: &str,
+	mut cursor: RecoveryCursor,
+) -> Result<DiscoveryBatch> {
+	let now = scope.now().await?;
+	let resumed = cursor.is_some();
+	let mut seen = std::collections::HashSet::new();
+	let mut candidates = Vec::new();
+	let mut next_wake_at = None;
+	let mut false_positives = 0_u64;
+	discover_pass(
+		scope,
+		node,
+		now,
+		&mut cursor,
+		&mut seen,
+		&mut candidates,
+		&mut next_wake_at,
+		&mut false_positives,
+	)
+	.await?;
+	if candidates.is_empty() && resumed && cursor.is_none() {
+		discover_pass(
+			scope,
+			node,
+			now,
+			&mut cursor,
+			&mut seen,
+			&mut candidates,
+			&mut next_wake_at,
+			&mut false_positives,
+		)
+		.await?;
+	}
+	if candidates.is_empty() {
+		earliest(&mut next_wake_at, scope.earliest_future_wake(now).await?);
+	}
+	Ok(DiscoveryBatch {
+		candidates,
+		next_wake_at,
+		next_cursor: cursor,
+		false_positives,
+	})
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn discover_pass(
+	scope: &mut dyn DiscoveryScope,
+	node: &str,
+	now: DateTime<Utc>,
+	cursor: &mut RecoveryCursor,
+	seen: &mut std::collections::HashSet<Uuid>,
+	candidates: &mut Vec<CandidateRef>,
+	next_wake_at: &mut Option<DateTime<Utc>>,
+	false_positives: &mut u64,
+) -> Result<()> {
+	let mut lookahead_pages = 0usize;
+	loop {
+		let rows = scope.candidates(*cursor).await?;
+		if rows.is_empty() {
+			*cursor = None;
+			return Ok(());
+		}
+		let more = rows.len() == RECONCILE_BATCH_SIZE as usize;
+		let mut fresh = false;
+		for raw in rows {
+			let m = &raw.metadata;
+			if !seen.insert(m.id) {
+				continue;
+			}
+			fresh = true;
+			*cursor = Some((m.updated_at, m.id));
+			let cancelled = m.control == RunControl::Cancelled;
+			let unmet = unmet_capabilities(&raw, scope.capabilities());
+			if !unmet.is_empty() && !cancelled {
+				skipped_for_capability(m.id, &unmet);
+				continue;
+			}
+			let Some(eligible_at) = due_read_only(scope, &raw, now, node).await? else {
+				*false_positives += 1;
+				continue;
+			};
+			if eligible_at > now {
+				*false_positives += 1;
+				earliest(next_wake_at, Some(eligible_at));
+				continue;
+			}
+			if aidash_domain::run_state::decode(m.phase, raw.pending.clone())
+				.is_ok_and(|(s, _)| s.failure_delivery())
+			{
+				continue;
+			}
+			if m.lease_owner.is_some() && !cancelled && scope.holds_recoveries() {
+				continue;
+			}
+			candidates.push(CandidateRef {
+				id: m.id,
+				revision: m.revision,
+				updated_at: m.updated_at,
+			});
+		}
+		if !candidates.is_empty() {
+			return Ok(());
+		}
+		if !fresh || !more {
+			*cursor = None;
+			return Ok(());
+		}
+		if lookahead_pages >= DISCOVERY_LOOKAHEAD_PAGES {
+			return Ok(());
+		}
+		lookahead_pages += 1;
+	}
+}
+
+/// Phase 2 outcome for a single locked candidate row.
+pub enum ClaimAttempt {
+	Claimed(Box<Run>),
+	/// Candidate state was handed off to repair/cancellation delivery and committed.
+	Repaired,
+	/// Row changed, contended, or is no longer due; caller should roll back and move on.
+	Skipped,
+}
+
+/// Phase 2 single-candidate claim transaction (ADR 0232): locks only `candidate.id`
+/// at `candidate.revision`, re-verifies domain `due()` (including the Tenant + Space
+/// placement admission boundary), and claims or repairs it without locking any other row.
+pub async fn claim_discovered(
+	scope: &mut dyn SchedulingScope,
+	candidate: CandidateRef,
+	token: Uuid,
+	seconds: i32,
+	node: &str,
+) -> Result<ClaimAttempt> {
+	let now = scope.now().await?;
+	let probe = RawRun {
+		metadata: aidash_domain::RunMetadata {
+			id: candidate.id,
+			task_id: Uuid::nil(),
+			thread_id: Uuid::nil(),
+			node: aidash_domain::nodes::NodeName::derived("candidate"),
+			home_node: String::new(),
+			agent_id: String::new(),
+			agent_version: String::new(),
+			phase: aidash_domain::RunPhase::Ready,
+			control: RunControl::Active,
+			control_revision: 0,
+			control_source: Default::default(),
+			step: 0,
+			revision: candidate.revision,
+			observed_input_seq: 0,
+			ledger_worker_ready: false,
+			causes: Default::default(),
+			lease_owner: None,
+			updated_at: candidate.updated_at,
+		},
+		context: serde_json::Value::Null,
+		pending: serde_json::Value::Null,
+	};
+	let Some(raw) = scope.lock_candidate(&probe).await? else {
+		return Ok(ClaimAttempt::Skipped);
+	};
+	let m = &raw.metadata;
+	let cancelled = m.control == RunControl::Cancelled;
+	let unmet = unmet_capabilities(&raw, scope.capabilities());
+	if !unmet.is_empty() && !cancelled {
+		skipped_for_capability(m.id, &unmet);
+		return Ok(ClaimAttempt::Skipped);
+	}
+	let Some(eligible_at) = due(scope, &raw, now, node).await? else {
+		return Ok(ClaimAttempt::Skipped);
+	};
+	if eligible_at > now {
+		return Ok(ClaimAttempt::Skipped);
+	}
+	if aidash_domain::run_state::decode(m.phase, raw.pending.clone())
+		.is_ok_and(|(s, _)| s.failure_delivery())
+	{
+		return Ok(ClaimAttempt::Skipped);
+	}
+	let decoded = if unmet.is_empty() {
+		raw.decode()
+	} else {
+		Err(aidash_domain::Error::UnsupportedState(unmet.join(", ")))
+	};
+	let mut run = match decoded {
+		Ok(run) => run,
+		Err(aidash_domain::Error::UnsupportedState(reason)) if !cancelled => {
+			skipped_for_capability(m.id, &[reason]);
+			return Ok(ClaimAttempt::Skipped);
+		}
+		Err(aidash_domain::Error::UnsupportedState(reason)) => {
+			let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Cancelled,
+				wake_at: now,
+				last_delivery_error: None,
+			}));
+			return if let Some(owned) = scope.repair_lease(&raw.metadata, token, seconds).await? {
+				scope.cancel_unloadable(&owned, token, &state).await?;
+				tracing::info!(run_id=%m.id, missing=%reason, "cancelled run handed to cancellation delivery without loading its state");
+				Ok(ClaimAttempt::Repaired)
+			} else {
+				Ok(ClaimAttempt::Skipped)
+			};
+		}
+		Err(error) => {
+			let repair_now = scope.now().await?;
+			let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: if cancelled {
+					FailureTarget::Cancelled
+				} else {
+					FailureTarget::Failed
+				},
+				wake_at: repair_now,
+				last_delivery_error: None,
+			}));
+			return if let Some(owned) = scope.repair_lease(&raw.metadata, token, seconds).await? {
+				scope
+					.invalid_state(&owned, token, &state, &error.to_string(), node)
+					.await?;
+				Ok(ClaimAttempt::Repaired)
+			} else {
+				Ok(ClaimAttempt::Skipped)
+			};
+		}
+	};
+	if m.lease_owner.is_some() && !cancelled && scope.holds_recoveries() {
+		tracing::info!(run_id = %m.id, "left an expired lease for its owner after a database outage");
+		return Ok(ClaimAttempt::Skipped);
+	}
+	if m.lease_owner.is_some() {
+		let limit = if !cancelled
+			&& run.recovery.lease_recoveries
+				> *aidash_domain::run_state::LEASE_RECOVERY_LIMITS.start()
+		{
+			scope.lease_recovery_limit(m.id).await?
+		} else {
+			LEASE_RECOVERY_LIMIT
+		};
+		if !cancelled && run.recovery.lease_recoveries > limit {
+			let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Failed,
+				wake_at: now,
+				last_delivery_error: None,
+			}));
+			return if let Some(owned) = scope.repair_lease(&raw.metadata, token, seconds).await? {
+				let reason = format!(
+					"This step was taken over from its worker {limit} times in a row because the worker stopped, stalled or was cut off from the database, so Aidash stopped retrying it."
+				);
+				scope
+					.crash_loop(
+						&owned,
+						token,
+						&state,
+						&reason,
+						node,
+						run.recovery.lease_recoveries - 1,
+					)
+					.await?;
+				metrics::counter!("aidash_worker_crash_loop_failures_total").increment(1);
+				Ok(ClaimAttempt::Repaired)
+			} else {
+				Ok(ClaimAttempt::Skipped)
+			};
+		}
+		run.recovery.lease_recoveries = run.recovery.lease_recoveries.max(1);
+	}
+	if let Some(claimed) = scope.lease(&run, token, seconds, node).await? {
+		if claimed.recovery.lease_recoveries > 0 {
+			tracing::warn!(run_id = %claimed.id, lease_recoveries = claimed.recovery.lease_recoveries, isolated = true, worker_pid = std::process::id(), "lease recovered; next step will run isolated");
+		}
+		return Ok(ClaimAttempt::Claimed(Box::new(claimed)));
+	}
+	Ok(ClaimAttempt::Skipped)
 }
 
 /// Targeted notification and keyset recovery share exactly the same eligibility path.

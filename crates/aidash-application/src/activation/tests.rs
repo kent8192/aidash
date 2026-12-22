@@ -547,7 +547,17 @@ impl SchedulingScope for Scope {
 		{
 			return Ok(None);
 		}
-		Ok(Some(candidate.clone()))
+		let stored = self
+			.state
+			.rows
+			.lock()
+			.unwrap()
+			.clone()
+			.unwrap_or_else(|| self.state.run.lock().unwrap().clone().into_iter().collect());
+		Ok(stored.into_iter().find(|row| {
+			row.metadata.id == candidate.metadata.id
+				&& row.metadata.revision == candidate.metadata.revision
+		}))
 	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		self.state.record("answered");
@@ -1665,4 +1675,131 @@ async fn locked_full_page_stops_when_next_scan_returns_only_already_seen_runs(
 			.count(),
 		2
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn discover_reports_earliest_future_wake_and_bounds_lookahead(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	struct PagedDiscovery {
+		pages: Vec<Vec<RawRun>>,
+		calls: usize,
+		earliest: Option<DateTime<Utc>>,
+	}
+	#[async_trait]
+	impl DiscoveryScope for PagedDiscovery {
+		async fn now(&mut self) -> Result<DateTime<Utc>> {
+			Ok("2026-10-04T00:00:00Z".parse().unwrap())
+		}
+		async fn lease_until(&mut self, _: Uuid) -> Result<Option<DateTime<Utc>>> {
+			Ok(None)
+		}
+		async fn candidates(&mut self, _: RecoveryCursor) -> Result<Vec<RawRun>> {
+			let page = self.pages.get(self.calls).cloned().unwrap_or_default();
+			self.calls += 1;
+			Ok(page)
+		}
+		async fn earliest_future_wake(
+			&mut self,
+			_: DateTime<Utc>,
+		) -> Result<Option<DateTime<Utc>>> {
+			Ok(self.earliest)
+		}
+		async fn placement_eligible(&mut self, _: Uuid, _: Uuid, _: DateTime<Utc>) -> Result<bool> {
+			Ok(true)
+		}
+		async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
+			Ok(false)
+		}
+		async fn input_after(&mut self, _: Uuid, _: i64) -> Result<bool> {
+			Ok(false)
+		}
+		async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
+			Ok(false)
+		}
+		async fn thread_event_after(&mut self, _: Uuid, _: i64) -> Result<Option<DateTime<Utc>>> {
+			Ok(None)
+		}
+		async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
+			Ok(None)
+		}
+		async fn dependencies_ready(&mut self, _: Uuid) -> Result<bool> {
+			Ok(false)
+		}
+	}
+
+	let future_run = |id: u128, mins: i64| {
+		let mut r = raw(now);
+		r.metadata.id = Uuid::from_u128(id);
+		r.metadata.phase = RunPhase::Waiting;
+		r.pending = aidash_domain::run_state::encode(
+			&RunState::Waiting(Box::new(WaitingState::Timer {
+				wake_at: now + chrono::Duration::minutes(mins),
+				resume: aidash_domain::ResumeState::Ready(ReadyState {}),
+			})),
+			&Default::default(),
+		)
+		.unwrap();
+		r
+	};
+	let page1: Vec<_> = (1..=128).map(|i| future_run(i, 60)).collect();
+	let page2: Vec<_> = (129..=256).map(|i| future_run(i, 15)).collect();
+	let page3 = vec![raw(now)];
+	let mut scope = PagedDiscovery {
+		pages: vec![page1, page2, page3],
+		calls: 0,
+		earliest: Some(now + chrono::Duration::minutes(5)),
+	};
+
+	let batch = discover(&mut scope, repository.node_id(), None)
+		.await
+		.unwrap();
+	assert!(batch.candidates.is_empty());
+	// Bounded lookahead reads at most 1 + DISCOVERY_LOOKAHEAD_PAGES = 2 full nonproductive pages.
+	assert_eq!(scope.calls, 1 + DISCOVERY_LOOKAHEAD_PAGES);
+	assert_eq!(batch.false_positives, 256);
+	assert_eq!(batch.next_wake_at, Some(now + chrono::Duration::minutes(5)));
+	assert!(batch.next_cursor.is_some());
+}
+
+#[rstest]
+#[tokio::test]
+async fn claim_discovered_locks_only_chosen_candidate_and_skips_contended(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let target = raw(now);
+	*repository.0.rows.lock().unwrap() = Some(vec![target.clone()]);
+	let ref_ = CandidateRef {
+		id: target.metadata.id,
+		revision: target.metadata.revision,
+		updated_at: target.metadata.updated_at,
+	};
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	repository
+		.0
+		.locked_candidates
+		.lock()
+		.unwrap()
+		.insert(target.metadata.id);
+	assert!(matches!(
+		claim_discovered(&mut scope, ref_, Uuid::new_v4(), 30, repository.node_id())
+			.await
+			.unwrap(),
+		ClaimAttempt::Skipped
+	));
+	repository.0.locked_candidates.lock().unwrap().clear();
+	let ClaimAttempt::Claimed(claimed) =
+		claim_discovered(&mut scope, ref_, Uuid::new_v4(), 30, repository.node_id())
+			.await
+			.unwrap()
+	else {
+		panic!("expected claimed run");
+	};
+	assert_eq!(claimed.id, target.metadata.id);
 }

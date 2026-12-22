@@ -531,48 +531,97 @@ async fn claim(store: &Store) -> Result<Box<dyn TransactionExecutor>> {
 		.await
 }
 
+/// Phase 1 `READ ONLY` discovery pass (ADR 0232): opens a read-only snapshot,
+/// discovers due `(run_id, revision)` refs (or earliest future wake instant), and
+/// closes the read-only transaction before returning.
+pub(super) async fn discover_batch(
+	store: &Store,
+	seconds: i32,
+	cursor: &mut aidash_application::ports::activation::RecoveryCursor,
+) -> Result<aidash_application::ports::activation::DiscoveryBatch> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+	let mut ro = sweep::bounded(store.pool.begin_read_only(&scope)).await?;
+	let holds_recoveries = store.recovery_cursors.outage.holds_recoveries(seconds);
+	let result = {
+		let mut discovery = super::scheduling::Discovery {
+			tx: &mut ro,
+			capabilities: aidash_domain::run_state::PersistedCapability::supported(),
+			holds_recoveries,
+		};
+		aidash_application::activation::discover(&mut discovery, store.deployment.as_str(), *cursor)
+			.await
+	};
+	let _ = ro.rollback().await;
+	let batch = result?;
+	if batch.false_positives > 0 {
+		metrics::counter!("aidash_activation_discovery_false_positives_total")
+			.increment(batch.false_positives);
+	}
+	*cursor = batch.next_cursor;
+	Ok(batch)
+}
+
 pub(super) async fn recover(store: &Store, seconds: i32) -> Result<Option<(Run, Uuid)>> {
 	let _pass = sweep::Pass::start("activation_recovery");
 	// Never reserve a DB connection while queuing for the shared cursor.
 	let mut cursor = store.recovery_cursors.execution.lock().await;
-	let mut tx = sweep::bounded(claim(store)).await?;
-	let token = Uuid::new_v4();
-	// The recovery cursor advances before a candidate's effects. On a
-	// secondary wait roll the entire attempt back and retain that cursor,
-	// so the next scan reaches unrelated work before wrapping around.
-	let result: Result<Option<(Run, Uuid)>> = async {
-		let Some(run) = Store::lease_run_in(
-			tx.as_mut(),
+	let batch = discover_batch(store, seconds, &mut cursor).await;
+	let subject = cursor.as_ref().map(|(_, id)| *id).unwrap_or_default();
+	let batch = match batch {
+		Ok(batch) => batch,
+		Err(error) => {
+			let busy = sweep::busy(&error);
+			if busy {
+				sweep::observe("activation_recovery", subject, true);
+				return Ok(None);
+			}
+			return Err(error);
+		}
+	};
+	drop(cursor);
+	let holds_recoveries = store.recovery_cursors.outage.holds_recoveries(seconds);
+	for candidate in batch.candidates {
+		let mut tx = sweep::bounded(claim(store)).await?;
+		let token = Uuid::new_v4();
+		let attempt = aidash_application::activation::claim_discovered(
+			&mut crate::bootstrap::activation_scheduling_scope(tx.as_mut(), holds_recoveries),
+			candidate,
 			token,
 			seconds,
-			None,
 			store.deployment.as_str(),
-			&mut cursor,
-			store.recovery_cursors.outage.holds_recoveries(seconds),
 		)
-		.await?
-		else {
-			return Ok(None);
+		.await;
+		let outcome: Result<Option<(Run, Uuid)>> = match attempt {
+			Ok(aidash_application::activation::ClaimAttempt::Claimed(run)) => {
+				let id = request_native(tx.as_mut(), run.id).await?;
+				record_claim(tx.as_mut(), id, &run, token, seconds, "recovery").await?;
+				Ok(Some((*run, id)))
+			}
+			Ok(aidash_application::activation::ClaimAttempt::Repaired) => {
+				tx.commit().await?;
+				continue;
+			}
+			Ok(aidash_application::activation::ClaimAttempt::Skipped) => {
+				tx.rollback().await?;
+				continue;
+			}
+			Err(error) => Err(error.into()),
 		};
-		let id = request_native(tx.as_mut(), run.id).await?;
-		record_claim(tx.as_mut(), id, &run, token, seconds, "recovery").await?;
-		Ok(Some((run, id)))
-	}
-	.await;
-	let subject = cursor.as_ref().map(|(_, id)| *id).unwrap_or_default();
-	sweep::record("activation_recovery", subject, &result);
-	if result.as_ref().is_err_and(sweep::busy) {
-		tx.rollback().await?;
-		return Ok(None);
-	}
-	let Some((run, id)) = result? else {
+		sweep::record("activation_recovery", candidate.id, &outcome);
+		if outcome.as_ref().is_err_and(sweep::busy) {
+			tx.rollback().await?;
+			continue;
+		}
+		let Some((run, id)) = outcome? else {
+			tx.rollback().await?;
+			continue;
+		};
 		tx.commit().await?;
-		return Ok(None);
-	};
-	tx.commit().await?;
-	metrics::counter!("aidash_activation_claims_total", "source" => "recovery").increment(1);
-	tracing::info!(run_id=%run.id, activation_id=%id, worker_pid=std::process::id(), "recovery lease committed");
-	Ok(Some((run, token)))
+		metrics::counter!("aidash_activation_claims_total", "source" => "recovery").increment(1);
+		tracing::info!(run_id=%run.id, activation_id=%id, worker_pid=std::process::id(), "recovery lease committed");
+		return Ok(Some((run, token)));
+	}
+	Ok(None)
 }
 
 pub(super) async fn observe(store: &Store) -> Result<()> {

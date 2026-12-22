@@ -319,6 +319,26 @@ impl Bounded {
 		}
 	}
 
+	/// Open a PostgreSQL READ ONLY transaction without event staging (ADR 0232).
+	pub(super) async fn open_read_only(&self) -> DriverResult<Box<Remembering>> {
+		let permit = self.admit().await?;
+		let inner = bounded(self.deadline, self.inner.begin())
+			.await
+			.map_err(|error| named_acquire_error(self.name, self.size, error))?;
+		let mut tx = BoundedTransaction {
+			inner,
+			deadline: self.deadline,
+			unanswered: false,
+			_permit: permit,
+		};
+		// PostgreSQL requires SET TRANSACTION READ ONLY before any other statement.
+		if let Err(error) = tx.execute("SET TRANSACTION READ ONLY", vec![]).await {
+			let _ = Box::new(tx).rollback().await;
+			return Err(error);
+		}
+		Ok(Box::new(Remembering::new(Box::new(tx))))
+	}
+
 	async fn start(
 		&self,
 		work: impl Future<Output = DriverResult<Box<dyn TransactionExecutor>>>,

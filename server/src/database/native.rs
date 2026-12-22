@@ -205,6 +205,41 @@ impl Pool {
 	) -> impl Future<Output = Result<Transaction>> + use<'a> {
 		self.open(scope, true, Location::caller())
 	}
+	/// Open a PostgreSQL `READ ONLY` snapshot transaction (ADR 0232).
+	/// Returns [`ReadOnlyTx`], which exposes neither writes, row locks, savepoints,
+	/// nor advisory locks.
+	#[track_caller]
+	pub fn begin_read_only<'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<ReadOnlyTx>> + use<'a> {
+		self.open_read_only(scope, Location::caller())
+	}
+	async fn open_read_only(
+		&self,
+		scope: &TenancyScope,
+		site: &'static Location<'static>,
+	) -> Result<ReadOnlyTx> {
+		super::held::before_open();
+		let beside = ownership::is_beside();
+		let admitted = self.operation(scope, || self.backend.open_read_only());
+		let mut executor = if beside {
+			match tokio::time::timeout(ownership::BESIDE_ADMISSION, admitted).await {
+				Ok(opened) => opened?,
+				Err(_) => return Err(beside_admission_refused()),
+			}
+		} else {
+			admitted.await?
+		};
+		let name = super::contention::application_name(Some(site));
+		if let Err(error) = super::scope::enter(executor.as_mut(), scope, Some(&name)).await {
+			let _ = executor.rollback().await;
+			return Err(error);
+		}
+		executor.name(name, self.clone(), scope.clone());
+		executor.hold();
+		Ok(ReadOnlyTx { executor })
+	}
 	async fn open(
 		&self,
 		scope: &TenancyScope,
@@ -505,8 +540,48 @@ impl AsMut<dyn TransactionExecutor> for Transaction {
 	}
 }
 
+/// PostgreSQL `READ ONLY` snapshot transaction (ADR 0232).
+/// Intentionally exposes only read fetches and transaction termination:
+/// no writes, no row-locking helpers, no savepoints, and no advisory locks.
+pub struct ReadOnlyTx {
+	executor: Box<poison::Remembering>,
+}
+
+impl ReadOnlyTx {
+	pub(crate) async fn fetch_one(
+		&mut self,
+		sql: &str,
+		params: Vec<QueryValue>,
+	) -> Result<reinhardt::db::backends::Row> {
+		Ok(TransactionExecutor::fetch_one(self.executor.as_mut(), sql, params).await?)
+	}
+
+	pub(crate) async fn fetch_optional(
+		&mut self,
+		sql: &str,
+		params: Vec<QueryValue>,
+	) -> Result<Option<reinhardt::db::backends::Row>> {
+		Ok(TransactionExecutor::fetch_optional(self.executor.as_mut(), sql, params).await?)
+	}
+
+	pub(crate) async fn fetch_all(
+		&mut self,
+		sql: &str,
+		params: Vec<QueryValue>,
+	) -> Result<Vec<reinhardt::db::backends::Row>> {
+		Ok(TransactionExecutor::fetch_all(self.executor.as_mut(), sql, params).await?)
+	}
+
+	pub(crate) async fn rollback(self) -> Result<()> {
+		Ok(self.executor.rollback().await?)
+	}
+}
+
 pub struct Row(reinhardt::db::backends::Row);
 impl Row {
+	pub(crate) fn from_backend(row: reinhardt::db::backends::Row) -> Self {
+		Self(row)
+	}
 	pub(crate) fn into_inner(self) -> reinhardt::db::backends::Row {
 		self.0
 	}

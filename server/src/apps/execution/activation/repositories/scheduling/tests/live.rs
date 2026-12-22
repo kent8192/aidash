@@ -1,0 +1,1442 @@
+//! Live PostgreSQL verification for PR 5 (ADR 0232):
+//! - wake_kind / next_wake_at trigger agreement with domain wake_schedule()
+//! - sound-superset contract across every WaitingState variant and producer trigger
+//! - Phase 1 READ ONLY discovery (no row locks, no advisory locks, SQLSTATE 25006)
+//! - pre-filter-before-row_number() fairness and bounded lookahead
+//! - Phase 2 AdvisoryPlacementAdmission fairness between Runs and core_operations
+//! - PostgreSQL EXPLAIN (ANALYZE, FORMAT TEXT) index-usage verification
+use super::*;
+use crate::{
+	apps::execution::{
+		repositories::placement,
+		tests::native_database::{DatabaseFixture, database},
+	},
+	database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+	store::Store,
+};
+use aidash_application::{
+	activation::{ClaimAttempt, claim_discovered, discover, due_read_only},
+	tenancy::{DeploymentScopeReason, TEST_FIXTURE, TenancyScope},
+};
+use aidash_domain::{
+	ReadyState, ResumeState, RunState, TerminalState, ToolCallState, WaitingState,
+	nodes::{DeploymentId, NodeName},
+	provider::ToolCall,
+	run_state::{
+		ApprovalRef, FailureTarget, OutageCadence, PlacementWait, RecoveryState, RetryState,
+		WakeKind, encode, wake_schedule,
+	},
+};
+use chrono::Duration;
+use rstest::rstest;
+use serde_json::{Value, json};
+
+async fn setup_store(db: &DatabaseFixture) -> (Store, Uuid, Uuid, Uuid, String) {
+	db.tenant("acme").await;
+	let deployment = DeploymentId::parse("aidash://readonly-scan-test").unwrap();
+	let store = Store::from_pool(db.connection.clone().into_postgres().unwrap(), deployment)
+		.await
+		.unwrap();
+	let space = Uuid::new_v4();
+	let thread = Uuid::new_v4();
+	let task = Uuid::new_v4();
+	let node = NodeName::derived("acme").to_string();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	tx.execute(
+		&Query::insert()
+			.into_table(Alias::new("scratch_spaces"))
+			.columns(["id", "tenant", "node", "name"].map(Alias::new))
+			.values_panic([
+				Expr::value(space),
+				Expr::value("acme"),
+				Expr::value(node.as_str()),
+				Expr::value("space"),
+			])
+			.to_string(PostgresQueryBuilder),
+		vec![],
+	)
+	.await
+	.unwrap();
+	lock_order::execute_fresh_row(
+		tx.as_mut(),
+		LockResource::Threads,
+		LockKey::Uuid(thread),
+		None,
+		|insert| {
+			insert
+				.columns(["id", "tenant", "node", "scratch_space_id", "title"].map(Alias::new))
+				.values_panic([
+					Expr::value(thread),
+					Expr::value("acme"),
+					Expr::value(node.as_str()),
+					Expr::value(space),
+					Expr::value("card"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	lock_order::execute_fresh_row(
+		tx.as_mut(),
+		LockResource::Tasks,
+		LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"node",
+						"title",
+						"status",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(task),
+					Expr::value("acme"),
+					Expr::value(thread),
+					Expr::value(node.as_str()),
+					Expr::value("task"),
+					Expr::value("OPEN"),
+					Expr::value("alice"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	(store, space, thread, task, node)
+}
+
+async fn add_thread_task(store: &Store, space: Uuid, node: &str) -> (Uuid, Uuid) {
+	let thread = Uuid::new_v4();
+	let task = Uuid::new_v4();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::execute_fresh_row(
+		tx.as_mut(),
+		LockResource::Threads,
+		LockKey::Uuid(thread),
+		None,
+		|insert| {
+			insert
+				.columns(["id", "tenant", "node", "scratch_space_id", "title"].map(Alias::new))
+				.values_panic([
+					Expr::value(thread),
+					Expr::value("acme"),
+					Expr::value(node),
+					Expr::value(space),
+					Expr::value("card"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	lock_order::execute_fresh_row(
+		tx.as_mut(),
+		LockResource::Tasks,
+		LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"node",
+						"title",
+						"status",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(task),
+					Expr::value("acme"),
+					Expr::value(thread),
+					Expr::value(node),
+					Expr::value("task"),
+					Expr::value("OPEN"),
+					Expr::value("alice"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	(thread, task)
+}
+
+async fn add_task(store: &Store, thread: Uuid, node: &str, status: &str) -> Uuid {
+	let task = Uuid::new_v4();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::execute_fresh_row(
+		tx.as_mut(),
+		LockResource::Tasks,
+		LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"node",
+						"title",
+						"status",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(task),
+					Expr::value("acme"),
+					Expr::value(thread),
+					Expr::value(node),
+					Expr::value("task"),
+					Expr::value(status),
+					Expr::value("alice"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	task
+}
+
+async fn insert_run(
+	store: &Store,
+	thread: Uuid,
+	task: Uuid,
+	node: &str,
+	phase: &str,
+	control: &str,
+	pending: Value,
+	context: Value,
+	updated_at: DateTime<Utc>,
+) -> Uuid {
+	let id = Uuid::new_v4();
+	let home = store.deployment.node(node.parse().unwrap()).to_string();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::execute_fresh_row(
+		tx.as_mut(),
+		LockResource::TaskExecutions,
+		LockKey::Uuid(id),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"control",
+						"pending",
+						"context",
+						"updated_at",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(id),
+					Expr::value("acme"),
+					Expr::value(task),
+					Expr::value(thread),
+					Expr::value(node),
+					Expr::value(home),
+					Expr::value("fixture"),
+					Expr::value("1.0.0"),
+					Expr::value(phase),
+					Expr::value(control),
+					Expr::value(pending),
+					Expr::value(context),
+					Expr::value(updated_at),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	id
+}
+
+async fn touch_run(store: &Store, run: Uuid) {
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+				.and_where(Expr::col("id").eq(Expr::value(run)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
+async fn settle_obligations(store: &Store, run: Uuid) {
+	sqlx::query("UPDATE run_activations SET state = 'settled', due_at = NULL WHERE run_id = $1")
+		.bind(run)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+}
+
+async fn wake_row(store: &Store, run: Uuid) -> (String, Option<DateTime<Utc>>) {
+	sqlx::query_as("SELECT wake_kind, next_wake_at FROM task_executions WHERE id = $1")
+		.bind(run)
+		.fetch_one(store.pool.fixture_driver())
+		.await
+		.unwrap()
+}
+
+async fn fair_ids(store: &Store) -> Vec<Uuid> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+	let mut ro = store.pool.begin_read_only(&scope).await.unwrap();
+	let (sql, values) =
+		fair_page(PersistedCapability::supported(), None).build(PostgresQueryBuilder);
+	let rows = ro.fetch_all(&sql, convert_values(values)).await.unwrap();
+	ro.rollback().await.unwrap();
+	rows.into_iter()
+		.map(|row| row.get::<Uuid>("id").unwrap())
+		.collect()
+}
+
+fn valid_ctx(remote: bool) -> Value {
+	let mut ctx = serde_json::to_value(aidash_domain::context::Context::default()).unwrap();
+	if remote {
+		ctx["binding_snapshot"] = json!({"remote": true});
+	}
+	ctx
+}
+
+#[rstest]
+#[tokio::test]
+async fn trigger_matches_domain_wake_schedule_and_marks_repair(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (store, space, thread, task, node) = setup_store(&db).await;
+	let now = Utc::now();
+	let future = now + Duration::hours(1);
+	let req = Uuid::new_v4();
+	let op = Uuid::new_v4();
+	let approval_cap = Uuid::new_v4();
+	let approval_home = Uuid::new_v4();
+
+	// Seed an active core_operation and pending capability approval so trigger checks them cleanly.
+	sqlx::query(
+		"INSERT INTO core_operations (id, area_id, run_id, credential_id, tenant, principal, request_key, digest, kind, state, epoch, generation, revision, policy_revision, subjects, input, result) \
+		 VALUES ($1, $2, $3, $4, 'acme', 'alice', 'k-op', 'd', 'shell', 'running', 1, 1, 1, 1, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb)",
+	)
+	.bind(op)
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	let cases: Vec<(RunState, RecoveryState, Value, &str, &str)> = vec![
+		(
+			RunState::Ready(ReadyState {}),
+			Default::default(),
+			valid_ctx(false),
+			"READY",
+			"ACTIVE",
+		),
+		(
+			RunState::Ready(ReadyState {}),
+			RecoveryState {
+				retry: Some(RetryState {
+					count: 1,
+					at: future,
+					waits: 0,
+				}),
+				..Default::default()
+			},
+			valid_ctx(false),
+			"READY",
+			"ACTIVE",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::Outage {
+				service: "svc".into(),
+				started_at: now,
+				wake_at: future,
+				cadence: OutageCadence::Service,
+				cause: None,
+				asked: None,
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"ACTIVE",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::TaskWait {
+				wake_at: future,
+				cursor: 0,
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"ACTIVE",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::TaskWait {
+				wake_at: future,
+				cursor: 0,
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			Default::default(),
+			valid_ctx(true),
+			"WAITING",
+			"ACTIVE",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+				resets_at: None,
+				resume: Box::new(ToolCallState::default()),
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"ACTIVE",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+				resets_at: Some(future),
+				resume: Box::new(ToolCallState::default()),
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"ACTIVE",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::Timer {
+				wake_at: future,
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"ACTIVE",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::Human {
+				request_id: req,
+				answer_by: None,
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"ACTIVE",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::Human {
+				request_id: req,
+				answer_by: Some(future),
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			Default::default(),
+			valid_ctx(true),
+			"WAITING",
+			"ACTIVE",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::Reconciliation {
+				request_id: req,
+				key: "rec".into(),
+				resume: Box::new(ToolCallState::default()),
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"ACTIVE",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::Approval {
+				approval: ApprovalRef::Home {
+					request_id: approval_home,
+					key: "ah".into(),
+					call: ToolCall {
+						id: "c".into(),
+						name: "t".into(),
+						arguments: json!({}),
+					},
+					expires_at: future,
+				},
+				resume: Box::new(ToolCallState::default()),
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"ACTIVE",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Failed,
+				wake_at: future,
+				last_delivery_error: None,
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"ACTIVE",
+		),
+		(
+			RunState::Completed(TerminalState {}),
+			Default::default(),
+			valid_ctx(false),
+			"COMPLETED",
+			"ACTIVE",
+		),
+		(
+			RunState::Ready(ReadyState {}),
+			Default::default(),
+			valid_ctx(false),
+			"READY",
+			"PAUSED",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::Approval {
+				approval: ApprovalRef::Capability {
+					approval_id: approval_cap,
+				},
+				resume: Box::new(ToolCallState::default()),
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"CANCELLED",
+		),
+	];
+
+	for (state, recovery, ctx, phase, control) in cases {
+		let pending = encode(&state, &recovery).unwrap();
+		let (_, t) = add_thread_task(&store, space, &node).await;
+		let run = insert_run(
+			&store,
+			thread,
+			t,
+			&node,
+			phase,
+			control,
+			pending.clone(),
+			ctx.clone(),
+			now,
+		)
+		.await;
+		let (kind, next_at) = wake_row(&store, run).await;
+		let meta = RunMetadata {
+			id: run,
+			task_id: t,
+			thread_id: thread,
+			node: node.parse().unwrap(),
+			home_node: store.deployment.node(node.parse().unwrap()).to_string(),
+			agent_id: "fixture".into(),
+			agent_version: "1.0.0".into(),
+			phase: serde_json::from_value(json!(phase)).unwrap(),
+			control: serde_json::from_value(json!(control)).unwrap(),
+			control_revision: 0,
+			control_source: Default::default(),
+			step: 0,
+			revision: 0,
+			observed_input_seq: 0,
+			ledger_worker_ready: true,
+			causes: Default::default(),
+			lease_owner: None,
+			updated_at: now,
+		};
+		let expected = wake_schedule(&meta, &pending, &ctx);
+		assert_eq!(
+			kind,
+			expected.kind.as_str(),
+			"phase={phase} control={control} pending={pending}"
+		);
+		match (next_at, expected.next_wake_at) {
+			(Some(a), Some(b)) => assert!((a - b).num_milliseconds().abs() < 5, "{a} vs {b}"),
+			(None, None) => {}
+			other => panic!("mismatch next_wake_at: {other:?} for {pending}"),
+		}
+	}
+
+	// Malformed row must always classify as repair and stay visible in fair_page.
+	let (_, bad_task) = add_thread_task(&store, space, &node).await;
+	let bad_run = insert_run(
+		&store,
+		thread,
+		bad_task,
+		&node,
+		"WAITING",
+		"ACTIVE",
+		json!({"state_version": 1, "data": {"reason": "unknown_wait"}}),
+		valid_ctx(false),
+		now,
+	)
+	.await;
+	assert_eq!(
+		wake_row(&store, bad_run).await,
+		(WakeKind::Repair.as_str().into(), None)
+	);
+	assert!(fair_ids(&store).await.contains(&bad_run));
+	let _ = (task, op);
+}
+
+#[rstest]
+#[tokio::test]
+async fn sound_superset_producer_contract_and_future_suppression(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (store, space, thread, _task, node) = setup_store(&db).await;
+	let now = Utc::now();
+	let future = now + Duration::hours(1);
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+
+	// Helper to assert zero false negatives against domain due_read_only().
+	async fn assert_sound_superset(store: &Store, run: Uuid, expect_due: bool) {
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+		let mut ro = store.pool.begin_read_only(&scope).await.unwrap();
+		let (sql, values) = Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.build(PostgresQueryBuilder);
+		let raw_run = raw(ro.fetch_one(&sql, convert_values(values)).await.unwrap()).unwrap();
+		let mut discovery = Discovery {
+			tx: &mut ro,
+			capabilities: PersistedCapability::supported(),
+			holds_recoveries: false,
+		};
+		let t = discovery.now().await.unwrap();
+		let due_at = due_read_only(&mut discovery, &raw_run, t, store.deployment.as_str())
+			.await
+			.unwrap();
+		ro.rollback().await.unwrap();
+		let domain_due = due_at.is_some_and(|at| at <= t);
+		assert_eq!(
+			domain_due, expect_due,
+			"unexpected domain due for {run}: {due_at:?}"
+		);
+		let candidates = fair_ids(store).await;
+		if domain_due {
+			assert!(
+				candidates.contains(&run),
+				"false negative: domain due() true but Phase 1 missed {run}"
+			);
+		} else {
+			assert!(
+				!candidates.contains(&run),
+				"unexpected scan of future/idle run {run}"
+			);
+		}
+	}
+
+	// 1. Future Timer + future deferred run_activation + indefinite defer must NOT be scanned.
+	let (th1, tk1) = add_thread_task(&store, space, &node).await;
+	let timer_run = insert_run(
+		&store,
+		th1,
+		tk1,
+		&node,
+		"WAITING",
+		"ACTIVE",
+		encode(
+			&RunState::Waiting(Box::new(WaitingState::Timer {
+				wake_at: future,
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			&Default::default(),
+		)
+		.unwrap(),
+		valid_ctx(false),
+		now,
+	)
+	.await;
+	assert_sound_superset(&store, timer_run, false).await;
+	sqlx::query("INSERT INTO run_activations (run_id, tenant, run_revision, reason, state, due_at) VALUES ($1, 'acme', 0, 'defer_indef', 'deferred', NULL)")
+		.bind(timer_run)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_sound_superset(&store, timer_run, false).await;
+
+	// 2. TaskWait + team_wait ignores data input, wakes on normal input.
+	let (th2, tk2) = add_thread_task(&store, space, &node).await;
+	let team_run = insert_run(
+		&store,
+		th2,
+		tk2,
+		&node,
+		"WAITING",
+		"ACTIVE",
+		encode(
+			&RunState::Waiting(Box::new(WaitingState::TaskWait {
+				wake_at: future,
+				cursor: 1000,
+				resume: ResumeState::ToolCall(Box::new(ToolCallState {
+					included_input_seq: 0,
+					..Default::default()
+				})),
+			})),
+			&RecoveryState {
+				team_wait: true,
+				..Default::default()
+			},
+		)
+		.unwrap(),
+		valid_ctx(false),
+		now,
+	)
+	.await;
+	assert_sound_superset(&store, team_run, false).await;
+	sqlx::query("INSERT INTO run_inputs (run_id, tenant, sender, content, idempotency_key) VALUES ($1, 'acme', 'sub', 'data', 'subnode_result:1')")
+		.bind(team_run)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_sound_superset(&store, team_run, false).await;
+	sqlx::query("INSERT INTO run_inputs (run_id, tenant, sender, content, idempotency_key) VALUES ($1, 'acme', 'alice', 'wake up', 'human:wake:1')")
+		.bind(team_run)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_sound_superset(&store, team_run, true).await;
+
+	// 3. thread_task / duty_event 2-second coalescing window.
+	let (th3, tk3) = add_thread_task(&store, space, &node).await;
+	let ev_run = insert_run(
+		&store,
+		th3,
+		tk3,
+		&node,
+		"WAITING",
+		"ACTIVE",
+		encode(
+			&RunState::Waiting(Box::new(WaitingState::TaskWait {
+				wake_at: future,
+				cursor: 0,
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			&Default::default(),
+		)
+		.unwrap(),
+		valid_ctx(false),
+		now,
+	)
+	.await;
+	sqlx::query("SELECT public.aidash_request_activation($1, 'duty_event:evt-1')")
+		.bind(ev_run)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_sound_superset(&store, ev_run, false).await;
+	// Backdate event past the 2-second coalescing window.
+	sqlx::query(
+		"UPDATE run_activations SET created_at = CURRENT_TIMESTAMP - interval '3 seconds', due_at = CURRENT_TIMESTAMP - interval '1 second' WHERE run_id = $1 AND reason = 'duty_event:evt-1'",
+	)
+	.bind(ev_run)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_sound_superset(&store, ev_run, true).await;
+
+	// 4. human_requests answer.
+	let (th4, tk4) = add_thread_task(&store, space, &node).await;
+	let req_id = Uuid::new_v4();
+	let human_run = insert_run(
+		&store,
+		th4,
+		tk4,
+		&node,
+		"WAITING",
+		"ACTIVE",
+		encode(
+			&RunState::Waiting(Box::new(WaitingState::Human {
+				request_id: req_id,
+				answer_by: None,
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			&Default::default(),
+		)
+		.unwrap(),
+		valid_ctx(false),
+		now,
+	)
+	.await;
+	sqlx::query(
+		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt) VALUES ($1, 'acme', $2, $3, 'QUESTION', 'hi')",
+	)
+	.bind(req_id)
+	.bind(th4)
+	.bind(human_run)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_sound_superset(&store, human_run, false).await;
+	sqlx::query(
+		"UPDATE human_requests SET response = '\"yes\"'::jsonb, answered_by = 'alice' WHERE id = $1",
+	)
+	.bind(req_id)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_sound_superset(&store, human_run, true).await;
+
+	// 5. Approval decision & deletion (including 'sampling').
+	for (kind, delete_instead) in [("outbound", false), ("sampling", true)] {
+		let (tha, tka) = add_thread_task(&store, space, &node).await;
+		let app_id = Uuid::new_v4();
+		let app_run = insert_run(
+			&store,
+			tha,
+			tka,
+			&node,
+			"WAITING",
+			"ACTIVE",
+			encode(
+				&RunState::Waiting(Box::new(WaitingState::Approval {
+					approval: ApprovalRef::Capability {
+						approval_id: app_id,
+					},
+					resume: Box::new(ToolCallState::default()),
+				})),
+				&Default::default(),
+			)
+			.unwrap(),
+			valid_ctx(false),
+			now,
+		)
+		.await;
+		sqlx::query(
+			"INSERT INTO core_records (id, tenant, owner, kind, state, data, expires_at) VALUES ($1, 'acme', 'alice', $2, 'pending', $3, $4)",
+		)
+		.bind(app_id)
+		.bind(kind)
+		.bind(json!({"run_id": app_run}))
+		.bind(future)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+		// Recompute wake row after approval record creation (normal prod inserts record first).
+		touch_run(&store, app_run).await;
+		settle_obligations(&store, app_run).await;
+		assert_sound_superset(&store, app_run, false).await;
+		if delete_instead {
+			sqlx::query("DELETE FROM core_records WHERE id = $1")
+				.bind(app_id)
+				.execute(store.pool.fixture_driver())
+				.await
+				.unwrap();
+		} else {
+			sqlx::query("UPDATE core_records SET state = 'approved' WHERE id = $1")
+				.bind(app_id)
+				.execute(store.pool.fixture_driver())
+				.await
+				.unwrap();
+		}
+		assert_sound_superset(&store, app_run, true).await;
+	}
+
+	// 6. core_operations completion and deletion.
+	for delete_instead in [false, true] {
+		let (tho, tko) = add_thread_task(&store, space, &node).await;
+		let op_id = Uuid::new_v4();
+		let op_run = insert_run(
+			&store,
+			tho,
+			tko,
+			&node,
+			"WAITING",
+			"ACTIVE",
+			encode(
+				&RunState::Waiting(Box::new(WaitingState::Operation {
+					operation_id: op_id,
+					wake_at: future,
+					resume: Box::new(ToolCallState::default()),
+				})),
+				&Default::default(),
+			)
+			.unwrap(),
+			valid_ctx(false),
+			now,
+		)
+		.await;
+		sqlx::query(
+			"INSERT INTO core_operations (id, area_id, run_id, credential_id, tenant, principal, request_key, digest, kind, state, epoch, generation, revision, policy_revision, subjects, input, result) \
+			 VALUES ($1, $2, $3, $4, 'acme', 'alice', $5, 'd', 'shell', 'running', 1, 1, 1, 1, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb)",
+		)
+		.bind(op_id)
+		.bind(Uuid::new_v4())
+		.bind(op_run)
+		.bind(Uuid::new_v4())
+		.bind(format!("k-{op_id}"))
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+		touch_run(&store, op_run).await;
+		settle_obligations(&store, op_run).await;
+		assert_sound_superset(&store, op_run, false).await;
+		if delete_instead {
+			sqlx::query("DELETE FROM core_operations WHERE id = $1")
+				.bind(op_id)
+				.execute(store.pool.fixture_driver())
+				.await
+				.unwrap();
+		} else {
+			sqlx::query("UPDATE core_operations SET state = 'completed' WHERE id = $1")
+				.bind(op_id)
+				.execute(store.pool.fixture_driver())
+				.await
+				.unwrap();
+		}
+		assert_sound_superset(&store, op_run, true).await;
+	}
+
+	// 7. task_dependencies satisfaction via dependency completion and via deletion.
+	for delete_instead in [false, true] {
+		let dep = add_task(&store, thread, &node, "RUNNING").await;
+		let wait_task = add_task(&store, thread, &node, "OPEN").await;
+		sqlx::query("INSERT INTO task_dependencies (task_id, tenant, thread_id, dependency_id) VALUES ($1, 'acme', $2, $3)")
+			.bind(wait_task)
+			.bind(thread)
+			.bind(dep)
+			.execute(store.pool.fixture_driver())
+			.await
+			.unwrap();
+		let dep_run = insert_run(
+			&store,
+			thread,
+			wait_task,
+			&node,
+			"WAITING",
+			"ACTIVE",
+			encode(
+				&RunState::Waiting(Box::new(WaitingState::Dependencies {
+					wake_at: future,
+					resume: ReadyState {},
+				})),
+				&Default::default(),
+			)
+			.unwrap(),
+			valid_ctx(false),
+			now,
+		)
+		.await;
+		settle_obligations(&store, dep_run).await;
+		assert_sound_superset(&store, dep_run, false).await;
+		if delete_instead {
+			sqlx::query("DELETE FROM task_dependencies WHERE task_id = $1 AND dependency_id = $2")
+				.bind(wait_task)
+				.bind(dep)
+				.execute(store.pool.fixture_driver())
+				.await
+				.unwrap();
+		} else {
+			let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				LockResource::Tasks,
+				vec![LockKey::Uuid(dep)],
+				LockMode::NoKeyUpdate,
+				false,
+				|update| {
+					update
+						.value(Alias::new("status"), "COMPLETED")
+						.and_where(Expr::col("id").eq(Expr::value(dep)));
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
+		assert_sound_superset(&store, dep_run, true).await;
+	}
+
+	// Verify ReadOnlyTx itself enforces PostgreSQL READ ONLY (25006).
+	let mut ro = store.pool.begin_read_only(&scope).await.unwrap();
+	let err = ro
+		.fetch_all(
+			concat!("SELECT id FROM task_executions LIMIT 1 FOR ", "UPDATE"),
+			vec![],
+		)
+		.await
+		.unwrap_err();
+	assert!(
+		err.has_database_code("25006"),
+		"expected 25006 READ ONLY error, got {err}"
+	);
+	ro.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn phase1_readonly_never_blocks_on_locked_rows_and_ranks_after_prefilter(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (store, space, card_a, _tk, node) = setup_store(&db).await;
+	let (card_b, tk_b1) = add_thread_task(&store, space, &node).await;
+	let tk_b2 = add_task(&store, card_b, &node, "OPEN").await;
+	let now = Utc::now();
+	let future = now + Duration::hours(1);
+
+	// Card A has 100 older future-waiting Runs and 1 due Run.
+	for i in 0..100 {
+		let tk = add_task(&store, card_a, &node, "OPEN").await;
+		insert_run(
+			&store,
+			card_a,
+			tk,
+			&node,
+			"WAITING",
+			"ACTIVE",
+			encode(
+				&RunState::Waiting(Box::new(WaitingState::Timer {
+					wake_at: future,
+					resume: ResumeState::Ready(ReadyState {}),
+				})),
+				&Default::default(),
+			)
+			.unwrap(),
+			valid_ctx(false),
+			now - Duration::seconds(500 - i),
+		)
+		.await;
+	}
+	let tk_a_due = add_task(&store, card_a, &node, "OPEN").await;
+	let a_due = insert_run(
+		&store,
+		card_a,
+		tk_a_due,
+		&node,
+		"READY",
+		"ACTIVE",
+		encode(&RunState::Ready(ReadyState {}), &Default::default()).unwrap(),
+		valid_ctx(false),
+		now - Duration::seconds(10),
+	)
+	.await;
+	let b1 = insert_run(
+		&store,
+		card_b,
+		tk_b1,
+		&node,
+		"READY",
+		"ACTIVE",
+		encode(&RunState::Ready(ReadyState {}), &Default::default()).unwrap(),
+		valid_ctx(false),
+		now - Duration::seconds(20),
+	)
+	.await;
+	let b2 = insert_run(
+		&store,
+		card_b,
+		tk_b2,
+		&node,
+		"READY",
+		"ACTIVE",
+		encode(&RunState::Ready(ReadyState {}), &Default::default()).unwrap(),
+		valid_ctx(false),
+		now - Duration::seconds(15),
+	)
+	.await;
+
+	// Hold an exclusive row lock on a_due from another connection while Phase 1 runs.
+	let mut holder = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::query_one(
+		holder.as_mut(),
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(a_due)],
+		LockMode::Update,
+		None,
+		Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(a_due)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+	let mut ro = store.pool.begin_read_only(&scope).await.unwrap();
+	let batch = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		discover(
+			&mut Discovery {
+				tx: &mut ro,
+				capabilities: PersistedCapability::supported(),
+				holds_recoveries: false,
+			},
+			store.deployment.as_str(),
+			None,
+		),
+	)
+	.await
+	.expect("Phase 1 READ ONLY discovery blocked on a locked row")
+	.unwrap();
+	ro.rollback().await.unwrap();
+
+	let ids: Vec<Uuid> = batch.candidates.iter().map(|c| c.id).collect();
+	// Both Card B's oldest (b1) and Card A's single due Run (a_due) get rn=1 ahead of Card B's 2nd (b2).
+	assert_eq!(
+		ids,
+		vec![b1, a_due, b2],
+		"future-waiting Runs polluted Card A's row_number()"
+	);
+	holder.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn phase2_placement_admission_shares_lock_between_runs_and_commands_without_holding_unrelated_rows(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (store, space, th1, tk1, node) = setup_store(&db).await;
+	let (th2, tk2) = add_thread_task(&store, space, &node).await;
+	let now = Utc::now();
+	let earlier = now - Duration::seconds(60);
+	let later = now - Duration::seconds(10);
+
+	// Older prepared core_operations command on run1.
+	let run1 = insert_run(
+		&store,
+		th1,
+		tk1,
+		&node,
+		"TOOL_CALL",
+		"ACTIVE",
+		encode(
+			&RunState::ToolCall(Box::new(ToolCallState::default())),
+			&Default::default(),
+		)
+		.unwrap(),
+		valid_ctx(false),
+		earlier,
+	)
+	.await;
+	let op_id = Uuid::new_v4();
+	let op_wait = PlacementWait {
+		space,
+		operation: format!("{op_id}:1"),
+		ticket: Uuid::new_v4(),
+		since: earlier,
+		retry_at: now - Duration::seconds(5),
+		collisions: 3,
+		warned_at: None,
+		released_at: None,
+	};
+	sqlx::query(
+		"INSERT INTO core_operations (id, area_id, run_id, credential_id, tenant, principal, request_key, digest, kind, state, epoch, generation, revision, policy_revision, subjects, input, result) \
+		 VALUES ($1, $2, $3, $4, 'acme', 'alice', 'op-fair', 'd', 'shell', 'prepared', 1, 1, 1, 1, '[]'::jsonb, $5, $6)",
+	)
+	.bind(op_id)
+	.bind(Uuid::new_v4())
+	.bind(run1)
+	.bind(Uuid::new_v4())
+	.bind(json!({"runtime": "pod", "scratch_space_id": space}))
+	.bind(json!({"placement_wait": op_wait}))
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	// Younger Run waiting on the same Scratch Space.
+	let run2_wait = PlacementWait {
+		space,
+		operation: "op2".into(),
+		ticket: Uuid::new_v4(),
+		since: later,
+		retry_at: now - Duration::seconds(1),
+		collisions: 3,
+		warned_at: None,
+		released_at: None,
+	};
+	let run2 = insert_run(
+		&store,
+		th2,
+		tk2,
+		&node,
+		"TOOL_CALL",
+		"ACTIVE",
+		encode(
+			&RunState::ToolCall(Box::new(ToolCallState::default())),
+			&RecoveryState {
+				placement: Some(run2_wait),
+				..Default::default()
+			},
+		)
+		.unwrap(),
+		valid_ctx(false),
+		later,
+	)
+	.await;
+
+	// Younger Run must yield to the older unlocked prepared core_operation AND leave it unlocked.
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	assert!(
+		!placement::admit(tx.as_mut(), run2, false, space, now)
+			.await
+			.unwrap()
+	);
+	let mut observer = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let op_unlocked = lock_order::query_optional(
+		observer.as_mut(),
+		LockResource::CoreOperations,
+		vec![LockKey::Uuid(op_id)],
+		LockMode::Update,
+		Some(NonBlocking::Nowait),
+		Query::select()
+			.column("id")
+			.from("core_operations")
+			.and_where(Expr::col("id").eq(Expr::value(op_id)))
+			.to_owned(),
+		None,
+	)
+	.await
+	.unwrap();
+	assert!(
+		op_unlocked.is_some(),
+		"admit() must not retain a lock on older core_operations row"
+	);
+	observer.rollback().await.unwrap();
+	tx.rollback().await.unwrap();
+
+	// When the older core_operation row IS locked by another tx, younger Run passes over it
+	// without changing the older command's `since` timestamp.
+	let mut holder = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::query_one(
+		holder.as_mut(),
+		LockResource::CoreOperations,
+		vec![LockKey::Uuid(op_id)],
+		LockMode::Update,
+		None,
+		Query::select()
+			.column("id")
+			.from("core_operations")
+			.and_where(Expr::col("id").eq(Expr::value(op_id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	assert!(
+		placement::admit(tx.as_mut(), run2, false, space, now)
+			.await
+			.unwrap()
+	);
+	tx.commit().await.unwrap();
+	holder.rollback().await.unwrap();
+	let saved_since: DateTime<Utc> = sqlx::query_scalar(
+		"SELECT (result #>> '{placement_wait,since}')::timestamptz FROM core_operations WHERE id = $1",
+	)
+	.bind(op_id)
+	.fetch_one(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!((saved_since - earlier).num_milliseconds().abs() < 5);
+
+	// Contended AdvisoryPlacementAdmission returns false immediately without blocking.
+	let mut adm_holder = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let key = format!("aidash:placement:acme:{space}");
+	assert!(
+		lock_order::try_advisory_xact(
+			adm_holder.as_mut(),
+			LockResource::AdvisoryPlacementAdmission,
+			LockKey::Text(key.clone()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+			)],
+		)
+		.await
+		.unwrap()
+	);
+	let mut contender = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	assert!(
+		!placement::admit(contender.as_mut(), op_id, true, space, now)
+			.await
+			.unwrap()
+	);
+	contender.rollback().await.unwrap();
+	adm_holder.rollback().await.unwrap();
+
+	// Also prove claim_discovered succeeds in Phase 2 when uncontended.
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let rev: i64 = sqlx::query_scalar("SELECT revision FROM task_executions WHERE id = $1")
+		.bind(run2)
+		.fetch_one(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let res = claim_discovered(
+		&mut crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false),
+		aidash_application::ports::activation::CandidateRef {
+			id: run2,
+			revision: rev,
+			updated_at: later,
+		},
+		Uuid::new_v4(),
+		30,
+		store.deployment.as_str(),
+	)
+	.await
+	.unwrap();
+	assert!(matches!(res, ClaimAttempt::Claimed(r) if r.id == run2));
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn explain_analyze_uses_index_backed_union_branches(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (store, space, thread, _task, node) = setup_store(&db).await;
+	let now = Utc::now();
+	let future = now + Duration::hours(2);
+
+	// Seed a realistic mix: 500 future-waiting Runs, 2 immediate, 2 due timed, 1 input-waiting with unread input.
+	for i in 0..500 {
+		let tk = add_task(&store, thread, &node, "OPEN").await;
+		insert_run(
+			&store,
+			thread,
+			tk,
+			&node,
+			"WAITING",
+			"ACTIVE",
+			encode(
+				&RunState::Waiting(Box::new(WaitingState::Timer {
+					wake_at: future + Duration::seconds(i),
+					resume: ResumeState::Ready(ReadyState {}),
+				})),
+				&Default::default(),
+			)
+			.unwrap(),
+			valid_ctx(false),
+			now - Duration::seconds(i),
+		)
+		.await;
+	}
+	for _ in 0..2 {
+		let tk = add_task(&store, thread, &node, "OPEN").await;
+		insert_run(
+			&store,
+			thread,
+			tk,
+			&node,
+			"READY",
+			"ACTIVE",
+			encode(&RunState::Ready(ReadyState {}), &Default::default()).unwrap(),
+			valid_ctx(false),
+			now,
+		)
+		.await;
+		let tk2 = add_task(&store, thread, &node, "OPEN").await;
+		insert_run(
+			&store,
+			thread,
+			tk2,
+			&node,
+			"WAITING",
+			"ACTIVE",
+			encode(
+				&RunState::Waiting(Box::new(WaitingState::Timer {
+					wake_at: now - Duration::seconds(10),
+					resume: ResumeState::Ready(ReadyState {}),
+				})),
+				&Default::default(),
+			)
+			.unwrap(),
+			valid_ctx(false),
+			now,
+		)
+		.await;
+	}
+	let (th_in, tk_in) = add_thread_task(&store, space, &node).await;
+	let in_run = insert_run(
+		&store,
+		th_in,
+		tk_in,
+		&node,
+		"WAITING",
+		"ACTIVE",
+		encode(
+			&RunState::Waiting(Box::new(WaitingState::TaskWait {
+				wake_at: future,
+				cursor: 0,
+				resume: ResumeState::ToolCall(Box::new(ToolCallState {
+					included_input_seq: 0,
+					..Default::default()
+				})),
+			})),
+			&Default::default(),
+		)
+		.unwrap(),
+		valid_ctx(false),
+		now,
+	)
+	.await;
+	sqlx::query("INSERT INTO run_inputs (run_id, tenant, sender, content, idempotency_key) VALUES ($1, 'acme', 'alice', 'msg', 'human:m:1')")
+		.bind(in_run)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	sqlx::query("ANALYZE task_executions, run_activations, run_inputs")
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	let sql = format!(
+		"EXPLAIN (ANALYZE, FORMAT TEXT) {}",
+		fair_page(PersistedCapability::supported(), None).to_string(PostgresQueryBuilder)
+	);
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	tx.execute("SET LOCAL enable_seqscan = off", vec![])
+		.await
+		.unwrap();
+	let rows = tx.fetch_all(&sql, vec![]).await.unwrap();
+	let plan = rows
+		.into_iter()
+		.map(|r| r.get::<String>("QUERY PLAN").unwrap())
+		.collect::<Vec<_>>()
+		.join("\n");
+	tx.rollback().await.unwrap();
+	eprintln!("=== EXPLAIN fair_page ===\n{plan}");
+	for expected_index in [
+		"task_executions_wake_immediate_idx",
+		"task_executions_wake_timed_idx",
+		"run_activations_due_eligible_idx",
+		"run_activations_immediate_pending_idx",
+		"task_executions_input_wait_idx",
+		"run_inputs_run_seq_idx",
+	] {
+		assert!(
+			plan.contains(expected_index),
+			"expected index {expected_index} in EXPLAIN plan:\n{plan}"
+		);
+	}
+}

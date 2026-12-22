@@ -65,4 +65,15 @@ fn fair_page_takes_no_row_locks(#[case] cursor: RecoveryCursor) {
 		!sql.contains(concat!("FOR ", "UPDATE")) && !sql.contains(concat!("FOR NO KEY ", "UPDATE")),
 		"fair_page must stay unlocked so un-due WAITING Runs never block writers: {sql}"
 	);
+	assert!(
+		sql.contains("UNION"),
+		"expected index-backed UNION branches: {sql}"
+	);
+	assert!(
+		sql.contains("run_inputs"),
+		"expected direct run_inputs branch: {sql}"
+	);
 }
+
+#[path = "tests/live.rs"]
+mod live;

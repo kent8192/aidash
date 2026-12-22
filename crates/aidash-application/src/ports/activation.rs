@@ -11,9 +11,76 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub type RecoveryCursor = Option<(DateTime<Utc>, Uuid)>;
+
+/// Minimal candidate identity returned by Phase 1 READ ONLY discovery (ADR 0232).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CandidateRef {
+	pub id: Uuid,
+	pub revision: i64,
+	pub updated_at: DateTime<Utc>,
+}
+
+/// Output of one Phase 1 READ ONLY discovery pass (ADR 0232).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveryBatch {
+	pub candidates: Vec<CandidateRef>,
+	/// Earliest future wake instant when no candidate is due immediately.
+	pub next_wake_at: Option<DateTime<Utc>>,
+	pub next_cursor: RecoveryCursor,
+	/// Rows admitted by Phase 1 SQL pre-filter but skipped as not due by domain `due()`.
+	pub false_positives: u64,
+}
+
 pub struct Approval {
 	pub state: String,
 	pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Read-only candidate evaluation scope for Phase 1 discovery (ADR 0232).
+/// Intentionally exposes neither row locks, write operations, nor advisory locks.
+#[async_trait]
+pub trait DiscoveryScope: Send {
+	fn capabilities(&self) -> &[PersistedCapability] {
+		PersistedCapability::supported()
+	}
+	fn holds_recoveries(&self) -> bool {
+		false
+	}
+	async fn now(&mut self) -> Result<DateTime<Utc>>;
+	async fn lease_until(&mut self, run: Uuid) -> Result<Option<DateTime<Utc>>>;
+	/// Unlocked, pre-filtered, deduplicated, fair-ordered page of at most 128 candidates.
+	async fn candidates(&mut self, cursor: RecoveryCursor) -> Result<Vec<RawRun>>;
+	/// Earliest future wake instant across non-terminal Runs and scheduled obligations.
+	async fn earliest_future_wake(&mut self, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>>;
+	/// Unlocked placement eligibility check (never acquires advisory or row locks).
+	async fn placement_eligible(
+		&mut self,
+		_run: Uuid,
+		_space: Uuid,
+		_now: DateTime<Utc>,
+	) -> Result<bool> {
+		Err(crate::Error::Invalid(
+			"placement ordering unavailable".into(),
+		))
+	}
+	async fn human_answered(&mut self, id: Uuid) -> Result<bool>;
+	async fn input_after(&mut self, run: Uuid, seq: i64) -> Result<bool>;
+	async fn operation_finished(&mut self, run: Uuid, operation: Uuid) -> Result<bool>;
+	async fn thread_event_after(&mut self, run: Uuid, cursor: i64)
+	-> Result<Option<DateTime<Utc>>>;
+	async fn team_input_after(&mut self, run: Uuid, seq: i64) -> Result<bool> {
+		self.input_after(run, seq).await
+	}
+	async fn team_event_after(
+		&mut self,
+		run: Uuid,
+		cursor: i64,
+		_tasks: &[Uuid],
+	) -> Result<Option<DateTime<Utc>>> {
+		self.thread_event_after(run, cursor).await
+	}
+	async fn approval(&mut self, id: Uuid) -> Result<Option<Approval>>;
+	async fn dependencies_ready(&mut self, task: Uuid) -> Result<bool>;
 }
 
 #[async_trait]

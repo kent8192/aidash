@@ -76,6 +76,8 @@ fn local_run_record(
 		pending_human_request_id: None,
 		stdio_session: None,
 		outside_versions: None,
+		wake_kind: "immediate".into(),
+		next_wake_at: None,
 	}
 }
 

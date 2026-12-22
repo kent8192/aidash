@@ -1,0 +1,675 @@
+-- #2016 PR 5 (ADR 0232): explicit wake_kind + next_wake_at on task_executions,
+-- safe backfill, trigger maintenance, producer wake-eligibility fixes, and
+-- index-backed partial/composite indexes for Phase 1 READ ONLY candidate scans.
+--
+-- Raw SQL (DDL the framework cannot express): CHECK constraint, partial and
+-- expression indexes, PL/pgSQL helper/trigger functions, and backfill.
+SET LOCAL aidash.scope = 'deployment';
+
+ALTER TABLE public.task_executions
+    ADD CONSTRAINT task_executions_wake_kind_check
+        CHECK (wake_kind = ANY (ARRAY['immediate'::text, 'timed'::text, 'event_only'::text, 'repair'::text]));
+
+CREATE FUNCTION public.aidash_try_uuid(value text) RETURNS uuid
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT CASE
+        WHEN value IS NOT NULL
+         AND value ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            THEN value::uuid
+        ELSE NULL::uuid
+    END;
+$$;
+
+CREATE FUNCTION public.aidash_try_bigint(value text) RETURNS bigint
+    LANGUAGE plpgsql IMMUTABLE
+    AS $$
+BEGIN
+    IF value IS NULL OR value !~ '^-?[0-9]+$' THEN
+        RETURN NULL;
+    END IF;
+    RETURN value::bigint;
+EXCEPTION WHEN OTHERS THEN
+    RETURN NULL;
+END;
+$$;
+
+CREATE FUNCTION public.aidash_try_timestamptz(value text) RETURNS timestamptz
+    LANGUAGE plpgsql STABLE
+    AS $$
+BEGIN
+    IF value IS NULL OR btrim(value) = '' THEN
+        RETURN NULL;
+    END IF;
+    RETURN value::timestamptz;
+EXCEPTION WHEN OTHERS THEN
+    RETURN NULL;
+END;
+$$;
+
+CREATE FUNCTION public.aidash_home_poll_delay(recovery jsonb) RETURNS interval
+    LANGUAGE plpgsql IMMUTABLE
+    AS $$
+DECLARE
+    raw_value jsonb;
+    step_int bigint;
+    seconds bigint;
+BEGIN
+    IF recovery IS NULL OR jsonb_typeof(recovery) <> 'object' THEN
+        RETURN NULL;
+    END IF;
+    IF NOT (recovery ? 'home_poll') OR recovery->'home_poll' = 'null'::jsonb THEN
+        RETURN interval '2 seconds';
+    END IF;
+    raw_value := recovery->'home_poll';
+    IF jsonb_typeof(raw_value) <> 'number' THEN
+        RETURN NULL;
+    END IF;
+    step_int := public.aidash_try_bigint(raw_value #>> '{}');
+    IF step_int IS NULL OR step_int < 0 THEN
+        RETURN NULL;
+    END IF;
+    seconds := LEAST(30::bigint, (2::bigint << LEAST(4::bigint, step_int)::integer));
+    RETURN make_interval(secs => seconds::double precision);
+END;
+$$;
+
+CREATE FUNCTION public.aidash_compute_task_execution_wake(
+    p_id uuid,
+    p_task_id uuid,
+    p_phase text,
+    p_control text,
+    p_revision bigint,
+    p_causes jsonb,
+    p_pending jsonb,
+    p_context jsonb,
+    p_updated_at timestamptz
+) RETURNS TABLE (wake_kind text, next_wake_at timestamptz)
+    LANGUAGE plpgsql STABLE
+    AS $$
+DECLARE
+    v_data jsonb;
+    v_recovery jsonb;
+    v_poll_delay interval;
+    v_retry jsonb;
+    v_retry_at timestamptz := NULL;
+    v_placement jsonb;
+    v_placement_retry timestamptz := NULL;
+    v_placement_released timestamptz := NULL;
+    v_placement_due timestamptz := NULL;
+    v_floor timestamptz := NULL;
+    v_is_remote boolean := false;
+    v_base_time timestamptz := COALESCE(p_updated_at, CURRENT_TIMESTAMP);
+    v_reason text;
+    v_wake_at timestamptz := NULL;
+    v_cursor bigint := NULL;
+    v_team_wait boolean := false;
+    v_event_at timestamptz := NULL;
+    v_op_id uuid := NULL;
+    v_req_id uuid := NULL;
+    v_app jsonb;
+    v_app_id uuid := NULL;
+    v_app_state text;
+    v_app_expires timestamptz;
+    v_base timestamptz := NULL;
+    v_immediate boolean := false;
+BEGIN
+    IF p_phase IN ('COMPLETED', 'FAILED', 'CANCELLED')
+       OR p_control = 'PAUSED'
+       OR p_revision >= 9223372036854775805
+       OR (jsonb_typeof(p_causes) = 'object' AND p_causes->'current_wait'->>'kind' = 'settle') THEN
+        RETURN QUERY SELECT 'event_only'::text, NULL::timestamptz;
+        RETURN;
+    END IF;
+
+    IF p_control = 'CANCELLED' THEN
+        RETURN QUERY SELECT 'immediate'::text, NULL::timestamptz;
+        RETURN;
+    END IF;
+
+    IF p_pending IS NULL OR jsonb_typeof(p_pending) <> 'object'
+       OR p_context IS NULL OR jsonb_typeof(p_context) <> 'object' THEN
+        RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+        RETURN;
+    END IF;
+
+    IF jsonb_typeof(p_pending->'state_version') <> 'number'
+       OR (p_pending->>'state_version') <> '1' THEN
+        RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+        RETURN;
+    END IF;
+
+    v_data := p_pending->'data';
+    v_recovery := p_pending->'recovery';
+    IF v_data IS NULL OR jsonb_typeof(v_data) <> 'object'
+       OR v_recovery IS NULL OR jsonb_typeof(v_recovery) <> 'object' THEN
+        RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+        RETURN;
+    END IF;
+
+    v_poll_delay := public.aidash_home_poll_delay(v_recovery);
+    IF v_poll_delay IS NULL THEN
+        RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+        RETURN;
+    END IF;
+
+    IF v_recovery ? 'retry' AND v_recovery->'retry' <> 'null'::jsonb THEN
+        v_retry := v_recovery->'retry';
+        IF jsonb_typeof(v_retry) <> 'object' THEN
+            RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+            RETURN;
+        END IF;
+        v_retry_at := public.aidash_try_timestamptz(v_retry->>'at');
+        IF v_retry_at IS NULL THEN
+            RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+            RETURN;
+        END IF;
+    END IF;
+
+    IF v_recovery ? 'placement' AND v_recovery->'placement' <> 'null'::jsonb THEN
+        v_placement := v_recovery->'placement';
+        IF jsonb_typeof(v_placement) <> 'object' THEN
+            RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+            RETURN;
+        END IF;
+        v_placement_retry := public.aidash_try_timestamptz(v_placement->>'retry_at');
+        IF v_placement_retry IS NULL THEN
+            RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+            RETURN;
+        END IF;
+        IF v_placement ? 'released_at' AND v_placement->'released_at' <> 'null'::jsonb THEN
+            v_placement_released := public.aidash_try_timestamptz(v_placement->>'released_at');
+            IF v_placement_released IS NULL THEN
+                RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+                RETURN;
+            END IF;
+            v_placement_due := LEAST(v_placement_retry, v_placement_released);
+        ELSE
+            v_placement_due := v_placement_retry;
+        END IF;
+    END IF;
+
+    v_floor := CASE
+        WHEN v_retry_at IS NULL THEN v_placement_due
+        WHEN v_placement_due IS NULL THEN v_retry_at
+        ELSE GREATEST(v_retry_at, v_placement_due)
+    END;
+
+    v_is_remote := (p_context->'binding_snapshot'->'remote' = 'true'::jsonb);
+
+    IF p_phase IN ('READY', 'THINKING', 'TOOL_CALL') THEN
+        IF v_floor IS NULL THEN
+            RETURN QUERY SELECT 'immediate'::text, NULL::timestamptz;
+        ELSE
+            RETURN QUERY SELECT 'timed'::text, v_floor;
+        END IF;
+        RETURN;
+    END IF;
+
+    IF p_phase <> 'WAITING' THEN
+        RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+        RETURN;
+    END IF;
+
+    v_reason := v_data->>'reason';
+    IF v_reason IN ('outage', 'timer', 'failure_delivery') THEN
+        v_wake_at := public.aidash_try_timestamptz(v_data->>'wake_at');
+        IF v_wake_at IS NULL THEN
+            RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+            RETURN;
+        END IF;
+        v_base := v_wake_at;
+    ELSIF v_reason IN ('task_wait', 'workspace') THEN
+        v_wake_at := public.aidash_try_timestamptz(v_data->>'wake_at');
+        v_cursor := public.aidash_try_bigint(v_data->>'cursor');
+        IF v_wake_at IS NULL OR v_cursor IS NULL THEN
+            RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+            RETURN;
+        END IF;
+        v_base := v_wake_at;
+        IF v_is_remote THEN
+            v_base := LEAST(v_base, v_base_time + v_poll_delay);
+        ELSIF p_id IS NOT NULL THEN
+            v_team_wait := COALESCE(v_recovery->'team_wait' = 'true'::jsonb, false);
+            SELECT MIN(ra.created_at) + interval '2 seconds'
+              INTO v_event_at
+              FROM public.run_activations ra
+             WHERE ra.run_id = p_id
+               AND ra.generation > v_cursor
+               AND (
+                   ra.reason LIKE 'duty_event:%'
+                   OR (
+                       ra.reason LIKE 'thread_task:%'
+                       AND (
+                           NOT v_team_wait
+                           OR ra.reason ~ ':(COMPLETED|FAILED|CANCELLED|ABANDONED|BLOCKED)$'
+                       )
+                   )
+               );
+            IF v_event_at IS NOT NULL THEN
+                v_base := LEAST(v_base, v_event_at);
+            END IF;
+        END IF;
+    ELSIF v_reason = 'operation' THEN
+        v_wake_at := public.aidash_try_timestamptz(v_data->>'wake_at');
+        v_op_id := public.aidash_try_uuid(v_data->>'operation_id');
+        IF v_wake_at IS NULL OR v_op_id IS NULL THEN
+            RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+            RETURN;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1
+              FROM public.core_operations o
+             WHERE o.id = v_op_id
+               AND o.run_id = p_id
+               AND o.state IN ('prepared', 'submitted', 'running', 'cancelling')
+        ) THEN
+            v_immediate := true;
+        ELSE
+            v_base := v_wake_at;
+        END IF;
+    ELSIF v_reason = 'external_agent_allowance' THEN
+        IF v_data ? 'resets_at' AND v_data->'resets_at' <> 'null'::jsonb THEN
+            v_wake_at := public.aidash_try_timestamptz(v_data->>'resets_at');
+            IF v_wake_at IS NULL THEN
+                RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+                RETURN;
+            END IF;
+            v_base := v_wake_at;
+        ELSE
+            v_base := NULL;
+        END IF;
+    ELSIF v_reason = 'dependencies' THEN
+        v_wake_at := public.aidash_try_timestamptz(v_data->>'wake_at');
+        IF v_wake_at IS NULL THEN
+            RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+            RETURN;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1
+              FROM public.task_dependencies d
+              JOIN public.tasks t ON t.id = d.dependency_id
+             WHERE d.task_id = p_task_id
+               AND t.status <> 'COMPLETED'
+        ) OR EXISTS (
+            SELECT 1
+              FROM public.task_dependencies d
+              JOIN public.tasks t ON t.id = d.dependency_id
+             WHERE d.task_id = p_task_id
+               AND t.status IN ('FAILED', 'CANCELLED', 'ABANDONED')
+        ) THEN
+            v_immediate := true;
+        ELSE
+            v_base := v_wake_at;
+        END IF;
+    ELSIF v_reason = 'human' THEN
+        v_req_id := public.aidash_try_uuid(v_data->>'request_id');
+        IF v_req_id IS NULL THEN
+            RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+            RETURN;
+        END IF;
+        IF v_is_remote THEN
+            v_base := v_base_time + v_poll_delay;
+        ELSIF EXISTS (
+            SELECT 1
+              FROM public.human_requests h
+             WHERE h.id = v_req_id
+               AND h.response IS NOT NULL
+        ) THEN
+            v_immediate := true;
+        ELSIF v_data ? 'answer_by' AND v_data->'answer_by' <> 'null'::jsonb THEN
+            v_wake_at := public.aidash_try_timestamptz(v_data->>'answer_by');
+            IF v_wake_at IS NULL THEN
+                RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+                RETURN;
+            END IF;
+            v_base := v_wake_at;
+        ELSE
+            v_base := NULL;
+        END IF;
+    ELSIF v_reason = 'reconciliation' THEN
+        v_req_id := public.aidash_try_uuid(v_data->>'request_id');
+        IF v_req_id IS NULL THEN
+            RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+            RETURN;
+        END IF;
+        IF v_is_remote THEN
+            v_base := v_base_time + v_poll_delay;
+        ELSIF EXISTS (
+            SELECT 1
+              FROM public.human_requests h
+             WHERE h.id = v_req_id
+               AND h.response IS NOT NULL
+        ) THEN
+            v_immediate := true;
+        ELSE
+            v_base := NULL;
+        END IF;
+    ELSIF v_reason = 'approval' THEN
+        v_app := v_data->'approval';
+        IF v_app IS NULL OR jsonb_typeof(v_app) <> 'object' THEN
+            RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+            RETURN;
+        END IF;
+        IF v_app->>'source' = 'home' THEN
+            v_req_id := public.aidash_try_uuid(v_app->>'request_id');
+            v_wake_at := public.aidash_try_timestamptz(v_app->>'expires_at');
+            IF v_req_id IS NULL OR v_wake_at IS NULL THEN
+                RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+                RETURN;
+            END IF;
+            IF v_is_remote THEN
+                v_base := v_base_time + v_poll_delay;
+            ELSIF EXISTS (
+                SELECT 1
+                  FROM public.human_requests h
+                 WHERE h.id = v_req_id
+                   AND h.response IS NOT NULL
+            ) THEN
+                v_immediate := true;
+            ELSE
+                v_base := v_wake_at;
+            END IF;
+        ELSIF v_app->>'source' = 'capability' THEN
+            v_app_id := public.aidash_try_uuid(v_app->>'approval_id');
+            IF v_app_id IS NULL THEN
+                RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+                RETURN;
+            END IF;
+            SELECT c.state, c.expires_at
+              INTO v_app_state, v_app_expires
+              FROM public.core_records c
+             WHERE c.id = v_app_id;
+            IF NOT FOUND OR v_app_state NOT IN ('pending', 'awaiting_home') THEN
+                v_immediate := true;
+            ELSIF v_app_state = 'awaiting_home' THEN
+                v_base := v_base_time + v_poll_delay;
+            ELSE
+                v_base := v_app_expires;
+            END IF;
+        ELSE
+            RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+            RETURN;
+        END IF;
+    ELSE
+        RETURN QUERY SELECT 'repair'::text, NULL::timestamptz;
+        RETURN;
+    END IF;
+
+    -- Trigger also folds in any existing `thread_task:`/`duty_event:` row on INSERT/UPDATE.
+    IF v_immediate THEN
+        IF v_floor IS NULL THEN
+            RETURN QUERY SELECT 'immediate'::text, NULL::timestamptz;
+        ELSE
+            RETURN QUERY SELECT 'timed'::text, v_floor;
+        END IF;
+    ELSIF v_base IS NULL THEN
+        RETURN QUERY SELECT 'event_only'::text, NULL::timestamptz;
+    ELSE
+        RETURN QUERY SELECT 'timed'::text,
+            CASE WHEN v_floor IS NULL THEN v_base ELSE GREATEST(v_base, v_floor) END;
+    END IF;
+END;
+$$;
+
+-- Safe backfill of every existing row before enabling the BEFORE trigger.
+UPDATE public.task_executions te
+   SET wake_kind = w.wake_kind,
+       next_wake_at = w.next_wake_at
+  FROM LATERAL public.aidash_compute_task_execution_wake(
+      te.id,
+      te.task_id,
+      te.phase,
+      te.control,
+      te.revision,
+      te.causes,
+      te.pending,
+      te.context,
+      te.updated_at
+  ) AS w
+ WHERE te.wake_kind IS DISTINCT FROM w.wake_kind
+    OR te.next_wake_at IS DISTINCT FROM w.next_wake_at;
+
+CREATE FUNCTION public.aidash_task_execution_wake_trigger() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    w record;
+BEGIN
+    SELECT * INTO w
+      FROM public.aidash_compute_task_execution_wake(
+          NEW.id,
+          NEW.task_id,
+          NEW.phase,
+          NEW.control,
+          NEW.revision,
+          NEW.causes,
+          NEW.pending,
+          NEW.context,
+          NEW.updated_at
+      );
+    NEW.wake_kind := w.wake_kind;
+    NEW.next_wake_at := w.next_wake_at;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER aidash_task_execution_wake
+    BEFORE INSERT OR UPDATE OF phase, control, pending, context, updated_at, revision, causes, node, home_node, task_id
+    ON public.task_executions
+    FOR EACH ROW
+    EXECUTE FUNCTION public.aidash_task_execution_wake_trigger();
+
+-- Coalesce thread_task and duty_event obligations to their 2-second wake window
+-- matching `team_event_after` / `thread_event_after` in domain `due()`.
+CREATE OR REPLACE FUNCTION public.aidash_request_activation(target uuid, cause text) RETURNS void
+    LANGUAGE sql
+    AS $$
+    INSERT INTO run_activations (run_id, tenant, run_revision, reason, due_at)
+    SELECT
+        id,
+        tenant,
+        revision,
+        cause,
+        CASE
+            WHEN cause LIKE 'thread_task:%' OR cause LIKE 'duty_event:%'
+                THEN CURRENT_TIMESTAMP + interval '2 seconds'
+            ELSE CURRENT_TIMESTAMP
+        END
+    FROM task_executions
+    WHERE id = target;
+$$;
+
+-- Complete producer wake-eligibility contract without taking locks on task_executions.
+CREATE OR REPLACE FUNCTION public.aidash_activation_trigger() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    rec record;
+    target_run uuid;
+    v_state text;
+    v_due timestamptz;
+BEGIN
+    IF TG_TABLE_NAME = 'task_executions' THEN
+        IF TG_OP = 'UPDATE' THEN
+            -- Heartbeats and lease acquisition are not new scheduling intent.
+            IF NEW.phase IS NOT DISTINCT FROM OLD.phase
+               AND NEW.control IS NOT DISTINCT FROM OLD.control
+               AND (CASE WHEN jsonb_typeof(NEW.pending) = 'object' THEN NEW.pending #- '{recovery,lease_recoveries}' ELSE NEW.pending END) IS NOT DISTINCT FROM (CASE WHEN jsonb_typeof(OLD.pending) = 'object' THEN OLD.pending #- '{recovery,lease_recoveries}' ELSE OLD.pending END)
+               AND NEW.step IS NOT DISTINCT FROM OLD.step
+               AND NOT (OLD.lease_owner IS NOT NULL AND NEW.lease_owner IS NULL) THEN
+                RETURN NEW;
+            END IF;
+        END IF;
+        v_state := 'pending';
+        v_due := CURRENT_TIMESTAMP;
+        IF NEW.control = 'ACTIVE' AND NEW.phase = 'WAITING' THEN
+            IF NEW.wake_kind = 'timed' AND NEW.next_wake_at IS NOT NULL THEN
+                v_state := 'deferred';
+                v_due := NEW.next_wake_at;
+            ELSIF NEW.wake_kind = 'event_only' THEN
+                v_state := 'deferred';
+                v_due := NULL;
+            END IF;
+        ELSIF NEW.control = 'ACTIVE'
+              AND NEW.wake_kind = 'timed'
+              AND NEW.next_wake_at IS NOT NULL
+              AND NEW.next_wake_at > CURRENT_TIMESTAMP THEN
+            v_state := 'deferred';
+            v_due := NEW.next_wake_at;
+        END IF;
+        INSERT INTO run_activations (run_id, tenant, run_revision, reason, state, due_at)
+        VALUES (NEW.id, NEW.tenant, NEW.revision, 'run_transition', v_state, v_due);
+    ELSIF TG_TABLE_NAME = 'tasks' THEN
+        IF NEW.status IS DISTINCT FROM OLD.status THEN
+            INSERT INTO run_activations (run_id, tenant, run_revision, reason)
+            SELECT r.id, r.tenant, r.revision, 'dependency_release' FROM task_dependencies d
+              JOIN task_executions r ON r.task_id = d.task_id
+             WHERE d.dependency_id = NEW.id
+               AND r.phase NOT IN ('COMPLETED', 'FAILED', 'CANCELLED');
+        END IF;
+    ELSIF TG_TABLE_NAME = 'run_inputs' THEN
+        IF NEW.idempotency_key LIKE 'subnode_result:%'
+           OR NEW.idempotency_key LIKE 'team_context:%'
+           OR NEW.idempotency_key LIKE 'background_exit:%' THEN
+            IF EXISTS (
+                SELECT 1 FROM public.task_executions r
+                 WHERE r.id = NEW.run_id
+                   AND r.phase = 'WAITING'
+                   AND r.control = 'ACTIVE'
+                   AND r.wake_kind IN ('timed', 'event_only')
+                   AND (r.pending->'data'->>'reason') IN ('task_wait', 'workspace')
+                   AND (r.pending->'recovery'->'team_wait') = 'true'::jsonb
+            ) THEN
+                RETURN NEW;
+            END IF;
+        END IF;
+        PERFORM aidash_request_activation(NEW.run_id, 'input');
+    ELSIF TG_TABLE_NAME = 'human_requests' THEN
+        IF TG_OP = 'INSERT' THEN
+            IF NEW.response IS NULL THEN
+                RETURN NEW;
+            END IF;
+        ELSIF NEW.response IS NOT DISTINCT FROM OLD.response THEN
+            RETURN NEW;
+        END IF;
+        PERFORM aidash_request_activation(NEW.run_id, 'human_response');
+    ELSIF TG_TABLE_NAME = 'core_records' THEN
+        IF TG_OP = 'DELETE' THEN
+            rec := OLD;
+        ELSE
+            rec := NEW;
+        END IF;
+        IF rec.kind IN ('outbound', 'disclosure', 'tool_call', 'sampling') THEN
+            target_run := public.aidash_try_uuid(rec.data ->> 'run_id');
+            IF target_run IS NOT NULL THEN
+                IF TG_OP = 'DELETE' OR rec.state NOT IN ('pending', 'awaiting_home') THEN
+                    v_state := 'pending';
+                    v_due := CURRENT_TIMESTAMP;
+                ELSIF rec.state = 'awaiting_home' THEN
+                    IF TG_OP = 'UPDATE' AND OLD.state IS NOT DISTINCT FROM NEW.state THEN
+                        RETURN NEW;
+                    END IF;
+                    v_state := 'pending';
+                    v_due := CURRENT_TIMESTAMP;
+                ELSE
+                    v_state := 'deferred';
+                    v_due := rec.expires_at;
+                END IF;
+                INSERT INTO run_activations (run_id, tenant, run_revision, reason, state, due_at)
+                SELECT id, tenant, revision, 'approval', v_state, v_due
+                  FROM task_executions
+                 WHERE id = target_run
+                   AND pending->'data'->>'reason' = 'approval'
+                   AND pending->'data'->'approval'->>'source' = 'capability'
+                   AND pending->'data'->'approval'->>'approval_id' = rec.id::text;
+            END IF;
+        END IF;
+    ELSIF TG_TABLE_NAME = 'core_runs' THEN
+        PERFORM aidash_request_activation(NEW.run_id, 'core_admission');
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER aidash_activation ON public.human_requests;
+CREATE TRIGGER aidash_activation
+    AFTER INSERT OR UPDATE OF response ON public.human_requests
+    FOR EACH ROW EXECUTE FUNCTION public.aidash_activation_trigger();
+
+DROP TRIGGER aidash_activation ON public.core_records;
+CREATE TRIGGER aidash_activation
+    AFTER INSERT OR UPDATE OF state, expires_at OR DELETE ON public.core_records
+    FOR EACH ROW EXECUTE FUNCTION public.aidash_activation_trigger();
+
+CREATE OR REPLACE FUNCTION public.aidash_operation_finished_activation() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF OLD.state IN ('prepared', 'submitted', 'running', 'cancelling') THEN
+            PERFORM aidash_request_activation(OLD.run_id, 'operation_finished');
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF OLD.state IN ('prepared', 'submitted', 'running', 'cancelling')
+       AND NEW.state NOT IN ('prepared', 'submitted', 'running', 'cancelling') THEN
+        PERFORM aidash_request_activation(NEW.run_id, 'operation_finished');
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER aidash_operation_finished_activation ON public.core_operations;
+CREATE TRIGGER aidash_operation_finished_activation
+    AFTER UPDATE OF state OR DELETE ON public.core_operations
+    FOR EACH ROW EXECUTE FUNCTION public.aidash_operation_finished_activation();
+
+CREATE FUNCTION public.aidash_dependency_removed_activation() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO run_activations (run_id, tenant, run_revision, reason)
+    SELECT r.id, r.tenant, r.revision, 'dependency_release'
+      FROM task_executions r
+     WHERE r.task_id = OLD.task_id
+       AND r.phase NOT IN ('COMPLETED', 'FAILED', 'CANCELLED');
+    RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER aidash_dependency_removed_activation
+    AFTER DELETE ON public.task_dependencies
+    FOR EACH ROW EXECUTE FUNCTION public.aidash_dependency_removed_activation();
+
+-- Index-backed candidate union branches and unread run_inputs lookup.
+CREATE INDEX task_executions_wake_immediate_idx
+    ON public.task_executions (updated_at, id)
+    WHERE phase NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+      AND control <> 'PAUSED'
+      AND wake_kind IN ('immediate', 'repair');
+
+CREATE INDEX task_executions_wake_timed_idx
+    ON public.task_executions (next_wake_at, id)
+    WHERE phase NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+      AND control <> 'PAUSED'
+      AND wake_kind = 'timed'
+      AND next_wake_at IS NOT NULL;
+
+CREATE INDEX task_executions_input_wait_idx
+    ON public.task_executions (id)
+    WHERE phase = 'WAITING'
+      AND control <> 'PAUSED'
+      AND (pending->'data'->>'reason') IN ('task_wait', 'workspace', 'operation', 'external_agent_allowance');
+
+CREATE INDEX run_inputs_run_seq_idx
+    ON public.run_inputs (run_id, seq);
+
+CREATE INDEX run_activations_due_eligible_idx
+    ON public.run_activations (due_at, run_id)
+    WHERE state IN ('pending', 'deferred') AND due_at IS NOT NULL;
+
+CREATE INDEX run_activations_immediate_pending_idx
+    ON public.run_activations (run_id)
+    WHERE state = 'pending' AND due_at IS NULL;
